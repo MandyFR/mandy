@@ -12,6 +12,10 @@ export function refusal(error: unknown): string {
       return t('download.offline')
     case 'game-running':
       return t('mods.game_running')
+    case 'other-mod':
+      return t('mods.import.other_mod')
+    case 'mod-changed':
+      return t('mods.import.changed')
     default:
       return tBackend(message)
   }

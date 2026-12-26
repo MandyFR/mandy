@@ -122,6 +122,7 @@
     progress,
     disabled = false,
     compact = false,
+    native = false,
     onplay,
     onstop,
   }: {
@@ -131,6 +132,8 @@
     disabled?: boolean
     /** The smaller one, for the bar at the foot of the other pages. */
     compact?: boolean
+    /** The native engine is the one it starts: its own light round the button, and its colours. */
+    native?: boolean
     onplay: () => void
     onstop: () => void
   } = $props()
@@ -228,6 +231,7 @@
   type="button"
   class="play"
   class:compact
+  class:native
   class:idle
   class:busy={compiling || screen === 'starting'}
   class:playing={screen === 'playing'}
@@ -236,6 +240,7 @@
   style:--p={fraction}
   {onclick}
 >
+  {#if native}<span class="halo loop" aria-hidden="true"></span>{/if}
   <span class="sh core" style:clip-path={coreClip}></span>
   <span class="sh fillw" style:clip-path={fillClip}>
     <span class="fill" class:loop={screen === 'starting'} class:full={screen === 'starting'}></span>
@@ -316,6 +321,43 @@
   .play:disabled {
     cursor: default;
     opacity: 0.45;
+  }
+  .play.native {
+    --grad: var(--native-grad);
+    --pg-0: var(--native-a);
+    --pg-1: var(--native-a);
+    --pg-2: var(--native-b);
+    --pg-3: var(--native-b);
+    --pg-4: var(--native-b);
+    --pg-5: var(--native-c);
+    --pg-6: var(--native-c);
+  }
+  .halo {
+    position: absolute;
+    inset: -6px -8px;
+    z-index: -1;
+    pointer-events: none;
+    background: var(--native-grad);
+    filter: blur(22px);
+    opacity: 0.6;
+    will-change: opacity, transform;
+  }
+  .compact .halo {
+    inset: -2px -4px;
+    filter: blur(14px);
+  }
+  :where(.halo.loop) {
+    animation: loop-native-halo 3.6s ease-in-out infinite alternate;
+  }
+  @keyframes loop-native-halo {
+    0% {
+      opacity: 0.4;
+      transform: scale(0.98);
+    }
+    100% {
+      opacity: 0.8;
+      transform: scale(1.05);
+    }
   }
   .sh {
     position: absolute;

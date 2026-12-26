@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use super::fallback::Standing;
 use super::host::{GraphicsState, HostPipeline};
 use super::worked::{Began, Worked};
 use super::{Shader, admission};
@@ -201,6 +202,12 @@ impl Pending {
         }
     }
 
+    /// Its host pipeline, if it is made.
+    #[cfg(test)]
+    pub(super) fn made_now(&self) -> Option<&HostPipeline> {
+        self.made.get()?.as_ref()
+    }
+
     /// What identifies it across runs ([`key_of`]).
     pub(crate) fn key(&self) -> &str {
         &self.key
@@ -235,8 +242,29 @@ impl Pending {
             return;
         }
         // Leonida (Mandy's `make_with`, `super::guard`): a pipeline `warm-bad.txt` lists (the driver's
-        // compiler ended a precompile's process on it, `leonida warm`) is never made by the game.
-        if let Some(why) = super::guard::bad_reason(&self.key) {
+        // compiler ended a precompile's process on it, `leonida warm`) is never made by the game, but as translated
+        // where that was a replacement's doing and the precompile made it so (`super::fallback`).
+        let mut translated = None;
+        let listed = match super::guard::standing(&self.key, &self.shaders) {
+            None | Some((Standing::Clear, _)) => None,
+            Some((Standing::Translated { proven: true }, why)) => match super::refused::as_translated(&self.shaders) {
+                Some((shaders, set)) => {
+                    if !set.is_empty() {
+                        tracing::warn!(
+                            pipeline = %self.key,
+                            "shader replacement given up on this PC: {set:?} runs as translated in this pipeline, its \
+                             replacement ended the precompile's process ({why}; LEONIDA_SHADER_REPLACE_FALLBACK=0: left out)"
+                        );
+                    }
+                    translated = Some(shaders);
+                    None
+                }
+                None => Some(why),
+            },
+            Some((_, why)) => Some(why),
+        };
+        let shaders = translated.as_deref().unwrap_or(&self.shaders);
+        if let Some(why) = listed {
             tracing::warn!(pipeline = %self.key, shaders = ?self.shaders, "{}", super::guard::not_made(&why));
             NOT_MADE_BAD.fetch_add(1, Ordering::Relaxed);
             self.listed.store(true, Ordering::Relaxed);
@@ -254,9 +282,9 @@ impl Pending {
             let (began, work) = (Instant::now(), Began::now());
             let _running = super::compiler_guard::making();
             let made = super::library::making_title(&self.key, || match &self.base {
-                None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+                None => HostPipeline::new(shaders, super::plain_raster::state(shaders, self.graphics.as_deref()).as_deref(), false),
                 Some(base) => {
-                    let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                    let made = HostPipeline::new(shaders, super::plain_raster::state(shaders, base.graphics.as_deref()).as_deref(), true);
                     if let Some(p) = &made {
                         tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
                         #[cfg(feature = "diagnostics")]
@@ -3596,7 +3624,7 @@ fn works_now(worker: usize, back: bool, cap: usize) -> Takes {
 fn in_game_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let logical = leonida_core::processors().map_or(4, |n| n.get());
         let raw = std::env::var("LEONIDA_IN_GAME_PIPELINE_WORKERS").ok();
         let (cap, valid) = in_game_workers_for(logical, raw.as_deref());
         if !valid {
@@ -3648,7 +3676,7 @@ fn in_game_workers_for(logical: usize, raw: Option<&str>) -> (usize, bool) {
 /// Also returns the memory free now, by which fewer of them work while there is not enough of it ([`admission`]): none
 /// with a count asked for.
 fn worker_count() -> (usize, Option<admission::Fit>) {
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let logical = leonida_core::processors().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
     let card = compiling_for();
     let default = default_workers_for(logical, ram_gib).min(vendor_cap(card, ram_gib));

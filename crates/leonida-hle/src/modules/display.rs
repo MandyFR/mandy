@@ -143,13 +143,31 @@ fn last_error() -> HRESULT {
     (0x8007_0000 | (code & 0xffff)) as i32
 }
 
-// shortcut: screenshots fail as if capture were unavailable. Taking one needs
-// a hook in the GPU side: the last presented frame read back as BGRA8 (size,
-// row pitch, bytes) on request, e.g. `leonida_gpu::last_frame() ->
-// Option<Frame>`, copied from the back buffer after `PresentX`.
-extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
-    tracing::debug!("screenshot: not taken");
-    NOT_SUPPORTED
+/// `XAppCaptureTakeScreenshot`, with which photo mode takes its photos: the picture on the screen, written to the player's
+/// Pictures (`leonida_gpu::photo`). `XAppCaptureTakeScreenshotResult` names it: 250 bytes of text, then the formats it is in
+/// as 32 bits.
+// shortcut: nothing reads a screenshot back; what lists the console's own (the title does not) finds none.
+extern "system" fn take_screenshot(_: This, _user: *const c_void, result: *mut c_void) -> HRESULT {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    const FORMATS_AT: usize = 252;
+    const SDR: u32 = 1;
+    static TAKEN: AtomicU32 = AtomicU32::new(0);
+    if !leonida_gpu::photo::on() {
+        tracing::debug!("screenshot: not taken (LEONIDA_PHOTOS)");
+        return NOT_SUPPORTED;
+    }
+    leonida_gpu::photo::ask();
+    let n = TAKEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if !result.is_null() {
+        let name = format!("photo-{n}\0");
+        // SAFETY: the title's result structure, laid out as above; the name is far shorter than its place.
+        unsafe {
+            result.cast::<u8>().copy_from_nonoverlapping(name.as_ptr(), name.len());
+            result.cast::<u8>().add(FORMATS_AT).cast::<u32>().write_unaligned(SDR);
+        }
+    }
+    tracing::info!(n, "screenshot: the title takes a photo");
+    super::xgameruntime::S_OK
 }
 
 static HDR_VTABLE: Methods<5> = Methods([
@@ -177,6 +195,21 @@ static CAPTURE_VTABLE: Methods<6> = Methods([
     missing::<4> as *const (),    // 0x20 diagnostic clip
     take_screenshot as *const (), // 0x28
 ]);
+
+#[cfg(test)]
+mod photo_tests {
+    /// The title is told a name that ends and one format, inside the structure it gives.
+    #[test]
+    fn a_photo_is_taken_and_named() {
+        let mut out = [0xAAu8; 260];
+        assert_eq!(super::take_screenshot(std::ptr::null(), std::ptr::null(), out.as_mut_ptr().cast()), 0);
+        let end = out.iter().position(|&b| b == 0).expect("a name that ends");
+        assert!(out[..end].starts_with(b"photo-") && end < 250);
+        assert_eq!(out[252..256], 1u32.to_le_bytes());
+        assert_eq!(out[256..], [0xAA; 4]);
+        assert_eq!(super::take_screenshot(std::ptr::null(), std::ptr::null(), std::ptr::null_mut()), 0);
+    }
+}
 
 #[cfg(test)]
 mod sdr_tests {

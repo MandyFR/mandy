@@ -29,6 +29,7 @@
     oninstall,
     onmend,
     onremove,
+    onadopt,
     oncancel,
     onopen,
     oncheck,
@@ -50,6 +51,8 @@
     /** Installs, or turns on, what the mod runs on. */
     onmend: () => void
     onremove: () => void
+    /** The mod was put there by hand: from now on the launcher looks after it. */
+    onadopt: () => void
     /** The answer to `ask` is no. */
     oncancel: () => void
     onopen: () => void
@@ -194,6 +197,11 @@
       {#if row.removable}
         <Button variant="ghost" small disabled={disabled || working} onclick={onremove}>
           {t('mods.action.remove')}
+        </Button>
+      {/if}
+      {#if mod.state === 'byHand' && mod.files.length > 0}
+        <Button variant="ghost" small disabled={disabled || working} onclick={onadopt}>
+          {t('mods.import.adopt')}
         </Button>
       {/if}
       <Button variant="ghost" small onclick={onopen}>{t('mods.action.page')}</Button>

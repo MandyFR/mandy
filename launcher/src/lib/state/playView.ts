@@ -92,7 +92,7 @@ export function resolutionLabel(resolution: string): string {
   return resolution
 }
 
-const UPSCALERS: Record<string, string> = { dlss: 'DLSS', fsr: 'FSR', dittosr: 'DittoSR' }
+const UPSCALERS: Record<string, string> = { dlss: 'DLSS', fsr: 'FSR', dittosr: 'DittoSR', xess: 'XeSS' }
 
 /** A choice's label in the language, else the backend's value with its first letter capitalised. */
 export function choiceLabel(key: string, value: string, fallback?: string): string {
@@ -130,7 +130,8 @@ export function quickSummary(config: Config, values: Values): string {
     scaling = name === auto && how === auto ? auto : `${name} ${how}`
   }
 
-  const parts = [preset, resolutionLabel(config.launch.resolution), scaling]
+  const engine = config.launch.engine === 'native' ? [t('play.summary.native')] : []
+  const parts = [...engine, preset, resolutionLabel(config.launch.resolution), scaling]
   const generation = values.frame_generation ?? 'default'
   if (generation !== 'default' && generation !== 'off') parts.push(`FG ${generation.replace(/x$/i, '×')}`)
   return parts.join(' · ')
@@ -166,7 +167,8 @@ export function crashMinutes(run: Failed, reachedPlaying: boolean): number | nul
  * gave up with comes before any reason. The reason "other" is what the backend said in its own words (an assertion's advice, a refused start), so that text wins over the id's
  * general one; it is in the language when the backend's table has it (`tBackend`). A refused start the backend gave no
  * words for says so: the game never ran, so no crash sentence fits it. A card that was lost has the advice of its maker
- * (`vendor`, its PCI number): what helps one is wrong for another.
+ * (`vendor`, its PCI number): what helps one is wrong for another. Where its clocks are raised, that is said in its
+ * place: a player's card stopped at one place every time with them, whatever else was tried, and never without.
  */
 export function crashBody(run: Failed, reachedPlaying: boolean, vendor?: number | null): string {
   const said = run.message.trim() !== ''
@@ -179,18 +181,21 @@ export function crashBody(run: Failed, reachedPlaying: boolean, vendor?: number 
     ? gameSaid(run.said)
     : run.nvidiaCompiler
       ? t('play.notice.nvidia_compiler')
-      : run.reason === 'fail_fast' && onLinux()
-        ? t('play.notice.fail_fast_linux')
-        : own
-          ? tBackend(run.message)
-          : tId(crashMessageId(run.processKind, run.reason), run.message)
+      : run.driver && run.reason === 'access_violation'
+        ? t('play.notice.in_driver', { module: run.driver })
+        : run.reason === 'fail_fast' && onLinux()
+          ? t('play.notice.fail_fast_linux')
+          : own
+            ? tBackend(run.message)
+            : tId(crashMessageId(run.processKind, run.reason), run.message)
   const minutes = crashMinutes(run, reachedPlaying)
   const parts = [reason]
   if (run.removed) parts.push(t('play.notice.removed_why', { why: run.removed }))
   if (minutes !== null) parts.push(tn('play.notice.after_minutes', minutes))
   const lost = run.reason === 'device_lost' && !run.said
   const advice = lost ? (onLinux() ? 'play.notice.lost_linux' : LOST_CARD[vendor ?? 0]) : undefined
-  if (advice) parts.push(t(advice))
+  if (lost && run.raisedClocks) parts.push(t('play.notice.lost_raised', { clocks: run.raisedClocks }))
+  else if (advice) parts.push(t(advice))
   if (run.mods?.length) parts.push(t('play.notice.mods_loaded', { mods: run.mods.join(', ') }))
   return parts.join(' ')
 }

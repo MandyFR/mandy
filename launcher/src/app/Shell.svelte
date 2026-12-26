@@ -11,9 +11,13 @@
   import { dueNews, latestNews, type News } from '../lib/news'
   import { onLinux } from '../lib/util'
   import { withViewTransition } from '../lib/ui/viewTransition'
+  import type { FileDrag } from '../lib/backend/window'
   import Intro from './Intro.svelte'
   import GivenZipPrompt from './GivenZipPrompt.svelte'
   import MessagePrompt from './MessagePrompt.svelte'
+  import ModImportPrompt from './ModImportPrompt.svelte'
+  import NativeAura from './NativeAura.svelte'
+  import NativePrompt from './NativePrompt.svelte'
   import NewsDialog from './NewsDialog.svelte'
   import NoticeHost from './NoticeHost.svelte'
   import PagePanel from './PagePanel.svelte'
@@ -136,12 +140,18 @@
     return () => delete root.dataset.motion
   })
 
-  // A Mandy zip dropped anywhere on the window.
+  // Files dropped on the window: a mod on the Mods page, a Mandy zip anywhere else. One of the two waiting for an
+  // answer keeps the other from asking over it.
+  function dropped(drag: FileDrag): void {
+    const { givenZip, modImport } = stores
+    if (page === 'mods' && !givenZip.asking) modImport.drag(drag)
+    else if (!modImport.asking) givenZip.drag(drag)
+  }
   $effect(() => {
     let gone = false
     let unlisten: (() => void) | undefined
     void stores.window
-      .onFiles((drag) => stores.givenZip.drag(drag))
+      .onFiles((drag) => untrack(() => dropped(drag)))
       .then((stop) => (gone ? stop() : (unlisten = stop)))
       .catch(() => {})
     return () => {
@@ -214,10 +224,12 @@
   data-page={page}
   style:zoom={isLinux ? undefined : zoom}
   style:width={isLinux ? '100%' : `${size.width / zoom}px`}
+  style:--hundredth="{(isLinux ? size.width : size.width / zoom) / 100}px"
   style:height={isLinux ? '100%' : `${size.height / zoom}px`}
   onpointerdown={() => introing && endIntro()}
 >
   <Scene {page} animate={stores.motion.animate} dim={playing} {introing} />
+  {#if !introing}<NativeAura />{/if}
   <PagePanel {page} {settingsTab} {introing} {uiin} />
   {#if page !== 'play'}<PlayBar />{/if}
   <TopBar {page} onnavigate={navigate} onnews={latest ? () => (reopened = latest) : undefined} {introing} {uiin} />
@@ -236,7 +248,13 @@
   {:else if !introing && news}
     <NewsDialog {news} updated={!reopened} onclose={closeNews} />
   {/if}
-  {#if !introing}<GivenZipPrompt />{/if}
+  {#if !introing && stores.engine.asking}
+    <NativePrompt />
+  {/if}
+  {#if !introing}
+    <GivenZipPrompt />
+    <ModImportPrompt />
+  {/if}
   {#if introing}
     <Intro onuiin={() => (uiin = true)} onend={endIntro} />
   {/if}

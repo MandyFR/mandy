@@ -128,6 +128,7 @@ fn run_writes(
     queue: &ID3D12CommandQueue,
     shadow: &Arc<Shadow>,
     writes: &[&[(usize, usize)]],
+    beside: bool,
     number: u64,
     after_gpu: impl FnOnce(),
 ) {
@@ -148,7 +149,7 @@ fn run_writes(
     payload[TAIL..].copy_from_slice(&TAILWORD);
     let source = upload(host, &payload);
     let start = shadow.span().0;
-    let lists: Vec<HostList> = writes
+    let mut lists: Vec<HostList> = writes
         .iter()
         .map(|ranges| {
             let list = host.new_list().unwrap();
@@ -171,13 +172,24 @@ fn run_writes(
             list
         })
         .collect();
+    // `beside`: a list that writes nothing copied back follows, and the
+    // copies run ahead of it (`copyback::Places`).
+    let writer = lists.len() - 1;
+    if beside {
+        let list = host.new_list().unwrap();
+        list.close();
+        lists.push(list);
+    }
     let runs: Vec<_> = lists.iter().collect();
-    let behind = copyback::behind(host, &runs, number, &mut Vec::new()).expect("readback commands");
+    let places = copyback::Places { objects: beside.then_some(writer), textures: None };
+    let behind = |at| copyback::behind(host, &runs, places, at, number, &mut Vec::new());
+    let copies = behind(places.objects).expect("readback commands");
+    assert!(!beside || behind(None).is_none(), "what was copied among the lists is not copied again behind them");
     let mut commands: Vec<_> = lists.iter().map(|l| Some(l.list.cast().unwrap())).collect();
-    commands.push(Some(behind));
+    commands.insert(writer + 1, Some(copies));
     gpu_finished(host, queue, &commands);
     after_gpu();
-    lists.last().unwrap().land_readbacks_for_test();
+    lists[writer].land_readbacks_for_test();
 }
 
 const COUNTERS: [usize; 6] = [COPY_BYTES, LANDED_BYTES, BUFFERS, COPIES, LANDED, GONE];
@@ -243,7 +255,7 @@ fn compare_full_object(
     locked(rb, true);
     let list = host.new_list().unwrap();
     list.close();
-    let behind = copyback::behind(host, &[&list], number, &mut Vec::new())
+    let behind = copyback::behind(host, &[&list], copyback::Places::default(), None, number, &mut Vec::new())
         .expect("full-object diagnostic compare");
     gpu_finished(
         host,
@@ -286,10 +298,11 @@ fn readback_write_ranges_on_hardware() {
     joined_expected[..16].fill(0x42);
     joined_expected[..4].copy_from_slice(&HEADWORD);
 
-    for (i, (name, writes, wanted, cpu_range, bytes)) in [
+    for (i, (name, writes, beside, wanted, cpu_range, bytes)) in [
         (
             "disjoint writes in one list",
             same_list,
+            false,
             &gap_expected,
             4..TAIL,
             8,
@@ -297,6 +310,15 @@ fn readback_write_ranges_on_hardware() {
         (
             "disjoint writes across two lists",
             two_lists,
+            false,
+            &gap_expected,
+            4..TAIL,
+            8,
+        ),
+        (
+            "writes across two lists, copied back ahead of a third",
+            two_lists,
+            true,
             &gap_expected,
             4..TAIL,
             8,
@@ -304,6 +326,7 @@ fn readback_write_ranges_on_hardware() {
         (
             "overlapping and adjacent writes",
             joined,
+            false,
             &joined_expected,
             16..SIZE,
             16,
@@ -318,7 +341,7 @@ fn readback_write_ranges_on_hardware() {
         let seq = rb.seq.load(Relaxed);
         let before = counts();
         let number = 2 * i as u64 + 1;
-        run_writes(host, &queue, &shadow, writes, number, || {
+        run_writes(host, &queue, &shadow, writes, beside, number, || {
             assert_eq!(rb.in_air.lock().unwrap().len(), 1);
             guest.fill(cpu_range, 0x7e)
         });
@@ -358,7 +381,7 @@ fn readback_write_ranges_on_hardware() {
     let before = counts();
     let seq = old_rb.seq.load(Relaxed);
     let mut new = None;
-    run_writes(host, &queue, &old, same_list, 7, || {
+    run_writes(host, &queue, &old, same_list, false, 9, || {
         assert_eq!(old_rb.in_air.lock().unwrap().len(), 1);
         guest.release();
         guest.fill(0..SIZE, 0xa5);

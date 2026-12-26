@@ -41,6 +41,7 @@ function mod(id: string, over: Partial<ModStatus> = {}): ModStatus {
 const report = (mods: ModStatus[]): ModsReport => ({
   folder: 'C:/game/mods',
   mods,
+  imported: [],
   others: [],
   profiles: { active: 'Default', saved: ['Photos'], pending: false },
 })
@@ -50,6 +51,8 @@ function setup(
     modsStatus?: Commands['modsStatus']
     installMod?: Commands['installMod']
     removeMod?: Commands['removeMod']
+    importMod?: Commands['importMod']
+    adoptMod?: Commands['adoptMod']
     checkModRelease?: Commands['checkModRelease']
     modProfile?: Commands['modProfile']
     processActive?: boolean
@@ -73,6 +76,8 @@ function setup(
       (() => Promise.resolve({ report: report([mod('ready', { state: 'installed' })]), kept: [] as string[] })),
   )
   const removeMod = vi.fn(over.removeMod ?? (() => Promise.resolve({ report: report([mod('ready')]), kept: [] })))
+  const importMod = vi.fn(over.importMod ?? (() => Promise.resolve({ report: report([]), kept: [] as string[] })))
+  const adoptMod = vi.fn(over.adoptMod ?? (() => Promise.resolve({ report: report([]), kept: [] as string[] })))
   const openModPage = vi.fn(() => Promise.resolve())
   const checkModRelease = vi.fn(over.checkModRelease ?? (() => Promise.resolve({ tag: 'v2', newer: true })))
   const switchMods = vi.fn((_exe: string, _files: string[], on: boolean) =>
@@ -83,7 +88,17 @@ function setup(
   const config = testConfig()
   if (over.leonidaExe !== undefined) config.paths.leonidaExe = over.leonidaExe
   const store = new ModsStore({
-    commands: { modsStatus, installMod, removeMod, openModPage, checkModRelease, switchMods, modProfile },
+    commands: {
+      modsStatus,
+      installMod,
+      removeMod,
+      importMod,
+      adoptMod,
+      openModPage,
+      checkModRelease,
+      switchMods,
+      modProfile,
+    },
     events,
     config: () => config,
     processActive: () => over.processActive ?? false,
@@ -95,6 +110,8 @@ function setup(
     modsStatus,
     installMod,
     removeMod,
+    importMod,
+    adoptMod,
     openModPage,
     checkModRelease,
     switchMods,
@@ -113,6 +130,37 @@ describe('ModsStore', () => {
     await s.store.refresh()
     expect(s.modsStatus).toHaveBeenCalledWith('C:/game/leonida.exe')
     expect(s.store.report?.mods.map((m) => m.id)).toEqual(['ready', 'soon'])
+  })
+
+  test('an import says what stayed because it was changed; one that is no longer what was shown says so', async () => {
+    const s = setup({ importMod: () => Promise.resolve({ report: report([]), kept: ['Tool/mine.dds'] }) })
+    expect(await s.store.import('Tool', 'abc')).toBe(true)
+    expect(s.importMod).toHaveBeenCalledWith('C:/game/leonida.exe', 'abc')
+    const body = 'Kept because they changed since the install: Tool/mine.dds'
+    expect(s.notify).toHaveBeenLastCalledWith({ tone: 'info', title: 'Tool imported.', body })
+
+    const refused = () => Promise.reject(new BackendError('import_mod', '[mod-changed] This is no longer'))
+    const t = setup({ importMod: refused })
+    expect(await t.store.import('Tool', 'abc')).toBe(false)
+    expect(t.notify.mock.lastCall![0]).toMatchObject({ tone: 'error', title: 'Tool was not imported.' })
+    expect(t.notify.mock.lastCall![0].body).toMatch(/^The file or the mods folder changed/)
+    // What is in the folder now is read again.
+    expect(t.modsStatus).toHaveBeenCalledOnce()
+  })
+
+  test('an imported mod is removed by its id, as the others are; one put there by hand is handed over', async () => {
+    const imported = { id: 'import-tool', name: 'Tool', version: '', from: 'Tool.zip', size: 1, files: ['Tool.dll'] }
+    const rest = { off: false, changed: [], needs: [], missingNeeds: [] }
+    const s = setup({
+      modsStatus: () => Promise.resolve({ ...report([]), imported: [{ ...imported, ...rest }] }),
+    })
+    await s.store.refresh()
+    await s.store.remove('import-tool')
+    expect(s.removeMod).toHaveBeenCalledWith('C:/game/leonida.exe', 'import-tool')
+    expect(s.notify.mock.lastCall![0]).toMatchObject({ tone: 'info', title: 'Tool removed.' })
+    await s.store.adopt('Mine.dll', ['Mine.dll'])
+    expect(s.adoptMod).toHaveBeenCalledWith('C:/game/leonida.exe', ['Mine.dll'])
+    expect(s.notify.mock.lastCall![0]).toMatchObject({ title: 'The launcher now looks after Mine.dll.' })
   })
 
   test('without leonida.exe nothing is read and nothing can change', async () => {

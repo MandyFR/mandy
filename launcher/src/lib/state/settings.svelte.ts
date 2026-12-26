@@ -47,7 +47,7 @@ function without<K extends string>(errors: Partial<Record<K, string>>, key: K): 
 }
 
 type SettingsCommands = Pick<Commands, 'saveConfig' | 'loadSettings' | 'saveSettings' | 'checkPath'> &
-  Partial<Pick<Commands, 'findGame'>>
+  Partial<Pick<Commands, 'findGame' | 'gameNear'>>
 
 /** In the player's own settings kept aside: the data folder they are of. */
 const KEPT_IN = 'data_dir'
@@ -59,6 +59,7 @@ const KEPT_IN = 'data_dir'
 export class SettingsStore {
   readonly definitions: Definition[]
   readonly #commands: SettingsCommands
+  readonly #onGameNear: ((folder: string) => void) | undefined
   readonly #defaultLaunch: LaunchOptions
 
   #config = $state<Config>() as Config
@@ -105,8 +106,10 @@ export class SettingsStore {
   /** The last change made of several settings together (a profile, the memory card's advice). */
   #change = $state<Change | null>(null)
 
-  constructor(deps: { commands: SettingsCommands }, boot: Bootstrap) {
+  /** `onGameNear`: the game was in another folder than the one chosen, and that one was taken. */
+  constructor(deps: { commands: SettingsCommands; onGameNear?: (folder: string) => void }, boot: Bootstrap) {
     this.#commands = deps.commands
+    this.#onGameNear = deps.onGameNear
     const config = structuredClone(boot.config)
     // A launch option the stored config does not have yet (saved by an older launcher) reads as its default.
     config.launch = { ...structuredClone(boot.defaultLaunch), ...config.launch }
@@ -377,7 +380,8 @@ export class SettingsStore {
 
   /**
    * A path (or the custom MFG Unlocker DLL, a launch option checked as one): the backend checks it first. The error text
-   * comes back and nothing changes when it is refused; null when it is kept.
+   * comes back and nothing changes when it is refused; null when it is kept. A game folder without the game in it gives
+   * way to the one with the whole game near it, if there is one.
    */
   async setPath(key: keyof Paths | 'mfgUnlocker', value: string): Promise<string | null> {
     const change = this.#setPath(key, value)
@@ -394,6 +398,8 @@ export class SettingsStore {
     // The same path is asked about again only while it stands refused: it may have been fixed on disk since.
     const refused = key !== 'mfgUnlocker' && (key in this.#editErrors || key in this.#savedErrors)
     if (value === previous && !refused) return null
+    const near = key === 'gameDir' ? await this.#gameNear(value) : null
+    if (near !== null) value = near
     try {
       await this.#commands.checkPath(key, value)
     } catch (error) {
@@ -418,7 +424,18 @@ export class SettingsStore {
       this.#change = null
       await this.loadValues()
     }
+    if (near !== null) this.#onGameNear?.(near)
     return null
+  }
+
+  /** Where the whole game is, when it is near `folder` and not in it. */
+  async #gameNear(folder: string): Promise<string | null> {
+    try {
+      return (await this.#commands.gameNear?.($state.snapshot(this.#config), folder)) ?? null
+    } catch {
+      // The folder is then refused for what it is.
+      return null
+    }
   }
 
   /** The game is being looked for on this PC's drives. */

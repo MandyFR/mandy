@@ -1,10 +1,10 @@
 import type { Commands } from '../backend/commands'
-import type { BugReport, Config, SentReport } from '../backend/types'
+import type { BugReport, Config, MyReport, SentReport } from '../backend/types'
 import { messageOf } from '../util'
 import type { RunState } from './run'
 
 export interface ReportDeps {
-  commands: Pick<Commands, 'prepareReport' | 'sendReport' | 'saveReport'>
+  commands: Pick<Commands, 'prepareReport' | 'sendReport' | 'saveReport' | 'myReports' | 'myReportsSeen'>
   config: () => Config
   diagnostic: () => boolean
   /** Settings still being written: the report says the ones the player has. */
@@ -31,8 +31,9 @@ export class ReportStore {
   #number = $state<number | null>(null)
   #saved = $state<string | null>(null)
   #sentFor = $state.raw<Failed | null>(null)
+  #mine = $state.raw<MyReport[]>([])
+  #view = $state<'new' | 'mine'>('new')
   said = $state('')
-  reply = $state('')
   /** Counts the openings: an answer to an earlier one is not this one's. */
   #turn = 0
   readonly #deps: ReportDeps
@@ -68,7 +69,7 @@ export class ReportStore {
     return this.#outcome
   }
 
-  /** Which report of its bug it was, once it arrived. */
+  /** Its number, by which the player finds it, once it arrived. */
   get number(): number | null {
     return this.#number
   }
@@ -83,9 +84,47 @@ export class ReportStore {
     return this.#sentFor === run
   }
 
+  /** The reports this player sent, the newest first. */
+  get mine(): MyReport[] {
+    return this.#mine
+  }
+
+  /** How many of them the team did something of since the player last looked. */
+  get news(): number {
+    return this.#mine.filter((report) => report.news).length
+  }
+
+  /** What the window shows: a new report, or those already sent. */
+  get view(): 'new' | 'mine' {
+    return this.#view
+  }
+
+  /** Reads them, and with `ask` where the team is with them: at the start, and as the window opens. Never rejects. */
+  async follow(ask: boolean): Promise<void> {
+    try {
+      this.#mine = await this.#deps.commands.myReports(ask)
+    } catch {
+      // Those already read stay.
+    }
+    if (this.#open && this.#view === 'mine') await this.#looked()
+  }
+
+  /** The player looks at them: what is new of them stays marked until the window closes. */
+  async #looked(): Promise<void> {
+    if (this.news > 0) await this.#deps.commands.myReportsSeen().catch(() => {})
+  }
+
+  turnTo(view: 'new' | 'mine'): void {
+    this.#view = view
+    if (view === 'mine') void this.#looked()
+  }
+
   /** Opens the window on `crash`, or on a report made by hand, and makes the report. Never rejects. */
   async show(crash: Failed | null): Promise<void> {
     if (this.#sending) return
+    // Somebody who comes back to a report that has news came for it.
+    this.turnTo(crash === null && this.news > 0 ? 'mine' : 'new')
+    if (crash === null && this.#mine.length > 0) void this.follow(true)
     const turn = ++this.#turn
     this.#open = true
     this.#about = crash
@@ -112,12 +151,13 @@ export class ReportStore {
     this.#outcome = null
     this.#saved = null
     try {
-      const sent = await this.#deps.commands.sendReport(this.said, this.reply)
+      const sent = await this.#deps.commands.sendReport(this.said)
       this.#outcome = sent.kind
       if (sent.kind === 'sent') {
         this.#number = sent.number
         this.#sentFor = this.#about
         this.said = ''
+        void this.follow(false)
       }
     } catch {
       this.#outcome = 'error'
@@ -129,7 +169,7 @@ export class ReportStore {
   /** Keeps it as a file, for a player whose report did not leave. */
   async save(): Promise<void> {
     try {
-      this.#saved = await this.#deps.commands.saveReport(this.said, this.reply)
+      this.#saved = await this.#deps.commands.saveReport(this.said)
     } catch (error) {
       this.#error = messageOf(error)
     }
@@ -140,5 +180,6 @@ export class ReportStore {
     if (this.#sending) return
     this.#open = false
     this.#turn += 1
+    if (this.#view === 'mine') this.#mine = this.#mine.map((report) => ({ ...report, news: false }))
   }
 }

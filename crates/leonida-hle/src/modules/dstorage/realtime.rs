@@ -44,6 +44,9 @@ pub(super) struct Batches {
     /// and to it from the title's first question in vain.
     submitted_us: Vec<u32>,
     asked_us: Vec<u32>,
+    /// The batches that ended and their microseconds from Submit, with
+    /// [`super::together`] off and on: for a run in which it goes by turns.
+    sides: [(u64, u64); 2],
 }
 
 impl Batches {
@@ -58,11 +61,34 @@ impl Batches {
     /// `asked`, if it was (microseconds, one clock).
     pub(super) fn ended(&mut self, now: u64, submitted: u64, asked: Option<u64>) {
         self.done += 1;
+        self.end_on(super::together::on(), now.saturating_sub(submitted));
         for (times, from) in [(&mut self.submitted_us, Some(submitted)), (&mut self.asked_us, asked)] {
             if let Some(from) = from.filter(|_| times.len() < MOST) {
                 times.push(u32::try_from(now.saturating_sub(from)).unwrap_or(u32::MAX));
             }
         }
+    }
+
+    fn end_on(&mut self, together: bool, us: u64) {
+        let side = &mut self.sides[usize::from(together)];
+        *side = (side.0 + 1, side.1 + us);
+    }
+
+    /// What batches took with that switch and without it; nothing where it did
+    /// not go by turns.
+    fn by_turns(&self) -> String {
+        let [without, with] = self.sides;
+        if without.0 == 0 || with.0 == 0 {
+            return String::new();
+        }
+        let mean = |(n, us): (u64, u64)| us as f64 / n as f64 / 1e3;
+        format!(
+            "; from its Submit to done on average {:.1} ms without LEONIDA_DSTORAGE_TOGETHER (of {}), {:.1} with it (of {})",
+            mean(without),
+            without.0,
+            mean(with),
+            with.0
+        )
     }
 
     /// The counts since the last line, where it is time to say them: by the
@@ -79,11 +105,12 @@ impl Batches {
         if self.reads + self.done == 0 {
             return;
         }
+        let turns = self.by_turns();
         let [submitted, asked] = [&mut self.submitted_us, &mut self.asked_us].map(|times| spread(times));
         tracing::info!(
             "dstorage: real-time batches over {:.1} s (LEONIDA_DSTORAGE_RING_ORDER={}): {} done, {} reads of {:.1} MB, \
              {} of them ahead of their turn for a batch the title waited for; from its Submit to done {submitted}; from \
-             its first question in vain to done {asked}",
+             its first question in vain to done {asked}{turns}",
             past.as_secs_f64(),
             u8::from(ring_order),
             self.done,
@@ -140,5 +167,18 @@ mod tests {
         let mut us: Vec<u32> = (1..=20).rev().map(|ms| ms * 1000).collect();
         assert_eq!(spread(&mut us), "10.0 ms median, 19.0 at 95 %, 20.0 the longest (of 20)");
         assert_eq!(spread(&mut []), "none");
+    }
+
+    #[test]
+    fn a_switch_that_goes_by_turns_has_its_batches_told_apart() {
+        let mut batches = Batches::default();
+        batches.end_on(false, 10_000);
+        assert_eq!(batches.by_turns(), "");
+        batches.end_on(true, 4_000);
+        batches.end_on(true, 8_000);
+        assert_eq!(
+            batches.by_turns(),
+            "; from its Submit to done on average 10.0 ms without LEONIDA_DSTORAGE_TOGETHER (of 1), 6.0 with it (of 2)"
+        );
     }
 }

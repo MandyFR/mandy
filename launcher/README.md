@@ -25,9 +25,13 @@ generation during benchmarks. The history and notes are stored locally.
   that counts its games. `"draft": true` marks a text that still has to be read over: take it out once it was.
 - **A message to every player**, without a release: [docs/launcher-message.md](../docs/launcher-message.md).
 - **How many people play.** While a game runs the launcher tells the team's relay its version, every ten minutes, unless
-  the player turned _Count me as a player_ off (SETTINGS › Launcher). PLAY asks the same relay how many are in game now, every
-  five minutes at most while it is in view, and shows it under the headline; without that switch nothing is asked or
-  shown. `src-tauri/src/live_count.rs` has what is sent,
+  the player turned _Count me as a player_ off (SETTINGS › Launcher, or the button of the notice that says so once). PLAY
+  asks the same relay how many are in game now, every five minutes at most while it is in view, and shows it under the
+  headline; without that switch nothing is asked or shown. A player who turns it off is told of once: that somebody
+  refused, and nothing else, so that the team knows how many do; then nothing more, but once that somebody is back if
+  they turn it on again. The notice and the switch's hint say so before, in every language: **a change of what is sent
+  changes them too**. Who refused in a launcher up to 2.2.1, whose texts did not say it, is not told of.
+  `src-tauri/src/live_count.rs` has what is sent,
   [tools/live-count](../tools/live-count/README.md) the relay. A launcher that runs from where cargo built it, the
   preview (`pnpm dev:mock`) and the tests send nothing.
 

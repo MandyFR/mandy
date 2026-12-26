@@ -48,6 +48,13 @@ export const WORKERS = ['5', '6', '7', '8'] as const
 
 export const LAUNCH_FIELDS: readonly LaunchField[] = [
   {
+    key: 'engine',
+    label: 'settings.paths.engine.label',
+    hint: 'settings.paths.engine.hint',
+    control: 'segmented',
+    choices: ['usual', 'native'],
+  },
+  {
     key: 'console',
     label: 'settings.graphics.console.label',
     hint: 'settings.graphics.console.hint',

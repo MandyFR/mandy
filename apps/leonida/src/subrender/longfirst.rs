@@ -1024,7 +1024,7 @@ extern "system" fn exec(task: usize, context: usize, compute: usize) -> u64 {
     drop(raised);
     // A phase whose lists others record is still the one the frame waits for, and asks for the pass where they do.
     let (us, asks) = match &noted_lists {
-        Some(lists) => (us.max(leonida_gpu::notes::COUNTS_AS_US), lists.asks()),
+        Some(lists) => (lists.counts_as(us), lists.asks()),
         None => (us, false),
     };
     drop(noted_lists);

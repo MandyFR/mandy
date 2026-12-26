@@ -11,6 +11,9 @@
     vcruntime140.dll, vcruntime140_1.dll, msvcp140.dll   Microsoft's Visual C++ runtime, only with -Runtime
     shader-replace/...   the compiled replacement shaders (-ShaderReplace, target\shader-replace of the build), which
                          the game loads from shader-replace beside leonida.exe (LEONIDA_SHADER_REPLACE=0 reads none)
+    native/...           the native engine's programs, only with -Native: leonida-native.exe, leonida_native.dll,
+                         make-pack.exe and D3D12/D3D12Core.dll, as scripts\build_native.ps1 leaves them. Without them the
+                         launcher does not offer that engine
     LICENSE              the project's licence (-License, the repository's LICENSE by default)
   Nothing else goes in: no game data, no config, no other file.
 
@@ -45,6 +48,8 @@ param(
   [string] $License,
   # A folder holding vcruntime140.dll, vcruntime140_1.dll and msvcp140.dll; without it the DLLs are left out.
   [string] $Runtime,
+  # The folder scripts\build_native.ps1 filled: the native engine's programs.
+  [string] $Native,
   [string] $Version = '2.1.0'
 )
 
@@ -114,6 +119,23 @@ if ($Runtime) {
   }
 }
 # release-entries-end
+# native-entries-begin
+if ($Native) {
+  if (-not (Test-Path -LiteralPath $Native -PathType Container)) { throw "-Native folder not found: $Native" }
+  foreach ($file in @('native/leonida-native.exe', 'native/leonida_native.dll', 'native/make-pack.exe', 'native/D3D12/D3D12Core.dll')) {
+    $entries[$file] = Get-InputFile (Join-Path $Native $file.Substring(7)) "-Native $file"
+  }
+  # Whose work it is made from, and the licences of the code of others in it.
+  $source = Join-Path $PSScriptRoot '..\..\native'
+  $entries['licenses/native/NOTICE.md'] = Get-InputFile (Join-Path $source 'NOTICE.md') 'native\NOTICE.md'
+  foreach ($of in @('libdeflate-1.27', 'opus-1.5.2')) {
+    $entries["licenses/native/$of-COPYING.txt"] = Get-InputFile (Join-Path $source "third-party\$of\COPYING") "$of's COPYING"
+  }
+  $entries['licenses/native/nis-LICENSE.txt'] = Get-InputFile (Join-Path $source 'crates\leonida-native-pc\shaders\nis\LICENSE.txt') "NIS's LICENSE.txt"
+} else {
+  Write-Warning 'No -Native: this release is without the native engine, and its launcher does not offer it'
+}
+# native-entries-end
 
 # The compiled replacement shaders, under shader-replace/ as the game looks for them beside leonida.exe (the updater
 # takes any file under shader-replace/), then the licence.
@@ -133,6 +155,22 @@ $entries['LICENSE'] = Get-InputFile $License '-License'
 # The notices of the third-party code built into leonida.exe (libraries under MIT, Apache-2.0, BSD and the like),
 # under licenses/ where the updater takes any file.
 $entries['licenses/THIRD-PARTY-NOTICES.txt'] = Get-InputFile (Join-Path $PSScriptRoot '..\..\THIRD-PARTY-NOTICES.txt') 'THIRD-PARTY-NOTICES.txt'
+
+# A program says where its source lay when nothing takes that out (--remap-path-prefix), and with it the name of the
+# Windows account of whoever built it: in letters of one byte or of two, with either slash.
+function Assert-NoBuilder([string] $Name, [string] $Path) {
+  $latin = [System.Text.Encoding]::GetEncoding(28591)
+  $held = $latin.GetString([System.IO.File]::ReadAllBytes($Path))
+  $folder = $env:USERPROFILE.TrimEnd('\')
+  foreach ($form in @($folder, $folder.Replace('\', '/'), $folder.Replace('\', '\\'))) {
+    foreach ($encoding in @([System.Text.Encoding]::UTF8, [System.Text.Encoding]::Unicode)) {
+      if ($held.IndexOf($latin.GetString($encoding.GetBytes($form)), [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        throw "$Name holds the path of the builder's own folder: build it again with --remap-path-prefix (scripts\build_dist_pgo.ps1 and scripts\build_native.ps1 have them)"
+      }
+    }
+  }
+}
+foreach ($name in @($entries.Keys | Where-Object { $_ -match '\.(exe|dll)$' })) { Assert-NoBuilder $name $entries[$name] }
 
 # Two different inputs, never one file under two names (a launcher given as -Leonida, say).
 $sources = @($entries.Values | ForEach-Object { $_.ToLowerInvariant() })

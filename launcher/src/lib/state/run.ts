@@ -34,7 +34,13 @@ export type RunState =
       said?: string
       /** Why the graphics card was lost, in DXGI's name for it. */
       removed?: string
+      /** By how much that card's clocks were raised, core and memory. */
+      raisedClocks?: string
       nvidiaCompiler?: true
+      /** The part of the graphics card's driver it crashed in. */
+      driver?: string
+      /** The native engine played. */
+      native?: true
       /** The start was refused (by the backend, or the settings could not be saved first): the game never opened. */
       refused?: true
     }
@@ -119,7 +125,10 @@ function reduceStatus(state: RunState, status: ProcessStatus): RunState {
           ...(status.reportable ? { reportable: true as const } : {}),
           ...(status.said ? { said: status.said } : {}),
           ...(status.removed ? { removed: status.removed } : {}),
+          ...(status.raisedClocks ? { raisedClocks: status.raisedClocks } : {}),
           ...(status.nvidiaCompiler ? { nvidiaCompiler: true as const } : {}),
+          ...(status.driver ? { driver: status.driver } : {}),
+          ...(status.native ? { native: true as const } : {}),
         }
     }
   }

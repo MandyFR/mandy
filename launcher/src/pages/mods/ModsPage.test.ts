@@ -69,6 +69,7 @@ describe('the Mods page', () => {
     )
     expect(shelves).toEqual([
       'Installed',
+      'Imported mods',
       'Other mods in the folder',
       'To install',
       'Not tried by us',
@@ -143,7 +144,7 @@ describe('the Mods page', () => {
     const title = () => within(screen.getByTestId('mod-card')).getByRole('heading').textContent
     await choose('sample-hook')
     const open = (id: string) => row(id).querySelector<HTMLButtonElement>('button.open')!
-    for (let i = 0; i < 12 && document.activeElement !== open('sample-camera'); i++) await user.tab()
+    for (let i = 0; i < 16 && document.activeElement !== open('sample-camera'); i++) await user.tab()
     expect(open('sample-camera')).toHaveFocus()
     expect(title()).toBe('Sample hook')
 
@@ -337,6 +338,7 @@ describe('the Mods page', () => {
       Promise.resolve({
         ...report,
         mods: report.mods.filter((m) => m.state === 'notInstalled'),
+        imported: [],
         others: [],
         profiles: { active: 'Default', saved: [], pending: false },
       })

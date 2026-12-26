@@ -4247,6 +4247,39 @@ pub(super) fn lane_reads(p: &Program, stage: HwStage, wave64: bool) -> [usize; 3
 }
 
 // amd-only: begin
+/// Whether some lane of the pixel program `p` can read its quad (`ds_swizzle` and DPP quad
+/// permutations, [`lane_reads`]) after a kill of the program: the mask operation that takes the
+/// killed lanes out of the live mask an `s_wqm` reads ([`crate::structure::live_quad_sources`]),
+/// with the SCC its branch asks.
+pub(super) fn reads_quad_behind_a_kill(p: &Program) -> bool {
+    let live = crate::structure::live_quad_sources(p);
+    let kill = |i: &Inst| i.write(Reg::Scc).is_some() && i.writes.iter().any(|&(r, v)| matches!(r, Reg::S(_)) && live.contains(&v));
+    let read = |i: &Inst| match &i.fields {
+        Fields::Ds { offset0, offset1, .. } => i.name() == "ds_swizzle_b32" && quad_swizzle(u32::from(*offset0) | u32::from(*offset1) << 8),
+        Fields::Valu(v) => matches!(v.dpp, Some(Dpp::Row { ctrl: 0..=0xFF, .. })),
+        _ => false,
+    };
+    let mut seen = vec![false; p.blocks.len()];
+    let mut work = Vec::new();
+    for b in &p.blocks {
+        let Some(at) = b.insts.iter().position(kill) else { continue };
+        if b.insts[at..].iter().any(read) {
+            return true;
+        }
+        work.extend(b.exit.successors());
+    }
+    while let Some(b) = work.pop() {
+        if std::mem::replace(&mut seen[b], true) {
+            continue;
+        }
+        if p.blocks[b].insts.iter().any(read) {
+            return true;
+        }
+        work.extend(p.blocks[b].exit.successors());
+    }
+    false
+}
+
 /// Whether a compute program of these instructions hands data from thread to thread
 /// through views ([`super::amd::COHERENT_VIEWS`]): it has a group barrier, a view read
 /// and a view write or atomic (buffer or image instructions).
@@ -4872,6 +4905,12 @@ impl<'a> Lower<'a> {
             if sized {
                 s.wave_size = Some(wave);
             }
+            // option-only: begin
+            // (a program that does not mind the width, on a Radeon it was faster on in the console's: `amd::WHOLE_WAVES`)
+            if !sized && group.is_multiple_of(64) && super::amd::whole_waves(super::by_hash::current_hash()) {
+                s.wave_size = Some(64);
+            }
+            // option-only: end
         }
         let mut no_barrier = HashSet::new();
         let (mut mesh_mode, mut mesh_plan, mut mesh_class) = (MeshExact::Off, None, None);
@@ -7127,6 +7166,28 @@ impl<'a> Lower<'a> {
         Ok(if high { y } else { x })
     }
 
+    // option-only: begin
+    /// `first`, the first set bit of the dword `low` that `of` (operand of `inst`) reads, where `of` is a lane mask of a
+    /// console wave of 32 lanes and the host may run the program in waves of 64 ([`MaskData::Host`], a Radeon's pixel
+    /// programs): the first lane of the whole host wave, looked for in the ballot's upper dword once the lower has none
+    /// ([`super::amd::UPPER_LANES`]).
+    fn first_of_both_halves(&mut self, inst: &Inst, of: Option<&Operand>, low: V, first: V) -> V {
+        if self.mask_data != MaskData::Host || self.x.native.wave64 || !super::amd::upper_lanes() {
+            return first;
+        }
+        let Some(&Operand::Scalar { code, .. }) = of else { return first };
+        let Some(high) = inst.read(Reg::S(code)).and_then(|mask| self.ballots.get(&mask)).map(|of| of.1) else {
+            return first;
+        };
+        let c = self.cur;
+        let (zero, k32) = (self.s.m.i32(0), self.s.m.i32(32));
+        let above = self.s.op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 32, &[high]);
+        let above = self.s.m.bin(c, Bin::Add, above, k32);
+        let some = self.s.m.cmp(c, pred::NE, low, zero);
+        self.s.m.select(c, some, first, above)
+    }
+
+    // option-only: end
     // ---- operands ----
 
     fn operand(&mut self, inst: &Inst, op: &Operand) -> Result<V, Why> {
@@ -10941,6 +11002,9 @@ impl<'a> Lower<'a> {
                 let r = self
                     .s
                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, op, &[a]);
+                // option-only: begin
+                let r = if op == 32 { self.first_of_both_halves(inst, src.first(), a, r) } else { r };
+                // option-only: end
                 (r, None)
             }
             "s_bfe_u32" | "s_bfe_i32" => {
@@ -15830,6 +15894,15 @@ impl<'a> Lower<'a> {
         let (op, ty) = rest.rsplit_once('_').ok_or("a compare")?;
         let c = self.cur;
         let r = match ty {
+            // option-only: begin
+            // (one test of the bits for a constant mask, when `LEONIDA_CLASS_BITS` asks: [`super::class_bits`])
+            "f32" if let Some(compare) = super::class_bits::compare(inst.name(), &inst.fields) => {
+                let x = self.fsrc(inst, 0)?;
+                let x = self.as_int(x);
+                self.s.m.note_class_input(x);
+                super::class_bits::test(&mut self.s.m, c, x, compare)
+            }
+            // option-only: end
             "f32" | "f16" if op == "class" => {
                 // Bit k of src1 tests class k: signalling NaN, quiet NaN,
                 // -inf, -normal, -denormal, -0, +0, +denormal, +normal, +inf.
@@ -21682,6 +21755,53 @@ mod walked_tests {
     }
 }
 
+// option-only: begin
+/// `LEONIDA_CLASS_BITS` ([`super::class_bits`]) in a whole program.
+#[cfg(test)]
+mod class_bits_tests {
+    use super::int_image_load_tests::{dxil_records, image_load_2d, lower_image_load_cs_with};
+
+    /// `v_cmp_class_f32 vcc, v1, mask` and `v_cndmask_b32 v0, v2, v3, vcc`, with the switch `on` or not: the binary
+    /// operations, compares and selects of the DXIL, and the DXIL.
+    fn lowered(on: bool, mask: u32) -> ([usize; 3], Vec<u8>) {
+        let body = [
+            0x35 << 26 | 0x088 << 16 | 106,
+            255 << 9 | (256 + 1),
+            mask,
+            0x01 << 25 | 3 << 9 | (256 + 2),
+        ];
+        super::super::class_bits::TEST_ON.set(Some(on));
+        let dxil = lower_image_load_cs_with(image_load_2d(7, 1, 16, 1), &body).dxil;
+        super::super::class_bits::TEST_ON.set(None);
+        let mut n = [0; 3];
+        dxil_records(&dxil, |blk, code, _| {
+            // FUNCTION_BLOCK: INST_BINOP, INST_CMP2, INST_VSELECT
+            if blk == Some(12)
+                && let Some(k) = [2, 28, 29].iter().position(|&c| c == code)
+            {
+                n[k] += 1;
+            }
+        });
+        (n, dxil)
+    }
+
+    #[test]
+    fn a_constant_mask_takes_one_and_and_one_compare() {
+        for mask in [0x204, 0x003, 0x1F8, 0x207] {
+            let ((off, _), (on, dxil)) = (lowered(false, mask), lowered(true, mask));
+            println!("{mask:#x}: {off:?} operations, compares, selects; {on:?} with the switch on");
+            assert!(on.iter().sum::<usize>() + 10 < off.iter().sum(), "{mask:#x}: {off:?} {on:?}");
+            use super::super::validator::Validator;
+            if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+                v.validate(&mut dxil.clone()).expect("valid");
+            }
+        }
+        // Another mask: the generic form, on or off.
+        assert_eq!(lowered(true, 0x200), lowered(false, 0x200));
+    }
+}
+
+// option-only: end
 /// A cube sampled with explicit gradients by gradients ([`cube_grad_sample`]): the gradients
 /// made of the console's face gradients ([`cube_face_gradient_in`]), run on the CPU, project
 /// back to them on the face the host picks, and the lowering takes `sampleGrad` only with the

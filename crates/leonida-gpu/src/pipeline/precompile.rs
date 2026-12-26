@@ -93,18 +93,19 @@ const NAMING_SOURCES: [&[u8]; 3] = [include_bytes!("host.rs"), include_bytes!("s
 /// names the blobs otherwise, its translation unchanged, makes the first start go over the list again before the
 /// title (Mandy's marks followed the translation and the driver alone).
 ///
-/// Another where the static samplers have their places under Wine (NVIDIA): the names hold them there. To be asked with
-/// the device made.
+/// Another where the static samplers have their places under Wine (NVIDIA), and where the mesh pipelines are drawn
+/// without conservative rasterization (`super::plain_raster`): the names hold both there. To be asked with the device made.
 pub fn naming() -> String {
-    naming_with(sources(), super::samplers::claimed())
+    naming_with(sources(), super::samplers::claimed(), super::plain_raster::on())
 }
 
-fn naming_with(sources: &str, places_under_wine: bool) -> String {
-    if places_under_wine {
-        naming_of([sources.as_bytes(), b"static samplers' places under Wine"].into_iter())
-    } else {
-        sources.to_owned()
+fn naming_with(sources: &str, places_under_wine: bool, plain_raster: bool) -> String {
+    let places: Option<&[u8]> = places_under_wine.then_some(b"static samplers' places under Wine");
+    let raster: Option<&[u8]> = plain_raster.then_some(b"mesh pipelines without conservative rasterization");
+    if places.is_none() && raster.is_none() {
+        return sources.to_owned();
     }
+    naming_of([Some(sources.as_bytes()), places, raster].into_iter().flatten())
 }
 
 /// The hash of [`NAMING_SOURCES`], or the one it is taken for ([`AS_BEFORE`]).
@@ -115,8 +116,9 @@ fn sources() -> &'static str {
 
 /// The hash of [`NAMING_SOURCES`] with the static samplers' places under Wine, and the one of 2.2.1 it is taken for: but
 /// for what [`naming`] says of those places, both name every blob alike, and nobody's list is to be gone over again. A
-/// later change of one of the files gives a hash that is not here, as it should; this and [`as_before`] can then go.
-const AS_BEFORE: (&str, &str) = ("7c3b9cdcba32", "1a95a0b46c99");
+/// later change of one of the files gives a hash that is not here, and `the_naming_files_hash_is_settled` fails until
+/// somebody says whether the names changed with it.
+const AS_BEFORE: (&str, &str) = ("2155c4dfe843", "1a95a0b46c99");
 
 fn as_before(hash: String) -> String {
     if hash == AS_BEFORE.0 { AS_BEFORE.1.to_owned() } else { hash }
@@ -139,8 +141,23 @@ fn naming_of<'a>(parts: impl Iterator<Item = &'a [u8]>) -> String {
 /// is), 12 hex digits. The first start's note follows it after [`naming`]: a package update that changes only them
 /// names the replaced programs' blobs otherwise and makes the first start go over the list again before the title.
 /// Asked after the replacements are opened (`super::known::use_translations`).
+///
+/// And the translation's forms that take some programs only (`leonida_shader::emit::amd::forms_by_program`), a Radeon's
+/// alone: a version that has another of them changes no program's key but those, and the first start looks at the list
+/// again for these.
 pub fn replacements() -> String {
-    blake3::hash(&crate::shader_replace::identity()).to_hex()[..12].to_owned()
+    id_of(&crate::shader_replace::identity(), &leonida_shader::emit::amd::forms_by_program())
+}
+
+/// [`replacements`] of the replacements `in_use` and the forms `by_program`, of which those that are on count: with none,
+/// the replacements' own id.
+fn id_of(in_use: &[u8; 32], by_program: &[(&str, bool)]) -> String {
+    let mut id = blake3::Hasher::new();
+    id.update(in_use);
+    for (name, _) in by_program.iter().filter(|form| form.1) {
+        id.update(name.as_bytes());
+    }
+    id.finalize().to_hex()[..12].to_owned()
 }
 
 /// The most compiles this PC's memory lets run at once, as the game caps its own workers: the precompile caps its
@@ -234,6 +251,18 @@ impl Worker<'_> {
 mod tests {
     use super::*;
 
+    /// The id says something of the forms by program only where one is on, which is on a Radeon alone: every other card's
+    /// is that of the replacements, as before there were such forms.
+    #[test]
+    fn the_forms_by_program_are_in_the_id_only_where_one_is_on() {
+        let in_use = [7; 32];
+        let plain = blake3::hash(&in_use).to_hex()[..12].to_owned();
+        assert_eq!(id_of(&in_use, &[]), plain);
+        assert_eq!(id_of(&in_use, &[("A", false), ("B", false)]), plain);
+        let ids = [(true, false), (false, true), (true, true)].map(|(a, b)| id_of(&in_use, &[("A", a), ("B", b)]));
+        assert!(ids.iter().all(|id| *id != plain) && ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2], "{ids:?}");
+    }
+
     /// The first worker goes on whatever the memory; one held back stops waiting once nothing is left to do.
     #[test]
     fn the_first_of_a_precompile_never_waits_and_the_others_never_past_the_end() {
@@ -304,17 +333,35 @@ mod tests {
         assert_eq!(now, naming_of(crlf.iter().map(Vec::as_slice)), "CRLF line ends");
     }
 
+    /// Somebody has said what the naming files' hash means for the players: the last version's own, or taken for it
+    /// ([`AS_BEFORE`]). One of the files changed and nobody looked, and every first start goes over its whole list,
+    /// be it for a comment.
+    #[test]
+    fn the_naming_files_hash_is_settled() {
+        let now = naming_of(NAMING_SOURCES.iter().copied());
+        let (taken, published) = AS_BEFORE;
+        assert!(
+            now == taken || now == published,
+            "host.rs, samplers.rs or library.rs changed: their hash is {now}, and AS_BEFORE takes {taken} for the last \
+             version's, {published}. If they still name every blob alike: AS_BEFORE = (\"{now}\", \"{published}\"). If \
+             not: (\"{now}\", \"{now}\"), and every first start goes over its list again."
+        );
+    }
+
     /// What 2.2.1 made stays made but where the static samplers have their places under Wine, whose list is gone over
     /// again once; sources changed since have a hash of their own.
     #[test]
     fn only_places_under_wine_are_another_naming_than_2_2_1s() {
         let now = as_before(AS_BEFORE.0.to_owned());
-        assert_eq!(naming_with(&now, false), "1a95a0b46c99");
-        let places = naming_with(&now, true);
+        assert_eq!(naming_with(&now, false, false), "1a95a0b46c99");
+        let places = naming_with(&now, true, false);
         assert_ne!(places, "1a95a0b46c99");
-        assert_eq!((places.len(), &places), (12, &naming_with(&now, true)));
+        assert_eq!((places.len(), &places), (12, &naming_with(&now, true, false)));
         let later = as_before("0123456789ab".to_owned());
-        assert_eq!(naming_with(&later, false), "0123456789ab");
-        assert_ne!(naming_with(&later, true), places);
+        assert_eq!(naming_with(&later, false, false), "0123456789ab");
+        assert_ne!(naming_with(&later, true, false), places);
+        // The mesh pipelines of an RX 7000 have names of their own too.
+        let raster = naming_with(&now, false, true);
+        assert!(raster.len() == 12 && raster != places && raster != "1a95a0b46c99" && raster != naming_with(&now, true, true));
     }
 }

@@ -9,6 +9,8 @@
 //! (or the component) it comes from. The one control the launcher does not have is the gauge of a setting with levels
 //! ([`Control::Level`]).
 
+mod question;
+
 use crate::font::{Atlas, Face};
 use crate::i18n::{Lang, tr_in};
 use crate::style::{Canvas, Rect, Rgba, Type, baseline, fit, mix, wrap_at_most};
@@ -258,6 +260,8 @@ pub struct MenuView {
     pub aside: Option<Aside>,
     /// Leonida: how solid the window's ground is, in percent (none: [`OPACITY_DEFAULT`]).
     pub opacity: Option<u8>,
+    /// Leonida: not the menu but a question on a card of its own: the heading and the buttons alone.
+    pub question: bool,
 }
 
 /// Leonida: a card that only tells: a title, and a name and a value each, whether it is something that is on.
@@ -767,6 +771,9 @@ pub fn paint(view: &MenuView, height: u32, fonts: &mut Type) -> Canvas {
 /// The menu painted at scale `s` ([`scale_for`]), where the bar along the bottom put its parts and where every
 /// part stands ([`Layout`]).
 pub fn paint_scaled(view: &MenuView, s: f32, fonts: &mut Type) -> (Canvas, Footer, Layout) {
+    if view.question {
+        return question::paint(view, s, fonts);
+    }
     use size::*;
     let px = |v: f32| (v * s).round().max(1.0) as u32;
     let [figure, title, label, control, control_on, hint, hint_on, key] = fonts.atlases([

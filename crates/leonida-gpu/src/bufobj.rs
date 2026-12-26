@@ -893,6 +893,7 @@ pub(crate) fn layer_writes(at: usize, len: usize) {
 /// copies.
 #[inline]
 pub(crate) fn destination(at: usize, len: usize) {
+    crate::fedchanged::card_writes(at, len);
     leave_over(at, len, Leave::CopyDest);
 }
 

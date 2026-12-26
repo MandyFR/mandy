@@ -13,9 +13,10 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
 use crate::{
+    closing,
     config::{self, Config, GAME_EXE},
     device_removed, displays,
-    live_count, playtime,
+    live_count, native_engine, playtime,
     report::{Crash, Ending},
     settings::{self, DEFAULT, SETTINGS, Values},
     stats, video_memory,
@@ -67,10 +68,18 @@ struct Status {
     unmade_why: Option<String>,
     /// Why the graphics card was lost, as DXGI names it (`device_removed.rs`).
     removed: Option<String>,
+    /// By how much the clocks of the card that was lost were raised: "+250 / +1000 MHz", core and memory.
+    raised_clocks: Option<String>,
     /// It crashed in the shader compiler of NVIDIA's driver.
     nvidia_compiler: bool,
+    /// The part of the graphics card's driver it crashed in: `nvgpucomp64.dll`.
+    driver: Option<String>,
     /// PLAY only: DLSS's frame generation was on and made no picture in all this game ([`generated_none`]).
     generated_none: bool,
+    /// PLAY only: the native engine plays, or played.
+    native: bool,
+    /// PLAY only: why the usual engine plays although the native one was asked for, in leonida.exe's words.
+    native_unused: Option<String>,
 }
 
 /// The cause of a failed run, as a code the interface words itself (the English message stays in `message`).
@@ -121,6 +130,38 @@ struct Active {
     kind: Option<Kind>,
     child: Option<Child>,
     cancelled: bool,
+    /// The game was asked to close ([`closing::ask`]): it ends by itself, or is ended once that took too long.
+    asked: Option<Asked>,
+    /// With the native engine, whose game is a program below leonida.exe.
+    family: Option<closing::Family>,
+}
+
+/// A game that was asked to close.
+#[derive(Clone, Copy)]
+struct Asked {
+    at: Instant,
+    /// How long it may take.
+    within: Duration,
+}
+
+impl Active {
+    /// Ends the game that was asked to close and did not in time: the time it had, when it did so.
+    fn end_if_late(&mut self, now: Instant) -> Result<Option<Duration>> {
+        let Some(asked) = self.asked.filter(|asked| now.saturating_duration_since(asked.at) >= asked.within) else {
+            return Ok(None);
+        };
+        self.asked = None;
+        if let Some(child) = self.child.as_mut()
+            && child.try_wait()?.is_none()
+        {
+            if let Some(family) = &self.family {
+                family.end();
+            }
+            child.kill().context("Stopping leonida.exe")?;
+            return Ok(Some(asked.within));
+        }
+        Ok(None)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -242,6 +283,12 @@ pub(crate) fn resolve_runtime_dir(root: &Path, game_dir: &Path, subdir: &str, ma
     [root.join(subdir), game_dir.join("bin").join(subdir)]
         .into_iter()
         .find(|dir| dir.join(marker).is_file())
+}
+
+/// The folder of Intel's XeSS DLLs: the one with its frame generation, which looks nowhere else, or with its upscaler
+/// alone, which the game also finds in the `xess` folder beside leonida.exe.
+fn xess_dir(root: &Path, game_dir: &Path) -> Option<PathBuf> {
+    ["libxess_fg.dll", "libxess.dll"].into_iter().find_map(|dll| resolve_runtime_dir(root, game_dir, "xess", dll))
 }
 
 /// What PLAY says to the game for DLSS 5 (Neural Rendering): LEONIDA_DLSS_NR_DIR, the folder of `nvngx_dlssnr.dll`
@@ -439,14 +486,17 @@ fn online_reads(set: Option<std::ffi::OsString>) -> std::ffi::OsString {
     set.filter(|value| !value.is_empty()).unwrap_or_else(|| "1".into())
 }
 
-/// The lighting's lists recorded by a thread more, which the game turns on by the processor. It was played on NVIDIA cards
-/// alone before 2.2.1: on another card PLAY says no, until it has been tried on one.
+/// The lighting's lists recorded by a thread more, which the game turns on by the processor. Left to it on NVIDIA cards, on
+/// which it was played, and on AMD's: the same calls go to the driver in the same order, from another thread, and other
+/// ports whose players have Radeons record all of the game's lists so by default. On any other card PLAY says no, until it
+/// has been tried on one.
 const LISTS_NOTED: &str = "LEONIDA_LISTS_NOTED";
 
 /// What PLAY says for [`LISTS_NOTED`] on a card of `vendor` (its PCI number, 0 where none was found): the player's own word
-/// when they set the variable in Windows (`set`), nothing on an NVIDIA card, where the game goes by its rule, else no.
+/// when they set the variable in Windows (`set`), nothing on an NVIDIA card or an AMD one, where the game goes by its rule,
+/// else no.
 fn lists_noted(set: Option<std::ffi::OsString>, vendor: u32) -> Option<std::ffi::OsString> {
-    set.filter(|value| !value.is_empty()).or_else(|| (vendor != 0x10de).then(|| "0".into()))
+    set.filter(|value| !value.is_empty()).or_else(|| (!matches!(vendor, 0x10de | 0x1002)).then(|| "0".into()))
 }
 
 /// The child with what PLAY says to the game in its environment (and, for the shader and profile tools, their
@@ -531,8 +581,9 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     if let Some(ref dir) = streamline_dir {
         child.env("LEONIDA_STREAMLINE_DIR", dir);
     }
-    // Intel's XeSS frame generation DLLs (the `xess` runtime), for the frame generator XeFG.
-    if let Some(dir) = resolve_runtime_dir(root, &paths.game_dir, "xess", "libxess_fg.dll") {
+    // Intel's XeSS DLLs: the frame generation's (the `xess` runtime), for the frame generator XeFG, and the upscaler's
+    // (`xess-sr`), which goes beside them.
+    if let Some(dir) = xess_dir(root, &paths.game_dir) {
         child.env("LEONIDA_XESS_PATH", dir);
     }
 
@@ -589,6 +640,10 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     }
     if let Some(display) = displays::launch_value(&launch.game_display) {
         child.env("LEONIDA_DISPLAY", display);
+    }
+    // PLAY alone: the questions to leonida.exe and the benchmark are the usual engine's.
+    if writes && native_engine::chosen(config) {
+        child.env(native_engine::SWITCH, "1");
     }
     child.env(ONLINE_READS, online_reads(std::env::var_os(ONLINE_READS)));
     if let Some(noted) = lists_noted(std::env::var_os(LISTS_NOTED), crate::pcsetup::facts().vendor) {
@@ -1332,8 +1387,12 @@ fn run_end(
             }
             status.mods = blamed_mods(kind, &report);
             status.said = (kind != Kind::Profile).then(|| last_words(&report)).flatten();
-            status.removed = report.removed.clone().filter(|_| status.reason == Some(CrashReason::DeviceLost));
-            status.nvidia_compiler = report.crash(kind).is_some_and(|crash| crash.in_nvidia_compiler());
+            let lost = status.reason == Some(CrashReason::DeviceLost);
+            status.removed = report.removed.clone().filter(|_| lost);
+            status.raised_clocks = report.raised_clocks.clone().filter(|_| lost);
+            let crash = report.crash(kind);
+            status.nvidia_compiler = crash.as_ref().is_some_and(Crash::in_nvidia_compiler);
+            status.driver = crash.as_ref().and_then(Crash::in_driver);
             if kind == Kind::Profile && report.exit.code() == Some(2) {
                 "NVIDIA shader profile requires administrator rights".into()
             } else {
@@ -1365,6 +1424,8 @@ struct RunReport {
     frames: Vec<String>,
     /// Why the graphics card was lost, when the game said it (`device_removed.rs`).
     removed: Option<String>,
+    /// By how much the card's clocks were raised, as the game said last.
+    raised_clocks: Option<String>,
     /// The game said that the graphics card was lost, with a reason or without one.
     #[cfg_attr(windows, allow(dead_code, reason = "Windows gives the whole exit code"))]
     card_lost: bool,
@@ -1376,6 +1437,8 @@ struct RunReport {
     mods: Vec<String>,
     /// The maker of the card, for what to try when it was lost.
     vendor: Option<u32>,
+    /// The native engine played and ended badly, with this code: leonida.exe's own is 1 then.
+    native: Option<Option<i32>>,
 }
 
 /// The code Windows ended the run with. Wine and Proton keep the last eight bits of it (0xC0000005 and 0x887A0005 are
@@ -1401,6 +1464,9 @@ fn whole_code(code: i32, fault: Option<&str>, card_lost: bool) -> i32 {
 impl RunReport {
     /// The run's exit code, as Windows gives it.
     fn code(&self) -> Option<i32> {
+        if let Some(code) = self.native.flatten() {
+            return Some(code);
+        }
         let code = self.exit.code();
         #[cfg(not(windows))]
         let code = code.map(|code| whole_code(code, self.fault.first().map(String::as_str), self.card_lost));
@@ -1424,6 +1490,7 @@ impl RunReport {
                 error: self.error.clone(),
             },
         )
+        .map(|crash| crash.by_native(self.native.is_some()))
     }
 }
 
@@ -1433,6 +1500,8 @@ struct Output {
     status: Status,
     /// What the run's lines change besides its status.
     taken: Taken,
+    /// When a game of the native engine was last told of ([`Output::still_plays`]).
+    beat: Option<Instant>,
 }
 
 /// What a run keeps from its lines besides its status: the record, when play began, where the precompile ends.
@@ -1525,6 +1594,9 @@ impl Taken {
     /// ([`line_status`], which sets `status`'s done and total; None when the line changes nothing) and whether the
     /// record changed (to save and tell).
     fn line(&mut self, status: &mut Status, now: Instant, text: &str) -> (Option<String>, bool) {
+        if self.play && let Some(said) = native_engine::said(text) {
+            return (self.native_line(status, now, said), false);
+        }
         let end = self.precompile.ends(status.kind, text);
         let ended = end != End::No;
         let changed = self.record.as_mut().is_some_and(|(_, record)| {
@@ -1563,6 +1635,34 @@ impl Taken {
         (line_status(status, ended, text), changed)
     }
 
+    /// Takes in what leonida.exe says of the native engine. Its preparation is not the usual engine's: the record of the
+    /// pipelines stays as it is.
+    fn native_line(&mut self, status: &mut Status, now: Instant, said: native_engine::Said) -> Option<String> {
+        use native_engine::Said;
+        match said {
+            Said::Asked => self.precompiling = true,
+            Said::Prepares => {
+                (status.done, status.total) = (None, None);
+                return Some("@shaders 0".into());
+            }
+            Said::Begins => {
+                status.native = true;
+                (self.play_began, self.precompiling, self.play_from) = (true, false, now);
+                (status.done, status.total) = (None, None);
+                return Some(String::new());
+            }
+            Said::Ended { .. } => status.native = true,
+            Said::Unused(why) => {
+                self.precompiling = false;
+                status.native_unused = Some(why);
+                (status.done, status.total) = (None, None);
+                // (Sent now: the reason is worth knowing while the other engine starts.)
+                return Some(status.message.clone());
+            }
+        }
+        None
+    }
+
     /// The game's start or end (`start`) at Unix time `now`, into the record: PLAY only (a Prepare shaders run starts
     /// no game). True when it was taken (to save and tell).
     fn time(&mut self, start: bool, now: u64) -> bool {
@@ -1588,6 +1688,21 @@ impl Taken {
 }
 
 impl Output {
+    /// The native engine says when its game begins, and nothing while it goes on: once a minute the count of who plays hears of it from here. (It sends
+    /// every ten minutes, and nothing for a player who does not want to be counted.)
+    fn still_plays(&mut self, now: Instant) {
+        const EVERY: Duration = Duration::from_secs(60);
+        let due = self.beat.is_none_or(|at| now.duration_since(at) >= EVERY);
+        if due
+            && self.status.kind == Kind::Play
+            && self.status.native
+            && let Some((base, _)) = &self.taken.record
+        {
+            self.beat = Some(now);
+            live_count::playing(base);
+        }
+    }
+
     fn message(&mut self, message: impl Into<String>) {
         self.status.message = message.into();
         let _ = self.app.emit("process-status", &self.status);
@@ -1604,6 +1719,12 @@ impl Output {
     /// gives the line's status message.
     fn take(&mut self, text: &str) -> Option<String> {
         let (message, mut changed) = self.taken.line(&mut self.status, Instant::now(), text);
+        if self.status.kind == Kind::Play
+            && native_engine::said(text) == Some(native_engine::Said::Begins)
+            && let Some((base, _)) = &self.taken.record
+        {
+            live_count::playing(base);
+        }
         // The game says its card's memory every few seconds once it draws: it is running.
         if self.status.kind == Kind::Play
             && let Some(figures) = video_memory::parse(text)
@@ -1653,12 +1774,23 @@ impl Runner {
     }
 
     pub fn stop(&self) -> Result<()> {
-        let mut active = self.active.lock().unwrap();
+        let active = &mut *self.active.lock().unwrap();
         if active.kind.is_some() {
             active.cancelled = true;
-            if let Some(child) = active.child.as_mut()
+            // (Asked once: a second stop leaves the game the time the first one gave it.)
+            if active.asked.is_none()
+                && let Some(child) = active.child.as_mut()
                 && child.try_wait()?.is_none()
             {
+                if active.kind == Some(Kind::Play)
+                    && let Some(within) = closing::ask(child.id(), active.family.as_ref())
+                {
+                    active.asked = Some(Asked { at: Instant::now(), within });
+                    return Ok(());
+                }
+                if let Some(family) = &active.family {
+                    family.end();
+                }
                 #[cfg(target_os = "linux")]
                 crate::linux::kill_process_group(child);
                 #[cfg(not(target_os = "linux"))]
@@ -1666,6 +1798,20 @@ impl Runner {
             }
         }
         Ok(())
+    }
+
+    /// [`Runner::stop`] for the launcher's own end: a game that was asked to close is waited for, and does not go on alone.
+    pub fn stop_and_wait(&self) {
+        let _ = self.stop();
+        loop {
+            let mut active = self.active.lock().unwrap();
+            let ended = active.child.as_mut().is_none_or(|child| !matches!(child.try_wait(), Ok(None)));
+            if ended || active.asked.is_none() || !matches!(active.end_if_late(Instant::now()), Ok(None)) {
+                return;
+            }
+            drop(active);
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     pub fn start(
@@ -1720,16 +1866,17 @@ impl Runner {
                 said: None,
                 unmade_why: None,
                 removed: None,
+                raised_clocks: None,
                 nvidia_compiler: false,
+                driver: None,
                 generated_none: false,
+                native: false,
+                native_unused: None,
             },
             taken: Taken::new(kind, base, Instant::now()),
+            beat: None,
         };
-        *active = Active {
-            kind: Some(kind),
-            child: None,
-            cancelled: false,
-        };
+        *active = Active { kind: Some(kind), ..Active::default() };
         drop(active);
         let runner = self.clone();
         let base_dir = base.to_owned();
@@ -1752,7 +1899,23 @@ impl Runner {
                 .taken
                 .read_identity(&config, stats::Identity::of);
             output.taken.watch_memory(&config);
-            let result = runner.run(first, &config, &root, &base_dir, diagnostic, &mut output);
+            let began = stats::now();
+            let mut result = runner.run(first, &config, &root, &base_dir, diagnostic, &mut output);
+            if output.status.native {
+                // leonida.exe hands on a few lines of it alone: the Console and a report have the rest from here.
+                const LINES: usize = 400;
+                let end = native_engine::log_end(&config, LINES);
+                output.lines(&end.into_iter().map(|text| Line { source: "native", text }).collect::<Vec<_>>());
+                if let Ok(report) = &mut result {
+                    report.mods.extend(native_engine::last_mods(&config).into_iter().take(5).map(|name| name.chars().take(40).collect::<String>()));
+                    // (Where Windows' own code, or a driver, was called from: the game's place is in the calls.)
+                    if report.native.is_some()
+                        && let Some(crash) = native_engine::last_crash(&config, began)
+                    {
+                        (report.fault, report.frames) = (crash.fault, crash.frames);
+                    }
+                }
+            }
             let mut active = runner.active.lock().unwrap();
             output.status.active = false;
             let crash = result.as_ref().ok().filter(|_| !active.cancelled).and_then(|report| report.crash(kind));
@@ -1877,6 +2040,7 @@ impl Runner {
         let mut active = self.active.lock().unwrap();
         ensure!(!active.cancelled, "Operation canceled");
         let mut child = command.spawn().context("Starting leonida.exe")?;
+        active.family = native_engine::is_asked(&command).then(|| closing::Family::of(&child)).flatten();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         active.child = Some(child);
@@ -1905,9 +2069,11 @@ impl Runner {
         let mut frames: Vec<String> = Vec::new();
         // The first line on a lost card, then the one right after it.
         let mut card: Option<(String, Option<String>)> = None;
+        let mut raised_clocks: Option<String> = None;
         let mut error: Option<String> = None;
         let mut causes: Option<Vec<String>> = None;
         let mut mods: Vec<String> = Vec::new();
+        let mut native: Option<Option<i32>> = None;
         let mut exit = None;
         let mut disconnected = false;
         let mut exited_at = None;
@@ -1930,10 +2096,20 @@ impl Runner {
                     Err(mpsc::TryRecvError::Empty) => break,
                 }
             }
+            if exit.is_none() {
+                output.still_plays(Instant::now());
+            }
             let mut update = None;
             for line in &lines {
                 if let Some(message) = output.take(&line.text) {
                     update = Some(message);
+                }
+                if let Some(native_engine::Said::Ended { code, why }) = native_engine::said(&line.text) {
+                    native = Some(code);
+                    match why.as_deref().and_then(|why| native_engine::fault(code, why)) {
+                        Some(at) => fault.push(at),
+                        None => error = why.map(|why| format!("Error: {why}")),
+                    }
                 }
                 let lower = line.text.to_ascii_lowercase();
                 if panic.is_none() {
@@ -1957,6 +2133,9 @@ impl Runner {
                         Some((_, next @ None)) => *next = Some(line.text.clone()),
                         _ => {}
                     }
+                }
+                if lower.contains("card clocks ") {
+                    raised_clocks = device_removed::raised_clocks(&line.text);
                 }
                 if !fault.is_empty() && frames.len() < 40 && lower.trim_start().starts_with('#') {
                     frames.push(line.text.trim().to_owned());
@@ -1991,6 +2170,12 @@ impl Runner {
                 output.message(message);
             }
             if exit.is_none() {
+                if let Some(within) = self.active.lock().unwrap().end_if_late(Instant::now())? {
+                    output.note(format!(
+                        "The game was asked to close, did not within {} seconds, and was ended.",
+                        within.as_secs()
+                    ));
+                }
                 let polled =
                     self.active.lock().unwrap().child.as_mut().unwrap().try_wait().map_err(anyhow::Error::from);
                 // Before the pipes are drained, or an error returned.
@@ -2015,7 +2200,18 @@ impl Runner {
                 thread::sleep(Duration::from_millis(60));
             }
         }
-        self.active.lock().unwrap().child = None;
+        let ended = self.active.lock().unwrap().child.take();
+        // A fast fail goes past the game's own handlers: only Windows saw where.
+        #[cfg(windows)]
+        if panic.is_none()
+            && fault.is_empty()
+            && exit.and_then(|exit| exit.code()).is_some_and(|code| code as u32 == crate::windows_log::FAST_FAIL)
+            && let Some(said) = ended.as_ref().and_then(|child| crate::windows_log::fast_fail(child.id()))
+        {
+            output.note(said.clone());
+            fault.push(said);
+        }
+        drop(ended);
         Ok(RunReport {
             exit: exit.unwrap(),
             unknown_prepare,
@@ -2026,10 +2222,12 @@ impl Runner {
             frames,
             card_lost: card.is_some(),
             removed: card.and_then(|(line, next)| device_removed::reason(&line, next.as_deref())),
+            raised_clocks,
             error,
             causes: causes.unwrap_or_default(),
             mods,
             vendor: output.taken.identity.as_ref().and_then(|now| now.card).map(|card| card.vendor),
+            native,
         })
     }
 }
@@ -2104,7 +2302,17 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
         tail.push('\n');
         tail.push_str(line);
     }
-    diagnose_exit_code(kind, report.code(), &tail, report.vendor)
+    let mut said = diagnose_exit_code(kind, report.code(), &tail, report.vendor);
+    // (The message of a fast fail names no place of its own.)
+    if crash_reason(report.code(), false) == CrashReason::FailFast
+        && let Some((at, _)) = report.fault.first().and_then(|line| line.split_once(" at ")?.1.split_once(' '))
+    {
+        said.push_str(&format!(" It ended in {at}."));
+    }
+    if let Some(clocks) = report.raised_clocks.as_ref().filter(|_| crash_reason(report.code(), false) == CrashReason::DeviceLost) {
+        said.push_str(&format!(" The card is overclocked ({clocks}, core and memory): set it back to 0 before anything else."));
+    }
+    said
 }
 
 /// What to try after the card was lost. Every maker's driver comes from the same two places on Linux, and the shader
@@ -2178,7 +2386,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, vendor: O
         0xC000_0005 => {
             if lower.contains("amdxc64.dll") {
                 "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, delete the cache folder, and try Series S.".into()
-            } else if lower.contains("nvwgf2umx.dll") || lower.contains("sl.interposer") || lower.contains("mfgunlocker") {
+            } else if lower.contains("nvwgf2umx.dll") || lower.contains("nvgpucomp64.dll") || lower.contains("sl.interposer") || lower.contains("mfgunlocker") {
                 "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Built-in MFG-Unlocker or Frame Generation, and update your NVIDIA driver.".into()
             } else if lower.contains("leonida-image-") {
                 #[cfg(target_os = "linux")]
@@ -2219,7 +2427,8 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, vendor: O
             } else if lower.contains("+0x2237178") || lower.contains("+0x2237320") {
                 "Game Assertion (0x80000003): Missing or corrupted appdata0.rpf. Ensure game_scarlett_master.exe is in the same folder as your .rpf files.".into()
             } else if lower.contains("+0x2219650") {
-                "Game Assertion (0x80000003): Series S does not support Native/DLAA upscaler mode. Set Upscaler Mode to Quality or Performance.".into()
+                // (Where the game ends itself when one of its own memory pools has no room, whatever asked for it.)
+                "Game Assertion (0x80000003): One of the game's own memory pools ran full. With Series S, Upscaler Mode set to Native does this: choose Quality or Performance. If it is not on Native, try Series X, run the full check of the game files, and send a report.".into()
             } else if lower.contains("+0x1ce6e13") || lower.contains("+0x29defb1") {
                 "Game Assertion (0x80000003): Corrupted or truncated .rpf archive in your game folder. Re-copy your game files.".into()
             } else if lower.contains("+0x2215c35") || lower.contains("+0x23cf683") {
@@ -2233,7 +2442,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, vendor: O
             "Windows closed the game because it had stopped responding (0xCFFFFFFF). Most often shaders were not ready yet: Compile only prepares them before you play.".into()
         }
         78 => {
-            "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which GTA VI requires (RTX 20-series / RX 6000-series or newer).".into()
+            "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which GTA VI requires (RTX 20-series / RX 6000-series or newer). A GTX 1660 starts without it.".into()
         }
         _ => format!("{} ended with exit code {raw} ({hex:#010x})", kind.label()),
     }
@@ -2525,8 +2734,10 @@ mod tests {
             said: None,
             unmade_why: None,
             removed: None,
+            raised_clocks: None,
             nvidia_compiler: false,
-            generated_none: false,
+            driver: None,
+            generated_none: false, native: false, native_unused: None,
         };
         let fresh = serde_json::to_value(&status).unwrap();
         assert!(fresh["reason"].is_null());
@@ -2561,6 +2772,66 @@ mod tests {
             let mut child = Command::new("sleep");
             child.arg(seconds.to_string());
             child
+        }
+    }
+
+    /// The game is asked to close where it has a window; one that has none yet is ended, as is whatever is no game.
+    #[test]
+    fn a_stop_ends_at_once_what_has_no_window_to_ask() {
+        for kind in RUNS {
+            let runner = Runner::default();
+            *runner.active.lock().unwrap() =
+                Active { kind: Some(kind), child: Some(sleeper(30).stdout(Stdio::null()).spawn().unwrap()), ..Active::default() };
+            let start = Instant::now();
+            runner.stop().unwrap();
+            runner.stop_and_wait();
+            let mut active = runner.active.lock().unwrap();
+            assert!(active.cancelled && active.asked.is_none());
+            active.child.as_mut().unwrap().wait().unwrap();
+            assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        }
+    }
+
+    #[test]
+    fn a_game_that_was_asked_to_close_has_its_time_and_no_more() {
+        let asked = Instant::now();
+        let child = sleeper(30).stdout(Stdio::null()).spawn().unwrap();
+        let runner = Runner::default();
+        let within = closing::NATIVE_CLOSES_WITHIN;
+        *runner.active.lock().unwrap() =
+            Active { kind: Some(Kind::Play), child: Some(child), cancelled: true, asked: Some(Asked { at: asked, within }), family: None };
+        // A second stop does not cut it short.
+        runner.stop().unwrap();
+        let mut active = runner.active.lock().unwrap();
+        assert_eq!(active.end_if_late(asked + within / 2).unwrap(), None);
+        assert!(active.child.as_mut().unwrap().try_wait().unwrap().is_none(), "it is still at work");
+        assert_eq!(active.end_if_late(asked + within).unwrap(), Some(within));
+        assert!(!active.child.as_mut().unwrap().wait().unwrap().success());
+        // Once is enough; and nothing is late where nothing was asked.
+        assert_eq!(active.end_if_late(asked + within * 2).unwrap(), None);
+    }
+
+    /// The game of the native engine is a program below leonida.exe: none of them goes on alone with the player's saves.
+    #[cfg(windows)]
+    #[test]
+    fn a_stop_ends_the_programs_below_too() {
+        let mut command = Command::new("cmd");
+        command.args(["/c", "ping -n 30 127.0.0.1"]).stdin(Stdio::null()).stdout(Stdio::null());
+        let child = command.spawn().unwrap();
+        let family = closing::Family::of(&child).unwrap();
+        let start = Instant::now();
+        while family.processes().len() < 2 && start.elapsed() < Duration::from_secs(20) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(family.processes().len() >= 2);
+        let runner = Runner::default();
+        *runner.active.lock().unwrap() = Active { kind: Some(Kind::Play), child: Some(child), family: Some(family), ..Active::default() };
+        runner.stop().unwrap();
+        let mut active = runner.active.lock().unwrap();
+        active.child.as_mut().unwrap().wait().unwrap();
+        while !active.family.as_ref().unwrap().processes().is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -2803,8 +3074,10 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 said: None,
                 unmade_why: None,
                 removed: None,
+                raised_clocks: None,
                 nvidia_compiler: false,
-                generated_none: false,
+                driver: None,
+                generated_none: false, native: false, native_unused: None,
             };
             let failure = Err(anyhow::anyhow!("Starting leonida.exe"));
             let message = run_end(kind, false, failure, None, &mut status, temp.path(), temp.path());
@@ -2834,8 +3107,10 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             said: None,
             unmade_why: None,
             removed: None,
+            raised_clocks: None,
             nvidia_compiler: false,
-            generated_none: false,
+            driver: None,
+            generated_none: false, native: false, native_unused: None,
         }
     }
 
@@ -3226,6 +3501,82 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         assert_eq!(got[8].0, Some((String::new(), None, None)));
     }
 
+    /// The native engine makes the game's shaders and its own pipelines first, in lines of the form the bar reads; play
+    /// counts from the game's start, and the record of the usual engine's pipelines is not touched.
+    #[test]
+    fn a_native_start_fills_the_bar_and_plays_from_its_own_begin() {
+        let lines = [
+            "native engine  asked for (LEONIDA_NATIVE=1)",
+            "native: the game's shaders are made ready for this card, once: this takes minutes",
+            "@progress shaders 14000 28000 170",
+            "@progress pipelines 100 9000 1000",
+            "native: the game begins",
+            "a line of the game",
+        ];
+        let (got, taken) = played(Kind::Play, &lines);
+        let shown: Vec<_> = got.iter().map(|one| one.0.clone()).collect();
+        assert_eq!(
+            shown,
+            [
+                None,
+                Some(("@shaders 0".to_owned(), None, None)),
+                Some(("@shaders 170".to_owned(), Some(14_000), Some(28_000))),
+                Some(("@pipelines 1000".to_owned(), Some(100), Some(9000))),
+                Some((String::new(), None, None)),
+                None,
+            ]
+        );
+        assert_eq!(marked_and_from(&got), (vec![false; 6], vec![0, 0, 0, 0, 5, 5]));
+        assert!(taken.play_began && !taken.precompiling);
+        // One stopped before it was ready played nothing.
+        let (_, taken) = played(Kind::Play, &lines[..4]);
+        assert!(taken.precompiling);
+    }
+
+    /// The native engine could not: the reason goes to the interface at once, and the usual start follows.
+    #[test]
+    fn a_native_start_that_could_not_be_says_why() {
+        let mut status = active(Kind::Play);
+        let mut taken = Taken::new(Kind::Play, tempfile::tempdir().unwrap().path(), Instant::now());
+        for line in ["native engine  asked for (LEONIDA_NATIVE=1)", "@progress shaders 5 10 9"] {
+            taken.line(&mut status, Instant::now(), line);
+        }
+        let line = "native engine  not used: the game is running already. The usual engine starts (LEONIDA_NATIVE)";
+        assert!(taken.line(&mut status, Instant::now(), line).0.is_some());
+        assert_eq!(status.native_unused.as_deref(), Some("the game is running already"));
+        assert!(!status.native && !taken.precompiling && status.total.is_none());
+        // Its bad end is that of the native engine, with Windows' own code.
+        taken.line(&mut status, Instant::now(), "native: the game ended with exit code: 0xc0000005: a crash at nvwgf2umx.dll+0x12ab");
+        assert!(status.native);
+        let fault = vec![native_engine::fault(Some(0xC000_0005_u32 as i32), "a crash at nvwgf2umx.dll+0x12ab").unwrap()];
+        let report = RunReport { fault, native: Some(Some(0xC000_0005_u32 as i32)), ..exited(1) };
+        assert_eq!(crash_reason(report.code(), false), CrashReason::AccessViolation);
+        let crash = report.crash(Kind::Play).unwrap();
+        assert_eq!(crash.in_driver().as_deref(), Some("nvwgf2umx.dll"));
+        assert_eq!(crash, exited_like(&report).unwrap().by_native(true));
+    }
+
+    fn exited_like(report: &RunReport) -> Option<Crash> {
+        RunReport { fault: report.fault.clone(), ..exited(0xC000_0005) }.crash(Kind::Play)
+    }
+
+    #[test]
+    fn play_alone_asks_for_the_native_engine_and_only_when_it_is_chosen() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut config, root) = play_config(temp.path());
+        assert_eq!(passed(&config, &root, native_engine::SWITCH), None);
+        config.launch.engine = native_engine::NATIVE.into();
+        assert_eq!(passed(&config, &root, native_engine::SWITCH).as_deref(), Some("1"));
+        for other in [prepare_env(&config, &root, Kind::Shaders), question_env(&config, &root)] {
+            assert_eq!(env_value(&other.unwrap(), native_engine::SWITCH), None);
+        }
+        // What is typed goes over it.
+        config.launch.advanced = "LEONIDA_NATIVE=0".into();
+        assert!(!native_engine::is_asked(&prepare_command(&config, &root, Kind::Play).unwrap()));
+        config.launch.engine = "another".into();
+        assert!(config.validate().is_err());
+    }
+
     /// A Compile only run that finds the list made before marks the record (the check line).
     #[test]
     fn a_compile_only_run_with_nothing_to_make_marks_the_pipelines_made() {
@@ -3248,7 +3599,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let exit = std::os::windows::process::ExitStatusExt::from_raw(code);
         #[cfg(unix)]
         let exit = std::os::unix::process::ExitStatusExt::from_raw((code as i32) << 8);
-        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, panic_said: None, fault: Vec::new(), removed: None, card_lost: false, frames: Vec::new(), error: None, causes: Vec::new(), mods: Vec::new(), vendor: None }
+        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, panic_said: None, fault: Vec::new(), removed: None, raised_clocks: None, card_lost: false, frames: Vec::new(), error: None, causes: Vec::new(), mods: Vec::new(), vendor: None, native: None }
     }
 
     /// Wine keeps eight bits of a crash's code: what the game said before it ended tells which crash it was, and a
@@ -3321,6 +3672,24 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             let (message, said, _) = end(report);
             assert!(said.is_none() && !message.contains("sound"), "{message}");
         }
+    }
+
+    /// Raised clocks are told where the card was lost, and only there.
+    #[test]
+    fn an_overclocked_card_that_was_lost_is_told_so() {
+        let temp = tempfile::tempdir().unwrap();
+        let end = |code: u32| {
+            let mut status = active(Kind::Play);
+            // (The exit code keeps eight bits on Linux: what the game said tells there that the card was lost.)
+            let card_lost = code == 0x887A_0005;
+            let report = RunReport { raised_clocks: Some("+250 / +1000 MHz".into()), card_lost, ..exited(code) };
+            (run_end(Kind::Play, false, Ok(report), None, &mut status, temp.path(), temp.path()), status.raised_clocks)
+        };
+        let (message, clocks) = end(0x887A_0005);
+        assert!(message.ends_with("The card is overclocked (+250 / +1000 MHz, core and memory): set it back to 0 before anything else."), "{message}");
+        assert_eq!(clocks.as_deref(), Some("+250 / +1000 MHz"));
+        let (message, clocks) = end(0xC000_0005);
+        assert!(clocks.is_none() && !message.contains("overclocked"), "{message}");
     }
 
     /// The reason a first start gives for its list not made, whole, as the four lines of first_start.rs write it.
@@ -3914,17 +4283,19 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         assert_eq!(env_value(&shaders, ONLINE_READS), None);
     }
 
-    /// The thread more for the lighting's lists is left to the game on an NVIDIA card, and turned off on the others, unless
-    /// the player says otherwise: in Windows' own variables, or in the advanced options, which go over them.
+    /// The thread more for the lighting's lists is left to the game on an NVIDIA or an AMD card, and turned off on the others,
+    /// unless the player says otherwise: in Windows' own variables, or in the advanced options, which go over them.
     #[test]
-    fn play_leaves_the_lightings_thread_to_the_game_on_nvidia_cards_alone() {
-        assert_eq!(lists_noted(None, 0x10de), None);
-        for other in [0x1002, 0x8086, 0] {
+    fn play_leaves_the_lightings_thread_to_the_game_on_nvidia_and_amd_cards() {
+        for card in [0x10de, 0x1002] {
+            assert_eq!(lists_noted(None, card), None, "{card:#x}");
+            assert_eq!(lists_noted(Some("0".into()), card), Some("0".into()), "{card:#x}");
+        }
+        for other in [0x8086, 0x1414, 0] {
             assert_eq!(lists_noted(None, other), Some("0".into()), "{other:#x}");
             assert_eq!(lists_noted(Some("".into()), other), Some("0".into()), "an empty variable says nothing");
             assert_eq!(lists_noted(Some("1".into()), other), Some("1".into()), "set in Windows, it is kept");
         }
-        assert_eq!(lists_noted(Some("0".into()), 0x10de), Some("0".into()));
 
         let temp = tempfile::tempdir().unwrap();
         let (mut config, root) = play_config(temp.path());
@@ -4130,6 +4501,24 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 }
             }
         }
+    }
+
+    /// The frame generation's folder is the one given, wherever the upscaler's file is: XeFG looks nowhere else, and the
+    /// game looks beside leonida.exe too for the upscaler's.
+    #[test]
+    fn the_xess_folder_is_the_one_with_the_frame_generation_or_with_the_upscaler_alone() {
+        let (root, game) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        assert_eq!(xess_dir(root.path(), game.path()), None);
+        let (ours, theirs) = (root.path().join("xess"), game.path().join("bin").join("xess"));
+        for dir in [&ours, &theirs] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(ours.join("libxess.dll"), b"x").unwrap();
+        assert_eq!(xess_dir(root.path(), game.path()), Some(ours.clone()));
+        fs::write(theirs.join("libxess_fg.dll"), b"x").unwrap();
+        assert_eq!(xess_dir(root.path(), game.path()), Some(theirs));
+        fs::write(ours.join("libxess_fg.dll"), b"x").unwrap();
+        assert_eq!(xess_dir(root.path(), game.path()), Some(ours));
     }
 
     /// Once NVIDIA's DLL is installed, the game is told where it is, DLSS 5 on or off in settings.ini (F1 can turn it
@@ -4726,11 +5115,12 @@ mod run_end_and_precompile_lines {
             fault: Vec::new(),
             frames: Vec::new(),
             removed: None,
+            raised_clocks: None,
             card_lost: false,
             error: None,
             causes: Vec::new(),
             mods: Vec::new(),
-            vendor: None,
+            vendor: None, native: None,
         })
     }
 
@@ -4751,8 +5141,10 @@ mod run_end_and_precompile_lines {
             said: None,
             unmade_why: None,
             removed: None,
+            raised_clocks: None,
             nvidia_compiler: false,
-            generated_none: false,
+            driver: None,
+            generated_none: false, native: false, native_unused: None,
         }
     }
 

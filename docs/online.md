@@ -103,6 +103,9 @@ game's running: a loading does not count) the game says so, over the picture and
 working and can no longer be copied; it says so too when the relay is back. Those who are connected straight to each
 other go on playing, the others stop moving and go after 20 s.
 
+**When a player quits the game**, from its pause menu (*Quit game*) or by closing the window, the others are told
+and that player's character goes at once, instead of after the 20 s of silence.
+
 In a session, everybody has **Do not get hit** in *More options* (the engine's passive mode: this player neither hurts nor is hurt by the
 others, until the session ends). It does not depend on the story, and neither does the race.
 
@@ -264,7 +267,10 @@ and one that brushed somebody stood still and was then put further on. The host 
 streets; only a car whose middle is within 0.8 m of one is taken for it, or one of the same model within 2.6 m: that is how
 the car a player has just got into looks by a word of a moment ago. One that is not here yet is made as soon as its box, three
 metres wide at the most so that wings and decks are none of it, stands neither in this player nor in what one drives
-(`LEONIDA_ONLINE_BESIDE=0`: as before). So of two of the same model side by side, two police
+(`LEONIDA_ONLINE_BESIDE=0`: as before), nor in the way of this one within the 0.7 s it may take to be made: a motorbike at
+30 m/s was in it by then (`LEONIDA_ONLINE_AHEAD=0`: only where they are at that moment). One that comes to stand in them all
+the same, made late or put metres on, passes through them until it is out of them, and is solid for all else
+(`leonida_apart.rs`; `LEONIDA_ONLINE_APART=0`: they run into each other). So of two of the same model side by side, two police
 cars or two taxis, the host's is not made at a guest's while a player's stands within 2.6 m of it; once it is there it stays
 and goes like any other.
 
@@ -371,7 +377,13 @@ people who sits at a wheel comes first, then who is on foot near by, then passen
 the guest's own missions make their people from the same tables. What a mission of theirs has taken is not given up, and what
 the players make appear themselves waits for nothing here. For people the table that fills is none of those that every asking
 takes a place in, but one of the parts of a person: of three of them there are 150, and all that a session makes have them,
-where most of its own streets have none. They are read as well (`LEONIDA_ONLINE_PEOPLE_PARTS=0`: not). The guest's line of the log says which table is the
+where most of its own streets have none. They are read as well (`LEONIDA_ONLINE_PEOPLE_PARTS=0`: not). Of all those places who is seen
+most has the most: while anybody on foot within 150 m of the guest waits for one, the cars farther off than that go without a
+driver, whom nobody could tell from an empty seat, and passengers come along within 40 m alone. Of who is on foot the nearest
+are there, and one behind the camera counts as twice as far off; when the guest turns, those behind them who are farther than
+45 m give up their places, two at a look, to those they turn to (`crates/leonida-coop/leonida_walkers.rs`;
+`LEONIDA_ONLINE_WALKERS=0`: as before). In a busy street nobody on foot was there past 62 m, and ten to twenty-five of them
+came and went every ten seconds at that line, for the drivers of cars up to 660 m away had their places. The guest's line of the log says which table is the
 fullest, how often something waited for it and how many gave up their place. `LEONIDA_ONLINE_PLACES=0`: first come, first
 served, as before. And each vehicle is asked for once: the title asks before it makes it whether it is wanted still, and drops
 it when the host has it no more or the session is over; one made all the same goes again (`leonida_askings.rs`;
@@ -470,7 +482,7 @@ its street with it (`crates/leonida-mp/examples/test_player/leaves.rs`).
   more; what stands of the guest's own in the place of one goes before it is made (`crates/leonida-coop/leonida_side_by_side.rs`,
   `leonida_parked.rs`; `LEONIDA_ONLINE_SIDE_BY_SIDE=0`: as before).
 - The host's, which takes away what is far from its own player, whoever else looks at it. What is near a guest is of the sort
-  that stays for as long as it is near one: 70 vehicles within 200 m of them and 40 people within 70, with who sits in the
+  that stays for as long as it is near one: 70 vehicles within 200 m of them and 60 people within 100, with who sits in the
   vehicles, and no farther from the host than 250 m and 120 m, for past that a car may have no ground there. One that falls is
   let go (`crates/leonida-coop/leonida_seen_by.rs`; `LEONIDA_ONLINE_HOLD_SEEN=0`: as before). To see it end where a guest has
   gone: `test_player --invite INVITATION --scenario s-eloigne` drives 2 km away from a real host and back.
@@ -484,7 +496,8 @@ with its bow up, a car on its side or its roof (`crates/leonida-coop/leonida_lea
 What stands on its wheels is told by its heading alone: the slope and the springs are the guest's own game's. A car that
 was knocked over at the guest's alone is put as the host's is after half a second.
 
-**Who sits in the cars**: every car of the host's that goes has a driver at the guest's, as far off as the car is told of,
+**Who sits in the cars**: every car of the host's that goes has a driver at the guest's, as far off as the car is told of (within 150 m while people on
+foot wait for a place),
 the nearest first and before the passers-by; there are fewer only when the guest's game labours or has little room for people
 (no more are made with 325 entities held by scripts, and past that as many go as there are too many, if they are seen to take
 places there). The host says who sits in which seat, by model and clothes, half a
@@ -492,7 +505,9 @@ second after it changed at the latest, passengers too, who are there within 120 
 one of the people around, and not the same for every car. A model this game does not have at hand is asked for and held until
 who has it is there (`leonida_model_pins.rs`); after 120 updates it is somebody of the people around all the same. An animal is none of them: the title has no seat for one, and says
 nothing when it is asked. A driver the title refuses is asked for again, another one after four tries whoever the host says it
-is, and one who fell out of the seat is put back unless a player stands at the car. Nobody is made for a wreck, nor for a car
+is, and one who fell out of the seat is put back unless a player stands at the car. Of a few models the
+title never seats anybody: after three no more are made for those for a minute, and they are seen at once (`LEONIDA_ONLINE_NO_SEAT=0`:
+one after the other, as before). Nobody is made for a wreck, nor for a car
 that has not all its parts yet, of which the title would read one that is not there. A car that was just made, more than 12 m
 from the player and a second and a half before the two meet, is not seen before its driver is in it, for two and a half seconds
 at the most. Every ten seconds the guest's log says how many of the
@@ -526,10 +541,15 @@ street: `test_player --invite INVITATION --scenario passager --enregistre FILE` 
 `--heberge SECRET --rejoue FILE` tells it to a real guest again and again (`tape.rs`). The file stays on the PC and has no name,
 no message, no other player and nothing of the invitation in it.
 
+**They go at their own pace.** The title's walk, run and sprint are three speeds, and people go at any: whoever did was two
+metres off before long and was then slid along by hand, for as long as they went. Now the pace of each follows how far behind
+or ahead of the true one they are, as it does for the players' characters (`crates/leonida-coop/leonida_walk.rs`;
+`LEONIDA_ONLINE_STREET_WALK=0`: as before).
+
 **Blows, and who goes down by them**: each move of a player's fight is made again by the character that stands for them, by
 the title's own number of it, and so is each move of the host's people around the players, theirs when they are struck among
 them. Whose body goes loose at the host's goes loose at the guests' in the same instant, lies where the true one does and
-gets up with it; who dies there dies here. Whom a guest knocks down, by hand or with a car, goes down at the host's, and
+gets up with it, whatever the title says to the order to stand up; who dies there dies here. Whom a guest knocks down, by hand or with a car, goes down at the host's, and
 the street there runs from that guest's character and not from the host's; what a blow took from somebody counts once, as
 the one who struck says (`crates/leonida-coop/leonida_blows.rs`, `crates/leonida-mp/src/blows.rs`). Two of the very same
 move without a pause between them are seen as one.

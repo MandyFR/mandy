@@ -19,7 +19,9 @@
 //! `committed-unguarded/` (and its `heap-2097152/`): the reads as they were
 //! before, which the layer takes with `LEONIDA_HLSL_COMMITTED_GUARD=0`. A source
 //! with one of the switches of `crates/leonida-gpu/src/title_forms.rs` likewise,
-//! into the folder named there.
+//! into the folder named there. And every replacement a Radeon runs under Windows
+//! is compiled once more with `-Gis` into `exact/` (`EXACT` there). One that traces is compiled once more too, for the
+//! cards that take no ray query, with rays that all miss (`shaders/replace/no_rays.hlsli`) into `no-rays/` (`NO_RAYS`).
 //! A compiled file of an older source, or of a variant its source no longer
 //! has, is taken out of the folder, which a release is made of.
 //!
@@ -127,9 +129,10 @@ const MADE_LIST: &str = "made-files";
 /// older package, whose files wrote `min(class, 3) << 6 | ...`, has none.
 const ATLAS_MARK: &str = "shadow-atlas-layout";
 
-/// The one subdirectory of `shaders/replace` compiled: the raw versions of the shadows'
-/// programs, into the output's subdirectory of the same name.
-const RAW: &str = "raw";
+/// The subdirectories of `shaders/replace` compiled, each into the output's subdirectory of the same
+/// name: the raw versions of the shadows' programs (`crates/leonida-gpu/src/raw_shadows.rs`), and the
+/// mesh programs a switch asks for (`shader_replace.rs`, `MESHES`).
+const APART: [&str; 2] = ["raw", "meshes"];
 
 /// Whether the source `<stem>.hlsl` is kept out of the build: retired.
 fn not_compiled(stem: &str) -> bool {
@@ -199,8 +202,30 @@ fn dxc() -> PathBuf {
     "dxc".into()
 }
 
+/// What a program is compiled as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// As its source has it.
+    Own,
+    /// Without the `fast` flag ([`EXACT`]).
+    Exact,
+    /// Likewise, and its rays all miss ([`NO_RAYS`]).
+    NoRays,
+}
+
+/// The header that puts rays which all miss in the place of the card's.
+const MISSING_RAYS: &str = "no_rays.hlsli";
+
+/// Whether the replacement source `source` of the folder `dir` traces, itself or in a header of that folder.
+fn traces(source: &str, dir: &Path) -> bool {
+    let asks = |text: &str| text.lines().any(|line| !line.trim_start().starts_with("//") && line.contains("RayQuery<"));
+    let mut headers = source.lines().filter_map(|line| line.trim_start().strip_prefix("#include")?.trim().strip_prefix('"')?.split('"').next());
+    asks(source) || headers.any(|name| std::fs::read_to_string(dir.join(name)).is_ok_and(|text| asks(&text)))
+}
+
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
+#[allow(clippy::too_many_arguments)]
 fn compile(
     dxc: &Path,
     from: &Path,
@@ -209,8 +234,17 @@ fn compile(
     heap_size: Option<u32>,
     opt_flag: &str,
     off: Option<&str>,
+    form: Form,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
+    // (dxc has no switch for a header ahead of the source: a file of two lines names both, beside the output.)
+    let ahead = to.with_extension("hlsl.part");
+    if form == Form::NoRays {
+        let folder = from.parent().unwrap_or(Path::new(".")).to_string_lossy().replace('\\', "/");
+        let name = from.file_name().unwrap_or_default().to_string_lossy();
+        let text = format!("#include \"{folder}/{MISSING_RAYS}\"\n#include \"{folder}/{name}\"\n");
+        std::fs::write(&ahead, text).map_err(|e| format!("{}: {e}", ahead.display()))?;
+    }
     let mut command = Command::new(dxc);
     command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect", "-Qstrip_debug"]);
     if let Some(size) = heap_size {
@@ -221,12 +255,19 @@ fn compile(
     if let Some(switch) = off {
         command.arg(format!("-D{switch}=0"));
     }
+    if form != Form::Own {
+        // IEEE strictness: no `fast` flag on any operation.
+        command.arg("-Gis");
+    }
     let run = command
-        .arg(from)
+        .arg(if form == Form::NoRays { &ahead } else { from })
         .arg("-Fo")
         .arg(&part)
         .output()
         .map_err(|e| format!("dxc ({}) did not start: {e}; name the compiler in DXC", dxc.display()))?;
+    if form == Form::NoRays {
+        let _ = std::fs::remove_file(&ahead);
+    }
     if !run.status.success() {
         return Err(format!("{}:\n{}", from.display(), String::from_utf8_lossy(&run.stderr)));
     }
@@ -276,29 +317,29 @@ fn replacements() {
     });
     // `source_files` lists one directory: a subdirectory under it would be
     // skipped without a word, so refuse it instead of building a smaller set.
-    // ... but for `raw/`: the raw versions of the shadows' programs, compiled into `raw/` of
-    // the output (`crates/leonida-gpu/src/raw_shadows.rs`).
-    let raw_sources = sources.join(RAW);
-    files.retain(|path| path != &raw_sources);
+    // ... but for those of [`APART`].
+    files.retain(|path| !APART.iter().any(|name| *path == sources.join(name)));
     for path in &files {
         if path.is_dir() {
             panic!(
-                "{}: subdirectories under shaders/replace other than {RAW}/ are not compiled; move its files up",
-                path.display()
+                "{}: subdirectories under shaders/replace other than {} are not compiled; move its files up",
+                path.display(),
+                APART.join(" and ")
             );
         }
     }
     files.sort();
-    let mut raw_files = if raw_sources.is_dir() {
-        source_files(&raw_sources).unwrap_or_else(|e| panic!("{e}"))
-    } else {
-        Vec::new()
-    };
-    if let Some(dir) = raw_files.iter().find(|p| p.is_dir()) {
-        panic!("{}: subdirectories under shaders/replace/{RAW} are not compiled", dir.display());
+    // Of each its files, where they are and where they go.
+    let mut apart: Vec<(Vec<PathBuf>, PathBuf, PathBuf)> = Vec::new();
+    for name in APART {
+        let dir = sources.join(name);
+        let mut of = if dir.is_dir() { source_files(&dir).unwrap_or_else(|e| panic!("{e}")) } else { Vec::new() };
+        if let Some(dir) = of.iter().find(|p| p.is_dir()) {
+            panic!("{}: subdirectories under shaders/replace/{name} are not compiled", dir.display());
+        }
+        of.sort();
+        apart.push((of, dir, out.join(name)));
     }
-    raw_files.sort();
-    let raw_out = out.join(RAW);
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
     shader_inputs(&shaders, &mut include);
@@ -308,11 +349,14 @@ fn replacements() {
         include = include.max(modified(&compiler));
     }
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<&str>)> = Vec::new();
+    #[allow(clippy::type_complexity)]
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<&str>, Form)> = Vec::new();
     // Every file of a replacement this build makes, made again now or not.
     let mut made: Vec<PathBuf> = Vec::new();
+    let whole = sources.clone();
     let in_place = files.iter().map(|p| (p, &sources, &out));
-    for (path, sources, out) in in_place.chain(raw_files.iter().map(|p| (p, &raw_sources, &raw_out))) {
+    let base = &out;
+    for (path, sources, out) in in_place.chain(apart.iter().flat_map(|(files, from, to)| files.iter().map(move |p| (p, from, to)))) {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
         else {
@@ -325,7 +369,8 @@ fn replacements() {
             failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
             continue;
         };
-        if not_compiled(name) {
+        // (A retired one of the folder itself: a program of [`APART`] under the same name is another.)
+        if *sources == whole && not_compiled(name) {
             continue;
         }
         let from = modified(path);
@@ -356,7 +401,7 @@ fn replacements() {
             line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
         });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
-        let mut variants: Vec<(PathBuf, Option<u32>, &str, Option<&str>)> = Vec::new();
+        let mut variants: Vec<(PathBuf, Option<u32>, &str, Option<&str>, Form)> = Vec::new();
         let switched = std::iter::once(&COMMITTED_GUARD).chain(TITLE_FORMS).chain(ASKED_FORMS).filter(|(switch, _)| has_switch(&source, switch));
         for (dir, off) in
             std::iter::once((out.clone(), None)).chain(switched.map(|&(switch, dir)| (out.join(dir), Some(switch))))
@@ -364,20 +409,34 @@ fn replacements() {
             for (dir, opt_flag) in
                 [(dir.clone(), "-O3")].into_iter().chain(needs_nvidia_od.then(|| (dir.join("nvidia-od"), "-Od")))
             {
-                variants.push((dir.clone(), uses_layout.then_some(1_000_000), opt_flag, off));
+                variants.push((dir.clone(), uses_layout.then_some(1_000_000), opt_flag, off, Form::Own));
                 if uses_layout {
-                    variants.push((dir.join("heap-2097152"), Some(2_097_152), opt_flag, off));
+                    variants.push((dir.join("heap-2097152"), Some(2_097_152), opt_flag, off, Form::Own));
                 }
             }
         }
-        for (dir, heap_size, opt_flag, off) in variants {
+        // (The raw versions of the shadows' programs are for Ray Reconstruction, which no Radeon has.)
+        if out == base && !NOT_ON_A_RADEON.contains(&name) {
+            let forms = TITLE_FORMS.iter().filter(|(switch, _)| *switch != RAW_ATOMICS && has_switch(&source, switch));
+            let own = std::iter::once((out.join(EXACT), None));
+            for (dir, off) in own.chain(forms.map(|&(switch, dir)| (out.join(EXACT).join(dir), Some(switch)))) {
+                variants.push((dir, uses_layout.then_some(1_000_000), "-O3", off, Form::Exact));
+            }
+        }
+        if out == base && traces(&source, sources) {
+            variants.push((out.join(NO_RAYS), uses_layout.then_some(1_000_000), "-O3", None, Form::NoRays));
+            if uses_layout {
+                variants.push((out.join(NO_RAYS).join("heap-2097152"), Some(2_097_152), "-O3", None, Form::NoRays));
+            }
+        }
+        for (dir, heap_size, opt_flag, off, form) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
             made.push(to.clone());
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, off));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, off, form));
         }
     }
     if !jobs.is_empty() {
@@ -392,10 +451,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag, off)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, off, form)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, off) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, off, form) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Mandy
+Comment=Mandy Launcher
+Exec=Mandy
+Icon=app.mandy.launcher
+Terminal=false
+Categories=Game;
+StartupNotify=true
+StartupWMClass=Mandy

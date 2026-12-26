@@ -221,6 +221,52 @@ fn seating_put_off(elsewhere: bool) -> bool {
     true
 }
 
+// ---- Cars nobody can be put into ----
+//
+// Of some models the title never seats anybody at the wheel: read in the logs of two guests, four of them, some sixty
+// refusals every ten seconds. Each car of those had one person made for it after the other, a place of the few there are
+// (`leonida_places.rs`) for each, and was kept out of sight for two and a half seconds as it came, for a driver who never sat.
+
+/// After so many different people who would not sit in cars of one model, with none who did, no more are made for them for a
+/// while; then one is, and so on.
+const REFUSES_AFTER: u32 = 3;
+const REFUSES_FOR_MS: u64 = 60_000;
+
+/// By model: how many were refused since somebody sat in one, and until when nobody is asked for.
+static SEATS_NOBODY: Mutex<std::collections::BTreeMap<u64, (u32, u64)>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// `LEONIDA_ONLINE_NO_SEAT=0`: a driver is made again and again for any car, as before.
+fn models_can_seat_nobody() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    stays_on(&ON, "LEONIDA_ONLINE_NO_SEAT")
+}
+
+/// Somebody who was made for the wheel of a car of `model` goes again: the title did not seat them.
+fn note_no_seat(model: u64, now_ms: u64) {
+    if model == 0 || !models_can_seat_nobody() {
+        return;
+    }
+    let mut all = SEATS_NOBODY.lock().unwrap_or_else(|e| e.into_inner());
+    let one = all.entry(model).or_insert((0, 0));
+    one.0 += 1;
+    if one.0 >= REFUSES_AFTER {
+        one.1 = now_ms + REFUSES_FOR_MS;
+        if one.0 == REFUSES_AFTER {
+            tracing::info!(target: "leonida_coop::meter", "online: the title seats nobody in cars of the model {model:#x}: they go without a driver, seen at once");
+        }
+    }
+}
+
+/// Somebody sits at the wheel of one.
+fn note_seat_taken(model: u64) {
+    SEATS_NOBODY.lock().unwrap_or_else(|e| e.into_inner()).remove(&model);
+}
+
+/// Whether nobody is to be made for the wheel of a car of `model` now.
+fn seats_nobody(model: u64, now_ms: u64) -> bool {
+    SEATS_NOBODY.lock().unwrap_or_else(|e| e.into_inner()).get(&model).is_some_and(|one| now_ms < one.1)
+}
+
 #[cfg(test)]
 mod leonida_seats_tests {
     use super::*;

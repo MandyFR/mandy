@@ -585,9 +585,15 @@ fn lie_as_theirs(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], dt_s: 
         if let Some(up_ms) = f.up_ms {
             let took = now_ms.saturating_sub(up_ms);
             if took >= GETS_UP_MS && body_tumbles(base, rvas, f.number) {
-                apply_remote_ped_ragdoll(base, rvas, f.ped, false);
+                // (That can be refused without a word, and was asked for once: they lay there for good, and the true one had
+                // long walked off.)
+                if f.loose_ms.take().is_some() {
+                    apply_remote_ped_ragdoll(base, rvas, f.ped, false);
+                } else if took >= GETS_UP_MS + STANDS_WITHIN_MS {
+                    stands_up_unasked(base, rvas, f.ped);
+                }
             }
-            return took < GETS_UP_MS;
+            return took < GETS_UP_MS || took < GETS_UP_MS + 4 * STANDS_WITHIN_MS && body_tumbles(base, rvas, f.number);
         }
         if f.dead {
             // (Thrown as they died they go on for a moment; a corpse is not moved about. They are kept in mind for as long as
@@ -611,6 +617,9 @@ fn lie_as_theirs(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], dt_s: 
         true
     });
 }
+
+/// One that was told to stand up and is loose still after so long is stood up without being asked.
+const STANDS_WITHIN_MS: u64 = 300;
 
 /// As a host: whom the guests knocked down, when it was, and by whom.
 static KNOCKED_DOWN: Mutex<Vec<(u32, u32, u64)>> = Mutex::new(Vec::new());
@@ -1040,6 +1049,25 @@ mod leonida_blows_tests {
         assert!(did.iter().all(|did| !matches!(did, Did::Ragdoll(..) | Did::Loose(..) | Did::MayGoLoose(_))), "{did:?}");
         lie_as_theirs(BASE, &t.table, &slots, 0.033, 20_000 + SAID_SOON_UNTIL_MS + LOOSE_WORD_MS);
         assert!(who_lies().is_empty());
+    }
+
+    /// The host's is up again and walks off; the one here is at something that says no to standing up, without a word. They were
+    /// told once and then forgotten, and lay there.
+    #[test]
+    fn who_is_not_let_up_does_not_lie_there_for_good() {
+        let (t, [_, _, somebody]) = street();
+        let mut slots = [slot(somebody)];
+        let down = |loose| vec![(1, Down { net_id: 77, loose, ..Down::default() })];
+        fake_title::stays_down(true);
+        go_down(BASE, &t.table, &mut slots, down(true), 1_000);
+        go_down(BASE, &t.table, &mut slots, down(false), 2_000);
+        for ms in (2_000..2_000 + GETS_UP_MS + 1_000).step_by(33) {
+            lie_as_theirs(BASE, &t.table, &slots, 0.033, ms);
+        }
+        assert!(!body_tumbles(BASE, &t.table, fake_title::number(somebody)));
+        assert_eq!(body_state(BASE, &t.table, fake_title::number(somebody)), Some(2), "and may go loose again");
+        assert!(who_lies().is_empty());
+        fake_title::stays_down(false);
     }
 
     /// At the host's: a guest knocked them down, near by; one who is across the town did not.

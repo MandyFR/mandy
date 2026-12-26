@@ -3,11 +3,11 @@ import userEvent from '@testing-library/user-event'
 import { flushSync } from 'svelte'
 import { beforeEach, describe, expect, test } from 'vitest'
 import type { Commands } from '../lib/backend'
-import type { BugReport, SentReport } from '../lib/backend/types'
+import type { BugReport, MyReport, SentReport } from '../lib/backend/types'
 import { i18n } from '../lib/i18n/index.svelte'
 import { processStatus, testBackend } from '../lib/state/fixtures/testBackend'
 import type { MotionEnv } from '../lib/state/motion.svelte'
-import { reportText, written } from '../lib/state/report'
+import { pieces, reportText, written } from '../lib/state/report'
 import type { Stores } from '../lib/state/stores'
 import App from './App.svelte'
 
@@ -96,12 +96,11 @@ describe('a report on a crash', () => {
     const said = screen.getByRole('textbox', { name: /What were you doing\?/ })
     expect(said).toHaveFocus()
     await user.type(said, 'Driving{Enter}at night')
-    await user.type(screen.getByRole('textbox', { name: /Your Discord name/ }), 'jany{Enter}')
     await user.click(screen.getByText('See what will be sent'))
     expect(calls('sendReport')).toEqual([])
 
     await user.click(button('Send'))
-    expect(calls('sendReport')).toEqual([['Driving\nat night', 'jany']])
+    expect(calls('sendReport')).toEqual([['Driving\nat night']])
     await waitFor(() => expect(status()).toHaveTextContent('Thank you, report no. 3'))
     expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
     expect(button('Close')).toHaveFocus()
@@ -175,7 +174,7 @@ describe('a report on a crash', () => {
       await waitFor(() => expect(status()).toHaveTextContent(text))
       expect(button('Try again')).toHaveFocus()
       await user.click(button('Save the report'))
-      expect(calls('saveReport')).toEqual([['driving', '']])
+      expect(calls('saveReport')).toEqual([['driving']])
       await waitFor(() => expect(status()).toHaveTextContent('Saved: mandy-report-5.txt'))
       expect(screen.getByRole('textbox', { name: /What were you doing\?/ })).toHaveValue('driving')
       await user.click(button('Try again'))
@@ -198,7 +197,7 @@ describe('a report on a crash', () => {
     await user.type(screen.getByRole('textbox', { name: /What were you doing\?/ }), 'driving')
     await user.click(within(dialog()!).getByRole('button', { name: 'Save the report' }))
     await waitFor(() => expect(status()).toHaveTextContent('Saved: mandy-report-5.txt'))
-    expect(calls('saveReport')).toEqual([['driving', '']])
+    expect(calls('saveReport')).toEqual([['driving']])
     expect(calls('sendReport')).toEqual([])
     await user.click(button('Close'))
     expect(dialog()).not.toBeInTheDocument()
@@ -241,11 +240,11 @@ describe('a report on a crash', () => {
       return at.id || at.tagName + ':' + (at.textContent ?? '').trim().slice(0, 8)
     }
     const stops = [reached()]
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 3; i++) {
       await user.tab()
       stops.push(reached())
     }
-    expect(stops).toEqual(['report-said', 'report-reply', 'SUMMARY:See what', 'BUTTON:Cancel', 'BUTTON:Send'])
+    expect(stops).toEqual(['report-said', 'SUMMARY:See what', 'BUTTON:Cancel', 'BUTTON:Send'])
     await user.tab()
     expect(reached()).toBe('report-said')
     // Open, the fold's text is a stop too: it scrolls.
@@ -299,10 +298,103 @@ describe('a report made by hand', () => {
   })
 })
 
+describe('the reports already sent', () => {
+  const entry = (name = 'Report a bug') => within(screen.getByRole('banner')).getByRole('button', { name })
+  const report = (number: number, more: Partial<MyReport> = {}): MyReport => ({
+    number,
+    sentAt: Math.floor(Date.now() / 1000) - 7200,
+    about: 'driving at night',
+    crash: false,
+    state: 'looking',
+    version: '',
+    answer: '',
+    news: false,
+    ...more,
+  })
+  const items = () => within(screen.getByRole('list', { name: 'My reports' })).getAllByRole('listitem')
+
+  test('a player who sent none sees nothing of it', async () => {
+    await start()
+    expect(calls('myReports')).toEqual([[true]])
+    await user.click(entry())
+    expect(within(dialog()!).queryByRole('radio')).not.toBeInTheDocument()
+    expect(calls('myReports')).toHaveLength(1)
+  })
+
+  test('each has its number, its words, where the team is and the answer; what is new is told of until it was seen', async () => {
+    const mine = [
+      report(21, { about: '', crash: true }),
+      report(16, { state: 'fixed', version: '2.2.2', news: true, answer: 'Found **it**.\nPut `A=1` there <b>now</b>' }),
+    ]
+    await start(undefined, { myReports: () => Promise.resolve(mine) })
+    await waitFor(() => expect(screen.getByTestId('report-news')).toHaveTextContent(/^1$/))
+    expect(calls('myReportsSeen')).toEqual([])
+    // It opens on them: that is what the player comes for.
+    await user.click(entry('There is news of your report'))
+    const [crashed, fixed] = items()
+    expect(crashed).toHaveTextContent('Report no. 21 2 hours ago Looking into it A crash, nothing written')
+    expect(fixed).toHaveTextContent('Report no. 16 2 hours ago Fixed in 2.2.2 driving at night Found it.')
+    expect(within(fixed!).getByText('A=1').tagName).toBe('CODE')
+    expect(fixed!.querySelector('.answer')!.textContent).toContain('there <b>now</b>')
+    expect(calls('myReportsSeen').length).toBeGreaterThan(0)
+    await user.click(button('Close'))
+    expect(screen.queryByTestId('report-news')).not.toBeInTheDocument()
+    // Then a new one comes first, with the others beside it.
+    await user.click(entry())
+    expect(screen.getByRole('textbox', { name: /What were you doing\?/ })).toBeInTheDocument()
+    await user.click(screen.getByRole('radio', { name: 'My reports' }))
+    expect(items()).toHaveLength(2)
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
+    expect(calls('sendReport')).toEqual([])
+  })
+
+  test('one just sent is among them', async () => {
+    const mine: MyReport[] = []
+    await start(
+      { kind: 'sent', number: 22 },
+      {
+        myReports: () => Promise.resolve([...mine]),
+      },
+    )
+    await user.click(entry())
+    await waitFor(() => expect(button('Send')).toBeEnabled())
+    mine.push(report(22))
+    await user.click(button('Send'))
+    await waitFor(() =>
+      expect(status()).toHaveTextContent('Thank you, report no. 22 You will see here where we are with it'),
+    )
+    await user.click(await screen.findByRole('radio', { name: 'My reports' }))
+    expect(items()[0]).toHaveTextContent('Report no. 22')
+  })
+
+  test('the window on a crash is about that crash, and has the others beside it once it left', async () => {
+    const mine = [report(16, { news: true })]
+    await start({ kind: 'sent', number: 23 }, { myReports: () => Promise.resolve([...mine]) })
+    await openAfterCrash()
+    expect(within(dialog()!).queryByRole('radio')).not.toBeInTheDocument()
+    expect(screen.getByRole('textbox', { name: /What were you doing\?/ })).toBeInTheDocument()
+    mine.unshift(report(23, { about: '', crash: true }))
+    await user.click(button('Send'))
+    await user.click(await screen.findByRole('radio', { name: 'My reports' }))
+    expect(items()[0]).toHaveTextContent('Report no. 23')
+    expect(items()[0]).toHaveTextContent('A crash, nothing written')
+  })
+
+  test('an answer is Discord’s bold and code, and text', () => {
+    expect(pieces('a **b** `c d` **e\nf** ``')).toEqual([
+      { kind: 'text', text: 'a ' },
+      { kind: 'bold', text: 'b' },
+      { kind: 'text', text: ' ' },
+      { kind: 'code', text: 'c d' },
+      { kind: 'text', text: ' **e\nf** ``' },
+    ])
+  })
+})
+
 test('what the player writes is cleaned as the relay would', () => {
   expect(written(' a`b\r\nc\u202ed\u0007 ', false)).toBe("a'b c d")
   expect(written('a\r\nb\u0007c', true)).toBe('a\nb c')
-  expect(reportText({ ...made, pc: '', log: '' }, '  ', '')).not.toMatch(/said|reply|pc|log/)
+  expect(reportText({ ...made, pc: '', log: '' }, '  ')).not.toMatch(/said|pc|log/)
 })
 
 test('the mock sends nothing anywhere: its answer is the scenario’s', async () => {
@@ -314,7 +406,7 @@ test('the mock sends nothing anywhere: its answer is the scenario’s', async ()
   }) as typeof fetch
   try {
     const { commands } = testBackend({ scenario: 'report-many' }).backend
-    expect(await commands.sendReport('', '')).toEqual({ kind: 'many' })
+    expect(await commands.sendReport('')).toEqual({ kind: 'many' })
     expect(seen).toEqual([])
   } finally {
     globalThis.fetch = fetched

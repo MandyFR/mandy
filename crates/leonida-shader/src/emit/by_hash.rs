@@ -1018,6 +1018,12 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // And `LEONIDA_RT_STAND_IN_CORNERS` for those programs too.
     let on = super::sites::stand_in_corners();
     let digest = stand_in_corners_keyed(digest, on, on && super::sites::gives_corners(h));
+    // option-only: begin
+    // And `LEONIDA_CLASS_BITS` for the programs with a float class test against a constant.
+    let digest = super::class_bits::keyed(digest, program.as_ref());
+    // And the forms of a Radeon's that take some programs only (`amd::keyed`): every other program keeps its key.
+    let digest = super::amd::keyed(digest, h, program.as_ref());
+    // option-only: end
     // And the ray-tracing diagnostics switched on, for those programs too.
     rt_diagnostics_keyed(digest, rt_diagnostics_of(h, super::sites::rt_diagnostics()))
 }
@@ -1508,14 +1514,15 @@ mod tests {
         assert!(!core.is_empty());
         // option-only: begin
         // (and the options' own file, `emit::postfx`, in the key of what it changes alone)
-        // (and the reflections' second translation, `emit::raw_reflections`, likewise)
-        assert_eq!(scoped.len(), 12);
+        // (and the reflections' second translation, `emit::raw_reflections`, and `emit::class_bits`, likewise)
+        // (and the nested joins of a Radeon's one program, `emit::amd::NESTS`)
+        assert_eq!(scoped.len(), 14);
         assert!(scoped[8..].iter().all(|s| !core.contains(s) && !aux.contains(s)));
         let scoped = &scoped[..8];
         // option-only: end
         assert_eq!(scoped.len(), 8);
         // amd-only: begin
-        assert_eq!(aux.len(), 9);
+        assert_eq!(aux.len(), 10);
         // amd-only: end
         // amd-key: assert_eq!(aux.len(), 8);
         for s in scoped {

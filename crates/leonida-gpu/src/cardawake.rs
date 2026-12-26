@@ -138,6 +138,7 @@ pub(crate) fn presented(drawn: u64) {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WATCH: Mutex<Watch> = Mutex::new(Watch::new());
     let draws = drawn.saturating_sub(LAST.swap(drawn, Relaxed));
+    crate::outside::drew(draws);
     crate::reflex::lift(asked(crate::reflex::active(), on, || {
         WATCH.lock().unwrap_or_else(PoisonError::into_inner).frame(draws, Instant::now(), may)
     }));

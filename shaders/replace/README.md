@@ -46,6 +46,21 @@ the entire `target/shader-replace/` tree, including the subdirectory and the bin
 Both layouts keep the layer's fixed-size slot shift and stride arrays. Their bounds are independent of
 the descriptor heap layout.
 
+## The builds for a Radeon
+
+A Radeon under Windows takes a build of its own, compiled with `-Gis` into `exact/`: no operation has the `fast` flag, which
+lets AMD's compiler take out a guard against an infinite number or one that is none ("0 times anything is 0", `isfinite`).
+NVIDIA, Intel and Wine take the builds beside it, and `made-files` names those of `exact/` for no other card, so a change of
+the option alone makes nobody else prepare anything again. The programs no Radeon runs have none (`NOT_ON_A_RADEON`).
+
+## The builds whose rays all miss
+
+A card below DirectX ray tracing 1.1 (a GTX 1660) takes no program with a `RayQuery`, so each source that traces is compiled
+once more for it, into `no-rays/`: the same source behind `no_rays.hlsli`, where `RayQuery` is a type of ours that finds
+nothing. The program writes what it writes for a ray that met nothing, and reads no structure. The header has every method
+the sources use; a source that uses another fails the build until it is there. No card that traces takes these builds, and
+nothing is prepared again on one when they change. Intel's cards have none (their atomics are other builds' too).
+
 ## What we add to a title's program
 
 Where a source does something the title's program does not, it has a switch for it: `#ifndef LEONIDA_STEADY_<what>`, 1 there,
@@ -64,6 +79,14 @@ with a format (`RWBuffer<uint>`, "UAVTyped" in its `PSV0`) takes them through `H
 ones in the folder, typed ones in `typed-atomics/`, which an Intel card under Windows takes (with `LEONIDA_TABLE_ATOMICS`, as
 the translations do). A raw atomic through a typed view is not defined, and an Arc keeps the first quarter of them. A new
 source with such atomics does the same (a test looks: `the_atomics_of_the_view_heap_have_a_typed_build`).
+
+## Mesh programs asked for
+
+`meshes/` has mesh programs that are taken with `LEONIDA_OWN_MESHES=1` alone; without it the translations run and nobody's
+pipelines are made again for them. They bind what their translation binds, with no declaration beside them. Every read of the
+draw's words goes by a row the compiler does not know (`c_` in `words.hlsli`): with rows the code names, NVIDIA drivers mix up the
+words of some draws of a mesh pipeline, which drew black objects and flying plants with earlier ones. `SV_Position` is `precise`
+there, the translation's to the bit: a depth pass before may draw the same pieces with a translated program.
 
 ## The one rule: you replace the code, not the interface
 

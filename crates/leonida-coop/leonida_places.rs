@@ -270,7 +270,8 @@ fn goes_or_is_driven(slot: &CoopWorldSyncSlot) -> bool {
 /// Whether it has its place before all that stands far off: it is near, or it goes.
 fn is_seen_first(slot: &CoopWorldSyncSlot, player: [f32; 3]) -> bool {
     let away = on_the_map(slot.target_pos, player);
-    slot.is_mission || away <= TABLE_NEAR_M || slot.is_veh && away <= GOES_WITHIN_M && goes_or_is_driven(slot)
+    let near_m = if !slot.is_veh && walkers_by_view() { WALKER_NEAR_M } else { TABLE_NEAR_M };
+    slot.is_mission || away <= near_m || slot.is_veh && away <= GOES_WITHIN_M && goes_or_is_driven(slot)
 }
 
 impl NoPlace {
@@ -342,11 +343,11 @@ fn all_places(base: u64, rvas: &RvaTable) -> String {
 }
 
 #[cfg(test)]
-mod leonida_places_tests {
+pub(crate) mod leonida_places_tests {
     use super::fake_title::{self, BASE, Kind, title};
     use super::*;
 
-    const ME: [f32; 3] = [1_000.0, 1_000.0, 20.0];
+    pub(in crate::hook) const ME: [f32; 3] = [1_000.0, 1_000.0, 20.0];
 
     fn slot(net_id: u32, away: f32, side: f32, goes: f32) -> CoopWorldSyncSlot {
         let slot = leonida_streets_tests::slot(net_id, [ME[0] + away, ME[1] + side, ME[2]]);
@@ -355,14 +356,14 @@ mod leonida_places_tests {
 
     /// A guest's game: its session's own steps, one update after the other, on the title of the tests, that has 150 places for
     /// vehicles and as many for people and takes some updates to take one away.
-    struct Guest {
+    pub(in crate::hook) struct Guest {
         t: fake_title::Title,
         me: u64,
-        slots: Vec<CoopWorldSyncSlot>,
+        pub(in crate::hook) slots: Vec<CoopWorldSyncSlot>,
         tick: u64,
         /// What was given up, and at which update the title is done with it; and how many there were.
         leaves: Vec<(u64, u64)>,
-        gave_up: usize,
+        pub(in crate::hook) gave_up: usize,
         /// How many who sat in a car were taken out of it.
         got_out: usize,
     }
@@ -370,7 +371,7 @@ mod leonida_places_tests {
     const TITLE_TAKES: u64 = 10;
 
     impl Guest {
-        fn new(vehicles: bool) -> Self {
+        pub(in crate::hook) fn new(vehicles: bool) -> Self {
             let mut t = title();
             if vehicles {
                 t.makes_vehicles();
@@ -386,21 +387,42 @@ mod leonida_places_tests {
             COOP_VEH_INFLIGHT_MAP.lock().unwrap().clear();
             come_and_go().clear();
             LEAVING.iter().for_each(|all| all.lock().unwrap().clear());
+            leonida_walkers_tests::begins_anew();
             Self { t, me, slots: Vec::new(), tick: 0, leaves: Vec::new(), gave_up: 0, got_out: 0 }
         }
 
         /// One of the host's cars that is here already, with somebody at its wheel there.
         fn driven(&mut self, net_id: u32, away: f32) {
-            let slot = slot(net_id, away, 0.0, 12.0);
+            self.drives_at(net_id, [ME[0] + away, ME[1], ME[2]]);
+        }
+
+        pub(in crate::hook) fn drives_at(&mut self, net_id: u32, at: [f32; 3]) {
+            let slot = CoopWorldSyncSlot { last_vel: [0.0, 12.0, 0.0], ..leonida_streets_tests::slot(net_id, at) };
             let ent_ptr = self.t.make(Kind::Vehicle, slot.target_pos);
             fake_title::set_model(ent_ptr, 0xCA2);
             self.t.seats(ent_ptr, 4);
             self.slots.push(CoopWorldSyncSlot { ent_ptr, veh_flags: crate::coop::WORLD_ENT_FLAG_HAS_DRIVER, ..slot });
         }
 
-        fn updates(&mut self, n: usize) {
+        /// The camera is where they are, and looks that way on the map.
+        pub(in crate::hook) fn looks(&mut self, [x, y]: [f32; 2]) {
+            let camera: &'static [[u32; 4]; 4] = Box::leak(Box::new([
+                [y, -x, 0.0, 0.0].map(f32::to_bits),
+                [x, y, 0.0, 0.0].map(f32::to_bits),
+                [0.0f32, 0.0, 1.0, 0.0].map(f32::to_bits),
+                trainer::pack_sector_pos(ME),
+            ]));
+            self.t.table.cam_mat_base = camera.as_ptr() as u64 - BASE;
+        }
+
+        pub(in crate::hook) fn has_a_driver(&self, veh: u64) -> bool {
+            read_veh_seat_ped_safe(BASE, &self.t.table, veh, 0).is_some()
+        }
+
+        pub(in crate::hook) fn updates(&mut self, n: usize) {
             for _ in 0..n {
                 self.tick += 1;
+                leonida_walkers_tests::CLOCK.set(Some(33 * self.tick));
                 crate::creation::begin_update();
                 let over = self.leaves.iter().filter(|one| one.0 <= self.tick).map(|one| one.1).collect::<Vec<_>>();
                 self.leaves.retain(|one| one.0 > self.tick);
@@ -461,6 +483,7 @@ mod leonida_places_tests {
 
     impl Drop for Guest {
         fn drop(&mut self) {
+            leonida_walkers_tests::CLOCK.set(None);
             leonida_drivers_tests::forget_all();
         }
     }
@@ -509,6 +532,8 @@ mod leonida_places_tests {
     #[test]
     fn who_walks_far_off_makes_room_for_who_sits_at_a_wheel() {
         use crate::coop::{Rider, leonida_riders_for_tests as say};
+        // (Without who is on foot farther off keeping their places from the far ones: `leonida_walkers.rs`.)
+        SAY_NO.with_borrow_mut(|no| no.push("LEONIDA_ONLINE_WALKERS"));
         let mut g = Guest::new(false);
         g.slots = (0..200).map(|i| CoopWorldSyncSlot { is_veh: false, model_hash: 0xF00D, ..slot(1 + i, 10.0 + 1.5 * i as f32, 5.0, 1.4) }).collect();
         g.updates(400);
@@ -528,6 +553,7 @@ mod leonida_places_tests {
         assert_eq!(g.got_out, 0, "and nobody got out again");
         let near = |s: &CoopWorldSyncSlot| !s.is_veh && on_the_map(s.target_pos, ME) < TABLE_NEAR_M;
         assert_eq!(g.here(near), g.slots.iter().filter(|s| near(s)).count(), "nobody who is near went");
+        SAY_NO.with_borrow_mut(Vec::clear);
     }
 
     /// Nothing far off comes and goes: once it had to wait there have to be a good many places more.
@@ -623,6 +649,7 @@ mod leonida_places_tests {
     #[test]
     fn who_sits_at_a_wheel_has_a_place_among_the_parts_of_people() {
         use crate::coop::{Rider, leonida_riders_for_tests as say};
+        SAY_NO.with_borrow_mut(|no| no.push("LEONIDA_ONLINE_WALKERS"));
         let run = || {
             let mut g = Guest::new(false);
             g.t.has_places(150, 600);

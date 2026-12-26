@@ -30,9 +30,28 @@ day that total began, are those who were never counted before or only before it.
 
 The sender's address reaches Cloudflare as with any web request. The relay holds it in memory (of an IPv6 one, its first
 64 bits) to refuse floods, for ten minutes, or an hour for a bug report, and two more at most; it writes it nowhere and
-has request logs off. A launcher whose player turned the count off sends nothing.
+has request logs off.
 
 Somebody who wants to can send made-up counts: these are figures to look at, not proof of anything.
+
+### A player who does not want to be counted
+
+Turning the count off, in the launcher's notice or its settings, sends one `POST /v1/refused`:
+
+```json
+{ "refused": true }
+```
+
+It says that somebody refused, and nothing else: no version (its `User-Agent` leaves it out), no day, no name or number.
+After it the launcher tells nothing of this player. One who turns the count on again is told of once too,
+`{ "refused": false }`, so that the refusals less those who came back are the ones that stand. Each is sent once in the
+life of a launcher, whatever the player does with the switch afterwards; one that did not get through is sent again at
+the next start, until the relay answers `{ "counted": true }`. (If that answer alone is lost, the refusal is counted
+twice: nothing here could tell.)
+
+The launchers up to 2.2.1 did not say that a refusal is counted, so who refused in one of them is not told of, then or
+later: the number is that of the refusals since the version that says it. The relay holds a refusal to the same limits
+as a game, counts it under the day in Paris, and keeps the numbers of each day.
 
 ## Bug reports
 
@@ -64,10 +83,24 @@ The relay keeps, for a bug, its title, versions and number, and nothing of the r
 ## Reading it
 
 - `GET /v1/now`, open to all: `{ "playing": 31, "today": 185, "everyone": 185, "since": "2026-12-25", "days": [...] }`.
+- `GET /v1/followed?n=16,21`, open to all, twenty numbers at most: `{ "reports": [{ "number": 16, "state": "fixed", "version": "2.2.2", "answer": "..." }] }`,
+  with `looking`, `dev`, `fixed` or `answered`. The launcher asks it for the reports it sent, and the forum says the same.
 - `GET /v1/counts` and `GET /v1/reports?since=<seconds>`, with `Authorization: Bearer <READ_KEY>`: what is behind the
-  counts, and the last reports read back from Discord. `POST /v1/reports` with `{ "done": "<bug>" }` puts a mark on a bug
-  that was looked into; it goes when the bug is reported again. Without the secret `READ_KEY` (32 characters or more)
-  nobody reads them.
+  counts, with the refusals (`"refusals": { "refused": 12, "back": 3, "days": [["2026-12-26", 12, 3]] }`: in all, then
+  refused and back for each of the last sixty days that had any), and the last reports read back from Discord.
+  `POST /v1/reports` with `{ "done": "<bug>" }` puts a mark on a bug that was looked into; it goes when the bug is
+  reported again. With `"say": "<words>"` too (1,500 characters at most) the bot writes them in the bug's thread first.
+  Without the secret `READ_KEY` (32 characters or more) nobody reads them.
+
+`CHANNEL_ANSWERS` is a forum every player can read. Each report is a post there, a crash or not: its title is the number its
+player was given with their own words, or what happened; then what they wrote, the PC, the log and our answer. The bot sets
+the forum's tags of these names, if they are there: `Looking into it`, `In dev` (being corrected), `Fixed` (it is, and comes with
+the next update) or `Answered` (there was nothing to correct). `"state": "Fixed", "version": "2.2.2"` in the request says which: without it, an
+answer means `Answered`. The title stays: a new one would write a line in the post. An answer to `<bug>#<number>` goes to that report alone, one to `<bug>` to all of the
+bug's that wait. The launcher takes the names, the folders and the addresses out before a report leaves; what goes there
+is looked through once more for the name of an account. `{ "done": "<bug>", "copy": true }` puts a bug there that came before
+the forum did. The bot needs, there: View Channel, Create Posts, Send Messages in Posts, Attach Files and Read Message
+History.
 
 ## Watching pages
 

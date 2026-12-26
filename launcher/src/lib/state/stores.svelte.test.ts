@@ -109,6 +109,13 @@ describe('createStores', () => {
     expect(stores.screen).toBe('first-run')
   })
 
+  test('the folder taken in the place of the one chosen is said', async () => {
+    const { stores } = await setup({ commands: { gameNear: () => Promise.resolve('D:\\Games\\GTA VI') } })
+    expect(await stores.settings.setPath('gameDir', 'D:\\Games')).toBeNull()
+    expect(stores.notices.items).toHaveLength(1)
+    expect(stores.notices.items[0]?.body).toMatch(/^Mandy uses D:\\Games\\GTA VI: /)
+  })
+
   test('what the stores notify is pushed to the notice store', async () => {
     const { stores } = await setup({ commands: { pcChecks: () => Promise.reject(new Error('checks broke')) } })
     await stores.setup.refresh()

@@ -26,7 +26,8 @@ pub struct Item {
     pub path: PathBuf,
 }
 
-fn safe_name(name: &str) -> bool {
+/// A file or folder name Windows takes as it is written.
+pub fn safe_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
     !name.is_empty()
         && !name.ends_with(['.', ' '])
@@ -100,6 +101,35 @@ pub fn native(name: &str) -> bool {
         && Path::new(name).extension().is_some_and(|e| ["dll", "asi"].iter().any(|kind| e.eq_ignore_ascii_case(kind)))
 }
 
+/// Whether `name` is what makes the game load a Lua mod: the `mod.json` of a folder of the mods folder.
+pub fn lua(name: &str) -> bool {
+    name.split_once('/').is_some_and(|(folder, file)| !folder.is_empty() && file.eq_ignore_ascii_case("mod.json"))
+}
+
+/// A file of the mods folder the game loads a mod by: without it, the mod's other files do nothing.
+pub fn loadable(name: &str) -> bool {
+    native(name) || lua(name)
+}
+
+/// [`scan`], and the Lua mods the launcher knows (`lua_mods`, by their `mod.json`): those the player keeps there without
+/// it are switched in the game's own menu or by hand, as before.
+pub fn all(dir: &Path) -> Result<Vec<Item>> {
+    let mut items = scan(dir)?;
+    for name in super::import::lua_mods(dir) {
+        let Some((folder, _)) = name.split_once('/') else { continue };
+        // One whose folder leads elsewhere by now is left alone, and does not stop the others.
+        if !check_dir(&dir.join(folder)).unwrap_or(false) {
+            continue;
+        }
+        let (on, off) = (dir.join(&name), parked(dir, &name));
+        let enabled = on.is_file();
+        let Some(path) = (if enabled { Some(on) } else { off.clone() }) else { continue };
+        let Ok(Some(size)) = metadata(&path).map(|meta| meta.map(|meta| meta.len())) else { continue };
+        items.push(Item { name, enabled, size, conflict: enabled && off.is_some(), path });
+    }
+    Ok(items)
+}
+
 /// The mods of folder `dir`, on or off; none when it is not there.
 pub fn scan(dir: &Path) -> Result<Vec<Item>> {
     let mut items = Vec::new();
@@ -133,7 +163,7 @@ pub fn scan(dir: &Path) -> Result<Vec<Item>> {
 
 /// Where `name` of folder `dir` is when it is off.
 pub fn parked(dir: &Path, name: &str) -> Option<PathBuf> {
-    if !native(name) {
+    if !loadable(name) {
         return None;
     }
     ["disabled", "off"].iter().map(|suffix| dir.join(format!("{name}.{suffix}"))).find(|path| path.is_file())
@@ -142,7 +172,7 @@ pub fn parked(dir: &Path, name: &str) -> Option<PathBuf> {
 // std::fs::rename can overwrite a destination created between the check and the
 // move. Use the OS's no-replace operation even under the launcher's command lock.
 #[cfg(windows)]
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -159,7 +189,7 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let named = |path: &Path| CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other);
     let (old, new) = (named(from)?, named(to)?);
@@ -177,7 +207,7 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn rename_new(_: &Path, _: &Path) -> io::Result<()> {
+pub fn rename_new(_: &Path, _: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
@@ -241,7 +271,7 @@ pub fn apply(moves: &Moves, save: impl FnOnce() -> Result<()>) -> Result<()> {
 
 /// Turns the mods `names` of `dir` on or off, all of them or none.
 pub fn set(dir: &Path, names: &[String], on: bool) -> Result<()> {
-    let items = scan(dir)?;
+    let items = all(dir)?;
     let mut moves = Vec::new();
     for name in names {
         let item = items

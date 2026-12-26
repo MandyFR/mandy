@@ -8,7 +8,7 @@ use std::{
 
 use serde::Serialize;
 
-use crate::{config::Config, diagnostics, page_file, process, runtimes, selfinstall, settings, stats::PrepareState};
+use crate::{config::Config, diagnostics, native_engine, page_file, process, runtimes, selfinstall, settings, stats::PrepareState};
 
 /// How many missing files are named; the rest is counted.
 const NAMED: usize = 3;
@@ -56,7 +56,11 @@ pub fn check(config: &Config, state: PrepareState) -> StartCheck {
         missing: diagnostics::missing_archives(&problems).take(NAMED).map(str::to_owned).collect(),
         archives: diagnostics::archives(),
         not_the_game: diagnostics::not_the_game(&problems),
-        room: short_of_room(&needs(config, state), selfinstall::free_bytes, size),
+        room: if native_engine::chosen(config) {
+            short_of_room(&native_engine::needs(config), native_engine::SPARE, selfinstall::free_bytes, size)
+        } else {
+            short_of_room(&needs(config, state), SPARE, selfinstall::free_bytes, size)
+        },
         memory: page_file::short(),
         gone: process::runtime_dir(&config.paths.leonida_exe)
             .map(|root| runtimes::gone(&root, &config.paths.game_dir))
@@ -94,9 +98,10 @@ fn pipelines_dir(config: &Config) -> Option<PathBuf> {
 }
 
 /// The first drive without the room for what `needs` writes there. What a preparation cut short left there already
-/// counts, and is only looked at when the drive is short.
+/// counts, and is only looked at when the drive is short. `spare` is left free past them.
 fn short_of_room(
     needs: &[(PathBuf, u64)],
+    spare: u64,
     free: impl Fn(&Path) -> Option<u64>,
     size: impl Fn(&Path) -> u64,
 ) -> Option<Room> {
@@ -107,9 +112,9 @@ fn short_of_room(
     drives.into_iter().find_map(|(drive, needs)| {
         let whole: u64 = needs.iter().map(|(_, bytes)| bytes).sum();
         // (A drive that does not say is not taken for a full one.)
-        let free = free(&needs[0].0).filter(|free| *free < whole + SPARE)?;
+        let free = free(&needs[0].0).filter(|free| *free < whole + spare)?;
         let there: u64 = needs.iter().map(|(dir, bytes)| size(dir).min(*bytes)).sum();
-        let needed = whole - there + SPARE;
+        let needed = whole - there + spare;
         (free < needed).then_some(Room { drive, free, needed })
     })
 }
@@ -170,7 +175,7 @@ mod tests {
         config.paths.cache_dir = PathBuf::from(r"C:\Mandy\cache");
         let first = needs(&config, PrepareState::NotPrepared);
         let short = |needs: &[(PathBuf, u64)], c: u64, d: u64, there: u64| {
-            short_of_room(needs, |dir| Some(if dir.starts_with(r"D:\") { d } else { c }), |_| there)
+            short_of_room(needs, SPARE, |dir| Some(if dir.starts_with(r"D:\") { d } else { c }), |_| there)
         };
         let lacks = short(&first, 3 * GB, 0, 0).unwrap();
         assert_eq!((lacks.drive.as_str(), lacks.free), ("C:", 3 * GB));
@@ -181,7 +186,7 @@ mod tests {
         assert_eq!(short(&first, 3 * GB, 0, 2 * GB), None);
         assert!(short(&first, GB / 2, 0, 9 * GB).is_some_and(|lacks| lacks.needed == SPARE), "never less than the spare");
         // A drive that does not say has room; a start that prepares nothing, or may, needs none.
-        assert_eq!(short_of_room(&first, |_| None, |_| 0), None);
+        assert_eq!(short_of_room(&first, SPARE, |_| None, |_| 0), None);
         for state in [PrepareState::Prepared, PrepareState::Unknown] {
             assert!(needs(&config, state).is_empty());
         }
@@ -206,7 +211,7 @@ mod tests {
         assert_eq!(at(&config), Path::new(r"C:\Mandy\cache\pipelines"));
         fs::write(&settings, "upscaler = dlss\npipeline_cache_dir = \"D:\\Mandy pipelines\"\n").unwrap();
         assert_eq!(at(&config), Path::new(r"D:\Mandy pipelines"));
-        let lacks = short_of_room(&needs(&config, PrepareState::NotPrepared), |dir| Some(if dir.starts_with(r"D:\") { GB } else { 9 * GB }), |_| 0);
+        let lacks = short_of_room(&needs(&config, PrepareState::NotPrepared), SPARE, |dir| Some(if dir.starts_with(r"D:\") { GB } else { 9 * GB }), |_| 0);
         assert_eq!(lacks.map(|lacks| (lacks.drive, lacks.needed)), Some(("D:".into(), PIPELINES + SPARE)));
         config.launch.advanced = r"LEONIDA_PIPELINE_CACHE_DIR=E:\typed".into();
         assert_eq!(at(&config), Path::new(r"E:\typed"));

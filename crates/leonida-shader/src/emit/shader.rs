@@ -1632,6 +1632,19 @@ impl Shader {
             if used.wave_ops {
                 self.flags |= flags::WAVE_OPS;
             }
+            // amd-only: begin
+            // Barycentrics declared for a value nothing reads once the module is clean (a join of the
+            // lanes a kill lets go on): an Arc card whose driver has no `SV_Barycentrics` refuses every
+            // pipeline that declares them. They come last, so no other input's number changes.
+            if super::amd::host_intel() && self.pixel && self.flags & flags::BARYCENTRICS != 0 {
+                while self.inputs.last().is_some_and(|e| e.kind == 28) && !self.m.reads_input(self.inputs.len() as u64 - 1) {
+                    self.inputs.pop();
+                }
+                if !self.inputs.iter().any(|e| e.kind == 28) {
+                    self.flags &= !flags::BARYCENTRICS;
+                }
+            }
+            // amd-only: end
         }
         let mut resources = None;
         let mut bindings = Vec::new();
@@ -1970,6 +1983,12 @@ impl Shader {
             self.m.skip_empty_edges();
         }
         // amd-only: end
+        // option-only: begin
+        // (one program's joins inside one another, on a Radeon: `amd::NEST_JOINS`)
+        if super::amd::nests_joins(super::by_hash::current_hash()) && self.m.nest_joins(super::amd::WIDE_JOIN) > 0 {
+            self.m.verify_after("nest_joins");
+        }
+        // option-only: end
         if let Some(rounds) = super::by_hash::current_lowering().rounds {
             self.m.tighten_loop_limits(super::lower::COMPUTE_LOOP_LIMIT, rounds);
         }

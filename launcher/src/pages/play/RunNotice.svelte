@@ -5,7 +5,7 @@
   /** Why the last run failed, on the page the player is on: PLAY starts from every page. */
   let { ondismissed }: { ondismissed?: () => void } = $props()
 
-  const { run, setup, report, sendsReports, hardware } = useStores()
+  const { run, setup, report, sendsReports, hardware, engine } = useStores()
   const navigate = useNavigate()
 
   const failed = $derived(run.state.kind === 'failed' ? run.state : null)
@@ -31,6 +31,7 @@
     {sendsReports}
     onpaths={() => navigate('settings', 'paths')}
     oncompile={() => void run.prepare()}
+    onusual={engine.native ? () => engine.choose('usual') : undefined}
     ondismiss={() => {
       run.dismiss()
       ondismissed?.()

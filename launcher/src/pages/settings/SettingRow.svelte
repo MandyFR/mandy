@@ -25,6 +25,7 @@
   import {
     definitionOfRow,
     knownDefault,
+    nativeLack,
     rowHint,
     rowF1Choice,
     rowLabel,
@@ -109,23 +110,31 @@
 
   const ps5Pro = $derived(row.id === 'console' && current.value === PS5_PRO)
 
+  // The native engine has no use for some settings, or not for the choice made.
+  const natively = $derived(stores.engine.native ? nativeLack(row, current.value, definition) : null)
+  const engineRow = $derived(row.source.kind === 'launch' && row.source.key === 'engine' && stores.engine.native)
+
   /** What must be seen without asking for help: why the setting cannot be used, or what stands in its way. */
   const note = $derived(
     current.dimmed && row.off
       ? t(row.off)
-      : xefgNote
-        ? t('settings.upscaling.xefg.two_times')
-        : noDitto
-          ? t(noDitto)
-          : isLinuxNvProfile
-            ? t('settings.paths.nvProfile.linux')
-            : noProfile
-              ? t('settings.paths.nvProfile.not_nvidia')
-              : ps5Pro && ps5ProTooHeavy(stores.hardware.current)
-                ? t('settings.graphics.console.ps5_pro.memory')
-                : capped !== null
-                  ? t('settings.paths.uiSize.capped', { pct: Math.round(capped * 100) })
-                  : '',
+      : engineRow
+        ? t('native.lacks')
+        : natively
+          ? t(natively)
+          : xefgNote
+            ? t('settings.upscaling.xefg.two_times')
+            : noDitto
+              ? t(noDitto)
+              : isLinuxNvProfile
+                ? t('settings.paths.nvProfile.linux')
+                : noProfile
+                  ? t('settings.paths.nvProfile.not_nvidia')
+                  : ps5Pro && ps5ProTooHeavy(stores.hardware.current)
+                    ? t('settings.graphics.console.ps5_pro.memory')
+                    : capped !== null
+                      ? t('settings.paths.uiSize.capped', { pct: Math.round(capped * 100) })
+                      : '',
   )
   /** What the setting does. PS5 Pro says what it is, and what else it sets. */
   const hint = $derived(
@@ -328,7 +337,9 @@
     rowAdvice(row.id, recommendedSetup(stores.hardware.current), stores.settings.config, stores.settings.values),
   )
   const computed = $derived(
-    row.id === 'upscaler_mode' && !current.dimmed ? renderSize(ctx.config.launch.resolution, text) : null,
+    row.id === 'upscaler_mode' && !current.dimmed
+      ? renderSize(ctx.config.launch.resolution, text, settingValue(stores.settings.values, 'upscaler'))
+      : null,
   )
 
   const help = (): Help => ({
@@ -417,6 +428,8 @@
   {:else if row.control === 'button'}
     {#if row.source.kind === 'action' && row.source.key === 'clearCache'}
       <ClearCacheButton />
+    {:else if row.source.kind === 'action' && row.source.key === 'clearNative'}
+      <ClearCacheButton native />
     {:else if row.source.kind === 'action' && row.source.key === 'shortcuts'}
       <ShortcutsButton />
     {:else if row.source.kind === 'action' && row.source.key === 'playtime'}

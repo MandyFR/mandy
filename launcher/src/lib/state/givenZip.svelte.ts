@@ -43,24 +43,25 @@ export class GivenZipStore {
     return this.#state
   }
 
-  get #busy(): boolean {
+  /** A file is being looked at, or its question waits for an answer. */
+  get asking(): boolean {
     return this.#state.kind !== 'idle' && this.#state.kind !== 'over'
   }
 
   drag(drag: FileDrag): void {
-    if (this.#busy) return
+    if (this.asking) return
     this.#state = drag.kind === 'over' ? { kind: 'over' } : { kind: 'idle' }
     if (drag.kind === 'drop' && drag.paths.length > 0) void this.look(drag.paths)
   }
 
   async pick(): Promise<void> {
-    if (this.#busy) return
+    if (this.asking) return
     const picked = await this.#deps.dialogs.pickFiles([{ name: 'Mandy', extensions: ['zip'] }])
     if (picked.length > 0) await this.look(picked)
   }
 
   async look(paths: readonly string[]): Promise<void> {
-    if (this.#busy) return
+    if (this.asking) return
     const path = paths.length === 1 ? paths[0]! : null
     if (path === null || !/\.zip$/i.test(path)) {
       this.#fail(t('zip.not_mandy'))

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte'
-  import type { ModKind, ModStatus } from '../../lib/backend/types'
+  import type { ImportedMod, ModKind, ModStatus } from '../../lib/backend/types'
   import { formatBytes } from '../../lib/i18n/format'
   import { t, type MessageId } from '../../lib/i18n/index.svelte'
   import { useStores } from '../../lib/state/context'
@@ -16,6 +16,7 @@
     shelve,
     type ModShelf,
   } from '../../lib/state/modsView'
+  import Button from '../../lib/ui/Button.svelte'
   import Switch from '../../lib/ui/Switch.svelte'
   import PageTitle from '../PageTitle.svelte'
   import Card from '../setup/Card.svelte'
@@ -23,7 +24,7 @@
   import ModRow from './ModRow.svelte'
   import ProfilesCard from './ProfilesCard.svelte'
 
-  const { mods, motion } = useStores()
+  const { mods, modImport, motion } = useStores()
 
   /** The kind the player looks for; null shows every one. */
   let kind = $state<ModKind | null>(null)
@@ -42,6 +43,7 @@
   const shown = $derived([...shelves.here, ...shelves.ready, ...shelves.untried, ...shelves.waiting])
   /** The first one stands in until one is chosen, and when a filter hides the one that was. */
   const current = $derived(shown.find((mod) => mod.id === chosen) ?? shown[0] ?? null)
+  const imported = $derived(kind === null ? (mods.report?.imported ?? []) : [])
   const others = $derived(kind === null ? (mods.report?.others ?? []) : [])
   const summary = $derived(modsSummary(all))
   const blocked = $derived(mods.blocked)
@@ -55,6 +57,7 @@
         profiles.active !== 'Default' ||
         profiles.saved.length > 0 ||
         summary.installed > 0 ||
+        (mods.report?.imported.length ?? 0) > 0 ||
         (mods.report?.others.length ?? 0) > 0),
   )
 
@@ -157,6 +160,30 @@
     cardOf()?.querySelector<HTMLButtonElement>('.ask button')?.focus()
   }
 
+  /** Why an imported mod does nothing, or is no longer what was imported; null when all is well. */
+  function troubleOf(mod: ImportedMod): string | null {
+    if (mod.changed.length > 0) return t('mods.changed_files', { files: mod.changed.join(', ') })
+    const [need] = mod.missingNeeds
+    if (mod.off || need === undefined) return null
+    const isIt = (file: string): boolean => file.toLowerCase() === need.toLowerCase()
+    const off =
+      all.some((other) => other.off && other.files.some(isIt)) ||
+      imported.some((other) => other.off && other.files.some(isIt)) ||
+      others.some((other) => !other.enabled && isIt(other.name))
+    return t(off ? 'mods.broken.off' : 'mods.broken.missing', { name: need })
+  }
+
+  // The mod that a refused import runs on: the player asked to see it.
+  $effect(() => {
+    const wanted = modImport.wanted
+    if (wanted === null || all.length === 0) return
+    modImport.seen()
+    const mod = all.find((other) => other.id === wanted)
+    if (!mod) return
+    kind = null
+    void choose(mod, true).then(() => rowOf(mod.id)?.scrollIntoView?.({ block: 'nearest' }))
+  })
+
   onMount(() => {
     void mods.refresh()
   })
@@ -202,6 +229,15 @@
         {t('mods.summary.counts', summary)}
       {/if}
     </p>
+    <!-- Two pickers: the system's own window picks files or a folder, never both. -->
+    <div class="bring">
+      <Button variant="ghost" small disabled={blocked !== null} onclick={() => void modImport.pickFolder()}>
+        {t('mods.import.folder')}
+      </Button>
+      <Button variant="primary" small disabled={blocked !== null} onclick={() => void modImport.pickFiles()}>
+        {t('mods.import.button')}
+      </Button>
+    </div>
   </div>
 
   {#if kinds.length > 1}
@@ -215,13 +251,57 @@
 
   <div class="list" aria-busy={mods.loading} bind:this={list}>
     {@render shelf('here', shelves.here)}
+    {#if imported.length > 0}
+      <section aria-label={t('mods.import.title')}>
+        <h3>{t('mods.import.title')}</h3>
+        <p class="why">{t('mods.import.body')}</p>
+        <ul>
+          {#each imported as mod (mod.id)}
+            {@const trouble = troubleOf(mod)}
+            <li class="other" class:off={mod.off} data-mod={mod.id}>
+              <span class="fname">
+                <span id="name-{mod.id}">{mod.name}</span>
+                <span class="fsize">
+                  {[
+                    mod.version,
+                    mod.from ? t('mods.import.from', { file: mod.from }) : t('mods.import.by_hand'),
+                    formatBytes(mod.size),
+                    mod.off ? t('mods.state.off') : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </span>
+                {#if trouble}<span class="fsize trouble">{trouble}</span>{/if}
+              </span>
+              <Button
+                variant="ghost"
+                small
+                describedby="name-{mod.id}"
+                disabled={blocked !== null}
+                onclick={() => void mods.remove(mod.id)}
+              >
+                {t('mods.action.remove')}
+              </Button>
+              {#if mod.files.length > 0}
+                <Switch
+                  label={t('mods.switch', { name: mod.name })}
+                  checked={!mod.off}
+                  disabled={blocked !== null}
+                  onchange={(on) => void mods.toggle(mod.files, on)}
+                />
+              {/if}
+            </li>
+          {/each}
+        </ul>
+      </section>
+    {/if}
     {#if others.length > 0}
       <section aria-label={t('mods.others.title')}>
         <h3>{t('mods.others.title')}</h3>
         <ul>
-          {#each others as file (file.name + String(file.enabled))}
+          {#each others as file, i (file.name + String(file.enabled))}
             <li class="other" class:off={!file.enabled}>
-              <span class="fname">{file.name}</span>
+              <span class="fname" id="other-{i}">{file.name}</span>
               <span class="fsize">
                 {file.conflict
                   ? t('mods.others.conflict')
@@ -229,6 +309,17 @@
                     ? formatBytes(file.size)
                     : `${formatBytes(file.size)} · ${t('mods.state.off')}`}
               </span>
+              {#if !file.conflict}
+                <Button
+                  variant="ghost"
+                  small
+                  describedby="other-{i}"
+                  disabled={blocked !== null}
+                  onclick={() => void mods.adopt(file.name, [file.name])}
+                >
+                  {t('mods.import.adopt')}
+                </Button>
+              {/if}
               <Switch
                 label={t('mods.switch', { name: file.name })}
                 checked={file.enabled}
@@ -264,6 +355,7 @@
           oninstall={() => void fromCard(mod)}
           onmend={() => void mend(mod)}
           onremove={() => void remove(mod)}
+          onadopt={() => void mods.adopt(mod.name, mod.files)}
           oncancel={() => void cancel()}
           onopen={() => void mods.openPage(mod.id)}
           oncheck={() => void mods.checkRelease(mod.id)}
@@ -308,6 +400,13 @@
   }
   .sum.warn {
     color: var(--warn);
+  }
+  .bring {
+    position: absolute;
+    right: 0;
+    top: 6px;
+    display: flex;
+    gap: 8px;
   }
   .kinds {
     position: absolute;
@@ -406,6 +505,13 @@
   .fsize {
     font-size: var(--fs-hint);
     color: var(--mute);
+  }
+  .fname .fsize {
+    display: block;
+    line-height: 1.35;
+  }
+  .fname .trouble {
+    color: var(--warn);
   }
   .empty {
     padding: 4px 2px;

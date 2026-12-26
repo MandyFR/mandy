@@ -163,10 +163,12 @@ pub fn scoped_sources() -> &'static [&'static str] {
         SCOPED_PERM,
         SCOPED_COUNTED,
         // option-only: begin
+        include_str!("emit/class_bits.rs"),
         include_str!("emit/postfx.rs"),
         RAW_REFLECTIONS[0],
         RAW_REFLECTIONS[1],
         RAW_REFLECTIONS[2],
+        emit::amd::NESTS,
         // option-only: end
     ]
 }
@@ -195,6 +197,9 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/hpairs_tests.rs"),
+        // amd-only: begin
+        include_str!("emit/quad_kill_tests.rs"),
+        // amd-only: end
         include_str!("emit/rect.rs"),
         include_str!("emit/validator.rs"),
         include_str!("ir/tests.rs"),

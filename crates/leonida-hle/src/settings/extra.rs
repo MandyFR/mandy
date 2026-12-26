@@ -746,6 +746,9 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("E", "E"), ("D", "D"), ("F", "F")],
         first: Some("LEONIDA_DLSS_RR_PRESET"),
     },
+    // On unless the player says otherwise, whatever the card: a card of 4 GB is offered it off (`recommend`), and nothing
+    // turns it off by itself.
+    Start { key: "ray_tracing", store: Store::Menu, values: ON_OFF, first: Some("LEONIDA_RT") },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LEONIDA_NO_ADVISOR") },
     Start {
         key: "display_mode",
@@ -1388,6 +1391,8 @@ pub(super) fn restart() -> bool {
         Ok(_) => {
             println!("settings       menu: restarting");
             leonida_loader::last_steps::said(format_args!("the end: started again from the F1 menu"));
+            // The others are told, as at any other end (`lifecycle::end`).
+            crate::online::leave_within(std::time::Duration::from_millis(700));
             crate::modules::gameinput::shutdown();
             crate::modules::xgamesave::settle();
             std::process::exit(0);

@@ -37,6 +37,9 @@
   }
   const { setup, run } = stores
 
+  /** The languages whose words fill the bar of a 1040 px frame: its spaces are smaller there. */
+  const LONG = ['fr', 'de', 'es', 'pt']
+
   /** The PC SETUP badge counts what the page counts as to fix: the backend checks and the runtime packages (PLAY's status line names the same rows). */
   const toFix = $derived(setupIssues(stores).length)
 
@@ -97,6 +100,7 @@
 <header
   class="top"
   class:onplay={page === 'play'}
+  class:long={LONG.includes(i18n.lang)}
   class:wait={introing && !uiin}
   class:enter={introing && uiin}
   data-tauri-drag-region
@@ -149,14 +153,16 @@
     <button
       type="button"
       class="link"
-      title={t('setup.help.report')}
-      aria-label={t('setup.help.report')}
+      title={t(stores.report.news > 0 ? 'report.news' : 'setup.help.report')}
+      aria-label={t(stores.report.news > 0 ? 'report.news' : 'setup.help.report')}
       onclick={() => void stores.report.show(null)}
     >
-      {t('top.bug')}
+      {t('top.bug')}{#if stores.report.news > 0}<span class="n" data-testid="report-news">
+          {stores.report.news}
+        </span>{/if}
     </button>
-    <!-- PLAY says its state and the version here; the other pages have them at their foot, beside PLAY. -->
-    {#if page === 'play'}<StatusChip />{/if}
+    <!-- PLAY's headline says its state: here its dot, beside the version. The other pages have both at their foot. -->
+    {#if page === 'play'}<StatusChip dot />{/if}
     <UpdatePill version={page === 'play'} />
     <!-- Apart from the rest: a press meant for the news or the update must not close the window. -->
     <div class="window"><WindowButtons /></div>
@@ -164,6 +170,7 @@
 </header>
 
 <style>
+  /* The sizes below go by the frame's width (`--hundredth`, Shell): vw is the window's, which a zoomed frame is smaller than. */
   .top {
     position: absolute;
     left: 0;
@@ -226,7 +233,7 @@
     flex: 1 1 auto;
     min-width: 0;
     height: 100%;
-    margin-left: clamp(42px, calc(7vw - 15px), 78px);
+    margin-left: clamp(42px, calc(7 * var(--hundredth) - 15px), 78px);
   }
   .tabs {
     width: max-content;
@@ -246,11 +253,11 @@
     flex: none;
     position: relative;
     height: 100%;
-    padding: 0 clamp(3px, calc(2.2vw - 15px), 14px);
-    font-size: clamp(10px, calc(1vw + 2px), var(--fs-tab));
+    padding: 0 clamp(3px, calc(2.2 * var(--hundredth) - 15px), 14px);
+    font-size: clamp(10px, calc(var(--hundredth) + 2px), var(--fs-tab));
     font-weight: var(--fw-label);
     font-stretch: var(--stretch-mid);
-    letter-spacing: clamp(0px, calc(0.25vw - 2px), var(--tracking-tab));
+    letter-spacing: clamp(0px, calc(0.25 * var(--hundredth) - 2px), var(--tracking-tab));
     text-transform: uppercase;
     color: var(--sub);
     transition: color var(--dur-tab-colour) ease;
@@ -302,15 +309,16 @@
     min-width: min-content;
     white-space: nowrap;
     margin-left: auto;
+    padding-left: 20px;
     display: flex;
     align-items: center;
-    gap: clamp(4px, calc(2vw - 13px), 14px);
+    gap: clamp(4px, calc(2 * var(--hundredth) - 7px), 18px);
     height: 100%;
   }
   .right > :global(*) {
     flex: none;
   }
-  /* The state's words are cut (their title has them whole), down to their dot and a word. */
+  /* The state's words go first, whole (StatusChip `shows`, their title has them): their dot stays. */
   .right > :global(.chip) {
     flex: 0 1 auto;
     min-width: 0;
@@ -324,6 +332,15 @@
     padding: 4px 6px;
     border-radius: var(--r-diag);
     transition: color var(--dur-button) ease;
+  }
+  .long .tabs button {
+    padding: 0 clamp(3px, calc(3.2 * var(--hundredth) - 26px), 14px);
+  }
+  .long .right {
+    gap: clamp(4px, calc(2.8 * var(--hundredth) - 17px), 18px);
+  }
+  .long .link {
+    padding: 4px;
   }
   .link:hover,
   .link:focus-visible {

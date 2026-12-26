@@ -27,6 +27,7 @@ pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+mod ambient;
 mod answers;
 mod arc;
 /// `LEONIDA_ANTILAG2=1`: AMD Anti-Lag 2.0 where the title's frame begins, on AMD cards.
@@ -46,6 +47,7 @@ mod heapreap;
 mod ram;
 mod sparse;
 mod cardawake;
+mod cardclock;
 pub mod cardmem;
 mod cardwrite;
 mod hostmem;
@@ -81,6 +83,7 @@ mod shows;
 pub mod tableslots;
 pub mod bvh;
 mod d3d12_runtime;
+mod driverthreads;
 pub mod dlss;
 pub mod dlssfg;
 /// DLSS Neural Rendering (DLSS 5) over the upscaled picture, where asked for.
@@ -98,11 +101,14 @@ pub mod dof;
 pub mod mfg;
 pub mod slfg;
 pub mod xefg;
+mod xess;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
+mod fgcar;
 mod mvfg;
 pub mod capture;
+pub mod photo;
 pub mod console;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
@@ -144,6 +150,9 @@ pub mod phaseorder;
 mod phasedelay;
 pub mod phasestats;
 pub mod phasework;
+mod fedback;
+mod fedchanged;
+mod fedsame;
 mod fillclose;
 mod flicker;
 mod formatviews;
@@ -161,9 +170,12 @@ mod loopreport;
 #[cfg(feature = "diagnostics")]
 mod meshreport;
 mod meshrest;
+mod fg_low;
 pub(crate) mod fg_notice;
 pub mod refusal;
 mod rt_notice;
+mod rtmode;
+pub use rtmode::rays_off;
 pub use rt_notice::in_the_world;
 pub use stall::no_ghost;
 /// A cap on the frames shown with DLSS frame generation, off unless asked for.
@@ -178,6 +190,7 @@ pub mod nvprofile;
 pub mod object;
 pub mod overlay;
 mod output_mode;
+pub mod outside;
 pub mod pipeline;
 pub mod playing;
 mod primitive;
@@ -233,6 +246,7 @@ pub mod tablefill;
 mod vmcalls;
 mod watch;
 pub mod wcheap;
+mod winlog;
 pub mod wcdemand;
 mod gamedisplay;
 pub mod windowplace;
@@ -246,6 +260,7 @@ pub use host::{
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
+pub use driverthreads::go_to as driver_threads_go_to;
 pub use ram::on_ram_relief;
 pub use stall::held::{Lock as WatchedLock, is_free as lock_is_free, storage_reads_free};
 pub use titleviews::title_memory_view;
@@ -320,6 +335,6 @@ mod texture_first_use;
 pub mod turns;
 /// The title's calls noted on a list and carried out by another thread (`crate::list`'s notes).
 pub mod notes {
-    pub use crate::list::notes::{COUNTS_AS_US, Phase, on, phase, rule};
+    pub use crate::list::notes::{Phase, on, phase, rule};
 }
 pub mod hud_layout;

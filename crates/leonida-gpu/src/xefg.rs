@@ -286,6 +286,11 @@ pub fn waits_for_start() -> bool {
     crate::dlssfg::asked_count() > 0 && !presents() && NOT_THERE.get().is_none() && !OPTISCALER.load(Relaxed)
 }
 
+/// Asked for at the start and not there (its files, or a call refused); not where OptiScaler has its place.
+pub(crate) fn failed() -> bool {
+    NOT_THERE.get().is_some() && !OPTISCALER.load(Relaxed)
+}
+
 /// For the settings menu: how XeFG stands, when the generator named is XeFG or it presents; `None` otherwise.
 pub fn status() -> Option<String> {
     use leonida_core::i18n::{format, text};
@@ -351,8 +356,9 @@ fn found_in(dirs: &[PathBuf]) -> Option<PathBuf> {
     dirs.iter().find(|d| d.join(FG_DLL).is_file() && d.join(XELL_DLL).is_file()).cloned()
 }
 
-/// `LEONIDA_XESS_VERIFY=0` skips the Authenticode check of Intel's two DLLs.
-fn verify_wanted() -> bool {
+/// `LEONIDA_XESS_VERIFY=0` skips the Authenticode check of Intel's DLLs
+/// (these two, and [`crate::xess`]'s).
+pub(crate) fn verify_wanted() -> bool {
     !std::env::var("LEONIDA_XESS_VERIFY").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"))
 }
 

@@ -39,8 +39,9 @@ relay https://relay.example/
   the others**: a forge whose mirror writes to GitHub, say. Without it a place is a voice of its own, by its site. GitHub, its
   files, `github.io` and jsDelivr are one site.
 - `releases=` is for the two places at most that publish releases: one forge (Forgejo), one GitHub repository.
-- `relay` is the address of [the team's relay](../tools/live-count/README.md), one at most: the launcher writes to `v1/play` and
-  `v1/report` there. Without it no game is counted, the switch is not shown, and a bug report can only be saved as a file.
+- `relay` is the address of [the team's relay](../tools/live-count/README.md), one at most: the launcher writes to `v1/play`,
+  `v1/refused` and `v1/report` there. Without it no game is counted, the switch is not shown, and a bug report can only be
+  saved as a file.
 - What follows a `#` is a note.
 
 The build stops on a bad line and names its number, never what is in it. A release build without the file, or with fewer

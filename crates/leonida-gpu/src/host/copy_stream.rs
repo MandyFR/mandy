@@ -25,6 +25,40 @@ fn linear(n: usize, info: &impl Fn(usize) -> Info) -> bool {
     n != 0
 }
 
+impl super::Host {
+    /// The device, the copy queue and its fence (`crate::fedback`).
+    pub(crate) fn copy_parts(
+        &self,
+    ) -> (
+        &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+        &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue,
+        &windows::Win32::Graphics::Direct3D12::ID3D12Fence,
+    ) {
+        (&self.device, &self.copy_queue, &self.copy_fence)
+    }
+
+    /// The copy queue waits for what the graphics and the compute queue were
+    /// sent so far, by one fence each signalled with `value`
+    /// (`crate::fedback`). Under the submission lock, as every send to
+    /// them: neither waits for a value of the copy queue's fence that is not
+    /// signalled yet ([`super::Host::behind_copies`]).
+    pub(crate) fn copies_behind_lists(
+        &self,
+        fences: &[windows::Win32::Graphics::Direct3D12::ID3D12Fence; 2],
+        value: u64,
+    ) -> windows::core::Result<()> {
+        for (queue, fence) in [crate::queues::GRAPHICS, crate::queues::COMPUTE].into_iter().zip(fences) {
+            // SAFETY: queues of ours and a fence of the caller's, which it
+            // keeps while either may use it.
+            unsafe {
+                self.with_queue(queue, |q| q.Signal(fence, value))?;
+                self.copy_queue.Wait(fence, value)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn prepare(
     n: usize,
     info: impl Fn(usize) -> Info,

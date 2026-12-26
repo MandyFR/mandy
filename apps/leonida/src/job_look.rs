@@ -227,7 +227,7 @@ fn report() {
 /// `LEONIDA_JOB_LOOK`, in the build `hash` mapped at `base`, before the title runs.
 pub fn install(hash: &str, base: usize) {
     let Some(value) = std::env::var("LEONIDA_JOB_LOOK").ok().filter(|v| !matches!(v.trim(), "" | "0" | "off")) else { return };
-    let processors = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let processors = leonida_core::processors().map_or(1, |n| n.get());
     let Some(most) = at_once(processors) else {
         tracing::info!("LEONIDA_JOB_LOOK: off with {processors} logical processors (it needs {LEAST_PROCESSORS}): the title's frame has none to spare");
         return;

@@ -150,12 +150,13 @@ fn allocator_flags() -> u32 {
 /// cut from such heaps (the allocator's own default size for its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
 
-/// The heaps' size for the run: what `LEONIDA_TEXHEAP_BLOCK_MB` (16, 32, 64
+/// The heaps' size for the run: what `LEONIDA_TEXHEAP_BLOCK_MB` (4, 8, 16, 32, 64
 /// or 128) names; unset, 32 MB on a card of 2 to 8.5 GiB and [`BLOCK`] on
 /// any other (`crate::cardmem::heap_defaults`, which says it in the log).
 /// Smaller heaps empty sooner as the title's textures come and go, and an
 /// empty heap goes back to the system; a texture larger than a heap has one
-/// of its own. Where each texture lies changes, not what it holds.
+/// of its own. Where each texture lies changes, not what it holds. They find a place on a
+/// nearly full card too, where a large one is given the PC's memory (`crate::demoted`).
 pub(crate) fn block() -> u64 {
     crate::cardmem::heap_defaults().texheap_block_mb << 20
 }
@@ -313,6 +314,7 @@ pub(crate) fn texture(
     let grow = crate::cardmem::may_grow(block());
     // (It may make a heap.)
     let noted = crate::stall::in_driver();
+    let before = crate::demoted::before(&host.device).zip(self::bytes());
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -329,6 +331,10 @@ pub(crate) fn texture(
         )
     };
     drop(noted);
+    if let Some((before, [heaps, _])) = before {
+        let grown = self::bytes().map_or(0, |[now, _]| now.saturating_sub(heaps));
+        crate::demoted::made(&host.device, Some(before), grown);
+    }
     crate::stallcost::add(crate::stallcost::Kind::Place, start.elapsed());
     if made.is_err() || texture.is_null() {
         let error = windows::core::Error::from(if made.is_err() { made } else { windows::Win32::Foundation::E_FAIL });

@@ -152,6 +152,7 @@ describe('mock backend', () => {
         'failed',
         'card-hung',
         'card-compiler',
+        'card-driver',
         'card-refused',
         'none-generated',
         'files-missing',
@@ -181,6 +182,15 @@ describe('mock backend', () => {
         'message-and-news',
         'report-many',
         'report-offline',
+        'my-reports',
+        // The native engine.
+        'native-offered',
+        'native-first',
+        'native-shaders',
+        'native-ready',
+        'native-unused',
+        'native-crashed',
+        'native-no-room',
       ].sort(),
     )
   })

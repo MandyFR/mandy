@@ -286,7 +286,7 @@ fn noted_calls_are_the_calls_the_title_makes() {
         let what = crate::cardzones::title_records([None, Some("lighting")][round as usize % 2]);
         let heard = [0, 1].map(|here| {
             HEARD.lock().unwrap().clear();
-            HERE.set(here);
+            HERE.set(Here { list: here, phase: 1, row: 1 });
             let mut dice = Dice(round.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
             assert_eq!(reset(list, allocator, std::ptr::null()), S_OK);
             let notes = of(list).unwrap();
@@ -300,7 +300,7 @@ fn noted_calls_are_the_calls_the_title_makes() {
             assert!(!notes.title.open.get());
             notes::done_all(&[std::ptr::null(), list]);
             assert!(!notes.tape.owes());
-            HERE.set(0);
+            HERE.set(Here::default());
             tablefill::recall((0, 0));
             std::mem::take(&mut *HEARD.lock().unwrap())
         });

@@ -87,10 +87,16 @@ describe('reduceRun: starting a run', () => {
     expect(reduceRun(STARTING, status({ ...failed, said: null }))).not.toHaveProperty('said')
     const removed = 'DXGI_ERROR_DEVICE_HUNG (0x887A0006)'
     expect(reduceRun(STARTING, status({ ...failed, removed }))).toMatchObject({ removed })
+    const raisedClocks = '+250 / +1000 MHz'
+    expect(reduceRun(STARTING, status({ ...failed, raisedClocks }))).toMatchObject({ raisedClocks })
+    expect(reduceRun(STARTING, status({ ...failed, raisedClocks: null }))).not.toHaveProperty('raisedClocks')
     expect(reduceRun(STARTING, status({ ...failed, removed: null, nvidiaCompiler: false }))).not.toHaveProperty(
       'removed',
     )
     expect(reduceRun(STARTING, status({ ...failed, nvidiaCompiler: true }))).toMatchObject({ nvidiaCompiler: true })
+    const driver = 'nvgpucomp64.dll'
+    expect(reduceRun(STARTING, status({ ...failed, driver }))).toMatchObject({ driver })
+    expect(reduceRun(STARTING, status({ ...failed, driver: null }))).not.toHaveProperty('driver')
   })
 
   test('a failure the backend reports at the end of a run is not a refused start', () => {

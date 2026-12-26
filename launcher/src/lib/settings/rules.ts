@@ -75,7 +75,7 @@ export function getFieldDimState(key: string, values: Values): { disabled: boole
     if (upscaler === 'off') return { disabled: true, reason: 'upscaler-off' }
   }
   if (key === 'dlssPreset' || key === 'ray_reconstruction') {
-    if (upscaler === 'off' || upscaler === 'fsr') return { disabled: true, reason: 'dlss-only' }
+    if (upscaler === 'off' || upscaler === 'fsr' || upscaler === 'xess') return { disabled: true, reason: 'dlss-only' }
   }
   if (key === 'upscaler_sharpener') {
     if (upscaler === 'off' || upscaler === 'fsr') return { disabled: true, reason: 'dlss-only-fsr-rcas' }
@@ -278,6 +278,20 @@ export function hasDlss(hardware: Card | null | undefined): boolean {
 /** The package of nvngx_dlssd.dll, which DLSS Ray Reconstruction (`dlss_rr`) runs with. */
 export const RAY_RECONSTRUCTION_PACKAGE = 'dlss-rr'
 
+/** The package of Intel's libxess.dll, which the upscaler XeSS runs with. */
+export const XESS_UPSCALER_PACKAGE = 'xess-sr'
+
+/**
+ * XeSS is the upscaler and Intel's file is not there, or is another one: the game then keeps the upscaler it would have
+ * without it.
+ */
+export function xessUpscalerWanting(values: Values, packages: readonly Package[]): boolean {
+  return (
+    settingValue(values, 'upscaler') === 'xess' &&
+    packages.some((p) => p.id === XESS_UPSCALER_PACKAGE && p.status !== 'Verified')
+  )
+}
+
 /** The packages only an NVIDIA card can use: DLSS (its variants), Streamline and the MFG Unlocker. */
 const NVIDIA_PACKAGES = /^(dlss|streamline|mfg)/
 
@@ -304,7 +318,7 @@ export function autoInstallIds(packages: Package[], hardware: Card | null | unde
 }
 
 /**
- * A package installed only on request (Intel's XeSS, fetched when the player picks XeFG) that is not on disk: nothing
+ * A package installed only on request (Intel's XeSS, fetched when the player picks XeFG or XeSS) that is not on disk: nothing
  * installs it by itself and PC SETUP does not count it as missing. Once on disk it is checked like the others.
  */
 export function optionalAndMissing(pkg: Pick<Package, 'onRequest' | 'status'>): boolean {

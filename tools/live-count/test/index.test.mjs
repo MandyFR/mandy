@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 
-import worker, { channels, Counts, dayOf, names, readPlay, householdOf } from '../src/index.js'
+import worker, { channels, Counts, dayOf, names, readPlay, readRefused, householdOf } from '../src/index.js'
 
 const ENV = {
   DISCORD_BOT_TOKEN: 'secret-token',
@@ -66,6 +66,11 @@ function relay(env = ENV) {
       )
       return { status: response.status, body: response.status === 200 ? await response.json() : null }
     },
+    async refuse(refused, from = '192.0.2.1') {
+      const response = await box.counts.fetch(new Request('https://counts/refused', { method: 'POST', body: JSON.stringify({ refused, from }) }))
+      return { status: response.status, body: response.status === 200 ? await response.json() : null }
+    },
+    counted: async () => (await box.counts.fetch(new Request('https://counts/counted'))).json(),
   }
   box.sleep()
   return box
@@ -346,4 +351,95 @@ test('the total of all players has a channel of its own, where one is given', as
   const { shown } = await (await box.counts.fetch(new Request('https://counts/counted'))).json()
   assert.equal(shown['100000000000000005'], 'All players: 1')
   assert.equal(names({ playing: 0, versions: [] }).EVERYONE, undefined)
+})
+
+test('of a refusal, only that it is one is read, and nothing may come with it', () => {
+  assert.deepEqual(readRefused('{"refused":true}'), { refused: true })
+  assert.deepEqual(readRefused(' { "refused" : false } '), { refused: false })
+  for (const bad of ['', '[]', '[true]', 'null', 'true', '{}', '{"refused":1}', '{"refused":"true"}', '{"refused":null}', '{"v":"2.2.0"}', '{"refused":true,"v":"2.2.0"}'])
+    assert.equal(readRefused(bad), null, bad)
+  assert.equal(readRefused(`{"refused":true}${' '.repeat(200)}`), null)
+})
+
+test('who refused, and who came back, are counted by day and in all', async () => {
+  const box = relay()
+  assert.deepEqual((await box.counted()).refusals, { refused: 0, back: 0, days: [] })
+  assert.deepEqual(await box.refuse(true), { status: 200, body: { counted: true } })
+  await box.refuse(true, '192.0.2.2')
+  // One minute before midnight in Paris, then one minute after it.
+  box.at = Date.UTC(2026, 11, 22, 22, 59)
+  await box.refuse(true, '192.0.2.3')
+  assert.deepEqual((await box.counted()).refusals, { refused: 3, back: 0, days: [['2026-12-22', 3, 0]] })
+  box.at = Date.UTC(2026, 11, 22, 23, 1)
+  assert.deepEqual(await box.refuse(false, '192.0.2.2'), { status: 200, body: { counted: true } })
+  await box.refuse(true, '192.0.2.4')
+  box.sleep()
+  const said = { refused: 4, back: 1, days: [['2026-12-22', 3, 0], ['2026-12-23', 1, 1]] }
+  assert.deepEqual((await box.counted()).refusals, said, 'kept while the object rests')
+  // Two years later the days shown are the last ones, and the total is still of all of them.
+  box.at = Date.UTC(2028, 11, 22, 11)
+  await box.play('2.2.0')
+  await box.ring()
+  assert.deepEqual((await box.counted()).refusals, said)
+  for (let day = 1; day <= 70; day++) {
+    box.at += 86_400_000
+    await box.refuse(true)
+  }
+  const { refused, back, days } = (await box.counted()).refusals
+  assert.deepEqual([refused, back, days.length, days.at(-1)], [74, 1, 60, [dayOf(box.at, 'Europe/Paris'), 1, 0]])
+})
+
+test('a refusal is no player, and is said to nobody but who holds the key', async () => {
+  const box = relay()
+  await box.play('2.2.0')
+  await box.refuse(true, '192.0.2.2')
+  await box.ring()
+  assert.deepEqual(box.shown, { 1: 'Playing now: 1', 2: 'Players today: 1', 3: '2.2.0: 100%', 4: 'Other versions: 0%' })
+  const open = await (await box.counts.fetch(new Request('https://counts/now'))).json()
+  assert.deepEqual(Object.keys(open).sort(), ['days', 'everyone', 'playing', 'since', 'today'])
+  assert.deepEqual([open.playing, open.today, open.everyone], [1, 1, 1])
+  assert.ok(!JSON.stringify(await box.counted()).includes('192.0.2'), 'nor is an address, with the key')
+  // Alone, it wakes nobody: there is no name to write.
+  const quiet = relay()
+  await quiet.refuse(true)
+  assert.equal(quiet.alarmAt(), null)
+  // From outside: the page with the counts does not exist without the key.
+  const env = { READ_KEY: 'k'.repeat(40), COUNTS: { idFromName: () => 'all', get: () => ({ fetch: async url => box.counts.fetch(new Request(url)) }) } }
+  const ask = authorization => worker.fetch(new Request('https://relay/v1/counts', { headers: authorization ? { authorization } : {} }), env)
+  assert.equal((await ask()).status, 404)
+  assert.equal((await ask('Bearer wrong')).status, 404)
+  assert.equal((await (await ask(`Bearer ${env.READ_KEY}`)).json()).refusals.refused, 1)
+})
+
+test('one address has as many turns with refusals as with games, together', async () => {
+  const box = relay()
+  for (let i = 0; i < 15; i++) {
+    assert.equal((await box.play('2.2.0', '2026-12-22')).status, 200)
+    assert.equal((await box.refuse(true)).status, 200)
+  }
+  assert.equal((await box.refuse(true)).status, 429)
+  assert.equal((await box.play('2.2.0')).status, 429)
+  assert.equal((await box.refuse(true, '192.0.2.2')).status, 200)
+  assert.equal((await box.counted()).refusals.refused, 16)
+  box.at += 11 * 60_000
+  assert.equal((await box.refuse(true)).status, 200)
+})
+
+test('the door of the refusals is as narrow as that of the games', async () => {
+  const passed = []
+  const env = {
+    COUNTS: { idFromName: n => n, get: () => ({ fetch: async (url, init) => (passed.push([url, JSON.parse(init.body)]), Response.json({})) }) },
+  }
+  const ask = (path, init) => worker.fetch(new Request(`https://relay${path}`, init), env).then(r => r.status)
+  const headers = { 'cf-connecting-ip': '192.0.2.1' }
+  assert.equal(await ask('/v1/refused', {}), 405)
+  assert.equal(await ask('/v1/refused', { method: 'PUT', body: '{"refused":true}' }), 405)
+  assert.equal(await ask('/v1/refused', { method: 'POST', body: '{"v":"2.2.0"}' }), 400)
+  assert.equal(await ask('/v1/refused', { method: 'POST', body: 'x'.repeat(5000) }), 413)
+  assert.equal(await ask('/v1/refused/', { method: 'POST', body: '{"refused":true}' }), 404)
+  // Nor is one taken where the games are told.
+  assert.equal(await ask('/v1/play', { method: 'POST', body: '{"refused":true}' }), 400)
+  assert.deepEqual(passed, [])
+  assert.equal(await ask('/v1/refused', { method: 'POST', body: '{"refused":true}', headers }), 200)
+  assert.deepEqual(passed, [['https://counts/refused', { refused: true, from: '192.0.2.1' }]])
 })

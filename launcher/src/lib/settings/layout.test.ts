@@ -55,7 +55,7 @@ describe('the tabs', () => {
     expect(titles).toEqual({
       image: ['quality', 'smoothness', 'textures', 'post_processing'],
       display: ['screen', 'hdr'],
-      paths: ['folders', 'in_game', 'driver'],
+      paths: ['engine', 'folders', 'in_game', 'driver'],
       launcher: ['appearance', 'behaviour', 'updates'],
       advanced: [
         'engine',
@@ -258,7 +258,7 @@ describe('dependencies', () => {
   })
   test('the layout dims the Upscaling rows exactly where the legacy rules (getFieldDimState) do', () => {
     const rows = Object.fromEntries(rowsOf('image').map((r) => [r.id, r]))
-    for (const upscaler of ['default', 'off', 'dlss', 'fsr', 'dittosr']) {
+    for (const upscaler of ['default', 'off', 'dlss', 'fsr', 'dittosr', 'xess']) {
       for (const frame_generation of ['default', 'off', '2x', '6x']) {
         for (const frame_generator of ['default', 'dlss', 'fsr', 'mvfg', 'ditto']) {
           const values: Record<string, string> = { upscaler, frame_generation, frame_generator }

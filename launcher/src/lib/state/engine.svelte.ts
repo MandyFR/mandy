@@ -1,0 +1,79 @@
+import type { Commands } from '../backend/commands'
+import type { Config, NativeEngine } from '../backend/types'
+import type { SettingsStore } from './settings.svelte'
+
+/** `LaunchOptions.engine`: the usual engine, or the native one (experimental). */
+export const NATIVE = 'native'
+export const USUAL = 'usual'
+
+export interface EngineDeps {
+  commands: Pick<Commands, 'nativeEngine' | 'clearShaderCache'>
+  settings: Pick<SettingsStore, 'config' | 'setLaunch' | 'flush'>
+}
+
+/**
+ * Which engine PLAY starts. The native one is turned on by the player alone, and only after the box that says what it
+ * lacks, what its first start costs and where the saves are kept (`asking`, `NativePrompt.svelte`).
+ */
+export class EngineStore {
+  /** What is known of the native engine on this PC; null until it was looked for. */
+  #known = $state.raw<NativeEngine | null>(null)
+  #asking = $state(false)
+  #request = 0
+  readonly #deps: EngineDeps
+
+  constructor(deps: EngineDeps) {
+    this.#deps = deps
+  }
+
+  /** PLAY starts the native engine. */
+  get native(): boolean {
+    return this.#deps.settings.config.launch.engine === NATIVE
+  }
+
+  /** The choice is shown: its programs are there, or it was chosen while they were. */
+  get offered(): boolean {
+    return this.#known?.there === true || this.native
+  }
+
+  /** The bytes it made on this PC. */
+  get made(): number {
+    return this.#known?.made ?? 0
+  }
+
+  /** The folder with the copies of the saves it makes. */
+  get copies(): string {
+    return this.#known?.copies ?? ''
+  }
+
+  /** The box is up. */
+  get asking(): boolean {
+    return this.#asking
+  }
+
+  /** Looks for it again; a failure keeps what was known. */
+  async refresh(): Promise<void> {
+    const request = ++this.#request
+    try {
+      const known = await this.#deps.commands.nativeEngine(this.#deps.settings.config as Config)
+      if (request === this.#request) this.#known = known
+    } catch {
+      // What was known stays.
+    }
+  }
+
+  choose(engine: string): void {
+    if (engine !== NATIVE) this.#set(USUAL)
+    else if (!this.native) this.#asking = true
+  }
+
+  /** The box's answer. */
+  answer(yes: boolean): void {
+    this.#asking = false
+    if (yes) this.#set(NATIVE)
+  }
+
+  #set(engine: string): void {
+    if (this.#deps.settings.config.launch.engine !== engine) this.#deps.settings.setLaunch('engine', engine)
+  }
+}

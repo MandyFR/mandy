@@ -543,15 +543,15 @@ mod leonida_busy_tests {
                 DOES.lock().unwrap().insert(fake_title::number(ped), (BENCH, at(i as f32), 0.0));
             }
         }
-        // (As if each took thirty of them.)
-        round.takes.one_us = 30.0;
         let updates = (1..=121).find_map(|n| {
             let left = round.left.len();
+            // (As if each took more than there is: however fast this PC is, an update has time for one.)
+            round.takes.one_us = 1e6;
             let found = round.goes_on(BASE, &t.table, 5_000);
             assert!(round.left.len() < left, "each update gets on with it");
             found.map(|found| (n, found.len()))
         });
-        assert!(updates.is_some_and(|(n, found)| n > 1 && found == 40), "{updates:?}");
+        assert_eq!(updates, Some((120, 40)));
         over();
     }
 

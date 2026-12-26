@@ -136,6 +136,33 @@ fn a_run_of_mesh_dispatches_has_one_bind() {
     assert_eq!((r.mesh.load(Ordering::Relaxed), objects.held()), (NO_MESH, 1), "the plain pipeline alone is held");
 }
 
+/// On a PC whose card was lost the card notes each program a list goes on with (`crate::standing`): the note is work as
+/// any other, and never behind a mesh pipeline.
+#[test]
+fn a_program_is_noted_behind_no_mesh_pipeline() {
+    // Made where they are, and noted for a thread of ours.
+    for deferred in [false, true] {
+        let (objects, mock) = (Objects::new(), MockList::new());
+        let mut r = mock.recorder(deferred);
+        r.rest = Some(objects.get(0));
+        // SAFETY: the mock's.
+        unsafe {
+            r.goes_on_with("[mesh 3333333344444444]"); // (No mark yet: not in the list below.)
+            r.program_at.store(0x1000, Ordering::Relaxed);
+            for n in 1..3 {
+                r.goes_on_with("[mesh 1111111122222222]");
+                r.set_mesh_pipeline(&objects.get(n));
+                r.DispatchMesh(1, 1, 1);
+            }
+        }
+        closed(&r);
+        let names: Vec<String> = mock.taken().iter().map(|c| read(c).0).collect();
+        let (bind, mesh_work, note) = ("SetPipelineState", "DispatchMesh", "WriteBufferImmediate");
+        assert_eq!(names, [note, bind, mesh_work, bind, note, bind, mesh_work, bind, "Close"], "deferred {deferred}");
+        r.forget();
+    }
+}
+
 // ---- on the cards of the PC ----
 
 const MESH: &str = "struct V { float4 at : SV_Position; };

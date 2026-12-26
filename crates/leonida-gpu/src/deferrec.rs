@@ -205,6 +205,8 @@ pub(crate) enum Command {
     CopyTexture(Box<OwnedCopy>),
     Resolve(ID3D12Resource, u32, ID3D12Resource, u32, DXGI_FORMAT),
     Immediate(Items),
+    /// The program the list goes on with (`crate::standing`).
+    GoesOn((u64, u32)),
     Targets(Box<TargetSet>),
     ClearColour(Box<ClearColour>),
     ClearDepth(Box<ClearDepth>),
@@ -456,6 +458,7 @@ impl Chunk {
                     let writes = self.items::<D3D12_WRITEBUFFERIMMEDIATE_PARAMETER>(*span);
                     l.WriteBufferImmediate(writes.len() as u32, writes.as_ptr(), None)
                 }
+                Command::GoesOn(mark) => crate::standing::goes_on(l, *mark),
                 Command::Targets(set) => set.record(l),
                 Command::ClearColour(clear) => clear.record(l),
                 Command::ClearDepth(clear) => clear.record(l),
@@ -981,7 +984,7 @@ impl Pool {
 fn pool() -> &'static Pool {
     static POOL: OnceLock<Pool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let processors = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+        let processors = leonida_core::processors().map_or(4, std::num::NonZeroUsize::get);
         let workers = workers_of(std::env::var("LEONIDA_DEFERRED_WORKERS").ok().as_deref(), processors);
         tracing::info!(
             workers,

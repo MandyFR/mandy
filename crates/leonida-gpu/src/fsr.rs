@@ -62,12 +62,12 @@ type Message = unsafe extern "C" fn(kind: u32, text: *const u16);
 /// them).
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct DispatchUpscale {
+pub(crate) struct DispatchUpscale {
     header: Header,
     command_list: *mut c_void,
     /// Colour, depth, motion vectors, exposure, reactive, transparency and
     /// composition, output.
-    resources: [ffx::Resource; RESOURCE_COUNT],
+    pub(crate) resources: [ffx::Resource; RESOURCE_COUNT],
     jitter: [f32; 2],
     vectors_scale: [f32; 2],
     render: [u32; 2],
@@ -77,8 +77,8 @@ struct DispatchUpscale {
     frame_ms: f32,
     pre_exposure: f32,
     reset: u8,
-    planes: [f32; 2],
-    fov: f32,
+    pub(crate) planes: [f32; 2],
+    pub(crate) fov: f32,
     meters: f32,
     flags: u32,
 }
@@ -92,12 +92,12 @@ const _: () = {
     assert!(std::mem::size_of::<DispatchUpscale>() == 0x1B0);
 };
 
-const RESOURCE_COUNT: usize = 7;
-const OUTPUT: usize = 6;
+pub(crate) const RESOURCE_COUNT: usize = 7;
+pub(crate) const OUTPUT: usize = 6;
 /// Colour, depth, motion vectors and output must all have host resources.
-const REQUIRED: [usize; 4] = [0, 1, 2, OUTPUT];
+pub(crate) const REQUIRED: [usize; 4] = [0, 1, 2, OUTPUT];
 
-fn missing_slots<'a, T>(
+pub(crate) fn missing_slots<'a, T>(
     host: &[Option<T>; RESOURCE_COUNT],
     slots: &'a mut [usize; REQUIRED.len()],
 ) -> &'a [usize] {
@@ -112,9 +112,9 @@ fn missing_slots<'a, T>(
 }
 
 /// `FFX_UPSCALE_ENABLE_*` create flags the frame generation is told.
-const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
-const MV_JITTERED: u32 = 1 << 2;
-const DEPTH_INVERTED: u32 = 1 << 3;
+pub(crate) const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
+pub(crate) const MV_JITTERED: u32 = 1 << 2;
+pub(crate) const DEPTH_INVERTED: u32 = 1 << 3;
 
 /// FSR's optional automatic exposure adjustment.
 const AUTO_EXPOSURE: u32 = 1 << 5;
@@ -322,16 +322,37 @@ fn title_version(desc: *const u8) -> Option<u32> {
     None
 }
 
-/// The title's `ffxCreateContextDescUpscale` made on the PC runtime: its
+/// What the title asks of the context it makes, read from its description:
+/// its flags, sizes and version. A context another upscaler answers
+/// ([`crate::xess`]) keeps it, for FSR to take its place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Described {
+    pub(crate) flags: u32,
+    pub(crate) max_render: [u32; 2],
+    pub(crate) max_upscale: [u32; 2],
+    pub(crate) version: Option<u32>,
+}
+
+/// Reads the title's `ffxCreateContextDescUpscale`.
+pub(crate) fn describe(desc: *const u8) -> Described {
+    // SAFETY: the title's description of this type.
+    let title = unsafe { desc.cast::<CreateUpscale>().read_unaligned() };
+    Described {
+        flags: title.flags,
+        max_render: title.max_render,
+        max_upscale: title.max_upscale,
+        version: title_version(desc),
+    }
+}
+
+/// The context the title asks for ([`describe`]) made on the PC runtime: its
 /// flags and sizes, its version description, the host device's backend in
 /// place of its console's, and a message callback of ours (the title gives
 /// none). Returns the context and the runtime's result; a refused context
 /// has no runtime, and its dispatches record nothing.
-pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
+pub(crate) fn create(library: ffx::Library, title: &Described) -> (Context, u32) {
     let _zone = leonida_tracy::zone!("upscaler: FidelityFX context");
     let name = library.name();
-    // SAFETY: the title's description of this type.
-    let title = unsafe { desc.cast::<CreateUpscale>().read_unaligned() };
     let refused = |why: &str, result: u32| {
         REFUSED.fetch_add(1, Relaxed);
         tracing::error!(
@@ -346,7 +367,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         return refused("the host device is removed", ffx::ERROR);
     }
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
-    let version = title_version(desc);
+    let version = title.version;
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
     let flags = if library == ffx::Library::Amd && without_auto_exposure() {
         title.flags & !AUTO_EXPOSURE
@@ -474,9 +495,9 @@ pub(crate) fn card_name(library: ffx::Library) -> &'static str {
 /// The seven slots of a dispatch made ready: each slot's host texture, the
 /// transitions to undo after the dispatch (slot, legacy state before,
 /// legacy state for the dispatch) and the state each slot is stated in.
-struct Prepared<T> {
-    host: [Option<T>; RESOURCE_COUNT],
-    moved: Vec<(usize, u32, u32)>,
+pub(crate) struct Prepared<T> {
+    pub(crate) host: [Option<T>; RESOURCE_COUNT],
+    pub(crate) moved: Vec<(usize, u32, u32)>,
     stated: [u32; RESOURCE_COUNT],
 }
 
@@ -492,7 +513,7 @@ struct Prepared<T> {
 ///   state for it is the state of the texture it was placed in, not its
 ///   own, and moving it from that state named a layout it was not in;
 /// - a resource the title names in two slots is moved once.
-fn prepare_inputs<T>(
+pub(crate) fn prepare_inputs<T>(
     named: [usize; RESOURCE_COUNT],
     title_states: [u32; RESOURCE_COUNT],
     is_alias: [bool; RESOURCE_COUNT],

@@ -38,6 +38,8 @@ export interface CheckRowsInput {
   checks: SetupCheck[]
   run: RunState
   prepare: PrepareState
+  /** PLAY starts the native engine: the usual engine's shaders are nobody's concern, and it makes its own as it starts. */
+  native?: boolean
   stats: LauncherStats | null
   packages: Package[]
   /** The fix under way, when it says what it is doing (`SetupStore.fixProgress`); null or absent otherwise. */
@@ -232,7 +234,7 @@ export function checkRows(i: CheckRowsInput): CheckRowModel[] {
   const rows = i.checks.map((check) =>
     fixProgress?.id === check.id ? fixingRow(check, fixProgress) : backendRow(check),
   )
-  rows.push(shadersRow(i.run, i.prepare, i.stats))
+  if (!i.native) rows.push(shadersRow(i.run, i.prepare, i.stats))
   const runtimes = runtimesRow(i.packages, i.installFailed ?? false, i.runtimeProgress ?? null, i.hardware ?? null)
   if (runtimes) rows.push(runtimes)
   return rows

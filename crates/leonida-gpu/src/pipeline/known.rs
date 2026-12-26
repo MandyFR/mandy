@@ -520,6 +520,51 @@ pub fn keys(dir: &Path) -> Vec<String> {
     all
 }
 
+/// The shaders of each pipeline of `dir` whose key is in `keys`: its key, and the stage and the hash of each, as the logs
+/// name them (`vertex 0123456789abcdef pixel ...`). Nothing is translated.
+pub fn shaders_of(dir: &Path, keys: &HashSet<&str>) -> HashMap<String, String> {
+    let mut found = HashMap::new();
+    if keys.is_empty() {
+        return found;
+    }
+    // (With the learned ones, whatever `LEONIDA_PIPELINE_LEARN` says: a line of `warm-bad.txt` may be of one.)
+    walk_listed_with(dir, true, |_, e| {
+        let key: String = e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect();
+        if keys.contains(key.as_str())
+            && let Some(shaders) = stages_said(e)
+        {
+            found.insert(key, shaders);
+        }
+    });
+    found
+}
+
+/// Of the pipelines of `dir` whose key is in `keys`, those with a program that has a file among the replacements
+/// (`crate::shader_replace::in_folder`), each with those programs, as [`shaders_of`] says them.
+pub fn replaced_of(dir: &Path, keys: &HashSet<&str>) -> HashMap<String, String> {
+    let replaced = |said: String| {
+        let words: Vec<&str> = said.split(' ').collect();
+        let of = words.chunks_exact(2).filter(|p| crate::shader_replace::in_folder(p[1], p[0]));
+        of.map(|p| p.join(" ")).collect::<Vec<_>>().join(" ")
+    };
+    let of = shaders_of(dir, keys).into_iter().map(|(key, said)| (key, replaced(said)));
+    of.filter(|(_, programs)| !programs.is_empty()).collect()
+}
+
+/// The stages of a pipeline's entry ([`encode`]) and their shaders' hashes; `None` for one cut short.
+fn stages_said(entry: &[u8]) -> Option<String> {
+    let (&count, mut rest) = entry.get(16..)?.split_first()?;
+    let mut said = Vec::new();
+    for _ in 0..count {
+        let (head, after) = rest.split_first_chunk::<33>()?;
+        let masked = head[0] & MASKED != 0;
+        let hash: String = head[1..9].iter().map(|b| format!("{b:02x}")).collect();
+        said.push(format!("{} {hash}", STAGES.get(usize::from(head[0] & !MASKED))?));
+        rest = if masked { after.get(4..)? } else { after };
+    }
+    Some(said.join(" "))
+}
+
 /// Leonida: the key of each pipeline the game learned in `dir` (`learned-pipelines.bin`), whatever
 /// `LEONIDA_PIPELINE_LEARN` says: with it off, [`keys`] leaves them out, and a `warm-bad.txt` line of one is neither
 /// made again nor to be taken out (the game still makes such a pipeline when it meets it).
@@ -719,7 +764,7 @@ pub fn names(dir: &Path, which: &[usize], threads: usize) -> Vec<Option<String>>
                         .map(|i| {
                             // Leonida (this base): with the quad mask variant's flag ([`parse`]).
                             let name = parse(&entries[i], &mut read)
-                                .and_then(|(shaders, g, quad)| HostPipeline::name_of(&shaders, g.as_deref(), quad));
+                                .and_then(|(shaders, g, quad)| HostPipeline::name_of(&shaders, super::plain_raster::state(&shaders, g.as_deref()).as_deref(), quad));
                             (i, name)
                         })
                         .collect::<Vec<_>>()
@@ -898,7 +943,7 @@ fn go_through(
                     // as soon as it is made (`is_some`): nothing is held for the game.
                     let mut make = || {
                         parse(entry, &mut read)
-                            .and_then(|(shaders, g, quad)| HostPipeline::new(&shaders, g.as_deref(), quad))
+                            .and_then(|(shaders, g, quad)| HostPipeline::new(&shaders, super::plain_raster::state(&shaders, g.as_deref()).as_deref(), quad))
                             .is_some()
                     };
                     let told = match how {
@@ -942,7 +987,8 @@ fn go_through(
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds, and 0 for none,
 /// 1 for one, 2 for one that runs a translation where the driver refused a
-/// replacement (`super::refused`): its name ([`names`]) is the replacement's.
+/// replacement (`super::refused`) or the precompile gave one up (`super::fallback`): its name ([`names`]) is, or was
+/// when the pipelines were named, the replacement's.
 pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, u8)>)) {
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| {
@@ -968,10 +1014,10 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         each(*n, None);
         let began = std::time::Instant::now();
         // Leonida (this base): with the quad mask variant's flag ([`parse`]).
-        let made = parse(entry, &mut read)
-            .and_then(|(shaders, g, quad)| HostPipeline::new(&shaders, g.as_deref(), quad))
-            .is_some();
-        let came = if made { 1 + u8::from(super::refused::take_own()) } else { 0 };
+        let parsed = parse(entry, &mut read);
+        let given_up = parsed.as_ref().is_some_and(|(shaders, ..)| gives_up(&key_said(entry), shaders));
+        let made = parsed.and_then(|(shaders, g, quad)| HostPipeline::new(&shaders, super::plain_raster::state(&shaders, g.as_deref()).as_deref(), quad)).is_some();
+        let came = if made { 1 + u8::from(super::refused::take_own() || given_up) } else { 0 };
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, came)));
     }
 }
@@ -1052,6 +1098,9 @@ pub(super) fn recipe_batches(
 /// shader has no mask here (`Shader::masked`): the twin's form, its row, is read and left.
 ///
 /// The colour targets are in the formats this host has for them ([`GraphicsState::stand_in_targets`]).
+///
+/// A pipeline the precompile gave up with its replacements is given its programs' translations (`super::fallback`):
+/// whatever is done with it here, it is named, made and kept as such. None where a program has none.
 #[allow(clippy::type_complexity)]
 fn parse(
     entry: &[u8],
@@ -1088,7 +1137,21 @@ fn parse(
             Some(Box::new(g))
         }
     };
+    if gives_up(&key_said(entry), &shaders) {
+        shaders = super::refused::as_translated(&shaders)?.0;
+    }
     Some((shaders, g, quad))
+}
+
+/// The key of a pipeline's entry ([`encode`]), as the lists have it.
+fn key_said(entry: &[u8]) -> String {
+    entry.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether the pipeline `key` of `shaders` runs their translations in place of replacements the precompile gave up.
+fn gives_up(key: &str, shaders: &[Arc<Shader>]) -> bool {
+    use super::fallback::Standing;
+    matches!(super::guard::standing(key, shaders), Some((Standing::Translated { .. }, _)))
 }
 
 /// Calls `$f` with each number of a graphics state but its input elements',

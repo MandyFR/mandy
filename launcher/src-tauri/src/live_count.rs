@@ -6,11 +6,15 @@
 //! Launcher (config.rs `count_plays`), and it never runs in a development build or without a relay, whose address comes
 //! with the places the launcher is built with (`address_book::relay`).
 //!
+//! A player who turns it off is told of once, and nothing more of them ([`chosen`]): that somebody refused, without the
+//! version, a day or anything that says who. The notice and the switch say so before. Who comes back is told of once too, so
+//! that the relay has the number of those who still refuse. A refusal that did not get through goes at the next start.
+//!
 //! The other way, the PLAY page asks the relay how many are in game now ([`now`]): a request that says nothing, every five
 //! minutes at most while the page is in view, and never for a player who does not count their own games.
 //!
 //! It is of no use to the game or the player, so it stays out of their way: a thread of its own, five seconds at most,
-//! no second try, and a failure is not even logged.
+//! no second try but that one, and a failure is not even logged.
 
 use std::{
     fs,
@@ -29,6 +33,8 @@ use crate::{address_book, message, settings, stats, updater};
 
 /// At the relay.
 const PATH: &str = "v1/play";
+/// Who turned the count off, or on again.
+const REFUSED: &str = "v1/refused";
 /// How many are in game, which it says to anybody.
 const PLAYING_NOW: &str = "v1/now";
 
@@ -41,6 +47,8 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ANSWER: u64 = 256;
 /// `{"playing":31, …}`: the players of each day of the last months come with it.
 const MAX_NOW: u64 = 16 * 1024;
+/// What a refusal says of the launcher that sends it: its name, without the version it says everywhere else.
+const NO_VERSION: &str = "Mandy-Launcher";
 /// Never two questions closer than this.
 const ASK_EVERY: Duration = Duration::from_secs(5 * 60);
 /// More than ever play a game at once: a number that is not a count.
@@ -54,6 +62,24 @@ struct Kept {
     day: Option<String>,
     /// When the last message left, sent or not, in seconds since 1970.
     sent_at: u64,
+    /// What the relay knows of a player who turned the count off. None for who never did, and for who did in a launcher
+    /// up to 2.2.1, which did not say that a refusal is counted: they are not told of.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    refusal: Option<Refusal>,
+}
+
+/// Each step is told once in the life of this launcher, whatever the player does with the switch afterwards.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Refusal {
+    /// The player refused, and the relay is still to be told.
+    Due,
+    /// The relay knows that somebody refused.
+    Told,
+    /// The player is counted again since, and the relay is still to be told.
+    BackDue,
+    /// It knows both.
+    Back,
 }
 
 #[derive(Serialize)]
@@ -120,6 +146,79 @@ fn tell(base: &Path, relay: String, version: &'static str, now: u64) -> Option<t
     }))
 }
 
+/// The player's choice was saved: `before`, and what it is `now`. One who refuses, or comes back, is told of once.
+pub fn chosen(base: &Path, before: bool, now: bool) {
+    if let Some(relay) = address_book::relay(REFUSED).filter(|_| released()) {
+        note(base, before, now);
+        let _ = tell_refusal(base, relay);
+    }
+}
+
+/// At the launcher's start: a refusal that did not get through.
+pub fn catch_up(base: &Path) {
+    if let Some(relay) = address_book::relay(REFUSED).filter(|_| released()) {
+        let _ = tell_refusal(base, relay);
+    }
+}
+
+fn note(base: &Path, before: bool, now: bool) {
+    if before == now {
+        return;
+    }
+    let _one = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let kept = load(base);
+    let refusal = match (kept.refusal, now) {
+        (None, false) => Some(Refusal::Due),
+        // Nobody was told of it: there is nothing to take back.
+        (Some(Refusal::Due), true) => None,
+        (Some(Refusal::Told), true) => Some(Refusal::BackDue),
+        (Some(Refusal::BackDue), false) => Some(Refusal::Told),
+        (same, _) => same,
+    };
+    if refusal != kept.refusal {
+        let _ = save(base, &Kept { refusal, ..kept });
+    }
+}
+
+/// What the relay is still to be told: that somebody refused (true), or that one who did is back. Only what is still so:
+/// the choice may have been changed by an older launcher, which notes nothing.
+fn due(base: &Path) -> Option<bool> {
+    let refused = match load(base).refusal? {
+        Refusal::Due => true,
+        Refusal::BackDue => false,
+        Refusal::Told | Refusal::Back => return None,
+    };
+    (refused != wanted(base)).then_some(refused)
+}
+
+/// Tells `relay` what is due; the thread that does, or `None` when nothing is.
+fn tell_refusal(base: &Path, relay: String) -> Option<thread::JoinHandle<()>> {
+    /// One at a time: the switch turned twice in a row must not send the same thing twice.
+    static ONE: Mutex<()> = Mutex::new(());
+    due(base)?;
+    let base = base.to_owned();
+    Some(thread::spawn(move || {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(refused) = due(&base) {
+            if send_refusal(&relay, refused).and_then(|()| noted(&base, refused)).is_err() {
+                return;
+            }
+        }
+    }))
+}
+
+/// The relay was told. The player may have changed their mind while it was.
+fn noted(base: &Path, refused: bool) -> Result<()> {
+    let _one = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let kept = load(base);
+    let refusal = match (refused, kept.refusal) {
+        (true, None) => Refusal::BackDue,
+        (true, _) => Refusal::Told,
+        (false, _) => Refusal::Back,
+    };
+    save(base, &Kept { refusal: Some(refusal), ..kept })
+}
+
 /// How many people are in game now; `None` when nobody says, or for a player who does not count their games.
 pub fn now(base: &Path) -> Option<u64> {
     static LAST: Asked = Mutex::new(None);
@@ -155,7 +254,7 @@ fn ask(relay: &str) -> Result<u64> {
 }
 
 /// The player's choice as it is saved now, on unless it says no: turned off during a game, the next message is not sent.
-fn wanted(base: &Path) -> bool {
+pub fn wanted(base: &Path) -> bool {
     match fs::read(base.join("launcher-config.json")) {
         Ok(bytes) => serde_json::from_slice::<serde_json::Value>(settings::without_bom(&bytes))
             .is_ok_and(|config| config.get("countPlays").is_none_or(|on| *on == serde_json::Value::Bool(true))),
@@ -206,6 +305,26 @@ fn send(relay: &str, version: &str, last: Option<&str>) -> Result<String> {
     let Answer { day } = serde_json::from_slice(&bytes)?;
     ensure!(message::parse_day(&day).is_some(), "not a day");
     Ok(day)
+}
+
+/// That somebody refused to be counted, or came back, to `relay`: nothing else is in it.
+fn send_refusal(relay: &str, refused: bool) -> Result<()> {
+    #[derive(Serialize)]
+    struct Said {
+        refused: bool,
+    }
+    #[derive(Deserialize)]
+    struct Heard {
+        counted: bool,
+    }
+    let message = client(relay)?
+        .post(relay)
+        .header("Content-Type", "application/json")
+        .header("User-Agent", NO_VERSION)
+        .body(serde_json::to_vec(&Said { refused })?);
+    let Heard { counted } = serde_json::from_slice(&answer(message, MAX_ANSWER)?)?;
+    ensure!(counted, "not counted");
+    Ok(())
 }
 
 /// The relay of the tests, here and in `report.rs`.
@@ -296,7 +415,7 @@ mod tests {
                 ]
             );
         }
-        assert_eq!(load(base.path()), Kept { day: Some("2026-12-23".into()), sent_at: NOW + EVERY });
+        assert_eq!(load(base.path()), Kept { day: Some("2026-12-23".into()), sent_at: NOW + EVERY, refusal: None });
     }
 
     #[test]
@@ -310,7 +429,7 @@ mod tests {
             assert!(!told(base.path(), address, NOW + later), "{later} s later");
         }
         // Everything that lasts is in the file: this is what another launcher, or the next game, reads.
-        assert_eq!(load(base.path()), Kept { day: None, sent_at: NOW });
+        assert_eq!(load(base.path()), Kept { day: None, sent_at: NOW, refusal: None });
         assert!(told(base.path(), "http://127.0.0.1:9/v1/play", NOW + EVERY), "tried, with no relay there");
         assert!(!told(base.path(), address, NOW + EVERY + 5));
         // The clock put right by a few seconds, then set back by a day.
@@ -343,7 +462,7 @@ mod tests {
         assert_eq!(server.join().unwrap().len(), answers.len());
         // A day written by hand that is not one is not sent.
         fs::write(path(base.path()), r#"{"day":"<script>","sentAt":3}"#).unwrap();
-        assert_eq!(load(base.path()), Kept { day: None, sent_at: 3 });
+        assert_eq!(load(base.path()), Kept { day: None, sent_at: 3, refusal: None });
     }
 
     #[test]
@@ -406,6 +525,174 @@ mod tests {
         assert_eq!(asked(&last, base.path(), "http://127.0.0.1:9/v1/now", start), None);
     }
 
+    const NOBODY: &str = "http://127.0.0.1:9/v1/refused";
+    const COUNTED: &str = r#"{"counted":true}"#;
+
+    /// The window saves the switch as `on`, as `main.rs` does it; then what is due is told to `relay`, and waited for.
+    fn turn(base: &Path, on: bool, relay: &str) {
+        let before = wanted(base);
+        fs::write(base.join("launcher-config.json"), format!(r#"{{"countPlays":{on}}}"#)).unwrap();
+        note(base, before, on);
+        start(base, relay);
+    }
+
+    /// The launcher starts with `relay` there.
+    fn start(base: &Path, relay: &str) {
+        if let Some(sent) = tell_refusal(base, relay.to_owned()) {
+            sent.join().unwrap();
+        }
+    }
+
+    /// The bodies of the requests a relay was sent.
+    fn bodies(server: thread::JoinHandle<Vec<String>>) -> Vec<String> {
+        server.join().unwrap().iter().map(|text| text.split_once("\r\n\r\n").unwrap().1.to_owned()).collect()
+    }
+
+    #[test]
+    fn a_refusal_is_told_once_and_says_nothing_but_that() {
+        let base = tempfile::tempdir().unwrap();
+        // A player counted until now: neither the day nor the time of it goes along.
+        save(base.path(), &Kept { day: Some("2026-12-25".into()), sent_at: NOW, refusal: None }).unwrap();
+        let (address, server) = fake::relay("/v1/refused", &[&ok(COUNTED)]);
+        turn(base.path(), false, address);
+        let asked = server.join().unwrap();
+        let (head, sent) = asked[0].split_once("\r\n\r\n").unwrap();
+        assert_eq!(sent, r#"{"refused":true}"#);
+        let mut lines: Vec<String> = head.lines().map(str::to_ascii_lowercase).collect();
+        assert_eq!(lines.remove(0), "post /v1/refused http/1.1");
+        lines.sort();
+        let host = address.trim_start_matches("http://").trim_end_matches("/v1/refused");
+        assert_eq!(
+            lines,
+            [
+                "accept: */*".to_owned(),
+                "content-length: 16".to_owned(),
+                "content-type: application/json".to_owned(),
+                format!("host: {host}"),
+                "user-agent: mandy-launcher".to_owned(),
+            ]
+        );
+        assert_eq!(load(base.path()), Kept { day: Some("2026-12-25".into()), sent_at: NOW, refusal: Some(Refusal::Told) });
+        // Then nothing any more: not at the next starts, nor with another setting saved, nor for a game.
+        for _ in 0..3 {
+            assert!(tell_refusal(base.path(), NOBODY.to_owned()).is_none());
+        }
+        note(base.path(), false, false);
+        assert!(tell_refusal(base.path(), NOBODY.to_owned()).is_none());
+        assert!(!told(base.path(), "http://127.0.0.1:9/v1/play", NOW + EVERY));
+    }
+
+    #[test]
+    fn who_comes_back_is_told_of_once_and_the_switch_is_not_followed_further() {
+        let base = tempfile::tempdir().unwrap();
+        let (address, server) = fake::relay("/v1/refused", &[&ok(COUNTED), &ok(COUNTED)]);
+        turn(base.path(), false, address);
+        turn(base.path(), true, address);
+        assert_eq!(load(base.path()).refusal, Some(Refusal::Back));
+        for on in [false, true, false] {
+            turn(base.path(), on, NOBODY);
+            assert!(due(base.path()).is_none());
+        }
+        assert_eq!(bodies(server), [r#"{"refused":true}"#, r#"{"refused":false}"#]);
+    }
+
+    #[test]
+    fn a_refusal_that_did_not_get_through_goes_at_the_next_start_until_it_is_told() {
+        let base = tempfile::tempdir().unwrap();
+        turn(base.path(), false, NOBODY);
+        // The relay before this path existed, one that is full, a hotspot's page, and answers that are not one.
+        let answers = [
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+            "HTTP/1.1 429 Too Many\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+            ok("<html>"),
+            ok(""),
+            ok(r#"{"counted":false}"#),
+            ok(r#"{"day":"2026-12-26"}"#),
+            ok(&format!(r#"{{"counted":true,"more":"{}"}}"#, "x".repeat(400))),
+            ok(COUNTED),
+        ];
+        let (address, server) = fake::relay("/v1/refused", &answers.iter().map(String::as_str).collect::<Vec<_>>());
+        for n in 0..answers.len() {
+            assert_eq!(load(base.path()).refusal, Some(Refusal::Due), "before answer {n}");
+            start(base.path(), address);
+        }
+        assert_eq!(load(base.path()).refusal, Some(Refusal::Told));
+        start(base.path(), address);
+        assert_eq!(bodies(server), vec![r#"{"refused":true}"#; answers.len()]);
+    }
+
+    #[test]
+    fn what_changed_before_it_was_told_is_not_told() {
+        let base = tempfile::tempdir().unwrap();
+        // Refused and taken back with nobody there: nothing happened.
+        turn(base.path(), false, NOBODY);
+        turn(base.path(), true, NOBODY);
+        assert_eq!(load(base.path()).refusal, None);
+        // Told, then back and refused again with nobody there: the refusal the relay knows stands.
+        let (address, server) = fake::relay("/v1/refused", &[&ok(COUNTED)]);
+        turn(base.path(), false, address);
+        turn(base.path(), true, NOBODY);
+        assert_eq!(load(base.path()).refusal, Some(Refusal::BackDue));
+        turn(base.path(), false, NOBODY);
+        assert_eq!(load(base.path()).refusal, Some(Refusal::Told));
+        assert_eq!(bodies(server).len(), 1);
+        // Turned the other way by an older launcher, which notes nothing: only what is still so is told.
+        for (kept, on) in [(Refusal::Due, true), (Refusal::BackDue, false)] {
+            save(base.path(), &Kept { refusal: Some(kept), ..Kept::default() }).unwrap();
+            fs::write(base.path().join("launcher-config.json"), format!(r#"{{"countPlays":{on}}}"#)).unwrap();
+            assert!(tell_refusal(base.path(), NOBODY.to_owned()).is_none(), "{kept:?}");
+        }
+    }
+
+    #[test]
+    fn turned_on_again_while_the_refusal_is_on_its_way_both_are_told() {
+        let base = tempfile::tempdir().unwrap();
+        turn(base.path(), false, NOBODY);
+        // The relay has it, and before that is noted the player is back.
+        note(base.path(), false, true);
+        noted(base.path(), true).unwrap();
+        assert_eq!(load(base.path()).refusal, Some(Refusal::BackDue));
+        fs::write(base.path().join("launcher-config.json"), r#"{"countPlays":true}"#).unwrap();
+        let (address, server) = fake::relay("/v1/refused", &[&ok(COUNTED)]);
+        start(base.path(), address);
+        assert_eq!(bodies(server), [r#"{"refused":false}"#]);
+        // Refused again while that one is on its way: both are told, and that is the end of it.
+        save(base.path(), &Kept { refusal: Some(Refusal::BackDue), ..Kept::default() }).unwrap();
+        note(base.path(), true, false);
+        noted(base.path(), false).unwrap();
+        assert_eq!(load(base.path()).refusal, Some(Refusal::Back));
+    }
+
+    #[test]
+    fn who_refused_before_this_was_said_is_left_alone() {
+        let base = tempfile::tempdir().unwrap();
+        let config = base.path().join("launcher-config.json");
+        fs::write(&config, r#"{"countPlays":false,"countSaid":true}"#).unwrap();
+        // The next starts, another setting saved, and the day of a last game: nothing is sent, nothing is marked.
+        fs::write(path(base.path()), r#"{"day":"2026-12-24","sentAt":5}"#).unwrap();
+        for _ in 0..2 {
+            assert!(tell_refusal(base.path(), NOBODY.to_owned()).is_none());
+            note(base.path(), wanted(base.path()), false);
+        }
+        assert_eq!(fs::read_to_string(path(base.path())).unwrap(), r#"{"day":"2026-12-24","sentAt":5}"#);
+        // Counted again: nobody was told that they refused, so nobody is told that they are back.
+        turn(base.path(), true, NOBODY);
+        assert_eq!(load(base.path()).refusal, None);
+        // Off once more, now that it is said.
+        turn(base.path(), false, NOBODY);
+        assert_eq!(load(base.path()).refusal, Some(Refusal::Due));
+    }
+
+    #[test]
+    fn a_game_keeps_what_the_relay_knows_of_a_refusal() {
+        let base = tempfile::tempdir().unwrap();
+        save(base.path(), &Kept { refusal: Some(Refusal::Back), ..Kept::default() }).unwrap();
+        let (address, server) = relay(&[&ok(r#"{"day":"2026-12-26"}"#)]);
+        assert!(told(base.path(), address, NOW));
+        server.join().unwrap();
+        assert_eq!(load(base.path()), Kept { day: Some("2026-12-26".into()), sent_at: NOW, refusal: Some(Refusal::Back) });
+    }
+
     #[test]
     fn without_a_relay_or_in_a_development_build_it_is_off() {
         assert!(!available(), "a test is a development build");
@@ -420,6 +707,11 @@ mod tests {
         playing(dir.path());
         assert!(!path(dir.path()).exists());
         assert_eq!(now(dir.path()), None);
+        chosen(dir.path(), true, false);
+        catch_up(dir.path());
+        assert!(!path(dir.path()).exists());
+        #[cfg(not(feature = "real-places"))]
+        assert_eq!(address_book::relay(REFUSED).as_deref(), Some("https://relay.example/v1/refused"));
         #[cfg(not(feature = "real-places"))]
         assert_eq!(address_book::relay(PLAYING_NOW).as_deref(), Some("https://relay.example/v1/now"));
     }
@@ -429,10 +721,11 @@ mod tests {
         const RELAY: &str = "https://relay.example/v1/play";
         let error = send(RELAY, "2.2.0", None).unwrap_err();
         assert!(error.to_string().starts_with("a test reached for"), "{error}");
+        assert!(send_refusal("https://relay.example/v1/refused", true).unwrap_err().to_string().starts_with("a test reached for"));
         assert!(ask("https://relay.example/v1/now").unwrap_err().to_string().starts_with("a test reached for"));
         // Nor through the thread a game starts.
         let base = tempfile::tempdir().unwrap();
         assert!(told(base.path(), RELAY, NOW));
-        assert_eq!(load(base.path()), Kept { day: None, sent_at: NOW }, "nothing answered");
+        assert_eq!(load(base.path()), Kept { day: None, sent_at: NOW, refusal: None }, "nothing answered");
     }
 }

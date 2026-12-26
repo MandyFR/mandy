@@ -38,6 +38,7 @@ mod script_guard;
 mod stacks;
 mod threads;
 mod thunks;
+mod title_faults;
 mod tls;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
@@ -46,10 +47,12 @@ mod windows;
 // The title's script natives by the shape of their handlers, and the sites the game actions (trainer, Lua mods) hook.
 pub mod game_actions;
 pub mod natives;
+mod one_bit;
 mod pattern;
 
 pub use crash::{
     card_wait_from, locate, log_crash, log_crashes_to, log_note, note_title_output, report_crashes, report_unhandled,
+    reports_first_chance,
 };
 pub use after::call_after;
 pub use detour::{DetourError, branch_site, call_site, call_stub, detour, jump_site, near_data, patch, patch_part, replace};
@@ -63,6 +66,7 @@ pub use script_guard::{enable_script_guard, script_guard_notice};
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 pub use threads::disable_thread_calls;
 pub use thunks::UnimplementedPolicy;
+pub use title_faults::{answer_known_fault, enable_title_faults, known_faults_in_a_report, title_fault_notice};
 pub use tls::title_tls_index;
 #[cfg(feature = "diagnostics")]
 pub use tls_watch::{TlsWatchCounts, tls_watch_counts};

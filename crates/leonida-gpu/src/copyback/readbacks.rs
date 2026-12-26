@@ -506,6 +506,11 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     }
 }
 
+/// The copies of readback objects since the start, and their bytes.
+pub(super) fn copied_back() -> [u64; 2] {
+    [COPIES, COPY_BYTES].map(|i| EVER[i].load(Relaxed))
+}
+
 /// The list holding `copies` could not be recorded.
 pub(super) fn not_recorded(copies: &[Copy]) {
     add(NO_LIST, copies.len() as u64);

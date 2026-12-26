@@ -129,6 +129,19 @@ pub fn scan_features(code: &[u8]) -> CodeFeatures {
     }
 }
 
+// option-only: begin
+/// Whether the code reachable from offset 0 has an instruction `wanted` says yes to by its name; also where it does not
+/// decode.
+pub fn has_instruction(code: &[u8], wanted: impl Fn(&str) -> bool) -> bool {
+    let mut found = false;
+    let walked = walk_code(code, |inst, _| {
+        found |= inst.name().is_some_and(&wanted);
+        found
+    });
+    found || walked.is_err()
+}
+
+// option-only: end
 fn walk_code(
     code: &[u8],
     mut stop: impl FnMut(&Instruction, Flow) -> bool,

@@ -14,6 +14,8 @@ import type {
   ProcessStatus,
   SavesAnswer,
   SaveSource,
+  MyReport,
+  NativeEngine,
   SentReport,
   SetupCheck,
   StartCheck,
@@ -43,6 +45,7 @@ export const SCENARIO_NAMES = [
   'failed',
   'card-hung',
   'card-compiler',
+  'card-driver',
   'card-refused',
   'none-generated',
   'files-missing',
@@ -72,6 +75,14 @@ export const SCENARIO_NAMES = [
   'message-and-news',
   'report-many',
   'report-offline',
+  'my-reports',
+  'native-offered',
+  'native-first',
+  'native-shaders',
+  'native-ready',
+  'native-unused',
+  'native-crashed',
+  'native-no-room',
 ] as const
 
 export type ScenarioName = (typeof SCENARIO_NAMES)[number]
@@ -104,8 +115,12 @@ export interface Scenario {
   message: TeamMessage | null
   /** What the relay says to a report. Nothing leaves a mock. */
   sent: SentReport
+  /** The reports this player sent. */
+  myReports: MyReport[]
   checks: SetupCheck[]
   hardware: Hardware
+  /** The native engine on this PC. */
+  nativeEngine: NativeEngine
   stats: LauncherStats
   packages: Package[]
   fgTools: FgTools | null
@@ -124,7 +139,17 @@ export interface Scenario {
   importRefused: SavesAnswer | null
 }
 
+/** Mandy without the native engine's programs. */
+const noNative: NativeEngine = { there: false, made: 0, copies: '' }
+const withNative: NativeEngine = {
+  there: true,
+  made: 0,
+  copies: 'C:\\Example\\Data\\7952987A\\saves-before-native',
+}
+const nativeMade: NativeEngine = { ...withNative, made: 4.1 * 1024 ** 3 }
+
 const defaultLaunch: LaunchOptions = {
+  engine: 'usual',
   console: 'series-x',
   resolution: '1920x1080',
   streamBudget: null,
@@ -506,6 +531,12 @@ const busyScript: StatusStep[] = [
   })),
 ]
 
+const hoursAgo = (hours: number): number => Math.floor(Date.now() / 1000) - hours * 3600
+
+function myReport(number: number, about: string, more: Partial<MyReport>): MyReport {
+  return { number, about, sentAt: 0, crash: false, state: 'looking', version: '', answer: '', news: false, ...more }
+}
+
 function scenario(overrides: Partial<Scenario>): Scenario {
   return {
     bootstrap: bootstrap(sampleConfig),
@@ -516,8 +547,10 @@ function scenario(overrides: Partial<Scenario>): Scenario {
     givenZip: officialZip,
     message: null,
     sent: { kind: 'sent', number: 3 },
+    myReports: [],
     checks: okChecks,
     hardware,
+    nativeEngine: noNative,
     stats: readyStats,
     packages,
     fgTools: noFgTools,
@@ -609,6 +642,14 @@ const updated: Bootstrap = {
   liveCount: true,
 }
 
+/** A player who chose the native engine. */
+const natively = (more: Partial<Scenario> = {}): Scenario =>
+  scenario({
+    bootstrap: bootstrap({ ...sampleConfig, launch: { ...defaultLaunch, engine: 'native' } }),
+    nativeEngine: nativeMade,
+    ...more,
+  })
+
 export const scenarios: Record<ScenarioName, Scenario> = {
   'first-run': scenario({
     bootstrap: bootstrap(emptyConfig),
@@ -673,6 +714,7 @@ export const scenarios: Record<ScenarioName, Scenario> = {
   'none-generated': scenario(endedWith({ failed: false, reason: null, message: 'Play finished', generatedNone: true })),
   'card-hung': scenario({ ...endedWith({ removed: 'DXGI_ERROR_DEVICE_HUNG (0x887A0006)' }), hardware: arc12 }),
   'card-compiler': scenario(endedWith({ reason: 'access_violation', nvidiaCompiler: true })),
+  'card-driver': scenario(endedWith({ reason: 'access_violation', driver: 'nvgpucomp64.dll' })),
   'card-refused': scenario(refusedCard),
   'files-missing': scenario({
     startCheck: { ...clearStart, missing: ['audio.rpf', 'data/ttdb/ui/ttdb_ui.ttpf', 'levels.rpf'], missingCount: 4 },
@@ -751,4 +793,57 @@ export const scenarios: Record<ScenarioName, Scenario> = {
   'message-and-news': scenario({ bootstrap: updated, message }),
   'report-many': scenario({ ...crashed, sent: { kind: 'many' } }),
   'report-offline': scenario({ ...crashed, sent: { kind: 'failed' } }),
+  'my-reports': scenario({
+    myReports: [
+      myReport(21, 'I was driving at night and all of a sudden, it crashed', { crash: true, sentAt: hoursAgo(1) }),
+      myReport(18, 'the reflections on the cars flicker when I turn', { state: 'dev', sentAt: hoursAgo(9) }),
+      myReport(16, 'shadows are too dark, especially when you go under a roof', {
+        state: 'fixed',
+        version: '2.2.2',
+        news: true,
+        sentAt: hoursAgo(26),
+        answer:
+          'Found and fixed: one of our shaders takes the light under roofs down to black on some cards.\n\nUntil then, put this under **Settings**, Advanced, **Options passed to the game**:\n`LEONIDA_SAMPLE_OPTION=1`',
+      }),
+      myReport(12, '', {
+        state: 'answered',
+        sentAt: hoursAgo(50),
+        answer: 'Your card is full. Lower the textures one step.',
+      }),
+    ],
+  }),
+  // The native engine: offered, chosen before its first start, preparing, ready, played without, ended badly.
+  'native-offered': scenario({ nativeEngine: withNative }),
+  'native-first': natively({ prepareState: 'not_prepared', nativeEngine: withNative }),
+  'native-shaders': natively({
+    prepareState: 'not_prepared',
+    nativeEngine: withNative,
+    startOnLoad: true,
+    statusScript: [
+      { delayMs: 0, status: starting },
+      { delayMs: 200, status: { ...starting, message: '@shaders 170', done: 14_000, total: 28_000 } },
+    ],
+  }),
+  'native-ready': natively(),
+  'native-unused': natively({
+    startOnLoad: true,
+    statusScript: [
+      { delayMs: 0, status: starting },
+      {
+        delayMs: 200,
+        status: {
+          ...starting,
+          nativeUnused: 'getting ready takes 11 GB on the disk of C:\\Example\\Cache\\native\\program, and 6 are free',
+        },
+      },
+    ],
+  }),
+  'native-crashed': natively(
+    endedWith({ reason: 'access_violation', driver: 'nvwgf2umx.dll', native: true, reportable: true }),
+  ),
+  'native-no-room': natively({
+    prepareState: 'not_prepared',
+    nativeEngine: withNative,
+    startCheck: { ...clearStart, room: { drive: 'C:', free: 6.2 * 1024 ** 3, needed: 11 * 1024 ** 3 } },
+  }),
 }

@@ -21,6 +21,10 @@ export function commitRow(stores: Stores, row: LayoutRow, input: RowInput): void
         stores.settings.setMfgUnlocker(Boolean(input), stores.hardware.current)
         return
       }
+      if (source.key === 'engine') {
+        stores.engine.choose(String(input))
+        return
+      }
       if (source.key === 'console') {
         stores.settings.setGraphicsPreset(String(input), stores.hardware.current)
         return

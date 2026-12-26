@@ -81,7 +81,8 @@ source and let each player supply their own copy.
   `leonida.exe` by itself.
 - **A graphics card with hardware ray tracing: DirectX Raytracing (DXR) tier 1.1**, shader model 6.6 and mesh
   shaders. A card or a driver without them stops at start with exit code 78 and a line that says which one is
-  missing; a DXR 1.0 card (GTX 16 series) is not supported either
+  missing. A DXR 1.0 card (GTX 1660) starts too, without ray tracing and with an estimate of its light: few
+  players have tried it
   ([docs/troubleshooting-and-crashes.md](docs/troubleshooting-and-crashes.md)). Mandy is tuned and tested on
   **NVIDIA GeForce RTX** cards; the launcher's PC Setup page warns on other cards.
 - **Video memory** decides the console profile the launcher recommends (`launcher/src-tauri/src/pcsetup.rs`):
@@ -358,6 +359,9 @@ players who tested it and sent us their reports, and to the projects listed belo
 - **[MrEikka/jaxe](https://github.com/MrEikka/jaxe)** (GPL-3.0), by MrEikka: Intel XeSS frame generation.
 - [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors, and its forks.
 - [Darner](https://git.gtahub.st/TrustNo1/Darner) by TrustNo1 (GPL-3.0-or-later).
+- **[Vodka Continued](https://git.gtahub.st/ClemEsBot1/vodka-continued)** (GPL-3.0-or-later), by ClemEsBot1 and contributors.
+- [Tequila](https://github.com/recompdev/tequila) by recompdev, [larp-more-better](https://github.com/larp-more-better/larp-more-better), [Coroq](https://git.gtahub.st/InternalEXE/coroq), [Ravana](https://github.com/iamsandakelum/ravana), [yotikz](https://github.com/Kosko4578/yotikz), PengVIn and Hustler (GPL-3.0-or-later).
+- [Menyoo DX12](https://github.com/joeplenty/menyoo-dx12) (MIT), by joeplenty: the base of the online play.
 - [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (MIT) and AMD's [D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator) (MIT).
 - The files the launcher downloads (Agility SDK, DLSS, Streamline, FidelityFX, XeSS, SDL3…) come from their publishers' own releases, under their own licences.
 

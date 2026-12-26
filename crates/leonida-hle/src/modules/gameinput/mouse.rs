@@ -49,8 +49,18 @@ pub enum ControlsMode {
 /// The variable of "What you play with" in F1.
 const CONTROLS_VAR: &str = "LEONIDA_CONTROLS";
 
+#[cfg(test)]
+thread_local! {
+    /// What a test's own thread has for [`controls_mode`].
+    pub(super) static MODE_IN_TEST: std::cell::Cell<Option<ControlsMode>> = const { std::cell::Cell::new(None) };
+}
+
 /// `LEONIDA_CONTROLS`, as F1 has it now (`leonida_core::live`).
 pub fn controls_mode() -> ControlsMode {
+    #[cfg(test)]
+    if let Some(mode) = MODE_IN_TEST.get() {
+        return mode;
+    }
     static MODE: leonida_core::live::Live = leonida_core::live::Live::new(|| {
         let said = std::env::var(CONTROLS_VAR).or_else(|_| std::env::var("DARNER_CONTROLS"));
         controls_mode_of(said.ok().as_deref()) as u32
@@ -69,6 +79,12 @@ fn controls_mode_of(said: Option<&str>) -> ControlsMode {
         "pad" | "controller" | "gamepad" => ControlsMode::Pad,
         _ => ControlsMode::Auto,
     }
+}
+
+/// Whether the player chose the gamepad only: the title then gets nothing of the keyboard and the mouse, not even where no
+/// pad is connected, and the pointer is never held in the window. Our own keys, and F1 with the mouse, stay.
+pub(super) fn pad_only() -> bool {
+    controls_mode() == ControlsMode::Pad
 }
 
 /// Whether the mouse and the keyboard play now.
@@ -3314,6 +3330,45 @@ fn held_by_a_menu() -> bool {
     crate::settings::is_open() || (MAP_OPEN_HINT.load(Ordering::Relaxed) && !crate::mapmouse::wheel_only())
 }
 
+/// Whether a hand is on the mouse: with a gamepad used last, a menu or the map shows no pointer until the mouse is
+/// moved on purpose ([`super::mouse_moved`]).
+#[cfg(windows)]
+fn hand_on_the_mouse() -> bool {
+    matches!(super::last_input(), None | Some(super::LastInput::KeyboardMouse))
+}
+
+/// Lets the mouse go for a menu or the map, without a pointer over it for a player on a gamepad.
+#[cfg(windows)]
+fn let_go_for_a_menu(hwnd: windows_sys::Win32::Foundation::HWND) {
+    set_capture(hwnd, false);
+    if !hand_on_the_mouse() && os_is_foreground(hwnd) {
+        os_set_cursor(ClientCursor::Hidden);
+    }
+}
+
+/// A report of the mouse while a menu or the map has it: moved on purpose, it is what the player uses from now on.
+#[cfg(windows)]
+fn moved_over_a_menu(lparam: isize) {
+    if let Some((dx, dy, true)) = os_raw_mouse_delta(lparam)
+        && (dx != 0 || dy != 0)
+    {
+        super::mouse_moved(dx.unsigned_abs().saturating_add(dy.unsigned_abs()), 1);
+    }
+}
+
+/// Looks, with every reading of the pads, whether the settings menu or the world map has closed since the last one.
+#[cfg(windows)]
+pub(super) fn look_for_a_closed_menu() {
+    static OPEN: AtomicBool = AtomicBool::new(false);
+    let map = crate::mapmouse::is_map_active();
+    // ([`mnk_pad`] is not asked for a while after a gamepad was used: the map such a player opens is seen here.)
+    MAP_OPEN_HINT.store(map, Ordering::Relaxed);
+    let open = crate::settings::is_open() || (map && !crate::mapmouse::wheel_only());
+    if OPEN.swap(open, Ordering::Relaxed) && !open {
+        listener::menu_closed();
+    }
+}
+
 /// The relative motion of one report of a mouse (`lparam` of its `WM_INPUT`), given to the camera and the stick.
 #[cfg(windows)]
 fn take_raw_motion(lparam: isize) {
@@ -3349,6 +3404,15 @@ pub fn handle_window_message(
         listener::heard();
         crate::mousehook::steps::window_emptied();
         let _ = window_message(hwnd, wm::WM_INPUT, 0, NO_REPORT);
+        if wparam == listener::CLOSED
+            && !owns_capture(hwnd as usize)
+            && !held_by_a_menu()
+            && !MOUSE_LET_GO.load(Ordering::Relaxed)
+            && os_is_foreground(hwnd)
+        {
+            // Windows asks for a shape only when the mouse moves: the menu's arrow goes now.
+            os_set_cursor(ClientCursor::Hidden);
+        }
         return true;
     }
     window_message(hwnd, message, wparam, lparam)
@@ -3371,7 +3435,8 @@ fn window_message(
     if matches!(
         message,
         wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN
-    ) {
+    ) && !pad_only()
+    {
         BUTTON_PRESSES.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -3443,7 +3508,7 @@ fn window_message(
     let menu_open = crate::settings::is_open();
     if menu_open {
         if owns_capture(target) {
-            set_capture(hwnd, false);
+            let_go_for_a_menu(hwnd);
             MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
         } else if MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_F1_PENDING
             && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
@@ -3454,7 +3519,7 @@ fn window_message(
     if on_map {
         let route = map_route(crate::mapmouse::wheel_only(), message);
         if route.let_go && owns_capture(target) {
-            set_capture(hwnd, false);
+            let_go_for_a_menu(hwnd);
             MAP_RELEASED.store(true, Ordering::Relaxed);
         }
         if route.to_map && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
@@ -3474,8 +3539,7 @@ fn window_message(
 
     match message {
         wm::WM_SETCURSOR => {
-            let mouse_used = menu_open
-                || (on_map && !crate::mapmouse::wheel_only())
+            let mouse_used = ((menu_open || (on_map && !crate::mapmouse::wheel_only())) && hand_on_the_mouse())
                 || MOUSE_LET_GO.load(Ordering::Relaxed);
             answer_set_cursor(hwnd, message, lparam, !owns_capture(target) && mouse_used)
         }
@@ -3684,6 +3748,8 @@ fn window_message(
             if lparam != NO_REPORT && owns_capture(target) {
                 crate::mousehook::steps::window_emptied();
                 take_raw_motion(lparam);
+            } else if lparam != NO_REPORT && held_by_a_menu() {
+                moved_over_a_menu(lparam);
             }
             false
         }
@@ -6970,6 +7036,62 @@ pub(crate) mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn a_menu_used_with_a_gamepad_shows_no_pointer_and_leaves_none() {
+        use super::super::{LastInput, note_input};
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        let game = HiddenWindow::new();
+        assert!(handle_window_message(game.0, wm::WM_LBUTTONDOWN, 1, 0));
+        MockOsGuard::set_foreground(game.0 as usize);
+        let menu = |open| {
+            crate::settings::set_menu_open_for_test(open);
+            look_for_a_closed_menu();
+        };
+        let shape = || {
+            MockOsGuard::take_ops();
+            handle_window_message(game.0, wm::WM_SETCURSOR, 0, wm::HTCLIENT as isize);
+            MockOsGuard::take_ops()
+        };
+
+        // Opened with a gamepad: let go, and nothing to see. A nudge of the table is no hand on the mouse.
+        note_input(LastInput::Pad, "test");
+        menu(true);
+        MockOsGuard::take_ops();
+        handle_window_message(game.0, wm::WM_NULL, 0, 0);
+        assert_eq!(MockOsGuard::take_ops().last(), Some(&MockOsOp::SetCursor(ClientCursor::Hidden)));
+        assert!(!mouse_captured());
+        mouse_reports((1, 0));
+        game.frame();
+        assert_eq!(shape(), vec![MockOsOp::SetCursor(ClientCursor::Hidden)]);
+        // The mouse moved on purpose: there it is.
+        for _ in 0..200 {
+            mouse_reports((9, 9));
+        }
+        game.frame();
+        assert_eq!(shape(), vec![MockOsOp::SetCursor(ClientCursor::Arrow)]);
+
+        // Closed, the mouse at rest: taken back at once, and only once.
+        menu(false);
+        assert_eq!((game.frame(), mouse_captured()), (1, true));
+        menu(false);
+        assert_eq!(game.frame(), 0);
+
+        // The same for a mouse the game never had.
+        set_capture(game.0, false);
+        menu(true);
+        menu(false);
+        MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+        MockOsGuard::take_ops();
+        assert_eq!((game.frame(), mouse_captured()), (1, false));
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::SetCursor(ClientCursor::Hidden)]);
+        note_input(LastInput::KeyboardMouse, "test");
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn a_menu_the_map_and_a_pad_alone_have_the_mouse_let_go_by_the_game_s_window() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
@@ -6999,6 +7121,9 @@ pub(crate) mod tests {
         let hint = MAP_OPEN_HINT.swap(true, Ordering::Relaxed);
         mouse_reports((40, 0));
         assert_eq!(motion(), (5, 0));
+        // Closed again while the mouse is not read for the pad: that is seen all the same.
+        look_for_a_closed_menu();
+        assert!(!MAP_OPEN_HINT.load(Ordering::Relaxed));
         MAP_OPEN_HINT.store(hint, Ordering::Relaxed);
 
         // A gamepad alone, asked for in F1.

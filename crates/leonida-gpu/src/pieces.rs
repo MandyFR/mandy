@@ -74,7 +74,10 @@
 //!   nothing of its ties a release to the lists that name the buffer:
 //!   a list it recorded before a release and sends after the rest reads
 //!   what the space holds by then, as the console's card reads memory the
-//!   title has freed.
+//!   title has freed. By then the chunk may be on no memory at all, and an
+//!   AMD card stops at such a read: there ([`holds_freed`]) the space waits
+//!   first for every list live at the release to end, and then for the
+//!   submissions started by that end.
 //! - **Several buffer objects over the same bytes.** The title makes more
 //!   than one buffer object over one range, or over a part of another's (a
 //!   geometry's vertex buffer and its meshlet descriptors' buffers; the
@@ -339,6 +342,37 @@ struct Buffer {
     sparse: Option<Arc<crate::sparse::Sparse>>,
 }
 
+/// `LEONIDA_HOLD_FREED`: a released piece's space waits for the lists recorded by then and not submitted yet as well as for
+/// the submissions running. On an AMD card by default, where cards were lost as such a list ran (a change of upscaler, a
+/// load). `0` or `1` says otherwise on any card. What else a list names it holds itself (textures, copies of title memory,
+/// ray tracing's structures).
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+pub(crate) fn holds_freed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_HOLD_FREED").ok().as_deref());
+        let on = leonida_shader::emit::amd::form_on(asked, leonida_shader::emit::host_amd());
+        if on {
+            tracing::info!("pieces: a released space waits for the lists recorded before it (LEONIDA_HOLD_FREED)");
+        }
+        on
+    })
+}
+
+/// The end of the lists live at a release: [`LISTS_LIVE`] until they have all ended, then the submissions started by then.
+type ListsEnd = Arc<AtomicU64>;
+const LISTS_LIVE: u64 = u64::MAX;
+
+/// Lists some entry of `State::held` waited for have ended since [`State::settle`] last looked.
+static LISTS_ENDED: AtomicBool = AtomicBool::new(false);
+
+/// The lists live at a release have ended. (No lock here: `crate::descriptor::stage::after_live_lists`. The number first:
+/// a look that takes the flag down before it finds the flag up again.)
+fn lists_ended(end: &ListsEnd, started: u64) {
+    end.store(started, Ordering::Release);
+    LISTS_ENDED.store(true, Ordering::Release);
+}
+
 /// What waits for the submissions started at a release to finish.
 enum Rest {
     /// Units of a large buffer, with the chunks the piece held: a list
@@ -378,6 +412,8 @@ struct State {
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
+    /// What waits for lists first ([`holds_freed`]), in the order of the releases: then it rests, as of the end of its lists.
+    held: VecDeque<(ListsEnd, Rest)>,
     /// Copies waiting for the next submission, and their bytes.
     copies: Vec<crate::host::CopyUp>,
     queued: u64,
@@ -468,6 +504,9 @@ impl State {
     /// What waited for submissions that have now finished is free again.
     /// Returns detached buffers/spans so the caller drops them outside `STATE`.
     fn settle(&mut self) -> Vec<SettledDrop> {
+        if LISTS_ENDED.swap(false, Ordering::AcqRel) {
+            self.rest_of_ended_lists();
+        }
         let finished = crate::host::submissions().1;
         let mut dropped = Vec::new();
         while self.resting.front().is_some_and(|r| r.0 <= finished) {
@@ -503,6 +542,15 @@ impl State {
         }
         NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
         dropped
+    }
+
+    /// What waited for lists that have ended rests from here on, from the front only: the ends come in the order of the
+    /// releases.
+    fn rest_of_ended_lists(&mut self) {
+        while let Some(end) = self.held.front().map(|h| h.0.load(Ordering::Acquire)).filter(|&end| end != LISTS_LIVE) {
+            let Some((_, rest)) = self.held.pop_front() else { break };
+            self.resting.push_back((end, rest));
+        }
     }
 
     /// The first run of `n` free slots.
@@ -647,11 +695,23 @@ impl State {
         if self.by_object.get(&p.object) == Some(&address) {
             self.by_object.remove(&p.object);
         }
-        let started = crate::host::submissions().0;
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
-        self.resting.push_back((started, rest));
+        if holds_freed() {
+            // (Told here and now with no list live. In the order of the releases with those that wait.)
+            let end = self.hold(rest);
+            crate::descriptor::stage::after_live_lists(Box::new(move || lists_ended(&end, crate::host::submissions().0)));
+            return;
+        }
+        self.resting.push_back((crate::host::submissions().0, rest));
         NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
+    }
+
+    /// `rest` waits for lists: where their end is told.
+    fn hold(&mut self, rest: Rest) -> ListsEnd {
+        let end = ListsEnd::new(AtomicU64::new(LISTS_LIVE));
+        self.held.push_back((end.clone(), rest));
+        end
     }
 
     /// The piece of buffer object `object`, once its first bytes are queued.
@@ -1126,6 +1186,7 @@ fn reserve<'a>(
 pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     if !HAS_COPIES.load(Ordering::Acquire)
         && NEXT_REST.load(Ordering::Acquire) > crate::host::submissions().1
+        && !LISTS_ENDED.load(Ordering::Acquire)
     {
         return Vec::new();
     }
@@ -1290,6 +1351,23 @@ mod tests {
         let s = g.as_ref().unwrap();
         assert_eq!(s.by_object.get(&(UNIT as usize)), Some(&UNIT));
         assert_eq!((s.meeting(REACH, REACH + 32), s.resting.len()), (vec![UNIT], 1));
+    }
+
+    /// A space held for lists rests only once they have ended, for the submissions started by then, and none passes one
+    /// released before it.
+    #[test]
+    fn a_held_space_rests_from_the_end_of_its_lists() {
+        let mut s = State::default();
+        let ends = [1, 2].map(|unit| s.hold(Rest::Units(0, unit, 1, None)));
+        s.rest_of_ended_lists();
+        assert_eq!((s.held.len(), s.resting.len()), (2, 0));
+        ends[1].store(7, Ordering::Release);
+        s.rest_of_ended_lists();
+        assert_eq!((s.held.len(), s.resting.len()), (2, 0), "the one before it still waits");
+        ends[0].store(5, Ordering::Release);
+        s.rest_of_ended_lists();
+        assert!(s.held.is_empty());
+        assert_eq!(s.resting.iter().map(|r| r.0).collect::<Vec<_>>(), [5, 7]);
     }
 
     #[test]
@@ -1817,7 +1895,7 @@ pub(crate) fn report(frames: f64) {
             s.pieces.values().map(|p| p.len).sum::<u64>(),
             s.buffers.values().filter(|b| b.free.is_some()).count(),
             s.buffers.values().filter(|b| b.free.is_none()).count(),
-            s.resting.len(),
+            s.resting.len() + s.held.len(),
             s.outstanding(),
         )
     });

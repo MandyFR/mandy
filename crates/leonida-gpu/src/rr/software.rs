@@ -7,7 +7,7 @@ use windows::core::Interface;
 
 use super::decode::{GROUP, Pass, READ, srv, uav};
 
-pub(super) fn half(bits: u16) -> f32 {
+pub(crate) fn half(bits: u16) -> f32 {
     let (sign, exp, frac) = (f32::from(bits >> 15) * -2.0 + 1.0, i32::from((bits >> 10) & 0x1F), f32::from(bits & 0x3FF));
     match exp {
         0 => sign * frac * 2f32.powi(-24),
@@ -18,7 +18,7 @@ pub(super) fn half(bits: u16) -> f32 {
 }
 
 /// `v` as half precision bits, for the values that are exact there.
-pub(super) fn to_half(v: f32) -> u16 {
+pub(crate) fn to_half(v: f32) -> u16 {
     if v.is_nan() {
         return 0x7E00;
     }
@@ -35,7 +35,7 @@ pub(super) fn to_half(v: f32) -> u16 {
 }
 
 /// The green, blue and alpha bytes the title keeps a normal in: octahedral, 12 bits a side.
-pub(super) fn pack_normal(n: [f32; 3]) -> [u8; 3] {
+pub(crate) fn pack_normal(n: [f32; 3]) -> [u8; 3] {
     let l1 = n[0].abs() + n[1].abs() + n[2].abs();
     let mut e = [n[0] / l1, n[1] / l1];
     if n[2] < 0.0 {
@@ -47,10 +47,10 @@ pub(super) fn pack_normal(n: [f32; 3]) -> [u8; 3] {
 }
 
 /// The software adapter, with a list of ours to record into, held by one test at a time ([`warp`]).
-pub(super) struct Gpu {
-    pub(super) device: ID3D12Device,
+pub(crate) struct Gpu {
+    pub(crate) device: ID3D12Device,
     queue: ID3D12CommandQueue,
-    pub(super) list: ID3D12GraphicsCommandList,
+    pub(crate) list: ID3D12GraphicsCommandList,
     /// Kept alive with the list that records into it, and the upload buffers until the run.
     _allocator: ID3D12CommandAllocator,
     keep: Vec<ID3D12Resource>,
@@ -61,7 +61,7 @@ pub(super) struct Gpu {
 /// The software adapter where there is one, for the caller alone until it lets it go: the adapter falls where
 /// two make their shaders at once (`crate::cardwrite::tests::one_device_test`). A test that has it and asks again
 /// waits for itself.
-pub(super) fn warp() -> Option<Gpu> {
+pub(crate) fn warp() -> Option<Gpu> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, IDXGIAdapter, IDXGIFactory4};
     let one = crate::cardwrite::tests::one_device_test();
     // SAFETY: plain creation calls on the software adapter, where there is one.
@@ -83,7 +83,7 @@ pub(super) fn warp() -> Option<Gpu> {
 }
 
 impl Gpu {
-    pub(super) fn buffer(&mut self, bytes: u64, kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+    pub(crate) fn buffer(&mut self, bytes: u64, kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: bytes,
@@ -101,7 +101,7 @@ impl Gpu {
         made.unwrap()
     }
 
-    pub(super) fn texture(&mut self, size: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+    pub(crate) fn texture(&mut self, size: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: u64::from(size[0]),
@@ -121,7 +121,7 @@ impl Gpu {
     }
 
     /// A texture of `format` holding `bytes` (`bpp` a pixel), readable by a compute shader.
-    pub(super) fn input(&mut self, size: [u32; 2], format: DXGI_FORMAT, bpp: usize, bytes: &[u8]) -> ID3D12Resource {
+    pub(crate) fn input(&mut self, size: [u32; 2], format: DXGI_FORMAT, bpp: usize, bytes: &[u8]) -> ID3D12Resource {
         assert_eq!(bytes.len(), size[0] as usize * size[1] as usize * bpp);
         let texture = self.texture(size, format, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
         let pitch = (size[0] as usize * bpp).next_multiple_of(256);
@@ -164,7 +164,7 @@ impl Gpu {
     }
 
     /// Closes the list, runs it and waits for it.
-    pub(super) fn run(&mut self) {
+    pub(crate) fn run(&mut self) {
         // SAFETY: the list is closed, run and waited for on a fence and an event of ours.
         unsafe {
             self.list.Close().unwrap();
@@ -185,7 +185,7 @@ impl Gpu {
     /// Runs `pass` over `size` pixels, with the root constants `words`, over views of `inputs` (null
     /// ones where there is no texture) and textures of `outputs` made here, all 0.25 before it: what
     /// they hold behind it, by pixel (0 in the channels a format has not).
-    pub(super) fn dispatch(
+    pub(crate) fn dispatch(
         &mut self,
         pass: &Pass,
         words: &[u32],
@@ -283,7 +283,7 @@ impl Gpu {
 
 impl Gpu {
     /// Runs the list and reads `textures` back, each in its state, `bpp` bytes a texel.
-    pub(super) fn bytes<const N: usize>(
+    pub(crate) fn bytes<const N: usize>(
         &mut self,
         textures: [(&ID3D12Resource, D3D12_RESOURCE_STATES); N],
         size: [u32; 2],

@@ -1385,6 +1385,9 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     coherent(base, len, protect);
     committed_heap(base, len, kind, flags, protect);
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
+    if !title_placed {
+        forget_freed(&mut regions, base, len);
+    }
     if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
         (r.kind, r.flags, r.protect) = (kind, flags, protect);
     } else {
@@ -1399,6 +1402,15 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     }
     publish_exec_read(&EXEC_READ_FAST, &regions);
     publish_graphics_heap(&GRAPHICS_HEAP_FAST, &regions);
+}
+
+/// Windows chose `[base, base + len)` for a new reservation, and it does so among free addresses alone: whatever `regions`
+/// has there was freed since, and goes. Nothing tells us when the title frees one. Left there, a freed one smaller than the
+/// new reservation answered for its addresses ([`smallest`]), one of the graphics heap kept them in that heap, and every
+/// look-up went over them all.
+fn forget_freed(regions: &mut Vec<Region>, base: usize, len: usize) {
+    let end = base.saturating_add(len);
+    regions.retain(|r| (r.base, r.len) == (base, len) || r.base >= end || r.base.saturating_add(r.len) <= base);
 }
 
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
@@ -2481,6 +2493,29 @@ mod tests {
                 done_ref.store(true, Release);
             });
         });
+    }
+
+    /// What the title freed goes as Windows gives its addresses to another reservation; the neighbours stay.
+    #[test]
+    fn a_freed_reservation_does_not_answer_for_the_one_over_it() {
+        const MIB: usize = 1 << 20;
+        let at = |base: usize, len: usize| Region {
+            base,
+            len,
+            kind: 0,
+            flags: 0,
+            protect: 0,
+            counts: [const { AtomicU64::new(0) }; COUNTS],
+        };
+        let mut regions = vec![at(MIB, MIB), at(2 * MIB, MIB), at(3 * MIB + 4096, 4096), at(4 * MIB, MIB)];
+        forget_freed(&mut regions, 2 * MIB, 2 * MIB);
+        regions.push(at(2 * MIB, 2 * MIB));
+        let listed: Vec<_> = regions.iter().map(|r| (r.base, r.len)).collect();
+        assert_eq!(listed, [(MIB, MIB), (4 * MIB, MIB), (2 * MIB, 2 * MIB)]);
+        assert_eq!(smallest(&regions, 2 * MIB).map(|r| r.len), Some(2 * MIB));
+        // The same one again is the one that stands.
+        forget_freed(&mut regions, 2 * MIB, 2 * MIB);
+        assert_eq!(regions.len(), 3);
     }
 
     #[test]

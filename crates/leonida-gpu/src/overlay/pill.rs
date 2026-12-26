@@ -161,7 +161,7 @@ pub(super) fn sized(size: Size) {
 }
 
 /// The upscaler that answers the title as it was last told: DLSS with its
-/// model, AMD's FSR with the version its runtime runs, DittoSR, else the
+/// model, AMD's FSR with the version its runtime runs, DittoSR, XeSS, else the
 /// title's own.
 fn upscaler() -> Up {
     let which = if crate::dlss::wanted() {
@@ -189,6 +189,7 @@ fn upscaler_of(
         crate::dlss::DLSS => Up::Dlss(dlss(), newer_model),
         crate::dlss::FSR => Up::Fsr(fsr()),
         crate::dlss::DITTO => Up::Other("DittoSR"),
+        crate::dlss::XESS => Up::Other("XeSS"),
         _ => Up::Own,
     }
 }
@@ -463,6 +464,7 @@ mod tests {
             Up::Other("DittoSR")
         );
         let never = || -> Tech { panic!("not read for the title's own") };
+        assert_eq!(upscaler_of(crate::dlss::XESS, never, false, || None), Up::Other("XeSS"));
         assert_eq!(
             upscaler_of(crate::dlss::OWN, never, false, || None),
             Up::Own

@@ -57,6 +57,11 @@ pub struct Mips {
     /// resource)` and of `tex_xg_layout_create_q(description block)`.
     pub ramp_address: CallSite,
     pub ramp_layout: CallSite,
+    /// `tex_mip_job_add_entry_q(job, texinfo, target, prio)`: where it takes the end of the entry before from an entry's
+    /// end, for a class laid out one entry behind another. `r14d` is the entry's index, `r15` the class, whose entries'
+    /// ends are 16 bits each from +0x18, `r9w` the end. (Not a function: the instructions a stub stands in for.)
+    pub add_entry: usize,
+    pub first_range: Function,
     pub calls: Calls,
     pub globals: Globals,
     pub tick: Tick,
@@ -432,6 +437,8 @@ const MIPS: &[Mips] = &[Mips {
     rows_from_memory: Function { rva: 0x404_D770, entry: Code::new(5, 0xa554_a23d_bce8_a863), rip_relative: &[] },
     ramp_address: CallSite { rva: 0x77_A75D, target: 0x4FD_2940 },
     ramp_layout: CallSite { rva: 0x77_A876, target: 0x97_9BC0 },
+    add_entry: 0xF_CFB0,
+    first_range: Function { rva: 0xF_D188, entry: Code::new(17, 0xb305_8b4b_6d8c_99d5), rip_relative: &[] },
     calls: Calls {
         pool_release: 0x221_C130,
         round_size: 0x4FD_2840,

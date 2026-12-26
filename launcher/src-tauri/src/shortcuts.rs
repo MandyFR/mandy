@@ -101,6 +101,14 @@ pub fn create_for_this_launcher() -> Result<Vec<PathBuf>> {
     linux_desktop::create_for_exe(&exe)
 }
 
+/// After a package's install: an unpacked Mandy's own menu entry goes, as the package has one, and its icon on the desktop
+/// opens the package's launcher, `exe`.
+#[cfg(target_os = "linux")]
+pub fn leave_to_the_package(exe: &Path) -> Result<()> {
+    let (data_home, desktop) = linux_desktop::places()?;
+    linux_desktop::leave_to_the_package(exe, &data_home, &desktop)
+}
+
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn create_for_this_launcher() -> Result<Vec<PathBuf>> {
     anyhow::bail!("Desktop shortcuts are not supported on this platform")
@@ -280,10 +288,13 @@ mod linux_desktop {
         fs::write(&icon_path, ICON_PNG).with_context(|| format!("Writing {}", icon_path.display()))?;
 
         let contents = render_desktop_entry(exe, working_dir, &icon_path);
-        let apps_dir = data_home.join("applications");
-        fs::create_dir_all(&apps_dir).with_context(|| format!("Creating {}", apps_dir.display()))?;
-
-        let mut targets = vec![apps_dir.join("Mandy.desktop")];
+        let mut targets = Vec::new();
+        // A package brings its own menu entry: one of the player's would hide it, and stay when the package goes.
+        if !crate::selfinstall::is_packaged(exe) {
+            let apps_dir = data_home.join("applications");
+            fs::create_dir_all(&apps_dir).with_context(|| format!("Creating {}", apps_dir.display()))?;
+            targets.push(apps_dir.join("Mandy.desktop"));
+        }
         if let Some(desktop) = desktop.filter(|d| d.is_dir()) {
             targets.push(desktop.join("Mandy.desktop"));
         }
@@ -295,13 +306,39 @@ mod linux_desktop {
         Ok(targets)
     }
 
-    pub fn create_for_exe(exe: &Path) -> Result<Vec<PathBuf>> {
+    /// Whether `file` is an entry the launcher wrote ([`render_desktop_entry`]), and not one the player made.
+    fn is_ours(file: &Path) -> bool {
+        fs::read_to_string(file).is_ok_and(|text| {
+            ["Name=Mandy", "Comment=Mandy Launcher", "StartupWMClass=Mandy"]
+                .iter()
+                .all(|ours| text.lines().any(|line| line == *ours))
+        })
+    }
+
+    pub fn leave_to_the_package(exe: &Path, data_home: &Path, desktop: &Path) -> Result<()> {
+        let menu = data_home.join("applications/Mandy.desktop");
+        if is_ours(&menu) {
+            fs::remove_file(&menu).with_context(|| format!("Removing {}", menu.display()))?;
+        }
+        if is_ours(&desktop.join("Mandy.desktop")) {
+            create_in(exe, data_home, Some(desktop))?;
+        }
+        Ok(())
+    }
+
+    /// Where this user's programs have their data, and the desktop.
+    pub fn places() -> Result<(PathBuf, PathBuf)> {
         let home = std::env::var_os("HOME").map(PathBuf::from).context("HOME is not set")?;
         let data_home = std::env::var_os("XDG_DATA_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".local/share"));
         let desktop = xdg_desktop_dir(&home).unwrap_or_else(|| home.join("Desktop"));
+        Ok((data_home, desktop))
+    }
+
+    pub fn create_for_exe(exe: &Path) -> Result<Vec<PathBuf>> {
+        let (data_home, desktop) = places()?;
         create_in(exe, &data_home, desktop.is_dir().then_some(desktop.as_path()))
     }
 }
@@ -478,5 +515,29 @@ mod tests {
             let mode = fs::metadata(&file).unwrap().permissions().mode();
             assert_ne!(mode & 0o111, 0, "{file:?} should be executable");
         }
+    }
+
+    /// Only what the launcher wrote itself: an entry the player made or changed the name of stays.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unpacked_mandys_shortcuts_give_way_to_the_packages() {
+        let root = tempfile::tempdir().unwrap();
+        let (data_home, desktop) = (root.path().join("share"), root.path().join("Desktop"));
+        fs::create_dir_all(&desktop).unwrap();
+        let (menu, icon) = (data_home.join("applications/Mandy.desktop"), desktop.join("Mandy.desktop"));
+        let package = Path::new("/usr/bin/Mandy");
+        linux_desktop::leave_to_the_package(package, &data_home, &desktop).unwrap();
+        assert!(!menu.exists() && !icon.exists(), "none is made where there was none");
+
+        linux_desktop::create_in(&root.path().join("Mandy"), &data_home, Some(&desktop)).unwrap();
+        linux_desktop::leave_to_the_package(package, &data_home, &desktop).unwrap();
+        assert!(!menu.exists(), "the package has its own");
+        assert!(fs::read_to_string(&icon).unwrap().contains("\nExec=/usr/bin/Mandy\n"));
+
+        let own = "[Desktop Entry]\nType=Application\nName=My Mandy\nExec=/opt/mine\n";
+        fs::write(&menu, own).unwrap();
+        fs::write(&icon, own).unwrap();
+        linux_desktop::leave_to_the_package(package, &data_home, &desktop).unwrap();
+        assert!([menu, icon].iter().all(|file| fs::read_to_string(file).unwrap() == own));
     }
 }

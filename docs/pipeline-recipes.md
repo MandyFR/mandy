@@ -44,7 +44,9 @@ first start) is no such failure: nothing is begun, or the making stops before th
 screen how much is missing, and the first start with the room goes on. Nor is a pipeline the graphics driver refuses
 as it is described (`the host refuses it`): it is said, and the list counts as made without it. A pipeline whose
 process ends badly is listed in `warm-bad.txt`; it is tried again once, and after a second bad end it is left out
-until the driver or the translation changes.
+until the driver or the translation changes. If one of its programs has a hand-written replacement
+(`shaders/replace`), the game's own program, translated, is made in its place instead
+(`LEONIDA_SHADER_REPLACE_FALLBACK`).
 
 Which of the 95,000 pipelines the game draws with is learned in play (`early-pipelines.txt`) and has them ready at the
 next start. Until a PC has such a list, one made of other PCs' lists stands in (`apps/leonida/drawn-pipelines.txt`,

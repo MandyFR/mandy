@@ -141,6 +141,11 @@ pub fn lookup(key: &str) -> Option<&'static str> {
     lookup_in(current_catalog(), key)
 }
 
+/// [`text`] in the language `tag` names, whatever the one shown; `None` where there is no such language.
+pub fn text_of(tag: &str, key: &str) -> Option<&'static str> {
+    lookup_in(&CATALOGS[find_index(tag)?], key)
+}
+
 pub fn text(key: &str) -> &str {
     lookup(key).unwrap_or(key)
 }

@@ -10,10 +10,13 @@ import type {
   Hardware,
   LauncherStats,
   GameDisplay,
+  ModAnswer,
   ModProfileAction,
   ModRelease,
   ModsOutcome,
   ModsReport,
+  MyReport,
+  NativeEngine,
   Package,
   Paths,
   PrepareState,
@@ -52,7 +55,9 @@ export class BackendError extends Error {
 export const COMMAND_NAMES: readonly string[] = [
   'bootstrap',
   'find_game',
+  'game_near',
   'clear_shader_cache',
+  'native_engine',
   'hardware_info',
   'launcher_stats',
   'prepare_status',
@@ -72,6 +77,8 @@ export const COMMAND_NAMES: readonly string[] = [
   'prepare_report',
   'send_report',
   'save_report',
+  'my_reports',
+  'my_reports_seen',
   'check_game_files',
   'cancel_game_files_check',
   'runtime_status',
@@ -81,6 +88,9 @@ export const COMMAND_NAMES: readonly string[] = [
   'mods_status',
   'install_mod',
   'remove_mod',
+  'look_at_mod',
+  'import_mod',
+  'adopt_mod',
   'open_mod_page',
   'check_mod_release',
   'game_displays',
@@ -117,6 +127,8 @@ export const COMMAND_NAMES: readonly string[] = [
 export interface Commands {
   bootstrap(): Promise<Bootstrap>
   findGame(config: Config): Promise<Paths | null>
+  /** The folder with the whole game near `folder`, which does not hold it; null when it does, or none is near. */
+  gameNear(config: Config, folder: string): Promise<string | null>
   startCheck(config: Config, state: PrepareState): Promise<StartCheck>
   startProcess(config: Config, kind: ProcessKind, diagnostic: boolean): Promise<void>
   stopProcess(): Promise<void>
@@ -159,6 +171,12 @@ export interface Commands {
   installMod(leonidaExe: string, id: string): Promise<ModsOutcome>
   /** Removes the files the launcher wrote for a mod. */
   removeMod(leonidaExe: string, id: string): Promise<ModsOutcome>
+  /** What a mod the player brings is (a file, a folder or a zip), or why it cannot be imported; nothing is written. */
+  lookAtMod(leonidaExe: string, paths: string[]): Promise<ModAnswer>
+  /** Puts the mod looked at last in the mods folder, if it is still what was shown under `digest`. */
+  importMod(leonidaExe: string, digest: string): Promise<ModsOutcome>
+  /** Hands a mod the player put in the folder by hand to the launcher (its `.dll` or `.asi` files). */
+  adoptMod(leonidaExe: string, files: string[]): Promise<ModsOutcome>
   /** Opens the mod's official repository in the browser. */
   openModPage(id: string): Promise<void>
   /** The tag of the latest release in a mod's repository: only that repository's host is asked. */
@@ -179,15 +197,21 @@ export interface Commands {
   importSaves(source: string, dataDir: string): Promise<SavesAnswer>
   /** The data folder that holds `savesDir`, once checked that Mandy can use it instead of `dataDir`; changes nothing. */
   usableSaveFolder(savesDir: string, dataDir: string): Promise<SavesAnswer>
-  clearShaderCache(config: Config): Promise<number>
+  /** With `native`, only what the native engine made there. */
+  clearShaderCache(config: Config, native?: boolean): Promise<number>
+  nativeEngine(config: Config): Promise<NativeEngine>
   copyInfo(config: Config, diagnostic: boolean): Promise<string>
   saveLogs(config: Config, diagnostic: boolean): Promise<SavedLogs>
   /** Makes the report to show, on the last run's crash or on nothing in particular; nothing is sent. */
   prepareReport(config: Config, diagnostic: boolean, crash: boolean): Promise<BugReport>
   /** Sends the report last made, with what the player wrote. */
-  sendReport(said: string, reply: string): Promise<SentReport>
+  sendReport(said: string): Promise<SentReport>
   /** Writes it in the logs folder and shows it in Explorer; resolves with the file. */
-  saveReport(said: string, reply: string): Promise<string>
+  saveReport(said: string): Promise<string>
+  /** The reports this player sent, the newest first; with `ask`, where the team is with them now. */
+  myReports(ask: boolean): Promise<MyReport[]>
+  /** The player looked at them: none has news any more. */
+  myReportsSeen(): Promise<void>
   openLogs(): Promise<void>
   openLink(name: string): Promise<void>
   /**
@@ -225,6 +249,7 @@ export function createCommands(invoke: InvokeFn): Commands {
   return {
     bootstrap: () => call('bootstrap'),
     findGame: (config) => call('find_game', { config }),
+    gameNear: (config, folder) => call('game_near', { config, folder }),
     windowIsForeground: () => call('window_is_foreground'),
     startCheck: (config, state) => call('start_check', { config, state }),
     startProcess: (config, kind, diagnostic) => call('start_process', { config, kind, changes: {}, diagnostic }),
@@ -257,6 +282,9 @@ export function createCommands(invoke: InvokeFn): Commands {
     modsStatus: (leonidaExe) => call('mods_status', { leonidaExe }),
     installMod: (leonidaExe, id) => call('install_mod', { leonidaExe, id }),
     removeMod: (leonidaExe, id) => call('remove_mod', { leonidaExe, id }),
+    lookAtMod: (leonidaExe, paths) => call('look_at_mod', { leonidaExe, paths }),
+    importMod: (leonidaExe, digest) => call('import_mod', { leonidaExe, digest }),
+    adoptMod: (leonidaExe, files) => call('adopt_mod', { leonidaExe, files }),
     openModPage: (id) => call('open_mod_page', { id }),
     checkModRelease: (leonidaExe, id) => call('check_mod_release', { leonidaExe, id }),
     gameDisplays: () => call('game_displays'),
@@ -269,12 +297,15 @@ export function createCommands(invoke: InvokeFn): Commands {
     currentSave: (dataDir) => call('current_save', { dataDir }),
     importSaves: (source, dataDir) => call('import_saves', { source, dataDir }),
     usableSaveFolder: (savesDir, dataDir) => call('usable_save_folder', { savesDir, dataDir }),
-    clearShaderCache: (config) => call('clear_shader_cache', { config }),
+    clearShaderCache: (config, native = false) => call('clear_shader_cache', { config, native }),
+    nativeEngine: (config) => call('native_engine', { config }),
     copyInfo: (config, diagnostic) => call('copy_info', { config, diagnostic }),
     saveLogs: (config, diagnostic) => call('save_logs', { config, diagnostic }),
     prepareReport: (config, diagnostic, crash) => call('prepare_report', { config, diagnostic, crash }),
-    sendReport: (said, reply) => call('send_report', { said, reply }),
-    saveReport: (said, reply) => call('save_report', { said, reply }),
+    sendReport: (said) => call('send_report', { said }),
+    saveReport: (said) => call('save_report', { said }),
+    myReports: (ask) => call('my_reports', { ask }),
+    myReportsSeen: () => call('my_reports_seen'),
     openLogs: () => call('open_logs'),
     openLink: (name) => call('open_link', { name }),
     createShortcuts: () => call('create_shortcuts'),

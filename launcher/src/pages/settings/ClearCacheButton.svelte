@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy } from 'svelte'
   import type { Config } from '../../lib/backend/types'
+  import { formatBytes } from '../../lib/i18n/format'
   import { t } from '../../lib/i18n/index.svelte'
   import { useStores } from '../../lib/state/context'
   import Button from '../../lib/ui/Button.svelte'
@@ -9,7 +10,10 @@
   /** How long the first click keeps the button armed. */
   const ARM_MS = 5000
 
-  const { commands, settings, prepare, notices } = useStores()
+  /** Only what the native engine made: its size is on the button. */
+  let { native = false }: { native?: boolean } = $props()
+
+  const { commands, settings, prepare, notices, engine } = useStores()
 
   type Phase = 'idle' | 'armed' | 'busy' | 'done'
   let phase = $state<Phase>('idle')
@@ -30,8 +34,8 @@
     phase = 'busy'
     try {
       await settings.flush()
-      await commands.clearShaderCache($state.snapshot(settings.config) as Config)
-      await prepare.refresh()
+      await commands.clearShaderCache($state.snapshot(settings.config) as Config, native)
+      await Promise.all([prepare.refresh(), engine.refresh()])
       phase = 'done'
     } catch (error) {
       phase = 'idle'
@@ -55,6 +59,6 @@
   {:else if phase === 'done'}
     {t('settings.clear_cache.done')}
   {:else}
-    {t('settings.clear_cache.button')}
+    {native ? t('settings.clear_cache.size', { size: formatBytes(engine.made) }) : t('settings.clear_cache.button')}
   {/if}
 </Button>

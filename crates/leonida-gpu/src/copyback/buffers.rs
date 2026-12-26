@@ -486,6 +486,18 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
     work
 }
 
+/// Whether a texture (its resource) has a buffer its writes are copied to. Holds the table until it goes.
+pub(super) fn copied() -> impl Fn(usize) -> bool {
+    let kepts = kept();
+    move |resource| kepts.by_resource.contains_key(&resource)
+}
+
+/// The copies into textures' buffers behind submissions since the start, and their bytes.
+pub(super) fn copied_back() -> [u64; 2] {
+    [COPIES_BY, COPY_BYTES_BY]
+        .map(|at| (0..CASES).filter(|&case| case != Case::Item as usize).map(|case| EVER[at + case].load(Relaxed)).sum())
+}
+
 /// Records the copies of `work` ([`written`]) into `list`: each host
 /// texture's subresource 0 into its buffer. The textures are in the copy
 /// source state (`super::behind`'s barriers).

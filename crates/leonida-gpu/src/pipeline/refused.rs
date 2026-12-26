@@ -20,7 +20,7 @@ use super::Shader;
 
 /// The replaced programs of one refused pipeline, each with the program that runs its translation. A set, not each
 /// alone: of a pipeline with two of them the driver does not say which it refused.
-type Set = Vec<Arc<Shader>>;
+pub(super) type Set = Vec<Arc<Shader>>;
 
 /// The sets refused in this run, as the programs that take their places.
 static REFUSED: Mutex<Vec<Set>> = Mutex::new(Vec::new());
@@ -115,6 +115,14 @@ fn with_translations_in<T>(
         any.store(true, Ordering::Release);
     }
     made
+}
+
+/// `shaders` with every replaced program run as translated, and the programs that take the replacements' places (none
+/// when none is replaced); `None` where one has no translation of its own.
+pub(super) fn as_translated(shaders: &[Arc<Shader>]) -> Option<(Vec<Arc<Shader>>, Set)> {
+    let set = replaced(shaders).map(Shader::own).collect::<Option<Set>>()?;
+    let translated = in_place(shaders, std::slice::from_ref(&set)).unwrap_or_else(|| shaders.to_vec());
+    Some((translated, set))
 }
 
 fn lock(sets: &Mutex<Vec<Set>>) -> std::sync::MutexGuard<'_, Vec<Set>> {

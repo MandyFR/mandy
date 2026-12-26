@@ -13,7 +13,7 @@ export const PROFILE_LABEL: Readonly<Record<ProfileId, MessageId>> = {
   ultra: 'settings.profile.ultra',
 }
 
-const NAMES: Readonly<Record<string, string>> = { dlss: 'DLSS', fsr: 'FSR', dittosr: 'DittoSR' }
+const NAMES: Readonly<Record<string, string>> = { dlss: 'DLSS', fsr: 'FSR', dittosr: 'DittoSR', xess: 'XeSS' }
 
 type Card = Pick<Hardware, 'gpu' | 'vendor' | 'series'>
 

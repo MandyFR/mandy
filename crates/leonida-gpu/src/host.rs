@@ -4266,7 +4266,7 @@ fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, w
 
 /// Stops the run on a host device missing `SV_Barycentrics` or mesh shaders
 /// (SM 6.6), before `require_ray_queries` runs so cards without these
-/// capabilities are not told `LEONIDA_ALLOW_NO_RT=1` can bypass them.
+/// capabilities are not told `LEONIDA_RT=off` can bypass them.
 fn require_shader_caps(device: &ID3D12Device) {
     let barycentrics = barycentrics_supported(device);
     let mesh_shaders = mesh_shaders_supported(device);
@@ -4389,7 +4389,7 @@ fn shader_caps_refusal_names_missing_caps_and_cards() {
             ] {
                 assert!(msg.contains(part), "{part:?} in {msg}");
             }
-            assert!(!msg.contains("LEONIDA_ALLOW_NO_RT"), "{msg}");
+            assert!(!msg.contains("LEONIDA_RT"), "{msg}");
             assert!(!msg.contains("nodxr"), "{msg}");
             assert!(!msg.to_ascii_lowercase().contains("dxr"), "{msg}");
             if wine {
@@ -4399,36 +4399,6 @@ fn shader_caps_refusal_names_missing_caps_and_cards() {
                 assert!(!msg.contains("vkd3d"), "{msg}");
             }
         }
-    }
-}
-
-/// What a host device's ray-tracing tier means for a run.
-#[derive(Debug, PartialEq, Eq)]
-enum RayQueries {
-    /// Tier 1.1 or above: the host runs the title's ray queries.
-    Supported,
-    /// Tier 1.0: the title reaches gameplay, but host ray tracing is off
-    /// (`crate::rt` needs 1.1), so indirectly lit places go dark.
-    Partial,
-    /// The tier could not be read: the run goes on, host ray tracing off.
-    Unknown,
-    /// No ray tracing, run anyway (`LEONIDA_ALLOW_NO_RT`).
-    AllowedWithout,
-    /// No ray tracing: the run stops before the title stalls or crashes in
-    /// its first 3D scene.
-    Refused,
-}
-
-/// The verdict for a device whose ray-tracing tier (`D3D12_RAYTRACING_TIER`,
-/// e.g. 11 for 1.1) is `tier` (`None`: the query failed), given
-/// `LEONIDA_ALLOW_NO_RT`.
-fn ray_queries(tier: Option<i32>, allow_without: bool) -> RayQueries {
-    match tier {
-        None => RayQueries::Unknown,
-        Some(t) if t >= D3D12_RAYTRACING_TIER_1_1.0 => RayQueries::Supported,
-        Some(t) if t >= D3D12_RAYTRACING_TIER_1_0.0 => RayQueries::Partial,
-        Some(_) if allow_without => RayQueries::AllowedWithout,
-        Some(_) => RayQueries::Refused,
     }
 }
 
@@ -4462,9 +4432,10 @@ fn ray_queries_refusal(tier: i32, wine: bool) -> String {
     format!(
         "host device: unsupported GPU: it reports no DirectX ray tracing (DXR tier {}), and leonida needs DXR \
          (tier 1.1 for full lighting); without it the title stalls or crashes once it reaches its first 3D scene. \
-         This is a missing GPU capability, not a lost device. GPUs below DXR 1.1 (GTX 10- and 16-series, \
-         RX 5000 / RDNA 1, many integrated GPUs) are not supported: {SUPPORTED_GPUS}. LEONIDA_ALLOW_NO_RT=1 starts \
-         the title anyway, with host ray tracing off.{}",
+         This is a missing GPU capability, not a lost device. GPUs with no DXR at all (GTX 10-series and GTX 1650, \
+         RX 5000 / RDNA 1, many integrated GPUs) are not supported: {SUPPORTED_GPUS}. LEONIDA_RT=off starts the title \
+         anyway, with ray tracing off and an estimate of its light: not tried on a card without any DXR (a GTX 1660, which \
+         has DXR 1.0, starts so by itself).{}",
         tier_text(tier),
         if wine { WINE_TIER } else { "" }
     )
@@ -4473,50 +4444,30 @@ fn ray_queries_refusal(tier: i32, wine: bool) -> String {
 /// The warning a tier-1.0 run goes on with.
 fn ray_queries_partial(wine: bool) -> String {
     format!(
-        "host device: DXR tier 1.0: the title runs, but host ray tracing needs tier 1.1 and stays off, so \
-         indirectly lit places are dark. GPUs below DXR 1.1 are not supported: {SUPPORTED_GPUS}.{}",
+        "host device: DXR tier 1.0: the title runs, without ray tracing, which needs tier 1.1: its indirect light is an \
+         estimate. Few players have tried it on such a card (GTX 1660): {SUPPORTED_GPUS}.{}",
         if wine { WINE_TIER } else { "" }
     )
 }
 
-/// Stops the run on a host device with no ray tracing, unless
-/// `LEONIDA_ALLOW_NO_RT` allows it: the title's ray-traced work would otherwise
-/// be dropped and the title led into a stall or crash. Warns at tier 1.0 or
-/// when the tier can't be read. `create()` has one caller, `host()`, which
-/// runs this; leonida_shader's `Host` makes its own device and is not checked.
+/// Decides whether the title's rays are traced on the host device (`crate::rtmode`), and stops the run on one with no ray
+/// tracing unless the player turned it off (`LEONIDA_RT`, or `LEONIDA_ALLOW_NO_RT`). Warns at tier 1.0 or when the tier
+/// can't be read. `create()` has one caller, `host()`, which runs this; leonida_shader's `Host` makes its own device and
+/// is not checked.
 fn require_ray_queries(device: &ID3D12Device) {
     let tier = raytracing_tier(device);
     let wine = on_wine();
-    match ray_queries(tier, leonida_core::switch::on("LEONIDA_ALLOW_NO_RT")) {
-        RayQueries::Supported => {}
-        RayQueries::Partial => tracing::warn!("{}", ray_queries_partial(wine)),
-        RayQueries::Unknown => {
-            tracing::warn!("host device: the ray-tracing tier could not be read; host ray tracing stays off")
-        }
-        RayQueries::AllowedWithout => tracing::warn!(
-            tier = %tier_text(tier.unwrap_or(0)),
-            "host device: no DXR, run anyway (LEONIDA_ALLOW_NO_RT): host ray tracing is off and its work is \
-             dropped; expect stalls or a crash in 3D scenes"
-        ),
-        RayQueries::Refused => {
-            // The log is the process' stderr, so this one line reaches both.
-            tracing::error!("{}", ray_queries_refusal(tier.unwrap_or(0), wine));
-            crate::refusal::stop("it has no DirectX ray tracing (DXR)");
-        }
+    if !crate::rtmode::settle(tier) {
+        // The log is the process' stderr, so this one line reaches both.
+        tracing::error!("{}", ray_queries_refusal(tier.unwrap_or(0), wine));
+        crate::refusal::stop("it has no DirectX ray tracing (DXR)");
     }
-}
-
-#[cfg(test)]
-#[test]
-fn only_a_device_without_ray_tracing_is_refused() {
-    let none = Some(D3D12_RAYTRACING_TIER_NOT_SUPPORTED.0);
-    assert_eq!(ray_queries(none, false), RayQueries::Refused);
-    assert_eq!(ray_queries(none, true), RayQueries::AllowedWithout);
-    for allow in [false, true] {
-        assert_eq!(ray_queries(Some(D3D12_RAYTRACING_TIER_1_0.0), allow), RayQueries::Partial);
-        assert_eq!(ray_queries(Some(D3D12_RAYTRACING_TIER_1_1.0), allow), RayQueries::Supported);
-        assert_eq!(ray_queries(Some(D3D12_RAYTRACING_TIER_1_1.0 + 1), allow), RayQueries::Supported);
-        assert_eq!(ray_queries(None, allow), RayQueries::Unknown);
+    match tier {
+        Some(t) if t >= D3D12_RAYTRACING_TIER_1_0.0 && t < D3D12_RAYTRACING_TIER_1_1.0 => {
+            tracing::warn!("{}", ray_queries_partial(wine));
+        }
+        Some(_) => {}
+        None => tracing::warn!("host device: the ray-tracing tier could not be read; host ray tracing stays off"),
     }
 }
 
@@ -4524,12 +4475,13 @@ fn only_a_device_without_ray_tracing_is_refused() {
 #[test]
 fn the_refusal_names_the_tier_the_cards_and_the_way_round() {
     let native = ray_queries_refusal(D3D12_RAYTRACING_TIER_NOT_SUPPORTED.0, false);
-    for part in ["DXR tier 0.0", "tier 1.1", "RX 5000", "LEONIDA_ALLOW_NO_RT=1", "not a lost device", SUPPORTED_GPUS] {
+    for part in ["DXR tier 0.0", "tier 1.1", "RX 5000", "LEONIDA_RT=off", "not a lost device", SUPPORTED_GPUS] {
         assert!(native.contains(part), "{part:?} in {native}");
     }
     assert!(!native.contains("vkd3d"), "{native}");
     assert!(ray_queries_refusal(0, true).contains("nodxr"));
     assert!(ray_queries_partial(true).contains("nodxr") && !ray_queries_partial(false).contains("nodxr"));
+    assert!(ray_queries_partial(false).contains("the title runs") && !ray_queries_partial(false).contains("not supported"));
 }
 
 #[cfg(test)]
@@ -4650,6 +4602,8 @@ fn create() -> windows::core::Result<Host> {
         // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
         // moment they stopped (one run), but whether
         // the card is slower with the shaders it then keeps is not known.
+        // (`LEONIDA_DRIVER_THREADS_ASIDE` moves the threads and keeps the work.)
+        crate::driverthreads::start();
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -4736,19 +4690,24 @@ fn create() -> windows::core::Result<Host> {
         leonida_shader::emit::set_host_amd(amd);
         // And whether it takes ray queries, and an Intel card's guard around the committed
         // hit's getters: the listed structure walks (`leonida_shader::emit::sites`).
-        leonida_shader::emit::sites::set_host_rt(
-            raytracing_tier(&device).is_none_or(|t| t >= D3D12_RAYTRACING_TIER_1_1.0),
-            vendor == Some(0x8086),
-        );
+        let queries = raytracing_tier(&device).is_none_or(|t| t >= D3D12_RAYTRACING_TIER_1_1.0);
+        let intel = vendor == Some(0x8086);
+        // (Where rays all miss, the programs that trace are translated for their replacements, which stand in for all.)
+        let rays_miss = crate::shader_replace::rays_miss(queries, intel);
+        leonida_shader::emit::sites::set_host_rt(queries || rays_miss, intel);
         leonida_shader::emit::set_host_rdna2(rdna2);
         leonida_shader::emit::set_host_rdna3(
             amd && desc.as_ref().is_some_and(|d| leonida_shader::emit::rdna3_device(d.DeviceId)),
         );
+        leonida_shader::emit::set_host_rx_9000(
+            amd && desc.as_ref().is_some_and(|d| leonida_shader::emit::rx_9000_device(d.DeviceId)),
+        );
         crate::arc::device_made(&device, vendor.unwrap_or(0), desc.as_ref().map_or(0, |d| d.DeviceId));
         if amd {
-            let forms: Vec<String> = leonida_shader::emit::amd::forms()
-                .iter()
-                .map(|f| format!("{}={}", f.name(), if f.on() { "on" } else { "off" }))
+            let forms = leonida_shader::emit::amd::forms().iter().map(|f| (f.name(), f.on()));
+            let forms: Vec<String> = forms
+                .chain(leonida_shader::emit::amd::forms_by_program())
+                .map(|(name, on)| format!("{name}={}", if on { "on" } else { "off" }))
                 .collect();
             tracing::info!(
                 rdna2,
@@ -5136,6 +5095,10 @@ pub(crate) struct HostList {
     /// texture the list names alive until it is reset, even if the title
     /// releases the resource first.
     named: Mutex<FastMap<usize, Named>>,
+    /// The list's place in the order of lists (`crate::descriptor::stage::Live`) where freed memory is held
+    /// (`crate::pieces::holds_freed`): from its first hold of a buffer of pieces, by whatever command, until it has run or is
+    /// cleared. The hold keeps the buffer, and not the space of a piece in it.
+    names_pieces: Mutex<crate::descriptor::stage::Live>,
     /// The layouts the list's title barriers leave their textures in, in
     /// recorded order: host copy, subresource range, host layout. Applied
     /// to the textures when the list is submitted
@@ -9838,6 +9801,7 @@ impl Host {
                 bound_lately: std::array::from_fn(|_| [const { std::sync::atomic::AtomicUsize::new(0) }; 2]),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
+                names_pieces: Mutex::default(),
                 entries: Mutex::default(),
                 guides_read: Mutex::default(),
                 away: Mutex::default(),
@@ -13199,7 +13163,7 @@ impl Host {
     /// them finishes before the present copy runs. The caller keeps the
     /// list and does not reset it before the submission whose number comes
     /// back has finished ([`FINISHED`]).
-    fn execute_present_copy(&self, copy: &HostList) -> [u64; 2] {
+    pub(crate) fn execute_present_copy(&self, copy: &HostList) -> [u64; 2] {
         let mut marks = [0; 2];
         let _ = self.submit(&[copy], false, false, crate::queues::GRAPHICS, [0; 2], Some(&mut marks), None);
         marks
@@ -13585,6 +13549,9 @@ impl Host {
             }
             Some(combined)
         };
+        // Behind which of the lists the copies of what the title's CPU reads
+        // run, where it is not the last (`crate::copyback`).
+        let backs = if late && !own { crate::copyback::Places::of(runs) } else { crate::copyback::Places::default() };
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
@@ -13676,12 +13643,19 @@ impl Host {
             if late && list.ends_at_write() {
                 ends.push(lists.len());
             }
+            // Its host textures' layouts are as it leaves them, and no later
+            // list's are applied yet.
+            if backs.any_at(i) {
+                lists.extend(crate::copyback::behind(self, runs, backs, Some(i), this_submission, &mut noted.moves).map(Some));
+                crate::cardzones::layers_before(i + 1, queue);
+            }
         }
         // Copies of the textures the title reads by raw address
-        // (`crate::copyback`), behind the lists that wrote them; every
+        // (`crate::copyback`), behind the lists that wrote them, but for
+        // those that ran among the lists above; every
         // host texture's layouts are as the lists leave them.
         if !own {
-            if let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
+            if let Some(behind) = crate::copyback::behind(self, runs, backs, None, this_submission, &mut noted.moves) {
                 lists.push(Some(behind));
             }
         }
@@ -14716,6 +14690,9 @@ impl HostList {
                 read.store(0, Ordering::Relaxed);
             }
         }
+        // (Let go with no lock held: what waited for it runs there.)
+        let live = std::mem::take(&mut *self.names_pieces.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(live);
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.guides_read.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -15772,16 +15749,31 @@ impl HostList {
         self.deferred().wrote.iter().map(|(&k, c)| (k, c.clone())).collect()
     }
 
-    /// For `crate::copyback`: records the list that runs behind the
-    /// submission this list ends (`record` fills it) and returns it closed.
+    /// Whether [`HostList::wrote`] names a texture that `texture` says yes to.
+    pub(crate) fn wrote_any(&self, texture: impl Fn(usize) -> bool) -> bool {
+        self.deferred().wrote.keys().any(|&resource| texture(resource))
+    }
+
+    /// Whether [`HostList::readback_writes`] has any.
+    pub(crate) fn wrote_readbacks(&self) -> bool {
+        !self.deferred().readbacks.is_empty()
+    }
+
+    /// For `crate::copyback`: records the list of the layer's that runs
+    /// right behind this one (`record` fills it; the card's time in it goes
+    /// under `name`) and returns it closed.
     /// As for the prelude, the list is not executing: a host list is
     /// submitted again only once its last submission has run.
-    pub(crate) fn record_behind(&self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<ID3D12CommandList> {
+    pub(crate) fn record_behind(
+        &self,
+        name: &'static str,
+        record: impl FnOnce(&ID3D12GraphicsCommandList),
+    ) -> Option<ID3D12CommandList> {
         let list = self.behind.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref()?;
         // SAFETY: as above; the caller records commands on live objects.
         let recorded = unsafe {
             self.open_side(LEASE_BEHIND, list).and_then(|()| {
-                crate::cardzones::layer(list, false, "layer: copies back behind the lists");
+                crate::cardzones::layer(list, false, name);
                 record(list);
                 crate::cardzones::layer_close(list);
                 list.Close()
@@ -16208,6 +16200,9 @@ impl HostList {
             lately.store(copy, Ordering::Relaxed);
             first
         };
+        if first && shadow.pieces_buffer() && crate::pieces::holds_freed() {
+            self.names_pieces.lock().unwrap_or_else(|e| e.into_inner()).begin();
+        }
         #[cfg(feature = "diagnostics")]
         {
             use crate::descriptor::host::drawstat;
@@ -22184,7 +22179,7 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
-        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::title_heap());
         let buffer = self.uav_buffer_from(&heap, lead, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
@@ -22225,7 +22220,7 @@ impl Host {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         crate::hostmem::heap(pool, &heap);
-        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::title_heap());
         note_buffer("unordered access, over a mapped heap of its own", &buffer, size);
         tally.made(bytes);
         Some((buffer, heap, card))
@@ -23583,6 +23578,7 @@ pub(crate) mod pix_test_support {
             bound_lately: std::array::from_fn(|_| [const { std::sync::atomic::AtomicUsize::new(0) }; 2]),
             scratch: Mutex::default(),
             named: Mutex::default(),
+            names_pieces: Mutex::default(),
             entries: Mutex::default(),
             guides_read: Mutex::default(),
             away: Mutex::default(),

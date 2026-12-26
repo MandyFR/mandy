@@ -99,6 +99,9 @@
 //! what was refused, for as long as the pool is at its budget; with
 //! `LEONIDA_OPT_PAGER_PARK=1` it waits a moment first (`park`).
 //!
+//! A load refused for seconds on end is let in over a budget that was lowered
+//! (`waited`, `LEONIDA_STREAM_WAITED`).
+//!
 //! **Checks.** A wrong hand-out corrupts memory silently. Every hand-out is
 //! taken from free space only, so two live ones cannot overlap; every
 //! release is checked against what is live there (a block of that shape, or
@@ -117,6 +120,7 @@ use keep::{Attempt, TakeError};
 pub(crate) use keep::{kept_bytes, reclaim_kept};
 mod park;
 pub use park::{Streamer, freed, install as install_park, pass_starts};
+mod waited;
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -350,6 +354,7 @@ fn lower_budget() {
         system: crate::cardmem::figures().map_or(0, |f| f.system),
         physical,
     });
+    waited::budget_is(if asked < own { asked } else { 0 }, own);
     if asked == 0 {
         return;
     }
@@ -1061,6 +1066,7 @@ impl State {
         }
         let asked = u64::from(n) * SLOT as u64;
         if t.used() == t.budget() {
+            attempt.over_budget = true;
             refuse(REFUSED_BUDGET, asked);
             return Err(TakeError::Refused);
         }
@@ -1164,7 +1170,7 @@ enum Handed {
     Done,
     /// Undone, to be tried again: as [`TakeError::ReclaimAndRetry`].
     ReclaimAndRetry(Option<usize>),
-    Refused,
+    Refused(waited::Why),
 }
 
 /// A chunk of a resource map, 24 bytes from +16: `{source, destination,
@@ -1202,16 +1208,23 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         // SAFETY: by the contract, with the title's lock held.
         let handed = unsafe { hand_out(&t, st, map, attempt < keep::MAX_RECLAIM_RETRIES) };
         st.enforce_cap(caps.keep);
-        if let Handed::ReclaimAndRetry(order) = handed {
-            st.make_room(order, attempt == 0);
+        match handed {
+            Handed::ReclaimAndRetry(order) => st.make_room(order, attempt == 0),
+            // SAFETY: by the contract.
+            Handed::Refused(why) => unsafe { refused_again(&t, map, why) },
+            Handed::Done => {}
         }
         let pending = st.take_pending();
         drop(g);
         drop(t);
         keep::finish_decommits(pending);
         match handed {
-            Handed::Done => return true,
-            Handed::Refused => return false,
+            Handed::Done => {
+                // SAFETY: by the contract.
+                waited::served(|| unsafe { load_of(map) });
+                return true;
+            }
+            Handed::Refused(_) => return false,
             Handed::ReclaimAndRetry(_) => {}
         }
     }
@@ -1219,12 +1232,54 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     false
 }
 
+/// `map` as [`waited`] knows it.
+///
+/// # Safety
+/// As [`alloc_map`].
+unsafe fn load_of(map: *mut u8) -> waited::Load {
+    // SAFETY: the map's header and chunks, by the contract.
+    unsafe { waited::Load::new([map.read(), map.add(1).read()], |i| chunk(map, i).add(2).read_unaligned()) }
+}
+
+/// `map` fits the budget by the title's estimate and was refused all the same,
+/// for `why`: a small page more than the estimate counts, or no room.
+///
+/// # Safety
+/// As [`alloc_map`], with the title's lock held.
+unsafe fn refused_again(t: &Locked, map: *mut u8, why: waited::Why) {
+    // SAFETY: by the contract.
+    let load = unsafe { load_of(map) };
+    match why {
+        waited::Why::Room => waited::no_room(load),
+        // (Let in, it finds its room at the next ask.)
+        // SAFETY: by the contract.
+        waited::Why::Budget => _ = waited::let_in(t, load, unsafe { estimate(map) }),
+    }
+}
+
 /// The title's estimate of `map` against its budget, before any hand-out:
-/// false (counted, and the pool starved) where it does not fit.
+/// false (counted, and the pool starved) where it does not fit, nor is let in
+/// for having waited long ([`waited`]).
 ///
 /// # Safety
 /// As [`alloc_map`].
 unsafe fn map_fits(t: &Locked, map: *mut u8) -> bool {
+    // SAFETY: by the contract.
+    let total = unsafe { estimate(map) };
+    // SAFETY: as above.
+    if t.used().wrapping_add(total) > t.budget() && !waited::let_in(t, unsafe { load_of(map) }, total) {
+        t.starve();
+        refuse(REFUSED_BUDGET, total);
+        return false;
+    }
+    true
+}
+
+/// The title's estimate of the pool's bytes `map` takes.
+///
+/// # Safety
+/// As [`alloc_map`].
+unsafe fn estimate(map: *mut u8) -> u64 {
     // SAFETY: the map's header and chunks, by the contract.
     let (virtuals, physicals) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
     let count = virtuals + physicals;
@@ -1241,13 +1296,7 @@ unsafe fn map_fits(t: &Locked, map: *mut u8) -> bool {
             blocks = blocks.wrapping_add(round64k(s));
         }
     }
-    let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
-    if t.used().wrapping_add(total) > t.budget() {
-        t.starve();
-        refuse(REFUSED_BUDGET, total);
-        return false;
-    }
-    true
+    blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000))
 }
 
 /// Every chunk of `map` gets its memory, or none does. `allow_reclaim`: a map
@@ -1301,7 +1350,7 @@ unsafe fn hand_out(t: &Locked, st: &mut State, map: *mut u8, allow_reclaim: bool
             return Handed::ReclaimAndRetry(order);
         }
         add(REFUSED_MAPS, 1);
-        return Handed::Refused;
+        return Handed::Refused(if attempt.over_budget { waited::Why::Budget } else { waited::Why::Room });
     }
     for i in 0..count {
         let s = size(i);
@@ -1987,6 +2036,11 @@ static ELASTIC_FRAMES: Mutex<Elastic> = Mutex::new(Elastic {
 /// something was.
 static WHOLE: Mutex<Option<[u64; 2]>> = Mutex::new(None);
 
+/// Whether the budgets are lowered in play for the card's room just now ([`thin`]); no while another thread is at it.
+fn lowered_for_room() -> bool {
+    WHOLE.try_lock().is_ok_and(|whole| whole.is_some())
+}
+
 /// The title's budget for its first category of textures, whole, and what they use of it;
 /// 0 where the allocator does not serve the title.
 pub(crate) fn textures() -> [u64; 2] {
@@ -2157,6 +2211,7 @@ pub(crate) fn line(frames: f64) {
     }
     elastic_line();
     charged_line();
+    waited::line();
     let n: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
     let c: [f64; COUNTS] = n.map(|n| n as f64 / frames);
     let mb = |b: u64| b as f64 / (1 << 20) as f64;

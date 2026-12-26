@@ -132,6 +132,19 @@ impl ReflectionLists {
     pub const KINDS: usize = 3;
 }
 
+/// Where the title asks itself whether it traces rays, for what is of no use where they find nothing (`apps/leonida`
+/// `no_rays.rs`). It has a way of its own for "no" at each of them: it takes it while there is nothing to trace, in its
+/// menus and as a world loads.
+#[derive(Debug, Clone, Copy)]
+pub struct NoRays {
+    /// The question: `(scene)`, whether that scene has a structure to trace in `al`.
+    pub asked: Function,
+    /// Its calls that get "no", five bytes each, by what is saved there.
+    pub calls: &'static [(&'static str, &'static [usize])],
+    /// The branches that go around a dispatch for every material the title has: the way they take where it has none.
+    pub around: &'static [Load],
+}
+
 /// The light that bounces in the world, which the title keeps in grids of probes around the camera, one
 /// around the other (`apps/leonida` `world_light.rs`).
 #[derive(Debug, Clone, Copy)]
@@ -1590,6 +1603,14 @@ pub struct SpatialAudioInit {
     pub engine: usize,
 }
 
+/// The two instructions by which a loop of the title's waits for a line of memory to change, as only the console's
+/// processor has them: where each is.
+#[derive(Debug, Clone, Copy)]
+pub struct WaitPair {
+    pub monitorx: usize,
+    pub mwaitx: usize,
+}
+
 /// The title's fence wait and its default comparison helper.
 #[derive(Debug, Clone, Copy)]
 pub struct FenceWait {
@@ -1662,6 +1683,76 @@ pub struct ChildGuard {
     pub ask_next: usize,
 }
 
+/// The title's pause menu, for a row of ours at its end (`apps/leonida` `pause_entry.rs`), and the few functions that
+/// leaving the game from it asks for.
+///
+/// The menu is laid out anew each time it opens: a tree of source nodes is read (a node is 68h bytes: +0 its tag, +28h
+/// its parent, +30h the next one beside it, +48h its first child, +50h and +58h its text and that text's length with
+/// the bit 20h of +1Ah, +60h how many children it has), and widgets are made from it. A row more in the source is a row
+/// the title makes, places, draws and moves through by itself.
+#[derive(Debug, Clone, Copy)]
+pub struct PauseMenu {
+    /// Reads a list of the source: `(reader, node, where to)`. Of every layout the title has, and more than once for
+    /// one list (its size first).
+    pub read_list: Function,
+    /// Puts the widgets made for a page in place: `(page, their root, first)`.
+    pub attach: Function,
+    /// Hands an input event to what has the focus: `(router, event)`; 1 when it was taken.
+    pub route: Function,
+    /// The text of a label: `(context, label, exact)`; UTF-8, null for none.
+    pub text: Function,
+    /// Called alone, and compared whole or by their first 50h bytes: a node copied with all under it `(node)`; one put
+    /// after another `(node, after)`; a widget as one that has children, or null `(widget)`.
+    pub copy_node: Function,
+    pub put_after: Function,
+    pub as_container: Function,
+    /// An attribute of a node by its name `(node, name)`: its value at +8, a text when the byte at +10h is 0. (Two
+    /// instructions, the second a jump: called alone.)
+    pub attribute: Function,
+    /// Asks for every page of the title's menus to be closed; no arguments. Of its own threads only.
+    pub close_menus: Function,
+    /// Natives that take nothing, by their handlers: the title's own save of the free world (1 when it is on its way),
+    /// whether a save is being made, and whether the player left automatic saves on.
+    pub ask_save: Function,
+    pub is_saving: Function,
+    pub autosave_on: Function,
+    /// Reads the language of the texts (compared, not called), and where it is: the hash of its short name, 0 before
+    /// one is chosen.
+    pub reads_language: Function,
+    pub language: usize,
+    /// A byte that is not 0 while a mission is on. The save above does not look at it (the title's scripts do not ask for
+    /// one meanwhile): only the layer does.
+    pub on_a_mission: usize,
+    /// Where the title's code ends, and its tables of functions after it.
+    pub code_to: usize,
+    pub tables_to: usize,
+    /// The tables of functions a widget or an event is told by: a row, the two kinds of text, a picture, what of a widget
+    /// can have the focus (its flag at +40h), and the press that confirms.
+    pub row: usize,
+    pub texts: [usize; 2],
+    pub picture: usize,
+    pub focusable: usize,
+    pub confirm: usize,
+}
+
+impl PauseMenu {
+    /// In a page: which one it is, and that of the menu's first page.
+    pub const PAGE_AT: usize = 0x188;
+    pub const FIRST_PAGE: u32 = 0xEC21_20BE;
+    /// The rows before ours, the last one the settings', whose label this is. After them comes one hidden panel.
+    pub const ROWS: usize = 6;
+    pub const SETTINGS_LABEL: u32 = 0x2226_FB22;
+    /// The tag of a node that has its item's name, how the names of the rows begin, and the kind of the panels.
+    pub const NAME: &'static str = "Name";
+    pub const ROW_NAME: Code = Code::new(17, 0xd1e0_dcb4_af31_4377);
+    pub const PANEL: Code = Code::new(20, 0xf7f9_7ed5_3847_c7f1);
+    /// The set of pictures the rows' icons are of, and two of them, as they are and with the focus: the settings' and a
+    /// door to leave by, which the title has and shows nowhere in this menu.
+    pub const ICONS: u64 = 0xF12C_8D5E_71C5_119B;
+    pub const SETTINGS_ICON: [u32; 2] = [0xEEEF_2841, 0xB832_F9A3];
+    pub const DOOR_ICON: [u32; 2] = [0x0BC8_0642, 0xBD1D_2485];
+}
+
 /// One of the title's two unsubscribes (`apps/leonida` `late_unsubscribe.rs`): `(registry, entry)`, no result. A
 /// registry of subscribers has two lists, each with a lock word and two arrays of records that name an entry by its
 /// key; each list has an unsubscribe of its own, which takes the entry out of the list and its key out of the arrays.
@@ -1718,6 +1809,143 @@ pub const UNSUBSCRIBES: [Unsubscribe; 2] = [
         marked_key_at: 0x48,
     },
 ];
+
+/// One of the title's two small pools of slots (`apps/leonida` `slot_pools.rs`): a 64-bit word with a bit for each free
+/// slot, and the slots.
+#[derive(Debug, Clone, Copy)]
+pub struct SlotPool {
+    /// Takes the lowest free slot: no arguments, its address. The entry is what a replacement writes over.
+    pub take: Function,
+    /// The whole of it.
+    pub whole: Code,
+    /// Offsets in the image: the word, and the first slot.
+    pub free: usize,
+    pub slots: usize,
+    pub stride: usize,
+    pub count: u32,
+}
+
+/// The two of the build in [`hooks`] (a constant: a replacement has no other way to know which pool it stands for): the
+/// events the batches of jobs are waited for with, and locks. The title's set-up frees 40 and 16 of them.
+pub const SLOT_POOLS: [SlotPool; 2] = [
+    SlotPool {
+        // mov rax, [rip + ...].
+        take: Function { rva: 0x55D_43A0, entry: Code::new(7, 0x07c2_6fc7_512e_9dea), rip_relative: &[3] },
+        whole: Code::new(48, 0xef36_c9a9_4fd7_0874),
+        free: 0x9FE_5F00,
+        slots: 0x9FE_5BC0,
+        stride: 8,
+        count: 40,
+    },
+    SlotPool {
+        take: Function { rva: 0xAD_5DB0, entry: Code::new(7, 0xd0c4_8284_7f5b_b83f), rip_relative: &[3] },
+        whole: Code::new(55, 0xccfd_5ed6_4f72_9824),
+        free: 0x9FE_5F08,
+        slots: 0x9FE_5D00,
+        stride: 0x20,
+        count: 16,
+    },
+];
+
+/// A search in the title's table of what a frame draws that has no end where there is nothing to find (`apps/leonida`
+/// `list_search.rs`). Every other search of the table ends at a group with a place never used.
+#[derive(Debug, Clone, Copy)]
+pub struct ListSearch {
+    /// The function, whole.
+    pub whole: Function,
+    /// The jump with which it goes on to the next group (`eax`, counted up right before), and the look it goes back to.
+    pub next: usize,
+    pub look: usize,
+    /// Its own way out, with nothing done.
+    pub leave: usize,
+}
+
+impl ListSearch {
+    /// The jump's five bytes.
+    pub const fn jump(&self) -> [u8; 5] {
+        CallSite { rva: self.next, target: self.look }.jump_bytes()
+    }
+}
+
+/// How the title makes an entry of the pool a clearing of the world walks (`apps/leonida` `late_mark.rs`): it marks the
+/// place as taken before the entry is made.
+#[derive(Debug, Clone, Copy)]
+pub struct LateMark {
+    /// The function, whole.
+    pub whole: Function,
+    /// The mark: two loads from the pool and the `or` into the place's word. (Not a function: what a patch takes out.)
+    pub mark: Function,
+    /// The last step: `(at, number)`, a store.
+    pub last: CallSite,
+    /// The offset in the image of the pool's address.
+    pub pool: usize,
+}
+
+/// The pool of what the title's streaming knows of each texture, made once, of a fixed count (`apps/leonida`
+/// `texture_room.rs`). The title stops itself where a take finds it empty (`+0x3E425DA`).
+#[derive(Debug, Clone, Copy)]
+pub struct TexturePool {
+    /// The one call of what makes it: `(pool, count, bytes of a record)`.
+    pub made: CallSite,
+    /// The records the title asks for, and the most there can be: an index is 16 bits, the highest few are marks, and the
+    /// table made after it from the same count is `table_more` longer.
+    pub stock: u32,
+    pub most: u32,
+    pub table_more: u32,
+    /// Where that table's length is worked out: `table_more`, then the pool's own count added to it.
+    pub table_made: usize,
+}
+
+/// A callback of the title's frame reset that makes a pass's states again from the pass's render target and its effect, and
+/// reads through both without a look (`apps/leonida` `reset_pass.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct ResetPass {
+    /// Takes nothing; nobody uses what it returns.
+    pub pass: Function,
+    /// The pointers to the target and to the effect.
+    pub target: Loaded,
+    pub effect: Loaded,
+}
+
+/// A global of the title that holds a pointer, and an instruction that loads it: a `mov` of seven bytes, the distance to the
+/// global from its fourth on. It is compared before the global is read.
+#[derive(Debug, Clone, Copy)]
+pub struct Loaded {
+    pub at: usize,
+    pub by: usize,
+}
+
+impl Loaded {
+    /// Where the distance is in the image, and what it is.
+    pub const fn distance(&self) -> (usize, [u8; 4]) {
+        (self.by + 3, (self.at.wrapping_sub(self.by + 7) as u32).to_le_bytes())
+    }
+}
+
+/// Two questions of the title as what was fixed to an object that broke goes over to its other half (`apps/leonida`
+/// `broken_halves.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct BrokenHalves {
+    /// `(skeleton, number, out) -> record` of the first half: the bone a thing is fixed to. The one call of it.
+    pub bone: CallSite,
+    /// The function, whole.
+    pub bone_code: Function,
+    /// `(skeleton, out, name)` of the other half: the bone of that name.
+    pub named: CallSite,
+    pub named_code: Function,
+}
+
+/// The collection of the scripts' objects as a session ends (`apps/leonida` `script_end.rs`), between the scripts' end
+/// and that of the pools the objects are in.
+#[derive(Debug, Clone, Copy)]
+pub struct ScriptEnd {
+    /// The calls around it, one after the other.
+    pub around: Function,
+    /// The one call of it there.
+    pub once: CallSite,
+    /// The collection, whole: no arguments, `al` whether any object had something to do at its end.
+    pub collect: Function,
+}
 
 /// The title's sets of state records, whose sizes are 16-bit
 /// (`apps/leonida` `record_sets.rs`).
@@ -1967,6 +2195,8 @@ pub struct Hooks {
     /// and the item makes no device call.
     pub post_frame_token: Option<Function>,
     pub fence_wait: Option<FenceWait>,
+    /// The loops of [`FenceWait::wait`], the only code of the title's that waits so.
+    pub wait_pairs: &'static [WaitPair],
     pub global_tables: Option<GlobalTables>,
     pub descriptor_tables: Option<DescriptorTables>,
     pub wcheap: Option<WcHeapWrites>,
@@ -1982,6 +2212,17 @@ pub struct Hooks {
     pub pool_take: Option<PoolTake>,
     pub child_guard: Option<ChildGuard>,
     pub unsubscribes: Option<[Unsubscribe; 2]>,
+    pub slot_pools: Option<[SlotPool; 2]>,
+    pub list_search: Option<ListSearch>,
+    pub late_mark: Option<LateMark>,
+    pub texture_pool: Option<TexturePool>,
+    pub reset_pass: Option<ResetPass>,
+    /// Where the title stores how far a drawable came since its last frame, for what its rays hit (`apps/leonida`
+    /// `first_move.rs`): `eax` the way packed, `rdi` the drawable, `rsi` its old matrix. (Not a function: the one
+    /// instruction a stub stands in for.)
+    pub way_stored: Option<Function>,
+    pub broken_halves: Option<BrokenHalves>,
+    pub script_end: Option<ScriptEnd>,
     pub record_sets: Option<RecordSets>,
     pub water_order: Option<WaterOrder>,
     pub occlusion: Option<Occlusion>,
@@ -2082,6 +2323,8 @@ pub struct Hooks {
     pub reflection_lists: Option<ReflectionLists>,
     /// The grids of the world's indirect light, which a frame reset makes again and empty.
     pub world_light: Option<WorldLight>,
+    /// Where the title asks whether it traces rays.
+    pub no_rays: Option<NoRays>,
     /// Where the set-up of the title's glass passes tells glass from the others by the kind of pass alone
     /// (`apps/leonida` `glass_under_water.rs`): `mov eax, esi; or eax, 20h; cmp eax, 2Bh` and the `je` to where glass
     /// gets the default picture behind it. The first three become ones that read the low byte of `edi` as well, which
@@ -2112,6 +2355,8 @@ pub struct Hooks {
     /// The title's limit on a streamed texture's rising level while the player drives fast (wanted, current, an object
     /// or null; the level in eax), replaced whole (`apps/leonida` `stream_speed.rs`).
     pub stream_speed: Option<Function>,
+    /// The pause menu, for a row that leaves the game.
+    pub pause_menu: Option<PauseMenu>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2124,6 +2369,10 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         default_compare: 0x10_A330,
     }),
+    wait_pairs: &[
+        WaitPair { monitorx: 0x4FB_0BD7, mwaitx: 0x4FB_0C00 },
+        WaitPair { monitorx: 0x4FB_0D21, mwaitx: 0x4FB_0D52 },
+    ],
     constant_alignments: &[0x4D9_F530, 0x4EE_CCD0, 0x3_78DD, 0x4_C11D, 0x248_D6ED, 0x248_D79D],
     pieces: Some(Pieces {
         create: Function {
@@ -2517,6 +2766,44 @@ const HOOKS: &[Hooks] = &[Hooks {
         ask_next: 0xDA_B196,
     }),
     unsubscribes: Some(UNSUBSCRIBES),
+    slot_pools: Some(SLOT_POOLS),
+    list_search: Some(ListSearch {
+        whole: Function { rva: 0x50E_B750, entry: Code::new(881, 0x857e_ebfd_91af_0300), rip_relative: &[] },
+        next: 0x50E_B9D3,
+        look: 0x50E_B80F,
+        leave: 0x50E_B910,
+    }),
+    late_mark: Some(LateMark {
+        whole: Function { rva: 0xE5_0F40, entry: Code::new(272, 0x55f6_aaf3_37e2_fb0c), rip_relative: &[] },
+        mark: Function { rva: 0xE5_0F92, entry: Code::new(11, 0xecac_06d4_b997_eadf), rip_relative: &[] },
+        last: CallSite { rva: 0xE5_1040, target: 0x4EA_3F00 },
+        pool: 0xA04_EC10,
+    }),
+    texture_pool: Some(TexturePool {
+        made: CallSite { rva: 0x5DC_1061, target: 0x5B5_5A90 },
+        stock: 40_000,
+        most: 60_000,
+        table_more: 4_096,
+        table_made: 0x1D4_B850,
+    }),
+    reset_pass: Some(ResetPass {
+        // push r14, rsi, rdi, rbp.
+        pass: Function { rva: 0x577_D3C0, entry: Code::new(5, 0x46f5_a0ae_9142_b9a8), rip_relative: &[] },
+        target: Loaded { at: 0x7B9_7610, by: 0x577_D590 },
+        effect: Loaded { at: 0x861_5FE8, by: 0x577_D44D },
+    }),
+    way_stored: Some(Function { rva: 0x8_FBD8, entry: Code::new(6, 0xf436_f8a6_1824_9ffd), rip_relative: &[] }),
+    broken_halves: Some(BrokenHalves {
+        bone: CallSite { rva: 0x131_A8FA, target: 0x4DA_1090 },
+        bone_code: Function { rva: 0x4DA_1090, entry: Code::new(81, 0xee8f_c7b7_89ac_dbc1), rip_relative: &[] },
+        named: CallSite { rva: 0x131_A940, target: 0x6_E840 },
+        named_code: Function { rva: 0x6_E840, entry: Code::new(52, 0xb33b_ace0_9aa2_bb8f), rip_relative: &[] },
+    }),
+    script_end: Some(ScriptEnd {
+        around: Function { rva: 0x29D_FB5A, entry: Code::new(36, 0x6640_fa8f_53d3_b460), rip_relative: &[] },
+        once: CallSite { rva: 0x29D_FB69, target: 0x404_6C20 },
+        collect: Function { rva: 0x404_6C20, entry: Code::new(31, 0x4a2b_6165_6a37_3ebe), rip_relative: &[] },
+    }),
     record_sets: Some(RecordSets {
         // push r14, rsi, rdi, rbx; sub rsp, 28h.
         push: Function { rva: 0x4E4_E010, entry: Code::new(9, 0x1c97_65a5_486c_d103), rip_relative: &[] },
@@ -3181,6 +3468,41 @@ const HOOKS: &[Hooks] = &[Hooks {
         grids: 0x6B4_DD78,
         slots: [0x876_C7B0, 0x876_C6C0],
     }),
+    no_rays: Some(NoRays {
+        // mov edx, ecx; mov rcx, [the scenes]: up to that place.
+        asked: Function { rva: 0x4FD_8550, entry: Code::new(7, 0x3099_e630_ecc5_f211), rip_relative: &[] },
+        calls: &[
+            (
+                "the light kept in the world's probes",
+                &[
+                    0x0AD_5717, 0x202_FA3F, 0x27F_D0C, 0x357_4686, 0x357_502F, 0x357_5D36, 0x357_995D, 0x357_9CCD,
+                    0x357_A9A8, 0x357_AF80, 0x357_B9B2, 0x358_0E33, 0x358_192E, 0x358_20E7, 0x358_2BD0, 0x358_320F,
+                    0x358_4193,
+                ],
+            ),
+            ("the probes of the picture", &[0x356_7DD6, 0x356_8393, 0x356_B770, 0x356_B8D3, 0x356_C0C4, 0x356_F381]),
+            ("the lamps by tile", &[0x16C_9518]),
+            ("the traced shadows", &[0x06B_6EC3, 0x06B_6ED0, 0x537_5000]),
+        ],
+        around: &[
+            // jne [each material] at the probes of the picture: never taken.
+            Load {
+                rva: 0x356_C296,
+                old: Code::new(6, 0x4028_dddb_cd5e_092f),
+                at: 0,
+                to: &[0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+                new: Code::new(6, 0x72a1_0a54_d20f_0021),
+            },
+            // je [past them] at the reflections: always taken.
+            Load {
+                rva: 0x359_4F13,
+                old: Code::new(6, 0xbb77_b299_4365_a8fc),
+                at: 0,
+                to: &[0x90, 0xE9],
+                new: Code::new(6, 0x5492_4f9a_ffce_d398),
+            },
+        ],
+    }),
     glass_under_water: Some(Load {
         rva: 0x20_5046,
         old: Code::new(14, 0xdba7_ada7_27c1_f448),
@@ -3228,6 +3550,36 @@ const HOOKS: &[Hooks] = &[Hooks {
         ped_scenario_density: Function { rva: 0xE_9F40, entry: Code::new(8, 0x3960_9512_0648_8552), rip_relative: &[4] },
         vehicle_density: Function { rva: 0x513_F300, entry: Code::new(8, 0x6694_3f9c_9d08_cc56), rip_relative: &[4] },
         vehicle_parked_density: Function { rva: 0x4F5_66A0, entry: Code::new(8, 0xb4b1_4d4b_c0ab_e27d), rip_relative: &[4] },
+    }),
+    pause_menu: Some(PauseMenu {
+        // Eight pushes; sub rsp, 0A8h.
+        read_list: Function { rva: 0x406_2610, entry: Code::new(19, 0x7635_6e66_3768_12cd), rip_relative: &[] },
+        // Five pushes; sub rsp, 50h; cmp byte [rcx+17Eh], 0.
+        attach: Function { rva: 0x57E_5AB0, entry: Code::new(18, 0xf85f_0e7b_b2c6_5d47), rip_relative: &[] },
+        // Three pushes; sub rsp, 30h; mov rdi, rcx; mov rsi, rdx; mov ecx, [rcx+1Ch].
+        route: Function { rva: 0x22B_EE30, entry: Code::new(16, 0xc879_18f4_aeb0_b0ef), rip_relative: &[] },
+        // Three pushes; sub rsp, 40h.
+        text: Function { rva: 0x375_D280, entry: Code::new(7, 0xe38b_d9e4_3fe7_9752), rip_relative: &[] },
+        // (Up to its first word of the thread's own, which the loader writes its own way before this is compared.)
+        copy_node: Function { rva: 0x407_86E0, entry: Code::new(52, 0x0ee6_aa3a_ea27_8535), rip_relative: &[] },
+        put_after: Function { rva: 0x4FB_59E0, entry: Code::new(80, 0x576c_c5bb_f0b1_7268), rip_relative: &[] },
+        as_container: Function { rva: 0x59_3240, entry: Code::new(52, 0xf658_470e_00d2_8b96), rip_relative: &[] },
+        attribute: Function { rva: 0x44_FDF0, entry: Code::new(5, 0x1cfb_35da_d2c0_003c), rip_relative: &[] },
+        close_menus: Function { rva: 0x44F_8570, entry: Code::new(36, 0x0ad6_0b3f_6115_ad4e), rip_relative: &[] },
+        ask_save: Function { rva: 0x446_1180, entry: Code::new(77, 0xcd69_93ee_1780_2ca8), rip_relative: &[] },
+        is_saving: Function { rva: 0x446_00C0, entry: Code::new(77, 0x4c2e_7b10_5f0b_80ab), rip_relative: &[] },
+        autosave_on: Function { rva: 0x446_1D20, entry: Code::new(77, 0xae85_267d_2f91_c515), rip_relative: &[] },
+        // mov eax, [rip+...]; mov [rcx], eax; ret.
+        reads_language: Function { rva: 0x221_7510, entry: Code::new(9, 0x3683_415c_4620_eb87), rip_relative: &[] },
+        language: 0x71B_8C70,
+        on_a_mission: 0x9E4_0E38,
+        code_to: 0x5F4_1000,
+        tables_to: 0x67E_2000,
+        row: 0x631_0470,
+        texts: [0x61A_2C90, 0x61A_38E0],
+        picture: 0x619_DBA0,
+        focusable: 0x61B_9AE0,
+        confirm: 0x631_8160,
     }),
 }];
 
@@ -3592,11 +3944,20 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 264);
+        assert_eq!(all.len(), 297);
+        let menu = h.pause_menu.unwrap();
+        for at in [menu.row, menu.texts[0], menu.texts[1], menu.picture, menu.focusable, menu.confirm] {
+            let first = u64::from_le_bytes(there(at, 8).unwrap().try_into().unwrap());
+            assert!((0x1_4000_1000..0x1_45F4_0000).contains(&first), "title+{at:#x}: a table of functions");
+        }
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {
             assert_eq!(there(rva + 2, 4), Some(&0x10u32.to_le_bytes()[..]), "title+{rva:#x}: the alignment");
+        }
+        for pair in h.wait_pairs {
+            assert_eq!(there(pair.monitorx, 3), Some(&[0x0F, 0x01, 0xFA][..]), "title+{:#x}", pair.monitorx);
+            assert_eq!(there(pair.mwaitx, 3), Some(&[0x0F, 0x01, 0xFB][..]), "title+{:#x}", pair.mwaitx);
         }
         for (rva, register) in h.capacities.unwrap().alias_page_table_uses {
             let found = there(rva, 7).unwrap();

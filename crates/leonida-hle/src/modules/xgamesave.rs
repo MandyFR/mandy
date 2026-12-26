@@ -74,6 +74,7 @@ use super::xgameruntime::{
 use super::{storage, xuser};
 use crate::runtime;
 
+pub mod story;
 mod told;
 use told::{A_LITTLE, Known, READ_PATIENCE, Told};
 
@@ -3108,6 +3109,7 @@ fn submit_from(update: Option<&Update>, block: *mut AsyncBlock, beside: bool) ->
     };
     // Its place is asked for here: what the title asks for next comes after it.
     let place = SAVES.ask();
+    let number = story::begins(&update.name);
     let titles = std::thread::current().id();
     let write = move |update: &Update, place: Place, where_| {
         place.wait();
@@ -3115,6 +3117,7 @@ fn submit_from(update: Option<&Update>, block: *mut AsyncBlock, beside: bool) ->
         // (No thread to be had, it is written on the title's all the same: that one is not kept waiting.)
         let patience = if std::thread::current().id() == titles { TITLES_PATIENCE } else { PATIENCE };
         let hr = update.submit_at(&place, patience);
+        story::ends(number, hr);
         took(&update.name, began.elapsed(), where_);
         hr
     };

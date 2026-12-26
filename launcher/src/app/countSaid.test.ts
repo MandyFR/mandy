@@ -2,7 +2,7 @@ import { render, screen, waitFor, within } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, test } from 'vitest'
 import type { Config } from '../lib/backend/types'
-import { i18n } from '../lib/i18n/index.svelte'
+import { i18n, t } from '../lib/i18n/index.svelte'
 import { testBackend } from '../lib/state/fixtures/testBackend'
 import type { MotionEnv } from '../lib/state/motion.svelte'
 import App from './App.svelte'
@@ -57,6 +57,28 @@ describe('that the player is counted is said once', () => {
     await userEvent.setup().click(within(notice()!).getByRole('button', { name: 'Don’t count me' }))
     expect(notice()).not.toBeInTheDocument()
     await waitFor(() => expect(saved(handle)).toMatchObject({ countSaid: true, countPlays: false }))
+  })
+
+  test('what a no sends is said before it is given: that it is counted once, then nothing', async () => {
+    await start()
+    await waitFor(() => expect(notice()).toBeInTheDocument())
+    expect(notice()).toHaveTextContent('counted once, anonymously, then nothing more is sent')
+  })
+
+  // The switch in SETTINGS sends the same (live_count.rs), so its hint says the same.
+  test.each([
+    ['en', 'counted once, anonymously, then nothing more is sent'],
+    ['fr', 'compté une seule fois, anonymement, puis plus rien n’est envoyé'],
+    ['de', 'ein einziges Mal anonym gezählt, danach wird nichts mehr gesendet'],
+    ['es', 'se cuenta una sola vez, de forma anónima, y después no se envía nada más'],
+    ['pt', 'contado uma única vez, de forma anônima, e depois nada mais é enviado'],
+    ['ru', 'учтётся один раз, анонимно, и больше ничего не отправится'],
+  ] as const)('said in %s, by the notice and by the switch', (lang, words) => {
+    i18n.setLang(lang)
+    for (const text of [t('count.said.body'), t('settings.launcher.countPlays.hint')]) {
+      expect(text.endsWith(words), text).toBe(true)
+      expect(text).not.toMatch(/[–—]/)
+    }
   })
 
   test.each([

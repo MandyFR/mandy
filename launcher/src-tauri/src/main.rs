@@ -2,6 +2,7 @@
 
 mod address_book;
 mod benchmark;
+mod closing;
 mod config;
 mod device_removed;
 mod diagnostics;
@@ -16,6 +17,8 @@ mod live_count;
 mod memory;
 mod message;
 mod mods;
+mod my_reports;
+mod native_engine;
 mod page_file;
 mod partial;
 mod pcsetup;
@@ -44,6 +47,8 @@ mod start_error;
 mod stats;
 mod updater;
 mod video_memory;
+#[cfg(windows)]
+mod windows_log;
 
 use std::{
     fs,
@@ -135,6 +140,21 @@ async fn find_game(state: State<'_, Launcher>, config: Config) -> Reply<Option<c
     async_runtime::spawn_blocking(move || config.found_game(&base, GAME_SEARCH)).await.map_err(|error| error.to_string())
 }
 
+/// How long is looked for the game around a folder just chosen: the player waits for the answer.
+const NEAR_SEARCH: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The folder with the whole game near `folder`, where that one does not hold it; null when it does, or none is near.
+#[tauri::command]
+async fn game_near(config: Config, folder: PathBuf) -> Reply<Option<PathBuf>> {
+    let look = move || {
+        let mut search = config::GameSearch::beside_the_launcher();
+        search.skip_check |= diagnostics::file_check_skipped(&config.launch.advanced, None);
+        search.until = Some(std::time::Instant::now() + NEAR_SEARCH);
+        search.near(&folder)
+    };
+    async_runtime::spawn_blocking(look).await.map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 async fn hardware_info() -> Reply<hardware::Hardware> {
     async_runtime::spawn_blocking(hardware::detect).await.map_err(|error| error.to_string())
@@ -164,10 +184,21 @@ struct PrepareStatus {
 async fn prepare_status(state: State<'_, Launcher>, config: Config) -> Reply<PrepareStatus> {
     let base = state.base.clone();
     async_runtime::spawn_blocking(move || {
-        PrepareStatus { state: process::prepare_state_now(&base, &config, stats::Identity::of) }
+        let state = if native_engine::chosen(&config) {
+            native_engine::state(&config)
+        } else {
+            process::prepare_state_now(&base, &config, stats::Identity::of)
+        };
+        PrepareStatus { state }
     })
     .await
     .map_err(|error| error.to_string())
+}
+
+/// The native engine as the window shows it: whether it can be chosen, and what it made on this PC.
+#[tauri::command]
+async fn native_engine(config: Config) -> Reply<native_engine::NativeEngine> {
+    async_runtime::spawn_blocking(move || native_engine::look(&config, dir_size)).await.map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -181,7 +212,11 @@ fn save_config(state: State<'_, Launcher>, mut config: Config) -> Reply<()> {
     if let Some(saved) = Config::saved_in(&state.base) {
         config.keep_folders(&saved);
     }
-    reply(config.save(&state.base))
+    let counted = live_count::wanted(&state.base);
+    reply(config.save(&state.base))?;
+    // Whichever way the window turned it off or on: its notice, or the switch in SETTINGS.
+    live_count::chosen(&state.base, counted, config.count_plays);
+    Ok(())
 }
 
 #[tauri::command]
@@ -338,18 +373,39 @@ fn shown_report(state: &Launcher) -> Reply<report::Report> {
 
 /// The player pressed Send: the report they see, with what they wrote.
 #[tauri::command]
-async fn send_report(state: State<'_, Launcher>, said: String, reply: String) -> Reply<report::Sent> {
+async fn send_report(state: State<'_, Launcher>, said: String) -> Reply<report::Sent> {
     let (report, base) = (shown_report(&state)?, state.base.clone());
-    async_runtime::spawn_blocking(move || report::send(&report, &said, &reply, &base)).await.map_err(|error| error.to_string())
+    async_runtime::spawn_blocking(move || {
+        let sent = report::send(&report, &said, &base);
+        if let report::Sent::Sent { number } = sent {
+            my_reports::sent(&base, number, &said, report.is_crash(), stats::now());
+        }
+        sent
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// The reports this player sent; with `ask`, where the team is with them now.
+#[tauri::command]
+async fn my_reports(state: State<'_, Launcher>, ask: bool) -> Reply<Vec<my_reports::Mine>> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || my_reports::mine(&base, ask)).await.map_err(|error| error.to_string())
+}
+
+/// The player looked at them.
+#[tauri::command]
+fn my_reports_seen(state: State<'_, Launcher>) {
+    my_reports::seen(&state.base);
 }
 
 /// The same report as a text file in the logs folder, then Explorer on it.
 #[tauri::command]
-async fn save_report(state: State<'_, Launcher>, said: String, reply: String) -> Reply<PathBuf> {
+async fn save_report(state: State<'_, Launcher>, said: String) -> Reply<PathBuf> {
     let (report, base) = (shown_report(&state)?, state.base.clone());
     async_runtime::spawn_blocking(move || {
         self::reply((|| {
-            let path = report::save(&report, &said, &reply, &base, stats::now())?;
+            let path = report::save(&report, &said, &base, stats::now())?;
             diagnostics::reveal(&path)?;
             Ok(path)
         })())
@@ -561,6 +617,46 @@ async fn install_mod(app: AppHandle, state: State<'_, Launcher>, leonida_exe: Pa
     .map_err(|error| error.to_string())?
 }
 
+/// What a mod the player brings from elsewhere is, before anything of it is written (`mods/import.rs`).
+#[tauri::command]
+async fn look_at_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, paths: Vec<PathBuf>) -> Reply<mods::import::Answer> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            ensure_mods_free(&state)?;
+            let exe_dir = process::runtime_dir(&leonida_exe)?;
+            mods::import::look(&paths, &mods::import::Around::new(&mods::mods_dir(&exe_dir), &exe_dir, mods::catalogue()?))
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Puts the mod looked at last in the mods folder, if it is still what was shown (`digest`).
+#[tauri::command]
+async fn import_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, digest: String) -> Reply<mods::Outcome> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply(mod_operation(&state, &leonida_exe, |dir| {
+            let exe_dir = process::runtime_dir(&leonida_exe)?;
+            mods::import::import(&digest, &mods::import::Around::new(dir, &exe_dir, mods::catalogue()?))
+        }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Hands a mod the player put in the folder by hand to the launcher (`mods::import::adopt`).
+#[tauri::command]
+async fn adopt_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, files: Vec<String>) -> Reply<mods::Outcome> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply(mod_operation(&state, &leonida_exe, |dir| mods::import::adopt(&files, dir).map(|()| Vec::new())))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// Removes what the launcher wrote for a mod (`mods::remove`).
 #[tauri::command]
 async fn remove_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, id: String) -> Reply<mods::Outcome> {
@@ -659,7 +755,8 @@ fn open_mod_page(id: String) -> Reply<()> {
 async fn check_update(state: State<'_, Launcher>) -> Reply<updater::UpdateInfo> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
-        let answer = reply(updater::check(&state.base).map(|info| updater::against_installed_runtime(info, &state.base)));
+        let core_exe = Config::saved_in(&state.base).map(|config| config.paths.leonida_exe).unwrap_or_default();
+        let answer = reply(updater::check(&state.base).map(|info| updater::against_installed_runtime(info, &core_exe)));
         if let Err(error) = &answer {
             // The player is shown a sentence in their language; the log keeps what happened.
             updater::log_line(&state.base, &format!("The update check failed: {error}"));
@@ -770,7 +867,7 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     // Mandy's Discord server, for help and news (the README's link).
     ("discord", "https://discord.gg/GrandTheftPC"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
-    // The licence Intel's XeSS DLLs (the `xess` runtime) are under.
+    // The licence Intel's XeSS DLLs (the `xess` and `xess-sr` runtimes) are under.
     ("xess-license", "https://github.com/intel/xess/blob/v3.0.2/LICENSE.txt"),
     // NVIDIA's RTX Remix 1.6.1 release, where the `dlss-nr` runtime takes nvngx_dlssnr.dll from.
     ("dlssnr-source", "https://github.com/NVIDIAGameWorks/rtx-remix/releases/tag/remix-1.6.1"),
@@ -1032,6 +1129,21 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
         );
     };
     let leftover = match mode {
+        // The package manager's files stay where they are, and so does the launcher it installed.
+        selfinstall::Mode::Copy if places.package.is_some() => {
+            let package = places.package.as_deref().unwrap_or(Path::new(""));
+            // The folder may be another one than the settings know, with a program newer than the package's: it stays, and
+            // is the one installed from here on.
+            if let Some(there) = selfinstall::newer_there(&target, updater::CURRENT_VERSION) {
+                let line = format!("{} has a newer version, {there}: it stays", target.display());
+                updater::log_line(&state.base, &line);
+            } else {
+                selfinstall::copy_release(package, &target, &progress)?;
+                #[cfg(not(windows))]
+                updater::note_runtime_version(&target, updater::CURRENT_VERSION)?;
+            }
+            None
+        }
         // The zip was unpacked in the install folder itself (a folder called Mandy): installed where it is.
         selfinstall::Mode::Copy if selfinstall::same_dir(&target, &status.current_dir) => None,
         selfinstall::Mode::Copy => {
@@ -1040,6 +1152,8 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
             {
                 install_native_binary(&places.exe, &target)?;
                 let _ = fs::remove_file(target.join(selfinstall::LAUNCHER_EXE));
+                // (Its version, for a package that comes later: the program does not say it itself.)
+                updater::note_runtime_version(&target, updater::CURRENT_VERSION)?;
             }
             Some(selfinstall::Leftover::Folder(status.current_dir.clone()))
         }
@@ -1083,7 +1197,10 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
                         },
                     );
                 }
-                selfinstall::install_release(&fetch, &release, &target, &progress)
+                selfinstall::install_release(&fetch, &release, &target, &progress)?;
+                #[cfg(not(windows))]
+                updater::note_runtime_version(&target, &release.offer.version)?;
+                Ok(())
             });
             #[cfg(windows)]
             if let Err(error) = download {
@@ -1108,12 +1225,27 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
             }
         }
     };
-    let old_dir = (mode == selfinstall::Mode::Copy).then_some(status.current_dir.as_path());
-    remember_install(&state.base, &target, old_dir);
+    // What was used before gives way to what is installed now: the folder it was copied from, or, for a package, the one
+    // of the leonida.exe PLAY started until now.
+    let old_dir = match mode {
+        _ if places.package.is_some() => selfinstall::left_for_the_package(&config.paths.leonida_exe, &target),
+        selfinstall::Mode::Copy => Some(status.current_dir.clone()),
+        selfinstall::Mode::Download => None,
+    };
+    remember_install(&state.base, &target, old_dir.as_deref());
+    // An unpacked Mandy's own shortcuts would go on opening its launcher, unless its newer program stays in use.
+    #[cfg(target_os = "linux")]
+    if places.package.is_some()
+        && Config::load(&state.base).is_ok_and(|now| selfinstall::is_within(&now.paths.leonida_exe, &target))
+        && let Err(error) = shortcuts::leave_to_the_package(&places.exe)
+    {
+        updater::log_line(&state.base, &format!("The shortcuts stay as they were: {error:#}"));
+    }
     #[cfg(windows)]
     let launcher = target.join(selfinstall::LAUNCHER_EXE);
     #[cfg(not(windows))]
-    let launcher = target.join(selfinstall::NATIVE_LAUNCHER);
+    let launcher =
+        if places.package.is_some() { places.exe.clone() } else { target.join(selfinstall::NATIVE_LAUNCHER) };
     progress("restarting", "Starting the installed Mandy…".to_owned(), 0, None);
     #[cfg(any(windows, target_os = "linux"))]
     single_instance::release();
@@ -1139,7 +1271,7 @@ fn install_native_binary(current_exe: &Path, target: &Path) -> Result<()> {
 }
 
 /// Saves the install folder in launcher-config.json (so the installed launcher knows it is installed), and points a
-/// leonida.exe or shader folder the config had in the old folder (`old`, after a copy) at the installed copy. Nothing
+/// leonida.exe or shader folder the config had in the old folder (`old`, the one used until now) at the installed copy. Nothing
 /// else changes: the saves, the cache, the launch options and the game's settings stay as they are. Best effort.
 fn remember_install(base: &Path, target: &Path, old: Option<&Path>) {
     let Ok(mut config) = Config::load(base) else { return };
@@ -1228,9 +1360,9 @@ fn open_in_browser(url: &str) -> Result<()> {
 
 /// Mandy's "Clear shader cache": what the game made in the cache folder (translated shaders, pipeline blobs,
 /// precompile marks, its DLL images and DirectStorage cache) goes, the saves and settings stay. Refused while the game
-/// runs, and for a folder that is not a cache ([`folder_to_clear`]).
+/// runs, and for a folder that is not a cache ([`folder_to_clear`]). With `native`, only what the native engine made there.
 #[tauri::command]
-fn clear_shader_cache(state: State<'_, Launcher>, config: config::Config) -> Reply<u64> {
+fn clear_shader_cache(state: State<'_, Launcher>, config: config::Config, native: Option<bool>) -> Reply<u64> {
     let _guard = state.operations.lock().unwrap_or_else(|e| e.into_inner());
     reply((|| {
         anyhow::ensure!(!state.runner.busy(), "Close the game first: its cache is in use.");
@@ -1241,7 +1373,8 @@ fn clear_shader_cache(state: State<'_, Launcher>, config: config::Config) -> Rep
         let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
         #[cfg(not(windows))]
         let profile = std::env::var_os("HOME").map(PathBuf::from);
-        clear_cache(&config, &state.base, profile.as_deref())
+        let entries: &[&str] = if native == Some(true) { &[native_engine::FOLDER] } else { &CACHE_ENTRIES };
+        clear_cache(&config, &state.base, profile.as_deref(), entries)
     })())
 }
 
@@ -1249,14 +1382,15 @@ fn clear_shader_cache(state: State<'_, Launcher>, config: config::Config) -> Rep
 /// DirectStorage's cache, the translated shaders, the pipelines): all that Clear deletes there, in this order. The
 /// shaders and pipelines go last: they are what makes the folder the game's cache ([`folder_to_clear`]), so a Clear
 /// stopped on the way (a file held open) can be done again.
-const CACHE_ENTRIES: [&str; 4] = ["images", "dstorage", "shaders", "pipelines"];
+/// (`native`: the same of the native engine, and the game's program it makes.)
+const CACHE_ENTRIES: [&str; 5] = [native_engine::FOLDER, "images", "dstorage", "shaders", "pipelines"];
 
 /// Empties the cache folder a run uses ([`folder_to_clear`]) of what the game writes there ([`CACHE_ENTRIES`]),
 /// nothing else in it; the bytes freed come back. `base` is the launcher's own folder, `profile` the user folder.
-fn clear_cache(config: &config::Config, base: &Path, profile: Option<&Path>) -> anyhow::Result<u64> {
+fn clear_cache(config: &config::Config, base: &Path, profile: Option<&Path>, entries: &[&str]) -> anyhow::Result<u64> {
     let Some(cache) = folder_to_clear(config, base, profile)? else { return Ok(0) };
     let mut freed = 0u64;
-    for name in CACHE_ENTRIES {
+    for name in entries {
         let path = cache.join(name);
         let meta = match fs::symlink_metadata(&path) {
             Ok(meta) => meta,
@@ -1352,7 +1486,7 @@ fn folder_to_clear(config: &config::Config, base: &Path, profile: Option<&Path>)
         return Ok(None);
     }
     anyhow::ensure!(
-        holds("shaders") || holds("pipelines"),
+        holds("shaders") || holds("pipelines") || cache.join(native_engine::FOLDER).join("program").is_dir(),
         "The cache folder has no shaders or pipelines folder, so it is not the game's cache: nothing was deleted."
     );
     Ok(Some(cache))
@@ -1434,6 +1568,7 @@ fn main() {
             start_error::speak(&base);
             let core_exe = Config::saved_in(&base).map(|config| config.paths.leonida_exe).unwrap_or_default();
             updater::clean_up_after_update(&core_exe);
+            live_count::catch_up(&base);
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
             app.manage(Launcher {
@@ -1502,7 +1637,9 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::CloseRequested { .. }) {
-                let _ = window.state::<Launcher>().runner.stop();
+                // Out of sight at once: a game that finishes its save takes a moment.
+                let _ = window.hide();
+                window.state::<Launcher>().runner.stop_and_wait();
                 window.state::<Launcher>().benchmark.cancel.store(true, Ordering::Release);
                 window.state::<Launcher>().fix_cancel.store(true, Ordering::SeqCst);
                 // The launcher ends right after: what sets Proton up (tar, umu-run) is stopped first, not left behind.
@@ -1513,10 +1650,12 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             find_game,
+            game_near,
             clear_shader_cache,
             hardware_info,
             launcher_stats,
             prepare_status,
+            native_engine,
             check_path,
             save_config,
             load_settings,
@@ -1533,6 +1672,8 @@ fn main() {
             prepare_report,
             send_report,
             save_report,
+            my_reports,
+            my_reports_seen,
             check_game_files,
             cancel_game_files_check,
             runtime_status,
@@ -1542,6 +1683,9 @@ fn main() {
             mods_status,
             install_mod,
             remove_mod,
+            look_at_mod,
+            import_mod,
+            adopt_mod,
             open_mod_page,
             check_mod_release,
             game_displays,
@@ -1691,7 +1835,7 @@ mod tests {
         let mut config = Config::default();
         config.paths.cache_dir = configured.clone();
         config.launch.advanced = format!("LEONIDA_CACHE_DIR={}", typed.display());
-        assert_eq!(clear_cache(&config, Path::new(""), None).unwrap(), 4);
+        assert_eq!(clear_cache(&config, Path::new(""), None, &CACHE_ENTRIES).unwrap(), 4);
         assert!(fs::read_dir(&typed).unwrap().next().is_none(), "the typed folder is emptied");
         assert!(configured.join("shaders").join("a.bin").is_file(), "the configured folder is left as it is");
     }
@@ -1776,7 +1920,7 @@ mod tests {
         fs::create_dir_all(layout.at("shaders")).unwrap();
         let mut config = layout.config.clone();
         config.launch.advanced = format!("LEONIDA_CACHE_DIR={}", layout.at("x").join("..").display());
-        assert!(clear_cache(&config, &layout.at("Launcher"), Some(&layout.at("Profile"))).is_err());
+        assert!(clear_cache(&config, &layout.at("Launcher"), Some(&layout.at("Profile")), &CACHE_ENTRIES).is_err());
         assert!(layout.at("Games/GTA6").join(config::GAME_EXE).is_file());
         assert!(layout.at("Mandy/data/7952987A/save.dat").is_file());
         assert!(layout.at("shaders").is_dir());
@@ -1902,6 +2046,29 @@ mod tests {
         assert_eq!(error.to_string(), "The cache folder is not set: nothing was deleted.");
     }
 
+    /// After a package's install PLAY starts its program, not the one used before, with that one's shader folder left too.
+    #[test]
+    fn play_starts_what_the_package_installed() {
+        let root = tempfile::tempdir().unwrap();
+        let (base, old, home) = (root.path().join("base"), root.path().join("unpacked"), root.path().join("Mandy"));
+        for dir in [&base, &old.join("shader-replace"), &home] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        for dir in [&old, &home] {
+            fs::write(dir.join("leonida.exe"), b"a game").unwrap();
+        }
+        let mut config = Config::initial(&base);
+        config.paths.leonida_exe = old.join("leonida.exe");
+        config.paths.shader_replace = old.join("shader-replace");
+        config.save(&base).unwrap();
+        let left = selfinstall::left_for_the_package(&config.paths.leonida_exe, &home);
+        remember_install(&base, &home, left.as_deref());
+        let now = Config::load(&base).unwrap();
+        assert_eq!(now.install_dir, home);
+        assert_eq!(now.paths.leonida_exe, home.join("leonida.exe"));
+        assert_eq!(now.paths.shader_replace, home.join("shader-replace"));
+    }
+
     /// The configured cache folder and one typed in Advanced (in other letters) are cleared, resolved; the package's
     /// cache inside the game folder too (Mandy unpacked there); a folder that does not exist leaves nothing to clear.
     #[test]
@@ -1933,7 +2100,7 @@ mod tests {
         }
         let mut config = layout.config.clone();
         config.launch.advanced = format!("LEONIDA_CACHE_DIR={}", layout.at("Photos").display());
-        let error = clear_cache(&config, &layout.at("Launcher"), Some(&layout.at("Profile"))).unwrap_err();
+        let error = clear_cache(&config, &layout.at("Launcher"), Some(&layout.at("Profile")), &CACHE_ENTRIES).unwrap_err();
         assert_eq!(
             error.to_string(),
             "The cache folder has no shaders or pipelines folder, so it is not the game's cache: nothing was deleted."
@@ -1965,7 +2132,7 @@ mod tests {
             .unwrap();
         assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
         assert!(layout.at("Mandy/cache/pipelines/keep.dat").is_file(), "the junction leads to the file");
-        let freed = clear_cache(&layout.config, &layout.at("Launcher"), Some(&layout.at("Profile"))).unwrap();
+        let freed = clear_cache(&layout.config, &layout.at("Launcher"), Some(&layout.at("Profile")), &CACHE_ENTRIES).unwrap();
         assert!(fs::symlink_metadata(&link).is_err(), "the junction is gone");
         assert!(layout.at("Outside/keep.dat").is_file(), "what it pointed to stays");
         assert_eq!(freed, 12, "shaders, images and dstorage, 4 bytes each; nothing behind the junction");
@@ -1982,7 +2149,7 @@ mod tests {
         let clear = |typed: &Path| {
             let mut config = layout.config.clone();
             config.launch.advanced = format!("LEONIDA_CACHE_DIR={}", typed.display());
-            clear_cache(&config, &layout.at("Launcher"), Some(&layout.at("Profile")))
+            clear_cache(&config, &layout.at("Launcher"), Some(&layout.at("Profile")), &CACHE_ENTRIES)
         };
         let error = clear(&layout.at("bad<name")).unwrap_err().to_string();
         assert!(error.starts_with("The cache folder could not be read ("), "{error}");
@@ -2004,7 +2171,7 @@ mod tests {
     fn a_clear_stopped_by_a_held_file_can_be_done_again() {
         use std::os::windows::fs::OpenOptionsExt;
         let layout = Layout::new();
-        let clear = || clear_cache(&layout.config, &layout.at("Launcher"), Some(&layout.at("Profile")));
+        let clear = || clear_cache(&layout.config, &layout.at("Launcher"), Some(&layout.at("Profile")), &CACHE_ENTRIES);
         let held = fs::OpenOptions::new().read(true).share_mode(0).open(layout.at("Mandy/cache/images/a.bin")).unwrap();
         let error = clear().unwrap_err().to_string();
         drop(held);
@@ -2020,7 +2187,7 @@ mod tests {
     #[test]
     fn clear_deletes_only_what_the_game_writes_in_its_cache() {
         let layout = Layout::new();
-        let freed = clear_cache(&layout.config, &layout.at("Launcher"), Some(&layout.at("Profile"))).unwrap();
+        let freed = clear_cache(&layout.config, &layout.at("Launcher"), Some(&layout.at("Profile")), &CACHE_ENTRIES).unwrap();
         assert_eq!(freed, 16);
         let left: Vec<String> = fs::read_dir(layout.at("Mandy/cache"))
             .unwrap()
@@ -2030,6 +2197,25 @@ mod tests {
         assert_eq!(left.len(), 2, "{left:?}");
         assert!(layout.at("Mandy/cache/keep/a.bin").is_file());
         assert!(layout.at("Mandy/cache/notes.txt").is_file());
+    }
+
+    /// The native engine's part goes alone when asked, and with the rest otherwise. A folder only it wrote in is a cache too.
+    #[test]
+    fn what_the_native_engine_made_is_cleared_alone_or_with_the_rest() {
+        let layout = Layout::new();
+        let made = layout.at("Mandy/cache/native/program");
+        let make = || {
+            fs::create_dir_all(&made).unwrap();
+            fs::write(made.join("render.pack"), b"12345").unwrap();
+        };
+        let clear = |entries: &[&str]| clear_cache(&layout.config, &layout.at("Launcher"), Some(&layout.at("Profile")), entries).unwrap();
+        make();
+        assert_eq!(clear(&[native_engine::FOLDER]), 5);
+        assert!(!layout.at("Mandy/cache/native").exists() && layout.at("Mandy/cache/shaders/a.bin").is_file());
+        make();
+        assert_eq!(clear(&CACHE_ENTRIES), 16 + 5);
+        make();
+        assert_eq!(clear(&CACHE_ENTRIES), 5);
     }
 
     /// The `prepare_status` command answers through `process::prepare_state_now`, which the process tests cover (it

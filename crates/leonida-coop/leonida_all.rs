@@ -266,11 +266,16 @@ struct HeldBack {
     no_place: NoPlace,
 }
 
-/// Whether one that is to be made waits until there is room.
-fn waits_for_room(slot: &CoopWorldSyncSlot, holds: HeldBack, player: [f32; 3]) -> bool {
+/// Whether one that is to be made waits until there is room. `on_foot`: who of those on foot has a place, if that is known
+/// one by one (`leonida_walkers.rs`).
+fn waits_for_room(slot: &CoopWorldSyncSlot, holds: HeldBack, on_foot: Option<&[u32]>, player: [f32; 3]) -> bool {
     let which = usize::from(!slot.is_veh);
+    let no_place = match on_foot.filter(|_| !slot.is_veh && !slot.is_mission && !is_seen_first(slot, player)) {
+        Some(who) => holds.no_place.any[1] || who.binary_search(&slot.net_id).is_err(),
+        None => holds.no_place.holds(slot, player),
+    };
     holds.all[which]
-        || holds.no_place.holds(slot, player)
+        || no_place
         || !slot.is_mission && holds.far[which] && on_the_map(slot.target_pos, player) > TABLE_NEAR_M
 }
 
@@ -286,7 +291,7 @@ fn the_table(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], player: [f
     let mut holds = TABLE_HOLDS.lock().unwrap_or_else(|e| e.into_inner());
     let now: [bool; 2] = std::array::from_fn(|i| holds_back(holds[i], taken[i], i));
     for (i, what) in ["vehicles", "people"].into_iter().enumerate().filter(|(i, _)| now[*i] != holds[*i]) {
-        let waits = slots.iter().filter(|s| usize::from(!s.is_veh) == i && s.ent_ptr <= 0x10000 && waits_for_room(s, HeldBack { far: now, all, ..HeldBack::default() }, player));
+        let waits = slots.iter().filter(|s| usize::from(!s.is_veh) == i && s.ent_ptr <= 0x10000 && waits_for_room(s, HeldBack { far: now, all, ..HeldBack::default() }, None, player));
         let away: Vec<f32> = waits.map(|s| on_the_map(s.target_pos, player)).collect();
         let nearest = away.iter().copied().fold(f32::INFINITY, f32::min);
         if now[i] {
@@ -334,6 +339,26 @@ fn let_go_of_the_far(
         let too_many = taken[which].saturating_sub(TABLE_FULL[which]).max(held) as usize;
         let give_up = places_to_give_up(base, rvas, which);
         let over = too_many.max(give_up).min(TABLE_GOES);
+        if which == 1 && too_many == 0 && walkers_by_view() {
+            // (Who is seen least goes, for want of places or for somebody who is seen more: `leonida_walkers.rs`.)
+            let may = |s: &CoopWorldSyncSlot| {
+                !s.is_mission
+                    && !is_pinned(s.net_id)
+                    && !players.iter().any(|p| near(*p, s.target_pos, WALKER_NEAR_M))
+                    && !a_mission_has_it(rvas, s.ent_ptr)
+                    && !is_after_a_player(s.net_id)
+                    && !is_held(s.ent_ptr)
+                    && who_lies().iter().all(|f| f.ped != s.ent_ptr)
+            };
+            let go = who_goes_on_foot(base, rvas, slots, player, may, over);
+            gave_up_their_places(1, go.len());
+            for i in go {
+                gives_up_its_place(rvas, 1, slots[i].ent_ptr);
+                crate::meter::went(false, slots[i].net_id, crate::meter::Why::NoRoom);
+                gone.push(std::mem::take(&mut slots[i].ent_ptr));
+            }
+            continue;
+        }
         if over == 0 {
             continue;
         }
@@ -878,8 +903,8 @@ mod leonida_all_tests {
         assert!(holds_back(false, 450, 1) && holds_back(true, 420, 1) && !holds_back(true, 419, 1) && !holds_back(false, 449, 1));
         let holds = HeldBack { far: holds, ..HeldBack::default() };
         let (far, close, person) = (slot(1, true, 0, 90.0), slot(2, true, 0, 50.0), slot(3, false, 0, 90.0));
-        assert!(waits_for_room(&far, holds, HOST) && !waits_for_room(&close, holds, HOST) && !waits_for_room(&person, holds, HOST));
-        assert!(!waits_for_room(&CoopWorldSyncSlot { is_mission: true, ..far }, holds, HOST));
+        assert!(waits_for_room(&far, holds, None, HOST) && !waits_for_room(&close, holds, None, HOST) && !waits_for_room(&person, holds, None, HOST));
+        assert!(!waits_for_room(&CoopWorldSyncSlot { is_mission: true, ..far }, holds, None, HOST));
     }
 
     /// What scripts hold is read as well: no person is made from 300 places on and nothing from 340 on, however near and
@@ -892,7 +917,7 @@ mod leonida_all_tests {
         let mut waits = |held: u32| {
             fake_title::set_held_by_scripts(held);
             let holds = the_table(BASE, &t.table, &slots, HOST);
-            slots.each_ref().map(|s| waits_for_room(s, holds, HOST))
+            slots.each_ref().map(|s| waits_for_room(s, holds, None, HOST))
         };
         assert_eq!(waits(46), [false; 3]);
         assert_eq!(waits(299), [false; 3]);

@@ -61,12 +61,14 @@ function memoryQuestion({ why, has, needed, drive }: Memory): StartQuestion {
 
 /**
  * The questions a check raises before a start of `kind`, in the order they are asked; none when the start is clear. The
- * memory is the game's: preparing the shaders alone takes a quarter of it.
+ * memory is the game's: preparing the shaders alone takes a quarter of it. `native`: PLAY starts the native engine, whose
+ * preparation is another one.
  */
 export function startQuestions(
   check: StartCheck,
   kind: 'play' | 'shaders' = 'play',
   folder: string = '',
+  native: boolean = false,
 ): StartQuestion[] {
   const questions: StartQuestion[] = []
   const names = check.missing.join(', ') + (check.missingCount > check.missing.length ? '…' : '')
@@ -86,9 +88,13 @@ export function startQuestions(
   if (check.room) {
     const { drive, free, needed } = check.room
     questions.push({
-      about: `room ${drive}`,
-      title: t('start.room.title'),
-      body: t('start.room.body', { drive, free: formatBytes(free), needed: formatBytes(Math.ceil(needed / GB) * GB) }),
+      about: `room ${drive}${native ? ' native' : ''}`,
+      title: t(native ? 'native.room.title' : 'start.room.title'),
+      body: t(native ? 'native.room' : 'start.room.body', {
+        drive,
+        free: formatBytes(free),
+        needed: formatBytes(Math.ceil(needed / GB) * GB),
+      }),
     })
   }
   return questions

@@ -14,6 +14,11 @@
 //! too, without waiting. Held at every look, the thread named has it: put off its core, it ran for little of that time;
 //! with much to do, for most of it. Free at some, it was the threads that wait that did not get to run, or the lock went
 //! from one to the next. With `LEONIDA_STALL_S=0` there is no such thread and no line.
+//!
+//! **A thread put off its core with one of them in hand** keeps every other waiting for as long as the processors have
+//! something better to do: the title takes the storage reads' lock on a thread at the lowest priority there is, and on a PC
+//! that was compiling beside the game four threads stood 0.6 s behind it, reads for the road ahead with them. So one that
+//! waits lends that thread a priority until it has the lock itself ([`lend`], `LEONIDA_LOCK_LEND=0`: it does not).
 
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -106,7 +111,17 @@ impl Lock {
             Err(TryLockError::Poisoned(e)) => e.into_inner(),
             Err(TryLockError::WouldBlock) => {
                 let _noted = super::doing(self.doing(), 0);
-                lock.lock().unwrap_or_else(|e| e.into_inner())
+                match soon(|| match lock.try_lock() {
+                    Ok(guard) => Some(guard),
+                    Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+                    Err(TryLockError::WouldBlock) => None,
+                }) {
+                    Some(guard) => guard,
+                    None => {
+                        let _lent = lend(self);
+                        lock.lock().unwrap_or_else(|e| e.into_inner())
+                    }
+                }
             }
         };
         self.taken();
@@ -121,11 +136,103 @@ impl Lock {
             Err(TryLockError::Poisoned(e)) => e.into_inner(),
             Err(TryLockError::WouldBlock) => {
                 let _noted = super::doing(self.doing(), 0);
-                lock.write().unwrap_or_else(|e| e.into_inner())
+                match soon(|| match lock.try_write() {
+                    Ok(guard) => Some(guard),
+                    Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+                    Err(TryLockError::WouldBlock) => None,
+                }) {
+                    Some(guard) => guard,
+                    None => {
+                        let _lent = lend(self);
+                        lock.write().unwrap_or_else(|e| e.into_inner())
+                    }
+                }
             }
         };
         self.taken();
         guard
+    }
+}
+
+/// A lock held for some microseconds, as these are, is had without asking the system anything.
+fn soon<T>(mut take: impl FnMut() -> Option<T>) -> Option<T> {
+    for _ in 0..32 {
+        (0..8).for_each(|_| std::hint::spin_loop());
+        if let Some(guard) = take() {
+            return Some(guard);
+        }
+    }
+    None
+}
+
+/// What a thread that waits lent the one that had the lock: taken back when this goes.
+struct Lent {
+    thread: windows_sys::Win32::Foundation::HANDLE,
+    had: i32,
+    lent: i32,
+}
+
+/// The priority to lend a thread at `has` by one that waits at `waits`: the waiter's own, at least the usual one and not
+/// above the title's most pressing work. None where it has as much.
+fn worth_lending(has: i32, waits: i32) -> Option<i32> {
+    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL};
+    let lent = waits.clamp(THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_HIGHEST);
+    (has < lent).then_some(lent)
+}
+
+/// Raises the thread that took `lock` last to what the calling one has, for as long as it is waited for. That thread may
+/// have let go of the lock since: it then runs a moment above its own, and nothing else changes.
+#[cold]
+fn lend(lock: Lock) -> Option<Lent> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, GetCurrentThread, GetProcessIdOfThread, GetThreadPriority, OpenThread, SetThreadPriority,
+        THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
+    };
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_LOCK_LEND")) {
+        return None;
+    }
+    let holder = HOLDER[lock as usize].0.load(Relaxed);
+    if holder == 0 || holder == thread_id() {
+        return None;
+    }
+    // SAFETY: a handle opened here, closed here or by `Lent`; a number another process has by now is left alone.
+    unsafe {
+        let thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION, 0, holder);
+        if thread.is_null() {
+            return None;
+        }
+        let had = GetThreadPriority(thread);
+        let lent = worth_lending(had, GetThreadPriority(GetCurrentThread()))
+            .filter(|_| GetProcessIdOfThread(thread) == GetCurrentProcessId())
+            .filter(|&lent| SetThreadPriority(thread, lent) != 0);
+        let Some(lent) = lent else {
+            CloseHandle(thread);
+            return None;
+        };
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "lock wait: {} was waited for behind a thread at priority {had}, which is lent {lent} meanwhile (LEONIDA_LOCK_LEND, said once)",
+                lock.name()
+            );
+        });
+        Some(Lent { thread, had, lent })
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{GetThreadPriority, SetThreadPriority};
+        // SAFETY: the handle `lend` opened, closed once. (Another priority by now is that thread's own choice.)
+        unsafe {
+            if GetThreadPriority(self.thread) == self.lent {
+                SetThreadPriority(self.thread, self.had);
+            }
+            CloseHandle(self.thread);
+        }
     }
 }
 
@@ -381,5 +488,51 @@ mod tests {
         assert!(!is_free_whole(&lock));
         drop(whole);
         assert!(is_free_whole(&lock));
+    }
+
+    #[test]
+    fn what_is_lent_is_the_waiters_own_and_never_less_than_there_was() {
+        assert_eq!(worth_lending(-15, 0), Some(0));
+        assert_eq!(worth_lending(-1, 1), Some(1));
+        assert_eq!(worth_lending(-15, -1), Some(0), "at least the usual one");
+        assert_eq!(worth_lending(0, 15), Some(2), "not up to a time critical one");
+        assert_eq!([worth_lending(0, 0), worth_lending(1, 0), worth_lending(15, 2)], [None; 3]);
+    }
+
+    /// A thread at the lowest priority that has a lock has the waiter's for as long as it is waited for, and its own again.
+    #[test]
+    fn a_thread_with_the_lock_is_lent_the_waiters_priority() {
+        use std::sync::mpsc::channel;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_IDLE,
+        };
+        // (No other test takes this one by its name.)
+        let lock = std::sync::Arc::new(RwLock::new(0));
+        // SAFETY: the calling thread's own priority.
+        let mine = || unsafe { GetThreadPriority(GetCurrentThread()) };
+        let (has, had) = channel();
+        let other = std::thread::spawn({
+            let lock = lock.clone();
+            move || {
+                // SAFETY: as above.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE) };
+                let guard = Lock::Textures.write(&lock);
+                has.send(()).unwrap();
+                let begun = std::time::Instant::now();
+                while mine() == THREAD_PRIORITY_IDLE && begun.elapsed().as_secs() < 20 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let lent = mine();
+                drop(guard);
+                let begun = std::time::Instant::now();
+                while mine() != THREAD_PRIORITY_IDLE && begun.elapsed().as_secs() < 20 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                (lent, mine())
+            }
+        });
+        had.recv().unwrap();
+        drop(Lock::Textures.write(&lock));
+        assert_eq!(other.join().unwrap(), (mine().max(0), THREAD_PRIORITY_IDLE));
     }
 }

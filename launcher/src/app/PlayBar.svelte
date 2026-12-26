@@ -8,6 +8,7 @@
   import PlayButton from '../lib/ui/PlayButton.svelte'
   import { portal } from '../pages/play/portal'
   import RunNotice from '../pages/play/RunNotice.svelte'
+  import NativeBadge from './NativeBadge.svelte'
   import StatusChip from './StatusChip.svelte'
 
   /**
@@ -51,11 +52,12 @@
 
 <section class="bar" aria-label={t('nav.play')} data-testid="play-bar" bind:this={bar}>
   <div class="now">
-    <StatusChip />
+    <div class="state"><StatusChip /><NativeBadge /></div>
     <span class="sum tnum" data-testid="play-bar-summary">{control.installing ?? summary}</span>
   </div>
   <PlayButton
     compact
+    native={stores.engine.native}
     screen={control.screen}
     progress={control.progress}
     disabled={control.disabled}
@@ -86,6 +88,11 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+  }
+  .state {
+    display: flex;
+    align-items: center;
+    gap: 14px;
   }
   /* The state is the first thing read here: a little larger than in the top bar. */
   .now :global(.chip) {

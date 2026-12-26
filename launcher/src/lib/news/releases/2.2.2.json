@@ -1,0 +1,209 @@
+{
+  "version": "2.2.2",
+  "texts": {
+    "en": {
+      "title": "A new engine to try, and Quit game",
+      "lead": "The first start prepares part of the shaders again, once only.",
+      "items": [
+        {
+          "name": "Native engine",
+          "text": "New and experimental: choose it above PLAY. Faster on our PC, a long first preparation. Classic stays the default"
+        },
+        {
+          "name": "Quit game",
+          "text": "At last in the pause menu: save and quit, or quit without saving"
+        },
+        {
+          "name": "Your own mods",
+          "text": "Drop a file, a folder or a zip on the Mods page"
+        },
+        {
+          "name": "My reports",
+          "text": "See where each bug you reported stands, and our answer"
+        },
+        {
+          "name": "Online",
+          "text": "People near you no longer vanish, and whoever is knocked down falls"
+        },
+        {
+          "name": "Fewer crashes",
+          "text": "26 places where the game could close, and no more crackling sound on laptops"
+        },
+        {
+          "name": "Photo mode",
+          "text": "Your photos are saved in Pictures › Mandy"
+        }
+      ]
+    },
+    "fr": {
+      "title": "Un nouveau moteur, et « Quitter le jeu »",
+      "lead": "Le premier démarrage prépare de nouveau une partie des shaders, une seule fois.",
+      "items": [
+        {
+          "name": "Moteur natif",
+          "text": "Nouveau et expérimental : au-dessus de JOUER. Plus rapide chez nous, longue première préparation. Classique reste d’office"
+        },
+        {
+          "name": "Quitter le jeu",
+          "text": "Enfin dans le menu pause : sauvegarder et quitter, ou quitter sans sauvegarder"
+        },
+        {
+          "name": "Tes propres mods",
+          "text": "Glisse un fichier, un dossier ou un zip sur la page Mods"
+        },
+        {
+          "name": "Mes rapports",
+          "text": "Où en est chaque bug que tu as signalé, avec notre réponse"
+        },
+        {
+          "name": "En ligne",
+          "text": "Les passants près de toi ne disparaissent plus, et ceux qu’on renverse tombent"
+        },
+        {
+          "name": "Moins de plantages",
+          "text": "26 endroits où le jeu pouvait se fermer, et plus de son qui craque sur portable"
+        },
+        {
+          "name": "Mode photo",
+          "text": "Tes photos sont enregistrées dans Images › Mandy"
+        }
+      ]
+    },
+    "de": {
+      "title": "Neue Engine und „Spiel beenden“",
+      "lead": "Der erste Start bereitet einen Teil der Shader neu vor, nur einmal.",
+      "items": [
+        {
+          "name": "Native Engine",
+          "text": "Neu und experimentell: über SPIELEN wählbar. Bei uns schneller, lange erste Vorbereitung. Klassisch bleibt Standard"
+        },
+        {
+          "name": "Spiel beenden",
+          "text": "Endlich im Pausenmenü: speichern und beenden oder ohne Speichern beenden"
+        },
+        {
+          "name": "Eigene Mods",
+          "text": "Zieh eine Datei, einen Ordner oder ein Zip auf die Mods-Seite"
+        },
+        {
+          "name": "Meine Berichte",
+          "text": "So weit ist jeder Fehler, den du gemeldet hast, mit unserer Antwort"
+        },
+        {
+          "name": "Online",
+          "text": "Passanten in deiner Nähe verschwinden nicht mehr, und wer umgestoßen wird, fällt"
+        },
+        {
+          "name": "Weniger Abstürze",
+          "text": "26 Stellen, an denen das Spiel sich schließen konnte, und kein knackender Ton auf Laptops"
+        },
+        {
+          "name": "Fotomodus",
+          "text": "Deine Fotos landen in Bilder › Mandy"
+        }
+      ]
+    },
+    "es": {
+      "title": "Un motor nuevo y «Salir del juego»",
+      "lead": "El primer inicio vuelve a preparar parte de los shaders, una sola vez.",
+      "items": [
+        {
+          "name": "Motor nativo",
+          "text": "Nuevo y experimental: elígelo encima de JUGAR. Más rápido en nuestro PC, primera preparación larga. Clásico sigue por defecto"
+        },
+        {
+          "name": "Salir del juego",
+          "text": "Por fin en el menú de pausa: guardar y salir, o salir sin guardar"
+        },
+        {
+          "name": "Tus propios mods",
+          "text": "Suelta un archivo, una carpeta o un zip en la página Mods"
+        },
+        {
+          "name": "Mis informes",
+          "text": "Cómo va cada error que enviaste, con nuestra respuesta"
+        },
+        {
+          "name": "En línea",
+          "text": "La gente cerca de ti ya no desaparece, y quien es derribado cae"
+        },
+        {
+          "name": "Menos cierres",
+          "text": "26 puntos donde el juego podía cerrarse, y sin chasquidos de sonido en portátiles"
+        },
+        {
+          "name": "Modo foto",
+          "text": "Tus fotos se guardan en Imágenes › Mandy"
+        }
+      ]
+    },
+    "pt": {
+      "title": "Um novo motor, e “Sair do jogo”",
+      "lead": "A primeira abertura prepara parte dos shaders de novo, uma vez só.",
+      "items": [
+        {
+          "name": "Motor nativo",
+          "text": "Novo e experimental: escolha acima de JOGAR. Mais rápido no nosso PC, longa primeira preparação. O Clássico continua o padrão"
+        },
+        {
+          "name": "Sair do jogo",
+          "text": "Enfim no menu de pausa: salvar e sair, ou sair sem salvar"
+        },
+        {
+          "name": "Seus próprios mods",
+          "text": "Solte um arquivo, uma pasta ou um zip na página Mods"
+        },
+        {
+          "name": "Meus relatórios",
+          "text": "Como está cada bug que você enviou, com a nossa resposta"
+        },
+        {
+          "name": "Online",
+          "text": "As pessoas perto de você não somem mais, e quem é derrubado cai"
+        },
+        {
+          "name": "Menos travamentos",
+          "text": "26 pontos em que o jogo podia fechar, e o som não estala mais em notebooks"
+        },
+        {
+          "name": "Modo foto",
+          "text": "Suas fotos ficam em Imagens › Mandy"
+        }
+      ]
+    },
+    "ru": {
+      "title": "Новый движок и «Выйти из игры»",
+      "lead": "Первый запуск один раз заново подготовит часть шейдеров.",
+      "items": [
+        {
+          "name": "Нативный движок",
+          "text": "Новый, экспериментальный: выбор над кнопкой ИГРАТЬ. У нас быстрее, но долгая первая подготовка. По умолчанию классический"
+        },
+        {
+          "name": "Выход из игры",
+          "text": "Наконец в меню паузы: сохранить и выйти или выйти без сохранения"
+        },
+        {
+          "name": "Свои моды",
+          "text": "Перетащи файл, папку или zip на страницу модов"
+        },
+        {
+          "name": "Мои отчёты",
+          "text": "Что с каждой ошибкой, о которой ты сообщил, и наш ответ"
+        },
+        {
+          "name": "Онлайн",
+          "text": "Люди рядом с тобой больше не исчезают, а сбитые с ног падают"
+        },
+        {
+          "name": "Меньше вылетов",
+          "text": "26 мест, где игра могла закрыться, и звук на ноутбуках больше не трещит"
+        },
+        {
+          "name": "Фоторежим",
+          "text": "Снимки сохраняются в «Изображения» › Mandy"
+        }
+      ]
+    }
+  }
+}

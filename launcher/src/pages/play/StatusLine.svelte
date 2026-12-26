@@ -12,6 +12,7 @@
     prepare,
     problems,
     waiting = false,
+    native = false,
     oncompile,
     onsetup,
   }: {
@@ -22,6 +23,8 @@
     problems: string[]
     /** Runtime packages are installing: "Compile only" waits, as PLAY does. */
     waiting?: boolean
+    /** PLAY starts the native engine, which prepares its own on its way: there is no compile without the game. */
+    native?: boolean
     /** "Compile only". */
     oncompile: () => void
     /** The link to PC SETUP. */
@@ -42,7 +45,7 @@
   )
   const reason = $derived(
     screen === 'first-start'
-      ? t('play.pre.not_compiled')
+      ? t(native ? 'play.pre.native_first' : 'play.pre.not_compiled')
       : screen === 'new-driver'
         ? t('play.pre.new_driver')
         : screen === 'may-compile'
@@ -76,7 +79,7 @@
 {:else if reason}
   <div class="pre" data-testid="status-line">
     <span class="st" class:neutral>{reason}</span>
-    <Lnk onclick={oncompile} disabled={waiting}>{t('play.pre.compile_only')}</Lnk>
+    {#if !native}<Lnk onclick={oncompile} disabled={waiting}>{t('play.pre.compile_only')}</Lnk>{/if}
   </div>
 {:else if issue}
   <div class="pre" data-testid="status-line">

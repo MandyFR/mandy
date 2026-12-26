@@ -236,6 +236,18 @@ describe('the screens', () => {
     expect(under()).toHaveTextContent('about 30 s')
   })
 
+  test('a compile says that an idle card is normal and that a stop loses nothing; no other screen does', async () => {
+    const t = await start({ scenario: 'first-start' })
+    expect(screen.queryByTestId('compile-note')).not.toBeInTheDocument()
+    for (const step of ['shaders', 'pipelines'] as const) {
+      t.emit.status(compiling(step, 10, 100, 0))
+      flushSync()
+      expect(screen.getByTestId('compile-note')).toHaveTextContent(
+        'The processor does this work: an idle graphics card is normal. If you stop, what is done is kept.',
+      )
+    }
+  })
+
   test('the time left not known yet (0 s): the count alone, no "about 1 s"', async () => {
     const t = await start({ scenario: 'first-start' })
     t.emit.status(compiling('pipelines', 12, 94112, 0))
@@ -1938,7 +1950,7 @@ describe('the session time', () => {
     expect(ticking()).toBe(1)
   })
 
-  // The chip sits at the left of the top bar's right-anchored group: a narrower chip would move its dot and words. While
+  // The chip sits beside PLAY at the foot of the other pages: a narrower chip would move its dot and words. While
   // the time is gone, a hidden copy of the words with the time shares the words' grid cell and keeps the width.
   test('the chip keeps its width while its time is gone: a hidden copy with the time holds it, unchanged until seen again', async () => {
     // The chip's own CSS in the page (jsdom gets no component CSS otherwise).
@@ -1956,6 +1968,9 @@ describe('the session time', () => {
     const holder = screen.getByTestId('chip-holder')
     expect(holder).toHaveTextContent(/^Playing · 0:03$/)
     expect(getComputedStyle(holder).visibility).toBe('hidden')
+    // On PLAY the bar has the dot alone, the headline says the state; at the foot of the other pages the words show.
+    expect(getComputedStyle(holder.parentElement as HTMLElement).display).toBe('none')
+    screen.getByTestId('status-chip').classList.remove('only')
     expect(getComputedStyle(holder.parentElement as HTMLElement).display).toBe('grid')
     expect(holder.parentElement).toBe(chip().parentElement)
     // One cell for both: auto-placed, the copy would take a second row and make the chip two lines tall.

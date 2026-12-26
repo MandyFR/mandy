@@ -546,6 +546,8 @@ pub(super) struct Attempt {
     used_warm: bool,
     /// The classes whose resting slots were looked at ([`State::settle_slots`]).
     pub(super) settled: [bool; 2],
+    /// A small page was refused for the title's budget.
+    pub(super) over_budget: bool,
 }
 
 impl Attempt {

@@ -152,7 +152,7 @@ fn copy_format(format: DXGI_FORMAT) -> Option<(DXGI_FORMAT, u64)> {
 }
 
 /// The format a compute shader reads the title's depth through, if it can.
-pub(super) fn depth_view_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+pub(crate) fn depth_view_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     match crate::mvfg::read_format(format) {
         read @ (DXGI_FORMAT_R32_FLOAT
         | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS

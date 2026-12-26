@@ -13,9 +13,22 @@
 //! asked where the layer's other lines on memory are (every few seconds), and
 //! said when it begins, when it moves by [`STEP`], once a minute while it
 //! lasts, and when all of it is back. Off unless `LEONIDA_CARD_DEMOTED=1`.
+//!
+//! **A heap can lie there from its making.** Windows gives a heap one piece of the
+//! card's memory, and one it finds no hole for goes to the PC's memory, whatever is free
+//! in all and whatever the budget says. On an RTX 4070 Laptop 8 GB with a desktop's
+//! programs open (driver 621.40, budget 7,180 MB, outside the game), a card filled with
+//! heaps of one size took 5,106 MB of 128 MB ones before the next lay in the PC's memory,
+//! 6,000 of 64, 6,511 of 32, 7,006 of 16, and all that was asked, 7,166, of 8. Once there
+//! it stayed from 1 to 30 s with room for it on the card. So with the switch on, the heaps
+//! the layer makes are looked at as they are made ([`made`]) and the line has how many
+//! never were on the card.
 
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 
 /// The least worth a line, in bytes.
 const LEAST: u64 = 32 << 20;
@@ -91,6 +104,57 @@ pub(crate) fn now(adapter: windows::Win32::Foundation::LUID) -> Option<Group> {
     (status >= 0).then_some(Group { budget, asked, used, demoted: [a, b, c, d, e] })
 }
 
+fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_CARD_DEMOTED"))
+}
+
+/// Heaps that lay in the PC's memory from their making, their bytes, and those of them
+/// made with the use under the budget, since the start.
+static BORN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The figures ahead of a heap's making, for [`made`]; `None` with the switch off.
+pub(crate) fn before(device: &ID3D12Device) -> Option<Group> {
+    if !on() {
+        return None;
+    }
+    // SAFETY: a plain query of a live device.
+    now(unsafe { device.GetAdapterLuid() })
+}
+
+/// A heap of `bytes` of the card's memory was made since `before`: counted where it lies
+/// in the PC's. What another thread's heap or Windows moves meanwhile is taken for it: two
+/// looks some microseconds apart, for a line.
+pub(crate) fn made(device: &ID3D12Device, before: Option<Group>, bytes: u64) {
+    let Some(before) = before else { return };
+    // SAFETY: a plain query of a live device.
+    let Some(after) = now(unsafe { device.GetAdapterLuid() }) else { return };
+    if off_the_card(&before, &after, bytes) {
+        BORN[0].fetch_add(1, Relaxed);
+        BORN[1].fetch_add(bytes, Relaxed);
+        BORN[2].fetch_add(u64::from(before.asked + bytes <= before.budget), Relaxed);
+    }
+}
+
+/// Whether a heap of `bytes` made between the two lies in the PC's memory: as much more
+/// is there, to a megabyte. (One that took the place of another of its size looks the
+/// same; one that took a larger one's does not.)
+fn off_the_card(before: &Group, after: &Group, bytes: u64) -> bool {
+    bytes != 0 && after.all().saturating_sub(before.all()).abs_diff(bytes) < 1 << 20
+}
+
+/// What the line says of the heaps [`made`] counted.
+fn born_text([heaps, bytes, with_room]: [u64; 3]) -> String {
+    if heaps == 0 {
+        return String::new();
+    }
+    format!(
+        "; since the start {heaps} heaps of the layer's, {} MB, lay there from their making, {with_room} of them with the \
+         budget not reached (no hole on the card as large as the heap)",
+        bytes >> 20
+    )
+}
+
 struct Said {
     /// When it began, and the bytes and the time of the last line; none while
     /// nothing is moved.
@@ -150,15 +214,14 @@ fn text(g: &Group, lasted: Duration) -> String {
 
 /// Beside the layer's other lines on memory (`crate::hostmem::second`).
 pub(crate) fn second() {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| leonida_core::switch::on("LEONIDA_CARD_DEMOTED")) {
+    if !on() {
         return;
     }
     static SAID: Mutex<Said> = Mutex::new(Said { since: None });
     // SAFETY: a plain query of the live device.
     let Some(g) = crate::host::host_if_initialized().and_then(|h| now(unsafe { h.device.GetAdapterLuid() })) else { return };
     if let Some(lasted) = worth(&mut SAID.lock().unwrap_or_else(|e| e.into_inner()), g.all(), Instant::now()) {
-        tracing::info!("{}", text(&g, lasted));
+        tracing::info!("{}{}", text(&g, lasted), born_text(BORN.each_ref().map(|n| n.load(Relaxed))));
     }
 }
 
@@ -192,6 +255,24 @@ mod tests {
         }
         let back = Group { demoted: [0; 5], ..g };
         assert!(text(&back, Duration::from_secs(12)).contains("on the card again, 5917 MB of a budget of 7040, after 12 s"));
+    }
+
+    #[test]
+    fn a_heap_is_off_the_card_where_the_kernel_put_all_of_it_there() {
+        let mb = |n: u64| n << 20;
+        let group = |used, normal| Group { budget: mb(7180), asked: mb(used + normal), used: mb(used), demoted: [0, 0, mb(normal), 0, 0] };
+        let before = group(6511, 0);
+        assert!(off_the_card(&before, &group(6511, 32), mb(32)), "it went there");
+        assert!(!off_the_card(&before, &group(6543, 0), mb(32)), "it is on the card");
+        assert!(!off_the_card(&before, &group(6367, 176), mb(32)), "it is on the card, in the place of one of 176 MB");
+        assert!(!off_the_card(&before, &before, 0));
+    }
+
+    #[test]
+    fn the_line_has_the_heaps_that_never_were_on_the_card() {
+        assert_eq!(born_text([0; 3]), "");
+        let text = born_text([5, 160 << 20, 4]);
+        assert!(text.starts_with("; since the start 5 heaps of the layer's, 160 MB,") && text.contains(" 4 of them with"), "{text}");
     }
 
     /// The structure is the kernel's: a heap made here is counted.

@@ -1,0 +1,25 @@
+[package]
+name = "leonida-native-usual"
+description = "What the usual engine does to the game itself, picture aside, for this one too: its fixes of the game's crashes and faults."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+leonida-core = { path = "../../../crates/leonida-core" }
+leonida-game = { path = "../../../crates/leonida-game" }
+leonida-lua = { path = "../../../crates/leonida-lua" }
+leonida-menu = { path = "../../../crates/leonida-menu" }
+leonida-loader = { path = "../../../crates/leonida-loader" }
+leonida-native-loader.workspace = true
+leonida-native-online.workspace = true
+tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Registry"] }
+
+[lints]
+workspace = true

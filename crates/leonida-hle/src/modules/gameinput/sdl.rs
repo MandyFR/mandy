@@ -26,7 +26,7 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -163,6 +163,9 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    rumble_gamepad_triggers: c"SDL_RumbleGamepadTriggers" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    get_gamepad_properties: c"SDL_GetGamepadProperties" => unsafe extern "C" fn(Gamepad) -> u32,
+    get_boolean_property: c"SDL_GetBooleanProperty" => unsafe extern "C" fn(u32, *const c_char, bool) -> bool,
     get_gamepad_vendor: c"SDL_GetGamepadVendor" => unsafe extern "C" fn(Gamepad) -> u16,
     get_gamepad_product: c"SDL_GetGamepadProduct" => unsafe extern "C" fn(Gamepad) -> u16,
     send_gamepad_effect: c"SDL_SendGamepadEffect" => unsafe extern "C" fn(Gamepad, *const c_void, c_int) -> bool,
@@ -367,6 +370,39 @@ fn sdl() -> Result<(Api, String), String> {
     Ok((api, what))
 }
 
+/// The levels the title asked for last for the motors in each slot's triggers: the left's in the high half, the right's.
+static TRIGGER_LEVELS: [AtomicU32; PADS] = [const { AtomicU32::new(0) }; PADS];
+
+/// The title asks for `left` and `right` of the motors in the triggers of the pad in `slot`. They hold until the next, as the
+/// body's do; the thread has them set where the pad has such motors (an Xbox One's or Series'). XInput drives none, and a
+/// PlayStation pad's triggers are told apart (`super::playstation`).
+pub(super) fn trigger_levels(slot: usize, left: u16, right: u16) {
+    if let Some(levels) = TRIGGER_LEVELS.get(slot) {
+        levels.store(u32::from(left) << 16 | u32::from(right), Ordering::Relaxed);
+    }
+}
+
+/// `SDL_PROP_GAMEPAD_CAP_TRIGGER_RUMBLE_BOOLEAN`.
+const CAP_TRIGGER_RUMBLE: &CStr = c"SDL.joystick.cap.trigger_rumble";
+
+/// The motors in a pad's triggers: the levels that run, and when they were last sent; none while they stand still.
+#[derive(Default)]
+struct TriggerMotors(Option<((u16, u16), Instant)>);
+
+impl TriggerMotors {
+    /// What is to be sent for the levels `wanted` at `now`: a change, or once more what runs; `(0, 0)` stops them.
+    fn send(&mut self, wanted: (u16, u16), now: Instant) -> Option<(u16, u16)> {
+        let due = match self.0 {
+            None => wanted != (0, 0),
+            Some((running, sent)) => running != wanted || now.duration_since(sent) >= RUMBLE_RESEND,
+        };
+        if due {
+            self.0 = (wanted != (0, 0)).then_some((wanted, now));
+        }
+        due.then_some(wanted)
+    }
+}
+
 /// A pad SDL opened, in a slot.
 struct Pad {
     id: u32,
@@ -375,6 +411,8 @@ struct Pad {
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
+    /// The motors in its triggers; `None` for a pad without.
+    trigger_motors: Option<TriggerMotors>,
     /// A PlayStation pad (`super::playstation::Sony`), by its vendor and
     /// product ids.
     sony: Option<Sony>,
@@ -455,6 +493,8 @@ struct Thread<'a> {
     refused: Vec<u32>,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
+    /// SDL refused one of the triggers' motors (said once).
+    trigger_rumble_refused: bool,
     /// SDL refused a trigger effect (said once).
     effect_refused: bool,
     /// SDL refused a light bar colour (said once).
@@ -485,6 +525,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         changes: [0; PADS],
         refused: Vec::new(),
         rumble_refused: false,
+        trigger_rumble_refused: false,
         effect_refused: false,
         led_refused: false,
         released: false,
@@ -535,6 +576,7 @@ impl Thread<'_> {
             return;
         }
         self.rumble();
+        self.trigger_motors();
         self.triggers();
         self.lightbar();
     }
@@ -553,6 +595,10 @@ impl Thread<'_> {
             // SAFETY: an open gamepad.
             unsafe { (self.api.rumble_gamepad)(pad.gamepad, 0, 0, 0) };
             pad.rumble = None;
+            if let Some(TriggerMotors(Some(_))) = pad.trigger_motors.take() {
+                // SAFETY: an open gamepad.
+                unsafe { (self.api.rumble_gamepad_triggers)(pad.gamepad, 0, 0, 0) };
+            }
             if pad.sony == Some(Sony::DualSense)
                 && let Some(block) = playstation::trigger_effect_block(off)
             {
@@ -623,7 +669,6 @@ impl Thread<'_> {
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
-            tracing::info!(slot, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
             // SAFETY: an open gamepad.
             let sony = unsafe {
@@ -632,12 +677,21 @@ impl Thread<'_> {
             if sony.is_some() {
                 playstation::sdl_connected(true);
             }
+            // SAFETY: an open gamepad and a terminated name; the default for a pad SDL has no properties of.
+            let trigger_motors = sony.is_none()
+                && unsafe {
+                    (self.api.get_boolean_property)((self.api.get_gamepad_properties)(gamepad), CAP_TRIGGER_RUMBLE.as_ptr(), false)
+                };
+            tracing::info!(slot, trigger_motors, "host pads: connected: {name}");
+            // (What was asked of the slot was for the pad before.)
+            trigger_levels(slot, 0, 0);
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
                 raw,
                 rumble: None,
+                trigger_motors: trigger_motors.then(TriggerMotors::default),
                 sony,
                 // Not a sent effect: the first send releases what a former
                 // session left on the triggers.
@@ -717,6 +771,31 @@ impl Thread<'_> {
                 );
             }
             pad.rumble = (!stop).then(|| (speeds, Instant::now()));
+        }
+    }
+
+    /// The motors in the triggers of the pads that have them, at the levels the title asked for; still while the player uses
+    /// the keyboard, as the body's.
+    fn trigger_motors(&mut self) {
+        let mut still = None;
+        for (pad, levels) in self.pads.iter_mut().zip(&TRIGGER_LEVELS) {
+            let Some((pad, motors)) = pad.as_mut().and_then(|pad| Some((pad.gamepad, pad.trigger_motors.as_mut()?))) else {
+                continue;
+            };
+            let mut wanted = levels.load(Ordering::Relaxed);
+            if wanted != 0 && *still.get_or_insert_with(super::keyboard_in_use) {
+                wanted = 0;
+            }
+            let Some((left, right)) = motors.send(((wanted >> 16) as u16, wanted as u16), Instant::now()) else {
+                continue;
+            };
+            let hold = if (left, right) == (0, 0) { 0 } else { RUMBLE_HOLD_MS };
+            // SAFETY: an open gamepad.
+            let sent = unsafe { (self.api.rumble_gamepad_triggers)(pad, left, right, hold) };
+            if !sent && !self.trigger_rumble_refused {
+                self.trigger_rumble_refused = true;
+                tracing::warn!("host pads: SDL refused a rumble of the triggers: {}", self.api.error());
+            }
         }
     }
 
@@ -912,6 +991,21 @@ mod tests {
         assert_eq!(raw.state().buttons, VIEW);
         // XINPUT_GAMEPAD_BACK (0x0020) is reflected in edge-line `down()`.
         assert_eq!(raw.down(), 0x0020);
+    }
+
+    /// Levels are sent as they change and once more while they hold; a stop is sent once.
+    #[test]
+    fn the_triggers_motors_are_sent_what_changes_and_what_holds() {
+        let mut motors = TriggerMotors::default();
+        let start = Instant::now();
+        assert_eq!(motors.send((0, 0), start), None, "still already");
+        assert_eq!(motors.send((5, 9), start), Some((5, 9)));
+        assert_eq!(motors.send((5, 9), start + RUMBLE_RESEND / 2), None);
+        assert_eq!(motors.send((5, 9), start + RUMBLE_RESEND), Some((5, 9)), "before the hold ends");
+        assert_eq!(motors.send((0, 9), start + RUMBLE_RESEND), Some((0, 9)));
+        assert_eq!(motors.send((0, 0), start + RUMBLE_RESEND), Some((0, 0)));
+        assert_eq!(motors.send((0, 0), start + RUMBLE_RESEND * 5), None);
+        const { assert!(RUMBLE_RESEND.as_millis() < RUMBLE_HOLD_MS as u128) };
     }
 
     #[test]

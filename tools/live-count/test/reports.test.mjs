@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 
 import worker from '../src/index.js'
-import { Reports, entry, headline, readReport } from '../src/reports.js'
+import { ANSWER, Reports, entry, headline, opening, readReport, topic, withoutNames } from '../src/reports.js'
 
 const CHANNEL = '100000000000000009'
 const ENV = { DISCORD_BOT_TOKEN: 'secret-token', CHANNEL_REPORTS: CHANNEL }
@@ -383,6 +383,226 @@ test('nobody reads the reports without the key, and without a key there is nothi
   assert.equal((await ask(key, `Bearer ${key}`, '?since=x')).status, 400)
   const read = await ask(key, `Bearer ${key}`, '?since=1782000000')
   assert.deepEqual([read.status, await read.json()], [200, { url: 'https://counts/read?since=1782000000' }])
+})
+
+test('an answer goes through the same door as the mark: with the key alone, words of a sane length', async () => {
+  const key = 'k'.repeat(40)
+  const passed = []
+  const env = { READ_KEY: key, COUNTS: { idFromName: name => name, get: () => ({ fetch: async (url, init) => (passed.push([url, init.method, JSON.parse(init.body)]), Response.json({})) }) } }
+  const ask = (body, authorization = `Bearer ${key}`) =>
+    worker.fetch(new Request('https://relay/v1/reports', { method: 'POST', headers: { authorization }, body: JSON.stringify(body) }), env)
+  assert.equal((await ask({ done: 'manual-13', say: 'Fixed.' }, 'Bearer wrong')).status, 404)
+  for (const body of [null, {}, { say: 'x' }, { done: 13 }, { done: 'x'.repeat(81) }, { done: 'manual-13', say: 5 }, { done: 'manual-13', say: 'x'.repeat(1501) }, { done: 'manual-13', state: 'Solved' }, { done: 'manual-13', state: 'Fixed' }, { done: 'manual-13', state: 'Fixed', version: 'soon' }, { done: 'manual-13', version: '2.2.2' }])
+    assert.equal((await ask(body)).status, 400, JSON.stringify(body))
+  assert.deepEqual(passed, [])
+  assert.equal((await ask({ done: 'manual-13', say: '  Fixed. ' })).status, 200)
+  assert.equal((await ask({ done: 'manual-13' })).status, 200)
+  assert.equal((await ask({ done: 'manual-13', state: 'Fixed', version: '2.2.2' })).status, 200)
+  assert.deepEqual(passed, [
+    ['https://counts/done', 'POST', { bug: 'manual-13', say: 'Fixed.' }],
+    ['https://counts/done', 'POST', { bug: 'manual-13', say: '' }],
+    ['https://counts/done', 'POST', { bug: 'manual-13', say: '', state: 'Fixed', version: '2.2.2' }],
+  ])
+})
+
+test('a bug that is settled is told so in its thread, then marked; the answer is not read back as a report', async () => {
+  const box = desk()
+  const asked = []
+  let refused = false
+  const send = box.send
+  box.reports.send = async (url, init) => {
+    const path = url.replace('https://discord.com/api/v10/channels/', '')
+    if (path.includes('/reactions/')) return asked.push([init.method, path.split('/').at(-3)]), new Response(null, { status: 204 })
+    if (init.method === 'POST' && typeof init.body === 'string' && init.body.includes(ANSWER)) {
+      asked.push([init.method, path, JSON.parse(init.body)])
+      return new Response('{}', { status: refused ? 403 : 200 })
+    }
+    return send(url, init)
+  }
+  assert.deepEqual(await box.take(), { status: 200, number: 1 })
+  assert.deepEqual(await box.reports.done('no:such-bug', 'Fixed.'), { status: 404 })
+  assert.deepEqual(asked, [])
+  assert.deepEqual(await box.reports.done(REPORT.bug, 'Fixed in the next version. @everyone'), { status: 200 })
+  assert.deepEqual(asked.map(([method]) => method), ['POST', 'PUT'], 'the words before the mark')
+  assert.match(asked[0][1], /^\d+\/messages$/)
+  assert.deepEqual(asked[0][2], { content: `${ANSWER}\nFixed in the next version. @everyone`, allowed_mentions: { parse: [] } })
+  // Not said: not marked either.
+  asked.length = 0
+  refused = true
+  assert.deepEqual(await box.reports.done(REPORT.bug, 'Fixed.'), { status: 503 })
+  assert.deepEqual(asked.map(([method]) => method), ['POST'])
+  // Read back: the player's words alone.
+  const at = new Date(box.reports.now()).toISOString()
+  box.reports.send = async () => Response.json([{ timestamp: at, content: `${ANSWER}\nFixed.` }, { timestamp: at, content: '**#1** · 2.2.1' }])
+  const { body } = await box.reports.read(0)
+  assert.deepEqual(body.bugs[0].entries.map(entry => entry.text), ['**#1** · 2.2.1'])
+})
+
+const PLAYERS = '1'.repeat(19)
+/** A desk with the players' forum too, as Discord keeps it: `forum` has its posts, `team` the messages of the team's threads. */
+function openDesk({ tags = ['Looking into it', 'In dev', 'Fixed', 'Answered'].map(name => ({ id: name, name })) } = {}) {
+  const box = desk()
+  box.reports.env = { ...ENV, CHANNEL_ANSWERS: PLAYERS }
+  const forum = new Map()
+  const team = new Map()
+  const files = new Map()
+  let made = 0
+  const read = async init => {
+    const form = init.body instanceof FormData
+    const said = JSON.parse(form ? init.body.get('payload_json') : init.body)
+    const blob = form && init.body.get('files[0]')
+    const attachments = []
+    if (blob) {
+      attachments.push({ url: `https://cdn.discordapp.com/${files.size}`, filename: blob.name })
+      files.set(attachments[0].url, await blob.text())
+    }
+    return { said, attachments, log: attachments.map(file => files.get(file.url))[0] }
+  }
+  box.reports.send = async (url, init) => {
+    if (files.has(url)) return new Response(files.get(url))
+    const path = url.replace('https://discord.com/api/v10/channels/', '')
+    if (box.refuse?.(path, init.method)) return new Response('{}', { status: 403 })
+    const [channel, what, , more] = path.split('/')
+    if (path.includes('/reactions/')) return new Response(null, { status: 204 })
+    if (path === PLAYERS) return Response.json({ available_tags: tags })
+    if (path === `${PLAYERS}/threads`) {
+      const { said, log } = await read(init)
+      assert.deepEqual(said.message.allowed_mentions, { parse: [] })
+      assert.ok(said.name.length <= 100 && said.message.content.length <= 2000)
+      const id = String(400000000000000000n + BigInt(++made))
+      forum.set(id, { name: said.name, tags: said.applied_tags, posts: [{ content: said.message.content, log }] })
+      return Response.json({ id })
+    }
+    const post = forum.get(channel)
+    if (post && !what) return init.method === 'GET' ? Response.json({ name: post.name, applied_tags: post.tags }) : (Object.assign(post, { tags: JSON.parse(init.body).applied_tags }), assert.equal(JSON.parse(init.body).name, undefined), Response.json({}))
+    if (channel.startsWith('4') && !post) return new Response('{}', { status: 404 })
+    if (init.method === 'GET') return Response.json([...(team.get(channel) ?? [])].reverse())
+    if (more === 'threads' || init.method === 'PATCH') return Response.json({ id: '1' })
+    const { said, attachments, log } = await read(init)
+    assert.deepEqual(said.allowed_mentions, { parse: [] })
+    if (post) return post.posts.push({ content: said.content, log }), Response.json({ id: '1' })
+    const id = String(300000000000000000n + BigInt(++made))
+    // (A message in the team's channel begins a thread of the same number.)
+    team.set(channel, [...(team.get(channel) ?? []), { content: said.content, attachments, timestamp: new Date(box.at).toISOString() }])
+    return Response.json({ id })
+  }
+  return { box, forum, posts: () => [...forum.values()] }
+}
+
+const PC = 'System: Windows 11\nGPU: AMD Radeon RX 6650 XT, 8 GB VRAM'
+
+test('a report is a post of the forum: its title, the words, the PC, the log, then our answer', async () => {
+  const { box, forum, posts } = openDesk()
+  assert.equal((await box.take({ ...REPORT, v: '2.2.1', bug: 'manual', title: 'x', said: 'the road is blurred', reply: 'someone', pc: PC })).number, 1)
+  const [post] = posts()
+  assert.deepEqual([post.name, post.tags], ['#1 the road is blurred', ['Looking into it']])
+  assert.equal(post.posts[0].content, `the road is blurred\n-# Mandy 2.2.1 · sent by someone\n\`\`\`\n${PC}\n\`\`\``)
+  assert.equal(post.posts[0].log, REPORT.log)
+  assert.deepEqual(await box.reports.done('manual-1', 'Fixed in 2.2.2.', 'Fixed', '2.2.2'), { status: 200 })
+  assert.deepEqual([post.name, post.tags, post.posts[1].content], ['#1 the road is blurred', ['Fixed'], `${ANSWER}\nFixed in 2.2.2.`])
+  assert.deepEqual(box.reports.followed([1, 2]), [{ number: 1, state: 'fixed', version: '2.2.2', answer: 'Fixed in 2.2.2.' }])
+  // Answered again: the title never moves.
+  await box.reports.done('manual-1', 'More.')
+  assert.equal(post.name, '#1 the road is blurred')
+  // Being corrected: said without a word.
+  assert.deepEqual(await box.reports.done('manual-1', '', 'In dev'), { status: 200 })
+  assert.deepEqual([post.name, post.tags, post.posts.length], ['#1 the road is blurred', ['In dev'], 3])
+  assert.deepEqual(box.reports.followed([1]), [{ number: 1, state: 'dev', answer: 'More.' }])
+  // Crashes of one name are posts of their own, each with a number no other report has.
+  assert.equal((await box.take()).number, 2)
+  assert.equal((await box.take({ ...REPORT, said: 'driving at night' })).number, 3)
+  const [, one, two] = posts()
+  assert.deepEqual([one.name, two.name, two.tags], ['#2 The game stopped by itself', '#3 driving at night', ['Looking into it']])
+  // Answered one by one, or all that wait at once.
+  assert.deepEqual(await box.reports.done(`${REPORT.bug}#3`, 'Turn the overclock off.'), { status: 200 })
+  assert.deepEqual([one.posts.length, two.posts.length, two.name, two.tags], [1, 2, '#3 driving at night', ['Answered']])
+  assert.deepEqual(await box.reports.done(REPORT.bug, 'Fixed in 2.2.2.', 'Fixed', '2.2.2'), { status: 200 })
+  assert.deepEqual([one.posts.length, two.posts.length, one.tags], [2, 2, ['Fixed']])
+  assert.deepEqual(box.reports.followed([3, 2, 99]), [{ number: 2, state: 'fixed', version: '2.2.2', answer: 'Fixed in 2.2.2.' }, { number: 3, state: 'answered', answer: 'Turn the overclock off.' }])
+  // Fixed, and nothing more to say: in which version all the same.
+  await box.take()
+  await box.reports.done(`${REPORT.bug}#4`, '', 'Fixed', '2.2.3')
+  assert.equal(posts().at(-1).posts.at(-1).content, `${ANSWER}\nFixed in 2.2.3.`)
+  // One deleted by hand is not in the way of the others.
+  forum.delete([...forum.keys()][0])
+  assert.deepEqual(await box.reports.done('manual-1', 'Still here?'), { status: 200 })
+})
+
+test('a launcher asks where we are with its reports by their numbers, twenty at most', async () => {
+  const asked = []
+  const env = { COUNTS: { idFromName: name => name, get: () => ({ fetch: async url => (asked.push(url), Response.json({ reports: [] })) }) } }
+  const ask = (query, method = 'GET') => worker.fetch(new Request(`https://relay/v1/followed${query}`, { method }), env).then(r => r.status)
+  assert.equal(await ask('?n=16,21'), 200)
+  assert.deepEqual(asked, ['https://counts/followed?n=16,21'])
+  for (const bad of ['', '?n=', '?n=a', '?n=1,', '?n=12345678', `?n=${Array(21).fill(1).join()}`]) assert.equal(await ask(bad), 400, bad)
+  assert.equal(await ask('?n=1', 'POST'), 405)
+  assert.equal(asked.length, 1)
+})
+
+test('a forum that takes nothing, or has no tags, is no failure of the report', async () => {
+  const { box, posts } = openDesk({ tags: [] })
+  box.refuse = path => path.startsWith(PLAYERS)
+  assert.equal((await box.take()).status, 200)
+  assert.deepEqual(await box.reports.done(REPORT.bug, 'Fixed.'), { status: 200 })
+  assert.equal(posts().length, 0)
+  assert.equal(box.reports.followed([1])[0].state, 'answered', 'its launcher is told all the same')
+  box.refuse = undefined
+  assert.equal((await box.take()).status, 200)
+  assert.deepEqual(posts()[0].tags, [])
+})
+
+test('a bug of before is put in the forum once, with its reports, logs and answer', async () => {
+  const { box, posts } = openDesk()
+  box.reports.env = ENV
+  await box.take({ ...REPORT, v: '2.2.1', bug: 'manual', title: 'x', said: 'some words', reply: 'someone', pc: PC })
+  await box.reports.done('manual-1', 'Fixed.')
+  assert.deepEqual(await box.reports.copy('manual-1'), { status: 503 })
+  box.reports.env = { ...ENV, CHANNEL_ANSWERS: PLAYERS }
+  assert.deepEqual(await box.reports.copy('manual-9'), { status: 404 })
+  assert.deepEqual(await box.reports.copy('manual-1'), { status: 200 })
+  const now = openDesk()
+  await now.box.take({ ...REPORT, v: '2.2.1', bug: 'manual', title: 'x', said: 'some words', reply: 'someone', pc: PC })
+  await now.box.reports.done('manual-1', 'Fixed.')
+  assert.deepEqual(posts(), now.posts())
+  assert.deepEqual(await box.reports.copy('manual-1'), { status: 200 })
+  assert.equal(posts().length, 1)
+  // A crash of several players: a post for each.
+  box.reports.env = ENV
+  await box.take({ ...REPORT, said: 'one' })
+  await box.reports.done(REPORT.bug, 'Fixed.')
+  await box.take({ ...REPORT, said: 'two' })
+  box.reports.env = { ...ENV, CHANNEL_ANSWERS: PLAYERS }
+  assert.deepEqual(await box.reports.copy(REPORT.bug), { status: 200 })
+  assert.deepEqual(posts().slice(1).map(post => [post.name, post.posts.length]), [['one', 2], ['two', 1]])
+})
+
+test('the title of a post is in words a player knows', () => {
+  for (const [key, title, said, name] of [
+    ['manual-9', 'x', 'shadows are dark\nin C:\\Users\\Jane\\x', '#9 shadows are dark in C:\\Users\\<user>\\x'],
+    ['manual-9', 'x', '', '#9 Report'],
+    ['gpu:887a0005:887a0006#16', 'Graphics device lost: DXGI_ERROR_DEVICE_HUNG (0x887A0006)', 'driving', '#16 driving'],
+    ['gpu:887a0005:887a0006#16', 'Graphics device lost: DXGI_ERROR_DEVICE_HUNG (0x887A0006)', '', '#16 The graphics card stopped responding'],
+    ['crash:game+2279daa#17', 'Crash 0x80000003 in game+0x2279daa', '', '#17 The game crashed'],
+    ['crash:game+2279daa#old-1', 'Crash 0x80000003 in game+0x2279daa', '', 'The game crashed'],
+    ['prepare-exit:3#18', 'Preparing shaders: Ended with exit code 3', '', '#18 The game stopped by itself while preparing the shaders'],
+    ['panic:host.rs#19', 'Panic in host.rs: no heap', '', '#19 Mandy stopped on an error'],
+  ])
+    assert.equal(topic(key, title, said), name)
+  const said = opening('manual-1', 'x', { version: '2.2.1', said: '**hey** @everyone https://bad.example/x', pc: '', reply: '' })
+  assert.equal(said, '\\*\\*hey\\*\\* \\@everyone `https://bad.example/x`\n-# Mandy 2.2.1')
+  // The longest there can be, as readReport lets them through.
+  const longest = readReport(JSON.stringify({ ...REPORT, title: 't'.repeat(200), said: '*'.repeat(2000), pc: `GPU: ${'p'.repeat(2000)}`, reply: 'r'.repeat(90) }))
+  assert.ok(opening('crash:x', longest.title, longest).length <= 2000)
+})
+
+test('the name of an account that is still in a log is not shown to everybody', () => {
+  assert.equal(
+    withoutNames('at C:\\Users\\Jane Doe\\x.dll\n"d:/users/jdoe/y" /home/kim/z\nhello jane doe, JDOE and kim; jdoes'),
+    'at C:\\Users\\<user>\\x.dll\n"d:/users/<user>/y" /home/<user>/z\nhello <user>, <user> and <user>; jdoes',
+  )
+  const kept = 'C:\\Users\\Public\\a C:\\Users\\<user>\\b the public user in game /home/deck/c'
+  assert.equal(withoutNames(kept), kept)
+  assert.equal(withoutNames('write to a.b@mail.example please'), 'write to <address> please')
 })
 
 test('a bug looked into has its mark, which goes when it is reported again', async () => {

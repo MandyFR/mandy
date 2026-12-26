@@ -5,6 +5,7 @@
 
 mod advisor;
 mod agility;
+mod broken_halves;
 mod census;
 mod child_guard;
 mod constant_room;
@@ -34,18 +35,25 @@ mod job_look;
 mod jobpool;
 mod join_wake;
 mod known_build;
+mod first_move;
+mod late_mark;
 mod late_unsubscribe;
 #[cfg(test)]
 mod launcher_contract;
+mod list_search;
 mod mips;
+mod mod_files;
 mod mods;
+mod native;
 mod near_detail;
+mod no_rays;
 mod occlusion_stats;
 mod out;
 mod phasesample;
 mod phone_exposure;
 mod pool_take;
 mod raw_reflections;
+mod pause_entry;
 mod player;
 mod pieces;
 #[cfg(windows)]
@@ -55,9 +63,13 @@ mod recommend;
 mod room;
 mod record_sets;
 mod run;
+mod script_end;
 mod shader;
+mod slot_pools;
 mod stream_speed;
 mod subrender;
+mod reset_pass;
+mod texture_room;
 mod translate;
 #[cfg(windows)]
 mod virage;
@@ -461,6 +473,13 @@ fn main() -> Result<()> {
             // Another build than the one known ends here, before anything is prepared for it.
             if execute {
                 known_build::check(&exe)?;
+                // The second engine, if the player asked for it (`LEONIDA_NATIVE=1`): the game has been played then.
+                let series_s = console.map(|console| matches!(console, Console::SeriesS));
+                if let Some(code) = native::play(&exe, &native::Asked { series_s, stream_budget, card_budget, title_args: &title_args }) {
+                    std::process::exit(code);
+                }
+                #[cfg(windows)]
+                native::hold_saves().map_err(anyhow::Error::msg)?;
             }
             // Save the real profile name, then apply the mod alias before
             // querying the driver. Loading `nvapi64.dll` can pull in a

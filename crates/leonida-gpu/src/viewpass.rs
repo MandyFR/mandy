@@ -632,7 +632,7 @@ pub(crate) mod tests {
     fn bench_a_pass_beside_busy_threads() {
         use windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL;
         let work = |n: u64| (0..n).fold(1u64, |x, i| std::hint::black_box(x.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ i));
-        let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let cores = leonida_core::processors().map_or(8, |n| n.get());
         let items = vec![3_000u64; 1_300];
         let (me, hands) = (std::thread::current().id(), Crew::hands());
         // Each of the crew at `priority`, whenever it comes round to it.
