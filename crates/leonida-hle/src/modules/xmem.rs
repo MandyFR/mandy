@@ -1178,7 +1178,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // charged to the commit limit at once, and the title asks for 6.1 GiB
     // at a time, which a busy host may not have (errors 1450, 1455): then a
     // reserved section, its pages committed when first mapped or written
-    // (`commit`).
+    // (`commit`). Under Wine reserved from the start, for another reason:
+    // `late_commit`.
     let make = |kind| {
         // SAFETY: plain section creation.
         unsafe {
@@ -1193,7 +1194,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         }
     };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let reserved = pool || reserved_from_the_start(size, reserve_large());
+    let reserved = pool || reserved_from_the_start(size, reserve_large()) || late_commit();
     let mut handle = if reserved { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
     let whole = !reserved && !handle.is_null();
     if !whole && !reserved {
@@ -1293,12 +1294,36 @@ fn join_views() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         const NAME: &str = "LEONIDA_XMEM_JOIN_VIEWS";
-        let value = std::env::var_os(NAME).filter(|v| !v.to_string_lossy().trim().is_empty());
-        let on = match &value {
-            Some(value) => leonida_core::switch::value_on(NAME, Some(value)),
-            None => crate::host::function("ntdll.dll", "wine_get_version").is_some(),
-        };
-        tracing::info!(on, set = value.is_some(), "xmem: a mapping joins its view to its neighbours ({NAME})");
+        let (on, set) = under_wine_unless_set(NAME);
+        tracing::info!(on, set, "xmem: a mapping joins its view to its neighbours ({NAME})");
+        on
+    })
+}
+
+/// A switch that is on under Wine and off elsewhere, unless `name` says which: whether it is on, and whether it was said.
+fn under_wine_unless_set(name: &str) -> (bool, bool) {
+    match std::env::var_os(name).filter(|v| !v.to_string_lossy().trim().is_empty()) {
+        Some(value) => (leonida_core::switch::value_on(name, Some(&value)), true),
+        None => (crate::host::function("ntdll.dll", "wine_get_version").is_some(), false),
+    }
+}
+
+/// Whether every section is made reserved, and its pages committed as each is first mapped ([`commit`]):
+/// `LEONIDA_XMEM_LATE_COMMIT`, read once; unset, only under Wine.
+///
+/// A change of one page takes the whole view around it away and maps the rest again, pages the title's threads use all
+/// the while. On Windows an access in that moment faults, waits for the change to end and is run again
+/// (`leonida_gpu::title_memory_remapping`). Wine puts empty memory with the view's protection there before the section's
+/// pages. For a section committed whole that memory can be read and written: nothing faults, the thread reads zeros, and
+/// what it writes is lost. The title then ends sooner or later in whatever it had written there. For a reserved section
+/// that memory has no access until the section's pages are there, whether they are committed or not, so the access faults
+/// and waits as on Windows.
+fn late_commit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        const NAME: &str = "LEONIDA_XMEM_LATE_COMMIT";
+        let (on, set) = under_wine_unless_set(NAME);
+        tracing::info!(on, set, "xmem: physical pages are committed as each is first mapped ({NAME})");
         on
     })
 }
@@ -3195,6 +3220,49 @@ mod watched_reads_tests {
             over.store(true, Relaxed);
         });
         (nothing, read)
+    }
+
+    /// The first page of a view changes all the time, which takes the whole view away and maps it again. Threads that write in
+    /// its other pages meanwhile find there what they wrote last, every time.
+    #[test]
+    fn no_write_beside_a_change_is_lost() {
+        /// Threads in each page, every one with a word of its own.
+        const EACH: usize = 4;
+        let (at, pages, other) = a_view();
+        let over = AtomicBool::new(false);
+        let wrong = std::thread::scope(|on| {
+            let writers: Vec<_> = (EACH..VIEW * EACH)
+                .map(|k| {
+                    let over = &over;
+                    on.spawn(move || {
+                        let word = (at + k / EACH * PAGE + k % EACH * 64) as *mut u64;
+                        let (mut wrong, mut n) = (0, 0);
+                        // SAFETY: here and below, this thread's own word, in a page that stays the title's; a fault in a
+                        // change is waited out by the layer's handler.
+                        unsafe { word.write_volatile(n) };
+                        while !over.load(Relaxed) {
+                            // Asleep in between: the threads come at any moment of a change, and do not all wait in the
+                            // handler from its start on. (And they leave the processors to the tests beside this one.)
+                            std::thread::sleep(Duration::from_micros((n * 37 + k as u64 * 101) % 128));
+                            // Read a round later, not at once: a write that went to the empty memory is still there until
+                            // the section's page is back.
+                            wrong += u32::from(unsafe { word.read_volatile() } != n);
+                            n += 1;
+                            unsafe { word.write_volatile(n) };
+                        }
+                        wrong
+                    })
+                })
+                .collect();
+            let began = Instant::now();
+            while began.elapsed() < Duration::from_millis(1_500) {
+                assert!(!XMemMapPhysicalPages(at as *mut c_void, 1, &other).is_null());
+                assert!(!XMemMapPhysicalPages(at as *mut c_void, VIEW, pages.as_ptr()).is_null());
+            }
+            over.store(true, Relaxed);
+            writers.into_iter().map(|w| w.join().unwrap()).sum::<u32>()
+        });
+        assert_eq!(wrong, 0, "reads that did not find what was written last");
     }
 
     /// Runs only as a process of its own ([`the_engines_reads_and_the_layers_handlers`]).
