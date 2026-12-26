@@ -488,6 +488,8 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     prepareReport: (_config, _diagnostic, crash) => Promise.resolve(sampleReport(crash)),
     sendReport: () => new Promise((resolve) => setTimeout(() => resolve(scenario.sent), 300)),
     saveReport: () => Promise.resolve('C:\\Example\\Logs\\mandy-report-1765000000.txt'),
+    myReports: () => Promise.resolve(scenario.myReports.map((report) => ({ ...report }))),
+    myReportsSeen: () => Promise.resolve(),
     openLogs: () => Promise.resolve(),
     openLink: () => Promise.resolve(),
     createShortcuts: () =>

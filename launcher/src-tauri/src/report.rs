@@ -44,13 +44,14 @@ const MAX_ANSWER: u64 = 256;
 // cut here, the window shows what arrives.
 const MAX_REPORT: usize = 200_000;
 const MAX_LOG: usize = 150_000;
+/// [`Report::bug`] of one the player makes by hand.
+const BY_HAND: &str = "manual";
 const MAX_BUG: usize = 80;
 const MAX_TITLE: usize = 90;
 const MAX_PC: usize = 800;
 const MAX_SAID: usize = 900;
-const MAX_REPLY: usize = 40;
 /// Kept free in the whole for what the player writes, each character of it escaped, and the names of the fields.
-const ROOM: usize = 2 * (MAX_SAID + MAX_REPLY) + 200;
+const ROOM: usize = 2 * MAX_SAID + 200;
 
 /// The report as the window shows it, before what the player adds.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -63,6 +64,13 @@ pub struct Report {
     log: String,
 }
 
+impl Report {
+    /// It is on a crash, not made by hand.
+    pub fn is_crash(&self) -> bool {
+        self.bug != BY_HAND
+    }
+}
+
 /// What the relay is sent: a [`Report`] and the player's words.
 #[derive(Serialize)]
 struct Body<'a> {
@@ -70,15 +78,13 @@ struct Body<'a> {
     report: &'a Report,
     #[serde(skip_serializing_if = "str::is_empty")]
     said: &'a str,
-    #[serde(skip_serializing_if = "str::is_empty")]
-    reply: &'a str,
 }
 
 /// How it went, for the window to word.
 #[derive(Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Sent {
-    /// It arrived: the bug's report number `number`.
+    /// It arrived: `number` is the player's to find it by, no other report has it.
     Sent { number: u64 },
     /// This player sent several already.
     Many,
@@ -265,7 +271,7 @@ pub fn prepare(config: &Config, base: &Path, diagnostic: bool, crash: Option<&Cr
 
 fn build(version: &str, crash: Option<&Crash>, pc: &str, log: &Run, private: &Private) -> Report {
     let (bug, title) =
-        crash.map_or_else(|| ("manual".to_owned(), "Sent by a player".to_owned()), |crash| crash.named(private));
+        crash.map_or_else(|| (BY_HAND.to_owned(), "Sent by a player".to_owned()), |crash| crash.named(private));
     let mut report = Report {
         v: version.to_owned(),
         bug,
@@ -348,22 +354,22 @@ pub fn can_send() -> bool {
 }
 
 /// Sends `report` with what the player wrote. Called for a press of Send, and by nothing else.
-pub fn send(report: &Report, said: &str, reply: &str, base: &Path) -> Sent {
+pub fn send(report: &Report, said: &str, base: &Path) -> Sent {
     if !live_count::released() {
         return Sent::Development;
     }
-    let sent = address_book::relay(PATH).context("this launcher was built without a relay").and_then(|relay| post(&relay, report, said, reply, TIMEOUT));
+    let sent = address_book::relay(PATH).context("this launcher was built without a relay").and_then(|relay| post(&relay, report, said, TIMEOUT));
     sent.unwrap_or_else(|error| {
         updater::log_line(base, &format!("The bug report did not leave: {error:#}"));
         Sent::Failed
     })
 }
 
-fn post(relay: &str, report: &Report, said: &str, reply: &str, timeout: Duration) -> Result<Sent> {
+fn post(relay: &str, report: &Report, said: &str, timeout: Duration) -> Result<Sent> {
     // The tests have a relay of their own: none of them writes to the team.
     #[cfg(test)]
     ensure!(relay.starts_with("http://127.0.0.1:"), "a test reached for {relay}");
-    let (said, reply) = (plain(said, MAX_SAID, true), plain(reply, MAX_REPLY, false));
+    let said = plain(said, MAX_SAID, true);
     let answer = Client::builder()
         .connect_timeout(timeout)
         .timeout(timeout)
@@ -372,7 +378,7 @@ fn post(relay: &str, report: &Report, said: &str, reply: &str, timeout: Duration
         .build()?
         .post(relay)
         .header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&Body { report, said: &said, reply: &reply })?)
+        .body(serde_json::to_vec(&Body { report, said: &said })?)
         .send()?;
     match answer.status().as_u16() {
         200 => {}
@@ -391,23 +397,22 @@ fn post(relay: &str, report: &Report, said: &str, reply: &str, timeout: Duration
 }
 
 /// The report as a text file in the logs folder, for a player whose report did not leave.
-pub fn save(report: &Report, said: &str, reply: &str, base: &Path, now: u64) -> Result<PathBuf> {
+pub fn save(report: &Report, said: &str, base: &Path, now: u64) -> Result<PathBuf> {
     let logs = base.join("logs");
     fs::create_dir_all(&logs)?;
     let path = logs.join(format!("mandy-report-{now}.txt"));
-    fs::write(&path, text(report, &plain(said, MAX_SAID, true), &plain(reply, MAX_REPLY, false)))
+    fs::write(&path, text(report, &plain(said, MAX_SAID, true)))
         .with_context(|| format!("Writing {}", path.display()))?;
     Ok(path)
 }
 
 /// The report to read: each field under its name, as the window shows it (`reportText` in src/lib/state/report.ts).
-fn text(report: &Report, said: &str, reply: &str) -> String {
+fn text(report: &Report, said: &str) -> String {
     let fields = [
         ("v", report.v.as_str()),
         ("bug", &report.bug),
         ("title", &report.title),
         ("said", said),
-        ("reply", reply),
         ("pc", &report.pc),
         ("log", &report.log),
     ];
@@ -588,9 +593,9 @@ mod tests {
         assert_eq!(report.log, format!("{clean}\n[game data left out]"));
     }
 
-    fn sent(report: &Report, said: &str, reply: &str, answer: &str) -> (Result<Sent>, serde_json::Value) {
+    fn sent(report: &Report, said: &str, answer: &str) -> (Result<Sent>, serde_json::Value) {
         let (address, server) = relay("/v1/report", &[answer]);
-        let sent = post(address, report, said, reply, TIMEOUT);
+        let sent = post(address, report, said, TIMEOUT);
         let asked = server.join().unwrap().remove(0);
         let (head, body) = asked.split_once("\r\n\r\n").unwrap();
         assert!(head.starts_with("POST /v1/report HTTP/1.1\r\n"), "{head}");
@@ -601,15 +606,14 @@ mod tests {
     #[test]
     fn what_is_sent_is_what_is_shown() {
         let report = report("the end\nof \"the\" log\n");
-        let (answer, body) = sent(&report, " I drove `fast`\nat night ", "jany", &ok(r#"{"number":3}"#));
+        let (answer, body) = sent(&report, " I drove `fast`\nat night ", &ok(r#"{"number":3}"#));
         assert_eq!(answer.unwrap(), Sent::Sent { number: 3 });
         let shown = serde_json::to_value(&report).unwrap();
         let mut want = shown.clone();
         want["said"] = "I drove 'fast'\nat night".into();
-        want["reply"] = "jany".into();
         assert_eq!(body, want);
-        // Nothing written: the two fields are not there, and nothing else is.
-        let (_, body) = sent(&report, "  ", "", &ok(r#"{"number":4}"#));
+        // Nothing written: the field is not there, and nothing else is.
+        let (_, body) = sent(&report, "  ", &ok(r#"{"number":4}"#));
         assert_eq!(body, shown);
         let fields: Vec<&String> = body.as_object().unwrap().keys().collect();
         assert_eq!(fields, ["bug", "log", "pc", "title", "v"]);
@@ -618,7 +622,7 @@ mod tests {
     #[test]
     fn an_answer_is_a_number_several_already_or_a_failure() {
         let report = report("x");
-        let answer = |answer: &str| sent(&report, "", "", answer).0;
+        let answer = |answer: &str| sent(&report, "", answer).0;
         let status = |status: &str| format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         assert_eq!(answer(&status("429 Too Many Requests")).unwrap(), Sent::Many);
         for refused in ["503 Service Unavailable", "400 Bad Request", "413 Too Large", "307 Moved"] {
@@ -628,10 +632,10 @@ mod tests {
             assert!(answer(&ok(odd)).is_err(), "{odd}");
         }
         // Nobody there, and somebody who never answers.
-        assert!(post("http://127.0.0.1:9/v1/report", &report, "", "", TIMEOUT).is_err());
+        assert!(post("http://127.0.0.1:9/v1/report", &report, "", TIMEOUT).is_err());
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}/v1/report", silent.local_addr().unwrap());
-        assert!(post(&address, &report, "", "", Duration::from_millis(200)).is_err());
+        assert!(post(&address, &report, "", Duration::from_millis(200)).is_err());
     }
 
     #[test]
@@ -641,16 +645,16 @@ mod tests {
         assert_eq!(address_book::relay(PATH).as_deref(), Some(RELAY));
         let base = tempfile::tempdir().unwrap();
         // As the window calls it.
-        assert_eq!(send(&report("x"), "", "", base.path()), Sent::Development);
+        assert_eq!(send(&report("x"), "", base.path()), Sent::Development);
         assert!(!base.path().join("logs").exists(), "it was not even tried");
-        let error = post(RELAY, &report("x"), "", "", TIMEOUT).unwrap_err();
+        let error = post(RELAY, &report("x"), "", TIMEOUT).unwrap_err();
         assert!(error.to_string().starts_with("a test reached for"), "{error}");
     }
 
     #[test]
     fn a_report_that_did_not_leave_can_be_kept() {
         let base = tempfile::tempdir().unwrap();
-        let path = save(&report("one\ntwo"), "driving", "", base.path(), 5).unwrap();
+        let path = save(&report("one\ntwo"), "driving", base.path(), 5).unwrap();
         assert_eq!(path, base.path().join("logs").join("mandy-report-5.txt"));
         assert_eq!(
             fs::read_to_string(path).unwrap(),
@@ -666,6 +670,6 @@ mod tests {
         fs::create_dir_all(base.path().join("logs")).unwrap();
         fs::copy(std::env::var("MANDY_LOG").unwrap(), base.path().join("logs").join("launcher.log")).unwrap();
         let report = prepare(&Config::default(), base.path(), false, None);
-        fs::write(std::env::var("MANDY_LOG_OUT").unwrap(), text(&report, "", "")).unwrap();
+        fs::write(std::env::var("MANDY_LOG_OUT").unwrap(), text(&report, "")).unwrap();
     }
 }

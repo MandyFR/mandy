@@ -181,6 +181,7 @@ describe('mock backend', () => {
         'message-and-news',
         'report-many',
         'report-offline',
+        'my-reports',
       ].sort(),
     )
   })
