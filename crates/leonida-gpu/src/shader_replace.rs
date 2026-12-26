@@ -2665,6 +2665,61 @@ mod tests {
             assert!(host_allows(super::SUN_SHADOWS, "compute", &other), "{other:?}");
         }
         assert!(host_allows(super::SUN_SHADOWS + 1, "compute", &radeon));
+        // The builds without the `fast` flag: a Radeon's under Windows, unless they are turned off; and the list of the
+        // programs that have none is of those no such card runs, all of them.
+        assert!(super::takes_exact(&radeon) && !super::takes_exact(&Host { exact_asked: false, ..radeon }));
+        for other in [nvidia, arc, radv, intel] {
+            assert!(!super::takes_exact(&other), "{other:?}");
+        }
+        let mut never: Vec<u64> = [FACE_RIG, super::SUN_SHADOWS].into_iter().chain(super::NVIDIA_ONLY).collect();
+        never.sort_unstable();
+        assert!(never.iter().all(|&hash| !host_allows(hash, "compute", &radeon)));
+        let mut listed = super::NOT_ON_A_RADEON.map(|name| u64::from_str_radix(name.strip_suffix(".compute").unwrap(), 16).unwrap());
+        listed.sort_unstable();
+        assert_eq!(listed[..], never[..]);
+    }
+
+    /// The bent cones' neighbour without a normal: the inverse of its length is infinite, and times its zero components no
+    /// number, whatever its weight; with the guard its share is nothing, and every other neighbour's share is what it was.
+    /// (The source is not run here: that it has the guard, and reads its depths at the places the title does, is read.)
+    #[test]
+    fn a_neighbour_without_a_normal_adds_no_direction() {
+        let share = |guarded: bool, w: f32, n: f32, l2: f32| {
+            let inverse = if guarded && !(l2 > 0.0) { 0.0 } else { w * (1.0 / l2.sqrt()) };
+            inverse.mul_add(n, 0.25)
+        };
+        for w in [0.0, 1e-30, 0.5, 1.0] {
+            assert!(share(false, w, 0.0, 0.0).is_nan());
+            assert_eq!(share(true, w, 0.0, 0.0), 0.25);
+            for (n, l2) in [(0.6, 1.0), (0.01, 1e-4), (-1e-19, 1e-38)] {
+                assert_eq!(share(true, w, n, l2).to_bits(), share(false, w, n, l2).to_bits());
+            }
+        }
+        let source = include_str!("../../../shaders/replace/117143a278e9a631.compute.hlsl");
+        let has = |text: &str| assert_eq!(source.matches(text).count(), 1, "{text}");
+        has("f.dir = mad(select(l2 > 0, w * rsqrt(l2), 0.0f), n, f.dir);");
+        has("uint2(sizes.xy * (screen.zw * float2(pixel)))");
+        has("uint(sizes.x * (screen.z * float(pair.x)))");
+        // What the title's order gives, step by step in 32 bits: a point is a tile of the mask further left where it falls
+        // short at a tile's edge, whose neighbours are then those without a normal.
+        let short = |half: u32| {
+            let (size, inverse) = ((2 * half) as f32, 1.0 / half as f32);
+            (0..half).filter(|&x| (size * (inverse * x as f32)) as u32 != 2 * x).collect::<Vec<_>>()
+        };
+        assert_eq!([640, 720, 960, 1280].map(|half| short(half).len()), [0; 4]);
+        let at_853 = short(853);
+        assert_eq!((at_853.len(), at_853.iter().filter(|x| *x % 8 == 0).count()), (301, 40));
+    }
+
+    /// The probes' filter takes the inverse length of a normal of three bytes with no guard: none of a byte's values is
+    /// decoded to 0, so no such normal is without a length.
+    #[test]
+    fn a_probes_normal_always_has_a_length() {
+        let source = include_str!("../../../shaders/replace/8cb27ccf2d50c606.compute.hlsl");
+        assert!(source.contains("static const float K2_255 = asfloat(0x3c008081u);"));
+        let least = (0..256u32).map(|b| f32::from_bits(0x3c00_8081).mul_add(b as f32, -1.0).abs()).fold(1.0, f32::min);
+        let unfused = (0..256u32).map(|b| (f32::from_bits(0x3c00_8081) * b as f32 - 1.0).abs()).fold(1.0, f32::min);
+        assert!(least > 0.0039 && unfused > 0.0039, "{least} {unfused}");
     }
 
     /// Only a build of the replacement by its name asks for it: neither its own switch at `auto` nor at `0`.
