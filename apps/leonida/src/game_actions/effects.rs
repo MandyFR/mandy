@@ -1189,10 +1189,16 @@ fn cash_amount_in(inventory: usize) -> Option<usize> {
 }
 
 /// Fills the cash the player carries up to the title's cap (20 000 $). Only that amount is written: writing
-/// other copies too had broken purchases in fro-trainer's runs, the amount alone kept them working.
+/// other copies too had broken purchases in fro-trainer's runs, the amount alone kept them working. A character who
+/// carries none at all has no such amount: the title is asked for it ([`super::together::cash_for_player`]).
 unsafe fn cash(game: &Game) -> Result<String, String> {
     // SAFETY: forwarded from this function's contract.
-    unsafe { add_cash(game, CASH_CAP) }
+    unsafe {
+        add_cash(game, CASH_CAP).or_else(|why| match super::together::cash_for_player(CASH_CAP) {
+            Ok(line) => Ok(format!("{why}: {line}")),
+            Err(also) => Err(format!("{why}, and {also}")),
+        })
+    }
 }
 
 /// Adds `dollars` to the cash the player carries, up to the title's cap; written as [`cash`] says.
