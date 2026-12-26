@@ -38,6 +38,7 @@ mod script_guard;
 mod stacks;
 mod threads;
 mod thunks;
+mod title_faults;
 mod tls;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
@@ -63,6 +64,7 @@ pub use script_guard::{enable_script_guard, script_guard_notice};
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 pub use threads::disable_thread_calls;
 pub use thunks::UnimplementedPolicy;
+pub use title_faults::{enable_title_faults, title_fault_notice};
 pub use tls::title_tls_index;
 #[cfg(feature = "diagnostics")]
 pub use tls_watch::{TlsWatchCounts, tls_watch_counts};

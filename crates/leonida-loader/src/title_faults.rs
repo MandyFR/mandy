@@ -1,0 +1,404 @@
+//! Places where the title's own code reads through nothing, or stops itself, on a PC and not on the console, and goes
+//! on with an answer the title has itself for "there is none" (Series X 1.0.2.1). On unless `LEONIDA_FAULT_GUARD=0`;
+//! `LEONIDA_FAULT_GUARD_SKIP` names those to leave alone.
+//!
+//! Most are a lookup whose result is tested everywhere but at one place, and an object that another thread takes away
+//! between the question and the use. On the console the threads keep other times, and freed memory keeps what it held.
+//!
+//! Nothing of the title is written, and nothing is done before the fault itself: the exception handler finds the
+//! place in [`PLACES`], compares the title's code as it stands, the register that holds nothing and the address read,
+//! and changes registers alone. Anything else stays a crash and is reported as one, and so is a place that comes back
+//! without the title getting on. The handler only counts; [`title_fault_notice`] has another thread say it.
+//!
+//! Adapted from GPL-3.0-or-later ports (docs/credits.md).
+
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+use leonida_core::title_code::Code;
+use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT};
+use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_RECORD};
+
+use crate::crash::diagnostic_read;
+
+type Register = fn(&mut CONTEXT) -> &mut u64;
+
+fn rax(ctx: &mut CONTEXT) -> &mut u64 {
+    &mut ctx.Rax
+}
+
+/// What is wrong at a place.
+enum Fault {
+    /// A read through `register`, which holds `holds` (what the title made of nothing), at `field` behind it.
+    Reads { register: Register, holds: u64, field: u64 },
+}
+
+/// How the title goes on.
+enum Answer {
+    /// At this place, `eax` with this in it where the title reads one there.
+    At(usize, Option<u32>),
+}
+
+struct Place {
+    /// Its name in `LEONIDA_FAULT_GUARD_SKIP`; places of one cause share it.
+    name: &'static str,
+    /// The instruction that faults.
+    at: usize,
+    fault: Fault,
+    answer: Answer,
+    /// The code around the fault and where the title goes on.
+    code: &'static [(usize, Code)],
+    /// What happened, for the log.
+    what: &'static str,
+}
+
+const fn reads(register: Register, field: u64) -> Fault {
+    Fault::Reads { register, holds: 0, field }
+}
+
+static PLACES: [Place; 1] = [
+    // The kind of a streamed object: three tables are asked for its number, and only the first two answers are tested.
+    // Met at the end of the loading, on some PCs at every start. The caller asks a table with the kind; 255 is the one
+    // number that table answers "none" for, and the caller then leaves by its own way out.
+    Place {
+        name: "kind",
+        at: 0x56_edab,
+        fault: reads(rax, 0xe),
+        answer: Answer::At(0x56_edae, Some(0xff)),
+        code: &[
+            (0x56_eda1, Code::new(23, 0x6fbc_1b16_733c_4bdc)),
+            (0x55a_ec90, Code::new(26, 0xb9f7_aff8_2f48_a7e7)),
+        ],
+        what: "a streamed object is in none of the three tables that know its kind: it has none",
+    },
+];
+
+/// Where the known image is, 0 without it or with the guard off.
+static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The places left alone, a bit each.
+static SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// Answers so far at each place, and the places given up.
+static COUNTS: [AtomicU64; PLACES.len()] = [const { AtomicU64::new(0) }; PLACES.len()];
+static GIVEN_UP: AtomicU64 = AtomicU64::new(0);
+
+/// The places whose names `skip` has (with commas between them), and the names it has that are none's.
+fn skipped(skip: &str) -> (u64, Vec<&str>) {
+    let names = || skip.split(',').map(str::trim).filter(|name| !name.is_empty());
+    let named = |place: &Place| names().any(|name| name.eq_ignore_ascii_case(place.name));
+    let bits = PLACES.iter().enumerate().filter(|(_, place)| named(place)).fold(0, |bits, (i, _)| bits | 1 << i);
+    (bits, names().filter(|name| !PLACES.iter().any(|place| name.eq_ignore_ascii_case(place.name))).collect())
+}
+
+/// Turns the guard on for the image at `base` whose BLAKE3 is `hash`, if it is the one known; whether it did, and what
+/// of `skip` names nothing. Before the title runs.
+pub fn enable_title_faults<'a>(hash: &str, base: usize, skip: &'a str) -> (bool, Vec<&'a str>) {
+    let on = hash.starts_with(crate::hooks::BUILD_1_0_2_1) && base != 0;
+    let (bits, unknown) = skipped(skip);
+    SKIPPED.store(bits, Relaxed);
+    BASE.store(if on { base } else { 0 }, Relaxed);
+    (on, unknown)
+}
+
+/// Whether `code` is at `at` now. No use of the heap.
+fn stands(at: usize, code: &Code) -> bool {
+    let mut found = [0u8; 64];
+    found.get_mut(..code.length()).is_some_and(|found| diagnostic_read(at, found) && code.is(found))
+}
+
+/// For the exception handler: whether `ctx` now goes on past the fault. If not, nothing was changed.
+pub(crate) fn recover(fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
+    let base = BASE.load(Relaxed);
+    if base == 0 || !matches!(fault.ExceptionCode, EXCEPTION_ACCESS_VIOLATION | EXCEPTION_BREAKPOINT) {
+        return false;
+    }
+    let at = (fault.ExceptionAddress as usize).wrapping_sub(base);
+    let Some(i) = PLACES.iter().position(|place| place.at == at) else { return false };
+    if SKIPPED.load(Relaxed) >> i & 1 != 0 {
+        return false;
+    }
+    let before = *ctx;
+    if !answer(&PLACES[i], base, fault, ctx, stands) {
+        return false;
+    }
+    if !gets_on(i, Instant::now()) {
+        GIVEN_UP.fetch_add(1, Relaxed);
+        *ctx = before;
+        return false;
+    }
+    COUNTS[i].fetch_add(1, Relaxed);
+    true
+}
+
+/// Whether a read, at `address` where that is known, is what failed.
+fn read_failed(fault: &EXCEPTION_RECORD, address: Option<usize>) -> bool {
+    fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+        && fault.NumberParameters == 2
+        && fault.ExceptionInformation[0] == 0
+        && address.is_none_or(|address| fault.ExceptionInformation[1] == address)
+}
+
+/// Whether `fault` is what is wrong at a place of the image at `base`.
+fn is_the_fault(kind: &Fault, _base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
+    match *kind {
+        Fault::Reads { register, holds, field } => {
+            read_failed(fault, Some((holds + field) as usize)) && *register(ctx) == holds
+        }
+    }
+}
+
+/// Has `ctx` go on with `place`'s answer, if the fault is the one it is for.
+fn answer(
+    place: &Place,
+    base: usize,
+    fault: &EXCEPTION_RECORD,
+    ctx: &mut CONTEXT,
+    stands: impl Fn(usize, &Code) -> bool,
+) -> bool {
+    // (After a stop the system may say either end of it for where the thread is.)
+    let there = fault.ExceptionFlags == 0
+        && (fault.ExceptionCode == EXCEPTION_BREAKPOINT || fault.ExceptionAddress as usize == ctx.Rip as usize);
+    if !there
+        || !is_the_fault(&place.fault, base, fault, ctx)
+        || !place.code.iter().all(|(at, code)| stands(base + at, code))
+    {
+        return false;
+    }
+    match place.answer {
+        Answer::At(at, value) => {
+            if let Some(value) = value {
+                ctx.Rax = value.into();
+            }
+            ctx.Rip = (base + at) as u64;
+        }
+    }
+    true
+}
+
+/// More answers for one place of one thread within [`TIGHT`] are a loop that does not get on. A walk over the objects
+/// around the player asks some hundreds of times in a frame.
+const MOST: u32 = 4096;
+const TIGHT: Duration = Duration::from_millis(100);
+
+thread_local! {
+    // (Plain data: nothing is run for it as a thread ends.) The place, since when, and how often.
+    static REPEAT: Cell<(usize, Option<Instant>, u32)> = const { Cell::new((0, None, 0)) };
+}
+
+/// Counts an answer for `place` on this thread: false once it repeats without the title getting on.
+fn gets_on(place: usize, now: Instant) -> bool {
+    REPEAT
+        .try_with(|repeat| {
+            let (last, since, times) = repeat.get();
+            let again = last == place && since.is_some_and(|since| now.saturating_duration_since(since) < TIGHT);
+            let (since, times) = if again { (since, times + 1) } else { (Some(now), 1) };
+            repeat.set((place, since, times));
+            times <= MOST
+        })
+        .unwrap_or(false)
+}
+
+/// The counts in words, `None` while there are none.
+fn counts() -> Option<String> {
+    let mut said: Vec<String> = Vec::new();
+    for (place, count) in PLACES.iter().zip(&COUNTS) {
+        let n = count.load(Relaxed);
+        if n != 0 {
+            said.push(format!("{} ({}, title+{:#x}, {n} times)", place.what, place.name, place.at));
+        }
+    }
+    let given_up = GIVEN_UP.load(Relaxed);
+    if given_up != 0 {
+        said.push(format!("gave up {given_up} times"));
+    }
+    (!said.is_empty()).then(|| format!("fault guard: the title went on: {}", said.join("; ")))
+}
+
+/// What the crash report says of the guard.
+pub(crate) fn for_the_report() -> Option<String> {
+    counts().map(|text| format!("  {text}"))
+}
+
+/// What there is to say since the last time: the first eight of a place, then each doubling. For the one thread that
+/// asks now and then.
+pub fn title_fault_notice() -> Option<String> {
+    static SAID: [AtomicU64; PLACES.len()] = [const { AtomicU64::new(0) }; PLACES.len()];
+    let news = SAID.iter().zip(&COUNTS).any(|(said, n)| {
+        let (said, n) = (said.load(Relaxed), n.load(Relaxed));
+        n > said && (said < 8 || n >= 2 * said)
+    });
+    if !news {
+        return None;
+    }
+    for (said, n) in SAID.iter().zip(&COUNTS) {
+        said.store(n.load(Relaxed), Relaxed);
+    }
+    let text = counts()?;
+    crate::last_steps::said(format_args!("{text}"));
+    Some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use leonida_core::title_code::{in_file, player_copy};
+
+    const BASE_AT: usize = 0x1_8000_0000;
+
+    fn place(at: usize) -> &'static Place {
+        PLACES.iter().find(|place| place.at == at).expect("a place of the table")
+    }
+
+    /// The fault `place` is for, with every other register at a value of its own.
+    fn faulting(place: &Place) -> (EXCEPTION_RECORD, CONTEXT) {
+        // SAFETY: numbers, pointers and arrays of bytes.
+        let (mut fault, mut ctx): (EXCEPTION_RECORD, CONTEXT) = unsafe { std::mem::zeroed() };
+        (ctx.Rax, ctx.Rcx, ctx.Rdx, ctx.R8) = (0x7777, 0x7777, 0x7777, 0x7777);
+        ctx.Rip = (BASE_AT + place.at) as u64;
+        fault.ExceptionAddress = ctx.Rip as *mut _;
+        (fault.ExceptionCode, fault.NumberParameters) = (EXCEPTION_ACCESS_VIOLATION, 2);
+        match place.fault {
+            Fault::Reads { register, holds, field } => {
+                *register(&mut ctx) = holds;
+                fault.ExceptionInformation[1] = (holds + field) as usize;
+            }
+        }
+        (fault, ctx)
+    }
+
+    fn there(_: usize, _: &Code) -> bool {
+        true
+    }
+
+    /// Where the title goes on after the fault of the place at `at`, and what `rax` then is.
+    fn goes_on(at: usize) -> (usize, u64) {
+        let (fault, mut ctx) = faulting(place(at));
+        assert!(answer(place(at), BASE_AT, &fault, &mut ctx, there), "{at:#x}");
+        (ctx.Rip as usize - BASE_AT, ctx.Rax)
+    }
+
+    #[test]
+    fn an_object_of_no_known_kind_has_the_title_s_kind_for_none() {
+        assert_eq!(goes_on(0x56_edab), (0x56_edae, 0xff));
+    }
+
+    /// Every place: its own fault is answered, and no other.
+    #[test]
+    fn any_other_fault_stays_a_crash() {
+        for place in &PLACES {
+            let (fault, ctx) = faulting(place);
+            assert!(answer(place, BASE_AT, &fault, &mut { ctx }, there), "{:#x}", place.at);
+            assert!(!answer(place, BASE_AT, &fault, &mut { ctx }, |_, _| false), "other code there");
+            let refused = |change: &dyn Fn(&mut EXCEPTION_RECORD, &mut CONTEXT)| {
+                let (mut fault, mut ctx) = faulting(place);
+                change(&mut fault, &mut ctx);
+                let before = (ctx.Rip, ctx.Rax, ctx.Rcx, ctx.Rdx, ctx.R8);
+                assert!(!answer(place, BASE_AT, &fault, &mut ctx, there), "{:#x}", place.at);
+                assert_eq!(before, (ctx.Rip, ctx.Rax, ctx.Rcx, ctx.Rdx, ctx.R8), "nothing changed");
+            };
+            refused(&|fault, _| fault.ExceptionFlags = 1);
+            refused(&|fault, _| {
+                let other = [EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT];
+                fault.ExceptionCode = other[usize::from(fault.ExceptionCode == other[0])];
+                fault.NumberParameters = 0;
+            });
+            if fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION {
+                refused(&|_, ctx| ctx.Rip += 1);
+                refused(&|fault, _| fault.ExceptionInformation[0] = 1); // a write
+            }
+            match place.fault {
+                Fault::Reads { register, .. } => {
+                    refused(&|fault, _| fault.ExceptionInformation[1] += 8);
+                    refused(&|_, ctx| *register(ctx) += 0x1000);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_place_that_comes_back_without_end_is_given_up() {
+        let start = Instant::now();
+        assert!((0..MOST).all(|_| gets_on(usize::MAX, start)));
+        assert!(!gets_on(usize::MAX, start));
+        assert!(gets_on(usize::MAX, start + TIGHT), "one in a while is none");
+    }
+
+    #[test]
+    fn the_places_to_leave_alone_go_by_their_names() {
+        assert_eq!(skipped(""), (0, vec![]));
+        assert_eq!(skipped(" Kind, ,nothing"), (1, vec!["nothing"]));
+        assert!(PLACES.len() <= 64, "a bit each");
+        for (i, place) in PLACES.iter().enumerate() {
+            assert!(PLACES[..i].iter().all(|other| other.at != place.at), "{:#x} twice", place.at);
+        }
+    }
+
+    /// The title's own code, in the player's copy (`LEONIDA_GAME_DIR`): each place is in the code compared for it, as is
+    /// where the title goes on, and both begin an instruction.
+    #[test]
+    fn the_places_are_the_titles() {
+        let Some(file) = player_copy() else { return };
+        for place in &PLACES {
+            let mut on: Vec<usize> = match &place.answer {
+                Answer::At(at, _) => vec![*at],
+            };
+            on.push(place.at);
+            for (at, code) in place.code {
+                let found = in_file(&file, *at, code.length()).unwrap();
+                assert!(code.is(found), "{at:#x}");
+                let decoder = iced_x86::Decoder::with_ip(64, found, *at as u64, iced_x86::DecoderOptions::NONE);
+                let begins: Vec<usize> = decoder.into_iter().map(|i| i.ip() as usize).collect();
+                on.retain(|on| !begins.contains(on));
+            }
+            // (A stop stands at the end of what is compared: the place after it is the next instruction's.)
+            on.retain(|on| *on != place.at + 1);
+            assert!(on.is_empty(), "{on:#x?}");
+        }
+    }
+
+    /// Goes to `at` with nothing in `rax`, as the lookup does after its last question; its own end takes the stack back
+    /// and returns.
+    #[unsafe(naked)]
+    extern "system" fn kind_from(_at: usize) -> u32 {
+        core::arch::naked_asm!("push rsi", "push rdi", "sub rsp, 0x28", "xor eax, eax", "jmp rcx")
+    }
+
+    /// The title's own lookup of a kind, from the player's copy, really reads through nothing and really goes on,
+    /// through the handler the game runs with. In a process of its own, as the handler stays.
+    #[test]
+    fn the_title_s_own_lookup_goes_on_through_the_handler() {
+        const CHILD: &str = "LEONIDA_TEST_FAULT_GUARD";
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc,
+        };
+        let Some(file) = player_copy() else { return };
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&child.stdout).into_owned();
+            assert!(child.status.success() && said.contains("went on"), "{said}{}", String::from_utf8_lossy(&child.stderr));
+            return;
+        }
+        // SAFETY: room for an image of which the pages with this place alone are there; the title's code in them.
+        let base = unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 0x600_0000, MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            for (at, code) in place(0x56_edab).code {
+                let page = (base + at) & !0xfff;
+                assert!(!VirtualAlloc(page as *const _, 0x2000, MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null());
+                let there = in_file(&file, *at, code.length()).unwrap();
+                std::ptr::copy_nonoverlapping(there.as_ptr(), (base + at) as *mut u8, there.len());
+            }
+            base
+        };
+        crate::crash::report_crashes();
+        assert!(enable_title_faults(crate::hooks::BUILD_1_0_2_1, base, "").0);
+        assert_eq!((kind_from(base + 0x56_edab), kind_from(base + 0x56_edab)), (0xff, 0xff), "none");
+        assert!(title_fault_notice().is_some_and(|said| said.contains("(kind, title+0x56edab, 2 times)")));
+        assert!(title_fault_notice().is_none(), "nothing new");
+        println!("went on");
+    }
+}

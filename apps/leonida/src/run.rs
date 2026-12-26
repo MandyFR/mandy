@@ -215,6 +215,8 @@ pub fn run(
     // Every thread's stack when the title stops for good (the stall observer).
     leonida_hle::modules::d3d12x::stacks_at_stall(leonida_loader::dump_stacks);
     script_guard(&hash, image.base());
+    fault_guard(&hash, image.base());
+    leonida_hle::modules::d3d12x::notices_from(guards_notice);
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
@@ -345,10 +347,35 @@ fn script_guard(hash: &str, base: usize) {
     if !leonida_core::switch::on_by_default("LEONIDA_SCRIPT_GUARD") {
         tracing::info!("script guard: off (LEONIDA_SCRIPT_GUARD)");
     } else if leonida_loader::enable_script_guard(hash, base) {
-        leonida_hle::modules::d3d12x::notices_from(leonida_loader::script_guard_notice);
         tracing::info!("script guard: on, for two known crashes of the story's missions");
     } else {
         tracing::info!("script guard: none for this build");
+    }
+}
+
+/// `LEONIDA_FAULT_GUARD` (on): places of the title that read through nothing go on with the title's own answer for it.
+fn fault_guard(hash: &str, base: usize) {
+    if !leonida_core::switch::on_by_default("LEONIDA_FAULT_GUARD") {
+        tracing::info!("fault guard: off (LEONIDA_FAULT_GUARD)");
+        return;
+    }
+    let skip = std::env::var("LEONIDA_FAULT_GUARD_SKIP").unwrap_or_default();
+    let (on, unknown) = leonida_loader::enable_title_faults(hash, base, &skip);
+    if !unknown.is_empty() {
+        tracing::warn!("fault guard: LEONIDA_FAULT_GUARD_SKIP names no place {}", unknown.join(", "));
+    }
+    if on {
+        tracing::info!(left_alone = skip, "fault guard: on, for known crashes of the title's own code");
+    } else {
+        tracing::info!("fault guard: none for this build");
+    }
+}
+
+/// What both guards have to say; their handlers only count.
+fn guards_notice() -> Option<String> {
+    match (leonida_loader::script_guard_notice(), leonida_loader::title_fault_notice()) {
+        (Some(script), Some(fault)) => Some(format!("{script}; {fault}")),
+        (script, fault) => script.or(fault),
     }
 }
 
