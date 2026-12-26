@@ -67,6 +67,7 @@ pub(super) fn install() {
 
 /// The process is about to end, for the code at `at` crashed. What was handed in to be saved still goes to disk, and nothing goes on shaking.
 fn crashed(at: usize) {
+    within(Duration::from_secs(1), || leonida_native_usual::last_step("a report goes to the crash log"));
     // (The thread that ends the game only looks at the clock. What the others wait for is what one wants to know.)
     if STOOD_STILL.contains(&at.wrapping_sub(super::base())) {
         within(Duration::from_secs(4), stood_still);
@@ -143,6 +144,7 @@ fn end_then(why: &str, then: impl FnOnce() + Send + 'static) {
         return;
     }
     tracing::info!("the game ends: {why}");
+    leonida_native_usual::last_step(&format!("the end: {why}"));
     crate::render::streamline::ended_in_good_order();
     // (Not on the thread that asks: the engine may wait for that one while it puts itself aside.)
     let end = move || {

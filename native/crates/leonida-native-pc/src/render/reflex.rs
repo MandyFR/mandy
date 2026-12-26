@@ -428,6 +428,8 @@ extern "system" fn ticking(state: usize) -> usize {
     tick_begins();
     let done = super::tick::timed(|| original(state));
     tick_ends();
+    // (What leaving the game asks of it, on this thread of its.)
+    leonida_native_usual::updated();
     done
 }
 
@@ -463,6 +465,11 @@ pub unsafe fn install(base: usize, hooks: &'static Hooks) {
             tracing::warn!("Reflex: {what} at +{:#x}: {e}", f.rva);
         }
     }
+}
+
+/// Whether [`ticking`] is in place.
+pub fn sees_updates() -> bool {
+    TICKING.load(Acquire) != 0
 }
 
 #[cfg(test)]

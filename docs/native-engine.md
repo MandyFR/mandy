@@ -74,6 +74,16 @@ that file the game plays, stutters at first, and knows more at the next start.
 | `<data>\7952987A\saves`, `storage` | the same saves as the usual engine. Only one of the two can have them open |
 | `<data>\7952987A\saves-before-native\saves-<date>` | the saves as they were before a start with this engine, copied when they are not those of the newest copy: the very first copy, and the five newest. Without a copy this engine does not start. The launcher lists them with the others, to put one back |
 
+## The game itself, mods
+
+What the usual engine does to the game itself, picture aside, is done here too, from the same source (`native/crates/leonida-native-usual`, whose `build.rs` takes the
+files of `apps/leonida/src` and `crates/leonida-hle/src`): its fixes of the game's crashes and faults, each with the switch it has there (`LEONIDA_USUAL_FIXES=0`
+leaves all out), « Quit game » in the pause menu (`LEONIDA_QUIT_ENTRY`), and where the photos of the game's camera go (`LEONIDA_PHOTO_DIR`, `LEONIDA_PHOTOS`).
+
+Mods are looked for in the same folders. Lua mods have all they have with the usual engine ([lua-modding.md](lua-modding.md)) but `dlss_sharpness` and `panel`.
+`.dll` and `.asi` files are loaded once this engine is in place. One that changes a function of the game's which this engine does itself has no effect there: the log
+names the mod and the function. A loader that works as `winmm.dll` beside `leonida.exe` is not loaded.
+
 ## Measuring
 
 The log has, every five seconds: `… fps, … ms a frame, the longest … ms`, with what the game has of the card's memory, what Windows
@@ -99,6 +109,6 @@ F3 shows how the game runs, as with the usual engine. `LEONIDA_NATIVE_SCENE=<fil
 
 ## What it does not have
 
-Multiplayer, mods, Lua, achievements, the usual engine's picture fixes, and any version of the game but 1.0.2.1. The F1 menu is Mandy's; what this engine cannot do
+Multiplayer, achievements, the usual engine's picture fixes, and any version of the game but 1.0.2.1. The F1 menu is Mandy's; what this engine cannot do
 yet is grey there and says so (`native/crates/leonida-native-menu/src/does.rs` has the list, with what is missing).
 Add-ons the player owns on a console are not recognised: the game is told there are none.

@@ -281,6 +281,7 @@ pub(crate) fn next() -> Keys {
     if used.is_some() || !down.is_empty() {
         touched_a_pad();
     }
+    let down = down.or(crate::beside::held_for_it());
     pointer::frame(window, out, reader.out, used.is_some());
     let passed = reader.keys.pass(out, flight::keys(out, down));
     if out || reader.out {
