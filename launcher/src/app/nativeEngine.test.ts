@@ -50,7 +50,7 @@ describe('the choice of the engine on PLAY', () => {
     expect(within(choice).getByRole('radio', { name: 'Classic' })).toBeChecked()
     await user.click(native)
     const box = await screen.findByRole('dialog')
-    expect(box).toHaveTextContent('No multiplayer yet')
+    expect(box).toHaveTextContent('No multiplayer and no mods yet')
     expect(box).toHaveTextContent('11 GB free')
     expect(box).toHaveTextContent('C:\\Example\\Data\\7952987A\\saves-before-native')
     expect(stores.engine.native).toBe(false)
@@ -61,7 +61,7 @@ describe('the choice of the engine on PLAY', () => {
     await user.click(await screen.findByRole('button', { name: 'Switch to native' }))
     expect(stores.engine.native).toBe(true)
     expect(native).toBeChecked()
-    expect(choice).toHaveTextContent('No multiplayer yet')
+    expect(choice).toHaveTextContent('No multiplayer and no mods yet')
   })
 })
 

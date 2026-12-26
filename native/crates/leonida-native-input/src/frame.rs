@@ -149,6 +149,7 @@ struct Reader {
     bound: Router,
     gate: Gate,
     beside: crate::beside::Turn,
+    situation: crate::situations::Turn,
     buttons: Kept,
     keys: Kept,
     /// Something of ours had the input in the frame before.
@@ -178,6 +179,7 @@ impl Reader {
             bound: Router::default(),
             gate: Gate::default(),
             beside: Default::default(),
+            situation: Default::default(),
             buttons: Kept::default(),
             keys: Kept::default(),
             out: false,
@@ -265,7 +267,8 @@ pub(crate) fn next() -> Keys {
         menumouse::on_pad_activity();
         reader.pad_used = true;
     }
-    let mut pad = flight::pad(reader.game_pad(out, all));
+    let games = reader.game_pad(out, all);
+    let mut pad = flight::pad(reader.situation.pad(&all, games, out));
     if let Some(told) = crate::aim::told() {
         (told.stick)(pad.right_x, pad.right_y, crate::vehicle::seat() != crate::vehicle::Seat::None);
     }

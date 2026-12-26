@@ -2053,10 +2053,12 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
     }
     // SAFETY: the title's slot, holding what `create_context` wrote.
     let ctx = if context.is_null() { std::ptr::null_mut() } else { unsafe { context.read() } };
+    let mut by_dlss = upscaler_of(TAKEN.load(Relaxed)) == DLSS;
     if !ctx.is_null() {
         // SAFETY: made by `create_context`, alive until the title destroys
         // it.
         let ctx = unsafe { &*ctx.cast::<Context>() };
+        by_dlss = ctx.fsr.get().is_none() && ctx.xess().is_none();
         if let Some(fsr) = ctx.fsr.get()
             && let Some(code) = crate::fsr::query(fsr, desc)
         {
@@ -2079,7 +2081,7 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            let count = phase_count(render, display);
+            let count = phase_count(render, display).max(least_phases(by_dlss, crate::rr::wanted()));
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -2129,6 +2131,18 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
 fn phase_count(render: u32, display: u32) -> i32 {
     let phases = (8 * u128::from(display).pow(2)).div_ceil(u128::from(render).pow(2));
     i32::try_from(phases).unwrap_or(i32::MAX)
+}
+
+/// The fewest jitter phases, whatever the ratio: NVIDIA asks for 16 at least with DLSS (DLSS Programming Guide 310.6.0,
+/// section 2.2; the ratio gives 8 at DLAA) and for 32 at least with Ray Reconstruction (its Integration Guide, section 3.6;
+/// 18 at Quality). The others name none.
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+fn least_phases(by_dlss: bool, ray_reconstruction: bool) -> i32 {
+    match (by_dlss, ray_reconstruction) {
+        (false, _) => 1,
+        (true, false) => 16,
+        (true, true) => 32,
+    }
 }
 
 fn once_unknown(call: &str, kind: u64) {
@@ -3327,6 +3341,17 @@ fn feature_render(max_render: [u32; 2], render: [u32; 2], output: [u32; 2]) -> [
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dlss_gets_as_many_jitter_phases_as_nvidia_asks_for() {
+        use super::{least_phases, phase_count};
+        let told = |render, dlss, rr| phase_count(render, 2560).max(least_phases(dlss, rr));
+        // DLAA, Quality, Performance: the others, DLSS, Ray Reconstruction.
+        for (render, counts) in [(2560, [8, 16, 32]), (1707, [18, 18, 32]), (1280, [32, 32, 32])] {
+            assert_eq!([told(render, false, false), told(render, true, false), told(render, true, true)], counts, "{render}");
+            assert_eq!(told(render, false, true), counts[0], "Ray Reconstruction left on beside another upscaler");
+        }
+    }
+
     #[test]
     fn jitter_phases_are_rounded_up_as_nvidia_lists_them() {
         use super::phase_count;

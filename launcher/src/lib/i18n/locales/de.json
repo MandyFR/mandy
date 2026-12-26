@@ -2220,7 +2220,7 @@
   "settings.paths.engine.option.usual": "Klassisch",
   "native.cost": "Der erste Start bereitet das Spiel für Ihre Karte vor: 23 Minuten auf unserer RTX 4070 Laptop. Er belegt etwa 4 GB und verlangt 11 GB freien Platz. Ein neuer Grafiktreiber lässt einen Teil davon neu erstellen.",
   "native.crashed": "Die native Engine wurde unerwartet beendet",
-  "native.lacks": "Noch kein Mehrspielermodus, keine Mods, kein Trainer-Menü (F4), und das F1-Menü ist nicht vollständig.",
+  "native.lacks": "Noch kein Mehrspielermodus und keine Mods. Die Menüs F1 und F4 sollten funktionieren, wurden mit dieser Engine aber noch nicht im Spiel gesehen; einige Einstellungen in F1 sind ausgegraut.",
   "native.off": "Zurück zur klassischen Engine",
   "native.row.choice": "Die native Engine hat diese Auswahl nicht: Sie nimmt ihren Standardwert.",
   "native.row.none": "Bewirkt mit der nativen Engine noch nichts.",
@@ -2243,5 +2243,5 @@
   "settings.paths.engine.label": "Engine, die SPIELEN startet",
   "setup.saves.before_native": "Vor der nativen Engine, {when}",
   "setup.saves.native_copy": "Vor der nativen Engine",
-  "native.row.ps5_pro": "Die native Engine übernimmt davon Upscaler und Bildrate, mit dem Bild einer Series X."
+  "native.row.ps5_pro": "Auch mit der nativen Engine sollte es das Bild der PS5 Pro geben, im Spiel gesehen wurde es aber noch nicht."
 }

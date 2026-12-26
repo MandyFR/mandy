@@ -69,8 +69,8 @@ that file the game plays, stutters at first, and knows more at the next start.
 | `<cache>\native\program` | `leonida-native-game.exe`, `render.pack`: **made of the player's own game. Never to be shared, zipped or uploaded** (`leonida zip-logs` leaves out anything that begins like them) |
 | `<cache>\native\pipelines`, `dstorage`, `images` | what can be made again |
 | `<cache>\native\logs\native.log` | the log |
-| `<data>\7952987A\settings.ini`, `menu_style.ini`, `controls.ini` | the player's settings and keys: the same files as the usual engine's, in its words. F1 writes them whichever engine plays |
-| `<data>\7952987A\native-settings.ini` | what only this engine has a setting for; for everything else `settings.ini` counts |
+| `<data>\7952987A\settings.ini`, `menu_style.ini`, `controls.ini` | the player's settings and keys, for both engines: the launcher and the F1 menu of whichever plays write them, in Mandy's words, and both read them at every start. There is no copy that could go over them |
+| `<data>\7952987A\native-settings.ini` | what only this engine has an option for. What it says of anything Mandy's files have does not count |
 | `<data>\7952987A\saves`, `storage` | the same saves as the usual engine. Only one of the two can have them open |
 | `<data>\7952987A\saves-before-native\saves-<date>` | the saves as they were before a start with this engine, copied when they are not those of the newest copy: the very first copy, and the five newest. Without a copy this engine does not start. The launcher lists them with the others, to put one back |
 
@@ -99,7 +99,8 @@ F3 shows how the game runs, as with the usual engine. `LEONIDA_NATIVE_SCENE=<fil
 
 ## What it does not have
 
-Mods, Lua, achievements, the usual engine's picture fixes, and any version of the game but 1.0.2.1. Playing with friends is there (F1 > Online, [online.md](online.md)), with players of either engine; it has
-not been played with this engine yet. The F1 menu is Mandy's; what this engine cannot do
-yet is grey there and says so (`native/crates/leonida-native-menu/src/does.rs` has the list, with what is missing).
+Mods, Lua, achievements, the usual engine's picture fixes, and any version of the game but 1.0.2.1. Playing with friends is there
+(F1 > Online, [online.md](online.md)), with players of either engine; nobody has played so yet. The F1 menu, F3 and the
+trainer (F4) are Mandy's; nobody has seen them in the game with this engine yet. What it cannot do is grey in F1 and says so, and the launcher's rows say the same
+(`native/crates/leonida-native-menu/src/does.rs` has the list, with what is missing).
 Add-ons the player owns on a console are not recognised: the game is told there are none.

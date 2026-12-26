@@ -193,6 +193,11 @@ fn name(end: &Ending) -> (String, String) {
                 let of = if compiler { ", NVIDIA's shader compiler" } else { "" };
                 (format!("crash:{module}+{offset}"), format!("Crash {said} in {module}+0x{offset}{of}"))
             }
+            // Windows' own code ended the program for somebody it does not name (`abort`): the same end as with no place.
+            None if code == Some(0xC000_0409) => match place(at) {
+                Some((module, offset)) => ("exit:c0000409".to_owned(), format!("Ended with 0xc0000409 in {module}+0x{offset}")),
+                None => ("exit:c0000409".to_owned(), "Ended with 0xc0000409".to_owned()),
+            },
             // Nowhere with a name: the address changes at every start.
             None => (format!("crash:{}", key(said.trim_start_matches("0x"))), format!("Crash {said}")),
         };
@@ -524,6 +529,13 @@ mod tests {
         let hung = crash(Ending { code: Some(0x887A_0005_u32 as i32), removed: why, ..Ending::default() });
         assert_eq!(hung, named("gpu:887a0005:887a0006", "Graphics device lost: DXGI_ERROR_DEVICE_HUNG (0x887A0006)"));
         assert_eq!(code(0xC000_0409), named("exit:c0000409", "Ended with 0xc0000409"));
+        // With the place Windows wrote down: a library's or a driver's is the bug, its own is told and keeps the name.
+        let at = |place: &str| {
+            let fault = Some(format!("unhandled exception 0xc0000409 at {place} (read in Windows' own log)"));
+            crash(Ending { code: Some(0xC000_0409_u32 as i32), fault, ..Ending::default() })
+        };
+        assert_eq!(at("sl.dlss_g.dll+0x4a2f0"), named("crash:sl.dlss_g.dll+4a2f0", "Crash 0xc0000409 in sl.dlss_g.dll+0x4a2f0"));
+        assert_eq!(at("ucrtbase.dll+0x7286e"), named("exit:c0000409", "Ended with 0xc0000409 in ucrtbase.dll+0x7286e"));
         assert_eq!(code(3), named("exit:3", "Ended with exit code 3"));
         assert_eq!(crash(Ending::default()), named("exit:none", "Ended with exit code none"));
         let error = Ending { code: Some(1), error: Some(r"Error: opening D:\Games\x.rpf: 3 of 5".into()), ..Ending::default() };

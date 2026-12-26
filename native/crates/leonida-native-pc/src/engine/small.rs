@@ -2,7 +2,6 @@
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
 
 use leonida_native_game::hooks::{Function, Hooks};
-use leonida_native_game::settings::ScreenEffect;
 
 /// So many levels coarser than the engine asks for are the textures of the files.
 static COARSER: AtomicU32 = AtomicU32::new(0);
@@ -153,19 +152,6 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
         super::change(base, turn.rva, turn.old, turn.new, "the camera's turn")?;
         reflections(base)?;
         probes::install(base)?;
-    }
-    if !crate::settings::screen_effect_kept(ScreenEffect::AimVignette) {
-        // The dark edges when the player aims or moves fast: both jumps around them are always taken. (origin: NOTICE.md)
-        let edges = super::known(hooks.aim_vignette.as_ref(), "the dark edges")?;
-        for (jump, (rva, code)) in edges.jumps().into_iter().zip(edges.guards) {
-            // SAFETY: the engine's code, which nobody runs yet.
-            if unsafe { std::slice::from_raw_parts((base + rva) as *const u8, code.len()) } != code {
-                return Err(format!("the engine: the dark edges at +{rva:#x} are others"));
-            }
-            let old = &code[code.len() - 2..];
-            // SAFETY: by contract: `jne` becomes `jmp` to the same place.
-            unsafe { super::change(base, jump, old, &[0xEB, old[1]], "the dark edges") }?;
-        }
     }
     Ok(())
 }

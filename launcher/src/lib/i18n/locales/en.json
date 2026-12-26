@@ -2220,7 +2220,7 @@
   "settings.paths.engine.option.usual": "Classic",
   "native.cost": "The first start prepares the game for your card: 23 minutes on our RTX 4070 laptop. It keeps about 4 GB on the drive, and asks for 11 GB free. A new graphics driver has part of it made again.",
   "native.crashed": "The native engine crashed",
-  "native.lacks": "No multiplayer yet, no mods, no trainer menu (F4), and not all of the F1 menu.",
+  "native.lacks": "No multiplayer and no mods yet. The F1 and F4 menus should work, but nobody has seen them in the game with this engine yet; some F1 settings are greyed out.",
   "native.off": "Back to Classic",
   "native.row.choice": "The native engine does not have this choice: it uses its own default.",
   "native.row.none": "Does nothing with the native engine yet.",
@@ -2243,5 +2243,5 @@
   "settings.paths.engine.label": "Engine PLAY starts",
   "setup.saves.before_native": "Before the native engine, {when}",
   "setup.saves.native_copy": "Before the native engine",
-  "native.row.ps5_pro": "The native engine takes its upscaler and frame rate from it, and the picture of a Series X."
+  "native.row.ps5_pro": "The native engine should give the PS5 Pro picture as well, but nobody has seen it in the game yet."
 }

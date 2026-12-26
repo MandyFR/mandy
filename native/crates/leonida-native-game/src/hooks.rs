@@ -2477,6 +2477,8 @@ const HOOKS: &[Hooks] = &[Hooks {
             // test al, 40h; sete cl; or cl, bl; test cl, 1; jne +43h: SPOTMETER_fast's block.
             (0x49_6b47, &[0xa8, 0x40, 0x0f, 0x94, 0xc1, 0x08, 0xd9, 0xf6, 0xc1, 0x01, 0x75, 0x43]),
         ],
+        blends: [0x49_6ADA, 0x49_6B8B],
+        blend: 0x52A_9890,
     }),
     population: Some(Population {
         // sub rsp, 48h; vmovaps [rsp+30h], xmm7.
@@ -2626,6 +2628,10 @@ pub struct AimVignette {
     /// Offsets in the image of the two blocks' guards, with their bytes, each ending in the
     /// `jne rel8` (`75 xx`) that skips its block when not taken.
     pub guards: [(usize, &'static [u8]); 2],
+    /// Offsets in the image of the two blocks' calls that blend their profile in, and of the function they call:
+    /// `fn(profile, weight: f32, -1)`, whose result neither reads. Without that call nothing of the profile reaches the picture.
+    pub blends: [usize; 2],
+    pub blend: usize,
 }
 
 impl AimVignette {
@@ -2633,6 +2639,12 @@ impl AimVignette {
     pub const fn jumps(&self) -> [usize; 2] {
         let [(aim, a), (fast, f)] = self.guards;
         [aim + a.len() - 2, fast + f.len() - 2]
+    }
+
+    /// The call at one of `blends`, as the title has it.
+    pub const fn call(&self, at: usize) -> [u8; 5] {
+        let [a, b, c, d] = ((self.blend as i64 - at as i64 - 5) as i32).to_le_bytes();
+        [0xE8, a, b, c, d]
     }
 }
 
@@ -2721,6 +2733,10 @@ mod tests {
             assert_eq!(bytes[bytes.len() - 2], 0x75, "a jne rel8");
             assert!(bytes[bytes.len() - 1] < 0x80, "a jump forward, over the block");
             assert_eq!(rva + bytes.len() - 2, jump);
+        }
+        // Each blend lies in the block its guard jumps over.
+        for ((jump, (_, bytes)), blend) in p.jumps().into_iter().zip(p.guards).zip(p.blends) {
+            assert!((jump + 2..jump + 2 + usize::from(bytes[bytes.len() - 1])).contains(&blend), "{blend:#x}");
         }
     }
 

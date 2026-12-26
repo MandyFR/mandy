@@ -227,18 +227,11 @@ fn list(here: &Path, made: &Path) {
     }
 }
 
-/// What the player changed in the usual engine's settings since the last start with this one counts here too, as far as this one has it.
+/// Says what the player set in Mandy that this engine has nothing for yet. (Its settings are Mandy's own files, which the game's process reads itself.)
 fn settings(data: &Path) {
-    match leonida_native_pc::settings::carry(&data.join("settings.ini"), &data.join("native-settings.ini")) {
-        Ok(came) => {
-            if !came.taken.is_empty() {
-                println!("native: taken over from settings.ini: {}", came.taken.join(", "));
-            }
-            if !came.lacking.is_empty() {
-                println!("native: this engine has nothing yet for: {}", came.lacking.join(", "));
-            }
-        }
-        Err(why) => println!("native: the settings stay as they were at the last start: {why}"),
+    let lacking = leonida_native_pc::settings::lacking(data);
+    if !lacking.is_empty() {
+        println!("native: this engine has nothing yet for: {}", lacking.join(", "));
     }
 }
 
@@ -415,11 +408,13 @@ mod tests {
     }
 
     #[test]
-    fn the_first_settings_are_the_other_engines() {
+    fn mandys_settings_are_only_read() {
         let at = Scratch::new("settings");
-        std::fs::write(at.0.join("settings.ini"), "resolution = 1920x1080\n").unwrap();
+        let text = "resolution = 1920x1080\nupscaler = xess\n";
+        std::fs::write(at.0.join("settings.ini"), text).unwrap();
         settings(&at.0);
-        assert!(std::fs::read_to_string(at.0.join("native-settings.ini")).unwrap().contains("resolution = 1920x1080"));
-        assert_eq!(std::fs::read_to_string(at.0.join("settings.ini")).unwrap(), "resolution = 1920x1080\n", "it is only read");
+        assert_eq!(leonida_native_pc::settings::lacking(&at.0), ["upscaler = xess"]);
+        assert_eq!(std::fs::read_to_string(at.0.join("settings.ini")).unwrap(), text);
+        assert_eq!(std::fs::read_dir(&at.0).unwrap().count(), 1, "no copy of them is made");
     }
 }

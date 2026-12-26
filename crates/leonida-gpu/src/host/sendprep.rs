@@ -45,7 +45,7 @@ fn min_weight() -> u64 {
 }
 
 fn threads() -> usize {
-    std::thread::available_parallelism().map_or(8, |n| n.get())
+    leonida_core::processors().map_or(8, |n| n.get())
 }
 
 fn split_max_inflight() -> u64 {

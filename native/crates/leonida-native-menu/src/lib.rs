@@ -23,7 +23,7 @@ mod usual;
 mod view;
 
 pub use controls::Functions;
-pub use does::{given, has_trainer, variables};
+pub use does::{given, has_trainer, lacking, turn_off, variables};
 pub use menu::{Act, Menu, Mouse};
 pub use picture::{Painted, Painter, shade, trainer_picture};
 

@@ -96,8 +96,8 @@ pub fn definitions() -> Vec<Definition> {
             default_detail: def.target.layer_default(),
             advanced: def.page == Page::Untested,
             launch_only: def.at_launch(),
-            native: native::taken_as(def.key, DEFAULT).map(|_| {
-                def.choices.iter().map(|choice| choice.text).filter(|&choice| native::taken_as(def.key, choice).is_some()).collect()
+            native: native::usual_does(def.key, DEFAULT).then(|| {
+                def.choices.iter().map(|choice| choice.text).filter(|&choice| native::usual_does(def.key, choice)).collect()
             }),
         })
         .collect()
@@ -507,11 +507,11 @@ mod tests {
     fn what_the_native_engine_makes_of_a_setting_is_told() {
         let all = definitions();
         let native = |key: &str| all.iter().find(|def| def.key == key).unwrap().native.clone();
-        assert_eq!(native("trainer"), None);
-        assert_eq!(native(NEURAL_RENDERING), None, "it has the option, and nothing behind it");
+        assert_eq!(native("trainer").as_deref(), Some(&["off", "on"][..]));
+        assert_eq!([native(NEURAL_RENDERING), native("color_cine"), native("frame_pacer")], [None, None, None]);
         assert_eq!(native("dlss_rr").as_deref(), Some(&["off", "on"][..]), "under another name there");
-        assert_eq!(native("upscaler").as_deref(), Some(&["off", "dlss", "fsr", "xess"][..]));
-        assert_eq!(native("frame_generator").as_deref(), Some(&["dlss", "fsr", "xefg"][..]));
+        assert_eq!(native("upscaler").as_deref(), Some(&["off", "dlss", "fsr"][..]), "XeSS is a name there, and nothing behind it");
+        assert_eq!(native("frame_generator").as_deref(), Some(&["dlss", "fsr"][..]));
         for key in ["resolution", "frame_rate", "frame_generation", "upscaler_mode", "reflex", "hdr", "texture_detail"] {
             assert!(native(key).is_some_and(|choices| choices.len() > 1), "{key}");
         }

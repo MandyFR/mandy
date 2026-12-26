@@ -2220,7 +2220,7 @@
   "settings.paths.engine.option.usual": "Clásico",
   "native.cost": "El primer inicio prepara el juego para tu tarjeta: 23 minutos en nuestra RTX 4070 de portátil. Guarda unos 4 GB en la unidad y pide 11 GB libres. Un controlador gráfico nuevo hace repetir una parte.",
   "native.crashed": "El motor nativo se cerró de forma inesperada",
-  "native.lacks": "Todavía sin multijugador, sin mods, sin el menú del trainer (F4) y sin todo el menú F1.",
+  "native.lacks": "Todavía sin multijugador ni mods. Los menús F1 y F4 deberían funcionar, pero aún no se han visto en el juego con este motor; algunos ajustes de F1 aparecen en gris.",
   "native.off": "Volver al motor clásico",
   "native.row.choice": "El motor nativo no tiene esta opción: usa su valor predeterminado.",
   "native.row.none": "Todavía no hace nada con el motor nativo.",
@@ -2243,5 +2243,5 @@
   "settings.paths.engine.label": "Motor que inicia JUGAR",
   "setup.saves.before_native": "Antes del motor nativo, {when}",
   "setup.saves.native_copy": "Antes del motor nativo",
-  "native.row.ps5_pro": "El motor nativo toma de él el reescalado y la tasa de fotogramas, con la imagen de una Series X."
+  "native.row.ps5_pro": "Con el motor nativo también debería verse la imagen de PS5 Pro, pero aún no se ha visto en el juego."
 }

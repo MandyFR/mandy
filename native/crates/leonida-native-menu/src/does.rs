@@ -31,6 +31,9 @@ pub enum Pad {
     Haptics,
     /// What an extra button presses, by its name in `bind_<name>`: 0 nothing, else 1 to 16.
     Extra(&'static str),
+    /// What a button presses instead on foot, at a wheel, in a boat or in the air: 1 to 16, by its name in the menu's file (`pad_drive_l1`). Its own number
+    /// is itself.
+    Instead(&'static str),
 }
 
 /// What comes of a row here.
@@ -62,7 +65,7 @@ const OPTIONS: &[(&str, Does)] = &[
     ("dlss_rr", one(&[("ray_reconstruction", As::Same)])),
     ("raw_reflections", one(&[("rr_raw", As::Same)])),
     ("color_warmth", one(&[("color_temperature", As::Same)])),
-    // (The corners of the picture, its edges, and what comes while aiming, which this engine leaves out at the start only.)
+    // (The corners of the picture, its edges, and what comes while aiming.)
     ("no_vignette", one(&[("vignette", As::Not), ("dark_edges", As::Not), ("aim_vignette", As::Not)])),
     ("no_letterbox", one(&[("cutscene_bars", As::Not)])),
     ("texture_sharpness", one(&[("mip_bias", As::Words(&[("off", "off"), ("soft", "auto-soft"), ("full", "auto")]))])),
@@ -176,8 +179,7 @@ const OF_STARTS: &[(&str, Does, As)] = &[
     ("ds_edge_right_fn", Does::Pad(Pad::Extra("paddle_r2")), As::Same),
 ];
 
-/// The start options this engine has nothing for. (All of a pad's buttons for each way of moving, `pad_*`, are among them: here a button is another one
-/// everywhere.)
+/// The start options this engine has nothing for.
 #[cfg(test)]
 pub(crate) const NOTHING_AT_THE_START: &[&str] = &["controls", "gas_rise_ms", "steadier_sound", "fg_backend", "mfg_unlocker", "advisor", "graphics_preset"];
 
@@ -195,6 +197,9 @@ pub fn of_option(key: &str) -> Does {
 
 /// What comes of a start option, and how its words are said to it.
 pub fn of_start(key: &str) -> (Does, As) {
+    if let Some(start) = STARTS.iter().find(|s| s.key == key && key.starts_with("pad_")) {
+        return (Does::Pad(Pad::Instead(start.key)), As::Same);
+    }
     OF_STARTS.iter().find(|(of, ..)| *of == key).map_or((Does::Nothing, As::Same), |&(_, does, r#as)| (does, r#as))
 }
 
@@ -305,6 +310,37 @@ pub fn given(settings_ini: &str, menu_style_ini: &str, screen: Option<(u32, u32)
     all
 }
 
+/// Puts this engine's option `key` out of use in the player's files in `data` (off, or at its default where it has no "off"), as the card was lost with it.
+/// Whether they have it: false, it is none of theirs.
+pub fn turn_off(data: &std::path::Path, key: &str) -> Result<bool, String> {
+    let (options, _) = crate::files::Options::open(data.join("settings.ini"));
+    let of = |def: &'static Setting| {
+        let (_, r#as) = settings_of(of_option(def.key), def.key).into_iter().find(|(of, _)| *of == key)?;
+        Some((def, (0..def.choices.len()).find(|&i| told(def, r#as, key, Some(i), None) == Some("off"))))
+    };
+    let these: Vec<_> = SETTINGS.iter().filter_map(of).collect();
+    if !these.is_empty() {
+        options.keep(&these)?;
+        return Ok(true);
+    }
+    let of = |s: &'static crate::usual::Start| settings_of(of_start(s.key).0, s.key).into_iter().find(|(of, _)| *of == key).map(|(_, r#as)| (s, r#as));
+    let Some((start, r#as)) = STARTS.iter().filter(|s| s.store == Store::Menu).find_map(of) else { return Ok(false) };
+    let off = start.values.iter().map(|(word, _)| *word).find(|word| said(key, r#as, word, None) == Some("off"));
+    crate::files::Style::open(data.join("menu_style.ini")).set(start.key, off)?;
+    Ok(true)
+}
+
+/// What `settings.ini` has set that does nothing here, `key = value` each.
+pub fn lacking(settings_ini: &str) -> Vec<String> {
+    let file = crate::file::File::parse(settings_ini);
+    let set = |def: &'static Setting| {
+        let pick = file.entries().filter(|e| e.key == def.key).filter_map(|e| crate::files::choice(def, e.value)).last().flatten()?;
+        let text = def.choices[pick].text;
+        (!native::usual_does(def.key, text)).then(|| format!("{} = {text}", def.key))
+    };
+    SETTINGS.iter().filter_map(set).collect()
+}
+
 /// Whether the player has the trainer on, as `settings.ini` says.
 pub fn has_trainer(settings_ini: &str) -> bool {
     let file = crate::file::File::parse(settings_ini);
@@ -376,7 +412,7 @@ mod tests {
             }
         }
         for start in STARTS {
-            let nothing = NOTHING_AT_THE_START.contains(&start.key) || start.key.starts_with("pad_");
+            let nothing = NOTHING_AT_THE_START.contains(&start.key);
             assert_eq!(nothing, matches!(of_start(start.key).0, Does::Nothing), "{}", start.key);
         }
         assert!(NOTHING.iter().all(|(key, why)| SETTINGS.iter().any(|d| d.key == *key) && !why.is_empty()));
@@ -454,6 +490,34 @@ mod tests {
     fn the_trainer_is_on_only_where_the_file_says_so() {
         let files = ["", "trainer = off\n", "; trainer = on\n", "[game]\ntrainer = on\n", "trainer = on\ntrainer = off\n"];
         assert_eq!(files.map(has_trainer), [false, false, false, true, false]);
+    }
+
+    /// The launcher's rows say what does nothing here by the list beside this engine's settings: it is the same as what the menu does.
+    #[test]
+    fn the_launcher_is_told_what_the_menu_does() {
+        for def in SETTINGS {
+            let does = of_option(def.key);
+            assert_eq!(native::usual_does(def.key, "default"), !matches!(does, Does::Nothing), "{}", def.key);
+            for (i, c) in def.choices.iter().enumerate() {
+                let had = !matches!(does, Does::Nothing) && settings_of(does, def.key).iter().all(|&(key, r#as)| told(def, r#as, key, Some(i), None).is_some());
+                assert_eq!(native::usual_does(def.key, c.text), had, "{} = {}", def.key, c.text);
+            }
+        }
+        let there = |(key, values): &(&str, &[&str])| SETTINGS.iter().any(|d| d.key == *key && values.iter().all(|v| d.choices.iter().any(|c| c.text == *v)));
+        assert!(native::USUAL_LACKS.iter().all(there));
+        let set = "upscaler = xess\nupscaler_mode = quality\ncolor_cine = 0.5\nneural_rendering = default\ntrainer = on\n";
+        let mut said = lacking(set);
+        said.sort();
+        assert_eq!(said, ["color_cine = 0.5", "upscaler = xess"]);
+    }
+
+    #[test]
+    fn what_is_turned_off_is_so_in_the_file_that_has_it() {
+        let at = crate::files::Folder::new("turned-off");
+        let read = |name: &str| std::fs::read_to_string(at.0.join(name)).unwrap_or_default();
+        std::fs::write(at.0.join("settings.ini"), "dlss_rr = on\nrt_local_shadows = high ; mine\n").unwrap();
+        assert_eq!(["ray_reconstruction", "rt_local_shadows", "ray_tracing", "pace"].map(|key| turn_off(&at.0, key)), [Ok(true), Ok(true), Ok(true), Ok(false)]);
+        assert_eq!((read("settings.ini").as_str(), read("menu_style.ini").as_str()), ("dlss_rr = off\nrt_local_shadows = default ; mine\n", "ray_tracing = 0\n"));
     }
 
     #[test]
