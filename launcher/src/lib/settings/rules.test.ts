@@ -36,6 +36,7 @@ import {
 } from './rules'
 
 const defaultLaunch: LaunchOptions = {
+  engine: 'usual',
   console: 'series-s',
   resolution: 'default',
   streamBudget: null,

@@ -1,0 +1,100 @@
+import { render, screen, waitFor, within } from '@testing-library/svelte'
+import userEvent from '@testing-library/user-event'
+import { beforeEach, describe, expect, test } from 'vitest'
+import type { ScenarioName } from '../lib/backend/mock/scenarios'
+import { i18n } from '../lib/i18n/index.svelte'
+import { processStatus, testBackend } from '../lib/state/fixtures/testBackend'
+import type { MotionEnv } from '../lib/state/motion.svelte'
+import type { Stores } from '../lib/state/stores'
+import App from './App.svelte'
+
+const env: MotionEnv = {
+  now: () => Date.now(),
+  setTimer: () => () => {},
+  listen: () => () => {},
+  visible: () => true,
+  focused: () => Promise.resolve(true),
+  onFocusChanged: () => Promise.resolve(() => {}),
+  reducedMotion: () => ({ matches: true, onChange: () => () => {} }),
+  minimized: () => Promise.resolve(false),
+  onResized: () => Promise.resolve(() => {}),
+}
+
+let stores: Stores
+
+/** The app on a made-up PC, on PLAY. */
+async function start(scenario: ScenarioName) {
+  const t = testBackend({ scenario })
+  render(App, { backend: t.backend, motionEnv: env, onready: (s: Stores) => void (stores = s) })
+  await screen.findByRole('tablist')
+  await waitFor(() => expect(stores.hardware.current).not.toBeNull())
+  return t
+}
+
+beforeEach(() => {
+  i18n.setLang('en')
+  localStorage.clear()
+})
+
+describe('the choice of the engine on PLAY', () => {
+  test('is not there where the native engine is not', async () => {
+    await start('ready')
+    expect(screen.queryByTestId('engine-choice')).toBeNull()
+  })
+
+  test('is the usual engine first; the native one asks, with what it lacks, its cost and where the saves are', async () => {
+    const user = userEvent.setup()
+    await start('native-offered')
+    const choice = await screen.findByTestId('engine-choice')
+    const native = within(choice).getByRole('radio', { name: 'Native (experimental)' })
+    expect(within(choice).getByRole('radio', { name: 'Usual' })).toBeChecked()
+    await user.click(native)
+    const box = await screen.findByRole('dialog')
+    expect(box).toHaveTextContent('No multiplayer yet')
+    expect(box).toHaveTextContent('11 GB free')
+    expect(box).toHaveTextContent('C:\\Example\\Data\\7952987A\\saves-before-native')
+    expect(stores.engine.native).toBe(false)
+    await user.click(within(box).getByRole('button', { name: 'Keep the usual engine' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(stores.engine.native).toBe(false)
+    await user.click(native)
+    await user.click(await screen.findByRole('button', { name: 'Use the native engine' }))
+    expect(stores.engine.native).toBe(true)
+    expect(native).toBeChecked()
+    expect(choice).toHaveTextContent('No multiplayer yet')
+  })
+})
+
+describe('a game with the native engine chosen', () => {
+  test('played by the usual one says why, once, with the way not to try again', async () => {
+    const user = userEvent.setup()
+    const t = await start('native-ready')
+    const status = processStatus({ kind: 'play', message: 'Game running', nativeUnused: 'the game is running already' })
+    t.emit.status(status)
+    t.emit.status({ ...status, message: '@pipelines 3', done: 1, total: 9 })
+    await screen.findByText('This game is played with the usual engine')
+    expect(stores.notices.items.filter((n) => n.key === 'run.native_unused')).toHaveLength(1)
+    expect(screen.getByText('The game is running already.')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Use the usual engine' }))
+    expect(stores.engine.native).toBe(false)
+    expect(screen.queryByText('This game is played with the usual engine')).toBeNull()
+  })
+
+  test('that ended badly is told as the native engine’s', async () => {
+    const t = await start('native-ready')
+    t.emit.status(processStatus({ kind: 'play', message: 'Game running' }))
+    t.emit.status(
+      processStatus({ kind: 'play', active: false, failed: true, reason: 'fail_fast', message: 'x', native: true }),
+    )
+    await screen.findByText('The native engine stopped unexpectedly')
+    expect(screen.getByRole('button', { name: 'Use the usual engine' })).toBeInTheDocument()
+  })
+})
+
+test('PC SETUP has no row for the usual engine’s shaders while the native one is chosen', async () => {
+  const user = userEvent.setup()
+  await start('native-first')
+  await user.click(screen.getByRole('tab', { name: /^PC Setup/ }))
+  await waitFor(() => expect(screen.getByRole('tab', { name: /^PC Setup/ })).toHaveAttribute('aria-selected', 'true'))
+  expect(screen.queryByRole('button', { name: 'Compile now' })).toBeNull()
+})

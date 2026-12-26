@@ -8,6 +8,7 @@
   import { compileSteps, headlineId, isSummaryScreen, notOpacity } from '../../lib/state/playView'
   import { setupIssues } from '../../lib/state/setupView'
   import PlayButton from '../../lib/ui/PlayButton.svelte'
+  import EngineChoice from './EngineChoice.svelte'
   import FirstRun from './FirstRun.svelte'
   import Headline from './Headline.svelte'
   import Logo from './Logo.svelte'
@@ -124,12 +125,16 @@
     />
   {:else}
     <div class="cta" bind:this={entering}>
+      {#if stores.engine.offered && isSummaryScreen(screen)}
+        <EngineChoice />
+      {/if}
       <StatusLine
         {screen}
         run={shown}
         prepare={prepare.state}
         {problems}
         waiting={control.compileWaits}
+        native={stores.engine.native}
         oncompile={compileOnly}
         onsetup={() => navigate('setup')}
       />

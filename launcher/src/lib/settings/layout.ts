@@ -18,7 +18,7 @@ export type FieldSource =
   | { kind: 'f1'; key: 'skip_intro' }
   | { kind: 'app'; key: AppKey }
   /** A button that does something (no value): the NVIDIA driver profile, the shader cache. */
-  | { kind: 'action'; key: 'nvProfile' | 'clearCache' | 'shortcuts' | 'givenZip' | 'playtime' }
+  | { kind: 'action'; key: 'nvProfile' | 'clearCache' | 'clearNative' | 'shortcuts' | 'givenZip' | 'playtime' }
 
 /** The sources of the rows that are not a settings.rs key. */
 type OwnSource = Exclude<FieldSource, { kind: 'setting' }>
@@ -261,6 +261,25 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
     ]),
   ],
   paths: [
+    // Shown where the native engine's programs are (`EngineStore.offered`).
+    section('engine', 'settings.paths.section.engine', [
+      own(
+        'engine',
+        launch('engine'),
+        'segmented',
+        { label: 'settings.paths.engine.label', hint: 'settings.paths.engine.hint' },
+        {
+          options: [
+            opt('usual', 'settings.paths.engine.option.usual'),
+            opt('native', 'settings.paths.engine.option.native'),
+          ],
+        },
+      ),
+      own('clearNative', action('clearNative'), 'button', {
+        label: 'settings.paths.clearNative.label',
+        hint: 'settings.paths.clearNative.hint',
+      }),
+    ]),
     section('folders', 'settings.paths.section.folders', [
       own('gameDir', path('gameDir'), 'path', {
         label: 'settings.paths.gameDir.label',

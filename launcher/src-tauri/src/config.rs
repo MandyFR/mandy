@@ -45,9 +45,14 @@ pub struct Paths {
 /// as 5, with a warning.
 const WORKERS: std::ops::RangeInclusive<u8> = 5..=8;
 
+/// `LaunchOptions::engine` as it is at first.
+const USUAL_ENGINE: &str = "usual";
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LaunchOptions {
+    /// "usual", or "native": the second engine (native_engine.rs), which only the player's own choice turns on.
+    pub engine: String,
     pub console: String,
     pub resolution: String,
     pub stream_budget: Option<u64>,
@@ -81,6 +86,7 @@ fn default_linux_runner() -> String {
 impl Default for LaunchOptions {
     fn default() -> Self {
         Self {
+            engine: USUAL_ENGINE.into(),
             console: "series-s".into(),
             resolution: DEFAULT.into(),
             stream_budget: None,
@@ -380,6 +386,10 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         let options = &self.launch;
+        ensure!(
+            matches!(options.engine.as_str(), USUAL_ENGINE | crate::native_engine::NATIVE),
+            "Choose an engine"
+        );
         ensure!(
             matches!(options.console.as_str(), "series-x" | "series-s"),
             "Choose a console"

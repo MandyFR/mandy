@@ -10,7 +10,7 @@ import {
   type LayoutSection,
   type SettingsTabId,
 } from '../settings/layout'
-import { graphicsPreset } from '../settings/profile'
+import { PS5_PRO, graphicsPreset } from '../settings/profile'
 import { MENU_PREFIX, advancedValue, f1Choice } from '../settings/rules'
 import type { ThemeId } from './theme'
 
@@ -134,6 +134,22 @@ export function hasPlace(row: LayoutRow, ctx: RowContext): boolean {
   return (
     row.id !== 'sync_interval' || Number(advancedValue(ctx.config.launch.advanced, 'LEONIDA_FRAME_RATE') || 1) === 0
   )
+}
+
+/** The launch options the native engine does not hear of. */
+const NOT_NATIVE: ReadonlySet<string> = new Set(['useMfgUnlocker', 'mfgUnlocker', 'gameDisplay'])
+
+/** What the native engine makes of a row: nothing of the setting, nothing of this choice; null when it takes it. */
+export function nativeLack(row: LayoutRow, value: RowValue, definition: Definition | undefined): MessageId | null {
+  const { source } = row
+  if (source.kind === 'launch') {
+    if (source.key === 'console' && value === PS5_PRO) return 'native.row.ps5_pro'
+    return NOT_NATIVE.has(source.key) ? 'native.row.none' : null
+  }
+  if (source.kind !== 'setting' || definition?.native === undefined) return null
+  if (definition.native === null) return 'native.row.none'
+  const text = typeof value === 'boolean' ? (value ? 'on' : 'off') : String(value)
+  return text === 'default' || definition.native.includes(text) ? null : 'native.row.choice'
 }
 
 /** The state of one row: its value, whether it is at its default and whether a row it depends on greys it out. */

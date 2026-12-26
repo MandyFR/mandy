@@ -18,6 +18,7 @@ mod memory;
 mod message;
 mod mods;
 mod my_reports;
+mod native_engine;
 mod page_file;
 mod partial;
 mod pcsetup;
@@ -181,10 +182,21 @@ struct PrepareStatus {
 async fn prepare_status(state: State<'_, Launcher>, config: Config) -> Reply<PrepareStatus> {
     let base = state.base.clone();
     async_runtime::spawn_blocking(move || {
-        PrepareStatus { state: process::prepare_state_now(&base, &config, stats::Identity::of) }
+        let state = if native_engine::chosen(&config) {
+            native_engine::state(&config)
+        } else {
+            process::prepare_state_now(&base, &config, stats::Identity::of)
+        };
+        PrepareStatus { state }
     })
     .await
     .map_err(|error| error.to_string())
+}
+
+/// The native engine as the window shows it: whether it can be chosen, and what it made on this PC.
+#[tauri::command]
+async fn native_engine(config: Config) -> Reply<native_engine::NativeEngine> {
+    async_runtime::spawn_blocking(move || native_engine::look(&config, dir_size)).await.map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -1321,9 +1333,9 @@ fn open_in_browser(url: &str) -> Result<()> {
 
 /// Mandy's "Clear shader cache": what the game made in the cache folder (translated shaders, pipeline blobs,
 /// precompile marks, its DLL images and DirectStorage cache) goes, the saves and settings stay. Refused while the game
-/// runs, and for a folder that is not a cache ([`folder_to_clear`]).
+/// runs, and for a folder that is not a cache ([`folder_to_clear`]). With `native`, only what the native engine made there.
 #[tauri::command]
-fn clear_shader_cache(state: State<'_, Launcher>, config: config::Config) -> Reply<u64> {
+fn clear_shader_cache(state: State<'_, Launcher>, config: config::Config, native: Option<bool>) -> Reply<u64> {
     let _guard = state.operations.lock().unwrap_or_else(|e| e.into_inner());
     reply((|| {
         anyhow::ensure!(!state.runner.busy(), "Close the game first: its cache is in use.");
@@ -1334,7 +1346,8 @@ fn clear_shader_cache(state: State<'_, Launcher>, config: config::Config) -> Rep
         let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
         #[cfg(not(windows))]
         let profile = std::env::var_os("HOME").map(PathBuf::from);
-        clear_cache(&config, &state.base, profile.as_deref())
+        let entries: &[&str] = if native == Some(true) { &[native_engine::FOLDER] } else { &CACHE_ENTRIES };
+        clear_cache(&config, &state.base, profile.as_deref(), entries)
     })())
 }
 
@@ -1342,14 +1355,15 @@ fn clear_shader_cache(state: State<'_, Launcher>, config: config::Config) -> Rep
 /// DirectStorage's cache, the translated shaders, the pipelines): all that Clear deletes there, in this order. The
 /// shaders and pipelines go last: they are what makes the folder the game's cache ([`folder_to_clear`]), so a Clear
 /// stopped on the way (a file held open) can be done again.
-const CACHE_ENTRIES: [&str; 4] = ["images", "dstorage", "shaders", "pipelines"];
+/// (`native`: the same of the native engine, and the game's program it makes.)
+const CACHE_ENTRIES: [&str; 5] = [native_engine::FOLDER, "images", "dstorage", "shaders", "pipelines"];
 
 /// Empties the cache folder a run uses ([`folder_to_clear`]) of what the game writes there ([`CACHE_ENTRIES`]),
 /// nothing else in it; the bytes freed come back. `base` is the launcher's own folder, `profile` the user folder.
-fn clear_cache(config: &config::Config, base: &Path, profile: Option<&Path>) -> anyhow::Result<u64> {
+fn clear_cache(config: &config::Config, base: &Path, profile: Option<&Path>, entries: &[&str]) -> anyhow::Result<u64> {
     let Some(cache) = folder_to_clear(config, base, profile)? else { return Ok(0) };
     let mut freed = 0u64;
-    for name in CACHE_ENTRIES {
+    for name in entries {
         let path = cache.join(name);
         let meta = match fs::symlink_metadata(&path) {
             Ok(meta) => meta,
@@ -1445,7 +1459,7 @@ fn folder_to_clear(config: &config::Config, base: &Path, profile: Option<&Path>)
         return Ok(None);
     }
     anyhow::ensure!(
-        holds("shaders") || holds("pipelines"),
+        holds("shaders") || holds("pipelines") || cache.join(native_engine::FOLDER).join("program").is_dir(),
         "The cache folder has no shaders or pipelines folder, so it is not the game's cache: nothing was deleted."
     );
     Ok(Some(cache))
@@ -1614,6 +1628,7 @@ fn main() {
             hardware_info,
             launcher_stats,
             prepare_status,
+            native_engine,
             check_path,
             save_config,
             load_settings,
@@ -1793,7 +1808,7 @@ mod tests {
         let mut config = Config::default();
         config.paths.cache_dir = configured.clone();
         config.launch.advanced = format!("LEONIDA_CACHE_DIR={}", typed.display());
-        assert_eq!(clear_cache(&config, Path::new(""), None).unwrap(), 4);
+        assert_eq!(clear_cache(&config, Path::new(""), None, &CACHE_ENTRIES).unwrap(), 4);
         assert!(fs::read_dir(&typed).unwrap().next().is_none(), "the typed folder is emptied");
         assert!(configured.join("shaders").join("a.bin").is_file(), "the configured folder is left as it is");
     }
@@ -1878,7 +1893,7 @@ mod tests {
         fs::create_dir_all(layout.at("shaders")).unwrap();
         let mut config = layout.config.clone();
         config.launch.advanced = format!("LEONIDA_CACHE_DIR={}", layout.at("x").join("..").display());
-        assert!(clear_cache(&config, &layout.at("Launcher"), Some(&layout.at("Profile"))).is_err());
+        assert!(clear_cache(&config, &layout.at("Launcher"), Some(&layout.at("Profile")), &CACHE_ENTRIES).is_err());
         assert!(layout.at("Games/GTA6").join(config::GAME_EXE).is_file());
         assert!(layout.at("Mandy/data/7952987A/save.dat").is_file());
         assert!(layout.at("shaders").is_dir());
@@ -2035,7 +2050,7 @@ mod tests {
         }
         let mut config = layout.config.clone();
         config.launch.advanced = format!("LEONIDA_CACHE_DIR={}", layout.at("Photos").display());
-        let error = clear_cache(&config, &layout.at("Launcher"), Some(&layout.at("Profile"))).unwrap_err();
+        let error = clear_cache(&config, &layout.at("Launcher"), Some(&layout.at("Profile")), &CACHE_ENTRIES).unwrap_err();
         assert_eq!(
             error.to_string(),
             "The cache folder has no shaders or pipelines folder, so it is not the game's cache: nothing was deleted."
@@ -2067,7 +2082,7 @@ mod tests {
             .unwrap();
         assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
         assert!(layout.at("Mandy/cache/pipelines/keep.dat").is_file(), "the junction leads to the file");
-        let freed = clear_cache(&layout.config, &layout.at("Launcher"), Some(&layout.at("Profile"))).unwrap();
+        let freed = clear_cache(&layout.config, &layout.at("Launcher"), Some(&layout.at("Profile")), &CACHE_ENTRIES).unwrap();
         assert!(fs::symlink_metadata(&link).is_err(), "the junction is gone");
         assert!(layout.at("Outside/keep.dat").is_file(), "what it pointed to stays");
         assert_eq!(freed, 12, "shaders, images and dstorage, 4 bytes each; nothing behind the junction");
@@ -2084,7 +2099,7 @@ mod tests {
         let clear = |typed: &Path| {
             let mut config = layout.config.clone();
             config.launch.advanced = format!("LEONIDA_CACHE_DIR={}", typed.display());
-            clear_cache(&config, &layout.at("Launcher"), Some(&layout.at("Profile")))
+            clear_cache(&config, &layout.at("Launcher"), Some(&layout.at("Profile")), &CACHE_ENTRIES)
         };
         let error = clear(&layout.at("bad<name")).unwrap_err().to_string();
         assert!(error.starts_with("The cache folder could not be read ("), "{error}");
@@ -2106,7 +2121,7 @@ mod tests {
     fn a_clear_stopped_by_a_held_file_can_be_done_again() {
         use std::os::windows::fs::OpenOptionsExt;
         let layout = Layout::new();
-        let clear = || clear_cache(&layout.config, &layout.at("Launcher"), Some(&layout.at("Profile")));
+        let clear = || clear_cache(&layout.config, &layout.at("Launcher"), Some(&layout.at("Profile")), &CACHE_ENTRIES);
         let held = fs::OpenOptions::new().read(true).share_mode(0).open(layout.at("Mandy/cache/images/a.bin")).unwrap();
         let error = clear().unwrap_err().to_string();
         drop(held);
@@ -2122,7 +2137,7 @@ mod tests {
     #[test]
     fn clear_deletes_only_what_the_game_writes_in_its_cache() {
         let layout = Layout::new();
-        let freed = clear_cache(&layout.config, &layout.at("Launcher"), Some(&layout.at("Profile"))).unwrap();
+        let freed = clear_cache(&layout.config, &layout.at("Launcher"), Some(&layout.at("Profile")), &CACHE_ENTRIES).unwrap();
         assert_eq!(freed, 16);
         let left: Vec<String> = fs::read_dir(layout.at("Mandy/cache"))
             .unwrap()
@@ -2132,6 +2147,25 @@ mod tests {
         assert_eq!(left.len(), 2, "{left:?}");
         assert!(layout.at("Mandy/cache/keep/a.bin").is_file());
         assert!(layout.at("Mandy/cache/notes.txt").is_file());
+    }
+
+    /// The native engine's part goes alone when asked, and with the rest otherwise. A folder only it wrote in is a cache too.
+    #[test]
+    fn what_the_native_engine_made_is_cleared_alone_or_with_the_rest() {
+        let layout = Layout::new();
+        let made = layout.at("Mandy/cache/native/program");
+        let make = || {
+            fs::create_dir_all(&made).unwrap();
+            fs::write(made.join("render.pack"), b"12345").unwrap();
+        };
+        let clear = |entries: &[&str]| clear_cache(&layout.config, &layout.at("Launcher"), Some(&layout.at("Profile")), entries).unwrap();
+        make();
+        assert_eq!(clear(&[native_engine::FOLDER]), 5);
+        assert!(!layout.at("Mandy/cache/native").exists() && layout.at("Mandy/cache/shaders/a.bin").is_file());
+        make();
+        assert_eq!(clear(&CACHE_ENTRIES), 16 + 5);
+        make();
+        assert_eq!(clear(&CACHE_ENTRIES), 5);
     }
 
     /// The `prepare_status` command answers through `process::prepare_state_now`, which the process tests cover (it

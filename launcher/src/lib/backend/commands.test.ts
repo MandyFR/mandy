@@ -237,6 +237,12 @@ const rows: Row[] = [
     method: 'clearShaderCache',
     run: (c) => c.clearShaderCache(config),
     command: 'clear_shader_cache',
+    args: { config, native: false },
+  },
+  {
+    method: 'nativeEngine',
+    run: (c) => c.nativeEngine(config),
+    command: 'native_engine',
     args: { config },
   },
   {
@@ -321,7 +327,7 @@ describe('commands', () => {
   test('the table covers every command exactly once', () => {
     expect(rows.map((r) => r.command).sort()).toEqual([...COMMAND_NAMES].sort())
     expect(new Set(rows.map((r) => r.method)).size).toBe(rows.length)
-    expect(COMMAND_NAMES).toHaveLength(68)
+    expect(COMMAND_NAMES).toHaveLength(69)
   })
 
   test.each(rows)('$method sends $command with the exact arguments', async (row) => {

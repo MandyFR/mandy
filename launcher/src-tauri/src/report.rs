@@ -102,6 +102,8 @@ pub enum Sent {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Crash {
     kind: Kind,
+    /// The native engine played.
+    native: bool,
     end: Ending,
 }
 
@@ -132,7 +134,12 @@ impl Crash {
     /// and a game of another version.
     pub fn of(kind: Kind, end: Ending) -> Option<Self> {
         let refused = end.code == Some(78) || end.error.as_deref().is_some_and(|error| error.contains(". Nothing was prepared. ("));
-        (kind != Kind::Profile && !refused).then_some(Self { kind, end })
+        (kind != Kind::Profile && !refused).then_some(Self { kind, native: false, end })
+    }
+
+    /// The same, of a game the native engine played.
+    pub fn by_native(self, native: bool) -> Self {
+        Self { native, ..self }
     }
 
     /// The driver's shader compiler crashed, at one of the places known for it.
@@ -161,6 +168,11 @@ impl Crash {
                 bug.insert_str(0, "prepare-");
             }
             title.insert_str(0, "Preparing shaders: ");
+        }
+        if self.native {
+            // Another program than the usual engine: the same place in it, or in the driver, is another bug.
+            bug.insert_str(0, "native-");
+            title.insert_str(0, "Native engine: ");
         }
         bug.truncate(MAX_BUG);
         (bug, plain(&private.scrub(&title), MAX_TITLE, false))
