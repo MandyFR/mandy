@@ -7,6 +7,7 @@ import type {
   GameFilesProgress,
   LauncherStats,
   LogLine,
+  ModLook,
   ModProgress,
   ModsReport,
   Package,
@@ -15,7 +16,7 @@ import type {
   UpdateProgress,
 } from '../types'
 import type { WindowControls } from '../window'
-import { catalogueMods, sampleMods, settle } from './mods'
+import { catalogueMods, lookAt, sampleMods, settle } from './mods'
 import { isScenarioName, scenarios, type ScenarioName, type StatusStep } from './scenarios'
 
 /**
@@ -146,6 +147,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
   let packages: Package[] = scenario.packages
   let settings = scenario.settings
   let mods: ModsReport = options.mods ? catalogueMods(options.mods) : sampleMods()
+  let looked: ModLook | null = null
   // 14 h 32 min.
   let played = 52379
 
@@ -305,9 +307,39 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
       }
       return Promise.resolve({ report: mods, kept: [] })
     },
+    lookAtMod: (_exe, paths) => {
+      const answer = lookAt(paths[0]!, mods.folder)
+      if (answer.kind === 'ready') looked = answer.look
+      return Promise.resolve(answer)
+    },
+    importMod: (_exe, digest) => {
+      if (looked?.digest !== digest) return Promise.reject(new Error('[mod-changed] Give it again (sample)'))
+      const { name, version, from, files } = looked
+      const id = `import-${name.toLowerCase()}`
+      const size = files.reduce((sum, file) => sum + file.size, 0)
+      const loaded = files.map((file) => file.to).filter((to) => to.endsWith('.asi'))
+      const mod = { id, name, version, from, size, files: loaded, off: false, changed: [], needs: [], missingNeeds: [] }
+      mods = { ...mods, imported: [...mods.imported.filter((other) => other.id !== id), mod] }
+      return Promise.resolve({ report: mods, kept: [] })
+    },
+    adoptMod: (_exe, files) => {
+      const name = files[0]!.replace(/\.[^.]+$/, '')
+      const size = mods.others.find((file) => files.includes(file.name))?.size ?? 0
+      const mod = { id: `import-${name.toLowerCase()}`, name, version: '', from: '', size, files, off: false }
+      mods = {
+        ...mods,
+        mods: mods.mods.map((m) =>
+          m.files.some((file) => files.includes(file)) ? { ...m, state: 'notInstalled', files: [] } : m,
+        ),
+        imported: [...mods.imported, { ...mod, changed: [], needs: [], missingNeeds: [] }],
+        others: mods.others.filter((file) => !files.includes(file.name)),
+      }
+      return Promise.resolve({ report: mods, kept: [] })
+    },
     removeMod: (_exe, id) => {
       mods = {
         ...mods,
+        imported: mods.imported.filter((m) => m.id !== id),
         mods: settle(
           mods.mods.map((m) =>
             m.id === id ? { ...m, state: 'notInstalled', installedVersion: null, files: [], off: false } : m,
@@ -320,6 +352,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
       mods = {
         ...mods,
         mods: settle(mods.mods.map((m) => (m.files.some((name) => files.includes(name)) ? { ...m, off: !on } : m))),
+        imported: mods.imported.map((m) => (m.files.some((name) => files.includes(name)) ? { ...m, off: !on } : m)),
         others: mods.others.map((f) => (files.includes(f.name) ? { ...f, enabled: on } : f)),
       }
       return Promise.resolve({ report: mods, kept: [] })
@@ -338,6 +371,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
           ? {}
           : {
               mods: mods.mods.map((m) => (m.files.length > 0 ? { ...m, off: !on } : m)),
+              imported: mods.imported.map((m) => ({ ...m, off: !on })),
               others: mods.others.map((f) => ({ ...f, enabled: on })),
             }),
         profiles: { active: next, saved: kept.filter((n) => n !== next), pending: false },

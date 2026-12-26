@@ -11,9 +11,11 @@
   import { dueNews, latestNews, type News } from '../lib/news'
   import { onLinux } from '../lib/util'
   import { withViewTransition } from '../lib/ui/viewTransition'
+  import type { FileDrag } from '../lib/backend/window'
   import Intro from './Intro.svelte'
   import GivenZipPrompt from './GivenZipPrompt.svelte'
   import MessagePrompt from './MessagePrompt.svelte'
+  import ModImportPrompt from './ModImportPrompt.svelte'
   import NewsDialog from './NewsDialog.svelte'
   import NoticeHost from './NoticeHost.svelte'
   import PagePanel from './PagePanel.svelte'
@@ -136,12 +138,18 @@
     return () => delete root.dataset.motion
   })
 
-  // A Mandy zip dropped anywhere on the window.
+  // Files dropped on the window: a mod on the Mods page, a Mandy zip anywhere else. One of the two waiting for an
+  // answer keeps the other from asking over it.
+  function dropped(drag: FileDrag): void {
+    const { givenZip, modImport } = stores
+    if (page === 'mods' && !givenZip.asking) modImport.drag(drag)
+    else if (!modImport.asking) givenZip.drag(drag)
+  }
   $effect(() => {
     let gone = false
     let unlisten: (() => void) | undefined
     void stores.window
-      .onFiles((drag) => stores.givenZip.drag(drag))
+      .onFiles((drag) => untrack(() => dropped(drag)))
       .then((stop) => (gone ? stop() : (unlisten = stop)))
       .catch(() => {})
     return () => {
@@ -237,7 +245,10 @@
   {:else if !introing && news}
     <NewsDialog {news} updated={!reopened} onclose={closeNews} />
   {/if}
-  {#if !introing}<GivenZipPrompt />{/if}
+  {#if !introing}
+    <GivenZipPrompt />
+    <ModImportPrompt />
+  {/if}
   {#if introing}
     <Intro onuiin={() => (uiin = true)} onend={endIntro} />
   {/if}

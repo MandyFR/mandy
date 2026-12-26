@@ -334,11 +334,15 @@ pub(crate) fn file_numbers(file: &Path) -> Option<[u32; 4]> {
     Some([high >> 16, high & 0xffff, low >> 16, low & 0xffff])
 }
 
-/// The same numbers, read from the file's own version resource: a block named `VS_VERSION_INFO` (UTF-16), then, on a
-/// multiple of four bytes, the VS_FIXEDFILEINFO that Windows reads.
+/// The same numbers, without Windows.
 #[cfg(not(windows))]
 pub(crate) fn file_numbers(file: &Path) -> Option<[u32; 4]> {
-    let bytes = fs::read(file).ok()?;
+    numbers_in(&fs::read(file).ok()?)
+}
+
+/// The same numbers, read from the file's own version resource: a block named `VS_VERSION_INFO` (UTF-16), then, on a
+/// multiple of four bytes, the VS_FIXEDFILEINFO that Windows reads.
+pub(crate) fn numbers_in(bytes: &[u8]) -> Option<[u32; 4]> {
     if !bytes.starts_with(b"MZ") {
         return None;
     }
