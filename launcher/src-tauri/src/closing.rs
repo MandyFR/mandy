@@ -8,6 +8,10 @@ use std::time::Duration;
 /// its list of pipelines two; the rest is for writing the pipelines on a slow drive.
 pub const CLOSES_WITHIN: Duration = Duration::from_secs(10);
 
+/// The same for the native engine, whose game is a program below leonida.exe: a second for the title's suspend and eight for
+/// the saves (`system/ending.rs`), or, while its pipelines are made, twelve for those in hand (`render/prepare.rs`).
+pub const NATIVE_CLOSES_WITHIN: Duration = Duration::from_secs(14);
+
 /// Whether a window of the game is the one to ask: one that is shown, and none of leonida.exe's own tool windows, which
 /// have nothing to close.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -16,12 +20,21 @@ fn is_the_games(shown: bool, extended_style: u32) -> bool {
     shown && extended_style & TOOL_WINDOW == 0
 }
 
-/// Asks the game in `process` to close. False: there is nothing to ask, and it has to be ended.
+/// Asks the game in `process` to close, or, where that one has no window, in the programs of its `family`. How long it may
+/// take now; `None`: there is nothing to ask, and it has to be ended.
 #[cfg(windows)]
-pub fn ask(process: u32) -> bool {
+pub fn ask(process: u32, family: Option<&Family>) -> Option<Duration> {
+    if ask_windows(&[process]) {
+        return Some(CLOSES_WITHIN);
+    }
+    ask_windows(&family?.processes()).then_some(NATIVE_CLOSES_WITHIN)
+}
+
+#[cfg(windows)]
+fn ask_windows(processes: &[u32]) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongW, IsHungAppWindow, IsWindowVisible};
     let mut asked = false;
-    for window in windows_of(process) {
+    for window in windows_of(processes) {
         // SAFETY: plain queries on a window handle; one that is gone by now gives no window's answers.
         let (shown, style, hung) = unsafe {
             (IsWindowVisible(window).as_bool(), GetWindowLongW(window, GWL_EXSTYLE) as u32, IsHungAppWindow(window).as_bool())
@@ -36,8 +49,78 @@ pub fn ask(process: u32) -> bool {
 
 /// Under Proton the game's window is Wine's, and nothing here can ask it.
 #[cfg(not(windows))]
-pub fn ask(_process: u32) -> bool {
-    false
+pub fn ask(_process: u32, _family: Option<&Family>) -> Option<Duration> {
+    None
+}
+
+/// leonida.exe and every program that came of it, however many parents are gone: the native engine's game is two programs
+/// below, and one that begins anew starts the next and ends.
+#[cfg(windows)]
+pub struct Family(std::os::windows::io::OwnedHandle);
+
+#[cfg(windows)]
+impl Family {
+    /// The family of a process that was only just started. `None`: Windows makes none, and the process stands for itself.
+    pub fn of(process: &std::process::Child) -> Option<Self> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows::Win32::{
+            Foundation::HANDLE,
+            System::JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JobObjectExtendedLimitInformation, SetInformationJobObject,
+            },
+        };
+        // It holds nobody back and ends nobody by itself: a game goes on without its launcher, as it always did.
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        // SAFETY: a job without a name that this owns, its limits with their size, and the live process's own handle.
+        unsafe {
+            let job = CreateJobObjectW(None, windows::core::PCWSTR::null()).ok()?;
+            let family = Self(OwnedHandle::from_raw_handle(job.0));
+            let size = size_of_val(&limits) as u32;
+            SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const limits).cast(), size).ok()?;
+            AssignProcessToJobObject(job, HANDLE(process.as_raw_handle())).ok()?;
+            Some(family)
+        }
+    }
+
+    fn job(&self) -> windows::Win32::Foundation::HANDLE {
+        windows::Win32::Foundation::HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(&self.0))
+    }
+
+    /// The numbers of those that live, as many as there is room for.
+    pub(crate) fn processes(&self) -> Vec<u32> {
+        use windows::Win32::System::JobObjects::{JobObjectBasicProcessIdList, QueryInformationJobObject};
+        const MOST: usize = 256;
+        // JOBOBJECT_BASIC_PROCESS_ID_LIST: two numbers of 32 bits, how many there are and how many follow, then those, each as
+        // wide as a pointer.
+        let mut list = [0usize; MOST + 1];
+        // SAFETY: a list of whole words of the size said, for the class asked for.
+        let told = unsafe {
+            QueryInformationJobObject(Some(self.job()), JobObjectBasicProcessIdList, list.as_mut_ptr().cast(), size_of_val(&list) as u32, None)
+        };
+        let follow = if told.is_ok() { list[0] >> 32 } else { 0 };
+        list[1..].iter().take(follow).map(|&id| id as u32).collect()
+    }
+
+    /// Ends all of them at once.
+    pub fn end(&self) {
+        // SAFETY: this job's own handle.
+        let _ = unsafe { windows::Win32::System::JobObjects::TerminateJobObject(self.job(), 1) };
+    }
+}
+
+/// Under Proton leonida.exe's programs are Wine's.
+#[cfg(not(windows))]
+pub struct Family;
+
+#[cfg(not(windows))]
+impl Family {
+    pub fn of(_process: &std::process::Child) -> Option<Self> {
+        None
+    }
+
+    pub fn end(&self) {}
 }
 
 #[cfg(windows)]
@@ -50,9 +133,9 @@ fn post_close(window: windows::Win32::Foundation::HWND) -> bool {
     unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok()
 }
 
-/// The top-level windows of a process.
+/// The top-level windows of these processes.
 #[cfg(windows)]
-fn windows_of(process: u32) -> Vec<windows::Win32::Foundation::HWND> {
+fn windows_of(processes: &[u32]) -> Vec<windows::Win32::Foundation::HWND> {
     use windows::{
         Win32::{
             Foundation::{HWND, LPARAM},
@@ -60,8 +143,8 @@ fn windows_of(process: u32) -> Vec<windows::Win32::Foundation::HWND> {
         },
         core::BOOL,
     };
-    struct Search {
-        process: u32,
+    struct Search<'a> {
+        processes: &'a [u32],
         found: Vec<HWND>,
     }
     unsafe extern "system" fn look(window: HWND, search: LPARAM) -> BOOL {
@@ -70,12 +153,12 @@ fn windows_of(process: u32) -> Vec<windows::Win32::Foundation::HWND> {
         let mut owner = 0;
         // SAFETY: a plain query with a place for its answer.
         unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
-        if owner == search.process {
+        if search.processes.contains(&owner) {
             search.found.push(window);
         }
         true.into()
     }
-    let mut search = Search { process, found: Vec::new() };
+    let mut search = Search { processes, found: Vec::new() };
     // SAFETY: `look` runs only during this call.
     let _ = unsafe { EnumWindows(Some(look), LPARAM(&raw mut search as isize)) };
     search.found
@@ -107,13 +190,44 @@ mod tests {
         unsafe {
             let window =
                 CreateWindowExW(WINDOW_EX_STYLE(0), w!("Static"), w!(""), WS_POPUP, 0, 0, 0, 0, None, None, None, None).unwrap();
-            assert!(windows_of(std::process::id()).contains(&window));
-            assert!(!windows_of(0).contains(&window));
+            assert!(windows_of(&[0, std::process::id()]).contains(&window));
+            assert!(!windows_of(&[0]).contains(&window) && !windows_of(&[]).contains(&window));
             assert!(post_close(window));
             let mut message = MSG::default();
             assert!(PeekMessageW(&mut message, Some(window), WM_CLOSE, WM_CLOSE, PM_REMOVE).as_bool());
             DestroyWindow(window).unwrap();
         }
-        assert!(!ask(std::process::id()), "it has no window that is shown");
+        assert_eq!(ask(std::process::id(), None), None, "it has no window that is shown");
+    }
+
+    /// The game of the native engine: a program that a program of leonida.exe's started, whose parent may be gone.
+    #[cfg(windows)]
+    #[test]
+    fn a_family_has_what_came_of_the_process_and_ends_as_one() {
+        use std::{process::Stdio, time::Instant};
+        // (cmd waits, runs another cmd, and that one a ping of half a minute.)
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "ping -n 2 127.0.0.1 & cmd /c ping -n 30 127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let family = Family::of(&child).unwrap();
+        let start = Instant::now();
+        while family.processes().iter().filter(|&&id| id != child.id()).count() < 2 && start.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let all = family.processes();
+        assert!(all.contains(&child.id()) && all.len() >= 3, "{all:?}");
+        // The one at the top alone: the others go on, and are still known.
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let left = family.processes();
+        assert!(!left.contains(&child.id()) && left.len() >= 2, "{left:?}");
+        family.end();
+        while !family.processes().is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(40), "{:?}", family.processes());
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

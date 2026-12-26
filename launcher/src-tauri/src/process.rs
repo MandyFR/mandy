@@ -126,26 +126,48 @@ struct Active {
     kind: Option<Kind>,
     child: Option<Child>,
     cancelled: bool,
-    /// When the game was asked to close ([`closing::ask`]): it ends by itself, or is ended once that took too long.
-    asked: Option<Instant>,
+    /// The game was asked to close ([`closing::ask`]): it ends by itself, or is ended once that took too long.
+    asked: Option<Asked>,
+    /// With the native engine, whose game is a program below leonida.exe.
+    family: Option<closing::Family>,
+}
+
+/// A game that was asked to close.
+#[derive(Clone, Copy)]
+struct Asked {
+    at: Instant,
+    /// How long it may take.
+    within: Duration,
 }
 
 impl Active {
-    /// Ends the game that was asked to close and did not in time. True when it did so.
-    fn end_if_late(&mut self, now: Instant) -> Result<bool> {
-        let late = self.asked.is_some_and(|asked| now.saturating_duration_since(asked) >= closing::CLOSES_WITHIN);
-        if !late {
-            return Ok(false);
-        }
+    /// Ends the game that was asked to close and did not in time: the time it had, when it did so.
+    fn end_if_late(&mut self, now: Instant) -> Result<Option<Duration>> {
+        let Some(asked) = self.asked.filter(|asked| now.saturating_duration_since(asked.at) >= asked.within) else {
+            return Ok(None);
+        };
         self.asked = None;
         if let Some(child) = self.child.as_mut()
             && child.try_wait()?.is_none()
         {
+            if let Some(family) = &self.family {
+                family.end();
+            }
             child.kill().context("Stopping leonida.exe")?;
-            return Ok(true);
+            return Ok(Some(asked.within));
         }
-        Ok(false)
+        Ok(None)
     }
+}
+
+/// Asks leonida.exe to play with the native engine (`apps/leonida/src/native.rs`).
+const NATIVE: &str = "LEONIDA_NATIVE";
+
+/// Whether `command` starts the game with the native engine, as leonida.exe reads the switch.
+fn asks_native(command: &Command) -> bool {
+    let value = command.get_envs().filter(|(name, _)| name.eq_ignore_ascii_case(NATIVE)).last().and_then(|(_, value)| value);
+    let value = value.map(|value| value.to_string_lossy().trim().to_ascii_lowercase());
+    value.is_some_and(|value| !matches!(value.as_str(), "" | "0" | "off" | "no" | "false"))
 }
 
 #[derive(Clone, Default)]
@@ -1702,9 +1724,14 @@ impl Runner {
                 && let Some(child) = active.child.as_mut()
                 && child.try_wait()?.is_none()
             {
-                if active.kind == Some(Kind::Play) && closing::ask(child.id()) {
-                    active.asked = Some(Instant::now());
+                if active.kind == Some(Kind::Play)
+                    && let Some(within) = closing::ask(child.id(), active.family.as_ref())
+                {
+                    active.asked = Some(Asked { at: Instant::now(), within });
                     return Ok(());
+                }
+                if let Some(family) = &active.family {
+                    family.end();
                 }
                 #[cfg(target_os = "linux")]
                 crate::linux::kill_process_group(child);
@@ -1721,7 +1748,7 @@ impl Runner {
         loop {
             let mut active = self.active.lock().unwrap();
             let ended = active.child.as_mut().is_none_or(|child| !matches!(child.try_wait(), Ok(None)));
-            if ended || active.asked.is_none() || !matches!(active.end_if_late(Instant::now()), Ok(false)) {
+            if ended || active.asked.is_none() || !matches!(active.end_if_late(Instant::now()), Ok(None)) {
                 return;
             }
             drop(active);
@@ -1788,12 +1815,7 @@ impl Runner {
             },
             taken: Taken::new(kind, base, Instant::now()),
         };
-        *active = Active {
-            kind: Some(kind),
-            child: None,
-            cancelled: false,
-            asked: None,
-        };
+        *active = Active { kind: Some(kind), ..Active::default() };
         drop(active);
         let runner = self.clone();
         let base_dir = base.to_owned();
@@ -1941,6 +1963,7 @@ impl Runner {
         let mut active = self.active.lock().unwrap();
         ensure!(!active.cancelled, "Operation canceled");
         let mut child = command.spawn().context("Starting leonida.exe")?;
+        active.family = asks_native(&command).then(|| closing::Family::of(&child)).flatten();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         active.child = Some(child);
@@ -2059,10 +2082,10 @@ impl Runner {
                 output.message(message);
             }
             if exit.is_none() {
-                if self.active.lock().unwrap().end_if_late(Instant::now())? {
+                if let Some(within) = self.active.lock().unwrap().end_if_late(Instant::now())? {
                     output.note(format!(
                         "The game was asked to close, did not within {} seconds, and was ended.",
-                        closing::CLOSES_WITHIN.as_secs()
+                        within.as_secs()
                     ));
                 }
                 let polled =
@@ -2651,7 +2674,7 @@ mod tests {
         for kind in RUNS {
             let runner = Runner::default();
             *runner.active.lock().unwrap() =
-                Active { kind: Some(kind), child: Some(sleeper(30).stdout(Stdio::null()).spawn().unwrap()), cancelled: false, asked: None };
+                Active { kind: Some(kind), child: Some(sleeper(30).stdout(Stdio::null()).spawn().unwrap()), ..Active::default() };
             let start = Instant::now();
             runner.stop().unwrap();
             runner.stop_and_wait();
@@ -2667,16 +2690,45 @@ mod tests {
         let asked = Instant::now();
         let child = sleeper(30).stdout(Stdio::null()).spawn().unwrap();
         let runner = Runner::default();
-        *runner.active.lock().unwrap() = Active { kind: Some(Kind::Play), child: Some(child), cancelled: true, asked: Some(asked) };
+        let within = closing::NATIVE_CLOSES_WITHIN;
+        *runner.active.lock().unwrap() =
+            Active { kind: Some(Kind::Play), child: Some(child), cancelled: true, asked: Some(Asked { at: asked, within }), family: None };
         // A second stop does not cut it short.
         runner.stop().unwrap();
         let mut active = runner.active.lock().unwrap();
-        assert!(!active.end_if_late(asked + closing::CLOSES_WITHIN / 2).unwrap());
+        assert_eq!(active.end_if_late(asked + within / 2).unwrap(), None);
         assert!(active.child.as_mut().unwrap().try_wait().unwrap().is_none(), "it is still at work");
-        assert!(active.end_if_late(asked + closing::CLOSES_WITHIN).unwrap());
+        assert_eq!(active.end_if_late(asked + within).unwrap(), Some(within));
         assert!(!active.child.as_mut().unwrap().wait().unwrap().success());
         // Once is enough; and nothing is late where nothing was asked.
-        assert!(!active.end_if_late(asked + closing::CLOSES_WITHIN * 2).unwrap());
+        assert_eq!(active.end_if_late(asked + within * 2).unwrap(), None);
+    }
+
+    /// The game of the native engine is a program below leonida.exe: none of them goes on alone with the player's saves.
+    #[cfg(windows)]
+    #[test]
+    fn a_stop_ends_the_programs_below_too() {
+        let mut command = Command::new("cmd");
+        command.args(["/c", "ping -n 30 127.0.0.1"]).stdin(Stdio::null()).stdout(Stdio::null());
+        assert!(!asks_native(&command));
+        command.env(NATIVE, "1");
+        assert!(asks_native(&command) && !asks_native(command.env(NATIVE, " Off ")));
+        let child = command.spawn().unwrap();
+        let family = closing::Family::of(&child).unwrap();
+        let start = Instant::now();
+        while family.processes().len() < 2 && start.elapsed() < Duration::from_secs(20) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(family.processes().len() >= 2);
+        let runner = Runner::default();
+        *runner.active.lock().unwrap() = Active { kind: Some(Kind::Play), child: Some(child), family: Some(family), ..Active::default() };
+        runner.stop().unwrap();
+        let mut active = runner.active.lock().unwrap();
+        active.child.as_mut().unwrap().wait().unwrap();
+        while !active.family.as_ref().unwrap().processes().is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// A child that prints "hello" and ends at once.
