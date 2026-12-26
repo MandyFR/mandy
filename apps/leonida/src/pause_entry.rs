@@ -438,7 +438,9 @@ extern "system" fn event_routed(router: usize, event: usize) -> usize {
         return 1;
     }
     let taken = original(router, event);
-    if had && !has_focus() && ROW.load(Ordering::Acquire) == row {
+    // (Where B closes the menu, the title may have let the row go meanwhile: what is there now is looked at first.)
+    let still_a_row = || MENU.get().is_some_and(|menu| menu.kind(row) == Some(menu.table.row));
+    if had && !has_focus() && ROW.load(Ordering::Acquire) == row && still_a_row() {
         // The focus went on from our row: the title may send the word that it is not lit any more to the row it was
         // copied from.
         // SAFETY: a widget of the title's that was there a moment ago, on its thread; one word of its marks, which the
@@ -533,17 +535,21 @@ impl Menu {
 
 // ---- In place ----
 
+/// The functions of the title that are used.
+fn compared(t: &PauseMenu) -> [Function; 13] {
+    [
+        t.read_list, t.attach, t.route, t.text, t.copy_node, t.put_after, t.as_container, t.attribute, t.close_menus,
+        t.ask_save, t.is_saving, t.autosave_on, t.reads_language,
+    ]
+}
+
 /// What of the title is used and is not what the table says; none: all of it is.
 ///
 /// # Safety
 /// The image the table is for is mapped at `base`, and nothing of it runs yet.
 unsafe fn differs(t: &PauseMenu, base: usize) -> Option<usize> {
-    let functions = [
-        t.read_list, t.attach, t.route, t.text, t.copy_node, t.put_after, t.as_container, t.attribute, t.close_menus,
-        t.ask_save, t.is_saving, t.autosave_on, t.reads_language,
-    ];
     // SAFETY: this function's contract.
-    functions.iter().find(|f| !unsafe { f.stands(base) }).map(|f| f.rva)
+    compared(t).iter().find(|f| !unsafe { f.stands(base) }).map(|f| f.rva)
 }
 
 /// Puts the row in the menu of the image at `base` if there is a table for its build and the switch has not turned it
@@ -746,6 +752,14 @@ mod tests {
                 moved += i.len();
             }
             assert_eq!(moved, f.entry.length(), "whole instructions");
+        }
+        for f in compared(&t) {
+            let code = there(f.rva, f.entry.length());
+            assert!(f.entry.is(code), "title+{:#x}", f.rva);
+            // The loader has its own way to the thread's own words in the image by the time these are compared.
+            for i in Decoder::with_ip(64, code, f.rva as u64, DecoderOptions::NONE).iter() {
+                assert!(!i.has_segment_prefix(), "title+{:#x}", i.ip());
+            }
         }
         let reads = Decoder::with_ip(64, there(t.reads_language.rva, 9), t.reads_language.rva as u64, DecoderOptions::NONE)
             .iter()
