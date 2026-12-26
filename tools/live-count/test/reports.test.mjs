@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 
 import worker from '../src/index.js'
-import { ANSWER, Reports, entry, headline, opening, readReport, stateOf, topic, withoutNames } from '../src/reports.js'
+import { ANSWER, Reports, entry, headline, opening, readReport, topic, withoutNames } from '../src/reports.js'
 
 const CHANNEL = '100000000000000009'
 const ENV = { DISCORD_BOT_TOKEN: 'secret-token', CHANNEL_REPORTS: CHANNEL }
@@ -496,7 +496,7 @@ test('a report is a post of the forum: its title, the words, the PC, the log, th
   assert.deepEqual([post.name, post.tags], ['#1 the road is blurred', ['Looking into it']])
   assert.equal(post.posts[0].content, `the road is blurred\n-# Mandy 2.2.1 · sent by someone\n\`\`\`\n${PC}\n\`\`\``)
   assert.equal(post.posts[0].log, REPORT.log)
-  assert.deepEqual(await box.reports.done('manual-1', 'Fixed in 2.2.2.'), { status: 200 })
+  assert.deepEqual(await box.reports.done('manual-1', 'Fixed in 2.2.2.', 'Fixed'), { status: 200 })
   assert.deepEqual([post.name, post.tags, post.posts[1].content], ['#1 the road is blurred', ['Fixed'], `${ANSWER}\nFixed in 2.2.2.`])
   assert.deepEqual(box.reports.followed([1, 2]), [{ number: 1, state: 'fixed', answer: 'Fixed in 2.2.2.' }])
   // Answered again: the title never moves.
@@ -514,7 +514,7 @@ test('a report is a post of the forum: its title, the words, the PC, the log, th
   // Answered one by one, or all that wait at once.
   assert.deepEqual(await box.reports.done(`${REPORT.bug}#3`, 'Turn the overclock off.'), { status: 200 })
   assert.deepEqual([one.posts.length, two.posts.length, two.name, two.tags], [1, 2, '#3 driving at night', ['Answered']])
-  assert.deepEqual(await box.reports.done(REPORT.bug, 'Fixed in 2.2.2.'), { status: 200 })
+  assert.deepEqual(await box.reports.done(REPORT.bug, 'Fixed in 2.2.2.', 'Fixed'), { status: 200 })
   assert.deepEqual([one.posts.length, two.posts.length, one.tags], [2, 2, ['Fixed']])
   assert.deepEqual(box.reports.followed([3, 2, 99]), [{ number: 2, state: 'fixed', answer: 'Fixed in 2.2.2.' }, { number: 3, state: 'answered', answer: 'Turn the overclock off.' }])
   // One deleted by hand is not in the way of the others.
@@ -539,7 +539,7 @@ test('a forum that takes nothing, or has no tags, is no failure of the report', 
   assert.equal((await box.take()).status, 200)
   assert.deepEqual(await box.reports.done(REPORT.bug, 'Fixed.'), { status: 200 })
   assert.equal(posts().length, 0)
-  assert.equal(box.reports.followed([1])[0].state, 'fixed', 'its launcher is told all the same')
+  assert.equal(box.reports.followed([1])[0].state, 'answered', 'its launcher is told all the same')
   box.refuse = undefined
   assert.equal((await box.take()).status, 200)
   assert.deepEqual(posts()[0].tags, [])
@@ -582,7 +582,6 @@ test('the title of a post is in words a player knows', () => {
     ['panic:host.rs#19', 'Panic in host.rs: no heap', '', '#19 Mandy stopped on an error'],
   ])
     assert.equal(topic(key, title, said), name)
-  assert.deepEqual(['Found and fixed.', 'From 2.2.2 on, it works.', 'Your card is full.'].map(stateOf), ['Fixed', 'Fixed', 'Answered'])
   const said = opening('manual-1', 'x', { version: '2.2.1', said: '**hey** @everyone https://bad.example/x', pc: '', reply: '' })
   assert.equal(said, '\\*\\*hey\\*\\* \\@everyone `https://bad.example/x`\n-# Mandy 2.2.1')
   // The longest there can be, as readReport lets them through.

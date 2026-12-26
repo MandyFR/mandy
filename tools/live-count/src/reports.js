@@ -353,8 +353,7 @@ export class Reports {
     for (const { content, attachments } of (await thread.json()).reverse()) {
       if (!content) continue
       if (content.startsWith(ANSWER)) {
-        const say = content.slice(ANSWER.length).trim()
-        await this.moveOn(key, say, stateOf(say))
+        await this.moveOn(key, content.slice(ANSWER.length).trim(), 'Answered')
         continue
       }
       made += 1
@@ -373,7 +372,7 @@ export class Reports {
 
   /** Marks a bug as looked into, with `say` in its thread first when there is something to say: a mark without the words
    *  that go with it would tell the player nothing. */
-  async done(bug, say = '', state = stateOf(say)) {
+  async done(bug, say = '', state = 'Answered') {
     const channel = this.env.CHANNEL_REPORTS ?? ''
     if (!CHANNEL.test(channel) || !this.env.DISCORD_BOT_TOKEN) return { status: 503 }
     const [name] = bug.split('#')
@@ -432,13 +431,10 @@ function reportIn(content) {
 }
 
 /** Where we are with a report: the forum's tags, and what the launcher is told. `Looking into it`: the
- *  cause is searched; `In dev`: it is being corrected; `Fixed`: it is, and comes with the next update; `Answered`: there was
+ *  cause is searched; `In dev`: it is being corrected; `Fixed`: a correction was made, and comes with the next update; `Answered`: there was
  *  nothing to correct. */
 export const STATES = { 'Looking into it': 'looking', 'In dev': 'dev', Fixed: 'fixed', Answered: 'answered' }
 const DONE_WITH = ['Fixed', 'Answered']
-
-/** What our answer makes of a report, by its own words, where it is not said. */
-export const stateOf = say => (/\bfixed\b|\bfrom \d+\.\d+\.\d+ on\b/i.test(say) ? 'Fixed' : 'Answered')
 
 /** Words somebody sent, as they are: a link is shown, not to be followed, and Discord makes nothing of the rest. */
 const asIs = text => text.split(/(\b[a-z][a-z0-9+.-]*:\/\/\S+)/i).map((part, i) => (i % 2 ? `\`${part}\`` : part.replace(/[\\*_~|>#[\]()<:@-]/g, '\\$&'))).join('')

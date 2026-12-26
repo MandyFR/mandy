@@ -95,8 +95,8 @@ The relay keeps, for a bug, its title, versions and number, and nothing of the r
 `CHANNEL_ANSWERS` is a forum every player can read. Each report is a post there, a crash or not: its title is the number its
 player was given with their own words, or what happened; then what they wrote, the PC, the log and our answer. The bot sets
 the forum's tags of these names, if they are there: `Looking into it`, `In dev` (being corrected), `Fixed` (it is, and comes with
-the next update) or `Answered` (there was nothing to correct). `"state": "Fixed"` in the request says which; without it an
-answer that says "fixed" or "from 2.2.2 on" means `Fixed`. The title stays: a new one would write a line in the post. An answer to `<bug>#<number>` goes to that report alone, one to `<bug>` to all of the
+the next update) or `Answered` (there was nothing to correct). `"state": "Fixed"` in the request says which: without it, an
+answer means `Answered`. The title stays: a new one would write a line in the post. An answer to `<bug>#<number>` goes to that report alone, one to `<bug>` to all of the
 bug's that wait. The launcher takes the names, the folders and the addresses out before a report leaves; what goes there
 is looked through once more for the name of an account. `{ "done": "<bug>", "copy": true }` puts a bug there that came before
 the forum did. The bot needs, there: View Channel, Create Posts, Send Messages in Posts, Attach Files and Read Message
