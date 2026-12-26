@@ -541,7 +541,7 @@ no message, no other player and nothing of the invitation in it.
 **Blows, and who goes down by them**: each move of a player's fight is made again by the character that stands for them, by
 the title's own number of it, and so is each move of the host's people around the players, theirs when they are struck among
 them. Whose body goes loose at the host's goes loose at the guests' in the same instant, lies where the true one does and
-gets up with it; who dies there dies here. Whom a guest knocks down, by hand or with a car, goes down at the host's, and
+gets up with it, whatever the title says to the order to stand up; who dies there dies here. Whom a guest knocks down, by hand or with a car, goes down at the host's, and
 the street there runs from that guest's character and not from the host's; what a blow took from somebody counts once, as
 the one who struck says (`crates/leonida-coop/leonida_blows.rs`, `crates/leonida-mp/src/blows.rs`). Two of the very same
 move without a pause between them are seen as one.

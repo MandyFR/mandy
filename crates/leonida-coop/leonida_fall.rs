@@ -604,6 +604,25 @@ fn may_go_loose(base: u64, rvas: &RvaTable, ped: u64, may: bool) {
     }
 }
 
+/// Has one whose body is loose stand, whatever holds it down. The order to leave everything and stand up is put to each thing
+/// a character does, which may say no, and nobody hears of it; the title's own way to keep one from going loose takes the
+/// body back first and asks nobody. They may go loose again at once.
+fn stands_up_unasked(base: u64, rvas: &RvaTable, ped: u64) {
+    let number = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize).unwrap_or(0);
+    let is_loose = |state: u32| state > MOVES && state < 8;
+    if number == 0 || !has_a_body(rvas, ped) || !body_state(base, rvas, number).is_some_and(is_loose) {
+        return;
+    }
+    let at = (base + rvas.leonida_rva(MAY_GO_LOOSE.name)) as usize;
+    let known = at as u64 != base && (cfg!(test) || trainer::safe_read::<[u8; 34]>(at).is_some_and(|code| MAY_GO_LOOSE.matches(&code)));
+    if known {
+        // SAFETY: as in [`may_go_loose`].
+        let set: extern "system" fn(u64, u8) = unsafe { std::mem::transmute(at) };
+        set(ped, 0);
+        set(ped, 1);
+    }
+}
+
 /// A character that stays here once it stands for nobody any more: it is the title's again.
 fn may_go_loose_again(base: u64, rvas: &RvaTable, ped: u64) {
     let number = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize).unwrap_or(0);
@@ -946,6 +965,42 @@ mod leonida_fall_tests {
         assert!(!up(0.8, 10_100));
         fake_title::set_body(ped, 2);
         assert!(!up(0.8, 14_000) && up(0.8, 14_100));
+    }
+
+    /// Who dies falls, though they were kept on their feet, and so does whoever is told to go loose: what was asked of the title
+    /// for it was about something else, and it had a mark set by which nobody is any looser.
+    #[test]
+    fn who_was_kept_on_their_feet_goes_down_when_they_are_to() {
+        let mut t = title();
+        t.has_bodies();
+        for dies in [true, false] {
+            let ped = t.make(Kind::Ped, [0.0; 3]);
+            fake_title::set_model(ped, 14);
+            fake_title::set_health_to(ped, 100.0);
+            fake_title::set_body(ped, MOVES);
+            may_go_loose(BASE, &t.table, ped, false);
+            assert_eq!(body_state(BASE, &t.table, entity_number(&t.table, ped)), Some(HELD));
+            t.did();
+            if dies {
+                assert!(apply_network_damage_to_ped(BASE, &t.table, ped, 500.0, true));
+            } else {
+                trigger_ped_nm_ragdoll(BASE, &t.table, ped, 700, 3_000);
+            }
+            let did = t.did();
+            assert!(did.contains(&Did::MayGoLoose(true)), "{did:?}");
+            assert!(!did.iter().any(|did| matches!(did, Did::Ragdoll(..))), "{did:?}");
+            assert_ne!(body_state(BASE, &t.table, entity_number(&t.table, ped)), Some(HELD));
+        }
+    }
+
+    /// A player who is brought far away on foot and held there meanwhile has no mark of theirs changed.
+    #[test]
+    fn who_is_held_after_a_journey_keeps_their_weight() {
+        let t = title();
+        let me = t.player([0.0; 3]);
+        engage_wp_settle_freeze(BASE, &t.table, me);
+        release_wp_settle_freeze(BASE, &t.table);
+        assert!(!t.did().iter().any(|did| matches!(did, Did::Ragdoll(..))));
     }
 
     /// The engine's own code for a friend's character that lies on the ground beside its player, who stands: it is not
