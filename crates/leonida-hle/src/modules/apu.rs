@@ -212,8 +212,12 @@ impl Command {
 
 /// `LEONIDA_OPUS_THREADS`: how many threads of ours decode the title's Opus
 /// packets (0 to 8; 0: none, the title's own calls do). Unset, a quarter of
-/// the logical processors, 1 to 4, where few processors of one kind are
-/// shared ([`super::placement::few_like_cores`]), and 0 elsewhere.
+/// the logical processors, 1 to 4.
+///
+/// Up to 2.2.1 only where few processors of one kind were shared. On a hybrid
+/// one (Core Ultra 7 155H) the mixer was late too: 0 to 672 blocks a minute
+/// short of 11,250 over a dozen drives, 2 in the eight minutes of two drives
+/// with 4 threads (each run's first minute, the loading, left out).
 ///
 /// The title gives its packets from its mixer, a time critical thread with a
 /// block of 5.3 ms to make at a time, and collects what is decoded at a later
@@ -227,23 +231,21 @@ impl Command {
 fn threads() -> &'static [Sender<Job>] {
     static THREADS: OnceLock<Vec<Sender<Job>>> = OnceLock::new();
     THREADS.get_or_init(|| {
-        let few = super::placement::few_like_cores();
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let wanted = threads_from(std::env::var("LEONIDA_OPUS_THREADS").ok().as_deref(), few, logical);
+        let wanted = threads_from(std::env::var("LEONIDA_OPUS_THREADS").ok().as_deref(), logical);
         let started = start_threads(wanted);
         tracing::info!(
             threads = started.len(),
-            few_like_cores = few,
+            logical,
             "audio decoder: threads that decode Opus beside the title's mixer (LEONIDA_OPUS_THREADS; 0: in its calls)"
         );
         started
     })
 }
 
-/// [`threads`] for the variable's text, on `few` processors of one kind or
-/// not, `logical` of them.
-fn threads_from(value: Option<&str>, few: bool, logical: usize) -> usize {
-    let default = if few { (logical / 4).clamp(1, 4) } else { 0 };
+/// [`threads`] for the variable's text, on `logical` processors.
+fn threads_from(value: Option<&str>, logical: usize) -> usize {
+    let default = (logical / 4).clamp(1, 4);
     match value.map(str::trim) {
         None | Some("") => default,
         Some("off" | "false" | "no") => 0,
@@ -1118,17 +1120,14 @@ mod tests {
     }
 
     #[test]
-    fn opus_threads_are_for_few_like_cores_unless_asked() {
-        for (logical, threads) in [(1, 1), (4, 1), (6, 1), (8, 2), (12, 3), (16, 4)] {
-            assert_eq!(threads_from(None, true, logical), threads, "{logical}");
-            assert_eq!(threads_from(None, false, logical), 0, "{logical}");
+    fn opus_threads_are_a_quarter_of_the_processors_unless_asked() {
+        for (logical, threads) in [(1, 1), (4, 1), (6, 1), (8, 2), (12, 3), (16, 4), (22, 4), (32, 4)] {
+            assert_eq!(threads_from(None, logical), threads, "{logical}");
         }
-        for few in [true, false] {
-            for (value, threads) in [("0", 0), ("off", 0), (" 2 ", 2), ("99", 8)] {
-                assert_eq!(threads_from(Some(value), few, 16), threads, "{value}");
-            }
+        for (value, threads) in [("0", 0), ("off", 0), (" 2 ", 2), ("99", 8)] {
+            assert_eq!(threads_from(Some(value), 16), threads, "{value}");
         }
-        assert_eq!([threads_from(Some("many"), true, 16), threads_from(Some(""), false, 16)], [4, 0]);
+        assert_eq!([threads_from(Some("many"), 16), threads_from(Some(""), 8)], [4, 2]);
     }
 
     /// As the title connects, on `threads` threads of its own.
