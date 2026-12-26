@@ -60,6 +60,9 @@ pub(crate) fn say_first() {
     // Windows writes its own part a moment after the loss; another thread reads it.
     crate::outside::card_lost();
     tracing::error!("{}", crate::outside::said());
+    if let Some(clocks) = crate::cardclock::said() {
+        tracing::error!("{clocks}");
+    }
     super::log_removal_context();
 }
 

@@ -46,6 +46,7 @@ mod heapreap;
 mod ram;
 mod sparse;
 mod cardawake;
+mod cardclock;
 pub mod cardmem;
 mod cardwrite;
 mod hostmem;

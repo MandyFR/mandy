@@ -16,6 +16,8 @@
 //! The same thread then reads what Windows' own log says of the display driver ([`crate::winlog`]): it is written a moment
 //! after the loss, and the thread that reports the loss must not wait for it.
 //!
+//! It asks NVIDIA's driver by how much the card's clocks were raised, too ([`crate::cardclock`]).
+//!
 //! The thread sleeps between two events. `LEONIDA_OUTSIDE_EVENTS=0`: neither thread nor list.
 
 use std::borrow::Cow;
@@ -424,6 +426,7 @@ mod watch {
             }
             FRONT.is(ours(GetForegroundWindow()));
             WATCHER.store(GetCurrentThreadId(), Relaxed);
+            crate::cardclock::look();
             let mut message = Message::default();
             while GetMessageW(&mut message, 0, 0, 0) > 0 {
                 if message.window == 0 && message.message == CARD_LOST {
@@ -443,6 +446,10 @@ mod watch {
         };
         if let Some(what) = what {
             note(what);
+            // Back from another window, which may have been the one that sets the card's clocks.
+            if FRONT.0.load(Relaxed) == 1 {
+                crate::cardclock::look();
+            }
         }
     }
 
