@@ -696,7 +696,8 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
         && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
 }
 
-/// A DLSS evaluation was recorded into `list` (`crate::dlss` `dispatch`),
+/// A DLSS evaluation (or a frame of XeSS's, `crate::xess`) was recorded into
+/// `list` (`crate::dlss` `dispatch`),
 /// writing `output` (the host texture of the title's output) in linear HDR
 /// (`hdr`, the context's FFX_HDR) or not: where a strength is asked, the
 /// pass is recorded behind it (module comment), and the title's state is
@@ -796,6 +797,10 @@ pub fn status() -> String {
         crate::dlss::DLSS if cas => leonida_core::i18n::text("status.sharpen_cas").to_owned(),
         crate::dlss::DLSS => leonida_core::i18n::text("status.sharpen_nis").to_owned(),
         crate::dlss::FSR => leonida_core::i18n::text("status.sharpen_fsr").to_owned(),
+        crate::dlss::XESS => {
+            let by = if cas { "AMD CAS" } else { "NVIDIA Image Scaling" };
+            leonida_core::i18n::format("status.sharpen_xess", &[&by])
+        }
         _ => leonida_core::i18n::text("status.sharpen_title_unsupported").to_owned(),
     }
 }

@@ -289,7 +289,7 @@
         "look.section.untested_shadows": "Cienie",
         "look.section.untested_textures": "Tekstury",
         "look.section.untested_water": "Woda i mgła",
-        "look.section.upscaler": "Upscaling (DLSS, FSR)",
+        "look.section.upscaler": "Upscaling (DLSS, FSR, XeSS)",
         "look.section.vehicle": "Pojazd",
         "look.section.warp": "Szybciej reagująca kamera (eksperymentalne)",
         "look.section.water": "Woda i mgła",
@@ -1023,7 +1023,7 @@
         "setting.tree_quality.label": "Jakość drzew",
         "setting.tree_tessellation_enabled.about": "Teselacja drzew.",
         "setting.tree_tessellation_enabled.label": "Teselacja drzew",
-        "setting.upscaler.about": "Liczy mniejszy obraz i odtwarza ostry: więcej klatek na sekundę. DLSS dla kart NVIDIA RTX, FSR dla wszystkich.",
+        "setting.upscaler.about": "Liczy mniejszy obraz i odtwarza ostry: więcej klatek na sekundę. DLSS dla kart NVIDIA RTX, FSR dla wszystkich. XeSS od Intela: stworzony dla kart Arc, działa na wszystkich.",
         "setting.upscaler.label": "Skaler obrazu",
         "setting.upscaler_mode.about": "W prawo ostrzejszy obraz, w lewo mniej pracy dla karty i mniej pamięci wideo.",
         "setting.upscaler_mode.label": "Tryb upscalingu",
@@ -1086,7 +1086,7 @@
         "status.fg_more_unlocker": "Po więcej: {0} › {1}, włączone przed startem gry.",
         "status.fg_most": "Maksimum to {0}x.",
         "status.fg_mvfg_active": "MVFG generuje {0} na każdą klatkę ({1}x).",
-        "status.fg_needs_upscaler": "Wymaga włączonego skalera Mandy (DLSS, FSR lub DittoSR).",
+        "status.fg_needs_upscaler": "Wymaga włączonego skalera Mandy (DLSS, FSR, DittoSR lub XeSS).",
         "status.fg_next_present": "{0}: zostanie zastosowane przy następnym wyświetleniu klatki gry.",
         "status.fg_sl_active": "NVIDIA Streamline generuje i rozkłada klatki DLSS: na ekranie {0}x.",
         "status.fg_sl_failed": "NVIDIA Streamline nie jest używane w tej sesji: {0}.",
@@ -1152,6 +1152,7 @@
         "status.sharpen_nis_mode": "NVIDIA Image Scaling na obrazie z DLSS ({0}).",
         "status.sharpen_off": "Wyłączone.",
         "status.sharpen_title_unsupported": "Obraz z własnego skalera gry nie jest wyostrzany.",
+        "status.sharpen_xess": "{0} na obrazie XeSS.",
         "status.sharpened_twice": "Wyostrzanie skalera też jest włączone: oba się sumują.",
         "status.taken_next_start": "Zadziała od następnego uruchomienia.",
         "status.texture_drop_inactive": "nieaktywne: w tej wersji gry wybór pasma tekstur nie jest przejmowany przez warstwę",
@@ -1164,6 +1165,12 @@
         "status.xefg_next_start": "Generowanie klatek XeSS wybiera się przy starcie: uruchom grę ponownie, aby je zastosować.",
         "status.xefg_not_there": "Generowanie klatek XeSS nie wystartowało: {0}. Żadne klatki nie są generowane.",
         "status.xefg_optiscaler": "OptiScaler jest obok leonida.exe: natywne generowanie klatek XeSS jest pominięte.",
-        "status.xefg_waiting": "Generowanie klatek Intel XeSS jest włączone (wybrane przy starcie), czeka na klatki ze skalera warstwy."
+        "status.xefg_waiting": "Generowanie klatek Intel XeSS jest włączone (wybrane przy starcie), czeka na klatki ze skalera warstwy.",
+        "status.xess_answers": "Intel XeSS {0} aktywny.",
+        "status.xess_loading": "XeSS się wczytuje: do tego czasu działa poprzedni skaler.",
+        "status.xess_no_file": "XeSS potrzebuje pliku Intela libxess.dll: zainstaluj go w ustawieniach launchera. Poprzedni skaler zostaje.",
+        "status.xess_not_with": "DLSS Ray Reconstruction i rendering neuronowy czekają: wymagają DLSS.",
+        "status.xess_old_driver": "Intel zaleca nowszy sterownik graficzny dla XeSS.",
+        "status.xess_refused": "XeSS nie może działać ({0}): do następnego uruchomienia zastępuje go inny skaler."
     }
 }

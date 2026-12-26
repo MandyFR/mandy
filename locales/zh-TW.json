@@ -292,7 +292,7 @@
         "look.section.untested_shadows": "陰影",
         "look.section.untested_textures": "紋理",
         "look.section.untested_water": "水與霧",
-        "look.section.upscaler": "超解析度 (DLSS, FSR)",
+        "look.section.upscaler": "超解析度 (DLSS, FSR, XeSS)",
         "look.section.vehicle": "車輛",
         "look.section.warp": "更靈敏的鏡頭（實驗性）",
         "look.section.water": "水與霧",
@@ -1026,7 +1026,7 @@
         "setting.tree_quality.label": "樹木品質",
         "setting.tree_tessellation_enabled.about": "樹木曲面細分。",
         "setting.tree_tessellation_enabled.label": "樹木曲面細分",
-        "setting.upscaler.about": "以較小尺寸繪製再重建出清晰畫面：幀率更高。DLSS 適用於 NVIDIA RTX 顯示卡，FSR 適用於所有顯示卡。",
+        "setting.upscaler.about": "以較小尺寸繪製再重建出清晰畫面：幀率更高。DLSS 適用於 NVIDIA RTX 顯示卡，FSR 適用於所有顯示卡。XeSS 來自 Intel：為 Arc 顯示卡打造，所有顯示卡可用。",
         "setting.upscaler.label": "超解析度",
         "setting.upscaler_mode.about": "向右畫面更清晰；向左顯示卡負擔更輕，佔用的顯示記憶體更少。",
         "setting.upscaler_mode.label": "超分模式",
@@ -1089,7 +1089,7 @@
         "status.fg_more_unlocker": "想要更高：在啟動遊戲前開啟 {0} › {1}。",
         "status.fg_most": "最高支援 {0}x。",
         "status.fg_mvfg_active": "MVFG 正在為每幀生成 {0} 幀（{1}x）。",
-        "status.fg_needs_upscaler": "需要開啟 Mandy 的超分（DLSS、FSR 或 DittoSR）。",
+        "status.fg_needs_upscaler": "需要開啟 Mandy 的超分（DLSS、FSR、DittoSR 或 XeSS）。",
         "status.fg_next_present": "{0}：將在遊戲下一幀生效。",
         "status.fg_sl_active": "NVIDIA Streamline 正在生成 DLSS 影格並控制間隔：畫面上為 {0}x。",
         "status.fg_sl_failed": "本次執行未使用 NVIDIA Streamline：{0}。",
@@ -1155,6 +1155,7 @@
         "status.sharpen_nis_mode": "在 DLSS 畫面上啟用 NVIDIA Image Scaling（{0}）。",
         "status.sharpen_off": "已關閉。",
         "status.sharpen_title_unsupported": "遊戲內建超分不支援銳化。",
+        "status.sharpen_xess": "在 XeSS 畫面上啟用 {0}。",
         "status.sharpened_twice": "超分銳化也已開啟：兩者會疊加。",
         "status.taken_next_start": "將在下次啟動時生效。",
         "status.texture_drop_inactive": "未生效：目前版本未接管遊戲的紋理分級選擇",
@@ -1167,6 +1168,12 @@
         "status.xefg_next_start": "XeSS 幀生成在啟動時選擇：重新啟動遊戲後生效。",
         "status.xefg_not_there": "XeSS 幀生成未啟動：{0}。不會生成幀。",
         "status.xefg_optiscaler": "leonida.exe 旁有 OptiScaler：已略過原生 XeSS 幀生成。",
-        "status.xefg_waiting": "Intel XeSS 幀生成已開啟（啟動時選擇），正在等待圖層超解析的幀。"
+        "status.xefg_waiting": "Intel XeSS 幀生成已開啟（啟動時選擇），正在等待圖層超解析的幀。",
+        "status.xess_answers": "Intel XeSS {0} 運作中。",
+        "status.xess_loading": "XeSS 正在載入：在此之前沿用原來的超分。",
+        "status.xess_no_file": "XeSS 需要 Intel 的 libxess.dll 檔案：請在啟動器設定中安裝。沿用原來的超分。",
+        "status.xess_not_with": "DLSS 光線重建和神經渲染正在等待：它們需要 DLSS。",
+        "status.xess_old_driver": "Intel 建議為 XeSS 更新顯示卡驅動程式。",
+        "status.xess_refused": "XeSS 無法執行（{0}）：下次啟動前由其他超分代替。"
     }
 }

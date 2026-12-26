@@ -669,10 +669,11 @@ fn bvh_builder(image: &leonida_loader::LoadedImage, hash: &str) -> Result<()> {
 }
 
 /// Unless `LEONIDA_UPSCALER=off` (or `0`): the title's FidelityFX upscaler is answered
-/// by DLSS, FSR or DittoSR (`leonida_gpu::dlss`, `leonida_gpu::fsr`): the four
+/// by DLSS, FSR, DittoSR or XeSS (`leonida_gpu::dlss`, `leonida_gpu::fsr`): the four
 /// FidelityFX imports go to the layer and the title's upscaler pick is
 /// detoured to the FidelityFX path. Everything is checked first (the build's
-/// hooks, the imports, NGX, AMD's runtime and DittoSR's on the host device);
+/// hooks, the imports, NGX, AMD's runtime and DittoSR's on the host device,
+/// and Intel's library where XeSS is the one asked for);
 /// each one missing is said, and with none the title is left as it is.
 fn dlss(hash: &str, image: &leonida_loader::LoadedImage) -> Result<()> {
     use leonida_hle::dlss;
@@ -709,11 +710,13 @@ fn dlss(hash: &str, image: &leonida_loader::LoadedImage) -> Result<()> {
     // Each upscaler readied by itself: one missing leaves the other.
     let mut ready = false;
     let (amd, ditto) = (leonida_hle::ffx::Library::Amd, leonida_hle::ffx::Library::Ditto);
-    for (upscaler, name, prepared) in [
+    let prepared = [
         (dlss::DLSS, "DLSS", dlss::prepare()),
         (dlss::FSR, "FSR", leonida_hle::fsr::prepare(amd)),
         (dlss::DITTO, "DittoSR", leonida_hle::fsr::prepare(ditto)),
-    ] {
+    ];
+    let xess = dlss::prepare_xess().map(|prepared| (dlss::XESS, "XeSS", prepared));
+    for (upscaler, name, prepared) in prepared.into_iter().chain(xess) {
         match prepared {
             Ok(line) => {
                 println!("dlss           {name}: {line}");
@@ -726,7 +729,7 @@ fn dlss(hash: &str, image: &leonida_loader::LoadedImage) -> Result<()> {
         }
     }
     if !ready {
-        not_used("neither DLSS, FSR nor DittoSR is there");
+        not_used("none of DLSS, FSR, DittoSR and XeSS is there");
         // #4191: frame generation goes by the layer's upscaler, and the menu
         // still takes it; said here, with what an UPDATE package alone lacks.
         println!("dlss           no frame generation in this run either: it goes by the layer's upscaler");

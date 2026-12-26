@@ -290,7 +290,7 @@
         "look.section.untested_shadows": "Shadows",
         "look.section.untested_textures": "Textures",
         "look.section.untested_water": "Water and fog",
-        "look.section.upscaler": "Upscaling (DLSS, FSR)",
+        "look.section.upscaler": "Upscaling (DLSS, FSR, XeSS)",
         "look.section.vehicle": "Vehicle",
         "look.section.warp": "Quicker camera (experimental)",
         "look.section.water": "Water and fog",
@@ -1024,7 +1024,7 @@
         "setting.tree_quality.label": "Tree quality",
         "setting.tree_tessellation_enabled.about": "Tessellation of trees.",
         "setting.tree_tessellation_enabled.label": "Tree tessellation",
-        "setting.upscaler.about": "Draws the game smaller, then rebuilds a sharp picture: more frames a second. DLSS is for NVIDIA RTX cards, FSR for all.",
+        "setting.upscaler.about": "Draws the game smaller, then rebuilds a sharp picture: more frames a second. DLSS is for NVIDIA RTX cards, FSR for all. XeSS is Intel’s: made for Arc cards, it runs on all.",
         "setting.upscaler.label": "Upscaler",
         "setting.upscaler_mode.about": "To the right, a sharper picture; to the left, less work for your card and less video memory.",
         "setting.upscaler_mode.label": "Upscaling mode",
@@ -1087,7 +1087,7 @@
         "status.fg_more_unlocker": "For more: {0} › {1}, turned on before the game starts.",
         "status.fg_most": "Its most is {0}x.",
         "status.fg_mvfg_active": "MVFG generates {0} to each frame ({1}x).",
-        "status.fg_needs_upscaler": "Needs Mandy's upscaler (DLSS, FSR or DittoSR) on.",
+        "status.fg_needs_upscaler": "Needs Mandy's upscaler (DLSS, FSR, DittoSR or XeSS) on.",
         "status.fg_next_present": "{0}: taken at the game's next present.",
         "status.fg_sl_active": "NVIDIA Streamline generates and spaces DLSS's frames: {0}x shown.",
         "status.fg_sl_failed": "NVIDIA Streamline is not used in this run: {0}.",
@@ -1153,6 +1153,7 @@
         "status.sharpen_nis_mode": "NVIDIA Image Scaling on DLSS's picture ({0}).",
         "status.sharpen_off": "Off.",
         "status.sharpen_title_unsupported": "The game's own upscaler is not sharpened.",
+        "status.sharpen_xess": "{0} on XeSS’s picture.",
         "status.sharpened_twice": "The upscaler’s sharpening is on too: the two add up.",
         "status.taken_next_start": "Taken at the next start.",
         "status.texture_drop_inactive": "not in effect: the game's band choice is not Mandy's on this build",
@@ -1165,6 +1166,12 @@
         "status.xefg_next_start": "XeSS frame generation is chosen at start: restart the game to apply.",
         "status.xefg_not_there": "XeSS frame generation did not start: {0}. No frames are generated.",
         "status.xefg_optiscaler": "OptiScaler is next to leonida.exe: native XeSS frame generation is skipped.",
-        "status.xefg_waiting": "Intel XeSS frame generation is on (chosen at start), waiting for frames from Mandy's upscaler."
+        "status.xefg_waiting": "Intel XeSS frame generation is on (chosen at start), waiting for frames from Mandy's upscaler.",
+        "status.xess_answers": "Intel XeSS {0} answers.",
+        "status.xess_loading": "XeSS is loading: the upscaler before it stays until then.",
+        "status.xess_no_file": "XeSS needs Intel’s file libxess.dll: install it from the launcher’s settings. The upscaler before it stays.",
+        "status.xess_not_with": "DLSS Ray Reconstruction and neural rendering wait: they need DLSS.",
+        "status.xess_old_driver": "Intel advises a newer graphics driver for XeSS.",
+        "status.xess_refused": "XeSS cannot run ({0}): another upscaler stands in until the next launch."
     }
 }

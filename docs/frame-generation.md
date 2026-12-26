@@ -163,7 +163,8 @@ frame generation on. Off by default; nothing of it is loaded unless it is picked
   folder beside `leonida.exe`, or where `LEONIDA_XESS_PATH` says. leonida does not ship them: the launcher downloads
   them from Intel's own GitHub release (`XeSS_SDK_3.0.2.zip`, SHA-256 checked for the archive and each file) only when
   XeFG is picked; the files fall under Intel's licence. Their Authenticode signatures are checked before they are
-  loaded (`LEONIDA_XESS_VERIFY=0` skips that). `libxess.dll` (XeSS upscaling) is not needed.
+  loaded (`LEONIDA_XESS_VERIFY=0` skips that). `libxess.dll` (XeSS upscaling,
+  `upscaler = xess`) is not needed for it: the launcher has it apart.
 - **Chosen at start.** XeFG is a swap chain: Intel's proxy is made in place of leonida's and generates and paces the
   frames itself. It is fixed when the game starts; a change of the generator in the menu applies at the next start.
 - **One generator at a time.** While Intel's swap chain presents, leonida's own frame generation (DLSS, FSR, MVFG,
@@ -173,7 +174,7 @@ frame generation on. Off by default; nothing of it is loaded unless it is picked
   run at 2x, said in the log and the menu, and the menu and the launcher offer only 2x there. Intel Arc goes up to 4x
   (5x and 6x ask for 4x).
 - **Inputs.** Depth and motion vectors are the copies leonida takes at its upscaler's dispatch, as for its own
-  generators: XeFG needs leonida's upscaler (DLSS, FSR or DittoSR); with the title's own, generation pauses. The
+  generators: XeFG needs leonida's upscaler (DLSS, FSR, DittoSR or XeSS); with the title's own, generation pauses. The
   picture without the interface (HUD-less) is the one before the title's interface: the copy before its interface
   composite, or the first plane of the present when the interface comes as planes over it. Where the picture is
   scaled or letterboxed to the window (16:9 output on a 16:10 monitor, an exposure offset, another size), it goes
