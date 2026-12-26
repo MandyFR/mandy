@@ -13,6 +13,9 @@ const SWITCH: &str = "LEONIDA_NATIVE";
 /// Another folder with that engine, for whoever builds it.
 const FOLDER: &str = "LEONIDA_NATIVE_FOLDER";
 const PROGRAM: &str = "leonida-native.exe";
+/// The game itself, which [`PROGRAM`] makes and runs (`native/apps/game/src/play.rs`).
+#[cfg_attr(not(windows), allow(dead_code))]
+const GAME: &str = "leonida-native-game.exe";
 /// In front of its one line that says why the game did not begin with it, and the code it ends with then (`native/apps/game/src/play.rs`).
 const WHY: &str = "native: not here: ";
 const CANNOT: i32 = 77;
@@ -21,19 +24,42 @@ const CANNOT: i32 = 77;
 const TITLE: &str = "7952987A";
 
 /// What the other engine is told by names of its own, from what this one was told.
-const TOLD: [(&str, &str); 3] = [
+const TOLD: [(&str, &str); 14] = [
     ("LEONIDA_DLSS_PATH", "LEONIDA_NATIVE_DLSS_PATH"),
     ("LEONIDA_FSR_PATH", "LEONIDA_NATIVE_FSR_PATH"),
+    ("LEONIDA_STREAMLINE_DIR", "LEONIDA_NATIVE_STREAMLINE_DIR"),
     ("LEONIDA_SUBRENDER_WORKERS", "LEONIDA_NATIVE_SUBRENDER_WORKERS"),
+    ("LEONIDA_DSTORAGE_CACHE_GB", "LEONIDA_NATIVE_DSTORAGE_CACHE_GB"),
+    ("LEONIDA_CONTROLS_INI", "LEONIDA_NATIVE_CONTROLS_INI"),
+    // Options of the settings file: a variable goes over it in this engine, and so it does in the other. (The file itself is read there:
+    // `native/crates/leonida-native-pc/src/settings/carried.rs`.)
+    ("LEONIDA_RESOLUTION", "LEONIDA_NATIVE_RESOLUTION"),
+    ("LEONIDA_DISPLAY_MODE", "LEONIDA_NATIVE_DISPLAY_MODE"),
+    ("LEONIDA_FRAME_RATE", "LEONIDA_NATIVE_FRAME_RATE"),
+    ("LEONIDA_UPSCALER", "LEONIDA_NATIVE_UPSCALER"),
+    ("LEONIDA_UPSCALER_SCALE", "LEONIDA_NATIVE_UPSCALER_SCALE"),
+    ("LEONIDA_DLSS_PRESET", "LEONIDA_NATIVE_DLSS_PRESET"),
+    ("LEONIDA_FRAME_GENERATION", "LEONIDA_NATIVE_FRAME_GENERATION"),
+    ("LEONIDA_DLSS_RR", "LEONIDA_NATIVE_RR"),
 ];
+
+/// How the game is to start, as this program was told on its command line.
+pub(crate) struct Asked<'a> {
+    pub(crate) series_s: Option<bool>,
+    /// MB of the card's memory, for what is streamed and in all.
+    pub(crate) stream_budget: Option<u64>,
+    pub(crate) card_budget: Option<u64>,
+    /// What the title itself is told.
+    pub(crate) title_args: &'a [String],
+}
 
 /// Plays the game with the other engine if the player asked for it: what the process is to end with then. `None`: this engine goes on, and where the
 /// other one was asked for, one line says why.
-pub(crate) fn play(exe: &Path, series_s: Option<bool>) -> Option<i32> {
+pub(crate) fn play(exe: &Path, asked: &Asked) -> Option<i32> {
     if !leonida_core::switch::on(SWITCH) {
         return None;
     }
-    match run(exe, series_s) {
+    match run(exe, asked) {
         Ok(code) => Some(code),
         Err(why) => {
             println!("native engine  not used: {why}. The usual engine starts ({SWITCH})");
@@ -42,7 +68,7 @@ pub(crate) fn play(exe: &Path, series_s: Option<bool>) -> Option<i32> {
     }
 }
 
-fn run(exe: &Path, series_s: Option<bool>) -> Result<i32, String> {
+fn run(exe: &Path, asked: &Asked) -> Result<i32, String> {
     let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned())).ok_or("this program does not know where it is")?;
     let folder = std::env::var_os(FOLDER).filter(|v| !v.is_empty()).map_or_else(|| beside.join("native"), PathBuf::from);
     let program = folder.join(PROGRAM);
@@ -57,8 +83,15 @@ fn run(exe: &Path, series_s: Option<bool>) -> Result<i32, String> {
         .env("LEONIDA_NATIVE_CACHE_DIR", config.cache_dir.join("native"))
         .env("LEONIDA_NATIVE_DATA_DIR", &config.data_dir)
         .envs(told(|name| std::env::var(name).ok()));
-    if let Some(series_s) = series_s {
-        other.env("LEONIDA_NATIVE_CONSOLE", if series_s { "series-s" } else { "series-x" });
+    other.envs(as_asked(asked));
+    // (The player's keys: the other engine takes them over the first time. It finds those beside the settings by itself.)
+    let root = beside.parent().unwrap_or(&beside);
+    if std::env::var_os("LEONIDA_CONTROLS_INI").is_none_or(|v| v.is_empty())
+        && let Some(controls) = [root.join("controls.ini"), root.join("data").join(TITLE).join("controls.ini"), beside.join("controls.ini")]
+            .into_iter()
+            .find(|controls| controls.is_file())
+    {
+        other.env("LEONIDA_NATIVE_CONTROLS_INI", controls);
     }
     // (It runs from the cache, where nothing of NVIDIA's or AMD's lies beside it.)
     for (ours, theirs, name) in [("LEONIDA_DLSS_PATH", "LEONIDA_NATIVE_DLSS_PATH", "dlss"), ("LEONIDA_FSR_PATH", "LEONIDA_NATIVE_FSR_PATH", "fsr")] {
@@ -67,8 +100,13 @@ fn run(exe: &Path, series_s: Option<bool>) -> Result<i32, String> {
             other.env(theirs, folder);
         }
     }
+    // (Microsoft's C++ runtime may lie beside this program alone. Last of all places: whatever Windows itself has comes first.)
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if let Ok(path) = std::env::join_paths(std::env::split_paths(&path).chain([beside.clone()])) {
+        other.env("PATH", path);
+    }
     println!("native engine  asked for ({SWITCH}=1)");
-    let mut child = other.stdin(Stdio::null()).stdout(Stdio::piped()).spawn().map_err(|e| format!("{}: {e}", program.display()))?;
+    let mut child = start(other.stdin(Stdio::null()).stdout(Stdio::piped())).map_err(|e| format!("{}: {e}", program.display()))?;
     let mut why = None;
     if let Some(says) = child.stdout.take() {
         for line in BufReader::new(says).lines().map_while(Result::ok) {
@@ -79,7 +117,41 @@ fn run(exe: &Path, series_s: Option<bool>) -> Result<i32, String> {
         }
     }
     let ended = child.wait().map_err(|e| format!("{}: {e}", program.display()))?;
+    // (A game that begins anew starts the next one before it ends, and that one belongs to nobody any more.)
+    while game_runs() {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
     outcome(ended.code(), why)
+}
+
+/// Starts it so that everything it starts ends with this process, however this one ends: the game never goes on with the saves alone.
+fn start(program: &mut Command) -> std::io::Result<std::process::Child> {
+    #[cfg(windows)]
+    return crate::warm::spawn_in_job(program);
+    #[cfg(not(windows))]
+    program.spawn()
+}
+
+fn game_runs() -> bool {
+    #[cfg(windows)]
+    return crate::warm::runs_in_job(GAME);
+    #[cfg(not(windows))]
+    false
+}
+
+/// What the command line says, in the other engine's words.
+fn as_asked(asked: &Asked) -> Vec<(&'static str, String)> {
+    let mut told = Vec::new();
+    if let Some(series_s) = asked.series_s {
+        told.push(("LEONIDA_NATIVE_CONSOLE", if series_s { "series-s" } else { "series-x" }.to_owned()));
+    }
+    for (name, mb) in [("LEONIDA_NATIVE_STREAM_BUDGET_MB", asked.stream_budget), ("LEONIDA_NATIVE_CARD_BUDGET_MB", asked.card_budget)] {
+        told.extend(mb.map(|mb| (name, mb.to_string())));
+    }
+    if asked.title_args.iter().any(|a| a == "-skipToIIS") {
+        told.push(("LEONIDA_NATIVE_SKIP_INTRO", "on".to_owned()));
+    }
+    told
 }
 
 /// The variables of [`TOLD`] that are set.
@@ -146,9 +218,19 @@ mod tests {
     }
 
     #[test]
+    fn the_command_line_is_said_in_its_words() {
+        let title_args = ["-skipToIIS".to_owned()];
+        let told = as_asked(&Asked { series_s: Some(true), stream_budget: Some(4000), card_budget: None, title_args: &title_args });
+        let told: Vec<(&str, &str)> = told.iter().map(|(name, value)| (*name, value.as_str())).collect();
+        assert_eq!(told, [("LEONIDA_NATIVE_CONSOLE", "series-s"), ("LEONIDA_NATIVE_STREAM_BUDGET_MB", "4000"), ("LEONIDA_NATIVE_SKIP_INTRO", "on")]);
+    }
+
+    #[test]
     fn the_other_engine_is_off_by_itself() {
         // (No test sets the switch.)
-        assert!(std::env::var_os(SWITCH).is_some() || play(Path::new("no game here"), None).is_none());
+        let asked = Asked { series_s: None, stream_budget: None, card_budget: None, title_args: &[] };
+        assert!(std::env::var_os(SWITCH).is_some() || play(Path::new("no game here"), &asked).is_none());
+        assert!(as_asked(&asked).is_empty());
     }
 
     #[cfg(windows)]
