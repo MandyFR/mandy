@@ -766,6 +766,7 @@
         "recommend.why.rt_off": "With 4 GB or less on the card, ray tracing fills its memory. Off, the game stays playable; its indirect light is then only an estimate.",
         "recommend.why.stream_default": "Left at its default, the stream budget is sized for this card. Above its share the card fills and the frame rate collapses; too low, textures stream too slowly.",
         "recommend.why.tex_2": "A card with 6 GB or less fills up quickly: two levels down keeps the textures in its memory.",
+        "recommend.why.tex_whole": "The Series S leaves an 8 GB card room for the whole textures.",
         "setting.alpha_transmission.about": "Quality of light through thin surfaces (leaves, cloth).",
         "setting.alpha_transmission.label": "Light through thin surfaces",
         "setting.anisotropic_16.about": "Keeps roads, floors and walls sharp in the distance, for a little of the graphics card’s time.",

@@ -769,6 +769,7 @@
         "recommend.why.rt_off": "Mit 4 GB oder weniger auf der Karte füllt Raytracing ihren Speicher. Ausgeschaltet bleibt das Spiel spielbar; sein indirektes Licht ist dann nur eine Schätzung.",
         "recommend.why.stream_default": "Auf Standard ist das Streaming-Budget für diese Karte bemessen. Darüber füllt sich die Karte und die Bildrate bricht ein; zu niedrig kommen Texturen zu langsam.",
         "recommend.why.tex_2": "Eine Karte mit 6 GB oder weniger füllt sich schnell: Zwei Stufen niedriger halten die Texturen in ihrem Speicher.",
+        "recommend.why.tex_whole": "Die Series S lässt einer 8-GB-Karte Platz für die vollen Texturen.",
         "setting.alpha_transmission.about": "Qualität des Lichts durch dünne Oberflächen (Blätter, Stoff).",
         "setting.alpha_transmission.label": "Licht durch dünne Oberflächen",
         "setting.anisotropic_16.about": "Hält Straßen, Böden und Wände in der Ferne scharf und kostet die Grafikkarte etwas Zeit.",

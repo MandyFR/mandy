@@ -418,6 +418,16 @@ pub fn propose(hw: &Hardware, heap: Option<Option<u32>>, optiscaler_generates: b
                 "recommend.why.tex_2",
                 "player reports: 2 (low confidence); the launcher's 6 GB preset",
             ));
+        } else if tier == Tier::Gb8 {
+            // What this advice was before: it is taken back where it was followed.
+            lines.push(line(
+                Settings,
+                "texture_detail",
+                "default",
+                Is("1 level down"),
+                "recommend.why.tex_whole",
+                "other ports' default for the Series S on such cards",
+            ));
         }
         // Frame generation where the base frame rate carries it, only while
         // the player left it at its default, and not where OptiScaler
@@ -1332,7 +1342,7 @@ mod tests {
             assert_eq!(p.tier, Tier::Gb8, "{name}");
             assert_eq!(value(&p, "console"), Some("series-s"), "{name}");
             assert_eq!(value(&p, "upscaler_mode"), Some("quality"), "{name}");
-            assert_eq!(value(&p, "texture_detail"), None, "{name}");
+            assert_eq!(value(&p, "texture_detail"), Some("default"), "{name}");
             assert_eq!(value(&p, "stream_budget"), Some("default"), "{name}");
             assert_eq!(value(&p, "frame_generation"), None, "{name}");
         }
@@ -1746,21 +1756,18 @@ mod tests {
     fn changes_are_what_differs_and_guards_hold() {
         let p = propose(&pc("NVIDIA GeForce RTX 3070", Vendor::Nvidia, 8192), None, false);
         let keys = |list: &[Compared]| list.iter().map(|c| c.line.key).collect::<Vec<_>>();
-        assert_eq!(
-            keys(&changes(&p, &nothing_set)),
-            ["console", "upscaler_mode", "texture_detail"]
-        );
+        assert_eq!(keys(&changes(&p, &nothing_set)), ["console", "upscaler_mode"]);
         let set = |place: Place, key: &str| match (place, key) {
             (Place::Menu, "console") => "series-s".to_owned(),
-            (_, "upscaler_mode") => "Balanced".to_owned(),
+            (_, "upscaler_mode") => "Quality".to_owned(),
             (_, "texture_detail") => "1 level down".to_owned(),
             (_, "stream_budget") => "4000".to_owned(),
             (_, "resolution") => "4k".to_owned(),
             _ => String::new(),
         };
         let list = changes(&p, &set);
-        assert_eq!(keys(&list), ["resolution", "stream_budget"]);
-        assert_eq!(list[1].from, "4000");
+        assert_eq!(keys(&list), ["resolution", "texture_detail", "stream_budget"]);
+        assert_eq!(list[2].from, "4000");
         // Every line is in the comparison, changing or not.
         assert_eq!(compare(&p, &set).len(), p.lines.len());
         let p = propose(&pc("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282), None, false);
@@ -1829,10 +1836,10 @@ mod tests {
         let again = changes(&p, &current_in_files(&settings));
         let answer = answer_in_files(&settings);
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(n, 4, "{list:?}");
+        assert_eq!(n, 3, "{list:?}");
         assert!(text.contains("motion_blur = off"), "{text}");
-        assert!(text.contains("upscaler_mode = balanced ; mine"), "{text}");
-        assert!(text.contains("texture_detail = 1 level down"), "{text}");
+        assert!(text.contains("upscaler_mode = quality ; mine"), "{text}");
+        assert!(!text.contains("texture_detail"), "{text}");
         assert!(
             menu.contains("console = series-s") && menu.contains("style = cards"),
             "{menu}"
