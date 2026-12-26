@@ -1291,8 +1291,9 @@ mod tests {
     /// them; one more fails here until it is given another key ([`Setting`]) or is looked at too.
     #[test]
     fn the_keys_a_mod_shares_with_mandy_are_known() {
-        let known: [(&str, &[&str]); 6] = [
+        let known: [(&str, &[&str]); 7] = [
             ("vicehook", &["F4"]),
+            ("vicex", &["F4"]),
             // In a police car, an ambulance or a fire truck.
             ("vice-native-els", &["U", "Y"]),
             // While a bodyguard is aimed at.
