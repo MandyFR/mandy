@@ -286,7 +286,7 @@ fn a_save_without_a_question_before_it_sets_nothing_aside() {
 fn our_own_version_that_another_pc_writes_over_is_kept() {
     let saves = Saves::new("over");
     assert_eq!([b"first", b"secnd"].map(|data| saves.save_with("slot", data, NOW)), [S_OK; 2]);
-    std::fs::write(saves.dir("slot").join("v2").join("0"), b"their").unwrap();
+    write_over(&saves.dir("slot").join("v2").join("0"), b"their");
     assert_eq!([b"third", b"forth", b"fifth"].map(|data| saves.save_with("slot", data, NOW)), [S_OK; 3]);
     let there = saves.title.join(ASIDE).join(format!("{}.0", saves.dir("slot").file_name().unwrap().to_string_lossy()));
     assert_eq!(std::fs::read(there.join("v2").join("0")).unwrap(), b"their");
@@ -572,6 +572,15 @@ fn what_is_held_for_good_is_set_aside_once() {
     saves.end();
 }
 
+/// Writes over a file with as many bytes. That may be within one tick of the clock, and nothing would tell the two apart:
+/// the date is moved on by hand.
+fn write_over(file: &Path, data: &[u8]) {
+    let before = std::fs::metadata(file).unwrap().modified().unwrap();
+    std::fs::write(file, data).unwrap();
+    let later = before + std::time::Duration::from_secs(1);
+    std::fs::File::options().write(true).open(file).unwrap().set_modified(later).unwrap();
+}
+
 /// All that is read is of one version: one that is written into between two of its blobs is read again.
 #[test]
 fn a_version_that_is_written_into_as_it_is_read_is_not_taken() {
@@ -580,7 +589,7 @@ fn a_version_that_is_written_into_as_it_is_read_is_not_taken() {
     commit(&dir, 1, "slot", "", &[("a", Source::Data(b"one")), ("b", Source::Data(b"one"))]).unwrap();
     let mut version = current(&dir).unwrap().unwrap();
     version.read(&["a".to_owned()]).unwrap();
-    std::fs::write(dir.join("v1").join("1"), b"two").unwrap();
+    write_over(&dir.join("v1").join("1"), b"two");
     assert!(version.read(&["b".to_owned()]).is_err());
     // While somebody writes into it neither its size nor its date may say so.
     let mut version = current(&dir).unwrap().unwrap();
