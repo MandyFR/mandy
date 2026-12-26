@@ -1879,13 +1879,12 @@ pub fn look_at_zip(base: &Path, path: &Path) -> Result<GivenZip> {
     Ok(given)
 }
 
-/// The versions the player may go back to, newest first, each with its day and the SHA-256 of its mandy-win64.zip. They are written
-/// here, when this version is made: no host nor address book can have another old file installed in their name. Not before
-/// 2.1.4: the launchers of older ones look for updates where Mandy no longer is, and would not come back.
+/// The versions the player may go back to, newest first and from 2.2.0 on, each with its day and the SHA-256 of its
+/// mandy-win64.zip. They are written here, when this version is made: no host nor address book can have another old file
+/// installed in their name.
 pub(crate) const OLDER: &[(&str, &str, &str)] = &[
     ("2.2.1", "2026-12-25", "eee33be65a8a3b085af9933c18b0271c1648a992624edc19929419bbd94ffa3c"),
     ("2.2.0", "2026-12-24", "a7b8a80d3343e8710ac26f71f8108cf5fa04c019a349bddb4bd1705a973f8148"),
-    ("2.1.4", "2026-12-21", "5912254b21218326fdcfe7d2ea80612b8a9fa26eff893341200694a0c1b7c8fe"),
 ];
 
 /// A version the player can go back to, and the day it came out (`2026-12-25`).
@@ -2768,9 +2767,9 @@ pub(crate) mod tests {
     /// Going back: an older version, and that very file, whatever the hosts have or say.
     #[test]
     fn the_version_to_go_back_to_is_an_older_one_and_its_own_file() {
-        let versions = OLDER.iter().map(|(version, ..)| *version).chain(["2.1.3"]).collect::<Vec<_>>();
+        let versions = OLDER.iter().map(|(version, ..)| *version).chain(["2.1.4"]).collect::<Vec<_>>();
         assert!(is_newer(versions[0], CURRENT_VERSION), "OLDER is to begin with the version before this one");
-        assert!(versions.windows(2).all(|pair| is_newer(pair[1], pair[0])), "newest first, none before 2.1.4: {versions:?}");
+        assert!(versions.windows(2).all(|pair| is_newer(pair[1], pair[0])), "newest first, none before 2.2.0: {versions:?}");
         for (version, date, sha256) in OLDER {
             assert_eq!(sha256_of(sha256).as_deref(), Some(*sha256), "{version}");
             assert!(date.len() == 10 && date.split('-').all(|part| part.parse::<u32>().is_ok()), "{date}");
