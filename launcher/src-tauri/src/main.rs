@@ -136,6 +136,21 @@ async fn find_game(state: State<'_, Launcher>, config: Config) -> Reply<Option<c
     async_runtime::spawn_blocking(move || config.found_game(&base, GAME_SEARCH)).await.map_err(|error| error.to_string())
 }
 
+/// How long is looked for the game around a folder just chosen: the player waits for the answer.
+const NEAR_SEARCH: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The folder with the whole game near `folder`, where that one does not hold it; null when it does, or none is near.
+#[tauri::command]
+async fn game_near(config: Config, folder: PathBuf) -> Reply<Option<PathBuf>> {
+    let look = move || {
+        let mut search = config::GameSearch::beside_the_launcher();
+        search.skip_check |= diagnostics::file_check_skipped(&config.launch.advanced, None);
+        search.until = Some(std::time::Instant::now() + NEAR_SEARCH);
+        search.near(&folder)
+    };
+    async_runtime::spawn_blocking(look).await.map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 async fn hardware_info() -> Reply<hardware::Hardware> {
     async_runtime::spawn_blocking(hardware::detect).await.map_err(|error| error.to_string())
@@ -1572,6 +1587,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             find_game,
+            game_near,
             clear_shader_cache,
             hardware_info,
             launcher_stats,

@@ -24,6 +24,12 @@ interface Row {
 
 const rows: Row[] = [
   { method: 'findGame', run: (c) => c.findGame(config), command: 'find_game', args: { config } },
+  {
+    method: 'gameNear',
+    run: (c) => c.gameNear(config, 'D:/Games'),
+    command: 'game_near',
+    args: { config, folder: 'D:/Games' },
+  },
   { method: 'bootstrap', run: (c) => c.bootstrap(), command: 'bootstrap', args: undefined },
   {
     method: 'startCheck',
@@ -313,7 +319,7 @@ describe('commands', () => {
   test('the table covers every command exactly once', () => {
     expect(rows.map((r) => r.command).sort()).toEqual([...COMMAND_NAMES].sort())
     expect(new Set(rows.map((r) => r.method)).size).toBe(rows.length)
-    expect(COMMAND_NAMES).toHaveLength(65)
+    expect(COMMAND_NAMES).toHaveLength(66)
   })
 
   test.each(rows)('$method sends $command with the exact arguments', async (row) => {

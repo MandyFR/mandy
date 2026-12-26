@@ -193,6 +193,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
       return Promise.resolve(lang ? { ...boot, config: { ...boot.config, language: lang } } : boot)
     },
     findGame: () => Promise.resolve(null),
+    gameNear: () => Promise.resolve(null),
     startCheck: () => Promise.resolve(scenario.startCheck),
     startProcess: (_config, kind, diagnostic) => {
       loaded = true

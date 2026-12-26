@@ -53,6 +53,7 @@ export class BackendError extends Error {
 export const COMMAND_NAMES: readonly string[] = [
   'bootstrap',
   'find_game',
+  'game_near',
   'clear_shader_cache',
   'hardware_info',
   'launcher_stats',
@@ -121,6 +122,8 @@ export const COMMAND_NAMES: readonly string[] = [
 export interface Commands {
   bootstrap(): Promise<Bootstrap>
   findGame(config: Config): Promise<Paths | null>
+  /** The folder with the whole game near `folder`, which does not hold it; null when it does, or none is near. */
+  gameNear(config: Config, folder: string): Promise<string | null>
   startCheck(config: Config, state: PrepareState): Promise<StartCheck>
   startProcess(config: Config, kind: ProcessKind, diagnostic: boolean): Promise<void>
   stopProcess(): Promise<void>
@@ -235,6 +238,7 @@ export function createCommands(invoke: InvokeFn): Commands {
   return {
     bootstrap: () => call('bootstrap'),
     findGame: (config) => call('find_game', { config }),
+    gameNear: (config, folder) => call('game_near', { config, folder }),
     windowIsForeground: () => call('window_is_foreground'),
     startCheck: (config, state) => call('start_check', { config, state }),
     startProcess: (config, kind, diagnostic) => call('start_process', { config, kind, changes: {}, diagnostic }),

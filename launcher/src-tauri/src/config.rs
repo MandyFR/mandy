@@ -534,6 +534,8 @@ const NOT_SET: &[(&str, &str)] = &[
 /// Why a path was not taken, by its name or by what is wrong with it. Translated like [`NOT_SET`].
 const REFUSED: &[(&str, &str)] = &[
     ("gameDir", "The game is not in this folder: it has no {exe}."),
+    ("gone", "This folder is not there. If it is on another drive, connect that drive first."),
+    ("closed", "This folder cannot be read: this account is not allowed to."),
     ("leonidaExe", "This is not Mandy's core: choose leonida.exe."),
     ("shaderReplace", "This folder does not exist."),
     ("mfgUnlocker", "Choose a .dll file."),
@@ -545,6 +547,17 @@ const REFUSED: &[(&str, &str)] = &[
 fn refused(why: &str) -> String {
     let text = REFUSED.iter().find(|(name, _)| *name == why).map_or(why, |(_, text)| text);
     text.replace("{exe}", GAME_EXE)
+}
+
+/// Why a folder without the game's exe was not taken, by its name in [`REFUSED`]: a drive that is not connected is not a
+/// folder without the game in it.
+fn no_game_in(dir: &Path) -> &'static str {
+    match fs::read_dir(dir) {
+        Ok(_) => "gameDir",
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => "closed",
+        Err(_) if dir.is_file() => "file",
+        Err(_) => "gone",
+    }
 }
 
 /// Refuses an empty path the launcher needs, by name (`NOT_SET`).
@@ -561,7 +574,8 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
     ensure_set(key, path)?;
     match key {
         "gameDir" => {
-            ensure!(absolute(path)?.join(GAME_EXE).is_file(), refused(key));
+            let dir = absolute(path)?;
+            ensure!(dir.join(GAME_EXE).is_file(), refused(no_game_in(&dir)));
         }
         "leonidaExe" => {
             ensure!(
@@ -780,6 +794,29 @@ impl GameSearch<'_> {
     /// The first folder with the whole game, or `None`.
     pub fn find_complete(&self) -> Option<PathBuf> {
         self.walk(|dir| self.is_complete(dir))
+    }
+
+    /// The folder with the whole game near `dir`, chosen by the player and without the game in it: one of the three above
+    /// it (they went a folder too far in), one inside it (they stopped too early), or one beside it. `None` too where
+    /// `dir` has the game, even one that differs a little: that is the player's to choose.
+    pub fn near(&self, dir: &Path) -> Option<PathBuf> {
+        const BESIDE: usize = 2000;
+        let has_game = Self::has_exe(dir)
+            && (self.skip_check || !crate::diagnostics::not_the_game(&crate::diagnostics::size_problems(dir, self.files)));
+        if self.env_dir.is_some() || !dir.is_absolute() || !dir.is_dir() || has_game {
+            return None;
+        }
+        let look = |nearby: Vec<PathBuf>, roots: Vec<PathBuf>| {
+            GameSearch { files: self.files, env_dir: None, skip_check: self.skip_check, nearby, roots, until: self.until }
+                .find_complete()
+        };
+        let beside = || {
+            let folders = fs::read_dir(dir.parent()?).ok()?.flatten().take(BESIDE).map(|entry| entry.path());
+            let mut folders: Vec<PathBuf> = folders.filter(|path| path != dir && path.is_dir()).collect();
+            folders.sort();
+            look(folders, Vec::new())
+        };
+        look(dir.ancestors().skip(1).take(3).map(Path::to_owned).collect(), vec![dir.to_owned()]).or_else(beside)
     }
 
     /// The first folder `wanted` accepts: the launcher's folders, then all the roots together, breadth first a few levels
@@ -1332,6 +1369,54 @@ mod tests {
         config.save(dir.path()).unwrap();
         assert!(!fs::read_to_string(dir.path().join("launcher-config.json")).unwrap().contains("firstSteps"));
         assert!(!Config::load(dir.path()).unwrap().first_steps);
+    }
+
+    /// A folder that holds no game names what is wrong with it, not the exe it lacks alone.
+    #[test]
+    fn a_folder_that_is_not_there_is_not_one_without_the_game() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = |path: &Path| validate_path("gameDir", path).unwrap_err().to_string();
+        assert_eq!(said(dir.path()), refused("gameDir"));
+        assert_eq!(said(&dir.path().join("unplugged").join("GTA")), refused("gone"));
+        let file = dir.path().join("game.zip");
+        fs::write(&file, b"zip").unwrap();
+        assert_eq!(said(&file), refused("file"));
+        write_game(dir.path(), &game_files(), false);
+        validate_path("gameDir", dir.path()).unwrap();
+    }
+
+    #[test]
+    fn the_whole_game_is_found_near_the_folder_chosen() {
+        let temp = tempfile::tempdir().unwrap();
+        let files = game_files();
+        let games = temp.path().join("games");
+        let whole = games.join("copy").join("GTA VI");
+        write_game(&whole, &files, true);
+        let search = GameSearch { files: &files, env_dir: None, skip_check: false, nearby: Vec::new(), roots: Vec::new(), until: None };
+        let beside = whole.with_file_name("Mandy");
+        fs::create_dir_all(&beside).unwrap();
+        // A folder too far in, too far out, and the one beside it.
+        for wrong in [whole.join("data"), whole.join("data").join("ttdb").join("graphics"), games.clone(), beside.clone()] {
+            assert_eq!(search.near(&wrong).as_deref(), Some(&*whole), "{}", wrong.display());
+        }
+        // The exe alone is no game either.
+        write_game(&beside, &files, false);
+        assert_eq!(search.near(&beside).as_deref(), Some(&*whole));
+
+        // A folder with the game is the player's choice, even one with a file of another size; one that is not there is
+        // refused for that.
+        assert_eq!(search.near(&whole), None);
+        let other = games.join("other packaging");
+        write_game(&other, &files, true);
+        fs::write(other.join("data/ttdb/graphics/a.ttpf"), b"longer").unwrap();
+        assert_eq!(search.near(&other), None);
+        assert_eq!(search.near(&games.join("copy").join("not there")), None);
+        assert_eq!(search.near(Path::new("games")), None);
+        // Nothing incomplete is offered, and nothing at all where the folder is pinned.
+        let far = temp.path().join("far").join("a").join("b").join("c").join("d");
+        fs::create_dir_all(&far).unwrap();
+        assert_eq!(search.near(&far), None);
+        assert_eq!(GameSearch { env_dir: Some(games.clone()), ..search }.near(&beside), None);
     }
 
     /// The install folder: empty in a new config and in one saved before the field existed; a saved one is kept.

@@ -92,6 +92,8 @@
   "Limited by drive {drive}: {gb} GB at most with the RAM": "Limitado pela unidade {drive}: no máximo {gb} GB com a RAM",
   "Changed: Windows uses it once it is restarted.": "Alterado: o Windows vai usá-lo depois de reiniciar.",
   "The game is not in this folder: it has no game_scarlett_master.exe.": "O jogo não está nesta pasta: falta game_scarlett_master.exe.",
+  "This folder is not there. If it is on another drive, connect that drive first.": "Esta pasta não está aqui. Se ela fica em outro disco, conecte esse disco primeiro.",
+  "This folder cannot be read: this account is not allowed to.": "Não dá para ler esta pasta: esta conta não tem permissão.",
   "This is not Mandy's core: choose leonida.exe.": "Este não é o núcleo do Mandy: escolha leonida.exe.",
   "This folder does not exist.": "Esta pasta não existe.",
   "Choose a .dll file.": "Escolha um arquivo .dll.",

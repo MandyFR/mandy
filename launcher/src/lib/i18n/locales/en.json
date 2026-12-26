@@ -6,6 +6,8 @@
   "firstrun.folder.searching": "Looking for it on this PC… You can choose it yourself.",
   "game.found.body": "Mandy now uses {folder}: files were missing or different in the folder before.",
   "game.found.title": "The whole game was found",
+  "game.near.body": "Mandy uses {folder}: the whole game is there, and not in the folder you chose.",
+  "game.near.title": "The game was in another folder",
   "nav.benchmark": "Benchmark",
   "benchmark.title": "Benchmark",
   "benchmark.runOptions": "Run options",
