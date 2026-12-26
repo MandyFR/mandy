@@ -1,5 +1,5 @@
 import type { Commands, Dialogs, Events } from '../backend'
-import type { Config, GivenZip } from '../backend/types'
+import type { Config, GivenZip, OlderVersion } from '../backend/types'
 import type { FileDrag } from '../backend/window'
 import { t } from '../i18n/index.svelte'
 import type { Notify } from './notify'
@@ -37,7 +37,7 @@ const KEY = 'given-zip'
 export class GivenZipStore {
   #state = $state.raw<GivenZipState>({ kind: 'idle' })
   /** The older versions being offered: null while they are looked for; undefined, not offered. */
-  #older = $state.raw<readonly string[] | null | undefined>(undefined)
+  #older = $state.raw<readonly OlderVersion[] | null | undefined>(undefined)
   readonly #deps: GivenZipDeps
 
   constructor(deps: GivenZipDeps) {
@@ -82,7 +82,7 @@ export class GivenZipStore {
     }
   }
 
-  get older(): readonly string[] | null | undefined {
+  get older(): readonly OlderVersion[] | null | undefined {
     return this.#older
   }
 
@@ -90,12 +90,11 @@ export class GivenZipStore {
   async offerOlder(): Promise<void> {
     if (this.asking || this.#older !== undefined) return
     this.#older = null
-    let found: readonly string[] = []
+    let found: readonly OlderVersion[] = []
     try {
       found = await this.#deps.commands.olderVersions()
-    } catch (error) {
-      this.#older = undefined
-      this.#fail(releaseError(error))
+    } catch {
+      // No site answers: none is online for this player now. Why is in launcher.log, and the check for updates says it.
     }
     // Closed meanwhile: it stays closed.
     if (this.#older === null) this.#older = found

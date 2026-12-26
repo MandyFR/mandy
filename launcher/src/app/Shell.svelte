@@ -77,6 +77,13 @@
   )
   const news = $derived(reopened ?? due)
 
+  /** From the news of an update: the older versions are under the version, on the Play page. */
+  function showOlder(): void {
+    closeNews()
+    navigate('play')
+    void stores.givenZip.offerOlder()
+  }
+
   function closeNews(): void {
     reopened = null
     stores.settings.markNewsSeen(stores.version)
@@ -246,7 +253,12 @@
   {:else if !introing && message && !reopened}
     <MessagePrompt {message} />
   {:else if !introing && news}
-    <NewsDialog {news} updated={!reopened} onclose={closeNews} />
+    <NewsDialog
+      {news}
+      updated={!reopened}
+      onclose={closeNews}
+      onolder={stores.update.state.kind === 'available' ? undefined : showOlder}
+    />
   {/if}
   {#if !introing && stores.engine.asking}
     <NativePrompt />

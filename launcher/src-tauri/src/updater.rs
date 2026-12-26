@@ -1879,25 +1879,32 @@ pub fn look_at_zip(base: &Path, path: &Path) -> Result<GivenZip> {
     Ok(given)
 }
 
-/// The versions the player may go back to, newest first, each with the SHA-256 of its mandy-win64.zip. They are written
+/// The versions the player may go back to, newest first, each with its day and the SHA-256 of its mandy-win64.zip. They are written
 /// here, when this version is made: no host nor address book can have another old file installed in their name. Not before
 /// 2.1.4: the launchers of older ones look for updates where Mandy no longer is, and would not come back.
-pub(crate) const OLDER: &[(&str, &str)] = &[
-    ("2.2.1", "eee33be65a8a3b085af9933c18b0271c1648a992624edc19929419bbd94ffa3c"),
-    ("2.2.0", "a7b8a80d3343e8710ac26f71f8108cf5fa04c019a349bddb4bd1705a973f8148"),
-    ("2.1.4", "5912254b21218326fdcfe7d2ea80612b8a9fa26eff893341200694a0c1b7c8fe"),
+pub(crate) const OLDER: &[(&str, &str, &str)] = &[
+    ("2.2.1", "2026-12-25", "eee33be65a8a3b085af9933c18b0271c1648a992624edc19929419bbd94ffa3c"),
+    ("2.2.0", "2026-12-24", "a7b8a80d3343e8710ac26f71f8108cf5fa04c019a349bddb4bd1705a973f8148"),
+    ("2.1.4", "2026-12-21", "5912254b21218326fdcfe7d2ea80612b8a9fa26eff893341200694a0c1b7c8fe"),
 ];
 
+/// A version the player can go back to, and the day it came out (`2026-12-25`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Older {
+    version: &'static str,
+    date: &'static str,
+}
+
 /// Those of `older` that a host still has, with that very file.
-fn still_there<'a>(fetch: &dyn Fetch, known: &Known, older: &[(&'a str, &str)], log: Log<'_>) -> Result<Vec<&'a str>> {
+fn still_there(fetch: &dyn Fetch, known: &Known, older: &[(&'static str, &'static str, &str)], log: Log<'_>) -> Result<Vec<Older>> {
     let sides = Sides::ask(fetch, known);
     let (mut there, mut silent) = (Vec::new(), None);
-    for (version, sha256) in older {
+    for (version, date, sha256) in older {
         let forge = Word::ask(fetch, Host::Forge, &sides.forge, version);
         let github = Word::ask(fetch, Host::GitHub, &sides.github, version);
         log(&format!("v{version}, to go back to: {} {forge}, {} {github}", Host::Forge.name(), Host::GitHub.name()));
         if [&forge, &github].into_iter().any(|word| matches!(word, Word::Has(has) if has == sha256)) {
-            there.push(*version);
+            there.push(Older { version, date });
         } else if let (Word::Silent(forge), Word::Silent(github)) = (&forge, &github) {
             silent = Some(sides.no_answer(forge, github));
         }
@@ -1909,7 +1916,7 @@ fn still_there<'a>(fetch: &dyn Fetch, known: &Known, older: &[(&'a str, &str)], 
 }
 
 /// The versions the player can go back to now.
-pub fn older_versions(base: &Path) -> Result<Vec<&'static str>> {
+pub fn older_versions(base: &Path) -> Result<Vec<Older>> {
     ensure_places(base)?;
     let log = |line: &str| log_line(base, line);
     let known = address_book::current(base, &log);
@@ -1932,7 +1939,7 @@ fn offer_of(sides: &Sides, (version, sha256): (&str, &str)) -> Offer {
 /// Downloads one of the versions of [`OLDER`], for the player who wants it back, and looks at it as at a zip they gave:
 /// nothing is installed before they say so ([`install_zip`]). One downloaded already is not downloaded again.
 pub fn fetch_older(app: &AppHandle, base: &Path, version: &str) -> Result<GivenZip> {
-    let older = *OLDER.iter().find(|(known, _)| *known == version).context("No version to go back to")?;
+    let older = OLDER.iter().find(|(known, ..)| *known == version).map(|(known, _, sha256)| (*known, *sha256)).context("No version to go back to")?;
     let folder = older_folder();
     let path = folder.join(format!("mandy-{}.zip", older.0));
     let there = selfinstall::file_digest(&path).is_ok_and(|(_, sha256)| sha256 == older.1);
@@ -2746,11 +2753,12 @@ pub(crate) mod tests {
     #[test]
     fn the_versions_to_go_back_to_are_those_a_host_still_has() {
         let (zip, nobody) = (sha256(ZIP), Known::default());
-        let older = [("9.0.0", zip.as_str()), ("8.0.0", zip.as_str())];
+        let older = [("9.0.0", "2026-01-02", zip.as_str()), ("8.0.0", "2026-01-01", zip.as_str())];
+        let nine = [Older { version: "9.0.0", date: "2026-01-02" }];
         let there = |hosts: &Table| still_there(hosts, &nobody, &older, &|_| {});
         let one = Table::new().publishes(Host::Forge, "9.0.0", ZIP).publishes(Host::GitHub, "9.0.0", ZIP);
-        assert_eq!(there(&one).unwrap(), ["9.0.0"]);
-        assert_eq!(there(&Table::new().without(Host::Forge, "down").publishes(Host::GitHub, "9.0.0", ZIP)).unwrap(), ["9.0.0"]);
+        assert_eq!(there(&one).unwrap(), nine);
+        assert_eq!(there(&Table::new().without(Host::Forge, "down").publishes(Host::GitHub, "9.0.0", ZIP)).unwrap(), nine);
         let other = Table::new().publishes(Host::Forge, "9.0.0", EVIL).publishes(Host::GitHub, "9.0.0", EVIL);
         assert!(there(&other).unwrap().is_empty());
         let nobody_answers = Table::new().without(Host::Forge, "down").without(Host::GitHub, "down");
@@ -2760,10 +2768,13 @@ pub(crate) mod tests {
     /// Going back: an older version, and that very file, whatever the hosts have or say.
     #[test]
     fn the_version_to_go_back_to_is_an_older_one_and_its_own_file() {
-        let versions = OLDER.iter().map(|(version, _)| *version).chain(["2.1.3"]).collect::<Vec<_>>();
+        let versions = OLDER.iter().map(|(version, ..)| *version).chain(["2.1.3"]).collect::<Vec<_>>();
         assert!(is_newer(versions[0], CURRENT_VERSION), "OLDER is to begin with the version before this one");
         assert!(versions.windows(2).all(|pair| is_newer(pair[1], pair[0])), "newest first, none before 2.1.4: {versions:?}");
-        assert!(OLDER.iter().all(|(_, sha256)| sha256_of(sha256).as_deref() == Some(*sha256)));
+        for (version, date, sha256) in OLDER {
+            assert_eq!(sha256_of(sha256).as_deref(), Some(*sha256), "{version}");
+            assert!(date.len() == 10 && date.split('-').all(|part| part.parse::<u32>().is_ok()), "{date}");
+        }
         let nobody = Known::default();
         let got = |hosts: &Table| {
             let offer = offer_of(&Sides::ask(hosts, &nobody), ("9.0.0", &sha256(ZIP)));

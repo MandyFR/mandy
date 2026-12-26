@@ -17,7 +17,7 @@ function setup(patch: Partial<GivenZip> = {}, deps: Partial<GivenZipDeps> = {}) 
   const commands = {
     lookAtZip: vi.fn(async () => zip(patch)),
     installZip: vi.fn(async (): Promise<string | null> => null),
-    olderVersions: vi.fn(async () => ['2.1.0']),
+    olderVersions: vi.fn(async () => [{ version: '2.1.0', date: '2026-12-17' }]),
     fetchOlder: vi.fn(async (version: string) => zip({ version, older: true })),
   }
   const notify = vi.fn()
@@ -99,7 +99,7 @@ describe('a Mandy zip given by hand', () => {
     const shown = store.offerOlder()
     expect(store.older).toBeNull()
     await shown
-    expect(store.older).toEqual(['2.1.0'])
+    expect(store.older).toEqual([{ version: '2.1.0', date: '2026-12-17' }])
     store.closeOlder()
     // Closed while it looks: it stays closed.
     const late = store.offerOlder()
@@ -108,8 +108,8 @@ describe('a Mandy zip given by hand', () => {
     expect(store.older).toBeUndefined()
     commands.olderVersions.mockRejectedValue('nobody answers')
     await store.offerOlder()
-    expect(store.older).toBeUndefined()
-    expect(notify).toHaveBeenCalledOnce()
+    expect(store.older).toEqual([])
+    expect(notify).not.toHaveBeenCalled()
   })
 
   test('a file that is not the official one of its version cannot be installed', async () => {

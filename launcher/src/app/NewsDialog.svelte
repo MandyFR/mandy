@@ -11,23 +11,20 @@
     news,
     updated,
     onclose,
+    onolder,
   }: {
     news: News
     /** The launcher was just updated to it. */
     updated: boolean
     onclose: () => void
+    /** Shows the older versions, where they can be shown. */
+    onolder?: () => void
   } = $props()
 
-  const { commands, notices, liveCount, givenZip } = useStores()
+  const { commands, notices, liveCount } = useStores()
 
   const text = $derived(news.texts[i18n.lang])
   const items = $derived(text.items.filter((item) => item.needs !== 'liveCount' || liveCount))
-
-  /** The older versions, shown under the version in the top bar. */
-  function goBack(): void {
-    onclose()
-    void givenZip.offerOlder()
-  }
 
   async function all(): Promise<void> {
     try {
@@ -54,8 +51,8 @@
     <div class="acts">
       <Button variant="primary" onclick={onclose}>{t('news.close')}</Button>
       <Button variant="ghost" onclick={() => void all()}>{t('news.all')}</Button>
-      {#if updated && !onLinux()}
-        <Button variant="ghost" onclick={goBack}>{t('update.older')}</Button>
+      {#if updated && onolder && !onLinux()}
+        <Button variant="ghost" onclick={onolder}>{t('update.older')}</Button>
       {/if}
     </div>
   </div>

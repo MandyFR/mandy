@@ -56,3 +56,9 @@ export function formatAgo(unix: number, nowMs: number = Date.now()): string {
   if (secs < 86400) return rtf.format(-Math.floor(secs / 3600), 'hour')
   return rtf.format(-Math.floor(secs / 86400), 'day')
 }
+
+/** A day written `2026-12-25`, short and without its year (Dec 25 / 25 déc.). */
+export function formatDay(day: string): string {
+  const date = new Date(`${day}T12:00:00`)
+  return new Intl.DateTimeFormat(LOCALES[i18n.lang], { day: 'numeric', month: 'short' }).format(date)
+}

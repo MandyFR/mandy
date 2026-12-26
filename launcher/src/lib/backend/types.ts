@@ -250,6 +250,12 @@ export interface UpdateInfo {
   installed?: string
 }
 
+/** A version the player can go back to, and the day it came out, `2026-12-25` (updater.rs `Older`). */
+export interface OlderVersion {
+  version: string
+  date: string
+}
+
 /** A Mandy zip the player gave (updater.rs `GivenZip`). */
 export interface GivenZip {
   path: string

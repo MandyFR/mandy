@@ -7,6 +7,7 @@ import type {
   FgTools,
   GameFilesCheck,
   GivenZip,
+  OlderVersion,
   Hardware,
   LauncherStats,
   GameDisplay,
@@ -158,7 +159,7 @@ export interface Commands {
   /** Installs the zip looked at last. The launcher starts again (null), or goes on with this leonida.exe (Linux). */
   installZip(path: string, leonidaExe: string): Promise<string | null>
   /** The versions the player can go back to, newest first: those a site still has. */
-  olderVersions(): Promise<string[]>
+  olderVersions(): Promise<OlderVersion[]>
   /** Downloads one of them and says what it is; nothing is installed. */
   fetchOlder(version: string): Promise<GivenZip>
   checkGameFiles(config: Config): Promise<GameFilesCheck>

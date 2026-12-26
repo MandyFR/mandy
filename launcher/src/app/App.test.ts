@@ -813,17 +813,26 @@ describe('version and update', () => {
 
   test('the version shows the older ones still online; one is asked about before it goes in', async () => {
     const installZip = vi.fn(async () => null)
-    await startPlain({ commands: { installZip, olderVersions: async () => ['2.2.1', '2.1.4'] } })
+    await startPlain({
+      commands: {
+        installZip,
+        olderVersions: async () => [
+          { version: '2.2.1', date: '2026-12-25' },
+          { version: '2.1.4', date: '2026-12-21' },
+        ],
+      },
+    })
     const user = userEvent.setup()
     await user.click(screen.getByRole('button', { name: 'v2.0.0' }))
     const card = await screen.findByTestId('older-versions')
     expect(card).toHaveTextContent('Your saves stay.')
-    expect([...card.querySelectorAll('button')].map((button) => button.textContent.trim())).toEqual(['2.2.1', '2.1.4'])
+    expect([...card.querySelectorAll('li b')].map((item) => item.textContent)).toEqual(['2.0.0', '2.2.1', '2.1.4'])
+    expect(card).toHaveTextContent('Dec 21')
     await user.keyboard('{Escape}')
     expect(screen.queryByTestId('older-versions')).not.toBeInTheDocument()
     await waitFor(() => expect(stores.update.state.kind).toBe('up-to-date'))
     await user.click(screen.getByRole('button', { name: /v2\.0\.0|Up to date/ }))
-    await user.click(await screen.findByRole('button', { name: '2.1.4' }))
+    await user.click(await screen.findByRole('button', { name: /^2\.1\.4/ }))
     expect(screen.queryByTestId('older-versions')).not.toBeInTheDocument()
     const asked = await screen.findByTestId('given-zip')
     expect(asked).toHaveTextContent('Mandy 2.1.4')

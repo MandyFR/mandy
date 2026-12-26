@@ -253,7 +253,12 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     checkUpdate: () => (scenario.sitesSilent ? Promise.reject(scenario.sitesSilent) : Promise.resolve(scenario.update)),
     lookAtZip: (path) => Promise.resolve({ ...scenario.givenZip, path }),
     installZip: () => Promise.resolve(null),
-    olderVersions: () => Promise.resolve(['2.2.1', '2.2.0', '2.1.4']),
+    olderVersions: () =>
+      Promise.resolve([
+        { version: '2.2.1', date: '2026-12-25' },
+        { version: '2.2.0', date: '2026-12-24' },
+        { version: '2.1.4', date: '2026-12-21' },
+      ]),
     fetchOlder: (version) => Promise.resolve({ ...scenario.givenZip, version, origin: 'official', older: true }),
     teamMessage: () => Promise.resolve(scenario.message),
     openMessageLink: () => Promise.resolve(),

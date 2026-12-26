@@ -835,7 +835,7 @@ async fn look_at_zip(state: State<'_, Launcher>, path: PathBuf) -> Reply<updater
 
 /// The versions the player can go back to, as far as a site still has them.
 #[tauri::command]
-async fn older_versions(state: State<'_, Launcher>) -> Reply<Vec<&'static str>> {
+async fn older_versions(state: State<'_, Launcher>) -> Reply<Vec<updater::Older>> {
     let base = state.base.clone();
     async_runtime::spawn_blocking(move || {
         let answer = reply(updater::older_versions(&base));
