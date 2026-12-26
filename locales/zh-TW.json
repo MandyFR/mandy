@@ -768,7 +768,6 @@
         "recommend.why.rt_off": "顯示記憶體為 4 GB 或更少時，光線追蹤會占滿顯示記憶體。關閉後遊戲仍可玩，但間接光照只是估算。",
         "recommend.why.stream_default": "保持預設時，串流預算會依此顯示卡調整。超過其份額顯示卡會被塞滿、幀率暴跌；過低則材質載入太慢。",
         "recommend.why.tex_2": "6 GB 或更少記憶體的顯示卡很快會被塞滿：降低兩級可讓材質留在記憶體中。",
-        "recommend.why.tex_whole": "Series S 為 8 GB 顯示卡留出了使用完整紋理的空間。",
         "setting.alpha_transmission.about": "光線穿透薄表面（樹葉、布料）的品質。",
         "setting.alpha_transmission.label": "薄表面透光",
         "setting.anisotropic_16.about": "讓遠處的道路、地面和牆面保持清晰，會佔用少量顯示卡時間。",

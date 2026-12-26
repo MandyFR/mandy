@@ -769,7 +769,6 @@
         "recommend.why.rt_off": "Avec 4 Go ou moins sur la carte, le ray tracing en remplit la mémoire. Désactivé, le jeu reste jouable ; sa lumière indirecte n’est alors qu’une estimation.",
         "recommend.why.stream_default": "Laissé par défaut, le budget de streaming est dimensionné pour cette carte. Au-dessus de sa part, la carte se remplit et les images par seconde s'effondrent ; trop bas, les textures arrivent trop lentement.",
         "recommend.why.tex_2": "Une carte de 6 Go ou moins se remplit vite : deux niveaux en dessous gardent les textures dans sa mémoire.",
-        "recommend.why.tex_whole": "La Series S laisse à une carte de 8 Go la place pour les textures entières.",
         "setting.alpha_transmission.about": "Qualité de la lumière traversant les surfaces fines (feuilles, tissu).",
         "setting.alpha_transmission.label": "Lumière à travers les surfaces fines",
         "setting.anisotropic_16.about": "Garde les routes, les sols et les murs nets au loin, pour un peu de temps de la carte graphique.",

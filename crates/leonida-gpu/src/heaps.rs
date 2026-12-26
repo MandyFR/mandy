@@ -80,7 +80,7 @@
 //! 0.5 for 4 MB (0.6) and 0.4 for 1 MB (0.6): a chunk waits less for its own, but the
 //! same bytes take more heaps, and more time in all.
 //!
-//! **Geometry's heaps past the target** (`LEONIDA_GEOMETRY_HEAPS_PAST`, on by default).
+//! **Geometry's heaps past the target** (`LEONIDA_GEOMETRY_HEAPS_PAST=1`, off until measured in the game).
 //! On a card of 12 GB geometry's heaps hold eight chunks, 32 MB. In a player's session of
 //! 51 minutes there, the card 1,045 MB past its target, geometry gave back 292 MB of chunks in
 //! 20 s and what stood empty in the buffers' heaps grew by 292: the card stayed over its

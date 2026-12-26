@@ -154,10 +154,9 @@ pub(crate) fn who() -> Who {
     taken().who
 }
 
-/// Whether that is one of ours; before the engine asks: whether it would be. (Nothing is settled by the question.)
-pub(crate) fn is_ours() -> bool {
-    let taken = *held(&TAKEN);
-    taken.unwrap_or_else(asked).who != Who::Own
+/// Whether it is to be one of ours, by what the player wishes now: a change counts before the engine has taken it. (Nothing is settled by the question.)
+pub(crate) fn to_be_ours() -> bool {
+    asked().who != Who::Own
 }
 
 /// Whether that is DLSS; before the engine asks: whether it would be.

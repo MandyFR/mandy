@@ -765,7 +765,6 @@
         "recommend.why.rt_off": "Przy 4 GB lub mniej na karcie ray tracing zapełnia jej pamięć. Po wyłączeniu gra pozostaje grywalna; jej światło pośrednie jest wtedy tylko przybliżeniem.",
         "recommend.why.stream_default": "Domyślnie budżet strumieniowania jest dobrany do tej karty. Powyżej jej udziału karta się zapełnia i liczba klatek spada; za nisko tekstury wczytują się zbyt wolno.",
         "recommend.why.tex_2": "Karta z 6 GB lub mniej szybko się zapełnia: dwa poziomy niżej utrzymują tekstury w jej pamięci.",
-        "recommend.why.tex_whole": "Series S zostawia karcie 8 GB miejsce na pełne tekstury.",
         "setting.alpha_transmission.about": "Jakość światła przechodzącego przez cienkie powierzchnie (liście, tkaniny).",
         "setting.alpha_transmission.label": "Przenikanie światła",
         "setting.anisotropic_16.about": "Drogi, podłogi i ściany są ostre także w oddali, kosztem odrobiny czasu karty graficznej.",

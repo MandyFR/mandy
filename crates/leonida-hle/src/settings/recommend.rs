@@ -418,16 +418,6 @@ pub fn propose(hw: &Hardware, heap: Option<Option<u32>>, optiscaler_generates: b
                 "recommend.why.tex_2",
                 "player reports: 2 (low confidence); the launcher's 6 GB preset",
             ));
-        } else if tier == Tier::Gb8 {
-            // What this advice was before: it is taken back where it was followed.
-            lines.push(line(
-                Settings,
-                "texture_detail",
-                "default",
-                Is("1 level down"),
-                "recommend.why.tex_whole",
-                "other ports' default for the Series S on such cards",
-            ));
         }
         // Frame generation where the base frame rate carries it, only while
         // the player left it at its default, and not where OptiScaler
@@ -1342,7 +1332,7 @@ mod tests {
             assert_eq!(p.tier, Tier::Gb8, "{name}");
             assert_eq!(value(&p, "console"), Some("series-s"), "{name}");
             assert_eq!(value(&p, "upscaler_mode"), Some("quality"), "{name}");
-            assert_eq!(value(&p, "texture_detail"), Some("default"), "{name}");
+            assert_eq!(value(&p, "texture_detail"), None, "{name}");
             assert_eq!(value(&p, "stream_budget"), Some("default"), "{name}");
             assert_eq!(value(&p, "frame_generation"), None, "{name}");
         }
@@ -1766,8 +1756,8 @@ mod tests {
             _ => String::new(),
         };
         let list = changes(&p, &set);
-        assert_eq!(keys(&list), ["resolution", "texture_detail", "stream_budget"]);
-        assert_eq!(list[2].from, "4000");
+        assert_eq!(keys(&list), ["resolution", "stream_budget"]);
+        assert_eq!(list[1].from, "4000");
         // Every line is in the comparison, changing or not.
         assert_eq!(compare(&p, &set).len(), p.lines.len());
         let p = propose(&pc("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282), None, false);

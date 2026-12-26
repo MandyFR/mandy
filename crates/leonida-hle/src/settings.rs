@@ -1829,10 +1829,17 @@ fn allows_taa_off(value: Option<&str>) -> bool {
 /// The levels the title adds to every texture by hand.
 const LEVEL_BIAS: &str = "texture_level_bias";
 
+/// Another upscaler was chosen in play: the title is told its [`LEVEL_BIAS`] anew, which goes by who upscales.
+fn level_bias_anew(opts: &mut [Opt]) {
+    if let Some(o) = opts.iter_mut().find(|o| o.def.key == LEVEL_BIAS) {
+        o.queued.get_or_insert(o.running);
+        QUEUED.store(true, Ordering::Release);
+    }
+}
+
 /// The [`LEVEL_BIAS`] written into a block: `asked`, ours. With none, the title's own, which is -1.5 on the Series S
 /// (0 on the Series X) beside what its upscaler asks for: made for the console's upscaler, it draws fine patterns too
-/// sharp for DLSS, FSR and XeSS (`ours`), as grain that changes with every frame, and is left out under them. After
-/// another port ([credits.md](../../../docs/credits.md)).
+/// sharp for DLSS, FSR and XeSS (`ours`), as grain that changes with every frame, and is left out under them.
 fn level_bias(asked: Option<f64>, title: Option<f64>, ours: bool) -> Option<f64> {
     match title {
         Some(title) if asked.is_none() && title < 0.0 => Some(if ours { 0.0 } else { title }),

@@ -952,11 +952,11 @@ pub(crate) fn card_heaps_snug() -> bool {
 }
 
 /// Whether a heap made for streamed geometry while the card's use is past its target holds
-/// one chunk, and so goes back with it (`LEONIDA_GEOMETRY_HEAPS_PAST`, `crate::heaps`; on by
-/// default, `0` turns it off).
+/// one chunk, and so goes back with it (`LEONIDA_GEOMETRY_HEAPS_PAST`, `crate::heaps`; off by
+/// default until it is measured in the game).
 pub(crate) fn geometry_heaps_past() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_default_on(&ON, "LEONIDA_GEOMETRY_HEAPS_PAST", "geometry's heaps of one chunk while the card is past its target")
+    env_asked(&ON, "LEONIDA_GEOMETRY_HEAPS_PAST", "geometry's heaps of one chunk while the card is past its target")
 }
 
 /// Whether the small host copies in the card's memory go to heaps of 4 MiB

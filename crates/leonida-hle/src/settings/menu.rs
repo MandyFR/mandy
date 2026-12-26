@@ -904,6 +904,9 @@ pub(super) fn change_all(s: &mut State, to: &[(usize, Pick)]) {
         if def.target == Target::FrameGenerator {
             clamp_for_xefg(s);
         }
+        if def.target == Target::Upscaler {
+            super::level_bias_anew(&mut s.opts);
+        }
     }
 }
 

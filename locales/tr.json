@@ -766,7 +766,6 @@
         "recommend.why.rt_off": "Kartta 4 GB veya daha az bellek varken ışın izleme belleği doldurur. Kapalıyken oyun oynanabilir kalır; dolaylı ışığı o zaman yalnızca bir tahmindir.",
         "recommend.why.stream_default": "Varsayılanda akış bütçesi bu karta göre boyutlanır. Payının üstünde kart dolar ve kare hızı çöker; çok düşükse dokular çok yavaş gelir.",
         "recommend.why.tex_2": "6 GB veya daha az belleği olan bir kart çabuk dolar: iki seviye aşağısı dokuları belleğinde tutar.",
-        "recommend.why.tex_whole": "Series S, 8 GB'lık bir kartta tam dokular için yer bırakır.",
         "setting.alpha_transmission.about": "İnce yüzeylerden (yaprak, kumaş) geçen ışık kalitesi.",
         "setting.alpha_transmission.label": "İnce yüzey ışığı",
         "setting.anisotropic_16.about": "Yolları, zeminleri ve duvarları uzakta keskin tutar; ekran kartının az bir zamanını alır.",
