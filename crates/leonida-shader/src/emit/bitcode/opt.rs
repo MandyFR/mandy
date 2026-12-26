@@ -9390,6 +9390,20 @@ impl Module {
         any_changed
     }
 
+    // amd-only: begin
+    /// Whether an instruction reached from the entry reads input element `id`.
+    pub(crate) fn reads_input(&self, id: u64) -> bool {
+        let reached = self.reached();
+        self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]).flat_map(|(_, blk)| &blk.body).any(|&i| {
+            let Op::Call(f, args) = &self.insts[i as usize].op else { return false };
+            let name = self.funcs[*f as usize].name.as_str();
+            let reads = ["loadInput", "attributeAtVertex", "evalSnapped", "evalSampleIndex", "evalCentroid"];
+            reads.iter().any(|r| name.strip_prefix("dx.op.").is_some_and(|n| n.starts_with(r)))
+                && args.get(1).and_then(|&a| self.int_k(a)).is_none_or(|(_, k)| k == id)
+        })
+    }
+
+    // amd-only: end
     /// See [`Usage`]: over the blocks reached from the entry.
     pub(crate) fn usage(&self) -> Usage {
         let mut u = Usage::default();
