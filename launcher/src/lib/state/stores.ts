@@ -6,6 +6,7 @@ import { runtimeNeeded } from '../settings/rules'
 import { onLinux } from '../util'
 import { ConsoleStore } from './console.svelte'
 import type { Navigate } from './context'
+import { EngineStore } from './engine.svelte'
 import { FgToolsStore } from './fgtools.svelte'
 import { MessageStore } from './message.svelte'
 import { FirstSteps } from './firstSteps.svelte'
@@ -38,6 +39,8 @@ import { messageOf } from '../util'
 export interface Stores {
   run: RunStore
   settings: SettingsStore
+  /** Which engine PLAY starts. */
+  engine: EngineStore
   setup: SetupStore
   /** The first steps, on PLAY. */
   firstSteps: FirstSteps
@@ -139,6 +142,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
   const config = () => settings.config
 
   const prepare = new PrepareStore({ commands, config })
+  const engine = new EngineStore({ commands, settings })
   const setup: SetupStore = new SetupStore({
     commands,
     events,
@@ -186,6 +190,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     openSetup: () => navigate('setup'),
     turnGenerationOff: () => settings.setValue('frame_generation', 'off'),
     openGeneration: () => navigate('settings', 'image'),
+    useUsualEngine: () => engine.choose('usual'),
     chooseGame,
     usesPackage: (id) => runtimeNeeded(id, hardware.current),
     onPlaying: () => playWindow.playing(),
@@ -193,6 +198,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
       playWindow.ended()
       void prepare.refresh()
       void stats.refresh()
+      void engine.refresh()
       void setup.refresh()
       void saves.readCurrent()
       // The game's own menu can change settings.ini while it runs.
@@ -288,6 +294,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
   return {
     run,
     settings,
+    engine,
     setup,
     firstSteps,
     gamefiles: new GameFilesStore({ commands, events, config }),

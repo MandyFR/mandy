@@ -125,6 +125,7 @@ export async function bootStores(stores: Stores): Promise<void> {
   quiet(stores.stats.refresh())
   quiet(stores.fgTools.refresh())
   quiet(stores.ditto.refresh())
+  quiet(stores.engine.refresh())
   // Read only for the card on PLAY, which is not shown (gameRecommendation.ts).
   if (gameRecommendation.shown) quiet(stores.recommend.refresh())
   const hardware = stores.hardware.refresh().then(() => stores.settings.applyMfgDefault(stores.hardware.current))
@@ -169,9 +170,18 @@ export function watchPaths(stores: Stores): () => void {
           if (!stores.selfInstall.shown) return stores.runtimes.autoInstall(stores.hardware.current)
         })
         void stores.prepare.refresh()
+        void stores.engine.refresh()
         void stores.ditto.refresh()
         void stores.saves.readCurrent()
       })
+    })
+    // Each engine prepares its own.
+    let engine = untrack(() => stores.engine.native)
+    $effect(() => {
+      const next = stores.engine.native
+      if (next === engine) return
+      engine = next
+      untrack(() => void stores.prepare.refresh())
     })
     // Mandy's Direct3D 12 went, or was installed again: the pipelines there are may be another one's (stats.rs `direct3d`).
     const direct3d = (): string | undefined => stores.runtimes.packages.find(({ id }) => id === 'agility')?.status

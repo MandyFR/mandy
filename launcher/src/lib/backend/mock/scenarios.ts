@@ -15,6 +15,7 @@ import type {
   SavesAnswer,
   SaveSource,
   MyReport,
+  NativeEngine,
   SentReport,
   SetupCheck,
   StartCheck,
@@ -75,6 +76,13 @@ export const SCENARIO_NAMES = [
   'report-many',
   'report-offline',
   'my-reports',
+  'native-offered',
+  'native-first',
+  'native-shaders',
+  'native-ready',
+  'native-unused',
+  'native-crashed',
+  'native-no-room',
 ] as const
 
 export type ScenarioName = (typeof SCENARIO_NAMES)[number]
@@ -111,6 +119,8 @@ export interface Scenario {
   myReports: MyReport[]
   checks: SetupCheck[]
   hardware: Hardware
+  /** The native engine on this PC. */
+  nativeEngine: NativeEngine
   stats: LauncherStats
   packages: Package[]
   fgTools: FgTools | null
@@ -129,7 +139,17 @@ export interface Scenario {
   importRefused: SavesAnswer | null
 }
 
+/** Mandy without the native engine's programs. */
+const noNative: NativeEngine = { there: false, made: 0, copies: '' }
+const withNative: NativeEngine = {
+  there: true,
+  made: 0,
+  copies: 'C:\\Example\\Data\\7952987A\\saves-before-native',
+}
+const nativeMade: NativeEngine = { ...withNative, made: 4.1 * 1024 ** 3 }
+
 const defaultLaunch: LaunchOptions = {
+  engine: 'usual',
   console: 'series-x',
   resolution: '1920x1080',
   streamBudget: null,
@@ -530,6 +550,7 @@ function scenario(overrides: Partial<Scenario>): Scenario {
     myReports: [],
     checks: okChecks,
     hardware,
+    nativeEngine: noNative,
     stats: readyStats,
     packages,
     fgTools: noFgTools,
@@ -620,6 +641,14 @@ const updated: Bootstrap = {
   appVersion: '2.2.1',
   liveCount: true,
 }
+
+/** A player who chose the native engine. */
+const natively = (more: Partial<Scenario> = {}): Scenario =>
+  scenario({
+    bootstrap: bootstrap({ ...sampleConfig, launch: { ...defaultLaunch, engine: 'native' } }),
+    nativeEngine: nativeMade,
+    ...more,
+  })
 
 export const scenarios: Record<ScenarioName, Scenario> = {
   'first-run': scenario({
@@ -782,5 +811,39 @@ export const scenarios: Record<ScenarioName, Scenario> = {
         answer: 'Your card is full. Lower the textures one step.',
       }),
     ],
+  }),
+  // The native engine: offered, chosen before its first start, preparing, ready, played without, ended badly.
+  'native-offered': scenario({ nativeEngine: withNative }),
+  'native-first': natively({ prepareState: 'not_prepared', nativeEngine: withNative }),
+  'native-shaders': natively({
+    prepareState: 'not_prepared',
+    nativeEngine: withNative,
+    startOnLoad: true,
+    statusScript: [
+      { delayMs: 0, status: starting },
+      { delayMs: 200, status: { ...starting, message: '@shaders 170', done: 14_000, total: 28_000 } },
+    ],
+  }),
+  'native-ready': natively(),
+  'native-unused': natively({
+    startOnLoad: true,
+    statusScript: [
+      { delayMs: 0, status: starting },
+      {
+        delayMs: 200,
+        status: {
+          ...starting,
+          nativeUnused: 'getting ready takes 11 GB on the disk of C:\\Example\\Cache\\native\\program, and 6 are free',
+        },
+      },
+    ],
+  }),
+  'native-crashed': natively(
+    endedWith({ reason: 'access_violation', driver: 'nvwgf2umx.dll', native: true, reportable: true }),
+  ),
+  'native-no-room': natively({
+    prepareState: 'not_prepared',
+    nativeEngine: withNative,
+    startCheck: { ...clearStart, room: { drive: 'C:', free: 6.2 * 1024 ** 3, needed: 11 * 1024 ** 3 } },
   }),
 }

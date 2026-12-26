@@ -468,7 +468,8 @@ fn main() -> Result<()> {
             if execute {
                 known_build::check(&exe)?;
                 // The second engine, if the player asked for it (`LEONIDA_NATIVE=1`): the game has been played then.
-                if let Some(code) = native::play(&exe, console.map(|console| matches!(console, Console::SeriesS))) {
+                let series_s = console.map(|console| matches!(console, Console::SeriesS));
+                if let Some(code) = native::play(&exe, &native::Asked { series_s, stream_budget, card_budget, title_args: &title_args }) {
                     std::process::exit(code);
                 }
                 #[cfg(windows)]

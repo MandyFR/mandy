@@ -130,7 +130,8 @@ export function quickSummary(config: Config, values: Values): string {
     scaling = name === auto && how === auto ? auto : `${name} ${how}`
   }
 
-  const parts = [preset, resolutionLabel(config.launch.resolution), scaling]
+  const engine = config.launch.engine === 'native' ? [t('play.summary.native')] : []
+  const parts = [...engine, preset, resolutionLabel(config.launch.resolution), scaling]
   const generation = values.frame_generation ?? 'default'
   if (generation !== 'default' && generation !== 'off') parts.push(`FG ${generation.replace(/x$/i, '×')}`)
   return parts.join(' · ')

@@ -1,0 +1,249 @@
+//! The native engine (docs/native-engine.md): the second engine, experimental, off unless the player chose it. leonida.exe
+//! plays with it when it is told [`SWITCH`], and starts the usual one with a reason when it cannot. Here: whether it is
+//! there, what it has made on this PC, and the lines leonida.exe says of it.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use serde::Serialize;
+
+use crate::{config::Config, process, stats::PrepareState};
+
+/// Asks leonida.exe to play with the native engine (`apps/leonida/src/native.rs`).
+pub const SWITCH: &str = "LEONIDA_NATIVE";
+/// `LaunchOptions::engine` when the player chose it.
+pub const NATIVE: &str = "native";
+/// Beside leonida.exe, the engine's own programs. The first is the one leonida.exe runs.
+pub const FILES: [&str; 4] =
+    ["native/leonida-native.exe", "native/leonida_native.dll", "native/make-pack.exe", "native/D3D12/D3D12Core.dll"];
+/// In the cache folder, all it makes there.
+pub const FOLDER: &str = "native";
+/// Beside the saves, the copies of them it makes before a start (`native/apps/game/src/kept.rs`).
+pub const COPIES: &str = "saves-before-native";
+
+// What it asks for before it makes something (`native/apps/game/src/play.rs`, `ROOM`), and what is left alone.
+const PACK: u64 = 2 << 30;
+const PIPELINES: u64 = 7 << 30;
+pub const SPARE: u64 = 2 << 30;
+
+/// What the window shows of it.
+#[derive(Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeEngine {
+    /// Its programs lie beside leonida.exe, on a system that runs them: it can be chosen.
+    there: bool,
+    /// The bytes it made on this PC.
+    made: u64,
+    /// Where the saves are copied before it has them.
+    copies: PathBuf,
+}
+
+pub fn look(config: &Config, size: impl Fn(&Path) -> u64) -> NativeEngine {
+    NativeEngine {
+        there: is_there(&config.paths.leonida_exe),
+        made: folder(config).map_or(0, |folder| size(&folder)),
+        copies: config.paths.data_dir.join("7952987A").join(COPIES),
+    }
+}
+
+/// (Not under Proton: nobody has seen it run there.)
+fn is_there(leonida_exe: &Path) -> bool {
+    cfg!(windows) && leonida_exe.parent().is_some_and(|dir| dir.join(FILES[0]).is_file())
+}
+
+fn folder(config: &Config) -> Option<PathBuf> {
+    let cache = process::run_cache_dir(config);
+    (!cache.as_os_str().is_empty()).then(|| cache.join(FOLDER))
+}
+
+/// The next PLAY is for it. (Chosen, but its programs are gone: leonida.exe says so, and the window.)
+pub fn chosen(config: &Config) -> bool {
+    config.launch.engine == NATIVE
+}
+
+fn has_pack(folder: &Path) -> bool {
+    // (Without the note it is one that was begun.)
+    folder.join("program/render.pack").is_file() && folder.join("program/render.pack.from").is_file()
+}
+
+/// `ready-<number>.bin`: once everything is compiled for a card and driver (`render/prepare.rs`).
+fn has_pipelines(folder: &Path) -> bool {
+    let ready = |name: &str| name.starts_with("ready-") && name.ends_with(".bin");
+    let files = [folder.join("pipelines/pc"), folder.join("pipelines")];
+    files.iter().flat_map(fs::read_dir).flatten().flatten().any(|entry| entry.file_name().to_str().is_some_and(ready))
+}
+
+/// Whether its next start prepares something first, as far as what lies there says it: a new driver is only known to it.
+pub fn state(config: &Config) -> PrepareState {
+    match folder(config) {
+        None => PrepareState::Unknown,
+        Some(folder) if has_pack(&folder) && has_pipelines(&folder) => PrepareState::Prepared,
+        Some(_) => PrepareState::NotPrepared,
+    }
+}
+
+/// What its start writes, and where (`start_check.rs`).
+pub fn needs(config: &Config) -> Vec<(PathBuf, u64)> {
+    let Some(folder) = folder(config) else { return Vec::new() };
+    let mut needs = Vec::new();
+    if !has_pack(&folder) {
+        needs.push((folder.join("program"), PACK));
+    }
+    if !has_pipelines(&folder) {
+        needs.push((folder.join("pipelines"), PIPELINES));
+    }
+    needs
+}
+
+/// Whether `command` starts the game with it, as leonida.exe reads the switch.
+pub fn is_asked(command: &Command) -> bool {
+    let value = command.get_envs().filter(|(name, _)| name.eq_ignore_ascii_case(SWITCH)).last().and_then(|(_, value)| value);
+    let value = value.map(|value| value.to_string_lossy().trim().to_ascii_lowercase());
+    value.is_some_and(|value| !matches!(value.as_str(), "" | "0" | "off" | "no" | "false"))
+}
+
+/// A line of leonida.exe about it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Said {
+    /// It is started.
+    Asked,
+    /// The game's shaders are made ready, for minutes.
+    Prepares,
+    /// All is ready, and the game runs.
+    Begins,
+    /// The game was played and ended badly: Windows' code, and why, where that is known.
+    Ended { code: Option<i32>, why: Option<String> },
+    /// The usual engine plays instead, for this reason.
+    Unused(String),
+}
+
+pub fn said(line: &str) -> Option<Said> {
+    let line = line.trim();
+    if let Some(rest) = line.strip_prefix("native engine  ") {
+        if rest.starts_with("asked for (") {
+            return Some(Said::Asked);
+        }
+        let why = rest.strip_prefix("not used: ")?.trim_end_matches(". The usual engine starts (LEONIDA_NATIVE)");
+        return Some(Said::Unused(why.to_owned()));
+    }
+    let rest = line.strip_prefix("native: ")?;
+    if rest == "the game begins" {
+        return Some(Said::Begins);
+    }
+    if rest.starts_with("the game's shaders are made ready for this card") {
+        return Some(Said::Prepares);
+    }
+    // As the standard library writes an ExitStatus: `exit code: 0xc0000005`, `exit code: 1`.
+    let ended = rest.strip_prefix("the game ended with exit code: ")?;
+    let (code, why) = ended.split_once(": ").map_or((ended, None), |(code, why)| (code, Some(why.to_owned())));
+    let code = match code.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok().map(|code| code as i32),
+        None => code.parse().ok(),
+    };
+    Some(Said::Ended { code, why })
+}
+
+/// The module and offset it crashed at, of a [`Said::Ended`]'s reason, as the usual engine's line on a crash has them.
+pub fn fault(code: Option<i32>, why: &str) -> Option<String> {
+    let at = why.strip_prefix("a crash at ")?;
+    Some(format!("unhandled exception {:#010x} at {at}", code? as u32))
+}
+
+/// The end of its log, for the Console and a report: what leonida.exe says of it is a few lines alone.
+pub fn log_end(config: &Config, lines: usize) -> Vec<String> {
+    let Some(path) = folder(config).map(|folder| folder.join("logs/native.log")) else { return Vec::new() };
+    let Ok(bytes) = fs::read(path) else { return Vec::new() };
+    let text = String::from_utf8_lossy(&bytes);
+    let all: Vec<&str> = text.lines().collect();
+    all[all.len().saturating_sub(lines)..].iter().map(|line| (*line).to_owned()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn its_lines_are_read() {
+        assert_eq!(said("native engine  asked for (LEONIDA_NATIVE=1)"), Some(Said::Asked));
+        assert_eq!(said("native: the game's shaders are made ready for this card, once: this takes minutes"), Some(Said::Prepares));
+        assert_eq!(said("native: the game begins"), Some(Said::Begins));
+        let unused = said("native engine  not used: the game is running already. The usual engine starts (LEONIDA_NATIVE)");
+        assert_eq!(unused, Some(Said::Unused("the game is running already".into())));
+        let ended = |code: u32, why: Option<&str>| Some(Said::Ended { code: Some(code as i32), why: why.map(str::to_owned) });
+        assert_eq!(said("native: the game ended with exit code: 1"), ended(1, None));
+        assert_eq!(said("native: the game ended with exit code: 0x887a0005"), ended(0x887A_0005, None));
+        let crash = said("native: the game ended with exit code: 0xc0000005: a crash at nvwgf2umx.dll+0x12ab");
+        assert_eq!(crash, ended(0xC000_0005, Some("a crash at nvwgf2umx.dll+0x12ab")));
+        for other in ["native: ready in 339 s, 983 MB", "native engine  something else", "the game begins", ""] {
+            assert_eq!(said(other), None, "{other}");
+        }
+        assert_eq!(
+            fault(Some(0xC000_0005_u32 as i32), "a crash at nvwgf2umx.dll+0x12ab").as_deref(),
+            Some("unhandled exception 0xc0000005 at nvwgf2umx.dll+0x12ab")
+        );
+        assert_eq!(fault(Some(3), "the card was lost"), None);
+    }
+
+    /// These lines are leonida.exe's and the engine's own.
+    #[test]
+    fn its_lines_are_those_that_are_written() {
+        let leonida = include_str!("../../../apps/leonida/src/native.rs");
+        assert!(leonida.contains(r#"println!("native engine  not used: {why}. The usual engine starts ({SWITCH})")"#));
+        assert!(leonida.contains(r#"println!("native engine  asked for ({SWITCH}=1)")"#));
+        assert!(leonida.contains(&format!("const SWITCH: &str = \"{SWITCH}\"")));
+        let play = include_str!("../../../native/apps/game/src/play.rs");
+        for line in ["native: the game begins\"", "native: the game's shaders are made ready for this card", "native: the game ended with {ended}{}"] {
+            assert!(play.contains(line), "{line}");
+        }
+        assert!(play.contains("const ROOM: [u64; 3] = [2 * GIB, 7 * GIB, 2 * GIB];"));
+        assert_eq!([PACK, PIPELINES, SPARE].map(|room| room >> 30), [2, 7, 2]);
+        assert!(include_str!("../../../native/apps/game/src/kept.rs").contains(&format!("const FOLDER: &str = \"{COPIES}\"")));
+    }
+
+    #[test]
+    fn what_it_made_says_what_its_next_start_makes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        assert_eq!((state(&config), needs(&config).len()), (PrepareState::Unknown, 0), "no cache folder chosen");
+        config.paths.cache_dir = dir.path().to_owned();
+        let native = dir.path().join(FOLDER);
+        let sizes = |config: &Config| needs(config).iter().map(|(_, bytes)| bytes >> 30).collect::<Vec<_>>();
+        assert_eq!((state(&config), sizes(&config)), (PrepareState::NotPrepared, vec![2, 7]));
+        fs::create_dir_all(native.join("program")).unwrap();
+        fs::write(native.join("program/render.pack"), b"pack").unwrap();
+        assert_eq!(sizes(&config), [2, 7], "one that nobody says is whole");
+        fs::write(native.join("program/render.pack.from"), b"for").unwrap();
+        fs::create_dir_all(native.join("pipelines/pc")).unwrap();
+        fs::write(native.join("pipelines/pc/code.bin"), b"half").unwrap();
+        assert_eq!((state(&config), sizes(&config)), (PrepareState::NotPrepared, vec![7]));
+        fs::write(native.join("pipelines/pc/ready-0123456789abcdef.bin"), b"").unwrap();
+        assert_eq!((state(&config), sizes(&config).len()), (PrepareState::Prepared, 0));
+        config.launch.engine = NATIVE.into();
+        assert!(chosen(&config) && !chosen(&Config::default()));
+    }
+
+    #[test]
+    fn the_switch_is_read_as_the_game_reads_it() {
+        let mut command = Command::new("leonida.exe");
+        assert!(!is_asked(&command));
+        for (value, asked) in [("1", true), ("on", true), (" Off ", false), ("0", false), ("", false)] {
+            assert_eq!(is_asked(command.env(SWITCH, value)), asked, "{value}");
+        }
+    }
+
+    #[test]
+    fn the_end_of_its_log_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.cache_dir = dir.path().to_owned();
+        assert!(log_end(&config, 2).is_empty());
+        let logs = dir.path().join("native/logs");
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(logs.join("native.log"), "one\ntwo\nthree\n").unwrap();
+        assert_eq!(log_end(&config, 2), ["two", "three"]);
+        assert_eq!(log_end(&config, 20).len(), 3);
+    }
+}

@@ -6,6 +6,27 @@ memory. It is a workspace of its own: nothing in `crates/` or `apps/` depends on
 
 `LEONIDA_NATIVE=1` asks for it. Whenever something is missing, `leonida.exe` says why in one line and the usual engine starts.
 
+## In the launcher
+
+PLAY has the choice "Engine: Usual / Native (experimental)", and SETTINGS › Game and folders the same row, wherever `native\leonida-native.exe`
+lies beside `leonida.exe`. It is off until the player turns it on, in a box that says what is missing, what the first start costs and where the
+copies of the saves are. The launcher then sets `LEONIDA_NATIVE=1` for PLAY alone (never for the questions it asks, "Compile only" or the
+benchmark). A `LEONIDA_NATIVE` typed in the advanced options goes over it.
+
+What it reads of `leonida.exe` (`launcher/src-tauri/src/native_engine.rs`; a test compares both sides):
+
+| Line | Means |
+|---|---|
+| `native engine  asked for (LEONIDA_NATIVE=1)` | it is started |
+| `native: the game's shaders are made ready for this card…` | `render.pack` is made |
+| `@progress shaders <done> <all> <seconds left>`, `@progress pipelines …` | the bar under PLAY, the one form there is. `make-pack.exe` and the game's process say it with `MANDY_LAUNCHER=1` |
+| `native: the game begins` | play counts from here |
+| `native: the game ended with exit code: <code>[: <why>]` | a crash of this engine: its report is titled "Native engine: …" |
+| `native engine  not used: <why>. The usual engine starts (LEONIDA_NATIVE)` | a notice with the reason, and a button back to the usual engine |
+
+STOP asks the game's window to close, wherever it is among the programs that came of `leonida.exe`, and gives it 14 seconds. Everything this
+engine starts ends with `leonida.exe`, however that one ends.
+
 ## What is there
 
 | Folder | What |
@@ -24,6 +45,8 @@ Rust as in `rust-toolchain.toml`, a C compiler (Visual Studio's), and `dxc.exe` 
 cd native
 cargo build --release
 ```
+
+For a release, `scripts\build_native.ps1` builds them without a path of whoever built them, and `launcher\scripts\make-release.ps1 -Native <folder>` takes them.
 
 Then put these beside `leonida.exe`, in a folder `native`: `leonida-native.exe`, `leonida_native.dll`, `make-pack.exe`, and
 `D3D12\D3D12Core.dll` (the same file as in `leonida.exe`'s own `D3D12\`; version 1.620). `LEONIDA_NATIVE_FOLDER` names another folder.
@@ -45,9 +68,9 @@ that file the game plays, stutters at first, and knows more at the next start.
 | `<cache>\native\program` | `leonida-native-game.exe`, `render.pack`: **made of the player's own game. Never to be shared, zipped or uploaded** (`leonida zip-logs` leaves out anything that begins like them) |
 | `<cache>\native\pipelines`, `dstorage`, `images` | what can be made again |
 | `<cache>\native\logs\native.log` | the log |
-| `<data>\7952987A\native-settings.ini` | its settings: a copy of `settings.ini` the first time, then its own |
+| `<data>\7952987A\native-settings.ini` | its settings. What changed in `settings.ini` since the last start with this engine is taken over at each start (`settings/carried.rs`), as far as it has the option: the last change counts, wherever it was made. The log and the launcher name the rest |
 | `<data>\7952987A\saves`, `storage` | the same saves as the usual engine. Only one of the two can have them open |
-| `<data>\7952987A\saves-before-native` | the saves as they were before each of the last three starts with this engine |
+| `<data>\7952987A\saves-before-native\saves-<date>` | the saves as they were before a start with this engine, copied when they are not those of the newest copy: the very first copy, and the five newest. Without a copy this engine does not start. The launcher lists them with the others, to put one back |
 
 ## Measuring
 

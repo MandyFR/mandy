@@ -640,6 +640,25 @@ pub fn anothers_value(key: &str, value: &str) -> bool {
     of.iter().any(|v| v.eq_ignore_ascii_case(value))
 }
 
+/// Options of the usual engine's file under another name than here, and values of theirs.
+const THEIR_KEYS: &[(&str, &str)] = &[("dlss_rr", "ray_reconstruction")];
+const THEIR_VALUES: &[(&str, &str, &str)] = &[("frame_generator", "xefg", "xess")];
+/// Options that are in the table, and that nothing here does yet.
+const NOT_YET: &[&str] = &["neural_rendering", "neural_rendering_scale"];
+
+/// What `key = value` of the usual engine's file is here: the option, and its value as this side writes it. None: this engine has nothing for it, or
+/// not that value. (The launcher says of its rows which do nothing here by this: it reads this file.)
+pub fn taken_as<'a>(key: &str, value: &'a str) -> Option<(&'static Setting, &'a str)> {
+    let key = THEIR_KEYS.iter().find(|(theirs, _)| *theirs == key).map_or(key, |&(_, ours)| ours);
+    let of = SETTINGS.iter().find(|of| of.key == key && !NOT_YET.contains(&key))?;
+    if value.eq_ignore_ascii_case("default") {
+        return Some((of, "default"));
+    }
+    let value = THEIR_VALUES.iter().find(|(k, theirs, _)| *k == key && theirs.eq_ignore_ascii_case(value)).map_or(value, |&(_, _, ours)| ours);
+    let same = |c: &Choice| c.text.eq_ignore_ascii_case(value) || value.parse::<f64>().is_ok_and(|n| (c.value - n).abs() < 1e-4);
+    of.choices.iter().find(|c| same(c)).map(|c| (of, c.text))
+}
+
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other

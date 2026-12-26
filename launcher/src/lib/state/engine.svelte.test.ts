@@ -1,0 +1,109 @@
+import { describe, expect, test, vi } from 'vitest'
+import type { Config, Definition, LaunchOptions } from '../backend/types'
+import type { LayoutRow } from '../settings/layout'
+import { EngineStore } from './engine.svelte'
+import { testConfig } from './fixtures/testConfig'
+import { nativeSaid } from './nativeSaid'
+import { nativeLack } from './settingsView'
+
+const known = { there: true, made: 0, copies: 'C:\\Data\\7952987A\\saves-before-native' }
+
+function store(engine = 'usual') {
+  const config: Config = testConfig()
+  config.launch.engine = engine
+  const setLaunch = vi.fn((key: keyof LaunchOptions, value: unknown) => {
+    Object.assign(config.launch, { [key]: value })
+  })
+  const nativeEngine = vi.fn(async () => known)
+  const settings = { config, setLaunch, flush: async () => {} }
+  return {
+    engine: new EngineStore({ commands: { nativeEngine, clearShaderCache: async () => 0 }, settings }),
+    setLaunch,
+  }
+}
+
+describe('the engine PLAY starts', () => {
+  test('is the usual one, and the choice is not shown where the other one is not there', async () => {
+    const { engine } = store()
+    expect([engine.native, engine.offered]).toEqual([false, false])
+    await engine.refresh()
+    expect([engine.native, engine.offered, engine.copies]).toEqual([false, true, known.copies])
+  })
+
+  test('is the native one only after the box said yes; the way back asks nothing', () => {
+    const { engine, setLaunch } = store()
+    engine.choose('native')
+    expect([engine.asking, engine.native]).toEqual([true, false])
+    engine.answer(false)
+    expect([engine.asking, engine.native]).toEqual([false, false])
+    expect(setLaunch).not.toHaveBeenCalled()
+    engine.choose('native')
+    engine.answer(true)
+    expect([engine.asking, engine.native]).toEqual([false, true])
+    // Chosen already: nothing to ask.
+    engine.choose('native')
+    expect(engine.asking).toBe(false)
+    engine.choose('usual')
+    expect(engine.native).toBe(false)
+    expect(setLaunch.mock.calls).toEqual([
+      ['engine', 'native'],
+      ['engine', 'usual'],
+    ])
+  })
+
+  test('chosen while its programs are gone, it is still shown: the way back is there', () => {
+    expect(store('native').engine.offered).toBe(true)
+  })
+})
+
+test('the reasons known are said in words, any other as it came', () => {
+  const said = [
+    'getting ready takes 11 GB on the disk of C:\\Mandy\\cache\\native\\program, and 6 are free',
+    'this is another version of the game than this engine is for (BLAKE3 ab)',
+    'C:\\Mandy\\native\\leonida-native.exe is not there',
+    'the game is running already',
+    'the saves could not be copied first, and without that this engine does not touch them: Access is denied. (os error 5)',
+    'Sample card does not have mesh shaders, enhanced barriers',
+    'its program ended with 0xc0000005',
+  ].map(nativeSaid)
+  expect(said).toEqual([
+    'Its first start asks for 11 GB on drive C:, and 6 GB are free.',
+    'The native engine only knows version 1.0.2.1 of the game.',
+    'One of its files is gone, often to an antivirus’ quarantine. Installing Mandy’s update again puts it back.',
+    'The game is running already.',
+    'Your saves could not be copied first, and without a copy it does not start. Access is denied. (os error 5)',
+    'The card Sample card does not have what it needs: mesh shaders, enhanced barriers.',
+    'It said: its program ended with 0xc0000005.',
+  ])
+})
+
+test('a row says when the native engine has nothing for it, or not for the choice made', () => {
+  const definition = (native: string[] | null): Definition => ({
+    key: 'upscaler',
+    label: '',
+    description: '',
+    choices: ['off', 'dlss', 'dittosr'],
+    defaultDetail: null,
+    advanced: false,
+    launchOnly: false,
+    native,
+  })
+  const setting: LayoutRow = {
+    id: 'upscaler',
+    source: { kind: 'setting', key: 'upscaler' },
+    control: 'segmented',
+    label: 'setting.upscaler.label',
+  }
+  const launch = (key: keyof LaunchOptions): LayoutRow => ({ ...setting, id: key, source: { kind: 'launch', key } })
+  const known = definition(['off', 'dlss'])
+  expect(['default', 'dlss', false, 'dittosr'].map((value) => nativeLack(setting, value, known))).toEqual([
+    null,
+    null,
+    null,
+    'native.row.choice',
+  ])
+  expect(nativeLack(setting, 'dlss', definition(null))).toBe('native.row.none')
+  expect(nativeLack(launch('useMfgUnlocker'), true, undefined)).toBe('native.row.none')
+  expect(nativeLack(launch('console'), 'ps5-pro', undefined)).toBe('native.row.ps5_pro')
+  expect(nativeLack(launch('console'), 'series-x', undefined)).toBeNull()
+})

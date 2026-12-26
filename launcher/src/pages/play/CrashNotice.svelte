@@ -15,6 +15,7 @@
     sendsReports = true,
     onpaths,
     oncompile,
+    onusual,
     ondismiss,
   }: {
     run: Extract<RunState, { kind: 'failed' }>
@@ -32,6 +33,8 @@
     onpaths: () => void
     /** Prepares the shaders without the game, offered when Windows closed a game that waited for them. */
     oncompile: () => void
+    /** Goes back to the usual engine, offered after a game of the native one. */
+    onusual?: () => void
     ondismiss: () => void
   } = $props()
 
@@ -44,6 +47,7 @@
       : null,
   )
   const actions = $derived([
+    ...(run.native && onusual ? [{ label: t('native.off'), onclick: onusual }] : []),
     ...(run.reason === 'not_responding' ? [{ label: t('play.pre.compile_only'), onclick: oncompile }] : []),
     ...(onreport ? [{ label: t(sendsReports ? 'play.notice.send_report' : 'report.save'), onclick: onreport }] : []),
     // Nothing ran, so there is no log to export: the way to the path instead.
@@ -55,7 +59,7 @@
 
 <Notice
   tone="error"
-  title={t(refusedTitle ?? 'play.notice.crashed')}
+  title={t(refusedTitle ?? (run.native ? 'native.crashed' : 'play.notice.crashed'))}
   body={crashBody(run, reachedPlaying, vendor)}
   {actions}
   {ondismiss}

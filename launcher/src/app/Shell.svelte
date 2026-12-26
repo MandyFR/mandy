@@ -16,6 +16,7 @@
   import GivenZipPrompt from './GivenZipPrompt.svelte'
   import MessagePrompt from './MessagePrompt.svelte'
   import ModImportPrompt from './ModImportPrompt.svelte'
+  import NativePrompt from './NativePrompt.svelte'
   import NewsDialog from './NewsDialog.svelte'
   import NoticeHost from './NoticeHost.svelte'
   import PagePanel from './PagePanel.svelte'
@@ -244,6 +245,9 @@
     <MessagePrompt {message} />
   {:else if !introing && news}
     <NewsDialog {news} updated={!reopened} onclose={closeNews} />
+  {/if}
+  {#if !introing && stores.engine.asking}
+    <NativePrompt />
   {/if}
   {#if !introing}
     <GivenZipPrompt />

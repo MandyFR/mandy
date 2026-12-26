@@ -66,6 +66,8 @@ const REST: u32 = 6;
 /// How often each process looks at what the other says, and how often the log says how far it is.
 const LOOK: Duration = Duration::from_millis(50);
 const SAID: Duration = Duration::from_secs(10);
+/// And how often the launcher hears it.
+const TELLS: Duration = Duration::from_millis(250);
 /// How long the other process has to end what it has begun when nobody wants to wait any more. (A few pipelines take the driver seconds.)
 const PATIENCE: Duration = Duration::from_secs(12);
 /// How long the driver's own threads are waited for at the end.
@@ -343,6 +345,9 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
     ready.no_longer();
     let (began, mut speed) = (Instant::now(), Speed::default());
     let (mut tried, mut shown, mut said, mut last) = (false, false, false, Far::default());
+    // The launcher that started all this shows it too (`apps/game/src/play.rs` hands it on).
+    let shows = std::env::var("MANDY_LAUNCHER").is_ok_and(|v| v.trim() == "1");
+    let mut told = None;
     let mut look = |far: Far| {
         last = far;
         if !tried && (far.work >= SEEN || began.elapsed() >= LONG) {
@@ -354,10 +359,17 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
             let n = far.missing;
             tracing::info!("PC renderer: {n} of the engine's pipelines are not finished for this driver, these programs and this place: that is done before play");
         }
+        let left = (shows || shown).then(|| speed.left(Instant::now(), far)).flatten();
+        if shows && far.missing > 0 && tried && told.is_none_or(|(at, was): (Instant, Far)| was != far && at.elapsed() >= TELLS) {
+            told = Some((Instant::now(), far));
+            // (Whoever reads it may be gone.)
+            let left = left.map_or(0, |left| left.as_secs());
+            let _ = std::io::Write::write_all(&mut std::io::stdout(), format!("@progress pipelines {} {} {left}\n", far.made, far.missing).as_bytes());
+        }
         if !shown {
             return true;
         }
-        waiting::at(far.done as f32 / far.work.max(1) as f32, speed.left(Instant::now(), far));
+        waiting::at(far.done as f32 / far.work.max(1) as f32, left);
         let wish = waiting::wish();
         // (What the other process has begun may take some more seconds.)
         match wish {

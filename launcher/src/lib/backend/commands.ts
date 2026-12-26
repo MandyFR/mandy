@@ -16,6 +16,7 @@ import type {
   ModsOutcome,
   ModsReport,
   MyReport,
+  NativeEngine,
   Package,
   Paths,
   PrepareState,
@@ -56,6 +57,7 @@ export const COMMAND_NAMES: readonly string[] = [
   'find_game',
   'game_near',
   'clear_shader_cache',
+  'native_engine',
   'hardware_info',
   'launcher_stats',
   'prepare_status',
@@ -195,7 +197,9 @@ export interface Commands {
   importSaves(source: string, dataDir: string): Promise<SavesAnswer>
   /** The data folder that holds `savesDir`, once checked that Mandy can use it instead of `dataDir`; changes nothing. */
   usableSaveFolder(savesDir: string, dataDir: string): Promise<SavesAnswer>
-  clearShaderCache(config: Config): Promise<number>
+  /** With `native`, only what the native engine made there. */
+  clearShaderCache(config: Config, native?: boolean): Promise<number>
+  nativeEngine(config: Config): Promise<NativeEngine>
   copyInfo(config: Config, diagnostic: boolean): Promise<string>
   saveLogs(config: Config, diagnostic: boolean): Promise<SavedLogs>
   /** Makes the report to show, on the last run's crash or on nothing in particular; nothing is sent. */
@@ -293,7 +297,8 @@ export function createCommands(invoke: InvokeFn): Commands {
     currentSave: (dataDir) => call('current_save', { dataDir }),
     importSaves: (source, dataDir) => call('import_saves', { source, dataDir }),
     usableSaveFolder: (savesDir, dataDir) => call('usable_save_folder', { savesDir, dataDir }),
-    clearShaderCache: (config) => call('clear_shader_cache', { config }),
+    clearShaderCache: (config, native = false) => call('clear_shader_cache', { config, native }),
+    nativeEngine: (config) => call('native_engine', { config }),
     copyInfo: (config, diagnostic) => call('copy_info', { config, diagnostic }),
     saveLogs: (config, diagnostic) => call('save_logs', { config, diagnostic }),
     prepareReport: (config, diagnostic, crash) => call('prepare_report', { config, diagnostic, crash }),

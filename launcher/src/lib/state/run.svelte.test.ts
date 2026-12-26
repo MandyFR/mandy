@@ -11,6 +11,7 @@ import { RunStore } from './run.svelte'
 const CONFIG = {
   language: 'en',
   paths: { gameDir: 'D:\\Copy', leonidaExe: 'C:\\Mandy\\bin\\leonida.exe' },
+  launch: { engine: 'usual' },
 } as unknown as Config
 
 function status(patch: Partial<ProcessStatus>): ProcessStatus {

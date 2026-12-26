@@ -1172,6 +1172,8 @@ pub enum SaveKind {
     MandyCopy,
     /// An `online\saves-<date>` the game made before an online session: `label` is that date, as its folder writes it.
     BeforeOnline,
+    /// A `saves-before-native\saves-<date>` made before a start with the native engine: `label` is that date.
+    BeforeNative,
     /// One save of [`ASIDE`], which goes back by itself: the others stay as they are.
     SetAside,
     /// `%APPDATA%\app.skuza.vodka\data`, or the game folder's `data`.
@@ -1718,9 +1720,13 @@ fn online_date(name: &str) -> Option<&str> {
     real.then_some(date)
 }
 
-/// Whether `dir` is in an `online` folder.
-fn is_in_online(dir: &Path) -> bool {
-    dir.parent().and_then(Path::file_name).is_some_and(|name| name.eq_ignore_ascii_case(ONLINE))
+/// The folders of copies whose names are their dates, and what one in each is.
+const DATED: [(&str, SaveKind); 2] = [(ONLINE, SaveKind::BeforeOnline), (crate::native_engine::COPIES, SaveKind::BeforeNative)];
+
+/// Which of [`DATED`] `dir` is in.
+fn dated_in(dir: &Path) -> Option<SaveKind> {
+    let name = dir.parent().and_then(Path::file_name)?;
+    DATED.iter().find(|(folder, _)| name.eq_ignore_ascii_case(folder)).map(|&(_, kind)| kind)
 }
 
 /// What a copy of the saves is, by its folder's name and place; `None` when it is no copy of Mandy's.
@@ -1728,23 +1734,24 @@ fn copy_kind(dir: &Path) -> Option<SaveKind> {
     let name = dir.file_name()?.to_string_lossy().to_ascii_lowercase();
     if name.starts_with(BACKUP_PREFIX) {
         Some(SaveKind::MandyCopy)
-    } else if online_date(&name).is_some() && is_in_online(dir) {
-        Some(SaveKind::BeforeOnline)
     } else {
-        None
+        online_date(&name).and_then(|_| dated_in(dir))
     }
 }
 
 /// The copies in the game's folder `title` of a data folder: those an import set aside, then those made before an
-/// online session, the last one first (their names are their dates).
+/// online session and before a start with the native engine, the last one first (their names are their dates).
 fn copies_in(title: &Path) -> Vec<PathBuf> {
     let folders = |dir: &Path| -> Vec<PathBuf> {
         let entries = fs::read_dir(dir).into_iter().flatten().flatten();
         entries.map(|entry| entry.path()).filter(|path| path.is_dir()).collect()
     };
-    let mut online = folders(&title.join(ONLINE));
-    online.sort_unstable_by(|a, b| b.cmp(a));
-    folders(title).into_iter().chain(online).filter(|dir| copy_kind(dir).is_some()).collect()
+    let dated = DATED.iter().flat_map(|(folder, _)| {
+        let mut copies = folders(&title.join(folder));
+        copies.sort_unstable_by(|a, b| b.cmp(a));
+        copies
+    });
+    folders(title).into_iter().chain(dated).filter(|dir| copy_kind(dir).is_some()).collect()
 }
 
 /// Whether `dir` is a saves folder itself: it holds the game's user and its configuration. Its name says nothing of it,
@@ -1754,16 +1761,16 @@ fn is_saves(dir: &Path) -> bool {
     let name = dir.file_name().map(|name| name.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let half_made = name.strip_suffix(UNDER_WAY).is_some_and(|name| online_date(name).is_some());
     !half_made
-        && (!is_in_online(dir) || copy_kind(dir) == Some(SaveKind::BeforeOnline))
+        && (dated_in(dir).is_none() || copy_kind(dir) == dated_in(dir))
         && dir.join(USER).join(CONFIGURATION).is_dir()
 }
 
 /// The saves folder `dir` as a source: its kind, the label of the ones that have one, and when it was made.
 fn copy_source(dir: PathBuf) -> (PathBuf, SaveKind, String, u64) {
     let (kind, label, made) = match copy_kind(&dir) {
-        Some(SaveKind::BeforeOnline) => {
+        Some(kind @ (SaveKind::BeforeOnline | SaveKind::BeforeNative)) => {
             let name = dir.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-            (SaveKind::BeforeOnline, name[ONLINE_PREFIX.len()..].to_owned(), modified_secs(&dir))
+            (kind, name[ONLINE_PREFIX.len()..].to_owned(), modified_secs(&dir))
         }
         Some(kind) => (kind, String::new(), backup_time(&dir)),
         None => (SaveKind::Chosen, folder_label(&dir), 0),
@@ -1974,7 +1981,7 @@ pub fn find_saves(current: &Path, extra: Option<&Path>, search: &SaveSearch) -> 
         // After them: the `saves` of a data folder is named by that folder.
         if is_saves(extra) {
             candidates.push(copy_source(extra.to_owned()));
-        } else if extra.file_name().is_some_and(|name| name.eq_ignore_ascii_case(ONLINE)) {
+        } else if extra.file_name().is_some_and(|name| DATED.iter().any(|(folder, _)| name.eq_ignore_ascii_case(folder))) {
             let copies = extra.parent().map(copies_in).unwrap_or_default();
             candidates.extend(copies.into_iter().filter(|dir| dir.starts_with(extra)).map(copy_source));
         }
@@ -1999,7 +2006,9 @@ pub fn find_saves(current: &Path, extra: Option<&Path>, search: &SaveSearch) -> 
             let data_dir = data.filter(|data| match kind {
                 SaveKind::Before | SaveKind::Mandy2 => true,
                 SaveKind::Folder | SaveKind::Chosen => is_mandys(data),
-                SaveKind::Mandy15 | SaveKind::Vodka | SaveKind::MandyCopy | SaveKind::BeforeOnline | SaveKind::SetAside => false,
+                SaveKind::Mandy15 | SaveKind::Vodka | SaveKind::MandyCopy | SaveKind::BeforeOnline | SaveKind::BeforeNative | SaveKind::SetAside => {
+                    false
+                }
             });
             found.push(SaveSource { saves_dir, kind, label, slots, newest, copied, bytes: 0, title, auto, current, data_dir });
         }
@@ -2643,6 +2652,25 @@ mod tests {
         for (path, bytes) in before.iter().filter(|(path, _)| path.starts_with(Path::new(TITLE).join("online"))) {
             assert_eq!(after.get(path), Some(bytes), "{}", path.display());
         }
+    }
+
+    /// Those the native engine makes before a start are the player's to put back in the same way, each kind by its folder.
+    #[test]
+    fn a_copy_made_before_the_native_engine_is_listed_and_imports_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let current = temp.path().join("data");
+        let copies = current.join(TITLE).join("saves-before-native");
+        version_with(&saves_in(&current), "0001", 1, 1_700_000_900, &header("After"), b"after");
+        version_with(&copies.join("saves-2026-12-26_101500"), "0001", 1, 1_700_000_100, &header("Before"), b"before");
+        version_with(&current.join(TITLE).join("online/saves-2026-12-20_080000"), "0001", 1, 1_700_000_050, &header("Online"), b"x");
+        slot(&copies.join("saves-2026-12-26_111500.new"), "0001", 1_700_000_500);
+        let found = find_saves(&current, None, &SaveSearch::default());
+        let seen: Vec<_> = found.iter().map(|s| (s.kind, s.label.as_str())).collect();
+        assert_eq!(seen, [(SaveKind::BeforeNative, "2026-12-26_101500"), (SaveKind::BeforeOnline, "2026-12-20_080000")]);
+        assert_eq!(find_saves(&current, Some(&copies), &SaveSearch::default()).len(), 2);
+        import_saves(&found[0].saves_dir, &current).unwrap();
+        assert_eq!(current_save(&current).title.as_deref(), Some("Before"));
+        assert!(found[0].saves_dir.is_dir(), "the copy stays");
     }
 
     /// The game makes a copy as `saves-<date>.new` and takes one away under that name too: what is left of one at its end is
