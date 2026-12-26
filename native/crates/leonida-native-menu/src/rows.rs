@@ -25,7 +25,7 @@ pub(crate) enum Own {
     Layout,
     KeyReset,
     OtherKeys,
-    /// All of the online page.
+    /// All of the online page: its rows are the session's own (`leonida-native-online`), which stand there in the place of this one.
     Online,
 }
 
@@ -52,12 +52,12 @@ const OWN: [(&str, Own, &str, &str); 16] = [
 impl Own {
     /// The keys of its name and of what it does.
     pub(crate) fn texts(self) -> (&'static str, &'static str) {
-        OWN.iter().find(|o| o.1 == self).map_or(("online.tab", "look.native.online"), |o| (o.2, o.3))
+        OWN.iter().find(|o| o.1 == self).map_or(("online.tab", "online.home.text"), |o| (o.2, o.3))
     }
 
     pub(crate) fn does(self) -> Does {
         match self {
-            Own::Look | Own::Compare | Own::LookReset | Own::Console | Own::See | Own::MenuSize | Own::MenuOpacity | Own::Export | Own::Import | Own::Recommend | Own::Restart => Does::Kept,
+            Own::Look | Own::Compare | Own::LookReset | Own::Console | Own::See | Own::MenuSize | Own::MenuOpacity | Own::Export | Own::Import | Own::Recommend | Own::Restart | Own::Online => Does::Kept,
             Own::KeyboardDriving | Own::Layout | Own::KeyReset => Does::Keys,
             _ => Does::Nothing,
         }
@@ -174,9 +174,11 @@ pub(crate) fn tabs(open: &BTreeSet<usize>, hidden: impl Fn(usize) -> bool) -> Ve
     if let Some(last) = tabs.last_mut() {
         last.sections.push(Section { title: "look.section.other", items: left_over(false).map(Item::Opt).filter(shown).collect() });
     }
-    // (Online play stands before the last page.)
-    let online = Tab { name: "online.tab", sections: vec![Section { title: "", items: vec![Item::Own(Own::Online)] }] };
-    tabs.insert(tabs.len().saturating_sub(1), online);
+    // (Online play stands before the last page; `LEONIDA_ONLINE=0` takes it away.)
+    if leonida_core::switch::on_by_default("LEONIDA_ONLINE") {
+        let online = Tab { name: "online.tab", sections: vec![Section { title: "", items: vec![Item::Own(Own::Online)] }] };
+        tabs.insert(tabs.len().saturating_sub(1), online);
+    }
     tabs.iter_mut().for_each(|t| t.sections.retain(|s| !s.items.is_empty()));
     tabs
 }

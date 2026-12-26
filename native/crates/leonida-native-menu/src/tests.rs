@@ -212,7 +212,7 @@ fn a_grey_row_takes_nothing() {
         assert_eq!((files(&at), heard.take()), (before, Vec::new()), "{item:?}");
         assert_eq!(menu.place.note, Some(not_yet()), "{item:?}");
     }
-    assert!((10..30).contains(&grey), "{grey}");
+    assert!((1..10).contains(&grey), "{grey}");
     i18n::set_language(Some("en"));
 }
 

@@ -65,6 +65,8 @@ fn texels(c: &Canvas) -> Vec<u32> {
 /// Every text of the view, so that the fonts have its letters first (each language is named in its own script).
 fn texts(v: &MenuView) -> Vec<&str> {
     let mut all: Vec<&str> = v.pages.iter().map(String::as_str).collect();
+    all.push(&v.lead);
+    all.extend(v.way_out.as_deref());
     all.extend(v.heading.iter().flat_map(|(a, b)| [a.as_str(), b.as_str()]));
     all.extend(v.note.iter().map(|n| n.0.as_str()));
     for e in &v.entries {
@@ -85,6 +87,7 @@ fn texts(v: &MenuView) -> Vec<&str> {
         all.extend(d.facts.iter().flat_map(|(a, b)| [a.as_str(), b.as_str()]));
         all.extend(d.status.iter().map(|x| x.0.as_str()));
     }
+    all.extend(v.aside.iter().flat_map(|a| std::iter::once(a.title.as_str()).chain(a.facts.iter().flat_map(|(name, value, _)| [name.as_str(), value.as_str()]))));
     all.extend(v.reset_keys.iter().flat_map(|k| [k.default.as_str(), k.page.as_str()]));
     all.extend(leonida_menu::i18n::WORDS.iter().map(|&(key, english)| i18n::lookup(key).unwrap_or(english)));
     all

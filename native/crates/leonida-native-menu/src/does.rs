@@ -146,9 +146,6 @@ const OF_STARTS: &[(&str, Does, As)] = &[
 #[cfg(test)]
 pub(crate) const NOTHING_AT_THE_START: &[&str] = &["controls", "steadier_sound", "fg_backend", "mfg_unlocker", "advisor"];
 
-/// The controls whose keys nothing here listens to: an online session's.
-pub(crate) const NO_KEYS: &[&str] = &["online_chat", "online_accept"];
-
 /// What comes of an option (by its key).
 pub fn of_option(key: &str) -> Does {
     match OPTIONS.iter().find(|(of, _)| *of == key) {
@@ -168,7 +165,7 @@ pub fn of_start(key: &str) -> (Does, As) {
 
 /// What comes of a control's key.
 pub fn of_control(key: &str) -> Does {
-    if CONTROLS.iter().any(|m| m.key == key) && !NO_KEYS.contains(&key) { Does::Keys } else { Does::Nothing }
+    if CONTROLS.iter().any(|m| m.key == key) { Does::Keys } else { Does::Nothing }
 }
 
 /// A setting of this engine's, by its key.
