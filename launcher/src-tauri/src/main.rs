@@ -1036,6 +1036,12 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
         );
     };
     let leftover = match mode {
+        // The package manager's files stay where they are, and so does the launcher it installed.
+        selfinstall::Mode::Copy if places.package.is_some() => {
+            let package = places.package.as_deref().unwrap_or(Path::new(""));
+            selfinstall::copy_release(package, &target, &progress)?;
+            None
+        }
         // The zip was unpacked in the install folder itself (a folder called Mandy): installed where it is.
         selfinstall::Mode::Copy if selfinstall::same_dir(&target, &status.current_dir) => None,
         selfinstall::Mode::Copy => {
@@ -1112,12 +1118,14 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
             }
         }
     };
-    let old_dir = (mode == selfinstall::Mode::Copy).then_some(status.current_dir.as_path());
+    let old_dir =
+        (mode == selfinstall::Mode::Copy && places.package.is_none()).then_some(status.current_dir.as_path());
     remember_install(&state.base, &target, old_dir);
     #[cfg(windows)]
     let launcher = target.join(selfinstall::LAUNCHER_EXE);
     #[cfg(not(windows))]
-    let launcher = target.join(selfinstall::NATIVE_LAUNCHER);
+    let launcher =
+        if places.package.is_some() { places.exe.clone() } else { target.join(selfinstall::NATIVE_LAUNCHER) };
     progress("restarting", "Starting the installed Mandy…".to_owned(), 0, None);
     #[cfg(any(windows, target_os = "linux"))]
     single_instance::release();

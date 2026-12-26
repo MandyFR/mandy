@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>app.mandy.launcher</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>Mandy</name>
+  <summary>Launcher for Mandy</summary>
+  <description>
+    <p>Sets up Proton and starts Mandy, a compatibility layer for your own copy of the game. It holds no game files.</p>
+  </description>
+  <launchable type="desktop-id">Mandy.desktop</launchable>
+  <categories><category>Game</category></categories>
+  <content_rating type="oars-1.1"/>
+</component>

@@ -1592,19 +1592,30 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Res
     installed.map_err(|error| if error.to_string().contains("] at ") { error } else { with_places(base, error) })
 }
 
-/// The folder an update goes in: the game's, else the launcher's. The game is closed and the folder can be written, which
-/// is asked before a download that would be for nothing.
+/// The folder an update goes in: the game's, else the launcher's (for one the package manager installed, a folder of the
+/// player's: `own`). The game is closed and the folder can be written, which is asked before a download that would be for
+/// nothing.
 fn folder_to_update(core_exe: &Path) -> Result<PathBuf> {
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
-    let install_dir = [core_exe, &current_exe]
-        .into_iter()
-        .filter(|exe| !exe.as_os_str().is_empty())
-        .find_map(Path::parent)
-        .context("Could not determine Mandy install directory")?
-        .to_owned();
+    #[cfg(target_os = "linux")]
+    let own = crate::selfinstall::is_packaged(&current_exe).then(crate::selfinstall::default_dir).flatten();
+    #[cfg(not(target_os = "linux"))]
+    let own: Option<PathBuf> = None;
+    let install_dir =
+        install_folder(core_exe, &current_exe, own.clone()).context("Could not determine Mandy install directory")?;
+    // Only that one is made: the folder of a drive that is not there must not be.
+    if own.as_ref() == Some(&install_dir) {
+        fs::create_dir_all(&install_dir).map_err(|error| replace::said(&error, &install_dir))?;
+    }
     ensure_game_closed(&install_dir)?;
     NamedTempFile::new_in(&install_dir).map_err(|error| replace::said(&error, &install_dir))?;
     Ok(install_dir)
+}
+
+/// The folder of `core_exe`, when one is set; else `own`, when the launcher's folder is not the player's; else that folder.
+fn install_folder(core_exe: &Path, launcher: &Path, own: Option<PathBuf>) -> Option<PathBuf> {
+    let folder_of = |exe: &Path| Some(exe).filter(|exe| !exe.as_os_str().is_empty()).and_then(Path::parent).map(Path::to_owned);
+    folder_of(core_exe).or(own).or_else(|| folder_of(launcher))
 }
 
 /// Linux: an update replaces leonida.exe and its files and leaves the launcher as it is (the releases hold none for
@@ -1827,6 +1838,18 @@ pub fn install_zip(app: &AppHandle, base: &Path, core_exe: &Path, path: &Path) -
 pub(crate) mod tests {
     use super::*;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn the_program_goes_beside_the_one_in_use_else_in_a_folder_the_player_can_write() {
+        let (launcher, own) = (Path::new("/usr/bin/Mandy"), PathBuf::from("/home/player/Mandy"));
+        let chosen = Path::new("/games/Mandy/leonida.exe");
+        assert_eq!(install_folder(chosen, launcher, Some(own.clone())), Some("/games/Mandy".into()));
+        assert_eq!(install_folder(Path::new(""), launcher, Some(own.clone())), Some(own));
+        // Not a package: beside the launcher, as before.
+        let unpacked = Path::new("/home/player/Mandy/Mandy");
+        assert_eq!(install_folder(Path::new(""), unpacked, None), Some("/home/player/Mandy".into()));
+        assert_eq!(install_folder(chosen, unpacked, None), Some("/games/Mandy".into()));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

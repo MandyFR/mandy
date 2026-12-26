@@ -68,7 +68,7 @@ pub enum State {
     /// The exe runs from inside a zip (Windows' temporary folder, no leonida.exe beside it): extract it first.
     ExtractZip,
     /// Not a release layout (a developer's build, a portable config beside the exe, an exe of another name beside
-    /// leonida.exe): nothing is offered.
+    /// leonida.exe), or a package without the release files: nothing is offered.
     Skip,
 }
 
@@ -130,6 +130,18 @@ pub struct Places {
     pub portable: bool,
     /// The version of the `mandy-launcher.exe` beside the exe, when that is another file.
     pub beside: Option<String>,
+    /// The PC's package manager installed the exe ([`is_packaged`]): the folder its package has the release files in.
+    pub package: Option<PathBuf>,
+}
+
+/// Where a Linux package (`scripts/make-release-linux.sh`) has the release files. They are installed from there as from an
+/// unpacked zip: the game's program needs a folder it can write in.
+const PACKAGE_DIR: &str = "/usr/share/mandy";
+
+/// Whether `exe` is where a Linux distribution's packages (deb, rpm, pacman) put programs. The player cannot write
+/// there, and the package manager alone updates what is in it: a copy made elsewhere would stay old for good.
+pub fn is_packaged(exe: &Path) -> bool {
+    cfg!(target_os = "linux") && exe.starts_with("/usr") && !exe.starts_with("/usr/local")
 }
 
 impl Places {
@@ -152,6 +164,7 @@ impl Places {
         let beside = if same_dir(&beside, &exe) { None } else { file_version(&beside) };
         Ok(Self {
             beside,
+            package: is_packaged(&exe).then(|| PACKAGE_DIR.into()),
             exe,
             system_drive,
             drives: fixed_drives(),
@@ -185,6 +198,26 @@ pub fn status(places: &Places) -> Status {
     };
     if default.as_os_str().is_empty() || current_dir.as_os_str().is_empty() || places.portable {
         return status(State::Skip, None);
+    }
+    if let Some(package) = &places.package {
+        let newer = package.join(GAME_RUNTIME);
+        if !newer.is_file() {
+            return status(State::Skip, None);
+        }
+        // The package manager replaces its own files only: what was installed from them is offered the newer ones here.
+        let installed = places.configured.as_deref().filter(|dir| dir.join(GAME_RUNTIME).is_file());
+        let Some(dir) = installed else { return status(State::Offer, Some(Mode::Copy)) };
+        let runtime = dir.join(GAME_RUNTIME);
+        if same_file(&newer, &runtime) {
+            return status(State::Installed, None);
+        }
+        let version = file_version(&runtime).unwrap_or_default();
+        // Not over a newer one, which the launcher's own update put there.
+        if file_version(&newer).is_some_and(|package| updater::is_newer(&package, &version)) {
+            return status(State::Installed, None);
+        }
+        let offer = status(State::Offer, Some(Mode::Copy));
+        return Status { in_place: true, older: Some(version), current_dir: dir.to_owned(), ..offer };
     }
     // A newer Mandy.exe saved in the folder of an older Mandy: started as it is, it would run the older game for good, as
     // no update is newer than itself.
@@ -221,6 +254,18 @@ pub fn status(places: &Places) -> Status {
         return status(State::ExtractZip, None);
     }
     status(State::Offer, Some(Mode::Download))
+}
+
+/// Where Mandy installs itself on this PC unless the player picks another place.
+#[cfg(target_os = "linux")]
+pub fn default_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").filter(|home| !home.is_empty()).map(|home| PathBuf::from(home).join(FOLDER_NAME))
+}
+
+/// Whether two files hold the same bytes; read only when their sizes are the same.
+fn same_file(a: &Path, b: &Path) -> bool {
+    let size = |file: &Path| fs::metadata(file).ok().map(|meta| meta.len());
+    size(a) == size(b) && matches!((file_digest(a), file_digest(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// A path's comparable form: resolved when it exists, without the `\\?\` prefix, `\` separators, no trailing `\`,
@@ -726,6 +771,7 @@ mod tests {
             configured: None,
             portable: false,
             beside: None,
+            package: None,
         }
     }
 
@@ -771,6 +817,60 @@ mod tests {
         assert_eq!(status(&there).state, State::Offer, "not the saved folder yet");
         there.configured = Some(chosen.clone());
         assert_eq!(status(&there).state, State::Installed);
+    }
+
+    /// An exe with a version resource, as far as [`file_numbers`] reads it.
+    #[cfg(not(windows))]
+    fn exe_of(version: [u16; 3], rest: &[u8]) -> Vec<u8> {
+        let mut bytes = b"MZ".to_vec();
+        bytes.extend("VS_VERSION_INFO\0".encode_utf16().flat_map(u16::to_le_bytes));
+        bytes.extend(0xfeef_04bd_u32.to_le_bytes());
+        bytes.extend([0; 4]);
+        bytes.extend([version[1], version[0], 0, version[2]].into_iter().flat_map(u16::to_le_bytes));
+        bytes.extend(rest);
+        bytes
+    }
+
+    /// A Linux package: its files are installed as those of an unpacked zip, and offered again once the package manager
+    /// brought others; never over a newer one.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_package_installs_its_files_and_offers_the_next_ones() {
+        let root = tempfile::tempdir().unwrap();
+        let (package, home) = (root.path().join("usr/share/mandy"), root.path().join("C").join("Mandy"));
+        let mut here = places(Path::new("/usr/bin/Mandy"), root.path());
+        here.package = Some(package.clone());
+        assert_eq!(status(&here).state, State::Skip, "a package of the launcher alone");
+
+        unpacked(&package);
+        write(&package.join(GAME_RUNTIME), &exe_of([2, 2, 1], b"one"));
+        let first = status(&here);
+        assert_eq!((first.state, first.mode, first.in_place), (State::Offer, Some(Mode::Copy), false));
+        assert_eq!(first.default_dir, home);
+        copy_release(&package, &home, &no_progress()).unwrap();
+        here.configured = Some(home.clone());
+        assert_eq!(status(&here).state, State::Installed);
+
+        // The next package, and another build of the same version: into the same folder.
+        for (version, rest) in [([2, 2, 2], b"two"), ([2, 2, 1], b"six")] {
+            write(&package.join(GAME_RUNTIME), &exe_of(version, rest));
+            let next = status(&here);
+            assert_eq!((next.state, next.mode, next.in_place), (State::Offer, Some(Mode::Copy), true));
+            assert_eq!((next.older.as_deref(), &next.current_dir), (Some("2.2.1"), &home));
+        }
+        // The launcher's own update was faster than the package.
+        write(&home.join(GAME_RUNTIME), &exe_of([2, 2, 3], b"new"));
+        assert_eq!(status(&here).state, State::Installed);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_folders_of_the_package_manager_are_packaged() {
+        assert!(is_packaged(Path::new("/usr/bin/Mandy")));
+        assert!(is_packaged(Path::new("/usr/lib/mandy/Mandy")));
+        for own in ["/usr/local/bin/Mandy", "/home/player/Mandy/Mandy", "/home/player/usr/bin/Mandy", "/usrdata/Mandy"] {
+            assert!(!is_packaged(Path::new(own)), "{own}");
+        }
     }
 
     /// The standalone Mandy.exe saved straight into C:\Mandy (or the saved install folder): no leonida.exe beside it,
@@ -1483,6 +1583,7 @@ mod tests {
         let bin = home.join("Downloads").join(NATIVE_LAUNCHER);
         write(&bin, b"elf");
         let places = Places {
+            package: None,
             beside: None,
             exe: bin,
             system_drive: Some(home.clone()),

@@ -280,10 +280,13 @@ mod linux_desktop {
         fs::write(&icon_path, ICON_PNG).with_context(|| format!("Writing {}", icon_path.display()))?;
 
         let contents = render_desktop_entry(exe, working_dir, &icon_path);
-        let apps_dir = data_home.join("applications");
-        fs::create_dir_all(&apps_dir).with_context(|| format!("Creating {}", apps_dir.display()))?;
-
-        let mut targets = vec![apps_dir.join("Mandy.desktop")];
+        let mut targets = Vec::new();
+        // A package brings its own menu entry: one of the player's would hide it, and stay when the package goes.
+        if !crate::selfinstall::is_packaged(exe) {
+            let apps_dir = data_home.join("applications");
+            fs::create_dir_all(&apps_dir).with_context(|| format!("Creating {}", apps_dir.display()))?;
+            targets.push(apps_dir.join("Mandy.desktop"));
+        }
         if let Some(desktop) = desktop.filter(|d| d.is_dir()) {
             targets.push(desktop.join("Mandy.desktop"));
         }
