@@ -5,9 +5,11 @@
 //! for the build is `leonida_game::hooks::HeapEvents`. What the feed does
 //! with a range is its own.
 
+mod floor;
+
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
 use leonida_game::hooks::{FrameHeapGlobals, Function, HeapEvents, ViewItems};
@@ -18,7 +20,7 @@ use leonida_hle::heapfeed::{self, Event};
 static TABLE: OnceLock<(HeapEvents, usize)> = OnceLock::new();
 
 /// The functions as they were, one per hook, by the indices below.
-static ORIGINALS: [AtomicUsize; 18] = [const { AtomicUsize::new(0) }; 18];
+static ORIGINALS: [AtomicUsize; 23] = [const { AtomicUsize::new(0) }; 23];
 const WRITEBACK: usize = 0;
 const FLIP: usize = 1;
 const ENQUEUE_LISTS: usize = 2;
@@ -38,6 +40,44 @@ const VIEW_FINISH: usize = 15;
 const MATERIAL_COPY_PARAM: usize = 16;
 #[cfg(feature = "diagnostics")]
 const HIT_RECORD: usize = 17;
+const PAGE_FULL: usize = 18;
+const PAGE_FULL_ALIGNED: usize = 19;
+const ASYNC_PAGE_FULL: usize = 20;
+const CLOSE: usize = 21;
+const ASYNC_CLOSE: usize = 22;
+
+/// The [`floor::Mode`] of `LEONIDA_FED_FLOOR`, set once all five of its
+/// detours are in; off until then, and nothing of it runs.
+static MODE: AtomicU8 = AtomicU8::new(0);
+static COUNTS: floor::Counts = floor::Counts::new();
+
+fn floor_mode() -> floor::Mode {
+    match MODE.load(Ordering::Acquire) {
+        1 => floor::Mode::Count,
+        2 => floor::Mode::Check,
+        3 => floor::Mode::Trim,
+        _ => floor::Mode::Off,
+    }
+}
+
+fn counting() -> bool {
+    floor_mode() != floor::Mode::Off
+}
+
+/// Title memory for `check`, read so that a fault is an answer.
+fn read_title(at: usize, out: &mut [u8]) -> bool {
+    // SAFETY: a page of the title's transient pool into a buffer of ours.
+    unsafe { leonida_hle::memcheck::read_bytes(at, out) }
+}
+
+/// For `check`: what a kick sends of a page is kept too.
+fn kick_sends(pool: Option<&Pool>, memory: usize, from: usize, len: usize) {
+    if floor_mode() == floor::Mode::Check
+        && let Some(pool) = pool
+    {
+        pool.floors.check(&COUNTS, memory, from.wrapping_sub(memory), len, 0, &read_title);
+    }
+}
 
 /// # Safety
 /// Slot `row` of [`ORIGINALS`] holds the function as it was, of type `F`
@@ -107,6 +147,8 @@ struct Pool {
     base: usize,
     page: usize,
     marks: Box<[AtomicUsize]>,
+    /// Only written while [`counting`].
+    floors: floor::Floors,
 }
 
 impl Pool {
@@ -167,7 +209,13 @@ impl Marks {
             return None;
         }
         let marks = (0..count).map(|_| AtomicUsize::new(0)).collect();
-        let _ = self.pool.set(Pool { base, page, marks });
+        let floors = floor::Floors::new(base, page, count);
+        let _ = self.pool.set(Pool {
+            base,
+            page,
+            marks,
+            floors,
+        });
         self.pool.get()
     }
 }
@@ -241,6 +289,16 @@ extern "system" fn flipping() -> u64 {
         let flips = FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
         if flips % FLIPS_PER_LINE == 0 {
             print_seen();
+        }
+        if counting() {
+            static START: OnceLock<std::time::Instant> = OnceLock::new();
+            let now = START
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_millis() as u64;
+            if let Some(line) = COUNTS.frame(floor_mode(), now) {
+                tracing::info!("{line}");
+            }
         }
     }
     original()
@@ -509,9 +567,15 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
                 enqueue.send(from, len, Event::TransientRelease);
             }
         });
-        walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
+        walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |pool, memory, page| {
             if memory != 0 && memory != held.kept && !freed.contains(&memory) {
-                enqueue.send(memory, page, Event::TransientRetired);
+                let mark = pool.and_then(|p| p.mark(memory)).map_or(0, |m| m.load(Ordering::Acquire));
+                let floors = pool.map(|p| &p.floors);
+                if let Some((from, len)) =
+                    COUNTS.goes(floor_mode(), floors, memory, page, mark, false, &read_title)
+                {
+                    enqueue.send(from, len, Event::TransientRetired);
+                }
             }
         });
     }
@@ -522,7 +586,12 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
         && let Some(mark) = MARKS.pool(t, image).and_then(|p| p.mark(memory))
         && mark.load(Ordering::Acquire) == cursor
     {
-        enqueue.send(memory, cursor - memory, Event::TransientRetired);
+        let floors = MARKS.pool(t, image).map(|p| &p.floors);
+        if let Some((from, len)) =
+            COUNTS.goes(floor_mode(), floors, memory, cursor - memory, cursor, false, &read_title)
+        {
+            enqueue.send(from, len, Event::TransientRetired);
+        }
     }
     enqueue.finish(heapfeed::enqueue_took);
 }
@@ -598,8 +667,19 @@ impl Sends {
 
 /// One released page at `memory`, `page` bytes: its mark is forgotten, and
 /// the answer is what of it goes up, where and how many bytes (the whole
-/// page, or below its mark if it was kicked); `None`: nothing.
+/// page, or below its mark if it was kicked; with `LEONIDA_FED_FLOOR=1`
+/// from its floor up); `None`: nothing.
 fn released(pool: Option<&Pool>, memory: usize, page: usize) -> Option<(usize, usize)> {
+    released_in(floor_mode(), &COUNTS, pool, memory, page)
+}
+
+fn released_in(
+    mode: floor::Mode,
+    counts: &floor::Counts,
+    pool: Option<&Pool>,
+    memory: usize,
+    page: usize,
+) -> Option<(usize, usize)> {
     if memory == 0 {
         seen(OUTSIDE, 1);
         return None;
@@ -620,7 +700,8 @@ fn released(pool: Option<&Pool>, memory: usize, page: usize) -> Option<(usize, u
             end
         }
     };
-    (top > memory).then(|| (memory, top - memory))
+    let floors = pool.map(|p| &p.floors);
+    counts.goes(mode, floors, memory, top.saturating_sub(memory), mark, true, &read_title)
 }
 
 /// A context's page state as it stands.
@@ -692,6 +773,7 @@ unsafe fn kept(t: &HeapEvents, image: usize, cmdbuf: usize) -> Option<PageState>
         }
     };
     if top > state.cursor {
+        kick_sends(Some(pool), state.memory, state.cursor, top - state.cursor);
         heapfeed::written(state.cursor, top - state.cursor, Event::TransientKick);
     }
     Some(state)
@@ -817,6 +899,11 @@ extern "system" fn discarding(queue: usize, batch: usize) -> u64 {
                 if let Some(mark) = pool.and_then(|p| p.mark(memory)) {
                     mark.store(0, Ordering::Release);
                 }
+                if counting()
+                    && let Some(pool) = pool
+                {
+                    pool.floors.discard(memory);
+                }
             })
         };
     }
@@ -881,6 +968,7 @@ extern "system" fn kicking_async(cmdbuf: usize, token: usize, cctx: usize) -> u6
         let now = unsafe { page_state(t, cmdbuf) };
         let expected = trimmed(t, entry);
         if now.record == entry.record && now.cursor < expected {
+            kick_sends(MARKS.pool(t, *image), entry.memory, now.cursor, entry.cursor - now.cursor);
             heapfeed::written(now.cursor, entry.cursor - now.cursor, Event::TransientKick);
             if let Some(mark) = MARKS.pool(t, *image).and_then(|p| p.mark(entry.memory)) {
                 mark.store(now.cursor, Ordering::Release);
@@ -889,6 +977,161 @@ extern "system" fn kicking_async(cmdbuf: usize, token: usize, cctx: usize) -> u6
         }
     }
     result
+}
+
+/// The context's page as [`floor`] wants it.
+fn floor_page(state: PageState) -> floor::Page {
+    floor::Page {
+        record: state.record,
+        memory: state.memory,
+        cursor: state.cursor,
+    }
+}
+
+/// One of the three "page full" functions of a context: it tries the
+/// allocation again and, failing, takes a new page and drops the old one.
+/// The four argument registers are passed on as they came.
+extern "system" fn page_full<const ROW: usize>(cmdbuf: usize, b: usize, c: usize, d: usize) -> u64 {
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { original(ROW) };
+    if !counting() || !heapfeed::on() {
+        return original(cmdbuf, b, c, d);
+    }
+    let Some((t, image)) = TABLE.get() else {
+        return original(cmdbuf, b, c, d);
+    };
+    // SAFETY: the context's page state the title passed, alive for the call.
+    let before = unsafe { page_state(t, cmdbuf) };
+    let pool = MARKS.pool(t, *image);
+    // Before the function, which may give the page back.
+    let token = pool.map_or(0, |p| p.floors.entering(floor_page(before)));
+    let result = original(cmdbuf, b, c, d);
+    // SAFETY: as above.
+    let after = unsafe { page_state(t, cmdbuf) };
+    if let Some(pool) = pool {
+        pool.floors.page_full(token, floor_page(before), floor_page(after));
+    }
+    result
+}
+
+/// The floor a close leaves, read before the function clears the cursor.
+fn closing(cmdbuf: usize, keeps: bool) {
+    if !counting() || !heapfeed::on() {
+        return;
+    }
+    let Some((t, image)) = TABLE.get() else {
+        return;
+    };
+    // SAFETY: the context's page state the title passed, alive for the call.
+    let before = unsafe { page_state(t, cmdbuf) };
+    if let Some(pool) = MARKS.pool(t, *image) {
+        close_floor(floor_mode(), pool, before, keeps);
+    }
+}
+
+/// The floor of a close of `before`, with the margin `mode` asks for.
+fn close_floor(mode: floor::Mode, pool: &Pool, before: PageState, keeps: bool) {
+    pool.floors.close(floor_page(before), keeps, mode.close_margin());
+}
+
+/// The graphics context's close: it drops its page when the byte in its
+/// second argument is 0.
+extern "system" fn closed(cmdbuf: usize, keep: usize, c: usize, d: usize) -> u64 {
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(usize, usize, usize, usize) -> u64 =
+        unsafe { original(CLOSE) };
+    closing(cmdbuf, keep & 0xff != 0);
+    original(cmdbuf, keep, c, d)
+}
+
+/// The async compute context's close: it always drops its page.
+extern "system" fn async_closed(cmdbuf: usize, b: usize, c: usize, d: usize) -> u64 {
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(usize, usize, usize, usize) -> u64 =
+        unsafe { original(ASYNC_CLOSE) };
+    closing(cmdbuf, false);
+    original(cmdbuf, b, c, d)
+}
+
+/// `LEONIDA_FED_FLOOR` (`count`, `check`, `1`): the five detours where a context lets its page
+/// go, all or none. Called once the heap events' own are in.
+fn count_floors(events: &HeapEvents, base: usize) {
+    let asked = floor::Mode::of(leonida_core::switch::word(
+        "LEONIDA_FED_FLOOR",
+        &["count", "check", "1", "0", "off"],
+    ));
+    if asked == floor::Mode::Off {
+        return;
+    }
+    let l = &events.page_leaving;
+    let hooks = [
+        (
+            "page full",
+            l.page_full,
+            page_full::<PAGE_FULL> as *const () as usize,
+            PAGE_FULL,
+        ),
+        (
+            "aligned page full",
+            l.page_full_aligned,
+            page_full::<PAGE_FULL_ALIGNED> as *const () as usize,
+            PAGE_FULL_ALIGNED,
+        ),
+        (
+            "async page full",
+            l.async_page_full,
+            page_full::<ASYNC_PAGE_FULL> as *const () as usize,
+            ASYNC_PAGE_FULL,
+        ),
+        ("close", l.close, closed as *const () as usize, CLOSE),
+        (
+            "async close",
+            l.async_close,
+            async_closed as *const () as usize,
+            ASYNC_CLOSE,
+        ),
+    ];
+    // Every one is checked before any is placed.
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`.
+    let stands = std::array::from_fn(|i| unsafe { hooks[i].1.stands(base) });
+    if asked.armed(&stands) == floor::Mode::Off {
+        for ((name, place, ..), stands) in hooks.iter().zip(stands) {
+            if !stands {
+                tracing::warn!(
+                    "LEONIDA_FED_FLOOR: off: {name} at title+{:#x}: its entry is other code",
+                    place.rva
+                );
+            }
+        }
+        return;
+    }
+    let ready = hooks;
+    for (name, f, hook, row) in ready {
+        // SAFETY: as above, and no title code runs yet.
+        if let Err(e) = unsafe {
+            leonida_loader::detour(
+                base + f.rva,
+                &f.entry,
+                f.rip_relative,
+                hook,
+                &ORIGINALS[row],
+            )
+        } {
+            tracing::warn!(
+                "LEONIDA_FED_FLOOR: off: {name} at title+{:#x} not placed: {e}",
+                f.rva
+            );
+            return;
+        }
+    }
+    let (mode, says) = match asked {
+        floor::Mode::Check => (2, "check: all is sent, and what lies below the floor compared with what was sent before"),
+        floor::Mode::Trim => (3, "1: the released and retired transient pages go up from their floor"),
+        _ => (1, "count: the never written bytes are counted, what is sent does not change"),
+    };
+    MODE.store(mode, Ordering::Release);
+    tracing::info!("LEONIDA_FED_FLOOR={says}; one line a minute");
 }
 
 /// A material's instances as its structures hold them now.
@@ -1709,6 +1952,7 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
             Err(e) => tracing::debug!("hook: the hit records' builder at title+{:#x} not placed: {e}", f.rva),
         }
     }
+    count_floors(e, base);
     heapfeed::set_late_write_back(write_back_for_the_job);
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
@@ -1722,6 +1966,64 @@ mod tests {
     thread_local! {
         static WRITTEN: RefCell<Vec<(usize, usize, Event)>> = const { RefCell::new(Vec::new()) };
         static TOOK: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    const BASE: usize = 0x10_0000;
+    const SIZE: usize = 0x2_0000;
+
+    fn one_page_pool() -> Pool {
+        Pool {
+            base: BASE,
+            page: SIZE,
+            marks: (0..1).map(|_| AtomicUsize::new(0)).collect(),
+            floors: floor::Floors::new(BASE, SIZE, 1),
+        }
+    }
+
+    /// The close's detour puts the floor the mode's margin under the cursor.
+    #[test]
+    fn a_closes_floor_takes_the_modes_margin() {
+        let pool = one_page_pool();
+        let counts = floor::Counts::new();
+        let release = || released_in(floor::Mode::Trim, &counts, Some(&pool), BASE, SIZE);
+        assert_eq!(release(), Some((BASE, SIZE)), "the first send");
+        let before = PageState { record: 1, memory: BASE, cursor: BASE + 0x8010, left: 0x8010 };
+        close_floor(floor::Mode::Trim, &pool, before, false);
+        assert_eq!(release(), Some((BASE + 0x7000, SIZE - 0x7000)));
+    }
+
+    #[test]
+    fn a_release_takes_the_floor_with_it() {
+        let pool = one_page_pool();
+        let counts = floor::Counts::new();
+        let release = || released_in(floor::Mode::Trim, &counts, Some(&pool), BASE, SIZE);
+        assert_eq!(release(), Some((BASE, SIZE)), "the first send");
+        let before = PageState { record: 1, memory: BASE, cursor: BASE + 0x8000, left: 0x8000 };
+        close_floor(floor::Mode::Count, &pool, before, false);
+        assert_eq!(release(), Some((BASE + 0x8000, SIZE - 0x8000)));
+        assert_eq!(release(), Some((BASE, SIZE)), "no floor left behind");
+    }
+
+    /// A release without the switch, then with `1`: the same effects on the
+    /// mark, and nothing at all where nothing is left to send.
+    #[test]
+    fn a_release_cut_to_its_floor_takes_the_mark_as_before() {
+        let pool = one_page_pool();
+        let counts = floor::Counts::new();
+        let release = |mode| released_in(mode, &counts, Some(&pool), BASE, SIZE);
+        let left = || {
+            let page = floor::Page { record: 1, memory: BASE, cursor: BASE + 0x4000 };
+            pool.floors.close(page, false, 0);
+            pool.marks[0].store(BASE + 0x4000, Ordering::Relaxed);
+        };
+        left();
+        assert_eq!(release(floor::Mode::Off), Some((BASE, 0x4000)));
+        assert_eq!(pool.marks[0].load(Ordering::Relaxed), 0);
+        left();
+        assert_eq!(release(floor::Mode::Trim), Some((BASE, 0x4000)), "the first send");
+        left();
+        assert_eq!(release(floor::Mode::Trim), None);
+        assert_eq!(pool.marks[0].load(Ordering::Relaxed), 0);
     }
 
     #[test]
