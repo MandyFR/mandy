@@ -35,6 +35,7 @@ mod job_look;
 mod jobpool;
 mod join_wake;
 mod known_build;
+mod first_move;
 mod late_mark;
 mod late_unsubscribe;
 #[cfg(test)]
@@ -66,6 +67,8 @@ mod shader;
 mod slot_pools;
 mod stream_speed;
 mod subrender;
+mod reset_pass;
+mod texture_room;
 mod translate;
 #[cfg(windows)]
 mod virage;

@@ -2448,9 +2448,8 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-// shortcut: trigger motors are dropped. XInput has none; SDL drives them
-// (`SDL_RumbleGamepadTriggers`) on pads that have them, and is not asked to.
-// The title sends trigger levels in slot 0x50.
+// The levels of the triggers' motors go to a PlayStation pad's adaptive triggers, and to the motors of the pads SDL knows
+// some of (`sdl::trigger_levels`). XInput drives none.
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -2487,6 +2486,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     let asked = Instant::now();
     let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
     device.hub().rumble[slot].store(wanted, Ordering::Relaxed);
+    sdl::trigger_levels(slot, speed(left_trigger), speed(right_trigger));
     stats::rumble(asked.elapsed());
 }
 

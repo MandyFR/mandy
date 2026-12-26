@@ -1351,6 +1351,7 @@ extern "system" fn present(
             .filter_map(|(_, plane)| crate::resource::host_copy(unsafe { *plane.resources }))
             .collect();
         crate::flicker::presented(host, texture, frame);
+        crate::photo::at_present(host, texture, &over);
         let reflex = crate::reflex::present_begin();
         let shown = host.present(texture, &over, frame, gate);
         crate::reflex::present_end(reflex);

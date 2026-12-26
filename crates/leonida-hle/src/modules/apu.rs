@@ -231,7 +231,7 @@ impl Command {
 fn threads() -> &'static [Sender<Job>] {
     static THREADS: OnceLock<Vec<Sender<Job>>> = OnceLock::new();
     THREADS.get_or_init(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let logical = leonida_core::processors().map_or(4, |n| n.get());
         let wanted = threads_from(std::env::var("LEONIDA_OPUS_THREADS").ok().as_deref(), logical);
         let started = start_threads(wanted);
         tracing::info!(

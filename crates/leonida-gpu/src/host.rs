@@ -13163,7 +13163,7 @@ impl Host {
     /// them finishes before the present copy runs. The caller keeps the
     /// list and does not reset it before the submission whose number comes
     /// back has finished ([`FINISHED`]).
-    fn execute_present_copy(&self, copy: &HostList) -> [u64; 2] {
+    pub(crate) fn execute_present_copy(&self, copy: &HostList) -> [u64; 2] {
         let mut marks = [0; 2];
         let _ = self.submit(&[copy], false, false, crate::queues::GRAPHICS, [0; 2], Some(&mut marks), None);
         marks

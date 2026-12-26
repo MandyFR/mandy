@@ -125,6 +125,16 @@ struct HeapRun {
     handed: u64,
 }
 
+impl HeapRun {
+    /// Slot `n` of the run (an index) shows hand-out `id` from now on: whether it has to be made.
+    fn shows(&mut self, n: usize, id: u64) -> bool {
+        if self.shown.len() <= n {
+            self.shown.resize(n + 1, 0);
+        }
+        std::mem::replace(&mut self.shown[n], id) != id
+    }
+}
+
 /// A number is given back only if nothing named its copy for this many
 /// frames: lists recorded since have run by then, and none of those after
 /// reaches the copy through the directory (they find the page empty, note
@@ -345,6 +355,18 @@ impl Memory {
                     return Err("no number left for another copy");
                 };
                 self.handed += 1;
+                // Its view first, in every heap that has a run, and its pages after: all lists read the one directory,
+                // and one recorded with another heap than this list's would find the number there and go through a slot
+                // that still shows what had the number last.
+                let (view_at, view_len) = section.unwrap_or((shadow.lead(), shadow.span().1));
+                for (&heap, run) in &mut self.heaps {
+                    if run.shows(n, self.handed) {
+                        // SAFETY: the address of a host heap that stands: `Heap::drop` takes its run out ([`forget_heap`],
+                        // under the lock held here) before the heap goes.
+                        let heap = unsafe { &*(heap as *const HostHeap) };
+                        heap.raw_uav_at(run.base + 1 + n as u32, &shadow.buffer, view_at, view_len);
+                    }
+                }
                 self.by_shadow.insert(
                     key,
                     CopyNumber::try_from(n).expect("copy index is bounded by COPIES"),
@@ -560,8 +582,9 @@ fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
     MEMORY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Drops the per-heap run record when a title descriptor heap's `HostHeap`
-/// is destroyed (`crate::descriptor::Heap::drop`). Rare enough that the
+/// Drops the per-heap run record before a title descriptor heap's `HostHeap`
+/// is destroyed (`crate::descriptor::Heap::drop`): until then the views of
+/// new copies are written into it ([`Memory::map`]). Rare enough that the
 /// lock is fine even when `MEMORY` was never made.
 pub(crate) fn forget_heap(host: &HostHeap) {
     let gone = memory()
@@ -725,10 +748,8 @@ pub(crate) fn ready(
     if run.handed != handed {
         // Slots of numbers handed out (or given back) since: the copy that
         // has the number now, or the null view.
-        run.shown.resize(copies.len(), 0);
         for (n, c) in copies.iter().enumerate() {
-            let id = c.as_ref().map_or(0, |c| c.id);
-            if run.shown[n] == id {
+            if !run.shows(n, c.as_ref().map_or(0, |c| c.id)) {
                 continue;
             }
             match c {
@@ -739,7 +760,6 @@ pub(crate) fn ready(
                 }
                 None => heap.null_raw_uav_at(run.base + 1 + n as u32),
             }
-            run.shown[n] = id;
         }
         run.handed = handed;
     }
@@ -816,6 +836,29 @@ pub(crate) fn ready(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A slot written as the number is handed out is not written again when its heap is looked over, and is
+    /// once the number goes to another copy or to none.
+    #[test]
+    fn a_slot_is_made_once_a_hand_out() {
+        let mut run = HeapRun { base: 0, shown: Vec::new(), handed: 0 };
+        assert!(run.shows(3, 7), "a slot past those looked over so far");
+        assert_eq!(run.shown, [0, 0, 0, 7]);
+        assert!(!run.shows(3, 7));
+        assert!(!run.shows(1, 0), "nothing was ever there: the null view stands");
+        assert!(run.shows(3, 0), "given back: the null view again");
+        assert!(run.shows(3, 9), "another copy has the number");
+    }
+
+    /// The views of a new copy go into the heaps before its number goes into the directory.
+    #[test]
+    fn a_new_copys_views_come_before_its_pages() {
+        let text = include_str!("memory.rs").replace("\r\n", "\n");
+        let of = text.split("fn map(&mut self").nth(1).expect("the function");
+        let view = of.find("heap.raw_uav_at(").expect("its views");
+        let page = of.find("self.fill(").expect("its pages");
+        assert!(view < page);
+    }
 
     /// A numbered copy another holder still has (the table that hands it
     /// out, a list that reads it) keeps its number however long ago it was

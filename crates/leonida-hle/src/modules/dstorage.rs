@@ -917,7 +917,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         leonida_gpu::storage_reads_free(move || leonida_gpu::lock_is_free(&scheduler.lanes));
-        let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let parallelism = leonida_core::processors().map_or(4, |n| n.get());
         let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
         let explicit = std::env::var("LEONIDA_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
@@ -1140,7 +1140,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
     let rest = level::holding();
     set_worker_priority(rest);
     let mut current = rest;
-    let large = std::thread::available_parallelism().map_or(4, |n| n.get()) > 16;
+    let large = leonida_core::processors().map_or(4, |n| n.get()) > 16;
     let shielded = shield::on();
     let mut cores = ecores::Cores::new();
     // The reads taken with the last one, still to be run, and the bytes they share ([`together`]).
