@@ -1533,6 +1533,11 @@ fn main() {
     // Before anything loads a DLL: never one a mod left beside the launcher.
     #[cfg(windows)]
     dll_search::system32_only();
+    // Asked by the launcher it takes the place of (`updater/linux_launcher.rs`): here, everything it needs was found.
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).is_some_and(|asked| asked == updater::linux_launcher::STARTS) {
+        return;
+    }
     // Before GTK and any thread: it may start the launcher's window in another process.
     #[cfg(target_os = "linux")]
     let drawing = render::choose();

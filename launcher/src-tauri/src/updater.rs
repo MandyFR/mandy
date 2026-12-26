@@ -42,6 +42,9 @@ use crate::{
     selfinstall::{self, GAME_RUNTIME, LAUNCHER_EXE},
 };
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod linux_launcher;
+
 /// The two kinds of places that publish releases; the program's list has one of each at most, or none. Every address asked
 /// is made here, from the version: none is read from a host's answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,7 +94,7 @@ impl Host {
     }
 
     /// The only addresses opened, over https, the exact host name (no port number, no user part). On the forge, the
-    /// description of the latest release and a release's zip and checksums. On GitHub, Mandy's repository: its releases
+    /// description of the latest release and a release's zip, Linux launcher and checksums. On GitHub, Mandy's repository: its releases
     /// in the API, its release downloads and its latest release; the two hosts GitHub's downloads redirect to are taken
     /// whole (their paths are signed and change).
     fn allows(self, url: &str) -> bool {
@@ -102,7 +105,7 @@ impl Host {
                     .strip_prefix(home)
                     .and_then(|rest| rest.strip_prefix("/releases/download/"))
                     .and_then(|rest| rest.split_once('/'))
-                    .is_some_and(|(tag, file)| plain_name(tag) && [ASSET_NAME, CHECKSUMS_NAME].contains(&file));
+                    .is_some_and(|(tag, file)| plain_name(tag) && [ASSET_NAME, LINUX_NAME, CHECKSUMS_NAME].contains(&file));
         }
         let Some((host, path)) = https_parts(url) else { return false };
         let releases = |start: &str| path.strip_prefix(start)?.strip_prefix(repository)?.strip_prefix("/releases/");
@@ -139,6 +142,8 @@ pub(crate) const FIRST_HOST_STALL: Stall = Stall { window: Duration::from_secs(2
 const FIRST_HOST_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub const ASSET_NAME: &str = "mandy-win64.zip";
+/// The same release for Linux, with its launcher (`updater/linux_launcher.rs`).
+pub const LINUX_NAME: &str = "mandy-linux64.tar.gz";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -920,8 +925,13 @@ pub(crate) enum Source {
 
 impl Source {
     fn zip(&self, version: &str) -> String {
+        self.file(version, ASSET_NAME)
+    }
+
+    /// (An address of the book is one file's.)
+    fn file(&self, version: &str, name: &str) -> String {
         match self {
-            Source::Host(host) => host.file(version, ASSET_NAME),
+            Source::Host(host) => host.file(version, name),
             Source::Address(address) => address.clone(),
         }
     }
@@ -977,7 +987,7 @@ fn from_book(sides: &Sides, known: &Known) -> Offer {
             sources.push(host);
         }
     }
-    Offer { version: book.version.clone(), sha256: book.sha256.clone(), sources, size: Some(book.size), both: false }
+    Offer { file: ASSET_NAME, version: book.version.clone(), sha256: book.sha256.clone(), sources, size: Some(book.size), both: false }
 }
 
 /// The release a standalone launcher of `version` installs, and whether its own was looked for and is not there: the one the
@@ -1001,8 +1011,10 @@ pub(crate) fn find_own(fetch: &dyn Fetch, version: &str, known: &Known, log: Log
 /// A release that may be installed ([`find`]).
 #[derive(Clone, Debug)]
 pub(crate) struct Offer {
+    /// The file taken from it: mandy-win64.zip, or Linux's launcher.
+    pub file: &'static str,
     pub version: String,
-    /// What the SHA-256 of its mandy-win64.zip must be, wherever the zip comes from.
+    /// What the SHA-256 of that file must be, wherever it comes from.
     pub sha256: String,
     /// Where the zip is taken from, and where from when that fails: the host that has it, the forge when both do, then the
     /// address book's.
@@ -1048,7 +1060,7 @@ fn find(fetch: &dyn Fetch, sides: &Sides, versions: &[String], log: Log<'_>) -> 
         log(&said);
         let size = sides.announced(version).and_then(|release| release.size);
         let sources = hosts.into_iter().filter(|host| !sides.left(*host)).map(Source::Host).collect();
-        return Ok(Some(Offer { version: version.clone(), sha256, sources, size, both }));
+        return Ok(Some(Offer { file: ASSET_NAME, version: version.clone(), sha256, sources, size, both }));
     }
     Ok(None)
 }
@@ -1343,7 +1355,7 @@ fn download_zip_from(
     progress: Progress<'_>,
     stall: Option<Stall>,
 ) -> Result<NamedTempFile> {
-    let url = source.zip(&offer.version);
+    let url = source.file(&offer.version, offer.file);
     let (host, expected_hash) = (source.name(), &offer.sha256);
     let downloading = format!("Downloading Mandy v{} from {host}…", offer.version);
     progress("downloading", downloading.clone(), 0, offer.size);
@@ -1351,7 +1363,7 @@ fn download_zip_from(
         Some(stall) => fetch.open_guarded(&url, stall),
         None => fetch.open(&url),
     }
-    .context("Downloading mandy-win64.zip")?;
+    .with_context(|| format!("Downloading {}", offer.file))?;
     let total = length.or(offer.size);
     if let Some(len) = total {
         ensure!(len <= MAX_RELEASE_ZIP, "Update archive exceeds size limit");
@@ -1413,7 +1425,8 @@ fn download_zip_from(
     let actual_hash = format!("{:x}", hasher.finalize());
     ensure!(
         actual_hash.eq_ignore_ascii_case(expected_hash),
-        "SHA-256 mismatch for {ASSET_NAME} from {host}: expected {expected_hash}, got {actual_hash}"
+        "SHA-256 mismatch for {} from {host}: expected {expected_hash}, got {actual_hash}",
+        offer.file
     );
     Ok(temp)
 }
@@ -1452,7 +1465,7 @@ fn download_verified_zip_tuned(
         if let Some((failed, error)) = failures.last() {
             progress(
                 SOURCE_STAGE,
-                format!("{} did not give {ASSET_NAME} ({error:#}): downloading it from {} instead", failed.name(), host.name()),
+                format!("{} did not give {} ({error:#}): downloading it from {} instead", failed.name(), offer.file, host.name()),
                 0,
                 None,
             );
@@ -1461,7 +1474,7 @@ fn download_verified_zip_tuned(
             Ok(temp) => {
                 progress(
                     SOURCE_STAGE,
-                    format!("{ASSET_NAME} of v{} from {}, SHA-256 checked", offer.version, host.name()),
+                    format!("{} of v{} from {}, SHA-256 checked", offer.file, offer.version, host.name()),
                     0,
                     None,
                 );
@@ -1477,7 +1490,7 @@ fn download_verified_zip_tuned(
         }
     }
     let tried: Vec<String> = failures.iter().map(|(host, error)| format!("from {} ({error:#})", host.name())).collect();
-    let error = anyhow!("{ASSET_NAME} of v{} could not be downloaded {}", offer.version, tried.join(", nor "));
+    let error = anyhow!("{} of v{} could not be downloaded {}", offer.file, offer.version, tried.join(", nor "));
     let nobody = failures.iter().all(|(_, error)| is_unreachable(error));
     Err(if nobody { error.context(NoRelease::Unreachable) } else { error })
 }
@@ -1621,8 +1634,8 @@ fn install_folder(core_exe: &Path, launcher: &Path, own: Option<PathBuf>) -> Opt
     folder_of(core_exe).or(own).or_else(|| folder_of(launcher))
 }
 
-/// Linux: an update replaces leonida.exe and its files and leaves the launcher as it is (the releases hold none for
-/// Linux), so the launcher's own version no longer says what is installed. This file beside leonida.exe does: the player
+/// Linux: an update may replace leonida.exe and its files alone (the launcher is the package manager's, was built by the
+/// player, or could not be had), so the launcher's own version does not say what is installed. This file beside leonida.exe does: the player
 /// may choose another folder, with another version in it.
 pub(crate) const RUNTIME_VERSION_FILE: &str = "runtime-version.txt";
 
@@ -1669,9 +1682,65 @@ fn install_latest(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<Updat
     let temp = download_verified_zip(app, &client, &offer, &install_dir, base)?;
     // The download takes minutes: started meanwhile, from a shortcut?
     ensure_game_closed(&install_dir)?;
+    #[cfg(target_os = "linux")]
+    let launcher = {
+        let launcher = new_linux_launcher(app, &client, &offer, &temp, &install_dir, base);
+        // That download took its time too.
+        ensure_game_closed(&install_dir)?;
+        launcher
+    };
     let installed = apply_and_restart(app, base, &install_dir, temp, &info.latest_version)?;
-    // Linux: the launcher did not start again, and its window is told that there is nothing left to install.
+    #[cfg(target_os = "linux")]
+    match launcher {
+        Ok(None) => {}
+        Ok(Some((bytes, exe))) => match linux_launcher::put(&bytes, &exe) {
+            Ok(()) => start_new_launcher(app, base, &exe, &info.latest_version),
+            Err(error) => log_line(base, &format!("The launcher stays the one there is: {error:#}")),
+        },
+        // It may be there next time: the version is not noted as installed, so it is offered again.
+        Err(error) => {
+            log_line(base, &format!("The launcher could not be downloaded, and stays the one there is for now: {error:#}"));
+            note_runtime_version(&install_dir, CURRENT_VERSION)?;
+        }
+    }
+    // Linux: when the launcher did not start again, its window is told that there is nothing left to install.
     Ok(UpdateInfo { update_available: cfg!(windows), installed, ..info })
+}
+
+/// Linux: the launcher of the release in `temp`, checked, and where it goes: in the place of this one. None: the release
+/// has none, or this one is the package manager's or in a folder that cannot be written.
+#[cfg(target_os = "linux")]
+fn new_linux_launcher(
+    app: &AppHandle,
+    client: &Client,
+    offer: &Offer,
+    temp: &NamedTempFile,
+    dir: &Path,
+    base: &Path,
+) -> Result<Option<(Vec<u8>, PathBuf)>> {
+    // (Asked before it is replaced: the system says "deleted" of it then.)
+    let Some(exe) = std::env::current_exe().ok().filter(|exe| !crate::selfinstall::is_packaged(exe)) else { return Ok(None) };
+    if let Some(Err(error)) = exe.parent().map(NamedTempFile::new_in) {
+        log_line(base, &format!("The launcher stays the one there is, its folder cannot be written: {error}"));
+        return Ok(None);
+    }
+    let Some(sum) = linux_launcher::sum_in(temp.reopen().context("Reopening the release")?)? else { return Ok(None) };
+    let own = linux_launcher::offer_of(offer, sum);
+    let fetch = HttpFetch::new(client.clone(), &address_book::last(base)).with(own.addresses());
+    let bytes = linux_launcher::fetch(&fetch, &own, dir, &|stage, message, bytes, total| {
+        if stage == SOURCE_STAGE { log_line(base, &message) } else { emit_progress(app, stage, message, bytes, total) }
+    })?;
+    Ok(Some((bytes, exe)))
+}
+
+#[cfg(target_os = "linux")]
+fn start_new_launcher(app: &AppHandle, base: &Path, exe: &Path, version: &str) {
+    emit_progress(app, "restarting", format!("Updated to v{version} — restarting Mandy…"), 0, None);
+    crate::single_instance::release();
+    match crate::process::command(exe).spawn() {
+        Ok(_) => app.exit(0),
+        Err(error) => log_line(base, &format!("The new launcher did not start: {error}")),
+    }
 }
 
 /// Puts the release in `temp`, checked, in `install_dir`, and starts the new launcher in the place of this one. On Linux
@@ -1705,7 +1774,7 @@ fn apply_and_restart(
         }
     }
 
-    // Linux: the releases hold no launcher for it. The runtime is replaced, and this launcher goes on.
+    // Linux: the zip holds no launcher for it (`updater/linux_launcher.rs` has one). The runtime is replaced.
     #[cfg(not(windows))]
     {
         let _ = launcher_bytes;
@@ -2189,7 +2258,7 @@ pub(crate) mod tests {
         .into_bytes()
     }
 
-    fn sha256(zip: &[u8]) -> String {
+    pub(crate) fn sha256(zip: &[u8]) -> String {
         format!("{:x}", Sha256::digest(zip))
     }
 
@@ -3298,6 +3367,7 @@ pub(crate) mod tests {
         assert!(script.contains("$entries[\"shader-replace/$relative\"]"), "the release holds shader-replace");
         assert!(allowed_release_entry("shader-replace/heap-2097152/0123456789abcdef.compute.dxil").is_some());
         assert!(script.contains("\"$hash  $AssetName`n\""), "SHA256SUMS.txt line");
+        assert!(script.contains(&format!("$entries['{}']", linux_launcher::SUM_ENTRY)) && script.contains(LINUX_NAME));
         let line = format!("{}  {ASSET_NAME}\n", "ab".repeat(32));
         assert_eq!(parse_checksum(&line, ASSET_NAME), Some("ab".repeat(32)));
     }
@@ -3323,8 +3393,17 @@ pub(crate) mod tests {
             let name = member.name().to_owned();
             assert!(!member.is_dir(), "{name}");
             assert!(member.size() <= MAX_RELEASE_MEMBER, "{name}");
+            if name == linux_launcher::SUM_ENTRY {
+                continue;
+            }
             assert_eq!(allowed_release_entry(&name), Some(PathBuf::from(&name)), "{name}");
             names.push(name);
+        }
+        // Beside it: the Linux launcher it speaks of.
+        let linux = linux_launcher::sum_in(File::open(&zip_path).unwrap()).unwrap();
+        assert_eq!(linux, parse_checksum(&sums, LINUX_NAME));
+        if let Some(linux) = linux {
+            assert_eq!(sha256(&fs::read(dir.join(LINUX_NAME)).unwrap()), linux);
         }
         for required in ["mandy-launcher.exe", "leonida.exe", "pipeline-recipes.bin"] {
             assert!(names.iter().any(|n| n == required), "{required} missing: {names:?}");
@@ -3353,7 +3432,7 @@ pub(crate) mod tests {
             other => panic!("{other}"),
         };
         assert!(release.digest.as_ref().is_none_or(|digest| *digest == sha256), "its API and its SHA256SUMS.txt agree");
-        let offer = Offer { version: release.version.clone(), sha256, sources: [host, other(host)].map(Source::Host).to_vec(), size: release.size, both: false };
+        let offer = Offer { file: ASSET_NAME, version: release.version.clone(), sha256, sources: [host, other(host)].map(Source::Host).to_vec(), size: release.size, both: false };
         download_zip_from(&fetch, &offer, &Source::Host(host), None, &|_, _, _, _| {}, Some(FIRST_HOST_STALL)).unwrap();
         println!("{}: v{} {} ({:?} bytes)", host.name(), offer.version, offer.sha256, offer.size);
     }
