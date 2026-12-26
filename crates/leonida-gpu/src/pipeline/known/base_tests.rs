@@ -560,6 +560,56 @@ fn a_program_without_what_we_add_is_taken_and_told_where_it_is_asked_for() {
     }
 }
 
+/// The builds without the `fast` flag (`title_forms.rs`, `EXACT`) name a Radeon's first start, once, and nobody else's:
+/// with them or without, any other card's is the same, and so is a Radeon's that leaves them out. Each start is a process
+/// of its own, and none makes a device.
+#[test]
+fn the_exact_builds_are_in_a_radeons_list_alone() {
+    const TEST: &str = "the_exact_builds_are_in_a_radeons_list_alone";
+    let start = |card: &str, exact: &str, switch: &str| -> Option<String> {
+        let set = [(EXACT_CARD, card), (EXACT_BUILDS, exact), ("LEONIDA_EXACT_REPLACEMENTS", switch)];
+        let said = alone_with(TEST, &set, exact_start)?;
+        Some(said.lines().find_map(|l| l.split_once("exact start: ")).expect("it says its id").1.trim().to_owned())
+    };
+    // (`None`: this is that process.)
+    let Some(other) = start("other", "none", "1") else { return };
+    let start = |card, exact, switch| start(card, exact, switch).expect("a process of its own");
+    assert_eq!(start("other", "some", "1"), other);
+    let without = start("radeon", "some", "0");
+    assert_eq!(start("radeon", "none", "0"), without);
+    let with = start("radeon", "some", "1");
+    if crate::host::on_wine() {
+        assert_eq!(with, without);
+        return;
+    }
+    assert_ne!(with, without, "a Radeon's pipelines are others");
+    assert_ne!(start("radeon", "more", "1"), with, "and follow the bytes it takes");
+    assert_eq!(start("radeon", "some", ""), with, "on unless it is turned off");
+}
+
+const EXACT_CARD: &str = "BOOK_TEST_EXACT_CARD";
+const EXACT_BUILDS: &str = "BOOK_TEST_EXACT_BUILDS";
+
+fn exact_start() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("replace");
+    std::fs::create_dir_all(folder.join("exact")).unwrap();
+    let file = "0000000000000001.compute.dxil";
+    std::fs::write(folder.join(file), no_bitcode(0)).unwrap();
+    let mut made = format!("{file}\n");
+    let builds = std::env::var(EXACT_BUILDS).unwrap();
+    if builds != "none" {
+        std::fs::write(folder.join("exact").join(file), no_bitcode(if builds == "more" { 2 } else { 1 })).unwrap();
+        made += &format!("exact/{file}\n");
+    }
+    std::fs::write(folder.join("made-files"), made).unwrap();
+    // SAFETY: on Windows the standard library sets the variable under its own lock.
+    unsafe { std::env::set_var("LEONIDA_SHADER_REPLACE", &folder) };
+    leonida_shader::emit::set_host_amd(std::env::var(EXACT_CARD).as_deref() == Ok("radeon"));
+    crate::shader_replace::open().expect("the folder reads");
+    println!("exact start: {}", blake3::Hash::from(crate::shader_replace::identity()));
+}
+
 const TITLE_FORM: &str = "BOOK_TEST_TITLE_FORM";
 
 fn title_form() {

@@ -199,6 +199,9 @@ struct File {
     /// it 0 (its folder there, its own `wide` and `od` beside it): the program without what we added to the title's. The
     /// first whose switch is off is taken ([`takes_its_own`]).
     title: Vec<(&'static str, Box<File>)>,
+    /// The same source compiled without the `fast` flag ([`EXACT`]), which a Radeon takes under Windows
+    /// ([`takes_exact`]); for the portable view heap alone.
+    exact: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -250,6 +253,9 @@ fn leave_out(
 /// The same of the builds an Intel card takes ([`RAW_ATOMICS`]), whatever the card: the folder is read before there is one.
 static TYPED_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 
+/// The same of the builds a Radeon takes ([`EXACT`]).
+static EXACT_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
+
 /// What identifies the replacements this run uses, for the first start's id
 /// (`pipeline::precompile::replacements`, which the first start's naming
 /// takes): whether there are none (`LEONIDA_SHADER_REPLACE` unset or `0`, the
@@ -293,6 +299,10 @@ pub(crate) fn identity() -> [u8; 32] {
             if !sun_shadows_replaced(&host) {
                 hash.update(&SUN_SHADOWS.to_le_bytes());
             }
+            // And the builds a Radeon takes, on it alone.
+            if takes_exact(&host) {
+                hash.update(EXACT_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
+            }
         }
     }
     *hash.finalize().as_bytes()
@@ -328,6 +338,13 @@ fn title_identity(dir: &Path, on: impl Fn(&str) -> bool) -> [u8; 32] {
     identity_of(dir, &subs.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
+/// [`folder_identity`] of the builds a Radeon takes ([`EXACT`]).
+fn exact_identity(dir: &Path) -> [u8; 32] {
+    let forms = TITLE_FORMS.iter().filter(|(switch, _)| *switch != RAW_ATOMICS).map(|(_, folder)| format!("{EXACT}/{folder}"));
+    let subs: Vec<String> = std::iter::once(EXACT.to_owned()).chain(forms).collect();
+    identity_of(dir, &subs.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
 /// [`folder_identity`] of the folders `subs` of `dir`.
 fn identity_of(dir: &Path, subs: &[&str]) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
@@ -358,11 +375,11 @@ fn identity_of(dir: &Path, subs: &[&str]) -> [u8; 32] {
 }
 
 /// The list of what the build made ([`MADE_LIST`]) as every card's identity takes it: without the builds that are an
-/// Intel card's alone ([`RAW_ATOMICS`]) or an option's ([`ASKED_FORMS`]), for which nobody else is to go over their
-/// pipelines again.
+/// Intel card's alone ([`RAW_ATOMICS`]), a Radeon's ([`EXACT`]) or an option's ([`ASKED_FORMS`]), for which nobody else
+/// is to go over their pipelines again.
 fn without_typed(list: &[u8]) -> Vec<u8> {
-    let folders: Vec<&str> =
-        TITLE_FORMS.iter().filter(|(switch, _)| *switch == RAW_ATOMICS).chain(ASKED_FORMS).map(|(_, folder)| *folder).collect();
+    let typed = TITLE_FORMS.iter().filter(|(switch, _)| *switch == RAW_ATOMICS);
+    let folders: Vec<&str> = typed.chain(ASKED_FORMS).map(|(_, folder)| *folder).chain([EXACT]).collect();
     let within = |line: &[u8], folder: &str| line.strip_prefix(folder.as_bytes()).is_some_and(|rest| rest.starts_with(b"/"));
     let theirs = |line: &&[u8]| folders.iter().any(|folder| within(line, folder));
     list.split_inclusive(|&b| b == b'\n').filter(|line| !theirs(line)).collect::<Vec<_>>().concat()
@@ -825,13 +842,18 @@ struct Host {
     null_slot: u32,
     /// [`sun_shadows_asked`].
     shadows_asked: bool,
+    /// `LEONIDA_EXACT_REPLACEMENTS`: on unless `0`, `off`, `false` or `no`.
+    exact_asked: bool,
 }
 
 impl Host {
     fn now() -> Self {
         static SHADOWS_ASKED: OnceLock<bool> = OnceLock::new();
         let asked = || sun_shadows_asked(std::env::var("LEONIDA_NVIDIA_SHADOW_REPLACE").ok().as_deref());
+        static EXACT_ASKED: OnceLock<bool> = OnceLock::new();
         Self {
+            exact_asked: *EXACT_ASKED
+                .get_or_init(|| steady_from(std::env::var("LEONIDA_EXACT_REPLACEMENTS").ok().as_deref())),
             shadows_asked: *SHADOWS_ASKED.get_or_init(asked),
             amd: leonida_shader::emit::host_amd(),
             nvidia: leonida_shader::emit::host_nvidia(),
@@ -860,11 +882,25 @@ fn host_allows(hash: u64, stage: &str, host: &Host) -> bool {
     !(WAVE32_ONLY.contains(&hash) && host.max_wave != 0 && host.max_wave < 32)
 }
 
+/// Whether `host` takes the replacements compiled without the `fast` flag ([`EXACT`]): a Radeon under Windows, unless
+/// `LEONIDA_EXACT_REPLACEMENTS` is off. That flag lets AMD's compiler take out the guards against infinite numbers and
+/// those that are none, which other ports saw as black patches that grow in the shade on RX 6000 and RX 7000; our
+/// translations have no such flag there either. Under Wine the driver is another (RADV).
+fn takes_exact(host: &Host) -> bool {
+    host.amd && !host.wine && host.exact_asked
+}
+
 fn pick_heap_variant(file: &File) -> Option<&File> {
-    if leonida_shader::emit::view_heap_limit() == (1 << 21) - 1 {
+    pick_heap_variant_for(file, leonida_shader::emit::view_heap_limit(), takes_exact(&Host::now()))
+}
+
+/// The build of `file` for a view heap whose null slot is `null_slot`, and without the `fast` flag where `exact` asks for
+/// it and there is one. (No Radeon has the large heap unless `LEONIDA_UNCAPPED_VIEWS` asks for it: that has none.)
+fn pick_heap_variant_for(file: &File, null_slot: u32, exact: bool) -> Option<&File> {
+    if null_slot == (1 << 21) - 1 {
         return file.wide.as_deref();
     }
-    Some(file)
+    Some(file.exact.as_deref().filter(|_| exact).unwrap_or(file))
 }
 
 /// The usable file for program `hash` of `stage`.
@@ -984,6 +1020,7 @@ pub fn open() -> Result<(), String> {
             let _ = READ_IDENTITY.set(folder_identity(&dir));
             let _ = TITLE_IDENTITY.set(title_identity(&dir, |switch| switch == RAW_ATOMICS || steady(switch)));
             let _ = TYPED_IDENTITY.set(title_identity(&dir, |switch| switch != RAW_ATOMICS));
+            let _ = EXACT_IDENTITY.set(exact_identity(&dir));
             // The raw versions of the shadows' programs, only where they may be used.
             if crate::raw_shadows::mode() != crate::raw_shadows::Mode::Off {
                 let _ = RAW.set(read_raw(&Made::of(&dir), &dir.join("raw")));
@@ -1365,6 +1402,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
         with_promoted_bindings = files.values().filter(|f| f.promoted.is_some()).count(),
         with_a_title_form = files.values().filter(|f| !f.title.is_empty()).count(),
+        with_an_exact_build = files.values().filter(|f| f.exact.is_some()).count(),
         refused,
         "shader replacements: folder read"
     );
@@ -1491,6 +1529,7 @@ fn attach_variants(made: &Made, files: &mut HashMap<(String, &'static str), File
             .to_owned();
         file.wide = load_variant(made, &dir.join("heap-2097152").join(&fname), file, "wide", refused).map(Box::new);
         file.od = load_od(made, dir, &fname, file, "-Od", refused);
+        file.exact = load_variant(made, &dir.join(EXACT).join(&fname), file, EXACT, refused).map(Box::new);
         let unguarded_dir = dir.join("committed-unguarded");
         if let Some(mut unguarded) = load_variant(made, &unguarded_dir.join(&fname), file, "unguarded", refused) {
             unguarded.wide =
@@ -1504,6 +1543,8 @@ fn attach_variants(made: &Made, files: &mut HashMap<(String, &'static str), File
             let wide = dir.join("heap-2097152").join(&fname);
             title.wide = load_variant(made, &wide, file, &format!("{folder} wide"), refused).map(Box::new);
             title.od = load_od(made, &dir, &fname, file, &format!("{folder} -Od"), refused);
+            let exact = made.dir.join(EXACT).join(folder).join(&fname);
+            title.exact = load_variant(made, &exact, file, &format!("{folder} {EXACT}"), refused).map(Box::new);
             file.title.push((switch, Box::new(title)));
         }
     }
@@ -1724,6 +1765,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         od: None,
         unguarded: None,
         title: Vec::new(),
+        exact: None,
     };
     Ok(((hash, stage), file))
 }
@@ -2635,7 +2677,15 @@ mod tests {
     #[test]
     fn the_host_gates_keep_the_translation_where_a_replacement_cannot_run() {
         use super::{FACE_RIG, Host, WAVE32_ONLY, host_allows};
-        let host = |amd, wine, max_wave, null_slot| Host { amd, nvidia: !amd, wine, max_wave, null_slot, shadows_asked: false };
+        let host = |amd, wine, max_wave, null_slot| Host {
+            amd,
+            nvidia: !amd,
+            wine,
+            max_wave,
+            null_slot,
+            shadows_asked: false,
+            exact_asked: true,
+        };
         let nvidia = host(false, false, 32, 999_999);
         let arc = host(false, false, 16, 999_999);
         let radv = host(true, true, 64, 999_999);
@@ -2650,7 +2700,7 @@ mod tests {
         for other in [nvidia, arc, host(true, false, 64, 999_999), host(true, true, 32, 999_999), host(true, true, 64, 2_097_151)] {
             assert!(!host_allows(FACE_RIG, "compute", &other), "{other:?}");
         }
-        let intel = Host { amd: false, nvidia: false, wine: false, max_wave: 32, null_slot: 999_999, shadows_asked: false };
+        let intel = Host { nvidia: false, ..host(false, false, 32, 999_999) };
         for hash in super::NVIDIA_ONLY {
             assert!(host_allows(hash, "compute", &nvidia), "{hash:016x}");
             for other in [&radv, &host(true, false, 64, 999_999), &intel] {
@@ -3065,6 +3115,51 @@ mod tests {
         }
     }
 
+    /// The build without the `fast` flag (`exact/`): taken where it is asked for, with the files beside the folder's own,
+    /// a switch's too; every other card takes what it took, and goes over nothing again when those builds come or change.
+    #[test]
+    fn the_exact_build_is_a_radeons_alone() {
+        let container = empty_compute();
+        let (both, plain) = ("0000000000000001", "0000000000000002");
+        let name = |hash: &str| format!("{hash}.compute.dxil");
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["", "heap-2097152", "title-ambient", "exact/title-ambient"] {
+            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+        }
+        for (sub, hash) in [("", both), ("", plain), ("heap-2097152", both), ("title-ambient", both)] {
+            std::fs::write(dir.path().join(sub).join(name(hash)), &container).unwrap();
+        }
+        std::fs::write(dir.path().join(format!("{both}.compute.cbvs")), "128 1 7\n").unwrap();
+        let everyones = || {
+            let off = super::title_identity(dir.path(), |_| false);
+            (super::folder_identity(dir.path()), off, super::title_identity(dir.path(), |_| true))
+        };
+        let (before, mut id) = (everyones(), super::exact_identity(dir.path()));
+        for sub in ["exact", "exact/title-ambient"] {
+            for bytes in [&b"another"[..], &container] {
+                std::fs::write(dir.path().join(sub).join(name(both)), bytes).unwrap();
+                let with = super::exact_identity(dir.path());
+                assert_ne!(with, id, "{sub} counts for a Radeon");
+                id = with;
+            }
+        }
+        assert_eq!(everyones(), before, "and for no other card");
+        let files = super::read(dir.path()).unwrap();
+        let taken = |hash: &str, on: bool, null_slot: u32, exact: bool| {
+            let file = super::pick_title_form(&files[&(hash.to_owned(), "compute")], |_| on);
+            let file = super::pick_heap_variant_for(file, null_slot, exact)?;
+            assert_eq!(file.promoted.is_some(), hash == both, "the files beside it are its too");
+            Some(file.path.parent().unwrap().strip_prefix(dir.path()).unwrap().to_str().unwrap().replace('\\', "/"))
+        };
+        let (portable, large) = (999_999, (1 << 21) - 1);
+        assert_eq!(taken(both, true, portable, true).as_deref(), Some("exact"));
+        assert_eq!(taken(both, true, portable, false).as_deref(), Some(""));
+        assert_eq!(taken(both, false, portable, true).as_deref(), Some("exact/title-ambient"));
+        assert_eq!(taken(both, false, portable, false).as_deref(), Some("title-ambient"));
+        assert_eq!(taken(plain, true, portable, true).as_deref(), Some(""), "none: the folder's own");
+        assert_eq!(taken(both, true, large, true).as_deref(), Some("heap-2097152"), "none for the large heap");
+    }
+
     /// A source with a switch of `TITLE_FORMS` says what it is without it: the switch is 1 in it unless the build says
     /// otherwise, no source has two, nothing the program is bound to stands within its `#if`s, and there is no switch of
     /// that kind the build does not know of.
@@ -3182,6 +3277,8 @@ mod tests {
         assert_eq!(super::without_typed(with.as_bytes()), list.as_bytes());
         assert_eq!(super::without_typed(list.as_bytes()), list.as_bytes());
         assert_eq!(super::without_typed(b"typed-atomics-of-another\n"), b"typed-atomics-of-another\n");
+        // Nor a Radeon's.
+        assert_eq!(super::without_typed(b"a.dxil\nexact/a.dxil\nexact/title-ambient/a.dxil\nexactly\n"), b"a.dxil\nexactly\n");
         // Nor those of an option that is asked for at the start.
         assert_eq!(super::without_typed(b"a.dxil\nwhole-places/a.dxil\nwhole-places/heap-2097152/a.dxil\n"), b"a.dxil\n");
     }
