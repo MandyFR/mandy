@@ -126,7 +126,7 @@ const action = (key: Extract<OwnSource, { kind: 'action' }>['key']): OwnSource =
 /** Frame generation reads Off for `default` (the setting's default) and for an explicit `off`. */
 const FRAME_GENERATION_OFF: DimCondition = { id: 'frame_generation', is: ['default', 'off'] }
 const UPSCALER_OFF: DimCondition = { id: 'upscaler', is: 'off' }
-const NOT_DLSS: DimCondition = { id: 'upscaler', is: ['off', 'fsr'] }
+const NOT_DLSS: DimCondition = { id: 'upscaler', is: ['off', 'fsr', 'xess'] }
 const RECONSTRUCTION_OFF: DimCondition = { id: 'dlss_rr', is: ['default', 'off'] }
 const MOTION_BLUR_OFF: DimCondition = { id: 'motion_blur', is: 'off' }
 

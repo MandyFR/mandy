@@ -92,7 +92,7 @@ export function resolutionLabel(resolution: string): string {
   return resolution
 }
 
-const UPSCALERS: Record<string, string> = { dlss: 'DLSS', fsr: 'FSR', dittosr: 'DittoSR' }
+const UPSCALERS: Record<string, string> = { dlss: 'DLSS', fsr: 'FSR', dittosr: 'DittoSR', xess: 'XeSS' }
 
 /** A choice's label in the language, else the backend's value with its first letter capitalised. */
 export function choiceLabel(key: string, value: string, fallback?: string): string {

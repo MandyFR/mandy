@@ -246,6 +246,12 @@ pub(crate) fn resolve_runtime_dir(root: &Path, game_dir: &Path, subdir: &str, ma
         .find(|dir| dir.join(marker).is_file())
 }
 
+/// The folder of Intel's XeSS DLLs: the one with its frame generation, which looks nowhere else, or with its upscaler
+/// alone, which the game also finds in the `xess` folder beside leonida.exe.
+fn xess_dir(root: &Path, game_dir: &Path) -> Option<PathBuf> {
+    ["libxess_fg.dll", "libxess.dll"].into_iter().find_map(|dll| resolve_runtime_dir(root, game_dir, "xess", dll))
+}
+
 /// What PLAY says to the game for DLSS 5 (Neural Rendering): LEONIDA_DLSS_NR_DIR, the folder of `nvngx_dlssnr.dll`
 /// (the `dlss-nr` runtime's `dlssnr\`), as soon as the DLL is installed, always as an absolute path; nothing without it.
 /// Whether DLSS 5 is on is the game's `neural_rendering` in settings.ini, which SETTINGS › Upscaling and the game's F1
@@ -536,8 +542,9 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     if let Some(ref dir) = streamline_dir {
         child.env("LEONIDA_STREAMLINE_DIR", dir);
     }
-    // Intel's XeSS frame generation DLLs (the `xess` runtime), for the frame generator XeFG.
-    if let Some(dir) = resolve_runtime_dir(root, &paths.game_dir, "xess", "libxess_fg.dll") {
+    // Intel's XeSS DLLs: the frame generation's (the `xess` runtime), for the frame generator XeFG, and the upscaler's
+    // (`xess-sr`), which goes beside them.
+    if let Some(dir) = xess_dir(root, &paths.game_dir) {
         child.env("LEONIDA_XESS_PATH", dir);
     }
 
@@ -4170,6 +4177,24 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 }
             }
         }
+    }
+
+    /// The frame generation's folder is the one given, wherever the upscaler's file is: XeFG looks nowhere else, and the
+    /// game looks beside leonida.exe too for the upscaler's.
+    #[test]
+    fn the_xess_folder_is_the_one_with_the_frame_generation_or_with_the_upscaler_alone() {
+        let (root, game) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        assert_eq!(xess_dir(root.path(), game.path()), None);
+        let (ours, theirs) = (root.path().join("xess"), game.path().join("bin").join("xess"));
+        for dir in [&ours, &theirs] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(ours.join("libxess.dll"), b"x").unwrap();
+        assert_eq!(xess_dir(root.path(), game.path()), Some(ours.clone()));
+        fs::write(theirs.join("libxess_fg.dll"), b"x").unwrap();
+        assert_eq!(xess_dir(root.path(), game.path()), Some(theirs));
+        fs::write(ours.join("libxess_fg.dll"), b"x").unwrap();
+        assert_eq!(xess_dir(root.path(), game.path()), Some(ours));
     }
 
     /// Once NVIDIA's DLL is installed, the game is told where it is, DLSS 5 on or off in settings.ini (F1 can turn it

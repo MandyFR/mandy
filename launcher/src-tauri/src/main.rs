@@ -775,7 +775,7 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     // Mandy's Discord server, for help and news (the README's link).
     ("discord", "https://discord.gg/GrandTheftPC"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
-    // The licence Intel's XeSS DLLs (the `xess` runtime) are under.
+    // The licence Intel's XeSS DLLs (the `xess` and `xess-sr` runtimes) are under.
     ("xess-license", "https://github.com/intel/xess/blob/v3.0.2/LICENSE.txt"),
     // NVIDIA's RTX Remix 1.6.1 release, where the `dlss-nr` runtime takes nvngx_dlssnr.dll from.
     ("dlssnr-source", "https://github.com/NVIDIAGameWorks/rtx-remix/releases/tag/remix-1.6.1"),

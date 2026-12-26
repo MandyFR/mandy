@@ -192,7 +192,7 @@ describe('rayReconstructionWanting', () => {
     expect(rayReconstructionWanting(on, rtx, [])).toBe(false)
     expect(rayReconstructionWanting({}, rtx, packages('Missing'))).toBe(false)
     expect(rayReconstructionWanting({ dlss_rr: 'off' }, rtx, packages('Missing'))).toBe(false)
-    for (const upscaler of ['off', 'fsr', 'dittosr']) {
+    for (const upscaler of ['off', 'fsr', 'dittosr', 'xess']) {
       expect(rayReconstructionWanting({ ...on, upscaler }, rtx, packages('Missing')), upscaler).toBe(false)
     }
   })
@@ -264,9 +264,14 @@ describe('getFieldDimState', () => {
     expect(dim('upscaler_sharpening', { upscaler: 'off' })).toEqual({ disabled: true, reason: 'upscaler-off' })
     expect(dim('upscaler_mode', { upscaler: 'fsr' }).disabled).toBe(false)
     expect(dim('upscaler_mode', { upscaler: 'dlss' }).disabled).toBe(false)
+    // XeSS takes the game's modes, and the game sharpens its picture as DLSS's.
+    for (const key of ['upscaler_mode', 'upscaler_sharpening']) {
+      expect(dim(key, { upscaler: 'xess' }).disabled).toBe(false)
+    }
   })
-  test('the DLSS-only settings are dimmed with the upscaler off or on FSR', () => {
+  test('the DLSS-only settings are dimmed with the upscaler off, on FSR or on XeSS', () => {
     for (const key of ['dlssPreset', 'ray_reconstruction']) {
+      expect(dim(key, { upscaler: 'xess' })).toEqual({ disabled: true, reason: 'dlss-only' })
       expect(dim(key, { upscaler: 'off' })).toEqual({ disabled: true, reason: 'dlss-only' })
       expect(dim(key, { upscaler: 'fsr' })).toEqual({ disabled: true, reason: 'dlss-only' })
       expect(dim(key, { upscaler: 'dlss' }).disabled).toBe(false)

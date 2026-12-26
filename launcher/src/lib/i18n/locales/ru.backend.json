@@ -11,6 +11,7 @@
   "GPU does not advertise Vulkan hardware ray tracing (VK_KHR_ray_tracing_pipeline / VK_KHR_ray_query).": "GPU не поддерживает аппаратную трассировку лучей Vulkan (VK_KHR_ray_tracing_pipeline / VK_KHR_ray_query).",
   "High performance": "Высокая производительность",
   "Intel XeSS frame generation with XeLL (libxess_fg.dll, libxell.dll), from Intel's release: 2× on NVIDIA and AMD, up to 4× on Intel Arc. Downloaded only when XeFG is the frame generator; under Intel's licence (LICENSE.txt).": "Генерация кадров Intel XeSS с XeLL (libxess_fg.dll, libxell.dll) из выпуска Intel: 2× на NVIDIA и AMD, до 4× на Intel Arc. Скачивается, только если генератором кадров выбран XeFG; действует лицензия Intel (LICENSE.txt).",
+  "Intel XeSS upscaling (libxess.dll), from Intel's release: made for Intel Arc, runs on every card. Downloaded only when XeSS is the upscaler; under Intel's licence (XeSS-SR-LICENSE.txt).": "Апскейлинг Intel XeSS (libxess.dll) из выпуска Intel: создан для Intel Arc, работает на любой видеокарте. Скачивается, только когда XeSS выбран апскейлером; по лицензии Intel (XeSS-SR-LICENSE.txt).",
   "Microsoft native d3dcompiler_47.dll is installed in the Wine prefix.": "Нативная DLL Microsoft d3dcompiler_47.dll установлена в префиксе Wine.",
   "Microsoft’s Direct3D 12 runtime.": "Компонент Direct3D 12 от Microsoft.",
   "NVIDIA": "NVIDIA",
