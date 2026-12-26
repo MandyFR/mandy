@@ -65,6 +65,7 @@ const rows: Row[] = [
     args: { config, console: 'Console', texture: 'High' },
   },
   { method: 'pcFix', run: (c) => c.pcFix(config, 'vram'), command: 'pc_fix', args: { config, id: 'vram' } },
+  { method: 'cancelPcFix', run: (c) => c.cancelPcFix(), command: 'cancel_pc_fix', args: undefined },
   {
     method: 'loadSettings',
     run: (c) => c.loadSettings('data'),
@@ -294,7 +295,7 @@ describe('commands', () => {
   test('the table covers every command exactly once', () => {
     expect(rows.map((r) => r.command).sort()).toEqual([...COMMAND_NAMES].sort())
     expect(new Set(rows.map((r) => r.method)).size).toBe(rows.length)
-    expect(COMMAND_NAMES).toHaveLength(61)
+    expect(COMMAND_NAMES).toHaveLength(62)
   })
 
   test.each(rows)('$method sends $command with the exact arguments', async (row) => {

@@ -236,7 +236,8 @@ impl<'a> Swap<'a> {
             let (new, old) = (staged(&at), aside(&at));
             let placed = !new.exists();
             undone &= if entry.old.is_some() {
-                !old.is_file() || rename(&old, &at).is_ok()
+                // Linux leaves both names when they are the same file, cut between the two steps of `place`.
+                !old.is_file() || rename(&old, &at).map(|()| fs::remove_file(&old)).is_ok()
             } else {
                 !placed || !at.is_file() || fs::remove_file(&at).is_ok()
             };

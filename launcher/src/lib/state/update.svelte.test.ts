@@ -43,15 +43,17 @@ function setup(
   const installUpdate = vi.fn(over.installUpdate ?? (() => Promise.resolve(info())))
   const config = testConfig()
   const notify = vi.fn()
+  const installed = vi.fn(async () => {})
   const store = new UpdateStore({
     commands: { checkUpdate, installUpdate },
     events,
     config: () => config,
     processActive: () => over.processActive ?? false,
     runtimeBusy: () => over.runtimeBusy ?? false,
+    installed,
     notify,
   })
-  return { store, checkUpdate, installUpdate, handlers, off, notify }
+  return { store, checkUpdate, installUpdate, handlers, off, notify, installed }
 }
 
 describe('UpdateStore.check', () => {
@@ -112,6 +114,15 @@ describe('UpdateStore.install', () => {
     await running
     expect(store.state).toEqual({ kind: 'installing', progress: progress(40) })
     expect(off).toHaveBeenCalledTimes(1)
+  })
+
+  test('where the launcher goes on (Linux), it is told the leonida.exe that is there, and is up to date', async () => {
+    const done = { ...info(), latestVersion: '2.2.1', updateAvailable: false, installed: '/games/mandy/leonida.exe' }
+    const { store, installed } = setup({ installUpdate: () => Promise.resolve(done) })
+    await store.check()
+    await store.install()
+    expect(installed).toHaveBeenCalledExactlyOnceWith('/games/mandy/leonida.exe', '2.2.1')
+    expect(store.state).toEqual({ kind: 'up-to-date' })
   })
 
   test('a rejection is failed with Rust’s message', async () => {

@@ -14,6 +14,8 @@ export interface UpdateDeps {
   processActive: () => boolean
   /** Runtimes are installing: the update waits. */
   runtimeBusy: () => boolean
+  /** The files are in, with this leonida.exe, and this launcher goes on (Linux). */
+  installed: (leonidaExe: string, version: string) => Promise<void>
   /** Says why an install has to wait (the update stays on offer). */
   notify: Notify
 }
@@ -49,7 +51,8 @@ export class UpdateStore {
 
   /**
    * Ignored while a check or an install is on. While a run is active or runtimes install it waits: the update stays on
-   * offer and a notice says why. After a good start the state stays `installing`: the launcher restarts.
+   * offer and a notice says why. After a good start the state stays `installing` where the launcher restarts. On Linux
+   * it goes on.
    */
   async install(): Promise<void> {
     if (this.#state.kind === 'checking' || this.#state.kind === 'installing') return
@@ -67,7 +70,10 @@ export class UpdateStore {
       unlisten = await this.#deps.events.onUpdateProgress((progress) => {
         if (this.#state.kind === 'installing') this.#state = { kind: 'installing', progress }
       })
-      await this.#deps.commands.installUpdate(this.#deps.config().paths.leonidaExe)
+      const info = await this.#deps.commands.installUpdate(this.#deps.config().paths.leonidaExe)
+      if (info.installed === undefined) return
+      await this.#deps.installed(info.installed, info.latestVersion)
+      this.#state = { kind: 'up-to-date' }
     } catch (error) {
       this.#state = { kind: 'failed', message: releaseError(error) }
     } finally {

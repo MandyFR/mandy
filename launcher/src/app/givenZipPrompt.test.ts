@@ -1,6 +1,7 @@
 import { render, screen, waitFor, within } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
-import { afterEach, describe, expect, test } from 'vitest'
+import { afterEach, describe, expect, test, vi } from 'vitest'
+import type { Commands } from '../lib/backend/commands'
 import type { GivenZip } from '../lib/backend/types'
 import { i18n } from '../lib/i18n/index.svelte'
 import { testBackend } from '../lib/state/fixtures/testBackend'
@@ -25,9 +26,9 @@ const env: MotionEnv = {
 const PATH = 'D:\\mandy-win64.zip'
 
 /** The app with a zip dropped on its window, which the backend says is `zip`. */
-async function drop(zip: Partial<GivenZip>) {
+async function drop(zip: Partial<GivenZip>, installZip: Commands['installZip'] = async () => null) {
   const given = { path: PATH, version: '2.2.1', currentVersion: '2.2.0', origin: 'official' as const, older: false }
-  const t = testBackend({ commands: { lookAtZip: async () => ({ ...given, ...zip }), installZip: async () => {} } })
+  const t = testBackend({ commands: { lookAtZip: async () => ({ ...given, ...zip }), installZip } })
   let stores!: Stores
   render(App, { backend: t.backend, motionEnv: env, onready: (s: Stores) => (stores = s) })
   await screen.findByRole('tablist')
@@ -47,6 +48,17 @@ describe('a zip dropped on the window', () => {
     expect(install).toHaveFocus()
     await userEvent.setup().click(install)
     await waitFor(() => expect(stores.givenZip.state.kind).toBe('installing'))
+  })
+
+  test('on Linux the launcher does not restart: the button does not say so, and the box goes once the files are in', async () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15')
+    const { t, stores } = await drop({}, async () => '/games/mandy/leonida.exe')
+    t.emit.files({ kind: 'drop', paths: [PATH] })
+    await userEvent.setup().click(await screen.findByRole('button', { name: 'Install' }))
+    expect(await screen.findByText('Mandy 2.2.1 is installed')).toBeInTheDocument()
+    expect(screen.queryByTestId('given-zip')).not.toBeInTheDocument()
+    expect(stores.settings.config.paths.leonidaExe).toBe('/games/mandy/leonida.exe')
+    vi.restoreAllMocks()
   })
 
   test('a file nobody could check, and an older one: said, and Cancel is what Enter presses', async () => {

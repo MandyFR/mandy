@@ -158,7 +158,25 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let named = |path: &Path| CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other);
+    let (old, new) = (named(from)?, named(to)?);
+    // SAFETY: both strings are live and NUL-terminated.
+    if unsafe { libc::renameat2(libc::AT_FDCWD, old.as_ptr(), libc::AT_FDCWD, new.as_ptr(), libc::RENAME_NOREPLACE) } == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    // A disk that cannot say "no replacement": a second name is never made over a file either.
+    if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
+        fs::hard_link(from, to)?;
+        return fs::remove_file(from);
+    }
+    Err(error)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn rename_new(_: &Path, _: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }

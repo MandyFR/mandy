@@ -61,6 +61,7 @@ fn places_of_the_book() {
 fn main() {
     places_of_the_book();
     println!("cargo:rerun-if-changed=icons/icon.ico");
+    println!("cargo:rerun-if-changed=icons/icon.png");
     imports_from_system32();
     tauri_build::build();
 }

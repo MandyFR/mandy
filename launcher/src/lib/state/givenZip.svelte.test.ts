@@ -16,18 +16,20 @@ const zip = (patch: Partial<GivenZip> = {}): GivenZip => ({
 function setup(patch: Partial<GivenZip> = {}, deps: Partial<GivenZipDeps> = {}) {
   const commands = {
     lookAtZip: vi.fn(async () => zip(patch)),
-    installZip: vi.fn(async () => {}),
+    installZip: vi.fn(async (): Promise<string | null> => null),
   }
   const notify = vi.fn()
+  const installed = vi.fn(async () => {})
   const store = new GivenZipStore({
     commands,
     dialogs: { pickFiles: async () => [PATH] },
     config: () => testConfig(),
     waits: () => null,
+    installed,
     notify,
     ...deps,
   })
-  return { store, commands, notify }
+  return { store, commands, notify, installed }
 }
 
 describe('a Mandy zip given by hand', () => {
@@ -45,6 +47,15 @@ describe('a Mandy zip given by hand', () => {
     expect(commands.installZip).toHaveBeenCalledWith(PATH, testConfig().paths.leonidaExe)
     // The launcher restarts from here.
     expect(store.state.kind).toBe('installing')
+  })
+
+  test('where the launcher goes on (Linux), it is told the leonida.exe that is there, and its window is free again', async () => {
+    const { store, commands, installed } = setup()
+    commands.installZip.mockResolvedValue('/games/mandy/leonida.exe')
+    await store.look([PATH])
+    await store.install()
+    expect(installed).toHaveBeenCalledExactlyOnceWith('/games/mandy/leonida.exe', '2.2.1')
+    expect(store.state).toEqual({ kind: 'idle' })
   })
 
   test('picked in SETTINGS, it is the same; closed, nothing is installed', async () => {

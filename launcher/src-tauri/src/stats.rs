@@ -103,8 +103,12 @@ pub struct Identity {
 
 /// The version of the Direct3D 12 this leonida.exe runs on: Mandy's own beside it (`D3D12\D3D12Core.dll`), or Windows'
 /// where that file is not there, taken by an antivirus say. Each one refuses the pipelines the other made, and the game
-/// keeps those of each apart (leonida-gpu `d3d12_runtime.rs`).
+/// keeps those of each apart (leonida-gpu `d3d12_runtime.rs`). Not under Wine, whose Direct3D 12 is vkd3d-proton whatever
+/// lies beside the exe: the game keeps nothing apart there, and nothing is said of it here.
 fn direct3d(exe: &Path) -> Option<String> {
+    if cfg!(target_os = "linux") {
+        return None;
+    }
     let version = |file: PathBuf| crate::selfinstall::file_numbers(&file);
     let ours = exe.parent().and_then(|dir| version(dir.join("D3D12").join("D3D12Core.dll")));
     let windows = std::env::var_os("SystemRoot").map(|dir| PathBuf::from(dir).join("System32").join("D3D12Core.dll"));
@@ -173,9 +177,22 @@ impl Identity {
             gpu: hardware.gpu.clone(),
             driver: hardware.driver().map(str::to_owned),
             cache_dir: (!cache_dir.as_os_str().is_empty()).then(|| cache_dir.to_owned()),
-            card: hardware.ids().and_then(|(vendor, device, driver)| Card::of(vendor, device, driver)),
+            card: Self::blob_card(&hardware),
             direct3d: direct3d(exe),
         }
+    }
+
+    /// The card as the game names its blobs folder. Under Wine/Proton the game reads the driver version from
+    /// vkd3d-proton/Wine's DXGI (a fixed value of theirs, not Mesa's or NVIDIA's), which the launcher cannot know: no card
+    /// is given, so the first start's note decides, and a new driver is still seen through the record's driver text.
+    #[cfg(not(target_os = "linux"))]
+    fn blob_card(hardware: &crate::hardware::Hardware) -> Option<Card> {
+        hardware.ids().and_then(|(vendor, device, driver)| Card::of(vendor, device, driver))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn blob_card(_hardware: &crate::hardware::Hardware) -> Option<Card> {
+        None
     }
 }
 

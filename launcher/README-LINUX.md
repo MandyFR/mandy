@@ -1,0 +1,86 @@
+# Mandy Launcher — Linux Guide
+
+The native Linux build of the **Mandy Launcher** (Tauri 2 + Svelte) runs `leonida.exe` and Grand Theft Auto VI via **`umu-run`**, **Proton**, or **Wine** with `vkd3d-proton`.
+
+## How Windows settings were adapted for Linux
+
+| Windows feature / check                         | Linux equivalent in Mandy                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Windows pagefile** (`System Managed`)         | **Linux swap & virtual memory** (`/proc/meminfo` + `/proc/swaps`: zram + disk swap). One-click fix creates a persistent `/var/swap/mandy.swap` via `pkexec` using `btrfs filesystem mkswapfile` on Btrfs (Fedora default; `/var/swap` is made a subvolume, so that snapshots of the system still work) or `fallocate`/`mkswap` on ext4/xfs, when 5 GB stay free. With SELinux the file is labelled `swapfile_t`, by a rule that lasts where `semanage` is installed; without it, until the system is relabelled. |
+| **Virtual memory address space**                | **`vm.max_map_count`** (`/proc/sys/vm/max_map_count`, ≥ `1048576`). One-click fix writes `/etc/sysctl.d/99-mandy-max-map-count.conf` and applies `sysctl -w` via `pkexec`.                                                                                                                                                                                                                                                                                                                                       |
+| **Direct3D 12 Agility SDK / native runtime**    | **Proton / Wine + `vkd3d-proton`** (`LEONIDA_AGILITY=0` automatically unless overridden). Microsoft's native `d3dcompiler_47.dll` is installed in the Wine prefix by itself.                                                                                                                                                                                                                                                                                                                                     |
+| **Windows GPU preference** (`High performance`) | **Automatic PRIME offload** to the PC's own card, not the processor's graphics (`DRI_PRIME=<vendor>:<device>` for AMD/Intel, `__NV_PRIME_RENDER_OFFLOAD=1` for NVIDIA) on multi-GPU systems.                                                                                                                                                                                                                                                                                                                     |
+| **NVIDIA shader heap / HAGS**                   | Managed natively by Mesa/RADV (`radv` shader cache) or NVIDIA Linux (`__GL_SHADER_DISK_CACHE=1`).                                                                                                                                                                                                                                                                                                                                                                                                                |
+| **Desktop & Start menu `.lnk` shortcuts**       | **FreeDesktop `.desktop` entries** (`~/.local/share/applications/Mandy.desktop` and `~/Desktop/Mandy.desktop`) with the launcher PNG icon in `~/.local/share/icons/hicolor/256x256/apps/`.                                                                                                                                                                                                                                                                                                                       |
+| **Path & process handling**                     | Automatic Linux ↔ Wine `Z:\...` path conversion for CLI args, `LEONIDA_*` variables, and `zip-logs`; process-group (`setpgid`) cleanup on Stop.                                                                                                                                                                                                                                                                                                                                                                  |
+
+## What the launcher sets up by itself
+
+Before PLAY and Prepare Shaders (`src-tauri/src/proton_setup.rs`), each step only when it is needed:
+
+1. **Proton**: the one chosen in Settings, else the newest one of **version 11 or later** found in Steam's folders (GE-Proton before others of the same version). An older one is not taken by itself: the vkd3d-proton of Proton 10 has no descriptor heap (`VK_EXT_descriptor_heap`), which the game runs with on NVIDIA. With none, GE-Proton is downloaded to `~/.local/share/mandy/compat` (about 600 MB, checked by SHA-256).
+2. **umu-launcher**: the PC's own, else downloaded to the same folder. It needs Python 3; without it Proton is run directly.
+3. **The Wine prefix**, in the launcher's own folder (`~/.config/app.mandy.launcher/prefix`), made again for another Proton build. Its log is `logs/proton-setup.log`.
+4. **Microsoft's `d3dcompiler_47.dll`** in that prefix: with Wine's own, the world is black. It is downloaded from Mozilla's [fxc2](https://github.com/mozilla/fxc2) repository and checked by SHA-256 (Microsoft offers it only inside its SDK's installer).
+
+On every start, folders outside the home folder (a game on another drive) are shared with the Steam runtime's container. On NVIDIA cards vkd3d-proton gets `VKD3D_CONFIG=single_queue` and `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains`, against GPU faults seen on an RTX 3060; set either variable in the advanced options to replace it.
+
+NVIDIA's driver should be **595.45 or later**, the first with that descriptor heap on Linux; PC Setup says when it is older.
+
+One launcher runs at a time: a second one brings the first to the front. Mods, imports of saves and Clear shader cache wait for a `leonida.exe` that runs, whoever started it (it is looked for in `/proc`); an update waits for the one it replaces.
+
+## Getting the game's runtime, and its updates
+
+A launcher built from this source **knows none of Mandy's addresses** (`MANDY_BOOK_PLACES` in [README.md](README.md#releases)): it cannot download `leonida.exe` by itself, and it does not look for updates. Everything else it sets up (above) works.
+
+1. Get `mandy-win64.zip` from where Mandy is released.
+2. Give it to the launcher: drop it on its window, or **SETTINGS › Launcher › Install from a file**. It says that it could not check where the file comes from, which is right for such a build: compare the file's SHA-256 with the release's (`sha256sum mandy-win64.zip`), then **Install anyway**.
+3. It goes beside the `leonida.exe` chosen in Settings, else beside the launcher, which goes on with it: no restart.
+
+The same again for each new version. It replaces `leonida.exe` and its files; the launcher itself stays the one you built: pull and build again for a newer one.
+
+## Building on Fedora
+
+```sh
+# Build dependencies (Tauri 2 + GTK3 + WebKitGTK 4.1)
+sudo dnf install webkit2gtk4.1-devel gtk3-devel libsoup3-devel openssl-devel \
+  clang gcc-c++ nodejs pnpm
+
+# Optional: the launcher downloads umu-launcher itself when it is missing. vulkan-tools (vulkaninfo) tells it the
+# card's driver, ray tracing and, on Intel, memory
+sudo dnf install umu-launcher gamemode vulkan-tools
+# (Optional: Wine if not using umu-run / Steam Proton)
+sudo dnf install wine
+```
+
+## Build & Run
+
+From the `launcher/` directory:
+
+```sh
+pnpm install --frozen-lockfile
+pnpm i18n
+pnpm check
+pnpm test
+pnpm tauri build
+```
+
+Run the native Linux binary:
+
+```sh
+./src-tauri/target/release/Mandy
+```
+
+Or run in development mode:
+
+```sh
+pnpm tauri dev
+```
+
+## Troubleshooting
+
+- **No Benchmark page**: its runner (VIrage) needs Windows.
+- **Taking the swapfile away again** (it stays when Mandy is removed): `sudo swapoff /var/swap/mandy.swap && sudo rm /var/swap/mandy.swap`, then delete its line in `/etc/fstab`.
+- **Black world/models in game**: Run the **Native `d3dcompiler_47.dll`** fix in **PC Setup**.
+- **Blank or slow launcher window**: the first start with a graphics driver checks that WebKitGTK can draw on the card. When it cannot, the launcher opens again by itself with a still page, and keeps that until the driver changes. `MANDY_RENDER=still ./Mandy` asks for the still page; deleting `~/.cache/mandy/window-drawing` checks again.
+- **Advanced Linux environment variables**: Under **Settings → Advanced → Additional options**, you can pass `VKD3D_*`, `PROTON_*`, `WINE*`, `DXVK_*`, `RADV_*`, `MESA_*`, `AMD_*`, `DRI_PRIME`, `MANGOHUD*`, `__GL_*`, and `__NV_*` alongside `LEONIDA_*` variables.
