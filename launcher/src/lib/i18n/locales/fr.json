@@ -421,6 +421,7 @@
   "play.summary.auto": "Auto",
   "play.under.cancel": "Annuler",
   "play.under.change": "Modifier",
+  "play.under.compile_note": "Le processeur fait ce travail : c’est normal que la carte graphique reste au repos. Si tu arrêtes, ce qui est fait est gardé.",
   "play.under.next_start": "Réglages du prochain lancement",
   "play.under.opening": "Ouverture de la fenêtre du jeu",
   "play.under.pipelines_progress": "{done} / {total} pipelines compilés",

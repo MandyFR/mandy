@@ -236,6 +236,18 @@ describe('the screens', () => {
     expect(under()).toHaveTextContent('about 30 s')
   })
 
+  test('a compile says that an idle card is normal and that a stop loses nothing; no other screen does', async () => {
+    const t = await start({ scenario: 'first-start' })
+    expect(screen.queryByTestId('compile-note')).not.toBeInTheDocument()
+    for (const step of ['shaders', 'pipelines'] as const) {
+      t.emit.status(compiling(step, 10, 100, 0))
+      flushSync()
+      expect(screen.getByTestId('compile-note')).toHaveTextContent(
+        'The processor does this work: an idle graphics card is normal. If you stop, what is done is kept.',
+      )
+    }
+  })
+
   test('the time left not known yet (0 s): the count alone, no "about 1 s"', async () => {
     const t = await start({ scenario: 'first-start' })
     t.emit.status(compiling('pipelines', 12, 94112, 0))

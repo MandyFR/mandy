@@ -421,6 +421,7 @@
   "play.summary.auto": "Auto",
   "play.under.cancel": "Cancelar",
   "play.under.change": "Alterar",
+  "play.under.compile_note": "Quem faz esse trabalho é o processador: é normal a placa de vídeo ficar parada. Se você parar, o que já foi feito fica guardado.",
   "play.under.next_start": "Configurações da próxima inicialização",
   "play.under.opening": "Abrindo a janela do jogo",
   "play.under.pipelines_progress": "{done} / {total} pipelines compilados",

@@ -521,6 +521,8 @@ impl ProgressClock {
 struct Alike {
     all: usize,
     made: usize,
+    /// How many of those made `ms` is from.
+    timed: usize,
     ms: f64,
 }
 
@@ -528,6 +530,11 @@ struct Alike {
 /// (`early-pipelines.txt`), made first, take longer than the others, and by how much depends on the PC (7.5 times on an
 /// RTX 4070 Laptop, 3.6 to 14 on an RTX 5090). Their pace given to all the others said three hours for a precompile of
 /// 28 min. So each kind has its own time, measured here ([`sampled`] has some of the others made among the first).
+///
+/// The first others say nothing of the rest: every program is new to the driver then. In a whole first precompile on an
+/// RTX 4070 Laptop (61,399 pipelines in 20 min) the first 40 took 11 to 16 times what those around the 2,000th did, those around
+/// the 120th 5 times, around the 240th 2.2 and around the 800th 1.4; taken as they are, they said 222 min, and 45 hours on
+/// a PC that makes four at once. So the first ones are left out, and the next count for less ([`WorkLeft::cold`]).
 #[derive(Default)]
 struct WorkLeft {
     drawn: Alike,
@@ -537,9 +544,18 @@ struct WorkLeft {
 }
 
 impl WorkLeft {
-    /// The fewest of a kind made before its time is known, and how many of the last ones it follows.
-    const KNOWN: usize = 20;
-    const FOLLOWS: usize = 500;
+    /// The fewest drawn before that are timed before their time is known, and the fewest others: a few of these take a
+    /// hundred times longer than most, so it takes many to know what they take together (fewer, a twentieth, when there
+    /// are few).
+    const DRAWN_KNOWN: usize = 40;
+    const OTHERS_KNOWN: usize = 240;
+    /// How many of the last ones a kind's time follows.
+    const FOLLOWS: usize = 1000;
+    /// How many are made before the others are timed (a tenth at most).
+    const COLD: usize = 160;
+    /// A precompile of at least this many begins with programs new to the driver. (Fewer come with an update of the
+    /// list or of the translation: 1,498 of them went at one pace from the first on.)
+    const WHOLE: usize = 10_000;
     /// The others take less and less time as a precompile goes on, more of their programs being compiled already: over
     /// a whole one they took 0.83 of what the first of them did on an RTX 4070 Laptop, 0.80 on an RTX 5090 and 0.47 on
     /// an RTX 4060. So all of them are taken for this much less than the last ones made, and those left for less as
@@ -551,32 +567,47 @@ impl WorkLeft {
         Self { drawn: kind(drawn), others: kind(all.saturating_sub(drawn)), done: 0.0 }
     }
 
+    /// How many times longer one of the others takes, made after `before` pipelines, than once the driver knows most of
+    /// the programs: drawn through the times above.
+    fn cold(before: usize) -> f64 {
+        1.0 + 10.0 / (1.0 + (before as f64 / 70.0).powf(1.5))
+    }
+
     /// A pipeline (`drawn`: an earlier run drew with it) made in `ms`.
     fn made(&mut self, drawn: bool, ms: f64) {
         // (One found made takes next to nothing: work all the same, or the pace would stop.)
         let ms = ms.max(0.1);
+        let (all, before) = (self.drawn.all + self.others.all, self.drawn.made + self.others.made);
+        self.done += ms;
         let kind = if drawn { &mut self.drawn } else { &mut self.others };
         kind.made += 1;
-        kind.ms += (ms - kind.ms) / kind.made.min(Self::FOLLOWS) as f64;
-        self.done += ms;
+        if !drawn && before < Self::COLD.min(all / 10) {
+            return;
+        }
+        let ms = if drawn || all < Self::WHOLE { ms } else { ms / Self::cold(before) };
+        kind.timed += 1;
+        kind.ms += (ms - kind.ms) / kind.timed.min(Self::FOLLOWS) as f64;
     }
 
     /// The milliseconds left; none while a kind with some left has too few made to tell.
     fn left(&self) -> Option<f64> {
-        let of = |kind: &Alike, quickens: f64| match kind.all.saturating_sub(kind.made) {
+        let of = |kind: &Alike, known: usize, quickens: f64| match kind.all.saturating_sub(kind.made) {
             0 => Some(0.0),
-            _ if kind.made < Self::KNOWN => None,
+            _ if kind.timed < known => None,
             left => Some(left as f64 * kind.ms * (1.0 - quickens * left as f64 / kind.all as f64)),
         };
-        Some(of(&self.drawn, 0.0)? + of(&self.others, Self::QUICKENS)?)
+        let others_known = Self::OTHERS_KNOWN.min(self.others.all / 20).max(20);
+        Some(of(&self.drawn, Self::DRAWN_KNOWN, 0.0)? + of(&self.others, others_known, Self::QUICKENS)?)
     }
 }
 
 /// How many chunks ([`AT_ONCE`]) of the pipelines no earlier run drew with [`sampled`] puts among the first.
-const SAMPLED: usize = 4;
+const SAMPLED: usize = 8;
+/// How many of the drawn ones go before them: the first pipelines made tell nothing of the others ([`WorkLeft::COLD`]).
+const DRAWN_BEFORE: usize = 4 * AT_ONCE;
 
 /// `all` with a few of the pipelines that are not `drawn`, taken evenly over them, among the first ones: their time
-/// ([`WorkLeft`]) is known within seconds instead of once the drawn ones are all made. The rest keeps its order.
+/// ([`WorkLeft`]) is known early instead of once the drawn ones are all made. The rest keeps its order.
 fn sampled(all: &[usize], drawn: impl Fn(usize) -> bool) -> Vec<usize> {
     let others: Vec<usize> = (0..all.len()).filter(|&at| !drawn(all[at])).collect();
     if others.is_empty() || others.len() == all.len() {
@@ -587,9 +618,9 @@ fn sampled(all: &[usize], drawn: impl Fn(usize) -> bool) -> Vec<usize> {
     let out: HashSet<usize> = taken.iter().copied().collect();
     let mut rest = (0..all.len()).filter(|at| !out.contains(at)).map(|at| all[at]);
     let mut order = Vec::with_capacity(all.len());
-    // One chunk of them after the first chunk, then after every two.
+    // One chunk of them for one of the drawn, after the first of those.
     for (k, chunk) in taken.chunks(AT_ONCE).enumerate() {
-        order.extend(rest.by_ref().take(if k == 0 { AT_ONCE } else { 2 * AT_ONCE }));
+        order.extend(rest.by_ref().take(if k == 0 { DRAWN_BEFORE } else { AT_ONCE }));
         order.extend(chunk.iter().map(|&at| all[at]));
     }
     order.extend(rest);
@@ -2889,62 +2920,108 @@ pub(crate) mod tests {
         }
     }
 
-    /// A precompile played by `processes` that take chunks in turn: `drawn` pipelines of `slow` ms first, then the
-    /// others of `quick` ms at first and `ends` times that for the last. (Seconds, seconds left said) at each line, and
-    /// how long it took.
-    fn played(processes: usize, drawn: usize, all: usize, (slow, quick, ends): (f64, f64, f64)) -> (Vec<(f64, u64)>, f64) {
+    /// How a precompile goes ([`played`]).
+    #[derive(Clone, Copy)]
+    struct Goes {
+        processes: usize,
+        drawn: usize,
+        all: usize,
+        /// Milliseconds one drawn before takes, one of the others at first (the programs known), and how many times that for the last.
+        slow: f64,
+        quick: f64,
+        ends: f64,
+        /// Whether the programs are new to the driver at first ([`WARMS_UP`]).
+        cold: bool,
+    }
+
+    /// (Pipelines made, how many times longer one took up to there than around the 2,000th): a whole first precompile on
+    /// an RTX 4070 Laptop, from the times its blobs were written.
+    const WARMS_UP: [(usize, f64); 9] =
+        [(20, 11.3), (40, 16.3), (80, 9.1), (160, 5.0), (320, 2.2), (640, 1.5), (1000, 1.4), (1500, 1.26), (usize::MAX, 1.0)];
+
+    /// That precompile, `processes` taking chunks in turn. (Seconds, seconds left said) at each line, and how long it took.
+    fn played(goes: Goes) -> (Vec<(f64, u64)>, f64) {
+        let Goes { processes, drawn, all, slow, quick, ends, cold } = goes;
         let order = sampled(&(0..all).collect::<Vec<_>>(), |n| n < drawn);
         let mut chunks = order.chunks(AT_ONCE);
-        // Each process: when it is done with its pipeline, and what is left of its chunk.
-        let mut at: Vec<(f64, &[usize])> = (0..processes).map(|k| (3.0 + k as f64 * 0.1, &[][..])).collect();
+        // Each process: when it is done with its pipeline, that one and its time, and what is left of its chunk.
+        let mut at: Vec<(f64, Option<(usize, f64)>, &[usize])> =
+            (0..processes).map(|k| (3.0 + k as f64 * 0.1, None, &[][..])).collect();
         let (clock, mut work) = (Mutex::new(ProgressClock::new("pipelines")), WorkLeft::new(all, drawn));
         let (mut said, mut count, mut end) = (Vec::new(), 0, 0.0);
         while count < all {
             let k = (0..processes).min_by(|&a, &b| at[a].0.total_cmp(&at[b].0)).unwrap();
-            let (now, chunk) = at[k];
-            let chunk = if chunk.is_empty() { chunks.next().unwrap_or(&[]) } else { chunk };
+            let (now, making, chunk) = at[k];
+            if let Some((n, ms)) = making {
+                work.made(n < drawn, ms);
+                count += 1;
+                end = now;
+                if let Some(line) = progress_said(count, all, &work, now, true, &clock) {
+                    said.push((now, left(&line)));
+                }
+            }
+            // (A process takes a third of a second to start.)
+            let (starts, chunk) =
+                if chunk.is_empty() { (0.3, chunks.next().unwrap_or(&[])) } else { (0.0, chunk) };
             let Some((&n, rest)) = chunk.split_first() else {
-                at[k].0 = f64::INFINITY;
+                at[k] = (f64::INFINITY, None, &[]);
                 continue;
             };
-            // (Uneven, as they are: a half to one and a half times.)
             let gone = count as f64 / all as f64;
-            let ms = if n < drawn { slow } else { quick * (1.0 + (ends - 1.0) * gone) };
-            let ms = ms * (0.5 + (n * 7919 % 1000) as f64 / 1000.0);
-            at[k] = (now + ms / 1000.0, rest);
-            work.made(n < drawn, ms);
-            count += 1;
-            end = f64::max(end, at[k].0);
-            if let Some(line) = progress_said(count, all, &work, now, true, &clock) {
-                said.push((now, left(&line)));
-            }
+            let warms = WARMS_UP.iter().find(|&&(to, _)| count < to).map_or(1.0, |&(_, times)| times);
+            let ms = if n < drawn { slow } else { quick * (1.0 + (ends - 1.0) * gone) * if cold { warms } else { 1.0 } };
+            // Uneven, as they are: a half to one and a half times those drawn before; of ten others one takes 7 times
+            // what they do on average, and the nine a third.
+            let mixed = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let dice = ((mixed ^ (mixed >> 32)).wrapping_mul(0xD6E8_FEB8_6659_FD93) >> 40) % 1000;
+            let ms = ms
+                * match (n < drawn, dice) {
+                    (true, dice) => 0.5 + dice as f64 / 1000.0,
+                    (false, 0..100) => 7.0,
+                    (false, _) => 1.0 / 3.0,
+                };
+            at[k] = (now + starts + ms / 1000.0, Some((n, ms)), rest);
         }
         (said, end)
     }
 
-    /// The time left said is near the true one on every PC: as measured on an RTX 4070 Laptop (4,300 pipelines earlier
-    /// runs drew with, 7.5 times longer), with fewer that take 14 times longer, with 3 times, on a slow PC, with none
-    /// drawn before, with others that take as long to the end, and with others that end four times quicker, as on an
-    /// RTX 4060.
+    /// The time left said is near the true one on every PC from the first one said: as measured on an RTX 4070 Laptop
+    /// (4,300 pipelines earlier runs drew with, 7.5 times longer), with fewer that take 14 times longer, with 3 times, on a
+    /// slow PC, with none drawn before (a first start: 14 processes, and four on a slow PC, which said 45 hours), with
+    /// others that end four times quicker, as on an RTX 4060, and for the pipelines of an update.
     #[test]
     fn the_time_left_follows_what_each_kind_of_pipeline_takes_on_this_pc() {
-        for (processes, drawn, all, times, off) in [
-            (14, 4_300, 82_900, (1_600.0, 240.0, 0.7), 0.25),
-            (24, 750, 74_000, (3_000.0, 240.0, 0.6), 0.25),
-            (24, 4_300, 74_000, (750.0, 240.0, 0.6), 0.25),
-            (4, 5_000, 90_000, (2_400.0, 440.0, 0.7), 0.25),
-            (14, 0, 95_000, (1_600.0, 240.0, 0.7), 0.25),
-            (14, 4_300, 82_900, (1_600.0, 215.0, 1.0), 0.3),
-            (10, 4_300, 80_000, (1_700.0, 450.0, 0.25), 0.3),
+        let goes = |processes, drawn, all, (slow, quick, ends): (f64, f64, f64), cold| Goes {
+            processes,
+            drawn,
+            all,
+            slow,
+            quick,
+            ends,
+            cold,
+        };
+        for (goes, first_by) in [
+            (goes(14, 4_300, 82_900, (1_600.0, 240.0, 0.7), true), 120.0),
+            (goes(24, 750, 74_000, (3_000.0, 240.0, 0.6), true), 120.0),
+            (goes(24, 4_300, 74_000, (750.0, 240.0, 0.6), true), 120.0),
+            (goes(4, 5_000, 90_000, (2_400.0, 440.0, 0.7), true), 400.0),
+            (goes(14, 0, 95_000, (0.0, 240.0, 0.7), true), 120.0),
+            (goes(4, 0, 98_900, (0.0, 340.0, 0.7), true), 300.0),
+            (goes(14, 4_300, 82_900, (1_600.0, 215.0, 1.0), true), 120.0),
+            (goes(10, 4_300, 80_000, (1_700.0, 450.0, 0.25), true), 180.0),
+            (goes(14, 0, 7_800, (0.0, 700.0, 0.7), false), 60.0),
         ] {
-            let (said, end) = played(processes, drawn, all, times);
+            let (said, end) = played(goes);
+            let Goes { processes, drawn, all, .. } = goes;
             let first = said.iter().find(|&&(_, left)| left > 0).expect("a time left is said");
-            assert!(first.0 < 60.0, "{processes} processes, {drawn} drawn: first said at {:.0} s", first.0);
+            assert!(first.0 < first_by, "{processes} processes, {drawn} drawn: first said at {:.0} s", first.0);
             for &(secs, left) in said.iter().filter(|&&(secs, left)| left > 0 && end - secs > 60.0) {
                 let truly = end - secs;
+                // (Eight times too much at first when each was taken as it came.)
+                let times = left as f64 / truly;
                 assert!(
-                    (left as f64 - truly).abs() < truly * off,
-                    "{processes} processes, {drawn} drawn, {times:?}, {secs:.0} s: {left} said, {truly:.0} left"
+                    times > 0.65 && times < 1.75,
+                    "{processes} processes, {drawn} drawn of {all}, {secs:.0} s: {left} said, {truly:.0} left"
                 );
             }
         }
@@ -2955,16 +3032,16 @@ pub(crate) mod tests {
     fn some_of_the_pipelines_not_drawn_before_are_made_among_the_first() {
         let all: Vec<usize> = (0..10_000).collect();
         let order = sampled(&all, |n| n < 2_000);
-        let first = &order[..SAMPLED * 3 * AT_ONCE];
+        let first = &order[..DRAWN_BEFORE + (2 * SAMPLED - 1) * AT_ONCE];
         assert_eq!(first.iter().filter(|&&n| n >= 2_000).count(), SAMPLED * AT_ONCE);
-        assert!(order[..AT_ONCE].iter().all(|&n| n < 2_000), "the first chunk is of those drawn");
-        assert!(order[AT_ONCE..2 * AT_ONCE].iter().all(|&n| n >= 2_000), "the second is of the others");
+        assert!(order[..DRAWN_BEFORE].iter().all(|&n| n < 2_000), "the first chunks are of those drawn");
+        assert!(order[DRAWN_BEFORE..DRAWN_BEFORE + AT_ONCE].iter().all(|&n| n >= 2_000), "the next is of the others");
         let mut sorted = order.clone();
         sorted.sort_unstable();
         assert_eq!(sorted, all);
         assert!(order.iter().filter(|&&n| n < 2_000).is_sorted());
         // Fewer others than that: all of them. One kind only: as they were.
-        assert_eq!(sampled(&all[..2_010], |n| n < 2_000)[AT_ONCE..AT_ONCE + 10], all[2_000..2_010]);
+        assert_eq!(sampled(&all[..2_010], |n| n < 2_000)[DRAWN_BEFORE..DRAWN_BEFORE + 10], all[2_000..2_010]);
         assert_eq!(sampled(&all, |_| true), all);
         assert_eq!(sampled(&all, |_| false), all);
     }
