@@ -464,13 +464,63 @@ pub fn upscaler_kept() -> bool {
     state().as_ref().and_then(|s| s.opts.iter().find(|o| o.def.target == Target::Upscaler)?.env) == Some(0.0)
 }
 
-/// Whether the figures of how the game runs are on the left side, and how large they are.
-pub(crate) fn panel_left() -> bool {
-    wanted(Target::PanelSide) != Some(1.0)
+/// What the engine has of its own for an option, once its first settings are current.
+pub(crate) fn own(key: &str) -> Option<f64> {
+    state().as_ref()?.opts.iter().find(|o| o.def.key == key)?.own
 }
 
-pub(crate) fn panel_scale() -> f32 {
-    wanted(Target::PanelScale).map_or(1.0, |v| v.clamp(0.25, 4.0) as f32)
+/// What an environment variable says of an option, and which.
+pub(crate) fn fixed(key: &str) -> Option<(String, &'static str)> {
+    let guard = state();
+    let o = guard.as_ref()?.opts.iter().find(|o| o.def.key == key)?;
+    Some((o.text(o.env?), o.def.env?))
+}
+
+/// The options are these from the beginning, by the names of the file (none that a variable says): what the player set in Mandy's own files, whichever
+/// engine they set it with. Nothing is written: those files have it.
+pub fn follow(these: &[(&'static str, &'static str)]) {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    for (key, value) in these {
+        let Some(o) = s.opts.iter_mut().find(|o| o.def.key == *key) else { continue };
+        let said = choice(o.def, value);
+        if o.env.is_some() && !same_as_the_variable(o, said) {
+            continue;
+        }
+        match said {
+            Some(pick) if o.pick != pick => {
+                o.pick = pick;
+                tell(o);
+            }
+            Some(_) => {}
+            None => tracing::warn!("settings: {key} is not `{value}`"),
+        }
+    }
+    let set: Vec<_> = s.opts.iter().filter(|o| o.env.is_none()).filter_map(|o| Some(format!("{}={}", o.def.key, o.def.choices[o.pick?].text))).collect();
+    tracing::info!("settings: as Mandy has them: {}", set.join(", "));
+}
+
+/// Whether the player's files say of an option what its variable says. Then it is the files' and free in the menu: the launcher passes some of what stands
+/// there as variables too, and nobody else has decided anything.
+fn same_as_the_variable(o: &mut Opt, said: Option<Option<usize>>) -> bool {
+    let same = said.flatten().is_some_and(|i| o.env == Some(o.def.choices[i].value));
+    if same {
+        o.env = None;
+    }
+    same
+}
+
+/// Whether an option has this value.
+#[cfg(test)]
+pub(crate) fn knows(key: &str, value: &str) -> bool {
+    SETTINGS.iter().find(|def| def.key == key).is_some_and(|def| choice(def, value).is_some())
+}
+
+/// Whether nothing here hears of an option: it stands in the table and changes nothing ([`tell`]).
+#[cfg(test)]
+pub(crate) fn nobody_hears(key: &str) -> bool {
+    let target = SETTINGS.iter().find(|def| def.key == key).map(|def| def.target);
+    matches!(target, None | Some(Target::NeuralRendering | Target::NeuralRenderingScale | Target::PanelScale | Target::PanelSide))
 }
 
 /// An option as a menu shows it.
@@ -568,8 +618,8 @@ pub(crate) fn say_the_view(on: bool) {
 }
 
 /// The words for the view that is on now, if the player wants them.
-pub(crate) fn words_for_the_view(first: bool) -> Option<&'static str> {
-    SAYS_THE_VIEW.load(Acquire).then_some(if first { "First person" } else { "Third person" })
+pub(crate) fn words_for_the_view(first: bool) -> Option<String> {
+    SAYS_THE_VIEW.load(Acquire).then(|| leonida_native_menu::words_for_a_switch("first_person", first))
 }
 
 /// The player looks through the eyes of the person played, or does not any more; the file keeps it.
@@ -577,7 +627,11 @@ pub fn change_first_person() {
     let on = !engine::first_person::on();
     engine::first_person::set(on);
     if let Some(words) = words_for_the_view(on) {
-        crate::panels::brief(words);
+        crate::panels::brief(&words);
+    }
+    // (With the menu there the file is Mandy's, and it writes it.)
+    if crate::panels::keep("first_person", if on { "on" } else { "off" }) {
+        return;
     }
     let path = state().as_mut().and_then(|s| {
         let o = s.opts.iter_mut().find(|o| o.def.target == Target::FirstPerson)?;
@@ -986,6 +1040,18 @@ mod tests {
         let rate = opt(&mut all, "frame_rate");
         rate.env = Some(144.0);
         assert_eq!((rate.value(), rate.text(144.0), rate.text(40.0)), (Some(144.0), "144".into(), "40".into()));
+    }
+
+    #[test]
+    fn a_variable_that_says_what_the_files_say_holds_nothing_fixed() {
+        let mut all = opts("");
+        let intro = opt(&mut all, "skip_intro");
+        let on = choice(intro.def, "on");
+        for (variable, said, same) in [(Some(1.0), on, true), (Some(0.0), on, false), (Some(1.0), Some(None), false), (Some(1.0), None, false), (None, on, false)] {
+            intro.env = variable;
+            assert_eq!(same_as_the_variable(intro, said), same, "{variable:?} {said:?}");
+            assert_eq!(intro.env, variable.filter(|_| !same));
+        }
     }
 
     #[test]

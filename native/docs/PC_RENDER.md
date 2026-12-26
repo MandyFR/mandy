@@ -771,22 +771,24 @@ the program has in it and writes beside itself. `LEONIDA_NATIVE_DLSS5_DIRECT=0` 
 
 ### Panels
 
-`src/panels/`: how the game runs, in a corner of the picture (F9: how fast, all of it, off), what limits it and what helps (F2), and the player's settings (F1, or F10). Nothing of a panel is
-`src/panels/`: how the game runs, in a corner of the picture (F3: all of it or nothing; F9: one line, all of it, off), and the player's settings (F1, or F10). Nothing of a panel is
-drawn by the card but the panel itself: a thread of ours works out what it says (`page.rs`), Windows' own drawing makes a picture of it in ordinary
-memory (`paint.rs`), and the present lays that over the frame, texel for texel, from memory the card reads directly. A panel is painted anew when
-something on it changes, the figures twice a second at most. While none is open, that is a look at one number a frame, and the thread sleeps.
+`src/panels/`: Mandy's settings menu (F1), how the game runs (F3: a line, the panel, nothing), the trainer (F4) and words for the player. The first three are
+the usual engine's own, painted by the same code with the same words (`leonida-native-menu`, over `crates/leonida-menu` and `locales/` of the repository).
+Nothing of a panel is drawn by the card but the panel itself: a thread of ours makes a picture of it in ordinary memory, and the present lays that over the
+frame, texel for texel, from memory the card reads directly. A panel is painted anew when something on it changes, the figures twice a second at most.
+While none is open, that is a look at one number a frame, and the thread sleeps.
 
-The figures look as an earlier port's do (`panels/overlay/`). They come from the frames' times, from `render/figures.rs` (what the renderer counts, the card's
-memory by what it is for, what the picture is made with) and from Windows. The bar "HELD UP" is what `render/slow.rs` notes, for each frame and all threads
-together, so it is no part of the frame's time as an earlier port's bar of phases is. Not shown, since nothing here knows it: the milliseconds the card was busy,
-what a frame copied, the card's temperature. `LEONIDA_NATIVE_PANEL_CORNER` (`top-left`, `top-right`, `bottom-left`, `bottom-right`; else `panel_side`),
-`LEONIDA_NATIVE_PANEL_OPACITY` and `LEONIDA_NATIVE_PANEL_COLOR` (the one line's shade), `LEONIDA_NATIVE_PANEL_SMALL_DETAIL=0` (only how fast), `LEONIDA_NATIVE_PANEL_SEE` (percent one sees through
-the whole one's ground), `LEONIDA_NATIVE_UI_PCT` (its scale), and `LEONIDA_NATIVE_PANEL_<part>=0` for `FPS`, `GAME`, `PICTURE`, `GPU`, `MEMORY`, `CPU`, `SPECS`, `GRAPHS`
-(`COST=1`: what the panel costs) are an earlier port's options; `overlay::set` changes them while the game runs, by the names in an earlier port's menu.
+**What a row of F1 does here** stands in one place, `leonida-native-menu/src/does.rs`: which of this engine's settings it is, with what a value is called
+there, or that there is nothing for it yet. Such a row is grey, says "Not yet with the native engine" and takes no value. Tests hold both ways: each row that is
+not grey is heard of by this engine with every one of its values, and nothing at all comes of a grey one. A new row of the usual engine's is grey here
+until it is given its place, and a test says so.
 
-The keys come from the window (`panels::message`, before the input side sees them), pads are read by the thread while the menu is open, and the game
-hears of neither then.
+What the player chooses goes into Mandy's own files, `settings.ini`, `menu_style.ini` and `controls.ini`, in Mandy's words. So it does at the start: these files say
+what this engine begins with (`given`), Mandy's defaults with them, which are others than this engine's own.
+
+The keys come from the window (`panels::message`, before the input side sees them) and are the player's (`menu_key`, `panel_key`, `first_person_key` and
+`trainer_key` of `controls.ini`); pads are read by the thread while the menu is open, and the game hears of neither then. The trainer goes on beside the game: only
+the keys and buttons it reads are kept from that (`leonida-native-input/src/beside.rs`). Its actions are the usual engine's too (`leonida-native-trainer`): they call the
+game's own functions from the place where it runs its cheats, and none of those is one this engine has taken the place of.
 
 Pixels are drawn four at a time, and at a panel's edge some of the four lie outside of it. Nobody sees what comes of those, but they read too, and
 memory given by its address alone has no length the card could hold them to: the first version lost the device. The shader keeps them inside.
@@ -821,7 +823,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 ## Looking at it
 
 * Every `LEONIDA_NATIVE_RENDER_EVERY` frames (300) each part writes a line of counts. What was refused, and why, is in the first and the last line.
-* F2, F9 and the menu say how busy the card is: the driver's word, or how much of a usual frame the graphics queue worked on our lists (`work.rs`),
+* F3 and F1 say how busy the card is: the driver's word, or how much of a usual frame the graphics queue worked on our lists (`work.rs`),
   whichever is more. A pause makes the driver's far too little. Lists have that clock only while one of these is open.
 * `LEONIDA_NATIVE_RENDER_TIMES=1`: the card's own time for each program, target and kind of work (`clock.rs`); `=2` names more.
 * `shot` also writes `<shot>-list.txt`: each draw and dispatch with its programs and what was bound, the order the lists ran in (`RAN`) and what was
@@ -863,13 +865,12 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_CARD_BUDGET_MB=<n>` | the game takes no more of the card's memory than this (4096, 6144, 8192, 10240, 12288) |
 | `LEONIDA_NATIVE_RRB=1` | textures of the files that the card has no room for lie in the PC's memory |
 | `LEONIDA_NATIVE_PIPELINE_RELEASE=0` | no pipeline state is taken away while the game runs, however many there are |
-| `LEONIDA_NATIVE_WHAT_LIMITS_FPS=1` | the panel that says what limits the frames (F2) is there from the start |
 | `LEONIDA_NATIVE_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
 | `LEONIDA_NATIVE_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`). Its own is two thirds: 1706x960 for 2560x1440. 1 draws every pixel |
 | `LEONIDA_NATIVE_RENDER_GPU_UPLOAD=0` | Windows is taken not to have heaps of the card's that the processor writes, to try those of NVIDIA's driver (`LEONIDA_NATIVE_CVV=1`), or copies in their place |
 | `LEONIDA_NATIVE_VSYNC=1` | every present waits for the screen's refresh (as `sync_interval`) |
 | `LEONIDA_NATIVE_NO_TEARING=1` | presents are left to the desktop, which shows them with the refresh |
-| `LEONIDA_NATIVE_PERF_OVERLAY=simple`, `=full` | the figures (F3, F9) are there from the start |
+| `LEONIDA_FPS_PANEL=off`, `=small`, `=full` | what F3 shows from the start, whatever it was left at |
 | `LEONIDA_NATIVE_ANISO=<0 to 16>`, `LEONIDA_NATIVE_ANISO_ALL=0` | samples for surfaces seen at a slant (16); only where the engine's sampler asks for several itself |
 | `LEONIDA_NATIVE_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 5 s |
 | `LEONIDA_NATIVE_RENDER_RAYS=0` | no structures for rays are built: all are empty |

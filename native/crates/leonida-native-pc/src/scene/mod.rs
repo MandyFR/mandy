@@ -85,7 +85,7 @@ enum Step {
 }
 
 /// The keys a scene can press, by name.
-const KEYS: [(&str, u8); 15] = [
+const KEYS: [(&str, u8); 14] = [
     ("up", 0x26),
     ("down", 0x28),
     ("left", 0x25),
@@ -97,10 +97,9 @@ const KEYS: [(&str, u8); 15] = [
     ("pagedown", 0x22),
     ("delete", 0x2e),
     ("f1", 0x70),
-    ("f2", 0x71),
     ("f3", 0x72),
-    ("f9", 0x78),
-    ("f10", 0x79),
+    ("f7", 0x76),
+    ("space", 0x20),
 ];
 
 /// How a scene ended.
@@ -1024,11 +1023,11 @@ mod tests {
     fn a_scene_presses_keys_and_changes_settings() {
         let set = |key: &str, value: &str| Step::Set(key.into(), value.into());
         assert_eq!(
-            parse("key F9\nkey down 7\nset taa off\nset panel_scale 150%\nset texture_detail 2 levels  down # words").unwrap(),
-            [Step::Key(0x78, 1), Step::Key(0x28, 7), set("taa", "off"), set("panel_scale", "150%"), set("texture_detail", "2 levels down")]
+            parse("key F3\nkey down 7\nset taa off\nset panel_scale 150%\nset texture_detail 2 levels  down # words").unwrap(),
+            [Step::Key(0x72, 1), Step::Key(0x28, 7), set("taa", "off"), set("panel_scale", "150%"), set("texture_detail", "2 levels down")]
         );
         // A setting that is none loses the run: the picture after it would show something else than it says. (Without a window keys go nowhere.)
-        let (end, _, shots) = run("key f9\nset no_such_thing 1\nshot a", 1, false);
+        let (end, _, shots) = run("key f3\nset no_such_thing 1\nshot a", 1, false);
         assert!(matches!(&end, End::Lost(why) if why.contains("no_such_thing")), "{end:?}");
         assert!(shots.is_empty());
     }

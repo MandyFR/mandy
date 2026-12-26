@@ -3,18 +3,19 @@
 /// Red, green, blue.
 pub(super) type Colour = [u8; 3];
 
-pub(super) const GROUND: Colour = [0x0d, 0x08, 0x18];
-pub(super) const HEAD: Colour = [0x17, 0x0f, 0x2a];
-pub(super) const CHOSEN: Colour = [0x2d, 0x1c, 0x50];
-pub(super) const LINE: Colour = [0x2f, 0x22, 0x49];
-pub(super) const EDGE: Colour = [0x45, 0x33, 0x6b];
-pub(super) const TEXT: Colour = [0xf4, 0xf0, 0xff];
-pub(super) const QUIET: Colour = [0xb4, 0xa9, 0xd2];
-pub(super) const ACCENT: Colour = [0xff, 0x2d, 0x95];
-pub(super) const VALUE: Colour = [0xff, 0x9a, 0xcd];
-pub(super) const GOOD: Colour = [0x3d, 0xdc, 0x97];
-pub(super) const WARN: Colour = [0xff, 0xb5, 0x47];
-pub(super) const BAD: Colour = [0xff, 0x5c, 0x7a];
+// (Mandy's: `leonida_menu::settings::ink`, its lines and quieter words as they come out on its ground.)
+pub(super) const GROUND: Colour = [0x12, 0x0f, 0x15];
+pub(super) const HEAD: Colour = [0x1e, 0x1b, 0x21];
+pub(super) const CHOSEN: Colour = [0x31, 0x2e, 0x34];
+pub(super) const LINE: Colour = [0x2a, 0x27, 0x2d];
+pub(super) const EDGE: Colour = [0x3d, 0x3a, 0x3f];
+pub(super) const TEXT: Colour = [0xfb, 0xf8, 0xf4];
+pub(super) const QUIET: Colour = [0xb6, 0xb2, 0xb2];
+pub(super) const ACCENT: Colour = [0xf9, 0x48, 0x8c];
+pub(super) const VALUE: Colour = [0xf1, 0xec, 0xe6];
+pub(super) const GOOD: Colour = [0x9f, 0xe0, 0xb5];
+pub(super) const WARN: Colour = [0xff, 0xa7, 0x7a];
+pub(super) const BAD: Colour = [0xff, 0x8e, 0x8e];
 
 /// Where words stand in the room they have.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

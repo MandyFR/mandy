@@ -2,7 +2,8 @@
 
 `native/` is a second engine beside the usual one. The usual engine answers the game as the console's Direct3D would, call by call.
 This one takes the place of the game's own drawing functions and records Direct3D 12 itself, from the state the game keeps in
-memory. It is a workspace of its own: nothing in `crates/` or `apps/` depends on it, and `cargo` at the top does not build it.
+memory. It is a workspace of its own: nothing in `crates/` or `apps/` depends on it, and `cargo` at the top does not build it. It takes Mandy's menus from there
+(`crates/leonida-menu`, `leonida-core`, `leonida-game`) and the trainer's actions (`apps/leonida/src/game_actions`).
 
 `LEONIDA_NATIVE=1` asks for it. Whenever something is missing, `leonida.exe` says why in one line and the usual engine starts.
 
@@ -45,7 +46,8 @@ that file the game plays, stutters at first, and knows more at the next start.
 | `<cache>\native\program` | `leonida-native-game.exe`, `render.pack`: **made of the player's own game. Never to be shared, zipped or uploaded** (`leonida zip-logs` leaves out anything that begins like them) |
 | `<cache>\native\pipelines`, `dstorage`, `images` | what can be made again |
 | `<cache>\native\logs\native.log` | the log |
-| `<data>\7952987A\native-settings.ini` | its settings: a copy of `settings.ini` the first time, then its own |
+| `<data>\7952987A\settings.ini`, `menu_style.ini`, `controls.ini` | the player's settings and keys: the same files as the usual engine's, in its words. F1 writes them whichever engine plays |
+| `<data>\7952987A\native-settings.ini` | what only this engine has a setting for; for everything else `settings.ini` counts |
 | `<data>\7952987A\saves`, `storage` | the same saves as the usual engine. Only one of the two can have them open |
 | `<data>\7952987A\saves-before-native` | the saves as they were before each of the last three starts with this engine |
 
@@ -70,9 +72,10 @@ $env:LEONIDA_NATIVE_RR = "off"
 $env:LEONIDA_NATIVE_FRAME_GENERATION = "off"
 ```
 
-F9 shows the figures, F2 what limits the frames, F4 the frame rate alone. `LEONIDA_NATIVE_SCENE=<file>` plays a script (`native/docs/scenes`).
+F3 shows how the game runs, as with the usual engine. `LEONIDA_NATIVE_SCENE=<file>` plays a script (`native/docs/scenes`).
 
 ## What it does not have
 
-The F1 menu, multiplayer, mods, Lua, the trainer, achievements, the usual engine's picture fixes, and any version of the game but 1.0.2.1.
+Multiplayer, mods, Lua, achievements, the usual engine's picture fixes, and any version of the game but 1.0.2.1. The F1 menu is Mandy's; what this engine cannot do
+yet is grey there and says so (`native/crates/leonida-native-menu/src/does.rs` has the list, with what is missing).
 Add-ons the player owns on a console are not recognised: the game is told there are none.
