@@ -27,6 +27,7 @@ pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+mod ambient;
 mod answers;
 mod arc;
 /// `LEONIDA_ANTILAG2=1`: AMD Anti-Lag 2.0 where the title's frame begins, on AMD cards.
@@ -100,6 +101,7 @@ pub mod dof;
 pub mod mfg;
 pub mod slfg;
 pub mod xefg;
+mod xess;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
@@ -168,6 +170,7 @@ mod fg_low;
 pub(crate) mod fg_notice;
 pub mod refusal;
 mod rt_notice;
+mod rtmode;
 pub use rt_notice::in_the_world;
 pub use stall::no_ghost;
 /// A cap on the frames shown with DLSS frame generation, off unless asked for.

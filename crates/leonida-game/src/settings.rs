@@ -203,6 +203,8 @@ pub enum Target {
     /// nothing and the menu keeps no key from the title; the Lua mods run
     /// either way.
     Trainer,
+    /// The Ultimate Edition's add-on answered as owned (`leonida_hle` `modules/xstore.rs`): 0 not owned, 1 owned.
+    UltimateEdition,
     /// Display language for the layer's menu, overlay and advisor
     /// (`leonida_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -269,6 +271,7 @@ impl Target {
             Target::TextureSharpness => Some("soft"),
             Target::Anisotropic16 => Some("on"),
             Target::Trainer => Some("off"),
+            Target::UltimateEdition => Some("off"),
         }
     }
 
@@ -320,6 +323,7 @@ impl Target {
             | Target::TextureSharpness
             | Target::Anisotropic16
             | Target::Trainer
+            | Target::UltimateEdition
             | Target::Language => false,
         }
     }
@@ -872,9 +876,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside leonida.exe, or LEONIDA_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), DittoSR (its folder dittosr beside leonida.exe, or LEONIDA_DITTOSR_PATH) or Intel XeSS (made for Intel Arc, runs on every card; its libxess.dll in a xess folder beside leonida.exe, or LEONIDA_XESS_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
         target: Target::Upscaler,
-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0)],
+        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0), c("xess", 4.0)],
         when: When::Reset,
         env: Some("LEONIDA_UPSCALER"),
     },
@@ -882,7 +886,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Render size while DLSS, FSR, DittoSR or XeSS upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
@@ -899,7 +903,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_sharpening",
         page: Page::Picture,
         label: "Upscaler sharpening",
-        about: "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. DittoSR sharpens by its own dittosr.ini (sharpness). The title's own sharpening never runs with an upscaler.",
+        about: "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS and XeSS, none with the title's own upscaler. DittoSR sharpens by its own dittosr.ini (sharpness). The title's own sharpening never runs with an upscaler.",
         target: Target::Sharpening,
         choices: &[
             c("off", 0.0),
@@ -1484,7 +1488,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling.",
+        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR, DittoSR or XeSS upscaling.",
         target: Target::FrameGeneration,
         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
         when: When::Now,
@@ -1583,6 +1587,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LEONIDA_MENU"),
+    },
+    Setting {
+        key: "ultimate_edition",
+        page: Page::Picture,
+        label: "Ultimate Edition",
+        about: "For owners of the Ultimate Edition or its upgrade: the game is told that you own it, and gives you its content as the story reaches it. Off by default: without the store nothing here can tell which edition is yours. No other add-on is touched. Takes effect at the next start.",
+        target: Target::UltimateEdition,
+        choices: SWITCH,
+        when: When::Start("the game asks which add-ons are owned while it starts"),
+        env: Some("LEONIDA_ULTIMATE_EDITION"),
     },
     Setting {
         key: "scaling_mode",

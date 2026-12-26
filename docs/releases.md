@@ -8,6 +8,9 @@ Mandy releases are on two pages, with the same files: [git.getmandy.ch](https://
   runtime DLLs and the licence. Extract it into a folder of its own and run `mandy-launcher.exe`
   ([README](../README.md#installing-with-the-mandy-launcher)).
 - **`SHA256SUMS.txt`**: the SHA-256 of the zip, which the launcher checks before it installs an update.
+- For Linux, when the release has them: **`mandy_<version>_amd64.deb`**, **`mandy-<version>-1.x86_64.rpm`**,
+  **`mandy-<version>-1-x86_64.pkg.tar.zst`** and **`mandy-linux64.tar.gz`**, with the same files and the Linux launcher
+  ([Linux guide](../launcher/README-LINUX.md#installing-from-a-package)).
 - The forge's own **source code** archives.
 
 Once installed, the launcher offers each newer release itself: there is nothing else to download. Without the

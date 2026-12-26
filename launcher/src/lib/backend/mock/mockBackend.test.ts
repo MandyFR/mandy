@@ -152,6 +152,7 @@ describe('mock backend', () => {
         'failed',
         'card-hung',
         'card-compiler',
+        'card-driver',
         'card-refused',
         'none-generated',
         'files-missing',
@@ -181,6 +182,7 @@ describe('mock backend', () => {
         'message-and-news',
         'report-many',
         'report-offline',
+        'my-reports',
       ].sort(),
     )
   })

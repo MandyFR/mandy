@@ -111,6 +111,9 @@ struct Package {
     signer: Option<&'static str>,
 }
 
+/// The package of Intel's `libxess.dll`, for the upscaler XeSS (`src/lib/settings/rules.ts` has the same name).
+const XESS_UPSCALER: &str = "xess-sr";
+
 /// NVIDIA's own repository, at the commit of DLSS 310.9.16.
 const NVIDIA_DLSS: &str = "https://github.com/NVIDIA/DLSS/raw/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel";
 
@@ -232,7 +235,7 @@ const PACKAGES: &[Package] = &[
             size: None,
         },
         // Member pins come from the archive verified against the release pin above. libxess.dll (XeSS upscaling,
-        // 78 MB) is not taken: neither DLL below imports it.
+        // 78 MB) is a package of its own, below: neither DLL here imports it.
         members: &[
             Member::new(
                 "libxess_fg.dll",
@@ -258,6 +261,41 @@ const PACKAGES: &[Package] = &[
         on_request: true,
         license: Some("xess-license"),
         signer: None,
+    },
+    // Of the same release and into the same folder as the package above, and apart from it: whoever has XeSS's frame
+    // generation is not told that a file is missing. Its licence files have names of their own, so that neither package
+    // is taken for installed, nor loses a file, with the other.
+    Package {
+        id: XESS_UPSCALER,
+        title: "Intel XeSS Super Resolution 3.0.2",
+        detail: "Intel XeSS upscaling (libxess.dll), from Intel's release: made for Intel Arc, runs on every card. Downloaded only when XeSS is the upscaler; under Intel's licence (XeSS-SR-LICENSE.txt).",
+        folder: "xess",
+        source: Source::Archive {
+            url: "https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip",
+            pin: Some("88b8a373f30e33f3558a77a93e634f11b8132fc3047ea1a8edeead32b8471990"),
+            size: None,
+        },
+        members: &[
+            Member::new(
+                "libxess.dll",
+                "bin/libxess.dll",
+                "251659dd84a3e84de67c886a4186e01f3eca49b00641906fe38bb6b807e5d5b7",
+            )
+            .sized(77_795_704),
+            Member::new(
+                "XeSS-SR-LICENSE.txt",
+                "LICENSE.txt",
+                "784be42c39a4a4d03cf85d88e15e59d75828fca773ce45b8dbfffbd7eaf208df",
+            ),
+            Member::new(
+                "XeSS-SR-third-party-programs.txt",
+                "third-party-programs.txt",
+                "e8d8899dbfc4de0e8ca25560be9358e03c1405d7c956d20a1838c3c709b9b51c",
+            ),
+        ],
+        on_request: true,
+        license: Some("xess-license"),
+        signer: Some("Intel Corporation"),
     },
     Package {
         id: "dlss-nr",
@@ -866,7 +904,7 @@ fn commit(dir: &Path, staged: Staged<'_>) -> Result<()> {
 }
 
 /// "Install All Missing" installs `package`: missing, and not one installed only on request (Intel's XeSS, only
-/// when XeFG is picked).
+/// when XeFG or XeSS is picked).
 fn in_install_all(package: &Package, current: &Status) -> bool {
     current.status == State::Missing && !package.on_request
 }
@@ -1039,9 +1077,9 @@ pub fn remove(root: &Path, id: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// The packages installed only on request: Intel's XeSS (XeFG), NVIDIA's DLSS 5 (Neural Rendering), its
-    /// compatibility build and Reflex 2 Frame Warp.
-    const ON_REQUEST: [&str; 4] = ["xess", "dlss-nr", "dlss-nr-compat", "dlss-latewarp"];
+    /// The packages installed only on request: Intel's XeSS (XeFG, and its upscaler), NVIDIA's DLSS 5 (Neural
+    /// Rendering), its compatibility build and Reflex 2 Frame Warp.
+    const ON_REQUEST: [&str; 5] = ["xess", XESS_UPSCALER, "dlss-nr", "dlss-nr-compat", "dlss-latewarp"];
 
     fn write_member(dir: &Path, name: &str, body: &[u8]) {
         fs::create_dir_all(dir).unwrap();
@@ -1133,6 +1171,60 @@ mod tests {
         // Every other package but DLSS 5 keeps its place in "Install All Missing".
         for package in PACKAGES.iter().filter(|p| !ON_REQUEST.contains(&p.id)) {
             assert!(!package.on_request, "{}", package.id);
+        }
+    }
+
+    /// XeSS's upscaler: `libxess.dll` out of the very release XeFG's files come from, signed by Intel, beside them; the two
+    /// packages come and go apart.
+    #[test]
+    fn xess_upscaler_is_intels_dll_of_the_same_release_beside_xefg_and_apart_from_it() {
+        let (fg, sr) = (lookup("xess").unwrap(), lookup(XESS_UPSCALER).unwrap());
+        assert_eq!((sr.folder, sr.on_request, sr.license), (fg.folder, true, fg.license));
+        assert_eq!(sr.signer, Some("Intel Corporation"));
+        let (Source::Archive { url: a, pin: b, .. }, Source::Archive { url: c, pin: d, .. }) = (&fg.source, &sr.source) else {
+            panic!("both come as Intel's release archive")
+        };
+        assert_eq!((a, b), (c, d));
+        let dll = &sr.members[0];
+        assert_eq!((dll.name, dll.in_archive, dll.size), ("libxess.dll", "bin/libxess.dll", Some(77_795_704)));
+        // The same licence, under a name of its own.
+        for member in &sr.members[1..] {
+            let theirs = fg.members.iter().find(|m| m.in_archive == member.in_archive).unwrap();
+            assert_eq!(theirs.sha256, member.sha256);
+        }
+        assert!(sr.members.iter().all(|m| fg.members.iter().all(|other| other.name != m.name)));
+        // One installed is not the other: none is told gone, and the one taken away leaves the other whole.
+        let (root, game) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for (one, other) in [(fg, sr), (sr, fg)] {
+            let dir = root.path().join("xess");
+            for member in one.members {
+                write_member(&dir, member.name, b"x");
+            }
+            let told = gone(root.path(), game.path());
+            assert!(told.iter().all(|g| g.package != fg.id && g.package != sr.id), "{told:?}");
+            assert!(status(root.path(), other).status == State::Missing);
+            remove(root.path(), other.id).unwrap();
+            assert!(one.members.iter().all(|m| dir.join(m.name).is_file()));
+            remove(root.path(), one.id).unwrap();
+            assert!(!dir.exists());
+        }
+    }
+
+    /// Intel's own files, out of its release archive on this PC (`LEONIDA_TEST_XESS_ARCHIVE`): each is the pinned one, and
+    /// the upscaler's DLL is signed by Intel. `cargo test -- --ignored intels_archive_gives`.
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "needs LEONIDA_TEST_XESS_ARCHIVE, a path to Intel's XeSS_SDK_3.0.2.zip"]
+    fn intels_archive_gives_the_pinned_upscaler_signed_by_intel() {
+        let archive = PathBuf::from(std::env::var_os("LEONIDA_TEST_XESS_ARCHIVE").expect("LEONIDA_TEST_XESS_ARCHIVE"));
+        let root = tempfile::tempdir().unwrap();
+        for id in ["xess", XESS_UPSCALER] {
+            let package = lookup(id).unwrap();
+            let Source::Archive { pin, size, .. } = package.source else { panic!("an archive") };
+            let (dir, file) = (root.path().join(package.folder), File::open(&archive).unwrap());
+            fs::create_dir_all(&dir).unwrap();
+            install_archive(file, &dir, package.members, pin, size, signer_to_check(package), authenticode_signer).unwrap();
+            assert!(status(root.path(), package).status == State::Verified, "{id}");
         }
     }
 
@@ -1357,8 +1449,9 @@ mod tests {
         assert_eq!(member.size, Some(266_424_944));
         // The pinned archive and DLL pass the usual limits.
         assert!(RTX_REMIX_SIZE > MAX_DOWNLOAD && DLSS_NR_SIZE > MAX_MEMBER);
-        // Only the packages of a lone NVIDIA DLL (DLSS 5, Frame Warp, Ray Reconstruction) need a signer.
-        for package in PACKAGES.iter().filter(|p| !matches!(p.id, "dlss-nr" | "dlss-latewarp" | "dlss-rr")) {
+        // Only the packages of a lone DLL (NVIDIA's DLSS 5, Frame Warp and Ray Reconstruction, Intel's upscaler) need a
+        // signer.
+        for package in PACKAGES.iter().filter(|p| !matches!(p.id, "dlss-nr" | "dlss-latewarp" | "dlss-rr" | XESS_UPSCALER)) {
             assert_eq!(package.signer, None, "{}", package.id);
         }
     }

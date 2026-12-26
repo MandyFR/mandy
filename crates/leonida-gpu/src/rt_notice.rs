@@ -116,7 +116,7 @@ pub fn in_the_world() -> bool {
 /// Once a second, by the notices' turn (`crate::fg_notice::second`), `taken` when another has the place. Whether this
 /// one is on the screen.
 pub(crate) fn second(taken: bool) -> bool {
-    if !wanted() {
+    if !wanted() || crate::rtmode::chosen_off() {
         return false;
     }
     turn(&WATCH, Why::of(crate::rt::stands()), taken, |why| {

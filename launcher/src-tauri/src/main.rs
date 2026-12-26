@@ -2,6 +2,7 @@
 
 mod address_book;
 mod benchmark;
+mod closing;
 mod config;
 mod device_removed;
 mod diagnostics;
@@ -16,6 +17,7 @@ mod live_count;
 mod memory;
 mod message;
 mod mods;
+mod my_reports;
 mod page_file;
 mod partial;
 mod pcsetup;
@@ -133,6 +135,21 @@ const GAME_SEARCH: std::time::Duration = std::time::Duration::from_secs(6);
 async fn find_game(state: State<'_, Launcher>, config: Config) -> Reply<Option<config::Paths>> {
     let base = state.base.clone();
     async_runtime::spawn_blocking(move || config.found_game(&base, GAME_SEARCH)).await.map_err(|error| error.to_string())
+}
+
+/// How long is looked for the game around a folder just chosen: the player waits for the answer.
+const NEAR_SEARCH: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The folder with the whole game near `folder`, where that one does not hold it; null when it does, or none is near.
+#[tauri::command]
+async fn game_near(config: Config, folder: PathBuf) -> Reply<Option<PathBuf>> {
+    let look = move || {
+        let mut search = config::GameSearch::beside_the_launcher();
+        search.skip_check |= diagnostics::file_check_skipped(&config.launch.advanced, None);
+        search.until = Some(std::time::Instant::now() + NEAR_SEARCH);
+        search.near(&folder)
+    };
+    async_runtime::spawn_blocking(look).await.map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -342,18 +359,39 @@ fn shown_report(state: &Launcher) -> Reply<report::Report> {
 
 /// The player pressed Send: the report they see, with what they wrote.
 #[tauri::command]
-async fn send_report(state: State<'_, Launcher>, said: String, reply: String) -> Reply<report::Sent> {
+async fn send_report(state: State<'_, Launcher>, said: String) -> Reply<report::Sent> {
     let (report, base) = (shown_report(&state)?, state.base.clone());
-    async_runtime::spawn_blocking(move || report::send(&report, &said, &reply, &base)).await.map_err(|error| error.to_string())
+    async_runtime::spawn_blocking(move || {
+        let sent = report::send(&report, &said, &base);
+        if let report::Sent::Sent { number } = sent {
+            my_reports::sent(&base, number, &said, report.is_crash(), stats::now());
+        }
+        sent
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// The reports this player sent; with `ask`, where the team is with them now.
+#[tauri::command]
+async fn my_reports(state: State<'_, Launcher>, ask: bool) -> Reply<Vec<my_reports::Mine>> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || my_reports::mine(&base, ask)).await.map_err(|error| error.to_string())
+}
+
+/// The player looked at them.
+#[tauri::command]
+fn my_reports_seen(state: State<'_, Launcher>) {
+    my_reports::seen(&state.base);
 }
 
 /// The same report as a text file in the logs folder, then Explorer on it.
 #[tauri::command]
-async fn save_report(state: State<'_, Launcher>, said: String, reply: String) -> Reply<PathBuf> {
+async fn save_report(state: State<'_, Launcher>, said: String) -> Reply<PathBuf> {
     let (report, base) = (shown_report(&state)?, state.base.clone());
     async_runtime::spawn_blocking(move || {
         self::reply((|| {
-            let path = report::save(&report, &said, &reply, &base, stats::now())?;
+            let path = report::save(&report, &said, &base, stats::now())?;
             diagnostics::reveal(&path)?;
             Ok(path)
         })())
@@ -565,6 +603,46 @@ async fn install_mod(app: AppHandle, state: State<'_, Launcher>, leonida_exe: Pa
     .map_err(|error| error.to_string())?
 }
 
+/// What a mod the player brings from elsewhere is, before anything of it is written (`mods/import.rs`).
+#[tauri::command]
+async fn look_at_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, paths: Vec<PathBuf>) -> Reply<mods::import::Answer> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            ensure_mods_free(&state)?;
+            let exe_dir = process::runtime_dir(&leonida_exe)?;
+            mods::import::look(&paths, &mods::import::Around::new(&mods::mods_dir(&exe_dir), &exe_dir, mods::catalogue()?))
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Puts the mod looked at last in the mods folder, if it is still what was shown (`digest`).
+#[tauri::command]
+async fn import_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, digest: String) -> Reply<mods::Outcome> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply(mod_operation(&state, &leonida_exe, |dir| {
+            let exe_dir = process::runtime_dir(&leonida_exe)?;
+            mods::import::import(&digest, &mods::import::Around::new(dir, &exe_dir, mods::catalogue()?))
+        }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Hands a mod the player put in the folder by hand to the launcher (`mods::import::adopt`).
+#[tauri::command]
+async fn adopt_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, files: Vec<String>) -> Reply<mods::Outcome> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply(mod_operation(&state, &leonida_exe, |dir| mods::import::adopt(&files, dir).map(|()| Vec::new())))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// Removes what the launcher wrote for a mod (`mods::remove`).
 #[tauri::command]
 async fn remove_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, id: String) -> Reply<mods::Outcome> {
@@ -663,7 +741,8 @@ fn open_mod_page(id: String) -> Reply<()> {
 async fn check_update(state: State<'_, Launcher>) -> Reply<updater::UpdateInfo> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
-        let answer = reply(updater::check(&state.base).map(|info| updater::against_installed_runtime(info, &state.base)));
+        let core_exe = Config::saved_in(&state.base).map(|config| config.paths.leonida_exe).unwrap_or_default();
+        let answer = reply(updater::check(&state.base).map(|info| updater::against_installed_runtime(info, &core_exe)));
         if let Err(error) = &answer {
             // The player is shown a sentence in their language; the log keeps what happened.
             updater::log_line(&state.base, &format!("The update check failed: {error}"));
@@ -774,7 +853,7 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     // Mandy's Discord server, for help and news (the README's link).
     ("discord", "https://discord.gg/GrandTheftPC"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
-    // The licence Intel's XeSS DLLs (the `xess` runtime) are under.
+    // The licence Intel's XeSS DLLs (the `xess` and `xess-sr` runtimes) are under.
     ("xess-license", "https://github.com/intel/xess/blob/v3.0.2/LICENSE.txt"),
     // NVIDIA's RTX Remix 1.6.1 release, where the `dlss-nr` runtime takes nvngx_dlssnr.dll from.
     ("dlssnr-source", "https://github.com/NVIDIAGameWorks/rtx-remix/releases/tag/remix-1.6.1"),
@@ -1036,6 +1115,14 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
         );
     };
     let leftover = match mode {
+        // The package manager's files stay where they are, and so does the launcher it installed.
+        selfinstall::Mode::Copy if places.package.is_some() => {
+            let package = places.package.as_deref().unwrap_or(Path::new(""));
+            selfinstall::copy_release(package, &target, &progress)?;
+            #[cfg(target_os = "linux")]
+            updater::note_runtime_version(&target, updater::CURRENT_VERSION)?;
+            None
+        }
         // The zip was unpacked in the install folder itself (a folder called Mandy): installed where it is.
         selfinstall::Mode::Copy if selfinstall::same_dir(&target, &status.current_dir) => None,
         selfinstall::Mode::Copy => {
@@ -1112,12 +1199,14 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
             }
         }
     };
-    let old_dir = (mode == selfinstall::Mode::Copy).then_some(status.current_dir.as_path());
+    let old_dir =
+        (mode == selfinstall::Mode::Copy && places.package.is_none()).then_some(status.current_dir.as_path());
     remember_install(&state.base, &target, old_dir);
     #[cfg(windows)]
     let launcher = target.join(selfinstall::LAUNCHER_EXE);
     #[cfg(not(windows))]
-    let launcher = target.join(selfinstall::NATIVE_LAUNCHER);
+    let launcher =
+        if places.package.is_some() { places.exe.clone() } else { target.join(selfinstall::NATIVE_LAUNCHER) };
     progress("restarting", "Starting the installed Mandy…".to_owned(), 0, None);
     #[cfg(any(windows, target_os = "linux"))]
     single_instance::release();
@@ -1507,7 +1596,9 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::CloseRequested { .. }) {
-                let _ = window.state::<Launcher>().runner.stop();
+                // Out of sight at once: a game that finishes its save takes a moment.
+                let _ = window.hide();
+                window.state::<Launcher>().runner.stop_and_wait();
                 window.state::<Launcher>().benchmark.cancel.store(true, Ordering::Release);
                 window.state::<Launcher>().fix_cancel.store(true, Ordering::SeqCst);
                 // The launcher ends right after: what sets Proton up (tar, umu-run) is stopped first, not left behind.
@@ -1518,6 +1609,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             find_game,
+            game_near,
             clear_shader_cache,
             hardware_info,
             launcher_stats,
@@ -1538,6 +1630,8 @@ fn main() {
             prepare_report,
             send_report,
             save_report,
+            my_reports,
+            my_reports_seen,
             check_game_files,
             cancel_game_files_check,
             runtime_status,
@@ -1547,6 +1641,9 @@ fn main() {
             mods_status,
             install_mod,
             remove_mod,
+            look_at_mod,
+            import_mod,
+            adopt_mod,
             open_mod_page,
             check_mod_release,
             game_displays,

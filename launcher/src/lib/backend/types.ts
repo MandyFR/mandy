@@ -405,10 +405,94 @@ export interface ModProfiles {
 export type ModProfileAction =
   { kind: 'create' | 'select' | 'rename'; name: string } | { kind: 'delete' } | { kind: 'restore' }
 
+/** A mod the player brought from elsewhere (mods/import.rs `Status`). */
+export interface ImportedMod {
+  id: string
+  name: string
+  /** Empty when the mod does not say it. */
+  version: string
+  /** The file or folder it came in; empty for one the player had put there by hand. */
+  from: string
+  size: number
+  /** The files the game loads it by: they can be turned off. */
+  files: string[]
+  off: boolean
+  /** Its files that are missing, or whose code was changed. */
+  changed: string[]
+  /** The files of other mods it runs on. */
+  needs: string[]
+  /** Those of them that are missing, or off. */
+  missingNeeds: string[]
+}
+
+/** Why what the player gave is not imported (mods/import.rs `Why`). */
+export type ModRefusalWhy =
+  | 'several'
+  | 'archive'
+  | 'damaged'
+  | 'password'
+  | 'program'
+  | 'installer'
+  | 'nested'
+  | 'nothing'
+  | 'path'
+  | 'link'
+  | 'bomb'
+  | 'tooBig'
+  | 'twice'
+  | 'notLoadable'
+  | 'luaManifest'
+  | 'mandy'
+  | 'mandyFile'
+  | 'windowsFile'
+  | 'otherMod'
+  | 'byHand'
+  | 'inTheWay'
+  | 'alreadyThere'
+  | 'host'
+  | 'hostOff'
+
+/** A mod of the catalogue the page can show. */
+export interface ListedMod {
+  id: string
+  name: string
+}
+
+export interface ModRefusal {
+  why: ModRefusalWhy
+  /** The file it is about. */
+  file: string
+  /** The mod whose file it is already. */
+  owner: string | null
+  /** The catalogue's mod that brings what is missing. */
+  listed: ListedMod | null
+}
+
+/** What an import would do, shown before anything is written (mods/import.rs `Look`). */
+export interface ModLook {
+  name: string
+  /** Empty when the mod does not say it. */
+  version: string
+  from: string
+  folder: string
+  /** Where each file goes in the mods folder; `kept` is a file of the player's that stays as it is. */
+  files: { to: string; size: number; change: 'new' | 'replaced' | 'kept' }[]
+  /** What is in there and does not go in. */
+  left: string[]
+  /** The version that is there and leaves. */
+  replaces: { name: string; version: string } | null
+  listed: ListedMod | null
+  /** Names what was looked at: the import does this and nothing else. */
+  digest: string
+}
+
+export type ModAnswer = { kind: 'ready'; look: ModLook } | { kind: 'refused'; refusal: ModRefusal }
+
 export interface ModsReport {
   /** The mods folder leonida.exe loads. */
   folder: string
   mods: ModStatus[]
+  imported: ImportedMod[]
   others: ModFile[]
   /** Null when their file cannot be read. */
   profiles: ModProfiles | null
@@ -578,6 +662,24 @@ export interface BugReport {
 /** `send_report`: how it went. `development` is a launcher that is not a released one, which sends nothing. */
 export type SentReport = { kind: 'sent'; number: number } | { kind: 'many' | 'failed' | 'development' }
 
+/** `my_reports`: a report this player sent, and where the team is with it. */
+export interface MyReport {
+  number: number
+  /** In seconds since 1970. */
+  sentAt: number
+  /** The start of what the player wrote. */
+  about: string
+  crash: boolean
+  /** The cause is searched; it is being corrected; it is; there was nothing to correct. */
+  state: 'looking' | 'dev' | 'fixed' | 'answered'
+  /** The version its correction comes with, once `fixed`. */
+  version: string
+  /** The team's answer, with Discord's own `**bold**` and `code`. */
+  answer: string
+  /** The team did something of it since the player last looked. */
+  news: boolean
+}
+
 export interface SavedLogs {
   path: string
   warning: string | null
@@ -654,6 +756,8 @@ export interface ProcessStatus {
   raisedClocks?: string | null
   /** It crashed in the shader compiler of NVIDIA's driver. */
   nvidiaCompiler?: boolean
+  /** The part of the graphics card's driver it crashed in: `nvgpucomp64.dll`. */
+  driver?: string | null
   /** PLAY only: DLSS's frame generation was on and made no picture in all this game. */
   generatedNone?: boolean
 }

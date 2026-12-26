@@ -10,7 +10,7 @@
 //
 // A sender's address is held in memory for at most ten minutes, to refuse floods, and is never written or logged.
 
-import { MAX_REPORT, Reports, readReport } from './reports.js'
+import { MAX_REPORT, Reports, readReport, STATES } from './reports.js'
 import { Watch } from './watch.js'
 
 const PLAY = '/v1/play'
@@ -22,7 +22,12 @@ const READ = '/v1/reports'
 const COUNTED = '/v1/counts'
 /** For the status page: the numbers the channels say, and those of the days before, for anybody. */
 const NOW = '/v1/now'
+/** Where the team is with some reports, by their numbers (`?n=16,21`): their launchers ask, and the forum says it too. */
+const FOLLOWED = '/v1/followed'
+const NUMBERS = /^\d{1,7}(?:,\d{1,7}){0,19}$/
 const MAX_BODY = 128
+/** What is answered to a report, at most: a message of Discord's holds 2,000 characters. */
+const MAX_ANSWER = 1500
 /** The launcher's own interval, in minutes: what "now" covers. */
 export const EVERY = 10
 /** Messages are counted by slots of this long. "Now" is the slots of the last ten minutes and one more: a game sends again
@@ -114,9 +119,13 @@ export default {
     if (url.pathname === READ || url.pathname === COUNTED) {
       if (!(await holdsKey(request, env.READ_KEY))) return answer(404)
       if (url.pathname === READ && request.method === 'POST') {
-        const { done } = await request.json().catch(() => ({}))
-        if (typeof done !== 'string' || done.length > 80) return answer(400)
-        return env.COUNTS.get(env.COUNTS.idFromName('all')).fetch(`https://counts/done?bug=${encodeURIComponent(done)}`)
+        const { done, say = '', state, version, copy = false } = (await request.json().catch(() => null)) ?? {}
+        if (typeof done !== 'string' || done.length > 80 || typeof say !== 'string' || say.length > MAX_ANSWER || !(state === undefined || Object.hasOwn(STATES, state))) return answer(400)
+        // What is fixed is so in a version, and the player is told in which.
+        if ((state === 'Fixed') !== (typeof version === 'string' && VERSION.test(version))) return answer(400)
+        // `copy`: into the channel the players read, for a bug from before it was there; nothing else is done to it.
+        const body = JSON.stringify({ bug: done, say: say.trim(), ...(state && { state }), ...(version && { version }), ...(copy === true && { copy }) })
+        return env.COUNTS.get(env.COUNTS.idFromName('all')).fetch('https://counts/done', { method: 'POST', body })
       }
       if (request.method !== 'GET') return answer(405)
       if (url.pathname === COUNTED) return env.COUNTS.get(env.COUNTS.idFromName('all')).fetch('https://counts/counted')
@@ -133,6 +142,12 @@ export default {
         now = { at: Date.now(), body: await said.json() }
       }
       return answer(200, now.body)
+    }
+    if (url.pathname === FOLLOWED) {
+      if (request.method !== 'GET') return answer(405)
+      const asked = url.searchParams.get('n') ?? ''
+      if (!NUMBERS.test(asked)) return answer(400)
+      return env.COUNTS.get(env.COUNTS.idFromName('all')).fetch(`https://counts/followed?n=${asked}`)
     }
     const sent = SENT[url.pathname]
     if (!sent) return answer(404)
@@ -270,9 +285,11 @@ export class Counts {
         shown: Object.fromEntries(this.sql.exec("SELECT key, value FROM kept WHERE key LIKE 'name %'").toArray().map(k => [k.key.slice(5), k.value])),
       })
     }
+    if (url.pathname === '/followed') return answer(200, { reports: this.reports.followed(url.searchParams.get('n').split(',').map(Number)) })
     if (url.pathname === '/done') {
       try {
-        return answer((await this.reports.done(url.searchParams.get('bug'))).status)
+        const { bug, say, state, version, copy } = await request.json()
+        return answer((await (copy ? this.reports.copy(bug) : this.reports.done(bug, say, state, version))).status)
       } catch (error) {
         console.error(`done: ${error?.name ?? 'error'}`)
         return answer(503)

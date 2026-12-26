@@ -43,6 +43,8 @@ pub const VARIABLES: &[(&str, &str, Given)] = &[
     }),
     // A path chosen in the menu stands against every Streamline pick; its "auto" is no choice.
     ("fg_backend", "LEONIDA_FG_BACKEND", fg_backend),
+    // (`leonida_gpu`'s `rtmode`, once a run. On is no choice: what the card has decides then.)
+    ("ray_tracing", "LEONIDA_RT", |v| (v == "0").then_some("off")),
     ("advisor", "LEONIDA_NO_ADVISOR", |v| {
         (v == "0").then_some("1")
     }),

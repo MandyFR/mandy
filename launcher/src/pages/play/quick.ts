@@ -88,6 +88,7 @@ const NAMES: Record<string, string> = {
   dittosr: 'DittoSR',
   mvfg: 'MVFG',
   ditto: 'DittoSR',
+  xess: 'XeSS',
   xefg: 'XeFG',
 }
 

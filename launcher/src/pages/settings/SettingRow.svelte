@@ -328,7 +328,9 @@
     rowAdvice(row.id, recommendedSetup(stores.hardware.current), stores.settings.config, stores.settings.values),
   )
   const computed = $derived(
-    row.id === 'upscaler_mode' && !current.dimmed ? renderSize(ctx.config.launch.resolution, text) : null,
+    row.id === 'upscaler_mode' && !current.dimmed
+      ? renderSize(ctx.config.launch.resolution, text, settingValue(stores.settings.values, 'upscaler'))
+      : null,
   )
 
   const help = (): Help => ({

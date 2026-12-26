@@ -356,8 +356,9 @@ fn found_in(dirs: &[PathBuf]) -> Option<PathBuf> {
     dirs.iter().find(|d| d.join(FG_DLL).is_file() && d.join(XELL_DLL).is_file()).cloned()
 }
 
-/// `LEONIDA_XESS_VERIFY=0` skips the Authenticode check of Intel's two DLLs.
-fn verify_wanted() -> bool {
+/// `LEONIDA_XESS_VERIFY=0` skips the Authenticode check of Intel's DLLs
+/// (these two, and [`crate::xess`]'s).
+pub(crate) fn verify_wanted() -> bool {
     !std::env::var("LEONIDA_XESS_VERIFY").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"))
 }
 

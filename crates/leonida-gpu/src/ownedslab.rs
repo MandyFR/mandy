@@ -1119,8 +1119,10 @@ fn make(set: Set) -> Option<ID3D12Heap> {
     };
     let mut heap: Option<ID3D12Heap> = None;
     let _noted = crate::stall::in_driver();
+    let before = (set != Set::Shared).then(|| crate::demoted::before(&host.device)).flatten();
     // SAFETY: plain creation.
     let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+    crate::demoted::made(&host.device, before, HEAP);
     let Some(heap) = made.as_ref().ok().and(heap) else {
         static SAID: [std::sync::Once; 4] = [const { std::sync::Once::new() }; 4];
         SAID[set as usize].call_once(|| {

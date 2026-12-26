@@ -18,6 +18,7 @@
 //! boundary before it makes the renderer's resources again
 //! (`leonida_game::settings::When::Reset`).
 
+mod by_room;
 mod by_words;
 mod cards;
 mod choices;
@@ -74,8 +75,9 @@ struct Opt {
     /// and the number.
     env: Option<(String, f64)>,
     /// The output size's automatic value, what `default` gives it
-    /// ([`auto_output`]); `None` for the other options and where the
-    /// monitor is not known.
+    /// ([`auto_output`]), and that of the texture upgrades a frame while it
+    /// goes by the card's memory ([`by_room`]); `None` for the other options
+    /// and where the monitor is not known.
     auto: Option<f64>,
     /// What this run's picture preset gives the option while it is at
     /// `default` ([`PS5_PRO`], [`take_preset`]).
@@ -530,6 +532,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::NeuralAutoMask
         | Target::NvapiCvv
         | Target::Trainer
+        | Target::UltimateEdition
         | Target::NoVignette
         | Target::EffectVignettes
         | Target::NoLetterbox
@@ -681,6 +684,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Anisotropic16 => leonida_gpu::ask_aniso_16(value != Some(0.0)),
         // Off or on from the next sample of the menu's thread on (`leonida_menu::set_trainer`).
         Target::Trainer => leonida_menu::set_trainer(value == Some(1.0)),
+        // Asked by the title with its add-ons, at its start.
+        Target::UltimateEdition => crate::modules::xstore::set_ultimate_edition(value == Some(1.0)),
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -740,6 +745,7 @@ fn display_choice(target: Target, text: &str) -> String {
         "fsr" => return "FSR".to_owned(),
         "dittosr" | "ditto" => return "DittoSR".to_owned(),
         "mvfg" => return "MVFG".to_owned(),
+        "xess" => return "XeSS".to_owned(),
         "xefg" => return "XeFG".to_owned(),
         _ => None,
     };
@@ -792,6 +798,7 @@ fn ours_status(target: Target) -> String {
         | Target::TextureSharpness
         | Target::Anisotropic16
         | Target::Trainer
+        | Target::UltimateEdition
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -1673,6 +1680,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureSharpness
             | Target::Anisotropic16
             | Target::Trainer
+            | Target::UltimateEdition
             | Target::Language => None,
         }
     }
@@ -1750,6 +1758,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureSharpness
             | Target::Anisotropic16
             | Target::Trainer
+            | Target::UltimateEdition
             | Target::Language => {}
         }
     }
@@ -1959,6 +1968,7 @@ pub unsafe fn asking(manager: usize) {
     }
     // SAFETY: the caller's.
     unsafe { highlights::keep_up(manager) };
+    by_room::keep_up();
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
@@ -1992,7 +2002,7 @@ pub unsafe fn asking(manager: usize) {
         };
         o.running = pick;
         if o.def.target.in_block()
-            && let asked = pick.map(|i| o.def.choices[i].value).or(o.preset)
+            && let asked = pick.map(|i| o.def.choices[i].value).or(o.preset).or(o.auto)
             && let Some(v) = clamp_ultra_setting(o.def.key, asked, o.title, Free::now()).or(o.title)
             && let Some(v) = if o.def.key == "taa" { jitter_kept(Some(v), o.title, jitter_needed()) } else { Some(v) }
         {

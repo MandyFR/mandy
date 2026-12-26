@@ -37,6 +37,8 @@ export type RunState =
       /** By how much that card's clocks were raised, core and memory. */
       raisedClocks?: string
       nvidiaCompiler?: true
+      /** The part of the graphics card's driver it crashed in. */
+      driver?: string
       /** The start was refused (by the backend, or the settings could not be saved first): the game never opened. */
       refused?: true
     }
@@ -123,6 +125,7 @@ function reduceStatus(state: RunState, status: ProcessStatus): RunState {
           ...(status.removed ? { removed: status.removed } : {}),
           ...(status.raisedClocks ? { raisedClocks: status.raisedClocks } : {}),
           ...(status.nvidiaCompiler ? { nvidiaCompiler: true as const } : {}),
+          ...(status.driver ? { driver: status.driver } : {}),
         }
     }
   }

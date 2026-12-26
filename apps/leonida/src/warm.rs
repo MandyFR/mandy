@@ -12,6 +12,7 @@ use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use leonida_gpu::pipeline::fallback::{self, Standing, listed_entry};
 use leonida_gpu::pipeline::precompile::{Memory, Worker};
 use leonida_hle::known_pipelines as known;
 
@@ -80,7 +81,7 @@ fn pause(tries: u32) -> Duration {
 /// (`<key> fp=<fingerprint> <why>`; the key stays first), and the next precompile, and the game's
 /// guard (`pipeline/guard.rs`), skip it only under that fingerprint: after a translator or driver
 /// change it is tried again. A line without a fingerprint (an earlier version's) keeps its pipeline
-/// out of the game until the next precompile has tried it once more ([`for_good`]).
+/// out of the game until the next precompile has tried it once more ([`fallback::Ends`]).
 ///
 /// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner; warm.rs by trustno1-coder, commit f93268c; at commit 75441c1, apps/darner/src/warm.rs `bad_keys`; Darner's own source
 /// credits TaynanGT's Vice-Tay#316 and BlueCatsz's Belobug#294; file by trustno1-coder,
@@ -101,39 +102,98 @@ pub(crate) fn bad_listed<'a>(text: &'a str, fingerprint: Option<&str>) -> HashSe
     text.lines().filter_map(|line| listed_entry(line, fingerprint)).map(|(key, _)| key).collect()
 }
 
-/// One line of `warm-bad.txt` as [`bad_listed`] reads it under `fingerprint`: the key it keeps out and the reason it
-/// gives ([`known::bad_why`]). (Leonida, this base: comments are no key, [`bad_listed`] read `#` as one.)
-fn listed_entry<'a>(line: &'a str, fingerprint: Option<&str>) -> Option<(&'a str, &'a str)> {
-    match fingerprint {
-        Some(fingerprint) => known::bad_entry(line, fingerprint),
-        None => {
-            let why = known::bad_why(line);
-            // (A blank line, or one that begins with a space, names no pipeline.)
-            let key = line.split(' ').next().filter(|key| !key.is_empty())?;
-            (!line.trim_start().starts_with('#') && !known::interrupted(why)).then_some((key, why))
+/// The most pipelines [`bad_said`] names.
+const BAD_SAID: usize = 20;
+
+/// A line for each of the pipelines `these` (their keys) that `warm-bad.txt` in `dir` lists under `fingerprint`: the
+/// shaders it is made of, and why it is out. In the file's order, [`BAD_SAID`] of them, and how many more there are.
+fn bad_said(dir: &Path, these: &HashSet<&str>, fingerprint: Option<&str>) -> Vec<String> {
+    if these.is_empty() {
+        return Vec::new();
+    }
+    let text = std::fs::read_to_string(dir.join(known::BAD_FILE)).unwrap_or_default();
+    // (Its last line says the most: a second end.)
+    let mut listed: Vec<(&str, &str)> = Vec::new();
+    for (key, why) in text.lines().filter_map(|line| listed_entry(line, fingerprint)).filter(|(key, _)| these.contains(key)) {
+        match listed.iter_mut().find(|(of, _)| *of == key) {
+            Some(line) => line.1 = why,
+            None => listed.push((key, why)),
         }
     }
-}
-
-/// Whether `line` of `warm-bad.txt`, whose reason is `why`, is of a second end of a process ([`known::TWICE`]) that
-/// counts under `fingerprint`: a line that names no translation and driver ([`known::bad_names_a_fingerprint`]) does
-/// not, as those of the two ends are not known, so its pipeline is a suspect again. Without a fingerprint
-/// (`LEONIDA_WARM_BAD_FP=0`) every one counts.
-fn for_good(line: &str, why: &str, fingerprint: Option<&str>) -> bool {
-    known::twice(why) && (fingerprint.is_none() || known::bad_names_a_fingerprint(line))
-}
-
-/// Leonida (this base): of the keys `warm-bad.txt` (`text`) lists under `fingerprint` ([`bad_listed`]), those out for
-/// good (a line of theirs is of a second end of a process, [`for_good`]) and the suspects (every line of theirs is
-/// of a first end: made again by the next precompile, [`planned`]).
-pub(crate) fn strikes<'a>(text: &'a str, fingerprint: Option<&str>) -> (HashSet<&'a str>, HashSet<&'a str>) {
-    let entries: Vec<_> = text
-        .lines()
-        .filter_map(|line| listed_entry(line, fingerprint).map(|(key, why)| (key, for_good(line, why, fingerprint))))
+    let shaders = known::shaders_of(dir, &listed.iter().take(BAD_SAID).map(|&(key, _)| key).collect());
+    let mut said: Vec<String> = listed
+        .iter()
+        .take(BAD_SAID)
+        .map(|&(key, why)| {
+            let of = shaders.get(key).map_or("shaders not known: not in the lists any more", String::as_str);
+            let why = if why.is_empty() { "no reason noted" } else { why };
+            format!("  bad: {of} (pipeline {key}): {why}")
+        })
         .collect();
-    let out: HashSet<&str> = entries.iter().filter(|(_, good)| *good).map(|&(key, _)| key).collect();
-    let suspect = entries.iter().map(|&(key, _)| key).filter(|key| !out.contains(key)).collect();
-    (out, suspect)
+    if listed.len() > BAD_SAID {
+        said.push(format!("  and {} more ({})", listed.len() - BAD_SAID, known::BAD_FILE));
+    }
+    said
+}
+
+/// How the pipelines `warm-bad.txt` lists stand ([`strikes`]).
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Listed<'a> {
+    /// Out for good: two ends of a process.
+    pub(crate) out: HashSet<&'a str>,
+    /// Made again by the next precompile ([`planned`]), and kept out of the game until then: they ended a process once,
+    /// or are to be made as translated (those of `translated` not made yet).
+    pub(crate) suspect: HashSet<&'a str>,
+    /// Those that run translations in place of replacements given up.
+    translated: std::collections::HashMap<&'a str, AsTranslated>,
+}
+
+/// A pipeline whose replacements are given up ([`fallback`]).
+#[derive(Debug, Clone, PartialEq)]
+struct AsTranslated {
+    /// The programs with a replacement, as the logs name them.
+    programs: String,
+    /// Why they were given up.
+    why: String,
+    /// It ended a process as translated too.
+    ended: bool,
+    /// The precompile made it as translated: the game makes it.
+    made: bool,
+}
+
+/// Leonida (this base): how each key `warm-bad.txt` (`text`, in `dir`) lists under `fingerprint` ([`bad_listed`])
+/// stands ([`fallback::Ends::standing`]). The replacements are to be opened, the host made ([`known::replaced_of`]).
+pub(crate) fn strikes<'a>(dir: &Path, text: &'a str, fingerprint: Option<&str>) -> Listed<'a> {
+    let ends = fallback::read(text, fingerprint);
+    let replaced = known::replaced_of(dir, &ends.keys().copied().collect());
+    strikes_of(ends, &replaced, fallback::on())
+}
+
+/// [`strikes`] of the lines `ends`, with the pipelines of replaced programs (`replaced`) and whether they fall back
+/// (`on`).
+fn strikes_of<'a>(
+    ends: std::collections::HashMap<&'a str, fallback::Ends>,
+    replaced: &std::collections::HashMap<String, String>,
+    on: bool,
+) -> Listed<'a> {
+    let mut listed = Listed::default();
+    for (key, ends) in ends {
+        let programs = replaced.get(key);
+        match ends.standing(programs.is_some(), on) {
+            Standing::Clear => {}
+            Standing::Out => _ = listed.out.insert(key),
+            Standing::Suspect => _ = listed.suspect.insert(key),
+            Standing::Translated { proven } => {
+                if !proven {
+                    listed.suspect.insert(key);
+                }
+                let programs = programs.cloned().unwrap_or_default();
+                let of = AsTranslated { programs, ended: ends.translated_ended(), made: proven, why: ends.why };
+                listed.translated.insert(key, of);
+            }
+        }
+    }
+    listed
 }
 
 /// Leonida (this base): writes `text` to `path` whole: to a file beside it, then renamed over it.
@@ -147,13 +207,13 @@ pub(crate) fn replace_whole(path: &Path, text: &str) -> io::Result<()> {
 }
 
 /// Leonida (this base): what `warm-bad.txt` (`text`) keeps after a precompile: every line but those of a first end of a
-/// process ([`for_good`] says no) whose pipeline, as [`listed_entry`] reads the line under `fingerprint`, `still`
-/// says is no longer suspect (made by this precompile, or no longer known). A line of a second end, and the lines it
-/// does not read as a pipeline's (comments, another fingerprint's, an interrupt's), stay as they are.
+/// process ([`fallback::stays`] says no) whose pipeline, as [`listed_entry`] reads the line under `fingerprint`, `still`
+/// says is no longer suspect (made by this precompile, or no longer known). A line of a second end or of a pipeline made
+/// as translated, and the lines it does not read as a pipeline's (comments, another fingerprint's, an interrupt's), stay as they are.
 fn bad_left(text: &str, fingerprint: Option<&str>, still: impl Fn(&str) -> bool) -> String {
     text.lines()
         .filter(|line| {
-            listed_entry(line, fingerprint).is_none_or(|(key, why)| for_good(line, why, fingerprint) || still(key))
+            listed_entry(line, fingerprint).is_none_or(|(key, why)| fallback::stays(line, why, fingerprint) || still(key))
         })
         .map(|line| format!("{line}\n"))
         .collect()
@@ -603,7 +663,9 @@ pub fn run(
     // Leonida (this base): two strikes ([`known::TWICE`]). Out of this precompile only the pipelines that ended a
     // process twice; those that ended one once (every line an earlier build wrote among them) are made again
     // ([`planned`]), and one that ends a process again gets a line of a second end ([`blamer`]).
-    let (bad, suspect) = strikes(&bad, bad_fp);
+    let Listed { out: bad, suspect, translated } = strikes(&dir, &bad, bad_fp);
+    // (To be made as translated, whatever a mark of before says.)
+    done.retain(|key| translated.get(key).is_none_or(|of| of.made));
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let used = used || auto_used(&early, std::env::var("LEONIDA_WARM_AUTO_USED").ok().as_deref());
     let early: HashSet<&str> = early.lines().collect();
@@ -661,6 +723,8 @@ pub fn run(
         let named = known::names(&dir, &asked, jobs);
         let unnamed = named.iter().filter(|n| n.is_none()).count();
         names = asked.iter().copied().zip(named).filter_map(|(n, name)| Some((n, name?))).collect();
+        // (Those to be made as translated are made: a name made before does not take their line out.)
+        names.retain(|&n, _| translated.get(keys[n].as_str()).is_none_or(|of| of.made));
         (all, reused) = by_name(&all, &names, &content_done);
         if twins_on() {
             let (kept, twins) = without_twins(&all, &names);
@@ -697,6 +761,12 @@ pub fn run(
         bad.len(),
         all.len()
     );
+    for line in bad_said(&dir, &bad, bad_fp) {
+        say!("{line}");
+    }
+    for (key, of) in translated.iter().take(BAD_SAID) {
+        say!("  as translated: {} (pipeline {key}), its replacement given up: {}", of.programs, of.why);
+    }
     // Each is a file of its own (but those with no name, which have no pipeline here): none is begun on a drive that
     // cannot take them all.
     let blob_bytes = crate::room::pipeline_bytes();
@@ -710,8 +780,9 @@ pub fn run(
     let no_room = AtomicBool::new(false);
     if !suspect.is_empty() {
         say!(
-            "{} pipelines in warm-bad.txt ended a process of an earlier precompile once: made again, out for good only if one ends a process again",
-            suspect.len()
+            "{} pipelines in warm-bad.txt ended a process of an earlier precompile: made again ({} as translated, their replacement given up), out for good only if one ends a process again",
+            suspect.len(),
+            translated.values().filter(|of| !of.made).count()
         );
     }
     if known::learn_on() {
@@ -738,7 +809,14 @@ pub fn run(
     let rounds = rounds_from(std::env::var("LEONIDA_WARM_ROUNDS").ok().as_deref());
     let answered = Mutex::new(HashSet::<usize>::new());
     let interrupted = AtomicBool::new(false);
-    let blame = blamer(&keys, Strikes { out: &bad_out, suspects: &suspect, struck: &struck }, bad_fp, &answered, &state);
+    let fallen = Fallen {
+        on: fallback::on(),
+        programs: &|key| known::replaced_of(&dir, &HashSet::from([key])).remove(key),
+        of: Mutex::new((0..keys.len()).filter_map(|n| Some((n, translated.get(keys[n].as_str())?.clone()))).collect()),
+        todo: Mutex::default(),
+    };
+    let strikes_now = Strikes { out: &bad_out, suspects: &suspect, struck: &struck, fallen: &fallen };
+    let blame = blamer(&keys, &strikes_now, bad_fp, &answered, &state);
     let mut todo = all.clone();
     for round in 1..=rounds {
         let chunks: Vec<&[usize]> = todo.chunks(AT_ONCE).collect();
@@ -762,13 +840,18 @@ pub fn run(
             for _ in 0..at_once {
                 s.spawn(|| {
                     let worker = memory.worker();
-                    'chunks: while let Some(&chunk) = take(&worker) {
+                    // First those whose replacement was given up just now: as translated, before the game.
+                    let next = || {
+                        let given_up = lock(&fallen.todo).pop().map(|n| vec![n]);
+                        given_up.or_else(|| Some(take(&worker)?.to_vec()))
+                    };
+                    'chunks: while let Some(chunk) = next() {
                         if no_room.load(Ordering::Relaxed) || leonida_gpu::disk::gone(&dir) {
                             no_room.store(true, Ordering::Relaxed);
                             break;
                         }
                         let stop = drive(
-                            chunk,
+                            &chunk,
                             start_retry_on(),
                             &interrupted,
                             |rest| {
@@ -778,6 +861,10 @@ pub fn run(
                                     let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
                                 }
                                 lock(&answered).insert(n);
+                                if strikes_now.answered(&keys, n, came, bad_fp) {
+                                    // (Counted among those that ended their process: it is made.)
+                                    lock(&state).2 -= 1;
+                                }
                                 if there && n >= learned_from {
                                     made_learned.fetch_add(1, Ordering::Relaxed);
                                 }
@@ -863,13 +950,19 @@ pub fn run(
     if known::learn_on() {
         say!("LEONIDA_PIPELINE_LEARN: {} made from the list of pipelines learned in the game", made_learned.into_inner());
     }
-    let struck = struck.into_inner().unwrap_or_else(|e| e.into_inner());
-    let (twice, once) = struck.iter().fold((0, 0), |(twice, once), &n| {
-        if suspect.contains(keys[n].as_str()) { (twice + 1, once) } else { (twice, once + 1) }
-    });
-    if twice + once > 0 {
-        say!("of those that ended their process, {once} did for the first time (made again by the next precompile) and {twice} for the second (out for good)");
+    let mut struck = std::mem::take(&mut *lock(&struck));
+    if !struck.is_empty() {
+        let now = std::fs::read_to_string(&bad_file).unwrap_or_default();
+        let out_now = strikes(&dir, &now, bad_fp).out;
+        let twice = struck.iter().filter(|&&n| out_now.contains(keys[n].as_str())).count();
+        let once = struck.len() - twice;
+        say!("of those that ended their process, {once} are made again by the next precompile and {twice} are out for good");
+        for line in bad_said(&dir, &struck.iter().map(|&n| keys[n].as_str()).collect(), bad_fp) {
+            say!("{line}");
+        }
     }
+    // Still to be made as translated: their lines stay, and the store, which would make them, does not get them.
+    struck.extend(lock(&fallen.of).iter().filter(|(_, of)| !of.made).map(|(&n, _)| n));
     drop(bad_out);
     let made_now = std::fs::read_to_string(&done_file).unwrap_or_default();
     let made_now: HashSet<&str> = made_now
@@ -953,7 +1046,7 @@ pub(crate) fn to_make(dir: &Path, list: &Path, fingerprint: &str) -> usize {
     let trusted = leonida_gpu::pipeline::precompile::blobs_kept() != Some(false);
     let done = if trusted { marked(&done, &driver_mark(fingerprint)) } else { HashSet::new() };
     let bad = std::fs::read_to_string(dir.join(known::BAD_FILE)).unwrap_or_default();
-    let (bad, _) = strikes(&bad, known::bad_fp_on().then_some(fingerprint));
+    let bad = strikes(dir, &bad, known::bad_fp_on().then_some(fingerprint)).out;
     keys.iter().filter(|key| !done.contains(key.as_str()) && !bad.contains(key.as_str())).count()
 }
 
@@ -1037,11 +1130,73 @@ fn progress_said(
 
 /// Leonida (this base): where [`blamer`] writes a pipeline that ended its process: `warm-bad.txt` (`out`), with the
 /// mark of a second end ([`known::TWICE`]) when it is in `suspects` (it ended a process of an earlier precompile);
-/// `struck` gets its number either way.
+/// `struck` gets its number either way. One of a replaced program is made as translated instead ([`Fallen`]).
 struct Strikes<'a, W> {
     out: &'a Mutex<W>,
     suspects: &'a HashSet<&'a str>,
     struck: &'a Mutex<HashSet<usize>>,
+    fallen: &'a Fallen<'a>,
+}
+
+/// The pipelines whose replacements are given up ([`fallback`]), by their numbers.
+struct Fallen<'a> {
+    /// Whether they fall back to their translations at all ([`fallback::on`]).
+    on: bool,
+    /// The programs of a pipeline (its key) that have a replacement ([`known::replaced_of`]).
+    programs: &'a (dyn Fn(&str) -> Option<String> + Sync),
+    of: Mutex<std::collections::HashMap<usize, AsTranslated>>,
+    /// Given up in this precompile, to be made as translated in it.
+    todo: Mutex<Vec<usize>>,
+}
+
+impl AsTranslated {
+    /// The line for one that ended a process, or came to nothing, as translated too (`why`).
+    fn ended_too(&mut self, why: &str) -> String {
+        self.made = false;
+        let line = format!("{why} {}", fallback::AS_TRANSLATED);
+        if std::mem::replace(&mut self.ended, true) { format!("{line} {}", known::TWICE) } else { line }
+    }
+}
+
+impl<W: Write> Strikes<'_, W> {
+    /// The line for the pipeline `n` that ended a process (`why`), and whether its replacements are given up for it now.
+    fn line(&self, n: usize, key: &str, why: &str) -> (String, bool) {
+        let mut fallen = lock(&self.fallen.of);
+        if let Some(of) = fallen.get_mut(&n) {
+            return (of.ended_too(why), false);
+        }
+        let second = self.suspects.contains(key);
+        let line = if second { format!("{why} {}", known::TWICE) } else { why.to_owned() };
+        if !self.fallen.on || !(second || fallback::hung(why)) {
+            return (line, false);
+        }
+        let Some(programs) = (self.fallen.programs)(key) else { return (line, false) };
+        say!("  {programs}: its replacement is given up on this driver, the translation takes its place in pipeline {key} (LEONIDA_SHADER_REPLACE_FALLBACK)");
+        fallen.insert(n, AsTranslated { programs, why: why.to_owned(), ended: false, made: false });
+        (line, true)
+    }
+
+    /// A process answered for the pipeline `n`, which came as `came` ([`came_of`]). One made as translated in place of its
+    /// replacement gets its line, and is no longer struck: whether it was. One that came to no pipeline counts as an end.
+    fn answered(&self, keys: &[String], n: usize, came: u8, bad_fp: Option<&str>) -> bool {
+        let mut fallen = lock(&self.fallen.of);
+        let Some(of) = fallen.get_mut(&n).filter(|of| !of.made) else { return false };
+        let key = keys[n].as_str();
+        match came {
+            2 => {
+                say!("pipeline {n} {key}: made as translated, {}", of.programs);
+                let _ = write_bad(&mut *lock(self.out), key, &format!("{} {}", of.why, fallback::MADE_AS_TRANSLATED), bad_fp);
+                of.made = true;
+                lock(self.struck).remove(&n)
+            }
+            0 => {
+                say!("pipeline {n} {key}: not made as translated either, {}", of.programs);
+                let _ = write_bad(&mut *lock(self.out), key, &of.ended_too("no host pipeline"), bad_fp);
+                false
+            }
+            _ => false,
+        }
+    }
 }
 
 /// What [`run`]'s workers do with the pipeline that ended its process ([`drive`]'s `bad`): said, its line in
@@ -1051,7 +1206,7 @@ struct Strikes<'a, W> {
 /// and only a second end, in another precompile, keeps it out for good.
 fn blamer<'a, W: Write + Send>(
     keys: &'a [String],
-    strikes: Strikes<'a, W>,
+    strikes: &'a Strikes<'a, W>,
     bad_fp: Option<&'a str>,
     answered: &'a Mutex<HashSet<usize>>,
     state: &'a Mutex<(Vec<f64>, usize, usize)>,
@@ -1062,11 +1217,15 @@ where
     move |n, why| {
         let key = keys[n].as_str();
         say!("pipeline {n} {key}: {why}");
-        let line = if strikes.suspects.contains(key) { format!("{why} {}", known::TWICE) } else { why.to_owned() };
+        let (line, again) = strikes.line(n, key, why);
         let _ = write_bad(&mut *lock(strikes.out), key, &line, bad_fp);
-        lock(strikes.struck).insert(n);
+        let first = lock(strikes.struck).insert(n);
         lock(answered).insert(n);
-        lock(state).2 += 1;
+        lock(state).2 += usize::from(first);
+        // (Its line first: the process that makes it as translated reads it.)
+        if again {
+            lock(&strikes.fallen.todo).push(n);
+        }
     }
 }
 
@@ -1973,7 +2132,7 @@ pub(crate) fn driver_blobs(dir: &Path, limit: Option<usize>) {
     let slow = recorded_ms(&slow);
     let bad = std::fs::read_to_string(dir.join(known::BAD_FILE)).unwrap_or_default();
     let fingerprint = known::fingerprint();
-    let (mut out, suspect) = strikes(&bad, known::bad_fp_on().then_some(fingerprint.as_str()));
+    let Listed { mut out, suspect, .. } = strikes(dir, &bad, known::bad_fp_on().then_some(fingerprint.as_str()));
     // Those set aside under this mark at an earlier start: left out as `warm-bad.txt`'s are.
     out.extend(present_aside(&text, &mark));
     let (order, [early_n, slow_n, rest_n]) = present_order(&keys, &early, &slow, &out, &suspect, want == Present::All);
@@ -3652,7 +3811,9 @@ d x
         );
         let (answered, state) = (Mutex::new(HashSet::new()), Mutex::new((Vec::new(), 0, 0)));
         let (none, struck) = (HashSet::new(), Mutex::new(HashSet::new()));
-        let blame = blamer(&keys, Strikes { out: &out, suspects: &none, struck: &struck }, None, &answered, &state);
+        let fallen = fallen(&|_| None);
+        let strikes_now = Strikes { out: &out, suspects: &none, struck: &struck, fallen: &fallen };
+        let blame = blamer(&keys, &strikes_now, None, &answered, &state);
         for retry in [false, true] {
             let (mut tries, mut waits) = (0, 0);
             let ended = drive(
@@ -3686,8 +3847,10 @@ d x
         let out = Mutex::new(Vec::<u8>::new());
         let suspects = HashSet::from(["k2"]);
         let struck = Mutex::new(HashSet::new());
+        let fallen = fallen(&|_| None);
+        let strikes_now = Strikes { out: &out, suspects: &suspects, struck: &struck, fallen: &fallen };
         let (answered, state) = (Mutex::new(HashSet::new()), Mutex::new((Vec::new(), 0, 0)));
-        let blame = blamer(&keys, Strikes { out: &out, suspects: &suspects, struck: &struck }, None, &answered, &state);
+        let blame = blamer(&keys, &strikes_now, None, &answered, &state);
         blame(1, "exit code: 0xffffffff");
         blame(2, "exit code: 0xc0000005");
         drop(blame);
@@ -3723,6 +3886,56 @@ d x
         let text = format!("{a} fp={then} exit code: 1 (twice)\n{a} fp={now} exit code: 1\n{b} fp={now} exit code: 1 (twice)\n");
         let (out, suspect) = strikes(&text, Some(now));
         assert_eq!((out, suspect), (HashSet::from([b]), HashSet::from([a])));
+    }
+
+    /// The pipelines `warm-bad.txt` keeps out are named by their shaders, a line each: their stages, the learned list's
+    /// and a masked twin's too, with the last reason noted; those of another driver are not, and past twenty they are
+    /// counted.
+    #[test]
+    fn the_pipelines_kept_out_are_named_by_their_shaders() {
+        let dir = strikes_dir("said");
+        // A record: its length, its key, its stages (number, hash of 32 bytes, a masked one's row), no graphics state.
+        let record = |key: u8, stages: &[(u8, u8)]| {
+            let mut entry = vec![key; 16];
+            entry.push(stages.len() as u8);
+            for &(stage, hash) in stages {
+                entry.push(stage);
+                entry.extend([hash; 32]);
+                if stage & 0x80 != 0 {
+                    entry.extend(u32::MAX.to_le_bytes());
+                }
+            }
+            entry.push(0);
+            [&(entry.len() as u32).to_le_bytes()[..], &entry].concat()
+        };
+        let key = |k: u8| format!("{k:02x}").repeat(16);
+        let mut book: Vec<u8> = (1..=25).flat_map(|k| record(k, &[(5, k)])).collect();
+        book.extend(record(0xb0, &[(0, 0x11), (0x81, 0x22)]));
+        std::fs::write(dir.join("known-pipelines.bin"), book).unwrap();
+        std::fs::write(dir.join("learned-pipelines.bin"), record(0xb1, &[(7, 0x33)])).unwrap();
+        let (now, then) = ("00000000000000aa", "00000000000000bb");
+        let (a, b, gone, other) = (key(0xb0), key(0xb1), key(0xb2), key(1));
+        let text = format!(
+            "{a} fp={now} exit code: 1\n{b} fp={now} hung for 180 s\n{a} fp={now} exit code: 1 (twice)\n{gone} fp={now} x\n{other} fp={then} x\n"
+        );
+        std::fs::write(dir.join(known::BAD_FILE), text).unwrap();
+        let these = HashSet::from([a.as_str(), &b, &gone, &other]);
+        assert_eq!(
+            bad_said(&dir, &these, Some(now)),
+            [
+                format!("  bad: vertex 1111111111111111 pixel 2222222222222222 (pipeline {a}): exit code: 1 (twice)"),
+                format!("  bad: mesh 3333333333333333 (pipeline {b}): hung for 180 s"),
+                format!("  bad: shaders not known: not in the lists any more (pipeline {gone}): x"),
+            ]
+        );
+        assert!(bad_said(&dir, &HashSet::new(), Some(now)).is_empty());
+        let keys: Vec<String> = (1..=25).map(key).collect();
+        std::fs::write(dir.join(known::BAD_FILE), keys.iter().map(|k| format!("{k} x\n")).collect::<String>()).unwrap();
+        let said = bad_said(&dir, &keys.iter().map(String::as_str).collect(), Some(now));
+        assert_eq!(said.len(), 21);
+        assert_eq!(said[19], format!("  bad: compute 1414141414141414 (pipeline {}): x", key(20)));
+        assert_eq!(said[20], "  and 5 more (warm-bad.txt)");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A pipeline put out for good by a version that did not note under which driver and translation (up to 2.1.4)
@@ -3816,6 +4029,129 @@ d x
         let text = "\n \n k1 exit code: 1\nk2 exit code: 1\n";
         assert_eq!(strikes(text, None), (HashSet::new(), HashSet::from(["k2"])));
         assert_eq!(bad_listed(text, None), HashSet::from(["k2"]));
+    }
+
+    /// [`super::strikes`] of a file whose pipelines run no replacement: those out for good, and the suspects.
+    fn strikes<'a>(text: &'a str, fingerprint: Option<&str>) -> (HashSet<&'a str>, HashSet<&'a str>) {
+        let listed = strikes_of(fallback::read(text, fingerprint), &Default::default(), true);
+        assert!(listed.translated.is_empty());
+        (listed.out, listed.suspect)
+    }
+
+    /// No replacement given up yet, `programs` the replaced programs of a pipeline.
+    fn fallen<'a>(programs: &'a (dyn Fn(&str) -> Option<String> + Sync)) -> Fallen<'a> {
+        Fallen { on: true, programs, of: Mutex::default(), todo: Mutex::default() }
+    }
+
+    /// One precompile over `warm-bad.txt` (`bad`): each of `ends` ended its process (why), then those whose replacement is
+    /// given up are made as translated, or end theirs again when `translation` says why. Pipelines `k0` and `k1` run a
+    /// replaced program, `k2` none.
+    fn precompile_over(bad: &Path, on: bool, ends: &[(usize, &str)], translation: Option<&str>) -> Vec<usize> {
+        let fp = Some("00000000000000aa");
+        let keys: Vec<String> = (0..3).map(|n| format!("{n:032x}")).collect();
+        let programs = |key: &str| (key != keys[2]).then(|| "compute 0123456789abcdef".to_owned());
+        let replaced = keys.iter().filter_map(|key| Some((key.clone(), programs(key)?))).collect();
+        let text = std::fs::read_to_string(bad).unwrap_or_default();
+        let listed = strikes_of(fallback::read(&text, fp), &replaced, on);
+        let out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(bad).unwrap());
+        let of = keys.iter().enumerate().filter_map(|(n, key)| Some((n, listed.translated.get(key.as_str())?.clone())));
+        let fallen = Fallen { on, programs: &programs, of: Mutex::new(of.collect()), todo: Mutex::default() };
+        let struck = Mutex::new(HashSet::new());
+        let (answered, state) = (Mutex::new(HashSet::new()), Mutex::new((Vec::new(), 0, 0)));
+        let strikes_now = Strikes { out: &out, suspects: &listed.suspect, struck: &struck, fallen: &fallen };
+        let blame = blamer(&keys, &strikes_now, fp, &answered, &state);
+        // As planned: those given up before are made as translated from the start.
+        let mut tried: Vec<usize> = lock(&fallen.of).iter().filter(|(_, of)| !of.made).map(|(&n, _)| n).collect();
+        for &(n, why) in ends {
+            blame(n, why);
+        }
+        tried.append(&mut lock(&fallen.todo));
+        for &n in &tried {
+            match translation {
+                Some(why) => blame(n, why),
+                None => {
+                    lock(&answered).insert(n);
+                    strikes_now.answered(&keys, n, 2, fp);
+                }
+            }
+        }
+        drop(blame);
+        let mut struck = lock(&struck).clone();
+        struck.extend(lock(&fallen.of).iter().filter(|(_, of)| !of.made).map(|(&n, _)| n));
+        settle_strikes(bad, fp, &keys, &[], &lock(&answered), &struck, &HashSet::new());
+        assert!(lock(&fallen.todo).is_empty());
+        tried
+    }
+
+    /// How `k0`, `k1` and `k2` stand after it, as the next precompile and the game read `bad`.
+    fn stand(bad: &Path, on: bool) -> [Option<Standing>; 3] {
+        let text = std::fs::read_to_string(bad).unwrap();
+        let ends = fallback::read(&text, Some("00000000000000aa"));
+        [0, 1, 2].map(|n| Some(ends.get(format!("{n:032x}").as_str())?.standing(n != 2, on)))
+    }
+
+    const HUNG: &str = "hung for 180 s";
+    const CRASHED: &str = "exit code: 0xc0000005";
+    const MADE_SO: Option<Standing> = Some(Standing::Translated { proven: true });
+    const TO_MAKE_SO: Option<Standing> = Some(Standing::Translated { proven: false });
+
+    /// A pipeline whose replacement the driver's compiler does not come back from, or crashes on twice, is made as
+    /// translated in the same precompile, and is the game's from then on. Nothing changes for the others: not for one of
+    /// the same program that is not listed, nor for one without a replacement.
+    #[test]
+    fn a_replacement_given_up_is_made_as_translated_in_the_same_precompile() {
+        let dir = strikes_dir("fallen");
+        let bad = dir.join(known::BAD_FILE);
+        assert_eq!(precompile_over(&bad, true, &[(0, HUNG), (2, HUNG)], None), [0]);
+        assert_eq!(stand(&bad, true), [MADE_SO, None, Some(Standing::Suspect)]);
+        let line = std::fs::read_to_string(&bad).unwrap();
+        assert!(line.contains(&format!("{:032x} fp=00000000000000aa hung for 180 s (made as translated)\n", 0)), "{line}");
+        // The next one makes the suspect alone again; the other stays as it is.
+        assert_eq!(precompile_over(&bad, true, &[(2, HUNG)], None), [0; 0]);
+        assert_eq!(stand(&bad, true), [MADE_SO, None, Some(Standing::Out)]);
+
+        // Ended with an exit code: it may have been ended from outside, so its replacement gets a second try.
+        std::fs::remove_file(&bad).unwrap();
+        assert_eq!(precompile_over(&bad, true, &[(1, CRASHED)], None), [0; 0]);
+        assert_eq!(stand(&bad, true)[1], Some(Standing::Suspect));
+        assert_eq!(precompile_over(&bad, true, &[(1, CRASHED)], None), [1]);
+        assert_eq!(stand(&bad, true)[1], MADE_SO);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What 2.2.1 left (`(twice)`): the next precompile makes it as translated, without the replacement again.
+    #[test]
+    fn a_pipeline_already_out_for_its_replacement_is_made_as_translated_by_the_next_precompile() {
+        let dir = strikes_dir("fallen-before");
+        let bad = dir.join(known::BAD_FILE);
+        let lines = |n: u8| format!("{n:032x} fp=00000000000000aa hung for 180 s\n{n:032x} fp=00000000000000aa hung for 180 s (twice)\n");
+        std::fs::write(&bad, lines(0) + &lines(2)).unwrap();
+        assert_eq!(stand(&bad, true), [TO_MAKE_SO, None, Some(Standing::Out)]);
+        assert_eq!(stand(&bad, false), [Some(Standing::Out), None, Some(Standing::Out)], "switched off: as before");
+        assert_eq!(precompile_over(&bad, false, &[], None), [0; 0]);
+        assert_eq!(precompile_over(&bad, true, &[], None), [0]);
+        assert_eq!(stand(&bad, true), [MADE_SO, None, Some(Standing::Out)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The translation ends its process too: not in the game, tried once more by the next precompile, then out for good
+    /// and planned by none.
+    #[test]
+    fn a_translation_that_ends_its_process_too_is_out_after_its_second_end() {
+        let dir = strikes_dir("fallen-twice");
+        let bad = dir.join(known::BAD_FILE);
+        assert_eq!(precompile_over(&bad, true, &[(0, HUNG)], Some(HUNG)), [0]);
+        assert_eq!(stand(&bad, true)[0], TO_MAKE_SO);
+        assert_eq!(precompile_over(&bad, true, &[], Some(CRASHED)), [0]);
+        assert_eq!(stand(&bad, true)[0], Some(Standing::Out));
+        let before = std::fs::read_to_string(&bad).unwrap();
+        assert_eq!(precompile_over(&bad, true, &[], Some(HUNG)), [0; 0], "no precompile makes it again");
+        assert_eq!(std::fs::read_to_string(&bad).unwrap(), before);
+        // One that comes to no pipeline counts as an end, so that it is not made at every start.
+        let of = &mut AsTranslated { programs: String::new(), why: HUNG.into(), ended: false, made: false };
+        assert_eq!(of.ended_too("no host pipeline"), "no host pipeline (as translated)");
+        assert_eq!(of.ended_too("no host pipeline"), "no host pipeline (as translated) (twice)");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An empty folder of its own for a test of two strikes.

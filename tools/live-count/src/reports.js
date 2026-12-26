@@ -87,7 +87,11 @@ export class Reports {
       'CREATE TABLE IF NOT EXISTS bugs (bug TEXT PRIMARY KEY, message TEXT NOT NULL, reports INTEGER NOT NULL, title TEXT NOT NULL, first TEXT NOT NULL, last TEXT NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID',
     )
     sql.exec('CREATE TABLE IF NOT EXISTS sent (hour INTEGER PRIMARY KEY, reports INTEGER NOT NULL)')
-    // The number of the last report written by hand: kept by itself, so that it only goes up. It begins above those there are.
+    // Each report's post in the forum every player reads (`show`), by its bug and, for a crash, its number.
+    sql.exec('CREATE TABLE IF NOT EXISTS posts (bug TEXT PRIMARY KEY, post TEXT NOT NULL) WITHOUT ROWID')
+    // Where we are with each report, for the launcher it came from: it asks by the number.
+    sql.exec('CREATE TABLE IF NOT EXISTS followed (bug TEXT PRIMARY KEY, number INTEGER NOT NULL, state TEXT NOT NULL, said TEXT NOT NULL, version TEXT NOT NULL DEFAULT \'\') WITHOUT ROWID')
+    // The number of the last report: kept by itself, so that it only goes up. It begins above those written by hand there are.
     sql.exec('CREATE TABLE IF NOT EXISTS numbers (name TEXT PRIMARY KEY, last INTEGER NOT NULL) WITHOUT ROWID')
     sql.exec(
       `INSERT OR IGNORE INTO numbers SELECT '${BY_HAND}', MAX(COALESCE(MAX(CASE WHEN bug = '${BY_HAND}' THEN reports END), 0), COALESCE(MAX(CASE WHEN bug GLOB '${BY_HAND}-[0-9]*' THEN CAST(SUBSTR(bug, ${BY_HAND.length + 2}) AS INTEGER) END), 0)) FROM bugs`,
@@ -182,18 +186,21 @@ export class Reports {
       bug.last,
       at,
     )
-    const told = await this.tell(message, report, bug.reports)
-    if (told.ok) shown()
+    const number = this.nextNumber()
+    const told = await this.tell(message, report, number)
     if (!told.ok) return { status: 503 }
+    shown()
+    this.follow(`${report.bug}#${number}`, number)
+    await this.show(`${report.bug}#${number}`, report.title, report)
     // Reported again: it is to be looked into again. (The report is in: a mark that stays is no failure.)
     if (known?.message === message) await this.discord(`${channel}/messages/${message}/${DONE}`, 'DELETE').catch(() => {})
-    return { status: 200, number: bug.reports }
+    return { status: 200, number }
   }
 
   /** A report with no crash: a message of its own, named by what the player wrote. They used to share one message, where
    *  nobody saw the next ones come. */
   async writeByHand(report, channel, shown) {
-    const number = this.sql.exec('SELECT last FROM numbers WHERE name = ?', BY_HAND).toArray()[0].last + 1
+    const number = this.lastNumber() + 1
     const about = plain(report.said, 60)
     const title = about ? `Report ${number}: ${about}` : `Report ${number}, nothing written`
     const at = Math.floor(this.now() / 1000)
@@ -202,13 +209,27 @@ export class Reports {
     if (!posted.ok) return { status: 503 }
     // The number is on the screen: it is used, and the message known, whatever becomes of the rest.
     shown()
-    this.sql.exec('UPDATE numbers SET last = ? WHERE name = ?', number, BY_HAND)
+    this.nextNumber()
     const message = (await posted.json()).id
     this.sql.exec('INSERT OR REPLACE INTO bugs VALUES (?, ?, 1, ?, ?, ?, ?)', `${BY_HAND}-${number}`, message, title, bug.first, bug.last, at)
     const thread = await this.discord(`${channel}/messages/${message}/threads`, 'POST', { name: title, auto_archive_duration: 10080 })
     if (!thread.ok) return { status: 503 }
     const told = await this.tell(message, report, number)
-    return told.ok ? { status: 200, number } : { status: 503 }
+    if (!told.ok) return { status: 503 }
+    this.follow(`${BY_HAND}-${number}`, number)
+    await this.show(`${BY_HAND}-${number}`, title, report)
+    return { status: 200, number }
+  }
+
+  lastNumber() {
+    return this.sql.exec('SELECT last FROM numbers WHERE name = ?', BY_HAND).toArray()[0].last
+  }
+
+  /** The number of a report, with a crash or without: no other has it, so its player finds it. */
+  nextNumber() {
+    const number = this.lastNumber() + 1
+    this.sql.exec('UPDATE numbers SET last = ? WHERE name = ?', number, BY_HAND)
+    return number
   }
 
   /** One report, in the thread of `message`, with its log as a file. */
@@ -231,7 +252,7 @@ export class Reports {
       const entries = []
       for (const post of await answered.json()) {
         const sent = Math.floor(Date.parse(post.timestamp) / 1000)
-        if (!(sent > since)) continue
+        if (!(sent > since) || post.content?.startsWith(ANSWER)) continue
         const [file] = post.attachments ?? []
         let log = ''
         if (file && FILE.test(file.url)) {
@@ -245,13 +266,126 @@ export class Reports {
     return { status: 200, body: { bugs: said, more: Math.max(0, bugs.length - READ_BUGS) } }
   }
 
-  /** Marks a bug as looked into. */
-  async done(bug) {
+  /** The report in the forum every player reads (`CHANNEL_ANSWERS`), a post of its own: crashes of one name can be of
+   *  different causes. Never a failure of the report's: it is in the team's channel by now. */
+  async show(key, title, report) {
+    const forum = this.env.CHANNEL_ANSWERS ?? ''
+    if (!CHANNEL.test(forum)) return
+    try {
+      await this.post(forum, key, title, unnamed(report))
+    } catch (error) {
+      console.error(`shown: ${error?.name ?? 'error'}`)
+    }
+  }
+
+  /** The posts of a bug, or the one of a report (`<bug>#<number>`). */
+  postsOf(key) {
+    return this.sql.exec('SELECT bug, post FROM posts WHERE bug = ? OR SUBSTR(bug, 1, ?) = ?', key, key.length + 1, `${key}#`).toArray()
+  }
+
+  /** A report's post in the forum; undefined where Discord refuses. */
+  async post(forum, key, title, report) {
+    const body = new FormData()
+    const message = { content: opening(key, title, report), allowed_mentions: nobody }
+    body.set('payload_json', JSON.stringify({ name: topic(key, title, report.said), auto_archive_duration: 10080, applied_tags: await this.tags(forum, ['Looking into it']), message }))
+    if (report.log) body.set('files[0]', new Blob([report.log], { type: 'text/plain' }), 'log.txt')
+    const made = await this.discord(`${forum}/threads`, 'POST', body)
+    if (!made.ok) return undefined
+    const { id } = await made.json()
+    this.sql.exec('INSERT OR REPLACE INTO posts VALUES (?, ?)', key, id)
+    return id
+  }
+
+  /** The forum's tags of these names, for those it has. */
+  async tags(forum, names) {
+    const asked = await this.discord(forum, 'GET')
+    if (!asked.ok) return []
+    const there = (await asked.json()).available_tags ?? []
+    return names.flatMap(name => there.filter(tag => tag.name === name).slice(0, 1)).map(tag => tag.id)
+  }
+
+  /** Where we are with a report, with our answer if there is one: for its launcher, and in its post, by the tag alone (a new
+   *  title would write a line in the post each time). Of a bug, in all its reports that are not done with. */
+  async moveOn(key, say, state, version = '') {
+    this.sql.exec(
+      `UPDATE followed SET state = ?, version = ?, said = CASE ? WHEN '' THEN said ELSE ? END WHERE bug = ? OR (SUBSTR(bug, 1, ?) = ? AND state NOT IN (${DONE_WITH.map(() => '?').join()}))`,
+      state, version, say, say, key, key.length + 1, `${key}#`, ...DONE_WITH,
+    )
+    const forum = this.env.CHANNEL_ANSWERS
+    try {
+      const posts = this.postsOf(key)
+      if (!posts.length) return
+      const [now, over, states] = [await this.tags(forum, [state]), await this.tags(forum, DONE_WITH), await this.tags(forum, Object.keys(STATES))]
+      for (const { bug, post } of posts) {
+        const there = await this.discord(post, 'GET')
+        if (!there.ok) continue
+        const { applied_tags: tags = [] } = await there.json()
+        if (bug !== key && tags.some(tag => over.includes(tag))) continue
+        if (say) await this.discord(`${post}/messages`, 'POST', { content: `${ANSWER}\n${say}`, allowed_mentions: nobody })
+        await this.discord(post, 'PATCH', { archived: false, applied_tags: [...now, ...tags.filter(tag => !states.includes(tag))] })
+      }
+    } catch (error) {
+      console.error(`answer shown: ${error?.name ?? 'error'}`)
+    }
+  }
+
+  /** From now on its launcher can ask where we are with it (`followed`). */
+  follow(key, number) {
+    this.sql.exec("INSERT OR IGNORE INTO followed VALUES (?, ?, 'Looking into it', '', '')", key, number)
+  }
+
+  /** Where we are with the reports of these numbers: as the forum says it, to anybody. */
+  followed(numbers) {
+    const rows = this.sql.exec(`SELECT number, state, said, version FROM followed WHERE number IN (${numbers.map(() => '?').join()}) ORDER BY number`, ...numbers).toArray()
+    return rows.map(({ number, state, said, version }) => ({ number, state: STATES[state], ...(version && { version }), answer: said }))
+  }
+
+  /** A bug from before there was the forum: its reports are put there, with their logs and our answer. */
+  async copy(key) {
+    const [team, forum] = [this.env.CHANNEL_REPORTS ?? '', this.env.CHANNEL_ANSWERS ?? '']
+    if (!CHANNEL.test(team) || !CHANNEL.test(forum) || !this.env.DISCORD_BOT_TOKEN) return { status: 503 }
+    const bug = this.sql.exec('SELECT * FROM bugs WHERE bug = ?', key).toArray()[0]
+    if (!bug) return { status: 404 }
+    if (this.postsOf(key).length) return { status: 200 }
+    const thread = await this.discord(`${bug.message}/messages?limit=50`, 'GET')
+    if (!thread.ok) return { status: 503 }
+    let made = 0
+    for (const { content, attachments } of (await thread.json()).reverse()) {
+      if (!content) continue
+      if (content.startsWith(ANSWER)) {
+        await this.moveOn(key, content.slice(ANSWER.length).trim(), 'Answered')
+        continue
+      }
+      made += 1
+      const report = unnamed({ ...reportIn(content), log: await this.logOf(attachments) })
+      // (A crash's reports were counted within it: those numbers are others' too.)
+      if (!(await this.post(forum, byHand(key) ? key : `${key}#old-${made}`, bug.title, report))) return { status: 503 }
+    }
+    return { status: made ? 200 : 503 }
+  }
+
+  async logOf([file] = []) {
+    if (!file || !FILE.test(file.url)) return ''
+    const got = await this.send(file.url, { method: 'GET', headers: {} })
+    return got.ok ? (await got.text()).slice(-MAX_LOG) : ''
+  }
+
+  /** Marks a bug as looked into, with `say` in its thread first when there is something to say: a mark without the words
+   *  that go with it would tell the player nothing. */
+  async done(bug, said = '', state = 'Answered', version = '') {
+    // (In which version is what the player wants to know.)
+    const say = said || (state === 'Fixed' ? `Fixed in ${version}.` : '')
     const channel = this.env.CHANNEL_REPORTS ?? ''
     if (!CHANNEL.test(channel) || !this.env.DISCORD_BOT_TOKEN) return { status: 503 }
-    const known = this.sql.exec('SELECT message FROM bugs WHERE bug = ?', bug).toArray()[0]
+    const [name] = bug.split('#')
+    const known = this.sql.exec('SELECT message FROM bugs WHERE bug = ?', name).toArray()[0]
     if (!known) return { status: 404 }
+    if (say) {
+      const said = await this.discord(`${known.message}/messages`, 'POST', { content: `${ANSWER}\n${say}`, allowed_mentions: nobody })
+      if (!said.ok) return { status: said.status === 404 ? 404 : 503 }
+    }
     const marked = await this.discord(`${channel}/messages/${known.message}/${DONE}`, 'PUT')
+    await this.moveOn(bug, say, state, version)
     return { status: marked.ok ? 200 : 503 }
   }
 
@@ -270,6 +404,75 @@ export class Reports {
 }
 
 const nobody = { parse: [] }
+/** Words that are nobody's name, in a path or a log. */
+const NOBODY = /^(?:admin|administrat(?:eu|o)r|all users|default(?: user)?|deck|desktop|game|gam(?:er|ing)|home|leonida|mandy|owner|player|public|steam|user|users|utilisateur|windows|<\w+>)$/i
+
+/** `text` for the channel everybody reads. The launcher takes the names, the folders and the addresses out before a report
+ *  leaves; whatever account's folder one still names has its name taken out here, wherever it stands. */
+export function withoutNames(text) {
+  const names = new Set()
+  let out = text.replace(/((?:\b[a-z]:)?[\\/]+(?:users|home|documents and settings)[\\/]+)([^\\/\r\n"'`<>|:*?]{1,64})/gi, (whole, before, name) => {
+    if (NOBODY.test(name.trim())) return whole
+    names.add(name.trim())
+    return `${before}<user>`
+  })
+  for (const name of names) {
+    if (name.length < 3) continue
+    const said = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    out = out.replace(new RegExp(`(?<![\\p{L}\\p{N}])${said}(?![\\p{L}\\p{N}])`, 'giu'), '<user>')
+  }
+  return out.replace(/[\w.+-]{1,64}@[\w-]{1,64}(?:\.[\w-]{1,64}){1,4}/g, '<address>')
+}
+
+/** What a report of the thread says, read back (`entry`). */
+function reportIn(content) {
+  const blocks = [...content.matchAll(/```\n([^`]*)\n```/g)].map(found => found[1])
+  const pc = blocks.findLast(block => /^(?:System|GPU): /m.test(block)) ?? ''
+  const [, version = '', reply = ''] = /^\*\*#\d+\*\* · ([\d.]+)(?: · answer to `([^`]*)`)?/.exec(content) ?? []
+  return { version, reply, said: blocks.find(block => block !== pc) ?? '', pc }
+}
+
+/** Where we are with a report: the forum's tags, and what the launcher is told. `Looking into it`: the
+ *  cause is searched; `In dev`: it is being corrected; `Fixed`: a correction was made, and the version it comes with is said; `Answered`: there was
+ *  nothing to correct. */
+export const STATES = { 'Looking into it': 'looking', 'In dev': 'dev', Fixed: 'fixed', Answered: 'answered' }
+const DONE_WITH = ['Fixed', 'Answered']
+
+/** Words somebody sent, as they are: a link is shown, not to be followed, and Discord makes nothing of the rest. */
+const asIs = text => text.split(/(\b[a-z][a-z0-9+.-]*:\/\/\S+)/i).map((part, i) => (i % 2 ? `\`${part}\`` : part.replace(/[\\*_~|>#[\]()<:@-]/g, '\\$&'))).join('')
+
+/** What happened, in words for a player: the launcher's own name of it is for us, and stands under it. */
+const HAPPENED = [
+  [/Graphics device lost/, 'The graphics card stopped responding'],
+  [/Crash 0x/, 'The game crashed'],
+  [/Panic in/, 'Mandy stopped on an error'],
+  [/^/, 'The game stopped by itself'],
+]
+
+const byHand = key => key.startsWith(`${BY_HAND}-`)
+/** The number a report's player was given, by the key of its post. */
+const numberOf = key => new RegExp(`^(?:${BY_HAND}-|[^#]+#)(\\d+)$`).exec(key)?.[1]
+
+/** The title of a report's post: its number and the player's own words, or what happened. */
+export function topic(key, title, said) {
+  const early = title.startsWith('Preparing shaders: ') ? ' while preparing the shaders' : ''
+  const words = withoutNames(plain(said, 80)) || (byHand(key) ? 'Report' : `${HAPPENED.find(([form]) => form.test(title))[1]}${early}`)
+  const number = numberOf(key)
+  return plain(number ? `#${number} ${words}` : words, 95)
+}
+
+/** The first message of a report's post: the player's words, what from, then the PC, as they sent them. */
+export function opening(key, title, { version, said, pc, reply }) {
+  const facts = [`Mandy ${version}`, reply && `sent by ${asIs(reply)}`, !byHand(key) && asIs(plain(withoutNames(title), 90))].filter(Boolean).join(' · ')
+  const written = words => [words || '*Nothing written.*', `-# ${facts}`, pc && `\`\`\`\n${pc}\n\`\`\``].filter(Boolean).join('\n')
+  const message = written(asIs(said))
+  return message.length <= 2000 ? message : written(`\`\`\`\n${said}\n\`\`\``).slice(0, 2000)
+}
+
+const unnamed = report => ({ ...report, said: withoutNames(report.said), pc: withoutNames(report.pc), log: withoutNames(report.log) })
+
+/** How an answer of ours starts in a bug's thread: it is no report, and is not read back as one. */
+export const ANSWER = '**From the team**'
 /** On a bug's message once somebody looked into it; gone when it is reported again. */
 const DONE = `reactions/${encodeURIComponent('✅')}/@me`
 

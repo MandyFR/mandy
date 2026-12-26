@@ -126,7 +126,7 @@ const action = (key: Extract<OwnSource, { kind: 'action' }>['key']): OwnSource =
 /** Frame generation reads Off for `default` (the setting's default) and for an explicit `off`. */
 const FRAME_GENERATION_OFF: DimCondition = { id: 'frame_generation', is: ['default', 'off'] }
 const UPSCALER_OFF: DimCondition = { id: 'upscaler', is: 'off' }
-const NOT_DLSS: DimCondition = { id: 'upscaler', is: ['off', 'fsr'] }
+const NOT_DLSS: DimCondition = { id: 'upscaler', is: ['off', 'fsr', 'xess'] }
 const RECONSTRUCTION_OFF: DimCondition = { id: 'dlss_rr', is: ['default', 'off'] }
 const MOTION_BLUR_OFF: DimCondition = { id: 'motion_blur', is: 'off' }
 
@@ -286,6 +286,8 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         hint: 'settings.paths.skipIntro.hint',
       }),
       row('trainer', setting('trainer'), 'switch'),
+      // The add-on of the Ultimate Edition, for those who own it: nothing offline can tell, so it is theirs to say.
+      row('ultimate_edition', setting('ultimate_edition'), 'switch'),
     ]),
     section('driver', 'settings.paths.section.driver', [
       own('nvProfile', action('nvProfile'), 'button', {

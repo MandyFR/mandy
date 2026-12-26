@@ -7676,7 +7676,7 @@ impl<'a> Lower<'a> {
         super::float_counts::legacy_product();
         match super::passes::fast_math() {
             super::passes::FastMath::Exact => legacy_product_in(&mut self.s, c, a, b),
-            super::passes::FastMath::Flm3 => self.legacy_mul_of_finite(a, b, guard),
+            super::passes::FastMath::Flm3 | super::passes::FastMath::Stored => self.legacy_mul_of_finite(a, b, guard),
             super::passes::FastMath::Full => self.legacy_mul_of_host(a, b),
         }
     }
@@ -22509,6 +22509,39 @@ mod legacy_mul_tests {
             assert_eq!(exact[SELECT], 1, "{exact:?}");
             assert_eq!(dxil, lowered(Some(true), &body).1);
         }
+    }
+
+    /// `LEONIDA_FAST_MATH=stored`: a texel keeps the zero test of a product, on both factors where
+    /// both may be one, also where it comes through a join, which is empty while the product is
+    /// lowered; a root constant through the same join keeps none.
+    #[test]
+    fn a_product_of_what_memory_held_keeps_its_zero_test_through_a_join() {
+        const TEXEL: u8 = 7;
+        // v6 = v2; if (s0 != 0) v6 = <vgpr>; v0 = v6 * <other>
+        let joined = |vgpr: u8, other: u8| {
+            [
+                0xBF06_8000, // s_cmp_eq_u32 s0, 0
+                vop1(0x001, 6, V + 2),
+                0xBF85_0001, // s_cbranch_scc1 +1
+                vop1(0x001, 6, V + u16::from(vgpr)),
+                vop2(MUL_LEGACY, 0, other, V + 6),
+            ]
+        };
+        let tests = |mode, body: &[u32]| with(|| in_mode(mode, body)).1.zero_tests;
+        for (body, stored) in [
+            (joined(TEXEL, 4), 1),
+            (joined(TEXEL, TEXEL), 1),
+            (joined(3, 4), 0),
+            (joined(3, TEXEL), 1),
+        ] {
+            assert_eq!((tests(FastMath::Flm3, &body), tests(FastMath::Stored, &body)), (0, stored), "{body:08x?}");
+        }
+        // Both factors may be infinite: the test asks both (the lesser of their absolute values).
+        let least = |body: &[u32]| {
+            let names = super::int_image_load_tests::dxil_names(&in_mode(FastMath::Stored, body).1);
+            names.iter().any(|n| n == "dx.op.binary.f32")
+        };
+        assert!(least(&joined(TEXEL, TEXEL)) && !least(&joined(3, 4)));
     }
 
     /// A program with a float class test: the product the test reads keeps its zero test, the one

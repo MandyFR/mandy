@@ -136,6 +136,7 @@ export async function bootStores(stores: Stores): Promise<void> {
     quiet(findGame(stores))
     quiet(stores.update.check())
     quiet(stores.message.start())
+    quiet(stores.report.follow(true))
   }
   const runtimes = stores.runtimes.refresh()
   if (!installing) {

@@ -1,0 +1,21 @@
+# Made by ../make-release-linux.sh, which gives the version and the folder with the package's files.
+pkgname=mandy
+pkgver=${MANDY_VERSION:?}
+pkgrel=1
+pkgdesc="Launcher and runtime of Mandy, a compatibility layer for your own copy of the game (holds no game files)"
+arch=(x86_64)
+license=(GPL-3.0-or-later)
+depends=(webkit2gtk-4.1 gtk3 libsoup3 dbus gcc-libs python tar xdg-utils hicolor-icon-theme)
+optdepends=(
+  'umu-launcher: used instead of the one the launcher downloads'
+  'gst-plugins-good: the video behind the PLAY page'
+  'gst-libav: the video behind the PLAY page'
+  'vulkan-tools: the card and its driver in PC Setup'
+  'gamemode: the GameMode option'
+  'polkit: the one-click fixes of PC Setup'
+)
+options=(!strip !debug)
+
+package() {
+  cp -r "${MANDY_ROOT:?}/." "$pkgdir/"
+}

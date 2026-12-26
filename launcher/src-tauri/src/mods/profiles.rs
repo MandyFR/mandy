@@ -17,7 +17,7 @@ use anyhow::{Context, Result, ensure};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use super::switch::{Moves, RollbackFailed, apply, scan, step};
+use super::switch::{Moves, RollbackFailed, all, apply, step};
 
 const NAME: &str = "Choose a name of 1 to 40 characters.";
 const DUPLICATE: &str = "There is already a profile of that name.";
@@ -127,7 +127,7 @@ fn plan(dir: &Path, target: Option<&Selection>) -> Result<(Selection, Moves)> {
         Some(profile) => profile.folders.get(dir),
     };
     let active = current.folders.entry(dir.to_owned()).or_default();
-    for entry in scan(dir)? {
+    for entry in all(dir)? {
         let key = entry.name.to_lowercase();
         let enable = saved.map_or(entry.enabled, |saved| saved.contains(&key));
         moves.extend(step(dir, &entry, enable)?);
@@ -228,7 +228,7 @@ pub fn edit(base: &Path, dir: &Path, action: Action, active: &str) -> Result<()>
 
 #[cfg(test)]
 mod tests {
-    use super::super::switch::{move_file, set};
+    use super::super::switch::{move_file, scan, set};
     use super::*;
 
     /// An action on the active profile, as the window sends it.

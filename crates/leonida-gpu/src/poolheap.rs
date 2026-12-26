@@ -2295,8 +2295,10 @@ fn lay_out_with(
             continue;
         }
         let mut heap: Option<ID3D12Heap> = None;
+        let before = crate::demoted::before(&host.device);
         // SAFETY: plain creation.
         let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+        crate::demoted::made(&host.device, before, desc.SizeInBytes);
         let Some(heap) = made.as_ref().ok().and(heap) else {
             tracing::warn!(
                 error = ?made.err(),

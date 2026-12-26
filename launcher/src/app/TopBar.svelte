@@ -153,14 +153,16 @@
     <button
       type="button"
       class="link"
-      title={t('setup.help.report')}
-      aria-label={t('setup.help.report')}
+      title={t(stores.report.news > 0 ? 'report.news' : 'setup.help.report')}
+      aria-label={t(stores.report.news > 0 ? 'report.news' : 'setup.help.report')}
       onclick={() => void stores.report.show(null)}
     >
-      {t('top.bug')}
+      {t('top.bug')}{#if stores.report.news > 0}<span class="n" data-testid="report-news">
+          {stores.report.news}
+        </span>{/if}
     </button>
-    <!-- PLAY says its state and the version here; the other pages have them at their foot, beside PLAY. -->
-    {#if page === 'play'}<StatusChip />{/if}
+    <!-- PLAY's headline says its state: here its dot, beside the version. The other pages have both at their foot. -->
+    {#if page === 'play'}<StatusChip dot />{/if}
     <UpdatePill version={page === 'play'} />
     <!-- Apart from the rest: a press meant for the news or the update must not close the window. -->
     <div class="window"><WindowButtons /></div>
@@ -307,9 +309,10 @@
     min-width: min-content;
     white-space: nowrap;
     margin-left: auto;
+    padding-left: 20px;
     display: flex;
     align-items: center;
-    gap: clamp(4px, calc(2 * var(--hundredth) - 13px), 14px);
+    gap: clamp(4px, calc(2 * var(--hundredth) - 7px), 18px);
     height: 100%;
   }
   .right > :global(*) {
@@ -331,10 +334,10 @@
     transition: color var(--dur-button) ease;
   }
   .long .tabs button {
-    padding: 0 clamp(3px, calc(3.2 * var(--hundredth) - 28.5px), 14px);
+    padding: 0 clamp(3px, calc(3.2 * var(--hundredth) - 26px), 14px);
   }
   .long .right {
-    gap: clamp(4px, calc(2.8 * var(--hundredth) - 24px), 14px);
+    gap: clamp(4px, calc(2.8 * var(--hundredth) - 17px), 18px);
   }
   .long .link {
     padding: 4px;

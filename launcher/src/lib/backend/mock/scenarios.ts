@@ -14,6 +14,7 @@ import type {
   ProcessStatus,
   SavesAnswer,
   SaveSource,
+  MyReport,
   SentReport,
   SetupCheck,
   StartCheck,
@@ -43,6 +44,7 @@ export const SCENARIO_NAMES = [
   'failed',
   'card-hung',
   'card-compiler',
+  'card-driver',
   'card-refused',
   'none-generated',
   'files-missing',
@@ -72,6 +74,7 @@ export const SCENARIO_NAMES = [
   'message-and-news',
   'report-many',
   'report-offline',
+  'my-reports',
 ] as const
 
 export type ScenarioName = (typeof SCENARIO_NAMES)[number]
@@ -104,6 +107,8 @@ export interface Scenario {
   message: TeamMessage | null
   /** What the relay says to a report. Nothing leaves a mock. */
   sent: SentReport
+  /** The reports this player sent. */
+  myReports: MyReport[]
   checks: SetupCheck[]
   hardware: Hardware
   stats: LauncherStats
@@ -506,6 +511,12 @@ const busyScript: StatusStep[] = [
   })),
 ]
 
+const hoursAgo = (hours: number): number => Math.floor(Date.now() / 1000) - hours * 3600
+
+function myReport(number: number, about: string, more: Partial<MyReport>): MyReport {
+  return { number, about, sentAt: 0, crash: false, state: 'looking', version: '', answer: '', news: false, ...more }
+}
+
 function scenario(overrides: Partial<Scenario>): Scenario {
   return {
     bootstrap: bootstrap(sampleConfig),
@@ -516,6 +527,7 @@ function scenario(overrides: Partial<Scenario>): Scenario {
     givenZip: officialZip,
     message: null,
     sent: { kind: 'sent', number: 3 },
+    myReports: [],
     checks: okChecks,
     hardware,
     stats: readyStats,
@@ -673,6 +685,7 @@ export const scenarios: Record<ScenarioName, Scenario> = {
   'none-generated': scenario(endedWith({ failed: false, reason: null, message: 'Play finished', generatedNone: true })),
   'card-hung': scenario({ ...endedWith({ removed: 'DXGI_ERROR_DEVICE_HUNG (0x887A0006)' }), hardware: arc12 }),
   'card-compiler': scenario(endedWith({ reason: 'access_violation', nvidiaCompiler: true })),
+  'card-driver': scenario(endedWith({ reason: 'access_violation', driver: 'nvgpucomp64.dll' })),
   'card-refused': scenario(refusedCard),
   'files-missing': scenario({
     startCheck: { ...clearStart, missing: ['audio.rpf', 'data/ttdb/ui/ttdb_ui.ttpf', 'levels.rpf'], missingCount: 4 },
@@ -751,4 +764,23 @@ export const scenarios: Record<ScenarioName, Scenario> = {
   'message-and-news': scenario({ bootstrap: updated, message }),
   'report-many': scenario({ ...crashed, sent: { kind: 'many' } }),
   'report-offline': scenario({ ...crashed, sent: { kind: 'failed' } }),
+  'my-reports': scenario({
+    myReports: [
+      myReport(21, 'I was driving at night and all of a sudden, it crashed', { crash: true, sentAt: hoursAgo(1) }),
+      myReport(18, 'the reflections on the cars flicker when I turn', { state: 'dev', sentAt: hoursAgo(9) }),
+      myReport(16, 'shadows are too dark, especially when you go under a roof', {
+        state: 'fixed',
+        version: '2.2.2',
+        news: true,
+        sentAt: hoursAgo(26),
+        answer:
+          'Found and fixed: one of our shaders takes the light under roofs down to black on some cards.\n\nUntil then, put this under **Settings**, Advanced, **Options passed to the game**:\n`LEONIDA_SAMPLE_OPTION=1`',
+      }),
+      myReport(12, '', {
+        state: 'answered',
+        sentAt: hoursAgo(50),
+        answer: 'Your card is full. Lower the textures one step.',
+      }),
+    ],
+  }),
 }

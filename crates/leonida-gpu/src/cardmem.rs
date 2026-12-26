@@ -567,6 +567,12 @@ pub fn has_room() -> bool {
     figures_held().is_some_and(|f| f.used <= f.target())
 }
 
+/// The bytes in use on the card and those it is to stay under, by a look of less than a second ago and without
+/// waiting: `None` where that is not known just now. For a number that grows with the room (`leonida_hle` `settings`).
+pub fn use_and_target() -> Option<(u64, u64)> {
+    figures_held().map(|f| (f.used, f.target()))
+}
+
 /// The texture detail the player asked for (`leonida_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
 /// streamed texture is asked for, 0 to 2. The title's own band choice is
@@ -983,6 +989,9 @@ fn budget_why(f: &Figures) -> String {
 // card from 60 to 95 s at equal fps; an RTX 4060 in 1440p, which did not go
 // past its budget, 120 MB less, at 13.95 fps against 14.75 without (one run
 // each: whether that is a loss is not settled).
+// A heap is one piece of the card's memory to Windows: on a nearly full card one of
+// 32 MB finds no hole and lies in the PC's memory with hundreds of MB free
+// (`crate::demoted`), so 8 and 4 can be asked for as well, not measured in the game.
 
 /// From this dedicated memory (2 GiB, in MiB) a card gets the small-card
 /// defaults: most integrated GPUs report 128 to 512 MiB.
@@ -993,7 +1002,7 @@ pub(crate) const SMALL_DEFAULTS_MAX_MB: u64 = 8704;
 /// The textures' heap size on a small card, in MiB.
 const SMALL_TEXHEAP_BLOCK_MB: u64 = 32;
 /// The words `LEONIDA_TEXHEAP_BLOCK_MB` takes.
-const TEXHEAP_BLOCK_WORDS: [&str; 4] = ["16", "32", "64", "128"];
+const TEXHEAP_BLOCK_WORDS: [&str; 6] = ["4", "8", "16", "32", "64", "128"];
 
 /// Why a heap setting has its value (the start-up INFO line).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1263,7 +1272,15 @@ mod heap_defaults_tests {
         }
     }
 
-    /// A heap size that is none of 16, 32, 64 or 128 is left to the card.
+    /// The smaller heaps for a full card, where asked for: no card takes them by itself.
+    #[test]
+    fn small_blocks_only_where_asked_for() {
+        assert_eq!(chosen(Some("8"), None, card(8 * GB)), (8, DefaultWhy::Explicit, SpareTrim::Card, DefaultWhy::SmallCard));
+        assert_eq!(chosen(Some("4"), None, card(6 * GB)).0, 4);
+        assert_eq!(chosen(None, None, card(6 * GB)).0, 32);
+    }
+
+    /// A heap size that is none of 4, 8, 16, 32, 64 or 128 is left to the card.
     #[test]
     fn a_block_word_not_known_is_left_to_the_card() {
         for wrong in ["0", "48", "big", ""] {

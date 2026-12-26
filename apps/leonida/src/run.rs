@@ -215,6 +215,8 @@ pub fn run(
     // Every thread's stack when the title stops for good (the stall observer).
     leonida_hle::modules::d3d12x::stacks_at_stall(leonida_loader::dump_stacks);
     script_guard(&hash, image.base());
+    fault_guard(&hash, image.base());
+    leonida_hle::modules::d3d12x::notices_from(guards_notice);
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
@@ -226,6 +228,11 @@ pub fn run(
     crate::constant_room::install(&hash, image.base());
     crate::child_guard::install(&hash, image.base());
     crate::late_unsubscribe::install(&hash, image.base());
+    crate::slot_pools::install(&hash, image.base());
+    crate::list_search::install(&hash, image.base());
+    crate::late_mark::install(&hash, image.base());
+    crate::broken_halves::install(&hash, image.base());
+    crate::script_end::install(&hash, image.base());
     crate::record_sets::install(&hash, image.base());
     crate::water_order::install(&hash, image.base());
     crate::occlusion_stats::install(&hash, image.base());
@@ -345,11 +352,35 @@ fn script_guard(hash: &str, base: usize) {
     if !leonida_core::switch::on_by_default("LEONIDA_SCRIPT_GUARD") {
         tracing::info!("script guard: off (LEONIDA_SCRIPT_GUARD)");
     } else if leonida_loader::enable_script_guard(hash, base) {
-        leonida_hle::modules::d3d12x::notices_from(leonida_loader::script_guard_notice);
         tracing::info!("script guard: on, for two known crashes of the story's missions");
     } else {
         tracing::info!("script guard: none for this build");
     }
+}
+
+/// `LEONIDA_FAULT_GUARD` (on): places of the title that read through nothing go on with the title's own answer for it.
+fn fault_guard(hash: &str, base: usize) {
+    if !leonida_core::switch::on_by_default("LEONIDA_FAULT_GUARD") {
+        tracing::info!("fault guard: off (LEONIDA_FAULT_GUARD)");
+        return;
+    }
+    let skip = std::env::var("LEONIDA_FAULT_GUARD_SKIP").unwrap_or_default();
+    let (on, unknown) = leonida_loader::enable_title_faults(hash, base, &skip);
+    if !unknown.is_empty() {
+        tracing::warn!("fault guard: LEONIDA_FAULT_GUARD_SKIP names no place {}", unknown.join(", "));
+    }
+    if on {
+        tracing::info!(left_alone = skip, "fault guard: on, for known crashes of the title's own code");
+    } else {
+        tracing::info!("fault guard: none for this build");
+    }
+}
+
+/// What the guards have to say; where they act they only count.
+fn guards_notice() -> Option<String> {
+    let said = [leonida_loader::script_guard_notice(), leonida_loader::title_fault_notice(), crate::list_search::notice()];
+    let said: Vec<String> = said.into_iter().flatten().collect();
+    (!said.is_empty()).then(|| said.join("; "))
 }
 
 /// The title's caches as the game uses them, set before the title starts:
@@ -638,10 +669,11 @@ fn bvh_builder(image: &leonida_loader::LoadedImage, hash: &str) -> Result<()> {
 }
 
 /// Unless `LEONIDA_UPSCALER=off` (or `0`): the title's FidelityFX upscaler is answered
-/// by DLSS, FSR or DittoSR (`leonida_gpu::dlss`, `leonida_gpu::fsr`): the four
+/// by DLSS, FSR, DittoSR or XeSS (`leonida_gpu::dlss`, `leonida_gpu::fsr`): the four
 /// FidelityFX imports go to the layer and the title's upscaler pick is
 /// detoured to the FidelityFX path. Everything is checked first (the build's
-/// hooks, the imports, NGX, AMD's runtime and DittoSR's on the host device);
+/// hooks, the imports, NGX, AMD's runtime and DittoSR's on the host device,
+/// and Intel's library where XeSS is the one asked for);
 /// each one missing is said, and with none the title is left as it is.
 fn dlss(hash: &str, image: &leonida_loader::LoadedImage) -> Result<()> {
     use leonida_hle::dlss;
@@ -678,11 +710,13 @@ fn dlss(hash: &str, image: &leonida_loader::LoadedImage) -> Result<()> {
     // Each upscaler readied by itself: one missing leaves the other.
     let mut ready = false;
     let (amd, ditto) = (leonida_hle::ffx::Library::Amd, leonida_hle::ffx::Library::Ditto);
-    for (upscaler, name, prepared) in [
+    let prepared = [
         (dlss::DLSS, "DLSS", dlss::prepare()),
         (dlss::FSR, "FSR", leonida_hle::fsr::prepare(amd)),
         (dlss::DITTO, "DittoSR", leonida_hle::fsr::prepare(ditto)),
-    ] {
+    ];
+    let xess = dlss::prepare_xess().map(|prepared| (dlss::XESS, "XeSS", prepared));
+    for (upscaler, name, prepared) in prepared.into_iter().chain(xess) {
         match prepared {
             Ok(line) => {
                 println!("dlss           {name}: {line}");
@@ -695,7 +729,7 @@ fn dlss(hash: &str, image: &leonida_loader::LoadedImage) -> Result<()> {
         }
     }
     if !ready {
-        not_used("neither DLSS, FSR nor DittoSR is there");
+        not_used("none of DLSS, FSR, DittoSR and XeSS is there");
         // #4191: frame generation goes by the layer's upscaler, and the menu
         // still takes it; said here, with what an UPDATE package alone lacks.
         println!("dlss           no frame generation in this run either: it goes by the layer's upscaler");

@@ -347,19 +347,37 @@ fn invites(line: &str) -> String {
 /// What stands before a path: the start of a line, a space or a mark, or a word and its colon (not a drive's letter).
 const BEFORE: &str = r"(^|[\s\x22'`=(\[{<|,;]|\w\w:)";
 
-/// The device prefixes and namespaces Windows puts in front of a path, written as an ordinary path: `\\?\C:\...` and
-/// `\??\C:\...` become `C:\...`, `\\?\UNC\server\share\...` becomes `\\server\share\...`, and a volume of
-/// `\Device\` becomes `<folder>` so its folders go with the others. A path written as code has each bar twice.
+/// The device prefixes and namespaces Windows puts in front of a path, written as an ordinary path: `\\?\C:\...`,
+/// `\??\C:\...` and `\GLOBALROOT\??\C:\...` become `C:\...`, `\\?\UNC\server\share\...` becomes
+/// `\\server\share\...`, and a volume of `\Device\` or `\HarddiskVolume3` becomes `<folder>` so its folders go with
+/// the others. A path written as code has each bar twice.
 fn unwrap_device_paths(line: &str) -> String {
-    static RULES: LazyLock<[(Regex, &str); 5]> = LazyLock::new(|| {
+    static RULES: LazyLock<[(Regex, &str); 10]> = LazyLock::new(|| {
         let after = |pattern: &str| compiled(&format!("(?i){BEFORE}{pattern}"));
         [
             (after(r"\\+(?:\?\??|\.|GLOBAL\?\?)\\+UNC\\+"), r"${1}\\"),
             (after(r"(?:\\+(?:\?\??|GLOBAL\?\?)|\\\\+\.)\\+"), "${1}"),
             (after(r"\\*GLOBALROOT\\+"), r"${1}\"),
+            // A share behind `\DosDevices\`, with or without `\??\` after it, goes straight to `\\server\share`.
+            (after(r"\\*DosDevices\\+(?:\?\?\\+)?UNC\\+"), r"${1}\\"),
+            // `\DosDevices\??\C:\...`: both prefixes go, so no bare `??\` is left to hide the drive.
+            (after(r"\\*DosDevices\\+(?:\?\?\\+)"), "${1}"),
             (after(r"\\*DosDevices\\+"), "${1}"),
+            // What `\GLOBALROOT\` before it left of `\??\UNC\...`: a share gets its two bars back, a drive loses
+            // the `\??\`. Without this, `\??\` went and left `UNC\...` with no bars for the UNC rule to match.
+            (after(r"\\+\?\?\\+UNC\\+"), r"${1}\\"),
+            (after(r"\\+UNC\\+"), r"${1}\\"),
+            (after(r"\\+\?\?\\+"), "${1}"),
             // A device such as `\Device\HarddiskVolume3` stands for a drive: its folders go, its file name stays.
-            (after(r"(?:\\*Volume\{[^}]+\}|\\+Device\\+[^\\/\s\x22<>|*?:]+)"), "${1}<folder>"),
+            // `\\?\`, `\\.\`, `\??\`, `\GLOBALROOT\` and `\DosDevices\` before it are gone by now, leaving
+            // `Device\CdRom0` with no bar; that is the device namespace in capitals. `DXGI device\buffer` is prose,
+            // and a device class with a number is taken in either case.
+            (
+                after(
+                    r"(?:\\*Volume\{[^}]+\}|\\+Device\\+[^\\/\s\x22<>|*?:]+|(?-i:Device)\\+[A-Z][^\\/\s\x22<>|*?:]*|Device\\+[A-Za-z]+\d+[\\/]|\\*HarddiskVolume\d+)",
+                ),
+                "${1}<folder>",
+            ),
         ]
     });
     RULES.iter().fold(line.to_owned(), |line, (pattern, instead)| pattern.replace_all(&line, *instead).into_owned())
@@ -372,6 +390,11 @@ fn paths(line: &str) -> String {
     static DRIVE: LazyLock<Regex> = LazyLock::new(|| compiled(r"(?:\b[A-Za-z]:|<folder>)[\\/]"));
     static SHARE: LazyLock<Regex> =
         LazyLock::new(|| compiled(&format!(r"{BEFORE}\\\\+[\w$-][^\\/\x22<>|*?:\t]*[\\/][^\x22<>|*?:\t]*")));
+    // `//server/share/...`, as some programs write a path. It stands at the start of a line or after a mark, never
+    // after a word and its colon: the `//` of `https://` is the URL's, not a share's.
+    static SLASH_SHARE: LazyLock<Regex> = LazyLock::new(|| {
+        compiled(r"(^|[\s\x22'`=(\[{<|,;])//+[\w$-][^\\/\x22<>|*?:\t]*[\\/][^\x22<>|*?:\t]*")
+    });
     static SYSTEM: LazyLock<Regex> =
         LazyLock::new(|| compiled(r"(?i)^(?:[a-z]:)?[\\/]+(?:windows|program files(?: \(x86\))?)[\\/]"));
     // A path rooted on the current drive: `\Users\Alice\x.log`, `\Windows\a.dll`.
@@ -409,6 +432,13 @@ fn paths(line: &str) -> String {
     let line = out;
     let line = SHARE.replace_all(&line, |found: &Captures| {
         format!("{}{}", &found[1], file(found[0].strip_prefix(&found[1]).unwrap_or(&found[0])))
+    });
+    let line = SLASH_SHARE.replace_all(&line, |found: &Captures| {
+        format!(
+            "{}{}",
+            &found[1],
+            file(found[0].strip_prefix(&found[1]).unwrap_or(&found[0]))
+        )
     });
     let line = ROOTED.replace_all(&line, |found: &Captures| {
         let path = found[0].strip_prefix(&found[1]).unwrap_or(&found[0]);
@@ -653,6 +683,155 @@ mod tests {
         ]);
     }
 
+    /// `\GLOBALROOT\??\C:\...` names a drive like `\??\C:\...`: what is left of `\??\` must not hide it.
+    #[test]
+    fn globalroot_paths_before_a_drive_are_unwrapped() {
+        all(&[
+            (
+                r"shader cache: \GLOBALROOT\??\C:\Users\Alice\AppData\Local\Mandy\cache\dx.bin missing",
+                r"shader cache: <folder>\dx.bin missing",
+            ),
+            (
+                r"\GLOBALROOT\??\C:\Users\Alice\AppData\Roaming\Mandy",
+                r"<folder>",
+            ),
+            (
+                r#""\\GLOBALROOT\\??\\C:\\Users\\Alice\\x.ini""#,
+                r#""<folder>\x.ini""#,
+            ),
+            // Controls: an ordinary drive path, and the forms `\??\C:\...` already knew.
+            (
+                r"shader cache: C:\Users\Alice\AppData\Local\Mandy\cache\dx.bin missing",
+                r"shader cache: <folder>\dx.bin missing",
+            ),
+            (r"\??\C:\Users\Alice\AppData\Local\x.log", r"<folder>\x.log"),
+            (
+                r"\GLOBALROOT\Device\HarddiskVolume3\Users\Alice\secret.ini",
+                r"<folder>\secret.ini",
+            ),
+        ]);
+    }
+
+    /// A volume named by number, after a device prefix or without one, hides the folders of a drive as `\Device\` does.
+    #[test]
+    fn harddisk_volume_numbers_stand_for_a_drive() {
+        all(&[
+            (r"\\?\HarddiskVolume3\Users\Alice\x.ini", r"<folder>\x.ini"),
+            (r"\\.\HarddiskVolume3\Users\Alice\x.ini", r"<folder>\x.ini"),
+            (r"\??\HarddiskVolume3\Users\Alice\x.ini", r"<folder>\x.ini"),
+            (r"\\?\HarddiskVolume10\Users\Alice\x.ini", r"<folder>\x.ini"),
+            (
+                r"\GLOBALROOT\??\HarddiskVolume3\Users\Alice\x.ini",
+                r"<folder>\x.ini",
+            ),
+            // Controls: the device name itself still stands for a drive, and ordinary paths still go.
+            (
+                r"\Device\HarddiskVolume3\Users\Alice\secret.ini",
+                r"<folder>\secret.ini",
+            ),
+            (r"C:\Users\Alice\x.ini", r"<folder>\x.ini"),
+        ]);
+    }
+
+    /// `\Device\HarddiskVolume3` behind a prefix that is stripped first: what is left has no leading bar to match.
+    #[test]
+    fn device_volumes_behind_a_stripped_prefix_stand_for_a_drive() {
+        all(&[
+            (
+                r"\\?\Device\HarddiskVolume3\Users\Alice\x.ini",
+                r"<folder>\x.ini",
+            ),
+            (
+                r"\\.\Device\HarddiskVolume3\Users\Alice\x.ini",
+                r"<folder>\x.ini",
+            ),
+            (
+                r"\??\Device\HarddiskVolume3\Users\Alice\x.ini",
+                r"<folder>\x.ini",
+            ),
+            (
+                r"\\?\Device\HarddiskVolume12\Users\Alice\x.ini",
+                r"<folder>\x.ini",
+            ),
+            (
+                r"error: \\?\Device\HarddiskVolume3\Users\Alice\x.ini",
+                r"error: <folder>\x.ini",
+            ),
+            (
+                r#"path="\\\\?\\Device\\HarddiskVolume3\\Users\\Alice\\x.ini""#,
+                r#"path="<folder>\x.ini""#,
+            ),
+            // Controls: with `GLOBALROOT` in front, without a prefix, a named volume and a URL keep their behaviour.
+            (
+                r"\\?\GLOBALROOT\Device\HarddiskVolume3\Users\Alice\x.ini",
+                r"<folder>\x.ini",
+            ),
+            (
+                r"\GLOBALROOT\Device\HarddiskVolume3\Users\Alice\x.ini",
+                r"<folder>\x.ini",
+            ),
+            (
+                r"\Device\HarddiskVolume3\Users\Alice\x.ini",
+                r"<folder>\x.ini",
+            ),
+            (
+                r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\Users\Alice\x.ini",
+                r"<folder>\x.ini",
+            ),
+            (
+                "https://example.org/users/Alice/x.ini",
+                "https://example.org/users/Alice/x.ini",
+            ),
+            (r"\\?\C:\Users\Alice\x.ini", r"<folder>\x.ini"),
+        ]);
+    }
+
+    /// A share written with forward slashes is a share too; the `//` of a URL is not.
+    #[test]
+    fn forward_slash_shares_are_taken_out_but_urls_are_not() {
+        all(&[
+            (r"//fileserver/share/Alice/x.ini", r"<folder>\x.ini"),
+            (
+                r"see //fileserver/share/Alice/x.ini now",
+                r"see <folder>\x.ini now",
+            ),
+            (
+                r"path=//fileserver/share/Alice/x.ini",
+                r"path=<folder>\x.ini",
+            ),
+            // Controls: backslash shares, ordinary drive paths, and URLs of every scheme shape.
+            (
+                r"\\fileserver\share\Alice\secret.ini",
+                r"<folder>\secret.ini",
+            ),
+            (r"C:\Users\Alice\AppData\Local\x.log", r"<folder>\x.log"),
+            (
+                "https://example.org/users/Alice/x",
+                "https://example.org/users/Alice/x",
+            ),
+            (
+                "https://example.org/fileserver/share/Alice/x.ini",
+                "https://example.org/fileserver/share/Alice/x.ini",
+            ),
+            (
+                "see http://example.org/users/Alice/x.ini now",
+                "see http://example.org/users/Alice/x.ini now",
+            ),
+            (
+                "HTTPS://example.org/users/Alice/x",
+                "HTTPS://example.org/users/Alice/x",
+            ),
+            (
+                "git+https://example.org/users/Alice/x.git",
+                "git+https://example.org/users/Alice/x.git",
+            ),
+            (
+                "ftp://fileserver/share/Alice/x.ini",
+                "ftp://fileserver/share/Alice/x.ini",
+            ),
+        ]);
+    }
+
     /// Where else the launcher looks for Mandy is not in the repository: not in a report either.
     #[test]
     fn the_other_places_of_the_address_book_are_taken_out() {
@@ -843,5 +1022,96 @@ mod tests {
         let private = Private::new(&[], &[], names);
         assert_eq!(private.scrub("the game on this PC"), "the game on this PC");
         assert_eq!(private.scrub(""), "");
+    }
+
+    /// A share behind `\GLOBALROOT\` or `\DosDevices\`: the stripped `\??\` left `UNC\` with no bars to match.
+    #[test]
+    fn namespaces_before_unc_shares_are_unwrapped() {
+        all(&[
+            (
+                r"\GLOBALROOT\??\UNC\server\share\Alice\x.ini",
+                r"<folder>\x.ini",
+            ),
+            (
+                r"\globalroot\??\unc\server\share\Alice\x.ini",
+                r"<folder>\x.ini",
+            ),
+            (
+                r"\\?\GLOBALROOT\??\UNC\server\share\Alice\x.ini",
+                r"<folder>\x.ini",
+            ),
+            (
+                r#"path="\\GLOBALROOT\\??\\UNC\\server\\share\\Alice\\x.ini""#,
+                r#"path="<folder>\x.ini""#,
+            ),
+            (
+                r"\GLOBALROOT\??\UNC\localhost\C$\Users\Alice\x.ini",
+                r"<folder>\x.ini",
+            ),
+            (
+                r"\DosDevices\??\UNC\server\share\Alice\x.ini",
+                r"<folder>\x.ini",
+            ),
+            (
+                r"\\?\DosDevices\??\UNC\server\share\Alice\x.ini",
+                r"<folder>\x.ini",
+            ),
+            (
+                r"\dosdevices\??\unc\server\share\Alice\x.ini",
+                r"<folder>\x.ini",
+            ),
+            (r"\DosDevices\??\C:\Users\Alice\x.ini", r"<folder>\x.ini"),
+            // Controls: the forms already safe, and a URL whose `//` is not a share.
+            (r"\\?\UNC\localhost\C$\Users\Alice\x.ini", r"<folder>\x.ini"),
+            (r"\??\UNC\server\share\Alice\x.ini", r"<folder>\x.ini"),
+            (
+                "https://example.org/users/Alice/x.ini",
+                "https://example.org/users/Alice/x.ini",
+            ),
+        ]);
+    }
+
+    /// The devices of `\Device\`, not only `HarddiskVolumeN`, behind a prefix that is stripped before the rule runs.
+    #[test]
+    fn other_device_names_behind_a_stripped_prefix_stand_for_a_drive() {
+        all(&[
+            (r"\\?\Device\CdRom0\Users\Alice\x.ini", r"<folder>\x.ini"),
+            (r"\\.\Device\CdRom0\Users\Alice\x.ini", r"<folder>\x.ini"),
+            (r"\??\Device\CdRom0\Users\Alice\x.ini", r"<folder>\x.ini"),
+            (
+                r"\GLOBALROOT\??\Device\Tcp\Users\Alice\x.ini",
+                r"<folder>\x.ini",
+            ),
+            (
+                r"opening \\?\Device\HarddiskVolume3\Users\Alice\x.ini failed",
+                r"opening <folder>\x.ini failed",
+            ),
+            // Controls: the device namespace itself, the numberless device, and prose with `device\`.
+            (r"\Device\CdRom0\Users\Alice\x.ini", r"<folder>\x.ini"),
+            (
+                r"\Device\HarddiskVolume3\Users\Alice\x.ini",
+                r"<folder>\x.ini",
+            ),
+            (
+                r"Device\HarddiskVolume3\Users\Alice\x.ini",
+                r"<folder>\x.ini",
+            ),
+            (
+                r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\Users\Alice\x.ini",
+                r"<folder>\x.ini",
+            ),
+            (
+                r"DXGI device\buffer, 3 of them",
+                r"DXGI device\buffer, 3 of them",
+            ),
+            (
+                r"waits for the device/adapter queue",
+                r"waits for the device/adapter queue",
+            ),
+            (
+                "https://example.org/users/Alice/x.ini",
+                "https://example.org/users/Alice/x.ini",
+            ),
+        ]);
     }
 }

@@ -35,7 +35,7 @@ const VIEWS: u32 = 6;
 const CONSTANTS: usize = 16;
 
 /// The outputs' state between passes and when handed to NGX.
-pub(super) const READ: D3D12_RESOURCE_STATES =
+pub(crate) const READ: D3D12_RESOURCE_STATES =
     D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0);
 
 pub(super) const SOURCE: &str = r#"
@@ -220,9 +220,9 @@ fn variant(source: &str) -> Result<String, &'static str> {
     Ok(text.replacen(ENTRY, &format!("{DISTANCE_HLSL}{ENTRY}"), 1))
 }
 
-pub(super) struct Pass {
-    pub(super) root: ID3D12RootSignature,
-    pub(super) pso: ID3D12PipelineState,
+pub(crate) struct Pass {
+    pub(crate) root: ID3D12RootSignature,
+    pub(crate) pso: ID3D12PipelineState,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
@@ -304,7 +304,7 @@ fn make() -> Option<Pass> {
 }
 
 /// The root signature and pipeline of compiled `code`, which carries its own root signature.
-pub(super) fn build(device: &ID3D12Device, code: &[u8]) -> windows::core::Result<Pass> {
+pub(crate) fn build(device: &ID3D12Device, code: &[u8]) -> windows::core::Result<Pass> {
     // SAFETY: the compiled code's own bytes and the root signature in them.
     unsafe {
         device.CreateRootSignature::<ID3D12RootSignature>(0, code).and_then(|root| {
@@ -368,9 +368,9 @@ unsafe impl Send for Outputs {}
 unsafe impl Sync for Outputs {}
 
 static OUTPUTS: Mutex<Option<Arc<Outputs>>> = Mutex::new(None);
-pub(super) struct Heaps(Vec<ID3D12DescriptorHeap>);
+pub(crate) struct Heaps(Vec<ID3D12DescriptorHeap>);
 impl Heaps {
-    pub(super) const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Heaps(Vec::new())
     }
 }
@@ -457,7 +457,7 @@ impl std::ops::Deref for Decoded {
 
 /// The next of a ring of descriptor heaps of `views` views, made as they are asked for: one is
 /// not written again while a frame in flight may still read it.
-pub(super) fn take_heap(
+pub(crate) fn take_heap(
     device: &ID3D12Device,
     ring: &Mutex<Heaps>,
     next: &AtomicUsize,
@@ -511,7 +511,7 @@ pub(super) fn release() {
 }
 
 /// A shader view of a whole texture of `format`.
-pub(super) fn srv(format: DXGI_FORMAT) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+pub(crate) fn srv(format: DXGI_FORMAT) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: format,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -521,7 +521,7 @@ pub(super) fn srv(format: DXGI_FORMAT) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
 }
 
 /// An unordered access view of a whole texture of `format`.
-pub(super) fn uav(format: DXGI_FORMAT) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+pub(crate) fn uav(format: DXGI_FORMAT) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: format,
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,

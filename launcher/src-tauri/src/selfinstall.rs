@@ -68,7 +68,7 @@ pub enum State {
     /// The exe runs from inside a zip (Windows' temporary folder, no leonida.exe beside it): extract it first.
     ExtractZip,
     /// Not a release layout (a developer's build, a portable config beside the exe, an exe of another name beside
-    /// leonida.exe): nothing is offered.
+    /// leonida.exe), or a package without the release files: nothing is offered.
     Skip,
 }
 
@@ -130,6 +130,20 @@ pub struct Places {
     pub portable: bool,
     /// The version of the `mandy-launcher.exe` beside the exe, when that is another file.
     pub beside: Option<String>,
+    /// The PC's package manager installed the exe ([`is_packaged`]): the folder its package has the release files in.
+    pub package: Option<PathBuf>,
+    /// The version of the program in the install folder ([`updater::runtime_version`]), when it was noted.
+    pub installed: Option<String>,
+}
+
+/// Where a Linux package (`scripts/make-release-linux.sh`) has the release files. They are installed from there as from an
+/// unpacked zip: the game's program needs a folder it can write in.
+const PACKAGE_DIR: &str = "/usr/share/mandy";
+
+/// Whether `exe` is where a Linux distribution's packages (deb, rpm, pacman) put programs. The player cannot write
+/// there, and the package manager alone updates what is in it: a copy made elsewhere would stay old for good.
+pub fn is_packaged(exe: &Path) -> bool {
+    cfg!(target_os = "linux") && exe.starts_with("/usr") && !exe.starts_with("/usr/local")
 }
 
 impl Places {
@@ -152,6 +166,8 @@ impl Places {
         let beside = if same_dir(&beside, &exe) { None } else { file_version(&beside) };
         Ok(Self {
             beside,
+            package: is_packaged(&exe).then(|| PACKAGE_DIR.into()),
+            installed: updater::runtime_version(configured),
             exe,
             system_drive,
             drives: fixed_drives(),
@@ -185,6 +201,22 @@ pub fn status(places: &Places) -> Status {
     };
     if default.as_os_str().is_empty() || current_dir.as_os_str().is_empty() || places.portable {
         return status(State::Skip, None);
+    }
+    if let Some(package) = &places.package {
+        let newer = package.join(GAME_RUNTIME);
+        if !newer.is_file() {
+            return status(State::Skip, None);
+        }
+        // The package manager replaces its own files only: what was installed from them is offered the newer ones here.
+        let installed = places.configured.as_deref().filter(|dir| dir.join(GAME_RUNTIME).is_file());
+        let Some(dir) = installed else { return status(State::Offer, Some(Mode::Copy)) };
+        // The package's files are this launcher's version. A newer one there is from the launcher's own update: it stays.
+        let own_update = places.installed.as_deref().is_some_and(|there| updater::is_newer(updater::CURRENT_VERSION, there));
+        if own_update || same_file(&newer, &dir.join(GAME_RUNTIME)) {
+            return status(State::Installed, None);
+        }
+        let offer = status(State::Offer, Some(Mode::Copy));
+        return Status { in_place: true, older: places.installed.clone(), current_dir: dir.to_owned(), ..offer };
     }
     // A newer Mandy.exe saved in the folder of an older Mandy: started as it is, it would run the older game for good, as
     // no update is newer than itself.
@@ -221,6 +253,18 @@ pub fn status(places: &Places) -> Status {
         return status(State::ExtractZip, None);
     }
     status(State::Offer, Some(Mode::Download))
+}
+
+/// Where Mandy installs itself on this PC unless the player picks another place.
+#[cfg(target_os = "linux")]
+pub fn default_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").filter(|home| !home.is_empty()).map(|home| PathBuf::from(home).join(FOLDER_NAME))
+}
+
+/// Whether two files hold the same bytes; read only when their sizes are the same.
+fn same_file(a: &Path, b: &Path) -> bool {
+    let size = |file: &Path| fs::metadata(file).ok().map(|meta| meta.len());
+    size(a) == size(b) && matches!((file_digest(a), file_digest(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// A path's comparable form: resolved when it exists, without the `\\?\` prefix, `\` separators, no trailing `\`,
@@ -290,11 +334,15 @@ pub(crate) fn file_numbers(file: &Path) -> Option<[u32; 4]> {
     Some([high >> 16, high & 0xffff, low >> 16, low & 0xffff])
 }
 
-/// The same numbers, read from the file's own version resource: a block named `VS_VERSION_INFO` (UTF-16), then, on a
-/// multiple of four bytes, the VS_FIXEDFILEINFO that Windows reads.
+/// The same numbers, without Windows.
 #[cfg(not(windows))]
 pub(crate) fn file_numbers(file: &Path) -> Option<[u32; 4]> {
-    let bytes = fs::read(file).ok()?;
+    numbers_in(&fs::read(file).ok()?)
+}
+
+/// The same numbers, read from the file's own version resource: a block named `VS_VERSION_INFO` (UTF-16), then, on a
+/// multiple of four bytes, the VS_FIXEDFILEINFO that Windows reads.
+pub(crate) fn numbers_in(bytes: &[u8]) -> Option<[u32; 4]> {
     if !bytes.starts_with(b"MZ") {
         return None;
     }
@@ -624,7 +672,12 @@ pub fn remove_old_folder(old: &Path, installed: &Path, wait: Duration) -> Result
     }
     let deadline = Instant::now() + wait;
     let mut kept = Vec::new();
-    for rel in release_files_in(old)? {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut files = release_files_in(old)?;
+    // Linux's launcher has no name of the Windows release, which is what the updater takes.
+    #[cfg(target_os = "linux")]
+    files.extend(Some(PathBuf::from(NATIVE_LAUNCHER)).filter(|name| old.join(name).is_file()));
+    for rel in files {
         let (file, copy) = (old.join(&rel), installed.join(&rel));
         let same = copy.is_file() && matches!((file_digest(&file), file_digest(&copy)), (Ok(a), Ok(b)) if a == b);
         if !same || remove_with_retries(&file, deadline).is_err() {
@@ -726,6 +779,8 @@ mod tests {
             configured: None,
             portable: false,
             beside: None,
+            package: None,
+            installed: None,
         }
     }
 
@@ -771,6 +826,48 @@ mod tests {
         assert_eq!(status(&there).state, State::Offer, "not the saved folder yet");
         there.configured = Some(chosen.clone());
         assert_eq!(status(&there).state, State::Installed);
+    }
+
+    /// A Linux package: its files are installed as those of an unpacked zip, and offered again once the package manager
+    /// brought others; never over a newer one.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_package_installs_its_files_and_offers_the_next_ones() {
+        let root = tempfile::tempdir().unwrap();
+        let (package, home) = (root.path().join("usr/share/mandy"), root.path().join("C").join("Mandy"));
+        let mut here = places(Path::new("/usr/bin/Mandy"), root.path());
+        here.package = Some(package.clone());
+        assert_eq!(status(&here).state, State::Skip, "a package of the launcher alone");
+
+        unpacked(&package);
+        let first = status(&here);
+        assert_eq!((first.state, first.mode, first.in_place), (State::Offer, Some(Mode::Copy), false));
+        assert_eq!(first.default_dir, home);
+        copy_release(&package, &home, &no_progress()).unwrap();
+        here.configured = Some(home.clone());
+        assert_eq!(status(&here).state, State::Installed);
+
+        // The next package, another build of the same version, and one installed before versions were noted.
+        write(&package.join(GAME_RUNTIME), b"the next game");
+        for installed in [Some("0.9.0"), Some(updater::CURRENT_VERSION), None] {
+            here.installed = installed.map(str::to_owned);
+            let next = status(&here);
+            assert_eq!((next.state, next.mode, next.in_place), (State::Offer, Some(Mode::Copy), true));
+            assert_eq!((next.older.as_deref(), &next.current_dir), (installed, &home));
+        }
+        // The launcher's own update was faster than the package.
+        here.installed = Some("999.0.0".into());
+        assert_eq!(status(&here).state, State::Installed);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_folders_of_the_package_manager_are_packaged() {
+        assert!(is_packaged(Path::new("/usr/bin/Mandy")));
+        assert!(is_packaged(Path::new("/usr/lib/mandy/Mandy")));
+        for own in ["/usr/local/bin/Mandy", "/home/player/Mandy/Mandy", "/home/player/usr/bin/Mandy", "/usrdata/Mandy"] {
+            assert!(!is_packaged(Path::new(own)), "{own}");
+        }
     }
 
     /// The standalone Mandy.exe saved straight into C:\Mandy (or the saved install folder): no leonida.exe beside it,
@@ -995,6 +1092,22 @@ mod tests {
         // The installed folder itself is never cleaned as an old copy.
         assert!(remove_old_folder(&to, &to, Duration::ZERO).is_err());
         assert_eq!(release_files_in(&to).unwrap().len(), 10);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_clean_up_removes_linuxs_launcher_too() {
+        let root = tempfile::tempdir().unwrap();
+        let (old, to) = (root.path().join("Downloads").join("mandy-linux64"), root.path().join("Mandy"));
+        for (installed, gone) in [(b"launcher", true), (b"another!", false)] {
+            unpacked(&old);
+            write(&old.join(NATIVE_LAUNCHER), b"launcher");
+            copy_release(&old, &to, &no_progress()).unwrap();
+            write(&to.join(NATIVE_LAUNCHER), installed);
+            assert_eq!(remove_old_folder(&old, &to, Duration::ZERO).is_ok(), gone);
+            assert_eq!(!old.exists(), gone);
+            assert!(to.join(NATIVE_LAUNCHER).is_file());
+        }
     }
 
     #[cfg(windows)]
@@ -1483,6 +1596,8 @@ mod tests {
         let bin = home.join("Downloads").join(NATIVE_LAUNCHER);
         write(&bin, b"elf");
         let places = Places {
+            package: None,
+            installed: None,
             beside: None,
             exe: bin,
             system_drive: Some(home.clone()),

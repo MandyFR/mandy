@@ -310,9 +310,17 @@
     (0xe75a_b410_050a_e3e0, Rule::LanePairs),
     (0xf0c9_1b4d_2578_f5bf, Rule::LanePairs),
     (0xfd46_5200_3220_8bed, Rule::LanePairs),
+    // CS_RTConstantCostShadowsTileClassificationNormalCones (one wave a group): 0x2508-0x252c takes a
+    // register of a row by each lane's own number (`v_movrels_b32`), one number a turn: the first lane's
+    // (`v_readfirstlane_b32` at 0x2510), and the lanes that hold it leave. As two host waves that exchange
+    // (`WaveWide`, its rule before) that read stood in the loop with two waits of the whole group, and the
+    // halves go around as often as each has numbers: with one more in one half than in the other, that
+    // half waits there while the other stands at the next wait behind the loop, each reads what the other
+    // put down for something else, and which waits meet is the card's affair from there on. Two
+    // console lanes to a thread need no wait at all.
+    (0x2620_6188_6907_2a85, Rule::LanePairs),
     // Compute programs whose console wave is their unit of work: the branches around their
     // cross-lane code are taken by the whole wave, in two host waves that exchange.
-    (0x2620_6188_6907_2a85, Rule::WaveWide),
     (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
     (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
     (0xeb9a_057a_81d1_8c42, Rule::WaveWide),

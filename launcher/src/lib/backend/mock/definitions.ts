@@ -43,7 +43,7 @@ export const definitions: Definition[] = [
   def('hdr', SWITCH, { by: 'off' }),
   def('frame_rate', ['30', '40', '60', 'unlimited']),
   def('frame_pacer', SWITCH, { by: 'on' }),
-  def('upscaler', ['off', 'dlss', 'fsr', 'dittosr'], { by: CARDS_OWN }),
+  def('upscaler', ['off', 'dlss', 'fsr', 'dittosr', 'xess'], { by: CARDS_OWN }),
   def('upscaler_mode', ['native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'], {
     by: 'performance',
   }),
@@ -67,6 +67,7 @@ export const definitions: Definition[] = [
   def('first_person', SWITCH, { by: 'off' }),
   def('first_person_fov', ['70', '75', '80', '85', '90', '95', '100', '105', '110', '115', '120']),
   def('trainer', SWITCH, { by: 'off' }),
+  def('ultimate_edition', SWITCH, { by: 'off' }),
   def('scaling_mode', ['1/1', '1/2', '2/3', '3/4']),
   def('taa', ['0', '1', '2']),
   def('motion_blur', SWITCH),

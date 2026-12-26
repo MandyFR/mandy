@@ -24,6 +24,12 @@ interface Row {
 
 const rows: Row[] = [
   { method: 'findGame', run: (c) => c.findGame(config), command: 'find_game', args: { config } },
+  {
+    method: 'gameNear',
+    run: (c) => c.gameNear(config, 'D:/Games'),
+    command: 'game_near',
+    args: { config, folder: 'D:/Games' },
+  },
   { method: 'bootstrap', run: (c) => c.bootstrap(), command: 'bootstrap', args: undefined },
   {
     method: 'startCheck',
@@ -167,6 +173,24 @@ const rows: Row[] = [
   { method: 'resetPlaytime', run: (c) => c.resetPlaytime(), command: 'reset_playtime', args: undefined },
   { method: 'gameDisplays', run: (c) => c.gameDisplays(), command: 'game_displays', args: undefined },
   {
+    method: 'lookAtMod',
+    run: (c) => c.lookAtMod('exe', ['a.zip']),
+    command: 'look_at_mod',
+    args: { leonidaExe: 'exe', paths: ['a.zip'] },
+  },
+  {
+    method: 'importMod',
+    run: (c) => c.importMod('exe', 'abc'),
+    command: 'import_mod',
+    args: { leonidaExe: 'exe', digest: 'abc' },
+  },
+  {
+    method: 'adoptMod',
+    run: (c) => c.adoptMod('exe', ['a.dll']),
+    command: 'adopt_mod',
+    args: { leonidaExe: 'exe', files: ['a.dll'] },
+  },
+  {
     method: 'switchMods',
     run: (c) => c.switchMods('exe', ['a.dll'], false),
     command: 'switch_mods',
@@ -235,16 +259,18 @@ const rows: Row[] = [
   },
   {
     method: 'sendReport',
-    run: (c) => c.sendReport('driving', 'jany'),
+    run: (c) => c.sendReport('driving'),
     command: 'send_report',
-    args: { said: 'driving', reply: 'jany' },
+    args: { said: 'driving' },
   },
   {
     method: 'saveReport',
-    run: (c) => c.saveReport('driving', ''),
+    run: (c) => c.saveReport('driving'),
     command: 'save_report',
-    args: { said: 'driving', reply: '' },
+    args: { said: 'driving' },
   },
+  { method: 'myReports', run: (c) => c.myReports(true), command: 'my_reports', args: { ask: true } },
+  { method: 'myReportsSeen', run: (c) => c.myReportsSeen(), command: 'my_reports_seen', args: undefined },
   { method: 'openLogs', run: (c) => c.openLogs(), command: 'open_logs', args: undefined },
   { method: 'openLink', run: (c) => c.openLink('site'), command: 'open_link', args: { name: 'site' } },
   { method: 'dittoFound', run: (c) => c.dittoFound(config), command: 'ditto_found', args: { config } },
@@ -295,7 +321,7 @@ describe('commands', () => {
   test('the table covers every command exactly once', () => {
     expect(rows.map((r) => r.command).sort()).toEqual([...COMMAND_NAMES].sort())
     expect(new Set(rows.map((r) => r.method)).size).toBe(rows.length)
-    expect(COMMAND_NAMES).toHaveLength(62)
+    expect(COMMAND_NAMES).toHaveLength(68)
   })
 
   test.each(rows)('$method sends $command with the exact arguments', async (row) => {

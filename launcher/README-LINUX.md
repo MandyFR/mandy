@@ -39,6 +39,31 @@ A launcher built from this source **knows none of Mandy's addresses** (`MANDY_BO
 
 The same again for each new version. It replaces `leonida.exe` and its files; the launcher itself stays the one you built: pull and build again for a newer one.
 
+## Installing from a package
+
+A release for Linux has what `mandy-win64.zip` has, with the Linux launcher in it, in four forms:
+
+| File                                   | For                    | Install                                                                   |
+| -------------------------------------- | ---------------------- | ------------------------------------------------------------------------- |
+| `mandy_<version>_amd64.deb`            | Debian, Ubuntu, Mint   | `sudo apt install ./mandy_<version>_amd64.deb`                            |
+| `mandy-<version>-1.x86_64.rpm`         | Fedora                 | `sudo dnf install ./mandy-<version>-1.x86_64.rpm`                         |
+| the same                               | openSUSE               | `sudo zypper install --allow-unsigned-rpm ./mandy-<version>-1.x86_64.rpm` |
+| `mandy-<version>-1-x86_64.pkg.tar.zst` | Arch, CachyOS, Manjaro | `sudo pacman -U mandy-<version>-1-x86_64.pkg.tar.zst`                     |
+| `mandy-linux64.tar.gz`                 | any other              | unpack it in a folder of its own and run `Mandy`                          |
+
+`SHA256SUMS.txt` lists their SHA-256: `sha256sum -c --ignore-missing SHA256SUMS.txt`.
+
+Then start **Mandy** from the menu. As with the zip on Windows, the first start offers to install Mandy in a folder of yours (`~/Mandy`, or another): the game's program needs one it can write in. A package keeps its own copy in `/usr/share/mandy`, and once the package manager brought a newer one, the next start offers to replace yours. Removing the package leaves that folder, your saves and settings.
+
+## Making the packages
+
+```sh
+launcher/scripts/make-release-linux.sh --launcher <Mandy> --leonida <leonida.exe> --recipes <pipeline-recipes.bin> \
+  --shader-replace <repo>/target/shader-replace --runtime <folder with the three DLLs> --out <folder>
+```
+
+It makes the pacman package where `makepkg` is, the rpm where `rpmbuild` is, and the others anywhere. **Build the launcher on the oldest system it is for**: it does not start on one with an older glibc than the PC it was built on.
+
 ## Building on Fedora
 
 ```sh

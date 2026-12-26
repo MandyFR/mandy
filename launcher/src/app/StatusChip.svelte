@@ -4,6 +4,13 @@
   import { t } from '../lib/i18n/index.svelte'
   import { useStores } from '../lib/state/context'
 
+  let {
+    dot = false,
+  }: {
+    /** The dot alone: PLAY says the state beside it in its headline, and the bar has little room. */
+    dot?: boolean
+  } = $props()
+
   const stores = useStores()
   const chip = $derived(
     statusChip(stores.screen, shownRun(stores.run.state, stores.prepare.state), stores.session.secs),
@@ -58,6 +65,7 @@
 -->
 <span
   class="chip"
+  class:only={dot}
   data-shows={shows}
   title={chip.text}
   data-testid="status-chip"
@@ -112,6 +120,9 @@
   }
   .chip[data-shows='dot'] {
     flex-direction: row-reverse;
+  }
+  .only .words {
+    display: none;
   }
   /* Heard, not seen: the live region that announces a change of state. */
   .sr {

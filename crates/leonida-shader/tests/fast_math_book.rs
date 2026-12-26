@@ -28,7 +28,8 @@ use leonida_shader::Container;
 use leonida_shader::emit::validator::Validator;
 use leonida_shader::emit::{self, FastMath, float_counts};
 
-const MODES: [(&str, FastMath); 3] = [("0", FastMath::Exact), ("flm3", FastMath::Flm3), ("full", FastMath::Full)];
+const MODES: [(&str, FastMath); 4] =
+    [("0", FastMath::Exact), ("flm3", FastMath::Flm3), ("stored", FastMath::Stored), ("full", FastMath::Full)];
 
 /// The containers of `known-shaders.bin` with their stage and key: stage, key, size, the container.
 fn shaders(book: &Path) -> Vec<(u8, [u8; 32], Vec<u8>)> {
@@ -133,10 +134,10 @@ fn each_float_mode_translates_the_book() {
     let all: Vec<_> = shaders(Path::new(&book)).into_iter().skip(from).step_by(every).collect();
     let next = AtomicUsize::new(0);
     // By stage and mode; and what differs or goes wrong, a line each.
-    let sums: Mutex<BTreeMap<String, [Sum; 3]>> = Mutex::default();
+    let sums: Mutex<BTreeMap<String, [Sum; MODES.len()]>> = Mutex::default();
     let lines: Mutex<Vec<String>> = Mutex::default();
     // The keys of the programs each mode changes.
-    let changed: [Mutex<HashSet<[u8; 32]>>; 3] = Default::default();
+    let changed: [Mutex<HashSet<[u8; 32]>>; MODES.len()] = Default::default();
     let wrong: Mutex<Vec<String>> = Mutex::default();
     let started = std::time::Instant::now();
     std::thread::scope(|s| {
@@ -216,10 +217,10 @@ fn each_float_mode_translates_the_book() {
         }
     });
     let sums = sums.into_inner().unwrap();
-    println!("{} programs in {:.0} s, three translations each", all.len(), started.elapsed().as_secs_f64());
+    println!("{} programs in {:.0} s, a translation in each mode", all.len(), started.elapsed().as_secs_f64());
     println!("stage mode programs changed failed refused legacy zero_tests operations fast multiply_adds dxil_bytes");
-    let mut total = [Sum::default(); 3];
-    let show = |stage: &str, sums: &[Sum; 3]| {
+    let mut total = [Sum::default(); MODES.len()];
+    let show = |stage: &str, sums: &[Sum; MODES.len()]| {
         for ((mode, _), s) in MODES.iter().zip(sums) {
             println!(
                 "{stage} {mode} {} {} {} {} {} {} {} {} {} {}",

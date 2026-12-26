@@ -477,7 +477,8 @@ fn met_due(pipelines: &Path, note: &str, id: &str, fingerprint: &str) -> Option<
 /// Leonida (this base): how many pipelines `warm-bad.txt` in `pipelines` lists as suspects (they ended a precompile's
 /// process once, `warm::strikes`: every line an earlier build wrote among them; under `fingerprint` with
 /// `LEONIDA_WARM_BAD_FP`): the game keeps them out, and the next precompile makes them again (their line taken out once
-/// made or found marked made, marked out for good if one ends a process again). `None` when there is none; cheap
+/// made or found marked made, marked out for good if one ends a process again). Those out for a replacement program
+/// count too, until a precompile made them as translated (`leonida_gpu::pipeline::fallback`). `None` when there is none; cheap
 /// without the file, the usual case.
 fn suspects_due(pipelines: &Path, fingerprint: &str) -> Option<usize> {
     suspects_due_with(pipelines, fingerprint, leonida_hle::known_pipelines::learn_on())
@@ -490,7 +491,7 @@ fn suspects_due_with(pipelines: &Path, fingerprint: &str, learn: bool) -> Option
     use leonida_hle::known_pipelines as known;
     let text = std::fs::read_to_string(pipelines.join(known::BAD_FILE)).ok()?;
     let bad_fp = known::bad_fp_on().then_some(fingerprint);
-    let (_, mut suspects) = crate::warm::strikes(&text, bad_fp);
+    let mut suspects = crate::warm::strikes(pipelines, &text, bad_fp).suspect;
     if !learn && !suspects.is_empty() {
         let learned = keys_from(&std::fs::read(pipelines.join(LEARNED)).unwrap_or_default(), 0);
         for key in &learned {

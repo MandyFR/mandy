@@ -9,8 +9,11 @@ export function messageOf(error: unknown): string {
 
 const pad = (n: number): string => String(n).padStart(2, '0')
 
-/** The page is shown by WebKitGTK: the launcher runs on Linux. Read from the page's own user agent, known at once. */
-export const onLinux = (): boolean => navigator.userAgent.includes('X11; Linux')
+/**
+ * The page is shown by WebKitGTK: the launcher runs on Linux. Read from the page's own user agent, known at once. Some
+ * distributions put their name in it: `X11; Ubuntu; Linux x86_64`.
+ */
+export const onLinux = (): boolean => /X11;.* Linux/.test(navigator.userAgent)
 
 /**
  * Puts `text` on the clipboard. The Clipboard API first; when the webview refuses it (WebKitGTK on Linux denies it

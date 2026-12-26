@@ -15,7 +15,11 @@
 //! - A mod can come with settings the launcher writes beside it ([`Setting`]), such as the line that turns a mod's own
 //!   updater off: a mod that replaced its file by itself would no longer be the file checked here. They are written only
 //!   where there is none yet, and are the player's to change afterwards.
+//! - A mod the player brings from elsewhere goes in the same record (`mods/import.rs`): it is turned off, kept in the
+//!   profiles and removed like the others.
 
+pub mod import;
+mod pe;
 pub mod profiles;
 pub mod releases;
 pub mod switch;
@@ -324,6 +328,9 @@ struct Installed {
     /// The folders the launcher made for the mod (relative, `/`), removed once empty.
     #[serde(default)]
     dirs: Vec<String>,
+    /// Where it comes from, for a mod that is not the catalogue's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    imported: Option<import::Origin>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -497,7 +504,9 @@ pub struct Status {
 pub struct Report {
     pub folder: PathBuf,
     pub mods: Vec<Status>,
-    /// The mods of the folder that are not the catalogue's.
+    /// The mods the player brought from elsewhere (`mods/import.rs`).
+    pub imported: Vec<import::Status>,
+    /// The other mods of the folder: neither the catalogue's nor imported.
     pub others: Vec<switch::Item>,
     /// `None` when their file cannot be read: it is left as it is.
     pub profiles: Option<profiles::Summary>,
@@ -539,6 +548,10 @@ fn known_targets(entry: &Mod) -> Vec<PathBuf> {
 }
 
 fn status_of(entry: &Mod, dir: &Path, manifest: &Manifest) -> Status {
+    // A file of it that was imported is that mod's: this one is not there.
+    let imported = import::owned(manifest);
+    let targets: Vec<PathBuf> =
+        known_targets(entry).into_iter().filter(|rel| !imported.contains(&slashed(rel).to_lowercase())).collect();
     let (state, installed_version, changed) = match manifest.mods.get(&entry.id) {
         Some(installed) => {
             let changed: Vec<String> = installed
@@ -562,12 +575,12 @@ fn status_of(entry: &Mod, dir: &Path, manifest: &Manifest) -> Status {
             };
             (state, Some(installed.version.clone()), changed)
         }
-        None if known_targets(entry).iter().any(|rel| place(dir, rel).exists()) => (State::ByHand, None, Vec::new()),
+        None if targets.iter().any(|rel| place(dir, rel).exists()) => (State::ByHand, None, Vec::new()),
         None => (State::NotInstalled, None, Vec::new()),
     };
     let named: Vec<String> = match manifest.mods.get(&entry.id) {
         Some(installed) => installed.files.iter().map(|file| file.path.clone()).collect(),
-        None => known_targets(entry).iter().map(|rel| slashed(rel)).collect(),
+        None => targets.iter().map(|rel| slashed(rel)).collect(),
     };
     let files: Vec<String> =
         named.into_iter().filter(|name| switch::native(name) && place(dir, Path::new(name)).is_file()).collect();
@@ -663,8 +676,11 @@ fn report_for(entries: &[Mod], dir: &Path) -> Result<Report> {
     }
     // A folder whose mods cannot be switched (a linked one) still has its catalogue.
     let mut others = switch::scan(dir).unwrap_or_default();
-    others.retain(|item| !mods.iter().any(|status| status.files.iter().any(|name| name.eq_ignore_ascii_case(&item.name))));
-    Ok(Report { folder: dir.to_owned(), mods, others, profiles: None })
+    let imported = import::statuses(dir, &manifest);
+    let known = mods.iter().flat_map(|status| &status.files).chain(imported.iter().flat_map(|status| &status.files));
+    let listed: BTreeSet<String> = known.map(|name| name.to_lowercase()).collect();
+    others.retain(|item| !listed.contains(&item.name.to_lowercase()));
+    Ok(Report { folder: dir.to_owned(), mods, imported, others, profiles: None })
 }
 
 /// The catalogue's mods and their state in `dir` (a withdrawn one only where its files are there), the other ones
@@ -885,7 +901,7 @@ fn write_mod(entry: &Mod, dir: &Path, fetch: &mut dyn FnMut(&Asset) -> Result<Fi
         let key = slashed(rel).to_lowercase();
         ensure!(
             !others.contains(&key),
-            "{} is another mod's file: nothing was written. Remove that mod first.",
+            "[other-mod] {} is another mod's file: nothing was written. Remove that mod first.",
             slashed(rel)
         );
         let target = place(dir, rel);
@@ -969,7 +985,7 @@ fn write_mod(entry: &Mod, dir: &Path, fetch: &mut dyn FnMut(&Asset) -> Result<Fi
         }
     }
     manifest.schema = 1;
-    manifest.mods.insert(entry.id.clone(), Installed { version: entry.version.clone(), files: written, dirs });
+    manifest.mods.insert(entry.id.clone(), Installed { version: entry.version.clone(), files: written, dirs, imported: None });
     save_manifest(dir, &manifest)?;
     Ok(kept)
 }
@@ -1194,6 +1210,7 @@ mod tests {
         let mut ids = BTreeSet::new();
         for entry in mods {
             assert!(ids.insert(entry.id.clone()), "{} twice", entry.id);
+            assert!(!entry.id.starts_with(import::PREFIX), "{}: an imported mod's id", entry.id);
             assert!(
                 entry.id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
                 "{}",

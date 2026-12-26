@@ -92,7 +92,7 @@ export function resolutionLabel(resolution: string): string {
   return resolution
 }
 
-const UPSCALERS: Record<string, string> = { dlss: 'DLSS', fsr: 'FSR', dittosr: 'DittoSR' }
+const UPSCALERS: Record<string, string> = { dlss: 'DLSS', fsr: 'FSR', dittosr: 'DittoSR', xess: 'XeSS' }
 
 /** A choice's label in the language, else the backend's value with its first letter capitalised. */
 export function choiceLabel(key: string, value: string, fallback?: string): string {
@@ -180,11 +180,13 @@ export function crashBody(run: Failed, reachedPlaying: boolean, vendor?: number 
     ? gameSaid(run.said)
     : run.nvidiaCompiler
       ? t('play.notice.nvidia_compiler')
-      : run.reason === 'fail_fast' && onLinux()
-        ? t('play.notice.fail_fast_linux')
-        : own
-          ? tBackend(run.message)
-          : tId(crashMessageId(run.processKind, run.reason), run.message)
+      : run.driver && run.reason === 'access_violation'
+        ? t('play.notice.in_driver', { module: run.driver })
+        : run.reason === 'fail_fast' && onLinux()
+          ? t('play.notice.fail_fast_linux')
+          : own
+            ? tBackend(run.message)
+            : tId(crashMessageId(run.processKind, run.reason), run.message)
   const minutes = crashMinutes(run, reachedPlaying)
   const parts = [reason]
   if (run.removed) parts.push(t('play.notice.removed_why', { why: run.removed }))

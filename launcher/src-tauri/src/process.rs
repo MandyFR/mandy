@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
 use crate::{
+    closing,
     config::{self, Config, GAME_EXE},
     device_removed, displays,
     live_count, playtime,
@@ -71,6 +72,8 @@ struct Status {
     raised_clocks: Option<String>,
     /// It crashed in the shader compiler of NVIDIA's driver.
     nvidia_compiler: bool,
+    /// The part of the graphics card's driver it crashed in: `nvgpucomp64.dll`.
+    driver: Option<String>,
     /// PLAY only: DLSS's frame generation was on and made no picture in all this game ([`generated_none`]).
     generated_none: bool,
 }
@@ -123,6 +126,26 @@ struct Active {
     kind: Option<Kind>,
     child: Option<Child>,
     cancelled: bool,
+    /// When the game was asked to close ([`closing::ask`]): it ends by itself, or is ended once that took too long.
+    asked: Option<Instant>,
+}
+
+impl Active {
+    /// Ends the game that was asked to close and did not in time. True when it did so.
+    fn end_if_late(&mut self, now: Instant) -> Result<bool> {
+        let late = self.asked.is_some_and(|asked| now.saturating_duration_since(asked) >= closing::CLOSES_WITHIN);
+        if !late {
+            return Ok(false);
+        }
+        self.asked = None;
+        if let Some(child) = self.child.as_mut()
+            && child.try_wait()?.is_none()
+        {
+            child.kill().context("Stopping leonida.exe")?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -244,6 +267,12 @@ pub(crate) fn resolve_runtime_dir(root: &Path, game_dir: &Path, subdir: &str, ma
     [root.join(subdir), game_dir.join("bin").join(subdir)]
         .into_iter()
         .find(|dir| dir.join(marker).is_file())
+}
+
+/// The folder of Intel's XeSS DLLs: the one with its frame generation, which looks nowhere else, or with its upscaler
+/// alone, which the game also finds in the `xess` folder beside leonida.exe.
+fn xess_dir(root: &Path, game_dir: &Path) -> Option<PathBuf> {
+    ["libxess_fg.dll", "libxess.dll"].into_iter().find_map(|dll| resolve_runtime_dir(root, game_dir, "xess", dll))
 }
 
 /// What PLAY says to the game for DLSS 5 (Neural Rendering): LEONIDA_DLSS_NR_DIR, the folder of `nvngx_dlssnr.dll`
@@ -536,8 +565,9 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     if let Some(ref dir) = streamline_dir {
         child.env("LEONIDA_STREAMLINE_DIR", dir);
     }
-    // Intel's XeSS frame generation DLLs (the `xess` runtime), for the frame generator XeFG.
-    if let Some(dir) = resolve_runtime_dir(root, &paths.game_dir, "xess", "libxess_fg.dll") {
+    // Intel's XeSS DLLs: the frame generation's (the `xess` runtime), for the frame generator XeFG, and the upscaler's
+    // (`xess-sr`), which goes beside them.
+    if let Some(dir) = xess_dir(root, &paths.game_dir) {
         child.env("LEONIDA_XESS_PATH", dir);
     }
 
@@ -1340,7 +1370,9 @@ fn run_end(
             let lost = status.reason == Some(CrashReason::DeviceLost);
             status.removed = report.removed.clone().filter(|_| lost);
             status.raised_clocks = report.raised_clocks.clone().filter(|_| lost);
-            status.nvidia_compiler = report.crash(kind).is_some_and(|crash| crash.in_nvidia_compiler());
+            let crash = report.crash(kind);
+            status.nvidia_compiler = crash.as_ref().is_some_and(Crash::in_nvidia_compiler);
+            status.driver = crash.as_ref().and_then(Crash::in_driver);
             if kind == Kind::Profile && report.exit.code() == Some(2) {
                 "NVIDIA shader profile requires administrator rights".into()
             } else {
@@ -1662,12 +1694,18 @@ impl Runner {
     }
 
     pub fn stop(&self) -> Result<()> {
-        let mut active = self.active.lock().unwrap();
+        let active = &mut *self.active.lock().unwrap();
         if active.kind.is_some() {
             active.cancelled = true;
-            if let Some(child) = active.child.as_mut()
+            // (Asked once: a second stop leaves the game the time the first one gave it.)
+            if active.asked.is_none()
+                && let Some(child) = active.child.as_mut()
                 && child.try_wait()?.is_none()
             {
+                if active.kind == Some(Kind::Play) && closing::ask(child.id()) {
+                    active.asked = Some(Instant::now());
+                    return Ok(());
+                }
                 #[cfg(target_os = "linux")]
                 crate::linux::kill_process_group(child);
                 #[cfg(not(target_os = "linux"))]
@@ -1675,6 +1713,20 @@ impl Runner {
             }
         }
         Ok(())
+    }
+
+    /// [`Runner::stop`] for the launcher's own end: a game that was asked to close is waited for, and does not go on alone.
+    pub fn stop_and_wait(&self) {
+        let _ = self.stop();
+        loop {
+            let mut active = self.active.lock().unwrap();
+            let ended = active.child.as_mut().is_none_or(|child| !matches!(child.try_wait(), Ok(None)));
+            if ended || active.asked.is_none() || !matches!(active.end_if_late(Instant::now()), Ok(false)) {
+                return;
+            }
+            drop(active);
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     pub fn start(
@@ -1731,6 +1783,7 @@ impl Runner {
                 removed: None,
                 raised_clocks: None,
                 nvidia_compiler: false,
+                driver: None,
                 generated_none: false,
             },
             taken: Taken::new(kind, base, Instant::now()),
@@ -1739,6 +1792,7 @@ impl Runner {
             kind: Some(kind),
             child: None,
             cancelled: false,
+            asked: None,
         };
         drop(active);
         let runner = self.clone();
@@ -2005,6 +2059,12 @@ impl Runner {
                 output.message(message);
             }
             if exit.is_none() {
+                if self.active.lock().unwrap().end_if_late(Instant::now())? {
+                    output.note(format!(
+                        "The game was asked to close, did not within {} seconds, and was ended.",
+                        closing::CLOSES_WITHIN.as_secs()
+                    ));
+                }
                 let polled =
                     self.active.lock().unwrap().child.as_mut().unwrap().try_wait().map_err(anyhow::Error::from);
                 // Before the pipes are drained, or an error returned.
@@ -2197,7 +2257,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, vendor: O
         0xC000_0005 => {
             if lower.contains("amdxc64.dll") {
                 "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, delete the cache folder, and try Series S.".into()
-            } else if lower.contains("nvwgf2umx.dll") || lower.contains("sl.interposer") || lower.contains("mfgunlocker") {
+            } else if lower.contains("nvwgf2umx.dll") || lower.contains("nvgpucomp64.dll") || lower.contains("sl.interposer") || lower.contains("mfgunlocker") {
                 "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Built-in MFG-Unlocker or Frame Generation, and update your NVIDIA driver.".into()
             } else if lower.contains("leonida-image-") {
                 #[cfg(target_os = "linux")]
@@ -2546,6 +2606,7 @@ mod tests {
             removed: None,
             raised_clocks: None,
             nvidia_compiler: false,
+            driver: None,
             generated_none: false,
         };
         let fresh = serde_json::to_value(&status).unwrap();
@@ -2582,6 +2643,40 @@ mod tests {
             child.arg(seconds.to_string());
             child
         }
+    }
+
+    /// The game is asked to close where it has a window; one that has none yet is ended, as is whatever is no game.
+    #[test]
+    fn a_stop_ends_at_once_what_has_no_window_to_ask() {
+        for kind in RUNS {
+            let runner = Runner::default();
+            *runner.active.lock().unwrap() =
+                Active { kind: Some(kind), child: Some(sleeper(30).stdout(Stdio::null()).spawn().unwrap()), cancelled: false, asked: None };
+            let start = Instant::now();
+            runner.stop().unwrap();
+            runner.stop_and_wait();
+            let mut active = runner.active.lock().unwrap();
+            assert!(active.cancelled && active.asked.is_none());
+            active.child.as_mut().unwrap().wait().unwrap();
+            assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        }
+    }
+
+    #[test]
+    fn a_game_that_was_asked_to_close_has_its_time_and_no_more() {
+        let asked = Instant::now();
+        let child = sleeper(30).stdout(Stdio::null()).spawn().unwrap();
+        let runner = Runner::default();
+        *runner.active.lock().unwrap() = Active { kind: Some(Kind::Play), child: Some(child), cancelled: true, asked: Some(asked) };
+        // A second stop does not cut it short.
+        runner.stop().unwrap();
+        let mut active = runner.active.lock().unwrap();
+        assert!(!active.end_if_late(asked + closing::CLOSES_WITHIN / 2).unwrap());
+        assert!(active.child.as_mut().unwrap().try_wait().unwrap().is_none(), "it is still at work");
+        assert!(active.end_if_late(asked + closing::CLOSES_WITHIN).unwrap());
+        assert!(!active.child.as_mut().unwrap().wait().unwrap().success());
+        // Once is enough; and nothing is late where nothing was asked.
+        assert!(!active.end_if_late(asked + closing::CLOSES_WITHIN * 2).unwrap());
     }
 
     /// A child that prints "hello" and ends at once.
@@ -2825,6 +2920,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 removed: None,
                 raised_clocks: None,
                 nvidia_compiler: false,
+                driver: None,
                 generated_none: false,
             };
             let failure = Err(anyhow::anyhow!("Starting leonida.exe"));
@@ -2857,6 +2953,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             removed: None,
             raised_clocks: None,
             nvidia_compiler: false,
+            driver: None,
             generated_none: false,
         }
     }
@@ -4172,6 +4269,24 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         }
     }
 
+    /// The frame generation's folder is the one given, wherever the upscaler's file is: XeFG looks nowhere else, and the
+    /// game looks beside leonida.exe too for the upscaler's.
+    #[test]
+    fn the_xess_folder_is_the_one_with_the_frame_generation_or_with_the_upscaler_alone() {
+        let (root, game) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        assert_eq!(xess_dir(root.path(), game.path()), None);
+        let (ours, theirs) = (root.path().join("xess"), game.path().join("bin").join("xess"));
+        for dir in [&ours, &theirs] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(ours.join("libxess.dll"), b"x").unwrap();
+        assert_eq!(xess_dir(root.path(), game.path()), Some(ours.clone()));
+        fs::write(theirs.join("libxess_fg.dll"), b"x").unwrap();
+        assert_eq!(xess_dir(root.path(), game.path()), Some(theirs));
+        fs::write(ours.join("libxess_fg.dll"), b"x").unwrap();
+        assert_eq!(xess_dir(root.path(), game.path()), Some(ours));
+    }
+
     /// Once NVIDIA's DLL is installed, the game is told where it is, DLSS 5 on or off in settings.ini (F1 can turn it
     /// on), always as an absolute path, and never LEONIDA_DLSS_NR.
     #[test]
@@ -4794,6 +4909,7 @@ mod run_end_and_precompile_lines {
             removed: None,
             raised_clocks: None,
             nvidia_compiler: false,
+            driver: None,
             generated_none: false,
         }
     }

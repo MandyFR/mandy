@@ -22,3 +22,20 @@ const ASKED_FORMS: &[(&str, &str)] = &[
     // (`leonida_shader::emit::raw_reflections`, `count_places_whole`).
     ("LEONIDA_COUNT_IN_FLOATS", "whole-places"),
 ];
+
+/// The folder of the builds a Radeon takes under Windows: the same sources compiled with dxc's `-Gis`, so without the
+/// `fast` flag, which lets the card's compiler suppose that no number is ever infinite or not a number and take the
+/// guards against them out ("0 times anything is 0", "is it finite"). AMD's does. In it, the folder's own replacements
+/// and, in a folder of the same name, those of the switches of [`TITLE_FORMS`] that are not an Intel card's; for the view
+/// heap every Radeon has alone (1,000,000 slots). Every other card, and Wine, keeps the builds beside it.
+const EXACT: &str = "exact";
+
+/// The replacements no Radeon runs under Windows (`shader_replace::host_allows`), which have no build in [`EXACT`]: the
+/// character rig's, the two for NVIDIA's cards alone, and the sun's shadows by tile (taken when they are asked for by
+/// name, as they are for NVIDIA).
+const NOT_ON_A_RADEON: [&str; 4] = [
+    "0aa7934094794dbf.compute",
+    "577248728544d74b.compute",
+    "117143a278e9a631.compute",
+    "191ecaed66eea3b1.compute",
+];
