@@ -4974,8 +4974,8 @@ impl State {
             }
             // A program that reads title memory by address and traces no host structure walks
             // the console's structures, which nothing builds: dropped where `rt::drop_unbuilt`
-            // says (an AMD card), else run with them.
-            if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
+            // says (an AMD card), else run with them. (One whose rays all miss walks nothing.)
+            if plan.memory && !plan.structures && !stage.rays_miss && !crate::rt::walks_unbuilt(&stage.shader.hash) {
                 return false;
             }
             STORES.set(t.stores);

@@ -4432,9 +4432,10 @@ fn ray_queries_refusal(tier: i32, wine: bool) -> String {
     format!(
         "host device: unsupported GPU: it reports no DirectX ray tracing (DXR tier {}), and leonida needs DXR \
          (tier 1.1 for full lighting); without it the title stalls or crashes once it reaches its first 3D scene. \
-         This is a missing GPU capability, not a lost device. GPUs below DXR 1.1 (GTX 10- and 16-series, \
+         This is a missing GPU capability, not a lost device. GPUs with no DXR at all (GTX 10-series and GTX 1650, \
          RX 5000 / RDNA 1, many integrated GPUs) are not supported: {SUPPORTED_GPUS}. LEONIDA_RT=off starts the title \
-         anyway, with ray tracing off: not tried on such a card.{}",
+         anyway, with ray tracing off and an estimate of its light: not tried on a card without any DXR (a GTX 1660, which \
+         has DXR 1.0, starts so by itself).{}",
         tier_text(tier),
         if wine { WINE_TIER } else { "" }
     )
@@ -4443,8 +4444,8 @@ fn ray_queries_refusal(tier: i32, wine: bool) -> String {
 /// The warning a tier-1.0 run goes on with.
 fn ray_queries_partial(wine: bool) -> String {
     format!(
-        "host device: DXR tier 1.0: the title runs, but host ray tracing needs tier 1.1 and stays off: \
-         its light is an estimate. GPUs below DXR 1.1 are not supported: {SUPPORTED_GPUS}.{}",
+        "host device: DXR tier 1.0: the title runs, without ray tracing, which needs tier 1.1: its indirect light is an \
+         estimate. Few players have tried it on such a card (GTX 1660): {SUPPORTED_GPUS}.{}",
         if wine { WINE_TIER } else { "" }
     )
 }
@@ -4480,6 +4481,7 @@ fn the_refusal_names_the_tier_the_cards_and_the_way_round() {
     assert!(!native.contains("vkd3d"), "{native}");
     assert!(ray_queries_refusal(0, true).contains("nodxr"));
     assert!(ray_queries_partial(true).contains("nodxr") && !ray_queries_partial(false).contains("nodxr"));
+    assert!(ray_queries_partial(false).contains("the title runs") && !ray_queries_partial(false).contains("not supported"));
 }
 
 #[cfg(test)]
@@ -4688,10 +4690,11 @@ fn create() -> windows::core::Result<Host> {
         leonida_shader::emit::set_host_amd(amd);
         // And whether it takes ray queries, and an Intel card's guard around the committed
         // hit's getters: the listed structure walks (`leonida_shader::emit::sites`).
-        leonida_shader::emit::sites::set_host_rt(
-            raytracing_tier(&device).is_none_or(|t| t >= D3D12_RAYTRACING_TIER_1_1.0),
-            vendor == Some(0x8086),
-        );
+        let queries = raytracing_tier(&device).is_none_or(|t| t >= D3D12_RAYTRACING_TIER_1_1.0);
+        let intel = vendor == Some(0x8086);
+        // (Where rays all miss, the programs that trace are translated for their replacements, which stand in for all.)
+        let rays_miss = crate::shader_replace::rays_miss(queries, intel);
+        leonida_shader::emit::sites::set_host_rt(queries || rays_miss, intel);
         leonida_shader::emit::set_host_rdna2(rdna2);
         leonida_shader::emit::set_host_rdna3(
             amd && desc.as_ref().is_some_and(|d| leonida_shader::emit::rdna3_device(d.DeviceId)),

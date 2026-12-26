@@ -20,7 +20,8 @@
 //! before, which the layer takes with `LEONIDA_HLSL_COMMITTED_GUARD=0`. A source
 //! with one of the switches of `crates/leonida-gpu/src/title_forms.rs` likewise,
 //! into the folder named there. And every replacement a Radeon runs under Windows
-//! is compiled once more with `-Gis` into `exact/` (`EXACT` there).
+//! is compiled once more with `-Gis` into `exact/` (`EXACT` there). One that traces is compiled once more too, for the
+//! cards that take no ray query, with rays that all miss (`shaders/replace/no_rays.hlsli`) into `no-rays/` (`NO_RAYS`).
 //! A compiled file of an older source, or of a variant its source no longer
 //! has, is taken out of the folder, which a release is made of.
 //!
@@ -201,6 +202,27 @@ fn dxc() -> PathBuf {
     "dxc".into()
 }
 
+/// What a program is compiled as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// As its source has it.
+    Own,
+    /// Without the `fast` flag ([`EXACT`]).
+    Exact,
+    /// Likewise, and its rays all miss ([`NO_RAYS`]).
+    NoRays,
+}
+
+/// The header that puts rays which all miss in the place of the card's.
+const MISSING_RAYS: &str = "no_rays.hlsli";
+
+/// Whether the replacement source `source` of the folder `dir` traces, itself or in a header of that folder.
+fn traces(source: &str, dir: &Path) -> bool {
+    let asks = |text: &str| text.lines().any(|line| !line.trim_start().starts_with("//") && line.contains("RayQuery<"));
+    let mut headers = source.lines().filter_map(|line| line.trim_start().strip_prefix("#include")?.trim().strip_prefix('"')?.split('"').next());
+    asks(source) || headers.any(|name| std::fs::read_to_string(dir.join(name)).is_ok_and(|text| asks(&text)))
+}
+
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
 #[allow(clippy::too_many_arguments)]
@@ -212,9 +234,17 @@ fn compile(
     heap_size: Option<u32>,
     opt_flag: &str,
     off: Option<&str>,
-    exact: bool,
+    form: Form,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
+    // (dxc has no switch for a header ahead of the source: a file of two lines names both, beside the output.)
+    let ahead = to.with_extension("hlsl.part");
+    if form == Form::NoRays {
+        let folder = from.parent().unwrap_or(Path::new(".")).to_string_lossy().replace('\\', "/");
+        let name = from.file_name().unwrap_or_default().to_string_lossy();
+        let text = format!("#include \"{folder}/{MISSING_RAYS}\"\n#include \"{folder}/{name}\"\n");
+        std::fs::write(&ahead, text).map_err(|e| format!("{}: {e}", ahead.display()))?;
+    }
     let mut command = Command::new(dxc);
     command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect", "-Qstrip_debug"]);
     if let Some(size) = heap_size {
@@ -225,16 +255,19 @@ fn compile(
     if let Some(switch) = off {
         command.arg(format!("-D{switch}=0"));
     }
-    if exact {
+    if form != Form::Own {
         // IEEE strictness: no `fast` flag on any operation.
         command.arg("-Gis");
     }
     let run = command
-        .arg(from)
+        .arg(if form == Form::NoRays { &ahead } else { from })
         .arg("-Fo")
         .arg(&part)
         .output()
         .map_err(|e| format!("dxc ({}) did not start: {e}; name the compiler in DXC", dxc.display()))?;
+    if form == Form::NoRays {
+        let _ = std::fs::remove_file(&ahead);
+    }
     if !run.status.success() {
         return Err(format!("{}:\n{}", from.display(), String::from_utf8_lossy(&run.stderr)));
     }
@@ -317,7 +350,7 @@ fn replacements() {
     }
     let mut failed: Vec<String> = Vec::new();
     #[allow(clippy::type_complexity)]
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<&str>, bool)> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<&str>, Form)> = Vec::new();
     // Every file of a replacement this build makes, made again now or not.
     let mut made: Vec<PathBuf> = Vec::new();
     let whole = sources.clone();
@@ -368,7 +401,7 @@ fn replacements() {
             line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
         });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
-        let mut variants: Vec<(PathBuf, Option<u32>, &str, Option<&str>, bool)> = Vec::new();
+        let mut variants: Vec<(PathBuf, Option<u32>, &str, Option<&str>, Form)> = Vec::new();
         let switched = std::iter::once(&COMMITTED_GUARD).chain(TITLE_FORMS).chain(ASKED_FORMS).filter(|(switch, _)| has_switch(&source, switch));
         for (dir, off) in
             std::iter::once((out.clone(), None)).chain(switched.map(|&(switch, dir)| (out.join(dir), Some(switch))))
@@ -376,9 +409,9 @@ fn replacements() {
             for (dir, opt_flag) in
                 [(dir.clone(), "-O3")].into_iter().chain(needs_nvidia_od.then(|| (dir.join("nvidia-od"), "-Od")))
             {
-                variants.push((dir.clone(), uses_layout.then_some(1_000_000), opt_flag, off, false));
+                variants.push((dir.clone(), uses_layout.then_some(1_000_000), opt_flag, off, Form::Own));
                 if uses_layout {
-                    variants.push((dir.join("heap-2097152"), Some(2_097_152), opt_flag, off, false));
+                    variants.push((dir.join("heap-2097152"), Some(2_097_152), opt_flag, off, Form::Own));
                 }
             }
         }
@@ -387,17 +420,23 @@ fn replacements() {
             let forms = TITLE_FORMS.iter().filter(|(switch, _)| *switch != RAW_ATOMICS && has_switch(&source, switch));
             let own = std::iter::once((out.join(EXACT), None));
             for (dir, off) in own.chain(forms.map(|&(switch, dir)| (out.join(EXACT).join(dir), Some(switch)))) {
-                variants.push((dir, uses_layout.then_some(1_000_000), "-O3", off, true));
+                variants.push((dir, uses_layout.then_some(1_000_000), "-O3", off, Form::Exact));
             }
         }
-        for (dir, heap_size, opt_flag, off, exact) in variants {
+        if out == base && traces(&source, sources) {
+            variants.push((out.join(NO_RAYS), uses_layout.then_some(1_000_000), "-O3", None, Form::NoRays));
+            if uses_layout {
+                variants.push((out.join(NO_RAYS).join("heap-2097152"), Some(2_097_152), "-O3", None, Form::NoRays));
+            }
+        }
+        for (dir, heap_size, opt_flag, off, form) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
             made.push(to.clone());
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, off, exact));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, off, form));
         }
     }
     if !jobs.is_empty() {
@@ -412,10 +451,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag, off, exact)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, off, form)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, off, exact) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, off, form) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }

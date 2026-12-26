@@ -50,7 +50,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use leonida_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use leonida_shader::emit::{
@@ -202,6 +202,9 @@ struct File {
     /// The same source compiled without the `fast` flag ([`EXACT`]), which a Radeon takes under Windows
     /// ([`takes_exact`]); for the portable view heap alone.
     exact: Option<Box<File>>,
+    /// The same source compiled with rays that all miss ([`NO_RAYS`], its own `wide` beside it), for a card that has no ray
+    /// queries. It declares no structure.
+    no_rays: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -255,6 +258,9 @@ static TYPED_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 
 /// The same of the builds a Radeon takes ([`EXACT`]).
 static EXACT_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
+
+/// The same of the builds a card without ray queries takes ([`NO_RAYS`]).
+static NO_RAYS_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 
 /// The folder of mesh programs written by hand, in the replacements' one (`shaders/replace/meshes`): they are taken with
 /// `LEONIDA_OWN_MESHES` alone.
@@ -318,6 +324,10 @@ pub(crate) fn identity() -> [u8; 32] {
             if takes_exact(&host) {
                 hash.update(EXACT_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
             }
+            // And those of a card without ray queries, likewise.
+            if host.rays_miss {
+                hash.update(NO_RAYS_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
+            }
         }
     }
     *hash.finalize().as_bytes()
@@ -360,6 +370,11 @@ fn exact_identity(dir: &Path) -> [u8; 32] {
     identity_of(dir, &subs.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
+/// [`folder_identity`] of the builds a card without ray queries takes ([`NO_RAYS`]).
+fn no_rays_identity(dir: &Path) -> [u8; 32] {
+    identity_of(dir, &[NO_RAYS, &format!("{NO_RAYS}/heap-2097152")])
+}
+
 /// [`folder_identity`] of the folders `subs` of `dir`.
 fn identity_of(dir: &Path, subs: &[&str]) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
@@ -390,11 +405,11 @@ fn identity_of(dir: &Path, subs: &[&str]) -> [u8; 32] {
 }
 
 /// The list of what the build made ([`MADE_LIST`]) as every card's identity takes it: without the builds that are an
-/// Intel card's alone ([`RAW_ATOMICS`]), a Radeon's ([`EXACT`]), an option's ([`ASKED_FORMS`]) or a switch's ([`MESHES`]),
-/// for which nobody else is to go over their pipelines again.
+/// Intel card's alone ([`RAW_ATOMICS`]), a Radeon's ([`EXACT`]), an old card's ([`NO_RAYS`]), an option's ([`ASKED_FORMS`])
+/// or a switch's ([`MESHES`]), for which nobody else is to go over their pipelines again.
 fn without_typed(list: &[u8]) -> Vec<u8> {
     let typed = TITLE_FORMS.iter().filter(|(switch, _)| *switch == RAW_ATOMICS);
-    let folders: Vec<&str> = typed.chain(ASKED_FORMS).map(|(_, folder)| *folder).chain([EXACT, MESHES]).collect();
+    let folders: Vec<&str> = typed.chain(ASKED_FORMS).map(|(_, folder)| *folder).chain([EXACT, NO_RAYS, MESHES]).collect();
     let within = |line: &[u8], folder: &str| line.strip_prefix(folder.as_bytes()).is_some_and(|rest| rest.starts_with(b"/"));
     let theirs = |line: &&[u8]| folders.iter().any(|folder| within(line, folder));
     list.split_inclusive(|&b| b == b'\n').filter(|line| !theirs(line)).collect::<Vec<_>>().concat()
@@ -889,6 +904,32 @@ struct Host {
     exact_asked: bool,
     /// [`tires_the_compiler`], unless [`sun_shadows_forced`] (false before the host device is made, offline).
     tired_compiler: bool,
+    /// Its driver takes no ray query, and it gets the builds without ([`rays_miss`]; false before the host device is made,
+    /// offline).
+    rays_miss: bool,
+}
+
+static RAYS_MISS: AtomicBool = AtomicBool::new(false);
+
+/// Told as the host device is made whether it takes ray queries (DirectX ray tracing 1.1) and whether it is an Intel
+/// card: whether the replacements that trace are to run in their build whose rays all miss ([`NO_RAYS`]). They are where
+/// the card takes none and the folder has such builds; not on an Intel card, whose atomics are other builds' too. This is
+/// what the card has: neither a choice of the player's nor a variable changes it, so a card that traces never gets another
+/// program for one.
+///
+/// The programs they stand in for are then to be translated as for a card that takes ray queries: that is the form the
+/// replacements were written for, down to the places of the numbers they are given.
+pub(crate) fn rays_miss(queries: bool, intel: bool) -> bool {
+    let there = || FOLDER.get().and_then(|f| f.as_ref().ok()).is_some_and(|files| files.values().any(|f| f.no_rays.is_some()));
+    let miss = !queries && !intel && there();
+    RAYS_MISS.store(miss, Relaxed);
+    if miss {
+        tracing::info!(
+            "shader replacements: this card takes no ray query (DirectX ray tracing 1.1), so the programs that trace run in \
+             builds whose rays all miss"
+        );
+    }
+    miss
 }
 
 impl Host {
@@ -902,6 +943,7 @@ impl Host {
             (h.nvidia_driver_version(), h.is_nvidia_blackwell())
         });
         Self {
+            rays_miss: RAYS_MISS.load(Relaxed),
             tired_compiler: tires_the_compiler(driver, blackwell) && !*FORCED.get_or_init(forced),
             exact_asked: *EXACT_ASKED
                 .get_or_init(|| steady_from(std::env::var("LEONIDA_EXACT_REPLACEMENTS").ok().as_deref())),
@@ -1028,9 +1070,29 @@ fn pick_title_form(file: &File, on: impl Fn(&str) -> bool) -> &File {
 }
 
 /// The build of `file` the switches of its source take (no source has the guard and one of [`TITLE_FORMS`] or
-/// [`ASKED_FORMS`]).
+/// [`ASKED_FORMS`]), or before them the one whose rays all miss, on a card that has none.
 fn pick_switched_variant(file: &File) -> &File {
-    pick_title_form(pick_guard_variant(file), takes_its_own)
+    without_rays(file, &Host::now()).unwrap_or_else(|| pick_title_form(pick_guard_variant(file), takes_its_own))
+}
+
+/// The build of `file` whose rays all miss, where `host` takes those.
+fn without_rays<'a>(file: &'a File, host: &Host) -> Option<&'a File> {
+    file.no_rays.as_deref().filter(|_| host.rays_miss)
+}
+
+/// `host` without the views of structures and of what stands beside them, which a build whose rays all miss does not
+/// read: there is nothing to show at them.
+fn no_structures(mut host: HostShader) -> HostShader {
+    use crate::rt::{SLOT_INSTANCES, SLOT_POOL};
+    host.root_srvs.retain(|&slot| !is_rtas_slot(slot));
+    let beside = |slot: u8| (SLOT_INSTANCES..SLOT_INSTANCES + RTAS_VIEWS).contains(&slot) || slot == SLOT_POOL || slot == SLOT_RT_COUNTS;
+    host.root_uavs.retain(|&slot| !beside(slot));
+    host
+}
+
+/// Whether the replacement in use for program `hash` is a build whose rays all miss ([`NO_RAYS`]): it traces nothing.
+pub(crate) fn rays_all_miss(hash: &str) -> bool {
+    entry(hash, "compute").is_some_and(|file| without_rays(file, &Host::now()).is_some())
 }
 
 /// Tells the translator which programs have a replacement (`programs`, their hashes): it keeps those
@@ -1076,6 +1138,7 @@ pub fn open() -> Result<(), String> {
             let _ = TITLE_IDENTITY.set(title_identity(&dir, |switch| switch == RAW_ATOMICS || steady(switch)));
             let _ = TYPED_IDENTITY.set(title_identity(&dir, |switch| switch != RAW_ATOMICS));
             let _ = EXACT_IDENTITY.set(exact_identity(&dir));
+            let _ = NO_RAYS_IDENTITY.set(no_rays_identity(&dir));
             // The raw versions of the shadows' programs, only where they may be used.
             if crate::raw_shadows::mode() != crate::raw_shadows::Mode::Off {
                 let _ = RAW.set(read_apart(&Made::of(&dir), &dir.join("raw"), "compute", "raw shadows"));
@@ -1464,6 +1527,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         with_promoted_bindings = files.values().filter(|f| f.promoted.is_some()).count(),
         with_a_title_form = files.values().filter(|f| !f.title.is_empty()).count(),
         with_an_exact_build = files.values().filter(|f| f.exact.is_some()).count(),
+        with_a_build_without_rays = files.values().filter(|f| f.no_rays.is_some()).count(),
         refused,
         "shader replacements: folder read"
     );
@@ -1578,6 +1642,20 @@ fn load_od(
     Some(Box::new(od))
 }
 
+/// The build of `base` in `dir` ([`NO_RAYS`], its own `wide` beside it) whose rays all miss, if there is one: it has the
+/// structures of `base` nowhere in it, so none is bound for it.
+fn load_no_rays(made: &Made, dir: &Path, fname: &std::ffi::OsStr, base: &File, refused: &mut u64) -> Option<Box<File>> {
+    let mut load = |path: PathBuf, label| {
+        let mut file = load_variant(made, &path, base, label, refused)?;
+        file.views.clear();
+        file.heap = false;
+        Some(file)
+    };
+    let mut file = load(dir.join(fname), NO_RAYS)?;
+    file.wide = load(dir.join("heap-2097152").join(fname), "no-rays wide").map(Box::new);
+    Some(Box::new(file))
+}
+
 /// A variant inherits the portable file's interface and structure views.
 /// Only installed replacements qualify, so removing one also removes its variant.
 fn attach_variants(made: &Made, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
@@ -1591,6 +1669,7 @@ fn attach_variants(made: &Made, files: &mut HashMap<(String, &'static str), File
         file.wide = load_variant(made, &dir.join("heap-2097152").join(&fname), file, "wide", refused).map(Box::new);
         file.od = load_od(made, dir, &fname, file, "-Od", refused);
         file.exact = load_variant(made, &dir.join(EXACT).join(&fname), file, EXACT, refused).map(Box::new);
+        file.no_rays = load_no_rays(made, &dir.join(NO_RAYS), &fname, file, refused);
         let unguarded_dir = dir.join("committed-unguarded");
         if let Some(mut unguarded) = load_variant(made, &unguarded_dir.join(&fname), file, "unguarded", refused) {
             unguarded.wide =
@@ -1827,6 +1906,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         unguarded: None,
         title: Vec::new(),
         exact: None,
+        no_rays: None,
     };
     Ok(((hash, stage), file))
 }
@@ -2210,6 +2290,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
+    let with = if rays_all_miss(hash) { no_structures(with) } else { with };
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, file.promoted.as_ref(), b, r))).then_some(b)
@@ -2528,11 +2609,9 @@ mod promoted_tests {
         assert_eq!(shape("rawu"), None);
     }
 
-    /// A replacement's promoted registers count as declared only with its files, each table view
-    /// of the shape it declares (raw against typed, and the dimension).
-    #[test]
-    fn promoted_registers_are_declared_by_the_files_alone() {
-        let host = leonida_shader::emit::HostShader {
+    /// A compute program that is given nothing.
+    pub(super) fn no_shader() -> leonida_shader::emit::HostShader {
+        leonida_shader::emit::HostShader {
             stage: leonida_shader::HwStage::Cs,
             dxil: Vec::new(),
             user_data: Vec::new(),
@@ -2550,7 +2629,14 @@ mod promoted_tests {
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
             packed_outputs: false,
-        };
+        }
+    }
+
+    /// A replacement's promoted registers count as declared only with its files, each table view
+    /// of the shape it declares (raw against typed, and the dimension).
+    #[test]
+    fn promoted_registers_are_declared_by_the_files_alone() {
+        let host = no_shader();
         let p = read(&[("cbvs", "128 1 3\n"), ("srvs", "shift 6\n129 0 2 64\n"), ("tsrvs", "0 0 4 tex2d\n1 0 5 raw\n")]).unwrap();
         let b = |kind, space, reg, resource_kind| Binding { kind, space, lower: reg, upper: reg, structure: false, resource_kind };
         assert!(declared(&host, Some(&p), &b(2, 1, 128, None), 128));
@@ -2747,6 +2833,7 @@ mod tests {
             shadows_asked: false,
             exact_asked: true,
             tired_compiler: false,
+            rays_miss: false,
         };
         let nvidia = host(false, false, 32, 999_999);
         let arc = host(false, false, 16, 999_999);
@@ -3264,6 +3351,90 @@ mod tests {
         assert_eq!(taken(both, false, portable, false).as_deref(), Some("title-ambient"));
         assert_eq!(taken(plain, true, portable, true).as_deref(), Some(""), "none: the folder's own");
         assert_eq!(taken(both, true, large, true).as_deref(), Some("heap-2097152"), "none for the large heap");
+    }
+
+    /// On a card without ray queries the programs whose walks become some are translated for their replacements, and the
+    /// driver would refuse the translation itself: each of them has a source that traces, so a build whose rays all miss.
+    /// That one is bound no structure, and nothing that stands beside one.
+    #[test]
+    fn every_program_that_traces_has_a_build_without_rays_and_no_structure_there() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let sources = root.join("../shaders/replace");
+        let text = |path: std::path::PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+        let traces = |source: &str| {
+            let headers = source.lines().filter_map(|line| line.trim().strip_prefix("#include \"")?.strip_suffix('"'));
+            source.contains("RayQuery<") || headers.map(|name| text(sources.join(name))).any(|header| header.contains("RayQuery<"))
+        };
+        let mut listed = 0;
+        for file in std::fs::read_dir(root.join("leonida-shader/src/emit/sites/table")).unwrap().flatten() {
+            for word in text(file.path()).split("hash: 0x").skip(1) {
+                let hash: String = word.chars().filter(|c| *c != '_').take_while(char::is_ascii_hexdigit).collect();
+                assert!(leonida_shader::emit::sites::listed(u64::from_str_radix(&hash, 16).unwrap()), "{hash}");
+                assert!(traces(&text(sources.join(format!("{hash:0>16}.compute.hlsl")))), "{hash}: no source that traces");
+                listed += 1;
+            }
+        }
+        assert!(listed > 50, "{listed}");
+
+        let mut host = super::promoted_tests::no_shader();
+        host.root_srvs = vec![252, 253, 248, 255, 249];
+        host.root_uavs = vec![3, 248, 249, 252, 254];
+        let without = super::no_structures(host);
+        assert_eq!((without.root_srvs, without.root_uavs), (vec![252, 253, 255], vec![3]));
+    }
+
+    /// The build whose rays all miss (`no-rays/`): a card without ray queries takes it, for either view heap and before any
+    /// switch's, and has no structure to bind for it. Every card that has them takes what it took, and goes over nothing
+    /// again when those builds come or change.
+    #[test]
+    fn the_build_without_rays_is_for_the_cards_that_have_none() {
+        use super::Host;
+        let container = empty_compute();
+        let (traces, plain) = ("0000000000000001", "0000000000000002");
+        let name = |hash: &str| format!("{hash}.compute.dxil");
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["heap-2097152", "exact", "typed-atomics", "whole-places", "no-rays/heap-2097152"] {
+            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+        }
+        let put = |sub: &str, hash: &str, bytes: &[u8]| std::fs::write(dir.path().join(sub).join(name(hash)), bytes).unwrap();
+        for sub in ["", "heap-2097152", "exact", "whole-places", "typed-atomics"] {
+            put(sub, traces, &container);
+        }
+        put("", plain, &container);
+        std::fs::write(dir.path().join(format!("{traces}.compute.views")), "0 1 0\nheap\n").unwrap();
+        let everyones = || {
+            let forms = [false, true].map(|on| super::title_identity(dir.path(), |_| on));
+            (super::folder_identity(dir.path()), forms, super::exact_identity(dir.path()))
+        };
+        let (before, mut id) = (everyones(), super::no_rays_identity(dir.path()));
+        for sub in ["no-rays", "no-rays/heap-2097152"] {
+            put(sub, traces, &container);
+            let with = super::no_rays_identity(dir.path());
+            assert_ne!(with, id, "{sub} counts for a card without ray queries");
+            id = with;
+        }
+        assert_eq!(everyones(), before, "and for no other card");
+        let list: &[u8] = b"a.dxil\nno-rays/a.dxil\nno-rays/heap-2097152/a.dxil\n";
+        assert_eq!(super::without_typed(list), b"a.dxil\n", "nor does the list of what was made");
+
+        let files = super::read(dir.path()).unwrap();
+        let file = |hash: &str| &files[&(hash.to_owned(), "compute")];
+        let with = Host { amd: false, nvidia: true, wine: false, max_wave: 32, null_slot: 999_999, shadows_asked: false,
+            exact_asked: true, tired_compiler: false, rays_miss: false };
+        let without = Host { rays_miss: true, ..with };
+        for hash in [traces, plain] {
+            assert!(super::without_rays(file(hash), &with).is_none(), "{hash}: a card that traces");
+        }
+        assert!(super::without_rays(file(plain), &without).is_none(), "one that traces nothing has none");
+        assert!(!file(traces).views.is_empty() && file(traces).heap, "the folder's own has its structures");
+        let taken = super::without_rays(file(traces), &without).expect("its build");
+        for (null_slot, sub) in [(999_999, "no-rays"), ((1 << 21) - 1, "no-rays/heap-2097152")] {
+            for exact in [false, true] {
+                let taken = super::pick_heap_variant_for(taken, null_slot, exact).expect("one for each heap");
+                assert_eq!(taken.path, dir.path().join(sub).join(name(traces)));
+                assert!(taken.views.is_empty() && !taken.heap, "no structure is bound for it");
+            }
+        }
     }
 
     /// A source with a switch of `TITLE_FORMS` says what it is without it: the switch is 1 in it unless the build says
