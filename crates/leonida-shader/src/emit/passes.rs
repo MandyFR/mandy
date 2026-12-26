@@ -191,10 +191,11 @@ pub enum FastMath {
 
 /// The mode with neither switch set: [`FastMath::Full`] on NVIDIA's cards, the ones it was played
 /// on; [`FastMath::Flm3`] on the others that may trust what memory holds ([`fast_math_card`]);
-/// [`FastMath::Stored`] on the rest.
+/// [`FastMath::Exact`] on the rest, for as long as nobody whose card showed the points that took
+/// `flm3` off them has looked at [`FastMath::Stored`].
 fn card_default(trusts_memory: bool, nvidia: bool) -> FastMath {
     match (trusts_memory, nvidia) {
-        (false, _) => FastMath::Stored,
+        (false, _) => FastMath::Exact,
         (true, true) => FastMath::Full,
         (true, false) => FastMath::Flm3,
     }
@@ -373,14 +374,14 @@ pub(crate) fn demand_sink_exit_loads_on() -> bool {
 
 #[cfg(test)]
 mod tests {
-    /// Full fast maths on NVIDIA's cards alone; memory doubted on a card that may not trust it.
+    /// Full fast maths on NVIDIA's cards alone; none on a card that may not trust its memory.
     #[test]
     fn full_fast_maths_are_the_default_of_nvidias_cards_alone() {
         use super::{FastMath, card_default};
         assert_eq!(card_default(true, true), FastMath::Full);
         assert_eq!(card_default(true, false), FastMath::Flm3);
-        assert_eq!(card_default(false, false), FastMath::Stored);
-        assert_eq!(card_default(false, true), FastMath::Stored);
+        assert_eq!(card_default(false, false), FastMath::Exact);
+        assert_eq!(card_default(false, true), FastMath::Exact);
     }
 
     #[test]
