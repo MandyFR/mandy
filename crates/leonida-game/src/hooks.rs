@@ -1720,6 +1720,9 @@ pub struct PauseMenu {
     /// one is chosen.
     pub reads_language: Function,
     pub language: usize,
+    /// A byte that is not 0 while a mission is on. The save above does not look at it (the title's scripts do not ask for
+    /// one meanwhile): only the layer does.
+    pub on_a_mission: usize,
     /// Where the title's code ends, and its tables of functions after it.
     pub code_to: usize,
     pub tables_to: usize,
@@ -3569,6 +3572,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         // mov eax, [rip+...]; mov [rcx], eax; ret.
         reads_language: Function { rva: 0x221_7510, entry: Code::new(9, 0x3683_415c_4620_eb87), rip_relative: &[] },
         language: 0x71B_8C70,
+        on_a_mission: 0x9E4_0E38,
         code_to: 0x5F4_1000,
         tables_to: 0x67E_2000,
         row: 0x631_0470,

@@ -91,7 +91,7 @@ fn lock() -> std::sync::MutexGuard<'static, Mail> {
 /// Why the game was not saved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Why {
-    /// The title said no: a mission, a chase, a scene.
+    /// The title said no, or a mission is on: the title would save in the middle of it (seen: it does in a chase).
     Refused,
     /// Automatic saves are off in the game's settings.
     TurnedOff,

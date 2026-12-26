@@ -510,6 +510,11 @@ pub fn updated() {
 }
 
 impl Menu {
+    fn on_a_mission(&self) -> bool {
+        let mut on = [0u8];
+        mem::read(self.base + self.table.on_a_mission, &mut on) && on[0] != 0
+    }
+
     fn does(&self, ask: Ask) -> Answer {
         let native = |f: &Function| {
             // SAFETY: a native's handler of this build, compared before anything was placed, that takes nothing; on the
@@ -526,6 +531,10 @@ impl Menu {
             }
             Ask::Saving => Answer::Saving(native(&self.table.is_saving)),
             Ask::Save if !native(&self.table.autosave_on) => Answer::TurnedOff,
+            Ask::Save if self.on_a_mission() => {
+                tracing::info!("quit entry: not saved: a mission is on");
+                Answer::Refused
+            }
             Ask::Save if native(&self.table.is_saving) => Answer::Busy,
             Ask::Save if native(&self.table.ask_save) => Answer::Accepted,
             Ask::Save => Answer::Refused,
