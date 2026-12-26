@@ -243,6 +243,62 @@ describe('createStores', () => {
     expect(stores.motion.animate).toBe(false)
   })
 
+  test('the first install of a zip on Linux gives the window the leonida.exe, and it keeps it', async () => {
+    const exe = '/games/mandy/leonida.exe'
+    const zip = { path: '/a.zip', version: '2.2.1', currentVersion: '2.2.0', origin: 'official' as const, older: false }
+    const { stores, calls } = await setup({
+      commands: { lookAtZip: () => Promise.resolve(zip), installZip: () => Promise.resolve(exe) },
+    })
+    stores.settings.config.paths.leonidaExe = ''
+    await stores.givenZip.look(['/a.zip'])
+    await stores.givenZip.install()
+    expect(stores.givenZip.state.kind).toBe('idle')
+    expect(stores.settings.config.paths.leonidaExe).toBe(exe)
+    expect((calls.saveConfig?.at(-1)?.[0] as { paths: { leonidaExe: string } }).paths.leonidaExe).toBe(exe)
+    expect(stores.notices.items.map((n) => n.title)).toContain(t('update.installed', { version: '2.2.1' }))
+  })
+
+  test('an update on offer goes once the same version came as a zip (Linux)', async () => {
+    let done = false
+    const zip = {
+      path: '/a.zip',
+      version: '1.10.0',
+      currentVersion: '1.9.0',
+      origin: 'official' as const,
+      older: false,
+    }
+    const { stores, backend } = await setup({ scenario: 'update-ready' })
+    const { commands } = backend
+    const offered = commands.checkUpdate
+    commands.checkUpdate = async () => ({ ...(await offered()), updateAvailable: !done })
+    commands.lookAtZip = () => Promise.resolve(zip)
+    commands.installZip = () => {
+      done = true
+      return Promise.resolve('/games/mandy/leonida.exe')
+    }
+    await stores.update.check()
+    expect(stores.update.state.kind).toBe('available')
+    await stores.givenZip.look(['/a.zip'])
+    await stores.givenZip.install()
+    await vi.waitFor(() => expect(stores.update.state.kind).toBe('up-to-date'))
+  })
+
+  test('PLAY during an update says that it restarts, and on Linux only that it is on', async () => {
+    const { stores } = await setup({
+      scenario: 'update-ready',
+      commands: { installUpdate: () => new Promise(() => {}) },
+    })
+    await stores.update.check()
+    void stores.update.install()
+    await stores.run.play()
+    expect(stores.notices.items.map((n) => n.title)).toEqual([t('play.notice.updating')])
+    const agent = vi.spyOn(navigator, 'userAgent', 'get')
+    agent.mockReturnValue('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15')
+    await stores.run.play()
+    agent.mockRestore()
+    expect(stores.notices.items.map((n) => n.title)).toEqual([t('play.notice.updating_on')])
+  })
+
   test('a game run that is starting makes the runtime installs and the update wait (processActive reads the run)', async () => {
     const { stores, calls } = await setup({ scenario: 'update-ready' })
     await stores.update.check()

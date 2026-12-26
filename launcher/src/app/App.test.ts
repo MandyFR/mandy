@@ -664,6 +664,17 @@ describe('version and update', () => {
     expect(t.calls.installUpdate).toHaveLength(1)
   })
 
+  test('on Linux the button says Update: the launcher does not restart', async () => {
+    const agent = vi.spyOn(navigator, 'userAgent', 'get')
+    agent.mockReturnValue('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15')
+    await startPlain({ scenario: 'update-ready' })
+    await userEvent.setup().click(await screen.findByTestId('update-pill'))
+    const card = screen.getByRole('dialog', { name: 'Mandy 1.10.0' })
+    expect(within(card).getByRole('button', { name: 'Update' })).toBeInTheDocument()
+    expect(card).not.toHaveTextContent('restart')
+    agent.mockRestore()
+  })
+
   test('Later closes the card, and a press outside does too', async () => {
     await startPlain({ scenario: 'update-ready' })
     const user = userEvent.setup()

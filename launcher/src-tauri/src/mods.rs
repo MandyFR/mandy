@@ -591,7 +591,7 @@ fn status_of(entry: &Mod, dir: &Path, manifest: &Manifest) -> Status {
         missing_needs: entry
             .needs
             .iter()
-            .filter(|need| safe_relative(need).map_or(true, |rel| !dir.join(rel).is_file()))
+            .filter(|need| safe_relative(need).map_or(true, |rel| !is_there(dir, &rel)))
             .cloned()
             .collect(),
         missing_mods: Vec::new(),
@@ -604,6 +604,17 @@ fn status_of(entry: &Mod, dir: &Path, manifest: &Manifest) -> Status {
         off: files.iter().any(|name| !dir.join(name).exists()),
         files,
     }
+}
+
+/// Whether the game finds the file `rel` of the mods folder: under Wine as under Windows, whatever its capitals.
+fn is_there(dir: &Path, rel: &Path) -> bool {
+    if dir.join(rel).is_file() || cfg!(windows) {
+        return dir.join(rel).is_file();
+    }
+    let found = rel.components().try_fold(dir.to_owned(), |at, part| {
+        fs::read_dir(at).ok()?.flatten().find(|entry| entry.file_name().eq_ignore_ascii_case(part)).map(|entry| entry.path())
+    });
+    found.is_some_and(|file| file.is_file())
 }
 
 /// The offered mods of `entries` that bring the files `needs` names, each once.

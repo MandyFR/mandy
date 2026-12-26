@@ -631,12 +631,52 @@ pub(crate) fn prepare_state_now(
 }
 
 /// How long the launcher waits for a question it asks leonida.exe (`fg-tools`, `recommend`) before it gives up.
+#[cfg(windows)]
 const ASK_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+#[cfg(not(windows))]
+const ASK_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(target_os = "linux")]
+fn wrap_prepared(
+    prepared: &Command,
+    config: &Config,
+    base: &Path,
+    root: &Path,
+    extra_args: &[std::ffi::OsString],
+    diagnostic: bool,
+) -> Result<Command> {
+    let mut args: Vec<std::ffi::OsString> = prepared.get_args().map(|a| a.to_os_string()).collect();
+    args.extend_from_slice(extra_args);
+    let envs: Vec<(String, std::ffi::OsString)> = prepared
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_os_string())))
+        .collect();
+    crate::linux::wrap_windows_command(
+        config,
+        base,
+        Path::new(prepared.get_program()),
+        root,
+        &args,
+        &envs,
+        diagnostic,
+    )
+}
+
+/// Stops a question asked of leonida.exe. On Linux the child is a wrapper with Wine and leonida.exe behind it, and all of
+/// it is stopped, so that nothing is written after the answer was given up: Proton, Wine and `gamemoderun` keep them in
+/// the wrapper's process group, and `umu-run`, which gives them a session of their own, passes the signal on to them.
+fn stop_question(child: &mut Child) {
+    #[cfg(target_os = "linux")]
+    crate::linux::kill_process_group(child);
+    #[cfg(not(target_os = "linux"))]
+    let _ = child.kill();
+    let _ = child.wait();
+}
 
 /// The child's output, or None when it has not ended within `limit` (it is then stopped): a question that hangs
 /// leaves its card unshown instead of holding a thread. The pipes are read only until the same limit too: a child
 /// that ended while a process it started still holds them gives what was read by then.
-fn output_within(child: &mut Command, limit: Duration) -> std::io::Result<Option<std::process::Output>> {
+pub(crate) fn output_within(child: &mut Command, limit: Duration) -> std::io::Result<Option<std::process::Output>> {
     let mut running = child.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let (done, finished) = mpsc::channel();
     let stdout = read_pipe(running.stdout.take(), done.clone());
@@ -648,14 +688,12 @@ fn output_within(child: &mut Command, limit: Duration) -> std::io::Result<Option
             Ok(None) => {}
             Err(error) => {
                 // Not left running behind the error.
-                let _ = running.kill();
-                let _ = running.wait();
+                stop_question(&mut running);
                 return Err(error);
             }
         }
         if Instant::now() >= deadline {
-            let _ = running.kill();
-            let _ = running.wait();
+            stop_question(&mut running);
             return Ok(None);
         }
         thread::sleep(Duration::from_millis(50));
@@ -715,8 +753,20 @@ pub(crate) fn ditto_found(config: &Config, root: &Path, of_this_pc: Option<std::
 /// What the game would find for frame generation with PLAY's settings: `leonida.exe fg-tools --json` run with
 /// the same environment (the card, an MFG Unlocker or OptiScaler found beside it, what is chosen and why). None
 /// when this leonida.exe has no such command (an older build) or its answer is not JSON.
-pub fn fg_tools(config: &Config, root: &Path) -> Result<Option<serde_json::Value>> {
+pub fn fg_tools(config: &Config, root: &Path, base: &Path) -> Result<Option<serde_json::Value>> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = base;
     let mut child = question_env(config, root)?;
+    #[cfg(target_os = "linux")]
+    let mut child = wrap_prepared(
+        &child,
+        config,
+        base,
+        root,
+        &["fg-tools".into(), "--json".into()],
+        false,
+    )?;
+    #[cfg(not(target_os = "linux"))]
     child.current_dir(root).env("NO_COLOR", "1").arg("fg-tools").arg("--json");
     let Some(out) = output_within(&mut child, ASK_LIMIT).context("Starting leonida.exe fg-tools")? else {
         return Ok(None);
@@ -733,16 +783,32 @@ pub fn fg_tools(config: &Config, root: &Path) -> Result<Option<serde_json::Value
 /// (apply or decline) that fails or does not end is an error (leonida.exe's last stderr line, or the limit), so the
 /// launcher does not report it as done. It is not proof that nothing was written: an answer stopped at the limit
 /// may have written part of the file, which the launcher reads again.
-pub fn recommend(config: &Config, root: &Path, action: &str) -> Result<Option<serde_json::Value>> {
+pub fn recommend(config: &Config, root: &Path, base: &Path, action: &str) -> Result<Option<serde_json::Value>> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = base;
     let mut child = question_env(config, root)?;
-    child.current_dir(root).env("NO_COLOR", "1").arg("recommend").arg(config.paths.game_dir.join(GAME_EXE));
     let answer = match action {
         "apply" => Some("--apply"),
         "decline" => Some("--decline"),
         _ => None,
     };
-    if let Some(flag) = answer {
-        child.arg(flag);
+    #[cfg(target_os = "linux")]
+    let mut child = {
+        let mut extra: Vec<std::ffi::OsString> = vec![
+            "recommend".into(),
+            config.paths.game_dir.join(GAME_EXE).into_os_string(),
+        ];
+        if let Some(flag) = answer {
+            extra.push(flag.into());
+        }
+        wrap_prepared(&child, config, base, root, &extra, false)?
+    };
+    #[cfg(not(target_os = "linux"))]
+    {
+        child.current_dir(root).env("NO_COLOR", "1").arg("recommend").arg(config.paths.game_dir.join(GAME_EXE));
+        if let Some(flag) = answer {
+            child.arg(flag);
+        }
     }
     let Some(out) = output_within(&mut child, ASK_LIMIT).context("Starting leonida.exe recommend")? else {
         if let Some(flag) = answer {
@@ -832,9 +898,27 @@ pub(crate) fn parse_advanced(text: &str) -> (Vec<(String, String)>, Vec<String>)
 }
 
 fn advanced_name(name: &str) -> bool {
-    name.strip_prefix("LEONIDA_").is_some_and(|rest| {
-        (1..=64).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-    })
+    let valid_chars = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    };
+    if let Some(rest) = name.strip_prefix("LEONIDA_") {
+        return valid_chars(rest);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for prefix in [
+            "VKD3D_", "PROTON_", "WINE", "DXVK_", "RADV_", "MESA_", "AMD_", "DRI_PRIME", "MANGOHUD", "__GL_", "__NV_",
+        ] {
+            if let Some(rest) = name.strip_prefix(prefix) {
+                return (rest.is_empty() && matches!(prefix, "DRI_PRIME" | "MANGOHUD"))
+                    || valid_chars(rest);
+            }
+        }
+    }
+    false
 }
 
 /// The precompile's progress lines leonida.exe writes before the game (Mandy's protocol, MANDY_LAUNCHER=1):
@@ -1246,7 +1330,7 @@ fn run_end(
         Ok(report) => {
             status.failed = true;
             if kind != Kind::Profile {
-                status.reason = Some(crash_reason(report.exit.code(), report.panic.is_some()));
+                status.reason = Some(crash_reason(report.code(), report.panic.is_some()));
             }
             status.mods = blamed_mods(kind, &report);
             status.said = (kind != Kind::Profile).then(|| last_words(&report)).flatten();
@@ -1287,6 +1371,9 @@ struct RunReport {
     removed: Option<String>,
     /// By how much the card's clocks were raised, as the game said last.
     raised_clocks: Option<String>,
+    /// The game said that the graphics card was lost, with a reason or without one.
+    #[cfg_attr(windows, allow(dead_code, reason = "Windows gives the whole exit code"))]
+    card_lost: bool,
     /// The last `Error: …` leonida.exe gave up with.
     error: Option<String>,
     /// The lines under it, after `Caused by:`.
@@ -1297,7 +1384,35 @@ struct RunReport {
     vendor: Option<u32>,
 }
 
+/// The code Windows ended the run with. Wine and Proton keep the last eight bits of it (0xC0000005 and 0x887A0005 are
+/// both a 5): the rest comes from what the game said before it ended, `fault` (its line on an unhandled exception) and
+/// `card_lost` (its line on the card), when the bits agree. A fail-fast says nothing; leonida.exe has no 9 of its own.
+#[cfg(any(not(windows), test))]
+fn whole_code(code: i32, fault: Option<&str>, card_lost: bool) -> i32 {
+    let faulted = fault.and_then(|line| {
+        let line = line.to_ascii_lowercase();
+        let (_, rest) = line.split_once("unhandled exception 0x")?;
+        let end = rest.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(rest.len());
+        u32::from_str_radix(&rest[..end], 16).ok()
+    });
+    let lost: &[u32] = if card_lost { &[0x887A_0005, 0x887A_0006] } else { &[] };
+    lost.iter()
+        .copied()
+        .chain(faulted)
+        .chain([0xC000_0409])
+        .find(|whole| (whole & 0xFF) as i32 == code)
+        .map_or(code, |whole| whole as i32)
+}
+
 impl RunReport {
+    /// The run's exit code, as Windows gives it.
+    fn code(&self) -> Option<i32> {
+        let code = self.exit.code();
+        #[cfg(not(windows))]
+        let code = code.map(|code| whole_code(code, self.fault.first().map(String::as_str), self.card_lost));
+        code
+    }
+
     /// What a report to the team calls the way this run of `kind` ended; `None` when it ended well.
     fn crash(&self, kind: Kind) -> Option<Crash> {
         if self.exit.success() {
@@ -1306,7 +1421,7 @@ impl RunReport {
         Crash::of(
             kind,
             Ending {
-                code: self.exit.code(),
+                code: self.code(),
                 panic: self.panic.clone(),
                 panic_said: self.panic_said.clone(),
                 fault: self.fault.first().cloned(),
@@ -1550,6 +1665,9 @@ impl Runner {
             if let Some(child) = active.child.as_mut()
                 && child.try_wait()?.is_none()
             {
+                #[cfg(target_os = "linux")]
+                crate::linux::kill_process_group(child);
+                #[cfg(not(target_os = "linux"))]
                 child.kill().context("Stopping leonida.exe")?;
             }
         }
@@ -1621,6 +1739,7 @@ impl Runner {
         };
         drop(active);
         let runner = self.clone();
+        let base_dir = base.to_owned();
         *self.crash.lock().unwrap() = None;
         output.message(format!("Starting {}", kind.label()));
         output.record_time(true);
@@ -1640,7 +1759,7 @@ impl Runner {
                 .taken
                 .read_identity(&config, stats::Identity::of);
             output.taken.watch_memory(&config);
-            let result = runner.run(first, &config, &root, &mut output);
+            let result = runner.run(first, &config, &root, &base_dir, diagnostic, &mut output);
             let mut active = runner.active.lock().unwrap();
             output.status.active = false;
             let crash = result.as_ref().ok().filter(|_| !active.cancelled).and_then(|report| report.crash(kind));
@@ -1679,15 +1798,22 @@ impl Runner {
         mut first: Command,
         config: &Config,
         root: &Path,
+        base: &Path,
+        diagnostic: bool,
         output: &mut Output,
     ) -> Result<RunReport> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = (base, diagnostic);
         let kind = output.status.kind;
         match kind {
             Kind::Play => {
-                if crate::pcsetup::ensure_gpu_preference(&config.paths.leonida_exe) {
-                    output.note("leonida.exe now runs on the High performance GPU (Windows graphics preference).");
+                #[cfg(windows)]
+                {
+                    if crate::pcsetup::ensure_gpu_preference(&config.paths.leonida_exe) {
+                        output.note("leonida.exe now runs on the High performance GPU (Windows graphics preference).");
+                    }
+                    ensure_nvprofile(&config.paths.leonida_exe, root, output);
                 }
-                ensure_nvprofile(&config.paths.leonida_exe, root, output);
             }
             Kind::Shaders => {
                 // The real precompile: the game's shaders translated and every pipeline of the shipped list made,
@@ -1696,10 +1822,28 @@ impl Runner {
                 shader_args(&mut first, config);
             }
             Kind::Profile => {
+                #[cfg(target_os = "linux")]
+                anyhow::bail!("NVIDIA shader profile is managed automatically on Linux.");
+                #[cfg(not(target_os = "linux"))]
                 first.args([NV_PROFILE, "--check"]);
             }
         };
+        #[cfg(target_os = "linux")]
+        {
+            let runner = crate::proton_setup::ensure_ready(
+                config,
+                base,
+                &mut |step| output.message(step.message),
+                &|| self.active.lock().unwrap().cancelled,
+            )?;
+            output.note(format!("Linux: {}", runner.label));
+        }
+        #[cfg(target_os = "linux")]
+        let mut first = wrap_prepared(&first, config, base, root, &[], diagnostic)?;
+        #[cfg(target_os = "linux")]
+        first.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let report = self.execute(first, output)?;
+        #[cfg(windows)]
         if kind == Kind::Profile
             && report.exit.code() == Some(1)
             && !self.active.lock().unwrap().cancelled
@@ -1725,6 +1869,10 @@ impl Runner {
                 .arg("translate")
                 .arg(&config.paths.game_dir)
                 .arg("--pipelines");
+            #[cfg(target_os = "linux")]
+            let mut fallback = wrap_prepared(&fallback, config, base, root, &[], diagnostic)?;
+            #[cfg(target_os = "linux")]
+            fallback.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
             let mut report = self.execute(fallback, output)?;
             report.compatibility_mode = true;
             return Ok(report);
@@ -1771,6 +1919,8 @@ impl Runner {
         let mut exit = None;
         let mut disconnected = false;
         let mut exited_at = None;
+        #[cfg(target_os = "linux")]
+        let mut saw_radv_warning = false;
         while exit.is_none() || !disconnected {
             let mut lines = Vec::new();
             match receive.recv_timeout(Duration::from_millis(60)) {
@@ -1832,7 +1982,19 @@ impl Runner {
                 unknown_prepare |= unknown_prepare_line(&lower);
             }
             // The progress lines feed the bar only, never the Output panel (one per pipeline: tens of thousands).
-            lines.retain(|line| precompile_progress(&line.text).is_none());
+            lines.retain(|line| {
+                if precompile_progress(&line.text).is_some() {
+                    return false;
+                }
+                #[cfg(target_os = "linux")]
+                if line.source == "stderr" && line.text.contains("radv is not a conformant Vulkan implementation") {
+                    if saw_radv_warning {
+                        return false;
+                    }
+                    saw_radv_warning = true;
+                }
+                true
+            });
             if !lines.is_empty() {
                 output.lines(&lines);
             }
@@ -1873,6 +2035,7 @@ impl Runner {
             panic_said,
             fault,
             frames,
+            card_lost: card.is_some(),
             removed: card.and_then(|(line, next)| device_removed::reason(&line, next.as_deref())),
             raised_clocks,
             error,
@@ -1901,7 +2064,10 @@ fn take_cause(causes: &mut Option<Vec<String>>, line: &str) {
 /// than a line from before it, so then there is none.
 fn last_words(report: &RunReport) -> Option<String> {
     const MOST: usize = 700;
-    let crashed = report.panic.is_some() || !report.fault.is_empty() || report.exit.code().is_none_or(|code| code < 0);
+    // Proton keeps the last eight bits of Windows' code: a crash's is no longer negative, and only the two codes the
+    // game gives up with are known for no crash.
+    let crash_code = |code: i32| if cfg!(windows) { code < 0 } else { !matches!(code, 1 | 78) };
+    let crashed = report.panic.is_some() || !report.fault.is_empty() || report.exit.code().is_none_or(crash_code);
     let error = report.error.as_deref().filter(|_| !crashed)?;
     let error = error.get("error: ".len()..)?.trim();
     if error.is_empty() {
@@ -1940,7 +2106,7 @@ fn read_recent_crash_tail(root: &Path, data_dir: &Path) -> String {
 
 fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -> String {
     if let Some(panic) = &report.panic {
-        return diagnose_panic(kind, report.exit.code(), panic);
+        return diagnose_panic(kind, report.code(), panic);
     }
     if let Some(said) = last_words(report) {
         return format!("{} ended: {said}", kind.label());
@@ -1950,14 +2116,22 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
         tail.push('\n');
         tail.push_str(line);
     }
-    let mut said = diagnose_exit_code(kind, report.exit.code(), &tail, report.vendor);
-    if let Some(clocks) = report.raised_clocks.as_ref().filter(|_| crash_reason(report.exit.code(), false) == CrashReason::DeviceLost) {
+    let mut said = diagnose_exit_code(kind, report.code(), &tail, report.vendor);
+    if let Some(clocks) = report.raised_clocks.as_ref().filter(|_| crash_reason(report.code(), false) == CrashReason::DeviceLost) {
         said.push_str(&format!(" The card is overclocked ({clocks}, core and memory): set it back to 0 before anything else."));
     }
     said
 }
 
+/// What to try after the card was lost. Every maker's driver comes from the same two places on Linux, and the shader
+/// memory PC Setup raises for NVIDIA is Windows' registry.
+#[cfg(target_os = "linux")]
+fn lost_card_advice(_vendor: Option<u32>) -> &'static str {
+    "Update your NVIDIA driver or Mesa, and Proton. On an 8 GB card, use Series S and close browsers and overlays. Send a report if it keeps happening."
+}
+
 /// What to try after the card was lost, for its maker: what is said of one card is wrong for another.
+#[cfg(not(target_os = "linux"))]
 fn lost_card_advice(vendor: Option<u32>) -> &'static str {
     match vendor {
         Some(0x10de) => "Raise the NVIDIA shader memory in PC Setup (PLAY asks for it once). On an 8 GB card, use Series S and close browsers and overlays.",
@@ -2008,7 +2182,14 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, vendor: O
     let lower = crash_tail.to_ascii_lowercase();
     match hex {
         0xC000_0005 if kind == Kind::Shaders => {
-            "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update your GPU driver, set your Windows pagefile to System Managed, and close other heavy apps.".into()
+            #[cfg(target_os = "linux")]
+            {
+                "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, verify Linux swap and vm.max_map_count in PC Setup, update Mesa/NVIDIA drivers, and close other heavy apps.".into()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                "Shader preparation crashed (0xC0000005). Click Prepare Shaders again: finished shaders are kept, so it continues where it stopped. If it keeps crashing, update your GPU driver, set your Windows pagefile to System Managed, and close other heavy apps.".into()
+            }
         }
         0xC000_0005 => {
             if lower.contains("amdxc64.dll") {
@@ -2016,16 +2197,37 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, vendor: O
             } else if lower.contains("nvwgf2umx.dll") || lower.contains("sl.interposer") || lower.contains("mfgunlocker") {
                 "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Built-in MFG-Unlocker or Frame Generation, and update your NVIDIA driver.".into()
             } else if lower.contains("leonida-image-") {
-                "Crash (0xC0000005 inside game code): Check that your Windows pagefile is System Managed (at least 2x RAM) and verify your game .rpf files are not corrupted.".into()
+                #[cfg(target_os = "linux")]
+                {
+                    "Crash (0xC0000005 inside game code): Check Swap and vm.max_map_count in PC Setup, and verify your game .rpf files are not corrupted.".into()
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    "Crash (0xC0000005 inside game code): Check that your Windows pagefile is System Managed (at least 2x RAM) and verify your game .rpf files are not corrupted.".into()
+                }
             } else {
-                "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, ensure Windows pagefile is System Managed, and check crashes.log in Open Logs Folder.".into()
+                #[cfg(target_os = "linux")]
+                {
+                    "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, check Swap and vm.max_map_count in PC Setup, and look at crashes.log in Open Logs Folder.".into()
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, ensure Windows pagefile is System Managed, and check crashes.log in Open Logs Folder.".into()
+                }
             }
         }
         0x887A_0005 | 0x887A_0006 => {
             format!("GPU Driver Reset / Device Removed (0x887A0005): {}", lost_card_advice(vendor))
         }
         0xC000_0409 => {
-            "Fail-fast stop (0xC0000409): the game ended itself on a fatal error. Common causes: out of VRAM or of virtual memory (pagefile), or the integrated GPU selected. Set leonida.exe to High Performance GPU in Windows Graphics Settings, use Series S, and ensure Windows Virtual Memory (pagefile) is System Managed.".into()
+            #[cfg(target_os = "linux")]
+            {
+                "Fail-fast stop (0xC0000409): the game ended itself on a fatal error. Common causes: out of VRAM or of virtual memory (Linux swap / vm.max_map_count), or the integrated GPU selected. Check Swap and vm.max_map_count in PC Setup, use Series S, and verify PRIME GPU offload.".into()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                "Fail-fast stop (0xC0000409): the game ended itself on a fatal error. Common causes: out of VRAM or of virtual memory (pagefile), or the integrated GPU selected. Set leonida.exe to High Performance GPU in Windows Graphics Settings, use Series S, and ensure Windows Virtual Memory (pagefile) is System Managed.".into()
+            }
         }
         0x8000_0003 => {
             if lower.contains("+0x3e42541") {
@@ -2083,7 +2285,14 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str, vendor: Option<u32>) -> 
     let hint = if lower.contains("887a0005") || lower.contains("887a0006") || lower.contains("887a0007") {
         lost.as_str()
     } else if lower.contains("8007000e") || lower.contains("bad_alloc") || lower.contains("out of memory") {
-        "Windows ran out of memory: set your pagefile to System Managed and close other heavy apps."
+        #[cfg(target_os = "linux")]
+        {
+            "Out of memory: verify Linux swap and vm.max_map_count in PC Setup and close other heavy apps."
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            "Windows ran out of memory: set your pagefile to System Managed and close other heavy apps."
+        }
     } else if lower.contains("sl.") || lower.contains("mfgunlocker") || lower.contains("nvngx") {
         "It came from DLSS / Frame Generation: turn off Built-in MFG-Unlocker or Frame Generation and update your NVIDIA driver."
     } else {
@@ -2251,6 +2460,22 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn a_lost_card_is_given_advice_for_linux() {
+        let lost = Some(0x887A_0005_u32 as i32);
+        let tail = "unhandled exception 0xe06d7363 at a.dll+0x1 (C++ 0x887a0005 thrown)";
+        for vendor in [None, Some(0x10de), Some(0x1002), Some(0x8086)] {
+            for said in [
+                diagnose_exit_code(Kind::Play, lost, "", vendor),
+                diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), tail, vendor),
+            ] {
+                assert!(said.contains("Mesa, and Proton") && !said.contains("shader memory"), "{said}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_os = "linux"))]
     fn a_lost_card_is_given_its_makers_advice() {
         let lost = Some(0x887A_0005_u32 as i32);
         let tail = "unhandled exception 0xe06d7363 at a.dll+0x1 (C++ 0x887a0005 thrown)";
@@ -2289,6 +2514,11 @@ mod tests {
         assert!(message.contains("0xC0000409"), "{message}");
         assert!(!message.starts_with("Out of"), "{message}");
         assert!(message.contains("Common causes"), "{message}");
+        #[cfg(target_os = "linux")]
+        for hint in ["vm.max_map_count", "Series S", "PC Setup"] {
+            assert!(message.contains(hint), "{hint}: {message}");
+        }
+        #[cfg(not(target_os = "linux"))]
         for hint in ["High Performance GPU", "Series S", "System Managed"] {
             assert!(message.contains(hint), "{hint}: {message}");
         }
@@ -2373,6 +2603,20 @@ mod tests {
         let out = output_within(&mut sleeper(30), Duration::from_millis(200)).unwrap();
         assert!(out.is_none(), "stopped, no answer");
         assert!(start.elapsed() < Duration::from_secs(5), "returned at the limit, not when the child ended: {:?}", start.elapsed());
+    }
+
+    /// What runs on Linux is a wrapper: leonida.exe behind it must not go on, and write settings, after the limit.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_question_stopped_at_the_limit_leaves_nothing_of_its_own_running() {
+        use std::os::unix::process::CommandExt;
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("pid");
+        let mut wrapper = Command::new("sh");
+        wrapper.args(["-c", "sleep 60 & echo $! > \"$0\"; wait"]).arg(&pid_file).process_group(0);
+        assert!(output_within(&mut wrapper, Duration::from_secs(2)).unwrap().is_none());
+        let pid = fs::read_to_string(&pid_file).unwrap();
+        assert!(crate::linux::ended_soon(pid.trim()), "process {pid} is still there");
     }
 
     /// The sleeper of [`a_process_left_holding_the_pipes_does_not_hold_the_answer_past_the_limit`] works in the
@@ -3023,7 +3267,47 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let exit = std::os::windows::process::ExitStatusExt::from_raw(code);
         #[cfg(unix)]
         let exit = std::os::unix::process::ExitStatusExt::from_raw((code as i32) << 8);
-        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, panic_said: None, fault: Vec::new(), removed: None, raised_clocks: None, frames: Vec::new(), error: None, causes: Vec::new(), mods: Vec::new(), vendor: None }
+        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, panic_said: None, fault: Vec::new(), removed: None, raised_clocks: None, card_lost: false, frames: Vec::new(), error: None, causes: Vec::new(), mods: Vec::new(), vendor: None }
+    }
+
+    /// Wine keeps eight bits of a crash's code: what the game said before it ended tells which crash it was, and a
+    /// code that agrees with nothing it said stays as it is.
+    #[test]
+    fn a_crash_keeps_its_whole_code_under_wine() {
+        let fault = |code: &str| format!("unhandled exception {code} at leonida-image-1.dll+0x10");
+        let whole = |code: i32, fault: Option<&str>, card_lost| whole_code(code, fault, card_lost) as u32;
+        assert_eq!(whole(5, Some(&fault("0xc0000005")), false), 0xC000_0005);
+        assert_eq!(whole(5, None, true), 0x887A_0005);
+        assert_eq!(whole(3, Some(&fault("0x80000003")), false), 0x8000_0003);
+        assert_eq!(whole(0x63, Some(&fault("0xe06d7363")), false), 0xE06D_7363);
+        assert_eq!(whole(9, None, false), 0xC000_0409);
+        for code in [0, 1, 5, 41, 78, 101] {
+            assert_eq!(whole(code, None, false), code as u32);
+        }
+        assert_eq!(whole(1, Some(&fault("0xc0000005")), true), 1);
+    }
+
+    /// The same for a real run's end: its exit status has eight bits on Linux and all of them on Windows.
+    #[test]
+    fn a_runs_crash_is_named_from_its_end_on_every_system() {
+        let temp = tempfile::tempdir().unwrap();
+        let end = |report: RunReport| {
+            let mut status = active(Kind::Play);
+            let message = run_end(Kind::Play, false, Ok(report), None, &mut status, temp.path(), temp.path());
+            (message, status.reason.unwrap())
+        };
+        let fault = vec!["unhandled exception 0xc0000005 at a.dll+0x1".to_owned()];
+        let (message, reason) = end(RunReport { fault, ..exited(0xC000_0005) });
+        assert_eq!(reason, CrashReason::AccessViolation);
+        assert!(message.contains("0xC0000005"), "{message}");
+        let (message, reason) = end(RunReport { card_lost: true, ..exited(0x887A_0005) });
+        assert_eq!(reason, CrashReason::DeviceLost);
+        assert!(message.contains("0x887A0005"), "{message}");
+        let (message, reason) = end(exited(0xC000_0409));
+        assert_eq!(reason, CrashReason::FailFast);
+        assert!(message.contains("0xC0000409"), "{message}");
+        #[cfg(target_os = "linux")]
+        assert!(message.contains("vm.max_map_count") && !message.contains("Windows"), "{message}");
     }
 
     /// What the game gave up with is what the player is told, on the exit codes it gives up with, whole and with its
@@ -4429,6 +4713,35 @@ mod launcher_contract {
     }
 }
 
+/// The launcher's own run of leonida.exe under Proton, without its window: the config of the launcher folder
+/// MANDY_TEST_BASE, for MANDY_TEST_KIND (`play` or `shaders`). Its output goes to this test's.
+#[cfg(all(test, target_os = "linux"))]
+mod real_run {
+    use super::*;
+
+    #[test]
+    #[ignore = "starts leonida.exe with the player's game; set MANDY_TEST_BASE and MANDY_TEST_KIND"]
+    fn leonida_runs_as_the_launcher_starts_it() {
+        let base = PathBuf::from(std::env::var_os("MANDY_TEST_BASE").unwrap());
+        let config = Config::load(&base).unwrap();
+        config.validate().unwrap();
+        crate::proton_setup::ensure_ready(&config, &base, &mut |s| println!("{}", s.message), &|| false).unwrap();
+        let root = runtime_dir(&config.paths.leonida_exe).unwrap();
+        let kind = if std::env::var("MANDY_TEST_KIND").unwrap() == "play" { Kind::Play } else { Kind::Shaders };
+        let mut first = prepare_command(&config, &root, kind).unwrap();
+        if kind == Kind::Shaders {
+            shader_args(&mut first, &config);
+        }
+        let mut run = wrap_prepared(&first, &config, &base, &root, &[], false).unwrap();
+        for (key, value) in run.get_envs() {
+            println!("env {}={}", key.display(), value.map(|v| v.display().to_string()).unwrap_or("(unset)".into()));
+        }
+        println!("{run:?}");
+        let exit = run.stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(Stdio::inherit()).status().unwrap();
+        assert!(exit.success(), "{exit}");
+    }
+}
+
 /// How a run's end is told (`run_end`) and where its precompile ends (`precompile_end`, `first_start_note`): rules
 /// a test in the module above does not reach.
 #[cfg(all(test, windows))]
@@ -4449,6 +4762,7 @@ mod run_end_and_precompile_lines {
             frames: Vec::new(),
             removed: None,
             raised_clocks: None,
+            card_lost: false,
             error: None,
             causes: Vec::new(),
             mods: Vec::new(),

@@ -445,9 +445,33 @@ describe('fixableCount', () => {
   })
 })
 
+describe('a fix under way that says what it does (Proton, on Linux)', () => {
+  const runner = check({ id: 'runner', status: 'warn', fix: 'Set up now', measured: { text: 'Not found', vars: {} } })
+  const mb = 1024 ** 2
+
+  test('its row is at work: how much is downloaded, the bar and Stop', () => {
+    const fixProgress = { id: 'runner', message: 'Downloading GE-Proton11-19 (25%)', bytes: 150 * mb, total: 600 * mb }
+    const row = rowOf('runner', { checks: [runner, check({ id: 'swap', status: 'bad', fix: 'x' })], fixProgress })
+    expect(row).toMatchObject({ tone: 'busy', detail: 'Downloading · 150 of 600 MB', expected: null, progress: 0.25 })
+    expect(row.action).toEqual({ kind: 'stop-fix' })
+    const all = rows({ checks: [runner, check({ id: 'swap', status: 'bad', fix: 'x' })], fixProgress })
+    expect(all.find((r) => r.id === 'swap')?.tone).toBe('bad')
+    expect(groupChecks(all).now.map((r) => r.id)).toEqual(['runner', 'swap'])
+    expect(setupSummary(all).toFix).toBe(1)
+    expect(fixableCount(all)).toBe(1)
+  })
+
+  test('a step without a size (unpacking, the prefix) has no bar, in the language of the window', () => {
+    i18n.setLang('fr')
+    const fixProgress = { id: 'runner', message: 'Unpacking GE-Proton11-19', bytes: 0, total: null }
+    const row = rowOf('runner', { checks: [runner], fixProgress })
+    expect(row).toMatchObject({ detail: 'Préparation de Proton…', progress: null, action: { kind: 'stop-fix' } })
+  })
+})
+
 describe('setupIssues (the badge and PLAY read the same rows)', () => {
   const stores = (patch: { checks?: SetupCheck[]; packages?: Package[]; installing?: boolean; gpu?: string } = {}) => ({
-    setup: { checks: patch.checks ?? [] },
+    setup: { checks: patch.checks ?? [], fixProgress: null },
     hardware: { current: patch.gpu ? { gpu: patch.gpu, vramBytes: null, logicalCores: 8, os: 'W' } : null },
     run: { state: READY },
     prepare: { state: 'not_prepared' as const },

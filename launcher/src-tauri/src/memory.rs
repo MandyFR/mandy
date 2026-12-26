@@ -221,6 +221,12 @@ pub(crate) fn detect() -> &'static [MemoryModule] {
     MODULES.get_or_init(read_firmware)
 }
 
+/// Linux gives the firmware's table to root alone: nothing is known, and nothing is said of the channels.
+#[cfg(not(windows))]
+pub(crate) fn detect() -> &'static [MemoryModule] {
+    &[]
+}
+
 #[cfg(windows)]
 fn read_firmware() -> Vec<MemoryModule> {
     use windows::Win32::System::SystemInformation::{GetSystemFirmwareTable, RSMB};

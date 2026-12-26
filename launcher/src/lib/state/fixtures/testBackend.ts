@@ -1,7 +1,14 @@
 import type { Backend, Commands, Events } from '../../backend'
 import { createMockBackend } from '../../backend/mock/mockBackend'
 import type { ScenarioName } from '../../backend/mock/scenarios'
-import type { Bootstrap, LauncherStats, LogLine, ProcessStatus, UpdateProgress } from '../../backend/types'
+import type {
+  Bootstrap,
+  LauncherStats,
+  LogLine,
+  ProcessStatus,
+  RuntimeProgress,
+  UpdateProgress,
+} from '../../backend/types'
 import type { FileDrag, WindowControls } from '../../backend/window'
 
 type Handler<T> = (payload: T) => void
@@ -62,6 +69,7 @@ export function testBackend(options: TestBackendOptions = {}) {
   const update = bus<UpdateProgress>()
   const files = bus<FileDrag>()
   const selfInstall = bus<UpdateProgress>()
+  const pcFix = bus<RuntimeProgress>()
   const events: Events = {
     ...base.events,
     onProcessStatus: (h) => Promise.resolve(status.on(h)),
@@ -70,6 +78,7 @@ export function testBackend(options: TestBackendOptions = {}) {
     onPlaytimeChanged: (h) => Promise.resolve(playtime.on(h)),
     onUpdateProgress: (h) => Promise.resolve(update.on(h)),
     onSelfInstallProgress: (h) => Promise.resolve(selfInstall.on(h)),
+    onPcFixProgress: (h) => Promise.resolve(pcFix.on(h)),
   }
 
   let maximized = options.maximized ?? false
@@ -114,6 +123,7 @@ export function testBackend(options: TestBackendOptions = {}) {
       /** Files dragged over the window, or dropped on it. */
       files: (drag: FileDrag) => files.emit(drag),
       selfInstallProgress: (p: UpdateProgress) => selfInstall.emit(p),
+      pcFixProgress: (p: RuntimeProgress) => pcFix.emit(p),
     },
     /** Moves the window to maximised or normal and tells the resize listeners. */
     setMaximized(value: boolean) {

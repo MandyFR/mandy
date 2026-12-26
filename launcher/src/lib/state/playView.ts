@@ -5,6 +5,7 @@ import type { Config, PrepareState, Values } from '../backend/types'
 import { t, tBackend, tId, tn, type MessageId } from '../i18n/index.svelte'
 import { choiceId } from '../settings/choices'
 import { PS5_PRO, graphicsPreset } from '../settings/profile'
+import { onLinux } from '../util'
 import { gameSaid } from './gameSaid'
 import type { PlayScreen } from './playScreen'
 import { crashMessageId, type RunState } from './run'
@@ -143,7 +144,7 @@ export function mmss(secs: number): string {
 
 type Failed = Extract<RunState, { kind: 'failed' }>
 
-/** What to try after the card was lost, by its maker. */
+/** What to try after the card was lost, by its maker; Linux has one text for all (its drivers, and Proton). */
 const LOST_CARD: Partial<Record<number, MessageId>> = {
   0x10de: 'play.notice.lost_nvidia',
   0x1002: 'play.notice.lost_amd',
@@ -179,18 +180,19 @@ export function crashBody(run: Failed, reachedPlaying: boolean, vendor?: number 
     ? gameSaid(run.said)
     : run.nvidiaCompiler
       ? t('play.notice.nvidia_compiler')
-      : own
-        ? tBackend(run.message)
-        : tId(crashMessageId(run.processKind, run.reason), run.message)
+      : run.reason === 'fail_fast' && onLinux()
+        ? t('play.notice.fail_fast_linux')
+        : own
+          ? tBackend(run.message)
+          : tId(crashMessageId(run.processKind, run.reason), run.message)
   const minutes = crashMinutes(run, reachedPlaying)
   const parts = [reason]
   if (run.removed) parts.push(t('play.notice.removed_why', { why: run.removed }))
   if (minutes !== null) parts.push(tn('play.notice.after_minutes', minutes))
-  if (run.reason === 'device_lost' && !run.said) {
-    const advice = LOST_CARD[vendor ?? 0]
-    if (run.raisedClocks) parts.push(t('play.notice.lost_raised', { clocks: run.raisedClocks }))
-    else if (advice) parts.push(t(advice))
-  }
+  const lost = run.reason === 'device_lost' && !run.said
+  const advice = lost ? (onLinux() ? 'play.notice.lost_linux' : LOST_CARD[vendor ?? 0]) : undefined
+  if (lost && run.raisedClocks) parts.push(t('play.notice.lost_raised', { clocks: run.raisedClocks }))
+  else if (advice) parts.push(t(advice))
   if (run.mods?.length) parts.push(t('play.notice.mods_loaded', { mods: run.mods.join(', ') }))
   return parts.join(' ')
 }

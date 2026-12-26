@@ -3,6 +3,7 @@
   import { useStores } from '../lib/state/context'
   import Button from '../lib/ui/Button.svelte'
   import { modal } from '../lib/ui/modal'
+  import { onLinux } from '../lib/util'
 
   /**
    * A Mandy zip the player gave: held over the window, looked at, then what it is, plainly, before anything is
@@ -61,7 +62,7 @@
             {t('zip.cancel')}
           </Button>
           <Button variant={doubt ? 'ghost' : 'primary'} small onclick={() => void givenZip.install()}>
-            {t(doubt ? 'zip.install_anyway' : 'zip.install')}
+            {t(doubt ? 'zip.install_anyway' : onLinux() ? 'zip.install_on' : 'zip.install')}
           </Button>
         </div>
       {/if}

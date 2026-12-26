@@ -26,6 +26,7 @@
   import { HelpTopic, provideHelp } from './help.svelte'
   import HelpCard from './HelpCard.svelte'
   import Profiles from './Profiles.svelte'
+  import LinuxSection from './LinuxSection.svelte'
   import { provideTouch } from './saveContext'
   import SettingRow from './SettingRow.svelte'
   import SettingsNav from './SettingsNav.svelte'
@@ -274,6 +275,9 @@
               <FrameWarpSection />
             {/if}
           </div>
+          {#if tab === 'paths' && section.id === 'folders'}
+            <LinuxSection />
+          {/if}
         {/each}
         {#if tab === 'advanced' && untested.length > 0}
           <UntestedFold definitions={untested} {ctx} animate={motion.animate} />

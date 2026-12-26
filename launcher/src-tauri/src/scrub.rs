@@ -66,6 +66,32 @@ const COMMON: &[&str] = &[
     "utilisateur", "windows", "workgroup",
 ];
 
+/// The same on Linux: the names a PC or its account has when nobody chose one, and words of every log.
+#[cfg(target_os = "linux")]
+const COMMON_ON_LINUX: &[&str] = &[
+    "archlinux", "deck", "linux", "live", "localhost", "localhost.localdomain", "pop-os", "proton", "steam",
+    "steamdeck", "wine",
+];
+
+/// The names of the distribution in the text of `/etc/os-release` (`fedora`, `bazzite`, and what they are made from).
+/// Many installers call the PC by it: hidden, a report would not say what it runs on.
+#[cfg(target_os = "linux")]
+fn distribution_names(os_release: &str) -> Vec<String> {
+    os_release
+        .lines()
+        .filter_map(|line| line.trim().split_once('='))
+        .filter(|(key, _)| matches!(*key, "ID" | "ID_LIKE" | "VARIANT_ID" | "NAME" | "DEFAULT_HOSTNAME"))
+        .flat_map(|(_, value)| value.trim_matches(['"', '\'']).split_whitespace().map(str::to_lowercase).collect::<Vec<_>>())
+        .collect()
+}
+
+/// Whether `name`, of this PC or its account, says nothing of anybody on Linux.
+#[cfg(target_os = "linux")]
+fn is_everybodys(name: &str, os_release: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    COMMON_ON_LINUX.contains(&name.as_str()) || distribution_names(os_release).contains(&name)
+}
+
 fn compiled(pattern: &str) -> Regex {
     Regex::new(pattern).expect("a pattern of this file")
 }
@@ -86,15 +112,30 @@ impl Private {
         ];
         let own: Vec<PathBuf> = home.iter().cloned().chain([std::env::temp_dir()]).collect();
         let online = crate::settings::path(&paths.data_dir).with_file_name("online.ini");
+        #[cfg(target_os = "linux")]
+        let somebodys = {
+            let os_release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+            move |name: &String| !is_everybodys(name, &os_release)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let somebodys = |_: &String| true;
         Self::new(
             &mandy,
             &own,
             Names {
-                user: var("USERNAME")
+                user: ["USERNAME", "USER"]
                     .into_iter()
+                    .filter_map(var)
                     .chain(home.and_then(|home| Some(home.file_name()?.to_string_lossy().into_owned())))
+                    .filter(&somebodys)
                     .collect(),
-                pc: ["COMPUTERNAME", "USERDOMAIN"].into_iter().filter_map(var).collect(),
+                pc: ["COMPUTERNAME", "USERDOMAIN"]
+                    .into_iter()
+                    .filter_map(var)
+                    // Linux keeps the PC's name there.
+                    .chain(std::fs::read_to_string("/proc/sys/kernel/hostname").ok().map(|name| name.trim().to_owned()))
+                    .filter(&somebodys)
+                    .collect(),
                 online: std::fs::read_to_string(online).ok().as_deref().and_then(online_name).into_iter().collect(),
                 places: address_book::hidden_hosts().map(str::to_owned).collect(),
             },
@@ -115,11 +156,13 @@ impl Private {
         ours.sort_by_key(|(parts, _)| std::cmp::Reverse(parts.len()));
         above.sort_by_key(|(parts, _)| std::cmp::Reverse(parts.len()));
         above.dedup();
+        // Linux: a full path starts with a bar, and the game sees it on Wine's drive Z.
+        let start = if cfg!(windows) { "" } else { r"(?:\bz:)?[\\/]+" };
         // The game and Windows write the same folder with either bar, or two of them.
         let folders = ours
             .iter()
             .chain(&above)
-            .map(|(parts, name)| (compiled(&format!(r"(?i){}", parts.join(r"[\\/]+"))), *name))
+            .map(|(parts, name)| (compiled(&format!(r"(?i){start}{}", parts.join(r"[\\/]+"))), *name))
             .collect();
         let word = |name: &String, any_case: bool| {
             let name = name.trim();
@@ -495,6 +538,22 @@ mod tests {
         }
     }
 
+    /// A PC called after its distribution, as many installers do, keeps the name of the system in a report.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pc_called_after_its_distribution_hides_nothing() {
+        let bazzite = "NAME=\"Bazzite\"\nVERSION=\"45.20261201.0 (Kinoite)\"\nID=bazzite\nID_LIKE=\"fedora\"\nVARIANT_ID=bazzite-nvidia-open\n\
+                       PRETTY_NAME=\"Bazzite 45\"\nDEFAULT_HOSTNAME=\"bazzite\"\nHOME_URL=\"https://bazzite.gg\"\n";
+        for name in ["bazzite", "Bazzite", "fedora", "bazzite-nvidia-open", "localhost", "steamdeck", "archlinux", "pop-os"] {
+            assert!(is_everybodys(name, bazzite), "{name}");
+        }
+        for name in ["jerome-pc", "bazzite-of-jerome", "ubuntu", "45", "https://bazzite.gg", ""] {
+            assert!(!is_everybodys(name, bazzite), "{name}");
+        }
+        assert!(is_everybodys("ubuntu", "ID=ubuntu\nID_LIKE=debian"));
+        assert!(!is_everybodys("fedora", ""));
+    }
+
     #[test]
     fn the_windows_user_is_taken_out_wherever_it_stands() {
         all(&[
@@ -508,6 +567,30 @@ mod tests {
         ]);
     }
 
+    /// The folders of a Linux PC, as Linux writes them and as the game sees them through Wine.
+    #[cfg(not(windows))]
+    #[test]
+    fn the_folders_of_a_linux_pc_go_too() {
+        let private = Private::new(
+            &[(PathBuf::from("/home/jane/Games/Mandy"), "<mandy>"), (PathBuf::from("/mnt/Disk of Jane/GTA6"), "<game>")],
+            &[PathBuf::from("/home/jane")],
+            Names { user: vec!["jane".into()], pc: vec!["tower-7".into()], ..Names::default() },
+        );
+        for (text, want) in [
+            ("run /home/jane/Games/Mandy/leonida.exe", "run <mandy>/leonida.exe"),
+            (r"run Z:\home\jane\Games\Mandy\leonida.exe", r"run <mandy>\leonida.exe"),
+            ("dir=/mnt/Disk of Jane/GTA6/x.rpf", "dir=<game>/x.rpf"),
+            ("on tower-7, by Jane", "on <pc>, by <user>"),
+        ] {
+            assert_eq!(private.scrub(text), want, "{text}");
+        }
+        for text in ["/home/jane/Photos/a.png", r"Z:\home\jane\Photos\a.png", "/mnt/Disk of Jane/a.log"] {
+            assert!(!private.scrub(text).to_lowercase().contains("jane"), "{}", private.scrub(text));
+        }
+    }
+
+    // A path of Windows is taken apart by Windows alone.
+    #[cfg(windows)]
     #[test]
     fn the_folders_go_and_the_file_names_stay() {
         all(&[
@@ -743,6 +826,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_name_with_accents_is_known_when_they_were_lost() {
         let names = Names { user: vec!["Jérôme".into()], ..Names::default() };

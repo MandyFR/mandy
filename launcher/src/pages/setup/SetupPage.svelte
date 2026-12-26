@@ -18,7 +18,7 @@
   import HelpCard from './HelpCard.svelte'
   import SavesCard from './SavesCard.svelte'
   import ThisPc from './ThisPc.svelte'
-  import { messageOf } from '../../lib/util'
+  import { copyText, messageOf } from '../../lib/util'
 
   const { setup, run, prepare, stats, runtimes, motion, settings, notices, hardware, profileActive, recommend } =
     useStores()
@@ -33,6 +33,7 @@
   const rows = $derived(
     checkRows({
       checks: setup.checks,
+      fixProgress: setup.fixProgress,
       run: run.state,
       prepare: prepare.state,
       stats: stats.current,
@@ -69,7 +70,7 @@
   async function copyRoot(): Promise<void> {
     if (!root) return
     try {
-      await navigator.clipboard.writeText(root)
+      await copyText(root)
       notices.push({ tone: 'info', title: t('setup.runtimes.copied') })
     } catch (error) {
       notices.push({
@@ -94,6 +95,9 @@
         // Never rejects: the answer stays on the row (setup.results).
         await setup.fix(row.id)
         return
+      case 'stop-fix':
+        await setup.stopFix()
+        return
       case 'compile':
         await run.prepare()
         return
@@ -117,6 +121,7 @@
 
   /** The buttons of a row wait while something that would collide with them runs. */
   function waits(action: Action | null): boolean {
+    if (action?.kind === 'stop-fix') return setup.stopping
     if (setup.busy !== null) return true
     if (
       action?.kind === 'install-runtimes' ||
