@@ -7,7 +7,7 @@
 //! over again, so the word stays, and the shadow of a fence or a palm goes without its smoothing, as dots, for as long as
 //! the camera moves.
 //!
-//! The store now writes no way at all where the old position is 0, 0, 0 or where the way is 64 metres or more in one frame,
+//! The store now writes no way at all where the old position is all zeroes or where the way is 64 metres or more in one frame,
 //! faster than anything the title moves. Every other way is stored as it was; registers and flags are left alone.
 //!
 //! On by default. `LEONIDA_FIRST_MOVE=0` (or `off`) leaves the title's store.
@@ -17,18 +17,19 @@
 /// an exponent of 22.
 const FAR: u32 = 22 << 27;
 
-/// What stands in for the store, called in its place: `eax` the way, `rdi` the drawable, `rsi` its old matrix, whose place in
-/// whole metres is three numbers from +0x30.
+/// What stands in for the store, called in its place: `eax` the way, `rdi` the drawable, `rsi` its old matrix, whose place is
+/// four words from +0x30: three floats within a cell of 32 metres, then the numbers of the cell.
 #[rustfmt::skip]
-const STORE: [u8; 46] = {
+const STORE: [u8; 52] = {
     let far = FAR.to_le_bytes();
     [
         0x9C,                                       // pushfq
         0x3D, far[0], far[1], far[2], far[3],       // cmp eax, FAR
-        0x73, 0x12,                                 // jae still
-        0x83, 0x7E, 0x30, 0x00, 0x75, 0x18,         // cmp dword [rsi+30h], 0; jne moved
-        0x83, 0x7E, 0x34, 0x00, 0x75, 0x12,         // cmp dword [rsi+34h], 0; jne moved
-        0x83, 0x7E, 0x38, 0x00, 0x75, 0x0C,         // cmp dword [rsi+38h], 0; jne moved
+        0x73, 0x18,                                 // jae still
+        0x83, 0x7E, 0x30, 0x00, 0x75, 0x1E,         // cmp dword [rsi+30h], 0; jne moved
+        0x83, 0x7E, 0x34, 0x00, 0x75, 0x18,         // cmp dword [rsi+34h], 0; jne moved
+        0x83, 0x7E, 0x38, 0x00, 0x75, 0x12,         // cmp dword [rsi+38h], 0; jne moved
+        0x83, 0x7E, 0x3C, 0x00, 0x75, 0x0C,         // cmp dword [rsi+3Ch], 0; jne moved
         // still:
         0xC7, 0x87, 0xF4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // mov dword [rdi+0F4h], 0
         0x9D, 0xC3,                                 // popfq; ret
@@ -73,7 +74,7 @@ mod tests {
     }
 
     /// The word the stub stores for a drawable that was at `old` and came `way`; what it must leave alone is left alone.
-    fn stored(old: [i32; 3], way: u32) -> u32 {
+    fn stored(old: [i32; 4], way: u32) -> u32 {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
         static CODE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         let code = *CODE.get_or_init(|| {
@@ -86,8 +87,7 @@ mod tests {
             }
         });
         let mut matrix = [0i32; 16];
-        matrix[12..15].copy_from_slice(&old);
-        matrix[15] = 0x1234; // (no part of the place)
+        matrix[12..16].copy_from_slice(&old);
         let mut drawable = [0xAAAA_AAAAu32; 0x100 / 4];
         for flags in [0x202u64, 0x202 | 0x8D5] {
             let (mut a, mut after) = (u64::from(way) | 0x55 << 32, flags);
@@ -112,10 +112,11 @@ mod tests {
         assert!(pack([0.0, -63.9, 1.0]) < FAR && pack([0.0, -64.0, 1.0]) >= FAR);
         // Just made, far from the middle of the map and near it; put elsewhere.
         let made = pack([-5332.0, 3505.0, 66.0]);
-        assert_eq!([stored([0; 3], made), stored([0; 3], pack([12.0, -30.0, 5.0])), stored([-5332, 3505, 66], made)], [0; 3]);
-        // At rest, on foot, in a car, in a jet at 30 frames a second, just under the limit; one part of a place is enough.
+        assert_eq!([stored([0; 4], made), stored([0; 4], pack([12.0, -30.0, 5.0])), stored([12, 17, 66, 0x6D_FF59], made)], [0; 3]);
+        // At rest, on foot, in a car, in a jet at 30 frames a second, just under the limit; one part of a place is enough,
+        // the corner of a cell at the height of the sea too.
         for way in [[0.0f32; 3], [0.024, -0.05, 0.0], [1.5, 0.2, -0.01], [-10.0, 12.0, 3.0], [0.0, 63.0, -63.0]] {
-            for old in [[-5332, 3505, 66], [7, 0, 0], [0, -7, 0], [0, 0, 7]] {
+            for old in [[12, 17, 66, 0x6D_FF59], [7, 0, 0, 0], [0, -7, 0, 0], [0, 0, 7, 0], [0, 0, 0, 0x1_0000]] {
                 assert_eq!(stored(old, pack(way)), pack(way), "{way:?} from {old:?}");
             }
         }
