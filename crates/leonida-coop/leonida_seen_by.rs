@@ -9,12 +9,13 @@
 // before once it is not. With a vehicle goes whoever sits in it: the title takes a driver away whatever becomes of their car,
 // which would stand there with nobody in it.
 
-/// This near to a guest a vehicle is held, and somebody on foot; and until it is this much farther.
-const SEEN_FROM_M: [f32; 2] = [200.0, 70.0];
+/// This near to a guest a vehicle is held, and somebody on foot; and until it is this much farther. (Of people it was 70 m, as
+/// far as a guest's game showed any in a full street: it shows them farther than that since `leonida_walkers.rs`.)
+const SEEN_FROM_M: [f32; 2] = [200.0, 100.0];
 const SEEN_ON: f32 = 1.25;
 /// So many of each at the most, the nearest first: the title makes others for those it does not count any more, and has room
 /// for some hundreds.
-const SEEN_MOST: [usize; 2] = [70, 40];
+const SEEN_MOST: [usize; 2] = [70, 60];
 /// And no farther from the host than this. The title has cars that stand and cars that drive on their wheels there all by
 /// itself: in a real street that was written down they stood as high at 400 m from the player as beside them. What it does with
 /// the ground beyond is not known, and a car without ground falls. A guest shares the host's street until 235 m from them.
@@ -435,6 +436,32 @@ mod leonida_seen_by_tests {
         took.sort_by(f32::total_cmp);
         println!("{first:.3} ms the first, {:.3} in the middle, {:.3} at the worst", took[100], took[199]);
         *HELD_FOR_GUESTS.lock().unwrap() = Vec::new();
+    }
+
+    /// Whom a guest sees on foot at the end of what their game shows of people is held; one farther off is not, nor who is too
+    /// far from the host.
+    #[test]
+    fn who_walks_as_far_as_a_guest_sees_people_is_held() {
+        let mut t = title();
+        t.table.fn_ped_set_mission_owner = set_kind as *const () as u64 - BASE;
+        t.table.entity_pop_type_flags_off = 0xE8;
+        t.player(HERE);
+        let guest = [HERE[0] + 30.0, HERE[1], HERE[2]];
+        let people = [90.0, 110.0, -80.0, 125.0].map(|x: f32| {
+            let one = t.make(Kind::Ped, [guest[0] + x, HERE[1], HERE[2]]);
+            fake_title::set_kind(one, 5);
+            fake_title::set_model(one, 14);
+            one
+        });
+        let mut seen = SeenByGuests::default();
+        let all: Vec<ThingAt> = people.iter().map(|one| ((false, *one, fake_title::number(*one)), fake_title::place(*one))).collect();
+        let (hold, _) = seen_by(BASE, &t.table, HERE, (&[guest], &all), &mut seen, 250);
+        // (The first is 120 m from the host: no farther is the ground sure to be there for somebody on foot.)
+        let is = people.map(|one| hold.iter().any(|held| held.1 == one));
+        assert_eq!(is, [false, false, true, false]);
+        fake_title::set_place(people[0], [guest[0] + 85.0, HERE[1], HERE[2]]);
+        let all = [((false, people[0], fake_title::number(people[0])), fake_title::place(people[0]))];
+        assert_eq!(seen_by(BASE, &t.table, HERE, (&[guest], &all), &mut seen, 250).0.len(), 1);
     }
 
     /// One that has no ground all the same, though it is near the host, is the title's again at once.

@@ -3301,7 +3301,6 @@ static HAS_PENDING_WP_SETTLE: AtomicBool = AtomicBool::new(false);
 
 static WP_SETTLE_FROZEN_ENT: AtomicU64 = AtomicU64::new(0);
 
-static WP_SETTLE_RAGDOLL_PED: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LockedGroomingPart {
@@ -18009,13 +18008,10 @@ fn trigger_ped_nm_ragdoll(base: u64, rvas: &RvaTable, ped: u64, min_ms: i32, max
     if ped < 0x10000 || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped) {
         return;
     }
-    if rvas.fn_set_ped_can_ragdoll != 0
-        && let Some(ped_h) = get_entity_script_handle(base, rvas, ped)
-    {
-        let set_can: extern "system" fn(*const trainer::ScriptHandle, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_set_ped_can_ragdoll) as usize) };
-        set_can(&ped_h, 1);
-    }
+    // Leonida: whether one may go loose is the state of their body (`leonida_fall.rs`). What the table calls
+    // `set_ped_can_ragdoll` writes a mark that has nothing to do with it (`0x4be3170`), so that whoever was kept on their feet
+    // took the message and stood.
+    may_go_loose(base, rvas, ped, true);
     if rvas.fn_give_ped_nm_message != 0 && rvas.nm_relax_task_hash != 0 {
         #[repr(C, align(16))]
         struct NmRagdollParams([u8; 0x90]);
@@ -23562,13 +23558,6 @@ fn probe_ground_surface_smart(
     None
 }
 
-/// Pure Wave 9 (`gummy8714`) guard: returns `true` ONLY when on-foot ped ragdoll suppression should
-/// run during waypoint settle (NEVER clears tasks or detaches a seated driver inside a vehicle!).
-#[inline]
-pub(crate) fn should_suppress_ped_ragdoll_on_settle(is_vehicle: bool, local_ped: u64) -> bool {
-    !is_vehicle && local_ped > 0x10000
-}
-
 /// Moves `ent` during cross-map teleport / waypoint settle WITHOUT unfreezing a frozen vehicle or
 /// ejecting a seated player (`gummy8714` Wave 9 fix!). When `is_vehicle` is true, moves `ent`
 /// directly via `teleport_entity_native` (zeroing velocity and keeping physics frozen while
@@ -23613,16 +23602,14 @@ fn write_settle_entity_pos(
     }
 }
 
-/// Freezes `ent` (and suppresses on-foot ped ragdoll ONLY when `!is_vehicle` — NEVER calls the 6-arg
-/// detach/task-clear function while seated!) while awaiting far-warp terrain streaming (`#74` + Wave 9
+/// Freezes `ent` (NEVER calls the 6-arg detach/task-clear function while seated!) while awaiting far-warp terrain streaming (`#74` + Wave 9
 /// `gummy8714` in-car waypoint fix). Always paired with `release_wp_settle_freeze`.
-fn engage_wp_settle_freeze(
-    base: u64,
-    rvas: &RvaTable,
-    ent: u64,
-    local_ped: u64,
-    is_vehicle: bool,
-) {
+///
+/// Leonida: a player on foot was also given what the table calls `set_ped_can_ragdoll_direct`, against falling loose
+/// meanwhile. It is none of that: it sets a mark of the character's (bit 28 of the word at 0x234 of its marks, `0x4be1190`),
+/// by all that is known of it that they have no weight, and it was taken off again only for who was not to stay on their
+/// feet for good. Who does not move falls neither way: nothing is asked for them.
+fn engage_wp_settle_freeze(base: u64, rvas: &RvaTable, ent: u64) {
     let prev = WP_SETTLE_FROZEN_ENT.load(Ordering::Relaxed);
     if prev != 0 && prev != ent {
         release_wp_settle_freeze(base, rvas);
@@ -23632,11 +23619,6 @@ fn engage_wp_settle_freeze(
             unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
         freeze(ent);
         WP_SETTLE_FROZEN_ENT.store(ent, Ordering::Release);
-    }
-    if should_suppress_ped_ragdoll_on_settle(is_vehicle, local_ped)
-        && safe_set_ped_can_ragdoll_direct(base, rvas, local_ped, false)
-    {
-        WP_SETTLE_RAGDOLL_PED.store(local_ped, Ordering::Release);
     }
 }
 
@@ -23650,10 +23632,6 @@ fn release_wp_settle_freeze(base: u64, rvas: &RvaTable) {
         let unfreeze: extern "system" fn(u64) =
             unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
         unfreeze(ent);
-    }
-    let ped = WP_SETTLE_RAGDOLL_PED.swap(0, Ordering::AcqRel);
-    if ped > 0x10000 && (LOOP_MASK.load(Ordering::Relaxed) & LOOP_NO_RAGDOLL) == 0 {
-        let _ = safe_set_ped_can_ragdoll_direct(base, rvas, ped, true);
     }
 }
 
@@ -23919,7 +23897,7 @@ fn apply_teleport_safe_ex(
             let deadline_us = now_us.saturating_add(
                 compute_teleport_settle_deadline_ms_ex(far_warp, is_veh).saturating_mul(1_000),
             );
-            engage_wp_settle_freeze(base, rvas, ent, local_ped, is_veh);
+            engage_wp_settle_freeze(base, rvas, ent);
             write_settle_entity_pos(base, rvas, ent, is_veh, target, true);
             if let Ok(mut g) = PENDING_WP_SETTLE.lock() {
                 *g = Some(PendingWpSettle {
@@ -34821,37 +34799,6 @@ fn read_ped_ragdoll_active(base: u64, rvas: &RvaTable, ped: u64) -> bool {
     (trainer::safe_read::<u8>((rs + off) as usize).unwrap_or(0) & 1) != 0
 }
 
-/// Null-safe wrapper for `set_ped_can_ragdoll_direct`:
-/// Disassembly proved it calls `get_ped_ragdoll_comp` and dereferences `[rax + 0x234]` WITHOUT
-/// `test rax, rax` (causing an access violation when a ped lacks a ragdoll component during
-/// streaming/respawn!). Requires live ped in `ped_pool`, non-zero `ent_id`, AND non-null
-/// `fn_get_ped_ragdoll_comp(ent_id) > 0x10000`!
-fn safe_set_ped_can_ragdoll_direct(base: u64, rvas: &RvaTable, ped: u64, can_ragdoll: bool) -> bool {
-    if base <= 0x10000
-        || ped <= 0x10000
-        || rvas.fn_set_ped_can_ragdoll_direct == 0
-        || rvas.fn_get_ped_ragdoll_comp == 0
-        || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
-    {
-        return false;
-    }
-    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
-        return false;
-    };
-    if ent_id == 0 {
-        return false;
-    }
-    let get_rc: extern "system" fn(u32) -> u64 =
-        unsafe { std::mem::transmute((base + rvas.fn_get_ped_ragdoll_comp) as usize) };
-    if get_rc(ent_id) <= 0x10000 {
-        return false;
-    }
-    let can_rag: extern "system" fn(u64, u8) =
-        unsafe { std::mem::transmute((base + rvas.fn_set_ped_can_ragdoll_direct) as usize) };
-    can_rag(ped, u8::from(can_ragdoll));
-    true
-}
-
 /// Triggers or cleanly recovers ragdoll on a live remote proxy ped via proven NM Relax / ClearTasks
 /// (never invokes raw internal `ragdoll_ctrl_clear` directly on `CPed*`!).
 fn apply_remote_ped_ragdoll(base: u64, rvas: &RvaTable, ped: u64, ragdoll: bool) {
@@ -35419,9 +35366,10 @@ fn apply_network_damage_to_ped(
     let set_hp: extern "system" fn(u64, f32, u32) =
         unsafe { std::mem::transmute((base + rvas.fn_health_comp_set_health) as usize) };
     set_hp(hc, next, 0);
-    // Leonida: no call that stands them up as they die (see `apply_remote_ped_ragdoll`).
+    // Leonida: no call that stands them up as they die (see `apply_remote_ped_ragdoll`). And who was kept on their feet falls:
+    // the call that was here for it is about something else (`engage_wp_settle_freeze`).
     if next <= 0.0 {
-        let _ = safe_set_ped_can_ragdoll_direct(base, rvas, target_ped, true);
+        may_go_loose(base, rvas, target_ped, true);
     }
     true
 }
@@ -35989,9 +35937,6 @@ fn apply_local_pvp_hit_impact_feedback(
         set_entity_velocity_native(base, rvas, ped, kb);
         // Leonida: from 10 points on the player was also stood up and stopped in all they did, by a call that was taken
         // for the one that makes them stagger (see `apply_remote_ped_ragdoll`). The push is left.
-        if damage >= 10.0 {
-            let _ = safe_set_ped_can_ragdoll_direct(base, rvas, ped, true);
-        }
     }
     let dmg_i = damage.clamp(1.0, 9999.0).round() as i32;
     push_coop_toast(
@@ -37653,6 +37598,8 @@ fn makes_the_hosts(base: u64, rvas: &RvaTable, ws: &mut [CoopWorldSyncSlot], now
     // Leonida: who has a place already, for the title is at them or done, is taken whatever waits for one by now.
     let coming = if places_are_shared_out() { crate::creation::coming() } else { Vec::new() };
     let comes = |s: &CoopWorldSyncSlot| !s.is_veh && coming.binary_search(&coop_world_sync_spawn_key(s.net_id)).is_ok();
+    // Leonida: of who is on foot and not near, those who are seen most (`leonida_walkers.rs`).
+    let on_foot = who_comes_on_foot(base, rvas, ws, pos);
     let mut unspawned_order: Vec<(usize, u8, f32)> = ws
         .iter()
         .enumerate()
@@ -37665,7 +37612,7 @@ fn makes_the_hosts(base: u64, rvas: &RvaTable, ws: &mut [CoopWorldSyncSlot], now
                 && (counts(s) || !is_to_wait(&comes_and_goes, (s.is_veh, s.net_id), s.is_mission, hook_monotonic_ms()))
                 && (!s.is_veh || !claimed_guest_veh_ids.contains(&s.net_id))
                 // Leonida: or whom a player has in their arms (`leonida_holds.rs`).
-                && (counts(s) || comes(s) || !waits_for_room(s, full, pos))
+                && (counts(s) || comes(s) || !waits_for_room(s, full, on_foot.as_deref(), pos))
                 && (!is_left_out_dead(s) || held.iter().any(|(_, h)| h.net_id == s.net_id))
                 && (s.last_spawn_try_tick == 0
                     || tick.saturating_sub(s.last_spawn_try_tick) >= if counts(s) { 1 } else { 6 })
@@ -37673,6 +37620,8 @@ fn makes_the_hosts(base: u64, rvas: &RvaTable, ws: &mut [CoopWorldSyncSlot], now
         .map(|(i, s)| {
             let d = (s.target_pos[0] - pos[0]).hypot(s.target_pos[1] - pos[1]);
             let prio = made_before(s, counts(s), pos); // Leonida: whom a player has to do with (`leonida_places.rs`).
+            // Leonida: and who is looked at before who is behind them.
+            let d = if on_foot.is_some() && !s.is_veh { counts_as_far(s, pos) } else { d };
             (i, prio, d)
         })
         .collect();
@@ -40026,7 +39975,6 @@ fn drive_world_sync_npc_locomotion(
         && has_go_task
         && let Some(ped_h) = get_entity_script_handle(base, rvas, ped_ptr)
     {
-        let eff_blend = desired_blend.max(0.75);
         let vel_dir = if vel_horiz >= 0.20 {
             [vel[0] / vel_horiz, vel[1] / vel_horiz]
         } else if dist_xy >= 0.20 {
@@ -40034,6 +39982,14 @@ fn drive_world_sync_npc_locomotion(
         } else {
             let rad = target_heading.to_radians();
             [-rad.sin(), rad.cos()]
+        };
+        // Leonida: at the pace it takes to be where they are (`leonida_walk.rs`): there were three, and whoever went at another
+        // was fetched along by hand each time they were two metres off.
+        let closer = street_walks_closer();
+        let eff_blend = if closer {
+            pace_of_a_stroller(desired_blend.max(0.75), dx * vel_dir[0] + dy * vel_dir[1])
+        } else {
+            desired_blend.max(0.75)
         };
         let lead_dist = (horiz_speed * 1.50).clamp(3.0, 10.0);
         let lead_pos = [
@@ -40122,7 +40078,7 @@ fn drive_world_sync_npc_locomotion(
                 go_s(&ped_h, eff_blend, &pt, 0, 0);
             }
         }
-        if ((should_issue && !used_real_go) || (!should_issue && tier_changed))
+        if ((should_issue && !used_real_go) || (!should_issue && (tier_changed || closer)))
             && rvas.fn_set_ped_desired_move_blend != 0
         {
             let set_blend: extern "system" fn(u64, f32) =
@@ -48816,7 +48772,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         pred_pos,
                         pred_hdg,
                         pred_vel,
-                        slot.last_disp_speed,
+                        speed_by_words(path.is_some(), slot.last_disp_speed), // Leonida.
                         tick_dt_s,
                     ) {
                         slot.ent_ptr = 0;
@@ -57310,6 +57266,7 @@ include!("../leonida_eye.rs");
 include!("../leonida_teller.rs");
 include!("../leonida_all.rs");
 include!("../leonida_places.rs");
+include!("../leonida_walkers.rs");
 include!("../leonida_askings.rs");
 include!("../leonida_edge.rs");
 include!("../leonida_change.rs");

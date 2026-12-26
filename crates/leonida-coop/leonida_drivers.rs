@@ -84,6 +84,11 @@ fn who_has_a_driver(cars: &[DrivenCar], most: usize) -> (Vec<u32>, Vec<u64>) {
     (to_have, lose)
 }
 
+/// How many of them are nearer than `seen_m`: whom [`who_has_a_driver`] has first.
+fn cars_seen_from_here(cars: &[DrivenCar], seen_m: f32) -> usize {
+    cars.iter().filter(|c| if c.has { c.away - DRIVER_HAD_NEARER_M } else { c.away } <= seen_m).count()
+}
+
 /// What one update does about them.
 #[derive(Debug, Default)]
 struct Drivers {
@@ -191,6 +196,8 @@ fn drivers_wanted(
         })
         // (In a wreck there is nobody but who was in it when it blew up.)
         .map(|c| if !c.has && wrecks.contains(&c.net_id) { DrivenCar { away: f32::INFINITY, ..c } } else { c })
+        // (Nor is anybody made for one of a model that seats nobody: `leonida_seats.rs`.)
+        .map(|c| if !c.has && seats_nobody(read_entity_model_hash64(c.veh), hook_monotonic_ms()) { DrivenCar { away: f32::INFINITY, ..c } } else { c })
         .collect();
     let go = cars.iter().filter(|c| c.away.is_finite()).count();
     let part = BROUGHT.lock().unwrap_or_else(|e| e.into_inner()).part;
@@ -215,6 +222,8 @@ fn drivers_wanted(
     let (left, comes) = (places_for_people(base, rvas), riders_on_their_way());
     let here = (seated.len() + comes.0, ride + comes.1);
     let (most, passengers) = riders_there_may_be(left, how_many_leave(base, rvas, 1), (most, passengers), here);
+    // (And the far ones none while somebody on foot waits for a place, who is seen where a driver is not: `leonida_walkers.rs`.)
+    let most = if people_wait() { most.min(cars_seen_from_here(&cars, wheel_seen_m())) } else { most };
     let (to_have, lose) = who_has_a_driver(&cars, most);
     let mut faces: Vec<u64> = Vec::new();
     if to_have.len() > cars.iter().filter(|c| c.has).count() - lose.len() {
@@ -354,6 +363,7 @@ fn sits_down(base: u64, rvas: &RvaTable, ped: u64, one: &RiderWanted) -> Result<
         call_damage_proof(base, rvas, ped, true);
     }
     if one.seat == 0 {
+        note_seat_taken(read_entity_model_hash64(one.veh));
         drivers_here().push((one.net_id, one.veh, ped));
     } else {
         passengers().push((one.net_id, one.veh, one.seat, ped));
@@ -430,7 +440,9 @@ fn riders_wanted(
     let cars: std::collections::BTreeMap<u32, &CoopWorldSyncSlot> =
         slots.iter().filter(|s| s.is_veh && s.ent_ptr > 0x10000).map(|s| (s.net_id, s)).collect();
     let ride: std::collections::BTreeSet<u64> = passengers().iter().map(|p| p.1).collect();
-    let until = |veh: u64| if ride.contains(&veh) { PASSENGERS_UNTIL_M } else { PASSENGERS_WITHIN_M };
+    // (Near by alone while somebody on foot waits for a place: `leonida_walkers.rs`.)
+    let [within, stay] = if people_wait() { BESIDE_SEEN_M } else { [PASSENGERS_WITHIN_M, PASSENGERS_UNTIL_M] };
+    let until = |veh: u64| if ride.contains(&veh) { stay } else { within };
     let (mut all, mut others) = (Vec::new(), Vec::new());
     // (Who sat beside a driver that got out sits there still.)
     let left_alone = |s: &&CoopWorldSyncSlot| !is_driven_there(s) && on_the_map(s.target_pos, player) <= until(s.ent_ptr);
@@ -474,6 +486,9 @@ fn step_drivers(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], now: &G
         // (Who got out at the host's gets out here: `leonida_riders_out.rs`.)
         let left = slots.iter().any(|s| s.ent_ptr == *veh && !is_driven_there(s));
         if !(left && hands_over_who_drove(base, rvas, *veh, now.player, now.now_ms)) {
+            if let Some(one) = drivers_here().iter().find(|d| d.1 == *veh).map(|d| d.2) {
+                gives_up_its_place(rvas, 1, one);
+            }
             despawn_ws_driver_for_vehicle(base, rvas, *veh, now.ped, now.vehicle, now.others);
         }
     }
@@ -566,7 +581,12 @@ fn refused(one: &RiderWanted, ped: u64, why: Refused, tick: u64) -> Option<u64> 
         | Refused::TheTitle => {
             let (_, gone) = with_ws_seating(|q| q.failed(one.key(), tick))?;
             // Somebody else is asked soon, even if the host said who it is.
-            gone.inspect(|_| somebody_else_for(one.who(), tick))
+            gone.inspect(|_| {
+                somebody_else_for(one.who(), tick);
+                if one.seat == 0 && why == Refused::TheTitle {
+                    note_no_seat(read_entity_model_hash64(one.veh), hook_monotonic_ms());
+                }
+            })
         }
     }
 }
@@ -711,6 +731,8 @@ fn say_who_drives(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], drive
         crate::meter::no_driver(0);
         return;
     }
+    let seen = go().filter(|s| on_the_map(s.target_pos, now.player) <= WHEEL_SEEN_M);
+    let (near, near_with) = seen.fold((0, 0), |(all, with), s| (all + 1, with + usize::from(has(&s))));
     let away = |s: &CoopWorldSyncSlot| on_the_map(s.target_pos, now.player);
     let with = go().filter(has).count();
     let farthest = go().filter(has).map(away).fold(0.0, f32::max);
@@ -721,10 +743,11 @@ fn say_who_drives(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], drive
     tracing::info!(
         target: "leonida_coop::meter",
         "online: {with} of the host's {} cars that go have a driver here, as far as {farthest:.0} m{empty}; {} passengers; there \
-         may be {}; the last 10 s: {sat} sat down, refused: {}; {} cars out of sight until theirs sits",
+         may be {}{}; within {WHEEL_SEEN_M:.0} m {near_with} of {near} have one; the last 10 s: {sat} sat down, refused: {}; {} cars out of sight until theirs sits",
         drivers.go,
         passengers().len(),
         drivers.most,
+        if people_wait() { " (who is on foot has the places of the far ones)" } else { "" },
         if refused.is_empty() { "none" } else { &refused },
         WAIT_FOR_DRIVERS.lock().unwrap_or_else(|e| e.into_inner()).len(),
     );
@@ -925,6 +948,9 @@ mod leonida_drivers_tests {
         crate::creation::clear();
         crate::creation::nobody_drains();
         leonida_forget_faces();
+        leonida_walkers_tests::begins_anew();
+        leonida_walkers_tests::CLOCK.set(None);
+        SEATS_NOBODY.lock().unwrap_or_else(|e| e.into_inner()).clear();
         take_passengers();
         drivers_here().clear();
         COOP_WS_DRIVER_HP.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -983,6 +1009,32 @@ mod leonida_drivers_tests {
         assert!(s.sits(car, 0).is_some(), "after five seconds");
         assert_eq!(refusals_since(), "6 by the seat itself");
         assert_eq!(refusals_since(), "");
+    }
+
+    /// Of a model the title seats nobody in three are tried, and then no more: the car is seen at once, and takes no places. Once
+    /// somebody sat in one, they are all asked for as ever.
+    #[test]
+    fn a_model_that_seats_nobody_is_let_be() {
+        let made = || {
+            let mut s = Street::new();
+            s.t.seats_people(u32::MAX);
+            s.car(40.0);
+            s.updates(1_200);
+            s.asked.len()
+        };
+        assert_eq!(made(), 3);
+        SAY_NO.with_borrow_mut(|no| no.push("LEONIDA_ONLINE_NO_SEAT"));
+        let before = made();
+        SAY_NO.with_borrow_mut(Vec::clear);
+        assert!(before >= 7, "before: {before}, for ever");
+        (0..3).for_each(|_| note_no_seat(7, 1_000));
+        assert_eq!([seats_nobody(7, 1_000), seats_nobody(7, 61_001), seats_nobody(8, 1_000)], [true, false, false]);
+        note_no_seat(7, 61_001);
+        assert!(seats_nobody(7, 62_000), "one more, and they are let be again");
+        note_seat_taken(7);
+        note_no_seat(7, 63_000);
+        assert!(!seats_nobody(7, 63_000));
+        forget_all();
     }
 
     /// The title says nothing when it does not seat somebody: by what is missing after it was asked it is known why.

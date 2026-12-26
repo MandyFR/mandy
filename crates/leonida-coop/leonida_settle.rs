@@ -27,7 +27,6 @@ fn settle_waits() -> bool {
     HAS_PENDING_WP_SETTLE.load(Ordering::Acquire)
         || TELEPORT_FALL_SHIELD_UNTIL_US.load(Ordering::Acquire) != 0
         || WP_SETTLE_FROZEN_ENT.load(Ordering::Acquire) != 0
-        || WP_SETTLE_RAGDOLL_PED.load(Ordering::Acquire) != 0
 }
 
 /// The hold and the shield at an update of the title.
@@ -91,7 +90,7 @@ fn hold_ends(base: u64, rvas: &RvaTable, now_us: u64) -> bool {
         let off = (0..3).map(|i| (at[i] - p.target[i]).powi(2)).sum::<f32>().sqrt();
         if off > SETTLE_OFF_M {
             write_settle_entity_pos(base, rvas, held, is_veh, p.target, true);
-            engage_wp_settle_freeze(base, rvas, held, ped, is_veh);
+            engage_wp_settle_freeze(base, rvas, held);
         }
     }
     late

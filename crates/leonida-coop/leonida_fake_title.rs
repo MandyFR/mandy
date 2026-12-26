@@ -803,9 +803,18 @@ pub(crate) mod fake_title {
         set_body(ped, if may != 0 { 2 } else { 0 });
     }
 
+    /// What a character does says no to being left for standing up.
+    static STAYS_DOWN: AtomicBool = AtomicBool::new(false);
+
+    pub(crate) fn stays_down(on: bool) {
+        STAYS_DOWN.store(on, Ordering::SeqCst);
+    }
+
     extern "system" fn stands_at_once(ped: u64, _: u8, _: u8) {
         did(Did::StoodUp);
-        set_body(ped, 2);
+        if !STAYS_DOWN.load(Ordering::SeqCst) {
+            set_body(ped, 2);
+        }
     }
 
     pub(crate) fn set_body(ped: u64, state: u32) {
@@ -1351,9 +1360,10 @@ pub(crate) mod fake_title {
         THROUGH.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *TAKEN.lock().unwrap_or_else(|e| e.into_inner()) = Taken::NOTHING;
         CHARACTER_WAITS.store(false, Ordering::SeqCst);
+        STAYS_DOWN.store(false, Ordering::SeqCst);
         *PENDING_WP_SETTLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
         HAS_PENDING_WP_SETTLE.store(false, Ordering::SeqCst);
-        for mark in [&TELEPORT_FALL_SHIELD_UNTIL_US, &TELEPORT_FALL_SHIELD_PED, &WP_SETTLE_FROZEN_ENT, &WP_SETTLE_RAGDOLL_PED] {
+        for mark in [&TELEPORT_FALL_SHIELD_UNTIL_US, &TELEPORT_FALL_SHIELD_PED, &WP_SETTLE_FROZEN_ENT] {
             mark.store(0, Ordering::SeqCst);
         }
         Title { table: table(), _alone: alone }
