@@ -2,6 +2,7 @@ import type { Commands } from '../backend/commands'
 import type { Events, Unlisten } from '../backend/events'
 import type { Config, ProcessKind, StartCheck } from '../backend/types'
 import { t, type MessageId } from '../i18n/index.svelte'
+import { nativeSaid } from './nativeSaid'
 import type { Notify, StoreNotice } from './notify'
 import { parseShadersEnd, type ShadersEnd } from './progress'
 import { reduceRun, type RunEvent, type RunState } from './run'
@@ -35,6 +36,8 @@ export interface RunDeps {
   turnGenerationOff?: () => void
   /** Goes to SETTINGS where frame generation is. */
   openGeneration?: () => void
+  /** The next game is played with the usual engine again. */
+  useUsualEngine?: () => void
   /** Whether this card uses the runtime package with this id. */
   usesPackage?: (id: string) => boolean
   /** Takes the notice with this key away. */
@@ -100,6 +103,8 @@ export class RunStore {
   readonly #accepted: string[] = []
   /** This run's reason for its shaders not prepared was told. */
   #unmadeTold = false
+  /** Why this run is not the native engine's was told. */
+  #unusedTold = false
   /** Counts stop() requests: a refusal speaks only for the latest one (an older run's late refusal is ignored). */
   #stopRequest = 0
   readonly #deps: RunDeps
@@ -175,6 +180,8 @@ export class RunStore {
       if (status.kind === 'play' && status.unmadeWhy && !this.#unmadeTold) {
         this.#deps.notify(unmadeNotice(status.unmadeWhy))
       }
+      if (status.kind === 'play' && status.nativeUnused && !this.#unusedTold) this.#tellUnused(status.nativeUnused)
+      this.#unusedTold = status.active && (this.#unusedTold || !!status.nativeUnused)
       if (status.kind === 'play' && !status.active && status.generatedNone) this.#tellNoneGenerated()
       this.#unmadeTold = status.active && (this.#unmadeTold || !!status.unmadeWhy)
     })
@@ -193,6 +200,23 @@ export class RunStore {
       offStatus()
       offLog()
     }
+  }
+
+  /** The native engine was chosen, and this game is played with the usual one: why, and a way not to try again. */
+  #tellUnused(why: string): void {
+    const { useUsualEngine } = this.#deps
+    const key = 'run.native_unused'
+    const onclick = (): void => {
+      this.#deps.withdraw?.(key)
+      useUsualEngine?.()
+    }
+    this.#deps.notify({
+      tone: 'warn',
+      title: t('native.unused.title'),
+      body: nativeSaid(why),
+      key,
+      ...(useUsualEngine && { actions: [{ label: t('native.off'), onclick }] }),
+    })
   }
 
   /** Frame generation was on through the game that ended and made no picture: it cost frames for nothing. */
@@ -308,8 +332,9 @@ export class RunStore {
         return
       }
       if (check) {
+        const native = kind === 'play' && this.#deps.config().launch.engine === 'native'
         // The first question the player did not answer yet.
-        const question = startQuestions(check, kind, this.#deps.config().paths.gameDir).find(
+        const question = startQuestions(check, kind, this.#deps.config().paths.gameDir, native).find(
           ({ about, forGood }) => !this.#accepted.includes(about) && !(forGood && acceptedForGood(about)),
         )
         if (question) {

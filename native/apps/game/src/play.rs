@@ -29,6 +29,10 @@ const RUNTIME: &str = "D3D12/D3D12Core.dll";
 const PACK: &str = "render.pack";
 /// Another number, and every player's pack is made again.
 const PACK_IS: u32 = 1;
+/// In front of what the launcher shows of a start that takes minutes: `@progress <shaders | pipelines> <done> <of so many> <seconds left>`, the one
+/// form it reads. Its own process says so with this variable.
+const PROGRESS: &str = "@progress ";
+const SHOWS: &str = "MANDY_LAUNCHER";
 /// What the program's log says once all of ours is in place.
 const BEGINS: &str = "everything is in place; the game begins";
 
@@ -100,6 +104,10 @@ fn begin(exe: &Path) -> Said<u8> {
     let has_pack = pack_is_there(&at.made, &made_for);
     let has_pipelines = at.config.cache_dir.join("pipelines").is_dir();
     room(&at.made, u64::from(!has_pack) * ROOM[0] + u64::from(!has_pipelines) * ROOM[1])?;
+    // (Before the minutes that follow: without a copy they would be for nothing.)
+    if let Some(copy) = keep_saves(&at.data)? {
+        println!("native: the saves as they are now are kept in {}", copy.display());
+    }
     if !has_pack {
         make_pack(&parts.maker, game, &at.made, &card.kind, &made_for)?;
     }
@@ -107,7 +115,8 @@ fn begin(exe: &Path) -> Said<u8> {
     super::make(exe, &program, option_env!("LEONIDA_NATIVE_BUILD_ID").unwrap_or("dev"))?;
     settings(&at.data);
     list(&at.here, &at.made);
-    keep_saves(&at.data).map_err(|e| format!("the saves could not be copied first, and without that this engine does not touch them: {e}"))?;
+    // (Once more: somebody may have played with the other engine meanwhile.)
+    keep_saves(&at.data)?;
     run(&at, &program, game)
 }
 
@@ -218,54 +227,17 @@ fn list(here: &Path, made: &Path) {
     }
 }
 
-/// The first time, the player's settings are those of the other engine. From then on each has its own.
+/// Says what the player set in Mandy that this engine has nothing for yet. (Its settings are Mandy's own files, which the game's process reads itself.)
 fn settings(data: &Path) {
-    let (ours, theirs) = (data.join("native-settings.ini"), data.join("settings.ini"));
-    if !ours.exists() && theirs.is_file() {
-        let _ = std::fs::copy(theirs, ours);
+    let lacking = leonida_native_pc::settings::lacking(data);
+    if !lacking.is_empty() {
+        println!("native: this engine has nothing yet for: {}", lacking.join(", "));
     }
 }
 
-/// Copies of the saves as they were before this engine had them, the newest [`COPIES`]. The other engine reads and writes the same folders, and nobody has
-/// played long enough with the two in turn to say that nothing is ever lost.
-const BEFORE: &str = "saves-before-native";
-const COPIES: usize = 3;
-
-fn keep_saves(data: &Path) -> std::io::Result<()> {
-    let from = data.join("saves");
-    if !from.is_dir() {
-        return Ok(());
-    }
-    let all = data.join(BEFORE);
-    std::fs::create_dir_all(&all)?;
-    let numbered = || -> std::io::Result<Vec<u64>> {
-        let mut numbers: Vec<u64> = std::fs::read_dir(&all)?.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect();
-        numbers.sort_unstable();
-        Ok(numbers)
-    };
-    let (before, new) = (numbered()?, all.join("being-copied"));
-    // (Whole or not at all: it has its number only then.)
-    match std::fs::remove_dir_all(&new) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-        _ => copy(&from, &new)?,
-    }
-    std::fs::rename(&new, all.join((before.last().unwrap_or(&0) + 1).to_string()))?;
-    let numbers = numbered()?;
-    for old in &numbers[..numbers.len().saturating_sub(COPIES)] {
-        // (One too many does no harm.)
-        let _ = std::fs::remove_dir_all(all.join(old.to_string()));
-    }
-    Ok(())
-}
-
-fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let to = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() { copy(&entry.path(), &to)? } else { _ = std::fs::copy(entry.path(), to)? }
-    }
-    Ok(())
+/// The saves as they are before this engine has them, copied ([`super::kept`]).
+fn keep_saves(data: &Path) -> Said<Option<PathBuf>> {
+    super::kept::keep(data).map_err(|e| format!("the saves could not be copied first, and without that this engine does not touch them: {e}"))
 }
 
 /// Runs the game to its end. An error: it ended before it began.
@@ -285,15 +257,41 @@ fn run(at: &Folders, program: &Path, game: &Path) -> Said<u8> {
     }
     println!("native: {}, its log: {}", program.display(), at.log.display());
     let _ = std::io::stdout().flush();
-    let mut child = run.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| of(program, e))?;
+    let shows = std::env::var(SHOWS).is_ok_and(|v| v.trim() == "1");
+    let to = if shows { Stdio::piped() } else { Stdio::null() };
+    let mut child = run.stdin(Stdio::null()).stdout(to).stderr(Stdio::null()).spawn().map_err(|e| of(program, e))?;
+    if let Some(says) = child.stdout.take() {
+        // (Until the game and all it started are gone: one that begins anew has the same place to say it.)
+        std::thread::spawn(move || progress_of(says));
+    }
+    let mut begun = false;
     let ended = loop {
         if let Some(ended) = child.try_wait().map_err(|e| of(program, e))? {
             break ended;
+        }
+        // (Whoever started this counts the time played from here.)
+        if !begun && std::fs::read(&at.log).is_ok_and(|log| String::from_utf8_lossy(&log).contains(BEGINS)) {
+            begun = true;
+            println!("native: the game begins");
         }
         std::thread::sleep(Duration::from_millis(200));
     };
     let said = std::fs::read(&at.log).map(|text| String::from_utf8_lossy(&text).into_owned()).unwrap_or_default();
     outcome(ended, &said)
+}
+
+/// Hands on how far the game's program is, and nothing else it says.
+fn progress_of(says: impl std::io::Read) {
+    use std::io::BufRead as _;
+    let mut says = std::io::BufReader::new(says);
+    let mut line = Vec::new();
+    while says.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+        let text = String::from_utf8_lossy(&line);
+        if text.starts_with(PROGRESS) && writeln!(std::io::stdout(), "{}", text.trim_end()).is_err() {
+            return;
+        }
+        line.clear();
+    }
 }
 
 /// So many GB, of a disk with so many bytes free.
@@ -396,25 +394,6 @@ mod tests {
     }
 
     #[test]
-    fn the_saves_are_copied_before_every_start_and_the_last_copies_stay() {
-        let at = Scratch::new("saves");
-        keep_saves(&at.0).unwrap();
-        assert!(!at.0.join(BEFORE).exists(), "nobody has saved yet");
-        let save = at.0.join("saves/user/config/one~1/v1/0");
-        std::fs::create_dir_all(save.parent().unwrap()).unwrap();
-        for n in 1..=5 {
-            std::fs::write(&save, n.to_string()).unwrap();
-            // (A start that was ended in the middle of it.)
-            std::fs::create_dir_all(at.0.join(BEFORE).join("being-copied/half")).unwrap();
-            keep_saves(&at.0).unwrap();
-        }
-        let kept = |n: u32| std::fs::read_to_string(at.0.join(BEFORE).join(n.to_string()).join("user/config/one~1/v1/0")).ok();
-        assert_eq!([1, 2, 3, 4, 5].map(kept), [None, None, Some("3".into()), Some("4".into()), Some("5".into())]);
-        assert_eq!(std::fs::read_to_string(&save).unwrap(), "5");
-        assert_eq!(std::fs::read_dir(at.0.join(BEFORE)).unwrap().count(), COPIES);
-    }
-
-    #[test]
     fn without_a_list_of_pipelines_the_game_plays_all_the_same() {
         let at = Scratch::new("list");
         let (here, made) = (at.0.join("native"), at.0.join("made"));
@@ -429,14 +408,13 @@ mod tests {
     }
 
     #[test]
-    fn the_first_settings_are_the_other_engines() {
+    fn mandys_settings_are_only_read() {
         let at = Scratch::new("settings");
+        let text = "resolution = 1920x1080\nupscaler = xess\n";
+        std::fs::write(at.0.join("settings.ini"), text).unwrap();
         settings(&at.0);
-        assert!(!at.0.join("native-settings.ini").exists());
-        std::fs::write(at.0.join("settings.ini"), "a = 1").unwrap();
-        settings(&at.0);
-        std::fs::write(at.0.join("settings.ini"), "a = 2").unwrap();
-        settings(&at.0);
-        assert_eq!(std::fs::read_to_string(at.0.join("native-settings.ini")).unwrap(), "a = 1");
+        assert_eq!(leonida_native_pc::settings::lacking(&at.0), ["upscaler = xess"]);
+        assert_eq!(std::fs::read_to_string(at.0.join("settings.ini")).unwrap(), text);
+        assert_eq!(std::fs::read_dir(&at.0).unwrap().count(), 1, "no copy of them is made");
     }
 }

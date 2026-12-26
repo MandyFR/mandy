@@ -461,10 +461,11 @@ impl Order {
     fn retire_batch(&mut self, ended: impl IntoIterator<Item = Ended>) -> Vec<Ended> {
         let stamp = self.serial;
         for ended in ended {
-            count(match ended {
-                Ended::Kept(_) => N::EndedViews,
-                Ended::Set(_) => N::EndedSets,
-            });
+            match ended {
+                Ended::Kept(_) => count(N::EndedViews),
+                Ended::Set(_) => count(N::EndedSets),
+                Ended::Then(_) => {}
+            }
             self.ended.push_back((stamp, ended));
         }
         self.ready()
@@ -482,6 +483,26 @@ impl Order {
         }
         ready
     }
+
+    /// `then` once no list live now is live any more, or given back for now where none is. (What else is ready is left to
+    /// the next list that ends: the caller may hold a lock its drop would take.)
+    fn after_live(&mut self, then: Box<dyn FnOnce() + Send>) -> Option<Box<dyn FnOnce() + Send>> {
+        if self.live.is_empty() {
+            return Some(then);
+        }
+        self.ended.push_back((self.serial, Ended::Then(Some(then))));
+        None
+    }
+}
+
+/// Runs `then` once every list live now has ended (it has run, or was reset or dropped), here and now where none is live:
+/// for memory a list recorded and not submitted yet may name, which the submissions started do not tell of. It runs where
+/// the last of them ends, with whatever is locked there: it takes no lock.
+pub(crate) fn after_live_lists(then: Box<dyn FnOnce() + Send>) {
+    let now = ORDER.lock().unwrap_or_else(|e| e.into_inner()).after_live(then);
+    if let Some(then) = now {
+        then();
+    }
 }
 
 /// What ended and waits ([`retire`]): a kept view (its staged slot and host
@@ -492,13 +513,24 @@ impl Order {
 enum Ended {
     Kept(#[allow(dead_code)] Arc<Kept>),
     Set(SetInner),
+    /// What waits with them and is no view ([`after_live_lists`]).
+    Then(Option<Box<dyn FnOnce() + Send>>),
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Ended {}
 
 impl Drop for Ended {
     fn drop(&mut self) {
-        let Ended::Set(inner) = self else { return };
+        let inner = match self {
+            Ended::Set(inner) => inner,
+            Ended::Then(then) => {
+                if let Some(then) = then.take() {
+                    then();
+                }
+                return;
+            }
+            Ended::Kept(_) => return,
+        };
         let SetInner { slots, resources, framed } = std::mem::take(inner);
         SETS[2].fetch_add(1, Relaxed);
         SETS[3].fetch_add(slots.len() as u64, Relaxed);
@@ -3619,6 +3651,30 @@ mod tests {
             }
             println!("a view found that {threads} threads name in a frame: {:.1} -> {:.1} ns", best[0], best[1]);
         }
+    }
+
+    /// What is let go waits for the lists live then, whichever ends first, and for none made live later.
+    #[test]
+    fn what_waits_for_lists_waits_for_those_live_then_only() {
+        let ran = std::sync::Arc::new(AtomicU64::new(0));
+        let then = || {
+            let ran = ran.clone();
+            Box::new(move || {
+                ran.fetch_add(1, Relaxed);
+            }) as Box<dyn FnOnce() + Send>
+        };
+        let mut order = Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() };
+        assert!(order.after_live(then()).is_some() && order.ended.is_empty(), "none live: given back");
+        (order.serial, order.live) = (2, BTreeSet::from([1, 2]));
+        assert!(order.after_live(then()).is_none());
+        order.serial = 3;
+        order.live.insert(3);
+        order.live.remove(&2);
+        drop(order.ready());
+        assert_eq!(ran.load(Relaxed), 0, "the first list is live");
+        order.live.remove(&1);
+        drop(order.ready());
+        assert_eq!((ran.load(Relaxed), order.ended.len()), (1, 0), "the third was made live later");
     }
 
     #[test]

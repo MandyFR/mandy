@@ -1,4 +1,7 @@
-//! What the player set (`docs/PC_SYSTEM.md`, "Settings"): `settings.ini` beside the saves, and what comes of it.
+//! What the player set (`docs/PC_SYSTEM.md`, "Settings"), and what comes of it.
+//!
+//! It stands in Mandy's own files, which both engines' menus and the launcher write: they are read at every start, and what they say counts
+//! (`leonida_native_menu::given`). This engine has a file beside them, `native-settings.ini`, for what only it has an option for.
 //!
 //! An option is one of three kinds. Most are the engine's: fields of its own settings, for which the console's version has no menu. They go into
 //! every block of settings the engine is about to make current ([`applying`]), so that already the first one has them. Some are ours, and who hears
@@ -242,9 +245,10 @@ fn keep_line(path: &Path, key: &str, value: &str, section: &str) -> std::io::Res
     write(path, before.as_deref(), &file.text())
 }
 
-/// Reads the player's settings (a file with every option at its default is written if there is none) and tells everybody of ours. Once, before the
-/// engine is changed.
-pub fn load(path: PathBuf) {
+/// Reads this engine's own file (one with every option at its default is written if there is none), puts what Mandy's files say (`mandys`, by the names of
+/// this engine's options) over it, and tells everybody of ours. Once, before the engine is changed. `turns_off` puts an option the card was lost with
+/// out of use in Mandy's files, and says whether they have it at all.
+pub fn load(path: PathBuf, mandys: &[(&'static str, &'static str)], turns_off: impl FnOnce(&str) -> Result<bool, String>) {
     let mut unread = None;
     let text = match read(&path) {
         Ok(Some(text)) => text,
@@ -264,7 +268,8 @@ pub fn load(path: PathBuf) {
     let file = file::File::parse(&text);
     leonida_native_input::pad_bindings::load(file.entries().map(|e| (e.key, e.value)));
     let mut opts = options(&path, &file);
-    let turned_off = without_what_lost_the_card(&path, &mut opts);
+    follow(&mut opts, mandys);
+    let turned_off = without_what_lost_the_card(&path, &mut opts, turns_off);
     if watched_start(&path) {
         crate::render::watch_the_card();
         tracing::info!("the card was lost lately: this start writes down what it is at, which costs a little speed (LEONIDA_NATIVE_D3D12_DRED=0: not)");
@@ -279,9 +284,11 @@ pub fn load(path: PathBuf) {
 
 /// For the process that only compiles, before it opens the card: tells of the one option without which the card may not do there though it does in the
 /// game. Writes nothing.
-pub fn of_the_card(path: &Path) {
+pub fn of_the_card(path: &Path, mandys: &[(&'static str, &'static str)]) {
     let text = read(path).ok().flatten().unwrap_or_default();
-    options(path, &file::File::parse(&text)).iter().filter(|o| matches!(o.def.target, Target::NvapiCvv)).for_each(tell);
+    let mut opts = options(path, &file::File::parse(&text));
+    follow(&mut opts, mandys);
+    opts.iter().filter(|o| matches!(o.def.target, Target::NvapiCvv)).for_each(tell);
 }
 
 /// What the player should know of the file.
@@ -331,8 +338,8 @@ fn watched_start(path: &Path) -> bool {
     left > 0 && kept.is_ok()
 }
 
-/// Turns off what the last run lost the card with, in the file too: which, and what to say of it.
-fn without_what_lost_the_card(path: &Path, opts: &mut [Opt]) -> Option<(&'static str, String)> {
+/// Turns off what the last run lost the card with, in the file that has it too: which, and what to say of it.
+fn without_what_lost_the_card(path: &Path, opts: &mut [Opt], turns_off: impl FnOnce(&str) -> Result<bool, String>) -> Option<(&'static str, String)> {
     let key = std::fs::read_to_string(loss(path)).ok()?;
     if let Err(e) = std::fs::remove_file(loss(path)) {
         tracing::warn!("settings: {} stays: {e}", loss(path).display());
@@ -349,7 +356,9 @@ fn without_what_lost_the_card(path: &Path, opts: &mut [Opt]) -> Option<(&'static
         }
     };
     tracing::warn!("settings: {said}");
-    if let Err(e) = keep(path, o.def, to) {
+    // (In Mandy's file, where it stands there: the next start reads that, and would have it on again.)
+    let kept = turns_off(o.def.key).and_then(|theirs| if theirs { Ok(()) } else { keep(path, o.def, to).map_err(|e| e.to_string()) });
+    if let Err(e) = kept {
         tracing::warn!("settings: {} = {to} is not kept: {e}", o.def.key);
     }
     Some((o.def.key, said))
@@ -476,28 +485,26 @@ pub(crate) fn fixed(key: &str) -> Option<(String, &'static str)> {
     Some((o.text(o.env?), o.def.env?))
 }
 
-/// The options are these from the beginning, by the names of the file (none that a variable says): what the player set in Mandy's own files, whichever
-/// engine they set it with. Nothing is written: those files have it.
-pub fn follow(these: &[(&'static str, &'static str)]) {
-    let mut guard = state();
-    let Some(s) = guard.as_mut() else { return };
+/// The options are as Mandy's files have them, by this engine's names for them (none that a variable says). What stood in this engine's own file for one of
+/// these does not count: nothing keeps it there any more.
+fn follow(opts: &mut [Opt], these: &[(&'static str, &'static str)]) {
     for (key, value) in these {
-        let Some(o) = s.opts.iter_mut().find(|o| o.def.key == *key) else { continue };
+        let Some(o) = opts.iter_mut().find(|o| o.def.key == *key) else { continue };
         let said = choice(o.def, value);
         if o.env.is_some() && !same_as_the_variable(o, said) {
             continue;
         }
         match said {
-            Some(pick) if o.pick != pick => {
-                o.pick = pick;
-                tell(o);
-            }
-            Some(_) => {}
+            Some(pick) => o.pick = pick,
             None => tracing::warn!("settings: {key} is not `{value}`"),
         }
     }
-    let set: Vec<_> = s.opts.iter().filter(|o| o.env.is_none()).filter_map(|o| Some(format!("{}={}", o.def.key, o.def.choices[o.pick?].text))).collect();
-    tracing::info!("settings: as Mandy has them: {}", set.join(", "));
+}
+
+/// What the player set in Mandy that does nothing with this engine, or not with that value, `key = value` each: for the log. `data`: the folder of the files.
+pub fn lacking(data: &Path) -> Vec<String> {
+    let text = read(&data.join("settings.ini")).ok().flatten().unwrap_or_default();
+    leonida_native_menu::lacking(&text)
 }
 
 /// Whether the player's files say of an option what its variable says. Then it is the files' and free in the menu: the launcher passes some of what stands
@@ -629,23 +636,9 @@ pub fn change_first_person() {
     if let Some(words) = words_for_the_view(on) {
         crate::panels::brief(&words);
     }
-    // (With the menu there the file is Mandy's, and it writes it.)
-    if crate::panels::keep("first_person", if on { "on" } else { "off" }) {
-        return;
-    }
-    let path = state().as_mut().and_then(|s| {
-        let o = s.opts.iter_mut().find(|o| o.def.target == Target::FirstPerson)?;
-        o.pick = choice(o.def, if on { "on" } else { "off" }).flatten();
-        Some((s.path.clone(), o.def))
-    });
-    let Some((path, def)) = path else { return };
-    // (Whoever presses the key is the thread the game runs on, and a disk may take its time.)
-    let written = move || match keep_chosen(&path, def) {
-        Ok(()) => tracing::info!("settings: {} = {}", def.key, if on { "on" } else { "off" }),
-        Err(why) => tracing::warn!("settings: {} = {}: {why}", def.key, if on { "on" } else { "off" }),
-    };
-    if let Err(e) = std::thread::Builder::new().name("pc-settings".into()).spawn(written) {
-        tracing::warn!("settings: what was changed is not kept: {e}");
+    // (The menu writes it into Mandy's file. Without one it counts until the game ends.)
+    if !crate::panels::keep("first_person", if on { "on" } else { "off" }) {
+        tracing::warn!("settings: first_person = {on} is not kept");
     }
 }
 
@@ -1054,6 +1047,40 @@ mod tests {
         }
     }
 
+    /// Mandy's files are the truth: what an earlier start or an earlier version left in this engine's own file does not come back over them.
+    #[test]
+    fn what_mandys_files_say_counts_over_this_engines_own() {
+        let mut all = opts("upscaler_mode = quality\nfirst_person = on\nvignette = off\npace = 2\n");
+        follow(&mut all, &leonida_native_menu::given("upscaler_mode = balanced\n", "", None));
+        let text = |all: &mut [Opt], key: &str| {
+            let o = opt(all, key);
+            o.pick.map_or("default", |i| o.def.choices[i].text)
+        };
+        assert_eq!(["upscaler_mode", "first_person", "vignette", "pace"].map(|key| text(&mut all, key)), ["balanced", "off", "on", "2"]);
+    }
+
+    /// The option a card is lost with is Mandy's: off at the next start and at those after it, not raised again by the file that has it raised.
+    #[test]
+    fn what_the_card_was_lost_with_goes_out_of_mandys_file() {
+        let at = std::env::temp_dir().join(format!("leonida-native-lost-mandys-{}", std::process::id()));
+        std::fs::create_dir_all(&at).unwrap();
+        let (own, theirs) = (at.join("native-settings.ini"), at.join("settings.ini"));
+        std::fs::write(&theirs, "picture_preset = ps5-pro\nrt_local_shadows = ultra\nvignette = on ; mine\n").unwrap();
+        let start = || {
+            let mut opts = options(&own, &file::File::parse(""));
+            follow(&mut opts, &leonida_native_menu::given(&std::fs::read_to_string(&theirs).unwrap(), "", None));
+            let off = without_what_lost_the_card(&own, &mut opts, |key| leonida_native_menu::turn_off(&at, key));
+            (off.map(|(key, _)| key), opts.iter().find(|o| o.def.key == "rt_local_shadows").unwrap().value())
+        };
+        assert_eq!(start(), (None, Some(3.0)));
+        std::fs::write(loss(&own), "rt_local_shadows").unwrap();
+        assert_eq!(start(), (Some("rt_local_shadows"), None));
+        assert_eq!(start(), (None, None));
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "picture_preset = ps5-pro\nrt_local_shadows = default\nvignette = on ; mine\n");
+        assert!(!own.exists());
+        std::fs::remove_dir_all(&at).unwrap();
+    }
+
     #[test]
     fn a_variable_may_say_it_in_its_own_words() {
         let all = [
@@ -1103,12 +1130,12 @@ mod tests {
         let path = folder.join("settings.ini");
         for (text, on) in [("[picture]\nnvapi_cvv = on\n", true), ("nvapi_cvv = off\n", false), ("nvapi_cvv = on\n", true), ("frame_rate = 60\n", false)] {
             std::fs::write(&path, text).unwrap();
-            of_the_card(&path);
+            of_the_card(&path, &[]);
             assert_eq!(crate::render::cvv::asked(), on, "{text}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         }
         std::fs::remove_file(&path).unwrap();
-        of_the_card(&path);
+        of_the_card(&path, &[]);
         assert!(!path.exists() && !crate::render::cvv::asked());
         std::fs::remove_dir(&folder).unwrap();
     }
@@ -1332,7 +1359,7 @@ mod tests {
         let start = || {
             let text = std::fs::read_to_string(&path).unwrap();
             let mut opts = options(&path, &file::File::parse(&text));
-            let off = without_what_lost_the_card(&path, &mut opts);
+            let off = without_what_lost_the_card(&path, &mut opts, |_| Ok(false));
             (off.map(|(key, _)| key), opts.iter().find(|o| o.def.key == "neural_rendering").unwrap().value())
         };
         assert_eq!(start(), (None, Some(1.0)));
@@ -1348,7 +1375,7 @@ mod tests {
         let start = || {
             std::fs::write(loss(&path), "rt_local_shadows").unwrap();
             let mut opts = options(&path, &file::File::parse(&std::fs::read_to_string(&path).unwrap()));
-            let off = without_what_lost_the_card(&path, &mut opts);
+            let off = without_what_lost_the_card(&path, &mut opts, |_| Ok(false));
             (off, opts.iter().find(|o| o.def.key == "rt_local_shadows").unwrap().value())
         };
         let (off, value) = start();

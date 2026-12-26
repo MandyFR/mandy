@@ -984,7 +984,7 @@ impl Pool {
 fn pool() -> &'static Pool {
     static POOL: OnceLock<Pool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let processors = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+        let processors = leonida_core::processors().map_or(4, std::num::NonZeroUsize::get);
         let workers = workers_of(std::env::var("LEONIDA_DEFERRED_WORKERS").ok().as_deref(), processors);
         tracing::info!(
             workers,

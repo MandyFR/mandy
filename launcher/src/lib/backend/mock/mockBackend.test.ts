@@ -183,6 +183,14 @@ describe('mock backend', () => {
         'report-many',
         'report-offline',
         'my-reports',
+        // The native engine.
+        'native-offered',
+        'native-first',
+        'native-shaders',
+        'native-ready',
+        'native-unused',
+        'native-crashed',
+        'native-no-room',
       ].sort(),
     )
   })

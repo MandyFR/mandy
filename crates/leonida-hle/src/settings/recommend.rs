@@ -221,6 +221,8 @@ pub enum Advice {
     ArcB,
     /// No ray tracing: the release builds do not start.
     NoRayTracing,
+    /// A GTX 16: the game starts, with ray tracing off (DirectX ray tracing 1.0).
+    Gtx16,
     /// A processor's own graphics picked instead of the card.
     Integrated,
     /// 16 GB of system memory or less.
@@ -242,6 +244,7 @@ impl Advice {
             Self::ArcA => "recommend.advice.arc_a",
             Self::ArcB => "recommend.advice.arc_b",
             Self::NoRayTracing => "recommend.advice.no_rt",
+            Self::Gtx16 => "recommend.advice.gtx16",
             Self::Integrated => "recommend.advice.igpu",
             Self::LowMemory => "recommend.advice.ram16",
             Self::FewThreads => "recommend.advice.cpu",
@@ -279,6 +282,15 @@ const fn carries_4k(family: Family, vram_mb: u64) -> bool {
     matches!(family, Family::Rtx50) && vram_mb >= 30 * 1024
 }
 
+/// A GeForce GTX 16: no RTX, but recent enough for the game to start.
+fn gtx_16(hw: &Hardware) -> bool {
+    hw.vendor == Vendor::Nvidia && hw.gpu.to_ascii_uppercase().contains("GTX 16")
+}
+
+/// Up to how much memory of its own, in MiB, a card is offered the game without ray tracing: 4 GB, as a driver may round
+/// it. What that gives back is most of what such a card lacks; from 6 GB on nobody asked for it.
+const RT_OFF_TO_MB: u64 = 4300;
+
 /// The shader heap `leonida nv-profile` sets for a card with `vram_mb`
 /// (`leonida_gpu::nvprofile::size_for`): 1 GiB up to 8 GB cards, 2 GiB above.
 const fn heap_for(vram_mb: u64) -> u32 {
@@ -314,6 +326,8 @@ pub fn propose(hw: &Hardware, heap: Option<Option<u32>>, optiscaler_generates: b
         Family::NvidiaOld | Family::AmdOther if !deck => {
             advice.push(if hw.vram_mb < 3000 {
                 Advice::Integrated
+            } else if gtx_16(hw) {
+                Advice::Gtx16
             } else {
                 Advice::NoRayTracing
             });
@@ -474,6 +488,17 @@ pub fn propose(hw: &Hardware, heap: Option<Option<u32>>, optiscaler_generates: b
                 advice.push(Advice::AmdMenus);
             }
         }
+    }
+    // Shown to the player and written only if they take it, as every line here; one who turned it on or off keeps theirs.
+    if (!unsupported || gtx_16(hw)) && !deck && (3000..=RT_OFF_TO_MB).contains(&hw.vram_mb) {
+        lines.push(line(
+            Menu,
+            "ray_tracing",
+            "0",
+            Is("default"),
+            "recommend.why.rt_off",
+            "one player's RX 6400, 4 GB: about 15 fps at 720p with ray tracing off",
+        ));
     }
     if (1..=16).contains(&hw.ram_gb) {
         advice.push(Advice::LowMemory);
@@ -894,6 +919,7 @@ fn shown(place: Place, key: &str, value: &str) -> String {
             "series-s" => "Xbox Series S".to_owned(),
             "series-x" => "Xbox Series X".to_owned(),
             "default" | "" => default(),
+            choice if key == "ray_tracing" => t(if choice == "0" { "menu.choice.off" } else { "menu.choice.on" }).to_owned(),
             mb => format!("{mb} MB"),
         },
         Place::Settings => match SETTINGS
@@ -1503,11 +1529,46 @@ mod tests {
         }
     }
 
+    /// A card of 4 GB is offered the game without ray tracing, once: not where the player chose, and no larger card is.
+    #[test]
+    fn a_card_of_4_gb_is_offered_ray_tracing_off() {
+        let offered = |name, vendor, vram| {
+            let p = propose(&pc(name, vendor, vram), None, false);
+            p.lines.into_iter().find(|l| l.key == "ray_tracing")
+        };
+        for (name, vendor, vram) in [
+            ("AMD Radeon RX 6400", Vendor::Amd, 4080),
+            ("AMD Radeon RX 6500 XT", Vendor::Amd, 4096),
+            ("NVIDIA GeForce RTX 3050 Laptop GPU", Vendor::Nvidia, 3962),
+            ("NVIDIA GeForce GTX 1650", Vendor::Nvidia, 3955),
+        ] {
+            let l = offered(name, vendor, vram).unwrap_or_else(|| panic!("{name}"));
+            assert_eq!((l.place, l.value), (Place::Menu, "0"), "{name}");
+            let p = propose(&pc(name, vendor, vram), None, false);
+            for (kept, changes_it) in [("", true), ("default", true), ("0", false), ("1", false)] {
+                let list = changes(&p, &|_, key: &str| if key == "ray_tracing" { kept.to_owned() } else { String::new() });
+                assert_eq!(list.iter().any(|c| c.line.key == "ray_tracing"), changes_it, "{name}: {kept:?}");
+            }
+        }
+        for (name, vendor, vram) in [
+            ("NVIDIA GeForce GTX 1660 SUPER", Vendor::Nvidia, 6144),
+            ("NVIDIA GeForce RTX 2060", Vendor::Nvidia, 5980),
+            ("AMD Radeon RX 6600", Vendor::Amd, 8176),
+            ("NVIDIA GeForce GTX 1050 Ti", Vendor::Nvidia, 4096),
+            ("AMD Radeon(TM) Graphics", Vendor::Amd, 512),
+        ] {
+            assert!(offered(name, vendor, vram).is_none(), "{name}");
+        }
+        assert_eq!(shown(Place::Menu, "ray_tracing", "0"), t("menu.choice.off"));
+        assert_eq!(shown(Place::Menu, "stream_budget", "3000"), "3000 MB");
+    }
+
     /// Every line names an option of the F1 menu and one of its values, and
     /// has its reason in every language.
     #[test]
     fn every_line_is_an_option_of_the_menu_with_one_of_its_values() {
         for (name, vendor, vram) in [
+            ("AMD Radeon RX 6400", Vendor::Amd, 4080),
             ("NVIDIA GeForce RTX 2060", Vendor::Nvidia, 6144),
             ("NVIDIA GeForce RTX 4060", Vendor::Nvidia, 8192),
             ("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282),
@@ -1565,6 +1626,7 @@ mod tests {
             Advice::ArcA,
             Advice::ArcB,
             Advice::NoRayTracing,
+            Advice::Gtx16,
             Advice::Integrated,
             Advice::LowMemory,
             Advice::FewThreads,
@@ -1583,6 +1645,12 @@ mod tests {
                 "NVIDIA GeForce GTX 1660 SUPER",
                 Vendor::Nvidia,
                 6144,
+                Advice::Gtx16,
+            ),
+            (
+                "NVIDIA GeForce GTX 1080",
+                Vendor::Nvidia,
+                8192,
                 Advice::NoRayTracing,
             ),
             (

@@ -19,7 +19,10 @@ export function saveDate(seconds: number, time: boolean): string {
   }).format(seconds * 1000)
 }
 
-/** When a copy of before an online game was made: its folder's name says it in this PC's time, else its own date. */
+/** The copies whose folders are named by their date: of before an online game, and before the native engine. */
+export const isDated = (source: SaveSource): boolean => source.kind === 'beforeOnline' || source.kind === 'beforeNative'
+
+/** When one of those copies was made: its folder's name says it in this PC's time, else its own date. */
 export function madeAt(source: SaveSource): number {
   const at = /^(\d{4})-(\d\d)-(\d\d)_(\d\d)(\d\d)/.exec(source.label)
   if (!at) return source.copied
@@ -40,6 +43,8 @@ export function sourceName(source: SaveSource): string {
       return t('setup.saves.copy', { when: saveDate(source.copied, false) })
     case 'beforeOnline':
       return t('setup.saves.before_online', { when: saveDate(madeAt(source), true) })
+    case 'beforeNative':
+      return t('setup.saves.before_native', { when: saveDate(madeAt(source), true) })
     case 'setAside':
       return t('setup.saves.set_aside')
     case 'vodka':

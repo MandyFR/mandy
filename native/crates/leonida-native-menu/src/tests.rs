@@ -131,13 +131,14 @@ fn entry(menu: &Menu) -> leonida_menu::settings::Setting {
     }
 }
 
-/// Every value of a row that is not grey is heard of by this engine, or written where the next start reads it; and the player's files have it.
+/// Every value of a row that is not grey is heard of by this engine, or written where the next start reads it; and the player's files have it. What the
+/// engine heard is what the next start begins with, whatever else its own file says: nothing changed in the menu is undone.
 #[test]
 fn no_live_row_is_without_effect() {
     let _one = one();
     let at = Folder::new("live");
     let (mut menu, heard) = menu(&at, "frame_rate = 60\n");
-    let (mut rows, mut values) = (0, 0);
+    let (mut rows, mut values, mut kept) = (0, 0, 0);
     for item in every_row(&mut menu) {
         if !item.is_there() || menu.fixed(item).is_some() || matches!(item, Item::Fold(_)) {
             continue;
@@ -157,10 +158,18 @@ fn no_live_row_is_without_effect() {
             let said = heard.take();
             let read_later = matches!(item.does(), Does::Variable(..)) || matches!(item, Item::Own(Own::Console | Own::See | Own::MenuOpacity)) || matches!(item, Item::Opt(o) if SETTINGS[o].key == "language");
             assert!(!said.is_empty() || read_later, "{what}: nobody hears of it");
+            let [settings, style, _] = files(&at);
+            let next = crate::given(&settings, &style, Some((2560, 1440)));
+            for (key, value) in said.iter().filter_map(|said| said.split_once(" = ")) {
+                if let Some((_, given)) = next.iter().rev().find(|(of, _)| *of == key) {
+                    assert_eq!(*given, value, "{what}: {key} at the next start");
+                    kept += 1;
+                }
+            }
             values += 1;
         }
     }
-    assert!(rows > 180 && values > 1000, "{rows} rows, {values} values");
+    assert!(rows > 180 && values > 1000 && kept > 600, "{rows} rows, {values} values, {kept} of them settings");
 }
 
 /// A grey row says why, shows no control, and nothing comes of any press or click on it.

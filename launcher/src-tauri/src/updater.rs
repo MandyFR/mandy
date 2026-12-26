@@ -505,7 +505,8 @@ fn clean_up(dir: &Path, own: &str) {
             let _ = fs::remove_file(entry.path());
         }
     }
-    for folder in std::iter::once(dir.to_owned()).chain(RELEASE_FOLDERS.iter().map(|name| dir.join(name))) {
+    let native = ["native", "native/D3D12"];
+    for folder in std::iter::once(dir.to_owned()).chain(RELEASE_FOLDERS.iter().chain(&native).map(|name| dir.join(name))) {
         for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
             if is_unfinished(&entry.file_name().to_string_lossy()) && entry.path().is_file() {
                 let _ = fs::remove_file(entry.path());
@@ -1518,7 +1519,9 @@ pub(crate) fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let first = iter.next()?.as_os_str().to_str()?;
     let second = iter.next();
     let known = if second.is_some() { RELEASE_FOLDERS } else { RELEASE_FILES };
-    known.contains(&first).then_some(clean)
+    // The native engine's programs: these four and nothing else, for what is found beside them is run.
+    let of_native = || crate::native_engine::FILES.iter().any(|file| clean == Path::new(file));
+    (known.contains(&first) || of_native()).then_some(clean)
 }
 
 /// A release archive read whole and checked: every file whose name [`allowed_release_entry`] takes, within the size
@@ -3281,6 +3284,16 @@ pub(crate) mod tests {
             assert_eq!(allowed_release_entry(name), Some(PathBuf::from(name)), "{name}");
         }
         assert!(!names.contains(&"mandy.exe"));
+        // The native engine's programs, each by its name.
+        let of_native = &script[script.find("# native-entries-begin").unwrap()..script.find("# native-entries-end").unwrap()];
+        for file in crate::native_engine::FILES {
+            assert!(of_native.contains(&format!("'{file}'")), "{file}");
+            assert_eq!(allowed_release_entry(file), Some(PathBuf::from(file)), "{file}");
+        }
+        assert_eq!(of_native.matches("'native/").count(), crate::native_engine::FILES.len());
+        for other in ["native/another.dll", "native/D3D12/d3d12SDKLayers.dll", "native/program/render.pack", "native/x/leonida-native.exe", "native"] {
+            assert_eq!(allowed_release_entry(other), None, "{other}");
+        }
         // The compiled replacement shaders, under shader-replace/ where the game reads them beside leonida.exe.
         assert!(script.contains("$entries[\"shader-replace/$relative\"]"), "the release holds shader-replace");
         assert!(allowed_release_entry("shader-replace/heap-2097152/0123456789abcdef.compute.dxil").is_some());

@@ -35,6 +35,7 @@ mod job_look;
 mod jobpool;
 mod join_wake;
 mod known_build;
+mod first_move;
 mod late_mark;
 mod late_unsubscribe;
 #[cfg(test)]
@@ -44,12 +45,14 @@ mod mips;
 mod mods;
 mod native;
 mod near_detail;
+mod no_rays;
 mod occlusion_stats;
 mod out;
 mod phasesample;
 mod phone_exposure;
 mod pool_take;
 mod raw_reflections;
+mod pause_entry;
 mod player;
 mod pieces;
 #[cfg(windows)]
@@ -64,6 +67,8 @@ mod shader;
 mod slot_pools;
 mod stream_speed;
 mod subrender;
+mod reset_pass;
+mod texture_room;
 mod translate;
 #[cfg(windows)]
 mod virage;
@@ -468,7 +473,8 @@ fn main() -> Result<()> {
             if execute {
                 known_build::check(&exe)?;
                 // The second engine, if the player asked for it (`LEONIDA_NATIVE=1`): the game has been played then.
-                if let Some(code) = native::play(&exe, console.map(|console| matches!(console, Console::SeriesS))) {
+                let series_s = console.map(|console| matches!(console, Console::SeriesS));
+                if let Some(code) = native::play(&exe, &native::Asked { series_s, stream_budget, card_budget, title_args: &title_args }) {
                     std::process::exit(code);
                 }
                 #[cfg(windows)]

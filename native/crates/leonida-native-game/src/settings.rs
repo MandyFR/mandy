@@ -572,6 +572,10 @@ const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
 }
 
+/// Why three switches of the shadows wait for the next start: the game makes a texture they are drawn with only at the start and at a frame reset, which
+/// none of them asks for (turned on in play they ended the usual engine's game, at +0x7B5799 in the game's own code).
+const MADE_AT_THE_START: &str = "the game makes the texture these shadows are drawn with only while it starts";
+
 const fn untested(
     key: &'static str,
     label: &'static str,
@@ -638,6 +642,58 @@ pub fn anothers_value(key: &str, value: &str) -> bool {
         _ => &[],
     };
     of.iter().any(|v| v.eq_ignore_ascii_case(value))
+}
+
+/// Options of the usual engine's file that do nothing with this one (no value named), and values of others that are not to be had here. The launcher says it
+/// of its rows by this: it reads this file. What does something, and as which setting of these, stands in one place, `leonida-native-menu/src/does.rs`; a
+/// test there holds this list to it.
+pub const USUAL_LACKS: &[(&str, &[&str])] = &[
+    ("color_cine", &[]),
+    ("color_saturation", &[]),
+    ("color_contrast", &[]),
+    ("color_tint", &[]),
+    ("color_tint_strength", &[]),
+    ("color_two_strip", &[]),
+    ("color_shadow_tint", &[]),
+    ("color_light_tint", &[]),
+    ("color_split", &[]),
+    ("color_neutral_greys", &[]),
+    ("color_clarity", &[]),
+    ("color_sharpness", &[]),
+    ("color_grain", &[]),
+    ("color_vignette", &[]),
+    ("neural_rendering", &[]),
+    ("neural_intensity", &[]),
+    ("neural_level", &[]),
+    ("neural_scale", &[]),
+    ("neural_style", &[]),
+    ("neural_tone", &[]),
+    ("neural_local_tone", &[]),
+    ("neural_structure", &[]),
+    ("neural_skin", &[]),
+    ("neural_auto_mask", &[]),
+    ("hdr_brightness", &[]),
+    ("hdr_peak_brightness", &[]),
+    ("hdr_black_level", &[]),
+    ("hdr_paper_white", &[]),
+    ("frame_pacer", &[]),
+    ("effect_vignettes", &[]),
+    ("full_reflections", &[]),
+    ("reflection_sparkles", &[]),
+    ("anisotropic_16", &[]),
+    ("perf_alerts", &[]),
+    ("ultimate_edition", &[]),
+    ("frame_generator", &["mvfg", "ditto", "xefg"]),
+    ("resolution", &["3840x1080", "5120x2160"]),
+    ("sharp_at_speed", &["auto"]),
+    ("upscaler", &["dittosr", "xess"]),
+    ("upscaler_sharpening", &["0.05"]),
+];
+
+/// Whether `value` (or `default`) of the usual engine's option `key` does something here.
+pub fn usual_does(key: &str, value: &str) -> bool {
+    let lacks = USUAL_LACKS.iter().find(|(of, _)| *of == key).map(|(_, values)| *values);
+    lacks.is_none_or(|values| !values.is_empty() && !values.iter().any(|v| v.eq_ignore_ascii_case(value)))
 }
 
 /// Every option, in the order of the file and the menu. Left out of the
@@ -1475,10 +1531,10 @@ pub const SETTINGS: &[Setting] = &[
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
-    untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Now),
+    untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Start(MADE_AT_THE_START)),
     untested("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now),
-    untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now),
-    untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Now),
+    untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Start(MADE_AT_THE_START)),
+    untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Start(MADE_AT_THE_START)),
     untested("shadow_soft_shadows", "Soft shadows", "Soft shadows.", 0x5ac, Kind::I32, QUALITY, When::Reset),
     untested("sharpen_intensity", "Sharpening strength (adv.)", "A second sharpening strength, of the advanced part; no reader of it was found.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
     untested("ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),

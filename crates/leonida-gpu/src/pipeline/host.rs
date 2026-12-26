@@ -481,6 +481,8 @@ pub(crate) struct Stage {
     /// (`crate::shader_replace::heap_structures`): each bind keeps what the
     /// heap's structure slots show (`crate::rt::heap_structures`).
     pub(crate) heap_structures: bool,
+    /// Runs a build whose rays all miss (`crate::shader_replace::rays_all_miss`): what it reads by address is no structure.
+    pub(crate) rays_miss: bool,
     /// The translation of its program it runs: its quad mask variant (`Shader::quad_translated`),
     /// either with the 16-bit pairs unpacked ([`stage_forms`]).
     pub(crate) form: Form,
@@ -937,7 +939,9 @@ impl HostPipeline {
         for (&(shader, visibility, form), user_data) in stages.iter().zip(first) {
             let translated = translation(shader, form)?;
             let t = &translated.host;
+            let rays_miss = translated.replaced && crate::shader_replace::rays_all_miss(&shader.hash);
             let mut stage = Stage {
+                rays_miss,
                 shader: shader.clone(),
                 user_data,
                 root_cbvs: Vec::new(),
@@ -945,7 +949,8 @@ impl HostPipeline {
                 root_constants: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
-                walks_listed: !t.root_srvs.iter().any(|&s| leonida_shader::emit::sites::is_rtas_slot(s))
+                walks_listed: !rays_miss
+                    && !t.root_srvs.iter().any(|&s| leonida_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(leonida_shader::emit::sites::listed),
                 heap_structures: if translated.replaced {
                     crate::shader_replace::heap_structures(&shader.hash)

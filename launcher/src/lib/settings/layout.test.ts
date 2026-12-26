@@ -55,7 +55,7 @@ describe('the tabs', () => {
     expect(titles).toEqual({
       image: ['quality', 'smoothness', 'textures', 'post_processing'],
       display: ['screen', 'hdr'],
-      paths: ['folders', 'in_game', 'driver'],
+      paths: ['engine', 'folders', 'in_game', 'driver'],
       launcher: ['appearance', 'behaviour', 'updates'],
       advanced: [
         'engine',

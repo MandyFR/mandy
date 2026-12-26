@@ -1522,7 +1522,7 @@ mod tests {
         // option-only: end
         assert_eq!(scoped.len(), 8);
         // amd-only: begin
-        assert_eq!(aux.len(), 9);
+        assert_eq!(aux.len(), 10);
         // amd-only: end
         // amd-key: assert_eq!(aux.len(), 8);
         for s in scoped {

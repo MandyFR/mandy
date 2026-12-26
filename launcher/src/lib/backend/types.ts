@@ -73,6 +73,8 @@ export interface Paths {
 }
 
 export interface LaunchOptions {
+  /** `usual`, or `native`: the second engine, experimental, which only the player's own choice turns on. */
+  engine: string
   console: string
   resolution: string
   streamBudget: number | null
@@ -192,6 +194,18 @@ export interface Definition {
   defaultDetail: string | null
   advanced: boolean
   launchOnly: boolean
+  /** Its choices that the native engine has too; null when the setting does nothing there. */
+  native?: string[] | null
+}
+
+/** `native_engine`: the native engine on this PC. */
+export interface NativeEngine {
+  /** Its programs lie beside leonida.exe: it can be chosen. */
+  there: boolean
+  /** The bytes it made in the cache folder. */
+  made: number
+  /** The folder with the copies of the saves it makes before it has them. */
+  copies: string
 }
 
 export interface Bootstrap {
@@ -579,14 +593,23 @@ export interface SavesAnswer {
 
 /** Where a source of saves was found (pcsetup.rs, SaveKind): the card names it from this. */
 export type SaveKind =
-  'mandy15' | 'mandy2' | 'before' | 'mandyCopy' | 'beforeOnline' | 'setAside' | 'vodka' | 'folder' | 'chosen'
+  | 'mandy15'
+  | 'mandy2'
+  | 'before'
+  | 'mandyCopy'
+  | 'beforeOnline'
+  | 'beforeNative'
+  | 'setAside'
+  | 'vodka'
+  | 'folder'
+  | 'chosen'
 
 export interface SaveSource {
   /** The saves folder Import copies (a `7952987A\saves`, a `saves-backup-*`, an `online\saves-*`, or one save of
    * `saves-set-aside`, which goes back alone). */
   savesDir: string
   kind: SaveKind
-  /** The folder's name, for a `folder`, a `chosen` or a `before` (used by Mandy before) source; the date a `beforeOnline`
+  /** The folder's name, for a `folder`, a `chosen` or a `before` (used by Mandy before) source; the date a `beforeOnline` or `beforeNative`
    * was made, as its folder writes it (`2026-12-21_213005`, this PC's time); empty otherwise. */
   label: string
   slots: number
@@ -760,6 +783,10 @@ export interface ProcessStatus {
   driver?: string | null
   /** PLAY only: DLSS's frame generation was on and made no picture in all this game. */
   generatedNone?: boolean
+  /** PLAY only: the native engine plays, or played. */
+  native?: boolean
+  /** PLAY only: why the usual engine plays although the native one was chosen, in English (`nativeSaid`). */
+  nativeUnused?: string | null
 }
 
 /** `start_check`: what the player is asked before a start. */

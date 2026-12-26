@@ -6,7 +6,7 @@
 //!
 //! The order counts. What aims the engine's instructions elsewhere comes before what copies some of them; the settings before whom they concern;
 //! the card before the renderer; and last the system, which fills in what the program asks others for.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use leonida_native_core::Config;
 use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
@@ -157,7 +157,8 @@ fn set_up() -> Result<Option<usize>, String> {
     };
     if let Some(threads) = render::only_compiles() {
         system::somebody_waits();
-        settings::of_the_card(&at.data.join(SETTINGS));
+        let [set, style] = mandys(&at.data);
+        settings::of_the_card(&at.data.join(SETTINGS), &given(&set, &style));
         render::card()?;
         return render::compile_everything(&places, threads).map(|()| None);
     }
@@ -171,10 +172,9 @@ fn set_up() -> Result<Option<usize>, String> {
     render::streamline::remembers_in(&places.pipelines);
     let image = leonida_native_loader::own_program(own.info, at.game.join(title::PROGRAM)).map_err(said)?;
     let base = image.base();
-    settings::load(at.data.join(SETTINGS));
     // (What the player set in Mandy is what counts, with its defaults for the rest.)
-    let [set, style] = ["settings.ini", "menu_style.ini"].map(|name| leonida_native_core::text::read(&at.data.join(name)).unwrap_or_default());
-    settings::follow(&leonida_native_menu::given(&set, &style, system::window::first_screen().map(|[w, h]| (w, h))));
+    let [set, style] = mandys(&at.data);
+    settings::load(at.data.join(SETTINGS), &given(&set, &style), |key| leonida_native_menu::turn_off(&at.data, key));
     for (name, value) in leonida_native_menu::variables(&style).into_iter().filter(|(name, _)| variable(name).is_none()) {
         tracing::info!("{name}={value}, as the menu's file has it");
         // SAFETY: the program's first thread, before there is another that reads the environment.
@@ -214,6 +214,16 @@ fn set_up() -> Result<Option<usize>, String> {
     leonida_native_core::logging::write_behind();
     // SAFETY: all that the program and its libraries ask for is filled in.
     unsafe { image.enter(libraries, || {}) }.map(Some).map_err(said)
+}
+
+/// What stands in Mandy's two files of settings: the options, and those of the start with the menu's own.
+fn mandys(data: &Path) -> [String; 2] {
+    ["settings.ini", "menu_style.ini"].map(|name| leonida_native_core::text::read(&data.join(name)).unwrap_or_default())
+}
+
+/// The same in this engine's words.
+fn given(set: &str, style: &str) -> Vec<(&'static str, &'static str)> {
+    leonida_native_menu::given(set, style, system::window::first_screen().map(|[w, h]| (w, h)))
 }
 
 /// The trainer's actions, where the player has it `on` (`trainer` in `settings.ini`): the game's own code is changed for nobody else.

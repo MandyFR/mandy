@@ -81,7 +81,8 @@ source and let each player supply their own copy.
   `leonida.exe` by itself.
 - **A graphics card with hardware ray tracing: DirectX Raytracing (DXR) tier 1.1**, shader model 6.6 and mesh
   shaders. A card or a driver without them stops at start with exit code 78 and a line that says which one is
-  missing; a DXR 1.0 card (GTX 16 series) is not supported either
+  missing. A DXR 1.0 card (GTX 1660) starts too, without ray tracing and with an estimate of its light: few
+  players have tried it
   ([docs/troubleshooting-and-crashes.md](docs/troubleshooting-and-crashes.md)). Mandy is tuned and tested on
   **NVIDIA GeForce RTX** cards; the launcher's PC Setup page warns on other cards.
 - **Video memory** decides the console profile the launcher recommends (`launcher/src-tauri/src/pcsetup.rs`):

@@ -103,6 +103,9 @@ game's running: a loading does not count) the game says so, over the picture and
 working and can no longer be copied; it says so too when the relay is back. Those who are connected straight to each
 other go on playing, the others stop moving and go after 20 s.
 
+**When a player quits the game**, from its pause menu (*Quit game*) or by closing the window, the others are told
+and that player's character goes at once, instead of after the 20 s of silence.
+
 In a session, everybody has **Do not get hit** in *More options* (the engine's passive mode: this player neither hurts nor is hurt by the
 others, until the session ends). It does not depend on the story, and neither does the race.
 
