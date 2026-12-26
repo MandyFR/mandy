@@ -6,7 +6,8 @@
 //! gone (`drop_pause`); a pad that connects beside it goes on its device
 //! (`takeover`). A pad that goes is gone for the title only after a grace
 //! period (`grace`); `LEONIDA_PAD_DROP_PAUSE=0` turns these three off. The
-//! keyboard is a device of its own too. A poll thread turns host state into
+//! keyboard is a device of its own too. With the gamepad only (F1's choice, `LEONIDA_CONTROLS=pad`) the title gets no
+//! key and no mouse at all (`for_title`). A poll thread turns host state into
 //! readings (a new one per change)
 //! and runs device callbacks on connect and disconnect. `LEONIDA_INPUT_SCRIPT`
 //! plays a script of presses on host slot 0 (`script`).
@@ -703,12 +704,12 @@ impl PadActivity {
 
     fn gone(&self, slot: usize) { self.0[slot].store(0, Ordering::Relaxed); }
 
-    fn maps_keys(&self, mode: mouse::ControlsMode, ever_used: bool, now: u64) -> bool {
+    fn maps_keys(&self, mode: mouse::ControlsMode, now: u64) -> bool {
         match mode {
             mouse::ControlsMode::Auto => !self.0.iter().any(|until| now < until.load(Ordering::Relaxed)),
             mouse::ControlsMode::Mnk => true,
-            // Preserve the legacy keyboard stand-in in pad mode.
-            mouse::ControlsMode::Pad => !ever_used,
+            // The gamepad only: no key is a pad's button, before the first press of a pad either.
+            mouse::ControlsMode::Pad => false,
         }
     }
 }
@@ -716,7 +717,12 @@ impl PadActivity {
 static ACTIVITY: PadActivity = PadActivity::new();
 
 fn maps_keys() -> bool {
-    ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
+    ACTIVITY.maps_keys(mouse::controls_mode(), now())
+}
+
+/// The keys the title gets of those held: none with the gamepad only (`mouse::pad_only`). Ours have had theirs by then.
+fn for_title(keys: Vec<KeyState>) -> Vec<KeyState> {
+    if mouse::pad_only() { Vec::new() } else { keys }
 }
 
 #[cfg(test)]
@@ -726,20 +732,22 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
     let activity = PadActivity::new();
     let pressed = PadState { buttons: A, ..Default::default() };
     activity.observe(0, &PadState { left_x: 0.1, ..Default::default() }, 10);
-    assert!(activity.maps_keys(Auto, false, 10));
+    assert!(activity.maps_keys(Auto, 10));
     activity.observe(0, &pressed, 100);
-    assert!(!activity.maps_keys(Auto, true, 101));
-    assert!(activity.maps_keys(Mnk, true, 101));
+    assert!(!activity.maps_keys(Auto, 101));
+    assert!(activity.maps_keys(Mnk, 101));
     // Polling a held, unchanged packet renews its priority.
     activity.observe(0, &pressed, 290_100);
     activity.observe(1, &pressed, 300_000);
     activity.gone(0);
-    assert!(!activity.maps_keys(Auto, true, 599_999));
-    assert!(activity.maps_keys(Auto, true, 600_000));
+    assert!(!activity.maps_keys(Auto, 599_999));
+    assert!(activity.maps_keys(Auto, 600_000));
     activity.observe(1, &pressed, 610_000);
     activity.gone(1);
-    assert!(activity.maps_keys(Auto, true, 610_001));
-    assert!(!activity.maps_keys(Pad, true, 610_001));
+    assert!(activity.maps_keys(Auto, 610_001));
+    // The gamepad only: no key plays, whether a pad was ever pressed or not.
+    assert!(!PadActivity::new().maps_keys(Pad, 10));
+    assert!(!activity.maps_keys(Pad, 610_001));
 }
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
@@ -1706,7 +1714,7 @@ impl Hub {
         // the settings overlay owns input.
         let blocked = menu_input(&for_menu, &keys);
         // The alerts' key, once the menu had them all (a key being chosen there is its own).
-        let keys = if blocked { keys } else { alert_key(keys) };
+        let keys = for_title(if blocked { keys } else { alert_key(keys) });
         // The buttons the player gave another press, last: the menus read them as they are.
         let wanted = remap::wanted(crate::vehicle::pad_set);
         lock(&self.remaps).apply(&wanted, &mut pads, !blocked, crate::settings::is_open(), crate::vehicle::player_plays);
@@ -1777,7 +1785,7 @@ impl Hub {
         let typed = Instant::now();
         let keys = source.keys();
         // A key newly pressed: a key held from before tells nothing new.
-        if new_key(&mut lock(&KEYS_HELD), &keys) && moved.is_none() {
+        if new_key(&mut lock(&KEYS_HELD), &keys) && moved.is_none() && !mouse::pad_only() {
             note_input(LastInput::KeyboardMouse, "key pressed");
         }
         stats::poll_host(wait, typed.elapsed());
@@ -3215,6 +3223,33 @@ mod trainer_chord_tests {
             let (title, _, _) = run_f1(&[(0, create), (100, create), (1000, create), (1008, none)]);
             assert_eq!(title, [0, VIEW, VIEW, 0], "Create held: the title's, held");
         }
+    }
+
+    /// The gamepad only: a key held reaches neither the title's keyboard nor its pads, with a pad connected or none, while
+    /// F1's menu still reads it; what the title is given with the other choices is as before.
+    #[test]
+    fn with_the_gamepad_only_the_title_gets_no_key_and_f1_still_does() {
+        use mouse::ControlsMode::{Auto, Pad};
+        let _mouse = mouse::tests::MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let key = |virtual_key| KeyState { scan_code: 0, code_point: 0, virtual_key, dead_key: false };
+        let held = || vec![key(b'W'), key(mouse::menu_key())];
+        // Whether the title's keyboard has these keys, and whether its pad is at rest.
+        let given = |mode, pad: Option<PadState>, keys: Vec<KeyState>| {
+            mouse::MODE_IN_TEST.set(Some(mode));
+            let hub = Hub::with_trainer(Box::new(Pads(Arc::new([AtomicU64::new(GONE), AtomicU64::new(GONE)]))), trainer);
+            let mut state = hub.state();
+            state.poll_at(&hub.devices, [pad, None, None, None], for_title(held()), false, Instant::now());
+            mouse::MODE_IN_TEST.set(None);
+            let has = |index: usize, value| state.slots[index].history.back().is_some_and(|r| r.value == value);
+            let pad = if pad.is_some() { 0 } else { FALLBACK };
+            (has(KEYBOARD, Value::Keys(keys)), has(pad, Value::Pad(PadState::default())))
+        };
+        for pad in [None, Some(PadState::default())] {
+            assert_eq!(given(Pad, pad, Vec::new()), (true, true), "no key, and none for the pads");
+            assert_eq!(given(Auto, pad, held()), (true, false), "as before: W pushes the stick");
+        }
+        // F1's menu reads the keys before they are taken from the title.
+        assert_ne!(menu_poll_state(&[None; PADS], &held()).0 & crate::settings::TOGGLE, 0);
     }
 
     /// The real switch: off while the settings menu (F1) is open, whatever the trainer says.
