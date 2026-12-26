@@ -215,26 +215,164 @@ pub(crate) fn mapped(
 
 // ----- The copies -----
 
-/// The list behind submission `number` of `runs` that copies each texture
+/// Where in a submission the copies run ([`Places`]). Both can go by turns (`crate::turns`); the second acts
+/// with the first only.
+///
+/// A copy to the PC's memory behind a submission's last list has nothing to run beside it: the card stands until
+/// the bytes have crossed the bus, and only then begins the next submission. On an RTX 4070 Laptop at 1440p 6.7
+/// submissions a frame end so, with 0.30 ms in the copies and 0.53 ms before the list that follows them. Right
+/// behind the last list that writes what is copied, the lists after it run beside the copies.
+///
+/// A readback object's bytes reach the title once the whole submission has run, wherever in it they were copied
+/// ([`readbacks::land`]): nothing the title sees moves. A texture's buffer is read by the title with no wait, so an
+/// earlier copy is seen earlier, by a part of a submission. That is nearer the console, where the title reads the
+/// texture itself, but it is not what was played with, hence a switch of its own.
+// Adapted from a GPL-3.0 port (see docs/credits.md), which moves both.
+static EARLY: crate::turns::Switch = crate::turns::Switch::off_by_default("LEONIDA_COPIES_BACK_EARLY");
+static EARLY_TEXTURES: crate::turns::Switch =
+    crate::turns::Switch::off_by_default("LEONIDA_COPIES_BACK_EARLY_TEXTURES");
+
+/// The place among a submission's lists of the last that wrote something copied back, where lists follow it: the
+/// copies go right behind it. `None`: they go behind the submission's last list, or there are none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Places {
+    objects: Option<usize>,
+    textures: Option<usize>,
+}
+
+/// The place of the last list that `wrote` says yes for, and how many come after it.
+fn last_writer(mut wrote: impl DoubleEndedIterator<Item = bool> + ExactSizeIterator) -> Option<(usize, usize)> {
+    let lists = wrote.len();
+    let at = wrote.rposition(|wrote| wrote)?;
+    Some((at, lists - 1 - at))
+}
+
+impl Places {
+    /// The places for a submission of `runs`. None with the switches off; what they would be is still counted
+    /// where the card's times are asked for ([`line`]).
+    pub(crate) fn of(runs: &[&HostList]) -> Places {
+        let on = [EARLY.on(), EARLY.on() && EARLY_TEXTURES.on()];
+        if !on[0] && !crate::cardzones::times() {
+            return Places::default();
+        }
+        let objects = last_writer(runs.iter().map(|run| run.wrote_readbacks()));
+        let textures = {
+            let copied = buffers::copied();
+            last_writer(runs.iter().map(|run| run.wrote_any(&copied)))
+        };
+        let found = [objects, textures];
+        for (count, found) in WRITERS.iter().zip(found) {
+            count.note(found);
+        }
+        Places::placed(on, found)
+    }
+
+    /// Those of `found` whose copies are to go early (`on`) and that have lists after them.
+    fn placed(on: [bool; 2], found: [Option<(usize, usize)>; 2]) -> Places {
+        let place = |kind: usize| found[kind].filter(|&(_, after)| on[kind] && after > 0).map(|(at, _)| at);
+        Places { objects: place(0), textures: place(1) }
+    }
+
+    /// Whether copies go right behind the list of place `at`.
+    pub(crate) fn any_at(self, at: usize) -> bool {
+        self.objects == Some(at) || self.textures == Some(at)
+    }
+
+    /// The lists whose writes of readback objects, and whose writes of textures, are copied right behind the list
+    /// of place `at`; with `None` behind the last list, those left. Each list is in one part of each kind: what
+    /// it wrote is copied once, and never ahead of it.
+    fn parts<T>(self, runs: &[T], at: Option<usize>) -> [&[T]; 2] {
+        [self.objects, self.textures].map(|place| match at {
+            None => &runs[place.map_or(0, |place| place + 1)..],
+            Some(_) if place == at => &runs[..=place.unwrap_or(0)],
+            Some(_) => &[],
+        })
+    }
+}
+
+/// Of the submissions prepared: those that wrote something copied back, those of them with lists after the last
+/// that did, and these lists' number; for the readback objects, and for the textures' buffers.
+struct Writers([AtomicU64; 3]);
+
+static WRITERS: [Writers; 2] = [const { Writers([const { AtomicU64::new(0) }; 3]) }; 2];
+
+impl Writers {
+    fn note(&self, found: Option<(usize, usize)>) {
+        let Some((_, after)) = found else { return };
+        self.0[0].fetch_add(1, Relaxed);
+        self.0[1].fetch_add(u64::from(after > 0), Relaxed);
+        self.0[2].fetch_add(after as u64, Relaxed);
+    }
+}
+
+/// The log's line of [`WRITERS`] and of what was copied, beside the frame line.
+pub(crate) fn line(frames: f64) {
+    static LAST: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+    let writers: [[u64; 3]; 2] =
+        std::array::from_fn(|kind| std::array::from_fn(|i| WRITERS[kind].0[i].swap(0, Relaxed)));
+    let ever = [readbacks::copied_back(), buffers::copied_back()];
+    let copied: [[u64; 2]; 2] = std::array::from_fn(|kind| {
+        std::array::from_fn(|i| ever[kind][i].wrapping_sub(LAST[kind][i].swap(ever[kind][i], Relaxed)))
+    });
+    if frames <= 0.0 || writers[0][0] + writers[1][0] == 0 {
+        return;
+    }
+    let of = |kind: usize| {
+        let ([copies, bytes], [submissions, room, after]) = (copied[kind], writers[kind]);
+        format!(
+            "{:.1} copies of {:.3} MB in all behind {:.2} submissions, {:.2} of them with lists after the last that \
+             writes any ({:.1} each)",
+            copies as f64 / frames,
+            bytes as f64 / 1e6 / frames,
+            submissions as f64 / frames,
+            room as f64 / frames,
+            after as f64 / room.max(1) as f64,
+        )
+    };
+    tracing::info!(
+        "copies back to the PC's memory, per frame over {frames:.0} frames: the title's readback objects {} \
+         (LEONIDA_COPIES_BACK_EARLY={}); textures its CPU reads {} (LEONIDA_COPIES_BACK_EARLY_TEXTURES={})",
+        of(0),
+        u8::from(EARLY.ever_on()),
+        of(1),
+        u8::from(EARLY.ever_on() && EARLY_TEXTURES.ever_on()),
+    );
+}
+
+/// What the card's time in the lists of [`behind`] goes under (`crate::cardzones`): behind a submission's last
+/// list, and among its lists ([`Places`]).
+const CARD_BEHIND: &str = "layer: copies back behind the lists";
+const CARD_AMONG: &str = "layer: copies back among the lists";
+
+/// The list of submission `number` of `runs` that copies each texture
 /// read through a readback buffer that their lists wrote (and each asked
 /// for since the last submission) into its buffer (`buffers`), and the
 /// readback objects' ranges they wrote (`readbacks`), leaving each texture
-/// in the layouts it has. Called once the runs' layouts are applied
-/// (`crate::host` `HostList::layouts_submitted`), so each host texture's
-/// layouts are those the runs leave it in. The textures it takes to the
+/// in the layouts it has. `at`: the one that runs right behind the list of
+/// that place, for what `places` puts there; `None`: the one behind the
+/// last list, for the rest. Called once the layouts of the runs up to
+/// there, and of none after, are applied (`crate::host`
+/// `HostList::layouts_submitted`), so each host texture's layouts are
+/// those they leave it in. The textures it takes to the
 /// copy layout and back go into `moved` (by host copy), for the order
 /// between the host queues.
 pub(crate) fn behind(
     host: &Host,
     runs: &[&HostList],
+    places: Places,
+    at: Option<usize>,
     number: u64,
     moved: &mut Vec<usize>,
 ) -> Option<ID3D12CommandList> {
-    let last = runs.last()?;
+    let last = match at {
+        Some(at) => runs.get(at),
+        None => runs.last(),
+    }?;
+    let [objects, textures] = places.parts(runs, at);
     // The textures read through a buffer that the runs' lists wrote.
-    let kept = buffers::written(runs);
+    let kept = if textures.is_empty() { Vec::new() } else { buffers::written(textures) };
     // The readback objects the runs' lists wrote, and the check's compares.
-    let buffer_copies = readbacks::copies(host, runs, number);
+    let buffer_copies = if objects.is_empty() { Vec::new() } else { readbacks::copies(host, objects, number) };
     if kept.is_empty() && buffer_copies.is_empty() {
         return None;
     }
@@ -256,7 +394,8 @@ pub(crate) fn behind(
         to.extend(there);
         from.extend(back);
     }
-    let list = last.record_behind(|list| {
+    let name = if at.is_some() { CARD_AMONG } else { CARD_BEHIND };
+    let list = last.record_behind(name, |list| {
         // The textures are live (the runs and the work hold them).
         crate::barriers::record_textures(list, &to);
         buffers::record(list, &kept);
@@ -401,5 +540,58 @@ mod source_dedup_tests {
         assert!(first_pointer(&items, 0, pointer));
         assert!(first_pointer(&items, 1, pointer));
         assert!(!first_pointer(&items, 2, pointer));
+    }
+}
+
+#[cfg(test)]
+mod place_tests {
+    use super::{Places, last_writer};
+    use crate::host::pix_test_support::mock_host_list;
+
+    #[test]
+    fn the_last_list_that_writes_is_found_with_the_lists_after_it() {
+        let find = |wrote: &[bool]| last_writer(wrote.iter().copied());
+        assert_eq!(find(&[]), None);
+        assert_eq!(find(&[false, false]), None);
+        assert_eq!(find(&[true, false, true, false, false]), Some((2, 2)));
+        assert_eq!(find(&[false, true]), Some((1, 0)));
+    }
+
+    #[test]
+    fn copies_go_early_only_where_asked_and_with_lists_after_them() {
+        let found = [Some((2, 3)), Some((4, 1))];
+        assert_eq!(Places::placed([false, false], found), Places::default());
+        assert_eq!(Places::placed([true, false], found), Places { objects: Some(2), textures: None });
+        assert_eq!(Places::placed([true, true], found), Places { objects: Some(2), textures: Some(4) });
+        let last = [Some((5, 0)), None];
+        assert_eq!(Places::placed([true, true], last), Places::default(), "the last list writes: behind it, as before");
+        // Both switches are off here, and the card's times are not asked for: nothing is looked for.
+        let (list, _log) = mock_host_list();
+        assert_eq!(Places::of(&[&list, &list]), Places::default());
+    }
+
+    /// Whatever the places, what each list wrote is copied once, behind it, and no list is made for nothing.
+    #[test]
+    fn what_a_list_wrote_is_copied_once_and_behind_it() {
+        let runs = [0usize, 1, 2, 3, 4];
+        let place = [None, Some(0), Some(1), Some(3)];
+        for objects in place {
+            for textures in place {
+                let places = Places { objects, textures };
+                let mut copied = [[0u32; 5]; 2];
+                for at in (0..runs.len()).filter(|&at| places.any_at(at)).map(Some).chain([None]) {
+                    let parts = places.parts(&runs, at);
+                    assert!(parts.iter().any(|part| !part.is_empty()), "{places:?} at {at:?}: nothing to copy there");
+                    for (copied, part) in copied.iter_mut().zip(parts) {
+                        for &run in part {
+                            assert!(at.is_none_or(|at| run <= at), "{places:?}: list {run} copied from ahead of it");
+                            copied[run] += 1;
+                        }
+                    }
+                }
+                assert_eq!(copied, [[1; 5]; 2], "{places:?}");
+            }
+        }
+        assert_eq!(Places::default().parts(&runs, None), [&runs[..], &runs[..]], "no place: all behind the last list");
     }
 }

@@ -32,7 +32,7 @@
 //! events' uploads, readback objects' bytes,
 //! card copies brought up to date, copies between card copies), and among
 //! its lists on its queue the title's waits recorded again, the state
-//! preludes, the copies back behind the lists, the compare of card copies,
+//! preludes, the copies back behind or among the lists, the compare of card copies,
 //! and the present's copy. Their marks are kept on the thread that
 //! prepares the submission ([`LAYERS`]) and go with its flight
 //! ([`layers_sent`]), whose landing lands them in the order the queues ran

@@ -64,6 +64,7 @@ pub(crate) fn line(frames: f64) {
     }
     crate::descriptor::host::memo_line(frames);
     crate::shadow::asks_line(frames);
+    crate::copyback::line(frames);
 }
 
 /// Only the pointer index is bounded. The owning references in `State::held`
