@@ -141,12 +141,14 @@ float4 texel(float4 pixel : SV_Position) : SV_Target {
 cbuffer P : register(b0) {
     uint2 begins, extent;
     float nits;
+    // The sheet is one texel, the colour of all of the panel.
+    uint one;
 };
 ByteAddressBuffer sheet : register(t0);
 
 float4 pane(float4 at : SV_Position) : SV_Target {
     uint2 p = min(uint2(at.xy) - begins, extent - 1);
-    uint c = sheet.Load(4 * (p.y * extent.x + p.x));
+    uint c = sheet.Load(one ? 0 : 4 * (p.y * extent.x + p.x));
     float4 t = float4(c >> 16 & 255, c >> 8 & 255, c & 255, c >> 24) / 255.0;
     return nits > 0.0 ? brought(t, nits) : t;
 }

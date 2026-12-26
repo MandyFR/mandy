@@ -221,6 +221,11 @@ pub(crate) fn card_name() -> Option<String> {
     figures::card_name()
 }
 
+/// Whether DLSS is to be had on this card.
+pub(crate) fn has_dlss() -> bool {
+    dlss::there()
+}
+
 /// NVIDIA's driver keeps so many MiB for this program's programs, from the next start on.
 pub(crate) fn keep_room(mib: u32) -> Result<(), String> {
     driver_profile::keep_room(mib)

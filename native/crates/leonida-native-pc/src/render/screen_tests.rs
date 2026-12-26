@@ -80,11 +80,16 @@ fn panels(size: [u32; 2]) -> Vec<Arc<Pane>> {
     }
     let (n, now) = &mut *lock(&ASKED);
     if n.is_multiple_of(4) {
-        *now = vec![Arc::new(panel([3, 1], [5, 3], *n)), Arc::new(panel([12, 6], [8, 8], *n))];
+        *now = vec![Arc::new(shade()), Arc::new(panel([3, 1], [5, 3], *n)), Arc::new(panel([12, 6], [8, 8], *n))];
     }
     *n += 1;
     // (The first two pictures have none.)
     if *n > 2 { now.clone() } else { Vec::new() }
+}
+
+/// A panel over all of such a picture, of one colour.
+fn shade() -> Pane {
+    Pane { at: [0; 2], size: [16, 8], texels: vec![0x4010_0830] }
 }
 
 /// A panel whose texels cover nothing, half, all.
@@ -166,9 +171,10 @@ fn the_window_shows_the_picture_and_the_interface_over_it() {
         let n = (i as u32 - 1) / 4 * 4;
         for (x, y) in (0..16).flat_map(|x| (0..8).map(move |y| (x, y))) {
             let mut want = eight(at(&shots[0], x, y));
-            for (from, size) in [([3, 1], [5, 3]), ([12, 6], [8, 8])] {
+            for pane in [shade(), panel([3, 1], [5, 3], n), panel([12, 6], [8, 8], n)] {
+                let (from, size) = (pane.at, pane.size);
                 let Some([px, py]) = x.checked_sub(from[0]).zip(y.checked_sub(from[1])).map(|(x, y)| [x, y]).filter(|p| p[0] < size[0] && p[1] < size[1]) else { continue };
-                let t = panel(from, size, n).texels[(py * size[0] + px) as usize];
+                let t = *pane.texels.get((py * size[0] + px) as usize).unwrap_or(&pane.texels[0]);
                 let left = 1.0 - f64::from(t >> 24) / 255.0;
                 let over = [t >> 16 & 255, t >> 8 & 255, t & 255].map(|c| c as i32);
                 want.iter_mut().zip(over).for_each(|(w, o)| *w = (f64::from(*w) * left).round() as i32 + o);
@@ -177,7 +183,7 @@ fn the_window_shows_the_picture_and_the_interface_over_it() {
         }
     }
     let sheets = lock(&screen.0).sheets.len();
-    assert!(sheets <= 2 * IN_THE_AIR, "{sheets} sheets");
+    assert!(sheets <= 3 * IN_THE_AIR, "{sheets} sheets");
     let line = screen.line();
     assert!(line.contains("15 frames shown, 13 with something laid over") && line.contains("16x8 of format 28"), "{line}");
     assert!(line.contains("nothing was drawn into its picture\": 1"), "{line}");

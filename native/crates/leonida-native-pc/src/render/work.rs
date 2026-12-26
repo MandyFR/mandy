@@ -1,4 +1,4 @@
-//! How much of a frame the card works on the graphics queue, for whoever shows what limits the frames (F2, F9, the menu).
+//! How much of a frame the card works on the graphics queue, for whoever shows what limits the frames (F3, F1).
 //!
 //! The driver says how busy the card was in the last moments. A pause in those moments (a picture is taken, something is loaded) makes that far too
 //! little: 33 % was said between frames of 25 ms with 24 ms of work in each. So while somebody asks, each of our lists takes the card's time where it

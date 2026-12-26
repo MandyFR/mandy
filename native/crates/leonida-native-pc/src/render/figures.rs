@@ -56,8 +56,32 @@ pub(crate) fn made(window: [u32; 2]) -> Made {
     Made { output, upscaler: upscaler::draws_for(output), hdr: hdr::on(), reflex: reflex::now(), rays: hooks::rays(), reconstruction: rr::state() }
 }
 
+/// More of what makes the picture, for the names the player's counter has for it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Runs {
+    /// DLSS has one of its newer models (L or M).
+    pub(crate) newer_model: bool,
+    /// How much of the picture's width and height is drawn.
+    pub(crate) part: f32,
+    /// How many pictures are generated to each frame, how many the player asked for, and whether DLSS makes them (else AMD's).
+    pub(crate) each: u32,
+    pub(crate) asked: u32,
+    pub(crate) by_dlss: bool,
+}
+
+pub(crate) fn runs() -> Runs {
+    let (asked, who, _) = super::generate::stands();
+    Runs {
+        newer_model: super::dlss::preset().is_some_and(|letter| matches!(letter.as_str(), "L" | "M")),
+        part: upscaler::drawn_part(),
+        each: super::generate::to_a_frame(),
+        asked,
+        by_dlss: who == super::generate::Generator::Dlss,
+    }
+}
+
 /// What the game really runs with now, for the log: not what was asked for. (A setting that quietly became a lesser one is seen here.)
-pub(super) fn runs() -> String {
+pub(super) fn runs_as() -> String {
     let made = made([0, 0]);
     let [width, height] = made.output;
     let drawn = match made.upscaler {

@@ -392,8 +392,6 @@ enum Wish {
 
 /// In what comes with a key: it was down already.
 const STILL_DOWN: isize = 1 << 30;
-/// The key for looking through the eyes of the person played.
-const F7: usize = 0x76;
 /// The name of a timer.
 const HELD: usize = 0x850;
 
@@ -453,9 +451,6 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
     crate::panels::pointer(window, message, wparam, lparam);
     if crate::panels::message(message, wparam, lparam) {
         return Some(0);
-    }
-    if message == WM_KEYDOWN && wparam == F7 && lparam & STILL_DOWN == 0 {
-        crate::settings::change_first_person();
     }
     if let Some(answer) = MESSAGES.get().and_then(|messages| messages(window, message, wparam, lparam)) {
         return Some(answer);
@@ -534,6 +529,14 @@ pub(crate) fn shows([width, height]: [u32; 2]) {
 pub(crate) fn screens_size() -> Option<[u32; 2]> {
     let size = size(&screen(ours()?, MONITOR_DEFAULTTONEAREST).1).map(|n| n.max(0) as u32);
     (!size.contains(&0)).then_some(size)
+}
+
+/// How large the screen is the game begins on: the window's once there is one.
+pub(crate) fn first_screen() -> Option<[u32; 2]> {
+    screens_size().or_else(|| {
+        let size = size(&screen(std::ptr::null_mut(), MONITOR_DEFAULTTOPRIMARY).1).map(|n| n.max(0) as u32);
+        (!size.contains(&0)).then_some(size)
+    })
 }
 
 /// Whether pictures of this size are larger than its screen. (Windows then has to make them smaller itself.)

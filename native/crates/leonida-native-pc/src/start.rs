@@ -172,6 +172,14 @@ fn set_up() -> Result<Option<usize>, String> {
     let image = leonida_native_loader::own_program(own.info, at.game.join(title::PROGRAM)).map_err(said)?;
     let base = image.base();
     settings::load(at.data.join(SETTINGS));
+    // (What the player set in Mandy is what counts, with its defaults for the rest.)
+    let [set, style] = ["settings.ini", "menu_style.ini"].map(|name| leonida_native_core::text::read(&at.data.join(name)).unwrap_or_default());
+    settings::follow(&leonida_native_menu::given(&set, &style, system::window::first_screen().map(|[w, h]| (w, h))));
+    for (name, value) in leonida_native_menu::variables(&style).into_iter().filter(|(name, _)| variable(name).is_none()) {
+        tracing::info!("{name}={value}, as the menu's file has it");
+        // SAFETY: the program's first thread, before there is another that reads the environment.
+        unsafe { std::env::set_var(name, value) };
+    }
     rows::begins(base, image.info().size_of_image as usize);
     crashes(&at, base);
     let game = game(&at)?;
@@ -179,6 +187,8 @@ fn set_up() -> Result<Option<usize>, String> {
     let host = leonida_native_input::Host { image: image.clone(), frame: render::frames::now, world_drawn: render::frames::world_drawn, held_out: panels::open, first_look: |_, _| leonida_native_input::Look::Games, ask: panels::asked, tell: panels::brief, controls_ready: || false, hold: |_| {} };
     // SAFETY: the program of this build, by the hash of the file it was made from; nothing of it has run, and this is its first thread.
     unsafe {
+        // (First of all: it finds its places by the game's code as it is.)
+        trainer(&image, leonida_native_menu::has_trainer(&set));
         engine::threads::recording_threads(base);
         render::card()?;
         scale::install(base)?;
@@ -190,7 +200,7 @@ fn set_up() -> Result<Option<usize>, String> {
         render::watch_scene_bars(base);
         settings::install(base)?;
         render::install(base, &places)?;
-        panels::install();
+        panels::install(&at.data);
         // (Only with `LEONIDA_NATIVE_SCENE`: a test's.)
         scene::install(base, image.info(), &game.temporary);
         system::install(title::BUILD, base, game)?;
@@ -204,6 +214,18 @@ fn set_up() -> Result<Option<usize>, String> {
     leonida_native_core::logging::write_behind();
     // SAFETY: all that the program and its libraries ask for is filled in.
     unsafe { image.enter(libraries, || {}) }.map(Some).map_err(said)
+}
+
+/// The trainer's actions, where the player has it `on` (`trainer` in `settings.ini`): the game's own code is changed for nobody else.
+///
+/// # Safety
+/// The program of this build, of which nothing has run.
+unsafe fn trainer(image: &leonida_native_loader::LoadedImage, on: bool) {
+    leonida_native_menu::trainer::set_trainer(on);
+    let info = image.info();
+    let of = |s: &leonida_native_pe::SectionInfo| leonida_native_trainer::Section { name: s.name.clone(), rva: s.rva, size: s.virtual_size, characteristics: s.characteristics };
+    // SAFETY: the caller's promise.
+    unsafe { leonida_native_trainer::install(image.base(), info.size_of_image, &info.sections.iter().map(of).collect::<Vec<_>>()) };
 }
 
 /// What a crash leaves behind for whoever looks for its cause.
