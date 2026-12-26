@@ -10,6 +10,8 @@ mod displays;
 mod dll_search;
 mod foreground;
 mod hardware;
+#[cfg(target_os = "linux")]
+mod linux;
 mod live_count;
 mod memory;
 mod message;
@@ -20,7 +22,11 @@ mod pcsetup;
 mod place;
 mod playtime;
 mod process;
+#[cfg(target_os = "linux")]
+mod proton_setup;
 mod rebar;
+#[cfg(target_os = "linux")]
+mod render;
 mod replace;
 mod report;
 mod report_log;
@@ -30,7 +36,8 @@ mod scrub;
 mod selfinstall;
 mod settings;
 mod shortcuts;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
+#[cfg_attr(target_os = "linux", path = "single_instance_linux.rs")]
 mod single_instance;
 mod start_check;
 mod start_error;
@@ -65,6 +72,8 @@ struct Launcher {
     file_check: Arc<AtomicBool>,
     /// Asks the running full check to stop.
     file_check_cancel: Arc<AtomicBool>,
+    /// Asks PC Setup's fix under way to stop: the ones that download (Linux).
+    fix_cancel: Arc<AtomicBool>,
     /// The report the window shows, the one that is sent or saved (`report.rs`).
     report: Arc<Mutex<Option<report::Report>>>,
 }
@@ -94,7 +103,8 @@ struct Bootstrap {
     sends_reports: bool,
 }
 
-#[tauri::command]
+/// Off the window's thread: a first start reads the card's memory, which takes a second or two on Linux.
+#[tauri::command(async)]
 fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
     let (config, notice) = match Config::load(&state.base) {
         Ok(config) => (config, None),
@@ -126,8 +136,8 @@ async fn find_game(state: State<'_, Launcher>, config: Config) -> Reply<Option<c
 }
 
 #[tauri::command]
-fn hardware_info() -> hardware::Hardware {
-    hardware::detect()
+async fn hardware_info() -> Reply<hardware::Hardware> {
+    async_runtime::spawn_blocking(hardware::detect).await.map_err(|error| error.to_string())
 }
 
 /// Whether the launcher's window, or a window it owns, is the foreground window: the starting focus of the front end's
@@ -649,7 +659,7 @@ fn open_mod_page(id: String) -> Reply<()> {
 async fn check_update(state: State<'_, Launcher>) -> Reply<updater::UpdateInfo> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
-        let answer = reply(updater::check(&state.base));
+        let answer = reply(updater::check(&state.base).map(|info| updater::against_installed_runtime(info, &state.base)));
         if let Err(error) = &answer {
             // The player is shown a sentence in their language; the log keeps what happened.
             updater::log_line(&state.base, &format!("The update check failed: {error}"));
@@ -726,9 +736,15 @@ async fn look_at_zip(state: State<'_, Launcher>, path: PathBuf) -> Reply<updater
     .map_err(|error| error.to_string())?
 }
 
-/// Installs the zip looked at last, as an update.
+/// Installs the zip looked at last, as an update. The launcher starts again; on Linux it goes on, and gets the game's
+/// runtime that is there now.
 #[tauri::command]
-async fn install_zip(app: AppHandle, state: State<'_, Launcher>, path: PathBuf, leonida_exe: PathBuf) -> Reply<()> {
+async fn install_zip(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    path: PathBuf,
+    leonida_exe: PathBuf,
+) -> Reply<Option<PathBuf>> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         let answer = reply((|| {
@@ -769,18 +785,53 @@ fn runtime_root(state: &Launcher, config: &Config) -> PathBuf {
 #[tauri::command]
 async fn pc_checks(state: State<'_, Launcher>, config: Config, console: String, texture: String) -> Reply<Vec<pcsetup::Check>> {
     let root = runtime_root(&state, &config);
-    async_runtime::spawn_blocking(move || pcsetup::run_checks(&config, &root, &console, &texture))
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || pcsetup::run_checks(&config, &root, &base, &console, &texture))
         .await
         .map_err(|error| error.to_string())
 }
 
+#[cfg(windows)]
 #[tauri::command]
 async fn pc_fix(state: State<'_, Launcher>, config: Config, id: String) -> Reply<String> {
     let root = runtime_root(&state, &config);
-    let result = async_runtime::spawn_blocking(move || pcsetup::apply(&id, &config, &root))
+    let base = state.base.clone();
+    let result = async_runtime::spawn_blocking(move || pcsetup::apply(&id, &config, &root, &base))
         .await
         .map_err(|error| error.to_string())?;
     reply(result)
+}
+
+/// Setting Proton up downloads up to 600 MB: what it does goes to the window as `pcfix-progress` events, and
+/// [`cancel_pc_fix`] ends it.
+#[cfg(not(windows))]
+#[tauri::command]
+async fn pc_fix(app: AppHandle, state: State<'_, Launcher>, config: Config, id: String) -> Reply<String> {
+    #[derive(Clone, Serialize)]
+    struct Progress<'a> {
+        id: &'a str,
+        message: String,
+        bytes: u64,
+        total: Option<u64>,
+    }
+    let (base, cancel) = (state.base.clone(), state.fix_cancel.clone());
+    cancel.store(false, Ordering::SeqCst);
+    let result = async_runtime::spawn_blocking(move || {
+        use tauri::Emitter;
+        let mut say = |step: proton_setup::Step| {
+            let _ = app.emit("pcfix-progress", Progress { id: &id, message: step.message, bytes: step.bytes, total: step.total });
+        };
+        pcsetup::apply(&id, &config, &base, &mut say, &|| cancel.load(Ordering::SeqCst))
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    reply(result)
+}
+
+/// Stop, on a fix that shows its progress. The others end by themselves.
+#[tauri::command]
+fn cancel_pc_fix(state: State<'_, Launcher>) {
+    state.fix_cancel.store(true, Ordering::SeqCst);
 }
 
 /// Whether DittoSR's file is there: its choices are offered only then.
@@ -797,7 +848,8 @@ async fn ditto_found(state: State<'_, Launcher>, config: Config) -> Reply<bool> 
 #[tauri::command]
 async fn fg_tools(state: State<'_, Launcher>, config: Config) -> Reply<Option<serde_json::Value>> {
     let root = runtime_root(&state, &config);
-    async_runtime::spawn_blocking(move || process::fg_tools(&config, &root).ok().flatten())
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || process::fg_tools(&config, &root, &base).ok().flatten())
         .await
         .map_err(|error| error.to_string())
 }
@@ -806,7 +858,8 @@ async fn fg_tools(state: State<'_, Launcher>, config: Config) -> Reply<Option<se
 #[tauri::command]
 async fn recommend(state: State<'_, Launcher>, config: Config, action: String) -> Reply<Option<serde_json::Value>> {
     let root = runtime_root(&state, &config);
-    async_runtime::spawn_blocking(move || process::recommend(&config, &root, &action))
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || process::recommend(&config, &root, &base, &action))
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| format!("{error:#}"))
@@ -924,8 +977,9 @@ struct SelfInstallTarget {
 #[tauri::command]
 fn self_install_target(state: State<'_, Launcher>, dir: PathBuf) -> Reply<SelfInstallTarget> {
     reply((|| {
-        let config = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
-        let places = selfinstall::Places::of_this_process(&config.install_dir)?;
+        // This runs on the window's thread: the card, which a first start's settings go by, is not asked.
+        let installed = Config::saved_in(&state.base).map(|config| config.install_dir).unwrap_or_default();
+        let places = selfinstall::Places::of_this_process(&installed)?;
         let mode = selfinstall::status(&places).mode.context("Mandy is already installed")?;
         let dir = selfinstall::resolve_target(&dir, &places, mode, &selfinstall::forbidden_of_this_pc())?;
         Ok(SelfInstallTarget { free_bytes: selfinstall::free_bytes(&dir), dir })
@@ -982,16 +1036,26 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
         selfinstall::Mode::Copy if selfinstall::same_dir(&target, &status.current_dir) => None,
         selfinstall::Mode::Copy => {
             selfinstall::copy_release(&status.current_dir, &target, &progress)?;
+            #[cfg(not(windows))]
+            {
+                install_native_binary(&places.exe, &target)?;
+                let _ = fs::remove_file(target.join(selfinstall::LAUNCHER_EXE));
+            }
             Some(selfinstall::Leftover::Folder(status.current_dir.clone()))
         }
         selfinstall::Mode::Download => {
+            #[cfg(windows)]
             let (_, sha256) = selfinstall::file_digest(&places.exe)?;
             // The running exe is the very mandy-launcher.exe the release puts there (a standalone saved under that
             // name in its install folder): it moves aside first (Windows lets a running exe be renamed; the next
             // start removes the .old), and comes back if the download fails. Nothing is then left to clean up.
+            #[cfg(windows)]
             let installed_exe = target.join(selfinstall::LAUNCHER_EXE);
+            #[cfg(windows)]
             let is_installed_exe = selfinstall::same_dir(&places.exe, &installed_exe);
+            #[cfg(windows)]
             let aside = places.exe.with_extension("exe.old");
+            #[cfg(windows)]
             if is_installed_exe {
                 let _ = fs::remove_file(&aside);
                 fs::rename(&places.exe, &aside).with_context(|| format!("Moving {} aside", places.exe.display()))?;
@@ -1021,20 +1085,37 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
                 }
                 selfinstall::install_release(&fetch, &release, &target, &progress)
             });
+            #[cfg(windows)]
             if let Err(error) = download {
                 if is_installed_exe && !installed_exe.exists() {
                     let _ = fs::rename(&aside, &places.exe);
                 }
                 return Err(error);
             }
-            (!is_installed_exe).then(|| selfinstall::Leftover::Standalone { exe: places.exe.clone(), sha256 })
+            #[cfg(not(windows))]
+            {
+                download?;
+                let _ = fs::remove_file(target.join(selfinstall::LAUNCHER_EXE));
+                install_native_binary(&places.exe, &target)?;
+            }
+            #[cfg(windows)]
+            {
+                (!is_installed_exe).then(|| selfinstall::Leftover::Standalone { exe: places.exe.clone(), sha256 })
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
         }
     };
     let old_dir = (mode == selfinstall::Mode::Copy).then_some(status.current_dir.as_path());
     remember_install(&state.base, &target, old_dir);
-    let launcher = target.join(selfinstall::LAUNCHER_EXE);
-    progress("restarting", "Starting the installed Mandy…".to_owned(), 0, None);
     #[cfg(windows)]
+    let launcher = target.join(selfinstall::LAUNCHER_EXE);
+    #[cfg(not(windows))]
+    let launcher = target.join(selfinstall::NATIVE_LAUNCHER);
+    progress("restarting", "Starting the installed Mandy…".to_owned(), 0, None);
+    #[cfg(any(windows, target_os = "linux"))]
     single_instance::release();
     process::command(&launcher)
         .args(leftover.map(|l| l.args()).unwrap_or_default())
@@ -1042,6 +1123,18 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
         .spawn()
         .with_context(|| format!("Starting {}", launcher.display()))?;
     app.exit(0);
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn install_native_binary(current_exe: &Path, target: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dest = target.join(selfinstall::NATIVE_LAUNCHER);
+    if !selfinstall::same_dir(current_exe, &dest) {
+        fs::copy(current_exe, &dest).with_context(|| format!("Copying {} to {}", current_exe.display(), dest.display()))?;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("Marking {} executable", dest.display()))?;
+    }
     Ok(())
 }
 
@@ -1115,15 +1208,22 @@ fn community_link(name: &str, book: &address_book::Known) -> Result<String> {
 }
 
 fn open_in_browser(url: &str) -> Result<()> {
-    let explorer = std::env::var_os("WINDIR")
-        .map(PathBuf::from)
-        .context("The Windows folder could not be located")?
-        .join("explorer.exe");
-    process::command(explorer)
-        .arg(url)
-        .spawn()
-        .context("Opening the link in your browser")?;
-    Ok(())
+    #[cfg(target_os = "linux")]
+    {
+        return crate::linux::open_url(url);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let explorer = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .context("The Windows folder could not be located")?
+            .join("explorer.exe");
+        process::command(explorer)
+            .arg(url)
+            .spawn()
+            .context("Opening the link in your browser")?;
+        Ok(())
+    }
 }
 
 /// Mandy's "Clear shader cache": what the game made in the cache folder (translated shaders, pipeline blobs,
@@ -1134,7 +1234,13 @@ fn clear_shader_cache(state: State<'_, Launcher>, config: config::Config) -> Rep
     let _guard = state.operations.lock().unwrap_or_else(|e| e.into_inner());
     reply((|| {
         anyhow::ensure!(!state.runner.busy(), "Close the game first: its cache is in use.");
+        // Windows keeps the files of a game started elsewhere from being deleted; Linux does not.
+        #[cfg(target_os = "linux")]
+        anyhow::ensure!(!updater::any_game_runs(), "Close the game first: its cache is in use.");
+        #[cfg(windows)]
         let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+        #[cfg(not(windows))]
+        let profile = std::env::var_os("HOME").map(PathBuf::from);
         clear_cache(&config, &state.base, profile.as_deref())
     })())
 }
@@ -1270,15 +1376,22 @@ fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
     reply((|| {
         let logs = state.base.join("logs");
         fs::create_dir_all(&logs).context("Creating the logs folder")?;
-        let explorer = std::env::var_os("WINDIR")
-            .map(PathBuf::from)
-            .context("The Windows folder could not be located")?
-            .join("explorer.exe");
-        process::command(explorer)
-            .arg(logs)
-            .spawn()
-            .context("Opening the logs folder")?;
-        Ok(())
+        #[cfg(target_os = "linux")]
+        {
+            return crate::linux::open_dir(&logs);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let explorer = std::env::var_os("WINDIR")
+                .map(PathBuf::from)
+                .context("The Windows folder could not be located")?
+                .join("explorer.exe");
+            process::command(explorer)
+                .arg(logs)
+                .spawn()
+                .context("Opening the logs folder")?;
+            Ok(())
+        }
     })())
 }
 
@@ -1286,14 +1399,25 @@ fn main() {
     // Before anything loads a DLL: never one a mod left beside the launcher.
     #[cfg(windows)]
     dll_search::system32_only();
-    #[cfg(windows)]
+    // Before GTK and any thread: it may start the launcher's window in another process.
+    #[cfg(target_os = "linux")]
+    let drawing = render::choose();
+    // On Linux after the drawing is chosen: the process that only watches the window's holds nothing.
+    #[cfg(any(windows, target_os = "linux"))]
     if !single_instance::claim() {
         return;
     }
     start_error::watch();
     let ran = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
+            // The page follows GTK's animation setting (prefers-reduced-motion): a still picture, no video.
+            #[cfg(target_os = "linux")]
+            if drawing == render::Mode::Still
+                && let Some(settings) = gtk::Settings::default()
+            {
+                gtk::prelude::GtkSettingsExt::set_gtk_enable_animations(&settings, false);
+            }
             // Where launchers up to 2.1.4 kept their files on a PC with this folder: used on only by who has them there.
             let earlier = Path::new("F:/UserData/leonida-launcher");
             let portable = std::env::current_exe()
@@ -1320,16 +1444,36 @@ fn main() {
                 benchmark: Arc::default(),
                 file_check: Arc::default(),
                 file_check_cancel: Arc::default(),
+                fix_cancel: Arc::default(),
                 report: Arc::default(),
             });
             let window = &app.config().app.windows[0];
             let window = tauri::WebviewWindowBuilder::from_config(app, window)?
                 .data_directory(webview_data)
-                .visible(false)
-                .build()?;
+                .visible(false);
+            // A Wayland window has no screen until it is shown: it is made in the size of the main one.
+            #[cfg(target_os = "linux")]
+            let window = match app
+                .primary_monitor()
+                .ok()
+                .flatten()
+                .or_else(|| app.available_monitors().ok().and_then(|mut m| m.drain(..).next()))
+            {
+                Some(monitor) => {
+                    let scale = monitor.scale_factor().max(0.5);
+                    let area = monitor.work_area().size;
+                    let (width, height) = window_size(f64::from(area.width) / scale, f64::from(area.height) / scale);
+                    window.inner_size(width, height)
+                }
+                None => window,
+            };
+            let window = window.build()?;
             // Sized to the screen it opens on (a share of its work area, between the configured size and a cap),
             // then centred, before it is shown: no jump on a small laptop or a 4K screen.
-            if let Ok(Some(monitor)) = window.current_monitor() {
+            let monitor = window.current_monitor().ok().flatten();
+            #[cfg(target_os = "linux")]
+            let monitor = monitor.or_else(|| window.primary_monitor().ok().flatten());
+            if let Some(monitor) = monitor {
                 let scale = monitor.scale_factor().max(0.5);
                 let area = monitor.work_area().size;
                 let (width, height) = window_size(f64::from(area.width) / scale, f64::from(area.height) / scale);
@@ -1344,12 +1488,26 @@ fn main() {
                 let _ = window.show();
                 let _ = window.set_focus();
             });
+            #[cfg(target_os = "linux")]
+            single_instance::listen(move |token| {
+                let front = window.clone();
+                let _ = window.run_on_main_thread(move || {
+                    linux::use_activation_token(&token);
+                    let _ = front.unminimize();
+                    let _ = front.show();
+                    let _ = front.set_focus();
+                });
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::CloseRequested { .. }) {
                 let _ = window.state::<Launcher>().runner.stop();
                 window.state::<Launcher>().benchmark.cancel.store(true, Ordering::Release);
+                window.state::<Launcher>().fix_cancel.store(true, Ordering::SeqCst);
+                // The launcher ends right after: what sets Proton up (tar, umu-run) is stopped first, not left behind.
+                #[cfg(target_os = "linux")]
+                proton_setup::wait_for_its_end(std::time::Duration::from_secs(4));
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -1406,6 +1564,7 @@ fn main() {
             finish_self_install,
             pc_checks,
             pc_fix,
+            cancel_pc_fix,
             ditto_found,
             fg_tools,
             recommend,
@@ -1432,7 +1591,7 @@ fn window_size(screen_w: f64, screen_h: f64) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     /// A launcher as at its start: it started no game.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn launcher(base: &std::path::Path) -> super::Launcher {
         use std::sync::Arc;
         super::Launcher {
@@ -1443,24 +1602,16 @@ mod tests {
             benchmark: Arc::default(),
             file_check: Arc::default(),
             file_check_cancel: Arc::default(),
+            fix_cancel: Arc::default(),
             report: Arc::default(),
         }
     }
 
-    /// A leonida.exe in `dir` that nobody's launcher started: it waits for its input.
-    #[cfg(windows)]
-    fn a_game(dir: &std::path::Path) -> std::process::Child {
-        use std::{path::Path, process::Stdio};
-        let exe = dir.join("leonida.exe");
-        std::fs::copy(Path::new(&std::env::var("SystemRoot").unwrap()).join("System32").join("cmd.exe"), &exe).unwrap();
-        super::process::command(&exe).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap()
-    }
-
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn nothing_changes_in_the_mods_folder_while_a_game_runs_whoever_started_it() {
         let dir = tempfile::tempdir().unwrap();
-        let mut game = a_game(dir.path());
+        let mut game = super::updater::tests::a_game(dir.path());
         let mut touched = false;
         let refused = super::mod_operation(&launcher(dir.path()), &dir.path().join("leonida.exe"), |_| {
             touched = true;
@@ -1473,7 +1624,7 @@ mod tests {
     }
 
     /// A download takes its time: a game started meanwhile is seen before a file of the mods folder is touched.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn a_game_started_during_the_download_of_a_mod_holds_its_install() {
         let dir = tempfile::tempdir().unwrap();
@@ -1481,7 +1632,7 @@ mod tests {
         let entry = super::mods::find("x3gps").unwrap();
         let mut game = None;
         let refused = super::install_downloaded(&launcher(dir.path()), entry, &mods, &mut |_| {
-            game = Some(a_game(dir.path()));
+            game = Some(super::updater::tests::a_game(dir.path()));
             Ok(tempfile::tempfile()?)
         });
         let mut game = game.expect("its file is downloaded");
@@ -1632,6 +1783,7 @@ mod tests {
     }
 
     /// Windows paths ignore letter case: a parent of the saves typed in other letters is still their parent.
+    #[cfg(windows)]
     #[test]
     fn clear_refuses_a_parent_of_the_saves_typed_in_other_letters() {
         let layout = Layout::new();
@@ -1677,7 +1829,8 @@ mod tests {
     #[test]
     fn clear_refuses_a_drive_root() {
         let layout = Layout::new();
-        let root: PathBuf = layout.at("Mandy").components().take(2).collect();
+        let take = if cfg!(windows) { 2 } else { 1 };
+        let root: PathBuf = layout.at("Mandy").components().take(take).collect();
         let refused = layout.refused(&root.to_string_lossy());
         assert_eq!(refused, "The cache folder is a drive's root: nothing was deleted.", "{}", root.display());
     }
@@ -1756,8 +1909,13 @@ mod tests {
         let layout = Layout::new();
         let cache = fs::canonicalize(layout.at("Mandy/cache")).unwrap();
         assert_eq!(layout.clear("").unwrap(), Some(cache.clone()));
-        let typed = layout.at("Mandy/cache").to_string_lossy().to_uppercase();
-        assert_eq!(layout.clear(&typed).unwrap(), Some(cache));
+        #[cfg(windows)]
+        {
+            let typed = layout.at("Mandy/cache").to_string_lossy().to_uppercase();
+            assert_eq!(layout.clear(&typed).unwrap(), Some(cache));
+        }
+        #[cfg(not(windows))]
+        let _ = cache;
         fs::create_dir_all(layout.at("Games/GTA6/cache/shaders")).unwrap();
         assert!(layout.clear(&layout.at("Games/GTA6/cache").to_string_lossy()).unwrap().is_some());
         assert_eq!(layout.clear(&layout.at("Nowhere").to_string_lossy()).unwrap(), None);

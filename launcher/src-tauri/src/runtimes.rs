@@ -447,7 +447,7 @@ pub(crate) fn hash(source: impl Read) -> Result<String> {
 }
 
 /// The SHA-256 of what `source` gives, in lowercase hex; more than `limit` bytes is an error.
-fn hash_up_to(source: impl Read, limit: u64) -> Result<String> {
+pub(crate) fn hash_up_to(source: impl Read, limit: u64) -> Result<String> {
     let mut hash = Sha256::new();
     std::io::copy(&mut source.take(limit + 1), &mut hash).and_then(|bytes| {
         if bytes > limit {
@@ -603,7 +603,7 @@ pub fn told_offline(error: anyhow::Error) -> anyhow::Error {
 }
 
 /// `fetch` with at most `limit` bytes.
-fn fetch_up_to<F: Write + Seek>(
+pub(crate) fn fetch_up_to<F: Write + Seek>(
     client: &Client,
     url: &str,
     name: &str,
@@ -735,6 +735,12 @@ fn extract_parts<'a>(
 
 /// Reads the signer of a file's Authenticode signature: `path` names the file, `file` is it open for reading.
 type SignerOf = fn(&Path, &File) -> Result<String>;
+
+/// Who must have signed `package`'s DLLs, where that can be checked: only Windows reads an Authenticode signature
+/// ([`authenticode_signer`]). Elsewhere each file's pinned SHA-256 alone says that it is the right one.
+fn signer_to_check(package: &Package) -> Option<&'static str> {
+    if cfg!(windows) { package.signer } else { None }
+}
 
 /// Each staged DLL carries a valid Authenticode signature by `signer` (`signer_of` reads it), when one is required.
 fn check_signers(staged: &Staged<'_>, signer: Option<&str>, signer_of: SignerOf) -> Result<()> {
@@ -891,6 +897,7 @@ fn install_one(
 }
 
 fn install_into(app: &AppHandle, client: &Client, package: &Package, current: &Status, dir: &Path) -> Result<()> {
+    let signer = signer_to_check(package);
     let dir = dir.to_owned();
     let staged = match package.source {
         Source::Archive { url, pin, size } => {
@@ -898,7 +905,7 @@ fn install_into(app: &AppHandle, client: &Client, package: &Package, current: &S
             let parts = Remote::at(client, url).and_then(|remote| extract_parts(remote, &dir, package.members, &mut told));
             // A server without parts, or a connection that failed in one: the whole archive, as ever.
             if let Ok(staged) = parts {
-                check_signers(&staged, package.signer, authenticode_signer)?;
+                check_signers(&staged, signer, authenticode_signer)?;
                 progress(app, package, "Installing verified files", 0, None);
                 return commit(&dir, staged);
             }
@@ -913,7 +920,7 @@ fn install_into(app: &AppHandle, client: &Client, package: &Package, current: &S
             )?;
             progress(app, package, "Verifying archive files", 0, None);
             // The archive (a temporary file) is deleted once the files are out of it, whatever the checks say.
-            return install_archive(file, &dir, package.members, pin, size, package.signer, authenticode_signer);
+            return install_archive(file, &dir, package.members, pin, size, signer, authenticode_signer);
         }
         Source::Files { base } => {
             let mut staged = Vec::new();
@@ -934,7 +941,7 @@ fn install_into(app: &AppHandle, client: &Client, package: &Package, current: &S
             staged
         }
     };
-    check_signers(&staged, package.signer, authenticode_signer)?;
+    check_signers(&staged, signer, authenticode_signer)?;
     progress(app, package, "Installing verified files", 0, None);
     commit(&dir, staged)
 }
@@ -1003,7 +1010,8 @@ pub fn import(app: &AppHandle, root: &Path, id: &str, files: &[PathBuf]) -> Resu
             );
         }
     }
-    check_signers(&staged, package.signer, authenticode_signer)?;
+    let signer = signer_to_check(package);
+    check_signers(&staged, signer, authenticode_signer)?;
     commit(&dir, staged)
 }
 
@@ -1179,6 +1187,17 @@ mod tests {
         assert!(take(absent, None).0.is_err());
     }
 
+    /// A signature that this system cannot read must not stop a package whose files are the pinned ones.
+    #[test]
+    fn a_signed_package_asks_for_its_signature_only_where_it_can_be_read() {
+        let signed: Vec<_> = PACKAGES.iter().filter(|package| package.signer.is_some()).collect();
+        assert!(!signed.is_empty());
+        for package in signed {
+            assert_eq!(signer_to_check(package).is_some(), cfg!(windows), "{}", package.id);
+            assert!(package.members.iter().all(|member| member.sha256.len() == 64), "{}", package.id);
+        }
+    }
+
     /// Goes to the network: `cargo test parts_of_the_real_archives -- --ignored --nocapture`.
     #[test]
     #[ignore = "downloads about 500 MB"]
@@ -1215,7 +1234,7 @@ mod tests {
                     (member, stage(file, temp.path(), member).unwrap_or_else(|error| panic!("{}: {error:#}", package.id)))
                 })
                 .collect();
-            check_signers(&staged, package.signer, authenticode_signer).unwrap();
+            check_signers(&staged, signer_to_check(package), authenticode_signer).unwrap();
             println!("{}: {} files, signer {:?}", package.id, staged.len(), package.signer);
         }
     }

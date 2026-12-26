@@ -139,12 +139,23 @@ fn dword(data: &str) -> Option<u32> {
 }
 
 /// Lower-case image names of the running processes.
+#[cfg(windows)]
 fn processes() -> Vec<String> {
     run("tasklist.exe", &["/FO", "CSV", "/NH"])
         .unwrap_or_default()
         .lines()
         .filter_map(|l| l.trim().strip_prefix('"')?.split('"').next().map(str::to_ascii_lowercase))
         .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn processes() -> Vec<String> {
+    crate::linux::read_running_comms()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn processes() -> Vec<String> {
+    Vec::new()
 }
 
 /// Runs `script` in an elevated PowerShell (one UAC prompt) and waits for it.
@@ -175,6 +186,12 @@ pub(crate) struct Facts {
     pub(crate) vram_gb: f64,
     /// NVIDIA's driver version (e.g. 572.16), from the user-mode driver version.
     nvidia_driver: Option<(u32, u32)>,
+    /// Human-readable driver string on Linux (e.g. "Mesa 26.3.2" or "575.51.02").
+    #[cfg(target_os = "linux")]
+    driver_label: Option<String>,
+    /// Whether Vulkan hardware ray tracing extensions are advertised (Linux).
+    #[cfg(target_os = "linux")]
+    has_rt: Option<bool>,
     /// Hardware (non-software) adapters.
     adapters: usize,
     pub(crate) ram_gb: f64,
@@ -234,7 +251,29 @@ pub(crate) fn facts() -> Facts {
     facts
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub(crate) fn facts() -> Facts {
+    let mut facts = Facts::default();
+    let gpus = crate::linux::detect_gpus();
+    facts.adapters = gpus.len();
+    if let Some(primary) = gpus.into_iter().next() {
+        facts.gpu = primary.name;
+        facts.vendor = primary.vendor;
+        facts.vram_gb = primary.vram_bytes.unwrap_or(0) as f64 / (1u64 << 30) as f64;
+        if primary.vendor == 0x10de {
+            facts.nvidia_driver = primary.driver.as_deref().and_then(crate::linux::parse_nvidia_driver_tuple);
+        }
+        facts.driver_label = primary.driver;
+        facts.has_rt = primary.has_rt;
+    }
+    let swap = crate::linux::read_swap_info();
+    if swap.ram_bytes > 0 {
+        facts.ram_gb = swap.ram_bytes as f64 / (1u64 << 30) as f64;
+    }
+    facts
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) fn facts() -> Facts {
     Facts::default()
 }
@@ -248,8 +287,15 @@ pub(crate) fn nvidia_version(umd: u64) -> (u32, u32) {
     (joined / 100, joined % 100)
 }
 
-/// The oldest NVIDIA driver the Setup tab is happy with.
-const MIN_NVIDIA_DRIVER: (u32, u32) = (572, 16);
+/// The oldest NVIDIA driver the Setup tab is happy with. Linux has numbers of its own: 595.45.04 is the first there with
+/// the descriptor heap vkd3d-proton runs the game with (`linux.rs`), and vkd3d-proton asks for the 595 series.
+const MIN_NVIDIA_DRIVER: (u32, u32) = if cfg!(target_os = "linux") { (595, 45) } else { (572, 16) };
+/// What an older one is replaced for.
+const NEWER_NVIDIA_DRIVER_FOR: &str = if cfg!(target_os = "linux") {
+    "Proton's Direct3D 12 needs it for the game's shaders"
+} else {
+    "for DLSS 4 / Frame Generation and fewer driver resets"
+};
 
 // ---------------------------------------------------------------------------
 // Checks
@@ -348,8 +394,14 @@ fn check_gpu(facts: &Facts) -> Check {
     if facts.gpu.is_empty() {
         return Check::new("gpu", title, Status::Info, "Could not be read.");
     }
-    let vram = format!("{} · {:.0} GB VRAM", facts.gpu, facts.vram_gb);
-    let measured = fact("{gpu} · {gb} GB", [("gpu", facts.gpu.clone()), ("gb", format!("{:.0}", facts.vram_gb))]);
+    // Linux does not always say it (a processor's graphics, no vulkaninfo): nothing is said of it then, not 0 GB.
+    let unknown = cfg!(target_os = "linux") && facts.vram_gb == 0.0;
+    let vram = if unknown { facts.gpu.clone() } else { format!("{} · {:.0} GB VRAM", facts.gpu, facts.vram_gb) };
+    let measured = if unknown {
+        fact("{name}", [("name", facts.gpu.clone())])
+    } else {
+        fact("{gpu} · {gb} GB", [("gpu", facts.gpu.clone()), ("gb", format!("{:.0}", facts.vram_gb))])
+    };
     let check = match facts.vendor {
         0x10de => Check::new("gpu", title, Status::Ok, vram),
         // A note, not a problem: the AMD forms (2.0.3, 2.0.5) let Radeon players start the game.
@@ -366,6 +418,13 @@ fn check_gpu(facts: &Facts) -> Check {
         // The row shows what was measured, not the check's detail: the note goes there, and nothing is "expected".
         let gb = format!("{:.0}", facts.vram_gb);
         let mut check = check;
+        if unknown {
+            check.measured = Some(fact(
+                "{gpu} · AMD support is experimental: the game can start, and your logs help us",
+                [("gpu", facts.gpu.clone())],
+            ));
+            return check;
+        }
         check.measured = Some(fact(
             "{gpu} · {gb} GB · AMD support is experimental: the game can start, and your logs help us",
             [("gpu", facts.gpu.clone()), ("gb", gb)],
@@ -375,6 +434,13 @@ fn check_gpu(facts: &Facts) -> Check {
     if facts.vendor == 0x8086 {
         let gb = format!("{:.0}", facts.vram_gb);
         let mut check = check;
+        if unknown {
+            check.measured = Some(fact(
+                "{gpu} · Intel Arc support is experimental: the game can start, and your logs help us",
+                [("gpu", facts.gpu.clone())],
+            ));
+            return check;
+        }
         check.measured = Some(fact(
             "{gpu} · {gb} GB · Intel Arc support is experimental: the game can start, and your logs help us",
             [("gpu", facts.gpu.clone()), ("gb", gb)],
@@ -397,7 +463,7 @@ fn check_driver(facts: &Facts) -> Option<Check> {
             "driver",
             title,
             Status::Warn,
-            format!("{detail} Older than {}.{:02}: update for DLSS 4 / Frame Generation and fewer driver resets.", MIN_NVIDIA_DRIVER.0, MIN_NVIDIA_DRIVER.1),
+            format!("{detail} Older than {}.{:02}: update {NEWER_NVIDIA_DRIVER_FOR}.", MIN_NVIDIA_DRIVER.0, MIN_NVIDIA_DRIVER.1),
         )
         .fix("Get the latest driver", false, false)
     };
@@ -663,6 +729,266 @@ fn check_memory(facts: &Facts, cache_dir: &Path, free: impl FnOnce(&Path) -> Opt
         .facts(measured, fact("{ram} GB RAM · {free} GB free", [("ram", "16".into()), ("free", "20".into())]))
 }
 
+// ---------------------------------------------------------------------------
+// Linux-specific PC Setup checks
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+const MIN_MAX_MAP_COUNT: u64 = 1_048_576;
+
+#[cfg(target_os = "linux")]
+fn check_swap(swap: &crate::linux::SwapInfo) -> Check {
+    let title = "Linux swap & virtual memory";
+    let ram_gb = swap.ram_bytes as f64 / (1u64 << 30) as f64;
+    let swap_gb = swap.swap_total_bytes as f64 / (1u64 << 30) as f64;
+    let zram_gb = swap.zram_bytes as f64 / (1u64 << 30) as f64;
+    let disk_gb = swap.disk_swap_bytes as f64 / (1u64 << 30) as f64;
+    let total_gb = ram_gb + swap_gb;
+    let measured = (swap.ram_bytes > 0).then(|| {
+        fact(
+            "{ram} GB RAM · {swap} GB swap",
+            [("ram", format!("{ram_gb:.0}")), ("swap", format!("{swap_gb:.0}"))],
+        )
+    });
+    let expected = fact("{gb} GB total memory", [("gb", COMMIT_NEEDED_GB.to_string())]);
+
+    let check = if swap.swap_total_bytes == 0 {
+        Check::new(
+            "swap",
+            title,
+            Status::Bad,
+            "No swap configured. The game commits up to 52 GB of virtual memory; enable swap or zram to avoid crashes.",
+        )
+        .fix("Create swapfile", true, false)
+    } else if total_gb < (COMMIT_NEEDED_GB as f64 - 2.0) {
+        let missing = (COMMIT_NEEDED_GB as f64 - total_gb).ceil().max(8.0) as u64;
+        Check::new(
+            "swap",
+            title,
+            Status::Warn,
+            format!(
+                "RAM + swap is {total_gb:.0} GB ({zram_gb:.0} GB zram, {disk_gb:.0} GB disk swap); shader compile and gameplay can commit up to {COMMIT_NEEDED_GB} GB (add ~{missing} GB swap)."
+            ),
+        )
+        .fix("Create swapfile", true, false)
+    } else if swap.overcommit_memory == Some(2) {
+        Check::new(
+            "swap",
+            title,
+            Status::Warn,
+            "vm.overcommit_memory is set to 2 (strict): memory allocations past the commit limit may fail.",
+        )
+    } else {
+        let detail = if zram_gb > 0.5 && disk_gb > 0.5 {
+            format!("{ram_gb:.0} GB RAM + {swap_gb:.0} GB swap ({zram_gb:.0} GB zram, {disk_gb:.0} GB disk swap).")
+        } else if zram_gb > 0.5 {
+            format!("{ram_gb:.0} GB RAM + {zram_gb:.0} GB zram swap.")
+        } else {
+            format!("{ram_gb:.0} GB RAM + {disk_gb:.0} GB disk swap.")
+        };
+        Check::new("swap", title, Status::Ok, detail)
+    };
+    check.facts(measured, expected)
+}
+
+#[cfg(target_os = "linux")]
+fn check_max_map_count(count: Option<u64>) -> Check {
+    let title = "Memory mappings (vm.max_map_count)";
+    let expected = fact("{count} or higher", [("count", MIN_MAX_MAP_COUNT.to_string())]);
+    let measured = count.map(|c| fact("{count}", [("count", c.to_string())]));
+    let check = match count {
+        Some(c) if c >= MIN_MAX_MAP_COUNT => Check::new(
+            "maxmap",
+            title,
+            Status::Ok,
+            "Sufficient for large virtual address space allocations.",
+        ),
+        Some(c) => {
+            let status = if c < 262_144 { Status::Bad } else { Status::Warn };
+            Check::new(
+                "maxmap",
+                title,
+                status,
+                format!("vm.max_map_count is {c}; Wine/Proton and the game allocate hundreds of thousands of memory mappings (recommended: {MIN_MAX_MAP_COUNT})."),
+            )
+            .fix("Raise to 1048576", true, false)
+        }
+        None => Check::new("maxmap", title, Status::Info, "Could not be read."),
+    };
+    check.facts(measured, expected)
+}
+
+#[cfg(target_os = "linux")]
+fn check_runner(config: &Config) -> Check {
+    let title = "Proton / Wine runner";
+    let expected = fact("Proton {version} or newer, or Wine", [("version", crate::linux::MIN_PROTON.to_string())]);
+    // What the next start downloads comes before what is there: umu-run alone runs nothing.
+    let runner = if crate::proton_setup::wants_proton(config) { None } else { crate::linux::detect_runner(config) };
+    match runner {
+        Some(runner) if crate::linux::is_too_old(&runner) => Check::new(
+            "runner",
+            title,
+            Status::Warn,
+            format!("{}, chosen in Settings, is older than Proton {}: the game may not start.", runner.label, crate::linux::MIN_PROTON),
+        )
+        .facts(Some(fact("{name}", [("name", runner.label)])), expected),
+        Some(runner) => Check::new(
+            "runner",
+            title,
+            Status::Ok,
+            format!("Using {} ({}).", runner.label, runner.binary.display()),
+        )
+        .facts(Some(fact("{name}", [("name", runner.label)])), expected),
+        None => Check::new(
+            "runner",
+            title,
+            Status::Warn,
+            "No Proton of version 11 or newer on this PC yet. Mandy downloads GE-Proton and umu-launcher by itself before the first start (about 600 MB).",
+        )
+        .fix("Set up now", false, false)
+        .facts(Some(fact("Not found", [])), expected),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_d3dcompiler(config: &Config, base: &Path) -> Check {
+    let title = "Native d3dcompiler_47.dll";
+    let prefix = crate::linux::effective_wine_prefix(config, base);
+    let expected = fact("Native Microsoft DLL", []);
+    match crate::linux::check_d3dcompiler_47(&prefix) {
+        crate::linux::D3dCompilerState::Native => Check::new(
+            "d3dcompiler",
+            title,
+            Status::Ok,
+            "Microsoft native d3dcompiler_47.dll is installed in the Wine prefix.",
+        )
+        .facts(Some(fact("Native", [])), expected),
+        crate::linux::D3dCompilerState::StubOrMissing => Check::new(
+            "d3dcompiler",
+            title,
+            Status::Warn,
+            "Wine's own d3dcompiler_47 makes the world and the models black. Mandy installs Microsoft's file before the next start.",
+        )
+        .fix("Set up now", false, false)
+        .facts(Some(fact("Wine stub or missing", [])), expected),
+        crate::linux::D3dCompilerState::NoPrefix => Check::new(
+            "d3dcompiler",
+            title,
+            Status::Info,
+            "The Wine prefix is not made yet. Mandy makes it before the first start, with Microsoft's file in it.",
+        )
+        .fix("Set up now", false, false)
+        .facts(Some(fact("No prefix yet", [])), expected),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_linux_driver(facts: &Facts) -> Option<Check> {
+    if facts.vendor == 0x10de
+        && let Some(check) = check_driver(facts)
+    {
+        return Some(check);
+    }
+    let driver = facts.driver_label.as_deref()?;
+    let title = "GPU driver (Vulkan)";
+    let expected = fact("Ray tracing capable", []);
+    let measured = fact("{version}", [("version", driver.to_owned())]);
+    let check = if facts.has_rt == Some(false) {
+        Check::new(
+            "vulkan_driver",
+            title,
+            Status::Bad,
+            "GPU does not advertise Vulkan hardware ray tracing (VK_KHR_ray_tracing_pipeline / VK_KHR_ray_query).",
+        )
+    } else {
+        Check::new("vulkan_driver", title, Status::Ok, format!("{driver} (Vulkan ray tracing ready)."))
+    };
+    Some(check.facts(Some(measured), expected))
+}
+
+#[cfg(target_os = "linux")]
+fn check_linux_gpupref(facts: &Facts) -> Option<Check> {
+    if facts.adapters < 2 {
+        return None;
+    }
+    Some(
+        Check::new(
+            "gpupref",
+            "GPU used by leonida.exe",
+            Status::Ok,
+            "Automatic PRIME offload enabled for multi-GPU systems.",
+        )
+        .facts(Some(fact("Automatic PRIME offload", [])), fact("High performance", [])),
+    )
+}
+
+#[cfg(target_os = "linux")]
+const LINUX_REMAPPERS: &[(&str, &str)] = &[
+    ("antimicrox", "AntiMicroX"),
+    ("input-remapper", "Input Remapper"),
+    ("sc-controller", "SC Controller"),
+    ("joycond", "joycond"),
+];
+#[cfg(target_os = "linux")]
+const LINUX_OVERLAYS: &[(&str, &str)] = &[("mangohud", "MangoHud")];
+
+#[cfg(target_os = "linux")]
+fn linux_running(list: &[(&str, &'static str)], procs: &[String]) -> Vec<&'static str> {
+    let mut found: Vec<&'static str> = list
+        .iter()
+        .filter(|(needle, _)| procs.iter().any(|p| p.contains(needle)))
+        .map(|(_, name)| *name)
+        .collect();
+    found.dedup();
+    found
+}
+
+#[cfg(target_os = "linux")]
+fn check_linux_controllers(procs: &[String]) -> Check {
+    let title = "Controller remappers";
+    let found = linux_running(LINUX_REMAPPERS, procs);
+    let measured = if found.is_empty() { fact("None running", []) } else { fact("{names}", [("names", found.join(", "))]) };
+    let check = if found.is_empty() {
+        Check::new(
+            "remappers",
+            title,
+            Status::Ok,
+            "None running. If buttons still feel swapped, turn off Steam Input for Mandy (when added to Steam) and the controller's own remap app (e.g. SCUF).",
+        )
+    } else {
+        Check::new(
+            "remappers",
+            title,
+            Status::Warn,
+            format!(
+                "{} running: it can swap triggers and bumpers or send each button twice. Close it while playing (Mandy reads Xbox, PlayStation and most pads directly).",
+                found.join(", ")
+            ),
+        )
+    };
+    check.facts(Some(measured), fact("None running", []))
+}
+
+#[cfg(target_os = "linux")]
+fn check_linux_overlays(procs: &[String]) -> Option<Check> {
+    let mut found = linux_running(LINUX_OVERLAYS, procs);
+    if std::env::var_os("MANGOHUD").is_some_and(|v| v == "1") && !found.contains(&"MangoHud") {
+        found.push("MangoHud");
+    }
+    if std::env::var_os("ENABLE_VKBASALT").is_some_and(|v| v == "1") {
+        found.push("vkBasalt");
+    }
+    (!found.is_empty()).then(|| {
+        Check::new(
+            "overlays",
+            "Overlays",
+            Status::Warn,
+            format!("{} running: its overlay can crash Frame Generation or cost frames. Close it if you have problems.", found.join(", ")),
+        )
+        .facts(Some(fact("{names}", [("names", found.join(", "))])), fact("None running", []))
+    })
+}
+
 /// How the memory modules sit on the board's channels: on one channel only, the processor reads memory at half the speed,
 /// and the game waits for it. Nothing is said of a layout the firmware does not tell for sure.
 fn check_memory_channels(modules: &[crate::memory::MemoryModule]) -> Option<Check> {
@@ -693,7 +1019,8 @@ fn check_memory_channels(modules: &[crate::memory::MemoryModule]) -> Option<Chec
 }
 
 /// Every check, for the launcher's config and the settings it read.
-pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
+#[cfg(windows)]
+pub fn run_checks(config: &Config, root: &Path, _base: &Path, console: &str, texture: &str) -> Vec<Check> {
     let facts = facts();
     let procs = processes();
     let exe = &config.paths.leonida_exe;
@@ -719,8 +1046,29 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks
 }
 
+#[cfg(not(windows))]
+pub fn run_checks(config: &Config, _root: &Path, base: &Path, console: &str, texture: &str) -> Vec<Check> {
+    let facts = facts();
+    let procs = processes();
+    let swap = crate::linux::read_swap_info();
+    let mut checks = vec![check_gpu(&facts)];
+    checks.extend(check_linux_driver(&facts));
+    checks.extend(check_preset(&facts, console, texture));
+    checks.push(check_swap(&swap));
+    checks.push(check_max_map_count(crate::linux::read_max_map_count()));
+    checks.push(check_runner(config));
+    checks.push(check_d3dcompiler(config, base));
+    checks.extend(check_linux_gpupref(&facts));
+    checks.push(check_game_files(&config.paths.game_dir, &config.launch.advanced));
+    checks.push(check_linux_controllers(&procs));
+    checks.extend(check_linux_overlays(&procs));
+    checks.push(memory_for(&facts, config, free_gb));
+    checks
+}
+
 /// Applies the system fix of check `id` (the preset is the frontend's).
-pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
+#[cfg(windows)]
+pub fn apply(id: &str, config: &Config, root: &Path, _base: &Path) -> Result<String> {
     let exe = &config.paths.leonida_exe;
     match id {
         "pagefile" => {
@@ -756,6 +1104,30 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                 bail!("Windows refused the GPU preference.");
             }
             Ok("leonida.exe now runs on the High performance GPU.".into())
+        }
+        other => bail!("Nothing to apply for {other}"),
+    }
+}
+
+/// `say` and `canceled` are those of the long ones, which set Proton up (`proton_setup::ensure_ready`).
+#[cfg(not(windows))]
+pub fn apply(
+    id: &str,
+    config: &Config,
+    base: &Path,
+    say: &mut dyn FnMut(crate::proton_setup::Step),
+    canceled: &dyn Fn() -> bool,
+) -> Result<String> {
+    match id {
+        "swap" => {
+            let ram_gb = facts().ram_gb;
+            let wanted_gb = pagefile_wanted_mb(ram_gb).div_ceil(1024).max(16);
+            crate::linux::apply_swap_fix(wanted_gb)
+        }
+        "maxmap" => crate::linux::apply_max_map_count_fix(),
+        "runner" | "d3dcompiler" => {
+            let runner = crate::proton_setup::ensure_ready(config, base, say, canceled)?;
+            Ok(format!("{} is ready.", runner.label))
         }
         other => bail!("Nothing to apply for {other}"),
     }
@@ -1084,6 +1456,7 @@ pub struct SaveSearch {
 impl SaveSearch {
     /// This PC's folders: the environment's, the game's, Mandy's install folders, Documents, Desktop and Downloads
     /// (OneDrive's too) and every drive's root.
+    #[cfg(windows)]
     pub fn of_this_pc(launcher_base: Option<PathBuf>, game_dir: Option<PathBuf>, install_dir: Option<PathBuf>) -> Self {
         let env_dir = |key| std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from);
         let game_dir = game_dir.filter(|dir| dir.is_absolute());
@@ -1111,6 +1484,53 @@ impl SaveSearch {
             before: Vec::new(),
             local_app_data: env_dir("LOCALAPPDATA"),
             app_data: env_dir("APPDATA"),
+            launcher_base,
+            game_dir,
+            nearby,
+            roots,
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn of_this_pc(launcher_base: Option<PathBuf>, game_dir: Option<PathBuf>, install_dir: Option<PathBuf>) -> Self {
+        let env_dir = |key| std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let game_dir = game_dir.filter(|dir| dir.is_absolute());
+        let mut roots = Vec::new();
+        if let Some(home) = env_dir("HOME") {
+            for sub in ["Documents", "Desktop", "Downloads", "Games"] {
+                roots.push(home.join(sub));
+            }
+        }
+        let mut nearby: Vec<PathBuf> = Vec::new();
+        if let Some(game) = &game_dir {
+            nearby.push(game.clone());
+            nearby.extend(game.parent().filter(|p| p.parent().is_some()).map(Path::to_owned));
+        }
+        nearby.extend(install_dir.filter(|dir| dir.is_absolute()));
+
+        let mut local_app_data = None;
+        let mut app_data = None;
+        if let Some(base) = &launcher_base {
+            let prefix = base.join("prefix");
+            for users_root in [prefix.join("drive_c/users"), prefix.join("pfx/drive_c/users")] {
+                if let Ok(entries) = fs::read_dir(&users_root) {
+                    for entry in entries.flatten() {
+                        let local = entry.path().join("AppData/Local");
+                        let roaming = entry.path().join("AppData/Roaming");
+                        if local.is_dir() && local_app_data.is_none() {
+                            local_app_data = Some(local);
+                        }
+                        if roaming.is_dir() && app_data.is_none() {
+                            app_data = Some(roaming);
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            before: Vec::new(),
+            local_app_data,
+            app_data,
             launcher_base,
             game_dir,
             nearby,
@@ -1374,12 +1794,21 @@ fn canonical(path: &Path) -> PathBuf {
 /// nobody asked for these, and a network share that is gone holds a search up.
 pub fn folders_before(configs: &[PathBuf]) -> Vec<PathBuf> {
     // By the path's letters alone: asking Windows about a share would already wait for it.
-    let drive = |path: &Path| path.to_string_lossy().replace('/', "\\").chars().take(3).collect::<String>().to_uppercase();
-    let drives: Vec<String> = crate::selfinstall::fixed_drives().iter().map(|fixed| drive(&fixed.root)).collect();
+    #[cfg(not(target_os = "linux"))]
+    let here = {
+        let drive = |path: &Path| path.to_string_lossy().replace('/', "\\").chars().take(3).collect::<String>().to_uppercase();
+        let drives: Vec<String> = crate::selfinstall::fixed_drives().iter().map(|fixed| drive(&fixed.root)).collect();
+        move |path: &Path| drives.contains(&drive(path))
+    };
+    #[cfg(target_os = "linux")]
+    let here = {
+        let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+        move |path: &Path| path.is_absolute() && !crate::linux::on_network(&mounts, path)
+    };
     let mut folders: Vec<PathBuf> = Vec::new();
     for config in configs.iter().filter_map(|folder| crate::config::Config::saved_in(folder)) {
         for dir in std::iter::once(config.paths.data_dir).chain(config.data_dirs_used) {
-            if drives.contains(&drive(&dir)) && !folders.contains(&dir) {
+            if here(&dir) && !folders.contains(&dir) {
                 folders.push(dir);
             }
         }
@@ -1884,6 +2313,100 @@ mod tests {
         assert!(matches!(hags_check("t", Some(1)).status, Status::Warn));
         assert!(matches!(hags_check("t", Some(2)).status, Status::Ok));
         assert!(matches!(hags_check("t", None).status, Status::Ok));
+    }
+
+    /// The Linux driver has numbers of its own, and a card whose memory is not known has no "0 GB".
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_card_and_its_driver_are_told_as_linux_knows_them() {
+        let nvidia = |driver| Facts {
+            gpu: "NVIDIA GeForce RTX 3060".into(),
+            vendor: 0x10de,
+            vram_gb: 12.0,
+            nvidia_driver: Some(driver),
+            ..Facts::default()
+        };
+        for (driver, status) in [((580, 95), Status::Warn), ((595, 44), Status::Warn), ((595, 45), Status::Ok), ((620, 85), Status::Ok)] {
+            let check = check_driver(&nvidia(driver)).unwrap();
+            assert_eq!(check.status, status, "{driver:?}");
+            assert_eq!(check.expected.unwrap().vars["version"], "595.45");
+            assert!(!check.detail.contains("Frame Generation"), "{}", check.detail);
+        }
+        let shown = |facts: &Facts| check_gpu(facts).measured.unwrap();
+        assert_eq!(shown(&nvidia((620, 85))).vars["gb"], "12");
+        for (vendor, text) in [
+            (0x10de, "{name}"),
+            (0x8086, "{gpu} · Intel Arc support is experimental: the game can start, and your logs help us"),
+            (0x1002, "{gpu} · AMD support is experimental: the game can start, and your logs help us"),
+        ] {
+            let card = Facts { gpu: "A card".into(), vendor, ..Facts::default() };
+            assert_eq!(shown(&card).text, text);
+            assert!(!check_gpu(&card).detail.contains("GB"), "{}", check_gpu(&card).detail);
+        }
+    }
+
+    /// A Proton older than the game needs, chosen in Settings, is used, and the row says so.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_runner_check_warns_of_an_old_proton() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let chosen = |version: &str| {
+            fs::create_dir_all(temp.path().join("files")).unwrap();
+            fs::write(temp.path().join("version"), version).unwrap();
+            fs::write(temp.path().join("proton"), "").unwrap();
+            fs::set_permissions(temp.path().join("proton"), fs::Permissions::from_mode(0o755)).unwrap();
+            let mut config = Config::default();
+            config.launch.linux_runner = "proton".to_owned();
+            config.paths.proton_path = temp.path().to_owned();
+            check_runner(&config)
+        };
+        let old = chosen("1785139158 proton-10.0-4b\n");
+        assert_eq!(old.status, Status::Warn);
+        assert!(old.fix.is_none(), "a download would not change the player's choice");
+        assert_eq!(old.expected.unwrap().vars["version"], "11");
+        assert_eq!(chosen("1796087067 GE-Proton11-16\n").status, Status::Ok);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_swap_and_max_map_count_checks_cover_all_states() {
+        let gib = |n: u64| n * (1u64 << 30);
+        let no_swap = crate::linux::SwapInfo { ram_bytes: gib(32), ..Default::default() };
+        let res = check_swap(&no_swap);
+        assert_eq!(res.status, Status::Bad);
+        assert_eq!(res.fix, Some("Create swapfile"));
+
+        let low_total = crate::linux::SwapInfo {
+            ram_bytes: gib(16),
+            swap_total_bytes: gib(8),
+            zram_bytes: gib(8),
+            ..Default::default()
+        };
+        assert_eq!(check_swap(&low_total).status, Status::Warn);
+
+        let strict = crate::linux::SwapInfo {
+            ram_bytes: gib(32),
+            swap_total_bytes: gib(32),
+            zram_bytes: gib(32),
+            overcommit_memory: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(check_swap(&strict).status, Status::Warn);
+
+        let ok = crate::linux::SwapInfo {
+            ram_bytes: gib(32),
+            swap_total_bytes: gib(48),
+            zram_bytes: gib(30),
+            disk_swap_bytes: gib(18),
+            overcommit_memory: Some(0),
+        };
+        assert_eq!(check_swap(&ok).status, Status::Ok);
+
+        assert_eq!(check_max_map_count(Some(65_530)).status, Status::Bad);
+        assert_eq!(check_max_map_count(Some(524_288)).status, Status::Warn);
+        assert_eq!(check_max_map_count(Some(1_048_576)).status, Status::Ok);
+        assert_eq!(check_max_map_count(None).status, Status::Info);
     }
 
     #[test]

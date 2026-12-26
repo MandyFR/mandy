@@ -6,7 +6,7 @@ import type { Notify, StoreNotice } from './notify'
 import { parseShadersEnd, type ShadersEnd } from './progress'
 import { reduceRun, type RunEvent, type RunState } from './run'
 import { acceptedForGood, acceptForGood, goneNotice, startQuestions, unmadeWhy, type StartQuestion } from './startCheck'
-import { messageOf } from '../util'
+import { messageOf, onLinux } from '../util'
 
 export interface RunDeps {
   commands: Pick<Commands, 'startProcess' | 'stopProcess'>
@@ -276,7 +276,8 @@ export class RunStore {
       return
     }
     if (this.#deps.updating?.()) {
-      this.#deps.notify({ tone: 'warn', title: t('play.notice.updating'), key: 'run.updating' })
+      const title = t(onLinux() ? 'play.notice.updating_on' : 'play.notice.updating')
+      this.#deps.notify({ tone: 'warn', title, key: 'run.updating' })
       return
     }
     this.#deps.withdraw?.(QUESTION)

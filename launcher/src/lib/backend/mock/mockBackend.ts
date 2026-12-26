@@ -234,6 +234,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     },
     pcChecks: () => Promise.resolve(scenario.checks),
     pcFix: (_config, id) => Promise.resolve(`Fixed ${id} (sample).`),
+    cancelPcFix: () => Promise.resolve(),
     loadSettings: () => Promise.resolve(settings),
     saveSettings: (_dataDir, changes) => {
       // As the file: a setting at its default is not in it.
@@ -248,7 +249,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     checkPath: () => Promise.resolve(),
     checkUpdate: () => (scenario.sitesSilent ? Promise.reject(scenario.sitesSilent) : Promise.resolve(scenario.update)),
     lookAtZip: (path) => Promise.resolve({ ...scenario.givenZip, path }),
-    installZip: () => Promise.resolve(),
+    installZip: () => Promise.resolve(null),
     teamMessage: () => Promise.resolve(scenario.message),
     openMessageLink: () => Promise.resolve(),
     installUpdate: () => {
@@ -493,6 +494,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     onLauncherStats: (h) => Promise.resolve(statsBus.on(h)),
     onPlaytimeChanged: () => Promise.resolve(() => {}),
     onSelfInstallProgress: () => Promise.resolve(() => {}),
+    onPcFixProgress: () => Promise.resolve(() => {}),
   }
 
   const window: WindowControls = {

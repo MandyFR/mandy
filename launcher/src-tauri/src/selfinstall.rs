@@ -41,6 +41,8 @@ pub const FOLDER_NAME: &str = "Mandy";
 const LEGACY_FOLDER_NAME: &str = "Mandy";
 /// The launcher's name in the release zip.
 pub const LAUNCHER_EXE: &str = "mandy-launcher.exe";
+#[cfg(not(windows))]
+pub const NATIVE_LAUNCHER: &str = "Mandy";
 pub(crate) const GAME_RUNTIME: &str = "leonida.exe";
 /// The release's folders: what they hold is copied and cleaned with them (still only names the updater takes).
 const RELEASE_FOLDERS: [&str; 3] = ["scripts", "licenses", "shader-replace"];
@@ -138,11 +140,14 @@ impl Places {
         temp_dirs.extend(["TEMP", "TMP"].into_iter().filter_map(env_dir));
         let sync_dirs = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"].into_iter().filter_map(env_dir).collect();
         let portable = exe.parent().is_some_and(|dir| dir.join("launcher-config.json").is_file());
+        #[cfg(windows)]
         let system_drive = env_dir("SystemDrive").map(|drive| {
             let mut root = drive.into_os_string();
             root.push("\\");
             PathBuf::from(root)
         });
+        #[cfg(not(windows))]
+        let system_drive = env_dir("HOME");
         let beside = exe.with_file_name(LAUNCHER_EXE);
         let beside = if same_dir(&beside, &exe) { None } else { file_version(&beside) };
         Ok(Self {
@@ -200,11 +205,16 @@ pub fn status(places: &Places) -> Status {
         return status(State::Installed, None);
     }
     if current_dir.join(GAME_RUNTIME).is_file() {
-        let named_as_released = places
-            .exe
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case(LAUNCHER_EXE));
+        let named_as_released = places.exe.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+            #[cfg(windows)]
+            {
+                name.eq_ignore_ascii_case(LAUNCHER_EXE)
+            }
+            #[cfg(not(windows))]
+            {
+                name.eq_ignore_ascii_case(LAUNCHER_EXE) || name.eq_ignore_ascii_case(NATIVE_LAUNCHER)
+            }
+        });
         return if named_as_released { status(State::Offer, Some(Mode::Copy)) } else { status(State::Skip, None) };
     }
     if places.temp_dirs.iter().any(|temp| is_within(&current_dir, temp)) {
@@ -280,9 +290,20 @@ pub(crate) fn file_numbers(file: &Path) -> Option<[u32; 4]> {
     Some([high >> 16, high & 0xffff, low >> 16, low & 0xffff])
 }
 
+/// The same numbers, read from the file's own version resource: a block named `VS_VERSION_INFO` (UTF-16), then, on a
+/// multiple of four bytes, the VS_FIXEDFILEINFO that Windows reads.
 #[cfg(not(windows))]
-pub(crate) fn file_numbers(_file: &Path) -> Option<[u32; 4]> {
-    None
+pub(crate) fn file_numbers(file: &Path) -> Option<[u32; 4]> {
+    let bytes = fs::read(file).ok()?;
+    if !bytes.starts_with(b"MZ") {
+        return None;
+    }
+    let name: Vec<u8> = "VS_VERSION_INFO\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let after = bytes.windows(name.len()).position(|part| part == name)? + name.len();
+    let fixed = after + bytes.get(after..after + 8)?.windows(4).position(|part| part == 0xfeef_04bd_u32.to_le_bytes())?;
+    let word = |at: usize| Some(u32::from_le_bytes(bytes.get(fixed + at..fixed + at + 4)?.try_into().ok()?));
+    let (high, low) = (word(8)?, word(12)?);
+    Some([high >> 16, high & 0xffff, low >> 16, low & 0xffff])
 }
 
 /// The install folder for a place the player chose: `<chosen>\Mandy` (a drive's root gives `X:\Mandy`), or the
@@ -340,7 +361,12 @@ pub fn drive_space(path: &Path) -> Option<(u64, u64)> {
     Some((free, total))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn drive_space(path: &Path) -> Option<(u64, u64)> {
+    crate::linux::statvfs_space(path)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn drive_space(_path: &Path) -> Option<(u64, u64)> {
     None
 }
@@ -371,7 +397,12 @@ pub fn fixed_drives() -> Vec<Drive> {
         .collect()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn fixed_drives() -> Vec<Drive> {
+    crate::linux::mounted_drives()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn fixed_drives() -> Vec<Drive> {
     Vec::new()
 }
@@ -438,7 +469,11 @@ pub fn file_digest(path: &Path) -> Result<(u64, String)> {
 /// Returns the files copied (relative).
 pub fn copy_release(from: &Path, to: &Path, progress: Progress<'_>) -> Result<Vec<PathBuf>> {
     let files = release_files_in(from)?;
-    for required in [LAUNCHER_EXE, GAME_RUNTIME] {
+    #[cfg(windows)]
+    let required_files = [LAUNCHER_EXE, GAME_RUNTIME];
+    #[cfg(not(windows))]
+    let required_files = [GAME_RUNTIME];
+    for required in required_files {
         ensure!(
             files.iter().any(|f| f == Path::new(required)),
             "{required} is missing beside the launcher: extract the whole zip again."
@@ -723,9 +758,12 @@ mod tests {
         let default = root.path().join("C").join("Mandy");
         unpacked(&default);
         assert_eq!(status(&places(&default.join(LAUNCHER_EXE), root.path())).state, State::Installed);
-        // The same folder written another way (case) is the same folder.
-        let upper = PathBuf::from(default.to_string_lossy().to_uppercase()).join(LAUNCHER_EXE);
-        assert_eq!(status(&places(&upper, root.path())).state, State::Installed);
+        // The same folder written another way (case) is the same folder on Windows.
+        #[cfg(windows)]
+        {
+            let upper = PathBuf::from(default.to_string_lossy().to_uppercase()).join(LAUNCHER_EXE);
+            assert_eq!(status(&places(&upper, root.path())).state, State::Installed);
+        }
 
         let chosen = root.path().join("D").join("Games").join("Mandy");
         unpacked(&chosen);
@@ -1414,5 +1452,50 @@ mod tests {
         let error = ensure_writable(&file.join("Mandy Launcher")).unwrap_err().to_string();
         assert!(error.contains("cannot write"), "{error}");
         ensure_writable(&root.path().join("ok").join("Mandy Launcher")).unwrap();
+    }
+
+    /// The version of a zip's launcher is read on Linux too, from the bytes Windows reads.
+    #[cfg(not(windows))]
+    #[test]
+    fn the_version_of_an_exe_is_read_without_windows() {
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("mandy-launcher.exe");
+        let mut bytes = b"MZ some code".to_vec();
+        bytes.extend("VS_VERSION_INFO\0".encode_utf16().flat_map(u16::to_le_bytes));
+        bytes.extend([0, 0]);
+        for word in [0xfeef_04bd_u32, 0x0001_0000, 0x0002_0002, 0x0001_0000] {
+            bytes.extend(word.to_le_bytes());
+        }
+        write(&exe, &bytes);
+        assert_eq!(file_version(&exe).as_deref(), Some("2.2.1"));
+        write(&exe, &bytes[..bytes.len() - 6]);
+        assert_eq!(file_version(&exe), None, "cut short");
+        write(&exe, &bytes[2..]);
+        assert_eq!(file_version(&exe), None, "no exe");
+        assert_eq!(file_version(&root.path().join("not there.exe")), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn linux_places_without_leonida_exe_offers_download_into_home_mandy() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home").join("user");
+        let bin = home.join("Downloads").join(NATIVE_LAUNCHER);
+        write(&bin, b"elf");
+        let places = Places {
+            beside: None,
+            exe: bin,
+            system_drive: Some(home.clone()),
+            drives: vec![Drive { root: home.clone(), free_bytes: 50 * 1024 * 1024 * 1024, total_bytes: 100 * 1024 * 1024 * 1024 }],
+            local_app_data: None,
+            temp_dirs: vec![root.path().join("tmp")],
+            sync_dirs: Vec::new(),
+            configured: None,
+            portable: false,
+        };
+        let s = status(&places);
+        assert_eq!(s.state, State::Offer);
+        assert_eq!(s.mode, Some(Mode::Download));
+        assert_eq!(s.default_dir, home.join(FOLDER_NAME));
     }
 }

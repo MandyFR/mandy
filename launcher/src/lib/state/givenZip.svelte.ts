@@ -20,6 +20,8 @@ export interface GivenZipDeps {
   config: () => Config
   /** Why nothing can be installed now (a game, the runtimes, an update), in the player's language; null when it can. */
   waits: () => string | null
+  /** The files are in, with this leonida.exe, and this launcher goes on (Linux). */
+  installed: (leonidaExe: string, version: string) => Promise<void>
   notify: Notify
 }
 
@@ -74,13 +76,16 @@ export class GivenZipStore {
     }
   }
 
-  /** After a good start the state stays `installing`: the launcher restarts. */
+  /** After a good start the state stays `installing` where the launcher restarts. On Linux it goes on. */
   async install(): Promise<void> {
     if (this.#state.kind !== 'asked' || this.#state.zip.origin === 'another' || this.#refused()) return
     const { zip } = this.#state
     this.#state = { kind: 'installing', zip }
     try {
-      await this.#deps.commands.installZip(zip.path, this.#deps.config().paths.leonidaExe)
+      const exe = await this.#deps.commands.installZip(zip.path, this.#deps.config().paths.leonidaExe)
+      if (exe === null) return
+      await this.#deps.installed(exe, zip.version)
+      this.#state = { kind: 'idle' }
     } catch (error) {
       this.#state = { kind: 'idle' }
       this.#fail(releaseError(error))

@@ -138,6 +138,8 @@ const defaultLaunch: LaunchOptions = {
   gameDisplay: 'last',
   gameDisplayName: '',
   advanced: '',
+  linuxRunner: 'auto',
+  useGamemode: false,
 }
 
 const sampleConfig: Config = {
@@ -147,6 +149,8 @@ const sampleConfig: Config = {
     dataDir: 'C:\\Example\\Data',
     cacheDir: 'C:\\Example\\Cache',
     shaderReplace: '',
+    winePrefix: '',
+    protonPath: '',
   },
   launch: defaultLaunch,
   theme: { preset: 'sunset', colors: {} },
@@ -206,7 +210,7 @@ const opening = (saves: SaveSource[], more: Partial<Scenario> = {}): Scenario =>
 
 const emptyConfig: Config = {
   ...sampleConfig,
-  paths: { gameDir: '', leonidaExe: '', dataDir: '', cacheDir: '', shaderReplace: '' },
+  paths: { gameDir: '', leonidaExe: '', dataDir: '', cacheDir: '', shaderReplace: '', winePrefix: '', protonPath: '' },
 }
 
 function bootstrap(config: Config, notice: string | null = null): Bootstrap {
