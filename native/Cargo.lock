@@ -119,6 +119,53 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
+name = "leonida-core"
+version = "2.2.1"
+dependencies = [
+ "anyhow",
+ "thiserror",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "leonida-formats"
+version = "2.2.1"
+dependencies = [
+ "fast-bcpack",
+ "tracing",
+]
+
+[[package]]
+name = "leonida-game"
+version = "2.2.1"
+dependencies = [
+ "leonida-core",
+ "leonida-formats",
+ "leonida-loader",
+ "memchr",
+ "thiserror",
+ "tracing",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
+name = "leonida-loader"
+version = "2.2.1"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "iced-x86",
+ "leonida-core",
+ "leonida-pe",
+ "leonida-tracy",
+ "thiserror",
+ "tracing",
+ "windows-sys",
+]
+
+[[package]]
 name = "leonida-native"
 version = "0.1.0"
 dependencies = [
@@ -168,6 +215,7 @@ dependencies = [
 name = "leonida-native-game"
 version = "0.1.0"
 dependencies = [
+ "leonida-game",
  "leonida-native-core",
  "leonida-native-formats",
  "leonida-native-loader",
@@ -229,6 +277,7 @@ name = "leonida-native-pc"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "leonida-core",
  "leonida-native-core",
  "leonida-native-deflate",
  "leonida-native-formats",
@@ -294,6 +343,18 @@ dependencies = [
  "tracy-client-sys",
  "windows-sys",
 ]
+
+[[package]]
+name = "leonida-pe"
+version = "2.2.1"
+dependencies = [
+ "object",
+ "thiserror",
+]
+
+[[package]]
+name = "leonida-tracy"
+version = "2.2.1"
 
 [[package]]
 name = "libc"

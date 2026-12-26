@@ -21,6 +21,11 @@ pub(crate) fn set_pace(refreshes: i32) {
     PACE.store(refreshes.clamp(-1, 64), Relaxed);
 }
 
+/// Presents wait for the screen here, evenly or not.
+pub(super) fn sees_to_it() -> bool {
+    PACE.load(Relaxed) != 0 || interval() != 0
+}
+
 /// Every present waits for so many refreshes; nothing: as `LEONIDA_NATIVE_VSYNC` has it.
 pub(crate) fn set_interval(refreshes: Option<u32>) {
     INTERVAL.store(refreshes.unwrap_or(0).min(4), Relaxed);

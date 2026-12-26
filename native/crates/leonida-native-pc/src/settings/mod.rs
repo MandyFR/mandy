@@ -117,6 +117,8 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         Target::Ours(Ours::SpeakerVolume) => part(text, 0.0, 8.0),
         Target::Exposure if word != "off" => text.parse().ok().filter(|v| (-2.0..=2.0).contains(v)),
         Target::HudScale => part(text, 0.5, 1.5),
+        // (Any number a filter takes, and for a colour its hue in degrees.)
+        Target::Filter(filter) => choice(of, text).flatten().map(|i| of.choices[i].value).or_else(|| crate::render::filter_value(filter, text)),
         Target::FrameWarpReach => text.trim_end_matches('°').trim().parse().ok().filter(|v| (0.5..=15.0).contains(v)),
         // (As a number: how many pictures there are then for each the engine makes.)
         Target::FrameGeneration if text.parse::<u32>().is_ok() => match text.parse().unwrap_or(0) {
@@ -130,6 +132,9 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
             (_, [letter @ b'a'..=b'o']) => Some(f64::from(letter - b'a' + 1)),
             _ => None,
         },
+        Target::HdrPaperWhite => text.parse().ok().filter(|v| (80.0..=500.0).contains(v)),
+        // (The usual engine's variable names the rules of its pacer; one of them is here.)
+        Target::FramePacer if word == "steady" => Some(1.0),
         Target::DisplayMode => match word.as_str() {
             "windowed" | "window" | "0" => Some(0.0),
             "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" | "1" => Some(1.0),
@@ -368,6 +373,7 @@ fn tell(o: &Opt) {
         Target::HudScale => crate::render::laid::set_radar_scale(value.unwrap_or(1.0) as f32),
         Target::Exposure => crate::render::laid::set_exposure(value.unwrap_or(0.0) as f32),
         Target::Warmth => crate::render::laid::set_warmth(value.unwrap_or(0.0) as f32),
+        Target::Filter(of) => crate::render::set_filter(of, value),
         // (Not here: the picture goes to the screen as the engine and the upscaler made it.)
         Target::NeuralRendering | Target::NeuralRenderingScale => {}
         Target::FrameGeneration => crate::render::generate::ask(value.unwrap_or(0.0) as u32),
@@ -380,6 +386,9 @@ fn tell(o: &Opt) {
         Target::CrowdDensity => engine::crowds::set_people(value.map(|v| v as f32)),
         Target::TrafficDensity => engine::crowds::set_cars(value.map(|v| v as f32)),
         Target::Hdr => crate::render::hdr::set(value == Some(1.0)),
+        Target::HdrPaperWhite => crate::render::hdr::set_white(value),
+        Target::FramePacer => crate::render::keep_even(value == Some(1.0)),
+        Target::Anisotropic16 => crate::render::samplers::set_finer(value != Some(0.0)),
         Target::Reflex => crate::render::reflex::set(value),
         Target::FrameWarp => crate::render::warp::ask(value == Some(1.0)),
         Target::FrameWarpReach => crate::render::warp::ask_reach(value),
@@ -1004,12 +1013,21 @@ mod tests {
             ("resolution", "2560x1440", Some(size(2560, 1440))),
             ("resolution", "2560x1441", None),
             ("hdr", "true", Some(1.0)),
+            ("hdr_paper_white", "203", Some(203.0)),
+            ("hdr_paper_white", "20", None),
+            ("frame_pacer", "steady", Some(1.0)),
             ("upscaler", "off", Some(0.0)),
             ("first_person", "1", Some(1.0)),
             ("exposure", "-0.3", Some(-0.3)),
             ("exposure", "+0.5", Some(0.5)),
             ("exposure", "off", Some(0.0)),
             ("exposure", "3", None),
+            ("color_saturation", "0.85", Some(0.85)),
+            ("color_saturation", "2", None),
+            ("color_warmth", "+0.4", Some(0.4)),
+            ("color_tint", "gold", Some(50.0)),
+            ("color_tint", "215", Some(215.0)),
+            ("color_grain", "off", Some(0.0)),
             ("hud_scale", "75%", Some(0.75)),
             ("hud_scale", "2", None),
             ("hud_placement", "Screen Edges", Some(1.0)),

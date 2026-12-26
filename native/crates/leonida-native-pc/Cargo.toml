@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The words of the usual engine's menu, which its files taken over here use.
+leonida-core = { path = "../../../crates/leonida-core" }
 blake3.workspace = true
 leonida-native-input.workspace = true
 leonida-native-sound.workspace = true

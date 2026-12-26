@@ -84,6 +84,8 @@ mod objects;
 mod on256;
 pub(crate) mod idle;
 mod pace;
+#[allow(unused_imports, reason = "the line is for the menu")]
+pub(crate) use pace::{even_line, keep_even};
 mod passes;
 pub mod pictures;
 mod present;
@@ -150,6 +152,8 @@ pub(crate) fn choose_card(which: Option<usize>) {
 }
 
 pub(crate) use canvas::{meant_for, stretches};
+#[allow(unused_imports, reason = "the line and the picture before them are for the menu")]
+pub(crate) use screen::{filter_value, filters_line, set_filter, show_before_filters};
 pub(crate) use prepare::{ANEW, begins_again, set_threads as set_compile_threads};
 
 /// How far the engine's bars above and below its scenes are in is known from here on.

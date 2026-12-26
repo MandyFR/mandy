@@ -48,6 +48,8 @@ pub enum Target {
     Exposure,
     /// How warm the finished picture is under the interface: -1 (blue) to 1 (yellow).
     Warmth,
+    /// A filter of the finished picture under the interface, as the usual engine has it (`leonida_gpu::color`): all are off if nothing is chosen.
+    Filter(Color),
     /// Where the radar lies on a picture wider than the interface: 0 in the interface's corner, 1 in the picture's.
     HudPlacement,
     /// How large the radar is: 0.5 to 1.5 of its usual size.
@@ -109,6 +111,12 @@ pub enum Target {
     DisplayMode,
     /// HDR10 output (`leonida_native_gpu::hdr::ask_hdr`): 0 off (SDR), 1 on (HDR10).
     Hdr,
+    /// How bright the interface, the menus and the panels are on such a screen, in nits.
+    HdrPaperWhite,
+    /// Frames that come slower than the limit are shown at even intervals, by the usual engine's pacer (`leonida_gpu::frame`): 0 off, 1 on.
+    FramePacer,
+    /// Surfaces seen at a slant are read with up to 16 texels: 0 as the title asks, 1 so.
+    Anisotropic16,
     /// Composite draw distance scale (`object_detail_distance`, `grass_lod`, and inverse
     /// `small_cull_threshold` for `< 100%`) applied dynamically to un-overridden fields.
     DrawScale,
@@ -174,6 +182,7 @@ impl Target {
             Target::Sharpening => Some("0.2"),
             Target::Exposure => Some("0.0 EV"),
             Target::Warmth => Some("0%"),
+            Target::Filter(of) => leonida_game::settings::Target::Color(of).layer_default(),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::RayReconstruction | Target::Fsr4Int8 => Some("off"),
@@ -201,6 +210,10 @@ impl Target {
             Target::WeatherLook => Some("game"),
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
+            Target::HdrPaperWhite => Some("150"),
+            // (On with the usual engine; here nobody has measured it.)
+            Target::FramePacer => Some("off"),
+            Target::Anisotropic16 => Some("on"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
             Target::PanelSide => Some("left"),
             Target::Ours(ours) => Some(ours.usual()),
@@ -220,6 +233,7 @@ impl Target {
             | Target::Sharpening
             | Target::Exposure
             | Target::Warmth
+            | Target::Filter(_)
             | Target::HudPlacement
             | Target::HudScale
             | Target::NvapiCvv
@@ -245,6 +259,9 @@ impl Target {
             | Target::WeatherLook
             | Target::DisplayMode
             | Target::Hdr
+            | Target::HdrPaperWhite
+            | Target::FramePacer
+            | Target::Anisotropic16
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
@@ -434,14 +451,11 @@ pub enum Page {
     Untested,
 }
 
-/// One value offered: its text in the file and the menu, and the number
-/// stored (as the field's kind; for one of the layer's own options, as its
-/// [`Target`] says).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Choice {
-    pub text: &'static str,
-    pub value: f64,
-}
+/// One value offered, as the usual engine has it: its text in the file and the menu, and the number stored (as the field's kind; for one of the layer's
+/// own options, as its [`Target`] says).
+pub use leonida_game::settings::Choice;
+/// A filter of the finished picture: the usual engine's.
+pub use leonida_game::settings::Color;
 
 /// One option of the file and the menu.
 #[derive(Debug, Clone, Copy)]
@@ -588,6 +602,30 @@ const fn ours(key: &'static str, label: &'static str, about: &'static str, what:
     Setting { key, page: Page::Picture, label, about, target: Target::Ours(what), choices, when, env }
 }
 
+/// An option that is the usual engine's in every word and value (`leonida_game::settings`), and its variable; what becomes of it here is `target`'s.
+const fn usual(key: &'static str, target: Target, when: When) -> Setting {
+    let all = leonida_game::settings::SETTINGS;
+    let mut i = 0;
+    while !same(all[i].key, key) {
+        i += 1;
+    }
+    let of = &all[i];
+    Setting { key, page: Page::Picture, label: of.label, about: of.about, target, choices: of.choices, when, env: of.env }
+}
+
+const fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut i = 0;
+    while i < a.len() && i < b.len() && a[i] == b[i] {
+        i += 1;
+    }
+    i == a.len() && i == b.len()
+}
+
+const fn filter(key: &'static str, of: Color) -> Setting {
+    usual(key, Target::Filter(of), When::Now)
+}
+
 /// Keys of options renamed so that the file's key spells the menu's label
 /// (old key, current key). A settings file with an old key still loads: the
 /// line is read, and saved again, under the current key.
@@ -720,6 +758,10 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Start("the title queries HDR capability once at startup"),
         env: Some("LEONIDA_NATIVE_HDR"),
     },
+    usual("hdr_brightness", field(0x474, Kind::U32), When::Now),
+    usual("hdr_peak_brightness", field(0x484, Kind::U32), When::Now),
+    usual("hdr_black_level", field(0x488, Kind::U32), When::Now),
+    usual("hdr_paper_white", Target::HdrPaperWhite, When::Now),
     Setting {
         key: "frame_rate",
         page: Page::Picture,
@@ -736,6 +778,7 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("LEONIDA_NATIVE_FRAME_RATE"),
     },
+    usual("frame_pacer", Target::FramePacer, When::Now),
     Setting {
         key: "upscaler",
         page: Page::Picture,
@@ -937,6 +980,21 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("LEONIDA_NATIVE_EXPOSURE"),
     },
+    filter("color_cine", Color::Cine),
+    filter("color_saturation", Color::Saturation),
+    filter("color_contrast", Color::Contrast),
+    filter("color_warmth", Color::Warmth),
+    filter("color_tint", Color::TintHue),
+    filter("color_tint_strength", Color::TintStrength),
+    filter("color_two_strip", Color::TwoStrip),
+    filter("color_shadow_tint", Color::ShadowHue),
+    filter("color_light_tint", Color::LightHue),
+    filter("color_split", Color::Split),
+    filter("color_neutral_greys", Color::NeutralGreys),
+    filter("color_clarity", Color::Clarity),
+    filter("color_sharpness", Color::Sharpness),
+    filter("color_grain", Color::Grain),
+    filter("color_vignette", Color::Vignette),
     Setting {
         key: "frame_generation",
         page: Page::Picture,
@@ -1255,6 +1313,7 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Start("the title makes its samplers when it starts"),
         env: Some("LEONIDA_NATIVE_MIP_BIAS"),
     },
+    usual("anisotropic_16", Target::Anisotropic16, When::Start("the game makes its samplers as it starts")),
     Setting {
         key: "darkening_strength",
         page: Page::Picture,

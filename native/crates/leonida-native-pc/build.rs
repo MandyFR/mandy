@@ -5,6 +5,73 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+/// The usual engine's filters of the finished picture, as they stand there: for the text of their program ([`filters`]).
+#[allow(dead_code)]
+#[path = "../../../crates/leonida-gpu/src/color.rs"]
+mod color;
+#[allow(dead_code)]
+#[path = "../../../crates/leonida-gpu/src/finish.rs"]
+mod finish;
+/// What they ask of the rest of that engine, which nobody calls here.
+#[allow(dead_code)]
+mod hdr {
+    pub fn hdr_active() -> bool {
+        false
+    }
+}
+extern crate self as leonida_core;
+#[allow(dead_code)]
+pub mod i18n {
+    pub fn format(_: &str, _: &[&str]) -> String {
+        String::new()
+    }
+}
+
+/// Files of the usual engine that are parts of this one too, without their tests, which are of that engine. `src/classic.rs` has them in by their names.
+const CLASSIC: &[&str] = &["color.rs", "finish.rs", "frame/pacer.rs", "frame/steady/control.rs"];
+
+/// Their modules, which are those of the usual engine; `<...>` is where the files are, `[...]` this crate's own `src/classic`. (A path of a module may be
+/// made of nothing.)
+const CLASSIC_MODULES: &str = r##"
+#[path = "<color.rs>"]
+pub mod color;
+#[path = "<finish.rs>"]
+pub mod finish;
+pub mod frame {
+    #[path = "<frame/pacer.rs>"]
+    pub mod pacer;
+    pub mod steady {
+        #[path = "<frame/steady/control.rs>"]
+        mod control;
+        include!("[steady.rs]");
+    }
+}
+"##;
+
+/// Puts them beside what else is made here. What they say of their own crate is of [`src/classic.rs`] here.
+fn classic(out: &Path) {
+    let from = Path::new("../../../crates/leonida-gpu/src");
+    let to = out.join("classic");
+    for file in CLASSIC {
+        let path = from.join(file);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let source = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())).replace('\r', "");
+        let tests = source.rfind("\n#[cfg(test)]\nmod tests").unwrap_or(source.len());
+        let to = to.join(file);
+        std::fs::create_dir_all(to.parent().expect("a folder")).expect("a folder for the usual engine's files");
+        std::fs::write(to, source[..tests].replace("crate::", "crate::classic::")).expect("a file of the usual engine's");
+    }
+    let slashes = |path: &Path| path.display().to_string().replace('\\', "/");
+    let own = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it")).join("src/classic");
+    let modules = CLASSIC_MODULES.replace("\"<", &format!("\"{}/", slashes(&to))).replace("\"[", &format!("\"{}/", slashes(&own))).replace(">\"", "\"").replace("]\")", "\")");
+    std::fs::write(to.join("modules.rs"), modules).expect("writing modules.rs");
+}
+
+/// The text of the filters' program, for `shaders/finished.hlsl`.
+fn filters(out: &Path) {
+    std::fs::write(out.join("filters.hlsl"), format!("{}{}", color::HLSL, finish::hlsl())).expect("writing filters.hlsl");
+}
+
 /// Each program: its name, its source, the kind, where it begins, and what else it is compiled with.
 const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("cas", "cas", "cs_6_0", "main", &[]),
@@ -54,6 +121,7 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("screen_corner", "screen", "vs_6_6", "corner", &[]),
     ("screen_texel", "screen", "ps_6_6", "texel", &[]),
     ("screen_pane", "screen", "ps_6_6", "pane", &[]),
+    ("screen_finished", "finished", "ps_6_6", "finished_texel", &["-HV", "2018"]),
     ("sheet_range", "sheet", "cs_6_6", "range", &[]),
     ("sheet_tile", "sheet", "cs_6_6", "tile", &[]),
     ("stretch", "stretch", "cs_6_0", "main", &[]),
@@ -86,7 +154,9 @@ fn programs(out: &Path) {
                     let run = Command::new(&dxc)
                         .args(["-nologo", "-T", kind, "-E", begins])
                         .args(*more)
-                        .args(["-I", "shaders/programs", "-Fo"])
+                        .args(["-I", "shaders/programs", "-I"])
+                        .arg(out)
+                        .arg("-Fo")
                         .arg(out.join(format!("{name}.dxil")))
                         .arg(format!("shaders/{source}.hlsl"))
                         .output();
@@ -125,6 +195,8 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=build.rs");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets it"));
+    classic(&out);
+    filters(&out);
     programs(&out);
     usual(&out);
 }

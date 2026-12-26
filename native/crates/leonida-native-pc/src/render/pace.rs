@@ -4,12 +4,19 @@
 //! goes on without, and the turn of the screen's picture, for which it does wait before each present. That holds it to its rate. Here one clock
 //! stands for all of them. It ticks once in the length of a frame, counted from its start, so that being late once does not add up; and an event
 //! happens once a tick, so no two waits for the same one end on one tick.
+//!
+//! Frames that take longer than a tick are let go as they come, unevenly. If the player wants it (`frame_pacer`), one that is early waits longer then,
+//! by the usual engine's rules ([`crate::classic`], `frame`).
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::classic::frame::steady::{self, Even};
+
 /// What a wait of the engine's is for: that one counts its frames.
 const FRAME: u32 = 0;
+/// And the one before each present.
+const TURN: usize = 2;
 /// The engine begins its frame although the wait's time was up.
 const BEGINS_ANYWAY: u32 = 2;
 /// The shortest frame the engine asks for.
@@ -59,9 +66,33 @@ impl Clock {
     }
 }
 
+/// The player wants frames at even intervals where they come slower than the limit.
+pub(crate) fn keep_even(on: bool) {
+    steady::ask(on);
+}
+
+/// What comes of it now, for the menu.
+pub(crate) fn even_line() -> String {
+    steady::status()
+}
+
+/// Whether frames are held for that: not where somebody else sees to their times.
+fn evens() -> bool {
+    if !steady::on() {
+        return false;
+    }
+    let others = super::generate::makes() || super::refresh::sees_to_it() || super::idle::rests();
+    if others {
+        steady::stands_aside();
+    }
+    !others
+}
+
 /// See the module.
 pub(super) struct Pace {
     clock: Mutex<Clock>,
+    /// What holds early frames, while it does.
+    even: Mutex<Option<Even>>,
     /// The most frames a second there are to be.
     cap: fn() -> Option<u32>,
     /// Is told that a frame begins, with the length it should have, and says its number.
@@ -73,7 +104,7 @@ pub(super) struct Pace {
 impl Pace {
     pub(super) fn new(cap: fn() -> Option<u32>, begins: fn(Duration) -> u64) -> Pace {
         let clock = Clock { asked: SIXTIETH, every: SIXTIETH, since: Instant::now(), first: 0, last: [0; 3] };
-        Pace { clock: Mutex::new(clock), cap, begins, counts: Default::default() }
+        Pace { clock: Mutex::new(clock), even: Mutex::default(), cap, begins, counts: Default::default() }
     }
 
     fn clock(&self) -> std::sync::MutexGuard<'_, Clock> {
@@ -108,8 +139,22 @@ impl Pace {
             (tick, left, every)
         };
         let came = left <= limit;
-        let slept = left.min(limit);
+        // (A present's turn that comes, waited for longer than a tick.)
+        let holds = place == TURN && came && limit >= every;
+        let mut even = holds.then(|| self.even.lock().unwrap_or_else(PoisonError::into_inner));
+        let hold = even.as_deref_mut().map_or(Duration::ZERO, |even| {
+            if evens() {
+                return even.get_or_insert_default().arrived(Instant::now(), every);
+            }
+            *even = None;
+            Duration::ZERO
+        });
+        let slept = left.max(hold).min(limit);
         sleep(slept);
+        if let Some(even) = even.as_deref_mut().and_then(Option::as_mut) {
+            even.released(Instant::now());
+        }
+        drop(even);
         if came {
             let mut c = self.clock();
             c.last[place] = c.last[place].max(tick);
@@ -192,6 +237,28 @@ mod tests {
         c.set(20 * MS, start + 50 * MS);
         assert_eq!(c.next(2, ever, start + 55 * MS), (4, 15 * MS));
         assert_eq!(c.next(0, ever, start + 55 * MS), (3, Duration::ZERO));
+    }
+
+    /// Frames that are ready after 18 and 34 ms in turn, with one of 16 allowed: held, they are shown every 26 or so, and hardly any later in all.
+    #[test]
+    fn early_frames_are_held_to_even_intervals() {
+        let start = Instant::now();
+        let mut even = Even::default();
+        let (mut now, mut shown) = (start, Vec::new());
+        for n in 0..600u32 {
+            // (The next frame is made while this one waits: half of it is.)
+            let ready = now + if n % 2 == 0 { 18 * MS } else { 34 * MS };
+            let held = even.arrived(ready, Duration::from_micros(16_667));
+            let made_meanwhile = held / 2;
+            now = ready + held;
+            even.released(now);
+            shown.push(now);
+            now -= made_meanwhile;
+        }
+        let gaps: Vec<_> = shown.windows(2).map(|w| (w[1] - w[0]).as_secs_f64() * 1000.0).collect();
+        let uneven = |gaps: &[f64]| gaps.windows(2).map(|w| (w[1] - w[0]).abs()).sum::<f64>() / (gaps.len() - 1) as f64;
+        let (first, last) = (uneven(&gaps[..25]), uneven(&gaps[400..]));
+        assert!(first > 12.0 && last < first / 2.0, "{first} {last}");
     }
 
     #[test]

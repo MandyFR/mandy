@@ -172,6 +172,11 @@ pub(super) fn to_a_frame() -> u32 {
     if super::streamline::live() { super::streamline::generated() } else { wanted().unwrap_or(0) }
 }
 
+/// Whether any are made now.
+pub(crate) fn makes() -> bool {
+    to_a_frame() > 0
+}
+
 /// How many Streamline is to make to each frame, where it is the one who does ([`super::streamline`]).
 pub(super) fn asked_of_streamline() -> u32 {
     let count = ASKED.load(Relaxed);
