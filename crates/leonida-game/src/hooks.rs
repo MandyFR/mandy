@@ -3557,7 +3557,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         route: Function { rva: 0x22B_EE30, entry: Code::new(16, 0xc879_18f4_aeb0_b0ef), rip_relative: &[] },
         // Three pushes; sub rsp, 40h.
         text: Function { rva: 0x375_D280, entry: Code::new(7, 0xe38b_d9e4_3fe7_9752), rip_relative: &[] },
-        copy_node: Function { rva: 0x407_86E0, entry: Code::new(329, 0xff29_6873_043e_853e), rip_relative: &[] },
+        // (Up to its first word of the thread's own, which the loader writes its own way before this is compared.)
+        copy_node: Function { rva: 0x407_86E0, entry: Code::new(52, 0x0ee6_aa3a_ea27_8535), rip_relative: &[] },
         put_after: Function { rva: 0x4FB_59E0, entry: Code::new(80, 0x576c_c5bb_f0b1_7268), rip_relative: &[] },
         as_container: Function { rva: 0x59_3240, entry: Code::new(52, 0xf658_470e_00d2_8b96), rip_relative: &[] },
         attribute: Function { rva: 0x44_FDF0, entry: Code::new(5, 0x1cfb_35da_d2c0_003c), rip_relative: &[] },
