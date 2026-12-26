@@ -109,7 +109,8 @@ fn a_setting_that_waits_says_so_in_the_launcher() {
             "depth_of_field",
             "heat_haze",
             "picture_preset",
-            "nvapi_cvv"
+            "nvapi_cvv",
+            "ultimate_edition"
         ]
     );
     for (language, all, words) in &languages("launcher/src/lib/i18n/locales") {

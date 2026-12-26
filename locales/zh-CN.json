@@ -1016,6 +1016,8 @@
         "setting.timecycle_quality.label": "昼夜效果品质",
         "setting.trainer.about": "{0} 打开菜单，可传送、召唤载具或更改天气。游戏中开启时，部分功能需下次启动生效。",
         "setting.trainer.label": "修改器菜单 ({0})",
+        "setting.ultimate_edition.about": "供拥有 Ultimate Edition 或其升级包的玩家使用：游戏会视为你已拥有。下次启动时生效。",
+        "setting.ultimate_edition.label": "Ultimate Edition",
         "setting.transfer_queues_enabled.about": "允许游戏使用传输队列。",
         "setting.transfer_queues_enabled.label": "传输队列",
         "setting.tree_quality.about": "树木的精细程度。",

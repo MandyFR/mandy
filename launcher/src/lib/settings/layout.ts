@@ -286,6 +286,8 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         hint: 'settings.paths.skipIntro.hint',
       }),
       row('trainer', setting('trainer'), 'switch'),
+      // The add-on of the Ultimate Edition, for those who own it: nothing offline can tell, so it is theirs to say.
+      row('ultimate_edition', setting('ultimate_edition'), 'switch'),
     ]),
     section('driver', 'settings.paths.section.driver', [
       own('nvProfile', action('nvProfile'), 'button', {

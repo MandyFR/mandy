@@ -151,8 +151,10 @@ describe('the rows', () => {
     expect(inGame.map((r) => [r.id, r.source, r.control])).toEqual([
       ['skipIntro', { kind: 'f1', key: 'skip_intro' }, 'switch'],
       ['trainer', { kind: 'setting', key: 'trainer' }, 'switch'],
+      ['ultimate_edition', { kind: 'setting', key: 'ultimate_edition' }, 'switch'],
     ])
     expect(definitionKeys).toContain('trainer')
+    expect(definitionKeys).toContain('ultimate_edition')
     expect(rust).toMatch(/Target::Trainer => Some\("off"\)/)
   })
   test('the detail of textures is with the picture’s quality, seen without scrolling: it is what 8 GB cards lower', () => {
