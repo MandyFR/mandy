@@ -565,6 +565,46 @@ async fn install_mod(app: AppHandle, state: State<'_, Launcher>, leonida_exe: Pa
     .map_err(|error| error.to_string())?
 }
 
+/// What a mod the player brings from elsewhere is, before anything of it is written (`mods/import.rs`).
+#[tauri::command]
+async fn look_at_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, paths: Vec<PathBuf>) -> Reply<mods::import::Answer> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            ensure_mods_free(&state)?;
+            let exe_dir = process::runtime_dir(&leonida_exe)?;
+            mods::import::look(&paths, &mods::import::Around::new(&mods::mods_dir(&exe_dir), &exe_dir, mods::catalogue()?))
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Puts the mod looked at last in the mods folder, if it is still what was shown (`digest`).
+#[tauri::command]
+async fn import_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, digest: String) -> Reply<mods::Outcome> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply(mod_operation(&state, &leonida_exe, |dir| {
+            let exe_dir = process::runtime_dir(&leonida_exe)?;
+            mods::import::import(&digest, &mods::import::Around::new(dir, &exe_dir, mods::catalogue()?))
+        }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Hands a mod the player put in the folder by hand to the launcher (`mods::import::adopt`).
+#[tauri::command]
+async fn adopt_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, files: Vec<String>) -> Reply<mods::Outcome> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply(mod_operation(&state, &leonida_exe, |dir| mods::import::adopt(&files, dir).map(|()| Vec::new())))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// Removes what the launcher wrote for a mod (`mods::remove`).
 #[tauri::command]
 async fn remove_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, id: String) -> Reply<mods::Outcome> {
@@ -1558,6 +1598,9 @@ fn main() {
             mods_status,
             install_mod,
             remove_mod,
+            look_at_mod,
+            import_mod,
+            adopt_mod,
             open_mod_page,
             check_mod_release,
             game_displays,

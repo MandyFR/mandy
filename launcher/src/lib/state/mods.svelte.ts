@@ -17,7 +17,15 @@ import { refusal } from './refusal'
 export interface ModsDeps {
   commands: Pick<
     Commands,
-    'modsStatus' | 'installMod' | 'removeMod' | 'openModPage' | 'checkModRelease' | 'switchMods' | 'modProfile'
+    | 'modsStatus'
+    | 'installMod'
+    | 'removeMod'
+    | 'importMod'
+    | 'adoptMod'
+    | 'openModPage'
+    | 'checkModRelease'
+    | 'switchMods'
+    | 'modProfile'
   >
   events: Pick<Events, 'onModProgress'>
   config: () => Config
@@ -133,8 +141,25 @@ export class ModsStore {
     }
   }
 
+  /** Puts the mod the player was shown (`ModImportStore`) in the folder; `false` when it could not be done. */
+  async import(name: string, digest: string): Promise<boolean> {
+    return this.#change('', (exe) => this.#deps.commands.importMod(exe, digest), {
+      done: t('mods.import.done', { name }),
+      failed: t('mods.import.failed', { name }),
+    })
+  }
+
+  /** The mod `name`, which the player put there by hand (`files`), is the launcher's from now on. */
+  async adopt(name: string, files: string[]): Promise<void> {
+    await this.#change('', (exe) => this.#deps.commands.adoptMod(exe, files), {
+      done: t('mods.import.adopted', { name }),
+      body: t('mods.import.adopted_body'),
+      failed: t('mods.import.adopt_failed', { name }),
+    })
+  }
+
   async remove(id: string): Promise<void> {
-    const mod = this.#report?.mods.find((m) => m.id === id)
+    const mod = [...(this.#report?.mods ?? []), ...(this.#report?.imported ?? [])].find((m) => m.id === id)
     if (!mod) return
     await this.#change(id, (exe) => this.#deps.commands.removeMod(exe, id), {
       done: t('mods.notice.removed', { name: mod.name }),
@@ -190,7 +215,7 @@ export class ModsStore {
   async #change(
     id: string,
     work: (leonidaExe: string) => Promise<ModsOutcome>,
-    notices: { done?: string; failed: string },
+    notices: { done?: string; body?: string; failed: string },
   ): Promise<boolean> {
     if (this.blocked !== null) return false
     const leonidaExe = this.#deps.config().paths.leonidaExe
@@ -209,7 +234,7 @@ export class ModsStore {
         this.#deps.notify(
           outcome.kept.length > 0
             ? { tone: 'info', title: notices.done, body: t('mods.notice.kept', { files: outcome.kept.join(', ') }) }
-            : { tone: 'info', title: notices.done },
+            : { tone: 'info', title: notices.done, ...(notices.body ? { body: notices.body } : {}) },
         )
       }
     } catch (error) {

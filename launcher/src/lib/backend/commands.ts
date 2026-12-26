@@ -10,6 +10,7 @@ import type {
   Hardware,
   LauncherStats,
   GameDisplay,
+  ModAnswer,
   ModProfileAction,
   ModRelease,
   ModsOutcome,
@@ -81,6 +82,9 @@ export const COMMAND_NAMES: readonly string[] = [
   'mods_status',
   'install_mod',
   'remove_mod',
+  'look_at_mod',
+  'import_mod',
+  'adopt_mod',
   'open_mod_page',
   'check_mod_release',
   'game_displays',
@@ -159,6 +163,12 @@ export interface Commands {
   installMod(leonidaExe: string, id: string): Promise<ModsOutcome>
   /** Removes the files the launcher wrote for a mod. */
   removeMod(leonidaExe: string, id: string): Promise<ModsOutcome>
+  /** What a mod the player brings is (a file, a folder or a zip), or why it cannot be imported; nothing is written. */
+  lookAtMod(leonidaExe: string, paths: string[]): Promise<ModAnswer>
+  /** Puts the mod looked at last in the mods folder, if it is still what was shown under `digest`. */
+  importMod(leonidaExe: string, digest: string): Promise<ModsOutcome>
+  /** Hands a mod the player put in the folder by hand to the launcher (its `.dll` or `.asi` files). */
+  adoptMod(leonidaExe: string, files: string[]): Promise<ModsOutcome>
   /** Opens the mod's official repository in the browser. */
   openModPage(id: string): Promise<void>
   /** The tag of the latest release in a mod's repository: only that repository's host is asked. */
@@ -257,6 +267,9 @@ export function createCommands(invoke: InvokeFn): Commands {
     modsStatus: (leonidaExe) => call('mods_status', { leonidaExe }),
     installMod: (leonidaExe, id) => call('install_mod', { leonidaExe, id }),
     removeMod: (leonidaExe, id) => call('remove_mod', { leonidaExe, id }),
+    lookAtMod: (leonidaExe, paths) => call('look_at_mod', { leonidaExe, paths }),
+    importMod: (leonidaExe, digest) => call('import_mod', { leonidaExe, digest }),
+    adoptMod: (leonidaExe, files) => call('adopt_mod', { leonidaExe, files }),
     openModPage: (id) => call('open_mod_page', { id }),
     checkModRelease: (leonidaExe, id) => call('check_mod_release', { leonidaExe, id }),
     gameDisplays: () => call('game_displays'),

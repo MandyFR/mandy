@@ -1,5 +1,5 @@
 import catalogue from '../../../../src-tauri/catalogue/mods.json'
-import type { ModClash, ModKind, ModStatus, ModTexts, ModWaits, ModsReport, OwnKeyUse } from '../types'
+import type { ModAnswer, ModClash, ModKind, ModStatus, ModTexts, ModWaits, ModsReport, OwnKeyUse } from '../types'
 
 const text = (en: string): ModTexts => ({ en, fr: en, de: en, es: en, pt: en, ru: en })
 
@@ -102,9 +102,50 @@ export function sampleMods(): ModsReport {
         files: ['SampleCoop.dll'],
       },
     ],
+    imported: [
+      {
+        id: 'import-sample-lights',
+        name: 'Sample lights',
+        version: '1.4',
+        from: 'sample-lights.zip',
+        size: 48_640,
+        files: ['sample_lights/mod.json'],
+        off: false,
+        changed: [],
+        needs: [],
+        missingNeeds: [],
+      },
+    ],
     others: [{ name: 'MyOwnMod.asi', enabled: true, size: 184_320, conflict: false }],
     profiles: { active: 'Default', saved: ['Photos'], pending: false },
   }
+}
+
+/** What the mock finds in what is given: a mod, or for a name with "refused" one that runs on a mod that is missing. */
+export function lookAt(path: string, folder: string): ModAnswer {
+  const from = path.split(/[\\/]/).pop()!
+  const name = from.replace(/\.[^.]+$/, '')
+  if (/refused/i.test(from)) {
+    const listed = { id: 'sample-road', name: 'Sample road' }
+    return { kind: 'refused', refusal: { why: 'host', file: 'SampleRoad.dll', owner: null, listed } }
+  }
+  const look = {
+    name,
+    version: '1.2.0',
+    from,
+    folder,
+    files: [
+      { to: `${name}.asi`, size: 312_320, change: 'new' as const },
+      { to: `${name}.ini`, size: 1_310, change: 'new' as const },
+      { to: `${name}/textures/arrow.dds`, size: 87_536, change: 'new' as const },
+      { to: `${name}/textures/dial.dds`, size: 349_680, change: 'new' as const },
+    ],
+    left: ['README.md', 'LICENSE.txt'],
+    replaces: null,
+    listed: null,
+    digest: name,
+  }
+  return { kind: 'ready', look }
 }
 
 /** What each mod lacks, once a mod it runs on came, left, or was turned on or off. */
@@ -147,6 +188,7 @@ export function catalogueMods(which: 'catalogue' | 'installed'): ModsReport {
     (keys ?? []).flatMap((key) => (OURS[key] ? [{ key, ours: OURS[key], with: null }] : []))
   return {
     ...sampleMods(),
+    imported: [],
     others: [],
     profiles: { active: 'Default', saved: [], pending: false },
     mods: settle(

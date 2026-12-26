@@ -12,6 +12,7 @@ import { FirstSteps } from './firstSteps.svelte'
 import { GameFilesStore } from './gamefiles.svelte'
 import { GivenZipStore } from './givenZip.svelte'
 import { Flag, Loaded } from './loaded.svelte'
+import { ModImportStore } from './modImport.svelte'
 import { ModsStore } from './mods.svelte'
 import { Motion, createMotionEnv, type MotionEnv } from './motion.svelte'
 import { NoticeStore } from './notices.svelte'
@@ -44,6 +45,8 @@ export interface Stores {
   runtimes: RuntimesStore
   /** The Mods page: the catalogue and the mods folder. */
   mods: ModsStore
+  /** A mod the player brings from elsewhere. */
+  modImport: ModImportStore
   saves: SavesStore
   /** The first start's install in Mandy's own folder (the box before anything else). */
   selfInstall: SelfInstallStore
@@ -236,6 +239,16 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     notify,
   })
 
+  const modImport = new ModImportStore({
+    commands,
+    dialogs,
+    config,
+    mods,
+    // A zip of Mandy dropped on the Mods page is still an update.
+    mandy: (paths) => void givenZip.look(paths),
+    notify,
+  })
+
   const motion = new Motion(
     options.motionEnv ?? createMotionEnv(backend.window, () => commands.windowIsForeground()),
     () => run.state.kind === 'starting' || run.state.kind === 'playing',
@@ -268,6 +281,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     gamefiles: new GameFilesStore({ commands, events, config }),
     runtimes,
     mods,
+    modImport,
     saves,
     selfInstall: new SelfInstallStore(
       {
