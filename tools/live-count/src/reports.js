@@ -415,12 +415,13 @@ function reportIn(content) {
   return { version, reply, said: blocks.find(block => block !== pc) ?? '', pc }
 }
 
-/** Where we are with a report: the forum's tags, and what stands before the post's title. `In dev` is corrected here and
- *  comes with an update, `Fixed` is in one that is out, `Answered` needed none. */
+/** Where we are with a report: the forum's tags, and what stands before the post's title. `Looking into it`: the
+ *  cause is searched; `In dev`: it is being corrected; `Fixed`: it is, and comes with the next update; `Answered`: there was
+ *  nothing to correct. */
 export const STATES = { 'Looking into it': '', 'In dev': '🛠️ ', Fixed: '✅ ', Answered: '✅ ' }
 
-/** What our answer makes of a report, by its own words, where it is not said: what we call fixed is still to come out. */
-export const stateOf = say => (/\bfixed\b|\bfrom \d+\.\d+\.\d+ on\b/i.test(say) ? 'In dev' : 'Answered')
+/** What our answer makes of a report, by its own words, where it is not said. */
+export const stateOf = say => (/\bfixed\b|\bfrom \d+\.\d+\.\d+ on\b/i.test(say) ? 'Fixed' : 'Answered')
 
 /** Words somebody sent, as they are: a link is shown, not to be followed, and Discord makes nothing of the rest. */
 const asIs = text => text.split(/(\b[a-z][a-z0-9+.-]*:\/\/\S+)/i).map((part, i) => (i % 2 ? `\`${part}\`` : part.replace(/[\\*_~|>#[\]()<:@-]/g, '\\$&'))).join('')
