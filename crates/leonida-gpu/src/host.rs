@@ -4746,9 +4746,10 @@ fn create() -> windows::core::Result<Host> {
         );
         crate::arc::device_made(&device, vendor.unwrap_or(0), desc.as_ref().map_or(0, |d| d.DeviceId));
         if amd {
-            let forms: Vec<String> = leonida_shader::emit::amd::forms()
-                .iter()
-                .map(|f| format!("{}={}", f.name(), if f.on() { "on" } else { "off" }))
+            let forms = leonida_shader::emit::amd::forms().iter().map(|f| (f.name(), f.on()));
+            let forms: Vec<String> = forms
+                .chain(leonida_shader::emit::amd::forms_by_program())
+                .map(|(name, on)| format!("{name}={}", if on { "on" } else { "off" }))
                 .collect();
             tracing::info!(
                 rdna2,

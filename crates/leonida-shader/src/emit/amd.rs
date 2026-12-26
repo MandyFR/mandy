@@ -554,6 +554,62 @@ fn typed_buffers(psv: &[u8]) -> u128 {
 }
 // option-only: end
 
+// option-only: begin
+// (What follows is a Radeon's alone, and each program it changes has a key of its own ([`keyed`]): marked so that no host's
+// key takes it whole, and neither another maker's card nor a program it leaves as it is is translated again.)
+
+/// `LEONIDA_UPPER_LANES`: a pixel or vertex program of 32-lane console waves that goes through the lanes of a mask (its first
+/// set bit, then that lane's value) finds those of the host wave's upper half too (`lower.rs`
+/// `Lower::first_of_both_halves`). AMD's driver runs pixel programs in waves of 64 lanes, whose width they cannot ask for:
+/// once only lanes 32 to 63 were left there was no such bit, the lane read was none, and what they drew came out black in
+/// blocks, other ports found. A host of 32 lanes at most has no such half.
+// Adapted: see docs/credits.md.
+pub static UPPER_LANES: AmdForm = AmdForm::new("LEONIDA_UPPER_LANES");
+
+/// Whether [`UPPER_LANES`] holds on this host.
+pub(super) fn upper_lanes() -> bool {
+    UPPER_LANES.on() && !super::host_uses_wave32()
+}
+
+/// Whether [`UPPER_LANES`] may change `program`, as far as its key goes.
+fn goes_through_lanes(program: &crate::native::NativeProgram) -> bool {
+    use crate::native::HwStage;
+    matches!(program.stage, HwStage::Ps | HwStage::Vs)
+        && !program.wave64
+        && crate::gfx10::has_instruction(&program.patched_code(), |name| name == "s_ff1_i32_b32")
+}
+
+/// The forms of a Radeon's that take some programs only, for the log.
+pub fn forms_by_program() -> [(&'static str, bool); 1] {
+    [
+        (UPPER_LANES.name(), upper_lanes()),
+    ]
+}
+
+/// `digest` ([`super::by_hash::rules_for`]) of the program `hash` with those of these forms that change it: a program none
+/// changes keeps its key, and on another maker's card all do.
+pub(super) fn keyed(digest: [u8; 32], hash: u64, program: Option<&crate::native::NativeProgram>) -> [u8; 32] {
+    let made = [
+        (UPPER_LANES.name(), upper_lanes() && program.is_none_or(goes_through_lanes)),
+    ];
+    keyed_with(digest, &made)
+}
+
+/// [`keyed`] with the forms in `made` that are on.
+fn keyed_with(digest: [u8; 32], made: &[(&str, bool)]) -> [u8; 32] {
+    if made.iter().all(|form| !form.1) {
+        return digest;
+    }
+    let mut key = blake3::Hasher::new();
+    key.update(&digest);
+    for (name, _) in made.iter().filter(|form| form.1) {
+        key.update(name.as_bytes());
+        key.update(b"=1;");
+    }
+    *key.finalize().as_bytes()
+}
+
+// option-only: end
 /// Every form of this module ([`forms`]).
 static FORMS: [&AmdForm; 22] = [
     &COHERENT_VIEWS,
@@ -1003,6 +1059,34 @@ mod tests {
             }
         }
         assert!(!declared_typed(&buffer), "the program is done with");
+    }
+
+    // option-only: end
+    // option-only: begin
+    /// The forms that take some programs only: on on a Radeon, and off on another maker's card, where no program's key says
+    /// anything of them.
+    #[test]
+    fn the_forms_by_program_are_a_radeons_and_change_no_other_cards_keys() {
+        if [&UPPER_LANES].iter().any(|form| form.asked().is_some()) {
+            return; // (a form's switch set where the tests run)
+        }
+        let on = |amd: bool, rx_9000: bool| {
+            let was = (TEST_HOST_AMD.replace(Some(amd)), TEST_HOST_RX_9000.replace(Some(rx_9000)));
+            let got = (forms_by_program().map(|f| f.1), keyed([7; 32], 1, None));
+            (TEST_HOST_AMD.set(was.0), TEST_HOST_RX_9000.set(was.1));
+            got
+        };
+        for rx_9000 in [false, true] {
+            assert_eq!(on(false, rx_9000), ([false; 1], [7; 32]), "NVIDIA's, Intel's");
+        }
+        assert_eq!(on(true, false).0, [true]);
+        assert_eq!(on(true, true).0, [true]);
+        assert_ne!(on(true, false).1, [7; 32], "code that does not decode goes through lanes, as far as the key goes");
+        // Which are on, not which there are, makes the key.
+        let of = |a, b| keyed_with([7; 32], &[("A", a), ("B", b)]);
+        assert_eq!(of(false, false), [7; 32]);
+        let keys = [of(false, false), of(true, false), of(false, true), of(true, true)];
+        assert!((0..4).all(|i| (0..i).all(|j| keys[i] != keys[j])));
     }
 
     // option-only: end

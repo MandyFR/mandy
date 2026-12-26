@@ -1018,6 +1018,10 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // And `LEONIDA_RT_STAND_IN_CORNERS` for those programs too.
     let on = super::sites::stand_in_corners();
     let digest = stand_in_corners_keyed(digest, on, on && super::sites::gives_corners(h));
+    // option-only: begin
+    // And the forms of a Radeon's that take some programs only (`amd::keyed`): every other program keeps its key.
+    let digest = super::amd::keyed(digest, h, program.as_ref());
+    // option-only: end
     // And the ray-tracing diagnostics switched on, for those programs too.
     rt_diagnostics_keyed(digest, rt_diagnostics_of(h, super::sites::rt_diagnostics()))
 }
