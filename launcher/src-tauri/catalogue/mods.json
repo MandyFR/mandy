@@ -1196,12 +1196,12 @@
         "ru": "Трейнер для сюжетного режима: более 400 настроек"
       },
       "description": {
-        "en": "A menu on F4 for the character, the garage, the weapons and the world, with a chaos mode, a search and favorites. It copies your saves as the game starts and says what each option costs in FPS. Some options stay in your save. For story mode only: it turns itself off online.",
-        "fr": "Un menu sur F4 pour le personnage, le garage, les armes et le monde, avec un mode chaos, une recherche et des favoris. Il copie tes sauvegardes au lancement du jeu et dit ce que chaque option coûte en FPS. Certaines options restent dans ta sauvegarde. Pour le mode histoire seulement : il s’éteint en ligne.",
-        "de": "Ein Menü auf F4 für Figur, Garage, Waffen und Welt, mit Chaos-Modus, Suche und Favoriten. Es kopiert Ihre Spielstände beim Start des Spiels und zeigt, was jede Option an FPS kostet. Manche Optionen bleiben im Spielstand. Nur für den Story-Modus: Online schaltet es sich ab.",
-        "es": "Un menú en F4 para el personaje, el garaje, las armas y el mundo, con un modo caos, un buscador y favoritos. Copia tus partidas al arrancar el juego y dice cuántos FPS cuesta cada opción. Algunas opciones se quedan en tu partida. Solo para el modo historia: en línea se apaga solo.",
-        "pt": "Um menu no F4 para o personagem, a garagem, as armas e o mundo, com um modo caos, uma busca e favoritos. Ele copia seus saves quando o jogo inicia e diz quanto cada opção custa em FPS. Algumas opções ficam no seu save. Só para o modo história: online ele se desliga.",
-        "ru": "Меню на F4 для персонажа, гаража, оружия и мира, с режимом хаоса, поиском и избранным. При запуске игры оно копирует ваши сохранения и показывает, сколько FPS стоит каждая настройка. Некоторые настройки остаются в сохранении. Только для сюжетного режима: в онлайне оно отключается."
+        "en": "A menu on F4 for the character, the garage, the weapons and the world, with a chaos mode, a search and favorites. It copies your saves as the game starts and says what each option costs in FPS. Some options stay in your save. For story mode only.",
+        "fr": "Un menu sur F4 pour le personnage, le garage, les armes et le monde, avec un mode chaos, une recherche et des favoris. Il copie tes sauvegardes au lancement du jeu et dit ce que chaque option coûte en FPS. Certaines options restent dans ta sauvegarde. Pour le mode histoire seulement.",
+        "de": "Ein Menü auf F4 für Figur, Garage, Waffen und Welt, mit Chaos-Modus, Suche und Favoriten. Es kopiert Ihre Spielstände beim Start des Spiels und zeigt, was jede Option an FPS kostet. Manche Optionen bleiben im Spielstand. Nur für den Story-Modus.",
+        "es": "Un menú en F4 para el personaje, el garaje, las armas y el mundo, con un modo caos, un buscador y favoritos. Copia tus partidas al arrancar el juego y dice cuántos FPS cuesta cada opción. Algunas opciones se quedan en tu partida. Solo para el modo historia.",
+        "pt": "Um menu no F4 para o personagem, a garagem, as armas e o mundo, com um modo caos, uma busca e favoritos. Ele copia seus saves quando o jogo inicia e diz quanto cada opção custa em FPS. Algumas opções ficam no seu save. Só para o modo história.",
+        "ru": "Меню на F4 для персонажа, гаража, оружия и мира, с режимом хаоса, поиском и избранным. При запуске игры оно копирует ваши сохранения и показывает, сколько FPS стоит каждая настройка. Некоторые настройки остаются в сохранении. Только для сюжетного режима."
       },
       "key": "F4",
       "keys": [
