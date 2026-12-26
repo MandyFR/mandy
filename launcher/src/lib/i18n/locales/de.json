@@ -47,7 +47,7 @@
   "benchmark.reportCopy": "Kopieren",
   "benchmark.reportCopied": "Bericht in die Zwischenablage kopiert.",
   "benchmark.reportGenerate": "Bericht erstellen",
-  "benchmark.reportNeedsTwo": "Wählen Sie 2 oder 3 abgeschlossene Läufe auf derselben Strecke.",
+  "benchmark.reportNeedsRuns": "Wählen Sie 1 bis 3 abgeschlossene Läufe auf derselben Strecke.",
   "benchmark.chartMean": "Mittlere FPS",
   "benchmark.chartP95": "FPS bei p95",
   "benchmark.chartP99": "FPS bei p99",

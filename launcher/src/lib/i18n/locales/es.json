@@ -47,7 +47,7 @@
   "benchmark.reportCopy": "Copiar",
   "benchmark.reportCopied": "Informe copiado al portapapeles.",
   "benchmark.reportGenerate": "Generar informe",
-  "benchmark.reportNeedsTwo": "Selecciona 2 o 3 pruebas terminadas en el mismo recorrido.",
+  "benchmark.reportNeedsRuns": "Selecciona de 1 a 3 pruebas terminadas en el mismo recorrido.",
   "benchmark.chartMean": "FPS medios",
   "benchmark.chartP95": "FPS en p95",
   "benchmark.chartP99": "FPS en p99",
