@@ -410,10 +410,10 @@ mod tests {
     #[test]
     fn mandys_settings_are_only_read() {
         let at = Scratch::new("settings");
-        let text = "resolution = 1920x1080\nupscaler = xess\n";
+        let text = "resolution = 5120x2160\nupscaler = xess\n";
         std::fs::write(at.0.join("settings.ini"), text).unwrap();
         settings(&at.0);
-        assert_eq!(leonida_native_pc::settings::lacking(&at.0), ["upscaler = xess"]);
+        assert_eq!(leonida_native_pc::settings::lacking(&at.0), ["resolution = 5120x2160"]);
         assert_eq!(std::fs::read_to_string(at.0.join("settings.ini")).unwrap(), text);
         assert_eq!(std::fs::read_dir(&at.0).unwrap().count(), 1, "no copy of them is made");
     }

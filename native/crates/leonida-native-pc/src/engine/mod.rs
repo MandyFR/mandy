@@ -34,6 +34,12 @@ mod weathers;
 
 pub use small::leave_out_levels;
 
+/// Whether this engine sees to the weather itself, as it was asked to: the usual engine's fixes of it (`leonida-native-usual`) go to the same places.
+pub fn own_weather() -> bool {
+    let rain = std::env::var("LEONIDA_NATIVE_RAIN_FIX").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+    rain || weather::asked() || crate::settings::wanted(leonida_native_game::settings::Target::WeatherLook).is_some_and(|look| look != 0.0)
+}
+
 /// Where the engine has its functions and data.
 pub fn places() -> Result<&'static Hooks, String> {
     leonida_native_game::hooks::hooks(crate::title::BUILD).ok_or_else(|| "the engine: no table for this build of the game".into())
@@ -104,9 +110,11 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     record_guard::install(crate::title::BUILD, base);
     record_room::install(crate::title::BUILD, base);
     instance_list::install(crate::title::BUILD, base);
-    // (These two only if they are asked for: `LEONIDA_NATIVE_WEATHER_FIX=1`, `LEONIDA_NATIVE_RAIN_FIX=1` or the setting.)
-    weather::install(base);
-    rain::install(base, weather::installed());
+    // (These two only if they are asked for: `LEONIDA_NATIVE_WEATHER_FIX=1`, `LEONIDA_NATIVE_RAIN_FIX=1` or the setting. Else the usual engine's are there.)
+    if own_weather() {
+        weather::install(base);
+        rain::install(base, weather::installed());
+    }
     tracing::info!("the engine: every change is in place");
     Ok(())
 }

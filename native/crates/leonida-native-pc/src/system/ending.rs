@@ -26,7 +26,7 @@ pub(super) fn imports() -> Vec<Ours> {
     vec![
         (NOTICES[0], "RegisterAppStateChangeNotification", when_put_aside as *const () as usize),
         (NOTICES[0], "UnregisterAppStateChangeNotification", no_longer as *const () as usize),
-        (NOTICES[1], "RegisterAppConstrainedChangeNotification", never as *const () as usize),
+        (NOTICES[1], "RegisterAppConstrainedChangeNotification", when_held_back as *const () as usize),
         (NOTICES[1], "UnregisterAppConstrainedChangeNotification", no_longer as *const () as usize),
         (RUNTIME, "exit", leave as *const () as usize),
         (RUNTIME, "abort", given_up as *const () as usize),
@@ -67,6 +67,7 @@ pub(super) fn install() {
 
 /// The process is about to end, for the code at `at` crashed. What was handed in to be saved still goes to disk, and nothing goes on shaking.
 fn crashed(at: usize) {
+    within(Duration::from_secs(1), || leonida_native_usual::last_step("a report goes to the crash log"));
     // (The thread that ends the game only looks at the clock. What the others wait for is what one wants to know.)
     if STOOD_STILL.contains(&at.wrapping_sub(super::base())) {
         within(Duration::from_secs(4), stood_still);
@@ -103,30 +104,46 @@ pub(super) fn stops(stop: fn()) {
 
 /// The engine's routine for the console's notice that a game is put aside (1) or goes on (0).
 type Routine = extern "system" fn(aside: u8, context: usize);
-static ROUTINES: Mutex<Vec<(u64, Routine, usize)>> = Mutex::new(Vec::new());
+type Routines = Mutex<Vec<(u64, Routine, usize)>>;
+static ROUTINES: Routines = Mutex::new(Vec::new());
+/// The same for the notice before that one, that a game is held back (it shares the console with something else). The engine takes the second only from there:
+/// its routine for that waits until the engine is held back, so without this one it waits for ever and nothing is put aside.
+static HELD_BACK: Routines = Mutex::new(Vec::new());
 static NUMBER: AtomicU64 = AtomicU64::new(1);
 
 extern "system" fn when_put_aside(routine: Option<Routine>, context: usize, out: *mut u64) -> u32 {
+    hears(&ROUTINES, routine, context, out)
+}
+
+/// (A PC takes nothing away from a game that is not in front: it hears of this at its end alone.)
+extern "system" fn when_held_back(routine: Option<Routine>, context: usize, out: *mut u64) -> u32 {
+    hears(&HELD_BACK, routine, context, out)
+}
+
+fn hears(of: &Routines, routine: Option<Routine>, context: usize, out: *mut u64) -> u32 {
     const REFUSED: u32 = 87;
     let (Some(routine), false) = (routine, out.is_null()) else { return REFUSED };
     let number = NUMBER.fetch_add(1, Relaxed);
-    lock(&ROUTINES).push((number, routine, context));
+    lock(of).push((number, routine, context));
     // SAFETY: the engine's place for it.
     unsafe { out.write(number) };
     0
 }
 
-/// (A PC takes nothing away from a game that is not in front.)
-extern "system" fn never(_: usize, _: usize, out: *mut u64) -> u32 {
-    if !out.is_null() {
-        // SAFETY: as above.
-        unsafe { out.write(NUMBER.fetch_add(1, Relaxed)) };
+/// Has the engine hear of both, in the console's order. It comes back once the engine has put itself aside.
+fn put_aside() {
+    for routines in [&HELD_BACK, &ROUTINES] {
+        let all = lock(routines).clone();
+        for (_, routine, context) in all {
+            routine(1, context);
+        }
     }
-    0
 }
 
 extern "system" fn no_longer(number: u64) {
-    lock(&ROUTINES).retain(|routine| routine.0 != number);
+    for routines in [&HELD_BACK, &ROUTINES] {
+        lock(routines).retain(|routine| routine.0 != number);
+    }
 }
 
 // ---- The end -----------------------------------------------------------------------------------------------------------------------------
@@ -143,15 +160,13 @@ fn end_then(why: &str, then: impl FnOnce() + Send + 'static) {
         return;
     }
     tracing::info!("the game ends: {why}");
+    leonida_native_usual::last_step(&format!("the end: {why}"));
     crate::render::streamline::ended_in_good_order();
     // (Not on the thread that asks: the engine may wait for that one while it puts itself aside.)
     let end = move || {
-        let routines = lock(&ROUTINES).clone();
         let (done, ready) = mpsc::channel();
         let told = move || {
-            for (_, routine, context) in routines {
-                routine(1, context);
-            }
+            put_aside();
             let _ = done.send(());
         };
         if std::thread::Builder::new().name("pc-aside".into()).spawn(told).is_ok() && ready.recv_timeout(ASIDE).is_err() {
@@ -167,7 +182,7 @@ fn end_then(why: &str, then: impl FnOnce() + Send + 'static) {
 }
 
 fn last_things() {
-    if !saves::settle(SAVES) {
+    if !saves::shut(SAVES) {
         tracing::warn!("saves: not everything handed in is on disk yet, and the game ends");
     }
     #[cfg(leonida_native_profile_train)]
@@ -390,7 +405,10 @@ mod tests {
 
     #[test]
     fn the_engines_routines_are_kept_until_it_takes_them_back() {
-        extern "system" fn routine(_: u8, _: usize) {}
+        static TOLD: Mutex<Vec<(u8, usize)>> = Mutex::new(Vec::new());
+        extern "system" fn routine(how: u8, context: usize) {
+            lock(&TOLD).push((how, context));
+        }
         let mut number = 0;
         assert_eq!(when_put_aside(None, 0, &mut number), 87);
         assert_eq!(when_put_aside(Some(routine), 7, std::ptr::null_mut()), 87);
@@ -399,8 +417,15 @@ mod tests {
         no_longer(number);
         assert!(!lock(&ROUTINES).iter().any(|r| r.0 == number));
         let mut other = 0;
-        assert_eq!(never(1, 2, &mut other), 0);
+        assert_eq!(when_held_back(Some(routine), 2, &mut other), 0);
         assert!(other > number);
+        // At the end it hears that it is held back first, whichever it asked for first.
+        assert_eq!(when_put_aside(Some(routine), 1, &mut number), 0);
+        put_aside();
+        assert_eq!(*lock(&TOLD), [(1, 2), (1, 1)]);
+        [number, other].into_iter().for_each(|number| no_longer(number));
+        put_aside();
+        assert_eq!(lock(&TOLD).len(), 2);
     }
 
     #[test]

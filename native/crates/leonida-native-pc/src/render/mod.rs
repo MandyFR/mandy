@@ -262,3 +262,9 @@ pub(crate) fn landed(landing: Landing, bytes: usize, ok: bool) {
 pub(crate) fn memory_goes(address: usize, bytes: usize) {
     hooks::streamed_out(address, bytes);
 }
+
+/// Where the renderer changes the game, and what is there before it does.
+#[cfg(test)]
+pub(crate) fn places_of_ours() -> Vec<(usize, &'static [u8])> {
+    hooks::places().into_iter().map(|(rva, code, _)| (rva, code)).collect()
+}

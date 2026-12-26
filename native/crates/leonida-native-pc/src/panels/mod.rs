@@ -7,7 +7,9 @@ pub(crate) mod building;
 mod f1;
 mod f3;
 mod figures;
+mod leave;
 mod load;
+mod mods;
 mod notice;
 mod page;
 mod paint;
@@ -84,10 +86,11 @@ fn tell() {
 pub fn install(folder: &Path) {
     // (Here: what the files say of the keys and the pads counts before the game asks for its first.)
     trainer::install();
+    mods::install();
     let menu = f1::Side::new(folder);
     let figures = f3::Shown::begin(menu.kept("fps_panel"));
     let panels =
-        Panels { menu, figures, trainer: trainer::Shown::default(), notices: Notices::default(), painted: Default::default(), picture: [0; 2], failed: false };
+        Panels { menu, figures, trainer: trainer::Shown::default(), mods: mods::Shown::default(), leave: leave::Shown::default(), notices: Notices::default(), painted: Default::default(), picture: [0; 2], failed: false };
     let (say, heard) = channel();
     match std::thread::Builder::new().name("pc-panels".into()).spawn(move || panels.run(&heard)) {
         Ok(_) => _ = THREAD.set(say),
@@ -109,7 +112,7 @@ pub(crate) fn pc() -> String {
 
 /// Whether pads, keys and the mouse are a panel's own: while the settings menu is open.
 pub fn open() -> bool {
-    f1::is_open()
+    f1::is_open() || leave::takes_all()
 }
 
 /// Does what the player asked with a pad.
@@ -130,6 +133,7 @@ pub(crate) fn keep(key: &'static str, value: &'static str) -> bool {
 
 /// What lies over a picture of this size.
 pub(crate) fn over(size: [u32; 2]) -> Vec<Arc<Pane>> {
+    leonida_native_usual::mods::tick();
     let picture = u64::from(size[0]) << 32 | u64::from(size[1]);
     if PICTURE.load(Relaxed) != picture {
         PICTURE.store(picture, Relaxed);
@@ -157,6 +161,10 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
         return false;
     }
     let first = lparam & STILL_DOWN == 0;
+    // (The question looks at the keys itself.)
+    if leave::takes_all() {
+        return down;
+    }
     // (While a key is waited for, any may be it.)
     if f1::waits_for_key() {
         f1::key_to_bind(wparam as u8, down, first);
@@ -190,7 +198,9 @@ pub(crate) fn typed(_text: String) {}
 
 /// The mouse over the game's window.
 pub(crate) fn pointer(window: HWND, message: u32, wparam: usize, lparam: isize) {
-    if open() {
+    if leave::takes_all() {
+        leave::pointer(window, message, wparam, lparam);
+    } else if open() {
         f1::pointer(window, message, wparam, lparam);
     }
 }
@@ -198,12 +208,16 @@ pub(crate) fn pointer(window: HWND, message: u32, wparam: usize, lparam: isize) 
 /// The panels by how they lie over one another, the lowest first.
 #[derive(Clone, Copy)]
 enum Over {
+    /// What the Lua mods draw.
+    Mods,
     /// The shade over the game behind the menu.
     Shade,
     Figures,
     Trainer,
     Notice,
     Menu,
+    /// What is asked before the game is left.
+    Leave,
 }
 
 /// What the thread has.
@@ -211,9 +225,11 @@ struct Panels {
     menu: f1::Side,
     figures: f3::Shown,
     trainer: trainer::Shown,
+    mods: mods::Shown,
+    leave: leave::Shown,
     notices: Notices,
     /// The panels as they were painted last ([`Over`]).
-    painted: [Option<Arc<Pane>>; 5],
+    painted: [Option<Arc<Pane>>; 7],
     /// The size of the picture they were painted for.
     picture: [u32; 2],
     failed: bool,
@@ -227,7 +243,7 @@ impl Panels {
     fn run(mut self, heard: &Receiver<Changed>) {
         loop {
             let next = self.figures.due().into_iter().chain(self.notices.until()).min();
-            let rest = if self.menu.is_open() || self.trainer.is_open() { Self::PADS } else { Self::REST };
+            let rest = if self.menu.is_open() || self.trainer.is_open() || mods::draw() || leave::takes_all() { Self::PADS } else { Self::REST };
             let wait = next.map_or(rest, |next| next.saturating_duration_since(Instant::now()).min(rest));
             match heard.recv_timeout(wait) {
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -263,6 +279,9 @@ impl Panels {
     fn turn(&mut self, now: Instant) {
         self.menu.turn();
         self.menu.pads(now);
+        if !self.menu.is_open() {
+            leave::poll(now);
+        }
         let picture = picture();
         let another = std::mem::replace(&mut self.picture, picture) != picture;
         // (Without a picture nobody would see it: it waits.)
@@ -274,6 +293,11 @@ impl Panels {
         let numbers = self.figures.look(now, another, self.menu.is_open());
         if let Some(pane) = self.figures.paint(self.menu.painter(), picture) {
             self.put(Over::Figures, pane);
+            any = true;
+        }
+        self.mods.screenshots();
+        if let Some(pane) = self.mods.paint(picture) {
+            self.put(Over::Mods, pane);
             any = true;
         }
         if let Some(pane) = self.trainer.paint(picture) {
@@ -289,6 +313,10 @@ impl Panels {
             let (pane, see) = menu.unzip();
             self.put(Over::Shade, see.map(|see| Pane { at: [0; 2], size: picture, texels: vec![shade(see)] }));
             self.put(Over::Menu, pane);
+            any = true;
+        }
+        if let Some(pane) = self.leave.paint(picture) {
+            self.put(Over::Leave, pane);
             any = true;
         }
         if any {

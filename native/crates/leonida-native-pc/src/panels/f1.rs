@@ -111,12 +111,7 @@ pub(super) fn pointer(window: HWND, message: u32, wparam: usize, lparam: isize) 
     const SIDES: [u8; 2] = [5, 6];
     let waits = waits_for_key();
     if matches!(message, WM_MOUSEMOVE | WM_LBUTTONDOWN) {
-        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        // SAFETY: a plain question about the engine's window.
-        unsafe { GetClientRect(window, &mut r) };
-        let [w, h] = picture().map(|n| n as f32);
-        let (x, y) = (f32::from(lparam as i16), f32::from((lparam >> 16) as i16));
-        *lock(&AT) = [x * w / r.right.max(1) as f32, y * h / r.bottom.max(1) as f32];
+        *lock(&AT) = place(window, lparam);
     }
     let at = *lock(&AT);
     match message {
@@ -130,6 +125,21 @@ pub(super) fn pointer(window: HWND, message: u32, wparam: usize, lparam: isize) 
         WM_XBUTTONDOWN if waits => hear(Heard::Key(SIDES[usize::from((wparam >> 16) as u16 == 2)])),
         _ => {}
     }
+}
+
+/// Where a message of the mouse's is in the picture.
+pub(super) fn place(window: HWND, lparam: isize) -> [f32; 2] {
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: a plain question about the engine's window.
+    unsafe { GetClientRect(window, &mut r) };
+    let [w, h] = picture().map(|n| n as f32);
+    let (x, y) = (f32::from(lparam as i16), f32::from((lparam >> 16) as i16));
+    [x * w / r.right.max(1) as f32, y * h / r.bottom.max(1) as f32]
+}
+
+/// How large the player wants the menu.
+pub(super) fn times() -> f32 {
+    f32::from_bits(SIZE.load(Relaxed))
 }
 
 /// The buttons of a pad for the menu.
@@ -148,7 +158,7 @@ const BUTTONS: [(u32, Act); 10] = [
 const WAYS: u32 = UP | DOWN | LEFT | RIGHT;
 
 /// What a pad holds for the menu: its buttons, with the left stick as the cross.
-fn held(pad: &PadState) -> u32 {
+pub(super) fn held(pad: &PadState) -> u32 {
     let stick = [(pad.left_y > 0.5, UP), (pad.left_y < -0.5, DOWN), (pad.left_x < -0.5, LEFT), (pad.left_x > 0.5, RIGHT)];
     stick.iter().filter(|(on, _)| *on).fold(pad.buttons, |all, (_, way)| all | way)
 }
@@ -297,8 +307,7 @@ impl Side {
             self.painter.closed();
             return Some(None);
         }
-        let times = f32::from_bits(SIZE.load(Relaxed));
-        let painted = self.painter.menu(&self.menu.view(live, limit), picture, times);
+        let painted = self.painter.menu(&self.menu.view(live, limit), picture, times());
         self.laid = painted.as_ref().map(|p| (p.at, p.laid.clone()));
         Some(painted.map(|p| (p.into(), self.menu.seen_through())))
     }

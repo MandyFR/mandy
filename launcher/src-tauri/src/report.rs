@@ -230,7 +230,8 @@ fn place(text: &str) -> Option<(String, String)> {
     static PLACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*([\w.@-]{1,48})\+0x([0-9a-f]{1,16})\b").unwrap());
     let found = PLACE.captures(text)?;
     let module = found[1].to_ascii_lowercase();
-    let module = if module.starts_with("leonida-image-") { "game".to_owned() } else { module.replace('@', "-") };
+    // (The native engine's game is a program of its own, with the same code at the same places.)
+    let module = if module.starts_with("leonida-image-") || module == "leonida-native-game.exe" { "game".to_owned() } else { module.replace('@', "-") };
     Some((module, found[2].to_ascii_lowercase()))
 }
 
@@ -473,7 +474,7 @@ mod tests {
         for driver in ["NVWGF2UMX.DLL", "amdxc64.dll", "amdxx64.dll", "igd12umd64.dll", "igc64.dll"] {
             assert_eq!(part(&format!("unhandled exception 0xc0000005 at {driver}+0x10")), Some(driver.to_ascii_lowercase()));
         }
-        for other in ["ntdll.dll+0x10", "sl.interposer.dll+0x10", "nvngx_dlss.dll+0x10", "leonida-image-abc.dll+0x10", "0x1055ed49 (execute)"] {
+        for other in ["ntdll.dll+0x10", "sl.interposer.dll+0x10", "nvngx_dlss.dll+0x10", "leonida-image-abc.dll+0x10", "leonida-native-game.exe+0x10", "0x1055ed49 (execute)"] {
             assert_eq!(part(&format!("unhandled exception 0xc0000005 at {other}")), None, "{other}");
         }
     }

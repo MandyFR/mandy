@@ -23,6 +23,7 @@ leonida-native-loader.workspace = true
 leonida-native-menu.workspace = true
 leonida-native-pe.workspace = true
 leonida-native-trainer.workspace = true
+leonida-native-usual.workspace = true
 memchr.workspace = true
 tracing.workspace = true
 zlib-rs.workspace = true

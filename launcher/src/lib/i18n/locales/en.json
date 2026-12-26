@@ -2220,7 +2220,7 @@
   "settings.paths.engine.option.usual": "Classic",
   "native.cost": "The first start prepares the game for your card: 23 minutes on our RTX 4070 laptop. It keeps about 4 GB on the drive, and asks for 11 GB free. A new graphics driver has part of it made again.",
   "native.crashed": "The native engine crashed",
-  "native.lacks": "No multiplayer and no mods yet. The F1 and F4 menus should work, but nobody has seen them in the game with this engine yet; some F1 settings are greyed out.",
+  "native.lacks": "No multiplayer yet, and a few settings of the F1 menu are still greyed out.",
   "native.off": "Back to Classic",
   "native.row.choice": "The native engine does not have this choice: it uses its own default.",
   "native.row.none": "Does nothing with the native engine yet.",
