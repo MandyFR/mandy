@@ -46,6 +46,7 @@ pub static ROWS: &[Row] = &[
     now("skip_title_asserts", "LEONIDA_NATIVE_SKIP_TITLE_ASSERTS", &["0", "1"]),
     now("controls", "LEONIDA_CONTROLS", &["auto", "mnk", "pad"]),
     now("advisor", "LEONIDA_NATIVE_ADVISOR", &["1", "0"]),
+    now("steadier_sound", "LEONIDA_STEADIER_SOUND", &["0", "1"]),
     always("rebar", "The game writes straight into the card's memory. The renderer needs that and has no other way."),
     always("wc_no_back", "Only the few pictures the game itself reads are copied back."),
     always("inplace_view", "The card reads the game's memory where it is; nothing is copied for it first."),
@@ -118,7 +119,14 @@ pub fn set(key: &str, value: &str) -> bool {
         }
         // (Keys, mouse and pads play beside one another here, the last one used first: that is what both others ask for.)
         "controls" => leonida_native_input::ways::play_with_pads_alone(value == "pad"),
-        "advisor" => ADVICE.store(on, Relaxed),
+        "advisor" => {
+            ADVICE.store(on, Relaxed);
+            // (At the start it waits until what it is about is known.)
+            if on && BEGUN.load(Relaxed) {
+                advise();
+            }
+        }
+        "steadier_sound" => leonida_native_sound::steadier(on),
         _ => return false,
     }
     tracing::info!("the menu's {key} is {}", if value.is_empty() { "as Windows has it" } else { value });
@@ -127,6 +135,19 @@ pub fn set(key: &str, value: &str) -> bool {
 
 pub(crate) fn advice() -> bool {
     ADVICE.load(Relaxed)
+}
+
+static BEGUN: AtomicBool = AtomicBool::new(false);
+
+/// The card is open and the player's files are read: the advice about this PC goes into the log, where it is wanted.
+pub(crate) fn begun() {
+    if !BEGUN.swap(true, Relaxed) && advice() {
+        advise();
+    }
+}
+
+fn advise() {
+    leonida_native_usual::advice();
 }
 
 /// Before the card, the sound and the system: the rows as the environment has them, else as they are by themselves. The title's program is at `base`.

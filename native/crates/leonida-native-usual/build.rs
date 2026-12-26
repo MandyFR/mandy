@@ -5,7 +5,8 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Of `apps/leonida/src`. `src/lib.rs` says of each what it does, and why others are not here.
-const TAKEN: [&str; 26] = [
+const TAKEN: [&str; 27] = [
+    "advisor",
     "broken_halves",
     "child_guard",
     "first_move",
@@ -99,7 +100,8 @@ fn copy(from: &Path, to: &Path) {
     println!("cargo:rerun-if-changed={}", from.display());
     let source = std::fs::read_to_string(from).unwrap_or_else(|e| panic!("{}: {e}", from.display()));
     std::fs::create_dir_all(to.parent().expect("a folder")).expect("a folder for the copies");
-    std::fs::write(to, without_tests(&source)).unwrap_or_else(|e| panic!("{}: {e}", to.display()));
+    // (What is said to whoever has a console is this engine's log's.)
+    std::fs::write(to, without_tests(&source).replace("eprintln!(", "tracing::warn!(")).unwrap_or_else(|e| panic!("{}: {e}", to.display()));
 }
 
 fn main() {

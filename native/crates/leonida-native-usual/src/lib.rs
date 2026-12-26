@@ -93,6 +93,12 @@ pub fn words(key: &'static str) -> &'static str {
     leonida_core::i18n::text(key)
 }
 
+/// Writes into the log what this PC could do better with: memory that runs under its own speed. (The other thing the usual engine looks at there, NVIDIA's
+/// store of shaders, this one asks the driver for by itself.) `LEONIDA_NO_ADVISOR=1` keeps it quiet.
+pub fn advice() {
+    advisor::check(None);
+}
+
 /// The end of one of the game's updates, on its thread.
 pub fn updated() {
     static UPDATES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

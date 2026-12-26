@@ -30,12 +30,14 @@ mod opus;
 mod program;
 mod record;
 mod reverb;
+mod steadier;
 mod xma;
 
 pub use imports::imports;
 pub use memory::stays;
 
 pub use reverb::set_echo;
+pub use steadier::steadier;
 
 /// What the library needs from the program around it.
 #[derive(Default)]
@@ -106,6 +108,7 @@ pub fn line() -> String {
 
 /// Runs ours where the engine called: nothing may unwind into it.
 fn guard<T>(otherwise: T, ours: impl FnOnce() -> T) -> T {
+    steadier::goes_on();
     catch_unwind(AssertUnwindSafe(ours)).unwrap_or_else(|_| {
         once!(error, "sound: something the engine asked for was left undone after an error of ours");
         otherwise

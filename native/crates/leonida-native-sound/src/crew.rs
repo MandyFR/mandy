@@ -137,7 +137,9 @@ impl Sound {
         }
         lock(&self.crew.orders).awake += 1;
         loop {
-            self.work(self.crew.wait());
+            let job = self.crew.wait();
+            crate::steadier::goes_on();
+            self.work(job);
         }
     }
 
