@@ -258,7 +258,7 @@ export class Reports {
       const post = this.postOf(key)
       if (post) {
         const told = await this.tell(post, unnamed(report), number)
-        if (told.ok) await this.state(forum, post, key, title, false)
+        if (told.ok) await this.state(forum, post, key, title, 'Looking into it')
         // (A post that was deleted is made anew.)
         if (told.status !== 404) return
       }
@@ -276,7 +276,7 @@ export class Reports {
   async post(forum, key, title, report) {
     const body = new FormData()
     const message = { content: opening(key, title, report), allowed_mentions: nobody }
-    body.set('payload_json', JSON.stringify({ name: topic(key, title, report.said), auto_archive_duration: 10080, applied_tags: await this.tags(forum, false), message }))
+    body.set('payload_json', JSON.stringify({ name: topic(key, title, report.said), auto_archive_duration: 10080, applied_tags: await this.tags(forum, ['Looking into it', ...kindOf(key, report)]), message }))
     if (report.log) body.set('files[0]', new Blob([report.log], { type: 'text/plain' }), 'log.txt')
     const made = await this.discord(`${forum}/threads`, 'POST', body)
     if (!made.ok) return undefined
@@ -285,19 +285,26 @@ export class Reports {
     return id
   }
 
-  /** The forum's tag for a bug that is answered, or for one that is not, by what it is called; none is no failure. */
-  async tags(forum, answered) {
+  /** The forum's tags of these names, for those it has. */
+  async tags(forum, names) {
     const asked = await this.discord(forum, 'GET')
     if (!asked.ok) return []
-    const wanted = answered ? /answer|fixed|solved|done/i : /look|open|new|progress/i
-    return ((await asked.json()).available_tags ?? []).filter(tag => wanted.test(tag.name)).slice(0, 1).map(tag => tag.id)
+    const there = (await asked.json()).available_tags ?? []
+    return names.flatMap(name => there.filter(tag => tag.name === name).slice(0, 1)).map(tag => tag.id)
   }
 
-  /** A post's title and tag say whether we answered. */
-  async state(forum, post, key, title, answered) {
+  /** A post's title and tag say where we are with it; its other tags stay. */
+  async state(forum, post, key, title, state) {
     const there = await this.discord(post, 'GET')
-    const name = there.ok ? (await there.json()).name.replace(/^✅ /, '') : topic(key, title, '')
-    await this.discord(post, 'PATCH', { archived: false, name: answered ? `✅ ${name}`.slice(0, 100) : name, applied_tags: await this.tags(forum, answered) })
+    const { name = topic(key, title, ''), applied_tags = [] } = there.ok ? await there.json() : {}
+    const others = await this.tags(forum, Object.keys(STATES))
+    const own = applied_tags.filter(tag => !others.includes(tag))
+    const plainName = name.replace(/^(?:✅|❓) /, '')
+    await this.discord(post, 'PATCH', {
+      archived: false,
+      name: `${STATES[state]}${plainName}`.slice(0, 100),
+      applied_tags: [...(await this.tags(forum, [state])), ...own].slice(0, 5),
+    })
   }
 
   async answered(key, title, say) {
@@ -305,7 +312,7 @@ export class Reports {
     if (!post) return
     try {
       if (say) await this.discord(`${post}/messages`, 'POST', { content: `${ANSWER}\n${say}`, allowed_mentions: nobody })
-      await this.state(this.env.CHANNEL_ANSWERS, post, key, title, true)
+      await this.state(this.env.CHANNEL_ANSWERS, post, key, title, stateOf(say))
     } catch (error) {
       console.error(`answer shown: ${error?.name ?? 'error'}`)
     }
@@ -402,6 +409,32 @@ function reportIn(content) {
   return { version, reply, said: blocks.find(block => block !== pc) ?? '', pc }
 }
 
+/** Where we are with a bug: the forum's tag, and the mark in the post's title. */
+const STATES = { 'Looking into it': '', Fixed: '✅ ', Answered: '✅ ', 'Need your answer': '❓ ' }
+
+/** What our answer makes of a bug, by its own words: it says that it is fixed, or it ends in a question. */
+export function stateOf(say) {
+  if (/\?\s*$/.test(say)) return 'Need your answer'
+  return /\bfixed\b|\bfrom \d+\.\d+\.\d+ on\b/i.test(say) ? 'Fixed' : 'Answered'
+}
+
+/** The tags of a report by what it is and what it comes from. */
+export function kindOf(key, { said, pc }) {
+  const about = numberOf(key)
+    ? [
+        ['Crash', /\bcrash|\bfreez|\bfroze|black ?screen|closes? (?:by )?itself/i],
+        ['Performance', /\bfps\b|\blag|\bstutter|\bslow\b|frame ?rate/i],
+        ['Visual bug', /flicker|shadow|textur|dark|bright|glitch|blur|light|artifact|mosaic|reflect|colou?r|render|visual|blocky|pixel/i],
+        ['Sound', /\bsound|\baudio|crackl/i],
+      ].find(([, words]) => words.test(said))?.[0]
+    : 'Crash'
+  const card = /^GPU: .*?\b(NVIDIA|AMD|Intel)\b/m.exec(pc)?.[1]
+  return [about, card, /^System: .*linux/im.test(pc) && 'Linux'].filter(Boolean)
+}
+
+/** Words somebody sent, as they are: a link is shown, not to be followed, and Discord makes nothing of the rest. */
+const asIs = text => text.split(/(\b[a-z][a-z0-9+.-]*:\/\/\S+)/i).map((part, i) => (i % 2 ? `\`${part}\`` : part.replace(/[\\*_~|>#[\]()<:@-]/g, '\\$&'))).join('')
+
 /** What happened, in words for a player: the launcher's own name of it is for us, and stands under it. */
 const HAPPENED = [
   [/Graphics device lost/, 'The graphics card stopped responding'],
@@ -422,10 +455,12 @@ export function topic(key, title, said) {
   return `${HAPPENED.find(([form]) => form.test(title))[1]}${early}${place ? ` (${place})` : ''}`.slice(0, 95)
 }
 
-/** The first message of a bug's post: the player's words, then the PC, as they sent them. */
+/** The first message of a bug's post: the player's words, what from, then the PC, as they sent them. */
 export function opening(key, title, { version, said, pc, reply }) {
-  const about = [`Mandy ${version}`, reply && `sent by \`${reply}\``, !numberOf(key) && `\`${plain(withoutNames(title), 90)}\``].filter(Boolean).join(' · ')
-  return [said ? `\`\`\`\n${said}\n\`\`\`` : '*Nothing written.*', about, pc && `\`\`\`\n${pc}\n\`\`\``].filter(Boolean).join('\n')
+  const facts = [`Mandy ${version}`, reply && `sent by ${asIs(reply)}`, !numberOf(key) && asIs(plain(withoutNames(title), 90))].filter(Boolean).join(' · ')
+  const written = words => [words || '*Nothing written.*', `-# ${facts}`, pc && `\`\`\`\n${pc}\n\`\`\``].filter(Boolean).join('\n')
+  const message = written(asIs(said))
+  return message.length <= 2000 ? message : written(`\`\`\`\n${said}\n\`\`\``).slice(0, 2000)
 }
 
 const unnamed = report => ({ ...report, said: withoutNames(report.said), pc: withoutNames(report.pc), log: withoutNames(report.log) })

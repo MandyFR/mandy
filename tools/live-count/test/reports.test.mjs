@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 
 import worker from '../src/index.js'
-import { ANSWER, Reports, entry, headline, opening, readReport, topic, withoutNames } from '../src/reports.js'
+import { ANSWER, Reports, entry, headline, kindOf, opening, readReport, stateOf, topic, withoutNames } from '../src/reports.js'
 
 const CHANNEL = '100000000000000009'
 const ENV = { DISCORD_BOT_TOKEN: 'secret-token', CHANNEL_REPORTS: CHANNEL }
@@ -438,7 +438,7 @@ test('a bug that is settled is told so in its thread, then marked; the answer is
 
 const PLAYERS = '1'.repeat(19)
 /** A desk with the players' forum too, as Discord keeps it: `forum` has its posts, `team` the messages of the team's threads. */
-function openDesk({ tags = [{ id: '7', name: 'Looking into it' }, { id: '8', name: 'Answered' }] } = {}) {
+function openDesk({ tags = ['Looking into it', 'Fixed', 'Answered', 'Need your answer', 'Crash', 'Visual bug', 'AMD'].map(name => ({ id: name, name })) } = {}) {
   const box = desk()
   box.reports.env = { ...ENV, CHANNEL_ANSWERS: PLAYERS }
   const forum = new Map()
@@ -472,7 +472,7 @@ function openDesk({ tags = [{ id: '7', name: 'Looking into it' }, { id: '8', nam
       return Response.json({ id })
     }
     const post = forum.get(channel)
-    if (post && !what) return init.method === 'GET' ? Response.json({ name: post.name }) : (Object.assign(post, { name: JSON.parse(init.body).name, tags: JSON.parse(init.body).applied_tags }), Response.json({}))
+    if (post && !what) return init.method === 'GET' ? Response.json({ name: post.name, applied_tags: post.tags }) : (Object.assign(post, { name: JSON.parse(init.body).name, tags: JSON.parse(init.body).applied_tags }), Response.json({}))
     if (channel.startsWith('4') && !post) return new Response('{}', { status: 404 })
     if (init.method === 'GET') return Response.json([...(team.get(channel) ?? [])].reverse())
     if (more === 'threads' || init.method === 'PATCH') return Response.json({ id: '1' })
@@ -493,20 +493,22 @@ test('a report is a post of the forum: its title, the words, the PC, the log, th
   const { box, forum, posts } = openDesk()
   assert.equal((await box.take({ ...REPORT, v: '2.2.1', bug: 'manual', title: 'x', said: 'the road is blurred', reply: 'someone', pc: PC })).number, 1)
   const [post] = posts()
-  assert.deepEqual([post.name, post.tags], ['#1 the road is blurred', ['7']])
-  assert.equal(post.posts[0].content, `\`\`\`\nthe road is blurred\n\`\`\`\nMandy 2.2.1 · sent by \`someone\`\n\`\`\`\n${PC}\n\`\`\``)
+  assert.deepEqual([post.name, post.tags], ['#1 the road is blurred', ['Looking into it', 'Visual bug', 'AMD']])
+  assert.equal(post.posts[0].content, `the road is blurred\n-# Mandy 2.2.1 · sent by someone\n\`\`\`\n${PC}\n\`\`\``)
   assert.equal(post.posts[0].log, REPORT.log)
   assert.deepEqual(await box.reports.done('manual-1', 'Fixed in 2.2.2.'), { status: 200 })
-  assert.deepEqual([post.name, post.tags, post.posts[1].content], ['✅ #1 the road is blurred', ['8'], `${ANSWER}\nFixed in 2.2.2.`])
+  assert.deepEqual([post.name, post.tags, post.posts[1].content], ['✅ #1 the road is blurred', ['Fixed', 'Visual bug', 'AMD'], `${ANSWER}\nFixed in 2.2.2.`])
   // Answered twice: one mark.
   await box.reports.done('manual-1', 'More.')
   assert.equal(post.name, '✅ #1 the road is blurred')
+  await box.reports.done('manual-1', 'Which card do you have?')
+  assert.deepEqual([post.name, post.tags[0]], ['❓ #1 the road is blurred', 'Need your answer'])
   // A crash: the next one goes into the same post, which waits again.
   await box.take()
   await box.reports.done(REPORT.bug, 'Turn the overclock off.')
   await box.take({ ...REPORT, said: 'again' })
   const crash = posts()[1]
-  assert.deepEqual([posts().length, crash.posts.length, crash.tags], [2, 3, ['7']])
+  assert.deepEqual([posts().length, crash.posts.length, crash.tags], [2, 3, ['Looking into it', 'Crash']])
   assert.ok(crash.name === 'The game stopped by itself' && crash.posts[2].content.startsWith('**#2**'))
   // Deleted by hand: a new one.
   forum.delete([...forum.keys()][1])
@@ -552,8 +554,13 @@ test('the title of a post is in words a player knows', () => {
     ['panic:host.rs', 'Panic in host.rs: no heap', '', 'Mandy stopped on an error'],
   ])
     assert.equal(topic(key, title, said), name)
+  assert.deepEqual(['Found and fixed.', 'From 2.2.2 on, it works.', 'Your card is full.', 'Fixed? Can you try?'].map(stateOf), ['Fixed', 'Fixed', 'Answered', 'Need your answer'])
+  assert.deepEqual(kindOf('manual-1', { said: 'my fps are low', pc: 'System: Linux 6.1\nGPU: Intel(R) Arc(TM) B580' }), ['Performance', 'Intel', 'Linux'])
+  assert.deepEqual(kindOf('manual-1', { said: 'hello', pc: '' }), [])
+  const said = opening('manual-1', 'x', { version: '2.2.1', said: '**hey** @everyone https://bad.example/x', pc: '', reply: '' })
+  assert.equal(said, '\\*\\*hey\\*\\* \\@everyone `https://bad.example/x`\n-# Mandy 2.2.1')
   // The longest there can be, as readReport lets them through.
-  const longest = readReport(JSON.stringify({ ...REPORT, title: 't'.repeat(200), said: 's'.repeat(2000), pc: `GPU: ${'p'.repeat(2000)}`, reply: 'r'.repeat(90) }))
+  const longest = readReport(JSON.stringify({ ...REPORT, title: 't'.repeat(200), said: '*'.repeat(2000), pc: `GPU: ${'p'.repeat(2000)}`, reply: 'r'.repeat(90) }))
   assert.ok(opening('crash:x', longest.title, longest).length <= 2000)
 })
 
