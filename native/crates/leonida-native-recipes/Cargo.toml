@@ -1,0 +1,22 @@
+[package]
+name = "leonida-native-recipes"
+description = "Mandy's shipped list of pipelines (`pipeline-recipes.bin`), turned into the list this engine compiles before play (`render.pipelines`)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "make-pipelines"
+path = "src/main.rs"
+test = false
+
+# The tests read what is written with the engine's own reader (`tests/render/mod.rs`), which needs these.
+[target.'cfg(windows)'.dev-dependencies]
+blake3.workspace = true
+tracing.workspace = true
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common"] }
+
+[lints]
+workspace = true
