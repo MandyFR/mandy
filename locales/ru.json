@@ -401,6 +401,8 @@
     "look.start.pad_button.about": "Что игра получает вместо неё, пока ты играешь. За рулём, в лодке и в полёте действуют кнопки «пешком», пока там ничего не изменено.",
     "look.start.prompts.about": "Кнопки на экране. Авто показывает то, чем ты играешь: геймпад или клавиатуру.",
     "look.start.prompts.label": "Иконки кнопок",
+    "look.start.ray_tracing.about": "Выключено: картинка теряет отражения и непрямой свет, вместо них лишь приблизительная оценка. Для старых или слабых видеокарт (4 ГБ и меньше).",
+    "look.start.ray_tracing.label": "Трассировка лучей",
     "look.start.rr_preset.about": "У Ray Reconstruction свои модели. F — самая новая, нужен драйвер NVIDIA 580 или новее.",
     "look.start.rr_preset.label": "Модель Ray Reconstruction",
     "look.start.sensitivity.about": "Как быстро камера поворачивается за мышью.",

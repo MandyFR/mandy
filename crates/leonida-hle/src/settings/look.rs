@@ -253,7 +253,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.advanced",
         &[
             ("look.section.trouble", &["*heap", "+advisor"]),
-            ("look.section.memory", &["+stream_budget", "+card_budget", "nvapi_cvv"]),
+            ("look.section.memory", &["+stream_budget", "+card_budget", "nvapi_cvv", "+ray_tracing"]),
             ("look.section.generation", &["+fg_backend", "+mfg_unlocker"]),
             ("look.section.warp", &["frame_warp", "frame_warp_reach"]),
             ("look.section.engine", &["scaling_mode", "taa", "sync_interval"]),
@@ -2009,7 +2009,7 @@ mod tests {
         "motion_blur_scale", "hud_placement", "hud_scale", "depth_of_field", "heat_haze", "crowd_density", "traffic_density", "perf_alerts", "+steadier_sound", "+skip_intro", "+dlss_preset", "+rr_preset",
         "hdr", "hdr_brightness", "hdr_peak_brightness", "hdr_black_level", "hdr_paper_white",
         "neural_scale", "neural_local_tone", "neural_auto_mask", "frame_warp_reach",
-        "full_reflections", "raw_reflections", "reflection_sparkles", "effect_vignettes",
+        "full_reflections", "raw_reflections", "reflection_sparkles", "effect_vignettes", "+ray_tracing",
     ];
 
     /// The key a row had in the layout's notation.

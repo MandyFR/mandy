@@ -398,6 +398,8 @@
         "look.start.pad_button.about": "Co gra dostaje zamiast tego podczas gry. Za kierownicą, na łodzi i w locie liczą się ustawienia pieszo, dopóki nic tam nie zmienisz.",
         "look.start.prompts.about": "Przyciski pokazywane na ekranie. Auto dopasowuje się do tego, czego używasz: kontrolera lub klawiatury.",
         "look.start.prompts.label": "Ikony przycisków",
+        "look.start.ray_tracing.about": "Wyłączone: obraz traci odbicia i światło pośrednie, a zastępuje je tylko przybliżenie. Dla starych lub małych kart graficznych (4 GB lub mniej).",
+        "look.start.ray_tracing.label": "Ray tracing",
         "look.start.rr_preset.about": "Ray Reconstruction ma własne modele. F jest najnowszy i wymaga sterownika NVIDIA 580 lub nowszego.",
         "look.start.rr_preset.label": "Model Ray Reconstruction",
         "look.start.sensitivity.about": "Jak szybko kamera obraca się za myszą.",

@@ -400,6 +400,8 @@
         "look.start.pad_button.about": "Lo que recibe el juego en su lugar mientras juegas. Al volante, en barco y en vuelo valen los de a pie hasta que cambies alguno allí.",
         "look.start.prompts.about": "Los botones que salen en pantalla. Auto sigue lo que usas en cada momento, mando o teclado.",
         "look.start.prompts.label": "Iconos de botones",
+        "look.start.ray_tracing.about": "Desactivado: la imagen pierde sus reflejos y la luz indirecta, y solo una estimación ocupa su lugar. Hecho para tarjetas gráficas antiguas o pequeñas (4 GB o menos).",
+        "look.start.ray_tracing.label": "Trazado de rayos",
         "look.start.rr_preset.about": "Ray Reconstruction tiene sus propios modelos. F es el más reciente y pide el controlador NVIDIA 580 o posterior.",
         "look.start.rr_preset.label": "Modelo de Ray Reconstruction",
         "look.start.sensitivity.about": "La velocidad con la que gira la cámara con el ratón.",

@@ -399,6 +399,8 @@
         "look.start.pad_button.about": "Quello che il gioco riceve al suo posto mentre giochi. Alla guida, in barca e in volo valgono quelli a piedi finché non ne cambi uno lì.",
         "look.start.prompts.about": "I tasti mostrati a schermo. Auto segue quello che stai usando, controller o tastiera.",
         "look.start.prompts.label": "Icone dei pulsanti",
+        "look.start.ray_tracing.about": "Disattivato: l’immagine perde i riflessi e la luce indiretta, sostituiti da una semplice stima. Pensato per schede grafiche vecchie o piccole (4 GB o meno).",
+        "look.start.ray_tracing.label": "Ray tracing",
         "look.start.rr_preset.about": "Ray Reconstruction ha modelli suoi. F è il più recente e richiede il driver NVIDIA 580 o successivo.",
         "look.start.rr_preset.label": "Modello Ray Reconstruction",
         "look.start.sensitivity.about": "La velocità con cui la telecamera gira con il mouse.",

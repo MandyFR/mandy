@@ -402,6 +402,8 @@
         "look.start.pad_button.about": "Was das Spiel stattdessen bekommt, während du spielst. Am Steuer, im Boot und im Flug gelten die Tasten von zu Fuß, bis dort eine geändert ist.",
         "look.start.prompts.about": "Die Tasten auf dem Bildschirm. Auto folgt dem, was du gerade benutzt, Controller oder Tastatur.",
         "look.start.prompts.label": "Tastensymbole",
+        "look.start.ray_tracing.about": "Aus: Das Bild verliert seine Spiegelungen und das indirekte Licht, an ihre Stelle tritt nur eine Schätzung. Für alte oder kleine Grafikkarten gedacht (4 GB oder weniger).",
+        "look.start.ray_tracing.label": "Raytracing",
         "look.start.rr_preset.about": "Ray Reconstruction hat eigene Modelle. F ist das neueste und braucht den NVIDIA-Treiber 580 oder neuer.",
         "look.start.rr_preset.label": "Ray-Reconstruction-Modell",
         "look.start.sensitivity.about": "Wie schnell sich die Kamera mit der Maus dreht.",

@@ -399,6 +399,8 @@
         "look.start.pad_button.about": "What the game gets instead while you play. At the wheel, in a boat and in the air, the choices made on foot count until one is made there.",
         "look.start.prompts.about": "The buttons shown on the screen. Auto follows what you have in hand, gamepad or keyboard.",
         "look.start.prompts.label": "Button icons",
+        "look.start.ray_tracing.about": "Off: the picture loses its reflections and the light that bounces around, and only an estimate takes their place. Made for old or small graphics cards (4 GB or less).",
+        "look.start.ray_tracing.label": "Ray tracing",
         "look.start.rr_preset.about": "Ray Reconstruction has models of its own. F is the newest one and needs NVIDIA driver 580 or later.",
         "look.start.rr_preset.label": "Ray Reconstruction model",
         "look.start.sensitivity.about": "How fast the camera turns with the mouse.",

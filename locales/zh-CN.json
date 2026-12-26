@@ -402,6 +402,8 @@
         "look.start.pad_button.about": "游戏中改为接收的按键。驾驶、驾船和飞行时，在那里未作更改前沿用步行的设置。",
         "look.start.prompts.about": "屏幕上显示的按键图标。自动：跟随你正在使用的手柄或键盘。",
         "look.start.prompts.label": "按钮图标",
+        "look.start.ray_tracing.about": "关闭：画面会失去反射和间接光照，只用估算的光照代替。适合老旧或显存小的显卡（4 GB 或更少）。",
+        "look.start.ray_tracing.label": "光线追踪",
         "look.start.rr_preset.about": "光线重建有自己的模型。F 最新，需要 NVIDIA 580 或更新的驱动。",
         "look.start.rr_preset.label": "光线重建模型",
         "look.start.sensitivity.about": "镜头随鼠标转动的速度。",

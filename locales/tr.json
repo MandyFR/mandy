@@ -399,6 +399,8 @@
         "look.start.pad_button.about": "Oynarken oyunun onun yerine aldığı tuş. Direksiyonda, teknede ve uçarken, orada bir şey değişene kadar yaya ayarları geçerlidir.",
         "look.start.prompts.about": "Ekranda gösterilen tuşlar. Otomatik, o an kullandığın kola veya klavyeye uyar.",
         "look.start.prompts.label": "Düğme simgeleri",
+        "look.start.ray_tracing.about": "Kapalı: görüntü yansımalarını ve dolaylı ışığını kaybeder, yerlerini yalnızca bir tahmin alır. Eski veya küçük ekran kartları içindir (4 GB veya daha az).",
+        "look.start.ray_tracing.label": "Işın izleme",
         "look.start.rr_preset.about": "Ray Reconstruction’ın kendi modelleri vardır. F en yenisidir ve NVIDIA 580 veya daha yeni sürücü ister.",
         "look.start.rr_preset.label": "Ray Reconstruction modeli",
         "look.start.sensitivity.about": "Kameranın fareyle ne kadar hızlı döndüğü.",
