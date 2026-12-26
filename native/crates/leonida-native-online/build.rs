@@ -31,6 +31,7 @@ const TAKEN: &[(&str, &str, &[&str])] = &[
     ),
     ("cards", "settings/cards.rs", &["fn menu_scale(", "fn menu_width(", "fn scale_at(", "fn font_source("]),
     ("file", "settings.rs", &["fn save("]),
+    ("compared", "../../leonida-gpu/src/dlssfg.rs", &["enum Compared {", "impl Compared {"]),
 ];
 
 /// The game's functions are looked for in its program as it is mapped: `src/image.rs` has that here.
@@ -69,7 +70,8 @@ fn taken(source: &str, name: &str) -> Option<String> {
         let code = line.split(" //").next().unwrap_or(line).trim_end();
         if if constant { open == 0 && code.ends_with(';') } else { *line == "}" } {
             let who = if name.starts_with("impl ") { "" } else { "pub(crate) " };
-            let mut text = format!("{who}{}\n", plain(lines[first]));
+            let derives = if name.starts_with("enum ") { "#[derive(Clone, Copy, Debug, PartialEq)]\n" } else { "" };
+            let mut text = format!("{derives}{who}{}\n", plain(lines[first]));
             lines[first + 1..=last].iter().for_each(|line| _ = writeln!(text, "{line}"));
             return Some(text);
         }

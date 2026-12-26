@@ -40,20 +40,9 @@ pub mod hooks {
     pub const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 }
 
-/// What of the title's frame generation a test of the usual engine compares.
+/// What of the frame generation a test of the usual engine compares: read, and nothing here.
 pub mod dlssfg {
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    pub enum Compared {
-        Separation(Option<f32>),
-        Dilated(bool),
-        Formats(bool),
-    }
-
-    impl Compared {
-        pub fn separation(_metres: f32) -> Option<Compared> {
-            None
-        }
-    }
+    include!(concat!(env!("OUT_DIR"), "/compared.rs"));
 
     pub fn compare(_what: Compared) {}
 }
