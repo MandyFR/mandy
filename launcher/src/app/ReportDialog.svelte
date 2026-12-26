@@ -1,14 +1,17 @@
 <script lang="ts">
   import { tick } from 'svelte'
+  import { formatAgo } from '../lib/i18n/format'
   import { t } from '../lib/i18n/index.svelte'
   import { useStores } from '../lib/state/context'
-  import { MAX_REPLY, MAX_SAID, reportText } from '../lib/state/report'
+  import { MAX_SAID, pieces, reportText } from '../lib/state/report'
   import Button from '../lib/ui/Button.svelte'
   import { modal } from '../lib/ui/modal'
+  import Segmented from '../lib/ui/Segmented.svelte'
 
   /**
-   * A bug report from the player to the team (report.svelte.ts): what they were doing and where to answer them, both if
-   * they want, and the very text that leaves, one press away. Only the press of Send sends it.
+   * A bug report from the player to the team (report.svelte.ts): what they were doing, if they want, and the very text
+   * that leaves, one press away. Only the press of Send sends it. Beside it, the reports they sent already, with where the
+   * team is with each and its answer.
    */
   const { report, sendsReports } = useStores()
 
@@ -20,10 +23,20 @@
     development: 'report.development',
   } as const
 
+  const STATES = {
+    looking: 'report.state.looking',
+    dev: 'report.state.dev',
+    fixed: 'report.state.fixed',
+    answered: 'report.state.answered',
+  } as const
+
   const sent = $derived(report.outcome === 'sent')
+  /** Those sent already are beside a new one made by hand; after a crash, the window is about that crash until it left. */
+  const both = $derived((!report.crash || sent) && report.mine.length > 0)
+  const mine = $derived(both && report.view === 'mine')
   /** It did not leave: it can be tried again, or kept as a file. */
   const stuck = $derived(report.outcome !== null && !sent)
-  const preview = $derived(report.report ? reportText(report.report, report.said, report.reply) : '')
+  const preview = $derived(report.report ? reportText(report.report, report.said) : '')
   const fileName = $derived(report.saved?.split(/[\\/]/).pop() ?? '')
 
   const close = () => report.close()
@@ -42,7 +55,50 @@
     <h2 id="report-title">
       {t(!report.crash ? 'report.title.manual' : sendsReports ? 'report.title.crash' : 'report.save')}
     </h2>
-    {#if !sent}
+    {#if both}
+      <div class="views">
+        <Segmented
+          label={t('report.views')}
+          options={[
+            { value: 'new', label: t('report.view.new') },
+            { value: 'mine', label: t('report.view.mine') },
+          ]}
+          value={report.view}
+          onchange={(view) => report.turnTo(view)}
+        />
+      </div>
+    {/if}
+    {#if mine}
+      <!-- A long list scrolls, by the keyboard too. -->
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <ul class="mine" tabindex="0" aria-label={t('report.view.mine')}>
+        {#each report.mine as one (one.number)}
+          <li>
+            <div class="head">
+              <span class="which">
+                <b>{t('report.number', { number: one.number })}</b>
+                <span class="ago">{formatAgo(one.sentAt)}</span>
+              </span>
+              <span class="state {one.state}">
+                {one.state === 'fixed' && one.version
+                  ? t('report.state.fixed_in', { version: one.version })
+                  : t(STATES[one.state])}
+              </span>
+            </div>
+            <p class="about">{one.about || t(one.crash ? 'report.about.crash' : 'report.about.none')}</p>
+            {#if one.answer}
+              <p class="answer" class:news={one.news}>
+                {#each pieces(one.answer) as piece, i (i)}
+                  {#if piece.kind === 'bold'}<b>{piece.text}</b>{:else if piece.kind === 'code'}<code>
+                      {piece.text}
+                    </code>{:else}{piece.text}{/if}
+                {/each}
+              </p>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+    {:else if !sent}
       <p class="lead">{t(sendsReports ? 'report.lead' : 'report.lead_file')}</p>
 
       <label class="line" for="report-said">
@@ -57,20 +113,6 @@
         disabled={report.sending}
         bind:value={report.said}></textarea>
 
-      <label class="line" for="report-reply">
-        {t('report.reply')}
-        <span class="opt">{t('report.optional')}</span>
-      </label>
-      <input
-        id="report-reply"
-        type="text"
-        maxlength={MAX_REPLY}
-        autocomplete="off"
-        spellcheck="false"
-        disabled={report.sending}
-        bind:value={report.reply}
-      />
-
       <details>
         <summary>{t(sendsReports ? 'report.preview' : 'report.preview_file')}</summary>
         {#if report.report}
@@ -83,24 +125,27 @@
 
     <!-- Always there, so that a screen reader says what comes in it. -->
     <div class="said" role="status">
-      {#if report.sending}
+      {#if mine}
+        <!-- What is said of the new one is beside it. -->
+      {:else if report.sending}
         <p>{t('report.sending')}</p>
       {:else if sent}
         <p class="good">{t('report.sent', { number: report.number ?? 1 })}</p>
+        <p>{t('report.sent.follow')}</p>
       {:else if report.outcome}
         <p class="bad">{t(OUTCOMES[report.outcome])}</p>
       {:else if !report.report && !report.error}
         <p>{t('report.preparing')}</p>
       {/if}
-      {#if report.saved}
+      {#if report.saved && !mine}
         <p>{t('report.saved', { file: fileName })}</p>
-      {:else if report.error}
+      {:else if report.error && !mine}
         <p class="bad">{t(report.report ? 'report.save_failed' : 'report.prepare_failed', { why: report.error })}</p>
       {/if}
     </div>
 
     <div class="acts">
-      {#if sent}
+      {#if sent || mine}
         <Button variant="primary" onclick={close}>{t('report.close')}</Button>
       {:else if !sendsReports}
         <Button variant="ghost" onclick={close}>{t(report.saved ? 'report.close' : 'report.cancel')}</Button>
@@ -165,8 +210,7 @@
     font-weight: var(--fw-body);
     color: var(--sub);
   }
-  textarea,
-  input {
+  textarea {
     display: block;
     width: 100%;
     padding: 8px 11px;
@@ -182,8 +226,7 @@
     resize: none;
     line-height: 1.45;
   }
-  textarea:hover,
-  input:hover {
+  textarea:hover {
     background: var(--ui-field-hover);
   }
   ::placeholder {
@@ -214,6 +257,69 @@
     line-height: 1.5;
     white-space: pre-wrap;
     user-select: text;
+  }
+  .views {
+    margin-top: 14px;
+  }
+  /* The bar it scrolls by stands in the card's margin, not over the words. */
+  .mine {
+    max-height: 340px;
+    overflow: auto;
+    margin: 14px -16px 0 0;
+    padding: 0 16px 0 0;
+    list-style: none;
+  }
+  .mine li + li {
+    margin-top: 14px;
+    padding-top: 14px;
+    border-top: 1px solid var(--line);
+  }
+  .head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: var(--fs-control);
+  }
+  .ago {
+    margin-left: 8px;
+    font-size: var(--fs-small);
+    color: var(--sub);
+  }
+  .state {
+    flex: none;
+    font-size: var(--fs-small);
+    font-weight: var(--fw-label);
+    color: var(--mute);
+  }
+  .state.dev {
+    color: var(--warn);
+  }
+  .state.fixed,
+  .state.answered {
+    color: var(--ok);
+  }
+  .about {
+    margin-top: 4px;
+    font-size: var(--fs-control);
+    color: var(--mute);
+  }
+  .answer {
+    margin-top: 8px;
+    padding: 10px 12px;
+    border-radius: var(--r-control);
+    background: var(--ui-field);
+    font-size: var(--fs-control);
+    line-height: 1.5;
+    white-space: pre-wrap;
+    user-select: text;
+  }
+  .answer.news {
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+  code {
+    font-family: var(--font-mono);
+    font-size: var(--fs-small);
   }
   .said p {
     margin-top: 14px;

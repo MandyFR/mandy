@@ -15,6 +15,7 @@ import type {
   ModRelease,
   ModsOutcome,
   ModsReport,
+  MyReport,
   Package,
   Paths,
   PrepareState,
@@ -73,6 +74,8 @@ export const COMMAND_NAMES: readonly string[] = [
   'prepare_report',
   'send_report',
   'save_report',
+  'my_reports',
+  'my_reports_seen',
   'check_game_files',
   'cancel_game_files_check',
   'runtime_status',
@@ -195,9 +198,13 @@ export interface Commands {
   /** Makes the report to show, on the last run's crash or on nothing in particular; nothing is sent. */
   prepareReport(config: Config, diagnostic: boolean, crash: boolean): Promise<BugReport>
   /** Sends the report last made, with what the player wrote. */
-  sendReport(said: string, reply: string): Promise<SentReport>
+  sendReport(said: string): Promise<SentReport>
   /** Writes it in the logs folder and shows it in Explorer; resolves with the file. */
-  saveReport(said: string, reply: string): Promise<string>
+  saveReport(said: string): Promise<string>
+  /** The reports this player sent, the newest first; with `ask`, where the team is with them now. */
+  myReports(ask: boolean): Promise<MyReport[]>
+  /** The player looked at them: none has news any more. */
+  myReportsSeen(): Promise<void>
   openLogs(): Promise<void>
   openLink(name: string): Promise<void>
   /**
@@ -286,8 +293,10 @@ export function createCommands(invoke: InvokeFn): Commands {
     copyInfo: (config, diagnostic) => call('copy_info', { config, diagnostic }),
     saveLogs: (config, diagnostic) => call('save_logs', { config, diagnostic }),
     prepareReport: (config, diagnostic, crash) => call('prepare_report', { config, diagnostic, crash }),
-    sendReport: (said, reply) => call('send_report', { said, reply }),
-    saveReport: (said, reply) => call('save_report', { said, reply }),
+    sendReport: (said) => call('send_report', { said }),
+    saveReport: (said) => call('save_report', { said }),
+    myReports: (ask) => call('my_reports', { ask }),
+    myReportsSeen: () => call('my_reports_seen'),
     openLogs: () => call('open_logs'),
     openLink: (name) => call('open_link', { name }),
     createShortcuts: () => call('create_shortcuts'),

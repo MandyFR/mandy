@@ -662,6 +662,24 @@ export interface BugReport {
 /** `send_report`: how it went. `development` is a launcher that is not a released one, which sends nothing. */
 export type SentReport = { kind: 'sent'; number: number } | { kind: 'many' | 'failed' | 'development' }
 
+/** `my_reports`: a report this player sent, and where the team is with it. */
+export interface MyReport {
+  number: number
+  /** In seconds since 1970. */
+  sentAt: number
+  /** The start of what the player wrote. */
+  about: string
+  crash: boolean
+  /** The cause is searched; it is being corrected; it is; there was nothing to correct. */
+  state: 'looking' | 'dev' | 'fixed' | 'answered'
+  /** The version its correction comes with, once `fixed`. */
+  version: string
+  /** The team's answer, with Discord's own `**bold**` and `code`. */
+  answer: string
+  /** The team did something of it since the player last looked. */
+  news: boolean
+}
+
 export interface SavedLogs {
   path: string
   warning: string | null

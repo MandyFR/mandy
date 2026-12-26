@@ -16,6 +16,7 @@ mod live_count;
 mod memory;
 mod message;
 mod mods;
+mod my_reports;
 mod page_file;
 mod partial;
 mod pcsetup;
@@ -342,18 +343,39 @@ fn shown_report(state: &Launcher) -> Reply<report::Report> {
 
 /// The player pressed Send: the report they see, with what they wrote.
 #[tauri::command]
-async fn send_report(state: State<'_, Launcher>, said: String, reply: String) -> Reply<report::Sent> {
+async fn send_report(state: State<'_, Launcher>, said: String) -> Reply<report::Sent> {
     let (report, base) = (shown_report(&state)?, state.base.clone());
-    async_runtime::spawn_blocking(move || report::send(&report, &said, &reply, &base)).await.map_err(|error| error.to_string())
+    async_runtime::spawn_blocking(move || {
+        let sent = report::send(&report, &said, &base);
+        if let report::Sent::Sent { number } = sent {
+            my_reports::sent(&base, number, &said, report.is_crash(), stats::now());
+        }
+        sent
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+/// The reports this player sent; with `ask`, where the team is with them now.
+#[tauri::command]
+async fn my_reports(state: State<'_, Launcher>, ask: bool) -> Reply<Vec<my_reports::Mine>> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || my_reports::mine(&base, ask)).await.map_err(|error| error.to_string())
+}
+
+/// The player looked at them.
+#[tauri::command]
+fn my_reports_seen(state: State<'_, Launcher>) {
+    my_reports::seen(&state.base);
 }
 
 /// The same report as a text file in the logs folder, then Explorer on it.
 #[tauri::command]
-async fn save_report(state: State<'_, Launcher>, said: String, reply: String) -> Reply<PathBuf> {
+async fn save_report(state: State<'_, Launcher>, said: String) -> Reply<PathBuf> {
     let (report, base) = (shown_report(&state)?, state.base.clone());
     async_runtime::spawn_blocking(move || {
         self::reply((|| {
-            let path = report::save(&report, &said, &reply, &base, stats::now())?;
+            let path = report::save(&report, &said, &base, stats::now())?;
             diagnostics::reveal(&path)?;
             Ok(path)
         })())
@@ -1589,6 +1611,8 @@ fn main() {
             prepare_report,
             send_report,
             save_report,
+            my_reports,
+            my_reports_seen,
             check_game_files,
             cancel_game_files_check,
             runtime_status,
