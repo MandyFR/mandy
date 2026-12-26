@@ -61,7 +61,7 @@ const fn reads(register: Register, field: u64) -> Fault {
     Fault::Reads { register, holds: 0, field }
 }
 
-static PLACES: [Place; 4] = [
+static PLACES: [Place; 5] = [
     // The kind of a streamed object: three tables are asked for its number, and only the first two answers are tested.
     // Met at the end of the loading, on some PCs at every start. The caller asks a table with the kind; 255 is the one
     // number that table answers "none" for, and the caller then leaves by its own way out.
@@ -110,6 +110,18 @@ static PLACES: [Place; 4] = [
             (0x33a_dee9, Code::new(11, 0x0949_e920_3832_50a2)),
         ],
         what: "a character's list of contacts was gone while its count was not: the first, as in an empty list",
+    },
+    // A search among the characters for one that is free: one just made has no tasks yet. It is not free.
+    Place {
+        name: "character",
+        at: 0x4be_bb60,
+        fault: reads(rax, 0x650),
+        answer: Answer::At(0x4be_bbb1, None),
+        code: &[
+            (0x4be_bb55, Code::new(18, 0x4d38_6bf3_c7dc_3119)),
+            (0x4be_bbb1, Code::new(13, 0x874a_5405_1e7e_2b41)),
+        ],
+        what: "a search for a free character met one that has no tasks yet: it is not free",
     },
 ];
 
@@ -327,6 +339,11 @@ mod tests {
         for (at, on) in [(0x33a_e9a0, 0x33a_e9d9), (0x33a_e356, 0x33a_e309), (0x33a_db05, 0x33a_dee9)] {
             assert_eq!(goes_on(at), (on, 0));
         }
+    }
+
+    #[test]
+    fn a_character_without_tasks_is_not_free() {
+        assert_eq!(goes_on(0x4be_bb60).0, 0x4be_bbb1, "the way out of the other tests, which clears the answer");
     }
 
     /// Every place: its own fault is answered, and no other.
