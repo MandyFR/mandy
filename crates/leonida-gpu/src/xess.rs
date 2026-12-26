@@ -808,6 +808,11 @@ fn record(
     let missing = crate::fsr::missing_slots(&prepared.host, &mut slots);
     let recorded = match (prepared.host[0], prepared.host[2], prepared.host[1], prepared.host[OUTPUT]) {
         (Some(colour), Some(vectors), Some(depth), Some(output)) => {
+            // With `LEONIDA_UPSCALER_CLEAN`, the colour and the motion
+            // vectors without their broken texels, in copies of ours.
+            let cleaned = crate::upscaler_clean::record(list, state, title_list, colour, vectors, given.render);
+            let colour = cleaned.colour.as_ref().unwrap_or(colour);
+            let vectors = cleaned.vectors.as_ref().unwrap_or(vectors);
             // With `LEONIDA_UPSCALER_FIREFLY_CLAMP`, the colour's lone
             // over-bright pixels clamped into a texture of ours, which the
             // list holds.
