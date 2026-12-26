@@ -725,7 +725,7 @@ struct Slots([u64; NATIVE_SLOTS]);
 /// # Safety
 /// `entry` is a native handler of the title ([`natives::scan`]), called on a title thread with the arguments that
 /// native takes.
-unsafe fn call_native(entry: usize, args: &[u64]) -> [u64; 4] {
+pub(crate) unsafe fn call_native(entry: usize, args: &[u64]) -> [u64; 4] {
     let mut slots = Slots([0; NATIVE_SLOTS]);
     let n = args.len().min(NATIVE_SLOTS);
     slots.0[..n].copy_from_slice(&args[..n]);

@@ -141,6 +141,20 @@ pub(super) struct Menu {
     /// The recommended settings for this PC under review (`super::recommend`):
     /// while it is there the menu shows it and it takes every press.
     pub(super) review: Option<super::recommend::Review>,
+    /// What is asked before the game ends, the menu itself being shut.
+    pub(super) leaving: Option<super::leave::Leave>,
+}
+
+impl Menu {
+    /// What is `held` at this poll; what of it was not at the last one.
+    pub(super) fn set_held(&mut self, held: u32) -> u32 {
+        held & !std::mem::replace(&mut self.held, held)
+    }
+
+    /// The clicks and wheel turns that wait for this poll, taken.
+    pub(super) fn mouse_let_go(&mut self) -> Vec<(MouseAct, super::cards::Pointed)> {
+        std::mem::take(&mut self.mouse)
+    }
 }
 
 /// The menu's own file as it stands: read once, then as changed.
@@ -273,7 +287,7 @@ pub fn mouse(act: MouseAct, fx: f32, fy: f32) -> bool {
     let Some(s) = guard.as_mut() else {
         return false;
     };
-    if !s.menu.open {
+    if !s.menu.open && !super::leave::takes_input(s) {
         return false;
     }
     match act {
@@ -494,6 +508,10 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     s.menu.last_vks.clear();
     s.menu.last_vks.extend_from_slice(raw_vks);
     compare(s, held);
+    // The question before the game ends takes every key and click.
+    if let Some(taken) = super::leave::poll(s, held, pad_buttons, raw_vks, now) {
+        return taken;
+    }
     // The numbers of the card "Right now", fresh about twice a second while the menu shows.
     if s.menu.open && s.menu.live_due.is_none_or(|due| now >= due) {
         s.menu.live_due = Some(now + LIVE_EVERY);
@@ -702,6 +720,12 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     true
 }
 
+/// Takes the cards off the screen.
+pub(super) fn take_away() {
+    super::cards::retire();
+    overlay::hide();
+}
+
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.review = None;
@@ -724,8 +748,7 @@ pub(super) fn close(s: &mut State) {
         &s.menu.last_vks,
         Instant::now(),
     ));
-    super::cards::retire();
-    overlay::hide();
+    take_away();
 }
 
 fn act_on(s: &mut State, act: u32) {
@@ -913,8 +936,7 @@ pub(super) fn setting_about(def: &leonida_game::settings::Setting) -> String {
 /// recommended settings too, while it is up).
 pub(super) fn show(s: &State) {
     if !super::cards::show(s) {
-        super::cards::retire();
-        overlay::hide();
+        take_away();
     }
 }
 
@@ -1095,7 +1117,6 @@ mod dialog_cap_tests {
     use super::*;
 
     /// The tests here install the one state: one at a time.
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn install(menu: Menu) {
         *super::super::state() = Some(super::super::State {
@@ -1120,7 +1141,7 @@ mod dialog_cap_tests {
     /// a new press.
     #[test]
     fn a_key_still_held_when_the_dialog_wait_hits_its_cap_does_not_fire() {
-        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = super::super::test_menu_lock();
         for (action, vks) in [(TOGGLE, &[0x79u8][..]), (CONFIRM, &[0x0Du8][..])] {
             let mut menu = Menu::default();
             let now = Instant::now();
@@ -1146,7 +1167,7 @@ mod dialog_cap_tests {
         use super::super::extra::{Answer, HeapTold};
         use super::super::look::{self, Item};
         use std::sync::{Arc, Mutex, mpsc};
-        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = super::super::test_menu_lock();
         // Windows: says what it was asked for, and answers when told to, or after a while on this thread's behalf.
         const PATIENCE: Duration = Duration::from_secs(3);
         let (asked, was_asked) = mpsc::channel::<u32>();
@@ -1212,7 +1233,7 @@ mod dialog_cap_tests {
     /// first: RB still down is not the next tab, until all are let go.
     #[test]
     fn what_opened_the_menu_acts_only_once_let_go() {
-        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = super::super::test_menu_lock();
         const LB: u32 = 0x400;
         const RB: u32 = 0x800;
         const VIEW: u32 = 0x2;
@@ -1283,7 +1304,7 @@ mod dialog_cap_tests {
     /// the character). The menu stays closed and the title gets the poll.
     #[test]
     fn rb_with_the_d_pad_in_game_is_the_titles() {
-        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = super::super::test_menu_lock();
         const RB: u32 = 0x800;
         install(Menu::default());
         for (held, dpad) in [(RIGHT, 0x200), (LEFT, 0x100)] {

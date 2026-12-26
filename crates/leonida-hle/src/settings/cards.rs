@@ -85,6 +85,10 @@ fn heading(s: &State, limit: Option<Limit>) -> Option<(String, String)> {
 
 /// The menu as cards, for the tab and row the cursor is on.
 pub(super) fn menu_view(s: &State) -> MenuView {
+    // What is asked before the game ends stands alone.
+    if let Some(question) = super::leave::view(s) {
+        return question;
+    }
     // The recommended settings under review take the whole menu.
     if let Some(r) = &s.menu.review {
         return super::recommend::card_view(r, s.menu.look.pad);
@@ -284,8 +288,13 @@ impl Maps {
         key.hover = None;
         // The live numbers and what they say change as the game runs: not a change of what a click is on.
         key.live = None;
-        key.heading = None;
-        key.heading_warn = false;
+        if view.question {
+            // Its answers stay where they are, whichever is picked.
+            key.button = None;
+        } else {
+            key.heading = None;
+            key.heading_warn = false;
+        }
         if self.view.as_ref() != Some(&key) {
             self.retire();
             self.view = Some(key);
@@ -552,6 +561,9 @@ pub(super) fn point(fx: f32, fy: f32) -> Option<Pointed> {
 /// changed. A click on cards no longer shown is taken and does nothing; one on
 /// a slider holds it from there on ([`drag`]).
 pub(super) fn apply(s: &mut State, act: MouseAct, at: &Pointed) -> (bool, bool) {
+    if super::leave::takes_input(s) {
+        return if at.stamp == maps().stamp { super::leave::mouse(s, act, at.hit) } else { (true, false) };
+    }
     // The Online tab's rows may be others by now: what was aimed at is gone.
     if act != MouseAct::Move && look::on_online(s) && super::online::follow(s) {
         return (true, true);
@@ -686,7 +698,7 @@ fn seen_through(s: &State) -> u8 {
 /// Shows the menu as it stands as cards, from the next present on. False if
 /// there is nothing to show.
 pub(super) fn show(s: &State) -> bool {
-    if s.opts.is_empty() {
+    if s.opts.is_empty() && s.menu.leaving.is_none() {
         return false;
     }
     // The crate's own words follow the host's language (the first call sets it).
@@ -1347,6 +1359,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_click_on_cards_no_longer_shown_is_let_go() {
+        let _one = super::super::test_menu_lock();
         let mut s = state(None);
         let now = shown(&s);
         let v = menu_view(&s);
@@ -1382,6 +1395,7 @@ pub(super) mod tests {
 
     #[test]
     fn publishing_a_stale_or_resized_paint_leaves_the_map_retired() {
+        let _one = super::super::test_menu_lock();
         let mut maps = Maps::default();
         let mut view = MenuView::default();
         let epoch = maps.show(&view);
@@ -1459,6 +1473,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_slider_follows_the_mouse_until_it_lets_go() {
+        let _one = super::super::test_menu_lock();
         let mut s = state(None);
         let o = go_to(&mut s, "color_contrast");
         let laid = seen(&s);
@@ -1496,6 +1511,7 @@ pub(super) mod tests {
     /// and an arrow clicked twice works its own row twice. The keys go on from there.
     #[test]
     fn a_click_leaves_the_list_where_it_is() {
+        let _one = super::super::test_menu_lock();
         let mut s = state(None);
         let seen = |s: &State| seen_on(s, (1280, 720));
         for tab in 0..look::tabs(&s).len() {
@@ -1545,6 +1561,7 @@ pub(super) mod tests {
     /// A row that opens stays in view with what it opens, and the second half of a double click on it does nothing.
     #[test]
     fn a_double_click_on_a_row_that_opens_opens_it() {
+        let _one = super::super::test_menu_lock();
         let mut s = state(None);
         let seen = |s: &State| seen_on(s, (1280, 720));
         let tabs = look::tabs(&s);
@@ -1792,6 +1809,7 @@ pub(super) mod tests {
     /// wherever it is clicked), a segment takes its value, and the way out goes back before it closes.
     #[test]
     fn the_online_tabs_buttons_are_clicked_and_its_names_are_not() {
+        let _one = super::super::test_menu_lock();
         use super::super::online::{self, Row, tests as pretend};
         let mut s = state(None);
         let click = |s: &mut State, hit: Hit| {
@@ -1906,6 +1924,7 @@ pub(super) mod tests {
     /// A click on a size lights it, a double click no more than that; the next one asks Windows.
     #[test]
     fn a_double_click_on_a_shader_heaps_size_only_lights_it() {
+        let _one = super::super::test_menu_lock();
         let (mut s, entry, asked) = on_the_heap();
         let click = |s: &mut State, value: usize| {
             mouse_on(s, MouseAct::Click, Some(Hit::Choice { entry, value }), None);
@@ -2056,6 +2075,28 @@ pub(super) mod tests {
         }
         let png = leonida_menu::png::encode(w, h, 3, (w * 3) as usize, &rgb);
         std::fs::write(path, png).expect("the preview is written");
+    }
+
+    /// Writes what is asked and told before the game ends, in every language, as PNGs into the folder `LEONIDA_F1_SHOTS`
+    /// names: `cargo test -p leonida-hle --lib leave_previews -- --ignored`, alone (it changes the language).
+    #[test]
+    #[ignore = "writes PNG previews of the question before the game ends: set LEONIDA_F1_SHOTS to a folder"]
+    fn leave_previews() {
+        let Some(dir) = std::env::var_os("LEONIDA_F1_SHOTS").map(std::path::PathBuf::from) else {
+            return;
+        };
+        std::fs::create_dir_all(&dir).expect("the folder");
+        leonida_menu::i18n::set_host(leonida_core::i18n::lookup);
+        for (tag, _) in leonida_core::i18n::languages() {
+            leonida_core::i18n::set_language(Some(tag));
+            let mut s = state(None);
+            for n in 0..super::super::leave::preview(&mut s, 0) {
+                super::super::leave::preview(&mut s, n);
+                s.menu.look.pad = n == 1;
+                write_preview(&s, (1280, 720), 1.0, &dir.join(format!("leave-{tag}-{n}.png")));
+            }
+        }
+        leonida_core::i18n::set_language(Some("en"));
     }
 
     /// Writes the Online tab's pages, before a session and in one, as its host, as a guest and as a guest asked into a

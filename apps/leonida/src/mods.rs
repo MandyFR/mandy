@@ -472,6 +472,29 @@ fn warn_ampere_external_unlocker_dlss() {
 /// from a copy in `%TEMP%`, so that Insert can reload them.
 const ASI_HOSTS: &[&str] = &["vicehook.dll"];
 
+/// A mod loader that puts the rows of its mods into the title's pause menu, and changes the same functions of the title
+/// for it: its file beside `leonida.exe`, and the one of Windows' names it is started by.
+const MENU_HOST: [&str; 2] = ["vise_core.dll", "xinput1_4.dll"];
+
+/// That loader's file, where it is loaded or will be (it looks for the title once it runs).
+pub fn fills_the_pause_menu() -> Option<&'static str> {
+    let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_owned));
+    let is_there = beside.is_some_and(|dir| MENU_HOST.iter().all(|file| dir.join(file).is_file()));
+    (is_there || is_loaded(MENU_HOST[0])).then_some(MENU_HOST[0])
+}
+
+#[cfg(windows)]
+fn is_loaded(file: &str) -> bool {
+    let name: Vec<u16> = file.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: a NUL-terminated name.
+    !unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(name.as_ptr()) }.is_null()
+}
+
+#[cfg(not(windows))]
+fn is_loaded(_file: &str) -> bool {
+    false
+}
+
 /// What happened to one mod file in [`load_folders`].
 #[derive(Debug, PartialEq, Eq)]
 enum ModEvent {

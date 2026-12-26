@@ -26,6 +26,7 @@ mod extra;
 mod file;
 mod fps_panel;
 pub mod highlights;
+pub(crate) mod leave;
 mod live;
 mod look;
 mod looks;
@@ -345,6 +346,13 @@ pub(crate) use online::{chat_key, draft};
 
 pub(super) fn set_menu_open(open: bool) {
     MENU_OPEN.store(open, Ordering::Relaxed);
+}
+
+/// Held by the tests that open the menu, or what stands in its place: whether it is open is the process's.
+#[cfg(test)]
+fn test_menu_lock() -> std::sync::MutexGuard<'static, ()> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
