@@ -32,7 +32,7 @@ All contributions are licensed under **GPL-3.0-or-later** ([LICENSE](LICENSE)).
 ## Before you start
 
 **One place:** Mandy is worked on at [git.getmandy.ch/Mandy/Mandy](https://git.getmandy.ch/Mandy/Mandy), a Forgejo
-forge. Anyone can register there, fork it and open a pull request. The repositories on GitHub
+forge. Anyone can sign in there with a GitHub account or register, fork it and open a pull request. The repositories on GitHub
 ([MandyFR/mandy](https://github.com/MandyFR/mandy)) and git.gtahub.st are copies: what is merged there is wiped by
 the next copy, so pull requests are not taken there.
 
