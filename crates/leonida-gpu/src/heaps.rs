@@ -250,14 +250,39 @@ fn goes_beside(others: usize, kept: usize) -> bool {
     others >= kept
 }
 
-/// [`heap_size_for`] on this run and card.
+/// [`heap_size_for`] on this run and card, and `LEONIDA_CARD_HEAP_MB`.
 fn heap_size(kind: Kind) -> u64 {
-    heap_size_for(
+    let size = heap_size_for(
         kind,
         crate::perf_flags::card_heap_kinds(),
         crate::cardmem::small_host_card,
         crate::pieces::geometry_sizing,
-    )
+    );
+    if kind == Kind::Card { size.min(asked_heap().unwrap_or(size)) } else { size }
+}
+
+/// The size of a heap of [`Kind::Card`] that `LEONIDA_CARD_HEAP_MB` names, `4`, `8` or `16`:
+/// a smaller one than its own is taken. Off (none) until it is measured in the game.
+///
+/// Windows gives a heap one piece of the card's memory. On a full card these heaps, of the
+/// render targets' priority, take the place of what is ranked lower and lies in one large
+/// piece: on an RTX 4070 Laptop 8 GB, outside the game, a card filled with heaps of 32 MB
+/// had one of 176 MB at the rank of the title's graphics heap moved to the PC's memory
+/// (15.2 ms to read it for 1.8), and one filled with heaps of 8 MB had not, and held
+/// 500 MB more (`crate::demoted`). A piece larger than such a heap has one of
+/// [`SMALL_HEAP`] made for it, as before ([`size_to_hold`]).
+fn asked_heap() -> Option<u64> {
+    static ASKED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let mb = leonida_core::switch::word("LEONIDA_CARD_HEAP_MB", &["4", "8", "16"])?.parse::<u64>().ok()?;
+        tracing::info!(mb, "placed buffers: the card's heaps for any buffer are of this size (LEONIDA_CARD_HEAP_MB)");
+        Some(mb << 20)
+    })
+}
+
+/// The size of a heap made for a piece of `len` bytes, `usual` being its kind's.
+fn size_to_hold(usual: u64, len: u64) -> u64 {
+    if len <= usual { usual } else { SMALL_HEAP.max(len) }
 }
 
 /// The kind a piece of `len` bytes asked of `kind` for `pool` with no buffer
@@ -649,8 +674,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
-    let size = heap_size(kind);
-    let heap = make(device, kind, false)?;
+    let size = size_to_hold(heap_size(kind), len);
+    let heap = make(device, kind, size, false)?;
     let made = Heap {
         heap: heap.clone(),
         size,
@@ -692,15 +717,14 @@ fn uncleared(kind: Kind) -> D3D12_HEAP_FLAGS {
     }
 }
 
-/// A heap of `kind`, made, counted, its residency and name set; `None`
+/// A heap of `kind` and of `size` bytes, made, counted, its residency and name set; `None`
 /// when the driver refuses it (the pool's [`Growth`] says what follows).
 /// `ahead`: made ahead ([`ahead`]), with no take waiting for it: a refusal
 /// is counted and leaves the pool's [`Growth`] as it is, which only a real
 /// take decides (the next take short of room tries, and is refused or not
 /// by itself). `#[track_caller]`: `crate::made::at` names the taker.
 #[track_caller]
-fn make(device: &ID3D12Device, kind: Kind, ahead: bool) -> Option<ID3D12Heap> {
-    let size = heap_size(kind);
+fn make(device: &ID3D12Device, kind: Kind, size: u64, ahead: bool) -> Option<ID3D12Heap> {
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {
@@ -876,7 +900,7 @@ fn ahead(device: &ID3D12Device, kind: Kind) {
     }
     let device = device.clone();
     let made = std::thread::Builder::new().name("leonida-heap-ahead".into()).spawn(move || {
-        if let Some(heap) = make(&device, kind, true) {
+        if let Some(heap) = make(&device, kind, heap_size(kind), true) {
             install_empty(kind, heap);
         }
         AHEAD[kind as usize].store(false, Ordering::Release);
@@ -1615,6 +1639,19 @@ mod tests {
         }
         for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
             assert_eq!(heap_size_for(kind, true, || true, no_geometry), HEAP);
+        }
+    }
+
+    /// A piece always fits the heap made for it, also where `LEONIDA_CARD_HEAP_MB` asks for
+    /// heaps smaller than the largest piece.
+    #[test]
+    fn a_heap_holds_the_piece_it_is_made_for() {
+        for usual in [4 << 20, 8 << 20, 16 << 20, SMALL_HEAP, HEAP] {
+            for len in [STEP, 4 << 20, (8 << 20) + STEP, MOST] {
+                let size = size_to_hold(usual, len);
+                assert!(size >= len && (size == usual || size == SMALL_HEAP), "{usual} {len}: {size}");
+                assert_eq!(size == usual, len <= usual);
+            }
         }
     }
 
