@@ -4529,6 +4529,25 @@ impl State {
         self.after_foreign(list);
     }
 
+    /// With ray tracing off, behind a dispatch of `p`: the passes that stand in for what its rays would have given, where
+    /// it is one of the programs they follow (`crate::ambient`).
+    #[cold]
+    fn light_without_rays(&mut self, list: &HostList, p: &HostPipeline) {
+        use crate::ambient::{self, Ran, Role};
+        let Some(stage) = p.stages.first() else { return };
+        let Some(role) = Role::of(&stage.shader.hash) else { return };
+        let frame = (role == Role::Resolve).then(|| self.numbers_on_card(list, ambient::FRAME)).flatten();
+        let constants = stage.translated().used.iter().find(|u| u.root == RootType::Constants).map(|u| usize::from(u.slot));
+        let first = match constants.and_then(|slot| self.compute.get(slot)) {
+            Some(Root::Constants(words)) => words.first().copied(),
+            _ => None,
+        };
+        let views = |place| self.rr_view(place).map(|view| crate::descriptor::host::placed_texture(&view).unwrap_or(view));
+        if ambient::after(list, role, &Ran { views: &views, frame, first }) {
+            self.after_foreign(list);
+        }
+    }
+
     /// Where the card reads the first `len` bytes of the numbers the title's compute tables have at
     /// `place`, as the program just run with them did: constants ([`table_constants`]), or the start of a
     /// buffer it reads, in the copy that view's slot shows. The buffer, and the byte there (on 16). None
@@ -6329,6 +6348,9 @@ impl State {
         crate::counts::add(crate::counts::Of::Dispatched);
         if crate::rr::raw::live() {
             self.raw_reflections(list, p, None);
+        }
+        if crate::ambient::armed() {
+            self.light_without_rays(list, p);
         }
     }
 
@@ -9680,6 +9702,9 @@ impl State {
             crate::counts::add(crate::counts::Of::Dispatched);
             if crate::rr::raw::live() {
                 self.raw_reflections(list, p, counter.as_ref().map(|(buffer, at)| (&**buffer, *at)));
+            }
+            if crate::ambient::armed() {
+                self.light_without_rays(list, p);
             }
         } else {
             crate::counts::add(crate::counts::Of::Drawn);

@@ -4266,7 +4266,7 @@ fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, w
 
 /// Stops the run on a host device missing `SV_Barycentrics` or mesh shaders
 /// (SM 6.6), before `require_ray_queries` runs so cards without these
-/// capabilities are not told `LEONIDA_ALLOW_NO_RT=1` can bypass them.
+/// capabilities are not told `LEONIDA_RT=off` can bypass them.
 fn require_shader_caps(device: &ID3D12Device) {
     let barycentrics = barycentrics_supported(device);
     let mesh_shaders = mesh_shaders_supported(device);
@@ -4389,7 +4389,7 @@ fn shader_caps_refusal_names_missing_caps_and_cards() {
             ] {
                 assert!(msg.contains(part), "{part:?} in {msg}");
             }
-            assert!(!msg.contains("LEONIDA_ALLOW_NO_RT"), "{msg}");
+            assert!(!msg.contains("LEONIDA_RT"), "{msg}");
             assert!(!msg.contains("nodxr"), "{msg}");
             assert!(!msg.to_ascii_lowercase().contains("dxr"), "{msg}");
             if wine {
@@ -4399,36 +4399,6 @@ fn shader_caps_refusal_names_missing_caps_and_cards() {
                 assert!(!msg.contains("vkd3d"), "{msg}");
             }
         }
-    }
-}
-
-/// What a host device's ray-tracing tier means for a run.
-#[derive(Debug, PartialEq, Eq)]
-enum RayQueries {
-    /// Tier 1.1 or above: the host runs the title's ray queries.
-    Supported,
-    /// Tier 1.0: the title reaches gameplay, but host ray tracing is off
-    /// (`crate::rt` needs 1.1), so indirectly lit places go dark.
-    Partial,
-    /// The tier could not be read: the run goes on, host ray tracing off.
-    Unknown,
-    /// No ray tracing, run anyway (`LEONIDA_ALLOW_NO_RT`).
-    AllowedWithout,
-    /// No ray tracing: the run stops before the title stalls or crashes in
-    /// its first 3D scene.
-    Refused,
-}
-
-/// The verdict for a device whose ray-tracing tier (`D3D12_RAYTRACING_TIER`,
-/// e.g. 11 for 1.1) is `tier` (`None`: the query failed), given
-/// `LEONIDA_ALLOW_NO_RT`.
-fn ray_queries(tier: Option<i32>, allow_without: bool) -> RayQueries {
-    match tier {
-        None => RayQueries::Unknown,
-        Some(t) if t >= D3D12_RAYTRACING_TIER_1_1.0 => RayQueries::Supported,
-        Some(t) if t >= D3D12_RAYTRACING_TIER_1_0.0 => RayQueries::Partial,
-        Some(_) if allow_without => RayQueries::AllowedWithout,
-        Some(_) => RayQueries::Refused,
     }
 }
 
@@ -4463,8 +4433,8 @@ fn ray_queries_refusal(tier: i32, wine: bool) -> String {
         "host device: unsupported GPU: it reports no DirectX ray tracing (DXR tier {}), and leonida needs DXR \
          (tier 1.1 for full lighting); without it the title stalls or crashes once it reaches its first 3D scene. \
          This is a missing GPU capability, not a lost device. GPUs below DXR 1.1 (GTX 10- and 16-series, \
-         RX 5000 / RDNA 1, many integrated GPUs) are not supported: {SUPPORTED_GPUS}. LEONIDA_ALLOW_NO_RT=1 starts \
-         the title anyway, with host ray tracing off.{}",
+         RX 5000 / RDNA 1, many integrated GPUs) are not supported: {SUPPORTED_GPUS}. LEONIDA_RT=off starts the title \
+         anyway, with ray tracing off: not tried on such a card.{}",
         tier_text(tier),
         if wine { WINE_TIER } else { "" }
     )
@@ -4473,50 +4443,30 @@ fn ray_queries_refusal(tier: i32, wine: bool) -> String {
 /// The warning a tier-1.0 run goes on with.
 fn ray_queries_partial(wine: bool) -> String {
     format!(
-        "host device: DXR tier 1.0: the title runs, but host ray tracing needs tier 1.1 and stays off, so \
-         indirectly lit places are dark. GPUs below DXR 1.1 are not supported: {SUPPORTED_GPUS}.{}",
+        "host device: DXR tier 1.0: the title runs, but host ray tracing needs tier 1.1 and stays off: \
+         its light is an estimate. GPUs below DXR 1.1 are not supported: {SUPPORTED_GPUS}.{}",
         if wine { WINE_TIER } else { "" }
     )
 }
 
-/// Stops the run on a host device with no ray tracing, unless
-/// `LEONIDA_ALLOW_NO_RT` allows it: the title's ray-traced work would otherwise
-/// be dropped and the title led into a stall or crash. Warns at tier 1.0 or
-/// when the tier can't be read. `create()` has one caller, `host()`, which
-/// runs this; leonida_shader's `Host` makes its own device and is not checked.
+/// Decides whether the title's rays are traced on the host device (`crate::rtmode`), and stops the run on one with no ray
+/// tracing unless the player turned it off (`LEONIDA_RT`, or `LEONIDA_ALLOW_NO_RT`). Warns at tier 1.0 or when the tier
+/// can't be read. `create()` has one caller, `host()`, which runs this; leonida_shader's `Host` makes its own device and
+/// is not checked.
 fn require_ray_queries(device: &ID3D12Device) {
     let tier = raytracing_tier(device);
     let wine = on_wine();
-    match ray_queries(tier, leonida_core::switch::on("LEONIDA_ALLOW_NO_RT")) {
-        RayQueries::Supported => {}
-        RayQueries::Partial => tracing::warn!("{}", ray_queries_partial(wine)),
-        RayQueries::Unknown => {
-            tracing::warn!("host device: the ray-tracing tier could not be read; host ray tracing stays off")
-        }
-        RayQueries::AllowedWithout => tracing::warn!(
-            tier = %tier_text(tier.unwrap_or(0)),
-            "host device: no DXR, run anyway (LEONIDA_ALLOW_NO_RT): host ray tracing is off and its work is \
-             dropped; expect stalls or a crash in 3D scenes"
-        ),
-        RayQueries::Refused => {
-            // The log is the process' stderr, so this one line reaches both.
-            tracing::error!("{}", ray_queries_refusal(tier.unwrap_or(0), wine));
-            crate::refusal::stop("it has no DirectX ray tracing (DXR)");
-        }
+    if !crate::rtmode::settle(tier) {
+        // The log is the process' stderr, so this one line reaches both.
+        tracing::error!("{}", ray_queries_refusal(tier.unwrap_or(0), wine));
+        crate::refusal::stop("it has no DirectX ray tracing (DXR)");
     }
-}
-
-#[cfg(test)]
-#[test]
-fn only_a_device_without_ray_tracing_is_refused() {
-    let none = Some(D3D12_RAYTRACING_TIER_NOT_SUPPORTED.0);
-    assert_eq!(ray_queries(none, false), RayQueries::Refused);
-    assert_eq!(ray_queries(none, true), RayQueries::AllowedWithout);
-    for allow in [false, true] {
-        assert_eq!(ray_queries(Some(D3D12_RAYTRACING_TIER_1_0.0), allow), RayQueries::Partial);
-        assert_eq!(ray_queries(Some(D3D12_RAYTRACING_TIER_1_1.0), allow), RayQueries::Supported);
-        assert_eq!(ray_queries(Some(D3D12_RAYTRACING_TIER_1_1.0 + 1), allow), RayQueries::Supported);
-        assert_eq!(ray_queries(None, allow), RayQueries::Unknown);
+    match tier {
+        Some(t) if t >= D3D12_RAYTRACING_TIER_1_0.0 && t < D3D12_RAYTRACING_TIER_1_1.0 => {
+            tracing::warn!("{}", ray_queries_partial(wine));
+        }
+        Some(_) => {}
+        None => tracing::warn!("host device: the ray-tracing tier could not be read; host ray tracing stays off"),
     }
 }
 
@@ -4524,7 +4474,7 @@ fn only_a_device_without_ray_tracing_is_refused() {
 #[test]
 fn the_refusal_names_the_tier_the_cards_and_the_way_round() {
     let native = ray_queries_refusal(D3D12_RAYTRACING_TIER_NOT_SUPPORTED.0, false);
-    for part in ["DXR tier 0.0", "tier 1.1", "RX 5000", "LEONIDA_ALLOW_NO_RT=1", "not a lost device", SUPPORTED_GPUS] {
+    for part in ["DXR tier 0.0", "tier 1.1", "RX 5000", "LEONIDA_RT=off", "not a lost device", SUPPORTED_GPUS] {
         assert!(native.contains(part), "{part:?} in {native}");
     }
     assert!(!native.contains("vkd3d"), "{native}");

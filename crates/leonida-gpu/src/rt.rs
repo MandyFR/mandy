@@ -69,7 +69,8 @@
 //! compaction copy compacts the host structure to the size in that layer buffer. Without host
 //! ray tracing ([`ready`]: no hooks, or a device below tier 1.1) the calls make nothing, the
 //! prebuild is the console library's own and the title's memory functions run as they were
-//! ([`crate::bvh`]).
+//! ([`crate::bvh`]). With ray tracing off (`crate::rtmode`) the title is told that no bottom level has
+//! any bytes, nothing is built, and every query traces the empty top level.
 //!
 //! Each host bottom level also has a copy of its triangles' positions in one pool buffer
 //! ([`Range`]), written by a pass of ours ([`TRIANGLES`]) from the inputs its build reads, and
@@ -120,6 +121,9 @@ pub(crate) mod opt;
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
 fn pool_bytes() -> u64 {
+    if crate::rtmode::off() {
+        return POOL_OFF;
+    }
     let mb = std::env::var("LEONIDA_RT_POSITIONS_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -131,6 +135,9 @@ fn pool_bytes() -> u64 {
 /// [`pool_bytes`] by default. Not measured: the triangles alive (a copy is 36 bytes a
 /// triangle). Host structures were 144.1 MB in one run and 229.4 MB in another.
 const POOL_MB: u64 = 512;
+
+/// [`pool_bytes`] with ray tracing off: nothing is copied into it, and it is bound all the same.
+const POOL_OFF: u64 = 1 << 20;
 
 /// The pool's chunk where it is a reserved buffer ([`Sparse`]): its ranges are taken first fit
 /// ([`Runs`]), so what is in use lies low, and a chunk of several tiles is mapped in one go.
@@ -268,7 +275,7 @@ pub(crate) struct Stands {
 /// Whether host ray tracing runs: the title's structures are made on the
 /// card (for the F3 panel, `crate::overlay::panel`).
 pub(crate) fn running() -> bool {
-    made().is_some()
+    made().is_some() && !crate::rtmode::off()
 }
 
 fn make_ready() -> Option<Ready> {
@@ -1738,6 +1745,13 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     }
     list.note_rt_read();
     let pool = ready.copies.gpu;
+    // Ray tracing off (`crate::rtmode`): the empty one, whatever is asked, on every card (dropped, what the program
+    // writes would hold anything), unless the variable has such a dispatch dropped.
+    if crate::rtmode::off() && drop_asked() != Some(true) {
+        list.keep(&ready.empty);
+        count(hash, P_BOUND_EMPTY);
+        return Some((ready.empty_gpu, pool));
+    }
     if let Some(title) = title
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top).cloned()
     {
@@ -1798,10 +1812,16 @@ fn drop_unbuilt() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         leonida_shader::emit::amd::form_on(
-            leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_DROP_UNBUILT_RT").ok().as_deref()),
+            drop_asked(),
             drops_unbuilt_by_default(leonida_shader::emit::host_amd(), crate::xefg::host_vendor()),
         )
     })
+}
+
+/// What `LEONIDA_DROP_UNBUILT_RT` says, if anything.
+fn drop_asked() -> Option<bool> {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    *ASKED.get_or_init(|| leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_DROP_UNBUILT_RT").ok().as_deref()))
 }
 
 /// [`drop_unbuilt`]'s default: an AMD card (`amd`) or an Intel one, by its PCI vendor.
@@ -2971,9 +2991,10 @@ pub(crate) fn walks_bound(hash: &str) {
 /// builds a structure. The first of each program is said once; diagnostics builds count the
 /// dispatches by program for the report.
 ///
-/// False: the dispatch is dropped ([`drop_unbuilt`]), on an AMD or Intel card by default.
+/// False: the dispatch is dropped ([`drop_unbuilt`]), on an AMD or Intel card by default, and on a card whose driver
+/// takes no ray query: there every program that traces is one of these.
 pub(crate) fn walks_unbuilt(hash: &str) -> bool {
-    let run = !drop_unbuilt();
+    let run = !drop_unbuilt() && !crate::rtmode::without_queries();
     if !run {
         said_dropped(hash, 0, "it walks the console's structures, which nothing builds");
     } else {
@@ -3125,6 +3146,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         let d = descs as u64 + i * 80;
         let Some(dest) = records.u64(i, 0).filter(|&a| a != 0) else { continue };
         let posts = post_asks(records.u32(i, 0x30), records.u64(i, 0x38));
+        if crate::rtmode::off() && header(d + 8).is_ok_and(|h| left_out(h.top, !posts.is_empty())) {
+            continue;
+        }
         if let Some(mut job) = job(dest, d + 8) {
             job.posts = posts;
             size_job(ready, &mut job);
@@ -3163,6 +3187,19 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         }
     }
     record(list, jobs, false);
+}
+
+/// Whether a build is left out with ray tracing off (`crate::rtmode`): a bottom level's always (the title was told it has
+/// no bytes), a top level's (`top`) unless its size is `asked` for, which the title waits for: it holds nothing then.
+fn left_out(top: bool, asked: bool) -> bool {
+    !(top && asked)
+}
+
+#[cfg(test)]
+#[test]
+fn with_ray_tracing_off_only_a_top_level_whose_size_is_waited_for_is_built() {
+    assert!(left_out(false, false) && left_out(false, true) && left_out(true, false));
+    assert!(!left_out(true, true));
 }
 
 /// The scratch the title gave the build of the structure at `dest`: its address `at` in the
@@ -3306,6 +3343,9 @@ fn post_asks(n: Option<u32>, at: Option<u64>) -> Vec<u64> {
 pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const u64) {
     let _work = crate::phasework::enter(crate::phasework::Kind::Structures);
     let Some(ready) = ready() else { return };
+    if crate::rtmode::off() {
+        return;
+    }
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
     if count != 0 {
         once(&ASKED);
@@ -3998,7 +4038,12 @@ fn host_inputs(
 /// makes; one that is not is said once, counted and not read.
 pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     let _work = crate::phasework::enter(crate::phasework::Kind::Structures);
-    let Some(ready) = ready() else {
+    let ready = ready();
+    // Ray tracing off (`crate::rtmode`): no bottom level has any bytes, on a card without it too.
+    if crate::rtmode::off() && header(inputs).is_ok_and(|h| !h.top) {
+        return Some([0; 3]);
+    }
+    let Some(ready) = ready else {
         C[C_PREBUILD_CONSOLE].fetch_add(1, Ordering::Relaxed);
         return None;
     };

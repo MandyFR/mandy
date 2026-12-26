@@ -28,14 +28,14 @@
 //! rays gave them, and ray reconstruction alone cleans them.
 
 pub(crate) mod check;
-mod decode;
+pub(crate) mod decode;
 pub(crate) mod gbuffer;
 pub(crate) mod hit;
 pub(crate) mod motion;
 mod pool;
 pub mod raw;
 #[cfg(test)]
-mod software;
+pub(crate) mod software;
 pub(crate) mod water;
 
 use std::sync::Mutex;
