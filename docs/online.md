@@ -374,7 +374,13 @@ people who sits at a wheel comes first, then who is on foot near by, then passen
 the guest's own missions make their people from the same tables. What a mission of theirs has taken is not given up, and what
 the players make appear themselves waits for nothing here. For people the table that fills is none of those that every asking
 takes a place in, but one of the parts of a person: of three of them there are 150, and all that a session makes have them,
-where most of its own streets have none. They are read as well (`LEONIDA_ONLINE_PEOPLE_PARTS=0`: not). The guest's line of the log says which table is the
+where most of its own streets have none. They are read as well (`LEONIDA_ONLINE_PEOPLE_PARTS=0`: not). Of all those places who is seen
+most has the most: while anybody on foot within 150 m of the guest waits for one, the cars farther off than that go without a
+driver, whom nobody could tell from an empty seat, and passengers come along within 40 m alone. Of who is on foot the nearest
+are there, and one behind the camera counts as twice as far off; when the guest turns, those behind them who are farther than
+45 m give up their places, two at a look, to those they turn to (`crates/leonida-coop/leonida_walkers.rs`;
+`LEONIDA_ONLINE_WALKERS=0`: as before). In a busy street nobody on foot was there past 62 m, and ten to twenty-five of them
+came and went every ten seconds at that line, for the drivers of cars up to 660 m away had their places. The guest's line of the log says which table is the
 fullest, how often something waited for it and how many gave up their place. `LEONIDA_ONLINE_PLACES=0`: first come, first
 served, as before. And each vehicle is asked for once: the title asks before it makes it whether it is wanted still, and drops
 it when the host has it no more or the session is over; one made all the same goes again (`leonida_askings.rs`;
@@ -487,7 +493,8 @@ with its bow up, a car on its side or its roof (`crates/leonida-coop/leonida_lea
 What stands on its wheels is told by its heading alone: the slope and the springs are the guest's own game's. A car that
 was knocked over at the guest's alone is put as the host's is after half a second.
 
-**Who sits in the cars**: every car of the host's that goes has a driver at the guest's, as far off as the car is told of,
+**Who sits in the cars**: every car of the host's that goes has a driver at the guest's, as far off as the car is told of (within 150 m while people on
+foot wait for a place),
 the nearest first and before the passers-by; there are fewer only when the guest's game labours or has little room for people
 (no more are made with 325 entities held by scripts, and past that as many go as there are too many, if they are seen to take
 places there). The host says who sits in which seat, by model and clothes, half a

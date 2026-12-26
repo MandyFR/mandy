@@ -37653,6 +37653,8 @@ fn makes_the_hosts(base: u64, rvas: &RvaTable, ws: &mut [CoopWorldSyncSlot], now
     // Leonida: who has a place already, for the title is at them or done, is taken whatever waits for one by now.
     let coming = if places_are_shared_out() { crate::creation::coming() } else { Vec::new() };
     let comes = |s: &CoopWorldSyncSlot| !s.is_veh && coming.binary_search(&coop_world_sync_spawn_key(s.net_id)).is_ok();
+    // Leonida: of who is on foot and not near, those who are seen most (`leonida_walkers.rs`).
+    let on_foot = who_comes_on_foot(base, rvas, ws, pos);
     let mut unspawned_order: Vec<(usize, u8, f32)> = ws
         .iter()
         .enumerate()
@@ -37665,7 +37667,7 @@ fn makes_the_hosts(base: u64, rvas: &RvaTable, ws: &mut [CoopWorldSyncSlot], now
                 && (counts(s) || !is_to_wait(&comes_and_goes, (s.is_veh, s.net_id), s.is_mission, hook_monotonic_ms()))
                 && (!s.is_veh || !claimed_guest_veh_ids.contains(&s.net_id))
                 // Leonida: or whom a player has in their arms (`leonida_holds.rs`).
-                && (counts(s) || comes(s) || !waits_for_room(s, full, pos))
+                && (counts(s) || comes(s) || !waits_for_room(s, full, on_foot.as_deref(), pos))
                 && (!is_left_out_dead(s) || held.iter().any(|(_, h)| h.net_id == s.net_id))
                 && (s.last_spawn_try_tick == 0
                     || tick.saturating_sub(s.last_spawn_try_tick) >= if counts(s) { 1 } else { 6 })
@@ -37673,6 +37675,8 @@ fn makes_the_hosts(base: u64, rvas: &RvaTable, ws: &mut [CoopWorldSyncSlot], now
         .map(|(i, s)| {
             let d = (s.target_pos[0] - pos[0]).hypot(s.target_pos[1] - pos[1]);
             let prio = made_before(s, counts(s), pos); // Leonida: whom a player has to do with (`leonida_places.rs`).
+            // Leonida: and who is looked at before who is behind them.
+            let d = if on_foot.is_some() && !s.is_veh { counts_as_far(s, pos) } else { d };
             (i, prio, d)
         })
         .collect();
@@ -57310,6 +57314,7 @@ include!("../leonida_eye.rs");
 include!("../leonida_teller.rs");
 include!("../leonida_all.rs");
 include!("../leonida_places.rs");
+include!("../leonida_walkers.rs");
 include!("../leonida_askings.rs");
 include!("../leonida_edge.rs");
 include!("../leonida_change.rs");

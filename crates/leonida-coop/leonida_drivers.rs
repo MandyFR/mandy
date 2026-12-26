@@ -84,6 +84,11 @@ fn who_has_a_driver(cars: &[DrivenCar], most: usize) -> (Vec<u32>, Vec<u64>) {
     (to_have, lose)
 }
 
+/// How many of them are nearer than `seen_m`: whom [`who_has_a_driver`] has first.
+fn cars_seen_from_here(cars: &[DrivenCar], seen_m: f32) -> usize {
+    cars.iter().filter(|c| if c.has { c.away - DRIVER_HAD_NEARER_M } else { c.away } <= seen_m).count()
+}
+
 /// What one update does about them.
 #[derive(Debug, Default)]
 struct Drivers {
@@ -215,6 +220,8 @@ fn drivers_wanted(
     let (left, comes) = (places_for_people(base, rvas), riders_on_their_way());
     let here = (seated.len() + comes.0, ride + comes.1);
     let (most, passengers) = riders_there_may_be(left, how_many_leave(base, rvas, 1), (most, passengers), here);
+    // (And the far ones none while somebody on foot waits for a place, who is seen where a driver is not: `leonida_walkers.rs`.)
+    let most = if people_wait() { most.min(cars_seen_from_here(&cars, wheel_seen_m())) } else { most };
     let (to_have, lose) = who_has_a_driver(&cars, most);
     let mut faces: Vec<u64> = Vec::new();
     if to_have.len() > cars.iter().filter(|c| c.has).count() - lose.len() {
@@ -430,7 +437,9 @@ fn riders_wanted(
     let cars: std::collections::BTreeMap<u32, &CoopWorldSyncSlot> =
         slots.iter().filter(|s| s.is_veh && s.ent_ptr > 0x10000).map(|s| (s.net_id, s)).collect();
     let ride: std::collections::BTreeSet<u64> = passengers().iter().map(|p| p.1).collect();
-    let until = |veh: u64| if ride.contains(&veh) { PASSENGERS_UNTIL_M } else { PASSENGERS_WITHIN_M };
+    // (Near by alone while somebody on foot waits for a place: `leonida_walkers.rs`.)
+    let [within, stay] = if people_wait() { BESIDE_SEEN_M } else { [PASSENGERS_WITHIN_M, PASSENGERS_UNTIL_M] };
+    let until = |veh: u64| if ride.contains(&veh) { stay } else { within };
     let (mut all, mut others) = (Vec::new(), Vec::new());
     // (Who sat beside a driver that got out sits there still.)
     let left_alone = |s: &&CoopWorldSyncSlot| !is_driven_there(s) && on_the_map(s.target_pos, player) <= until(s.ent_ptr);
@@ -474,6 +483,9 @@ fn step_drivers(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], now: &G
         // (Who got out at the host's gets out here: `leonida_riders_out.rs`.)
         let left = slots.iter().any(|s| s.ent_ptr == *veh && !is_driven_there(s));
         if !(left && hands_over_who_drove(base, rvas, *veh, now.player, now.now_ms)) {
+            if let Some(one) = drivers_here().iter().find(|d| d.1 == *veh).map(|d| d.2) {
+                gives_up_its_place(rvas, 1, one);
+            }
             despawn_ws_driver_for_vehicle(base, rvas, *veh, now.ped, now.vehicle, now.others);
         }
     }
@@ -711,6 +723,8 @@ fn say_who_drives(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], drive
         crate::meter::no_driver(0);
         return;
     }
+    let seen = go().filter(|s| on_the_map(s.target_pos, now.player) <= WHEEL_SEEN_M);
+    let (near, near_with) = seen.fold((0, 0), |(all, with), s| (all + 1, with + usize::from(has(&s))));
     let away = |s: &CoopWorldSyncSlot| on_the_map(s.target_pos, now.player);
     let with = go().filter(has).count();
     let farthest = go().filter(has).map(away).fold(0.0, f32::max);
@@ -721,10 +735,11 @@ fn say_who_drives(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], drive
     tracing::info!(
         target: "leonida_coop::meter",
         "online: {with} of the host's {} cars that go have a driver here, as far as {farthest:.0} m{empty}; {} passengers; there \
-         may be {}; the last 10 s: {sat} sat down, refused: {}; {} cars out of sight until theirs sits",
+         may be {}{}; within {WHEEL_SEEN_M:.0} m {near_with} of {near} have one; the last 10 s: {sat} sat down, refused: {}; {} cars out of sight until theirs sits",
         drivers.go,
         passengers().len(),
         drivers.most,
+        if people_wait() { " (who is on foot has the places of the far ones)" } else { "" },
         if refused.is_empty() { "none" } else { &refused },
         WAIT_FOR_DRIVERS.lock().unwrap_or_else(|e| e.into_inner()).len(),
     );
@@ -925,6 +940,8 @@ mod leonida_drivers_tests {
         crate::creation::clear();
         crate::creation::nobody_drains();
         leonida_forget_faces();
+        leonida_walkers_tests::begins_anew();
+        leonida_walkers_tests::CLOCK.set(None);
         take_passengers();
         drivers_here().clear();
         COOP_WS_DRIVER_HP.lock().unwrap_or_else(|e| e.into_inner()).clear();
