@@ -1573,6 +1573,15 @@ fn main() {
             start_error::speak(&base);
             let core_exe = Config::saved_in(&base).map(|config| config.paths.leonida_exe).unwrap_or_default();
             updater::clean_up_after_update(&core_exe);
+            // Beside the leonida.exe in use, and beside this launcher when it is another folder.
+            #[cfg(windows)]
+            {
+                let exes = [Some(core_exe.clone()), std::env::current_exe().ok()].into_iter().flatten();
+                let mut dirs: Vec<PathBuf> = exes.filter_map(|exe| exe.parent().map(Path::to_owned)).collect();
+                dirs.retain(|dir| dir.join(selfinstall::GAME_RUNTIME).is_file());
+                dirs.dedup_by(|one, other| selfinstall::same_dir(one, other));
+                dirs.iter().for_each(|dir| native_engine::settle(dir, &|line| updater::log_line(&base, line)));
+            }
             live_count::catch_up(&base);
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;

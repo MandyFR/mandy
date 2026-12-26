@@ -19,6 +19,8 @@ pub const NATIVE: &str = "native";
 /// Beside leonida.exe, the engine's own programs. The first is the one leonida.exe runs.
 pub const FILES: [&str; 4] =
     ["native/leonida-native.exe", "native/leonida_native.dll", "native/make-pack.exe", "native/D3D12/D3D12Core.dll"];
+/// Where a release holds [`FILES`]: launchers up to 2.2.1 leave out a folder they do not know, and take this one.
+pub const SHIPPED_IN: &str = "scripts";
 /// In the cache folder, all it makes there.
 pub const FOLDER: &str = "native";
 /// Beside the saves, the copies of them it makes before a start (`native/apps/game/src/kept.rs`).
@@ -49,9 +51,41 @@ pub fn look(config: &Config, size: impl Fn(&Path) -> u64) -> NativeEngine {
     }
 }
 
-/// (Not under Proton: nobody has seen it run there.)
+/// Puts the engine's programs in their place in `dir`, the folder of leonida.exe, when an update or an unpacked zip left
+/// them in [`SHIPPED_IN`]: all of them or none. Told in `log` when they stay there; the next start tries again.
+#[cfg(any(windows, test))]
+pub fn settle(dir: &Path, log: &dyn Fn(&str)) {
+    if !waits(dir) {
+        return;
+    }
+    let shipped = dir.join(SHIPPED_IN);
+    let placed = crate::updater::ensure_game_closed(dir).and_then(|()| {
+        let read = |file: &&str| Ok((PathBuf::from(file), fs::read(shipped.join(file))?));
+        crate::replace::replace_all(dir, &FILES.iter().map(read).collect::<anyhow::Result<Vec<_>>>()?, |_, _| {})
+    });
+    match placed {
+        Ok(()) => {
+            for file in FILES {
+                let _ = fs::remove_file(shipped.join(file));
+            }
+            // Only once they are empty.
+            for folder in ["native/D3D12", "native", ""] {
+                let _ = fs::remove_dir(shipped.join(folder));
+            }
+        }
+        Err(error) => log(&format!("The native engine is not in its place yet: {error:#}")),
+    }
+}
+
+/// (Not under Proton: nobody has seen it run there.) Nor while a newer one waits for its place: this leonida.exe is not
+/// the one the old one was made with.
 fn is_there(leonida_exe: &Path) -> bool {
-    cfg!(windows) && leonida_exe.parent().is_some_and(|dir| dir.join(FILES[0]).is_file())
+    cfg!(windows) && leonida_exe.parent().is_some_and(|dir| dir.join(FILES[0]).is_file() && !waits(dir))
+}
+
+/// All its programs lie where a release holds them ([`SHIPPED_IN`]).
+fn waits(dir: &Path) -> bool {
+    FILES.iter().all(|file| dir.join(SHIPPED_IN).join(file).is_file())
 }
 
 fn folder(config: &Config) -> Option<PathBuf> {
@@ -211,6 +245,36 @@ pub fn log_end(config: &Config, lines: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As the launcher of 2.2.1 leaves them: the next one puts them in their place, over those of an older version.
+    #[test]
+    fn what_an_older_launcher_left_goes_to_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let write = |name: &str, text: &str| {
+            fs::create_dir_all(at(name).parent().unwrap()).unwrap();
+            fs::write(at(name), text).unwrap();
+        };
+        let settled = || settle(dir.path(), &|line| panic!("{line}"));
+        settled();
+        assert!(!at("native").exists());
+        write(FILES[0], "old");
+        write("scripts/mine.ps1", "a player's");
+        for file in &FILES[1..] {
+            write(&format!("scripts/{file}"), "new");
+        }
+        settled();
+        assert_eq!(fs::read_to_string(at(FILES[0])).unwrap(), "old", "not all there: left alone");
+        write(&format!("scripts/{}", FILES[0]), "new");
+        assert!(!is_there(&at("leonida.exe")), "the old one is not offered with the new leonida.exe");
+        settled();
+        for file in FILES {
+            assert_eq!(fs::read_to_string(at(file)).unwrap(), "new", "{file}");
+        }
+        assert!(!at("scripts/native").exists());
+        assert!(at("scripts/mine.ps1").is_file());
+        assert!(is_there(&at("leonida.exe")) == cfg!(windows));
+    }
 
     #[test]
     fn its_lines_are_read() {

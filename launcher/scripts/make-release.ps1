@@ -11,9 +11,10 @@
     vcruntime140.dll, vcruntime140_1.dll, msvcp140.dll   Microsoft's Visual C++ runtime, only with -Runtime
     shader-replace/...   the compiled replacement shaders (-ShaderReplace, target\shader-replace of the build), which
                          the game loads from shader-replace beside leonida.exe (LEONIDA_SHADER_REPLACE=0 reads none)
-    native/...           the native engine's programs, only with -Native: leonida-native.exe, leonida_native.dll,
+    scripts/native/...   the native engine's programs, only with -Native: leonida-native.exe, leonida_native.dll,
                          make-pack.exe and D3D12/D3D12Core.dll, as scripts\build_native.ps1 leaves them. Without them the
-                         launcher does not offer that engine
+                         launcher does not offer that engine. Under scripts/, which launchers up to 2.2.1 take when they
+                         update (native/ they leave out): the launcher puts them in native/ when it starts
     linux/SHA256SUMS.txt what mandy-linux64.tar.gz must be, only with -LinuxFile: Linux's launcher updates itself from
                          that file, and trusts it because this zip says so. Windows' launcher passes over it
     LICENSE              the project's licence (-License, the repository's LICENSE by default)
@@ -129,7 +130,7 @@ if ($Runtime) {
 if ($Native) {
   if (-not (Test-Path -LiteralPath $Native -PathType Container)) { throw "-Native folder not found: $Native" }
   foreach ($file in @('native/leonida-native.exe', 'native/leonida_native.dll', 'native/make-pack.exe', 'native/D3D12/D3D12Core.dll')) {
-    $entries[$file] = Get-InputFile (Join-Path $Native $file.Substring(7)) "-Native $file"
+    $entries["scripts/$file"] = Get-InputFile (Join-Path $Native $file.Substring(7)) "-Native $file"
   }
   # Whose work it is made from, and the licences of the code of others in it.
   $source = Join-Path $PSScriptRoot '..\..\native'
