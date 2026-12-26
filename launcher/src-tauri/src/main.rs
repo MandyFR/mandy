@@ -1221,6 +1221,14 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
         selfinstall::Mode::Download => None,
     };
     remember_install(&state.base, &target, old_dir.as_deref());
+    // An unpacked Mandy's own shortcuts would go on opening its launcher, unless its newer program stays in use.
+    #[cfg(target_os = "linux")]
+    if places.package.is_some()
+        && Config::load(&state.base).is_ok_and(|now| selfinstall::is_within(&now.paths.leonida_exe, &target))
+        && let Err(error) = shortcuts::leave_to_the_package(&places.exe)
+    {
+        updater::log_line(&state.base, &format!("The shortcuts stay as they were: {error:#}"));
+    }
     #[cfg(windows)]
     let launcher = target.join(selfinstall::LAUNCHER_EXE);
     #[cfg(not(windows))]
