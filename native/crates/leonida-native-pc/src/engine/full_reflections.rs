@@ -5,8 +5,11 @@
 //! of its resets, so that is where a change goes in ([`resetting`]), and one is asked for ([`waits`], [`crate::render::upscaler`]). From every pixel
 //! back to half of them the two lists of tiles have to be two again: `reflection_tiles.rs` sees to that.
 //!
+//! Another switch of the engine's says that reflections of half the pixels are to be made larger, and it stays on: water and glass then take the
+//! steps for half the pixels and show no reflection at all. It is held off while the table has every pixel ([`frame_begins`]).
+//!
 //! What the table is like is the usual engine's knowledge (`leonida_game::hooks::GiLevels`).
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering::*};
 
 use leonida_game::hooks::GiLevels;
 
@@ -14,6 +17,37 @@ static WANTED: AtomicBool = AtomicBool::new(false);
 /// What the table says now, and where it is (nought: it is not to be changed).
 static WRITTEN: AtomicBool = AtomicBool::new(false);
 static TABLE: AtomicUsize = AtomicUsize::new(0);
+
+/// Where the engine says that half of them are to be made larger, and the table's first switch (nought: neither is known), and what was said before
+/// it was held off (nought: nothing to give back).
+static LARGER: AtomicUsize = AtomicUsize::new(0);
+static HALF: AtomicUsize = AtomicUsize::new(0);
+static WAS: AtomicU8 = AtomicU8::new(0);
+
+/// The engine's thread for drawing begins a frame: only reflections of half the pixels are made larger. At each frame, for the engine's settings and
+/// what Ray Reconstruction gives back (`render/rr/filters.rs`) may say so anew.
+pub(crate) fn frame_begins() {
+    let (larger, half) = (LARGER.load(Relaxed), HALF.load(Relaxed));
+    if larger != 0 && half != 0 {
+        // SAFETY: a byte and four aligned bytes of the engine's data (`install`), which it reads and writes at once.
+        let (larger, half) = unsafe { (AtomicU8::from_ptr(larger as *mut u8), AtomicU32::from_ptr(half as *mut u32)) };
+        only_half(larger, &WAS, half.load(Relaxed) != 0);
+    }
+}
+
+fn only_half(larger: &AtomicU8, was: &AtomicU8, half: bool) {
+    if half {
+        let was = was.swap(0, Relaxed);
+        if was != 0 {
+            _ = larger.compare_exchange(0, was, Relaxed, Relaxed);
+        }
+    } else {
+        let now = larger.swap(0, Relaxed);
+        if now != 0 {
+            was.store(now, Relaxed);
+        }
+    }
+}
 
 /// The player wants it so or not.
 pub fn set(on: bool) {
@@ -67,6 +101,11 @@ pub(super) unsafe fn install(base: usize) {
     let Some(table) = levels.map(|levels| base + levels.table) else {
         return tracing::warn!("the engine: no table of the light's qualities for this build: full_reflections does nothing");
     };
+    // (Also where Ray Reconstruction has put the table at every pixel for the whole run, for when it rests.)
+    if let Some(known) = leonida_game::raw_reflections::raw_reflections(crate::title::BUILD) {
+        HALF.store(table + GiLevels::HALF_GRID, Relaxed);
+        LARGER.store(base + known.upscale, Relaxed);
+    }
     // SAFETY: the engine's own table, which nobody reads yet.
     if !unsafe { as_it_came(table) } {
         return tracing::warn!("the engine: the table of the light's qualities is another: full_reflections does nothing");
@@ -79,6 +118,21 @@ pub(super) unsafe fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_half_the_pixels_are_made_larger() {
+        let (larger, was) = (AtomicU8::new(1), AtomicU8::new(0));
+        let frame = |half| {
+            only_half(&larger, &was, half);
+            larger.load(Relaxed)
+        };
+        assert_eq!([true, false, false, true, true].map(frame), [1, 0, 0, 1, 1]);
+        frame(false);
+        larger.store(1, Relaxed);
+        assert_eq!([false, true].map(frame), [0, 1], "said anew meanwhile");
+        larger.store(0, Relaxed);
+        assert_eq!([false, true].map(frame), [0, 0], "off by the engine's own choice");
+    }
 
     #[test]
     fn half_the_pixels_or_all_below_the_finest_quality() {
