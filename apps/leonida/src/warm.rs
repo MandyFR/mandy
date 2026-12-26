@@ -115,6 +115,40 @@ fn listed_entry<'a>(line: &'a str, fingerprint: Option<&str>) -> Option<(&'a str
     }
 }
 
+/// The most pipelines [`bad_said`] names.
+const BAD_SAID: usize = 20;
+
+/// A line for each of the pipelines `these` (their keys) that `warm-bad.txt` in `dir` lists under `fingerprint`: the
+/// shaders it is made of, and why it is out. In the file's order, [`BAD_SAID`] of them, and how many more there are.
+fn bad_said(dir: &Path, these: &HashSet<&str>, fingerprint: Option<&str>) -> Vec<String> {
+    if these.is_empty() {
+        return Vec::new();
+    }
+    let text = std::fs::read_to_string(dir.join(known::BAD_FILE)).unwrap_or_default();
+    // (Its last line says the most: a second end.)
+    let mut listed: Vec<(&str, &str)> = Vec::new();
+    for (key, why) in text.lines().filter_map(|line| listed_entry(line, fingerprint)).filter(|(key, _)| these.contains(key)) {
+        match listed.iter_mut().find(|(of, _)| *of == key) {
+            Some(line) => line.1 = why,
+            None => listed.push((key, why)),
+        }
+    }
+    let shaders = known::shaders_of(dir, &listed.iter().take(BAD_SAID).map(|&(key, _)| key).collect());
+    let mut said: Vec<String> = listed
+        .iter()
+        .take(BAD_SAID)
+        .map(|&(key, why)| {
+            let of = shaders.get(key).map_or("shaders not known: not in the lists any more", String::as_str);
+            let why = if why.is_empty() { "no reason noted" } else { why };
+            format!("  bad: {of} (pipeline {key}): {why}")
+        })
+        .collect();
+    if listed.len() > BAD_SAID {
+        said.push(format!("  and {} more ({})", listed.len() - BAD_SAID, known::BAD_FILE));
+    }
+    said
+}
+
 /// Whether `line` of `warm-bad.txt`, whose reason is `why`, is of a second end of a process ([`known::TWICE`]) that
 /// counts under `fingerprint`: a line that names no translation and driver ([`known::bad_names_a_fingerprint`]) does
 /// not, as those of the two ends are not known, so its pipeline is a suspect again. Without a fingerprint
@@ -697,6 +731,9 @@ pub fn run(
         bad.len(),
         all.len()
     );
+    for line in bad_said(&dir, &bad, bad_fp) {
+        say!("{line}");
+    }
     // Each is a file of its own (but those with no name, which have no pipeline here): none is begun on a drive that
     // cannot take them all.
     let blob_bytes = crate::room::pipeline_bytes();
@@ -869,6 +906,9 @@ pub fn run(
     });
     if twice + once > 0 {
         say!("of those that ended their process, {once} did for the first time (made again by the next precompile) and {twice} for the second (out for good)");
+        for line in bad_said(&dir, &struck.iter().map(|&n| keys[n].as_str()).collect(), bad_fp) {
+            say!("{line}");
+        }
     }
     drop(bad_out);
     let made_now = std::fs::read_to_string(&done_file).unwrap_or_default();
@@ -3723,6 +3763,56 @@ d x
         let text = format!("{a} fp={then} exit code: 1 (twice)\n{a} fp={now} exit code: 1\n{b} fp={now} exit code: 1 (twice)\n");
         let (out, suspect) = strikes(&text, Some(now));
         assert_eq!((out, suspect), (HashSet::from([b]), HashSet::from([a])));
+    }
+
+    /// The pipelines `warm-bad.txt` keeps out are named by their shaders, a line each: their stages, the learned list's
+    /// and a masked twin's too, with the last reason noted; those of another driver are not, and past twenty they are
+    /// counted.
+    #[test]
+    fn the_pipelines_kept_out_are_named_by_their_shaders() {
+        let dir = strikes_dir("said");
+        // A record: its length, its key, its stages (number, hash of 32 bytes, a masked one's row), no graphics state.
+        let record = |key: u8, stages: &[(u8, u8)]| {
+            let mut entry = vec![key; 16];
+            entry.push(stages.len() as u8);
+            for &(stage, hash) in stages {
+                entry.push(stage);
+                entry.extend([hash; 32]);
+                if stage & 0x80 != 0 {
+                    entry.extend(u32::MAX.to_le_bytes());
+                }
+            }
+            entry.push(0);
+            [&(entry.len() as u32).to_le_bytes()[..], &entry].concat()
+        };
+        let key = |k: u8| format!("{k:02x}").repeat(16);
+        let mut book: Vec<u8> = (1..=25).flat_map(|k| record(k, &[(5, k)])).collect();
+        book.extend(record(0xb0, &[(0, 0x11), (0x81, 0x22)]));
+        std::fs::write(dir.join("known-pipelines.bin"), book).unwrap();
+        std::fs::write(dir.join("learned-pipelines.bin"), record(0xb1, &[(7, 0x33)])).unwrap();
+        let (now, then) = ("00000000000000aa", "00000000000000bb");
+        let (a, b, gone, other) = (key(0xb0), key(0xb1), key(0xb2), key(1));
+        let text = format!(
+            "{a} fp={now} exit code: 1\n{b} fp={now} hung for 180 s\n{a} fp={now} exit code: 1 (twice)\n{gone} fp={now} x\n{other} fp={then} x\n"
+        );
+        std::fs::write(dir.join(known::BAD_FILE), text).unwrap();
+        let these = HashSet::from([a.as_str(), &b, &gone, &other]);
+        assert_eq!(
+            bad_said(&dir, &these, Some(now)),
+            [
+                format!("  bad: vertex 1111111111111111 pixel 2222222222222222 (pipeline {a}): exit code: 1 (twice)"),
+                format!("  bad: mesh 3333333333333333 (pipeline {b}): hung for 180 s"),
+                format!("  bad: shaders not known: not in the lists any more (pipeline {gone}): x"),
+            ]
+        );
+        assert!(bad_said(&dir, &HashSet::new(), Some(now)).is_empty());
+        let keys: Vec<String> = (1..=25).map(key).collect();
+        std::fs::write(dir.join(known::BAD_FILE), keys.iter().map(|k| format!("{k} x\n")).collect::<String>()).unwrap();
+        let said = bad_said(&dir, &keys.iter().map(String::as_str).collect(), Some(now));
+        assert_eq!(said.len(), 21);
+        assert_eq!(said[19], format!("  bad: compute 1414141414141414 (pipeline {}): x", key(20)));
+        assert_eq!(said[20], "  and 5 more (warm-bad.txt)");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A pipeline put out for good by a version that did not note under which driver and translation (up to 2.1.4)

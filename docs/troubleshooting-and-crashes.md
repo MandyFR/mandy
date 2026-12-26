@@ -220,6 +220,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
   - It's a saved setting, not your save file: press **F7** to toggle it back, or set `first_person = off` in `data\7952987A\settings.ini` (F1 → Controls → *First-person view* also shows its state). An accidental F7 press is the usual cause.
 - **Shadows, Reflections or Other Effects Missing After the Upscaler or Its Quality Was Changed in Play:**
   - For some seconds the card holds the pictures of both sizes. What Windows refused then (`no host texture` with `0x8007000E` in `play.log`) stayed missing up to 2.1.4: start the game again. Since 2.2.0 it is asked for again until there is room (`host textures: those refused for want of memory are there`). Best is still to choose the quality before playing.
+- **`... 6 bad; ...` in the First Start's Lines:** that many pipelines ended the driver's compiler twice and are left out. A line for each follows (`bad: compute 0123456789abcdef (pipeline ...): exit code ...`, twenty at most) with the shaders it is made of: send those lines.
 - **Characters' Faces or Whole Effects Missing in Every Run, `not made: listed in warm-bad.txt` in `play.log`:**
   - The driver's compiler ended while the first start made those pipelines, twice, and they were left out for good, even with a new driver. Since 2.2.0 a new driver, a new version, or the update to 2.2.0 itself has them tried again. Before: close leonida and delete `cache\pipelines\warm-bad.txt`.
 - **XeSS Frame Generation Goes Back and Forth Between "FG idle" and 2x:**
