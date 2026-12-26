@@ -1575,10 +1575,12 @@ fn main() {
             updater::clean_up_after_update(&core_exe);
             // Beside the leonida.exe in use, and beside this launcher when it is another folder.
             #[cfg(windows)]
-            for exe in [Some(core_exe.clone()), std::env::current_exe().ok()].into_iter().flatten() {
-                if let Some(dir) = exe.parent().filter(|dir| dir.join(selfinstall::GAME_RUNTIME).is_file()) {
-                    native_engine::settle(dir, &|line| updater::log_line(&base, line));
-                }
+            {
+                let exes = [Some(core_exe.clone()), std::env::current_exe().ok()].into_iter().flatten();
+                let mut dirs: Vec<PathBuf> = exes.filter_map(|exe| exe.parent().map(Path::to_owned)).collect();
+                dirs.retain(|dir| dir.join(selfinstall::GAME_RUNTIME).is_file());
+                dirs.dedup_by(|one, other| selfinstall::same_dir(one, other));
+                dirs.iter().for_each(|dir| native_engine::settle(dir, &|line| updater::log_line(&base, line)));
             }
             live_count::catch_up(&base);
             let webview_data = base.join("webview");

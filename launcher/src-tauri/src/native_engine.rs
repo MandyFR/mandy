@@ -55,10 +55,10 @@ pub fn look(config: &Config, size: impl Fn(&Path) -> u64) -> NativeEngine {
 /// them in [`SHIPPED_IN`]: all of them or none. Told in `log` when they stay there; the next start tries again.
 #[cfg(any(windows, test))]
 pub fn settle(dir: &Path, log: &dyn Fn(&str)) {
-    let shipped = dir.join(SHIPPED_IN);
-    if !FILES.iter().all(|file| shipped.join(file).is_file()) {
+    if !waits(dir) {
         return;
     }
+    let shipped = dir.join(SHIPPED_IN);
     let placed = crate::updater::ensure_game_closed(dir).and_then(|()| {
         let read = |file: &&str| Ok((PathBuf::from(file), fs::read(shipped.join(file))?));
         crate::replace::replace_all(dir, &FILES.iter().map(read).collect::<anyhow::Result<Vec<_>>>()?, |_, _| {})
@@ -77,9 +77,15 @@ pub fn settle(dir: &Path, log: &dyn Fn(&str)) {
     }
 }
 
-/// (Not under Proton: nobody has seen it run there.)
+/// (Not under Proton: nobody has seen it run there.) Nor while a newer one waits for its place: this leonida.exe is not
+/// the one the old one was made with.
 fn is_there(leonida_exe: &Path) -> bool {
-    cfg!(windows) && leonida_exe.parent().is_some_and(|dir| dir.join(FILES[0]).is_file())
+    cfg!(windows) && leonida_exe.parent().is_some_and(|dir| dir.join(FILES[0]).is_file() && !waits(dir))
+}
+
+/// All its programs lie where a release holds them ([`SHIPPED_IN`]).
+fn waits(dir: &Path) -> bool {
+    FILES.iter().all(|file| dir.join(SHIPPED_IN).join(file).is_file())
 }
 
 fn folder(config: &Config) -> Option<PathBuf> {
@@ -260,6 +266,7 @@ mod tests {
         settled();
         assert_eq!(fs::read_to_string(at(FILES[0])).unwrap(), "old", "not all there: left alone");
         write(&format!("scripts/{}", FILES[0]), "new");
+        assert!(!is_there(&at("leonida.exe")), "the old one is not offered with the new leonida.exe");
         settled();
         for file in FILES {
             assert_eq!(fs::read_to_string(at(file)).unwrap(), "new", "{file}");
