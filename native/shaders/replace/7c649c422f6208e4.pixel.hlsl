@@ -24,7 +24,7 @@
 // of the texture at that byte of table B.
 //
 // The interface is the translation's (README "The one rule"): user data b0 space0, 12 dwords (8: table A, 9:
-// table B; 10 (ud[2].z): `USER_POSTFX_STRIPS`, Darner's F1 > Screen effects left out: bit 0 screen gradient,
+// table B; 10 (ud[2].z): `USER_POSTFX_STRIPS`, an earlier port's F1 > Screen effects left out: bit 0 screen gradient,
 // bit 1 screen overlay, bit 2 vignette; bits 3..10 F1's darkening strength plus one, 0 when unset: the
 // gradient and the overlay scaled by that percent, as the translation scales them; 0 shows all three as the console does); t252 and t253 space1; the immediate samplers s0..s2; views from the heap typed as the
 // translation's handles. The signature is the translation's, part for part (ISG1, OSG1, the interpolation
@@ -48,7 +48,7 @@
 // The branch at 0x5c8 on the last two is each lane's own. Nothing depends on the host's wave width.
 //
 // Reads. Each list word, slot, handle and constant is read once, a local, at the first point that has its
-// offset and dominates every use; the tables' lists do not change within a draw (darner-gpu draw.rs,
+// offset and dominates every use; the tables' lists do not change within a draw (leonida-native-gpu draw.rs,
 // table_lists), and the program writes no memory. The translation read B +0x540's list word and made its handle
 // in each of 35 blocks; here once (cb), as the console keeps s[52:55]. Read at several places and here once:
 // - rows 0x510 (0x9c, 0xbfc), 0x500 (0xb8 and 0xc5c, both where 0x514 is not 0), 0x260 (0x40c, 0x8d8), 0x3c0
@@ -78,7 +78,7 @@
 // - the typed buffers' element indices 0 (0x558, 0x58c, 0x1130: no index) and 1 (0x1144, v7 = 1 at 0x112c):
 //   literals, no bound.
 //
-// Arithmetic as the translation does it (darner-shader emit/lower.rs): v_mul_legacy_f32 a multiply under a
+// Arithmetic as the translation does it (leonida-native-shader emit/lower.rs): v_mul_legacy_f32 a multiply under a
 // select that gives +0 where an operand is 0; v_max_f32 / v_min_f32 with the select that orders -0 below +0;
 // v_med3_f32 with its NaN test; v_fma_f32 / v_fmac_f32 mad; the clamp modifier saturate; precise kept on every
 // statement that has it. The host's plain form where the form shows the two give the same value:
@@ -377,7 +377,7 @@ void frag_main()
     float _1142 = mad(_69, TEXCOORD.x, _1136);
     float _1143 = mad(_70, TEXCOORD.x, _1138);
     float _1144 = mad(_71, TEXCOORD.x, _1132);
-    // Bit 11 (set unless `DARNER_POSTFX_GUIDE=0`): the local-exposure lookup below keeps the console's gradient (the
+    // Bit 11 (set unless `LEONIDA_NATIVE_POSTFX_GUIDE=0`): the local-exposure lookup below keeps the console's gradient (the
     // grid is then built with it too) and only the drawn colour loses or scales it.
     bool _guide_console = (_postfx_strips & 2048u) != 0u;
     float _g964 = _964;

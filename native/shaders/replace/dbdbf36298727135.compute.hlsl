@@ -49,7 +49,7 @@
 // Not the console's layout: the shadow-mask atlas byte is round(63 sqrt(v)) << 2 | min(class, 3) here, in every
 // store and read; the console's is min(class, 3) << 6 | round(63 sqrt(v)). The tiled lighting reads the byte as a
 // plain visibility (byte / 255), so a shadowed pixel of class 3 came out lit, in 8x8 blocks. The other six
-// replacements of the atlas and its two translated writers take the same layout (by_hash/code.rs). From Vodka.
+// replacements of the atlas and its two translated writers take the same layout (by_hash/code.rs). From an earlier port.
 #include "view_heap_layout.hlsli"
 
 static uint _141;

@@ -1,10 +1,10 @@
 // For the `no-rays` build of a replacement that traces: the same program on a host without
 // inline ray queries (DXR tier 1.0), which refuses a shader that has one. Every ray misses, as
 // with ray tracing off, and everything else the program does stays. The build includes this
-// before the replacement's own source (`apps/darner/build.rs`).
+// before the replacement's own source (NOTICE.md).
 
-#ifndef DARNER_NO_RAYS_HLSLI
-#define DARNER_NO_RAYS_HLSLI
+#ifndef LEONIDA_NATIVE_NO_RAYS_HLSLI
+#define LEONIDA_NATIVE_NO_RAYS_HLSLI
 
 template<uint FLAGS>
 struct NoRays

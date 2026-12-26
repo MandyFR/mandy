@@ -94,7 +94,7 @@ ByteAddressBuffer view_shifts : register(t253, space1);
 RaytracingAccelerationStructure scene0 : register(t248, space1);
 // The host top level of structure view 1 (table at root parameter 1, dword 48, console +0xC0: site 3).
 RaytracingAccelerationStructure scene1 : register(t249, space1);
-// The layer's copies of its bottom levels' triangle positions (crates/darner-gpu/src/rt.rs, Range):
+// The layer's copies of its bottom levels' triangle positions (crates/leonida-native-gpu/src/rt.rs, Range):
 // a copy is dword 0 the geometries G, dwords 1..G each geometry's first triangle, dword G + 1 the
 // triangles, then from byte 4 (G + 2) 36 bytes a triangle: its vertices' float3 in index order,
 // in the bottom level's space. Read only.
@@ -129,7 +129,7 @@ void rt_count(uint i, bool lanes)
     if (WaveIsFirstLane() && n != 0u)
     {
         uint was;
-#ifndef DARNER_NO_RAYS_HLSLI
+#ifndef LEONIDA_NATIVE_NO_RAYS_HLSLI
         rt_counts.InterlockedAdd(RT_COUNTS_AT + 4u * i, n, was);
 #endif
     }

@@ -1,0 +1,1219 @@
+# Where the native engine's source comes from
+
+This folder is a changed copy of free software. It is under the **GNU General Public License, version 3 or later** ([LICENSE](LICENSE)), as what it was
+made from is. This file is the only one here that names other projects: elsewhere they are "an earlier port". Our changes are the commits after the
+first one of this folder.
+
+## The base
+
+- **Darner**, `git.gtahub.st/TrustNo1/Darner`, commit `b71ed8599c0f9f07d39a3141ee0c099b9b441eae` (25 December 2026), by trustno1-coder and Darner's contributors:
+  `native/`, `crates/darner-pack`, `crates/darner-archive`, `crates/darner-shader`, `shaders/replace` and `apps/darner/build_support/dxc_path.rs`.
+- **Hustler** by CoinTosser, `git.gtahub.st/skodar/CoinTosser`: what Darner's `native/` was made from (the program made from the player's own copy of the game,
+  the renderer that records Direct3D 12 itself, the system beneath it), and the planner of root signatures and the clean-up of programs in the converter.
+- **larp** by CNF and **LarpCity** (`github.com/larpcity/larp`): the loader, the formats, the converter and the tables below those.
+- **VODKA** by skuza and contributors (`github.com/skuza-oss/vodka`): many passes of the converter and programs in `shaders/replace`.
+
+## Under other licences
+
+- `third-party/libdeflate-1.27`: MIT, Eric Biggers and others (its `COPYING`).
+- `third-party/opus-1.5.2`: BSD-3-Clause, Xiph.Org and others (its `COPYING`, `AUTHORS`).
+- `crates/leonida-native-pc/shaders/nis`: NVIDIA Image Scaling, MIT, Copyright (c) 2022 NVIDIA CORPORATION & AFFILIATES (its `LICENSE.txt`).
+- `crates/leonida-native-pc/shaders/cas.hlsl`, `rcas.hlsl`: written out from AMD FidelityFX CAS and FSR 1, MIT, Copyright (c) Advanced Micro Devices, Inc.
+- `crates/leonida-native-pc/src/engine/rain.rs`: Larp-Universal-Rain-Fix by KetcappDev, MIT.
+- `crates/leonida-native-pc/src/engine/view_angle.rs`: written with gta6-fov-wheel by ChuangHoward902 (MIT) as a reference; no code of it.
+- `crates/leonida-native-formats` uses `fast-bcpack` by Sergey Aksenov, MIT or Apache-2.0.
+
+## What each file said of its origin
+
+The lines of the first commit that named somebody, with their numbers there. The words in the files themselves name nobody any more.
+
+`/Cargo.toml`
+
+- 3: The game on a PC: `apps/game` is the library its program begins in, `crates/darner-*` its parts.
+- 7: TrueKeys (truekeys/README.md): the keyboard and mouse.
+- 50: TrueKeys, by FiveNine (GPL-3.0-only).
+- 54: Darner's own, from the workspace this one lies in: the multiplayer (Menyoo DX12's engine, MIT).
+- 77: The `larp` binary's global allocator (MIT; Microsoft's mimalloc, built
+- 108: feature (`cargo build --profile diag -p larp --features diagnostics`),
+- 114: (`cargo build --profile tracy -p larp --features tracy`), in its own
+
+`crates/leonida-native-archive/src/lib.rs`
+
+- 42: What Darner knows a program by: the first 8 bytes, big endian, of its container's BLAKE3.
+- 131: The hash Darner knows the program of `container` by.
+
+`crates/leonida-native-core/src/config.rs`
+
+- 53: `%LOCALAPPDATA%/darner/<name>` (elsewhere the XDG or home cache).
+
+`crates/leonida-native-core/src/lib.rs`
+
+- 4: [`i18n`]: Darner's texts in the player's language (`locales/` of the repository).
+
+`crates/leonida-native-core/src/logging.rs`
+
+- 64: debug lines of the layer's own crates (every target starting `darner`).
+- 86: The log's place beside the program, for when the one asked for cannot be had. (Without a log nobody learns why the game did not start: Darner, which
+- 87: starts it, gives its other output to nobody. One name, so that no more than one lies there. Darner looks for it: `native.rs`, `LOG_BESIDE`.)
+
+`crates/leonida-native-core/src/policy.rs`
+
+- 3: Everything larp produces from the user's files (converted assets,
+
+`crates/leonida-native-formats/src/bcpack.rs`
+
+- 1: BCPack texture decoding via Sergey Aksenov's fast-bcpack (vodka#470).
+
+`crates/leonida-native-formats/src/bcpack/bcpack.rs`
+
+- 38: The tables larp ships with (see [`Tables::parse`]).
+- 145: The tables larp ships with.
+- 405: state. See @wish131400's single-block streams (larpcity/larp#1855) and
+- 406: @SergeAx's fast-bcpack decoder (skuza-oss/vodka#470).
+
+`crates/leonida-native-formats/src/bcpack/parity.rs`
+
+- 202: Fixtures via Sergey Aksenov (@SergeAx), skuza-oss/vodka#470, f408b7d.
+- 218: Synthetic streams from Darner's BCPack regressions (GPL-3.0-or-later,
+- 219: https://git.gtahub.st/TrustNo1/Darner, `docs/bcpack.md`), each with the
+
+`crates/leonida-native-formats/src/bcpack/tests.rs`
+
+- 6: (larpcity/larp#1855), via @SergeAx in skuza-oss/vodka#470, GPL-3.0-or-later.
+- 7: https://github.com/SergeAx/vodka/blob/f099b08011fc508d6c58969e36fb8616b28046ce/crates/darner-formats/src/bcpack.rs#L50-L62
+
+`crates/leonida-native-formats/src/texture.rs`
+
+- 503: Each thick slab repeats the whole chain (oVolkra, VODKA #991,
+- 504: larpcity/larp#4123). Thin layouts have one depth slice per slab.
+- 930: Multi-threaded row-band detile for large (>= 16 MiB) mips (`larpcity/larp#3635`).
+- 1992: larpcity/larp#3845. Per 16-slice slab, addrlib places one 64 KiB
+- 2054: Altroo's compiled addrlib case on larpcity/larp#4123. Coordinates
+
+`crates/leonida-native-formats/src/xma.rs`
+
+- 78: instead of rescanning from `first_frame_bit` on every frame (LarpCity `#3828`).
+
+`crates/leonida-native-game/src/hooks.rs`
+
+- 20: (`darner_gpu` `pieces`, `apps/darner` `pieces.rs`): the title functions
+- 397: `apps/darner` `copyback.rs` replaces whole (each with its first
+- 1180: sound's prepare result (`apps/darner` `hooks.rs` `speech`).
+- 1195: The title's fence wait and its default comparison helper (`larpcity/larp#4477`).
+- 1209: back to a working spatial endpoint (ported from larpcity/larp v1.3.0, #3179).
+- 1454: Replaced whole (`apps/darner` `hooks.rs`
+- 1469: From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03; via larpcity/larp #3362):
+- 1488: The aim and speed vignette's two blocks (`apps/darner` `hooks.rs` `aim_vignette`).
+- 1985: World scale identified by ToLIManl/VIctory-Hydra, Stage 14 (VODKA 95f17e2f).
+- 2259: Ported from larpcity/larp v1.3.0 (#3179), same build.
+- 2269: SlyWater (vodka #930), from larpcity/larp #211. After taking the lock
+- 2536: Dynamic weather progression and seasonal schedule fixes (`apps/darner`
+- 2537: `weather.rs`). Ported from sov87/larp-weather-fix & LarpCity PR #3715
+- 2557: Title functions called by `apps/darner/src/weather.rs`, by offset in the image.
+- 2579: Title globals read or updated by `apps/darner/src/weather.rs`, by offset in the image.
+- 2614: The darker vignette when aiming or moving fast (the `aim_vignette` option, `apps/darner`
+- 2621: From Darner's vi_patch (crates/darner-loader/src/vi_patch.rs, GPL-3.0, TrustNo1,
+- 2622: git.gtahub.st/trustno1/Darner, release v2026.12.04.01), one of ZiZc3's VI-Patch effects
+- 2623: for the PS5 build (github.com/ZiZc3/VI-Patch), by way of VIda, per Darner's notes.
+
+`crates/leonida-native-game/src/mips.rs`
+
+- 2: functions `apps/darner` `mips.rs` replaces whole (each with its first
+
+`crates/leonida-native-game/src/prompts/font.rs`
+
+- 1: Ported from Darner (tyr0nsur/Darner, crates/darner-game/src/prompts/font.rs, GPL-3.0-or-later).
+
+`crates/leonida-native-game/src/settings.rs`
+
+- 31: a part of the output size (`apps/darner` `fsr_render_size`).
+- 128: What the PC program does for the player around the title: rows of Darner's F1 menu, under Darner's keys.
+- 280: The darker vignette when aiming or moving fast (`apps/darner` `hooks::aim_vignette`).
+- 661: and 3440x1440), `apps/darner` starts `darner-ultrawide`'s any-resolution
+- 713: (Hustler, 12-12: up to 240 in the menu too, for frame generation's headroom; the launch's
+
+`crates/leonida-native-game/src/subrender.rs`
+
+- 3: in `apps/darner` `subrender.rs`.
+
+`crates/leonida-native-input/src/actions.rs`
+
+- 3: line of `bindings.ini` sees the key. (Darner's `gameinput/mouse/actions.rs` and its pilot's and drag keys, GPL-3.0-or-later.) The keys are lines
+- 4: of Darner's `controls.ini`.
+- 75: Takes the keys from Darner's `controls.ini`, whose lines `get` reads.
+
+`crates/leonida-native-input/src/chord_gate.rs`
+
+- 4: game never sees it, and otherwise it gets the press late (a tap too, held long enough to count). From Darner's `chord_gate.rs`.
+
+`crates/leonida-native-input/src/controls_ini.rs`
+
+- 1: The keys a player set in Darner (`controls.ini`), taken over the first time there is no `bindings.ini` here: each of its lines that says something
+- 3: (vibration, how hard keys press the triggers, a pad's own buttons) is kept in Darner's file ([`keep`]).
+- 11: The first of these that is there: the file named, the one beside Darner (whose folder has the game's program in one of its own), the one with
+- 30: What Darner's file says, by the names of its lines in small letters; nothing without the file.
+- 35: One line of Darner's file, by its name in small letters.
+- 40: Puts these lines into Darner's file, where they are now or at its end; every other line stays as it is.
+- 72: `usual` (a whole `bindings.ini`) with what Darner's file says instead, and how many of its lines changed.
+- 78: (Darner counts in times of what is usual here.)
+- 105: Everything a file like Darner's `controls.ini` says (its own, or one a player was given), into the `bindings.ini` in use. Keys it does not name are
+- 111: The first `bindings.ini` of a player: `usual`, with the keys they have in Darner.
+- 121: The keys for a screenshot: Darner's, F12 without a line. (Read once, and after [`screenshot_keys_changed`].)
+- 127: The line for them in Darner's file is another.
+
+`crates/leonida-native-input/src/engine.rs`
+
+- 257: (What this program presses for the player goes to the engine whatever TrueKeys makes of the pads.)
+
+`crates/leonida-native-input/src/engine_haptics.rs`
+
+- 2: Ported from Chris346logo/dualsense-ps5-parity 1.3 (GPL-3.0-or-later).
+
+`crates/leonida-native-input/src/flight.rs`
+
+- 2: the left stick, the triggers and the keys that steer. From Darner's `gameinput.rs` (`trainer_keys`) and `gameinput/bindings.rs`.
+
+`crates/leonida-native-input/src/frame.rs`
+
+- 310: (TrueKeys has the keys from the engine's table.)
+
+`crates/leonida-native-input/src/generic.rs`
+
+- 4: rumble. Only where SDL does not read the pads ([`crate::sdl`]). (Darner's `gameinput/generic.rs`, GPL-3.0-or-later, whose axes and order
+
+`crates/leonida-native-input/src/haptics.rs`
+
+- 3: played on the controller's actuators. Ported from lobomfz/VIctory-xmem#273
+- 4: (`crates/victory-loader/src/haptics.rs`, f9b5585), Windows only.
+- 33: Chris346logo/dualsense-ps5-parity 1.3 (GPL-3.0-or-later).
+
+`crates/leonida-native-input/src/haptics/bluetooth.rs`
+
+- 17: vingt-2/dualsense-companion (MIT), which measured them on Windows; the
+- 18: haptics report was first worked out by egormanga/SAxense.
+
+`crates/leonida-native-input/src/haptics/rumble.rs`
+
+- 3: ("haptics select" in its reports; vingt-2/dualsense-companion). With them
+
+`crates/leonida-native-input/src/hotkeys.rs`
+
+- 1: Combinations of a pad's buttons that ask something of the program around the game (Darner's `hotkeys.rs`).
+
+`crates/leonida-native-input/src/impulse/mod.rs`
+
+- 1: The motors an Xbox One or Series pad has in its triggers, which XInput cannot turn: feedback made from the player's vehicle. (Darner's
+- 2: `impulse.rs`, GPL-3.0-or-later; the model is ImpulseTriggersVI's by okone1995, GPL-3.0-or-later.) The game itself asks for nothing here: this
+
+`crates/leonida-native-input/src/impulse/wheels.rs`
+
+- 8: Ported through Darner: the layout, its bounds, the rules for a
+- 10: by okone1995 (GPL-3.0-or-later), there adapted from DriveLab (MIT).
+
+`crates/leonida-native-input/src/keys.rs`
+
+- 98: On foot every press counts, through the long frames of a busy scene. (A load's are longer.) How many wait and how long is as in larpcity/larp's
+
+`crates/leonida-native-input/src/layouts.rs`
+
+- 1: Whole layouts of the keys: the usual one, and the two others Darner has. (Its names, keys and rules are `gameinput/mouse.rs`', GPL-3.0-or-later.)
+- 3: Darner has a row for each thing a player does, `bindings.ini` a line for each button of a pad; [`MADE_OF`] says which rows make up a line. In a
+- 4: layout of Darner's a key presses the button it is set to, whatever layout the game has for pads (`AutoPadLayout = 0`).
+- 13: What a new `bindings.ini` has; Darner's file calls it `darner`.
+- 21: Rows of Darner's, with their keys.
+- 24: Darner's own layout. (Which rows a player changed is seen by it.)
+- 47: What Darner's rows have without a line.
+- 57: Darner's names for one row: the first that is in the file counts.
+- 60: A line of `bindings.ini`, and the rows of Darner's that make it up.
+- 102: Keys that press the pad's cross in Darner's layouts without a row that says so.
+- 105: Darner's file, as `controls_ini` reads one.
+- 128: (The mouse's two buttons are these two's in every layout of Darner's.)
+- 149: A steers a plane here, which Darner has as a yaw key too: the other key of such a row is the one for it.
+- 168: The lines that Darner's file makes different from the usual `bindings.ini` (or the same: who writes them looks). Which layout the file is for is
+- 169: told as Darner tells it: by its `profile`; without one, no keys at all are the Classic layout.
+- 198: As Darner's files name it.
+
+`crates/leonida-native-input/src/lib.rs`
+
+- 202: (TrueKeys draws the keys and a pad's buttons itself, and has its own camera.)
+- 241: The mouse's buttons and wheel are the player's hand as a key is. (TrueKeys takes them from Windows itself, so nothing else here sees them.)
+- 331: (Darner's own controls, unless the test is about TrueKeys.)
+
+`crates/leonida-native-input/src/linearlook.rs`
+
+- 2: `0x140000000`). From Darner's `mousehook/linearlook.rs`, GPL-3.0-or-later.
+
+`crates/leonida-native-input/src/menumouse.rs`
+
+- 1: The mouse on the title's menus and map, ported from Darner's
+- 102: The map is open: as Darner's own hook on it sees it, or TrueKeys', whichever is in.
+- 266: @hodenbaer in #1201). Use the message order for map gestures.
+
+`crates/leonida-native-input/src/mnk.rs`
+
+- 3: Darner's `mnk.rs` (v2026.12.04.01): keys and mouse buttons press the
+- 382: How far the left stick goes while Walk is held, without a line `WalkScale`: as in Darner.
+- 1223: `%LOCALAPPDATA%\larp`), or picks where to auto-create one when none exists.
+- 1254: None exist yet: prefer package root if `hustler.exe` lives in `bin\` beside
+- 1255: `options.ini` or `series-x.cmd`, else beside `hustler.exe`, else `%LOCALAPPDATA%\larp`.
+- 2045: As in larpcity/larp #1579, a complete sweep takes 800 ms.
+- 2523: Half a push where nothing is said, as in Darner: a full one moves the map past what is looked for.
+- 2544: the shutter. (From Darner's `gameinput/mouse.rs`.)
+- 2557: The wheel in the radio's menu goes to the station before or after, as it does in Darner.
+- 3098: (Counted as Darner does: 1 is what is usual.)
+- 5204: Dropping bindings.ini beside bin\larp.exe (old v2026.12.05 habit) is found automatically.
+
+`crates/leonida-native-input/src/mouselook.rs`
+
+- 1: Native 1:1 mouse aiming for retail b99f876b, ported from Darner's
+- 16: globals, as Darner reads them). The weapon wheel gives the mouse back to
+- 19: On the title's menus and map the cursor shows and points (Darner's map
+- 53: Radians per mouse count at a zoom scale of 1 (Darner's default).
+- 146: The title's image wherever its look is watched, whoever turns the camera: the mouse here ([`BASE`] as well), a pad alone, or TrueKeys.
+- 234: the player looks, with a pad too. (TrueKeys has a hook of its own, which
+- 280: Somebody else's hook (TrueKeys') tells of the look in the title at `base` ([`looked`]).
+- 1045: The phone in the player's hand. The world goes on behind it, and its screens read the pad. (From Darner's `mousehook.rs`.)
+- 1086: The screen of the title's that is there in place of the world, if any; its map also when TrueKeys has it.
+- 1134: ---- The map and the menus (Darner's map and fwui hooks) ----
+- 1172: Map drag: Darner's default 2.5, at which the map follows the cursor 1:1.
+- 1977: Without a mouse of ours too ([`super::BASE`] stays nought): a pad alone, or TrueKeys.
+
+`crates/leonida-native-input/src/native_actions.rs`
+
+- 4: aiming (`mouselook`), Darner map/menu mouse, `VehicleAutoCenter`, and full
+- 1008: usual layout until the next look, keys did something else for a moment. (By tckqt, after troyhayes: VODKA #5050 and #39, GPL-3.0-or-later.)
+
+`crates/leonida-native-input/src/options.rs`
+
+- 1: What the player chose for a PlayStation controller, in the menu or by a variable, that the game's own menus do not have. From Vodka's
+
+`crates/leonida-native-input/src/pad_bindings.rs`
+
+- 1: A pad's buttons bound anew, and macros: the `[controller]` section of `settings.ini`, as Darner keeps it (its `bindings.rs`).
+
+`crates/leonida-native-input/src/playstation.rs`
+
+- 576: back): its police lights. From lobomfz/VIctory-xmem#273 (`pad_effects.rs`).
+- 851: already), 2 L2, 3 R2, 4 the light bar (lobomfz/VIctory-xmem#273).
+- 992: response (`super::sticks`) is unchanged. Adapted from recompdev/tequila
+- 2580: false, // Darner: no F1 settings overlay
+
+`crates/leonida-native-input/src/pointer.rs`
+
+- 3: nothing in the game, and the pointer is hidden whatever it does, but for a panel of ours. The rules are Darner's
+- 28: Neither Darner's own controls nor TrueKeys have the mouse: the player chose a pad, or turned mouse and keyboard off. (Until the next start.)
+- 107: Where the variable of the row "Controls" turns the mouse off, and where TrueKeys has it.
+
+`crates/leonida-native-input/src/program_tests.rs`
+
+- 146: Collects what is said as a warning or worse, and what TrueKeys says.
+- 278: TrueKeys finds every place it changes as the game has it, after the rest of this crate has changed its own, and none is another's of ours.
+- 293: (Its headers too: TrueKeys looks up in them how large the game is and where its functions end.)
+
+`crates/leonida-native-input/src/ps5_rumble.rs`
+
+- 2: Chris346logo/dualsense-ps5-parity 1.3 (GPL-3.0-or-later).
+
+`crates/leonida-native-input/src/ps5_trigger.rs`
+
+- 10: Ported from Chris346logo/dualsense-ps5-parity 1.3 (GPL-3.0-or-later).
+
+`crates/leonida-native-input/src/sdl.rs`
+
+- 3: [`crate::xinput`], [`crate::generic`] and [`crate::stadia`]. (Darner's `gameinput/sdl.rs`, GPL-3.0-or-later.)
+- 127: light bar and motor reports; Darner's reader keeps their adaptive triggers,
+- 131: Whether Darner reads the DualSense and DualShock 4 itself (`DARNER_DUALSENSE`
+- 632: DualSense and DualShock 4: Darner's reader, unless DARNER_DUALSENSE=0.
+
+`crates/leonida-native-input/src/speaker.rs`
+
+- 2: from Chris346logo/dualsense-ps5-parity 1.3 (`dualsense/speaker.rs`,
+
+`crates/leonida-native-input/src/stadia.rs`
+
+- 3: the buttons numbered as Android's. They do not rumble here. Only where SDL does not read the pads ([`crate::sdl`]). (Darner's
+
+`crates/leonida-native-input/src/strength.rs`
+
+- 1: How hard the keys and mouse buttons bound to the triggers press them, in percent: Darner's setting, in its words. (Its `gameinput/strength.rs`,
+- 2: GPL-3.0-or-later.) A pad's own triggers are left as they are. Read from Darner's `controls.ini` at the start; who changes one writes it down.
+
+`crates/leonida-native-input/src/vehicle.rs`
+
+- 872: The local player has nothing in the hands. (From Darner's `vehicle.rs`.)
+
+`crates/leonida-native-input/src/vibration.rs`
+
+- 1: How strongly the pads vibrate, and what makes them vibrate at all: Darner's nine settings, in its words. (Its `gameinput/vibration.rs`,
+- 6: at full without a setting. Read from Darner's `controls.ini` at the start; who changes one writes it down.
+
+`crates/leonida-native-input/src/ways.rs`
+
+- 1: What Darner's rows about the mouse and the keys say, as switches the other parts here ask. (Its `gameinput/mouse.rs`, `gameinput/mouse/darner.rs`,
+- 19: The rows that Darner keeps in `controls.ini`.
+- 89: Those of Darner's `controls.ini`, `get` reading a line of it.
+
+`crates/leonida-native-loader/src/callhook.rs`
+
+- 1: Ported from Darner (darner-loader `callhook.rs`, v2026.12.04.01).
+
+`crates/leonida-native-loader/src/console_insn.rs`
+
+- 436: How many reads of an `Answers` slot before re-checking Windows (larpcity #4362).
+- 993: (`larpcity/larp#4648`).
+
+`crates/leonida-native-loader/src/frame_contexts.rs`
+
+- 8: From VODKA 0.9.1 (`crates/larp-loader/src/frame_batch_take.rs`, GPL-3.0-or-later): the recovery by switchboy (#1428), brought there by
+- 9: BigBungus1234 (#3402).
+
+`crates/leonida-native-loader/src/frame_pools.rs`
+
+- 6: seconds without a word so is this. (Darner's `pool_not_set_up_yet`, GPL-3.0-or-later.)
+
+`crates/leonida-native-loader/src/script_guard.rs`
+
+- 15: From VODKA 0.9.1 (`crates/larp-loader/src/script_guard.rs`, GPL-3.0-or-later). The answer for the search is
+- 16: from the LinkoArts fork of larp, the layout of the interpreter's frame from clancy-larp by ka1qux (commits
+
+`crates/leonida-native-loader/src/script_null.rs`
+
+- 13: The place, the stack's layout and the way back in are those of Vodka 0.8.1's guard for one such
+- 14: call (`parachute_guard.rs`, GPL-3.0-or-later); the reading of the next steps is Darner's
+
+`crates/leonida-native-pack/build.rs`
+
+- 1: Compiles our own HLSL (`shaders/replace` of Darner) for the programs we wrote ourselves, so that a player's PC needs no compiler.
+- 9: [allow(dead_code, reason = "Darner's own build uses all of it")]
+- 27: Of the program that says which pixels get a ray of the reflections, for its raw form (from VODKA, whose raw reflections are by Beer; GPL-3.0-or-later):
+- 78: (What Darner's ray programs count for its log: nobody binds a place for that here.)
+
+`crates/leonida-native-pack/src/bindings.rs`
+
+- 94: How far a root view begins early: nought, the renderer binds the very address. Darner's reflections, glass and screen effects:
+- 111: (Darner names them for its own binding; the renderer has what each structure wants from its row.)
+
+`crates/leonida-native-pack/src/lib.rs`
+
+- 3: The game's programs go through Darner's converter (`darner-shader`); for those it has a better one for, our own is taken ([`ours`]). A
+- 114: (0x8007000E after a fifth of a second; Windows' word for it is memory, of which there is enough). The same drivers take them from Darner's classic
+- 238: their own for each pixel and frame, and none is left out (`emit::with_raw_rays`; from VODKA, by Beer, GPL-3.0-or-later).
+
+`crates/leonida-native-pack/src/main.rs`
+
+- 14: The containers of Darner's file: `VICPSHD1`, then each behind its length.
+
+`crates/leonida-native-pack/src/ours.rs`
+
+- 1: The programs we wrote ourselves (`shaders/replace` of Darner), compiled when this was built. One binds what the translation of the game's
+- 3: from the game's own layout and an `.interface` file. (Darner's `shader_replace.rs` has the same rules, its README the files.)
+
+`crates/leonida-native-pc/build.rs`
+
+- 1: The texts of the F1 menu: Darner's own in every language it has (`locales/*.json`), as a table in the program.
+- 213: `forward/nvngx.rs` as a library in `OUT_DIR`, which `render/neural_direct.rs` has in it. (As in Darner's build.)
+
+`crates/leonida-native-pc/shaders/cas.hlsl`
+
+- 1: From Darner (src/render/sharpen.rs):
+
+`crates/leonida-native-pc/shaders/estimate.hlsl`
+
+- 1: Light in the place of what rays would find (src/render/estimate.rs), while nothing is built for them. From Darner's ambient.rs, mirror.rs and
+
+`crates/leonida-native-pc/shaders/guides.hlsl`
+
+- 1: What DLSS wants to know of a picture to take the noise out of its rays, made of the engine's own targets (src/render/rr.rs): from Darner.
+
+`crates/leonida-native-pc/shaders/nis.hlsl`
+
+- 1: From Darner (src/sharpen.rs):
+
+`crates/leonida-native-pc/shaders/programs/0aa7934094794dbf.compute.hlsl`
+
+- 5: By iws322112 (LarpCity #183) and lanjak (LarpCity #5459), brought on by lucasreis1 (vodka-rdna #51) and
+- 6: m0rsec (VODKA #1192), GPL-3.0-or-later. What they found: under vkd3d-proton's descriptor heaps RADV can read
+- 16: Darner's: the bindings of the native renderer's packs, and arithmetic and ends of loops as the translation has
+
+`crates/leonida-native-pc/shaders/rcas.hlsl`
+
+- 1: From Darner (src/render/sharpen.rs):
+
+`crates/leonida-native-pc/shaders/rr_energy.hlsl`
+
+- 1: The light of traced reflections as bright as the engine makes it, for each point's own ray of this picture (src/render/rr/energy.rs): from Darner.
+
+`crates/leonida-native-pc/shaders/rr_glass.hlsl`
+
+- 1: What DLSS wants to know where glass stands before what the engine's surfaces say, for its Ray Reconstruction (src/render/rr/glass.rs): from Darner.
+
+`crates/leonida-native-pc/shaders/rr_light.hlsl`
+
+- 2: From larp-more-better v0.8.1 and VODKA, whose raw reflections are by Beer (GPL-3.0-or-later).
+
+`crates/leonida-native-pc/shaders/rr_motion.hlsl`
+
+- 1: How what is mirrored moves in the picture, for DLSS Ray Reconstruction (src/render/rr/motion.rs): from Darner.
+
+`crates/leonida-native-pc/shaders/rr_objects.hlsl`
+
+- 1: Where each thing of the traced scene is and was at the picture before, for rr_motion.hlsl (src/render/rr/objects.rs): from Darner.
+
+`crates/leonida-native-pc/shaders/rr_own.hlsl`
+
+- 1: What glass and water mirror, each point by its own ray of this picture (src/render/rr/own.rs): from Darner.
+- 37: One point far brighter than those around it would be smeared over the picture: it gets as bright as they are, or 48 (Darner's limit).
+
+`crates/leonida-native-pc/shaders/rr_skin.hlsl`
+
+- 1: How much light the engine's scattering under skin adds to the picture, for DLSS Ray Reconstruction (src/render/rr/skin.rs): from Darner.
+
+`crates/leonida-native-pc/shaders/rr_water.hlsl`
+
+- 1: What DLSS wants to know where water stands before what the engine's surfaces say, for its Ray Reconstruction (src/render/rr/water.rs): from Darner.
+
+`crates/leonida-native-pc/shaders/screen.hlsl`
+
+- 24: How much lighter its dark parts get, on an ordinary screen (from Darner's planes.rs, GPL-3.0-or-later).
+
+`crates/leonida-native-pc/shaders/warp_edges.hlsl`
+
+- 3: From Darner's dlss/framewarp/margin.rs (GPL-3.0-or-later).
+
+`crates/leonida-native-pc/shaders/warp_field.hlsl`
+
+- 4: From Darner's dlss/framewarp/field.rs (GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/engine/budget.rs`
+
+- 53: Outputs of another shape: as large as in Darner, where they run.
+
+`crates/leonida-native-pc/src/engine/cutscene_bars.rs`
+
+- 2: From Darner's `mousehook.rs`.
+
+`crates/leonida-native-pc/src/engine/effects.rs`
+
+- 97: The engine changes a frame's picture by named sets of numbers. One of them, for its camera for photos, has no flares in the lens. (Found by ZiZc3:
+- 98: VI-Patch, by way of Darner's `title_patch.rs`, GPL-3.0-or-later.)
+
+`crates/leonida-native-pc/src/engine/instance_list.rs`
+
+- 17: From VODKA by skuza (`git.gtahub.st/skuza/vodka`, GPL-3.0-or-later): pull
+
+`crates/leonida-native-pc/src/engine/rain.rs`
+
+- 4: rain fix (GPL-3.0-or-later), based on KetcappDev's Larp Universal Rain Fix
+- 5: (MIT, <https://github.com/KetcappDev/Larp-Universal-Rain-Fix>).
+
+`crates/leonida-native-pc/src/engine/ranges.rs`
+
+- 4: (Found by others and fixed in the open: larpcity/larp #709 by deebsy, after lobomfz/VIctory-xmem #466 by vMohammad24, GPL-3.0-or-later.)
+
+`crates/leonida-native-pc/src/engine/record_guard.rs`
+
+- 19: From Darner (`apps/darner/src/record_guard.rs`, GPL-3.0-or-later): every
+
+`crates/leonida-native-pc/src/engine/record_room.rs`
+
+- 23: From Darner (`apps/darner/src/record_room.rs`, GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/engine/reflection_tiles.rs`
+
+- 9: Ported from VODKA 0.9.0 (`apps/larp/src/hooks.rs`, `reflection_tiles`), found and made there by man4red; GPL-3.0-or-later.
+
+`crates/leonida-native-pc/src/engine/shapes.rs`
+
+- 5: ([`crate::settings`]). From Darner's `hooks.rs` (`ultrawide_output`, GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/engine/small.rs`
+
+- 32: (Found by aqu1nex, Nerr and sov87: VODKA, larp-rt-ultra; GPL-3.0.)
+- 152: turn. (Found by SASKOMANDO: SAS CNF LARP LAUNCHER 1.4.2, GPL-3.0.)
+- 158: The dark edges when the player aims or moves fast: both jumps around them are always taken. (Found by TrustNo1 and ZiZc3: Darner, GPL-3.0.)
+
+`crates/leonida-native-pc/src/engine/view_angle.rs`
+
+- 3: References (MIT, no code imported): ChuangHoward902/gta6-fov-wheel,
+- 7: See also larpcity/larp#490 for the horizontal 16:9 convention.
+
+`crates/leonida-native-pc/src/engine/weather.rs`
+
+- 4: Ported from the community fix by sov87
+- 5: (<https://github.com/sov87/larp-weather-fix>, commit 4a675df,
+- 6: GPL-3.0-or-later), whose own patch targets `larp-dilih` `rel/1.2.2`; the
+- 1111: LarpCity PR #3715).
+
+`crates/leonida-native-pc/src/engine/weathers.rs`
+
+- 4: more but goes through all types there are by the game's clock, and so neither seasons nor the story have a say in it. From Darner's `weather.rs`
+
+`crates/leonida-native-pc/src/panels/f1/base/rig.rs`
+
+- 1: Settings picked from the PC (Darner's auto-detect, from its `rig.rs`): what the card, memory
+- 4: choice with its reason. The decisions are Darner's, made in Darner's own rows
+- 44: Left out of Darner's: the Resizable BAR check through the Vulkan loader (it changes no pick,
+- 47: Darner's F1 presets ("PRESETS" row, its `host/menu.rs`), which the tiers start from.
+- 77: its name (Darner's `streamline::rtx_generation`).
+- 769: The picks of `rec` on this build's rows, `(row, value)`, in [`ROWS`]' order. Darner's rows
+- 776: - output size: Series S 1920x1080 (Darner's Series S picture), Series X 2560x1440, 1920x1080 on a monitor of fewer lines, or
+- 777: 3840x2160 where Darner picks its 4K picture;
+- 778: - upscaler mode: Darner's DLSS mode (DLAA is native; DLSS off, the cards without DLSS, plays
+- 782: - texture detail: Darner's LOW (quarter size) is two levels down, HIGH, MEDIUM and HALF are
+- 821: Only rows the player has not saved. The picture rows (the ones a Darner preset sets: the
+- 829: Whether `key` is one of the rows a Darner preset sets.
+
+`crates/leonida-native-pc/src/panels/limits.rs`
+
+- 1: What limits the frames (F2), and what the player can do about it. From Darner's overlay (`overlay/display.rs`, `advice`).
+
+`crates/leonida-native-pc/src/panels/mod.rs`
+
+- 3: A thread of its own has them. The settings are Darner's menu ([`f1`]). The thread hears the keys from the window, reads the pads, does what the
+- 310: What the menu is asked by the keys that are held, as Darner has them.
+- 508: (The plain panel stands in where Darner's cannot be painted.)
+
+`crates/leonida-native-pc/src/panels/overlay/draw.rs`
+
+- 1: What the panels are drawn with: boxes, and Windows' own letters with a shadow under them, at the sizes and in the colours of Darner's panels
+
+`crates/leonida-native-pc/src/panels/overlay/line.rs`
+
+- 1: The frame rate in a small box, while no panel says it (F4, the menu's "FPS at the top"): Darner's (its `overlay/display.rs`).
+
+`crates/leonida-native-pc/src/panels/overlay/look.rs`
+
+- 1: How the panels look, as the player wants it: the options of Darner's menu (`panel_*`, `stats_*`), each with the environment variable that says it
+- 144: The menu changes one of the options, by Darner's name for it (`panel_corner`, `panel_opacity`, `panel_color`, `panel_small_detail`, `stats_*`): the
+- 146: [allow(dead_code, reason = "for Darner's menu, which has these options")]
+
+`crates/leonida-native-pc/src/panels/overlay/mod.rs`
+
+- 1: How the game runs, in a corner of the picture, as Darner shows it: F3 has all of it or nothing, F9 goes through its sizes (one line, all of it,
+- 2: nothing). The look is that of Darner's `overlay/` (GPL-3.0-or-later).
+- 6: In the place of Darner's bar of a frame's phases is what [`render::slow`] notes: how long whatever of ours can hold a frame up took, for each
+- 37: [allow(unused_imports, reason = "for Darner's menu, which has these options")]
+
+`crates/leonida-native-pc/src/panels/overlay/small.rs`
+
+- 1: The small panel, as Darner's (its `overlay/painted/`): one line over a light shade, how many frames a second, how long one takes and the slowest
+
+`crates/leonida-native-pc/src/panels/overlay/specs.rs`
+
+- 1: What this PC is made of, as Darner's panel says it (its `host/specs.rs`): the processor, how fast it goes and its threads, the memory, the card.
+
+`crates/leonida-native-pc/src/panels/overlay/stats.rs`
+
+- 1: The whole panel, as Darner's F3 draws it (its `overlay/dstats.rs`): a slim dark box with a bar from pink to cyan along its top, names on the left
+
+`crates/leonida-native-pc/src/panels/overlay/temps.rs`
+
+- 1: How warm the card is, for a line of the whole panel (`DARNER_PANEL_GPU_TEMP`, not there by itself). Darner's (its `host/temps.rs`).
+
+`crates/leonida-native-pc/src/player/mod.rs`
+
+- 135: The logs and settings in a new zip in Darner's folder `logs`, with the player's name left out of paths.
+
+`crates/leonida-native-pc/src/player/profiles.rs`
+
+- 11: ([`super::switch_profile`]). From Darner's `profiles.rs` (GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/render/broken.rs`
+
+- 19: The list, in the folder of what is kept. (`apps/darner`'s `native/prepare.rs` reads it, too.)
+
+`crates/leonida-native-pc/src/render/canvas.rs`
+
+- 4: From Darner's `planes.rs`, `supersample.rs` and `mousehook.rs` (GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/render/card.rs`
+
+- 238: own while another has. (From Darner's `adapter.rs`, GPL-3.0-or-later.)
+
+`crates/leonida-native-pc/src/render/cvv.rs`
+
+- 6: the processor writes goes to the card by copies (`carry.rs`). With Resizable BAR off a card shows up to 256 MiB, which is not enough. From Darner's `nvapi.rs` (GPL-3.0-or-later).
+- 74: otherwise, which changes nothing. As Darner's own renderer does (`apps/darner`'s `agility.rs`, after SergeAx's PR #859).
+
+`crates/leonida-native-pc/src/render/dlss.rs`
+
+- 6: driver and is called through its exports (`nvsdk_ngx.h`); nothing of it is in this program. From Darner's `dlss.rs` (GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/render/dlssg.rs`
+
+- 1: NVIDIA's DLSS frame generation, through the same part of the driver as DLSS ([`super::dlss`]). From Darner's `dlssfg.rs` (GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/render/driver_profile.rs`
+
+- 17: The profile a program without one gets: the one `darner nv-profile` makes too (`apps/darner/src/nvprofile.rs`), whose `--remove` takes it away.
+
+`crates/leonida-native-pc/src/render/estimate.rs`
+
+- 8: All of this, and where the programs have what is needed, is from Darner's `ambient.rs`, `mirror.rs` and `light_records.rs` (GPL-3.0-or-later;
+
+`crates/leonida-native-pc/src/render/fsr.rs`
+
+- 6: back behind it. From Darner's `ffx.rs` and `fsr.rs` (GPL-3.0-or-later).
+- 33: AMD's folder with the player's upscaler (`home`\fsr4-int8) in the place of AMD's: a copy, `home`\amd-fidelityfx-int8, as in Darner.
+
+`crates/leonida-native-pc/src/render/fsr_files.rs`
+
+- 4: where it puts this program; and the folder `darner get-fsr` fills, once every file of that is there. The first with what it takes is it.
+- 11: What `darner get-fsr` fetches: only with all of them did it come to its end.
+- 25: The Darner folder: `darner.exe` sets `DARNER_HOME` where the player has moved it.
+
+`crates/leonida-native-pc/src/render/fsr_generated.rs`
+
+- 9: Direct3D's debug layer complains: so all of them are given to it, and taken back, by the older kind here ([`old`]). From Darner's `fsrfg.rs`
+
+`crates/leonida-native-pc/src/render/generate.rs`
+
+- 6: gathered waits until the list it belongs to goes to the card ([`ran`]), which the thread that shows frames does. From Darner's `dlssfg.rs`
+
+`crates/leonida-native-pc/src/render/hdr.rs`
+
+- 6: the present's shader. From Darner's `hdr.rs` (GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/render/idle.rs`
+
+- 3: here. From Darner's `pauseidle.rs` (GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/render/light.rs`
+
+- 5: a change counts from the next frame on. Which programs these are, and that a picture goes on without them, is from Darner's `lighting_passes.rs` and
+
+`crates/leonida-native-pc/src/render/nvidia_files.rs`
+
+- 4: the folder `darner get-dlss` fills, once every file of that is there (Darner's `fetched.rs`, GPL-3.0-or-later). NGX gets the folders in the order they are to count.
+- 6: The library for neural rendering goes about in two kinds with one name: NVIDIA's own, and the one of Darner's releases, which nobody signed and
+- 11: Ray Reconstruction's. (A fetch from before Darner fetched it lacks it, and still counts.)
+- 13: What `darner get-dlss` fetches: only with all of them did it come to its end.
+- 130: (Also where the player names another folder, and Darner's own folder is moved.)
+
+`crates/leonida-native-pc/src/render/pack.rs`
+
+- 50: The end of the name of the file beside a pack that came to harm (`apps/darner`'s `making.rs` looks for it).
+
+`crates/leonida-native-pc/src/render/pictures.rs`
+
+- 32: Wants the picture the window shows next, as Darner's screenshots are. The game's camera for photos asks for what is there now: right behind that it
+
+`crates/leonida-native-pc/src/render/pipelines.rs`
+
+- 925: card for good; on RX 7000 cards it runs. Car windows may look darker without. (From VODKA, GPL-3.0-or-later: VGLALALA.)
+
+`crates/leonida-native-pc/src/render/prepare.rs`
+
+- 157: `apps/darner`'s note that everything is made (its `native/prepare.rs` has the same name).
+- 219: (`apps/darner` has the same number.)
+
+`crates/leonida-native-pc/src/render/rays.rs`
+
+- 492: round. (From VODKA, GPL-3.0-or-later: VGLALALA and iceboerg00.)
+- 498: beside them either. (VODKA's, too.)
+
+`crates/leonida-native-pc/src/render/read_back.rs`
+
+- 184: apart they are. (Found by Aintor, RDNA #118, at these three calls: VODKA `apps/larp/src/copyback.rs`, GPL-3.0-or-later.)
+
+`crates/leonida-native-pc/src/render/recorder.rs`
+
+- 472: flash at night). Found by BUZZARDGTA, the wait by Obuk0: VODKA 0.9.0 (`larp-gpu`, #4360), GPL-3.0-or-later.
+
+`crates/leonida-native-pc/src/render/reflex.rs`
+
+- 13: NVIDIA's nothing happens but one line in the log. From Darner's `reflex.rs` (GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/render/refresh.rs`
+
+- 7: late, each stays for one more; now and then one fewer is tried, and kept if no more than a sixth is late. From Darner's `refreshpace.rs`
+
+`crates/leonida-native-pc/src/render/renewed.rs`
+
+- 11: and these, from `shaders/replace` (all from VODKA 0.9.0 and 0.9.1, GPL-3.0-or-later; `NOTICE.md` names who found what):
+
+`crates/leonida-native-pc/src/render/rr.rs`
+
+- 11: is said once, and DLSS makes the picture without it. From Darner's `dlss/rr.rs`, `rr/hit.rs`, `rr/convert.rs` (GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/render/rr/energy.rs`
+
+- 8: A point without a ray of this picture keeps what the engine wrote. From Darner's `dlss/rr/energy.rs` (GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/render/rr/glass.rs`
+
+- 6: guides, with how far its ray went, and writes down the depth the ray began at. From Darner's `dlss/rr/glass.rs` (GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/render/rr/light.rs`
+
+- 2: should not trust (`shaders/rr_light.hlsl`). From larp-more-better v0.8.1 and VODKA, whose raw reflections are by Beer (GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/render/rr/motion.rs`
+
+- 6: the other. From Darner's `dlss/rr/specular_motion.rs` (GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/render/rr/objects.rs`
+
+- 6: structure within 4 metres. Where instances lie is counted from the eye, so one at rest moves by the eye's step. From Darner's
+
+`crates/leonida-native-pc/src/render/rr/own.rs`
+
+- 8: a neighbour's already. From Darner's `emit/lower/reflection_color.rs`, which changes the resolves themselves (GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/render/rr/skin.rs`
+
+- 5: was added. From Darner's `dlss/rr/color_guides.rs` (GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/render/rr/water.rs`
+
+- 5: Where that is not behind the picture's, `shaders/rr_water.hlsl` puts the water's own into the guides, with how far its ray went. From Darner's
+
+`crates/leonida-native-pc/src/render/samplers.rs`
+
+- 92: those are for calculations. From Darner's `mip_bias.rs`, GPL-3.0-or-later.)
+
+`crates/leonida-native-pc/src/render/sharpen.rs`
+
+- 3: sharpening any more. It writes into a texture of ours then, and the program from that into the engine's. From Darner (GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/render/streamline.rs`
+
+- 8: From Darner's `darner-gpu/src/slfg.rs` (GPL-3.0-or-later). What Streamline's functions and structures are like is that crate's `slfg/abi.rs` itself,
+- 33: (The project's name for NGX, the same as Darner's: an engine of nobody's.)
+
+`crates/leonida-native-pc/src/render/upscaler.rs`
+
+- 8: ([`super::dlss`]). All from Darner's `dlss.rs` (GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/render/warp.rs`
+
+- 11: they are made, about the eye alone, and DLSS is told of the turn by a field of where everything went. From Darner's `dlss/framewarp.rs`
+
+`crates/leonida-native-pc/src/render/warp/foretell.rs`
+
+- 1: From Darner's `dlss/framewarp/predict.rs` (GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/rows.rs`
+
+- 1: The rows "Memory" and "Advanced" of Darner's menu, by their keys there: what the native program does with each (`docs/F1_MENU.md`).
+- 3: The menu asks [`about`] whether a row can be changed, and calls [`set`] with Darner's key and value. Only rows that change something here take one: the
+- 13: A change counts at once. These are its values, Darner's; the first is the native program's own.
+- 94: What the row with Darner's `key` does here.
+
+`crates/leonida-native-pc/src/scale.rs`
+
+- 90: (In a picture of a size that is not the title's own, Darner has it draw every pixel.)
+
+`crates/leonida-native-pc/src/scene/bench.rs`
+
+- 3: From Darner's `optimise.rs` and `bench_run.rs`: the goals, their limits, the values tried and how one is picked are its. It flies a camera along a
+- 24: Places on Darner's route through the city: x, y, which way (degrees; 0 is north). The height is found by falling.
+
+`crates/leonida-native-pc/src/scene/world.rs`
+
+- 38: Reads of texture memory not yet shown, counted since the start. Hustler
+
+`crates/leonida-native-pc/src/screenshot.rs`
+
+- 1: The key for a screenshot, and the game's own camera for photos: the window's picture as a PNG file, where Darner puts its own. (Folder, names and key are Darner's: `darner-hle`
+- 4: `DARNER_SCREENSHOT_DIR`: `darner` (its folder `screenshots`), `pictures`, `captures`, or a folder; without it the setting `screenshot_folder` says it.
+- 106: The game takes a photo: the picture goes where the key's go. (`XAppCaptureTakeScreenshot`, as Darner's `modules/display.rs` answers it.)
+
+`crates/leonida-native-pc/src/settings/controller.rs`
+
+- 1: A pad's buttons bound anew and the macros, as `settings.ini` keeps them: its section `[controller]`, which Darner has too. What they do is
+
+`crates/leonida-native-pc/src/settings/mod.rs`
+
+- 107: (Darner's variables take any number of these.)
+- 430: Which folder pictures of the screen go to, as the file names it: `darner`, `pictures` or `captures`. (`DARNER_SCREENSHOT_DIR` comes before it, and may
+- 1059: What Darner writes: its names of today and of before, its own values, its other sections.
+
+`crates/leonida-native-pc/src/settings/shape.rs`
+
+- 2: From Darner's `picture.rs` and `supersample.rs` (GPL-3.0-or-later).
+- 7: The engine's largest picture on either console. With supersampling it makes this one or none: at sizes between a window's and this one Darner's
+- 23: (At 1440 lines, as Darner has them.)
+
+`crates/leonida-native-pc/src/system/comfort.rs`
+
+- 2: title bar is dark. Both change while the game runs, from any thread. From Darner's `awake.rs` and `theme.rs` (GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/system/ending.rs`
+
+- 280: (Darner has another name for it, and would hand ours on to a process that has no such handle.)
+
+`crates/leonida-native-pc/src/system/icon.rs`
+
+- 3: window stays as Windows makes it, and the log says so. From Darner's `icon.rs` (GPL-3.0-or-later). (`darner.exe`, which starts the game, has Darner's.)
+
+`crates/leonida-native-pc/src/system/skip.rs`
+
+- 9: From Darner's `bink.rs` by C-GDev (GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/system/threads.rs`
+
+- 121: Before the engine makes its threads. From Darner's `recordside.rs` (GPL-3.0-or-later).
+- 157: The rule is Darner's (`darner-hle` `placement.rs`, `title_priority`), as is `DARNER_TITLE_PRIORITIES=0`, which passes the wish on.
+
+`crates/leonida-native-pc/src/system/trim.rs`
+
+- 1: Memory the process does not touch goes back to Windows when the PC runs short of it (`docs/PC_SYSTEM.md`, "Memory goes back"). From Darner's `ramtrim.rs`.
+- 6: The driver holds a lock while it reads its files of programs, and pages that have to come back meanwhile have stopped a start in Darner. So nothing is
+- 41: By its name in Darner's menu.
+
+`crates/leonida-native-shader/kept/programs.txt`
+
+- 2: Written by `darner shader-prints --against <prints before the change> --kept <this folder>`.
+
+`crates/leonida-native-shader/src/emit/abi.rs`
+
+- 4: From CoinTosser's `larp-shader` (`emit/abi.rs`, GPL-3.0-or-later), whose switches are left out here: one way, its usual one.
+
+`crates/leonida-native-shader/src/emit/bitcode/fastfp.rs`
+
+- 233: large or too small for a float. (After Vodka 0.8.1's `relax_class_products` and one-sided
+
+`crates/leonida-native-shader/src/emit/bitcode/opt.rs`
+
+- 753: whether any was. Edges and so the joins' predecessors stay as they are. (vodka #3969.)
+
+`crates/leonida-native-shader/src/emit/bitcode/opt/guards.rs`
+
+- 76: After Vodka's `remove_guarded_selects`; its `narrow_guarded_selects`, which rewrites the
+
+`crates/leonida-native-shader/src/emit/bitcode/opt/lean.rs`
+
+- 2: of Hustler by CoinTosser runs over a program, ported so that ours are as short as those of its ready pack (GPL-3.0-or-later; most of it
+- 3: Vodka's by skuza, with parts of larp's; `NOTICE.md`). Darner's own renderer does not run it: its programs are as they were.
+- 7074: LarpCity `#1723`).
+- 8204: unconditional chains (`a: Br(b)` into `a`) (`larpcity/larp#3758`).
+- 9216: `getDimensions` index (`amdxc64` crash, LarpCity #1723).
+
+`crates/leonida-native-shader/src/emit/bitcode/opt/lean/forms.rs`
+
+- 2: whether their sum wrapped. The ready pack of Hustler has both so.
+
+`crates/leonida-native-shader/src/emit/bitcode/opt/lean/guarded.rs`
+
+- 4: Adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1).
+
+`crates/leonida-native-shader/src/emit/bitcode/opt/lean/mesh.rs`
+
+- 2: Hustler has nearly all of its mesh programs so. Ported from its converter (`fold_mesh_wave32`; GPL-3.0-or-later, `NOTICE.md`).
+
+`crates/leonida-native-shader/src/emit/bitcode/opt/more.rs`
+
+- 155: Vodka's `share_view_shift_bounds`, which asks the program for proof of a small `shift`.)
+
+`crates/leonida-native-shader/src/emit/by_hash.rs`
+
+- 504: tiles went dark with their constants bound so in Vodka on NVIDIA (PandaChanMan's report there).
+
+`crates/leonida-native-shader/src/emit/by_hash/bounded_scalar_reads.rs`
+
+- 12: alpha saturates over the whole face (larp #3261, through Vodka).
+
+`crates/leonida-native-shader/src/emit/by_hash/code.rs`
+
+- 771: of these nine. From Vodka (skuza), with its replacements.
+- 851: From Vodka: the programs from here on.
+- 852: The water reflections' second temporal resolve (9a33a94e28209a2f). Nerr/larp-nerr
+- 853: f73e22b, via aqu1nex (VODKA #533). Full resolution dispatches
+- 881: PoolBoyVI, VODKA #1285. The nine history candidates are in-bounds
+- 933: LarpCity #5225. Backported by MarkPorohnja in VODKA #902.
+- 1647: geektechniquestudios (larpcity/larp #2998), via rinsrevenge (VODKA #404).
+- 1649: larp #2998): rectangular patches of the previous frame's sky while panning past a bright
+
+`crates/leonida-native-shader/src/emit/by_hash/idle_lds_reads.rs`
+
+- 61: From Vodka (larp #3531 and #4059): group-memory reads from lanes outside EXEC.
+
+`crates/leonida-native-shader/src/emit/by_hash/rounded_point_samples.rs`
+
+- 2: Adapted from larp-more-better (GPL-3.0-or-later), PR #4426, via recompdev/tequila 49973e7.
+
+`crates/leonida-native-shader/src/emit/by_hash/whole.rs`
+
+- 278: after it, from Vodka (megafist-dragon's report there; the paired route is nerofrizzy's).
+- 285: The sun's tiled shadows, two builds, as Vodka has them (nerofrizzy/Whiskey v0.1.1): the
+
+`crates/leonida-native-shader/src/emit/lower.rs`
+
+- 424: so an ambiguous program translates as it always did. (From larp #3260, through Vodka.)
+- 2666: pipeline, the only kind seen to read them wrong, wants the first. (Asked for by the maker of the pack. The translations that Darner's
+- 2701: at the kill, and the export discards the killed ones. The others keep their quad partners. (From VODKA, SousaTrashBin's.)
+- 5964: Native clamp for med3(x, lo_const, hi_const) (ported from longroad 630bdb4 / Darner).
+- 7602: [from darner/main 9d5ce7a8] `v_readfirstlane_b32`'s result `first` of `own` in a pixel
+- 7868: Port of Darner `first_thread_init` (`water_shading:CS_TransmissionVolumetrics_Tiled`,
+- 10381: AMD `amdxc64` (RX 9060 XT / 9070 / 9070 XT) crash fix (port of an earlier fork's PR 62 (DexNom) / Darner amd.rs):
+- 10765: ones it reads at most places, as many as the root signature has room for. (Vodka's rule,
+- 10766: by nerofrizzy, and its shares of the root signature.)
+
+`crates/leonida-native-shader/src/emit/lower/raw_rays.rs`
+
+- 12: Ported from larp-more-better v0.8.1 and VODKA, whose raw reflections are by Beer (GPL-3.0-or-later).
+
+`crates/leonida-native-shader/src/emit/lower/tables.rs`
+
+- 4: The rules for what may be bound so are those of CoinTosser's `larp-shader` (`emit/lower.rs`, GPL-3.0-or-later).
+
+`crates/leonida-native-shader/src/emit/meshexact.rs`
+
+- 2: instead of the declared maxima. Ported from Vodka 0.8.1 by skuza
+- 3: (`git.gtahub.st/skuza/vodka`, GPL-3.0-or-later: `emit/meshexact.rs`, `emit/meshcounts.rs`),
+- 4: which has it from GIMZZY v3.0.0; the proof that a whole group holds the same counts
+
+`crates/leonida-native-shader/src/emit/mod.rs`
+
+- 271: `0`, as Darner ships it (its launcher sets `1`). Off, the host tests
+- 329: early, short addresses in a table's word among them (the native renderer's end at 2 GiB). The programs of Darner's own renderer stay as
+- 350: pictures of the world. All of it is from VODKA (GPL-3.0-or-later), which has it from the makers of its AMD builds:
+- 353: (`bitcode::opt::more`, `views_of_the_first_lane`): the driver can else open a place far outside the heap (iceboerg00);
+- 359: The programs of Darner's own renderer stay as they are, and so do the translations players keep.
+- 988: Lost AMD's later cards with its killed lanes going on, in VODKA.
+- 1079: (the sun's tile classifiers keep their lists: bound so, their tiles went dark in Vodka)
+
+`crates/leonida-native-shader/src/emit/postfx.rs`
+
+- 7: programs that shimmer the picture take their own no-haze path). Darner's,
+
+`crates/leonida-native-shader/src/ir.rs`
+
+- 1496: Port of Darner water mosaic fix (`water_shading:CS_TransmissionVolumetrics_Tiled`):
+- 1870: sparse register-set walk in Darner: most blocks use only a
+
+`crates/leonida-native-shader/src/lib.rs`
+
+- 62: rebuild that changed no file here keeps them (the fork darner-amd,
+
+`crates/leonida-native-shader/src/revision.rs`
+
+- 4: changes, so an update of Darner that does not change a program's translation keeps it, and
+- 13: (`tests/kept.rs`) fails when the source is another, until `darner shader-prints` has
+
+`crates/leonida-native-shader/tests/fog_tile_bounds.rs`
+
+- 1: Issue #271 (larp #2998): The atmospheric fog's tile classifier (022eb4531da1421b), the
+
+`crates/leonida-native-shader/tests/shadow_atlas.rs`
+
+- 10: crate's own. Ported from Vodka (skuza).
+
+`crates/leonida-native-tracy/src/lib.rs`
+
+- 3: With the `tracy` feature (`larp`'s `tracy`, which turns this crate's
+
+`docs/MAKING_THE_PACK.md`
+
+- 22: Hash**: the first 8 bytes, read big endian, of the BLAKE3 of the whole console container as the engine passes it (`created::hash`). Darner's
+- 33: `VICPSOS1`, then records behind their length: the format of Darner's `created-pipelines.bin` (`created.rs` has it in full). Measured: 99,168
+- 38: `VSH5`, written out in `bindings.rs`. It is a later form of the entry of Darner's own shader cache (`VSH2`, `darner-gpu/src/shader_cache.rs`):
+- 39: the same lists in the same order and the same numbers for the sources. The tool that made the pack descends from Darner's converter. What it has more:
+- 40: constants (`b128..`, `rooted` with Darner), raw buffers (`t128..`), views and samplers in descriptor tables of space 2, the number of views that share
+- 45: | register | what | Darner's converter |
+- 59: the word also holds the view's shift, in bits 28 and 29, and nobody reads `t253` for it: Darner's programs ask for that where they read such words. Our
+- 64: After the planner of Hustler by CoinTosser (`darner-shader`, `emit/abi.rs`; what may be bound so is in `emit/lower/tables.rs`):
+- 73: Darner's own renderer does not ask for any of this.
+- 77: 1. **Words with the same number and another meaning.** `0x10b` is the raw views' shifts here and the reflections' frame with Darner. How far a root view
+- 78: begins early (`0x103`) is nought here: the renderer binds the very address. `0x105..0x108` (which structure) becomes the structure's row. Darner's own
+- 80: 2. **`EVERY_ENTRY`**: Darner's hand-written programs take all entries of a table as slots. The reader wants them named: they are those the game's
+- 82: 3. **Counters at `u252`**: only for Darner's log. The lines that count are left out when our HLSL is compiled for the pack.
+- 88: 95 and 6 programs of Darner's converter had it otherwise.
+- 111: `crates/darner-pack`, called by the first start (`apps/darner/src/native/programs.rs`) or by itself:
+- 130: for AMD's cards (`emit::set_radeon`, all of it Vodka's, see `NOTICE.md`), which has every pack for one made again:
+- 172: far as can be told. RTX 50 cards with the same drivers take them, and so do newer drivers. The same drivers take the programs from Darner's classic way, whose converter does not
+
+`docs/PC_RENDER.md`
+
+- 512: `render.pipelines` is made on the player's PC at a start (`darner pipeline-list <out>` by hand): from the list `darner.exe` carries and those the runs
+- 514: with, no program. `darner pipeline-list <out> --carry --from <list>` makes it: each pipeline once, sorted, all padding nought. It has 99,168, and all of
+- 626: `estimate.rs`, `shaders/estimate.hlsl` (from Darner's `ambient.rs`, `mirror.rs` and `light_records.rs`). With `ray_tracing` off the engine's rays find
+- 740: `streamline`: tried on any NVIDIA card. `darner`: ours, and nothing of Streamline is loaded.
+- 764: where `DARNER_DLSS_PATH` says, in `dlss` beside the program, beside the program, and in the folder `darner get-dlss` fills; a signed one goes first.
+- 768: The file of the same name that Darner's releases come with is refused by NGX, so it is called past NGX (`render/neural_direct.rs`), as Darner does. It is
+- 780: The figures look as Darner's do (`panels/overlay/`). They come from the frames' times, from `render/figures.rs` (what the renderer counts, the card's
+- 782: together, so it is no part of the frame's time as Darner's bar of phases is. Not shown, since nothing here knows it: the milliseconds the card was busy,
+- 786: (`COST=1`: what the panel costs) are Darner's options; `overlay::set` changes them while the game runs, by the names in Darner's menu.
+- 899: | `streamline.rs` | the same pictures by NVIDIA's Streamline; its functions' shapes are Darner's own file (`crates/darner-gpu/src/slfg/abi.rs`) |
+- 920: | `fsr4_int8` | `DARNER_FSR4_INT8` | from the next start: FSR with the player's `amd_fidelityfx_upscaler_dx12.dll` in `fsr4-int8` in the Darner folder (`DARNER_HOME`, else `%LOCALAPPDATA%\darner`), in a copy of AMD's folder, whichever of those below that is |
+- 927: `darner.exe` (one folder above `native`), and what `darner get-fsr` fetches, `amd-fidelityfx` in the Darner folder, once all three of its files are there. The log names
+- 932: Ray Reconstruction wants `nvngx_dlssd.dll` beside `nvngx_dlss.dll`. Older fetches of `darner get-dlss` lack it; the driver may have models of its own instead. If the
+- 969: Raw reflections** (`rr_raw`, "Beer RR", off by default; from larp-more-better and VODKA). Five programs run in another form while the engine's filters are off
+- 1014: Whether the player looks through the camera is known from the game's own look function, whoever turns it: `mouselook.rs` watches it, or TrueKeys tells. While
+- 1034: What Darner tells Ray Reconstruction besides: smudges of glass, colours before what is seen through.
+
+`docs/PC_SYSTEM.md`
+
+- 68: read it too: a key we do not know is said in the log and left as it is, and a change replaces one line. Darner's file is read as it stands: options have its
+- 69: names (former ones are read and written again under those), and what only Darner has something for stays without a warning. `resolution` counts from the next start on. An editor may write it in any of the usual ways.
+- 118: `src/trainer/` is Darner's: what F1's Trainer tab does (`rows.rs` is what the menu shows and calls), by the engine's own script functions, called after its script update (`src/scripthook.rs`). Each function is checked by the hash its handler names before the start; one that does not match is never called, and without the player's all are off. `trainer.ini` beside `settings.ini` keeps the switches, the keys and "Don't tempt me". Time, weather, wind, rain, waves and the sea's level are among its rows. Bound keys and noclip's steering are taken out of the frame's input before the game sees it (`darner-input`'s `flight.rs`).
+- 252: `system/trim.rs`, from Darner's RAM trim. When the PC has less than a tenth of its memory free (3 to 8 GB), what the graphics driver has mapped of its
+- 324: logs, `settings.ini`, `crashes.log` and `bindings.ini` in a new zip in Darner's `logs`, without the player's name in paths.
+- 358: `online/mod.rs`, `online/menu.rs`, `scripthook.rs`. The one thing of ours that goes out: Darner's multiplayer (`crates/darner-coop`, `darner-mp`,
+- 359: `darner-mp-relay` of the repository this workspace lies in: Menyoo DX12 v4.3.2's engine by joeplenty, MIT). Its sockets are its own, not the game's.
+- 366: - Its files are in `online\` beside `settings.ini` (`menyooConfig.ini`), the same as Darner's.
+- 367: - `online::menu` has the rows of F1's Online tab with Darner's names: `rows`, `label`, `value`, `switch`, `about`, `run`, `field`, `commit`, `page`,
+- 368: `parent`; each takes `online::settings()`. The words are Darner's own (`darner_core::i18n`, twelve languages).
+- 369: - In the log: "script update: hooked" at the start, "online: Menyoo DX12's multiplayer attached" with the first session.
+- 463: count). It is slower. Whoever plays it gets `profile/play-<process>.profraw` in Darner's folder, written once a minute and at the end
+
+`docs/scenes/test-spot.txt`
+
+- 29: set DARNER_SCENE=WORK\ref\hustler\docs\scenes\test-spot.txt
+
+`shaders/replace/002e93a6cc2aa355.compute.hlsl`
+
+- 28: replacements of the atlas and its two translated writers take the same layout (by_hash/code.rs). From Vodka.
+
+`shaders/replace/02737aba304c298a.compute.hlsl`
+
+- 357: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+
+`shaders/replace/07c93bfb77fecebb.compute.hlsl`
+
+- 26: replacements of the atlas and its two translated writers take the same layout (by_hash/code.rs). From Vodka.
+- 114: now: they are written once, by the lane that decides for the tile. From VODKA, #1601, after hodenbaer #2460.)
+
+`shaders/replace/0908c3a85098c08c.compute.hlsl`
+
+- 21: From Vodka (skuza, GPL-3.0-or-later), checked against the translation here. Changed: the neighbours'
+
+`shaders/replace/0e64f14fae060d04.compute.hlsl`
+
+- 28: replacements of the atlas and its two translated writers take the same layout (by_hash/code.rs). From Vodka.
+
+`shaders/replace/191ecaed66eea3b1.compute.hlsl`
+
+- 24: jstBRA (larpcity/larp #5603, 9e7b1c3c48) and ly05010419 (VODKA #939). The tile list is R32_UINT, so
+
+`shaders/replace/2dc364df5d3278b8.compute.hlsl`
+
+- 23: From Vodka (skuza, GPL-3.0-or-later), its bindings by nerofrizzy (Whiskey). There the views are bound in
+
+`shaders/replace/306e8053bb5c7b83.compute.hlsl`
+
+- 861: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+- 1605: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+- 1865: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+
+`shaders/replace/34fb51b8a0312e82.compute.hlsl`
+
+- 22: From Vodka (skuza, GPL-3.0-or-later), its bindings by nerofrizzy (Whiskey). There the views are bound in
+- 25: The reflection history's sign test is Darner's (`emit/lower/reflection_color.rs`).
+
+`shaders/replace/3592426e3e9142d8.compute.hlsl`
+
+- 1126: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+- 2188: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+- 3307: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+- 3630: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+- 4925: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+- 5925: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+- 6226: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+
+`shaders/replace/36f04a4ed0ad1d9b.compute.hlsl`
+
+- 783: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+- 1711: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+- 2012: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+
+`shaders/replace/3adb6fc86da11a5b.compute.hlsl`
+
+- 876: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+
+`shaders/replace/3d121c93c7f9a057.compute.hlsl`
+
+- 763: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+
+`shaders/replace/7c649c422f6208e4.pixel.hlsl`
+
+- 27: table B; 10 (ud[2].z): `USER_POSTFX_STRIPS`, Darner's F1 > Screen effects left out: bit 0 screen gradient,
+
+`shaders/replace/940c2635dc1312f4.compute.hlsl`
+
+- 28: From Vodka (skuza, GPL-3.0-or-later), its bindings by nerofrizzy (Whiskey). There the views are bound in
+
+`shaders/replace/96ccb14ef981fd85.compute.hlsl`
+
+- 28: replacements of the atlas and its two translated writers take the same layout (by_hash/code.rs). From Vodka.
+
+`shaders/replace/9ac4b1d124bf5473.compute.hlsl`
+
+- 1103: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+
+`shaders/replace/README.md`
+
+- 33: translation has something else at one of them. Darner's own renderer compiles the source without it.
+- 62: with that folder named: `DARNER_SHADER_REPLACE=<folder> darner translate <hash>.<stage>.cdxil
+- 321: and `.interface` files there (`apps/darner/build.rs`, which says when a file is compiled and with which
+
+`shaders/replace/a1b20bc47e3c9597.compute.hlsl`
+
+- 658: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+- 823: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+- 1253: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+- 1415: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+
+`shaders/replace/a74a0746279f960d.compute.hlsl`
+
+- 929: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+- 1862: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+
+`shaders/replace/aeb93e0888250bd3.compute.hlsl`
+
+- 953: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+- 1916: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+
+`shaders/replace/b1eb5db361c10621.compute.hlsl`
+
+- 101: replacements of the atlas and its two translated writers take the same layout (by_hash/code.rs). From Vodka.
+- 1606: (From VODKA, Zedjones #4057; GPL-3.0-or-later.)
+
+`shaders/replace/b58eb3ca6ee46427.compute.hlsl`
+
+- 1078: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+- 2111: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+- 3189: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+- 3512: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+- 4741: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+- 5680: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+- 5984: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+
+`shaders/replace/be59cd593738e557.compute.hlsl`
+
+- 931: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+- 1278: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+- 1431: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+
+`shaders/replace/c07823591d4c66c0.compute.hlsl`
+
+- 103: replacements of the atlas and its two translated writers take the same layout (by_hash/code.rs). From Vodka.
+- 1610: (From VODKA, Zedjones #4057; GPL-3.0-or-later.)
+
+`shaders/replace/dbdbf36298727135.compute.hlsl`
+
+- 52: replacements of the atlas and its two translated writers take the same layout (by_hash/code.rs). From Vodka.
+
+`shaders/replace/f0c91b4d2578f5bf.compute.hlsl`
+
+- 30: From Vodka (skuza, GPL-3.0-or-later), its bindings by nerofrizzy (Whiskey). There the views are bound in
+- 531: The game's own: x^2 (2 - x^2) (`v_fma_f32 v24, -v39, v39, 2.0`). Found by fromthemoonx (VODKA #4684; GPL-3.0-or-later).
+
+`shaders/replace/f22a76fcb967ee59.compute.hlsl`
+
+- 987: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+- 1761: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+- 2044: The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+
+`shaders/replace/no_rays.hlsli`
+
+- 4: before the replacement's own source (`apps/darner/build.rs`).
+
+`shaders/replace/trace_shadow_rays.hlsli`
+
+- 31: (8x8 blocks of dark or lit pixels). From VODKA (#1601, after hodenbaer #2460; GPL-3.0-or-later).
+
+`shaders/replace/water_transmission.hlsli`
+
+- 1: Water W1 (GCSC666): skips non-finite sums, guards slice writes; in the full grid alone, limits the extrema vote to marching lanes.

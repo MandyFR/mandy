@@ -1,5 +1,5 @@
-//! The library the game's PC program begins in (`darner_pc::system::program`, docs/PC_SYSTEM.md): Windows starts the program, whose first
-//! instruction jumps to [`darner_start`].
+//! The library the game's PC program begins in (`leonida_native_pc::system::program`, docs/PC_SYSTEM.md): Windows starts the program, whose first
+//! instruction jumps to [`leonida_native_start`].
 
 /// Memory for our own code: every thread takes it from a store of its own, so the threads that record, read files and make pipelines do not wait for
 /// each other. (The engine has its own ways; what it asks the C library for is Windows'.)
@@ -17,7 +17,7 @@ unsafe extern "C" {
 /// Only the program's first instruction may go here.
 #[unsafe(no_mangle)]
 #[unsafe(naked)]
-pub unsafe extern "system" fn darner_start() {
+pub unsafe extern "system" fn leonida_native_start() {
     core::arch::naked_asm!("sub rsp, 40", "call {begin}", "add rsp, 40", "jmp rax", begin = sym begin)
 }
 
@@ -30,5 +30,5 @@ extern "system" fn begin() -> usize {
         mi_option_set_default(GOES_BACK_AFTER, 200);
         mi_option_set_default(ONLY_WHEN_USED, 1);
     }
-    darner_pc::start::begin()
+    leonida_native_pc::start::begin()
 }

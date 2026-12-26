@@ -4,8 +4,8 @@ HLSL of our own for title programs whose translation is the wrong shape: written
 the translation (below, "From a translation"). Each file here,
 `<hash>.<stage>.hlsl`, compiles to `target/shader-replace/<hash>.<stage>.dxil`; every run uses the compiled
 container in place of the translator's code for that program. The layer finds that folder from its executable's
-place (or `shader-replace` beside it, a distribution's), and `DARNER_SHADER_REPLACE=<folder, as a Windows path>`
-names another. The mechanism, the folder's lookup and what it checks: `crates/darner-gpu/src/shader_replace.rs`.
+place (or `shader-replace` beside it, a distribution's), and `LEONIDA_NATIVE_SHADER_REPLACE=<folder, as a Windows path>`
+names another. The mechanism, the folder's lookup and what it checks: `crates/leonida-native-gpu/src/shader_replace.rs`.
 
 - `<hash>`: the program's 16 lower-case hex digits as the layer's log prints them (`hash=` in "first bind",
   "shader translated").
@@ -27,10 +27,10 @@ the descriptor heap layout.
 
 ## Views at registers, for the native renderer's pack
 
-`<hash>.<stage>.tabled` beside a source says that it can also be compiled with `DARNER_PACK_TABLES`: its views, constants and raw
+`<hash>.<stage>.tabled` beside a source says that it can also be compiled with `LEONIDA_NATIVE_PACK_TABLES`: its views, constants and raw
 buffers are then at registers the root signature serves, in place of the descriptor heap. The file lists those registers as the
-translator chooses them for the program; `crates/darner-pack` compiles this form too, takes it for NVIDIA's cards and refuses it where the
-translation has something else at one of them. Darner's own renderer compiles the source without it.
+translator chooses them for the program; `crates/leonida-native-pack` compiles this form too, takes it for NVIDIA's cards and refuses it where the
+translation has something else at one of them. an earlier port's own renderer compiles the source without it.
 
 ## The one rule: you replace the code, not the interface
 
@@ -57,9 +57,9 @@ s0..s-1 space0
 ```
 
 To see it before writing anything, put the translator's own output for the program in a folder of its own under the
-replacement's name (it is saved by `DARNER_SHADER_SAVE=<dir>` as `<hash>.<stage>.dxil`) and translate the
+replacement's name (it is saved by `LEONIDA_NATIVE_SHADER_SAVE=<dir>` as `<hash>.<stage>.dxil`) and translate the
 program's console container offline
-with that folder named: `DARNER_SHADER_REPLACE=<folder> darner translate <hash>.<stage>.cdxil
+with that folder named: `LEONIDA_NATIVE_SHADER_REPLACE=<folder> an earlier port translate <hash>.<stage>.cdxil
 --pipelines --list`. The translated program's DXIL, disassembled, shows how it
 reads each binding.
 
@@ -86,7 +86,7 @@ the program reads, the title's root parameter, its type and the dword within it:
 | `Other(260)` | the first thread group in x of this part of a dispatch: a 1-D dispatch of more than 65,535 groups runs in parts; add it to `SV_GroupID.x` |
 | `Other(261)` + k | not read: names the structure view whose host top level is bound at `t<248+k>` (a substituted walk's, or a declared one: "Ray tracing") |
 
-A dword not in the list is not filled. Constant numbers: `darner_shader::emit::USER_*`,
+A dword not in the list is not filled. Constant numbers: `leonida_native_shader::emit::USER_*`,
 `emit::sites::USER_RTAS`.
 
 ### Descriptors: the heaps, directly indexed
@@ -102,7 +102,7 @@ A dword not in the list is not filled. Constant numbers: `darner_shader::emit::U
 - **A constant view of a table** is no descriptor of its own. Its dword in the list says where its constants
   lie, and they are read as raw bytes (`table_cbv(e, row)` in the files here, `e` the dword unclamped, `row`
   the 16-byte row): with the top bit set, in the heap view (a raw view of the title's graphics heap in place,
-  at the heap slot after the null slot that ends the title's slots, `darner_shader::emit::heap_view_slot`;
+  at the heap slot after the null slot that ends the title's slots, `leonida_native_shader::emit::heap_view_slot`;
   606,783 in a heap of 1,000,000 views) at the byte offset `e << 4`; otherwise at byte 0 of the raw view at
   heap slot `e`. A constant view the program picks from the heap by an index it computes is a constant buffer
   view at that slot, as before.
@@ -158,7 +158,7 @@ samplers from the console's sampler words. One the translation uses for comparis
 ## Root constant buffers
 
 On NVIDIA cards the translator binds, for a program's tables, the constant views it reads most and the tables'
-lists as root constant buffers (`HostShader::rooted`: `DARNER_ROOT_CONSTANTS`, `DARNER_ROOT_LISTS`). A replacement
+lists as root constant buffers (`HostShader::rooted`: `LEONIDA_NATIVE_ROOT_CONSTANTS`, `LEONIDA_NATIVE_ROOT_LISTS`). A replacement
 reads them through `t252` and `t253` as above, and its program is translated without them, unless it has a second
 form beside it:
 
@@ -180,9 +180,9 @@ The build compiles it to `rooted/<hash>.<stage>.dxil` (and `rooted/heap-2097152/
 translator chooses exactly the buffers the file names, in that order, and declares all it binds. In every other case
 (another card, a switch that is off, a change of the translator's choice, which the log says, or a pipeline
 without room for them) the plain replacement is used, with a translation made without root constant buffers.
-`DARNER_ROOT_REPLACED=0` leaves these forms out. Change both sources of a program together: a test compares them.
-`DARNER_ROOTED_SAVED=<folder of .cdxil files>` with the test
-`saved_programs_are_translated_with_the_buffers_their_sidecars_name` (`crates/darner-gpu`) says what the translator
+`LEONIDA_NATIVE_ROOT_REPLACED=0` leaves these forms out. Change both sources of a program together: a test compares them.
+`LEONIDA_NATIVE_ROOTED_SAVED=<folder of .cdxil files>` with the test
+`saved_programs_are_translated_with_the_buffers_their_sidecars_name` (`crates/leonida-native-gpu`) says what the translator
 chooses.
 
 ## Per stage
@@ -206,7 +206,7 @@ for it, but may only use the query's functions that file has.
 
 A host ray query traces `t<248+k> space1` (`k` 0 to 3), a root SRV the host binds at each dispatch to the host
 top level of one of the title's structure views (`crate::rt`; a view with no host structure gets an empty top
-level, a miss). The translation declares it only for a program listed in `crates/darner-shader/src/emit/sites.rs`
+level, a miss). The translation declares it only for a program listed in `crates/leonida-native-shader/src/emit/sites.rs`
 (`TABLE`) whose substitution of the walk succeeded. For any other program
 the replacement declares it, in `<hash>.<stage>.views` beside its source (copied beside the container by
 the build): one line per structure view,
@@ -238,7 +238,7 @@ RayQuery<RAY_FLAG_NONE> q; q.TraceRayInline(scene, flags, mask, ray); ...
 - A line `heap` says the replacement also traces structures it takes from the view heap by an index
   (`RaytracingAccelerationStructure s = ResourceDescriptorHeap[i]`). A title slot holding a structure view shows
   the host top level at that view's address there, or the empty top level while there is none
-  (`crates/darner-gpu/src/rt.rs`). Each bind of such a program keeps what those slots show for its list.
+  (`crates/leonida-native-gpu/src/rt.rs`). Each bind of such a program keeps what those slots show for its list.
   Index only slots the title wrote with a structure view: any other slot holds another kind of view. An index
   read from memory can name any slot, so test it first with `shows_structure` (`trace_shadow_rays.hlsli`): the
   slot's dword in `t253` (`view_shifts`) is `SHIFT_STRUCTURE` (0x80) only while the slot shows a host structure.
@@ -253,7 +253,7 @@ RayQuery<RAY_FLAG_NONE> q; q.TraceRayInline(scene, flags, mask, ray); ...
 ### The hit triangle's positions
 
 The host keeps, per host bottom level, a copy of its
-triangles' positions, and per host top level an instance array (`crates/darner-gpu/src/rt.rs`, `Range`).
+triangles' positions, and per host top level an instance array (`crates/leonida-native-gpu/src/rt.rs`, `Range`).
 A view declared with `positions` adds to the interface:
 
 - `u<248+k> space1`, the instance array of the top level bound at `t<248+k>`: dword i, for `InstanceIndex` i, is the
@@ -305,7 +305,7 @@ A program with a spilled user-data table is refused.
 
 Some files here are the translation itself turned into HLSL (dxil-spirv, SPIRV-Cross) with its bindings restored:
 `<hash>.compute.hlsl` and `<hash>.compute.views` for a program whose query sites the translator substitutes by
-host ray queries (an entry in `crates/darner-shader/src/emit/sites/table.rs`). Such a file reads the user data as
+host ray queries (an entry in `crates/leonida-native-shader/src/emit/sites/table.rs`). Such a file reads the user data as
 the translation without the entry numbers it, so it is for a build whose table no longer has the entry. The
 heap's clamps and the heap view's slot in it are this host's (null slot 999,999). Its header comment is the
 reading of the sites, and each `TraceRayInline` is marked with its site. In some, each waterfall loop of the
@@ -318,7 +318,7 @@ converted by hand, as `6d7fe7745ab9c6d8`'s was.
 ## Compiling
 
 The program's build compiles this folder into `target/shader-replace/` and copies the `.views` declarations
-and `.interface` files there (`apps/darner/build.rs`, which says when a file is compiled and with which
+and `.interface` files there (NOTICE.md, which says when a file is compiled and with which
 dxc and flags), so `cargo build` of the program is enough and a file that fails fails the build. A launch
 refuses a source changed since the build. One file by hand, into a folder of one's own:
 dxc with the build script's flags (validated, so the container's digest is set, and

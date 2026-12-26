@@ -27,15 +27,15 @@
 //   (`!rtFlag && specRoughAdj < 0.05 && (lobe == 0 || lobe == 3)`).
 // - Coalesces contiguous tab1/tab0 descriptor loads and camBuf/cb5504 buffer loads.
 //
-// From Vodka (skuza, GPL-3.0-or-later), its bindings by nerofrizzy (Whiskey). There the views are bound in
+// From an earlier port (origin: NOTICE.md), its bindings by a contributor (a contributor). There the views are bound in
 // the root signature; here `open_views` takes each from the descriptor heap by the title's table lists,
 // as a translated program does.
 
 #include "view_heap_layout.hlsli"
 
-// With DARNER_PACK_TABLES (the native renderer's pack): the views, constants and raw buffers at the registers `f0c91b4d2578f5bf.compute.tabled`
+// With LEONIDA_NATIVE_PACK_TABLES (the native renderer's pack): the views, constants and raw buffers at the registers `f0c91b4d2578f5bf.compute.tabled`
 // names, bound by the root signature; the words of how early a raw view begins are in a user-data dword, two bits each.
-#ifdef DARNER_PACK_TABLES
+#ifdef LEONIDA_NATIVE_PACK_TABLES
 cbuffer UserData : register(b0, space0) { uint4 ud[3]; };
 cbuffer Rooted0 : register(b128, space1) { uint4 cb5504_d_rows[47]; };
 uint4 cb5504_d(uint i) { return cb5504_d_rows[i]; }
@@ -528,7 +528,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         isType2  = (gbufType == 2u);
         uint aux16 = ((uint)(255.0f * gbAux.z)) | (((uint)(255.0f * gbAux.w)) << 8u);
 
-        // The game's own: x^2 (2 - x^2) (`v_fma_f32 v24, -v39, v39, 2.0`). Found by fromthemoonx (VODKA #4684; GPL-3.0-or-later).
+        // The game's own: x^2 (2 - x^2) (`v_fma_f32 v24, -v39, v39, 2.0`). Found by fromthemoonx (origin: NOTICE.md).
         float3 specSq  = gbSpec.xyz * gbSpec.xyz;
         float3 baseAlb = specSq * (2.0f - specSq);
         float  rough0  = 1.0f - gbNorm.x;

@@ -18,7 +18,7 @@
 // the translation divides and multiplies them without fast-math flags. No wave operation: any wave size.
 // A radius is tested as there too: one that is no number takes the neighbours in.
 //
-// From Vodka (skuza, GPL-3.0-or-later), checked against the translation here. Changed: the neighbours'
+// From an earlier port (origin: NOTICE.md), checked against the translation here. Changed: the neighbours'
 // coordinates are rounded as the translation's, and the constants and views are opened as the other files here do.
 
 #include "view_heap_layout.hlsli"

@@ -873,7 +873,7 @@ void comp_main()
                                         {
                                             _q1_hit = _q1.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                                             _q1_t = _q1.CommittedRayT();
-                                            // The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+                                            // The triangle getters are defined on a committed hit only (origin: NOTICE.md).
                                             [branch]
                                             if (_q1_hit)
                                             {

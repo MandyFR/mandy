@@ -1,28 +1,28 @@
 [workspace]
 resolver = "3"
-# The game on a PC: `apps/game` is the library its program begins in, `crates/darner-*` its parts.
+# The game on a PC: `apps/game` is the library its program begins in, `crates/an earlier port-*` its parts.
 members = [
     "apps/game",
-    "crates/darner-*",
-    # TrueKeys (truekeys/README.md): the keyboard and mouse.
+    "crates/mandy-*",
+    # An earlier port (truekeys/README.md): the keyboard and mouse.
     "truekeys/crates/*",
-    "crates/darner-core",
-    "crates/darner-deflate",
-    "crates/darner-formats",
-    "crates/darner-game",
-    "crates/darner-loader",
-    "crates/darner-opus",
-    "crates/darner-pe",
-    "crates/darner-tracy",
+    "crates/leonida-native-core",
+    "crates/leonida-native-deflate",
+    "crates/leonida-native-formats",
+    "crates/leonida-native-game",
+    "crates/leonida-native-loader",
+    "crates/leonida-native-opus",
+    "crates/leonida-native-pe",
+    "crates/leonida-native-tracy",
 ]
 # What ran this game before by standing in for a console. Nothing of it is compiled any more.
 exclude = [
-    "apps/darner",
-    "crates/darner-gpu",
-    "crates/darner-hle",
-    "crates/darner-pipeline",
-    "crates/darner-shader",
-    "crates/darner-ultrawide",
+    "apps/mandy",
+    "crates/leonida-native-gpu",
+    "crates/leonida-native-hle",
+    "crates/leonida-native-pipeline",
+    "crates/leonida-native-shader",
+    "crates/leonida-native-ultrawide",
 ]
 
 [workspace.package]
@@ -34,26 +34,26 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
-darner-input = { path = "crates/darner-input" }
-darner-pc = { path = "crates/darner-pc" }
-darner-sound = { path = "crates/darner-sound" }
-darner-core = { path = "crates/darner-core" }
-darner-pe = { path = "crates/darner-pe" }
-darner-loader = { path = "crates/darner-loader" }
-darner-formats = { path = "crates/darner-formats" }
-darner-game = { path = "crates/darner-game" }
-darner-tracy = { path = "crates/darner-tracy" }
-darner-deflate = { path = "crates/darner-deflate" }
+leonida-native-input = { path = "crates/leonida-native-input" }
+leonida-native-pc = { path = "crates/leonida-native-pc" }
+leonida-native-sound = { path = "crates/leonida-native-sound" }
+leonida-native-core = { path = "crates/leonida-native-core" }
+leonida-native-pe = { path = "crates/leonida-native-pe" }
+leonida-native-loader = { path = "crates/leonida-native-loader" }
+leonida-native-formats = { path = "crates/leonida-native-formats" }
+leonida-native-game = { path = "crates/leonida-native-game" }
+leonida-native-tracy = { path = "crates/leonida-native-tracy" }
+leonida-native-deflate = { path = "crates/leonida-native-deflate" }
 # BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify cache parity before updating.
 fast-bcpack = "=0.2.0"
-darner-opus = { path = "crates/darner-opus" }
-# TrueKeys, by FiveNine (GPL-3.0-only).
+leonida-native-opus = { path = "crates/leonida-native-opus" }
+# An earlier port, by a contributor (GPL-3.0-only).
 truekeys-controls = { path = "truekeys/crates/controls" }
 truekeys-runtime = { path = "truekeys/crates/runtime" }
 
-# Darner's own, from the workspace this one lies in: the multiplayer (Menyoo DX12's engine, MIT).
-darner-coop = { path = "../crates/darner-coop" }
-darner-mp = { path = "../crates/darner-mp" }
+# An earlier port's own, from the workspace this one lies in: the multiplayer (origin: NOTICE.md).
+leonida-native-coop = { path = "../crates/leonida-native-coop" }
+leonida-native-mp = { path = "../crates/leonida-native-mp" }
 
 # External crates
 anyhow = "1.0.104"
@@ -74,7 +74,7 @@ zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
 walkdir = "2.5.1"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
-# The `larp` binary's global allocator (MIT; Microsoft's mimalloc, built
+# The `an earlier port` binary's global allocator (MIT; Microsoft's mimalloc, built
 # from C++ source with the host compiler, no malloc override).
 mimalloc = { version = "0.1.52", default-features = false }
 
@@ -101,17 +101,17 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-# Whole-program Fat LTO across crates (`darner-hle` <-> `darner-gpu` hot path).
+# Whole-program Fat LTO across crates (`leonida-native-hle` <-> `leonida-native-gpu` hot path).
 lto = "fat"
 
 # The development build: release code generation plus the `diagnostics`
-# feature (`cargo build --profile diag -p larp --features diagnostics`),
+# feature (`cargo build --profile diag -p an earlier port --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
 
 # The profiling build: release code generation plus the `tracy` feature
-# (`cargo build --profile tracy -p larp --features tracy`), in its own
+# (`cargo build --profile tracy -p an earlier port --features tracy`), in its own
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"

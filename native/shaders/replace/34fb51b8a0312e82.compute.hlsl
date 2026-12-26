@@ -19,10 +19,10 @@
 //   prevExp 3x->1x, cbTonemap+672 3x->1x, expLut/cbTonemap+144 2x->1x).
 // - Unifies early-clear path and lazily skips view-ray alignment math unless specular/translucent blends.
 //
-// From Vodka (skuza, GPL-3.0-or-later), its bindings by nerofrizzy (Whiskey). There the views are bound in
+// From an earlier port (origin: NOTICE.md), its bindings by a contributor (a contributor). There the views are bound in
 // the root signature; here `open_views` takes each from the descriptor heap by the title's table lists,
 // as a translated program does.
-// The reflection history's sign test is Darner's (`emit/lower/reflection_color.rs`).
+// The reflection history's sign test is an earlier port's (`emit/lower/reflection_color.rs`).
 
 #include "view_heap_layout.hlsli"
 

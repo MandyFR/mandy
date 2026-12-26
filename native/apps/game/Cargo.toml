@@ -1,5 +1,5 @@
 [package]
-name = "darner-native"
+name = "leonida-native"
 description = "The library the game's own PC program begins in, and the tool that makes that program (docs/PC_SYSTEM.md)."
 version = "0.1.0"
 edition.workspace = true
@@ -8,23 +8,23 @@ license.workspace = true
 publish.workspace = true
 
 [lib]
-name = "darner_native"
+name = "leonida_native"
 crate-type = ["cdylib"]
 # (The start of a program, called by Windows: nothing a test could call.)
 test = false
 doctest = false
 
 [[bin]]
-name = "darner-native"
+name = "leonida-native"
 path = "src/main.rs"
 
 [features]
 # For the bench kit (tools/bench-kit) only.
-bench-remote = ["darner-pc/bench-remote"]
+bench-remote = ["leonida-native-pc/bench-remote"]
 
 [dependencies]
 blake3.workspace = true
-darner-pc.workspace = true
+leonida-native-pc.workspace = true
 mimalloc.workspace = true
 
 [lints]

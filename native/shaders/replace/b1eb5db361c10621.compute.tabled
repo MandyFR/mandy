@@ -1,4 +1,4 @@
-# The registers b1eb5db361c10621.compute.hlsl takes with DARNER_PACK_TABLES, as the translator chooses them for the program.
+# The registers b1eb5db361c10621.compute.hlsl takes with LEONIDA_NATIVE_PACK_TABLES, as the translator chooses them for the program.
 # user: dword of the user data, what it holds. constants, raw, view, unordered: register, root parameter, entry of its table;
 # behind a raw one the end of the bytes read, behind the other two the kind of view.
 user 7 group

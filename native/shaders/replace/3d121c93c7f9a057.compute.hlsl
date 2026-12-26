@@ -760,7 +760,7 @@ void comp_main()
                                     uint _806 = 0u;
                                     uint _807 = 0u;
                                     uint _809 = 0u;
-                                    // The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+                                    // The triangle getters are defined on a committed hit only (origin: NOTICE.md).
                                     [branch]
                                     if (_796 == COMMITTED_TRIANGLE_HIT)
                                     {

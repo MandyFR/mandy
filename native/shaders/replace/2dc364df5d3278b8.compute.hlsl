@@ -20,7 +20,7 @@
 // - Coalesces tab1 descriptor table loads and buffer loads (giBuf, cbMain, probeBuf).
 // - Unifies depth==0 and tile-skip early-clear paths and simplifies heightfield tint + RGB9E5 packing.
 //
-// From Vodka (skuza, GPL-3.0-or-later), its bindings by nerofrizzy (Whiskey). There the views are bound in
+// From an earlier port (origin: NOTICE.md), its bindings by a contributor (a contributor). There the views are bound in
 // the root signature; here `open_views` takes each from the descriptor heap by the title's table lists,
 // as a translated program does.
 

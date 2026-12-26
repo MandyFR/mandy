@@ -858,7 +858,7 @@ void comp_main()
                                             {
                                                 _q1_hit = _q1.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                                                 _q1_t = _q1.CommittedRayT();
-                                                // The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+                                                // The triangle getters are defined on a committed hit only (origin: NOTICE.md).
                                                 [branch]
                                                 if (_q1_hit)
                                                 {
@@ -1602,7 +1602,7 @@ void comp_main()
                                                 {
                                                     _q2_hit = _q2.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                                                     _q2_t = _q2.CommittedRayT();
-                                                    // The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+                                                    // The triangle getters are defined on a committed hit only (origin: NOTICE.md).
                                                     [branch]
                                                     if (_q2_hit)
                                                     {
@@ -1862,7 +1862,7 @@ void comp_main()
                                                             {
                                                                 _q3_hit = _q3.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
                                                                 _q3_t = _q3.CommittedRayT();
-                                                                // The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+                                                                // The triangle getters are defined on a committed hit only (origin: NOTICE.md).
                                                                 [branch]
                                                                 if (_q3_hit)
                                                                 {

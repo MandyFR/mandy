@@ -28,7 +28,7 @@
 
 // One group of 32 lanes publishes one atlas entry a tile, and the lane that chose the entry wrote the tile table.
 // Its register is read directly: a groupshared store that no barrier orders need not have reached the other lanes
-// (8x8 blocks of dark or lit pixels). From VODKA (#1601, after hodenbaer #2460; GPL-3.0-or-later).
+// (8x8 blocks of dark or lit pixels). From an earlier port (origin: NOTICE.md).
 uint shadow_rays_tile_entry(uint entry, uint leader)
 {
     // An earlier return can leave a tile without its writer, and a lane that is not active must not be read. Values
@@ -56,12 +56,12 @@ float4 table_cbv(uint e, uint row)
     return asfloat(b.Load4((placed ? (e << 4u) : 0u) + (row << 4u)));
 }
 // The bytes (0, 4, 8 or 12) by which the raw view at each host view heap slot begins before the
-// console's view (darner_shader::emit::SLOT_SHIFTS, t253 space1): added to every byte offset through a
+// console's view (leonida_native_shader::emit::SLOT_SHIFTS, t253 space1): added to every byte offset through a
 // view from the heap, except where the sum passes 2^32, as the translation does.
 ByteAddressBuffer view_shifts : register(t253, space1);
 uint shifted(uint slot, uint off) { uint s = view_shifts.Load<uint>(min(slot, 2097151u) * 4); uint b = off + s; return b < s ? off : b; }
 // Whether view heap slot `slot` (a light record's) shows a host ray-tracing structure: one of the title's
-// slots whose shift is the structure mark (darner_shader::emit::SHIFT_STRUCTURE), which the layer writes with
+// slots whose shift is the structure mark (leonida_native_shader::emit::SHIFT_STRUCTURE), which the layer writes with
 // the slot's structure view and only then. Any other slot is not traced (the ray misses): a texture, buffer
 // or null view read as a structure is undefined, and on AMD RDNA 2 the walk took its bytes as a node
 // address and page-faulted or hung the GPU at the world's first frames.

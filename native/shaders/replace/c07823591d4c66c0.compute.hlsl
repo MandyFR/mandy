@@ -72,7 +72,7 @@
 // Slots, bounds and dead writes:
 // - each entry of a table's list (t252, at ((ud + K) >> 5) << 2) is read once, at the start (tl_<table>_<K>), with
 //   no bound: the offset is below 2^29. The console loads each descriptor once into scalar registers (s_load at
-//   the program's start, and table 0 +0x1240 once); the list does not change within a dispatch (darner-gpu
+//   the program's start, and table 0 +0x1240 once); the list does not change within a dispatch (leonida-native-gpu
 //   draw.rs, table_lists);
 // - each shift of a slot (t253) keeps min(e, 2097151) (a root view of the layer's); the min(.., 2147483584) after
 //   it goes: min(e, 2097151) << 2 is at most 8388604;
@@ -100,14 +100,14 @@
 // Not the console's layout: the shadow-mask atlas byte is round(63 sqrt(v)) << 2 | min(class, 3) here, in every
 // store and read; the console's is min(class, 3) << 6 | round(63 sqrt(v)). The tiled lighting reads the byte as a
 // plain visibility (byte / 255), so a shadowed pixel of class 3 came out lit, in 8x8 blocks. The other six
-// replacements of the atlas and its two translated writers take the same layout (by_hash/code.rs). From Vodka.
+// replacements of the atlas and its two translated writers take the same layout (by_hash/code.rs). From an earlier port.
 #include "view_heap_layout.hlsli"
 
 static uint _170;
 
-// With DARNER_PACK_TABLES (the native renderer's pack): the views, constants and raw buffers at the registers `c07823591d4c66c0.compute.tabled`
+// With LEONIDA_NATIVE_PACK_TABLES (the native renderer's pack): the views, constants and raw buffers at the registers `c07823591d4c66c0.compute.tabled`
 // names, bound by the root signature; the words of how early a raw view begins are in a user-data dword, two bits each.
-#ifdef DARNER_PACK_TABLES
+#ifdef LEONIDA_NATIVE_PACK_TABLES
 cbuffer UserData : register(b0, space0) { uint4 ud[3]; };
 cbuffer C_0_5696 : register(b128, space1) { uint4 c_0_5696[9]; };
 cbuffer C_1_320 : register(b129, space1) { uint4 c_1_320[10]; };
@@ -183,7 +183,7 @@ void comp_main()
     uint _73 = _76 % 8u;
     uint _78 = (_76 / 8u) % 8u;
     uint _79 = _55.y;
-    // Each entry of table 1's list read once (the list does not change within a dispatch: darner-gpu
+    // Each entry of table 1's list read once (the list does not change within a dispatch: leonida-native-gpu
     // draw.rs, table_lists): tl_<table>_<byte offset of the descriptor>.
     uint tl_1_0 = LISTED((_79 >> 5u) << 2u);
     uint tl_1_32 = LISTED(((_79 + 32u) >> 5u) << 2u);
@@ -209,7 +209,7 @@ void comp_main()
     uint _134 = asuint(_132.x);
     uint _136 = asuint(_132.y);
     uint _138 = _55.x;
-    // Each entry of table 0's list read once (the list does not change within a dispatch: darner-gpu
+    // Each entry of table 0's list read once (the list does not change within a dispatch: leonida-native-gpu
     // draw.rs, table_lists): tl_<table>_<byte offset of the descriptor>.
     uint tl_0_768 = LISTED(((_138 + 768u) >> 5u) << 2u);
     uint tl_0_3520 = LISTED(((_138 + 3520u) >> 5u) << 2u);
@@ -1607,7 +1607,7 @@ void comp_main()
         _5311 = xch[_5307];
     }
     // The mean of the nine, not their sum: the root of a sum of up to 9 times 63 does not fit the byte of the atlas.
-    // (From VODKA, Zedjones #4057; GPL-3.0-or-later.)
+    // (origin: NOTICE.md)
     precise float _5349 = (asfloat(_5311) + asfloat(_5305)) * (1.0f / 9.0f);
     uint _5351 = _4915 ? asuint(_5349) : _4854;
     precise float _5357 = 0.5f + asfloat(_1103 ? (_4852 ? _1077 : (_1103 ? asuint((_4839 || (_4845 == 0.0f)) ? 0.0f : _4846) : _4805)) : _4805);

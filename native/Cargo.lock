@@ -68,19 +68,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "darner-coop"
+name = "leonida-native-coop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "darner-mp",
- "darner-mp-relay",
+ "leonida-native-mp",
+ "leonida-native-mp-relay",
  "tracing",
  "windows",
  "windows-sys",
 ]
 
 [[package]]
-name = "darner-core"
+name = "leonida-native-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -90,26 +90,26 @@ dependencies = [
 ]
 
 [[package]]
-name = "darner-deflate"
+name = "leonida-native-deflate"
 version = "0.1.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
-name = "darner-formats"
+name = "leonida-native-formats"
 version = "0.1.0"
 dependencies = [
  "fast-bcpack",
 ]
 
 [[package]]
-name = "darner-game"
+name = "leonida-native-game"
 version = "0.1.0"
 dependencies = [
- "darner-core",
- "darner-formats",
- "darner-loader",
+ "leonida-native-core",
+ "leonida-native-formats",
+ "leonida-native-loader",
  "memchr",
  "thiserror",
  "tracing",
@@ -118,13 +118,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "darner-input"
+name = "leonida-native-input"
 version = "0.1.0"
 dependencies = [
- "darner-core",
- "darner-game",
- "darner-loader",
- "darner-pe",
+ "leonida-native-core",
+ "leonida-native-game",
+ "leonida-native-loader",
+ "leonida-native-pe",
  "opus-pure",
  "tracing",
  "truekeys-controls",
@@ -134,14 +134,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "darner-loader"
+name = "leonida-native-loader"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
- "darner-core",
- "darner-pe",
- "darner-tracy",
+ "leonida-native-core",
+ "leonida-native-pe",
+ "leonida-native-tracy",
  "iced-x86",
  "thiserror",
  "tracing",
@@ -149,47 +149,47 @@ dependencies = [
 ]
 
 [[package]]
-name = "darner-mp"
+name = "leonida-native-mp"
 version = "0.1.0"
 
 [[package]]
-name = "darner-mp-relay"
+name = "leonida-native-mp-relay"
 version = "0.1.0"
 dependencies = [
- "darner-mp",
+ "leonida-native-mp",
 ]
 
 [[package]]
-name = "darner-native"
+name = "leonida-native"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "darner-pc",
+ "leonida-native-pc",
  "mimalloc",
 ]
 
 [[package]]
-name = "darner-opus"
+name = "leonida-native-opus"
 version = "0.1.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
-name = "darner-pc"
+name = "leonida-native-pc"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "darner-coop",
- "darner-core",
- "darner-deflate",
- "darner-formats",
- "darner-game",
- "darner-input",
- "darner-loader",
- "darner-mp",
- "darner-pe",
- "darner-sound",
+ "leonida-native-coop",
+ "leonida-native-core",
+ "leonida-native-deflate",
+ "leonida-native-formats",
+ "leonida-native-game",
+ "leonida-native-input",
+ "leonida-native-loader",
+ "leonida-native-mp",
+ "leonida-native-pe",
+ "leonida-native-sound",
  "memchr",
  "tracing",
  "windows",
@@ -198,7 +198,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "darner-pe"
+name = "leonida-native-pe"
 version = "0.1.0"
 dependencies = [
  "object",
@@ -206,20 +206,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "darner-sound"
+name = "leonida-native-sound"
 version = "0.1.0"
 dependencies = [
- "darner-formats",
- "darner-loader",
- "darner-opus",
- "darner-pe",
+ "leonida-native-formats",
+ "leonida-native-loader",
+ "leonida-native-opus",
+ "leonida-native-pe",
  "tracing",
  "windows",
  "windows-core",
 ]
 
 [[package]]
-name = "darner-tracy"
+name = "leonida-native-tracy"
 version = "0.1.0"
 dependencies = [
  "tracy-client",

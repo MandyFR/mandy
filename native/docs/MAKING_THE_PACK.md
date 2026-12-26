@@ -1,11 +1,11 @@
 # Making `render.pack` on the player's PC
 
 `render.pack` holds the finished PC programs, which are content of the game, so nobody is given it: each PC makes its own from the game files its owner
-has. `render.pipelines` holds the engine's pipelines: the programs' hashes and the states they draw with. `darner.exe` carries one. This is about the pack; what was measured is marked so, on the ready pair of 2026-12-23.
+has. `render.pipelines` holds the engine's pipelines: the programs' hashes and the states they draw with. `leonida.exe` carries one. This is about the pack; what was measured is marked so, on the ready pair of 2026-12-23.
 
 ## `render.pack`
 
-Little endian. `HUSTLER2`, number of programs (u32), nought (u32). For each program 56 bytes, by rising (hash, stage, form):
+Little endian. `LNPACK02`, number of programs (u32), nought (u32). For each program 56 bytes, by rising (hash, stage, form):
 
 | at | what |
 |---|---|
@@ -19,7 +19,7 @@ Little endian. `HUSTLER2`, number of programs (u32), nought (u32). For each prog
 | 48 | length of the binding data, u32 |
 | 52 | nought, u32 |
 
-* **Hash**: the first 8 bytes, read big endian, of the BLAKE3 of the whole console container as the engine passes it (`created::hash`). Darner's
+* **Hash**: the first 8 bytes, read big endian, of the BLAKE3 of the whole console container as the engine passes it (`created::hash`). an earlier port's
   `created-shaders.bin` and the names in `shaders/replace` use the same one. So a container out of `shaders.rpf` must be the same bytes, header
   and all, as the one the engine hands over.
 * **Form**: 0 the program as it is, 2 one half of a joined pair (below): its code alone, without binding data; what it binds stands with form 0. 3 a plain form of a program that some drivers refuse as it is (below), also its code alone. 1, 16, 32, 48, 64 and 128 are in the ready file too (144 programs); the
@@ -30,19 +30,19 @@ Measured, form 0: 1,172 vertex, 6,701 mesh, 8,546 pixel, 8,548 with the quad mas
 
 ## `render.pipelines`
 
-`VICPSOS1`, then records behind their length: the format of Darner's `created-pipelines.bin` (`created.rs` has it in full). Measured: 99,168
+`LNPSOS01`, then records behind their length: the format of an earlier port's `created-pipelines.bin` (`created.rs` has it in full). Measured: 99,168
 pipelines, which name 19,104 programs; 3 of those are not in the ready pack.
 
 ## The binding data
 
-`VSH5`, written out in `bindings.rs`. It is a later form of the entry of Darner's own shader cache (`VSH2`, `darner-gpu/src/shader_cache.rs`):
-the same lists in the same order and the same numbers for the sources. The tool that made the pack descends from Darner's converter. What it has more:
-constants (`b128..`, `rooted` with Darner), raw buffers (`t128..`), views and samplers in descriptor tables of space 2, the number of views that share
+`VSH5`, written out in `bindings.rs`. It is a later form of the entry of an earlier port's own shader cache (`VSH2`, `leonida-native-gpu/src/shader_cache.rs`):
+the same lists in the same order and the same numbers for the sources. The tool that made the pack descends from an earlier port's converter. What it has more:
+constants (`b128..`, `rooted` with an earlier port), raw buffers (`t128..`), views and samplers in descriptor tables of space 2, the number of views that share
 a table, two words behind, and a keyed digest of 32 bytes. The reader does not check the digest: we write noughts.
 
 ## The contract of a program
 
-| register | what | Darner's converter |
+| register | what | an earlier port's converter |
 |---|---|---|
 | `b0, space0` | up to 64 words | the same |
 | `s<n>, space0` | static samplers | the same |
@@ -56,12 +56,12 @@ a table, two words behind, and a keyed digest of 32 bytes. The reader does not c
 | view heap | slots 0 .. 606,781 the engine's, 606,782 nothing, 606,783 the arena, raw | the same, with both limits set to fit |
 
 A table's word is a slot, or with bit 31 a short address divided by 16: the same in both. With the flag at 1
-the word also holds the view's shift, in bits 28 and 29, and nobody reads `t253` for it: Darner's programs ask for that where they read such words. Our
+the word also holds the view's shift, in bits 28 and 29, and nobody reads `t253` for it: an earlier port's programs ask for that where they read such words. Our
 programs written by hand have flag 0.
 
 ## What stands in the root signature
 
-After the planner of Hustler by CoinTosser (`darner-shader`, `emit/abi.rs`; what may be bound so is in `emit/lower/tables.rs`):
+After the planner of an earlier port by an earlier port (`leonida-native-shader`, `emit/abi.rs`; what may be bound so is in `emit/lower/tables.rs`):
 
 * **Who may**: a view, raw buffer, sampler or constant at a fixed place of a table, or of the sampler heap, that the program uses in one way only.
 * **Who first**: the most uses for each root word. A use counts eight times as much for each loop around it, and by its kind and stage.
@@ -70,28 +70,28 @@ After the planner of Hustler by CoinTosser (`darner-shader`, `emit/abi.rs`; what
   it. Views for which no table of their own is left share one. Samplers come last.
 * **The rest** is looked up in the heap, as before.
 
-Darner's own renderer does not ask for any of this.
+An earlier port's own renderer does not ask for any of this.
 
-What `bindings.rs` of `crates/darner-pack` bridges:
+What `bindings.rs` of `crates/leonida-native-pack` bridges:
 
-1. **Words with the same number and another meaning.** `0x10b` is the raw views' shifts here and the reflections' frame with Darner. How far a root view
-   begins early (`0x103`) is nought here: the renderer binds the very address. `0x105..0x108` (which structure) becomes the structure's row. Darner's own
+1. **Words with the same number and another meaning.** `0x10b` is the raw views' shifts here and the reflections' frame with an earlier port. How far a root view
+   begins early (`0x103`) is nought here: the renderer binds the very address. `0x105..0x108` (which structure) becomes the structure's row. an earlier port's own
    effects (`0x10b..0x10f`: reflections, glass, screen effects) are nought, which is the game's own way.
-2. **`EVERY_ENTRY`**: Darner's hand-written programs take all entries of a table as slots. The reader wants them named: they are those the game's
+2. **`EVERY_ENTRY`**: an earlier port's hand-written programs take all entries of a table as slots. The reader wants them named: they are those the game's
    program says it uses.
-3. **Counters at `u252`**: only for Darner's log. The lines that count are left out when our HLSL is compiled for the pack.
+3. **Counters at `u252`**: only for an earlier port's log. The lines that count are left out when our HLSL is compiled for the pack.
 4. **Memory by address (`t254`, `u253`)**: not served here. Only the translations of ray programs ask for it, and for all 52 of those there is one of
    ours, which binds what its code declares and nothing else.
    For a card that traces no rays (`nvidia-32-without-rays`) each of ours that traces, 64 of them, is compiled once more with `no_rays.hlsli` in front:
    every ray misses, no structure is bound, and the rest of what the program does stays.
 5. **Which signature elements share a row**: the validator wants those of one register in the order of the elements, and one interpolation mode for all.
-   95 and 6 programs of Darner's converter had it otherwise.
+   95 and 6 programs of an earlier port's converter had it otherwise.
 
 ## Joined pairs
 
 A mesh program of the PC hands on 32 rows and 32 KB at most. Fifty of the game's hand on more. Their form 0 hands on the position alone. For the pixel
 programs behind them both halves are made with what the pixel program reads: a value nobody reads is left out, any other goes as far as its last
-component that is read (`darner-shader`, `emit/handed.rs`).
+component that is read (`leonida-native-shader`, `emit/handed.rs`).
 
 * **Which belong together** needs no list of pipelines: the pixel program declares the very values its mesh program hands on. Measured: that finds
   all 85 pairs the 99,168 pipelines have, with 69 pixel programs and 116 forms where the pipelines need 66. So a first start makes the whole pack.
@@ -108,12 +108,12 @@ Our HLSL has no content of the game in it, so its compiled form may be handed ou
 
 ## How it is made
 
-`crates/darner-pack`, called by the first start (`apps/darner/src/native/programs.rs`) or by itself:
+`crates/leonida-native-pack`, called by the first start (NOTICE.md) or by itself:
 `make-pack <the game's folder> <render.pack> [--check] [--against <a pack>] [--before <a pack>]`. With `--raw` it makes `render.raw.pack` alone: the raw forms of five programs
 for Ray Reconstruction (PC_RENDER.md), in a file of the same kind and under the same hashes.
 
-1. Every container out of the game's files (`darner-archive`).
-2. Each through `darner-shader` with the renderer's heap (`set_view_heap_limit(999_999)`, `set_view_title_limit(606_782)`), constants at root views, no
+1. Every container out of the game's files (`leonida-native-archive`).
+2. Each through `leonida-native-shader` with the renderer's heap (`set_view_heap_limit(999_999)`, `set_view_title_limit(606_782)`), constants at root views, no
    lists behind root views; a pixel program once more with the quad mask. Where `shaders/replace` has the program, our compiled code with the bindings of
    the translation.
 3. Written as `VSH5`; then the joined pairs.
@@ -127,7 +127,7 @@ The converter makes different programs for NVIDIA, AMD and others and for the mo
 
 With the packs named `amd-64` RX 6000 cards were lost within the first minutes, at addresses that belong to the heaps for views and hold nothing. AMD's compiler may
 work out the address of a view from the number of a lane that does not run, and does so before the number is bounded. Since there are two words
-for AMD's cards (`emit::set_radeon`, all of it Vodka's, see `NOTICE.md`), which has every pack for one made again:
+for AMD's cards (`emit::set_radeon`, all of it an earlier port's, see `NOTICE.md`), which has every pack for one made again:
 
 * a pixel program reads a place that is the same for all its lanes of the first one, and bounds it after that (`views_of_the_first_lane`). It is the
   last thing done to a program, because the clean-up before it takes such reads away as needless;
@@ -136,12 +136,12 @@ for AMD's cards (`emit::set_radeon`, all of it Vodka's, see `NOTICE.md`), which 
 * what the threads of a group hand each other through a view behind a barrier is coherent for the whole card;
 * `3e28ebd6128bd351` says of its places that they differ between lanes, on RX 6000 cards.
 
-Which of the two kinds a card is goes by its number (`darner_pack::is_rdna2`). NVIDIA's programs are the same as before, byte for byte.
+Which of the two kinds a card is goes by its number (`leonida_native_pack::is_rdna2`). NVIDIA's programs are the same as before, byte for byte.
 
 ## Constants at rows the driver does not know (NVIDIA, version 4)
 
 NVIDIA's driver returns stale values for some constants that a pixel program of a mesh-shader pipeline reads from a root constant buffer at a row the
-code names (`darner-shader`, `emit/shader.rs`, `USER_ZERO`): clothes in the colours of others, or changing them several times a second. The words
+code names (`leonida-native-shader`, `emit/shader.rs`, `USER_ZERO`): clothes in the colours of others, or changing them several times a second. The words
 of `b0` have been read at the row plus a nought the renderer hands in since long; from version 4 on `b128..` are too, in the pixel programs that may
 stand behind a mesh program. Those are found as the joined pairs are: by the values they take.
 
@@ -158,7 +158,7 @@ one. Nothing of it applies to Classic, which runs that program by hand.
 **Reads outside a group's memory (version 4 too).** The console leaves a part of a program out when no lane has work there. Here the lanes without
 work walk through it with the others, for they have to come to the waits behind it, and at a read of group memory their address is whatever their
 register last held. What they read is thrown away, but where they read it is outside the group's memory, and what a card does then is not laid down
-anywhere. The converter's own list (`by_hash/idle_lds_reads.rs`) sends such lanes to the first word instead; `IDLE_READS` in `darner-pack` has the 26
+anywhere. The converter's own list (`by_hash/idle_lds_reads.rs`) sends such lanes to the first word instead; `IDLE_READS` in `leonida-native-pack` has the 26
 programs that were missing there. One of them, the hair's shadows with "Ray-traced local shadows" raised, is where a card stopped for good. That this
 read was the cause has not been shown.
 
@@ -167,9 +167,9 @@ version 4, so no other player's pack is made again.
 
 ## Programs a driver refuses (NVIDIA, version 4)
 
-Some older drivers refuse the 32 forms of the pass that gathers the light of lamps (`REFUSED` in `darner-pack`), on RTX 30 and 40 cards alone: 0x8007000E, which is Windows' word for
+Some older drivers refuse the 32 forms of the pass that gathers the light of lamps (`REFUSED` in `leonida-native-pack`), on RTX 30 and 40 cards alone: 0x8007000E, which is Windows' word for
 no memory, after a fifth of a second. In 69 starts with such a card and driver whose logs were looked at, 65 had exactly these 32 refused; in the others they were not asked for, as
-far as can be told. RTX 50 cards with the same drivers take them, and so do newer drivers. The same drivers take the programs from Darner's classic way, whose converter does not
+far as can be told. RTX 50 cards with the same drivers take them, and so do newer drivers. The same drivers take the programs from an earlier port's classic way, whose converter does not
 run the clean-up that the pack's programs get (`emit::set_lean`). Which of its steps it is was not found out: no such card was at hand.
 
 So the pack has these programs twice: as they are, and as form 3 without that clean-up (`emit::without_lean`), with the same bindings. The renderer takes the second when the driver
@@ -184,7 +184,7 @@ From the game's files alone: 25,985 different containers, of which 25,728 are pr
 * 257 containers are not made. None of them is in the ready pack or in a pipeline of the list: most are of stages the renderer does not have or hold no
   program; some are ray programs that read the game's memory by address and of which there is no version of ours.
 * The renderer's reader reads all of them, every register they declare is in their root signatures, and nothing is in those that no program declares.
-  All 99,168 pipelines of the list get a signature (`HUSTLER_TEST_PACK`, `HUSTLER_TEST_LIST` and the ignored tests of `darner-pc`).
+  All 99,168 pipelines of the list get a signature (`LEONIDA_NATIVE_TEST_PACK`, `LEONIDA_NATIVE_TEST_LIST` and the ignored tests of `leonida-native-pc`).
 * Windows' software device makes the pipelines of all 2,454 sets with a vertex program. It refuses 1,310 of 2,682 compute programs, and as many (1,311)
   of the ready pack: it has no waves of 32 and traces no rays.
 
@@ -194,7 +194,7 @@ Counted in the disassembly of 60 programs of each kind, chosen at random, ready 
 3,292 and 4,919 instructions, other pixel programs 2,367 and 3,403, mesh 1,954 and 2,580, vertex 610 and 766, compute without our own HLSL 5,472 and
 8,666. What a g-buffer program had more:
 
-* the console's rule that 0 times anything is 0, as two compares, an `or` and a select: 198 products against 0.3. `DARNER_CLASS_CONE` takes it off
+* the console's rule that 0 times anything is 0, as two compares, an `or` and a select: 198 products against 0.3. `LEONIDA_NATIVE_CLASS_CONE` takes it off
   where no test of a float's class reads the product. It was off by default. Version 2 has it on for NVIDIA (`emit::set_lean`);
 * the bound of a raw read's address, four instructions for each of some 95 reads: from version 2 on the reads of one view share it, with two each
   (`share_address_bounds`: the same address as long as a view begins less than 2 GiB early, which the short addresses here see to);

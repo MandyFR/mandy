@@ -18,7 +18,7 @@
 // descriptor at byte b of the table whose list offset is user-data dword d. Its shift (t253, shift_<d>_<b>), its
 // heap index (hslot_<d>_<b>) and each handle made from it (raw_, buf_, rwbuf_, rwtex_, tex_) are made the same
 // way and used again where the reads were. 67 reads of the lists became 23, 45 reads of these slots'
-// shifts 12. The lists do not change within a dispatch (darner-gpu draw.rs, table_lists).
+// shifts 12. The lists do not change within a dispatch (leonida-native-gpu draw.rs, table_lists).
 // Lanes: the first-lane reads (v_readfirstlane) of values every root of which is a scalar register, a constant or
 // a load at a scalar index through a scalar descriptor, with only per-lane arithmetic between and no write masked
 // per lane, are each lane's own value: from scalars alone at 0xf4, 0x144, 0x194 and 0x29c-0x2a4 (the reciprocals of
@@ -47,7 +47,7 @@
 // trace's guard (the ray's components come from title memory and are not shown ordered); the conversion to half
 // before a store, written out as the console's v_cvt_f16_f32 at 0x82c0 computes it (round to nearest even, set at
 // 0x82b8).
-// Bounds, by kind of access (the translation's, darner-shader emit/shader.rs heap_handle, op; emit/lower.rs heap_slot):
+// Bounds, by kind of access (the translation's, leonida-native-shader emit/shader.rs heap_handle, op; emit/lower.rs heap_slot):
 // - the reads of the table lists (t252) at ((ud + K) >> 5) << 2: no bound, below 2^29 by their arithmetic (23);
 // - buffer offsets the listing bounds: their clamp (2^31 - 64) gone, and the translation's test that the offset
 //   plus the view's shift (a dword of t253, the layer's 0, 4, 8 or 12: emit/shader.rs SLOT_SHIFTS) wraps gone
@@ -1075,7 +1075,7 @@ void comp_main()
                                 uint _2352 = 0u;
                                 uint _2353 = 0u;
                                 uint _2355 = 0u;
-                                // The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+                                // The triangle getters are defined on a committed hit only (origin: NOTICE.md).
                                 [branch]
                                 if (_2343 == COMMITTED_TRIANGLE_HIT)
                                 {
@@ -2108,7 +2108,7 @@ void comp_main()
                                     uint _1903 = 0u;
                                     uint _1904 = 0u;
                                     uint _1906 = 0u;
-                                    // The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+                                    // The triangle getters are defined on a committed hit only (origin: NOTICE.md).
                                     [branch]
                                     if (_1894 == COMMITTED_TRIANGLE_HIT)
                                     {
@@ -3186,7 +3186,7 @@ void comp_main()
                                     uint _1127 = 0u;
                                     uint _1128 = 0u;
                                     uint _1130 = 0u;
-                                    // The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+                                    // The triangle getters are defined on a committed hit only (origin: NOTICE.md).
                                     [branch]
                                     if (_1118 == COMMITTED_TRIANGLE_HIT)
                                     {
@@ -3509,7 +3509,7 @@ void comp_main()
                                                 uint _1245 = 0u;
                                                 uint _1246 = 0u;
                                                 uint _1248 = 0u;
-                                                // The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+                                                // The triangle getters are defined on a committed hit only (origin: NOTICE.md).
                                                 [branch]
                                                 if (_1236 == COMMITTED_TRIANGLE_HIT)
                                                 {
@@ -4738,7 +4738,7 @@ void comp_main()
                                         uint _2968 = 0u;
                                         uint _2969 = 0u;
                                         uint _2971 = 0u;
-                                        // The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+                                        // The triangle getters are defined on a committed hit only (origin: NOTICE.md).
                                         [branch]
                                         if (_2959 == COMMITTED_TRIANGLE_HIT)
                                         {
@@ -5677,7 +5677,7 @@ void comp_main()
                                             uint _3498 = 0u;
                                             uint _3499 = 0u;
                                             uint _3501 = 0u;
-                                            // The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+                                            // The triangle getters are defined on a committed hit only (origin: NOTICE.md).
                                             [branch]
                                             if (_3489 == COMMITTED_TRIANGLE_HIT)
                                             {
@@ -5981,7 +5981,7 @@ void comp_main()
                                                         uint _3614 = 0u;
                                                         uint _3615 = 0u;
                                                         uint _3617 = 0u;
-                                                        // The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+                                                        // The triangle getters are defined on a committed hit only (origin: NOTICE.md).
                                                         [branch]
                                                         if (_3605 == COMMITTED_TRIANGLE_HIT)
                                                         {

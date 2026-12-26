@@ -23,7 +23,7 @@
 // Not the console's layout: the shadow-mask atlas byte is round(63 sqrt(v)) << 2 | min(class, 3) here, in every
 // store and read; the console's is min(class, 3) << 6 | round(63 sqrt(v)). The tiled lighting reads the byte as a
 // plain visibility (byte / 255), so a shadowed pixel of class 3 came out lit, in 8x8 blocks. The other six
-// replacements of the atlas and its two translated writers take the same layout (by_hash/code.rs). From Vodka.
+// replacements of the atlas and its two translated writers take the same layout (by_hash/code.rs). From an earlier port.
 #include "view_heap_layout.hlsli"
 
 static uint _15973;
@@ -111,7 +111,7 @@ void comp_main()
         uint _321 = WaveReadLaneFirst(uint(asfloat(asuint(table_cbv(asuint(asfloat(_54.Load<uint>((_126 >> 2u) * 4 + 0))), 12u)).y)));
         uint _324 = ((_315 & 2u) == 0u) ? _321 : 0u;
         // (The console clears the tile's flags here. The group is two waves on a PC, and the other one may read them only
-        // now: they are written once, by the lane that decides for the tile. From VODKA, #1601, after hodenbaer #2460.)
+        // now: they are written once, by the lane that decides for the tile. From an earlier port, #1601, after a contributor #2460.)
         uint _338 = (_217 << 3u) + _200;
         uint _340 = (_221 << 3u) + _197;
         uint _341 = 63u & _200;

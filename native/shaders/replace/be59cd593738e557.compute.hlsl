@@ -928,7 +928,7 @@ void comp_main()
                                                 uint _1580 = _1538.CommittedStatus();
                                                 float _1582 = _1538.CommittedRayT();
                                                 uint _1583 = 0u;
-                                                // The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+                                                // The triangle getters are defined on a committed hit only (origin: NOTICE.md).
                                                 [branch]
                                                 if (_1580 == COMMITTED_TRIANGLE_HIT)
                                                 {
@@ -1275,7 +1275,7 @@ void comp_main()
                                                     uint _1908 = _1868.CommittedStatus();
                                                     float _1910 = _1868.CommittedRayT();
                                                     uint _1911 = 0u;
-                                                    // The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+                                                    // The triangle getters are defined on a committed hit only (origin: NOTICE.md).
                                                     [branch]
                                                     if (_1908 == COMMITTED_TRIANGLE_HIT)
                                                     {
@@ -1428,7 +1428,7 @@ void comp_main()
                                                                 uint _1984 = _1956.CommittedStatus();
                                                                 float _1986 = _1956.CommittedRayT();
                                                                 uint _1987 = 0u;
-                                                                // The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+                                                                // The triangle getters are defined on a committed hit only (origin: NOTICE.md).
                                                                 [branch]
                                                                 if (_1984 == COMMITTED_TRIANGLE_HIT)
                                                                 {

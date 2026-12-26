@@ -39,7 +39,7 @@
 // - Slots. Each table entry's slot is read from its list (t252) once, with its heap index and, for a raw view, its
 //   shift (t253), at the nearest point that dominates every use (in the innermost block that holds the uses, before
 //   the statement that holds the first), and the handle is used again at the console's reads of the entry; the list
-//   does not change within a dispatch (darner-gpu draw.rs, table_lists): 15 entries (slot_T<n>_<k>, the descriptor
+//   does not change within a dispatch (leonida-native-gpu draw.rs, table_lists): 15 entries (slot_T<n>_<k>, the descriptor
 //   at byte 0x<k> of T<n>), T5 +0x0, 0x40, 0x80, 0xa0, 0xe0, 0x100, 0x120, 0x140, 0x160, 0x180, 0x1c0 (each loaded
 //   once by the console code, `s_load_dwordx4` at 0x60, 0x28, 0x310, 0x140, 0xb4, 0x4f74, 0x47ac, 0x4f3c, 0x4e48,
 //   0x4e58, 0x278) and T4 +0xe0, 0x260, 0x380, 0xec0 (0xac, 0x5f8, 0x3ec, 0x4954). The translation read the slots 44
@@ -984,7 +984,7 @@ void comp_main()
                                             uint _1237 = 0u;
                                             uint _1238 = 0u;
                                             uint _1240 = 0u;
-                                            // The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+                                            // The triangle getters are defined on a committed hit only (origin: NOTICE.md).
                                             [branch]
                                             if (_1228 == COMMITTED_TRIANGLE_HIT)
                                             {
@@ -1758,7 +1758,7 @@ void comp_main()
                                                 uint _1555 = 0u;
                                                 uint _1556 = 0u;
                                                 uint _1558 = 0u;
-                                                // The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+                                                // The triangle getters are defined on a committed hit only (origin: NOTICE.md).
                                                 [branch]
                                                 if (_1546 == COMMITTED_TRIANGLE_HIT)
                                                 {
@@ -2041,7 +2041,7 @@ void comp_main()
                                                             uint _1662 = 0u;
                                                             uint _1663 = 0u;
                                                             uint _1665 = 0u;
-                                                            // The triangle getters are defined on a committed hit only (vodka #2060, #3699).
+                                                            // The triangle getters are defined on a committed hit only (origin: NOTICE.md).
                                                             [branch]
                                                             if (_1653 == COMMITTED_TRIANGLE_HIT)
                                                             {

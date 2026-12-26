@@ -25,7 +25,7 @@
 //   tangent basis, tile coordinates, and atlas metadata.
 // - Coalesces tab1/tab0 descriptor table loads and buffer loads (camBuf, giBuf, envBuf, cbMain, probeBuf).
 //
-// From Vodka (skuza, GPL-3.0-or-later), its bindings by nerofrizzy (Whiskey). There the views are bound in
+// From an earlier port (origin: NOTICE.md), its bindings by a contributor (a contributor). There the views are bound in
 // the root signature; here `open_views` takes each from the descriptor heap by the title's table lists,
 // as a translated program does.
 
