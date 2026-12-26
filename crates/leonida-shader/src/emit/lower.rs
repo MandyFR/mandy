@@ -15830,6 +15830,15 @@ impl<'a> Lower<'a> {
         let (op, ty) = rest.rsplit_once('_').ok_or("a compare")?;
         let c = self.cur;
         let r = match ty {
+            // option-only: begin
+            // (one test of the bits for a constant mask, when `LEONIDA_CLASS_BITS` asks: [`super::class_bits`])
+            "f32" if let Some(compare) = super::class_bits::compare(inst.name(), &inst.fields) => {
+                let x = self.fsrc(inst, 0)?;
+                let x = self.as_int(x);
+                self.s.m.note_class_input(x);
+                super::class_bits::test(&mut self.s.m, c, x, compare)
+            }
+            // option-only: end
             "f32" | "f16" if op == "class" => {
                 // Bit k of src1 tests class k: signalling NaN, quiet NaN,
                 // -inf, -normal, -denormal, -0, +0, +denormal, +normal, +inf.
@@ -21682,6 +21691,53 @@ mod walked_tests {
     }
 }
 
+// option-only: begin
+/// `LEONIDA_CLASS_BITS` ([`super::class_bits`]) in a whole program.
+#[cfg(test)]
+mod class_bits_tests {
+    use super::int_image_load_tests::{dxil_records, image_load_2d, lower_image_load_cs_with};
+
+    /// `v_cmp_class_f32 vcc, v1, mask` and `v_cndmask_b32 v0, v2, v3, vcc`, with the switch `on` or not: the binary
+    /// operations, compares and selects of the DXIL, and the DXIL.
+    fn lowered(on: bool, mask: u32) -> ([usize; 3], Vec<u8>) {
+        let body = [
+            0x35 << 26 | 0x088 << 16 | 106,
+            255 << 9 | (256 + 1),
+            mask,
+            0x01 << 25 | 3 << 9 | (256 + 2),
+        ];
+        super::super::class_bits::TEST_ON.set(Some(on));
+        let dxil = lower_image_load_cs_with(image_load_2d(7, 1, 16, 1), &body).dxil;
+        super::super::class_bits::TEST_ON.set(None);
+        let mut n = [0; 3];
+        dxil_records(&dxil, |blk, code, _| {
+            // FUNCTION_BLOCK: INST_BINOP, INST_CMP2, INST_VSELECT
+            if blk == Some(12)
+                && let Some(k) = [2, 28, 29].iter().position(|&c| c == code)
+            {
+                n[k] += 1;
+            }
+        });
+        (n, dxil)
+    }
+
+    #[test]
+    fn a_constant_mask_takes_one_and_and_one_compare() {
+        for mask in [0x204, 0x003, 0x1F8, 0x207] {
+            let ((off, _), (on, dxil)) = (lowered(false, mask), lowered(true, mask));
+            println!("{mask:#x}: {off:?} operations, compares, selects; {on:?} with the switch on");
+            assert!(on.iter().sum::<usize>() + 10 < off.iter().sum(), "{mask:#x}: {off:?} {on:?}");
+            use super::super::validator::Validator;
+            if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+                v.validate(&mut dxil.clone()).expect("valid");
+            }
+        }
+        // Another mask: the generic form, on or off.
+        assert_eq!(lowered(true, 0x200), lowered(false, 0x200));
+    }
+}
+
+// option-only: end
 /// A cube sampled with explicit gradients by gradients ([`cube_grad_sample`]): the gradients
 /// made of the console's face gradients ([`cube_face_gradient_in`]), run on the CPU, project
 /// back to them on the face the host picks, and the lowering takes `sampleGrad` only with the
