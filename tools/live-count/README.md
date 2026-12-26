@@ -87,9 +87,13 @@ The relay keeps, for a bug, its title, versions and number, and nothing of the r
   counts, with the refusals (`"refusals": { "refused": 12, "back": 3, "days": [["2026-12-26", 12, 3]] }`: in all, then
   refused and back for each of the last sixty days that had any), and the last reports read back from Discord.
   `POST /v1/reports` with `{ "done": "<bug>" }` puts a mark on a bug that was looked into; it goes when the bug is
-  reported again. With `"say": "<words>"` too (1,500 characters at most) the bot writes them in the bug's thread first, and
-  in `CHANNEL_ANSWERS`, which players can read: the report's number and those words, nothing of the player's. Without the secret `READ_KEY` (32 characters or more)
-  nobody reads them.
+  reported again. With `"say": "<words>"` too (1,500 characters at most) the bot writes them in the bug's thread first.
+  Without the secret `READ_KEY` (32 characters or more) nobody reads them.
+
+`CHANNEL_ANSWERS` is a channel every player can read. It has one message a bug: the number of the report or the name of the
+crash, the version, the graphics card with its driver, and whether it was answered, with the answer. What the player wrote,
+their name and their log are in the team's channel alone. `{ "done": "<bug>", "say": "", "players": { "version": "2.2.1",
+"card": "<as in the report>" } }` shows a report there that came before the channel did, without marking it.
 
 ## Watching pages
 

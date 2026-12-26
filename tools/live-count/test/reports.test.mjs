@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 
 import worker from '../src/index.js'
-import { ANSWER, Reports, entry, headline, readReport, shownAs } from '../src/reports.js'
+import { ANSWER, Reports, cardOf, entry, headline, readReport, shownAs } from '../src/reports.js'
 
 const CHANNEL = '100000000000000009'
 const ENV = { DISCORD_BOT_TOKEN: 'secret-token', CHANNEL_REPORTS: CHANNEL }
@@ -406,13 +406,11 @@ test('an answer goes through the same door as the mark: with the key alone, word
 test('a bug that is settled is told so in its thread, then marked; the answer is not read back as a report', async () => {
   const box = desk()
   const asked = []
-  const open = []
   let refused = false
   const send = box.send
   box.reports.send = async (url, init) => {
     const path = url.replace('https://discord.com/api/v10/channels/', '')
     if (path.includes('/reactions/')) return asked.push([init.method, path.split('/').at(-3)]), new Response(null, { status: 204 })
-    if (path.startsWith('1'.repeat(19))) return open.push([path, JSON.parse(init.body)]), new Response('{}')
     if (init.method === 'POST' && typeof init.body === 'string' && init.body.includes(ANSWER)) {
       asked.push([init.method, path, JSON.parse(init.body)])
       return new Response('{}', { status: refused ? 403 : 200 })
@@ -426,14 +424,6 @@ test('a bug that is settled is told so in its thread, then marked; the answer is
   assert.deepEqual(asked.map(([method]) => method), ['POST', 'PUT'], 'the words before the mark')
   assert.match(asked[0][1], /^\d+\/messages$/)
   assert.deepEqual(asked[0][2], { content: `${ANSWER}\nFixed in the next version. @everyone`, allowed_mentions: { parse: [] } })
-  // Where players read: the report's name and our words, once the channel is there.
-  asked.length = 0
-  box.reports.env.CHANNEL_ANSWERS = '1'.repeat(19)
-  assert.deepEqual(await box.reports.done(REPORT.bug, 'Fixed.'), { status: 200 })
-  assert.equal(asked.length, 2, 'the open channel is not asked for with the mark of a thread')
-  assert.deepEqual(open.map(([path, body]) => [path, body.allowed_mentions]), [[`${'1'.repeat(19)}/messages`, { parse: [] }]])
-  assert.equal(open[0][1].content, `**${shownAs(REPORT.bug, REPORT.title)}**\nFixed.`)
-  assert.equal(shownAs('manual-13', 'Report 13: what they wrote'), 'Report 13')
   // Not said: not marked either.
   asked.length = 0
   refused = true
@@ -444,6 +434,86 @@ test('a bug that is settled is told so in its thread, then marked; the answer is
   box.reports.send = async () => Response.json([{ timestamp: at, content: `${ANSWER}\nFixed.` }, { timestamp: at, content: '**#1** · 2.2.1' }])
   const { body } = await box.reports.read(0)
   assert.deepEqual(body.bugs[0].entries.map(entry => entry.text), ['**#1** · 2.2.1'])
+})
+
+const PLAYERS = '1'.repeat(19)
+/** A desk whose channel for players is there: what is in it, by message. */
+function openDesk() {
+  const box = desk()
+  const shown = new Map()
+  const send = box.send
+  box.reports.env.CHANNEL_ANSWERS = PLAYERS
+  box.reports.send = async (url, init) => {
+    const path = url.replace('https://discord.com/api/v10/channels/', '')
+    if (path.includes('/reactions/')) return new Response(null, { status: 204 })
+    if (init.method === 'POST' && typeof init.body === 'string' && init.body.includes(ANSWER)) return new Response('{}')
+    if (!path.startsWith(PLAYERS)) return send(url, init)
+    if (box.away) return new Response('{}', { status: 403 })
+    const body = JSON.parse(init.body)
+    assert.deepEqual(body.allowed_mentions, { parse: [] })
+    const id = init.method === 'PATCH' ? path.split('/').at(-1) : String(500 + shown.size)
+    if (init.method === 'PATCH' && !shown.has(id)) return new Response('{}', { status: 404 })
+    shown.set(id, body.content)
+    return Response.json({ id })
+  }
+  return { box, shown }
+}
+
+test('players read which report it is, its version and card, and our answer: nothing the player wrote', async () => {
+  const { box, shown } = openDesk()
+  const byHand = { ...REPORT, v: '2.2.1', bug: 'manual', title: 'x', said: 'my secret words', reply: 'someone', pc: 'System: Windows 11\nGPU: NVIDIA GeForce RTX 5070 Ti Laptop GPU, 12 GB VRAM, driver 616.87\nRAM: 16 GB' }
+  assert.equal((await box.take(byHand)).number, 1)
+  assert.deepEqual([...shown.values()], ['**Report 1** · 2.2.1 · NVIDIA GeForce RTX 5070 Ti Laptop GPU, driver 616.87\n🔎 **Received**, we are looking into it.'])
+  assert.deepEqual(await box.reports.done('manual-1', 'Fixed in 2.2.2.'), { status: 200 })
+  assert.deepEqual([...shown.values()], ['**Report 1** · 2.2.1 · NVIDIA GeForce RTX 5070 Ti Laptop GPU, driver 616.87\n✅ **Answered**\nFixed in 2.2.2.'])
+  // A crash several had: one message, its count, and the answer stays when it is reported again.
+  assert.equal((await box.take()).number, 1)
+  await box.reports.done(REPORT.bug, 'Turn the overclock off.')
+  assert.equal((await box.take()).number, 2)
+  assert.equal([...shown.values()][1], '**Crash report** · 2.2.0 · 2 reports\n✅ **Answered**\nTurn the overclock off.')
+  assert.equal(shown.size, 2)
+  // Taken away by hand: written again. The channel closed: the report counts all the same.
+  shown.clear()
+  await box.reports.done('manual-1', 'Fixed.')
+  assert.equal(shown.size, 1)
+  box.away = true
+  assert.equal((await box.take(undefined, '192.0.2.9')).status, 200)
+})
+
+test('a report of before is shown as it was, answered or not, and one nobody knows is not', async () => {
+  const { box, shown } = openDesk()
+  delete box.reports.env.CHANNEL_ANSWERS
+  await box.take({ ...REPORT, bug: 'manual', title: 'x' })
+  box.reports.env.CHANNEL_ANSWERS = PLAYERS
+  assert.deepEqual(await box.reports.showBefore('manual-9', '', {}), { status: 404 })
+  assert.deepEqual(await box.reports.showBefore('manual-1', '', { version: '2.2.1', card: 'Intel(R) Arc(TM) B580 Graphics, driver 32.0.101.9261' }), { status: 200 })
+  assert.deepEqual([...shown.values()], ['**Report 1** · 2.2.1 · Intel Arc B580 Graphics, driver 32.0.101.9261\n🔎 **Received**, we are looking into it.'])
+})
+
+test('nothing somebody made up gets among what players read', () => {
+  for (const [line, card] of [
+    ['NVIDIA GeForce RTX 3070 Ti, 8 GB VRAM, driver 621.47', 'NVIDIA GeForce RTX 3070 Ti, driver 621.47'],
+    ['AMD Radeon RX 6650 XT, 8 GB VRAM, driver 32.0.21030.2001', 'AMD Radeon RX 6650 XT, driver 32.0.21030.2001'],
+    ['AMD Radeon RX 7900 XTX', 'AMD Radeon RX 7900 XTX'],
+    ['NVIDIA free skins at bad.example', ''],
+    ['bad.example/x', ''],
+    ['NVIDIA GeForce RTX 4070, driver bad.example', 'NVIDIA GeForce RTX 4070'],
+  ])
+    assert.equal(cardOf(`System: x\nGPU: ${line}\nRAM: 1`), card, line)
+  assert.equal(cardOf(undefined), '')
+  assert.equal(shownAs('manual-13', 'Report 13: what they wrote'), 'Report 13')
+  for (const [title, name] of [
+    ['Crash 0xc0000005 in nvwgf2umx.dll+0x1a2b', 'Crash 0xc0000005 in nvwgf2umx.dll+0x1a2b'],
+    ['Crash 0x80000003 in game+0x2279daa', 'Crash 0x80000003 in game+0x2279daa'],
+    ['Crash 0xe06d7363 in sl.dlss_g.dll+0xabc', 'Crash 0xe06d7363 in sl.dlss_g.dll+0xabc'],
+    ['Crash 0xc0000005 in bad.example/x', 'Crash 0xc0000005'],
+    ["Panic in host.rs: no heap of _ bytes for 'free skins'", 'Panic in host.rs'],
+    ['Preparing shaders: Graphics device lost: anything', 'Preparing shaders: Graphics device lost'],
+    ['Ended with exit code 3', 'Ended with exit code 3'],
+    ['Free skins, bad.example/x', 'Crash report'],
+    ['@everyone Crash 0xc0000005', 'Crash report'],
+  ])
+    assert.equal(shownAs('crash:x', title), name, title)
 })
 
 test('a bug looked into has its mark, which goes when it is reported again', async () => {

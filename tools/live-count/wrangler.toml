@@ -17,9 +17,9 @@ CHANNEL_EVERYONE = "1585892803656028192"
 CHANNEL_VERSION = ""
 CHANNEL_OTHERS = ""
 # The text channel bug reports go to, one message a bug; empty: none are taken.
-# Where the answers to the reports are read by every player: the number of the report and our words, nothing else.
-CHANNEL_ANSWERS = ""
 CHANNEL_REPORTS = "1584799428567502950"
+# The channel every player can read: which report, its version and card, and our answer; nothing the player wrote.
+CHANNEL_ANSWERS = "1586267064413192356"
 
 # The pages looked at every two minutes; what is lost and what is back goes to CHANNEL_ALERTS, else to CHANNEL_REPORTS.
 WATCH = "Le site|https://getmandy.ch/;La forge|https://git.getmandy.ch/api/healthz"
