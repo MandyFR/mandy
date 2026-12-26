@@ -69,7 +69,12 @@
 
 {#if shown}
   <div data-testid="dlss-nr-section">
-    <Row id="dlssNr" label={t('settings.upscaling.dlssNr.label')} {help} changed={on}>
+    <Row
+      id="dlssNr"
+      label={t('settings.upscaling.dlssNr.label')}
+      {help}
+      changed={on}
+    >
       <Switch label={t('settings.upscaling.dlssNr.label')} checked={on} onchange={setOn} />
     </Row>
     {#if withFrameGeneration}

@@ -102,6 +102,8 @@ pub enum Sent {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Crash {
     kind: Kind,
+    /// The native engine played.
+    native: bool,
     end: Ending,
 }
 
@@ -132,7 +134,12 @@ impl Crash {
     /// and a game of another version.
     pub fn of(kind: Kind, end: Ending) -> Option<Self> {
         let refused = end.code == Some(78) || end.error.as_deref().is_some_and(|error| error.contains(". Nothing was prepared. ("));
-        (kind != Kind::Profile && !refused).then_some(Self { kind, end })
+        (kind != Kind::Profile && !refused).then_some(Self { kind, native: false, end })
+    }
+
+    /// The same, of a game the native engine played.
+    pub fn by_native(self, native: bool) -> Self {
+        Self { native, ..self }
     }
 
     /// The driver's shader compiler crashed, at one of the places known for it.
@@ -161,6 +168,11 @@ impl Crash {
                 bug.insert_str(0, "prepare-");
             }
             title.insert_str(0, "Preparing shaders: ");
+        }
+        if self.native {
+            // Another program than the usual engine: the same place in it, or in the driver, is another bug.
+            bug.insert_str(0, "native-");
+            title.insert_str(0, "Native engine: ");
         }
         bug.truncate(MAX_BUG);
         (bug, plain(&private.scrub(&title), MAX_TITLE, false))
@@ -218,7 +230,8 @@ fn place(text: &str) -> Option<(String, String)> {
     static PLACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^\s*([\w.@-]{1,48})\+0x([0-9a-f]{1,16})\b").unwrap());
     let found = PLACE.captures(text)?;
     let module = found[1].to_ascii_lowercase();
-    let module = if module.starts_with("leonida-image-") { "game".to_owned() } else { module.replace('@', "-") };
+    // (The native engine's game is a program of its own, with the same code at the same places.)
+    let module = if module.starts_with("leonida-image-") || module == "leonida-native-game.exe" { "game".to_owned() } else { module.replace('@', "-") };
     Some((module, found[2].to_ascii_lowercase()))
 }
 
@@ -461,7 +474,7 @@ mod tests {
         for driver in ["NVWGF2UMX.DLL", "amdxc64.dll", "amdxx64.dll", "igd12umd64.dll", "igc64.dll"] {
             assert_eq!(part(&format!("unhandled exception 0xc0000005 at {driver}+0x10")), Some(driver.to_ascii_lowercase()));
         }
-        for other in ["ntdll.dll+0x10", "sl.interposer.dll+0x10", "nvngx_dlss.dll+0x10", "leonida-image-abc.dll+0x10", "0x1055ed49 (execute)"] {
+        for other in ["ntdll.dll+0x10", "sl.interposer.dll+0x10", "nvngx_dlss.dll+0x10", "leonida-image-abc.dll+0x10", "leonida-native-game.exe+0x10", "0x1055ed49 (execute)"] {
             assert_eq!(part(&format!("unhandled exception 0xc0000005 at {other}")), None, "{other}");
         }
     }

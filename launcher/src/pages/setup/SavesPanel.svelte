@@ -6,7 +6,7 @@
   import { useStores } from '../../lib/state/context'
   import Button from '../../lib/ui/Button.svelte'
   import FolderName from '../../lib/ui/FolderName.svelte'
-  import { madeAt, pickSaves, saveDate, shortName, shownFolder, sourceName } from '../../lib/state/savesView'
+  import { isDated, madeAt, pickSaves, saveDate, shortName, shownFolder, sourceName } from '../../lib/state/savesView'
 
   /** The saves found on this PC and the import of one: in PC SETUP's card, and in PLAY's drawer, which has the room for
    * more rows at a time and for the folder of each. */
@@ -15,7 +15,7 @@
   const { saves, settings, dialogs, notices } = useStores()
 
   /** Copies in Mandy's own folder, which their name tells apart; the others are known by their folder. */
-  const OF_MANDYS: ReadonlySet<SaveSource['kind']> = new Set(['mandyCopy', 'beforeOnline', 'setAside'])
+  const OF_MANDYS: ReadonlySet<SaveSource['kind']> = new Set(['mandyCopy', 'beforeOnline', 'beforeNative', 'setAside'])
 
   let searching = $state(true)
   /** The source the player chose (its saves folder): Import copies it. */
@@ -33,9 +33,8 @@
   let every = $state(false)
   /** The older copies, which only show when asked for (the one chosen always does). */
   const older = $derived.by(() => {
-    const made = (source: SaveSource): number =>
-      source.kind === 'beforeOnline' ? madeAt(source) : source.copied || source.newest
-    const past = (['beforeOnline', 'mandyCopy', 'setAside'] as const).flatMap((kind) =>
+    const made = (source: SaveSource): number => (isDated(source) ? madeAt(source) : source.copied || source.newest)
+    const past = (['beforeOnline', 'beforeNative', 'mandyCopy', 'setAside'] as const).flatMap((kind) =>
       saves.sources
         .filter((source) => source.kind === kind)
         .sort((a, b) => made(b) - made(a))
@@ -45,7 +44,7 @@
   })
   /** The latest first, by the date each row shows. */
   const shown = $derived.by(() => {
-    const date = (source: SaveSource): number => (source.kind === 'beforeOnline' ? madeAt(source) : source.newest)
+    const date = (source: SaveSource): number => (isDated(source) ? madeAt(source) : source.newest)
     return saves.sources.filter((source) => every || !older.has(source.savesDir)).sort((a, b) => date(b) - date(a))
   })
 
@@ -138,14 +137,19 @@
           <span class="info">
             <span class="head">
               <b class="name">
-                {source.kind === 'beforeOnline' ? madeWhen(source) : source.title || sourceName(source)}
+                {isDated(source) ? madeWhen(source) : source.title || sourceName(source)}
               </b>
               {#if source.current}<span class="tag">{t('setup.saves.current_tag')}</span>{/if}
             </span>
-            {#if source.kind === 'beforeOnline'}
+            {#if isDated(source)}
               <!-- Several of them hold the same chapter: the date is the name, the chapter comes after. -->
               <span class="where">
-                {[t('setup.saves.online_copy'), source.title].filter(Boolean).join(' · ')}
+                {[
+                  t(source.kind === 'beforeNative' ? 'setup.saves.native_copy' : 'setup.saves.online_copy'),
+                  source.title,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
               </span>
             {:else}
               <span class="from">

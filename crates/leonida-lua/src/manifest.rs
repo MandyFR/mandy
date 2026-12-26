@@ -146,8 +146,10 @@ pub fn mods_dir() -> Option<PathBuf> {
         return dir.is_dir().then_some(dir);
     }
     let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        let mut at = exe.parent().map(Path::to_path_buf);
+    // (The native engine's game is a program elsewhere, and is told where `leonida.exe` is.)
+    let told = std::env::var_os("LEONIDA_PROGRAM_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from);
+    if let Some(beside) = told.or_else(|| std::env::current_exe().ok()?.parent().map(Path::to_path_buf)) {
+        let mut at = Some(beside);
         for _ in 0..6 {
             let Some(dir) = at else { break };
             candidates.push(dir.join("mods"));

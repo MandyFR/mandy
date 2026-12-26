@@ -1353,3 +1353,44 @@ fn the_titles_thread_never_waits_long() {
     }
     saves.end();
 }
+
+/// `LEONIDA_TEST_SAVES_EXCHANGE=<folder>`: the native engine's test of the same name (`native/crates/leonida-native-pc/src/system/saves.rs`) and this one
+/// take turns there (`scripts/saves_between_engines.py`). Each finds what the other has left, byte by byte, and leaves the next save.
+#[test]
+fn saves_go_from_one_engine_to_the_other() {
+    let Some(folder) = std::env::var_os("LEONIDA_TEST_SAVES_EXCHANGE").map(PathBuf::from) else {
+        println!("SKIP: LEONIDA_TEST_SAVES_EXCHANGE is not set");
+        return;
+    };
+    let provider = Provider::open(&folder.join("saves"), Some("a config/1")).unwrap();
+    let bytes = |turn: u8, len: usize| (0..len).map(|n| (n as u8).wrapping_mul(31) ^ turn).collect::<Vec<_>>();
+    let turn = std::fs::read(folder.join("turn")).map_or(0, |turn| turn[0]);
+    if turn > 0 {
+        let found = containers_told(&provider.root, READ_PATIENCE, &mut |path, e| panic!("{}: {e}", path.display()));
+        let told: Vec<_> = found.iter().map(|(name, v)| (&name[..], &v.display[..], v.number)).collect();
+        assert_eq!(told, [("Player", "Ä name", u64::from(turn)), ("a/b.c-d", "", u64::from(turn))]);
+        for name in ["Player", "a/b.c-d"] {
+            let expected = [("Data", turn, 70_000), ("First", 1, 9), ("Header", turn, 8)];
+            let expected = expected.map(|(blob, turn, len)| (blob.to_owned(), bytes(turn, len)));
+            assert_eq!(read(&provider.container(name), None).unwrap(), expected, "{name}, turn {turn}");
+            let found = find(&container_dir(&provider.root, name)).unwrap();
+            let there: Vec<_> = found.versions.iter().map(|v| (v.number, v.next.is_some())).collect();
+            let before = (turn > 1).then(|| (u64::from(turn) - 1, true));
+            assert_eq!(there, [(u64::from(turn), false)].into_iter().chain(before).collect::<Vec<_>>(), "{name}, turn {turn}");
+        }
+        assert!(!folder.join(ASIDE).exists(), "nothing was in anybody's way");
+    }
+    let turn = turn + 1;
+    for name in ["Player", "a/b.c-d"] {
+        let first = (turn == 1).then(|| ("First".to_owned(), Some(bytes(1, 9))));
+        let update = Update {
+            dir: container_dir(&provider.root, name),
+            name: name.to_owned(),
+            display: (name == "Player" && turn == 1).then(|| "Ä name".to_owned()),
+            changes: [("Header".to_owned(), Some(bytes(turn, 8))), ("Data".to_owned(), Some(bytes(turn, 70_000)))].into_iter().chain(first).collect(),
+        };
+        assert_eq!(update.submit(), S_OK, "{name}, turn {turn}");
+    }
+    std::fs::write(folder.join("turn"), [turn]).unwrap();
+    println!("turn {turn}: left by this engine");
+}

@@ -1,0 +1,114 @@
+# The native engine (experimental, off by default)
+
+`native/` is a second engine beside the usual one. The usual engine answers the game as the console's Direct3D would, call by call.
+This one takes the place of the game's own drawing functions and records Direct3D 12 itself, from the state the game keeps in
+memory. It is a workspace of its own: nothing in `crates/` or `apps/` depends on it, and `cargo` at the top does not build it. It takes Mandy's menus from there
+(`crates/leonida-menu`, `leonida-core`, `leonida-game`) and the trainer's actions (`apps/leonida/src/game_actions`).
+
+`LEONIDA_NATIVE=1` asks for it. Whenever something is missing, `leonida.exe` says why in one line and the usual engine starts.
+
+## In the launcher
+
+PLAY has the choice "Engine: Usual / Native (experimental)", and SETTINGS › Game and folders the same row, wherever `native\leonida-native.exe`
+lies beside `leonida.exe`. It is off until the player turns it on, in a box that says what is missing, what the first start costs and where the
+copies of the saves are. The launcher then sets `LEONIDA_NATIVE=1` for PLAY alone (never for the questions it asks, "Compile only" or the
+benchmark). A `LEONIDA_NATIVE` typed in the advanced options goes over it.
+
+What it reads of `leonida.exe` (`launcher/src-tauri/src/native_engine.rs`; a test compares both sides):
+
+| Line | Means |
+|---|---|
+| `native engine  asked for (LEONIDA_NATIVE=1)` | it is started |
+| `native: the game's shaders are made ready for this card…` | `render.pack` is made |
+| `@progress shaders <done> <all> <seconds left>`, `@progress pipelines …` | the bar under PLAY, the one form there is. `make-pack.exe` and the game's process say it with `MANDY_LAUNCHER=1` |
+| `native: the game begins` | play counts from here |
+| `native: the game ended with exit code: <code>[: <why>]` | a crash of this engine: its report is titled "Native engine: …" |
+| `native engine  not used: <why>. The usual engine starts (LEONIDA_NATIVE)` | a notice with the reason, and a button back to the usual engine |
+
+STOP asks the game's window to close, wherever it is among the programs that came of `leonida.exe`, and gives it 14 seconds. Everything this
+engine starts ends with `leonida.exe`, however that one ends.
+
+## What is there
+
+| Folder | What |
+|---|---|
+| `native/apps/game` | `leonida-native.exe` (`play`, `card`, `pc-program`) and `leonida_native.dll`, the library the game's program begins in |
+| `native/crates` | the engine: `-pc` (drawing, system, settings), `-input`, `-sound`, `-loader`, `-game` (the tables of 1.0.2.1), `-recipes` (our list of pipelines as its own), and small ones |
+| `native/pack` | what turns the game's shaders into programs for the player's card (`make-pack.exe`). **Nothing else depends on it**: it is a program that is run, and `render.pack` is what it leaves. The whole folder can be replaced |
+| `native/docs` | how it works: `PC_RENDER.md`, `PC_SYSTEM.md` |
+| `native/NOTICE.md` | where the source comes from, and the licences |
+
+## Building it
+
+Rust as in `rust-toolchain.toml`, a C compiler (Visual Studio's), and `dxc.exe` of the Windows SDK (or `DXC=<path>`).
+
+```powershell
+cd native
+cargo build --release
+```
+
+For a release, `scripts\build_native.ps1` builds them without a path of whoever built them, and `launcher\scripts\make-release.ps1 -Native <folder>` takes them.
+
+Then put these beside `leonida.exe`, in a folder `native`: `leonida-native.exe`, `leonida_native.dll`, `make-pack.exe`, and
+`D3D12\D3D12Core.dll` (the same file as in `leonida.exe`'s own `D3D12\`; version 1.620). `LEONIDA_NATIVE_FOLDER` names another folder.
+
+## A start
+
+`leonida.exe run <game> --execute` with `LEONIDA_NATIVE=1` runs `leonida-native.exe play <game>`, which looks at each of these in turn:
+
+1. its files are there; 2. the game is version 1.0.2.1; 3. nobody plays with these saves; 4. the card has shader model 6.6, resource
+binding tier 3, tiled resources tier 2, mesh shaders and enhanced barriers; 5. the disk has room (11 GB the first time);
+6. `render.pack` is made once for this kind of card; 7. the game's program is made into one Windows starts; 8. it runs.
+
+What pipelines to make before play comes from `pipeline-recipes.bin` beside `leonida.exe`, turned into this engine's own list
+(`native/crates/leonida-native-recipes`) at every start. A window says how far they are; "Play now" does not wait for the rest. Without
+that file the game plays, stutters at first, and knows more at the next start.
+
+| Where | What |
+|---|---|
+| `<cache>\native\program` | `leonida-native-game.exe`, `render.pack`: **made of the player's own game. Never to be shared, zipped or uploaded** (`leonida zip-logs` leaves out anything that begins like them) |
+| `<cache>\native\pipelines`, `dstorage`, `images` | what can be made again |
+| `<cache>\native\logs\native.log` | the log |
+| `<data>\7952987A\settings.ini`, `menu_style.ini`, `controls.ini` | the player's settings and keys, for both engines: the launcher and the F1 menu of whichever plays write them, in Mandy's words, and both read them at every start. There is no copy that could go over them |
+| `<data>\7952987A\native-settings.ini` | what only this engine has an option for. What it says of anything Mandy's files have does not count |
+| `<data>\7952987A\saves`, `storage` | the same saves as the usual engine. Only one of the two can have them open |
+| `<data>\7952987A\saves-before-native\saves-<date>` | the saves as they were before a start with this engine, copied when they are not those of the newest copy: the very first copy, and the five newest. Without a copy this engine does not start. The launcher lists them with the others, to put one back |
+
+## The game itself, mods
+
+What the usual engine does to the game itself, picture aside, is done here too, from the same source (`native/crates/leonida-native-usual`, whose `build.rs` takes the
+files of `apps/leonida/src` and `crates/leonida-hle/src`): its fixes of the game's crashes and faults, each with the switch it has there (`LEONIDA_USUAL_FIXES=0`
+leaves all out), « Quit game » in the pause menu (`LEONIDA_QUIT_ENTRY`), and where the photos of the game's camera go (`LEONIDA_PHOTO_DIR`, `LEONIDA_PHOTOS`).
+
+Mods are looked for in the same folders. Lua mods have all they have with the usual engine ([lua-modding.md](lua-modding.md)).
+`.dll` and `.asi` files are loaded once this engine is in place. One that changes a function of the game's which this engine does itself has no effect there: the log
+names the mod and the function. Loaders beside `leonida.exe` (`winmm.dll`) are loaded too, but for MFG Unlocker and OptiScaler.
+
+## Measuring
+
+The log has, every five seconds: `… fps, … ms a frame, the longest … ms`, with what the game has of the card's memory, what Windows
+gives it, and what lies beside it in ordinary memory; the long frames and why; and, whenever it is so, `OVER THE CARD'S BUDGET by …`
+with what takes it. Once a minute, and whenever it changes, `runs as: …` says what it **really** runs with: the console's settings, the
+output, the upscaler with its preset and the size drawn, rays, ray reconstruction, generated pictures, and how much is streamed.
+
+The same conditions as our other measurements:
+
+```powershell
+$env:LEONIDA_NATIVE = "1"
+$env:LEONIDA_NATIVE_CONSOLE = "series-x"
+$env:LEONIDA_NATIVE_RESOLUTION = "2560x1440"
+$env:LEONIDA_NATIVE_UPSCALER = "dlss"
+$env:LEONIDA_NATIVE_UPSCALER_SCALE = "quality"
+$env:LEONIDA_NATIVE_DLSS_PRESET = "K"          # its own choice would be M
+$env:LEONIDA_NATIVE_RAY_TRACING = "hardware"
+$env:LEONIDA_NATIVE_RR = "off"
+$env:LEONIDA_NATIVE_FRAME_GENERATION = "off"
+```
+
+F3 shows how the game runs, as with the usual engine. `LEONIDA_NATIVE_SCENE=<file>` plays a script (`native/docs/scenes`).
+
+## What it does not have
+
+Multiplayer, achievements, and any version of the game but 1.0.2.1. What the F1 menu cannot do here yet is grey and says so, and the launcher's rows say the same
+(`native/crates/leonida-native-menu/src/does.rs` has the list, with what is missing).
+Add-ons the player owns on a console are not recognised: the game is told there are none.

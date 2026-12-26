@@ -484,6 +484,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
         detail: null,
       }),
     clearShaderCache: () => Promise.resolve(1234),
+    nativeEngine: () => Promise.resolve(scenario.nativeEngine),
     copyInfo: () => Promise.resolve('Sample diagnostics text.'),
     saveLogs: () => Promise.resolve({ path: 'C:\\Example\\Logs\\sample.zip', warning: null }),
     prepareReport: (_config, _diagnostic, crash) => Promise.resolve(sampleReport(crash)),

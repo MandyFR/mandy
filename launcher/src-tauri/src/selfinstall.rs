@@ -45,7 +45,7 @@ pub const LAUNCHER_EXE: &str = "mandy-launcher.exe";
 pub const NATIVE_LAUNCHER: &str = "Mandy";
 pub(crate) const GAME_RUNTIME: &str = "leonida.exe";
 /// The release's folders: what they hold is copied and cleaned with them (still only names the updater takes).
-const RELEASE_FOLDERS: [&str; 3] = ["scripts", "licenses", "shader-replace"];
+const RELEASE_FOLDERS: [&str; 4] = ["scripts", "licenses", "shader-replace", "native"];
 /// Under this much free space on the program's drive the box warns (it does not block): the program takes a few
 /// hundred MB (the saves and the shader cache are elsewhere).
 pub const LOW_SPACE_BYTES: u64 = 1000 * 1000 * 1000;

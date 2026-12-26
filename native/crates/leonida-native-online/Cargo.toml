@@ -1,0 +1,16 @@
+[package]
+name = "leonida-native-online"
+description = "Playing together with this engine: so far the place in the game's update where a session has its turn, and nothing that asks for one."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+leonida-loader = { path = "../../../crates/leonida-loader" }
+leonida-pe = { path = "../../../crates/leonida-pe" }
+tracing.workspace = true
+
+[lints]
+workspace = true

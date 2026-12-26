@@ -73,13 +73,21 @@
     >,
   )
 
+  /** The switch of a launcher that has nobody to tell is not there, nor is a row that does nothing for now. */
+  const offered = (row: LayoutRow): boolean =>
+    (row.id !== 'countPlays' || stores.liveCount) &&
+    (row.id !== 'engine' || stores.engine.offered) &&
+    (row.id !== 'clearNative' || stores.engine.made > 0) &&
+    hasPlace(row, ctx)
+
   // The definitions no row places: on Advanced, each under its heading, the untested ones in the fold.
   const unplaced = $derived(unplacedDefinitions(settings.definitions))
-  const shown = $derived(tab === 'advanced' ? advancedSections(settings.definitions) : SETTINGS_LAYOUT[tab])
+  const shown = $derived(
+    tab === 'advanced'
+      ? advancedSections(settings.definitions)
+      : SETTINGS_LAYOUT[tab].filter((section) => section.rows.some(offered)),
+  )
   const untested = $derived(untestedDefinitions(settings.definitions))
-
-  /** The switch of a launcher that has nobody to tell is not there, nor is a row that does nothing for now. */
-  const offered = (row: LayoutRow): boolean => (row.id !== 'countPlays' || stores.liveCount) && hasPlace(row, ctx)
 
   const searching = $derived(query.trim() !== '')
   // What search shows: the rows of each tab that hold the query.

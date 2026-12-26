@@ -5,6 +5,7 @@ import { i18n } from '../i18n/index.svelte'
 import { SETTING_WRITE_DELAY_MS, SettingsStore } from './settings.svelte'
 
 const launch: LaunchOptions = {
+  engine: 'usual',
   console: 'series-s',
   resolution: 'default',
   streamBudget: null,

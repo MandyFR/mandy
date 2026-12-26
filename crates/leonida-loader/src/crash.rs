@@ -24,7 +24,7 @@ use windows_sys::Win32::Foundation::{
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, RtlLookupFunctionEntry,
+    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, EXCEPTION_RECORD, M128A, RtlLookupFunctionEntry,
     RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
 };
 use windows_sys::Win32::System::LibraryLoader::{
@@ -678,13 +678,28 @@ fn frame_stall_break(
 /// `info` is the exception pointers the system passed to the handler, with a
 /// record and a context.
 unsafe fn step_over_frame_stall(info: *mut EXCEPTION_POINTERS) -> bool {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static SEEN: AtomicU64 = AtomicU64::new(0);
     // SAFETY: the caller checked both pointers.
     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    goes_on_after_stall(record, context, module_of)
+}
+
+/// The same for an engine that maps the title itself, at `base` ([`crate::answer_known_fault`]).
+pub(crate) fn step_over_frame_stall_at(base: usize, record: &EXCEPTION_RECORD, context: &mut CONTEXT) -> bool {
+    goes_on_after_stall(record, context, |at| {
+        Some(format!("leonida-image-{}+{:#x}", crate::hooks::BUILD_1_0_2_1, at.wrapping_sub(base)))
+    })
+}
+
+fn goes_on_after_stall(
+    record: &EXCEPTION_RECORD,
+    context: &mut CONTEXT,
+    module: impl FnOnce(usize) -> Option<String>,
+) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static SEEN: AtomicU64 = AtomicU64::new(0);
     let at = record.ExceptionAddress as usize;
     if record.ExceptionCode != EXCEPTION_BREAKPOINT
-        || !frame_stall_break(at, || module_of(at), diagnostic_read, &FRAME_STALL_BREAK_CODE)
+        || !frame_stall_break(at, || module(at), diagnostic_read, &FRAME_STALL_BREAK_CODE)
     {
         return false;
     }
@@ -842,6 +857,11 @@ fn first_chance(sites: &[Site], code: i32, at: usize) -> FirstChance {
         };
     }
     FirstChance::Report
+}
+
+/// The same for an engine with a handler of its own: whether this first chance gets the full report.
+pub fn reports_first_chance(code: i32, at: usize) -> bool {
+    first_chance(&SITES, code, at) == FirstChance::Report
 }
 
 /// A write to address 0: how the title kills itself on purpose. Its

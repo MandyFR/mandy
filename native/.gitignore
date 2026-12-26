@@ -1,0 +1,5 @@
+# Compiled programs and packs are made, never kept.
+*.dxil
+*.pack
+*.pipelines
+/target

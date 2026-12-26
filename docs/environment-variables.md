@@ -33,6 +33,12 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LEONIDA_*
 `virage.dll` in `BENCHMARK_RUN_DIR`, is unset for regular play, and stays an internal part of the launcher-to-runtime
 integration. The runtime acknowledges the DLL before first-start preparation and calls it when the title has been mapped.
 
+### The Native Engine (experimental)
+| Variable | Values | Default | Description |
+|---|---|---|---|
+| `LEONIDA_NATIVE` | `1`, `on`, `true`, `yes` to enable | off | Plays with the second engine ([native-engine.md](native-engine.md)): programs of its own in `native\` beside `leonida.exe`. Where anything is missing for it (its files, the card, the version of the game, room on the disk, its preparation), one line says why and the usual engine starts. Not in the launcher yet: no F1 menu, no multiplayer, no mods. |
+| `LEONIDA_NATIVE_FOLDER` | `<folder>` | `native\` beside `leonida.exe` | Where the second engine's programs are, for whoever builds them. |
+
 ### Input, Mouse & DualSense
 | Variable | Values | Default | Description |
 |---|---|---|---|

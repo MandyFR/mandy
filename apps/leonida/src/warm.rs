@@ -2524,6 +2524,53 @@ impl Job {
         // SAFETY: the job's handle and the live process's own.
         unsafe { windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(self.0, process.as_raw_handle()) != 0 }
     }
+
+    /// The numbers of the processes in it now, as many as there is room for.
+    fn processes(&self) -> Vec<u32> {
+        use windows_sys::Win32::System::JobObjects::{
+            JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList, QueryInformationJobObject,
+        };
+        const MOST: usize = 256;
+        // (Two numbers of 32 bits, how many there are and how many follow, then those, as wide as a pointer.)
+        let mut list = [0usize; MOST + 1];
+        // SAFETY: a list of whole words, as long as is said, of the class asked for.
+        let asked = unsafe {
+            QueryInformationJobObject(
+                self.0,
+                JobObjectBasicProcessIdList,
+                list.as_mut_ptr().cast(),
+                size_of_val(&list) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        const _: () = assert!(std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList) == size_of::<usize>());
+        let follow = if asked != 0 { list[0] >> 32 } else { 0 };
+        list[1..].iter().take(follow).map(|&id| id as u32).collect()
+    }
+}
+
+/// Whether a process [`spawn_in_job`] started, or one that came of it, runs the program with this file name now.
+pub(crate) fn runs_in_job(program: &str) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    let is = |id: u32| {
+        let mut path = [0u16; 1024];
+        let mut length = path.len() as u32;
+        // SAFETY: a process by its number, which may be gone by now, and a place for its path of the length said.
+        let told = unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+            if process.is_null() {
+                return false;
+            }
+            let told = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut length) != 0;
+            windows_sys::Win32::Foundation::CloseHandle(process);
+            told
+        };
+        let path = String::from_utf16_lossy(&path[..length as usize]);
+        told && Path::new(&path).file_name().is_some_and(|name| name.eq_ignore_ascii_case(program))
+    };
+    job().is_some_and(|job| job.processes().into_iter().any(is))
 }
 
 impl Drop for Job {
@@ -4486,9 +4533,14 @@ d x
         let asked = unsafe {
             windows_sys::Win32::System::JobObjects::IsProcessInJob(process.as_raw_handle(), job.0, &mut inside)
         };
+        let own = std::env::current_exe().unwrap();
+        let own = own.file_name().unwrap().to_str().unwrap();
+        let (listed, runs) = (job.processes().contains(&process.id()), runs_in_job(&own.to_uppercase()));
         let _ = process.kill();
         let _ = process.wait();
         assert!(asked != 0 && inside != 0, "the process is not in the job");
+        assert!(listed && runs, "it is among the job's processes, and found by its program");
+        assert!(!runs_in_job("no such program.exe"));
     }
 
     /// Leonida (this base): what the precompile's processes say on stderr goes into their log.

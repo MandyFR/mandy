@@ -8,9 +8,11 @@ interface More {
   /** On the game's "untested" page. */
   untested?: boolean
   description?: string
+  /** The native engine has nothing for it. */
+  notNative?: boolean
 }
 
-function def(key: string, choices: string[], { by, untested, description }: More = {}): Definition {
+function def(key: string, choices: string[], { by, untested, description, notNative }: More = {}): Definition {
   return {
     key,
     label: key,
@@ -19,10 +21,13 @@ function def(key: string, choices: string[], { by, untested, description }: More
     defaultDetail: by ?? null,
     advanced: untested === true,
     launchOnly: key === 'resolution' || key === 'language',
+    native: notNative ? null : choices.filter((choice) => !NOT_NATIVE.has(choice)),
   }
 }
 
 const SWITCH = ['off', 'on']
+/** Choices the native engine does not have. */
+const NOT_NATIVE: ReadonlySet<string> = new Set(['dittosr', '5120x2160', 'mvfg', 'ditto'])
 const QUALITY = ['low', 'medium', 'high', 'ultra']
 const CARDS_OWN = 'DLSS where the card has it, else FSR'
 
@@ -42,7 +47,7 @@ export const definitions: Definition[] = [
   ]),
   def('hdr', SWITCH, { by: 'off' }),
   def('frame_rate', ['30', '40', '60', 'unlimited']),
-  def('frame_pacer', SWITCH, { by: 'on' }),
+  def('frame_pacer', SWITCH, { by: 'on', notNative: true }),
   def('upscaler', ['off', 'dlss', 'fsr', 'dittosr', 'xess'], { by: CARDS_OWN }),
   def('upscaler_mode', ['native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'], {
     by: 'performance',
@@ -57,7 +62,7 @@ export const definitions: Definition[] = [
   def('color_cine', ['off', '0.25', '0.5', '0.75', '1'], { by: 'off' }),
   def('no_vignette', SWITCH, { by: 'off' }),
   def('no_letterbox', SWITCH, { by: 'off' }),
-  def('texture_sharpness', ['off', 'soft', 'full'], { by: 'soft' }),
+  def('texture_sharpness', ['off', 'soft', 'full'], { by: 'soft', notNative: true }),
   def('anisotropic_16', SWITCH, { by: 'on' }),
   def('frame_generation', ['off', '2x', '3x', '4x', '5x', '6x'], { by: 'off' }),
   def('frame_generator', ['dlss', 'fsr', 'mvfg', 'ditto', 'xefg'], { by: CARDS_OWN }),

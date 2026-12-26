@@ -1,0 +1,25 @@
+[package]
+name = "leonida-native-trainer"
+description = "The usual engine's trainer (F4) with this one: its menu, and what it does through the game's own functions."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# (Its source's own tests run where it is at home, in `apps/leonida`: they are of that engine as well.)
+test = false
+doctest = false
+
+[dependencies]
+leonida-core = { path = "../../../crates/leonida-core" }
+leonida-loader = { path = "../../../crates/leonida-loader" }
+leonida-menu = { path = "../../../crates/leonida-menu" }
+leonida-pe = { path = "../../../crates/leonida-pe" }
+leonida-native-online.workspace = true
+tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation"] }
+
+[lints]
+workspace = true
