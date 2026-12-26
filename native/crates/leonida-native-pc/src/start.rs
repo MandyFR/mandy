@@ -177,6 +177,7 @@ fn set_up() -> Result<Option<usize>, String> {
     settings::load(at.data.join(SETTINGS), &given(&set, &style), |key| leonida_native_menu::turn_off(&at.data, key));
     for (name, value) in leonida_native_menu::variables(&style).into_iter().filter(|(name, _)| variable(name).is_none()) {
         tracing::info!("{name}={value}, as the menu's file has it");
+        BY_THE_FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(name.to_owned());
         // SAFETY: the program's first thread, before there is another that reads the environment.
         unsafe { std::env::set_var(name, value) };
     }
@@ -221,6 +222,13 @@ fn set_up() -> Result<Option<usize>, String> {
     leonida_native_core::logging::write_behind();
     // SAFETY: all that the program and its libraries ask for is filled in.
     unsafe { image.enter(libraries, || {}) }.map(Some).map_err(said)
+}
+
+/// The variables this start has set itself, by what the player's files say.
+static BY_THE_FILES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn said_by_the_files() -> Vec<String> {
+    BY_THE_FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 }
 
 /// What stands in Mandy's two files of settings: the options, and those of the start with the menu's own.

@@ -75,6 +75,8 @@ pub trait Engine: Send {
     fn functions(&self, keys: Functions);
     /// The trainer (F4) is there, or not.
     fn trainer(&self, on: bool);
+    /// The game ends, its saves whole, and begins again with what the player's files say by then (`small`: with the settings of the smaller console).
+    fn restart(&self, small: bool);
     /// How an option of the usual engine's stands here right now, for the player to read; none: there is nothing to say.
     fn runs(&self, key: &str) -> Option<String>;
     /// The picture is shown without the filters of the player, to compare, or with them again.

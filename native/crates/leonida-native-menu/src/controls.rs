@@ -175,6 +175,9 @@ impl Controls {
         let flag = |on: bool| u8::from(on);
         text += &format!("sensitivity = {}\ninvert_y = {}\n", self.sensitivity(), flag(self.on("invert_y", false)));
         text += &format!("wheel_invert = {}\nkeyboard_driving = {}\n", flag(self.on("wheel_invert", false)), flag(self.keyboard_driving()));
+        for line in ["gas_rise_ms", "gas_fall_ms"] {
+            text += &self.entries.get(line).map_or_else(String::new, |ms| format!("{line} = {ms}\n"));
+        }
         text + &format!("vehicle_auto_center = {}\n", self.auto_center())
     }
 

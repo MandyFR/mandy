@@ -19,6 +19,7 @@ mod engine_haptics;
 mod feedback;
 pub mod flight;
 mod frame;
+mod gas;
 mod generic;
 mod endpoint;
 mod haptics;

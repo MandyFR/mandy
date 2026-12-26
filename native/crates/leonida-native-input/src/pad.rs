@@ -137,7 +137,7 @@ pub(crate) fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     PadState {
         buttons: pad.buttons | keys.buttons,
         left_trigger: or(pad.left_trigger, keys.left_trigger),
-        right_trigger: or(pad.right_trigger, keys.right_trigger),
+        right_trigger: if crate::gas::eases() { pad.right_trigger.max(keys.right_trigger) } else { or(pad.right_trigger, keys.right_trigger) },
         left_x: or(pad.left_x, keys.left_x),
         left_y: or(pad.left_y, keys.left_y),
         right_x: or(pad.right_x, keys.right_x),

@@ -98,6 +98,7 @@ const OF_STARTS: &[(&str, Does, As)] = &[
     ("invert_y", Does::Keys, As::Same),
     ("wheel_invert", Does::Keys, As::Same),
     ("vehicle_auto_center", Does::Keys, As::Same),
+    ("gas_rise_ms", Does::Keys, As::Same),
     ("prompts", Does::Keys, As::Same),
     ("ds_connection", Does::Pad(Pad::Word("ds_link")), As::Words(&[("", "auto"), ("1", "bluetooth"), ("2", "usb")])),
     ("ds_vibration", Does::Pad(Pad::Vibration), As::Same),
@@ -143,7 +144,7 @@ const OF_STARTS: &[(&str, Does, As)] = &[
 
 /// The start options this engine has nothing for.
 #[cfg(test)]
-pub(crate) const NOTHING_AT_THE_START: &[&str] = &["controls", "gas_rise_ms", "steadier_sound", "fg_backend", "mfg_unlocker", "advisor"];
+pub(crate) const NOTHING_AT_THE_START: &[&str] = &["controls", "steadier_sound", "fg_backend", "mfg_unlocker", "advisor"];
 
 /// The controls whose keys nothing here listens to: an online session's.
 pub(crate) const NO_KEYS: &[&str] = &["online_chat", "online_accept"];
