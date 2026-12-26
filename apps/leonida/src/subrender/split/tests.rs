@@ -515,17 +515,21 @@ fn a_piece_weighs_what_is_left_of_its_phase_and_stays_behind_what_it_waits_for()
 fn a_piece_waits_for_steps_ahead_of_it_and_the_wait_is_no_work_of_its_own() {
     let _one = nothing_in_flight();
     let first = as_piece(0, 0, 4);
+    let (started, begun) = std::sync::mpsc::channel();
     std::thread::scope(|s| {
-        let waits = s.spawn(|| {
+        let waits = s.spawn(move || {
             let here = Here::of(0, 3, 4);
             steps::begin(here);
             assert!(!steps::wait(&here, 0, held::Why::Memory));
+            started.send(()).unwrap();
             assert!(steps::wait(&here, 0b11, held::Why::Memory));
             // Its own steps are not waited for.
             names::needs(&here, steps::between(here.from, here.to), held::Why::Memory);
             assert!(steps::worked_us() < 20_000);
             steps::waited_us()
         });
+        // A loaded machine starts a thread late.
+        begun.recv().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert!(!steps::at(0, 1));
         std::thread::sleep(std::time::Duration::from_millis(20));
