@@ -87,8 +87,8 @@ export class Reports {
       'CREATE TABLE IF NOT EXISTS bugs (bug TEXT PRIMARY KEY, message TEXT NOT NULL, reports INTEGER NOT NULL, title TEXT NOT NULL, first TEXT NOT NULL, last TEXT NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID',
     )
     sql.exec('CREATE TABLE IF NOT EXISTS sent (hour INTEGER PRIMARY KEY, reports INTEGER NOT NULL)')
-    // Each bug's message in the channel every player reads (`show`).
-    sql.exec('CREATE TABLE IF NOT EXISTS copies (bug TEXT PRIMARY KEY, message TEXT NOT NULL) WITHOUT ROWID')
+    // Each bug's post in the forum every player reads (`show`).
+    sql.exec('CREATE TABLE IF NOT EXISTS posts (bug TEXT PRIMARY KEY, post TEXT NOT NULL) WITHOUT ROWID')
     // The number of the last report written by hand: kept by itself, so that it only goes up. It begins above those there are.
     sql.exec('CREATE TABLE IF NOT EXISTS numbers (name TEXT PRIMARY KEY, last INTEGER NOT NULL) WITHOUT ROWID')
     sql.exec(
@@ -187,7 +187,7 @@ export class Reports {
     const told = await this.tell(message, report, bug.reports)
     if (told.ok) shown()
     if (!told.ok) return { status: 503 }
-    await this.show(report.bug, bug, at, report, bug.reports)
+    await this.show(report.bug, bug.title, report, bug.reports)
     // Reported again: it is to be looked into again. (The report is in: a mark that stays is no failure.)
     if (known?.message === message) await this.discord(`${channel}/messages/${message}/${DONE}`, 'DELETE').catch(() => {})
     return { status: 200, number: bug.reports }
@@ -211,7 +211,7 @@ export class Reports {
     const thread = await this.discord(`${channel}/messages/${message}/threads`, 'POST', { name: title, auto_archive_duration: 10080 })
     if (!thread.ok) return { status: 503 }
     const told = await this.tell(message, report, number)
-    if (told.ok) await this.show(`${BY_HAND}-${number}`, bug, at, report, number)
+    if (told.ok) await this.show(`${BY_HAND}-${number}`, title, report, number)
     return told.ok ? { status: 200, number } : { status: 503 }
   }
 
@@ -249,84 +249,98 @@ export class Reports {
     return { status: 200, body: { bugs: said, more: Math.max(0, bugs.length - READ_BUGS) } }
   }
 
-  /** The same report in the channel every player reads (`CHANNEL_ANSWERS`): the bug's message and its thread, as in the
-   *  team's. Never a failure of the report's: it is in the team's channel by now. */
-  async show(key, bug, at, report, number) {
-    const open = this.env.CHANNEL_ANSWERS ?? ''
-    if (!CHANNEL.test(open)) return
+  /** The report in the forum every player reads (`CHANNEL_ANSWERS`): one post a bug, the next reports of it in the same.
+   *  Never a failure of the report's: it is in the team's channel by now. */
+  async show(key, title, report, number) {
+    const forum = this.env.CHANNEL_ANSWERS ?? ''
+    if (!CHANNEL.test(forum)) return
     try {
-      const before = this.copyOf(key)
-      const edited = before && (await this.discord(`${open}/messages/${before}`, 'PATCH', headline(named(bug), at)))
-      const message = before && edited.status !== 404 ? before : await this.open(open, key, bug, at)
-      if (!message) return
-      await this.tell(message, unnamed(report), number)
-      if (message === before) await this.discord(`${open}/messages/${message}/${DONE}`, 'DELETE')
+      const post = this.postOf(key)
+      if (post) {
+        const told = await this.tell(post, unnamed(report), number)
+        if (told.ok) await this.state(forum, post, key, title, false)
+        // (A post that was deleted is made anew.)
+        if (told.status !== 404) return
+      }
+      await this.post(forum, key, title, unnamed(report))
     } catch (error) {
       console.error(`shown: ${error?.name ?? 'error'}`)
     }
   }
 
-  copyOf(key) {
-    return this.sql.exec('SELECT message FROM copies WHERE bug = ?', key).toArray()[0]?.message
+  postOf(key) {
+    return this.sql.exec('SELECT post FROM posts WHERE bug = ?', key).toArray()[0]?.post
   }
 
-  /** A bug's message for the players, with its thread; undefined where one of the two is refused. */
-  async open(channel, key, bug, at) {
-    const posted = await this.discord(`${channel}/messages`, 'POST', headline(named(bug), at))
-    if (!posted.ok) return undefined
-    const message = (await posted.json()).id
-    const thread = await this.discord(`${channel}/messages/${message}/threads`, 'POST', { name: named(bug).title, auto_archive_duration: 10080 })
-    if (!thread.ok) {
-      await this.discord(`${channel}/messages/${message}`, 'DELETE')
-      return undefined
-    }
-    this.sql.exec('INSERT OR REPLACE INTO copies VALUES (?, ?)', key, message)
-    return message
+  /** A bug's post in the forum with its first report; undefined where Discord refuses. */
+  async post(forum, key, title, report) {
+    const body = new FormData()
+    const message = { content: opening(key, title, report), allowed_mentions: nobody }
+    body.set('payload_json', JSON.stringify({ name: topic(key, title, report.said), auto_archive_duration: 10080, applied_tags: await this.tags(forum, false), message }))
+    if (report.log) body.set('files[0]', new Blob([report.log], { type: 'text/plain' }), 'log.txt')
+    const made = await this.discord(`${forum}/threads`, 'POST', body)
+    if (!made.ok) return undefined
+    const { id } = await made.json()
+    this.sql.exec('INSERT OR REPLACE INTO posts VALUES (?, ?)', key, id)
+    return id
   }
 
-  async answerInCopy(bug, say) {
-    const message = this.copyOf(bug)
-    if (!message) return
+  /** The forum's tag for a bug that is answered, or for one that is not, by what it is called; none is no failure. */
+  async tags(forum, answered) {
+    const asked = await this.discord(forum, 'GET')
+    if (!asked.ok) return []
+    const wanted = answered ? /answer|fixed|solved|done/i : /look|open|new|progress/i
+    return ((await asked.json()).available_tags ?? []).filter(tag => wanted.test(tag.name)).slice(0, 1).map(tag => tag.id)
+  }
+
+  /** A post's title and tag say whether we answered. */
+  async state(forum, post, key, title, answered) {
+    const there = await this.discord(post, 'GET')
+    const name = there.ok ? (await there.json()).name.replace(/^✅ /, '') : topic(key, title, '')
+    await this.discord(post, 'PATCH', { archived: false, name: answered ? `✅ ${name}`.slice(0, 100) : name, applied_tags: await this.tags(forum, answered) })
+  }
+
+  async answered(key, title, say) {
+    const post = this.postOf(key)
+    if (!post) return
     try {
-      if (say) await this.discord(`${message}/messages`, 'POST', { content: `${ANSWER}\n${say}`, allowed_mentions: nobody })
-      await this.discord(`${this.env.CHANNEL_ANSWERS}/messages/${message}/${DONE}`, 'PUT')
+      if (say) await this.discord(`${post}/messages`, 'POST', { content: `${ANSWER}\n${say}`, allowed_mentions: nobody })
+      await this.state(this.env.CHANNEL_ANSWERS, post, key, title, true)
     } catch (error) {
       console.error(`answer shown: ${error?.name ?? 'error'}`)
     }
   }
 
-  /** A bug from before there was a channel for the players, copied there with all that is in its thread. */
+  /** A bug from before there was the forum, put there with the reports, the logs and the answer of its thread. */
   async copy(key) {
-    const [team, open] = [this.env.CHANNEL_REPORTS ?? '', this.env.CHANNEL_ANSWERS ?? '']
-    if (!CHANNEL.test(team) || !CHANNEL.test(open) || !this.env.DISCORD_BOT_TOKEN) return { status: 503 }
+    const [team, forum] = [this.env.CHANNEL_REPORTS ?? '', this.env.CHANNEL_ANSWERS ?? '']
+    if (!CHANNEL.test(team) || !CHANNEL.test(forum) || !this.env.DISCORD_BOT_TOKEN) return { status: 503 }
     const bug = this.sql.exec('SELECT * FROM bugs WHERE bug = ?', key).toArray()[0]
     if (!bug) return { status: 404 }
-    if (this.copyOf(key)) return { status: 200 }
+    if (this.postOf(key)) return { status: 200 }
     const thread = await this.discord(`${bug.message}/messages?limit=50`, 'GET')
     if (!thread.ok) return { status: 503 }
-    const message = await this.open(open, key, bug, bug.at)
-    if (!message) return { status: 503 }
-    let answered = false
-    for (const post of (await thread.json()).reverse()) {
-      if (!post.content) continue
-      answered = post.content.startsWith(ANSWER)
-      const body = new FormData()
-      body.set('payload_json', JSON.stringify({ content: withoutNames(post.content), allowed_mentions: nobody }))
-      const [file] = post.attachments ?? []
-      if (file && FILE.test(file.url)) {
-        const got = await this.send(file.url, { method: 'GET', headers: {} })
-        if (got.ok) body.set('files[0]', new Blob([withoutNames(await got.text())], { type: 'text/plain' }), file.filename)
+    let post
+    let number = 0
+    for (const { content, attachments } of (await thread.json()).reverse()) {
+      if (!content) continue
+      if (content.startsWith(ANSWER)) {
+        if (post) await this.answered(key, bug.title, content.slice(ANSWER.length).trim())
+        continue
       }
-      const told = await this.discord(`${message}/messages`, 'POST', body)
-      if (!told.ok) {
-        // Not half of it: the next time begins anew.
-        await this.discord(`${open}/messages/${message}`, 'DELETE')
-        this.sql.exec('DELETE FROM copies WHERE bug = ?', key)
-        return { status: 503 }
-      }
+      const report = unnamed({ ...reportIn(content), log: await this.logOf(attachments) })
+      number += 1
+      if (post) await this.tell(post, report, number)
+      else post = await this.post(forum, key, bug.title, report)
+      if (!post) return { status: 503 }
     }
-    if (answered) await this.discord(`${open}/messages/${message}/${DONE}`, 'PUT')
-    return { status: 200 }
+    return { status: post ? 200 : 503 }
+  }
+
+  async logOf([file] = []) {
+    if (!file || !FILE.test(file.url)) return ''
+    const got = await this.send(file.url, { method: 'GET', headers: {} })
+    return got.ok ? (await got.text()).slice(-MAX_LOG) : ''
   }
 
   /** Marks a bug as looked into, with `say` in its thread first when there is something to say: a mark without the words
@@ -341,7 +355,7 @@ export class Reports {
       if (!said.ok) return { status: said.status === 404 ? 404 : 503 }
     }
     const marked = await this.discord(`${channel}/messages/${known.message}/${DONE}`, 'PUT')
-    await this.answerInCopy(bug, say)
+    await this.answered(bug, known.title, say)
     return { status: marked.ok ? 200 : 503 }
   }
 
@@ -380,7 +394,40 @@ export function withoutNames(text) {
   return out.replace(/[\w.+-]{1,64}@[\w-]{1,64}(?:\.[\w-]{1,64}){1,4}/g, '<address>')
 }
 
-const named = bug => ({ ...bug, title: withoutNames(bug.title).slice(0, 100) })
+/** What a report of the thread says, read back (`entry`). */
+function reportIn(content) {
+  const blocks = [...content.matchAll(/```\n([^`]*)\n```/g)].map(found => found[1])
+  const pc = blocks.findLast(block => /^(?:System|GPU): /m.test(block)) ?? ''
+  const [, version = '', reply = ''] = /^\*\*#\d+\*\* · ([\d.]+)(?: · answer to `([^`]*)`)?/.exec(content) ?? []
+  return { version, reply, said: blocks.find(block => block !== pc) ?? '', pc }
+}
+
+/** What happened, in words for a player: the launcher's own name of it is for us, and stands under it. */
+const HAPPENED = [
+  [/Graphics device lost/, 'The graphics card stopped responding'],
+  [/Crash 0x/, 'The game crashed'],
+  [/Panic in/, 'Mandy stopped on an error'],
+  [/^/, 'The game stopped by itself'],
+]
+
+const numberOf = key => new RegExp(`^${BY_HAND}-(\\d+)$`).exec(key)?.[1]
+
+/** The title of a bug's post: the number its player was given and their own words, or what happened. */
+export function topic(key, title, said) {
+  const number = numberOf(key)
+  if (number) return plain(`#${number} ${withoutNames(plain(said, 80)) || 'Report'}`, 95)
+  const early = title.startsWith('Preparing shaders: ') ? ' while preparing the shaders' : ''
+  // (Where it crashed tells one crash from another.)
+  const place = / in ([\w.-]{1,40}\+0x[0-9a-f]{1,16})/.exec(title)?.[1]
+  return `${HAPPENED.find(([form]) => form.test(title))[1]}${early}${place ? ` (${place})` : ''}`.slice(0, 95)
+}
+
+/** The first message of a bug's post: the player's words, then the PC, as they sent them. */
+export function opening(key, title, { version, said, pc, reply }) {
+  const about = [`Mandy ${version}`, reply && `sent by \`${reply}\``, !numberOf(key) && `\`${plain(withoutNames(title), 90)}\``].filter(Boolean).join(' · ')
+  return [said ? `\`\`\`\n${said}\n\`\`\`` : '*Nothing written.*', about, pc && `\`\`\`\n${pc}\n\`\`\``].filter(Boolean).join('\n')
+}
+
 const unnamed = report => ({ ...report, said: withoutNames(report.said), pc: withoutNames(report.pc), log: withoutNames(report.log) })
 
 /** How an answer of ours starts in a bug's thread: it is no report, and is not read back as one. */

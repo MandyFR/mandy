@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 
 import worker from '../src/index.js'
-import { ANSWER, Reports, entry, headline, readReport, withoutNames } from '../src/reports.js'
+import { ANSWER, Reports, entry, headline, opening, readReport, topic, withoutNames } from '../src/reports.js'
 
 const CHANNEL = '100000000000000009'
 const ENV = { DISCORD_BOT_TOKEN: 'secret-token', CHANNEL_REPORTS: CHANNEL }
@@ -437,95 +437,124 @@ test('a bug that is settled is told so in its thread, then marked; the answer is
 })
 
 const PLAYERS = '1'.repeat(19)
-/** A desk with the channel for the players too: `posts` has what each channel and thread got, the marks included. */
-function openDesk() {
+/** A desk with the players' forum too, as Discord keeps it: `forum` has its posts, `team` the messages of the team's threads. */
+function openDesk({ tags = [{ id: '7', name: 'Looking into it' }, { id: '8', name: 'Answered' }] } = {}) {
   const box = desk()
   box.reports.env = { ...ENV, CHANNEL_ANSWERS: PLAYERS }
-  const posts = []
+  const forum = new Map()
+  const team = new Map()
   const files = new Map()
+  let made = 0
+  const read = async init => {
+    const form = init.body instanceof FormData
+    const said = JSON.parse(form ? init.body.get('payload_json') : init.body)
+    const blob = form && init.body.get('files[0]')
+    const attachments = []
+    if (blob) {
+      attachments.push({ url: `https://cdn.discordapp.com/${files.size}`, filename: blob.name })
+      files.set(attachments[0].url, await blob.text())
+    }
+    return { said, attachments, log: attachments.map(file => files.get(file.url))[0] }
+  }
   box.reports.send = async (url, init) => {
     if (files.has(url)) return new Response(files.get(url))
     const path = url.replace('https://discord.com/api/v10/channels/', '')
     if (box.refuse?.(path, init.method)) return new Response('{}', { status: 403 })
-    if (init.method === 'GET') {
-      const from = path.split('/')[0]
-      const there = posts.filter(p => p.path === `${from}/messages` && p.method === 'POST')
-      return Response.json(there.map(p => ({ timestamp: new Date(box.at).toISOString(), content: p.content, attachments: p.file ? [p.file] : [] })).reverse())
+    const [channel, what, , more] = path.split('/')
+    if (path.includes('/reactions/')) return new Response(null, { status: 204 })
+    if (path === PLAYERS) return Response.json({ available_tags: tags })
+    if (path === `${PLAYERS}/threads`) {
+      const { said, log } = await read(init)
+      assert.deepEqual(said.message.allowed_mentions, { parse: [] })
+      assert.ok(said.name.length <= 100 && said.message.content.length <= 2000)
+      const id = String(400000000000000000n + BigInt(++made))
+      forum.set(id, { name: said.name, tags: said.applied_tags, posts: [{ content: said.message.content, log }] })
+      return Response.json({ id })
     }
-    if (path.includes('/reactions/')) return posts.push({ path: path.replace(/reactions.*/, 'mark'), method: init.method }), new Response(null, { status: 204 })
-    const form = init.body instanceof FormData
-    const said = init.body && JSON.parse(form ? init.body.get('payload_json') : init.body)
-    if (said && !said.name) assert.deepEqual(said.allowed_mentions, { parse: [] })
-    const blob = form && init.body.get('files[0]')
-    let file
-    if (blob) {
-      file = { url: `https://cdn.discordapp.com/${files.size}`, filename: blob.name }
-      files.set(file.url, await blob.text())
-    }
-    posts.push({ path, method: init.method, content: said?.content, name: said?.name, file, log: file && files.get(file.url) })
-    return Response.json({ id: String(300000000000000000n + BigInt(posts.length)) })
+    const post = forum.get(channel)
+    if (post && !what) return init.method === 'GET' ? Response.json({ name: post.name }) : (Object.assign(post, { name: JSON.parse(init.body).name, tags: JSON.parse(init.body).applied_tags }), Response.json({}))
+    if (channel.startsWith('4') && !post) return new Response('{}', { status: 404 })
+    if (init.method === 'GET') return Response.json([...(team.get(channel) ?? [])].reverse())
+    if (more === 'threads' || init.method === 'PATCH') return Response.json({ id: '1' })
+    const { said, attachments, log } = await read(init)
+    assert.deepEqual(said.allowed_mentions, { parse: [] })
+    if (post) return post.posts.push({ content: said.content, log }), Response.json({ id: '1' })
+    const id = String(300000000000000000n + BigInt(++made))
+    // (A message in the team's channel begins a thread of the same number.)
+    team.set(channel, [...(team.get(channel) ?? []), { content: said.content, attachments, timestamp: new Date(box.at).toISOString() }])
+    return Response.json({ id })
   }
-  const [team, open] = [box.reports.env.CHANNEL_REPORTS, PLAYERS]
-  /** What a channel got, with its threads: the same words for both, whatever the numbers of the messages. */
-  const of = channel => {
-    const own = posts.filter(p => p.path.startsWith(`${channel}/`))
-    const threads = own.filter(p => p.path.endsWith('/threads')).map(p => p.path.split('/')[2])
-    return posts
-      .filter(p => p.path.startsWith(`${channel}/`) || threads.includes(p.path.split('/')[0]))
-      .map(({ path, method, content, name, log }) => ({ method, kind: path.split('/').at(-1).replace(/^\d+$/, 'message'), content, name, log }))
-  }
-  return { box, posts, team: () => of(team), open: () => of(open) }
+  return { box, forum, posts: () => [...forum.values()] }
 }
 
-test('players have the same channel: the report, its log, its thread, our answer and the marks', async () => {
-  const { box, team, open } = openDesk()
-  assert.equal((await box.take({ ...REPORT, v: '2.2.1', bug: 'manual', title: 'x', said: 'the road is blurred', reply: 'someone' })).number, 1)
-  assert.deepEqual(open(), team())
-  assert.equal(open().length, 3)
-  assert.ok(open()[2].content.includes('the road is blurred') && open()[2].log === REPORT.log)
+const PC = 'System: Windows 11\nGPU: AMD Radeon RX 6650 XT, 8 GB VRAM'
+
+test('a report is a post of the forum: its title, the words, the PC, the log, then our answer', async () => {
+  const { box, forum, posts } = openDesk()
+  assert.equal((await box.take({ ...REPORT, v: '2.2.1', bug: 'manual', title: 'x', said: 'the road is blurred', reply: 'someone', pc: PC })).number, 1)
+  const [post] = posts()
+  assert.deepEqual([post.name, post.tags], ['#1 the road is blurred', ['7']])
+  assert.equal(post.posts[0].content, `\`\`\`\nthe road is blurred\n\`\`\`\nMandy 2.2.1 · sent by \`someone\`\n\`\`\`\n${PC}\n\`\`\``)
+  assert.equal(post.posts[0].log, REPORT.log)
   assert.deepEqual(await box.reports.done('manual-1', 'Fixed in 2.2.2.'), { status: 200 })
-  assert.deepEqual(open(), team())
-  assert.equal(open()[3].content, `${ANSWER}\nFixed in 2.2.2.`)
-  // A crash reported again: its message says so, and the mark goes.
+  assert.deepEqual([post.name, post.tags, post.posts[1].content], ['✅ #1 the road is blurred', ['8'], `${ANSWER}\nFixed in 2.2.2.`])
+  // Answered twice: one mark.
+  await box.reports.done('manual-1', 'More.')
+  assert.equal(post.name, '✅ #1 the road is blurred')
+  // A crash: the next one goes into the same post, which waits again.
   await box.take()
-  await box.reports.done(REPORT.bug)
+  await box.reports.done(REPORT.bug, 'Turn the overclock off.')
+  await box.take({ ...REPORT, said: 'again' })
+  const crash = posts()[1]
+  assert.deepEqual([posts().length, crash.posts.length, crash.tags], [2, 3, ['7']])
+  assert.ok(crash.name === 'The game stopped by itself' && crash.posts[2].content.startsWith('**#2**'))
+  // Deleted by hand: a new one.
+  forum.delete([...forum.keys()][1])
   await box.take()
-  assert.deepEqual(open(), team())
-  assert.ok(open().some(p => p.method === 'DELETE' && p.kind === 'mark'))
+  assert.equal(posts().length, 2)
 })
 
-test('a channel for the players that takes nothing is no failure of the report', async () => {
-  const { box, team, open } = openDesk()
-  // Threads refused: no message without one stays there.
-  box.refuse = (path, method) => method === 'POST' && path.startsWith(PLAYERS) && path.endsWith('/threads')
+test('a forum that takes nothing, or has no tags, is no failure of the report', async () => {
+  const { box, posts } = openDesk({ tags: [] })
+  box.refuse = path => path.startsWith(PLAYERS)
   assert.equal((await box.take()).status, 200)
-  assert.deepEqual(open().map(p => p.method), ['POST', 'DELETE'])
   assert.deepEqual(await box.reports.done(REPORT.bug, 'Fixed.'), { status: 200 })
-  assert.equal(team().at(-1).kind, 'mark')
-  // Allowed since: the next report opens it.
+  assert.equal(posts().length, 0)
   box.refuse = undefined
   assert.equal((await box.take()).status, 200)
-  assert.ok(open().at(-1).content.startsWith('**#2**'))
+  assert.deepEqual(posts()[0].tags, [])
 })
 
-test('a bug of before is copied once, with its log and its answer', async () => {
-  const { box, team, open } = openDesk()
-  delete box.reports.env.CHANNEL_ANSWERS
-  await box.take({ ...REPORT, bug: 'manual', title: 'x', said: 'words' })
+test('a bug of before is put in the forum once, with its reports, logs and answer', async () => {
+  const { box, posts } = openDesk()
+  box.reports.env = ENV
+  await box.take({ ...REPORT, v: '2.2.1', bug: 'manual', title: 'x', said: 'some words', reply: 'someone', pc: PC })
   await box.reports.done('manual-1', 'Fixed.')
   assert.deepEqual(await box.reports.copy('manual-1'), { status: 503 })
-  box.reports.env.CHANNEL_ANSWERS = PLAYERS
+  box.reports.env = { ...ENV, CHANNEL_ANSWERS: PLAYERS }
   assert.deepEqual(await box.reports.copy('manual-9'), { status: 404 })
-  // Refused halfway: nothing of it is kept as done.
-  box.refuse = (path, method) => method === 'POST' && !path.startsWith(PLAYERS)
-  assert.deepEqual(await box.reports.copy('manual-1'), { status: 503 })
-  box.refuse = undefined
-  const before = open().length
   assert.deepEqual(await box.reports.copy('manual-1'), { status: 200 })
-  const copied = open().slice(before)
-  assert.deepEqual(copied, team())
+  const now = openDesk()
+  await now.box.take({ ...REPORT, v: '2.2.1', bug: 'manual', title: 'x', said: 'some words', reply: 'someone', pc: PC })
+  await now.box.reports.done('manual-1', 'Fixed.')
+  assert.deepEqual(posts(), now.posts())
   assert.deepEqual(await box.reports.copy('manual-1'), { status: 200 })
-  assert.equal(open().length, before + copied.length)
+  assert.equal(posts().length, 1)
+})
+
+test('the title of a post is in words a player knows', () => {
+  for (const [key, title, said, name] of [
+    ['manual-9', 'x', 'shadows are dark\nin C:\\Users\\Jane\\x', '#9 shadows are dark in C:\\Users\\<user>\\x'],
+    ['manual-9', 'x', '', '#9 Report'],
+    ['gpu:887a0005:887a0006', 'Graphics device lost: DXGI_ERROR_DEVICE_HUNG (0x887A0006)', 'driving', 'The graphics card stopped responding'],
+    ['crash:game+2279daa', 'Crash 0x80000003 in game+0x2279daa', '', 'The game crashed (game+0x2279daa)'],
+    ['prepare-exit:3', 'Preparing shaders: Ended with exit code 3', '', 'The game stopped by itself while preparing the shaders'],
+    ['panic:host.rs', 'Panic in host.rs: no heap', '', 'Mandy stopped on an error'],
+  ])
+    assert.equal(topic(key, title, said), name)
+  // The longest there can be, as readReport lets them through.
+  const longest = readReport(JSON.stringify({ ...REPORT, title: 't'.repeat(200), said: 's'.repeat(2000), pc: `GPU: ${'p'.repeat(2000)}`, reply: 'r'.repeat(90) }))
+  assert.ok(opening('crash:x', longest.title, longest).length <= 2000)
 })
 
 test('the name of an account that is still in a log is not shown to everybody', () => {

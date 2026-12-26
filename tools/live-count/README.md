@@ -90,11 +90,13 @@ The relay keeps, for a bug, its title, versions and number, and nothing of the r
   reported again. With `"say": "<words>"` too (1,500 characters at most) the bot writes them in the bug's thread first.
   Without the secret `READ_KEY` (32 characters or more) nobody reads them.
 
-`CHANNEL_ANSWERS` is a channel every player can read: the same messages and threads as `CHANNEL_REPORTS`, with the reports,
-their logs and the answers. The launcher takes the names, the folders and the addresses out before a report leaves; what
-goes there is looked through once more for the name of an account. `{ "done": "<bug>", "copy": true }` copies a bug there
-that came before the channel did. The bot needs, there: View Channel, Send Messages, Create Public Threads, Send Messages in
-Threads, Attach Files, Add Reactions and Read Message History.
+`CHANNEL_ANSWERS` is a forum every player can read. Each bug is a post there: its title is the number its player was given
+with their own words, or what happened; then what they wrote, the PC, the log, the next reports of the same bug and our
+answer. Of the forum's tags the one with "looking" in its name (or "open") stands on what waits, the one with "answered" (or
+"fixed") on the rest. The launcher takes the names, the folders and the addresses out before a report leaves; what goes there
+is looked through once more for the name of an account. `{ "done": "<bug>", "copy": true }` puts a bug there that came before
+the forum did. The bot needs, there: View Channel, Create Posts, Send Messages in Posts, Attach Files and Read Message
+History.
 
 ## Watching pages
 
