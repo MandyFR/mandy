@@ -8,8 +8,9 @@
 //!
 //! The function that adds a texture to a job takes from an entry's end the end of the entry before it, where a class's
 //! entries lie one behind another, and does so for the first entry too: the index before it is 0xFFFF_FFFF, and the read is
-//! 8 GB past the class (`0xC0000005` at +0xFD193). The first entry now goes the way the title has for a class laid out
-//! otherwise: nothing is taken off.
+//! 8 GB past the class (`0xC0000005` at +0xFD193). A job only comes there with the first
+//! entry where the level it asks for is the one that is there, so what it gives back is nothing: 0 now. (The class's whole
+//! length would be taken from the pool's count with no page given back.)
 // Adapted: see docs/credits.md.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,15 +51,16 @@ fn settle_with(owed: &AtomicU64, gives: i64) -> u64 {
 }
 
 /// What stands in for the title's instructions, called there: its return address lies between RSP and the title's flag.
-/// The registers and the flags for the first entry are those of the title's way with nothing taken off.
-const GUARDED: [u8; 23] = [
+const GUARDED: [u8; 28] = [
     0x80, 0x7C, 0x24, 0x36, 0x00, // cmp byte [rsp+36h], 0: laid out one behind another?
     0x74, 0x0F, // je out
     0x45, 0x85, 0xF6, // test r14d, r14d: the first entry?
-    0x74, 0x0A, // jz out
+    0x74, 0x0B, // jz first
     0x45, 0x8D, 0x46, 0xFF, // lea r8d, [r14-1]
     0x66, 0x47, 0x2B, 0x4C, 0x47, 0x18, // sub r9w, [r15+r8*2+18h]
     0xC3, // out: ret
+    0x66, 0x45, 0x31, 0xC9, // first: xor r9w, r9w
+    0xC3, // ret
 ];
 
 /// Has the first entry left alone in the image at `base`; without it the title is as it was.
@@ -134,7 +136,7 @@ mod tests {
             let range = std::mem::transmute::<*mut std::ffi::c_void, Range>(page);
             [(1, 9, 1), (2, 14, 1), (1, 9, 0), (0, 5, 0), (0, 5, 1)].map(|(entry, end, laid)| range(entry, class.as_ptr(), end, laid))
         };
-        assert_eq!(range, [4, 5, 9, 5, 5]);
+        assert_eq!(range, [4, 5, 9, 5, 0]);
     }
 
     /// With the player's own copy at `LEONIDA_GAME_DIR`; skipped without. It is only read: the instructions are the four the
