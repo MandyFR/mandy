@@ -15,11 +15,13 @@ pub mod live;
 pub mod logging;
 pub mod pad;
 pub mod policy;
+mod processors;
 pub mod runinfo;
 pub mod switch;
 pub mod title_code;
 pub mod watched;
 
+pub use processors::processors;
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};
 

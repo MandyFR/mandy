@@ -3624,7 +3624,7 @@ fn works_now(worker: usize, back: bool, cap: usize) -> Takes {
 fn in_game_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let logical = leonida_core::processors().map_or(4, |n| n.get());
         let raw = std::env::var("LEONIDA_IN_GAME_PIPELINE_WORKERS").ok();
         let (cap, valid) = in_game_workers_for(logical, raw.as_deref());
         if !valid {
@@ -3676,7 +3676,7 @@ fn in_game_workers_for(logical: usize, raw: Option<&str>) -> (usize, bool) {
 /// Also returns the memory free now, by which fewer of them work while there is not enough of it ([`admission`]): none
 /// with a count asked for.
 fn worker_count() -> (usize, Option<admission::Fit>) {
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let logical = leonida_core::processors().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
     let card = compiling_for();
     let default = default_workers_for(logical, ram_gib).min(vendor_cap(card, ram_gib));
