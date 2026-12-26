@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{FIXED_HEAP, Free, SNUG_HEAP, SNUG_SPARES, STEP, goes_beside};
+use super::{FIXED_HEAP, Free, SNUG_HEAP, SNUG_SPARES, STEP, geometry_heap, goes_beside, spare_is_past};
 
 const MB: u64 = 1 << 20;
 /// Of a card of 8 GB (`crate::pieces::geometry_sizing`).
@@ -143,6 +143,85 @@ fn ray_tracings_small_chunks_in_heaps_of_their_size() {
     assert!(snug[0] < end && snug[1] * 2 < most, "{end} {most} {snug:?}");
     let apart = drive(&kinds, &mut [Heaps::new(SNUG_HEAP, SNUG_SPARES), Heaps::new(FIXED_HEAP, 1)], |k| k);
     assert!(apart[0] >= end, "{end} {apart:?}");
+}
+
+/// Streamed geometry on a card of 12 GB: under the target up to 1,100 MB, past it to 1,680, then
+/// down to 1,390 and on there, 16 chunks coming and going a second, all of it past the target.
+/// The MB of heaps empty when it has come down, the MB made in the last minute, and the
+/// sizes of the heaps made under the target. The placing is `super::take`'s and
+/// `super::put_back`'s.
+fn past_the_target(fits: bool) -> (u64, u64, Vec<u64>) {
+    const CHUNK: u64 = crate::pieces::CHUNK;
+    const USUAL: u64 = 8 * CHUNK;
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut heaps: BTreeMap<usize, (u64, Free)> = BTreeMap::new();
+    let (mut alive, mut next, mut under) = (Vec::<At>::new(), 0, Vec::new());
+    let (mut down, mut made) = (0, 0);
+    for second in 0..240u64 {
+        let there = match second {
+            0..=59 => 1_100 * second / 59,
+            60..=119 => 1_100 + 580 * (second - 59) / 60,
+            120..=139 => 1_680 - 290 * (second - 119) / 20,
+            _ => 1_390,
+        } * MB / CHUNK;
+        for _ in 0..(alive.len() as u64 + 16).saturating_sub(there).min(alive.len() as u64) {
+            let (i, at) = alive.swap_remove(rng.below(alive.len() as u64) as usize);
+            heaps.get_mut(&i).expect("a heap").1.give_back(at, CHUNK);
+            let others = heaps.iter().filter(|&(&n, (size, f))| n != i && f.empty(*size)).map(|(_, h)| h.0).sum();
+            let (size, free) = &heaps[&i];
+            if free.empty(*size) && spare_is_past(others, *size, 1, USUAL) {
+                heaps.remove(&i);
+            }
+        }
+        while (alive.len() as u64) < there {
+            let fits_in = heaps.iter().filter_map(|(&i, (_, f))| Some((f.bytes, i, f.fit(CHUNK)?))).min();
+            if let Some((_, i, (at, n))) = fits_in {
+                heaps.get_mut(&i).expect("a heap").1.take(at, n, CHUNK);
+                alive.push((i, at));
+                continue;
+            }
+            let size = geometry_heap(USUAL, CHUNK, fits && second >= 60);
+            heaps.insert(next, (size, Free::first_taken(size, CHUNK)));
+            alive.push((next, 0));
+            next += 1;
+            if second < 60 {
+                under.push(size);
+            }
+            if second >= 180 {
+                made += size;
+            }
+        }
+        if second == 139 {
+            down = heaps.values().map(|h| h.1.bytes).sum();
+        }
+    }
+    (down / MB, made / MB, under)
+}
+
+/// Past the target, heaps of one chunk give the card back most of what geometry leaves, for no
+/// more memory made meanwhile; those made under it are as before.
+#[test]
+fn geometrys_heaps_made_past_the_target_go_back_with_their_chunk() {
+    let (as_before, with) = (past_the_target(false), past_the_target(true));
+    println!("MB empty once down, MB of heaps made a minute: {:?}, with {:?}", (as_before.0, as_before.1), (with.0, with.1));
+    assert!(with.0 * 3 < as_before.0 * 2, "{} {}", as_before.0, with.0);
+    assert_eq!(as_before.2, with.2, "nothing changes under the target");
+    assert!(with.2.iter().all(|&size| size == 32 * MB));
+}
+
+/// With heaps of one size alone, the rule by bytes is the one by count; heaps of one chunk
+/// are kept up to the bytes of the spare.
+#[test]
+fn the_spare_by_bytes_is_the_spare_by_count() {
+    for usual in [8 * MB, 16 * MB, 32 * MB] {
+        for kept in [1, 4, 6] {
+            for others in 0..8 {
+                assert_eq!(spare_is_past(others as u64 * usual, usual, kept, usual), goes_beside(others, kept), "{usual} {kept} {others}");
+            }
+        }
+    }
+    assert!(!spare_is_past(28 * MB, 4 * MB, 1, 32 * MB) && spare_is_past(32 * MB, 4 * MB, 1, 32 * MB));
+    assert_eq!([geometry_heap(32 * MB, 4 * MB, false), geometry_heap(32 * MB, 4 * MB, true)], [32 * MB, 4 * MB]);
 }
 
 /// What a heap of each size takes the driver to make and to let go, zeroed and not, and what

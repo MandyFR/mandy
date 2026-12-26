@@ -80,6 +80,15 @@
 //! 0.5 for 4 MB (0.6) and 0.4 for 1 MB (0.6): a chunk waits less for its own, but the
 //! same bytes take more heaps, and more time in all.
 //!
+//! **Geometry's heaps past the target** (`LEONIDA_GEOMETRY_HEAPS_PAST`, on by default).
+//! On a card of 12 GB geometry's heaps hold eight chunks, 32 MB. In a player's session of
+//! 51 minutes there, the card 1,045 MB past its target, geometry gave back 292 MB of chunks in
+//! 20 s and what stood empty in the buffers' heaps grew by 292: the card stayed over its
+//! budget by memory nothing used. So a heap made for geometry while the card's use is past
+//! the target holds one chunk and goes back with it ([`geometry_heap`]); as many bytes of
+//! empty ones are kept as the one spare of before ([`spare_is_past`]). Under the target
+//! nothing changes, and heaps made there stay as they are.
+//!
 //! What makes a piece safe to take again does not change: the same two ends
 //! give it back (the host's destruction of its buffer, the drop of a
 //! [`Tiles`]), each behind the fence of the submissions that used it, and a
@@ -278,6 +287,25 @@ fn asked_heap() -> Option<u64> {
         tracing::info!(mb, "placed buffers: the card's heaps for any buffer are of this size (LEONIDA_CARD_HEAP_MB)");
         Some(mb << 20)
     })
+}
+
+/// The size of a heap of geometry's made for a chunk of `len` bytes, `usual` being its
+/// kind's: the chunk alone where the card's use is `past` its target (module comment).
+fn geometry_heap(usual: u64, len: u64, past: bool) -> u64 {
+    if past { len.min(usual) } else { usual }
+}
+
+/// Whether the card is past its target, by a look of less than a second ago: no question to
+/// the system and no wait here, where a chunk's taker holds locks; not known: no.
+fn past_target() -> bool {
+    crate::cardmem::figures_held().is_some_and(|f| f.budget != 0 && f.used > f.target())
+}
+
+/// Whether a heap of geometry's of `size` bytes left empty beside `others` bytes of empty
+/// ones goes back, `kept` heaps of the `usual` size being kept: with heaps of that size
+/// alone, [`goes_beside`].
+fn spare_is_past(others: u64, size: u64, kept: usize, usual: u64) -> bool {
+    others + size > usual * kept as u64
 }
 
 /// The size of a heap made for a piece of `len` bytes, `usual` being its kind's.
@@ -674,7 +702,13 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
-    let size = size_to_hold(heap_size(kind), len);
+    let usual = match heap_size(kind) {
+        usual if kind == Kind::CardGeometry && crate::perf_flags::geometry_heaps_past() => {
+            geometry_heap(usual, len, past_target())
+        }
+        usual => usual,
+    };
+    let size = size_to_hold(usual, len);
     let heap = make(device, kind, size, false)?;
     let made = Heap {
         heap: heap.clone(),
@@ -950,6 +984,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     // While the PC is short of memory, one in its memory stays for the thread
     // that gives memory back ([`extras`]): a frame can wait for this one.
     let later = !on_card(kind) && crate::ram::short();
+    let geometry = (kind == Kind::CardGeometry as usize).then(|| heap_size(Kind::CardGeometry));
     let mut left = false;
     let released = {
         let mut pools = pools();
@@ -959,10 +994,14 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         if h.empty() {
             h.empty_since = Some(crate::host::now_ms());
         }
-        let others_empty = || pool.heaps.iter().enumerate().filter(|&(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty)).count();
+        let others = || pool.heaps.iter().enumerate().filter(|&(i, _)| i != heap).filter_map(|(_, h)| h.as_ref().filter(|h| h.empty()));
+        let goes = |own: u64, kept: usize| match geometry {
+            Some(usual) => spare_is_past(others().map(|h| h.size).sum(), own, kept, usual),
+            None => goes_beside(others().count(), kept),
+        };
         // (An upload heap past the first is not kept while the PC is short of memory.)
         let kept = if later { 1 } else { spares().kept(kind, crate::perf_flags::card_heaps_snug) };
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && goes_beside(others_empty(), kept) {
+        if pool.heaps[heap].as_ref().is_some_and(|h| h.empty() && goes(h.size, kept)) {
             left = later;
             if later { None } else { pool.heaps[heap].take() }
         } else {
