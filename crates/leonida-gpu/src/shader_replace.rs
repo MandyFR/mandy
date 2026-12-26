@@ -256,6 +256,13 @@ static TYPED_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 /// The same of the builds a Radeon takes ([`EXACT`]).
 static EXACT_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 
+/// The folder of mesh programs written by hand, in the replacements' one (`shaders/replace/meshes`): they are taken with
+/// `LEONIDA_OWN_MESHES` alone.
+const MESHES: &str = "meshes";
+
+/// What [`MESHES`] holds, taken with [`READ_IDENTITY`] where the switch is on.
+static MESHES_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
+
 /// What identifies the replacements this run uses, for the first start's id
 /// (`pipeline::precompile::replacements`, which the first start's naming
 /// takes): whether there are none (`LEONIDA_SHADER_REPLACE` unset or `0`, the
@@ -285,6 +292,10 @@ pub(crate) fn identity() -> [u8; 32] {
             for (hash_of, stage) in LEFT_OUT.get().into_iter().flatten() {
                 hash.update(&hash_of.0.to_le_bytes());
                 hash.update(stage.as_bytes());
+            }
+            // The mesh programs only where they are asked for.
+            if let Some(meshes) = MESHES_IDENTITY.get() {
+                hash.update(meshes);
             }
             if !steady(RAW_ATOMICS) {
                 hash.update(TYPED_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
@@ -379,11 +390,11 @@ fn identity_of(dir: &Path, subs: &[&str]) -> [u8; 32] {
 }
 
 /// The list of what the build made ([`MADE_LIST`]) as every card's identity takes it: without the builds that are an
-/// Intel card's alone ([`RAW_ATOMICS`]), a Radeon's ([`EXACT`]) or an option's ([`ASKED_FORMS`]), for which nobody else
-/// is to go over their pipelines again.
+/// Intel card's alone ([`RAW_ATOMICS`]), a Radeon's ([`EXACT`]), an option's ([`ASKED_FORMS`]) or a switch's ([`MESHES`]),
+/// for which nobody else is to go over their pipelines again.
 fn without_typed(list: &[u8]) -> Vec<u8> {
     let typed = TITLE_FORMS.iter().filter(|(switch, _)| *switch == RAW_ATOMICS);
-    let folders: Vec<&str> = typed.chain(ASKED_FORMS).map(|(_, folder)| *folder).chain([EXACT]).collect();
+    let folders: Vec<&str> = typed.chain(ASKED_FORMS).map(|(_, folder)| *folder).chain([EXACT, MESHES]).collect();
     let within = |line: &[u8], folder: &str| line.strip_prefix(folder.as_bytes()).is_some_and(|rest| rest.starts_with(b"/"));
     let theirs = |line: &&[u8]| folders.iter().any(|folder| within(line, folder));
     list.split_inclusive(|&b| b == b'\n').filter(|line| !theirs(line)).collect::<Vec<_>>().concat()
@@ -1058,9 +1069,14 @@ pub fn open() -> Result<(), String> {
             let _ = EXACT_IDENTITY.set(exact_identity(&dir));
             // The raw versions of the shadows' programs, only where they may be used.
             if crate::raw_shadows::mode() != crate::raw_shadows::Mode::Off {
-                let _ = RAW.set(read_raw(&Made::of(&dir), &dir.join("raw")));
+                let _ = RAW.set(read_apart(&Made::of(&dir), &dir.join("raw"), "compute", "raw shadows"));
             }
             let mut files = read(&dir).map(compact)?;
+            if leonida_core::switch::on("LEONIDA_OWN_MESHES") {
+                let _ = MESHES_IDENTITY.set(identity_of(&dir, &[MESHES, "meshes/heap-2097152"]));
+                let meshes = read_apart(&Made::of(&dir), &dir.join(MESHES), "mesh", "mesh programs of ours (LEONIDA_OWN_MESHES)");
+                files.extend(meshes.into_iter().map(|(hash, file)| ((hash, "mesh"), file)));
+            }
             if let Ok(asked) = std::env::var("LEONIDA_SHADER_REPLACE_SKIP") {
                 let (out, unknown) = leave_out(&mut files, &asked);
                 let names: Vec<String> = out.iter().map(|(hash, stage)| format!("{:016x}.{stage}", hash.0)).collect();
@@ -1088,36 +1104,37 @@ pub fn open() -> Result<(), String> {
 /// hash: read by [`open`] only with `LEONIDA_RAW_SHADOWS` on.
 static RAW: OnceLock<HashMap<ReplacementHash, File>> = OnceLock::new();
 
-/// The usable compute containers of `dir` (and their 2,097,152-slot builds beside them), by hash.
-fn read_raw(made: &Made, dir: &Path) -> HashMap<ReplacementHash, File> {
+/// The usable containers of `stage` in `dir` (and their 2,097,152-slot builds beside them), by hash; `what` they are, for
+/// the log.
+fn read_apart(made: &Made, dir: &Path, stage: &str, what: &str) -> HashMap<ReplacementHash, File> {
     let mut found = HashMap::new();
     let mut refused = 0u64;
     let mut paths: Vec<PathBuf> = match std::fs::read_dir(dir) {
         Ok(entries) => entries.flatten().map(|e| e.path()).filter(|p| p.is_file() && made.has(p)).collect(),
         Err(e) => {
-            tracing::warn!(folder = %dir.display(), "raw shadows: no raw programs ({e}); the shadows go as before");
+            tracing::warn!(folder = %dir.display(), "{what}: no programs ({e}); the title's go as before");
             return found;
         }
     };
     paths.sort();
     for path in paths {
         match load(&path) {
-            Ok(((hash, "compute"), mut file)) => {
+            Ok(((hash, its), mut file)) if its == stage => {
                 let wide = dir.join("heap-2097152").join(path.file_name().expect("a file"));
-                file.wide = load_variant(made, &wide, &file, "raw wide", &mut refused).map(Box::new);
+                file.wide = load_variant(made, &wide, &file, "wide", &mut refused).map(Box::new);
                 found.insert(ReplacementHash::parse(&hash).expect("key() validated the hash"), file);
             }
             Ok(_) => {
                 refused += 1;
-                tracing::warn!(file = %path.display(), "raw shadows: not a compute program, not used");
+                tracing::warn!(file = %path.display(), "{what}: not a {stage} program, not used");
             }
             Err(why) => {
                 refused += 1;
-                tracing::warn!(file = %path.display(), "raw shadows: refused: {why}");
+                tracing::warn!(file = %path.display(), "{what}: refused: {why}");
             }
         }
     }
-    tracing::info!(folder = %dir.display(), usable = found.len(), refused, "raw shadows: raw programs read");
+    tracing::info!(folder = %dir.display(), usable = found.len(), refused, "{what}: programs read");
     found
 }
 
@@ -2874,6 +2891,33 @@ mod tests {
         assert_eq!(with, super::VIGNETTE_PROGRAMS);
     }
 
+    /// The mesh programs of `shaders/replace/meshes` are taken on request alone, so they are no part of the folder's own
+    /// programs; each is named as one, has a build for both heaps, and asks for the words of the draw by a row an NVIDIA
+    /// driver cannot know (`leonida_shader::emit::USER_ZERO`).
+    #[test]
+    fn the_mesh_programs_asked_for_are_apart_and_safe_from_mixed_up_rows() {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+        let mut found = 0;
+        for entry in std::fs::read_dir(folder.join(super::MESHES)).expect("the folder").flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let text = read(&entry.path());
+            if !name.ends_with(".hlsli") {
+                let (_, stage, _) = super::key(&name, ".hlsl").unwrap_or_else(|| panic!("{name}: no program's name"));
+                assert_eq!(stage, "mesh", "{name}");
+                assert!(text.contains("#include \"../view_heap_layout.hlsli\""), "{name}: no build for the large heap");
+                let retired = super::retired(&name);
+                assert!(retired || !folder.join(&name).exists(), "{name}: the folder has one in use as well");
+                found += 1;
+            }
+            if name != "words.hlsli" {
+                assert!(!text.contains("roots["), "{name}: reads the draw's words by a row of its own");
+            }
+        }
+        assert!(found > 0);
+        assert!(read(&folder.join("meshes/words.hlsli")).contains("#define c_(row) roots[(row) + roots[4].y]"));
+    }
+
     /// What a program of `shaders/replace` reads in group shared memory was waited for: a barrier of that memory
     /// (`GroupMemoryBarrier*`, `AllMemoryBarrier*`; `DeviceMemoryBarrier*` is of another) stands between the first write
     /// of an array and the last read of it. The lanes of a host wave promise no order without one, and a lane reads a
@@ -3334,6 +3378,8 @@ mod tests {
         assert_eq!(super::without_typed(b"a.dxil\nexact/a.dxil\nexact/title-ambient/a.dxil\nexactly\n"), b"a.dxil\nexactly\n");
         // Nor those of an option that is asked for at the start.
         assert_eq!(super::without_typed(b"a.dxil\nwhole-places/a.dxil\nwhole-places/heap-2097152/a.dxil\n"), b"a.dxil\n");
+        // Nor for the mesh programs a switch asks for.
+        assert_eq!(super::without_typed(b"a.dxil\nmeshes/a.dxil\nmeshes/heap-2097152/a.dxil\n"), b"a.dxil\n");
     }
 
     #[test]

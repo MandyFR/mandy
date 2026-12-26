@@ -128,9 +128,10 @@ const MADE_LIST: &str = "made-files";
 /// older package, whose files wrote `min(class, 3) << 6 | ...`, has none.
 const ATLAS_MARK: &str = "shadow-atlas-layout";
 
-/// The one subdirectory of `shaders/replace` compiled: the raw versions of the shadows'
-/// programs, into the output's subdirectory of the same name.
-const RAW: &str = "raw";
+/// The subdirectories of `shaders/replace` compiled, each into the output's subdirectory of the same
+/// name: the raw versions of the shadows' programs (`crates/leonida-gpu/src/raw_shadows.rs`), and the
+/// mesh programs a switch asks for (`shader_replace.rs`, `MESHES`).
+const APART: [&str; 2] = ["raw", "meshes"];
 
 /// Whether the source `<stem>.hlsl` is kept out of the build: retired.
 fn not_compiled(stem: &str) -> bool {
@@ -283,29 +284,29 @@ fn replacements() {
     });
     // `source_files` lists one directory: a subdirectory under it would be
     // skipped without a word, so refuse it instead of building a smaller set.
-    // ... but for `raw/`: the raw versions of the shadows' programs, compiled into `raw/` of
-    // the output (`crates/leonida-gpu/src/raw_shadows.rs`).
-    let raw_sources = sources.join(RAW);
-    files.retain(|path| path != &raw_sources);
+    // ... but for those of [`APART`].
+    files.retain(|path| !APART.iter().any(|name| *path == sources.join(name)));
     for path in &files {
         if path.is_dir() {
             panic!(
-                "{}: subdirectories under shaders/replace other than {RAW}/ are not compiled; move its files up",
-                path.display()
+                "{}: subdirectories under shaders/replace other than {} are not compiled; move its files up",
+                path.display(),
+                APART.join(" and ")
             );
         }
     }
     files.sort();
-    let mut raw_files = if raw_sources.is_dir() {
-        source_files(&raw_sources).unwrap_or_else(|e| panic!("{e}"))
-    } else {
-        Vec::new()
-    };
-    if let Some(dir) = raw_files.iter().find(|p| p.is_dir()) {
-        panic!("{}: subdirectories under shaders/replace/{RAW} are not compiled", dir.display());
+    // Of each its files, where they are and where they go.
+    let mut apart: Vec<(Vec<PathBuf>, PathBuf, PathBuf)> = Vec::new();
+    for name in APART {
+        let dir = sources.join(name);
+        let mut of = if dir.is_dir() { source_files(&dir).unwrap_or_else(|e| panic!("{e}")) } else { Vec::new() };
+        if let Some(dir) = of.iter().find(|p| p.is_dir()) {
+            panic!("{}: subdirectories under shaders/replace/{name} are not compiled", dir.display());
+        }
+        of.sort();
+        apart.push((of, dir, out.join(name)));
     }
-    raw_files.sort();
-    let raw_out = out.join(RAW);
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
     shader_inputs(&shaders, &mut include);
@@ -319,9 +320,10 @@ fn replacements() {
     let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<&str>, bool)> = Vec::new();
     // Every file of a replacement this build makes, made again now or not.
     let mut made: Vec<PathBuf> = Vec::new();
+    let whole = sources.clone();
     let in_place = files.iter().map(|p| (p, &sources, &out));
     let base = &out;
-    for (path, sources, out) in in_place.chain(raw_files.iter().map(|p| (p, &raw_sources, &raw_out))) {
+    for (path, sources, out) in in_place.chain(apart.iter().flat_map(|(files, from, to)| files.iter().map(move |p| (p, from, to)))) {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
         else {
@@ -334,7 +336,8 @@ fn replacements() {
             failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
             continue;
         };
-        if not_compiled(name) {
+        // (A retired one of the folder itself: a program of [`APART`] under the same name is another.)
+        if *sources == whole && not_compiled(name) {
             continue;
         }
         let from = modified(path);

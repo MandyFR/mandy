@@ -72,6 +72,14 @@ ones in the folder, typed ones in `typed-atomics/`, which an Intel card under Wi
 the translations do). A raw atomic through a typed view is not defined, and an Arc keeps the first quarter of them. A new
 source with such atomics does the same (a test looks: `the_atomics_of_the_view_heap_have_a_typed_build`).
 
+## Mesh programs asked for
+
+`meshes/` has mesh programs that are taken with `LEONIDA_OWN_MESHES=1` alone; without it the translations run and nobody's
+pipelines are made again for them. They bind what their translation binds, with no declaration beside them. Every read of the
+draw's words goes by a row the compiler does not know (`c_` in `words.hlsli`): with rows the code names, NVIDIA drivers mix up the
+words of some draws of a mesh pipeline, which drew black objects and flying plants with earlier ones. `SV_Position` is `precise`
+there, the translation's to the bit: a depth pass before may draw the same pieces with a translated program.
+
 ## The one rule: you replace the code, not the interface
 
 The translation of the program still runs, and the host builds its root signature, fills its user data and
