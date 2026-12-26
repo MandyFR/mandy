@@ -150,12 +150,13 @@ fn allocator_flags() -> u32 {
 /// cut from such heaps (the allocator's own default size for its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
 
-/// The heaps' size for the run: what `LEONIDA_TEXHEAP_BLOCK_MB` (16, 32, 64
+/// The heaps' size for the run: what `LEONIDA_TEXHEAP_BLOCK_MB` (4, 8, 16, 32, 64
 /// or 128) names; unset, 32 MB on a card of 2 to 8.5 GiB and [`BLOCK`] on
 /// any other (`crate::cardmem::heap_defaults`, which says it in the log).
 /// Smaller heaps empty sooner as the title's textures come and go, and an
 /// empty heap goes back to the system; a texture larger than a heap has one
-/// of its own. Where each texture lies changes, not what it holds.
+/// of its own. Where each texture lies changes, not what it holds. They find a place on a
+/// nearly full card too, where a large one is given the PC's memory (`crate::demoted`).
 pub(crate) fn block() -> u64 {
     crate::cardmem::heap_defaults().texheap_block_mb << 20
 }
