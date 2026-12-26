@@ -42,6 +42,7 @@ mod late_unsubscribe;
 mod launcher_contract;
 mod list_search;
 mod mips;
+mod mod_files;
 mod mods;
 mod native;
 mod near_detail;
