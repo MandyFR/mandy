@@ -2427,7 +2427,8 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, vendor: O
             } else if lower.contains("+0x2237178") || lower.contains("+0x2237320") {
                 "Game Assertion (0x80000003): Missing or corrupted appdata0.rpf. Ensure game_scarlett_master.exe is in the same folder as your .rpf files.".into()
             } else if lower.contains("+0x2219650") {
-                "Game Assertion (0x80000003): Series S does not support Native/DLAA upscaler mode. Set Upscaler Mode to Quality or Performance.".into()
+                // (Where the game ends itself when one of its own memory pools has no room, whatever asked for it.)
+                "Game Assertion (0x80000003): One of the game's own memory pools ran full. With Series S, Upscaler Mode set to Native does this: choose Quality or Performance. If it is not on Native, try Series X, run the full check of the game files, and send a report.".into()
             } else if lower.contains("+0x1ce6e13") || lower.contains("+0x29defb1") {
                 "Game Assertion (0x80000003): Corrupted or truncated .rpf archive in your game folder. Re-copy your game files.".into()
             } else if lower.contains("+0x2215c35") || lower.contains("+0x23cf683") {

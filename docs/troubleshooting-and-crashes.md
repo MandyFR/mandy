@@ -134,10 +134,11 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Cause:** On cards whose DXGI local budget is under 10 GiB, leonida automatically enables shared memory for the render-target alias pool (`LEONIDA_ALIAS_SHARE`) to save ~1–1.5 GiB of VRAM. Discarded render targets read without a fresh write can sample leftover data from other pool members, causing green/red fringes along water/object edges or green/yellow blocks in Focus on Series S.
 - **Workaround:** Set `LEONIDA_ALIAS_SHARE=0` (in `launch.ps1` / `user.env` or your shell) to give each alias-pool target its own backing memory.
 
-### `+0x2219650` — Crashes During Boot Screens on Series S
-- **Registers:** `rdx = rdi = 0x882000`, `r8 = rsi = 0x10000`
-- **Exact Cause:** Series S mode does not support native `1920x1080` DLAA (`upscaler_mode = native`).
-- **Fix:** Open `Leonida\data\7952987A\settings.ini` and change `upscaler_mode` to `quality` or `performance`, or use `series-x.cmd`.
+### `+0x2219650` — One of the Game's Own Memory Pools Ran Full
+- **Registers:** `rdx` is the size that was asked for, `r8` its alignment. Which pool it is, the calls below it say.
+- **Seen with `rdx = 0x882000`, `r8 = 0x10000`, during the boot screens on Series S:** Series S mode does not support native `1920x1080` DLAA (`upscaler_mode = native`).
+- **Fix for that one:** Open `Leonida\data\7952987A\settings.ini` and change `upscaler_mode` to `quality` or `performance`, or use `series-x.cmd`.
+- **With any other size:** the cause is not known. Try the Series X profile and the launcher's full check of the game files, and send us the report.
 
 ### `+0x2237178` or `+0x2237320` — Crashes Within 1 Second (`System Init, Frame 0`)
 - **Exact Cause:** Package mount failure — `appdata0.rpf` is missing, corrupted, renamed (e.g. `appdata0 (1).rpf`), or `game_scarlett_master.exe` is in a parent folder above the `.rpf` files.
