@@ -49,8 +49,18 @@ pub enum ControlsMode {
 /// The variable of "What you play with" in F1.
 const CONTROLS_VAR: &str = "LEONIDA_CONTROLS";
 
+#[cfg(test)]
+thread_local! {
+    /// What a test's own thread has for [`controls_mode`].
+    pub(super) static MODE_IN_TEST: std::cell::Cell<Option<ControlsMode>> = const { std::cell::Cell::new(None) };
+}
+
 /// `LEONIDA_CONTROLS`, as F1 has it now (`leonida_core::live`).
 pub fn controls_mode() -> ControlsMode {
+    #[cfg(test)]
+    if let Some(mode) = MODE_IN_TEST.get() {
+        return mode;
+    }
     static MODE: leonida_core::live::Live = leonida_core::live::Live::new(|| {
         let said = std::env::var(CONTROLS_VAR).or_else(|_| std::env::var("DARNER_CONTROLS"));
         controls_mode_of(said.ok().as_deref()) as u32
@@ -69,6 +79,12 @@ fn controls_mode_of(said: Option<&str>) -> ControlsMode {
         "pad" | "controller" | "gamepad" => ControlsMode::Pad,
         _ => ControlsMode::Auto,
     }
+}
+
+/// Whether the player chose the gamepad only: the title then gets nothing of the keyboard and the mouse, not even where no
+/// pad is connected, and the pointer is never held in the window. Our own keys, and F1 with the mouse, stay.
+pub(super) fn pad_only() -> bool {
+    controls_mode() == ControlsMode::Pad
 }
 
 /// Whether the mouse and the keyboard play now.
@@ -3371,7 +3387,8 @@ fn window_message(
     if matches!(
         message,
         wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN
-    ) {
+    ) && !pad_only()
+    {
         BUTTON_PRESSES.fetch_add(1, Ordering::Relaxed);
     }
 

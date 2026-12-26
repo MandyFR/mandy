@@ -67,7 +67,7 @@ Two possibilities:
 
 ### 7. How do I switch between Gamepad and Keyboard/Mouse?
 - **Automatic (default, `LEONIDA_CONTROLS=auto`):** Both controller and keyboard/mouse work at the same time — just press a button on your controller or move the mouse. Direct 1:1 mouse camera (`LEONIDA_MOUSE_CAMERA=direct`) is on by default in `v1.1.10+` (set `LEONIDA_MOUSE_CAMERA=stick` to restore emulated right-stick).
-- **Force Gamepad-only or KBM-only:** Pick **What you play with** (`Auto` / `Keyboard & Mouse` / `Gamepad`) under **`F1` → Controls → Controller**, or set `$env:LEONIDA_CONTROLS = 'pad'` (or `'mnk'`) in `Leonida\bin\launch.ps1`. You can also choose button prompt icons (`Auto`, `Xbox`, `PlayStation`, `Keys`) right beside it in `F1`.
+- **Force Gamepad-only or KBM-only:** Pick **What you play with** (`Auto` / `Keyboard & Mouse` / `Gamepad only`) under **`F1` → Controls → Controller**, or set `$env:LEONIDA_CONTROLS = 'pad'` (or `'mnk'`) in `Leonida\bin\launch.ps1`. You can also choose button prompt icons (`Auto`, `Xbox`, `PlayStation`, `Keys`) right beside it in `F1`. With `Gamepad only` the game ignores the keyboard and the mouse and leaves the pointer free for other programs.
 
 ---
 
