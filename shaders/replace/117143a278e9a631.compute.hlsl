@@ -263,7 +263,11 @@ void addNeighbor(inout Filter f, uint i, float pairZ, float threshold)
         float w = tapWeight(z, pairZ, 1.0f / max(1e-5f, z));
         float l2 = normalLen2[i];
         float len = sqrt(l2);
-        f.dir = mad(w * rsqrt(l2), n, f.dir);
+        // A neighbor with no normal (its tile left out by the mask) has no
+        // direction to add, as the first tap says with its zero products.
+        // The title multiplies by the infinite inverse here (0 * inf): the
+        // sum is then no number, and the pixel is stored black.
+        f.dir = mad(select(l2 > 0, w * rsqrt(l2), 0.0f), n, f.dir);
         f.lengthSum = mad(len, w, f.lengthSum);
         f.weight = w + f.weight;
         f.lo = min(f.lo, len);
@@ -318,6 +322,8 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     float threshold = asfloat(params.Load(shift + 56));
     float4 screen = ao[1];
     uint2 flags = asuint(ao[2].xz);
+    // The title's order of products, kept exact: at some sizes (853 to 1706
+    // among them) it puts some columns one texel short, as on the console.
     uint2 coord = uint2(sizes.xy * (screen.zw * float2(pixel)));
     float d = abs(depth.Load(int3(coord, 0)).x);
     precise float z = product(scale, 1.0f / (bias - d));

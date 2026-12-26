@@ -46,6 +46,13 @@ the entire `target/shader-replace/` tree, including the subdirectory and the bin
 Both layouts keep the layer's fixed-size slot shift and stride arrays. Their bounds are independent of
 the descriptor heap layout.
 
+## The builds for a Radeon
+
+A Radeon under Windows takes a build of its own, compiled with `-Gis` into `exact/`: no operation has the `fast` flag, which
+lets AMD's compiler take out a guard against an infinite number or one that is none ("0 times anything is 0", `isfinite`).
+NVIDIA, Intel and Wine take the builds beside it, and `made-files` names those of `exact/` for no other card, so a change of
+the option alone makes nobody else prepare anything again. The programs no Radeon runs have none (`NOT_ON_A_RADEON`).
+
 ## What we add to a title's program
 
 Where a source does something the title's program does not, it has a switch for it: `#ifndef LEONIDA_STEADY_<what>`, 1 there,

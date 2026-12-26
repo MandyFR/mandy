@@ -520,6 +520,39 @@ pub fn keys(dir: &Path) -> Vec<String> {
     all
 }
 
+/// The shaders of each pipeline of `dir` whose key is in `keys`: its key, and the stage and the hash of each, as the logs
+/// name them (`vertex 0123456789abcdef pixel ...`). Nothing is translated.
+pub fn shaders_of(dir: &Path, keys: &HashSet<&str>) -> HashMap<String, String> {
+    let mut found = HashMap::new();
+    if keys.is_empty() {
+        return found;
+    }
+    // (With the learned ones, whatever `LEONIDA_PIPELINE_LEARN` says: a line of `warm-bad.txt` may be of one.)
+    walk_listed_with(dir, true, |_, e| {
+        let key: String = e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect();
+        if keys.contains(key.as_str())
+            && let Some(shaders) = stages_said(e)
+        {
+            found.insert(key, shaders);
+        }
+    });
+    found
+}
+
+/// The stages of a pipeline's entry ([`encode`]) and their shaders' hashes; `None` for one cut short.
+fn stages_said(entry: &[u8]) -> Option<String> {
+    let (&count, mut rest) = entry.get(16..)?.split_first()?;
+    let mut said = Vec::new();
+    for _ in 0..count {
+        let (head, after) = rest.split_first_chunk::<33>()?;
+        let masked = head[0] & MASKED != 0;
+        let hash: String = head[1..9].iter().map(|b| format!("{b:02x}")).collect();
+        said.push(format!("{} {hash}", STAGES.get(usize::from(head[0] & !MASKED))?));
+        rest = if masked { after.get(4..)? } else { after };
+    }
+    Some(said.join(" "))
+}
+
 /// Leonida: the key of each pipeline the game learned in `dir` (`learned-pipelines.bin`), whatever
 /// `LEONIDA_PIPELINE_LEARN` says: with it off, [`keys`] leaves them out, and a `warm-bad.txt` line of one is neither
 /// made again nor to be taken out (the game still makes such a pipeline when it meets it).
