@@ -80,6 +80,7 @@ pnpm tauri dev
 ## Troubleshooting
 
 - **No Benchmark page**: its runner (VIrage) needs Windows.
+- **Taking the swapfile away again** (it stays when Mandy is removed): `sudo swapoff /var/swap/mandy.swap && sudo rm /var/swap/mandy.swap`, then delete its line in `/etc/fstab`.
 - **Black world/models in game**: Run the **Native `d3dcompiler_47.dll`** fix in **PC Setup**.
 - **Blank or slow launcher window**: the first start with a graphics driver checks that WebKitGTK can draw on the card. When it cannot, the launcher opens again by itself with a still page, and keeps that until the driver changes. `MANDY_RENDER=still ./Mandy` asks for the still page; deleting `~/.cache/mandy/window-drawing` checks again.
 - **Advanced Linux environment variables**: Under **Settings → Advanced → Additional options**, you can pass `VKD3D_*`, `PROTON_*`, `WINE*`, `DXVK_*`, `RADV_*`, `MESA_*`, `AMD_*`, `DRI_PRIME`, `MANGOHUD*`, `__GL_*`, and `__NV_*` alongside `LEONIDA_*` variables.
