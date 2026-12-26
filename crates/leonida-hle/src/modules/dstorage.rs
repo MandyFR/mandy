@@ -47,6 +47,7 @@ mod scratch;
 mod shield;
 mod stats;
 mod store;
+mod together;
 
 use level::set_worker_priority;
 use scratch::Scratch;
@@ -353,6 +354,18 @@ impl File {
         }
         // SAFETY: a handle we just opened and nobody else owns.
         Some(unsafe { std::fs::File::from_raw_handle(handle) })
+    }
+
+    /// Fills `out` from the file's byte `at` on, through a handle of its own if
+    /// it can.
+    fn read_at(&self, out: &mut [u8], at: u64) -> Result<(), HRESULT> {
+        let reader = self.reader();
+        let file = reader.as_ref().unwrap_or(&self.file);
+        let read = read_exact_at(file, out, at).map_err(|(_, hr)| hr);
+        if let Some(reader) = reader {
+            self.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+        }
+        read
     }
 }
 
@@ -696,6 +709,8 @@ struct Job {
     seq: u64,
     /// Run by an overflow worker ([`burst_workers_for`]).
     burst: bool,
+    /// Its worker goes on with another read it took with this one ([`together`]).
+    more: bool,
     request: QueuedRequest,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
@@ -1008,7 +1023,7 @@ fn depth_now() -> (usize, usize) {
 /// waiters, and then serves the next request. Without it the thread dies
 /// with the request still running: its status is never written and its
 /// staging never returned, and the title waits for it forever.
-fn serve(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
+fn serve(request: &Request, into: Option<&Destination>, span: Option<&together::Span>) -> Result<Served, HRESULT> {
     // `AssertUnwindSafe`: `execute` takes the request and destination by
     // shared reference and owns its buffers, which unwind with it; what it
     // shares (the file's handle list, stats cells, the destination guard) is
@@ -1019,7 +1034,7 @@ fn serve(request: &Request, into: Option<&Destination>) -> Result<Served, HRESUL
         if request.tag == tests_support::PANIC_TAG {
             panic!("injected decode panic");
         }
-        execute(request, into)
+        execute(request, into, span)
     });
     match std::panic::catch_unwind(run) {
         Ok(result) => result,
@@ -1128,9 +1143,12 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
     let large = std::thread::available_parallelism().map_or(4, |n| n.get()) > 16;
     let shielded = shield::on();
     let mut cores = ecores::Cores::new();
+    // The reads taken with the last one, still to be run, and the bytes they share ([`together`]).
+    let mut behind = VecDeque::new();
+    let mut span = None;
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start_for(burst, &scheduler.work) else {
+        let Some(mut job) = behind.pop_front().or_else(|| lanes.start_for(burst, &scheduler.work)) else {
             if current != rest {
                 // Not with the lanes held, and they are looked at again
                 // before the wait: a submit meanwhile wakes nobody. Where the
@@ -1147,6 +1165,11 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
             level::tests::note(level::tests::At::Locked);
             continue;
         };
+        if behind.is_empty() && span.is_none() && together::on() {
+            let all = lanes.start_behind(&mut job);
+            span = together::Span::of(&all);
+            behind = all.into();
+        }
         drop(lanes);
         let priority = if priorities() {
             let own = active_priority(BELOW_NORMAL, burst, job.boost, large, reader);
@@ -1167,7 +1190,10 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
         stats::started(job.queued);
         #[cfg(test)]
         level::tests::note(level::tests::At::Read);
-        let result = serve(&job.request, job.into.as_ref());
+        let result = serve(&job.request, job.into.as_ref(), span.as_ref());
+        if behind.is_empty() {
+            span = None;
+        }
         // Its read is over: up again, before the first of the locks that the
         // title and the frame wait for, and until it has let go of the last.
         if current < rest && set_worker_priority(rest) {
@@ -1213,6 +1239,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
             batches.say(past, ring_order);
             shield::say(past);
             ecores::say(past);
+            together::say(past);
             lanes = scheduler.lock();
         }
     }
@@ -1393,6 +1420,12 @@ impl Lanes {
             }
             bypass_id
         };
+        self.begin(id, turn)
+    }
+
+    /// Starts the first read of lane `id`; `turn`: the clock of the lane whose
+    /// turn it was, where that is another.
+    fn begin(&mut self, id: u64, turn: Option<u64>) -> Option<Job> {
         let waiting = if priorities() { self.lanes.values().map(|l| l.reads.len()).sum() } else { 0 };
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
@@ -1416,6 +1449,7 @@ impl Lanes {
             lane: id,
             seq,
             burst: false,
+            more: false,
             request,
             into,
             staging,
@@ -1432,7 +1466,7 @@ impl Lanes {
     /// Ends `job`'s run; whether it gave staging back (only then can a
     /// worker refused for staging take a read now, [`wakes_starved`]).
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) -> bool {
-        if !job.burst {
+        if !job.burst && !job.more {
             self.busy_primaries = self.busy_primaries.saturating_sub(1);
         }
         self.staged -= job.staging;
@@ -1963,8 +1997,8 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
 }
 
 /// Reads, inflates and/or unpacks, and writes one request; how it was
-/// served.
-fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
+/// served. `span`: what it shares with the reads started with it.
+fn execute(request: &Request, into: Option<&Destination>, span: Option<&together::Span>) -> Result<Served, HRESULT> {
     let _zone = leonida_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
@@ -2014,7 +2048,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // GPL-3.0 port (see docs/credits.md).
         if options & MEMORY_SOURCE == 0 && matches!(into, Some(Destination::Buffer(_))) {
             return into_destination(request, into, size, |out| {
-                read_into(request, out).map_err(|hr| fail(hr, "reading the plain source"))?;
+                read_into(request, out, span).map_err(|hr| fail(hr, "reading the plain source"))?;
                 Ok(size)
             })
             .map(|()| Served::Plain);
@@ -2023,13 +2057,13 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // the disk wait, and reports a write even if no bytes could be read.
         let bytes = if options & MEMORY_SOURCE == 0 {
             let mut data = vec![0; size];
-            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
+            read_into(request, &mut data, span).map_err(|hr| fail(hr, "reading the plain source"))?;
             Some(data)
         } else { None };
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 if let Some(data) = &bytes { out.copy_from_slice(data); }
-                else { read_into(request, out)?; }
+                else { read_into(request, out, None)?; }
                 Ok(size)
             })
         })
@@ -2055,7 +2089,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         let bytes = stored.bytes();
         if store::check() {
             let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc)
+            let n = unpacked_source(request, bc, None)
                 .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
                 .ok();
             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
@@ -2072,7 +2106,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         }
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc)?;
+    let source = unpacked_source(request, bc, span)?;
     if let Some(miss) = miss {
         let entry = miss.serve(request, source)?;
         return write_decoded(request, into, wanted, |out| entry.fill(request, out));
@@ -2143,8 +2177,8 @@ impl std::ops::Deref for SourceBytes<'_> {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes<'_>, HRESULT> {
-    let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
+fn unpacked_source<'a>(request: &'a Request, bc: u8, span: Option<&'a together::Span>) -> Result<SourceBytes<'a>, HRESULT> {
+    let source = read_source(request, span).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
         let mut packed = Scratch::intermediate(request.intermediate_size as usize)
             .map_err(|_| fail(request, E_OUTOFMEMORY, "allocating the first stage's output"))?;
@@ -2365,12 +2399,12 @@ pub(super) fn fast_bcpack() -> Option<&'static Fast> {
     .as_ref()
 }
 
-/// A compressed request's source: borrowed from memory, or read from the
-/// file.
+/// A compressed request's source: borrowed from memory or from what it shares
+/// with others (`span`), or read from the file.
 ///
 /// A range past the file's end fails before its buffer is made: the size is
 /// the title's word, up to 4 GB.
-fn read_source(request: &Request) -> Result<SourceBytes<'_>, HRESULT> {
+fn read_source<'a>(request: &'a Request, span: Option<&'a together::Span>) -> Result<SourceBytes<'a>, HRESULT> {
     let _zone = leonida_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
@@ -2384,15 +2418,25 @@ fn read_source(request: &Request) -> Result<SourceBytes<'_>, HRESULT> {
     if length.is_some_and(|length| request.offset.checked_add(size as u64).is_none_or(|end| end > length)) {
         return Err(END_OF_FILE);
     }
+    if let Some(bytes) = span.and_then(|span| stats::timed(Phase::Read, || span.bytes(request))) {
+        return Ok(SourceBytes::Memory(bytes));
+    }
     let mut bytes = Scratch::read(size).map_err(|_| E_OUTOFMEMORY)?;
-    read_into(request, &mut bytes)?;
+    read_into(request, &mut bytes, None)?;
     Ok(SourceBytes::Buffered(bytes))
 }
 
-/// Fills `out` (the source size) from the request's file or memory.
-fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+/// Fills `out` (the source size) from the request's file or memory, or from what
+/// it shares with others (`span`).
+fn read_into(request: &Request, out: &mut [u8], span: Option<&together::Span>) -> Result<(), HRESULT> {
     let _zone = leonida_tracy::zone!("dstorage: read");
-    stats::timed(Phase::Read, || read_from(request, out))
+    stats::timed(Phase::Read, || match span.and_then(|span| span.bytes(request)) {
+        Some(bytes) => {
+            out.copy_from_slice(bytes);
+            Ok(())
+        }
+        None => read_from(request, out),
+    })
 }
 
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
@@ -2404,13 +2448,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     // SAFETY: a file object we created; `QueuedRequest` holds a reference on
     // it until the request finishes.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
-    let reader = state.reader();
-    let file = reader.as_ref().unwrap_or(&state.file);
-    let read = read_exact_at(file, out, request.offset).map_err(|(_, hr)| hr);
-    if let Some(reader) = reader {
-        state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
-    }
-    read
+    state.read_at(out, request.offset)
 }
 
 /// Gives back the memory held to save work, where Windows has none left for
@@ -3440,6 +3478,7 @@ mod queue_tests {
 
     include!("dstorage/submit_bench.rs");
     include!("dstorage/ring_tests.rs");
+    include!("dstorage/together_tests.rs");
 
     /// A panic while decoding fails that request alone: it is reported as an
     /// error, its staging and running slot come back, and the next request
@@ -3456,7 +3495,7 @@ mod queue_tests {
 
         let first = lanes.start().expect("first request starts");
         assert!(lanes.staged > 0 && first.staging > 0);
-        let result = serve(&first.request, first.into.as_ref());
+        let result = serve(&first.request, first.into.as_ref(), None);
         assert_eq!(result.err(), Some(E_FAIL));
         lanes.finish(&first, result.map(drop));
         assert_eq!(lanes.staged, 0);
@@ -3468,7 +3507,7 @@ mod queue_tests {
         // (no source or destination: the plain error of `execute`).
         let second = lanes.start().expect("the next request starts");
         assert_eq!(second.seq, first.seq + 1);
-        let result = serve(&second.request, second.into.as_ref());
+        let result = serve(&second.request, second.into.as_ref(), None);
         assert_eq!(result.err(), Some(E_INVALIDARG));
         lanes.finish(&second, result.map(drop));
         assert_eq!(lanes.staged, 0);
@@ -3481,8 +3520,8 @@ mod queue_tests {
         for options in [0, ZLIB, PAGE_DESTINATION, 1 << 40] {
             let request = test_req(64, options);
             assert_eq!(
-                serve(&request, None).err(),
-                execute(&request, None).err(),
+                serve(&request, None, None).err(),
+                execute(&request, None, None).err(),
                 "options {options:#x}"
             );
         }
@@ -3891,7 +3930,7 @@ mod queue_tests {
             unsafe { std::ptr::write_bytes(ptr, 0x5A, 64) };
             let into = leonida_gpu::mips::destination(ptr as usize, 64);
             assert!(matches!(into, Destination::Buffer(_)));
-            let result = execute(&request(offset, source_size, ptr), Some(&into));
+            let result = execute(&request(offset, source_size, ptr), Some(&into), None);
             let Destination::Buffer(hold) = &into else { unreachable!() };
             // SAFETY: as above.
             let bytes = unsafe { std::slice::from_raw_parts(ptr, 64) };
