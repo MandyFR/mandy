@@ -42,7 +42,7 @@ pub(crate) struct Program {
 /// The program that adds up how much of the picture is how bright, from which the exposure is measured. The engine clears its two buffers with one dispatch
 /// and adds to them with the next, and says no barrier between the two. A console runs them one behind the other all the same; Direct3D promises that
 /// on no card. Where they ran side by side the exposure ran away, and everything but the interface was white, mostly from a cut of the camera on. So a
-/// wait stands there on every card. (The usual engine has it on Intel's, where this was seen.)
+/// wait stands there on every card, as in the usual engine. (It was seen on Intel's.)
 const ADDS_UP: u64 = 0x214c_ae4f_6e1e_f745;
 /// The one that measures the exposure from them: Intel's newer cards stopped there with the engine's own barrier, which names nobody who waits.
 const MEASURES: u64 = 0xe622_b718_b6d9_b057;
