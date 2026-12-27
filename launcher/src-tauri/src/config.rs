@@ -926,6 +926,13 @@ fn search_roots() -> Vec<PathBuf> {
             }
         }
     }
+    // Drives mounted anywhere else (`/data`), each once.
+    #[cfg(target_os = "linux")]
+    for drive in crate::linux::other_drives() {
+        if !roots.contains(&drive) {
+            roots.push(drive);
+        }
+    }
     roots
 }
 

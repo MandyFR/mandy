@@ -84,6 +84,7 @@ pub mod tableslots;
 pub mod bvh;
 mod d3d12_runtime;
 mod driverthreads;
+mod driverwork;
 pub mod dlss;
 pub mod dlssfg;
 /// DLSS Neural Rendering (DLSS 5) over the upscaled picture, where asked for.
@@ -130,6 +131,7 @@ pub mod descriptor;
 pub mod device;
 mod draw;
 mod drivercache;
+mod emptypages;
 pub mod disk;
 pub mod ending;
 mod deferrec;
@@ -187,6 +189,7 @@ mod fgclock;
 mod longsession;
 mod lostbefore;
 mod low_commit;
+pub use low_commit::ask as ask_memory_warning;
 #[cfg(windows)]
 pub mod nvprofile;
 pub mod object;

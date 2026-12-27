@@ -283,8 +283,10 @@ fn run(to: Option<usize>, allowed: usize) {
     let mut compilers = Compilers::default();
     let begun = Instant::now();
     let (mut look, mut line) = (begun, begun + MINUTE);
+    let mut work = crate::driverwork::Work::begun();
     loop {
         let now = Instant::now();
+        work.look(now);
         if now >= look {
             compilers.look();
             look = now + LOOKS[usize::from(now - begun >= EARLY)];
@@ -307,7 +309,7 @@ fn run(to: Option<usize>, allowed: usize) {
                 tracing::info!("{line} (LEONIDA_DRIVER_THREADS_ASIDE)");
             }
         }
-        std::thread::sleep(if by_turns { TURN } else { look.min(line).saturating_duration_since(now) });
+        std::thread::sleep(if by_turns { TURN } else { look.min(line).saturating_duration_since(now).min(crate::driverwork::EVERY) });
     }
 }
 

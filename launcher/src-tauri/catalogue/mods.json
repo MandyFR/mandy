@@ -112,6 +112,14 @@
       "settings": [
         { "to": "palmline/settings.txt", "text": "# Written by Mandy's launcher: F8, F6 and F5 are keys of Mandy. F9 opens it, F10 acts on a prompt, Delete is its first person.\nkey_open=78\nkey_act=79\nkey_fp=2e\n" }
       ],
+      "caution": {
+        "en": "With this version, the game can close while it loads. If it does, turn Palmline off.",
+        "fr": "Avec cette version, le jeu peut se fermer pendant le chargement. Si ça arrive, éteins Palmline.",
+        "de": "Mit dieser Version kann sich das Spiel beim Laden schließen. Schalten Sie Palmline dann aus.",
+        "es": "Con esta versión, el juego puede cerrarse mientras carga. Si ocurre, desactiva Palmline.",
+        "pt": "Com esta versão, o jogo pode fechar durante o carregamento. Se acontecer, desative o Palmline.",
+        "ru": "С этой версией игра может закрыться во время загрузки. Если это случилось, выключите Palmline."
+      },
       "assets": [
         {
           "name": "palmline.dll",

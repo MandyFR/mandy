@@ -27,6 +27,13 @@ bool keeps_it_packed()
 // The largest half: what is given for a ray that found nothing.
 static const float FAR = 65504.0;
 
+// A sample's light: none where it is no number or below 0. An infinite one is a very bright one and stays the brightest
+// there is; taken for none, it was a black spot in the middle of a bright reflection.
+float3 light_of(float3 kept)
+{
+    return min(max(kept, 0.0), FAR);
+}
+
 // The title's light in 32 bits: nine of each colour and a shared exponent, as its own programs round it.
 uint packed_light(float3 light)
 {

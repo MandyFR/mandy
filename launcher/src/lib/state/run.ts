@@ -28,6 +28,8 @@ export type RunState =
       playedSecs: number | null
       /** The mods the game had loaded, when it had any. */
       mods?: string[]
+      /** The mod whose code is among the calls it stopped in. */
+      modAtFault?: string
       /** A report on it can be sent to the team. */
       reportable?: true
       /** What the game itself gave up with, when it said it. */
@@ -122,6 +124,7 @@ function reduceStatus(state: RunState, status: ProcessStatus): RunState {
           message: status.message,
           playedSecs: status.playedSecs,
           ...(status.mods?.length ? { mods: status.mods } : {}),
+          ...(status.modAtFault ? { modAtFault: status.modAtFault } : {}),
           ...(status.reportable ? { reportable: true as const } : {}),
           ...(status.said ? { said: status.said } : {}),
           ...(status.removed ? { removed: status.removed } : {}),
