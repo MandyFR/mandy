@@ -179,6 +179,19 @@ fn twin_format(format: u32, plane: u32) -> u32 {
 }
 
 impl Tex {
+    /// Something is written into it or copied out of it from here on ([`stale`]).
+    #[inline]
+    pub(super) fn touch(&self) {
+        if self.used.again() {
+            stale::count(&self.memory(), false);
+        }
+    }
+
+    /// All that has memory of its own.
+    fn memory(&self) -> Vec<&ID3D12Resource> {
+        std::iter::once(&self.resource).chain(self.twins.iter().flatten()).collect()
+    }
+
     pub(crate) fn depth(&self) -> bool {
         self.flags & DEPTH != 0
     }
@@ -869,31 +882,43 @@ impl Textures {
         self.tell_of_many(done.iter().map(|g| g.tex.bytes).sum());
         // (Freed outside the lock.)
         drop(done);
-        stale::frame();
+        if let Some(now) = stale::frame() {
+            self.put_behind(now);
+        }
+    }
+
+    /// What is no part of the picture any more counts least when the card is full ([`stale`]).
+    fn put_behind(&self, now: u32) {
+        static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ASKED.get_or_init(|| std::env::var("LEONIDA_NATIVE_OVER_GOES_FIRST").map_or(true, |v| v.trim() != "0")) {
+            return;
+        }
+        let all = self.all();
+        let over = stale::over_with(&lies(&all), now);
+        let these: Vec<&Arc<Tex>> = all.iter().zip(&over).filter(|((_, t), over)| **over && t.used.goes_first()).map(|((_, t), _)| t).collect();
+        stale::count(&these.iter().flat_map(|t| t.memory()).collect::<Vec<_>>(), true);
+        // (Something may have been done with one just now, before it counted least.)
+        these.iter().filter(|t| now.saturating_sub(t.used.last()) < stale::OLD_PICTURE).for_each(|t| t.touch());
     }
 
     /// Those nobody wrote for long, for the log: which sizes have most of it, and how much is surely no part of the picture any more ([`stale`]).
     fn old_ones(&self) -> String {
         let all = self.all();
         let now = all.iter().map(|(_, t)| t.used.last()).max().unwrap_or(0);
-        let lies: Vec<stale::Lies> = all
-            .iter()
-            .map(|(object, t)| {
-                // (No memory lies this low: a test's texture, which stands for no object.)
-                let (at, bytes) = match (*object >= 0x1_0000).then(|| resources::what(*object)).flatten() {
-                    Some(What::Texture { desc, address }) => (address, sizes::of(&desc).map_or(0, |s| s.bytes)),
-                    _ => (0, 0),
-                };
-                stale::Lies { at, bytes, size: [t.title.width, t.title.height.into()], last: t.used.last() }
-            })
-            .collect();
+        let over_with = stale::over_with(&lies(&all), now);
         let mut kinds: Vec<([u64; 4], u64, u64)> = Vec::new();
-        let (mut old, mut over) = ([0; 2], [0; 2]);
-        for ((_, t), over_with) in all.iter().zip(stale::over_with(&lies, now)).filter(|((_, t), _)| stale::is_old(t.used.last(), now)) {
-            old = [old[0] + 1, old[1] + t.bytes];
+        let (mut old, mut over, mut least) = ([0; 2], [0; 2], 0);
+        for ((_, t), over_with) in all.iter().zip(over_with) {
             if over_with {
                 over = [over[0] + 1, over[1] + t.bytes];
             }
+            if t.used.is_least() {
+                least += t.bytes;
+            }
+            if !stale::is_old(t.used.last(), now) {
+                continue;
+            }
+            old = [old[0] + 1, old[1] + t.bytes];
             let kind = [t.title.width, t.title.height.into(), t.title.depth.into(), t.title.format.into()];
             match kinds.iter_mut().find(|(k, ..)| *k == kind) {
                 Some((_, n, bytes)) => (*n, *bytes) = (*n + 1, *bytes + t.bytes),
@@ -902,7 +927,7 @@ impl Textures {
         }
         kinds.sort_by_key(|&(_, _, bytes)| std::cmp::Reverse(bytes));
         let most: Vec<String> = kinds.iter().take(8).map(|([w, h, d, f], n, bytes)| format!("{n}x {w}x{h}x{d} f{f} {}", bytes >> 20)).collect();
-        format!("; {} with {} MiB nobody wrote for {} frames ({}), {} of them with {} MiB are surely over with", old[0], old[1] >> 20, stale::OLD, most.join(", "), over[0], over[1] >> 20)
+        format!("; {} with {} MiB nobody wrote for {} frames ({}); {} with {} MiB are surely over with, {} MiB go first when the card is full", old[0], old[1] >> 20, stale::OLD, most.join(", "), over[0], over[1] >> 20, least >> 20)
     }
 
     /// The log hears of a frame in which the game made its pictures anew (after some of its settings changed): both the old and the new ones take
@@ -956,6 +981,20 @@ pub(crate) fn as_desc<T, const N: usize>(words: &[u32; N]) -> T {
     assert!(size_of::<T>() <= size_of::<[u32; N]>());
     // SAFETY: the D3D12 view descriptions are plain words in this order (`decode`'s test holds the layout to it).
     unsafe { words.as_ptr().cast::<T>().read_unaligned() }
+}
+
+/// Where these lie in the engine's memory, how large they are, and when each was last written.
+fn lies(all: &[(usize, Arc<Tex>)]) -> Vec<stale::Lies> {
+    all.iter()
+        .map(|(object, t)| {
+            // (No memory lies this low: a test's texture, which stands for no object.)
+            let (at, bytes) = match (*object >= 0x1_0000).then(|| resources::what(*object)).flatten() {
+                Some(What::Texture { desc, address }) => (address, sizes::of(&desc).map_or(0, |s| s.bytes)),
+                _ => (0, 0),
+            };
+            stale::Lies { at, bytes, size: [t.title.width, t.title.height.into()], last: t.used.last() }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1037,9 +1076,17 @@ mod tests {
         [&old, &depth, &map].iter().for_each(|t| t.used.was(1));
         (0..8).for_each(|n| frame(0x400 + n, 28, TARGET).used.was(now));
         let line = all.line();
-        assert!(line.contains("; 3 with ") && line.contains("1x 1280x720x1 f28 ") && line.contains(", 2 of them with "), "{line}");
+        assert!(line.contains("; 3 with ") && line.contains("1x 1280x720x1 f28 ") && line.contains("; 2 with ") && line.contains(", 0 MiB go first"), "{line}");
+        all.put_behind(now);
+        assert_eq!([&old, &depth, &map].map(|t| t.used.is_least()), [true, true, false]);
+        assert!(!all.line().contains(", 0 MiB go first"));
+        old.touch();
         old.used.was(now);
-        assert!(all.line().contains(", 1 of them with "));
+        all.put_behind(now + 1);
+        assert_eq!([&old, &depth].map(|t| t.used.is_least()), [false, true]);
+        assert!(all.line().contains("; 1 with "));
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
     }
 
     /// Every kind of texture the game draws into, made on the card, with views of every kind made of it: the debug layer has no word

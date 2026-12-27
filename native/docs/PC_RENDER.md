@@ -310,9 +310,12 @@ players their number grows (1268 MiB after five minutes, 1794 after 95 on a card
 3,600 frames and which sizes have most of it (`stale.rs`), and how much is surely over with: another one was written since in the same memory of the engine's,
 or it is as large as the pictures of a frame and none of them. The others may be read without being written, as maps of shadows are.
 
-Nothing is done about them so far. With one player long frames became more the fuller the card was (0.3 in five seconds at nine tenths of its limit, 2.6 above
-it); with another neither they nor the time for a frame did, up to 1.08 of it. To let these textures count least for Windows (`SetResidencyPriority`) is
-written and tried in tests (tag `wip-stale`), and waits for a log that shows how much there is of them.
+Some starts keep a second set of the frame's pictures that was drawn into in one frame of loading: 250 MiB at 2560x1440, 500 at 3840x2160 (measured by
+Baphomet's agent, six short starts; at 3840x2160 the three starts that had it were the slow ones).
+
+What is surely over with counts least for Windows (`SetResidencyPriority`), so it leaves a full card before the files' textures do; a picture of the frame's
+size after 1,200 frames, others after 3,600. (Sizes are compared rounded up to 32: the second set is 3840x2176 beside a frame of 3840x2160.) It counts as before as soon as something is done with it. With room on the card nothing changes. What it gives in
+the game is not measured.
 
 ## The files' textures
 
