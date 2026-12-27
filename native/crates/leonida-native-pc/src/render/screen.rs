@@ -248,6 +248,8 @@ impl State {
         let meant = canvas::meant_for(size);
         let canvas = Canvas::of(canvas::on_screen(meant, window::screens_size()), self.inside);
         let picture_is = size;
+        let kept = self.chain.as_ref().filter(|c| c.through && streamline::keeps_buffers()).map(|c| c.size);
+        let canvas = kept.map_or(canvas, |size| canvas.within(size));
         let size = canvas.size;
         if self.chain.as_ref().is_some_and(|c| c.through) && streamline::is_over() {
             // (A window has one set of buffers at a time: these go first.)
@@ -331,12 +333,15 @@ impl State {
             let (texture, format_of_it) = (&picture.resource, format);
             let turned = if gathers {
                 let of = warp::Picture { texture, size: picture_is, format: format_of_it };
-                let turned = self.warp.before_streamline(&self.device, &list, of, inputs.as_ref(), size, &mut flight.keeps);
+                let turned = self.warp.before_streamline(&self.device, &list, of, inputs.as_ref(), canvas.is_filled().then_some(size), &mut flight.keeps);
                 turned.map(|(texture, said)| {
                     field = Some(said);
                     texture
                 })
             } else if self.generated.on() {
+                None
+            } else if intels_takes(intels, generate::asked()) {
+                self.warp.aside();
                 None
             } else {
                 self.warp.shows(&self.device, &list, warp::Picture { texture, size: picture_is, format: format_of_it }, &mut flight.keeps)
@@ -443,7 +448,8 @@ impl State {
 
     /// The window has a queue of its own for as long as we make pictures. Its buffers belong to one queue, so they are made anew when that changes.
     fn has_front(&mut self) -> Result<(), String> {
-        let through = self.chain.as_ref().is_some_and(|c| c.through) || self.chain.is_none() && streamline::live();
+        // (Before the first buffers too: they are going to be Streamline's. With a queue of ours for them they were made anew one frame later.)
+        let through = self.chain.as_ref().is_some_and(|c| c.through) || self.chain.is_none() && streamline::has_reflex();
         // (Not for every film without generated pictures.)
         let wanted = !through && generate::wanted().is_ok_and(|each| each > 0 || self.front.is_some() && generate::stands().0 > 0);
         if wanted == self.front.is_some() {
@@ -497,6 +503,12 @@ impl State {
         // SAFETY: a plain question.
         Ok((plain.texture.clone(), unsafe { plain.views.GetCPUDescriptorHandleForHeapStart() }))
     }
+}
+
+/// Whether what was gathered of a frame is Intel's: its buffers are the window's (`intels`) and so many pictures are `asked` for. A frame has it once,
+/// and Frame Warp, which came first, left XeSS without: it was on, and made nothing.
+fn intels_takes(intels: bool, asked: u32) -> bool {
+    intels && asked > 0
 }
 
 /// Our own picture is drawn into, or at home again.
@@ -1327,11 +1339,12 @@ impl Pass {
                 what |= COVERED | if bright && !over.bright { OVER_IS_PLAIN } else { 0 };
             }
             let size = canvas.picture;
-            let own = laid.over.as_ref().map_or(size, |over| {
+            // (By the picture's own shape: the window may stretch the buffer.)
+            let own = laid.over.as_ref().map_or(picture, |over| {
                 let desc = over.texture.GetDesc();
                 [desc.Width as u32, desc.Height]
             });
-            let places = wanted.places(size, own);
+            let places = wanted.places(picture, own);
             if shown {
                 leonida_native_input::interface_at(canvas.interface(places[0]));
             }
@@ -1339,7 +1352,7 @@ impl Pass {
             let [left, top] = canvas.at.map(|n| (n as f32).to_bits());
             // (Only beside an interface there is something to make black.)
             let beside = if places[0] < 1.0 && laid.over.is_some() { canvas::beside() } else { 0.0 };
-            let by = picture[0] as f32 / size[0] as f32;
+            let [across, down] = [0, 1].map(|i| (picture[i] as f32 / size[i] as f32).to_bits());
             let [width, height] = size.map(|n| (n as f32).to_bits());
             let [red, green, blue] = wanted.tint(bright).map(f32::to_bits);
             let lift = wanted.lift.to_bits();
@@ -1348,7 +1361,7 @@ impl Pass {
                 slot, slot + 1, what, laid.white.to_bits(),
                 width, height, wanted.times().to_bits(), fit,
                 radar, edge, left, top,
-                by.to_bits(), beside.to_bits(), lift, 0,
+                across, beside.to_bits(), lift, down,
                 red, green, blue,
             ];
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);

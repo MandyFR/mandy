@@ -9,7 +9,11 @@ pub(in super::super) fn in_front() {
     IN_FRONT.store(true, Relaxed);
 }
 
-const PLAIN: Start = Start { wish: Wish::Auto, nvidia: true, card: Arch::Blackwell, wine: false, generates: true, upscaled: true, warp: false, unfinished: false };
+pub(in super::super) fn unlock(file: &Path) -> Result<(), String> {
+    super::unlock(file).inspect(|()| UNLOCKED.store(true, Relaxed))
+}
+
+const PLAIN: Start = Start { wish: Wish::Auto, nvidia: true, card: Arch::Blackwell, wine: false, generates: true, upscaled: true, warp: false, unlocked: false, unfinished: false };
 
 #[test]
 fn the_row_says_who() {
@@ -69,6 +73,46 @@ fn by_itself_it_is_streamline_on_cards_that_have_it() {
     ] {
         assert!(stays_out(&start).is_some(), "{start:?}");
     }
+}
+
+/// In a window of another shape, with Frame Warp on, an RTX 30 lost its generated pictures for the rest of the run.
+#[test]
+fn bars_with_frame_warp_go_to_ours_only_where_ours_makes_pictures() {
+    assert!(leaves_to_ours(true, true, false));
+    assert!(!leaves_to_ours(true, true, true));
+    assert!(!leaves_to_ours(false, true, false) && !leaves_to_ours(true, false, false));
+}
+
+#[test]
+fn an_older_card_has_it_with_mfg_unlocker() {
+    let older = Start { card: Arch::AmpereTuring, unlocked: true, ..PLAIN };
+    // There is no other way to DLSS's pictures on it, so what else speaks for ours does not.
+    for start in [older, Start { wine: true, ..older }, Start { warp: true, ..older }, Start { wish: Wish::Streamline, ..older }] {
+        assert_eq!(stays_out(&start), None, "{start:?}");
+    }
+    for start in [
+        Start { unlocked: false, ..older },
+        Start { wish: Wish::Own, ..older },
+        Start { generates: false, ..older },
+        Start { upscaled: false, ..older },
+        Start { unfinished: true, ..older },
+    ] {
+        assert!(stays_out(&start).is_some(), "{start:?}");
+    }
+}
+
+#[test]
+fn mfg_unlocker_is_the_file_the_launcher_names_or_the_one_in_its_folder() {
+    let home = std::env::temp_dir().join(format!("leonida-unlocker-{}", std::process::id()));
+    let file = home.join("mfg").join("MFGUnlocker.dll");
+    std::fs::create_dir_all(home.join("mfg")).unwrap();
+    let is = |said: &str| unlocker(Some(said.as_ref()), Some(&home));
+    assert_eq!(is("1"), None, "it is not there");
+    std::fs::write(&file, b"MZ").unwrap();
+    assert_eq!([is("1"), is(" On "), is(&file.to_string_lossy())], [const { None::<PathBuf> }; 3].map(|_| Some(file.clone())));
+    assert_eq!([is(""), is("0"), is("off"), is(&home.join("other.dll").to_string_lossy())], [const { None::<PathBuf> }; 4]);
+    assert_eq!(unlocker(None, Some(&home)), None);
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
