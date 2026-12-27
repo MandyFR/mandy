@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::{Interface, PCSTR};
 
-use super::{crash, cvv, driver_profile, renewed, sampler_places, streamline};
+use super::{crash, crawl, cvv, driver_profile, renewed, sampler_places, streamline};
 use crate::d3d::err;
 
 /// What this renderer cannot do without, as far as a device says it can.
@@ -442,13 +442,18 @@ pub(super) fn make() -> Result<(), String> {
                 continue;
             }
         };
+        // SAFETY: a plain query.
+        let driver = unsafe { card.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0) as u64;
+        let version = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect::<Vec<_>>().join(".");
+        crawl::before(&name, &version);
         let can = Can::of(&device, said.VendorId);
+        crawl::chosen(can.in_place);
         let lacks = can.lacks();
         if !lacks.is_empty() {
             refused.push(format!("{name} does not have {}", lacks.join(", ")));
             continue;
         }
-        if !can.in_place {
+        if !can.in_place && !crawl::by_copies() {
             tracing::warn!(
                 "PC renderer: the processor cannot write {name}'s memory in place (is Resizable BAR on in the computer's firmware?): what it writes goes there \
                  by copies, and small things are read over the bus, which is slower{}",
@@ -461,17 +466,15 @@ pub(super) fn make() -> Result<(), String> {
         // (Before anything else is made with the device.)
         let samplers = sampler_places::take(&device)?;
         // SAFETY: plain creations and queries.
-        let (graphics, driver) = unsafe {
-            let graphics: ID3D12CommandQueue = match streamline::device_made(&device) {
+        let graphics: ID3D12CommandQueue = unsafe {
+            match streamline::device_made(&device) {
                 Some(queue) => queue,
                 None => device
                     .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
                     .map_err(err("the queue for graphics"))?,
-            };
-            (graphics, card.CheckInterfaceSupport(&IDXGIDevice::IID).unwrap_or(0) as u64)
+            }
         };
-        let version: Vec<_> = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect();
-        tracing::info!("PC renderer: the card: {name}, {} MiB, driver {}; {can:x?}", said.DedicatedVideoMemory >> 20, version.join("."));
+        tracing::info!("PC renderer: the card: {name}, {} MiB, driver {version}; {can:x?}", said.DedicatedVideoMemory >> 20);
         renewed::drawn_with(said.VendorId, crate::panels::on_wine());
         if let Some(kind) = *RADEON.get_or_init(|| Radeon::of(said.VendorId, said.DeviceId)) {
             tracing::info!("PC renderer: one of AMD's cards ({kind:?}, {:#06x}): made for with the care its driver wants", said.DeviceId);

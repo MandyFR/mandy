@@ -306,6 +306,7 @@ pub fn load(path: PathBuf, mandys: &[(&'static str, &'static str)], turns_off: i
     let mut opts = options(&path, &file);
     follow(&mut opts, mandys);
     let turned_off = without_what_lost_the_card(&path, &mut opts, turns_off);
+    crate::render::crawl::beside(&path);
     // (Under Wine the record has nothing in it, and each draw takes four times as long.)
     if watched_start(&path) && !crate::panels::on_wine() {
         crate::render::watch_the_card();

@@ -2,7 +2,8 @@
 //! draws too). `LEONIDA_NATIVE_RENDER_TIMES_NAMED=<n>`: so many kinds are named.
 //!
 //! Without the variable a few frames in some minutes are looked at ([`EVERY`], [`LOOKED_AT`]), and the log has a line of each time: a player's frames that
-//! take longer after an hour can be held against those before. Between them there are no timestamps. (`LEONIDA_NATIVE_RENDER_TIMES=0`: none at all.)
+//! take longer after an hour can be held against those before. A few are looked at as well once frames stay slow ([`SLOW`]): a PC with half a frame a
+//! second never came to the next time. Between them there are no timestamps. (`LEONIDA_NATIVE_RENDER_TIMES=0`: none at all.)
 //!
 //! A list takes a timestamp of the card's wherever the kind of its work changes, and one at its end. When the card is through with it
 //! ([`super::submit`] knows), the time between two of them is added to what the work was. Nothing waits for a timestamp. Work of two kinds that
@@ -11,6 +12,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -30,6 +32,12 @@ const NAMED: [usize; 2] = [36, 14];
 const EVERY: u64 = 3600;
 const LOOKED_AT: u64 = 8;
 const LATER: u64 = 12;
+/// So many frames in a row of at least this length are looked at too, and then none for that reason for so long. (One of a second or more counts for
+/// four: nobody waits for twenty of those.)
+const SLOW: Duration = Duration::from_millis(150);
+const CRAWLS: Duration = Duration::from_secs(1);
+const IN_A_ROW: u32 = 20;
+const REST: Duration = Duration::from_secs(300);
 /// The same three for that. (Room for the longest lists here too: 4 MiB with the lists' number.)
 const MARKS_THEN: usize = 1024;
 const LISTS_THEN: usize = 512;
@@ -159,9 +167,16 @@ impl Clock {
 
     /// What was looked at is over and done with: neither its sums nor its names (textures get other numbers) are for the next time.
     fn brief(&self) -> String {
+        super::crawl::took(self.worked());
         let line = self.line();
         lock(&self.names).clear();
         line
+    }
+
+    /// How many milliseconds of a frame the card worked on the graphics queue, since the last report.
+    fn worked(&self) -> f64 {
+        let s = lock(&self.sums);
+        s.queues[0].busy as f64 / self.rate / s.frames.max(1) as f64
     }
 
     /// The time since the last report, per frame.
@@ -292,28 +307,63 @@ enum Then {
     Says,
 }
 
-fn then(frame: u64) -> Then {
-    const LAST: u64 = LOOKED_AT;
-    const SAYS: u64 = LOOKED_AT + LATER;
-    match frame % EVERY {
-        // (None in the first minutes: the game loads.)
-        _ if frame < EVERY => Then::Nothing,
-        0 => Then::Begins,
-        n @ 1..=LAST => Then::Seen(n == LAST),
-        SAYS => Then::Says,
-        _ => Then::Nothing,
+/// Which frames are looked at.
+struct Looks {
+    frame: u64,
+    /// The frame the look that is under way began with.
+    from: Option<u64>,
+    /// Slow frames in a row up to now.
+    slow: u32,
+    /// None is begun for slow frames until this is over.
+    rest: Duration,
+}
+
+impl Looks {
+    const NEW: Looks = Looks { frame: 0, from: None, slow: 0, rest: Duration::ZERO };
+
+    /// A frame is over that took so long.
+    fn then(&mut self, took: Duration) -> Then {
+        let frame = self.frame;
+        self.frame += 1;
+        self.rest = self.rest.saturating_sub(took);
+        self.slow = if took >= SLOW { self.slow.saturating_add(if took >= CRAWLS { 4 } else { 1 }) } else { 0 };
+        if let Some(from) = self.from {
+            return match frame - from {
+                n if n <= LOOKED_AT => Then::Seen(n == LOOKED_AT),
+                n if n < LOOKED_AT + LATER => Then::Nothing,
+                _ => {
+                    self.from = None;
+                    Then::Says
+                }
+            };
+        }
+        let slow = self.slow >= IN_A_ROW && self.rest.is_zero();
+        if slow {
+            self.rest = REST;
+        }
+        // (None of the others in the first minutes: the game loads.)
+        if slow || frame >= EVERY && frame.is_multiple_of(EVERY) {
+            self.from = Some(frame);
+            return Then::Begins;
+        }
+        Then::Nothing
     }
 }
 
 /// A frame is over. A line for the log, if frames were looked at and the card is through with them.
 pub(crate) fn frame() -> Option<String> {
-    static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LOOKS: Mutex<(Looks, Option<Instant>)> = Mutex::new((Looks::NEW, None));
     let clock = there()?;
     if wanted() > 0 {
         clock.frame();
         return None;
     }
-    match then(FRAME.fetch_add(1, Relaxed)) {
+    let then = {
+        let (looks, before) = &mut *lock(&LOOKS);
+        let now = Instant::now();
+        looks.then(before.replace(now).map_or(Duration::ZERO, |before| now - before))
+    };
+    match then {
         Then::Nothing => {}
         Then::Begins => ON.store(true, Relaxed),
         Then::Seen(last) => {
@@ -380,12 +430,36 @@ mod tests {
 
     #[test]
     fn a_few_frames_are_looked_at_now_and_then_and_never_the_first() {
-        let all: Vec<(u64, Then)> = (0..3 * EVERY).map(|n| (n, then(n))).filter(|(_, t)| *t != Then::Nothing).collect();
+        let mut looks = Looks::NEW;
+        let all: Vec<(u64, Then)> = (0..3 * EVERY).map(|n| (n, looks.then(Duration::from_millis(16)))).filter(|(_, t)| *t != Then::Nothing).collect();
         let one = |from: u64| {
             let seen = (1..=LOOKED_AT).map(move |n| (from + n, Then::Seen(n == LOOKED_AT)));
             std::iter::once((from, Then::Begins)).chain(seen).chain([(from + LOOKED_AT + LATER, Then::Says)])
         };
         assert_eq!(all, one(EVERY).chain(one(2 * EVERY)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn frames_that_stay_slow_are_looked_at_too_and_not_again_at_once() {
+        let mut looks = Looks::NEW;
+        let mut begun = |ms: &[u64]| ms.iter().map(|&ms| looks.then(Duration::from_millis(ms))).filter(|t| *t == Then::Begins).count();
+        // A few long ones among others say nothing, however long.
+        assert_eq!(begun(&[16, 900, 900, 16, 900, 16].repeat(50)), 0);
+        assert_eq!(begun(&[900; 19]), 0);
+        assert_eq!(begun(&[900; 1]), 1);
+        assert_eq!(begun(&[1500; 199]), 0);
+        assert_eq!(begun(&[1500; 1]), 1);
+        // Five of a second and more are enough.
+        let mut looks = Looks::NEW;
+        assert_eq!((0..5).map(|_| looks.then(Duration::from_millis(1900))).position(|t| t == Then::Begins), Some(4));
+    }
+
+    #[test]
+    fn a_look_at_slow_frames_ends_as_the_others_do() {
+        let mut looks = Looks::NEW;
+        let of: Vec<Then> = (0..60).map(|_| looks.then(SLOW)).filter(|t| *t != Then::Nothing).collect();
+        assert_eq!(of.len() as u64, LOOKED_AT + 2);
+        assert_eq!((of[0], of[LOOKED_AT as usize], of[LOOKED_AT as usize + 1]), (Then::Begins, Then::Seen(true), Then::Says));
     }
 
     /// A list that was not begun with a mark, one with more kinds than there is room for, and one of a number beyond the room, for a few frames alone.

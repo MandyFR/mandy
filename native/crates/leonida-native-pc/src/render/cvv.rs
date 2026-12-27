@@ -96,6 +96,9 @@ pub(super) fn by_windows(device: &ID3D12Device) -> bool {
     if *TAKEN.get_or_init(|| std::env::var("LEONIDA_NATIVE_RENDER_GPU_UPLOAD").is_ok_and(|v| matches!(v.trim(), "0" | "off"))) {
         return false;
     }
+    if super::crawl::by_copies() {
+        return false;
+    }
     let mut said = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
     // SAFETY: a plain query into our own structure.
     let known = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, (&raw mut said).cast(), size_of_val(&said) as u32) };
@@ -110,7 +113,8 @@ pub(super) fn there(device: &ID3D12Device, vendor: u32) -> bool {
         }
         return true;
     }
-    if vendor != NVIDIA || !ASKED.load(Relaxed) {
+    // (The driver's own lie in the same memory.)
+    if vendor != NVIDIA || !ASKED.load(Relaxed) || super::crawl::by_copies() {
         return false;
     }
     match seen(device) {
