@@ -2044,6 +2044,51 @@ mod gpu {
         }
     }
 
+    /// A lifted limit (`lifted_limits`): what is within it goes as before, what is over it is no longer left out and gets
+    /// the entry's results. Where a compare can run without the limit's, nothing is lifted.
+    #[test]
+    fn what_is_over_a_lifted_limit_is_not_left_out() {
+        use super::super::lifted_limits::{Lifted, TEST};
+        // v[vdst] = vcc ? 1 (v5) : 0
+        let vcc_to = |vdst: u32| 0x0200_0000 | vdst << 17 | 5 << 9 | 128;
+        // v0 = v[src] << by | v0
+        let into_v0 = |src: u32, by: u32| [0xD76F_0000, 0x100 | src | (128 + by) << 9 | 0x100 << 18];
+        for (branch, lifted) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut body = vec![vop1(0x001, 0, 128), vop1(0x001, 5, 129)];
+            if branch {
+                // s_cmp_eq_u32 s0, 0; s_cbranch_scc1 past the limit's compare and its use
+                body.extend([0xBF06_8000, 0xBF85_0002]);
+            }
+            // (the seven words `build_cs_full` puts first)
+            let limit = 4 * (7 + body.len());
+            body.extend([0x7C00_0000 | 0x84 << 17 | 2 << 9 | 144, vcc_to(0)]); // 16 > v2 (i32)
+            let under_one = 0x7C00_0000 | 0x04 << 17 | 3 << 9 | 242; // 1.0 > v3
+            body.extend([under_one, vcc_to(6), under_one, vcc_to(7)]);
+            body.extend(into_v0(6, 1));
+            body.extend(into_v0(7, 2));
+            let over: &'static [(usize, bool)] = Vec::leak(vec![(limit + 8, true), (limit + 16, false)]);
+            TEST.set(lifted.then_some(Lifted { limit, over }));
+            let shader = build_cs_full(&body, false, [1, 1, 1], false, true, None, |_| {});
+            TEST.set(None);
+            let mut cases = Vec::new();
+            for n in [0u32, 15, 16, 39] {
+                for x in [0.5f32, 2.0] {
+                    cases.extend([[0, n, x.to_bits(), 0], [1, n, x.to_bits(), 0]]);
+                }
+            }
+            run_cases(&shader, &cases, |backend, [s0, n, x, _], got| {
+                let (within, under) = (n < 16, f32::from_bits(x) < 1.0);
+                let want = if lifted && !branch {
+                    [true, !within || under, within && under]
+                } else {
+                    [within && !(branch && s0 == 0), under, under]
+                };
+                let want = (0..3).map(|k| u32::from(want[k]) << k).sum::<u32>();
+                assert_eq!(got, want, "{backend}: branch {branch}, lifted {lifted}, n {n}, under one {under}");
+            });
+        }
+    }
+
     /// `LEONIDA_FIRE_ROUNDS`: fewer turns allowed change nothing in a loop that ends within them by itself, on the
     /// card and on the CPU's device, and stop one that would go on, which then goes on behind the loop.
     #[test]
