@@ -458,7 +458,7 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
       ],
     ),
     section('wide', 'settings.advanced.section.wide', [], ['hud_placement', 'hud_scale']),
-    section('menu', 'settings.advanced.section.menu', [], ['language', 'perf_alerts']),
+    section('menu', 'settings.advanced.section.menu', [], ['language', 'perf_alerts', 'memory_warning']),
     section('camera', 'settings.advanced.section.camera', [], ['first_person', 'first_person_fov']),
     section('overrides', 'settings.advanced.section.overrides', [
       own('mfgDll', launch('mfgUnlocker'), 'path', {

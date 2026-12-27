@@ -75,7 +75,10 @@ const OPTIONS: &[(&str, Does)] = &[
 ];
 
 /// The options this engine has nothing for, and what is missing. (That none is forgotten is a test's.)
-pub(crate) const NOTHING: &[(&str, &str)] = &[("ultimate_edition", "the game is always told that there is no add-on")];
+pub(crate) const NOTHING: &[(&str, &str)] = &[
+    ("ultimate_edition", "the game is always told that there is no add-on"),
+    ("memory_warning", "it has no such box: the log says it, and the performance alerts where they are on"),
+];
 
 /// Words for the light of a pad.
 const LIGHT: As = As::Words(&[("", "same"), ("1", "blue"), ("2", "red"), ("3", "amber"), ("4", "magenta"), ("5", "green"), ("6", "purple"), ("7", "white")]);

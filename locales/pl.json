@@ -896,6 +896,8 @@
         "setting.crowd_density.about": "Ilu jest przechodniów. Mniej odciąża procesor. Online wybór hosta obowiązuje wszystkich.",
         "setting.traffic_density.label": "Auta na ulicach",
         "setting.traffic_density.about": "Ile aut jeździ i stoi zaparkowanych. Mniej odciąża procesor. Online wybór hosta obowiązuje wszystkich.",
+        "setting.memory_warning.label": "Ostrzeżenie o małej ilości pamięci",
+        "setting.memory_warning.about": "Komunikat na ekranie, gdy Windows nie ma już prawie pamięci do przydzielenia: gra może się wtedy zamknąć. Wyłączenie ukrywa komunikat, ale nie zwalnia pamięci.",
         "setting.perf_alerts.label": "Ostrzeżenia o wydajności",
         "setting.perf_alerts.about": "Auto: komunikat na ekranie, gdy pamięć karty jest pełna albo przygotowuje się wiele shaderów. Zawsze: stale to, co ogranicza liczbę klatek.",
         "status.alerts_put_away": "Ukryte do następnego uruchomienia gry.",

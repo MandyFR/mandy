@@ -900,6 +900,8 @@
         "setting.crowd_density.about": "Wie viele Passanten es gibt. Weniger entlasten den Prozessor. Online gilt die Wahl des Hosts für alle.",
         "setting.traffic_density.label": "Autos auf den Straßen",
         "setting.traffic_density.about": "Wie viele Autos fahren und parken. Weniger entlasten den Prozessor. Online gilt die Wahl des Hosts für alle.",
+        "setting.memory_warning.label": "Warnung bei wenig Speicher",
+        "setting.memory_warning.about": "Ein Hinweis im Bild, wenn Windows kaum noch Speicher vergeben kann: Das Spiel kann sich dann schließen. Aus blendet ihn aus und gibt keinen Speicher frei.",
         "setting.perf_alerts.label": "Leistungshinweise",
         "setting.perf_alerts.about": "Auto: ein Hinweis im Bild, wenn der Speicher der Karte voll ist oder viele Shader vorbereitet werden. Immer: ständig, was deine Bildrate begrenzt.",
         "status.alerts_put_away": "Ausgeblendet bis zum nächsten Start des Spiels.",

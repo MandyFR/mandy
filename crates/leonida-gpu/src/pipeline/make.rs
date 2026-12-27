@@ -1092,6 +1092,11 @@ fn entry_offsets(bytes: usize, entry: usize, next: impl Fn(usize) -> u32) -> Vec
     out
 }
 
+/// What the page files can still grow by, in bytes ([`SystemCommit::growable`]); 0 where it cannot be read.
+pub(crate) fn page_files_may_grow() -> u64 {
+    SystemCommit::sample().map_or(0, |commit| commit.growable())
+}
+
 impl SystemCommit {
     fn sample() -> Option<Self> {
         let (used, limit) = crate::host::system_commit()?;

@@ -897,6 +897,8 @@
         "setting.crowd_density.about": "How many passers-by there are. Fewer spares the processor. Online, the host’s choice counts for everybody.",
         "setting.traffic_density.label": "Cars in the streets",
         "setting.traffic_density.about": "How many cars drive by and stand parked. Fewer spares the processor. Online, the host’s choice counts for everybody.",
+        "setting.memory_warning.label": "Low memory warning",
+        "setting.memory_warning.about": "A word on the screen when Windows has almost no memory left to give: the game may then close. Off hides it, and frees no memory.",
         "setting.perf_alerts.label": "Performance alerts",
         "setting.perf_alerts.about": "Auto: a word on the screen when the card’s memory is full or many shaders are being prepared. Always: what holds your frame rate, all the time.",
         "status.alerts_put_away": "Put away until the next start of the game.",

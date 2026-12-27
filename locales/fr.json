@@ -900,6 +900,8 @@
         "setting.crowd_density.about": "Le nombre de passants. Moins, c’est moins de travail pour le processeur. En ligne, le choix de l’hôte vaut pour tous.",
         "setting.traffic_density.label": "Voitures dans les rues",
         "setting.traffic_density.about": "Le nombre de voitures, en route et garées. Moins, c’est moins de travail pour le processeur. En ligne, le choix de l’hôte vaut pour tous.",
+        "setting.memory_warning.label": "Alerte de mémoire presque pleine",
+        "setting.memory_warning.about": "Un mot à l’écran quand Windows n’a presque plus de mémoire à donner : le jeu risque alors de se fermer. Non cache l’alerte, sans libérer de mémoire.",
         "setting.perf_alerts.label": "Alertes de performance",
         "setting.perf_alerts.about": "Auto : un mot à l’écran quand la mémoire de la carte est pleine ou que beaucoup de shaders se préparent. Toujours : ce qui limite tes images par seconde, en permanence.",
         "status.alerts_put_away": "Rangées jusqu’au prochain lancement du jeu.",
