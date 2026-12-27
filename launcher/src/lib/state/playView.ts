@@ -196,7 +196,8 @@ export function crashBody(run: Failed, reachedPlaying: boolean, vendor?: number 
   const advice = lost ? (onLinux() ? 'play.notice.lost_linux' : LOST_CARD[vendor ?? 0]) : undefined
   if (lost && run.raisedClocks) parts.push(t('play.notice.lost_raised', { clocks: run.raisedClocks }))
   else if (advice) parts.push(t(advice))
-  if (run.mods?.length) parts.push(t('play.notice.mods_loaded', { mods: run.mods.join(', ') }))
+  if (run.modAtFault) parts.push(t('play.notice.mod_at_fault', { mod: run.modAtFault }))
+  else if (run.mods?.length) parts.push(t('play.notice.mods_loaded', { mods: run.mods.join(', ') }))
   return parts.join(' ')
 }
 

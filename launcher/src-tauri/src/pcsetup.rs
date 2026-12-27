@@ -1059,6 +1059,10 @@ pub fn run_checks(config: &Config, _root: &Path, base: &Path, console: &str, tex
     checks.push(check_runner(config));
     checks.push(check_d3dcompiler(config, base));
     checks.extend(check_linux_gpupref(&facts));
+    if let Some((vendor, device, _)) = crate::hardware::detect().ids() {
+        // (No version of Windows to ask for: Proton shows the game an older one, whatever the card can do.)
+        checks.extend(check_rebar(rebar::state(vendor, device, facts.vram_gb, None)));
+    }
     checks.push(check_game_files(&config.paths.game_dir, &config.launch.advanced));
     checks.push(check_linux_controllers(&procs));
     checks.extend(check_linux_overlays(&procs));
@@ -1457,7 +1461,7 @@ pub struct SaveSearch {
 
 impl SaveSearch {
     /// This PC's folders: the environment's, the game's, Mandy's install folders, Documents, Desktop and Downloads
-    /// (OneDrive's too) and every drive's root.
+    /// (OneDrive's too) and every drive's root (on Linux, that of each drive mounted beside the system's).
     #[cfg(windows)]
     pub fn of_this_pc(launcher_base: Option<PathBuf>, game_dir: Option<PathBuf>, install_dir: Option<PathBuf>) -> Self {
         let env_dir = |key| std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from);
@@ -1503,6 +1507,8 @@ impl SaveSearch {
                 roots.push(home.join(sub));
             }
         }
+        #[cfg(target_os = "linux")]
+        roots.extend(crate::linux::other_drives());
         let mut nearby: Vec<PathBuf> = Vec::new();
         if let Some(game) = &game_dir {
             nearby.push(game.clone());

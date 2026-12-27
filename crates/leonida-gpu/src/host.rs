@@ -7948,10 +7948,7 @@ pub(crate) fn flights_write(from: usize, to: usize) -> bool {
 pub(crate) fn flights_write_only(copy: &crate::shadow::Shadow, from: usize, to: usize) -> bool {
     let owner = copy as *const crate::shadow::Shadow as usize;
     let now = IN_AIR.read().unwrap_or_else(|e| e.into_inner());
-    now.1
-        .iter()
-        .filter(|&&(_, a, b)| a < to && from < b)
-        .all(|&(o, _, _)| o == owner)
+    !has_other_writer(&now.1, owner, from, to)
 }
 
 /// Whether a fill of upload memory (`Step::Fill`: a table's or a root
@@ -8324,7 +8321,7 @@ fn plan_card_order(runs: &[&HostList]) {
                     if !usable(&source, src, len) || !usable(&dest, dst, len) || key(&source) == key(&dest) {
                         return Err("the fed heap's copy, too short, or the same copy");
                     }
-                    if by_copy.iter().any(|&(o, a, b)| a < src + len && src < b && o != key(&source)) {
+                    if has_other_writer(&by_copy, key(&source), src, src + len) {
                         return Err("another copy's shaders write its source");
                     }
                     // The other steps over the destination's bytes. One before
@@ -8582,6 +8579,23 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
     ranges.get(at).is_some_and(|r| r.0 < to)
 }
 
+/// `join_copy_ranges` sorts by owner and merges each owner's intervals.
+/// If a block starts and ends with the same owner, all its ranges belong
+/// to that owner and both endpoints increase. Scan the tail directly
+/// once owners mix or the block might contain a conflicting write.
+fn has_other_writer(mut by_copy: &[(usize, usize, usize)], copy: usize, from: usize, to: usize) -> bool {
+    const BLOCK: usize = 32;
+    while let Some((block, rest)) = by_copy.split_first_chunk::<BLOCK>() {
+        let (owner, start, _) = block[0];
+        let (last, _, end) = block[BLOCK - 1];
+        if owner != last || (owner != copy && start < to && from < end) {
+            break;
+        }
+        by_copy = rest;
+    }
+    by_copy.iter().any(|&(owner, a, b)| a < to && from < b && owner != copy)
+}
+
 /// Whether `[from, to)` of `copy` overlaps an in-flight write belonging to
 /// another host copy or to a read-back (`owner == 0`).
 fn touches_other(
@@ -8591,10 +8605,7 @@ fn touches_other(
     from: usize,
     to: usize,
 ) -> bool {
-    touches(written, from, to)
-        && by_copy
-            .iter()
-            .any(|&(owner, a, b)| owner != copy && a < to && b > from)
+    touches(written, from, to) && has_other_writer(by_copy, copy, from, to)
 }
 
 /// `ranges` with `more`, in order, joined where they overlap or touch.
@@ -17676,8 +17687,9 @@ const BUFFERS: u32 = 2;
 
 /// The swap chain's back buffers: [`BUFFERS`], or `LEONIDA_SWAP_BUFFERS`
 /// (2..8, for measuring: leonida's own frame generation presents two to six
-/// pictures a title frame on them), or more where Streamline's frame
-/// generation owns it (`crate::slfg::buffers`).
+/// pictures a title frame on them), a third where one is needed
+/// ([`own_buffers`]); its own count where Streamline's frame generation owns
+/// it (`crate::slfg::buffers`).
 fn buffers() -> u32 {
     if crate::slfg::ready() {
         return crate::slfg::buffers();
@@ -17690,8 +17702,14 @@ fn buffers() -> u32 {
         }
         asked
     });
-    // (On the presents' own queue one is shown and one is sent while the next is drawn.)
-    if crate::show_queue::wanted() { asked.max(3) } else { asked }
+    own_buffers(asked, crate::show_queue::wanted(), vsync_requested())
+}
+
+/// The back buffers of a swap chain that is not Streamline's: `asked` ([`swap_buffers_asked`]), and three at least on
+/// the presents' own queue (`show_queue`), where one is shown and one is sent while the next is drawn, and with
+/// `vsync` ([`vsync_requested`]), where one is shown and one waits for the refresh while the next is drawn.
+fn own_buffers(asked: u32, show_queue: bool, vsync: bool) -> u32 {
+    if show_queue || vsync { asked.max(3) } else { asked }
 }
 
 /// `LEONIDA_SWAP_BUFFERS`'s count: 2 to 8, else [`BUFFERS`].
@@ -17707,6 +17725,101 @@ fn swap_buffers_are_two_unless_a_count_from_two_to_eight_is_asked() {
     assert_eq!(swap_buffers_asked(Some(" 8 ")), 8);
     for v in ["", "1", "9", "x", "-3"] {
         assert_eq!(swap_buffers_asked(Some(v)), 2, "{v:?}");
+    }
+}
+
+#[cfg(test)]
+mod own_buffers_tests {
+    use super::own_buffers;
+
+    /// Every count `LEONIDA_SWAP_BUFFERS` gives, 2 without it.
+    const ASKED: [u32; 7] = [2, 3, 4, 5, 6, 7, 8];
+
+    #[test]
+    fn without_vsync_the_count_is_what_it_was() {
+        assert_eq!(ASKED.map(|n| own_buffers(n, false, false)), ASKED);
+        assert_eq!(ASKED.map(|n| own_buffers(n, true, false)), [3, 3, 4, 5, 6, 7, 8]);
+    }
+
+    /// Of two, one is on the screen and one waits for the refresh: none is left to draw into.
+    #[test]
+    fn with_vsync_there_are_three_at_least() {
+        for show_queue in [false, true] {
+            assert_eq!(ASKED.map(|n| own_buffers(n, show_queue, true)), [3, 3, 4, 5, 6, 7, 8]);
+        }
+    }
+}
+
+/// Whether a swap chain's presents may go past the screen's refresh, with
+/// tearing ([`TEARING`]): `supported`, the system has such presents;
+/// `oversized`, its pictures are larger than the monitor; `asked`, whether a
+/// variable is on ([`env_on`]).
+///
+/// VSync (`LEONIDA_VSYNC`, the menus' row) takes the tearing away and leaves
+/// our presents at interval 0, on three back buffers at least
+/// ([`own_buffers`]). Not at interval 1: a present that waits holds the
+/// graphics queue's lock, and the title's submissions with it
+/// ([`Host::present_swap_chain_with`]).
+fn past_refresh(supported: bool, oversized: bool, asked: impl Fn(&str) -> bool) -> bool {
+    supported && !oversized && !asked("LEONIDA_NO_TEARING") && !asked("LEONIDA_VSYNC")
+}
+
+/// [`past_refresh`] of the swap chain about to be made, kept in [`TEARING`], which its flags and its presents' follow.
+fn set_tearing(supported: bool, oversized: bool) {
+    TEARING.store(past_refresh(supported, oversized, env_on), Ordering::Relaxed);
+}
+
+/// Whether the variable `name` is on ([`says_on`]).
+fn env_on(name: &str) -> bool {
+    says_on(std::env::var(name).ok().as_deref())
+}
+
+/// Whether a variable's value is `1`, `on` or `true`, in any case.
+fn says_on(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+}
+
+#[cfg(test)]
+mod past_refresh_tests {
+    use super::{past_refresh, says_on};
+
+    #[test]
+    fn a_variable_is_on_by_three_words() {
+        for v in ["1", "on", "true", " On ", "TRUE"] {
+            assert!(says_on(Some(v)), "{v:?}");
+        }
+        for v in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no"), Some("yes"), Some("2"), Some("11")] {
+            assert!(!says_on(v), "{v:?}");
+        }
+    }
+
+    /// Every (supported, oversized, `LEONIDA_NO_TEARING`).
+    fn cases() -> impl Iterator<Item = (bool, bool, bool)> {
+        (0..8).map(|n| (n & 1 != 0, n & 2 != 0, n & 4 != 0))
+    }
+
+    fn with(vsync: bool, (supported, oversized, no_tearing): (bool, bool, bool)) -> bool {
+        past_refresh(supported, oversized, |name| match name {
+            "LEONIDA_VSYNC" => vsync,
+            "LEONIDA_NO_TEARING" => no_tearing,
+            _ => panic!("{name} has no say in it"),
+        })
+    }
+
+    /// A screen of variable refresh keeps what it had: only a system without such presents, pictures larger than
+    /// the monitor and `LEONIDA_NO_TEARING` hold them to the refresh.
+    #[test]
+    fn without_vsync_nothing_changes() {
+        for case in cases() {
+            assert_eq!(with(false, case), case == (true, false, false), "{case:?}");
+        }
+    }
+
+    #[test]
+    fn with_vsync_no_present_goes_past_the_refresh() {
+        for case in cases() {
+            assert!(!with(true, case), "{case:?}");
+        }
     }
 }
 
@@ -17832,20 +17945,68 @@ fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
 
 /// `LEONIDA_VSYNC=1` (also `on`, `true`): Streamline's swap chain presents
 /// at the refresh where DLSS-G says it can (`crate::slfg::present_params`);
-/// leonida's own presents are not changed by it. As skuza-oss/vodka's VSync
-/// switch (`host::vsync_requested`), GPL-3.0-or-later.
+/// leonida's own presents do not tear ([`past_refresh`]). As
+/// skuza-oss/vodka's VSync switch (`host::vsync_requested`),
+/// GPL-3.0-or-later.
 pub(crate) fn vsync_requested() -> bool {
     static VSYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *VSYNC.get_or_init(|| {
-        std::env::var("LEONIDA_VSYNC")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
-    })
+    *VSYNC.get_or_init(|| env_on("LEONIDA_VSYNC"))
 }
 
 /// The flags of a present at interval 0 ([`TEARING`]).
 pub(crate) fn present_flags() -> DXGI_PRESENT {
     if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
+}
+
+#[cfg(test)]
+mod vsync_start_tests {
+    use super::*;
+
+    /// Set in the process [`start`] makes, to what that process expects `LEONIDA_VSYNC` to do: `on` or `off`.
+    const EXPECT: &str = "VSYNC_TEST_EXPECT";
+
+    /// Runs this test again as a start of its own with `LEONIDA_VSYNC` set to `value` (it is read once a process, and
+    /// [`TEARING`] is the process's), and with none of the other variables that have a say.
+    fn start(value: Option<&str>, expect: &str) {
+        let mut run = std::process::Command::new(std::env::current_exe().expect("this test binary"));
+        run.args(["--exact", "host::vsync_start_tests::a_start_takes_vsync_from_its_variable", "--test-threads=1"]);
+        for name in ["LEONIDA_VSYNC", "LEONIDA_NO_TEARING", "LEONIDA_BORDERLESS_COMPOSED", "LEONIDA_SWAP_BUFFERS"] {
+            run.env_remove(name);
+        }
+        run.env("LEONIDA_FG_SHOW_QUEUE", "0").env(EXPECT, expect);
+        if let Some(value) = value {
+            run.env("LEONIDA_VSYNC", value);
+        }
+        let out = run.output().expect("the test binary started again");
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        // One test run: a name that matches none passes with 0.
+        assert!(out.status.success() && said.contains("1 passed;"), "LEONIDA_VSYNC={value:?}:\n{said}");
+    }
+
+    /// What the variable alone does to the swap chain and its presents, through the functions that make them. A present
+    /// that names tearing on a swap chain made without it is refused, so the two sets of flags are always of one mind.
+    #[test]
+    fn a_start_takes_vsync_from_its_variable() {
+        let Ok(expect) = std::env::var(EXPECT) else {
+            for (value, expect) in [(None, "off"), (Some("0"), "off"), (Some("1"), "on"), (Some("on"), "on")] {
+                start(value, expect);
+            }
+            return;
+        };
+        let vsync = expect == "on";
+        let flags = || (swap_chain_flags(), present_flags());
+        let (held, tears) =
+            ((DXGI_SWAP_CHAIN_FLAG(0), DXGI_PRESENT(0)), (DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_PRESENT_ALLOW_TEARING));
+        assert_eq!(vsync_requested(), vsync);
+        set_tearing(true, false);
+        assert_eq!(flags(), if vsync { held } else { tears });
+        for (supported, oversized) in [(false, false), (true, true)] {
+            set_tearing(supported, oversized);
+            assert_eq!(flags(), held, "supported {supported}, oversized {oversized}");
+        }
+        assert_eq!(buffers(), if vsync { 3 } else { 2 });
+        assert!(!composed(false, env_on));
+    }
 }
 
 struct Presenter {
@@ -21110,9 +21271,6 @@ impl Host {
                     std::mem::size_of::<windows::core::BOOL>() as u32,
                 )
             });
-            let no_tearing = std::env::var("LEONIDA_NO_TEARING")
-                .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
             // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
             // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
             let oversized = {
@@ -21154,10 +21312,7 @@ impl Host {
                 u64::from(width) << 32 | u64::from(height),
                 Ordering::Relaxed,
             );
-            TEARING.store(
-                !no_tearing && !oversized && asked.is_ok() && tearing.as_bool(),
-                Ordering::Relaxed,
-            );
+            set_tearing(asked.is_ok() && tearing.as_bool(), oversized);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -22626,6 +22781,13 @@ impl Borderless {
     }
 }
 
+/// [`Borderless::composed`]: `oversized`, the swap chain is bigger than the monitor; `asked`, whether a variable is on
+/// ([`env_on`]). `LEONIDA_VSYNC` has no say in it: its presents name no tearing, which holds them to the refresh in a
+/// window of any size, and its player asked for no other window, nor for one that stays on top.
+fn composed(oversized: bool, asked: impl Fn(&str) -> bool) -> bool {
+    oversized || asked("LEONIDA_NO_TEARING") || asked("LEONIDA_BORDERLESS_COMPOSED")
+}
+
 /// The borderless window's height on a monitor of `monitor` lines: all of it, or a line more
 /// where it must stay off the monitor's size (`off`, [`Borderless::stays_short`]).
 /// Adapted from a GPL-3.0-or-later port (docs/credits.md).
@@ -22676,17 +22838,9 @@ fn switch_borderless(hwnd: HWND) {
         // (avoids Windows 11 taskbar auto-hide regressions). Opt out with LEONIDA_BORDERLESS_EXACT=1.
         // Never under Wine, where another size stops the window counting as full-screen
         // ([`Borderless::stays_short`]); the three switches are then ignored.
-        let env_on = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
-        };
-        let composed = OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed)
-            || env_on("LEONIDA_NO_TEARING")
-            || env_on("LEONIDA_BORDERLESS_COMPOSED");
         let short = Borderless {
             exact: env_on("LEONIDA_BORDERLESS_EXACT"),
-            composed,
+            composed: composed(OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed), env_on),
             wine: on_wine(),
         }
         .stays_short();
@@ -23022,6 +23176,13 @@ mod borderless_tests {
     }
 
     #[test]
+    fn vsync_leaves_the_window_as_it_is() {
+        let with = |oversized, on: &str| super::composed(oversized, |name| name == on);
+        assert!(!with(false, "") && !with(false, "LEONIDA_VSYNC"));
+        assert!(with(true, "") && with(false, "LEONIDA_NO_TEARING") && with(false, "LEONIDA_BORDERLESS_COMPOSED"));
+    }
+
+    #[test]
     fn an_off_size_window_still_covers_its_monitor() {
         assert_eq!(super::borderless_height(1080, false), 1080);
         assert_eq!(super::borderless_height(1080, true), 1081);
@@ -23211,6 +23372,28 @@ mod lazy_touch_and_submit_tests {
         let touch = FlightTouch::Ready(Box::new(Touch { from: 99, ..Touch::default() }));
         let got = touch.get_or_build(|_, _| panic!("Ready touch must not invoke builder"));
         assert_eq!(got.from, 99);
+    }
+
+    #[test]
+    fn other_writers_include_readbacks_and_aliases_across_group_boundaries() {
+        for count in [0, 1, 31, 32, 33, 64, 65] {
+            let mut ranges = Vec::new();
+            join_copy_ranges(&mut ranges, (0..count).rev().map(|i| (2, 4 * i, 4 * i + 2)));
+            assert!(!has_other_writer(&ranges, 2, 0, 512));
+            join_copy_ranges(&mut ranges, [(3, 131, 140), (3, 133, 135)]);
+            assert!(has_other_writer(&ranges, 2, 132, 133));
+            assert_eq!(has_other_writer(&ranges, 3, 124, 126), count >= 32);
+            assert!(!has_other_writer(&ranges, 3, 126, 128));
+            join_copy_ranges(&mut ranges, [(0, 2, 4), (1, 4, 6)]);
+            for owner in [1, 2, 3, 4] {
+                for from in 0..268 {
+                    for to in [from + 1, from + 5, from + 80] {
+                        let expected = ranges.iter().any(|&(o, a, b)| o != owner && a < to && from < b);
+                        assert_eq!(has_other_writer(&ranges, owner, from, to), expected);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
