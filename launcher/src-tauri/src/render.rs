@@ -12,7 +12,10 @@ use std::{
     os::unix::process::{CommandExt, ExitStatusExt},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -22,6 +25,10 @@ use anyhow::{Context, Result};
 const WEBKIT: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
 /// The parent's word to the process it starts; also the player's (`MANDY_RENDER=still`).
 const MODE: &str = "MANDY_RENDER";
+/// The parent's word alone: [`Mode::Fast`], and whoever says it watches.
+const WATCHED: &str = "watched";
+/// This process is the watched one: when it cannot open, the launcher opens again.
+static IS_WATCHED: AtomicBool = AtomicBool::new(false);
 /// A start that drew for this long without a failure is a good one.
 const PROVEN_AFTER: Duration = Duration::from_secs(15);
 
@@ -96,6 +103,11 @@ fn write_verdict(file: &Path, mode: Mode, fingerprint: &str) {
     }
 }
 
+/// Whether another start follows when this one fails, which then says why.
+pub fn is_watched() -> bool {
+    IS_WATCHED.load(Ordering::Relaxed)
+}
+
 /// Chooses how the window is drawn, before GTK starts. Does not return when this process only watched another one.
 pub fn choose() -> Mode {
     let asked = std::env::var(MODE).ok();
@@ -103,11 +115,12 @@ pub fn choose() -> Mode {
         // SAFETY: called first in `main`, no other thread runs yet. Not for the game or a restarted launcher.
         unsafe { std::env::remove_var(MODE) };
     }
+    IS_WATCHED.store(asked.as_deref() == Some(WATCHED), Ordering::Relaxed);
     if let Ok(value) = std::env::var(WEBKIT) {
         return if value == "0" { Mode::Fast } else { Mode::Still };
     }
     let mode = match asked.as_deref() {
-        Some("fast") => Mode::Fast,
+        Some("fast" | WATCHED) => Mode::Fast,
         Some("still") => Mode::Still,
         _ => {
             let fingerprint = fingerprint();
@@ -143,7 +156,7 @@ pub fn choose() -> Mode {
 /// (`Still`, it is stopped) or was closed too early to tell (`None`).
 fn supervise(exe: &Path, proven_after: Duration) -> Result<(ExitStatus, Option<Mode>)> {
     let mut command = Command::new(exe);
-    command.args(std::env::args_os().skip(1)).env(MODE, "fast").stderr(Stdio::piped());
+    command.args(std::env::args_os().skip(1)).env(MODE, WATCHED).stderr(Stdio::piped());
     // SAFETY: prctl is async-signal-safe. The window goes when this process is stopped.
     unsafe {
         command.pre_exec(|| {
