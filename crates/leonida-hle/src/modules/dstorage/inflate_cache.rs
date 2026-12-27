@@ -12,6 +12,7 @@
 //! Source: `docs/credits.md`.
 use super::{HRESULT, MEMORY_SOURCE, Request, Scratch, SourceBytes, ZLIB};
 use std::cell::RefCell;
+use std::collections::hash_map::Entry as MapEntry;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -44,6 +45,9 @@ struct Key {
 #[derive(Default)]
 struct Shard {
     used: usize,
+    // Which bit marks a cold entry. Flip only when every entry is hot.
+    cold: bool,
+    referenced: usize,
     order: VecDeque<Key>,
     data: HashMap<Key, (Arc<Vec<u8>>, bool)>,
 }
@@ -51,7 +55,10 @@ struct Shard {
 impl Shard {
     fn get(&mut self, key: &Key) -> Option<Arc<Vec<u8>>> {
         let (value, used) = self.data.get_mut(key)?;
-        *used = true;
+        if *used == self.cold {
+            *used = !self.cold;
+            self.referenced += 1;
+        }
         Some(value.clone())
     }
 
@@ -63,16 +70,23 @@ impl Shard {
             return;
         }
         while self.used + cost > budget || self.order.len() >= MAX_ENTRIES {
+            // A full second-chance pass clears every reference and
+            // leaves the queue in the same order. Do that in one step.
+            if self.referenced == self.order.len() {
+                self.cold = !self.cold;
+                self.referenced = 0;
+            }
             let Some(old) = self.order.pop_front() else {
                 return;
             };
-            if let Some((_, referenced)) = self.data.get_mut(&old)
-                && std::mem::take(referenced)
-            {
-                self.order.push_back(old);
-                continue;
-            }
-            if let Some((old, _)) = self.data.remove(&old) {
+            if let MapEntry::Occupied(mut entry) = self.data.entry(old) {
+                if entry.get().1 != self.cold {
+                    entry.get_mut().1 = self.cold;
+                    self.referenced -= 1;
+                    self.order.push_back(old);
+                    continue;
+                }
+                let (old, _) = entry.remove();
                 self.used -= old.capacity();
                 // If reserving the retirement list failed, fall back to the
                 // original eviction without growing the list under the lock.
@@ -83,7 +97,7 @@ impl Shard {
         }
         self.order.push_back(key);
         self.used += cost;
-        self.data.insert(key, (value, false));
+        self.data.insert(key, (value, self.cold));
     }
 }
 
@@ -1093,6 +1107,32 @@ pub(super) mod tests {
         assert!(kept(2));
         relieve(false);
         assert!(kept(2), "nothing goes while there is memory");
+    }
+
+    #[test]
+    fn a_full_second_chance_pass_preserves_order_and_resets_each_reference_once() {
+        let mut cache = Shard::default();
+        let mut retired = Vec::with_capacity(3);
+        for i in 0..4 {
+            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 32, &mut retired);
+        }
+        for start in 0..2 {
+            for i in start..start + 4 {
+                cache.get(&key(i)).unwrap();
+                cache.get(&key(i)).unwrap();
+            }
+            assert_eq!(cache.referenced, 4);
+            cache.insert(key(start + 4), Arc::new(vec![4; 8]), 32, &mut retired);
+            assert_eq!(retired.pop().unwrap()[0], start as u8);
+            assert_eq!(cache.order.front(), Some(&key(start + 1)));
+            assert_eq!(cache.referenced, 0);
+            assert_eq!(cache.cold, start == 0);
+        }
+        cache.get(&key(2)).unwrap();
+        cache.insert(key(6), Arc::new(vec![6; 8]), 32, &mut retired);
+        assert_eq!(retired.pop().unwrap()[0], 3);
+        assert_eq!(cache.referenced, 0);
+        assert!(cache.get(&key(2)).is_some());
     }
 
     #[test]

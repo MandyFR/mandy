@@ -65,8 +65,12 @@ static READ_LIST: AtomicUsize = AtomicUsize::new(0);
 static ATTACH: AtomicUsize = AtomicUsize::new(0);
 static ROUTE: AtomicUsize = AtomicUsize::new(0);
 static TEXT_OF: AtomicUsize = AtomicUsize::new(0);
-/// Rows are put in; not any more after one was not found again.
+/// Rows are put in; not any more after [`MISSES`] in a row were not found again.
 static PUTS_IN: AtomicBool = AtomicBool::new(false);
+/// How many in a row were not found again, and how many end it. (A menu closed while it opens, or a page put in place before
+/// its rows, is one; a player lost the row for the whole run by it.)
+static MISSED: AtomicU32 = AtomicU32::new(0);
+const MISSES: u32 = 3;
 /// One was put into a list whose widgets were not seen yet.
 static PUT: AtomicBool = AtomicBool::new(false);
 /// Our row's widget in the menu opened last (looked at again each time: it goes with its menu); 0: none.
@@ -385,6 +389,11 @@ impl Menu {
     }
 }
 
+/// One more was not found again: whether it is the last to be put in.
+fn missed(so_far: &AtomicU32) -> bool {
+    so_far.fetch_add(1, Ordering::Relaxed) + 1 >= MISSES
+}
+
 /// In place of the title's function that puts the widgets of a page in place.
 extern "system" fn page_attached(page: usize, root: usize, first: u8) -> usize {
     // SAFETY: the page the title's function reads next, further on in it.
@@ -395,14 +404,19 @@ extern "system" fn page_attached(page: usize, root: usize, first: u8) -> usize {
             if let Some(row) = row {
                 // SAFETY: as above.
                 unsafe { menu.dress(row) };
+                MISSED.store(0, Ordering::Relaxed);
                 static SAID: AtomicBool = AtomicBool::new(false);
                 if !SAID.swap(true, Ordering::Relaxed) {
                     tracing::info!("quit entry: the pause menu has its row (said once)");
                 }
             } else if PUT.load(Ordering::Acquire) {
-                // The next menu is the title's alone: a row that is not found again would be a second one of its.
-                PUTS_IN.store(false, Ordering::Relaxed);
-                tracing::warn!("quit entry: the row put into the pause menu was not found again; no other is ({SWITCH})");
+                // A row that is not found again is a second one of the title's settings: not in every menu.
+                let last = missed(&MISSED);
+                if last {
+                    PUTS_IN.store(false, Ordering::Relaxed);
+                }
+                let then = if last { "no other is" } else { "the next menu gets one again" };
+                tracing::warn!("quit entry: the row put into the pause menu was not found again; {then} ({SWITCH})");
             }
             PUT.store(false, Ordering::Release);
             ROW.store(row.unwrap_or(0), Ordering::Release);
@@ -652,6 +666,12 @@ mod tests {
             ((of + FLAGS) as *mut u8).write(HAS_TEXT);
         }
         (of, text)
+    }
+
+    #[test]
+    fn one_menu_without_its_row_does_not_end_it_for_the_run() {
+        let so_far = AtomicU32::new(0);
+        assert_eq!([missed(&so_far), missed(&so_far), missed(&so_far)], [false, false, true]);
     }
 
     #[test]

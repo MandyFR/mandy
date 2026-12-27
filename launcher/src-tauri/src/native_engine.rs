@@ -14,6 +14,9 @@ use crate::{config::Config, process, stats::PrepareState};
 
 /// Asks leonida.exe to play with the native engine (`apps/leonida/src/native.rs`).
 pub const SWITCH: &str = "LEONIDA_NATIVE";
+/// The program its game runs as, two below leonida.exe (`native/apps/game/src/play.rs`, `PROGRAM`).
+#[cfg(any(target_os = "linux", test))]
+pub const GAME: &str = "leonida-native-game.exe";
 /// `LaunchOptions::engine` when the player chose it.
 pub const NATIVE: &str = "native";
 /// Beside leonida.exe, the engine's own programs. The first is the one leonida.exe runs.
@@ -53,7 +56,7 @@ pub fn look(config: &Config, size: impl Fn(&Path) -> u64) -> NativeEngine {
 
 /// Puts the engine's programs in their place in `dir`, the folder of leonida.exe, when an update or an unpacked zip left
 /// them in [`SHIPPED_IN`]: all of them or none. Told in `log` when they stay there; the next start tries again.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 pub fn settle(dir: &Path, log: &dyn Fn(&str)) {
     if !waits(dir) {
         return;
@@ -77,10 +80,10 @@ pub fn settle(dir: &Path, log: &dyn Fn(&str)) {
     }
 }
 
-/// (Not under Proton: nobody has seen it run there.) Nor while a newer one waits for its place: this leonida.exe is not
-/// the one the old one was made with.
+/// Not while a newer one waits for its place: this leonida.exe is not the one the old one was made with. (On Linux it runs
+/// under Proton, as the usual one does.)
 fn is_there(leonida_exe: &Path) -> bool {
-    cfg!(windows) && leonida_exe.parent().is_some_and(|dir| dir.join(FILES[0]).is_file() && !waits(dir))
+    cfg!(any(windows, target_os = "linux")) && leonida_exe.parent().is_some_and(|dir| dir.join(FILES[0]).is_file() && !waits(dir))
 }
 
 /// All its programs lie where a release holds them ([`SHIPPED_IN`]).
@@ -273,7 +276,7 @@ mod tests {
         }
         assert!(!at("scripts/native").exists());
         assert!(at("scripts/mine.ps1").is_file());
-        assert!(is_there(&at("leonida.exe")) == cfg!(windows));
+        assert!(is_there(&at("leonida.exe")) == cfg!(any(windows, target_os = "linux")));
     }
 
     #[test]
@@ -309,6 +312,7 @@ mod tests {
         for line in ["native: the game begins\"", "native: the game's shaders are made ready for this card", "native: the game ended with {ended}{}"] {
             assert!(play.contains(line), "{line}");
         }
+        assert!(play.contains(&format!("const PROGRAM: &str = \"{GAME}\"")));
         assert!(play.contains("const ROOM: [u64; 3] = [2 * GIB, 7 * GIB, 2 * GIB];"));
         assert_eq!([PACK, PIPELINES, SPARE].map(|room| room >> 30), [2, 7, 2]);
         assert!(include_str!("../../../native/apps/game/src/kept.rs").contains(&format!("const FOLDER: &str = \"{COPIES}\"")));

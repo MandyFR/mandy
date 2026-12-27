@@ -37,9 +37,56 @@ pub fn launch_value(value: &str) -> Option<String> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn screens() -> Vec<Screen> {
     Vec::new()
+}
+
+/// A monitor as the desktop knows it: its name, where it begins and its size, in physical pixels.
+#[cfg(target_os = "linux")]
+pub struct Monitor {
+    pub name: String,
+    pub at: (i32, i32),
+    pub size: (u32, u32),
+}
+
+/// On Linux: the displays as Wine names them for the game, out of what leonida.exe says of them (`leonida displays`), by
+/// number. Wine gives a monitor no name of its own, so each takes that of the desktop's monitor of the same place and size.
+#[cfg(target_os = "linux")]
+pub fn of_wine(said: &serde_json::Value, monitors: &[Monitor]) -> Vec<Screen> {
+    struct Said {
+        screen: Screen,
+        at: (i32, i32),
+    }
+    let one = |of: &serde_json::Value| {
+        let number = |key: &str| of.get(key)?.as_i64();
+        let size = |key: &str| u32::try_from(number(key)?).ok().filter(|size| *size > 0);
+        let id = of.get("id")?.as_str()?.to_owned();
+        launch_value(&id)?;
+        Some(Said {
+            at: (number("x")? as i32, number("y")? as i32),
+            screen: Screen {
+                id,
+                name: String::new(),
+                width: size("width")?,
+                height: size("height")?,
+                primary: of.get("primary")?.as_bool()?,
+                number: number("number")? as u32,
+            },
+        })
+    };
+    let mut all: Vec<Said> = said.as_array().into_iter().flatten().filter_map(one).collect();
+    // (Wine counts from the primary display, the desktop from the left and upper edge of all.)
+    let first = |places: &mut dyn Iterator<Item = (i32, i32)>| places.reduce(|a, b| (a.0.min(b.0), a.1.min(b.1))).unwrap_or_default();
+    let (ours, theirs) = (first(&mut all.iter().map(|said| said.at)), first(&mut monitors.iter().map(|monitor| monitor.at)));
+    for said in &mut all {
+        let at = (said.at.0 - ours.0, said.at.1 - ours.1);
+        let size = (said.screen.width, said.screen.height);
+        let same = |monitor: &&Monitor| (monitor.at.0 - theirs.0, monitor.at.1 - theirs.1) == at && monitor.size == size;
+        said.screen.name = monitors.iter().find(same).map(|monitor| monitor.name.trim().to_owned()).unwrap_or_default();
+    }
+    all.sort_by_key(|said| said.screen.number);
+    all.into_iter().map(|said| said.screen).collect()
 }
 
 #[cfg(windows)]
@@ -195,6 +242,29 @@ mod tests {
         assert_eq!(launch_value(id).as_deref(), Some(id));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wines_displays_get_the_desktops_names() {
+        // Three monitors side by side, the one in the middle the primary one, as Wine and the desktop place them.
+        let said = serde_json::json!([
+            {"id": r"\\.\DISPLAY2", "number": 2, "primary": false, "x": -1920, "y": 0, "width": 1920, "height": 1080},
+            {"id": r"\\.\DISPLAY1", "number": 1, "primary": true, "x": 0, "y": 0, "width": 1920, "height": 1080},
+            {"id": r"\\.\DISPLAY3", "number": 3, "primary": false, "x": 1920, "y": 0, "width": 2560, "height": 1440},
+            {"id": "nothing the game knows", "number": 4, "primary": false, "x": 0, "y": 0, "width": 1, "height": 1},
+            {"id": r"\\.\DISPLAY5"},
+        ]);
+        let monitor = |name: &str, x, size| Monitor { name: name.into(), at: (x, 0), size };
+        let monitors =
+            [monitor("Left", 0, (1920, 1080)), monitor("Middle ", 1920, (1920, 1080)), monitor("Right", 3840, (1920, 1080))];
+        let all = of_wine(&said, &monitors);
+        let names: Vec<_> = all.iter().map(|screen| (screen.number, screen.name.as_str(), screen.primary)).collect();
+        // (Of another size than the desktop says: not named, rather than named wrongly.)
+        assert_eq!(names, [(1, "Middle", true), (2, "Left", false), (3, "", false)]);
+        assert_eq!(launch_value(&all[1].id).as_deref(), Some(r"\\.\DISPLAY2"));
+        assert!(of_wine(&serde_json::Value::Null, &monitors).is_empty());
+    }
+
+    #[cfg(windows)]
     #[test]
     fn this_machines_displays_can_be_chosen() {
         let all = screens();

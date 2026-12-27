@@ -88,6 +88,32 @@ describe('UpdateStore.check', () => {
     expect(store.state).toEqual({ kind: 'failed', message: 'offline' })
   })
 
+  test('a launcher left open finds the release that came out, and says nothing of a failure', async () => {
+    const answers = [
+      () => Promise.resolve(info({ updateAvailable: false })),
+      () => Promise.reject(new BackendError('check_update', 'offline')),
+      () => Promise.resolve(info()),
+    ]
+    const { store, checkUpdate } = setup({ checkUpdate: () => answers.shift()!() })
+    await store.again()
+    expect(checkUpdate).not.toHaveBeenCalled()
+    await store.check()
+    await store.again()
+    expect(store.state).toEqual({ kind: 'up-to-date' })
+    await store.again()
+    expect(store.state).toEqual({ kind: 'available', info: info() })
+    await store.again()
+    expect(checkUpdate).toHaveBeenCalledTimes(3)
+  })
+
+  test('a launcher opened without a network asks again too', async () => {
+    const answers = [() => Promise.reject(new BackendError('check_update', 'offline')), () => Promise.resolve(info())]
+    const { store } = setup({ checkUpdate: () => answers.shift()!() })
+    await store.check()
+    await store.again()
+    expect(store.state).toEqual({ kind: 'available', info: info() })
+  })
+
   test('a check while checking or installing does nothing', async () => {
     const { store, checkUpdate } = setup({ installUpdate: () => new Promise(() => undefined) })
     await store.check()

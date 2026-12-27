@@ -538,6 +538,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             _ => None,
         },
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
+        // The megabytes left under which it is shown: 0 never. What is no number is the default there.
+        Target::MemoryWarning => text.trim().parse::<u64>().ok().map(|mb| f64::from(u8::from(mb != 0))),
         // One of the option's own values, by its text or its number.
         Target::PerfAlerts | Target::SharpAtSpeed => parse(s, text.trim()).flatten().map(|i| s.choices[i].value),
         Target::TextureSharpness => leonida_gpu::parse_texture_sharpness(&text).map(f64::from),
@@ -697,6 +699,7 @@ fn ours(target: Target, value: Option<f64>) {
             use leonida_gpu::overlay::advisor::{Mode, set_mode};
             set_mode(Mode::from_setting(value));
         }
+        Target::MemoryWarning => leonida_gpu::ask_memory_warning(value != Some(0.0)),
         Target::TextureSharpness => leonida_gpu::ask_texture_sharpness(value.unwrap_or(1.0) as u32),
         Target::Anisotropic16 => leonida_gpu::ask_aniso_16(value != Some(0.0)),
         // Off or on from the next sample of the menu's thread on (`leonida_menu::set_trainer`).
@@ -812,6 +815,7 @@ fn ours_status(target: Target) -> String {
         | Target::HeatHaze
         | Target::ReflectionSparkles
         | Target::SharpAtSpeed
+        | Target::MemoryWarning
         | Target::TextureSharpness
         | Target::Anisotropic16
         | Target::Trainer
@@ -1723,6 +1727,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PerfAlerts
+            | Target::MemoryWarning
             | Target::SharpAtSpeed
             | Target::TextureSharpness
             | Target::Anisotropic16
@@ -1801,6 +1806,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PerfAlerts
+            | Target::MemoryWarning
             | Target::SharpAtSpeed
             | Target::TextureSharpness
             | Target::Anisotropic16
