@@ -9599,6 +9599,13 @@ impl State {
                 crate::indirect::bound_split(list, (&buffer, offset)).map(|(own, at)| (HeldByList::new(&own), at, Some(own)))
             } else if capped {
                 crate::indirect::bound_capped(list, (&buffer, offset)).map(|(own, at)| (HeldByList::new(&own), at, Some(own)))
+            } else if kind == MESH && crate::indirect::mesh_records_bound() {
+                let counted = counter.as_ref().map(|(buffer, at)| (&**buffer, *at));
+                let held = crate::indirect::bound_mesh(list, (&buffer, offset), counted, (stride, max));
+                // (The clamp bound its own compute pipeline and root.)
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+                Some(held.map_or((buffer, offset, None), |(own, at)| (HeldByList::new(&own), at, Some(own))))
             } else {
                 Some((buffer, offset, None))
             };

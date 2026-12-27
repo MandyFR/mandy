@@ -545,6 +545,39 @@ pub(crate) fn bound_capped(list: &HostList, src: (&ID3D12Resource, u64)) -> Opti
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, 0).then_some((dst, at))
 }
 
+/// `LEONIDA_MESH_RECORDS_BOUND=1`: the title's mesh records are held to the clamp's limits ahead of the execution. To find out
+/// whether an RTX 50 stops for one: those stop in the pass that draws the world's objects by such records, and one that
+/// nothing wrote asks for more groups than a card may be given. Off everywhere: a clamp and its barrier for each draw took an
+/// RTX 4070 from 37 frames a second to 11.
+pub(crate) fn mesh_records_bound() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on("LEONIDA_MESH_RECORDS_BOUND");
+        if on {
+            tracing::info!("the title's mesh records are held to what a card may be given, and the game is much slower (LEONIDA_MESH_RECORDS_BOUND)");
+        }
+        on
+    })
+}
+
+/// `records` mesh records at `src`, `stride` bytes apart and as many as `count` says of them, clamped into a place of the
+/// list's scratch memory. `None`: not, and they are executed where they are.
+pub(crate) fn bound_mesh(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (stride, records): (u32, u32),
+) -> Option<(ID3D12Resource, u64)> {
+    if records == 0 {
+        return None;
+    }
+    let spec = (10, stride, records);
+    let bytes = validate_layout(spec, src.1, count.map(|(_, at)| at))?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
+}
+
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
 /// The check of a record executed as made ([`record_check`]).
@@ -1365,6 +1398,20 @@ fn record_passes(c: &Clamp, l: &impl ComputePass, budget: u64, passes: &[Pass]) 
             l.pass_uav(3, dst_gpu);
             l.pass_dispatch(records.div_ceil(64), 1, 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod mesh_bound_tests {
+    use super::validate_layout;
+
+    /// As the title has them: some strides, and counts of none to thousands.
+    #[test]
+    fn the_places_of_mesh_records_are_as_far_apart_as_the_titles() {
+        assert_eq!(validate_layout((10, 12, 1), 4, None), Some(12));
+        assert_eq!(validate_layout((10, 32, 4096), 64, Some(8)), Some(131_072));
+        assert_eq!(validate_layout((10, 8, 1), 0, None), None);
+        assert_eq!(validate_layout((10, 14, 1), 0, None), None);
     }
 }
 
