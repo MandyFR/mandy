@@ -338,6 +338,12 @@ only samples them, and they are far more than anything else. As soon as there is
 gives its textures back and they come again into the card. 2 GiB of the PC's memory stay free. The log's line of the files' textures ends with
 "N MiB of heaps beside the card". What it costs in frames is not measured.
 
+On a Mac the card has no memory of its own, and what its driver gives (28,753 MiB on one of 36 GB) stays the same however full the Mac is. So there the whole is, at the most, what the game
+has of the card's memory and what is free of the Mac's, less an eighth of the Mac's or 2 GiB (`limit::room`). What is free is asked of Wine, which counts as `vm_stat` does: free, speculative and
+inactive pages. That is too much once macOS packs memory up (WinMac found that), hence the eighth. D3DMetal gives released memory back with the next list that is sent and not before, heaps
+of textures too; so heaps with nothing in them go back there as they do under Windows, and are not kept as under Wine on Linux. Measured on that Mac, one tour of fifteen stops in 760 s
+each way: the heaps of the files' textures had 3,136 MiB at its end and not 5,220. 7,430 textures moved for it, 748 MiB in all, and the last five stops held 29.9 frames a second or more.
+
 F3 names what nobody shows any more and only stays while there is room "KEPT FOR LATER", beside the files' textures. It fills a card up to 1 GiB below what
 Windows gives (one of 24 GB up to 3.3 GiB below), and goes first when anything needs the room; so it does not count where F3 decides whether to write the card's memory in red.
 

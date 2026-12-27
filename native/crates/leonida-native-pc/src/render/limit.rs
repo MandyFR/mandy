@@ -4,6 +4,7 @@
 //! Windows says what it gives us of the card. The player may want the game to stay under less ([`set_most`]). And with [`set_beside`] the textures of the
 //! files go into ordinary memory where the card would come nearer than a tenth to that: the card reads them there over the bus, which is slow, but
 //! what it draws into and its structures for rays keep their places. (Without it Windows chooses what goes, and brings it back late.)
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0};
@@ -16,6 +17,9 @@ static BESIDE: AtomicBool = AtomicBool::new(false);
 const FREE: u64 = 512 << 20;
 /// So much of the PC's memory, and of what Windows can promise of it, is left to others.
 const OTHERS: u64 = 2 << 30;
+/// On a Mac this part of its memory is, if that is more: macOS packs memory up, and unpacks it again, long before nothing is free. (WinMac saw it do so
+/// all the time with 14 % free of 24 GB.)
+const OTHERS_OF_A_MAC: u64 = 8;
 
 /// The game is to stay under so many MiB of the card's memory; none: under what Windows gives it. Counts at once.
 pub(crate) fn set_most(mib: Option<u64>) {
@@ -42,6 +46,22 @@ pub(crate) fn of(bytes: u64) -> u64 {
         0 => bytes,
         most => bytes.min(most),
     }
+}
+
+/// What the game may have of the card's memory, with `used` that it has and `given` by Windows ([`set_most`]). On a Mac less, as the Mac's memory fills up.
+pub(super) fn room([used, given]: [u64; 2]) -> u64 {
+    static MAC: OnceLock<bool> = OnceLock::new();
+    let given = of(given);
+    match MAC.get_or_init(crate::panels::on_mac).then(of_the_pc).flatten() {
+        Some(mac) => of_a_macs(given, used, mac.ullAvailPhys, mac.ullTotalPhys),
+        None => given,
+    }
+}
+
+/// The same on a Mac with `free` of `all` its memory. The card has none of its own there: what the game's own memory takes, and other programs, is gone for
+/// the card too, and the driver's figure (28 of 36 GiB, whatever happens) knows nothing of it.
+fn of_a_macs(given: u64, used: u64, free: u64, all: u64) -> u64 {
+    given.min((used + free).saturating_sub(OTHERS.max(all / OTHERS_OF_A_MAC)))
 }
 
 /// What is left until textures go beside the card (below nought: what is over), with `used` bytes of a limit of `room`.
@@ -74,6 +94,12 @@ pub(super) fn commit_left() -> Option<u64> {
     of_the_pc().map(|all| all.ullAvailPageFile)
 }
 
+/// How many bytes of the PC's memory nobody has, for the tests. (Wine on a Mac counts as vm_stat does: what is free and what is inactive, and what the card has is neither.)
+#[cfg(test)]
+pub(super) fn free() -> Option<u64> {
+    of_the_pc().map(|all| all.ullAvailPhys)
+}
+
 /// Whether the PC has so many bytes of its memory for the card, with enough left for everybody else.
 pub(super) fn ordinary_has(bytes: u64) -> bool {
     of_the_pc().is_some_and(|all| all.ullAvailPhys.min(all.ullAvailPageFile) >= bytes + OTHERS)
@@ -89,5 +115,20 @@ mod tests {
         assert_eq!(left([4 * GIB, 10 * GIB]), 5 * GIB as i64);
         assert_eq!(left([4 * GIB, 4 * GIB]), -(FREE as i64));
         assert_eq!(left([GIB, 0]), -(GIB as i64));
+    }
+
+    /// A Mac's card has no memory of its own: what the game's own memory and other programs take is not there for the card either.
+    #[test]
+    fn a_macs_card_may_have_what_nobody_else_has() {
+        const GIB: u64 = 1 << 30;
+        // Plenty is free: as much as the driver gives.
+        assert_eq!(of_a_macs(24 * GIB, GIB, 30 * GIB, 32 * GIB), 24 * GIB);
+        // It has 12 GiB, and 6 are free: it may have 2 more, and an eighth of the Mac's 32 is left to others.
+        assert_eq!(of_a_macs(24 * GIB, 12 * GIB, 6 * GIB, 32 * GIB), 14 * GIB);
+        // A small Mac leaves them 2 GiB all the same.
+        assert_eq!(of_a_macs(6 * GIB, 3 * GIB, 3 * GIB, 8 * GIB), 4 * GIB);
+        // Less is free than they are left: it has too much already.
+        assert_eq!(of_a_macs(24 * GIB, 12 * GIB, GIB, 32 * GIB), 9 * GIB);
+        assert_eq!(of_a_macs(24 * GIB, GIB, GIB, 32 * GIB), 0);
     }
 }

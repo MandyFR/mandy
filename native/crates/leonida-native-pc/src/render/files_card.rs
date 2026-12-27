@@ -427,7 +427,8 @@ pub(super) struct Card {
     moves: Mutex<VecDeque<Weak<Tex>>>,
     /// Windows lets us have little more than we have.
     short: AtomicBool,
-    /// Wine/vkd3d-proton: keep empty texture heaps allocated for stretch reuse and skip heap compaction moves.
+    /// Wine/vkd3d-proton: keep empty texture heaps allocated for stretch reuse and skip heap compaction moves. (Not on a Mac, where others want that
+    /// memory and D3DMetal gives it back.)
     keep_heaps: AtomicBool,
     /// What is left until textures go beside the card ([`limit::left`]), less what was made since that was looked at.
     left: AtomicI64,
@@ -470,7 +471,7 @@ impl Card {
                 graves: Mutex::default(),
                 moves: Mutex::default(),
                 short: AtomicBool::new(false),
-                keep_heaps: AtomicBool::new(crate::panels::on_wine()),
+                keep_heaps: AtomicBool::new(crate::panels::on_wine() && !crate::panels::on_mac()),
                 left: AtomicI64::new(i64::MAX),
                 room: Mutex::default(),
                 jobs: Mutex::default(),
@@ -647,7 +648,7 @@ impl Card {
         let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         // SAFETY: a plain query into our own structure.
         unsafe { self.adapter.as_ref()?.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
-        let (room, used) = (limit::of(info.Budget), info.CurrentUsage);
+        let (room, used) = (limit::room([info.CurrentUsage, info.Budget]), info.CurrentUsage);
         self.short.store(used + SHORT > room, Relaxed);
         self.left.store(limit::left([used, room]), Relaxed);
         Some((room, used))
@@ -1573,6 +1574,30 @@ mod tests {
             assert!(view(not).is_none(), "{format} as {not}");
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// On a Mac the card's memory is the Mac's, which others want as well: the game may have no more of it than it has and is free, and heaps nothing
+    /// is in go back.
+    #[test]
+    fn a_mac_gets_its_memory_back() {
+        let Some(gpu) = Gpu::get().filter(|_| crate::panels::on_mac()) else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        let (room, used) = card.budget().expect("a budget");
+        let free = limit::free().expect("the Mac's memory");
+        assert!(room <= used + free, "{} MiB may be had, with {} in use and {} free", room >> 20, used >> 20, free >> 20);
+        let mut worker = Worker::default();
+        let k = described(3, 128, 128, 1, 8, 28);
+        let l = tiles::layout(&k).expect("a layout");
+        let all: Vec<Arc<Tex>> = (0..120).map(|_| Tex::new(&card, &k, &l, 0)).collect();
+        assert!(all.iter().all(|t| t.there().is_some()) && card.memory().0 > 0);
+        drop(all);
+        card.short.store(true, Relaxed);
+        for _ in 0..4 {
+            worker.tidied = None;
+            worker.turn(&card, &mut |_| ());
+            worker.wait(&card);
+        }
+        assert_eq!(card.memory().0, 0, "{}", card.line());
     }
 
     /// With `keep_heaps` enabled (Wine/vkd3d-proton), `tidy` neither queues compaction moves nor drops empty heaps,

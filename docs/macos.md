@@ -5,10 +5,11 @@ its x86-64 code. The way there is [WinMac](https://github.com/sahib453/WinMac)'s
 
 **Where it stands.** Only the native engine ([native-engine.md](native-engine.md)) has been tried in play, on one Mac (M4 Max, 36 GB, macOS 26.7, D3DMetal 4.0 beta 4).
 It reaches the world and holds the 30 frames a second it is limited to (Series S, 1920x1080 by the game's own upscaler): 29.6 over a minute in the
-city at noon without ray tracing, 30.0 and 29.5 with it, by a script that stands still, and less while pipelines are still being compiled. Seven starts in a row, of 164 to
-330 s each, did not get stuck, three of them with rays. Without rays what lies in the shade is nearly black. Clothes and roads were black until their mesh programs
-fitted Metal's 32 KiB (below); in the two places looked at since, nothing is. In five minutes of standing still the card's memory in use goes from 10 to 12 GiB; why is
-not known. Those starts had `LEONIDA_NATIVE_RENDER_PREPARE=0`: without it some 110,000 pipelines are compiled before play. Nobody has played with it yet,
+city at noon without ray tracing, 30.0 and 29.5 with it, by a script that stands still, and less while pipelines are still being compiled. Nine starts in a row, of 164 to
+760 s each, did not get stuck, five of them with rays. Without rays what lies in the shade is nearly black. Clothes and roads were black until their mesh programs
+fitted Metal's 32 KiB (below); in the two places looked at since, nothing is. A tour of
+fifteen stops in the city (760 s, with rays) had 28.8 or more at thirteen of them, 26.2 at one, and 16.3 at one where programs were compiled for 8 s in one frame. Those starts had
+`LEONIDA_NATIVE_RENDER_PREPARE=0`: without it some 110,000 pipelines are compiled before play. Nobody has played with it yet,
 the launcher knows nothing of Macs, and what is given out is built for Windows alone.
 On a PC nothing of this counts: it goes by `wine_get_host_version` (`on_mac`) or by the kind of card.
 
@@ -50,6 +51,10 @@ Measured on the Mac above unless it says otherwise.
 * **A structure for rays cannot be built in a reserved buffer**: D3DMetal dies of it ("Structures for rays" in PC_RENDER.md). In one with memory of its own, rays
   hit what they should in the tests, and light the shade in play. The first start with them stands still while their programs are compiled, once for 130 s: that is no
   stuck card (it is at rest), and the next start has them.
+* **The card's memory is the Mac's**, and D3DMetal's figure for it (28 GiB of 36) counts neither the game's own memory nor other programs. Going by it the engine kept textures
+  nobody showed any more: 14,725 MiB on the card at the end of that tour, more than ever before, and 4,882 MiB of the Mac free. Now it goes by what is free of the Mac as well, and gives
+  empty heaps back ("A limit for the card's memory" in PC_RENDER.md): on the same tour the card had 14,371 MiB at the most and 12,840 at the end, with 5,667 free. (One run of each.) Longer
+  play, and a Mac with less memory, have not been tried.
 * **`GetCachedBlob` gives no bytes** ("Pipelines before play" in PC_RENDER.md).
 * **A stuck card stays stuck.** No device is lost, and the process cannot be ended: it stays, with its memory, and the card goes on at full load until
   the Mac is started again. `LEONIDA_NATIVE_D3D12_DRED=1` says in the log what the card was at.
