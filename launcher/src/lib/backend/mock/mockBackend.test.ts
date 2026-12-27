@@ -184,6 +184,7 @@ describe('mock backend', () => {
         'report-offline',
         'my-reports',
         // The native engine.
+        'native-left-out',
         'native-offered',
         'native-first',
         'native-shaders',
