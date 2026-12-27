@@ -130,6 +130,9 @@
       {#if stores.engine.offered && isSummaryScreen(screen)}
         <EngineChoice />
       {/if}
+      {#if stores.engine.leftOut && isSummaryScreen(screen)}
+        <p class="left-out" data-testid="native-left-out">{t('native.left_out')}</p>
+      {/if}
       <StatusLine
         {screen}
         run={shown}
@@ -172,6 +175,11 @@
 </div>
 
 <style>
+  .left-out {
+    font-size: var(--fs-hint);
+    line-height: 1.4;
+    color: var(--mute);
+  }
   /* Clear of the accents of the large letters under it. */
   .engine-badge:not(:empty) {
     margin-bottom: 18px;

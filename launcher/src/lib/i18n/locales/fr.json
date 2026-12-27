@@ -2238,6 +2238,7 @@
   "native.crashed": "Le moteur natif a planté",
   "native.not_responding": "Windows a fermé le jeu parce qu’il ne répondait plus (0xCFFFFFFF). Le moteur natif est encore à l’essai : envoie le rapport, et reviens au classique pour jouer en attendant.",
   "native.lacks": "Encore en rodage : le multijoueur y est tout nouveau, et quelques réglages du menu F1 sont encore grisés.",
+  "native.left_out": "La dernière mise à jour s’est faite sans le moteur natif : un de ses fichiers n’a pas pu être écrit, le plus souvent à cause d’un antivirus. Le moteur Classique est à jour.",
   "native.off": "Revenir au classique",
   "native.row.choice": "Ce réglage n’existe pas en natif : il garde le sien.",
   "native.row.none": "Sans effet en natif pour l’instant.",
