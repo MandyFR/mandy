@@ -13,7 +13,7 @@
 //! * A program that hit something reads the triangle's corners out of the console's structure. They are kept in a pool beside ours.
 use std::collections::HashMap;
 use std::hash::Hasher;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -349,6 +349,9 @@ pub(crate) struct Rays {
     not_again: u32,
     /// One of AMD's cards: see [`Self::may_be_updated`] and [`Self::at_once`].
     radeon: Option<Radeon>,
+    /// See [`Self::waits`] and [`Self::unnamed`].
+    waits: AtomicBool,
+    unnamed: bool,
     frame: AtomicU64,
     old: Mutex<Vec<(u64, ID3D12Resource)>>,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
@@ -480,6 +483,8 @@ impl Rays {
             builds,
             not_again: if of_nvidia(device) { ALLOW_COMPACTION } else { 0 },
             radeon,
+            waits: AtomicBool::new(asked("LEONIDA_NATIVE_RENDER_RAYS_WAIT", radeon.is_some())),
+            unnamed: asked("LEONIDA_NATIVE_RENDER_RAYS_UNNAMED", radeon == Some(Radeon::Rdna2)),
             structures,
             _numbers: numbers,
             pool,
@@ -712,6 +717,24 @@ impl Rays {
         self.taken().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
     }
 
+    /// Work that traces a structure nobody has built yet is left out until it is there. Else it is given [`Self::nothing`], which rays hit nothing
+    /// in: on Radeon cards some of the title's programs never come back from that, and the card is lost. Not where no structures are built at all.
+    /// (On AMD's cards, unless `LEONIDA_NATIVE_RENDER_RAYS_WAIT` says 1 or 0.)
+    pub(super) fn waits(&self) -> bool {
+        self.waits.load(Relaxed) && self.on()
+    }
+
+    /// Whether work whose table names no structure at all waits as well, where work waits, instead of tracing the empty one. (A precaution for cards of
+    /// RDNA 2, unless `LEONIDA_NATIVE_RENDER_RAYS_UNNAMED` says 1 or 0.)
+    pub(super) fn unnamed(&self) -> bool {
+        self.unnamed
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait(&self, waits: bool) {
+        self.waits.store(waits, Relaxed);
+    }
+
     /// For people: what lies at an address where no structure's memory begins, and since when.
     pub(super) fn whereabouts(&self, address: u64) -> String {
         if !self.holds(address) {
@@ -877,6 +900,19 @@ impl Rays {
             n(&c.benches),
             n(&c.bench_bytes) >> 20
         )
+    }
+}
+
+/// What the variable `name` says, 1 or 0, else `usual`.
+fn asked(name: &str, usual: bool) -> bool {
+    said(std::env::var(name).ok().as_deref(), usual)
+}
+
+fn said(asked: Option<&str>, usual: bool) -> bool {
+    match asked.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => usual,
     }
 }
 

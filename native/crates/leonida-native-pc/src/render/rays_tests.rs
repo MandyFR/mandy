@@ -322,3 +322,8 @@ fn a_card_without_rays_has_room_for_what_nobody_builds() {
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
+
+#[test]
+fn a_variable_goes_before_what_the_card_wants() {
+    assert_eq!([Some("1"), Some(" 0 "), Some("x"), None].map(|v| (said(v, true), said(v, false))), [(true, true), (false, false), (true, false), (true, false)]);
+}

@@ -162,6 +162,30 @@ impl Recorder {
         }
     }
 
+    /// Whether a program of `plan` would trace a structure that is named but not built. (Where none is named it gets the empty one, or on RDNA 2 waits
+    /// as well.)
+    ///
+    /// # Safety
+    /// As [`Recorder::begin`].
+    pub(super) unsafe fn traces_unbuilt(&mut self, n: usize, roots: &Roots, plan: &Plan) -> bool {
+        let r = self.shared();
+        for v in plan.stages.iter().flat_map(|s| &s.structures) {
+            // SAFETY: the caller's.
+            let Some(at) = roots.table_at(v.slot).and_then(|i| unsafe { self.structure_named(n, i, v.entry) }) else {
+                if r.rays.unnamed() {
+                    r.why_of("work left out: no structure for rays is named for it", || format!("slot {} entry {}", v.slot, v.entry));
+                    return true;
+                }
+                continue;
+            };
+            if r.rays.at(at).is_none_or(|(_, built)| built.is_none()) {
+                r.why_of("work left out: its structure for rays is not built yet", || format!("{at:#x}"));
+                return true;
+            }
+        }
+        false
+    }
+
     /// The address in the record there, whether something is built at it or not.
     ///
     /// # Safety

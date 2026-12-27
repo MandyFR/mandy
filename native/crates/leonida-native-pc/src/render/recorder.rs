@@ -1779,6 +1779,10 @@ impl Recorder {
             // SAFETY: the caller's.
             unsafe { self.table(pipe, n, i, &roots) };
         }
+        // SAFETY: the caller's.
+        if self.r.rays.waits() && unsafe { self.traces_unbuilt(n, &roots, &made.plan) } {
+            return false;
+        }
         // SAFETY: objects that live as long as the pipelines do; a list of ours.
         unsafe {
             if self.state != state.as_raw() as usize {
