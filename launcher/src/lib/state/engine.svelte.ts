@@ -36,6 +36,11 @@ export class EngineStore {
     return this.#known?.there === true || this.native
   }
 
+  /** The last update went on without its programs. */
+  get leftOut(): boolean {
+    return this.#known?.there === false && this.#known.leftOut === true
+  }
+
   /** The bytes it made on this PC. */
   get made(): number {
     return this.#known?.made ?? 0

@@ -41,7 +41,7 @@ test('a folder without the game in it is a refusal, and nothing else is asked', 
   const [stop, ...more] = startQuestions({ ...none, room }, 'play', 'D:\\Copy')
   expect(more).toEqual([])
   expect(stop).toMatchObject({ stop: true, title: 'This is not the whole game' })
-  expect(stop?.body).toMatch(/^78 of the game’s 79 data files are not in D:\\Copy\. Choose the folder /)
+  expect(stop?.body).toMatch(/^78 of the game’s 79 data files are not in D:\\Copy \(anim\.rpf, appdata0\.rpf, audio\.rpf…\)\. Choose the folder /)
   const one = { ...CLEAR, missing: ['appdata0.rpf'], missingCount: 1, notTheGame: true }
   expect(startQuestions(one, 'shaders', 'D:\\Copy')[0]?.body).toMatch(/^appdata0\.rpf is not in D:\\Copy, /)
 })

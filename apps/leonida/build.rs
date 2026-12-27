@@ -93,8 +93,13 @@ fn source_commit() {
 mod shader_sources;
 use shader_sources::{prune, source_files};
 
+#[path = "../../build_support/identity.rs"]
+mod identity;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../../build_support/identity.rs");
+    identity::identity("rustc-link-arg-bins", "leonida.exe", "Mandy: runs the game");
     // The shaders go into this checkout's own folder (`.cargo/config.toml`).
     println!("cargo:rerun-if-env-changed=MANDY_SOURCE_TREE");
     source_commit();
