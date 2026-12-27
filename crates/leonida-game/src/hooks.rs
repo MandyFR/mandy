@@ -1263,6 +1263,26 @@ pub struct HeapEvents {
     /// the record's size.
     pub draw_record_at: usize,
     pub draw_record: usize,
+    pub page_leaving: PageLeaving,
+}
+
+/// Where a context lets its transient page go, detoured to learn what it
+/// never wrote of it (`LEONIDA_FED_FLOOR`). Each takes the
+/// context's page state (`cmdbuf`) first, where the cursor still stands at
+/// entry. All five are needed: with one missing the switch is off.
+#[derive(Debug, Clone, Copy)]
+pub struct PageLeaving {
+    /// The page is full: the allocation is tried again, then a new page is
+    /// taken and the old one's reference dropped. Graphics, graphics with
+    /// 16-byte alignment, async compute.
+    pub page_full: Function,
+    pub page_full_aligned: Function,
+    pub async_page_full: Function,
+    /// The graphics context's close, which drops the page when the byte of
+    /// its second argument is 0.
+    pub close: Function,
+    /// The async compute context's close.
+    pub async_close: Function,
 }
 
 /// The instance lists a view's finish job fills on the CPU
@@ -3370,6 +3390,14 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         draw_record_at: 0x60,
         draw_record: 92,
+        // The whole instructions a detour displaces.
+        page_leaving: PageLeaving {
+            page_full: Function { rva: 0x4D9_F450, entry: Code::new(5, 0x32e7_a4b4_3d7f_319c), rip_relative: &[] },
+            page_full_aligned: Function { rva: 0x517_A480, entry: Code::new(6, 0xfe94_e844_7ef0_8eb7), rip_relative: &[] },
+            async_page_full: Function { rva: 0x4E3_2460, entry: Code::new(6, 0xfe94_e744_7ef0_8d04), rip_relative: &[] },
+            close: Function { rva: 0x4DA_A110, entry: Code::new(6, 0x0441_9686_f252_4e8f), rip_relative: &[] },
+            async_close: Function { rva: 0x4FB_3B70, entry: Code::new(5, 0xfd28_cb75_7896_35ec), rip_relative: &[] },
+        },
     }),
     // The append at title+0x25E6310 (push rsi; push rdi; push rbx; mov eax, 0x20) and its
     // array of 47,500 records of 32 bytes, followed by the next-record pointer.
@@ -4032,7 +4060,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 297);
+        assert_eq!(all.len(), 302);
         let menu = h.pause_menu.unwrap();
         for at in [menu.row, menu.texts[0], menu.texts[1], menu.picture, menu.focusable, menu.confirm] {
             let first = u64::from_le_bytes(there(at, 8).unwrap().try_into().unwrap());
