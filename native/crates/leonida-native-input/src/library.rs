@@ -237,14 +237,43 @@ pub(crate) extern "system" fn create(out: *mut *const c_void) -> i32 {
     if out.is_null() {
         return INVALID;
     }
-    if !ASKED.swap(true, Relaxed) {
-        tracing::info!("input: a mod asks for the console's controller library and gets ours: a pad and the keyboard");
+    let first = !ASKED.swap(true, Relaxed);
+    note_who();
+    if first {
         // (Before the first frame too there is a pad, at rest.)
         state().read(PAD, Value::Pad(PadState::REST));
     }
     // SAFETY: the caller's place for the library's object, which stays for good.
     unsafe { out.write(ours() as *const c_void) };
     OK
+}
+
+/// Says which files ask, each once: a player with several mods sees which of them read the pad here.
+#[inline(never)]
+fn note_who() {
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static LOOKED: AtomicU32 = AtomicU32::new(0);
+    // (Some ask in every frame.)
+    if LOOKED.load(Relaxed) >= 64 {
+        return;
+    }
+    LOOKED.fetch_add(1, Relaxed);
+    let mut frames = [std::ptr::null_mut(); 8];
+    // SAFETY: walks this thread's own stack into the array it is given. (Without this function and the library's own.)
+    let n = unsafe { windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(2, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    let mut files: Vec<String> = Vec::new();
+    for at in &frames[..usize::from(n)] {
+        let file = leonida_native_loader::locate(*at as usize).split('+').next().unwrap_or_default().to_owned();
+        if !files.contains(&file) {
+            files.push(file);
+        }
+    }
+    let who = files.join(" < ");
+    let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+    if !said.contains(&who) {
+        tracing::info!("input: a mod asks for the console's controller library and gets ours: a pad and the keyboard (asked by {who})");
+        said.push(who);
+    }
 }
 
 fn ours() -> usize {

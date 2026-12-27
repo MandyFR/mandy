@@ -2262,7 +2262,7 @@ mod host {
             // Bluetooth, and the DualShock 4 adapter without a pad: it does
             // not answer.
             if !full_reports(handle, pad, &mut reports.feature) {
-                tracing::debug!(path = %lower, pad = name, "PlayStation pad listed but not answering");
+                passed_by(&path, &format!("a {name} that does not answer (switched off, or out of reach)"));
                 // SAFETY: just opened, nothing else has it.
                 unsafe { CloseHandle(handle) };
                 continue;
@@ -2717,6 +2717,29 @@ mod host {
         }
     }
 
+    /// The devices of Sony's that were passed by, and why, each of which is said once: they are looked at every two seconds.
+    static PASSED: Mutex<Vec<(Vec<u16>, String)>> = Mutex::new(Vec::new());
+
+    /// Whether that is news.
+    fn passed_by(path: &[u16], why: &str) -> bool {
+        let mut passed = PASSED.lock().unwrap_or_else(PoisonError::into_inner);
+        let news = passed.len() < 32 && !passed.iter().any(|(at, said)| at == path && said == why);
+        if news {
+            passed.push((path.to_vec(), why.to_owned()));
+            tracing::info!(path = %String::from_utf16_lossy(path), "PlayStation pad: Windows lists a device of Sony's that is not used: {why}");
+        }
+        news
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_device_that_is_passed_by_is_named_once_for_each_reason() {
+        let path: Vec<u16> = "a device of the test".encode_utf16().collect();
+        assert!(passed_by(&path, "one"));
+        assert!(!passed_by(&path, "one"));
+        assert!(passed_by(&path, "another"));
+    }
+
     /// The pad at `path` opened for reading and writing, which pad it is and
     /// its product id; `None` when it is something
     /// else or cannot be opened.
@@ -2736,6 +2759,9 @@ mod host {
             )
         };
         if handle == INVALID_HANDLE_VALUE {
+            // SAFETY: plain query.
+            let code = unsafe { GetLastError() };
+            passed_by(path, &format!("it could not be opened (Windows error {code})"));
             return None;
         }
         let mut attributes = HIDD_ATTRIBUTES {
@@ -2750,6 +2776,9 @@ mod host {
             && let Some(reports) = Reports::for_device(handle)
         {
             return Some((handle, reports, pad, attributes.ProductID));
+        }
+        if let Some(pad) = ours {
+            passed_by(path, &format!("a {} whose reports Windows does not describe", pad.name()));
         }
         // SAFETY: just opened.
         unsafe { CloseHandle(handle) };
