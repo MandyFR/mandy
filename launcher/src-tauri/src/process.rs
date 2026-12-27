@@ -1466,6 +1466,12 @@ fn whole_code(code: i32, fault: Option<&str>, card_lost: bool) -> i32 {
         .map_or(code, |whole| whole as i32)
 }
 
+/// Whether a process that ended with `own` ended with the exception `code` (`0xc0000005`). Wine keeps eight bits of it.
+fn is_code(own: i32, code: &str) -> bool {
+    let kept = if cfg!(windows) { u32::MAX } else { 0xff };
+    u32::from_str_radix(code.trim_start_matches("0x"), 16).is_ok_and(|code| code & kept == own as u32 & kept)
+}
+
 impl RunReport {
     /// The run's exit code, as Windows gives it.
     fn code(&self) -> Option<i32> {
@@ -1483,7 +1489,7 @@ impl RunReport {
     /// with that very code.
     fn last_calls(&self) -> &[String] {
         match &self.chance {
-            Some((code, calls)) if self.frames.is_empty() && self.code().is_some_and(|own| format!("{:#010x}", own as u32) == *code) => calls,
+            Some((code, calls)) if self.frames.is_empty() && self.code().is_some_and(|own| is_code(own, code)) => calls,
             _ => &self.frames,
         }
     }
