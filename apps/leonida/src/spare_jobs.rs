@@ -116,15 +116,41 @@ unsafe extern "system" fn wanted() {
 }
 
 /// Where the title gives the job in `rsi` back, in place of the load of its pool into `rcx`. One of ours never was in
-/// the pool: the title goes on behind it.
+/// the pool: the title goes on behind it. Every register a call may change is as it was but `rcx`, which the instruction
+/// itself writes.
 #[unsafe(naked)]
 unsafe extern "system" fn done() {
     core::arch::naked_asm!(
-        "sub rsp, 0x28",
+        "sub rsp, 0xb8",
+        "mov qword ptr [rsp + 0x20], rax",
+        "mov qword ptr [rsp + 0x28], rdx",
+        "mov qword ptr [rsp + 0x30], r8",
+        "mov qword ptr [rsp + 0x38], r9",
+        "mov qword ptr [rsp + 0x40], r10",
+        "mov qword ptr [rsp + 0x48], r11",
+        "movups xmmword ptr [rsp + 0x50], xmm0",
+        "movups xmmword ptr [rsp + 0x60], xmm1",
+        "movups xmmword ptr [rsp + 0x70], xmm2",
+        "movups xmmword ptr [rsp + 0x80], xmm3",
+        "movups xmmword ptr [rsp + 0x90], xmm4",
+        "movups xmmword ptr [rsp + 0xa0], xmm5",
         "mov rcx, rsi",
         "call {take_back}",
-        "add rsp, 0x28",
-        "test al, al",
+        "mov ecx, eax",
+        "mov rax, qword ptr [rsp + 0x20]",
+        "mov rdx, qword ptr [rsp + 0x28]",
+        "mov r8, qword ptr [rsp + 0x30]",
+        "mov r9, qword ptr [rsp + 0x38]",
+        "mov r10, qword ptr [rsp + 0x40]",
+        "mov r11, qword ptr [rsp + 0x48]",
+        "movups xmm0, xmmword ptr [rsp + 0x50]",
+        "movups xmm1, xmmword ptr [rsp + 0x60]",
+        "movups xmm2, xmmword ptr [rsp + 0x70]",
+        "movups xmm3, xmmword ptr [rsp + 0x80]",
+        "movups xmm4, xmmword ptr [rsp + 0x90]",
+        "movups xmm5, xmmword ptr [rsp + 0xa0]",
+        "add rsp, 0xb8",
+        "test cl, cl",
         "jnz 2f",
         "mov rcx, qword ptr [rip + {pool}]",
         "mov rcx, qword ptr [rcx]",

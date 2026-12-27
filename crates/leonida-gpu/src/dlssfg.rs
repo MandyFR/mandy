@@ -1773,13 +1773,14 @@ impl View {
     /// From the title's camera, if it is one: finite, its axes of length
     /// one and at right angles, and its projection the one the dispatch
     /// names.
+    fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
+        View::of_dispatch(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
+    }
+
+    /// Where it is, where it looks and its field of view.
     fn pose(&self) -> Pose {
         let row = |i: usize| [0, 1, 2].map(|j| self.to_world[i][j]);
         (row(3), row(2), f64::from(self.fov))
-    }
-
-    fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
-        View::of_dispatch(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
     }
 
     /// [`View::of`], from what it reads of the dispatch: its two planes, its
