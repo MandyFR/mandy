@@ -200,6 +200,8 @@ pub(super) struct Tex {
     pub(super) held: u32,
     pub(super) levels: u32,
     made: Mutex<Stand>,
+    /// The card has been told what to fill it with.
+    filled: AtomicBool,
     /// Handles that have shown it. (Some do not any more.)
     pub(super) by: Mutex<Vec<u64>>,
 }
@@ -238,6 +240,7 @@ impl Tex {
             held,
             levels: l.mips - base,
             made: Mutex::new(Stand::New),
+            filled: AtomicBool::new(false),
             by: Mutex::default(),
         })
     }
@@ -967,9 +970,16 @@ pub(super) enum Done {
 struct Flight {
     value: u64,
     jobs: Vec<Job>,
-    moves: Vec<(Arc<Tex>, Arc<Made>)>,
+    moves: Vec<Move>,
     recorded: Recorded,
     _held: Vec<Arc<Made>>,
+}
+
+/// A texture on its way to another place. `copied`: with what is in it; else it has been there since the list was made.
+struct Move {
+    tex: Arc<Tex>,
+    to: Arc<Made>,
+    copied: bool,
 }
 
 type Recorded = (ID3D12CommandAllocator, ID3D12GraphicsCommandList7);
@@ -1009,6 +1019,9 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut
                 c.parts.fetch_add(u.parts.len() as u64, Relaxed);
                 c.uploaded.fetch_add(u.bytes, Relaxed);
             }
+        }
+        if job.kept.is_some() || !job.uploads.is_empty() {
+            job.into.filled.store(true, Relaxed);
         }
         held.push(into);
     }
@@ -1082,15 +1095,25 @@ impl Worker {
         let (mut moves, mut held) = (Vec::with_capacity(some.len()), Vec::with_capacity(some.len()));
         for t in some {
             if let Some((old, new)) = t.there().zip(t.make()) {
+                let copied = t.filled.load(Relaxed);
+                if !copied {
+                    // There is nothing to copy yet. What fills it may come before the card is through with this, and behind the copy it would be lost in
+                    // the old place: so it goes to the new one from now on. (From an earlier port, origin: NOTICE.md.)
+                    *lock(&t.made) = Stand::There(new.clone());
+                }
                 held.push(old);
-                moves.push((t, new));
+                moves.push(Move { tex: t, to: new, copied });
             }
         }
         // SAFETY: two textures of one description each; both are held until the list has run.
-        let copies = |list: &ID3D12GraphicsCommandList7| held.iter().zip(&moves).for_each(|(old, (_, new))| unsafe { list.CopyResource(&new.resource, &old.resource) });
+        let copies = |list: &ID3D12GraphicsCommandList7| held.iter().zip(&moves).filter(|(_, m)| m.copied).for_each(|(old, m)| unsafe { list.CopyResource(&m.to.resource, &old.resource) });
         match self.record(card, copies) {
             Ok((value, recorded)) => self.flights.push_back(Flight { value, jobs: Vec::new(), moves, recorded, _held: held }),
-            Err(why) => card.failed(&why),
+            Err(why) => {
+                // (Nobody hears of the new places.)
+                moves.into_iter().zip(held).filter(|(m, _)| !m.copied).for_each(|(m, old)| *lock(&m.tex.made) = Stand::There(old));
+                card.failed(&why);
+            }
         }
     }
 
@@ -1106,11 +1129,13 @@ impl Worker {
             }
             let f = self.flights.pop_front().expect("just seen");
             f.jobs.into_iter().for_each(|j| done(Done::Filled(j)));
-            for (t, new) in f.moves {
+            for Move { tex, to, copied } in f.moves {
                 card.counts.moved.fetch_add(1, Relaxed);
-                card.counts.moved_bytes.fetch_add(new.place.bytes, Relaxed);
-                *lock(&t.made) = Stand::There(new);
-                done(Done::Moved(t));
+                card.counts.moved_bytes.fetch_add(to.place.bytes, Relaxed);
+                if copied {
+                    *lock(&tex.made) = Stand::There(to);
+                }
+                done(Done::Moved(tex));
             }
             self.idle.push(f.recorded);
         }
@@ -1310,6 +1335,73 @@ mod tests {
         assert_eq!(order, (0..200).collect::<Vec<u64>>());
         assert_eq!(card.counts.lists.load(Relaxed), FLYING as u64 + 1, "the rest goes in one");
         assert!(textures.iter().all(|t| card.read(t, &l, 0).as_ref() == Some(&painted[&(0, 0)])));
+        assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
+    }
+
+    /// A texture has its place before the card fills it, and may have to leave that in between: what it is filled with then goes to where it lies next.
+    #[test]
+    fn one_that_moves_before_it_is_filled_is_filled_where_it_lies_then() {
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        let mut worker = Worker::default();
+        let k = described(3, 256, 256, 1, 9, 98);
+        let l = tiles::layout(&k).expect("a layout");
+        let (tiled, pieces) = painted(&l, 11);
+        let read = Read { bytes: &tiled, offset: 0, image: &l, shift: 0 };
+        let same = |t: &Tex| (0..l.desc.mips).all(|level| card.read(t, &l, level).expect("read") == pieces[&(level, 0)]);
+        for filled_before in [false, true] {
+            // (As the thread that lays its rows out leaves it.)
+            let t = Tex::new(&card, &k, &l, 0);
+            let upload = card.lay(&t, &read, &read.pieces((0, l.desc.mips)).0).expect("room").0;
+            let was = t.there().expect("a texture").place;
+            let mut job = Some(Job { handle: 1, into: t.clone(), uploads: vec![upload], kept: None, since: Instant::now() });
+            if filled_before {
+                card.send(job.take().expect("a job"));
+                settle(&card, &mut worker);
+            }
+            // Its heap is to become empty, and the worker sends what lies there elsewhere; only then the rows come.
+            lock(&card.heaps).iter_mut().flatten().flatten().for_each(|h| h.closing = Some(Instant::now()));
+            lock(&card.moves).push_back(Arc::downgrade(&t));
+            worker.moves(&card);
+            job.into_iter().for_each(|j| card.send(j));
+            settle(&card, &mut worker);
+            assert!(t.there().expect("a texture").place != was, "it lies elsewhere");
+            assert!(same(&t), "filled before it moved: {filled_before}");
+        }
+        assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
+    }
+
+    /// ... and may have to leave the next place as well, before the card is through with the first move: only the last place counts.
+    #[test]
+    fn one_that_moves_twice_before_it_is_filled_is_filled_where_it_stays() {
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        let mut worker = Worker::default();
+        let k = described(3, 256, 256, 1, 9, 98);
+        let l = tiles::layout(&k).expect("a layout");
+        let (tiled, pieces) = painted(&l, 13);
+        let read = Read { bytes: &tiled, offset: 0, image: &l, shift: 0 };
+        let t = Tex::new(&card, &k, &l, 0);
+        let upload = card.lay(&t, &read, &read.pieces((0, l.desc.mips)).0).expect("room").0;
+        let place = || t.there().expect("a texture").place;
+        let mut places = vec![place()];
+        for _ in 0..2 {
+            lock(&card.heaps).iter_mut().flatten().flatten().for_each(|h| h.closing = Some(Instant::now()));
+            lock(&card.moves).push_back(Arc::downgrade(&t));
+            worker.moves(&card);
+            places.push(place());
+        }
+        assert!(places[0] != places[1] && places[1] != places[2] && worker.flights.len() == 2, "{places:?}");
+        // The card is through with the first move, and what fills the texture comes before the worker hears of the second.
+        let first = worker.flights[0].value;
+        // SAFETY: our fence; without an event the call returns when it has come so far.
+        unsafe { card.fence.SetEventOnCompletion(first, HANDLE::default()) }.expect("the first move");
+        worker.land(&card, first, &mut |_| ());
+        assert_eq!(place(), places[2], "it stays where it was sent last");
+        card.send(Job { handle: 1, into: t.clone(), uploads: vec![upload], kept: None, since: Instant::now() });
+        settle(&card, &mut worker);
+        assert_eq!(place(), places[2]);
+        assert!((0..l.desc.mips).all(|level| card.read(&t, &l, level).expect("read") == pieces[&(level, 0)]));
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
     }
 
