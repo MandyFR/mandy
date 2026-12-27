@@ -21,9 +21,6 @@
 use super::camera::Pose;
 use super::world::World;
 
-/// How far from the player the title's own pedestrians and traffic go when
-/// the streets are emptied.
-pub(super) const CLEAR_RADIUS: f32 = 300.0;
 /// A hidden player is looked at this often and hidden again if the title
 /// showed it.
 const HIDE_TICKS: u32 = 60;
@@ -38,7 +35,9 @@ pub(super) struct Hold {
     frozen: bool,
     frozen_applied: bool,
     empty: bool,
-    cleared: bool,
+    /// The title has been asked to empty its streets; that it could not was said.
+    empty_applied: bool,
+    empty_warned: bool,
     hidden: bool,
     hidden_applied: bool,
     /// Ticks left to ask the player to show again.
@@ -64,10 +63,8 @@ impl Hold {
         self.frozen = on;
     }
 
-    /// Turning it on clears the area around the player again on the next tick.
     pub(super) fn set_empty(&mut self, on: bool) {
         self.empty = on;
-        self.cleared = false;
     }
 
     pub(super) fn set_hidden(&mut self, on: bool) {
@@ -158,14 +155,24 @@ impl Hold {
                 }
             }
         }
+        // Who is already there is removed by the usual engine's own action, in
+        // the title's deferred call: its area clear asked from this tick
+        // crashed one run and hung another.
+        if self.empty != self.empty_applied {
+            match world.empty_streets(self.empty) {
+                Ok(()) => {
+                    tracing::info!(empty = self.empty, "scene hold: the title's update asked to empty its streets");
+                    self.empty_applied = self.empty;
+                }
+                Err(why) if !self.empty_warned => {
+                    tracing::warn!("scene hold: who is in the streets stays: {why}");
+                    self.empty_warned = true;
+                }
+                Err(_) => {}
+            }
+        }
         if self.empty {
             world.no_population();
-            if !self.cleared {
-                let at = world.coords(world.player());
-                world.clear_area(at, CLEAR_RADIUS);
-                tracing::info!("scene hold: streets emptied within {CLEAR_RADIUS} m of {at:?}");
-                self.cleared = true;
-            }
         }
         Ok(())
     }
@@ -250,13 +257,24 @@ mod tests {
     }
 
     #[test]
-    fn empty_streets_clear_the_area_once_per_switch_on_and_hold_the_population_every_tick() {
+    fn empty_streets_ask_the_title_once_per_change_and_hold_the_population_every_tick() {
         let mut hold = Hold::default();
         hold.set_empty(true);
-        assert_eq!(tick(&mut hold), ["no population", "clear"]);
+        assert_eq!(tick(&mut hold), ["empty true", "no population"]);
         assert_eq!(tick(&mut hold), ["no population"]);
         hold.set_empty(true);
-        assert_eq!(tick(&mut hold), ["no population", "clear"]);
+        assert_eq!(tick(&mut hold), ["no population"]);
+        hold.set_empty(false);
+        assert_eq!(tick(&mut hold), ["empty false"]);
+        assert!(tick(&mut hold).is_empty());
+        // One that cannot be asked yet is asked again.
+        let world = Fake::default();
+        world.no_emptying.set(true);
+        hold.set_empty(true);
+        assert_eq!(hold.tick(&world), Ok(()));
+        assert_eq!(world.did.take(), ["no population"]);
+        world.no_emptying.set(false);
+        assert_eq!(tick(&mut hold), ["empty true", "no population"]);
     }
 
     #[test]
