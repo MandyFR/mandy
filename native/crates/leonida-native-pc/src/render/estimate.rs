@@ -379,11 +379,11 @@ impl Recorder {
     }
 
     /// The program of [`Role::Misses`] is left out: nearly every ray comes to it, and floors seen at a slant would be white with the sky. With the
-    /// estimate for reflections it runs for what one sees through, and the estimate goes over it.
+    /// estimate for reflections it runs, and the estimate goes over it. (Without, a road's far end that mirrors is black where the screen has
+    /// nothing for it.)
     pub(super) fn misses_nothing(&self, pipe: Pipe) -> bool {
         match ctx!(self, pipe.values().1, u32) {
-            OPAQUE => true,
-            SEEN_THROUGH => !Wanted::now().follows(Role::Misses),
+            OPAQUE | SEEN_THROUGH => !Wanted::now().follows(Role::Misses),
             _ => false,
         }
     }

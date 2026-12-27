@@ -570,7 +570,7 @@ fn an_interface_for_an_ordinary_screen_is_brought_to_a_bright_one() {
     let shot = drawn(100.0, &under, true, Some(&over));
     assert_eq!(ten(at(&shot, 0, 0)), [520; 3], "white");
     // Seen as an ordinary screen shows it, the interface has its own colours again, and the picture is as it was where nothing covers it.
-    let seen = plain(&shot).unwrap();
+    let seen = plain_up_to(&shot, 1.0).unwrap();
     for (x, c) in colours.iter().enumerate().take(4) {
         let there = u32::from_le_bytes(seen[4 * x..4 * x + 4].try_into().unwrap());
         assert!(near(eight(there), eight(*c), 2), "{x}: {there:x} for {c:x}");
@@ -1005,4 +1005,30 @@ fn the_filters_are_the_usual_engines() {
     assert!(said.is_empty(), "{}", said.join(" | "));
     // Nothing is set: there is nothing of them.
     assert_eq!(Filters::now(), None);
+}
+
+/// Sky and water by day were one white in the file, though the screen showed them.
+#[test]
+fn a_bright_picture_keeps_what_is_above_white() {
+    let code = |nits: f64| {
+        let p = (nits / 10000.0f64).powf(0.1593017578125);
+        ((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p)).powf(78.84375)
+    };
+    let grey = |nits: f64, top: f64| dimmed([code(nits); 3], 100.0, top)[1];
+    // (Nothing above white: every one as it is.)
+    assert!((grey(100.0, 1.0) - 1.0).abs() < 1e-3 && (grey(300.0, 1.0) - 1.0).abs() < 1e-9);
+    // Up to half of white nothing changes, above it brighter stays brighter, and the brightest is white.
+    assert!((grey(40.0, 4.0) - grey(40.0, 1.0)).abs() < 1e-9);
+    let steps = [50.0, 100.0, 200.0, 300.0, 400.0].map(|nits| grey(nits, 4.0));
+    assert!(steps.windows(2).all(|s| s[1] > s[0] + 0.02), "{steps:?}");
+    assert!((steps[4] - 1.0).abs() < 1e-3, "{steps:?}");
+    // How bright it gets: a tenth of the picture is at four times white; a single texel does not count.
+    let shot = |bright: usize| {
+        let word = |nits: f64| (0..3).fold(0u32, |w, i| w | ((code(nits) * 1023.0).round() as u32) << (10 * i));
+        let rows = (0..34_000).flat_map(|i| word(if i < bright { 400.0 } else { 20.0 }).to_le_bytes()).collect();
+        Shot { size: [340, 100], format: DXGI_FORMAT_R10G10B10A2_UNORM, pitch: 4 * 340, rows, white: 100.0 }
+    };
+    assert!((brightest(&shot(3_400)) - 4.0).abs() < 0.1, "{}", brightest(&shot(3_400)));
+    assert_eq!(brightest(&shot(1)), 1.0);
+    assert_eq!(brightest(&Shot { white: 0.0, ..shot(3_400) }), 1.0);
 }

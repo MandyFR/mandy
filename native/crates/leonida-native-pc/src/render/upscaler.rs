@@ -306,7 +306,8 @@ pub unsafe fn install(base: usize, hooks: &'static Hooks, kept: bool) -> Result<
         unsafe { leonida_native_loader::detour(base + f.rva, f.entry, f.rip_relative, ours, original) }.map_err(|e| format!("the engine: {what} at +{:#x}: {e}", f.rva))?;
     }
     tracing::info!("upscaler: {}", asked());
-    if asked().who == Who::Dlss && super::rr::on() {
+    // (Without rays it makes no picture, and the engine would keep a ray for each pixel for nothing: that stays until the game ends.)
+    if asked().who == Who::Dlss && super::rr::on() && super::light::rays() {
         // SAFETY: by contract.
         unsafe { super::rr::filters_off(base) };
     }

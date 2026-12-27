@@ -1395,13 +1395,44 @@ impl Shots for Asked {
 
 /// The picture with eight bits a colour, as an ordinary screen would show it.
 fn plain(shot: &Shot) -> Option<Vec<u8>> {
+    plain_up_to(shot, brightest(shot))
+}
+
+/// How bright a picture for a screen in HDR gets, as so many times white, leaving out the few brightest places (the sun, sparks). 1: not above white.
+fn brightest(shot: &Shot) -> f64 {
+    // (Of every 17th texel. More than this much has to share what is left below white with everything else.)
+    const MOST: f64 = 6.0;
+    if shot.white <= 0.0 || shot.format != DXGI_FORMAT_R10G10B10A2_UNORM {
+        return 1.0;
+    }
+    let row = 4 * shot.size[0] as usize;
+    let texels = shot.rows.chunks(shot.pitch).take(shot.size[1] as usize).flat_map(|r| r[..row].chunks_exact(4));
+    let mut all: Vec<f64> = texels.step_by(17).map(|w| most(light(tenths(w), f64::from(shot.white)))).collect();
+    if all.is_empty() {
+        return 1.0;
+    }
+    let at = (all.len() - 1) * 995 / 1000;
+    all.select_nth_unstable_by(at, f64::total_cmp).1.clamp(1.0, MOST)
+}
+
+/// A texel of ten bits a colour, each from 0 to 1.
+fn tenths(w: &[u8]) -> [f64; 3] {
+    let w = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+    [w & 1023, w >> 10 & 1023, w >> 20 & 1023].map(|c| f64::from(c) / 1023.0)
+}
+
+fn most(c: [f64; 3]) -> f64 {
+    c.into_iter().fold(0.0, f64::max)
+}
+
+/// As [`plain`]; `top`: so many times white is what comes out as white ([`dimmed`]).
+fn plain_up_to(shot: &Shot, top: f64) -> Option<Vec<u8>> {
     match shot.format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM => Some(shot.rows.clone()),
         DXGI_FORMAT_R10G10B10A2_UNORM => {
             let word = |w: &[u8]| {
-                let w = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
-                let c = [w & 1023, w >> 10 & 1023, w >> 20 & 1023].map(|c| f64::from(c) / 1023.0);
-                let [r, g, b] = if shot.white > 0.0 { dimmed(c, f64::from(shot.white)) } else { c }.map(|c| (c * 255.0).round() as u8);
+                let c = tenths(w);
+                let [r, g, b] = if shot.white > 0.0 { dimmed(c, f64::from(shot.white), top) } else { c }.map(|c| (c * 255.0).round() as u8);
                 [r, g, b, 255]
             };
             Some(shot.rows.chunks_exact(4).flat_map(word).collect())
@@ -1410,15 +1441,26 @@ fn plain(shot: &Shot) -> Option<Vec<u8>> {
     }
 }
 
-/// A colour for a screen in HDR as an ordinary one shows it, where white is `white` nits: brighter ones are white.
-fn dimmed(c: [f64; 3], white: f64) -> [f64; 3] {
+/// A colour for a screen in HDR as an ordinary one shows it, where white is `white` nits. What is brighter than that has no place there: for a picture
+/// that gets `top` times as bright, all above half of white moves closer together, so that sky and water by day are not one white. The three colours
+/// go together, or bright ones would change theirs. With a `top` of 1 all is as it was, and what is brighter is white.
+fn dimmed(c: [f64; 3], white: f64, top: f64) -> [f64; 3] {
+    const FROM: f64 = 0.5;
+    let c = light(c, white);
+    let bright = most(c);
+    let less = if bright > FROM && top > 1.0 { (bright / FROM).powf(FROM.recip().ln() / (top / FROM).ln() - 1.0) } else { 1.0 };
+    c.map(|c| (c * less).clamp(0.0, 1.0).powf(1.0 / 2.2))
+}
+
+/// How much light a colour for a screen in HDR is, as so many times white (`white` nits), in the colours of an ordinary one. (Those it has not are below 0.)
+fn light(c: [f64; 3], white: f64) -> [f64; 3] {
     let nits = c.map(|c| {
         let p = c.powf(1.0 / 78.84375);
         10000.0 * ((p - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * p)).powf(1.0 / 0.1593017578125)
     });
     // BT.2020 to BT.709.
     const NARROW: [[f64; 3]; 3] = [[1.6604910, -0.5876411, -0.0728499], [-0.1245505, 1.1328999, -0.0083494], [-0.0181508, -0.1005789, 1.1187297]];
-    NARROW.map(|row| (row.iter().zip(nits).map(|(m, n)| m * n).sum::<f64>() / white).clamp(0.0, 1.0).powf(1.0 / 2.2))
+    NARROW.map(|row| row.iter().zip(nits).map(|(m, n)| m * n).sum::<f64>() / white)
 }
 
 #[cfg(test)]
