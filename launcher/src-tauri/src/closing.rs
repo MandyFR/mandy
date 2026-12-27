@@ -57,10 +57,6 @@ pub fn ask(_process: u32, _family: Option<&Family>) -> Option<Duration> {
 #[cfg(target_os = "linux")]
 pub const LINUX_CLOSES_WITHIN: Duration = Duration::from_secs(16);
 
-/// How long [`asker`] may take before it counts as one that reached nobody.
-#[cfg(target_os = "linux")]
-const ASKS_WITHIN: Duration = Duration::from_secs(8);
-
 /// The command that asks the game of `config` to close, in the same Wine prefix: Wine's own `taskkill`, which sends its
 /// windows what their cross sends, and says so by its exit code when there is none. (By the program's name: the number a
 /// game has in Wine is not the one Linux gives it.)
@@ -74,11 +70,12 @@ pub fn asker(config: &crate::config::Config, base: &std::path::Path, root: &std:
     crate::linux::wrap_windows_command(&config, base, std::path::Path::new("taskkill"), root, &asked, &[], false).ok()
 }
 
-/// Runs `asker` aside; `nobody` becomes true when it reached no window of a game.
+/// Runs `asker` aside; `nobody` becomes true when it reached no window of a game. (One still at work when the game's time is
+/// up, on a PC with a lot to do, is no answer: the game has all of its time.)
 #[cfg(target_os = "linux")]
 pub fn ask_through(mut asker: std::process::Command, nobody: std::sync::Arc<std::sync::atomic::AtomicBool>) {
     std::thread::spawn(move || {
-        let reached = matches!(crate::process::output_within(&mut asker, ASKS_WITHIN), Ok(Some(said)) if said.status.success());
+        let reached = matches!(crate::process::output_within(&mut asker, LINUX_CLOSES_WITHIN), Ok(Some(said)) if said.status.success());
         nobody.store(!reached, std::sync::atomic::Ordering::Release);
     });
 }
