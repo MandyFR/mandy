@@ -439,6 +439,8 @@
         "look.start.stretch.label": "Étirer à la fenêtre",
         "look.start.vehicle_auto_center.about": "Auto : elle attend un peu après un mouvement de souris. Non : elle reste où tu l’as mise.",
         "look.start.vehicle_auto_center.label": "Caméra qui revient derrière le véhicule",
+        "look.start.vsync.about": "Pas de déchirure de l’image : une nouvelle image n’apparaît qu’au rafraîchissement de l’écran. Pour une télé ou un écran sans G-SYNC ni FreeSync ; avec l’un des deux, laisse-la désactivée.",
+        "look.start.vsync.label": "VSync",
         "look.start.wheel_invert.about": "La molette tourne dans l’autre sens.",
         "look.start.wheel_invert.label": "Inverser la molette",
         "look.status.fixed": "Fixé par {0} : non modifiable ici.",

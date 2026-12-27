@@ -435,6 +435,8 @@
         "look.start.stretch.label": "Rozciągnij do okna",
         "look.start.vehicle_auto_center.about": "Auto: czeka chwilę po ruchu myszy. Nie: zostaje tam, gdzie ją ustawisz.",
         "look.start.vehicle_auto_center.label": "Kamera wraca za pojazd",
+        "look.start.vsync.about": "Bez rozrywania obrazu: nowa klatka pojawia się tylko wtedy, gdy ekran się odświeża. Dla telewizora lub monitora bez G-SYNC i FreeSync; z jednym z nich zostaw wyłączone.",
+        "look.start.vsync.label": "VSync",
         "look.start.wheel_invert.about": "Kółko działa w drugą stronę.",
         "look.start.wheel_invert.label": "Odwróć kółko myszy",
         "look.status.fixed": "Ustawione przez {0}: tutaj nie można zmienić.",

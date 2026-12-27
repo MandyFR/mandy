@@ -436,6 +436,8 @@
         "look.start.stretch.label": "Adatta alla finestra",
         "look.start.vehicle_auto_center.about": "Auto: attende un attimo dopo il movimento del mouse. No: resta dove la metti.",
         "look.start.vehicle_auto_center.label": "La telecamera torna dietro al veicolo",
+        "look.start.vsync.about": "Niente tearing: una nuova immagine appare solo quando lo schermo si aggiorna. Per una TV o un monitor senza G-SYNC né FreeSync; con uno dei due, lascialo disattivato.",
+        "look.start.vsync.label": "VSync",
         "look.start.wheel_invert.about": "La rotella gira al contrario.",
         "look.start.wheel_invert.label": "Inverti la rotellina del mouse",
         "look.status.fixed": "Impostato da {0}: non modificabile qui.",

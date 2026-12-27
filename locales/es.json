@@ -437,6 +437,8 @@
         "look.start.stretch.label": "Estirar a la ventana",
         "look.start.vehicle_auto_center.about": "Auto: espera un poco tras mover el ratón. No: se queda donde la pones.",
         "look.start.vehicle_auto_center.label": "La cámara vuelve detrás del vehículo",
+        "look.start.vsync.about": "Sin cortes en la imagen (tearing): una imagen nueva solo aparece cuando la pantalla se refresca. Para una tele o un monitor sin G-SYNC ni FreeSync; con uno de ellos, déjalo desactivado.",
+        "look.start.vsync.label": "VSync",
         "look.start.wheel_invert.about": "La rueda gira al revés.",
         "look.start.wheel_invert.label": "Invertir la rueda del ratón",
         "look.status.fixed": "Fijado por {0}: no se puede cambiar aquí.",

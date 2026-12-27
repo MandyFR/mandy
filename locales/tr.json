@@ -436,6 +436,8 @@
         "look.start.stretch.label": "Pencereye uzat",
         "look.start.vehicle_auto_center.about": "Otomatik: fare hareketinden sonra biraz bekler. Kapalı: bıraktığın yerde kalır.",
         "look.start.vehicle_auto_center.label": "Kamera aracın arkasına döner",
+        "look.start.vsync.about": "Görüntü yırtılmaz: yeni kare yalnızca ekran yenilenirken gösterilir. G-SYNC veya FreeSync’i olmayan TV ve monitörler için; biri varsa kapalı bırak.",
+        "look.start.vsync.label": "VSync",
         "look.start.wheel_invert.about": "Tekerlek ters yöne döner.",
         "look.start.wheel_invert.label": "Fare tekerleğini ters çevir",
         "look.status.fixed": "{0} tarafından belirlendi: burada değiştirilemez.",
