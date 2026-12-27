@@ -1083,7 +1083,7 @@ impl Recorder {
                 return;
             }
             let (mut made, mut quad) = made;
-            if (self.skin.is_some() || rr::on()) && self.skin_turns() {
+            if (self.skin.is_some() || rr::makes()) && self.skin_turns() {
                 // (Ours went between: this draw begins a list of its own, which knows nothing yet.)
                 let again = if self.begin() { self.graphics_program(bits) } else { None };
                 let bound = again.is_some() && self.bind_targets(&self.list()).is_ok();
@@ -1144,7 +1144,7 @@ impl Recorder {
             }
             self.worked = true;
             self.tally.draws += 1;
-            if rr::on() {
+            if rr::makes() {
                 self.tell_of_rays(Pipe::Graphics);
             }
             if role == Some(Role::MirrorColours) {
@@ -1296,13 +1296,13 @@ impl Recorder {
             }
             self.worked = true;
             self.tally.dispatches += 1;
-            if rr::on() {
+            if rr::makes() {
                 self.tell_of_rays(pipe);
             }
             if let Some(role) = role {
                 self.follow(&list, pipe, &made.plan, role);
             }
-            if rr::on() {
+            if rr::makes() {
                 self.even_out(pipe);
                 self.own_rays(pipe);
             }
@@ -1638,7 +1638,7 @@ impl Recorder {
                 list.OMSetRenderTargets(colours, (colours != 0).then_some(handles.as_ptr()), false, depth.as_ref().map(std::ptr::from_ref));
             }
             self.targets_of = Some((views, colours));
-            if rr::on() {
+            if rr::makes() {
                 rr::targets(&formats[..colours as usize], &self.bound, r.space.frames());
             }
         }

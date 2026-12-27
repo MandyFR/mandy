@@ -60,7 +60,7 @@ impl Recorder {
         unsafe {
             if fog && let Some(moved) = fog::after(hash) {
                 said(&SAID[0], "fog and smoke", self.even_fog(pipe, moved));
-            } else if water && water::after(hash) && !rr::on() {
+            } else if water && water::after(hash) && !rr::makes() {
                 // (Ray Reconstruction wants the rays as they are, and does this itself.)
                 said(&SAID[1], "what water mirrors", self.gather_water(pipe));
             }

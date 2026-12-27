@@ -1,5 +1,5 @@
 //! The filters behind programs of the tests' that have the sums of the engine's steps, and their textures where those have them.
-use super::super::super::records;
+use super::super::super::{records, rr};
 use super::super::super::smooth::tests::{ONE, axes, constants, direction, red};
 use super::super::super::smooth::{ask_fog, ask_water};
 use super::*;
@@ -154,5 +154,20 @@ fn water_is_gathered_behind_the_step_that_resolves_it() {
         assert!(row.iter().all(|w| (red(w.0) - 4.0).abs() < 0.03), "{row:x?}");
     }
     assert!(step.row(7, 3).iter().all(|w| w.0 == 7));
+    // Ray Reconstruction does it itself, but only where DLSS makes the pictures: chosen with another upscaler it leaves this one its work.
+    let _rays = rr::MEASURES.lock().unwrap_or_else(|e| e.into_inner());
+    let there = rr::there();
+    rr::ask(true);
+    rr::offered(Ok(()));
+    ask_water(true);
+    let own = step.row(7, 3);
+    rr::made_by(false);
+    let others = step.row(7, 3);
+    rr::made_by(true);
+    ask_water(false);
+    rr::ask(false);
+    rr::offered(there);
+    assert!(own.iter().all(|w| w.0 == 7), "{own:x?}");
+    assert!(others.iter().all(|w| (red(w.0) - 4.0).abs() < 0.03), "{others:x?}");
     step.d.quiet();
 }

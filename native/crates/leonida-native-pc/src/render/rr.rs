@@ -137,6 +137,20 @@ pub(super) fn on() -> bool {
     ASKED.load(Relaxed) && THERE.load(Relaxed) && !GIVEN_UP.load(Relaxed)
 }
 
+/// Another upscaler than DLSS makes the pictures. (A word of its own: it is asked at every draw.)
+static ELSEWHERE: AtomicBool = AtomicBool::new(false);
+
+/// Who makes the pictures from here on.
+pub(super) fn made_by(dlss: bool) {
+    ELSEWHERE.store(!dlss, Relaxed);
+}
+
+/// Whether it is to make the pictures and can: what it reads is only gathered then, and what stands back for it does so only then.
+#[inline]
+pub(super) fn makes() -> bool {
+    on() && !ELSEWHERE.load(Relaxed)
+}
+
 pub(super) use filters::{frame, off as filters_off};
 use filters::{BACK, OFF, STAY};
 
