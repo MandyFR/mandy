@@ -24,7 +24,11 @@ pub mod full_reflections;
 mod instance_list;
 pub(crate) mod jobs;
 pub mod map_cursor;
+#[cfg(test)]
+mod mapped;
 pub(crate) mod order;
+mod phase_room;
+mod queue_put;
 pub mod rain;
 mod rain_range;
 mod ranges;
@@ -115,6 +119,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         small::install(base, hooks)?;
         jobs::install(base)?;
         order::install(base, hooks)?;
+        phase_room::install(base)?;
+        queue_put::install(base)?;
         effects::install(base, known(hooks.aim_vignette.as_ref(), "the dark corners while aiming")?)?;
         first_person::install(base, hooks)?;
         view_angle::install(base)?;
