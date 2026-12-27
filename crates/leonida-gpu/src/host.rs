@@ -7469,6 +7469,15 @@ struct Touch {
 }
 
 impl Touch {
+    /// Of a list of the layer's that copies the title textures `textures` (taken to a copy layout and back).
+    fn read_whole(textures: impl IntoIterator<Item = usize>, from: u64) -> Touch {
+        let mut touch = Touch { from, ..Touch::default() };
+        for key in textures {
+            touch.textures.insert(key, TexUse { write: false, bracket: true });
+        }
+        touch
+    }
+
     /// Of the lists `runs` of a submission, with its compare `card` and
     /// what its own work did, `noted`; `from`, its host queue's fence value
     /// signalled last before its lists.
@@ -13166,6 +13175,24 @@ impl Host {
         Ok(())
     }
 
+    /// [`Host::run_own`] for a list that reads `textures`, title textures (the picture the title presents, and the
+    /// planes over it): behind the compute flights in the air that touch them, as the present's own copy goes
+    /// ([`Host::execute_own`]). No flight either: the list and what the title sends later are not ordered here, which
+    /// the title's own waits for its present are for.
+    pub(crate) fn run_own_over(
+        &self,
+        textures: impl IntoIterator<Item = usize>,
+        list: &ID3D12GraphicsCommandList,
+        fence: &ID3D12Fence,
+        value: u64,
+    ) -> windows::core::Result<()> {
+        let submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
+            self.graphics_lists(&Touch::read_whole(textures, submitted[crate::queues::GRAPHICS]), 0);
+        }
+        self.run_own(list, fence, value)
+    }
+
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
     /// others. `textures` are the title textures the copy or plane draws
@@ -13209,13 +13236,13 @@ impl Host {
         let real = list.list.to_send();
         let copy_sent = real.is_some();
         let compute_before = self.present_compute_cutoff(&submitted);
-        let mut touch = Touch { from, ..Touch::default() };
-        if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
-            for key in textures {
-                touch.textures.insert(key, TexUse { write: false, bracket: true });
-            }
+        let touch = if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
+            let touch = Touch::read_whole(textures, from);
             self.graphics_lists(&touch, 0);
-        }
+            touch
+        } else {
+            Touch { from, ..Touch::default() }
+        };
         // Reflex: behind the waits above, the frame's submission may start here.
         let start = crate::reflex::StartPending::enter();
         let fence = crate::submitzones::host(|| {

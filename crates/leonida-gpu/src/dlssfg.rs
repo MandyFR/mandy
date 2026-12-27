@@ -2214,13 +2214,26 @@ impl Presenting {
         name: &'static str,
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
     ) -> bool {
+        self.run_over(host, name, None, record)
+    }
+
+    /// [`Self::run`] of a list that reads the title's textures `over` (none: only our own), which compute work of the
+    /// title's may still be writing ([`Host::run_own_over`]).
+    fn run_over(
+        &mut self,
+        host: &Host,
+        name: &'static str,
+        over: Option<Vec<usize>>,
+        record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
+    ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
         let_go(&mut self.retiring, finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
-        run_on(host, &mut self.lists, &mut self.sent, finished, Some(name), record, |list, value| {
-            host.run_own(list, &self.fence, value)
+        run_on(host, &mut self.lists, &mut self.sent, finished, Some(name), record, |list, value| match over {
+            Some(textures) => host.run_own_over(textures, list, &self.fence, value),
+            None => host.run_own(list, &self.fence, value),
         })
     }
 
@@ -4080,7 +4093,11 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
-    let ran = p.run(host, CARD_KEPT, |list, zones| {
+    // (The compute queue may still be writing the picture: the list goes behind that.)
+    let read = std::iter::once(std::ptr::from_ref(shown) as usize)
+        .chain(over.iter().map(|plane| std::ptr::from_ref(plane.0) as usize))
+        .collect();
+    let ran = p.run_over(host, CARD_KEPT, Some(read), |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
