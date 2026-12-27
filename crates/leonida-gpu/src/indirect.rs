@@ -556,10 +556,13 @@ enum Groups {
     /// So many for each 16x16 tile with the reflections traced on half the
     /// grid, as the title does below its highest quality, and four times that on
     /// the full grid ([`lighting`]): the program takes its group's number apart by
-    /// the reflections' width against the screen's. (The rays sorted by
-    /// direction leave a few groups not full: more than this only where nearly
-    /// every pixel of the picture reflects.)
+    /// the reflections' width against the screen's.
     Reflected(u32),
+    /// The reflections' rays sorted by direction, 32 a group, on the same
+    /// grids: one group not full for each of the 8 directions in each 32x32
+    /// block at most, so 80,610 at 1080p on the full grid where every pixel
+    /// reflects (from another port, docs/credits.md).
+    ReflectedSorted,
     /// So many for each probe of the screen's: four of them for a 32x32 tile, or
     /// one for an 8x8 one with the lighting above the console's (the first two
     /// words of the title's table of levels, `apps/leonida` `gi_levels.rs`). And
@@ -589,6 +592,12 @@ impl Groups {
                     Groups::Tile8 => tiles(8),
                     Groups::Tiles(each) => tiles(16) * u128::from(each),
                     Groups::Reflected(each) => tiles(16) * u128::from(each) * if lit.full_grid { 4 } else { 1 },
+                    Groups::ReflectedSorted => {
+                        let half = if lit.full_grid { 1 } else { 2 };
+                        let [w, h] = [width, height].map(|n| n.div_ceil(half));
+                        let bins = u128::from(w.div_ceil(32)) * u128::from(h.div_ceil(32)) * 8;
+                        (u128::from(w) * u128::from(h) + bins * 31).div_ceil(32)
+                    }
                     Groups::Probes(each) => {
                         let (side, probes) = if lit.above_console { (8, 1) } else { (32, 4) };
                         let partly = if each > 1 { tiles(side * 16) * 8 } else { 0 };
@@ -736,8 +745,8 @@ const LONG: &[(&str, Groups)] = &[
     ("049459e0c78e0d50", Groups::Reflected(1)), // RayPrePass_Water
     ("05767b5d544b0c7a", Groups::Probes(1)), // ScreenProbes_TraceRays_Voxels
     ("068786c4b7e04851", Groups::Tiles(4)), // TemporalResolveAlpha
-    ("0873f80dd84a3c5c", Groups::Reflected(2)), // RaytraceShadows_Mixed
-    ("08e50a381bf0a55d", Groups::Reflected(2)), // RaytraceVBuffer_RayBinning_ShaderBinning_Shared
+    ("0873f80dd84a3c5c", Groups::ReflectedSorted), // RaytraceShadows_Mixed
+    ("08e50a381bf0a55d", Groups::ReflectedSorted), // RaytraceVBuffer_RayBinning_ShaderBinning_Shared
     ("09a73f5bcb3ee2e8", Groups::Reflected(1)), // RayBudgeting_Fill
     ("0b66319d2ec8ee68", Groups::Tiles(8)), // Primary_GenerateShaderBins
     ("0ea6fac38d096770", Groups::Content), // DenoiseShadowMaskLDSPacked
@@ -770,12 +779,12 @@ const LONG: &[(&str, Groups)] = &[
     ("3b91b8b7fbd36f87", Groups::Reflected(2)), // ResolveGBuffer_Water
     ("3c9d23fa83d63d43", Groups::Tiles(4)), // TemporalResolveOpaque2
     ("4031c6c05fa7ec48", Groups::Tiles(4)), // TemporalResolveOpaque_FrameStatistics
-    ("41d9434155880e8a", Groups::Reflected(2)), // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed
+    ("41d9434155880e8a", Groups::ReflectedSorted), // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed
     ("441c0b3940ddfa2d", Groups::Tiles(4)), // TemporalResolveWater
     ("4a1a6cda9de2974b", Groups::Tiles(8)), // Primary_ShadeCopy
     ("4ffbe3ba14ce55f2", Groups::Tiles(8)), // FinalGather_0_0_0_1
     ("50d8d611c254e5ed", Groups::Tiles(8)), // FinalGather_0_1_0_0
-    ("51ada146938b49a2", Groups::Reflected(2)), // RaytraceShadows_Shared
+    ("51ada146938b49a2", Groups::ReflectedSorted), // RaytraceShadows_Shared
     ("526c84818961beb6", Groups::Reflected(2)), // RaytraceVBuffer_Voxels
     ("534b3645dd344ab2", Groups::Tiles(8)), // RTShadowTrace32HQ_TiledFarOnly
     ("559d9f0184e15fe3", Groups::Content), // TraceShadowRays_Checkerboard
@@ -784,9 +793,9 @@ const LONG: &[(&str, Groups)] = &[
     ("6547aeeef562cc81", Groups::Tiles(4)), // TemporalResolve1_Opaque
     ("66d8f8f6a74feddb", Groups::Probes(4)), // ScreenProbes_GenerateRayBins
     ("693d1d787d4a22eb", Groups::Tiles(2)), // RTShadowTrace32TemporalHQ_OneOver4RPP_Tiled
-    ("697f2629f7dc5be0", Groups::Reflected(2)), // RaytraceVBuffer_Voxels_RayBinning
+    ("697f2629f7dc5be0", Groups::ReflectedSorted), // RaytraceVBuffer_Voxels_RayBinning
     ("6a6ba6d64dfab671", Groups::Tiles(8)), // FinalGather_0_0_1_1
-    ("6d7fe7745ab9c6d8", Groups::Reflected(2)), // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
+    ("6d7fe7745ab9c6d8", Groups::ReflectedSorted), // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
     ("6f2179fb967ad15a", Groups::Tiles(8)), // FinalGather_0_0_1_0
     ("6f225b641c5b0708", Groups::Tile8), // TransmissionVolumetrics_Tiled_LocalLights
     ("6f6258015564a908", Groups::Tiles(8)), // FinalGather_1_0_1_0
@@ -803,7 +812,7 @@ const LONG: &[(&str, Groups)] = &[
     ("8673201660135e58", Groups::Reflected(1)), // DeferredFallbacksWater_SkyProbe
     ("88def822f75bd744", Groups::Reflected(1)), // RayBudgeting_Cull
     ("89ed0b981f99573c", Groups::Reflected(1)), // ResolveVolumetrics
-    ("8e5d070d8d4793ea", Groups::Reflected(2)), // RaytraceVBuffer_RayBinning_ShaderBinning_Shared_WithFar
+    ("8e5d070d8d4793ea", Groups::ReflectedSorted), // RaytraceVBuffer_RayBinning_ShaderBinning_Shared_WithFar
     ("940c2635dc1312f4", Groups::Tiles(8)), // FinalGather_1_1_1_0
     ("9a33a94e28209a2f", Groups::Reflected(1)), // TemporalResolve2_Water
     ("9ac4b1d124bf5473", Groups::Probes(4)), // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning
@@ -923,12 +932,37 @@ mod parts_tests {
         for hash in ["7168dd781ca7efb9", "fd8393c7f4e0e3da", "88def822f75bd744", "03e3e26783a5799b", "dd411d22d78b3625"] {
             assert_eq!(long(hash), Some(Reflected(1)), "{hash}");
         }
-        for hash in ["f41afb810c1e29c6", "6d7fe7745ab9c6d8", "0fa0a1fcb90a8d21", "a6478bc7f3711c07", "381b0f5373ee35d4"] {
+        for hash in ["f41afb810c1e29c6", "0fa0a1fcb90a8d21", "a6478bc7f3711c07", "381b0f5373ee35d4"] {
             assert_eq!(long(hash), Some(Reflected(2)), "{hash}");
         }
         // The spatial filters are given one group a tile on either grid (`by_hash/code.rs`).
         for hash in ["63381c3250b287fa", "ff6fdf23ce0b9048"] {
             assert_eq!(long(hash), None, "{hash}");
+        }
+    }
+
+    /// Rays left over in each direction of each block: a part more than their number alone fills.
+    #[test]
+    fn the_sorted_reflections_have_a_part_for_the_groups_not_full() {
+        let sorted = long("0873f80dd84a3c5c").expect("in the table");
+        for (size, half, full) in [
+            ([1280, 720], 1, 1),
+            ([1712, 960], 1, 1),
+            ([1920, 1080], 1, 2),
+            ([2560, 1440], 1, 3),
+            ([3840, 2160], 2, 5),
+        ] {
+            assert_eq!([CONSOLE, FULL_GRID].map(|lit| sorted.parts(size, lit)), [half, full], "{size:?}");
+        }
+        // The programs that read the same list, one group an entry (697f by its name alone: its text was not read).
+        for hash in ["08e50a381bf0a55d", "41d9434155880e8a", "51ada146938b49a2", "697f2629f7dc5be0", "6d7fe7745ab9c6d8", "8e5d070d8d4793ea"] {
+            assert_eq!(long(hash), Some(Groups::ReflectedSorted), "{hash}");
+        }
+        // Never fewer than the rays alone take.
+        for size in [[1280, 720], [1920, 1080], [2560, 1440], [3840, 2160]] {
+            for lit in [CONSOLE, FULL_GRID] {
+                assert!(sorted.parts(size, lit) >= Groups::Reflected(2).parts(size, lit), "{size:?}");
+            }
         }
     }
 
