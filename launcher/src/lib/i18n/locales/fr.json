@@ -2013,7 +2013,7 @@
   "start.memory.setting": "Le jeu a besoin d’environ {needed} Go de mémoire et de fichier d’échange réunis, et ce PC en a {has} : il risque de se figer ou de se fermer en pleine partie. {page} agrandit le fichier d’échange en un clic.",
   "start.memory.title": "Windows risque de manquer de mémoire",
   "start.no_game.body.one": "{names} n’est pas dans {folder}, et le jeu ne démarre pas sans lui. Choisis le dossier qui contient le jeu entier, copié depuis ta Xbox.",
-  "start.no_game.body.other": "{n} des {all} fichiers de données du jeu ne sont pas dans {folder}. Choisis le dossier qui contient le jeu entier, copié depuis ta Xbox.",
+  "start.no_game.body.other": "{n} des {all} fichiers de données du jeu ne sont pas dans {folder} ({names}). Choisis le dossier qui contient le jeu entier, copié depuis ta Xbox.",
   "start.no_game.title": "Ce n’est pas le jeu entier",
   "start.open_setup": "Ouvrir {page}",
   "start.room.body": "Il reste {free} sur le disque {drive}, et la préparation des shaders en demande environ {needed}. Libère de la place, puis relance. Sinon le jeu les prépare pendant la partie, et saccade.",
