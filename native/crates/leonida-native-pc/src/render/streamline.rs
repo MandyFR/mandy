@@ -127,6 +127,7 @@ fn unlock(file: &Path) -> Result<(), String> {
         // SAFETY: a plain question.
         return Err(format!("MFG Unlocker does not load (Windows error {}): {}", unsafe { GetLastError() }, file.display()));
     }
+    UNLOCKED.store(true, Relaxed);
     tracing::info!("Streamline: MFG Unlocker is loaded before it: {}", file.display());
     Ok(())
 }
@@ -277,9 +278,19 @@ pub(super) fn retire(why: impl Into<String>) {
     *held(&WHY) = why;
 }
 
-/// The window's buffers are its own, and nobody wants them so any more.
+/// MFG Unlocker is loaded: Streamline is the only way to DLSS's pictures here.
+static UNLOCKED: AtomicBool = AtomicBool::new(false);
+
+/// The window's buffers are its own and keep the size they were made with: under Wine an RTX 3060 with MFG Unlocker faulted (Xid 31) each time they were made
+/// anew, unless Reflex was given up for the whole run.
+pub(super) fn keeps_buffers() -> bool {
+    UNLOCKED.load(Relaxed) && crate::panels::on_wine()
+}
+
+/// The window's buffers are its own, and nobody wants them so any more. (With MFG Unlocker they stay: ours has no pictures to make in their place, and on an
+/// RTX 3060 under Proton the card faulted as they went.)
 pub(super) fn is_over() -> bool {
-    phase() == RETIRED
+    phase() == RETIRED && !UNLOCKED.load(Relaxed)
 }
 
 /// For the menu's row.

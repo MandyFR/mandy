@@ -9,6 +9,10 @@ pub(in super::super) fn in_front() {
     IN_FRONT.store(true, Relaxed);
 }
 
+pub(in super::super) fn unlock(file: &Path) -> Result<(), String> {
+    super::unlock(file)
+}
+
 const PLAIN: Start = Start { wish: Wish::Auto, nvidia: true, card: Arch::Blackwell, wine: false, generates: true, upscaled: true, warp: false, unlocked: false, unfinished: false };
 
 #[test]

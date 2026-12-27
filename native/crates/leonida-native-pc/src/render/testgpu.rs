@@ -33,6 +33,16 @@ pub(crate) fn committed(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, bytes: u64
     r.expect("a buffer")
 }
 
+/// `LEONIDA_NATIVE_TEST_UNLOCKER`: MFG Unlocker's file, for an RTX 20 or 30. Before Streamline and the device.
+pub(crate) fn unlocker() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if let Some(file) = std::env::var_os("LEONIDA_NATIVE_TEST_UNLOCKER") {
+            println!("MFG Unlocker: {:?}", super::streamline::tests::unlock(file.as_ref()));
+        }
+    });
+}
+
 impl Gpu {
     /// `None` without a card, or where it may not be used (the test passes by).
     pub(crate) fn get() -> Option<Gpu> {
@@ -46,6 +56,7 @@ impl Gpu {
                     d.EnableDebugLayer();
                 }
             }
+            unlocker();
             let device = crate::d3d::tests::open(D3D_FEATURE_LEVEL_12_1)?;
             super::cvv::tried(&device);
             let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).ok()?;

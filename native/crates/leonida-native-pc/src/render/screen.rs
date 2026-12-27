@@ -248,6 +248,8 @@ impl State {
         let meant = canvas::meant_for(size);
         let canvas = Canvas::of(canvas::on_screen(meant, window::screens_size()), self.inside);
         let picture_is = size;
+        let kept = self.chain.as_ref().filter(|c| c.through && streamline::keeps_buffers()).map(|c| c.size);
+        let canvas = kept.map_or(canvas, |size| canvas.within(size));
         let size = canvas.size;
         if self.chain.as_ref().is_some_and(|c| c.through) && streamline::is_over() {
             // (A window has one set of buffers at a time: these go first.)
@@ -1312,11 +1314,12 @@ impl Pass {
                 what |= COVERED | if bright && !over.bright { OVER_IS_PLAIN } else { 0 };
             }
             let size = canvas.picture;
-            let own = laid.over.as_ref().map_or(size, |over| {
+            // (By the picture's own shape: the window may stretch the buffer.)
+            let own = laid.over.as_ref().map_or(picture, |over| {
                 let desc = over.texture.GetDesc();
                 [desc.Width as u32, desc.Height]
             });
-            let places = wanted.places(size, own);
+            let places = wanted.places(picture, own);
             if shown {
                 leonida_native_input::interface_at(canvas.interface(places[0]));
             }
@@ -1324,7 +1327,7 @@ impl Pass {
             let [left, top] = canvas.at.map(|n| (n as f32).to_bits());
             // (Only beside an interface there is something to make black.)
             let beside = if places[0] < 1.0 && laid.over.is_some() { canvas::beside() } else { 0.0 };
-            let by = picture[0] as f32 / size[0] as f32;
+            let [across, down] = [0, 1].map(|i| (picture[i] as f32 / size[i] as f32).to_bits());
             let [width, height] = size.map(|n| (n as f32).to_bits());
             let [red, green, blue] = wanted.tint(bright).map(f32::to_bits);
             let lift = wanted.lift.to_bits();
@@ -1333,7 +1336,7 @@ impl Pass {
                 slot, slot + 1, what, laid.white.to_bits(),
                 width, height, wanted.times().to_bits(), fit,
                 radar, edge, left, top,
-                by.to_bits(), beside.to_bits(), lift, 0,
+                across, beside.to_bits(), lift, down,
                 red, green, blue,
             ];
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
