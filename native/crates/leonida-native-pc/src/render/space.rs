@@ -1656,9 +1656,10 @@ impl Space {
         // (The tile both kinds share is of the second.)
         let card = (read / GRANULE).min(tiles);
         let own = tiles - card;
-        let heaps = self.in_a_row(card * GRANULE, own * GRANULE)?;
+        let (heaps, on_card) = self.in_a_row(card * GRANULE, own * GRANULE)?;
         let cpu = heaps[0].1.cpu;
-        let on_card = if !self.copies && (heaps.len() == 2 || own == 0) { card * GRANULE } else { 0 };
+        // (All of it the card's: nothing is left that would need a copy there.)
+        let (card, own) = if on_card == tiles * GRANULE { (tiles, 0) } else { (card, own) };
         let copy = (own != 0).then(|| self.heap(own * GRANULE)).transpose()?;
         // SAFETY: two mappings that stay (below), on 64 KiB each; memory of a new heap is nought.
         let cached = copy.as_ref().map(|c| unsafe { Cached::new(cpu + (card * GRANULE) as usize, c.cpu, (own * GRANULE) as usize) });
@@ -1829,33 +1830,56 @@ impl Space {
         place(n)
     }
 
-    /// Memory of the card and ordinary memory behind it, in one piece for the processor. (Heaps made one after the other are mapped so unless
-    /// something else is mapped in between.) Else ordinary memory for all of it: slower for the card, and right.
-    fn in_a_row(&self, card: u64, own: u64) -> Result<Vec<(u64, Heap)>, String> {
+    /// Memory of the card and ordinary memory behind it, in one piece for the processor. Where the first lies the driver says. The card never sees the
+    /// other (it has a copy), so that needs no heap, and is asked for at the first one's end. If something lies there, both are heaps: made one after the
+    /// other they are mapped in a row unless something else is mapped in between. (Where that was the only way no pair
+    /// of thirteen lay so in one start of six: 2 to 4 frames a second less, all the while the game ran.) (Windows gives them rising
+    /// addresses, and Linux falling ones: there it is the next try's memory of the card that lies before this one's other.) Else ordinary memory for all of it: slower for the card, and right. Where it is not right
+    /// ([`super::alike::ordinary_is_wrong`]), the card's for all of it: much slower for the processor. And how much from its beginning on is the card's.
+    fn in_a_row(&self, card: u64, own: u64) -> Result<(Vec<(u64, Heap)>, u64), String> {
         let ordinary = cvv::ORDINARY;
         if own == 0 {
-            return Ok(vec![(card, self.heap(card)?)]);
+            return Ok((vec![(card, self.heap(card)?)], if self.copies { 0 } else { card }));
         }
         if card != 0 && !self.copies {
             // (What does not fit is kept until the end: it fills the holes between others' addresses that the next would go to.)
-            struct Discarded<'a>(&'a Space, u64, Vec<(Heap, Heap)>);
-            impl Drop for Discarded<'_> {
+            /// What was made for the search. The count of heaps goes down again by those that go with it.
+            struct Tried<'a> {
+                space: &'a Space,
+                long: [u64; 2],
+                cards: Vec<Heap>,
+                others: Vec<Heap>,
+            }
+            impl Drop for Tried<'_> {
                 fn drop(&mut self) {
-                    if !self.2.is_empty() {
-                        self.0.counts.heaps.fetch_sub(self.2.len() as u64 * self.1, Relaxed);
-                    }
+                    self.space.counts.heaps.fetch_sub(self.cards.len() as u64 * self.long[0] + self.others.len() as u64 * self.long[1], Relaxed);
                 }
             }
-            let mut others = Discarded(self, card + own, Vec::new());
-            while others.2.len() < 64 && (others.2.len() as u64 + 1) * (card + own) <= TRIED {
-                let (a, b) = (self.heap(card)?, self.heap_of(own, ordinary, D3D12_HEAP_FLAG_NONE)?);
-                if b.cpu == a.cpu + card as usize {
-                    return Ok(vec![(card, a), (own, b)]);
+            let mut tried = Tried { space: self, long: [card, own], cards: Vec::new(), others: Vec::new() };
+            let Tried { cards, others, .. } = &mut tried;
+            while cards.len() < 64 && (cards.len() as u64 + 1) * (card + own) <= TRIED {
+                let first = self.heap(card)?;
+                if ordinary_at(first.cpu + card as usize, own as usize) {
+                    // (It counts with the heaps, as the block that is one does.)
+                    let now = self.counts.heaps.fetch_add(own, Relaxed) + own;
+                    self.counts.heaps_most.fetch_max(now, Relaxed);
+                    return Ok((vec![(card, first)], card));
                 }
-                others.2.push((a, b));
+                cards.push(first);
+                others.push(self.heap_of(own, ordinary, D3D12_HEAP_FLAG_NONE)?);
+                let at = |all: &[Heap]| all.iter().map(|h| h.cpu).collect::<Vec<_>>();
+                if let Some((a, b)) = one_after_the_other(&at(cards), &at(others), card as usize) {
+                    return Ok((vec![(card, cards.swap_remove(a)), (own, others.swap_remove(b))], card));
+                }
+            }
+            let at = |all: &[Heap]| all.iter().map(|h| format!("{:#x}", h.cpu)).collect::<Vec<_>>().join(" ");
+            tracing::info!("PC renderer: no memory of the card's ({} MiB) lies right before ordinary memory: at {}; and at {}", card >> 20, at(cards), at(others));
+            drop(tried);
+            if super::alike::ordinary_is_wrong(&self.device) {
+                return Ok((vec![(card + own, self.heap(card + own)?)], card + own));
             }
         }
-        Ok(vec![(card + own, self.heap_of(card + own, ordinary, D3D12_HEAP_FLAG_NONE)?)])
+        Ok((vec![(card + own, self.heap_of(card + own, ordinary, D3D12_HEAP_FLAG_NONE)?)], 0))
     }
 
     /// Memory the processor writes in place: the card's, or where that cannot be, ordinary memory that the card reads over the bus.
@@ -2057,6 +2081,23 @@ impl Space {
             + &if self.copies { format!(", {} of their writes from other memory; {} MiB beside the card in place of its own", c.from_elsewhere.load(Relaxed), mib(&c.beside)) } else { String::new() }
             + &cvv::left(&self.device).map_or_else(String::new, |(all, free)| format!("; NVIDIA's driver shows the processor {} MiB of the card's memory, {} of them free", all >> 20, free >> 20))
     }
+}
+
+/// Ordinary memory of nought at this very address, for good. `false`: something lies there.
+fn ordinary_at(at: usize, bytes: usize) -> bool {
+    // SAFETY: new memory where there is none, or nothing happens. What came elsewhere (the address was rounded) goes back at once.
+    unsafe {
+        let got = VirtualAlloc(Some(at as *const _), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if !got.is_null() && got as usize != at {
+            let _ = VirtualFree(got, 0, MEM_RELEASE);
+        }
+        got as usize == at
+    }
+}
+
+/// Which of `first`, each `long`, ends where one of `second` begins.
+fn one_after_the_other(first: &[usize], second: &[usize], long: usize) -> Option<(usize, usize)> {
+    first.iter().enumerate().find_map(|(a, at)| Some((a, second.iter().position(|b| *b == at + long)?)))
 }
 
 #[cfg(test)]
@@ -2560,6 +2601,26 @@ mod tests {
         println!("{}", space.line());
         let said = gpu.complaints();
         assert!(said.is_empty(), "{said:?}");
+    }
+
+    #[test]
+    fn memory_in_a_row_is_found_whichever_way_addresses_go() {
+        const LONG: [usize; 2] = [0x780_0000, 0x640_0000];
+        // One of each in turn: rising as on Windows, falling as on Linux, and with something else in between now and then.
+        let given = |falling: bool, holes: &[usize]| {
+            let (mut at, mut all) = (0x7f00_0000_0000usize, [Vec::new(), Vec::new()]);
+            for n in 0..6 {
+                let (long, hole) = (LONG[n % 2], if holes.contains(&n) { 0x1_0000 } else { 0 });
+                at = if falling { at - long - hole } else { at + hole };
+                all[n % 2].push(at);
+                at += if falling { 0 } else { long };
+            }
+            all
+        };
+        let found = |[a, b]: [Vec<usize>; 2]| one_after_the_other(&a, &b, LONG[0]);
+        assert_eq!((found(given(false, &[])), found(given(true, &[]))), (Some((0, 0)), Some((1, 0))));
+        assert_eq!((found(given(false, &[1])), found(given(true, &[2]))), (Some((1, 1)), Some((2, 1))));
+        assert_eq!((found(given(false, &[1, 3, 5])), found(given(true, &[2, 4]))), (None, None));
     }
 
     #[test]
