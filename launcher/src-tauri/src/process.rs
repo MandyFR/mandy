@@ -2010,7 +2010,7 @@ impl Runner {
                 output.note(&note);
             }
             output.status.mod_at_fault = at_fault;
-            output.status.short_file = output.status.reportable.then(|| crate::diagnostics::cut_short(&config.paths.game_dir)).flatten().filter(|_| kind == Kind::Play);
+            output.status.short_file = output.status.reportable.then(|| crate::diagnostics::cut_short(&config.paths.game_dir, &config.launch.advanced)).flatten().filter(|_| kind == Kind::Play);
             output.record_time(false);
             output.message(message);
             *active = Active::default();

@@ -158,14 +158,15 @@ pub fn size_problems(game_dir: &Path, files: &[ManifestFile]) -> Vec<FileProblem
 
 /// The game's file whose copy most likely did not finish, with its size and the one it should have: `levels.rpf (20.6 of
 /// 76.2 GB)`. Other packagings of the same game have files of slightly other sizes, so only one that lacks a twentieth and
-/// more is named, the one that lacks most.
-pub fn cut_short(game_dir: &Path) -> Option<String> {
-    most_cut_short(&size_problems(game_dir, manifest()))
+/// more is named, the one that lacks most, and only an archive: the small files beside them differ by more. Nothing where
+/// the player has turned the size check off.
+pub fn cut_short(game_dir: &Path, advanced: &str) -> Option<String> {
+    most_cut_short(&size_summary(game_dir, advanced).1)
 }
 
 fn most_cut_short(problems: &[FileProblem]) -> Option<String> {
     let lacks = |p: &FileProblem| p.expected.saturating_sub(p.found.unwrap_or(p.expected));
-    let worst = problems.iter().filter(|p| lacks(p) > 0 && lacks(p) >= p.expected / 20).max_by_key(|p| lacks(p))?;
+    let worst = problems.iter().filter(|p| is_archive(&p.name) && lacks(p) > 0 && lacks(p) >= p.expected / 20).max_by_key(|p| lacks(p))?;
     let gb = |bytes: u64| bytes as f64 / 1e9;
     Some(match worst.expected {
         1_000_000_000.. => format!("{} ({:.1} / {:.1} GB)", worst.name, gb(worst.found?), gb(worst.expected)),
@@ -844,7 +845,6 @@ pub fn reveal(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// The log zip reads the cache folder the run uses: a LEONIDA_CACHE_DIR typed in Advanced wins.
     /// As in a player's report: a quarter of the largest archive was there, and the game ended while it loaded.
     #[test]
     fn a_file_whose_copy_did_not_finish_is_named_and_another_packaging_is_not() {
@@ -853,9 +853,23 @@ mod tests {
         assert_eq!(most_cut_short(&[of("a.rpf", Some(0), 5_000_000), levels.clone()]).as_deref(), Some("levels.rpf (20.6 / 76.2 GB)"));
         assert_eq!(most_cut_short(&[of("a.rpf", Some(0), 5_000_000)]).as_deref(), Some("a.rpf (0.0 / 5.0 MB)"));
         assert_eq!(most_cut_short(&[of("a.rpf", Some(98), 100), of("b.rpf", Some(300), 100), of("c.rpf", None, 100)]), None);
+        assert_eq!(most_cut_short(&[of("logo.png", Some(0), 50_000)]), None, "no archive");
         assert_eq!(most_cut_short(&[]), None);
     }
 
+    #[test]
+    fn no_file_is_named_where_the_size_check_is_off() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join(GAME_EXE), b"x").unwrap();
+        let archive = manifest().iter().find(|file| is_archive(&file.name)).unwrap();
+        let path = path_of(temp.path(), &archive.name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"x").unwrap();
+        assert!(cut_short(temp.path(), "").is_some());
+        assert_eq!(cut_short(temp.path(), &format!("{SKIP_FILE_CHECK}=1")), None);
+    }
+
+    /// The log zip reads the cache folder the run uses: a LEONIDA_CACHE_DIR typed in Advanced wins.
     #[test]
     fn the_log_zip_reads_the_cache_folder_the_run_uses() {
         let mut config = Config::default();
