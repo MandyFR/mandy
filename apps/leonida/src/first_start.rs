@@ -188,6 +188,16 @@ fn sweep_since(text: &str, id: &str, made_at: u64) -> Option<Option<u64>> {
     Some(text.lines().find_map(|l| l.strip_prefix("since ")?.strip_prefix(id)?.strip_prefix(' ')?.trim().parse().ok()))
 }
 
+/// The list id of the version before the one that began at `since` with the list `id`, and when it first began, by the
+/// text of [`SWEPT`]. `None` for one that noted nothing.
+fn version_before<'a>(text: &'a str, id: &str, since: u64) -> Option<(&'a str, u64)> {
+    let began = |line: &'a str| {
+        let (of, at) = line.strip_prefix("since ")?.split_once(' ')?;
+        Some((of, at.trim().parse::<u64>().ok()?))
+    };
+    text.lines().filter_map(began).filter(|&(of, at)| of != id && at < since).max_by_key(|&(_, at)| at)
+}
+
 /// The first start's own steps; for the precompile that is to remove an earlier version's pipelines, when it first
 /// began, its id and the bytes of `warm-done.txt` before it.
 #[derive(Default)]
@@ -273,26 +283,32 @@ impl Steps for Real {
     }
 
     fn after(&mut self, pipelines: &Path) {
-        use leonida_gpu::pipeline::precompile::{remove_unnamed_blobs, source_time};
+        use leonida_gpu::pipeline::precompile::{keeps_the_version_before, remove_unnamed_blobs, source_time};
         let Some((since, id, marks)) = self.since.take() else { return };
         // (No store, or one given up for this translation: it looked at no blob.)
         let Some(identity) = id.split('-').nth(1) else { return };
         if crate::warm::no_blobs_to_keep(pipelines, identity) {
             return;
         }
+        // The version before keeps its own, for the player who goes back to it: what goes is of those before it.
+        let notes = std::fs::read_to_string(pipelines.join(SWEPT)).unwrap_or_default();
+        let before = version_before(&notes, &id, since).filter(|_| keeps_the_version_before(pipelines));
+        let of_before = before.and_then(|(of, _)| of.split('-').nth(1));
+        let fingerprints: Vec<&str> = [Some(identity), of_before].into_iter().flatten().collect();
         // First what says that an earlier version's pipelines are there: started again, it makes them again.
         let file = pipelines.join(MARK);
         let text = std::fs::read_to_string(&file).unwrap_or_default();
-        if let Err(e) = crate::warm::replace_whole(&file, &only_of(&text, &id))
-            .and_then(|()| crate::warm::forget_earlier(pipelines, identity, marks))
+        let left = before.map_or(String::new(), |(of, _)| only_of(&text, of)) + &only_of(&text, &id);
+        if let Err(e) = crate::warm::replace_whole(&file, &left)
+            .and_then(|()| crate::warm::forget_earlier(pipelines, &fingerprints, marks))
         {
             say!("The previous version's shaders are kept ({e}).");
             return;
         }
-        let (files, bytes) = remove_unnamed_blobs(since);
+        let (files, bytes) = remove_unnamed_blobs(before.map_or(since, |(_, began)| began));
         note(&pipelines.join(SWEPT), &format!("swept {}", source_time()));
         if files > 0 {
-            say!("The previous version's shaders are removed: {files} files, {} MB freed.", bytes >> 20);
+            say!("Older versions' shaders are removed: {files} files, {} MB freed.", bytes >> 20);
         }
     }
 }
@@ -1022,6 +1038,12 @@ mod tests {
         assert_eq!(sweep_since("swept 200\n", "L-A-N", 100), None, "an older version");
         assert_eq!(sweep_since("swept 100\nswept 200\n", "L-C-N", 300), Some(None));
         assert_eq!(sweep_since("", "L-A-N", 0), None, "a source time not known");
+        // From B to C, B's stay and A's go. A version that noted nothing is not known.
+        let notes = "since L-A-N 50\nswept 90\nsince L-B-N 100\nswept 190\nsince L-C-N 200\n";
+        assert_eq!(version_before(notes, "L-C-N", 200), Some(("L-B-N", 100)));
+        assert_eq!(version_before(notes, "L-B-N", 100), Some(("L-A-N", 50)));
+        assert_eq!(version_before(notes, "L-A-N", 50), None);
+        assert_eq!(version_before("swept 90\n", "L-C-N", 200), None);
         let note = "done L-A-N\nseen L-A-N 1 2\nstarted L-B-N\ndone L-B-N\nseen L-B-N 3 4\n";
         assert_eq!(only_of(note, "L-B-N"), "started L-B-N\ndone L-B-N\nseen L-B-N 3 4\n");
     }

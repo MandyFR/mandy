@@ -141,6 +141,9 @@ pub struct Policy {
     pub now: u64,
     /// How long a generation goes unused before it may be removed, in seconds.
     pub grace: u64,
+    /// How many of those that may be removed are kept all the same, the last
+    /// used first: what a player who goes back to the version before finds.
+    pub spared: usize,
 }
 
 impl Policy {
@@ -234,13 +237,19 @@ pub fn sweep(root: &Path, current: &str, policy: &Policy) -> io::Result<Swept> {
         let _ = std::fs::remove_dir_all(&dir);
         swept.freed += bytes.saturating_sub(folder_bytes(&dir));
     }
+    let mut older = Vec::new();
     for (name, dir) in generations {
         let mark = mark_of(&dir);
         if mark.made_at < policy.made_at && unused(mark.used, policy) {
-            remove_generation(root, &name, &dir, policy, &mut swept);
+            older.push((mark.used, name, dir));
         } else {
             swept.kept += 1;
         }
+    }
+    older.sort_by(|a, b| b.cmp(a));
+    swept.kept += older.len().min(policy.spared);
+    for (_, name, dir) in older.into_iter().skip(policy.spared) {
+        remove_generation(root, &name, &dir, policy, &mut swept);
     }
     if !legacy.is_empty() {
         legacy.sort();
@@ -320,6 +329,7 @@ pub fn sweep_unused(root: &Path, current: &str, by: &ByUse<'_>) -> io::Result<Sw
         made_at: 0,
         now: by.now,
         grace: by.grace,
+        spared: 0,
     };
     let ahead_of_now = |at: u64| at > by.now.saturating_add(AHEAD_MOST);
     let ahead = |what: String| -> io::Result<Swept> {
@@ -671,12 +681,14 @@ mod tests {
             made_at,
             now: NOW,
             grace: 3 * DAY,
+            spared: 0,
         }
     }
 
     fn no_wait(made_at: u64) -> Policy {
         Policy {
             grace: 0,
+            spared: 0,
             ..policy(made_at)
         }
     }

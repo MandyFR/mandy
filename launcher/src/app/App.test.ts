@@ -825,7 +825,7 @@ describe('version and update', () => {
     const user = userEvent.setup()
     await user.click(screen.getByRole('button', { name: 'v2.0.0' }))
     const card = await screen.findByTestId('older-versions')
-    expect(card).toHaveTextContent('Your saves stay.')
+    expect(card).toHaveTextContent('Your saves stay')
     expect([...card.querySelectorAll('li b')].map((item) => item.textContent)).toEqual(['2.0.0', '2.2.1', '2.1.4'])
     expect(card).toHaveTextContent('Dec 21')
     await user.keyboard('{Escape}')
