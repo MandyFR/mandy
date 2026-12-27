@@ -704,7 +704,9 @@ impl Rays {
         }
         t.built = Some(built);
         let place = t.beside.map(|(place, _)| place as u32);
-        self.places.put((at / ALIGN) as u32, place.unwrap_or(UNKEPT));
+        // (The list of places says what an instance may name. One of instances is none of that: it may lie where a structure of geometry was that was given
+        // back and that some instance still names, and the card's builder must not see it there. Only structures of instances vary.)
+        self.places.put((at / ALIGN) as u32, if varies { NOWHERE } else { place.unwrap_or(UNKEPT) });
         place.unwrap_or(NOWHERE)
     }
 

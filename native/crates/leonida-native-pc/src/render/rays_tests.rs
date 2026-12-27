@@ -70,6 +70,10 @@ fn what_is_kept_beside_a_structure_follows_it() {
     assert_eq!((place(b), r.beside(b), r.beside(a), r.at(b)), (more, Some(more.into()), None, Some((4096, Some(Built { small: true, ..is })))));
     // Built, with nothing kept: the list says so, for those who only ask whether there is a structure. Given back, it says there is none.
     assert_eq!((r.built(b, is, 0, false), place(b)), (NOWHERE, UNKEPT));
+    // A structure of instances has its bytes beside it, and is none an instance may name.
+    let top = r.take(4096).unwrap();
+    assert!(r.built(top, is, 100, true) != NOWHERE && r.beside(top).is_some());
+    assert_eq!(place(top), NOWHERE);
     // (Not before the card is through with the frames that name it.)
     r.given_back(b, "");
     for _ in 1..super::super::field::FRAMES {
