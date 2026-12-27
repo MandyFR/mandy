@@ -545,30 +545,19 @@ pub(crate) fn bound_capped(list: &HostList, src: (&ID3D12Resource, u64)) -> Opti
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, 0).then_some((dst, at))
 }
 
-/// `LEONIDA_MESH_RECORDS_BOUND`: the title's mesh records are held to the clamp's limits ahead of the execution. Unset, on an
-/// RTX 50 that lost its card in one of the last runs or in the last seven days: those stop in the pass that draws the world's
-/// objects by such records, and one that nothing wrote asks for more groups than a card may be given.
+/// `LEONIDA_MESH_RECORDS_BOUND=1`: the title's mesh records are held to the clamp's limits ahead of the execution. To find out
+/// whether an RTX 50 stops for one: those stop in the pass that draws the world's objects by such records, and one that
+/// nothing wrote asks for more groups than a card may be given. Off everywhere: a clamp and its barrier for each draw took an
+/// RTX 4070 from 37 frames a second to 11.
 pub(crate) fn mesh_records_bound() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = mesh_bound_asked(std::env::var_os("LEONIDA_MESH_RECORDS_BOUND").as_deref(), || {
-            crate::by_generation::is_blackwell() && crate::lostbefore::lately()
-        });
+        let on = leonida_core::switch::on("LEONIDA_MESH_RECORDS_BOUND");
         if on {
-            tracing::info!(
-                "the title's mesh records are held to what a card may be given (LEONIDA_MESH_RECORDS_BOUND: by itself on an \
-                 RTX 50 whose last runs lost it; 0: as the title wrote them)"
-            );
+            tracing::info!("the title's mesh records are held to what a card may be given, and the game is much slower (LEONIDA_MESH_RECORDS_BOUND)");
         }
         on
     })
-}
-
-fn mesh_bound_asked(value: Option<&std::ffi::OsStr>, by_itself: impl FnOnce() -> bool) -> bool {
-    match value.filter(|v| !v.to_string_lossy().trim().is_empty()) {
-        Some(value) => leonida_core::switch::value_on("LEONIDA_MESH_RECORDS_BOUND", Some(value)),
-        None => by_itself(),
-    }
 }
 
 /// `records` mesh records at `src`, `stride` bytes apart and as many as `count` says of them, clamped into a place of the
@@ -1414,15 +1403,7 @@ fn record_passes(c: &Clamp, l: &impl ComputePass, budget: u64, passes: &[Pass]) 
 
 #[cfg(test)]
 mod mesh_bound_tests {
-    use super::{mesh_bound_asked, validate_layout};
-    use std::ffi::OsStr;
-
-    #[test]
-    fn mesh_records_are_held_where_it_is_asked_for_and_by_itself_after_a_loss_alone() {
-        let asked = |value: Option<&str>, by_itself| mesh_bound_asked(value.map(OsStr::new), || by_itself);
-        assert!(asked(None, true) && asked(Some(" "), true) && asked(Some("1"), false));
-        assert!(!asked(None, false) && !asked(Some("0"), true));
-    }
+    use super::validate_layout;
 
     /// As the title has them: some strides, and counts of none to thousands.
     #[test]
