@@ -5,9 +5,10 @@ its x86-64 code. The way there is [WinMac](https://github.com/sahib453/WinMac)'s
 
 **Where it stands.** Only the native engine ([native-engine.md](native-engine.md)) has been tried in play, on one Mac (M4 Max, 36 GB, macOS 26.7, D3DMetal 4.0 beta 4).
 It reaches the world and holds the 30 frames a second it is limited to (Series S, 1920x1080 by the game's own upscaler): 29.6 over a minute in the
-city at noon without ray tracing, 30.0 and 29.5 with it, by a script that stands still, and less while pipelines are still being compiled. Ten starts in a row, of 164 to
-760 s each, did not get stuck, six of them with rays. Without rays what lies in the shade is nearly black. Clothes and roads were black until their mesh programs
-fitted Metal's 32 KiB (below); in the two places looked at since, nothing is. A tour of
+city at noon without ray tracing, 30.0 and 29.5 with it, by a script that stands still, and less while pipelines are still being compiled. Twelve starts in a row, of 164 to
+760 s each, did not get stuck, eight of them with rays. Without rays what lies in the shade is nearly black. Clothes and roads were black until their mesh programs
+fitted Metal's 32 KiB (below); in the two places looked at since, nothing is. By night, in fog and in heavy rain, one street corner was looked at from three sides: lamps,
+signs and headlights light what they should, roads and skin are wet, at 26.7 to 30.0 frames a second. Falling drops could not be made out for certain in still pictures. A tour of
 fifteen stops in the city (760 s, with rays) had 28.8 or more at thirteen of them, 26.2 at one, and 16.3 at one where programs were compiled for 8 s in one frame; the next one 30.0 at
 thirteen, 28.6 at one and 25.5 at one, where the camera stood lower and saw down the street. Views that full come to some 25 in both. Those starts had
 `LEONIDA_NATIVE_RENDER_PREPARE=0`: without it some 110,000 pipelines are compiled before play. Nobody has played with it yet,
@@ -45,7 +46,7 @@ Measured on the Mac above unless it says otherwise.
   buffers were made shorter there, and has not since.
 * **A writable image has no size unless its level is named.** HLSL's compiler names none, for there is one alone; D3DMetal then says nought by nought, and the sun's shadows had
   the edges of the tiles they are reckoned in. The packs for Macs name level 0. WinMac does so for one program only, because with all of them it saw speckles on
-  skin; here it is all of them, and nobody has looked at a lit face closely yet.
+  skin; here it is all of them, and a face from a metre away has none, by day and by night.
 * **Programs are compiled for Macs alone** (`amd-32-later-mac`, [the pack's README](../native/pack/README.md)): the order of an export's values, the `HASH` part, the level of a writable image, the order of a mesh program's values, the clip distances.
 * **Mesh programs hand on 32 KiB at most, and Metal counts more than D3D12**: the gaps between the values too. The packs for Macs put the values in the order with the
   smallest gaps where they would not fit, and where that is not enough leave out the clip distances that never clip. 67 of 8,765 mesh programs do not fit even so, and are not
@@ -62,6 +63,10 @@ Measured on the Mac above unless it says otherwise.
   the Mac is started again. `LEONIDA_NATIVE_D3D12_DRED=1` says in the log what the card was at.
 * **Wine's `RtlVirtualUnwind2`** writes the handler without asking whether there is a place for it and does not look at the stack's limits (`leonida-native-loader`, `crash.rs`).
 * `make-pack` once died in Wine's own heap (`find_free_block` in its `ntdll`; why is not known) and then stood still. Started again it goes on where it was.
-* **The test of depth bounds is said to be there and is not done** (WinMac found it too): `draws_of_every_kind_make_the_picture_they_should` fails for it.
+* **The test of depth bounds is said to be there and is not done** (WinMac found it too): `draws_of_every_kind_make_the_picture_they_should` fails for it. 226 of the 99,323 pipelines ask
+  for it, all with a stencil; none of them drew in the sixteen frames written down so far, by day, by night, in fog and in rain.
+* **Two things WinMac has to go round are right here**, with beta 4 on an M4 Max: 64-bit maxima on images (1,406 pixel programs and 2 compute programs of the pack have one) and typed
+  views of three floats. A program of our own had all 256 texels and all 24 numbers right, twice. Older chips and other versions have not been tried. Samples with a bias in compute
+  programs, which D3DMetal is said to get wrong, the pack has none of.
 * Some tests cannot pass there: Wine has no software device (WARP), tells no thread's cycles, and gives memory below the engine's own offsets, over which
   sums in the tests run past the end in a debug build.
