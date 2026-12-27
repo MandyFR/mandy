@@ -2416,55 +2416,62 @@ mod gpu {
         HostShader { dxil: s.finish(), ..super::super::host::stub_ps() }
     }
 
-    /// Metal (a Mac, behind D3DMetal) lays each value of a mesh program at a multiple of its own size, in the order they are declared in, and makes
-    /// nothing of a program whose values take more than 32 KB so; D3D12 counts the components alone. Sixteen values of three and four components by
-    /// turns take 51,200 bytes of 128 vertices as they stand, and 30,720 with those of four first. So on a Mac they are declared in that order,
-    /// and a pixel program, which is not made anew, still finds each of them.
-    #[test]
-    fn a_mac_draws_a_mesh_program_whose_values_fit_in_another_order() {
-        const WIDTHS: [u8; 16] = [3, 4, 3, 4, 3, 4, 3, 4, 3, 4, 3, 4, 3, 4, 3, 4];
+    /// [`mesh_words`]' program that also hands on values of these many components (TEXCOORD0 and on), whose components, counted from 1 on through
+    /// them all, hold their numbers; with `distances` (the four VGPRs they are in once the place is handed on) also as many clip distances, declared
+    /// before them. Its code, its parameter exports and its output signature.
+    fn weighed_mesh(widths: &[u8], distances: Option<[u8; 4]>) -> (Vec<u32>, Vec<VsOutput>, Vec<u8>) {
         let mut words = mesh_words(&counts_of_user_data());
         assert_eq!(words.pop(), Some(S_ENDPGM));
-        let (mut outputs, mut elements, mut names) = (Vec::new(), vec![[0, 0, 0, 1, 3, 0, 0xF, 0]], b"SV_Position\0TEXCOORD\0".to_vec());
+        let (mut outputs, mut elements) = (Vec::new(), vec![[0, 0, 0, 1, 3, 0, 0xF, 0]]);
+        let mut names = b"SV_Position\0TEXCOORD\0SV_ClipDistance\0".to_vec();
+        let hand_on = |words: &mut Vec<u32>, target: u32, from: [u8; 4]| {
+            words.extend([v_cmp_gt_v0(20), s_and_saveexec_vcc(22), 0xF800_0000 | target, u32::from_le_bytes(from), s_or_exec(22)]);
+        };
+        if let Some(from) = distances {
+            // exp pos1
+            hand_on(&mut words, 0xDF, from);
+            elements.push([0, 21, 0, 2, 3, 1, 0xF, 0]);
+        }
+        let first = elements.len() as u8;
         let mut number = 0;
-        for (k, cols) in (0u8..).zip(WIDTHS) {
-            // Component n of them all, counted from 1 on, holds n: v_mov_b32 v1.., n; exp param<k> v1, v2, v3, v4
+        for (k, &cols) in (0u8..).zip(widths) {
+            // v_mov_b32 v1.., n; exp param<k> v1, v2, v3, v4
             for c in 0..cols {
                 number += 1;
                 words.extend([vop1(0x001, 1 + c, 255), (number as f32).to_bits()]);
             }
-            let export = 0xF800_0200 | u32::from(k) << 4 | ((1 << cols) - 1);
-            words.extend([v_cmp_gt_v0(20), s_and_saveexec_vcc(22), export, 0x0403_0201, s_or_exec(22)]);
-            outputs.push(VsOutput { usage: Usage::Generic, row: k + 1, param: k, fp16: false, pack2: false });
-            elements.push([0, 12, u32::from(k), 0, 3, u32::from(k) + 1, (1 << cols) - 1, 0]);
+            hand_on(&mut words, 0x200 | u32::from(k) << 4 | ((1 << cols) - 1), [1, 2, 3, 4]);
+            outputs.push(VsOutput { usage: Usage::Generic, row: k + first, param: k, fp16: false, pack2: false });
+            elements.push([0, 12, u32::from(k), 0, 3, u32::from(k + first), (1 << cols) - 1, 0]);
         }
         words.push(S_ENDPGM);
         let table = 8 + 32 * elements.len() as u32;
         elements.iter_mut().for_each(|e| e[1] += table);
         let mut signature: Vec<u8> = [elements.len() as u32, 8].iter().chain(elements.iter().flatten()).flat_map(|w| w.to_le_bytes()).collect();
         signature.append(&mut names);
+        (words, outputs, signature)
+    }
 
-        let made = |mac| {
-            let was = lower::TEST_HOST_MAC.replace(Some(mac));
-            let shader = mesh_shader_of(&words, true, outputs.clone(), &signature).0;
-            lower::TEST_HOST_MAC.set(was);
-            let c = crate::dxbc::Container::parse(&shader.dxil).unwrap();
-            let declared = super::super::signature(c.part(crate::dxbc::FourCC::OSG1).unwrap().data).unwrap();
-            let declared: Vec<_> = declared.iter().map(|e| (e.row, e.name.clone(), e.index, e.cols)).collect();
-            (shader, declared)
-        };
-        let value = |row, k: u32| (Some(row), "TEXCOORD".to_owned(), k, WIDTHS[k as usize]);
-        let place = (Some(0), "SV_Position".to_owned(), 0, 4);
-        let as_they_stand: Vec<_> = std::iter::once(place.clone()).chain((0..16).map(|k| value(k + 1, k))).collect();
-        let by_width: Vec<_> = std::iter::once(place).chain((1..).zip((1..16).step_by(2).chain((0..16).step_by(2))).map(|(row, k)| value(row, k))).collect();
-        assert_eq!(made(false).1, as_they_stand);
-        let (shader, declared) = made(true);
-        // (Before it is drawn: a list that draws with a program Metal refused may never come to an end.)
-        assert_eq!(declared, by_width);
+    /// A [`weighed_mesh`] translated for a Mac or for another host, and what it declares: the row, name, number and components of each value.
+    #[allow(clippy::type_complexity)]
+    fn made_for(mac: bool, (words, outputs, signature): &(Vec<u32>, Vec<VsOutput>, Vec<u8>)) -> (HostShader, Vec<(Option<u32>, String, u32, u8)>) {
+        let was = lower::TEST_HOST_MAC.replace(Some(mac));
+        let shader = mesh_shader_of(words, true, outputs.clone(), signature).0;
+        lower::TEST_HOST_MAC.set(was);
+        let c = crate::dxbc::Container::parse(&shader.dxil).unwrap();
+        let declared = super::super::signature(c.part(crate::dxbc::FourCC::OSG1).unwrap().data).unwrap();
+        let declared = declared.iter().map(|e| (e.row, e.name.clone(), e.index, e.cols)).collect();
+        (shader, declared)
+    }
 
-        let ps = weighing_ps(&WIDTHS);
+    /// Draws a [`weighed_mesh`] of these widths on the hardware and on WARP: each pixel drawn has the right sum of all the components. Which
+    /// pixels of the target's 128 by 128 are drawn, for each of the two that is there.
+    fn weighed(shader: &HostShader, widths: &[u8]) -> Vec<Vec<bool>> {
+        let ps = weighing_ps(widths);
+        let number: u32 = widths.iter().map(|&cols| u32::from(cols)).sum();
         let want: f32 = (1..=number).map(|n| (n * n) as f32).sum();
         let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
         for (label, warp) in [("hardware", false), ("warp", true)] {
             let host = match device(warp) {
                 Ok(host) => host,
@@ -2473,11 +2480,55 @@ mod gpu {
                     continue;
                 }
             };
-            let red = draw_mesh_with(&host, &shader, &ps, [128, 126]).unwrap_or_else(|e| panic!("{label}: {e}")).0;
-            let drawn: Vec<f32> = red.into_iter().map(f32::from_bits).filter(|&x| x != 1.0).collect();
-            assert!(!drawn.is_empty(), "{label}: nothing is drawn");
-            let wrong = drawn.iter().find(|&&x| (x - want).abs() > 0.5);
+            let red = draw_mesh_with(&host, shader, &ps, [128, 126]).unwrap_or_else(|e| panic!("{label}: {e}")).0;
+            let drawn: Vec<bool> = red.iter().map(|&x| x != 1f32.to_bits()).collect();
+            assert!(drawn.contains(&true), "{label}: nothing is drawn");
+            let wrong = red.into_iter().map(f32::from_bits).find(|&x| x != 1.0 && (x - want).abs() > 0.5);
             assert!(wrong.is_none(), "{label}: {wrong:?}, not {want}");
+            out.push(drawn);
+        }
+        out
+    }
+
+    /// Metal (a Mac, behind D3DMetal) lays each value of a mesh program at a multiple of its own size, in the order they are declared in, and makes
+    /// nothing of a program whose values take more than 32 KB so; D3D12 counts the components alone. Sixteen values of three and four components by
+    /// turns take 51,200 bytes of 128 vertices as they stand, and 30,720 with those of four first. So on a Mac they are declared in that order,
+    /// and a pixel program, which is not made anew, still finds each of them.
+    #[test]
+    fn a_mac_draws_a_mesh_program_whose_values_fit_in_another_order() {
+        const WIDTHS: [u8; 16] = [3, 4, 3, 4, 3, 4, 3, 4, 3, 4, 3, 4, 3, 4, 3, 4];
+        let mesh = weighed_mesh(&WIDTHS, None);
+        let value = |row, k: u32| (Some(row), "TEXCOORD".to_owned(), k, WIDTHS[k as usize]);
+        let place = (Some(0), "SV_Position".to_owned(), 0, 4);
+        let as_they_stand: Vec<_> = std::iter::once(place.clone()).chain((0..16).map(|k| value(k + 1, k))).collect();
+        let by_width: Vec<_> = std::iter::once(place).chain((1..).zip((1..16).step_by(2).chain((0..16).step_by(2))).map(|(row, k)| value(row, k))).collect();
+        assert_eq!(made_for(false, &mesh).1, as_they_stand);
+        let (shader, declared) = made_for(true, &mesh);
+        // (Before it is drawn: a list that draws with a program Metal refused may never come to an end.)
+        assert_eq!(declared, by_width);
+        weighed(&shader, &WIDTHS);
+    }
+
+    /// Four clip distances take 32 bytes of each corner there. This program is too much with them in any order (33,280 bytes at best), but three of them
+    /// are the constants 0 and 1 and never clip. So on a Mac it hands on the one that can, which cuts what is left of the target's middle.
+    #[test]
+    fn a_mac_draws_a_mesh_program_that_fits_without_the_distances_that_never_clip() {
+        const WIDTHS: [u8; 14] = [1, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4];
+        // (its place's x, z and w)
+        let mesh = weighed_mesh(&WIDTHS, Some([1, 3, 4, 3]));
+        let place = (Some(0), "SV_Position".to_owned(), 0, 4);
+        let distances = |row, cols| (Some(row), "SV_ClipDistance".to_owned(), 0, cols);
+        let value = |row, k: u32| (Some(row), "TEXCOORD".to_owned(), k, WIDTHS[k as usize]);
+        let as_they_stand: Vec<_> = [place.clone(), distances(1, 4)].into_iter().chain((0..14).map(|k| value(k + 2, k))).collect();
+        let fewer: Vec<_> = std::iter::once(place).chain((1..14).map(|k| value(k, k))).chain([distances(14, 1), value(15, 0)]).collect();
+        assert_eq!(made_for(false, &mesh).1, as_they_stand);
+        let (shader, declared) = made_for(true, &mesh);
+        // (Before it is drawn, as above.)
+        assert_eq!(declared, fewer);
+        for drawn in weighed(&shader, &WIDTHS) {
+            let half = |right: bool| drawn.iter().enumerate().filter(|&(i, &on)| on && (i % 128 >= 64) == right).count();
+            assert_eq!(half(false), 0, "the distance cuts there");
+            assert!(half(true) > 1000, "{}", half(true));
         }
     }
 

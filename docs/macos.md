@@ -5,10 +5,11 @@ its x86-64 code. The way there is [WinMac](https://github.com/sahib453/WinMac)'s
 
 **Where it stands.** Only the native engine ([native-engine.md](native-engine.md)) has been tried in play, on one Mac (M4 Max, 36 GB, macOS 26.7, D3DMetal 4.0 beta 4).
 It reaches the world and holds the 30 frames a second it is limited to (Series S, 1920x1080 by the game's own upscaler): 29.6 over a minute in the
-city at noon without ray tracing, 30.0 and 29.5 with it, by a script that stands still, and less while pipelines are still being compiled. Nine starts in a row, of 164 to
-760 s each, did not get stuck, five of them with rays. Without rays what lies in the shade is nearly black. Clothes and roads were black until their mesh programs
+city at noon without ray tracing, 30.0 and 29.5 with it, by a script that stands still, and less while pipelines are still being compiled. Ten starts in a row, of 164 to
+760 s each, did not get stuck, six of them with rays. Without rays what lies in the shade is nearly black. Clothes and roads were black until their mesh programs
 fitted Metal's 32 KiB (below); in the two places looked at since, nothing is. A tour of
-fifteen stops in the city (760 s, with rays) had 28.8 or more at thirteen of them, 26.2 at one, and 16.3 at one where programs were compiled for 8 s in one frame. Those starts had
+fifteen stops in the city (760 s, with rays) had 28.8 or more at thirteen of them, 26.2 at one, and 16.3 at one where programs were compiled for 8 s in one frame; the next one 30.0 at
+thirteen, 28.6 at one and 25.5 at one, where the camera stood lower and saw down the street. Views that full come to some 25 in both. Those starts had
 `LEONIDA_NATIVE_RENDER_PREPARE=0`: without it some 110,000 pipelines are compiled before play. Nobody has played with it yet,
 the launcher knows nothing of Macs, and what is given out is built for Windows alone.
 On a PC nothing of this counts: it goes by `wine_get_host_version` (`on_mac`) or by the kind of card.
@@ -45,9 +46,10 @@ Measured on the Mac above unless it says otherwise.
 * **A writable image has no size unless its level is named.** HLSL's compiler names none, for there is one alone; D3DMetal then says nought by nought, and the sun's shadows had
   the edges of the tiles they are reckoned in. The packs for Macs name level 0. WinMac does so for one program only, because with all of them it saw speckles on
   skin; here it is all of them, and nobody has looked at a lit face closely yet.
-* **Programs are compiled for Macs alone** (`amd-32-later-mac`, [the pack's README](../native/pack/README.md)): the order of an export's values, the `HASH` part, the level of a writable image, the order of a mesh program's values.
+* **Programs are compiled for Macs alone** (`amd-32-later-mac`, [the pack's README](../native/pack/README.md)): the order of an export's values, the `HASH` part, the level of a writable image, the order of a mesh program's values, the clip distances.
 * **Mesh programs hand on 32 KiB at most, and Metal counts more than D3D12**: the gaps between the values too. The packs for Macs put the values in the order with the
-  smallest gaps where they would not fit; 72 of 8,765 mesh programs do not fit even so, and are not made. In those two places that is one pair of a mesh and a pixel program, and it was 20.
+  smallest gaps where they would not fit, and where that is not enough leave out the clip distances that never clip. 67 of 8,765 mesh programs do not fit even so, and are not
+  made. None of them was asked for on that tour; with the order alone it was 6 pairs of a mesh and a pixel program, and 33,305 draws were left out.
 * **A structure for rays cannot be built in a reserved buffer**: D3DMetal dies of it ("Structures for rays" in PC_RENDER.md). In one with memory of its own, rays
   hit what they should in the tests, and light the shade in play. The first start with them stands still while their programs are compiled, once for 130 s: that is no
   stuck card (it is at rest), and the next start has them.

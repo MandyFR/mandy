@@ -99,6 +99,7 @@
 mod abi;
 mod alike;
 mod bitcode;
+mod clip;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;

@@ -141,7 +141,7 @@ Which of the two kinds a card is goes by its number (`leonida_native_pack::is_rd
 ## A Mac's cards (`amd-32-later-mac`)
 
 There the port runs under Wine, and D3DMetal makes Metal's programs of ours. The card says it is AMD's, with waves of 32. Its packs have a word of their own
-(`Card::mac`, `emit::set_host_mac`), for four things are done to them alone; every other card's programs are what they were, byte for byte:
+(`Card::mac`, `emit::set_host_mac`), for five things are done to them alone; every other card's programs are what they were, byte for byte:
 
 * **every value of an export is made before its first store.** Metal's converter makes one write of an element's channels, where the first of them is
   stored. What is worked out between two of those stores is used there before it is made, and with enough values at once Apple's compiler dies of it;
@@ -152,10 +152,13 @@ There the port runs under Wine, and D3DMetal makes Metal's programs of ours. The
   to that. 28 compute programs are other for it, and with them the edges of tiles went out of the sun's shadows;
 * **a mesh program's values stand in the order that takes the least room** (`handed::for_metal`), where it would hand on too much otherwise. Metal takes 32 KiB as
   D3D12 does, but lays each value at a multiple of its own size, in the order they are declared in: one of four components behind one of three leaves a gap. A pixel
-  program behind a mesh program finds its values by their names, so none of those is other. 449 of the 8,765 mesh programs and 75 of the 137 joined forms are too
-  much for Metal as they stand; in that order all but 72 fit, no joined form among them.
+  program behind a mesh program finds its values by their names, so none of those is other for it. 449 of the 8,765 mesh programs and 75 of the 137 joined forms are too
+  much for Metal as they stand; in that order all but 72 fit, no joined form among them;
+* **clip distances that never clip are not handed on** (`clip::reach`) by a mesh program that is too much in every order. Many hand on four of which one counts, the others
+  constants of nought or more in every lane; Metal lays out 16 bytes for having any, and four for each. 5 more programs fit without them. D3D12 wants what a pixel program names to be
+  handed on whole, so there a pixel program does not name the distances it does not read (`clip::leave_unread`): 3,612 name none any more, and not one of the game's reads any.
 
-Those 72 are not made there: D3DMetal says they are, and a list that draws with such a one may never come to an end (`leonida-native-pc`, `render/values.rs`). What they
+The 67 that are left are not made there: D3DMetal says they are, and a list that draws with such a one may never come to an end (`leonida-native-pc`, `render/values.rs`). What they
 would draw is missing. All of this was found by WinMac first (`docs/credits.md`).
 
 ## Constants at rows the driver does not know (NVIDIA, version 4)
