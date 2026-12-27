@@ -840,6 +840,36 @@ describe('version and update', () => {
     expect(installZip).not.toHaveBeenCalled()
   })
 
+  test('on Linux the launcher goes on after an older version, and offers the way up again', async () => {
+    let inUse = '2.0.0'
+    await startPlain({
+      commands: {
+        olderVersions: async () => [{ version: '1.9.0', date: '2026-12-21' }],
+        installZip: async () => {
+          inUse = '1.9.0'
+          return stores.settings.config.paths.leonidaExe
+        },
+        checkUpdate: async () => ({
+          currentVersion: inUse,
+          latestVersion: '2.0.0',
+          updateAvailable: inUse !== '2.0.0',
+          releaseName: '',
+          releaseUrl: '',
+          notes: '',
+          assetSize: null,
+        }),
+      },
+    })
+    const user = userEvent.setup()
+    await waitFor(() => expect(stores.update.state.kind).toBe('up-to-date'))
+    await user.click(screen.getByRole('button', { name: 'v2.0.0' }))
+    await user.click(await screen.findByRole('button', { name: /^1\.9\.0/ }))
+    await screen.findByTestId('given-zip')
+    await user.click(screen.getByRole('button', { name: /anyway/i }))
+    expect(await screen.findByTestId('update-pill')).toHaveTextContent('2.0.0')
+    expect(screen.queryByTestId('given-zip')).not.toBeInTheDocument()
+  })
+
   test('a failed manual check raises an error notice', async () => {
     await startPlain({ commands: { checkUpdate: () => Promise.reject(new Error('offline')) } })
     await waitFor(() => expect(stores.update.state.kind).toBe('failed'))

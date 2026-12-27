@@ -9,6 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 #[allow(dead_code, reason = "Mandy's own build uses all of it")]
 mod dxc_path;
 
+#[path = "../../../../build_support/identity.rs"]
+mod identity;
+
 fn dxc() -> PathBuf {
     let named = std::env::var_os("DXC").filter(|d| !d.is_empty());
     if let Some(named) = named.as_ref().filter(|n| !dxc_path::is_bare(n)) {
@@ -40,6 +43,8 @@ struct Job<'a> {
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=../../../../build_support/identity.rs");
+    identity::identity("rustc-link-arg-bins", "make-pack.exe", "Mandy: prepares the game's shaders for this PC's card");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
     let dxc = dxc();

@@ -1,5 +1,5 @@
-//! Four places where the title reads through nothing in a story mission, and goes on instead of ending (Series X
-//! 1.0.2.1). On unless `LEONIDA_SCRIPT_GUARD=0`.
+//! Five places where the title reads through nothing, four of them in a story mission, and goes on instead of ending
+//! (Series X 1.0.2.1). On unless `LEONIDA_SCRIPT_GUARD=0`.
 //!
 //! 1. A script lets go of two handles (title+0x3de5030, as the mission with the game console begins). It asks of each
 //!    whether it is 0 and, if not, clears and releases it; run without its data, the first question reads through
@@ -13,6 +13,9 @@
 //!    an answer at all is not known here, and a stack off by one would do harm later: that stays a crash.
 //! 4. Any script reads an entry of a list that is not there (title+0x3de39f1). It is answered 0, what the interpreter
 //!    itself gives for a number past a list's end.
+//! 5. Something of the title's asks twice in a row for a part of an object (title+0x19bb7f5): it looks whether there is one
+//!    the first time alone, and the second time it was gone, in the city at 40 pictures a second. It leaves where it leaves
+//!    when there is none.
 //!
 //! Nothing is changed unless the title's code as it stands now, the registers, the script's thread and, for the first,
 //! the very block of the script are the ones known. Anything else is a crash and is reported as one, and so is a
@@ -53,6 +56,14 @@ const ENTRY: usize = 0x3de_39e2;
 const ENTRY_FAULT: usize = 0x3de_39f1;
 const AFTER_ENTRY: usize = 0x3de_82f7;
 
+/// The two questions for a part: the function up to the read, where that is, and where it leaves when there is none (the
+/// stack is the same at all three past its beginning).
+const PART: usize = 0x19b_b7c0;
+const PART_FAULT: usize = 0x19b_b7f5;
+const NO_PART: usize = 0x19b_b7d1;
+/// How far in the part the read is.
+const IN_PART: usize = 0x9c;
+
 /// The script that lets go of the handles; in each of its two blocks, how far the read is and what it reads: the
 /// handle's place in nothing.
 const PROGRAM: u32 = 0x6c65_3e50;
@@ -70,6 +81,7 @@ struct Known {
     after_call: Code,
     entry: Code,
     after_entry: Code,
+    part: Code,
     /// The script's blocks, one for each handle.
     blocks: [Code; 2],
 }
@@ -84,19 +96,21 @@ const KNOWN: Known = Known {
     after_call: Code::new(12, 0xe244_8a82_8991_b01b),
     entry: Code::new(37, 0xb13f_916a_374f_3783),
     after_entry: Code::new(10, 0xef7d_0e03_dce4_f2e2),
+    part: Code::new(59, 0x2ada_cffd_df3a_69d0),
     blocks: [Code::new(50, 0xdfa8_49c3_ba5b_d259), Code::new(50, 0x1708_4f3b_7109_38c6)],
 };
 
 /// Where the known image is, 0 without it or with the guard off.
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
-/// Answers so far: the first handle, the second, searches, calls, entries. Then the places given up.
-const KINDS: usize = 6;
+/// Answers so far: the first handle, the second, searches, calls, entries, parts. Then the places given up.
+const KINDS: usize = 7;
 static COUNTS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 const SEARCHES: usize = 2;
 const CALLS: usize = 3;
 const ENTRIES: usize = 4;
-const GIVEN_UP: usize = 5;
+const PARTS: usize = 5;
+const GIVEN_UP: usize = 6;
 /// The script of the last answer to one and how far in it that was, its number in the high half; 0: none.
 static LAST_SCRIPT: AtomicU64 = AtomicU64::new(0);
 
@@ -112,7 +126,8 @@ fn enable(hash: &str, base: usize, known: &Known) -> bool {
             && known.scripts(base)
             && known.searches(base)
             && known.calls(base)
-            && known.entries(base);
+            && known.entries(base)
+            && known.parts(base);
     BASE.store(if on { base } else { 0 }, Relaxed);
     on
 }
@@ -134,6 +149,10 @@ impl Known {
 
     fn entries(&self, base: usize) -> bool {
         stands(base + ENTRY, &self.entry) && stands(base + AFTER_ENTRY, &self.after_entry)
+    }
+
+    fn parts(&self, base: usize) -> bool {
+        stands(base + PART, &self.part)
     }
 }
 
@@ -167,12 +186,12 @@ fn counts() -> Counts {
 
 impl fmt::Display for Counts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let [first, second, searches, calls, entries, given_up] = self.0;
+        let [first, second, searches, calls, entries, parts, given_up] = self.0;
         write!(
             f,
             "script guard: went on past a missing handle {first} + {second} times, past an entity without a model \
              {searches} times, answered 0 for a call on an object that is gone {calls} times, for an entry of a missing \
-             list {entries} times, gave up {given_up} times"
+             list {entries} times, past a part that went between two looks {parts} times, gave up {given_up} times"
         )?;
         match self.1 {
             0 => Ok(()),
@@ -229,7 +248,7 @@ fn recover_as(fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT, known: &Known) -> boo
     // (Read ahead: an answer moves the registers this goes by.)
     let script = script(ctx);
     let Some(kind) = answer(base, known, fault, ctx, Instant::now) else { return false };
-    if kind != SEARCHES
+    if !matches!(kind, SEARCHES | PARTS)
         && let Some((id, at)) = script
     {
         LAST_SCRIPT.store((u64::from(id) << 32) | (at as u64 & 0xffff_ffff), Relaxed);
@@ -298,6 +317,16 @@ fn answer(
             // (The list lies as the 0 it is where its entry goes.)
             ctx.Rip = (base + AFTER_ENTRY) as u64;
             Some(ENTRIES)
+        }
+        PART_FAULT => {
+            if address != IN_PART || ctx.Rax != 0 || !known.parts(base) {
+                return None;
+            }
+            if !gets_on(ctx.Rsi as usize, now()) {
+                return Some(GIVEN_UP);
+            }
+            ctx.Rip = (base + NO_PART) as u64;
+            Some(PARTS)
         }
         _ => None,
     }
@@ -477,6 +506,7 @@ mod tests {
             after_call: Code::of(&ours::<12>(9)),
             entry: Code::of(&ours::<37>(10)),
             after_entry: Code::of(&ours::<10>(11)),
+            part: Code::of(&ours::<59>(12)),
             blocks: [Code::of(&ours::<BLOCK>(5)), Code::of(&ours::<BLOCK>(6))],
         }
     }
@@ -492,6 +522,7 @@ mod tests {
         image[AFTER_CALL..][..12].copy_from_slice(&ours::<12>(9));
         image[ENTRY..][..37].copy_from_slice(&ours::<37>(10));
         image[AFTER_ENTRY..][..10].copy_from_slice(&ours::<10>(11));
+        image[PART..][..59].copy_from_slice(&ours::<59>(12));
         image
     }
 
@@ -773,6 +804,36 @@ mod tests {
         assert_eq!(answer(base, &known(), &record, &mut { ctx }, Instant::now), Some(CALLS));
     }
 
+    /// As a player's report had it: asked for twice, there the first time alone.
+    #[test]
+    fn a_part_that_went_between_two_looks_is_one_that_is_not_there() {
+        let mut image = image();
+        let base = image.as_ptr() as usize;
+        let gone = || {
+            let (record, mut ctx) = fault(base + PART_FAULT, IN_PART);
+            (ctx.Rsi, ctx.Rsp, ctx.Rcx) = (0x9000, 0x7000, 0x5000);
+            (record, ctx)
+        };
+        let (mut record, ctx) = gone();
+        let mut went = ctx;
+        assert_eq!(answer(base, &known(), &record, &mut went, Instant::now), Some(PARTS));
+        assert_eq!((went.Rip as usize, went.Rsi, went.Rsp), (base + NO_PART, ctx.Rsi, ctx.Rsp));
+        let refuses = |record: &EXCEPTION_RECORD, mut ctx: CONTEXT| {
+            let rip = ctx.Rip;
+            answer(base, &known(), record, &mut ctx, Instant::now).is_none() && ctx.Rip == rip
+        };
+        assert!(refuses(&record, CONTEXT { Rax: 8, ..ctx }), "something is there");
+        record.ExceptionInformation[1] = 0xa4;
+        assert!(refuses(&record, ctx), "another address");
+        record.ExceptionInformation[1] = IN_PART;
+        for at in [PART, NO_PART, PART + 58] {
+            image[at] ^= 1;
+            assert!(refuses(&record, ctx), "other code");
+            image[at] ^= 1;
+        }
+        assert!(!refuses(&record, ctx));
+    }
+
     #[test]
     fn an_entry_of_a_list_that_is_not_there_is_0() {
         let mut image = image();
@@ -951,7 +1012,7 @@ mod tests {
             let base = VirtualAlloc(std::ptr::null(), 0x500_0000, MEM_RESERVE, PAGE_READWRITE) as usize;
             assert_ne!(base, 0);
             let places = [(LOAD, 15), (BRANCH, 22), (SEARCH, 9), (NO_MATCH, 21), (CALL, 45), (CALL_FAULT, 9)];
-            for (at, len) in places.into_iter().chain([(AFTER_CALL, 12), (ENTRY, 37), (AFTER_ENTRY, 10)]) {
+            for (at, len) in places.into_iter().chain([(AFTER_CALL, 12), (ENTRY, 37), (AFTER_ENTRY, 10), (PART, 59)]) {
                 let page = (base + at) & !0xfff;
                 assert!(!VirtualAlloc(page as *const _, 0x2000, MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null());
                 let code = in_file(&file, at, len).unwrap();
@@ -979,6 +1040,7 @@ mod tests {
             (AFTER_CALL, KNOWN.after_call),
             (ENTRY, KNOWN.entry),
             (AFTER_ENTRY, KNOWN.after_entry),
+            (PART, KNOWN.part),
         ] {
             assert!(code.is(in_file(&file, at, code.length()).unwrap()), "{at:#x}");
         }

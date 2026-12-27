@@ -202,6 +202,8 @@ export interface Definition {
 export interface NativeEngine {
   /** Its programs lie beside leonida.exe: it can be chosen. */
   there: boolean
+  /** The last update left them out: an antivirus, as a rule, did not let one be written. */
+  leftOut?: boolean
   /** The bytes it made in the cache folder. */
   made: number
   /** The folder with the copies of the saves it makes before it has them. */
@@ -786,6 +788,8 @@ export interface ProcessStatus {
   mods?: string[]
   /** PLAY only, when it crashed: the mod whose code is among the calls it stopped in. */
   modAtFault?: string | null
+  /** PLAY that crashed: the game's file whose copy did not finish, with both sizes. */
+  shortFile?: string | null
   /** It ended on something the team can look into: a report on it can be sent. */
   reportable?: boolean
   /** What the game itself gave up with, in English (`gameSaid`). */

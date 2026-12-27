@@ -87,10 +87,9 @@
     givenZip.closeOlder()
   }
 
-  /** Not on Linux: the launcher is not in the zip, stays this version there, and would offer no way back up. */
   function press(): void {
     if (about) return givenZip.closeOlder()
-    if (!onLinux()) void givenZip.offerOlder()
+    void givenZip.offerOlder()
     void checkNow()
   }
 
@@ -169,14 +168,12 @@
     bind:this={pill}
     aria-haspopup="dialog"
     aria-expanded={about}
-    title={onLinux() ? undefined : t('update.older')}
+    title={t('update.older')}
     disabled={checking}
     onclick={press}
   >
     {checking ? t('top.checking') : upToDate ? t('top.up_to_date') : t('top.version', { version })}
-    {#if !onLinux()}
-      <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5" /></svg>
-    {/if}
+    <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5" /></svg>
   </button>
   {#if givenZip.older !== undefined}
     <div class="line" role="dialog" aria-label={t('update.older')} data-testid="older-versions" bind:this={card}>

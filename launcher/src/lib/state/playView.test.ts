@@ -330,6 +330,12 @@ describe('the crash notice text', () => {
     )
   })
 
+  test('a file of the game whose copy did not finish is named', () => {
+    expect(crashBody(failed({ mods: [], shortFile: 'levels.rpf (20.6 / 76.2 GB)', reason: 'other' }), false)).toContain(
+      'A file of your game is not complete: levels.rpf (20.6 / 76.2 GB).',
+    )
+  })
+
   test('what the game itself gave up with comes before any general sentence', () => {
     const said = 'the disk is full'
     for (const reason of ['other', 'unsupported_gpu'] as const)

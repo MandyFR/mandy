@@ -11,6 +11,7 @@ mod child_guard;
 mod constant_room;
 mod copyback;
 mod dark_edges;
+mod detail_points;
 mod draw_records;
 #[cfg(windows)]
 mod drawn_first;
@@ -51,6 +52,7 @@ mod occlusion_stats;
 mod out;
 mod phasesample;
 mod phone_exposure;
+mod photo_flash;
 mod pool_take;
 mod raw_reflections;
 mod pause_entry;
@@ -66,6 +68,7 @@ mod run;
 mod script_end;
 mod shader;
 mod slot_pools;
+mod spare_jobs;
 mod stream_speed;
 mod subrender;
 mod reset_pass;
@@ -493,6 +496,11 @@ fn main() -> Result<()> {
             #[cfg(windows)]
             let own = nvprofile::own_name();
             let host = execute.then(host_name::apply);
+            // The cards as they are: a tool may have one given as another from the first library on that brings it in, and
+            // `nvapi64.dll`, just below, is one.
+            if execute {
+                leonida_gpu::real_card::note();
+            }
             #[cfg(windows)]
             let heap = nvprofile::query_heap_mb(&own);
             #[cfg(not(windows))]
@@ -731,6 +739,15 @@ mod tests {
         let run = include_str!("run.rs");
         let again = run.find("reserve_low4g_cushion().log(\"before device creation\")").unwrap();
         assert!(again < run.find("dlss::prepare()").unwrap());
+    }
+
+    #[test]
+    fn the_cards_are_noted_before_anything_that_can_bring_a_tool_in() {
+        let source = include_str!("main.rs");
+        let run = &source[source.find("            let host = execute.then(host_name::apply);").unwrap()..];
+        let at = |text: &str| run.find(text).unwrap_or_else(|| panic!("{text}"));
+        let noted = at("leonida_gpu::real_card::note();");
+        assert!(noted < at("nvprofile::query_heap_mb(") && noted < at("mods::load_all("));
     }
 
     #[test]

@@ -14,6 +14,13 @@ static WAKE_HITS: AtomicU64 = AtomicU64::new(0);
 static TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
 static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
+/// The stub for [`leonida_loader::call_stub`] that goes on into `code`: a jump by the address behind it.
+pub(crate) fn jump_to(code: usize) -> [u8; 14] {
+    let mut stub = [0xFF, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    stub[6..].copy_from_slice(&code.to_le_bytes());
+    stub
+}
+
 /// Installs the native fence wait on the supported retail build where LEONIDA_OPT_FENCE_WAIT=1 asks for it.
 pub fn fence_wait(blake3_hex: &str, base: usize) {
     if !leonida_hle::opt_fence_wait() {
