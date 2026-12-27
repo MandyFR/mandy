@@ -26,6 +26,13 @@ const LAST: usize = 8;
 const STALLS: (usize, usize) = (45, 9_000);
 const ERRORS: (usize, usize) = (15, 3_000);
 
+/// The longest a line may be, in UTF-16 units: the one of a lost card with `LEONIDA_D3D12_DRED=1` has every command of every
+/// list, and what follows it alone was in the report, with nothing of what that run was made for. Its beginning says what
+/// happened and its end what the card was at, so the middle goes.
+const LONGEST: usize = 24_000;
+/// As it is read, before the names and folders are replaced: only there to be bounded.
+const LONGEST_READ: usize = 120_000;
+
 /// The last run of a kind.
 #[derive(Default)]
 pub struct Run {
@@ -59,7 +66,7 @@ impl Run {
                 on = false;
             }
             if on {
-                run.push(line, most);
+                run.push(&shortened(line, LONGEST_READ, true), most);
             }
         }
     }
@@ -81,7 +88,8 @@ impl Run {
     pub fn text(&self, clean: impl Fn(&str) -> String, most: usize, room: usize) -> String {
         let (head, telling, end) = (clean(&self.head.text()), clean(&self.telling.text()), clean(&self.end.text()));
         let whole = format!("{head}{}{telling}{end}", left_out(self.left_out.saturating_sub(self.telling.lines())));
-        let whole = whole.trim_end();
+        let whole: String = whole.trim_end().split_inclusive('\n').map(|line| shortened(line, LONGEST, false)).collect();
+        let whole = whole.as_str();
         if fits(whole, most, room) {
             return whole.to_owned();
         }
@@ -108,6 +116,26 @@ impl Run {
         let lines: usize = middle.lines().map(stands_for).sum();
         format!("{first}{}{}{last}", left_out(lines.saturating_sub(telling.lines())), telling.text())
     }
+}
+
+/// `line` without its middle where it is longer than `most`: the first two thirds of that and the last one stay. `in_list`:
+/// cut between two entries of a list alone, for half a name would not be known for one; a line without such places stays.
+fn shortened(line: &str, most: usize, in_list: bool) -> std::borrow::Cow<'_, str> {
+    let units = line.encode_utf16().count();
+    if units <= most {
+        return line.into();
+    }
+    let at = |units: usize| {
+        let mut left = units;
+        line.char_indices().find(|(_, c)| { let over = left < c.len_utf16(); left = left.saturating_sub(c.len_utf16()); over }).map_or(line.len(), |(at, _)| at)
+    };
+    let (mut first, mut last) = (at(most / 3 * 2), at(units - most / 3));
+    if in_list {
+        const BETWEEN: &str = "\", \"";
+        let (Some(before), Some(after)) = (line[..first].rfind(BETWEEN), line[last..].find(BETWEEN)) else { return line.into() };
+        (first, last) = (before + 1, last + after + 3);
+    }
+    format!("{} [{} characters left out] {}", &line[..first], line[first..last].chars().count(), &line[last..]).into()
 }
 
 /// The line that says so; nothing for none.
@@ -399,6 +427,34 @@ mod tests {
 
     fn at(second: usize, said: &str) -> String {
         format!("[stderr] 2026-12-25T05:{:02}:{:02}.123456Z {said}\n", second / 60 % 60, second % 60)
+    }
+
+    /// As a player's report was: made for this very line, and without it.
+    #[test]
+    fn the_line_of_a_lost_card_with_all_its_commands_is_there_without_its_middle() {
+        let commands: Vec<String> = (0..40_000).map(|n| format!("{n}/40000 DrawIndexed")).collect();
+        let lost = format!("ERROR leonida_gpu::host: host GPU device removed; breadcrumbs (done/count, list) {commands:?}; device removed: hung");
+        let mut log = "[launcher] Play • C:\\a.exe\n".to_owned();
+        for second in 0..3600 {
+            log.push_str(&at(second, &format!(" INFO leonida_gpu::frames: {} of them {}", ["one", "two", "three"][second % 3], "and more ".repeat(second % 40))));
+        }
+        log.push_str(&at(3600, &lost));
+        for list in 0..264 {
+            log.push_str(&at(3601, &format!("ERROR leonida_gpu::host: landing at the removal, list {list}: pipelines {{}}")));
+        }
+        let text = run(&log, Kind::Play);
+        let line = text.lines().find(|line| line.contains("host GPU device removed")).expect("the line is there");
+        assert!(line.contains("(done/count, list) [\"0/40000 DrawIndexed\"") && line.ends_with("39999/40000 DrawIndexed\"]; device removed: hung"));
+        assert!(line.contains(" characters left out] ") && line.encode_utf16().count() < LONGEST + 60);
+        assert!(text.contains("frames: ") && text.contains("landing at the removal, list 263"));
+        assert!(text.encode_utf16().count() <= MOST);
+        // Read, it is cut between two commands alone; a line that is no list is not cut there.
+        let read = shortened(&lost, 1_000, true);
+        assert!(read.contains("DrawIndexed\" [") && read.contains("left out] \"") && read.len() < 1_200, "{read}");
+        let name = "x ".repeat(2_000);
+        assert_eq!(shortened(&name, 1_000, true), name);
+        assert_eq!(shortened("é😀é", 2, false), "é [1 characters left out] é");
+        assert_eq!(shortened("short", 5, false), "short");
     }
 
     /// A game of an hour, and the card lost at its end: as a player's report should have been.
