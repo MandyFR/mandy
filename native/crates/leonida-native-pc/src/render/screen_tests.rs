@@ -195,23 +195,57 @@ fn the_window_shows_the_picture_and_the_interface_over_it() {
 fn presents_go_round_with_few_lists_and_let_go_of_what_they_showed() {
     let Some(gpu) = Gpu::get() else { return };
     let textures = Arc::new(Textures::new(&gpu.device).unwrap());
-    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(Never), hidden, |_| Vec::new()).unwrap();
     let (first, second) = (0x100usize, 0x200usize);
     let one = texture(&gpu, &textures, first, [64, 32], 28, |x, y| x * y);
     let two = texture(&gpu, &textures, second, [64, 32], 28, |x, _| x);
-    let before = (Arc::strong_count(&one), Arc::strong_count(&two));
-    // SAFETY: as above.
-    let show = |object: &usize| unsafe { screen.show(1, &raw const *Box::leak(Box::new(plane(object, 0)))) };
-    show(&first);
-    assert_eq!(Arc::strong_count(&one), before.0 + 1, "the list still reads it, as far as anybody knows");
-    for _ in 0..4 * IN_THE_AIR {
-        show(&second);
+    for apart in [false, true] {
+        let screen = Screen::made(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(Never), (hidden, |_| Vec::new()), apart).unwrap();
+        let before = (Arc::strong_count(&one), Arc::strong_count(&two));
+        // SAFETY: as above.
+        let show = |object: &usize| unsafe { screen.show(1, &raw const *Box::leak(Box::new(plane(object, 0)))) };
+        show(&first);
+        assert_eq!(Arc::strong_count(&one), before.0 + 1, "the list still reads it, as far as anybody knows");
+        for _ in 0..4 * IN_THE_AIR {
+            show(&second);
+        }
+        let s = &mut *lock(&screen.0);
+        let lists = s.front.as_ref().map_or(&s.air, |front| &front.air).all.len();
+        assert!((1..=IN_THE_AIR).contains(&lists) && s.shown == 4 * IN_THE_AIR as u64 + 1, "{lists} lists, {:?}", s.whys);
+        s.settle().unwrap();
+        assert!(Arc::strong_count(&two) <= before.1 + IN_THE_AIR);
+        assert_eq!(Arc::strong_count(&one), before.0, "its list ran, and was used again");
     }
-    let s = &mut *lock(&screen.0);
-    assert!(s.air.all.len() <= IN_THE_AIR && s.shown == 4 * IN_THE_AIR as u64 + 1, "{} lists, {:?}", s.air.all.len(), s.whys);
-    s.air.settle(&s.queue).unwrap();
-    assert!(Arc::strong_count(&two) <= before.1 + IN_THE_AIR);
-    assert_eq!(Arc::strong_count(&one), before.0, "its list ran, and was used again");
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// On a Mac: what draws into the window's buffers does not stand among the engine's lists, which macOS may end or never begin.
+#[test]
+fn a_window_that_stands_apart_has_none_of_its_lists_on_the_engines_queue() {
+    let Some(gpu) = Gpu::get() else { return };
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    let (scene, large) = (0x100usize, 0x200usize);
+    let texel = |x: u32, y: u32| 0xff00_0000 | x * 3 | y * 7 << 8;
+    let _held = [texture(&gpu, &textures, scene, [64, 32], 28, texel), texture(&gpu, &textures, large, [32, 24], 28, texel)];
+    for apart in [false, true] {
+        let every = Every::default();
+        let screen = Screen::made(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(every.clone()), (hidden, |_| Vec::new()), apart).unwrap();
+        // (Another size in between: the window's buffers are made anew.)
+        for object in [&scene, &scene, &large, &scene] {
+            // SAFETY: a picture of the test's, there for the call.
+            unsafe { screen.show(1, &plane(object, 0)) };
+        }
+        let s = lock(&screen.0);
+        let of_the_windows = s.front.as_ref().map(|front| !front.air.all.is_empty());
+        assert_eq!((s.air.all.is_empty(), of_the_windows), (apart, apart.then_some(true)), "{:?}", s.whys);
+        assert!(s.shown == 4 && s.whys.is_empty(), "{} shown, {:?}", s.shown, s.whys);
+        drop(s);
+        let shots = lock(&every.0);
+        assert_eq!(shots.iter().map(|s| s.size).collect::<Vec<_>>(), [[64, 32], [64, 32], [32, 24], [64, 32]]);
+        for (shot, (x, y)) in shots.iter().flat_map(|s| [(0, 0), (31, 23), (17, 5)].map(|at| (s, at))) {
+            assert_eq!(at(shot, x, y), texel(x, y), "{x} {y}");
+        }
+    }
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }

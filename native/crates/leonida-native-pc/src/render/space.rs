@@ -755,6 +755,10 @@ impl Space {
         let _ = unsafe { resource.SetName(&HSTRING::from(format!("window {:#x} -{earlier}", at * STEP))) };
         // SAFETY: a plain query.
         let va = unsafe { resource.GetGPUVirtualAddress() };
+        if self.wide != wide(false) {
+            // (On a Mac: macOS tells no more of an address the card could not read than its number.)
+            tracing::info!("PC renderer: a window of the title's addresses: {:#x} from {:#x} on, {earlier} granules early, is {va:#x} to {:#x} on the card", self.wide, at * STEP, va + self.wide);
+        }
         Ok(cell.get_or_init(|| Window { resource, va }))
     }
 

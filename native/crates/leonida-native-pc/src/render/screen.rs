@@ -98,8 +98,9 @@ struct State {
     sheets: Vec<Sheet>,
     pass: Pass,
     air: Air,
-    /// While we make pictures: what the window shows goes to the card by a queue of its own ([`Front`]).
+    /// While we make pictures, and always where the window stands apart: what it shows goes to the card by a queue of its own ([`Front`]).
     front: Option<Front>,
+    apart: bool,
     chain: Option<Chain>,
     generated: Generated,
     /// The picture without what lies over it, for Streamline, and whether that wanted anything of the frame before.
@@ -126,6 +127,20 @@ impl Screen {
         window: fn([u32; 2]) -> Option<usize>,
         over: fn([u32; 2]) -> Vec<Arc<Pane>>,
     ) -> Result<Screen, String> {
+        Self::made(device, queue, textures, shots, (window, over), crate::panels::on_mac())
+    }
+
+    /// `apart`: nothing of the window's ever goes to the engine's queue. macOS ends that queue's work when the card read an address where nothing is, and
+    /// after a second time takes none of it any more. If the draw into a buffer of the window's is among it, the Mac's whole screen may wait for that for
+    /// good (docs/macos.md, "When the card gives up").
+    fn made(
+        device: &ID3D12Device,
+        queue: ID3D12CommandQueue,
+        textures: Arc<Textures>,
+        shots: Box<dyn Shots>,
+        (window, over): (fn([u32; 2]) -> Option<usize>, fn([u32; 2]) -> Vec<Arc<Pane>>),
+        apart: bool,
+    ) -> Result<Screen, String> {
         Ok(Screen(Arc::new(Mutex::new(State {
             device: device.clone(),
             queue,
@@ -137,6 +152,7 @@ impl Screen {
             pass: Pass::new(device)?,
             air: Air::new(device)?,
             front: None,
+            apart,
             chain: None,
             generated: Generated::default(),
             plain: None,
@@ -441,12 +457,16 @@ impl State {
         }
     }
 
-    /// The window has a queue of its own for as long as we make pictures. Its buffers belong to one queue, so they are made anew when that changes.
+    /// The window has a queue of its own for as long as we make pictures, or from the first on ([`Self::apart`]). Its buffers belong to one queue, so they
+    /// are made anew when that changes.
     fn has_front(&mut self) -> Result<(), String> {
         let through = self.chain.as_ref().is_some_and(|c| c.through) || self.chain.is_none() && streamline::live();
         // (Not for every film without generated pictures.)
-        let wanted = !through && generate::wanted().is_ok_and(|each| each > 0 || self.front.is_some() && generate::stands().0 > 0);
+        let stays = self.front.is_some() && !self.apart;
+        let makes = !through && generate::wanted().is_ok_and(|each| each > 0 || stays && generate::stands().0 > 0);
+        let wanted = makes || self.apart && !through;
         if wanted == self.front.is_some() {
+            reflex::generates(makes);
             return Ok(());
         }
         self.catch_up()?;
@@ -456,7 +476,7 @@ impl State {
         self.sheets.iter_mut().for_each(|s| s.until = 0);
         self.generated.anew();
         self.front = if wanted { Some(Front::new(&self.device)?) } else { None };
-        reflex::generates(wanted);
+        reflex::generates(makes);
         Ok(())
     }
 }

@@ -102,6 +102,44 @@ fn lists_the_card_is_through_with_are_begun_anew_ahead() {
     b.quiet();
 }
 
+/// On a Mac the fence comes to its value also behind work the card gave up: only what the card itself wrote last says that it came so far.
+#[test]
+fn work_the_card_gave_up_is_known_and_all_else_is_not_taken_for_it() {
+    let Some(gpu) = Gpu::get() else { return };
+    let s = Arc::new(Submission::made(&gpu.device, gpu.queue.clone(), Mapper::new(&gpu.device).unwrap(), true).unwrap());
+    let places = own_buffer(&gpu.device, 1024).unwrap();
+    let b = Bench { gpu, s, places };
+    let done = Arc::new(Word::default());
+    let given_up = || [&b.s.counts.given_up, &b.s.counts.in_a_row].map(|c| c.load(Relaxed));
+    let mut value = 0;
+    // A batch of two calls (a word is written between them) and one for dispatches.
+    let mut round = || {
+        value += 2;
+        let word = AtomicU64::new(0);
+        b.s.go(0, vec![b.copy(false, 0, 1), Order::Write { address: word.as_ptr() as u64, value: 1 }, b.copy(false, 1, 2)]);
+        b.s.signal(0, &done, value - 1);
+        b.until("the batch", || done.now() == value - 1);
+        b.s.go(1, vec![b.copy(true, 2, 0)]);
+        b.s.signal(1, &done, value);
+        b.until("the dispatches' batch", || done.now() == value);
+        b.until("the word", || word.load(Relaxed) == 1);
+    };
+    (0..5).for_each(|_| round());
+    assert_eq!(given_up(), [0, 0]);
+    // What the card writes down behind the next call is not its number: as if it had not come there.
+    b.s.marks.as_ref().unwrap().lose_the_next();
+    round();
+    // (The calls behind it ran: none in a row is left.)
+    assert_eq!(given_up(), [1, 0]);
+    // A batch with no work in it has nothing to come to.
+    b.s.signal(0, &done, 100);
+    b.until("the empty batch", || done.now() == 100);
+    assert_eq!(given_up(), [1, 0]);
+    // Their lists are used again, not made for each call.
+    assert!(b.s.marks.as_ref().unwrap().made() <= 3, "{}", b.s.marks.as_ref().unwrap().made());
+    b.quiet();
+}
+
 /// For a game that stands still: also while somebody has a queue, and nobody is waited for.
 #[test]
 fn how_far_the_card_has_come_can_be_said() {

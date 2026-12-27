@@ -199,7 +199,7 @@ impl Sizes {
 }
 
 /// Memory of the card's that the processor has too, for good.
-fn shared(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, bytes: usize) -> windows::core::Result<(ID3D12Resource, *mut std::ffi::c_void)> {
+pub(super) fn shared(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, bytes: usize) -> windows::core::Result<(ID3D12Resource, *mut std::ffi::c_void)> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: bytes as u64,
@@ -225,7 +225,7 @@ fn shared(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, bytes: usize) -> windows
 ///
 /// # Safety
 /// `list` is being recorded.
-unsafe fn all_done(list: &ID3D12GraphicsCommandList7) {
+pub(super) unsafe fn all_done(list: &ID3D12GraphicsCommandList7) {
     let all = D3D12_GLOBAL_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC_ALL,
         SyncAfter: D3D12_BARRIER_SYNC_ALL,

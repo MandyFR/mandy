@@ -5,8 +5,8 @@ its x86-64 code. The way there is [WinMac](https://github.com/sahib453/WinMac)'s
 
 **Where it stands.** Only the native engine ([native-engine.md](native-engine.md)) has been tried in play, on one Mac (M4 Max, 36 GB, macOS 26.7, D3DMetal 4.0 beta 4).
 It reaches the world and holds the 30 frames a second it is limited to (Series S, 1920x1080 by the game's own upscaler): 29.6 over a minute in the
-city at noon without ray tracing, 30.0 and 29.5 with it, by a script that stands still, and less while pipelines are still being compiled. Twelve starts in a row, of 164 to
-760 s each, did not get stuck, eight of them with rays. Without rays what lies in the shade is nearly black. Clothes and roads were black until their mesh programs
+city at noon without ray tracing, 30.0 and 29.5 with it, by a script that stands still, and less while pipelines are still being compiled. **It is not safe to play yet**: in
+9 of 19 starts the card read an address where nothing is, and twice that took the Mac's whole screen with it ("When the card gives up", below). Without rays what lies in the shade is nearly black. Clothes and roads were black until their mesh programs
 fitted Metal's 32 KiB (below); in the two places looked at since, nothing is. By night, in fog and in heavy rain, one street corner was looked at from three sides: lamps,
 signs and headlights light what they should, roads and skin are wet, at 26.7 to 30.0 frames a second. Falling drops could not be made out for certain in still pictures. A tour of
 fifteen stops in the city (760 s, with rays) had 28.8 or more at thirteen of them, 26.2 at one, and 16.3 at one where programs were compiled for 8 s in one frame; the next one 30.0 at
@@ -61,6 +61,7 @@ Measured on the Mac above unless it says otherwise.
 * **`GetCachedBlob` gives no bytes** ("Pipelines before play" in PC_RENDER.md).
 * **A stuck card stays stuck.** No device is lost, and the process cannot be ended: it stays, with its memory, and the card goes on at full load until
   the Mac is started again. `LEONIDA_NATIVE_D3D12_DRED=1` says in the log what the card was at.
+* **Work the card gave up is not told of** ("When the card gives up", below).
 * **Wine's `RtlVirtualUnwind2`** writes the handler without asking whether there is a place for it and does not look at the stack's limits (`leonida-native-loader`, `crash.rs`).
 * `make-pack` once died in Wine's own heap (`find_free_block` in its `ntdll`; why is not known) and then stood still. Started again it goes on where it was.
 * **The test of depth bounds is said to be there and is not done** (WinMac found it too): `draws_of_every_kind_make_the_picture_they_should` fails for it. 226 of the 99,323 pipelines ask
@@ -70,3 +71,27 @@ Measured on the Mac above unless it says otherwise.
   programs, which D3DMetal is said to get wrong, the pack has none of.
 * Some tests cannot pass there: Wine has no software device (WARP), tells no thread's cycles, and gives memory below the engine's own offsets, over which
   sums in the tests run past the end in a debug build.
+
+## When the card gives up
+
+When the card reads an address where nothing is, macOS ends the piece of work that did it. D3DMetal says none of that: the fence comes to its value, no device is lost, and
+the game goes on at its full rate with a picture that is missing something, or everything. Only macOS tells: `gpuEvent-wine-*.ips` in `/Library/Logs/DiagnosticReports` has the
+address ("BIF0 page fault"), and its log has `Caused GPU Address Fault Error`. After a second one soon after, the kernel takes nothing more of that queue (`Deny submissions`; each
+piece of work ends with `SubmissionsIgnored`), and its fences come all the same.
+
+Measured on 27 December 2026, over 19 starts of 19 to 760 s: 16 such addresses in 9 of them. In six of the nine the first came within 0.3 s of the moment
+the game hands the controls over, as the loading screen goes; in one 0.15 s after the first picture of the world, in one minutes later; of the ninth there is no log. In five of the nine the queue was then shut. In two of those five the Mac's screen stood still from that moment on: its window server says
+`display 1 has become stuck`, is ended after 40 s, and with it every program of the session; once the kernel stopped as well. After a single such address (four starts) that never
+happened. Ending the game a second later is too late.
+
+**What reads there is not known.** Ruled out: heaps that went back to the card (in four of the nine starts none had yet), and rays (it happens without them). Of the addresses eight
+lie at the upper end of what the card had been given, which D3DMetal deals out from below; six are nought or 0x40; one is among the very first, one in the middle. The log says
+where each window of the title's addresses begins ("a window of the title's addresses"), so that the next one can be told apart from a texture.
+
+Until then:
+
+* Behind everything of a call the card copies a number to where the processor sees it, and what did not come is said in the log: `the card gave up` (`render/arrived.rs`, after
+  WinMac's `Mark`). When it runs nothing of ours any more the game ends, and says why.
+* The window has a queue of its own (`render/screen.rs`, `apart`). Its buffers were drawn into by the engine's queue, the very one that macOS shuts, and the last report before the
+  screen went says `blocked by IOFence`: something waited for a surface that somebody had begun to write and never ended. That this was a buffer of the window's is a guess,
+  and that a queue of its own keeps the screen alive has **not been tried** in play. WinMac waits for the card before it presents, and its picture went on over such addresses.

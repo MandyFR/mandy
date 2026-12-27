@@ -21,6 +21,7 @@
 pub(crate) mod advisor;
 mod ahead;
 mod arch;
+mod arrived;
 pub mod bindings;
 mod broken;
 pub(crate) mod buffers;

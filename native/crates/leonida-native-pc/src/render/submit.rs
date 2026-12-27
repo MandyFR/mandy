@@ -25,6 +25,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::Interface;
 
+use super::arrived::{Behind, Marks};
 use super::clock;
 use super::files::word;
 use super::labels;
@@ -58,6 +59,11 @@ pub(crate) enum Order {
     /// The same for a word nobody waits for: it may be late.
     Note { address: u64, value: u32 },
 }
+
+/// So many calls in a row the card did not run to their end: it takes none of ours any more. (Some frames' worth.)
+const IGNORED: u64 = 60;
+/// So many of the calls it gave up are told of one by one.
+const TOLD: u64 = 8;
 
 /// The most a thread sleeps on a word before it looks again by itself (milliseconds): should nobody wake it, that costs a moment and not the game.
 const ASLEEP: u32 = 25;
@@ -159,6 +165,7 @@ struct Going {
     group: Vec<Option<ID3D12CommandList>>,
     ran: Vec<(usize, Vec<u64>)>,
     notes: Vec<(u64, u32)>,
+    marks: Vec<Behind>,
     signalled: u64,
 }
 
@@ -168,6 +175,8 @@ struct Landing {
     /// The pairs that are free again, and what was in them ([`Open::marks`]).
     ran: Vec<(usize, Vec<u64>)>,
     notes: Vec<(u64, u32)>,
+    /// What says that the card came to the end of each call.
+    marks: Vec<Behind>,
     word: Arc<Word>,
     value: u64,
 }
@@ -199,6 +208,9 @@ pub(crate) struct Counts {
     /// Lists that were begun anew when somebody wanted one, not ahead of that, and the microseconds that took.
     unready: AtomicU64,
     waited: AtomicU64,
+    /// Calls the card gave up ([`super::arrived`]), and how many of them there were since it ran one to its end.
+    pub(super) given_up: AtomicU64,
+    pub(super) in_a_row: AtomicU64,
 }
 
 /// See the module.
@@ -214,12 +226,19 @@ pub(crate) struct Submission {
     more: (Mutex<bool>, Condvar),
     cards: [Card; QUEUES],
     signals: Signals,
+    /// Where nothing else says that the card gave something up.
+    pub(super) marks: Option<Marks>,
     pub(crate) counts: Counts,
 }
 
 impl Submission {
     /// `graphics`: the card's queue that runs the engine's graphics queue. Those for its compute queues are made here.
     pub(crate) fn new(device: &ID3D12Device, graphics: ID3D12CommandQueue, mapper: Arc<Mapper>) -> Result<Submission, String> {
+        Self::made(device, graphics, mapper, crate::panels::on_mac())
+    }
+
+    /// `marked`: the card writes down that it came to the end of each call.
+    pub(super) fn made(device: &ID3D12Device, graphics: ID3D12CommandQueue, mapper: Arc<Mapper>, marked: bool) -> Result<Submission, String> {
         let card = |queue: ID3D12CommandQueue, kind| -> Result<Card, String> {
             // SAFETY: a plain creation.
             let done = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence for our lists"))?;
@@ -239,6 +258,7 @@ impl Submission {
             ready: Default::default(),
             more: Default::default(),
             signals: Signals::new(device)?,
+            marks: marked.then(|| Marks::new(device)),
             counts: Counts::default(),
         })
     }
@@ -303,6 +323,10 @@ impl Submission {
         if which == 0 {
             super::lead::sent(g.signalled + 1);
         }
+        if let Some((behind, list)) = self.marks.as_ref().and_then(|m| m.behind(self.cards[which].kind)) {
+            g.group.push(Some(list));
+            g.marks.push(behind);
+        }
         // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.
         unsafe { queue.ExecuteCommandLists(&g.group) };
         labels::went("called", which, began.elapsed().as_micros() as u64, g.group.len() as u64);
@@ -320,8 +344,8 @@ impl Submission {
         g.signalled += 1;
         let n = g.signalled;
         labels::went("ends", which, word.address(), value);
-        let (ran, notes) = (std::mem::take(&mut g.ran), std::mem::take(&mut g.notes));
-        lock(&card.landing).push_back(Landing { n, ran, notes, word: word.clone(), value });
+        let (ran, notes, marks) = (std::mem::take(&mut g.ran), std::mem::take(&mut g.notes), std::mem::take(&mut g.marks));
+        lock(&card.landing).push_back(Landing { n, ran, notes, marks, word: word.clone(), value });
         self.counts.signals.fetch_add(1, Relaxed);
         // SAFETY: the queue's own fence. (If it fails the device is gone, and the next call says it.)
         let _ = unsafe { card.queue.Signal(&card.done, n) };
@@ -370,7 +394,7 @@ impl Submission {
         }
         // (Behind that: a batch that is through finds the words it wrote in memory before its own is.)
         self.signals.look();
-        for (card, &done) in self.cards.iter().zip(&done) {
+        for (which, (card, &done)) in self.cards.iter().zip(&done).enumerate() {
             loop {
                 let l = {
                     let mut landing = lock(&card.landing);
@@ -379,6 +403,7 @@ impl Submission {
                     }
                     landing.pop_front().expect("just seen")
                 };
+                self.arrived(which, &l);
                 for (pair, marks) in &l.ran {
                     if let Some(clock) = clock::running() {
                         clock.landed(card.kind, *pair, marks);
@@ -400,6 +425,35 @@ impl Submission {
             }
         }
         done
+    }
+
+    /// The fence has come past this batch: what of it the card gave up is told, before anything of it is used again.
+    fn arrived(&self, which: usize, l: &Landing) {
+        let Some(marks) = &self.marks else { return };
+        let kind = self.cards[which].kind;
+        let lost = l.marks.iter().filter(|&&behind| !marks.came(kind, behind)).count() as u64;
+        if lost == 0 {
+            if !l.marks.is_empty() {
+                self.counts.in_a_row.store(0, Relaxed);
+            }
+            return;
+        }
+        let all = self.counts.given_up.fetch_add(lost, Relaxed) + lost;
+        let in_a_row = self.counts.in_a_row.fetch_add(lost, Relaxed) + lost;
+        if all <= TOLD || all.is_power_of_two() {
+            let lists: Vec<usize> = l.ran.iter().map(|&(pair, _)| lock(&self.pairs)[pair].list.as_raw() as usize).collect();
+            let at = super::crash::where_it_is(&lists).unwrap_or_else(|| "; LEONIDA_NATIVE_D3D12_DRED=1 says at what".into());
+            tracing::error!(
+                "PC renderer: the card gave up {lost} of {} calls before signal {} of queue {which}, {all} since the start: what they drew is missing. (It read an address where \
+                 nothing is, or stood still: macOS has more in /Library/Logs/DiagnosticReports, gpuEvent-wine.){at}",
+                l.marks.len(),
+                l.n
+            );
+        }
+        if in_a_row >= IGNORED {
+            // (It would go on with nothing drawn, until the Mac's own windows stand still too.)
+            crate::system::lost(&format!("macOS runs nothing of the game's any more, after the card gave up {all} pieces of its work"));
+        }
     }
 
     /// Follows the queues until the process ends.
@@ -513,13 +567,14 @@ impl Submission {
         let all = |v: &[AtomicU64]| v.iter().map(|v| n(v).to_string()).collect::<Vec<_>>().join("+");
         let (open, oldest) = lock(&self.pairs).iter().filter(|p| p.begun).fold((0, Duration::ZERO), |(n, o), p| (n + 1, o.max(p.since.elapsed())));
         format!(
-            "lists: {} run in {} calls, on the graphics queue and the four compute queues; {:.1} ms in those calls; {} signals; {} lists made, {} begun anew only \
+            "lists: {} run in {} calls ({} given up by the card), on the graphics queue and the four compute queues; {:.1} ms in those calls; {} signals; {} lists made, {} begun anew only \
              when wanted, {:.1} ms; the card was \
              through with one {} ms after its beginning at the latest since the last line, {open} are begun now, the oldest {} ms ago; {} \
              never ran because the engine's list began anew, {} had none to run in, {} of the wrong kind; {}; the engine's threads waited for a queue {} times \
              (over at once + soon + woken + not woken), {:.0} ms asleep in all",
             all(&c.ran),
             all(&c.calls),
+            n(&c.given_up),
             n(&c.microseconds) as f64 / 1000.0,
             n(&c.signals),
             lock(&self.pairs).len(),
