@@ -830,6 +830,18 @@ pub fn fg_tools(config: &Config, root: &Path, base: &Path) -> Result<Option<serd
     Ok(parse_fg_tools(&String::from_utf8_lossy(&out.stdout)))
 }
 
+/// The displays as Wine names them for the game (`leonida.exe displays`). None when this leonida.exe has no such command,
+/// or did not answer.
+#[cfg(target_os = "linux")]
+pub fn wines_displays(config: &Config, root: &Path, base: &Path) -> Result<Option<serde_json::Value>> {
+    let mut child = wrap_prepared(&question_env(config, root)?, config, base, root, &["displays".into()], false)?;
+    let Some(out) = output_within(&mut child, ASK_LIMIT).context("Starting leonida.exe displays")? else {
+        return Ok(None);
+    };
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    Ok(text.lines().rev().filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok()).find(|said| said.is_array()))
+}
+
 /// `leonida.exe recommend <game exe>`: the settings that work best on this PC beside what is set now (JSON), with
 /// PLAY's environment so it reads the same settings file. `action` "apply" writes the proposed lines, "decline"
 /// notes the player's no; anything else only reads. None when this leonida.exe has no such command. An answer

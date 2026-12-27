@@ -135,6 +135,51 @@ fn displays() -> Vec<Display> {
         .collect()
 }
 
+/// The attached displays as `LEONIDA_DISPLAY` names them, on one line of JSON (`leonida displays`): for the launcher on
+/// Linux, where only a program under Wine sees the names Wine gives them. `x` and `y` are where each one begins.
+pub fn listed() -> String {
+    let areas = areas();
+    let all = displays().into_iter().filter_map(|display| {
+        let (_, area) = areas.iter().find(|(device, _)| *device == display.device)?;
+        Some(said(&display, *area))
+    });
+    format!("[{}]", all.collect::<Vec<_>>().join(","))
+}
+
+fn said(display: &Display, area: RECT) -> String {
+    // (Rust's own escapes would do for these names but for the control characters no display has.)
+    let quoted = |text: &str| format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
+    let number = display.device.trim_start_matches(|c: char| !c.is_ascii_digit()).parse::<u32>().unwrap_or_default();
+    format!(
+        "{{\"id\":{},\"number\":{number},\"primary\":{},\"x\":{},\"y\":{},\"width\":{},\"height\":{}}}",
+        quoted(&display.id),
+        display.primary,
+        area.left,
+        area.top,
+        area.right - area.left,
+        area.bottom - area.top,
+    )
+}
+
+/// The whole of each attached display, by its GDI name.
+fn areas() -> Vec<(String, RECT)> {
+    unsafe extern "system" fn visit(handle: HMONITOR, _: HDC, _: *mut RECT, found: LPARAM) -> windows::core::BOOL {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        // SAFETY: as in `monitor`; `found` is the `Vec` passed below.
+        unsafe {
+            if GetMonitorInfoW(handle, std::ptr::from_mut(&mut info).cast::<MONITORINFO>()).as_bool() {
+                (*(found.0 as *mut Vec<(String, RECT)>)).push((text(&info.szDevice), info.monitorInfo.rcMonitor));
+            }
+        }
+        true.into()
+    }
+    let mut found: Vec<(String, RECT)> = Vec::new();
+    // SAFETY: the callback only pushes into `found`, which outlives the call.
+    let _ = unsafe { EnumDisplayMonitors(None, None, Some(visit), LPARAM(&raw mut found as isize)) };
+    found
+}
+
 /// The GDI name of each active display with its monitor's device path;
 /// empty where Windows does not tell them.
 fn monitor_paths() -> Vec<([u16; 32], [u16; 128])> {

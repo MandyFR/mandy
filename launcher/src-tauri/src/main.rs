@@ -666,7 +666,30 @@ async fn remove_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, id: String
         .map_err(|error| error.to_string())?
 }
 
+/// The connected displays, for the choice of the one the game opens on: none on Linux until Proton is set up.
+#[cfg(target_os = "linux")]
+#[tauri::command]
+async fn game_displays(app: AppHandle, state: State<'_, Launcher>) -> Reply<Vec<displays::Screen>> {
+    let monitors = app.available_monitors().unwrap_or_default();
+    let monitors: Vec<_> = monitors
+        .iter()
+        .map(|monitor| displays::Monitor {
+            name: monitor.name().cloned().unwrap_or_default(),
+            at: (monitor.position().x, monitor.position().y),
+            size: (monitor.size().width, monitor.size().height),
+        })
+        .collect();
+    let base = state.base.clone();
+    let asked = move || {
+        let config = Config::load(&base).ok()?;
+        let root = process::runtime_dir(&config.paths.leonida_exe).ok()?;
+        Some(displays::of_wine(&process::wines_displays(&config, &root, &base).ok()??, &monitors))
+    };
+    async_runtime::spawn_blocking(move || asked().unwrap_or_default()).await.map_err(|error| error.to_string())
+}
+
 /// The connected displays, for the choice of the one the game opens on.
+#[cfg(not(target_os = "linux"))]
 #[tauri::command]
 async fn game_displays() -> Reply<Vec<displays::Screen>> {
     async_runtime::spawn_blocking(displays::screens).await.map_err(|error| error.to_string())

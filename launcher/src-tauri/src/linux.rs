@@ -80,7 +80,7 @@ pub fn from_wine_path_in_prefix(prefix: &Path, text: &str) -> PathBuf {
 
 /// What the launcher asks leonida.exe itself, a few seconds each under Wine: no game runs, and nothing it holds open
 /// is lost when its file is replaced.
-const QUESTIONS: &[&[u8]] = &[b"config", b"fg-tools", b"recommend", b"zip-logs"];
+const QUESTIONS: &[&[u8]] = &[b"config", b"displays", b"fg-tools", b"recommend", b"zip-logs"];
 
 /// The path a leonida.exe was started with, from its `/proc/<pid>/cmdline`. Wine writes the Windows command line there
 /// (`X:\Mandy\leonida.exe`, `run`, ...) while the process is named after its thread, and its file is Wine's own. The
@@ -1684,7 +1684,7 @@ mod tests {
         assert_eq!(told(&[exe, "warm", "--part", "3"]).as_deref(), Some(exe));
         assert_eq!(told(&["/opt/Mandy/LEONIDA.EXE"]).as_deref(), Some("/opt/Mandy/LEONIDA.EXE"));
         assert_eq!(told(&["leonida.exe", "run"]).as_deref(), Some("leonida.exe"));
-        for question in [&["fg-tools", "--json"][..], &["recommend", xex], &["config"], &["--lang", "en", "zip-logs"]] {
+        for question in [&["fg-tools", "--json"][..], &["recommend", xex], &["config"], &["displays"], &["--lang", "en", "zip-logs"]] {
             assert_eq!(told(&[&[exe], question].concat()), None, "{question:?}");
         }
         for other in [
