@@ -203,8 +203,8 @@ export function matches(query: string, text: string): boolean {
 }
 
 /**
- * The rows of every tab whose label or hint holds the query (case and accents ignored), in nav order; only the tabs
- * with a hit. A blank query has no hits.
+ * The rows of every tab whose label or hint holds the query (case, accents and hyphens ignored), in nav order; only
+ * the tabs with a hit. A blank query has no hits.
  */
 export function searchRows(
   query: string,
