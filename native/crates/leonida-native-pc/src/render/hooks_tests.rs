@@ -445,7 +445,7 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     assert_eq!(at_place!(FRAMES_LAID_OUT, fn() -> u64)(), 0x101);
     assert_eq!(share(shares, 5, 6), 0x101);
     // SAFETY: as above; the page of the variables.
-    assert_eq!(unsafe { (get::<[u64; 2]>(base + FRAMES_WANTED), get::<[u32; 9]>(shares)) }, ([93 << 20, 100 << 20], [1, 2, 3, 4, 5, 6, 7, 64 << 10, 9]));
+    assert_eq!(unsafe { (get::<[u64; 2]>(base + FRAMES_WANTED), get::<[u32; 9]>(shares)) }, ([(47 << 20) + super::super::super::pool::MORE, 100 << 20], [1, 2, 3, 4, 5, 6, 7, (18 << 10) + (super::super::super::pool::MORE >> 10) as u32, 9]));
     let was = calls();
     assert_eq!(was.iter().map(|c| c.0).collect::<Vec<_>>(), [FRAMES_SHARED_OUT, FRAMES_LAID_OUT, FRAMES_SHARED_OUT]);
     assert_eq!(was[2].1[..3], [shares as u64, 5, 6]);
