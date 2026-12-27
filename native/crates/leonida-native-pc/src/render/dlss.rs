@@ -129,6 +129,22 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
+/// The places to look in: where the driver says its part is, and on a Mac (`system`: Windows' folder there) Apple's, which answers to the same names with MetalFX. It
+/// comes with D3DMetal (docs/macos.md, "DLSS is to be had").
+fn places(mut said: Vec<String>, system: Option<String>) -> Vec<String> {
+    said.extend(system.map(|at| format!(r"{at}\nvngx.dll")));
+    said
+}
+
+/// Windows' own folder, on a Mac.
+fn of_a_mac() -> Option<String> {
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut text = [0u16; 260];
+    // SAFETY: room for so many.
+    let len = crate::panels::on_mac().then(|| unsafe { GetSystemDirectoryW(text.as_mut_ptr(), text.len() as u32) } as usize)?;
+    (len > 0 && len < text.len()).then(|| String::from_utf16_lossy(&text[..len]))
+}
+
 /// Where the driver says its part is.
 fn cores() -> Vec<String> {
     use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
@@ -151,7 +167,7 @@ fn cores() -> Vec<String> {
 pub(super) fn prepare(device: &ID3D12Device, models: &[std::path::PathBuf]) -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     // SAFETY: texts with an end; the driver's own library.
-    let found = cores().into_iter().find_map(|path| {
+    let found = places(cores(), of_a_mac()).into_iter().find_map(|path| {
         let library = unsafe { LoadLibraryExW(wide(&path).as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
         (!library.is_null()).then_some((library, path))
     });
@@ -852,6 +868,14 @@ mod tests {
         let Some(gpu) = super::super::testgpu::Gpu::get() else { return };
         println!("{folder:?}: {:?}", prepare(&gpu.device, &[folder.clone()]));
         println!("{:?}", rr::there());
+    }
+
+    #[test]
+    fn a_mac_has_apples_part_behind_the_drivers_and_a_pc_none() {
+        let said = || vec![r"C:\nv\_nvngx.dll".to_owned()];
+        assert_eq!(places(said(), None), [r"C:\nv\_nvngx.dll"]);
+        assert_eq!(places(said(), Some(r"C:\windows\system32".into())), [r"C:\nv\_nvngx.dll", r"C:\windows\system32\nvngx.dll"]);
+        assert_eq!(of_a_mac().is_some(), crate::panels::on_mac());
     }
 
     #[test]

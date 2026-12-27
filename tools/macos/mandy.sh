@@ -61,6 +61,17 @@ export LEONIDA_NATIVE="${LEONIDA_NATIVE:-1}" LEONIDA_NATIVE_RAY_TRACING="${LEONI
 export LEONIDA_NATIVE_RENDER_PREPARE="${LEONIDA_NATIVE_RENDER_PREPARE:-0}"
 export LEONIDA_DISPLAY_MODE="${LEONIDA_DISPLAY_MODE:-windowed}" LEONIDA_RESOLUTION="${LEONIDA_RESOLUTION:-1920x1080}"
 
+# Apple's bridge from DLSS to MetalFX comes with D3DMetal, under a name of its own. Wine looks for it as nvngx, and it for the names of NVIDIA's models: empty files do.
+# (Links in a folder of ours: Wine's own is not touched. And no D3DM_ENABLE_METALFX: with it the card says it is NVIDIA's, and all programs would be made anew for one.)
+lib="$(dirname "$WINE")/../lib"; fx="$MANDY_HOME/metalfx"
+if [ -f "$lib/wine/x86_64-windows/nvngx-on-metalfx.dll" ] && [ -f "$lib/external/libd3dshared.dylib" ]; then
+  mkdir -p "$fx/x86_64-windows" "$fx/x86_64-unix" "$fx/models"
+  ln -sf "$lib/wine/x86_64-windows/nvngx-on-metalfx.dll" "$fx/x86_64-windows/nvngx.dll"
+  ln -sf "$lib/external/libd3dshared.dylib" "$fx/x86_64-unix/nvngx.so"
+  for model in dlss dlssd dlssg; do [ -e "$fx/models/nvngx_$model.dll" ] || : > "$fx/models/nvngx_$model.dll"; done
+  export WINEDLLPATH="$fx${WINEDLLPATH:+:$WINEDLLPATH}" LEONIDA_NATIVE_DLSS_PATH="${LEONIDA_NATIVE_DLSS_PATH:-$(win "$fx/models")}"
+fi
+
 log="$MANDY_HOME/logs/mandy.log"; [ -f "$log" ] && mv "$log" "$MANDY_HOME/logs/mandy-before.log"
 if ! theirs "$COMPILER"; then
   "$WINE" wineboot --init >> "$log" 2>&1

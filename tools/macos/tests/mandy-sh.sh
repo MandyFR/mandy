@@ -58,6 +58,18 @@ ok "$(said LEONIDA_RESOLUTION)" 1280x720 "outside goes before mandy.conf"
 fresh; echo "MANDY_GAME_DIR=$G" > "$H/mandy.conf"; run MANDY_GAME_DIR= bash "$MANDY"
 ok "$CODE" 0 "the game's folder from mandy.conf"
 
+echo "-- MetalFX, where D3DMetal brings its bridge"
+bridge() { mkdir -p "$W/lib/wine/x86_64-windows"; : > "$W/lib/wine/x86_64-windows/nvngx-on-metalfx.dll"; : > "$W/lib/external/libd3dshared.dylib"; }
+fresh; bridge; run bash "$MANDY"
+ok "$(said WINEDLLPATH)" "$H/metalfx" "Wine finds the bridge by the name it goes by"
+ok "$(readlink "$H/metalfx/x86_64-windows/nvngx.dll") $(readlink "$H/metalfx/x86_64-unix/nvngx.so")" "$W/bin/../lib/wine/x86_64-windows/nvngx-on-metalfx.dll $W/bin/../lib/external/libd3dshared.dylib" "links to Apple's files, no copies"
+ok "$(said LEONIDA_NATIVE_DLSS_PATH)" "Z:$(printf %s "$H/metalfx/models" | tr / '\\')" "the folder it looks for models in"
+ok "$(cat "$H"/metalfx/models/* | wc -c | tr -d ' ') $(ls "$H/metalfx/models" | tr '\n' ' ')" "0 nvngx_dlss.dll nvngx_dlssd.dll nvngx_dlssg.dll " "their names are enough: the files are empty"
+run bash "$MANDY"; ok "$CODE" 0 "a second start finds them there"
+fresh; run bash "$MANDY"; ok "$(said WINEDLLPATH)$(said LEONIDA_NATIVE_DLSS_PATH)" "" "without a bridge nothing is said of it"
+fresh; bridge; run LEONIDA_NATIVE_DLSS_PATH=mine WINEDLLPATH=/theirs bash "$MANDY"
+ok "$(said LEONIDA_NATIVE_DLSS_PATH) $(said WINEDLLPATH)" "mine $H/metalfx:/theirs" "what the player named stays"
+
 echo "-- what is missing is named, and nothing is started"
 missing() { ok "$CODE" 2 "$1: it stops"; has "$OUT" "$2" "$1: it is named"; ok "$(cat "$SAID")" "" "$1: nothing was started"; }
 fresh; rm "$W/bin/wine"; run bash "$MANDY"; missing "no Wine" "Wine"
