@@ -294,7 +294,8 @@ fn a_light_that_fits_is_kept_as_the_title_keeps_it_and_longer_on_leaves() {
 #[test]
 fn a_point_whose_own_light_is_gone_takes_it_from_nearby() {
     let (Some(gpu), Some(code)) = (Gpu::get(), ours()) else { return };
-    for kind in [OTHER, LEAVES] {
+    {
+        let kind = LEAVES;
         let strip = |x: u32, b: Before| if x / 2 == 10 { Before { away: 20.0, light: 50.0, ..b } } else { b };
         let s = Scene::of(SIZE, |_, y| Now { kind, mirrors: y > 20, ..NOW }, |x, _| strip(x, Before { kind, ..BEFORE }));
         let said = s.run(&gpu, &code, 1).0;
@@ -305,10 +306,25 @@ fn a_point_whose_own_light_is_gone_takes_it_from_nearby() {
         about(s.says(&said, [20, 25]), mixed(8.0), 4, "a mirroring one");
         about(s.says(&said, [10, 25]), mixed(8.0), 8, "a mirroring one that has its own");
     }
-    // One that has turned: the light of its other side is not its own, but for leaves.
+    // One that has turned: the light of a leaf's other side will do.
     for (kind, want, frames) in [(OTHER, 9.0, 1), (LEAVES, mixed(8.0), 8)] {
         let s = Scene::of(SIZE, |_, _| Now { kind, ..NOW }, |_, _| Before { kind, turned: true, ..BEFORE });
         about(s.says(&s.run(&gpu, &code, 1).0, [20, 10]), want, frames, "turned");
+    }
+}
+
+/// Something stood before the ground a frame ago, sixteen points wide, and the ground beside it was dark: its edge as it was is not to be seen.
+#[test]
+fn what_drives_on_leaves_no_ring_on_the_ground() {
+    let (Some(gpu), Some(code)) = (Gpu::get(), ours()) else { return };
+    for kind in [OTHER, 1, 2] {
+        let was = |x: u32| if (20..36).contains(&x) { Before { away: 5.0, light: 50.0, kind, ..BEFORE } } else { Before { kind, ..BEFORE } };
+        let s = Scene::of(SIZE, |_, _| Now { kind, ..NOW }, |x, _| was(x));
+        let said = s.run(&gpu, &code, 1).0;
+        for x in 20..36 {
+            about(s.says(&said, [x, 10]), 9.0, 1, "where it stood");
+        }
+        about(s.says(&said, [10, 10]), mixed(8.0), 8, "beside it");
     }
 }
 
@@ -316,20 +332,21 @@ fn a_point_whose_own_light_is_gone_takes_it_from_nearby() {
 fn where_none_is_near_this_frames_light_is_evened_out() {
     let (Some(gpu), Some(code)) = (Gpu::get(), ours()) else { return };
     // Stripes of 0 and 16 two points wide, and further down something far behind that is very bright.
-    let now = |x: u32, y: u32| Now { away: if y < 16 { 10.0 } else { 30.0 }, light: if y >= 16 { 400.0 } else { (x / 2 % 2 * 16) as f32 }, ..NOW };
+    let now = |x: u32, y: u32| Now { away: if y < 16 { 10.0 } else { 30.0 }, light: if y >= 16 { 400.0 } else { (x / 2 % 2 * 16) as f32 }, kind: LEAVES, ..NOW };
     let s = Scene::of(SIZE, now, |_, _| Before { away: 100.0, ..BEFORE });
     let said = s.run(&gpu, &code, 1).0;
     about(s.says(&said, [20, 8]), (6.0f32 * 4.0 / 9.0).powi(2), 1, "a dark one");
     about(s.says(&said, [22, 8]), (3.0f32 * 4.0 / 9.0).powi(2), 1, "a bright one");
     about(s.says(&said, [20, 15]), (4.0f32 * 4.0 / 6.0).powi(2), 1, "at an edge, without what is behind");
     // What is of another kind does not count either.
-    let s = Scene::of(SIZE, |x, y| Now { kind: x / 2 % 2 * LEAVES, ..now(x, y) }, |_, _| Before { away: 100.0, ..BEFORE });
+    let s = Scene::of(SIZE, |x, y| Now { kind: (x / 2 + 1) % 2 * LEAVES, ..now(x, y) }, |_, _| Before { away: 100.0, ..BEFORE });
     let said = s.run(&gpu, &code, 1).0;
-    about(s.says(&said, [20, 8]), 0.0, 1, "among leaves");
-    about(s.says(&said, [22, 8]), 16.0, 1, "leaves");
+    about(s.says(&said, [20, 8]), 0.0, 1, "leaves");
+    about(s.says(&said, [22, 8]), 16.0, 1, "what is among them");
 }
 
-/// Where the title finds a light and it is not on leaves, all the program writes is what the title's own does; and what both take of the card.
+/// Where there are no leaves, all the program writes is what the title's own does, also behind what moved away and at the edges; and what both take
+/// of the card.
 #[test]
 #[ignore = "needs the pack (a player's own)"]
 fn all_else_is_as_the_titles_own_program_has_it() {
@@ -358,7 +375,9 @@ fn all_else_is_as_the_titles_own_program_has_it() {
         s.put(PREV_THROUGH, i, &once);
         s.put(MOTION, i, &[0; 2].map(|_| ((unit() - 0.5) * 0.02).to_bits()));
         let sign = if unit() < 0.5 { -1.0 } else { 1.0 };
-        s.put(PREV_DEPTH, i, &[(sign * (10.0 + unit() * 0.2)).to_bits()]);
+        // (Something stood before a part of it.)
+        let front = (100..140).contains(&(i as u32 % size[0]));
+        s.put(PREV_DEPTH, i, &[(sign * (if front { 5.0 } else { 10.0 } + unit() * 0.2)).to_bits()]);
         s.put(STEADY, i, &[(unit() * 128.0) as u32]);
         s.put(FLAGS, i, &[0, (unit() * 16.0) as u32]);
         let [kind, frames] = [s.read[KIND][i * 2 + 1], (unit() * 15.0) as u32 + 1];
@@ -370,11 +389,6 @@ fn all_else_is_as_the_titles_own_program_has_it() {
     for (n, &f) in WRITTEN.iter().enumerate() {
         let (mut off, mut all) = (0, 0);
         for i in 0..(size[0] * size[1]) as usize {
-            let (x, y) = (i as u32 % size[0], i as u32 / size[0]);
-            // (Away from the borders of the picture and of the kinds: there nothing may fit.)
-            if [x, y].iter().any(|v| !(6..26).contains(&(v % 32))) {
-                continue;
-            }
             let k = words(f);
             let [a, b] = [&a, &b].map(|s| &s[n][i * k..][..k]);
             all += 1;

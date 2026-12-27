@@ -307,12 +307,15 @@ came from, by depth, kind and direction. The title's own shows this frame's few 
 that of the nearest probe is unsteady: the program that gathers the probes leaves a number from 0 to 15 for it with each point. Leaves in the wind have both
 all the time. At night, by the light of a few lamps, they flicker (issue 1216).
 
-Ours (`shaders/replace/light_nearby.hlsli`; after a description of what another port does there, written anew) changes the diffuse light alone:
+Ours (`shaders/replace/light_nearby.hlsli`; after a description of what another port does there, written anew) changes the diffuse light, most of all of leaves (the stencil's kind 3):
 
-* leaves (the stencil's kind 3) keep a light that fits for 8 frames whatever that number says;
-* where none of the four fits, the light of the frame before from a texel or two further on, by the same tests, counting for 8 frames at most (4 where the point
+* leaves keep a light that fits for 8 frames whatever that number says;
+* where none of the four fits, leaves take the light of the frame before from a texel or two further on, by the same tests, counting for 8 frames at most (4 where the point
   mirrors: its reflections go by the same number and have no light from nearby). For leaves a direction up to a right angle off will do;
-* where that finds nothing either, the mean of this frame's light round the point, of its kind and at its depth.
+* all else, and leaves for which that finds nothing either, take the mean of this frame's light round the point, of its kind and at its depth.
+
+The second is not for every point. Ground that comes out from behind a wheel finds light within two texels only along the wheel's edge as
+it was, so a thin ring stood there; with the light from nearby for leaves alone and the mean for all else it is gone.
 
 `renewed/nearby.rs` runs it on this PC's card with a made-up picture, and, given a player's pack, beside the title's own program: where a light is found and it is not
 on leaves, all eleven things written are the same. At 2560x1440 a run took 0.77 ms where the translated program took 0.85; with a fifth of the points without a
