@@ -18,6 +18,7 @@ use serde::Serialize;
 
 use crate::{
     config::Config,
+    moves::Moves,
     page_file::{self, Short, Why},
     process::command,
     rebar,
@@ -2067,10 +2068,23 @@ fn saves_of(source: &Path) -> PathBuf {
     }
 }
 
+/// Puts `new` in the place of `to`, which goes to `kept` first where there is one: both, or neither ([`Moves`]).
+fn swap(new: &Path, to: &Path, kept: Option<&Path>) -> std::result::Result<(), Refusal> {
+    let mut moves = Moves::default();
+    let done = kept.map_or(Ok(()), |kept| moves.put(to, kept)).and_then(|()| moves.put(new, to));
+    if let Err(error) = done {
+        return Err(match (moves.undo(), kept) {
+            (Err(_), Some(kept)) => Refusal::SetAside(kept.to_owned()),
+            _ => Refusal::renaming(&error),
+        });
+    }
+    moves.finish();
+    Ok(())
+}
+
 /// Puts the save the game set aside in `aside` back among Mandy's in `data_dir`: that one alone. The one it replaces is set
 /// aside in its turn, and the folder it came from stays: nothing is ever deleted.
 fn put_back(aside: &Path, data_dir: &Path) -> std::result::Result<Imported, Refusal> {
-    use crate::settings::rename_patiently;
     let save = set_aside_save(aside).ok_or_else(|| Refusal::NoStory(aside.to_owned()))?;
     let title = data_dir.join(TITLE);
     let home = title.join("saves").join(USER).join(CONFIGURATION);
@@ -2087,28 +2101,19 @@ fn put_back(aside: &Path, data_dir: &Path) -> std::result::Result<Imported, Refu
         fs::create_dir_all(&folder).map_err(failed)?;
         let free = (0..=u16::MAX).map(|n| folder.join(format!("{}.{n}", save.name))).find(|dir| !dir.exists());
         let free = free.ok_or_else(|| Refusal::NotCopied(folder.display().to_string()))?;
-        rename_patiently(&to, &free).map_err(|error| Refusal::renaming(&error))?;
         kept = Some(free);
     }
-    if let Err(error) = rename_patiently(&copy, &to) {
-        if let Some(before) = kept
-            && rename_patiently(&before, &to).is_err()
-        {
-            return Err(Refusal::SetAside(before));
-        }
-        return Err(Refusal::renaming(&error));
-    }
+    swap(&copy, &to, kept.as_deref())?;
     let listed = kept.as_deref().is_some_and(|dir| set_aside_save(dir).is_some());
     Ok(Imported { kept, listed, one: true })
 }
 
 /// Copies the saves of `source` (a saves folder or a data folder) into Mandy's `data_dir`, and keeps Mandy's own in a
 /// `saves-backup-<time>` beside them. The copy is made whole first: one that fails (a full disk, a file held open)
-/// leaves Mandy's saves as they are, and a folder that another program holds is waited for
-/// ([`crate::settings::rename_patiently`]). Nothing is ever deleted, at the source or in Mandy's folder. A single save the
+/// leaves Mandy's saves as they are, and a folder that another program holds is waited for, then emptied one file after the
+/// other ([`Moves`]). Nothing is ever deleted, at the source or in Mandy's folder. A single save the
 /// game set aside goes back alone ([`put_back`]).
 pub fn import_saves(source: &Path, data_dir: &Path) -> std::result::Result<Imported, Refusal> {
-    use crate::settings::rename_patiently;
     if source.parent().and_then(Path::file_name).is_some_and(|name| name.eq_ignore_ascii_case(ASIDE)) {
         return put_back(source, data_dir);
     }
@@ -2140,17 +2145,9 @@ pub fn import_saves(source: &Path, data_dir: &Path) -> std::result::Result<Impor
             backup = title.join(format!("{BACKUP_PREFIX}{stamp}-{n}"));
             n += 1;
         }
-        rename_patiently(&to, &backup).map_err(|error| Refusal::renaming(&error))?;
         kept = Some(backup);
     }
-    if let Err(error) = rename_patiently(&copy, &to) {
-        if let Some(backup) = kept
-            && rename_patiently(&backup, &to).is_err()
-        {
-            return Err(Refusal::SetAside(backup));
-        }
-        return Err(Refusal::renaming(&error));
-    }
+    swap(&copy, &to, kept.as_deref())?;
     let listed = kept.as_ref().is_some_and(|dir| story_slots(dir).0 > 0);
     Ok(Imported { kept, listed, one: false })
 }
@@ -2899,6 +2896,36 @@ mod tests {
         assert_eq!(current_save(&mandy).slots, 2);
     }
 
+    /// As with a window of the Explorer on them: the folders keep their names, what is in them changes.
+    #[cfg(windows)]
+    #[test]
+    fn saves_are_imported_into_folders_that_somebody_keeps_open() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FOLDERS_TOO: u32 = 0x0200_0000; // FILE_FLAG_BACKUP_SEMANTICS
+        let temp = tempfile::tempdir().unwrap();
+        let mandy = temp.path().join("mandy");
+        slot(&saves_in(&mandy), "0002", 1_700_000_900);
+        let before = everything_in(&saves_in(&mandy));
+        let other = temp.path().join("other");
+        slot(&saves_in(&other), "0001", 1_600_000_000);
+        let keep = |path: PathBuf| fs::File::options().read(true).custom_flags(FOLDERS_TOO).share_mode(3).open(path).unwrap();
+        let home = saves_in(&mandy).join(USER).join(CONFIGURATION);
+        let held = [keep(saves_in(&mandy)), keep(home.clone())];
+        let done = import_saves(&other, &mandy).unwrap();
+        assert!(home.join("SARC0001~x").is_dir() && !home.join("SARC0002~x").exists());
+        assert_eq!(everything_in(&done.kept.unwrap()), before, "the ones before are whole in their backup");
+        // With a file of them in use besides, everything goes back.
+        let before = everything_in(&mandy);
+        let file = home.join("SARC0001~x").join("v1").join("0");
+        let in_use = fs::File::options().read(true).share_mode(3).open(file).unwrap();
+        slot(&saves_in(&other), "0003", 1_600_000_000);
+        assert_eq!(import_saves(&other, &mandy).unwrap_err(), Refusal::Held);
+        assert_eq!(everything_in(&mandy), before);
+        drop((held, in_use));
+        import_saves(&other, &mandy).unwrap();
+        assert_eq!(current_save(&mandy).slots, 2);
+    }
+
     /// An antivirus looks at Mandy's saves as they are to be set aside: they are waited for. One that never lets go of them
     /// leaves them as they were, with nothing half made beside them.
     #[cfg(windows)]
@@ -2910,10 +2937,10 @@ mod tests {
         slot(&saves_in(&mandy), "0002", 1_700_000_900);
         let other = temp.path().join("other");
         slot(&saves_in(&other), "0001", 1_600_000_000);
-        // As an antivirus opens a file: everybody else may read, write and delete it.
+        // (Nobody may move the file meanwhile. One that others may delete goes with the rest.)
         let look = || {
             let file = saves_in(&mandy).join(USER).join(CONFIGURATION).join("SARC0002~x").join("v1").join("0");
-            fs::File::options().read(true).share_mode(7).open(file).unwrap()
+            fs::File::options().read(true).share_mode(3).open(file).unwrap()
         };
         let before = everything_in(&mandy);
         let hold = look();

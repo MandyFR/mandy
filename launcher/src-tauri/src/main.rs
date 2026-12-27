@@ -18,6 +18,7 @@ mod live_count;
 mod memory;
 mod message;
 mod mods;
+mod moves;
 mod my_reports;
 mod native_engine;
 mod page_file;
