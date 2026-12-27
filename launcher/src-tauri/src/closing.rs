@@ -47,10 +47,40 @@ fn ask_windows(processes: &[u32]) -> bool {
     asked
 }
 
-/// Under Proton the game's window is Wine's, and nothing here can ask it.
+/// Under Proton the game's window is Wine's: a program in there asks it (`Runner::stop`, [`asker`]).
 #[cfg(not(windows))]
 pub fn ask(_process: u32, _family: Option<&Family>) -> Option<Duration> {
     None
+}
+
+/// [`CLOSES_WITHIN`] on Linux, with the time Proton takes to start what asks the game (about 2 s, more on a busy PC).
+#[cfg(target_os = "linux")]
+pub const LINUX_CLOSES_WITHIN: Duration = Duration::from_secs(16);
+
+/// How long [`asker`] may take before it counts as one that reached nobody.
+#[cfg(target_os = "linux")]
+const ASKS_WITHIN: Duration = Duration::from_secs(8);
+
+/// The command that asks the game of `config` to close, in the same Wine prefix: Wine's own `taskkill`, which sends its
+/// windows what their cross sends, and says so by its exit code when there is none. (By the program's name: the number a
+/// game has in Wine is not the one Linux gives it.)
+#[cfg(target_os = "linux")]
+pub fn asker(config: &crate::config::Config, base: &std::path::Path, root: &std::path::Path) -> Option<std::process::Command> {
+    let name = config.paths.leonida_exe.file_name()?.to_owned();
+    let mut config = config.clone();
+    config.launch.use_gamemode = false;
+    // (`-im`: an argument that begins with a slash is taken for a path.)
+    let asked = ["-im".into(), name];
+    crate::linux::wrap_windows_command(&config, base, std::path::Path::new("taskkill"), root, &asked, &[], false).ok()
+}
+
+/// Runs `asker` aside; `nobody` becomes true when it reached no window of a game.
+#[cfg(target_os = "linux")]
+pub fn ask_through(mut asker: std::process::Command, nobody: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    std::thread::spawn(move || {
+        let reached = matches!(crate::process::output_within(&mut asker, ASKS_WITHIN), Ok(Some(said)) if said.status.success());
+        nobody.store(!reached, std::sync::atomic::Ordering::Release);
+    });
 }
 
 /// leonida.exe and every program that came of it, however many parents are gone: the native engine's game is two programs

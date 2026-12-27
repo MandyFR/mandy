@@ -29,6 +29,8 @@ NVIDIA's driver should be **595.45 or later**, the first with that descriptor he
 
 One launcher runs at a time: a second one brings the first to the front. Mods, imports of saves and Clear shader cache wait for a `leonida.exe` that runs, whoever started it (it is looked for in `/proc`); an update waits for the one it replaces.
 
+**Stop**, and closing the launcher, ask the game to close as the cross of its window does (Wine's `taskkill`, in the game's prefix): it finishes the save being written and keeps the pipelines made since its start. One that has no window yet is ended at once, and one that does not close within 16 seconds is ended then.
+
 ## Getting the game's runtime, and its updates
 
 A launcher built from this source **knows none of Mandy's addresses** (`MANDY_BOOK_PLACES` in [README.md](README.md#releases)): it cannot download `leonida.exe` by itself, and it does not look for updates. Everything else it sets up (above) works.
