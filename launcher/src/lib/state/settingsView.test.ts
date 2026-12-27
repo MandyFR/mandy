@@ -238,6 +238,16 @@ describe('searchRows', () => {
     expect(ids('texture detail')).toEqual([])
   })
 
+  test('"vsync" and "V-Sync" find the same rows, each with a name and a text of its own', () => {
+    for (const lang of ['en', 'fr', 'es', 'pt', 'de', 'ru'] as const) {
+      i18n.setLang(lang)
+      for (const query of ['vsync', 'V-Sync']) expect(ids(query), lang).toEqual(['vsync', 'sync_interval'])
+      const [vsync, interval] = [row('vsync'), row('sync_interval')]
+      expect(t(vsync.label), lang).not.toBe(t(interval.label))
+      expect(t(vsync.hint!), lang).not.toBe(t(interval.hint!))
+    }
+  })
+
   test('looks in the hint as well as the label', () => {
     expect(ids('8 GB cards')).toEqual(['texture_detail'])
   })

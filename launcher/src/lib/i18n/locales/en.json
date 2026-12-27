@@ -1642,6 +1642,8 @@
   "settings.graphics.resolution.option.5120x2160": "5120 × 2160",
   "settings.graphics.resolution.option.default": "Auto (desktop)",
   "settings.graphics.section.post_processing": "Post-processing",
+  "settings.graphics.vsync.hint": "No tearing: a new picture is shown only as the screen refreshes. For a TV or monitor without G-SYNC or FreeSync; with one of those, leave it off. The same setting as in F1, from the next start",
+  "settings.graphics.vsync.label": "VSync",
   "settings.linux.gamemode.hint": "Runs the game via gamemoderun to request CPU performance governor",
   "settings.linux.gamemode.label": "Feral GameMode",
   "settings.linux.protonPath.auto": "Auto-detect",

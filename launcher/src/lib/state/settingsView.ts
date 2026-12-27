@@ -188,12 +188,15 @@ export function tabModifiedCount(tab: SettingsTabId, ctx: RowContext): number {
   return count
 }
 
-/** Lowercase, accents and other combining marks removed: "Détail" and "detail" compare equal. */
+/** Lowercase, accents, other combining marks and hyphens removed: "Détail" and "detail", "V-Sync" and "vsync" compare equal. */
 export function fold(text: string): string {
-  return text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
+  return text
+    .normalize('NFD')
+    .replace(/[\p{M}-]/gu, '')
+    .toLowerCase()
 }
 
-/** Whether a text holds the query (case and accents ignored); a blank one is held by none. */
+/** Whether a text holds the query (`fold`: case, accents and hyphens ignored); a blank one is held by none. */
 export function matches(query: string, text: string): boolean {
   const needle = fold(query.trim())
   return needle !== '' && fold(text).includes(needle)
