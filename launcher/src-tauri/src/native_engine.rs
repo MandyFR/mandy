@@ -51,7 +51,7 @@ pub struct NativeEngine {
 pub fn look(config: &Config, size: impl Fn(&Path) -> u64) -> NativeEngine {
     NativeEngine {
         there: is_there(&config.paths.leonida_exe),
-        left_out: config.paths.leonida_exe.parent().is_some_and(|dir| dir.join(crate::updater::LEFT_OUT).is_file()),
+        left_out: config.paths.leonida_exe.parent().is_some_and(left_out),
         made: folder(config).map_or(0, |folder| size(&folder)),
         copies: config.paths.data_dir.join("7952987A").join(COPIES),
     }
@@ -74,6 +74,7 @@ pub fn settle(dir: &Path, log: &dyn Fn(&str)) {
             for file in FILES {
                 let _ = fs::remove_file(shipped.join(file));
             }
+            let _ = fs::remove_file(dir.join(crate::updater::LEFT_OUT));
             // Only once they are empty.
             for folder in ["native/D3D12", "native", ""] {
                 let _ = fs::remove_dir(shipped.join(folder));
@@ -83,10 +84,18 @@ pub fn settle(dir: &Path, log: &dyn Fn(&str)) {
     }
 }
 
-/// Not while a newer one waits for its place: this leonida.exe is not the one the old one was made with. (On Linux it runs
+/// Not while a newer one waits for its place, nor where the update went on without one: this leonida.exe is not the one the
+/// old one was made with. (On Linux it runs
 /// under Proton, as the usual one does.)
 fn is_there(leonida_exe: &Path) -> bool {
-    cfg!(any(windows, target_os = "linux")) && leonida_exe.parent().is_some_and(|dir| dir.join(FILES[0]).is_file() && !waits(dir))
+    cfg!(any(windows, target_os = "linux")) && leonida_exe.parent().is_some_and(|dir| dir.join(FILES[0]).is_file() && !waits(dir) && !left_out(dir))
+}
+
+/// The last update left it out (`updater::LEFT_OUT`), or some of its programs went after they were written, as an antivirus
+/// takes them: then they do not come to their place, and what lies there is the older one.
+fn left_out(dir: &Path) -> bool {
+    let shipped = FILES.iter().filter(|file| dir.join(SHIPPED_IN).join(file).is_file()).count();
+    dir.join(crate::updater::LEFT_OUT).is_file() || (1..FILES.len()).contains(&shipped)
 }
 
 /// All its programs lie where a release holds them ([`SHIPPED_IN`]).
@@ -271,15 +280,21 @@ mod tests {
         }
         settled();
         assert_eq!(fs::read_to_string(at(FILES[0])).unwrap(), "old", "not all there: left alone");
+        assert!(!is_there(&at("leonida.exe")) && left_out(dir.path()), "one was taken: the old one is not offered");
         write(&format!("scripts/{}", FILES[0]), "new");
         assert!(!is_there(&at("leonida.exe")), "the old one is not offered with the new leonida.exe");
+        // As after an update that went on without them, and one of the older ones could not go.
+        write(crate::updater::LEFT_OUT, "why");
         settled();
+        assert!(!at(crate::updater::LEFT_OUT).exists());
         for file in FILES {
             assert_eq!(fs::read_to_string(at(file)).unwrap(), "new", "{file}");
         }
         assert!(!at("scripts/native").exists());
         assert!(at("scripts/mine.ps1").is_file());
         assert!(is_there(&at("leonida.exe")) == cfg!(any(windows, target_os = "linux")));
+        write(crate::updater::LEFT_OUT, "why");
+        assert!(!is_there(&at("leonida.exe")));
     }
 
     #[test]

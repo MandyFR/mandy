@@ -23,21 +23,15 @@ pub fn identity(kind: &str, file: &str, what: &str) {
     }
 }
 
-/// Mandy's version: the one of the workspace at the top, for the native engine's crates have a number of their own.
+/// Mandy's version: the one of the workspace this file is in, for the native engine's crates have a number of their own.
 fn version() -> String {
-    let mut folder = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut found = None;
-    while let Some(up) = folder.parent() {
-        folder = up;
-        let file = folder.join("Cargo.toml");
-        if let Ok(text) = std::fs::read_to_string(&file) {
-            if let Some(line) = text.lines().find(|line| line.starts_with("version = \"")) {
-                println!("cargo:rerun-if-changed={}", file.display());
-                found = line.split('"').nth(1).map(str::to_owned);
-            }
-        }
-    }
-    found.expect("a version in the workspace's Cargo.toml")
+    let mut folders = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors();
+    let top = folders.find(|folder| folder.join("build_support/identity.rs").is_file()).expect("the workspace's folder");
+    let file = top.join("Cargo.toml");
+    println!("cargo:rerun-if-changed={}", file.display());
+    let text = std::fs::read_to_string(&file).expect("the workspace's Cargo.toml");
+    let line = text.lines().find(|line| line.starts_with("version = \"")).expect("a version in the workspace's Cargo.toml");
+    line.split('"').nth(1).expect("its number").to_owned()
 }
 
 fn compiler() -> Option<PathBuf> {

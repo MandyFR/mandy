@@ -1622,13 +1622,14 @@ fn place(dir: &Path, entries: Vec<(PathBuf, Vec<u8>)>) -> Result<()> {
         return Err(error);
     }
     replace::replace_all(dir, &rest, |_, _| {})?;
+    // (Before the older ones go: one that is held and stays is not offered then, `native_engine::is_there`.)
+    let _ = fs::write(dir.join(LEFT_OUT), format!("{error:#}\n"));
     for (file, _) in &native {
         let _ = fs::remove_file(dir.join(file));
     }
     for file in crate::native_engine::FILES {
         let _ = fs::remove_file(dir.join(file));
     }
-    let _ = fs::write(dir.join(LEFT_OUT), format!("{error:#}\n"));
     Ok(())
 }
 
