@@ -52,6 +52,7 @@ mod occlusion_stats;
 mod out;
 mod phasesample;
 mod phone_exposure;
+mod photo_flash;
 mod pool_take;
 mod raw_reflections;
 mod pause_entry;

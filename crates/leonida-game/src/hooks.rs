@@ -1847,6 +1847,22 @@ pub const SLOT_POOLS: [SlotPool; 2] = [
     },
 ];
 
+/// The copy of the phone's photo, called right after its shutter flash is drawn over the same image (`apps/leonida`
+/// `photo_flash.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct PhotoFlash {
+    /// In the same pass, the load of the flash's colour from the pass's state (`rdi`), whose fourth float at
+    /// [`Self::ALPHA`] is its alpha. (Not a function: only compared.)
+    pub colour: Function,
+    /// The copy, with that state in `rdi` still.
+    pub copy: CallSite,
+}
+
+impl PhotoFlash {
+    /// The flash's alpha in the pass's state.
+    pub const ALPHA: usize = 0x1_0FEC;
+}
+
 /// The further points a vehicle's distances to the cameras are worked out from: a list on the heap that one function
 /// adds to every frame, and that another copies now and then into 256 floats on its stack (`apps/leonida`
 /// `detail_points.rs`).
@@ -2273,6 +2289,7 @@ pub struct Hooks {
     pub unsubscribes: Option<[Unsubscribe; 2]>,
     pub slot_pools: Option<[SlotPool; 2]>,
     pub list_search: Option<ListSearch>,
+    pub photo_flash: Option<PhotoFlash>,
     pub detail_points: Option<DetailPoints>,
     pub spare_jobs: Option<SpareJobs>,
     pub late_mark: Option<LateMark>,
@@ -2833,6 +2850,10 @@ const HOOKS: &[Hooks] = &[Hooks {
         next: 0x50E_B9D3,
         look: 0x50E_B80F,
         leave: 0x50E_B910,
+    }),
+    photo_flash: Some(PhotoFlash {
+        colour: Function { rva: 0x17C_1AA2, entry: Code::new(8, 0xf3a0_5ae2_5ae3_54d9), rip_relative: &[] },
+        copy: CallSite { rva: 0x17C_1B25, target: 0x28C_04D0 },
     }),
     detail_points: Some(DetailPoints {
         reader: Function { rva: 0x3D4_3BD0, entry: Code::new(4261, 0xa90d_e379_ac70_d7ca), rip_relative: &[] },
