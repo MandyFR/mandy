@@ -39,6 +39,8 @@ pub struct Card {
     pub rdna2: bool,
     /// The most lanes of a wave.
     pub lanes: u32,
+    /// It is drawn with by way of Metal (Wine and D3DMetal on a Mac), whose compiler wants other care (`emit::set_host_mac`).
+    pub mac: bool,
     /// It traces rays out of ordinary programs (DXR 1.1). Else no program for it does: every ray hits nothing.
     pub rays: bool,
 }
@@ -48,6 +50,8 @@ const NO_RAYS: &str = "-without-rays";
 /// What stands behind the lanes of AMD's, by [`Card::rdna2`]. (Programs made before there were two kinds had nothing there: they are made again.)
 const RDNA2: &str = "-rdna2";
 const LATER: &str = "-later";
+/// What a Mac's card has behind that ([`Card::mac`]).
+const MAC: &str = "-mac";
 
 /// Whether AMD's card with this number is of the RX 6000 kind, those inside a processor among them. (0x73f0 lies between them and is a later one.)
 pub fn is_rdna2(device: u32) -> bool {
@@ -59,7 +63,7 @@ impl std::fmt::Display for Card {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let maker = if self.nvidia { "nvidia" } else if self.amd { "amd" } else { "other" };
         let kind = if !self.amd { "" } else if self.rdna2 { RDNA2 } else { LATER };
-        write!(f, "{maker}-{}{kind}{}", self.lanes, if self.rays { "" } else { NO_RAYS })
+        write!(f, "{maker}-{}{kind}{}{}", self.lanes, if self.mac { MAC } else { "" }, if self.rays { "" } else { NO_RAYS })
     }
 }
 
@@ -68,6 +72,7 @@ impl std::str::FromStr for Card {
 
     fn from_str(word: &str) -> Result<Self, ()> {
         let (word, rays) = word.strip_suffix(NO_RAYS).map_or((word, true), |word| (word, false));
+        let (word, mac) = word.strip_suffix(MAC).map_or((word, false), |word| (word, true));
         let (word, rdna2) = word.strip_suffix(RDNA2).map_or((word, false), |word| (word, true));
         let (word, later) = word.strip_suffix(LATER).map_or((word, false), |word| (word, true));
         let (maker, lanes) = word.split_once('-').ok_or(())?;
@@ -75,7 +80,7 @@ impl std::str::FromStr for Card {
             return Err(());
         }
         let lanes = lanes.parse().map_err(|_| ())?;
-        matches!(maker, "nvidia" | "amd" | "other").then_some(Self { nvidia: maker == "nvidia", amd: maker == "amd", rdna2, lanes, rays }).ok_or(())
+        matches!(maker, "nvidia" | "amd" | "other").then_some(Self { nvidia: maker == "nvidia", amd: maker == "amd", rdna2, lanes, mac, rays }).ok_or(())
     }
 }
 
@@ -186,6 +191,7 @@ pub fn set_card(card: Card) {
     emit::set_host_amd(card.amd);
     emit::set_radeon(card.amd.then_some(if card.rdna2 { emit::Radeon::Rdna2 } else { emit::Radeon::Later }));
     emit::set_host_max_wave(card.lanes);
+    emit::set_host_mac(card.mac);
     // (Compared with a ready pack's on this kind of card alone.)
     emit::set_lean(card.nvidia);
     // (Without them such a card refuses a program that has one, whatever else that does.)
@@ -818,13 +824,14 @@ fn make_of<C: AsRef<[u8]> + Sync>(
 mod tests {
     use super::*;
 
-    const CARD: Card = Card { nvidia: true, amd: false, rdna2: false, lanes: 32, rays: true };
+    const CARD: Card = Card { nvidia: true, amd: false, rdna2: false, lanes: 32, mac: false, rays: true };
     const AMDS: Card = Card { nvidia: false, amd: true, lanes: 64, ..CARD };
 
     #[test]
     fn a_kind_of_card_is_one_word() {
         let all = [CARD, AMDS, Card { rdna2: true, ..AMDS }, Card { nvidia: false, lanes: 16, ..CARD }];
-        for card in all.into_iter().chain(all.map(|card| Card { rays: false, ..card })) {
+        let all: Vec<Card> = all.into_iter().chain(all.map(|card| Card { mac: true, ..card })).collect();
+        for card in all.iter().copied().chain(all.iter().map(|&card| Card { rays: false, ..card })) {
             assert_eq!(card.to_string().parse(), Ok(card));
         }
         // (The name of the files that are there already.)
@@ -834,6 +841,9 @@ mod tests {
             assert_eq!(no.parse::<Card>(), Err(()), "{no}");
         }
         assert_eq!(Card { rdna2: true, rays: false, ..AMDS }.to_string(), "amd-64-rdna2-without-rays");
+        // (A Mac's card says it is AMD's, with waves of 32.)
+        assert_eq!(Card { lanes: 32, mac: true, ..AMDS }.to_string(), "amd-32-later-mac");
+        assert_eq!(Card { lanes: 32, mac: true, rays: false, ..AMDS }.to_string(), "amd-32-later-mac-without-rays");
     }
 
     #[test]

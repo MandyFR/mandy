@@ -2741,6 +2741,29 @@ pub fn host_amd() -> bool {
     HOST_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the host is a Mac; see [`set_host_mac`].
+static HOST_MAC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: the host is a Mac or not, whatever [`set_host_mac`] said.
+    pub(super) static TEST_HOST_MAC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the host is a Mac (Wine with D3DMetal): an export's values all stand before its first store there ([`Lower::export`]).
+pub fn set_host_mac(mac: bool) {
+    HOST_MAC.store(mac, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host is a Mac ([`set_host_mac`]).
+pub fn host_mac() -> bool {
+    #[cfg(test)]
+    if let Some(mac) = TEST_HOST_MAC.get() {
+        return mac;
+    }
+    HOST_MAC.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether the host has no inline ray queries; see [`set_host_ray_queries`].
 static HOST_WITHOUT_RAY_QUERIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -16453,6 +16476,11 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        // On a Mac every value of the export first, then the stores: Metal's DXIL converter makes one write of an element's channels where the
+        // first of them is stored, and uses there what is made between two of them, before it is (Apple's compiler dies of that). Found by
+        // WinMac (docs/credits.md). Elsewhere each value stands just before its own store.
+        let together = host_mac();
+        let mut ready = Vec::new();
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -16488,6 +16516,20 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
+            ready.push((place, col, suffix, x));
+            if !together {
+                self.store_outputs(name, opcode, mesh, &mut ready);
+            }
+        }
+        self.store_outputs(name, opcode, mesh, &mut ready);
+        self.end_guarded(at, &[]);
+        self.emit_glass_smudge_store(b, i, guard)?;
+        Ok(())
+    }
+
+    /// Stores these channels, (output element, channel, type, value) each, and takes them from the list.
+    fn store_outputs(&mut self, name: &str, opcode: u32, mesh: bool, ready: &mut Vec<(usize, u8, &str, V)>) {
+        for (place, col, suffix, x) in ready.drain(..) {
             let mut args = vec![
                 self.s.m.i32(place as u32),
                 self.s.m.i32(0),
@@ -16507,9 +16549,6 @@ impl<'a> Lower<'a> {
                 &args,
             );
         }
-        self.end_guarded(at, &[]);
-        self.emit_glass_smudge_store(b, i, guard)?;
-        Ok(())
     }
 
     /// Mesh: `exp prim` as the lane's primitive. Bit 31 culls it (all

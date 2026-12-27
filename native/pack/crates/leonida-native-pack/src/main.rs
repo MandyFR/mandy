@@ -51,7 +51,7 @@ fn seconds_left(gone: f64, done: u64, all: u64) -> u64 {
 fn run() -> Result<(), String> {
     let (mut files, mut check, mut against, mut threads) = (Vec::new(), false, None, std::thread::available_parallelism().map_or(4, |n| n.get()));
     let (mut raw, mut before) = (false, None);
-    let mut card = Card { nvidia: true, amd: false, rdna2: false, lanes: 32, rays: true };
+    let mut card = Card { nvidia: true, amd: false, rdna2: false, lanes: 32, mac: false, rays: true };
     let mut arguments = std::env::args().skip(1);
     while let Some(a) = arguments.next() {
         match a.as_str() {

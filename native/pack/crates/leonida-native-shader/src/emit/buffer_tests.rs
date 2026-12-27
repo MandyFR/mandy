@@ -120,7 +120,7 @@ mod gpu {
 
     use super::super::host::Host;
     use super::super::{HostShader, lower, validator};
-    use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+    use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, Usage, UsedResource, VsOutput};
     use crate::{io, ir, resource, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
@@ -2163,6 +2163,18 @@ mod gpu {
     /// `on` or not, and validated where `dxil.dll` is: the shader, the `dx.op` calls it made,
     /// and what became of its counts (`exact`, or why it keeps the maxima).
     fn mesh_shader(words: &[u32], on: bool) -> (HostShader, Vec<String>, &'static str) {
+        mesh_shader_of(words, on, Vec::new(), &position())
+    }
+
+    /// An output signature of one element, the position (float4 in row 0).
+    fn position() -> Vec<u8> {
+        let mut position: Vec<u8> = [1u32, 8, 0, 40, 0, 1, 3, 0, 0xF, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
+        position.extend_from_slice(b"SV_Position\0");
+        position
+    }
+
+    /// [`mesh_shader`] of a program with these parameter exports and this output signature (`OSG1`).
+    fn mesh_shader_of(words: &[u32], on: bool, outputs: Vec<VsOutput>, signature: &[u8]) -> (HostShader, Vec<String>, &'static str) {
         let native = NativeProgram {
             stage: HwStage::Ms,
             wave64: false,
@@ -2182,7 +2194,7 @@ mod gpu {
                 slot: 1,
             }],
             io: StageIo::Ms(crate::native::MeshIo {
-                outputs: Vec::new(),
+                outputs,
                 clip_cntl: 0,
                 threads: 128,
                 max_vertices: 128,
@@ -2192,14 +2204,11 @@ mod gpu {
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
-        // The output signature: one element, the position (float4 in row 0).
-        let mut position: Vec<u8> = [1u32, 8, 0, 40, 0, 1, 3, 0, 0xF, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
-        position.extend_from_slice(b"SV_Position\0");
         let c = crate::dxbc::Container {
             digest: [0; 16],
             version: (0, 0),
             size: 0,
-            parts: vec![crate::dxbc::Part { fourcc: crate::dxbc::FourCC::OSG1, offset: 0, data: &position }],
+            parts: vec![crate::dxbc::Part { fourcc: crate::dxbc::FourCC::OSG1, offset: 0, data: signature }],
             raw: &[],
         };
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
@@ -2316,6 +2325,54 @@ mod gpu {
             assert_eq!(outcome, "off", "{name}");
             assert!(on.dxil == off.dxil, "{name}: not the translation of the switch off");
         }
+    }
+
+    /// An output of four 16-bit floats, two to a dword as the console packs them. Metal's converter (a Mac, behind D3DMetal) makes one write of
+    /// an element's channels, where the first of them is stored: a half widened between two of those stores is used there before it is made, and
+    /// with enough values at once Apple's compiler dies of it. So on a Mac all four are widened first; on any other host each is where it was,
+    /// just before its own store.
+    #[test]
+    fn a_mac_gets_every_value_of_an_export_before_its_first_store() {
+        // After the position of `mesh_words`, for the same vertices: exp param0 v1, v2.
+        let mut words = mesh_words(&counts_of_user_data());
+        assert_eq!(words.pop(), Some(S_ENDPGM));
+        words.extend([v_cmp_gt_v0(20), s_and_saveexec_vcc(22), 0xF800_0203, 0x0000_0201, s_or_exec(22), S_ENDPGM]);
+        let outputs = vec![VsOutput { usage: Usage::Generic, row: 1, param: 0, fp16: true, pack2: true }];
+        // SV_Position (float4, row 0) and TEXCOORD0 (four 16-bit floats, row 1).
+        let mut signature: Vec<u8> =
+            [2u32, 8, 0, 72, 0, 1, 3, 0, 0xF, 0, 0, 84, 0, 0, 6, 1, 0xF, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
+        signature.extend_from_slice(b"SV_Position\0TEXCOORD\0");
+        let order = |mac| {
+            let was = lower::TEST_HOST_MAC.replace(Some(mac));
+            let ops = mesh_shader_of(&words, false, outputs.clone(), &signature).1;
+            lower::TEST_HOST_MAC.set(was);
+            // (From the first widened half on: the position's four stores are before.)
+            let first = ops.iter().position(|o| o.starts_with("legacyF16ToF32")).expect("a widened half");
+            ops[first..].iter().map(|o| o.split('.').next().unwrap().to_owned()).collect::<Vec<_>>()
+        };
+        let (widened, stored) = ("legacyF16ToF32", "storeVertexOutput");
+        assert_eq!(order(false), [widened, stored].repeat(4));
+        assert_eq!(order(true), [[widened; 4], [stored; 4]].concat());
+    }
+
+    /// D3DMetal (a Mac) finds what it compiled before by a program's `HASH` part and its length: two of one length with nought there are one to it,
+    /// and the second is drawn with the first's code. So there each says its own. On any other host the part stays nought, as it was.
+    #[test]
+    fn a_mac_gets_a_hash_of_each_program() {
+        let of = |mac, count: u8| {
+            let was = lower::TEST_HOST_MAC.replace(Some(mac));
+            let dxil = mesh_shader_of(&mesh_words(&[s_mov_b32(20, 128 + count), s_mov_b32(21, 129)]), true, Vec::new(), &position()).0.dxil;
+            lower::TEST_HOST_MAC.set(was);
+            let c = crate::dxbc::Container::parse(&dxil).unwrap();
+            let part = |name: &[u8; 4]| c.part(crate::dxbc::FourCC(*name)).unwrap().data.to_vec();
+            (part(b"HASH"), part(b"DXIL"))
+        };
+        let [(a, program), (b, other), (again, _)] = [4, 3, 4].map(|count| of(true, count));
+        assert!(program != other && program.len() == other.len(), "two programs of one length");
+        assert_eq!((a.len(), &a[..4]), (20, &[0; 4][..]), "no source goes with it");
+        assert_ne!(a, b);
+        assert_eq!(a, again);
+        assert_eq!([4, 3].map(|count| of(false, count).0), [vec![0; 20], vec![0; 20]]);
     }
 
     /// The strip of [`mesh_words`] with each pair of counts, drawn on the hardware and on WARP

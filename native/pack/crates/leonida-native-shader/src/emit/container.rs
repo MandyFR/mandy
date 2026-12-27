@@ -388,6 +388,32 @@ pub(crate) fn hash(data: &[u8]) -> [u8; 16] {
     out
 }
 
+/// The `HASH` part of a program: flags (0: no source goes with it) and its MD5. D3DMetal, on a Mac, finds what it compiled before by this and the
+/// program's length: with nought in every one, two programs of one length got each other's code. (After WinMac's: docs/credits.md.)
+pub(crate) fn shader_hash(dxil: &[u8]) -> [u8; 20] {
+    let mut out = [0; 20];
+    out[4..].copy_from_slice(&md5(dxil));
+    out
+}
+
+/// Standard MD5.
+fn md5(data: &[u8]) -> [u8; 16] {
+    let whole = data.len() - data.len() % 64;
+    let mut tail = data[whole..].to_vec();
+    tail.push(0x80);
+    tail.resize((tail.len() + 8).next_multiple_of(64) - 8, 0);
+    tail.extend(((data.len() as u64) << 3).to_le_bytes());
+    let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+    for block in data[..whole].as_chunks::<64>().0.iter().chain(tail.as_chunks::<64>().0) {
+        md5_block(&mut state, block);
+    }
+    let mut out = [0; 16];
+    for (o, s) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        o.copy_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
 #[inline]
 fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
     const S0: [u32; 4] = [7, 12, 17, 22];
@@ -515,6 +541,23 @@ mod tests {
         let buf: Vec<u8> = (0..4096usize).map(|i| ((i * 131 + 17) & 0xff) as u8).collect();
         for len in (0..=200).chain([511, 512, 1023, 1024, 4096]) {
             assert_eq!(hash(&buf[..len]), hash_reference(&buf[..len]), "mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    fn a_programs_hash_is_its_md5() {
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        // (RFC 1321's own, then the lengths about the end of a block.)
+        for (of, want) in [
+            (&b""[..], "d41d8cd98f00b204e9800998ecf8427e"),
+            (b"abc", "900150983cd24fb0d6963f7d28e17f72"),
+            (b"12345678901234567890123456789012345678901234567890123456789012345678901234567890", "57edf4a22be3c955ac49da2e2107b67a"),
+            (&[0x61; 55], "ef1772b6dff9a122358552954ad0df65"),
+            (&[0x61; 56], "3b0c8ac703f828b04c6c197006d17218"),
+            (&[0x61; 63], "b06521f39153d618550606be297466d5"),
+            (&[0x61; 64], "014842d480b571495a4a0363793f7367"),
+        ] {
+            assert_eq!(hex(&shader_hash(of)), format!("00000000{want}"), "{} bytes", of.len());
         }
     }
 
