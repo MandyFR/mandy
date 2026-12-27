@@ -106,6 +106,8 @@ pub(crate) enum CrashReason {
 
 /// The exit code Windows gives a program it closed for not responding.
 const NOT_RESPONDING: u32 = 0xCFFF_FFFF;
+/// What is said of it after a game of the native engine (`native.not_responding` in the interface).
+const NATIVE_NOT_RESPONDING: &str = "Windows closed the game because it had stopped responding (0xCFFFFFFF). The native engine is still being tried out: send the report, and go back to Classic to play meanwhile.";
 
 /// Sorts an exit code into a [`CrashReason`], the same way `diagnose_exit_code` words it; a Rust panic wins.
 pub(crate) fn crash_reason(code: Option<i32>, panicked: bool) -> CrashReason {
@@ -2392,6 +2394,10 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
         tail.push('\n');
         tail.push_str(line);
     }
+    // (Compile only prepares the usual engine's shaders: no help to a game of the native one.)
+    if report.native.is_some() && crash_reason(report.code(), false) == CrashReason::NotResponding {
+        return NATIVE_NOT_RESPONDING.into();
+    }
     let mut said = diagnose_exit_code(kind, report.code(), &tail, report.vendor);
     // (The message of a fast fail names no place of its own.)
     if crash_reason(report.code(), false) == CrashReason::FailFast
@@ -3775,6 +3781,13 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let crash = report.crash(Kind::Play).unwrap();
         assert_eq!(crash.in_driver().as_deref(), Some("nvwgf2umx.dll"));
         assert_eq!(crash, exited_like(&report).unwrap().by_native(true));
+        // Closed by Windows for not responding, it is not sent to Compile only, which is the usual engine's.
+        let hung = |native| {
+            let report = RunReport { native, ..exited(0xCFFF_FFFF) };
+            diagnose_exit(Kind::Play, &report, Path::new("nowhere"), Path::new("nowhere"))
+        };
+        assert_eq!(hung(Some(Some(0xCFFF_FFFF_u32 as i32))), NATIVE_NOT_RESPONDING);
+        assert!(hung(None).contains("Compile only"));
     }
 
     fn exited_like(report: &RunReport) -> Option<Crash> {

@@ -2236,6 +2236,7 @@
   "settings.paths.engine.option.usual": "Clásico",
   "native.cost": "El primer inicio prepara el juego para tu tarjeta: 23 minutos en nuestra RTX 4070 de portátil. Guarda unos 4 GB en la unidad y pide 11 GB libres. Un controlador gráfico nuevo hace repetir una parte.",
   "native.crashed": "El motor nativo se cerró de forma inesperada",
+  "native.not_responding": "Windows cerró el juego porque dejó de responder (0xCFFFFFFF). El motor nativo todavía está en pruebas: envía el informe y vuelve al motor clásico para jugar mientras tanto.",
   "native.lacks": "Todavía en pruebas: el multijugador es muy reciente y algunos ajustes del menú F1 siguen en gris.",
   "native.off": "Volver al motor clásico",
   "native.row.choice": "El motor nativo no tiene esta opción: usa su valor predeterminado.",

@@ -2236,6 +2236,7 @@
   "settings.paths.engine.option.usual": "Classic",
   "native.cost": "The first start prepares the game for your card: 23 minutes on our RTX 4070 laptop. It keeps about 4 GB on the drive, and asks for 11 GB free. A new graphics driver has part of it made again.",
   "native.crashed": "The native engine crashed",
+  "native.not_responding": "Windows closed the game because it had stopped responding (0xCFFFFFFF). The native engine is still being tried out: send the report, and go back to Classic to play meanwhile.",
   "native.lacks": "Still being tried out: multiplayer is brand new there, and a few settings of the F1 menu are greyed out.",
   "native.off": "Back to Classic",
   "native.row.choice": "The native engine does not have this choice: it uses its own default.",
