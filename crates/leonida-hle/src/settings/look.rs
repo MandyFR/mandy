@@ -187,7 +187,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.display",
         &[
-            ("look.section.output", &["resolution", "+display_mode", "+stretch"]),
+            ("look.section.output", &["resolution", "+display_mode", "+vsync", "+stretch"]),
             ("look.section.hdr", &["hdr", "hdr_brightness", "hdr_peak_brightness", "hdr_black_level", "hdr_paper_white"]),
             ("look.section.wide", &["hud_placement", "hud_scale"]),
             ("look.section.menu", &["language", "*menu_size", "*menu_opacity", "*see", "perf_alerts", "trainer"]),
@@ -1993,7 +1993,7 @@ mod tests {
         "color_cine", "color_saturation", "color_contrast", "color_warmth", "color_tint", "color_tint_strength",
         "color_two_strip", "color_shadow_tint", "color_light_tint", "color_split", "color_clarity", "color_sharpness",
         "color_grain", "color_vignette", "color_neutral_greys", "*look", "*compare", "*look_reset",
-        "language", "+stretch", "*export", "*import", "*recommend", "picture_preset", "*restart", "+sensitivity",
+        "language", "+stretch", "+vsync", "*export", "*import", "*recommend", "picture_preset", "*restart", "+sensitivity",
         "+invert_y", "+wheel_invert", "first_person", "first_person_fov", "+vehicle_auto_center", "*keyboard_driving", "+gas_rise_ms", "+controls",
         "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+ds_haptics_boost", "*layout", "+ds_speaker", "+ds_phone", "+ds_police_radio",
         "+ds_speaker_volume", "+ds_mute_button", "+ds_edge_left_paddle", "+ds_edge_right_paddle", "+ds_edge_left_fn",

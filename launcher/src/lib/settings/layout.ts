@@ -14,8 +14,8 @@ export type FieldSource =
   | { kind: 'path'; key: keyof Paths }
   /** A settings.rs definition key (settings.ini). */
   | { kind: 'setting'; key: string }
-  /** An option kept in the file of the game's F1 menu alone (settings.rs `SKIP_INTRO`): `1`, or no line. */
-  | { kind: 'f1'; key: 'skip_intro' }
+  /** An option kept in the file of the game's F1 menu alone (settings.rs `MENU_KEYS`): `1`, or no line. */
+  | { kind: 'f1'; key: 'skip_intro' | 'vsync' }
   | { kind: 'app'; key: AppKey }
   /** A button that does something (no value): the NVIDIA driver profile, the shader cache. */
   | { kind: 'action'; key: 'nvProfile' | 'clearCache' | 'clearNative' | 'shortcuts' | 'givenZip' | 'playtime' }
@@ -249,6 +249,11 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         },
       ),
       row('frame_rate', setting('frame_rate'), 'segmented'),
+      // No tearing. `sync_interval` below is the title's own count of refreshes a frame, shown only without a cap.
+      own('vsync', { kind: 'f1', key: 'vsync' }, 'switch', {
+        label: 'settings.graphics.vsync.label',
+        hint: 'settings.graphics.vsync.hint',
+      }),
       row('sync_interval', setting('sync_interval'), 'segmented'),
       row('gamma', setting('gamma'), 'slider', { range: { min: 0, max: 30, step: 1 } }),
     ]),

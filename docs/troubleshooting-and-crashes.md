@@ -190,6 +190,8 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **1440p Monitor Shows a White Picture in Borderless Fullscreen on `series-x.cmd`:**
   - Known quirk when stretching a `3840x2160` Series X swapchain borderless over certain `2560x1440` displays (opening the pause menu temporarily restores it). Borderless is the default start, so this can show without pressing anything.
   - **Workaround:** Play in a window (Windows DWM scales it cleanly without white-out): press `Alt+Enter`, pick it in **`F1` → Display → `Display mode`** (both are kept for the next start), or set `LEONIDA_DISPLAY_MODE=windowed`. Or run `series-s.cmd`.
+- **The Picture Tears (a Horizontal Break as the Camera Turns):**
+  - On a TV or monitor without G-SYNC or FreeSync, turn on **VSync** (the launcher's Settings → Display, or `F1` → Display) and restart the game. With one of those, leave it off. While it is on, frame generation shows no more frames than the screen's refresh rate: on a 60 Hz screen, 2x then leaves about 30 real frames a second. Under Proton the picture may still tear.
 - **Missing Voices / Audio During Phone Calls:**
   - **Fixed in [`v2026.12.05-enhanced-v5`](https://git.getmandy.ch/Mandy/Mandy/releases/latest)+** — ported full `DECODE_CONVERT_OPUS` and `CONVERT_PCM` sample-rate conversion (`xapu.dll`) along with XMA2 overlap-buffer carry/resume (`acphal.dll` / `leonida-formats`). Replace `Leonida\bin\leonida.exe` with the latest release.
   - *(Note: if the caller icon or subtitles shimmer/flicker while FSR Frame Generation is enabled, try toggling **Frame Generation: Off** in `F1`.)*

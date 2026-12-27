@@ -435,6 +435,8 @@
         "look.start.stretch.label": "Esticar para a janela",
         "look.start.vehicle_auto_center.about": "Auto: espera um pouco após mover o mouse. Não: fica onde você a deixou.",
         "look.start.vehicle_auto_center.label": "Câmera volta para trás do veículo",
+        "look.start.vsync.about": "Sincronização vertical: sem cortes na imagem (tearing). A geração de quadros não passa da taxa de atualização da tela. Para uma TV ou um monitor sem G-SYNC nem FreeSync; com um deles, deixe desligado.",
+        "look.start.vsync.label": "VSync",
         "look.start.wheel_invert.about": "A roda gira ao contrário.",
         "look.start.wheel_invert.label": "Inverter roda do mouse",
         "look.status.fixed": "Definido por {0}: não pode ser alterado aqui.",

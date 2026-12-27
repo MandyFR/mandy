@@ -436,6 +436,8 @@
         "look.start.stretch.label": "Stretch to the window",
         "look.start.vehicle_auto_center.about": "Auto: it waits a moment after you move the mouse. Off: it stays where you put it.",
         "look.start.vehicle_auto_center.label": "Camera returns behind the vehicle",
+        "look.start.vsync.about": "Vertical sync: no tearing. With frame generation, no more frames are shown than the screen’s refresh rate. For a TV or monitor without G-SYNC or FreeSync; with one of those, leave it off.",
+        "look.start.vsync.label": "VSync",
         "look.start.wheel_invert.about": "The wheel turns the other way.",
         "look.start.wheel_invert.label": "Invert mouse wheel",
         "look.status.fixed": "Set by {0}: cannot be changed here.",

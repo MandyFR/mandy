@@ -34,6 +34,8 @@ describe('commitRow sends a change to the store its source names', () => {
   test.each([
     ['skipIntro', true, ['setValue', 'menu_style.skip_intro', '1']],
     ['skipIntro', false, ['setValue', 'menu_style.skip_intro', 'default']],
+    ['vsync', true, ['setValue', 'menu_style.vsync', '1']],
+    ['vsync', false, ['setValue', 'menu_style.vsync', 'default']],
     ['console', 'ps5-pro', ['setGraphicsPreset', 'ps5-pro', CARD]],
     ['workers', '6', ['setLaunch', 'subrenderWorkers', 6]],
     ['streamBudget', null, ['setLaunch', 'streamBudget', null]],

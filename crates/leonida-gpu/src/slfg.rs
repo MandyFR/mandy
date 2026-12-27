@@ -2521,6 +2521,16 @@ pub(crate) fn report_line() {
 #[cfg(test)]
 mod tests {
 
+    /// (Whatever a present of ours names, tearing or nothing.)
+    #[test]
+    fn streamlines_presents_wait_for_the_refresh_only_with_vsync() {
+        for plain in [DXGI_PRESENT_ALLOW_TEARING, DXGI_PRESENT(0)] {
+            let params = |vsync| [VSYNC_UNKNOWN, VSYNC_NO, VSYNC_YES].map(|support| present_params_for(vsync, support, plain));
+            assert_eq!(params(false), [(0, plain); 3]);
+            assert_eq!(params(true), [(1, DXGI_PRESENT(0)), (0, DXGI_PRESENT(0)), (1, DXGI_PRESENT(0))]);
+        }
+    }
+
     #[test]
     fn history_gap_parsing() {
         let ms = std::time::Duration::from_millis;

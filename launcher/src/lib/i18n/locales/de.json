@@ -1643,6 +1643,8 @@
   "settings.graphics.resolution.option.5120x2160": "5120 × 2160",
   "settings.graphics.resolution.option.default": "Auto (Desktop)",
   "settings.graphics.section.post_processing": "Nachbearbeitung",
+  "settings.graphics.vsync.hint": "Vertikale Synchronisation: kein Tearing. Die Frame-Generierung geht nicht über die Bildwiederholrate des Bildschirms hinaus. Nur für Fernseher oder Monitore ohne G-SYNC oder FreeSync. Dieselbe Einstellung wie in F1, ab dem nächsten Start",
+  "settings.graphics.vsync.label": "VSync",
   "settings.linux.gamemode.hint": "Startet das Spiel über gamemoderun für den Performance-CPU-Governor",
   "settings.linux.gamemode.label": "Feral GameMode",
   "settings.linux.protonPath.auto": "Automatisch",
