@@ -281,6 +281,12 @@ pub(super) fn retire(why: impl Into<String>) {
 /// MFG Unlocker is loaded: Streamline is the only way to DLSS's pictures here.
 static UNLOCKED: AtomicBool = AtomicBool::new(false);
 
+/// A frame with black beside it (`bars`) goes to our own way with Frame Warp on, which turns it too: Streamline's field is for a picture that fills the window.
+/// Not with MFG Unlocker: ours makes nothing there, so the picture is shown as it is, and others are made of it.
+fn leaves_to_ours(bars: bool, warps: bool, unlocked: bool) -> bool {
+    bars && warps && !unlocked
+}
+
 /// The window's buffers are its own and keep the size they were made with: under Wine an RTX 3060 with MFG Unlocker faulted (Xid 31) each time they were made
 /// anew, unless Reflex was given up for the whole run.
 pub(super) fn keeps_buffers() -> bool {
@@ -915,8 +921,7 @@ pub(super) fn before_present(shows: &Shows) {
             return Err("Reflex is not on, and it needs that".to_owned());
         }
         let now = Had { plain: shows.plain.is_some(), field: shows.field.map(|f| f.size), bars: !shows.canvas.is_filled() };
-        // (Its field is for a picture that fills the window. Our own way turns this one too.)
-        if now.bars && super::warp::wanted() {
+        if leaves_to_ours(now.bars, super::warp::wanted(), UNLOCKED.load(Relaxed)) {
             return Err("Frame Warp is on, and there is black beside the picture in the window".to_owned());
         }
         let (sl, token) = token(shows.frame)?;

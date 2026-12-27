@@ -333,7 +333,7 @@ impl State {
             let (texture, format_of_it) = (&picture.resource, format);
             let turned = if gathers {
                 let of = warp::Picture { texture, size: picture_is, format: format_of_it };
-                let turned = self.warp.before_streamline(&self.device, &list, of, inputs.as_ref(), size, &mut flight.keeps);
+                let turned = self.warp.before_streamline(&self.device, &list, of, inputs.as_ref(), canvas.is_filled().then_some(size), &mut flight.keeps);
                 turned.map(|(texture, said)| {
                     field = Some(said);
                     texture

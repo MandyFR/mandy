@@ -53,6 +53,14 @@ fn by_itself_it_is_streamline_on_cards_that_have_it() {
     }
 }
 
+/// In a window of another shape, with Frame Warp on, an RTX 30 lost its generated pictures for the rest of the run.
+#[test]
+fn bars_with_frame_warp_go_to_ours_only_where_ours_makes_pictures() {
+    assert!(leaves_to_ours(true, true, false));
+    assert!(!leaves_to_ours(true, true, true));
+    assert!(!leaves_to_ours(false, true, false) && !leaves_to_ours(true, false, false));
+}
+
 #[test]
 fn an_older_card_has_it_with_mfg_unlocker() {
     let older = Start { card: Arch::AmpereTuring, unlocked: true, ..PLAIN };
