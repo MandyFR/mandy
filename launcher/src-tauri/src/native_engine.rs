@@ -40,6 +40,8 @@ pub const SPARE: u64 = 2 << 30;
 pub struct NativeEngine {
     /// Its programs lie beside leonida.exe, on a system that runs them: it can be chosen.
     there: bool,
+    /// The last update went on without them, for one could not be written: an antivirus, as a rule (`updater::LEFT_OUT`).
+    left_out: bool,
     /// The bytes it made on this PC.
     made: u64,
     /// Where the saves are copied before it has them.
@@ -49,6 +51,7 @@ pub struct NativeEngine {
 pub fn look(config: &Config, size: impl Fn(&Path) -> u64) -> NativeEngine {
     NativeEngine {
         there: is_there(&config.paths.leonida_exe),
+        left_out: config.paths.leonida_exe.parent().is_some_and(|dir| dir.join(crate::updater::LEFT_OUT).is_file()),
         made: folder(config).map_or(0, |folder| size(&folder)),
         copies: config.paths.data_dir.join("7952987A").join(COPIES),
     }

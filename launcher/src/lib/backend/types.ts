@@ -202,6 +202,8 @@ export interface Definition {
 export interface NativeEngine {
   /** Its programs lie beside leonida.exe: it can be chosen. */
   there: boolean
+  /** The last update left them out: an antivirus, as a rule, did not let one be written. */
+  leftOut?: boolean
   /** The bytes it made in the cache folder. */
   made: number
   /** The folder with the copies of the saves it makes before it has them. */

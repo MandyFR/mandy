@@ -1600,8 +1600,40 @@ pub(crate) fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(O
     let installed_mandy_exe = entries.iter().any(|(rel, _)| rel == Path::new("mandy.exe"));
 
     entries.extend(launcher.iter().map(|bytes| (PathBuf::from(LAUNCHER_EXE), bytes.clone())));
-    replace::replace_all(install_dir, &entries, |_, _| {})?;
+    place(install_dir, entries)?;
     Ok((launcher, installed_mandy_exe))
+}
+
+/// Puts `entries` in `dir`, all or none; but for the native engine's programs, which the game does not need: an antivirus
+/// that takes one of them does not keep the player from the update. Its ones of before go then, as they fit the `leonida.exe`
+/// of before, and the usual engine plays.
+fn place(dir: &Path, entries: Vec<(PathBuf, Vec<u8>)>) -> Result<()> {
+    let Err(error) = replace::replace_all(dir, &entries, |_, _| {}) else {
+        let _ = fs::remove_file(dir.join(LEFT_OUT));
+        return Ok(());
+    };
+    let (native, rest): (Vec<_>, Vec<_>) = entries.into_iter().partition(|(file, _)| is_native(file));
+    // (`replace_all` put everything back. One that fails for another reason fails again, and says why.)
+    if native.is_empty() || rest.is_empty() || !native.iter().any(|(file, _)| error.to_string().contains(&*file.file_name().unwrap_or_default().to_string_lossy())) {
+        return Err(error);
+    }
+    replace::replace_all(dir, &rest, |_, _| {})?;
+    for (file, _) in &native {
+        let _ = fs::remove_file(dir.join(file));
+    }
+    for file in crate::native_engine::FILES {
+        let _ = fs::remove_file(dir.join(file));
+    }
+    let _ = fs::write(dir.join(LEFT_OUT), format!("{error:#}\n"));
+    Ok(())
+}
+
+/// Beside `leonida.exe` where the last update went on without the native engine: why.
+pub(crate) const LEFT_OUT: &str = "native-left-out.txt";
+
+fn is_native(file: &Path) -> bool {
+    let shipped = file.strip_prefix(crate::native_engine::SHIPPED_IN).unwrap_or(file);
+    crate::native_engine::FILES.iter().any(|native| shipped == Path::new(native))
 }
 
 /// Download, SHA-256 verify, extract, self-replace, and relaunch Mandy from the latest release (see [`check`]).
@@ -3227,6 +3259,35 @@ pub(crate) mod tests {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).unwrap();
         assert_eq!((bytes, length), (body, Some(300 * 1024)));
+    }
+
+    /// As a player met it: an antivirus took `make-pack.exe`, and there was no update at all.
+    #[test]
+    fn a_native_program_that_cannot_be_written_does_not_keep_the_update_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |file: &str| dir.path().join(file);
+        let files = || [("leonida.exe", "new"), ("native/leonida-native.exe", "new"), ("native/make-pack.exe", "new")].map(|(f, b)| (PathBuf::from(f), b.as_bytes().to_vec())).to_vec();
+        fs::create_dir_all(at("native")).unwrap();
+        fs::write(at("leonida.exe"), "old").unwrap();
+        fs::write(at("native/leonida-native.exe"), "old").unwrap();
+        // (A folder where the file is to be written first: refused, as by an antivirus.)
+        let refused = replace::staged(&at("native/make-pack.exe"));
+        fs::create_dir(&refused).unwrap();
+        place(dir.path(), files()).unwrap();
+        assert_eq!(fs::read(at("leonida.exe")).unwrap(), b"new");
+        assert!(!at("native/leonida-native.exe").exists(), "the one of before does not fit the new leonida.exe");
+        assert!(fs::read_to_string(at(LEFT_OUT)).unwrap().contains("make-pack.exe"));
+        // The next one has them all, and nothing is said any more.
+        fs::remove_dir(&refused).unwrap();
+        place(dir.path(), files()).unwrap();
+        assert_eq!(fs::read(at("native/make-pack.exe")).unwrap(), b"new");
+        assert!(!at(LEFT_OUT).exists());
+        // Another file that is refused stops it all, as before.
+        fs::create_dir(replace::staged(&at("leonida.exe"))).unwrap();
+        let newer = files().into_iter().map(|(file, _)| (file, b"newer".to_vec())).collect();
+        assert!(place(dir.path(), newer).is_err());
+        assert_eq!((fs::read(at("leonida.exe")).unwrap(), fs::read(at("native/make-pack.exe")).unwrap()), (b"new".to_vec(), b"new".to_vec()));
+        assert!(is_native(Path::new("scripts/native/make-pack.exe")) && !is_native(Path::new("leonida.exe")));
     }
 
     #[test]

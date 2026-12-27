@@ -2236,6 +2236,7 @@
   "native.cost": "O primeiro início prepara o jogo para a sua placa: 23 minutos na nossa RTX 4070 de notebook. Ele guarda cerca de 4 GB no disco e pede 11 GB livres. Um driver de vídeo novo faz refazer uma parte.",
   "native.crashed": "O motor nativo fechou de forma inesperada",
   "native.lacks": "Ainda em testes: o multijogador é bem recente, e alguns ajustes do menu F1 continuam em cinza.",
+  "native.left_out": "A última atualização foi instalada sem o motor nativo: um dos arquivos dele não pôde ser gravado, quase sempre por causa de um antivírus. O motor clássico está atualizado.",
   "native.off": "Voltar ao motor clássico",
   "native.row.choice": "O motor nativo não tem esta opção: usa o valor padrão dele.",
   "native.row.none": "Ainda não faz nada com o motor nativo.",

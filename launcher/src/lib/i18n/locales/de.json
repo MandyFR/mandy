@@ -2236,6 +2236,7 @@
   "native.cost": "Der erste Start bereitet das Spiel für Ihre Karte vor: 23 Minuten auf unserer RTX 4070 Laptop. Er belegt etwa 4 GB und verlangt 11 GB freien Platz. Ein neuer Grafiktreiber lässt einen Teil davon neu erstellen.",
   "native.crashed": "Die native Engine wurde unerwartet beendet",
   "native.lacks": "Noch in Erprobung: Der Mehrspielermodus ist ganz neu, und einige Einstellungen im F1-Menü sind noch ausgegraut.",
+  "native.left_out": "Das letzte Update wurde ohne die native Engine installiert: Eine ihrer Dateien konnte nicht geschrieben werden, meist wegen eines Virenscanners. Die klassische Engine ist aktuell.",
   "native.off": "Zurück zur klassischen Engine",
   "native.row.choice": "Die native Engine hat diese Auswahl nicht: Sie nimmt ihren Standardwert.",
   "native.row.none": "Bewirkt mit der nativen Engine noch nichts.",
