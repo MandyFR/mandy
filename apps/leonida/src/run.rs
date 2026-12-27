@@ -230,6 +230,9 @@ pub fn run(
     crate::late_unsubscribe::install(&hash, image.base());
     crate::slot_pools::install(&hash, image.base());
     crate::list_search::install(&hash, image.base());
+    crate::detail_points::install(&hash, image.base());
+    crate::spare_jobs::install(&hash, image.base());
+    crate::photo_flash::install(&hash, image.base());
     crate::late_mark::install(&hash, image.base());
     crate::texture_room::install(&hash, image.base());
     crate::reset_pass::install(&hash, image.base());
@@ -386,7 +389,13 @@ fn fault_guard(hash: &str, base: usize) {
 
 /// What the guards have to say; where they act they only count.
 fn guards_notice() -> Option<String> {
-    let said = [leonida_loader::script_guard_notice(), leonida_loader::title_fault_notice(), crate::list_search::notice()];
+    let said = [
+        leonida_loader::script_guard_notice(),
+        leonida_loader::title_fault_notice(),
+        crate::list_search::notice(),
+        crate::detail_points::notice(),
+        crate::spare_jobs::notice(),
+    ];
     let said: Vec<String> = said.into_iter().flatten().collect();
     (!said.is_empty()).then(|| said.join("; "))
 }

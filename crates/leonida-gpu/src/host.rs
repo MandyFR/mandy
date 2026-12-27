@@ -7469,6 +7469,15 @@ struct Touch {
 }
 
 impl Touch {
+    /// Of a list of the layer's that copies the title textures `textures` (taken to a copy layout and back).
+    fn read_whole(textures: impl IntoIterator<Item = usize>, from: u64) -> Touch {
+        let mut touch = Touch { from, ..Touch::default() };
+        for key in textures {
+            touch.textures.insert(key, TexUse { write: false, bracket: true });
+        }
+        touch
+    }
+
     /// Of the lists `runs` of a submission, with its compare `card` and
     /// what its own work did, `noted`; `from`, its host queue's fence value
     /// signalled last before its lists.
@@ -9065,6 +9074,12 @@ pub(crate) fn late_threads() {
             fail(format_args!("no thread to land submissions sent ahead: {e}"));
         }
     });
+}
+
+/// The submission lock behind a submission that joined the line: kept only for the next group of a
+/// split one, else let go of now ([`Host::execute_late_group`], ahead of its wait for the line).
+fn kept_for_more<T>(submitted: T, more: bool) -> Option<T> {
+    more.then_some(submitted)
 }
 
 /// With [`late`]: waits until `done` says so of the line, looked at each
@@ -12981,12 +12996,12 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
-        drop(self.execute_late_group(lists, order, queue, after, None));
+        drop(self.execute_late_group(lists, order, queue, after, None, false));
     }
 
     /// Split title submissions ([`sendprep`]) keep the submission lock
-    /// (`held`, given back) across the groups so other queues cannot insert
-    /// work between their sends.
+    /// (`held`, given back with `more`: another group follows) across the
+    /// groups so other queues cannot insert work between their sends.
     fn execute_late_group<'a>(
         &'a self,
         lists: Vec<crate::list::Detached>,
@@ -12994,10 +13009,11 @@ impl Host {
         queue: usize,
         after: [u64; 2],
         held: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
+        more: bool,
     ) -> Option<std::sync::MutexGuard<'a, [u64; 2]>> {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
-            return held;
+            return held.filter(|_| more);
         }
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
@@ -13052,6 +13068,9 @@ impl Host {
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
             *flying >= LATE_MOST
         };
+        // The flight has its place in the line, which is all the lock was for. Held across the
+        // wait below it kept a present, and whoever settles, waiting for the whole line with us.
+        let submitted = kept_for_more(submitted, more);
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
@@ -13064,7 +13083,7 @@ impl Host {
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        Some(submitted)
+        submitted
     }
 
     /// Runs `f` with host command queue `queue`, holding `graphics_queue_lock`
@@ -13167,6 +13186,24 @@ impl Host {
         Ok(())
     }
 
+    /// [`Host::run_own`] for a list that reads `textures`, title textures (the picture the title presents, and the
+    /// planes over it): behind the compute flights in the air that touch them, as the present's own copy goes
+    /// ([`Host::execute_own`]). No flight either: the list and what the title sends later are not ordered here, which
+    /// the title's own waits for its present are for.
+    pub(crate) fn run_own_over(
+        &self,
+        textures: impl IntoIterator<Item = usize>,
+        list: &ID3D12GraphicsCommandList,
+        fence: &ID3D12Fence,
+        value: u64,
+    ) -> windows::core::Result<()> {
+        let submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
+            self.graphics_lists(&Touch::read_whole(textures, submitted[crate::queues::GRAPHICS]), 0);
+        }
+        self.run_own(list, fence, value)
+    }
+
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
     /// others. `textures` are the title textures the copy or plane draws
@@ -13210,13 +13247,13 @@ impl Host {
         let real = list.list.to_send();
         let copy_sent = real.is_some();
         let compute_before = self.present_compute_cutoff(&submitted);
-        let mut touch = Touch { from, ..Touch::default() };
-        if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
-            for key in textures {
-                touch.textures.insert(key, TexUse { write: false, bracket: true });
-            }
+        let touch = if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
+            let touch = Touch::read_whole(textures, from);
             self.graphics_lists(&touch, 0);
-        }
+            touch
+        } else {
+            Touch { from, ..Touch::default() }
+        };
         // Reflex: behind the waits above, the frame's submission may start here.
         let start = crate::reflex::StartPending::enter();
         let fence = crate::submitzones::host(|| {
@@ -24426,6 +24463,21 @@ mod graphics_queue_lock_tests {
         }
         assert_eq!(overlap.load(Ordering::Relaxed), 0);
         assert_eq!(compute_done.load(Ordering::Relaxed), 2000);
+    }
+}
+
+#[cfg(test)]
+mod line_wait_tests {
+    use std::sync::Mutex;
+
+    /// The wait for a full line comes behind this: another thread's submission lock is free by then.
+    #[test]
+    fn the_submission_lock_is_let_go_of_unless_another_group_follows() {
+        let submission = Mutex::new([0u64; 2]);
+        let last = super::kept_for_more(submission.lock().unwrap(), false);
+        assert!(last.is_none() && submission.try_lock().is_ok());
+        let between = super::kept_for_more(submission.lock().unwrap(), true);
+        assert!(between.is_some() && submission.try_lock().is_err());
     }
 }
 

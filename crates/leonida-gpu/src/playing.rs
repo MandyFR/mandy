@@ -71,6 +71,11 @@ pub(crate) fn may_reset() -> bool {
     PLAYING.may_reset(crate::host::now_ms())
 }
 
+/// Whether the title's game runs, as far as is told: not in its start, nor a loading screen.
+pub(crate) fn runs() -> bool {
+    may_reset()
+}
+
 /// A reset is wanted, and the title is not at its game: said once until it is asked for.
 pub(crate) fn hold() {
     if PLAYING.holds() {

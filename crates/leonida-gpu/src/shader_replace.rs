@@ -1362,6 +1362,8 @@ fn retired(name: &str) -> bool {
 /// console's, `min(class, 3) << 6 | ...`, which beside the translations spoils
 /// the picture: in a folder without the mark (such a package's, which its
 /// scripts may still name) these programs' files are not used.
+/// (Of the two atlases the one the lighting reads holds the plain visibility
+/// since 2.2.3, `shaders/replace/shadow_atlas_byte.hlsli`.)
 const OLD_SHADOW_ATLAS: [&str; 7] = [
     "002e93a6cc2aa355",
     "07c93bfb77fecebb",
