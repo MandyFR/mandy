@@ -326,6 +326,13 @@ impl Menu {
         Self::settings_of(item).first().and_then(|key| self.engine.fixed(key))
     }
 
+    /// Why this computer has nothing the row could change, in the player's language.
+    pub(crate) fn not_here(&self, item: Item) -> Option<String> {
+        let Does::Row(key) = item.does() else { return None };
+        let why = self.engine.not_here(key)?;
+        Some(i18n::lookup(&format!("look.native.not_here.{key}")).unwrap_or(why).to_owned())
+    }
+
     /// Whether a change of the row waits for the next start; none for one without a value.
     pub(crate) fn waits_for_start(&self, item: Item) -> Option<bool> {
         let later = || Self::settings_of(item).first().and_then(|key| does::setting(key)).is_some_and(|s| matches!(s.when, When::Start(_)));
@@ -463,7 +470,7 @@ impl Menu {
 
     /// The row given the value its own setter counts as `raw`.
     pub(crate) fn set_raw(&mut self, item: Item, raw: usize) {
-        if !item.is_there() || self.fixed(item).is_some() || !self.has(item, raw) {
+        if !item.is_there() || self.fixed(item).is_some() || self.not_here(item).is_some() || !self.has(item, raw) {
             self.say_why_not(item);
             return;
         }
@@ -571,12 +578,12 @@ impl Menu {
     fn say_why_not(&mut self, item: Item) {
         self.place.note = Some(match self.fixed(item) {
             Some((_, variable)) if item.is_there() => i18n::format("menu.note.fixed_by_env", &[&variable]),
-            _ => not_yet(),
+            _ => self.not_here(item).unwrap_or_else(not_yet),
         });
     }
 
     fn reset_row(&mut self, item: Item) {
-        if !item.is_there() || self.fixed(item).is_some() {
+        if !item.is_there() || self.fixed(item).is_some() || self.not_here(item).is_some() {
             return;
         }
         match item {
@@ -699,7 +706,7 @@ impl Menu {
                 Act::Left | Act::Right => self.fold(fold, !back),
                 _ => {}
             },
-            _ if !item.is_there() || self.fixed(item).is_some() => self.say_why_not(item),
+            _ if !item.is_there() || self.fixed(item).is_some() || self.not_here(item).is_some() => self.say_why_not(item),
             Item::Bind(control) if enter => {
                 self.place.rebind = Some(control);
                 self.place.note = Some(i18n::format("look.key.press", &[&self.back_key()]));
@@ -928,7 +935,7 @@ impl Menu {
                 self.place.folded = Some(Instant::now());
                 self.fold(fold, !self.place.open.contains(&fold));
             }
-            _ if !item.is_there() || self.fixed(item).is_some() => self.say_why_not(item),
+            _ if !item.is_there() || self.fixed(item).is_some() || self.not_here(item).is_some() => self.say_why_not(item),
             (Item::Bind(_), _) => self.act_on(item, Act::Confirm, false),
             (Item::Own(Own::Export | Own::Import | Own::Recommend), Hit::Choice { .. }) => self.act_on(item, Act::Confirm, false),
             (Item::Own(Own::Compare), Hit::Choice { .. }) => self.place.comparing = true,

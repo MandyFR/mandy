@@ -97,6 +97,9 @@ const OF_STARTS: &[(&str, Does, As)] = &[
     ("controls", Does::Row("controls"), As::Same),
     ("advisor", Does::Row("advisor"), As::Same),
     ("steadier_sound", Does::Row("steadier_sound"), As::Same),
+    ("cores", Does::Row("cores"), As::Same),
+    ("fog_filter", Does::Row("fog_filter"), As::Same),
+    ("water_filter", Does::Row("water_filter"), As::Same),
     ("fg_backend", Does::Variable("LEONIDA_NATIVE_FG_BACKEND", As::Words(&[("auto", ""), ("own", "mandy"), ("streamline", "streamline")])), As::Same),
     ("sensitivity", Does::Keys, As::Same),
     ("invert_y", Does::Keys, As::Same),
@@ -148,7 +151,8 @@ const OF_STARTS: &[(&str, Does, As)] = &[
 
 /// The start options this engine has nothing for.
 #[cfg(test)]
-pub(crate) const NOTHING_AT_THE_START: &[&str] = &["mfg_unlocker"];
+// (`fps_line` has a row in `rows.rs`, but nothing there draws the line yet.)
+pub(crate) const NOTHING_AT_THE_START: &[&str] = &["mfg_unlocker", "fps_line"];
 
 /// What comes of an option (by its key).
 pub fn of_option(key: &str) -> Does {

@@ -15,6 +15,7 @@ pub(crate) enum Store {
 }
 
 /// A start option: its values as kept, the first its default, with the name of each (or the key of its text).
+#[derive(Clone, Copy)]
 pub(crate) struct Start {
     pub(crate) key: &'static str,
     pub(crate) store: Store,
@@ -40,6 +41,35 @@ pub(crate) struct Free {
 }
 
 include!(concat!(env!("OUT_DIR"), "/usual.rs"));
+
+/// The start options only this engine has: rows of its `rows.rs` by their keys, with the same words. The usual engine's menu has none of them.
+const NATIVE_STARTS: &[Start] = &[
+    Start { key: "fps_line", store: Store::Menu, values: &[("1", "menu.choice.on"), ("0", "menu.choice.off")], first: None },
+    Start { key: "cores", store: Store::Menu, values: &[("free", "look.start.cores.free"), ("ccd", "look.start.cores.ccd")], first: None },
+    Start { key: "fog_filter", store: Store::Menu, values: &[("0", "menu.choice.off"), ("1", "menu.choice.on")], first: None },
+    Start { key: "water_filter", store: Store::Menu, values: &[("0", "menu.choice.off"), ("1", "menu.choice.on")], first: None },
+];
+
+/// Where they stand: the page, the section of it and the row, at the section's end.
+pub(crate) const ADDED: &[(&str, &str, &str)] = &[
+    ("look.tab.quality", "look.section.water", "+fog_filter"),
+    ("look.tab.quality", "look.section.water", "+water_filter"),
+    ("look.tab.display", "look.section.menu", "+fps_line"),
+    ("look.tab.advanced", "look.section.trouble", "+cores"),
+];
+
+const fn joined<const N: usize>(first: &[Start], then: &[Start]) -> [Start; N] {
+    let mut all = [first[0]; N];
+    let mut i = 0;
+    while i < N {
+        all[i] = if i < first.len() { first[i] } else { then[i - first.len()] };
+        i += 1;
+    }
+    all
+}
+
+/// Every start option: the usual engine's, then this one's own.
+pub(crate) const STARTS: &[Start] = &joined::<{ USUAL_STARTS.len() + NATIVE_STARTS.len() }>(USUAL_STARTS, NATIVE_STARTS);
 
 /// F5 on foot, F6 the mouse, F8 a vehicle's camera: keys of this engine's input, as of the usual one's.
 pub(crate) fn refused_keys(vk: u8) -> bool {

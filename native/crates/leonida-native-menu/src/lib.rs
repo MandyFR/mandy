@@ -66,6 +66,10 @@ pub trait Engine: Send {
     fn fixed(&self, key: &str) -> Option<(String, &'static str)>;
     /// A row of its own by its name and word.
     fn row(&self, key: &str, value: &str) -> bool;
+    /// Why this computer has nothing such a row could change, where another has; none: it can be chosen.
+    fn not_here(&self, _key: &str) -> Option<&'static str> {
+        None
+    }
     fn pad(&self, what: does::Pad, value: &str) -> bool;
     /// All the keys, as `controls.ini` would have them if it said every one.
     fn controls(&self, whole: &str) -> Result<(), String>;
