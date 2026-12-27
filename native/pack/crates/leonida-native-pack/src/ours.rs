@@ -2,7 +2,6 @@
 //! program binds, and the structures for rays its `.views` file names. For a program that does not translate, what it binds is made
 //! from the game's own layout and an `.interface` file. (an earlier port's `shader_replace.rs` has the same rules, its README the files.)
 use std::collections::BTreeSet;
-use std::io::Read;
 use std::sync::LazyLock;
 
 use leonida_native_shader::emit::sites::{RTAS_VIEWS, SLOT_RTAS};
@@ -15,13 +14,8 @@ use crate::bindings::Structure;
 
 include!(concat!(env!("OUT_DIR"), "/ours.rs"));
 
-/// Ours, their code inflated at the first use and kept as long as the program runs.
-static OURS: LazyLock<Vec<Ours>> = LazyLock::new(|| {
-    let mut all = Vec::with_capacity(SIZE);
-    let read = flate2::read::DeflateDecoder::new(&include_bytes!(concat!(env!("OUT_DIR"), "/ours.z"))[..]).read_to_end(&mut all);
-    assert!(read.is_ok() && all.len() == SIZE, "our own programs in this file are damaged: {read:?}");
-    ours(all.leak())
-});
+/// Ours.
+static OURS: LazyLock<Vec<Ours>> = LazyLock::new(|| ours(include_bytes!(concat!(env!("OUT_DIR"), "/ours.bin"))));
 
 pub(crate) struct Ours {
     pub(crate) hash: u64,
