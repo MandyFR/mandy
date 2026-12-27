@@ -584,10 +584,13 @@
                   </button>
                 </td>
                 <td>{date.format(run.started * 1000)}</td><td>{run.track}</td>
-                <td>{variantName(run.variant)} · {run.warmup ? t('benchmark.warmup') : run.repeat}{run.settings['engine'] ===
-                  'native'
+                <td>
+                  {variantName(run.variant)} · {run.warmup ? t('benchmark.warmup') : run.repeat}{run.settings[
+                    'engine'
+                  ] === 'native'
                     ? ' · ' + displayValue('engine', 'native')
-                    : ''}</td>
+                    : ''}
+                </td>
                 <td>{t(statusLabels[run.status] ?? 'benchmark.interrupted')}</td>
                 <td>{run.summary ? number.format(run.summary.fps_mean) : '—'}</td>
                 <td>
