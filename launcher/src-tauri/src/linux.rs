@@ -1582,11 +1582,33 @@ fn is_install_target(mount: &Path) -> bool {
     !SYSTEM.iter().any(|dir| mount == Path::new(dir)) && !SYSTEM_AND_BELOW.iter().any(|dir| mount.starts_with(dir))
 }
 
+/// Where the player's other local drives are mounted, without the home folder: places to look for a game or for saves in.
+pub fn other_drives() -> Vec<PathBuf> {
+    fs::read_to_string("/proc/mounts").map(|mounts| drives_in(&mounts)).unwrap_or_default()
+}
+
+/// The mounts of `/proc/mounts` that are drives of this PC, each once: neither the system's own nor a share.
+fn drives_in(mounts: &str) -> Vec<PathBuf> {
+    let mut drives: Vec<PathBuf> = Vec::new();
+    for line in mounts.lines() {
+        let mut fields = line.split_whitespace().skip(1);
+        let (Some(mount), Some(kind)) = (fields.next(), fields.next()) else { continue };
+        let mount = PathBuf::from(mount.replace("\\040", " "));
+        // (Some distributions mount folders of the system as volumes of their own: `/var/log`, `/srv`.)
+        const SYSTEMS: &[&str] = &["/etc", "/gnu", "/nix", "/opt", "/root", "/snap", "/srv", "/usr", "/var"];
+        let system = SYSTEMS.iter().any(|dir| mount.starts_with(dir)) || (mount.starts_with("/run") && !mount.starts_with("/run/media"));
+        if LOCAL_FS.contains(&kind) && is_install_target(&mount) && !system && !drives.contains(&mount) {
+            drives.push(mount);
+        }
+    }
+    drives
+}
+
+/// The file systems of a PC's own drives.
+const LOCAL_FS: &[&str] = &["ext4", "btrfs", "xfs", "ntfs", "ntfs3", "fuseblk", "exfat", "vfat", "zfs", "f2fs"];
+
 /// Lists writable install targets: `$HOME` first, followed by writable mounted local filesystems from `/proc/mounts`.
 pub fn mounted_drives() -> Vec<Drive> {
-    const LOCAL_FS: &[&str] = &[
-        "ext4", "btrfs", "xfs", "ntfs3", "fuseblk", "exfat", "vfat", "zfs", "f2fs",
-    ];
     let mut seen = BTreeSet::new();
     let mut drives = Vec::new();
     if let Some(home) = std::env::var_os("HOME")
@@ -1655,6 +1677,25 @@ pub(crate) fn ended_soon(pid: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_drives_beside_the_systems_are_looked_through() {
+        let mounts = "/dev/nvme0n1p2 / btrfs rw 0 0\n\
+                      /dev/nvme0n1p2 /home btrfs rw 0 0\n\
+                      /dev/nvme0n1p2 /root btrfs rw 0 0\n\
+                      /dev/nvme0n1p2 /srv btrfs rw 0 0\n\
+                      /dev/nvme0n1p2 /var/log btrfs rw 0 0\n\
+                      /dev/nvme0n1p2 /run/timeshift/1/backup btrfs rw 0 0\n\
+                      /dev/nvme0n1p1 /boot/efi vfat rw 0 0\n\
+                      tmpfs /tmp tmpfs rw 0 0\n\
+                      /dev/sda1 /mnt/Games ext4 rw 0 0\n\
+                      /dev/sda1 /mnt/Games ext4 rw 0 0\n\
+                      /dev/sdb1 /run/media/ann/Old\\040disk ntfs ro 0 0\n\
+                      /dev/sdc1 /data xfs rw 0 0\n\
+                      nas:/films /mnt/films nfs4 rw 0 0\n";
+        let drives = ["/mnt/Games", "/run/media/ann/Old disk", "/data"].map(PathBuf::from);
+        assert_eq!(drives_in(mounts), drives);
+    }
 
     #[test]
     fn wine_path_round_trips_linux_and_keeps_windows_drives() {
