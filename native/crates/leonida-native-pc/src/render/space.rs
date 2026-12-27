@@ -1196,11 +1196,13 @@ impl Space {
         let device: ID3D12Device13 = self.device.cast().map_err(err("a device that opens memory in place"))?;
         let (from, to, heap, opened) = match pieces::around(address as usize) {
             Some(piece) if end > piece.to as u64 => return Err(format!("bytes in two pieces of the title's memory at {address:#x}, {} bytes", end - address)),
-            Some(pieces::Piece { from, to, heap: Some(heap) }) => {
+            Some(piece @ pieces::Piece { heap: Some(_), .. }) => {
+                let (from, to, heap) = (piece.from, piece.to, piece.heap.clone().expect("matched"));
                 // (It was opened when it was new, and let go until somebody wants to see it.)
                 let its = heap.cast::<ID3D12Pageable>().map_err(err("a heap that comes and goes"))?;
                 // SAFETY: a heap over memory that stays.
                 unsafe { device.MakeResident(&[Some(its)]) }.map_err(err("memory of the title's in reach of the card"))?;
+                piece.shown();
                 (from as u64, to as u64, heap, None)
             }
             // Memory that came from somewhere else: no more of it than somebody asks for, because of what that does to it (see [`pieces`]).
