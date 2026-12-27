@@ -17710,6 +17710,62 @@ fn swap_buffers_are_two_unless_a_count_from_two_to_eight_is_asked() {
     }
 }
 
+/// Whether a swap chain's presents may go past the screen's refresh, with
+/// tearing ([`TEARING`]): `supported`, the system has such presents;
+/// `oversized`, its pictures are larger than the monitor; `asked`, whether a
+/// variable is on ([`env_on`]).
+///
+/// VSync (`LEONIDA_VSYNC`, the menus' row) takes the tearing away and leaves
+/// our presents at interval 0: the screen shows the newest picture at each
+/// refresh, and an older one still queued is dropped. At interval 1 they
+/// would queue up, and one that waits holds the graphics queue's lock, and
+/// the title's submissions with it ([`Host::present_swap_chain_with`]); the
+/// frame pacer spaces the frames already.
+fn past_refresh(supported: bool, oversized: bool, asked: impl Fn(&str) -> bool) -> bool {
+    supported && !oversized && !asked("LEONIDA_NO_TEARING") && !asked("LEONIDA_VSYNC")
+}
+
+/// Whether the variable `name` is `1`, `on` or `true`.
+fn env_on(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+}
+
+#[cfg(test)]
+mod past_refresh_tests {
+    use super::past_refresh;
+
+    /// Every (supported, oversized, `LEONIDA_NO_TEARING`).
+    fn cases() -> impl Iterator<Item = (bool, bool, bool)> {
+        (0..8).map(|n| (n & 1 != 0, n & 2 != 0, n & 4 != 0))
+    }
+
+    fn with(vsync: bool, (supported, oversized, no_tearing): (bool, bool, bool)) -> bool {
+        past_refresh(supported, oversized, |name| match name {
+            "LEONIDA_VSYNC" => vsync,
+            "LEONIDA_NO_TEARING" => no_tearing,
+            _ => panic!("{name} has no say in it"),
+        })
+    }
+
+    /// A screen of variable refresh keeps what it had: only a system without such presents, pictures larger than
+    /// the monitor and `LEONIDA_NO_TEARING` hold them to the refresh.
+    #[test]
+    fn without_vsync_nothing_changes() {
+        for case in cases() {
+            assert_eq!(with(false, case), case == (true, false, false), "{case:?}");
+        }
+    }
+
+    #[test]
+    fn with_vsync_no_present_goes_past_the_refresh() {
+        for case in cases() {
+            assert!(!with(true, case), "{case:?}");
+        }
+    }
+}
+
 /// Whether the swap chain was made to present without waiting for the
 /// screen's refresh and with tearing allowed (the system says it can:
 /// `DXGI_FEATURE_PRESENT_ALLOW_TEARING`). A present that names it goes to the
@@ -17832,15 +17888,12 @@ fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
 
 /// `LEONIDA_VSYNC=1` (also `on`, `true`): Streamline's swap chain presents
 /// at the refresh where DLSS-G says it can (`crate::slfg::present_params`);
-/// leonida's own presents are not changed by it. As skuza-oss/vodka's VSync
-/// switch (`host::vsync_requested`), GPL-3.0-or-later.
+/// leonida's own presents do not tear ([`past_refresh`]). As
+/// skuza-oss/vodka's VSync switch (`host::vsync_requested`),
+/// GPL-3.0-or-later.
 pub(crate) fn vsync_requested() -> bool {
     static VSYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *VSYNC.get_or_init(|| {
-        std::env::var("LEONIDA_VSYNC")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
-    })
+    *VSYNC.get_or_init(|| env_on("LEONIDA_VSYNC"))
 }
 
 /// The flags of a present at interval 0 ([`TEARING`]).
@@ -21110,9 +21163,6 @@ impl Host {
                     std::mem::size_of::<windows::core::BOOL>() as u32,
                 )
             });
-            let no_tearing = std::env::var("LEONIDA_NO_TEARING")
-                .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
             // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
             // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
             let oversized = {
@@ -21155,7 +21205,7 @@ impl Host {
                 Ordering::Relaxed,
             );
             TEARING.store(
-                !no_tearing && !oversized && asked.is_ok() && tearing.as_bool(),
+                past_refresh(asked.is_ok() && tearing.as_bool(), oversized, env_on),
                 Ordering::Relaxed,
             );
             let desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -22676,11 +22726,8 @@ fn switch_borderless(hwnd: HWND) {
         // (avoids Windows 11 taskbar auto-hide regressions). Opt out with LEONIDA_BORDERLESS_EXACT=1.
         // Never under Wine, where another size stops the window counting as full-screen
         // ([`Borderless::stays_short`]); the three switches are then ignored.
-        let env_on = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
-        };
+        // LEONIDA_VSYNC is none of them: its presents name no tearing, which holds them to the refresh in a window of
+        // any size, and its player asked for no other window, nor for one that stays on top.
         let composed = OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed)
             || env_on("LEONIDA_NO_TEARING")
             || env_on("LEONIDA_BORDERLESS_COMPOSED");
