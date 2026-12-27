@@ -696,6 +696,7 @@ fn step_people(
         tell_deeds(base, rvas, &here, drives, now_ms);
         go_down(base, rvas, slots, downs, now_ms);
         lie_as_theirs(base, rvas, slots, dt_s, now_ms);
+        keep_the_street_on_its_feet(base, rvas, &here, slots, drives, now_ms); // (`leonida_feet.rs`.)
     }
 }
 

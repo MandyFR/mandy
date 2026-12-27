@@ -599,7 +599,10 @@ fn may_go_loose(base: u64, rvas: &RvaTable, ped: u64, may: bool) {
     set(ped, asked);
     let mut kept = KEPT_ON_FEET.lock().unwrap_or_else(|e| e.into_inner());
     kept.retain(|k| k.0 != ped);
-    if !may && kept.len() < 64 {
+    if kept.len() >= 256 {
+        kept.retain(|k| entity_number(rvas, k.0) == k.1);
+    }
+    if !may && kept.len() < 512 {
         kept.push((ped, number));
     }
 }
