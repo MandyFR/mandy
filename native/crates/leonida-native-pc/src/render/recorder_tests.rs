@@ -733,10 +733,26 @@ fn a_plain_table_word_reuses_the_cell_view_and_rejects_a_stale_one() {
     let second = shown(&mut d, piece + 0x200, [444, 555, 666]) as u64;
     // A table put together for the draw, with no numbered or halved entries: `words` takes its plain loop.
     d.rec.tables[1][0] = Table { run: NONE, cells: vec![Cell { record: first, known: false, ..EMPTY }], stamp: 1, ..Default::default() };
-    let plan = Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0 };
+    let plan = Plan { slot_entries: Vec::new(), slot_ranges: Vec::new(), system: None, stages: Vec::new(), dwords: 0 };
+    let stage = StagePlan {
+        stage: super::super::desc::Stage::Compute,
+        words: None,
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_cbvs: Vec::new(),
+        cbvs: Vec::new(),
+        raw_srvs: Vec::new(),
+        structures: Vec::new(),
+        pool: None,
+        srvs: Vec::new(),
+        uavs: Vec::new(),
+        samplers: Vec::new(),
+        halves: Vec::new(),
+        half_ranges: Vec::new(),
+    };
     let before = d.r.views.transient_count();
     // SAFETY: the table and plan are ours, and the recorder records on this thread.
-    let _at = unsafe { d.rec.words(1, 0, 0, false, &plan, 0, &[]) };
+    let _at = unsafe { d.rec.words(1, 0, 0, false, &plan, 0, &stage) };
     assert_ne!(d.rec.tables[1][0].cells[0].slot, NONE);
     assert_eq!(d.r.views.transient_count(), before, "the cell's decoded view is reused by the plain table word");
     // A view decoded for another record must not be taken for this one.

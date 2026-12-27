@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use super::bindings::{Bindings, FIRST_SYSTEM, FIRST_TAKEN_OUT, POOL, RawBuffer, SamplerRun, Structure};
 use super::desc::Stage;
-use super::plan::{Plan, RootView, Run, SYSTEM_VIEWS, Samplers, StagePlan, TableCbv, TableRawSrv, TableStructure, TableView, Words, WordsAt};
+use super::plan::{Plan, RootView, Run, SYSTEM_VIEWS, Samplers, StagePlan, TableCbv, TableRawSrv, TableStructure, TableView, Words, WordsAt, ranges};
 
 /// The words a root signature holds at most.
 pub const MOST_WORDS: u32 = 64;
@@ -79,8 +79,8 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
     for (plan, &(stage, b)) in plans.iter_mut().zip(stages) {
         let (own, shared) = b.split_srvs();
         let tables = own.chunks(1).chain((!shared.is_empty()).then_some(shared));
-        plan.srvs = tables.map(|views| params.run(stage, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, views)).collect();
-        plan.uavs = (!b.uavs.is_empty()).then(|| params.run(stage, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, &b.uavs)).into_iter().collect();
+        plan.srvs = tables.map(|views| params.run(stage, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, views, &b.halves)).collect();
+        plan.uavs = (!b.uavs.is_empty()).then(|| params.run(stage, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, &b.uavs, &b.halves)).into_iter().collect();
     }
     for (plan, &(stage, b)) in plans.iter_mut().zip(stages) {
         let run = |s: &SamplerRun| {
@@ -98,9 +98,10 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
     let mut slot_entries: Vec<(u8, u32)> = stages.iter().flat_map(|s| s.1.slot_entries.iter().copied()).collect();
     slot_entries.sort_unstable();
     slot_entries.dedup();
+    let slot_ranges = ranges(&slot_entries);
     let samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = stages.iter().flat_map(|&(stage, b)| static_samplers(b, visibility(stage))).collect();
     let bytes = serialize(&params, &samplers, flags(stages, inputs))?;
-    Ok(Signature { bytes, plan: Plan { slot_entries, system, stages: plans, dwords } })
+    Ok(Signature { bytes, plan: Plan { slot_entries, slot_ranges, system, stages: plans, dwords } })
 }
 
 /// The stages whose words have to go behind a constant view for the rest to fit: the longest block first.
@@ -145,6 +146,7 @@ fn empty(stage: Stage, b: &Bindings) -> StagePlan {
         uavs: Vec::new(),
         samplers: Vec::new(),
         halves: b.halves.clone(),
+        half_ranges: ranges(&b.halves),
     }
 }
 
@@ -240,11 +242,13 @@ impl Params {
         self.add(visibility(stage), Param::Table { kind, register, count, space: TABLE_SPACE, flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | data })
     }
 
-    /// One table over the registers of `views` (rising, not empty), from the first to the last.
-    fn run(&mut self, stage: Stage, kind: D3D12_DESCRIPTOR_RANGE_TYPE, views: &[(u8, TableView)]) -> Run {
+    /// One table over the registers of `views` (rising, not empty), from the first to the last. `halves`: the stage's half views.
+    fn run(&mut self, stage: Stage, kind: D3D12_DESCRIPTOR_RANGE_TYPE, views: &[(u8, TableView)], halves: &[(u8, u32)]) -> Run {
         let first = u32::from(views[0].0);
         let count = u32::from(views[views.len() - 1].0) - first + 1;
-        Run { param: self.table(stage, kind, first, count), count, views: views.iter().map(|&(register, view)| (u32::from(register) - first, view)).collect() }
+        let views: Vec<(u32, TableView)> = views.iter().map(|&(register, view)| (u32::from(register) - first, view)).collect();
+        let is_half = views.iter().map(|(_, view)| halves.binary_search(&(view.slot, view.entry)).is_ok()).collect();
+        Run { param: self.table(stage, kind, first, count), count, views, is_half }
     }
 
     /// The shared table. Its descriptors stay as they are; with that alone a driver may take the view of a buffer for a plain address, and a
@@ -454,9 +458,15 @@ pub(crate) mod tests {
         assert_eq!([0, 1].map(|i| made.plan.stages[i].words.as_ref().unwrap().at), [WordsAt::Constants { param: 0 }, WordsAt::Constants { param: 1 }]);
         assert_eq!(made.plan.system, Some(read_back(&made.bytes).0.len() as u32 - 1));
         assert_eq!(made.plan.slot_entries, [(1, 9), (2, 1), (2, 4)]);
+        assert_eq!(made.plan.slot_ranges, [(1, 0, 1), (2, 1, 3)]);
         assert_eq!(made.plan.stages[1].halves, [(1, 1), (2, 3)]);
+        assert_eq!(made.plan.stages[1].half_ranges, [(1, 0, 1), (2, 1, 2)]);
         // One table for the view alone, one for the three that share it.
         assert_eq!(made.plan.stages[1].srvs.iter().map(|r| (r.count, r.views.len())).collect::<Vec<_>>(), [(1, 1), (4, 3)]);
+        // The view alone is a half view; none of the shared ones, nor of the unordered ones, is.
+        assert_eq!(made.plan.stages[1].srvs[0].is_half, [true]);
+        assert_eq!(made.plan.stages[1].srvs[1].is_half, [false, false, false]);
+        assert_eq!(made.plan.stages[1].uavs[0].is_half, [false; 2]);
     }
 
     #[test]

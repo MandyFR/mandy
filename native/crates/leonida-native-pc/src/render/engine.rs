@@ -229,7 +229,18 @@ impl Roots {
     /// Which table a root parameter is.
     #[inline]
     pub(crate) fn table_at(&self, slot: u8) -> Option<usize> {
-        self.tables.iter().position(|t| t.0 != 0 && t.1 == slot)
+        let [a, b, c, d] = self.tables;
+        if a.0 != 0 && a.1 == slot {
+            Some(0)
+        } else if b.0 != 0 && b.1 == slot {
+            Some(1)
+        } else if c.0 != 0 && c.1 == slot {
+            Some(2)
+        } else if d.0 != 0 && d.1 == slot {
+            Some(3)
+        } else {
+            None
+        }
     }
 }
 
