@@ -3,7 +3,11 @@
 //! components as are handed on. So both can be made with what the pixel program reads alone ([`read`], [`with`]): a value nobody reads is
 //! left out, any other goes as far as its last component that is read. With nothing read the position alone is handed on, for passes
 //! without a pixel program.
+//!
+//! Metal (a Mac, behind D3DMetal) lays the same values out in more room than D3D12 counts, and how much hangs on their order. There a mesh program
+//! that is too much as it stands declares them in the order that takes the least ([`for_metal`]).
 use std::cell::RefCell;
+use std::collections::HashMap;
 
 use super::container::{MESH_OUTPUT_LIMIT, SigElement, mesh_output_bytes};
 use super::signature;
@@ -13,6 +17,11 @@ use crate::ShaderError;
 
 /// The rows a program may hand on.
 const ROWS: usize = 32;
+/// The most a mesh program may hand on to Metal, in bytes as [`metal_bytes`] counts them.
+const METAL_LIMIT: u32 = 32 << 10;
+/// Kinds of values (`SigElement::kind`).
+const POSITION: u8 = 3;
+const CLIP_DISTANCE: u8 = 6;
 
 /// A value between two programs, and how many components it has; or how many are read, counted from the first to the last of those.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -130,5 +139,155 @@ pub(super) fn closed_up(elements: &mut [SigElement]) {
     rows.dedup();
     for e in elements {
         e.row = e.row.map(|r| rows.partition_point(|&x| x < r) as u32);
+    }
+}
+
+/// `outputs`, a corner's values, in the order that takes Metal (a Mac) the least room, each in a row of its own, with their places: for a mesh
+/// program of these many corners and triangles (`prims`: a triangle's values) that Metal takes in that order and not as it stands. None for any
+/// other. A pixel program behind a mesh program finds its values by their names, so it stays as it is.
+pub(super) fn for_metal(outputs: &[SigElement], prims: &[SigElement], corners: u32, triangles: u32) -> Option<(Vec<SigElement>, Places)> {
+    let takes = |elements: &[SigElement]| metal_bytes(elements) * corners.next_multiple_of(4) + metal_bytes(prims) * triangles <= METAL_LIMIT;
+    if takes(outputs) {
+        return None;
+    }
+    // By their components, those of the program's own that have a row; the last of a list goes first.
+    let mut left: [Vec<usize>; 4] = Default::default();
+    let moved = |e: &SigElement| e.row.is_some() && e.kind != POSITION;
+    outputs.iter().enumerate().rev().filter(|(_, e)| moved(e)).for_each(|(i, e)| left[usize::from(e.cols) - 1].push(i));
+    let mut order: Vec<usize> = (0..outputs.len()).filter(|&i| outputs[i].row.is_some() && !moved(&outputs[i])).collect();
+    let (mut at, mut known) = (metal_first(outputs), HashMap::new());
+    while let Some(next) = least(at, left.each_ref().map(|l| l.len() as u8), &mut known).1 {
+        order.extend(left[next].pop());
+        at = metal_after(at, next as u8 + 1);
+    }
+    order.extend((0..outputs.len()).filter(|&i| outputs[i].row.is_none()));
+    let mut places = vec![None; outputs.len()];
+    let mut out = Vec::new();
+    for (i, row) in order.into_iter().zip(0..) {
+        places[i] = Some(out.len());
+        let e = &outputs[i];
+        out.push(SigElement { row: e.row.map(|_| row), col: 0, ..e.clone() });
+    }
+    takes(&out).then_some((out, places))
+}
+
+/// Where a corner ends that is laid out up to `at` and has these many values of one, two, three and four components left, in the order that ends
+/// first; and of how many components (less one) the next is in it.
+fn least(at: u32, left: [u8; 4], known: &mut HashMap<(u32, [u8; 4]), (u32, Option<usize>)>) -> (u32, Option<usize>) {
+    if let Some(&found) = known.get(&(at, left)) {
+        return found;
+    }
+    let mut found = (at, None);
+    for next in (0..4).rev().filter(|&n| left[n] > 0) {
+        let mut rest = left;
+        rest[next] -= 1;
+        let (end, _) = least(metal_after(at, next as u8 + 1), rest, known);
+        if found.1.is_none() || end < found.0 {
+            found = (end, Some(next));
+        }
+    }
+    known.insert((at, left), found);
+    found
+}
+
+/// The bytes of one corner, or triangle, with these values as Metal lays them out: its place first, wherever it stands, 16 more where there are clip
+/// distances, then each of the others in the order they are declared in. (WinMac's rule, which measured it: docs/credits.md.)
+fn metal_bytes(elements: &[SigElement]) -> u32 {
+    elements.iter().filter(|e| e.row.is_some() && e.kind != POSITION).fold(metal_first(elements), |at, e| metal_after(at, e.cols))
+}
+
+/// The bytes before the first value but the place.
+fn metal_first(elements: &[SigElement]) -> u32 {
+    16 * [POSITION, CLIP_DISTANCE].into_iter().filter(|&kind| elements.iter().any(|e| e.row.is_some() && e.kind == kind)).count() as u32
+}
+
+/// The end of a value of `cols` components behind `at`: it stands at a multiple of its own size.
+fn metal_after(at: u32, cols: u8) -> u32 {
+    let size = 4 * u32::from(cols);
+    at.next_multiple_of(size) + size
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// P: the place, C: clip distances, a number: a value of so many components; each in the row of its number, a plus sign puts it in the row of
+    /// the one before it, a minus sign in none.
+    fn values(what: &str) -> Vec<SigElement> {
+        let mut out: Vec<SigElement> = Vec::new();
+        for (word, index) in what.split_whitespace().zip(0..) {
+            let (kind, cols) = match word.trim_start_matches(['+', '-']).split_at(1) {
+                ("P", _) => (3, 4),
+                ("C", n) => (6, n.parse().unwrap()),
+                (n, _) => (0, n.parse().unwrap()),
+            };
+            let (row, col) = match (word.as_bytes()[0], out.last()) {
+                (b'-', _) => (None, 0),
+                (b'+', Some(e)) => (e.row, e.col + e.cols),
+                _ => (Some(index), 0),
+            };
+            out.push(SigElement { name: "V".into(), index, kind, comp: 9, interp: 2, row, col, cols, usage: 0, half: false });
+        }
+        out
+    }
+
+    /// The sizes Metal says itself, by WinMac's measurements (`mesh_size.rs`: docs/credits.md).
+    #[test]
+    fn a_corners_values_are_counted_as_metal_lays_them_out() {
+        for (what, bytes) in [
+            ("", 0), ("P", 16), ("P 1", 20), ("P 3", 36), ("P 3 4", 64), ("P 4 3", 48), ("P 1 4 1 4", 80), ("4 P 3", 48), ("P 2 1", 28), ("P 1 2", 32),
+            ("P 3 +1", 40), ("P C1", 36), ("P C4 4", 64), ("P 4 4 4 4 C4", 112), ("3 4", 32), ("P -4", 16),
+        ] {
+            assert_eq!(metal_bytes(&values(what)), bytes, "{what}");
+        }
+    }
+
+    /// Of all orders the one found takes the least, by trying them all.
+    #[test]
+    fn metals_order_wastes_the_least_there_is_to_waste() {
+        fn least(done: &mut Vec<SigElement>, left: &[SigElement]) -> u32 {
+            if left.is_empty() {
+                return metal_bytes(done);
+            }
+            let mut all = u32::MAX;
+            for i in 0..left.len() {
+                let mut rest = left.to_vec();
+                done.push(rest.remove(i));
+                all = all.min(least(done, &rest));
+                done.pop();
+            }
+            all
+        }
+        for what in ["P 3 4 3 1 2", "P 1 2 3 4 1", "P C2 3 1 4 3", "P C1 4 3 1 2", "3 P 1 4 2 2", "P 3 +1 4 2 +2", "P 1 4 1 4 3 1", "P C4 1 3 3 4 2"] {
+            let before = values(what);
+            // (So many corners that they do not fit as they stand, and do in the best order.)
+            let (now, want) = (metal_bytes(&before), least(&mut Vec::new(), &before));
+            assert!(want < now, "{what}");
+            let corners = METAL_LIMIT / want / 4 * 4;
+            let (after, places) = for_metal(&before, &[], corners, 0).unwrap_or_else(|| panic!("{what}: {corners} corners of {now} or {want} bytes"));
+            assert_eq!(metal_bytes(&after), want, "{what}");
+            // The same values, each found by its place, in rows of their own that go up with the order: the container has them sorted by row.
+            assert_eq!((after.len(), places.len()), (before.len(), before.len()), "{what}");
+            for (e, at) in before.iter().zip(&places) {
+                let found = &after[at.unwrap()];
+                assert_eq!(*found, SigElement { row: found.row, col: 0, ..e.clone() }, "{what}");
+            }
+            assert!(after.iter().map(|e| e.row).eq((0..before.len() as u32).map(Some)), "{what}");
+        }
+    }
+
+    /// Nothing changes for a program Metal takes as it stands, nor for one it takes in no order.
+    #[test]
+    fn a_program_is_put_in_order_for_metal_only_where_that_helps() {
+        // 64 bytes a corner as they stand, 48 at best.
+        let v = values("P 3 4");
+        assert!(for_metal(&v, &[], 512, 0).is_none(), "32 KB may be used");
+        assert!(for_metal(&v, &[], 513, 0).is_some(), "corners are counted by fours");
+        assert!(for_metal(&v, &values("1"), 512, 1).is_some(), "with the triangles' values");
+        assert!(for_metal(&v, &[], 1024, 0).is_none(), "too much in any order");
+        // One without a row is none, and stays behind the others.
+        let (after, places) = for_metal(&values("P 3 -4 4"), &[], 513, 0).unwrap();
+        assert_eq!(after.iter().map(|e| (e.cols, e.row)).collect::<Vec<_>>(), [(4, Some(0)), (4, Some(1)), (3, Some(2)), (4, None)]);
+        assert_eq!(places, [Some(0), Some(2), Some(3), Some(1)]);
     }
 }

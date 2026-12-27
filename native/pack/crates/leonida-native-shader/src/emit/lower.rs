@@ -2750,8 +2750,9 @@ thread_local! {
     pub(super) static TEST_HOST_MAC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether the host is a Mac (Wine with D3DMetal): an export's values all stand before its first store there ([`Lower::export`]), and a writable image
-/// is asked for the size of its level 0 ([`Lower::only_level`]).
+/// Whether the host is a Mac (Wine with D3DMetal): an export's values all stand before its first store there ([`Lower::export`]), a writable image
+/// is asked for the size of its level 0 ([`Lower::only_level`]), and a mesh program's values stand in another order where Metal would not take them
+/// as they are ([`super::handed::for_metal`]).
 pub fn set_host_mac(mac: bool) {
     HOST_MAC.store(mac, std::sync::atomic::Ordering::Relaxed);
 }
@@ -3254,6 +3255,20 @@ impl<'a> Lower<'a> {
         s.outputs = x.outputs.clone();
         if x.native.stage == HwStage::Ms {
             s.handed = super::handed::kept(&s.outputs);
+        }
+        if let StageIo::Ms(ms) = &x.native.io
+            && host_mac()
+        {
+            let handed = s.handed.as_ref().map_or(&s.outputs, |h| &h.0);
+            // (the maxima [`Self::mesh_prologue`] declares in a pack's programs)
+            let most = |n: u32| n.min(ms.threads);
+            if let Some((order, moved)) = super::handed::for_metal(handed, &x.prims, most(ms.max_vertices), most(ms.max_primitives)) {
+                let places = match &s.handed {
+                    Some((_, places)) => places.iter().map(|at| moved[(*at)?]).collect(),
+                    None => moved,
+                };
+                s.handed = Some((order, places));
+            }
         }
         if let Some(inputs) = s.pixel.then(|| super::handed::read_alone(&s.inputs)).flatten() {
             (s.inputs, s.read_alone) = (inputs, true);

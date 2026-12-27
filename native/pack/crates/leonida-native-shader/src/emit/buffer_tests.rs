@@ -118,6 +118,7 @@ mod gpu {
     use windows::Win32::Graphics::Dxgi::*;
     use windows::core::Interface;
 
+    use super::super::container::SigElement;
     use super::super::host::Host;
     use super::super::{HostShader, lower, validator};
     use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, Usage, UsedResource, VsOutput};
@@ -2375,6 +2376,111 @@ mod gpu {
         assert_eq!([4, 3].map(|count| of(false, count).0), [vec![0; 20], vec![0; 20]]);
     }
 
+    /// A pixel shader that takes the position and values of these many components (TEXCOORD0 and on, in the rows from 1 on), and writes the sum
+    /// of 1 times the first component, 2 times the second and so on through them all.
+    fn weighing_ps(widths: &[u8]) -> HostShader {
+        use super::super::bitcode::{Attr, Bin, Term};
+        let element = |name: &str, index, kind, interp, row, cols| SigElement {
+            name: name.into(),
+            index,
+            kind,
+            comp: 9,
+            interp,
+            row: Some(row),
+            col: 0,
+            cols,
+            usage: (1 << cols) - 1,
+            half: false,
+        };
+        let mut s = super::super::shader::Shader::new(true);
+        let b = s.entry;
+        s.inputs = vec![SigElement { usage: 0, ..element("SV_Position", 0, 3, 4, 0, 4) }];
+        s.inputs.extend(widths.iter().zip(0..).map(|(&cols, k)| element("TEXCOORD", k, 0, 2, k + 1, cols)));
+        let (mut sum, mut weight) = (s.m.f32(0), 0);
+        for (id, &cols) in (1..).zip(widths) {
+            for col in 0..cols {
+                weight += 1;
+                let args = [s.m.i32(id), s.m.i32(0), s.m.i8(col), s.m.undef(s.t.i32)];
+                let x = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
+                let by = s.m.f32((weight as f32).to_bits());
+                let x = s.m.bin(b, Bin::Mul, x, by);
+                sum = s.m.bin(b, Bin::Add, sum, x);
+            }
+        }
+        s.outputs = vec![element("SV_Target", 0, 16, 0, 0, 4)];
+        for col in 0..4 {
+            let args = [s.m.i32(0), s.m.i32(0), s.m.i8(col), sum];
+            s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+        }
+        s.m.terminate(b, Term::Ret);
+        HostShader { dxil: s.finish(), ..super::super::host::stub_ps() }
+    }
+
+    /// Metal (a Mac, behind D3DMetal) lays each value of a mesh program at a multiple of its own size, in the order they are declared in, and makes
+    /// nothing of a program whose values take more than 32 KB so; D3D12 counts the components alone. Sixteen values of three and four components by
+    /// turns take 51,200 bytes of 128 vertices as they stand, and 30,720 with those of four first. So on a Mac they are declared in that order,
+    /// and a pixel program, which is not made anew, still finds each of them.
+    #[test]
+    fn a_mac_draws_a_mesh_program_whose_values_fit_in_another_order() {
+        const WIDTHS: [u8; 16] = [3, 4, 3, 4, 3, 4, 3, 4, 3, 4, 3, 4, 3, 4, 3, 4];
+        let mut words = mesh_words(&counts_of_user_data());
+        assert_eq!(words.pop(), Some(S_ENDPGM));
+        let (mut outputs, mut elements, mut names) = (Vec::new(), vec![[0, 0, 0, 1, 3, 0, 0xF, 0]], b"SV_Position\0TEXCOORD\0".to_vec());
+        let mut number = 0;
+        for (k, cols) in (0u8..).zip(WIDTHS) {
+            // Component n of them all, counted from 1 on, holds n: v_mov_b32 v1.., n; exp param<k> v1, v2, v3, v4
+            for c in 0..cols {
+                number += 1;
+                words.extend([vop1(0x001, 1 + c, 255), (number as f32).to_bits()]);
+            }
+            let export = 0xF800_0200 | u32::from(k) << 4 | ((1 << cols) - 1);
+            words.extend([v_cmp_gt_v0(20), s_and_saveexec_vcc(22), export, 0x0403_0201, s_or_exec(22)]);
+            outputs.push(VsOutput { usage: Usage::Generic, row: k + 1, param: k, fp16: false, pack2: false });
+            elements.push([0, 12, u32::from(k), 0, 3, u32::from(k) + 1, (1 << cols) - 1, 0]);
+        }
+        words.push(S_ENDPGM);
+        let table = 8 + 32 * elements.len() as u32;
+        elements.iter_mut().for_each(|e| e[1] += table);
+        let mut signature: Vec<u8> = [elements.len() as u32, 8].iter().chain(elements.iter().flatten()).flat_map(|w| w.to_le_bytes()).collect();
+        signature.append(&mut names);
+
+        let made = |mac| {
+            let was = lower::TEST_HOST_MAC.replace(Some(mac));
+            let shader = mesh_shader_of(&words, true, outputs.clone(), &signature).0;
+            lower::TEST_HOST_MAC.set(was);
+            let c = crate::dxbc::Container::parse(&shader.dxil).unwrap();
+            let declared = super::super::signature(c.part(crate::dxbc::FourCC::OSG1).unwrap().data).unwrap();
+            let declared: Vec<_> = declared.iter().map(|e| (e.row, e.name.clone(), e.index, e.cols)).collect();
+            (shader, declared)
+        };
+        let value = |row, k: u32| (Some(row), "TEXCOORD".to_owned(), k, WIDTHS[k as usize]);
+        let place = (Some(0), "SV_Position".to_owned(), 0, 4);
+        let as_they_stand: Vec<_> = std::iter::once(place.clone()).chain((0..16).map(|k| value(k + 1, k))).collect();
+        let by_width: Vec<_> = std::iter::once(place).chain((1..).zip((1..16).step_by(2).chain((0..16).step_by(2))).map(|(row, k)| value(row, k))).collect();
+        assert_eq!(made(false).1, as_they_stand);
+        let (shader, declared) = made(true);
+        // (Before it is drawn: a list that draws with a program Metal refused may never come to an end.)
+        assert_eq!(declared, by_width);
+
+        let ps = weighing_ps(&WIDTHS);
+        let want: f32 = (1..=number).map(|n| (n * n) as f32).sum();
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let host = match device(warp) {
+                Ok(host) => host,
+                Err(e) => {
+                    eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                    continue;
+                }
+            };
+            let red = draw_mesh_with(&host, &shader, &ps, [128, 126]).unwrap_or_else(|e| panic!("{label}: {e}")).0;
+            let drawn: Vec<f32> = red.into_iter().map(f32::from_bits).filter(|&x| x != 1.0).collect();
+            assert!(!drawn.is_empty(), "{label}: nothing is drawn");
+            let wrong = drawn.iter().find(|&&x| (x - want).abs() > 0.5);
+            assert!(wrong.is_none(), "{label}: {wrong:?}, not {want}");
+        }
+    }
+
     /// The strip of [`mesh_words`] with each pair of counts, drawn on the hardware and on WARP
     /// with the program's own counts and with the maxima: the same picture; and where the device
     /// counts mesh primitives, it is given the program's number of them, not 128.
@@ -2444,11 +2550,15 @@ mod gpu {
     /// that writes 0. The red of every pixel, and the primitives the mesh shader gave out where
     /// the device counts them.
     fn draw_mesh(host: &Host, shader: &HostShader, counts: [u32; 2]) -> Result<(Vec<u32>, Option<u64>), String> {
+        draw_mesh_with(host, shader, &super::super::host::stub_ps(), counts)
+    }
+
+    /// [`draw_mesh`] with this pixel shader.
+    fn draw_mesh_with(host: &Host, shader: &HostShader, ps: &HostShader, counts: [u32; 2]) -> Result<(Vec<u32>, Option<u64>), String> {
         const SIDE: u32 = 128;
         const PITCH: u32 = SIDE * 16;
         let err = |e: windows::core::Error| e.message().to_string();
-        let ps = super::super::host::stub_ps();
-        let (root, pso) = host.mesh_pipeline(shader, &ps)?;
+        let (root, pso) = host.mesh_pipeline(shader, ps)?;
         let device = &host.device;
         // SAFETY: D3D12 calls on live objects with valid descriptions; the list's resources
         // outlive its execution (waited for below).
