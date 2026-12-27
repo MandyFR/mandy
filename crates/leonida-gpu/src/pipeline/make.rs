@@ -1194,6 +1194,8 @@ pub(crate) fn ready_for(p: &Arc<Pending>, may_skip: impl FnOnce() -> bool) -> Op
         }
     }
     if p.made.get().is_none() {
+        // (What indirect calls recorded meanwhile read may not be written.)
+        let _waits = (p.computes() && super::writes_buffers(&p.shaders)).then(crate::unwritten::waits);
         start(p, REQUESTED);
         match budgeted_wait(
             p.lasting(),

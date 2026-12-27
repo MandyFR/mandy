@@ -934,6 +934,25 @@ pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
 }
 
+/// Whether a program of `shaders` may store into a buffer, and so write the numbers of an indirect call: so taken for one
+/// that is not translated (yet).
+fn writes_buffers(shaders: &[Arc<Shader>]) -> bool {
+    shaders.iter().any(|s| s.translated.get().and_then(Option::as_ref).is_none_or(|t| t.stores || t.stores_by_address))
+}
+
+/// A dispatch of `this` is left out because its program is not there: what it writes stays old memory
+/// (`crate::unwritten`). One of no pipeline writes nothing.
+#[cold]
+pub(crate) fn note_unwritten(this: This) {
+    if this.is_null() {
+        return;
+    }
+    let shaders = &pipeline(this).shaders;
+    if writes_buffers(shaders) {
+        crate::unwritten::left_out(shaders.first().map_or("?", |shader| shader.hash.as_str()));
+    }
+}
+
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
 /// for want of a host pipeline (diagnostics).
 #[cfg(feature = "diagnostics")]
