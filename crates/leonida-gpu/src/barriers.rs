@@ -107,6 +107,7 @@ pub(crate) mod duetwins;
 pub(crate) mod exposure;
 mod recorder;
 pub(crate) mod twins;
+mod shared;
 mod zeros;
 pub(crate) use zeros::{pictures, typeless};
 pub(crate) use recorder::{ComputePass, Recorder, Stamped};
@@ -914,7 +915,14 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                             let at = crate::resource::address_of(r.resource as crate::object::This);
                             read.buffers.extend(at.map(|at| (at, r.access)));
                         }
-                        read.take(g);
+                        if shared::waits()
+                            && let Some(wait) = shared::wait(g)
+                            && shared::holds(r.resource)
+                        {
+                            read.keep(wait);
+                        } else {
+                            read.take(g);
+                        }
                     }
                 }
                 GROUP_TEXTURE => {
@@ -1129,8 +1137,10 @@ impl Read {
             }
         }
         let zeros = self.zeroed.entry(self.textures.len(), r.layout, r.flags, copy);
+        // (One given zeros has its wait there.)
+        let waits = !zeros && copy.pooled() && shared::begins([before.0, after.0], before.2) && shared::waits();
         self.textures.push(Texture {
-            sync: [before.2, after.2],
+            sync: [if waits { SYNC_ALL } else { before.2 }, after.2],
             access: [before.1, after.1],
             layout: [before.0, after.0],
             resource: copy.texture.as_raw(),

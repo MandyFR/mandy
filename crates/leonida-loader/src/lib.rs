@@ -35,6 +35,7 @@ mod replay;
 pub mod resolve;
 pub mod sample;
 mod script_guard;
+mod script_reads;
 mod stacks;
 mod threads;
 mod thunks;
@@ -63,6 +64,7 @@ pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for
 pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use script_guard::{enable_script_guard, script_guard_notice};
+pub use script_reads::{enable_script_reads, script_reads_notice};
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 pub use threads::disable_thread_calls;
 pub use thunks::UnimplementedPolicy;

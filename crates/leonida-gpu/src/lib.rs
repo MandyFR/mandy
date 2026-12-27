@@ -52,6 +52,7 @@ pub mod cardmem;
 mod cardwrite;
 mod hostmem;
 mod unnamed;
+mod unwritten;
 mod copyshare;
 mod poolheap;
 mod ownedslab;
@@ -173,6 +174,7 @@ pub mod list;
 mod loopreport;
 #[cfg(feature = "diagnostics")]
 mod meshreport;
+mod meshfence;
 mod meshrest;
 mod fg_low;
 pub(crate) mod fg_notice;

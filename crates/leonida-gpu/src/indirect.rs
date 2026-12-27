@@ -545,6 +545,21 @@ pub(crate) fn bound_capped(list: &HostList, src: (&ID3D12Resource, u64)) -> Opti
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, 0).then_some((dst, at))
 }
 
+/// The records of an indirect call of the title's, of the kind, the stride and the most records in `spec`, with its
+/// `count` of them if it gives one, clamped into a place of the list's scratch memory: they lie there as the title's do in
+/// its own. For a call whose numbers may be old memory (`crate::unwritten`).
+pub(crate) fn bound_call(
+    list: &HostList,
+    spec: (u32, u32, u32),
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+) -> Option<(ID3D12Resource, u64)> {
+    let bytes = validate_layout(spec, src.1, count.map(|(_, at)| at))?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
+}
+
 /// `LEONIDA_MESH_RECORDS_BOUND=1`: the title's mesh records are held to the clamp's limits ahead of the execution. To find out
 /// whether an RTX 50 stops for one: those stop in the pass that draws the world's objects by such records, and one that
 /// nothing wrote asks for more groups than a card may be given. Off everywhere: a clamp and its barrier for each draw took an
@@ -571,11 +586,7 @@ pub(crate) fn bound_mesh(
     if records == 0 {
         return None;
     }
-    let spec = (10, stride, records);
-    let bytes = validate_layout(spec, src.1, count.map(|(_, at)| at))?;
-    let (c, budget) = (clamp()?, list.budget()?);
-    let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
+    bound_call(list, (10, stride, records), src, count)
 }
 
 /// Bits of the clamp's `has_count`.

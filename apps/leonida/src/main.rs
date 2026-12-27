@@ -5,6 +5,7 @@
 
 mod advisor;
 mod agility;
+mod allocator;
 mod broken_halves;
 mod census;
 mod child_guard;
@@ -92,8 +93,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[cfg(windows)]
 use leonida_gpu::nvprofile;
 
-/// The process's allocator: mimalloc v3 (3.3.2, as the `mimalloc` crate
-/// bundles it with its default features), whose per-thread heaps keep the
+/// The process's allocator: mimalloc v3 (3.7.3, as the `mimalloc` crate
+/// bundles it with its default features), told how to behave by
+/// [`allocator::settings`], whose per-thread heaps keep the
 /// translation workers and the recording threads from queueing on the
 /// system heap's locks. It replaces no `malloc`: only what goes through
 /// Rust's global allocator comes from mimalloc (ours, and the blocks
@@ -402,6 +404,7 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
+    allocator::settings();
     let cli = Cli::try_parse();
     // The title's 32-bit graphics heap needs 185 MB in one piece below 4 GB.
     // Keep its place before the log's thread, the mods, the title's images

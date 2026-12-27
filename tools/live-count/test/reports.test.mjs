@@ -4,7 +4,10 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 
 import worker from '../src/index.js'
-import { ANSWER, Reports, entry, headline, opening, readReport, topic, withoutNames } from '../src/reports.js'
+import { ANSWER, entry, headline, opening, PLAYER, readBack, readReport, Reports, topic, withoutNames } from '../src/reports.js'
+
+/** What a report is answered with, but for the key its launcher writes back by: another each time. */
+const numbered = ({ key, ...rest }) => (assert.match(key, /^[0-9a-f-]{36}$/), rest)
 
 const CHANNEL = '100000000000000009'
 const ENV = { DISCORD_BOT_TOKEN: 'secret-token', CHANNEL_REPORTS: CHANNEL }
@@ -76,7 +79,7 @@ test('nothing in it leaves its block, mentions anybody or hides', () => {
 
 test('one message a bug, one thread, and its reports inside', async () => {
   const box = desk()
-  assert.deepEqual(await box.take(), { status: 200, number: 1 })
+  assert.deepEqual(numbered(await box.take()), { status: 200, number: 1 })
   const message = '200000000000000001'
   assert.deepEqual(
     box.sent.map(s => [s.method, s.path]),
@@ -89,7 +92,7 @@ test('one message a bug, one thread, and its reports inside', async () => {
   assert.match(box.sent[0].said.content, /^`Crash in nvwgf2umx\.dll`\n\*\*1 report\*\* · 2\.2\.0 · last <t:\d+:R>$/)
   assert.deepEqual(box.sent[2].file, { name: 'report-1.txt', text: REPORT.log })
   box.sent.length = 0
-  assert.deepEqual(await box.take({ ...REPORT, v: '2.2.1', log: undefined }, '192.0.2.2'), { status: 200, number: 2 })
+  assert.deepEqual(numbered(await box.take({ ...REPORT, v: '2.2.1', log: undefined }, '192.0.2.2')), { status: 200, number: 2 })
   assert.deepEqual(
     box.sent.map(s => [s.method, s.path]),
     [
@@ -116,7 +119,7 @@ test('each report without a crash has a message of its own, numbered on', async 
   box.sql.exec('DELETE FROM numbers')
   box.wake()
   const byHand = { ...REPORT, bug: 'manual', title: 'Sent by a player' }
-  assert.deepEqual(await box.take({ ...byHand, said: 'the light stops\nat `a quarter` of the screen' }), { status: 200, number: 4 })
+  assert.deepEqual(numbered(await box.take({ ...byHand, said: 'the light stops\nat `a quarter` of the screen' })), { status: 200, number: 4 })
   assert.deepEqual(box.sent.map(({ path, method }) => [method, path.replace(/2\d{17}/, 'ID')]), [
     ['POST', `${CHANNEL}/messages`],
     ['POST', `${CHANNEL}/messages/ID/threads`],
@@ -128,10 +131,10 @@ test('each report without a crash has a message of its own, numbered on', async 
   assert.equal(box.sent[2].file.name, 'report-4.txt')
   // The next one: another message, not an edit of the first.
   box.sent.length = 0
-  assert.deepEqual(await box.take({ ...byHand, said: 'x'.repeat(900) }), { status: 200, number: 5 })
+  assert.deepEqual(numbered(await box.take({ ...byHand, said: 'x'.repeat(900) })), { status: 200, number: 5 })
   assert.equal(box.sent.filter(({ method }) => method !== 'POST').length, 0)
   assert.ok(box.sent[1].said.name.length <= 100, 'Discord takes a thread name of 100 characters')
-  assert.deepEqual(await box.take(byHand), { status: 200, number: 6 })
+  assert.deepEqual(numbered(await box.take(byHand)), { status: 200, number: 6 })
   assert.match(box.sent.at(-1).said.content, /^\*\*#6\*\*/)
   // Each is kept under a name of its own, so each can be marked as looked into.
   const kept = box.sql.exec('SELECT bug FROM bugs ORDER BY bug').toArray()
@@ -140,14 +143,14 @@ test('each report without a crash has a message of its own, numbered on', async 
   box.fail = () => new Response('', { status: 500 })
   assert.deepEqual(await box.take({ ...byHand, said: 'again' }, '192.0.2.7'), { status: 503 })
   box.fail = () => null
-  assert.deepEqual(await box.take({ ...byHand, said: 'again' }, '192.0.2.7'), { status: 200, number: 7 })
+  assert.deepEqual(numbered(await box.take({ ...byHand, said: 'again' }, '192.0.2.7')), { status: 200, number: 7 })
 })
 
 test('a deleted message comes back with its count', async () => {
   const box = desk()
   await box.take()
   box.fail = (_path, method) => (method === 'PATCH' ? new Response(null, { status: 404 }) : null)
-  assert.deepEqual(await box.take(), { status: 200, number: 2 })
+  assert.deepEqual(numbered(await box.take()), { status: 200, number: 2 })
   assert.equal(box.sent.filter(s => s.path.endsWith('/threads')).length, 2)
 })
 
@@ -168,7 +171,7 @@ test('Discord refusing is said, and the next report goes on', async () => {
   }
   assert.deepEqual(said, ['discord: 500 for a report'])
   box.fail = () => null
-  assert.deepEqual(await box.take(), { status: 200, number: 1 })
+  assert.deepEqual(numbered(await box.take()), { status: 200, number: 1 })
 })
 
 test('an address sends four in an hour, everybody four hundred in a day', async () => {
@@ -192,12 +195,12 @@ test('nobody sends a report under a name given here, and the numbers only go up'
   box.sql.exec('INSERT INTO bugs VALUES (?, ?, 1, ?, ?, ?, ?)', 'manual-3', '200000000000000098', 'taken', '2.2.0', '2.2.0', 1)
   box.sql.exec('DELETE FROM numbers')
   box.wake()
-  assert.deepEqual(await box.take(byHand), { status: 200, number: 4 })
-  assert.deepEqual(await box.take(byHand), { status: 200, number: 5 })
+  assert.deepEqual(numbered(await box.take(byHand)), { status: 200, number: 4 })
+  assert.deepEqual(numbered(await box.take(byHand)), { status: 200, number: 5 })
   // A row gone does not give its number again, nor does a new start.
   box.sql.exec("DELETE FROM bugs WHERE bug = 'manual-5'")
   box.wake()
-  assert.deepEqual(await box.take(byHand), { status: 200, number: 6 })
+  assert.deepEqual(numbered(await box.take(byHand)), { status: 200, number: 6 })
 })
 
 test('a report counts once something of it is in the channel', async () => {
@@ -419,7 +422,7 @@ test('a bug that is settled is told so in its thread, then marked; the answer is
     }
     return send(url, init)
   }
-  assert.deepEqual(await box.take(), { status: 200, number: 1 })
+  assert.deepEqual(numbered(await box.take()), { status: 200, number: 1 })
   assert.deepEqual(await box.reports.done('no:such-bug', 'Fixed.'), { status: 404 })
   assert.deepEqual(asked, [])
   assert.deepEqual(await box.reports.done(REPORT.bug, 'Fixed in the next version. @everyone'), { status: 200 })
@@ -528,6 +531,42 @@ test('a report is a post of the forum: its title, the words, the PC, the log, th
   assert.deepEqual(await box.reports.done('manual-1', 'Still here?'), { status: 200 })
 })
 
+test('a player writes back to our answer, once, and only with the key of their report', async () => {
+  const { box, posts } = openDesk()
+  box.reports.env = { ...ENV, CHANNEL_ANSWERS: PLAYERS }
+  const { number, key } = await box.take({ ...REPORT, said: 'it stops at night' })
+  let to = 'Does it do it without mods?'
+  const back = (said, more = {}) => box.reports.back({ number, key, to, said, ...more }, '192.0.2.9').then(done => done.status)
+  assert.equal(await back('hello?'), 409, 'there is nothing to answer to yet')
+  await box.reports.done(`${REPORT.bug}#${number}`, 'Does it do it without mods?')
+  assert.equal(await back('yes', { key: crypto.randomUUID() }), 404)
+  assert.equal(await back('yes', { number: number + 1 }), 404)
+  const [post] = posts()
+  assert.deepEqual([post.tags, post.posts.length], [['Answered'], 2])
+  assert.equal(await back('Yes, without mods too.'), 200)
+  assert.equal(post.posts.at(-1).content, `${PLAYER} · #${number}\n\`\`\`\nYes, without mods too.\n\`\`\``)
+  assert.deepEqual(post.tags, ['Looking into it'])
+  assert.deepEqual(box.reports.followed([number]), [{ number, state: 'looking', answer: 'Does it do it without mods?' }])
+  assert.equal(await back('And another thing'), 409)
+  // The next answer can be answered again, for one of many reports of a crash too; what is fixed cannot.
+  await box.reports.done(REPORT.bug, 'And with frame generation off?')
+  assert.equal(await back('Yes, without mods too.'), 409, 'meant for the answer before')
+  to = 'And with frame generation off?'
+  assert.equal(await back('Then it holds.'), 200)
+  await box.reports.done(REPORT.bug, 'Fixed in 2.2.3.', 'Fixed', '2.2.3')
+  to = 'Fixed in 2.2.3.'
+  assert.equal(await back('Thanks'), 409)
+})
+
+test('what is written back is read with care', () => {
+  const key = crypto.randomUUID()
+  const read = back => readBack(JSON.stringify(back))
+  assert.deepEqual(read({ number: 3, key, to: ' Does\r\nit? ', said: ' it `stops`\u0007 ' }), { number: 3, key, to: 'Does\nit?', said: "it 'stops'" })
+  assert.equal(read({ number: 3, key, to: '', said: 'x'.repeat(2000) }).said.length, 900)
+  for (const bad of [null, 3, {}, { number: 0, key, to: '', said: 'x' }, { number: 3, key: 'x', to: '', said: 'x' }, { number: 3, key, to: '', said: '  ' }, { number: '3', key, to: '', said: 'x' }, { number: 3, key, said: 'x' }]) assert.equal(read(bad), null)
+  assert.equal(readBack('{'), null)
+})
+
 test('a launcher asks where we are with its reports by their numbers, twenty at most', async () => {
   const asked = []
   const env = { COUNTS: { idFromName: name => name, get: () => ({ fetch: async url => (asked.push(url), Response.json({ reports: [] })) }) } }
@@ -616,18 +655,18 @@ test('a bug looked into has its mark, which goes when it is reported again', asy
     asked.push([init.method, path])
     return new Response(null, { status: 204 })
   }
-  assert.deepEqual(await box.take(), { status: 200, number: 1 })
+  assert.deepEqual(numbered(await box.take()), { status: 200, number: 1 })
   assert.deepEqual(asked, [], 'a first report has nothing to take away')
   assert.deepEqual(await box.reports.done('no:such-bug'), { status: 404 })
   assert.deepEqual(await box.reports.done(REPORT.bug), { status: 200 })
   assert.equal(asked.length, 1)
   assert.match(asked[0][1], new RegExp(`^${CHANNEL}/messages/\\d+/reactions/%E2%9C%85/@me$`))
   assert.equal(asked[0][0], 'PUT')
-  assert.deepEqual(await box.take(), { status: 200, number: 2 })
+  assert.deepEqual(numbered(await box.take()), { status: 200, number: 2 })
   assert.deepEqual(asked[1], ['DELETE', asked[0][1]])
   box.reports.send = async (url, init) => {
     if (url.includes('/reactions/')) throw new TypeError('no route')
     return send(url, init)
   }
-  assert.deepEqual(await box.take(), { status: 200, number: 3 }, 'a mark that stays does not lose the report')
+  assert.deepEqual(numbered(await box.take()), { status: 200, number: 3 }, 'a mark that stays does not lose the report')
 })
