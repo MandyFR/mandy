@@ -148,6 +148,7 @@ pub(crate) mod testgpu;
 mod barriers_cost;
 #[cfg(test)]
 mod indirect_cost;
+mod itself;
 
 pub use card::{Enough, enough};
 pub(crate) use files::Landing;

@@ -1687,6 +1687,9 @@ impl Files {
     pub(crate) fn work(&self) {
         self.ranks.join();
         super::strayed::begin(self.card.luid());
+        if let Some(card) = super::figures::card_ids() {
+            super::itself::begin(card);
+        }
         let mut worker = Worker::default();
         loop {
             if worker.turn(&self.card, &mut |d| self.done(d)) {
