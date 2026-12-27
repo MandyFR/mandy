@@ -556,7 +556,8 @@ mod tests {
     #[test]
     fn a_missing_misplaced_or_unknown_dll_is_refused_and_a_link_is_not_followed() {
         let root = tempfile::tempdir().unwrap();
-        let folder = root.path().join(FOLDER);
+        // (By its long name: `TEMP` may hold a short one, `RUNNER~1`, which is refused as another spelling.)
+        let folder = root.path().canonicalize().unwrap().join(FOLDER);
         std::fs::create_dir_all(&folder).unwrap();
         let missing = Compat::open(&folder, &[]).err().unwrap();
         assert!(missing.starts_with("no nvngx_dlssnr.dll"), "{missing}");
