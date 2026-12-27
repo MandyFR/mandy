@@ -962,7 +962,7 @@ fn raw_input(lparam: isize) {
         // Require at least 4 raw counts in a single packet so nudging the desk
         // does not switch live prompts back to keyboard/mouse.
         if mouse.lLastX.saturating_abs().saturating_add(mouse.lLastY.saturating_abs()) >= 4 {
-            crate::pad::note_input(crate::pad::LastInput::KeyboardMouse);
+            crate::pad::note_mouse();
         }
         if STICK_ROUTED.load(Ordering::Relaxed) {
             STICK_DELTA.add(mouse.lLastX, mouse.lLastY);

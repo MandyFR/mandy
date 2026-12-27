@@ -160,6 +160,8 @@ pub(crate) enum LastInput {
 
 /// [`LastInput`] encoded as a u8; 0 until any input is seen.
 static LAST_INPUT: AtomicU8 = AtomicU8::new(0);
+/// The same without the mouse: a mouse used after a pad does not change it, a key does.
+static LAST_BUT_MOUSE: AtomicU8 = AtomicU8::new(0);
 /// The same of the pads alone: a keyboard or a mouse used after one does not change it.
 static LAST_PAD: AtomicU8 = AtomicU8::new(0);
 /// A pad that is not read by [`crate::playstation`] is connected.
@@ -188,9 +190,15 @@ impl LastInput {
 
 pub(crate) fn note_input(input: LastInput) {
     LAST_INPUT.store(input.code(), Relaxed);
+    LAST_BUT_MOUSE.store(input.code(), Relaxed);
     if input != LastInput::KeyboardMouse {
         LAST_PAD.store(input.code(), Relaxed);
     }
+}
+
+/// The mouse was used: moved, clicked or its wheel turned.
+pub(crate) fn note_mouse() {
+    LAST_INPUT.store(LastInput::KeyboardMouse.code(), Relaxed);
 }
 
 /// Whether a pad other than a PlayStation's is there. Said every frame.
@@ -230,6 +238,11 @@ pub(crate) fn playstation_in_use() -> bool {
 /// The kind of device the player used last; `None` until any input is seen.
 pub(crate) fn last_input() -> Option<LastInput> {
     LastInput::from_code(LAST_INPUT.load(Relaxed))
+}
+
+/// The same without the mouse, for a player who aims with it and has a pad for the rest.
+pub(crate) fn last_input_but_mouse() -> Option<LastInput> {
+    LastInput::from_code(LAST_BUT_MOUSE.load(Relaxed))
 }
 
 #[cfg(test)]

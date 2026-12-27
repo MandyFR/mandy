@@ -496,7 +496,11 @@ pub fn seat() -> Seat {
     let (seat, veh_type, wheelchair) = unsafe { seat_in(base) }.unwrap_or((Seat::None, None, false));
     let code = seat as u8;
     if LAST.swap(code, Ordering::Relaxed) != code {
-        tracing::debug!(?seat, ?veh_type, wheelchair, "vehicle controls: seat changed");
+        /// The changes that were said: a player's log tells which keys counted where, and does not fill with it.
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 60 {
+            tracing::info!(?seat, ?veh_type, wheelchair, "vehicle controls: seat changed");
+        }
     }
     if LAST_WHEELCHAIR.swap(wheelchair, Ordering::Relaxed) != wheelchair && wheelchair {
         tracing::info!(
