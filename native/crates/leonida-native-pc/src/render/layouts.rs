@@ -357,6 +357,7 @@ impl Tracker {
 
     fn entry(&mut self, tex: &Arc<Tex>) -> &mut State {
         self.states.entry(tex.id).or_insert_with(|| {
+            tex.used.again();
             let n = shape(tex).iter().product::<u32>() as usize;
             State { tex: tex.clone(), now: vec![Layout::Home; n].into(), want: vec![Layout::Home; n].into(), wrote: false }
         })
@@ -426,6 +427,7 @@ impl Tracker {
 
     /// A command of ours (a copy) takes the part at home; [`Self::after_visit`] says that it is over.
     pub(crate) fn visit(&mut self, tex: &Arc<Tex>, range: Range) {
+        tex.used.again();
         if let Some(state) = self.states.get_mut(&tex.id) {
             Self::turn(&mut self.pending, &mut self.memory, state, range, |_| Layout::Home);
         }

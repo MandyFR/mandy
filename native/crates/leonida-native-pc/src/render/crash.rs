@@ -204,9 +204,14 @@ fn keep(list: usize, crumbs: Vec<Crumb>) {
 type Where = Box<dyn Fn(u64) -> Option<String> + Send + Sync>;
 static WHERE: OnceLock<Where> = OnceLock::new();
 
-/// `says` is asked what lies at the address a card could not read.
-pub(crate) fn ask(says: Where) {
+/// Who can say where the card has what is ours.
+type All = Box<dyn Fn() -> String + Send + Sync>;
+static ALL: OnceLock<All> = OnceLock::new();
+
+/// `says` is asked what lies at the address a card could not read, `all` where everything is if nobody knows that address.
+pub(crate) fn ask(says: Where, all: All) {
     let _ = WHERE.set(says);
+    let _ = ALL.set(all);
 }
 
 /// All that is known of a device that is gone, for the end of a message. Whoever asks later (the present that fails) is told the same.
@@ -217,22 +222,30 @@ pub(crate) fn told(device: &ID3D12Device) -> String {
     SAID.get_or_init(|| {
         crate::settings::watch_next_starts();
         let known = known(device);
-        if let Some(key) = to_blame(&known) {
+        let options = to_blame(&known);
+        if !options.is_empty() {
             BLAMED.store(true, Relaxed);
-            crate::settings::off_after_loss(key);
+            crate::settings::off_after_loss(options);
         }
         format!("; the card's device is gone: {why}{known}")
     })
     .clone()
 }
 
-/// The report named a program that only one option brings.
+/// The report named a program that only a few options bring.
 static BLAMED: AtomicBool = AtomicBool::new(false);
 
-/// The option without which the program the card was at does not run, if there is one. (These two trace the shadows of hair in the light of lamps, and
-/// the game takes them only where that option is raised. Cards were lost at the first again and again, at every start for some players.)
-fn to_blame(known: &str) -> Option<&'static str> {
-    ["888af37a584acf98", "2889c21328c69e58"].iter().any(|cs| known.contains(&format!(" of \"cs={cs}\""))).then_some("rt_local_shadows")
+/// Whether the report itself says which option the card was lost with. (Nobody has to guess then.)
+pub(super) fn blamed() -> bool {
+    BLAMED.load(Relaxed)
+}
+
+/// The options without which the program the card was at does not run, the likeliest first. (These two build the mask of the shadows with the hair
+/// looked up in the picture, and the game takes them only where some option of the shadows is raised. Cards were lost at the first again and
+/// again, at every start for some players: most with the lamps' shadows traced, one with the sun's alone.)
+fn to_blame(known: &str) -> &'static [&'static str] {
+    let there = ["888af37a584acf98", "2889c21328c69e58"].iter().any(|cs| known.contains(&format!(" of \"cs={cs}\"")));
+    if there { &["rt_local_shadows rt_directional_shadows", "shadow_soft_shadows shadow_alpha_tinted_shadows"] } else { &[] }
 }
 
 /// What the runtime kept, as far as it was to.
@@ -244,8 +257,15 @@ fn known(device: &ID3D12Device) -> String {
     if on() {
         text += &lists_of(device);
     }
+    if !text.contains(COULD_NOT_READ)
+        && let Some(all) = ALL.get()
+    {
+        let _ = write!(text, "; addresses of the card's: {}", all());
+    }
     text
 }
+
+const COULD_NOT_READ: &str = "; it could not read ";
 
 /// The address the card could not read, what is there now, and what was there and went lately.
 fn fault(device: &ID3D12Device) -> String {
@@ -257,7 +277,7 @@ fn fault(device: &ID3D12Device) -> String {
             Ok(_) => return "; no address it could not read".into(),
             Err(e) => return format!("; nothing of an address it could not read ({e})"),
         };
-        let mut text = format!("; it could not read {:#x}", found.PageFaultVA);
+        let mut text = format!("{COULD_NOT_READ}{:#x}", found.PageFaultVA);
         if let Some(what) = WHERE.get().and_then(|says| says(found.PageFaultVA)) {
             let _ = write!(text, ": {what}");
         }
@@ -410,8 +430,9 @@ mod tests {
         const D: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_DISPATCH;
         let names = ["cs=02737aba304c298a", "cs=888af37a584acf98", "cs=47608b6c13152cd1"].map(String::from);
         let blamed = [1, 3, 5].map(|done| to_blame(&at(&[M, D, M, D, M, D], &names, done)));
-        assert_eq!(blamed, [None, Some("rt_local_shadows"), None]);
-        assert_eq!(to_blame("; no address it could not read"), None);
+        assert_eq!(blamed.map(<[_]>::len), [0, 2, 0]);
+        assert!(blamed[1].iter().flat_map(|row| row.split(' ')).all(|key| crate::settings::is_one(key)));
+        assert!(to_blame("; no address it could not read").is_empty());
     }
 
     #[test]

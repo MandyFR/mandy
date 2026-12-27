@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+use super::clock;
 use super::engine::Pipe;
 use super::layouts::Bound;
 use super::passes::{Is, Pass, Seen, plain, texture, turn};
@@ -27,6 +28,7 @@ use crate::title::get;
 
 mod energy;
 mod filters;
+pub(super) mod made;
 mod glass;
 mod light;
 mod motion;
@@ -68,6 +70,11 @@ pub(crate) fn ask_raw(on: bool) {
     if RAW.swap(on, Relaxed) != on {
         tracing::info!("Ray Reconstruction: raw reflections are {}", if on { "wanted" } else { "off" });
     }
+}
+
+/// Ray Reconstruction makes the pictures and the player wants its reflections raw.
+fn raw_wanted() -> bool {
+    ASKED.load(Relaxed) && RAW.load(Relaxed)
 }
 
 pub(super) fn raw_is_there(there: bool) {
@@ -671,6 +678,7 @@ pub(super) fn guides(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, f
         Some((&found.depth.resource, DXGI_FORMAT(depth as i32))),
     ];
     let writes = [0, 1, 2, 3].map(|i| (&guides[i], FORMATS[i]));
+    clock::part("guides");
     guides.iter().for_each(|g| turn(list, g, Is::Home, Is::Written));
     pass.run(device, list, &words(render, &found.view, far.is_some(), found.raw), &reads, &writes, render.map(|s| s.div_ceil(8)));
     if let Some(sea) = &found.water {

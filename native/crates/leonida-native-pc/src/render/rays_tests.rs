@@ -46,6 +46,25 @@ fn memory_goes_to_who_gives_it_back() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+/// The engine's cubes and quads take their memory through a function that ends the game if it gets no address.
+#[test]
+fn with_ray_tracing_off_only_who_can_go_on_without_memory_gets_none() {
+    let Some((_gpu, mut r)) = rays() else { return };
+    assert_eq!([r.room_for(1000, true), r.room_for(1000, false), r.room_for(0, true)], [Some(1000), Some(1000), Some(0)]);
+    r.on = false;
+    // A quad as the engine describes it: two triangles.
+    let quad = triangles([NUMBERS_16, FLOATS_3], [6, 4], 0x1000, 0x2000, 12);
+    let of = Inputs { kind: BOTTOM, flags: FAST_TRACE, count: 1, layout: 0, at: std::ptr::from_ref(&quad) as u64 };
+    // SAFETY: descriptions of the test's own.
+    let bytes = unsafe { r.sizes_of(std::ptr::from_ref(&of) as usize) }[0];
+    assert_eq!((bytes, r.room_for(bytes, false)), (0, None), "a piece of the stretch: the engine goes on without");
+    let least = r.room_for(bytes, true).expect("the heap for everything");
+    let at = r.take(least).unwrap();
+    assert!(least > 0 && at != 0 && r.at(at) == Some((least, None)));
+    assert!(r.given_back(at, ""), "the engine's own heap does not hear of it");
+    assert_eq!([r.room_for(1000, true), r.room_for(1000, false)], [Some(1000); 2], "structures of instances have a size");
+}
+
 /// The API's description of a geometry of triangles with the engine's formats in it.
 pub(super) fn triangles(formats: [u32; 2], counts: [u32; 2], numbers_at: u64, corners_at: u64, stride: u64) -> Geometry {
     let both = |a: [u32; 2]| u64::from(a[0]) | u64::from(a[1]) << 32;

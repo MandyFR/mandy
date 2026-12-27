@@ -20,6 +20,7 @@
 //!   [`broken`]: those its compiler crashes on.
 pub(crate) mod advisor;
 mod ahead;
+mod alike;
 mod arch;
 pub mod bindings;
 mod broken;
@@ -39,6 +40,7 @@ pub(crate) mod created;
 pub mod desc;
 pub(crate) mod dlss;
 mod dlssg;
+mod many;
 pub(crate) mod neural;
 mod nvidia_files;
 pub(crate) use nvidia_files::signed as is_signed;
@@ -116,7 +118,9 @@ mod sampler_places;
 pub(crate) mod samplers;
 mod sizes;
 pub(crate) mod slow;
+pub(crate) mod smooth;
 pub(crate) mod space;
+mod stale;
 mod start;
 mod stock;
 mod strangers;

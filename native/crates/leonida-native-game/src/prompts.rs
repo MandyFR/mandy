@@ -28,6 +28,7 @@ use leonida_native_formats::gfx::{
 mod font;
 #[cfg(windows)]
 pub mod hook;
+mod nintendo;
 mod playstation;
 
 /// What the icon movie's button pictures become.
@@ -37,6 +38,8 @@ pub enum Style {
     KeyCaps,
     /// A PlayStation pad's symbols, in the title's own button frames.
     PlayStation,
+    /// Nintendo labels in the title's button frames.
+    Nintendo,
 }
 
 impl Style {
@@ -53,6 +56,7 @@ impl Style {
         match self {
             Self::KeyCaps => key_caps(movie, glyph),
             Self::PlayStation => playstation::playstation(movie, glyph),
+            Self::Nintendo => nintendo::nintendo(movie, glyph),
         }
     }
 }
@@ -81,7 +85,7 @@ pub struct HookOffsets {
 }
 
 /// The icon numbers and the gamepad controls each one pictures: the
-/// numbers in the class names of the icon movie's sprites (Series 1.0.2.1),
+/// numbers in the class names of the icon movie's sprites (Series b99f876b),
 /// matched to the pictures the title's own icons show.
 const ICONS: &[(u32, &[PadControl])] = {
     use PadControl as C;
@@ -146,7 +150,7 @@ const FEWEST_ICONS: usize = 20;
 const FACE_BUTTONS: [PadControl; 4] = [PadControl::A, PadControl::B, PadControl::X, PadControl::Y];
 
 /// One icon cell: 64 pixels of 20 twips, the size of the title's own icon
-/// pictures (Series 1.0.2.1).
+/// pictures (Series b99f876b).
 const CELL_TWIPS: i32 = 1280;
 /// The cap's distance from the cell's edge and its corner radius.
 const CAP_MARGIN_TWIPS: i32 = 50;
@@ -221,6 +225,11 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         0x79 => "F10",
         0x7A => "F11",
         0x7B => "F12",
+        // Punctuation keys from the bindings file's named keys and raw virtual keys, as the player's keyboard prints them ([`use_printed_signs`]).
+        0xBA..=0xC0 | 0xDB..=0xDF | 0xE2 => {
+            let printed = PRINTED_SIGNS.get().and_then(|p| p[SIGN_KEYS.iter().position(|&k| k == virtual_key)?]);
+            return printed.or_else(|| us_sign(virtual_key));
+        }
         b'0'..=b'9' => {
             let at = usize::from(virtual_key - b'0');
             DIGITS.get(at..=at)?
@@ -233,6 +242,54 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         }
         _ => return None,
     })
+}
+
+/// The keys that have another sign from keyboard to keyboard, and letters on some: 0xBA is the semicolon on a US one and Ü on a German one.
+const SIGN_KEYS: [u8; 13] = [0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF, 0xE2];
+
+/// What a US keyboard prints on one of them.
+fn us_sign(virtual_key: u8) -> Option<&'static str> {
+    Some(match virtual_key {
+        0xBA => ";",
+        0xBB => "=",
+        0xBC => ",",
+        0xBD => "-",
+        0xBE => ".",
+        0xBF => "/",
+        0xC0 => "`",
+        0xDB => "[",
+        0xDC | 0xE2 => "\\",
+        0xDD => "]",
+        0xDE => "'",
+        _ => return None,
+    })
+}
+
+/// What the player's keyboard prints on each of [`SIGN_KEYS`]. Unset: the US signs.
+static PRINTED_SIGNS: OnceLock<[Option<&'static str>; SIGN_KEYS.len()]> = OnceLock::new();
+
+/// Has the prompts name punctuation keys as the player's keyboard prints them. `character` is what Windows says of a virtual key
+/// (`MapVirtualKeyW` to a character). Called before the hook is placed; `false` when given already.
+pub fn use_printed_signs(character: impl Fn(u8) -> u32) -> bool {
+    PRINTED_SIGNS.set(SIGN_KEYS.map(|key| Some(&*String::leak(printed_sign(character(key))?.into())))).is_ok()
+}
+
+/// The sign in Windows' answer: 0 is none, and the highest bit says that the key waits for the next one (´ and ^ on many keyboards).
+fn printed_sign(answer: u32) -> Option<char> {
+    let sign = char::from_u32(answer & 0xFFFF).filter(|c| !c.is_control() && !c.is_whitespace())?;
+    let mut large = sign.to_uppercase();
+    Some(large.next().filter(|_| large.next().is_none()).unwrap_or(sign))
+}
+
+/// How high a capital letter stands, in ems. A sign keeps its size and its place beside one: a full stop drawn as large as its key allows is a block,
+/// and a comma in the middle of its key an apostrophe.
+const CAPITAL_EMS: f64 = 0.7;
+
+fn is_sign(keys: &[&str]) -> bool {
+    let [key] = keys else { return false };
+    let mut all = key.chars();
+    let sign = |c: char| !c.is_alphanumeric() && (c.is_ascii() || matches!(c, '\u{A1}'..='\u{BF}' | '\u{2C6}'..='\u{2DD}'));
+    all.next().is_some_and(sign) && all.next().is_none()
 }
 
 /// The letter the player's keyboard prints where the US layout has each of A to Z, for
@@ -278,10 +335,13 @@ const DRIVE_SOURCES: [u8; 6] = [4, 10, 6, 9, 11, 12];
 pub const LITERAL_A_SLOT: PadControl = PadControl::Y;
 const LITERAL_A_ICON: u32 = PAD_ICONS[4];
 const A_ICON: u32 = PAD_ICONS[6];
-const FOOT_LOOK: usize = 3;
+const FOOT_LOOK: usize = LOOKS.len();
 const DRIVE_LOOK: usize = FOOT_LOOK + FOOT_SOURCES.len() - 1;
 const LITERAL_LOOK: usize = DRIVE_LOOK + DRIVE_SOURCES.len();
-const _: () = assert!(FOOT_SOURCES[FOOT_SOURCES.len() - 1] == DRIVE_SOURCES[0] && LITERAL_LOOK - 2 <= 15);
+const _: () = assert!(
+    FOOT_SOURCES[FOOT_SOURCES.len() - 1] == DRIVE_SOURCES[0]
+        && LITERAL_LOOK - (LOOKS.len() - 1) <= 15
+);
 
 pub fn use_driving_keys(keys: Vec<(PadControl, Vec<u8>)>) {
     let _ = DRIVING_KEYS.set(keys);
@@ -320,19 +380,19 @@ impl KeyCapLayout {
             };
             let shift = to * 4;
             // Zero means the original label, including any ambiguous
-            // destination. Codes 1..=15 select looks 3..=17.
+            // destination. Codes 1..=15 select looks 4..=18.
             if seen & (1 << to) != 0 {
                 result &= !(15 << shift);
             } else {
                 seen |= 1 << to;
-                result |= ((first_look + i - 2) as u64) << shift;
+                result |= ((first_look + i - (LOOKS.len() - 1)) as u64) << shift;
             }
         }
         // An explicit action wins, even when multiple actions share a button
         // and the inverse deliberately keeps its original label.
         for &to in literal {
             if to < 16 && seen & (1 << to) == 0 {
-                result |= ((LITERAL_LOOK - 2) as u64) << (to * 4);
+                result |= ((LITERAL_LOOK - (LOOKS.len() - 1)) as u64) << (to * 4);
             }
         }
         Self(result)
@@ -351,14 +411,14 @@ impl KeyCapLayout {
     fn marker(self, source: u8) -> usize {
         let code = self.code(source);
         if code != 0 {
-            return code + 2;
+            return code + LOOKS.len() - 1;
         }
         // A partial layout can route X to A with no replacement for X
         // (#1147, #1171). Don't also show Space on X when that key now
         // presses A. Keep the title's button picture until a route exists.
         if self.0 != 0
             && let Some(i) = FOOT_SOURCES.iter().position(|&from| from == source)
-            && (0..16).any(|to| self.code(to) == FOOT_LOOK + i - 2)
+            && (0..16).any(|to| self.code(to) == FOOT_LOOK + i - (LOOKS.len() - 1))
         {
             return 0;
         }
@@ -498,7 +558,10 @@ fn label(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
             })
     };
     let widths: Vec<(f64, f64)> = placed.iter().map(|row| extent(row, 0)).collect();
-    let heights: Vec<(f64, f64)> = placed.iter().map(|row| extent(row, 1)).collect();
+    let mut heights: Vec<(f64, f64)> = placed.iter().map(|row| extent(row, 1)).collect();
+    if is_sign(keys) {
+        heights.iter_mut().for_each(|(high, low)| (*high, *low) = (high.min(-CAPITAL_EMS), low.max(0.0)));
+    }
     let widest = widths
         .iter()
         .map(|(low, high)| high - low)
@@ -735,11 +798,17 @@ pub(crate) fn alternate_platform(style: Option<Style>) -> &'static [u8] {
         None => b"platform_xbox",
         Some(Style::KeyCaps) => b"platform_keys",
         Some(Style::PlayStation) => b"platform_ps5x",
+        Some(Style::Nintendo) => b"platform_nswx",
     }
 }
 
 /// The looks in the order of [`LOOK_MARKERS`].
-pub(crate) const LOOKS: [Option<Style>; 3] = [None, Some(Style::KeyCaps), Some(Style::PlayStation)];
+pub(crate) const LOOKS: [Option<Style>; 4] = [
+    None,
+    Some(Style::KeyCaps),
+    Some(Style::PlayStation),
+    Some(Style::Nintendo),
+];
 
 /// The package prefix of the live icon classes, which show every look and
 /// keep showing the one picked now.
@@ -749,12 +818,13 @@ pub(crate) const LIVE_PLATFORM: &[u8] = b"platform_live";
 /// with the marker of the look picked now ([`LOOK_MARKERS`]).
 pub(crate) const LOOK_PROBE: &[u8] = b"leonida_native_look.Current";
 
-/// Three standard looks plus the current on-foot and driving key caps.
+/// Four standard looks plus the current on-foot and driving key caps.
 pub(crate) const LOOK_MARKERS: [&[u8]; LITERAL_LOOK + 1] = [
     b"leonida_native_look.L0", b"leonida_native_look.L1", b"leonida_native_look.L2", b"leonida_native_look.L3", b"leonida_native_look.L4",
     b"leonida_native_look.L5", b"leonida_native_look.L6", b"leonida_native_look.L7", b"leonida_native_look.L8", b"leonida_native_look.L9",
     b"leonida_native_look.L10", b"leonida_native_look.L11", b"leonida_native_look.L12", b"leonida_native_look.L13",
     b"leonida_native_look.L14", b"leonida_native_look.L15", b"leonida_native_look.L16", b"leonida_native_look.L17",
+    b"leonida_native_look.L18",
 ];
 
 const CAP_PROBE: &[u8] = b"leonida_native_look.Cap";
@@ -813,9 +883,9 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, Vec<Vec<u8>>)]) -> Option<()> {
         };
         abc.class(marker, &object, constructor, &[], Vec::new())?;
     }
-    // Most icons retain their original three children. Only the small
+    // Most icons retain their original controller children. Only the small
     // group with alternate key caps needs the rest. No glyph work per frame.
-    for (count, base_name) in [(3, LIVE_BASE), (LOOK_MARKERS.len(), &b"leonida_native_live.GameplayIcon"[..])] {
+    for (count, base_name) in [(LOOKS.len(), LIVE_BASE), (LOOK_MARKERS.len(), &b"leonida_native_live.GameplayIcon"[..])] {
         if !numbers.iter().any(|(_, classes)| classes.len() == count) {
             continue;
         }
@@ -934,7 +1004,7 @@ fn live_base(
             let class = abc.class_name(class)?;
             code = code.getlex(class);
         }
-        let probe = if count == 3 { abc.string(LOOK_PROBE) } else { abc.string(&cap_probe(*number)?) };
+        let probe = if count == LOOKS.len() { abc.string(LOOK_PROBE) } else { abc.string(&cap_probe(*number)?) };
         code = code.pushstring(probe).constructsuper(count as u32 + 1).returnvoid();
         let constructor = Body {
             parameters: 0,
@@ -1639,6 +1709,52 @@ mod tests {
         assert_eq!(key_label(b'Q'), Some("Q"));
         assert_eq!(key_label(0x70), Some("F1"));
         assert_eq!(key_label(0xFF), None);
+    }
+
+    #[test]
+    fn punctuation_keys_show_their_own_labels_not_the_pad_buttons() {
+        use super::labels_for;
+
+        let bound = vec![
+            (PadControl::Y, vec![0xBE]),
+            (PadControl::B, vec![0xBF]),
+        ];
+        assert_eq!(key_label(0xBE), Some("."));
+        assert_eq!(key_label(0xBF), Some("/"));
+        assert_eq!(
+            labels_for(Some(&bound), &[PadControl::Y, PadControl::B]),
+            Some(vec![".", "/"])
+        );
+        for (virtual_key, label) in [
+            (0xBA, ";"),
+            (0xBB, "="),
+            (0xBC, ","),
+            (0xBD, "-"),
+            (0xC0, "`"),
+            (0xDB, "["),
+            (0xDC, "\\"),
+            (0xDD, "]"),
+            (0xDE, "'"),
+        ] {
+            assert_eq!(key_label(virtual_key), Some(label));
+        }
+    }
+
+    #[test]
+    fn a_sign_is_named_as_the_players_keyboard_prints_it() {
+        use super::{SIGN_KEYS, is_sign, printed_sign, us_sign};
+
+        // German: a letter of its own, a sign that waits for the next key, and one that stays.
+        assert_eq!(printed_sign(0xFC), Some('\u{DC}'));
+        assert_eq!(printed_sign(0x8000_005E), Some('^'));
+        assert_eq!(printed_sign(u32::from(b'-')), Some('-'));
+        // (Two letters when it is large: it stays small.)
+        assert_eq!(printed_sign(0xDF), Some('\u{DF}'));
+        assert_eq!((printed_sign(0), printed_sign(0x20), printed_sign(0x1B)), (None, None, None));
+        // Every key of the list has a name on a US keyboard, but the one that has none there.
+        assert!(SIGN_KEYS.iter().all(|&key| us_sign(key).is_some() == (key != 0xDF) && key_label(key) == us_sign(key)));
+        assert!(is_sign(&["."]) && is_sign(&["\u{B4}"]));
+        assert!(!is_sign(&["Q"]) && !is_sign(&["\u{DC}"]) && !is_sign(&["\u{2190}"]) && !is_sign(&["Num2"]) && !is_sign(&[".", "/"]));
     }
 
     #[test]

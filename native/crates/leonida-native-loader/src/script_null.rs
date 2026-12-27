@@ -1,4 +1,4 @@
-//! A script's method call on an object that is gone (build 1.0.2.1), answered "no" instead of
+//! A script's method call on an object that is gone (build b99f876b), answered "no" instead of
 //! ending the game. On by default, `LEONIDA_NATIVE_SCRIPT_NULL=0` leaves the crash.
 //!
 //! The title's script interpreter reads a called object's class at `+0x3de5cea` without looking

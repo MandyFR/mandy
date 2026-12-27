@@ -633,6 +633,15 @@ fn kinds_line(used: [u64; KINDS], shares: [u64; KINDS], size: f32) -> String {
     format!("textures have {} of {} MiB and {:.0} % of their size{over}", used[TEXTURES] >> 20, shares[TEXTURES] >> 20, size * 100.0)
 }
 
+/// What the pool is full of, while lists are refused: the engine waits with whatever comes close until something else has gone.
+fn full_line(refused: u64, used: [u64; KINDS]) -> String {
+    if refused == 0 {
+        return String::new();
+    }
+    let kinds: Vec<_> = used.iter().map(|bytes| (bytes >> 20).to_string()).collect();
+    format!("; the pool is full: the ten kinds have {} MiB of it ({})", used.iter().sum::<u64>() >> 20, kinds.join(", "))
+}
+
 /// The engine wants the memory of a list. (What it passes first are the console's orders for its page tables.)
 extern "system" fn hand_out(_orders: usize, list: *mut u8) -> bool {
     let Some(mut pool) = pool() else { return false };
@@ -689,7 +698,8 @@ pub(super) fn line() -> String {
     let figures = |rva| of_kinds(rva).map(|figure| figure.load(Relaxed));
     // SAFETY: a number of the engine's, which one of its threads writes.
     let size = f32::from_bits(unsafe { AtomicU32::from_ptr((super::base() + place::SIZE) as *mut u32) }.load(Relaxed));
-    let kinds = kinds_line(figures(place::OF_KINDS), figures(place::SHARES), size);
+    let used = figures(place::OF_KINDS);
+    let kinds = kinds_line(used, figures(place::SHARES), size) + &full_line(counts.over_budget, used);
     let mb = |bytes: &AtomicU64| bytes.load(Relaxed) >> 20;
     format!(
         "streamed memory: {} of {} MiB in use, {} at the most, {} MiB more kept; since the last line {} lists out, {} back, {} refused for the budget and {} for want \
@@ -712,7 +722,7 @@ pub(super) unsafe fn install(base: usize, asked: Asked) -> Result<(), String> {
     let _ = ASKED.set(asked);
     let replace = |what: &str, rva: usize, entry: &[u8], ours: usize| {
         // SAFETY: a function of the build's, compared with how it begins, and ours takes what it takes.
-        unsafe { leonida_native_loader::replace(base + rva, entry, ours) }.map_err(|e| format!("the pool of what is streamed, {what} at +{rva:x}: {e}"))
+        unsafe { super::take(&format!("the pool of what is streamed, {what}"), base, rva, entry, ours) }
     };
     replace("its beginning", 0x1E6_C110, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], begin as *const () as usize)?;
     replace("a list out", 0x14_C640, &[0x41, 0x56, 0x56, 0x57, 0x53], hand_out as *const () as usize)?;

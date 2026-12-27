@@ -88,7 +88,7 @@ pub(super) struct Triggers {
 }
 
 /// Real adaptive-trigger & lightbar presets as the title's PlayStation version sets them
-/// (its control settings), for the 1.0.2.1 build.
+/// (its control settings), for the b99f876b build.
 pub(super) mod title_presets {
     use super::{Trigger, encode_multi_position};
 
@@ -388,6 +388,37 @@ pub(super) fn triggers() -> Triggers {
     with_stiffness(raw, scaled, stiffness)
 }
 
+/// Whether the touchpads of a Steam Controller play what the triggers of a DualSense would.
+fn touchpads_play() -> bool {
+    leonida_native_grips::has_pad() && super::options::on(ControllerOption::GripHaptics) && matches!(trigger_setting(), TriggerSetting::Auto | TriggerSetting::ForceOn) && hooks_enabled()
+}
+
+/// The vibration of the triggers' effects at how far each is pressed (0 to 1), for them.
+pub(super) fn touchpad_vibration(pressed: [f32; 2]) -> [Option<leonida_native_grips::TriggerVibration>; 2] {
+    if !touchpads_play() || !crate::frame::focused() || RELEASING.load(std::sync::atomic::Ordering::Acquire) || !crate::Feedback::current().enabled() {
+        return [None; 2];
+    }
+    let (left, right) = side_intensities(trigger_intensity());
+    let raw = lock_triggers(&HOOKED);
+    [
+        vibration_at(super::ps5_trigger::scale_encoded(raw.left, left), pressed[0]),
+        vibration_at(super::ps5_trigger::scale_encoded(raw.right, right), pressed[1]),
+    ]
+}
+
+/// A resistance is nothing a touchpad can do.
+fn vibration_at(effect: Trigger, pressed: f32) -> Option<leonida_native_grips::TriggerVibration> {
+    if effect[0] != 0x26 || effect[9] == 0 || pressed <= 0.0 {
+        return None;
+    }
+    let zone = ((pressed * 10.0) as u32).min(9);
+    if u16::from_le_bytes([effect[1], effect[2]]) & (1 << zone) == 0 {
+        return None;
+    }
+    let strengths = u32::from_le_bytes([effect[3], effect[4], effect[5], effect[6]]);
+    Some(leonida_native_grips::TriggerVibration { frequency: effect[9], amplitude: ((strengths >> (3 * zone)) & 7) as u8 + 1 })
+}
+
 /// Each trigger's strength: Trigger Strength (`main`) unless the trigger's
 /// own is chosen for where the player is. The seat is read only when one of
 /// the four is chosen, so with none chosen this is as before.
@@ -564,7 +595,7 @@ impl Told {
     }
 }
 
-/// Where the title's `pad` class apply lives in the 1.0.2.1 image, and the
+/// Where the title's `pad` class apply lives in the b99f876b image, and the
 /// vtable slot that holds it (also the base vtable's slot 22).
 const APPLY_RVA: usize = 0xc16250;
 const APPLY_SLOT_RVA: usize = 0x65f1cf0;
@@ -776,7 +807,7 @@ unsafe extern "system" fn apply_hook(
         unsafe { std::mem::transmute(original) };
     // SAFETY: forwarded from the title's call.
     let result = unsafe { original(pad, list) };
-    if enabled() && !RELEASING.load(Ordering::Acquire) {
+    if (enabled() || touchpads_play()) && !RELEASING.load(Ordering::Acquire) {
         // SAFETY: the list is the title's, and `capture` checks every pointer.
         unsafe { capture(IMAGE.load(Ordering::Acquire), list, feedback) };
     }
@@ -2891,6 +2922,18 @@ mod host {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_touchpad_plays_a_triggers_vibration_where_that_is() {
+        use super::super::ps5_trigger::{Trigger, encode};
+        use super::{effect_off, vibration_at, zone_effect};
+        let vibration = encode(Trigger::Vibration { position: 4, amplitude: 5, frequency: 57 }).unwrap();
+        let resistance = encode(Trigger::Feedback { position: 4, strength: 8 }).unwrap();
+        let plays = leonida_native_grips::TriggerVibration { frequency: 57, amplitude: 5 };
+        assert_eq!([0.39, 0.4, 1.0].map(|at| vibration_at(vibration, at)), [None, Some(plays), Some(plays)]);
+        assert_eq!([resistance, effect_off(), zone_effect(0x26, 7, 0)].map(|e| vibration_at(e, 0.7)), [None; 3]);
+        assert_eq!(vibration_at(zone_effect(0x26, 7, 57), 0.0), None);
+    }
+
     #[test]
     fn a_playstation_pad_is_found_by_its_device_path() {
         use super::{Sony, in_path};

@@ -250,6 +250,9 @@ fn the_log_says_what_there_is_of_textures_and_who_is_over_the_budget() {
     assert_eq!(kinds_line(used, shares, 0.75), "textures have 490 of 691 MiB and 75 % of their size");
     used[4] = 120 << 20;
     assert_eq!(kinds_line(used, shares, 1.0), "textures have 490 of 691 MiB and 100 % of their size, over their budget: kind 4 has 120 of 100 MiB");
+    // What the pool is full of is said only while somebody is refused.
+    assert_eq!(full_line(0, used), "");
+    assert_eq!(full_line(3, used), "; the pool is full: the ten kinds have 610 MiB of it (490, 0, 0, 0, 120, 0, 0, 0, 0, 0)");
 }
 
 /// Lists of all kinds come and go in any order: nobody has what somebody else has, and in the end nothing is in use.

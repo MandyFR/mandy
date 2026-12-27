@@ -421,7 +421,9 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
 /// the game: [`Programs::keep`](super::programs::Programs::keep).)
 fn depends(places: &Places) -> Vec<PathBuf> {
     let own = own_list(places);
-    std::iter::once(places.programs.clone()).chain(known(places).into_iter().filter(|list| *list != own)).collect()
+    // (Named only where it is: nobody without mods looks through everything again for it.)
+    let more = Some(places.more()).filter(|more| more.is_file());
+    std::iter::once(places.programs.clone()).chain(more).chain(known(places).into_iter().filter(|list| *list != own)).collect()
 }
 
 /// This PC's own list ([`super::met`]).
@@ -606,7 +608,7 @@ pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String>
     let (compiled, _, drawn) = kept(device, graphics, folder(places).as_deref());
     let compiled = compiled.ok_or("PC renderer: pipelines cannot be kept")?;
     let finished = finished(device, folder(places).as_deref());
-    let pack = Pack::open(&places.programs)?.with_others(std::env::var_os("LEONIDA_NATIVE_RENDER_SWAP").map(Into::into));
+    let pack = Pack::open(&places.programs)?.with_others(std::env::var_os("LEONIDA_NATIVE_RENDER_SWAP").map(Into::into)).with_more(&places.more());
     pack.read_ahead();
     let pack = Arc::new(pack);
     let broken = known_broken(device, folder(places).as_deref());

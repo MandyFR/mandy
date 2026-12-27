@@ -410,7 +410,7 @@ mod tests {
             lacking.extend(start.values.iter().filter(|(word, _)| !there(word)).map(|(word, _)| format!("+{}={word}", start.key)));
         }
         lacking.sort();
-        let known = ["resolution=3840x1080", "resolution=5120x2160"];
+        let known = ["resolution=3840x1080"];
         assert_eq!(lacking, known);
     }
 
@@ -469,10 +469,10 @@ mod tests {
         }
         let there = |(key, values): &(&str, &[&str])| SETTINGS.iter().any(|d| d.key == *key && values.iter().all(|v| d.choices.iter().any(|c| c.text == *v)));
         assert!(native::USUAL_LACKS.iter().all(there));
-        let set = "upscaler = xess\nupscaler_mode = quality\ncolor_cine = 0.5\nneural_rendering = default\ntrainer = on\nresolution = 5120x2160\nultimate_edition = on\n";
+        let set = "upscaler = xess\nupscaler_mode = quality\ncolor_cine = 0.5\nneural_rendering = default\ntrainer = on\nresolution = 3840x1080\nultimate_edition = on\n";
         let mut said = lacking(set);
         said.sort();
-        assert_eq!(said, ["resolution = 5120x2160", "ultimate_edition = on"]);
+        assert_eq!(said, ["resolution = 3840x1080", "ultimate_edition = on"]);
     }
 
     #[test]

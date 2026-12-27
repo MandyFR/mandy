@@ -43,6 +43,8 @@ mod glass_smudge;
 /// The raw forms of the programs that begin and leave out rays, a child module likewise.
 #[path = "lower/raw_rays.rs"]
 pub(super) mod raw_rays;
+#[path = "lower/raw_light.rs"]
+mod raw_light;
 #[cfg(test)]
 #[path = "fastfp_tests.rs"]
 mod fastfp_tests;
@@ -129,6 +131,9 @@ enum Stop {
     /// and those of the first where each console wave can answer for itself
     /// ([`Lower::gone`]).
     Ask(Vec<usize>, Vec<usize>, Vec<usize>),
+    /// Branches (by block) on what each host wave of a console wave loaded for itself, with a
+    /// meeting of the two behind them: redo with one answer for both ([`steered`]).
+    Agree(HashSet<usize>),
     Fail(ShaderError),
 }
 
@@ -178,10 +183,12 @@ fn lower_with_settings(parts: &Parts, settings: LowerSettings) -> Result<Lowered
     let fixed = Fixed::new(parts);
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let mut agree: HashSet<usize> = HashSet::new();
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
         let mut lower = Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise);
+        lower.agree = agree.clone();
         lower.ray_budget_mask = settings.ray_budget_mask;
         lower.probe_history = settings.probe_history;
         lower.rr_packed_word = settings.rr_packed_word;
@@ -226,6 +233,8 @@ fn lower_with_settings(parts: &Parts, settings: LowerSettings) -> Result<Lowered
                     });
                 }
             }
+            // (each time with more of them, and there are only so many branches)
+            Err(Stop::Agree(more)) => agree.extend(more),
             Err(Stop::Fail(e)) => return Err(e),
         }
     }
@@ -915,6 +924,9 @@ struct Lower<'a> {
     /// The branches of `ask` where each console wave of the group answers for itself
     /// ([`Self::gone`]).
     wavewise: &'a HashSet<usize>,
+    /// The branches (by block) both host waves of a console wave take by one answer
+    /// ([`steered`], [`Self::agree_at`]).
+    agree: HashSet<usize>,
     /// The first of the LDS dwords the host waves of a group answer through, one each.
     gone_slot: Option<u32>,
     /// This thread's dword of those (made in the entry block).
@@ -1525,6 +1537,60 @@ fn need(block: usize) {
             n.push(block);
         }
     });
+}
+
+/// The branches (by block) on a scalar loaded from memory with a block of `meets` behind them, where the
+/// two host waves of a console wave meet. The console loads such a scalar once for the wave. Here
+/// each half loads it for itself, and memory that is written meanwhile can give them two numbers: the
+/// title's processor fills one of two lists of lights while the card may still read the other. Then one
+/// half goes to the meeting and the other does not, and the card waits for good. What came through a
+/// vector register from memory, or is made of a lane mask, was given to both already.
+fn steered(p: &Program, st: &Structured, all: &[bool], meets: &[usize]) -> HashSet<usize> {
+    let mask = |v: &Value| st.masks.contains_key(v) || st.highs.contains_key(v) || st.scc_some.contains_key(v);
+    let mut loaded: HashSet<Value> = HashSet::new();
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    loop {
+        let before = loaded.len();
+        for &b in &order {
+            let block = &p.blocks[b];
+            for phi in &block.phis {
+                if phi.args.iter().any(|a| loaded.contains(a)) {
+                    loaded.insert(phi.value);
+                }
+            }
+            for inst in &block.insts {
+                let name = inst.name();
+                let from = name.starts_with("s_load_") || name.starts_with("s_buffer_load_");
+                let vector_memory = matches!(
+                    inst.fields,
+                    Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. } | Fields::Ds { .. }
+                );
+                if from || !vector_memory && inst.reads.iter().any(|r| loaded.contains(&r.1) && !mask(&r.1)) {
+                    loaded.extend(inst.writes.iter().map(|w| w.1));
+                }
+            }
+        }
+        if loaded.len() == before {
+            break;
+        }
+    }
+    let mut out = HashSet::new();
+    for (b, region) in branch_regions(st, true).unwrap_or_default() {
+        let LaneExit::Branch { when, .. } = st.exits[b] else { continue };
+        // (its own block is behind it as well where the branch goes round a loop)
+        let round = || p.blocks[b].preds.iter().any(|&q| q == b || region[q]);
+        let met = meets.iter().any(|&m| region[m]) || meets.contains(&b) && round();
+        if st.wide.contains(&b) || !all.get(b).copied().unwrap_or(false) || !met {
+            continue;
+        }
+        let atoms = st.bools.support(when);
+        if atoms.iter().all(|a| matches!(a, Atom::Uniform(_)))
+            && atoms.iter().any(|a| a.values().any(|v| loaded.contains(&v) && !mask(&v)))
+        {
+            out.insert(b);
+        }
+    }
+    out
 }
 
 /// VGPR values that are the same in every lane holding them (`all` is [`all_lane_blocks`]):
@@ -2789,6 +2855,10 @@ thread_local! {
     static CONSOLE_BRANCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves`].
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_typed_counts`].
+    static TYPED_COUNTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_agreed_branches`].
+    static AGREED_BRANCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_idle_lds_reads`].
     static IDLE_LDS_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
@@ -2862,6 +2932,31 @@ pub fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
     IDLE_LDS_READS.set(on || was);
     let r = f();
     IDLE_LDS_READS.set(was);
+    r
+}
+
+/// Runs `f` with (`on`) the atomics through a table's buffer view that the program also reads
+/// or writes by the view's format made as those through a view it picks from the heap are
+/// (`Lower::buffer`): typed ones where the host's view is one of 32-bit integers. The title
+/// counts so in `RWBuffer<uint>`s: the format access says that the view is typed, and a raw
+/// atomic through a typed view is not defined. For the programs the caller names (the maker of
+/// the pack), so that every other program is lowered as before.
+pub fn with_typed_counts<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = TYPED_COUNTS.get();
+    TYPED_COUNTS.set(on || was);
+    let r = f();
+    TYPED_COUNTS.set(was);
+    r
+}
+
+/// Runs `f` with (`on`) one answer for both host waves of a console wave at the branches that hang on
+/// memory and have a meeting of the two behind them ([`steered`]). For the programs the caller names
+/// (the maker of the pack), so that every other program is lowered as before.
+pub fn with_agreed_branches<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = AGREED_BRANCHES.get();
+    AGREED_BRANCHES.set(on || was);
+    let r = f();
+    AGREED_BRANCHES.set(was);
     r
 }
 
@@ -3660,6 +3755,7 @@ impl<'a> Lower<'a> {
             ask,
             together,
             wavewise,
+            agree: HashSet::new(),
             ray_budget_mask: false,
             probe_history: false,
             probe_taps: None,
@@ -4362,7 +4458,9 @@ impl<'a> Lower<'a> {
             let mut i = 0;
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
+                self.light_before(b, i)?;
                 self.inst(b, i)?;
+                self.light_after(b, i)?;
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     self.close_span();
@@ -4405,6 +4503,15 @@ impl<'a> Lower<'a> {
             return Err(unsupported(0, "a join made after the joins were filled"));
         }
         self.raw.whole()?;
+        if AGREED_BRANCHES.get()
+            && !self.local
+            && let Some((_, false, all)) = &self.exchange
+        {
+            let more = steered(p, self.x.st, all, &self.meets);
+            if !more.is_subset(&self.agree) {
+                return Err(Stop::Agree(more));
+            }
+        }
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
@@ -6405,6 +6512,36 @@ impl<'a> Lower<'a> {
         // the slots are written again only after every thread read them
         self.group_sync(at);
         got
+    }
+
+    /// The lower half's `bit` (the same in all lanes of a host wave), for both halves.
+    fn lower_half_says(&mut self, bit: V) -> V {
+        let (one, z) = (self.s.m.i32(1), self.s.m.i32(0));
+        let mine = self.s.m.select(self.cur, bit, one, z);
+        let (lo, _) = self.exchange_halves(self.cur, mine);
+        self.s.m.cmp(self.cur, pred::NE, lo, z)
+    }
+
+    /// One answer for both halves at the branch closing IR block `b` ([`steered`]): each SCC it tests that is made in the
+    /// block is the lower half's from here on, also for what is behind the branch. Whether that was all it tests; else the
+    /// branch's own condition is to be given.
+    fn agree_at(&mut self, b: usize, when: Bool) -> bool {
+        let mut whole = true;
+        for atom in self.x.st.bools.support(when) {
+            match atom {
+                Atom::Uniform(scc) if self.def_block.get(&scc) == Some(&b) && !self.phi_at.contains_key(&scc) => {
+                    match self.vals.get(&scc) {
+                        Some(&Val::Bit(x)) => {
+                            let said = self.lower_half_says(x);
+                            self.vals.insert(scc, Val::Bit(said));
+                        }
+                        _ => whole = false,
+                    }
+                }
+                _ => whole = false,
+            }
+        }
+        whole
     }
 
     /// The first of the two exchange dwords of this thread's console wave (made in the entry
@@ -11083,9 +11220,12 @@ impl<'a> Lower<'a> {
     /// [`Self::slot_stride`] reads the host's table (`None`: a view the
     /// program does not pick from the heap).
     fn integer_view(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
-        let Some(word) = self.slot_word(src)? else {
-            return Ok(None);
-        };
+        let word = self.slot_word(src)?;
+        Ok(word.map(|word| self.integer_kind(word)))
+    }
+
+    /// [`Self::integer_view`] of the host's dword for a view.
+    fn integer_kind(&mut self, word: V) -> (V, V) {
         let c = self.cur;
         let zero = self.s.m.i32(0);
         let [int, signed] = [super::shader::VIEW_INTEGER, super::shader::VIEW_SIGNED].map(|bit| {
@@ -11093,14 +11233,14 @@ impl<'a> Lower<'a> {
             let x = self.s.m.bin(c, Bin::And, word, bit);
             self.s.m.cmp(c, pred::NE, x, zero)
         });
-        Ok(Some((int, signed)))
+        (int, signed)
     }
 
     /// The host's dword for the buffer view `src` names, if the program
     /// picks it from the view heap: its stride and kind
     /// ([`super::shader::SLOT_STRIDES`]), in the current block.
     fn slot_word(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        let Source::Loaded { load, first } = src else {
+        let Source::Loaded { load, .. } = src else {
             return Ok(None);
         };
         let heap = self
@@ -11108,9 +11248,14 @@ impl<'a> Lower<'a> {
             .get(load)
             .and_then(|a| self.x.native.layout.get(a.param))
             .is_some_and(|p| p.root == RootType::ResourceHeap);
-        if !heap {
+        if heap { self.word_of_slot(src) } else { Ok(None) }
+    }
+
+    /// [`Self::slot_word`] for a view from a table as well.
+    fn word_of_slot(&mut self, src: &Source) -> Result<Option<V>, Why> {
+        let Source::Loaded { load, first } = src else {
             return Ok(None);
-        }
+        };
         let key = (self.cur, *load, *first);
         if let Some(&v) = self.strides.get(&key) {
             return Ok(Some(v));
@@ -16004,7 +16149,22 @@ impl<'a> Lower<'a> {
             // In Descriptor: TypedBuffer"). Through such a view the atomic
             // is a typed one at the element, the byte over 4; through any
             // other it stays raw.
-            let typed_view = match (heap_stride, self.integer_view(src)?) {
+            // (A table's view the program also reaches by its format is
+            // such a typed one too: [`with_typed_counts`].)
+            let table_word = if heap_stride.is_none() && TYPED_COUNTS.get() && self.reached_by_format(src) {
+                self.word_of_slot(src)?
+            } else {
+                None
+            };
+            let marked = match table_word {
+                Some(word) => {
+                    let bits = self.s.m.i32(super::shader::VIEW_STRIDE_BITS);
+                    let stride = self.s.m.bin(c, Bin::And, word, bits);
+                    (Some(stride), Some(self.integer_kind(word)))
+                }
+                None => (heap_stride, self.integer_view(src)?),
+            };
+            let typed_view = match marked {
                 (Some(stride), Some((int, signed))) => {
                     let four = self.s.m.i32(4);
                     let by_four = self.s.m.cmp(c, pred::EQ, stride, four);
@@ -16618,6 +16778,7 @@ impl<'a> Lower<'a> {
                 taken,
                 not_taken,
             } => {
+                let answer = self.agree.contains(&b) && !self.agree_at(b, when);
                 // A negated condition branches the other way round.
                 let (cond, taken, not_taken) = match self.x.st.bools.node(when) {
                     _ if self.x.st.wide.contains(&b) => {
@@ -16637,6 +16798,7 @@ impl<'a> Lower<'a> {
                         (c, taken, not_taken)
                     }
                 };
+                let cond = if answer { self.lower_half_says(cond) } else { cond };
                 // Behind a branch a stripped form left out, a wave with no lane left takes
                 // the way out of the loop (`ir::ways`), whatever the branch tests. Only in
                 // the loops of the region: one around the branch itself goes on.

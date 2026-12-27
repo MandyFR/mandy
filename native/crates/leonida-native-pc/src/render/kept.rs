@@ -227,6 +227,36 @@ mod tests {
     use super::*;
     use crate::render::testgpu::Gpu;
 
+    /// In a long game all second addresses are given to somebody. The constants that get none are copied, and the copies need low addresses too:
+    /// without any they were read back from the card for every draw.
+    #[test]
+    fn there_is_room_for_copies_when_no_second_address_is_left() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("the space"));
+        let kept = Kept::new(space.clone());
+        let (from, each, count) = (7u64 << 30, 65536u64, 150u32);
+        space.hold(from, each * u64::from(count)).expect("held");
+        let bytes: Vec<u32> = (0..count).flat_map(|n| vec![n; each as usize / 4]).collect();
+        // SAFETY: our own words.
+        unsafe { space.write(from, bytes.as_ptr().cast(), each * u64::from(count)) }.expect("written");
+        assert!(space.short(from, 256).is_some());
+        space.none_left();
+        assert!(space.short(from, 256).is_some(), "who has one keeps it");
+        for _ in 0..3 {
+            for n in 1..count {
+                let at = from + each * u64::from(n);
+                assert_eq!(space.short(at, 65536), None);
+                // SAFETY: nobody else writes here.
+                let copy = unsafe { kept.get(at, 65536) }.expect("a copy");
+                assert!(copy.1 != 0 && copy.1 < super::super::space::SHORT);
+            }
+            kept.frame();
+        }
+        // Each once, however often it is asked for.
+        assert_eq!((kept.numbers(), locked(&kept.rooms).chunks.len()), ((u64::from(count) - 1, 0, 0), 3));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
     #[test]
     fn a_copy_serves_until_its_memory_is_written_again() {
         let Some(gpu) = Gpu::get() else { return };

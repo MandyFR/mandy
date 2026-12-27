@@ -1,4 +1,4 @@
-//! What a PlayStation controller does beyond buttons, as the player chooses it: rows of the menu, by their names and the words of their values, and the
+//! What a PlayStation controller, and a Steam Controller of 2026, does beyond buttons, as the player chooses it: rows of the menu, by their names and the words of their values, and the
 //! variables that say some of them at the start. Everything here counts at once.
 
 use crate::options::{self, ControllerOption as O};
@@ -45,6 +45,8 @@ const ROWS: &[Row] = &[
     row("ds_swipe_down_hold", None, O::SwipeHoldDown, button),
     row("ds_swipe_left_hold", None, O::SwipeHoldLeft, button),
     row("ds_swipe_right_hold", None, O::SwipeHoldRight, button),
+    row("sc_haptics", None, O::GripHaptics, switch),
+    row("sc_gyro", None, O::GyroAim, percent),
 ];
 
 fn is_one_of(word: &str, words: &[&str]) -> bool {
@@ -121,6 +123,17 @@ fn volume(word: &str) -> Option<Option<f32>> {
         return Some(None);
     }
     word.trim_end_matches('%').trim().parse::<f32>().ok().filter(|n| n.is_finite()).map(|n| Some(60.0 + n.clamp(10.0, 100.0) * 0.4))
+}
+
+/// Of as much as the controller turns.
+fn percent(word: &str) -> Option<Option<f32>> {
+    if is_off(word) {
+        return Some(Some(0.0));
+    }
+    if is_usual(word) {
+        return Some(None);
+    }
+    word.trim_end_matches('%').trim().parse::<f32>().ok().filter(|n| (1.0..=300.0).contains(n)).map(|n| Some(n / 100.0))
 }
 
 fn touchpad(word: &str) -> Option<Option<f32>> {
@@ -237,6 +250,7 @@ mod tests {
         assert_eq!(["off", "low", "max"].map(|w| of("ds_haptics_boost", w)), [Some(None), Some(Some(3.25)), Some(Some(10.0))]);
         assert_eq!(["5", "10", "0", "11"].map(|w| of("ds_touch_speed", w)), [Some(Some(1.0)), Some(Some(3.0)), None, None]);
         assert_eq!(["default", "off", "cross", "touchpad"].map(|w| of("ds_swipe_up", w)), [Some(None), Some(Some(0.0)), Some(Some(1.0)), Some(Some(16.0))]);
+        assert_eq!(["off", "50", "300", "301", "x"].map(|w| of("sc_gyro", w)), [Some(Some(0.0)), Some(Some(0.5)), Some(Some(3.0)), None, None]);
     }
 
     #[test]

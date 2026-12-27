@@ -8,10 +8,11 @@
 //! The library changes the picture's and the place's states by barriers of the older kind. Between those and ours a texture has to be at home, or
 //! Direct3D's debug layer complains: so all of them are given to it, and taken back, by the older kind here ([`old`]). From an earlier port's `fsrfg.rs`
 //! (GPL-3.0-or-later).
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 use super::super::dlssg::For;
-use super::super::generate::{Inputs, Said, View};
+use super::super::generate::{self, Copies, Inputs, Said, View};
+use super::super::passes::{self, Is, Pass};
 use super::*;
 
 /// How many it makes to a frame.
@@ -164,6 +165,68 @@ pub(in super::super) struct Generation {
     size: [u32; 2],
     /// The next frame's number.
     next: AtomicU64,
+    distances: Mutex<Distances>,
+}
+
+/// A frame's depth as the camera of the frame before saw it, which is what the library takes it for (`shaders/earlier_depth.hlsl`): with a frame's
+/// own, the back of a car that drives on is drawn once more on the road that has just come out from under it.
+#[derive(Default)]
+struct Distances {
+    pass: Option<Pass>,
+    /// One for each size there was: a list on its way may still use one of another.
+    depths: Vec<([u32; 2], ID3D12Resource)>,
+    /// None are to be had.
+    broken: bool,
+}
+
+const EARLIER_DEPTH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/earlier_depth.dxil"));
+const EARLIER_DEPTH_WORDS: usize = 22;
+
+/// What the program is told of the way from `view` to the camera before it; none: that is nowhere to be reckoned with.
+fn distance_words(said: &Said, view: &View, earlier: &View) -> Option<[u32; EARLIER_DEPTH_WORDS]> {
+    let to_earlier = generate::single(&view.to(earlier));
+    if !to_earlier.iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    let mut words = [0; EARLIER_DEPTH_WORDS];
+    words.iter_mut().zip(to_earlier.iter().flatten()).for_each(|(w, v)| *w = v.to_bits());
+    words[16..18].copy_from_slice(&said.render);
+    words[18..20].copy_from_slice(&said.vectors_size);
+    words[20..].copy_from_slice(&scale(said).map(f32::to_bits));
+    Some(words)
+}
+
+/// What makes pixels of a movement.
+fn scale(said: &Said) -> [f32; 2] {
+    said.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v })
+}
+
+impl Distances {
+    /// Records it. All is at home, before it and behind it.
+    fn record(&mut self, list: &ID3D12GraphicsCommandList7, copies: &Copies, words: &[u32], render: [u32; 2]) -> Result<ID3D12Resource, String> {
+        let reads = [&copies.depth, &copies.vectors];
+        // SAFETY: plain questions.
+        let descs = reads.map(|t| unsafe { t.GetDesc() });
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a plain question.
+        unsafe { copies.depth.GetDevice(&mut device) }.map_err(crate::d3d::err("the card of a texture"))?;
+        let device = device.ok_or("a texture without a card")?;
+        let size = [descs[0].Width as u32, descs[0].Height];
+        if self.pass.is_none() {
+            self.pass = Some(Pass::new(&device, EARLIER_DEPTH, EARLIER_DEPTH_WORDS as u32, 2, 1)?);
+        }
+        if !self.depths.iter().any(|(of, _)| *of == size) {
+            self.depths.push((size, passes::texture(&device, size, DXGI_FORMAT_R32_FLOAT)?));
+        }
+        let (Some(pass), Some((_, depth))) = (&mut self.pass, self.depths.iter().find(|(of, _)| *of == size)) else { return Err("no texture for it".into()) };
+        let seen = [0, 1].map(|i| Some((reads[i], passes::plain(descs[i].Format))));
+        reads.iter().for_each(|t| passes::turn(list, t, Is::Home, Is::Read));
+        passes::turn(list, depth, Is::Home, Is::Written);
+        pass.run(&device, list, words, &seen, &[(depth, DXGI_FORMAT_R32_FLOAT)], render.map(|n| n.div_ceil(8)));
+        passes::turn(list, depth, Is::Written, Is::Home);
+        reads.iter().for_each(|t| passes::turn(list, t, Is::Read, Is::Home));
+        Ok(depth.clone())
+    }
 }
 
 impl Drop for Generation {
@@ -227,6 +290,8 @@ pub(in super::super) struct Work<'a> {
     pub(in super::super) into: &'a [ID3D12Resource],
     pub(in super::super) inputs: &'a Inputs,
     pub(in super::super) view: &'a View,
+    /// The camera of the frame before; none: this one begins anew.
+    pub(in super::super) earlier: Option<&'a View>,
     /// Since the engine's last frame.
     pub(in super::super) milliseconds: f32,
     pub(in super::super) reset: bool,
@@ -250,7 +315,7 @@ impl Generation {
         if said != 0 || context.is_null() {
             return Err(format!("FSR refuses {of:?}, marks {marks:#x} ({said})"));
         }
-        let made = Generation { library, context: context as usize, format: of.format, size: of.size, next: AtomicU64::new(0) };
+        let made = Generation { library, context: context as usize, format: of.format, size: of.size, next: AtomicU64::new(0), distances: Mutex::default() };
         let (mut provider, mut bytes) = (Provider { header: alone(PROVIDER), id: 0, name: std::ptr::null() }, [0u64; 2]);
         let mut memory = Memory { header: alone(MEMORY), bytes: &mut bytes };
         // SAFETY: the context just made, and places for the answers.
@@ -268,25 +333,40 @@ impl Generation {
     /// # Safety
     /// `list` is open; the textures are at home, where they are left, and live, as does this, until the list has run.
     pub(in super::super) unsafe fn record(&self, list: &ID3D12GraphicsCommandList7, work: &Work) -> Result<(), String> {
+        let earlier = self.distances(list, work);
+        let depth = earlier.as_ref().unwrap_or(&work.inputs.copies.depth);
         let (home, read, written) = (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        let reads = [work.picture, &work.inputs.copies.depth, &work.inputs.copies.vectors];
+        let reads = [work.picture, depth, &work.inputs.copies.vectors];
         let writes: Vec<_> = work.into.iter().collect();
         // SAFETY: the caller's.
         unsafe {
             old(list, &reads, home, read);
             old(list, &writes, home, written);
-            let done = self.calls(list, work);
+            let done = self.calls(list, work, depth);
             old(list, &writes, written, home);
             old(list, &reads, read, home);
             done
         }
     }
 
+    /// Records the frame's depth as it was for the camera before, at home. None: there was none, or no such depth is to be had.
+    fn distances(&self, list: &ID3D12GraphicsCommandList7, work: &Work) -> Option<ID3D12Resource> {
+        let (said, copies) = (&work.inputs.said, &work.inputs.copies);
+        let words = distance_words(said, work.view, work.earlier.filter(|_| !work.reset)?)?;
+        let mut distances = self.distances.lock().unwrap_or_else(|e| e.into_inner());
+        if distances.broken {
+            return None;
+        }
+        let made = distances.record(list, copies, &words, said.render);
+        distances.broken = made.is_err();
+        made.inspect_err(|why| tracing::warn!("frame generation: FSR gets each frame's depth as it is from now on: {why}")).ok()
+    }
+
     /// The three calls.
     ///
     /// # Safety
     /// As [`Self::record`], but what the library reads is there for compute programs to read, and what it writes for them to write.
-    unsafe fn calls(&self, list: &ID3D12GraphicsCommandList7, work: &Work) -> Result<(), String> {
+    unsafe fn calls(&self, list: &ID3D12GraphicsCommandList7, work: &Work, depth: &ID3D12Resource) -> Result<(), String> {
         let (said, copies) = (&work.inputs.said, &work.inputs.copies);
         let frame = self.next.fetch_add(1, Relaxed);
         let part = part(self.size);
@@ -315,14 +395,14 @@ impl Generation {
             list: list.as_raw(),
             render: said.render,
             jitter: said.jitter,
-            vectors_scale: said.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v }),
+            vectors_scale: scale(said),
             milliseconds: work.milliseconds,
             reset: work.reset,
             planes: said.planes,
             fov: said.fov,
             // (The library's own.)
             meters: 0.0,
-            depth: describe(&copies.depth, READ),
+            depth: describe(depth, READ),
             vectors: describe(&copies.vectors, READ),
             at,
             up,

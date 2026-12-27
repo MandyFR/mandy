@@ -267,6 +267,7 @@ pub const USER_POSTFX_STRIPS: u32 = 0x10f;
 /// view `t<n>` of [`TABLE_SPACE`] bits `2 * (15 - n)`, and `u<n>` there bits `2 * (15 - b - n)`
 /// with b [`super::Tables::unordered_shift_base`].
 pub const USER_RAW_SHIFTS: u32 = 0x110;
+pub const USER_FRAMES: u32 = 0x111;
 pub const GLASS_SMUDGE_SLOT_MASK: u32 = 0x00FF_FFFF;
 pub const GLASS_SMUDGE_FULL_BIT: u32 = 1 << 31;
 

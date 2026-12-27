@@ -150,10 +150,12 @@ pub(crate) fn with_keys(pad: PadState, keys: &PadState) -> PadState {
 pub(crate) enum LastInput {
     /// A key, a mouse button/wheel, or deliberate mouse movement.
     KeyboardMouse,
-    /// A pad read through XInput.
+    /// A pad read through XInput or an unclassified SDL pad.
     Pad,
     /// A DualSense, DualSense Edge or DualShock 4, read by ourselves.
     PlayStationPad,
+    /// A Switch Pro or paired Joy-Con identified by SDL (or a generic Switch Pro).
+    NintendoPad,
 }
 
 /// [`LastInput`] encoded as a u8; 0 until any input is seen.
@@ -169,6 +171,7 @@ impl LastInput {
             Self::KeyboardMouse => 1,
             Self::Pad => 2,
             Self::PlayStationPad => 3,
+            Self::NintendoPad => 4,
         }
     }
 
@@ -177,6 +180,7 @@ impl LastInput {
             1 => Some(Self::KeyboardMouse),
             2 => Some(Self::Pad),
             3 => Some(Self::PlayStationPad),
+            4 => Some(Self::NintendoPad),
             _ => None,
         }
     }
@@ -203,7 +207,7 @@ pub(crate) fn playstation_aside() -> bool {
 fn playstation_aside_of(last: Option<LastInput>, other: bool) -> bool {
     match last {
         Some(LastInput::KeyboardMouse) => true,
-        Some(LastInput::Pad) => other,
+        Some(LastInput::Pad | LastInput::NintendoPad) => other,
         Some(LastInput::PlayStationPad) | None => false,
     }
 }
@@ -215,7 +219,12 @@ pub(crate) fn other_pad_in_use() -> bool {
 }
 
 fn other_pad_in_use_of(last: Option<LastInput>, other: bool) -> bool {
-    last == Some(LastInput::Pad) && other
+    matches!(last, Some(LastInput::Pad | LastInput::NintendoPad)) && other
+}
+
+/// Whether the pad used last is a PlayStation's, also while the keyboard and mouse are used after it. A Steam Controller beside it lies still then.
+pub(crate) fn playstation_in_use() -> bool {
+    LAST_PAD.load(Relaxed) == LastInput::PlayStationPad.code()
 }
 
 /// The kind of device the player used last; `None` until any input is seen.
@@ -235,5 +244,15 @@ mod tests {
         assert!(!playstation_aside_of(None, true));
         assert!(other_pad_in_use_of(Some(LastInput::Pad), true) && !other_pad_in_use_of(Some(LastInput::Pad), false));
         assert!(!other_pad_in_use_of(Some(LastInput::PlayStationPad), true) && !other_pad_in_use_of(None, true));
+        assert!(playstation_aside_of(Some(LastInput::NintendoPad), true) && other_pad_in_use_of(Some(LastInput::NintendoPad), true));
+        assert!(!playstation_aside_of(Some(LastInput::NintendoPad), false) && !other_pad_in_use_of(Some(LastInput::NintendoPad), false));
+    }
+
+    #[test]
+    fn every_last_device_kind_round_trips() {
+        for input in [LastInput::KeyboardMouse, LastInput::Pad, LastInput::PlayStationPad, LastInput::NintendoPad] {
+            assert_eq!(LastInput::from_code(input.code()), Some(input));
+        }
+        assert_eq!(LastInput::from_code(0), None);
     }
 }

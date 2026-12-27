@@ -360,11 +360,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "leonida-native-grips"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "leonida-native-input"
 version = "0.1.0"
 dependencies = [
  "leonida-native-core",
  "leonida-native-game",
+ "leonida-native-grips",
  "leonida-native-loader",
  "leonida-native-pe",
  "opus-pure",

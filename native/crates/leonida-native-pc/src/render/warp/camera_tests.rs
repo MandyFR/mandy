@@ -246,6 +246,91 @@ fn steady_stick_pans_stay_trusted_and_lead_by_the_camera_rate() {
     }
 }
 
+/// The turns of a steady pan where the stick is read once a frame, as the game's thread does it: frame `n` begins with a reading at `n * every`, its
+/// camera is noted `noted(n)` later, when its lists are written, and its picture is turned `turned(n)` after its beginning. Milliseconds. The later
+/// half of 80 frames.
+fn read_once_a_frame(every: u64, noted: fn(u64) -> u64, turned: fn(u64) -> u64, rate: f64) -> Vec<f64> {
+    const MS: u64 = 1_000_000;
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum What {
+        Read,
+        Noted(u64),
+        Turned(u64),
+    }
+    let begins = |n: u64| (1000 + n * every) * MS;
+    let mut all: Vec<(u64, What)> = (0..80)
+        .flat_map(|n| [(begins(n), What::Read), (begins(n) + noted(n) * MS, What::Noted(n)), (begins(n) + turned(n) * MS, What::Turned(n))])
+        .collect();
+    all.sort();
+    let mut t = PoseTracker::new(CameraTuning::parse(None, None));
+    let start = test_view([0.0, 0.0, 1.5], 0.0, 0.0);
+    let view = |n: u64| build_target_view(&start, rate * (n * every) as f64 * 1e-3, 0.0);
+    let (mut noted, mut turns) = (std::collections::HashMap::new(), Vec::new());
+    for (now, what) in all {
+        match what {
+            What::Read => t.read_stick(now, 0.6, 0.0),
+            What::Noted(n) => {
+                let c = ConsumedInput { first: true, frame_ns: now, ..t.consumed };
+                t.latest = Some((view(n), c));
+                noted.insert(n, c);
+            }
+            What::Turned(n) => {
+                let turn = t.predict(&view(n), noted[&n], now, 0, false, 1.9).turn[0];
+                if n >= 40 {
+                    turns.push(turn.to_degrees());
+                }
+            }
+        }
+    }
+    turns
+}
+
+#[test]
+fn a_stick_read_once_a_frame_leads_evenly() {
+    let every_way: [(&str, u64, fn(u64) -> u64, fn(u64) -> u64); 5] = [
+        ("33 ms a frame, a little uneven", 33, |n| 12 + n % 3, |n| 24 + n % 2),
+        // The next frame's reading comes now before and now after a frame's camera is noted.
+        ("the next reading is there now and then", 33, |n| if n % 3 == 0 { 35 } else { 31 }, |n| 42 + n % 2),
+        // With Reflex the next frame begins late: the last reading is as old as the picture.
+        ("60 ms a frame, the last reading 46 to 54 ms old", 60, |_| 20, |n| if n % 2 == 0 { 46 } else { 54 }),
+        ("50 ms a frame, shown 90 to 110 ms later", 50, |_| 30, |n| if n % 2 == 0 { 92 } else { 108 }),
+        ("16 ms a frame", 16, |n| if n % 2 == 0 { 15 } else { 17 }, |n| 22 + n % 3),
+    ];
+    let mut wrong = Vec::new();
+    for (name, every, noted, turned) in every_way {
+        for rate in [8.0, 20.0, 60.0] {
+            let turns = read_once_a_frame(every, noted, turned, deg(rate));
+            let (least, most) = turns.iter().fold((f64::MAX, f64::MIN), |(l, m), &t| (l.min(t), m.max(t)));
+            // (A picture of 2560 pixels has some 30 of them for a degree. As much as two milliseconds more or less of the turn is none to be seen in it.)
+            if least <= 0.0 || most - least > (0.002 * rate).max(0.05) {
+                wrong.push(format!("{name}, {rate} degrees a second: {least:.3} to {most:.3}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_stick_let_go_or_reversed_between_two_frames_leads_nowhere_any_more() {
+    for then in [0.0, -0.8] {
+        let mut t = PoseTracker::new(CameraTuning::parse(None, None));
+        let start = test_view([0.0, 0.0, 1.5], 0.0, 0.0);
+        let (mut now, mut turn) = (1_000_000_000, 0.0);
+        for n in 0..41u64 {
+            let rx = if n == 40 { then } else { 0.8 };
+            t.read_stick(now, rx, 0.0);
+            // (The camera still goes on for that frame.)
+            let view = build_target_view(&start, deg(60.0) * (n * FRAME_NS) as f64 * 1e-9, 0.0);
+            let c = ConsumedInput { first: true, frame_ns: now + 10_000_000, ..t.consumed };
+            let before = std::mem::replace(&mut turn, t.predict(&view, c, now + 25_000_000, 0, false, 1.9).turn[0]);
+            if n == 40 {
+                assert!(before > 0.0 && turn.abs() <= 0.12 * before, "{then}: {before} and then {turn}");
+            }
+            now += FRAME_NS;
+        }
+    }
+}
+
 #[test]
 fn an_eased_stick_ramp_leads_smoothly_without_dropouts() {
     let mut pan = Pan::new();
@@ -351,8 +436,17 @@ fn stale_stick_reports_and_stale_camera_rates_predict_nothing() {
     }
     let t = &mut pan.t;
     let polled = t.stick_last_ts_ns;
-    assert!(t.stick_rate(polled + 49_000_000)[0] > 0.0);
-    assert_eq!(t.stick_rate(polled + 50_000_000), [0.0; 2]);
+    // Three frames of 33 ms.
+    let lasts = t.stick_lasts();
+    assert!((lasts as i64 - 3 * FRAME_NS as i64).abs() < 1_000, "{lasts}");
+    assert!(t.stick_rate(polled + lasts - 1)[0] > 0.0);
+    assert_eq!(t.stick_rate(polled + lasts), [0.0; 2]);
+    // Not less than 50 ms with short frames, not more than a quarter of a second with long ones.
+    let frame_s = std::mem::replace(&mut t.frame_s, 0.008);
+    assert_eq!(t.stick_lasts(), 50_000_000);
+    t.frame_s = 0.12;
+    assert_eq!(t.stick_lasts(), 250_000_000);
+    t.frame_s = frame_s;
     // A fresh stick report cannot revive a camera rate 150 ms old.
     let rated = t.cam_rate_ns;
     t.stick_last_ts_ns = rated + 140_000_000;

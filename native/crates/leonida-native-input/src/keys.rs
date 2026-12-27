@@ -16,7 +16,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 /// The mouse's buttons, as virtual keys.
 pub(crate) const MOUSE: Keys = Keys([1 << 1 | 1 << 2 | 1 << 4 | 1 << 5 | 1 << 6, 0, 0, 0]);
 /// The keys the game may be given: of Shift, Ctrl and Alt the side, never the key without one. (Nor those of the program itself: [`set_ours`].)
-const GAME_KEYS: Keys = {
+pub(crate) const GAME_KEYS: Keys = {
     let mut keys = MOUSE;
     let mut vk = 0x08;
     while vk < 0xFF {

@@ -36,6 +36,18 @@ fn hidden([width, height]: [u32; 2]) -> Option<usize> {
         .map(|w| w.0 as usize)
 }
 
+#[test]
+fn streamlines_pictures_wait_for_the_refresh_if_the_player_wants_no_tears() {
+    // Tears are fine: nobody waits, but for the player's own row.
+    assert_eq!((interval(true, true, 0, false), interval(true, true, 1, false), interval(true, true, 3, false)), (0, 1, 1));
+    // They are not.
+    assert_eq!((interval(true, true, 0, true), interval(true, true, 2, true)), (1, 1));
+    // A thread of ours sees to the time, or Streamline cannot wait.
+    assert_eq!((interval(true, false, 0, true), interval(true, false, 1, true)), (0, 0));
+    // No pictures between: the window's buffers see to the tears.
+    assert_eq!((interval(false, false, 0, true), interval(false, true, 2, false)), (0, 2));
+}
+
 /// A texture of the engine's object `object` with these texels of four bytes.
 fn texture(gpu: &Gpu, all: &Textures, object: usize, [width, height]: [u32; 2], format: u32, texel: impl Fn(u32, u32) -> u32) -> Arc<Tex> {
     let tex = all.of(object, &[3, 0, 0, 0, width, 0, height, 1 | 1 << 16, format, 1, 0, 0, 5, 0]).unwrap();
@@ -641,7 +653,8 @@ fn a_library_makes_pictures_between_those_of_a_window() {
 }
 
 /// A card that has all it can do, with the processor two frames ahead of it as the engine is: the pictures between two frames come in even steps all the
-/// same. `LEONIDA_NATIVE_DLSSG_EACH`: so many to a frame; `LEONIDA_NATIVE_DLSSG_LOAD`: milliseconds of the card's to a frame.
+/// same. `LEONIDA_NATIVE_DLSSG_EACH`: so many to a frame; `LEONIDA_NATIVE_DLSSG_LOAD`: milliseconds of the card's to a frame; `LEONIDA_NATIVE_DLSSG_LONG`: half of them are
+/// programs that take so many milliseconds in one piece, as large effects do.
 #[test]
 #[ignore = "keeps the card busy for some seconds, on one with DLSS frame generation: by name, alone"]
 fn generated_pictures_come_evenly_on_a_busy_card() {
@@ -672,7 +685,10 @@ fn generated_pictures_come_evenly_on_a_busy_card() {
         gpu.run(|l| works(l, 100));
         takes = began.elapsed().as_secs_f64() * 10.0;
     }
-    let times = (load / takes).round().max(1.0) as u32;
+    let long = f64::from(number("LEONIDA_NATIVE_DLSSG_LONG", 5));
+    let slow = (long > 0.0).then(|| Slow::new(&gpu, long)).flatten();
+    let pieces = if slow.is_some() { (load / 2.0 / long).round().max(1.0) as u32 } else { 0 };
+    let times = ((load - f64::from(pieces) * long) / takes).round().max(1.0) as u32;
     // SAFETY: plain creations.
     let (fence, lists): (ID3D12Fence, Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList7)>) = unsafe {
         let list = |_| {
@@ -695,6 +711,7 @@ fn generated_pictures_come_evenly_on_a_busy_card() {
             a.Reset().unwrap();
             l.Reset(a, None).unwrap();
             works(l, times);
+            (0..pieces).for_each(|_| slow.iter().for_each(|s| s.record(l)));
             let inputs = generate::copied(l, &depth, &vectors, generate::tests::SAID_LARGE);
             l.Close().unwrap();
             gpu.queue.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
@@ -724,10 +741,61 @@ fn generated_pictures_come_evenly_on_a_busy_card() {
         "{}x, {times} copies of {takes:.3} ms, a frame every {took:.1} ms: {} pictures {mean:.1} ms apart, 10 % after less than {:.1}, half after {:.1}, 10 % after more than {:.1}, {close} of 100 too close; {} made; {:?}",
         each + 1, gaps.len(), at(10), at(50), at(90), s.generated.made(), s.whys
     );
+    println!("{pieces} pieces of {long} ms; the card was late with {}", s.generated.late());
     let said = gpu.complaints();
     assert!(s.whys.is_empty() && said.is_empty(), "{}", said.join(" | "));
-    // (Half of them, when they went to the card behind the engine's lists.)
+    // (Half of them, when they went to the card behind the engine's lists; a fifth at 6x, when they were drawn as late as they were shown.)
     assert!(close <= 10 && gaps.len() as f64 > 0.8 * s.generated.made() as f64, "{close} of 100");
+}
+
+/// One long piece of work for the card.
+struct Slow {
+    signature: ID3D12RootSignature,
+    pipeline: ID3D12PipelineState,
+    into: ID3D12Resource,
+    rounds: u32,
+}
+
+impl Slow {
+    const GROUPS: u32 = 2048;
+
+    /// One that takes `ms`; nothing without a compiler here.
+    fn new(gpu: &Gpu, ms: f64) -> Option<Slow> {
+        let code = super::super::pipelines::tests::compiled(
+            "cs_6_0",
+            "[RootSignature(\"UAV(u0), RootConstants(num32BitConstants=1, b0)\")] [numthreads(64, 1, 1)]
+            void main(uint3 at : SV_DispatchThreadID) { float x = at.x; for (uint n = 0; n < rounds; ++n) x = sin(x) * 1.7 + n; to.Store(at.x * 4, asuint(x)); }"
+                .replacen("[Root", "RWByteAddressBuffer to : register(u0); cbuffer C : register(b0) { uint rounds; }; [Root", 1)
+                .as_str(),
+        )?;
+        let into = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, u64::from(Self::GROUPS) * 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        // SAFETY: plain creations; the program holds its own signature, and lives for the calls.
+        let mut slow = unsafe {
+            let signature = gpu.device.CreateRootSignature(0, &code).unwrap();
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC { CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() }, ..Default::default() };
+            Slow { signature, pipeline: gpu.device.CreateComputePipelineState(&desc).unwrap(), into, rounds: 1000 }
+        };
+        // (The card needs a moment until it runs at its full clock.)
+        for _ in 0..6 {
+            let began = Instant::now();
+            gpu.run(|l| (0..8).for_each(|_| slow.record(l)));
+            let took = began.elapsed().as_secs_f64() * 1000.0 / 8.0;
+            slow.rounds = (f64::from(slow.rounds) * (ms / took).clamp(0.1, 10.0)).round().max(1.0) as u32;
+        }
+        Some(slow)
+    }
+
+    fn record(&self, l: &ID3D12GraphicsCommandList7) {
+        // SAFETY: an open list; all of it lives longer than the card has it.
+        unsafe {
+            l.SetComputeRootSignature(&self.signature);
+            l.SetPipelineState(&self.pipeline);
+            l.SetComputeRootUnorderedAccessView(0, self.into.GetGPUVirtualAddress());
+            l.SetComputeRoot32BitConstant(1, self.rounds, 0);
+            l.Dispatch(Self::GROUPS, 1, 1);
+            l.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        }
+    }
 }
 
 /// Streamline itself, on a window nobody sees: it makes pictures at our presents, stops and begins again, takes buffers of another size, and once it is

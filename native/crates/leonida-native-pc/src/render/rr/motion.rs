@@ -59,7 +59,9 @@ pub(super) struct From<'a> {
 
 /// Records it into `to`, which programs write now; what is read is at home. `before`: the camera of the picture right before this one.
 pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, from: &From, now: &View, before: Option<&View>, scale: [f32; 2], to: &ID3D12Resource, render: [u32; 2]) -> Result<(), String> {
+    clock::part("how things moved");
     let pairs = objects::pair(device, list, now.eye, before.map(|b| b.eye))?;
+    clock::part("how mirrored light moves");
     // (Without a picture before nothing moved, whatever its instances say.)
     let hits = if before.is_some() { from.hits } else { 0 };
     let words = words(render, now, before.unwrap_or(now), scale, pairs.step, if hits == 0 { 0 } else { render[0] * render[1] })?;

@@ -30,7 +30,7 @@ use super::{
 /// The size of the buffer a string's text is read into: text of 511 bytes
 /// and its NUL at most.
 const TEXT_BUFFER_BYTES: usize = 512;
-/// The largest movie copied: the icon movie is 28 KB (Series 1.0.2.1), and
+/// The largest movie copied: the icon movie is 28 KB (Series b99f876b), and
 /// a larger one costs a copy and a parse on the loading thread for nothing.
 const LARGEST_MOVIE_BYTES: usize = 256 << 10;
 /// The most distinct icon movies redrawn in one run; the title has one.
@@ -38,7 +38,7 @@ const MOST_DRAWN: usize = 8;
 /// The most places in the store remembered at once; the oldest go first.
 const MOST_STORED: usize = 64;
 /// A UI runtime string is a pointer to a block, with flags in these bits
-/// (seen in the strings the title passes, Series 1.0.2.1).
+/// (seen in the strings the title passes, Series b99f876b).
 const STRING_FLAG_MASK: usize = 3;
 /// Where the text starts in a string's block, after a size and a count
 /// (seen there too).
@@ -61,7 +61,7 @@ struct Location {
 const _: () = assert!(offset_of!(Location, kind) == 0 && offset_of!(Location, name) == 8);
 
 /// The requests the hook acts on, by the kind the record names (seen in the
-/// title's requests while its first screen loads, Series 1.0.2.1).
+/// title's requests while its first screen loads, Series b99f876b).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Request {
     /// Kind 0: the streaming store has just read the movie into memory.
@@ -125,6 +125,7 @@ fn choice_code(style: Option<Style>) -> u8 {
         None => 0,
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
+        Some(Style::Nintendo) => 3,
     }
 }
 
@@ -138,6 +139,9 @@ fn log_choice(style: Option<Style>) {
         Some(Style::KeyCaps) => tracing::info!("prompts: the title loads the icon movie with key caps"),
         Some(Style::PlayStation) => {
             tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
+        }
+        Some(Style::Nintendo) => {
+            tracing::info!("prompts: the title loads the icon movie with Nintendo labels");
         }
     }
 }
@@ -310,7 +314,7 @@ impl<'a> InMemory<'a> {
 
 /// The address text for one of our movies, tagged with the name the movie
 /// was asked for by. With the store's own tag in the text instead, the
-/// title's screen stayed black (Series 1.0.2.1, measured).
+/// title's screen stayed black (Series b99f876b, measured).
 fn address_text(movie: &[u8], name: &str) -> Option<CString> {
     CString::new(format!(
         "memory:${:016X},{},0:mandy:{name}",
@@ -449,6 +453,10 @@ fn redrawn(
                     bytes = redrawn.len(),
                     "prompts: PlayStation symbols drawn into the icon movie"
                 ),
+                Style::Nintendo => tracing::info!(
+                    bytes = redrawn.len(),
+                    "prompts: Nintendo labels drawn into the icon movie"
+                ),
             }
             return Ok(Some(redrawn));
         }
@@ -488,7 +496,7 @@ fn combined(
         if let Some(movie) = made_before(&kept) {
             return movie;
         }
-        if kept.combined.len() >= MOST_DRAWN * 3 {
+        if kept.combined.len() >= MOST_DRAWN * super::LOOKS.len() {
             return base_movie;
         }
     }
@@ -670,13 +678,14 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
 
 /// Which icon numbers each look ([`look_index`]) is exported under in every
 /// icon movie served, as bits; none until one is made.
-static EXPORTED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static EXPORTED: [AtomicU64; super::LOOKS.len()] = [const { AtomicU64::new(0) }; super::LOOKS.len()];
 
 fn look_index(style: Option<Style>) -> usize {
     match style {
         None => 0,
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
+        Some(Style::Nintendo) => 3,
     }
 }
 
@@ -947,6 +956,7 @@ mod tests {
             None => 0,
             Some(Style::KeyCaps) => 1,
             Some(Style::PlayStation) => 2,
+            Some(Style::Nintendo) => 3,
         };
         WANTED.store(code, Ordering::Relaxed);
     }
@@ -964,10 +974,11 @@ mod tests {
         assert!(
             CHOICE
                 .set(Choice {
-                    styles: vec![Style::KeyCaps, Style::PlayStation],
+                    styles: vec![Style::KeyCaps, Style::PlayStation, Style::Nintendo],
                     pick: Box::new(|| match WANTED.load(Ordering::Relaxed) {
                         1 => Some(Style::KeyCaps),
                         2 => Some(Style::PlayStation),
+                        3 => Some(Style::Nintendo),
                         _ => None,
                     }),
                 })
@@ -1024,6 +1035,13 @@ mod tests {
         assert_eq!(ask(3, &name, &two), served);
         want(Some(Style::PlayStation));
         assert_eq!(ask(3, &name, &two), symbols, "each style is drawn once");
+        want(Some(Style::Nintendo));
+        let nintendo = ask(3, &name, &two);
+        assert_eq!(nintendo.len(), 1);
+        assert_ne!(nintendo, xbox);
+        assert_ne!(nintendo, symbols);
+        assert_ne!(nintendo, served);
+        assert_eq!(ask(3, &name, &two), nintendo, "Nintendo style is cached too");
 
         // Every served copy exports each look's icons, and an icon's class
         // is looked up as its live class, which shows the look picked now:
@@ -1038,6 +1056,8 @@ mod tests {
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[2]));
         want(Some(Style::KeyCaps));
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[1]));
+        want(Some(Style::Nintendo));
+        assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[3]));
         want(None);
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[0]));
         // Other classes, and icons no copy exports, are looked up as asked.

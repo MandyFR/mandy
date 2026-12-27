@@ -355,16 +355,17 @@ impl Recorder {
         Some(Seen { slot, object, tex: self.r.textures.get(object)?, words })
     }
 
-    /// The first texture a program reads (two dimensions, no whole numbers) that `fits`.
+    /// The first texture a program reads (two dimensions, no whole numbers) that `fits`; else the first that does of what it takes from the heap by
+    /// its number alone. Programs of ours without a form with registers take all their textures so, and only `fits` tells what those are.
     ///
     /// # Safety
     /// As [`Self::seen`].
     unsafe fn read_by(&mut self, n: usize, roots: &Roots, plan: &Plan, fits: impl Fn(&Seen) -> bool) -> Option<Seen> {
         const FLAT: u8 = 2;
-        let views = plan.stages.iter().flat_map(|s| &s.srvs).flat_map(|run| &run.views).filter(|(_, v)| v.shape == FLAT);
-        for (_, v) in views {
+        let views = plan.stages.iter().flat_map(|s| &s.srvs).flat_map(|run| &run.views).filter(|(_, v)| v.shape == FLAT).map(|(_, v)| (v.slot, v.entry));
+        for place in views.chain(plan.slot_entries.iter().copied()) {
             // SAFETY: the caller's.
-            if let Some(seen) = unsafe { self.seen(n, roots, (v.slot, v.entry)) }.filter(&fits) {
+            if let Some(seen) = unsafe { self.seen(n, roots, place) }.filter(&fits) {
                 return Some(seen);
             }
         }

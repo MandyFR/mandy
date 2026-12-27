@@ -118,6 +118,13 @@ pub fn wants_vehicle() -> bool {
 /// # Safety
 /// On the game's script thread, after its update; `base` is where the program of our build is mapped.
 pub unsafe fn vehicle(base: usize, now: Option<Vehicle>) {
+    // The scripts go on behind the map, where the left trigger zooms: nothing is felt of the vehicle there. The model stays as it is, as in the
+    // pause menu, where the scripts rest.
+    // SAFETY: the caller's promise.
+    if unsafe { crate::mouselook::paused(base) } {
+        rest(now_ms());
+        return;
+    }
     // SAFETY: the caller's promise.
     let drives = now.is_some() && unsafe { crate::vehicle::drives(base) };
     // SAFETY: the caller's promise.
@@ -142,6 +149,13 @@ pub unsafe fn vehicle(base: usize, now: Option<Vehicle>) {
     VEHICLE_LT.store(vibration::vehicle_trigger(lt).to_bits(), Ordering::Relaxed);
     VEHICLE_RT.store(vibration::vehicle_trigger(rt).to_bits(), Ordering::Relaxed);
     VEHICLE_AT.store(now_ms, Ordering::Relaxed);
+}
+
+/// Nothing of the vehicle in the triggers from `now` on.
+fn rest(now: u64) {
+    VEHICLE_LT.store(0, Ordering::Relaxed);
+    VEHICLE_RT.store(0, Ordering::Relaxed);
+    VEHICLE_AT.store(now, Ordering::Relaxed);
 }
 
 /// The gas and the brake the triggers are.

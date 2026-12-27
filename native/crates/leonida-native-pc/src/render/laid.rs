@@ -113,8 +113,17 @@ impl Wanted {
     /// How an interface of the size `of` lies on a picture of `size`: how much of its width it takes (in the middle), how large the radar is
     /// (0: it is where it is), and where the radar's left end is.
     pub(super) fn places(&self, size: [u32; 2], of: [u32; 2]) -> [f32; 3] {
+        self.places_for(size, of, crate::engine::budget::wide())
+    }
+
+    fn places_for(&self, size: [u32; 2], of: [u32; 2], native_wide: bool) -> [f32; 3] {
         let wide = |[w, h]: [u32; 2]| w as f32 / h.max(1) as f32;
         let fit = if wide(size) > wide(of) * 1.001 { wide(of) / wide(size) } else { 1.0 };
+        // The old radar zoom crops a fixed corner. Never split a wide
+        // minimap or the adjacent indicators across its sample boundary.
+        if native_wide && fit == 1.0 {
+            return [1.0, 0.0, 0.0];
+        }
         let middle = (1.0 - fit) / 2.0;
         let edge = if self.at_edge { 0.0 } else { middle };
         let moved = self.radar && (self.scale != 1.0 || edge != middle);
@@ -137,6 +146,15 @@ mod tests {
         let [fit, radar, edge] = w(1.0, false, true).places(ultra, own);
         assert!((fit - 2560.0 / 3440.0).abs() < 1e-5 && radar == 0.0 && (edge - 440.0 / 3440.0).abs() < 1e-5);
         assert_eq!(w(1.0, true, true).places(ultra, own)[1..], [1.0, 0.0]);
+        let wide = [5120, 1440];
+        assert_eq!(w(1.0, false, false).places(wide, own)[0], 0.5);
+        for scale in [0.5, 1.0, 1.5] {
+            assert_eq!(w(scale, true, true).places_for(wide, [7680, 2160], true), [1.0, 0.0, 0.0]);
+        }
+        assert_eq!(w(0.5, false, true).places_for(wide, wide, false), [1.0, 0.5, 0.0]);
+        for radar in [false, true] {
+            assert_eq!(w(1.0, false, radar).places(wide, wide), [1.0, 0.0, 0.0]);
+        }
         // An interface laid out for the wide picture covers all of it.
         assert_eq!(w(1.0, false, true).places(ultra, [5160, 2160])[0], 1.0);
         assert!(is_radar(994, 624, 87) && !is_radar(994, 624, 28) && !is_radar(3840, 2160, 87));

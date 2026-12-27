@@ -422,6 +422,12 @@ fn from_env() -> Option<Layout> {
     })
 }
 
+/// Whether these ids are Nintendo's Switch Pro Controller (not an
+/// individual Joy-Con, GameCube, SNES or N64 controller).
+fn is_nintendo_pro(vendor: u16, product: u16) -> bool {
+    vendor == 0x057E && product == 0x2009
+}
+
 /// The layout for a pad of this vendor: `LEONIDA_NATIVE_PAD_BUTTONS`'s when set
 /// (and readable), else F1's map, else the vendor's.
 fn layout(vendor: u16) -> Layout {
@@ -452,8 +458,8 @@ mod host {
     use crate::playstation::{Sony, hid_paths};
     use super::{
         AXES, AXIS_NAMES, BUTTON_PAGE, GENERIC_DESKTOP, ID, PAD_USAGES, PEDAL_USAGES,
-        PadState, Range, Raw, SIMULATION, Shape, Stuck, USAGE_HAT, USAGE_X, flight_usage, layout,
-        off_centre, state,
+        PadState, Range, Raw, SIMULATION, Shape, Stuck, USAGE_HAT, USAGE_X, flight_usage,
+        is_nintendo_pro, layout, off_centre, state,
     };
 
     /// How often to look for newly connected pads.
@@ -471,6 +477,8 @@ mod host {
         /// The Stadia controller's ids: the Stadia reader's once STADIA
         /// CONTROLLER is on (`LEONIDA_NATIVE_HID_PADS`).
         stadia: bool,
+        /// A Switch Pro Controller: its face labels are Nintendo's.
+        nintendo: bool,
     }
 
     /// The open pads, in the order they were found.
@@ -506,10 +514,10 @@ mod host {
         lock().iter().any(|pad| pad.shape.hat.is_some())
     }
 
-    /// The open pads' latest states, oldest
-    /// connection first, without the pads yet to report; the first call
-    /// starts looking for them.
-    pub(in crate) fn pads() -> Vec<PadState> {
+    /// The open pads' latest states and whether each is a Nintendo Switch
+    /// Pro Controller, oldest connection first, without the pads yet to
+    /// report; the first call starts looking for them.
+    pub(in crate) fn pads() -> Vec<(PadState, bool)> {
         static STARTED: LazyLock<()> = LazyLock::new(|| {
             let started = std::thread::Builder::new()
                 .name("generic pad scan".into())
@@ -526,7 +534,7 @@ mod host {
             }
         });
         LazyLock::force(&STARTED);
-        lock().iter().filter_map(|pad| pad.state).collect()
+        lock().iter().filter_map(|pad| pad.state.map(|state| (state, pad.nintendo))).collect()
     }
 
     /// A device handle, closed when dropped.
@@ -865,6 +873,7 @@ mod host {
                 raw: Raw::default(),
                 state: None,
                 stadia: crate::stadia::is_stadia_ids(vendor, product),
+                nintendo: is_nintendo_pro(vendor, product),
             });
             let reader = Reader {
                 id,
@@ -1286,6 +1295,10 @@ mod tests {
 
     #[test]
     fn layouts_by_vendor() {
+        assert!(is_nintendo_pro(0x057E, 0x2009));
+        for (vendor, product) in [(0x057E, 0x2006), (0x057E, 0x2007), (0x057E, 0x2017), (0x2DC8, 0x2009)] {
+            assert!(!is_nintendo_pro(vendor, product), "{vendor:04X}:{product:04X}");
+        }
         assert_eq!(Layout::for_pad(0x0079), Layout::PLAYSTATION);
         assert_eq!(Layout::for_pad(0x046D), Layout::DIRECTINPUT);
         assert_eq!(Layout::for_pad(0x057E), Layout::NINTENDO);

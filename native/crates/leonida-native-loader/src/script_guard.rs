@@ -1,4 +1,4 @@
-//! Two more places where nothing is behind an address and the game would end (build 1.0.2.1). On by default;
+//! Two more places where nothing is behind an address and the game would end (build b99f876b). On by default;
 //! `LEONIDA_NATIVE_SCRIPT_NULL=0` leaves both crashes, as it does those of [`crate::script_null`].
 //!
 //! 1. A handle let go (`+0x3de5030`). A clean-up function of script 0x6c653e50 does, for each of two handles,

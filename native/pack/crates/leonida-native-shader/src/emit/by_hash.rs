@@ -1216,6 +1216,69 @@ mod tests {
         }
     }
 
+    /// The light grid's program takes the view's size while it still has the buffer that size is in, and makes a tile's four edges of it.
+    #[test]
+    fn a_tile_of_the_light_grid_has_its_edges_by_the_views_size() {
+        let rule = CODE.iter().find(|r| r.len == 47232 && r.fnv == 0xe7e7_54db_dba2_9163).unwrap();
+        // (With an end behind it: the program goes on there.)
+        const S_ENDPGM: u32 = 0xBF81_0000;
+        let code: Vec<u8> = rule.words.iter().chain([&S_ENDPGM]).flat_map(|w| w.to_le_bytes()).collect();
+        let text: Vec<String> = crate::gfx10::decode(&code).unwrap().iter().map(|i| i.text(true)).collect();
+        let at = |what: &str| text.iter().position(|t| t == what).unwrap_or_else(|| panic!("no {what} in {text:#?}"));
+        assert!(at("s_buffer_load_dwordx2 s[44:45], s[16:19], 0x000044") < at("s_buffer_load_dwordx4 s[16:19], s[16:19], 0x00001c"));
+        let loaded = text.iter().rposition(|t| t == "s_waitcnt lgkmcnt(0)").unwrap();
+        for (size, over, edges) in [
+            ("v_rcp_iflag_f32 v7, s44", "v_mul_legacy_f32 v7, lit(0x42000000), v7", ["v_mul_legacy_f32 v44, v6, v7", "v_mul_legacy_f32 v42, v5, v7 clamp"]),
+            ("v_rcp_iflag_f32 v2, s45", "v_mul_legacy_f32 v2, lit(0x42000000), v2", ["v_mul_legacy_f32 v43, v4, v2", "v_mul_legacy_f32 v41, v11, v2 clamp"]),
+        ] {
+            assert!(loaded < at(size) && at(size) < at(over));
+            assert!(edges.iter().all(|edge| at(over) < at(edge)));
+        }
+        // To the last byte of the stretch: nothing of the title's code is left standing half.
+        assert_eq!(rule.words.len() * 4, rule.to - rule.from);
+        assert_eq!(text.last().unwrap(), "s_endpgm");
+    }
+
+    /// A lighting tile's word is the same in the title's programs ([`CODE`], "Lighting tiles") and in ours in the place of
+    /// some: `x | y << 9 | (flags & ~1) << 16`.
+    #[test]
+    fn our_programs_have_the_lighting_tiles_word_of_the_replaced_code() {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let (mut read, mut written) = (0, 0);
+        for file in std::fs::read_dir(folder).unwrap() {
+            let path = file.unwrap().path();
+            if path.extension().is_none_or(|e| e != "hlsl") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let name = path.display();
+            // `((word >> 9u) & 255u) << 4u` is the tile's row in pixels, `(word & 511u) << 4u` its column. (One is written by hand.)
+            if text.contains("tile_x = (tile & 0x1ffu) << 4u;") {
+                assert!(text.contains("tile_y = ((tile >> 9u) & 0xffu) << 4u;") && text.contains("tile_flags = (tile >> 16u) | 1u;"), "{name}");
+                read += 1;
+            }
+            for (at, _) in text.match_indices("u) & 255u) << 4u") {
+                let (before, shift) = text[..at].rsplit_once(" >> ").unwrap();
+                let word = before.rsplit_once('(').unwrap().1;
+                assert_eq!(shift, "9", "{name}");
+                assert!(text.contains(&format!("({word} & 511u) << 4u")), "{name}");
+                assert!([format!("(({word} >> 16u) & 65535u) | 1u;"), format!("({word} >> 16u) | 1u;")].iter().any(|flags| text.contains(flags)), "{name}");
+                read += 1;
+            }
+            written += text.matches("x | (y << 9u) | ((word << 16u) & 0xFFFE0000u)").count();
+            assert!(!text.contains("(y << 8u) | x | (word << 16u)"), "{name}");
+        }
+        assert_eq!((read, written), (15, 1));
+        // Below column 256 a word tells the same as before, and from there on the column is whole.
+        let word = |x: u32, y: u32, flags: u32| x | (y << 9) | ((flags << 16) & 0xFFFE_0000);
+        let told = |w: u32| (w & 511, (w >> 9) & 255, (w >> 16) | 1);
+        for x in 0..512 {
+            for (y, flags) in [(0, 1), (134, 0x2005), (135, 0xFFFF), (255, 0x8001)] {
+                assert_eq!(told(word(x, y, flags)), (x, y, flags));
+            }
+        }
+    }
+
     /// The local exposure grid has [`Lowering::own_part`] on and no other detail, and its cache
     /// key takes it: with nothing else by hash, its digest would be an unlisted program's.
     #[test]

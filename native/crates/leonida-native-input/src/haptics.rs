@@ -25,6 +25,11 @@
 //! the Xbox name is pointed at the PS5's. `LEONIDA_NATIVE_HAPTICS_GAIN_DB` adds to it
 //! (0 by default).
 //!
+//! The title listens to the same group for an Xbox pad's grips: a meter
+//! (`0x145267460`) makes their strength of five times its loudness. Behind the
+//! PS5's gain that is ten times too much, a car's engine alone shakes the pad
+//! at full, so the meter takes a tenth of it ([`METER`]).
+//!
 //! What the actuators get: the DualSense takes every 16th sample of the
 //! 48 kHz USB stream without filtering it first, so a tone above 1.5 kHz folds
 //! back below it. The PS5 sends 3 kHz samples, which hold nothing above
@@ -92,6 +97,15 @@ const GAIN_NAME: usize = 0x5ad_0dd4;
 const XBOX_GAIN: [u8; 5] = [0xba, 0x1b, 0x18, 0x13, 0xf6];
 const PS5_GAIN: [u8; 5] = [0xba, 0x79, 0xf1, 0x2a, 0xe4];
 
+/// `vbroadcastss xmm2, [rip+..]` in the title's meter of the group for an Xbox
+/// pad's grips: what a sample is multiplied by, the title's 5.0, and its 0.5
+/// behind a gain ten times the Xbox's.
+const METER: usize = 0x526_74f2;
+const METER_XBOX: [u8; 9] = [0xc4, 0xe2, 0x79, 0x18, 0x15, 0xc9, 0x2d, 0xef, 0x00];
+const METER_PS5: [u8; 9] = [0xc4, 0xe2, 0x79, 0x18, 0x15, 0xe1, 0xf9, 0xd5, 0x00];
+/// Where the title has that 0.5.
+const HALF: usize = 0x5fc_6edc;
+
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static HOOKED: AtomicBool = AtomicBool::new(false);
@@ -106,6 +120,8 @@ static LOST: AtomicBool = AtomicBool::new(true);
 /// wanted, a DualSense's output is open, and it is not [`LOST`]. Only
 /// [`follow_pad`] sets it.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The same for the grips of a Steam Controller, which are no sound output of Windows'. Only [`follow_grips`] sets it.
+static GRIPS: AtomicBool = AtomicBool::new(false);
 static LIVE_DISABLED: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static LOG: AtomicBool = AtomicBool::new(false);
@@ -547,6 +563,20 @@ pub(super) fn dualsense_open(any: bool) {
     follow_pad(|| LOST.store(!any, Ordering::Release));
 }
 
+/// A Steam Controller came or went, or its row of the menu changed: whether the mixer's haptics go to its grips.
+pub(super) fn follow_grips() {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let wanted = HOOKED.load(Ordering::Acquire) && !STOPPING.load(Ordering::Acquire) && super::options::on(super::options::ControllerOption::GripHaptics);
+    leonida_native_grips::ready(wanted);
+    GRIPS.store(wanted && leonida_native_grips::has_pad(), Ordering::Release);
+}
+
+/// Whether a DualSense is there and the pad in use: the Steam Controller beside it lies still.
+pub(super) fn grips_aside() -> bool {
+    !LOST.load(Ordering::Relaxed) && super::pad::playstation_in_use()
+}
+
 /// Whether the haptics go to the pad: the PS5's behaviour that goes with
 /// them (`engine_haptics`, `ps5_rumble`) is on only then. Not while another
 /// pad is the one in use: that one gets the title's own rumble.
@@ -730,10 +760,13 @@ extern "system" fn mixer_gate() {
     core::arch::naked_asm!(
         "cmp byte ptr [rip + {active}], 0",
         "jne {hook}",
+        "cmp byte ptr [rip + {grips}], 0",
+        "jne {hook}",
         "cmp dword ptr [rip + {armed}], 0",
         "jne {hook}",
         "jmp qword ptr [rip + {title}]",
         active = sym ACTIVE,
+        grips = sym GRIPS,
         armed = sym super::speaker::ARMED,
         hook = sym output_step,
         title = sym TRAMPOLINE,
@@ -748,7 +781,7 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
     #[cfg(test)]
     STEPS.fetch_add(1, Ordering::Relaxed);
     let feedback = super::Feedback::current();
-    if feedback.enabled() && ACTIVE.load(Ordering::Relaxed) {
+    if feedback.enabled() && (ACTIVE.load(Ordering::Relaxed) || GRIPS.load(Ordering::Relaxed)) {
         let base = IMAGE.load(Ordering::Relaxed);
         // SAFETY: the title's group, on its mixer thread, after the frame's mix and effects.
         unsafe {
@@ -804,7 +837,11 @@ unsafe fn take(group: usize, feedback: super::Feedback) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        if let Some(ring) = lock().as_mut()
+        if GRIPS.load(Ordering::Relaxed) && !grips_aside() && feedback.allows() && super::frame::focused() {
+            leonida_native_grips::push(left, right, super::vibration::haptics_scale());
+        }
+        if ACTIVE.load(Ordering::Relaxed)
+            && let Some(ring) = lock().as_mut()
             && feedback.allows()
         {
             ring.push(left, right);
@@ -927,6 +964,7 @@ pub(super) fn clear_pending() {
 /// Safe and idempotent when called repeatedly or when haptics was never started.
 pub(super) fn stop() {
     STOPPING.store(true, Ordering::Release);
+    follow_grips();
     follow_pad(|| WANTED.store(false, Ordering::Release));
     clear_pending();
     wake_player();
@@ -978,16 +1016,27 @@ fn hook_disabled_by(
     }
 }
 
-/// Points the group's gain at the PS5's name.
+/// Points the group's gain at the PS5's name, and has an Xbox pad's grips feel
+/// no more of it than before: both or neither.
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and nothing of it runs yet.
-unsafe fn patch_gain(base: usize, size: usize) -> Result<(), String> {
-    if GAIN_NAME + XBOX_GAIN.len() > size {
+pub(super) unsafe fn patch_gain(base: usize, size: usize) -> Result<(), String> {
+    if [GAIN_NAME + XBOX_GAIN.len(), METER + METER_XBOX.len(), HALF + 4].iter().any(|&end| end > size) {
         return Err("the image is too small".into());
     }
+    // SAFETY: inside the mapped image (checked above).
+    if unsafe { std::ptr::read_unaligned((base + HALF) as *const f32) } != 0.5 {
+        return Err("the meter's constant is not there".into());
+    }
     // SAFETY: the caller's; the bytes are compared first.
-    unsafe { leonida_native_loader::patch(base + GAIN_NAME, &XBOX_GAIN, &PS5_GAIN) }.map_err(|e| e.to_string())
+    unsafe {
+        leonida_native_loader::patch(base + METER, &METER_XBOX, &METER_PS5).map_err(|e| format!("the grips' meter: {e}"))?;
+        leonida_native_loader::patch(base + GAIN_NAME, &XBOX_GAIN, &PS5_GAIN).map_err(|e| {
+            let _ = leonida_native_loader::patch(base + METER, &METER_PS5, &METER_XBOX);
+            e.to_string()
+        })
+    }
 }
 
 /// Puts the hook in front of the mixer's output step and starts the player
@@ -1080,6 +1129,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize, exact: bool) {
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
     }
     HOOKED.store(true, Ordering::Release);
+    follow_grips();
     if exact {
         // SAFETY: as this function's contract.
         unsafe { install_parts(base, size) };

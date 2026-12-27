@@ -273,9 +273,7 @@ fn stick(right: f32, up: f32, drives: bool) {
     DRIVES.store(drives, Relaxed);
     if !locked() {
         let now = now_ns();
-        let mut pose = pose();
-        let (x, y) = pose.integrate_stick(now, right, up);
-        (pose.consumed.stick_x, pose.consumed.stick_y, pose.consumed.stick_ts) = (x, y, now);
+        pose().read_stick(now, right, up);
     }
 }
 

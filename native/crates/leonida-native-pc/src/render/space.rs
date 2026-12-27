@@ -35,7 +35,7 @@
 //! and a window's beginning is no multiple of 12. So the windows can begin one or two granules earlier as well ([`Space::on_twelve`]): a
 //! granule is 4 bytes more than a multiple of 12, and one of the three fits.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
@@ -49,6 +49,7 @@ use super::cached::Cached;
 use super::card;
 use super::cvv;
 use super::files;
+use super::files_card::Stretches;
 use super::mapper::{Mapper, Row};
 use super::slow::{self, On};
 use super::views::Mapped;
@@ -88,8 +89,13 @@ const BLOCK: u16 = NAMED - 1;
 pub(crate) const SHORT: u64 = 0x7fff_0000;
 /// `MEM_TOP_DOWN`: from the highest free addresses on (low ones are what the title gets for its own 32-bit requests).
 const MEM_TOP_DOWN: u32 = 0x10_0000;
+/// We leave alone what lies below this.
+const LOWEST: u64 = 256 << 20;
 /// How much of them we ask for, the first that is to be had.
 const SECOND: [u64; 5] = [1 << 30, 768 << 20, 512 << 20, 256 << 20, 128 << 20];
+/// So many granules of them, or an eighth where there are few, are never second addresses: memory of ours lies there that is taken late
+/// ([`Space::near`]), above all the copies of the constants that got none ([`super::kept`]). In a long game the others do run out.
+const ASIDE: u32 = (64 << 20) / GRANULE as u32;
 
 /// Memory of the card's alone, for buffers where the processor cannot write it in place.
 const UNSEEN: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
@@ -163,16 +169,20 @@ struct Arena {
 
 /// Second addresses, below [`SHORT`].
 struct Second {
-    /// Our stretch of addresses: its beginning and its granules, and how many were ever used.
+    /// Our stretch of addresses: its beginning and its granules.
     from: u64,
     granules: u32,
-    used: u32,
+    /// So many of them are for all, the rest is aside.
+    shared: u32,
     /// The first of them for some granules in a row (the first one's number and how many).
     of: HashMap<(u64, u32), u32>,
-    /// All of them that show a granule.
-    at: HashMap<u64, Vec<u32>>,
-    /// Free again, by how many in a row.
-    free: HashMap<u32, Vec<u32>>,
+    /// All of them that show a granule, each with the granules in a row it was given for.
+    at: HashMap<u64, Vec<(u32, (u64, u32))>>,
+    /// What nobody has, in granules: rows of any length that end beside each other are one again. (tikD1337's pull request 1237. By their length
+    /// alone, a long game had only short ones left, and the lasting copies of constants found no room.)
+    free: Stretches,
+    /// The same at the end, for memory of ours alone ([`ASIDE`]).
+    aside: Stretches,
 }
 
 struct Backing {
@@ -196,6 +206,8 @@ struct Backing {
     meant: HashMap<u64, Meant>,
     /// Granules the last holder left, and in which frame.
     leaving: VecDeque<(u64, u64)>,
+    /// The last frame each of them was left in: one can be held and left again before its first turn comes.
+    left: HashMap<u64, u64>,
 }
 
 /// Who needs the title's own memory in a granule.
@@ -285,6 +297,65 @@ struct Part {
     second: Box<[AtomicU32]>,
 }
 
+fn granules(address: u64, end: u64) -> (u64, u64) {
+    (address / GRANULE * GRANULE, end.next_multiple_of(GRANULE))
+}
+
+fn overlap(from: u64, to: u64, at: u64, end: u64) -> u64 {
+    to.min(end).saturating_sub(from.max(at))
+}
+
+/// Snapshot after a failed decommit. Only published blocks hold both the heap and its buffer.
+pub(crate) fn retained(at: usize, bytes: usize, began: Instant) -> String {
+    use std::fmt::Write;
+
+    let Some(space) = super::hooks::space() else {
+        return "no renderer".into();
+    };
+    let end = at.saturating_add(bytes) as u64;
+    let mut found = String::new();
+    for shown in space.shown.iter().map_while(OnceLock::get) {
+        let Some(opened) = shown.opened else { continue };
+        let (from, to) = (shown.from, shown.to);
+        let shared = overlap(from, to, at as u64, end);
+        if shared == 0 {
+            continue;
+        }
+        if !found.is_empty() {
+            found.push_str(", ");
+        }
+        let _ = write!(found, "[{from:#x}, {to:#x}) overlap={shared:#x}");
+        match began.checked_duration_since(opened) {
+            Some(age) => {
+                let _ = write!(found, " opened {} ms before decommit", age.as_millis());
+            }
+            None => found.push_str(" opened after decommit began"),
+        }
+    }
+    if found.is_empty() {
+        found.push_str("none");
+    }
+    found
+}
+
+/// Stretches (where, how long) as text, those that touch as one. Not more than a line of the log bears.
+fn runs(mut all: Vec<(u64, u64)>) -> String {
+    const MOST: usize = 40;
+    all.sort_unstable();
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for (at, len) in all {
+        match runs.last_mut() {
+            Some((_, end)) if at <= *end => *end = (*end).max(at + len),
+            _ => runs.push((at, at + len)),
+        }
+    }
+    let mut text: Vec<_> = runs.iter().take(MOST).map(|(from, to)| format!("{from:#x} to {to:#x}")).collect();
+    if runs.len() > MOST {
+        text.push(format!("{} more", runs.len() - MOST));
+    }
+    if text.is_empty() { "nowhere".into() } else { text.join(", ") }
+}
+
 /// A buffer over a block of the title's own memory.
 struct Shown {
     resource: ID3D12Resource,
@@ -294,6 +365,8 @@ struct Shown {
     /// The same without its first granule, and without the first two, for views of 12-byte texels.
     later: [OnceLock<ID3D12Resource>; 2],
     heap: ID3D12Heap,
+    /// When opening by address succeeded here. Pre-opened pieces have no timestamp.
+    opened: Option<Instant>,
     flags: D3D12_RESOURCE_FLAGS,
 }
 
@@ -378,10 +451,24 @@ pub(super) fn buffer_desc(bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESO
     }
 }
 
+/// The stretch [`keep_low`] took, until there is a space for it.
+static TAKEN: Mutex<Option<Second>> = Mutex::new(None);
+
+/// Takes the low addresses as the program begins. Where Windows deals addresses out from the lowest on (a PC on which its randomizing of them is
+/// switched off), all that drivers and the engine take while the game starts lies there, and nothing is left when the renderer asks.
+pub(crate) fn keep_low() {
+    *TAKEN.lock().unwrap_or_else(|e| e.into_inner()) = low_addresses();
+}
+
 /// Takes a stretch of low addresses out of the process: nobody else is given them as long as it lives.
 #[cfg(not(test))]
 fn second() -> Option<Second> {
-    low_addresses()
+    let taken = TAKEN.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let found = taken.or_else(low_addresses);
+    if found.is_none() {
+        tracing::error!("PC renderer: no low addresses are to be had: {}", who_has(LOWEST, SHORT));
+    }
+    found
 }
 
 /// The same for tests, of which many have a space at the same time, more than there are low addresses for: it waits until one of them is through.
@@ -397,10 +484,37 @@ fn second() -> Option<Second> {
     }
 }
 
+/// How much of the addresses between these two is free, how much of it in one piece, and what lies in the rest: the largest, for the log.
+fn who_has(from: u64, to: u64) -> String {
+    const MIB: u64 = 1 << 20;
+    let (mut free, mut most, mut others) = (0, 0, BTreeMap::<u64, (u64, u32)>::new());
+    let mut at = from;
+    while at < to {
+        let mut m = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a plain query into our own structure.
+        if unsafe { VirtualQuery(Some(at as *const _), &mut m, size_of_val(&m)) } == 0 {
+            break;
+        }
+        let end = (m.BaseAddress as u64 + m.RegionSize as u64).min(to);
+        if m.State == MEM_FREE {
+            (free, most) = (free + (end - at), most.max(end - at));
+        } else {
+            others.entry(m.AllocationBase as u64).or_insert((0, m.Type.0)).0 += end - at;
+        }
+        at = end.max(at + 1);
+    }
+    let count = others.len();
+    let mut others: Vec<_> = others.into_iter().collect();
+    others.sort_by_key(|&(_, (bytes, _))| std::cmp::Reverse(bytes));
+    let kind = |of: u32| if of == MEM_IMAGE.0 { "a program" } else if of == MEM_MAPPED.0 { "a file" } else { "memory" };
+    let largest: Vec<_> = others.iter().take(6).map(|&(at, (bytes, of))| format!("{} MiB at {at:#x} ({})", bytes / MIB, kind(of))).collect();
+    format!("{} MiB of {} are free, {} in one piece; {count} others have the rest: {}", free / MIB, (to - from) / MIB, most / MIB, largest.join(", "))
+}
+
 fn low_addresses() -> Option<Second> {
     for bytes in SECOND {
         let mut within =
-            MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: (256 << 20) as *mut _, HighestEndingAddress: (SHORT - 1) as *mut _, Alignment: 0 };
+            MEM_ADDRESS_REQUIREMENTS { LowestStartingAddress: LOWEST as *mut _, HighestEndingAddress: (SHORT - 1) as *mut _, Alignment: 0 };
         let mut parameter = MEM_EXTENDED_PARAMETER::default();
         parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements.0 as u64;
         parameter.Anonymous2.Pointer = (&raw mut within).cast();
@@ -409,7 +523,7 @@ fn low_addresses() -> Option<Second> {
         if at != 0 {
             // (Reservations begin on granules.)
             let granules = (bytes / GRANULE) as u32;
-            return Some(Second { from: at, granules, used: 0, of: HashMap::new(), at: HashMap::new(), free: HashMap::new() });
+            return Some(Second::new(at, granules, ASIDE.min(granules / 8)));
         }
     }
     None
@@ -423,27 +537,76 @@ impl Drop for Space {
 
 impl Drop for Second {
     fn drop(&mut self) {
+        if self.from == 0 {
+            return;
+        }
         // SAFETY: our own reservation, with nothing committed in it.
         let _ = unsafe { VirtualFree(self.from as *mut _, 0, MEM_RELEASE) };
     }
 }
 
+impl Backing {
+    /// One holder less in `frame`.
+    fn let_go(&mut self, g: u64, frame: u64) {
+        let Some(held) = self.held.get_mut(&g) else { return };
+        *held -= 1;
+        if *held == 0 {
+            self.held.remove(&g);
+            self.left.insert(g, frame);
+            self.leaving.push_back((frame, g));
+        }
+    }
+
+    /// The next granule nobody has held for [`FRAMES`] frames, since it was left for the last time.
+    fn over(&mut self, now: u64) -> Option<u64> {
+        while let Some(&(since, g)) = self.leaving.front()
+            && since + FRAMES <= now
+        {
+            self.leaving.pop_front();
+            if self.left.get(&g) != Some(&since) {
+                continue;
+            }
+            self.left.remove(&g);
+            // (Held again since: it leaves another time.)
+            if !self.held.contains_key(&g) {
+                return Some(g);
+            }
+        }
+        None
+    }
+}
+
 impl Second {
+    /// `granules` from the address `from` on (0: numbers only, for tests), the last `aside` of them for memory of ours alone.
+    fn new(from: u64, granules: u32, aside: u32) -> Second {
+        let shared = granules - aside;
+        let (free, aside) = (Stretches::of(shared.into()), Stretches::between(shared.into(), aside.into()));
+        Second { from, granules, shared, of: HashMap::new(), at: HashMap::new(), free, aside }
+    }
+
+    /// For memory of ours: from what is for all while there is some.
+    fn for_ours(&mut self, count: u64) -> Option<u64> {
+        self.free.take(count).or_else(|| self.aside.take(count))
+    }
+
+    /// `n` comes from [`Second::for_ours`] and was not used.
+    fn not_for_ours(&mut self, n: u64, count: u64) {
+        if n < u64::from(self.shared) { self.free.give(n, count) } else { self.aside.give(n, count) }
+    }
+
     /// The memory behind a granule is gone: so are the second addresses with it. How many granules of them.
     fn forget(&mut self, granule: u64) -> u64 {
         let mut gone = 0;
-        while let Some(&n) = self.at.get(&granule).and_then(|all| all.last()) {
-            let Some((&(first, count), &from)) = self.of.iter().find(|((first, count), from)| {
-                (**from..**from + count).contains(&n) && (*first..first + u64::from(*count)).contains(&granule)
-            }) else {
+        while let Some(&(_, row)) = self.at.get(&granule).and_then(|all| all.last()) {
+            let Some(from) = self.of.remove(&row) else {
                 self.at.remove(&granule);
                 break;
             };
-            self.of.remove(&(first, count));
-            self.free.entry(count).or_default().push(from);
-            for (k, g) in (first..first + u64::from(count)).enumerate() {
+            let (first, count) = row;
+            self.free.give(from.into(), count.into());
+            for g in first..first + u64::from(count) {
                 if let Some(all) = self.at.get_mut(&g) {
-                    all.retain(|&m| m != from + k as u32);
+                    all.retain(|&(_, other)| other != row);
                     if all.is_empty() {
                         self.at.remove(&g);
                     }
@@ -485,6 +648,7 @@ impl Space {
                 held: HashMap::new(),
                 meant: HashMap::new(),
                 leaving: VecDeque::new(),
+                left: HashMap::new(),
             }),
             mapper: if copies { Mapper::with_copies(device) } else { Mapper::new(device) }?,
             copies,
@@ -616,6 +780,62 @@ impl Space {
             return s.va + (address - s.from);
         }
         self.window_at(address).map_or(0, |w| w.va + address % STEP)
+    }
+
+    pub(super) fn device(&self) -> &ID3D12Device {
+        &self.device
+    }
+
+    /// The kinds of memory that lie behind windows and that the processor writes ([`super::alike`]).
+    pub(super) fn kinds(&self) -> Vec<(&'static str, D3D12_HEAP_PROPERTIES)> {
+        let cards = (!self.copies).then_some(("the card's memory", UPLOAD));
+        cards.into_iter().chain([("ordinary memory", cvv::ORDINARY)]).collect()
+    }
+
+    /// Some granules of each kind of memory that the processor and the card both see ([`super::alike`]).
+    pub(super) fn both(&self) -> Vec<super::alike::Both> {
+        /// How many of each kind, about.
+        const SOME: usize = 48;
+        /// So many blocks of the title's memory.
+        const BLOCKS: usize = 8;
+        let mut all = Vec::new();
+        let b = self.lock();
+        let mut take = |g: u64, what: &dyn Fn(usize) -> &'static str| {
+            let Some(&(heap, tile)) = b.places.get(&g) else { return };
+            let Some(h) = b.heaps[heap as usize].heap.as_ref().filter(|h| h.cpu != 0) else { return };
+            let Some((resource, at)) = self.place(g * GRANULE) else { return };
+            let cpu = h.cpu + (u64::from(tile) * GRANULE) as usize;
+            all.push(super::alike::Both { what: what(cpu), resource: resource.clone(), at, cpu, _holds: Some(h._whole.clone()) });
+        };
+        if let Some(a) = self.arena.get() {
+            let first = a.address / GRANULE;
+            for g in (0..a.len / GRANULE).step_by((a.len / GRANULE) as usize / (2 * SOME) + 1) {
+                let own = a.cpu + g * GRANULE;
+                take(first + g, &|cpu| if cpu as u64 == own { "the frames' data" } else { "its copy on the card" });
+            }
+        }
+        let others = b.places.len() / SOME + 1;
+        for g in b.places.keys().filter(|&&g| !self.in_arena(g * GRANULE)).step_by(others) {
+            take(*g, &|_| "memory behind buffers");
+        }
+        drop(b);
+        // (What was not opened when it was new came from somewhere else, and may go again.)
+        for s in self.shown.iter().filter_map(OnceLock::get).filter(|s| s.opened.is_none()).take(BLOCKS) {
+            let granules = (s.to - s.from) / GRANULE;
+            for g in (0..granules).step_by(granules as usize / SOME + 1) {
+                let from = g * GRANULE;
+                all.push(super::alike::Both { what: "the title's own memory", resource: s.resource.clone(), at: from, cpu: (s.from + from) as usize, _holds: None });
+            }
+        }
+        all
+    }
+
+    /// Where the card has all of this, for the report of a card that stopped where nobody says which address it could not read. (Under Wine the
+    /// system's own log has that address, and it is of the same kind.)
+    pub(crate) fn whereabouts(&self) -> String {
+        let shown = self.shown.iter().filter_map(OnceLock::get).map(|s| (s.va, s.to - s.from));
+        let windows = self.parts.iter().filter_map(OnceLock::get).flat_map(|p| [&p.window, &p.earlier[0], &p.earlier[1]]).filter_map(OnceLock::get);
+        format!("the title's own memory at {}; windows at {}", runs(shown.collect()), runs(windows.map(|w| (w.va, 2 * STEP)).collect()))
     }
 
     /// What lies at one of the card's addresses, for the report of a card that stopped.
@@ -939,40 +1159,62 @@ impl Space {
     /// Opens the title's memory with these bytes in it for the card.
     fn open(&self, address: u64, end: u64, asks: &dyn std::fmt::Debug) -> Result<Shown, String> {
         let device: ID3D12Device13 = self.device.cast().map_err(err("a device that opens memory in place"))?;
-        let (from, to, heap) = match pieces::around(address as usize) {
+        let (from, to, heap, opened) = match pieces::around(address as usize) {
             Some(piece) if end > piece.to as u64 => return Err(format!("bytes in two pieces of the title's memory at {address:#x}, {} bytes", end - address)),
             Some(pieces::Piece { from, to, heap: Some(heap) }) => {
                 // (It was opened when it was new, and let go until somebody wants to see it.)
                 let its = heap.cast::<ID3D12Pageable>().map_err(err("a heap that comes and goes"))?;
                 // SAFETY: a heap over memory that stays.
                 unsafe { device.MakeResident(&[Some(its)]) }.map_err(err("memory of the title's in reach of the card"))?;
-                (from as u64, to as u64, Ok(heap))
+                (from as u64, to as u64, heap, None)
             }
             // Memory that came from somewhere else: no more of it than somebody asks for, because of what that does to it (see [`pieces`]).
             _ => {
                 /// How many are told of; with `LEONIDA_NATIVE_RENDER_SPACE=1` all.
                 const TOLD: u64 = 16;
                 let (from, to) = Self::committed(address, end)?;
-                if self.counts.by_address.fetch_add(1, Relaxed) < TOLD || says() {
-                    tracing::warn!("space: {} bytes at {address:#x} are opened by their address, and stay with this program: {asks:?}", end - address);
-                }
+                let tell = self.counts.by_address.fetch_add(1, Relaxed) < TOLD || says();
                 // SAFETY: committed memory of the title's, whole granules of one allocation.
-                (from, to, unsafe { device.OpenExistingHeapFromAddress1(from as *const _, (to - from) as usize) })
+                let heap: windows::core::Result<ID3D12Heap> = unsafe {
+                    device.OpenExistingHeapFromAddress1(from as *const _, (to - from) as usize)
+                };
+                let opened = Instant::now();
+                if tell {
+                    let result = match &heap {
+                        Ok(_) => "opened".to_string(),
+                        Err(e) => format!("failed: {e}"),
+                    };
+                    tracing::warn!(
+                        "space: OpenExistingHeapFromAddress1 [{from:#x}, {to:#x}): {result}, \
+                         {} bytes at {address:#x} for {asks:?}",
+                        end - address
+                    );
+                }
+                let heap = heap.map_err(err("opening memory in place"))?;
+                (from, to, heap, Some(opened))
             }
         };
-        let heap: ID3D12Heap = heap.map_err(err("opening memory in place"))?;
         // Memory the processor writes combined is for the card to read only.
         let both = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
         let made = |flags| self.over(&heap, 0, to - from, flags).map(|r| (r, flags));
         let (resource, flags) = made(both).or_else(|_| made(D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER))?;
         // SAFETY: a plain query.
         let va = unsafe { resource.GetGPUVirtualAddress() };
-        Ok(Shown { resource, va, from, to, later: Default::default(), heap, flags })
+        Ok(Shown {
+            resource,
+            va,
+            from,
+            to,
+            later: Default::default(),
+            heap,
+            opened,
+            flags,
+        })
     }
 
     /// The whole granules some bytes lie in, if there is memory behind them that was asked for at one time.
     fn committed(address: u64, end: u64) -> Result<(u64, u64), String> {
-        let (from, to) = (address / GRANULE * GRANULE, end.next_multiple_of(GRANULE));
+        let (from, to) = granules(address, end);
         let (mut at, mut allocation) = (from, None);
         while at < to {
             let mut m = MEMORY_BASIC_INFORMATION::default();
@@ -1057,15 +1299,11 @@ impl Space {
         if !Self::holds(address, len) {
             return;
         }
-        let frame = self.frame.load(Relaxed);
         let mut b = self.lock();
+        // (Under the lock: the frames of those that leave go up from first to last.)
+        let frame = self.frame.load(Relaxed);
         for (g, _) in Self::touched(address, len) {
-            let Some(held) = b.held.get_mut(&g) else { continue };
-            *held -= 1;
-            if *held == 0 {
-                b.held.remove(&g);
-                b.leaving.push_back((frame, g));
-            }
+            b.let_go(g, frame);
         }
     }
 
@@ -1078,14 +1316,8 @@ impl Space {
     pub(crate) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         let mut b = self.lock();
-        while let Some(&(since, g)) = b.leaving.front()
-            && since + FRAMES <= now
-        {
-            b.leaving.pop_front();
-            // (Held again since: it leaves another time.)
-            if !b.held.contains_key(&g)
-                && let Some(tile) = b.places.remove(&g)
-            {
+        while let Some(g) = b.over(now) {
+            if let Some(tile) = b.places.remove(&g) {
                 let heap = &mut b.heaps[tile.0 as usize];
                 heap.used -= 1;
                 if heap.used == 0 {
@@ -1259,7 +1491,7 @@ impl Space {
                 }
                 runs.add(g / PER, 0, (g % PER) as u32, b.places[&g]);
                 if let Some(second) = &b.second {
-                    for &n in second.at.get(&g).into_iter().flatten() {
+                    for &(n, _) in second.at.get(&g).into_iter().flatten() {
                         runs.add(second.from / STEP, 0, (second.from % STEP / GRANULE) as u32 + n, b.places[&g]);
                     }
                 }
@@ -1402,18 +1634,24 @@ impl Space {
     /// Memory of ours the processor writes in place, with an address below [`SHORT`] too: what is written there the programs can name.
     pub(crate) fn near(&self, bytes: u64) -> Result<Mapped, String> {
         let count = bytes.div_ceil(GRANULE);
-        let h = self.heap(count * GRANULE)?;
+        // (The addresses first: with none left somebody asks again and again, and a heap is dear.)
+        let (at, short) = {
+            let mut b = self.lock();
+            let second = b.second.as_mut().ok_or("no low addresses are to be had")?;
+            self.window(second.from / STEP)?;
+            let mib = u64::from(second.granules) * GRANULE >> 20;
+            let at = second.for_ours(count).ok_or_else(|| format!("{mib} MiB of low addresses are too few"))?;
+            (at, second.from + at * GRANULE)
+        };
+        let h = self.heap(count * GRANULE).inspect_err(|_| {
+            if let Some(second) = &mut self.lock().second {
+                second.not_for_ours(at, count);
+            }
+        })?;
         let (resource, cpu) = (h._whole.clone(), h.cpu);
         let mut b = self.lock();
         let n = b.heaps.len() as u32;
-        let second = b.second.as_mut().ok_or("no low addresses are to be had")?;
-        if u64::from(second.used) + count > u64::from(second.granules) {
-            return Err(format!("{} MiB of low addresses are too few", u64::from(second.granules) * GRANULE >> 20));
-        }
-        let short = second.from + u64::from(second.used) * GRANULE;
-        second.used += count as u32;
         b.heaps.push(Tiles::whole(h));
-        self.window(short / STEP)?;
         self.map(&mut b, vec![Run { window: short / STEP, earlier: 0, to: (short % STEP / GRANULE) as u32, heap: n, from: 0, tiles: count as u32 }])?;
         // SAFETY: a plain question.
         Ok(Mapped { va: unsafe { resource.GetGPUVirtualAddress() }, cpu, resource, bytes: count * GRANULE, short })
@@ -1468,6 +1706,19 @@ impl Space {
         found
     }
 
+    /// Which second address an address below [`SHORT`] is, if it is one: its granule, counted from the beginning of their stretch.
+    pub(crate) fn second_at(&self, short: u64) -> Option<usize> {
+        (self.second_from != 0 && (self.second_from..SHORT).contains(&short)).then(|| ((short - self.second_from) / GRANULE) as usize)
+    }
+
+    /// As after hours of play: every second address is given to somebody.
+    #[cfg(test)]
+    pub(super) fn none_left(&self) {
+        let mut b = self.lock();
+        let second = b.second.as_mut().expect("low addresses");
+        second.free = Stretches::default();
+    }
+
     fn second(&self, address: u64, len: u64) -> Option<u64> {
         if !Self::holds(address, len) || self.shown(address).is_some() {
             return None;
@@ -1493,17 +1744,12 @@ impl Space {
             known(n);
             return place(n);
         }
-        let n = match second.free.get_mut(&count).and_then(Vec::pop) {
-            Some(n) => n,
-            None if second.used + count <= second.granules => {
-                second.used += count;
-                second.used - count
-            }
-            None => return None,
-        };
+        self.window(window).ok()?;
+        // (Below the granules there are.)
+        let n = second.free.take(count.into())? as u32;
         let mut runs = Vec::new();
         for (k, g) in (first..first + u64::from(count)).enumerate() {
-            second.at.entry(g).or_default().push(n + k as u32);
+            second.at.entry(g).or_default().push((n + k as u32, (first, count)));
             // (Without memory yet: it is shown here too as soon as it has some.)
             if let Some(&(heap, tile)) = b.places.get(&g) {
                 runs.push(Run { window, earlier: 0, to: ((from % STEP) / GRANULE) as u32 + n + k as u32, heap, from: tile, tiles: 1 });
@@ -1511,7 +1757,6 @@ impl Space {
         }
         second.of.insert((first, count), n);
         self.counts.second.fetch_add(u64::from(count), Relaxed);
-        self.window(window).ok()?;
         if !runs.is_empty() {
             self.map(b, runs).ok()?;
         }
@@ -1737,6 +1982,7 @@ impl Space {
             + "; "
             + &self.mapper.line()
             + &if self.copies { format!(", {} of their writes from other memory; {} MiB beside the card in place of its own", c.from_elsewhere.load(Relaxed), mib(&c.beside)) } else { String::new() }
+            + &cvv::left(&self.device).map_or_else(String::new, |(all, free)| format!("; NVIDIA's driver shows the processor {} MiB of the card's memory, {} of them free", all >> 20, free >> 20))
     }
 }
 
@@ -1747,9 +1993,68 @@ mod tests {
     use super::*;
     use crate::render::testgpu::Gpu;
 
+    #[test]
+    fn decommit_overlaps_only_the_opened_granules() {
+        let start = 2 << 20;
+        let (from, to) = granules(start, start + 2_058_240);
+        assert_eq!((from, to), (start, start + 32 * GRANULE));
+        let shared = |at, end| overlap(from, to, at, end);
+        assert_eq!(shared(from - GRANULE, from), 0);
+        assert_eq!(shared(to, to + GRANULE), 0);
+        assert_eq!(shared(from, to), 32 * GRANULE);
+        assert_eq!(shared(to - GRANULE, to), GRANULE);
+        assert_eq!(shared(from - GRANULE, from + GRANULE), GRANULE);
+        assert_eq!(shared(to - GRANULE, to + GRANULE), GRANULE);
+        assert_eq!(shared(from - GRANULE, to + GRANULE), 32 * GRANULE);
+    }
+
+    #[test]
+    fn stretches_that_touch_are_told_as_one() {
+        assert_eq!(runs(Vec::new()), "nowhere");
+        assert_eq!(runs(vec![(0x3000, 0x1000), (0x1000, 0x1000), (0x2000, 0x800), (0x2400, 0x100)]), "0x1000 to 0x2800, 0x3000 to 0x4000");
+        assert!(runs((0..50).map(|i| (i << 20, 1)).collect()).ends_with(", 10 more"));
+    }
+
     /// Different bytes for every place: a command that takes a wrong one must not find the same.
     fn bytes_of(n: usize, len: u32) -> Vec<u8> {
         (0..len).map(|i| (i.wrapping_mul(31).wrapping_add(n as u32 * 0x9e37) >> 3) as u8 ^ n as u8).collect()
+    }
+
+    #[test]
+    fn the_log_names_who_has_the_low_addresses() {
+        const BYTES: u64 = 8 << 20;
+        // SAFETY: a plain reservation, which goes again below.
+        let at = unsafe { VirtualAlloc(None, BYTES as usize, MEM_RESERVE, PAGE_NOACCESS) } as u64;
+        assert_ne!(at, 0);
+        assert_eq!(who_has(at, at + BYTES), format!("0 MiB of 8 are free, 0 in one piece; 1 others have the rest: 8 MiB at {at:#x} (memory)"));
+        // SAFETY: the reservation above, with nothing in it.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }.unwrap();
+        assert!(who_has(LOWEST, SHORT).contains("MiB of 1791 are free"), "{}", who_has(LOWEST, SHORT));
+    }
+
+    #[test]
+    fn a_granule_that_goes_takes_every_row_along_it_is_in() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        let (g, end) = (6u64 << 30, (6u64 << 30) + GRANULE);
+        // Alone, with the one before it, with the one after it, and that one alone.
+        let rows = [(g, 64), (g - 32, 64), (end - 32, 64), (end, 64)];
+        for (address, _) in rows {
+            space.hold(address & !(GRANULE - 1), GRANULE).expect("held");
+        }
+        let short = rows.map(|(address, len)| space.short(address, len).expect("a short address"));
+        assert_eq!(space.counts.second.load(Relaxed), 6);
+        // (Two of them begin in it.)
+        space.let_go(g, GRANULE);
+        space.let_go(g, GRANULE);
+        (0..FRAMES + 1).for_each(|_| space.frame());
+        let b = space.lock();
+        let second = b.second.as_ref().unwrap();
+        assert_eq!((space.counts.second.load(Relaxed), second.of.len(), second.at.len()), (1, 1, 1));
+        let rest = u64::from(second.shared);
+        assert_eq!(second.free.all(), [(0, 5), (6, rest - 6)], "what went is one piece");
+        drop(b);
+        assert_eq!(space.short(end, 64), Some(short[3]), "the other one keeps its own");
     }
 
     #[test]
@@ -2464,8 +2769,14 @@ mod tests {
         assert!(!space.is_shown(held) && show(held, 8) == Ok(true) && space.is_shown(held));
         assert_eq!(space.counts.shows.load(Relaxed), 2, "a piece is opened once");
         drop(space);
-        // SAFETY: our own allocation, no longer used.
-        unsafe { VirtualFree(runs as *mut _, 0, MEM_RELEASE) }.expect("freed");
+        // (The driver may hold the pages for a moment longer than the heap over them is there: Windows does not take them back then.)
+        let freed = (0..200).find(|&n| {
+            std::thread::sleep(std::time::Duration::from_millis(u64::from(n > 0) * 10));
+            // SAFETY: our own allocation, no longer used.
+            unsafe { VirtualFree(runs as *mut _, 0, MEM_RELEASE) }.is_ok()
+        });
+        println!("freed at try {freed:?}");
+        assert!(freed.is_some(), "not freed");
     }
 
     /// The engine writes a buffer's views before it says that it made it, so the title's memory can be shown where a buffer of the card's alone is
@@ -2616,5 +2927,66 @@ mod tests {
             left() < BYTES >> 21
         });
         assert!(gone, "{} MiB of {} stayed behind", left(), BYTES >> 20);
+    }
+
+    /// (These three after tikD1337's pull request 1237.)
+    #[test]
+    fn second_addresses_that_went_are_one_piece_for_the_lasting_copies() {
+        let mut s = Second::new(0, 74, 8);
+        assert_eq!(s.for_ours(1), Some(0));
+        let names = |s: &mut Second, g: u64, count: u32| {
+            let n = s.free.take(count.into())? as u32;
+            s.of.insert((g, count), n);
+            (0..count).for_each(|k| s.at.entry(g + u64::from(k)).or_default().push((n + k, (g, count))));
+            Some(n)
+        };
+        for g in 0..65 {
+            assert_eq!(names(&mut s, g, 1), Some(g as u32 + 1));
+        }
+        assert_eq!(names(&mut s, 99, 1), None, "what is aside is not for names");
+        assert_eq!((s.for_ours(8), s.for_ours(1)), (Some(66), None));
+        s.not_for_ours(66, 8);
+        assert_eq!((s.free.all(), s.aside.all()), (vec![], vec![(66, 8)]));
+        // Every other one first: none of the holes is long enough for two.
+        (0..65).step_by(2).for_each(|g| assert_eq!(s.forget(g), 1));
+        assert_eq!(s.free.take(2), None);
+        (1..65).step_by(2).for_each(|g| assert_eq!(s.forget(g), 1));
+        assert_eq!(s.for_ours(64), Some(1));
+        assert!(s.at.is_empty() && s.of.is_empty() && s.free.take(u64::MAX).is_none());
+    }
+
+    #[test]
+    fn a_granule_goes_so_many_frames_after_it_was_left_for_the_last_time() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        let mut b = space.lock();
+        b.held.insert(7, 1);
+        b.let_go(7, 10);
+        b.held.insert(7, 1);
+        b.let_go(7, 14);
+        assert_eq!((b.over(10 + FRAMES), b.over(14 + FRAMES - 1)), (None, None));
+        assert_eq!((b.over(14 + FRAMES), b.over(100)), (Some(7), None));
+        // Twice in one frame: once.
+        for _ in 0..2 {
+            b.held.insert(8, 1);
+            b.let_go(8, 110);
+        }
+        assert_eq!((b.over(110 + FRAMES), b.over(110 + FRAMES)), (Some(8), None));
+        assert!(b.leaving.is_empty() && b.left.is_empty());
+    }
+
+    #[test]
+    fn thousands_of_free_pieces_cost_no_time() {
+        let mut s = Stretches::of(28_000);
+        (0..28_000).for_each(|n| assert_eq!(s.take(1), Some(n)));
+        (0..28_000).step_by(2).for_each(|n| s.give(n, 1));
+        let began = Instant::now();
+        for _ in 0..20_000 {
+            let n = s.take(1).expect("one of them");
+            s.give(n, 1);
+        }
+        assert!(began.elapsed().as_millis() < 500, "{:?}", began.elapsed());
+        (1..28_000).step_by(2).for_each(|n| s.give(n, 1));
+        assert_eq!(s.all(), [(0, 28_000)]);
     }
 }

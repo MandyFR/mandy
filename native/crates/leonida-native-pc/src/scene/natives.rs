@@ -3,7 +3,7 @@
 //!
 //! Ported from PengVIn, GPL-3, crates/pengvin-loader/src/script_hook.rs.
 //!
-//! 12-20. For build 1.0.2.1 only (the PE timestamp 0x6AF783D4, which
+//! 12-20. For build b99f876b only (the PE timestamp 0x6AF783D4, which
 //! `leonida-native-ultrawide` keys its offsets on too; every address below is an offset
 //! in that image). The title's script interpreter is entered through
 //! `script_call(thread, ...)`. A detour of it (`script_call_hook`) keeps every
@@ -399,10 +399,10 @@ extern "C" fn script_call_hook() {
 /// not (nothing is then changed). Call before the title runs.
 pub(super) fn install(blake3_hex: &str, base: usize, info: &leonida_native_pe::ImageInfo) -> Result<(), String> {
     if !blake3_hex.eq_ignore_ascii_case(BUILD_BLAKE3) {
-        return Err(format!("this title is build {blake3_hex}; the addresses are for {BUILD_BLAKE3} (1.0.2.1) only"));
+        return Err(format!("this title is build {blake3_hex}; the addresses are for {BUILD_BLAKE3} (b99f876b) only"));
     }
     if info.timestamp != TIMESTAMP {
-        return Err(format!("the title's PE timestamp is {}, the addresses know {TIMESTAMP} (1.0.2.1) only", info.timestamp));
+        return Err(format!("the title's PE timestamp is {}, the addresses know {TIMESTAMP} (b99f876b) only", info.timestamp));
     }
     let size = info.size_of_image as usize;
     if [SCRIPT_CALL + SCRIPT_CALL_HEAD.len(), FRAME_NUMBER + 4, PLAYER_PED + 8].iter().any(|&end| end > size) {
@@ -431,7 +431,7 @@ pub(super) fn install(blake3_hex: &str, base: usize, info: &leonida_native_pe::I
     for (&(native, name, _, expected), found) in NATIVES.iter().zip(found) {
         match found {
             Ok(at) if at == expected => handlers[native as usize] = base + at,
-            Ok(at) => refused.push(format!("{name} found at +{at:#x}, 1.0.2.1 has it at +{expected:#x}")),
+            Ok(at) => refused.push(format!("{name} found at +{at:#x}, b99f876b has it at +{expected:#x}")),
             Err(why) => refused.push(format!("{name}: {why}")),
         }
     }
@@ -476,7 +476,7 @@ mod tests {
     #[test]
     fn the_build_is_the_one_mandy_knows_by_hash_and_by_timestamp() {
         assert_eq!(TIMESTAMP, 1_794_606_036);
-        assert!(leonida_native_game::KNOWN_BUILDS.iter().any(|b| b.blake3 == BUILD_BLAKE3 && b.label.contains("1.0.2.1")));
+        assert!(leonida_native_game::KNOWN_BUILDS.iter().any(|b| b.blake3 == BUILD_BLAKE3 && b.label.contains("b99f876b")));
         assert!(leonida_native_game::hooks::hooks(BUILD_BLAKE3).is_some());
     }
 

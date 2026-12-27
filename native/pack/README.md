@@ -110,7 +110,12 @@ Our HLSL has no content of the game in it, so its compiled form may be handed ou
 
 `crates/leonida-native-pack`, called by the first start (NOTICE.md) or by itself:
 `make-pack <the game's folder> <render.pack> [--check] [--against <a pack>] [--before <a pack>]`. With `--raw` it makes `render.raw.pack` alone: the raw forms of five programs
-for Ray Reconstruction (PC_RENDER.md), in a file of the same kind and under the same hashes.
+of the reflections and twenty-one of the light for Ray Reconstruction (PC_RENDER.md), in a file of the same kind and under the same hashes.
+
+Programs that are in none of the game's files, because a mod brings them, come one start later: the renderer writes down each it was asked for and does
+not have (`render/met.rs`, `programs-wanted.bin` in the cache), and what is drawn or computed with it is left out in that session. The next start takes
+them over into `render.more.bin` beside the packs and converts them within seconds into `render.more.pack`, which the renderer opens behind the other
+(`Pack::with_more`): where both have a program, the game's own counts. One that cannot be converted is named in that start's log and stays out.
 
 1. Every container out of the game's files (`leonida-native-archive`).
 2. Each through `leonida-native-shader` with the renderer's heap (`set_view_heap_limit(999_999)`, `set_view_title_limit(606_782)`), constants at root views, no
@@ -162,8 +167,21 @@ anywhere. The converter's own list (`by_hash/idle_lds_reads.rs`) sends such lane
 programs that were missing there. One of them, the hair's shadows with "Ray-traced local shadows" raised, is where a card stopped for good. That this
 read was the cause has not been shown.
 
-**What a new version costs.** `make` takes the pack of the version before (`--before`), and only what has changed is converted; NVIDIA's cards alone have
-version 4, so no other player's pack is made again.
+**One answer for both halves (version 5).** The console loads a number once for its wave of 64. Here each half loads it for itself, and if somebody
+writes that memory in between, the two halves have two numbers. Where a branch asks for the number and the halves wait for each other behind it, one of
+them then waits for good, and the card with it. The shadow mask builders are such programs: they walk the list of lights, which the game's processor
+writes, into one of two places by turns. `emit::with_agreed_branches` has the lower half's answer count for both at these branches, for one exchange
+more at each (7 to 10 a program); `AGREED` in `leonida-native-pack` names the five builders. Cards with one wave of 64 do not cut a group in two and have
+nothing of this. In the records of lost NVIDIA cards one of the five is by far the most frequent, but that the list was written just then has not been
+shown.
+
+**The light grid at sizes that are no multiple of 32 (version 5 for NVIDIA, 4 for the others).** The renderer asks a grid of tiles of 32 by 32 pixels which
+lights reach glass and other see-through things. The outline of a light was placed by the picture's true size, and a tile's edges by the count of whole
+tiles, so the two were apart by up to a tile toward the right and lower edge: at 1704 by 960 (2560 by 1440 with DLSS Quality) by three quarters of one
+in width. A light missing from a tile it reaches is a dark triangle there. The edges go by the true size now (`by_hash/code.rs`, "Light grid").
+
+**What a new version costs.** `make` takes the pack of the version before (`--before`), and only what has changed is converted. Version 4 of the last
+release was for NVIDIA's cards alone; the next one (5 there, 4 elsewhere) changes some sixty programs for everybody.
 
 ## Programs a driver refuses (NVIDIA, version 4)
 

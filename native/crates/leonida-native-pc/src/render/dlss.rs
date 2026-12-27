@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
+use super::clock;
 use super::fsr;
 use super::neural;
 use super::passes::{Is, plain, turn};
@@ -205,12 +206,24 @@ pub(super) fn prepare(device: &ID3D12Device, models: &[std::path::PathBuf]) -> R
     // SAFETY: what it made for us.
     unsafe { (ngx.destroy)(can) };
     if there != Some(1) {
-        return Err(format!("this card or driver has none ({why:x?})"));
+        let missing = missing(why, models.iter().any(|m| m.join(super::nvidia_files::UPSCALER).is_file()));
+        if let Some(missing) = &missing {
+            super::generate::offered(super::generate::Generator::Dlss, Err(missing.clone()));
+        }
+        return Err(missing.unwrap_or_else(|| format!("this card or driver has none ({why:x?})")));
     }
     rr::offered(rr::answer(rays, models.iter().any(|m| m.join(super::nvidia_files::RAYS).is_file())));
     let _ = NGX.set(ngx);
     super::generate::offered(super::generate::Generator::Dlss, generates);
     Ok(path)
+}
+
+/// What to do where the card could have DLSS and only the library's file is not there: `why` it is not to be had, and whether the `file` is in one of
+/// the folders looked in.
+fn missing(why: Option<u32>, file: bool) -> Option<String> {
+    /// NVSDK_NGX_Result_FAIL_FeatureNotFound
+    const NOT_FOUND: u32 = 0xBAD0_0004;
+    (why == Some(NOT_FOUND) && !file).then(|| format!("{} is missing: `mandy get-dlss` fetches it", super::nvidia_files::UPSCALER))
 }
 
 /// Gets DLSS ready if it is to be had.
@@ -384,9 +397,12 @@ fn halton(mut index: i32, base: i32) -> f32 {
     sum
 }
 
+const PHASES_WITH_RAYS: i32 = 32;
+
 /// How many such places there are for a width drawn and a width shown.
-fn phases(render: u32, output: u32) -> i32 {
-    (8 * u128::from(output).pow(2)).div_ceil(u128::from(render.max(1)).pow(2)).min(i32::MAX as u128) as i32
+fn phases(render: u32, output: u32, rays: bool) -> i32 {
+    let by_size = (8 * u128::from(output).pow(2)).div_ceil(u128::from(render.max(1)).pow(2)).min(i32::MAX as u128) as i32;
+    if rays { by_size.max(PHASES_WITH_RAYS) } else { by_size }
 }
 
 extern "system" fn query(context: *mut usize, desc: *mut u8) -> u32 {
@@ -412,7 +428,7 @@ extern "system" fn query(context: *mut usize, desc: *mut u8) -> u32 {
                 if out.is_null() {
                     return WRONG;
                 }
-                out.write(phases(field(desc, 0x10), field(desc, 0x14)));
+                out.write(phases(field(desc, 0x10), field(desc, 0x14), rr::on()));
             }
             0x1_0005 => {
                 let (index, count) = (field::<i32>(desc, 0x10), field::<i32>(desc, 0x14));
@@ -467,6 +483,17 @@ pub(crate) fn ask_model(model: Option<u32>) {
     MODEL.store(model.unwrap_or(OURS), Relaxed);
 }
 
+fn marks(flags: u32, auto_exposure: bool, rays: bool) -> i32 {
+    let marks = [
+        (flags & HDR != 0, 1),
+        (flags & VECTORS_AT_OUTPUT == 0, 2),
+        (flags & VECTORS_JITTERED != 0, 4),
+        (flags & DEPTH_INVERTED != 0, 8),
+        (auto_exposure && !rays, 64),
+    ];
+    marks.iter().map(|&(on, bit)| if on { bit } else { 0 }).sum()
+}
+
 /// The library is ours, and `list` is open.
 fn feature(ngx: &Ngx, flags: u32, list: *mut c_void, render: [u32; 2], output: [u32; 2], auto_exposure: bool, rays: bool) -> Result<Feature, String> {
     let mut params = std::ptr::null_mut();
@@ -476,12 +503,11 @@ fn feature(ngx: &Ngx, flags: u32, list: *mut c_void, render: [u32; 2], output: [
         return Err(format!("no parameters ({said:#x})"));
     }
     let map = Map(params);
-    let marks = [(flags & HDR != 0, 1), (flags & VECTORS_AT_OUTPUT == 0, 2), (flags & VECTORS_JITTERED != 0, 4), (flags & DEPTH_INVERTED != 0, 8), (auto_exposure, 64)];
     for (name, value) in [(c"CreationNodeMask", 1), (c"VisibilityNodeMask", 1), (c"Width", render[0]), (c"Height", render[1]), (c"OutWidth", output[0]), (c"OutHeight", output[1])] {
         map.u32(name, value);
     }
     map.i32(c"PerfQualityValue", quality(render[0] as f32 / output[0].max(1) as f32));
-    map.i32(c"DLSS.Feature.Create.Flags", marks.iter().map(|&(on, bit)| if on { bit } else { 0 }).sum());
+    map.i32(c"DLSS.Feature.Create.Flags", marks(flags, auto_exposure, rays));
     map.i32(c"DLSS.Enable.Output.Subrects", 0);
     map.i32(c"FreeMemOnReleaseFeature", 1);
     let model = if rays { rr::model() } else { MODEL.load(Relaxed) };
@@ -712,6 +738,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             map.i32(c"Reset", i32::from(reset || fresh));
             map.u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
+            clock::part(if found.is_some() { "Ray Reconstruction" } else { "DLSS" });
             // SAFETY: an open list of ours; the feature and the textures stay for as long as the card needs them.
             let said = unsafe { (ngx.evaluate)(list.as_raw(), f.handle as *const c_void, map.0, std::ptr::null()) };
             if well(said) { Ok(()) } else { Err(format!("the library refuses a picture ({said:#x})")) }
@@ -807,6 +834,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             asked.last = done.is_ok().then_some(false);
             done
         })();
+        clock::part("sharpening");
         drop(one);
         if done.is_ok() {
             let picture = neural::Picture {
@@ -828,6 +856,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             None => {}
         }
         turn(list, &out.resource, Is::Written, Is::Home);
+        clock::part("copies for pictures in between");
         if done.is_ok() {
             inputs = super::generate::copied(list, &depth, &vectors, said);
         }
@@ -843,6 +872,16 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_file_is_named_and_a_card_without_it_is_not_blamed_on_a_file() {
+        let not_found = Some(0xBAD0_0004_u32);
+        assert_eq!(missing(not_found, false).as_deref(), Some("nvngx_dlss.dll is missing: `mandy get-dlss` fetches it"));
+        // The file is there, and the library does not take it; the card has none; the library did not say.
+        for (why, file) in [(not_found, true), (Some(0xBAD0_0001_u32), false), (None, false)] {
+            assert_eq!(missing(why, file), None, "{why:x?} {file}");
+        }
+    }
 
     /// What the library says with the models of one folder, `LEONIDA_NATIVE_TEST_MODELS`. (It begins once in a program, so this is one for by hand.)
     #[test]
@@ -865,10 +904,19 @@ mod tests {
 
     #[test]
     fn places_within_a_pixel_are_as_many_as_the_guide_says() {
-        assert_eq!([phases(2560, 2560), phases(1280, 2560), phases(1707, 2560)], [8, 32, 18]);
+        assert_eq!([2560, 1280, 1707].map(|render| phases(render, 2560, false)), [8, 32, 18]);
+        assert_eq!([2560, 1280, 1707, 853].map(|render| phases(render, 2560, true)), [32, 32, 32, 73], "Ray Reconstruction wants no fewer than 32");
         let all: Vec<[f32; 2]> = (1..=8).map(|i| [halton(i, 2) - 0.5, halton(i, 3) - 0.5]).collect();
         assert!(all.iter().flatten().all(|v| (-0.5..0.5).contains(v)));
         assert_eq!(all[0][0], 0.0);
+    }
+
+    #[test]
+    fn ray_reconstruction_is_not_told_to_find_the_exposure() {
+        let flags = HDR | DEPTH_INVERTED;
+        assert_eq!([true, false].map(|auto_exposure| marks(flags, auto_exposure, false)), [1 | 2 | 8 | 64, 1 | 2 | 8]);
+        assert_eq!([true, false].map(|auto_exposure| marks(flags, auto_exposure, true)), [1 | 2 | 8; 2]);
+        assert_eq!(marks(VECTORS_AT_OUTPUT | VECTORS_JITTERED, false, true), 4);
     }
 
     #[test]

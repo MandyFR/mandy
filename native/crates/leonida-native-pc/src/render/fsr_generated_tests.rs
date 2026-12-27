@@ -123,7 +123,7 @@ fn a_frame_is_three_calls_of_one_number_and_a_refusal_says_which() {
     let inputs = Inputs { copies: copies.clone(), said: said(), view: Some(view), consumed: Default::default() };
     let mut answers = Vec::new();
     for reset in [true, false, false] {
-        let work = Work { swap_chain: 0x99 as *mut c_void, picture: &picture, into: &into, inputs: &inputs, view: &view, milliseconds: 20.0, reset, bright: false };
+        let work = Work { swap_chain: 0x99 as *mut c_void, picture: &picture, into: &into, inputs: &inputs, view: &view, earlier: None, milliseconds: 20.0, reset, bright: false };
         // SAFETY: an open list; the library of ours records nothing.
         gpu.run(|list| answers.push(unsafe { made.record(list, &work) }));
     }
@@ -175,7 +175,7 @@ fn the_library_makes_the_picture_between_two() {
         filled(&copies.vectors, DXGI_FORMAT_R16G16_FLOAT, &|x, y| if inside(x, y, left) { 0xD000 } else { 0 });
         filled(&picture, format, &|x, y| if inside(x, y, left) { 900 | 900 << 10 | 900 << 20 | 3 << 30 } else { 100 | 100 << 10 | 100 << 20 | 3 << 30 });
         let inputs = Inputs { copies: copies.clone(), said, view: Some(view), consumed: Default::default() };
-        let work = Work { swap_chain: std::ptr::null_mut(), picture: &picture, into: &into, inputs: &inputs, view: &view, milliseconds: 20.0, reset: n == 0, bright: false };
+        let work = Work { swap_chain: std::ptr::null_mut(), picture: &picture, into: &into, inputs: &inputs, view: &view, earlier: None, milliseconds: 20.0, reset: n == 0, bright: false };
         let mut done = Ok(());
         // SAFETY: an open list; everything lives until it has run.
         gpu.run(|list| done = unsafe { made.record(list, &work) });
@@ -189,6 +189,168 @@ fn the_library_makes_the_picture_between_two() {
     let middle = (left - STEP / 2) as usize;
     assert!(from.abs_diff(middle) <= 4 && to.abs_diff(middle + 159) <= 4, "{from} to {to}, not {middle} to {}", middle + 159);
     drop(made);
+    let complaints = gpu.complaints();
+    assert!(complaints.is_empty(), "{}", complaints.join(" | "));
+}
+
+/// A road under a camera that drives on above it, 2 m with every frame, and the back of a car that stays where it is before it: as they are at a place
+/// of the picture (parts of its size), how bright and how far away. The road has soft stripes across.
+struct Road {
+    /// How far the camera is, and how far it was the frame before.
+    at: [f32; 2],
+}
+
+const HIGH: f32 = 1.6;
+const PLANES: [f32; 2] = [10_000.0, 0.05];
+const DEGREES: f32 = 50.0;
+const ASPECT: f32 = 16.0 / 9.0;
+
+impl Road {
+    fn frame(n: u32) -> Road {
+        Road { at: [n as f32 * 2.0, (n as f32 - 1.0) * 2.0] }
+    }
+
+    fn sees(&self, x: f32, y: f32) -> (f32, f32, bool) {
+        let tan = (DEGREES.to_radians() / 2.0).tan();
+        let (right, up) = ((x * 2.0 - 1.0) * tan * ASPECT, (1.0 - y * 2.0) * tan);
+        if (right * 5.0).abs() < 1.0 && (0.4..1.2).contains(&(HIGH + up * 5.0)) {
+            return (0.9, 5.0, false);
+        }
+        let far = -HIGH / up;
+        if up > -0.01 { (0.3, PLANES[0], false) } else { (0.2 + 0.05 * ((far + self.at[0]) * 3.0).sin(), far, true) }
+    }
+
+    fn view(&self, which: usize) -> View {
+        generate::tests::view_with([0.0, HIGH, -self.at[which]], PLANES[1], PLANES[0], DEGREES, ASPECT)
+    }
+
+    /// The depth and movement at every place, and the depth the camera before saw there.
+    fn gives(&self, [wide, high]: [u32; 2]) -> [Vec<u32>; 3] {
+        let depth = |far: f32| ((PLANES[1] * PLANES[0] / far - PLANES[1]) / (PLANES[0] - PLANES[1])).to_bits();
+        let mut all = [Vec::new(), Vec::new(), Vec::new()];
+        for (y, x) in (0..high).flat_map(|y| (0..wide).map(move |x| (y, x))) {
+            let (x, y) = ((x as f32 + 0.5) / wide as f32, (y as f32 + 0.5) / high as f32);
+            let (_, far, road) = self.sees(x, y);
+            let was = if road { far + self.at[0] - self.at[1] } else { far };
+            let moved = [(x - 0.5) * (far / was - 1.0) * wide as f32, (y - 0.5) * (far / was - 1.0) * high as f32];
+            all.iter_mut().zip([depth(far), half(moved[0]) | half(moved[1]) << 16, depth(was)]).for_each(|(all, v)| all.push(v));
+        }
+        all
+    }
+}
+
+fn half(v: f32) -> u32 {
+    let bits = v.to_bits();
+    let power = (bits >> 23 & 0xFF) as i32 - 112;
+    (bits >> 16 & 0x8000) | if power > 0 { (power as u32) << 10 | bits >> 13 & 0x3FF } else { 0 }
+}
+
+/// Fills a texture of four bytes a place, which is at home before and behind it.
+fn fill(gpu: &Gpu, texture: &ID3D12Resource, format: DXGI_FORMAT, size: [u32; 2], all: &[u32]) {
+    let bytes: Vec<u8> = all.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let buffer = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, bytes.len() as u64, D3D12_RESOURCE_FLAG_NONE);
+    gpu.write_buffer(&buffer, 0, &bytes);
+    gpu.copy_rows(texture, &buffer, format, size, size[0] * 4, true);
+    // SAFETY: an open list, a texture that is there.
+    gpu.run(|list| unsafe { old(list, &[texture], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON) });
+}
+
+fn words(gpu: &Gpu, texture: &ID3D12Resource, format: DXGI_FORMAT, size: [u32; 2]) -> Vec<u32> {
+    let buffer = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, u64::from(size[0] * size[1] * 4), D3D12_RESOURCE_FLAG_NONE);
+    gpu.copy_rows(texture, &buffer, format, size, size[0] * 4, false);
+    gpu.read_buffer(&buffer, 0, u64::from(size[0] * size[1] * 4)).chunks_exact(4).map(|t| u32::from_le_bytes([t[0], t[1], t[2], t[3]])).collect()
+}
+
+fn copies(gpu: &Gpu, size: [u32; 2]) -> Arc<Copies> {
+    let texture = |format| generate::texture(&gpu.device, &plain(size, format, D3D12_RESOURCE_FLAG_NONE)).unwrap();
+    Arc::new(Copies::for_tests(texture(DXGI_FORMAT_R32_FLOAT), texture(DXGI_FORMAT_R16G16_FLOAT)))
+}
+
+#[test]
+fn a_depth_is_what_the_camera_before_saw_of_what_stands_still() {
+    let Some(gpu) = Gpu::get() else { return };
+    const SIZE: [u32; 2] = [320, 180];
+    let copies = copies(&gpu, SIZE);
+    let road = Road::frame(3);
+    let [now, moved, was] = road.gives(SIZE);
+    fill(&gpu, &copies.depth, DXGI_FORMAT_R32_FLOAT, SIZE, &now);
+    fill(&gpu, &copies.vectors, DXGI_FORMAT_R16G16_FLOAT, SIZE, &moved);
+    let said = Said { render: SIZE, vectors_size: SIZE, ..generate::tests::SAID_LARGE };
+    let mut distances = Distances::default();
+    let mut made = Err(String::new());
+    let words_of = |to: &View| distance_words(&said, &road.view(0), to).unwrap();
+    gpu.run(|list| made = distances.record(list, &copies, &words_of(&road.view(1)), SIZE));
+    let got = words(&gpu, &made.unwrap(), DXGI_FORMAT_R32_FLOAT, SIZE);
+    let off = |got: &[u32], want: &[u32]| got.iter().zip(want).filter(|(g, w)| (f32::from_bits(**g) - f32::from_bits(**w)).abs() > 2e-3 * f32::from_bits(**w).max(1e-4)).count();
+    assert!(off(&now, &was) > 10_000, "the two are the same");
+    // (In the middle of the picture nothing seems to move: there the car's back passes for something that stands still.)
+    let few = off(&got, &was);
+    assert!(few < 400, "{few} are others");
+    // The same camera twice: nothing changes.
+    let still = vec![0; now.len()];
+    fill(&gpu, &copies.vectors, DXGI_FORMAT_R16G16_FLOAT, SIZE, &still);
+    let mut made = Err(String::new());
+    gpu.run(|list| made = distances.record(list, &copies, &words_of(&road.view(0)), SIZE));
+    assert_eq!(off(&words(&gpu, &made.unwrap(), DXGI_FORMAT_R32_FLOAT, SIZE), &now), 0);
+    assert_eq!(distances.depths.len(), 1);
+    // The engine's has a stencil too, and is made for drawing.
+    let flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    let engines = Arc::new(Copies::for_tests(generate::texture(&gpu.device, &plain(SIZE, DXGI_FORMAT_R32G8X24_TYPELESS, flags)).unwrap(), copies.vectors.clone()));
+    let bytes: Vec<u8> = now.iter().flat_map(|v| v.to_le_bytes()).collect();
+    // (Rows for a texture begin at multiples of 256: these do.)
+    let buffer = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, bytes.len() as u64, D3D12_RESOURCE_FLAG_NONE);
+    gpu.write_buffer(&buffer, 0, &bytes);
+    // SAFETY: an open list, a texture that is there.
+    gpu.run(|list| unsafe {
+        generate::turn(list, &[&engines.depth], generate::Lie::Home, generate::Lie::CopiedInto);
+        Gpu::records_rows(list, &engines.depth, &buffer, DXGI_FORMAT_R32_TYPELESS, SIZE, SIZE[0] * 4, true);
+        generate::turn(list, &[&engines.depth], generate::Lie::CopiedInto, generate::Lie::Home);
+    });
+    fill(&gpu, &copies.vectors, DXGI_FORMAT_R16G16_FLOAT, SIZE, &moved);
+    let mut made = Err(String::new());
+    gpu.run(|list| made = distances.record(list, &engines, &words_of(&road.view(1)), SIZE));
+    assert_eq!(off(&words(&gpu, &made.unwrap(), DXGI_FORMAT_R32_FLOAT, SIZE), &was), few);
+    let complaints = gpu.complaints();
+    assert!(complaints.is_empty(), "{}", complaints.join(" | "));
+}
+
+/// The road that has just come out from under the car does not get the car's back. Only where `LEONIDA_NATIVE_FSR_PATH` names AMD's folder.
+#[test]
+fn the_library_draws_no_second_car_on_the_road() {
+    let Some(folder) = std::env::var_os("LEONIDA_NATIVE_FSR_PATH").map(PathBuf::from).filter(|f| f.join(PART).is_file()) else { return };
+    let Some(gpu) = Gpu::get() else { return };
+    let library: &'static Library = Box::leak(Box::new(load(&folder, LIBRARY).unwrap().0));
+    const SIZE: [u32; 2] = [1280, 720];
+    let format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    let texture = |flags| generate::texture(&gpu.device, &plain(SIZE, format, flags)).unwrap();
+    let (copies, picture, into) = (copies(&gpu, SIZE), texture(D3D12_RESOURCE_FLAG_NONE), [texture(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)]);
+    let said = Said { render: SIZE, vectors_size: SIZE, planes: PLANES, fov: DEGREES.to_radians(), ..generate::tests::SAID_LARGE };
+    // How many places below the car are as bright as it.
+    let bright = |with: bool| {
+        let made = Generation::of(library, &gpu.device, For { size: SIZE, format, render: SIZE }, marks(&said, format, false)).unwrap();
+        for n in 0..5 {
+            let road = Road::frame(n);
+            let [depth, moved, _] = road.gives(SIZE);
+            fill(&gpu, &copies.depth, DXGI_FORMAT_R32_FLOAT, SIZE, &depth);
+            fill(&gpu, &copies.vectors, DXGI_FORMAT_R16G16_FLOAT, SIZE, &moved);
+            let grey = |i: u32| ((road.sees(((i % SIZE[0]) as f32 + 0.5) / SIZE[0] as f32, ((i / SIZE[0]) as f32 + 0.5) / SIZE[1] as f32).0 * 1023.0) as u32) * 0x10_0401 | 3 << 30;
+            fill(&gpu, &picture, format, SIZE, &(0..SIZE[0] * SIZE[1]).map(grey).collect::<Vec<_>>());
+            let (view, last) = (road.view(0), road.view(1));
+            let inputs = Inputs { copies: copies.clone(), said, view: Some(view), consumed: Default::default() };
+            let earlier = Some(&last).filter(|_| with);
+            let work = Work { swap_chain: std::ptr::null_mut(), picture: &picture, into: &into, inputs: &inputs, view: &view, earlier, milliseconds: 25.0, reset: n == 0, bright: false };
+            let mut done = Ok(());
+            // SAFETY: an open list; everything lives until it has run.
+            gpu.run(|list| done = unsafe { made.record(list, &work) });
+            done.unwrap();
+        }
+        // (The car's back ends at row 545.)
+        words(&gpu, &into[0], format, SIZE)[(560 * SIZE[0]) as usize..].iter().filter(|v| **v & 1023 > 400).count()
+    };
+    let (without, with) = (bright(false), bright(true));
+    println!("bright below the car: {without}, and {with} with the depth the camera before saw");
+    assert!(without > 5000, "the library needs no such depth any more: {without}");
+    assert!(with < 100, "{with}");
     let complaints = gpu.complaints();
     assert!(complaints.is_empty(), "{}", complaints.join(" | "));
 }

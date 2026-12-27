@@ -106,6 +106,11 @@ impl Gpu {
 
     /// Copies rows of `pitch` bytes from a buffer into a texture at home, or from it.
     pub(crate) fn copy_rows(&self, texture: &ID3D12Resource, buffer: &ID3D12Resource, format: DXGI_FORMAT, size: [u32; 2], pitch: u32, into: bool) {
+        self.run(|list| Gpu::records_rows(list, texture, buffer, format, size, pitch, into));
+    }
+
+    /// The same in an open list.
+    pub(crate) fn records_rows(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, buffer: &ID3D12Resource, format: DXGI_FORMAT, size: [u32; 2], pitch: u32, into: bool) {
         let whole = |r: &ID3D12Resource, kind, what| D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer nobody releases.
             pResource: unsafe { std::mem::transmute_copy(r) },
@@ -120,7 +125,7 @@ impl Gpu {
         let b = whole(buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: rows });
         let (to, from) = if into { (&t, &b) } else { (&b, &t) };
         // SAFETY: the caller's rows lie inside the buffer.
-        self.run(|l| unsafe { l.CopyTextureRegion(to, 0, 0, 0, from, None) });
+        unsafe { list.CopyTextureRegion(to, 0, 0, 0, from, None) };
     }
 
     /// What the card has at an address of the engine's: also where the processor does not see its memory.

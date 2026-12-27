@@ -32,6 +32,7 @@ use super::clock;
 use super::crash;
 use super::layouts::{Bound, Range, Tracker};
 use super::listing;
+use super::many;
 use super::pipelines::{Made, Rectangles};
 use super::plan::{Plan, Run, Source, StagePlan, WordsAt};
 use super::programs::{Program, Programs};
@@ -871,9 +872,7 @@ impl Recorder {
                 // SAFETY: the list's end; everything went home.
                 unsafe { listing::left(self.number, &open.list, &r.device, self.tracker.seen()) };
             }
-            if let Some(clock) = clock::running() {
-                clock.close(&mut open);
-            }
+            clock::closes(&mut open);
             work::ends(&open);
             // SAFETY: a list of ours, recorded on this thread.
             if let Err(e) = unsafe { open.list.Close() } {
@@ -908,7 +907,10 @@ impl Recorder {
         self.mark(clock::ASIDE, || "lists of our own".into());
         let list = self.list();
         self.tracker.emit(&list);
-        f(&list);
+        match &mut self.open {
+            Some(open) => clock::parts(clock::running(), open, || f(&list)),
+            None => f(&list),
+        }
         textures.iter().for_each(|t| self.tracker.after_visit(t, Range::whole(t)));
         self.tracker.memory();
         self.worked = true;
@@ -1253,6 +1255,10 @@ impl Recorder {
                 }
             }
             slow::is_over(began, || format!("to dispatch {} ({pipe:?}, {indirect:x?})", made.past()));
+            if many::OURS.counts() {
+                let program = self.program.as_ref().map(|(_, p)| p);
+                many::OURS.takes(object, indirect.is_none().then_some(groups), || program.map(|p| p.names()).unwrap_or_default());
+            }
             if listing::on() {
                 let what = indirect.map_or_else(|| format!("dispatch {} {} {}", groups[0], groups[1], groups[2]), |a| format!("dispatch at {a:#x}"));
                 self.write_down(pipe, &what, indirect.map(|a| (2, a)), Some((made, 0)), None);
@@ -1272,6 +1278,7 @@ impl Recorder {
                 self.even_out(pipe);
                 self.own_rays(pipe);
             }
+            self.smooth(pipe);
         }
     }
 
@@ -2301,6 +2308,7 @@ impl Recorder {
                     }
                     Source::QuadMask => quad,
                     Source::RawShifts => shifts,
+                    Source::Frames => r.space.frames() as u32,
                     Source::Other(what) => {
                         r.why(&format!("a program wants a word of kind {what:#x}"));
                         0

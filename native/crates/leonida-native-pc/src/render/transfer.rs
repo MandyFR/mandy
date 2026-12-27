@@ -389,7 +389,7 @@ impl Recorder {
         // SAFETY: as above.
         unsafe { self.barriers() };
         written.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
-        self.mark(clock::COPIES, || "rows for the title's processor".into());
+        self.mark(clock::ROWS, || "rows for the title's processor".into());
         let list = self.list();
         self.tracker.emit(&list);
         for t in &written {

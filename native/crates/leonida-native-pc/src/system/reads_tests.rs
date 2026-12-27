@@ -1,4 +1,4 @@
-use super::super::files::tests::{Folder, bytes, stream, threads};
+use super::super::files::tests::{Folder, bytes, stream, threads, went_bad};
 use super::*;
 
 fn read_from(from: Source, stored: usize, packing: Packing, out: &mut [u8]) -> Read {
@@ -57,6 +57,18 @@ fn helpers_come_when_many_wait() {
     add(&mut lanes, URGENT, 40);
     assert!((0..29).all(|_| lanes.next_for_help(12).is_some_and(|(lane, _)| lane == URGENT)));
     assert!(lanes.next_for_help(12).is_none() && lanes.waiting() == 11);
+}
+
+#[test]
+fn a_small_processor_has_helpers_enough_for_its_drive() {
+    assert_eq!([2, 3, 4, 6].map(helpers), [4, 4, 4, 6]);
+}
+
+#[test]
+fn what_is_late_is_not_unpacked_behind_the_game() {
+    let (soon, late) = (LATE - Duration::from_millis(1), LATE);
+    assert_eq!([SOON, SOMETIME].map(|lane| unpacked_at(true, lane, soon)), [THREAD_PRIORITY_BELOW_NORMAL; 2]);
+    assert_eq!([(true, URGENT, soon), (true, SOON, late), (true, SOMETIME, late), (false, SOMETIME, soon)].map(|(h, l, w)| unpacked_at(h, l, w)), [THREAD_PRIORITY_NORMAL; 4]);
 }
 
 #[test]
@@ -221,6 +233,23 @@ fn a_damaged_archive_is_told_of_once() {
     assert!(!tell_of(&damaged.name) && !tell_of(&short.name), "both were told of when they were read");
     assert!(tell_of("g:\\pack\\a.rpf") && !tell_of("g:\\pack\\a.rpf") && !tell_of("pack\\a.rpf"));
     assert!(!tell_of("g:\\a.bin"));
+}
+
+/// What went bad in the PC's memory is taken from the drive, and nobody is told that the file is damaged.
+#[test]
+fn what_is_damaged_in_memory_alone_comes_from_the_drive() {
+    threads();
+    let folder = Folder::new("bad");
+    let was = bytes(5000, 16);
+    let mut all = stream(&was);
+    folder.file("drive.rpf", &all);
+    all[2000] ^= 0x40;
+    folder.file("kept.rpf", &all);
+    let file = went_bad(&folder.0.join("kept.rpf"), &folder.0.join("drive.rpf"));
+    let mut out = vec![1; 5000];
+    let ask = |out: &mut Vec<u8>| now(vec![read_from(Source::File(file, 0), all.len(), Packing::Stream, out)]);
+    assert!(ask(&mut out) && out == was);
+    assert!(tell_of(&file.name), "nobody was told");
 }
 
 /// What cannot be read for a moment is read a moment later.

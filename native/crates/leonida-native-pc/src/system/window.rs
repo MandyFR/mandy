@@ -441,7 +441,9 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
             return Some(0);
         }
         Some(Wish::Change) => {
-            change(window, !WHOLE.load(Acquire));
+            let whole = !WHOLE.load(Acquire);
+            change(window, whole);
+            crate::settings::window_covers(whole);
             return Some(0);
         }
         Some(Wish::Nothing) => return Some(0),

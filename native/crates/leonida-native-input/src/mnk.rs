@@ -256,10 +256,12 @@ pub enum PromptMode {
     Xbox,
     /// PlayStation DualSense / DualShock symbols.
     PlayStation,
+    /// Nintendo Switch Pro / paired Joy-Con labels.
+    Nintendo,
 }
 
 impl PromptMode {
-    pub const ALL: [Self; 4] = [Self::Auto, Self::Keys, Self::Xbox, Self::PlayStation];
+    pub const ALL: [Self; 5] = [Self::Auto, Self::Keys, Self::Xbox, Self::PlayStation, Self::Nintendo];
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -267,6 +269,7 @@ impl PromptMode {
             Self::Keys => "keys",
             Self::Xbox => "xbox",
             Self::PlayStation => "playstation",
+            Self::Nintendo => "nintendo",
         }
     }
 
@@ -276,6 +279,7 @@ impl PromptMode {
             "keys" | "keycaps" | "keyboard" | "kb" => Self::Keys,
             "xbox" => Self::Xbox,
             "playstation" | "ps" | "dualsense" => Self::PlayStation,
+            "nintendo" | "switch" | "switch-pro" => Self::Nintendo,
             _ => return None,
         })
     }
@@ -1298,6 +1302,10 @@ fn store() -> Option<&'static LiveStore> {
                 tracing::info!("mouse and keyboard: off (LEONIDA_NATIVE_MNK=0)");
                 return None;
             }
+            if crate::library::controls_are_a_mods() {
+                tracing::info!("mouse and keyboard: a mod has them, and Mandy's own controls are off");
+                return None;
+            }
             let (mut path, exists) = configured_path();
             let mut trouble = Vec::new();
             let begun = begin(&mut path, exists);
@@ -2230,6 +2238,8 @@ struct GameplayControls {
     shoulder_bound: bool,
     blocked_triggers: [bool; 2],
     sprint_tap_release: bool,
+    /// What [`eval_pad`] is told of as a wheel is the phone.
+    phone: bool,
 }
 
 // Read from the original mask, so swaps and cycles cannot cascade.
@@ -2279,8 +2289,12 @@ fn eval_pad(
     // Flight axes and gear remain available during Quick Navigation. Only
     // yaw and the Space override yield to the overlay.
     let flying = in_world && seat == Seat::AircraftPilot;
+    // The wheel (the radio's menu) has its literal buttons in the air as well: the keys for pitch, yaw, gear and fire are its own while it is
+    // open. Throttle and roll stay with the aircraft. (A pilot who looks at the phone goes on flying with all of them.)
+    let wheel_in_flight = flying && radial_wheel && !gameplay_controls.phone;
+    let throttle = |vk| b.axes[4..6].iter().flatten().any(|&key| key_sides(key).iter().any(|side| key_sides(vk).contains(side)));
     let other_held = |vk| {
-        let key = if flying { b.flight.remaining(vk) } else { vk };
+        let key = if flying && !(wheel_in_flight && !throttle(vk)) { b.flight.remaining(vk) } else { vk };
         key != 0 && held(key)
     };
     // Holding D-Pad Down opens the title's Quick Navigation / Camera overlay
@@ -2298,7 +2312,7 @@ fn eval_pad(
     let driving_shortcuts = driving_buttons && !cinematic && !quick_nav_held;
     let horn_active = driving_shortcuts && b.horn != 0;
     let handbrake_active = driving_shortcuts && seat == Seat::Driver && b.handbrake != 0;
-    let piloting = flying && !quick_nav_held;
+    let piloting = flying && !quick_nav_held && !wheel_in_flight;
     let yaw_left_vk = if piloting { b.aircraft_yaw_left } else { 0 };
     let yaw_right_vk = if piloting { b.aircraft_yaw_right } else { 0 };
     let shoot_fallback_vk = if piloting { b.flight.fire_fallback } else { 0 };
@@ -2403,9 +2417,9 @@ fn eval_pad(
         if !b.flight.pitch[0].is_empty() {
             right_trigger = right_trigger.max(move_up);
             left_trigger = left_trigger.max(move_down);
-            left_y = axis(&b.flight.pitch[0]) - axis(&b.flight.pitch[1]);
+            left_y = if wheel_in_flight { 0.0 } else { axis(&b.flight.pitch[0]) - axis(&b.flight.pitch[1]) };
         }
-        if b.flight.gear != 0 && held(b.flight.gear) {
+        if b.flight.gear != 0 && !wheel_in_flight && held(b.flight.gear) {
             buttons |= LEFT_STICK;
         }
     }
@@ -2797,6 +2811,7 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     if gameplay && !paired {
         gameplay_controls.blocked_triggers = m.triggers.held_over;
     }
+    gameplay_controls.phone = phone_up;
     let mut pad = eval_pad(
         b,
         held,
@@ -4922,6 +4937,34 @@ mod tests {
     }
 
     #[test]
+    fn the_wheel_has_its_keys_in_the_air_too() {
+        use leonida_native_core::pad::PadControl as C;
+        for b in [parse(DEFAULT_BINDINGS_INI).unwrap(), stock_bindings()] {
+            let normal = bound_keys_of(&b);
+            let fly = |vks: &[u8], wheel, phone| {
+                let keys = ks(vks);
+                let of = GameplayControls { phone, ..GameplayControls::default() };
+                eval_pad(&b, |vk| key_held(keys, vk), keys, Seat::AircraftPilot, false, wheel, UiMode::None, PadState::default(), 0, [0.0; 2], of)
+            };
+            // Every button by the key its cap shows, with the throttle held: on and off, the stations, the tabs.
+            for (control, button) in [(C::A, A), (C::B, B), (C::X, X), (C::LeftShoulder, LEFT_SHOULDER), (C::RightShoulder, RIGHT_SHOULDER), (C::LeftStick, LEFT_STICK)] {
+                let shown = normal.iter().find(|(c, _)| *c == control).unwrap().1[0];
+                let pad = fly(&[key_sides(shown)[0], b'W'], true, false);
+                assert_eq!((pad.buttons, pad.left_y, pad.right_trigger, pad.left_trigger), (button, 0.0, 1.0, 0.0), "{shown:#x}");
+            }
+            // It goes on rolling and slowing down. The gear stays where it is.
+            assert_eq!((fly(b"DS", true, false).left_x, fly(b"DS", true, false).left_trigger), (1.0, 1.0));
+            assert_eq!(fly(b"G", true, false).buttons & LEFT_STICK, 0);
+            // With the wheel gone, and with the phone in the hand, all is as it was.
+            for held in [&[0xA0, b'W'][..], &[b'Q'], &[b'E'], &[0xA2], b"G", &[0x20]] {
+                assert_eq!(fly(held, true, true), fly(held, false, false), "{held:?}");
+                assert_eq!(fly(held, false, false), flight_pad(&b, held, Seat::AircraftPilot, UiMode::None));
+            }
+            assert_eq!((fly(&[0xA0], false, false).left_y, fly(b"Q", false, false).buttons), (1.0, X));
+        }
+    }
+
+    #[test]
     fn aircraft_follows_rebound_keys_and_only_consumes_active_sides() {
         let b = parse(
             "MoveUp = I, Z\nMoveDown = K\nLookUp = I\nLookDown = K\nA = Shift, Enter\nLS = Ctrl, Num5\n\
@@ -5113,6 +5156,9 @@ mod tests {
         for (style, expected) in [
             ("xbox", PromptMode::Xbox),
             ("playstation", PromptMode::PlayStation),
+            ("nintendo", PromptMode::Nintendo),
+            ("switch", PromptMode::Nintendo),
+            ("switch-pro", PromptMode::Nintendo),
             ("auto", PromptMode::Auto),
             ("keys", PromptMode::Auto),
         ] {

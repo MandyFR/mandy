@@ -4,6 +4,7 @@
 //! range is a range: the heaps have memory at once, in pieces the card can be shown ([`pieces`]), what is streamed gets it as it comes
 //! ([`super::streamed`]), the heap both processors use as it is handed out, and the pool of the render targets has none: each of those is a
 //! texture on the card, and its address no more than a name.
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
@@ -100,12 +101,32 @@ fn again(mut gets: impl FnMut() -> bool, none: impl Fn() -> bool) -> bool {
     gets()
 }
 
+const HISTORY: usize = 256;
+
+fn repeats(recent: &mut VecDeque<(usize, usize)>, at: usize, bytes: usize) -> usize {
+    let count = recent.iter().filter(|&&range| range == (at, bytes)).count();
+    if recent.len() == HISTORY {
+        recent.pop_front();
+    }
+    recent.push_back((at, bytes));
+    count
+}
+
 /// Gives it back, and what was in it is gone.
 pub(super) fn empty(at: usize, bytes: usize) {
     let began = Instant::now();
     // SAFETY: pages of a range of ours that nobody uses any more (the caller's).
     if let Err(e) = unsafe { VirtualFree(at as *mut c_void, bytes, MEM_DECOMMIT) } {
-        tracing::error!("memory: {bytes:#x} bytes at {at:#x} did not go back: {e}");
+        static RECENT: Mutex<VecDeque<(usize, usize)>> = Mutex::new(VecDeque::new());
+        let prior = {
+            let mut recent = RECENT.lock().unwrap_or_else(PoisonError::into_inner);
+            repeats(&mut recent, at, bytes)
+        };
+        let held = crate::render::space::retained(at, bytes, began);
+        tracing::error!(
+            "memory: {bytes:#x} bytes at {at:#x} did not go back: {e}, \
+             same range in previous {HISTORY} failures: {prior}, retained address heaps: {held}"
+        );
     }
     slow::spent(On::Memory, began.elapsed());
 }
@@ -239,10 +260,10 @@ pub(crate) fn line() -> String {
 
 // ---- The render targets' pool --------------------------------------------------------------------------------------------------------------
 
-/// How many pages the game may lay its render targets over at one time: 3 GiB of them. The engine stops the game (int3 at +0x2473E88) where it needs
-/// more at once: 2406 MiB for a scene of 3840x2160 with every quality option at its most, so 2 GiB ended each such start. They are numbers and addresses,
-/// no memory.
-const POOL_PAGES: usize = 0xC000;
+/// How many pages the game may lay its render targets over at one time: 4 GiB of them. The engine stops the game (int3 at +0x2473E88) where it needs
+/// more at once: 2406 MiB for a scene of 3840x2160 with every quality option at its most, so 2 GiB ended each such start, and a third more, 3208 MiB,
+/// for one of 5120x2160. They are numbers and addresses, no memory. (The engine reckons with 64 bits: +0x2473E7F.)
+const POOL_PAGES: usize = 0x1_0000;
 /// The table of the pages' numbers, moved to where that many fit.
 static POOL_TABLE: AtomicUsize = AtomicUsize::new(0);
 
@@ -420,7 +441,7 @@ const TABLE_NAMED: [usize; 3] = [0x247_3FA1, 0x247_4079, 0x247_40EC];
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     // SAFETY (all of it): functions, code and data of the build's, each compared with what it should be before it is written.
     unsafe {
-        let replace = |rva: usize, entry: &[u8], ours: usize| leonida_native_loader::replace(base + rva, entry, ours).map_err(|e| format!("the memory function at +{rva:x}: {e}"));
+        let replace = |rva: usize, entry: &[u8], ours: usize| super::take("the memory function", base, rva, entry, ours);
         replace(0x1D4_88A0, &[0x56, 0x48, 0x83, 0xEC, 0x20], pool as *const () as usize)?;
         replace(0x5EB_1FA0, &[0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCA], pool_range as *const () as usize)?;
         replace(0x247_4660, &[0x48, 0x83, 0xEC, 0x28, 0x4C, 0x8D, 0x44, 0x24, 0x20], pool_page as *const () as usize)?;
@@ -480,6 +501,22 @@ mod tests {
         let began = Instant::now();
         assert!(!again(&mut never, || true) && began.elapsed() < Duration::from_secs(1));
         assert!(asked > 3);
+    }
+
+    #[test]
+    fn decommit_repeats_are_for_the_same_range() {
+        let mut recent = VecDeque::new();
+        let mut failed = |at, bytes| repeats(&mut recent, at, bytes);
+        assert_eq!(failed(PAGE, PAGE), 0);
+        assert_eq!(failed(2 * PAGE, PAGE), 0);
+        assert_eq!(failed(PAGE, 2 * PAGE), 0);
+        assert_eq!(failed(PAGE, PAGE), 1);
+        assert_eq!(failed(PAGE, PAGE), 2);
+        for _ in 0..HISTORY {
+            failed(2 * PAGE, PAGE);
+        }
+        assert_eq!(failed(PAGE, PAGE), 0);
+        assert_eq!(recent.len(), HISTORY);
     }
 
     #[test]

@@ -7,7 +7,14 @@ use std::sync::atomic::AtomicUsize;
 
 use leonida_native_game::hooks::{Function, Hooks};
 
+mod audio_cmd_ring;
+mod buffer_deadline;
+mod bvh_pool;
+mod image;
+mod patch_pair;
+mod phone_exposure;
 pub mod budget;
+pub mod car_detail;
 pub mod crowds;
 pub mod cutscene_bars;
 pub mod finer;
@@ -16,6 +23,7 @@ pub mod first_person;
 pub mod full_reflections;
 mod instance_list;
 pub(crate) mod jobs;
+pub mod map_cursor;
 pub(crate) mod order;
 pub mod rain;
 mod rain_range;
@@ -23,14 +31,18 @@ mod ranges;
 mod record_guard;
 mod record_room;
 mod reflection_tiles;
+mod requests;
 pub mod shapes;
+mod shared_shader;
 mod small;
 mod tables;
 mod textures;
 pub mod threads;
+mod uploads;
 pub mod view_angle;
 mod weather;
 mod weathers;
+pub mod wide_interface;
 
 pub use small::leave_out_levels;
 
@@ -38,6 +50,11 @@ pub use small::leave_out_levels;
 pub fn own_weather() -> bool {
     let rain = std::env::var("LEONIDA_NATIVE_RAIN_FIX").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
     rain || weather::asked() || crate::settings::wanted(leonida_native_game::settings::Target::WeatherLook).is_some_and(|look| look != 0.0)
+}
+
+/// Whether one of the changes that are on by themselves is: unless its variable says otherwise.
+fn enabled(name: &str) -> bool {
+    std::env::var_os(name).is_none() || leonida_native_core::switch::on(name)
 }
 
 /// Where the engine has its functions and data.
@@ -88,6 +105,10 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     let hooks = places()?;
     // SAFETY: by contract.
     unsafe {
+        audio_cmd_ring::start(crate::title::BUILD, base)?;
+        buffer_deadline::install(crate::title::BUILD, base)?;
+        bvh_pool::install(crate::title::BUILD, base, crate::render::card_memory());
+        phone_exposure::install(crate::title::BUILD, base)?;
         ranges::install(base, hooks)?;
         tables::install(base, hooks)?;
         textures::install(base)?;
@@ -98,10 +119,14 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         first_person::install(base, hooks)?;
         view_angle::install(base)?;
         crowds::install(base, hooks)?;
+        car_detail::install(base, hooks)?;
         rain_range::install(base, hooks)?;
         reflection_tiles::install(base, hooks)?;
         full_reflections::install(base);
         weathers::install(base)?;
+        requests::install(base)?;
+        uploads::install(base)?;
+        shared_shader::install(base)?;
     }
     cutscene_bars::install(base);
     // SAFETY: by contract.

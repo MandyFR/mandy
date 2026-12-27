@@ -22,6 +22,8 @@ const SETTINGS: &str = "native-settings.ini";
 /// Everything of ours is in place when this comes back: with where the thread goes on, at the engine's own entry point. If the game cannot start, the
 /// process ends here and says why.
 pub fn begin() -> usize {
+    // (Before anybody else is given an address.)
+    render::space::keep_low();
     leonida_native_core::logging::init();
     tracing::info!("the game's PC version, build {}", option_env!("LEONIDA_NATIVE_BUILD_ID").unwrap_or("dev"));
     let why = match std::panic::catch_unwind(set_up) {
@@ -172,6 +174,8 @@ fn set_up() -> Result<Option<usize>, String> {
     render::streamline::remembers_in(&places.pipelines);
     let image = leonida_native_loader::own_program(own.info, at.game.join(title::PROGRAM)).map_err(said)?;
     let base = image.base();
+    // SAFETY: the program of this build, and nothing of it has run.
+    unsafe { leonida_native_input::mods_are_in(base) };
     // (What the player set in Mandy is what counts, with its defaults for the rest.)
     let [set, style] = mandys(&at.data);
     settings::load(at.data.join(SETTINGS), &given(&set, &style), |key| leonida_native_menu::turn_off(&at.data, key));
@@ -219,6 +223,7 @@ fn set_up() -> Result<Option<usize>, String> {
     system::census::install(&programs)?;
     // SAFETY: as above; all of ours is in place.
     unsafe { leonida_native_usual::mods::begin(base, image.info().size_of_image as usize) };
+    system::file_reads::look();
     tracing::info!("everything is in place; the game begins");
     leonida_native_core::logging::write_behind();
     // SAFETY: all that the program and its libraries ask for is filled in.

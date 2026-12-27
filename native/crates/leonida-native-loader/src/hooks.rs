@@ -3,8 +3,8 @@
 //! Only per-build offsets live here (nothing of the title
 //! itself). Every lookup checks the build's hash first.
 
-/// First 16 hex digits of the BLAKE3 of the Series X 1.0.2.1 executable.
-const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
+/// First 16 hex digits of the BLAKE3 of the Series X b99f876b executable.
+const BUILD_B99F876B: &str = "b99f876b74d4a77f";
 
 /// The watchdog's heartbeat (title+0x71b6338): a time three of the title's
 /// functions store there as it advances. The watchdog thread looks at it
@@ -20,5 +20,5 @@ const HEARTBEAT: usize = 0x71b6338;
 /// The address of the title's watchdog heartbeat ([`HEARTBEAT`]) in the
 /// image at `base` whose original BLAKE3 is `hash`; `None` for another build.
 pub fn watchdog_heartbeat(base: usize, hash: &blake3::Hash) -> Option<usize> {
-    hash.to_hex().starts_with(BUILD_1_0_2_1).then_some(base + HEARTBEAT)
+    hash.to_hex().starts_with(BUILD_B99F876B).then_some(base + HEARTBEAT)
 }

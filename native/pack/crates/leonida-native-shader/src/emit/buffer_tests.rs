@@ -111,7 +111,7 @@ fn normalized_quotients_are_nearest_for_every_code() {
 }
 
 #[cfg(windows)]
-mod gpu {
+pub(super) mod gpu {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -182,13 +182,18 @@ mod gpu {
     /// `s0..s3` (copied to `v1..v4`), the descriptor of a raw buffer from a
     /// table (user data `s4`) in `s[8:11]`; runs `body`, then stores `v0` to
     /// byte 0 of the buffer. Translated, and validated where `dxil.dll` is.
-    fn build_valu_cs(body: &[u32]) -> HostShader {
+    pub(in crate::emit) fn build_valu_cs(body: &[u32]) -> HostShader {
         build_cs(body, false)
     }
 
     /// [`build_valu_cs`], with `heap` the view heap's address in `s6` (a
     /// `ResourceHeap` parameter; the body sets `s7`), for descriptors the
     /// body picks from it.
+    thread_local! {
+        /// The stride the program's own buffer is declared with.
+        static STRIDE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
     fn build_cs(body: &[u32], heap: bool) -> HostShader {
         build_cs_full(body, heap, [1, 1, 1], false, false, 0, None, |_| {})
     }
@@ -256,7 +261,7 @@ mod gpu {
                 root: RootType::Table,
                 table_offset_dwords: 0,
                 lower_bound: 0,
-                stride: 0,
+                stride: STRIDE.get() as _,
                 dwords: 4,
                 user_data: 4,
                 slot: 1,
@@ -636,7 +641,7 @@ mod gpu {
 
     /// [`run`] on the hardware adapter and WARP (those there are), checking
     /// each result with `check(backend, case, result)`.
-    fn run_cases(shader: &HostShader, cases: &[[u32; 4]], check: impl FnMut(&str, [u32; 4], u32)) {
+    pub(in crate::emit) fn run_cases(shader: &HostShader, cases: &[[u32; 4]], check: impl FnMut(&str, [u32; 4], u32)) {
         run_cases_with(shader, cases, None, check);
     }
 
@@ -1826,6 +1831,33 @@ mod gpu {
         lower::TEST_MEETINGS.get()
     }
 
+    /// Both halves of a console wave go by one answer where they load for themselves what a branch asks and meet behind it: the lower half's, for
+    /// one more exchange. Not where the branch asks what the root signature gives, which no one writes meanwhile, or where no meeting follows.
+    #[test]
+    fn a_branch_on_what_was_loaded_with_a_meeting_behind_it_is_the_lower_halfs() {
+        let load = s_buffer_load_at(0x08, 22, 8, 125);
+        let equal = |a: u32, b: u32| 0xBF00_0000 | 0x06 << 16 | b << 8 | a; // s_cmp_eq_u32
+        let over = |inner: &[u32]| [&[0xBF80_0000 | 0x05 << 16 | inner.len() as u32][..], inner].concat(); // s_cbranch_scc1
+        let asked = |on: bool, body: &[u32]| lower::with_agreed_branches(on, || exchanges(body, false));
+
+        let loaded = [&load[..], &[equal(22, 128)], &over(&MASK_AS_A_NUMBER)].concat();
+        let given = [&load[..], &[equal(0, 128)], &over(&MASK_AS_A_NUMBER)].concat();
+        let alone = [&load[..], &[equal(22, 128)], &over(&[s_mov_b32(23, 129)])].concat();
+        // as many rounds as the number says, with a meeting in each
+        let mut rounds = [&load[..], &[s_mov_b32(26, 128)], &MASK_AS_A_NUMBER].concat();
+        rounds.push(0x8000_0000 | 0x02 << 23 | 26 << 16 | 129 << 8 | 26); // s_add_i32 s26, s26, 1
+        rounds.push(equal(26, 22));
+        rounds.push(0xBF80_0000 | 0x04 << 16 | -(MASK_AS_A_NUMBER.len() as i32 + 3) as u32 & 0xFFFF); // s_cbranch_scc0
+
+        // (Two barriers for an exchange. With the rule the program is made twice, the second time with one more.)
+        for (what, body, one_more) in [("loaded", &loaded, true), ("given", &given, false), ("alone", &alone, false), ("rounds", &rounds, true)] {
+            let usual = asked(false, body);
+            assert!(usual > 0, "{what}: the halves do not meet");
+            assert_eq!(asked(true, body), if one_more { usual + usual + 2 } else { usual }, "{what}, {usual} without the rule");
+            assert_eq!(asked(false, body), usual, "{what}: it stayed on");
+        }
+    }
+
     /// The lanes whose `v4` is their `v5`, both words of the mask in one, in `v0`.
     const MASK_AS_A_NUMBER: [u32; 4] = [
         0x7C00_0000 | 0xC2 << 17 | 5 << 9 | (256 + 4), // v_cmp_eq_u32 vcc, v4, v5
@@ -2971,6 +3003,32 @@ mod gpu {
             let ops = atomic_ops(op, false);
             assert!(!ops.iter().any(|o| o.starts_with("handle 0x100a")), "no typed handle: {ops:?}");
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
+        }
+    }
+
+    /// Atomics through the table's view while the program also reads that view by its format: where the caller asks for it, as through a view
+    /// picked from the heap; elsewhere, and without such a read, raw alone.
+    #[test]
+    fn counts_in_a_table_view_read_by_its_format_go_typed_where_asked() {
+        let ops = |on: bool, by_format: bool| {
+            let mut body = vec![vop1(0x001, 5, 129), vop1(0x001, 0, 135)];
+            body.extend(buffer_atomic(0x32, 0, 5, 8, true, true));
+            body.extend(mubuf(if by_format { 0x00 } else { 0x0C }, 6, 5, 8, true, 0));
+            let was = STRIDE.replace(4);
+            let (_, ops) = super::super::shader::recording(|| lower::with_typed_counts(on, || build_cs(&body, false)));
+            STRIDE.set(was);
+            ops
+        };
+        let atomics = |ops: &[String]| ops.iter().filter(|o| *o == "atomicBinOp.i32").count();
+        let typed = ops(true, true);
+        for handle in ["handle 0x100a 0x105", "handle 0x100a 0x104"] {
+            assert_eq!(after(&typed, handle).iter().find(|o| o.starts_with("atomic")), Some(&"atomicBinOp.i32"), "{handle}: {typed:?}");
+        }
+        assert_eq!(atomics(&typed), 3, "two typed and a raw one: {typed:?}");
+        for (on, by_format) in [(false, true), (true, false), (false, false)] {
+            let raw = ops(on, by_format);
+            assert_eq!(atomics(&raw), 1, "{on} {by_format}: {raw:?}");
+            assert!(!raw.iter().any(|o| o == "handle 0x100a 0x105"), "{on} {by_format}: {raw:?}");
         }
     }
 

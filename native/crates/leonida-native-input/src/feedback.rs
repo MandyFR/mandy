@@ -73,6 +73,7 @@ pub(crate) fn set_strength(strength: u32) {
     let next = previous.with_strength(strength);
     if previous != next {
         GENERATION.store(next.0, Ordering::Release);
+        leonida_native_grips::set_feedback_generation(next.0);
         if !next.enabled() {
             playstation::clear_triggers();
             haptics::clear_pending();

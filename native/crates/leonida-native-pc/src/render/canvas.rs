@@ -150,6 +150,7 @@ mod tests {
         assert_eq!(at([2560, 1440], [2560, 1430]), ([2560, 1440], [0, 0]), "nearly");
         assert_eq!(at([2560, 1440], [0, 0]).0, [2560, 1440], "a window that is put away");
         assert_eq!(Canvas::made([2560, 1440], None).size, [2560, 1440]);
+        assert_eq!(Canvas::made([5120, 1440], Some([5120, 1440])).interface(1.0), [0.0, 0.0, 1.0, 1.0]);
         let [x, y, w, h] = Canvas::made([3440, 1440], Some([3440, 1440])).interface(2560.0 / 3440.0);
         assert!((x - 440.0 / 3440.0).abs() < 1e-5 && (w - 2560.0 / 3440.0).abs() < 1e-5 && (y, h) == (0.0, 1.0));
         assert_eq!(Canvas::made([2560, 1440], Some([5120, 1440])).interface(1.0), [0.25, 0.0, 0.5, 1.0]);

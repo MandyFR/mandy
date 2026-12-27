@@ -1,4 +1,4 @@
-//! Restore missing free-roam rain on build 1.0.2.1.
+//! Restore missing free-roam rain on build b99f876b.
 //!
 //! Adapted from @kGierek's rebase (#2326, originally #1652) of Enlil's
 //! rain fix (GPL-3.0-or-later), based on a contributor's an earlier port Universal Rain Fix
@@ -14,7 +14,7 @@ use std::sync::{Mutex, OnceLock};
 
 use leonida_native_game::hooks::{Weather, WeatherGlobals};
 
-/// Executable BLAKE3 for the verified 1.0.2.1 layout.
+/// Executable BLAKE3 for the verified b99f876b layout.
 const IMAGE: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 const WEATHER_TYPE_COUNT: usize = 0x0AB4_5E80;

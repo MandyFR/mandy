@@ -49,6 +49,8 @@ type CreateHeap = unsafe extern "C" fn(*mut c_void, *const D3D12_HEAP_DESC, *con
 static ASKED: AtomicBool = AtomicBool::new(false);
 /// How heaps are made, once a card gets them this way.
 static MAKES: OnceLock<CreateHeap> = OnceLock::new();
+/// How much of it there is, asked again while the game runs ([`left`]).
+static ASKS: OnceLock<Query> = OnceLock::new();
 
 #[cfg(test)]
 pub(crate) fn asked() -> bool {
@@ -113,7 +115,8 @@ pub(super) fn there(device: &ID3D12Device, vendor: u32) -> bool {
     }
     match seen(device) {
         Ok(all) if enough(all) => {
-            tracing::info!("nvapi_cvv: on: memory of the card the processor writes in place comes from NVIDIA's driver, which shows {} MiB of it", all >> 20);
+            let left = left(device).map_or(0, |(_, left)| left);
+            tracing::info!("nvapi_cvv: on: memory of the card the processor writes in place comes from NVIDIA's driver, which shows {} MiB of it, {} MiB of them free", all >> 20, left >> 20);
             true
         }
         Ok(all) => {
@@ -159,12 +162,20 @@ fn seen(device: &ID3D12Device) -> Result<u64, String> {
         let (mut all, mut free) = (0, 0);
         match query(device.as_raw(), &mut all, &mut free) {
             0 => {
-                let _ = MAKES.set(makes);
+                let _ = (MAKES.set(makes), ASKS.set(query));
                 Ok(all)
             }
             said => Err(format!("NvAPI_D3D12_QueryCpuVisibleVidmem: {said}")),
         }
     }
+}
+
+/// How much of the card's memory the driver shows the processor, and how much of that is free now. `None`: its heaps are not used. (A card may show
+/// less than it has, and what finds no room there can only lie somewhere else.)
+pub(super) fn left(device: &ID3D12Device) -> Option<(u64, u64)> {
+    let (mut all, mut free) = (0, 0);
+    // SAFETY: as in [`seen`].
+    (unsafe { ASKS.get()?(device.as_raw(), &mut all, &mut free) } == 0).then_some((all, free))
 }
 
 /// A heap for buffers in memory of the card's that the processor writes in place: `desc` is one of Windows' own kind. Where there is none it is ordinary
@@ -241,5 +252,8 @@ mod tests {
         let heap = heap(&gpu.device, &desc).expect("a heap");
         // SAFETY: a plain question.
         assert_eq!(unsafe { heap.GetDesc() }.SizeInBytes, desc.SizeInBytes);
+        let (shown, free) = left(&gpu.device).expect("the driver says how much is free");
+        println!("{} MiB of {} are free", free >> 20, shown >> 20);
+        assert!(shown == all && free <= all);
     }
 }

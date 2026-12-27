@@ -4,10 +4,12 @@
 //!
 //! A, B, X and Y keep their disc and the colour of their letters, which
 //! become cross, circle, square and triangle outlines about two thirds of
-//! the disc across. The shoulders and triggers become near-square tags in
-//! the frame's colour reading L1, R1, L2 and R2 in the host's font, in the
-//! colour of the title's letters, outlined in that colour where the icon
-//! has a shape to spare for it. The stick clicks read L3 and R3 in a
+//! the disc across. The shoulders and triggers become a PlayStation pad's
+//! own button shapes, as wide as the disc: L1 and R1 flat at the top and
+//! round at the bottom, L2 and R2 the other way round. They read their
+//! names in the host's font, in the colour of the title's letters, and are
+//! outlined in that colour where the icon has a shape to spare for it. The
+//! stick clicks read L3 and R3 in a
 //! plain disc. View becomes the touchpad, outlined in the colour of View's
 //! lines, and Menu the Options button, both silhouettes in the frame's
 //! colour with no disc, and the direction pad
@@ -29,15 +31,15 @@ type Twips = [f64; 2];
 const CELL_MIDDLE: Twips = [CELL_TWIPS as f64 / 2.0; 2];
 
 /// The share of its disc a letter of the title's button pictures takes
-/// (14 to 15 of 30 to 33 pixels at 1440p, Series 1.0.2.1). The face
+/// (14 to 15 of 30 to 33 pixels at 1440p, Series b99f876b). The face
 /// symbols are sized against the disc found from it.
 const LETTER_IN_DISC: f64 = 0.46;
 /// Each face symbol's own width and its stroke (the cross's bars), as
 /// shares of the disc, as a PlayStation pad's symbols are drawn in prompts.
-const CIRCLE: [f64; 2] = [0.715, 0.105];
-const TRIANGLE: [f64; 2] = [0.755, 0.12];
-const SQUARE: [f64; 2] = [0.62, 0.10];
-const CROSS: [f64; 2] = [0.63, 0.12];
+const CIRCLE: [f64; 2] = [0.69, 0.095];
+const TRIANGLE: [f64; 2] = [0.755, 0.095];
+const SQUARE: [f64; 2] = [0.60, 0.09];
+const CROSS: [f64; 2] = [0.60, 0.095];
 /// The triangle's height, as a share of its width.
 const TRIANGLE_HEIGHT: f64 = 0.9;
 /// How far the triangle's bounds are raised from the frame's middle, as a
@@ -61,30 +63,37 @@ const TOUCHPAD_BOW: f64 = 0.06;
 const OPTIONS_PILL: [f64; 2] = [0.32, 0.544];
 const OPTIONS_LINES: [f64; 3] = [0.48, 0.096, 0.08];
 const OPTIONS_GAP: f64 = 0.112;
-/// A shoulder's tag: its height as a multiple of the title's lettering's
-/// (the lettering is 56% of the tag), its width as a share of its height,
-/// its corners' radius as a share of its height, and the room of its
-/// lettering as shares of its width and height.
-const TAG_HEIGHT: f64 = 1.0 / 0.56;
-const TAG_WIDTH: f64 = 1.2;
-const TAG_CORNER: f64 = 0.2;
-const TAG_LETTERING: [f64; 2] = [0.76, 0.56];
-/// How much larger a bumper's tag is than a trigger's: as tall as a
-/// capital letter of the title's text beside it.
-const BUMPER_TAG: f64 = 1.5;
+/// A shoulder button's shape, as shares of the title's disc, which it is as
+/// wide as: its height, and how far the corners of its top and of its
+/// bottom are rounded.
+struct Shoulder {
+    height: f64,
+    top: f64,
+    bottom: f64,
+}
+
+/// L1 and R1, then L2 and R2, as a PlayStation pad's buttons are drawn in
+/// prompts (measured on a picture of them).
+const BUMPER: Shoulder = Shoulder { height: 0.79, top: 0.05, bottom: 0.42 };
+const TRIGGER: Shoulder = Shoulder { height: 0.98, top: 0.385, bottom: 0.05 };
+/// The room of a shoulder's lettering, its width and height as shares of
+/// the disc.
+const SHOULDER_LETTERING: [f64; 2] = [0.8, 0.47];
+/// The width of the edge around a shoulder's button, as a share of the disc.
+const SHOULDER_EDGE: f64 = 0.045;
 /// The direction pad's arrows, as shares of the icon's cell: how far each
-/// reaches from the middle (each 40% of the cell long), its width, and the
+/// reaches from the middle (each a third of the cell long), its width, and the
 /// gap from the middle to its point; the pressed arrows' colour and the
 /// others'.
 const DPAD_REACH: f64 = 0.45;
 const DPAD_WIDTH: f64 = 0.28;
-const DPAD_GAP: f64 = 0.05;
+const DPAD_GAP: f64 = 0.11;
 const DPAD_PRESSED: [u8; 4] = [0xFF; 4];
 const DPAD_IDLE: [u8; 4] = [0x8A, 0x8A, 0x8A, 0xFF];
 
 /// The face buttons' symbols.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Symbol {
+pub(super) enum Symbol {
     Cross,
     Circle,
     Square,
@@ -93,13 +102,17 @@ enum Symbol {
 
 /// What an icon becomes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Redraw {
+pub(super) enum Redraw {
     /// The front shape becomes the symbol.
     Face(Symbol),
-    /// The back shape becomes a tag in the frame's colour and the front
+    /// Replace a face letter, retaining its original disc.
+    FaceLabel(&'static str),
+    /// A labelled round button (Switch Plus/Minus).
+    Button(&'static str),
+    /// The back shape becomes the button in the frame's colour and the front
     /// shape the lettering on it; the shapes between go.
     Bumper(&'static str),
-    /// The back shape becomes a tag and the two front shapes, the title's
+    /// The back shape becomes the button and the two front shapes, the title's
     /// two letters, the two characters on it; the shapes between (the rest
     /// of the Xbox trigger) go. A hold ring is not one of them: the title
     /// draws one around some of the prompts that use this icon.
@@ -361,29 +374,35 @@ fn ring(outline: Contour<Twips>, shrunk: &Contour<Twips>) -> Vec<Contour<Twips>>
     vec![outline, reversed(shrunk)]
 }
 
-/// The width of the band along the edge of a tag or the touchpad, drawn in
-/// a shape the icon no longer needs, as the title's own pictures have a
-/// thin edge: as a share of the tag's height and of the frame.
-const TAG_RING: f64 = 0.09;
+/// The width of the band along the edge of the touchpad, drawn in a shape
+/// the icon no longer needs, as the title's own pictures have a thin edge:
+/// as a share of the frame.
 const TOUCHPAD_RING: f64 = 0.06;
 
 /// A filled box around `middle`, `half` its width and height, its corners
 /// rounded by `radius`; clockwise.
 fn rounded_box(middle: Twips, half: [f64; 2], radius: f64) -> Contour<Twips> {
+    rounded_ends(middle, half, [radius; 2])
+}
+
+/// [`rounded_box`] with the corners of its top and of its bottom rounded by
+/// one of `radii` each.
+fn rounded_ends(middle: Twips, half: [f64; 2], radii: [f64; 2]) -> Contour<Twips> {
     let [x, y] = middle;
     let (left, right, top, bottom) = (x - half[0], x + half[0], y - half[1], y + half[1]);
+    let [upper, lower] = radii;
     let corner = |control: Twips, to: Twips| Edge::Curve { control, to };
-    let start = [left + radius, top];
+    let start = [left + upper, top];
     Contour {
         start,
         edges: vec![
-            Edge::Line([right - radius, top]),
-            corner([right, top], [right, top + radius]),
-            Edge::Line([right, bottom - radius]),
-            corner([right, bottom], [right - radius, bottom]),
-            Edge::Line([left + radius, bottom]),
-            corner([left, bottom], [left, bottom - radius]),
-            Edge::Line([left, top + radius]),
+            Edge::Line([right - upper, top]),
+            corner([right, top], [right, top + upper]),
+            Edge::Line([right, bottom - lower]),
+            corner([right, bottom], [right - lower, bottom]),
+            Edge::Line([left + lower, bottom]),
+            corner([left, bottom], [left, bottom - lower]),
+            Edge::Line([left, top + upper]),
             corner([left, top], start),
         ],
     }
@@ -516,28 +535,17 @@ fn rounded(contours: &[Contour<Twips>]) -> Vec<Contour> {
         .collect()
 }
 
-/// A shoulder's tag in the middle of `frame`, for lettering `letters` tall
-/// and no larger than the frame, then `scale` times that; and the room of
-/// the lettering on it; and the tag drawn in by [`TAG_RING`] of its height,
-/// for a band along its edge.
-fn tag(frame: Room, letters: f64, scale: f64) -> (Contour<Twips>, Room, Contour<Twips>) {
-    let height = (letters * TAG_HEIGHT).min(frame[3] - frame[1]);
-    let width = (height * TAG_WIDTH).min(frame[2] - frame[0]);
-    let [width, height] = [width * scale, height * scale];
-    let [x, y] = middle(frame);
-    let corner = height * TAG_CORNER;
-    let box_ = rounded_box([x, y], [width / 2.0, height / 2.0], corner);
-    let band = height * TAG_RING;
-    let shrunk = rounded_box(
-        [x, y],
-        [width / 2.0 - band, height / 2.0 - band],
-        (corner - band).max(0.0),
-    );
-    let [w, h] = [
-        width * TAG_LETTERING[0] / 2.0,
-        height * TAG_LETTERING[1] / 2.0,
-    ];
-    (box_, [x - w, y - h, x + w, y + h], shrunk)
+/// A shoulder's button in the middle of the cell, for a disc `disc` across;
+/// the room of the lettering on it; and the button drawn larger by
+/// [`SHOULDER_EDGE`] on every side, for the edge around it.
+fn shoulder(shape: &Shoulder, disc: f64) -> (Contour<Twips>, Room, Contour<Twips>) {
+    let [x, y] = CELL_MIDDLE;
+    let grown = |by: f64| {
+        let half = [disc / 2.0 + by, shape.height * disc / 2.0 + by];
+        rounded_ends([x, y], half, [shape.top, shape.bottom].map(|share| share * disc + by))
+    };
+    let [w, h] = SHOULDER_LETTERING.map(|share| share * disc / 2.0);
+    (grown(0.0), [x - w, y - h, x + w, y + h], grown(SHOULDER_EDGE * disc))
 }
 
 /// How light a colour looks, 0 to 255 (the sRGB weights, alpha left out).
@@ -555,9 +563,9 @@ fn to_read_on(letters: [u8; 4], colours: &[[u8; 4]]) -> [u8; 4] {
         .unwrap_or(letters)
 }
 
-/// What a tag is filled with under `letters`: one of `colours` they stand
-/// out on, else white under dark letters and black under light ones (no
-/// lettering on a tag of its own colour: the triggers' back shape is the
+/// What a shoulder's button is filled with under `letters`: one of `colours`
+/// they stand out on, else white under dark letters and black under light ones
+/// (no lettering on a button of its own colour: the triggers' back shape is the
 /// title's black outline, and their letters are black too).
 fn tag_fill(letters: [u8; 4], colours: &[[u8; 4]]) -> [u8; 4] {
     let fill = to_read_on(letters, colours);
@@ -606,6 +614,18 @@ fn redrawn(
     };
     Some(match redraw {
         Redraw::Face(face) => vec![drawn(&symbol(face, middle(frame), disc))?],
+        Redraw::FaceLabel(text) => vec![drawn(&lettering(text, glyphs, room)?.concat())?],
+        Redraw::Button(text) => {
+            let center = middle(frame);
+            let half = across * 0.30;
+            let room = [center[0] - half, center[1] - half, center[0] + half, center[1] + half];
+            let mut bodies = vec![
+                gfx::shape(back, tag_fill(rgba, &[frame_rgba]), &rounded(&[circle(center, across / 2.0, true)]))?,
+                drawn(&lettering(text, glyphs, room)?.concat())?,
+            ];
+            bodies.extend(between().collect::<Option<Vec<_>>>()?);
+            bodies
+        }
         Redraw::Stick(text) => {
             let [x, y] = CELL_MIDDLE;
             let disc = stick_disc.unwrap_or(across);
@@ -661,14 +681,14 @@ fn redrawn(
             bodies
         }
         Redraw::Bumper(text) => {
-            let (tag, room, shrunk) = tag(frame, room[3] - room[1], BUMPER_TAG);
-            let outline = ring(tag.clone(), &shrunk);
+            let (tag, room, grown) = shoulder(&BUMPER, stick_disc.unwrap_or(across));
+            let outline = ring(grown, &tag);
             let mut bodies = vec![
                 gfx::shape(back, frame_rgba, &rounded(&[tag]))?,
                 drawn(&lettering(text, glyphs, room)?.concat())?,
             ];
-            // The first shape between, when there is one, outlines the tag in the
-            // letters' colour; the others go.
+            // The first shape between, when there is one, is the edge around the
+            // button, in the letters' colour; the others go.
             let mut spare = shapes[1..shapes.len() - 1].iter();
             if let Some(&shape) = spare.next() {
                 bodies.push(gfx::shape(shape, rgba, &rounded(&outline))?);
@@ -684,16 +704,15 @@ fn redrawn(
             let (other, other_rgba) = look(movie, next)?;
             let mut pair = [(next, other, other_rgba), (front, room, rgba)];
             pair.sort_by(|a, b| middle(a.1)[0].total_cmp(&middle(b.1)[0]));
-            let letters = other[3].max(room[3]) - other[1].min(room[1]);
-            let (tag, room, shrunk) = tag(frame, letters, 1.0);
+            let (tag, room, grown) = shoulder(&TRIGGER, stick_disc.unwrap_or(across));
             let [first, second] = <[_; 2]>::try_from(lettering(text, glyphs, room)?).ok()?;
             let [(left, _, left_rgba), (right, _, right_rgba)] = pair;
             // The title's trigger is a black outline (the back shape), a white body (the
-            // first shape between) and black letters. The tag is filled with whichever
-            // of those two colours the letters stand out on, inside a band of the other
-            // along its edge: a white tag with a thin black edge, as the other buttons
-            // are white discs. (Filled with the back shape's black, it was a black box
-            // with black letters.) With no shape between, the back shape is the tag,
+            // first shape between) and black letters. The button is filled with whichever
+            // of those two colours the letters stand out on, with an edge of the other
+            // around it: white with a thin black edge, as the other buttons are white
+            // discs. (Filled with the back shape's black, it was a black box
+            // with black letters.) With no shape between, the back shape is the button,
             // in a colour the letters stand out on.
             let rest = &shapes[1..shapes.len() - 2];
             let mut bodies = match rest.first() {
@@ -702,8 +721,8 @@ fn redrawn(
                     let fill = tag_fill(left_rgba, &[body_rgba, frame_rgba]);
                     let edge = if fill == frame_rgba { body_rgba } else { frame_rgba };
                     vec![
-                        gfx::shape(back, edge, &rounded(&[tag]))?,
-                        gfx::shape(body, fill, &rounded(&[shrunk]))?,
+                        gfx::shape(back, edge, &rounded(&[grown]))?,
+                        gfx::shape(body, fill, &rounded(&[tag]))?,
                     ]
                 }
                 None => vec![gfx::shape(
@@ -735,8 +754,19 @@ pub(crate) fn playstation(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
+    redraw_as(movie, glyph, "LR123", "PlayStation", redraw)
+}
+
+/// Shared frame-preserving geometry for controller labels and symbols.
+pub(super) fn redraw_as(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+    characters: &str,
+    style: &str,
+    redraw: fn(&'static [PadControl]) -> Option<Redraw>,
+) -> Result<Vec<u8>, Refusal> {
     let Icons { movie, icons } = read_icons(movie)?;
-    let glyphs: HashMap<char, Glyph> = "LR123"
+    let glyphs: HashMap<char, Glyph> = characters
         .chars()
         .filter_map(|character| Some((character, glyph(character)?)))
         .collect();
@@ -763,11 +793,12 @@ pub(crate) fn playstation(
                 let colour = |shape: Option<&u16>| shape.and_then(|&shape| look(&movie, shape)).map(|(_, rgba)| rgba);
                 tracing::info!(
                     icon = number,
+                    style,
                     ?redraw,
                     shapes = shapes.len(),
                     back = ?colour(shapes.first()),
                     front = ?colour(shapes.last()),
-                    "prompts: PlayStation icon"
+                    "prompts: controller icon"
                 );
             }
             redrawn(&movie, redraw, shapes, &glyphs, stick_disc)
@@ -788,8 +819,8 @@ pub(crate) mod tests {
     use super::super::fixtures::{icon_movie, known_icons};
     use super::super::{Glyph, ICONS, Refusal, controls};
     use super::{
-        Redraw, Symbol, Twips, arrow, inset, options, playstation, polygon, redraw, ring,
-        rounded, rounded_box, symbol, tag_fill, touchpad, triangle_corners, turning,
+        BUMPER, Redraw, Symbol, TRIGGER, Twips, arrow, inset, options, playstation, polygon, redraw, ring,
+        rounded, rounded_box, shoulder, symbol, tag_fill, touchpad, triangle_corners, turning,
     };
 
     const WHITE: [u8; 4] = [0xFF; 4];
@@ -913,13 +944,13 @@ pub(crate) mod tests {
         let redrawn = playstation(&title_like(), &square).unwrap();
 
         // The letter was 640 twips tall, 46% of a 1391-twip disc, around the
-        // frame's middle at 640. The cross is 63% of the disc (877), the
-        // square 62% (863); the triangle 75.5% wide (1050), 0.9 of that tall
+        // frame's middle at 640. The cross and the square are 60% of the
+        // disc (835); the triangle 75.5% wide (1050), 0.9 of that tall
         // (945), and raised 11% of its height (104).
         let point = |x, y| Point { x, y };
         for (button, bounds) in [
-            (PadControl::A, (point(202, 202), point(1078, 1078))),
-            (PadControl::X, (point(209, 209), point(1071, 1071))),
+            (PadControl::A, (point(223, 223), point(1057, 1057))),
+            (PadControl::X, (point(223, 223), point(1057, 1057))),
             (PadControl::Y, (point(115, 63), point(1165, 1009))),
         ] {
             let drawn = look(&redrawn, front(button)).unwrap();
@@ -940,15 +971,15 @@ pub(crate) mod tests {
     #[test]
     fn each_symbol_has_its_stroke_and_keeps_its_hole_open() {
         let disc = 1000.0;
-        // The square (62% of the disc) has its hole a tenth of the disc in
-        // from each side, and the circle (71.5%) a ring 10.5% wide.
+        // The square (60% of the disc) has its hole 9% of the disc in from
+        // each side, and the circle (69%) a ring 9.5% wide.
         let square = symbol(Symbol::Square, [500.0; 2], disc);
         let (top, _) = extent(&square[1..]);
-        assert!((top - (500.0 - 310.0 + 100.0)).abs() < 1e-9);
+        assert!((top - (500.0 - 300.0 + 90.0)).abs() < 1e-9);
         let circle = symbol(Symbol::Circle, [500.0; 2], disc);
-        assert!((circle[0].start[0] - circle[1].start[0] - 105.0).abs() < 1e-9);
-        assert!((circle[0].start[0] - 500.0 - 357.5).abs() < 1e-9);
-        // The cross's bars are 12% of the disc wide: its shortest edges
+        assert!((circle[0].start[0] - circle[1].start[0] - 95.0).abs() < 1e-9);
+        assert!((circle[0].start[0] - 500.0 - 345.0).abs() < 1e-9);
+        // The cross's bars are 9.5% of the disc wide: its shortest edges
         // are their flat ends.
         let cross = &symbol(Symbol::Cross, [500.0; 2], disc)[0];
         let mut from = cross.start;
@@ -958,7 +989,7 @@ pub(crate) mod tests {
             shortest = shortest.min((to[0] - from[0]).hypot(to[1] - from[1]));
             from = to;
         }
-        assert!((shortest - 120.0).abs() < 1e-9, "{shortest}");
+        assert!((shortest - 95.0).abs() < 1e-9, "{shortest}");
         // Every hole stays more than a third as tall as its outline.
         for face in [Symbol::Circle, Symbol::Square, Symbol::Triangle] {
             let contours = symbol(face, [500.0; 2], disc);
@@ -1019,27 +1050,45 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_shoulder_becomes_a_tag_reading_its_name() {
+    fn a_bumper_becomes_a_button_reading_its_name() {
         let redrawn = playstation(&title_like(), &square).unwrap();
         let bumper = front(PadControl::LeftShoulder);
 
         let tag = look(&redrawn, bumper - 2).unwrap();
         let label = look(&redrawn, bumper).unwrap();
 
-        // The letter was 640 twips tall, so a trigger's tag would be 1143
-        // tall and 1280 wide (the frame's width). A bumper's is half as large
-        // again, in the frame's colour, with the lettering inside it in the
-        // letters' colour.
-        assert_eq!((tag.low.x, tag.high.x), (-320, 1600));
-        assert_eq!((tag.low.y, tag.high.y), (-217, 1497));
+        // The sticks' disc is as wide as the cell here, 1280 twips, and so is
+        // the button, in the frame's colour, with the lettering inside it in
+        // the letters' colour.
+        assert_eq!((tag.low.x, tag.high.x), (0, 1280));
+        assert_eq!((tag.low.y, tag.high.y), (134, 1146));
         assert_eq!((tag.rgba, label.rgba), (Some(WHITE), Some(LETTERS)));
         assert!(label.low.x > tag.low.x && label.high.x < tag.high.x);
         assert!((label.low.y + label.high.y - 2 * 640).abs() <= 1);
-        // The shape between outlines the tag in the letters' colour, along
-        // its inside edge, so no larger than the tag.
+        // The shape between is the edge around it, in the letters' colour.
         let outline = look(&redrawn, bumper - 1).unwrap();
         assert_eq!(outline.rgba, Some(LETTERS));
-        assert_eq!((outline.low, outline.high), (tag.low, tag.high));
+        assert_eq!((outline.low.x, outline.high.x), (-58, 1338));
+        assert_eq!((outline.low.y, outline.high.y), (77, 1203));
+    }
+
+    #[test]
+    fn a_bumper_is_round_at_the_bottom_and_a_trigger_at_the_top() {
+        for (shape, round_top) in [(&BUMPER, false), (&TRIGGER, true)] {
+            let (button, room, edge) = shoulder(shape, 1000.0);
+            // How long the straight part of its top and of its bottom is.
+            let flat = |contour: &Contour<Twips>| {
+                let at = through(contour);
+                [at[1][0] - at[0][0], at[4][0] - at[5][0]]
+            };
+            for contour in [&button, &edge] {
+                let [top, bottom] = flat(contour);
+                assert!(if round_top { top * 2.0 < bottom } else { bottom * 2.0 < top }, "{top} {bottom}");
+            }
+            // The lettering stays inside where the round end begins to close.
+            assert!(room[0] >= 640.0 - 500.0 && room[2] <= 640.0 + 500.0);
+            assert!(room[3] - room[1] < extent(&[button]).1);
+        }
     }
 
     /// The fixture with its left trigger drawn in four shapes: a frame in
@@ -1084,10 +1133,10 @@ pub(crate) mod tests {
 
         let redrawn = playstation(&original, &square).unwrap();
 
-        // The tag is filled with the colour the letters stand out on (the
-        // frame's white here), inside a band of the other along its edge:
-        // the piece of the Xbox trigger is the tag's fill, drawn in by the
-        // band, and nothing of the trigger stays.
+        // The button is filled with the colour the letters stand out on (the
+        // frame's white here), with an edge of the other around it: the piece
+        // of the Xbox trigger is the fill, the back shape the edge, and
+        // nothing of the trigger stays.
         let (tag, piece) = (
             look(&redrawn, first).unwrap(),
             look(&redrawn, first + 1).unwrap(),
@@ -1255,7 +1304,7 @@ pub(crate) mod tests {
                 .points()
                 .map(|[x, y]| x.hypot(y))
                 .fold(f64::MAX, f64::min);
-            assert!((nearest - 50.0).abs() < 1e-9, "{direction:?}");
+            assert!((nearest - 110.0).abs() < 1e-9, "{direction:?}");
         }
     }
 
@@ -1386,14 +1435,12 @@ pub(crate) mod tests {
         }
         // And every shape of a redrawn movie, curves' controls included,
         // but those drawn larger than their frame: the touchpad and its
-        // outline, Options, and a bumper's tag, its outline and lettering.
+        // outline, Options, and the edge around a bumper.
         let original = title_like();
         let redrawn = playstation(&original, &square).unwrap();
         let mut larger: Vec<u16> = [
             PadControl::View,
             PadControl::Menu,
-            PadControl::LeftShoulder,
-            PadControl::RightShoulder,
         ]
         .map(|control| front(control) - 2)
         .to_vec();
@@ -1401,10 +1448,7 @@ pub(crate) mod tests {
         larger.extend([PadControl::LeftShoulder, PadControl::RightShoulder].map(|control| front(control) - 1));
         for ((_, before), (id, after)) in looks(&original).into_iter().zip(looks(&redrawn)) {
             let after = after.unwrap();
-            // A bumper's lettering grows with its tag.
-            let label = |shoulder| front(shoulder) == id;
-            let bumper = label(PadControl::LeftShoulder) || label(PadControl::RightShoulder);
-            if Some(after) != before && !larger.contains(&id) && !bumper {
+            if Some(after) != before && !larger.contains(&id) {
                 assert!(after.low.x >= 0 && after.low.y >= 0, "{id}");
                 assert!(after.high.x <= 1280 && after.high.y <= 1280, "{id}");
             }

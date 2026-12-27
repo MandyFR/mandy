@@ -1,11 +1,12 @@
-//! Which symbols the game's button prompts show: the caps of the keys, a PlayStation pad's, or the game's own.
+//! Which symbols the game's button prompts show: the caps of the keys, a PlayStation pad's, a Nintendo pad's, or the game's own.
 //!
-//! `LEONIDA_NATIVE_PROMPTS` says it (`auto`, `keys`, `playstation`, `xbox`), else `Prompts` in `bindings.ini`. With `auto` they follow the device the
-//! player used last, from one load of the pictures to the next.
+//! `LEONIDA_NATIVE_PROMPTS` says it (`auto`, `keys`, `playstation`, `nintendo`, `xbox`), else `Prompts` in `bindings.ini`. With `auto` they follow
+//! the device the player used last, from one load of the pictures to the next.
 
 use leonida_native_game::prompts::Style;
 use leonida_native_game::prompts::hook::{self, Pick};
 use leonida_native_loader::LoadedImage;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_CHAR, MapVirtualKeyW};
 
 use crate::mnk::{self, PromptMode};
 use crate::pad::{LastInput, last_input};
@@ -25,24 +26,34 @@ fn choice(asked: Option<&str>, setting: impl FnOnce() -> PromptMode) -> Choice {
     match asked.map(|asked| asked.trim().to_ascii_lowercase()).as_deref() {
         Some("0" | "off" | "xbox" | "none") => Choice::Own,
         Some("playstation" | "ps" | "dualsense") => Choice::Always(Style::PlayStation),
+        Some("nintendo" | "switch" | "switch-pro") => Choice::Always(Style::Nintendo),
         Some("keys" | "keycaps" | "keyboard" | "kb") => Choice::Always(Style::KeyCaps),
         Some("auto") => Choice::Auto,
         _ => match setting() {
             PromptMode::Auto => Choice::Auto,
             PromptMode::Keys => Choice::Always(Style::KeyCaps),
             PromptMode::PlayStation => Choice::Always(Style::PlayStation),
+            PromptMode::Nintendo => Choice::Always(Style::Nintendo),
             PromptMode::Xbox => Choice::Own,
         },
     }
 }
 
 /// The style for the device used last; before any was, for what is there.
-fn style(last: Option<LastInput>, playstation_pad: bool, other_pad: bool, bindings: bool) -> Option<Style> {
+fn style(
+    last: Option<LastInput>,
+    playstation_pad: bool,
+    nintendo_pad: bool,
+    other_pad: bool,
+    bindings: bool,
+) -> Option<Style> {
     match last {
         Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
         Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
+        Some(LastInput::NintendoPad) => Some(Style::Nintendo),
         Some(LastInput::Pad) => None,
         None if playstation_pad => Some(Style::PlayStation),
+        None if nintendo_pad => Some(Style::Nintendo),
         None if other_pad || !bindings => None,
         None => Some(Style::KeyCaps),
     }
@@ -55,14 +66,24 @@ fn style(last: Option<LastInput>, playstation_pad: bool, other_pad: bool, bindin
 pub(crate) unsafe fn install(image: &LoadedImage) {
     if mnk::enabled() {
         leonida_native_game::prompts::use_bound_keys(mnk::bound_keys());
+        // SAFETY: a plain question about the keyboard's layout.
+        leonida_native_game::prompts::use_printed_signs(|key| unsafe { MapVirtualKeyW(key.into(), MAPVK_VK_TO_CHAR) });
     }
     let asked = std::env::var("LEONIDA_NATIVE_PROMPTS").ok();
     let (styles, pick): (_, Pick) = match choice(asked.as_deref(), mnk::prompt_mode) {
         Choice::Own => return,
         Choice::Always(style) => (vec![style], Box::new(move || Some(style))),
         Choice::Auto => (
-            vec![Style::KeyCaps, Style::PlayStation],
-            Box::new(|| style(last_input(), playstation::present(), pads::connected(), mnk::enabled())),
+            vec![Style::KeyCaps, Style::PlayStation, Style::Nintendo],
+            Box::new(|| {
+                style(
+                    last_input(),
+                    playstation::present(),
+                    pads::nintendo_present(),
+                    pads::connected(),
+                    mnk::enabled(),
+                )
+            }),
         ),
     };
     let Some(build) = leonida_native_game::identify(BUILD) else {
@@ -87,6 +108,8 @@ mod tests {
             (" Auto ", Choice::Auto),
             ("keys", Choice::Always(Style::KeyCaps)),
             ("PS", Choice::Always(Style::PlayStation)),
+            ("Nintendo", Choice::Always(Style::Nintendo)),
+            ("switch-pro", Choice::Always(Style::Nintendo)),
             ("xbox", Choice::Own),
             ("0", Choice::Own),
         ] {
@@ -96,26 +119,29 @@ mod tests {
             assert_eq!(choice(asked, PromptMode::Auto), Choice::Auto);
             assert_eq!(choice(asked, PromptMode::Keys), Choice::Always(Style::KeyCaps));
             assert_eq!(choice(asked, PromptMode::PlayStation), Choice::Always(Style::PlayStation));
+            assert_eq!(choice(asked, PromptMode::Nintendo), Choice::Always(Style::Nintendo));
             assert_eq!(choice(asked, PromptMode::Xbox), Choice::Own);
         }
     }
 
     #[test]
     fn prompts_follow_the_device_used_last() {
-        let every = [(false, false), (false, true), (true, false), (true, true)];
-        for (playstation, other) in every {
+        let every = [(false, false, false), (false, false, true), (false, true, false), (false, true, true), (true, false, false), (true, true, true)];
+        for (playstation, nintendo, other) in every {
             for bindings in [false, true] {
-                let style = |last| style(last, playstation, other, bindings);
+                let style = |last| style(last, playstation, nintendo, other, bindings);
                 assert_eq!(style(Some(LastInput::KeyboardMouse)), Some(Style::KeyCaps));
                 assert_eq!(style(Some(LastInput::PlayStationPad)), Some(Style::PlayStation));
+                assert_eq!(style(Some(LastInput::NintendoPad)), Some(Style::Nintendo));
                 assert_eq!(style(Some(LastInput::Pad)), None);
             }
         }
-        // Nothing was used yet: what is there decides, a PlayStation pad first.
-        let before = |playstation, other, bindings| style(None, playstation, other, bindings);
-        assert_eq!(before(true, true, true), Some(Style::PlayStation));
-        assert_eq!(before(false, true, true), None);
-        assert_eq!(before(false, false, true), Some(Style::KeyCaps));
-        assert_eq!(before(false, false, false), None);
+        // Nothing was used yet: what is there decides, a PlayStation pad first, then a Nintendo pad.
+        let before = |playstation, nintendo, other, bindings| style(None, playstation, nintendo, other, bindings);
+        assert_eq!(before(true, true, true, true), Some(Style::PlayStation));
+        assert_eq!(before(false, true, true, true), Some(Style::Nintendo));
+        assert_eq!(before(false, false, true, true), None);
+        assert_eq!(before(false, false, false, true), Some(Style::KeyCaps));
+        assert_eq!(before(false, false, false, false), None);
     }
 }
