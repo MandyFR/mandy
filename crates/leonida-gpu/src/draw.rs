@@ -4450,14 +4450,14 @@ impl State {
         ready
     }
 
-    /// The hair resolve is dispatched: its table names the hair's two colour
-    /// textures (`crate::hairtables`).
+    /// A program that reads the hair's tables is dispatched: its descriptor
+    /// table names them at `views_at` (`crate::hairtables`).
     #[cold]
-    fn note_hair_tables(&self) {
+    fn note_hair_tables(&self, views_at: crate::hairtables::ViewsAt) {
         let Some(&Root::Table(first)) = self.compute.first() else { return };
         crate::hairtables::note_with(|| {
-            crate::hairtables::VIEWS_AT.map(|at| {
-                let handle = first.checked_add(at)?;
+            views_at.map(|at| {
+                let handle = first.checked_add(at?)?;
                 self.heap_of(handle)?;
                 crate::descriptor::view(handle)
             })
@@ -6273,8 +6273,8 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
-        if p.hair_resolve {
-            self.note_hair_tables();
+        if let Some(views_at) = p.hair_views {
+            self.note_hair_tables(views_at);
         }
         // A helper pass of a shadow chain that goes raw (`crate::raw_shadows`): left out.
         if crate::raw_shadows::armed() && self.raw_chains.skip_pipeline(p) {
@@ -9495,8 +9495,8 @@ impl State {
             ));
             return false;
         }
-        if p.hair_resolve {
-            self.note_hair_tables();
+        if let Some(views_at) = p.hair_views {
+            self.note_hair_tables(views_at);
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         // (Found again, in the memo, where they are asked for below: what it
