@@ -1920,6 +1920,15 @@ pub(crate) const OLDER: &[(&str, &str, &str)] = &[
     ("2.2.0", "2026-12-24", "a7b8a80d3343e8710ac26f71f8108cf5fa04c019a349bddb4bd1705a973f8148"),
 ];
 
+/// The first version released for Linux. Those before it run under Proton without what was mended for it: on NVIDIA's
+/// driver the game may not get past its loading screen.
+const FIRST_FOR_LINUX: &str = "2.2.2";
+
+/// Those of [`OLDER`] offered on this system.
+fn older_here(linux: bool) -> Vec<(&'static str, &'static str, &'static str)> {
+    OLDER.iter().copied().filter(|(version, ..)| !linux || !is_newer(version, FIRST_FOR_LINUX)).collect()
+}
+
 /// A version the player can go back to, and the day it came out (`2026-12-25`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Older {
@@ -1953,7 +1962,7 @@ pub fn older_versions(base: &Path) -> Result<Vec<Older>> {
     let log = |line: &str| log_line(base, line);
     let known = address_book::current(base, &log);
     let fetch = HttpFetch::new(http_client(Duration::from_secs(20))?, &known);
-    still_there(&fetch, &known, OLDER, &log).map_err(|error| with_places(base, error))
+    still_there(&fetch, &known, &older_here(cfg!(target_os = "linux")), &log).map_err(|error| with_places(base, error))
 }
 
 /// Where the zips of [`OLDER`] are kept between their download and their install.
@@ -1971,7 +1980,8 @@ fn offer_of(sides: &Sides, (version, sha256): (&str, &str)) -> Offer {
 /// Downloads one of the versions of [`OLDER`], for the player who wants it back, and looks at it as at a zip they gave:
 /// nothing is installed before they say so ([`install_zip`]). One downloaded already is not downloaded again.
 pub fn fetch_older(app: &AppHandle, base: &Path, version: &str) -> Result<GivenZip> {
-    let older = OLDER.iter().find(|(known, ..)| *known == version).map(|(known, _, sha256)| (*known, *sha256)).context("No version to go back to")?;
+    let offered = older_here(cfg!(target_os = "linux")).into_iter().find(|(known, ..)| *known == version);
+    let older = offered.map(|(known, _, sha256)| (known, sha256)).context("No version to go back to")?;
     let folder = older_folder();
     let path = folder.join(format!("mandy-{}.zip", older.0));
     let there = selfinstall::file_digest(&path).is_ok_and(|(_, sha256)| sha256 == older.1);
@@ -2809,6 +2819,15 @@ pub(crate) mod tests {
         assert!(there(&other).unwrap().is_empty());
         let nobody_answers = Table::new().without(Host::Forge, "down").without(Host::GitHub, "down");
         assert!(is_unreachable(&there(&nobody_answers).unwrap_err()) || no_answer(&there(&nobody_answers).unwrap_err()).is_some());
+    }
+
+    #[test]
+    fn linux_goes_back_to_no_version_from_before_its_first() {
+        assert_eq!(older_here(false), OLDER);
+        let of_linux = older_here(true);
+        assert!(of_linux.iter().all(|(version, ..)| *version == FIRST_FOR_LINUX || is_newer(FIRST_FOR_LINUX, version)), "{of_linux:?}");
+        // All the others are there, that first one too once it is an older one.
+        assert_eq!(OLDER.len() - of_linux.len(), OLDER.iter().filter(|(version, ..)| ["2.2.1", "2.2.0"].contains(version)).count());
     }
 
     /// Going back: an older version, and that very file, whatever the hosts have or say.
