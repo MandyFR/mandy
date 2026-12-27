@@ -119,6 +119,9 @@ six frames after the last one went (frames that count, see below). It is card me
   for the caches are small. We say it at the call (`draw_described`). `LEONIDA_NATIVE_RENDER_CACHED_CHECK=1` finds such things: it keeps what was said, and
   at each turn of the frame heaps looks whether what was written by the turn before has been said since, by whom how much, and now and then
   at all of the memory. What is left there are the links between the free pieces of the transforms' pools, which are the processor's own.
+  Of the lasting data hardly anything changes from one frame to the next (0.3% on the street). `LEONIDA_NATIVE_CACHED_LASTING_DIFF=1` keeps what the card was
+  given last and sends the lines that are others now (a block of 64 KiB that somebody was done with a piece of since then goes whole); `=2` sends all and counts.
+  By itself all of it goes every frame: to compare took longer than to send.
 * **The frame heaps' turn does not overtake the copying** (`turns.rs`). With each frame the engine counts on (`+0x302810`), starts that job, and soon
   after turns the heaps (`+0x26784B0`: its variables name the memory of the frame after). The job reads the variables as it comes to each heap, and
   nothing keeps the turn from being first; on the console the job was over in time. Copying takes longer: 0.7 ms a frame, and 34 ms in a build with
@@ -310,8 +313,8 @@ players their number grows (1268 MiB after five minutes, 1794 after 95 on a card
 3,600 frames and which sizes have most of it (`stale.rs`), and how much is surely over with: another one was written since in the same memory of the engine's,
 or it is as large as the pictures of a frame and none of them. The others may be read without being written, as maps of shadows are.
 
-Some starts keep a second set of the frame's pictures that was drawn into in one frame of loading: 250 MiB at 2560x1440, 500 at 3840x2160 (measured by
-Baphomet's agent, six short starts; at 3840x2160 the three starts that had it were the slow ones).
+Some starts keep a second set of the frame's pictures that was drawn into in one frame of loading: 250 MiB at 2560x1440, 500 at 3840x2160 (measured
+in six short starts; at 3840x2160 the three starts that had it were the slow ones).
 
 What is surely over with counts least for Windows (`SetResidencyPriority`), so it leaves a full card before the files' textures do; a picture of the frame's
 size after 1,200 frames, others after 3,600. (Sizes are compared rounded up to 32: the second set is 3840x2176 beside a frame of 3840x2160.) It counts as before as soon as something is done with it. With room on the card nothing changes. What it gives in
@@ -1017,6 +1020,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_RENDER_TIMES=1`, `=2`, `=0` | the card's clock for all frames, or for none (else a few of every 3,600) |
 | `LEONIDA_NATIVE_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |
 | `LEONIDA_NATIVE_RENDER_TOP_BUILD=1` | a trial: structures of instances are built as the engine asks (fast to build), not to be traced fast |
+| `LEONIDA_NATIVE_CACHED_LASTING_DIFF=1` | the lasting data is sent to the card only where it changed, not whole every frame (to compare) |
 | `LEONIDA_NATIVE_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |
 | `LEONIDA_NATIVE_RENDER_LOOK=<hash>+<hash>+rays` | with a `shot`: what these programs were given, word by word, what they wrote, and all that rays can hit |
 | `LEONIDA_NATIVE_D3D12_DEBUG=1` | the debug layer of Direct3D (very slow) |
