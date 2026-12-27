@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+use windows::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
 use windows::core::{Interface, w};
 
 use super::card::Radeon;
@@ -299,6 +300,9 @@ pub(crate) struct Counts {
     pub(super) made_small: AtomicU64,
     pub(super) unpacked: AtomicU64,
     pub(super) triangles: AtomicU64,
+    /// The buffers builds work in, one of each recorder that has built, and their bytes. They stay.
+    pub(super) benches: AtomicU64,
+    pub(super) bench_bytes: AtomicU64,
     /// Sizes the engine asked for; memory it took and gave back; what there was none for.
     asked: AtomicU64,
     taken: AtomicU64,
@@ -319,6 +323,8 @@ pub(crate) struct Counts {
 pub(crate) struct Rays {
     device: ID3D12Device5,
     structures: Field,
+    /// See [`apart`].
+    _numbers: Option<Numbers>,
     /// Where the triangles of a structure's geometry are kept, and for one of instances where each instance's are.
     pool: Field,
     /// For every [`ALIGN`] bytes of the structures' memory: where in the pool the triangles of the one that begins there are.
@@ -456,7 +462,7 @@ impl Rays {
             };
             (queue, signature.clone(), [make(CODE[0])?, make(CODE[1])?, make(CODE[2])?, make(CODE[3])?])
         };
-        let structures = Field::new(device, mapper, SPAN, builds)?;
+        let (structures, numbers) = apart(|| Field::new(device, mapper, SPAN, builds))?;
         let pool = Field::new(device, mapper, POOL, false)?;
         let places = Mapped::new(device, SPAN / ALIGN * 4)?;
         // SAFETY: the whole mapping, which is ours.
@@ -475,6 +481,7 @@ impl Rays {
             not_again: if of_nvidia(device) { ALLOW_COMPACTION } else { 0 },
             radeon,
             structures,
+            _numbers: numbers,
             pool,
             places,
             taken: Mutex::default(),
@@ -705,6 +712,23 @@ impl Rays {
         self.taken().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
     }
 
+    /// For people: what lies at an address where no structure's memory begins, and since when.
+    pub(super) fn whereabouts(&self, address: u64) -> String {
+        if !self.holds(address) {
+            return format!("{address:#x}, not among the structures");
+        }
+        let at = address - self.structures.va;
+        if let Some((from, len)) = self.taken().iter().map(|(from, t)| (*from, t.len)).find(|&(from, len)| (from..from + len).contains(&at)) {
+            return format!("{address:#x}, {} bytes into one of {len}", at - from);
+        }
+        let now = self.frame.load(Relaxed);
+        if let Some(&(since, from, _)) = self.fading().iter().find(|&&(_, from, len)| (from..from + len).contains(&at)) {
+            return format!("{address:#x}, given back {} frames ago{}", now.saturating_sub(since), if from == at { "" } else { ", inside another" });
+        }
+        let dealt = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(from, len)| (from..from + len).contains(&at));
+        format!("{address:#x}, {}", if dealt { "in a stretch of the engine's, dealt out to nobody" } else { "given back long ago or never dealt out" })
+    }
+
     /// A structure is built at an address from here on. `beside`: the bytes that are kept beside it, `varies`: next time it may be some more.
     /// Where they go (the same place as before if it serves), or [`NOWHERE`].
     pub(super) fn built(&self, address: u64, built: Built, beside: u64, varies: bool) -> u32 {
@@ -823,7 +847,8 @@ impl Rays {
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built; at most in a frame since the last line: \
-             {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted",
+             {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted; \
+             the builds work in {} buffers of {} MiB",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -848,8 +873,51 @@ impl Rays {
             c.files_new.swap(0, Relaxed),
             n(&c.files_full),
             c.counted.swap(0, Relaxed) >> 20,
-            n(&c.allowed) >> 20
+            n(&c.allowed) >> 20,
+            n(&c.benches),
+            n(&c.bench_bytes) >> 20
         )
+    }
+}
+
+/// The engine's memory never begins at or above this (`system/memory.rs`).
+const ENGINES: u64 = 1 << 40;
+
+/// A range of the processor's addresses with nothing behind it, which Windows gives to nobody else.
+struct Numbers(usize);
+
+impl Numbers {
+    fn keep(at: u64, bytes: u64) -> Option<Numbers> {
+        // SAFETY: a reservation at a place of our choice. It fails where anything lies already.
+        let got = unsafe { VirtualAlloc(Some(at as *const _), bytes as usize, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        (got != 0).then_some(Numbers(got))
+    }
+}
+
+impl Drop for Numbers {
+    fn drop(&mut self) {
+        // SAFETY: our own reservation, with nothing committed in it.
+        let _ = unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+/// The structures' memory, at numbers the engine's own memory does not have.
+///
+/// The engine keeps both kinds of address in the same places: a structure of one of the game's files is named by where the file lies until there
+/// is one of ours ([`Rays::holds`] tells them apart). The card counts its addresses by itself, from low numbers on like Windows does, so without
+/// this a file can lie at the number of a structure. It then passes for one that is ours, gets no memory, and is never built.
+fn apart(mut make: impl FnMut() -> Result<Field, String>) -> Result<(Field, Option<Numbers>), String> {
+    // (Those that did not serve stay until there is one that does: the next would be made at the same place.)
+    let mut others = Vec::new();
+    loop {
+        let field = make()?;
+        let numbers = if field.va < ENGINES { Numbers::keep(field.va, SPAN) } else { None };
+        let (alone, tries) = (numbers.is_some() || field.va >= ENGINES, others.len());
+        if alone || tries == 7 {
+            tracing::info!("PC renderer: structures for rays lie at {:#x}, {tries} places were taken{}", field.va, if alone { "" } else { ", and so is this one" });
+            return Ok((field, numbers));
+        }
+        others.push(field);
     }
 }
 
