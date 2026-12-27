@@ -32,7 +32,9 @@ impl Finished {
         let [begins, before] = [TAG, BEFORE].map(|tag| [&tag[..], head, &place.made.to_le_bytes()].concat());
         let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(folder.join(format!("finished-{}.bin", place.name)))?;
         let (mut have, mut known) = (Vec::new(), HashSet::new());
-        file.read_to_end(&mut have)?;
+        if place.can_resume(folder) {
+            file.read_to_end(&mut have)?;
+        }
         if let Some(names) = have.strip_prefix(&before[..]) {
             let n = (names.len() / EACH) as u64;
             if place.bytes >= n * LEAST {
@@ -54,6 +56,7 @@ impl Finished {
             file.seek(SeekFrom::Start(0))?;
             file.write_all(&begins)?;
         }
+        place.remember_sizes(folder)?;
         Ok(Finished { known: Mutex::new((file, known)) })
     }
 
@@ -80,7 +83,7 @@ mod tests {
         let at = folder("finished-before");
         std::fs::create_dir_all(&at).unwrap();
         let file = at.join("finished-5b2c.bin");
-        let open = |bytes| Finished::open(&at, &[1; HEAD], &Place { name: "5b2c".into(), made: 100, bytes }).unwrap();
+        let open = |bytes| Finished::open(&at, &[1; HEAD], &Place { name: "5b2c".into(), made: 100, bytes, ..Default::default() }).unwrap();
         let before = || {
             let names: Vec<u8> = [7 as Name, 8].iter().flat_map(|name| name.to_le_bytes()).collect();
             std::fs::write(&file, [&BEFORE[..], &[1; HEAD], &100u64.to_le_bytes(), &names].concat()).unwrap();
@@ -101,10 +104,31 @@ mod tests {
     }
 
     #[test]
+    fn amd_completion_index_checks_each_archive_without_a_ready_marker() {
+        let at = folder("finished-amd");
+        std::fs::create_dir_all(&at).unwrap();
+        let open = |a, b| {
+            let place = Place { name: "amd-abba".into(), made: 7, bytes: a + b, sizes: vec![a, b] };
+            Finished::open(&at, &[3; HEAD], &place).unwrap()
+        };
+        open(1000, 200).add(41);
+        assert!(open(1000, 250).has(41));
+        assert!(!open(100, 1200).has(41));
+        open(100, 1200).add(42);
+        assert!(open(100, 1200).has(42));
+        std::fs::write(at.join("amd-abba.sizes"), [3; 11]).unwrap();
+        assert!(!open(100, 1200).has(42));
+        open(100, 1200).add(43);
+        std::fs::remove_file(at.join("amd-abba.sizes")).unwrap();
+        assert!(!open(100, 1200).has(43));
+        std::fs::remove_dir_all(at).unwrap();
+    }
+
+    #[test]
     fn what_is_finished_is_known_the_next_time_for_the_same_driver_and_place() {
         let at = folder("finished");
         std::fs::create_dir_all(&at).unwrap();
-        let place = |name: &str, made| Place { name: name.into(), made, bytes: 0 };
+        let place = |name: &str, made| Place { name: name.into(), made, bytes: 0, ..Default::default() };
         let open = |head: u8, place: &Place| Finished::open(&at, &[head; HEAD], place).unwrap();
         let here = place("5b2c", 100);
         let first = open(1, &here);

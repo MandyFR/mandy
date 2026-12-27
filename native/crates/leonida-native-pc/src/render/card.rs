@@ -281,6 +281,16 @@ fn in_turn() -> Result<Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)>, String> {
     Ok(all)
 }
 
+/// If the card that comes first is one of AMD's: its name and its driver's version, in bytes, before there is a device.
+pub(super) fn amd_comes_first() -> Option<Vec<u8>> {
+    let (card, said) = in_turn().ok()?.into_iter().next()?;
+    Radeon::of(said.VendorId, said.DeviceId)?;
+    // SAFETY: a plain query.
+    let driver = unsafe { card.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0);
+    let words = [said.VendorId, said.DeviceId, said.SubSysId, said.Revision].map(u32::to_le_bytes).concat();
+    Some([words, driver.to_le_bytes().to_vec()].concat())
+}
+
 /// What is to watch over the device has to be there before it: the debug layer (`LEONIDA_NATIVE_D3D12_DEBUG`) and the record of what the card was at when
 /// it stopped (`LEONIDA_NATIVE_D3D12_DRED`, [`crash`]). Both cost speed.
 fn watched() {

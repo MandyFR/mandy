@@ -197,6 +197,8 @@ fn set_up() -> Result<Option<usize>, String> {
         // (Kept for the player who hosts or joins a session; nothing of the game's code is changed before that.)
         panels::session::provide(&image, &is, &sections(&image), &at.data);
         engine::threads::recording_threads(base);
+        // (Before this process has a device: see there.)
+        render::before_the_card(&places);
         render::card()?;
         scale::install(base)?;
         let hooks = leonida_native_game::hooks::hooks(title::BUILD).ok_or("the engine: there is no table for this build")?;
