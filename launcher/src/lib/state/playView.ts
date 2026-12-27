@@ -185,9 +185,11 @@ export function crashBody(run: Failed, reachedPlaying: boolean, vendor?: number 
         ? t('play.notice.in_driver', { module: run.driver })
         : run.reason === 'fail_fast' && onLinux()
           ? t('play.notice.fail_fast_linux')
-          : own
-            ? tBackend(run.message)
-            : tId(crashMessageId(run.processKind, run.reason), run.message)
+          : run.native && run.reason === 'not_responding'
+            ? t('native.not_responding')
+            : own
+              ? tBackend(run.message)
+              : tId(crashMessageId(run.processKind, run.reason), run.message)
   const minutes = crashMinutes(run, reachedPlaying)
   const parts = [reason]
   if (run.removed) parts.push(t('play.notice.removed_why', { why: run.removed }))
