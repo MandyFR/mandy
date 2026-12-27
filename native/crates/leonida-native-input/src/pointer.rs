@@ -37,9 +37,12 @@ fn hides(out: bool, pads_only: bool, wanted: bool, last: Option<LastInput>) -> b
 }
 
 /// Whether Windows has to ask for the pointer again in this frame, for it does so by itself only when the mouse moves: the pad was used after the
-/// mouse, or a panel of ours was closed. `came`: the window is in front, and was not in the frame before.
+/// mouse, or a panel of ours was opened or closed. `came`: the window is in front, and was not in the frame before.
 fn asks_again(out: bool, was_out: bool, came: bool, pads_only: bool, wanted: bool, pad_used: bool) -> bool {
-    !out && if pads_only { was_out || came } else if pad_used { wanted || was_out } else { was_out && !wanted }
+    if out {
+        return !was_out;
+    }
+    if pads_only { was_out || came } else if pad_used { wanted || was_out } else { was_out && !wanted }
 }
 
 /// A frame of the game's, with what was in front in the one before and whether a pad did something.
@@ -65,6 +68,13 @@ pub(crate) fn window_message(message: u32, lparam: isize) -> bool {
         wm::WM_SETCURSOR if lparam as u16 == wm::HTCLIENT as u16 && hides(crate::held_out(), pads_only(), WANTED.load(Relaxed), last_input()) && keys::window().is_some() => {
             // SAFETY: a plain call on the window's thread.
             unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            return true;
+        }
+        // Over a panel of ours it is the arrow, put there by us: the game's window has no pointer of its own, and the one that was hidden for the
+        // look would stay hidden.
+        wm::WM_SETCURSOR if lparam as u16 == wm::HTCLIENT as u16 && crate::held_out() => {
+            // SAFETY: plain calls on the window's thread; a system cursor.
+            unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
             return true;
         }
         _ => {}
@@ -105,7 +115,8 @@ mod tests {
         let asks = |out, was_out, came| asks_again(out, was_out, came, true, true, false);
         assert!(asks(false, false, true), "the window came to the front");
         assert!(asks(false, true, false), "a panel was closed with the mouse");
-        assert!(!asks(false, false, false) && !asks(true, false, true) && !asks(true, true, false));
+        assert!(asks(true, false, true) && asks(true, false, false), "a panel was opened");
+        assert!(!asks(false, false, false) && !asks(true, true, false));
     }
 
     /// Where the variable of the row "Controls" turns the mouse off.
@@ -130,6 +141,7 @@ mod tests {
         assert!(!asks_again(false, false, false, true) && !asks_again(false, false, false, false) && !asks_again(false, false, true, false));
         assert!(asks_again(false, true, false, false), "a panel was closed with the pad");
         assert!(!asks_again(false, true, true, false), "and with the mouse");
-        assert!(!asks_again(true, false, true, true) && !asks_again(true, true, false, false));
+        assert!(asks_again(true, false, true, true) && asks_again(true, false, true, false), "a panel was opened: the arrow comes at once");
+        assert!(!asks_again(true, true, false, false) && !asks_again(true, true, true, true));
     }
 }
