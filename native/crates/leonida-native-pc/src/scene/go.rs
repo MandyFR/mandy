@@ -79,7 +79,7 @@ const CAMERA_TICKS: u32 = 5;
 const CAMERA_MOST_MS: u128 = 15_000;
 /// What a pad's left stick or W sets to walk forward: the joaat hashes of
 /// `INPUT_MOVE_UP_ONLY` (0 to 1) and `INPUT_MOVE_UD` (-1 is forward).
-const WALK: [(u32, f32); 2] = [(0x8FD0_15D8, 1.0), (0xFDA8_3190, -1.0)];
+pub(super) const WALK: [(u32, f32); 2] = [(0x8FD0_15D8, 1.0), (0xFDA8_3190, -1.0)];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Loaded {
