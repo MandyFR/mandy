@@ -186,6 +186,8 @@ pub fn set_card(card: Card) {
     emit::set_host_nvidia(card.nvidia);
     emit::set_host_amd(card.amd);
     emit::set_radeon(card.amd.then_some(if card.rdna2 { emit::Radeon::Rdna2 } else { emit::Radeon::Later }));
+    // (Intel's Arc A series has none, and refused two programs in five for asking.)
+    emit::set_host_sparing_barycentrics(!card.nvidia && !card.amd);
     emit::set_host_max_wave(card.lanes);
     // (Compared with a ready pack's on this kind of card alone.)
     emit::set_lean(card.nvidia);
@@ -248,6 +250,11 @@ const COUNTS: [u64; 29] = [
 const AGREED: [u64; 5] =
     [0x0a5e_cfee_6b79_e13b, 0x12b0_005a_30bc_18a9, 0x2889_c213_28c6_9e58, 0x888a_f37a_584a_cf98, 0xbc76_c37f_9fa3_672b];
 
+/// The program that puts freed places of the visibility heap together, both builds of it. It goes as many rounds as the number of its lists has
+/// bits, with a wait of the whole group in each, and takes that number from the frame's constants without a look: of 0 the lowest set bit is -1,
+/// and it goes 4,294,967,295 rounds. No card gets through with that. (`emit::with_first_bits_of_nothing`: none then, and there is nothing to do.)
+const ROUNDS: [u64; 2] = [0x8bb2_72e7_63f7_6148, 0x91ca_f91c_fd11_d512];
+
 /// The programs that write and read the lists of lighting tiles, whose word has room for wider pictures now (the converter's own rules:
 /// `by_hash/code.rs`, "Lighting tiles"). All or none: a list of the one kind means nothing to a program of the other.
 const TILES: [u64; 34] = [
@@ -264,13 +271,15 @@ const GRID: u64 = 0x5ad3_a82b_1c3c_c63a;
 
 /// Whether the converter makes program `hash` otherwise than for the pack of the version before.
 fn anew(hash: u64) -> bool {
-    COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || hash == GRID
+    COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || hash == GRID
 }
 
 /// Runs `f` with the rules for program `hash` alone.
 fn by_program<R>(hash: u64, f: impl FnOnce() -> R) -> R {
     emit::with_idle_lds_reads(IDLE_READS.contains(&hash), || {
-        emit::with_typed_counts(COUNTS.contains(&hash), || emit::with_agreed_branches(AGREED.contains(&hash), f))
+        emit::with_typed_counts(COUNTS.contains(&hash), || {
+            emit::with_agreed_branches(AGREED.contains(&hash), || emit::with_first_bits_of_nothing(ROUNDS.contains(&hash), f))
+        })
     })
 }
 

@@ -1858,6 +1858,21 @@ pub(super) mod gpu {
         }
     }
 
+    /// A number without a set bit has its lowest at 0 where that was asked for, and every other number where it was.
+    #[test]
+    fn a_number_without_a_bit_has_its_lowest_at_0_where_asked() {
+        let body = [0xBE80_0000 | 26 << 16 | 0x13 << 8, vop1(0x001, 0, sgpr(26))]; // s_ff1_i32_b32 s26, s0
+        let build = |on: bool| lower::with_first_bits_of_nothing(on, || build_cs(&body, false));
+        for (on, none) in [(false, u32::MAX), (true, 0), (false, u32::MAX)] {
+            let shader = build(on);
+            for (number, want) in [(0, none), (1, 0), (0x400, 10), (0x600, 9), (1 << 31, 31), (u32::MAX, 0)] {
+                run_cases(&shader, &[[number, 0, 0, 0]], |backend, _, got| {
+                    assert_eq!(got, want, "{backend}: of {number:#x}, asked for: {on}");
+                });
+            }
+        }
+    }
+
     /// The lanes whose `v4` is their `v5`, both words of the mask in one, in `v0`.
     const MASK_AS_A_NUMBER: [u32; 4] = [
         0x7C00_0000 | 0xC2 << 17 | 5 << 9 | (256 + 4), // v_cmp_eq_u32 vcc, v4, v5

@@ -27,6 +27,8 @@ struct Can {
     rays: i32,
     barriers: bool,
     in_place: bool,
+    /// Where a pixel lies in its triangle. (Programs for cards that may lack it are made without: `leonida_native_pack::set_card`.)
+    barycentrics: bool,
 }
 
 /// What the device says about one group of what it can; noughts if it does not know the group.
@@ -95,6 +97,7 @@ impl Can {
                 rays: asked::<D3D12_FEATURE_DATA_D3D12_OPTIONS5>(device, D3D12_FEATURE_D3D12_OPTIONS5).RaytracingTier.0,
                 barriers: asked::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>(device, D3D12_FEATURE_D3D12_OPTIONS12).EnhancedBarriersSupported.as_bool(),
                 in_place: cvv::there(device, vendor),
+                barycentrics: asked::<D3D12_FEATURE_DATA_D3D12_OPTIONS3>(device, D3D12_FEATURE_D3D12_OPTIONS3).BarycentricsSupported.as_bool(),
             }
         }
     }
@@ -492,10 +495,11 @@ mod tests {
     #[test]
     fn a_card_that_is_not_enough_is_told_all_it_lacks() {
         assert_eq!(Can::default().lacks().len(), 5);
-        let enough = Can { model: 0x66, binding: 3, tiles: 2, mesh: 10, rays: 11, barriers: true, in_place: true };
+        let enough = Can { model: 0x66, binding: 3, tiles: 2, mesh: 10, rays: 11, barriers: true, in_place: true, barycentrics: true };
         assert_eq!(enough.lacks(), Vec::<&str>::new());
         assert_eq!(Can { mesh: 0, barriers: false, ..enough }.lacks().iter().map(|l| &l[..6]).collect::<Vec<_>>(), ["mesh s", "enhanc"]);
         assert!([0, 10].iter().all(|&rays| Can { rays, ..enough }.lacks().is_empty()), "with ray tracing off");
+        assert!(Can { barycentrics: false, ..enough }.lacks().is_empty(), "programs are made without");
         assert!(Can { in_place: false, ..enough }.lacks().is_empty(), "what the processor writes goes by copies there");
     }
 
