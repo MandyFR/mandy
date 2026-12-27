@@ -178,7 +178,7 @@ pub fn is_valid_proton_dir(dir: &Path) -> bool {
 }
 
 /// The oldest Proton taken by itself. The vkd3d-proton of Proton 10 knows nothing of the descriptor heap the game runs
-/// with on NVIDIA ([`nvidia_vkd3d_config`]); the game was played with GE-Proton11. A build chosen in Settings is used
+/// with on NVIDIA ([`vkd3d_config`]); the game was played with GE-Proton11. A build chosen in Settings is used
 /// whatever its version: PC Setup says so.
 pub const MIN_PROTON: u64 = 11;
 
@@ -593,9 +593,17 @@ pub fn prefix_command(runner: &DetectedRunner, prefix: &Path) -> Command {
 const NVIDIA_VKD3D_CONFIG: &str = "single_queue";
 const NVIDIA_VKD3D_DISABLE_EXTENSIONS: &str = "VK_NV_raw_access_chains";
 
-/// `VKD3D_CONFIG` for an NVIDIA card when the player set none; `diagnostic` adds vkd3d-proton's fault report.
-fn nvidia_vkd3d_config(diagnostic: bool) -> String {
-    merge_env_tokens(Some(NVIDIA_VKD3D_CONFIG), if diagnostic { &["fault"] } else { &[] }, ',')
+/// What vkd3d-proton needs for the native engine. Its preparation is a process beside the game's and hands it what the card's
+/// compiler made in a file of its own (`pipelines.bin`). Without this vkd3d puts next to nothing in there, 112 bytes to a
+/// pipeline, and leaves it to the driver's cache, where NVIDIA's gives each process that runs a file of its own.
+const NATIVE_VKD3D_CONFIG: &str = "pipeline_library_app_cache";
+
+/// `VKD3D_CONFIG`: what the player has `chosen`, else ours for an `nvidia` card. `native`: the native engine plays;
+/// `diagnostic` adds vkd3d-proton's fault report. None: nothing to say.
+fn vkd3d_config(chosen: Option<&str>, nvidia: bool, native: bool, diagnostic: bool) -> Option<String> {
+    let base = chosen.or(nvidia.then_some(NVIDIA_VKD3D_CONFIG));
+    let added: Vec<&str> = native.then_some(NATIVE_VKD3D_CONFIG).into_iter().chain(diagnostic.then_some("fault")).collect();
+    (base.is_some() || !added.is_empty()).then(|| merge_env_tokens(base, &added, ','))
 }
 
 /// What the drivers are told for the card the game runs on, the first of `gpus`: which one it is when there are more
@@ -790,14 +798,8 @@ pub fn wrap_windows_command(
     let merged_overrides = merge_env_tokens(base_overrides.as_deref(), dll_tokens, ';');
     cmd.env("WINEDLLOVERRIDES", merged_overrides);
 
-    let vkd3d_chosen = vkd3d_override.is_some() || std::env::var_os("VKD3D_CONFIG").is_some();
     if diagnostic {
-        let base_vkd3d = vkd3d_override.or_else(|| std::env::var("VKD3D_CONFIG").ok());
-        let merged_vkd3d = merge_env_tokens(base_vkd3d.as_deref(), &["fault"], ',');
-        cmd.env("VKD3D_CONFIG", merged_vkd3d);
         cmd.env("VKD3D_DEBUG", "err");
-    } else if let Some(vkd3d) = vkd3d_override {
-        cmd.env("VKD3D_CONFIG", vkd3d);
     }
 
     if runner.kind == RunnerKind::Umu {
@@ -814,8 +816,10 @@ pub fn wrap_windows_command(
     }
 
     let gpus = detect_gpus();
-    if !vkd3d_chosen && gpus.first().is_some_and(|gpu| gpu.vendor == 0x10de) {
-        cmd.env("VKD3D_CONFIG", nvidia_vkd3d_config(diagnostic));
+    let vkd3d_chosen = vkd3d_override.or_else(|| std::env::var("VKD3D_CONFIG").ok());
+    let nvidia = gpus.first().is_some_and(|gpu| gpu.vendor == 0x10de);
+    if let Some(options) = vkd3d_config(vkd3d_chosen.as_deref(), nvidia, crate::native_engine::chosen(config), diagnostic) {
+        cmd.env("VKD3D_CONFIG", options);
     }
     let chosen = |name: &str| std::env::var_os(name).is_some() || envs.iter().any(|(key, _)| key == name);
     cmd.envs(card_variables(&gpus, chosen));
@@ -2032,12 +2036,23 @@ Device Extensions: count = 1
     #[test]
     fn nvidia_cards_keep_vkd3d_protons_descriptor_heap() {
         for diagnostic in [false, true] {
-            let config = nvidia_vkd3d_config(diagnostic);
+            let config = vkd3d_config(None, true, false, diagnostic).unwrap();
             let options: Vec<&str> = config.split(',').collect();
             assert!(!options.contains(&"no_descriptor_heap"), "{config}");
             assert!(options.contains(&"single_queue"), "{config}");
             assert_eq!(options.contains(&"fault"), diagnostic, "{config}");
         }
+    }
+
+    #[test]
+    fn the_native_engine_keeps_what_the_cards_compiler_made() {
+        let config = |chosen, nvidia, native, diagnostic| vkd3d_config(chosen, nvidia, native, diagnostic).unwrap_or_default();
+        assert_eq!(config(None, true, true, false), "single_queue,pipeline_library_app_cache");
+        assert_eq!(config(None, false, true, false), "pipeline_library_app_cache");
+        // The player's own replace ours, but not what this engine cannot do without.
+        assert_eq!(config(Some("dxr"), true, true, true), "dxr,pipeline_library_app_cache,fault");
+        assert_eq!(config(Some("dxr"), true, false, false), "dxr");
+        assert_eq!(vkd3d_config(None, false, false, false), None);
     }
 
     fn card(vendor: u32, device: u32, vram_gb: Option<usize>, integrated: bool) -> LinuxGpu {

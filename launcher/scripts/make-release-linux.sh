@@ -9,6 +9,7 @@
 #
 # make-release-linux.sh --launcher <Mandy> --leonida <leonida.exe> --recipes <pipeline-recipes.bin>
 #   --shader-replace <folder> --runtime <folder with the three DLLs> --out <folder> [--version <x.y.z>]
+#   [--native <folder with the native engine's programs, as scripts/build_native.ps1 leaves them>]
 #
 # The launcher must be built on the oldest system it is for: it needs that system's glibc or a newer one.
 set -euo pipefail
@@ -21,7 +22,7 @@ version=$(sed -n 's/^  "version": "\(.*\)",$/\1/p' "$launcher_dir/src-tauri/taur
 declare -A in=()
 while [ $# -gt 0 ]; do
   case $1 in
-    --launcher | --leonida | --recipes | --shader-replace | --runtime | --out) in[${1#--}]=$(realpath -m "${2:?$1}") ;;
+    --launcher | --leonida | --recipes | --shader-replace | --runtime | --out | --native) in[${1#--}]=$(realpath -m "${2:?$1}") ;;
     --version) version=${2:?} ;;
     *) die "unknown option $1" ;;
   esac
@@ -42,6 +43,16 @@ for dll in vcruntime140.dll vcruntime140_1.dll msvcp140.dll; do put "${in[runtim
 put "$repo/LICENSE" LICENSE
 put "$repo/THIRD-PARTY-NOTICES.txt" licenses/THIRD-PARTY-NOTICES.txt
 cp -r --no-preserve=mode "${in[shader-replace]}" "$files/shader-replace"
+if [ -n "${in[native]:-}" ]; then
+  # (In scripts/, as in the zip for Windows: launchers up to 2.2.1 take it from nowhere else. The launcher puts it in its place.)
+  mkdir -p "$files/scripts/native/D3D12" "$files/licenses/native"
+  for file in leonida-native.exe leonida_native.dll make-pack.exe D3D12/D3D12Core.dll; do put "${in[native]}/$file" "scripts/native/$file"; done
+  put "$repo/native/NOTICE.md" licenses/native/NOTICE.md
+  for of in "$repo"/native/third-party/*/COPYING; do put "$of" "licenses/native/$(basename "$(dirname "$of")")-COPYING.txt"; done
+  put "$repo/native/crates/leonida-native-pc/shaders/nis/LICENSE.txt" licenses/native/nis-LICENSE.txt
+else
+  echo "no --native: this release is without the native engine, and its launcher does not offer it" >&2
+fi
 # Which version this is, as the launcher notes it (updater.rs): the archive unpacked straight into ~/Mandy installs nothing,
 # and an older package that comes later must see it. No end of line, as in the launcher's own.
 printf %s "${version%%+*}" > "$files/runtime-version.txt"
