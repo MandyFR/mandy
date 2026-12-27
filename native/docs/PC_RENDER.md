@@ -743,7 +743,9 @@ start on. It is settled once, before the card is opened, because Streamline has 
   says or in `streamline` beside `leonida.exe`, then where DLSS's libraries are (`nvidia_files.rs`). Else ours. Ours too with the RTX 40's unlocker on (Streamline
   stays at 2x with it), with Frame Warp on, and under Wine.
 * `streamline`: tried on any NVIDIA card. `an earlier port`: ours, and nothing of Streamline is loaded.
-* An RTX 20 or 30 has it only with the row "MFG Unlocker" on and that mod's own file (`mods.rs`), which is loaded before Streamline.
+* An RTX 20 or 30 has it only with MFG Unlocker: the launcher's option, which names that mod's file (`LEONIDA_MFG_UNLOCKER`: its path, or `1` for
+  `mfg/MFGUnlocker.dll` beside `leonida.exe`). It is loaded before Streamline and works through that alone, so automatic is Streamline then, with Frame Warp and
+  under Wine too. It asks NVIDIA's `nvcuda.dll` which card this is. Under Linux that is GE-Proton's, which the launcher has it set up; without it nothing is loaded.
 * Turned on in F1 after a start without it, frame generation is ours until the next start.
 
 The queue for graphics is then the one behind Streamline's, and the window has four buffers, made by its factory. Before each present it is told the frame's

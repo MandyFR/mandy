@@ -75,21 +75,24 @@ struct Start {
     generates: bool,
     upscaled: bool,
     warp: bool,
+    /// MFG Unlocker's file is there for a card that has none of its own ([`unlocker`]).
+    unlocked: bool,
     /// The last starts with it did not come to their first pictures.
     unfinished: bool,
 }
 
 /// Why ours makes the pictures, before Streamline's files are looked at; none: they decide.
 fn stays_out(s: &Start) -> Option<&'static str> {
-    let auto = s.wish == Wish::Auto;
     let without = s.card == Arch::AmpereTuring;
+    // (With MFG Unlocker, which works through Streamline alone, there is no other way to choose from.)
+    let auto = s.wish == Wish::Auto && !(without && s.unlocked);
     [
         (s.wish == Wish::Own, "it was chosen"),
         (!s.nvidia, "Streamline's frame generation is for NVIDIA's cards"),
         (!s.generates, "DLSS frame generation was off at the start, and Streamline has to be there from the start on"),
         (!s.upscaled, "the upscaler was off at the start, and Streamline has to be there from the start on"),
         (auto && s.wine, "Streamline is not tried by itself under Wine"),
-        (auto && without, "DLSS frame generation needs an RTX 40 or 50"),
+        (auto && without, "DLSS frame generation needs an RTX 40 or 50, or MFG Unlocker"),
         (auto && s.card == Arch::Other, "this card is not known to have DLSS frame generation"),
         (auto && s.warp, "Frame Warp is on, which goes with Streamline only where that is chosen by name"),
         // (By name too: it would end the next start at the same place.)
@@ -97,6 +100,35 @@ fn stays_out(s: &Start) -> Option<&'static str> {
     ]
     .into_iter()
     .find_map(|(is, why)| is.then_some(why))
+}
+
+/// MFG Unlocker's file, if the player has it on: `LEONIDA_MFG_UNLOCKER` is its path (the launcher's way), or `1` for the one in `mfg` beside `leonida.exe`.
+fn unlocker(said: Option<&std::ffi::OsStr>, above: Option<&Path>) -> Option<PathBuf> {
+    let said = said?;
+    let file = match said.to_string_lossy().trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" | "off" => return None,
+        "1" | "true" | "on" => above?.join("mfg").join("MFGUnlocker.dll"),
+        _ => PathBuf::from(said),
+    };
+    file.is_file().then_some(file)
+}
+
+/// Loads it. It changes Streamline as that is loaded, so it comes first, and stays.
+fn unlock(file: &Path) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    // It asks NVIDIA's CUDA which card this is, and without an answer there is never a picture. Windows' driver brings that; Proton has it only if asked.
+    // SAFETY: a text with an end.
+    if unsafe { LoadLibraryW(wide(Path::new("nvcuda.dll")).as_ptr()) }.is_null() {
+        return Err("MFG Unlocker needs NVIDIA's nvcuda.dll, which does not load here (under Linux: a GE-Proton, and the driver's CUDA library)".into());
+    }
+    // SAFETY: a path with an end, of the file the player chose.
+    if unsafe { LoadLibraryW(wide(file).as_ptr()) }.is_null() {
+        // SAFETY: a plain question.
+        return Err(format!("MFG Unlocker does not load (Windows error {}): {}", unsafe { GetLastError() }, file.display()));
+    }
+    tracing::info!("Streamline: MFG Unlocker is loaded before it: {}", file.display());
+    Ok(())
 }
 
 /// Where its files are, all of them, and signed.
@@ -252,7 +284,7 @@ pub(super) fn is_over() -> bool {
 
 /// For the menu's row.
 pub(crate) fn status() -> String {
-    const AUTO: &str = "Auto takes Streamline on an RTX 40 or 50 if its files are complete and signed and frame generation and the upscaler are on at the start; else Mandy's own.";
+    const AUTO: &str = "Auto takes Streamline on an RTX 40 or 50, or an RTX 20 or 30 with MFG Unlocker, if its files are complete and signed and frame generation and the upscaler are on at the start; else Mandy's own.";
     if live() {
         return AUTO.into();
     }
@@ -456,7 +488,9 @@ pub(super) fn before_device(card: &DXGI_ADAPTER_DESC1, name: &str) {
         return;
     }
     let kind = if card.VendorId == NVIDIA { arch::of_name(name) } else { Arch::Other };
+    let unlocker = unlocker(std::env::var_os("LEONIDA_MFG_UNLOCKER").as_deref(), nvidia_files::above().as_deref()).filter(|_| kind == Arch::AmpereTuring);
     let start = Start {
+        unlocked: unlocker.is_some(),
         wish: wish(std::env::var("LEONIDA_NATIVE_FG_BACKEND").ok().as_deref()),
         nvidia: card.VendorId == NVIDIA,
         card: kind,
@@ -474,6 +508,9 @@ pub(super) fn before_device(card: &DXGI_ADAPTER_DESC1, name: &str) {
         Ok(folder) => folder,
         Err(why) => return out(format!("Streamline's files: {why}")),
     };
+    if let Some(Err(why)) = unlocker.map(|file| unlock(&file)) {
+        return out(why);
+    }
     tries(|t| t.starts += 1);
     match begin(&folder, &folders, card.AdapterLuid) {
         Ok(()) => {
