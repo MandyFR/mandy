@@ -370,6 +370,8 @@
         "look.start.ds_speaker.label": "Altavoz del mando",
         "look.start.ds_speaker_volume.about": "Lo alto que suena el altavoz del mando.",
         "look.start.ds_speaker_volume.label": "Volumen del altavoz",
+        "look.start.ds_speed_limiter.about": "Mientras no aprietes R2 casi a fondo, el coche respeta el límite de velocidad de la vía. Aprieta a fondo o frena y conducirás como siempre. Para un DualSense, con los gatillos con resistencia activados.",
+        "look.start.ds_speed_limiter.label": "Limitador de velocidad en R2",
         "look.start.ds_stars.about": "Las lucecitas blancas del DualSense las muestran. Con seis parpadean las cinco.",
         "look.start.ds_stars.label": "Estrellas de búsqueda en el mando",
         "look.start.ds_stiffness.about": "Oponen resistencia aunque el juego no pida nada. Gasta más batería.",

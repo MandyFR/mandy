@@ -369,6 +369,8 @@
         "look.start.ds_speaker.label": "Kolun hoparlörü",
         "look.start.ds_speaker_volume.about": "Kol hoparlörünün ne kadar yüksek çalacağı.",
         "look.start.ds_speaker_volume.label": "Hoparlör sesi",
+        "look.start.ds_speed_limiter.about": "R2’yi neredeyse sonuna kadar çekmediğin sürece araba yolun hız sınırına uyar. Sonuna kadar çek ya da fren yap, her zamanki gibi sürersin. DualSense için, dirençli tetikler açıkken.",
+        "look.start.ds_speed_limiter.label": "R2 ile hız sınırlayıcı",
         "look.start.ds_stars.about": "DualSense’in küçük beyaz ışıkları gösterir. Altıda beşi de yanıp söner.",
         "look.start.ds_stars.label": "Aranma yıldızları kolda",
         "look.start.ds_stiffness.about": "Oyun istemese de direnirler. Daha çok pil harcar.",

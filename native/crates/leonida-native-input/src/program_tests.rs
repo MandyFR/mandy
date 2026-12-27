@@ -35,7 +35,8 @@ const REPLACED: [(usize, usize); 10] = [
 ];
 
 /// What the rest of this crate changes in the program, and how many bytes at most.
-const CHANGED_TOO: [(usize, usize, &str); 24] = [
+const CHANGED_TOO: [(usize, usize, &str); 25] = [
+    (0x381_FEE6, 5, "the road's speed limit on a PlayStation pad's trigger"),
     (0x7C_5EE1, 5, "the camera's turn back to the middle in a vehicle"),
     (0xD1_AB6A, 5, "the notch in a PlayStation pad's trigger in vehicles"),
     (0xE4_E3D0, 8, "the camera by the mouse"),

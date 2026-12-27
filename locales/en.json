@@ -369,6 +369,8 @@
         "look.start.ds_speaker.label": "Controller’s speaker",
         "look.start.ds_speaker_volume.about": "How loud the controller’s speaker is.",
         "look.start.ds_speaker_volume.label": "Speaker’s volume",
+        "look.start.ds_speed_limiter.about": "As long as you don’t pull R2 almost all the way, a car keeps to the road’s speed limit. Pull it all the way or brake, and you drive as usual. For a DualSense, while the triggers that push back are on.",
+        "look.start.ds_speed_limiter.label": "Speed limiter on R2",
         "look.start.ds_stars.about": "A DualSense’s small white lights show them. All five blink at six.",
         "look.start.ds_stars.label": "Wanted stars on the controller",
         "look.start.ds_stiffness.about": "They push back even when the game asks for nothing. Uses more battery.",

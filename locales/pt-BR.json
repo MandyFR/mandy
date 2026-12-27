@@ -368,6 +368,8 @@
         "look.start.ds_speaker.label": "Alto-falante do controle",
         "look.start.ds_speaker_volume.about": "O volume do alto-falante do controle.",
         "look.start.ds_speaker_volume.label": "Volume do alto-falante",
+        "look.start.ds_speed_limiter.about": "Enquanto você não apertar o R2 quase até o fim, o carro respeita o limite de velocidade da via. Aperte até o fim ou freie, e você dirige como sempre. Para um DualSense, com os gatilhos com resistência ligados.",
+        "look.start.ds_speed_limiter.label": "Limitador de velocidade no R2",
         "look.start.ds_stars.about": "As luzinhas brancas do DualSense mostram. Com seis, as cinco piscam.",
         "look.start.ds_stars.label": "Estrelas de procurado no controle",
         "look.start.ds_stiffness.about": "Resistem mesmo quando o jogo não pede nada. Gasta mais bateria.",

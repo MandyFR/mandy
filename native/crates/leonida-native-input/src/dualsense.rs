@@ -22,6 +22,7 @@ const ROWS: &[Row] = &[
     row("ds_shoot_trigger", None, O::ShootTrigger, strength),
     row("ds_brake_trigger", None, O::BrakeTrigger, strength),
     row("ds_gas_trigger", None, O::GasTrigger, strength),
+    row("ds_speed_limiter", None, O::SpeedLimiter, switch),
     row("ds_stiffness", None, O::AlwaysOnStiffness, |word| number(word, 0..=10)),
     row("ds_lightbar", Some("LEONIDA_NATIVE_DS_LIGHTBAR"), O::LightBarColor, colour),
     row("ds_lightbar_first", None, O::FirstLightBar, colour),

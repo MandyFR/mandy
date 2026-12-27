@@ -369,6 +369,8 @@
         "look.start.ds_speaker.label": "Altoparlante del controller",
         "look.start.ds_speaker_volume.about": "Quanto è forte l’altoparlante del controller.",
         "look.start.ds_speaker_volume.label": "Volume dell’altoparlante",
+        "look.start.ds_speed_limiter.about": "Finché non premi R2 quasi fino in fondo, l’auto rispetta il limite di velocità della strada. Premi fino in fondo o frena e guidi come sempre. Per un DualSense, con i grilletti con resistenza attivi.",
+        "look.start.ds_speed_limiter.label": "Limitatore di velocità su R2",
         "look.start.ds_stars.about": "Le piccole luci bianche del DualSense le mostrano. A sei lampeggiano tutte e cinque.",
         "look.start.ds_stars.label": "Stelle di ricercato sul controller",
         "look.start.ds_stiffness.about": "Fanno resistenza anche quando il gioco non chiede nulla. Consuma più batteria.",

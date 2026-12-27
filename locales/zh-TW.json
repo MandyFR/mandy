@@ -371,6 +371,8 @@
         "look.start.ds_speaker.label": "手把喇叭",
         "look.start.ds_speaker_volume.about": "手把喇叭的音量大小。",
         "look.start.ds_speaker_volume.label": "喇叭音量",
+        "look.start.ds_speed_limiter.about": "只要 R2 沒有按到接近底部，汽車就會遵守道路速限。按到底或煞車，就恢復平常的駕駛。適用於 DualSense，需開啟扳機阻力。",
+        "look.start.ds_speed_limiter.label": "R2 限速",
         "look.start.ds_stars.about": "由 DualSense 的白色小燈顯示。六星時五燈齊閃。",
         "look.start.ds_stars.label": "手把顯示通緝星級",
         "look.start.ds_stiffness.about": "即使遊戲沒有要求也有阻力。更耗電。",

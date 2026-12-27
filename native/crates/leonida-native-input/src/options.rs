@@ -48,6 +48,8 @@ pub(crate) enum ControllerOption {
     GasTrigger,
     /// 0 to 10.
     AlwaysOnStiffness,
+    /// The road's speed limit holds while the right trigger is not pulled past its notch.
+    SpeedLimiter,
     /// The engine's haptics in the grips of a Steam Controller of 2026.
     GripHaptics,
     /// Times its turning, while the player aims.

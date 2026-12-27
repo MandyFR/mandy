@@ -125,6 +125,7 @@ const OF_STARTS: &[(&str, Does, As)] = &[
     ("ds_trigger_shoot", Does::Pad(Pad::Number("ds_shoot_trigger")), As::Same),
     ("ds_trigger_brake", Does::Pad(Pad::Number("ds_brake_trigger")), As::Same),
     ("ds_trigger_gas", Does::Pad(Pad::Number("ds_gas_trigger")), As::Same),
+    ("ds_speed_limiter", Does::Pad(Pad::Number("ds_speed_limiter")), As::Same),
     ("ds_stiffness", Does::Pad(Pad::Number("ds_stiffness")), As::Same),
     // (Alone on the pad is another number there.)
     ("ds_speaker", Does::Pad(Pad::Number("ds_speaker")), As::Words(&[("2", "2"), ("3", "1"), ("0", "0")])),
