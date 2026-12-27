@@ -26,7 +26,7 @@
 //! The walk reads only pages that are in RAM, through the kernel, since the
 //! write-combined heap's pages come and go (`crate::wcdemand`).
 //!
-//! Adapted from a GPL-3.0-or-later port (docs/credits.md).
+//! Adapted from a GPL-3.0-or-later port (README).
 
 use std::collections::HashMap;
 use std::sync::OnceLock;

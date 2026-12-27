@@ -13,7 +13,7 @@
 //! On by default: it only stands in for that wait. `LEONIDA_SPARE_JOBS=0` (or `off`) leaves the title's code. Nothing is
 //! placed unless all the code the table names is there.
 //!
-//! Adapted from a GPL-3.0-or-later port (docs/credits.md): what is wrong, and where; the rest was written here.
+//! Adapted from a GPL-3.0-or-later port (README): what is wrong, and where; the rest was written here.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};

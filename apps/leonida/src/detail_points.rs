@@ -14,7 +14,7 @@
 //! On by default: a shorter list is as the title has it. `LEONIDA_DETAIL_POINTS=0` (or `off`) leaves the title's code.
 //! Nothing is placed unless all the code the table names is there.
 //!
-//! Adapted from a GPL-3.0-or-later port (docs/credits.md).
+//! Adapted from a GPL-3.0-or-later port (README).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

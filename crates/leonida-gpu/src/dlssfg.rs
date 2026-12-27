@@ -1647,7 +1647,7 @@ fn cut(a: &Pose, b: &Pose) -> bool {
 /// Whether frame generation starts anew where the title asked its upscaler to (`asked`): only where a cut is not ruled
 /// out, as with no dispatch the frame before (`before`: that one's frame and camera), a camera not known, or a cut
 /// since. The title asks also where the camera has gone on as ever, and then a generated picture was lost for nothing.
-/// The upscaler itself takes every reset the title asks. Adapted from a GPL-3.0-or-later port (docs/credits.md).
+/// The upscaler itself takes every reset the title asks. Adapted from a GPL-3.0-or-later port (README).
 fn kept_reset(asked: bool, before: Option<(u64, Option<Pose>)>, frame: u64, now: Option<Pose>) -> bool {
     match (before, now) {
         (Some((then, Some(a))), Some(b)) => asked && (frame > then.saturating_add(1) || cut(&a, &b)),
@@ -4489,7 +4489,7 @@ fn reset_shows_kept() -> bool {
 /// anew (`reset`: a camera cut, a frame that skipped generation, a hitch, the
 /// title's own reset) and [`reset_shows_kept`]. Nothing lies between two
 /// pictures a cut parts, and the generator may write nothing at all.
-/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+/// Adapted from a GPL-3.0-or-later port (README).
 fn left_generated(reset: bool, on: bool) -> bool {
     reset && on
 }

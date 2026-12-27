@@ -1,6 +1,6 @@
 // The byte of a pixel in the local lights' ray-traced shadow atlas that the lighting reads.
 //
-// Adapted from a GPL-3.0-or-later port (docs/credits.md), with the packed byte in this layer's layout.
+// Adapted from a GPL-3.0-or-later port (README), with the packed byte in this layer's layout.
 //
 // There are two atlases of 8 x 8 tiles. The one the denoisers read (table 1 +0x240 of the tracers) holds the packed
 // byte, here round(63 sqrt(v)) << 2 | class (the console: class << 6 | round(63 sqrt(v))), where the class is the

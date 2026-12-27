@@ -13,7 +13,7 @@
 //! The defect is in the title's own code, which counts frames for a time. On by default. `LEONIDA_PHOTO_FLASH=0` (or
 //! `off`) leaves the title's code. Nothing is placed unless the code the table names is there.
 //!
-//! Adapted from a GPL-3.0-or-later port (docs/credits.md).
+//! Adapted from a GPL-3.0-or-later port (README).
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
