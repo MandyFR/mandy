@@ -29,7 +29,8 @@ const RUNTIME: &str = "D3D12/D3D12Core.dll";
 const PACK: &str = "render.pack";
 /// Another number, and every player's pack is made again: one more with each change of what `make-pack` makes.
 /// (2: the light grid, foliage and one answer for both halves of a pair, after Mandy 2.2.2.)
-const PACK_IS: u32 = 2;
+/// (3: the light on the ground behind what moves away, the clean-up of the visibility heap, and Arc A cards.)
+const PACK_IS: u32 = 3;
 /// In front of what the launcher shows of a start that takes minutes: `@progress <shaders | pipelines> <done> <of so many> <seconds left>`, the one
 /// form it reads. Its own process says so with this variable.
 const PROGRESS: &str = "@progress ";
