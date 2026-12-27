@@ -21759,9 +21759,9 @@ impl Host {
             .is_some_and(|d| d.VendorId == 0x1002)
     }
 
-    /// The host GPU adapter's PCI device id, if DXGI gives it.
+    /// The host GPU adapter's PCI device id, if DXGI gives it (the card's own, whatever a tool has it as).
     pub(crate) fn device_id(&self) -> Option<u32> {
-        self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok()).map(|d| d.DeviceId)
+        self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok()).map(|d| crate::real_card::of(d).DeviceId)
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
@@ -24112,7 +24112,7 @@ impl Host {
     pub(crate) fn pipeline_identity(&self) -> Option<crate::pipeline::BlobScope> {
         // SAFETY: a plain query on the adapter kept with this device.
         let desc = unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()?;
-        crate::pipeline::BlobScope::of(&desc, self.driver())
+        crate::pipeline::BlobScope::of(&crate::real_card::of(desc), self.driver())
     }
 }
 
