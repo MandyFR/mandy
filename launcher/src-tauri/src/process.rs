@@ -1329,9 +1329,9 @@ fn line_status(status: &mut Status, ended: bool, text: &str) -> Option<String> {
         }
         Some("@pipelines 0".to_owned())
     } else if let Some((phase, done, total, left)) = precompile_progress(text) {
-        // The bar under PLAY: "@<phase> <seconds left>" for the interface to word. A full bar stays in its phase
-        // (leonida.exe says 0 s left there): the shaders end before the pipelines start, and only the precompile's end
-        // above says "".
+        // The bar under PLAY: "@<phase> <seconds left>" for the interface to word. A full bar stays in its phase (with the
+        // seconds of what comes after it, 0 when leonida.exe does not know them): the shaders end before the pipelines
+        // start, and only the precompile's end above says "".
         status.done = Some(done);
         status.total = Some(total);
         Some(format!("@{phase} {left}"))

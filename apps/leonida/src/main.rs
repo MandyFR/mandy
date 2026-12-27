@@ -541,7 +541,10 @@ fn main() -> Result<()> {
                 &title_args,
             )
         }
-        Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
+        // (Whatever files are asked for: they tell nothing of how long the game's own take.)
+        Command::Shaders { paths, jobs } => {
+            translate::precompile(paths, jobs, &leonida_time_left::Preparation::new(None))
+        }
         #[cfg(windows)]
         Command::Warm {
             jobs,
@@ -564,7 +567,7 @@ fn main() -> Result<()> {
             {
                 run::precompile_for(&run::title_folder(game));
             }
-            warm::run(jobs, limit, again, used, these, store, &shaders)
+            warm::run(jobs, limit, again, used, these, store, &shaders, &warm::preparation())
         }
         #[cfg(windows)]
         // On this base: the pipelines folder is the one `run` takes for this executable (`first_start::ensure`).

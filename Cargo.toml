@@ -20,6 +20,7 @@ leonida-shader = { path = "crates/leonida-shader" }
 leonida-formats = { path = "crates/leonida-formats" }
 leonida-pipeline = { path = "crates/leonida-pipeline" }
 leonida-game = { path = "crates/leonida-game" }
+leonida-time-left = { path = "crates/leonida-time-left" }
 leonida-tracy = { path = "crates/leonida-tracy" }
 leonida-ultrawide = { path = "crates/leonida-ultrawide" }
 leonida-menu = { path = "crates/leonida-menu" }

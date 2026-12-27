@@ -13,7 +13,7 @@
 //!
 //! Whether something is missing takes two seconds to find out. So once nothing is, that is written down with all it depends on ([`Ready`]).
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use leonida_time_left::{Countdown, Pace, Times, awake, step, tells};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
@@ -343,7 +344,9 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
         return;
     }
     ready.no_longer();
-    let (began, mut speed) = (Instant::now(), Speed::default());
+    // (What earlier starts took, beside the folder of the pipelines: `apps/game/src/play.rs` goes by it, too.)
+    let times = places.pipelines.with_file_name(Times::FILE);
+    let (began, from, mut speed) = (Instant::now(), awake(), Speed::new(Times::read(&times).each(step::NATIVE_PIPELINES)));
     let (mut tried, mut shown, mut said, mut last) = (false, false, false, Far::default());
     // The launcher that started all this shows it too (`apps/game/src/play.rs` hands it on).
     let shows = std::env::var("MANDY_LAUNCHER").is_ok_and(|v| v.trim() == "1");
@@ -360,7 +363,7 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
             let n = far.missing;
             tracing::info!("PC renderer: {n} of the engine's pipelines are not finished for this driver, these programs and this place: that is done before play");
         }
-        let left = (shows || shown).then(|| speed.left(Instant::now(), far)).flatten();
+        let left = (shows || shown).then(|| speed.left(awake() - from, far)).flatten();
         if shows && far.missing > 0 && tried && told.is_none_or(|(at, was): (Instant, Far)| was != far && at.elapsed() >= TELLS) {
             told = Some((Instant::now(), far));
             // (Whoever reads it may be gone.)
@@ -393,6 +396,7 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
     match came {
         Ok((true, names)) => {
             tracing::info!("PC renderer: everything is compiled before play: {missing} pipelines, {minutes:.1} minutes");
+            let _ = Times::add(&times, &took(last, awake() - from));
             if let Err(why) = ready.say(Place::among(&names).as_ref()) {
                 tracing::warn!("PC renderer: {}: {why}; the next start looks again", folder.display());
             }
@@ -536,24 +540,41 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
     }
 }
 
-/// How fast it goes, by the last half minute.
+/// What a start that compiled everything (`far`) in `secs` tells the next ones: nothing unless that was most of the list. (To look for what is missing
+/// takes seconds, however little it is.)
+fn took(far: Far, secs: f64) -> Vec<(&'static str, f64, f64)> {
+    if !tells(far.missing as usize, far.looked as usize) {
+        return Vec::new();
+    }
+    vec![(step::NATIVE_PIPELINES, secs, f64::from(far.work)), (step::NATIVE_LIST, secs, step::NATIVE_LIST_PARTS)]
+}
+
+/// How long it still takes: as it went on this PC before, and more and more as it goes now ([`Pace`]).
 #[derive(Default)]
-struct Speed(VecDeque<(Instant, u32)>);
+struct Speed {
+    /// The seconds for a unit of the work, before.
+    known: Option<f64>,
+    goes: Option<Pace>,
+    said: Countdown,
+}
 
 impl Speed {
-    /// How long the rest takes; nothing: that is not known yet.
-    fn left(&mut self, now: Instant, Far { done, work, .. }: Far) -> Option<Duration> {
-        const BACK: Duration = Duration::from_secs(30);
-        const FIRST: Duration = Duration::from_secs(5);
-        if self.0.back().is_none_or(|(then, _)| now - *then >= Duration::from_secs(1)) {
-            self.0.push_back((now, done));
+    fn new(known: Option<f64>) -> Speed {
+        Speed { known, ..Speed::default() }
+    }
+
+    /// How long the rest takes at `secs`; nothing: that is not known yet.
+    fn left(&mut self, secs: f64, Far { done, work, .. }: Far) -> Option<Duration> {
+        if work == 0 {
+            return None;
         }
-        while self.0.get(1).is_some_and(|(then, _)| now - *then >= BACK) {
-            self.0.pop_front();
+        if done >= work {
+            return Some(Duration::ZERO);
         }
-        let &(then, was) = self.0.front()?;
-        let (time, made) = (now - then, done.saturating_sub(was));
-        (time >= FIRST && made > 0).then(|| time.mul_f64(f64::from(work.saturating_sub(done)) / f64::from(made)))
+        let pace = self.goes.get_or_insert_with(|| Pace::new(self.known, f64::from(work), secs));
+        let left = pace.left(secs, f64::from(done), f64::from(work - done));
+        // (0: it never was known.)
+        Some(self.said.say(secs, left)).filter(|said| *said > 0.0).and_then(|said| Duration::try_from_secs_f64(said).ok())
     }
 }
 

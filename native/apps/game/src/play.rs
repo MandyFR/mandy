@@ -15,6 +15,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use leonida_native_pc::{render, title};
+use leonida_time_left::{Countdown, Pace, Times, awake, step};
 
 /// What `play` ends with when the game did not begin: whoever asked goes on without this engine. The last line says why, behind [`WHY`].
 const CANNOT: u8 = 77;
@@ -109,7 +110,9 @@ fn begin(exe: &Path) -> Said<u8> {
         println!("native: the saves as they are now are kept in {}", copy.display());
     }
     if !has_pack {
-        make_pack(&parts.maker, game, &at.made, &card.kind, &made_for)?;
+        // (Only where none is compiled yet is it known how many pipelines come after it: all of them.)
+        let file = at.config.cache_dir.join(Times::FILE);
+        make_pack(&parts.maker, game, &at.made, &card.kind, &made_for, &file, !has_pipelines)?;
     }
     let program = at.made.join(PROGRAM);
     super::make(exe, &program, option_env!("LEONIDA_NATIVE_BUILD_ID").unwrap_or("dev"))?;
@@ -188,22 +191,68 @@ fn pack_is_there(made: &Path, made_for: &str) -> bool {
     !made.join("render.pack.damaged").exists() && std::fs::read_to_string(note(made)).is_ok_and(|n| n.trim() == format!("{made_for} {}", pack.len()))
 }
 
-/// The game's programs, out of the player's own files. What is begun is kept, and the next time goes on there.
-fn make_pack(maker: &Path, game: &Path, made: &Path, kind: &str, made_for: &str) -> Said<()> {
+/// The time left of both steps that take minutes, the programs and behind them the pipelines, as they went on this PC before. `make-pack` knows only its
+/// own: how many programs are made.
+struct Left {
+    /// The seconds a program took, and those of the pipelines that come after them all, if both are known.
+    known: Option<(f64, f64)>,
+    pace: Option<Pace>,
+    said: Countdown,
+    /// So many programs it is making.
+    all: f64,
+}
+
+impl Left {
+    /// `all_due`: every pipeline of the list is to be compiled after it. (Most may be there already, as behind a pack that came to harm: their time
+    /// would be said for nothing.)
+    fn new(times: &Times, all_due: bool) -> Left {
+        let list = times.each(step::NATIVE_LIST).filter(|_| all_due).map(|part| part * step::NATIVE_LIST_PARTS);
+        Left { known: times.each(step::NATIVE_PROGRAMS).zip(list), pace: None, said: Countdown::default(), all: 0.0 }
+    }
+
+    /// A line of `make-pack`, `secs` after it was started, as the launcher is to get it: without a time (0) while one of the two is not known.
+    fn line(&mut self, line: &str, secs: f64) -> String {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let &["@progress", "shaders", done, all, _] = &words[..] else { return line.to_owned() };
+        let (Ok(done), Ok(all)) = (done.parse::<f64>(), all.parse::<f64>()) else { return line.to_owned() };
+        self.all = all;
+        let left = self.known.and_then(|(each, list)| {
+            let pace = self.pace.get_or_insert_with(|| Pace::new(Some(each), all, 0.0));
+            pace.left(secs, done, (all - done).max(0.0)).map(|own| own + list)
+        });
+        format!("@progress shaders {done} {all} {:.0}", self.said.say(secs, left))
+    }
+}
+
+/// The game's programs, out of the player's own files. What is begun is kept, and the next time goes on there. `times`: what it took before, and
+/// `all_due`: whether every pipeline comes after it ([`Left`]).
+fn make_pack(maker: &Path, game: &Path, made: &Path, kind: &str, made_for: &str, times: &Path, all_due: bool) -> Said<()> {
     println!("native: the game's shaders are made ready for this card, once: this takes minutes");
     let _ = std::io::stdout().flush();
     let (pack, new) = (made.join(PACK), made.join("render.pack.part"));
-    let began = Instant::now();
+    let (began, from) = (Instant::now(), awake());
     // (One thread is left to whatever else the player does meanwhile.)
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1);
-    let ended = Command::new(maker)
+    // (Programs a start before this one had made take no time.)
+    let goes_on = made.join("render.pack.part.work").exists();
+    let mut run = Command::new(maker)
         .args([game, &new])
         .args(["--threads", &threads.to_string(), "--card", kind])
         .stdin(Stdio::null())
-        .status()
+        .stdout(Stdio::piped())
+        .spawn()
         .map_err(|e| of(maker, e))?;
+    let mut left = Left::new(&Times::read(times), all_due);
+    if let Some(says) = run.stdout.take() {
+        lines_of(says, |line| writeln!(std::io::stdout(), "{}", left.line(line, awake() - from)));
+    }
+    let ended = run.wait().map_err(|e| of(maker, e))?;
     if !ended.success() {
         return Err(format!("the game's shaders were not made ready ({ended})"));
+    }
+    if !goes_on {
+        // (Only an estimate's.)
+        let _ = Times::add(times, &[(step::NATIVE_PROGRAMS, awake() - from, left.all)]);
     }
     for old in [note(made), made.join("render.pack.damaged")] {
         let _ = std::fs::remove_file(old);
@@ -282,12 +331,16 @@ fn run(at: &Folders, program: &Path, game: &Path) -> Said<u8> {
 
 /// Hands on how far the game's program is, and nothing else it says.
 fn progress_of(says: impl std::io::Read) {
+    lines_of(says, |line| if line.starts_with(PROGRESS) { writeln!(std::io::stdout(), "{line}") } else { Ok(()) });
+}
+
+/// Each line of what a program says, until it says no more or `tell` cannot hand it on.
+fn lines_of(says: impl std::io::Read, mut tell: impl FnMut(&str) -> std::io::Result<()>) {
     use std::io::BufRead as _;
     let mut says = std::io::BufReader::new(says);
     let mut line = Vec::new();
     while says.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-        let text = String::from_utf8_lossy(&line);
-        if text.starts_with(PROGRESS) && writeln!(std::io::stdout(), "{}", text.trim_end()).is_err() {
+        if tell(String::from_utf8_lossy(&line).trim_end()).is_err() {
             return;
         }
         line.clear();
@@ -332,6 +385,40 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// The launcher gets the time of both steps once this PC has been through them, and none before: the first one's alone would be a third of it. Every
+    /// other line stays as it is.
+    #[test]
+    fn the_programs_lines_have_the_time_of_the_pipelines_too() {
+        let mut first = Left::new(&Times::default(), true);
+        assert_eq!(first.line("@progress shaders 100 400 180", 60.0), "@progress shaders 100 400 0");
+        assert_eq!(first.all, 400.0);
+        let mut times = Times::default();
+        times.note(step::NATIVE_PROGRAMS, 400.0, 26_000.0);
+        let mut alone = Left::new(&times, true);
+        assert_eq!(alone.line("@progress shaders 65 26000 9", 1.0), "@progress shaders 65 26000 0");
+        times.note(step::NATIVE_LIST, 700.0, step::NATIVE_LIST_PARTS);
+        // A pack that is made again, most pipelines being there: how many come after it nobody knows here.
+        let mut again = Left::new(&times, false);
+        assert_eq!(again.line("@progress shaders 65 26000 9", 1.0), "@progress shaders 65 26000 0");
+        let mut both = Left::new(&times, true);
+        assert_eq!(both.line("@progress shaders 65 26000 9", 1.0), "@progress shaders 65 26000 1099");
+        for s in 2..400 {
+            both.line(&format!("@progress shaders {} 26000 9", 65 * s), f64::from(s));
+        }
+        let left = both.line("@progress shaders 26000 26000 0", 400.0);
+        let left: f64 = left.strip_prefix("@progress shaders 26000 26000 ").unwrap().parse().unwrap();
+        assert!((690.0..715.0).contains(&left), "{left}");
+        for other in ["26000 containers in 400 s: quad 1", "@progress shaders x 5 9", "@progress pipelines 1 2 3", ""] {
+            assert_eq!(both.line(other, 401.0), other);
+        }
+        let mut heard = Vec::new();
+        lines_of(&b"one\r\ntwo\n\xff three"[..], |line| {
+            heard.push(line.to_owned());
+            Ok(())
+        });
+        assert_eq!(heard, ["one", "two", "\u{fffd} three"]);
     }
 
     #[test]

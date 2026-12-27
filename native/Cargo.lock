@@ -297,6 +297,7 @@ dependencies = [
  "leonida-native-core",
  "leonida-native-pc",
  "leonida-native-recipes",
+ "leonida-time-left",
  "mimalloc",
  "windows-sys 0.61.2",
 ]
@@ -440,6 +441,7 @@ dependencies = [
  "leonida-native-pe",
  "leonida-native-sound",
  "leonida-native-usual",
+ "leonida-time-left",
  "leonida-tracy",
  "memchr",
  "tracing",
@@ -521,6 +523,10 @@ dependencies = [
  "object",
  "thiserror",
 ]
+
+[[package]]
+name = "leonida-time-left"
+version = "2.2.2"
 
 [[package]]
 name = "leonida-tracy"

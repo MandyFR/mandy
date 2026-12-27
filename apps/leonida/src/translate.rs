@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use anyhow::Result;
 use leonida_shader::emit::host::{self, Host};
@@ -14,6 +14,7 @@ use leonida_shader::{
     Container, FourCC, HwStage, NativeProgram, RootType, ShaderError, ir, native_programs,
 };
 use leonida_shader::{io, resource};
+use leonida_time_left::{Pace, Preparation, step};
 
 use crate::out::say;
 use crate::shader::{MAX_FILE, Source, sources};
@@ -377,8 +378,8 @@ fn strict_verdict(programs: usize, mut broken: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-/// Every shader found into the cache runs translate from.
-pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+/// Every shader found into the cache runs translate from, as the first step of `preparation`.
+pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, preparation: &Preparation) -> Result<()> {
     let cfg = leonida_core::Config::load()?;
     // On this base: the cache's translations beside the game's pipelines folder, and the replacement
     // shaders opened before the device the first translation makes (`d3d12x::precompile`): the
@@ -389,9 +390,9 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-    let started = std::time::Instant::now();
+    let (started, from) = (std::time::Instant::now(), preparation.secs());
     let seen = Mutex::new(HashSet::new());
-    let done = AtomicUsize::new(0);
+    let (done, there) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
     let mut unread = None;
     let no_room = AtomicBool::new(false);
@@ -408,10 +409,16 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         .collect();
     let all_kb = files.iter().map(|f| f.1).sum::<usize>().max(1);
     let for_launcher = crate::warm::for_launcher();
-    let clock = Mutex::new(crate::warm::ProgressClock::new("shaders"));
+    let pace = Pace::new(preparation.each(step::SHADERS), all_kb as f64, from);
+    let clock = Mutex::new(crate::warm::ProgressClock::new("shaders", preparation, Some(pace)));
     let gone_kb = AtomicUsize::new(0);
-    let tell = |kb: usize| {
-        if for_launcher && let Some(line) = lock(&clock).tick(kb.min(all_kb), all_kb, started.elapsed().as_secs_f64()) {
+    // (`work`: the kilobytes gone through as long as they take, for the time left: the bar's count the shaders of a file
+    // alike.)
+    let tell = |kb: usize, work: f64| {
+        if for_launcher
+            && let Some(line) =
+                lock(&clock).tick_work(kb.min(all_kb), all_kb, work, (all_kb as f64 - work).max(0.0), preparation.secs())
+        {
             say!("{line}");
         }
     };
@@ -433,46 +440,61 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                 }
             };
             let jobs = sources(&data);
+            let weight = jobs.iter().map(Source::weight).sum::<u64>().max(1) as f64;
             let next = AtomicUsize::new(0);
-            let jobs_done = AtomicUsize::new(0);
+            let (jobs_done, weight_done) = (AtomicUsize::new(0), AtomicU64::new(0));
+            let translate = |job: &Source<'_>| {
+                let Some(bytes) = job.bytes() else { return };
+                let hash = blake3::hash(&bytes);
+                if !lock(&seen).insert(hash) {
+                    return;
+                }
+                match leonida_hle::modules::d3d12x::precompile(&bytes) {
+                    Ok(was_there) => {
+                        there.fetch_add(usize::from(was_there), Ordering::Relaxed);
+                        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                        if !for_launcher && n.is_multiple_of(1000) {
+                            say!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
+                        }
+                    }
+                    Err(why) => {
+                        let mut failed = lock(&failed);
+                        failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
+                    }
+                }
+            };
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
                     s.spawn(|| {
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let k = jobs_done.fetch_add(1, Ordering::Relaxed) + 1;
-                            if no_room.load(Ordering::Relaxed) || k % 64 == 0 && leonida_gpu::disk::gone(&kept_in) {
+                        loop {
+                            let at = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(job) = jobs.get(at) else { break };
+                            if no_room.load(Ordering::Relaxed) || at % 64 == 63 && leonida_gpu::disk::gone(&kept_in) {
                                 no_room.store(true, Ordering::Relaxed);
                                 break;
                             }
-                            tell(before_kb + file_kb * k / jobs.len());
-                            let Some(bytes) = job.bytes() else { continue };
-                            let hash = blake3::hash(&bytes);
-                            if !lock(&seen).insert(hash) {
-                                continue;
-                            }
-                            match leonida_hle::modules::d3d12x::precompile(&bytes) {
-                                Ok(_) => {
-                                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                                    if !for_launcher && n.is_multiple_of(1000) {
-                                        say!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
-                                    }
-                                }
-                                Err(why) => {
-                                    let mut failed = lock(&failed);
-                                    failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
-                                }
-                            }
+                            translate(job);
+                            // (Counted once it is done: the long ones end after many begun behind them.)
+                            let k = jobs_done.fetch_add(1, Ordering::Relaxed) + 1;
+                            let gone = weight_done.fetch_add(job.weight(), Ordering::Relaxed) + job.weight();
+                            let share = gone as f64 / weight;
+                            tell(before_kb + file_kb * k / jobs.len(), before_kb as f64 + *file_kb as f64 * share);
                         }
                     });
                 }
             });
         }
         gone_kb.store(before_kb + file_kb, Ordering::Relaxed);
-        tell(before_kb + file_kb);
+        tell(before_kb + file_kb, (before_kb + file_kb) as f64);
     }
-    // The bar full, whatever the last tick said.
+    // The bar full, whatever the last tick said, with the time of what comes after the shaders.
     if for_launcher {
-        say!("{}", crate::warm::progress_line("shaders", all_kb, all_kb, 0.0, 0.0));
+        let left = preparation.say(preparation.secs(), Some(0.0));
+        say!("{}", crate::warm::progress_line("shaders", all_kb, all_kb, 0.0, left));
+    }
+    // (Those that were in the cache already took next to nothing: that is not how long the others take.)
+    if !no_room.load(Ordering::Relaxed) && tells_the_pace(there.into_inner(), done.load(Ordering::Relaxed)) {
+        preparation.note(&[(step::SHADERS, preparation.secs() - from, all_kb as f64)]);
     }
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
     let (done, untranslated) = (done.into_inner(), failed.values().map(|f| f.0).sum::<usize>());
@@ -491,6 +513,12 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         return Err(crate::room::stopped(&kept_in, left * crate::room::SHADER).into());
     }
     all_kept(done, untranslated, unread, leonida_gpu::disk::refused())
+}
+
+/// Whether the time of a run that found `there` of its `done` shaders in the cache tells how long they take: with more
+/// than one in ten there it says next to nothing (all of them went by in 14 s, and took 173).
+fn tells_the_pace(there: usize, done: usize) -> bool {
+    there * 10 < done
 }
 
 /// Whether [`precompile`] did all it was asked for: `done` shaders translated and `untranslated` not, a file asked for
@@ -1085,6 +1113,13 @@ mod host_max_wave_tests {
 mod tests {
     use super::*;
     use leonida_gpu::disk::{Refused, is_full};
+
+    /// Shaders that were in the cache do not tell how long the others take.
+    #[test]
+    fn a_run_that_found_its_shaders_in_the_cache_tells_no_pace() {
+        let told = [(0, 25_694), (2_000, 25_694), (2_570, 25_694), (13_000, 25_694), (25_694, 25_694), (0, 0)];
+        assert_eq!(told.map(|(there, done)| tells_the_pace(there, done)), [true, true, false, false, false, false]);
+    }
 
     fn refused(files: u64, full: bool) -> Option<Refused> {
         Some(Refused { files, full, drive: "C:".into(), why: "no".into() })
