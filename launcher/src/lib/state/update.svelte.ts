@@ -59,11 +59,16 @@ export class UpdateStore {
     setInterval(() => void this.again(), HOUR)
   }
 
+  /** Nothing is on offer and nothing is on; a check without a network counts, or that launcher would never ask again. */
+  #quiet(): boolean {
+    return this.#state.kind === 'up-to-date' || this.#state.kind === 'failed'
+  }
+
   async again(): Promise<void> {
-    if (this.#state.kind !== 'up-to-date' || this.#deps.processActive()) return
+    if (!this.#quiet() || this.#deps.processActive()) return
     try {
       const info = await this.#deps.commands.checkUpdate()
-      if (info.updateAvailable && this.#state.kind === 'up-to-date') this.#state = { kind: 'available', info }
+      if (info.updateAvailable && this.#quiet()) this.#state = { kind: 'available', info }
     } catch {
       // In an hour, or at a click.
     }
