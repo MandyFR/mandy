@@ -865,6 +865,7 @@ impl Spans {
 
 mod cardstand;
 mod copy_stream;
+mod card_results;
 pub(crate) mod removal;
 pub(crate) mod sendprep;
 pub(crate) mod coldspare;
@@ -6161,11 +6162,9 @@ struct CardWork {
     differs: (ID3D12Resource, usize, u64),
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     fetched: Option<(ID3D12Resource, usize, u64)>,
-    /// The dwords of `differs` taken by plans whose results were not read
-    /// yet.
-    taken: u32,
-    /// Plans made and not done with (`Host::card_done`).
-    out: u32,
+    /// Which dwords of `differs` are taken by plans whose results were not
+    /// read yet.
+    results: card_results::Results,
     /// The fetch inside flights ([`inflight_fetch`]), if it is on and was
     /// made.
     inflight: Option<CardInflight>,
@@ -6559,6 +6558,9 @@ struct CardPlan {
     /// The lists of ours the plan recorded (whether the compare, the
     /// list), given back by `Host::card_done`.
     lists: Vec<(bool, Prelude)>,
+    /// Its number in [`CardWork`]`::results`, given back there too; 0 if it
+    /// compares nothing.
+    results: u64,
     /// With [`late`], the number of this plan's send of changed ranges
     /// (`QUEUE_ORDER`); else 0.
     sent_as: u64,
@@ -7756,6 +7758,9 @@ struct Line {
     /// With [`late`]: the bottom-of-pipe writes of the flights being
     /// landed (taken out of `line`, not done yet), for [`late_met`].
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
+    /// The last card plan landed (`CardPlan::results`): its results and
+    /// those of the ones before it are given back.
+    results_landed: u64,
 }
 
 // Bottom-of-pipe writes still in flight or being landed (labels, fence
@@ -7780,7 +7785,19 @@ impl Line {
             poke: false,
             landed: Vec::new(),
             in_hand: Vec::new(),
+            results_landed: 0,
         }
+    }
+
+    /// Whether the card plans up to `oldest` are done with, or not in the
+    /// air. Those in a batch being landed own their results until it is done
+    /// (`settling`); by then the next batch may be taken, so the number of
+    /// the last one landed is asked first.
+    fn results_are_back(&self, oldest: u64) -> bool {
+        let holds = |plan: &CardPlan| (1..=oldest).contains(&plan.results);
+        self.results_landed >= oldest
+            || !self.settling
+                && !self.line.iter().any(|item| matches!(item, Late::Run(f) if f.card.as_ref().is_some_and(holds)))
     }
 
     fn push_signal(&mut self, fence: crate::object::This, value: u64) -> bool {
@@ -7812,9 +7829,10 @@ const WHY_READ: usize = 6;
 const WHY_RUN: usize = 7;
 const WHY_MOST: usize = 8;
 const WHY_FENCE: usize = 10;
+const WHY_RESULTS: usize = 11;
 
 /// Since the last frame-rate line: submissions sent without a wait;
-/// settles; settles by reason ([`WHY_SYNC`]..; 3, 9 and 11 unused);
+/// settles; settles by reason ([`WHY_SYNC`]..; 3 and 9 unused);
 /// microseconds settles waited for the card; value waits met by a flight's
 /// bottom-of-pipe write; fence signals set behind flights.
 /// Then: the settles for title memory read, by what read it (a buffer
@@ -7823,7 +7841,7 @@ static LATE_STATS: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atom
 
 /// Since the last frame-rate line: the microseconds settles waited for the
 /// card, by why they settled (the `WHY_` places).
-static LATE_WAITED: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+static LATE_WAITED: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 
 /// Diagnostics, since the last frame-rate line: the settles for title
 /// memory read with the relay: settles, flights in the air
@@ -9111,7 +9129,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     working(was_working);
     let us = waiting.elapsed().as_micros() as u64;
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
-    LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
+    LATE_WAITED[why.min(WHY_RESULTS)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
 }
 
@@ -9259,7 +9277,7 @@ fn late_line(frames: f64) {
         "submissions sent ahead per frame: {:.1} in {:.1} settles, {:.1} ms waiting for the card in them; \
          settled for: a synchronous submission or present {:.1}, a wait for a memory value {:.1}, \
          title memory changed under shader writes {:.1}, title memory read {:.1} (by a buffer copy {:.1}, a fill of upload memory {:.1}, \
-         another copy {:.1}), a step of ours {:.1}, lists in the air {:.1}, \
+         another copy {:.1}), a step of ours {:.1}, lists in the air {:.1}, room for compares' results {:.1}, \
          a blocking fence wait {:.1}; \
          {:.1} waits for memory values met by a flight's bottom-of-pipe write, {:.1} fence signals set behind flights",
         s[0],
@@ -9274,6 +9292,7 @@ fn late_line(frames: f64) {
         s[17],
         s[WHY_RUN],
         s[WHY_MOST],
+        s[WHY_RESULTS],
         s[WHY_FENCE],
         s[13],
         s[14],
@@ -9298,13 +9317,15 @@ fn late_line(frames: f64) {
         tracing::debug!(
             "of the waiting for the card in settles, per frame, by what settled: a synchronous submission or present {:.1} ms, \
              a wait for a memory value {:.1}, title memory changed under shader writes {:.1}, \
-             title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, a blocking fence wait {:.1}",
+             title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, room for compares' results {:.1}, \
+             a blocking fence wait {:.1}",
             w[WHY_SYNC],
             w[WHY_VALUE],
             w[WHY_STALE],
             w[WHY_READ],
             w[WHY_RUN],
             w[WHY_MOST],
+            w[WHY_RESULTS],
             w[WHY_FENCE],
         );
     }
@@ -11258,9 +11279,7 @@ impl Host {
         }
         let code = code.ok_or_else(windows::core::Error::empty)?;
         let list = || self.own_pair().ok_or_else(windows::core::Error::empty);
-        // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
-        // in one submission.
-        const RESULTS: u64 = 1 << 20;
+        const RESULTS: u64 = card_results::BYTES;
         let (differs, data) = self.shared_buffer(Pool::ReadBack, RESULTS).ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
         let root = card_compare_root_signature(&self.device)?;
@@ -11283,8 +11302,7 @@ impl Host {
                 pso,
                 differs: (differs, data as usize, RESULTS),
                 fetched: None,
-                taken: 0,
-                out: 0,
+                results: card_results::Results::new((RESULTS / 4) as u32, card_results::MOST_OF_A_PLAN),
                 inflight: if inflight_fetch() { self.make_card_inflight(RESULTS) } else { None },
             })
         }
@@ -11617,13 +11635,15 @@ impl Host {
             check: None,
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).chain(held).collect(),
             lists: used,
+            results: 0,
             sent_as,
             inflight: false,
             inflight_landed: 0,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
-        // results go behind those of plans still in the air.
-        let mut at = work.taken;
+        // results go where no plan still in the air has its own.
+        let (place, end) = work.results.room();
+        let mut at = place;
         for (shadow, ranges) in &declared {
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
@@ -11639,7 +11659,7 @@ impl Host {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
+                let compared = twin && at.checked_add(span.pieces).is_some_and(|to| to <= end);
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
                     declared: (from, to),
@@ -11652,7 +11672,7 @@ impl Host {
                 }
             }
         }
-        work.taken = at;
+        plan.results = work.results.take(at - place);
         if plan.ranges.iter().any(|r| r.compared) {
             let Some(check) = work.check.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
@@ -11736,25 +11756,36 @@ impl Host {
             }
             plan.lists.push((true, check));
         }
-        work.out += 1;
         Some(plan)
     }
 
-    /// With [`late`]: whether the compare's result area is half taken by
-    /// plans in the air. It starts from the beginning only when no plan is
-    /// out, so the caller lets the flights land first.
-    fn card_results_low(&self) -> bool {
-        CARD_WORK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|work| u64::from(work.taken) * 8 > work.differs.2)
+    /// With [`late`]: the plan whose flight has to land before the results
+    /// of the largest plan surely fit; `None` if they do now.
+    fn card_results_short(&self) -> Option<u64> {
+        CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.results.short()
+    }
+
+    /// Waits until the flight of plan `oldest` and those ahead of it have
+    /// landed, if they are in the air: not for the later ones, which are the
+    /// card's work meanwhile. The caller holds the submission lock, as at
+    /// [`Host::settle`].
+    fn wait_card_results(oldest: u64) {
+        let waiting = std::time::Instant::now();
+        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+        relay_wait(WHY_RESULTS, |line| line.results_are_back(oldest));
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "card copies: the results of the compares in the air left no room for the largest submission; waited \
+                 {:.1} ms for the oldest ones to land (said once)",
+                waiting.elapsed().as_secs_f64() * 1000.0
+            );
+        });
     }
 
     /// The plan's submission has run and its results were read
-    /// ([`Host::card_back`]): its lists are free for the next plan. Called
-    /// when nothing of ours is on the card, so the compare's results start
-    /// from the beginning again.
+    /// ([`Host::card_back`]): its lists and the place of its results are free
+    /// for the next plan.
     fn card_done(&self, plan: CardPlan) {
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(work) = work.as_mut() else {
@@ -11763,12 +11794,7 @@ impl Host {
         for (check, list) in plan.lists {
             if check { work.check.push(list) } else { work.sync.push(list) }
         }
-        work.out = work.out.saturating_sub(1);
-        // With the relay other plans may be on the card, their results
-        // not read yet: the area starts again only when none is out.
-        if !late() || work.out == 0 {
-            work.taken = 0;
-        }
+        work.results.give_back(plan.results);
     }
 
     /// The relay's own list, fence, event for [`Host::relay_card_back`].
@@ -12287,6 +12313,7 @@ impl Host {
         }
         // In the order given: what tells the title the card is done.
         let mut last = 0;
+        let mut results = 0;
         let mut landed = Vec::new();
         for item in items {
             match item {
@@ -12299,6 +12326,7 @@ impl Host {
                     }
                     crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
                     if let Some(card) = flight.card {
+                        results = card.results.max(results);
                         self.card_done(card);
                     }
                     landed.push((flight.lists, flight.order));
@@ -12323,8 +12351,10 @@ impl Host {
                 poke,
                 landed: kept,
                 in_hand,
+                results_landed,
                 ..
             } = &mut *line;
+            *results_landed = results.max(*results_landed);
             if !landed.is_empty() {
                 let at = std::time::Instant::now();
                 kept.extend(landed.into_iter().map(|(lists, order)| (at, lists, order)));
@@ -13755,10 +13785,10 @@ impl Host {
         // up ahead of the lists, and a compare of what the shaders may
         // write follows them in the same submission.
         let flown = late;
-        if flown && self.card_results_low() {
+        if flown && let Some(oldest) = self.card_results_short() {
             sendprep::blocked();
             let settling = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_MOST);
+            Self::wait_card_results(oldest);
             settled += settling.elapsed();
         }
         // The pieces' uploads (`crate::pieces`): ahead of everything of
