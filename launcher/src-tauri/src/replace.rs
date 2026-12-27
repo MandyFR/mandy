@@ -67,7 +67,7 @@ pub fn aside(file: &Path) -> PathBuf {
     with_suffix(file, ".old")
 }
 
-fn staged(file: &Path) -> PathBuf {
+pub fn staged(file: &Path) -> PathBuf {
     with_suffix(file, ".new")
 }
 
