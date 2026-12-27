@@ -349,7 +349,7 @@ enum Command {
     #[cfg(windows)]
     #[command(visible_alias = "nvprofile")]
     NvProfile {
-        /// Set the heap to this many MiB (1024 or 2048) for leonida.exe, leonida_sm.exe and this exe's
+        /// Set the heap to this many MiB (1024 or 2048) for leonida.exe, leonida_sm.exe, the native engine and this exe's
         /// own name.
         #[arg(long, conflicts_with = "remove")]
         mb: Option<u32>,
@@ -361,7 +361,7 @@ enum Command {
         /// code 0), not (1), or no NVIDIA driver (2).
         #[arg(long, conflicts_with_all = ["mb", "remove"])]
         check: bool,
-        /// More exe names to set or show, besides leonida.exe, leonida_sm.exe and this exe's own name.
+        /// More exe names to set or show, besides leonida.exe, leonida_sm.exe, leonida-native-game.exe and this exe's own name.
         #[arg(long = "exe")]
         exes: Vec<String>,
     },
@@ -912,10 +912,10 @@ mod nv_profile_tests {
             let extra = extra.iter().map(|s| (*s).to_owned()).collect();
             nvprofile::exe_names(&with_own_name(own.to_owned(), extra))
         };
-        assert_eq!(names("leonida.exe", &[]), ["leonida.exe", "leonida_sm.exe"]);
+        assert_eq!(names("leonida.exe", &[]), ["leonida.exe", "leonida_sm.exe", "leonida-native-game.exe"]);
         assert_eq!(
             names("leonida.exe", &["game_scarlett_master.exe"]),
-            ["leonida.exe", "leonida_sm.exe", "game_scarlett_master.exe"]
+            ["leonida.exe", "leonida_sm.exe", "leonida-native-game.exe", "game_scarlett_master.exe"]
         );
         // A renamed runtime: the start reads the heap by this exe's own name (`query_heap_mb`).
         assert_eq!(
@@ -923,6 +923,7 @@ mod nv_profile_tests {
             [
                 "leonida.exe",
                 "leonida_sm.exe",
+                "leonida-native-game.exe",
                 "leonida-diag.exe",
                 "other.exe"
             ]
@@ -1028,7 +1029,7 @@ mod nv_profile_tests {
         assert_eq!(
             dispatch(Some(true), "leonida-diag.exe", &["--mb", "1024"]),
             (
-                calls(&["install 1024 leonida.exe,leonida_sm.exe,leonida-diag.exe"]),
+                calls(&["install 1024 leonida.exe,leonida_sm.exe,leonida-native-game.exe,leonida-diag.exe"]),
                 None,
                 true
             )
@@ -1040,7 +1041,7 @@ mod nv_profile_tests {
                 &["--mb", "2048", "--exe", "title.exe"]
             )
             .0,
-            calls(&["install 2048 leonida.exe,leonida_sm.exe,title.exe"])
+            calls(&["install 2048 leonida.exe,leonida_sm.exe,leonida-native-game.exe,title.exe"])
         );
     }
 
@@ -1059,7 +1060,7 @@ mod nv_profile_tests {
         assert_eq!(
             dispatch(Some(true), "leonida-diag.exe", &[]),
             (
-                calls(&["status leonida.exe,leonida_sm.exe,leonida-diag.exe"]),
+                calls(&["status leonida.exe,leonida_sm.exe,leonida-native-game.exe,leonida-diag.exe"]),
                 None,
                 true
             )

@@ -1356,3 +1356,6 @@ The lines of the first commit that named somebody, with their numbers there. The
 `crates/leonida-native-pc/src/settings/shape.rs` (3:2)
 
 - From Darner (`e9f69454`, GPL-3.0-or-later).
+`crates/leonida-native-pc/src/render/itself.rs`, `driver_profile.rs` (`on_disk`, `closed`, `plain`)
+
+- From TrustNo1/Darner v2026.12.27.01 (`b60b90be`, `a1c03f62`, `20999b80`, `a8860e49`, `234959e4`, GPL-3.0-or-later).
