@@ -453,7 +453,7 @@ mod tests {
         assert!(read.contains("DrawIndexed\" [") && read.contains("left out] \"") && read.len() < 1_200, "{read}");
         let name = "x ".repeat(2_000);
         assert_eq!(shortened(&name, 1_000, true), name);
-        assert_eq!(shortened("é😀é", 2, false), "é [1 characters left out] é");
+        assert_eq!(shortened("é😀é", 3, false), "é [1 characters left out] é");
         assert_eq!(shortened("short", 5, false), "short");
     }
 
