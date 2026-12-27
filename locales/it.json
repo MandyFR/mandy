@@ -924,6 +924,8 @@
         "setting.neural_auto_mask.label": "DLSS 5: maschera automatica",
         "setting.neural_intensity.about": "Quanto del ritocco di DLSS 5 arriva all’immagine.",
         "setting.neural_intensity.label": "DLSS 5: intensità generale",
+        "setting.neural_keep_lights.about": "Lampade, insegne e riflessi mantengono almeno il 95% della loro luminosità e il loro colore.",
+        "setting.neural_keep_lights.label": "DLSS 5: mantieni le luci",
         "setting.neural_level.about": "Più passaggi, un effetto più marcato. Ognuno costa circa quanto il primo.",
         "setting.neural_level.label": "DLSS 5: livello",
         "setting.neural_local_tone.about": "Quanto DLSS 5 stacca le zone chiare da quelle scure. Auto segue luce e colore.",

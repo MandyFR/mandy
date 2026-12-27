@@ -197,6 +197,8 @@ struct Look {
     /// `LEONIDA_DLSS_NR_AUTO_MASK`: the network tells people and what stands
     /// in front apart by itself.
     auto_mask: bool,
+    /// `LEONIDA_DLSS_NR_KEEP_LIGHTS`: what is bright keeps its brightness ([`LIGHT_KEPT`]).
+    keep_lights: bool,
 }
 
 impl Look {
@@ -213,6 +215,7 @@ impl Look {
             scale: scale_of(value("LEONIDA_DLSS_NR_SCALE").and_then(|v| scale_text(&v))),
             local_tone: value("LEONIDA_DLSS_NR_LOCAL_TONE").and_then(|v| strength_of(&v)),
             auto_mask: any_card_of(value("LEONIDA_DLSS_NR_AUTO_MASK").as_deref()),
+            keep_lights: any_card_of(value("LEONIDA_DLSS_NR_KEEP_LIGHTS").as_deref()),
         }
     }
 
@@ -288,6 +291,16 @@ pub fn ask_local_tone(value: Option<f32>) {
 /// the next frame on.
 pub fn ask_auto_mask(on: bool) {
     with_look(|l| l.auto_mask = on);
+}
+
+/// So much of a light's own brightness stays at least, where that is asked for.
+const LIGHT_KEPT: f32 = 0.95;
+
+/// Lamps, signs and other bright places keep their brightness and their
+/// colours, from the next frame on. (The network has no such say: the pass
+/// after it does it.)
+pub fn ask_keep_lights(on: bool) {
+    with_look(|l| l.keep_lights = on);
 }
 
 /// Passes that ran in this run: lowered when an extra one fails to
@@ -566,11 +579,12 @@ pub fn status() -> String {
 }
 
 /// u0 the upscaled picture (read and written), u1 `shown`, u2 `reworked`;
-/// b0 the picture's size, whether it is linear HDR (FFX_HDR), and the size
+/// b0 the picture's size, whether it is linear HDR (FFX_HDR), how much of a
+/// light's own brightness stays at least (0: as the network has it), and the size
 /// `shown` and `reworked` are of (the `_scaled` passes; the others are for a
 /// network that works at the picture's own).
 const PASSES: &str = r#"
-cbuffer Picture : register(b0) { uint2 size; uint hdr; uint unused; uint2 work; };
+cbuffer Picture : register(b0) { uint2 size; uint hdr; float lights; uint2 work; };
 RWTexture2D<float4> upscaled : register(u0);
 RWTexture2D<float4> shown : register(u1);
 RWTexture2D<float4> reworked : register(u2);
@@ -581,6 +595,22 @@ static const float HALF = 1.0;
 static const float BRIGHTER = 8.0;
 static const float DARK = 1e-3;
 float3 to_linear(float3 c) { return pow(saturate(c), GAMMA); }
+
+// The network turns what is bright in a dark scene grey: lamps, signs, beacons. What is bright as shown (from `LIT_FROM` on, wholly from
+// `LIT_FULL`) keeps `lights` of each of its colours: the result goes toward the picture as it was by the smallest share that is enough. What the
+// network does not darken stays as it made it. Both are linear light. The rule and its numbers: NOTICE.md.
+static const float LIT_FROM = 0.6;
+static const float LIT_FULL = 0.9;
+float3 keep_lights(float3 before, float3 result) {
+    if (lights <= 0.0) return result;
+    float largest = max(max(before.r, before.g), before.b);
+    // As a screen shows it: rolled off, then coded as sRGB.
+    float rolled = largest / sqrt(largest * largest + 1.0);
+    float level = rolled <= 0.0031308 ? rolled * 12.92 : 1.055 * pow(rolled, 1.0 / 2.4) - 0.055;
+    float3 least = before * (lights * smoothstep(LIT_FROM, LIT_FULL, level));
+    float3 part = result < least ? (least - result) / max(before - result, 1e-6) : 0.0;
+    return lerp(result, before, max(max(part.r, part.g), part.b));
+}
 
 [numthreads(8, 8, 1)]
 void encode(uint3 id : SV_DispatchThreadID) {
@@ -603,7 +633,10 @@ void decode(uint3 id : SV_DispatchThreadID) {
     float4 c = upscaled[id.xy];
     if (!hdr) {
         float3 made = reworked[id.xy].rgb;
-        if (!any(isnan(made)) && !any(isinf(made))) upscaled[id.xy] = float4(saturate(made), c.a);
+        if (any(isnan(made)) || any(isinf(made))) return;
+        made = saturate(made);
+        if (lights > 0.0) made = pow(saturate(keep_lights(to_linear(c.rgb), to_linear(made))), 1.0 / GAMMA);
+        upscaled[id.xy] = float4(made, c.a);
         return;
     }
     float3 made = reworked[id.xy].rgb;
@@ -618,7 +651,7 @@ void decode(uint3 id : SV_DispatchThreadID) {
     float most = BRIGHTER * max(largest, DARK);
     float brightest = max(max(rgb.r, rgb.g), rgb.b);
     if (brightest > most) rgb *= most / brightest;
-    upscaled[id.xy] = float4(rgb, c.a);
+    upscaled[id.xy] = float4(keep_lights(max(was, 0.0), rgb), c.a);
 }
 
 // The network's picture is smaller than the output.
@@ -667,6 +700,7 @@ void decode_scaled(uint3 id : SV_DispatchThreadID) {
     float most = BRIGHTER * max(max(max(before.r, before.g), before.b), DARK);
     float brightest = max(max(rgb.r, rgb.g), rgb.b);
     if (brightest > most) rgb *= most / brightest;
+    rgb = keep_lights(before, rgb);
     upscaled[id.xy] = float4(hdr ? rgb : pow(saturate(rgb), 1.0 / GAMMA), c.a);
 }
 "#;
@@ -728,7 +762,7 @@ impl<T: Copy + PartialEq> Debounced<T> {
     }
 }
 
-/// Root constants of the passes: the output's size, HDR, a word unused, the
+/// Root constants of the passes: the output's size, HDR, how much of a light stays, the
 /// network's size.
 const CONSTANTS: u32 = 6;
 /// Dispatches whose three views are kept before their slots come round again.
@@ -828,7 +862,8 @@ impl Passes {
 
     /// Records `pipeline` over the three pictures, their views made in the
     /// ring's next slots. `sizes`: the output's and the network's; it runs
-    /// over `over` pixels, one of the two.
+    /// over `over` pixels, one of the two. `lights`: how much of a light's own
+    /// brightness stays at least, for the pass after the network.
     #[allow(clippy::too_many_arguments)]
     fn dispatch(
         &self,
@@ -839,8 +874,9 @@ impl Passes {
         [size, work]: [[u32; 2]; 2],
         over: [u32; 2],
         hdr: bool,
+        lights: f32,
     ) {
-        let constants = [size[0], size[1], u32::from(hdr), 0, work[0], work[1]];
+        let constants = [size[0], size[1], u32::from(hdr), lights.to_bits(), work[0], work[1]];
         let slot = self.next.fetch_add(1, Relaxed) % RING * 3;
         // SAFETY: an open list; slots of our heap; live resources; our heap,
         // root signature and pipelines, which live as long as the process.
@@ -1475,7 +1511,7 @@ pub(crate) fn record(ngx: &Ngx, list: &HostList, state: &mut crate::draw::State,
     let encode = [target, (&feature.shown, PICTURE), (&feature.reworked, PICTURE)];
     let work = feature.work;
     let [before, after] = passes.around(size, work);
-    passes.dispatch(&host.device, l, before, encode, [size, work], work, inputs.hdr);
+    passes.dispatch(&host.device, l, before, encode, [size, work], work, inputs.hdr, 0.0);
     // The picture the last pass that ran wrote its answer into.
     let mut answer = None;
     for (at, stage) in feature.stages.iter().enumerate() {
@@ -1515,7 +1551,7 @@ pub(crate) fn record(ngx: &Ngx, list: &HostList, state: &mut crate::draw::State,
         SAID.call_once(|| tracing::info!("DLSS NR: first evaluation recorded"));
         LIVE.store(1, Relaxed);
         let decode = [target, (&feature.shown, PICTURE), (answer, PICTURE)];
-        passes.dispatch(&host.device, l, after, decode, [size, work], size, inputs.hdr);
+        passes.dispatch(&host.device, l, after, decode, [size, work], size, inputs.hdr, if look().keep_lights { LIGHT_KEPT } else { 0.0 });
         writes_done(l);
     }
     state.after_foreign(list);
@@ -1593,7 +1629,7 @@ mod tests {
     fn strengths_are_given_where_nothing_is_set_and_kept_in_range() {
         let unset = Look::read(|_| None);
         let plain =
-            Look { strengths: [1.0, 0.5, 0.5, 0.5], style: None, level: 1, scale: 1.0, local_tone: None, auto_mask: false };
+            Look { strengths: [1.0, 0.5, 0.5, 0.5], style: None, level: 1, scale: 1.0, local_tone: None, auto_mask: false, keep_lights: false };
         assert_eq!(unset, plain);
         let set = Look::read(|name| {
             Some(
@@ -1604,7 +1640,7 @@ mod tests {
                     "LEONIDA_DLSS_NR_SKIN" => "-1",
                     "LEONIDA_DLSS_NR_SCALE" => " 50% ",
                     "LEONIDA_DLSS_NR_LOCAL_TONE" => "0.75",
-                    "LEONIDA_DLSS_NR_AUTO_MASK" => "on",
+                    "LEONIDA_DLSS_NR_AUTO_MASK" | "LEONIDA_DLSS_NR_KEEP_LIGHTS" => "on",
                     _ => "2",
                 }
                 .to_owned(),
@@ -1617,6 +1653,7 @@ mod tests {
             scale: 0.5,
             local_tone: Some(0.75),
             auto_mask: true,
+            keep_lights: true,
         };
         assert_eq!(set, all);
         // The skin can follow the surfaces, and the local contrast light and colour.
@@ -1828,9 +1865,13 @@ mod tests {
         through_a_network_of(pixels.len() as u32, passes, pixels)
     }
 
-    /// [`through_the_passes`] with a network that works on `work` pixels: where they are fewer than the picture's, the
-    /// first answers are those of its own.
     fn through_a_network_of(work: u32, passes: &str, pixels: &[([f32; 3], Option<[f32; 3]>)]) -> Vec<[f32; 3]> {
+        through(work, passes, pixels, true, 0.0)
+    }
+
+    /// [`through_the_passes`] with a network that works on `work` pixels: where they are fewer than the picture's, the
+    /// first answers are those of its own. `hdr`: whether the picture is linear light; `lights`: how much of a light stays.
+    fn through(work: u32, passes: &str, pixels: &[([f32; 3], Option<[f32; 3]>)], hdr: bool, lights: f32) -> Vec<[f32; 3]> {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::*;
@@ -1954,10 +1995,10 @@ mod tests {
                 into(list, &upscaled, &colour);
                 into(list, &reworked, &answer);
                 super::transition(list, &shown, [D3D12_RESOURCE_STATE_COPY_DEST, super::WRITTEN]);
-                passes.dispatch(&device, list, encode, three, sizes, sizes[1], true);
+                passes.dispatch(&device, list, encode, three, sizes, sizes[1], hdr, 0.0);
             });
             run(2, &|list| {
-                passes.dispatch(&device, list, decode, three, sizes, size, true);
+                passes.dispatch(&device, list, decode, three, sizes, size, hdr, lights);
                 super::transition(list, &upscaled, [super::WRITTEN, D3D12_RESOURCE_STATE_COPY_SOURCE]);
                 list.CopyTextureRegion(&footprint(&back), 0, 0, 0, &level(&upscaled), None);
             });
@@ -2057,5 +2098,39 @@ mod tests {
             assert!(m.iter().zip(c.0).all(|(m, w)| *m <= w + 1e-4 && *m >= 0.0), "{:?} dimmed to {m:?}", c.0);
         }
         assert!((4.0..7.0).contains(&dimmed[2][0]) && (4.0..7.0).contains(&dimmed[3][0]), "{dimmed:?}");
+    }
+
+    /// A light the network turned grey gets its brightness and its colours back where that is asked for; what is darker
+    /// stays as the network made it, and so does what it made brighter. With a network of the picture's size and a smaller one.
+    #[test]
+    fn a_light_keeps_its_brightness_where_that_is_asked_for() {
+        // As the network's answer for `was` is written: rolled off.
+        let answer = |was: [f32; 3], light: [f32; 3]| {
+            let largest = was.iter().fold(0.0f32, |a, &b| a.max(b));
+            Some(light.map(|v| v / (1.0 + largest)))
+        };
+        let (lamp, grey) = ([3.0, 2.4, 1.1], [1.1, 1.1, 1.0]);
+        let (wall, darker) = ([0.18, 0.16, 0.12], [0.08, 0.07, 0.06]);
+        let (dim, brighter) = ([0.6, 0.6, 0.6], [0.9, 0.85, 0.8]);
+        let near = |made: [f32; 3], want: [f32; 3], by: f32| made.iter().zip(want).all(|(m, w)| (m - w).abs() <= w * by);
+        let cases = [(lamp, answer(lamp, grey)), (wall, answer(wall, darker)), (dim, answer(dim, brighter))];
+        let off = through(3, PASSES, &cases, true, 0.0);
+        assert!(near(off[0], grey, 0.01), "it is not asked for: {off:?}");
+        let on = through(3, PASSES, &cases, true, super::LIGHT_KEPT);
+        assert!(near(on[0], lamp, 0.051), "{on:?}");
+        assert!(on[0].iter().zip(lamp).all(|(m, w)| *m >= w * 0.949), "{on:?}");
+        assert!(near(on[1], darker, 0.01) && near(on[2], brighter, 0.01), "{on:?}");
+        // Two pixels of the picture to one of the network's.
+        let pairs = [(lamp, answer(lamp, grey)), (lamp, answer(wall, darker)), (wall, None), (wall, None)];
+        let small = through(2, PASSES, &pairs, true, super::LIGHT_KEPT);
+        assert!(small[0].iter().zip(lamp).all(|(m, w)| *m >= w * 0.94 && *m <= w * 1.01), "{small:?}");
+        // A picture that is as a screen shows it already.
+        let shown = [([1.0, 0.9, 0.6], Some([0.25, 0.25, 0.25])), ([0.3, 0.3, 0.3], Some([0.02, 0.02, 0.02]))];
+        let coded = |v: f32| v.powf(1.0 / 2.2);
+        let off = through(2, PASSES, &shown, false, 0.0);
+        assert!((off[0][0] - coded(0.25)).abs() < 0.01, "{off:?}");
+        let on = through(2, PASSES, &shown, false, super::LIGHT_KEPT);
+        assert!(on[0][0] > 0.93 && on[0][1] > 0.83 && on[0][2] > 0.55, "{on:?}");
+        assert!((on[1][0] - coded(0.02)).abs() < 0.01, "{on:?}");
     }
 }

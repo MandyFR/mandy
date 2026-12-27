@@ -923,6 +923,8 @@
         "setting.neural_auto_mask.label": "DLSS 5: automatyczna maska",
         "setting.neural_intensity.about": "Jaka część zmian DLSS 5 trafia do obrazu.",
         "setting.neural_intensity.label": "DLSS 5: siła ogólna",
+        "setting.neural_keep_lights.about": "Lampy, szyldy i odblaski zachowują co najmniej 95% swojej jasności i swój kolor.",
+        "setting.neural_keep_lights.label": "DLSS 5: zachowaj światła",
         "setting.neural_level.about": "Więcej przejść to mocniejszy efekt. Każde kosztuje mniej więcej tyle co pierwsze.",
         "setting.neural_level.label": "DLSS 5: poziom",
         "setting.neural_local_tone.about": "Jak mocno DLSS 5 oddziela jasne miejsca od ciemnych. Auto idzie za światłem i kolorem.",

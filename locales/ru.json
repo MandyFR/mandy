@@ -926,6 +926,8 @@
     "setting.neural_auto_mask.label": "DLSS 5: автомаска",
     "setting.neural_intensity.about": "Какая доля изменений DLSS 5 попадает в картинку.",
     "setting.neural_intensity.label": "DLSS 5: общая сила",
+    "setting.neural_keep_lights.about": "Лампы, вывески и блики сохраняют не меньше 95% своей яркости и свой цвет.",
+    "setting.neural_keep_lights.label": "DLSS 5: сохранять свет",
     "setting.neural_level.about": "Больше проходов — эффект сильнее. Каждый стоит примерно как первый.",
     "setting.neural_level.label": "DLSS 5: уровень",
     "setting.neural_local_tone.about": "Насколько сильно DLSS 5 разделяет светлые и тёмные места. Авто следует свету и цвету.",

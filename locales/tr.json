@@ -924,6 +924,8 @@
         "setting.neural_auto_mask.label": "DLSS 5: otomatik maske",
         "setting.neural_intensity.about": "DLSS 5 rötuşunun ne kadarının görüntüye yansıyacağı.",
         "setting.neural_intensity.label": "DLSS 5: genel güç",
+        "setting.neural_keep_lights.about": "Lambalar, tabelalar ve parlak noktalar parlaklıklarının en az %95'ini ve renklerini korur.",
+        "setting.neural_keep_lights.label": "DLSS 5: ışıkları koru",
         "setting.neural_level.about": "Daha çok geçiş, daha belirgin etki. Her biri ilki kadar mal olur.",
         "setting.neural_level.label": "DLSS 5: seviye",
         "setting.neural_local_tone.about": "DLSS 5’in aydınlık ve karanlık yerleri ne kadar ayırdığı. Otomatik, ışık ve rengi izler.",

@@ -431,6 +431,7 @@ fn tell(o: &Opt) {
         Target::NeuralScale => crate::render::neural::ask_scale(value.map(|v| v as f32)),
         Target::NeuralLocalTone => crate::render::neural::ask_local_tone(value.map(|v| v as f32)),
         Target::NeuralAutoMask => crate::render::neural::ask_auto_mask(value == Some(1.0)),
+        Target::NeuralKeepLights => crate::render::neural::ask_keep_lights(value == Some(1.0)),
         Target::FrameGeneration => crate::render::generate::ask(value.unwrap_or(0.0) as u32),
         Target::FrameGenerator => crate::render::generate::ask_generator(value.map(|v| v as u32)),
         Target::UnderScreen => crate::render::frames::keep_under_screen(value == Some(1.0)),

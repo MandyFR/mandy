@@ -927,6 +927,8 @@
         "setting.neural_auto_mask.label": "DLSS 5：自动遮罩",
         "setting.neural_intensity.about": "DLSS 5 的修饰有多少呈现在画面上。",
         "setting.neural_intensity.label": "DLSS 5：整体强度",
+        "setting.neural_keep_lights.about": "灯具、招牌和高光至少保留 95% 的亮度及其颜色。",
+        "setting.neural_keep_lights.label": "DLSS 5：保留灯光",
         "setting.neural_level.about": "次数越多效果越强，每次的开销约与第一次相同。",
         "setting.neural_level.label": "DLSS 5：级别",
         "setting.neural_local_tone.about": "DLSS 5 区分明暗区域的强度。自动：跟随光线与色彩。",

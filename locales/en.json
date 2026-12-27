@@ -924,6 +924,8 @@
         "setting.neural_auto_mask.label": "DLSS 5: automatic mask",
         "setting.neural_intensity.about": "How much of DLSS 5’s retouching reaches the picture.",
         "setting.neural_intensity.label": "DLSS 5: overall",
+        "setting.neural_keep_lights.about": "Lamps, signs and highlights keep at least 95% of their brightness and their color.",
+        "setting.neural_keep_lights.label": "DLSS 5: keep lights",
         "setting.neural_level.about": "More passes give a stronger look. Each one costs about as much as the first.",
         "setting.neural_level.label": "DLSS 5: level",
         "setting.neural_local_tone.about": "How strongly DLSS 5 sets light and dark areas apart. Auto follows light and colour.",
