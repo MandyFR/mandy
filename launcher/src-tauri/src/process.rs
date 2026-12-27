@@ -134,6 +134,15 @@ struct Active {
     asked: Option<Asked>,
     /// With the native engine, whose game is a program below leonida.exe.
     family: Option<closing::Family>,
+    /// Linux: what asks the game to close ([`closing::askers`]), until it is used.
+    #[cfg(target_os = "linux")]
+    askers: Vec<Command>,
+    /// Linux: the native engine is asked for, which takes longer.
+    #[cfg(target_os = "linux")]
+    asks_native: bool,
+    /// Linux: it reached no window of the game, which has to be ended.
+    #[cfg(target_os = "linux")]
+    nobody: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A game that was asked to close.
@@ -145,9 +154,14 @@ struct Asked {
 }
 
 impl Active {
-    /// Ends the game that was asked to close and did not in time: the time it had, when it did so.
+    /// Ends the game that was asked to close and did not in time: the time it had, when it did so. (On Linux also one that
+    /// could not be asked, of which nothing is told.)
     fn end_if_late(&mut self, now: Instant) -> Result<Option<Duration>> {
-        let Some(asked) = self.asked.filter(|asked| now.saturating_duration_since(asked.at) >= asked.within) else {
+        #[cfg(target_os = "linux")]
+        let nobody = self.nobody.load(std::sync::atomic::Ordering::Acquire);
+        #[cfg(not(target_os = "linux"))]
+        let nobody = false;
+        let Some(asked) = self.asked.filter(|asked| nobody || now.saturating_duration_since(asked.at) >= asked.within) else {
             return Ok(None);
         };
         self.asked = None;
@@ -157,8 +171,9 @@ impl Active {
             if let Some(family) = &self.family {
                 family.end();
             }
-            child.kill().context("Stopping leonida.exe")?;
-            return Ok(Some(asked.within));
+            end_child(child)?;
+            // (One that nobody could ask had no time to use.)
+            return Ok((!nobody).then_some(asked.within));
         }
         Ok(None)
     }
@@ -715,6 +730,15 @@ fn wrap_prepared(
     )
 }
 
+/// Ends the game, or whatever else runs, at once. On Linux the child is a wrapper, and what it started goes with it.
+fn end_child(child: &mut Child) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    crate::linux::kill_process_group(child);
+    #[cfg(not(target_os = "linux"))]
+    child.kill().context("Stopping leonida.exe")?;
+    Ok(())
+}
+
 /// Stops a question asked of leonida.exe. On Linux the child is a wrapper with Wine and leonida.exe behind it, and all of
 /// it is stopped, so that nothing is written after the answer was given up: Proton, Wine and `gamemoderun` keep them in
 /// the wrapper's process group, and `umu-run`, which gives them a session of their own, passes the signal on to them.
@@ -828,6 +852,18 @@ pub fn fg_tools(config: &Config, root: &Path, base: &Path) -> Result<Option<serd
         return Ok(None);
     }
     Ok(parse_fg_tools(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// The displays as Wine names them for the game (`leonida.exe displays`). None when this leonida.exe has no such command,
+/// or did not answer.
+#[cfg(target_os = "linux")]
+pub fn wines_displays(config: &Config, root: &Path, base: &Path) -> Result<Option<serde_json::Value>> {
+    let mut child = wrap_prepared(&question_env(config, root)?, config, base, root, &["displays".into()], false)?;
+    let Some(out) = output_within(&mut child, ASK_LIMIT).context("Starting leonida.exe displays")? else {
+        return Ok(None);
+    };
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    Ok(text.lines().rev().filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok()).find(|said| said.is_array()))
 }
 
 /// `leonida.exe recommend <game exe>`: the settings that work best on this PC beside what is set now (JSON), with
@@ -1792,9 +1828,14 @@ impl Runner {
                     family.end();
                 }
                 #[cfg(target_os = "linux")]
-                crate::linux::kill_process_group(child);
-                #[cfg(not(target_os = "linux"))]
-                child.kill().context("Stopping leonida.exe")?;
+                if !active.askers.is_empty() {
+                    closing::ask_through(std::mem::take(&mut active.askers), Arc::clone(&active.nobody));
+                    let within =
+                        if active.asks_native { closing::LINUX_NATIVE_CLOSES_WITHIN } else { closing::LINUX_CLOSES_WITHIN };
+                    active.asked = Some(Asked { at: Instant::now(), within });
+                    return Ok(());
+                }
+                end_child(child)?;
             }
         }
         Ok(())
@@ -1998,6 +2039,12 @@ impl Runner {
         let mut first = wrap_prepared(&first, config, base, root, &[], diagnostic)?;
         #[cfg(target_os = "linux")]
         first.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(target_os = "linux")]
+        if kind == Kind::Play {
+            let mut active = self.active.lock().unwrap();
+            active.asks_native = native_engine::chosen(config);
+            active.askers = closing::askers(config, base, root, native_engine::chosen(config));
+        }
         let report = self.execute(first, output)?;
         #[cfg(windows)]
         if kind == Kind::Profile
@@ -2799,7 +2846,7 @@ mod tests {
         let runner = Runner::default();
         let within = closing::NATIVE_CLOSES_WITHIN;
         *runner.active.lock().unwrap() =
-            Active { kind: Some(Kind::Play), child: Some(child), cancelled: true, asked: Some(Asked { at: asked, within }), family: None };
+            Active { kind: Some(Kind::Play), child: Some(child), cancelled: true, asked: Some(Asked { at: asked, within }), ..Active::default() };
         // A second stop does not cut it short.
         runner.stop().unwrap();
         let mut active = runner.active.lock().unwrap();
@@ -2809,6 +2856,41 @@ mod tests {
         assert!(!active.child.as_mut().unwrap().wait().unwrap().success());
         // Once is enough; and nothing is late where nothing was asked.
         assert_eq!(active.end_if_late(asked + within * 2).unwrap(), None);
+    }
+
+    /// The game asked through Proton: it has its time when the message reached it, and is ended at once when none did.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_on_linux_asks_first_and_ends_what_nobody_could_ask() {
+        let runs: [(&[&str], bool); 5] =
+            [(&["true"], true), (&["false"], false), (&["/nowhere/umu-run"], false), (&["false", "true"], true), (&["false", "false"], false)];
+        for (askers, reached) in runs {
+            let runner = Runner::default();
+            *runner.active.lock().unwrap() = Active {
+                kind: Some(Kind::Play),
+                child: Some(sleeper(30).stdout(Stdio::null()).spawn().unwrap()),
+                askers: askers.iter().map(Command::new).collect(),
+                ..Active::default()
+            };
+            let start = Instant::now();
+            runner.stop().unwrap();
+            // (A second one neither asks again nor cuts it short.)
+            runner.stop().unwrap();
+            assert!(start.elapsed() < Duration::from_secs(1), "the window does not wait for the answer");
+            if reached {
+                thread::sleep(Duration::from_millis(500));
+                let mut active = runner.active.lock().unwrap();
+                assert_eq!(active.end_if_late(Instant::now()).unwrap(), None);
+                assert!(active.child.as_mut().unwrap().try_wait().unwrap().is_none(), "it is still at work");
+                let late = start + closing::LINUX_CLOSES_WITHIN + Duration::from_secs(1);
+                assert_eq!(active.end_if_late(late).unwrap(), Some(closing::LINUX_CLOSES_WITHIN));
+                active.child.as_mut().unwrap().wait().unwrap();
+            } else {
+                runner.stop_and_wait();
+                runner.active.lock().unwrap().child.as_mut().unwrap().wait().unwrap();
+                assert!(start.elapsed() < Duration::from_secs(5), "{askers:?}: {:?}", start.elapsed());
+            }
+        }
     }
 
     /// The game of the native engine is a program below leonida.exe: none of them goes on alone with the player's saves.
