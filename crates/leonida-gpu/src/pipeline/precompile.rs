@@ -79,6 +79,11 @@ pub fn before_translations_go(run: fn(bool) -> bool) {
     crate::cache_generations::before_removal(run);
 }
 
+/// Removes the older versions' translations now, and waits for it: what a drive short of room lacks may be theirs.
+pub fn older_translations_go() {
+    crate::shader_cache::tidied();
+}
+
 /// Whether the version before stays on the drive of `dir` beside this one, for the player who goes back to it.
 pub fn keeps_the_version_before(dir: &Path) -> bool {
     crate::cache_generations::keeps_the_one_before(dir)

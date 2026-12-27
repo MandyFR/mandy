@@ -49,6 +49,16 @@ const SWITCH: &str = "LEONIDA_CACHE_CLEANUP";
 static SOURCE_TIME: OnceLock<u64> = OnceLock::new();
 static HOLDER: OnceLock<Holder> = OnceLock::new();
 static BEFORE_REMOVAL: OnceLock<fn(bool) -> bool> = OnceLock::new();
+/// The thread that removes the older translators' folders, until [`tidied`] waited for it.
+static TIDYING: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
+
+/// Waits for the end of the removal [`open`] started, if one runs.
+pub(crate) fn tidied() {
+    let thread = TIDYING.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(thread) = thread {
+        let _ = thread.join();
+    }
+}
 
 /// What is to run right before an older translator's folder is removed, with whether the version just before this one
 /// stays: a version whose translations go is no longer noted as made, or it would start without them and translate in
@@ -157,8 +167,9 @@ pub(crate) fn open(root: &Path, build: &[u8; 32]) -> Option<Cache> {
                 }
             }
         });
-    if let Err(e) = spawned {
-        tracing::warn!(error = %e, "shader cache: no thread to remove older translators' translations");
+    match spawned {
+        Ok(thread) => *TIDYING.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread),
+        Err(e) => tracing::warn!(error = %e, "shader cache: no thread to remove older translators' translations"),
     }
     Some(cache)
 }

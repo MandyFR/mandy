@@ -273,11 +273,19 @@ impl Steps for Real {
         let translations = room::SHADERS.saturating_sub(precompile::translations_kept() as u64) * room::SHADER;
         let book = if pipelines.join("known-shaders.bin").is_file() { 0 } else { room::BOOK };
         let each = room::pipeline_bytes();
+        // Short of room, the older versions' translations go first: nothing else removes them before the precompile,
+        // which does not begin without the room.
+        let settled = |needs: &[(&Path, u64)]| {
+            room::check(needs).or_else(|_| {
+                precompile::older_translations_go();
+                room::check_settled(needs)
+            })
+        };
         if let Some(met) = met {
-            return room::check(&[(pipelines, met as u64 * each)]);
+            return settled(&[(pipelines, met as u64 * each)]);
         }
         let made = room::compiled_of(crate::warm::to_make(pipelines, list, identity)) * each;
-        let whole = room::check_settled(&[(&shaders, translations), (pipelines, book + made)]);
+        let whole = settled(&[(&shaders, translations), (pipelines, book + made)]);
         // An earlier version's pipelines may serve again: how many is known once the shaders are translated, and the
         // precompile looks at the room then.
         if let Err(may) = &whole
@@ -385,7 +393,7 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
     // Leonida (this base): the list is made for this translation and driver: the note's id also follows the book's
     // fingerprint, and (not Mandy's, review A M2) the source that names the blobs besides the translation and the
     // replacement shaders.
-    // (The identity opens the shader cache, which removes the older versions' translations.)
+    // (The shader cache removes the older versions' translations once it is open, in the room's check or the precompile.)
     let _ = FOLDER.set(pipelines.clone());
     leonida_gpu::pipeline::precompile::before_translations_go(forget_made);
     let identity = match steps.identity(&pipelines) {
