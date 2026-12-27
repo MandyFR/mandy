@@ -141,16 +141,18 @@ Which of the two kinds a card is goes by its number (`leonida_native_pack::is_rd
 ## A Mac's cards (`amd-32-later-mac`)
 
 There the port runs under Wine, and D3DMetal makes Metal's programs of ours. The card says it is AMD's, with waves of 32. Its packs have a word of their own
-(`Card::mac`, `emit::set_host_mac`), for two things are done to them alone; every other card's programs are what they were, byte for byte:
+(`Card::mac`, `emit::set_host_mac`), for three things are done to them alone; every other card's programs are what they were, byte for byte:
 
 * **every value of an export is made before its first store.** Metal's converter makes one write of an element's channels, where the first of them is
   stored. What is worked out between two of those stores is used there before it is made, and with enough values at once Apple's compiler dies of it;
   D3DMetal then says the pipeline is made, and draws nothing with it. Measured on 248 mesh pipelines (one in 40): 104 such deaths before, none after;
 * **the `HASH` part is the program's MD5.** D3DMetal finds what it compiled before by that part and the program's length. With nought there, two programs
-  of one length are one to it, and the second is drawn with the first's code: some 4,000 of a pack's 20,800 programs could be taken for another.
+  of one length are one to it, and the second is drawn with the first's code: some 4,000 of a pack's 20,800 programs could be taken for another;
+* **a writable image is asked for the size of its level 0** (`only_level`). It has no other, and HLSL's compiler leaves the level out; D3DMetal says nought by nought
+  to that. 28 compute programs are other for it, and with them the edges of tiles went out of the sun's shadows.
 
 A mesh program that hands on more than 32 KiB as Metal lays it out (449 of 8,765) is not made there: D3DMetal says it is, and a list that draws with it may never
-come to an end (`leonida-native-pc`, `render/values.rs`). What it would draw is missing. All three were found by WinMac first (`docs/credits.md`).
+come to an end (`leonida-native-pc`, `render/values.rs`). What it would draw is missing. All four were found by WinMac first (`docs/credits.md`).
 
 ## Constants at rows the driver does not know (NVIDIA, version 4)
 

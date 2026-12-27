@@ -2750,7 +2750,8 @@ thread_local! {
     pub(super) static TEST_HOST_MAC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether the host is a Mac (Wine with D3DMetal): an export's values all stand before its first store there ([`Lower::export`]).
+/// Whether the host is a Mac (Wine with D3DMetal): an export's values all stand before its first store there ([`Lower::export`]), and a writable image
+/// is asked for the size of its level 0 ([`Lower::only_level`]).
 pub fn set_host_mac(mac: bool) {
     HOST_MAC.store(mac, std::sync::atomic::Ordering::Relaxed);
 }
@@ -9815,10 +9816,10 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-        let mip = if image.is_some() && !uav {
-            self.s.m.i32(0)
-        } else {
-            self.s.m.undef(i32t)
+        let mip = match image {
+            Some(_) if uav => self.only_level(),
+            Some(_) => self.s.m.i32(0),
+            None => self.s.m.undef(i32t),
         };
         let d = self
             .s
@@ -14951,11 +14952,7 @@ impl<'a> Lower<'a> {
             // in the first address: DXIL's dimensions; a channel DXIL leaves
             // out reads 1 (UAVs: one level).
             let h = self.handle(site, src, false, props)?;
-            let mip = if uav {
-                self.s.m.undef(self.s.t.i32)
-            } else {
-                addr_val(self, 0)?
-            };
+            let mip = if uav { self.only_level() } else { addr_val(self, 0)? };
             let i32t = self.s.t.i32;
             let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
             let d = self
@@ -16525,6 +16522,12 @@ impl<'a> Lower<'a> {
         self.end_guarded(at, &[]);
         self.emit_glass_smudge_store(b, i, guard)?;
         Ok(())
+    }
+
+    /// The level a writable image is asked the size of. It has one alone, and DXC leaves it undefined. D3DMetal, on a Mac, says nought by nought to
+    /// that, so there the level is named. Found by WinMac (docs/credits.md).
+    fn only_level(&mut self) -> V {
+        if host_mac() { self.s.m.i32(0) } else { self.s.m.undef(self.s.t.i32) }
     }
 
     /// Stores these channels, (output element, channel, type, value) each, and takes them from the list.

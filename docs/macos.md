@@ -4,7 +4,10 @@ Mandy is a Windows program. On an Apple Silicon Mac it runs under CrossOver's Wi
 its x86-64 code. The way there is [WinMac](https://github.com/sahib453/WinMac)'s, and so is much of what is known about it ([credits.md](credits.md)).
 
 **Where it stands.** Only the native engine ([native-engine.md](native-engine.md)) has been tried in play, on one Mac (M4 Max, 36 GB, macOS 26.7, D3DMetal 4.0 beta 4), without
-ray tracing. It reaches the world. Nobody has played with it yet, the launcher knows nothing of Macs, and what is given out is built for Windows alone.
+ray tracing. It reaches the world and holds the 30 frames a second it is limited to (Series S, 1920x1080 by the game's own upscaler): 29.6 to 30.0 over a minute each, at the
+start and in the city at noon, by a script that stands still. Four starts in a row, of 164 to 228 s each, did not get stuck. While pipelines are still being compiled it
+is 23 to 30. What lies in the shade, and people, are nearly black; why is not known. Those starts had `LEONIDA_NATIVE_RENDER_PREPARE=0`: without it some 110,000 pipelines are
+compiled before play. Nobody has played with it yet, the launcher knows nothing of Macs, and what is given out is built for Windows alone.
 On a PC nothing of this counts: it goes by `wine_get_host_version` (`on_mac`) or by the kind of card.
 
 ## Building it on a Mac
@@ -34,8 +37,12 @@ cargo test -p leonida-native-pc --target x86_64-pc-windows-gnullvm --lib -- rend
 Measured on the Mac above unless it says otherwise.
 
 * **A pipeline that cannot be made is made all the same.** D3DMetal says yes, writes `marking PSO as no-op` into the log and draws nothing with it.
-* **Raw views of a buffer of 4 GiB or more read nought** ("Memory" in [PC_RENDER.md](../native/docs/PC_RENDER.md)).
-* **Programs are compiled for Macs alone** (`amd-32-later-mac`, [the pack's README](../native/pack/README.md)): the order of an export's values, the `HASH` part, no mesh program over 32 KiB.
+* **Raw views of a buffer of 4 GiB or more read nought** ("Memory" in [PC_RENDER.md](../native/docs/PC_RENDER.md)). The card got stuck in the world until the engine's
+  buffers were made shorter there, and has not since.
+* **A writable image has no size unless its level is named.** HLSL's compiler names none, for there is one alone; D3DMetal then says nought by nought, and the sun's shadows had
+  the edges of the tiles they are reckoned in. The packs for Macs name level 0. WinMac does so for one program only, because with all of them it saw speckles on
+  skin; here it is all of them, and nobody has looked at a lit face closely yet.
+* **Programs are compiled for Macs alone** (`amd-32-later-mac`, [the pack's README](../native/pack/README.md)): the order of an export's values, the `HASH` part, the level of a writable image; and no mesh program over 32 KiB is made.
 * **A structure for rays cannot be built in a reserved buffer**: D3DMetal dies of it ("Structures for rays" in PC_RENDER.md). In one with memory of its own, rays
   hit what they should in the tests; they have not been tried in play.
 * **`GetCachedBlob` gives no bytes** ("Pipelines before play" in PC_RENDER.md).

@@ -2662,6 +2662,11 @@ mod gpu {
     /// holds the first view's descriptor, then `body` runs. Translated as `emit` does, and
     /// validated where `dxil.dll` is.
     fn build_two_view_cs(body: &[u32]) -> HostShader {
+        build_two_view_cs_of(body, ResourceType::Uav, 4)
+    }
+
+    /// [`build_two_view_cs`], the second descriptor of this kind and so many dwords (8: an image's).
+    fn build_two_view_cs_of(body: &[u32], second: ResourceType, dwords: u8) -> HostShader {
         let mut words = vec![s_mov_b32(5, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
         words.extend_from_slice(body);
@@ -2684,7 +2689,7 @@ mod gpu {
                 RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
                 RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
             ],
-            used: vec![used(0), used(8)],
+            used: vec![used(0), UsedResource { kind: second, dwords, ..used(8) }],
             io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [32, 1, 1] }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
@@ -2763,6 +2768,11 @@ mod gpu {
     /// second that of bytes 256..512 (slot 1); the table's list (t252) names them. The buffer's
     /// 128 dwords after the run.
     fn run_two_views(host: &Host, shader: &HostShader) -> Result<Vec<u32>, String> {
+        run_with_second(host, shader, None)
+    }
+
+    /// [`run_two_views`], the second view that of the only level of a writable image of this format, width and height, if one is named.
+    fn run_with_second(host: &Host, shader: &HostShader, image: Option<(DXGI_FORMAT, u32, u32)>) -> Result<Vec<u32>, String> {
         let (root, pso) = host.compute_pipeline(shader)?;
         let device = &host.device;
         // SAFETY: D3D12 calls on live objects with valid descriptions; the list's resources
@@ -2812,6 +2822,29 @@ mod gpu {
                 };
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + k as usize * step };
                 device.CreateUnorderedAccessView(&target, None, Some(&uav), at);
+            }
+            let mut second: Option<ID3D12Resource> = None;
+            if let Some((format, width, height)) = image {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: width.into(),
+                    Height: height,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    ..Default::default()
+                };
+                let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut second).map_err(|e| e.to_string())?;
+                let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                    ..Default::default()
+                };
+                device.CreateUnorderedAccessView(second.as_ref(), None, Some(&view), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + step });
             }
             // the table's list: the descriptor at table byte b is the view at the slot in dword b / 32
             let lists = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -2879,6 +2912,65 @@ mod gpu {
             let out = std::slice::from_raw_parts(p.cast::<u32>(), 128).to_vec();
             back.Unmap(0, None);
             Ok(out)
+        }
+    }
+
+    /// Stores the size of the image that is the table's second descriptor: its width and height as `image_get_resinfo` says them, then dwords 1 and
+    /// 2 of its descriptor, which hold width - 1 and height - 1. The program writes to the image, or else reads it.
+    fn image_size_cs(writes: bool) -> HostShader {
+        // MIMG `op v[data..], v[1:2], s[16:23] dim:2D unorm`.
+        let image = |op: u32, dmask: u32, data: u32| [0xF000_0008 | op << 18 | 1 << 12 | dmask << 8, (16 >> 2) << 16 | data << 8 | 1];
+        // s_load_dwordx8 s[16:23], s[4:5], 32
+        let mut body = vec![0xF40C_0000 | 16 << 6 | 4 >> 1, 125 << 25 | 32, vop1(0x001, 1, 128), vop1(0x001, 2, 128)];
+        body.extend(image(0x0E, 3, 4));
+        body.extend([vop1(0x001, 6, sgpr(17)), vop1(0x001, 7, sgpr(18))]);
+        body.extend((0..4).flat_map(|k| buffer_store_dword(4 + k, 8, 4 * u16::from(k))));
+        body.extend(if writes { image(0x08, 0xF, 4) } else { image(0x00, 0xF, 4) });
+        if !writes {
+            body.extend(buffer_store_dword(4, 8, 16));
+        }
+        build_two_view_cs_of(&body, if writes { ResourceType::Uav } else { ResourceType::Srv }, 8)
+    }
+
+    /// A writable image has one level, and HLSL's compiler names none when it asks for the size. D3DMetal (a Mac) says nought by nought to that,
+    /// and the size is wrong wherever the program reckons with it: the sun's shadows had the edges of the tiles they are made in. So there the one
+    /// level is named. On any other host nothing changes, nor where an image is only read.
+    #[test]
+    fn a_mac_is_asked_for_the_size_of_a_writable_images_level() {
+        let dxil = |mac, writes| {
+            let was = lower::TEST_HOST_MAC.replace(Some(mac));
+            let shader = image_size_cs(writes);
+            lower::TEST_HOST_MAC.set(was);
+            crate::dxbc::Container::parse(&shader.dxil).unwrap().part(crate::dxbc::FourCC(*b"DXIL")).unwrap().data.to_vec()
+        };
+        assert!(dxil(true, true) != dxil(false, true), "one that is written to");
+        assert!(dxil(true, false) == dxil(false, false), "one that is only read");
+    }
+
+    /// The size is what the image has, on every card there is here.
+    #[test]
+    fn a_writable_images_size_is_its_own() {
+        let was = lower::TEST_HOST_MAC.replace(Some(true));
+        let shader = image_size_cs(true);
+        lower::TEST_HOST_MAC.set(was);
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        for (backend, warp) in [("hardware", false), ("WARP", true)] {
+            let host = match device(warp) {
+                Ok(host) => host,
+                Err(e) => {
+                    eprintln!("{backend}: no device: {e}");
+                    continue;
+                }
+            };
+            if let Err(e) = host.compute_pipeline(&shader) {
+                eprintln!("{backend}: no pipeline: {e}");
+                continue;
+            }
+            for (format, width, height) in [(DXGI_FORMAT_R32_FLOAT, 48, 20), (DXGI_FORMAT_R16_UNORM, 512, 2048), (DXGI_FORMAT_R8_UNORM, 2560, 1440)] {
+                let got = run_with_second(&host, &shader, Some((format, width, height))).unwrap_or_else(|e| panic!("{backend}: {e}"));
+                let fields = (got[2] >> 30 | (got[3] & 0x3FFF) << 2, got[3] >> 14 & 0xFFFF);
+                assert_eq!((got[0], got[1], fields), (width, height, (width - 1, height - 1)), "{backend}: {format:?}");
+            }
         }
     }
 
