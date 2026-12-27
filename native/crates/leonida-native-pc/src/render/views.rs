@@ -931,7 +931,6 @@ impl Views {
                     self.tell(place);
                     // (As long as nobody else makes the place a view: that one's texture would be let go here. Its own slot stays as it is until
                     // then, for lists that read it still: what it showed is kept for them.)
-                    let _making = self.places.making(place);
                     // (Its lender may have been written meanwhile, and the place have a view of its own again: that stays, and what it shows.)
                     if self.of(place) != place {
                         if self.keeps[place as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()).contains_key(&place) {
