@@ -17753,16 +17753,34 @@ fn past_refresh(supported: bool, oversized: bool, asked: impl Fn(&str) -> bool) 
     supported && !oversized && !asked("LEONIDA_NO_TEARING") && !asked("LEONIDA_VSYNC")
 }
 
-/// Whether the variable `name` is `1`, `on` or `true`.
+/// [`past_refresh`] of the swap chain about to be made, kept in [`TEARING`], which its flags and its presents' follow.
+fn set_tearing(supported: bool, oversized: bool) {
+    TEARING.store(past_refresh(supported, oversized, env_on), Ordering::Relaxed);
+}
+
+/// Whether the variable `name` is on ([`says_on`]).
 fn env_on(name: &str) -> bool {
-    std::env::var(name)
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    says_on(std::env::var(name).ok().as_deref())
+}
+
+/// Whether a variable's value is `1`, `on` or `true`, in any case.
+fn says_on(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
 }
 
 #[cfg(test)]
 mod past_refresh_tests {
-    use super::past_refresh;
+    use super::{past_refresh, says_on};
+
+    #[test]
+    fn a_variable_is_on_by_three_words() {
+        for v in ["1", "on", "true", " On ", "TRUE"] {
+            assert!(says_on(Some(v)), "{v:?}");
+        }
+        for v in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no"), Some("yes"), Some("2"), Some("11")] {
+            assert!(!says_on(v), "{v:?}");
+        }
+    }
 
     /// Every (supported, oversized, `LEONIDA_NO_TEARING`).
     fn cases() -> impl Iterator<Item = (bool, bool, bool)> {
@@ -17927,6 +17945,57 @@ pub(crate) fn vsync_requested() -> bool {
 /// The flags of a present at interval 0 ([`TEARING`]).
 pub(crate) fn present_flags() -> DXGI_PRESENT {
     if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
+}
+
+#[cfg(test)]
+mod vsync_start_tests {
+    use super::*;
+
+    /// Set in the process [`start`] makes, to what that process expects `LEONIDA_VSYNC` to do: `on` or `off`.
+    const EXPECT: &str = "VSYNC_TEST_EXPECT";
+
+    /// Runs this test again as a start of its own with `LEONIDA_VSYNC` set to `value` (it is read once a process, and
+    /// [`TEARING`] is the process's), and with none of the other variables that have a say.
+    fn start(value: Option<&str>, expect: &str) {
+        let mut run = std::process::Command::new(std::env::current_exe().expect("this test binary"));
+        run.args(["--exact", "host::vsync_start_tests::a_start_takes_vsync_from_its_variable", "--test-threads=1"]);
+        for name in ["LEONIDA_VSYNC", "LEONIDA_NO_TEARING", "LEONIDA_BORDERLESS_COMPOSED", "LEONIDA_SWAP_BUFFERS"] {
+            run.env_remove(name);
+        }
+        run.env("LEONIDA_FG_SHOW_QUEUE", "0").env(EXPECT, expect);
+        if let Some(value) = value {
+            run.env("LEONIDA_VSYNC", value);
+        }
+        let out = run.output().expect("the test binary started again");
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        // One test run: a name that matches none passes with 0.
+        assert!(out.status.success() && said.contains("1 passed;"), "LEONIDA_VSYNC={value:?}:\n{said}");
+    }
+
+    /// What the variable alone does to the swap chain and its presents, through the functions that make them. A present
+    /// that names tearing on a swap chain made without it is refused, so the two sets of flags are always of one mind.
+    #[test]
+    fn a_start_takes_vsync_from_its_variable() {
+        let Ok(expect) = std::env::var(EXPECT) else {
+            for (value, expect) in [(None, "off"), (Some("0"), "off"), (Some("1"), "on"), (Some("on"), "on")] {
+                start(value, expect);
+            }
+            return;
+        };
+        let vsync = expect == "on";
+        let flags = || (swap_chain_flags(), present_flags());
+        let (held, tears) =
+            ((DXGI_SWAP_CHAIN_FLAG(0), DXGI_PRESENT(0)), (DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_PRESENT_ALLOW_TEARING));
+        assert_eq!(vsync_requested(), vsync);
+        set_tearing(true, false);
+        assert_eq!(flags(), if vsync { held } else { tears });
+        for (supported, oversized) in [(false, false), (true, true)] {
+            set_tearing(supported, oversized);
+            assert_eq!(flags(), held, "supported {supported}, oversized {oversized}");
+        }
+        assert_eq!(buffers(), if vsync { 3 } else { 2 });
+        assert!(!composed(false, env_on));
+    }
 }
 
 struct Presenter {
@@ -21232,10 +21301,7 @@ impl Host {
                 u64::from(width) << 32 | u64::from(height),
                 Ordering::Relaxed,
             );
-            TEARING.store(
-                past_refresh(asked.is_ok() && tearing.as_bool(), oversized, env_on),
-                Ordering::Relaxed,
-            );
+            set_tearing(asked.is_ok() && tearing.as_bool(), oversized);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -22704,6 +22770,13 @@ impl Borderless {
     }
 }
 
+/// [`Borderless::composed`]: `oversized`, the swap chain is bigger than the monitor; `asked`, whether a variable is on
+/// ([`env_on`]). `LEONIDA_VSYNC` has no say in it: its presents name no tearing, which holds them to the refresh in a
+/// window of any size, and its player asked for no other window, nor for one that stays on top.
+fn composed(oversized: bool, asked: impl Fn(&str) -> bool) -> bool {
+    oversized || asked("LEONIDA_NO_TEARING") || asked("LEONIDA_BORDERLESS_COMPOSED")
+}
+
 /// The borderless window's height on a monitor of `monitor` lines: all of it, or a line more
 /// where it must stay off the monitor's size (`off`, [`Borderless::stays_short`]).
 /// Adapted from a GPL-3.0-or-later port (docs/credits.md).
@@ -22754,14 +22827,9 @@ fn switch_borderless(hwnd: HWND) {
         // (avoids Windows 11 taskbar auto-hide regressions). Opt out with LEONIDA_BORDERLESS_EXACT=1.
         // Never under Wine, where another size stops the window counting as full-screen
         // ([`Borderless::stays_short`]); the three switches are then ignored.
-        // LEONIDA_VSYNC is none of them: its presents name no tearing, which holds them to the refresh in a window of
-        // any size, and its player asked for no other window, nor for one that stays on top.
-        let composed = OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed)
-            || env_on("LEONIDA_NO_TEARING")
-            || env_on("LEONIDA_BORDERLESS_COMPOSED");
         let short = Borderless {
             exact: env_on("LEONIDA_BORDERLESS_EXACT"),
-            composed,
+            composed: composed(OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed), env_on),
             wine: on_wine(),
         }
         .stays_short();
@@ -23094,6 +23162,13 @@ mod borderless_tests {
             wine,
         }
         .stays_short()
+    }
+
+    #[test]
+    fn vsync_leaves_the_window_as_it_is() {
+        let with = |oversized, on: &str| super::composed(oversized, |name| name == on);
+        assert!(!with(false, "") && !with(false, "LEONIDA_VSYNC"));
+        assert!(with(true, "") && with(false, "LEONIDA_NO_TEARING") && with(false, "LEONIDA_BORDERLESS_COMPOSED"));
     }
 
     #[test]
