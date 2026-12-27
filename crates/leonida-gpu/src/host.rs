@@ -18409,7 +18409,19 @@ impl Meter {
             spent as f64 * 100.0 / f64::from(1u32 << 27),
         );
         {
-            let n = CLAMP_NOTES.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+            let all = CLAMP_NOTES.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+            if all[0] > 0 && crate::indirect::mesh_records_bound() {
+                static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if TOLD.fetch_add(1, Ordering::Relaxed) < 20 {
+                    tracing::warn!(
+                        changed = all[0],
+                        records = all[1],
+                        largest_kept = mesh_largest,
+                        "indirect records that asked for more than a card may be given were held back (LEONIDA_MESH_RECORDS_BOUND)"
+                    );
+                }
+            }
+            let n = all.map(|n| n as f64 / frames);
             tracing::debug!(
                 "indirect records the clamp bounded per frame: for their own execution {:.1}, the counts of {:.2} of them \
                  changed (bounds or budget)",

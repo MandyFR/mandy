@@ -9632,6 +9632,14 @@ impl State {
                     }
                     None => Some((buffer, offset, None)).filter(|_| numbers == crate::unwritten::Numbers::Waited),
                 }
+            } else if kind == MESH && crate::indirect::mesh_records_bound() {
+                let counted = counter.as_ref().map(|(buffer, at)| (&**buffer, *at));
+                let held = crate::indirect::bound_mesh(list, (&buffer, offset), counted, (stride, max));
+                // (The clamp bound its own compute pipeline and root.)
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+                unclamped = held.is_none();
+                Some(held.map_or((buffer, offset, None), |(own, at)| (HeldByList::new(&own), at, Some(own))))
             } else {
                 Some((buffer, offset, None))
             };
