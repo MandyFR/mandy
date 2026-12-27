@@ -373,6 +373,10 @@ pub(crate) fn note_input(input: LastInput, why: &'static str) {
     if before != Some(input) {
         #[cfg(windows)]
         leonida_game::prompts::hook::note_switch();
+        #[cfg(windows)]
+        if input != LastInput::KeyboardMouse && matches!(before, None | Some(LastInput::KeyboardMouse)) {
+            mouse::pad_taken_up();
+        }
         if LINES.fetch_add(1, Ordering::Relaxed) < MOST_LINES {
             tracing::info!(from = ?before, to = ?input, why, "prompts: the device in use changed");
         }
@@ -2890,9 +2894,9 @@ mod trainer_chord_tests {
     }
 
     static TRAINER: AtomicBool = AtomicBool::new(false);
-    /// The hub tests share the count of the pad's opens and closes, and the
-    /// trainer switch.
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    /// The hub tests share the count of the pad's opens and closes, the
+    /// trainer switch and the device used last.
+    pub(super) static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
     fn trainer() -> bool {
         TRAINER.load(Ordering::Relaxed)
