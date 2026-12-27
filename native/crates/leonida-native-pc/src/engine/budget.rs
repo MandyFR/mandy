@@ -46,7 +46,7 @@ struct Layout {
 }
 
 impl Layout {
-    fn from_menu(mode: Option<&str>, scale: Option<&str>) -> Self {
+    fn from_words(mode: Option<&str>, scale: Option<&str>) -> Self {
         let mode = match mode {
             Some("enabled") => Mode::Enabled,
             Some("disabled") => Mode::Disabled,
@@ -83,9 +83,23 @@ static WIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 /// The interface's size if it is narrower than 16:9, its width in the upper half.
 static NARROW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// F1 persists changes for the next process. The engine allocates the buffers only once.
-pub(crate) fn configure(mode: Option<&str>, scale: Option<&str>) {
-    LAYOUT.get_or_init(|| Layout::from_menu(mode, scale));
+/// `auto` (by itself), `enabled`: also a picture narrower than 16:9 has an interface of its own shape, `disabled`: always the engine's.
+const MODE: &str = "LEONIDA_NATIVE_INTERFACE_SHAPE";
+/// 80, 100 (by itself) or 120: how large the interface is in percent, where it has a shape of its own.
+const SCALE: &str = "LEONIDA_NATIVE_INTERFACE_SCALE";
+
+/// As the variables have it at the first look: the engine makes its buffers only once.
+fn layout() -> Layout {
+    *LAYOUT.get_or_init(|| {
+        let of = |name: &str, words: &[&str]| {
+            let word = std::env::var(name).ok().map(|word| word.trim().to_ascii_lowercase()).filter(|word| !word.is_empty())?;
+            if !words.contains(&word.as_str()) {
+                tracing::warn!("{name}={word:?} is none of its values: {}", words.join(", "));
+            }
+            Some(word)
+        };
+        Layout::from_words(of(MODE, &["auto", "enabled", "disabled"]).as_deref(), of(SCALE, &["80", "100", "120"]).as_deref())
+    })
 }
 
 /// The interface has the shape of the output, which isn't 16:9.
@@ -100,7 +114,7 @@ pub(crate) fn narrow() -> Option<(u32, u32)> {
 }
 
 pub(crate) fn interface_size(width: u32, height: u32) -> (u32, u32) {
-    LAYOUT.get().copied().unwrap_or_else(|| Layout::from_menu(None, None)).plane(width, height)
+    layout().plane(width, height)
 }
 
 fn bytes_for(width: u32, height: u32, ui: (u32, u32)) -> Option<u32> {
@@ -162,11 +176,11 @@ mod tests {
         assert!(!Mode::Auto.applies(1616, 900));
         assert!(Mode::Auto.applies(1617, 900));
         assert!(!Mode::Auto.applies(u32::MAX, u32::MAX));
-        assert_eq!(Layout::from_menu(Some("disabled"), Some("80")).plane(5120, 1440), INTERFACE);
-        assert_eq!(Layout::from_menu(None, None).plane(5120, 1440), (7680, 2160));
-        assert_eq!(Layout::from_menu(Some("enabled"), Some("80")).plane(5120, 1440), (9600, 2700));
-        assert_eq!(Layout::from_menu(Some("auto"), Some("120")).plane(5120, 1440), (6400, 1800));
-        assert_eq!(Layout::from_menu(Some("?"), Some("0")).plane(1366, 768), INTERFACE);
+        assert_eq!(Layout::from_words(Some("disabled"), Some("80")).plane(5120, 1440), INTERFACE);
+        assert_eq!(Layout::from_words(None, None).plane(5120, 1440), (7680, 2160));
+        assert_eq!(Layout::from_words(Some("enabled"), Some("80")).plane(5120, 1440), (9600, 2700));
+        assert_eq!(Layout::from_words(Some("auto"), Some("120")).plane(5120, 1440), (6400, 1800));
+        assert_eq!(Layout::from_words(Some("?"), Some("0")).plane(1366, 768), INTERFACE);
     }
 
     #[test]
@@ -176,8 +190,8 @@ mod tests {
             assert!([Mode::Auto, Mode::Disabled].iter().all(|&mode| plane(w, h, mode) == INTERFACE));
             assert!(bytes_for(w, h, expected) > bytes(w, h));
         }
-        assert_eq!(Layout::from_menu(Some("enabled"), Some("80")).plane(2560, 1600), (4800, 3000));
-        assert_eq!(Layout::from_menu(Some("enabled"), Some("120")).plane(2560, 1600), (3200, 2000));
+        assert_eq!(Layout::from_words(Some("enabled"), Some("80")).plane(2560, 1600), (4800, 3000));
+        assert_eq!(Layout::from_words(Some("enabled"), Some("120")).plane(2560, 1600), (3200, 2000));
         // A rounded 16:9 is none, and neither is a wide one, or nothing at all.
         for (w, h) in [(1360, 768), (3840, 2160), (0, 0), (0, 1600), (1, u32::MAX)] {
             assert_eq!(plane(w, h, Mode::Enabled), INTERFACE, "{w}x{h}");
