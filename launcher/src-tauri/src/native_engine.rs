@@ -61,10 +61,19 @@ pub fn look(config: &Config, size: impl Fn(&Path) -> u64) -> NativeEngine {
 /// them in [`SHIPPED_IN`]: all of them or none. Told in `log` when they stay there; the next start tries again.
 #[cfg(any(windows, target_os = "linux", test))]
 pub fn settle(dir: &Path, log: &dyn Fn(&str)) {
+    let shipped = dir.join(SHIPPED_IN);
     if !waits(dir) {
+        // What was held as the others went (by an antivirus, for a moment) is in its place too: it goes now, for it would be
+        // taken for an update that left the engine out ([`left_out`]).
+        for file in FILES {
+            if let (Ok(rest), Ok(placed)) = (fs::read(shipped.join(file)), fs::read(dir.join(file)))
+                && rest == placed
+            {
+                let _ = fs::remove_file(shipped.join(file));
+            }
+        }
         return;
     }
-    let shipped = dir.join(SHIPPED_IN);
     let placed = crate::updater::ensure_game_closed(dir).and_then(|()| {
         let read = |file: &&str| Ok((PathBuf::from(file), fs::read(shipped.join(file))?));
         crate::replace::replace_all(dir, &FILES.iter().map(read).collect::<anyhow::Result<Vec<_>>>()?, |_, _| {})
@@ -293,6 +302,14 @@ mod tests {
         assert!(!at("scripts/native").exists());
         assert!(at("scripts/mine.ps1").is_file());
         assert!(is_there(&at("leonida.exe")) == cfg!(any(windows, target_os = "linux")));
+        // One that was held as the others went is no engine left out; one of another kind is.
+        write(&format!("scripts/{}", FILES[2]), "new");
+        write(&format!("scripts/{}", FILES[3]), "newer");
+        settled();
+        assert!(!at(&format!("scripts/{}", FILES[2])).exists() && left_out(dir.path()));
+        write(&format!("scripts/{}", FILES[3]), "new");
+        settled();
+        assert!(is_there(&at("leonida.exe")) == cfg!(any(windows, target_os = "linux")) && !left_out(dir.path()));
         write(crate::updater::LEFT_OUT, "why");
         assert!(!is_there(&at("leonida.exe")));
     }
