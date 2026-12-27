@@ -14,7 +14,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 
 use crate::system::{self, Game};
-use crate::{engine, panels, player, render, rows, scale, scene, session, settings, title};
+use crate::{benchmark, engine, panels, player, render, rows, scale, scene, session, settings, title};
 
 /// The player's settings for this engine, beside the other one's: that one has its own, and neither writes into the other's.
 const SETTINGS: &str = "native-settings.ini";
@@ -169,6 +169,8 @@ fn set_up() -> Result<Option<usize>, String> {
         return Ok(None);
     }
     tracing::info!("the PC: {}", panels::pc());
+    // (Early: its runner waits a minute and a half for the word that it is loaded.)
+    let benchmark = benchmark::load()?;
     at.own = player::begins(&at.data);
     render::begins_again(&places);
     render::streamline::remembers_in(&places.pipelines);
@@ -225,6 +227,10 @@ fn set_up() -> Result<Option<usize>, String> {
     system::census::install(&programs)?;
     // SAFETY: as above; all of ours is in place.
     unsafe { leonida_native_usual::mods::begin(base, image.info().size_of_image as usize) };
+    if let Some(benchmark) = &benchmark {
+        // SAFETY: as above.
+        unsafe { benchmark.title_mapped(base, image.info().size_of_image as usize, &at.game.join(title::PROGRAM)) }?;
+    }
     system::file_reads::look();
     tracing::info!("everything is in place; the game begins");
     leonida_native_core::logging::write_behind();
