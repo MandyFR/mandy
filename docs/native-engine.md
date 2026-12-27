@@ -89,6 +89,12 @@ Further changes of this engine's own to the game, each with a switch that leaves
 | `LEONIDA_NATIVE_QUEUE_PUT_YIELD=0` | a thread that waits for its turn at one of the game's queues lets others go first instead of keeping its processor busy |
 | `LEONIDA_NATIVE_ONE_HAND=0` | one thread at a time brings an animated object up to date |
 | `LEONIDA_NATIVE_RENDER_AMD_FIRST=0` | with one of AMD's cards what is missing is compiled before the game opens the card: AMD's driver keeps nothing of it otherwise |
+| `LEONIDA_NATIVE_OBJECT_ROOM=0` | room for 3,000 of the world's objects in full and for 60,000 things by name; the game has 1,500 and 40,000, and ends itself when they are used up |
+| `LEONIDA_NATIVE_HOST_CACHE=0`, `=<MiB>` | textures that leave a full card wait half a minute in the PC's memory, a quarter of it at the most |
+| `LEONIDA_NATIVE_FETCH_BACK=0` | textures Windows moved out of the card's memory are laid into it again when there is room |
+| `LEONIDA_NATIVE_OVER_GOES_FIRST=0` | pictures a frame no longer uses leave a full card before its textures do |
+| `LEONIDA_NATIVE_DRAW_AT_ONCE=0` | what is drawn for the first time is there at once, not a frame or a few later |
+| `LEONIDA_NATIVE_FAST_SIM=1` | a trial, off by itself: what is far or unseen is simulated less often |
 
 Mods are looked for in the same folders. Lua mods have all they have with the usual engine ([lua-modding.md](lua-modding.md)).
 `.dll` and `.asi` files are loaded once this engine is in place. One that changes a function of the game's which this engine does itself has no effect there: the log
