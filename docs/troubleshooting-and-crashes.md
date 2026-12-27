@@ -158,6 +158,11 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Exact Cause:** The game's own code reads through something that is not there: a script lets go of two handles it was started without, or a search among entities meets one without a model. Why they are missing is not known.
 - **Fix:** Since Leonida 2.2.0 both go on as the game does when there is nothing (`LEONIDA_SCRIPT_GUARD`, on). `play.log` says `script guard: went on past ...` when it happens. If a mission then stays stuck, load your save from before it and tell us, with `play.log` and `last-steps.txt`.
 
+### `+0x19bb7f5` — Crash While Playing in the City
+- **Seen on:** an RTX 4080 SUPER, once, with `0xC0000005` reading `0x9c`.
+- **Exact Cause:** The game asks twice in a row for a part of an object and looks whether there is one the first time alone. The second time it was gone.
+- **Fix:** It goes on as the game does when there is none (`LEONIDA_SCRIPT_GUARD`, on, after Mandy 2.2.2). `play.log` says `script guard: went on past ...` when it happens.
+
 ### `+0x3de5cea` or `+0x3de39f1` — Crashes in a Mission's Script
 - **Seen on:** any card, with `0xC0000005`. `+0x3de5cea` reads `0x0`; `+0x3de39f1` reads `0x8`, once before the world was there.
 - **Exact Cause:** The game's script interpreter calls a method of an object that is gone, or reads an entry of a list that is not there, and looks for neither.

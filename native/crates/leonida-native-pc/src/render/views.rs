@@ -387,6 +387,39 @@ pub(crate) enum RawView {
     Other,
 }
 
+/// Places that borrow another's slot while their own shows a texture that lists may read yet.
+#[derive(Default)]
+struct Vacant {
+    /// By the frame since which they borrow. One that had a view of its own again meanwhile stands here twice.
+    queue: VecDeque<(u64, u32)>,
+    /// The frame that counts for each of them.
+    since: HashMap<u32, u64>,
+}
+
+impl Vacant {
+    /// `place` borrows from frame `now` on; `had_its_own`: until then lists were given its own slot.
+    fn add(&mut self, place: u32, now: u64, had_its_own: bool) {
+        // (One that goes from lender to lender is not read since the first of them.)
+        if had_its_own || !self.since.contains_key(&place) {
+            self.since.insert(place, now);
+            self.queue.push_back((now, place));
+        }
+    }
+
+    /// Those whose own slot no list reads any more in frame `now`.
+    fn done(&mut self, now: u64) -> Vec<u32> {
+        let mut done = Vec::new();
+        while let Some(&(since, place)) = self.queue.front().filter(|(since, _)| since + FRAMES <= now) {
+            self.queue.pop_front();
+            if self.since.get(&place) == Some(&since) {
+                self.since.remove(&place);
+                done.push(place);
+            }
+        }
+        done
+    }
+}
+
 /// See the module.
 pub(crate) struct Views {
     device: ID3D12Device,
@@ -404,7 +437,7 @@ pub(crate) struct Views {
     /// The texture whose view stands in a persistent slot, by its interface's address (0: none), whether the slot keeps it or not.
     stands_in: Box<[AtomicUsize]>,
     /// Places that borrow another's slot, whose own shows a texture yet, and since which frame.
-    vacant: Mutex<VecDeque<(u64, u32)>>,
+    vacant: Mutex<Vacant>,
     /// The word that stands for the slot's constants by a short address (0: there is none).
     short_of: Box<[AtomicU32]>,
     /// The card's address of the first byte of a slot's buffer view or constants (0: it shows none).
@@ -929,6 +962,7 @@ impl Views {
             && let Some(lender) = records::origin(&w)
         {
             let making = self.places.making(place);
+            let had_its_own = self.of(place) == place;
             if let Some(anew) = self.places.borrow(place, lender, records::sum(&w)) {
                 self.counts.same.fetch_add(1, Relaxed);
                 if anew {
@@ -939,7 +973,7 @@ impl Views {
                     if self.of(place) != place {
                         if self.keeps[place as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()).contains_key(&place) {
                             // Programs find the slot by its number too. So it keeps its texture until it is emptied, when no list reads it ([`Self::vacate`]).
-                            self.vacant.lock().unwrap_or_else(|e| e.into_inner()).push_back((self.frame.load(Relaxed), place));
+                            self.vacant.lock().unwrap_or_else(|e| e.into_inner()).add(place, self.frame.load(Relaxed), had_its_own);
                         } else {
                             self.turn(place, None);
                         }
@@ -958,20 +992,19 @@ impl Views {
 
     /// The own slots of places that have borrowed another's for [`FRAMES`] show nothing from now on, and their textures go.
     fn vacate(&self, now: u64) {
-        let mut done = Vec::new();
-        {
-            let mut vacant = self.vacant.lock().unwrap_or_else(|e| e.into_inner());
-            while vacant.front().is_some_and(|(since, _)| since + FRAMES <= now) {
-                done.extend(vacant.pop_front().map(|(_, place)| place));
-            }
-        }
-        for place in done {
-            let _making = self.places.making(place);
-            if self.of(place) != place {
-                self.turn(place, None);
-                self.null(place, 4);
-                self.counts.vacated.fetch_add(1, Relaxed);
-            }
+        let done = self.vacant.lock().unwrap_or_else(|e| e.into_inner()).done(now);
+        done.into_iter().for_each(|place| self.empty(place));
+    }
+
+    /// The own slot of `place`, whose time has come ([`Vacant::done`]), shows nothing any more.
+    fn empty(&self, place: u32) {
+        let _making = self.places.making(place);
+        // (Until this had it, the engine may have given the place a view of its own, which lists read, and had it borrow again: it has a new time then.)
+        let anew = self.vacant.lock().unwrap_or_else(|e| e.into_inner()).since.contains_key(&place);
+        if self.of(place) != place && !anew {
+            self.turn(place, None);
+            self.null(place, 4);
+            self.counts.vacated.fetch_add(1, Relaxed);
         }
     }
 
@@ -1994,6 +2027,25 @@ mod tests {
 
     const NOTHING: Says = Says::Constant { address: 0, size: 0 };
 
+    /// Its own slot is emptied [`FRAMES`] after lists were given it last, whatever the place did before that.
+    #[test]
+    fn a_place_that_had_its_own_view_again_is_emptied_by_its_last_borrowing() {
+        let mut vacant = Vacant::default();
+        vacant.add(5, 10, true);
+        // A view of its own at 12, and borrowed again at 14.
+        vacant.add(5, 14, true);
+        assert_eq!(vacant.done(10 + FRAMES), [0u32; 0], "lists of frame 13 read the slot yet");
+        assert_eq!(vacant.done(14 + FRAMES), [5]);
+        // From lender to lender, never its own in between: the first counts, or one that does so all the time would keep its texture for good.
+        vacant.add(6, 20, true);
+        (21..21 + FRAMES).for_each(|now| vacant.add(6, now, false));
+        assert_eq!(vacant.done(20 + FRAMES), [6]);
+        // One nobody saw begin is emptied all the same, and each of them once.
+        vacant.add(7, 40, false);
+        assert_eq!((vacant.done(40 + FRAMES), vacant.done(100)), (vec![7], vec![]));
+        assert!(vacant.queue.is_empty() && vacant.since.is_empty());
+    }
+
     #[test]
     fn blocks_go_round_and_say_when_they_are_too_few() {
         let b = Blocks::new(4);
@@ -2604,6 +2656,31 @@ mod tests {
             assert_eq!((v.of(5030), holders()), (103, before + 1));
             (0..=2 * FRAMES).for_each(|_| v.frame());
             assert_eq!((holders(), v.stands_in[5030].load(Relaxed), v.counts.vacated.load(Relaxed)), (before, 0, 1));
+            // One that borrows, has a view of its own again and borrows once more keeps it for the lists that were given it in between.
+            let own = |n: u32| {
+                buffer(5032, n);
+                v.record(5032, at(5032));
+                v.own(5032, object, &shape, None, false);
+            };
+            let borrows = || {
+                copy(103, 5032);
+                v.entry(5032, at(5032));
+                assert_eq!(v.of(5032), 103);
+            };
+            own(32);
+            borrows();
+            (0..2).for_each(|_| v.frame());
+            own(33);
+            assert_eq!(v.of(5032), 5032);
+            (0..2).for_each(|_| v.frame());
+            borrows();
+            (0..FRAMES - 1).for_each(|_| v.frame());
+            assert_eq!((v.is_stale(5032), v.counts.vacated.load(Relaxed)), (false, 1), "emptied by the first borrowing");
+            // (Whoever empties it may have been about to since before it borrowed again.)
+            v.empty(5032);
+            assert_eq!((v.stands_in[5032].load(Relaxed) != 0, v.counts.vacated.load(Relaxed)), (true, 1));
+            v.frame();
+            assert_eq!((v.stands_in[5032].load(Relaxed), v.counts.vacated.load(Relaxed)), (0, 2));
             // Were one to lose its texture any other way, it is found.
             v.own(5031, object, &shape, None, false);
             assert!(!v.is_stale(5031));
@@ -2622,7 +2699,7 @@ mod tests {
             assert_eq!((v.of(5002), v.va(5002)), (5002, space.va(address + 512)));
         }
         let c = &v.counts;
-        assert_eq!((c.entries.load(Relaxed), c.same.load(Relaxed), c.no_room.load(Relaxed)), (12, 5, 0));
+        assert_eq!((c.entries.load(Relaxed), c.same.load(Relaxed), c.no_room.load(Relaxed)), (14, 7, 0));
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
     }

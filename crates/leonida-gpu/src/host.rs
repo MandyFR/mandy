@@ -4809,7 +4809,8 @@ fn card_line(name: &str, vendor: u32, device: u32, driver: Option<u64>, own_mb: 
 fn say_card(adapter: Option<&IDXGIAdapter3>) {
     // SAFETY: plain queries of a live adapter that fill our structures.
     let line = adapter.and_then(|adapter| unsafe {
-        let desc = adapter.GetDesc1().ok()?;
+        // (A report names the card that is there; that a tool has it as another is said once, beside it.)
+        let desc = crate::real_card::of(adapter.GetDesc1().ok()?);
         let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         let name = String::from_utf16_lossy(&desc.Description[..end]);
         let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64);
@@ -18354,7 +18355,19 @@ impl Meter {
             spent as f64 * 100.0 / f64::from(1u32 << 27),
         );
         {
-            let n = CLAMP_NOTES.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+            let all = CLAMP_NOTES.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+            if all[0] > 0 && crate::indirect::mesh_records_bound() {
+                static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if TOLD.fetch_add(1, Ordering::Relaxed) < 20 {
+                    tracing::warn!(
+                        changed = all[0],
+                        records = all[1],
+                        largest_kept = mesh_largest,
+                        "indirect records that asked for more than a card may be given were held back (LEONIDA_MESH_RECORDS_BOUND)"
+                    );
+                }
+            }
+            let n = all.map(|n| n as f64 / frames);
             tracing::debug!(
                 "indirect records the clamp bounded per frame: for their own execution {:.1}, the counts of {:.2} of them \
                  changed (bounds or budget)",

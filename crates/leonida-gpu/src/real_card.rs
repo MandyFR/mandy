@@ -19,7 +19,11 @@ pub fn note() {
         // SAFETY: plain queries of a factory and of its adapters.
         let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() };
         let each = |factory: IDXGIFactory1| (0..32).map_while(move |n| unsafe { factory.EnumAdapters1(n) }.ok());
-        factory.into_iter().flat_map(each).filter_map(|adapter| unsafe { adapter.GetDesc1() }.ok()).collect()
+        let cards: Vec<_> = factory.into_iter().flat_map(each).filter_map(|adapter| unsafe { adapter.GetDesc1() }.ok()).collect();
+        if cards.is_empty() {
+            println!("card           Windows named none at the start: a tool that has it as another is not noticed");
+        }
+        cards
     });
 }
 
