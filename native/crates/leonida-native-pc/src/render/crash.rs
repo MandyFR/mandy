@@ -1,6 +1,6 @@
 //! What is known of a card that stopped answering: why, and with `LEONIDA_NATIVE_D3D12_DRED=1` the address it could not read, what lies there, and what
 //! it was at. (`LEONIDA_NATIVE_D3D12_DRED=faults`: the address alone, which costs next to nothing. `0`: nothing of it.) Without that variable the record is
-//! on in the few starts after the card was lost (`settings::watch_next_starts`): a card that stops often stops again, and the log then says where.
+//! on in the one start after the card was lost (`settings::watch_next_start`): a card that stops often stops again, and the log then says where.
 //!
 //! The runtime then keeps the kinds of the commands of each list and how many of them the card has finished, but not whose they are. So each
 //! piece of our work has a marker in front of it, and what the markers stand for is kept here: the n-th marker in what the runtime kept of a
@@ -220,7 +220,7 @@ pub(crate) fn told(device: &ID3D12Device) -> String {
     // SAFETY: a plain query.
     let Err(why) = (unsafe { device.GetDeviceRemovedReason() }) else { return known(device) };
     SAID.get_or_init(|| {
-        crate::settings::watch_next_starts();
+        crate::settings::watch_next_start();
         let known = known(device);
         let options = to_blame(&known);
         if !options.is_empty() {
