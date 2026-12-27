@@ -10,7 +10,7 @@ A="$T/a home"; H="$A/Library/Application Support/Mandy"; G="$A/the game's files"
 mkdir -p "$H/prefix/drive_c/windows/system32" "$G" "$P/native" "$W/bin" "$W/lib/external/D3DMetal.framework" "$BIN"
 : > "$G/game_scarlett_master.exe"; : > "$P/leonida.exe"; : > "$P/native/leonida-native.exe"
 printf compiler > "$H/prefix/drive_c/windows/system32/d3dcompiler_47.dll"; SUM=$(printf compiler | shasum -a 256 | cut -d' ' -f1)
-printf '#!/bin/bash\necho "== $*" >> "$SAID"\nexit ${FAKE_EXIT:-0}\n' > "$W/bin/wine"
+printf '#!/bin/bash\necho "== $*" >> "$SAID"\necho "shows=$MANDY_LAUNCHER" >> "$SAID"\nsleep ${FAKE_TAKES:-0}\nexit ${FAKE_EXIT:-0}\n' > "$W/bin/wine"
 # (Answers a question for a folder with ANSWER, or as somebody who gives up; writes down all it was asked and told.)
 printf '#!/bin/bash\necho "$*" >> "$ASKED"\ncase "$*" in *"choose folder"*) [ -n "$ANSWER" ] || exit 1; echo "$ANSWER";; esac\n' > "$BIN/osascript"
 chmod +x "$W/bin/wine" "$BIN/osascript"
@@ -35,7 +35,10 @@ ok "$(cat "$A/said")" "" "somebody who gives up starts nothing"; ok "$CODE" 0 "a
 mkdir -p "$A/empty"; start ANSWER="$A/empty/"
 has "$(cat "$A/asked")" "game_scarlett_master.exe" "a folder without the game: it is said"
 ok "$(cat "$H/mandy.conf" 2>/dev/null | grep -c MANDY_GAME_DIR)" 0 "and not kept"
-echo "MANDY_GAME_DIR=$G" > "$H/mandy.conf"; mv "$P/leonida.exe" "$P/away"; start
+echo "MANDY_GAME_DIR=$G" > "$H/mandy.conf"; start FAKE_TAKES=1
+has "$(cat "$A/said")" "shows=1" "Mandy is asked to say how far it is"
+has "$(cat "$A/asked")" "progress.js $H/logs/mandy.log" "and a window follows that log"
+mv "$P/leonida.exe" "$P/away"; start
 has "$(cat "$A/asked")" "leonida.exe" "what is missing is said in a window"; ok "$(cat "$A/said")" "" "and nothing is started"
 mv "$P/away" "$P/leonida.exe"; start FAKE_EXIT=9
 has "$(cat "$A/asked")" "mandy.log" "a game that ends badly: the window names the log"

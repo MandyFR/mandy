@@ -12,7 +12,7 @@ done
 version=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$ROOT/launcher/src-tauri/tauri.conf.json" | head -1)
 
 rm -rf "$app"; mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "$HERE/mandy.sh" "$app/Contents/Resources/mandy.sh"
+cp "$HERE/mandy.sh" "$HERE/progress.js" "$app/Contents/Resources/"
 printf 'MANDY_PROGRAM=%s\nWINE=%s\n' "$(cd "$program" && pwd)" "$wine" > "$app/Contents/Resources/made-for"
 
 set="$(mktemp -d)/Mandy.iconset"; mkdir "$set"
@@ -56,6 +56,9 @@ if [ -z "$MANDY_GAME_DIR" ] && ! grep -q '^MANDY_GAME_DIR=' "$conf" 2>/dev/null;
   echo "MANDY_GAME_DIR=$at" >> "$conf"
 fi
 said=$(bash "$HERE/mandy.sh" check 2>&1) || { tell "$said"; exit 2; }
+# (A first start takes minutes before the game has a window: this one says how far it is.)
+export MANDY_LAUNCHER=1
+osascript -l JavaScript "$HERE/progress.js" "$MANDY_HOME/logs/mandy.log" $$ > /dev/null 2>&1 &
 said=$(bash "$HERE/mandy.sh" play 2>&1); code=$?
 [ $code = 0 ] || tell "$said"
 exit $code
