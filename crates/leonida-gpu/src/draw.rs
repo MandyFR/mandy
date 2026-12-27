@@ -9674,6 +9674,11 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         let (_own, copy, unclamped) = _own;
+        // (Alone for a lost card's report, `crate::meshfence`.)
+        let alone = kind == MESH && crate::meshfence::alone(|| crate::pipeline::hashes(self.pipeline as This));
+        if alone {
+            crate::meshfence::barrier(list);
+        }
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
@@ -9748,6 +9753,9 @@ impl State {
                 )
             }
         };
+        if alone {
+            crate::meshfence::barrier(list);
+        }
         // (`crate::barriers::twins`: the title's draws write no texture its barriers left for reads)
         if held {
             list.list.twins_held_on();

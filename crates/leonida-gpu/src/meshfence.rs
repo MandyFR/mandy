@@ -4,7 +4,7 @@
 //! (`crate::host` `in_flight` with `LEONIDA_D3D12_DRED=1`, `crate::standing` with the card's marks) can only name the run, or
 //! the last program the card's front end came to. With a barrier ahead of each draw and one behind it the run is that draw.
 //!
-//! `LEONIDA_MESH_FENCE=1` does it to every direct mesh draw, `=<hash>[,...]` to those of the programs named (any stage's hash):
+//! `LEONIDA_MESH_FENCE=1` does it to every mesh draw and every indirect call of them, `=<hash>[,...]` to those of the programs named (any stage's hash):
 //! the ones a first report gave. For a try after a loss: the card waits at each of them, and nobody plays with it. Off, a
 //! mesh draw asks one word.
 // Adapted from a GPL-3.0-or-later port (docs/credits.md).
@@ -63,7 +63,7 @@ fn asked() -> &'static Fence {
 /// Mesh draws run alone since the last line.
 static ALONE: AtomicU64 = AtomicU64::new(0);
 
-/// Whether a direct mesh draw of a pipeline of `programs` runs alone: its caller records [`barrier`] ahead of all that it
+/// Whether a mesh draw, or an indirect call of them, with a pipeline of `programs` runs alone: its caller records [`barrier`] ahead of all that it
 /// records for the draw, and behind the draw.
 #[inline]
 pub(crate) fn alone<'a, I: Iterator<Item = &'a str>>(programs: impl FnOnce() -> I) -> bool {
@@ -126,16 +126,22 @@ mod tests {
         assert!(!Fence::Off.takes(|| -> std::iter::Empty<&str> { panic!("nothing is asked while it is off") }));
     }
 
-    /// One barrier ahead of the number the card writes for the program and of the draw's marker, one behind the draw.
+    /// One barrier ahead of the number the card writes for the program and of the draw's marker, one behind the draw: around a
+    /// direct draw and around an indirect call.
     #[test]
     fn the_barriers_go_around_the_draw() {
         let text = include_str!("draw.rs").replace("\r\n", "\n");
-        let (_, rest) = text.split_once("pub(crate) fn dispatch_mesh(").expect("the function");
-        let body = rest.split_once("\n    fn roots_ref(").expect("its end").0;
-        let at = |what: &str| body.find(what).unwrap_or_else(|| panic!("`{what}`"));
-        const BARRIER: &str = "crate::meshfence::barrier(list)";
-        assert_eq!(body.matches(BARRIER).count(), 2);
-        assert!(at(BARRIER) < at("self.prepare_for("));
-        assert!(at("DispatchMesh(x, 1, 1)") < body.rfind(BARRIER).unwrap());
+        for (from, to, draw) in [
+            ("pub(crate) fn dispatch_mesh(", "\n    fn roots_ref(", "DispatchMesh(x, 1, 1)"),
+            ("pub(crate) fn execute_indirect(", "\n/// The thread groups that hold `threads`", "ExecuteIndirect(\n"),
+        ] {
+            let (_, rest) = text.split_once(from).expect("the function");
+            let body = rest.split_once(to).expect("its end").0;
+            let at = |what: &str| body.find(what).unwrap_or_else(|| panic!("`{what}`"));
+            const BARRIER: &str = "crate::meshfence::barrier(list)";
+            assert_eq!(body.matches(BARRIER).count(), 2, "{from}");
+            assert!(at(BARRIER) < at("self.prepare_for("), "{from}");
+            assert!(at(draw) < body.rfind(BARRIER).unwrap(), "{from}");
+        }
     }
 }
