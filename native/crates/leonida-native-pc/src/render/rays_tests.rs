@@ -95,6 +95,11 @@ fn what_is_kept_beside_a_structure_follows_it() {
     assert!(r.piece(stretch + 1536, 1024));
     assert_eq!((place(stretch), place(stretch + 1024)), (UNKEPT, NOWHERE));
     assert_eq!(r.built(0x1230_0000, is, 100, false), NOWHERE, "memory of somebody else");
+    // A structure of instances has something kept beside it, but is no instance of another: the list, which is for those, says there is none. (An
+    // old instance may name memory that such a structure has now.)
+    let top = r.take(4096).unwrap();
+    let kept = r.built(top, is, 40, true);
+    assert_eq!((r.beside(top), place(top)), (Some(kept.into()), NOWHERE));
 }
 
 #[test]
@@ -274,6 +279,7 @@ fn a_card_without_rays_has_room_for_what_nobody_builds() {
         let sizes = r.sizes(&Inputs::new(BOTTOM, 0, 1, 0), &all);
         assert!(sizes[0] > 0 && (tier != 0 || sizes == [NOBODY; 3]), "tier {tier}: {sizes:?}");
         assert!(r.given_back(at, ""));
+        assert!(r.structures.bytes().1 <= 4 << 20, "tier {tier}: no more memory than there is room for these few: {}", r.line());
     }
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));

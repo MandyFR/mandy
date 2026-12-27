@@ -72,12 +72,44 @@ fn values(code: &[u8], part: &[u8; 4]) -> Result<Vec<Value>, String> {
     read(code, part).ok_or_else(|| format!("a program whose {} part does not read", String::from_utf8_lossy(part)))
 }
 
+/// The most a mesh program may hand on to Metal (a Mac), in bytes as [`mesh_bytes`] counts them.
+pub const METAL_MOST: u32 = 32 << 10;
+
+/// What the mesh program in container `code` hands on at the most, in bytes as Metal lays it out; none: the container does not read. (D3D12 has the
+/// same limit and counts less: four bytes a component. The rule is WinMac's, which measured it: docs/credits.md.)
+pub fn mesh_bytes(code: &[u8]) -> Option<u32> {
+    let counts = word(part(code, b"PSV0")?, 16)?;
+    let [corner, triangle] = [b"OSG1", b"PSG1"].map(|name| read(code, name).map(|values| laid_out(&values)));
+    Some(corner? * (counts & 0xffff).next_multiple_of(4) + triangle? * (counts >> 16))
+}
+
+/// Why Metal makes nothing of the mesh program in container `code`; none: it is not for its size. D3DMetal says it made the pipeline all the same, and
+/// lists that draw with such a one may never come to an end on the card.
+pub fn too_much_for_metal(code: &[u8]) -> Option<String> {
+    let bytes = mesh_bytes(code).filter(|&bytes| bytes > METAL_MOST)?;
+    Some(format!("Metal takes no mesh program that hands on more than {METAL_MOST} bytes, and this one hands on {bytes}"))
+}
+
+/// The bytes of one corner, or triangle, with these values: the place first, 16 more where there are clip distances, then each value but the place in
+/// the order they stand in, four bytes a component, at a multiple of its own size.
+fn laid_out(values: &[Value]) -> u32 {
+    const PLACE: u32 = 1;
+    const CLIP: u32 = 2;
+    let there = || values.iter().filter(|v| v.row != u32::MAX);
+    let first = 16 * [PLACE, CLIP].into_iter().filter(|&system| there().any(|v| v.system == system)).count() as u32;
+    there().filter(|v| v.system != PLACE).fold(first, |at, v| {
+        let size = 4 * v.columns.count_ones().max(1);
+        at.next_multiple_of(size) + size
+    })
+}
+
+fn word(data: &[u8], at: usize) -> Option<u32> {
+    data.get(at..at.checked_add(4)?)?.try_into().ok().map(u32::from_le_bytes)
+}
+
 /// The container: `DXBC`, 16 bytes, two words, the number of its parts and where each lies; a part is its name, its length and that many
-/// bytes. A signature part: the number of values, where they start, and 32 bytes for each; the names stand behind them.
-fn read(code: &[u8], part: &[u8; 4]) -> Option<Vec<Value>> {
-    fn word(data: &[u8], at: usize) -> Option<u32> {
-        data.get(at..at.checked_add(4)?)?.try_into().ok().map(u32::from_le_bytes)
-    }
+/// bytes. One it has not is empty.
+fn part<'a>(code: &'a [u8], part: &[u8; 4]) -> Option<&'a [u8]> {
     if !code.starts_with(b"DXBC") {
         return None;
     }
@@ -90,6 +122,12 @@ fn read(code: &[u8], part: &[u8; 4]) -> Option<Vec<Value>> {
             found = code.get(at + 8..(at + 8).checked_add(len)?)?;
         }
     }
+    Some(found)
+}
+
+/// A signature part: the number of values, where they start, and 32 bytes for each; the names stand behind them.
+fn read(code: &[u8], name: &[u8; 4]) -> Option<Vec<Value>> {
+    let found = part(code, name)?;
     // (A program that hands on or takes nothing may have no such part.)
     if found.is_empty() {
         return Some(Vec::new());
@@ -123,6 +161,27 @@ mod tests {
 
     /// A container with these values in one part, behind another part.
     fn container(part: &[u8; 4], values: &[Value]) -> Vec<u8> {
+        parts(&[(b"OTHR", b"abcd".to_vec()), (part, signature(values))])
+    }
+
+    fn parts(all: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let mut out = b"DXBC".to_vec();
+        out.extend([0; 20]);
+        let mut at = 32 + 4 * all.len();
+        out.extend([0, all.len() as u32].iter().flat_map(|w| w.to_le_bytes()));
+        for (_, body) in all {
+            out.extend((at as u32).to_le_bytes());
+            at += 8 + body.len();
+        }
+        for (name, body) in all {
+            out.extend(*name);
+            out.extend((body.len() as u32).to_le_bytes());
+            out.extend(body);
+        }
+        out
+    }
+
+    fn signature(values: &[Value]) -> Vec<u8> {
         let mut names = Vec::new();
         let mut body: Vec<u8> = [values.len() as u32, 8].iter().flat_map(|w| w.to_le_bytes()).collect();
         for v in values {
@@ -131,14 +190,52 @@ mod tests {
             body.extend([0, at as u32, v.index, v.system, v.kind, v.row, u32::from(v.columns), v.precision].iter().flat_map(|w| w.to_le_bytes()));
         }
         body.extend(names);
-        let mut out = b"DXBC".to_vec();
-        out.extend([0; 20]);
-        out.extend([0u32, 2, 40, 52].iter().flat_map(|w| w.to_le_bytes()));
-        out.extend(b"OTHR\x04\0\0\0abcd");
-        out.extend(part);
-        out.extend((body.len() as u32).to_le_bytes());
-        out.extend(body);
-        out
+        body
+    }
+
+    /// What Metal said itself of programs with such values, by WinMac's measurements (`mesh_size.rs`: docs/credits.md). P: the place, C: clip
+    /// distances, K: cull distances, a number: a value of so many components.
+    #[test]
+    fn a_mesh_programs_values_are_counted_as_metal_lays_them_out() {
+        let of = |what: &str| -> Vec<Value> {
+            let one = |(row, word): (usize, &str)| {
+                let (system, n) = match word.split_at(1) {
+                    ("P", _) => (1, 4),
+                    ("C", n) => (2, n.parse().unwrap()),
+                    ("K", n) => (3, n.parse().unwrap()),
+                    _ => (0, word.parse().unwrap()),
+                };
+                Value { system, ..value("v", row as u32, row as u32, (1u16 << n) as u8 - 1) }
+            };
+            what.split_whitespace().enumerate().map(one).collect()
+        };
+        let mesh = |corner: &str, triangle: &str, corners: u16, triangles: u16| {
+            let mut counts = [16u32, 0, 0, 0].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+            counts.extend([corners, triangles].iter().flat_map(|n| n.to_le_bytes()));
+            parts(&[(b"OSG1", signature(&of(corner))), (b"PSG1", signature(&of(triangle))), (b"PSV0", counts)])
+        };
+        for (corner, bytes) in [
+            ("P", 16), ("P 1", 20), ("P 3", 36), ("P 3 4", 64), ("P 4 3", 48), ("P 1 4 1 4", 80), ("4 P 3", 48), ("P 2 1", 28), ("P 1 2", 32),
+            ("P C1", 36), ("P C4 4", 64), ("P 4 4 4 4 C4", 112), ("P K1 4 4 4 4", 96), ("P C4 K4 4 4 4 4", 128),
+        ] {
+            assert_eq!(mesh_bytes(&mesh(corner, "", 4, 0)), Some(4 * bytes), "{corner}");
+        }
+        for (triangle, bytes) in [("4", 16), ("3", 12), ("3 4", 32), ("1", 4)] {
+            assert_eq!(mesh_bytes(&mesh("P 4", triangle, 4, 5)), Some(4 * 32 + 5 * bytes), "{triangle}");
+        }
+        // Corners are rounded up to four, triangles are not; and all of Metal's 32 KB may be used.
+        assert_eq!(mesh_bytes(&mesh("P 4", "1", 125, 3)), Some(128 * 32 + 3 * 4));
+        let most = mesh("P 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4", "", 128, 1);
+        assert_eq!((mesh_bytes(&most), too_much_for_metal(&most)), (Some(METAL_MOST), None));
+        assert!(too_much_for_metal(&mesh("P 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4", "1", 128, 1)).unwrap().ends_with("hands on 32772"));
+        // A value without a row is none.
+        let mut gone = of("P 4");
+        gone[1].row = u32::MAX;
+        assert_eq!(laid_out(&gone), 16);
+        let whole = mesh("P 3 4", "1", 64, 64);
+        for n in 0..whole.len() {
+            assert_eq!(mesh_bytes(&whole[..n]), None, "cut at {n}");
+        }
     }
 
     #[test]

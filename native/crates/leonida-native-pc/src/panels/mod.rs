@@ -18,7 +18,7 @@ mod specs;
 mod trainer;
 pub(crate) mod waiting;
 
-pub(crate) use pc::{on_wine, windows_build};
+pub(crate) use pc::{on_mac, on_wine, windows_build};
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};

@@ -113,8 +113,13 @@ fn how_far_the_card_has_come_can_be_said() {
     assert_eq!(b.s.how_far(), "the card is there, and its queues have come to signal 1 of 1; 0 of 0; 0 of 0; 0 of 0; 0 of 0");
     // The second of them waits for a word that nobody writes.
     let never = AtomicU64::new(0);
-    b.s.go(1, vec![Order::Wait { address: never.as_ptr() as u64, value: 1 }, b.copy(true, 0, 1)]);
+    let stuck = b.copy(true, 0, 1);
+    let Order::Run(open) = &stuck else { unreachable!() };
+    let list = open.list.as_raw() as usize;
+    b.s.go(1, vec![Order::Wait { address: never.as_ptr() as u64, value: 1 }, stuck]);
     b.s.signal(1, &done, 2);
+    // What it is at is in the lists up to its next signal.
+    assert_eq!([0, 1].map(|which| b.s.at_work(&b.s.cards[which])), [vec![], vec![list]]);
     let held = lock(&b.s.cards[2].going);
     assert_eq!(b.s.how_far(), "the card is there, and its queues have come to signal 1 of 1; 0 of 1; 0, and somebody is just handing it work; 0 of 0; 0 of 0");
     drop(held);

@@ -8,6 +8,10 @@
 //!
 //! How much an indirect draw is of stands in the card's memory, and goes with it. The engine's records hold all ones where nothing was written yet, and
 //! a card may be at such a draw for ever. So just before it the card copies the numbers into memory of this process, which stays ([`sized`]).
+//!
+//! On a Mac the runtime keeps no commands, and a card that calculates for ever is not taken away: it goes on, and nothing says at what. There the card
+//! itself writes down what it comes to ([`steps`]), and a game that stands still says where that ends ([`where_it_is`]).
+//! `LEONIDA_NATIVE_D3D12_DRED=draws`: in front of every indirect draw too, which is slow.
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -72,6 +76,18 @@ fn wanted(said: Option<&str>, after_loss: bool) -> [bool; 2] {
     }
 }
 
+/// Whether the card is to write down which piece of work it comes to: where the runtime keeps nothing of that (D3DMetal).
+pub(super) fn steps() -> bool {
+    static STEPS: OnceLock<bool> = OnceLock::new();
+    *STEPS.get_or_init(|| on() && crate::panels::on_mac())
+}
+
+/// Whether it does so in front of every indirect draw. (Each such copy ends a pass of the Mac's card and begins another.)
+fn each_draw() -> bool {
+    static EACH: OnceLock<bool> = OnceLock::new();
+    *EACH.get_or_init(|| !steps() || std::env::var_os("LEONIDA_NATIVE_D3D12_DRED").is_some_and(|v| v == "draws"))
+}
+
 /// What follows in the list is this.
 pub(super) fn mark(open: &mut Open, name: String) {
     // (A text nobody reads, as the runtime wants one: two letters of 16 bits, the second its end.)
@@ -85,6 +101,8 @@ pub(super) fn mark(open: &mut Open, name: String) {
 struct Sizes {
     at: *mut [u32; WORDS],
     buffer: ID3D12Resource,
+    /// A word that says the card came by ([`Self::came`]).
+    one: ID3D12Resource,
     next: AtomicU32,
 }
 // SAFETY: memory that is never given back; a word at a time is read and written, by us and by the card.
@@ -97,6 +115,8 @@ const WORDS: usize = 8;
 const SIZES: u32 = 1 << 16;
 /// What stands there until the card has written.
 const UNWRITTEN: u32 = 0xa5a5_a5a5;
+/// The kind of what is only a step: it has no size.
+const STEP: usize = 4;
 
 impl Sizes {
     fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
@@ -118,8 +138,15 @@ impl Sizes {
             };
             let mut buffer: Option<ID3D12Resource> = None;
             device.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)?;
-            Ok(Self { at: at.cast(), buffer: buffer.expect("made"), next: AtomicU32::new(0) })
+            Ok(Self { at: at.cast(), buffer: buffer.expect("made"), one: Self::one(device)?, next: AtomicU32::new(0) })
         }
+    }
+
+    fn one(device: &ID3D12Device) -> windows::core::Result<ID3D12Resource> {
+        let (one, at) = shared(device, D3D12_HEAP_TYPE_UPLOAD, 256)?;
+        // SAFETY: the buffer's memory, which nobody else has yet.
+        unsafe { at.cast::<u32>().write_volatile(1) };
+        Ok(one)
     }
 
     /// Has the card write down the numbers at `offset` of `from`, for a command of the kind `kind`: where.
@@ -131,20 +158,83 @@ impl Sizes {
         // SAFETY: a place inside our memory; the caller's list and buffer.
         unsafe {
             self.at.add(n as usize).cast::<u32>().write_volatile(UNWRITTEN);
-            list.CopyBufferRegion(&self.buffer, u64::from(n) * size_of::<[u32; WORDS]>() as u64, from, offset, [16, 20, 12, 12][kind]);
+            list.CopyBufferRegion(&self.buffer, u64::from(n) * size_of::<[u32; WORDS]>() as u64, from, offset, [16, 20, 12, 12, 4][kind]);
         }
         n
+    }
+
+    /// Has the card write down that it came here with all before it done.
+    ///
+    /// # Safety
+    /// `list` is being recorded.
+    unsafe fn came(&self, list: &ID3D12GraphicsCommandList7) -> u32 {
+        // SAFETY: the caller's list, a buffer of ours that stays.
+        unsafe {
+            all_done(list);
+            self.take(list, STEP, &self.one, 0)
+        }
+    }
+
+    fn reached(&self, n: u32) -> bool {
+        // SAFETY: a place inside our memory.
+        unsafe { self.at.add(n as usize).cast::<u32>().read_volatile() != UNWRITTEN }
+    }
+
+    /// The groups of an indirect dispatch, once the card has read them.
+    fn groups(&self, (n, kind): (u32, usize)) -> Option<[u32; 3]> {
+        // SAFETY: as above.
+        ((kind == 2 || kind == 3) && self.reached(n)).then(|| unsafe { self.at.add(n as usize).cast::<[u32; 3]>().read_volatile() })
     }
 
     fn says(&self, (n, kind): (u32, usize)) -> String {
         // SAFETY: a place inside our memory.
         let w = unsafe { self.at.add(n as usize).read_volatile() };
         match kind {
+            STEP => String::new(),
             _ if w[0] == UNWRITTEN => "of a size the card had not read yet".to_owned(),
             0 | 1 => format!("of {} x {}", w[0], w[1]),
             _ => format!("of {} x {} x {} groups", w[0], w[1], w[2]),
         }
     }
+}
+
+/// Memory of the card's that the processor has too, for good.
+fn shared(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, bytes: usize) -> windows::core::Result<(ID3D12Resource, *mut std::ffi::c_void)> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes as u64,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let state = if kind == D3D12_HEAP_TYPE_UPLOAD { D3D12_RESOURCE_STATE_GENERIC_READ } else { D3D12_RESOURCE_STATE_COPY_DEST };
+    let (mut buffer, mut at): (Option<ID3D12Resource>, _) = (None, std::ptr::null_mut());
+    // SAFETY: plain creations; the memory stays mapped as long as the buffer is there.
+    unsafe {
+        device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut buffer)?;
+        let buffer = buffer.expect("made");
+        buffer.Map(0, None, Some(&mut at))?;
+        Ok((buffer, at))
+    }
+}
+
+/// What follows waits for all before it.
+///
+/// # Safety
+/// `list` is being recorded.
+unsafe fn all_done(list: &ID3D12GraphicsCommandList7) {
+    let all = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+        SyncAfter: D3D12_BARRIER_SYNC_ALL,
+        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+    };
+    let group = D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &all } };
+    // SAFETY: the caller's list; the call copies what it is given.
+    unsafe { list.Barrier(&[group]) };
 }
 
 fn sizes(list: Option<&ID3D12GraphicsCommandList7>) -> Option<&'static Sizes> {
@@ -164,18 +254,91 @@ fn sizes(list: Option<&ID3D12GraphicsCommandList7>) -> Option<&'static Sizes> {
 /// # Safety
 /// As [`Sizes::take`].
 pub(super) unsafe fn sized(open: &mut Open, kind: usize, from: &ID3D12Resource, offset: u64) {
+    if kind != 2 && !each_draw() {
+        return;
+    }
     if let (Some(crumb), Some(sizes)) = (open.crumbs.last_mut(), sizes(Some(&open.list))) {
         // SAFETY: the caller's.
-        crumb.size = Some((unsafe { sizes.take(&open.list, kind, from, offset) }, kind));
+        unsafe {
+            if steps() {
+                all_done(&open.list);
+            }
+            crumb.size = Some((sizes.take(&open.list, kind, from, offset), kind));
+        }
+    }
+}
+
+/// The card writes down that it came to the command of the last marker ([`steps`]).
+///
+/// # Safety
+/// The list is being recorded.
+pub(super) unsafe fn step(open: &mut Open) {
+    if let (Some(crumb), Some(sizes)) = (open.crumbs.last_mut(), sizes(Some(&open.list))) {
+        // SAFETY: the caller's.
+        crumb.size = Some((unsafe { sizes.came(&open.list) }, STEP));
     }
 }
 
 impl Crumb {
     fn says(&self) -> String {
         match self.size.zip(sizes(None)) {
+            Some(((_, STEP), _)) | None => self.name.clone(),
             Some((size, all)) => format!("{} {}", self.name, all.says(size)),
-            None => self.name.clone(),
         }
+    }
+
+    /// Whether the card came to it, if it was to say so.
+    fn came(&self) -> Option<bool> {
+        self.size.zip(sizes(None)).map(|((n, _), all)| all.reached(n))
+    }
+}
+
+/// More groups than any dispatch of the title's is of: it asks for a quarter of a million at the most.
+fn too_many(groups: &[u32; 3]) -> bool {
+    groups.iter().map(|&g| u128::from(g)).product::<u128>() > 1 << 20
+}
+
+/// For a game that stands still on a Mac: how far the card is in these lists of ours, which it was sent in this order and is not through with. (Nobody is
+/// waited for.)
+pub(super) fn where_it_is(sent: &[usize]) -> Option<String> {
+    if !steps() {
+        return None;
+    }
+    let lists = LISTS.try_lock().ok()?;
+    let mut text = String::new();
+    for (i, list) in sent.iter().enumerate() {
+        let Some(crumbs) = lists.get(list) else { continue };
+        let names: Vec<_> = crumbs.iter().map(|c| (c.says(), c.came())).collect();
+        let _ = write!(text, "; list {} of {} {}", i + 1, sent.len(), stands(&names));
+    }
+    let odd = |c: &Crumb| c.size.zip(sizes(None)).and_then(|(size, all)| all.groups(size)).is_some_and(|g| too_many(&g));
+    let odd: Vec<String> = lists.values().flatten().filter(|&c| odd(c)).map(Crumb::says).collect();
+    let _ = write!(text, "; of the last lists {} dispatches have more groups than can be", odd.len());
+    odd.iter().take(8).for_each(|name| text += &format!(" [{name}]"));
+    Some(text)
+}
+
+/// Where the card stands among these: the last step it wrote down, the next one it did not, and what lies between.
+fn stands(names: &[(String, Option<bool>)]) -> String {
+    let told = |from: usize, to: usize| {
+        let all: Vec<_> = (from..to).take(NAMES).map(|i| format!("[{i} {}]", names[i].0)).collect();
+        (!all.is_empty()).then(|| all.join(" "))
+    };
+    let steps = names.iter().filter(|(_, came)| came.is_some()).count();
+    if steps == 0 {
+        return format!("has no step the card writes down, of {} names", names.len());
+    }
+    let Some(last) = names.iter().rposition(|(_, came)| *came == Some(true)) else {
+        let first = names.iter().position(|(_, came)| came.is_some()).unwrap_or_default();
+        return format!("came to none of its {steps} steps, the first of them [{first} {}]", names[first].0);
+    };
+    let at = format!("[{last} {}]", names[last].0);
+    match (last + 1..names.len()).find(|&i| names[i].1 == Some(false)) {
+        Some(next) => {
+            let between = told(last + 1, next).map_or(String::new(), |all| format!("; between them: {all}"));
+            format!("came to {at} and not to [{next} {}]{between}", names[next].0)
+        }
+        None => format!("came to its last step, {at}{}", told(last + 1, names.len()).map_or(String::new(), |all| format!("; behind it: {all}"))),
     }
 }
 
@@ -369,6 +532,73 @@ mod tests {
         unsafe { all.at.add(9).cast::<u32>().write_volatile(UNWRITTEN) };
         assert_eq!(all.says((9, 3)), "of a size the card had not read yet");
         assert!(gpu.complaints().is_empty());
+    }
+
+    /// A card at work for ever never ends its list: what it came to has to be there before that.
+    #[test]
+    fn what_the_card_came_to_is_there_while_it_is_still_at_it() {
+        use super::super::barriers_cost::signature;
+        use super::super::pipelines::tests::compiled;
+        let Some(gpu) = super::super::testgpu::Gpu::get() else { return };
+        // (Each step hangs on the one before: nothing of it can be left out. The card needs a good part of a second for it.)
+        let long = "RWStructuredBuffer<uint> o : register(u0); [numthreads(64, 1, 1)] void main(uint3 i : SV_DispatchThreadID) { uint x = i.x + 1; \
+                    [loop] for (uint n = 0; n < 40000000; n++) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; } o[i.x & 63] = x; }";
+        let Some(code) = compiled("cs_6_6", long) else { return };
+        let (d, root) = (&gpu.device, signature(&gpu.device));
+        let written = super::super::testgpu::committed(d, D3D12_HEAP_TYPE_DEFAULT, 4096, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let all = Sizes::new(d).unwrap();
+        // SAFETY: plain creations and a list of the test's own, which runs to its end before anything of it goes.
+        unsafe {
+            let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            let state: ID3D12PipelineState = d.CreateComputePipelineState(&desc).unwrap();
+            std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+            let a: ID3D12CommandAllocator = d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let l: ID3D12GraphicsCommandList7 = d.CreateCommandList::<_, _, ID3D12GraphicsCommandList>(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).unwrap().cast().unwrap();
+            let before = all.came(&l);
+            l.SetComputeRootSignature(&root);
+            l.SetPipelineState(&state);
+            l.SetComputeRootUnorderedAccessView(0, written.GetGPUVirtualAddress());
+            l.Dispatch(1, 1, 1);
+            let behind = all.came(&l);
+            l.Close().unwrap();
+            assert_eq!([before, behind].map(|n| all.reached(n)), [false; 2]);
+            let fence: ID3D12Fence = d.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            gpu.queue.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+            gpu.queue.Signal(&fence, 1).unwrap();
+            let (began, mut seen) = (std::time::Instant::now(), None);
+            while fence.GetCompletedValue() == 0 {
+                assert!(began.elapsed().as_secs() < 60, "the list never ends");
+                if seen.is_none() && all.reached(before) {
+                    seen = Some((began.elapsed(), all.reached(behind)));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            println!("  it came to the dispatch after {seen:?} and ended after {:?}", began.elapsed());
+            assert!(seen.is_some_and(|(_, behind)| !behind), "{seen:?}");
+            assert_eq!([before, behind].map(|n| all.reached(n)), [true; 2]);
+        }
+    }
+
+    #[test]
+    fn the_last_step_the_card_came_to_is_told() {
+        let steps = |all: &[(&str, Option<bool>)]| stands(&all.iter().map(|&(n, came)| (n.to_owned(), came)).collect::<Vec<_>>());
+        let all = [("a", Some(true)), ("b", None), ("c", Some(true)), ("d", None), ("e", Some(false)), ("f", Some(false))];
+        assert_eq!(steps(&all), "came to [2 c] and not to [4 e]; between them: [3 d]");
+        assert_eq!(steps(&all[..4]), "came to its last step, [2 c]; behind it: [3 d]");
+        assert_eq!(steps(&all[4..]), "came to none of its 2 steps, the first of them [0 e]");
+        assert_eq!(steps(&all[1..2]), "has no step the card writes down, of 1 names");
+        // A step the card wrote down late (copies may pass each other): the last one counts.
+        assert_eq!(steps(&[("a", Some(false)), ("b", Some(true))]), "came to its last step, [1 b]");
+    }
+
+    #[test]
+    fn a_call_of_far_too_many_groups_is_told() {
+        assert_eq!([[8, 8, 1], [1 << 20, 1, 1], [0, u32::MAX, 1]].map(|g| too_many(&g)), [false; 3]);
+        assert_eq!([[u32::MAX; 3], [(1 << 20) + 1, 1, 1], [1 << 12, 1 << 12, 1]].map(|g| too_many(&g)), [true; 3]);
     }
 
     #[test]

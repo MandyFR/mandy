@@ -449,8 +449,10 @@ impl Rays {
             };
             (queue, signature.clone(), [make(CODE[0])?, make(CODE[1])?, make(CODE[2])?, make(CODE[3])?])
         };
-        let structures = Field::new(device, mapper, SPAN, builds)?;
-        let pool = Field::new(device, mapper, POOL, false)?;
+        let on = tier >= D3D12_RAYTRACING_TIER_1_1.0 && super::light::rays();
+        // (D3DMetal, on a Mac, dies of a structure of triangles that is built in a buffer of addresses only.)
+        let structures = Field::new(device, mapper, SPAN, builds, on && crate::panels::on_mac())?;
+        let pool = Field::new(device, mapper, POOL, false, false)?;
         let places = Mapped::new(device, SPAN / ALIGN * 4)?;
         // SAFETY: the whole mapping, which is ours.
         unsafe { std::ptr::write_bytes(places.cpu as *mut u8, 0xff, places.bytes as usize) };
@@ -463,7 +465,7 @@ impl Rays {
             device: own,
             nothing,
             least,
-            on: tier >= D3D12_RAYTRACING_TIER_1_1.0 && super::light::rays(),
+            on,
             builds,
             not_again: if of_nvidia(device) { ALLOW_COMPACTION } else { 0 },
             radeon,
@@ -685,9 +687,9 @@ impl Rays {
         self.taken().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
     }
 
-    /// A structure is built at an address from here on. `beside`: the bytes that are kept beside it, `varies`: next time it may be some more.
-    /// Where they go (the same place as before if it serves), or [`NOWHERE`].
-    pub(super) fn built(&self, address: u64, built: Built, beside: u64, varies: bool) -> u32 {
+    /// A structure is built at an address from here on. `beside`: the bytes that are kept beside it, `top`: it is one of instances, next time it
+    /// may be some more of them. Where they go (the same place as before if it serves), or [`NOWHERE`].
+    pub(super) fn built(&self, address: u64, built: Built, beside: u64, top: bool) -> u32 {
         let at = address.wrapping_sub(self.structures.va);
         let now = self.frame.load(Relaxed);
         self.notes("built", at, built.flags.into());
@@ -699,12 +701,13 @@ impl Rays {
             t.beside = None;
         }
         if t.beside.is_none() && beside != 0 {
-            let bytes = if varies { beside + beside / 4 } else { beside };
+            let bytes = if top { beside + beside / 4 } else { beside };
             t.beside = self.pool.take(bytes).ok().map(|place| (place, bytes));
         }
         t.built = Some(built);
         let place = t.beside.map(|(place, _)| place as u32);
-        self.places.put((at / ALIGN) as u32, place.unwrap_or(UNKEPT));
+        // (The list is asked for instances alone, and a structure of instances can be none. An old one may still name what lay here before.)
+        self.places.put((at / ALIGN) as u32, if top { NOWHERE } else { place.unwrap_or(UNKEPT) });
         place.unwrap_or(NOWHERE)
     }
 

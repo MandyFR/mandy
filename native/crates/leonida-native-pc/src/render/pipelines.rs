@@ -892,12 +892,13 @@ pub(super) struct Trial {
     pub state: Option<ID3D12PipelineState>,
 }
 
-/// What the driver has to keep of a pipeline, as it is now.
+/// What the driver has to keep of a pipeline, as it is now. (D3DMetal, on a Mac, says that went well and has nothing, not even a place.)
 pub(super) fn blob(state: &ID3D12PipelineState) -> Option<Vec<u8>> {
     // SAFETY: a plain question; the bytes are copied while the blob lives.
     unsafe {
         let blob = state.GetCachedBlob().ok()?;
-        Some(std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec())
+        let len = blob.GetBufferSize();
+        Some(if len == 0 { Vec::new() } else { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), len).to_vec() })
     }
 }
 
@@ -1153,8 +1154,10 @@ impl Recipe {
                 broken.add(name, &self.programs.to_string());
             }
         })?;
-        if let Some(blob) = blob(&state) {
-            compiled.put(name, blob);
+        match blob(&state) {
+            Some(blob) if blob.is_empty() && crate::panels::on_mac() => compiled.by_the_driver(name),
+            Some(blob) => compiled.put(name, blob),
+            None => {}
         }
         Ok(state)
     }
@@ -1171,6 +1174,12 @@ impl Recipe {
     fn make_of(&self, device: &ID3D12Device2, first: &[u8], pixel: Option<&[u8]>, before: Option<&[u8]>) -> Result<ID3D12PipelineState, String> {
         #[cfg(test)]
         super::broken::tests::crash_on_purpose(&self.programs);
+        if self.programs.first.stage == Stage::Mesh
+            && crate::panels::on_mac()
+            && let Some(why) = values::too_much_for_metal(first)
+        {
+            return Err(why);
+        }
         // SAFETY: a description that is whole while this is asked.
         self.described(first, pixel, before, |desc| unsafe { device.CreatePipelineState(desc) })
     }
@@ -1885,14 +1894,20 @@ pub(crate) mod tests {
             println!("{:?}; {}", pipelines.stats(), pipelines.kept());
             (pipelines.stats().made, pipelines.stats().from_disk)
         };
+        // (On a Mac there is nothing to give back: the driver finds it by itself.)
+        let given = !crate::panels::on_mac();
         assert_eq!(run(&[1, 2, 3]), (3, 0));
-        assert_eq!(run(&[1, 2, 3, 4]), (4, 3));
+        assert_eq!(run(&[1, 2, 3, 4]), (4, if given { 3 } else { 0 }));
         // Compiled without being drawn with, and only once.
         let pipelines = Pipelines::with(&device, pack.clone(), 1, Some(open())).unwrap();
         assert_eq!([5, 5, 4].map(|m| pipelines.keep(&with_mask(m), false).expect("kept")), [true, false, false]);
         assert!(pipelines.keep(&described(77, None, depth_alone()), false).unwrap_err().contains("no finished vertex program"));
-        assert_eq!((pipelines.stats().made, lock(&pipelines.shared.all).len()), (0, 0));
+        assert_eq!((pipelines.stats().made, lock(&pipelines.shared.all).len(), pipelines.not_kept()), (0, 0, 0));
         drop(pipelines);
+        if !given {
+            let _ = std::fs::remove_dir_all(&at);
+            return;
+        }
         // Under a name stands what belongs to another: the driver, or the API in front of it, refuses it, and it is made anew.
         let files = open();
         let names: Vec<Name> = [1, 2].map(|m| {
@@ -2693,5 +2708,44 @@ pub(crate) mod tests {
             make(&device, &pack, some, &mut went);
         }
         went.print(began);
+    }
+
+    /// The mesh pipelines, one of each set of programs, made one after the other, each with the second it began and ended (UTC, since 1970). On a Mac
+    /// the card takes every one of them: that Metal made nothing of it only its log says, by the time. One at a time, so that a line there is of one
+    /// pipeline. `LEONIDA_NATIVE_PART=2/10` as above; `LEONIDA_NATIVE_ONLY=<hash>,<hash>`: those with one of these programs.
+    #[test]
+    #[ignore = "needs the card, the pack and the list of the game's pipelines; for a Mac"]
+    fn the_mesh_pipelines_one_at_a_time() {
+        let asked = |name: &str| std::env::var(name).unwrap_or_default();
+        let (part, of) = asked("LEONIDA_NATIVE_PART").split_once('/').map_or((1, 1), |(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()));
+        let only: Vec<u64> = asked("LEONIDA_NATIVE_ONLY").split(',').filter(|h| !h.is_empty()).map(|h| u64::from_str_radix(h, 16).unwrap()).collect();
+        let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+        let device = chosen_device(false);
+        let pack = Arc::new(Pack::open(&real()).unwrap());
+        let pipelines = Pipelines::new(&device, pack.clone(), 0).unwrap();
+        let all = created::pipelines(&created::real()).unwrap();
+        let mut pairs = std::collections::BTreeSet::new();
+        let these: Vec<&Pipeline> = all
+            .iter()
+            .filter(|p| p.mesh.is_some() && (only.is_empty() || [p.mesh, p.pixel].iter().flatten().any(|h| only.contains(h))))
+            .filter(|p| pairs.insert((p.mesh, p.pixel)))
+            .skip(part - 1)
+            .step_by(of)
+            .collect();
+        println!("part {part} of {of}: {} mesh pipelines", these.len());
+        for p in &these {
+            let made = pipelines.shared.recipe(p, false).and_then(|(_, recipe)| {
+                let (first, pixel) = recipe.programs.code(&pack)?;
+                let began = now();
+                let state = recipe.make_of(&pipelines.shared.device, &first, pixel.as_deref(), None);
+                Ok((began, now(), first.len(), pixel.as_deref().map_or(0, <[u8]>::len), state.err()))
+            });
+            let (mesh, pixel) = (p.mesh.unwrap(), p.pixel.unwrap_or(0));
+            match made {
+                Ok((began, ended, first, second, why)) => println!("one {began:.3} {ended:.3} {mesh:016x} {pixel:016x} {first} {second} {}", why.unwrap_or_default()),
+                Err(why) => println!("none {mesh:016x} {pixel:016x} {why}"),
+            }
+        }
+        assert!(!these.is_empty());
     }
 }

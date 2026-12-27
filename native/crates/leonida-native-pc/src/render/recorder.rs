@@ -615,6 +615,8 @@ pub(crate) struct Recorder {
     targets: Targets,
     /// The targets bound in the list are the context's (views and depth's sampled byte).
     targets_of: Option<([usize; 9], u32)>,
+    /// Those of the last draw the card says it came to ([`Self::step`]); none behind a dispatch.
+    stepped: Option<([usize; 9], u32)>,
     bound: Vec<Bound>,
     /// The engine's pipeline record of the last draw, and the program of the API object in use.
     object: usize,
@@ -694,6 +696,7 @@ impl Recorder {
             vertices: Vec::new(),
             state: 0,
             targets_of: None,
+            stepped: None,
             bound: Vec::new(),
             object: 0,
             program: None,
@@ -741,6 +744,14 @@ impl Recorder {
             && let Some(open) = &mut self.open
         {
             crash::mark(open, name());
+        }
+    }
+
+    /// The card writes down that it came to the work that comes next ([`crash::steps`]).
+    fn step(&mut self) {
+        if let Some(open) = &mut self.open {
+            // SAFETY: the list being recorded.
+            unsafe { crash::step(open) };
         }
     }
 
@@ -826,6 +837,7 @@ impl Recorder {
         self.vertices.clear();
         self.state = 0;
         self.targets_of = None;
+        self.stepped = None;
         self.beside.clear();
         // What is left of a piece or a block goes with its frame: some frames on it is another recorder's. (Each of the engine's: a copy shows what a
         // view was then.)
@@ -1085,6 +1097,11 @@ impl Recorder {
                 self.tracker.memory();
             }
             self.tracker.emit(&list);
+            if crash::steps() && (self.targets_of.is_none() || self.stepped != self.targets_of) {
+                // (The first draw into these targets, or behind a dispatch. In front of every draw it would take the card many times as long.)
+                self.stepped = self.targets_of;
+                self.step();
+            }
             let counted = if listing::on() { listing::count(&list) } else { None };
             let mut drawn = true;
             let began = slow::begins();
@@ -1242,6 +1259,12 @@ impl Recorder {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(pipe, "LEFT OUT (no rays)", None, None, None);
                 return;
+            }
+            if crash::steps() {
+                self.stepped = None;
+                if indirect.is_none() {
+                    self.step();
+                }
             }
             let began = slow::begins();
             match indirect {

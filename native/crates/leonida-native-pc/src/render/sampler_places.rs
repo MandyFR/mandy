@@ -269,11 +269,7 @@ pub(super) fn hold(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: &P
             // (A number of its own: the driver finds this in none of its own files, unless it was compiled with these very places.)
             let number = std::time::UNIX_EPOCH.elapsed().map_or(1, |t| (t.as_nanos() / 100) as u32);
             let made = probe(device, number, &[])?;
-            // SAFETY: a plain query, read within its size.
-            let blob = unsafe {
-                let blob = made.1.GetCachedBlob().map_err(err("what was compiled"))?;
-                std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec()
-            };
+            let blob = super::pipelines::blob(&made.1).ok_or("the driver does not say what it compiled")?;
             std::fs::write(&path, [&number.to_le_bytes()[..], &blob].concat()).map_err(|e| format!("{}: {e}", path.display()))?;
             made
         }

@@ -231,9 +231,9 @@ impl Compiled {
         lock(&self.coming).contains(&name) || lock(&self.known).contains_key(&name)
     }
 
-    /// What was made under a name.
+    /// What was made under a name. (None, too, of what the driver keeps itself.)
     pub(super) fn get(&self, name: Name) -> Option<Vec<u8>> {
-        let place = *lock(&self.known).get(&name)?;
+        let place = lock(&self.known).get(&name).copied().filter(|place| place.len > 0)?;
         let mut blob = vec![0; place.len as usize];
         if read_all(&self.code, &mut blob, place.at).is_err() || sum(&blob) != place.sum {
             self.counts.damaged.fetch_add(1, Relaxed);
@@ -248,12 +248,23 @@ impl Compiled {
         self.counts.refused.fetch_add(1, Relaxed);
     }
 
+    /// The driver made something under a name and hands out nothing of it, for it finds it by itself (D3DMetal, on a Mac): only that is written down.
+    pub(super) fn by_the_driver(&self, name: Name) {
+        if !self.has(name) {
+            self.write(name, Vec::new());
+        }
+    }
+
     /// Keeps what was made. It is written soon.
     pub(super) fn put(&self, name: Name, blob: Vec<u8>) {
         if blob.is_empty() {
             self.counts.not_written.fetch_add(1, Relaxed);
             return;
         }
+        self.write(name, blob);
+    }
+
+    fn write(&self, name: Name, blob: Vec<u8>) {
         lock(&self.coming).insert(name);
         if self.to_write.as_ref().is_none_or(|w| w.send((name, blob)).is_err()) {
             lock(&self.coming).remove(&name);
@@ -307,6 +318,29 @@ pub(super) mod tests {
 
     fn blob(n: u8, len: usize) -> Vec<u8> {
         (0..len).map(|i| (i as u8).wrapping_mul(13) ^ n).collect()
+    }
+
+    /// D3DMetal (a Mac) hands out nothing to keep and finds by itself what it compiled: that it did is all there is to write down.
+    #[test]
+    fn what_the_driver_keeps_itself_is_known_the_next_time() {
+        let at = folder("by-the-driver");
+        let open = || Compiled::open(&at, [7; HEAD]).expect("the files");
+        let kept = open();
+        kept.by_the_driver(5);
+        kept.by_the_driver(5);
+        kept.put(6, blob(6, 600));
+        assert!(kept.has(5) && !kept.has(7));
+        drop(kept);
+        assert_eq!(std::fs::metadata(at.join(LIST)).unwrap().len() as usize, HEAD + 2 * ENTRY, "each once");
+        let kept = open();
+        assert!(kept.has(5) && kept.get(5).is_none() && kept.get(6) == Some(blob(6, 600)));
+        let c = &kept.counts;
+        assert_eq!([&c.found, &c.damaged, &c.not_written].map(|n| n.load(Relaxed)), [1, 0, 0]);
+        // (Should there be something to keep one day, that counts.)
+        kept.put(5, blob(5, 500));
+        drop(kept);
+        assert_eq!(open().get(5), Some(blob(5, 500)));
+        let _ = std::fs::remove_dir_all(&at);
     }
 
     #[test]

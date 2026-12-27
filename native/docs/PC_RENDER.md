@@ -98,6 +98,9 @@ touches something. That is a longer wait in our own clock; the card's clocks and
 `space.rs`. The engine has one address for processor and card, does arithmetic on it and stores it in views. So the card has the same space:
 reserved buffers of 4 GiB, one every 2 GiB; card memory stands behind the 64 KiB granules that hold buffers, from the first buffer there until
 six frames after the last one went (frames that count, see below). It is card memory the processor writes in place (`GPU_UPLOAD`, resizable BAR).
+On a Mac a window is one granule shorter (`wide`): D3DMetal keeps 32 bits of a buffer's length for its raw views, so over one of 4 GiB they have no bytes
+at all and every raw read is nought. Measured there with D3DMetal 4.0 beta 4: 4 and 8 GiB read nought, 4 GiB less 64 KiB read right; typed views read
+right over all three.
 
 * **What the engine only writes lies in the card's memory. What it reads back lies in ordinary memory, with a copy on the card.** The processor
   needs 649 ns to read a word of the card's memory and 10 ns for one of its own; with the whole block of the frames' data (220 MiB: arena, frame
@@ -417,6 +420,9 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   one build kept another refuses, Windows' own too): with another one both begin anew. The name of a blob is made of the
   pipeline's description, its root signature and the digests of both programs, so a changed program makes only its own pipelines compile again.
   A blob the driver refuses is counted and made anew. From disk a pipeline takes about a millisecond, but only if its other half is there, too:
+  * On a Mac D3DMetal says that all went well and gives a blob of no bytes: it finds what it compiled by itself, in a file of its own that goes by the
+    program's `HASH` part and length. So there only the name is written down, with no bytes behind it (`Compiled::by_the_driver`): the next start knows
+    that this one was compiled. If somebody empties D3DMetal's file, nobody here hears of it, and draws wait for the compiler again.
 * **The other half is with Windows.** The blob has the first half of the compiler's work, five sixths of it. The code the card runs is the second. The driver
   gives that to Windows, which keeps it in a folder that belongs to the path of the program (`D3DSCache\<number>` in the user's `AppData\Local`), and
   no call says whether it has one. Where it is missing, a pipeline with a blob takes 14 ms in the middle and up to 660, and for each the driver's own threads
@@ -569,7 +575,8 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
 
 * **Memory.** The engine asks for memory for a structure and gets an address of a reserved buffer of ours (2 GiB, filled as it is dealt out). It is
   the card's own address, so the engine's instance descriptions and views name the right structure without any translation. Sizes come from the
-  driver.
+  driver. On a Mac, with rays on, the buffer has all of its memory from the start (`Field::new`, `whole`): D3DMetal dies of a structure of triangles
+  built in a reserved one.
 * **The engine's arena.** Structures that change each frame lie in one stretch the engine deals out itself; it gets a stretch of the same buffer.
 * **Structures of the game's files** are in the console's format. What we build comes from the geometry the file's record names, at the time the
   engine asks for the copy.
@@ -591,7 +598,7 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
   got its memory while instances still named it, and in some runs a piece of far scenery stood over the street and kept the sky's light out.)
 * **Lists of instances are cleaned** all the same, as a guard: a card's builder may never come back from an instance whose address is no structure.
   The build takes a copy of the list, in which `instances` of `rays.hlsl` has struck out (address 0) every instance whose structure is not a
-  built one of ours or that lies nowhere. The list of places tells: `all ones` is "no structure here", one less is "a structure without
+  built one of ours, is one of instances itself (an old instance may name memory that such a one has now) or that lies nowhere. The list of places tells: `all ones` is "no structure here", one less is "a structure without
   corners". It is marked when the memory of a structure that was given back goes, six frames later: the engine gives one back a frame or two after
   its last use, and the card may not have built that frame's list yet. (Until 12-24 it was marked at once: what the structure belonged to could be
   missing from that frame's reflections.) With the crash record on (`LEONIDA_NATIVE_D3D12_DRED=1`) each such instance is counted with its reason:
@@ -842,6 +849,10 @@ may make the same one at once; the first in stays), and each of the engine's sha
   lately. (Windows' system log has the driver's own record beside it, source `nvlddmkm`: the same `ESR` address in two losses is the same
   instruction.) With it the lists of instances are also gone through on the processor, slowly, and the first bad instance of each kind is
   written down.
+  On a Mac a card that is stuck is not taken away from the game: it goes on for ever, and nothing says that the device is lost. So there the card also
+  writes down how far it came: in front of every dispatch and of the first draw into each set of targets (`=draws`: of every indirect draw too, slower).
+  When the game ends because the card stands still, that line of the log says for each queue the last such place it came to, the next it did not, and
+  how many dispatches had more groups than can be.
 * The scene runner's `shot` also asks for a contact sheet (`sheet.rs`): `<shot>-targets1.bmp` and on, every texture we draw into in a tile of 320 x
   180 with its number, and `<shot>-targets.txt` with size, format, least, greatest and mean value and texels that are no numbers. The first
   tile that is wrong names the pass to look at.
@@ -882,7 +893,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |
 | `LEONIDA_NATIVE_RENDER_LOOK=<hash>+<hash>+rays` | with a `shot`: what these programs were given, word by word, what they wrote, and all that rays can hit |
 | `LEONIDA_NATIVE_D3D12_DEBUG=1` | the debug layer of Direct3D (very slow) |
-| `LEONIDA_NATIVE_D3D12_DRED=1` | when the card is lost: which command of which list it was at, by name, and of what size an indirect draw or dispatch was; every instance of a ray list is looked at (slow) |
+| `LEONIDA_NATIVE_D3D12_DRED=1`, `=draws` | when the card is lost, or on a Mac stands still: which command of which list it was at, by name, and of what size an indirect draw or dispatch was; every instance of a ray list is looked at (slow). `=draws`, on a Mac: every indirect draw is such a place too (slower) |
 | `LEONIDA_NATIVE_RENDER_SWAP=<folder>` | `<hash>.<stage>.dxil` in it run in the place of the pack's |
 | `LEONIDA_NATIVE_RENDER_EVERY=<frames>` | how often the counts are logged |
 | `LEONIDA_NATIVE_RENDER_LATE_FILES=<ms>` | every texture of the files comes so much later (to find work that does not wait for one) |

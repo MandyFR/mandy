@@ -35,6 +35,8 @@ pub(super) struct Field {
     mapper: Arc<Mapper>,
     resource: ID3D12Resource,
     pub(super) va: u64,
+    /// Memory comes and goes by the block. (Else there is some behind all of it, always.)
+    by_block: bool,
     books: Mutex<Books>,
 }
 
@@ -117,14 +119,19 @@ impl Books {
 
 impl Field {
     /// `span` bytes of addresses, of which the last tile is never dealt out. `structures`: rays are traced through what lies in it. Memory is
-    /// put behind it through `mapper`, for which queues that run lists wait.
-    pub(super) fn new(device: &ID3D12Device, mapper: &Arc<Mapper>, span: u64, structures: bool) -> Result<Field, String> {
+    /// put behind it through `mapper`, for which queues that run lists wait; `whole`: there is some behind all of it from the start.
+    pub(super) fn new(device: &ID3D12Device, mapper: &Arc<Mapper>, span: u64, structures: bool, whole: bool) -> Result<Field, String> {
         let desc = buffer_desc(span, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         let state = if structures { D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE } else { D3D12_RESOURCE_STATE_COMMON };
         let mut resource: Option<ID3D12Resource> = None;
         // SAFETY: plain creations and a query.
         unsafe {
-            device.CreateReservedResource(&desc, state, None, &mut resource).map_err(err("a field's addresses"))?;
+            if whole {
+                let properties = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                device.CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut resource).map_err(err("a field and its memory"))?;
+            } else {
+                device.CreateReservedResource(&desc, state, None, &mut resource).map_err(err("a field's addresses"))?;
+            }
             let resource = resource.ok_or("no addresses for a field")?;
             // (For whoever looks at a capture.)
             let _ = resource.SetName(if structures { w!("structures for rays") } else { w!("beside the structures") });
@@ -137,7 +144,7 @@ impl Field {
                 taken: 0,
                 backed: 0,
             };
-            Ok(Field { device: device.clone(), mapper: mapper.clone(), va: resource.GetGPUVirtualAddress(), resource, books: Mutex::new(books) })
+            Ok(Field { device: device.clone(), mapper: mapper.clone(), va: resource.GetGPUVirtualAddress(), resource, by_block: !whole, books: Mutex::new(books) })
         }
     }
 
@@ -172,6 +179,9 @@ impl Field {
         let blocks = blocks_of(at, bytes);
         if blocks.end > b.blocks.len() {
             return Err("past the end of a field".into());
+        }
+        if !self.by_block {
+            return Ok(());
         }
         for n in blocks.clone() {
             if b.blocks[n].heap.is_some() {
@@ -220,7 +230,7 @@ impl Field {
         let mut b = self.lock();
         while b.leaving.front().is_some_and(|(since, ..)| since + FRAMES <= now) {
             let (_, at, bytes, of) = b.leaving.pop_front().expect("just seen");
-            if of.memory {
+            if of.memory && self.by_block {
                 for n in blocks_of(at, bytes) {
                     b.blocks[n].pieces -= 1;
                     if b.blocks[n].pieces == 0 {
@@ -258,7 +268,7 @@ impl Field {
     /// Bytes dealt out, and bytes of memory.
     pub(super) fn bytes(&self) -> (u64, u64) {
         let b = self.lock();
-        (b.taken, b.backed * BLOCK)
+        (b.taken, if self.by_block { b.backed } else { b.blocks.len() as u64 } * BLOCK)
     }
 
     /// The buffer itself, for copies.
@@ -280,7 +290,7 @@ mod tests {
     #[test]
     fn pieces_have_memory_and_are_dealt_out_again_later() {
         let Some(gpu) = Gpu::get() else { return };
-        let f = Field::new(&gpu.device, &Mapper::new(&gpu.device).unwrap(), 64 << 20, false).expect("a field");
+        let f = Field::new(&gpu.device, &Mapper::new(&gpu.device).unwrap(), 64 << 20, false, false).expect("a field");
         let a = f.take(100).unwrap();
         let b = f.take(TILE).unwrap();
         let c = f.take(BLOCK + 5).unwrap();
@@ -313,7 +323,7 @@ mod tests {
     #[test]
     fn memory_goes_some_time_after_the_last_piece() {
         let Some(gpu) = Gpu::get() else { return };
-        let f = Field::new(&gpu.device, &Mapper::new(&gpu.device).unwrap(), 64 << 20, false).expect("a field");
+        let f = Field::new(&gpu.device, &Mapper::new(&gpu.device).unwrap(), 64 << 20, false, false).expect("a field");
         let [low, high, last] = [BLOCK - 256, BLOCK, BLOCK / 2].map(|bytes| f.take(bytes).unwrap());
         assert_eq!((low, high, last, f.bytes().1), (0, BLOCK - 256, 2 * BLOCK - 256, 3 * BLOCK));
         gpu.write_buffer(f.resource(), high + 1024, &[5; 8]);

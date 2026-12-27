@@ -63,6 +63,15 @@ pub(crate) const STEP: u64 = 2 << 30;
 pub(crate) const GRANULE: u64 = 64 << 10;
 /// Granules between the beginnings of two windows.
 const PER: u64 = STEP / GRANULE;
+
+/// How long a window is.
+///
+/// D3DMetal keeps no more than 32 bits of a buffer's length for its raw views: over one of 4 GiB they have no bytes at all, and whatever a program reads
+/// through them is nought (measured on macOS 26.7 with D3DMetal 4.0 beta 4; views of texels and of constants are right). So on a Mac a window ends one
+/// granule sooner.
+const fn wide(mac: bool) -> u64 {
+    if mac { 2 * STEP - GRANULE } else { 2 * STEP }
+}
 /// The size of a heap whose granules are dealt out one by one. Small: one granule in use keeps all of it. And it costs no more: memory of the
 /// card that the processor sees takes 0.35 ms to make for each MiB and 0.25 ms to give back, in heaps of whatever size.
 const HEAP: u64 = 4 << 20;
@@ -300,6 +309,8 @@ struct Shown {
 /// See the module.
 pub(crate) struct Space {
     device: ID3D12Device,
+    /// How long the windows are ([`wide`]).
+    wide: u64,
     /// One for every [`STEP`] of the span.
     parts: Box<[OnceLock<Box<Part>>]>,
     shown: Box<[OnceLock<Shown>]>,
@@ -471,6 +482,7 @@ impl Space {
         Ok(Space {
             second_from: second.as_ref().map_or(0, |s| s.from),
             device: device.clone(),
+            wide: wide(crate::panels::on_mac()),
             parts: (0..SPAN / STEP).map(|_| OnceLock::new()).collect(),
             shown: (0..SHOWS).map(|_| OnceLock::new()).collect(),
             backing: Mutex::new(Backing {
@@ -598,7 +610,12 @@ impl Space {
 
     /// How many bytes from an address on lie in the buffer [`Self::place`] says.
     pub(crate) fn room(&self, address: u64) -> u64 {
-        self.shown(address).map_or(2 * STEP - address % STEP, |s| s.to - address)
+        self.shown(address).map_or(self.wide - address % STEP, |s| s.to - address)
+    }
+
+    /// The longest thing that lies in one window wherever it begins.
+    fn longest(&self) -> u64 {
+        self.wide - STEP
     }
 
     /// How many of `len` bytes from an address on have the same kind of memory, and lie in that buffer.
@@ -625,7 +642,7 @@ impl Space {
         }
         for (step, p) in self.parts.iter().enumerate().filter_map(|(step, p)| Some((step as u64, p.get()?))) {
             for (earlier, w) in [&p.window, &p.earlier[0], &p.earlier[1]].into_iter().enumerate().filter_map(|(i, w)| Some((i as u64, w.get()?))) {
-                if va.wrapping_sub(w.va) >= 2 * STEP {
+                if va.wrapping_sub(w.va) >= self.wide {
                     continue;
                 }
                 let address = (step * STEP + (va - w.va)).wrapping_sub(earlier * GRANULE);
@@ -729,7 +746,7 @@ impl Space {
         if let Some(w) = cell.get() {
             return Ok(w);
         }
-        let desc = buffer_desc(2 * STEP, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let desc = buffer_desc(self.wide, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         let mut resource: Option<ID3D12Resource> = None;
         // SAFETY: a plain creation.
         unsafe { self.device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut resource) }.map_err(err("a window"))?;
@@ -778,7 +795,7 @@ impl Space {
         let earlier = 3 - off / 4;
         let (step, more) = (address / STEP, u64::from(earlier) * GRANULE);
         // (The last granules of the window's second half have moved out of it.)
-        let last = ((address + len.max(1) - 1) / GRANULE).min((step + 2) * PER - 1 - u64::from(earlier));
+        let last = ((address + len.max(1) - 1) / GRANULE).min(step * PER + self.wide / GRANULE - 1 - u64::from(earlier));
         let bit = |g: u64| 1u8 << (earlier - 1 + 2 * (g / PER - step) as u32);
         let fresh = |g: &u64| self.part(g / PER).is_none_or(|p| p.in_earlier[(g % PER) as usize].load(Acquire) & bit(*g) == 0);
         if (address / GRANULE..=last).any(|g| fresh(&g)) {
@@ -827,7 +844,7 @@ impl Space {
     /// Shows the title's own memory at these bytes to the card in place: from now on both see what the other writes there. Where memory of
     /// the card stands behind them already it stays (`Ok(false)`).
     pub(crate) fn show(&self, address: u64, len: u64, wants: Wants) -> Result<bool, String> {
-        if !Self::holds(address, len) || len > STEP {
+        if !Self::holds(address, len) || len > self.longest() {
             self.counts.outside.fetch_add(1, Relaxed);
             return Err(format!("{address:#x} and {len} bytes behind it have no window"));
         }
@@ -1009,7 +1026,7 @@ impl Space {
     /// card's address has to be told.
     pub(crate) fn hold(&self, address: u64, len: u64) -> Result<bool, String> {
         let mut b = self.lock();
-        let shown = Self::holds(address, len) && len <= STEP && Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0);
+        let shown = Self::holds(address, len) && len <= self.longest() && Self::touched(address, len).any(|(g, _)| self.shown_at(g) != 0);
         // Something else may lie in the same 64 KiB that needs the title's memory there, or was given it because of such a one. What was only named by
         // addresses in this buffer was this buffer, before the engine said so, or is gone: no two things lie at one address.
         let end = address + len.max(1);
@@ -1228,7 +1245,7 @@ impl Space {
 
     /// (Under the backing's lock. `instead`: also behind what is shown in place, which it is no longer then.)
     fn back_locked(&self, b: &mut Backing, address: u64, len: u64, instead: bool) -> Result<(), String> {
-        if !Self::holds(address, len) || len > STEP {
+        if !Self::holds(address, len) || len > self.longest() {
             self.counts.outside.fetch_add(1, Relaxed);
             return Err(format!("{address:#x} and {len} bytes behind it have no window"));
         }
@@ -1347,7 +1364,7 @@ impl Space {
     ///
     /// Windows puts the block anywhere, over the beginning of a window too: then what lies behind that is in both, as with buffers.
     pub(crate) fn arena(&self, address: u64, len: u64, named: u64, read: u64) -> Result<usize, String> {
-        if address % GRANULE != 0 || !Self::holds(address, len) || len == 0 || len > STEP {
+        if address % GRANULE != 0 || !Self::holds(address, len) || len == 0 || len > self.longest() {
             return Err(format!("an arena of {len} bytes at {address:#x} does not begin on a granule, or has no window"));
         }
         let tiles = len.div_ceil(GRANULE);
@@ -1750,6 +1767,16 @@ mod tests {
     /// Different bytes for every place: a command that takes a wrong one must not find the same.
     fn bytes_of(n: usize, len: u32) -> Vec<u8> {
         (0..len).map(|i| (i.wrapping_mul(31).wrapping_add(n as u32 * 0x9e37) >> 3) as u8 ^ n as u8).collect()
+    }
+
+    /// (The length of a buffer that raw views see on a Mac has 32 bits.)
+    #[test]
+    fn a_windows_length_fits_what_keeps_it_and_the_longest_thing_fits_the_window() {
+        assert_eq!((wide(false), wide(true) >> 32, wide(true) % GRANULE), (4 << 30, 0, 0));
+        for wide in [wide(false), wide(true)] {
+            let (longest, last) = (wide - STEP, STEP - 1);
+            assert!((last + longest).div_ceil(GRANULE) <= wide / GRANULE, "{longest} bytes from a step's last one on");
+        }
     }
 
     #[test]

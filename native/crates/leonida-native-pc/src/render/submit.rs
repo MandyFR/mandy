@@ -347,7 +347,18 @@ impl Submission {
         let far: Vec<String> = self.cards.iter().map(queue).collect();
         // SAFETY: a plain query.
         let there = unsafe { self.device.GetDeviceRemovedReason() }.map_or_else(|why| format!("is gone: {why}"), |()| "is there".into());
-        format!("the card {there}, and its queues have come to signal {}", far.join("; "))
+        let at = |(which, card): (usize, &Card)| super::crash::where_it_is(&self.at_work(card)).map(|at| format!("; queue {which}{at}"));
+        let at: String = self.cards.iter().enumerate().filter_map(at).collect();
+        format!("the card {there}, and its queues have come to signal {}{at}", far.join("; "))
+    }
+
+    /// The lists up to the next signal of a queue, in their order: what it is at is in one of them. (None as well if somebody is just at them.)
+    fn at_work(&self, card: &Card) -> Vec<usize> {
+        let (Ok(landing), Ok(pairs)) = (card.landing.try_lock(), self.pairs.try_lock()) else { return Vec::new() };
+        // SAFETY: a plain query.
+        let done = unsafe { card.done.GetCompletedValue() };
+        let next = landing.iter().find(|l| l.n > done);
+        next.map_or(Vec::new(), |l| l.ran.iter().map(|&(pair, _)| pairs[pair].list.as_raw() as usize).collect())
     }
 
     /// Does what waited for the card, as far as it has come. How far that is.
