@@ -376,6 +376,7 @@
   "play.notice.after_minutes.other": "It closed after {n} minutes of play.",
   "play.notice.exe_not_started": "Windows did not start leonida.exe: {reason}. It is often the antivirus, or a damaged file: look in its quarantine, or install Mandy again.",
   "play.notice.installing": "Mandy is installing something: an update, components or a mod. Start again when it is done.",
+  "play.notice.mod_at_fault": "The game stopped in the middle of a call of the mod {mod}: turn it off on the Mods page first, then play again.",
   "play.notice.mods_loaded": "Mods were loaded ({mods}): try once without them first, a mod can cause this.",
   "play.notice.compile_refused": "Could not start the compile",
   "play.notice.crashed": "The game closed unexpectedly",
