@@ -462,6 +462,8 @@ pub fn load_mods() {
 /// called before anything else that can load a mod) is dropped, and the main
 /// module's real name back, when they are loaded.
 pub fn load_all(host: crate::host_name::Guard) {
+    // The cards as they are: a tool may have one given as another from here on.
+    leonida_gpu::real_card::note();
     load_mfg();
     note_fg_tools();
     load_winmm(host.shown_as());
