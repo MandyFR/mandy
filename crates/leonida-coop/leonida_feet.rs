@@ -62,7 +62,15 @@ fn keep_the_street_on_its_feet(
     let dead: std::collections::BTreeSet<u64> = slots.iter().filter(|s| !s.is_veh && (s.last_dead || s.pending_dead)).map(|s| s.ent_ptr).collect();
     let lie: Vec<u64> = who_lies().iter().map(|f| f.ped).collect();
     let mut feet = FEET.lock().unwrap_or_else(|e| e.into_inner());
-    feet.retain(|ped, one| here.people.iter().any(|o| (o.ped, o.number) == (*ped, one.0)));
+    // Who is no longer looked after may go loose again, before they are forgotten: a shot from here reaches farther than that,
+    // and nobody would let go of them when they come back.
+    feet.retain(|ped, (number, may, _)| {
+        let stays = here.people.iter().any(|o| (o.ped, o.number) == (*ped, *number));
+        if !stays && !*may && person_is_all_there(base, rvas, *ped, *number) {
+            may_go_loose(base, rvas, *ped, true);
+        }
+        stays
+    });
     for one in &here.people {
         let may = anybody
             || dead.contains(&one.ped)
@@ -137,6 +145,15 @@ mod leonida_feet_tests {
         slots[0].last_dead = true;
         assert_eq!(step(&slots), MOVES);
         slots[0].last_dead = false;
+        // Held, they go out of sight, a rifle comes out, and they come back.
+        assert_eq!(step(&slots), HELD);
+        let stood = fake_title::place(somebody);
+        fake_title::set_place(somebody, [stood[0] + 200.0, stood[1], stood[2]]);
+        assert_eq!(step(&slots), MOVES);
+        note_weapon_out(&t.table, 5, true);
+        fake_title::set_place(somebody, stood);
+        assert_eq!(step(&slots), MOVES);
+        note_weapon_out(&t.table, 5, false);
         // As it was.
         SAY_NO.with_borrow_mut(|no| no.push("LEONIDA_ONLINE_STREET_FEET"));
         assert_eq!(step(&slots), MOVES);

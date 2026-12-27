@@ -72,6 +72,8 @@ fn stays_by_name(base: u64, rvas: &RvaTable, ped: u64) -> bool {
         && !made_here(rvas, ped)
         && character_of(base, rvas, entity_number(rvas, ped)) > 0x10000
         && read_ped_vehicle_ptr(base, rvas, ped).is_none()
+        // (Dead, they sell nothing: the host's is there instead.)
+        && !is_ped_dead_safe(base, rvas, ped)
 }
 
 /// Now and then, while the streets are the host's: who of `around` stays.
@@ -224,6 +226,18 @@ mod leonida_own_characters_tests {
         slots[0].target_pos = at(16.0);
         assert!(make_way_for_the_named(BASE, &t.table, &mut slots).is_empty());
         assert!(is_here_by_name(&slots[0]) && !is_here_by_name(&slots[1]));
+        // Dead here, they make room for the host's, who lives.
+        note_the_named(BASE, &t.table, [clerk].into_iter(), 40_000);
+        make_way_for_the_named(BASE, &t.table, &mut slots);
+        assert!(is_here_by_name(&slots[0]));
+        let had = fake_title::health(clerk);
+        fake_title::set_health_to(clerk, 0.0);
+        note_the_named(BASE, &t.table, [clerk].into_iter(), 60_000);
+        make_way_for_the_named(BASE, &t.table, &mut slots);
+        assert!(slots.iter().all(|s| !is_here_by_name(s)));
+        fake_title::set_health_to(clerk, had);
+        note_the_named(BASE, &t.table, [clerk].into_iter(), 80_000);
+        make_way_for_the_named(BASE, &t.table, &mut slots);
         fake_title::remove(clerk);
         make_way_for_the_named(BASE, &t.table, &mut slots);
         assert!(slots.iter().all(|s| !is_here_by_name(s)));
