@@ -75,8 +75,9 @@ Measured on the Mac above unless it says otherwise.
 * **DLSS is to be had, and is MetalFX.** D3DMetal brings a bridge that answers to NVIDIA's names (`nvngx-on-metalfx.dll`). It wants to be found as `nvngx`, which `mandy.sh` sees to
   with links in a folder of its own (`WINEDLLPATH`), and says it has nothing until files with the names of NVIDIA's models are there: empty ones do. `dlss.rs` asks it like the driver's
   part. In play it made 1920x1080 of 960x544 at 30 frames a second, as sharp to the eye as the game's own upscaler from two thirds. It says it takes the noise out of rays as well, which
-  has not been tried. Its frame generation refuses every picture (`0xbad00000`; why is not known); Mandy's own (MVFG) works behind MetalFX: 60 pictures a second shown for 30, one in ten
-  after more than 23.5 ms where 16.7 would be even. With `D3DM_ENABLE_METALFX=1` the card says it is NVIDIA's, and all programs would be made anew for one: it is not set, and not needed.
+  has not been tried. Its frame generation makes one picture to a frame, and refuses all of them (`0xbad00000`) without a place to copy the engine's own picture to
+  (`DLSSG.OutputReal`), which NVIDIA's part may go without: `dlssg.rs` gives it one on a Mac. Behind MetalFX it and Mandy's own (MVFG) both had 60 pictures a second shown for 30, as even as
+  each other: one in ten after more than 18.5 to 25.6 ms where 16.7 would be even, by ten seconds. Six looks at the window showed no trails. With `D3DM_ENABLE_METALFX=1` the card says it is NVIDIA's, and all programs would be made anew for one: it is not set, and not needed.
 * **`GetCachedBlob` gives no bytes** ("Pipelines before play" in PC_RENDER.md).
 * **A stuck card stays stuck.** No device is lost, and the process cannot be ended: it stays, with its memory, and the card goes on at full load until
   the Mac is started again. `LEONIDA_NATIVE_D3D12_DRED=1` says in the log what the card was at.

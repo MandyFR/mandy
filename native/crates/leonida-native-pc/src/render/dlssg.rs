@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
 use super::dlss::{Map, NGX, ONE, Params, held, slot, well};
-use super::generate::{Inputs, MOST, View, single};
+use super::generate::{Inputs, MOST, View, plain, single, texture};
 use super::arch::{Arch, arch};
 
 /// `NVSDK_NGX_Feature_FrameGeneration`.
@@ -60,6 +60,8 @@ pub(super) struct Feature {
     handle: usize,
     params: usize,
     pub(super) of: For,
+    /// Where Apple's part copies the engine's own picture to, which nobody shows: without a place for it, it refuses every picture. (NVIDIA's may go without.)
+    real: Option<ID3D12Resource>,
 }
 
 impl Drop for Feature {
@@ -107,7 +109,15 @@ impl Feature {
             return Err(refusal(of, said));
         }
         tracing::info!("frame generation: DLSS's is made for {of:?}");
-        Ok(Feature { handle: handle as usize, params: params as usize, of })
+        let mut feature = Feature { handle: handle as usize, params: params as usize, of, real: None };
+        if crate::panels::on_mac() {
+            let mut device: Option<ID3D12Device> = None;
+            // SAFETY: a plain question to an open list.
+            unsafe { list.GetDevice(&mut device) }.map_err(crate::d3d::err("the list's device"))?;
+            // (D3DMetal has no layouts: it is written where it stands.)
+            feature.real = device.map(|d| texture(&d, &plain(of.size, of.format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))).transpose()?;
+        }
+        Ok(feature)
     }
 }
 
@@ -165,9 +175,10 @@ impl Work<'_> {
         for (name, texture) in [(c"DLSSG.Backbuffer", self.picture), (c"DLSSG.MVecs", &self.inputs.copies.vectors), (c"DLSSG.Depth", &self.inputs.copies.depth)] {
             map.resource(name, texture.as_raw());
         }
-        for name in [c"DLSSG.HUDLess", c"DLSSG.UI", c"DLSSG.UIAlpha", c"DLSSG.OutputReal", c"DLSSG.OutputDisableInterpolation"] {
+        for name in [c"DLSSG.HUDLess", c"DLSSG.UI", c"DLSSG.UIAlpha", c"DLSSG.OutputDisableInterpolation"] {
             map.resource(name, std::ptr::null_mut());
         }
+        map.resource(c"DLSSG.OutputReal", self.feature.real.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw()));
         map.resource(c"DLSSG.BidirectionalDistortionField", self.field.map_or(std::ptr::null_mut(), |f| f.as_raw()));
         for (name, matrix) in [
             (c"DLSSG.CameraViewToClip", &to_clip),
