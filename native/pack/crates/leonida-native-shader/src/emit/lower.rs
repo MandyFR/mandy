@@ -903,6 +903,8 @@ struct Lower<'a> {
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
     rules: super::by_hash::Rules,
+    /// What the count's compare of `by_hash::UNCOUNTED` was, once emitted.
+    within_count: Option<V>,
     /// IR blocks in which the lowering put a group barrier.
     meets: Vec<usize>,
     /// The branches a stripped form left out ([`crate::ir::left`]): where the console's
@@ -3740,6 +3742,7 @@ impl<'a> Lower<'a> {
             counters: HashMap::new(),
             abort: None,
             rules: super::by_hash::current(),
+            within_count: None,
             meets: Vec::new(),
             every: &fixed.every,
             quad_live: HashMap::new(),
@@ -14447,8 +14450,27 @@ impl<'a> Lower<'a> {
             r
         };
         let r = self.raw_kept(inst, r)?;
+        let r = self.uncounted_compare(inst, r)?;
         self.lane_bits_for(inst, r);
         Ok(())
+    }
+
+    /// The result `r` of a compare, as `by_hash::UNCOUNTED` has it.
+    fn uncounted_compare(&mut self, inst: &Inst, r: V) -> Result<V, Why> {
+        let Some(u) = super::by_hash::current_lowering().uncounted else {
+            return Ok(r);
+        };
+        let at = inst.machine.offset;
+        if at == u.count {
+            self.within_count = Some(r);
+            return Ok(self.s.m.bool(true));
+        }
+        let Some(&(_, is)) = u.past.iter().find(|e| e.0 == at) else {
+            return Ok(r);
+        };
+        let within = self.within_count.ok_or("a compare before its count")?;
+        let is = self.s.m.bool(is);
+        Ok(self.s.m.select(self.cur, within, r, is))
     }
 
     fn lane(&mut self, inst: &Inst, value: Option<bool>) {
