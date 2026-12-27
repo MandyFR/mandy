@@ -766,6 +766,10 @@ unsafe fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.
+    if crate::script_reads::recover(unsafe { &*(*info).ExceptionRecord }, unsafe { &mut *(*info).ContextRecord }) {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // SAFETY: as above.
     if crate::title_faults::recover(unsafe { &*(*info).ExceptionRecord }, unsafe { &mut *(*info).ContextRecord }) {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
@@ -1105,6 +1109,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }
     if let Some(text) = crate::script_guard::for_the_report(record, context) {
+        line(text);
+    }
+    if let Some(text) = crate::script_reads::for_the_report() {
         line(text);
     }
     if let Some(text) = crate::title_faults::for_the_report() {
