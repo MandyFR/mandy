@@ -3,11 +3,12 @@
 Mandy is a Windows program. On an Apple Silicon Mac it runs under CrossOver's Wine with Apple's D3DMetal, which makes Metal of Direct3D 12; Rosetta 2 runs
 its x86-64 code. The way there is [WinMac](https://github.com/sahib453/WinMac)'s, and so is much of what is known about it ([credits.md](credits.md)).
 
-**Where it stands.** Only the native engine ([native-engine.md](native-engine.md)) has been tried in play, on one Mac (M4 Max, 36 GB, macOS 26.7, D3DMetal 4.0 beta 4), without
-ray tracing. It reaches the world and holds the 30 frames a second it is limited to (Series S, 1920x1080 by the game's own upscaler): 29.6 to 30.0 over a minute each, at the
-start and in the city at noon, by a script that stands still. Four starts in a row, of 164 to 228 s each, did not get stuck. While pipelines are still being compiled it
-is 23 to 30. What lies in the shade, and people, are nearly black; why is not known. Those starts had `LEONIDA_NATIVE_RENDER_PREPARE=0`: without it some 110,000 pipelines are
-compiled before play. Nobody has played with it yet, the launcher knows nothing of Macs, and what is given out is built for Windows alone.
+**Where it stands.** Only the native engine ([native-engine.md](native-engine.md)) has been tried in play, on one Mac (M4 Max, 36 GB, macOS 26.7, D3DMetal 4.0 beta 4).
+It reaches the world and holds the 30 frames a second it is limited to (Series S, 1920x1080 by the game's own upscaler): 29.6 over a minute in the
+city at noon without ray tracing, 30.0 with it, by a script that stands still, and less while pipelines are still being compiled. Six starts in a row, of 164 to 330 s each,
+did not get stuck, two of them with rays. Without rays what lies in the shade is nearly black. With or without them clothes and roads are black: their mesh programs are most
+likely among those over 32 KiB that are left out (below). Those starts had `LEONIDA_NATIVE_RENDER_PREPARE=0`: without it some 110,000 pipelines are compiled
+before play. Nobody has played with it yet, the launcher knows nothing of Macs, and what is given out is built for Windows alone.
 On a PC nothing of this counts: it goes by `wine_get_host_version` (`on_mac`) or by the kind of card.
 
 ## Building it on a Mac
@@ -44,7 +45,8 @@ Measured on the Mac above unless it says otherwise.
   skin; here it is all of them, and nobody has looked at a lit face closely yet.
 * **Programs are compiled for Macs alone** (`amd-32-later-mac`, [the pack's README](../native/pack/README.md)): the order of an export's values, the `HASH` part, the level of a writable image; and no mesh program over 32 KiB is made.
 * **A structure for rays cannot be built in a reserved buffer**: D3DMetal dies of it ("Structures for rays" in PC_RENDER.md). In one with memory of its own, rays
-  hit what they should in the tests; they have not been tried in play.
+  hit what they should in the tests, and light the shade in play. The first start with them stands still while their programs are compiled, once for 130 s: that is no
+  stuck card (it is at rest), and the next start has them.
 * **`GetCachedBlob` gives no bytes** ("Pipelines before play" in PC_RENDER.md).
 * **A stuck card stays stuck.** No device is lost, and the process cannot be ended: it stays, with its memory, and the card goes on at full load until
   the Mac is started again. `LEONIDA_NATIVE_D3D12_DRED=1` says in the log what the card was at.
