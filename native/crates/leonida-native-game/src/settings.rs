@@ -415,6 +415,19 @@ pub const fn size(width: u32, height: u32) -> f64 {
     (width as u64 * 65536 + height as u64) as f64
 }
 
+/// The size a short name such as `1440p` means, as a number made by [`size`]: `LEONIDA_RESOLUTION` and the launcher have them.
+pub fn short_size(text: &str) -> Option<f64> {
+    let (w, h) = match text.trim().to_ascii_lowercase().as_str() {
+        "4k" | "2160p" => (3840, 2160),
+        "1440p" => (2560, 1440),
+        "1080p" => (1920, 1080),
+        "936p" => (1664, 936),
+        "720p" => (1280, 720),
+        _ => return None,
+    };
+    Some(size(w, h))
+}
+
 /// The width and the height of a number made by [`size`].
 pub fn size_of(v: f64) -> (u32, u32) {
     let n = v as u64;

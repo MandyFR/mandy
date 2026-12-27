@@ -1155,9 +1155,9 @@ impl State {
             let mut said = abi::DlssgState::default();
             // SAFETY: a structure to fill.
             let code = unsafe { (f.get_state)(&abi::ViewportHandle::new(0), &mut said, std::ptr::null()) };
-            self.most.number = if code == abi::RESULT_OK { super::unlocker::most(said.num_frames_to_generate_max).clamp(1, generate::MOST) } else { 1 };
+            self.most.number = most_of(code, super::unlocker::most(said.num_frames_to_generate_max));
             MOST.store(self.most.number, Relaxed);
-            self.can_wait = code == abi::RESULT_OK && said.is_vsync_support_available == abi::TRUE;
+            self.can_wait = fine(code) && said.is_vsync_support_available == abi::TRUE;
             tracing::info!("Streamline: it makes up to {} pictures to a frame here, which {} wait for the screen's refresh ({})", self.most.number, if self.can_wait { "can" } else { "cannot" }, abi::result_name(code));
             if first {
                 tries(|t| t.pictures += 1);
@@ -1191,6 +1191,12 @@ impl State {
         self.retained |= made > 0;
         Ok(())
     }
+}
+
+/// The most pictures to a frame, where it answers `code` and that it makes up to `said`. (With the card's memory full, as on an 8 GB card in Series X, the
+/// answer is a warning and right all the same. Taken for no answer it held every such card at 2x.)
+fn most_of(code: i32, said: u32) -> u32 {
+    if fine(code) { said.clamp(1, generate::MOST) } else { 1 }
 }
 
 /// Of `asked` pictures to a frame it is told to make `told`, and by its own count makes `makes` (none: it does not say).

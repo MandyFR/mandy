@@ -310,6 +310,14 @@ fn what_it_shows_is_counted_and_not_what_it_was_told() {
     assert_eq!((fewer.came(1, 2), fewer.holds()), (1, None));
 }
 
+/// A card whose memory is full answers with a warning, and what it says of itself is right.
+#[test]
+fn a_full_card_makes_as_many_as_it_says() {
+    assert_eq!([abi::RESULT_OK, abi::RESULT_WARN_OUT_OF_VRAM].map(|code| most_of(code, 5)), [5, 5]);
+    assert_eq!([0, 1, 3, 9].map(|said| most_of(abi::RESULT_WARN_OUT_OF_VRAM, said)), [1, 1, 3, generate::MOST]);
+    assert_eq!(most_of(-1, 5), 1, "no answer");
+}
+
 #[test]
 fn it_is_asked_again_how_many_it_makes_once_another_number_is_picked() {
     let mut most = Most { number: 0, wanted: 0 };

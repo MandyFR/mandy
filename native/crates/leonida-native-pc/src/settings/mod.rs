@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use leonida_native_core::patience::Patience;
 use leonida_native_game::hooks::SettingsManager;
-use leonida_native_game::settings::{BLOCK_SIZE, Kind, Light, Ours, SETTINGS, ScreenEffect, Setting, Target, When, anothers_key, size, size_of};
+use leonida_native_game::settings::{BLOCK_SIZE, Kind, Light, Ours, SETTINGS, ScreenEffect, Setting, Target, When, anothers_key, short_size, size, size_of};
 
 use crate::engine;
 
@@ -169,6 +169,8 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         },
         Target::NeuralStrength(_) | Target::NeuralLocalTone if text.parse::<f64>().is_ok() => text.parse().ok().filter(|v| (0.0..=1.0).contains(v)),
         Target::HdrPaperWhite => text.parse().ok().filter(|v| (80.0..=500.0).contains(v)),
+        // (Those are no choices of the row: anything else goes by it, below.)
+        Target::OutputSize { .. } if short_size(text).is_some() => short_size(text),
         // (The usual engine's variable names the rules of its pacer; one of them is here.)
         Target::FramePacer if word == "steady" => Some(1.0),
         Target::DisplayMode => match word.as_str() {
@@ -1348,6 +1350,9 @@ mod tests {
             ("color_tint", "gold", Some(50.0)),
             ("color_tint", "215", Some(215.0)),
             ("color_grain", "off", Some(0.0)),
+            ("resolution", "1440p", Some(size(2560, 1440))),
+            ("resolution", "4K", Some(size(3840, 2160))),
+            ("resolution", "1080x", None),
             ("hud_scale", "75%", Some(0.75)),
             ("hud_scale", "2", None),
             ("hud_placement", "Screen Edges", Some(1.0)),
