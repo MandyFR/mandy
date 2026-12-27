@@ -478,6 +478,8 @@ struct Running {
     /// The frames set to be interpolated now.
     interpolated: u32,
     enabled: bool,
+    /// When the frame before was told of.
+    told: Option<std::time::Instant>,
     /// The frame id last given to `xellSleep`.
     slept: Option<u32>,
     waits: Waits,
@@ -702,6 +704,7 @@ pub(crate) fn swap_chain(
         sdk_most,
         interpolated,
         enabled: false,
+        told: None,
         slept: None,
         waits: Waits::asked(leonida_core::switch::word("LEONIDA_XELL_SLEEP", &["0", "1", "auto"])),
         meter: Meter::new(),
@@ -916,13 +919,15 @@ pub(crate) fn tag(list: &ID3D12GraphicsCommandList, hudless: Option<Hudless>, si
     };
     let rest = crate::dlssfg::XEFG_INPUT_STATE;
     let (view, projection) = input.camera.map_or((IDENTITY, IDENTITY), |(v, p)| (flat(v), flat(p)));
+    let now = std::time::Instant::now();
+    let before = r.told.replace(now);
     let constants = FrameConstants {
         view,
         projection,
         jitter: input.jitter,
         motion_scale: input.vectors_scale,
         reset_history: u32::from(input.reset || !r.enabled),
-        frame_render_time: 0.0,
+        frame_render_time: frame_time(before, now, r.enabled),
     };
     let raw = list.as_raw();
     // SAFETY: a live context and an open list; the resources live until the list has run (held by the caller).
@@ -1033,6 +1038,11 @@ impl Waits {
         }
         last
     }
+}
+
+/// What it is told a frame took, in milliseconds: 0, for not known, where none was told of right before.
+fn frame_time(before: Option<std::time::Instant>, now: std::time::Instant, went_on: bool) -> f32 {
+    before.filter(|_| went_on).map_or(0.0, |before| now.saturating_duration_since(before).as_secs_f32() * 1000.0)
 }
 
 fn set_enabled(api: &Api, r: &mut Running, on: bool) {
@@ -1248,5 +1258,13 @@ mod tests {
         assert_eq!(found_in(&dirs).as_deref(), Some(temp.path()));
         std::fs::write(xess.join(XELL_DLL), b"x").unwrap();
         assert_eq!(found_in(&dirs).as_deref(), Some(xess.as_path()));
+    }
+
+    #[test]
+    fn a_frame_is_told_how_long_it_took_and_nothing_after_a_pause() {
+        let now = std::time::Instant::now();
+        let before = now.checked_sub(std::time::Duration::from_millis(20));
+        assert!((super::frame_time(before, now, true) - 20.0).abs() < 0.01);
+        assert_eq!([super::frame_time(before, now, false), super::frame_time(None, now, true)], [0.0; 2]);
     }
 }
