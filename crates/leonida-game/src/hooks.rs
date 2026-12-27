@@ -1867,6 +1867,45 @@ impl DetailPoints {
     pub const POINTS: usize = 0x4D0;
 }
 
+/// The title's pool of jobs it hands to its workers, where it is found empty and where a job goes back (`apps/leonida`
+/// `spare_jobs.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct SpareJobs {
+    /// From the look at the pool's head to the end of the wait for a job. (Not a function: only compared.)
+    pub taking: Function,
+    /// The wait's first instruction, `mov [rsp + 0x28], r14`: the pool in `r12`, the request in `rsi`.
+    pub empty: Function,
+    /// Where the title goes on with its job in `rbx`.
+    pub taken: usize,
+    /// What gives a job (`rsi`) back to the pool. (Not a function: only compared.)
+    pub giving: Function,
+    /// Its first instruction, the load of the pool into `rcx`.
+    pub give: Function,
+    /// Where the title goes on once it is back.
+    pub given: usize,
+    /// The offset in the image of the pool's address.
+    pub pool: usize,
+}
+
+impl SpareJobs {
+    /// In a request's flags (at 8): the caller wants the job's number in the pool as well.
+    pub const NUMBERED: u8 = 0x10;
+    /// The bytes of a job, and where the pool has them.
+    pub const JOB: usize = 0x130;
+    pub const STRIDE: usize = 8;
+}
+
+/// [`SpareJobs`] of build 1.0.2.1.
+pub const SPARE_JOBS: SpareJobs = SpareJobs {
+    taking: Function { rva: 0x5_4907, entry: Code::new(318, 0x5c43_1f12_c146_c554), rip_relative: &[] },
+    empty: Function { rva: 0x5_4982, entry: Code::new(5, 0x47bc_5304_92b6_955a), rip_relative: &[] },
+    taken: 0x5_4A45,
+    giving: Function { rva: 0x256_FD63, entry: Code::new(146, 0xc6fa_acce_a9ba_8bfa), rip_relative: &[] },
+    give: Function { rva: 0x256_FD63, entry: Code::new(7, 0xa836_f32e_8666_918a), rip_relative: &[3] },
+    given: 0x256_FDF5,
+    pool: 0x764_A8F0,
+};
+
 /// A search in the title's table of what a frame draws that has no end where there is nothing to find (`apps/leonida`
 /// `list_search.rs`). Every other search of the table ends at a group with a place never used.
 #[derive(Debug, Clone, Copy)]
@@ -2235,6 +2274,7 @@ pub struct Hooks {
     pub slot_pools: Option<[SlotPool; 2]>,
     pub list_search: Option<ListSearch>,
     pub detail_points: Option<DetailPoints>,
+    pub spare_jobs: Option<SpareJobs>,
     pub late_mark: Option<LateMark>,
     pub texture_pool: Option<TexturePool>,
     pub reset_pass: Option<ResetPass>,
@@ -2799,6 +2839,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         around: Function { rva: 0x314_BC8F, entry: Code::new(23, 0x8dbe_9061_c726_3d43), rip_relative: &[] },
         room: Function { rva: 0x314_BC94, entry: Code::new(12, 0xf3c7_6adc_5100_a4d1), rip_relative: &[] },
     }),
+    spare_jobs: Some(SPARE_JOBS),
     late_mark: Some(LateMark {
         whole: Function { rva: 0xE5_0F40, entry: Code::new(272, 0x55f6_aaf3_37e2_fb0c), rip_relative: &[] },
         mark: Function { rva: 0xE5_0F92, entry: Code::new(11, 0xecac_06d4_b997_eadf), rip_relative: &[] },

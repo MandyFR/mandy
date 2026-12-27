@@ -67,6 +67,7 @@ mod run;
 mod script_end;
 mod shader;
 mod slot_pools;
+mod spare_jobs;
 mod stream_speed;
 mod subrender;
 mod reset_pass;
