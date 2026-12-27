@@ -11,6 +11,7 @@ mod child_guard;
 mod constant_room;
 mod copyback;
 mod dark_edges;
+mod detail_points;
 mod draw_records;
 #[cfg(windows)]
 mod drawn_first;

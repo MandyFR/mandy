@@ -1847,6 +1847,26 @@ pub const SLOT_POOLS: [SlotPool; 2] = [
     },
 ];
 
+/// The further points a vehicle's distances to the cameras are worked out from: a list on the heap that one function
+/// adds to every frame, and that another copies now and then into 256 floats on its stack (`apps/leonida`
+/// `detail_points.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct DetailPoints {
+    /// The function that copies them and empties the list, whole. (Only compared.)
+    pub reader: Function,
+    /// What adds a point: from the load of `rdx` ahead of [`Self::room`] to the jump behind it. (Not a function.)
+    pub around: Function,
+    /// In there, `mov eax, [rbp + COUNT]` and `cmp eax, [rbp + ROOM]`: the list's owner in `rbp`.
+    pub room: Function,
+}
+
+impl DetailPoints {
+    /// In the owner: how many the list has room for, how many it has, and where they are.
+    pub const ROOM: usize = 0x4C8;
+    pub const COUNT: usize = 0x4CC;
+    pub const POINTS: usize = 0x4D0;
+}
+
 /// A search in the title's table of what a frame draws that has no end where there is nothing to find (`apps/leonida`
 /// `list_search.rs`). Every other search of the table ends at a group with a place never used.
 #[derive(Debug, Clone, Copy)]
@@ -2214,6 +2234,7 @@ pub struct Hooks {
     pub unsubscribes: Option<[Unsubscribe; 2]>,
     pub slot_pools: Option<[SlotPool; 2]>,
     pub list_search: Option<ListSearch>,
+    pub detail_points: Option<DetailPoints>,
     pub late_mark: Option<LateMark>,
     pub texture_pool: Option<TexturePool>,
     pub reset_pass: Option<ResetPass>,
@@ -2772,6 +2793,11 @@ const HOOKS: &[Hooks] = &[Hooks {
         next: 0x50E_B9D3,
         look: 0x50E_B80F,
         leave: 0x50E_B910,
+    }),
+    detail_points: Some(DetailPoints {
+        reader: Function { rva: 0x3D4_3BD0, entry: Code::new(4261, 0xa90d_e379_ac70_d7ca), rip_relative: &[] },
+        around: Function { rva: 0x314_BC8F, entry: Code::new(23, 0x8dbe_9061_c726_3d43), rip_relative: &[] },
+        room: Function { rva: 0x314_BC94, entry: Code::new(12, 0xf3c7_6adc_5100_a4d1), rip_relative: &[] },
     }),
     late_mark: Some(LateMark {
         whole: Function { rva: 0xE5_0F40, entry: Code::new(272, 0x55f6_aaf3_37e2_fb0c), rip_relative: &[] },
