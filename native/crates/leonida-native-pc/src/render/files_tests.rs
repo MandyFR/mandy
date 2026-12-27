@@ -266,7 +266,7 @@ fn a_texture_gets_finer_and_coarser_in_its_place() {
     drop(fine);
     let kept = f.books().store.kept_bytes;
     assert!(kept > 0);
-    assert!(f.books().store.trim(0) > 0);
+    assert!(!f.books().store.trim(0).is_empty());
     f.settle();
     let (all, free) = f.card.memory();
     assert_eq!(all, free);
@@ -735,4 +735,290 @@ fn a_large_card_keeps_more_of_itself_free() {
     }
     assert_eq!(reserve(22_300 * MIB) / MIB, 3337);
     assert_eq!(reserve(30_700 * MIB) / MIB, 6137);
+}
+
+/// A texture evicted from the card is copied into GPU-visible system memory by the copy queue and comes back without storage reads.
+#[test]
+fn a_kept_texture_comes_back_from_gpu_visible_memory_without_a_read() {
+    let Some(b) = Bench::new() else { return };
+    let file = File::new(described(3, 256, 256, 1, 9, 98), 11);
+    let (p, f) = (&b.port, &b.port);
+    let host_allowed = f.books().store.host.allowed();
+    if host_allowed < file.layout.size {
+        println!("skipped: host cache budget is {host_allowed} bytes");
+        return;
+    }
+    let range = file.range(Kind::Whole, 0, Some(1));
+    let first = p.hand_out(&range);
+    b.read(first, 0, &file.tiled, true);
+    p.issued(first);
+    f.settle();
+    b.holds(first, &file, 0);
+    // While it lies in VRAM there is no snapshot of it in system memory.
+    assert!(f.books().store.host.entries.is_empty(), "nothing captured at load time");
+    let reads_before = f.counts.reads.load(Relaxed);
+    let restores_before = f.counts.host_restores.load(Relaxed);
+    // Drop it from the card's kept cache: its rows are copied to a RAM snapshot by the copy queue.
+    p.release(first);
+    f.frame();
+    let evicted = f.books().store.trim(0);
+    assert_eq!(evicted.len(), 1);
+    let captures = {
+        let mut books = f.books();
+        let allowed = books.store.host.allowed();
+        let mut released = Vec::new();
+        let captures = f.take_evicted(&mut books, evicted, allowed, true, &mut released);
+        books.store.host.publish();
+        drop(released);
+        captures
+    };
+    assert_eq!(captures.len(), 1, "captured on eviction");
+    for capture in captures {
+        f.card.send_capture(capture);
+    }
+    f.settle();
+    assert!(b.texture(first).is_none());
+    {
+        let books = f.books();
+        assert_eq!(books.store.host.entries.len(), 1, "captured once");
+        let snap = &books.store.host.entries.values().next().expect("one entry").snap;
+        assert_eq!(snap.pieces.len() as u32, file.layout.desc.mips);
+        assert_eq!(snap.bytes, file.pieces.values().map(|p| p.len() as u64).sum::<u64>());
+    }
+    // Ask for the same file texture again: no read, one direct copy-queue restore.
+    let second = p.hand_out(&range);
+    assert!(!p.wants_reads(second), "the snapshot answers the read");
+    p.issued(second);
+    f.settle();
+    assert_eq!(f.counts.reads.load(Relaxed), reads_before, "no storage reads");
+    assert_eq!(f.counts.host_restores.load(Relaxed), restores_before + 1);
+    assert_eq!(f.counts.host_errors.load(Relaxed), 0);
+    b.holds(second, &file, 0);
+    // The entry stays as a duplicate until its TTL, without being renewed by use in VRAM.
+    {
+        let books = f.books();
+        assert_eq!(books.store.host.entries.len(), 1);
+        let entry = books.store.host.entries.values().next().expect("one entry");
+        assert!(entry.resident);
+        assert!(books.store.host.resident_bytes > 0);
+    }
+    println!("{}", f.line());
+    b.quiet();
+}
+
+/// Cache admission uses actual pressure: the reserve alone does not make 11 GiB evictions cache-worthy, while 8 GiB churn does.
+#[test]
+fn cache_pressure_threshold_separates_8_and_11_gib_runs() {
+    const MIB: u64 = 1 << 20;
+    // 8 GiB: free 568 MiB is under 3/4 of the 1 GiB reserve; free 988 MiB is not.
+    assert!(under_pressure(8192 * MIB, 7624 * MIB));
+    assert!(!under_pressure(8192 * MIB, 7204 * MIB));
+    // 11 GiB budget (12 GB card): observed free 872..1086 MiB was never real pressure.
+    assert!(!under_pressure(11006 * MIB, 10085 * MIB));
+    assert!(!under_pressure(11006 * MIB, 10134 * MIB));
+    // 16 GiB: reserve grows (1365 MiB), threshold is 3/4 of it (~1024 MiB).
+    assert!(!under_pressure(16384 * MIB, (16384 - 1500) * MIB));
+    assert!(under_pressure(16384 * MIB, (16384 - 900) * MIB));
+}
+
+/// The TTL is idle time from eviction; refresh renews it only when the texture leaves VRAM again.
+#[test]
+fn host_cache_expires_without_a_new_eviction_and_refreshes_on_one() {
+    let mut c = HostCache::default();
+    c.allowed = 1000;
+    let name = Name { path: 1, index: 2, first: 0 };
+    let key = [0u32; 14];
+    let snap = |bytes| HostSnapshot { pieces: Vec::new(), bytes };
+    let mut released = Vec::new();
+    c.insert(name, key, snap(100), 10, &mut released);
+    // A restore does not renew the TTL, and marks the duplicate resident.
+    assert!(c.find(name, &key).is_some());
+    c.found(name, &key, 100);
+    assert_eq!((c.resident_bytes, c.resident_peak), (100, 100));
+    c.expire(39, &mut released);
+    assert_eq!(c.entries.len(), 1);
+    c.expire(40, &mut released);
+    assert!(c.entries.is_empty());
+    assert_eq!((c.expired, c.expired_bytes, c.resident_bytes), (1, 100, 0));
+    assert_eq!(released.len(), 1);
+    c.missed(name, &key);
+    assert_eq!(c.expired_asked, 1);
+    c.missed(name, &key);
+    assert_eq!(c.expired_asked, 1, "counted once");
+    // Evicted again within the TTL: the same snapshot stays and its time is renewed.
+    released.clear();
+    c.insert(name, key, snap(100), 100, &mut released);
+    assert!(c.refresh(name, &key, 120, &mut released));
+    assert_eq!((c.refresh, c.entries.len(), c.captures), (1, 1, 2));
+    c.expire(149, &mut released);
+    assert_eq!(c.entries.len(), 1);
+    c.expire(150, &mut released);
+    assert!(c.entries.is_empty());
+    // Evicted again after the TTL: the old snapshot is dropped and a new one is captured.
+    released.clear();
+    c.insert(name, key, snap(100), 200, &mut released);
+    assert!(!c.refresh(name, &key, 230, &mut released));
+    assert!(c.entries.is_empty());
+    assert_eq!((c.expired, released.len()), (3, 1));
+    // Over budget: the least recently evicted snapshot goes first.
+    released.clear();
+    let other = Name { path: 3, index: 4, first: 0 };
+    c.insert(name, key, snap(100), 300, &mut released);
+    c.insert(other, key, snap(100), 301, &mut released);
+    c.allowed = 100;
+    c.trim(&mut released);
+    assert_eq!((c.entries.len(), c.capacity_evicted, released.len()), (1, 1, 1));
+    assert!(c.entries.contains_key(&(other, key)));
+    assert_eq!(c.line().contains("duplicate resident"), true);
+}
+
+/// A delayed copy of a texture whose snapshot was refreshed later must not rewind its TTL.
+#[test]
+fn host_cache_delayed_capture_does_not_rewind_ttl() {
+    let mut c = HostCache::default();
+    c.allowed = 1000;
+    let name = Name { path: 1, index: 2, first: 0 };
+    let key = [0u32; 14];
+    let mut released = Vec::new();
+    c.insert(name, key, HostSnapshot { pieces: Vec::new(), bytes: 100 }, 10, &mut released);
+    assert!(c.refresh(name, &key, 20, &mut released));
+    // A capture from the eviction at tick 10 finishes late.
+    c.insert(name, key, HostSnapshot { pieces: Vec::new(), bytes: 100 }, 10, &mut released);
+    c.expire(49, &mut released);
+    assert_eq!(c.entries.len(), 1, "the refreshed TTL stays at tick 20");
+    c.expire(50, &mut released);
+    assert!(c.entries.is_empty());
+}
+
+/// A newer snapshot replaces an older one for the same name and key.
+#[test]
+fn host_cache_newer_capture_replaces_older() {
+    let mut c = HostCache::default();
+    c.allowed = 1000;
+    let name = Name { path: 1, index: 2, first: 0 };
+    let key = [0u32; 14];
+    let mut released = Vec::new();
+    c.insert(name, key, HostSnapshot { pieces: Vec::new(), bytes: 100 }, 10, &mut released);
+    c.insert(name, key, HostSnapshot { pieces: Vec::new(), bytes: 100 }, 20, &mut released);
+    assert_eq!(released.len(), 1);
+    assert_eq!(c.expired, 0);
+    c.expire(49, &mut released);
+    assert_eq!(c.entries.len(), 1, "replaced snapshot has the newer tick");
+    c.expire(50, &mut released);
+    assert!(c.entries.is_empty());
+    assert_eq!(c.expired, 1);
+}
+
+fn p_release_evict(f: &Files, handle: u64) {
+    f.release(handle);
+    f.frame();
+    let evicted = f.books().store.trim(0);
+    let captures = {
+        let mut books = f.books();
+        let allowed = books.store.host.allowed();
+        let mut released = Vec::new();
+        let captures = f.take_evicted(&mut books, evicted, allowed, true, &mut released);
+        books.store.host.publish();
+        drop(released);
+        captures
+    };
+    assert!(captures.is_empty());
+    for capture in captures {
+        f.card.send_capture(capture);
+    }
+}
+
+/// Expiry follows the tick when the texture left VRAM, not the order in which delayed captures completed.
+#[test]
+fn host_cache_expiry_follows_eviction_tick_not_completion_order() {
+    let mut c = HostCache::default();
+    c.allowed = 1000;
+    let first = Name { path: 1, index: 2, first: 0 };
+    let second = Name { path: 3, index: 4, first: 0 };
+    let key = [0u32; 14];
+    let mut released = Vec::new();
+    // The second one left VRAM earlier, but its copy completed later.
+    c.insert(first, key, HostSnapshot { pieces: Vec::new(), bytes: 100 }, 100, &mut released);
+    c.insert(second, key, HostSnapshot { pieces: Vec::new(), bytes: 100 }, 50, &mut released);
+    c.mark_resident(first, &key);
+    c.mark_resident(first, &key);
+    assert_eq!((c.resident_bytes, c.resident_peak), (100, 100));
+    c.expire(115, &mut released);
+    assert!(c.entries.contains_key(&(first, key)));
+    assert!(!c.entries.contains_key(&(second, key)));
+    assert_eq!(c.expired, 1);
+    c.clear_resident(first, &key);
+    assert_eq!(c.resident_bytes, 0);
+}
+
+/// A restored texture released before the worker has made it on the card is not left in the kept books with zero bytes.
+#[test]
+fn a_restored_texture_released_before_it_is_made_is_not_kept() {
+    let Some(b) = Bench::new() else { return };
+    let file = File::new(described(3, 256, 256, 1, 9, 98), 13);
+    let (p, f) = (&b.port, &b.port);
+    let host_allowed = f.books().store.host.allowed();
+    if host_allowed < file.layout.size {
+        println!("skipped: host cache budget is {host_allowed} bytes");
+        return;
+    }
+    let range = file.range(Kind::Whole, 0, Some(3));
+    let first = p.hand_out(&range);
+    b.read(first, 0, &file.tiled, true);
+    p.issued(first);
+    f.settle();
+    b.holds(first, &file, 0);
+    p.release(first);
+    f.frame();
+    let evicted = f.books().store.trim(0);
+    assert_eq!(evicted.len(), 1);
+    let captures = {
+        let mut books = f.books();
+        let allowed = books.store.host.allowed();
+        let mut released = Vec::new();
+        let captures = f.take_evicted(&mut books, evicted, allowed, true, &mut released);
+        books.store.host.publish();
+        drop(released);
+        captures
+    };
+    for capture in captures {
+        f.card.send_capture(capture);
+    }
+    f.settle();
+    let second = p.hand_out(&range);
+    assert!(!p.wants_reads(second));
+    p.issued(second);
+    // The restore was sent to the worker, but it has not made the texture yet: release the handle now.
+    p.release(second);
+    f.frame();
+    f.settle();
+    let books = f.books();
+    assert!(books.store.named.is_empty(), "a zero-byte kept entry was left behind");
+    assert_eq!(books.store.kept_bytes, 0);
+    assert_eq!(books.store.host.resident_bytes, 0);
+    drop(books);
+    b.quiet();
+}
+
+/// With the host cache switched off no snapshot chunk is allocated or filled.
+#[test]
+fn zero_host_budget_never_allocates_snapshots() {
+    let Some(b) = Bench::new() else { return };
+    let f = &b.port;
+    f.host_limit.store(0, Relaxed);
+    f.books().store.host.allowed = 0;
+    f.card.snapshot_set_limit(0);
+    let file = File::new(described(3, 256, 256, 1, 9, 98), 12);
+    let handle = f.hand_out(&file.range(Kind::Whole, 0, Some(2)));
+    b.read(handle, 0, &file.tiled, true);
+    f.issued(handle);
+    f.settle();
+    b.holds(handle, &file, 0);
+    assert!(f.books().store.host.entries.is_empty());
+    assert_eq!(f.card.snapshot_stats(), (0, 0));
+    p_release_evict(f, handle);
+    f.settle();
+    assert!(f.books().store.host.entries.is_empty());
+    assert_eq!(f.card.snapshot_stats(), (0, 0));
+    b.quiet();
 }

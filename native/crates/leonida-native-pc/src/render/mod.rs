@@ -66,6 +66,7 @@ mod finished;
 pub mod generate;
 mod given_back;
 pub(crate) mod files;
+pub(crate) mod host_cache;
 mod files_card;
 mod files_tiles;
 pub mod frames;

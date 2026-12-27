@@ -21,6 +21,7 @@ use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleO
 use windows::core::Interface;
 
 use super::decode::{self, family, members, pc_format, typeless};
+use super::files::Name;
 use super::files_tiles::{self as tiles, Key, Read, Rows};
 use super::limit;
 use super::slow::{self, On};
@@ -48,6 +49,10 @@ const CHUNK: u64 = 16 << 20;
 const CHUNKS: usize = 16;
 /// Buffers for rows that nobody has used for a while go, but for these.
 const CHUNKS_KEPT: usize = 2;
+/// Bytes of one buffer of rows kept for the RAM-VRAM cache (GPU-visible system memory).
+const SNAPSHOT_CHUNK: u64 = 16 << 20;
+/// Why a snapshot could not be made room for: the limit is reached, not the card or the PC.
+pub(super) const SNAPSHOT_FULL: &str = "snapshot budget exhausted";
 /// Bytes of rows the card gets in one go, and textures.
 const AT_ONCE: u64 = 16 << 20;
 const MANY: usize = 256;
@@ -126,6 +131,24 @@ impl Stretches {
     pub(super) fn all(&self) -> Vec<(u64, u64)> {
         self.free.iter().map(|(&at, &len)| (at, len)).collect()
     }
+
+    /// The shortest free stretch with room for `bytes` at an offset that is a multiple of `align`.
+    fn take_aligned(&mut self, bytes: u64, align: u64) -> Option<u64> {
+        let (len, at) = *self.by_length.range((bytes, 0)..).find(|&(len, at)| {
+            let start = at.next_multiple_of(align);
+            start.checked_add(bytes).is_some_and(|end| end <= at + len) && *len >= bytes
+        })?;
+        let start = at.next_multiple_of(align);
+        self.without(at);
+        if start > at {
+            self.with(at, start - at);
+        }
+        let end = start + bytes;
+        if end < at + len {
+            self.with(end, at + len - end);
+        }
+        Some(start)
+    }
 }
 
 /// Whether a heap of `heap` bytes is to become empty for want of room: one on the card (`Some(false)`), or one beside it, for there is room again
@@ -202,6 +225,8 @@ pub(super) struct Tex {
     made: Mutex<Stand>,
     /// The card has been told what to fill it with.
     filled: AtomicBool,
+    /// An upload into it failed: it must not be shown, copied into, or kept as a snapshot source.
+    failed: AtomicBool,
     /// Handles that have shown it. (Some do not any more.)
     pub(super) by: Mutex<Vec<u64>>,
 }
@@ -241,21 +266,39 @@ impl Tex {
             levels: l.mips - base,
             made: Mutex::new(Stand::New),
             filled: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
             by: Mutex::default(),
         })
     }
 
-    /// Where it lies now; it is made if it was not. `None`: the card would not.
+    pub(super) fn failed(&self) -> bool {
+        self.failed.load(Relaxed)
+    }
+
+    pub(super) fn mark_failed(&self) {
+        self.failed.store(true, Relaxed);
+    }
+
+    /// Where it lies now; it is made if it was not. `None`: the card would not, or an upload into it failed.
     pub(super) fn there(&self) -> Option<Arc<Made>> {
+        if self.failed() {
+            return None;
+        }
         let mut made = lock(&self.made);
+        if self.failed() {
+            return None;
+        }
         if let Stand::New = *made {
             *made = self.make().map_or(Stand::Failed, Stand::There);
         }
         if let Stand::There(m) = &*made { Some(m.clone()) } else { None }
     }
 
-    /// Bytes of its memory (0 while it has none).
+    /// Bytes of its memory (0 while it has none, or after its upload failed).
     pub(super) fn bytes(&self) -> u64 {
+        if self.failed() {
+            return 0;
+        }
         if let Stand::There(m) = &*lock(&self.made) { m.place.bytes } else { 0 }
     }
 
@@ -373,6 +416,137 @@ pub(super) struct Upload {
     chunk: Arc<Chunk>,
     parts: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
     bytes: u64,
+    /// Snapshot ranges used by these parts: held until the fence is through, even if the cache drops the snapshot meanwhile.
+    #[allow(dead_code)]
+    blocks: Vec<Arc<SnapshotBlock>>,
+}
+
+/// One mapped GPU-visible chunk of rows kept for the RAM-VRAM cache; blocks are dealt out of these.
+struct PoolChunk {
+    chunk: Arc<Chunk>,
+    free: Stretches,
+    used: u64,
+}
+
+#[derive(Default)]
+struct PoolState {
+    chunks: BTreeMap<u64, PoolChunk>,
+    bytes: u64,
+    reserved: u64,
+    limit: u64,
+}
+
+/// Persistent system-memory buffers the card can read directly, where texture snapshots live.
+#[derive(Default)]
+struct SnapshotPool {
+    state: Mutex<PoolState>,
+    next: AtomicU64,
+}
+
+/// A range of one snapshot chunk, owned by the snapshot that holds it.
+pub(super) struct SnapshotBlock {
+    pool: Arc<SnapshotPool>,
+    chunk_id: u64,
+    chunk: Arc<Chunk>,
+    offset: u64,
+    bytes: u64,
+}
+
+impl SnapshotBlock {
+    fn chunk(&self) -> &Arc<Chunk> {
+        &self.chunk
+    }
+    fn offset(&self) -> u64 {
+        self.offset
+    }
+}
+
+impl Drop for SnapshotBlock {
+    fn drop(&mut self) {
+        let mut state = lock(&self.pool.state);
+        if let Some(c) = state.chunks.get_mut(&self.chunk_id) {
+            c.free.give(self.offset, self.bytes);
+            c.used = c.used.saturating_sub(self.bytes);
+        }
+    }
+}
+
+/// Detiled rows of one level of one slice, in a GPU-visible snapshot block.
+#[derive(Clone)]
+pub(super) struct HostPiece {
+    pub(super) level: u32,
+    pub(super) slice: u32,
+    pub(super) block: Arc<SnapshotBlock>,
+    /// Where the rows begin in the block.
+    pub(super) at: u64,
+    /// Bytes of the rows without padding.
+    pub(super) bytes: u64,
+    /// Bytes of the rows with pitch padding, as the copy queue moves them.
+    pub(super) padded: u64,
+    /// The same rows where the copy queue reads or writes them, with their place in the chunk.
+    pub(super) footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+}
+
+/// All rows of a whole texture kept in system memory the card reads directly.
+pub(super) struct HostSnapshot {
+    pub(super) pieces: Vec<HostPiece>,
+    pub(super) bytes: u64,
+}
+
+impl HostSnapshot {
+    fn check(layout: &Layout, first: u32, pieces: &[HostPiece]) -> Option<u64> {
+        let mips = layout.desc.mips;
+        let slices = tiles::slices(layout);
+        let expected = mips.saturating_sub(first).saturating_mul(slices);
+        if first >= mips || pieces.len() as u32 != expected {
+            return None;
+        }
+        let mut seen = BTreeSet::new();
+        let mut bytes = 0u64;
+        for p in pieces {
+            if p.level < first || p.level >= mips || p.slice >= slices || !seen.insert((p.level, p.slice)) {
+                return None;
+            }
+            let r = Rows::of(layout, p.level, PITCH);
+            let compact = u64::from(r.row) * u64::from(r.rows) * u64::from(r.depth);
+            if p.bytes != compact || p.at > p.block.bytes || p.at.checked_add(r.bytes())? > p.block.bytes {
+                return None;
+            }
+            bytes += compact;
+        }
+        (seen.len() as u32 == expected).then_some(bytes)
+    }
+
+    /// A snapshot of all pieces from level `first` on, or nothing if any piece is missing, repeated or out of its block.
+    pub(super) fn new(layout: &Layout, first: u32, pieces: Vec<HostPiece>) -> Option<HostSnapshot> {
+        let bytes = Self::check(layout, first, &pieces)?;
+        Some(HostSnapshot { pieces, bytes })
+    }
+
+    pub(super) fn fits(&self, layout: &Layout, first: u32) -> bool {
+        Self::check(layout, first, &self.pieces).is_some()
+    }
+}
+
+/// A texture that left the card and whose rows are to be copied into its GPU-visible RAM snapshot.
+pub(super) struct Capture {
+    pub(super) name: Name,
+    pub(super) key: Key,
+    pub(super) tex: Arc<Tex>,
+    pub(super) snap: HostSnapshot,
+    pub(super) held_bytes: u64,
+    /// Coarse seconds when the texture left VRAM: its TTL starts then, not when the copy ends.
+    pub(super) tick: u64,
+}
+
+/// The finished copy, or why the snapshot could not be kept.
+pub(super) struct Captured {
+    pub(super) name: Name,
+    pub(super) key: Key,
+    pub(super) snap: Option<HostSnapshot>,
+    pub(super) why: Option<String>,
+    pub(super) held_bytes: u64,
+    pub(super) tick: u64,
 }
 
 /// A texture to be filled, for a handle that shows it when it is.
@@ -454,7 +628,9 @@ pub(super) struct Card {
     /// What is left until textures go beside the card ([`limit::left`]), less what was made since that was looked at.
     left: AtomicI64,
     room: Mutex<Room>,
+    snapshots: Arc<SnapshotPool>,
     jobs: Mutex<Jobs>,
+    captures: Mutex<VecDeque<Capture>>,
     /// How many stand still for a texture just now.
     waited: AtomicU32,
     /// Set when there is something to do; set when the card has come so far.
@@ -495,7 +671,9 @@ impl Card {
                 keep_heaps: AtomicBool::new(crate::panels::on_wine()),
                 left: AtomicI64::new(i64::MAX),
                 room: Mutex::default(),
+                snapshots: Arc::new(SnapshotPool::default()),
                 jobs: Mutex::default(),
+                captures: Mutex::default(),
             waited: AtomicU32::new(0),
                 woken: [Event::new()?, Event::new()?],
                 adapter,
@@ -503,6 +681,14 @@ impl Card {
                 counts: Counts::default(),
                 device: device.cast().map_err(err("the device is no ID3D12Device10"))?,
             }))
+        }
+    }
+
+    /// Keeps GPU resources of a failed, possibly submitted list alive while the device is still there; a gone device frees them.
+    fn retain_if_live<T>(&self, items: Vec<T>) {
+        // SAFETY: a plain device query.
+        if unsafe { self.device.GetDeviceRemovedReason() }.is_ok() {
+            std::mem::forget(items);
         }
     }
 
@@ -745,7 +931,139 @@ impl Card {
         !lock(&self.jobs).none() || unsafe { self.fence.GetCompletedValue() } < *lock(&self.sent)
     }
 
-    /// Lays pieces (level, slice) of a read out for `to`. Also which of them could be.
+    /// Makes a snapshot of a texture that has left the card, to be filled by the copy queue. `make_room` drops old snapshots
+    /// when the snapshot budget is full.
+    pub(super) fn capture_snapshot(&self, tex: &Arc<Tex>, layout: &Arc<Layout>, make_room: &mut dyn FnMut() -> bool) -> Result<HostSnapshot, String> {
+        if tex.there().is_none() {
+            return Err("not on the card".into());
+        }
+        let mips = layout.desc.mips;
+        let slices = tiles::slices(layout);
+        let first = tex.held.min(mips.saturating_sub(1));
+        if first >= mips {
+            return Err("the texture has no levels to keep".into());
+        }
+        let mut rows = Vec::new();
+        let mut bytes = 0u64;
+        for level in first..mips {
+            for slice in 0..slices {
+                if tex.part(level, slice).is_none() {
+                    return Err(format!("no place for level {level}, slice {slice}"));
+                }
+                let r = Rows::of(layout, level, PITCH);
+                let at = bytes.next_multiple_of(PLACEMENT);
+                bytes = at + r.bytes();
+                rows.push((level, slice, at, r));
+            }
+        }
+        if bytes == 0 {
+            return Err("nothing to keep".into());
+        }
+        let mut made = self.snapshot_alloc(bytes);
+        while let Err(why) = &made {
+            if why != SNAPSHOT_FULL || bytes > self.snapshot_limit() || !make_room() {
+                break;
+            }
+            made = self.snapshot_alloc(bytes);
+        }
+        let block = made?;
+        let format = tex.desc.Format;
+        let offset = block.offset();
+        let pieces = rows
+            .into_iter()
+            .map(|(level, slice, at, r)| HostPiece {
+                level,
+                slice,
+                block: block.clone(),
+                at,
+                bytes: u64::from(r.row) * u64::from(r.rows) * u64::from(r.depth),
+                padded: r.bytes(),
+                footprint: r.footprint(format, offset + at),
+            })
+            .collect();
+        HostSnapshot::new(layout, first, pieces).ok_or_else(|| "a snapshot that does not fit its texture".into())
+    }
+
+    pub(super) fn snapshot_set_limit(&self, bytes: u64) {
+        lock(&self.snapshots.state).limit = bytes;
+    }
+
+    pub(super) fn snapshot_limit(&self) -> u64 {
+        lock(&self.snapshots.state).limit
+    }
+
+    /// A range of a persistent snapshot chunk, made on demand.
+    fn snapshot_alloc(&self, bytes: u64) -> Result<Arc<SnapshotBlock>, String> {
+        let bytes = bytes.max(1);
+        let large = bytes > SNAPSHOT_CHUNK / 2;
+        let mut state = lock(&self.snapshots.state);
+        let mut found = None;
+        for (&id, c) in state.chunks.iter_mut() {
+            if !large
+                && let Some(at) = c.free.take_aligned(bytes, PLACEMENT)
+            {
+                c.used += bytes;
+                found = Some((id, at, c.chunk.clone()));
+                break;
+            }
+        }
+        if let Some((chunk_id, offset, chunk)) = found {
+            return Ok(Arc::new(SnapshotBlock { pool: self.snapshots.clone(), chunk_id, chunk, offset, bytes }));
+        }
+        let chunk_bytes = if large { bytes.next_multiple_of(PLACEMENT).max(PLACEMENT) } else { SNAPSHOT_CHUNK };
+        if state.bytes.saturating_add(state.reserved).saturating_add(chunk_bytes) > state.limit {
+            return Err(SNAPSHOT_FULL.into());
+        }
+        state.reserved += chunk_bytes;
+        drop(state);
+        let chunk = match self.chunk(chunk_bytes) {
+            Ok(c) => c,
+            Err(why) => {
+                let mut state = lock(&self.snapshots.state);
+                state.reserved = state.reserved.saturating_sub(chunk_bytes);
+                return Err(why);
+            }
+        };
+        let mut state = lock(&self.snapshots.state);
+        state.reserved = state.reserved.saturating_sub(chunk_bytes);
+        // The limit may have been lowered while the chunk was being made (the row changes it at once).
+        if state.bytes.saturating_add(state.reserved).saturating_add(chunk_bytes) > state.limit {
+            return Err(SNAPSHOT_FULL.into());
+        }
+        let chunk_id = self.snapshots.next.fetch_add(1, Relaxed) + 1;
+        let mut free = Stretches::of(chunk.bytes);
+        let Some(offset) = free.take_aligned(bytes, PLACEMENT) else {
+            return Err("no room in a snapshot chunk".into());
+        };
+        state.bytes += chunk.bytes;
+        state.chunks.insert(chunk_id, PoolChunk { chunk: chunk.clone(), free, used: bytes });
+        Ok(Arc::new(SnapshotBlock { pool: self.snapshots.clone(), chunk_id, chunk, offset, bytes }))
+    }
+
+    /// Drops snapshot chunks nobody holds any of any more.
+    pub(super) fn snapshot_trim(&self) {
+        let gone: Vec<Arc<Chunk>> = {
+            let mut state = lock(&self.snapshots.state);
+            let empty: Vec<u64> = state.chunks.iter().filter(|(_, c)| c.used == 0 && Arc::strong_count(&c.chunk) == 1).map(|(&id, _)| id).collect();
+            let mut gone = Vec::new();
+            for id in empty {
+                if let Some(c) = state.chunks.remove(&id) {
+                    state.bytes = state.bytes.saturating_sub(c.chunk.bytes);
+                    gone.push(c.chunk);
+                }
+            }
+            gone
+        };
+        drop(gone);
+    }
+
+    /// Bytes of snapshot chunks and bytes dealt out of them.
+    pub(super) fn snapshot_stats(&self) -> (u64, u64) {
+        let state = lock(&self.snapshots.state);
+        (state.bytes, state.chunks.values().map(|c| c.used).sum())
+    }
+
+    /// Lays pieces (level, slice) of a read out for `to`, and which of them could be.
     pub(super) fn lay(&self, to: &Tex, read: &Read<'_>, pieces: &[(u32, u32)]) -> Option<(Upload, Vec<(u32, u32)>)> {
         let mut bytes = 0u64;
         let rows: Vec<(u64, Rows)> = pieces
@@ -757,18 +1075,42 @@ impl Card {
                 (at, r)
             })
             .collect();
-        let (chunk, at) = self.room(bytes, true).map_err(|why| self.failed(&why)).ok()?;
+        let (chunk, chunk_at) = self.room(bytes, true).map_err(|why| self.failed(&why)).ok()?;
         // SAFETY: a stretch of a mapped buffer that is this call's alone.
-        let memory = unsafe { std::slice::from_raw_parts_mut((chunk.cpu + at as usize) as *mut u8, bytes as usize) };
+        let memory = unsafe { std::slice::from_raw_parts_mut((chunk.cpu + chunk_at as usize) as *mut u8, bytes as usize) };
         let laid = read.lay(pieces, &rows, memory);
         let (mut parts, mut done) = (Vec::with_capacity(pieces.len()), Vec::with_capacity(pieces.len()));
         for ((&(level, slice), (from, r)), ok) in pieces.iter().zip(&rows).zip(laid) {
             if ok && let Some(part) = to.part(level, slice) {
-                parts.push((part, r.footprint(to.desc.Format, at + from)));
+                parts.push((part, r.footprint(to.desc.Format, chunk_at + from)));
                 done.push((level, slice));
             }
         }
-        Some((Upload { chunk, parts, bytes }, done))
+        Some((Upload { chunk, parts, bytes, blocks: Vec::new() }, done))
+    }
+
+    /// Fills `to` again from a snapshot in GPU-visible system memory, without reading, detiling or copying rows with the CPU.
+    pub(super) fn restore(&self, to: &Tex, snap: &HostSnapshot) -> Result<Vec<Upload>, String> {
+        // (All pieces of a snapshot normally lie in one block: one upload, one block to hold.)
+        let mut uploads: Vec<Upload> = Vec::with_capacity(1);
+        for p in &snap.pieces {
+            let part = to.part(p.level, p.slice).ok_or_else(|| format!("no place for {}/{}", p.level, p.slice))?;
+            let chunk = p.block.chunk();
+            let bytes = p.padded;
+            if let Some(u) = uploads.iter_mut().find(|u| Arc::ptr_eq(&u.chunk, chunk) && u.blocks.len() == 1 && Arc::ptr_eq(&u.blocks[0], &p.block)) {
+                u.parts.push((part, p.footprint));
+                u.bytes += bytes;
+            } else if let Some(u) = uploads.iter_mut().find(|u| Arc::ptr_eq(&u.chunk, chunk)) {
+                if !u.blocks.iter().any(|b| Arc::ptr_eq(b, &p.block)) {
+                    u.blocks.push(p.block.clone());
+                }
+                u.parts.push((part, p.footprint));
+                u.bytes += bytes;
+            } else {
+                uploads.push(Upload { chunk: chunk.clone(), parts: vec![(part, p.footprint)], bytes, blocks: vec![p.block.clone()] });
+            }
+        }
+        Ok(uploads)
     }
 
     /// Rows of nothing, for pieces whose bytes never came.
@@ -778,7 +1120,7 @@ impl Card {
         // SAFETY: as in `lay`.
         unsafe { std::ptr::write_bytes((chunk.cpu + at as usize) as *mut u8, 0, most as usize) };
         let part = |&(level, slice): &(u32, u32)| Some((to.part(level, slice)?, Rows::of(layout, level, PITCH).footprint(to.desc.Format, at)));
-        Some(Upload { chunk, parts: pieces.iter().filter_map(part).collect(), bytes: most })
+        Some(Upload { chunk, parts: pieces.iter().filter_map(part).collect(), bytes: most, blocks: Vec::new() })
     }
 
     /// The parts of two textures of one file that hold the same level of the same slice.
@@ -790,6 +1132,27 @@ impl Card {
     pub(super) fn send(&self, job: Job) {
         lock(&self.jobs).rest.push_back(job);
         self.wake();
+    }
+
+    /// Asks for a texture that left the card to be copied into its RAM snapshot.
+    pub(super) fn send_capture(&self, capture: Capture) {
+        lock(&self.captures).push_back(capture);
+        self.wake();
+    }
+
+    /// Some snapshot copies for one list.
+    fn next_captures(&self) -> Vec<Capture> {
+        let mut all = lock(&self.captures);
+        let (mut n, mut bytes) = (0, 0u64);
+        while n < all.len().min(64) && (n == 0 || bytes < AT_ONCE) {
+            bytes += all[n].snap.bytes;
+            n += 1;
+        }
+        all.drain(..n).collect()
+    }
+
+    fn captures_empty(&self) -> bool {
+        lock(&self.captures).is_empty()
     }
 
     pub(super) fn wake(&self) {
@@ -852,13 +1215,13 @@ impl Card {
     }
 
     /// Sends a closed list, and says which value the fence has when it is done.
-    fn execute(&self, list: &ID3D12GraphicsCommandList7) -> Result<u64, String> {
-        let list: ID3D12CommandList = list.cast().map_err(err("a list"))?;
+    fn execute(&self, list: &ID3D12GraphicsCommandList7) -> Result<u64, SubmitError> {
+        let list: ID3D12CommandList = list.cast().map_err(|e| SubmitError::Before(err("a list")(e)))?;
         let mut sent = lock(&self.sent);
         // SAFETY: a closed list of our own; whoever sends it keeps what it names until the fence has come so far.
         unsafe {
             self.queue.ExecuteCommandLists(&[Some(list)]);
-            self.queue.Signal(&self.fence, *sent + 1).map_err(err("the files' signal"))?;
+            self.queue.Signal(&self.fence, *sent + 1).map_err(|e| SubmitError::Submitted(err("the files' signal")(e)))?;
         }
         *sent += 1;
         self.counts.lists.fetch_add(1, Relaxed);
@@ -896,7 +1259,7 @@ impl Card {
                     list.CopyTextureRegion(&of_rows(&to, rows), 0, 0, 0, &of_part(texture, part), None);
                 }
                 list.Close().map_err(err("a list that reads"))?;
-                let value = self.execute(&list)?;
+                let value = self.execute(&list).map_err(SubmitError::into_string)?;
                 self.fence.SetEventOnCompletion(value, HANDLE::default()).map_err(err("the wait for a read"))?;
                 let mut p = std::ptr::null_mut();
                 to.Map(0, None, Some(&mut p)).map_err(err("the mapping of a read"))?;
@@ -923,9 +1286,11 @@ impl Card {
             (h[1].iter().flatten().count(), h[0].iter().flatten().count())
         };
         let room = lock(&self.room).all.len();
+        let (snapshot_bytes, snapshot_used) = self.snapshot_stats();
         format!(
             "{} textures there with {} MiB in {heaps} heaps and {small} small ones ({} MiB, {} free); {} made in {:.0} ms ({} failed); {} lists copied {} MiB in {} parts and {} \
-             from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {} MiB of heaps beside the card",
+             from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {} MiB of heaps beside the card; \
+             GPU-visible snapshots {} MiB ({} MiB used)",
             n(&c.alive),
             n(&c.alive_bytes) >> 20,
             all >> 20,
@@ -944,6 +1309,8 @@ impl Card {
             n(&c.emptied),
             n(&c.stubborn),
             beside >> 20,
+            snapshot_bytes >> 20,
+            snapshot_used >> 20,
         )
     }
 }
@@ -963,8 +1330,12 @@ fn location(resource: &ID3D12Resource, kind: D3D12_TEXTURE_COPY_TYPE, what: D3D1
 /// What the card is through with.
 pub(super) enum Done {
     Filled(Job),
+    /// The job's copies did not complete: its destination must not be shown or kept.
+    Failed(Job),
     /// The texture lies elsewhere now: whoever shows it shows that.
     Moved(Arc<Tex>),
+    /// A texture that left the card has been copied into its RAM snapshot (or could not be).
+    Captured(Captured),
 }
 
 /// A list on its way: the fence's value when it is done, what it does, what it was recorded with, and all it names.
@@ -972,6 +1343,7 @@ struct Flight {
     value: u64,
     jobs: Vec<Job>,
     moves: Vec<Move>,
+    captures: Vec<Captured>,
     recorded: Recorded,
     _held: Vec<Arc<Made>>,
 }
@@ -985,16 +1357,57 @@ struct Move {
 
 type Recorded = (ID3D12CommandAllocator, ID3D12GraphicsCommandList7);
 
+/// Why a list could not be sent, and whether it may have been submitted before the failure.
+enum SubmitError {
+    Before(String),
+    Submitted(String),
+}
+
+impl SubmitError {
+    fn into_string(self) -> String {
+        match self {
+            SubmitError::Before(why) | SubmitError::Submitted(why) => why,
+        }
+    }
+}
+
+/// Why a recorded list is over: before submission its resources may go at once, after submission they must live on while the device does.
+enum Failure {
+    Before(String),
+    Submitted(String, Recorded),
+}
+
+impl Failure {
+    fn into_parts(self) -> (String, Option<Recorded>) {
+        match self {
+            Failure::Before(why) => (why, None),
+            Failure::Submitted(why, recorded) => (why, Some(recorded)),
+        }
+    }
+}
+
 /// Records the copies of some jobs; `held`: what lists that name it need to live.
 fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut Vec<Arc<Made>>) {
     let c = &card.counts;
     for job in jobs {
-        let Some(into) = job.into.there() else { continue };
+        let Some(into) = job.into.there() else {
+            job.into.mark_failed();
+            continue;
+        };
+        let older = match &job.kept {
+            Some((old, parts)) => match old.there() {
+                Some(made) => Some((made, parts)),
+                None => {
+                    // A destination built on a texture that failed (or vanished) cannot be complete.
+                    job.into.mark_failed();
+                    continue;
+                }
+            },
+            None => None,
+        };
         // SAFETY: the list names textures and buffers the jobs and `held` hold, which are kept until it has run.
         unsafe {
-            if let Some((old, parts)) = &job.kept
-                && let Some(old) = old.there()
-            {
+            if let Some((old, parts)) = older {
                 // (The older one may have been filled a moment ago, in this list.)
                 let b = [D3D12_GLOBAL_BARRIER {
                     SyncBefore: D3D12_BARRIER_SYNC_COPY,
@@ -1028,6 +1441,36 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut
     }
 }
 
+/// Records the copies of textures that left the card into their GPU-visible RAM snapshots.
+fn fill_captures(card: &Card, list: &ID3D12GraphicsCommandList7, captures: &[(Capture, Arc<Made>)], held: &mut Vec<Arc<Made>>) {
+    let c = &card.counts;
+    for (cap, made) in captures {
+        // SAFETY: the list names the texture and its snapshot buffer, both held until the list has run.
+        unsafe {
+            let b = [D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+                AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+            }];
+            list.Barrier(&[D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: b.as_ptr() },
+            }]);
+            let mut parts = 0u64;
+            for p in &cap.snap.pieces {
+                let Some(part) = cap.tex.part(p.level, p.slice) else { continue };
+                list.CopyTextureRegion(&of_rows(&p.block.chunk().resource, p.footprint), 0, 0, 0, &of_part(&made.resource, part), None);
+                parts += 1;
+            }
+            c.parts.fetch_add(parts, Relaxed);
+            c.uploaded.fetch_add(cap.snap.bytes, Relaxed);
+        }
+        held.push(made.clone());
+    }
+}
+
 /// The thread that sends textures to the card and says when they are there.
 #[derive(Default)]
 pub(super) struct Worker {
@@ -1043,6 +1486,52 @@ impl Worker {
         // SAFETY: a plain query.
         self.land(card, unsafe { card.fence.GetCompletedValue() }, done);
         while self.flights.len() < FLYING + usize::from(!lock(&card.jobs).first.is_empty()) {
+            // (Snapshots of evicted textures go ahead of the rest, so their VRAM comes back soon.)
+            let first_jobs = !lock(&card.jobs).first.is_empty();
+            if !first_jobs && !card.captures_empty() && self.flights.len() < FLYING {
+                let captures = card.next_captures();
+                let mut ready = Vec::with_capacity(captures.len());
+                for cap in captures {
+                    match cap.tex.there() {
+                        Some(made) => ready.push((cap, made)),
+                        None => done(Done::Captured(Captured { name: cap.name, key: cap.key, snap: None, why: Some("not on the card".into()), held_bytes: cap.held_bytes, tick: cap.tick })),
+                    }
+                }
+                if ready.is_empty() {
+                    continue;
+                }
+                let mut held = Vec::new();
+                match self.record(card, |list| fill_captures(card, list, &ready, &mut held)) {
+                    Ok((value, recorded)) => {
+                        let finished = ready
+                            .into_iter()
+                            .map(|(c, _)| Captured { name: c.name, key: c.key, snap: Some(c.snap), why: None, held_bytes: c.held_bytes, tick: c.tick })
+                            .collect();
+                        self.flights.push_back(Flight { value, jobs: Vec::new(), moves: Vec::new(), captures: finished, recorded, _held: held });
+                    }
+                    Err(failure) => {
+                        let (why, recorded) = failure.into_parts();
+                        let submitted = recorded.is_some();
+                        card.failed(&why);
+                        self.land(card, u64::MAX, done);
+                        let mut made = held;
+                        let mut snaps = Vec::new();
+                        for (c, m) in ready {
+                            made.push(m);
+                            snaps.push(c.snap);
+                            done(Done::Captured(Captured { name: c.name, key: c.key, snap: None, why: Some(why.clone()), held_bytes: c.held_bytes, tick: c.tick }));
+                        }
+                        if submitted {
+                            if let Some(recorded) = recorded {
+                                card.retain_if_live(vec![recorded]);
+                            }
+                            card.retain_if_live(made);
+                            card.retain_if_live(snaps);
+                        }
+                    }
+                }
+                continue;
+            }
             let jobs = card.next();
             if jobs.is_empty() {
                 break;
@@ -1050,11 +1539,32 @@ impl Worker {
             // (What cannot be sent is over as well: its handle must not wait for it.)
             let mut held = Vec::new();
             match self.record(card, |list| fill(card, list, &jobs, &mut held)) {
-                Ok((value, recorded)) => self.flights.push_back(Flight { value, jobs, moves: Vec::new(), recorded, _held: held }),
-                Err(why) => {
+                Ok((value, recorded)) => self.flights.push_back(Flight { value, jobs, moves: Vec::new(), captures: Vec::new(), recorded, _held: held }),
+                Err(failure) => {
+                    let (why, recorded) = failure.into_parts();
+                    let submitted = recorded.is_some();
                     card.failed(&why);
+                    let mut chunks = Vec::new();
+                    let mut blocks = Vec::new();
+                    for j in &jobs {
+                        for u in &j.uploads {
+                            chunks.push(u.chunk.clone());
+                            blocks.extend(u.blocks.iter().cloned());
+                        }
+                    }
                     self.land(card, u64::MAX, done);
-                    jobs.into_iter().for_each(|j| done(Done::Filled(j)));
+                    jobs.into_iter().for_each(|j| {
+                        j.into.mark_failed();
+                        done(Done::Failed(j));
+                    });
+                    if submitted {
+                        if let Some(recorded) = recorded {
+                            card.retain_if_live(vec![recorded]);
+                        }
+                        card.retain_if_live(held);
+                        card.retain_if_live(chunks);
+                        card.retain_if_live(blocks);
+                    }
                 }
             }
         }
@@ -1083,7 +1593,7 @@ impl Worker {
     /// Whether the card has nothing to do for us.
     #[cfg(test)]
     pub(super) fn idle(&self, card: &Card) -> bool {
-        self.flights.is_empty() && lock(&card.jobs).none() && lock(&card.moves).is_empty()
+        self.flights.is_empty() && lock(&card.jobs).none() && lock(&card.moves).is_empty() && card.captures_empty()
     }
 
     /// Sends some textures to other places.
@@ -1109,28 +1619,72 @@ impl Worker {
         // SAFETY: two textures of one description each; both are held until the list has run.
         let copies = |list: &ID3D12GraphicsCommandList7| held.iter().zip(&moves).filter(|(_, m)| m.copied).for_each(|(old, m)| unsafe { list.CopyResource(&m.to.resource, &old.resource) });
         match self.record(card, copies) {
-            Ok((value, recorded)) => self.flights.push_back(Flight { value, jobs: Vec::new(), moves, recorded, _held: held }),
-            Err(why) => {
+            Ok((value, recorded)) => self.flights.push_back(Flight { value, jobs: Vec::new(), moves, captures: Vec::new(), recorded, _held: held }),
+            Err(failure) => {
+                let (why, recorded) = failure.into_parts();
                 // (Nobody hears of the new places.)
-                moves.into_iter().zip(held).filter(|(m, _)| !m.copied).for_each(|(m, old)| *lock(&m.tex.made) = Stand::There(old));
+                moves.iter().zip(&held).filter(|(m, _)| !m.copied).for_each(|(m, old)| *lock(&m.tex.made) = Stand::There(old.clone()));
                 card.failed(&why);
+                if let Some(recorded) = recorded {
+                    card.retain_if_live(vec![recorded]);
+                    card.retain_if_live(held);
+                    card.retain_if_live(moves);
+                }
             }
         }
     }
 
     /// Everything until the fence's value `reached` is done.
     fn land(&mut self, card: &Card, reached: u64, done: &mut dyn FnMut(Done)) {
-        while let Some(f) = self.flights.front() {
-            if f.value > reached {
+        while let Some(front) = self.flights.front() {
+            if front.value > reached {
                 break;
             }
-            if reached == u64::MAX {
-                // SAFETY: our fence; without an event the call returns when it has come so far.
-                let _ = unsafe { card.fence.SetEventOnCompletion(f.value, HANDLE::default()) };
-            }
             let f = self.flights.pop_front().expect("just seen");
-            f.jobs.into_iter().for_each(|j| done(Done::Filled(j)));
-            for Move { tex, to, copied } in f.moves {
+            let Flight { value, jobs, moves, captures, recorded, _held } = f;
+            if reached == u64::MAX {
+                // A normal query reports UINT64_MAX after device removal; an error path forces this wait to drain prior flights.
+                // Only a successful wait on a live device confirms completion.
+                // SAFETY: our fence; without an event the call returns when it has come so far.
+                let waited = unsafe { card.fence.SetEventOnCompletion(value, HANDLE::default()) }.is_ok();
+                // SAFETY: a plain device query.
+                let alive = unsafe { card.device.GetDeviceRemovedReason() }.is_ok();
+                if !waited || !alive {
+                    // Completion could not be confirmed: none of these copies count. Keep the GPU's allocator and resources
+                    // while the device lives; a gone device frees them.
+                    let mut chunks = Vec::new();
+                    let mut blocks = Vec::new();
+                    for j in &jobs {
+                        for u in &j.uploads {
+                            chunks.push(u.chunk.clone());
+                            blocks.extend(u.blocks.iter().cloned());
+                        }
+                    }
+                    let mut snaps = Vec::new();
+                    for c in captures {
+                        if let Some(snap) = c.snap {
+                            snaps.push(snap);
+                        }
+                        done(Done::Captured(Captured { name: c.name, key: c.key, snap: None, why: Some("completion could not be confirmed".into()), held_bytes: c.held_bytes, tick: c.tick }));
+                    }
+                    jobs.into_iter().for_each(|j| {
+                        j.into.mark_failed();
+                        done(Done::Failed(j));
+                    });
+                    card.retain_if_live(vec![recorded]);
+                    card.retain_if_live(snaps);
+                    card.retain_if_live(_held);
+                    card.retain_if_live(moves);
+                    card.retain_if_live(chunks);
+                    card.retain_if_live(blocks);
+                    continue;
+                }
+            }
+            jobs.into_iter().for_each(|j| done(Done::Filled(j)));
+            for c in captures {
+                done(Done::Captured(c));
+            }
+            for Move { tex, to, copied } in moves {
                 card.counts.moved.fetch_add(1, Relaxed);
                 card.counts.moved_bytes.fetch_add(to.place.bytes, Relaxed);
                 if copied {
@@ -1138,24 +1692,28 @@ impl Worker {
                 }
                 done(Done::Moved(tex));
             }
-            self.idle.push(f.recorded);
+            self.idle.push(recorded);
         }
     }
 
-    fn record(&mut self, card: &Card, what: impl FnOnce(&ID3D12GraphicsCommandList7)) -> Result<(u64, Recorded), String> {
+    fn record(&mut self, card: &Card, what: impl FnOnce(&ID3D12GraphicsCommandList7)) -> Result<(u64, Recorded), Failure> {
         // SAFETY: a list of our own whose last run is over.
         unsafe {
             let (allocator, list) = match self.idle.pop() {
                 Some((a, l)) => {
-                    a.Reset().map_err(err("the files' allocator again"))?;
-                    l.Reset(&a, None).map_err(err("the files' list again"))?;
+                    a.Reset().map_err(|e| Failure::Before(err("the files' allocator again")(e)))?;
+                    l.Reset(&a, None).map_err(|e| Failure::Before(err("the files' list again")(e)))?;
                     (a, l)
                 }
-                None => card.list()?,
+                None => card.list().map_err(Failure::Before)?,
             };
             what(&list);
-            list.Close().map_err(err("the files' list"))?;
-            Ok((card.execute(&list)?, (allocator, list)))
+            list.Close().map_err(|e| Failure::Before(err("the files' list")(e)))?;
+            match card.execute(&list) {
+                Ok(value) => Ok((value, (allocator, list))),
+                Err(SubmitError::Before(why)) => Err(Failure::Before(why)),
+                Err(SubmitError::Submitted(why)) => Err(Failure::Submitted(why, (allocator, list))),
+            }
         }
     }
 
@@ -1185,6 +1743,7 @@ impl Worker {
                 Vec::new()
             }
         };
+        card.snapshot_trim();
         // (Outside the locks: it takes a while.)
         drop((gone, chunks));
     }
@@ -1221,6 +1780,101 @@ mod tests {
         assert_eq!((s.longest(), s.free.clone()), (100, BTreeMap::from([(0, 100)])));
         assert_eq!(s.take(100), Some(0));
         assert_eq!((s.longest(), s.take(1)), (0, None));
+        let mut a = Stretches::of(128);
+        assert_eq!(a.take_aligned(30, 16), Some(0));
+        assert_eq!(a.take_aligned(20, 16), Some(32));
+        assert_eq!(a.take_aligned(16, 16), Some(64));
+        assert_eq!((a.longest(), a.free.clone()), (48, BTreeMap::from([(30, 2), (52, 12), (80, 48)])));
+        assert_eq!(a.take_aligned(40, 16), Some(80));
+        assert_eq!(a.take_aligned(40, 16), None);
+        a.give(0, 30);
+        a.give(32, 20);
+        a.give(64, 16);
+        a.give(80, 40);
+        assert_eq!((a.longest(), a.free.clone()), (128, BTreeMap::from([(0, 128)])));
+    }
+
+    /// An evicted texture is copied into its snapshot by the copy queue; its VRAM stays until the fence, and a block still read
+    /// by a restore list is not reused.
+    #[test]
+    fn a_snapshot_block_lives_until_its_copy_list_is_through() {
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        card.snapshot_set_limit(64 << 20);
+        let mut worker = Worker::default();
+        let k = described(3, 256, 256, 1, 9, 98);
+        let l = Arc::new(tiles::layout(&k).expect("a layout"));
+        let (tiled, painted) = painted(&l, 31);
+        let read = Read { bytes: &tiled, offset: 0, image: &l, shift: 0 };
+        let t = Tex::new(&card, &k, &l, 0);
+        let pieces = read.pieces((0, l.desc.mips)).0;
+        let (upload, done) = card.lay(&t, &read, &pieces).expect("room");
+        assert_eq!(done.len(), pieces.len());
+        card.send(Job { handle: 1, into: t.clone(), uploads: vec![upload], kept: None, since: Instant::now() });
+        assert_eq!(settle(&card, &mut worker), [1]);
+        // Capture its detiled rows from VRAM by the copy queue while the queue is blocked.
+        let snap = card.capture_snapshot(&t, &l, &mut || false).expect("a snapshot");
+        let snap_bytes = snap.bytes;
+        let t_bytes = t.bytes();
+        let name = Name { path: 1, index: 2, first: 0 };
+        let gate: ID3D12Fence = unsafe { gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+        unsafe { card.queue.Wait(&gate, 1) }.expect("a wait");
+        card.send_capture(Capture { name, key: k, tex: t.clone(), snap, held_bytes: t_bytes, tick: 7 });
+        let mut captured = None;
+        worker.turn(&card, &mut |d| {
+            if let Done::Captured(c) = d {
+                captured = Some(c);
+            }
+        });
+        assert_eq!(worker.flights.len(), 1);
+        // The caller lets go of the texture before the copy finishes: the flight must keep it alive until the fence.
+        drop(t);
+        captured = None;
+        unsafe { gate.Signal(1) }.expect("a signal");
+        loop {
+            worker.turn(&card, &mut |d| {
+                if let Done::Captured(c) = d {
+                    captured = Some(c);
+                }
+            });
+            if worker.idle(&card) {
+                break;
+            }
+            worker.wait(&card);
+        }
+        let captured = captured.expect("captured");
+        assert_eq!((captured.name, captured.held_bytes, captured.tick, captured.snap.as_ref().map(|s| s.bytes)), (name, t_bytes, 7, Some(snap_bytes)));
+        let snap = captured.snap.expect("snapshot");
+        assert_eq!(snap.pieces.len(), pieces.len());
+        // Restore it into a second texture while the copy queue is blocked, then drop the snapshot.
+        let t2 = Tex::new(&card, &k, &l, 0);
+        let uploads = card.restore(&t2, &snap).expect("restore");
+        let first = snap.pieces[0].block.clone();
+        let (first_ptr, first_at, first_len) = (first.chunk().cpu, first.offset(), first.bytes);
+        let gate2: ID3D12Fence = unsafe { gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+        unsafe { card.queue.Wait(&gate2, 1) }.expect("a wait");
+        card.send(Job { handle: 2, into: t2.clone(), uploads, kept: None, since: Instant::now() });
+        worker.turn(&card, &mut |_| {});
+        assert_eq!(worker.flights.len(), 1);
+        drop(snap);
+        drop(first);
+        let second = card.snapshot_alloc(first_len).expect("another block");
+        let (second_ptr, second_at) = (second.chunk().cpu, second.offset());
+        assert!(second_ptr != first_ptr || second_at != first_at, "reused a range that an in-flight copy still reads");
+        // SAFETY: the second block's own range.
+        unsafe { std::ptr::write_bytes((second_ptr + second_at as usize) as *mut u8, 0xEE, first_len as usize) };
+        // SAFETY: our fence.
+        unsafe { gate2.Signal(1) }.expect("a signal");
+        while !worker.idle(&card) {
+            worker.wait(&card);
+            worker.turn(&card, &mut |_| {});
+        }
+        assert_eq!(card.read(&t2, &l, 0).as_ref(), Some(&painted[&(0, 0)]));
+        drop((second, t2));
+        card.snapshot_trim();
+        assert_eq!(card.snapshot_stats(), (0, 0));
+        assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0), "{:?}", lock(&card.failures));
+
     }
 
     fn settle(card: &Card, worker: &mut Worker) -> Vec<u64> {
