@@ -3787,6 +3787,8 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             diagnose_exit(Kind::Play, &report, Path::new("nowhere"), Path::new("nowhere"))
         };
         assert_eq!(hung(Some(Some(0xCFFF_FFFF_u32 as i32))), NATIVE_NOT_RESPONDING);
+        // (Elsewhere a process ends with eight bits of its code, and nothing tells that it hung.)
+        #[cfg(windows)]
         assert!(hung(None).contains("Compile only"));
     }
 
