@@ -6,6 +6,9 @@
 //!
 //! Reads only. A read that fails leaves its field at "not known": an empty
 //! name, zero, `None` or [`Vendor::Other`].
+//!
+//! The native engine's menu builds this file too (`native/crates/leonida-native-menu/src/lib.rs`): what is asked of
+//! `crate` here has to be there as well.
 
 /// The card's maker, by its PCI vendor id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
