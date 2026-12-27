@@ -8,3 +8,12 @@ TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
 # other's builds for their own. The crates the others are built on, and the build scripts, name
 # this variable: built from another folder, they are built again.
 MANDY_SOURCE_TREE = { value = "", relative = true }
+# Mandy built on a Mac, to run there under Wine (docs/macos.md): the C and C++ of the crates for that one target, with
+# the compiler its linker is. Nothing else reads these.
+CC_x86_64_pc_windows_gnullvm = { value = "tools/macos/gnullvm-cc.sh", relative = true }
+CXX_x86_64_pc_windows_gnullvm = { value = "tools/macos/gnullvm-cc.sh", relative = true }
+AR_x86_64_pc_windows_gnullvm = "/opt/homebrew/opt/llvm/bin/llvm-ar"
+
+[target.x86_64-pc-windows-gnullvm]
+linker = "tools/macos/gnullvm-cc.sh"
+runner = "tools/macos/wine-run.sh"

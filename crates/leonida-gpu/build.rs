@@ -24,5 +24,10 @@ fn main() {
         .compile("leonida_d3d12ma");
     // One pipeline creation under structured exception handling (`src/pipeline/compiler_guard.rs`).
     println!("cargo:rerun-if-changed=src/pipeline/compiler_guard.c");
-    cc::Build::new().file("src/pipeline/compiler_guard.c").compile("leonida_compiler_guard");
+    let mut guard = cc::Build::new();
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+        // Clang knows `__try` for this target too, once asked for Microsoft's extensions.
+        guard.flag("-fms-extensions");
+    }
+    guard.file("src/pipeline/compiler_guard.c").compile("leonida_compiler_guard");
 }
