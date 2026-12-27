@@ -779,6 +779,8 @@ export interface ProcessStatus {
   mods?: string[]
   /** PLAY only, when it crashed: the mod whose code is among the calls it stopped in. */
   modAtFault?: string | null
+  /** PLAY that crashed: the game's file whose copy did not finish, with both sizes. */
+  shortFile?: string | null
   /** It ended on something the team can look into: a report on it can be sent. */
   reportable?: boolean
   /** What the game itself gave up with, in English (`gameSaid`). */

@@ -251,17 +251,24 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_family_has_what_came_of_the_process_and_ends_as_one() {
-        use std::{process::Stdio, time::Instant};
-        // (cmd waits, runs another cmd, and that one a ping of half a minute.)
+        use std::{os::windows::process::CommandExt, process::Stdio, time::Instant};
+        /// No console on the screen of whoever runs the tests.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // (cmd waits, runs another cmd, and that one says that it runs, then a ping of half a minute. Killed before the second
+        // one has the console, the first would take it along.)
+        let folder = tempfile::tempdir().unwrap();
         let mut child = std::process::Command::new("cmd")
-            .args(["/c", "ping -n 2 127.0.0.1 & cmd /c ping -n 30 127.0.0.1"])
+            .raw_arg(r#"/c "ping -n 2 127.0.0.1 & cmd /c "echo.>runs & ping -n 30 127.0.0.1"""#)
+            .current_dir(folder.path())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .unwrap();
         let family = Family::of(&child).unwrap();
         let start = Instant::now();
-        while family.processes().iter().filter(|&&id| id != child.id()).count() < 2 && start.elapsed() < Duration::from_secs(20) {
+        let others = || family.processes().iter().filter(|&&id| id != child.id()).count();
+        while (!folder.path().join("runs").exists() || others() < 2) && start.elapsed() < Duration::from_secs(20) {
             std::thread::sleep(Duration::from_millis(50));
         }
         let all = family.processes();
