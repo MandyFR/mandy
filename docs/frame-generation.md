@@ -153,6 +153,10 @@ there). With frame generation on through Streamline and no generated frame shown
 seconds), the log says so once and the menu's frame generation status says the generator did not start (never with
 OptiScaler, whose frames are not in DLSS-G's count).
 
+**Under Linux** the unlocker needs one thing of Proton, which the launcher sees to. It asks NVIDIA's `nvcuda.dll` which card
+this is, and without an answer DLSS-G starts and generates nothing: GE-Proton has that library, and the launcher has it put into
+the prefix (`PROTON_NVIDIA_NVCUDA=1`) and loaded.
+
 ## Native XeSS frame generation (XeFG), without OptiScaler
 
 leonida can also run Intel's XeSS frame generation itself: pick **XeFG** as the frame generator (menu F1 →

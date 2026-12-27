@@ -523,13 +523,27 @@ fn proton_version_label(proton_dir: &Path) -> Option<String> {
 /// prefix format (`11.0-100`), which builds share, not the build.
 const SETUP_MARK: &str = ".mandy-proton";
 
-/// What [`SETUP_MARK`] holds for `runner`: the build's folder and its version, as an update may keep the folder.
+/// Has Proton put its CUDA library (`nvcuda.dll`, in GE-Proton) into the prefix it sets up. MFG Unlocker asks it which card
+/// this is: without an answer it leaves out what an RTX 30 needs, and DLSS frame generation makes no frame. Proton takes
+/// it only on an NVIDIA card, and a build without that library passes over this.
+const PROTON_CUDA: (&str, &str) = ("PROTON_NVIDIA_NVCUDA", "1");
+/// Has the game load that library, which `runinprefix` leaves out like every other choice of Proton's.
+const CUDA_OVERRIDE: &str = "nvcuda=n,b";
+
+/// Whether the game is started with MFG Unlocker, by the variables it gets.
+fn starts_the_unlocker(envs: &[(String, OsString)]) -> bool {
+    envs.iter().any(|(key, value)| key == "LEONIDA_MFG_UNLOCKER" && !value.is_empty() && value != "0")
+}
+
+/// What [`SETUP_MARK`] holds for `runner`: the build's folder and its version, as an update may keep the folder, and what
+/// it was asked for beyond its own choice ([`PROTON_CUDA`]).
 fn setup_mark(runner: &DetectedRunner) -> String {
     let dir = runner.proton_dir.as_deref();
     format!(
-        "{}\n{}\n",
+        "{}\n{}\n{}\n",
         dir.map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_owned()).display().to_string()).unwrap_or_default(),
-        dir.and_then(proton_version_label).unwrap_or_default()
+        dir.and_then(proton_version_label).unwrap_or_default(),
+        PROTON_CUDA.0
     )
 }
 
@@ -563,6 +577,9 @@ pub fn prefix_is_ready(runner: &DetectedRunner, prefix: &Path) -> bool {
 pub fn prefix_command(runner: &DetectedRunner, prefix: &Path) -> Command {
     let mut init = Command::new(&runner.binary);
     init.env("WINEDEBUG", "-all");
+    if runner.kind != RunnerKind::Wine {
+        init.env(PROTON_CUDA.0, PROTON_CUDA.1);
+    }
     match runner.kind {
         RunnerKind::Umu => {
             init.env("WINEPREFIX", prefix).env("GAMEID", "0").env_remove("PROTON_VERB");
@@ -795,7 +812,10 @@ pub fn wrap_windows_command(
         }
         RunnerKind::Wine => &["d3dcompiler_47=n,b"],
     };
-    let merged_overrides = merge_env_tokens(base_overrides.as_deref(), dll_tokens, ';');
+    let mut merged_overrides = merge_env_tokens(base_overrides.as_deref(), dll_tokens, ';');
+    if runner.kind != RunnerKind::Wine && starts_the_unlocker(envs) {
+        merged_overrides = merge_env_tokens(Some(&merged_overrides), &[CUDA_OVERRIDE], ';');
+    }
     cmd.env("WINEDLLOVERRIDES", merged_overrides);
 
     if diagnostic {
@@ -1831,6 +1851,28 @@ mod tests {
             Some(format!("/data:{text}"))
         );
         assert_eq!(container_shares(None, Some(home.path()), &[home.path()]), None);
+    }
+
+    #[test]
+    fn mfg_unlocker_gets_protons_cuda_library() {
+        let of = |value: &str| starts_the_unlocker(&[("LEONIDA_MFG_UNLOCKER".to_owned(), OsString::from(value))]);
+        assert!(of("/opt/mandy/mfg/MFGUnlocker.dll") && of("1"));
+        assert!(!of("0") && !of("") && !starts_the_unlocker(&[]));
+        let asked = |kind| {
+            let runner = DetectedRunner { kind, binary: PathBuf::from("runner"), proton_dir: None, label: String::new() };
+            let command = prefix_command(&runner, Path::new("/prefix"));
+            command.get_envs().any(|(key, value)| key == PROTON_CUDA.0 && value == Some(PROTON_CUDA.1.as_ref()))
+        };
+        assert!(asked(RunnerKind::Umu) && asked(RunnerKind::Proton) && !asked(RunnerKind::Wine));
+        // A prefix from before Proton was asked for it is set up once more.
+        let prefix = tempfile::tempdir().unwrap();
+        fs::create_dir_all(prefix.path().join("drive_c/windows/system32")).unwrap();
+        fs::write(prefix.path().join("drive_c/windows/system32/d3d12core.dll"), b"dll").unwrap();
+        let runner = DetectedRunner { kind: RunnerKind::Umu, binary: PathBuf::from("umu-run"), proton_dir: None, label: String::new() };
+        fs::write(prefix.path().join(SETUP_MARK), "\n\n").unwrap();
+        assert!(prefix_needs_sync(&runner, prefix.path()));
+        mark_prefix(&runner, prefix.path()).unwrap();
+        assert!(!prefix_needs_sync(&runner, prefix.path()));
     }
 
     #[test]
