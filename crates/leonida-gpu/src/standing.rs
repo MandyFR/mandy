@@ -16,7 +16,8 @@
 //!
 //! Two writes a list and one a program bound. On any other PC nothing is written and nothing is asked but whether that is
 //! so. The layer's own lists (uploads, copies between card copies) have no mark. `LEONIDA_CARD_MARKS=1` marks on any PC, so
-//! that a first loss is told as well as a second one; `0` on none.
+//! that a first loss is told as well as a second one; `0` on none. An RTX 50 has them always: that generation is lost more
+//! than others, and they cost an RTX 4070 nothing that could be measured (35.3 frames a second with, 35.5 without).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -234,11 +235,12 @@ fn wanted() -> bool {
     #[cfg(not(test))]
     {
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| asked(std::env::var_os("LEONIDA_CARD_MARKS").as_deref(), crate::lostbefore::lately))
+        *ON.get_or_init(|| asked(std::env::var_os("LEONIDA_CARD_MARKS").as_deref(), || crate::by_generation::is_blackwell() || crate::lostbefore::lately()))
     }
 }
 
-/// `LEONIDA_CARD_MARKS`: on or off on any PC, or unset, where one of the last runs lost the card (`lately`).
+/// `LEONIDA_CARD_MARKS`: on or off on any PC, or unset, where one of the last runs lost the card or on an RTX 50, whose
+/// losses are looked into (`lately`).
 fn asked(value: Option<&std::ffi::OsStr>, lately: impl FnOnce() -> bool) -> bool {
     match value.filter(|v| !v.to_string_lossy().trim().is_empty()) {
         Some(value) => leonida_core::switch::value_on("LEONIDA_CARD_MARKS", Some(value)),
