@@ -188,6 +188,49 @@ fn pack_is_there(made: &Path, made_for: &str) -> bool {
     !made.join("render.pack.damaged").exists() && std::fs::read_to_string(note(made)).is_ok_and(|n| n.trim() == format!("{made_for} {}", pack.len()))
 }
 
+/// So long the maker makes nothing new on a Mac, and it is taken for dead. (It takes some six minutes there, with something new every second.)
+const STILL: Duration = Duration::from_secs(180);
+/// It is begun so often at the most.
+const TRIES: u32 = 4;
+
+/// Bytes of what is made at `part`, and of the pieces of what is not whole yet.
+fn so_far(part: &Path) -> u64 {
+    let mut work = part.as_os_str().to_owned();
+    work.push(".work");
+    let pieces = std::fs::read_dir(work).into_iter().flatten().flatten().filter_map(|e| e.metadata().ok());
+    std::fs::metadata(part).map_or(0, |m| m.len()) + pieces.map(|m| m.len()).sum::<u64>()
+}
+
+/// Runs what `begin` begins to its end. With `still`: one that dies, or has nothing new (`grown`) for so long, is ended and begun again, for it goes on where it was.
+/// (Under Wine on a Mac it once died in Wine's own memory and stood still for ever: docs/macos.md.) Not one that came no further than the one before.
+fn watched(mut begin: impl FnMut() -> std::io::Result<std::process::Child>, grown: impl Fn() -> u64, still: Option<Duration>) -> std::io::Result<ExitStatus> {
+    let mut before = None;
+    for turn in 1.. {
+        let mut child = begin()?;
+        let (mut now, mut since) = (grown(), Instant::now());
+        let ended = loop {
+            if let Some(ended) = child.try_wait()? {
+                break ended;
+            }
+            let is = grown();
+            if is != now {
+                (now, since) = (is, Instant::now());
+            } else if still.is_some_and(|still| since.elapsed() >= still) {
+                child.kill()?;
+                break child.wait()?;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        now = grown();
+        if ended.success() || still.is_none() || turn == TRIES || before == Some(now) {
+            return Ok(ended);
+        }
+        before = Some(now);
+        println!("native: making them ready stopped at {} MB; it goes on from there", now >> 20);
+    }
+    unreachable!("the last turn returns")
+}
+
 /// The game's programs, out of the player's own files. What is begun is kept, and the next time goes on there.
 fn make_pack(maker: &Path, game: &Path, made: &Path, kind: &str, made_for: &str) -> Said<()> {
     println!("native: the game's shaders are made ready for this card, once: this takes minutes");
@@ -196,12 +239,8 @@ fn make_pack(maker: &Path, game: &Path, made: &Path, kind: &str, made_for: &str)
     let began = Instant::now();
     // (One thread is left to whatever else the player does meanwhile.)
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1);
-    let ended = Command::new(maker)
-        .args([game, &new])
-        .args(["--threads", &threads.to_string(), "--card", kind])
-        .stdin(Stdio::null())
-        .status()
-        .map_err(|e| of(maker, e))?;
+    let begin = || Command::new(maker).args([game, &new]).args(["--threads", &threads.to_string(), "--card", kind]).stdin(Stdio::null()).spawn();
+    let ended = watched(begin, || so_far(&new), kind.contains("-mac").then_some(STILL)).map_err(|e| of(maker, e))?;
     if !ended.success() {
         return Err(format!("the game's shaders were not made ready ({ended})"));
     }
@@ -361,6 +400,44 @@ mod tests {
         std::fs::write(at.0.join(PACK), b"12345").unwrap();
         std::fs::write(at.0.join("render.pack.damaged"), b"").unwrap();
         assert!(!pack_is_there(&at.0, "game nvidia-32 1"));
+    }
+
+    /// Under Wine on a Mac the maker died in Wine's own memory once, and stood still for ever.
+    #[test]
+    fn a_maker_that_dies_or_stands_still_is_begun_again() {
+        use std::cell::Cell;
+        let (still, starts, made) = (Duration::from_millis(1500), Cell::new(0), Cell::new(0u64));
+        let cmd = |how: &[&str]| Command::new("cmd").args(how).stdin(Stdio::piped()).stdout(Stdio::null()).spawn();
+        // (One that waits for a word nobody says, one that ends badly, one that ends well.)
+        let begin = |all: &'static [&'static str]| {
+            starts.set(0);
+            made.set(0);
+            let (starts, made) = (&starts, &made);
+            move || {
+                let how = all[starts.get()];
+                starts.set(starts.get() + 1);
+                made.set(made.get() + u64::from(how != "nothing"));
+                match how {
+                    "stands" => cmd(&[]),
+                    "well" => cmd(&["/c", "exit", "0"]),
+                    _ => cmd(&["/c", "exit", "3"]),
+                }
+            }
+        };
+        let grown = || made.get();
+        let ended = watched(begin(&["stands", "badly", "well"]), grown, Some(still)).unwrap();
+        assert_eq!((ended.success(), starts.get()), (true, 3), "each goes on where the one before was");
+        let ended = watched(begin(&["badly", "nothing", "well"]), grown, Some(still)).unwrap();
+        assert_eq!((ended.code(), starts.get()), (Some(3), 2), "one that comes no further would not the next time either");
+        let ended = watched(begin(&["badly", "well"]), grown, None).unwrap();
+        assert_eq!((ended.code(), starts.get()), (Some(3), 1), "on a PC it is begun once");
+        let at = Scratch::new("grown");
+        let part = at.0.join("render.pack.part");
+        assert_eq!(so_far(&part), 0);
+        std::fs::write(&part, b"12345").unwrap();
+        std::fs::create_dir_all(at.0.join("render.pack.part.work")).unwrap();
+        std::fs::write(at.0.join("render.pack.part.work").join("a"), b"123").unwrap();
+        assert_eq!(so_far(&part), 8, "what is made, and the pieces of what is not");
     }
 
     #[test]

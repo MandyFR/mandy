@@ -78,7 +78,8 @@ Measured on the Mac above unless it says otherwise.
 * **A place told to show nothing goes on showing what it did**: D3DMetal does not do `D3D12_TILE_RANGE_FLAG_NULL` over a tile that had memory (WinMac found it too). So a tile of
   noughts is put there instead (`render/mapper.rs`, `noughts`). What is written to such a place is seen in all of them, where on a PC it is lost.
 * **Wine's `RtlVirtualUnwind2`** writes the handler without asking whether there is a place for it and does not look at the stack's limits (`leonida-native-loader`, `crash.rs`).
-* `make-pack` once died in Wine's own heap (`find_free_block` in its `ntdll`; why is not known) and then stood still. Started again it goes on where it was.
+* `make-pack` once died in Wine's own heap (`find_free_block` in its `ntdll`; why is not known) and then stood still. Started again it goes on where it was, and a first start does that by itself
+  now: one that dies, or has nothing new for three minutes, is begun again, four times at the most (`play.rs`, `watched`).
 * **The test of depth bounds is said to be there and is not done** (WinMac found it too): `draws_of_every_kind_make_the_picture_they_should` fails for it. 226 of the 99,323 pipelines ask
   for it, all with a stencil; none of them drew in the sixteen frames written down so far, by day, by night, in fog and in rain.
 * **Two things WinMac has to go round are right here**, with beta 4 on an M4 Max: 64-bit maxima on images (1,406 pixel programs and 2 compute programs of the pack have one) and typed
