@@ -2089,6 +2089,57 @@ mod gpu {
         }
     }
 
+    /// The history of the indirect light at Low: a multiplication becomes a branch to unused words behind the program's
+    /// end, which do it or leave it out and come back to the instruction after it.
+    #[test]
+    fn the_low_lights_history_goes_past_the_end_and_comes_back() {
+        let rules: Vec<_> = super::super::by_hash::CODE.iter().filter(|r| (r.len, r.fnv) == (7808, 0xe36f_ad00_adf6_e332)).collect();
+        let [there, detour] = rules[..] else { panic!("a branch and its detour") };
+        assert!(there.every_host && detour.every_host && there.to <= detour.from && detour.to <= there.len);
+        assert_eq!((there.to - there.from, detour.to - detour.from), (4, 4 * detour.words.len()));
+        // where a branch at `at` goes, and which it is
+        let branch = |at: usize, word: u32| (word >> 16, at.wrapping_add_signed(4 + 4 * isize::from(word as u16 as i16)));
+        assert_eq!(branch(there.from, there.words[0]), (0xBF82, detour.from), "s_branch");
+        assert_eq!(branch(detour.from + 4, detour.words[1]), (0xBF85, detour.from + 12), "s_cbranch_scc1");
+        assert_eq!(branch(detour.from + 12, detour.words[3]), (0xBF82, there.to), "s_branch");
+        // And the replacement keeps the weight there too.
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace/screen_probes_resolve.hlsli");
+        let source = std::fs::read_to_string(file).unwrap();
+        assert_eq!(source.matches("float accNormalConf = 1.0f;").count(), 1);
+    }
+
+    /// The weight of the indirect light's history with the words of its rule in `by_hash::CODE`: times the match of the
+    /// surfaces where the tolerance they are compared with is above 0, and left alone where it is not and nothing was
+    /// compared. The title's multiplication alone takes the match, 0, there too.
+    #[test]
+    fn the_lights_history_keeps_its_weight_where_no_surface_was_compared() {
+        let rules: Vec<_> = super::super::by_hash::CODE.iter().filter(|r| (r.len, r.fnv) == (7808, 0xe36f_ad00_adf6_e332)).collect();
+        let [(at, there), (behind, detour)] = [rules[0], rules[1]].map(|r| (r.from, r.words));
+        let body = |ours: bool| {
+            let mut body = vec![s_mov_b32(42, 0), vop1(0x001, 35, sgpr(1)), vop1(0x001, 52, sgpr(2))];
+            let first = body.len();
+            body.push(if ours { there[0] } else { detour[2] });
+            body.push(vop1(0x001, 0, vgpr(35)));
+            // over the distance the title's program has between the two
+            let end = first + (behind - at) / 4 + detour.len();
+            body.push(0xBF82_0000 | (end - body.len() - 1) as u32);
+            body.resize(end - detour.len(), 0xBF80_0000);
+            body.extend(detour);
+            body
+        };
+        let cases = [0.0f32, -0.0, -1.0, 0.25, 1.0e-30].map(|tolerance| {
+            [[0.75f32, 0.0], [0.75, 0.5]].map(|[weight, found]| [tolerance.to_bits(), weight.to_bits(), found.to_bits(), 0])
+        });
+        for ours in [true, false] {
+            run_cases(&build_valu_cs(&body(ours)), cases.as_flattened(), |backend, case, got| {
+                let [tolerance, weight, found, _] = case.map(f32::from_bits);
+                let kept = ours && tolerance <= 0.0;
+                let want = if kept { weight } else { weight * found };
+                assert_eq!(f32::from_bits(got), want, "{backend}: ours {ours}, tolerance {tolerance}, match {found}");
+            });
+        }
+    }
+
     /// `LEONIDA_FIRE_ROUNDS`: fewer turns allowed change nothing in a loop that ends within them by itself, on the
     /// card and on the CPU's device, and stop one that would go on, which then goes on behind the loop.
     #[test]

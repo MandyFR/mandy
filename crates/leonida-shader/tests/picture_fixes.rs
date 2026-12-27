@@ -5,9 +5,10 @@
 
 use leonida_shader::emit::{HostShader, rules_for, set_host_max_wave, set_host_nvidia, translate, validator::Validator};
 
-/// The variable of a fix, a part of its program's name, the program.
+/// The variable of a fix (none: it has no way back), a part of its program's name, the program.
 const FIXES: &[(&str, &str, u64)] = &[
     ("LEONIDA_ALL_TILE_LIGHTS", "TileClassificationNormalCones", 0x2620_6188_6907_2a85),
+    ("", "ScreenProbes_TemporalResolve_ReflectiveCaustics", 0x34fb_51b8_a031_2e82),
 ];
 
 /// Its translation and its key, as a digest, in this process.
@@ -53,6 +54,10 @@ fn each_fix_changes_its_program_and_its_key() {
         match leonida_shader::emit::host::Host::new() {
             Ok(host) => drop(host.compute_pipeline(&shader).unwrap_or_else(|e| panic!("{program:016x}: {e}"))),
             Err(e) => println!("no card: {e}"),
+        }
+        if name.is_empty() {
+            println!("{program:016x}: {} bytes, validated {}", shader.dxil.len(), validator.is_some());
+            continue;
         }
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "each_fix_changes_its_program_and_its_key", "--ignored", "--nocapture"])
