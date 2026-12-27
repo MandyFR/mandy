@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicUsize;
 use leonida_native_game::hooks::{Function, Hooks};
 
 mod audio_cmd_ring;
+pub(crate) mod bones;
 mod buffer_deadline;
 mod bvh_pool;
 mod image;
@@ -115,6 +116,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         phone_exposure::install(crate::title::BUILD, base)?;
         ranges::install(base, hooks)?;
         tables::install(base, hooks)?;
+        bones::install(base)?;
         textures::install(base)?;
         small::install(base, hooks)?;
         jobs::install(base)?;
