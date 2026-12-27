@@ -3516,6 +3516,11 @@ pub(crate) mod tests {
             assert_eq!(allowed_release_entry(&shipped), Some(PathBuf::from(&shipped)), "{shipped}");
         }
         assert!(of_native.contains("$entries[\"scripts/$file\"]"), "where every launcher takes them");
+        let linux = include_str!("../../scripts/make-release-linux.sh");
+        let of_linux = linux.lines().find(|line| line.contains("\"scripts/native/$file\"")).expect("there on Linux, too");
+        for file in crate::native_engine::FILES {
+            assert!(of_linux.contains(&format!(" {}", file.trim_start_matches("native/"))), "{file}");
+        }
         assert_eq!(of_native.matches("'native/").count(), crate::native_engine::FILES.len());
         for other in ["native/another.dll", "native/D3D12/d3d12SDKLayers.dll", "native/program/render.pack", "native/x/leonida-native.exe", "native"] {
             assert_eq!(allowed_release_entry(other), None, "{other}");

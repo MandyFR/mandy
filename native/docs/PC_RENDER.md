@@ -561,6 +561,11 @@ one order, and stay. **The list may only grow at its end.** A pipeline with a sa
 have been first, an overlay or a mod, one program is kept with the others (`places.bin`) that reads through all 27 and has to read what it should;
 if it does not, the kept pipelines are left alone in this run, and the log says why. That takes 5 ms.
 
+**On Wine** naming them with root signatures does nothing: vkd3d gives the driver a program's samplers with the pipeline that has them, and the
+driver frees their places with the last such pipeline. The places then came from whatever was compiled first, which is another pipeline in the game
+than in the step before play. The driver does see this there, and compiles again: about half of what was kept was of no use, and the first picture of the world
+took minutes. So on Wine the program that reads through all 27 is made with the device, too, and stays (`take`).
+
 ## Structures for rays
 
 On the console the engine builds these with programs of its own, in the console's format. Ours are the card's: `rays.rs` (memory and what is in it),
