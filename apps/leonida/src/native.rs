@@ -89,6 +89,9 @@ fn run(exe: &Path, asked: &Asked) -> Result<i32, String> {
         .env("LEONIDA_PROGRAM_DIR", &beside)
         .envs(told(|name| std::env::var(name).ok()));
     other.envs(as_asked(asked));
+    if let Some(display) = leonida_gpu::windowplace::asked_device() {
+        other.env("LEONIDA_NATIVE_DISPLAY", display);
+    }
     // (The player's keys: the other engine takes them over the first time. It finds those beside the settings by itself.)
     let root = beside.parent().unwrap_or(&beside);
     if std::env::var_os("LEONIDA_CONTROLS_INI").is_none_or(|v| v.is_empty())
