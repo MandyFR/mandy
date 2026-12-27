@@ -66,10 +66,20 @@ fn callers() -> String {
 }
 
 impl Hand {
-    /// Runs `update` for `object` once nobody else has it. (Who has one in hand already takes the next without waiting: so nobody waits in a circle.)
+    /// Runs `update` for `object` once nobody else has it. (Who has one in hand already takes the next only if it is free, and goes ahead
+    /// either way: so nobody waits in a circle.)
     fn alone(&self, object: usize, frame: u32, long: Duration, update: impl FnOnce()) {
         if BUSY.get() {
-            return update();
+            let ours = self.holds.compare_exchange(0, object, AcqRel, Acquire).is_ok();
+            if ours {
+                self.frame.store(frame, Relaxed);
+            }
+            update();
+            if ours {
+                self.wanted.store(0, Release);
+                self.holds.store(0, Release);
+            }
+            return;
         }
         let ours = self.take(object, frame, long);
         BUSY.set(true);
@@ -200,9 +210,24 @@ mod tests {
     /// An object that brings another up to date, or itself, does not wait for its own hand.
     #[test]
     fn who_has_one_in_hand_waits_for_nobody() {
-        let (one, mut done) = (HAND, false);
+        let (one, mut done, began) = (HAND, false, Instant::now());
         one.alone(16, 1, Duration::from_secs(60), || one.alone(16, 1, Duration::from_secs(60), || done = true));
-        assert!(done && !BUSY.get());
+        assert!(done && !BUSY.get() && one.holds.into_inner() == 0);
+        assert!(began.elapsed() < Duration::from_secs(20), "it waited for itself");
+    }
+
+    /// The second one is in hand too while it is brought up to date, and free after; one that another has is left to it.
+    #[test]
+    fn an_object_within_another_is_taken_where_it_is_free() {
+        let (one, two, three) = (HAND, HAND, HAND);
+        three.holds.store(48, SeqCst);
+        let long = Duration::from_secs(60);
+        one.alone(16, 1, long, || {
+            two.alone(32, 1, long, || assert_eq!((one.holds.load(SeqCst), two.holds.load(SeqCst)), (16, 32)));
+            assert_eq!(two.holds.load(SeqCst), 0);
+            three.alone(48, 1, long, || {});
+        });
+        assert_eq!((one.holds.into_inner(), three.holds.into_inner()), (0, 48));
     }
 
     #[test]
