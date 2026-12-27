@@ -711,6 +711,15 @@ export interface MyReport {
   answer: string
   /** The team did something of it since the player last looked. */
   news: boolean
+  /** What the relay knows this launcher by when the player writes back; empty for one sent before that was there. */
+  key: string
+  /** What the player wrote back to `answer`; empty until they do. */
+  back: string
+}
+
+/** `write_back`: how it went. `late`: it is fixed by now, or there is a newer answer. */
+export interface WrittenBack {
+  kind: 'sent' | 'many' | 'late' | 'failed' | 'development'
 }
 
 export interface SavedLogs {

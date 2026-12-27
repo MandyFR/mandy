@@ -6240,6 +6240,7 @@ impl State {
         self.far_windows_wait = 0;
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::note_unwritten(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return;
@@ -6262,6 +6263,7 @@ impl State {
                 "dispatch: dropped, no host pipeline"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::note_unwritten(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -7195,6 +7197,12 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        // (Alone for a lost card's report, `crate::meshfence`.)
+        let alone = self.pipeline != 0
+            && crate::meshfence::alone(|| crate::pipeline::hashes(self.pipeline as This));
+        if alone {
+            crate::meshfence::barrier(list);
+        }
         let ran = self.prepare_for(list, false, true)
             && {
                 {
@@ -7212,6 +7220,9 @@ impl State {
                     let held = list.list.twins_held();
                     // SAFETY: an open list with everything set.
                     unsafe { list.list.DispatchMesh(x, 1, 1) };
+                    if alone {
+                        crate::meshfence::barrier(list);
+                    }
                     // (`crate::barriers::twins`: the title's draws write no texture its barriers left for reads)
                     if held {
                         list.list.twins_held_on();
@@ -9432,8 +9443,15 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        const DRAW: u32 = 0;
+        const INDEXED: u32 = 1;
+        const DISPATCH: u32 = 2;
+        const MESH: u32 = 10;
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
+            if kind == DISPATCH {
+                crate::pipeline::note_unwritten(self.pipeline as This);
+            }
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
@@ -9441,10 +9459,6 @@ impl State {
         if crate::pipeline::is_builder(self.pipeline as This) {
             return false;
         }
-        const DRAW: u32 = 0;
-        const INDEXED: u32 = 1;
-        const DISPATCH: u32 = 2;
-        const MESH: u32 = 10;
         // (done: nothing of it exists)
         if kind != DISPATCH && self.masked_out() {
             return true;
@@ -9465,6 +9479,9 @@ impl State {
             p
         };
         let Some(p) = p else {
+            if kind == DISPATCH {
+                crate::pipeline::note_unwritten(self.pipeline as This);
+            }
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
@@ -9584,7 +9601,14 @@ impl State {
             // apply to it. Records executed in parts are clamped: a clamp
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
-            let unclamped = parts.is_none() && !capped;
+            // So is any record while a dispatch waits for its program or went without
+            // (`crate::unwritten`): no writer stands behind it then.
+            let numbers = if parts.is_none() && !capped && max != 0 {
+                crate::unwritten::numbers()
+            } else {
+                crate::unwritten::Numbers::Written
+            };
+            let mut unclamped = parts.is_none() && !capped;
             // (One in some two hundred: how many groups it asks for, for the log.)
             let looked = program.is_some_and(|program| {
                 let parts = if parts.is_some() { split } else { 1 };
@@ -9599,18 +9623,31 @@ impl State {
                 crate::indirect::bound_split(list, (&buffer, offset)).map(|(own, at)| (HeldByList::new(&own), at, Some(own)))
             } else if capped {
                 crate::indirect::bound_capped(list, (&buffer, offset)).map(|(own, at)| (HeldByList::new(&own), at, Some(own)))
+            } else if numbers != crate::unwritten::Numbers::Written {
+                let count = counter.as_ref().map(|(buffer, at)| (&**buffer, *at));
+                match crate::indirect::bound_call(list, (kind, stride, max), (&buffer, offset), count) {
+                    Some((own, at)) => {
+                        unclamped = false;
+                        Some((HeldByList::new(&own), at, Some(own)))
+                    }
+                    None => Some((buffer, offset, None)).filter(|_| numbers == crate::unwritten::Numbers::Waited),
+                }
             } else if kind == MESH && crate::indirect::mesh_records_bound() {
                 let counted = counter.as_ref().map(|(buffer, at)| (&**buffer, *at));
                 let held = crate::indirect::bound_mesh(list, (&buffer, offset), counted, (stride, max));
                 // (The clamp bound its own compute pipeline and root.)
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
+                unclamped = held.is_none();
                 Some(held.map_or((buffer, offset, None), |(own, at)| (HeldByList::new(&own), at, Some(own))))
             } else {
                 Some((buffer, offset, None))
             };
             let Some((bounded, at, own)) = bounded else {
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
+                if kind == DISPATCH {
+                    crate::pipeline::note_unwritten(self.pipeline as This);
+                }
                 return false;
             };
             #[cfg(feature = "diagnostics")]
@@ -9632,11 +9669,16 @@ impl State {
             // Where the record is in what the execution reads: in the
             // scratch buffer, or in the host copy itself.
             #[cfg(feature = "diagnostics")]
-            let own = (own, copy);
+            let own = (own, copy, unclamped);
             (bounded, at, counter, own)
         };
         #[cfg(feature = "diagnostics")]
-        let (_own, copy) = _own;
+        let (_own, copy, unclamped) = _own;
+        // (Alone for a lost card's report, `crate::meshfence`.)
+        let alone = kind == MESH && crate::meshfence::alone(|| crate::pipeline::hashes(self.pipeline as This));
+        if alone {
+            crate::meshfence::barrier(list);
+        }
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
@@ -9669,7 +9711,7 @@ impl State {
                 address: arguments,
                 len,
                 note: format!("kind {kind}, {max} record(s) of {stride} bytes, as the execution reads them"),
-                host: if parts.is_some() || capped {
+                host: if !unclamped {
                     Err("clamped into the scratch buffer: not read".to_owned())
                 } else {
                     Ok((ID3D12Resource::clone(&bounded), at, copy, len))
@@ -9711,6 +9753,9 @@ impl State {
                 )
             }
         };
+        if alone {
+            crate::meshfence::barrier(list);
+        }
         // (`crate::barriers::twins`: the title's draws write no texture its barriers left for reads)
         if held {
             list.list.twins_held_on();
@@ -9724,7 +9769,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.cells_after(list, cells);
         #[cfg(feature = "diagnostics")]
-        self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
+        self.note_views(list, kind == DISPATCH, Some(unclamped.then_some((arguments, len))));
         if kind == DISPATCH {
             crate::counts::add(crate::counts::Of::Dispatched);
             if crate::rr::raw::live() {
