@@ -56,6 +56,14 @@ if [ -z "$MANDY_GAME_DIR" ] && ! grep -q '^MANDY_GAME_DIR=' "$conf" 2>/dev/null;
   echo "MANDY_GAME_DIR=$at" >> "$conf"
 fi
 said=$(bash "$HERE/mandy.sh" check 2>&1) || { tell "$said"; exit 2; }
+# (macOS guards these folders and asks the first time somebody reads them. It asks for Wine, which nobody has heard of, and until then the game stands still.)
+game="${MANDY_GAME_DIR:-$(sed -n 's/^MANDY_GAME_DIR=//p' "$conf" 2>/dev/null | head -1)}"
+case "$game" in "$HOME/Documents"/*|"$HOME/Desktop"/*|"$HOME/Downloads"/*|/Volumes/*)
+  if [ ! -e "$MANDY_HOME/told-of-access" ]; then
+    : > "$MANDY_HOME/told-of-access"
+    tell "macOS is about to ask whether “wine” may open the folder your game is in ($game). That is Mandy: it runs the game with Wine. Click Allow. It asks once."
+  fi;;
+esac
 # (A first start takes minutes before the game has a window: this one says how far it is.)
 export MANDY_LAUNCHER=1
 osascript -l JavaScript "$HERE/progress.js" "$MANDY_HOME/logs/mandy.log" $$ > /dev/null 2>&1 &
