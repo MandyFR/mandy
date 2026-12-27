@@ -1461,7 +1461,7 @@ pub struct SaveSearch {
 
 impl SaveSearch {
     /// This PC's folders: the environment's, the game's, Mandy's install folders, Documents, Desktop and Downloads
-    /// (OneDrive's too) and every drive's root.
+    /// (OneDrive's too) and every drive's root (on Linux, that of each drive mounted beside the system's).
     #[cfg(windows)]
     pub fn of_this_pc(launcher_base: Option<PathBuf>, game_dir: Option<PathBuf>, install_dir: Option<PathBuf>) -> Self {
         let env_dir = |key| std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from);
@@ -1507,6 +1507,8 @@ impl SaveSearch {
                 roots.push(home.join(sub));
             }
         }
+        #[cfg(target_os = "linux")]
+        roots.extend(crate::linux::other_drives());
         let mut nearby: Vec<PathBuf> = Vec::new();
         if let Some(game) = &game_dir {
             nearby.push(game.clone());
