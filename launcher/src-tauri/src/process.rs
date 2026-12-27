@@ -62,6 +62,8 @@ struct Status {
     mods: Vec<String>,
     /// PLAY only, set when it crashed: the mod whose code is among the calls it stopped in ([`mod_at_fault`]).
     mod_at_fault: Option<String>,
+    /// PLAY only, set when it crashed: the game's file whose copy did not finish (`diagnostics::cut_short`).
+    short_file: Option<String>,
     /// It ended on something the team can look into ([`Runner::crash`]): the interface offers to send a report.
     reportable: bool,
     /// What the game itself gave up with ([`last_words`]), for the interface to show before any general sentence.
@@ -1924,6 +1926,7 @@ impl Runner {
                 played_secs: None,
                 mods: Vec::new(),
                 mod_at_fault: None,
+                short_file: None,
                 reportable: false,
                 said: None,
                 unmade_why: None,
@@ -2007,6 +2010,7 @@ impl Runner {
                 output.note(&note);
             }
             output.status.mod_at_fault = at_fault;
+            output.status.short_file = output.status.reportable.then(|| crate::diagnostics::cut_short(&config.paths.game_dir)).flatten().filter(|_| kind == Kind::Play);
             output.record_time(false);
             output.message(message);
             *active = Active::default();
@@ -2907,6 +2911,7 @@ mod tests {
             played_secs: None,
             mods: Vec::new(),
             mod_at_fault: None,
+            short_file: None,
             reportable: false,
             said: None,
             unmade_why: None,
@@ -3283,6 +3288,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 played_secs: None,
                 mods: Vec::new(),
                 mod_at_fault: None,
+                short_file: None,
                 reportable: false,
                 said: None,
                 unmade_why: None,
@@ -3317,6 +3323,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             played_secs: None,
             mods: Vec::new(),
             mod_at_fault: None,
+            short_file: None,
             reportable: false,
             said: None,
             unmade_why: None,
@@ -5353,6 +5360,7 @@ mod run_end_and_precompile_lines {
             played_secs: None,
             mods: Vec::new(),
             mod_at_fault: None,
+            short_file: None,
             reportable: false,
             said: None,
             unmade_why: None,
