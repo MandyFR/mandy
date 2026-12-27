@@ -1,10 +1,10 @@
 import type { Commands } from '../backend/commands'
-import type { BugReport, Config, MyReport, SentReport } from '../backend/types'
+import type { BugReport, Config, MyReport, SentReport, WrittenBack } from '../backend/types'
 import { messageOf } from '../util'
 import type { RunState } from './run'
 
 export interface ReportDeps {
-  commands: Pick<Commands, 'prepareReport' | 'sendReport' | 'saveReport' | 'myReports' | 'myReportsSeen'>
+  commands: Pick<Commands, 'prepareReport' | 'sendReport' | 'saveReport' | 'myReports' | 'myReportsSeen' | 'writeBack'>
   config: () => Config
   diagnostic: () => boolean
   /** Settings still being written: the report says the ones the player has. */
@@ -164,6 +164,23 @@ export class ReportStore {
     } finally {
       this.#sending = false
     }
+  }
+
+  /** The player's words to the team's answer to `report`. How it went; `error` is one the backend could not even try. */
+  async writeBack(report: MyReport, said: string): Promise<WrittenBack['kind'] | 'error'> {
+    try {
+      const { kind } = await this.#deps.commands.writeBack(report.number, said)
+      // (Late: what the team said since is what the player wants to read.)
+      if (kind === 'sent') this.#wrote(report.number, said.trim())
+      else if (kind === 'late') await this.follow(true)
+      return kind
+    } catch {
+      return 'error'
+    }
+  }
+
+  #wrote(number: number, back: string): void {
+    this.#mine = this.#mine.map((one) => (one.number === number ? { ...one, back, state: 'looking' } : one))
   }
 
   /** Keeps it as a file, for a player whose report did not leave. */
