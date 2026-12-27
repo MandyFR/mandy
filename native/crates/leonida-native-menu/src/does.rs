@@ -75,7 +75,10 @@ const OPTIONS: &[(&str, Does)] = &[
 ];
 
 /// The options this engine has nothing for, and what is missing. (That none is forgotten is a test's.)
-pub(crate) const NOTHING: &[(&str, &str)] = &[("ultimate_edition", "the game is always told that there is no add-on")];
+pub(crate) const NOTHING: &[(&str, &str)] = &[
+    ("ultimate_edition", "the game is always told that there is no add-on"),
+    ("memory_warning", "it has no such box: the log says it, and the performance alerts where they are on"),
+];
 
 /// Words for the light of a pad.
 const LIGHT: As = As::Words(&[("", "same"), ("1", "blue"), ("2", "red"), ("3", "amber"), ("4", "magenta"), ("5", "green"), ("6", "purple"), ("7", "white")]);
@@ -86,6 +89,7 @@ const OF_STARTS: &[(&str, Does, As)] = &[
     ("dlss_preset", one(&[("dlss_preset", As::Words(&[("K", "k"), ("J", "j"), ("L", "l"), ("M", "m"), ("auto", "")]))]), As::Same),
     ("rr_preset", one(&[("rr_preset", As::Words(&[("E", "e"), ("D", "d"), ("F", "f")]))]), As::Same),
     ("display_mode", one(&[("display_mode", As::Same)]), As::Same),
+    ("vsync", Does::Variable("LEONIDA_NATIVE_NO_TEARING", As::Words(&[("0", ""), ("1", "1")])), As::Same),
     ("stretch", one(&[("stretch", ON)]), As::Same),
     ("skip_intro", one(&[("skip_intro", ON)]), As::Same),
     ("ray_tracing", one(&[("ray_tracing", As::Words(&[("1", "hardware"), ("0", "off")]))]), As::Same),
@@ -97,6 +101,9 @@ const OF_STARTS: &[(&str, Does, As)] = &[
     ("controls", Does::Row("controls"), As::Same),
     ("advisor", Does::Row("advisor"), As::Same),
     ("steadier_sound", Does::Row("steadier_sound"), As::Same),
+    ("cores", Does::Row("cores"), As::Same),
+    ("fog_filter", Does::Row("fog_filter"), As::Same),
+    ("water_filter", Does::Row("water_filter"), As::Same),
     ("fg_backend", Does::Variable("LEONIDA_NATIVE_FG_BACKEND", As::Words(&[("auto", ""), ("own", "mandy"), ("streamline", "streamline")])), As::Same),
     ("sensitivity", Does::Keys, As::Same),
     ("invert_y", Does::Keys, As::Same),
@@ -148,7 +155,8 @@ const OF_STARTS: &[(&str, Does, As)] = &[
 
 /// The start options this engine has nothing for.
 #[cfg(test)]
-pub(crate) const NOTHING_AT_THE_START: &[&str] = &["mfg_unlocker"];
+// (`fps_line` has a row in `rows.rs`, but nothing there draws the line yet.)
+pub(crate) const NOTHING_AT_THE_START: &[&str] = &["mfg_unlocker", "fps_line"];
 
 /// What comes of an option (by its key).
 pub fn of_option(key: &str) -> Does {
@@ -489,5 +497,8 @@ mod tests {
         assert!(variables("").is_empty() && variables("ds_triggers = auto\nstream_budget = lots\n").is_empty());
         let set = variables("stream_budget = 3500\nds_triggers = 0\n");
         assert_eq!(set, [("LEONIDA_NATIVE_DS_TRIGGERS", "0".to_owned()), ("LEONIDA_NATIVE_STREAM_BUDGET_MB", "3500".to_owned())]);
+        // (VSync in the menu is, in both engines, presents that do not tear.)
+        assert_eq!(variables("vsync = 1\n"), [("LEONIDA_NATIVE_NO_TEARING", "1".to_owned())]);
+        assert!(variables("vsync = 0\n").is_empty());
     }
 }

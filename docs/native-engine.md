@@ -117,6 +117,19 @@ $env:LEONIDA_NATIVE_FRAME_GENERATION = "off"
 
 F3 shows how the game runs, as with the usual engine. `LEONIDA_NATIVE_SCENE=<file>` plays a script (`native/docs/scenes`).
 
+## Rows of the F1 menu that only this engine has
+
+| row | where | values, the first by itself | variable |
+|---|---|---|---|
+| Smoother fog and smoke | Quality, Water and fog | off, on | `LEONIDA_NATIVE_FOG_FILTER=0/1` |
+| Smoother water reflections (nothing with Ray Reconstruction) | Quality, Water and fog | off, on | `LEONIDA_NATIVE_WATER_FILTER=0/1` |
+| Processor cores (grey without two parts of six cores or more, and on Wine) | Advanced, If something goes wrong | Windows decides, one part | `LEONIDA_NATIVE_CORES=free/ccd` |
+| Frame rate line (grey: nothing draws it yet) | Display, the menu's section | none yet | none yet |
+
+A change counts at once and is kept in `menu_style.ini` under the row's key (`fog_filter`, `water_filter`, `cores`); what is kept there goes before the
+variable. A row left at its default shows that default, whatever the variable says. Choosing the default again removes the key: the
+variable counts again at the next start.
+
 ## What it does not have
 
 Achievements, and any version of the game but 1.0.2.1. Playing with friends is there (F1 > Online, [online.md](online.md)), with

@@ -133,9 +133,20 @@ fn signature(device: &ID3D12Device, samplers: &[Words], number: u32) -> Result<I
     }
 }
 
+/// What keeps the samplers of the list in their places, for as long as it is there.
+pub(super) struct Taken {
+    _signatures: Vec<ID3D12RootSignature>,
+    _read: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
+}
+
 /// Every sampler of the list takes its place, for a device nothing was made with yet. They have it for as long as what comes back is there.
-pub(super) fn take(device: &ID3D12Device) -> Result<Vec<ID3D12RootSignature>, String> {
-    ORDER.iter().map(|&w| signature(device, &[w], 0)).collect()
+///
+/// On Wine a root signature is not enough: vkd3d names its samplers to the driver only with a pipeline that has them, and the driver forgets them with
+/// the last such pipeline. So there one that reads through all of them is made at once, and stays.
+pub(super) fn take(device: &ID3D12Device) -> Result<Taken, String> {
+    let _signatures = ORDER.iter().map(|&w| signature(device, &[w], 0)).collect::<Result<_, _>>()?;
+    let _read = crate::panels::on_wine().then(|| probe(device, 0, &[])).transpose()?;
+    Ok(Taken { _signatures, _read })
 }
 
 /// The program that reads through every sampler of the list, with what the driver made of it before, if that is known.

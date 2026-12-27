@@ -899,9 +899,10 @@ impl Chain {
         if !xefg::on() {
             return None;
         }
-        let desc = described(size, format, BUFFERS, true);
+        let tears = may_tear(factory, on);
+        let desc = described(size, format, BUFFERS, tears);
         let swap = xefg::swap_chain(factory, device, queue, HWND(window as *mut _), &desc, xefg::host_vendor())?;
-        match swap.cast().map_err(err("a window's buffers")).and_then(|swap| Chain::with(device, factory, swap, window, (size, format, BUFFERS, true), None)) {
+        match swap.cast().map_err(err("a window's buffers")).and_then(|swap| Chain::with(device, factory, swap, window, (size, format, BUFFERS, tears), None)) {
             Ok(chain) => Some(Chain { intels: true, ..chain }),
             Err(why) => {
                 tracing::warn!("PC renderer: Intel's buffers for the window: {why}");
@@ -922,12 +923,10 @@ impl Chain {
     /// `by`: whose factory and queue make them, and how many.
     fn made(device: &ID3D12Device, factory: &IDXGIFactory5, by: (&IDXGIFactory2, &ID3D12CommandQueue, u32), window: usize, size: [u32; 2], format: DXGI_FORMAT) -> Result<Chain, String> {
         let (front, queue, buffers) = by;
-        // SAFETY: plain creations for a window of this process.
-        let (tears, swap) = unsafe {
-            let tears = can_tear(factory);
-            let desc = described(size, format, buffers, tears);
-            (tears, front.CreateSwapChainForHwnd(queue, HWND(window as *mut _), &desc, None, None).map_err(err("a window's buffers"))?)
-        };
+        let tears = may_tear(factory, on);
+        let desc = described(size, format, buffers, tears);
+        // SAFETY: a plain creation for a window of this process.
+        let swap = unsafe { front.CreateSwapChainForHwnd(queue, HWND(window as *mut _), &desc, None, None) }.map_err(err("a window's buffers"))?;
         Chain::with(device, factory, swap, window, (size, format, buffers, tears), None)
     }
 
@@ -1036,16 +1035,17 @@ impl Chain {
     }
 }
 
-pub(super) fn on(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+/// Whether a window's buffers are made for presents that need not wait for the screen's refresh: Windows has them, and the player did not ask for
+/// none (`LEONIDA_NATIVE_NO_TEARING`, the menu's VSync). `on`: whether a variable is.
+fn may_tear(factory: &IDXGIFactory5, on: impl Fn(&str) -> bool) -> bool {
+    let mut can = BOOL(0);
+    // SAFETY: a plain question, its answer a BOOL as it asks for.
+    let asked = unsafe { factory.CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, (&raw mut can).cast(), size_of::<BOOL>() as u32) };
+    asked.is_ok() && can.as_bool() && !on("LEONIDA_NATIVE_NO_TEARING")
 }
 
-/// A window's buffers can be shown past the screen's refresh here, and the player has nothing against it.
-fn can_tear(factory: &IDXGIFactory5) -> bool {
-    let mut can = BOOL(0);
-    // SAFETY: a question with a place for its answer.
-    let asked = unsafe { factory.CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, (&raw mut can).cast(), size_of::<BOOL>() as u32) };
-    asked.is_ok() && can.as_bool() && !no_tears()
+pub(super) fn on(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
 }
 
 /// The player wants no picture that begins in the middle of a refresh.

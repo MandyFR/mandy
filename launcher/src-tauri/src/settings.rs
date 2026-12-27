@@ -369,16 +369,17 @@ pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
 /// for these four; at their launcher default they pass nothing, and the game then takes the F1 choice
 /// (`leonida run`'s `menu_choices`). The window gets the file's values with the other values, each key after
 /// [`MENU_PREFIX`] ([`with_menu`]), to show the F1 choice on those rows; a change the launcher makes of one goes there
-/// too ([`save_menu`]). A fifth, [`SKIP_INTRO`], is in this file alone: its row reads and writes it.
+/// too ([`save_menu`]). Two more, [`SKIP_INTRO`] and `vsync`, are in this file alone: their rows read and write it.
 pub const MENU_PREFIX: &str = "menu_style.";
 
 /// The F1 menu's keys the launcher reads, each with the values the game takes from the file.
-const MENU_KEYS: [(&str, fn(&str) -> bool); 5] = [
+const MENU_KEYS: [(&str, fn(&str) -> bool); 6] = [
     ("display_mode", |v| matches!(v, "borderless" | "windowed")),
     ("stream_budget", menu_budget),
     ("card_budget", menu_budget),
     ("mfg_unlocker", |v| matches!(v, "0" | "1")),
     (SKIP_INTRO, |v| matches!(v, "0" | "1")),
+    ("vsync", |v| matches!(v, "0" | "1")),
 ];
 
 /// The game starts without its opening film: `1`, or no line. A game before 2.2.0 does not know it, and keeps the line.
@@ -561,6 +562,25 @@ mod tests {
         ]));
         assert_eq!(settings, Values::from([("taa".into(), "on".into())]));
         assert_eq!(menu, Values::from([("mfg_unlocker".into(), "1".into())]));
+    }
+
+    /// VSync has one place, the F1 menu's file: what the game's menu wrote is what the launcher shows, and the other way
+    /// round. Off is no line, as the game writes it.
+    #[test]
+    fn vsync_is_the_f1_menus_own_choice() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(menu_path(temp.path()).parent().unwrap()).unwrap();
+        for (text, shown) in [("vsync = 1\n", Some("1")), ("vsync = 0\n", Some("0")), ("vsync = on\n", None), ("", None)] {
+            fs::write(menu_path(temp.path()), text).unwrap();
+            let values = with_menu(temp.path(), Values::new());
+            assert_eq!(values.get("menu_style.vsync").map(String::as_str), shown, "{text:?}");
+        }
+        fs::write(menu_path(temp.path()), "see = 30\n").unwrap();
+        for (choice, after) in [("1", "see = 30\nvsync = 1\n"), (DEFAULT, "see = 30\n")] {
+            save_menu(temp.path(), &Values::from([("vsync".into(), choice.into())])).unwrap();
+            assert_eq!(fs::read_to_string(menu_path(temp.path())).unwrap(), after);
+        }
+        assert!(save_menu(temp.path(), &Values::from([("vsync".into(), "2".into())])).is_err());
     }
 
     #[test]

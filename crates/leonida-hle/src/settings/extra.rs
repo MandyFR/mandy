@@ -759,6 +759,7 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("borderless", "look.display.borderless"), ("windowed", "look.display.windowed")],
         first: Some("LEONIDA_DISPLAY_MODE"),
     },
+    Start { key: "vsync", store: Store::Menu, values: OFF_ON, first: Some("LEONIDA_VSYNC") },
     Start { key: "stretch", store: Store::Menu, values: OFF_ON, first: Some("LEONIDA_STRETCH") },
     Start { key: "skip_intro", store: Store::Menu, values: OFF_ON, first: Some("LEONIDA_SKIP_INTRO") },
     Start { key: "steadier_sound", store: Store::Menu, values: OFF_ON, first: Some("LEONIDA_STEADIER_SOUND") },
@@ -1831,6 +1832,23 @@ mod tests {
         assert_eq!(windowed, "windowed");
         assert!(file.contains("display_mode = windowed"), "{file:?}");
         assert_eq!(borderless, "borderless");
+    }
+
+    /// VSync chosen in the menu is in `LEONIDA_VSYNC` at the next start; off, as it is by itself, it is written nowhere
+    /// and nothing is given.
+    #[test]
+    fn vsync_is_off_by_itself_and_waits_for_the_next_start() {
+        use super::super::{live, look};
+        let i = start("vsync").expect("vsync");
+        let &(_, var, given) = live::VARIABLES.iter().find(|v| v.0 == "vsync").expect("its variable");
+        let mut s = super::super::cards::tests::state(None);
+        let mut seen = vec![menu::value(&s, "vsync")];
+        for to in ["menu.choice.on", "menu.choice.off"] {
+            set(&mut s, i, STARTS[i].values.iter().position(|v| v.1 == to).expect(to));
+            seen.push(menu::value(&s, "vsync"));
+        }
+        assert_eq!((var, seen.iter().map(|v| v.as_deref().and_then(given)).collect::<Vec<_>>()), ("LEONIDA_VSYNC", vec![None, Some("1"), None]));
+        assert_eq!(look::at_next_start(&s, look::Item::Start(i)), Some(true));
     }
 
     /// The window starts borderless when `LEONIDA_DISPLAY_MODE` is unset or

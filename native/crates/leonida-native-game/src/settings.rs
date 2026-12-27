@@ -753,6 +753,7 @@ pub fn anothers_key(key: &str) -> bool {
 /// test there holds this list to it.
 pub const USUAL_LACKS: &[(&str, &[&str])] = &[
     ("ultimate_edition", &[]),
+    ("memory_warning", &[]),
     ("resolution", &["3840x1080"]),
 ];
 

@@ -138,7 +138,7 @@ fn idle(menu: &Menu, item: Item) -> Option<String> {
 
 /// The key of when a change of a row applies; none for one without a value or that takes none.
 fn applies(menu: &Menu, item: Item) -> Option<&'static str> {
-    let later = menu.waits_for_start(item).filter(|_| item.is_there() && menu.fixed(item).is_none())?;
+    let later = menu.waits_for_start(item).filter(|_| item.is_there() && menu.fixed(item).is_none() && menu.not_here(item).is_none())?;
     Some(if later { "look.fact.next_start" } else { "look.fact.now" })
 }
 
@@ -189,6 +189,9 @@ fn setting(menu: &Menu, item: Item, choosing: Option<usize>, said: Option<&'stat
         let shown = action(menu, item);
         return Setting { label, values: vec![shown.clone()], shown, control, under, changed, idle: !item.is_there(), ..Default::default() };
     };
+    if let Some(why) = menu.not_here(item) {
+        return Setting { label, shown: c.shown().to_owned(), under: Some((why, Tone::Info)), idle: true, ..Default::default() };
+    }
     if let Some((shown, _)) = menu.fixed(item) {
         return Setting { label, shown, ..Default::default() };
     }
@@ -239,6 +242,8 @@ fn detail(menu: &Menu, item: Item) -> Detail {
     let mut status = Vec::new();
     if !item.is_there() {
         status.push((not_yet(), Tone::Warn));
+    } else if let Some(why) = menu.not_here(item) {
+        status.push((why, Tone::Warn));
     } else {
         if menu.waiting(item).is_some() {
             status.push((t("look.status.waits").to_owned(), Tone::Warn));
@@ -282,7 +287,7 @@ fn detail(menu: &Menu, item: Item) -> Detail {
         choices: c.as_ref().filter(|_| choosing.is_some()).map_or_else(Vec::new, |c| c.list.iter().map(|x| named(x.raw, &x.name)).collect()),
         chosen: choosing,
         disabled: c.as_ref().map_or_else(Vec::new, |c| dimmed(menu, item, c)),
-        reset: item.is_there() && menu.fixed(item).is_none() && c.as_ref().is_some_and(Choices::changed),
+        reset: item.is_there() && menu.fixed(item).is_none() && menu.not_here(item).is_none() && c.as_ref().is_some_and(Choices::changed),
     }
 }
 

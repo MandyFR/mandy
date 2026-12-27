@@ -132,6 +132,18 @@ fn near(a: [i32; 3], b: [i32; 3], by: i32) -> bool {
     a.iter().zip(b).all(|(a, b)| (a - b).abs() <= by)
 }
 
+/// (It takes no card: Windows is asked, and only for a window's buffers.)
+#[test]
+fn buffers_are_not_made_to_tear_where_the_player_wants_none_of_it() {
+    // SAFETY: a plain creation.
+    let factory: IDXGIFactory5 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.unwrap();
+    assert!(!may_tear(&factory, |name| name == "LEONIDA_NATIVE_NO_TEARING"));
+    for tears in [false, true] {
+        let desc = described([1920, 1080], DXGI_FORMAT_R8G8B8A8_UNORM, BUFFERS, tears);
+        assert!((desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32 != 0) == tears && desc.BufferCount >= 3);
+    }
+}
+
 #[test]
 fn the_window_shows_the_picture_and_the_interface_over_it() {
     let Some(gpu) = Gpu::get() else { return };

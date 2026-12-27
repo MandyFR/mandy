@@ -1,10 +1,10 @@
-//! The pages and their rows: the usual engine's, whatever this one does with them.
+//! The pages and their rows: the usual engine's, whatever this one does with them, and the few only this one has (`usual::ADDED`).
 use std::collections::BTreeSet;
 
 use leonida_game::settings::{Page, SETTINGS};
 
 use crate::does::{self, Does};
-use crate::usual::{CONTROLS, FOLDS, IN_CONSOLE_ROW, LAYOUT, STARTS, UNTESTED, untested_tab};
+use crate::usual::{ADDED, CONTROLS, FOLDS, IN_CONSOLE_ROW, LAYOUT, STARTS, UNTESTED, untested_tab};
 
 /// A row that is neither an option, a start option, a key nor one that opens others.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -156,7 +156,8 @@ pub(crate) fn tabs(open: &BTreeSet<usize>, hidden: impl Fn(usize) -> bool) -> Ve
     for (name, sections) in LAYOUT {
         let of = |(title, keys): &(&'static str, &[&str])| {
             let mut items = Vec::with_capacity(keys.len());
-            for item in keys.iter().filter_map(|key| Item::of(key)).filter(shown) {
+            let added = ADDED.iter().filter(|(page, section, _)| page == name && section == title).map(|(.., key)| key);
+            for item in keys.iter().chain(added).filter_map(|key| Item::of(key)).filter(shown) {
                 let Item::Fold(fold) = item else {
                     items.push(item);
                     continue;
@@ -223,7 +224,7 @@ mod tests {
 
     #[test]
     fn a_page_names_no_row_that_is_not_there() {
-        let keys = LAYOUT.iter().flat_map(|(_, sections)| *sections).flat_map(|(_, keys)| *keys).chain(FOLDS.iter().flat_map(|f| f.2));
+        let keys = LAYOUT.iter().flat_map(|(_, sections)| *sections).flat_map(|(_, keys)| *keys).chain(FOLDS.iter().flat_map(|f| f.2)).chain(ADDED.iter().map(|(.., key)| key));
         let unknown: Vec<_> = keys.filter(|key| Item::of(key).is_none()).collect();
         assert!(unknown.is_empty(), "{unknown:?}");
     }

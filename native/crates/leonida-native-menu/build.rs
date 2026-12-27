@@ -89,7 +89,9 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let out = std::env::var_os("OUT_DIR").expect("cargo sets it");
     let write = |name: &str, text: String| std::fs::write(Path::new(&out).join(name), text).unwrap_or_else(|e| panic!("{name}: {e}"));
-    write("usual.rs", TAKEN.iter().map(|(file, names)| all_of(file, names)).collect());
+    // (The usual engine's start options go by another name here: `STARTS` is those and this engine's own, `src/usual.rs`.)
+    let usual: String = TAKEN.iter().map(|(file, names)| all_of(file, names)).collect();
+    write("usual.rs", usual.replacen("const STARTS:", "const USUAL_STARTS:", 1));
     write("share.rs", all_of("settings.rs", &["LAYER_KEYS"]) + &all_of("settings/share.rs", SHARE));
     write("recommend.rs", all_of("settings/recommend.rs", RECOMMEND));
 }
