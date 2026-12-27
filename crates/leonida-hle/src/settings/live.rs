@@ -48,6 +48,8 @@ pub const VARIABLES: &[(&str, &str, Given)] = &[
     ("advisor", "LEONIDA_NO_ADVISOR", |v| {
         (v == "0").then_some("1")
     }),
+    // (Not `sync_interval`, the title's own count of refreshes a frame.)
+    ("vsync", "LEONIDA_VSYNC", |v| one_of(v, &["1"])),
     ("stretch", "LEONIDA_STRETCH", |v| one_of(v, &["1"])),
     ("skip_intro", "LEONIDA_SKIP_INTRO", |v| one_of(v, &["1"])),
     ("steadier_sound", "LEONIDA_STEADIER_SOUND", |v| {
