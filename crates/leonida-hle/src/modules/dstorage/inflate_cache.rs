@@ -12,6 +12,7 @@
 //! Source: `docs/credits.md`.
 use super::{HRESULT, MEMORY_SOURCE, Request, Scratch, SourceBytes, ZLIB};
 use std::cell::RefCell;
+use std::collections::hash_map::Entry as MapEntry;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -20,6 +21,10 @@ const SHARDS: usize = 16;
 const MIB: usize = 1 << 20;
 const MAX_ENTRIES: usize = 4096;
 const MAX_RECORD_BYTES: usize = 4 * MIB;
+/// The longest record of an archive read again once it did not decode. Seldom, and its bytes are given back at once: it
+/// may be longer than what the cache keeps (a record of 5.7 MiB, damaged only in the copy Windows kept in memory, failed
+/// for good).
+const MAX_RETRY_BYTES: usize = 16 * MIB;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Source {
@@ -40,6 +45,9 @@ struct Key {
 #[derive(Default)]
 struct Shard {
     used: usize,
+    // Which bit marks a cold entry. Flip only when every entry is hot.
+    cold: bool,
+    referenced: usize,
     order: VecDeque<Key>,
     data: HashMap<Key, (Arc<Vec<u8>>, bool)>,
 }
@@ -47,7 +55,10 @@ struct Shard {
 impl Shard {
     fn get(&mut self, key: &Key) -> Option<Arc<Vec<u8>>> {
         let (value, used) = self.data.get_mut(key)?;
-        *used = true;
+        if *used == self.cold {
+            *used = !self.cold;
+            self.referenced += 1;
+        }
         Some(value.clone())
     }
 
@@ -59,16 +70,23 @@ impl Shard {
             return;
         }
         while self.used + cost > budget || self.order.len() >= MAX_ENTRIES {
+            // A full second-chance pass clears every reference and
+            // leaves the queue in the same order. Do that in one step.
+            if self.referenced == self.order.len() {
+                self.cold = !self.cold;
+                self.referenced = 0;
+            }
             let Some(old) = self.order.pop_front() else {
                 return;
             };
-            if let Some((_, referenced)) = self.data.get_mut(&old)
-                && std::mem::take(referenced)
-            {
-                self.order.push_back(old);
-                continue;
-            }
-            if let Some((old, _)) = self.data.remove(&old) {
+            if let MapEntry::Occupied(mut entry) = self.data.entry(old) {
+                if entry.get().1 != self.cold {
+                    entry.get_mut().1 = self.cold;
+                    self.referenced -= 1;
+                    self.order.push_back(old);
+                    continue;
+                }
+                let (old, _) = entry.remove();
                 self.used -= old.capacity();
                 // If reserving the retirement list failed, fall back to the
                 // original eviction without growing the list under the lock.
@@ -79,7 +97,7 @@ impl Shard {
         }
         self.order.push_back(key);
         self.used += cost;
-        self.data.insert(key, (value, false));
+        self.data.insert(key, (value, self.cold));
     }
 }
 
@@ -450,7 +468,7 @@ fn uncached_retry() -> bool {
 /// widened to whole 4 KiB sectors at an aligned offset into an aligned buffer, and only
 /// a read that covers the whole record copied into `out`. `None` (nothing written to
 /// `out`) where any of that is refused: a volume that wants other sectors, a record
-/// past [`MAX_RECORD_BYTES`], a short read.
+/// past [`MAX_RETRY_BYTES`], a short read.
 #[cold]
 fn read_uncached(file: &std::fs::File, out: &mut [u8], offset: u64) -> Option<()> {
     use std::os::windows::fs::FileExt;
@@ -459,7 +477,7 @@ fn read_uncached(file: &std::fs::File, out: &mut [u8], offset: u64) -> Option<()
     use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, ReOpenFile};
 
     const SECTOR: usize = 4096;
-    if out.is_empty() || out.len() > MAX_RECORD_BYTES {
+    if out.is_empty() || out.len() > MAX_RETRY_BYTES {
         return None;
     }
     let (start, skip, span) = sector_span(offset, out.len(), SECTOR)?;
@@ -564,7 +582,7 @@ fn past_end(output: usize) -> u64 {
 }
 
 fn finish_record(source: &mut Vec<u8>, out: &mut [u8], tail: &[u8]) -> Result<usize, RetryError> {
-    if source.len() > MAX_RECORD_BYTES - tail.len() {
+    if source.len() > MAX_RETRY_BYTES - tail.len() {
         return Err(RetryError::Other("record size outside archive retry limits"));
     }
     // A normal Vec growth here can double the buffer for just four bytes.
@@ -591,10 +609,12 @@ fn retry_archive(
 ) -> Result<usize, &'static str> {
     // Uncached requests can have much larger destinations. Bound both
     // scratch buffers before rereading, even for a tiny compressed record.
-    if source.is_empty() || source.len() > MAX_RECORD_BYTES || output.len() > MAX_RECORD_BYTES {
+    if source.is_empty() || source.len() > MAX_RETRY_BYTES || output.len() > MAX_RETRY_BYTES {
         return Err("record size outside archive retry limits");
     }
-    let mut fresh = vec![0; source.len()];
+    let mut fresh = Vec::new();
+    fresh.try_reserve_exact(source.len()).map_err(|_| "no memory for retry")?;
+    fresh.resize(source.len(), 0);
     // An I/O error can itself be ERROR_INVALID_DATA. Never interpret it as
     // a decoder failure or try adding a trailer to a partially read buffer.
     let mut read_part = |buf: &mut [u8], at, part| {
@@ -673,7 +693,7 @@ pub(super) mod tests {
 
     /// [`read_uncached`] gives the record's bytes wherever it starts, the
     /// end of the file cutting its last sector short; a record past the
-    /// end, an empty one or one past [`MAX_RECORD_BYTES`] gives nothing and
+    /// end, an empty one or one past [`MAX_RETRY_BYTES`] gives nothing and
     /// leaves `out` as it was. A volume that refuses unbuffered reads at
     /// these sizes gives nothing for every record (then the plain read is
     /// tried), which the test allows.
@@ -702,7 +722,7 @@ pub(super) mod tests {
             assert!(read_uncached(&file, &mut out, at as u64).is_none(), "{at}+{len}");
             assert!(out.iter().all(|&b| b == 0xA5));
         }
-        let mut big = vec![0u8; MAX_RECORD_BYTES + 1];
+        let mut big = vec![0u8; MAX_RETRY_BYTES + 1];
         assert!(read_uncached(&file, &mut big, 0).is_none());
         drop(file);
         let _ = std::fs::remove_file(&path);
@@ -1090,6 +1110,32 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_full_second_chance_pass_preserves_order_and_resets_each_reference_once() {
+        let mut cache = Shard::default();
+        let mut retired = Vec::with_capacity(3);
+        for i in 0..4 {
+            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 32, &mut retired);
+        }
+        for start in 0..2 {
+            for i in start..start + 4 {
+                cache.get(&key(i)).unwrap();
+                cache.get(&key(i)).unwrap();
+            }
+            assert_eq!(cache.referenced, 4);
+            cache.insert(key(start + 4), Arc::new(vec![4; 8]), 32, &mut retired);
+            assert_eq!(retired.pop().unwrap()[0], start as u8);
+            assert_eq!(cache.order.front(), Some(&key(start + 1)));
+            assert_eq!(cache.referenced, 0);
+            assert_eq!(cache.cold, start == 0);
+        }
+        cache.get(&key(2)).unwrap();
+        cache.insert(key(6), Arc::new(vec![6; 8]), 32, &mut retired);
+        assert_eq!(retired.pop().unwrap()[0], 3);
+        assert_eq!(cache.referenced, 0);
+        assert!(cache.get(&key(2)).is_some());
+    }
+
+    #[test]
     fn clock_keeps_hot_entries_and_active_copies_survive_eviction() {
         let mut cache = Shard::default();
         for i in 0..2 {
@@ -1190,7 +1236,7 @@ pub(super) mod tests {
 
     #[test]
     fn oversized_retry_is_skipped_before_rereading_or_writing() {
-        let mut oversized = vec![0xa5; MAX_RECORD_BYTES + 1];
+        let mut oversized = vec![0xa5; MAX_RETRY_BYTES + 1];
         let mut small = [0x33; 16];
         assert_eq!(
             retry_archive(&small, &mut oversized, None, 0, None, |_, _| panic!("unexpected reread")),
@@ -1203,12 +1249,31 @@ pub(super) mod tests {
         assert!(oversized.iter().all(|&b| b == 0xa5));
         assert_eq!(small, [0x33; 16]);
 
-        oversized.truncate(MAX_RECORD_BYTES);
+        oversized.truncate(MAX_RETRY_BYTES);
         assert_eq!(
             finish_record(&mut oversized, &mut small, &[0; 4]),
             Err(RetryError::Other("record size outside archive retry limits"))
         );
-        assert_eq!(oversized.len(), MAX_RECORD_BYTES);
+        assert_eq!(oversized.len(), MAX_RETRY_BYTES);
+    }
+
+    /// Damaged only in the copy the system kept: the drive's bytes are good, and the title has its record.
+    #[test]
+    fn a_record_too_long_for_the_cache_is_read_again_all_the_same() {
+        const LONG: usize = 5_963_776;
+        const { assert!(LONG > MAX_RECORD_BYTES) };
+        let good = compressed(LONG);
+        let mut damaged = good.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        let mut out = vec![0; LONG];
+        let read = |buf: &mut [u8], _| {
+            buf.copy_from_slice(&good);
+            Ok(())
+        };
+        assert_eq!(retry_archive(&damaged, &mut out, Some("levels.rpf"), 0, None, read), Ok(LONG));
+        let mut whole = vec![0; LONG];
+        super::super::inflate_zlib(&good, &mut whole).unwrap();
+        assert!(out == whole);
     }
 
     #[test]

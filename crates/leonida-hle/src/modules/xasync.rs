@@ -301,8 +301,6 @@ impl Port {
             ready: Condvar::new(),
         });
         if mode == Mode::Serialized {
-            // The worker ends once it holds the last reference (every queue
-            // using the port is closed) and nothing is left to run.
             let worker = port.clone();
             std::thread::spawn(move || {
                 leonida_tracy::thread_name("xasync: serialized port");
@@ -313,13 +311,20 @@ impl Port {
                             let canceled = task.is_canceled();
                             task.run(canceled);
                         }
-                        None if Arc::strong_count(&worker) == 1 => break,
+                        None if worker.finished() => break,
                         None => {}
                     }
                 }
             });
         }
         port
+    }
+
+    /// Whether the worker of a serialized port, whose [`Port::take`] found nothing, can end: it holds the last reference
+    /// (every queue using the port is closed) and nothing is left to run. A task can come after the take gave up and
+    /// before the last queue closed, so the tasks are looked at once more when none can come any longer.
+    fn finished(self: &Arc<Self>) -> bool {
+        Arc::strong_count(self) == 1 && lock(&self.tasks).is_empty()
     }
 
     fn submit(&self, task: ScheduledTask) -> Result<(), ScheduledTask> {
@@ -2448,5 +2453,21 @@ mod tests {
         XAsyncComplete(&mut *block, S_OK, 0);
         assert_eq!(XAsyncGetStatus(&mut *block, false), S_OK);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+    /// A task that comes after the worker's look and before the queue closes: the worker stays for it. (It ended, and
+    /// what waited for the task waited for good.)
+    #[test]
+    fn a_serialized_port_s_worker_stays_for_the_task_that_came_last() {
+        extern "system" fn nothing(_: *mut c_void, _: bool) {}
+        // (Without the worker `Port::new` gives it: this test is the worker.)
+        let port = Arc::new(Port { mode: Mode::Serialized, tasks: Mutex::default(), ready: Condvar::new() });
+        let queue = Queue::new([port.clone(), port.clone()]);
+        assert!(port.take(0, || false).is_none());
+        assert!(!port.finished(), "the queue is open");
+        assert_eq!(queue.submit(WORK, 0, Task::new(std::ptr::null_mut(), nothing)), S_OK);
+        drop(queue);
+        assert!(!port.finished(), "a task is left");
+        port.take(0, || false).expect("the task").run(false);
+        assert!(port.finished());
     }
 }

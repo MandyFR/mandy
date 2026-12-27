@@ -185,9 +185,11 @@ export function crashBody(run: Failed, reachedPlaying: boolean, vendor?: number 
         ? t('play.notice.in_driver', { module: run.driver })
         : run.reason === 'fail_fast' && onLinux()
           ? t('play.notice.fail_fast_linux')
-          : own
-            ? tBackend(run.message)
-            : tId(crashMessageId(run.processKind, run.reason), run.message)
+          : run.native && run.reason === 'not_responding'
+            ? t('native.not_responding')
+            : own
+              ? tBackend(run.message)
+              : tId(crashMessageId(run.processKind, run.reason), run.message)
   const minutes = crashMinutes(run, reachedPlaying)
   const parts = [reason]
   if (run.removed) parts.push(t('play.notice.removed_why', { why: run.removed }))
@@ -196,6 +198,7 @@ export function crashBody(run: Failed, reachedPlaying: boolean, vendor?: number 
   const advice = lost ? (onLinux() ? 'play.notice.lost_linux' : LOST_CARD[vendor ?? 0]) : undefined
   if (lost && run.raisedClocks) parts.push(t('play.notice.lost_raised', { clocks: run.raisedClocks }))
   else if (advice) parts.push(t(advice))
+  if (run.shortFile) parts.push(t('play.notice.short_file', { file: run.shortFile }))
   if (run.modAtFault) parts.push(t('play.notice.mod_at_fault', { mod: run.modAtFault }))
   else if (run.mods?.length) parts.push(t('play.notice.mods_loaded', { mods: run.mods.join(', ') }))
   return parts.join(' ')
