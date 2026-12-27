@@ -66,13 +66,13 @@ pub(crate) const GRANULE: u64 = 64 << 10;
 const PER: u64 = STEP / GRANULE;
 /// The size of a heap whose granules are dealt out one by one. Small: one granule in use keeps all of it. And it costs no more: memory of the
 /// card that the processor sees takes 0.35 ms to make for each MiB and 0.25 ms to give back, in heaps of whatever size.
-const HEAP: u64 = 4 << 20;
+const HEAP: u64 = 1 << 20;
 /// Frames such a heap stays with nothing in it.
 const KEPT: u64 = 300;
 /// With fewer free granules than this, heaps are made ahead of need ...
 const LOW: usize = (32 << 20) / GRANULE as usize;
-/// ... and so many heaps with nothing in them stay for good.
-const SPARE: usize = 12;
+/// ... and so many heaps with nothing in them stay for good (No less than [`LOW`], or what goes back is made ahead again at once.)
+const SPARE: usize = (48 << 20) / HEAP as usize;
 /// The most blocks of the title's memory that the card is shown.
 const SHOWS: usize = 4096;
 /// How much is taken at the most until two kinds of memory lie in a row.

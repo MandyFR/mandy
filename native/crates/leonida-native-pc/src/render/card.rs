@@ -147,6 +147,14 @@ pub(super) fn memory_used() -> Option<[u64; 2]> {
     memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL).map(|[used, room]| [used, super::limit::of(room)])
 }
 
+/// Tests: as if Windows gave us no more of the card's memory than so much (`LEONIDA_NATIVE_PRETEND_BUDGET_MB`), as on a smaller card.
+pub(super) fn pretended(room: u64) -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    room.min(*MOST.get_or_init(|| {
+        std::env::var("LEONIDA_NATIVE_PRETEND_BUDGET_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&mb| mb > 0).map_or(u64::MAX, |mb| mb << 20)
+    }))
+}
+
 /// So much of what Windows gives us is left free, or the card's memory is short.
 const SHORT: u64 = 768 << 20;
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
@@ -203,7 +211,8 @@ fn memory_of(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]> {
     let mut said = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
     // SAFETY: as above.
     unsafe { adapter.as_ref()?.QueryVideoMemoryInfo(0, kind, &mut said) }.ok()?;
-    Some([said.CurrentUsage, said.Budget])
+    let room = if kind == DXGI_MEMORY_SEGMENT_GROUP_LOCAL { pretended(said.Budget) } else { said.Budget };
+    Some([said.CurrentUsage, room])
 }
 
 /// The cards of this PC, the one Windows (or the player, in its settings) wants for a game first.
