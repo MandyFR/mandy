@@ -545,6 +545,50 @@ pub(crate) fn bound_capped(list: &HostList, src: (&ID3D12Resource, u64)) -> Opti
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, 0).then_some((dst, at))
 }
 
+/// `LEONIDA_MESH_RECORDS_BOUND`: the title's mesh records are held to the clamp's limits ahead of the execution. Unset, on an
+/// RTX 50 that lost its card in one of the last runs or in the last seven days: those stop in the pass that draws the world's
+/// objects by such records, and one that nothing wrote asks for more groups than a card may be given.
+pub(crate) fn mesh_records_bound() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = mesh_bound_asked(std::env::var_os("LEONIDA_MESH_RECORDS_BOUND").as_deref(), || {
+            crate::by_generation::is_blackwell() && crate::lostbefore::lately()
+        });
+        if on {
+            tracing::info!(
+                "the title's mesh records are held to what a card may be given (LEONIDA_MESH_RECORDS_BOUND: by itself on an \
+                 RTX 50 whose last runs lost it; 0: as the title wrote them)"
+            );
+        }
+        on
+    })
+}
+
+fn mesh_bound_asked(value: Option<&std::ffi::OsStr>, by_itself: impl FnOnce() -> bool) -> bool {
+    match value.filter(|v| !v.to_string_lossy().trim().is_empty()) {
+        Some(value) => leonida_core::switch::value_on("LEONIDA_MESH_RECORDS_BOUND", Some(value)),
+        None => by_itself(),
+    }
+}
+
+/// `records` mesh records at `src`, `stride` bytes apart and as many as `count` says of them, clamped into a place of the
+/// list's scratch memory. `None`: not, and they are executed where they are.
+pub(crate) fn bound_mesh(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (stride, records): (u32, u32),
+) -> Option<(ID3D12Resource, u64)> {
+    if records == 0 {
+        return None;
+    }
+    let spec = (10, stride, records);
+    let bytes = validate_layout(spec, src.1, count.map(|(_, at)| at))?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
+}
+
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
 /// The check of a record executed as made ([`record_check`]).
@@ -1365,6 +1409,28 @@ fn record_passes(c: &Clamp, l: &impl ComputePass, budget: u64, passes: &[Pass]) 
             l.pass_uav(3, dst_gpu);
             l.pass_dispatch(records.div_ceil(64), 1, 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod mesh_bound_tests {
+    use super::{mesh_bound_asked, validate_layout};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn mesh_records_are_held_where_it_is_asked_for_and_by_itself_after_a_loss_alone() {
+        let asked = |value: Option<&str>, by_itself| mesh_bound_asked(value.map(OsStr::new), || by_itself);
+        assert!(asked(None, true) && asked(Some(" "), true) && asked(Some("1"), false));
+        assert!(!asked(None, false) && !asked(Some("0"), true));
+    }
+
+    /// As the title has them: some strides, and counts of none to thousands.
+    #[test]
+    fn the_places_of_mesh_records_are_as_far_apart_as_the_titles() {
+        assert_eq!(validate_layout((10, 12, 1), 4, None), Some(12));
+        assert_eq!(validate_layout((10, 32, 4096), 64, Some(8)), Some(131_072));
+        assert_eq!(validate_layout((10, 8, 1), 0, None), None);
+        assert_eq!(validate_layout((10, 14, 1), 0, None), None);
     }
 }
 
