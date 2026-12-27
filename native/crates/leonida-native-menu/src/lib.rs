@@ -27,6 +27,15 @@ mod host {
         }
     }
 }
+/// The same. The usual engine notes the cards before a frame generation tool can give one as another; this engine loads no such tool, and a card is what
+/// Windows says it is.
+mod real_card {
+    use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1;
+
+    pub(crate) fn of(given: DXGI_ADAPTER_DESC1) -> DXGI_ADAPTER_DESC1 {
+        given
+    }
+}
 /// What this PC is: the usual engine's own look at it.
 #[allow(dead_code, clippy::all, reason = "another crate's source")]
 #[path = "../../../../crates/leonida-gpu/src/hwinfo.rs"]
