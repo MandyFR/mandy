@@ -24,7 +24,7 @@ const CANNOT: i32 = 77;
 const TITLE: &str = "7952987A";
 
 /// What the other engine is told by names of its own, from what this one was told.
-const TOLD: [(&str, &str); 17] = [
+const TOLD: [(&str, &str); 19] = [
     ("LEONIDA_DLSS_PATH", "LEONIDA_NATIVE_DLSS_PATH"),
     ("LEONIDA_FSR_PATH", "LEONIDA_NATIVE_FSR_PATH"),
     ("LEONIDA_STREAMLINE_DIR", "LEONIDA_NATIVE_STREAMLINE_DIR"),
@@ -41,6 +41,8 @@ const TOLD: [(&str, &str); 17] = [
     ("LEONIDA_UPSCALER_SCALE", "LEONIDA_NATIVE_UPSCALER_SCALE"),
     ("LEONIDA_DLSS_PRESET", "LEONIDA_NATIVE_DLSS_PRESET"),
     ("LEONIDA_FRAME_GENERATION", "LEONIDA_NATIVE_FRAME_GENERATION"),
+    ("LEONIDA_FRAME_GENERATOR", "LEONIDA_NATIVE_FRAME_GENERATOR"),
+    ("LEONIDA_FG_BACKEND", "LEONIDA_NATIVE_FG_BACKEND"),
     ("LEONIDA_DLSS_RR", "LEONIDA_NATIVE_RR"),
     ("LEONIDA_RT", "LEONIDA_NATIVE_RAY_TRACING"),
     ("LEONIDA_DLSS_RR_PRESET", "LEONIDA_NATIVE_RR_PRESET"),
@@ -109,6 +111,12 @@ fn run(exe: &Path, asked: &Asked) -> Result<i32, String> {
         if std::env::var_os(ours).is_none() && folder.is_dir() {
             other.env(theirs, folder);
         }
+    }
+    // (An MFG Unlocker of the player's in a folder of ours, known by what its file says it is. `LEONIDA_MFG_UNLOCKER`, which goes over as it is, says
+    // whether it is wanted: the other engine settles that with the card.)
+    #[cfg(windows)]
+    if let Some(found) = &crate::fgtools::found().unlocker {
+        other.env("LEONIDA_NATIVE_MFG_UNLOCKER_FOUND", &found.dll);
     }
     // (Microsoft's C++ runtime may lie beside this program alone. Last of all places: whatever Windows itself has comes first.)
     let path = std::env::var_os("PATH").unwrap_or_default();

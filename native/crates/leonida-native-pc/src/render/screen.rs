@@ -340,6 +340,9 @@ impl State {
                 })
             } else if self.generated.on() {
                 None
+            } else if intels_takes(intels, generate::asked()) {
+                self.warp.aside();
+                None
             } else {
                 self.warp.shows(&self.device, &list, warp::Picture { texture, size: picture_is, format: format_of_it }, &mut flight.keeps)
             };
@@ -500,6 +503,12 @@ impl State {
         // SAFETY: a plain question.
         Ok((plain.texture.clone(), unsafe { plain.views.GetCPUDescriptorHandleForHeapStart() }))
     }
+}
+
+/// Whether what was gathered of a frame is Intel's: its buffers are the window's (`intels`) and so many pictures are `asked` for. A frame has it once,
+/// and Frame Warp, which came first, left XeSS without: it was on, and made nothing.
+fn intels_takes(intels: bool, asked: u32) -> bool {
+    intels && asked > 0
 }
 
 /// Our own picture is drawn into, or at home again.

@@ -128,7 +128,7 @@ fn unlock(file: &Path) -> Result<(), String> {
         // SAFETY: a plain question.
         return Err(format!("MFG Unlocker does not load (Windows error {}): {}", unsafe { GetLastError() }, file.display()));
     }
-    UNLOCKED.store(true, Relaxed);
+    super::unlocker::is_in();
     tracing::info!("Streamline: MFG Unlocker is loaded before it: {}", file.display());
     Ok(())
 }
@@ -575,7 +575,11 @@ pub(super) fn before_device(card: &DXGI_ADAPTER_DESC1, name: &str) {
         return;
     }
     let kind = if card.VendorId == NVIDIA { arch::of_name(name) } else { Arch::Other };
-    let unlocker = unlocker(std::env::var_os("LEONIDA_MFG_UNLOCKER").as_deref(), nvidia_files::above().as_deref()).filter(|_| kind == Arch::AmpereTuring);
+    super::unlocker::card_is(card.AdapterLuid);
+    let older = kind == Arch::AmpereTuring;
+    let unlocker = unlocker(std::env::var_os("LEONIDA_MFG_UNLOCKER").as_deref(), nvidia_files::above().as_deref()).or_else(super::unlocker::found);
+    // (An RTX 40 has what it takes built in: a library goes in there only by its name.)
+    let unlocker = unlocker.filter(|_| older || crate::classic::mfg::named_dll().is_some());
     let start = Start {
         unlocked: unlocker.is_some(),
         wish: wish(std::env::var("LEONIDA_NATIVE_FG_BACKEND").ok().as_deref()),
@@ -588,16 +592,23 @@ pub(super) fn before_device(card: &DXGI_ADAPTER_DESC1, name: &str) {
         unfinished: held(&TRIES).as_ref().is_some_and(|t| t.1.too_many()),
     };
     NAMED.store(start.wish == Wish::Streamline, Relaxed);
+    let folders = folders();
+    if unlocker.is_none() {
+        super::unlocker::raise(&folders);
+    }
     if let Some(why) = stays_out(&start) {
         return out(why);
     }
-    let folders = folders();
     let folder = match files(&folders, nvidia_files::signed) {
         Ok(folder) => folder,
         Err(why) => return out(format!("Streamline's files: {why}")),
     };
-    if let Some(Err(why)) = unlocker.map(|file| unlock(&file)) {
-        return out(why);
+    match unlocker.map(|file| unlock(&file)) {
+        Some(Ok(())) => UNLOCKED.store(older, Relaxed),
+        // (Another card has DLSS's pictures without it, up to 2x.)
+        Some(Err(why)) if !older => tracing::warn!("Streamline: {why}"),
+        Some(Err(why)) => return out(why),
+        None => {}
     }
     tries(|t| t.starts += 1);
     match begin(&folder, &folders, card.AdapterLuid) {
@@ -1144,7 +1155,7 @@ impl State {
             let mut said = abi::DlssgState::default();
             // SAFETY: a structure to fill.
             let code = unsafe { (f.get_state)(&abi::ViewportHandle::new(0), &mut said, std::ptr::null()) };
-            self.most.number = if code == abi::RESULT_OK { said.num_frames_to_generate_max.clamp(1, generate::MOST) } else { 1 };
+            self.most.number = if code == abi::RESULT_OK { super::unlocker::most(said.num_frames_to_generate_max).clamp(1, generate::MOST) } else { 1 };
             MOST.store(self.most.number, Relaxed);
             self.can_wait = code == abi::RESULT_OK && said.is_vsync_support_available == abi::TRUE;
             tracing::info!("Streamline: it makes up to {} pictures to a frame here, which {} wait for the screen's refresh ({})", self.most.number, if self.can_wait { "can" } else { "cannot" }, abi::result_name(code));

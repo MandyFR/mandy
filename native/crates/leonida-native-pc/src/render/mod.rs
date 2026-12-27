@@ -129,6 +129,7 @@ mod stretch;
 pub(crate) mod submit;
 pub(crate) mod targets;
 pub(crate) mod textures;
+mod unlocker;
 pub mod upscaler;
 mod tokens;
 mod trial;

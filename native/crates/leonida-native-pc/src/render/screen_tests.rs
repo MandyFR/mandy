@@ -460,6 +460,13 @@ fn a_picture_in_buffers_that_stay_is_whole() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+#[test]
+fn frame_warp_leaves_a_frame_to_xess_while_that_is_asked_for() {
+    assert!(intels_takes(true, 1));
+    // Turned off in F1, or another's buffers: Frame Warp has it.
+    assert!(!intels_takes(true, 0) && !intels_takes(false, 1));
+}
+
 /// The picture gets brighter as light does, on either kind of screen, and what lies over it stays as it is.
 #[test]
 fn the_picture_is_brighter_under_the_interface() {

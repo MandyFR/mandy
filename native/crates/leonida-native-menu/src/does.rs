@@ -105,6 +105,8 @@ const OF_STARTS: &[(&str, Does, As)] = &[
     ("fog_filter", Does::Row("fog_filter"), As::Same),
     ("water_filter", Does::Row("water_filter"), As::Same),
     ("fg_backend", Does::Variable("LEONIDA_NATIVE_FG_BACKEND", As::Words(&[("auto", ""), ("own", "mandy"), ("streamline", "streamline")])), As::Same),
+    // (By the name it has in the usual engine: the module that reads it is that one's, `crates/leonida-gpu/src/mfg.rs`.)
+    ("mfg_unlocker", Does::Variable("LEONIDA_MFG_UNLOCKER", As::Words(&[("auto", ""), ("1", "1"), ("0", "0")])), As::Same),
     ("sensitivity", Does::Keys, As::Same),
     ("invert_y", Does::Keys, As::Same),
     ("wheel_invert", Does::Keys, As::Same),
@@ -158,7 +160,7 @@ const OF_STARTS: &[(&str, Does, As)] = &[
 /// The start options this engine has nothing for.
 #[cfg(test)]
 // (`fps_line` has a row in `rows.rs`, but nothing there draws the line yet.)
-pub(crate) const NOTHING_AT_THE_START: &[&str] = &["mfg_unlocker", "fps_line"];
+pub(crate) const NOTHING_AT_THE_START: &[&str] = &["fps_line"];
 
 /// What comes of an option (by its key).
 pub fn of_option(key: &str) -> Does {
