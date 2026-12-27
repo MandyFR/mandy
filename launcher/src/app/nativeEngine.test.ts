@@ -42,12 +42,19 @@ describe('the choice of the engine on PLAY', () => {
     expect(screen.queryByTestId('engine-choice')).toBeNull()
   })
 
+  test('is not there where the last update left it out, and the page says why; elsewhere nothing is said', async () => {
+    await start('native-left-out')
+    expect(await screen.findByTestId('native-left-out')).toHaveTextContent('most often because of an antivirus')
+    expect(screen.queryByTestId('engine-choice')).toBeNull()
+  })
+
   test('is the usual engine first; the native one asks, with what it lacks, its cost and where the saves are', async () => {
     const user = userEvent.setup()
     await start('native-offered')
     const choice = await screen.findByTestId('engine-choice')
     const native = within(choice).getByRole('radio', { name: 'Native (experimental)' })
     expect(within(choice).getByRole('radio', { name: 'Classic' })).toBeChecked()
+    expect(screen.queryByTestId('native-left-out')).toBeNull()
     await user.click(native)
     const box = await screen.findByRole('dialog')
     expect(box).toHaveTextContent('multiplayer is brand new')
