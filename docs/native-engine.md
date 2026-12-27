@@ -81,6 +81,15 @@ What the usual engine does to the game itself, picture aside, is done here too, 
 files of `apps/leonida/src` and `crates/leonida-hle/src`): its fixes of the game's crashes and faults, each with the switch it has there (`LEONIDA_USUAL_FIXES=0`
 leaves all out), « Quit game » in the pause menu (`LEONIDA_QUIT_ENTRY`), and where the photos of the game's camera go (`LEONIDA_PHOTO_DIR`, `LEONIDA_PHOTOS`).
 
+Further changes of this engine's own to the game, each with a switch that leaves the game as it was:
+
+| Switch | Without it |
+|---|---|
+| `LEONIDA_NATIVE_PHASE_QUEUE_WAIT=0` | a recording job waits for room when 128 of them wait already; the game itself loses it and ends half a minute later |
+| `LEONIDA_NATIVE_QUEUE_PUT_YIELD=0` | a thread that waits for its turn at one of the game's queues lets others go first instead of keeping its processor busy |
+| `LEONIDA_NATIVE_ONE_HAND=0` | one thread at a time brings an animated object up to date |
+| `LEONIDA_NATIVE_RENDER_AMD_FIRST=0` | with one of AMD's cards what is missing is compiled before the game opens the card: AMD's driver keeps nothing of it otherwise |
+
 Mods are looked for in the same folders. Lua mods have all they have with the usual engine ([lua-modding.md](lua-modding.md)).
 `.dll` and `.asi` files are loaded once this engine is in place. One that changes a function of the game's which this engine does itself has no effect there: the log
 names the mod and the function. Loaders beside `leonida.exe` (`winmm.dll`) are loaded too, but for MFG Unlocker and OptiScaler.

@@ -90,6 +90,23 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
 - **Sunlight in pictures more than 4096 pixels wide** (`leonida_native_shader` `emit/by_hash/code.rs`, "Lighting tiles", and the same word in
   sixteen programs of `shaders/replace`): the places in the title's programs and the wider word are kelvaroq's, by fablinoo and
   contributors (GPL-3.0-or-later), by way of Vodka (`github.com/skuza-oss/vodka` pull request 3916 by challi1337, GPL-3.0-or-later).
+- **Room for every recording job, a thread that waits for its turn at a queue** (`leonida-native-pc` `engine/phase_room.rs`, `engine/queue_put.rs`,
+  and `engine/mapped.rs` for their tests): Clancy 2.1 (GPL-3.0-or-later), by way of Hustler AMD (`6c78810`, GPL-3.0-or-later).
+- **One thread at a time for an animated object** (`leonida-native-pc` `engine/bones.rs`): Hustler AMD (`6c78810`, GPL-3.0-or-later).
+- **A texture that moves before it is filled** (`leonida-native-pc` `render/files_card.rs`): pyrodonkey's Hustler-AMD, by way of Hustler AMD (`2bc16e9`,
+  GPL-3.0-or-later).
+- **More than sixteen lights in a tile of the shadows** (`leonida_native_shader` `emit/by_hash.rs`, `UNCOUNTED`): r3d, Fidelity pull request 10, by way of
+  RYUKI 3.0.0 and Hustler AMD (`6c78810`, GPL-3.0-or-later).
+- **Both words of a ballot on cards with waves of 64** (`leonida_native_shader` `emit/bitcode/opt/both_words.rs`): pyrodonkey's Hustler-AMD (`3f038a6`,
+  GPL-3.0-or-later).
+- **A test made twice in the skinning of people** (`leonida_native_shader` `emit/bitcode/opt.rs`, `fold_repeated_test`): the usual engine's own, for what
+  LeagueRaINi (larp-amd 1026) and VGLALALA (vodka 1162) found.
+- **AMD's pipelines before the game has a device** (`leonida-native-pc` `render/prepare.rs`, `driver.rs`, `finished.rs`): the order and the look at the
+  driver's archives are cryptical1864's (Hustler pull request 7, GPL-3.0-or-later), by way of VODKA (`c0f4775a`); that it is needed was measured
+  in Hustler AMD (`615e0c4`).
+- **Less of the processor's and the card's in the renderer** (`leonida-native-pc` `render/layouts.rs`, `kept.rs`, `files.rs`, `space.rs`, `files_card.rs`,
+  `pool.rs`, `views.rs`, `system/streamed.rs`): VODKA (`8bf02156`, `1d8d4f60`, `6c4dd2e2`, `f0967e1c`, `11fa7dd0`, `5a4a8ae0`, `55d7f3f5`,
+  `5cb024cd`, GPL-3.0-or-later).
 
 ## Under other licences
 
