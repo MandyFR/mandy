@@ -438,7 +438,7 @@
     "look.start.stretch.label": "Растянуть на окно",
     "look.start.vehicle_auto_center.about": "Авто: ждёт немного после движения мыши. Выкл.: остаётся там, где оставил.",
     "look.start.vehicle_auto_center.label": "Камера возвращается за машину",
-    "look.start.vsync.about": "Без разрывов картинки: новый кадр появляется только при обновлении экрана. Для телевизора или монитора без G-SYNC и FreeSync; если есть хоть одна из них, не включай.",
+    "look.start.vsync.about": "Вертикальная синхронизация: без разрывов картинки (tearing). Генерация кадров не превышает частоту экрана. Для телевизора или монитора без G-SYNC и FreeSync; если есть хоть одна из них, не включай.",
     "look.start.vsync.label": "VSync",
     "look.start.wheel_invert.about": "Колесо крутится в другую сторону.",
     "look.start.wheel_invert.label": "Инверсия колеса мыши",

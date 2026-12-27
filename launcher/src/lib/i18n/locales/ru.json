@@ -1650,7 +1650,7 @@
   "settings.graphics.resolution.option.5120x2160": "5120 × 2160",
   "settings.graphics.resolution.option.default": "Авто (рабочий стол)",
   "settings.graphics.section.post_processing": "Постобработка",
-  "settings.graphics.vsync.hint": "Без разрывов картинки: новый кадр появляется только при обновлении экрана. Для телевизора или монитора без G-SYNC и FreeSync; если есть хоть одна из них, не включайте. Та же настройка, что и в F1, со следующего запуска",
+  "settings.graphics.vsync.hint": "Вертикальная синхронизация: без разрывов картинки (tearing). Генерация кадров не превышает частоту экрана. Только для телевизора или монитора без G-SYNC и FreeSync. Та же настройка, что и в F1, со следующего запуска",
   "settings.graphics.vsync.label": "VSync",
   "settings.linux.gamemode.hint": "Запускает игру через gamemoderun для включения производительного режима ЦП",
   "settings.linux.gamemode.label": "Feral GameMode",

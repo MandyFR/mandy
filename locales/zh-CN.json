@@ -439,7 +439,7 @@
         "look.start.stretch.label": "拉伸至窗口",
         "look.start.vehicle_auto_center.about": "自动：移动鼠标后稍等片刻。关：停在你放的位置。",
         "look.start.vehicle_auto_center.label": "镜头回到载具后方",
-        "look.start.vsync.about": "消除画面撕裂：新画面只在屏幕刷新时显示。适合没有 G-SYNC 或 FreeSync 的电视或显示器；如果有其中之一，请保持关闭。",
+        "look.start.vsync.about": "垂直同步（VSync）：消除画面撕裂。帧生成也不会超过屏幕刷新率。适合没有 G-SYNC 或 FreeSync 的电视或显示器；如果有其中之一，请保持关闭。",
         "look.start.vsync.label": "垂直同步",
         "look.start.wheel_invert.about": "滚轮方向相反。",
         "look.start.wheel_invert.label": "反转鼠标滚轮",

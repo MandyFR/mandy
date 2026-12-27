@@ -1642,7 +1642,7 @@
   "settings.graphics.resolution.option.5120x2160": "5120 × 2160",
   "settings.graphics.resolution.option.default": "Auto (bureau)",
   "settings.graphics.section.post_processing": "Post-traitement",
-  "settings.graphics.vsync.hint": "Pas de déchirure de l’image : une nouvelle image n’apparaît qu’au rafraîchissement de l’écran. Pour une télé ou un écran sans G-SYNC ni FreeSync ; avec l’un des deux, laisse-la désactivée. Le même réglage que dans F1, au prochain lancement",
+  "settings.graphics.vsync.hint": "Synchro verticale : pas de déchirure de l’image (tearing). La génération d’images ne dépasse pas la fréquence de l’écran. Pour une télé ou un écran sans G-SYNC ni FreeSync. Le même réglage que dans F1 ; prend effet au prochain lancement",
   "settings.graphics.vsync.label": "VSync",
   "settings.linux.gamemode.hint": "Lance le jeu via gamemoderun pour activer le profil de performances CPU",
   "settings.linux.gamemode.label": "Feral GameMode",

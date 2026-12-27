@@ -248,6 +248,25 @@ describe('searchRows', () => {
     }
   })
 
+  test.each([
+    ['en', 'vertical sync'],
+    ['en', 'tearing'],
+    ['fr', 'synchro verticale'],
+    ['fr', 'tearing'],
+    ['fr', 'déchirure'],
+    ['de', 'vertikale Synchronisation'],
+    ['de', 'tearing'],
+    ['es', 'sincronización vertical'],
+    ['es', 'tearing'],
+    ['pt', 'sincronização vertical'],
+    ['pt', 'tearing'],
+    ['ru', 'вертикальная синхронизация'],
+    ['ru', 'tearing'],
+  ] as const)('VSync is found by its name in full and by what it takes away: %s, "%s"', (lang, query) => {
+    i18n.setLang(lang)
+    expect(ids(query)).toEqual(['vsync'])
+  })
+
   test('looks in the hint as well as the label', () => {
     expect(ids('8 GB cards')).toEqual(['texture_detail'])
   })
@@ -256,7 +275,11 @@ describe('searchRows', () => {
     const hits = find('frame')
     expect(hits.map((h) => h.tab)).toEqual(['image', 'display', 'advanced'])
     expect(hits.find((h) => h.tab === 'image')!.rows.map((r) => r.id)).toContain('frame_generation')
-    expect(hits.find((h) => h.tab === 'display')!.rows.map((r) => r.id)).toEqual(['frame_rate', 'sync_interval'])
+    expect(hits.find((h) => h.tab === 'display')!.rows.map((r) => r.id)).toEqual([
+      'frame_rate',
+      'vsync',
+      'sync_interval',
+    ])
     expect(hits.find((h) => h.tab === 'advanced')!.rows.map((r) => r.id)).toEqual(['workers'])
     expect(find('zzzzz')).toEqual([])
   })

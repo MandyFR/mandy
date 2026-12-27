@@ -439,7 +439,7 @@
         "look.start.stretch.label": "An Fenster strecken",
         "look.start.vehicle_auto_center.about": "Auto: Sie wartet kurz nach einer Mausbewegung. Aus: Sie bleibt, wo du sie hinstellst.",
         "look.start.vehicle_auto_center.label": "Kamera kehrt hinter das Fahrzeug zurück",
-        "look.start.vsync.about": "Kein Tearing: Ein neues Bild erscheint nur im Takt des Bildschirms. Für Fernseher oder Monitore ohne G-SYNC oder FreeSync; mit einem davon lass es aus.",
+        "look.start.vsync.about": "Vertikale Synchronisation: kein Tearing. Die Frame-Generierung geht nicht über die Bildwiederholrate des Bildschirms hinaus. Für Fernseher oder Monitore ohne G-SYNC oder FreeSync; mit einem davon lass es aus.",
         "look.start.vsync.label": "VSync",
         "look.start.wheel_invert.about": "Das Mausrad dreht andersherum.",
         "look.start.wheel_invert.label": "Mausrad umkehren",
