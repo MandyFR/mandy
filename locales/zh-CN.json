@@ -372,6 +372,8 @@
         "look.start.ds_speaker.label": "手柄扬声器",
         "look.start.ds_speaker_volume.about": "手柄扬声器的音量大小。",
         "look.start.ds_speaker_volume.label": "扬声器音量",
+        "look.start.ds_speed_limiter.about": "只要 R2 没有按到接近底部，汽车就会遵守道路限速。按到底或刹车，就恢复平常的驾驶。适用于 DualSense，需开启扳机阻力。",
+        "look.start.ds_speed_limiter.label": "R2 限速",
         "look.start.ds_stars.about": "由 DualSense 的白色小灯显示。六星时五灯齐闪。",
         "look.start.ds_stars.label": "手柄显示通缉星级",
         "look.start.ds_stiffness.about": "即使游戏没有要求也有阻力。更耗电。",

@@ -780,6 +780,10 @@ pub(super) unsafe fn install_hook(base: usize, size: usize) {
     // code is not running yet.
     unsafe {
         leonida_native_loader::vehicle_notch::install(base, size, log, active);
+        match super::engine::speed_limiter::install(base, size) {
+            Ok(()) => tracing::info!("speed limiter: there for a DualSense, once it is turned on"),
+            Err(why) => tracing::warn!("speed limiter: not placed: {why}"),
+        }
         super::ps5_rumble::set_active(active);
         match super::ps5_rumble::install(base, size) {
             Ok(()) => tracing::info!("PS5 rumble: the motors get the PS5 build's levels while a PlayStation pad is connected"),

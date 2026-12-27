@@ -372,6 +372,8 @@
         "look.start.ds_speaker.label": "Haut-parleur de la manette",
         "look.start.ds_speaker_volume.about": "Le niveau sonore du haut-parleur de la manette.",
         "look.start.ds_speaker_volume.label": "Volume du haut-parleur",
+        "look.start.ds_speed_limiter.about": "Tant que tu n’enfonces pas R2 presque à fond, la voiture respecte la limite de vitesse de la route. Enfonce-la à fond ou freine, et tu conduis comme d’habitude. Pour une DualSense, quand les gâchettes qui résistent sont activées.",
+        "look.start.ds_speed_limiter.label": "Limiteur de vitesse sur R2",
         "look.start.ds_stars.about": "Les petits voyants blancs de la DualSense les montrent. Les cinq clignotent à six.",
         "look.start.ds_stars.label": "Étoiles de recherche sur la manette",
         "look.start.ds_stiffness.about": "Elles résistent même quand le jeu ne demande rien. Use plus la batterie.",

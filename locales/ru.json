@@ -371,6 +371,8 @@
     "look.start.ds_speaker.label": "Динамик геймпада",
     "look.start.ds_speaker_volume.about": "Насколько громко звучит динамик геймпада.",
     "look.start.ds_speaker_volume.label": "Громкость динамика",
+    "look.start.ds_speed_limiter.about": "Пока R2 не нажат почти до упора, машина соблюдает ограничение скорости на дороге. Нажмите до упора или затормозите, и машина поедет как обычно. Для DualSense, когда включены курки с сопротивлением.",
+    "look.start.ds_speed_limiter.label": "Ограничитель скорости на R2",
     "look.start.ds_stars.about": "Их показывают белые огоньки DualSense. При шести мигают все пять.",
     "look.start.ds_stars.label": "Звёзды розыска на геймпаде",
     "look.start.ds_stiffness.about": "Сопротивляются, даже когда игра ничего не просит. Быстрее садит батарею.",

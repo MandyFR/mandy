@@ -666,6 +666,11 @@ fn asked() -> &'static Choice {
     })
 }
 
+/// The GDI name (`\\.\DISPLAY2`) the display `LEONIDA_DISPLAY` asks for has now, for the second engine. `None` where it asks for none.
+pub fn asked_device() -> Option<String> {
+    gamedisplay::pick(asked(), None, &displays()).map(|display| display.device.clone())
+}
+
 /// For the title's window creation, on its thread: where its main window
 /// goes instead (position and size). `None` for every other window, and
 /// without a choice also with nothing remembered or that display gone.

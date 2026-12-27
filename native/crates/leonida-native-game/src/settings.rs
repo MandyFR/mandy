@@ -1774,7 +1774,7 @@ pub const SETTINGS: &[Setting] = &[
         "Aspect ratio",
         "The shape of the picture at a Resolution of 2560x1440, with as many lines: 21:9 is 3440x1440.",
         Ours::AspectRatio,
-        &[c("16:9", 0.0), c("16:10", 1.0), c("21:9", 2.0), c("32:9", 3.0), c("4:3", 4.0)],
+        &[c("16:9", 0.0), c("16:10", 1.0), c("21:9", 2.0), c("32:9", 3.0), c("4:3", 4.0), c("3:2", 5.0)],
         When::Start("the title makes its window and back buffers at this size once, at start"),
         Some("LEONIDA_NATIVE_ASPECT"),
     ),

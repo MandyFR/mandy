@@ -43,6 +43,9 @@ impl<F: Copy> Call<F> {
     }
 }
 
+// (Here, for it uses the macro above.)
+pub(crate) mod speed_limiter;
+
 type Object = *mut u8;
 
 engine! {

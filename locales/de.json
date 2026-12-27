@@ -372,6 +372,8 @@
         "look.start.ds_speaker.label": "Lautsprecher des Controllers",
         "look.start.ds_speaker_volume.about": "Wie laut der Lautsprecher des Controllers ist.",
         "look.start.ds_speaker_volume.label": "Lautstärke des Lautsprechers",
+        "look.start.ds_speed_limiter.about": "Solange du R2 nicht fast ganz durchdrückst, hält das Auto das Tempolimit der Straße ein. Drück ganz durch oder brems, und du fährst wie gewohnt. Für einen DualSense, wenn die Trigger mit Widerstand an sind.",
+        "look.start.ds_speed_limiter.label": "Tempolimit auf R2",
         "look.start.ds_stars.about": "Die kleinen weißen Lichter des DualSense zeigen sie. Bei sechs blinken alle fünf.",
         "look.start.ds_stars.label": "Fahndungssterne am Controller",
         "look.start.ds_stiffness.about": "Sie halten dagegen, auch wenn das Spiel nichts verlangt. Braucht mehr Akku.",

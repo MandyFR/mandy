@@ -368,6 +368,8 @@
         "look.start.ds_speaker.label": "Głośnik kontrolera",
         "look.start.ds_speaker_volume.about": "Jak głośny jest głośnik kontrolera.",
         "look.start.ds_speaker_volume.label": "Głośność głośnika",
+        "look.start.ds_speed_limiter.about": "Dopóki nie wciśniesz R2 prawie do końca, samochód trzyma się ograniczenia prędkości na drodze. Wciśnij do końca lub zahamuj, a pojedziesz jak zwykle. Dla DualSense, gdy spusty z oporem są włączone.",
+        "look.start.ds_speed_limiter.label": "Ogranicznik prędkości na R2",
         "look.start.ds_stars.about": "Pokazują je małe białe diody DualSense. Przy sześciu miga wszystkie pięć.",
         "look.start.ds_stars.label": "Gwiazdki pościgu na kontrolerze",
         "look.start.ds_stiffness.about": "Stawiają opór, nawet gdy gra tego nie chce. Zużywa więcej baterii.",

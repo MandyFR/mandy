@@ -215,6 +215,24 @@ fn the_rows_of_this_engine_alone_are_in_the_menu() {
     }
 }
 
+/// The row of the speed limiter is on the page of the controls, off by itself, counts at once and is said again at the next start.
+#[test]
+fn the_speed_limiter_has_its_row() {
+    let _one = one();
+    let at = Folder::new("speed-limiter");
+    let (mut menu, heard) = menu(&at, "");
+    let i = STARTS.iter().position(|s| s.key == "ds_speed_limiter").unwrap();
+    let item = Item::Start(i);
+    assert_eq!(every_row(&mut menu).iter().filter(|row| **row == item).count(), 1);
+    assert_eq!((STARTS[i].values[0].0, menu.start_value(i).0), ("0", 0));
+    heard.take();
+    menu.set_raw(item, 1);
+    assert_eq!(heard.take(), ["pad Number(\"ds_speed_limiter\") = 1"]);
+    let again = Heard::default();
+    let _menu = Menu::new(&at.0, at.0.join("controls.ini"), Box::new(again.clone()));
+    assert!(again.take().contains(&"pad Number(\"ds_speed_limiter\") = 1".to_owned()));
+}
+
 /// On a processor of one part the row of the cores is grey, says why, and takes nothing.
 #[test]
 fn a_row_with_nothing_to_choose_here_says_why() {

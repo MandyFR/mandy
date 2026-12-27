@@ -1347,3 +1347,12 @@ The lines of the first commit that named somebody, with their numbers there. The
 `crates/leonida-native-pc/src/render/views.rs` (`vacate`, `look_through`), `rays.rs` (`room_for`)
 
 - From recompdev/tequila 0.7.2 (`ad8ec87a`, `bbc5af52`, GPL-3.0-or-later).
+
+`crates/leonida-native-input/src/engine/speed_limiter.rs`
+
+- From Darner (`73bad6ee`, `4431f06d`, `2474dec8`, GPL-3.0-or-later), after StuartVoid's dualsense-ps5-compatibility v1.3.0 and Chris346logo's
+  dualsense-ps5-parity 1.3 (GPL-3.0-or-later), as Darner's file says.
+
+`crates/leonida-native-pc/src/settings/shape.rs` (3:2)
+
+- From Darner (`e9f69454`, GPL-3.0-or-later).
