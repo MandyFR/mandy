@@ -505,7 +505,12 @@ impl Engine {
             #[repr(align(16))]
             struct Key([u8; 32]);
             let key = Key(key);
-            (self.pipeline)(key.0.as_ptr(), get::<u8>(ctx + at::PIPELINE_WAIT))
+            // 1: a pipeline nobody has asked for yet is made here and now. With 0, which is what the engine says for nearly all it draws, it only
+            // goes on a list for a thread of the engine's, and until that has come to it nothing is drawn with it: a tree that begins to fade, or
+            // that is shown in full for the first time, was gone for a frame or a few. (`LEONIDA_NATIVE_DRAW_AT_ONCE=0`: as the engine says.)
+            static AT_ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let at_once = *AT_ONCE.get_or_init(|| std::env::var("LEONIDA_NATIVE_DRAW_AT_ONCE").map_or(true, |v| v.trim() != "0"));
+            (self.pipeline)(key.0.as_ptr(), if at_once { 1 } else { get::<u8>(ctx + at::PIPELINE_WAIT) })
         }
     }
 

@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::*;
@@ -214,6 +214,10 @@ counts! {
     /// leaves nothing.
     left_out,
     not_made,
+    /// Of those, the dispatches.
+    not_made_compute,
+    /// Draws that waited for another thread to make their pipeline's object.
+    met,
     masked,
     /// Tables put together for a draw, their words, and ready ones that needed words of their own.
     tables,
@@ -419,7 +423,7 @@ impl Renderer {
         whys.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
         whys.truncate(16);
         format!(
-            "recorded: {} draws, {} dispatches ({} of both with arguments of the card's), {} clears ({} of a depth that is only tested: kept), {} copies in {} lists ({} with nothing in them); left out {} ({} of them because the engine has no pipeline for them yet) and {} by \
+            "recorded: {} draws, {} dispatches ({} of both with arguments of the card's), {} clears ({} of a depth that is only tested: kept), {} copies in {} lists ({} with nothing in them); left out {} ({} of them because the engine has no pipeline for them yet, {} of these dispatches; {} draws waited for one) and {} by \
              their quad mask; {} tables of {} words, {} ready ones ({} copied); {} runs of views copied, {} in place, {} copied before in the frame; {} entries of ready tables written; {} constants copied for a list ({} KiB); pieces: at most {} a frame, {} too \
              many; {whys:?}",
             n(&c.draws),
@@ -432,6 +436,8 @@ impl Renderer {
             n(&c.wasted),
             n(&c.left_out),
             n(&c.not_made),
+            n(&c.not_made_compute),
+            n(&c.met),
             n(&c.masked),
             n(&c.tables),
             n(&c.table_words),
@@ -452,6 +458,23 @@ impl Renderer {
             n(&c.entered),
             n(&c.handed)
         )
+    }
+}
+
+/// How long a draw waits for a pipeline's object that another thread is making. (One takes well under a millisecond. The engine's list may be long.)
+const LONGEST_FOR_ANOTHER: Duration = Duration::from_millis(5);
+
+/// Waits until `there` or for so long; whether it is there.
+fn soon(longest: Duration, there: impl Fn() -> bool) -> bool {
+    let began = Instant::now();
+    loop {
+        if there() {
+            return true;
+        }
+        if began.elapsed() >= longest {
+            return false;
+        }
+        std::thread::yield_now();
     }
 }
 
@@ -1224,6 +1247,7 @@ impl Recorder {
             let made = self.program_of(object).and_then(|p| r.programs.ready(p, false));
             let Some(made) = made else {
                 r.counts.left_out.fetch_add(1, Relaxed);
+                r.counts.not_made_compute.fetch_add(u64::from(object == 0), Relaxed);
                 self.write_down(pipe, "LEFT OUT (no pipeline)", None, None, None);
                 return;
             };
@@ -1553,6 +1577,11 @@ impl Recorder {
                 while get::<i8>(object + 0x1d) >= 0 && ctx!(self, at::PIPELINE_WAIT, u8) != 0 {
                     std::thread::yield_now();
                 }
+            }
+            if get::<usize>(object + 0x38) == 0 {
+                // Another thread is just making it, or the engine had it put on its list elsewhere.
+                r.counts.met.fetch_add(1, Relaxed);
+                soon(LONGEST_FOR_ANOTHER, || get::<i8>(object + 0x1d) < 0);
             }
             let p = self.program_of(get::<usize>(object + 0x38))?;
             let quad = engine::quad_pixels(ctx!(self, at::QUAD_MASK), p.samples, p.sample_mask);
