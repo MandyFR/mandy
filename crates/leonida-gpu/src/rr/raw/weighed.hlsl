@@ -128,7 +128,7 @@ void weighed(uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint3 id : S
             if (isfinite(surface.a) && surface.a >= 0.0 && surface.a <= 1.0)
             {
                 float3 c = part == 0u ? own : t_samples[p].rgb;
-                c = all(isfinite(c)) ? max(c, 0.0) : 0.0;
+                c = light_of(c);
                 if (part == 0u)
                     InterlockedOr(g_any, 1u);
                 uint3 b = uint3(saturate(surface.rgb) * 255.0 + 0.5);
@@ -220,5 +220,5 @@ void weighed(uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint3 id : S
     float own_second = g_second[middle];
     float mean = count > 0.0 ? sum / count : own_second;
     float share = (own_first / g_first_mean[lane]) * (own_second / mean) * back;
-    store(id.xy, (all(isfinite(own)) ? max(own, 0.0) : 0.0) * share);
+    store(id.xy, light_of(own) * share);
 }

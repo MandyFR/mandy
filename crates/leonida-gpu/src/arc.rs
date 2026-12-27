@@ -89,10 +89,20 @@ pub(crate) fn device_made(device: &ID3D12Device, vendor: u32, id: u32) {
     }
     if background_off(std::env::var("LEONIDA_D3D12_BACKGROUND").ok().as_deref(), card) {
         match set_background_off(device) {
-            Ok(()) => tracing::info!("D3D12: the runtime's background shader work is off (LEONIDA_D3D12_BACKGROUND=1: on)"),
+            Ok(()) => {
+                BACKGROUND_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+                tracing::info!("D3D12: the runtime's background shader work is off (LEONIDA_D3D12_BACKGROUND=1: on)");
+            }
             Err(e) => tracing::warn!("{}", background_kept(&e)),
         }
     }
+}
+
+static BACKGROUND_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The background work was switched off: a call that says how it goes on would switch it on again.
+pub(crate) fn background_is_off() -> bool {
+    BACKGROUND_OFF.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// `LEONIDA_D3D12_BACKGROUND` (`asked`: `1` on, `0` off), else off on an Intel card on Windows (`card`): the runtime has

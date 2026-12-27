@@ -7469,6 +7469,15 @@ struct Touch {
 }
 
 impl Touch {
+    /// Of a list of the layer's that copies the title textures `textures` (taken to a copy layout and back).
+    fn read_whole(textures: impl IntoIterator<Item = usize>, from: u64) -> Touch {
+        let mut touch = Touch { from, ..Touch::default() };
+        for key in textures {
+            touch.textures.insert(key, TexUse { write: false, bracket: true });
+        }
+        touch
+    }
+
     /// Of the lists `runs` of a submission, with its compare `card` and
     /// what its own work did, `noted`; `from`, its host queue's fence value
     /// signalled last before its lists.
@@ -7948,10 +7957,7 @@ pub(crate) fn flights_write(from: usize, to: usize) -> bool {
 pub(crate) fn flights_write_only(copy: &crate::shadow::Shadow, from: usize, to: usize) -> bool {
     let owner = copy as *const crate::shadow::Shadow as usize;
     let now = IN_AIR.read().unwrap_or_else(|e| e.into_inner());
-    now.1
-        .iter()
-        .filter(|&&(_, a, b)| a < to && from < b)
-        .all(|&(o, _, _)| o == owner)
+    !has_other_writer(&now.1, owner, from, to)
 }
 
 /// Whether a fill of upload memory (`Step::Fill`: a table's or a root
@@ -8324,7 +8330,7 @@ fn plan_card_order(runs: &[&HostList]) {
                     if !usable(&source, src, len) || !usable(&dest, dst, len) || key(&source) == key(&dest) {
                         return Err("the fed heap's copy, too short, or the same copy");
                     }
-                    if by_copy.iter().any(|&(o, a, b)| a < src + len && src < b && o != key(&source)) {
+                    if has_other_writer(&by_copy, key(&source), src, src + len) {
                         return Err("another copy's shaders write its source");
                     }
                     // The other steps over the destination's bytes. One before
@@ -8582,6 +8588,23 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
     ranges.get(at).is_some_and(|r| r.0 < to)
 }
 
+/// `join_copy_ranges` sorts by owner and merges each owner's intervals.
+/// If a block starts and ends with the same owner, all its ranges belong
+/// to that owner and both endpoints increase. Scan the tail directly
+/// once owners mix or the block might contain a conflicting write.
+fn has_other_writer(mut by_copy: &[(usize, usize, usize)], copy: usize, from: usize, to: usize) -> bool {
+    const BLOCK: usize = 32;
+    while let Some((block, rest)) = by_copy.split_first_chunk::<BLOCK>() {
+        let (owner, start, _) = block[0];
+        let (last, _, end) = block[BLOCK - 1];
+        if owner != last || (owner != copy && start < to && from < end) {
+            break;
+        }
+        by_copy = rest;
+    }
+    by_copy.iter().any(|&(owner, a, b)| a < to && from < b && owner != copy)
+}
+
 /// Whether `[from, to)` of `copy` overlaps an in-flight write belonging to
 /// another host copy or to a read-back (`owner == 0`).
 fn touches_other(
@@ -8591,10 +8614,7 @@ fn touches_other(
     from: usize,
     to: usize,
 ) -> bool {
-    touches(written, from, to)
-        && by_copy
-            .iter()
-            .any(|&(owner, a, b)| owner != copy && a < to && b > from)
+    touches(written, from, to) && has_other_writer(by_copy, copy, from, to)
 }
 
 /// `ranges` with `more`, in order, joined where they overlap or touch.
@@ -9054,6 +9074,12 @@ pub(crate) fn late_threads() {
             fail(format_args!("no thread to land submissions sent ahead: {e}"));
         }
     });
+}
+
+/// The submission lock behind a submission that joined the line: kept only for the next group of a
+/// split one, else let go of now ([`Host::execute_late_group`], ahead of its wait for the line).
+fn kept_for_more<T>(submitted: T, more: bool) -> Option<T> {
+    more.then_some(submitted)
 }
 
 /// With [`late`]: waits until `done` says so of the line, looked at each
@@ -12970,12 +12996,12 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
-        drop(self.execute_late_group(lists, order, queue, after, None));
+        drop(self.execute_late_group(lists, order, queue, after, None, false));
     }
 
     /// Split title submissions ([`sendprep`]) keep the submission lock
-    /// (`held`, given back) across the groups so other queues cannot insert
-    /// work between their sends.
+    /// (`held`, given back with `more`: another group follows) across the
+    /// groups so other queues cannot insert work between their sends.
     fn execute_late_group<'a>(
         &'a self,
         lists: Vec<crate::list::Detached>,
@@ -12983,10 +13009,11 @@ impl Host {
         queue: usize,
         after: [u64; 2],
         held: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
+        more: bool,
     ) -> Option<std::sync::MutexGuard<'a, [u64; 2]>> {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
-            return held;
+            return held.filter(|_| more);
         }
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
@@ -13041,6 +13068,9 @@ impl Host {
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
             *flying >= LATE_MOST
         };
+        // The flight has its place in the line, which is all the lock was for. Held across the
+        // wait below it kept a present, and whoever settles, waiting for the whole line with us.
+        let submitted = kept_for_more(submitted, more);
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
@@ -13053,7 +13083,7 @@ impl Host {
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        Some(submitted)
+        submitted
     }
 
     /// Runs `f` with host command queue `queue`, holding `graphics_queue_lock`
@@ -13156,6 +13186,24 @@ impl Host {
         Ok(())
     }
 
+    /// [`Host::run_own`] for a list that reads `textures`, title textures (the picture the title presents, and the
+    /// planes over it): behind the compute flights in the air that touch them, as the present's own copy goes
+    /// ([`Host::execute_own`]). No flight either: the list and what the title sends later are not ordered here, which
+    /// the title's own waits for its present are for.
+    pub(crate) fn run_own_over(
+        &self,
+        textures: impl IntoIterator<Item = usize>,
+        list: &ID3D12GraphicsCommandList,
+        fence: &ID3D12Fence,
+        value: u64,
+    ) -> windows::core::Result<()> {
+        let submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
+            self.graphics_lists(&Touch::read_whole(textures, submitted[crate::queues::GRAPHICS]), 0);
+        }
+        self.run_own(list, fence, value)
+    }
+
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
     /// others. `textures` are the title textures the copy or plane draws
@@ -13199,13 +13247,13 @@ impl Host {
         let real = list.list.to_send();
         let copy_sent = real.is_some();
         let compute_before = self.present_compute_cutoff(&submitted);
-        let mut touch = Touch { from, ..Touch::default() };
-        if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
-            for key in textures {
-                touch.textures.insert(key, TexUse { write: false, bracket: true });
-            }
+        let touch = if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
+            let touch = Touch::read_whole(textures, from);
             self.graphics_lists(&touch, 0);
-        }
+            touch
+        } else {
+            Touch { from, ..Touch::default() }
+        };
         // Reflex: behind the waits above, the frame's submission may start here.
         let start = crate::reflex::StartPending::enter();
         let fence = crate::submitzones::host(|| {
@@ -21711,9 +21759,9 @@ impl Host {
             .is_some_and(|d| d.VendorId == 0x1002)
     }
 
-    /// The host GPU adapter's PCI device id, if DXGI gives it.
+    /// The host GPU adapter's PCI device id, if DXGI gives it (the card's own, whatever a tool has it as).
     pub(crate) fn device_id(&self) -> Option<u32> {
-        self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok()).map(|d| d.DeviceId)
+        self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok()).map(|d| crate::real_card::of(d).DeviceId)
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
@@ -23364,6 +23412,28 @@ mod lazy_touch_and_submit_tests {
     }
 
     #[test]
+    fn other_writers_include_readbacks_and_aliases_across_group_boundaries() {
+        for count in [0, 1, 31, 32, 33, 64, 65] {
+            let mut ranges = Vec::new();
+            join_copy_ranges(&mut ranges, (0..count).rev().map(|i| (2, 4 * i, 4 * i + 2)));
+            assert!(!has_other_writer(&ranges, 2, 0, 512));
+            join_copy_ranges(&mut ranges, [(3, 131, 140), (3, 133, 135)]);
+            assert!(has_other_writer(&ranges, 2, 132, 133));
+            assert_eq!(has_other_writer(&ranges, 3, 124, 126), count >= 32);
+            assert!(!has_other_writer(&ranges, 3, 126, 128));
+            join_copy_ranges(&mut ranges, [(0, 2, 4), (1, 4, 6)]);
+            for owner in [1, 2, 3, 4] {
+                for from in 0..268 {
+                    for to in [from + 1, from + 5, from + 80] {
+                        let expected = ranges.iter().any(|&(o, a, b)| o != owner && a < to && from < b);
+                        assert_eq!(has_other_writer(&ranges, owner, from, to), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn clone_step_shadow_returns_none_for_out_of_bounds() {
         assert!(clone_step_shadow(&[], 0, 0).is_none());
     }
@@ -24042,7 +24112,7 @@ impl Host {
     pub(crate) fn pipeline_identity(&self) -> Option<crate::pipeline::BlobScope> {
         // SAFETY: a plain query on the adapter kept with this device.
         let desc = unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()?;
-        crate::pipeline::BlobScope::of(&desc, self.driver())
+        crate::pipeline::BlobScope::of(&crate::real_card::of(desc), self.driver())
     }
 }
 
@@ -24393,6 +24463,21 @@ mod graphics_queue_lock_tests {
         }
         assert_eq!(overlap.load(Ordering::Relaxed), 0);
         assert_eq!(compute_done.load(Ordering::Relaxed), 2000);
+    }
+}
+
+#[cfg(test)]
+mod line_wait_tests {
+    use std::sync::Mutex;
+
+    /// The wait for a full line comes behind this: another thread's submission lock is free by then.
+    #[test]
+    fn the_submission_lock_is_let_go_of_unless_another_group_follows() {
+        let submission = Mutex::new([0u64; 2]);
+        let last = super::kept_for_more(submission.lock().unwrap(), false);
+        assert!(last.is_none() && submission.try_lock().is_ok());
+        let between = super::kept_for_more(submission.lock().unwrap(), true);
+        assert!(between.is_some() && submission.try_lock().is_err());
     }
 }
 

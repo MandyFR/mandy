@@ -20,10 +20,8 @@ void light(uint3 id : SV_DispatchThreadID)
         return;
     if (t_words[id.xy] == 0xffffffffu)
         return;
-    float3 sent = t_samples[id.xy].rgb;
-    // What is no number goes, and a bright sky stays: it is brighter than any lamp.
-    if (!all(sent > -65000.0 && sent <= 65504.0))
-        sent = 0.0;
+    // (A bright sky stays: it is brighter than any lamp.)
+    float3 sent = light_of(t_samples[id.xy].rgb);
     if (keeps_it_packed())
     {
         if (outputs & PACKED)

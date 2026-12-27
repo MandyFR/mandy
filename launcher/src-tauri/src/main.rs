@@ -1,4 +1,5 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// (The tests have a console: without one, each program they start opens a window of its own on the screen.)
+#![cfg_attr(not(any(test, debug_assertions)), windows_subsystem = "windows")]
 
 mod address_book;
 mod benchmark;

@@ -4450,14 +4450,14 @@ impl State {
         ready
     }
 
-    /// The hair resolve is dispatched: its table names the hair's two colour
-    /// textures (`crate::hairtables`).
+    /// A program that reads the hair's tables is dispatched: its descriptor
+    /// table names them at `views_at` (`crate::hairtables`).
     #[cold]
-    fn note_hair_tables(&self) {
+    fn note_hair_tables(&self, views_at: crate::hairtables::ViewsAt) {
         let Some(&Root::Table(first)) = self.compute.first() else { return };
         crate::hairtables::note_with(|| {
-            crate::hairtables::VIEWS_AT.map(|at| {
-                let handle = first.checked_add(at)?;
+            views_at.map(|at| {
+                let handle = first.checked_add(at?)?;
                 self.heap_of(handle)?;
                 crate::descriptor::view(handle)
             })
@@ -6273,8 +6273,8 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
-        if p.hair_resolve {
-            self.note_hair_tables();
+        if let Some(views_at) = p.hair_views {
+            self.note_hair_tables(views_at);
         }
         // A helper pass of a shadow chain that goes raw (`crate::raw_shadows`): left out.
         if crate::raw_shadows::armed() && self.raw_chains.skip_pipeline(p) {
@@ -6299,7 +6299,11 @@ impl State {
             self.observe_rr_water(list, p);
         }
         let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let given = if threads { groups_of(p, asked) } else { asked };
+        let [x, y, z] = if p.capped { crate::indirect::cap_direct(given) } else { given };
+        if [x, y, z] != given {
+            once!(?given, run = ?[x, y, z], "dispatch: the screen's particles ask for more groups than one dispatch runs, cut");
+        }
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -9495,8 +9499,8 @@ impl State {
             ));
             return false;
         }
-        if p.hair_resolve {
-            self.note_hair_tables();
+        if let Some(views_at) = p.hair_views {
+            self.note_hair_tables(views_at);
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         // (Found again, in the memo, where they are asked for below: what it
@@ -9531,8 +9535,12 @@ impl State {
         let parts = based
             .filter(|_| split > 1)
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        // (Held to the clamp's limits: `crate::indirect::capped`.)
+        let capped = p.capped && program.is_some();
+        // (Its clamped record is alone in its place: the title's stride may be longer.)
+        let signature = if capped { host_signature(DISPATCH, crate::indirect::PART_BYTES as u32).unwrap_or(signature) } else { signature };
         #[cfg(feature = "diagnostics")]
-        let exempt = based.and(program).filter(|_| parts.is_none()).map(crate::indirect::bound_of);
+        let exempt = based.and(program).filter(|_| parts.is_none() && !capped).map(crate::indirect::bound_of);
         // (Ahead of the refresh and of the fetch.)
         if kind == DISPATCH {
             self.far_windows_wait = 0;
@@ -9576,7 +9584,7 @@ impl State {
             // apply to it. Records executed in parts are clamped: a clamp
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
-            let unclamped = parts.is_none();
+            let unclamped = parts.is_none() && !capped;
             // (One in some two hundred: how many groups it asks for, for the log.)
             let looked = program.is_some_and(|program| {
                 let parts = if parts.is_some() { split } else { 1 };
@@ -9589,6 +9597,8 @@ impl State {
             }
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&buffer, offset)).map(|(own, at)| (HeldByList::new(&own), at, Some(own)))
+            } else if capped {
+                crate::indirect::bound_capped(list, (&buffer, offset)).map(|(own, at)| (HeldByList::new(&own), at, Some(own)))
             } else {
                 Some((buffer, offset, None))
             };
@@ -9652,8 +9662,8 @@ impl State {
                 address: arguments,
                 len,
                 note: format!("kind {kind}, {max} record(s) of {stride} bytes, as the execution reads them"),
-                host: if parts.is_some() {
-                    Err("clamped into the scratch buffer in parts: not read".to_owned())
+                host: if parts.is_some() || capped {
+                    Err("clamped into the scratch buffer: not read".to_owned())
                 } else {
                     Ok((ID3D12Resource::clone(&bounded), at, copy, len))
                 },
