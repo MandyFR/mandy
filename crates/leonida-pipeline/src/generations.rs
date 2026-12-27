@@ -141,9 +141,9 @@ pub struct Policy {
     pub now: u64,
     /// How long a generation goes unused before it may be removed, in seconds.
     pub grace: u64,
-    /// How many of those that may be removed are kept all the same, the last
-    /// used first: what a player who goes back to the version before finds.
-    pub spared: usize,
+    /// Those of the newest source among them are kept all the same: the
+    /// version just before the caller's, which the player may go back to.
+    pub spares_newest: bool,
 }
 
 impl Policy {
@@ -188,6 +188,13 @@ pub struct Swept {
 /// an error if the root is a link or a junction. The lock is held alone while
 /// it runs and let go at its end.
 pub fn sweep(root: &Path, current: &str, policy: &Policy) -> io::Result<Swept> {
+    sweep_after(root, current, policy, &|_| true)
+}
+
+/// [`sweep`], which asks `may` right before it removes a generation, with
+/// whether the version just before the caller's stays: what says elsewhere
+/// that the others are there goes first. None is removed when it answers no.
+pub fn sweep_after(root: &Path, current: &str, policy: &Policy, may: &dyn Fn(bool) -> bool) -> io::Result<Swept> {
     if is_link(&std::fs::symlink_metadata(root)?) {
         return Err(io::Error::other(
             "the cache folder is a link or a junction: nothing is removed through it",
@@ -241,15 +248,21 @@ pub fn sweep(root: &Path, current: &str, policy: &Policy) -> io::Result<Swept> {
     for (name, dir) in generations {
         let mark = mark_of(&dir);
         if mark.made_at < policy.made_at && unused(mark.used, policy) {
-            older.push((mark.used, name, dir));
+            older.push((mark.made_at, name, dir));
         } else {
             swept.kept += 1;
         }
     }
-    older.sort_by(|a, b| b.cmp(a));
-    swept.kept += older.len().min(policy.spared);
-    for (_, name, dir) in older.into_iter().skip(policy.spared) {
-        remove_generation(root, &name, &dir, policy, &mut swept);
+    let newest = older.iter().map(|&(made_at, ..)| made_at).max();
+    let (spared, older): (Vec<_>, Vec<_>) =
+        older.into_iter().partition(|&(made_at, ..)| policy.spares_newest && Some(made_at) == newest);
+    swept.kept += spared.len();
+    if older.is_empty() || may(!spared.is_empty()) {
+        for (_, name, dir) in older {
+            remove_generation(root, &name, &dir, policy, &mut swept);
+        }
+    } else {
+        swept.kept += older.len();
     }
     if !legacy.is_empty() {
         legacy.sort();
@@ -329,7 +342,7 @@ pub fn sweep_unused(root: &Path, current: &str, by: &ByUse<'_>) -> io::Result<Sw
         made_at: 0,
         now: by.now,
         grace: by.grace,
-        spared: 0,
+        spares_newest: false,
     };
     let ahead_of_now = |at: u64| at > by.now.saturating_add(AHEAD_MOST);
     let ahead = |what: String| -> io::Result<Swept> {
@@ -681,14 +694,14 @@ mod tests {
             made_at,
             now: NOW,
             grace: 3 * DAY,
-            spared: 0,
+            spares_newest: false,
         }
     }
 
     fn no_wait(made_at: u64) -> Policy {
         Policy {
             grace: 0,
-            spared: 0,
+            spares_newest: false,
             ..policy(made_at)
         }
     }

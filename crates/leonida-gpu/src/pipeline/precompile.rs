@@ -73,6 +73,12 @@ pub fn remove_unnamed_blobs(since: u64) -> (usize, u64) {
     blobs_dir().map_or((0, 0), |dir| super::blobs::remove_unnamed(&dir, since))
 }
 
+/// What is to run right before an older version's translations are removed, with whether the version just before this one
+/// keeps its own; `false` keeps them all. Before the device ([`crate::cache_generations::before_removal`]).
+pub fn before_translations_go(run: fn(bool) -> bool) {
+    crate::cache_generations::before_removal(run);
+}
+
 /// Whether the version before stays on the drive of `dir` beside this one, for the player who goes back to it.
 pub fn keeps_the_version_before(dir: &Path) -> bool {
     crate::cache_generations::keeps_the_one_before(dir)
