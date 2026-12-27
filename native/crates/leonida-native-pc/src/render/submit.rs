@@ -14,7 +14,7 @@
 //! them anew takes the driver up to half a millisecond after a long list, so a thread of its own does it ahead ([`Submission::make_ready`]).
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -233,6 +233,7 @@ pub(crate) struct Submission {
     pub(super) marks: Option<Marks>,
     /// Where work must not see memory that was made after it was sent.
     fresh: Option<fresh::Behind>,
+    shows: OnceLock<Box<dyn Fn(&fresh::Behind) + Send + Sync>>,
     pub(crate) counts: Counts,
 }
 
@@ -256,6 +257,7 @@ impl Submission {
         };
         let cards = [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?];
         Ok(Submission {
+            shows: OnceLock::new(),
             fresh: marked.then(|| fresh::Behind::new(device, cards.iter().map(|c| &c.queue))).transpose()?,
             cards,
             device: device.cast().map_err(err("a device that waits for several fences"))?,
@@ -270,11 +272,9 @@ impl Submission {
         })
     }
 
-    /// Who writes views of memory made anew waits here for the lists that were sent before, where that matters ([`fresh`]).
-    pub(crate) fn before_new_memory(self: &Arc<Self>) -> Option<Box<dyn Fn(u64) + Send + Sync>> {
-        self.fresh.as_ref()?;
-        let lists = self.clone();
-        Some(Box::new(move |since| lists.fresh.iter().for_each(|f| f.wait(since))))
+    /// `shows` is called before lists are sent, where views of memory made anew have to wait for those sent before ([`fresh`]). Whether that is here.
+    pub(super) fn on_sending(&self, shows: Box<dyn Fn(&fresh::Behind) + Send + Sync>) -> bool {
+        self.fresh.is_some() && self.shows.set(shows).is_ok()
     }
 
     /// The card's queue for one of the engine's.
@@ -340,6 +340,9 @@ impl Submission {
         if let Some((behind, list)) = self.marks.as_ref().and_then(|m| m.behind(self.cards[which].kind)) {
             g.group.push(Some(list));
             g.marks.push(behind);
+        }
+        if let (Some(behind), Some(shows)) = (&self.fresh, self.shows.get()) {
+            shows(behind);
         }
         fresh::sending();
         // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.

@@ -382,9 +382,11 @@ formats first (`Tex::view`, `Tex::target_view`, for the files' textures `files_c
 still on their way; on the console a counter of the queue holds it. Ours keeps what was given back for as many frames as the card may be behind and
 then puts it on the engine's list: 1.3 million in five and a half minutes of driving between two places, at most 38,330 held at a time.
 
-**On a Mac a view of new memory waits** (`fresh.rs`). Lists the card was sent before may read the slot. D3DMetal does not let them touch memory that was made after they were sent:
-macOS ends them ([macos.md](../../docs/macos.md), "When the card gives up"). So a persistent slot shows a texture only when the card is through with every call from before its memory was
-made: the texture itself for those the card draws into, its heap for those of the files. A draw's own view is read by no such list and waits for nothing. On a PC nobody waits.
+**On a Mac a view of new memory comes with the next lists** (`fresh.rs`). Lists the card was sent before may read the slot. D3DMetal does not let them touch memory that was made after they
+were sent: macOS ends them ([macos.md](../../docs/macos.md), "When the card gives up"). So a persistent slot's view of such a texture is written into the heap copies are made from alone.
+Whoever sends lists next waits until the card is through with every call from before that memory was made, which it mostly is by then, and copies the view to where programs see it
+(`Views::before_sending`). A finer texture of the files for a slot that shows one already waits for no one: it is copied when the card has come so far, within three frames. A draw's own view
+is read by no list that was sent before. On a PC all views are there at once.
 
 ### Copies of records
 

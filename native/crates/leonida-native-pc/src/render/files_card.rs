@@ -566,6 +566,12 @@ impl Card {
         Ok((heap, Place { kind, heap: n, at, bytes, since }))
     }
 
+    /// Nothing new goes into the heaps there are.
+    #[cfg(test)]
+    pub(super) fn close_heaps(&self) {
+        lock(&self.heaps).iter_mut().flatten().flatten().for_each(|h| h.closing = Some(Instant::now()));
+    }
+
     fn give(&self, p: Place) {
         let mut heaps = lock(&self.heaps);
         if let Some(Some(h)) = heaps[p.kind].get_mut(p.heap) {

@@ -5,14 +5,17 @@
 //! work may touch when the work is sent. What is made later that work does not know, and if it reads a texture there macOS ends it ("GPU Address Fault"), and after a
 //! second one it runs nothing of the game's any more (docs/macos.md, "When the card gives up"). A texture in a heap that was there already does no harm, nor does a buffer.
 //!
-//! So whoever writes such a view waits until the card is through with everything that was sent before the memory was made ([`Behind::wait`]). That happens where much is
-//! made at once, as the world appears, and seldom after that: heaps are used again.
+//! So such a view stands aside when it is written ([`super::views::Views`]) and is shown just before the next lists are sent, which are the first that need it: by then
+//! the card is mostly through with those that do not know its memory, and if it is not, whoever sends lists waits for it ([`Behind::wait`]). (Whoever wrote the view
+//! waited at first. That was a thread that records the frame, and half a second of every minute.)
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use super::slow::{self, On};
 use super::submit::lock;
 use crate::d3d::err;
 
@@ -34,17 +37,25 @@ const MOST: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 1000 }
 /// How often it is asked.
 const LOOK: Duration = Duration::from_micros(200);
 
+/// Whose memory a view is of that waits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Of {
+    /// Of a texture the card draws into.
+    Ours,
+    /// Of one of the files'.
+    Files,
+}
+
 /// The queues that run lists, and how far they are.
 pub(super) struct Behind {
     queues: Vec<(ID3D12CommandQueue, ID3D12Fence)>,
-    /// The last value the fences were given, and the calls it stands behind.
-    told: Mutex<(u64, u64)>,
+    /// The values the fences were given and have not come to as far as anybody looked, each with the calls it stands behind; and the last of all.
+    told: Mutex<(VecDeque<(u64, u64)>, (u64, u64))>,
     /// The card is through with this many calls.
     through: AtomicU64,
-    waits: AtomicU64,
+    /// Of either kind ([`Of`]): how often, microseconds in all, the longest.
+    waits: [[AtomicU64; 3]; 2],
     in_vain: AtomicU64,
-    microseconds: AtomicU64,
-    longest: AtomicU64,
 }
 
 impl Behind {
@@ -55,57 +66,72 @@ impl Behind {
             queues: queues.map(with).collect::<Result<_, String>>()?,
             told: Mutex::default(),
             through: AtomicU64::new(0),
-            waits: AtomicU64::new(0),
+            waits: Default::default(),
             in_vain: AtomicU64::new(0),
-            microseconds: AtomicU64::new(0),
-            longest: AtomicU64::new(0),
         })
     }
 
-    /// Returns when the card is through with all calls up to `since` ([`now`]), or after [`MOST`].
-    pub(super) fn wait(&self, since: u64) {
-        if self.through.load(Acquire) >= since {
+    /// So many calls the card is through with, as far as anybody looked.
+    pub(super) fn through(&self) -> u64 {
+        self.through.load(Acquire)
+    }
+
+    /// Looks how far the card is, and sees to it that it will say so once it is through with all calls up to `since` ([`now`]). Whether it is.
+    pub(super) fn look(&self, since: u64) -> bool {
+        if self.through() >= since {
+            return true;
+        }
+        let mut told = lock(&self.told);
+        let (open, last) = &mut *told;
+        if last.1 < since {
+            // (A call that is counted and not handed over yet comes behind the signal. It does so after the memory was made, and knows it.)
+            *last = (last.0 + 1, now());
+            open.push_back(*last);
+            for (queue, fence) in &self.queues {
+                // SAFETY: a fence of ours. (If it fails the device is gone, and the next call says it.)
+                let _ = unsafe { queue.Signal(fence, last.0) };
+            }
+        }
+        // SAFETY: plain queries. (A device that is gone says all ones.)
+        let done = self.queues.iter().map(|(_, fence)| unsafe { fence.GetCompletedValue() }).min().unwrap_or(u64::MAX);
+        while let Some(&(value, calls)) = open.front()
+            && value <= done
+        {
+            open.pop_front();
+            self.through.fetch_max(calls, AcqRel);
+        }
+        self.through() >= since
+    }
+
+    /// Returns when the card is through with all calls up to `since`, or after [`MOST`].
+    pub(super) fn wait(&self, since: u64, of: Of) {
+        if self.look(since) {
             return;
         }
-        let (value, calls) = {
-            let mut told = lock(&self.told);
-            if told.1 < since {
-                // (A call that is counted and not handed over yet comes behind the signal. It does so after the memory was made, and knows it.)
-                *told = (told.0 + 1, now());
-                for (queue, fence) in &self.queues {
-                    // SAFETY: a fence of ours. (If it fails the device is gone, and the next call says it.)
-                    let _ = unsafe { queue.Signal(fence, told.0) };
-                }
-            }
-            *told
-        };
         let began = Instant::now();
-        // SAFETY: plain queries. (A device that is gone says all ones.)
-        while self.queues.iter().any(|(_, fence)| unsafe { fence.GetCompletedValue() } < value) {
+        while !self.look(since) {
             if began.elapsed() >= MOST {
                 self.in_vain.fetch_add(1, Relaxed);
+                // (Nobody waits for the same again.)
+                self.through.fetch_max(since, AcqRel);
                 break;
             }
             std::thread::sleep(LOOK);
         }
-        // (In vain as well: nobody waits for the same again.)
-        self.through.fetch_max(calls, AcqRel);
+        slow::spent(On::Fresh, began.elapsed());
         let took = began.elapsed().as_micros() as u64;
-        self.waits.fetch_add(1, Relaxed);
-        self.microseconds.fetch_add(took, Relaxed);
-        self.longest.fetch_max(took, Relaxed);
+        let [times, all, longest] = &self.waits[of as usize];
+        times.fetch_add(1, Relaxed);
+        all.fetch_add(took, Relaxed);
+        longest.fetch_max(took, Relaxed);
     }
 
     pub(super) fn line(&self) -> String {
-        let n = |v: &AtomicU64| v.load(Relaxed);
-        let ms = |v: &AtomicU64| n(v) as f64 / 1000.0;
-        format!(
-            "views of new memory waited {} times for lists sent before ({} in vain), {:.1} ms in all, {:.1} at the most",
-            n(&self.waits),
-            n(&self.in_vain),
-            ms(&self.microseconds),
-            ms(&self.longest)
-        )
+        let [ours, files] = self.waits.each_ref().map(|w| {
+            let [times, all, longest] = w.each_ref().map(|v| v.load(Relaxed));
+            format!("{times} times, {:.1} ms in all, {:.1} at the most", all as f64 / 1000.0, longest as f64 / 1000.0)
+        });
+        format!("views of new memory waited for lists sent before: of textures drawn into {ours}; of the files' {files}; {} in vain", self.in_vain.load(Relaxed))
     }
 }
 
@@ -121,8 +147,8 @@ mod tests {
     fn new_memory_waits_for_what_was_sent_before_it_and_for_nothing_else() {
         let Some(gpu) = Gpu::get() else { return };
         let behind = Arc::new(Behind::new(&gpu.device, [&gpu.queue].into_iter()).expect("a fence"));
-        behind.wait(0);
-        assert_eq!(behind.waits.load(Relaxed), 0, "nothing was sent before");
+        behind.wait(0, Of::Files);
+        assert_eq!(behind.waits.iter().map(|w| w[0].load(Relaxed)).sum::<u64>(), 0, "nothing was sent before");
         // SAFETY: a plain creation, and a queue that waits until the test says so.
         let gate: ID3D12Fence = unsafe { gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a gate");
         // SAFETY: as above.
@@ -132,7 +158,7 @@ mod tests {
         let over = Arc::new(AtomicBool::new(false));
         let (b, o) = (behind.clone(), over.clone());
         let waits = std::thread::spawn(move || {
-            b.wait(since);
+            b.wait(since, Of::Files);
             o.store(true, Relaxed);
         });
         std::thread::sleep(Duration::from_millis(50));
@@ -140,16 +166,23 @@ mod tests {
         // SAFETY: as above.
         unsafe { gate.Signal(1) }.expect("a signal");
         waits.join().expect("it ends");
-        assert_eq!((behind.waits.load(Relaxed), behind.in_vain.load(Relaxed)), (1, 0));
+        let waits = || behind.waits.each_ref().map(|w| w[0].load(Relaxed));
+        assert_eq!((waits(), behind.in_vain.load(Relaxed)), ([0, 1], 0));
+        assert!(behind.waits[1][1].load(Relaxed) >= 40_000 && crate::render::slow::sums()[On::Fresh as usize] >= 40_000_000, "a long frame's line names it");
         // Once the card is through nobody asks again, whatever else was made before that.
-        behind.wait(since);
-        assert_eq!((behind.waits.load(Relaxed), behind.told.lock().unwrap().0), (1, 1));
-        // A card that waits for the waiting thread is not waited for for ever.
+        behind.wait(since, Of::Ours);
+        assert_eq!((waits(), behind.told.lock().unwrap().1.0, behind.through()), ([0, 1], 1, since));
+        // Whoever only looks does not wait, and hears it when it is so.
         // SAFETY: as above.
         unsafe { gpu.queue.Wait(&gate, 2) }.expect("a wait");
         sending();
+        let next = now();
+        assert!(!behind.look(next) && !behind.look(next) && behind.look(since) && waits() == [0, 1]);
+        // A card that waits for the waiting thread is not waited for for ever.
+        sending();
         let began = Instant::now();
-        behind.wait(now());
+        behind.wait(now(), Of::Ours);
+        assert_eq!(waits(), [1, 1]);
         assert!(began.elapsed() >= MOST && began.elapsed() < MOST * 4, "{:?}", began.elapsed());
         assert_eq!(behind.in_vain.load(Relaxed), 1);
         // SAFETY: as above.

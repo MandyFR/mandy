@@ -1170,6 +1170,12 @@ impl Files {
         }
     }
 
+    /// The next textures get heaps that were not there before.
+    #[cfg(test)]
+    pub(crate) fn fresh_heaps(&self) {
+        self.card.close_heaps();
+    }
+
     /// Everything that was asked for is done when this returns.
     #[cfg(test)]
     pub(crate) fn settle(&self) {

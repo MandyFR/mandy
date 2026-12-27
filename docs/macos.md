@@ -6,7 +6,7 @@ its x86-64 code. The way there is [WinMac](https://github.com/sahib453/WinMac)'s
 **Where it stands.** Only the native engine ([native-engine.md](native-engine.md)) has been tried in play, on one Mac (M4 Max, 36 GB, macOS 26.7, D3DMetal 4.0 beta 4).
 It reaches the world and holds the 30 frames a second it is limited to (Series S, 1920x1080 by the game's own upscaler): 29.6 over a minute in the
 city at noon without ray tracing, 30.0 and 29.5 with it, by a script that stands still, and less while pipelines are still being compiled. In 12 of 25 starts
-the card read an address where nothing is, and twice that took the Mac's whole screen with it; since the reason was found and gone round, none of nine starts did ("When the card gives up", below). Without rays what lies in the shade is nearly black. Clothes and roads were black until their mesh programs
+the card read an address where nothing is, and twice that took the Mac's whole screen with it; since the reason was found and gone round, none of 17 starts did ("When the card gives up", below). Without rays what lies in the shade is nearly black. Clothes and roads were black until their mesh programs
 fitted Metal's 32 KiB (below); in the two places looked at since, nothing is. By night, in fog and in heavy rain, one street corner was looked at from three sides: lamps,
 signs and headlights light what they should, roads and skin are wet, at 26.7 to 30.0 frames a second. Falling drops could not be made out for certain in still pictures. A tour of
 fifteen stops in the city (760 s, with rays) had 28.8 or more at thirteen of them, 26.2 at one, and 16.3 at one where programs were compiled for 8 s in one frame; the next one 30.0 at
@@ -112,9 +112,11 @@ program of our own, one read in each process, showed which reads end the work:
 | the same in a heap that was there already; a texture there before and shown then; one let go then | no fault |
 
 In play the card had come to the program that puts fog and clouds into the picture and not to what lies behind it, both times that was looked at. So a view of a texture whose memory
-is new is written only when the card is through with everything sent before that memory was made (`render/fresh.rs`). It waits some 150 times in the first minute, 1.5 to 2.3 s in all
-and 0.6 s at the most, mostly while the world is loaded, and 720 times in an eight minute tour of the city. Nine starts since, that tour among them, had no such address: at the rate before, that would be
-chance once in some 350 times. What the program of our own did not show is an address of nought or 0x40, which was seen in play as often as the others; it has not come again either.
+is new stands aside when it is written, and is shown just before the next lists are sent, once the card is through with those sent before that memory was made (`render/fresh.rs`,
+`Views::before_sending`). A texture with more levels for a place that shows one already waits for nobody: it comes some frames later. Of 16 starts since the first form of this, one of
+32 minutes through three tours of the city at noon, by night in rain and in fog, none had such an address; before, 12 of 25. At first whoever wrote the view waited, a thread that
+records the frame: 6 to 8 s in some 200 s of driving about and 39 to 63 long frames. Now it is 2 s and 22. What the program of our own did not show is an address of nought or 0x40, which
+was seen in play as often as the others; it has not come again either.
 
 What else helps:
 

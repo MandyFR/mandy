@@ -126,8 +126,9 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         super::crash::ask(Box::new(move |va| space.what_is(va).or_else(|| views.beside(va))));
     }
     let lists = Arc::new(Submission::new(&device, graphics.clone(), space.mapper().clone())?);
-    if let Some(wait) = lists.before_new_memory() {
-        views.on_new_memory(wait);
+    let shows = views.clone();
+    if lists.on_sending(Box::new(move |behind| shows.before_sending(behind))) {
+        views.hold_new_memory_back();
     }
     let screen = Arc::new(Screen::new(&device, lists.queue(0).clone(), textures.clone(), Box::new(Asked), |_| window::handle(), crate::panels::over)?);
     // SAFETY: the caller's.
