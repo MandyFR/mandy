@@ -106,6 +106,11 @@ fn short(text: &str, most: usize) -> String {
     short
 }
 
+/// What tells one answer from the next, for the relay: how it begins.
+fn begins(answer: &str) -> String {
+    answer.trim().chars().take(200).collect()
+}
+
 /// Report `number` arrived: it is the newest.
 pub fn sent(base: &Path, number: u64, key: &str, said: &str, crash: bool, now: u64) {
     let _one = KEPT.lock().unwrap_or_else(|e| e.into_inner());
@@ -199,19 +204,19 @@ pub enum Back {
     Development,
 }
 
-/// Sends `said` to the team, under its answer to report `number`. Called for a press of Send, and by nothing else.
-pub fn back(base: &Path, number: u64, said: &str) -> Back {
+/// Sends `said` to the team, under its `answer` to report `number`, as the player read it. Called for a press of Send, and by nothing else.
+pub fn back(base: &Path, number: u64, answer: &str, said: &str) -> Back {
     if !live_count::released() {
         return Back::Development;
     }
-    let sent = address_book::relay(BACK).context("this launcher was built without a relay").and_then(|relay| write_back(&relay, base, number, said));
+    let sent = address_book::relay(BACK).context("this launcher was built without a relay").and_then(|relay| write_back(&relay, base, number, answer, said));
     sent.unwrap_or_else(|error| {
         updater::log_line(base, &format!("The words to the team did not leave: {error:#}"));
         Back::Failed
     })
 }
 
-fn write_back(relay: &str, base: &Path, number: u64, said: &str) -> Result<Back> {
+fn write_back(relay: &str, base: &Path, number: u64, to: &str, said: &str) -> Result<Back> {
     ensure!(!cfg!(test) || relay.starts_with("http://127.0.0.1:"), "a test reached for {relay}");
     let said = report::plain(said, report::MAX_SAID, true);
     ensure!(!said.is_empty(), "nothing was written");
@@ -225,7 +230,7 @@ fn write_back(relay: &str, base: &Path, number: u64, said: &str) -> Result<Back>
         .build()?
         .post(relay)
         .header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&serde_json::json!({ "number": number, "key": key, "said": said }))?)
+        .body(serde_json::to_vec(&serde_json::json!({ "number": number, "key": key, "to": begins(to), "said": said }))?)
         .send()?;
     match answer.status().as_u16() {
         200 => {}
@@ -347,11 +352,11 @@ mod tests {
         now.iter_mut().for_each(|report| report.news = false);
         save(base.path(), &now).unwrap();
         let (address, server) = relay("/v1/back", &[&ok("{}")]);
-        assert_eq!(write_back(address, base.path(), 16, " Yes,\r\n`always` ").unwrap(), Back::Sent);
+        assert_eq!(write_back(address, base.path(), 16, "Without mods too?", " Yes,\r\n`always` ").unwrap(), Back::Sent);
         let asked = server.join().unwrap().remove(0);
         assert!(asked.starts_with("POST /v1/back HTTP/1.1\r\n"), "{asked}");
         let body: serde_json::Value = serde_json::from_str(asked.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-        assert_eq!(body, serde_json::json!({ "number": 16, "key": "a-key", "said": "Yes,\n'always'" }));
+        assert_eq!(body, serde_json::json!({ "number": 16, "key": "a-key", "to": "Without mods too?", "said": "Yes,\n'always'" }));
         let of = |all: &[Mine]| all.iter().find(|r| r.number == 16).map(|r| (r.back.clone(), r.state, r.news)).unwrap();
         let mut now = load(base.path());
         assert_eq!(of(&now), ("Yes,\n'always'".into(), State::Looking, false));
@@ -362,11 +367,11 @@ mod tests {
         assert_eq!(of(&now), (String::new(), State::Answered, true));
         // Nobody is asked without a key or words.
         for (number, said) in [(9, "yes"), (3, "yes"), (16, " \n ")] {
-            assert!(write_back("http://127.0.0.1:1/v1/back", base.path(), number, said).is_err());
+            assert!(write_back("http://127.0.0.1:1/v1/back", base.path(), number, "And with 2.2.2?", said).is_err());
         }
         for (status, expected) in [("409 Conflict", Back::Late), ("429 Many", Back::Many)] {
             let (address, server) = relay("/v1/back", &[&format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")]);
-            assert_eq!(write_back(address, base.path(), 16, "yes").unwrap(), expected);
+            assert_eq!(write_back(address, base.path(), 16, "And with 2.2.2?", "yes").unwrap(), expected);
             server.join().unwrap();
         }
     }

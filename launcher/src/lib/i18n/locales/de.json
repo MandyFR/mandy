@@ -2185,7 +2185,7 @@
   "report.back.words": "Ihre Antwort an das Team",
   "report.back.you": "Sie",
   "report.back.late": "Es ist schon weiter: Die Seite ist jetzt aktuell",
-  "report.back.where": "Ihre Antwort geht an das Team, auch auf Discord, ohne Ihren Namen",
+  "report.back.where": "Ihre Antwort geht an das Team. Auf unserem Discord kann sie jeder lesen, ohne Ihren Namen",
   "report.state.answered": "Beantwortet",
   "report.state.dev": "Wird behoben",
   "report.state.fixed": "Behoben",

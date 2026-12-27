@@ -535,7 +535,8 @@ test('a player writes back to our answer, once, and only with the key of their r
   const { box, posts } = openDesk()
   box.reports.env = { ...ENV, CHANNEL_ANSWERS: PLAYERS }
   const { number, key } = await box.take({ ...REPORT, said: 'it stops at night' })
-  const back = (said, more = {}) => box.reports.back({ number, key, said, ...more }, '192.0.2.9').then(done => done.status)
+  let to = 'Does it do it without mods?'
+  const back = (said, more = {}) => box.reports.back({ number, key, to, said, ...more }, '192.0.2.9').then(done => done.status)
   assert.equal(await back('hello?'), 409, 'there is nothing to answer to yet')
   await box.reports.done(`${REPORT.bug}#${number}`, 'Does it do it without mods?')
   assert.equal(await back('yes', { key: crypto.randomUUID() }), 404)
@@ -549,17 +550,20 @@ test('a player writes back to our answer, once, and only with the key of their r
   assert.equal(await back('And another thing'), 409)
   // The next answer can be answered again, for one of many reports of a crash too; what is fixed cannot.
   await box.reports.done(REPORT.bug, 'And with frame generation off?')
+  assert.equal(await back('Yes, without mods too.'), 409, 'meant for the answer before')
+  to = 'And with frame generation off?'
   assert.equal(await back('Then it holds.'), 200)
   await box.reports.done(REPORT.bug, 'Fixed in 2.2.3.', 'Fixed', '2.2.3')
+  to = 'Fixed in 2.2.3.'
   assert.equal(await back('Thanks'), 409)
 })
 
 test('what is written back is read with care', () => {
   const key = crypto.randomUUID()
   const read = back => readBack(JSON.stringify(back))
-  assert.deepEqual(read({ number: 3, key, said: ' it `stops`\u0007 ' }), { number: 3, key, said: "it 'stops'" })
-  assert.equal(read({ number: 3, key, said: 'x'.repeat(2000) }).said.length, 900)
-  for (const bad of [null, 3, {}, { number: 0, key, said: 'x' }, { number: 3, key: 'x', said: 'x' }, { number: 3, key, said: '  ' }, { number: '3', key, said: 'x' }]) assert.equal(read(bad), null)
+  assert.deepEqual(read({ number: 3, key, to: ' Does\r\nit? ', said: ' it `stops`\u0007 ' }), { number: 3, key, to: 'Does\nit?', said: "it 'stops'" })
+  assert.equal(read({ number: 3, key, to: '', said: 'x'.repeat(2000) }).said.length, 900)
+  for (const bad of [null, 3, {}, { number: 0, key, to: '', said: 'x' }, { number: 3, key: 'x', to: '', said: 'x' }, { number: 3, key, to: '', said: '  ' }, { number: '3', key, to: '', said: 'x' }, { number: 3, key, said: 'x' }]) assert.equal(read(bad), null)
   assert.equal(readBack('{'), null)
 })
 

@@ -169,7 +169,7 @@ export class ReportStore {
   /** The player's words to the team's answer to `report`. How it went; `error` is one the backend could not even try. */
   async writeBack(report: MyReport, said: string): Promise<WrittenBack['kind'] | 'error'> {
     try {
-      const { kind } = await this.#deps.commands.writeBack(report.number, said)
+      const { kind } = await this.#deps.commands.writeBack(report.number, report.answer, said)
       // (Late: what the team said since is what the player wants to read.)
       if (kind === 'sent') this.#wrote(report.number, said.trim())
       else if (kind === 'late') await this.follow(true)

@@ -379,8 +379,8 @@ describe('the reports already sent', () => {
     expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
     expect(within(dialog()!).queryByRole('button', { name: 'Reply' })).not.toBeInTheDocument()
     expect(calls('writeBack')).toEqual([
-      [17, 'Yes, the same'],
-      [17, 'Yes, the same'],
+      [17, 'Does it do it without mods?', 'Yes, the same'],
+      [17, 'Does it do it without mods?', 'Yes, the same'],
     ])
   })
 

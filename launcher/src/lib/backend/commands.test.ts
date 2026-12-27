@@ -281,9 +281,9 @@ const rows: Row[] = [
   { method: 'myReportsSeen', run: (c) => c.myReportsSeen(), command: 'my_reports_seen', args: undefined },
   {
     method: 'writeBack',
-    run: (c) => c.writeBack(16, 'yes'),
+    run: (c) => c.writeBack(16, 'Which card?', 'yes'),
     command: 'write_back',
-    args: { number: 16, said: 'yes' },
+    args: { number: 16, answer: 'Which card?', said: 'yes' },
   },
   { method: 'openLogs', run: (c) => c.openLogs(), command: 'open_logs', args: undefined },
   { method: 'openLink', run: (c) => c.openLink('site'), command: 'open_link', args: { name: 'site' } },

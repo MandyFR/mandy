@@ -393,11 +393,11 @@ async fn my_reports(state: State<'_, Launcher>, ask: bool) -> Reply<Vec<my_repor
     async_runtime::spawn_blocking(move || my_reports::mine(&base, ask)).await.map_err(|error| error.to_string())
 }
 
-/// The player pressed Send under our answer to their report `number`.
+/// The player pressed Send under our `answer` to their report `number`.
 #[tauri::command]
-async fn write_back(state: State<'_, Launcher>, number: u64, said: String) -> Reply<my_reports::Back> {
+async fn write_back(state: State<'_, Launcher>, number: u64, answer: String, said: String) -> Reply<my_reports::Back> {
     let base = state.base.clone();
-    async_runtime::spawn_blocking(move || my_reports::back(&base, number, &said)).await.map_err(|error| error.to_string())
+    async_runtime::spawn_blocking(move || my_reports::back(&base, number, &answer, &said)).await.map_err(|error| error.to_string())
 }
 
 /// The player looked at them.

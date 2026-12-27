@@ -221,8 +221,8 @@ export interface Commands {
   myReports(ask: boolean): Promise<MyReport[]>
   /** The player looked at them: none has news any more. */
   myReportsSeen(): Promise<void>
-  /** Sends the player's words to the team's answer to report `number`. */
-  writeBack(number: number, said: string): Promise<WrittenBack>
+  /** Sends the player's words to the team's `answer` to report `number`, as the player read it. */
+  writeBack(number: number, answer: string, said: string): Promise<WrittenBack>
   openLogs(): Promise<void>
   openLink(name: string): Promise<void>
   /**
@@ -319,7 +319,7 @@ export function createCommands(invoke: InvokeFn): Commands {
     saveReport: (said) => call('save_report', { said }),
     myReports: (ask) => call('my_reports', { ask }),
     myReportsSeen: () => call('my_reports_seen'),
-    writeBack: (number, said) => call('write_back', { number, said }),
+    writeBack: (number, answer, said) => call('write_back', { number, answer, said }),
     openLogs: () => call('open_logs'),
     openLink: (name) => call('open_link', { name }),
     createShortcuts: () => call('create_shortcuts'),

@@ -8,7 +8,7 @@ const DISCORD = 'https://discord.com/api/v10/channels/'
 export const MAX_REPORT = 200_000
 const MAX_LOG = 150_000
 /** The most bytes of what a player writes back, and of its words. */
-export const MAX_BACK = 8_000
+export const MAX_BACK = 9_000
 const MAX_WORDS = 900
 /** Reports one address may send in an hour, and all of them in a day. */
 const PER_ADDRESS = 4
@@ -77,7 +77,8 @@ export function readReport(text) {
   }
 }
 
-/** What a player writes back to our answer, or null: the report's `number`, the `key` its launcher got with it, and the words. */
+/** What a player writes back to our answer, or null: the report's `number`, the `key` its launcher got with it, how the
+ *  answer begins that the player read (`to`), and the words. */
 export function readBack(text) {
   let back
   try {
@@ -86,10 +87,13 @@ export function readBack(text) {
     return null
   }
   const { number, key } = back ?? {}
-  if (!Number.isSafeInteger(number) || number < 1 || typeof key !== 'string' || !SECRET.test(key)) return null
+  if (!Number.isSafeInteger(number) || number < 1 || typeof key !== 'string' || !SECRET.test(key) || typeof back.to !== 'string') return null
   const said = plain(back.said, MAX_WORDS, true)
-  return said ? { number, key, said } : null
+  return said ? { number, key, to: begins(back.to), said } : null
 }
+
+/** What tells one answer from the next: how it begins, as the launcher shows it. */
+const begins = answer => [...answer.replaceAll('\r\n', '\n').trim()].slice(0, 200).join('')
 
 /** Keeps the bugs seen and writes them to Discord, inside the object that holds the counts. */
 export class Reports {
@@ -360,13 +364,14 @@ export class Reports {
   }
 
   /** The player's words to our last answer: in the bug's thread and in the report's post, and we look into it again. Once to
-   *  each answer, and not to one that says it is fixed: that is a new report's matter. */
-  back({ number, key, said }, from) {
+   *  each answer, not to one that says it is fixed: that is a new report's matter,
+   *  and not where a newer answer came meanwhile. */
+  back({ number, key, to, said }, from) {
     if (!this.allowed(from, this.now())) return Promise.resolve({ status: 429 })
     const done = this.queue.then(async () => {
       const talk = this.sql.exec('SELECT followed.bug, state, said, key, back FROM talks JOIN followed USING (number) WHERE number = ?', number).toArray()[0]
       if (!talk || talk.key !== key) return { status: 404 }
-      if (!talk.said || talk.state === 'Fixed' || talk.back) return { status: 409 }
+      if (!talk.said || talk.state === 'Fixed' || talk.back || begins(talk.said) !== to) return { status: 409 }
       const [name] = talk.bug.split('#')
       const bug = this.sql.exec('SELECT message FROM bugs WHERE bug = ?', name).toArray()[0]
       const channel = this.env.CHANNEL_REPORTS ?? ''

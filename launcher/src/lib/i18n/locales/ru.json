@@ -2207,7 +2207,7 @@
   "report.back.words": "Ваш ответ команде",
   "report.back.you": "Вы",
   "report.back.late": "Работа уже продвинулась: страница обновлена",
-  "report.back.where": "Ваш ответ получит команда, в том числе в Discord, без вашего имени",
+  "report.back.where": "Ваш ответ получит команда. В нашем Discord его может прочитать любой, без вашего имени",
   "report.state.answered": "Есть ответ",
   "report.state.dev": "Исправляем",
   "report.state.fixed": "Исправлено",
