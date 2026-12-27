@@ -9,7 +9,7 @@ mod patch_pair;
 
 /// Whether a change that is on by itself is: unless its variable says otherwise.
 fn enabled(name: &str) -> bool {
-    std::env::var_os(name).is_none() || leonida_core::switch::on(name)
+    leonida_core::switch::on_by_default(name)
 }
 
 /// Places both. `Err`: a change could not be taken back, and the title must not start.

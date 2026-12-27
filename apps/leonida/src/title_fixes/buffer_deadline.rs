@@ -1,6 +1,8 @@
 //! Retail save-buffer requests have a timeout in 30 Hz frames. Express the same
-//! allowance in unpaused title milliseconds. No changes to disk I/O or save data.
+//! allowance in milliseconds that go by with the title's frames, also while it is
+//! paused. No changes to disk I/O or save data.
 //! From a GPL-3.0-or-later port (README).
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 
 use super::{image, patch_pair};
@@ -8,7 +10,10 @@ use super::{image, patch_pair};
 const REQUEST: (usize, &[u8]) = (0x142_0E90, &[0x41, 0x57, 0x41, 0x56, 0x56]);
 const EXPIRED: (usize, &[u8]) = (0x259_67D0, &[0x56, 0x48, 0x83, 0xEC, 0x20]);
 
-const UNPAUSED_CLOCK_MS: u32 = 0xA94_3768;
+/// The title's own clock for this wait. It goes on while the game is paused, as its unpaused milliseconds do not.
+const FRAME_COUNT: u32 = 0xABB_EF44;
+/// The most one frame counts for: a long one (loading, a hitch) was one frame of the title's wait, and is no more here.
+const FRAME_AT_MOST_US: u64 = 40_000;
 const BUFFER_MODULE: u32 = 0x764_A92C;
 const DEADLINE: usize = 4;
 const CONSOLE_FRAMES_PER_SECOND: u32 = 30;
@@ -46,15 +51,46 @@ unsafe fn install_pair(hash: &str, base: usize) -> Result<(), String> {
     unsafe {
         patch_pair::replace(
             base,
-            "title buffer deadlines in unpaused milliseconds",
+            "title buffer deadlines in milliseconds",
             [REQUEST, EXPIRED],
             [request as *const () as usize, expired as *const () as usize],
         )
     }
 }
 
+/// The time that went by, a frame counting for [`FRAME_AT_MOST_US`] at most.
+struct Clock {
+    real_us: u64,
+    frame: u32,
+    total_us: u64,
+}
+
+impl Clock {
+    fn to(&mut self, real_us: u64, frame: u32) -> u32 {
+        let frames = u64::from(frame.wrapping_sub(self.frame));
+        self.total_us += real_us.saturating_sub(self.real_us).min(frames * FRAME_AT_MOST_US);
+        // (Within a frame nothing counts yet, and nothing is lost.)
+        if frames != 0 {
+            (self.real_us, self.frame) = (real_us, frame);
+        }
+        (self.total_us / 1000) as u32
+    }
+}
+
+static CLOCK: Mutex<Clock> = Mutex::new(Clock { real_us: 0, frame: 0, total_us: 0 });
+
+#[cfg(not(test))]
+fn real_us() -> u64 {
+    static BEGUN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    BEGUN.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
+#[cfg(test)]
+use tests::real_us;
+
 fn now() -> u32 {
-    unsafe { (address(UNPAUSED_CLOCK_MS) as *const u32).read_volatile() }
+    let frame = unsafe { (address(FRAME_COUNT) as *const u32).read_volatile() };
+    CLOCK.lock().unwrap_or_else(|e| e.into_inner()).to(real_us(), frame)
 }
 
 fn deadline_after(now: u32, frames: u32) -> u32 {
@@ -105,13 +141,11 @@ extern "system" fn expired(handle: *mut u32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
     };
 
     const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-    const FRAME_COUNT: u32 = 0xABB_EF44;
     const SAVE_BUFFER_FRAMES: u32 = 100;
     const CONSOLE_WAIT_MS: u32 = 3333;
 
@@ -121,6 +155,12 @@ mod tests {
         Created(u64, u32),
         Looked(u32, u32),
         Requested(u32, u32),
+    }
+
+    static REAL_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    pub(super) fn real_us() -> u64 {
+        REAL_US.load(Relaxed)
     }
 
     static CALLS: Mutex<Vec<Call>> = Mutex::new(Vec::new());
@@ -183,7 +223,8 @@ mod tests {
                 image.put(rva, &jump);
             }
             image.put(BUFFER_MODULE, &7u32.to_le_bytes());
-            image.put(UNPAUSED_CLOCK_MS, &0u32.to_le_bytes());
+            REAL_US.store(0, Relaxed);
+            *CLOCK.lock().unwrap_or_else(|e| e.into_inner()) = Clock { real_us: 0, frame: 0, total_us: 0 };
             image.put(FRAME_COUNT, &0u32.to_le_bytes());
             image
         }
@@ -224,7 +265,7 @@ mod tests {
         fn frame(&self, count: u32, frames_per_second: u32) -> u32 {
             let elapsed = (u64::from(count) * 1000 / u64::from(frames_per_second)) as u32;
             self.put(FRAME_COUNT, &count.to_le_bytes());
-            self.put(UNPAUSED_CLOCK_MS, &elapsed.to_le_bytes());
+            REAL_US.store(u64::from(elapsed) * 1000, Relaxed);
             elapsed
         }
     }
@@ -272,19 +313,20 @@ mod tests {
         RESIDENT.store(0, Relaxed);
         let image = Image::new();
         let (request, expired) = image.placed();
-        let start = u32::MAX - 1000;
-        image.put(UNPAUSED_CLOCK_MS, &start.to_le_bytes());
+        CLOCK.lock().unwrap().total_us = u64::from(u32::MAX - 1000) * 1000;
         let mut handle = [0u32; 2];
         request(handle.as_mut_ptr(), 64, 1, 0x29, SAVE_BUFFER_FRAMES);
         assert_eq!(handle[1], 2332);
-        for elapsed in [1000, 1001, 3332, 3333] {
-            image.put(
-                UNPAUSED_CLOCK_MS,
-                &start.wrapping_add(elapsed).to_le_bytes(),
-            );
+        // (Sixty frames a second, so that no frame counts for less than it was.)
+        let to = |ms: u32| {
+            image.put(FRAME_COUNT, &(ms / 16).to_le_bytes());
+            REAL_US.store(u64::from(ms) * 1000, Relaxed);
+        };
+        for elapsed in [1000, 1020, 3310, 3333] {
+            to(elapsed);
             assert_eq!(expired(handle.as_mut_ptr()), 0, "expired at {elapsed} ms");
         }
-        image.put(UNPAUSED_CLOCK_MS, &start.wrapping_add(3334).to_le_bytes());
+        to(3360);
         assert_eq!(expired(handle.as_mut_ptr()), 1);
         assert_eq!(handle, [0, 0]);
         assert_eq!(
@@ -292,6 +334,15 @@ mod tests {
             1
         );
         assert_eq!(deadline_after(0, u32::MAX), 0x7FFF_FFFF);
+    }
+
+    #[test]
+    fn a_hitch_is_one_frame_of_the_wait_and_a_frame_looked_at_twice_is_counted_once() {
+        let mut clock = Clock { real_us: 0, frame: 0, total_us: 0 };
+        assert_eq!([clock.to(10_000, 1), clock.to(15_000, 1), clock.to(20_000, 2)], [10, 10, 20]);
+        // Nine seconds of loading in one frame; a counter that went back (another session) ends no wait by itself.
+        assert_eq!(clock.to(9_000_000, 3), 60);
+        assert_eq!(clock.to(8_000_000, 4), 60);
     }
 
     #[test]
