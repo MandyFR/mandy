@@ -1,0 +1,48 @@
+# Mandy on a Mac (not finished)
+
+Mandy is a Windows program. On an Apple Silicon Mac it runs under CrossOver's Wine with Apple's D3DMetal, which makes Metal of Direct3D 12; Rosetta 2 runs
+its x86-64 code. The way there is [WinMac](https://github.com/sahib453/WinMac)'s, and so is much of what is known about it ([credits.md](credits.md)).
+
+**Where it stands.** Only the native engine ([native-engine.md](native-engine.md)) has been tried in play, on one Mac (M4 Max, 36 GB, macOS 26.7, D3DMetal 4.0 beta 4), without
+ray tracing. It reaches the world. Nobody has played with it yet, the launcher knows nothing of Macs, and what is given out is built for Windows alone.
+On a PC nothing of this counts: it goes by `wine_get_host_version` (`on_mac`) or by the kind of card.
+
+## Building it on a Mac
+
+What is given out is built with MSVC. On a Mac the target is `x86_64-pc-windows-gnullvm`: it keeps Rust's thread-locals in static TLS as MSVC's does, which
+the loader relies on. `.cargo/config.toml` names the linker, the C compiler and what runs the tests, all in `tools/macos`:
+
+| | |
+|---|---|
+| `gnullvm-cc.sh` | Homebrew's clang and lld with its mingw-w64: `brew install llvm lld mingw-w64` |
+| `dxc-wine.sh` | Microsoft's `dxc.exe` under Wine: it signs what it compiles, which the layer asks for |
+| `wine-run.sh` | runs what `cargo test` and `cargo run` built, with D3DMetal's `d3d12` |
+
+They look for Wine in `target/wine-cx` and for the compiler in `target/dxc` (a release of DirectXShaderCompiler); `WINE`, `WINEPREFIX` and `DXC_EXE` name others. Wine is
+CrossOver's, built from CodeWeavers' source; a stock Wine will not do for D3DMetal. D3DMetal comes from Apple's Game Porting Toolkit: everybody
+downloads it from Apple, and nothing of it may be in this repository.
+
+```sh
+export DXC="$PWD/tools/macos/dxc-wine.sh"
+cd native
+cargo build --release -p leonida-native -p leonida-native-pack --target x86_64-pc-windows-gnullvm
+cargo test -p leonida-native-pc --target x86_64-pc-windows-gnullvm --lib -- render::space
+```
+
+## What is other there
+
+Measured on the Mac above unless it says otherwise.
+
+* **A pipeline that cannot be made is made all the same.** D3DMetal says yes, writes `marking PSO as no-op` into the log and draws nothing with it.
+* **Raw views of a buffer of 4 GiB or more read nought** ("Memory" in [PC_RENDER.md](../native/docs/PC_RENDER.md)).
+* **Programs are compiled for Macs alone** (`amd-32-later-mac`, [the pack's README](../native/pack/README.md)): the order of an export's values, the `HASH` part, no mesh program over 32 KiB.
+* **A structure for rays cannot be built in a reserved buffer**: D3DMetal dies of it ("Structures for rays" in PC_RENDER.md). In one with memory of its own, rays
+  hit what they should in the tests; they have not been tried in play.
+* **`GetCachedBlob` gives no bytes** ("Pipelines before play" in PC_RENDER.md).
+* **A stuck card stays stuck.** No device is lost, and the process cannot be ended: it stays, with its memory, and the card goes on at full load until
+  the Mac is started again. `LEONIDA_NATIVE_D3D12_DRED=1` says in the log what the card was at.
+* **Wine's `RtlVirtualUnwind2`** writes the handler without asking whether there is a place for it and does not look at the stack's limits (`leonida-native-loader`, `crash.rs`).
+* `make-pack` once died in Wine's own heap (`find_free_block` in its `ntdll`; why is not known) and then stood still. Started again it goes on where it was.
+* **The test of depth bounds is said to be there and is not done** (WinMac found it too): `draws_of_every_kind_make_the_picture_they_should` fails for it.
+* Some tests cannot pass there: Wine has no software device (WARP), tells no thread's cycles, and gives memory below the engine's own offsets, over which
+  sums in the tests run past the end in a debug build.
