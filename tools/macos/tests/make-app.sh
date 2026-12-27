@@ -1,0 +1,43 @@
+#!/bin/bash
+# Tests of ../make-app.sh: the app it makes, started with a made-up Wine and a made-up osascript that answers for the player.
+HERE="$(cd "$(dirname "$0")" && pwd)"
+T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+failed=0; n=0
+ok() { n=$((n + 1)); if [ "$1" = "$2" ]; then echo "ok    $3"; else failed=$((failed + 1)); printf 'FAIL  %s\n      wanted: %s\n      got:    %s\n' "$3" "$2" "$1"; fi; }
+has() { n=$((n + 1)); case "$1" in *"$2"*) echo "ok    $3";; *) failed=$((failed + 1)); printf 'FAIL  %s\n      wanted: ... %s ...\n      got:    %s\n' "$3" "$2" "$1";; esac; }
+
+A="$T/a home"; H="$A/Library/Application Support/Mandy"; G="$A/the game's files"; P="$A/a program"; W="$A/wine"; BIN="$A/bin"
+mkdir -p "$H/prefix/drive_c/windows/system32" "$G" "$P/native" "$W/bin" "$W/lib/external/D3DMetal.framework" "$BIN"
+: > "$G/game_scarlett_master.exe"; : > "$P/leonida.exe"; : > "$P/native/leonida-native.exe"
+printf compiler > "$H/prefix/drive_c/windows/system32/d3dcompiler_47.dll"; SUM=$(printf compiler | shasum -a 256 | cut -d' ' -f1)
+printf '#!/bin/bash\necho "== $*" >> "$SAID"\nexit ${FAKE_EXIT:-0}\n' > "$W/bin/wine"
+# (Answers a question for a folder with ANSWER, or as somebody who gives up; writes down all it was asked and told.)
+printf '#!/bin/bash\necho "$*" >> "$ASKED"\ncase "$*" in *"choose folder"*) [ -n "$ANSWER" ] || exit 1; echo "$ANSWER";; esac\n' > "$BIN/osascript"
+chmod +x "$W/bin/wine" "$BIN/osascript"
+
+bash "$HERE/../make-app.sh" --program "$P" --wine "$W/bin/wine" "$T/out/Mandy.app" > "$T/made" 2>&1; ok $? 0 "it is made"
+APP="$T/out/Mandy.app"; RUNS="$APP/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$APP/Contents/Info.plist" 2>/dev/null)"
+ok "$(plutil -lint "$APP/Contents/Info.plist" >/dev/null 2>&1; echo $?)" 0 "its Info.plist is one"
+ok "$([ -f "$RUNS" ] && [ -x "$RUNS" ] && echo yes)" yes "what it names can be run"
+ok "$([ -s "$APP/Contents/Resources/Mandy.icns" ] && echo yes)" yes "it has an icon"
+ok "$(find "$APP" -name '*.dll' -o -name '*.exe' -o -name '*.framework' | head -1)" "" "nothing of the game's, Apple's or Microsoft's is in it"
+
+start() { : > "$A/said"; : > "$A/asked"; env -i HOME="$A" PATH="$BIN:/usr/bin:/bin:/usr/sbin:/sbin" SAID="$A/said" ASKED="$A/asked" MANDY_D3DCOMPILER_SHA256="$SUM" "$@" "$RUNS" > "$A/out" 2>&1; CODE=$?; }
+start ANSWER="$G/"
+has "$(cat "$A/asked")" "choose folder" "the first start asks for the game's folder"
+has "$(cat "$A/said")" "== leonida.exe run" "and then the game runs"
+ok "$(grep -c '^MANDY_GAME_DIR=' "$H/mandy.conf" 2>/dev/null)" 1 "the folder is kept"
+start
+ok "$(grep -c 'choose folder' "$A/asked")" 0 "the next start does not ask"
+has "$(cat "$A/said")" "== leonida.exe run" "and plays"
+rm "$H/mandy.conf"; start
+ok "$(cat "$A/said")" "" "somebody who gives up starts nothing"; ok "$CODE" 0 "and gets no error for it"
+mkdir -p "$A/empty"; start ANSWER="$A/empty/"
+has "$(cat "$A/asked")" "game_scarlett_master.exe" "a folder without the game: it is said"
+ok "$(cat "$H/mandy.conf" 2>/dev/null | grep -c MANDY_GAME_DIR)" 0 "and not kept"
+echo "MANDY_GAME_DIR=$G" > "$H/mandy.conf"; mv "$P/leonida.exe" "$P/away"; start
+has "$(cat "$A/asked")" "leonida.exe" "what is missing is said in a window"; ok "$(cat "$A/said")" "" "and nothing is started"
+mv "$P/away" "$P/leonida.exe"; start FAKE_EXIT=9
+has "$(cat "$A/asked")" "mandy.log" "a game that ends badly: the window names the log"
+
+echo "$n checks, $failed failed"; [ "$failed" = 0 ]

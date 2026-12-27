@@ -47,7 +47,8 @@ MANDY_GAME_DIR="/path/to/the game" MANDY_PROGRAM="/path/to/the folder with leoni
 
 Both can stand in `~/Library/Application Support/Mandy/mandy.conf`, a line `NAME=value` each, as can any `LEONIDA_*`. Saves, cache, logs and the Wine prefix are in
 the same folder. It looks first whether Wine, D3DMetal, Microsoft's `d3dcompiler_47.dll`, the game and the program are there and names all that is not (`mandy.sh check` does only
-that). `tools/macos/tests/mandy-sh.sh` tests it with a made-up Wine.
+that). `tools/macos/make-app.sh --program "/path/to/the folder with leonida.exe"` makes `target/macos/Mandy.app` of it, for a double click: it asks once where the game is and says
+in a window what is missing. It is for the Mac it was made on. `tools/macos/tests/mandy-sh.sh` and `make-app.sh` test both with a made-up Wine.
 
 ## What is other there
 

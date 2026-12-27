@@ -1,0 +1,64 @@
+#!/bin/bash
+# Makes Mandy.app, for a double click: it asks once where the game is, says in a window what is missing, and starts mandy.sh.
+#   make-app.sh --program <the folder with leonida.exe and native/> [--wine <wine>] [<where>/Mandy.app]     (else target/macos/Mandy.app)
+# The app names both and has neither in it, nor anything of Apple's, Microsoft's or the game's: it is for the Mac it was made on. mandy.conf goes before them.
+set -e
+HERE="$(cd "$(dirname "$0")" && pwd)"; ROOT="$(cd "$HERE/../.." && pwd)"
+program=; wine="$ROOT/target/wine-cx/bin/wine"; app="$ROOT/target/macos/Mandy.app"
+while [ $# -gt 0 ]; do
+  case "$1" in --program) program="$2"; shift 2;; --wine) wine="$2"; shift 2;; *) app="$1"; shift;; esac
+done
+[ -f "$program/leonida.exe" ] || { echo "make-app.sh: --program names no folder with leonida.exe" >&2; exit 2; }
+version=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$ROOT/launcher/src-tauri/tauri.conf.json" | head -1)
+
+rm -rf "$app"; mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp "$HERE/mandy.sh" "$app/Contents/Resources/mandy.sh"
+printf 'MANDY_PROGRAM=%s\nWINE=%s\n' "$(cd "$program" && pwd)" "$wine" > "$app/Contents/Resources/made-for"
+
+set="$(mktemp -d)/Mandy.iconset"; mkdir "$set"
+for s in 16 32 128 256 512; do
+  sips -z $s $s "$ROOT/launcher/src-tauri/icons/icon.png" --out "$set/icon_${s}x$s.png" > /dev/null
+  sips -z $((2 * s)) $((2 * s)) "$ROOT/launcher/src-tauri/icons/icon.png" --out "$set/icon_${s}x$s@2x.png" > /dev/null
+done
+iconutil -c icns "$set" -o "$app/Contents/Resources/Mandy.icns"; rm -r "$(dirname "$set")"
+
+cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>Mandy</string>
+  <key>CFBundleIdentifier</key><string>app.mandy.mac</string>
+  <key>CFBundleExecutable</key><string>Mandy</string>
+  <key>CFBundleIconFile</key><string>Mandy</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>LSMinimumSystemVersion</key><string>26.0</string>
+  <key>LSUIElement</key><true/>
+</dict></plist>
+PLIST
+
+# (No icon of its own in the Dock while it runs, LSUIElement: the game's window has one.)
+cat > "$app/Contents/MacOS/Mandy" <<'APP'
+#!/bin/bash
+HERE="$(cd "$(dirname "$0")/../Resources" && pwd)"
+export MANDY_HOME="${MANDY_HOME:-$HOME/Library/Application Support/Mandy}"
+conf="$MANDY_HOME/mandy.conf"; mkdir -p "$MANDY_HOME"
+# (What is told goes in as an argument: nothing of a path is taken for AppleScript.)
+tell() { osascript -e 'on run what' -e 'display dialog (item 1 of what) with title "Mandy" buttons {"OK"} default button 1 with icon caution' -e 'end run' "$1" > /dev/null 2>&1; }
+while IFS= read -r line; do
+  name="${line%%=*}"
+  [ -n "${!name}" ] || grep -q "^$name=" "$conf" 2>/dev/null || export "$name=${line#*=}"
+done < "$HERE/made-for"
+if [ -z "$MANDY_GAME_DIR" ] && ! grep -q '^MANDY_GAME_DIR=' "$conf" 2>/dev/null; then
+  at=$(osascript -e 'POSIX path of (choose folder with prompt "Where is your copy of the game? (The folder with game_scarlett_master.exe)")' 2>/dev/null) || exit 0
+  at="${at%/}"
+  [ -f "$at/game_scarlett_master.exe" ] || { tell "There is no game_scarlett_master.exe in $at."; exit 2; }
+  echo "MANDY_GAME_DIR=$at" >> "$conf"
+fi
+said=$(bash "$HERE/mandy.sh" check 2>&1) || { tell "$said"; exit 2; }
+said=$(bash "$HERE/mandy.sh" play 2>&1); code=$?
+[ $code = 0 ] || tell "$said"
+exit $code
+APP
+chmod +x "$app/Contents/MacOS/Mandy"
+echo "$app"
