@@ -604,6 +604,9 @@ pub(crate) fn ensure_game_closed(dir: &Path) -> Result<()> {
 /// How long GitHub's API is left alone after it refused a request ([`RateLimited`]).
 const RATE_LIMIT_HOLD: Duration = Duration::from_secs(15 * 60);
 
+/// How long "nothing newer" holds: a launcher left open is told of a release that came out meanwhile.
+const NOTHING_NEWER_HOLD: Duration = Duration::from_secs(5 * 60);
+
 /// Where the lines about what the hosts say go: launcher.log ([`log_line`]).
 pub(crate) type Log<'a> = &'a dyn Fn(&str);
 
@@ -615,12 +618,12 @@ pub(crate) struct Checked {
 }
 
 /// What the check found, kept so that one launch asks each host once: the start's check, a click on the version and the
-/// install share it. A check that failed is not kept; GitHub's refusal is, for [`RATE_LIMIT_HOLD`]: the forge is still
+/// install share it. That there is nothing newer is kept for [`NOTHING_NEWER_HOLD`] only. A check that failed is not kept; GitHub's refusal is, for [`RATE_LIMIT_HOLD`]: the forge is still
 /// asked meanwhile.
 pub(crate) struct LaunchCheck(Mutex<Kept>);
 
 struct Kept {
-    checked: Option<Checked>,
+    checked: Option<(Instant, Checked)>,
     refused: Option<Instant>,
 }
 
@@ -642,7 +645,9 @@ impl LaunchCheck {
         log: Log<'_>,
     ) -> Result<Checked> {
         let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(checked) = &kept.checked {
+        if let Some((at, checked)) = &kept.checked
+            && (checked.offer.is_some() || at.elapsed() < NOTHING_NEWER_HOLD)
+        {
             return Ok(checked.clone());
         }
         let book = std::thread::spawn(book);
@@ -656,7 +661,7 @@ impl LaunchCheck {
         };
         let book = book.join().unwrap_or_else(|_| last.clone());
         let checked = check_with(fetch, &Sides { forge, github }.after(&book), &book, log)?;
-        kept.checked = Some(checked.clone());
+        kept.checked = Some((Instant::now(), checked.clone()));
         Ok(checked)
     }
 
@@ -3008,6 +3013,22 @@ pub(crate) mod tests {
         assert!(check.check(&fake, &Known::default(), Known::default, &silent).unwrap().offer.is_some(), "back on line: a click checks again");
     }
 
+    /// A launcher that stayed open since before a release: it said "up to date" until it was started again.
+    #[test]
+    fn a_launcher_left_open_finds_a_release_that_comes_out() {
+        let check = LaunchCheck::new();
+        let none = Table::new().publishes(Host::Forge, CURRENT_VERSION, ZIP).publishes(Host::GitHub, CURRENT_VERSION, ZIP);
+        let new = Table::new().publishes(Host::Forge, "99.0.0", ZIP).publishes(Host::GitHub, "99.0.0", ZIP);
+        let ask = |fake: &Table| check.check(fake, &Known::default(), Known::default, &|_| {}).unwrap().offer;
+        assert!(ask(&none).is_none());
+        assert!(ask(&new).is_none(), "asked a moment ago");
+        let Some(before) = Instant::now().checked_sub(NOTHING_NEWER_HOLD) else { return };
+        check.0.lock().unwrap().checked.as_mut().unwrap().0 = before;
+        assert_eq!(ask(&new).unwrap().version, "99.0.0");
+        check.0.lock().unwrap().checked.as_mut().unwrap().0 = before;
+        assert!(ask(&none).is_some(), "an update that was found stays on offer");
+    }
+
     /// GitHub's API is left alone for a while after a refusal, and the forge goes on being asked meanwhile.
     #[test]
     fn a_refusal_of_github_is_kept_and_does_not_hold_the_forge() {
@@ -3537,6 +3558,11 @@ pub(crate) mod tests {
             assert_eq!(allowed_release_entry(&shipped), Some(PathBuf::from(&shipped)), "{shipped}");
         }
         assert!(of_native.contains("$entries[\"scripts/$file\"]"), "where every launcher takes them");
+        let linux = include_str!("../../scripts/make-release-linux.sh");
+        let of_linux = linux.lines().find(|line| line.contains("\"scripts/native/$file\"")).expect("there on Linux, too");
+        for file in crate::native_engine::FILES {
+            assert!(of_linux.contains(&format!(" {}", file.trim_start_matches("native/"))), "{file}");
+        }
         assert_eq!(of_native.matches("'native/").count(), crate::native_engine::FILES.len());
         for other in ["native/another.dll", "native/D3D12/d3d12SDKLayers.dll", "native/program/render.pack", "native/x/leonida-native.exe", "native"] {
             assert_eq!(allowed_release_entry(other), None, "{other}");

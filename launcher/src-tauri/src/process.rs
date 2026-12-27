@@ -60,6 +60,8 @@ struct Status {
     played_secs: Option<u64>,
     /// PLAY only, set when it failed: the mods the game had loaded, for the interface to say to try without them.
     mods: Vec<String>,
+    /// PLAY only, set when it crashed: the mod whose code is among the calls it stopped in ([`mod_at_fault`]).
+    mod_at_fault: Option<String>,
     /// It ended on something the team can look into ([`Runner::crash`]): the interface offers to send a report.
     reportable: bool,
     /// What the game itself gave up with ([`last_words`]), for the interface to show before any general sentence.
@@ -134,6 +136,15 @@ struct Active {
     asked: Option<Asked>,
     /// With the native engine, whose game is a program below leonida.exe.
     family: Option<closing::Family>,
+    /// Linux: what asks the game to close ([`closing::askers`]), until it is used.
+    #[cfg(target_os = "linux")]
+    askers: Vec<Command>,
+    /// Linux: the native engine is asked for, which takes longer.
+    #[cfg(target_os = "linux")]
+    asks_native: bool,
+    /// Linux: it reached no window of the game, which has to be ended.
+    #[cfg(target_os = "linux")]
+    nobody: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A game that was asked to close.
@@ -145,9 +156,14 @@ struct Asked {
 }
 
 impl Active {
-    /// Ends the game that was asked to close and did not in time: the time it had, when it did so.
+    /// Ends the game that was asked to close and did not in time: the time it had, when it did so. (On Linux also one that
+    /// could not be asked, of which nothing is told.)
     fn end_if_late(&mut self, now: Instant) -> Result<Option<Duration>> {
-        let Some(asked) = self.asked.filter(|asked| now.saturating_duration_since(asked.at) >= asked.within) else {
+        #[cfg(target_os = "linux")]
+        let nobody = self.nobody.load(std::sync::atomic::Ordering::Acquire);
+        #[cfg(not(target_os = "linux"))]
+        let nobody = false;
+        let Some(asked) = self.asked.filter(|asked| nobody || now.saturating_duration_since(asked.at) >= asked.within) else {
             return Ok(None);
         };
         self.asked = None;
@@ -157,8 +173,9 @@ impl Active {
             if let Some(family) = &self.family {
                 family.end();
             }
-            child.kill().context("Stopping leonida.exe")?;
-            return Ok(Some(asked.within));
+            end_child(child)?;
+            // (One that nobody could ask had no time to use.)
+            return Ok((!nobody).then_some(asked.within));
         }
         Ok(None)
     }
@@ -715,6 +732,15 @@ fn wrap_prepared(
     )
 }
 
+/// Ends the game, or whatever else runs, at once. On Linux the child is a wrapper, and what it started goes with it.
+fn end_child(child: &mut Child) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    crate::linux::kill_process_group(child);
+    #[cfg(not(target_os = "linux"))]
+    child.kill().context("Stopping leonida.exe")?;
+    Ok(())
+}
+
 /// Stops a question asked of leonida.exe. On Linux the child is a wrapper with Wine and leonida.exe behind it, and all of
 /// it is stopped, so that nothing is written after the answer was given up: Proton, Wine and `gamemoderun` keep them in
 /// the wrapper's process group, and `umu-run`, which gives them a session of their own, passes the signal on to them.
@@ -828,6 +854,18 @@ pub fn fg_tools(config: &Config, root: &Path, base: &Path) -> Result<Option<serd
         return Ok(None);
     }
     Ok(parse_fg_tools(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// The displays as Wine names them for the game (`leonida.exe displays`). None when this leonida.exe has no such command,
+/// or did not answer.
+#[cfg(target_os = "linux")]
+pub fn wines_displays(config: &Config, root: &Path, base: &Path) -> Result<Option<serde_json::Value>> {
+    let mut child = wrap_prepared(&question_env(config, root)?, config, base, root, &["displays".into()], false)?;
+    let Some(out) = output_within(&mut child, ASK_LIMIT).context("Starting leonida.exe displays")? else {
+        return Ok(None);
+    };
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    Ok(text.lines().rev().filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok()).find(|said| said.is_array()))
 }
 
 /// `leonida.exe recommend <game exe>`: the settings that work best on this PC beside what is set now (JSON), with
@@ -1422,6 +1460,9 @@ struct RunReport {
     fault: Vec<String>,
     /// The calls under that fault (`  #0  <module>+<offset>`).
     frames: Vec<String>,
+    /// The last exception the game told of while it went on (`leonida: first-chance exception <code> …`), with the calls
+    /// under it: some crashes end the process right there, and nothing else says where.
+    chance: Option<(String, Vec<String>)>,
     /// Why the graphics card was lost, when the game said it (`device_removed.rs`).
     removed: Option<String>,
     /// By how much the card's clocks were raised, as the game said last.
@@ -1461,6 +1502,12 @@ fn whole_code(code: i32, fault: Option<&str>, card_lost: bool) -> i32 {
         .map_or(code, |whole| whole as i32)
 }
 
+/// Whether a process that ended with `own` ended with the exception `code` (`0xc0000005`). Wine keeps eight bits of it.
+fn is_code(own: i32, code: &str) -> bool {
+    let kept = if cfg!(windows) { u32::MAX } else { 0xff };
+    u32::from_str_radix(code.trim_start_matches("0x"), 16).is_ok_and(|code| code & kept == own as u32 & kept)
+}
+
 impl RunReport {
     /// The run's exit code, as Windows gives it.
     fn code(&self) -> Option<i32> {
@@ -1474,6 +1521,15 @@ impl RunReport {
     }
 
     /// What a report to the team calls the way this run of `kind` ended; `None` when it ended well.
+    /// The calls the run ended in: those of its fault, else those of the last exception it told of, when the process ended
+    /// with that very code.
+    fn last_calls(&self) -> &[String] {
+        match &self.chance {
+            Some((code, calls)) if self.frames.is_empty() && self.code().is_some_and(|own| is_code(own, code)) => calls,
+            _ => &self.frames,
+        }
+    }
+
     fn crash(&self, kind: Kind) -> Option<Crash> {
         if self.exit.success() {
             return None;
@@ -1792,9 +1848,14 @@ impl Runner {
                     family.end();
                 }
                 #[cfg(target_os = "linux")]
-                crate::linux::kill_process_group(child);
-                #[cfg(not(target_os = "linux"))]
-                child.kill().context("Stopping leonida.exe")?;
+                if !active.askers.is_empty() {
+                    closing::ask_through(std::mem::take(&mut active.askers), Arc::clone(&active.nobody));
+                    let within =
+                        if active.asks_native { closing::LINUX_NATIVE_CLOSES_WITHIN } else { closing::LINUX_CLOSES_WITHIN };
+                    active.asked = Some(Asked { at: Instant::now(), within });
+                    return Ok(());
+                }
+                end_child(child)?;
             }
         }
         Ok(())
@@ -1862,6 +1923,7 @@ impl Runner {
                 reason: None,
                 played_secs: None,
                 mods: Vec::new(),
+                mod_at_fault: None,
                 reportable: false,
                 said: None,
                 unmade_why: None,
@@ -1921,7 +1983,12 @@ impl Runner {
             let crash = result.as_ref().ok().filter(|_| !active.cancelled).and_then(|report| report.crash(kind));
             output.status.reportable = crash.is_some();
             *runner.crash.lock().unwrap() = crash;
-            let message = run_end(
+            // (The game ended: its mods' files are looked at now, not while it played.)
+            let at_fault = result.as_ref().ok().filter(|report| !active.cancelled && kind == Kind::Play && !report.exit.success()).and_then(|report| {
+                let mods = crate::mods::mods_dir(config.paths.leonida_exe.parent()?);
+                mod_at_fault(report.last_calls(), &report.mods, &mods)
+            });
+            let mut message = run_end(
                 kind,
                 active.cancelled,
                 result,
@@ -1931,10 +1998,15 @@ impl Runner {
                 &config.paths.data_dir,
             );
             output.status.played_secs = output.taken.played_secs(Instant::now());
+            if let Some(name) = &at_fault {
+                // The general advice (the pagefile, frame generation) is not for a mod's crash.
+                message = at_fault_note(name);
+            }
             output.note(&message);
-            if let Some(note) = mods_note(&output.status.mods) {
+            if let Some(note) = mods_note(&output.status.mods).filter(|_| at_fault.is_none()) {
                 output.note(&note);
             }
+            output.status.mod_at_fault = at_fault;
             output.record_time(false);
             output.message(message);
             *active = Active::default();
@@ -1998,6 +2070,12 @@ impl Runner {
         let mut first = wrap_prepared(&first, config, base, root, &[], diagnostic)?;
         #[cfg(target_os = "linux")]
         first.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(target_os = "linux")]
+        if kind == Kind::Play {
+            let mut active = self.active.lock().unwrap();
+            active.asks_native = native_engine::chosen(config);
+            active.askers = closing::askers(config, base, root, native_engine::chosen(config));
+        }
         let report = self.execute(first, output)?;
         #[cfg(windows)]
         if kind == Kind::Profile
@@ -2067,6 +2145,7 @@ impl Runner {
         let mut panic_said: Option<String> = None;
         let mut fault: Vec<String> = Vec::new();
         let mut frames: Vec<String> = Vec::new();
+        let mut chance: Option<(String, Vec<String>)> = None;
         // The first line on a lost card, then the one right after it.
         let mut card: Option<(String, Option<String>)> = None;
         let mut raised_clocks: Option<String> = None;
@@ -2137,8 +2216,14 @@ impl Runner {
                 if lower.contains("card clocks ") {
                     raised_clocks = device_removed::raised_clocks(&line.text);
                 }
-                if !fault.is_empty() && frames.len() < 40 && lower.trim_start().starts_with('#') {
-                    frames.push(line.text.trim().to_owned());
+                if let Some(code) = first_chance(&lower) {
+                    chance = Some((code.to_owned(), Vec::new()));
+                }
+                if lower.trim_start().starts_with('#') {
+                    let calls = if fault.is_empty() { chance.as_mut().map(|(_, calls)| calls) } else { Some(&mut frames) };
+                    if let Some(calls) = calls.filter(|calls| calls.len() < 40) {
+                        calls.push(line.text.trim().to_owned());
+                    }
                 }
                 if let Some(name) = loaded_mod(&line.text)
                     && mods.len() < 6
@@ -2219,6 +2304,7 @@ impl Runner {
             panic,
             panic_said,
             fault,
+            chance,
             frames,
             card_lost: card.is_some(),
             removed: card.and_then(|(line, next)| device_removed::reason(&line, next.as_deref())),
@@ -2344,6 +2430,62 @@ fn loaded_mod(line: &str) -> Option<&str> {
 fn mods_note(mods: &[String]) -> Option<String> {
     (!mods.is_empty())
         .then(|| format!("Mods were loaded ({}): try once without them first, a mod can cause this.", mods.join(", ")))
+}
+
+/// The code in the game's line `leonida: first-chance exception <code> at <place> …`, `line` being in lower case. Not in
+/// the lines that only count one more at the same place: no calls come under these.
+fn first_chance(line: &str) -> Option<&str> {
+    let (code, rest) = line.split_once("leonida: first-chance exception ")?.1.split_once(' ')?;
+    (!rest.contains(" times; only the first ")).then_some(code)
+}
+
+/// The mod whose file is among `calls` (`#3  <module>+<offset>`), the nearest to the crash first: a file of the mods
+/// folder, by its name in the calls. Some mods run from a copy of their file, in a folder of their own. `loaded` are the
+/// names the game gave them.
+fn mod_at_fault(calls: &[String], loaded: &[String], mods: &Path) -> Option<String> {
+    let modules: Vec<String> = calls
+        .iter()
+        .filter_map(|call| Some(call.trim_start().strip_prefix('#')?.split_once(' ')?.1.trim().rsplit_once('+')?.0.to_ascii_lowercase()))
+        .collect();
+    if modules.is_empty() {
+        return None;
+    }
+    let mut found: Vec<(usize, PathBuf)> = Vec::new();
+    let mut folders = vec![(mods.to_owned(), 0)];
+    // (A mods folder may hold thousands of files: what is beyond is not looked at.)
+    let mut left = 20_000;
+    while let Some((folder, depth)) = folders.pop() {
+        for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+            left -= 1;
+            if left == 0 {
+                folders.clear();
+                break;
+            }
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() && depth < 4 {
+                folders.push((entry.path(), depth + 1));
+            } else if kind.is_file() {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if let Some(at) = modules.iter().position(|module| *module == name) {
+                    found.push((at, entry.path()));
+                }
+            }
+        }
+    }
+    let (_, file) = found.into_iter().min()?;
+    let inside = file.strip_prefix(mods).ok()?;
+    let first = Path::new(inside.components().next()?.as_os_str());
+    let named = |name: &str| loaded.iter().find(|mod_name| mod_name.eq_ignore_ascii_case(name)).cloned();
+    let stem = |path: &Path| path.file_stem().map(|stem| stem.to_string_lossy().chars().take(40).collect::<String>());
+    // Its own name when the game gave it one, else its folder's, else the file's.
+    let own = stem(inside)?;
+    named(&own).or_else(|| named(&first.to_string_lossy())).or_else(|| stem(first))
+}
+
+/// The Console's line on a crash with a mod's code among the calls. It may only have been on the way there: a mod can sit
+/// between the game and its own functions. So it says where to begin, not that the mod is the cause.
+fn at_fault_note(name: &str) -> String {
+    format!("The game stopped in the middle of a call of the mod {name}: turn it off on the Mods page first, then play again.")
 }
 
 /// The mods to name for a failed run: PLAY's, unless the card cannot run the game at all.
@@ -2695,6 +2837,40 @@ mod tests {
         assert!(said.starts_with("Mods were loaded (one, two)"), "{said}");
     }
 
+    #[test]
+    fn a_crash_in_a_mods_code_names_that_mod() {
+        let temp = tempfile::tempdir().unwrap();
+        let mods = temp.path().join("mods");
+        fs::create_dir_all(mods.join("one").join("live")).unwrap();
+        for file in ["one.dll", "two.asi", "one/live/core-12-1.dll", "one/notes.txt"] {
+            fs::write(mods.join(file), "").unwrap();
+        }
+        let loaded = ["One".to_owned(), "two".to_owned()];
+        let calls = |of: &[&str]| of.iter().enumerate().map(|(n, module)| format!("#{n}  {module}+0x1a2b")).collect::<Vec<_>>();
+        let named = |of: &[&str]| mod_at_fault(&calls(of), &loaded, &mods);
+        assert_eq!(named(&["leonida-image-1.dll", "core-12-1.dll", "two.asi"]).as_deref(), Some("One"), "a copy in its own folder");
+        assert_eq!(named(&["leonida-image-1.dll", "TWO.asi", "core-12-1.dll"]).as_deref(), Some("two"), "the nearest");
+        assert_eq!(named(&["leonida-image-1.dll", "nvwgf2umx.dll", "0x7ff9e86c0043"]), None);
+        assert_eq!(named(&[]), None);
+        assert_eq!(mod_at_fault(&calls(&["two.asi"]), &[], &mods).as_deref(), Some("two"), "not among the names the game gave");
+        assert_eq!(mod_at_fault(&calls(&["two.asi"]), &loaded, &temp.path().join("none")), None);
+    }
+
+    /// As a player's log had it: the process ended at an exception it told of while it went on, and no line says
+    /// "unhandled". An exception with another code than the end's is not where it ended.
+    #[test]
+    fn the_last_exception_tells_where_a_run_ended_when_nothing_else_does() {
+        assert_eq!(first_chance("leonida: first-chance exception 0xc0000005 at a.dll+0x1 (read 0x248: nothing mapped there)"), Some("0xc0000005"));
+        assert_eq!(first_chance("leonida: first-chance exception 0xc0000005 at a.dll+0x1 seen 8 times; only the first 3 were reported in full"), None);
+        assert_eq!(first_chance("leonida: unhandled exception 0xc0000005 at a.dll+0x1"), None);
+        let calls = vec!["#0  a.dll+0x1".to_owned()];
+        let chance = |code: &str| Some((code.to_owned(), calls.clone()));
+        assert_eq!(RunReport { chance: chance("0xc0000005"), ..exited(0xC000_0005) }.last_calls(), calls);
+        assert!(RunReport { chance: chance("0x80000003"), ..exited(0xC000_0005) }.last_calls().is_empty());
+        let own = vec!["#0  b.dll+0x2".to_owned()];
+        assert_eq!(RunReport { frames: own.clone(), chance: chance("0xc0000005"), ..exited(0xC000_0005) }.last_calls(), own);
+    }
+
     /// 0xC0000409 is a fail-fast: the process ended itself at once (`__fastfail`: a stack buffer check, `abort`, a
     /// panic that cannot unwind). Running out of video or virtual memory and the integrated GPU are common causes, not
     /// the only ones: the reason the interface words is the code's own ("fail_fast"), not a certain "out of memory",
@@ -2730,6 +2906,7 @@ mod tests {
             reason: None,
             played_secs: None,
             mods: Vec::new(),
+            mod_at_fault: None,
             reportable: false,
             said: None,
             unmade_why: None,
@@ -2799,7 +2976,7 @@ mod tests {
         let runner = Runner::default();
         let within = closing::NATIVE_CLOSES_WITHIN;
         *runner.active.lock().unwrap() =
-            Active { kind: Some(Kind::Play), child: Some(child), cancelled: true, asked: Some(Asked { at: asked, within }), family: None };
+            Active { kind: Some(Kind::Play), child: Some(child), cancelled: true, asked: Some(Asked { at: asked, within }), ..Active::default() };
         // A second stop does not cut it short.
         runner.stop().unwrap();
         let mut active = runner.active.lock().unwrap();
@@ -2809,6 +2986,41 @@ mod tests {
         assert!(!active.child.as_mut().unwrap().wait().unwrap().success());
         // Once is enough; and nothing is late where nothing was asked.
         assert_eq!(active.end_if_late(asked + within * 2).unwrap(), None);
+    }
+
+    /// The game asked through Proton: it has its time when the message reached it, and is ended at once when none did.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_on_linux_asks_first_and_ends_what_nobody_could_ask() {
+        let runs: [(&[&str], bool); 5] =
+            [(&["true"], true), (&["false"], false), (&["/nowhere/umu-run"], false), (&["false", "true"], true), (&["false", "false"], false)];
+        for (askers, reached) in runs {
+            let runner = Runner::default();
+            *runner.active.lock().unwrap() = Active {
+                kind: Some(Kind::Play),
+                child: Some(sleeper(30).stdout(Stdio::null()).spawn().unwrap()),
+                askers: askers.iter().map(Command::new).collect(),
+                ..Active::default()
+            };
+            let start = Instant::now();
+            runner.stop().unwrap();
+            // (A second one neither asks again nor cuts it short.)
+            runner.stop().unwrap();
+            assert!(start.elapsed() < Duration::from_secs(1), "the window does not wait for the answer");
+            if reached {
+                thread::sleep(Duration::from_millis(500));
+                let mut active = runner.active.lock().unwrap();
+                assert_eq!(active.end_if_late(Instant::now()).unwrap(), None);
+                assert!(active.child.as_mut().unwrap().try_wait().unwrap().is_none(), "it is still at work");
+                let late = start + closing::LINUX_CLOSES_WITHIN + Duration::from_secs(1);
+                assert_eq!(active.end_if_late(late).unwrap(), Some(closing::LINUX_CLOSES_WITHIN));
+                active.child.as_mut().unwrap().wait().unwrap();
+            } else {
+                runner.stop_and_wait();
+                runner.active.lock().unwrap().child.as_mut().unwrap().wait().unwrap();
+                assert!(start.elapsed() < Duration::from_secs(5), "{askers:?}: {:?}", start.elapsed());
+            }
+        }
     }
 
     /// The game of the native engine is a program below leonida.exe: none of them goes on alone with the player's saves.
@@ -3070,6 +3282,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 reason: None,
                 played_secs: None,
                 mods: Vec::new(),
+                mod_at_fault: None,
                 reportable: false,
                 said: None,
                 unmade_why: None,
@@ -3103,6 +3316,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             reason: None,
             played_secs: None,
             mods: Vec::new(),
+            mod_at_fault: None,
             reportable: false,
             said: None,
             unmade_why: None,
@@ -3599,7 +3813,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let exit = std::os::windows::process::ExitStatusExt::from_raw(code);
         #[cfg(unix)]
         let exit = std::os::unix::process::ExitStatusExt::from_raw((code as i32) << 8);
-        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, panic_said: None, fault: Vec::new(), removed: None, raised_clocks: None, card_lost: false, frames: Vec::new(), error: None, causes: Vec::new(), mods: Vec::new(), vendor: None, native: None }
+        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, panic_said: None, fault: Vec::new(), removed: None, raised_clocks: None, card_lost: false, frames: Vec::new(), chance: None, error: None, causes: Vec::new(), mods: Vec::new(), vendor: None, native: None }
     }
 
     /// Wine keeps eight bits of a crash's code: what the game said before it ended tells which crash it was, and a
@@ -5114,6 +5328,7 @@ mod run_end_and_precompile_lines {
             panic_said: None,
             fault: Vec::new(),
             frames: Vec::new(),
+            chance: None,
             removed: None,
             raised_clocks: None,
             card_lost: false,
@@ -5137,6 +5352,7 @@ mod run_end_and_precompile_lines {
             reason: None,
             played_secs: None,
             mods: Vec::new(),
+            mod_at_fault: None,
             reportable: false,
             said: None,
             unmade_why: None,

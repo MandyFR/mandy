@@ -124,6 +124,13 @@ fn asked() -> Option<Generation> {
     Generation::WORDS.iter().find(|w| w.0 == word).map(|w| w.1)
 }
 
+static BLACKWELL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The host's card is an RTX 50. Known once the device is made ([`device_made`]).
+pub(crate) fn is_blackwell() -> bool {
+    BLACKWELL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The host device was made: what its card's generation has off is off from now on. Called once, before anything asks the
 /// translator what it does on this host.
 pub(crate) fn device_made(device: &ID3D12Device) {
@@ -143,6 +150,7 @@ pub(crate) fn device_made(device: &ID3D12Device) {
     if asked.is_some() || is_nvidia {
         tracing::info!(card = ?card, as_on = ?asked, "host device: NVIDIA generation");
     }
+    BLACKWELL.store(card == Some(Generation::Blackwell), std::sync::atomic::Ordering::Relaxed);
     apply(asked.or(card));
     // Always, and as the translator has them, not as the variables say: a process started by another has the variables of
     // that one, and sets nothing.

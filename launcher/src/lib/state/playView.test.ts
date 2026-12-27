@@ -323,6 +323,13 @@ describe('the crash notice text', () => {
     expect(crashBody(failed({ mods: [] }), false)).toBe('The graphics driver reset (0x887A0005).')
   })
 
+  test('the mod whose code it stopped in is the one named', () => {
+    const run = failed({ mods: ['one', 'two'], modAtFault: 'two', reason: 'access_violation' })
+    expect(crashBody(run, false)).toBe(
+      'Memory access error (0xC0000005). The game stopped in the middle of a call of the mod two: turn it off on the Mods page first, then play again.',
+    )
+  })
+
   test('what the game itself gave up with comes before any general sentence', () => {
     const said = 'the disk is full'
     for (const reason of ['other', 'unsupported_gpu'] as const)

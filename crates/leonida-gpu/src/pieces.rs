@@ -363,6 +363,11 @@ pub(crate) fn holds_freed() -> bool {
 type ListsEnd = Arc<AtomicU64>;
 const LISTS_LIVE: u64 = u64::MAX;
 
+/// The most bytes that wait for lists ([`holds_freed`]). A list the title recorded and never submits would keep all that is
+/// released after it (another port saw 20 GB so within a minute). Past the bound the oldest wait for the submissions
+/// running only, as they do on every other card.
+const HELD_MOST: u64 = 512 << 20;
+
 /// Lists some entry of `State::held` waited for have ended since [`State::settle`] last looked.
 static LISTS_ENDED: AtomicBool = AtomicBool::new(false);
 
@@ -413,7 +418,9 @@ struct State {
     by_object: crate::host::FastMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
     /// What waits for lists first ([`holds_freed`]), in the order of the releases: then it rests, as of the end of its lists.
-    held: VecDeque<(ListsEnd, Rest)>,
+    held: VecDeque<(ListsEnd, Rest, u64)>,
+    /// The bytes of all of them.
+    held_bytes: u64,
     /// Copies waiting for the next submission, and their bytes.
     copies: Vec<crate::host::CopyUp>,
     queued: u64,
@@ -464,6 +471,9 @@ fn slot_address(slot: u32) -> u64 {
     RANGE[0].load(Relaxed) + u64::from(slot) * LARGE
 }
 
+// Piece address, generation, source, byte count and destination offset.
+type Refills = Vec<(u64, u64, usize, usize, u64)>;
+
 impl State {
     /// The piece holding `address`.
     fn at(&self, address: u64) -> Option<(&u64, &Piece)> {
@@ -479,6 +489,38 @@ impl State {
         }
         found.sort_unstable();
         found.dedup();
+        found
+    }
+
+    /// Snapshot the uploads for a nonempty vertex fill before releasing the lock.
+    fn refills(&mut self, a: usize, b: usize) -> Refills {
+        let mut found = Refills::new();
+        if a >= b {
+            return found;
+        }
+        let first = a / REACH;
+        for part in first..=(b - 1) / REACH {
+            let Some(there) = self.by_system.get(&part) else { continue };
+            for &address in there {
+                let Some(p) = self.pieces.get_mut(&address) else { continue };
+                // A piece is indexed on every page it touches. Handle it
+                // only on the first page shared with the fill.
+                if !p.meets(a, b) || (part != first && p.system / REACH < part) {
+                    continue;
+                }
+                #[cfg(feature = "diagnostics")]
+                if p.bound {
+                    add(FILLED_BOUND, 1);
+                    p.bound = false;
+                }
+                let from = a.max(p.system);
+                let to = b.min(p.system + p.used);
+                if to > from {
+                    found.push((address, p.id, from, to - from, (from - p.system) as u64));
+                }
+            }
+        }
+        found.sort_unstable_by_key(|entry| entry.0);
         found
     }
 
@@ -548,7 +590,8 @@ impl State {
     /// releases.
     fn rest_of_ended_lists(&mut self) {
         while let Some(end) = self.held.front().map(|h| h.0.load(Ordering::Acquire)).filter(|&end| end != LISTS_LIVE) {
-            let Some((_, rest)) = self.held.pop_front() else { break };
+            let Some((_, rest, bytes)) = self.held.pop_front() else { break };
+            self.held_bytes -= bytes;
             self.resting.push_back((end, rest));
         }
     }
@@ -699,7 +742,8 @@ impl State {
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
         if holds_freed() {
             // (Told here and now with no list live. In the order of the releases with those that wait.)
-            let end = self.hold(rest);
+            let end = self.hold(rest, p.len);
+            self.rest_past(HELD_MOST, crate::host::submissions().0);
             crate::descriptor::stage::after_live_lists(Box::new(move || lists_ended(&end, crate::host::submissions().0)));
             return;
         }
@@ -708,10 +752,30 @@ impl State {
     }
 
     /// `rest` waits for lists: where their end is told.
-    fn hold(&mut self, rest: Rest) -> ListsEnd {
+    fn hold(&mut self, rest: Rest, bytes: u64) -> ListsEnd {
         let end = ListsEnd::new(AtomicU64::new(LISTS_LIVE));
-        self.held.push_back((end.clone(), rest));
+        self.held.push_back((end.clone(), rest, bytes));
+        self.held_bytes += bytes;
         end
+    }
+
+    /// No more than `most` bytes wait for lists: the oldest past them rest for the submissions `started` by now.
+    fn rest_past(&mut self, most: u64, started: u64) {
+        if self.held_bytes <= most {
+            return;
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!("pieces: more than {} MB waited for lists that do not end: the oldest wait for the submissions running only", most >> 20);
+        });
+        while self.held_bytes > most {
+            let Some((end, rest, bytes)) = self.held.pop_front() else { break };
+            self.held_bytes -= bytes;
+            // (Its lists may have ended since: then for the submissions started by then.)
+            let end = end.load(Ordering::Acquire);
+            self.resting.push_back((if end == LISTS_LIVE { started } else { end }, rest));
+        }
+        NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
     }
 
     /// The piece of buffer object `object`, once its first bytes are queued.
@@ -1212,25 +1276,10 @@ pub(crate) fn filled(system: usize, len: usize) {
     if RANGE[1].load(Relaxed) == 0 || len == 0 {
         return;
     }
-    let found: Vec<(u64, u64, usize, usize, u64)> = {
+    let found = {
         let mut g = state();
         let Some(s) = g.as_mut() else { return };
-        let (a, b) = (system, system + len);
-        let meeting = s.meeting(a, b);
-        meeting
-            .into_iter()
-            .filter_map(|address| {
-                let p = s.pieces.get_mut(&address)?;
-                #[cfg(feature = "diagnostics")]
-                if p.bound {
-                    add(FILLED_BOUND, 1);
-                    p.bound = false;
-                }
-                let from = a.max(p.system);
-                let to = b.min(p.system + p.used);
-                (to > from).then(|| (address, p.id, from, to - from, (from - p.system) as u64))
-            })
-            .collect()
+        s.refills(system, system + len)
     };
     if found.is_empty() {
         add(FILLS_NO_PIECE, 1);
@@ -1358,7 +1407,7 @@ mod tests {
     #[test]
     fn a_held_space_rests_from_the_end_of_its_lists() {
         let mut s = State::default();
-        let ends = [1, 2].map(|unit| s.hold(Rest::Units(0, unit, 1, None)));
+        let ends = [1, 2].map(|unit| s.hold(Rest::Units(0, unit, 1, None), UNIT));
         s.rest_of_ended_lists();
         assert_eq!((s.held.len(), s.resting.len()), (2, 0));
         ends[1].store(7, Ordering::Release);
@@ -1368,6 +1417,45 @@ mod tests {
         s.rest_of_ended_lists();
         assert!(s.held.is_empty());
         assert_eq!(s.resting.iter().map(|r| r.0).collect::<Vec<_>>(), [5, 7]);
+        assert_eq!(s.held_bytes, 0);
+    }
+
+    /// A list that never ends keeps no more than so many bytes: the oldest go on without it, in their order.
+    #[test]
+    fn what_waits_for_lists_that_never_end_is_bounded() {
+        let mut s = State::default();
+        let ends = [1, 2, 3, 4].map(|unit| s.hold(Rest::Units(0, unit, 1, None), UNIT));
+        s.rest_past(4 * UNIT, 9);
+        assert_eq!((s.held.len(), s.resting.len()), (4, 0), "at the bound all wait");
+        ends[0].store(6, Ordering::Release);
+        s.rest_past(2 * UNIT, 9);
+        assert_eq!((s.held.len(), s.held_bytes), (2, 2 * UNIT));
+        assert_eq!(s.resting.iter().map(|r| r.0).collect::<Vec<_>>(), [6, 9]);
+        // Its lists end after all: nothing of it waits twice.
+        ends[1].store(12, Ordering::Release);
+        s.rest_of_ended_lists();
+        assert_eq!((s.held.len(), s.resting.len()), (2, 2));
+        ends[2].store(13, Ordering::Release);
+        s.rest_of_ended_lists();
+        assert_eq!((s.held_bytes, s.resting.len()), (UNIT, 3));
+    }
+
+    #[test]
+    fn refills_clip_crossing_pieces_once_in_address_order() {
+        let mut s = State::default();
+        insert(&mut s, 3 * UNIT, REACH - 4, 3 * REACH);
+        insert(&mut s, 2 * UNIT, 2 * REACH - 1, 5);
+        insert(&mut s, UNIT, 3 * REACH, 8);
+        insert(&mut s, 4 * UNIT, 2 * REACH, 0);
+        insert(&mut s, 5 * UNIT, 3 * REACH + 1, 1);
+        s.pieces.get_mut(&UNIT).unwrap().id = 7;
+        assert!(s.refills(REACH, REACH).is_empty());
+        let found = s.refills(REACH + 1, 3 * REACH + 1);
+        assert_eq!(&found[..], &[
+            (UNIT, 7, 3 * REACH, 1, 0),
+            (2 * UNIT, 2 * UNIT, 2 * REACH - 1, 5, 0),
+            (3 * UNIT, 3 * UNIT, REACH + 1, 2 * REACH, 5),
+        ]);
     }
 
     #[test]

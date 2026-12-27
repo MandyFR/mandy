@@ -11,6 +11,7 @@ mod child_guard;
 mod constant_room;
 mod copyback;
 mod dark_edges;
+mod detail_points;
 mod draw_records;
 #[cfg(windows)]
 mod drawn_first;
@@ -51,6 +52,7 @@ mod occlusion_stats;
 mod out;
 mod phasesample;
 mod phone_exposure;
+mod photo_flash;
 mod pool_take;
 mod raw_reflections;
 mod pause_entry;
@@ -66,6 +68,7 @@ mod run;
 mod script_end;
 mod shader;
 mod slot_pools;
+mod spare_jobs;
 mod stream_speed;
 mod subrender;
 mod reset_pass;
@@ -78,6 +81,7 @@ mod warm;
 mod water_order;
 mod weather;
 mod wide;
+mod title_fixes;
 mod world_light;
 mod ziplogs;
 
@@ -337,6 +341,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The displays `LEONIDA_DISPLAY` can name, as one line of JSON (what the launcher reads on Linux). Reads only.
+    Displays,
     /// NVIDIA's shader heap for the game, through a driver profile of Mandy's own ("Mandy (shader
     /// heap)"): 1 or 2 GiB instead of the driver's 512 MiB, against device losses (0x887A0005) with ray
     /// tracing. Without an option: what applies now (reads only). Writing needs an administrator prompt.
@@ -565,6 +571,10 @@ fn main() -> Result<()> {
         }
         Command::ZipLogs => ziplogs::run(),
         Command::FgTools { json } => mods::fg_tools_report(json),
+        Command::Displays => {
+            println!("{}", leonida_gpu::windowplace::listed());
+            Ok(())
+        }
         #[cfg(windows)]
         Command::NvProfile {
             mb,

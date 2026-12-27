@@ -395,6 +395,8 @@ export interface ModStatus {
   pending: boolean
   /** No longer offered: listed only where it is installed, to be removed (mods.rs `Mod::withdrawn`). */
   withdrawn?: boolean
+  /** What players met with this version (mods.rs `Mod::caution`). */
+  caution?: ModTexts | null
   state: ModState
   installedVersion: string | null
   /** The launcher's files of a changed install that are missing or no longer as written. */
@@ -773,6 +775,8 @@ export interface ProcessStatus {
   playedSecs: number | null
   /** PLAY only, when it failed: the mods the game had loaded. */
   mods?: string[]
+  /** PLAY only, when it crashed: the mod whose code is among the calls it stopped in. */
+  modAtFault?: string | null
   /** It ended on something the team can look into: a report on it can be sent. */
   reportable?: boolean
   /** What the game itself gave up with, in English (`gameSaid`). */
