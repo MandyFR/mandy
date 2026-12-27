@@ -12,14 +12,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 
-use crate::{address_book, live_count, settings, updater};
+use crate::{address_book, live_count, report, settings, updater};
 
 /// At the relay.
 const PATH: &str = "v1/followed";
+const BACK: &str = "v1/back";
 /// Beside the launcher's config.
 const FILE: &str = "my-reports.json";
 /// The last ones: the relay is asked for twenty at most.
@@ -75,6 +76,10 @@ pub struct Mine {
     pub answer: String,
     /// The team did something of it since the player last looked.
     pub news: bool,
+    /// What the relay knows this launcher by when the player writes back. Empty: sent by a launcher before that.
+    pub key: String,
+    /// What the player wrote back to [`Mine::answer`]: once to each.
+    pub back: String,
 }
 
 /// One writer of [`FILE`] at a time.
@@ -101,13 +106,18 @@ fn short(text: &str, most: usize) -> String {
     short
 }
 
+/// What tells one answer from the next, for the relay: how it begins.
+fn begins(answer: &str) -> String {
+    answer.trim().chars().take(200).collect()
+}
+
 /// Report `number` arrived: it is the newest.
-pub fn sent(base: &Path, number: u64, said: &str, crash: bool, now: u64) {
+pub fn sent(base: &Path, number: u64, key: &str, said: &str, crash: bool, now: u64) {
     let _one = KEPT.lock().unwrap_or_else(|e| e.into_inner());
     let mut mine = load(base);
     mine.retain(|report| report.number != number);
     let about = short(&said.split_whitespace().collect::<Vec<_>>().join(" "), MAX_WORDS);
-    mine.insert(0, Mine { number, sent_at: now, about, crash, ..Mine::default() });
+    mine.insert(0, Mine { number, sent_at: now, about, crash, key: key.to_owned(), ..Mine::default() });
     mine.truncate(MOST);
     // (Not kept: the player still has the number they were just shown.)
     let _ = save(base, &mine);
@@ -170,11 +180,72 @@ fn update(mine: &mut [Mine], told: &[Told]) -> bool {
         let answer = short(&told.answer.replace("\r\n", "\n"), MAX_SAID);
         let version = if is_version(&told.version) { told.version.clone() } else { String::new() };
         if (report.state, &report.version, &report.answer) != (state, &version, &answer) {
+            if report.answer != answer {
+                report.back.clear();
+            }
             (report.state, report.version, report.answer, report.news) = (state, version, answer, true);
             changed = true;
         }
     }
     changed
+}
+
+/// How the player's words to an answer went, for the window to word.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Back {
+    Sent,
+    /// This player sent several things already.
+    Many,
+    /// The team is further by now: it is fixed, or there is a newer answer.
+    Late,
+    Failed,
+    /// Nothing is sent from a development build.
+    Development,
+}
+
+/// Sends `said` to the team, under its `answer` to report `number`, as the player read it. Called for a press of Send, and by nothing else.
+pub fn back(base: &Path, number: u64, answer: &str, said: &str) -> Back {
+    if !live_count::released() {
+        return Back::Development;
+    }
+    let sent = address_book::relay(BACK).context("this launcher was built without a relay").and_then(|relay| write_back(&relay, base, number, answer, said));
+    sent.unwrap_or_else(|error| {
+        updater::log_line(base, &format!("The words to the team did not leave: {error:#}"));
+        Back::Failed
+    })
+}
+
+fn write_back(relay: &str, base: &Path, number: u64, to: &str, said: &str) -> Result<Back> {
+    ensure!(!cfg!(test) || relay.starts_with("http://127.0.0.1:"), "a test reached for {relay}");
+    let said = report::plain(said, report::MAX_SAID, true);
+    ensure!(!said.is_empty(), "nothing was written");
+    let key = load(base).into_iter().find(|report| report.number == number).map(|report| report.key).filter(|key| !key.is_empty());
+    let key = key.context("the report is not one of this launcher's")?;
+    let answer = Client::builder()
+        .connect_timeout(TIMEOUT)
+        .timeout(TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(updater::user_agent())
+        .build()?
+        .post(relay)
+        .header("Content-Type", "application/json")
+        .body(serde_json::to_vec(&serde_json::json!({ "number": number, "key": key, "to": begins(to), "said": said }))?)
+        .send()?;
+    match answer.status().as_u16() {
+        200 => {}
+        409 => return Ok(Back::Late),
+        429 => return Ok(Back::Many),
+        status => bail!("HTTP {status}"),
+    }
+    let _one = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut mine = load(base);
+    if let Some(report) = mine.iter_mut().find(|report| report.number == number) {
+        // (The team looks into it again, by the relay too: that is no news.)
+        (report.back, report.state) = (said, State::Looking);
+        let _ = save(base, &mine);
+    }
+    Ok(Back::Sent)
 }
 
 /// `2.2.2`: what the page says is a version's number, and nothing else.
@@ -213,13 +284,13 @@ mod tests {
     fn a_report_is_kept_with_the_start_of_its_words_and_twenty_of_them() {
         let base = tempfile::tempdir().unwrap();
         assert_eq!(mine(base.path(), true), []);
-        sent(base.path(), 16, " driving \n at night ", false, 5);
+        sent(base.path(), 16, "", " driving \n at night ", false, 5);
         assert_eq!(mine(base.path(), false), [Mine { number: 16, sent_at: 5, about: "driving at night".into(), ..Mine::default() }]);
-        sent(base.path(), 17, &"é".repeat(300), true, 6);
+        sent(base.path(), 17, "", &"é".repeat(300), true, 6);
         let now = mine(base.path(), false);
         assert_eq!((now[0].number, now[0].about.chars().count(), now[0].crash), (17, MAX_WORDS + 1, true));
         for number in 20..50 {
-            sent(base.path(), number, "", false, number);
+            sent(base.path(), number, "", "", false, number);
         }
         let now = mine(base.path(), false);
         assert_eq!((now.len(), now[0].number, now[MOST - 1].number), (MOST, 49, 30));
@@ -236,7 +307,7 @@ mod tests {
         // Nothing sent, nothing asked: the relay would be waiting for that question.
         asked(&last, base.path(), address, start);
         for number in [16, 17, 18] {
-            sent(base.path(), number, "x", false, 5);
+            sent(base.path(), number, "", "x", false, 5);
         }
         asked(&last, base.path(), address, start);
         let now = load(base.path());
@@ -259,7 +330,7 @@ mod tests {
     #[test]
     fn a_relay_that_is_away_or_says_something_else_changes_nothing() {
         let base = tempfile::tempdir().unwrap();
-        sent(base.path(), 16, "x", false, 5);
+        sent(base.path(), 16, "", "x", false, 5);
         let before = load(base.path());
         for answer in ["HTTP/1.1 503 Away\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(), ok("<html>"), ok(r#"{"reports":[{"number":-1}]}"#)] {
             let (address, server) = relay("/v1/followed", &[&answer]);
@@ -268,5 +339,40 @@ mod tests {
             assert_eq!(load(base.path()), before, "{answer}");
         }
         assert!(question("https://relay.example/v1/followed", "16").unwrap_err().to_string().starts_with("a test reached for"));
+    }
+
+    #[test]
+    fn words_to_an_answer_go_with_the_reports_key_and_stay_until_the_next_answer() {
+        let base = tempfile::tempdir().unwrap();
+        sent(base.path(), 16, "a-key", "x", false, 5);
+        sent(base.path(), 9, "", "of a launcher before", false, 4);
+        let answered = |answer: &str| vec![Told { number: 16, state: "answered".into(), version: String::new(), answer: answer.into() }];
+        let mut now = load(base.path());
+        assert!(update(&mut now, &answered("Without mods too?")));
+        now.iter_mut().for_each(|report| report.news = false);
+        save(base.path(), &now).unwrap();
+        let (address, server) = relay("/v1/back", &[&ok("{}")]);
+        assert_eq!(write_back(address, base.path(), 16, "Without mods too?", " Yes,\r\n`always` ").unwrap(), Back::Sent);
+        let asked = server.join().unwrap().remove(0);
+        assert!(asked.starts_with("POST /v1/back HTTP/1.1\r\n"), "{asked}");
+        let body: serde_json::Value = serde_json::from_str(asked.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body, serde_json::json!({ "number": 16, "key": "a-key", "to": "Without mods too?", "said": "Yes,\n'always'" }));
+        let of = |all: &[Mine]| all.iter().find(|r| r.number == 16).map(|r| (r.back.clone(), r.state, r.news)).unwrap();
+        let mut now = load(base.path());
+        assert_eq!(of(&now), ("Yes,\n'always'".into(), State::Looking, false));
+        // The same answer again changes nothing of it; a new one can be written back to.
+        let same = vec![Told { state: "looking".into(), ..answered("Without mods too?").remove(0) }];
+        assert!(!update(&mut now, &same));
+        assert!(update(&mut now, &answered("And with 2.2.2?")));
+        assert_eq!(of(&now), (String::new(), State::Answered, true));
+        // Nobody is asked without a key or words.
+        for (number, said) in [(9, "yes"), (3, "yes"), (16, " \n ")] {
+            assert!(write_back("http://127.0.0.1:1/v1/back", base.path(), number, "And with 2.2.2?", said).is_err());
+        }
+        for (status, expected) in [("409 Conflict", Back::Late), ("429 Many", Back::Many)] {
+            let (address, server) = relay("/v1/back", &[&format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")]);
+            assert_eq!(write_back(address, base.path(), 16, "And with 2.2.2?", "yes").unwrap(), expected);
+            server.join().unwrap();
+        }
     }
 }

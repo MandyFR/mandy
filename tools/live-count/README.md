@@ -85,6 +85,10 @@ The relay keeps, for a bug, its title, versions and number, and nothing of the r
 - `GET /v1/now`, open to all: `{ "playing": 31, "today": 185, "everyone": 185, "since": "2026-12-25", "days": [...] }`.
 - `GET /v1/followed?n=16,21`, open to all, twenty numbers at most: `{ "reports": [{ "number": 16, "state": "fixed", "version": "2.2.2", "answer": "..." }] }`,
   with `looking`, `dev`, `fixed` or `answered`. The launcher asks it for the reports it sent, and the forum says the same.
+- `POST /v1/back` with `{ "number": 16, "key": "...", "said": "..." }`: the player's words to our last answer (900 characters at
+  most). `key` came with the report's number (`{ "number": 16, "key": "..." }` answers `/v1/report`): nobody else can write under
+  it. They go into the bug's thread and the report's post, and it is `Looking into it` again. Once to each answer; `409` with no
+  answer yet, a second time, or where it is `Fixed`.
 - `GET /v1/counts` and `GET /v1/reports?since=<seconds>`, with `Authorization: Bearer <READ_KEY>`: what is behind the
   counts, with the refusals (`"refusals": { "refused": 12, "back": 3, "days": [["2026-12-26", 12, 3]] }`: in all, then
   refused and back for each of the last sixty days that had any), and the last reports read back from Discord.
