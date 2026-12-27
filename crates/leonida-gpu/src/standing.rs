@@ -235,8 +235,16 @@ fn wanted() -> bool {
     #[cfg(not(test))]
     {
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| asked(std::env::var_os("LEONIDA_CARD_MARKS").as_deref(), || crate::by_generation::is_blackwell() || crate::lostbefore::lately()))
+        *ON.get_or_init(|| asked(std::env::var_os("LEONIDA_CARD_MARKS").as_deref(), || {
+            by_itself(crate::by_generation::is_blackwell(), std::env::var_os("LEONIDA_D3D12_DRED").as_deref()) || crate::lostbefore::lately()
+        }))
     }
+}
+
+/// Whether an RTX 50 has the marks with no loss before: it has, but where `LEONIDA_D3D12_DRED` says to keep nothing.
+fn by_itself(rtx_50: bool, dred: Option<&std::ffi::OsStr>) -> bool {
+    let kept = dred.filter(|v| !v.to_string_lossy().trim().is_empty()).is_none_or(|v| leonida_core::switch::value_on("LEONIDA_D3D12_DRED", Some(v)));
+    rtx_50 && kept
 }
 
 /// `LEONIDA_CARD_MARKS`: on or off on any PC, or unset, where one of the last runs lost the card or on an RTX 50, whose
@@ -261,7 +269,7 @@ fn marks(list: &ID3D12GraphicsCommandList7) -> Option<&'static Marks> {
             match &made {
                 Ok(_) => tracing::info!(
                     "the card notes in which of the title's lists and at which program it is, for the report should it be \
-                     lost: on a PC whose last runs lost it, or with LEONIDA_CARD_MARKS=1 (0: it does not)"
+                     lost: on an RTX 50, on a PC whose last runs lost it, or with LEONIDA_CARD_MARKS=1 (0: it does not)"
                 ),
                 Err(e) => tracing::warn!(error = %e, "no memory for the card to note in which of the title's lists it is"),
             }
@@ -413,6 +421,13 @@ mod tests {
         assert!(asked(Some(OsStr::new(" ")), || true), "empty is unset");
         assert!(asked(Some(OsStr::new("1 ")), || panic!("the last runs do not matter")));
         assert!(!asked(Some(OsStr::new("0")), || panic!("nor here")));
+    }
+
+    #[test]
+    fn an_rtx_50_has_them_by_itself_but_where_nothing_is_to_be_kept() {
+        use std::ffi::OsStr;
+        assert!([None, Some(OsStr::new("")), Some(OsStr::new("1"))].iter().all(|&dred| by_itself(true, dred)));
+        assert!(!by_itself(true, Some(OsStr::new("0"))) && !by_itself(false, None));
     }
 
     #[test]
