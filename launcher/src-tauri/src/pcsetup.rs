@@ -1059,6 +1059,10 @@ pub fn run_checks(config: &Config, _root: &Path, base: &Path, console: &str, tex
     checks.push(check_runner(config));
     checks.push(check_d3dcompiler(config, base));
     checks.extend(check_linux_gpupref(&facts));
+    if let Some((vendor, device, _)) = crate::hardware::detect().ids() {
+        // (No version of Windows to ask for: Proton shows the game an older one, whatever the card can do.)
+        checks.extend(check_rebar(rebar::state(vendor, device, facts.vram_gb, None)));
+    }
     checks.push(check_game_files(&config.paths.game_dir, &config.launch.advanced));
     checks.push(check_linux_controllers(&procs));
     checks.extend(check_linux_overlays(&procs));
