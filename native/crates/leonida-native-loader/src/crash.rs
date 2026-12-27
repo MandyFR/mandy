@@ -921,11 +921,115 @@ pub(crate) fn within_limits() -> Option<WithinLimits> {
     })
 }
 
+/// Has everything ready that [`unwind_into`] asks of the loader, before a thread is stopped.
+pub(crate) fn before_walking() {
+    within_limits();
+    on_wine();
+}
+
+/// Whether we run under Wine (ntdll exports `wine_get_version`). Asked for once, as [`within_limits`].
+fn on_wine() -> bool {
+    static IT: OnceLock<bool> = OnceLock::new();
+    *IT.get_or_init(|| {
+        let name: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+        // SAFETY: plain lookups in a module that is always there.
+        unsafe { GetProcAddress(GetModuleHandleW(name.as_ptr()), c"wine_get_version".as_ptr().cast()).is_some() }
+    })
+}
+
+/// Whether unwinding this frame reads the stack within `low..high` alone. Wine's `RtlVirtualUnwind2` is given the limits and does not look at
+/// them, so this goes through the codes of the function as it does, and reads each place only after asking.
+///
+/// Where the frame register is not the function's any more (between the `pop` and the `ret` at its end) this can say no to a frame that is
+/// whole: the walk ends there, as it does wherever a stack makes no sense.
+fn stays_within(image: u64, pc: u64, entry: IMAGE_RUNTIME_FUNCTION_ENTRY, context: &mut CONTEXT, low: u64, high: u64) -> bool {
+    /// One function is described by a few of these, the last of them without a next.
+    const CHAINED: usize = 32;
+    let inside = |at: u64, bytes: u64| at >= low && at.checked_add(bytes).is_some_and(|end| end <= high);
+    let mut registers: [u64; 16] = std::array::from_fn(|n| *gpr(context, n as u8));
+    let mut rsp = registers[4];
+    let mut frame = rsp;
+    let (mut begin, mut about) = (entry.BeginAddress, unsafe { entry.Anonymous.UnwindData });
+    for _ in 0..CHAINED {
+        let at = image as usize + about as usize;
+        let Some([kind, prolog, count, register]) = diagnostic_bytes::<4>(at) else {
+            return false;
+        };
+        if !matches!(kind & 7, 1 | 2) {
+            // (It says so before it reads anything.)
+            return true;
+        }
+        let mut codes = [0u8; 2 * 256];
+        let codes = &mut codes[..2 * usize::from(count)];
+        if !codes.is_empty() && !diagnostic_read(at + 4, codes) {
+            return false;
+        }
+        if register & 15 != 0 {
+            frame = registers[usize::from(register & 15)].wrapping_sub(u64::from(register >> 4) * 16);
+        }
+        let done = pc.wrapping_sub(image + u64::from(begin));
+        let done = if done < u64::from(prolog) { done as u8 } else { u8::MAX };
+        let word = |i: usize| codes.get(2 * i..2 * i + 2).map_or(0, |b| u64::from(u16::from_le_bytes([b[0], b[1]])));
+        let mut i = 0;
+        while i < usize::from(count) {
+            let (when, code, info) = (codes[2 * i], codes[2 * i + 1] & 15, codes[2 * i + 1] >> 4);
+            let near = word(i + 1);
+            let far = near | word(i + 2) << 16;
+            let (size, saved) = match code {
+                1 => (2 + usize::from(info != 0), None),
+                4 => (2, Some((frame.wrapping_add(near * 8), 8))),
+                5 => (3, Some((frame.wrapping_add(far), 8))),
+                6 => (2, None),
+                8 => (2, Some((frame.wrapping_add(near * 16), 16))),
+                9 => (3, Some((frame.wrapping_add(far), 16))),
+                _ => (1, None),
+            };
+            i += size;
+            if done < when {
+                continue;
+            }
+            match code {
+                0 => {
+                    let Some(value) = inside(rsp, 8).then(|| diagnostic_bytes(rsp as usize)).flatten() else {
+                        return false;
+                    };
+                    registers[usize::from(info)] = u64::from_le_bytes(value);
+                    rsp += 8;
+                }
+                1 => rsp = rsp.wrapping_add(if info != 0 { far } else { near * 8 }),
+                2 => rsp = rsp.wrapping_add((u64::from(info) + 1) * 8),
+                3 => rsp = frame,
+                // The frame of an interrupt: where it was, and the stack it had, 24 bytes on.
+                10 => return inside(rsp.wrapping_add(u64::from(info != 0) * 8), 32),
+                _ => {}
+            }
+            if let Some((at, bytes)) = saved {
+                let Some(value) = inside(at, bytes).then(|| diagnostic_bytes(at as usize)).flatten() else {
+                    return false;
+                };
+                if bytes == 8 {
+                    registers[usize::from(info)] = u64::from_le_bytes(value);
+                }
+            }
+        }
+        // (UNW_FLAG_CHAININFO: the function this is a part of comes behind the codes, which are kept to an even number.)
+        if kind >> 3 & 4 == 0 {
+            return inside(rsp, 8) && diagnostic_bytes::<8>(rsp as usize).is_some();
+        }
+        let Some(next) = diagnostic_bytes::<12>(at + 4 + 2 * (usize::from(count) + 1 & !1)) else {
+            return false;
+        };
+        begin = u32::from_le_bytes([next[0], next[1], next[2], next[3]]);
+        about = u32::from_le_bytes([next[8], next[9], next[10], next[11]]);
+    }
+    false
+}
+
 /// [`unwind`] for any thread of the process, its stack being `low..high`;
 /// pushes no more than `MAX_FRAMES`, so it does not allocate when `frames`
 /// has that capacity (another thread may be suspended holding the heap).
 pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
-    let within = within_limits();
+    let (within, wine) = (within_limits(), on_wine());
     let limits = (low as u64, high as u64);
     // `RtlVirtualUnwind` writes the context with 16-byte aligned stores, and
     // windows-sys declares `CONTEXT` without that alignment: a by-value copy on
@@ -954,14 +1058,19 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
             context.Rip = u64::from_le_bytes(bytes);
             context.Rsp = rsp_end as u64;
         } else {
-            let (mut data, mut frame) = (null_mut(), 0);
+            // (Wine writes the handler without asking whether anybody wants it.)
+            let (mut data, mut frame, mut handler) = (null_mut(), 0, null_mut());
             let pc = context.Rip;
+            // SAFETY: the entry the table just gave.
+            if wine && !stays_within(image as u64, pc, unsafe { *entry }, context, limits.0, limits.1) {
+                break;
+            }
             // SAFETY: `entry` belongs to `image`; the context is our copy.
             unsafe {
                 if let Some(within) = within {
                     let (low, high) = (&raw const limits.0, &raw const limits.1);
                     let (no, none) = (null_mut(), null_mut());
-                    let answer = within(UNW_FLAG_NHANDLER, image, pc, entry, context, no, &mut data, &mut frame, none, low, high, null_mut(), 0);
+                    let answer = within(UNW_FLAG_NHANDLER, image, pc, entry, context, no, &mut data, &mut frame, none, low, high, &mut handler, 0);
                     if answer != 0 {
                         break;
                     }
@@ -1000,7 +1109,8 @@ fn module_of(address: usize) -> Option<String> {
     let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
     let path = String::from_utf16_lossy(&path[..len as usize]);
     let name = path.rsplit('\\').next().unwrap_or(&path);
-    Some(format!("{name}+{:#x}", address - module as usize))
+    // (Wine names the program itself for an address of nobody's, zero among them.)
+    Some(format!("{name}+{:#x}", address.checked_sub(module as usize)?))
 }
 
 /// What is at `address`, for an access violation there: nothing, memory
@@ -1319,7 +1429,8 @@ mod report_tests {
         let (mut framed, mut frames) = (0, Vec::with_capacity(MAX_FRAMES));
         for (image, [begin, end, about]) in functions("ntdll.dll").chain(functions("kernelbase.dll")) {
             // SAFETY: what the table says of a function, in the same module.
-            if about & 1 != 0 || unsafe { ((image + about as usize + 3) as *const u8).read() } & 15 == 0 {
+            // (Wine's modules have next to none with a frame register: there it is every function.)
+            if about & 1 != 0 || !on_wine() && unsafe { ((image + about as usize + 3) as *const u8).read() } & 15 == 0 {
                 continue;
             }
             framed += 1;

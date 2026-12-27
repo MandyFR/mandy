@@ -19,7 +19,7 @@ use windows_sys::Win32::System::Threading::{
     SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
-use crate::crash::{MAX_FRAMES, locate, unwind_into, within_limits};
+use crate::crash::{MAX_FRAMES, before_walking, locate, unwind_into};
 
 /// Reads `LEONIDA_NATIVE_STACKS` and, if set, starts a thread that logs every
 /// thread's stack at each listed time (seconds from now).
@@ -68,7 +68,7 @@ pub struct Thread {
 impl Thread {
     /// All but the calling one. (Those that end in the meantime are left out.)
     pub fn others() -> Vec<Thread> {
-        within_limits();
+        before_walking();
         ids_of_others().into_iter().filter_map(Thread::open).collect()
     }
 
