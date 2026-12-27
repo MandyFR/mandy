@@ -78,6 +78,7 @@ mod warm;
 mod water_order;
 mod weather;
 mod wide;
+mod title_fixes;
 mod world_light;
 mod ziplogs;
 
