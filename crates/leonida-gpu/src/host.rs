@@ -12997,12 +12997,37 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
-        drop(self.execute_late_group(lists, order, queue, after, None, false));
+        drop(self.execute_late_group(lists, order, queue, after, None, false, None));
+    }
+
+    /// [`Host::execute_late`] for a caller that holds a lock others need to go on: whether too many
+    /// lists are in the air now, for which it calls [`Host::wait_for_fewer_lists`] once it has let its
+    /// locks go.
+    #[must_use]
+    pub(crate) fn execute_late_unwaited(
+        &self,
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        queue: usize,
+        after: [u64; 2],
+    ) -> bool {
+        let mut full = false;
+        drop(self.execute_late_group(lists, order, queue, after, None, false, Some(&mut full)));
+        full
+    }
+
+    /// Waits until fewer lists are in the air than their limit, not until there are none. Not under a
+    /// lock that a submission, a signal or a present takes.
+    pub(crate) fn wait_for_fewer_lists(&self) {
+        let _zone = crate::submitzones::enter(crate::submitzones::Place::Most);
+        relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
     }
 
     /// Split title submissions ([`sendprep`]) keep the submission lock
     /// (`held`, given back with `more`: another group follows) across the
-    /// groups so other queues cannot insert work between their sends.
+    /// groups so other queues cannot insert work between their sends. Where too many lists are in the
+    /// air it waits for fewer, or says so in `full` and leaves the wait to its caller.
+    #[allow(clippy::too_many_arguments)]
     fn execute_late_group<'a>(
         &'a self,
         lists: Vec<crate::list::Detached>,
@@ -13011,6 +13036,7 @@ impl Host {
         after: [u64; 2],
         held: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
         more: bool,
+        full: Option<&mut bool>,
     ) -> Option<std::sync::MutexGuard<'a, [u64; 2]>> {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
@@ -13074,12 +13100,10 @@ impl Host {
         let submitted = kept_for_more(submitted, more);
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
-        crate::submitzones::to(crate::submitzones::Place::Most);
-        if most {
-            // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
-        } else {
-            LINE_MOVED.notify_one();
+        match full {
+            _ if !most => LINE_MOVED.notify_one(),
+            Some(full) => *full = true,
+            None => self.wait_for_fewer_lists(),
         }
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
