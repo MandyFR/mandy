@@ -14,16 +14,10 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Config,
-    config::{self,
-    diagnostics,
-    GAME_EXE},
-    native_engine,
-    process,
-    runtimes,
-    settings::{self,
+    config::{self, Config, GAME_EXE},
+    diagnostics, native_engine, process, runtimes,
+    settings::{self, Values},
     stats::PrepareState,
-    Values},
 };
 
 const VERSION: &str = "0.7.2";
