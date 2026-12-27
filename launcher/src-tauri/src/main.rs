@@ -1610,7 +1610,7 @@ fn main() {
             let core_exe = Config::saved_in(&base).map(|config| config.paths.leonida_exe).unwrap_or_default();
             updater::clean_up_after_update(&core_exe);
             // Beside the leonida.exe in use, and beside this launcher when it is another folder.
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             {
                 let exes = [Some(core_exe.clone()), std::env::current_exe().ok()].into_iter().flatten();
                 let mut dirs: Vec<PathBuf> = exes.filter_map(|exe| exe.parent().map(Path::to_owned)).collect();

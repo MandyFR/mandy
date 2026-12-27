@@ -29,7 +29,11 @@ NVIDIA's driver should be **595.45 or later**, the first with that descriptor he
 
 One launcher runs at a time: a second one brings the first to the front. Mods, imports of saves and Clear shader cache wait for a `leonida.exe` that runs, whoever started it (it is looked for in `/proc`); an update waits for the one it replaces.
 
-**Stop**, and closing the launcher, ask the game to close as the cross of its window does (Wine's `taskkill`, in the game's prefix): it finishes the save being written and keeps the pipelines made since its start. One that has no window yet is ended at once, and one that does not close within 16 seconds is ended then.
+**Stop**, and closing the launcher, ask the game to close as the cross of its window does (Wine's `taskkill`, in the game's prefix): it finishes the save being written and keeps the pipelines made since its start. One that has no window yet is ended at once, and one that does not close within 16 seconds (20 with the native engine) is ended then.
+
+## The native engine (experimental)
+
+The choice over PLAY is there as on Windows, wherever `native/leonida-native.exe` lies beside `leonida.exe` ([docs](../docs/native-engine.md)). It runs under the same Proton. Its first preparation is long, and is done once for a card and driver. vkd3d-proton gets `VKD3D_CONFIG=pipeline_library_app_cache` for it, beside what else is set there, so that the game has what the preparation compiled.
 
 ## Getting the game's runtime, and its updates
 
@@ -63,7 +67,7 @@ Then start **Mandy** from the menu. As with the zip on Windows, the first start 
 
 ```sh
 launcher/scripts/make-release-linux.sh --launcher <Mandy> --leonida <leonida.exe> --recipes <pipeline-recipes.bin> \
-  --shader-replace <repo>/target/shader-replace --runtime <folder with the three DLLs> --out <folder>
+  --shader-replace <repo>/target/shader-replace --runtime <folder with the three DLLs> --out <folder> [--native <folder with the native engine's programs>]
 ```
 
 It makes the pacman package where `makepkg` is, the rpm where `rpmbuild` is, and the others anywhere. **Build the launcher on the oldest system it is for**: it does not start on one with an older glibc than the PC it was built on.

@@ -134,9 +134,12 @@ struct Active {
     asked: Option<Asked>,
     /// With the native engine, whose game is a program below leonida.exe.
     family: Option<closing::Family>,
-    /// Linux: what asks the game to close ([`closing::asker`]), until it is used.
+    /// Linux: what asks the game to close ([`closing::askers`]), until it is used.
     #[cfg(target_os = "linux")]
-    asker: Option<Command>,
+    askers: Vec<Command>,
+    /// Linux: the native engine is asked for, which takes longer.
+    #[cfg(target_os = "linux")]
+    asks_native: bool,
     /// Linux: it reached no window of the game, which has to be ended.
     #[cfg(target_os = "linux")]
     nobody: Arc<std::sync::atomic::AtomicBool>,
@@ -1813,9 +1816,11 @@ impl Runner {
                     family.end();
                 }
                 #[cfg(target_os = "linux")]
-                if let Some(asker) = active.asker.take() {
-                    closing::ask_through(asker, Arc::clone(&active.nobody));
-                    active.asked = Some(Asked { at: Instant::now(), within: closing::LINUX_CLOSES_WITHIN });
+                if !active.askers.is_empty() {
+                    closing::ask_through(std::mem::take(&mut active.askers), Arc::clone(&active.nobody));
+                    let within =
+                        if active.asks_native { closing::LINUX_NATIVE_CLOSES_WITHIN } else { closing::LINUX_CLOSES_WITHIN };
+                    active.asked = Some(Asked { at: Instant::now(), within });
                     return Ok(());
                 }
                 end_child(child)?;
@@ -2024,7 +2029,9 @@ impl Runner {
         first.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(target_os = "linux")]
         if kind == Kind::Play {
-            self.active.lock().unwrap().asker = closing::asker(config, base, root);
+            let mut active = self.active.lock().unwrap();
+            active.asks_native = native_engine::chosen(config);
+            active.askers = closing::askers(config, base, root, native_engine::chosen(config));
         }
         let report = self.execute(first, output)?;
         #[cfg(windows)]
@@ -2843,12 +2850,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_stop_on_linux_asks_first_and_ends_what_nobody_could_ask() {
-        for (asker, reached) in [("true", true), ("false", false), ("/nowhere/umu-run", false)] {
+        let runs: [(&[&str], bool); 5] =
+            [(&["true"], true), (&["false"], false), (&["/nowhere/umu-run"], false), (&["false", "true"], true), (&["false", "false"], false)];
+        for (askers, reached) in runs {
             let runner = Runner::default();
             *runner.active.lock().unwrap() = Active {
                 kind: Some(Kind::Play),
                 child: Some(sleeper(30).stdout(Stdio::null()).spawn().unwrap()),
-                asker: Some(Command::new(asker)),
+                askers: askers.iter().map(Command::new).collect(),
                 ..Active::default()
             };
             let start = Instant::now();
@@ -2867,7 +2876,7 @@ mod tests {
             } else {
                 runner.stop_and_wait();
                 runner.active.lock().unwrap().child.as_mut().unwrap().wait().unwrap();
-                assert!(start.elapsed() < Duration::from_secs(5), "{asker}: {:?}", start.elapsed());
+                assert!(start.elapsed() < Duration::from_secs(5), "{askers:?}: {:?}", start.elapsed());
             }
         }
     }
