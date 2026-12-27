@@ -158,7 +158,8 @@ right over all three.
   others; `LEONIDA_NATIVE_RENDER_SPACE=1` writes down each (`vtest\named_memory.py` reads that).
 * **Memory goes back.** Granules are dealt out of heaps of 4 MiB, the first heaps first; one that nothing was in for 300 frames or five seconds
   goes back to the card (all but twelve), and at once when the card's memory is short. Places in the windows still show a heap's tiles after their buffers went, so before a heap goes those are pointed at
-  nothing: they read as noughts, and no stray read finds memory that is somebody else's or nobody's. The field that structures for rays lie in
+  nothing: they read as noughts, and no stray read finds memory that is somebody else's or nobody's. (On a Mac at a tile of noughts: D3DMetal leaves
+  a place as it was when it is told that nothing is there. `Mapper::noughts`.) The field that structures for rays lie in
   does the same with blocks of 2 MiB (`field.rs`). (Until 12-22 nothing went back: at 2560x1440 a trip from the street to the beach left 3.5 GB of
   heaps for 1.4 GB of buffers and 1.6 GB for 0.2 GB of structures, the card's 12 GB ran over, and the game went at 3 to 5 frames a second.)
 * **A frame counts only when the card is through with the older ones** (`ends.rs`). What lists used goes to others six frames after nobody wants it any

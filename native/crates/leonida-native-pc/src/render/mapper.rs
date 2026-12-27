@@ -69,6 +69,10 @@ pub(crate) struct Mapper {
     waits: AtomicU64,
     /// Who copies what the processor writes for the card, where it cannot write there itself.
     carrier: Option<Carrier>,
+    /// A tile of noughts for places nothing is at, on a Mac: D3DMetal leaves them as they were when it is told that nothing is there, so they went on
+    /// showing memory that others have by then, or nobody. (The way WinMac does it for its own windows. What is written there is not lost, though: it
+    /// is seen in all such places.)
+    noughts: Option<ID3D12Heap>,
 }
 
 // SAFETY: D3D12 queues and fences are free-threaded.
@@ -113,6 +117,18 @@ impl Mapper {
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&desc).map_err(err("the mapping queue"))?;
             (queue, device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("the mapping fence"))?)
         };
+        let mut noughts: Option<ID3D12Heap> = None;
+        if crate::panels::on_mac() {
+            // (Zeroed, as heaps are unless one asks otherwise.)
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES.into(),
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                ..Default::default()
+            };
+            // SAFETY: a plain creation.
+            unsafe { device.CreateHeap(&desc, &mut noughts) }.map_err(err("a tile of noughts"))?;
+        }
         let made = Arc::new(Mapper {
             queue,
             fence,
@@ -125,6 +141,7 @@ impl Mapper {
             asked: AtomicU64::new(0),
             waits: AtomicU64::new(0),
             carrier,
+            noughts,
         });
         #[cfg(test)]
         tests::ALL.lock().unwrap_or_else(|e| e.into_inner()).push((Interface::as_raw(device) as usize, Arc::downgrade(&made)));
@@ -185,9 +202,12 @@ impl Mapper {
         let sizes: Vec<_> = rows.iter().map(|r| D3D12_TILE_REGION_SIZE { NumTiles: r.tiles, ..Default::default() }).collect();
         let (from, tiles): (Vec<u32>, Vec<u32>) = rows.iter().map(|r| (r.from, r.tiles)).unzip();
         let (nothing, all) = (D3D12_TILE_RANGE_FLAG_NULL, tiles.iter().sum::<u32>());
-        let (ranges, flags, from, tiles) = match heap {
-            Some(_) => (rows.len() as u32, None, Some(from.as_ptr()), tiles.as_ptr()),
-            None => (1, Some(&raw const nothing), None, &raw const all),
+        // (With the tile of noughts each row shows that one all along: the rows of nothing are from tile 0.)
+        let one = vec![D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE; if heap.is_none() { rows.len() } else { 0 }];
+        let (heap, ranges, flags, from, tiles) = match (heap, &self.noughts) {
+            (Some(_), _) => (heap, rows.len() as u32, None, Some(from.as_ptr()), tiles.as_ptr()),
+            (None, Some(noughts)) => (Some(noughts), rows.len() as u32, Some(one.as_ptr()), Some(from.as_ptr()), tiles.as_ptr()),
+            (None, None) => (None, 1, Some(&raw const nothing), None, &raw const all),
         };
         // SAFETY: tiles inside the caller's buffer and heap; the arrays live for the call and are as long as it is told.
         unsafe {
