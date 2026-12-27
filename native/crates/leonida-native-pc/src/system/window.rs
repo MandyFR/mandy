@@ -345,6 +345,11 @@ extern "system" fn create(
     let at = if whole { screen(std::ptr::null_mut(), MONITOR_DEFAULTTOPRIMARY).1 } else { ordinary_place(std::ptr::null_mut()) };
     let [w, h] = size(&at);
     let style = if whole { BARE } else { ORDINARY };
+    // A frame that stands for five seconds (a load, a shader) is enough for Windows to put a window of its own over the game's ("not
+    // responding"), whose cross ends the process at once (0xCFFFFFFF). As the usual engine: none of that; one that never goes on ends by the clock.
+    // SAFETY: a plain call.
+    unsafe { DisableProcessWindowsGhosting() };
+    tracing::info!("window: Windows does not take the game for hung while a frame stands");
     let none = std::ptr::null_mut();
     // SAFETY: the engine's class and name; a window of the thread that asks for it.
     let window = unsafe { CreateWindowExA(more, class, name, style, at.left, at.top, w, h, none, none, instance, std::ptr::null()) };
