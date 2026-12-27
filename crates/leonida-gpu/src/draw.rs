@@ -6299,7 +6299,11 @@ impl State {
             self.observe_rr_water(list, p);
         }
         let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let given = if threads { groups_of(p, asked) } else { asked };
+        let [x, y, z] = if p.capped { crate::indirect::cap_direct(given) } else { given };
+        if [x, y, z] != given {
+            once!(?given, run = ?[x, y, z], "dispatch: the screen's particles ask for more groups than one dispatch runs, cut");
+        }
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -9531,8 +9535,12 @@ impl State {
         let parts = based
             .filter(|_| split > 1)
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        // (Held to the clamp's limits: `crate::indirect::capped`.)
+        let capped = p.capped && program.is_some();
+        // (Its clamped record is alone in its place: the title's stride may be longer.)
+        let signature = if capped { host_signature(DISPATCH, crate::indirect::PART_BYTES as u32).unwrap_or(signature) } else { signature };
         #[cfg(feature = "diagnostics")]
-        let exempt = based.and(program).filter(|_| parts.is_none()).map(crate::indirect::bound_of);
+        let exempt = based.and(program).filter(|_| parts.is_none() && !capped).map(crate::indirect::bound_of);
         // (Ahead of the refresh and of the fetch.)
         if kind == DISPATCH {
             self.far_windows_wait = 0;
@@ -9576,7 +9584,7 @@ impl State {
             // apply to it. Records executed in parts are clamped: a clamp
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
-            let unclamped = parts.is_none();
+            let unclamped = parts.is_none() && !capped;
             // (One in some two hundred: how many groups it asks for, for the log.)
             let looked = program.is_some_and(|program| {
                 let parts = if parts.is_some() { split } else { 1 };
@@ -9589,6 +9597,8 @@ impl State {
             }
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&buffer, offset)).map(|(own, at)| (HeldByList::new(&own), at, Some(own)))
+            } else if capped {
+                crate::indirect::bound_capped(list, (&buffer, offset)).map(|(own, at)| (HeldByList::new(&own), at, Some(own)))
             } else {
                 Some((buffer, offset, None))
             };
@@ -9652,8 +9662,8 @@ impl State {
                 address: arguments,
                 len,
                 note: format!("kind {kind}, {max} record(s) of {stride} bytes, as the execution reads them"),
-                host: if parts.is_some() {
-                    Err("clamped into the scratch buffer in parts: not read".to_owned())
+                host: if parts.is_some() || capped {
+                    Err("clamped into the scratch buffer: not read".to_owned())
                 } else {
                     Ok((ID3D12Resource::clone(&bounded), at, copy, len))
                 },

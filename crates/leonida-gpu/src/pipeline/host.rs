@@ -758,6 +758,8 @@ pub(crate) struct HostPipeline {
     /// A program that reads the hair's tables: where its descriptor table
     /// names them (`crate::hairtables`).
     pub(crate) hair_views: Option<crate::hairtables::ViewsAt>,
+    /// Its dispatches are held to the clamp's limits (`crate::indirect::capped`).
+    pub(crate) capped: bool,
     /// The pixel shader of the distant buildings' lit windows is in it
     /// (`crate::barriers::is_far_windows`).
     pub(crate) far_windows: bool,
@@ -1155,6 +1157,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: true,
                 hair_views: bound.first().and_then(|s| crate::hairtables::views_at(&s.shader.hash)),
+                capped: bound.first().is_some_and(|s| crate::indirect::capped(&s.shader.hash)),
                 far_windows: false,
                 exposure: bound.first().and_then(|s| crate::barriers::exposure::step(&s.shader.hash)),
                 first_bind: Default::default(),
@@ -1217,6 +1220,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: false,
                 hair_views: None,
+                capped: false,
                 far_windows: draws_far_windows(&bound),
                 exposure: None,
                 first_bind: Default::default(),
@@ -1347,6 +1351,7 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             hair_views: None,
+            capped: false,
             far_windows: draws_far_windows(&bound),
             exposure: None,
             first_bind: Default::default(),
