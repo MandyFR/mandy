@@ -17676,8 +17676,9 @@ const BUFFERS: u32 = 2;
 
 /// The swap chain's back buffers: [`BUFFERS`], or `LEONIDA_SWAP_BUFFERS`
 /// (2..8, for measuring: leonida's own frame generation presents two to six
-/// pictures a title frame on them), or more where Streamline's frame
-/// generation owns it (`crate::slfg::buffers`).
+/// pictures a title frame on them), a third where one is needed
+/// ([`own_buffers`]); its own count where Streamline's frame generation owns
+/// it (`crate::slfg::buffers`).
 fn buffers() -> u32 {
     if crate::slfg::ready() {
         return crate::slfg::buffers();
@@ -17690,8 +17691,14 @@ fn buffers() -> u32 {
         }
         asked
     });
-    // (On the presents' own queue one is shown and one is sent while the next is drawn.)
-    if crate::show_queue::wanted() { asked.max(3) } else { asked }
+    own_buffers(asked, crate::show_queue::wanted(), vsync_requested())
+}
+
+/// The back buffers of a swap chain that is not Streamline's: `asked` ([`swap_buffers_asked`]), and three at least on
+/// the presents' own queue (`show_queue`), where one is shown and one is sent while the next is drawn, and with
+/// `vsync` ([`vsync_requested`]), where one is shown and one waits for the refresh while the next is drawn.
+fn own_buffers(asked: u32, show_queue: bool, vsync: bool) -> u32 {
+    if show_queue || vsync { asked.max(3) } else { asked }
 }
 
 /// `LEONIDA_SWAP_BUFFERS`'s count: 2 to 8, else [`BUFFERS`].
@@ -17710,17 +17717,38 @@ fn swap_buffers_are_two_unless_a_count_from_two_to_eight_is_asked() {
     }
 }
 
+#[cfg(test)]
+mod own_buffers_tests {
+    use super::own_buffers;
+
+    /// Every count `LEONIDA_SWAP_BUFFERS` gives, 2 without it.
+    const ASKED: [u32; 7] = [2, 3, 4, 5, 6, 7, 8];
+
+    #[test]
+    fn without_vsync_the_count_is_what_it_was() {
+        assert_eq!(ASKED.map(|n| own_buffers(n, false, false)), ASKED);
+        assert_eq!(ASKED.map(|n| own_buffers(n, true, false)), [3, 3, 4, 5, 6, 7, 8]);
+    }
+
+    /// Of two, one is on the screen and one waits for the refresh: none is left to draw into.
+    #[test]
+    fn with_vsync_there_are_three_at_least() {
+        for show_queue in [false, true] {
+            assert_eq!(ASKED.map(|n| own_buffers(n, show_queue, true)), [3, 3, 4, 5, 6, 7, 8]);
+        }
+    }
+}
+
 /// Whether a swap chain's presents may go past the screen's refresh, with
 /// tearing ([`TEARING`]): `supported`, the system has such presents;
 /// `oversized`, its pictures are larger than the monitor; `asked`, whether a
 /// variable is on ([`env_on`]).
 ///
 /// VSync (`LEONIDA_VSYNC`, the menus' row) takes the tearing away and leaves
-/// our presents at interval 0: the screen shows the newest picture at each
-/// refresh, and an older one still queued is dropped. At interval 1 they
-/// would queue up, and one that waits holds the graphics queue's lock, and
-/// the title's submissions with it ([`Host::present_swap_chain_with`]); the
-/// frame pacer spaces the frames already.
+/// our presents at interval 0, on three back buffers at least
+/// ([`own_buffers`]). Not at interval 1: a present that waits holds the
+/// graphics queue's lock, and the title's submissions with it
+/// ([`Host::present_swap_chain_with`]).
 fn past_refresh(supported: bool, oversized: bool, asked: impl Fn(&str) -> bool) -> bool {
     supported && !oversized && !asked("LEONIDA_NO_TEARING") && !asked("LEONIDA_VSYNC")
 }
