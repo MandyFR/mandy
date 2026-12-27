@@ -878,6 +878,17 @@ impl Space {
         None
     }
 
+    /// Where nothing of ours is: what of ours ends nearest below it, for a read past the end of something.
+    pub(crate) fn nearest_below(&self, va: u64) -> Option<String> {
+        let shown = self.shown.iter().filter_map(OnceLock::get).map(|s| (s.va + (s.to - s.from), format!("the title's memory shown in place ({:#x} to {:#x})", s.from, s.to)));
+        let windows = self.parts.iter().enumerate().filter_map(|(step, p)| Some((step as u64, p.get()?))).flat_map(|(step, p)| {
+            let all = [&p.window, &p.earlier[0], &p.earlier[1]].into_iter().enumerate();
+            all.filter_map(move |(i, w)| w.get().map(|w| (w.va + 2 * STEP, format!("the window of {:#x} that begins {i} granules early", step * STEP))))
+        });
+        let below = shown.chain(windows).filter(|(end, _)| *end <= va).max_by_key(|(end, _)| *end);
+        below.map(|(end, what)| format!("nothing of the space's; {:#x} past the end of {what}", va - end))
+    }
+
     /// The same for an address nothing was put at yet: a view may name it (what has no memory reads as nothing).
     pub(crate) fn place_of_any(&self, address: u64) -> Option<(&ID3D12Resource, u64)> {
         if address >= SPAN {
@@ -1228,6 +1239,8 @@ impl Space {
                     );
                 }
                 let heap = heap.map_err(err("opening memory in place"))?;
+                // SAFETY: a live heap. (Named for the record of where the card was when it stopped.)
+                let _ = unsafe { heap.SetName(&HSTRING::from(format!("title memory {from:#x}..{to:#x} (opened by its address)"))) };
                 (from, to, heap, Some(opened))
             }
         };
@@ -1916,6 +1929,12 @@ impl Space {
                 self.device.CreateHeap(&desc, &mut heap).map_err(err("a heap"))?;
                 heap.ok_or("no heap")?
             };
+            // (Named for the record of where the card was when it stopped.)
+            let _ = heap.SetName(&HSTRING::from(format!(
+                "space heap of {} MiB ({})",
+                bytes >> 20,
+                if properties.MemoryPoolPreference == D3D12_MEMORY_POOL_L0 { "beside the card" } else { "on the card" }
+            )));
             if properties.MemoryPoolPreference != D3D12_MEMORY_POOL_L0 {
                 card::stays(&self.device, &heap, false);
             }

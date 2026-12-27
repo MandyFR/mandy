@@ -131,7 +131,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     super::clock::start(&device);
     {
         let (space, views, all) = (space.clone(), views.clone(), space.clone());
-        super::crash::ask(Box::new(move |va| space.what_is(va).or_else(|| views.beside(va))), Box::new(move || all.whereabouts()));
+        super::crash::ask(Box::new(move |va| space.what_is(va).or_else(|| views.beside(va)).or_else(|| space.nearest_below(va))), Box::new(move || all.whereabouts()));
     }
     let lists = Arc::new(Submission::new(&device, graphics.clone(), space.mapper().clone())?);
     let screen = Arc::new(Screen::new(&device, lists.queue(0).clone(), textures.clone(), Box::new(Asked), |_| window::handle(), crate::panels::over)?);

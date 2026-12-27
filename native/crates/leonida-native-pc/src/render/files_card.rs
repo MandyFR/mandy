@@ -769,6 +769,8 @@ impl Card {
             }
         };
         let heap = heap.ok_or("no heap for textures")?;
+        // SAFETY: a live heap. (Named for the record of where the card was when it stopped.)
+        let _ = unsafe { heap.SetName(&windows::core::HSTRING::from(format!("textures of the files: heap of {} MiB", size >> 20))) };
         let mut stretches = Stretches::of(size);
         let at = stretches.take(bytes).ok_or("a heap too short")?;
         let of = BTreeMap::from([(at, of.clone())]);
