@@ -90,6 +90,8 @@ pub struct Made {
     /// list has to have both set (`SetDescriptorHeaps`) before it sets a signature.
     pub signature: Option<ID3D12RootSignature>,
     pub rectangles: Rectangles,
+    /// Its draws are tested against bounds of the depth that is there (which D3DMetal does not do: docs/macos.md).
+    pub bounded: bool,
     /// The state, in a box of its own. Null: there is none (yet, or any more).
     state: AtomicPtr<State>,
     /// Why there is none and never will be.
@@ -316,6 +318,7 @@ impl Made {
             plan,
             signature,
             rectangles,
+            bounded: recipe.as_ref().and_then(|r| r.graphics.as_ref()).is_some_and(|g| g.depth.DepthBoundsTestEnable.as_bool()),
             state: AtomicPtr::default(),
             failed: OnceLock::new(),
             done: Mutex::new(false),

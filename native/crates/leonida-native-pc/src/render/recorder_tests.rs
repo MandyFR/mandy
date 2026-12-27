@@ -971,7 +971,7 @@ fn draws_of_every_kind_make_the_picture_they_should() {
         d.rec.draw(Work::Vertices { count: 3, instances: 1, first: 7 });
     }
     d.rec.tell();
-    assert_eq!((d.count(|c| &c.draws), d.count(|c| &c.left_out)), (8, 1), "{}", d.r.line());
+    assert_eq!((d.count(|c| &c.draws), d.count(|c| &c.left_out), d.count(|c| &c.bounded)), (8, 1, 1), "{}", d.r.line());
     let mut want = [[0u32; 8]; 8];
     for (y, row) in want.iter_mut().enumerate() {
         for (x, p) in row.iter_mut().enumerate() {

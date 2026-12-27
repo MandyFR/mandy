@@ -201,6 +201,8 @@ counts! {
     entered,
     handed,
     draws,
+    /// Those that are tested against bounds of the depth ([`Made::bounded`]).
+    bounded,
     dispatches,
     indirect,
     clears,
@@ -418,10 +420,11 @@ impl Renderer {
         whys.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
         whys.truncate(16);
         format!(
-            "recorded: {} draws, {} dispatches ({} of both with arguments of the card's), {} clears ({} of a depth that is only tested: kept), {} copies in {} lists ({} with nothing in them); left out {} ({} of them because the engine has no pipeline for them yet) and {} by \
+            "recorded: {} draws ({} tested against bounds of the depth), {} dispatches ({} of both with arguments of the card's), {} clears ({} of a depth that is only tested: kept), {} copies in {} lists ({} with nothing in them); left out {} ({} of them because the engine has no pipeline for them yet) and {} by \
              their quad mask; {} tables of {} words, {} ready ones ({} copied); {} runs of views copied, {} in place, {} copied before in the frame; {} entries of ready tables written; {} constants copied for a list ({} KiB); pieces: at most {} a frame, {} too \
              many; {whys:?}",
             n(&c.draws),
+            n(&c.bounded),
             n(&c.dispatches),
             n(&c.indirect),
             n(&c.clears),
@@ -1132,6 +1135,8 @@ impl Recorder {
             }
             self.worked = true;
             self.tally.draws += 1;
+            // (Bounds from nought to one keep nothing out.)
+            self.tally.bounded += u64::from(made.bounded && self.fixed.bounds.is_some_and(|b| b != [0.0f32, 1.0].map(f32::to_bits)));
             if rr::on() {
                 self.tell_of_rays(Pipe::Graphics);
             }
