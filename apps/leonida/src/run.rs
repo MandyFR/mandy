@@ -215,6 +215,7 @@ pub fn run(
     // Every thread's stack when the title stops for good (the stall observer).
     leonida_hle::modules::d3d12x::stacks_at_stall(leonida_loader::dump_stacks);
     script_guard(&hash, image.base());
+    script_reads(&hash, image.base());
     fault_guard(&hash, image.base());
     leonida_hle::modules::d3d12x::notices_from(guards_notice);
     #[cfg(feature = "diagnostics")]
@@ -369,6 +370,17 @@ fn script_guard(hash: &str, base: usize) {
     }
 }
 
+/// `LEONIDA_SCRIPT_READS` (on): what the title's scripts read through nothing is 0.
+fn script_reads(hash: &str, base: usize) {
+    if !leonida_core::switch::on_by_default("LEONIDA_SCRIPT_READS") {
+        tracing::info!("script reads: off (LEONIDA_SCRIPT_READS)");
+    } else if leonida_loader::enable_script_reads(hash, base) {
+        tracing::info!("script reads: what a script reads through nothing is 0");
+    } else {
+        tracing::info!("script reads: none for this build");
+    }
+}
+
 /// `LEONIDA_FAULT_GUARD` (on): places of the title that read through nothing go on with the title's own answer for it.
 fn fault_guard(hash: &str, base: usize) {
     if !leonida_core::switch::on_by_default("LEONIDA_FAULT_GUARD") {
@@ -391,6 +403,7 @@ fn fault_guard(hash: &str, base: usize) {
 fn guards_notice() -> Option<String> {
     let said = [
         leonida_loader::script_guard_notice(),
+        leonida_loader::script_reads_notice(),
         leonida_loader::title_fault_notice(),
         crate::list_search::notice(),
         crate::detail_points::notice(),

@@ -1838,6 +1838,9 @@ pub struct SlotPool {
     pub take: Function,
     /// The whole of it.
     pub whole: Code,
+    /// Gives a slot back: its address. As above.
+    pub give: Function,
+    pub give_whole: Code,
     /// Offsets in the image: the word, and the first slot.
     pub free: usize,
     pub slots: usize,
@@ -1852,6 +1855,9 @@ pub const SLOT_POOLS: [SlotPool; 2] = [
         // mov rax, [rip + ...].
         take: Function { rva: 0x55D_43A0, entry: Code::new(7, 0x07c2_6fc7_512e_9dea), rip_relative: &[3] },
         whole: Code::new(48, 0xef36_c9a9_4fd7_0874),
+        // lea rax, [rip + ...].
+        give: Function { rva: 0x503_0CD0, entry: Code::new(7, 0x2cda_9ea7_3ca8_76bd), rip_relative: &[3] },
+        give_whole: Code::new(31, 0x1d0f_8259_0675_a75f),
         free: 0x9FE_5F00,
         slots: 0x9FE_5BC0,
         stride: 8,
@@ -1860,6 +1866,8 @@ pub const SLOT_POOLS: [SlotPool; 2] = [
     SlotPool {
         take: Function { rva: 0xAD_5DB0, entry: Code::new(7, 0xd0c4_8284_7f5b_b83f), rip_relative: &[3] },
         whole: Code::new(55, 0xccfd_5ed6_4f72_9824),
+        give: Function { rva: 0x44_8320, entry: Code::new(7, 0xc71b_ca11_bfc1_6d76), rip_relative: &[3] },
+        give_whole: Code::new(37, 0x72f6_2cac_8b61_b570),
         free: 0x9FE_5F08,
         slots: 0x9FE_5D00,
         stride: 0x20,
@@ -4060,7 +4068,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 311);
+        assert_eq!(all.len(), 313);
         let menu = h.pause_menu.unwrap();
         for at in [menu.row, menu.texts[0], menu.texts[1], menu.picture, menu.focusable, menu.confirm] {
             let first = u64::from_le_bytes(there(at, 8).unwrap().try_into().unwrap());
