@@ -84,6 +84,7 @@ leaves all out), « Quit game » in the pause menu (`LEONIDA_QUIT_ENTRY`), and w
 Mods are looked for in the same folders. Lua mods have all they have with the usual engine ([lua-modding.md](lua-modding.md)).
 `.dll` and `.asi` files are loaded once this engine is in place. One that changes a function of the game's which this engine does itself has no effect there: the log
 names the mod and the function. Loaders beside `leonida.exe` (`winmm.dll`) are loaded too, but for MFG Unlocker and OptiScaler.
+(On an RTX 20 or 30 the launcher's option **MFG Unlocker** has this engine load that mod itself, before NVIDIA's Streamline: `native/docs/PC_RENDER.md`.)
 
 ## Measuring
 

@@ -427,6 +427,39 @@ fn a_larger_picture_is_brought_to_the_window_as_light() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+/// Buffers that keep their size while the window has another shape have all of the picture and of its interface, narrower or lower, and black beside it.
+#[test]
+fn a_picture_in_buffers_that_stay_is_whole() {
+    let Some(gpu) = Gpu::get() else { return };
+    let textures = Textures::new(&gpu.device).unwrap();
+    const SIZE: [u32; 2] = [32, 16];
+    const QUARTERS: [u32; 4] = [0xff20_30c0, 0xff20_c030, 0xffc0_3020, 0xff80_8080];
+    let quarter = |x: u32, y: u32| QUARTERS[(usize::from(x >= 16)) + 2 * usize::from(y >= 8)];
+    let under = texture(&gpu, &textures, 0x100, SIZE, 28, quarter);
+    // The interface covers its last quarter.
+    let over = texture(&gpu, &textures, 0x200, SIZE, 28, |x, y| if x >= 16 && y >= 8 { 0xff10_f0f0 } else { 0 });
+    let mut pass = Pass::new(&gpu.device).unwrap();
+    pass.wanted = || PLAIN;
+    for inside in [[32, 32], [64, 16], [32, 16], [20, 40]] {
+        let canvas = Canvas::of(SIZE, Some(inside)).within(SIZE);
+        for over in [None, Some(&*over)] {
+            let shot = drawn_on(&gpu, &mut pass, canvas, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0, &under, false, over);
+            for (i, colour) in QUARTERS.into_iter().enumerate() {
+                let [x, y] = [i % 2, i / 2].map(|n| 1 + 2 * n as u32);
+                let place = [canvas.at[0] + canvas.picture[0] * x / 4, canvas.at[1] + canvas.picture[1] * y / 4];
+                let colour = if i == 3 && over.is_some() { 0xff10_f0f0 } else { colour };
+                let is = at(&shot, place[0], place[1]);
+                assert!(near(eight(is), eight(colour), 2), "{inside:?}, quarter {i}: {is:x} for {colour:x}, {canvas:?}");
+            }
+            if !canvas.is_filled() {
+                assert_eq!([at(&shot, 0, 0), at(&shot, 31, 15)], [0xff00_0000; 2], "{inside:?}: black beside it");
+            }
+        }
+    }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
 /// The picture gets brighter as light does, on either kind of screen, and what lies over it stays as it is.
 #[test]
 fn the_picture_is_brighter_under_the_interface() {
@@ -818,6 +851,7 @@ impl Slow {
 fn streamline_makes_pictures_and_leaves_the_window_to_ours() {
     use super::super::{dlss, nvidia_files};
     leonida_native_core::logging::init();
+    super::super::testgpu::unlocker();
     // SAFETY: plain questions.
     let card = unsafe { CreateDXGIFactory1::<IDXGIFactory1>().unwrap().EnumAdapters1(0).unwrap().GetDesc1().unwrap() };
     let name = String::from_utf16_lossy(&card.Description).trim_end_matches('\0').to_owned();
@@ -877,6 +911,9 @@ fn streamline_makes_pictures_and_leaves_the_window_to_ours() {
         let s = lock(&screen.0);
         (s.chain.as_ref().map(|c| (c.through, c.buffers)), s.generated.made(), s.whys.clone())
     };
+    if streamline::keeps_buffers() {
+        assert_eq!(lock(&screen.0).chain.as_ref().map(|c| c.size), Some([1280, 720]), "made once");
+    }
     let through = state();
     streamline::retire("the test says so");
     let after = goes(&scene, 20, true);
@@ -885,8 +922,9 @@ fn streamline_makes_pictures_and_leaves_the_window_to_ours() {
     let said = gpu.complaints();
     assert_eq!((through.0, menu, off, after), (Some((true, streamline::BUFFERS)), 0, 0, 0));
     assert!(world >= 60 && larger >= 15 && barred[0] >= 70, "{world} {larger} {barred:?}");
-    assert_eq!(own.0, Some((false, BUFFERS)));
-    assert!(own.1 > 0 || generate::wanted().is_err(), "ours makes them");
+    // (With MFG Unlocker the window stays Streamline's.)
+    assert_eq!(own.0, Some(if streamline::is_over() { (false, BUFFERS) } else { (true, streamline::BUFFERS) }));
+    assert!(own.1 > 0 || generate::wanted().is_err() || !streamline::is_over(), "ours makes them");
     assert!(own.2.is_empty() && said.is_empty(), "{:?} {}", own.2, said.join(" | "));
 }
 
