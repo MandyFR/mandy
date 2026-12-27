@@ -176,6 +176,7 @@ mod meshreport;
 mod meshrest;
 mod fg_low;
 pub(crate) mod fg_notice;
+pub mod real_card;
 pub mod refusal;
 mod rt_notice;
 mod rtmode;
