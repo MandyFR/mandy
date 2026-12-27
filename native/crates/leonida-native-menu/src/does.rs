@@ -67,7 +67,8 @@ const OPTIONS: &[(&str, Does)] = &[
     // (The corners of the picture, its edges, and what comes while aiming.)
     ("no_vignette", one(&[("vignette", As::Not), ("dark_edges", As::Not), ("aim_vignette", As::Not)])),
     ("no_letterbox", one(&[("cutscene_bars", As::Not)])),
-    ("texture_sharpness", one(&[("mip_bias", As::Words(&[("off", "off"), ("soft", "auto-soft"), ("full", "auto")]))])),
+    // (As in the usual engine: "full" is what the game adds to its textures itself, and "off" leaves that out.)
+    ("texture_sharpness", one(&[("mip_bias", As::Words(&[("off", "0"), ("soft", "auto-soft"), ("full", "off")]))])),
     ("sharp_at_speed", one(&[("sharper_textures", As::Words(&[("off", "off"), ("auto", "at speed, with room"), ("always", "at speed")]))])),
     ("language", Does::Kept),
     ("trainer", Does::Kept),
