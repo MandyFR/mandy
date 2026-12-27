@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use leonida_native_formats::texture::Layout;
@@ -40,6 +40,11 @@ const MOVES: [(usize, u64); 2] = [(48, 8 << 20), (96, 16 << 20)];
 /// A heap that is not empty after so long is used again, and left alone for a while.
 const STUBBORN: Duration = Duration::from_secs(3);
 const REST: Duration = Duration::from_secs(20);
+/// Windows moved so much out of the card, and there is so much room for so long: the textures are laid into new heaps ([`Card::fetch_back`]). What that
+/// came to is looked at so long after it.
+const OUTSIDE: u64 = 192 << 20;
+const ROOM: u64 = 384 << 20;
+const STEADY: Duration = Duration::from_secs(10);
 /// The card is short of memory when Windows lets us have less than so much more.
 const SHORT: u64 = 768 << 20;
 /// Textures beside the card come back when there is room for them and so much more.
@@ -178,6 +183,20 @@ struct Heap {
     rests: Option<Instant>,
     /// It is ordinary memory, which the card reads over the bus ([`limit`]).
     beside: bool,
+    born: Instant,
+}
+
+/// How far the textures are with new heaps for those Windows moved out ([`Card::fetch_back`]).
+#[derive(Clone, Copy, Default)]
+enum Back {
+    /// Nothing to do, or not since when there is.
+    #[default]
+    No,
+    Wanted(Instant),
+    /// Heaps from before are to become empty. So much was outside.
+    Moving(Instant, u64),
+    /// All did, then.
+    Over(Instant, u64),
 }
 
 /// A stretch of a heap: of which kind and number, where, and how long.
@@ -289,7 +308,7 @@ impl Tex {
             return None;
         }
         if let Stand::New = *made {
-            *made = self.make().map_or(Stand::Failed, Stand::There);
+            *made = self.make(None).map_or(Stand::Failed, Stand::There);
         }
         if let Stand::There(m) = &*made { Some(m.clone()) } else { None }
     }
@@ -302,9 +321,10 @@ impl Tex {
         if let Stand::There(m) = &*lock(&self.made) { m.place.bytes } else { 0 }
     }
 
-    fn make(&self) -> Option<Arc<Made>> {
+    /// (`since`: in a heap that is no older.)
+    fn make(&self, since: Option<Instant>) -> Option<Arc<Made>> {
         let began = Instant::now();
-        let made = self.placed().map_err(|why| self.card.failed(&format!("a texture of a file's: {why}"))).ok();
+        let made = self.placed(since).map_err(|why| self.card.failed(&format!("a texture of a file's: {why}"))).ok();
         let c = &self.card.counts;
         c.making.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         slow::spent(On::Making, began.elapsed());
@@ -316,7 +336,7 @@ impl Tex {
         made.map(Arc::new)
     }
 
-    fn placed(&self) -> Result<Made, String> {
+    fn placed(&self, since: Option<Instant>) -> Result<Made, String> {
         let device = &self.card.device;
         let ask = |alignment: u64| {
             let desc = D3D12_RESOURCE_DESC1 { Alignment: alignment, ..self.desc };
@@ -329,7 +349,7 @@ impl Tex {
         if info.SizeInBytes == u64::MAX {
             return Err(format!("{:?}: no texture of a card's", self.desc));
         }
-        let (heap, place) = self.card.take(kind, info.SizeInBytes, &self.me)?;
+        let (heap, place) = self.card.take(kind, info.SizeInBytes, &self.me, since)?;
         let mut made: Option<ID3D12Resource> = None;
         let casts = (!self.casts.is_empty()).then_some(&self.casts[..]);
         // SAFETY: a stretch of a heap of ours that nobody else has; the description and the list live for the call.
@@ -625,6 +645,8 @@ pub(super) struct Card {
     short: AtomicBool,
     /// Wine/vkd3d-proton: keep empty texture heaps allocated for stretch reuse and skip heap compaction moves.
     keep_heaps: AtomicBool,
+    /// What Windows moved out comes back, and how much of it did not the last time.
+    back: Mutex<(Back, u64)>,
     /// What is left until textures go beside the card ([`limit::left`]), less what was made since that was looked at.
     left: AtomicI64,
     room: Mutex<Room>,
@@ -669,6 +691,7 @@ impl Card {
                 moves: Mutex::default(),
                 short: AtomicBool::new(false),
                 keep_heaps: AtomicBool::new(crate::panels::on_wine()),
+                back: Mutex::default(),
                 left: AtomicI64::new(i64::MAX),
                 room: Mutex::default(),
                 snapshots: Arc::new(SnapshotPool::default()),
@@ -702,18 +725,19 @@ impl Card {
         }
     }
 
-    /// A stretch of a heap of this kind for a texture, and the heap.
-    fn take(&self, kind: usize, bytes: u64, of: &Weak<Tex>) -> Result<(ID3D12Heap, Place), String> {
+    /// A stretch of a heap of this kind for a texture, and the heap. (`since`: one on the card that is no older.)
+    fn take(&self, kind: usize, bytes: u64, of: &Weak<Tex>, since: Option<Instant>) -> Result<(ID3D12Heap, Place), String> {
         let bytes = bytes.max(1).next_multiple_of(STEP[kind]);
         let size = HEAP[kind].max(bytes);
         let mut heaps = lock(&self.heaps);
         // (What is free on the card costs nothing more. What is beside it is for when no more is to be had there.)
-        let full = limit::beside() && self.left.load(Relaxed) < size as i64;
+        let full = since.is_none() && limit::beside() && self.left.load(Relaxed) < size as i64;
         for beside in [false, true].into_iter().take(1 + usize::from(full)) {
             for (n, h) in heaps[kind].iter_mut().enumerate() {
                 if let Some(h) = h
                     && h.beside == beside
                     && h.closing.is_none()
+                    && since.is_none_or(|s| h.born >= s)
                     && let Some(at) = h.stretches.take(bytes)
                 {
                     h.empty = None;
@@ -748,7 +772,7 @@ impl Card {
         let mut stretches = Stretches::of(size);
         let at = stretches.take(bytes).ok_or("a heap too short")?;
         let of = BTreeMap::from([(at, of.clone())]);
-        let new = Some(Heap { heap: heap.clone(), bytes: size, used: bytes, stretches, of, empty: None, closing: None, rests: None, beside });
+        let new = Some(Heap { heap: heap.clone(), bytes: size, used: bytes, stretches, of, empty: None, closing: None, rests: None, beside, born: Instant::now() });
         let n = match heaps[kind].iter().position(Option::is_none) {
             Some(n) => {
                 heaps[kind][n] = new;
@@ -781,7 +805,8 @@ impl Card {
             return;
         }
         let short = self.short.load(Relaxed);
-        let mut moves = Vec::new();
+        let since = self.moving();
+        let (mut moves, mut busy) = (Vec::new(), false);
         for (kind, heaps) in lock(&self.heaps).iter_mut().enumerate() {
             let (mut all, mut free, mut closing) = (0, 0, 0);
             for h in heaps.iter_mut().flatten() {
@@ -796,6 +821,17 @@ impl Card {
                 }
             }
             let rested = |h: &Heap| h.closing.is_none() && h.used > 0 && h.rests.is_none_or(|r| r.elapsed() >= REST);
+            if let Some(since) = since {
+                if closing == 0
+                    && let Some(h) = heaps.iter_mut().flatten().filter(|h| !h.beside && h.born < since && rested(h)).min_by_key(|h| h.born)
+                {
+                    h.closing = Some(Instant::now());
+                    closing = 1;
+                    moves.extend(h.of.values().cloned());
+                }
+                busy |= closing > 0;
+                continue;
+            }
             if closing == 0
                 && let Some(from) = turns(limit::beside(), self.left.load(Relaxed), HEAP[kind])
                 && (from || limit::ordinary_has(HEAP[kind]))
@@ -817,6 +853,44 @@ impl Card {
             }
         }
         lock(&self.moves).extend(moves);
+        if since.is_some() && !busy {
+            let mut back = lock(&self.back);
+            if let (Back::Moving(_, outside), _) = *back {
+                back.0 = Back::Over(Instant::now(), outside);
+            }
+        }
+    }
+
+    /// Since when the textures move out of all heaps there were, if they do.
+    fn moving(&self) -> Option<Instant> {
+        if let (Back::Moving(since, _), _) = *lock(&self.back) { Some(since) } else { None }
+    }
+
+    /// Windows has `outside` bytes of what counts as the card's in ordinary memory ([`super::strayed`]), and we have `used` of the `room` there is. It
+    /// does not say which. So when there is room again all textures of the files, which go first, move into new heaps, a few at a time: new memory is the
+    /// card's. What stays outside after that is something else, or does not fit: only when more comes to it is it tried again. (`LEONIDA_NATIVE_FETCH_BACK=0`: it stays there.)
+    pub(super) fn fetch_back(&self, outside: u64, used: u64, room: u64) {
+        static ASKED: OnceLock<bool> = OnceLock::new();
+        if self.keep_heaps.load(Relaxed) || !*ASKED.get_or_init(|| std::env::var("LEONIDA_NATIVE_FETCH_BACK").map_or(true, |v| v.trim() != "0")) {
+            return;
+        }
+        let mut back = lock(&self.back);
+        let wanted = |stayed: u64| outside >= stayed + OUTSIDE && used + ROOM <= room;
+        let (now, stayed) = *back;
+        *back = match now {
+            Back::No if wanted(stayed) => (Back::Wanted(Instant::now()), stayed),
+            Back::No => (Back::No, stayed.min(outside)),
+            Back::Wanted(_) if !wanted(stayed) => (Back::No, stayed),
+            Back::Wanted(since) if since.elapsed() >= STEADY => {
+                tracing::info!("PC renderer: Windows moved {} MiB of the card's memory out, and there is room again: the files' textures move into new memory", outside >> 20);
+                (Back::Moving(Instant::now(), outside), stayed)
+            }
+            Back::Over(at, before) if at.elapsed() >= STEADY => {
+                tracing::info!("PC renderer: of {} MiB outside the card {} are left", before >> 20, outside >> 20);
+                (Back::No, outside)
+            }
+            _ => return,
+        };
     }
 
     /// Some of the textures that are to move.
@@ -834,6 +908,12 @@ impl Card {
             }
         }
         some
+    }
+
+    /// Which card it is.
+    pub(super) fn luid(&self) -> windows::Win32::Foundation::LUID {
+        // SAFETY: a plain question.
+        unsafe { self.device.GetAdapterLuid() }
     }
 
     /// Bytes of the heaps on the card, and how many of them nobody has.
@@ -1289,7 +1369,7 @@ impl Card {
         let (snapshot_bytes, snapshot_used) = self.snapshot_stats();
         format!(
             "{} textures there with {} MiB in {heaps} heaps and {small} small ones ({} MiB, {} free); {} made in {:.0} ms ({} failed); {} lists copied {} MiB in {} parts and {} \
-             from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {} MiB of heaps beside the card; \
+             from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {} MiB of heaps beside the card, {} MiB moved out by Windows; \
              GPU-visible snapshots {} MiB ({} MiB used)",
             n(&c.alive),
             n(&c.alive_bytes) >> 20,
@@ -1309,6 +1389,7 @@ impl Card {
             n(&c.emptied),
             n(&c.stubborn),
             beside >> 20,
+            super::strayed::bytes() >> 20,
             snapshot_bytes >> 20,
             snapshot_used >> 20,
         )
@@ -1602,10 +1683,11 @@ impl Worker {
         if some.is_empty() {
             return;
         }
+        let since = card.moving();
         // (Copies of whole textures nobody writes. What was in their places before is of no interest.)
         let (mut moves, mut held) = (Vec::with_capacity(some.len()), Vec::with_capacity(some.len()));
         for t in some {
-            if let Some((old, new)) = t.there().zip(t.make()) {
+            if let Some((old, new)) = t.there().zip(t.make(since)) {
                 let copied = t.filled.load(Relaxed);
                 if !copied {
                     // There is nothing to copy yet. What fills it may come before the card is through with this, and behind the copy it would be lost in
@@ -2311,6 +2393,64 @@ mod tests {
                 assert!(card.read(t, l, level).expect("read") == pieces[&(level, 0)], "level {level}");
             }
         }
+        assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
+    }
+
+    /// Windows moved something out: when there is room all textures move into heaps of their own time, and are the same as before. Only when more is outside
+    /// than was left the last time do they move again.
+    #[test]
+    fn what_windows_moved_out_comes_back_in_new_heaps() {
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        card.keep_heaps.store(false, Relaxed);
+        let mut worker = Worker::default();
+        let kinds = [described(3, 1024, 1024, 1, 11, 98), described(3, 128, 128, 1, 8, 28)];
+        let mut all = Vec::new();
+        for n in 0..120u32 {
+            let k = kinds[usize::from(n >= 60)];
+            let l = tiles::layout(&k).expect("a layout");
+            let t = Tex::new(&card, &k, &l, 0);
+            let (tiled, pieces) = painted(&l, n);
+            let read = Read { bytes: &tiled, offset: 0, image: &l, shift: 0 };
+            let uploads = vec![card.lay(&t, &read, &read.pieces((0, l.desc.mips)).0).expect("room").0];
+            card.send(Job { handle: u64::from(n), into: t.clone(), uploads, kept: None, since: Instant::now() });
+            all.push((t, l, pieces));
+            settle(&card, &mut worker);
+        }
+        let (before, _) = card.memory();
+        let (much, room) = (900 << 20, 8 << 30);
+        let state = |card: &Card| lock(&card.back).0;
+        // No room; then too little outside; then room, but not for long yet.
+        card.fetch_back(much, room, room);
+        card.fetch_back(OUTSIDE - 1, 0, room);
+        assert!(matches!(state(&card), Back::No));
+        card.fetch_back(much, 0, room);
+        card.fetch_back(much, 0, room);
+        assert!(matches!(state(&card), Back::Wanted(_)));
+        let long_ago = Instant::now() - STEADY;
+        lock(&card.back).0 = Back::Wanted(long_ago);
+        card.fetch_back(much, 0, room);
+        let since = card.moving().expect("they move");
+        let (began, mut moved) = (Instant::now(), 0);
+        while card.moving().is_some() && began.elapsed() < Duration::from_secs(20) {
+            worker.turn(&card, &mut |d| moved += usize::from(matches!(d, Done::Moved(_))));
+            worker.wait(&card);
+        }
+        settle(&card, &mut worker);
+        assert!(matches!(state(&card), Back::Over(..)), "{}", card.line());
+        assert_eq!(moved, all.len(), "{}", card.line());
+        assert!(lock(&card.heaps).iter().flatten().flatten().all(|h| h.born >= since), "{}", card.line());
+        assert!(card.memory().0 <= before + 2 * HEAP[1], "{} -> {}", before >> 20, card.memory().0 >> 20);
+        for (t, l, pieces) in &all {
+            assert!((0..l.desc.mips).all(|level| card.read(t, l, level).expect("read") == pieces[&(level, 0)]));
+        }
+        // Something else stays outside: that is no reason to do it again, more than that is.
+        lock(&card.back).0 = Back::Over(long_ago, much);
+        card.fetch_back(500 << 20, 0, room);
+        card.fetch_back(500 << 20, 0, room);
+        assert!(matches!(state(&card), Back::No));
+        card.fetch_back(much, 0, room);
+        assert!(matches!(state(&card), Back::Wanted(_)));
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
     }
 

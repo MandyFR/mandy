@@ -196,7 +196,9 @@ pub(super) fn memory() -> Option<[u64; 3]> {
 
 /// The same in a few words, for the log.
 pub(super) fn memory_line([used, room, beside]: [u64; 3]) -> String {
-    format!("{} of {} MiB on the card, {} beside it", used >> 20, room >> 20, beside >> 20)
+    let strayed = super::strayed::bytes();
+    let moved = if strayed < super::strayed::WORTH_A_WORD { String::new() } else { format!(" ({} MiB of the card's moved out by Windows)", strayed >> 20) };
+    format!("{} of {} MiB on the card, {} beside it{moved}", used >> 20, room >> 20, beside >> 20)
 }
 
 /// What this process has of one kind of memory, and what Windows gives it.
