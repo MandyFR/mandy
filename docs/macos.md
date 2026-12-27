@@ -37,6 +37,18 @@ cargo build --release -p leonida-native -p leonida-native-pack --target x86_64-p
 cargo test -p leonida-native-pc --target x86_64-pc-windows-gnullvm --lib -- render::space
 ```
 
+## Playing
+
+`tools/macos/mandy.sh` starts it, once it knows the game's folder and Mandy's own program:
+
+```sh
+MANDY_GAME_DIR="/path/to/the game" MANDY_PROGRAM="/path/to/the folder with leonida.exe" tools/macos/mandy.sh
+```
+
+Both can stand in `~/Library/Application Support/Mandy/mandy.conf`, a line `NAME=value` each, as can any `LEONIDA_*`. Saves, cache, logs and the Wine prefix are in
+the same folder. It looks first whether Wine, D3DMetal, Microsoft's `d3dcompiler_47.dll`, the game and the program are there and names all that is not (`mandy.sh check` does only
+that). `tools/macos/tests/mandy-sh.sh` tests it with a made-up Wine.
+
 ## What is other there
 
 Measured on the Mac above unless it says otherwise.
