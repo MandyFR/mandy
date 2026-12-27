@@ -1614,7 +1614,11 @@ fn place(dir: &Path, entries: Vec<(PathBuf, Vec<u8>)>) -> Result<()> {
     };
     let (native, rest): (Vec<_>, Vec<_>) = entries.into_iter().partition(|(file, _)| is_native(file));
     // (`replace_all` put everything back. One that fails for another reason fails again, and says why.)
-    if native.is_empty() || rest.is_empty() || !native.iter().any(|(file, _)| error.to_string().contains(&*file.file_name().unwrap_or_default().to_string_lossy())) {
+    // By its whole name in the folder: the game has a `D3D12Core.dll` of its own. And not for a full disk, nor for a file
+    // another program holds, which are the player's to mend and take nothing away.
+    let said = error.to_string();
+    let its_own = native.iter().any(|(file, _)| said.contains(&*file.to_string_lossy()));
+    if rest.is_empty() || !its_own || said.starts_with("[disk-full]") || said.starts_with("[in-use]") {
         return Err(error);
     }
     replace::replace_all(dir, &rest, |_, _| {})?;
@@ -3287,6 +3291,24 @@ pub(crate) mod tests {
         let newer = files().into_iter().map(|(file, _)| (file, b"newer".to_vec())).collect();
         assert!(place(dir.path(), newer).is_err());
         assert_eq!((fs::read(at("leonida.exe")).unwrap(), fs::read(at("native/make-pack.exe")).unwrap()), (b"new".to_vec(), b"new".to_vec()));
+        fs::remove_dir(replace::staged(&at("leonida.exe"))).unwrap();
+        // The game's own file of the same name as one of the native engine's is the game's.
+        fs::create_dir_all(at("D3D12")).unwrap();
+        fs::create_dir(replace::staged(&at("D3D12/D3D12Core.dll"))).unwrap();
+        let two = ["D3D12/D3D12Core.dll", "native/D3D12/D3D12Core.dll"].map(|file| (PathBuf::from(file), b"newer".to_vec())).to_vec();
+        assert!(place(dir.path(), two).is_err());
+        assert!(at("native/make-pack.exe").exists());
+        // One of the native engine's that another program holds: nothing is taken away, and the player is told.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let held = fs::OpenOptions::new().read(true).share_mode(0).open(at("native/make-pack.exe")).unwrap();
+            let newer = files().into_iter().map(|(file, _)| (file, b"newer".to_vec())).collect();
+            assert!(place(dir.path(), newer).unwrap_err().to_string().starts_with("[in-use]"));
+            drop(held);
+            assert_eq!(fs::read(at("leonida.exe")).unwrap(), b"new");
+            assert!(at("native/leonida-native.exe").exists() && !at(LEFT_OUT).exists());
+        }
         assert!(is_native(Path::new("scripts/native/make-pack.exe")) && !is_native(Path::new("leonida.exe")));
     }
 
