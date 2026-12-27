@@ -219,14 +219,15 @@ mod tests {
     /// The second one is in hand too while it is brought up to date, and free after; one that another has is left to it.
     #[test]
     fn an_object_within_another_is_taken_where_it_is_free() {
-        let (one, two, three) = (HAND, HAND, HAND);
+        let (one, two, three, mut done) = (HAND, HAND, HAND, false);
         three.holds.store(48, SeqCst);
         let long = Duration::from_secs(60);
         one.alone(16, 1, long, || {
             two.alone(32, 1, long, || assert_eq!((one.holds.load(SeqCst), two.holds.load(SeqCst)), (16, 32)));
             assert_eq!(two.holds.load(SeqCst), 0);
-            three.alone(48, 1, long, || {});
+            three.alone(48, 1, long, || done = true);
         });
+        assert!(done, "it is brought up to date all the same");
         assert_eq!((one.holds.into_inner(), three.holds.into_inner()), (0, 48));
     }
 
