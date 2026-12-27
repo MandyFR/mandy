@@ -24,7 +24,7 @@ const CANNOT: i32 = 77;
 const TITLE: &str = "7952987A";
 
 /// What the other engine is told by names of its own, from what this one was told.
-const TOLD: [(&str, &str); 16] = [
+const TOLD: [(&str, &str); 17] = [
     ("LEONIDA_DLSS_PATH", "LEONIDA_NATIVE_DLSS_PATH"),
     ("LEONIDA_FSR_PATH", "LEONIDA_NATIVE_FSR_PATH"),
     ("LEONIDA_STREAMLINE_DIR", "LEONIDA_NATIVE_STREAMLINE_DIR"),
@@ -35,6 +35,7 @@ const TOLD: [(&str, &str); 16] = [
     // `native/crates/leonida-native-pc/src/settings/carried.rs`.)
     ("LEONIDA_RESOLUTION", "LEONIDA_NATIVE_RESOLUTION"),
     ("LEONIDA_DISPLAY_MODE", "LEONIDA_NATIVE_DISPLAY_MODE"),
+    ("LEONIDA_VSYNC", "LEONIDA_NATIVE_NO_TEARING"),
     ("LEONIDA_FRAME_RATE", "LEONIDA_NATIVE_FRAME_RATE"),
     ("LEONIDA_UPSCALER", "LEONIDA_NATIVE_UPSCALER"),
     ("LEONIDA_UPSCALER_SCALE", "LEONIDA_NATIVE_UPSCALER_SCALE"),
@@ -221,9 +222,10 @@ mod tests {
         let told = told(|name| match name {
             "LEONIDA_DLSS_PATH" => Some(r"D:\dlss".into()),
             "LEONIDA_FSR_PATH" => Some(" ".into()),
+            "LEONIDA_VSYNC" => Some("1".into()),
             _ => None,
         });
-        assert_eq!(told, [("LEONIDA_NATIVE_DLSS_PATH", r"D:\dlss".to_owned())]);
+        assert_eq!(told, [("LEONIDA_NATIVE_DLSS_PATH", r"D:\dlss".to_owned()), ("LEONIDA_NATIVE_NO_TEARING", "1".to_owned())]);
     }
 
     #[test]

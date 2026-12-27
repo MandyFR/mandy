@@ -167,6 +167,9 @@
   {:else if mod.missingNeeds.length > 0 && !names}
     <p class="warn">{t('mods.needs', { files: mod.missingNeeds.join(', ') })}</p>
   {/if}
+  {#if mod.caution}
+    <p class="warn">{describe(mod.caution, i18n.lang)}</p>
+  {/if}
   {#if mod.state === 'changed' && mod.changed.length > 0}
     <p class="warn">{t('mods.changed_files', { files: mod.changed.join(', ') })}</p>
   {/if}

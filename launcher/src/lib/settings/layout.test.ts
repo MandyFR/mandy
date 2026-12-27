@@ -130,6 +130,7 @@ describe('the rows', () => {
       'gameDisplay',
       'resolution',
       'frame_rate',
+      'vsync',
       'sync_interval',
       'gamma',
       'hdr',
@@ -156,6 +157,16 @@ describe('the rows', () => {
     expect(definitionKeys).toContain('trainer')
     expect(definitionKeys).toContain('ultimate_edition')
     expect(rust).toMatch(/Target::Trainer => Some\("off"\)/)
+  })
+  test('an option kept in the F1 menu’s file alone is a switch here and in F1, off by itself', () => {
+    const f1 = readFileSync(join(process.cwd(), '..', 'crates', 'leonida-hle', 'src', 'settings', 'extra.rs'), 'utf8')
+    const kept = allRows.filter(({ row }) => row.source.kind === 'f1')
+    expect(kept.map(({ tab, row }) => [tab, row.id, row.source.key, row.control])).toEqual([
+      ['display', 'vsync', 'vsync', 'switch'],
+      ['paths', 'skipIntro', 'skip_intro', 'switch'],
+    ])
+    for (const { row } of kept)
+      expect(f1).toContain(`Start { key: "${row.source.key}", store: Store::Menu, values: OFF_ON,`)
   })
   test('the detail of textures is with the picture’s quality, seen without scrolling: it is what 8 GB cards lower', () => {
     const rows = SETTINGS_LAYOUT.image.find((section) => section.id === 'quality')!.rows
