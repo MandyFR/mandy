@@ -141,6 +141,8 @@ pub(crate) fn device_made(device: &ID3D12Device) {
             .and_then(|adapter| adapter.GetDesc1())
             .ok()
     };
+    // (Not as a frame generation tool may have it.)
+    let desc = desc.map(crate::real_card::of);
     let card = desc.as_ref().and_then(|d| {
         let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
         Generation::of(d.VendorId, d.DeviceId, &String::from_utf16_lossy(&d.Description[..end]))
