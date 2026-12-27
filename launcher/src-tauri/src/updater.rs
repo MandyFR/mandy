@@ -1653,16 +1653,31 @@ pub fn note_runtime_version(folder: &Path, version: &str) -> Result<()> {
     fs::write(folder.join(RUNTIME_VERSION_FILE), version).context("Noting the installed version")
 }
 
-/// `info` against the runtime in use (`core_exe`), when an update made it newer than this launcher.
+/// `info` against the runtime in use (`core_exe`), whose version is its own here: an update may have made it newer than
+/// this launcher, and going back to an older version ([`OLDER`]) older. Then the way up again is an update, to this
+/// launcher's version when there is none after it.
 #[cfg(target_os = "linux")]
 pub fn against_installed_runtime(mut info: UpdateInfo, core_exe: &Path) -> UpdateInfo {
-    if let Some(version) = core_exe.parent().and_then(runtime_version)
-        && is_newer(&info.current_version, &version)
-    {
+    if let Some(version) = core_exe.parent().and_then(runtime_version) {
         info.current_version = version;
-        info.update_available &= is_newer(&info.current_version, &info.latest_version);
+        info.update_available = is_newer(&info.current_version, &info.latest_version);
     }
     info
+}
+
+/// The version of Mandy the player has: this launcher's, and on Linux that of the runtime in use.
+fn version_in_use(base: &Path) -> String {
+    let of_runtime = || runtime_version(Config::saved_in(base)?.paths.leonida_exe.parent()?);
+    Some(()).filter(|()| cfg!(target_os = "linux")).and_then(|()| of_runtime()).unwrap_or_else(|| CURRENT_VERSION.to_owned())
+}
+
+/// The release of this launcher's own version, for a runtime that went back to an older one.
+#[cfg(target_os = "linux")]
+fn own_release(base: &Path) -> Result<Option<Offer>> {
+    let log = |line: &str| log_line(base, line);
+    let known = address_book::current(base, &log);
+    let fetch = HttpFetch::new(http_client(Duration::from_secs(20))?, &known);
+    find(&fetch, &Sides::ask(&fetch, &known), &[CURRENT_VERSION.to_owned()], &log).map_err(|error| with_places(base, error))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1673,6 +1688,13 @@ pub fn against_installed_runtime(info: UpdateInfo, _core_exe: &Path) -> UpdateIn
 fn install_latest(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<UpdateInfo> {
     let Checked { info, offer } = checked(base)?;
     let info = against_installed_runtime(info, core_exe);
+    #[cfg(target_os = "linux")]
+    let offer = match offer {
+        None if info.update_available => {
+            Some(own_release(base)?.with_context(|| format!("Mandy v{CURRENT_VERSION} is not online now"))?)
+        }
+        offer => offer,
+    };
     let Some(offer) = offer.filter(|_| info.update_available) else {
         bail!("Mandy v{} is already up to date", info.current_version)
     };
@@ -1684,7 +1706,12 @@ fn install_latest(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<Updat
     ensure_game_closed(&install_dir)?;
     #[cfg(target_os = "linux")]
     let launcher = {
-        let launcher = new_linux_launcher(app, &client, &offer, &temp, &install_dir, base);
+        // (This launcher's own version: it is there.)
+        let launcher = if is_newer(CURRENT_VERSION, &offer.version) {
+            new_linux_launcher(app, &client, &offer, &temp, &install_dir, base)
+        } else {
+            Ok(None)
+        };
         // That download took its time too.
         ensure_game_closed(&install_dir)?;
         launcher
@@ -1873,8 +1900,9 @@ pub fn look_at_zip(base: &Path, path: &Path) -> Result<GivenZip> {
     let fetch = HttpFetch::new(http_client(Duration::from_secs(20))?, &known);
     let origin = origin_of(&fetch, &version, &sha256, &known, &log);
     log(&format!("a zip given by hand, v{version} ({sha256}): {origin:?}"));
-    let older = is_newer(&version, CURRENT_VERSION);
-    let given = GivenZip { path: path.to_owned(), sha256, version, current_version: CURRENT_VERSION.to_owned(), origin, older };
+    let current_version = version_in_use(base);
+    let older = is_newer(&version, &current_version);
+    let given = GivenZip { path: path.to_owned(), sha256, version, current_version, origin, older };
     *GIVEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(given.clone());
     Ok(given)
 }
@@ -2049,8 +2077,22 @@ pub(crate) mod tests {
         // Another folder chosen since has its own version, and one never updated has none.
         assert!(against_installed_runtime(info("2.1.5"), &other).update_available);
         assert!(against_installed_runtime(info("2.1.5"), Path::new("")).update_available);
+        // Gone back to an older one: the version of this launcher is the way up again.
         note_runtime_version(other.parent().unwrap(), "2.1.3").unwrap();
-        assert_eq!(against_installed_runtime(info("2.1.4"), &other).current_version, "2.1.4");
+        let back = against_installed_runtime(info("2.1.4"), &other);
+        assert_eq!((back.current_version.as_str(), back.update_available), ("2.1.3", true));
+    }
+
+    #[test]
+    fn the_version_in_use_is_that_of_the_runtime_where_it_has_its_own() {
+        let base = tempfile::tempdir().unwrap();
+        assert_eq!(version_in_use(base.path()), CURRENT_VERSION);
+        let mut config = Config::default();
+        config.paths.leonida_exe = base.path().join(GAME_RUNTIME);
+        config.save(base.path()).unwrap();
+        assert_eq!(version_in_use(base.path()), CURRENT_VERSION, "never noted");
+        note_runtime_version(base.path(), "2.1.3").unwrap();
+        assert_eq!(version_in_use(base.path()), if cfg!(target_os = "linux") { "2.1.3" } else { CURRENT_VERSION });
     }
 
     #[test]

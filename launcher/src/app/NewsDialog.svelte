@@ -4,7 +4,7 @@
   import { useStores } from '../lib/state/context'
   import Button from '../lib/ui/Button.svelte'
   import { modal } from '../lib/ui/modal'
-  import { messageOf, onLinux } from '../lib/util'
+  import { messageOf } from '../lib/util'
 
   /** What a version brings, in a few lines: by itself after an update, or from "What's new" in the top bar. */
   let {
@@ -51,7 +51,7 @@
     <div class="acts">
       <Button variant="primary" onclick={onclose}>{t('news.close')}</Button>
       <Button variant="ghost" onclick={() => void all()}>{t('news.all')}</Button>
-      {#if updated && onolder && !onLinux()}
+      {#if updated && onolder}
         <Button variant="ghost" onclick={onolder}>{t('update.older')}</Button>
       {/if}
     </div>
