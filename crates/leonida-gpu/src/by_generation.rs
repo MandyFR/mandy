@@ -392,6 +392,8 @@ mod tests {
             println!("SKIP: no D3D12 device");
             return;
         };
+        let nvidia = crate::host::host().and_then(|h| h.adapter_vendor_id()) == Some(NVIDIA);
+        let pairs_on = nvidia && !crate::host::on_wine();
         std::thread::scope(|s| {
             for half in READ_LATER.chunks(READ_LATER.len().div_ceil(3)) {
                 let plain = &plain;
@@ -399,7 +401,10 @@ mod tests {
                     for switch in half {
                         let by_hand = key("game", "ours", &[(switch, "0"), ("LEONIDA_HOST_GENERATION", "ada")]);
                         let programs_own = matches!(*switch, "LEONIDA_ROOT_TABLES_PIXEL" | "LEONIDA_CUBE_ARRAYS");
-                        assert_eq!(by_hand.as_ref() == Some(plain), programs_own, "{switch}");
+                        // (Off already on another card or under Wine: there, held against the key it gives on.)
+                        let on = (*switch == "LEONIDA_HALF_PAIRS" && !pairs_on)
+                            .then(|| key("game", "ours", &[(switch, "1"), ("LEONIDA_HOST_GENERATION", "ada")]).unwrap());
+                        assert_eq!(by_hand.as_ref() == Some(on.as_ref().unwrap_or(plain)), programs_own, "{switch}");
                         for path in ["game", "warm"] {
                             assert_eq!(key(path, switch, &[("LEONIDA_HOST_GENERATION", "ampere")]), by_hand, "{path} {switch}");
                         }
