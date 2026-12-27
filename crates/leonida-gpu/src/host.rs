@@ -4809,7 +4809,8 @@ fn card_line(name: &str, vendor: u32, device: u32, driver: Option<u64>, own_mb: 
 fn say_card(adapter: Option<&IDXGIAdapter3>) {
     // SAFETY: plain queries of a live adapter that fill our structures.
     let line = adapter.and_then(|adapter| unsafe {
-        let desc = adapter.GetDesc1().ok()?;
+        // (A report names the card that is there; that a tool has it as another is said once, beside it.)
+        let desc = crate::real_card::of(adapter.GetDesc1().ok()?);
         let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         let name = String::from_utf16_lossy(&desc.Description[..end]);
         let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64);
