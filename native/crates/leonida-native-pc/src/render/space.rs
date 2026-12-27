@@ -73,6 +73,10 @@ const KEPT: u64 = 300;
 const LOW: usize = (32 << 20) / GRANULE as usize;
 /// ... and so many heaps with nothing in them stay for good (No less than [`LOW`], or what goes back is made ahead again at once.)
 const SPARE: usize = (48 << 20) / HEAP as usize;
+/// [`SPARE`], and no more than [`LOW`] while the card is short of memory.
+fn spare() -> usize {
+    if card::short() { LOW * GRANULE as usize / HEAP as usize } else { SPARE }
+}
 /// The most blocks of the title's memory that the card is shown.
 const SHOWS: usize = 4096;
 /// How much is taken at the most until two kinds of memory lie in a row.
@@ -131,6 +135,8 @@ struct Tiles {
     heap: Option<Heap>,
     /// How many of its tiles are dealt out.
     used: u32,
+    /// Entries for this heap still in the empty queue, including stale ones.
+    queued: usize,
     /// For each tile the places in the windows it was mapped to; some show another one by now. None for a heap that is somebody's as a whole:
     /// that stays for good.
     shows: Vec<Vec<Place>>,
@@ -138,10 +144,14 @@ struct Tiles {
 
 impl Tiles {
     fn whole(heap: Heap) -> Tiles {
-        Tiles { heap: Some(heap), used: 0, shows: Vec::new() }
+        Tiles { heap: Some(heap), used: 0, queued: 0, shows: Vec::new() }
     }
     fn dealt(heap: Heap) -> Tiles {
-        Tiles { heap: Some(heap), used: 0, shows: vec![Vec::new(); (HEAP / GRANULE) as usize] }
+        Tiles { heap: Some(heap), used: 0, queued: 0, shows: vec![Vec::new(); (HEAP / GRANULE) as usize] }
+    }
+    fn emptied(&mut self, now: u64, n: u32) -> (u64, u32, Instant) {
+        self.queued += 1;
+        (now, n, Instant::now())
     }
     fn there(&self) -> &Heap {
         self.heap.as_ref().expect("a heap something lies in is there")
@@ -1040,6 +1050,18 @@ impl Space {
         if let Some(s) = self.shown(address) {
             return address + len <= s.to;
         }
+        let first = address / GRANULE;
+        let last = (address + len.max(1) - 1) / GRANULE;
+        if first == last {
+            return self.granule(first) != 0;
+        }
+        // A part stays in its OnceLock. Reuse it for the range, but read each granule afresh.
+        if first / PER == last / PER {
+            let Some(part) = self.part(first / PER) else { return false };
+            let range = (first % PER) as usize..=(last % PER) as usize;
+            return part.granules[range].iter().all(|g| g.load(Acquire) != 0);
+        }
+        // Over a seam, the first window must show the following granules too.
         Self::touched(address, len)
             .all(|(g, over)| self.granule(g) != 0 && (!over || self.also_before(g)))
     }
@@ -1321,7 +1343,8 @@ impl Space {
                 let heap = &mut b.heaps[tile.0 as usize];
                 heap.used -= 1;
                 if heap.used == 0 {
-                    b.empty.push_back((now, tile.0, Instant::now()));
+                    let entry = heap.emptied(now, tile.0);
+                    b.empty.push_back(entry);
                 }
                 // Its old place in the window still shows the tile until the address is used again: nothing reads there.
                 self.set_granule(g, 0);
@@ -1416,20 +1439,26 @@ impl Space {
     /// Heaps nothing was in for [`KEPT`] frames, or for too long by the clock ([`card::is_done_with`]), go back to the card, but for [`SPARE`].
     fn heaps_go(&self, b: &mut Backing, now: u64) {
         let (mut going, mut spared) = (Vec::new(), Vec::new());
+        let idle = |t: &Tiles| t.used == 0 && t.heap.is_some() && !t.shows.is_empty();
+        // Under the backing lock only the heaps retired below can change this count.
+        let mut remaining = None;
         while let Some(&(since, n, at)) = b.empty.front()
             && (since + KEPT <= now || card::is_done_with(at))
         {
             b.empty.pop_front();
-            let idle = |t: &Tiles| t.used == 0 && t.heap.is_some() && !t.shows.is_empty();
-            // (Used again since: if it ran empty again, that is written down behind this one.)
-            if !idle(&b.heaps[n as usize]) || b.empty.iter().any(|e| e.1 == n) {
+            let tiles = &mut b.heaps[n as usize];
+            tiles.queued -= 1;
+            // Only the last return can retire a heap that ran empty more than once.
+            if tiles.queued != 0 || !idle(tiles) {
                 continue;
             }
-            if b.heaps.iter().filter(|t| idle(t)).count() <= SPARE {
-                spared.push((now, n, Instant::now()));
-                continue;
+            let left = remaining.get_or_insert_with(|| b.heaps.iter().filter(|t| idle(t)).count());
+            if *left <= spare() {
+                spared.push(b.heaps[n as usize].emptied(now, n));
+            } else if let Some(heap) = self.nothing_leads_to(b, n) {
+                going.push(heap);
+                *left -= 1;
             }
-            going.extend(self.nothing_leads_to(b, n));
         }
         b.empty.extend(spared);
         if !going.is_empty() {
@@ -2058,6 +2087,30 @@ mod tests {
     }
 
     #[test]
+    fn backing_checks_include_holes_and_the_first_byte_across_a_seam() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        let seam = 5 * STEP;
+        let start = seam - 3 * GRANULE;
+        space.back(start, 1).expect("first granule");
+        space.back(seam - 1, 1).expect("third granule");
+        assert!(space.backed(start, GRANULE));
+        assert!(!space.backed(start + GRANULE, 0));
+        assert!(!space.backed(start, 3 * GRANULE));
+        assert_eq!(space.known_bytes(start + 1, 3 * GRANULE - 1), None);
+        space.back(start + GRANULE, 1).expect("middle granule");
+        assert!(space.backed(start + GRANULE, 0));
+        assert!(space.known_bytes(start + 1, 3 * GRANULE - 1).is_some());
+        space.back(seam, 1).expect("next window");
+        assert!(space.backed(seam, 1));
+        assert!(!space.backed(start, 3 * GRANULE + 1));
+        space.back(seam - 1, 2).expect("both windows");
+        assert!(space.backed(start, 3 * GRANULE + 1));
+        drop(space); // Submit and settle the pending mappings before checking the debug queue.
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
     fn what_lies_high_has_a_short_address_with_the_same_bytes() {
         let Some(gpu) = Gpu::get() else { return };
         let space = Space::new(&gpu.device).expect("the space");
@@ -2331,6 +2384,34 @@ mod tests {
             (0..32).for_each(|n| drop(textures.of(0x1000 * (n + 1), &shape).expect("a texture")));
             println!("{name}: {:.0} us each; {}", began.elapsed().as_secs_f64() * 1e6 / 32.0, textures.line().chars().take(40).collect::<String>());
         }
+    }
+
+    #[test]
+    fn only_the_last_empty_entry_can_retire_a_heap() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        let mut b = space.lock();
+        for _ in 0..SPARE + 2 {
+            Space::deal(&mut b, space.heap(HEAP).expect("a heap"));
+        }
+        // Heap zero ran empty twice. Its first entry must yield to heaps one and two.
+        for n in (0..SPARE as u32 + 2).chain([0]) {
+            let entry = b.heaps[n as usize].emptied(0, n);
+            b.empty.push_back(entry);
+        }
+        space.heaps_go(&mut b, KEPT);
+        assert_eq!(b.vacant.iter().copied().collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(b.gone.len(), 2);
+        assert_eq!(b.empty.len(), SPARE);
+        assert_eq!(b.empty.back().unwrap().1, 0);
+        // Spare entries are counted again. A reused heap number starts with no entries.
+        Space::deal(&mut b, space.heap(HEAP).expect("a replacement"));
+        assert_eq!(b.heaps[1].queued, 0);
+        space.heaps_go(&mut b, 2 * KEPT);
+        assert!(b.heaps[3].heap.is_none());
+        assert_eq!(b.gone.len(), 3);
+        assert_eq!(b.empty.len(), SPARE - 1);
+        assert!(b.empty.iter().all(|&(_, n, _)| b.heaps[n as usize].queued == 1));
     }
 
     #[test]

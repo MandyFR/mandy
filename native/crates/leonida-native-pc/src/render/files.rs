@@ -441,6 +441,47 @@ impl Record {
     }
 }
 
+/// Keep adjacent releases from one frame together. A slot can return in a
+/// different turn, so keep every pair in release order.
+#[derive(Default)]
+struct Leaving {
+    batches: VecDeque<(u64, Vec<(u32, u32)>)>,
+}
+
+impl Leaving {
+    // Limit growth under the books lock. A handle with more slots keeps its own vector.
+    const BATCH: usize = 4096;
+
+    fn add(&mut self, frame: u64, slots: impl ExactSizeIterator<Item = (u32, u32)>) {
+        if slots.len() == 0 {
+            return;
+        }
+        if let Some((last, batch)) = self.batches.back_mut()
+            && *last == frame
+            && batch.len() + slots.len() <= Self::BATCH
+        {
+            batch.extend(slots);
+        } else {
+            self.batches.push_back((frame, slots.collect()));
+        }
+    }
+
+    /// Detach whole batches before notifying slots. Usually only one batch
+    /// expires, so keep the first without allocating a list for it.
+    fn due(&mut self, now: u64) -> Option<impl Iterator<Item = Vec<(u32, u32)>> + use<>> {
+        let mut ready = std::iter::from_fn(|| {
+            let (since, _) = self.batches.front()?;
+            if since + FRAMES > now {
+                return None;
+            }
+            self.batches.pop_front().map(|(_, slots)| slots)
+        });
+        let first = ready.next()?;
+        let others: Vec<_> = ready.collect();
+        Some(std::iter::once(first).chain(others))
+    }
+}
+
 struct Books {
     /// By a handle's number: which generation of it is the one there is, and that.
     all: Vec<(u16, Option<Box<Record>>)>,
@@ -449,7 +490,7 @@ struct Books {
     plain: BTreeMap<(u64, Key), u64>,
     store: Store,
     /// Slots of handles that were given up, and in which frame.
-    leaving: VecDeque<(u64, Vec<(u32, u32)>)>,
+    leaving: Leaving,
 }
 
 fn record(all: &mut [(u16, Option<Box<Record>>)], handle: u64) -> Option<&mut Record> {
@@ -502,9 +543,7 @@ impl Books {
         if let (Some(name), Some(tex)) = (r.name, &r.latest) {
             self.store.leave(name, tex);
         }
-        if !r.slots.is_empty() {
-            self.leaving.push_back((frame, r.slots.iter().map(|(&slot, &(turn, _))| (slot, turn)).collect()));
-        }
+        self.leaving.add(frame, r.slots.iter().map(|(&slot, &(turn, _))| (slot, turn)));
         Some(r)
     }
 }
@@ -668,7 +707,7 @@ impl Files {
     pub(crate) fn new(device: &ID3D12Device) -> Result<Arc<Files>, String> {
         Ok(Arc::new(Files {
             card: Card::new(device)?,
-            books: Mutex::new(Books { all: Vec::new(), free: VecDeque::new(), plain: BTreeMap::new(), store: Store::default(), leaving: VecDeque::new() }),
+            books: Mutex::new(Books { all: Vec::new(), free: VecDeque::new(), plain: BTreeMap::new(), store: Store::default(), leaving: Leaving::default() }),
             buffers: RwLock::default(),
             reading: AtomicUsize::new(0),
             blocks: Arc::default(),
@@ -1360,15 +1399,9 @@ impl Files {
 
     pub(crate) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
-        let mut gone = Vec::new();
-        {
-            let mut books = self.books();
-            while books.leaving.front().is_some_and(|(since, _)| since + FRAMES <= now) {
-                gone.extend(books.leaving.pop_front().expect("just seen").1);
-            }
-        }
+        let Some(gone) = self.books().leaving.due(now) else { return };
         if let Some(who) = self.tell.get().and_then(Weak::upgrade) {
-            gone.into_iter().for_each(|(slot, turn)| who.left(slot, turn));
+            gone.flatten().for_each(|(slot, turn)| who.left(slot, turn));
         }
     }
 

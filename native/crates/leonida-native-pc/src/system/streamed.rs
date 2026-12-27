@@ -159,18 +159,32 @@ impl Kept {
         Kept { is: vec![0; (pages as usize).div_ceil(64)].into(), pages: 0, order: VecDeque::new(), most }
     }
 
-    fn has(&self, page: u32) -> bool {
-        self.is[(page / 64) as usize] & 1 << (page % 64) != 0
+    /// A mask for each word touched by the half-open page range.
+    fn masks(page: u32, pages: u32) -> impl Iterator<Item = (usize, u64)> {
+        let end = page + pages;
+        (page / 64..end.div_ceil(64)).map(move |word| {
+            let base = word * 64;
+            let low = u64::MAX << page.saturating_sub(base);
+            let high = u64::MAX >> 64u32.saturating_sub(end - base);
+            (word as usize, low & high)
+        })
     }
 
     /// `pages` from `page` on are in use again. Whether all of them have memory.
+    #[inline]
     fn take(&mut self, page: u32, pages: u32) -> bool {
+        if pages == 1 {
+            let word = &mut self.is[(page / 64) as usize];
+            let mask = 1 << (page % 64);
+            let had = *word & mask != 0;
+            *word &= !mask;
+            self.pages -= u32::from(had);
+            return had;
+        }
         let mut had = 0;
-        for p in page..page + pages {
-            if self.has(p) {
-                self.is[(p / 64) as usize] &= !(1 << (p % 64));
-                had += 1;
-            }
+        for (word, mask) in Self::masks(page, pages) {
+            had += (self.is[word] & mask).count_ones();
+            self.is[word] &= !mask;
         }
         self.pages -= had;
         had == pages
@@ -178,27 +192,58 @@ impl Kept {
 
     /// They came back. `gone` gets those that have waited the longest, once there are too many: what is no longer kept has no memory.
     fn give(&mut self, page: u32, pages: u32, mut gone: impl FnMut(u32, u32)) {
-        for p in page..page + pages {
-            self.is[(p / 64) as usize] |= 1 << (p % 64);
+        if pages == 1 {
+            self.is[(page / 64) as usize] |= 1 << (page % 64);
+        } else {
+            for (word, mask) in Self::masks(page, pages) {
+                self.is[word] |= mask;
+            }
         }
         self.pages += pages;
         self.order.push_back((page, pages));
         while self.pages > self.most {
             let Some((from, n)) = self.order.pop_front() else { return };
-            let mut run = 0;
-            for p in from..from + n {
-                if self.has(p) {
-                    self.is[(p / 64) as usize] &= !(1 << (p % 64));
-                    self.pages -= 1;
-                    run += 1;
-                } else if run != 0 {
-                    gone(p - run, run);
-                    run = 0;
+            if n == 1 {
+                if self.take(from, n) {
+                    gone(from, 1);
                 }
+                continue;
             }
-            if run != 0 {
-                gone(from + n - run, run);
+            self.release(from, n, &mut gone);
+        }
+    }
+
+    /// A queued range may be partly or entirely in use again. Release each
+    /// remaining run once, even if it crosses several words.
+    fn release(&mut self, from: u32, n: u32, gone: &mut impl FnMut(u32, u32)) {
+        let (mut start, mut end) = (0, 0);
+        for (word, mask) in Self::masks(from, n) {
+            let mut live = self.is[word] & mask;
+            if live == 0 {
+                continue;
             }
+            self.is[word] &= !mask;
+            self.pages -= live.count_ones();
+            // Each run begins at the lowest set bit left in this word.
+            while live != 0 {
+                let bit = live.trailing_zeros();
+                let count = (live >> bit).trailing_ones();
+                let at = word as u32 * 64 + bit;
+                if at != end {
+                    if start < end {
+                        gone(start, end - start);
+                    }
+                    start = at;
+                }
+                end = at + count;
+                if bit + count == 64 {
+                    break;
+                }
+                live &= u64::MAX << (bit + count);
+            }
+        }
+        if start < end {
+            gone(start, end - start);
         }
     }
 }

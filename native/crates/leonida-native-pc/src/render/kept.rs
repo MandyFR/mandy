@@ -42,19 +42,38 @@ struct Rooms {
     used: u64,
 }
 
-type Shard = Map<(u64, u32), Copy>;
+/// Keep each request counter alongside its own lock. Recording threads
+/// working on different shards used to write the same counter on every lookup.
+#[derive(Default)]
+#[repr(align(64))]
+struct Shard {
+    copies: Mutex<Map<(u64, u32), Copy>>,
+    asked: AtomicU64,
+}
+
+impl Shard {
+    fn request(&self) -> MutexGuard<'_, Map<(u64, u32), Copy>> {
+        let copies = locked(&self.copies);
+        // This lock serializes all writers. The log can still read without taking any shard locks.
+        self.asked.store(self.asked.load(Relaxed).wrapping_add(1), Relaxed);
+        copies
+    }
+}
+
+/// A live report can straddle concurrent requests. After the workers finish, every request counts exactly once.
+fn requests(shards: &[Shard]) -> u64 {
+    shards.iter().fold(0u64, |total, shard| total.wrapping_add(shard.asked.load(Relaxed)))
+}
 
 pub(crate) struct Kept {
     space: Arc<Space>,
-    shards: [Mutex<Shard>; SHARDS],
+    shards: [Shard; SHARDS],
     rooms: Mutex<Rooms>,
     frame: AtomicU64,
-    /// Copies made, those made again because their memory was written, and those that went; asked for; looked at again, and those of them that
-    /// were not the same although nobody wrote them.
+    /// Copies made, refreshed, retired, checked and found stale despite no recorded write.
     made: AtomicU64,
     again: AtomicU64,
     gone: AtomicU64,
-    asked: AtomicU64,
     looked: AtomicU64,
     stale: AtomicU64,
 }
@@ -78,13 +97,12 @@ impl Kept {
         let n = || AtomicU64::new(0);
         Kept {
             space,
-            shards: std::array::from_fn(|_| Mutex::default()),
+            shards: std::array::from_fn(|_| Shard::default()),
             rooms: Mutex::default(),
             frame: n(),
             made: n(),
             again: n(),
             gone: n(),
-            asked: n(),
             looked: n(),
             stale: n(),
         }
@@ -119,8 +137,7 @@ impl Kept {
         // (Asked before the bytes are read: what is written meanwhile makes the copy one to be made again.)
         let stamp = self.space.stamp(address, u64::from(size))?;
         let now = self.frame.load(Relaxed);
-        self.asked.fetch_add(1, Relaxed);
-        let mut shard = locked(&self.shards[self.shard(address)]);
+        let mut shard = self.shards[self.shard(address)].request();
         if let Some(c) = shard.get_mut(&(address, size)) {
             c.used = now;
             if c.stamp != stamp {
@@ -149,7 +166,7 @@ impl Kept {
     /// A frame ended: some copies nobody uses any more go, and one is looked at again.
     pub(crate) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
-        let mut shard = locked(&self.shards[now as usize % SHARDS]);
+        let mut shard = locked(&self.shards[now as usize % SHARDS].copies);
         let mut gone = Vec::new();
         shard.retain(|_, c| {
             let stays = c.used + IDLE > now;
@@ -208,13 +225,14 @@ impl Kept {
 
     pub(crate) fn line(&self) -> String {
         let n = |v: &AtomicU64| v.load(Relaxed);
+        let asked = requests(&self.shards);
         let r = locked(&self.rooms);
         format!(
             "constants off 256 bytes: {} copies made, {} made again, {} gone, asked for {} times; {} MiB; {} looked at again, {} not the same though nobody wrote them",
             n(&self.made),
             n(&self.again),
             n(&self.gone),
-            n(&self.asked),
+            asked,
             r.chunks.len() as u64 * CHUNK >> 20,
             n(&self.looked),
             n(&self.stale)
@@ -258,6 +276,24 @@ mod tests {
     }
 
     #[test]
+    fn request_counts_include_shared_and_independent_shards() {
+        let shards: [Shard; 5] = std::array::from_fn(|_| Shard::default());
+        std::thread::scope(|scope| {
+            for own in &shards[1..] {
+                scope.spawn(|| {
+                    for _ in 0..512 {
+                        drop(shards[0].request());
+                        drop(own.request());
+                    }
+                });
+            }
+        });
+        assert_eq!(shards[0].asked.load(Relaxed), 2048);
+        assert!(shards[1..].iter().all(|s| s.asked.load(Relaxed) == 512));
+        assert_eq!(requests(&shards), 4096);
+    }
+
+    #[test]
     fn a_copy_serves_until_its_memory_is_written_again() {
         let Some(gpu) = Gpu::get() else { return };
         let space = Arc::new(Space::new(&gpu.device).expect("the space"));
@@ -290,6 +326,7 @@ mod tests {
             assert_eq!(get(192), Some(first));
         }
         assert_eq!(kept.numbers(), (1, 0, 0));
+        assert_eq!(requests(&kept.shards), 4);
         // Written in the second piece alone: the copy is made again, in its place. Another length is another copy.
         write(address + 188, 6, 1);
         assert_eq!((get(192), words(first.0), kept.numbers()), (Some(first), (5, 6), (1, 1, 0)));
@@ -306,12 +343,15 @@ mod tests {
         for _ in 0..IDLE as usize + SHARDS {
             kept.frame();
         }
-        assert_eq!(locked(&kept.shards[kept.shard(address)]).len(), 0);
+        assert_eq!(locked(&kept.shards[kept.shard(address)].copies).len(), 0);
         assert!(get(192).is_some() && locked(&kept.rooms).chunks.len() == 1);
+        let asked = requests(&kept.shards);
         // No memory, or memory nobody sees written: no copy.
         // SAFETY: as above.
         unsafe { assert!(kept.get(9 << 30, 64).is_none() && kept.get(address, 0).is_none()) };
-        println!("{}", kept.line());
+        let line = kept.line();
+        assert!(line.contains(&format!("asked for {asked} times")));
+        println!("{line}");
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 }

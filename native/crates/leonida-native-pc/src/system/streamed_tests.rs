@@ -233,6 +233,40 @@ fn memory_waits_a_while_for_the_next() {
 }
 
 #[test]
+fn kept_pages_cross_words_without_releasing_live_neighbours() {
+    let mut kept = Kept::new(320, 196);
+    let mut gone = Vec::new();
+    kept.give(62, 196, |_, _| panic!("within budget"));
+    assert!(kept.take(64, 2));
+    assert!(kept.take(130, 1));
+    assert!(kept.take(135, 3));
+    assert!(!kept.take(257, 2));
+    // The queued range now has holes, including two in the same word.
+    kept.give(268, 8, |first, pages| gone.push((first, pages)));
+    assert_eq!(gone, [(62, 2), (66, 64), (131, 4), (138, 119)]);
+    assert_eq!(kept.pages, 8);
+    assert!(kept.take(268, 8));
+    assert_eq!(kept.pages, 0);
+}
+
+#[test]
+fn retaken_blocks_do_not_split_the_next_release() {
+    let mut kept = Kept::new(512, 256);
+    for _ in 0..128 {
+        kept.give(0, 128, |_, _| panic!("within budget"));
+        assert!(kept.take(0, 128));
+    }
+    let mut gone = Vec::new();
+    kept.give(128, 256, |_, _| panic!("within budget"));
+    // One whole word is back in use between the two remaining runs.
+    assert!(kept.take(192, 64));
+    kept.give(384, 65, |first, pages| gone.push((first, pages)));
+    assert_eq!(gone, [(128, 64), (256, 128)]);
+    assert!(kept.take(384, 65));
+    assert_eq!(kept.pages, 0);
+}
+
+#[test]
 fn runs_of_slots() {
     assert_eq!([0, 0xFFFF, 0b1111_0000_0011_1111, 0x7FFF, 0x5555].map(longest_run), [16, 0, 6, 1, 1]);
     assert_eq!((first_run(0b1011, 1), first_run(0b1011, 2), first_run(0, 16), first_run(1, 16)), (Some(2), Some(4), Some(0), None));

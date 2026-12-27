@@ -143,6 +143,46 @@ fn view_from(first: u32) -> [u32; 10] {
 }
 
 #[test]
+fn released_slots_share_a_batch_until_their_frame_is_due() {
+    let mut leaving = Leaving::default();
+    leaving.add(2, std::iter::empty());
+    assert!(leaving.batches.is_empty());
+
+    leaving.add(2, [(7, 1)].into_iter());
+    leaving.add(2, [(9, 1), (7, 2)].into_iter());
+    leaving.add(3, [(7, 3)].into_iter());
+    assert_eq!(leaving.batches.len(), 2);
+    let first = leaving.batches[0].1.as_ptr();
+    assert!(leaving.due(1 + FRAMES).is_none());
+    let mut due = leaving.due(2 + FRAMES).expect("released slots");
+    let gone = due.next().expect("the first frame");
+    assert!(due.next().is_none());
+    assert_eq!(gone.as_ptr(), first);
+    assert_eq!(gone, [(7, 1), (9, 1), (7, 2)]);
+
+    // A release can arrive late. It must stay behind the earlier calls.
+    leaving.add(5, [(8, 1)].into_iter());
+    leaving.add(3, [(7, 4)].into_iter());
+    assert!(leaving.due(4 + FRAMES).unwrap().flatten().eq([(7, 3)]));
+    assert!(leaving.due(5 + FRAMES).unwrap().flatten().eq([(8, 1), (7, 4)]));
+    assert!(leaving.due(6 + FRAMES).is_none());
+}
+
+#[test]
+fn a_large_release_keeps_all_its_slots() {
+    let mut leaving = Leaving::default();
+    let limit = Leaving::BATCH as u32;
+    leaving.add(0, (0..limit - 1).map(|slot| (slot, 1)));
+    leaving.add(0, [(limit - 1, 1)].into_iter());
+    leaving.add(0, [(limit, 1)].into_iter());
+    leaving.add(0, (0..limit + 1).map(|slot| (slot, 2)));
+    let sizes = leaving.batches.iter().map(|(_, batch)| batch.len());
+    assert!(sizes.eq([Leaving::BATCH, 1, Leaving::BATCH + 1]));
+    let gone = leaving.due(FRAMES).unwrap().flatten();
+    assert!(gone.eq((1..=2).flat_map(|turn| (0..=limit).map(move |slot| (slot, turn)))));
+}
+
+#[test]
 fn a_texture_is_shown_when_its_last_byte_is_there() {
     let Some(b) = Bench::new() else { return };
     let file = File::new(described(3, 512, 256, 1, 10, 98), 1);
@@ -214,12 +254,15 @@ fn a_texture_gets_finer_and_coarser_in_its_place() {
     assert!(Arc::ptr_eq(&fine, &b.texture(other).expect("a texture")));
     b.holds(other, &file, 1);
 
-    // Given up, both: its last frames over, the slot is told, and the memory is free as soon as nobody keeps the texture for later.
+    // Both handles leave in the same frame. Neither slot is told early.
+    assert!(matches!(f.view(other, 10, 2, None), Seen::Here { .. }));
     p.release(handle);
     p.release(other);
     assert!(matches!(f.view(handle, 9, 2, None), Seen::Nothing));
-    (0..FRAMES).for_each(|_| f.frame());
-    assert_eq!(*lock(&b.slots.left), [(9, 1)]);
+    (1..FRAMES).for_each(|_| f.frame());
+    assert!(lock(&b.slots.left).is_empty());
+    f.frame();
+    assert_eq!(*lock(&b.slots.left), [(9, 1), (10, 2)]);
     drop(fine);
     let kept = f.books().store.kept_bytes;
     assert!(kept > 0);
