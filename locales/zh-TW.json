@@ -901,6 +901,8 @@
         "setting.crowd_density.about": "路上行人的數量。越少，處理器越輕鬆。連線時以房主的選擇為準。",
         "setting.traffic_density.label": "街上的車輛",
         "setting.traffic_density.about": "行駛和停放車輛的數量。越少，處理器越輕鬆。連線時以房主的選擇為準。",
+        "setting.memory_warning.label": "記憶體不足提醒",
+        "setting.memory_warning.about": "Windows 幾乎沒有可配置的記憶體時在畫面上提示：遊戲可能會關閉。關閉此項只會隱藏提示，不會釋放記憶體。",
         "setting.perf_alerts.label": "效能提醒",
         "setting.perf_alerts.about": "自動：顯示記憶體已滿或正在準備大量著色器時在畫面上提示。永遠：一直顯示限制影格率的原因。",
         "status.alerts_put_away": "已隱藏，下次啟動遊戲時恢復。",

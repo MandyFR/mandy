@@ -902,6 +902,8 @@
         "setting.crowd_density.about": "路上行人的数量。越少，处理器越轻松。联机时以房主的选择为准。",
         "setting.traffic_density.label": "街上的车辆",
         "setting.traffic_density.about": "行驶和停放车辆的数量。越少，处理器越轻松。联机时以房主的选择为准。",
+        "setting.memory_warning.label": "内存不足提醒",
+        "setting.memory_warning.about": "Windows 几乎没有可分配的内存时在画面上提示：游戏可能会关闭。关闭此项只会隐藏提示，不会释放内存。",
         "setting.perf_alerts.label": "性能提醒",
         "setting.perf_alerts.about": "自动：显存已满或正在准备大量着色器时在画面上提示。始终：一直显示限制帧率的原因。",
         "status.alerts_put_away": "已隐藏，下次启动游戏时恢复。",

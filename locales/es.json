@@ -900,6 +900,8 @@
         "setting.crowd_density.about": "Cuántos transeúntes hay. Menos alivia el procesador. En línea, la elección del anfitrión vale para todos.",
         "setting.traffic_density.label": "Coches en las calles",
         "setting.traffic_density.about": "Cuántos coches circulan y están aparcados. Menos alivia el procesador. En línea, la elección del anfitrión vale para todos.",
+        "setting.memory_warning.label": "Aviso de poca memoria",
+        "setting.memory_warning.about": "Un aviso en pantalla cuando a Windows casi no le queda memoria que dar: el juego puede cerrarse. Desactivarlo lo oculta, sin liberar memoria.",
         "setting.perf_alerts.label": "Avisos de rendimiento",
         "setting.perf_alerts.about": "Auto: un aviso en pantalla cuando la memoria de la tarjeta está llena o se preparan muchos shaders. Siempre: lo que limita tus fotogramas, todo el tiempo.",
         "status.alerts_put_away": "Ocultos hasta el próximo inicio del juego.",
