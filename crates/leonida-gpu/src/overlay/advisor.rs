@@ -169,7 +169,7 @@ struct AdvisorSample {
     vram: Option<Usage>,
     /// The PC's memory shared with the card; `None` likewise.
     shared: Option<Usage>,
-    /// What the system could still commit (RAM + pagefile), bytes.
+    /// What the system could still commit (RAM + pagefile, with what that may still grow by), bytes.
     commit_left: Option<u64>,
     /// `crate::low_commit` says it by itself: no alert of ours for it.
     commit_told: bool,
@@ -783,7 +783,7 @@ fn gather() -> AdvisorSample {
         gpu_busy: super::pill::card_busy().map(|busy| busy as f32 * 100.0),
         vram: usage(0),
         shared: usage(1),
-        commit_left: crate::ram::commit_free(),
+        commit_left: crate::low_commit::left(LOW_COMMIT),
         commit_told: crate::low_commit::watched(),
         compiling: crate::pipeline::compiling(),
         startup: !crate::pipeline::in_play(),

@@ -1280,6 +1280,7 @@ pub fn notices_from(take: fn() -> Option<String>) {
 }
 
 pub use make::configure_graphics_pipeline_residency;
+pub(crate) use make::page_files_may_grow;
 
 /// Keeps compiled host pipelines (as blobs), and the list of title pipelines
 /// to start early, in `dir` (a folder of the cache) across runs. The old

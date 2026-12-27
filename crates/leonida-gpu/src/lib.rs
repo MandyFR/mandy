@@ -188,6 +188,7 @@ mod fgclock;
 mod longsession;
 mod lostbefore;
 mod low_commit;
+pub use low_commit::ask as ask_memory_warning;
 #[cfg(windows)]
 pub mod nvprofile;
 pub mod object;

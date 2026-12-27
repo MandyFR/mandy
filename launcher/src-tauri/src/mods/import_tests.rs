@@ -169,6 +169,7 @@ fn offered(id: &str, file: &str, body: &[u8]) -> Mod {
         tried: None,
         waits: None,
         withdrawn: false,
+        caution: None,
         needs: Vec::new(),
         settings: Vec::new(),
         assets: vec![Asset {
