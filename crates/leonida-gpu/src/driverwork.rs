@@ -50,7 +50,7 @@ impl Work {
     }
 
     pub(crate) fn look(&mut self, now: Instant) {
-        let now_is = || action(std::env::var("LEONIDA_DRIVER_WORK").ok().as_deref(), crate::dlssfg::running().is_some());
+        let now_is = || action(std::env::var("LEONIDA_DRIVER_WORK").ok().as_deref(), crate::dlssfg::running().is_some() && !crate::arc::background_is_off());
         let Some(action) = self.due(now, now_is) else { return };
         let Some(host) = crate::host::host() else { return };
         let told = host.device.cast::<ID3D12Device6>().and_then(|device| {
