@@ -1594,19 +1594,23 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
+    let camera = CAMERA_SOURCE.get().and_then(|read| read());
+    let pose = camera.as_ref().and_then(|c| View::of_dispatch(c, d.planes, d.fov, d.depth_inverted)).map(|view| view.pose());
+    let frame = crate::frame::current();
+    let before = held(&LAST_DISPATCH).replace((frame, pose));
     let inputs = Inputs {
         copies,
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
         vectors_scale: d.vectors_scale,
         jitter: d.jitter,
-        reset: d.reset,
+        reset: if resets_at_cuts() { kept_reset(d.reset, before, frame, pose) } else { d.reset },
         planes: d.planes,
         fov: d.fov,
         depth_inverted: d.depth_inverted,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
-        camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        camera,
         consumed: crate::framewarp::snapshot_consumed(),
     };
     if crate::framewarp::runs() {
@@ -1624,6 +1628,37 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     }
     pending.push((key, inputs));
     PENDING_ANY.store(true, Relaxed);
+}
+
+/// Where a camera stands, its back axis and its vertical field of view (radians).
+type Pose = ([f64; 3], [f64; 3], f64);
+
+/// The title's frame and its camera at the last dispatch whose inputs were copied ([`kept_reset`]).
+static LAST_DISPATCH: Mutex<Option<(u64, Option<Pose>)>> = Mutex::new(None);
+
+/// Whether the camera went from `a` to `b` by a cut: 25 m away, turned by 45 degrees or more, or a field of view a
+/// quarter wider or narrower, from one frame to the next.
+fn cut(a: &Pose, b: &Pose) -> bool {
+    let far: f64 = (0..3).map(|i| (b.0[i] - a.0[i]).powi(2)).sum();
+    let along: f64 = (0..3).map(|i| a.1[i] * b.1[i]).sum();
+    far > 25.0 * 25.0 || along < std::f64::consts::FRAC_1_SQRT_2 || (b.2 - a.2).abs() > 0.25 * a.2
+}
+
+/// Whether frame generation starts anew where the title asked its upscaler to (`asked`): only where a cut is not ruled
+/// out, as with no dispatch the frame before (`before`: that one's frame and camera), a camera not known, or a cut
+/// since. The title asks also where the camera has gone on as ever, and then a generated picture was lost for nothing.
+/// The upscaler itself takes every reset the title asks. Adapted from a GPL-3.0-or-later port (docs/credits.md).
+fn kept_reset(asked: bool, before: Option<(u64, Option<Pose>)>, frame: u64, now: Option<Pose>) -> bool {
+    match (before, now) {
+        (Some((then, Some(a))), Some(b)) => asked && (frame > then.saturating_add(1) || cut(&a, &b)),
+        _ => asked,
+    }
+}
+
+/// `LEONIDA_FG_RESET_CUTS`, on unless turned off.
+fn resets_at_cuts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_FG_RESET_CUTS"))
 }
 
 fn take_pending<T>(pending: &mut Vec<(usize, T)>, list: usize) -> Option<T> {
@@ -1659,6 +1694,24 @@ pub(crate) fn submitted(lists: &[This]) {
         }
     }
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
+}
+
+#[cfg(test)]
+#[test]
+fn the_title_s_reset_stands_where_a_cut_is_not_ruled_out() {
+    let at = |x: f64| -> Pose { ([x, 0.0, 0.0], [0.0, 0.0, 1.0], 1.0) };
+    let before = Some((10, Some(at(0.0))));
+    // The frame after, half a metre on: the title's camera at 200 km/h and 100 frames a second.
+    assert!(!kept_reset(true, before, 11, Some(at(0.5))));
+    assert!(!kept_reset(false, before, 11, Some(at(50.0))), "none where the title asked none");
+    // A cut to another place, another direction, another lens.
+    let turned: Pose = ([0.0; 3], [0.8, 0.0, 0.6], 1.0);
+    let zoomed: Pose = ([0.0; 3], [0.0, 0.0, 1.0], 0.7);
+    assert!([at(50.0), turned, zoomed].into_iter().all(|to| kept_reset(true, before, 11, Some(to))));
+    // A frame without a dispatch, a camera not known, no dispatch before.
+    assert!(kept_reset(true, before, 12, Some(at(0.5))));
+    assert!(kept_reset(true, before, 11, None) && kept_reset(true, Some((10, None)), 11, Some(at(0.5))));
+    assert!(kept_reset(true, None, 11, Some(at(0.5))));
 }
 
 #[cfg(test)]
@@ -1720,6 +1773,11 @@ impl View {
     /// From the title's camera, if it is one: finite, its axes of length
     /// one and at right angles, and its projection the one the dispatch
     /// names.
+    fn pose(&self) -> Pose {
+        let row = |i: usize| [0, 1, 2].map(|j| self.to_world[i][j]);
+        (row(3), row(2), f64::from(self.fov))
+    }
+
     fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
         View::of_dispatch(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
     }
