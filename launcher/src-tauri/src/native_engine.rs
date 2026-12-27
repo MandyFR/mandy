@@ -82,7 +82,7 @@ pub fn settle(dir: &Path, log: &dyn Fn(&str)) {
 
 /// Not while a newer one waits for its place: this leonida.exe is not the one the old one was made with. (On Linux it runs
 /// under Proton, as the usual one does.)
-fn is_there(leonida_exe: &Path) -> bool {
+pub fn is_there(leonida_exe: &Path) -> bool {
     cfg!(any(windows, target_os = "linux")) && leonida_exe.parent().is_some_and(|dir| dir.join(FILES[0]).is_file() && !waits(dir))
 }
 
