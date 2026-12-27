@@ -190,6 +190,8 @@ pub enum Target {
     /// When a performance problem, or what holds the frame rate, is said on the picture
     /// (`leonida_gpu::overlay::advisor`): 0 never, 1 a problem that lasts, 2 at all times.
     PerfAlerts,
+    /// Whether the picture says that Windows is almost out of commit (`leonida_gpu` `low_commit.rs`): 0 never, 1 yes.
+    MemoryWarning,
     /// The title's limit on how fine a texture is loaded while the player drives fast (`apps/leonida`
     /// `stream_speed.rs`): 0 kept, 1 let go while the card has room, 2 let go. Asked for each texture.
     SharpAtSpeed,
@@ -265,7 +267,7 @@ impl Target {
             Target::FirstPersonFov => Some("the game's own"),
             Target::NoVignette | Target::EffectVignettes | Target::NoLetterbox => Some("off"),
             Target::FullReflections | Target::ReflectionSparkles => Some("off"),
-            Target::DepthOfField | Target::HeatHaze => Some("on"),
+            Target::DepthOfField | Target::HeatHaze | Target::MemoryWarning => Some("on"),
             Target::PerfAlerts | Target::SharpAtSpeed => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
             Target::TextureSharpness => Some("soft"),
@@ -319,6 +321,7 @@ impl Target {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PerfAlerts
+            | Target::MemoryWarning
             | Target::SharpAtSpeed
             | Target::TextureSharpness
             | Target::Anisotropic16
@@ -1458,6 +1461,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("auto", 1.0), c("always", 2.0)],
         when: When::Now,
         env: Some("LEONIDA_PERF_ALERTS"),
+    },
+    Setting {
+        key: "memory_warning",
+        page: Page::Picture,
+        label: "Low memory warning",
+        about: "A word on the screen when Windows has almost no memory left to give (the PC's own and the page file together): the game may then close. Off hides it, and frees no memory. On by default. At once.",
+        target: Target::MemoryWarning,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LEONIDA_LOW_COMMIT_MB"),
     },
     Setting {
         key: "sharp_at_speed",
