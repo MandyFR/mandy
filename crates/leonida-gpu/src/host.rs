@@ -9056,6 +9056,12 @@ pub(crate) fn late_threads() {
     });
 }
 
+/// The submission lock behind a submission that joined the line: kept only for the next group of a
+/// split one, else let go of now ([`Host::execute_late_group`], ahead of its wait for the line).
+fn kept_for_more<T>(submitted: T, more: bool) -> Option<T> {
+    more.then_some(submitted)
+}
+
 /// With [`late`]: waits until `done` says so of the line, looked at each
 /// time flights have landed. Counted as a settle for `why`, and its time
 /// as waiting for the card. The caller may hold the submission lock: the
@@ -12970,12 +12976,12 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
-        drop(self.execute_late_group(lists, order, queue, after, None));
+        drop(self.execute_late_group(lists, order, queue, after, None, false));
     }
 
     /// Split title submissions ([`sendprep`]) keep the submission lock
-    /// (`held`, given back) across the groups so other queues cannot insert
-    /// work between their sends.
+    /// (`held`, given back with `more`: another group follows) across the
+    /// groups so other queues cannot insert work between their sends.
     fn execute_late_group<'a>(
         &'a self,
         lists: Vec<crate::list::Detached>,
@@ -12983,10 +12989,11 @@ impl Host {
         queue: usize,
         after: [u64; 2],
         held: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
+        more: bool,
     ) -> Option<std::sync::MutexGuard<'a, [u64; 2]>> {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
-            return held;
+            return held.filter(|_| more);
         }
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
@@ -13041,6 +13048,9 @@ impl Host {
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
             *flying >= LATE_MOST
         };
+        // The flight has its place in the line, which is all the lock was for. Held across the
+        // wait below it kept a present, and whoever settles, waiting for the whole line with us.
+        let submitted = kept_for_more(submitted, more);
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
@@ -13053,7 +13063,7 @@ impl Host {
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        Some(submitted)
+        submitted
     }
 
     /// Runs `f` with host command queue `queue`, holding `graphics_queue_lock`
@@ -24243,6 +24253,21 @@ mod graphics_queue_lock_tests {
         }
         assert_eq!(overlap.load(Ordering::Relaxed), 0);
         assert_eq!(compute_done.load(Ordering::Relaxed), 2000);
+    }
+}
+
+#[cfg(test)]
+mod line_wait_tests {
+    use std::sync::Mutex;
+
+    /// The wait for a full line comes behind this: another thread's submission lock is free by then.
+    #[test]
+    fn the_submission_lock_is_let_go_of_unless_another_group_follows() {
+        let submission = Mutex::new([0u64; 2]);
+        let last = super::kept_for_more(submission.lock().unwrap(), false);
+        assert!(last.is_none() && submission.try_lock().is_ok());
+        let between = super::kept_for_more(submission.lock().unwrap(), true);
+        assert!(between.is_some() && submission.try_lock().is_err());
     }
 }
 
