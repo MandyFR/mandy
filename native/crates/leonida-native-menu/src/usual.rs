@@ -48,6 +48,14 @@ const NATIVE_STARTS: &[Start] = &[
     Start { key: "cores", store: Store::Menu, values: &[("free", "look.start.cores.free"), ("ccd", "look.start.cores.ccd")], first: None },
     Start { key: "fog_filter", store: Store::Menu, values: &[("0", "menu.choice.off"), ("1", "menu.choice.on")], first: None },
     Start { key: "water_filter", store: Store::Menu, values: &[("0", "menu.choice.off"), ("1", "menu.choice.on")], first: None },
+    Start { key: "sc_haptics", store: Store::Menu, values: &[("1", "menu.choice.on"), ("0", "menu.choice.off")], first: None },
+    // (Times the controller's own turning.)
+    Start {
+        key: "sc_gyro",
+        store: Store::Menu,
+        values: &[("0", "menu.choice.off"), ("0.5", "50 %"), ("1", "100 %"), ("1.5", "150 %"), ("2", "200 %"), ("3", "300 %")],
+        first: None,
+    },
 ];
 
 /// Where they stand: the page, the section of it and the row, at the section's end.
@@ -55,6 +63,8 @@ pub(crate) const ADDED: &[(&str, &str, &str)] = &[
     ("look.tab.quality", "look.section.water", "+fog_filter"),
     ("look.tab.quality", "look.section.water", "+water_filter"),
     ("look.tab.display", "look.section.menu", "+fps_line"),
+    ("look.tab.controls", "look.section.pad", "+sc_haptics"),
+    ("look.tab.controls", "look.section.pad", "+sc_gyro"),
     ("look.tab.advanced", "look.section.trouble", "+cores"),
 ];
 

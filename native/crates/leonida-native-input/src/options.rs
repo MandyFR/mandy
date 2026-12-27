@@ -50,7 +50,7 @@ pub(crate) enum ControllerOption {
     AlwaysOnStiffness,
     /// The engine's haptics in the grips of a Steam Controller of 2026.
     GripHaptics,
-    /// Times its turning, while the player aims.
+    /// Times its turning, while the player aims. Not chosen: none.
     GyroAim,
 }
 

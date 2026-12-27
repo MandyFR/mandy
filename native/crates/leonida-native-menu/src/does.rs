@@ -146,6 +146,8 @@ const OF_STARTS: &[(&str, Does, As)] = &[
     ("ds_swipe_down_hold", Does::Pad(Pad::Number("ds_swipe_down_hold")), As::Same),
     ("ds_swipe_left_hold", Does::Pad(Pad::Number("ds_swipe_left_hold")), As::Same),
     ("ds_swipe_right_hold", Does::Pad(Pad::Number("ds_swipe_right_hold")), As::Same),
+    ("sc_haptics", Does::Pad(Pad::Number("sc_haptics")), As::Same),
+    ("sc_gyro", Does::Pad(Pad::Number("sc_gyro")), As::Same),
     // (An Edge's back buttons are its upper pair here, and its Fn buttons the lower one.)
     ("ds_edge_left_paddle", Does::Pad(Pad::Extra("paddle_l1")), As::Same),
     ("ds_edge_right_paddle", Does::Pad(Pad::Extra("paddle_r1")), As::Same),

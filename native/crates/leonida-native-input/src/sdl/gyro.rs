@@ -78,7 +78,7 @@ impl Motion {
     }
 
     pub(super) fn read(&mut self, api: &Api, pad: Gamepad, left_trigger: i16) {
-        let gain = options::chosen(ControllerOption::GyroAim).unwrap_or(1.0);
+        let gain = gain();
         self.switch(api, pad, gain != 0.0);
         if self.gyro {
             // (Another one may have gone.)
@@ -126,6 +126,11 @@ impl Drop for Motion {
     }
 }
 
+/// Times how far the controller turns; 0, until the player asks for it: the camera stays as it is.
+fn gain() -> f32 {
+    options::chosen(ControllerOption::GyroAim).unwrap_or(0.0)
+}
+
 /// How far `dt` seconds at `speeds` (radians a second) turn: smoothed over 10 ms, nothing below half a degree a second, all of it from 3 on, or a
 /// controller that is held still would drift.
 fn turn(smooth: &mut [f32; 2], speeds: [f32; 2], dt: f32, gain: f32) -> [f32; 2] {
@@ -139,6 +144,15 @@ fn turn(smooth: &mut [f32; 2], speeds: [f32; 2], dt: f32, gain: f32) -> [f32; 2]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn it_turns_nothing_until_the_player_asks_for_it() {
+        assert_eq!(gain(), 0.0);
+        assert!(crate::dualsense::number_is("sc_gyro", Some(1.5)));
+        assert_eq!(gain(), 1.5);
+        assert!(crate::dualsense::number_is("sc_gyro", None));
+        assert_eq!(gain(), 0.0);
+    }
 
     #[test]
     fn a_still_hand_turns_nothing() {
