@@ -160,6 +160,8 @@ pub(crate) struct Tex {
     pub(crate) in_place: Option<InPlace>,
     /// How the title lays it out in its memory (`D3D12_TEXTURE_LAYOUT`, its own numbers and all).
     pub(crate) laid: u32,
+    /// Calls up to this one were sent before its memory was there ([`super::fresh`]).
+    pub(crate) since: u64,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -618,7 +620,7 @@ impl Textures {
                 let _ = unsafe { r.SetName(&name) };
             }
         }
-        Ok(Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins, bytes: all, in_place: None, laid: 0 })
+        Ok(Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins, bytes: all, in_place: None, laid: 0, since: super::fresh::now() })
     }
 
     /// Whether the title's processor reads the texture in place, and where: the title lays those out in plain rows (which begin on 256 bytes, as a

@@ -342,6 +342,49 @@ fn stands(names: &[(String, Option<bool>)]) -> String {
     }
 }
 
+/// On a Mac, with steps: what the card left out of these lists, whose call it is through with. D3DMetal makes several pieces of work of a call, and when macOS
+/// ends one of them the others run: the end of the call says nothing of it. The first of such a gap, or what lies in front of it, is what failed.
+pub(super) fn left_out(sent: &[usize]) -> Option<String> {
+    if !steps() {
+        return None;
+    }
+    let lists = LISTS.try_lock().ok()?;
+    let mut text = String::new();
+    for (i, list) in sent.iter().enumerate() {
+        let Some(crumbs) = lists.get(list) else { continue };
+        if crumbs.iter().any(|c| c.came() == Some(false)) {
+            let names: Vec<_> = crumbs.iter().map(|c| (c.says(), c.came())).collect();
+            let _ = write!(text, "; of list {} of {} it {}", i + 1, sent.len(), left(&names).unwrap_or_default());
+        }
+    }
+    (!text.is_empty()).then_some(text)
+}
+
+/// The gaps among these: the last step in front of each, what lies between, and its first and last step.
+fn left(names: &[(String, Option<bool>)]) -> Option<String> {
+    let name = |i: usize| format!("[{i} {}]", names[i].0);
+    let steps: Vec<(usize, bool)> = names.iter().enumerate().filter_map(|(i, (_, came))| came.map(|c| (i, c))).collect();
+    let mut gaps = Vec::new();
+    let mut before: Option<usize> = None;
+    for run in steps.chunk_by(|a, b| a.1 == b.1) {
+        let ((first, came), (last, _)) = (run[0], run[run.len() - 1]);
+        if came {
+            before = Some(last);
+            continue;
+        }
+        let gap = format!("left out {} to {}", name(first), name(last));
+        gaps.push(match before {
+            Some(at) => {
+                let between: Vec<String> = (at + 1..first).take(NAMES).map(name).collect();
+                let between = if between.is_empty() { String::new() } else { format!("; between them: {}", between.join(" ")) };
+                format!("came to {} and {gap}{between}", name(at))
+            }
+            None => format!("{gap} from the beginning"),
+        });
+    }
+    (!gaps.is_empty()).then(|| gaps.join(", "))
+}
+
 /// The list is about to run.
 pub(super) fn sent(open: &mut Open) {
     if on() {
@@ -593,6 +636,16 @@ mod tests {
         assert_eq!(steps(&all[1..2]), "has no step the card writes down, of 1 names");
         // A step the card wrote down late (copies may pass each other): the last one counts.
         assert_eq!(steps(&[("a", Some(false)), ("b", Some(true))]), "came to its last step, [1 b]");
+    }
+
+    /// D3DMetal makes several pieces of work of one call, and macOS ends the one that failed: the end of the call comes all the same.
+    #[test]
+    fn what_the_card_left_out_in_the_middle_is_told() {
+        let steps = |all: &[(&str, Option<bool>)]| left(&all.iter().map(|&(n, came)| (n.to_owned(), came)).collect::<Vec<_>>());
+        let all = [("a", Some(true)), ("b", None), ("c", Some(false)), ("d", None), ("e", Some(false)), ("f", Some(true)), ("g", None), ("h", Some(false))];
+        assert_eq!(steps(&all).unwrap(), "came to [0 a] and left out [2 c] to [4 e]; between them: [1 b], came to [5 f] and left out [7 h] to [7 h]; between them: [6 g]");
+        assert_eq!(steps(&all[4..6]).unwrap(), "left out [0 e] to [0 e] from the beginning");
+        assert_eq!([steps(&all[..2]), steps(&all[1..2]), steps(&[])], [None, None, None], "nothing is missing");
     }
 
     #[test]

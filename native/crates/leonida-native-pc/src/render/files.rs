@@ -81,6 +81,11 @@ impl FileTexture {
     pub(crate) fn resource(&self) -> &ID3D12Resource {
         &self.there.resource
     }
+
+    /// Calls up to this one were sent before its memory was there ([`super::fresh`]).
+    pub(crate) fn since(&self) -> u64 {
+        self.there.since()
+    }
 }
 
 /// Who writes the views of the files' textures into slots. A slot has a turn, which ends when something else is written into it.

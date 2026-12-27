@@ -136,15 +136,18 @@ struct Heap {
     rests: Option<Instant>,
     /// It is ordinary memory, which the card reads over the bus ([`limit`]).
     beside: bool,
+    /// Calls up to this one were sent before it was there ([`super::fresh`]).
+    since: u64,
 }
 
-/// A stretch of a heap: of which kind and number, where, and how long.
+/// A stretch of a heap: of which kind and number, where, and how long; and since when the heap is there ([`Heap::since`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Place {
     kind: usize,
     heap: usize,
     at: u64,
     bytes: u64,
+    since: u64,
 }
 
 /// Where a texture lies. Its memory goes back when the last who holds this lets go: whoever shows the resource, or has it in a list, does.
@@ -152,6 +155,13 @@ pub(super) struct Made {
     card: Arc<Card>,
     pub(super) resource: ID3D12Resource,
     place: Place,
+}
+
+impl Made {
+    /// Calls up to this one were sent before its memory was there.
+    pub(super) fn since(&self) -> u64 {
+        self.place.since
+    }
 }
 
 impl Drop for Made {
@@ -512,7 +522,7 @@ impl Card {
                     h.empty = None;
                     h.used += bytes;
                     h.of.insert(at, of.clone());
-                    return Ok((h.heap.clone(), Place { kind, heap: n, at, bytes }));
+                    return Ok((h.heap.clone(), Place { kind, heap: n, at, bytes, since: h.since }));
                 }
             }
         }
@@ -538,10 +548,11 @@ impl Card {
             }
         };
         let heap = heap.ok_or("no heap for textures")?;
+        let since = super::fresh::now();
         let mut stretches = Stretches::of(size);
         let at = stretches.take(bytes).ok_or("a heap too short")?;
         let of = BTreeMap::from([(at, of.clone())]);
-        let new = Some(Heap { heap: heap.clone(), bytes: size, used: bytes, stretches, of, empty: None, closing: None, rests: None, beside });
+        let new = Some(Heap { heap: heap.clone(), bytes: size, used: bytes, stretches, of, empty: None, closing: None, rests: None, beside, since });
         let n = match heaps[kind].iter().position(Option::is_none) {
             Some(n) => {
                 heaps[kind][n] = new;
@@ -552,7 +563,7 @@ impl Card {
                 heaps[kind].len() - 1
             }
         };
-        Ok((heap, Place { kind, heap: n, at, bytes }))
+        Ok((heap, Place { kind, heap: n, at, bytes, since }))
     }
 
     fn give(&self, p: Place) {

@@ -382,6 +382,10 @@ formats first (`Tex::view`, `Tex::target_view`, for the files' textures `files_c
 still on their way; on the console a counter of the queue holds it. Ours keeps what was given back for as many frames as the card may be behind and
 then puts it on the engine's list: 1.3 million in five and a half minutes of driving between two places, at most 38,330 held at a time.
 
+**On a Mac a view of new memory waits** (`fresh.rs`). Lists the card was sent before may read the slot. D3DMetal does not let them touch memory that was made after they were sent:
+macOS ends them ([macos.md](../../docs/macos.md), "When the card gives up"). So a persistent slot shows a texture only when the card is through with every call from before its memory was
+made: the texture itself for those the card draws into, its heap for those of the files. A draw's own view is read by no such list and waits for nothing. On a PC nobody waits.
+
 ### Copies of records
 
 **A persistent view is always in the slot with its place's number.** Many programs index the heap by such numbers out of the game's data, so nothing may
@@ -901,7 +905,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |
 | `LEONIDA_NATIVE_RENDER_LOOK=<hash>+<hash>+rays` | with a `shot`: what these programs were given, word by word, what they wrote, and all that rays can hit |
 | `LEONIDA_NATIVE_D3D12_DEBUG=1` | the debug layer of Direct3D (very slow) |
-| `LEONIDA_NATIVE_D3D12_DRED=1`, `=draws` | when the card is lost, or on a Mac stands still: which command of which list it was at, by name, and of what size an indirect draw or dispatch was; every instance of a ray list is looked at (slow). `=draws`, on a Mac: every indirect draw is such a place too (slower) |
+| `LEONIDA_NATIVE_D3D12_DRED=1`, `=draws` | when the card is lost, or on a Mac stands still: which command of which list it was at, by name, and of what size an indirect draw or dispatch was; every instance of a ray list is looked at (slow). `=draws`, on a Mac: every indirect draw is such a place too (slower). On a Mac the log also has what the card left out in the middle of a call |
 | `LEONIDA_NATIVE_RENDER_SWAP=<folder>` | `<hash>.<stage>.dxil` in it run in the place of the pack's |
 | `LEONIDA_NATIVE_RENDER_EVERY=<frames>` | how often the counts are logged |
 | `LEONIDA_NATIVE_RENDER_LATE_FILES=<ms>` | every texture of the files comes so much later (to find work that does not wait for one) |

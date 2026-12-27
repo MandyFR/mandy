@@ -28,6 +28,7 @@ use windows::core::Interface;
 use super::arrived::{Behind, Marks};
 use super::clock;
 use super::files::word;
+use super::fresh;
 use super::labels;
 use super::mapper::Mapper;
 use super::objects;
@@ -211,6 +212,8 @@ pub(crate) struct Counts {
     /// Calls the card gave up ([`super::arrived`]), and how many of them there were since it ran one to its end.
     pub(super) given_up: AtomicU64,
     pub(super) in_a_row: AtomicU64,
+    /// Batches it left something out of, whether it ran their end or not ([`super::crash::left_out`]).
+    gaps: AtomicU64,
 }
 
 /// See the module.
@@ -228,6 +231,8 @@ pub(crate) struct Submission {
     signals: Signals,
     /// Where nothing else says that the card gave something up.
     pub(super) marks: Option<Marks>,
+    /// Where work must not see memory that was made after it was sent.
+    fresh: Option<fresh::Behind>,
     pub(crate) counts: Counts,
 }
 
@@ -249,8 +254,10 @@ impl Submission {
             // SAFETY: a plain creation.
             card(unsafe { device.CreateCommandQueue(&desc) }.map_err(err("a queue for dispatches"))?, 1)
         };
+        let cards = [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?];
         Ok(Submission {
-            cards: [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?],
+            fresh: marked.then(|| fresh::Behind::new(device, cards.iter().map(|c| &c.queue))).transpose()?,
+            cards,
             device: device.cast().map_err(err("a device that waits for several fences"))?,
             mapper,
             pairs: Mutex::default(),
@@ -261,6 +268,13 @@ impl Submission {
             marks: marked.then(|| Marks::new(device)),
             counts: Counts::default(),
         })
+    }
+
+    /// Who writes views of memory made anew waits here for the lists that were sent before, where that matters ([`fresh`]).
+    pub(crate) fn before_new_memory(self: &Arc<Self>) -> Option<Box<dyn Fn(u64) + Send + Sync>> {
+        self.fresh.as_ref()?;
+        let lists = self.clone();
+        Some(Box::new(move |since| lists.fresh.iter().for_each(|f| f.wait(since))))
     }
 
     /// The card's queue for one of the engine's.
@@ -327,6 +341,7 @@ impl Submission {
             g.group.push(Some(list));
             g.marks.push(behind);
         }
+        fresh::sending();
         // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.
         unsafe { queue.ExecuteCommandLists(&g.group) };
         labels::went("called", which, began.elapsed().as_micros() as u64, g.group.len() as u64);
@@ -432,6 +447,13 @@ impl Submission {
         let Some(marks) = &self.marks else { return };
         let kind = self.cards[which].kind;
         let lost = l.marks.iter().filter(|&&behind| !marks.came(kind, behind)).count() as u64;
+        let lists = || l.ran.iter().map(|&(pair, _)| lock(&self.pairs)[pair].list.as_raw() as usize).collect::<Vec<_>>();
+        if super::crash::steps()
+            && let Some(what) = super::crash::left_out(&lists())
+            && self.counts.gaps.fetch_add(1, Relaxed) < TOLD
+        {
+            tracing::error!("PC renderer: the card left something out before signal {} of queue {which}{what}", l.n);
+        }
         if lost == 0 {
             if !l.marks.is_empty() {
                 self.counts.in_a_row.store(0, Relaxed);
@@ -441,8 +463,7 @@ impl Submission {
         let all = self.counts.given_up.fetch_add(lost, Relaxed) + lost;
         let in_a_row = self.counts.in_a_row.fetch_add(lost, Relaxed) + lost;
         if all <= TOLD || all.is_power_of_two() {
-            let lists: Vec<usize> = l.ran.iter().map(|&(pair, _)| lock(&self.pairs)[pair].list.as_raw() as usize).collect();
-            let at = super::crash::where_it_is(&lists).unwrap_or_else(|| "; LEONIDA_NATIVE_D3D12_DRED=1 says at what".into());
+            let at = super::crash::where_it_is(&lists()).unwrap_or_else(|| "; LEONIDA_NATIVE_D3D12_DRED=1 says at what".into());
             tracing::error!(
                 "PC renderer: the card gave up {lost} of {} calls before signal {} of queue {which}, {all} since the start: what they drew is missing. (It read an address where \
                  nothing is, or stood still: macOS has more in /Library/Logs/DiagnosticReports, gpuEvent-wine.){at}",
@@ -588,7 +609,7 @@ impl Submission {
             self.signals.line(),
             all(&WAITS),
             n(&SLEPT) as f64 / 1000.0,
-        )
+        ) + &self.fresh.as_ref().map_or(String::new(), |f| format!("; {}", f.line()))
     }
 }
 

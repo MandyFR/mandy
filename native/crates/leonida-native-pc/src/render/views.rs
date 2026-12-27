@@ -22,7 +22,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -406,6 +406,8 @@ pub(crate) struct Views {
     unborn: Mutex<Map<usize, Vec<Unborn>>>,
     /// Counts each slot's writes: what a thread brings for an older one is let go.
     turns: Box<[AtomicU32]>,
+    /// Waits for the lists that were sent before a texture's memory was there ([`Views::on_new_memory`]).
+    new_memory: OnceLock<Box<dyn Fn(u64) + Send + Sync>>,
     /// Which slots wait for a texture of the files ([`COMING`]). Whoever writes one has [`Places::making`] of the slot.
     waits: Box<[AtomicU8]>,
     keeps: Box<[Mutex<HashMap<u32, Keep>>]>,
@@ -486,6 +488,7 @@ impl Views {
             loose: Mutex::new(Vec::new()),
             counts: Counts::default(),
             nulls: Mutex::new(HashMap::new()),
+            new_memory: OnceLock::new(),
         });
         let me: Weak<Self> = Arc::downgrade(&v);
         v.files.shown_by(me);
@@ -503,6 +506,12 @@ impl Views {
         }
         v.says(ARENA, 0, 0, 0, 1);
         Ok(v)
+    }
+
+    /// `wait` returns when lists that were sent up to a call are through ([`super::fresh`]): it is asked before a place that such lists may read shows a texture
+    /// whose memory they do not know. Without it nobody waits, as on a PC.
+    pub(crate) fn on_new_memory(&self, wait: Box<dyn Fn(u64) + Send + Sync>) {
+        let _ = self.new_memory.set(wait);
     }
 
     /// The whole texture of the files that the title has a handle of, for a list that is recorded now.
@@ -830,7 +839,14 @@ impl Views {
         }
     }
 
-    fn texture(&self, slot: u32, resource: &ID3D12Resource, words: Option<&[u32; 10]>, unordered: bool) {
+    /// `since`: calls up to that one were sent before the texture's memory was there.
+    fn texture(&self, slot: u32, resource: &ID3D12Resource, words: Option<&[u32; 10]>, unordered: bool, since: u64) {
+        // (Lists that read a draw's own view are sent after this.)
+        if !Self::of_ring(slot)
+            && let Some(wait) = self.new_memory.get()
+        {
+            wait(since);
+        }
         for h in [&self.plain, &self.seen] {
             // SAFETY: a view of a live texture (the slot keeps it), in our own heap.
             unsafe {
@@ -1403,7 +1419,7 @@ impl Views {
             Some((words, part)) => {
                 let tex = tex.expect("it has a view");
                 self.turn(slot, Some(Keep::Ours(tex.clone())));
-                self.texture(slot, tex.viewed(unordered, part.plane), Some(&words), unordered);
+                self.texture(slot, tex.viewed(unordered, part.plane), Some(&words), unordered, tex.since);
             }
             None => {
                 self.turn(slot, None);
@@ -1425,7 +1441,7 @@ impl Views {
         if Self::of_ring(slot) {
             match self.files.now(handle, words, BRING) {
                 Some(t) => {
-                    self.texture(slot, t.resource(), Some(&t.words), false);
+                    self.texture(slot, t.resource(), Some(&t.words), false, t.since());
                     self.past(Keep::File(t));
                 }
                 None => {
@@ -1477,7 +1493,7 @@ impl Views {
     /// A slot shows this texture of the files from now on (`None`: nothing). `coming`: one it waits for is on its way.
     fn show(&self, slot: u32, what: Option<FileTexture>, coming: bool) {
         match &what {
-            Some(t) => self.texture(slot, t.resource(), Some(&t.words), false),
+            Some(t) => self.texture(slot, t.resource(), Some(&t.words), false, t.since()),
             None => self.null(slot, 4),
         }
         let before = {
@@ -2008,6 +2024,31 @@ mod tests {
         assert_eq!(gpu.complaints(), Vec::<String>::new());
         // SAFETY: a plain question.
         unsafe { gpu.device.GetDeviceRemovedReason() }.expect("the card is there");
+    }
+
+    /// Lists that were sent already may read a place that is written now. Whoever has the say about them hears of it before a view of new memory is there,
+    /// and of which memory; a view for a draw that is recorded now is read by none of them.
+    #[test]
+    fn who_knows_the_lists_is_asked_before_a_place_shows_new_memory() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let v = Views::new(&gpu.device, space, textures.clone(), tables, Files::new(&gpu.device).expect("the books")).expect("views");
+        let shape = [3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 28, 1, 0, 0, 1, 0];
+        textures.of(0x7000, &shape).expect("a texture");
+        v.own(101, 0x7000, &shape, None, false);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let who = asked.clone();
+        v.on_new_memory(Box::new(move |since| who.lock().unwrap().push(since)));
+        crate::render::fresh::sending();
+        let t = textures.of(0x8000, &shape).expect("a texture");
+        assert!(t.since >= 1, "it was made after that call");
+        v.own(102, 0x8000, &shape, None, false);
+        assert_eq!(*asked.lock().unwrap(), [t.since]);
+        v.own(Views::ring_slot(0, 0), 0x8000, &shape, None, false);
+        assert_eq!(asked.lock().unwrap().len(), 1, "a draw's own view");
+        assert!(gpu.complaints().is_empty());
     }
 
     /// The engine gives up all its pictures and makes others in one frame: the old ones go first, though places still show them and frames would

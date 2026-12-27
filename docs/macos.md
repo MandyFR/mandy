@@ -5,8 +5,8 @@ its x86-64 code. The way there is [WinMac](https://github.com/sahib453/WinMac)'s
 
 **Where it stands.** Only the native engine ([native-engine.md](native-engine.md)) has been tried in play, on one Mac (M4 Max, 36 GB, macOS 26.7, D3DMetal 4.0 beta 4).
 It reaches the world and holds the 30 frames a second it is limited to (Series S, 1920x1080 by the game's own upscaler): 29.6 over a minute in the
-city at noon without ray tracing, 30.0 and 29.5 with it, by a script that stands still, and less while pipelines are still being compiled. **It is not safe to play yet**: in
-9 of 20 starts the card read an address where nothing is, and twice that took the Mac's whole screen with it ("When the card gives up", below). Without rays what lies in the shade is nearly black. Clothes and roads were black until their mesh programs
+city at noon without ray tracing, 30.0 and 29.5 with it, by a script that stands still, and less while pipelines are still being compiled. In 12 of 25 starts
+the card read an address where nothing is, and twice that took the Mac's whole screen with it; since the reason was found and gone round, none of nine starts did ("When the card gives up", below). Without rays what lies in the shade is nearly black. Clothes and roads were black until their mesh programs
 fitted Metal's 32 KiB (below); in the two places looked at since, nothing is. By night, in fog and in heavy rain, one street corner was looked at from three sides: lamps,
 signs and headlights light what they should, roads and skin are wet, at 26.7 to 30.0 frames a second. Falling drops could not be made out for certain in still pictures. A tour of
 fifteen stops in the city (760 s, with rays) had 28.8 or more at thirteen of them, 26.2 at one, and 16.3 at one where programs were compiled for 8 s in one frame; the next one 30.0 at
@@ -81,20 +81,32 @@ the game goes on at its full rate with a picture that is missing something, or e
 address ("BIF0 page fault"), and its log has `Caused GPU Address Fault Error`. After a second one soon after, the kernel takes nothing more of that queue (`Deny submissions`; each
 piece of work ends with `SubmissionsIgnored`), and its fences come all the same.
 
-Measured on 27 December 2026, over 20 starts of 19 to 760 s: 16 such addresses in 9 of them. In six of the nine the first came within 0.3 s of the moment
-the game hands the controls over, as the loading screen goes; in one 0.15 s after the first picture of the world, in one minutes later; of the ninth there is no log. In five of the nine the queue was then shut. In two of those five the Mac's screen stood still from that moment on: its window server says
-`display 1 has become stuck`, is ended after 40 s, and with it every program of the session; once the kernel stopped as well. After a single such address (four starts) that never
-happened. Ending the game a second later is too late.
+Measured on 27 December 2026, over 25 starts of 19 to 760 s: 23 such addresses in 12 of them, nearly always as the world appears or the loading screen goes. In eight of the
+twelve the queue was then shut. In two of the first five of those eight the Mac's screen stood still from that moment on: its window server says `display 1 has become stuck`, is ended
+after 40 s, and with it every program of the session; once the kernel stopped as well. Ending the game a second later is too late.
 
-**What reads there is not known.** Ruled out as the one cause: heaps that went back to the card (in four of the nine starts none of the windows' had yet; with rays some of the
-triangles' had, in the same ten seconds, but it happens without rays too), and rays themselves. Of the addresses eight
-lie at the upper end of what the card had been given, which D3DMetal deals out from below; six are nought or 0x40; one is among the very first, one in the middle. The log says
-where each window of the title's addresses begins ("a window of the title's addresses"), so that the next one can be told apart from a texture.
+**The reason: a texture was shown to work that did not know its memory.** The title's programs find textures by a number, in a table that is written while the card is at work
+("Views" in PC_RENDER.md). On a PC a list that was sent before sees the old view or the new one. D3DMetal tells Metal what memory a piece of work may touch when that is sent. A
+program of our own, one read in each process, showed which reads end the work:
 
-Until then:
+| what is read | |
+|---|---|
+| views of nothing, places never written, a view of another kind, a buffer that is gone, a structure for rays that is null, never built or gone | noughts |
+| a texture that is gone, alone or with its heap (one that shaders may write read noughts) | **address fault** |
+| a texture made after the list was sent, and shown before the list began: with memory of its own, or in a heap made then | **address fault** |
+| the same in a heap that was there already; a texture there before and shown then; one let go then | no fault |
+
+In play the card had come to the program that puts fog and clouds into the picture and not to what lies behind it, both times that was looked at. So a view of a texture whose memory
+is new is written only when the card is through with everything sent before that memory was made (`render/fresh.rs`). It waits some 150 times in the first minute, 1.5 to 2.3 s in all
+and 0.6 s at the most, mostly while the world is loaded, and 720 times in an eight minute tour of the city. Nine starts since, that tour among them, had no such address: at the rate before, that would be
+chance once in some 350 times. What the program of our own did not show is an address of nought or 0x40, which was seen in play as often as the others; it has not come again either.
+
+What else helps:
 
 * Behind everything of a call the card copies a number to where the processor sees it, and what did not come is said in the log: `the card gave up` (`render/arrived.rs`, after
-  WinMac's `Mark`). When it runs nothing of ours any more the game ends, and says why.
+  WinMac's `Mark`). When it runs nothing of ours any more the game ends, and says why. D3DMetal makes several pieces of work of a call, though, and the end may come where the
+  middle did not: with `LEONIDA_NATIVE_D3D12_DRED=1` the log has that too (`the card left something out`), and between which programs.
 * The window has a queue of its own (`render/screen.rs`, `apart`). Its buffers were drawn into by the engine's queue, the very one that macOS shuts, and the last report before the
-  screen went says `blocked by IOFence`: something waited for a surface that somebody had begun to write and never ended. That this was a buffer of the window's is a guess,
-  and that a queue of its own keeps the screen alive is **not proved**: the one start with it (55 s, with rays, 29 to 30 frames a second in the world) had no such address at all. WinMac waits for the card before it presents, and its picture went on over such addresses.
+  screen went says `blocked by IOFence`: something waited for a surface that somebody had begun to write and never ended. That this was a buffer of the window's is a guess. With the
+  queue of its own the engine's queue was shut three times, and the screen went on each time; before, it did in three of five. WinMac waits for the card before it presents, and
+  its picture went on over such addresses.
