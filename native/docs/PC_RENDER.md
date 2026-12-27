@@ -822,7 +822,8 @@ how often and how long a tick waited, and how many presents had a tick's number.
 
 While we make pictures between the engine's, the driver takes each present of the window for a frame: it reckons with half of one and never holds a tick.
 (Telling it of the window's queue, or marking the presents on it, does not help: v2026.12.24.04, driver of an RTX 5070.) How long a tick waits is our own
-reckoning then (`render/lead.rs`), and the driver's low latency mode is off for as long. A tick begins sooner than the card is through with the frame
+reckoning then (`render/lead.rs`), and the driver's low latency mode is off for as long, and `boost` with it (a player's RTX 40 held
+pictures back at 3x when it was asked for boost alone). A tick begins sooner than the card is through with the frame
 before, by a lead that follows how early the lists were and how much that varies; a frame takes no longer than 1.75 times what lies between two frames; and
 ticks are kept as far apart as the card works on a frame. A frame the card is through with before it is handed over counts as well: left out, the next
 tick waited for one frame too many, and the card stood, again and again. At 2560x1440 (RTX 5070, DLAA, 2x) over the city: 74.0 to 45.7 ms from the tick until the card is
