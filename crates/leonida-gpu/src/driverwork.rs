@@ -8,6 +8,7 @@
 //! nothing, as on other cards. Neither needs Windows' Developer Mode, which switching the work off does (`crate::arc`).
 //!
 //! Adapted from a GPL-3.0-or-later port (README); that it is said by the thread that watches the driver's own is ours.
+use std::cell::OnceCell;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -28,26 +29,29 @@ fn action(asked: Option<&str>, nvidia: bool) -> Option<D3D12_MEASUREMENTS_ACTION
 
 /// Says it when it is time, on the thread that watches the driver's.
 pub(crate) struct Work {
-    action: Option<D3D12_MEASUREMENTS_ACTION>,
+    /// Settled the first time it is due: the thread begins before the card is known.
+    action: OnceCell<Option<D3D12_MEASUREMENTS_ACTION>>,
     next: Instant,
     said: bool,
 }
 
 impl Work {
     pub(crate) fn begun() -> Work {
-        let asked = std::env::var("LEONIDA_DRIVER_WORK").ok();
-        Work { action: action(asked.as_deref(), leonida_shader::emit::host_nvidia()), next: Instant::now() + EVERY, said: false }
+        Work { action: OnceCell::new(), next: Instant::now() + EVERY, said: false }
     }
 
     /// Whether it is time at `now`; the next one is [`EVERY`] later.
-    fn due(&mut self, now: Instant) -> Option<D3D12_MEASUREMENTS_ACTION> {
-        let action = self.action.filter(|_| now >= self.next)?;
+    fn due(&mut self, now: Instant, settle: impl FnOnce() -> Option<D3D12_MEASUREMENTS_ACTION>) -> Option<D3D12_MEASUREMENTS_ACTION> {
+        if now < self.next {
+            return None;
+        }
         self.next = now + EVERY;
-        Some(action)
+        *self.action.get_or_init(settle)
     }
 
     pub(crate) fn look(&mut self, now: Instant) {
-        let Some(action) = self.due(now) else { return };
+        let settle = || action(std::env::var("LEONIDA_DRIVER_WORK").ok().as_deref(), leonida_shader::emit::host_nvidia());
+        let Some(action) = self.due(now, settle) else { return };
         let Some(host) = crate::host::host() else { return };
         let told = host.device.cast::<ID3D12Device6>().and_then(|device| {
             // SAFETY: a live device; no event and no answer asked for.
@@ -61,7 +65,7 @@ impl Work {
             }
         }
         if told.is_err() {
-            self.action = None;
+            self.action = OnceCell::from(None);
         }
     }
 }
@@ -82,10 +86,11 @@ mod tests {
     #[test]
     fn it_is_said_every_ten_seconds_and_not_at_once() {
         let begun = Instant::now();
-        let mut work = Work { action: action(None, true), next: begun + EVERY, said: false };
+        let mut work = Work { action: OnceCell::new(), next: begun + EVERY, said: false };
         let at = |s: u64| begun + Duration::from_secs(s);
-        assert_eq!([0, 9, 10, 11, 19, 20, 45, 46].map(|s| work.due(at(s)).is_some()), [false, false, true, false, false, true, true, false]);
-        work.action = None;
-        assert_eq!(work.due(at(90)), None);
+        assert_eq!([0, 9, 10, 11, 19, 20, 45, 46].map(|s| work.due(at(s), || action(None, true)).is_some()), [false, false, true, false, false, true, true, false]);
+        // (The card is asked for once it is due, not when the thread begins.)
+        let mut other = Work { action: OnceCell::new(), next: begun + EVERY, said: false };
+        assert_eq!((other.due(at(3), || panic!("not yet")), other.due(at(12), || None), other.due(at(90), || panic!("settled"))), (None, None, None));
     }
 }
