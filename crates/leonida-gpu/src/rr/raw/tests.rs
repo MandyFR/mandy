@@ -234,15 +234,15 @@ fn the_water_s_and_the_glass_s_light_is_their_samples_where_a_ray_went() {
     let [first, second, other] = [first, second, other].map(|bytes| bytes[..24].to_vec());
     let [unwritten, light] = [unwritten, light].map(|bytes| halves_of(&bytes));
     let first = words_of(&first);
-    // A bright sky stays, what is no number goes, and a pixel without a ray has what the title gathered.
+    // A bright sky stays, even one past every number, what is no number goes, and a pixel without a ray has what the title gathered.
     assert_eq!([first[0], first[1], first[5]], [ONE, BEFORE, FOUR]);
     assert_eq!(unpacked(first[2]), [32768.0; 3]);
-    assert_eq!([first[3], first[4]].map(unpacked), [[0.0; 3]; 2]);
+    assert_eq!([first[3], first[4]].map(unpacked), [[65408.0, 0.0, 0.0], [0.0; 3]]);
     assert_eq!(words_of(&second), [BEFORE; 6], "the title keeps it in the other");
     assert_eq!(unwritten, [7.0; 24], "the title keeps it packed");
     let pixel = |i: usize| <[f32; 4]>::try_from(&light[i * 4..i * 4 + 4]).unwrap();
     assert_eq!([pixel(0), pixel(1), pixel(2), pixel(5)], [one, [7.0; 4], [32768.0, 32768.0, 32768.0, 0.0], [4.0, 4.0, 4.0, 0.0]]);
-    assert_eq!([pixel(3), pixel(4)], [[0.0; 4]; 2]);
+    assert_eq!([pixel(3), pixel(4)], [[65504.0, 1.0, 1.0, 0.0], [0.0; 4]]);
     assert_eq!(words_of(&other), [BEFORE; 6], "a view of another size");
 }
 
@@ -322,6 +322,19 @@ fn a_lone_bright_sample_loses_its_edge_and_nothing_else_does() {
     apart.material[lamp][3] = 255;
     let Some(out) = apart.weighed(title, 1.0) else { return };
     assert!((out[lamp] - 64.0).abs() < 1.0, "{}", out[lamp]);
+}
+
+/// One sample past every number and one that is none, each alone in the dark: the first stays bright.
+#[test]
+fn an_infinite_sample_is_no_black_spot() {
+    let mut scene = Scene::flat([48, 48], 0.25);
+    let [sun, none] = [scene.at(12, 12), scene.at(36, 36)];
+    scene.light[sun] = [f32::INFINITY, f32::INFINITY, f32::INFINITY, 0.0];
+    scene.light[none] = [f32::NAN; 4];
+    let title = Title { falls: [1.0; 2], taps: 8.0, ..Title::of([48, 48]) };
+    let Some(out) = scene.weighed(title, 1.0) else { return };
+    assert!(out[sun] > 0.25 && out[sun].is_finite(), "{}", out[sun]);
+    assert_eq!(out[none], 0.0);
 }
 
 #[test]
