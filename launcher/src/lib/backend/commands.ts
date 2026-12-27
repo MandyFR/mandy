@@ -7,6 +7,7 @@ import type {
   FgTools,
   GameFilesCheck,
   GivenZip,
+  OlderVersion,
   Hardware,
   LauncherStats,
   GameDisplay,
@@ -105,6 +106,8 @@ export const COMMAND_NAMES: readonly string[] = [
   'install_update',
   'look_at_zip',
   'install_zip',
+  'older_versions',
+  'fetch_older',
   'open_logs',
   'open_link',
   'create_shortcuts',
@@ -155,6 +158,10 @@ export interface Commands {
   lookAtZip(path: string): Promise<GivenZip>
   /** Installs the zip looked at last. The launcher starts again (null), or goes on with this leonida.exe (Linux). */
   installZip(path: string, leonidaExe: string): Promise<string | null>
+  /** The versions the player can go back to, newest first: those a site still has. */
+  olderVersions(): Promise<OlderVersion[]>
+  /** Downloads one of them and says what it is; nothing is installed. */
+  fetchOlder(version: string): Promise<GivenZip>
   checkGameFiles(config: Config): Promise<GameFilesCheck>
   cancelGameFilesCheck(): Promise<void>
   hardwareInfo(): Promise<Hardware>
@@ -271,6 +278,8 @@ export function createCommands(invoke: InvokeFn): Commands {
     installUpdate: (leonidaExe) => call('install_update', { leonidaExe }),
     lookAtZip: (path) => call('look_at_zip', { path }),
     installZip: (path, leonidaExe) => call('install_zip', { path, leonidaExe }),
+    olderVersions: () => call('older_versions'),
+    fetchOlder: (version) => call('fetch_older', { version }),
     checkGameFiles: (config) => call('check_game_files', { config }),
     cancelGameFilesCheck: () => call('cancel_game_files_check'),
     hardwareInfo: () => call('hardware_info'),

@@ -1,5 +1,5 @@
-import type { Commands, Dialogs } from '../backend'
-import type { Config, GivenZip } from '../backend/types'
+import type { Commands, Dialogs, Events } from '../backend'
+import type { Config, GivenZip, OlderVersion } from '../backend/types'
 import type { FileDrag } from '../backend/window'
 import { t } from '../i18n/index.svelte'
 import type { Notify } from './notify'
@@ -10,13 +10,16 @@ export type GivenZipState =
   /** A file is held over the window. */
   | { kind: 'over' }
   | { kind: 'looking' }
+  /** An older version is being downloaded: so many bytes, of so many when that is known. */
+  | { kind: 'fetching'; version: string; bytes: number; total: number | null }
   /** What the file is; the player says whether it goes in. */
   | { kind: 'asked'; zip: GivenZip }
   | { kind: 'installing'; zip: GivenZip }
 
 export interface GivenZipDeps {
-  commands: Pick<Commands, 'lookAtZip' | 'installZip'>
+  commands: Pick<Commands, 'lookAtZip' | 'installZip' | 'olderVersions' | 'fetchOlder'>
   dialogs: Pick<Dialogs, 'pickFiles'>
+  events: Pick<Events, 'onUpdateProgress'>
   config: () => Config
   /** Why nothing can be installed now (a game, the runtimes, an update), in the player's language; null when it can. */
   waits: () => string | null
@@ -33,6 +36,8 @@ const KEY = 'given-zip'
  */
 export class GivenZipStore {
   #state = $state.raw<GivenZipState>({ kind: 'idle' })
+  /** The older versions being offered: null while they are looked for; undefined, not offered. */
+  #older = $state.raw<readonly OlderVersion[] | null | undefined>(undefined)
   readonly #deps: GivenZipDeps
 
   constructor(deps: GivenZipDeps) {
@@ -74,6 +79,49 @@ export class GivenZipStore {
     } catch (error) {
       this.#state = { kind: 'idle' }
       this.#fail(releaseError(error))
+    }
+  }
+
+  get older(): readonly OlderVersion[] | null | undefined {
+    return this.#older
+  }
+
+  /** Shows the older versions a site still has, for the player to go back to one. */
+  async offerOlder(): Promise<void> {
+    if (this.asking || this.#older !== undefined) return
+    this.#older = null
+    let found: readonly OlderVersion[] = []
+    try {
+      found = await this.#deps.commands.olderVersions()
+    } catch {
+      // No site answers: none is online for this player now. Why is in launcher.log, and the check for updates says it.
+    }
+    // Closed meanwhile: it stays closed.
+    if (this.#older === null) this.#older = found
+  }
+
+  closeOlder(): void {
+    this.#older = undefined
+  }
+
+  /** An older version, downloaded and then asked about like a zip the player gave. */
+  async goBack(version: string): Promise<void> {
+    if (this.asking || this.#refused()) return
+    this.closeOlder()
+    this.#state = { kind: 'fetching', version, bytes: 0, total: null }
+    let unlisten: (() => void) | undefined
+    try {
+      unlisten = await this.#deps.events.onUpdateProgress(({ stage, bytes, total }) => {
+        if (stage === 'downloading' && this.#state.kind === 'fetching') {
+          this.#state = { kind: 'fetching', version, bytes, total }
+        }
+      })
+      this.#state = { kind: 'asked', zip: await this.#deps.commands.fetchOlder(version) }
+    } catch (error) {
+      this.#state = { kind: 'idle' }
+      this.#fail(releaseError(error))
+    } finally {
+      unlisten?.()
     }
   }
 

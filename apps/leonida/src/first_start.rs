@@ -110,8 +110,46 @@ fn list_id(file: &Path) -> Option<String> {
     Some(blake3::hash(&bytes).to_hex().to_string())
 }
 
+/// Held while a note file is written, or read and written again ([`forget_made`] is on a thread of its own).
+static NOTES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn notes_held() -> std::sync::MutexGuard<'static, ()> {
+    NOTES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// This start's pipelines folder, and its list id once it is known ([`forget_made`]).
+static FOLDER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static OWN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Right before the translations of older versions are removed: their lists are no longer noted as made ([`MARK`]), so
+/// that such a version, started again, makes its list and does not translate in play. This version's stays, and that of
+/// the version just before it when its translations stay (`spares`). `false`, and nothing is removed, when the note
+/// could not be written.
+fn forget_made(spares: bool) -> bool {
+    let Some(pipelines) = FOLDER.get() else { return false };
+    let _held = notes_held();
+    let swept = std::fs::read_to_string(pipelines.join(SWEPT)).unwrap_or_default();
+    let file = pipelines.join(MARK);
+    match std::fs::read_to_string(&file) {
+        Ok(text) => {
+            let left = still_made(&text, &swept, OWN.get().map(String::as_str), spares);
+            left == text || crate::warm::replace_whole(&file, &left).is_ok()
+        }
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// The text of [`MARK`] with no `done` but this version's (`own`) and, with `spares`, that of the version just before it,
+/// by the text `swept` of [`SWEPT`].
+fn still_made(text: &str, swept: &str, own: Option<&str>, spares: bool) -> String {
+    let before = version_before(swept, own.unwrap_or_default(), u64::MAX).filter(|_| spares).map(|(id, _)| id);
+    let stays = |line: &&str| line.strip_prefix("done ").is_none_or(|id| [own, before].contains(&Some(id.trim())));
+    text.lines().filter(stays).map(|line| format!("{line}\n")).collect()
+}
+
 fn note(path: &Path, line: &str) {
     use std::io::Write;
+    let _held = notes_held();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -188,6 +226,16 @@ fn sweep_since(text: &str, id: &str, made_at: u64) -> Option<Option<u64>> {
     Some(text.lines().find_map(|l| l.strip_prefix("since ")?.strip_prefix(id)?.strip_prefix(' ')?.trim().parse().ok()))
 }
 
+/// The list id of the version before the one that began at `since` with the list `id`, and when it first began, by the
+/// text of [`SWEPT`]. `None` for one that noted nothing.
+fn version_before<'a>(text: &'a str, id: &str, since: u64) -> Option<(&'a str, u64)> {
+    let began = |line: &'a str| {
+        let (of, at) = line.strip_prefix("since ")?.split_once(' ')?;
+        Some((of, at.trim().parse::<u64>().ok()?))
+    };
+    text.lines().filter_map(began).filter(|&(of, at)| of != id && at < since).max_by_key(|&(_, at)| at)
+}
+
 /// The first start's own steps; for the precompile that is to remove an earlier version's pipelines, when it first
 /// began, its id and the bytes of `warm-done.txt` before it.
 #[derive(Default)]
@@ -225,11 +273,19 @@ impl Steps for Real {
         let translations = room::SHADERS.saturating_sub(precompile::translations_kept() as u64) * room::SHADER;
         let book = if pipelines.join("known-shaders.bin").is_file() { 0 } else { room::BOOK };
         let each = room::pipeline_bytes();
+        // Short of room, the older versions' translations go first: nothing else removes them before the precompile,
+        // which does not begin without the room.
+        let settled = |needs: &[(&Path, u64)]| {
+            room::check(needs).or_else(|_| {
+                precompile::older_translations_go();
+                room::check_settled(needs)
+            })
+        };
         if let Some(met) = met {
-            return room::check(&[(pipelines, met as u64 * each)]);
+            return settled(&[(pipelines, met as u64 * each)]);
         }
         let made = room::compiled_of(crate::warm::to_make(pipelines, list, identity)) * each;
-        let whole = room::check_settled(&[(&shaders, translations), (pipelines, book + made)]);
+        let whole = settled(&[(&shaders, translations), (pipelines, book + made)]);
         // An earlier version's pipelines may serve again: how many is known once the shaders are translated, and the
         // precompile looks at the room then.
         if let Err(may) = &whole
@@ -273,26 +329,38 @@ impl Steps for Real {
     }
 
     fn after(&mut self, pipelines: &Path) {
-        use leonida_gpu::pipeline::precompile::{remove_unnamed_blobs, source_time};
+        use leonida_gpu::pipeline::precompile::{keeps_the_version_before, remove_unnamed_blobs, source_time};
         let Some((since, id, marks)) = self.since.take() else { return };
         // (No store, or one given up for this translation: it looked at no blob.)
         let Some(identity) = id.split('-').nth(1) else { return };
         if crate::warm::no_blobs_to_keep(pipelines, identity) {
             return;
         }
+        // The version before keeps its own, for the player who goes back to it: what goes is of those before it.
+        let notes = std::fs::read_to_string(pipelines.join(SWEPT)).unwrap_or_default();
+        let before = version_before(&notes, &id, since).filter(|_| keeps_the_version_before(pipelines));
         // First what says that an earlier version's pipelines are there: started again, it makes them again.
+        let held = notes_held();
         let file = pipelines.join(MARK);
         let text = std::fs::read_to_string(&file).unwrap_or_default();
-        if let Err(e) = crate::warm::replace_whole(&file, &only_of(&text, &id))
-            .and_then(|()| crate::warm::forget_earlier(pipelines, identity, marks))
+        // (The last list started before this one may be the same version's, with another driver or setting.)
+        let started = text.lines().filter_map(|l| l.strip_prefix("started ")).map(str::trim).rfind(|&of| of != id);
+        let of = |id: &'_ str| id.split('-').nth(1).map(str::to_owned);
+        let of_before = before.map(|(id, _)| [of(id), started.and_then(of)]).into_iter().flatten().flatten();
+        let of_before: Vec<String> = of_before.collect();
+        let fingerprints: Vec<&str> = std::iter::once(identity).chain(of_before.iter().map(String::as_str)).collect();
+        let left = before.map_or(String::new(), |(of, _)| only_of(&text, of)) + &only_of(&text, &id);
+        if let Err(e) = crate::warm::replace_whole(&file, &left)
+            .and_then(|()| crate::warm::forget_earlier(pipelines, &fingerprints, marks))
         {
             say!("The previous version's shaders are kept ({e}).");
             return;
         }
-        let (files, bytes) = remove_unnamed_blobs(since);
+        drop(held);
+        let (files, bytes) = remove_unnamed_blobs(before.map_or(since, |(_, began)| began));
         note(&pipelines.join(SWEPT), &format!("swept {}", source_time()));
         if files > 0 {
-            say!("The previous version's shaders are removed: {files} files, {} MB freed.", bytes >> 20);
+            say!("Older versions' shaders are removed: {files} files, {} MB freed.", bytes >> 20);
         }
     }
 }
@@ -325,6 +393,9 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
     // Leonida (this base): the list is made for this translation and driver: the note's id also follows the book's
     // fingerprint, and (not Mandy's, review A M2) the source that names the blobs besides the translation and the
     // replacement shaders.
+    // (The shader cache removes the older versions' translations once it is open, in the room's check or the precompile.)
+    let _ = FOLDER.set(pipelines.clone());
+    leonida_gpu::pipeline::precompile::before_translations_go(forget_made);
     let identity = match steps.identity(&pipelines) {
         Ok(identity) => identity,
         Err(e) => {
@@ -342,7 +413,11 @@ fn ensure_with(game: &Path, list: &Path, steps: &mut impl Steps) {
     } else {
         list_hash.clone()
     };
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let _ = OWN.set(id.clone());
+    let text = {
+        let _held = notes_held();
+        std::fs::read_to_string(&path).unwrap_or_default()
+    };
     let due = due_now(&text, &id, || !blobs || steps.kept(&pipelines, &identity));
     // Leonida (this base): the list made, pipelines the game met since that no precompile made make it due.
     // Leonida (this base): and pipelines that ended a precompile's process once ([`suspects_due`]), which the game keeps
@@ -1022,6 +1097,22 @@ mod tests {
         assert_eq!(sweep_since("swept 200\n", "L-A-N", 100), None, "an older version");
         assert_eq!(sweep_since("swept 100\nswept 200\n", "L-C-N", 300), Some(None));
         assert_eq!(sweep_since("", "L-A-N", 0), None, "a source time not known");
+        // From B to C, B's stay and A's go. A version that noted nothing is not known.
+        let notes = "since L-A-N 50\nswept 90\nsince L-B-N 100\nswept 190\nsince L-C-N 200\n";
+        assert_eq!(version_before(notes, "L-C-N", 200), Some(("L-B-N", 100)));
+        assert_eq!(version_before(notes, "L-B-N", 100), Some(("L-A-N", 50)));
+        assert_eq!(version_before(notes, "L-A-N", 50), None);
+        assert_eq!(version_before("swept 90\n", "L-C-N", 200), None);
+        // Older translations go: only the lists whose own stay are still made.
+        let made = "started L-A-N\ndone L-A-N\nstarted L-B-N\ndone L-B-N\nstarted L-C-N\ndone L-C-N\nseen L-C-N 1 2\n";
+        let left = |own, spares| still_made(made, notes, own, spares).matches("done ").count();
+        assert!(still_made(made, notes, Some("L-C-N"), true).contains("done L-B-N\n") && left(Some("L-C-N"), true) == 2);
+        assert!(still_made(made, notes, Some("L-C-N"), false).contains("done L-C-N\n") && left(Some("L-C-N"), false) == 1);
+        // A new version D, whose own id is known or not yet: C's stays, or none.
+        assert!(still_made(made, notes, Some("L-D-N"), true).contains("done L-C-N\n") && left(Some("L-D-N"), true) == 1);
+        assert!(still_made(made, notes, None, true).contains("done L-C-N\n") && left(None, true) == 1);
+        assert_eq!((left(Some("L-D-N"), false), left(None, false)), (0, 0));
+        assert!(still_made(made, notes, None, false).ends_with("seen L-C-N 1 2\n"));
         let note = "done L-A-N\nseen L-A-N 1 2\nstarted L-B-N\ndone L-B-N\nseen L-B-N 3 4\n";
         assert_eq!(only_of(note, "L-B-N"), "started L-B-N\ndone L-B-N\nseen L-B-N 3 4\n");
     }

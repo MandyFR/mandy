@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { UpdateInfo, UpdateProgress } from '../lib/backend/types'
-  import { formatCount } from '../lib/i18n/format'
+  import { formatCount, formatDay } from '../lib/i18n/format'
   import { t } from '../lib/i18n/index.svelte'
   import { useStores } from '../lib/state/context'
   import Button from '../lib/ui/Button.svelte'
@@ -9,11 +9,11 @@
   let {
     version: label = true,
   }: {
-    /** Without an update, show the version: a press checks for one. */
+    /** Without an update, show the version: a press checks for one, and shows the older versions. */
     version?: boolean
   } = $props()
 
-  const { update, notices, version } = useStores()
+  const { update, notices, version, givenZip } = useStores()
 
   /** "Up to date" shows on the version label this long after a manual check that found nothing. */
   const UP_TO_DATE_MS = 3000
@@ -36,6 +36,8 @@
   let card = $state<HTMLElement>()
   let pill = $state<HTMLButtonElement>()
 
+  /** The version's own card: the older versions to go back to. */
+  const about = $derived(givenZip.older !== undefined)
   const checking = $derived(update.state.kind === 'checking')
   const installing = $derived(update.state.kind === 'installing')
   const mb = (bytes: number) => formatCount(Math.max(1, Math.round(bytes / MB)))
@@ -80,6 +82,18 @@
     }
   }
 
+  function close(): void {
+    open = false
+    givenZip.closeOlder()
+  }
+
+  /** Not on Linux: the launcher is not in the zip, stays this version there, and would offer no way back up. */
+  function press(): void {
+    if (about) return givenZip.closeOlder()
+    if (!onLinux()) void givenZip.offerOlder()
+    void checkNow()
+  }
+
   async function install(): Promise<void> {
     await update.install()
     const state = update.state
@@ -91,20 +105,21 @@
   // Nothing to show once there is no update: the card closes with it.
   $effect(() => {
     if (known === null) open = false
+    else givenZip.closeOlder()
   })
 
   // A press outside the card and the pill closes it (not while it installs); Escape too, unless a control inside already
   // used it (a nested handler that took Escape wins, as in the drawer).
   $effect(() => {
-    if (!open) return
+    if (!open && !about) return
     const onPress = (event: PointerEvent) => {
       if (installing) return
       const target = event.target as Node | null
       if (target && (card?.contains(target) || pill?.contains(target))) return
-      open = false
+      close()
     }
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !event.defaultPrevented && !installing) open = false
+      if (event.key === 'Escape' && !event.defaultPrevented && !installing) close()
     }
     document.addEventListener('pointerdown', onPress, true)
     document.addEventListener('keydown', onKey)
@@ -147,20 +162,73 @@
     </div>
   {/if}
 {:else if label}
-  <button type="button" class="ver" disabled={checking} onclick={() => void checkNow()}>
+  <button
+    type="button"
+    class="ver"
+    data-bar-popup
+    bind:this={pill}
+    aria-haspopup="dialog"
+    aria-expanded={about}
+    title={onLinux() ? undefined : t('update.older')}
+    disabled={checking}
+    onclick={press}
+  >
     {checking ? t('top.checking') : upToDate ? t('top.up_to_date') : t('top.version', { version })}
+    {#if !onLinux()}
+      <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5" /></svg>
+    {/if}
   </button>
+  {#if givenZip.older !== undefined}
+    <div class="line" role="dialog" aria-label={t('update.older')} data-testid="older-versions" bind:this={card}>
+      <h3>{t('update.older')}</h3>
+      <p role="status">
+        {givenZip.older === null
+          ? t('update.older_looking')
+          : t(givenZip.older.length > 0 ? 'update.older_body' : 'update.older_none')}
+      </p>
+      <ol>
+        <li class="now" aria-current="true"><i></i><b>{version}</b><small>{t('update.older_current')}</small></li>
+        {#each givenZip.older ?? [] as { version: older, date } (older)}
+          <li>
+            <button type="button" onclick={() => void givenZip.goBack(older)}>
+              <i></i><b>{older}</b><small>{formatDay(date)}</small>
+            </button>
+          </li>
+        {/each}
+      </ol>
+    </div>
+  {/if}
 {/if}
 
 <style>
   /* A button (it checks for updates) drawn as the mockup's plain version text: no padding. */
   .ver {
-    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding: 0 9px;
+    border-radius: var(--r-update-pill);
     font-size: var(--fs-hint);
-    color: var(--sub);
+    color: var(--mute);
+    background: rgb(255 255 255 / 0.07);
+    box-shadow: inset 0 0 0 1px var(--line);
   }
-  .ver:hover:not(:disabled) {
+  .ver svg {
+    width: 11px;
+    height: 11px;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.8;
+    transition: transform var(--dur-update-fade) var(--ease-out);
+  }
+  .ver[aria-expanded='true'] svg {
+    transform: rotate(180deg);
+  }
+  .ver:hover:not(:disabled),
+  .ver[aria-expanded='true'] {
     color: var(--fg);
+    background: rgb(255 255 255 / 0.13);
   }
   .ver:disabled {
     cursor: default;
@@ -204,9 +272,101 @@
     margin-bottom: 3px;
   }
   .card p {
+    white-space: normal;
     font-size: var(--fs-control);
     color: var(--mute);
     font-variant-numeric: tabular-nums;
+  }
+  /* The versions as a line in time: this one on top, the older ones below it. */
+  .line {
+    position: absolute;
+    top: var(--update-card-top);
+    right: var(--update-card-right);
+    width: 268px;
+    z-index: 9;
+    padding: 16px 12px 12px;
+    border-radius: var(--r-update);
+    background: var(--surface-update);
+    box-shadow: var(--shadow-update);
+    transform-origin: 85% 0;
+    animation: card-in var(--dur-update-move) var(--ease-out) both;
+  }
+  .line h3 {
+    padding: 0 8px;
+    font-size: var(--fs-control);
+    font-weight: var(--fw-bold);
+    color: var(--fg);
+  }
+  .line ol {
+    position: relative;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  .line li {
+    position: relative;
+  }
+  .line li:not(:last-child)::after {
+    content: '';
+    position: absolute;
+    left: 14px;
+    top: 28px;
+    height: 20px;
+    width: 2px;
+    background: rgb(255 255 255 / 0.2);
+    pointer-events: none;
+  }
+  .line .now:not(:last-child)::after {
+    background: linear-gradient(#c026d3, rgb(255 255 255 / 0.2));
+  }
+  .line .now,
+  .line button {
+    display: flex;
+    align-items: center;
+    width: 100%;
+    height: 38px;
+    padding: 0 8px;
+    border-radius: var(--r-update-pill);
+    font-size: var(--fs-row);
+    color: var(--fg);
+    text-align: left;
+  }
+  .line button:hover,
+  .line button:focus-visible {
+    background: rgb(255 255 255 / 0.08);
+  }
+  .line i {
+    flex: none;
+    width: 10px;
+    height: 10px;
+    margin: 0 14px 0 2px;
+    border-radius: 50%;
+    box-shadow: 0 0 0 2px rgb(255 255 255 / 0.4);
+    transition: box-shadow var(--dur-update-fade) var(--ease-out);
+  }
+  .line .now i {
+    background: var(--grad);
+    box-shadow: 0 0 0 4px rgb(192 38 211 / 0.28);
+  }
+  .line button:hover i,
+  .line button:focus-visible i {
+    box-shadow: 0 0 0 2px var(--fg);
+  }
+  .line b {
+    font-weight: var(--fw-bold);
+    font-variant-numeric: tabular-nums;
+  }
+  .line small {
+    margin-left: auto;
+    font-size: var(--fs-hint);
+    color: var(--sub);
+  }
+  .line p {
+    padding: 4px 8px 10px;
+    line-height: 1.4;
+    font-size: var(--fs-hint);
+    color: var(--sub);
+    white-space: normal;
   }
   .acts {
     display: flex;

@@ -247,6 +247,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
   const givenZip = new GivenZipStore({
     commands,
     dialogs,
+    events,
     config,
     waits: () => {
       if (processActive()) return t('update.error.process_running')

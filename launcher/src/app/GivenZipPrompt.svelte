@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatCount } from '../lib/i18n/format'
   import { t } from '../lib/i18n/index.svelte'
   import { useStores } from '../lib/state/context'
   import Button from '../lib/ui/Button.svelte'
@@ -18,6 +19,7 @@
   } as const
 
   const state = $derived(givenZip.state)
+  const mb = (bytes: number) => formatCount(Math.max(1, Math.round(bytes / 1024 / 1024)))
   const zip = $derived(state.kind === 'asked' || state.kind === 'installing' ? state.zip : null)
   /** Something to think about first: the button does not say a plain "install". */
   const doubt = $derived(zip !== null && (zip.origin !== 'official' || zip.older))
@@ -26,6 +28,16 @@
 
 {#if state.kind === 'over'}
   <div class="veil drop" data-testid="zip-drop"><b>{t('zip.drop')}</b></div>
+{:else if state.kind === 'fetching'}
+  <div class="veil" data-testid="given-zip">
+    <div class="card" role="status">
+      <b>{t('zip.fetching', { version: state.version })}</b>
+      {#if state.total}
+        <p>{t('update.downloading', { done: mb(state.bytes), size: mb(state.total) })}</p>
+      {/if}
+      <p>{t('zip.fetching_body')}</p>
+    </div>
+  </div>
 {:else if state.kind === 'looking'}
   <div class="veil" data-testid="given-zip">
     <div class="card" role="status">

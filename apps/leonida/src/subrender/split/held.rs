@@ -193,16 +193,30 @@ mod tests {
         let _one = super::super::one_at_a_time();
         forget();
         let pause = || std::thread::sleep(std::time::Duration::from_millis(4));
-        begun(0, 0, 0);
+        // The time each call took, from just before it to just after: a loaded
+        // machine sleeps longer than asked.
+        let around = |call: &dyn Fn()| {
+            let before = std::time::Instant::now();
+            call();
+            (before, std::time::Instant::now())
+        };
+        let first = around(&|| begun(0, 0, 0));
         early(0, 1 << 3, Why::Name(6));
         early(0, 1 << 7, Why::Viewport);
         done(0, 1 << 3);
         pause();
-        done(0, 1 << 7);
+        let last = around(&|| done(0, 1 << 7));
         pause();
-        begun(0, 1, 1 << 3 | 1 << 7);
+        let start = around(&|| begun(0, 1, 1 << 3 | 1 << 7));
         let line = says(0, 1.0, |why| format!("{why:?}"));
-        assert!(line.contains(&format!("piece 2 not begun 4.") ) && line.contains("Viewport") && line.contains("for Thread (1.00 times)"), "{line}");
+        assert!(line.contains("Viewport") && line.contains("for Thread (1.00 times)"), "{line}");
+        for (why, from, to) in [("Viewport", first, last), ("Thread", last, start)] {
+            let part = line.split("; ").find(|part| part.contains(why)).expect("its part");
+            assert!(part.starts_with("piece 2 not begun "), "{line}");
+            let ms: f64 = part.split("not begun ").nth(1).and_then(|s| s.split(' ').next()).and_then(|s| s.parse().ok()).expect("its time");
+            let (least, most) = (to.0.duration_since(from.1), to.1.duration_since(from.0));
+            assert!((least.as_secs_f64() * 1e3 - 0.02..=most.as_secs_f64() * 1e3 + 0.02).contains(&ms), "{why} {least:?} {most:?}: {line}");
+        }
         assert!(!line.contains("Name(6)"), "it was there before: {line}");
         // Steps of a frame before say nothing.
         begun(0, 2, 1 << 3);

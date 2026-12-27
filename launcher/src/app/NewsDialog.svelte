@@ -4,18 +4,21 @@
   import { useStores } from '../lib/state/context'
   import Button from '../lib/ui/Button.svelte'
   import { modal } from '../lib/ui/modal'
-  import { messageOf } from '../lib/util'
+  import { messageOf, onLinux } from '../lib/util'
 
   /** What a version brings, in a few lines: by itself after an update, or from "What's new" in the top bar. */
   let {
     news,
     updated,
     onclose,
+    onolder,
   }: {
     news: News
     /** The launcher was just updated to it. */
     updated: boolean
     onclose: () => void
+    /** Shows the older versions, where they can be shown. */
+    onolder?: () => void
   } = $props()
 
   const { commands, notices, liveCount } = useStores()
@@ -48,6 +51,9 @@
     <div class="acts">
       <Button variant="primary" onclick={onclose}>{t('news.close')}</Button>
       <Button variant="ghost" onclick={() => void all()}>{t('news.all')}</Button>
+      {#if updated && onolder && !onLinux()}
+        <Button variant="ghost" onclick={onolder}>{t('update.older')}</Button>
+      {/if}
     </div>
   </div>
 </div>

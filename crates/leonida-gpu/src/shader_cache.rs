@@ -46,6 +46,14 @@ fn cache() -> Option<&'static Cache> {
     CACHE.get_or_init(|| crate::cache_generations::open(root, build)).as_ref()
 }
 
+/// Opens the cache now and waits until the older translators' translations are removed
+/// (`crate::cache_generations`): for a drive short of room, before it is looked at.
+pub(crate) fn tidied() {
+    if cache().is_some() {
+        crate::cache_generations::tidied();
+    }
+}
+
 /// How many translations this translator has in the cache.
 pub(crate) fn kept() -> usize {
     ROOT.get().map_or(0, |root| entries(&root.join(crate::cache_generations::folder_name(build()))))
