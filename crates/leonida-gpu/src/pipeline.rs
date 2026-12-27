@@ -772,6 +772,11 @@ pub(crate) fn host_pipeline_for_draw<'a>(this: This, may_skip: impl FnOnce() -> 
     make::ready_for(&pipeline(this).host, may_skip)
 }
 
+/// The hashes of `this`'s programs, one a stage. Not for none.
+pub(crate) fn hashes<'a>(this: This) -> impl Iterator<Item = &'a str> {
+    pipeline(this).shaders.iter().map(|shader| shader.hash.as_str())
+}
+
 /// A draw was recorded with a depth target of size `extent` (`make::note_draw_extent`).
 pub(crate) fn note_draw_extent(extent: u64) {
     make::note_draw_extent(extent);
@@ -1299,7 +1304,7 @@ pub fn notices_from(take: fn() -> Option<String>) {
 }
 
 pub use make::configure_graphics_pipeline_residency;
-pub(crate) use make::page_files_may_grow;
+pub(crate) use make::{page_files_may_grow, parse_hashes};
 
 /// Keeps compiled host pipelines (as blobs), and the list of title pipelines
 /// to start early, in `dir` (a folder of the cache) across runs. The old

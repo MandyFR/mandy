@@ -7197,6 +7197,12 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        // (Alone for a lost card's report, `crate::meshfence`.)
+        let alone = self.pipeline != 0
+            && crate::meshfence::alone(|| crate::pipeline::hashes(self.pipeline as This));
+        if alone {
+            crate::meshfence::barrier(list);
+        }
         let ran = self.prepare_for(list, false, true)
             && {
                 {
@@ -7214,6 +7220,9 @@ impl State {
                     let held = list.list.twins_held();
                     // SAFETY: an open list with everything set.
                     unsafe { list.list.DispatchMesh(x, 1, 1) };
+                    if alone {
+                        crate::meshfence::barrier(list);
+                    }
                     // (`crate::barriers::twins`: the title's draws write no texture its barriers left for reads)
                     if held {
                         list.list.twins_held_on();
