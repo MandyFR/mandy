@@ -207,6 +207,7 @@ fn set_up() -> Result<Option<usize>, String> {
         render::upscaler::install(base, hooks, settings::upscaler_kept())?;
         render::reflex::install(base, hooks);
         leonida_native_sound::install(base, leonida_native_sound::Host::from_env())?;
+        leonida_native_usual::ahead(base);
         engine::install(base)?;
         render::watch_scene_bars(base);
         settings::install(base)?;

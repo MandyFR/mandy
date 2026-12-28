@@ -129,6 +129,18 @@ pub enum Weather {
     Ours,
 }
 
+/// What has to be in place before this engine changes anything: [`detail_points`], whose place is known by the whole of a function beside it. With
+/// `LEONIDA_NATIVE_FAST_SIM=1` that function is hooked, and left out in most frames for a car that stands (`parked.rs`); it empties the lists the fix keeps
+/// short, so they grow faster there than in the usual engine.
+///
+/// # Safety
+/// As [`install`].
+pub unsafe fn ahead(base: usize) {
+    if leonida_core::switch::on_by_default("LEONIDA_USUAL_FIXES") {
+        detail_points::install(BUILD, base);
+    }
+}
+
 /// Puts all of it in place, behind everything this engine changes itself: what does not fit there any more is left out and said, and the game plays without
 /// it. `LEONIDA_USUAL_FIXES=0` leaves all of it out; each has its own switch besides, the usual engine's.
 ///
@@ -169,7 +181,7 @@ pub unsafe fn install(base: usize, host: Host) {
         place(BUILD, base);
     }
     // And from going wrong. (Not `phone_exposure`: the native engine has a correction of its own in that place.)
-    for place in [first_move::install, water_order::install, world_light::install, glass_under_water::install, near_detail::install, no_rays::install, hdr_peak::install, light::hair_sun_shadows] {
+    for place in [first_move::install, water_order::install, world_light::install, glass_under_water::install, near_detail::install, no_rays::install, hdr_peak::install, light::hair_sun_shadows, photo_flash::install, script_rate::install] {
         place(BUILD, base);
     }
     if weather == Weather::Ours {
@@ -225,7 +237,7 @@ fn says_what_they_did() {
     }
     let says = || loop {
         std::thread::sleep(Duration::from_secs(5));
-        for said in [leonida_loader::script_guard_notice(), leonida_loader::script_reads_notice(), leonida_loader::title_fault_notice(), list_search::notice(), spare_jobs::notice()].into_iter().flatten() {
+        for said in [leonida_loader::script_guard_notice(), leonida_loader::script_reads_notice(), leonida_loader::title_fault_notice(), detail_points::notice(), list_search::notice(), spare_jobs::notice()].into_iter().flatten() {
             tracing::warn!("{said}");
         }
     };
