@@ -98,7 +98,7 @@ pub(super) fn runs_as() -> String {
     let textures = crate::system::streamed_aim().map_or(String::new(), |[used, aim]| format!(", streamed {} of {} MiB aimed for", used >> 20, aim >> 20));
     format!(
         "runs as: {}, {width}x{height} by {drawn}, rays {}, ray reconstruction {:?}, {generated}, reflex {}, hdr {}{textures}, {} recording threads",
-        crate::system::model(),
+        crate::start::runs_as(),
         if made.rays { "on" } else { "OFF" },
         made.reconstruction,
         made.reflex,
