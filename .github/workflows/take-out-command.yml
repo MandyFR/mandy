@@ -1,0 +1,38 @@
+name: Take out a command
+
+# Somebody who quotes a trap keeps their words, without the command another reader could copy. Under the robot's name;
+# only who may write to the repository can start it.
+on:
+  workflow_dispatch:
+    inputs:
+      comment:
+        description: The comment's number (the end of its link)
+        required: true
+
+permissions:
+  issues: write
+  pull-requests: write
+
+jobs:
+  take-out:
+    if: ${{ !github.event.repository.fork }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        env:
+          COMMENT: ${{ inputs.comment }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const comment_id = Number(process.env.COMMENT);
+            if (!Number.isInteger(comment_id) || comment_id < 1) {
+              return core.setFailed('A number of a comment is needed.');
+            }
+            const { data } = await github.rest.issues.getComment({ owner, repo, comment_id });
+            // (From the word that runs it to the last bracket of its line.)
+            const trap = /\b(iex|invoke-expression)\b\s*[("&$][^\n]*\)+|\b(irm|iwr|curl|wget)\b[^\n|]*\|\s*(iex|(sudo\s+)?(ba|z)?sh)\b/gi;
+            const body = data.body.replace(trap, '**[command removed: it was malware]**');
+            if (body === data.body) {
+              return core.setFailed('No such command in that comment.');
+            }
+            await github.rest.issues.updateComment({ owner, repo, comment_id, body });
