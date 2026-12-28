@@ -1296,6 +1296,35 @@ describe('the quick settings drawer', () => {
     ])
   })
 
+  test('on a MacBook the sizes of its own screen are there at once, before the others, without a look at SETTINGS', async () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)')
+    const own = { id: '\\\\.\\DISPLAY1', number: 1, name: '', width: 3456, height: 2234, primary: true, builtin: true }
+    await start({
+      commands: { ...gpu('Apple M4 Max'), gameDisplays: () => Promise.resolve([own]) },
+      bootstrap: (boot) => ({
+        ...boot,
+        definitions: [
+          { ...boot.definitions[0]!, key: 'resolution', choices: ['3840x2160', '2560x1440', '2304x1440', '1728x1080'] },
+        ],
+      }),
+    })
+    const drawer = await open()
+    await waitFor(() => expect(stores.displays.current).not.toBeNull())
+    await userEvent.setup().click(within(drawer).getByRole('combobox', { name: 'Resolution' }))
+    const lines = [...(await screen.findByRole('listbox')).querySelectorAll('li')].map((li) => li.textContent?.trim())
+    expect(lines).toEqual([
+      'Auto (desktop)',
+      'Your Mac’s screen, no black bars',
+      '2304 × 1440 Recommended',
+      '1728 × 1080',
+      'Other sizes, with black bars',
+      '3840 × 2160',
+      '2560 × 1440',
+      // (The one this launcher has, which was not among those it was told of.)
+      '1920 × 1080',
+    ])
+  })
+
   test('a segmented row writes the launch option; a setting row writes the title setting', async () => {
     await start()
     const drawer = await open()

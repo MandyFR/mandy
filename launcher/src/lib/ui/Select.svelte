@@ -2,16 +2,30 @@
   import { untrack } from 'svelte'
   import { placeMenu, type Anchor, type MenuPlace } from './menuPlace'
 
+  interface Option {
+    value: T
+    label: string
+    /** The heading it stands under; options of one heading follow each other. */
+    group?: string
+    /** A word at its right end ("Recommended"). */
+    note?: string
+  }
+
   let {
     label,
     options,
     value,
     onchange,
-  }: { label: string; options: { value: T; label: string }[]; value: T; onchange: (value: T) => void } = $props()
+  }: { label: string; options: Option[]; value: T; onchange: (value: T) => void } = $props()
 
   const uid = $props.id()
   const listId = `${uid}-list`
   const optionId = (i: number): string => `${uid}-opt-${i}`
+  const headingId = (group: string): string => `${uid}-group-${options.findIndex((o) => o.group === group)}`
+  const optionHeading = (i: number): string => headingId(options[i]?.group ?? '')
+  /** The heading over option `i`, when it is the first under it. */
+  const headingOver = (i: number): string | undefined =>
+    options[i]?.group !== options[i - 1]?.group ? options[i]?.group : undefined
 
   let root: HTMLDivElement | undefined = $state()
   let list: HTMLUListElement | undefined = $state()
@@ -187,18 +201,24 @@
       onmousedown={(event) => event.preventDefault()}
     >
       {#each options as option, i (option.value)}
+        <!-- (A heading is no option: each says its own when it is read out.) -->
+        {#if headingOver(i)}<li id={optionHeading(i)} class="group" role="presentation" aria-hidden="true">
+            {option.group}
+          </li>{/if}
         <!-- The keyboard acts on the combobox (aria-activedescendant); the options only take the pointer. -->
         <!-- svelte-ignore a11y_click_events_have_key_events -->
         <li
           id={optionId(i)}
           role="option"
           aria-selected={option.value === value}
+          aria-describedby={option.group ? headingId(option.group) : undefined}
           class:on={option.value === value}
           class:active={i === active}
           onpointermove={() => (active = i)}
           onclick={() => pick(i)}
         >
-          {option.label}
+          <span>{option.label}</span>
+          {#if option.note}<span class="note">{option.note}</span>{/if}
         </li>
       {/each}
     </ul>
@@ -269,6 +289,28 @@
     color: var(--mute);
     cursor: pointer;
     white-space: nowrap;
+  }
+  .menu li.group {
+    padding: 8px 10px 4px;
+    font-size: var(--fs-small);
+    font-weight: var(--fw-semi);
+    color: var(--sub);
+    cursor: default;
+  }
+  .menu li.group:not(:first-child) {
+    margin-top: 4px;
+    border-top: 1px solid var(--line);
+    border-radius: 0;
+  }
+  .menu .note {
+    margin-left: auto;
+    padding: 0 7px;
+    border-radius: var(--r-pill);
+    box-shadow: inset 0 0 0 1px var(--line);
+    font-size: var(--fs-badge);
+    font-weight: var(--fw-semi);
+    line-height: 16px;
+    color: var(--ok);
   }
   .menu li.active {
     background: var(--ui-hover);

@@ -7,6 +7,7 @@ import { choiceId } from '../../lib/settings/choices'
 import { SETTINGS_LAYOUT, isDimmed, type LayoutRow } from '../../lib/settings/layout'
 import { PS5_PRO, graphicsPreset } from '../../lib/settings/profile'
 import { settingValue } from '../../lib/settings/rules'
+import { sizeName } from '../../lib/state/recommended'
 import { onMac } from '../../lib/util'
 
 export const QUICK_IDS = [
@@ -114,7 +115,7 @@ export function quickLabel(row: LayoutRow, value: string): string {
   if (row.id === 'console') return CONSOLES[value] ?? value
   if (row.id === 'resolution') {
     if (value === 'default') return t('drawer.resolution.auto')
-    return value.replace(/^(\d+)\s*x\s*(\d+)$/i, '$1 × $2')
+    return sizeName(value)
   }
   if (value === 'default') return t('play.summary.auto')
   const key = row.source.key

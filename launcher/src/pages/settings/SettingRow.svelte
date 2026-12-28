@@ -21,7 +21,7 @@
   import { advisedLabel, recommendedSetup, rowAdvice } from '../../lib/state/recommended'
   import { displayChoices } from '../../lib/state/displayChoices'
   import { minimizesByDefault } from '../../lib/state/playWindow.svelte'
-  import { sizesHere } from '../../lib/settings/macSizes'
+  import { sizeChoices } from '../../lib/state/sizeChoices'
   import { commitRow, type RowInput } from '../../lib/state/settingsActions'
   import {
     definitionOfRow,
@@ -57,7 +57,7 @@
   import ShortcutsButton from './ShortcutsButton.svelte'
   import { useTouch } from './saveContext'
   import ThemeSwatches from './ThemeSwatches.svelte'
-  import { messageOf } from '../../lib/util'
+  import { messageOf, onMac } from '../../lib/util'
 
   let { row, ctx }: { row: LayoutRow; ctx: RowContext } = $props()
 
@@ -195,12 +195,14 @@
       }
     })
     if (row.id === 'resolution') {
-      const here = sizesHere(
-        own.map((choice) => choice.value).filter((size) => size !== 'default'),
-        ctx.config.launch,
-        stores.displays.current,
-      )
-      return own.filter((choice) => choice.value === 'default' || here.includes(choice.value))
+      // (The native engine alone plays on a Mac, and has not all of a PC's sizes: the launcher is told of those it has.)
+      const has = onMac() ? ctx.definitions.find(({ key }) => key === 'resolution')?.choices : undefined
+      const sizes = own.map((choice) => choice.value).filter((size) => size !== 'default')
+      const there = sizes.filter((size) => size === ctx.config.launch.resolution || (has?.includes(size) ?? true))
+      return [
+        ...own.filter((choice) => choice.value === 'default'),
+        ...sizeChoices(there, ctx.config.launch, stores.displays.current, stores.hardware.current),
+      ]
     }
     if (row.id !== 'gameDisplay') return own
     return [...own, ...displayChoices(ctx.config.launch, stores.displays.current)]
@@ -342,8 +344,12 @@
     }
   }
 
-  const advised = $derived(
+  const advice = $derived(
     rowAdvice(row.id, recommendedSetup(stores.hardware.current), stores.settings.config, stores.settings.values),
+  )
+  /** (No size that is not offered: a MacBook's, with the game on the screen beside it.) */
+  const advised = $derived(
+    row.id === 'resolution' && !choices.some((choice) => choice.value === advice) ? null : advice,
   )
   const computed = $derived(
     row.id === 'upscaler_mode' && !current.dimmed

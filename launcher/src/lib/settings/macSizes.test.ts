@@ -21,33 +21,31 @@ const BESIDE: GameDisplay = {
   builtin: false,
 }
 const SIZES = ['3840x2160', '3456x2160', '3024x1890', '2560x1440', '2304x1440', '1920x1080', '1728x1080']
+const OF_MACS = ['3456x2160', '3024x1890', '2304x1440', '1728x1080']
 const WIDE = ['3840x2160', '2560x1440', '1920x1080']
 const on = (gameDisplay: string, resolution = 'default') => ({ gameDisplay, resolution })
 
-test("a MacBook's own screen has the sizes of its shape as well", () => {
-  expect(sizesHere(SIZES, on('last'), [OWN, BESIDE])).toEqual(SIZES)
-  expect(sizesHere(SIZES, on(OWN.id.toLowerCase()), [OWN, BESIDE])).toEqual(SIZES)
+const NONE = { own: [], others: WIDE }
+
+test("a MacBook's own screen has the sizes of its shape, apart from all others", () => {
+  expect(sizesHere(SIZES, on('last'), [OWN, BESIDE])).toEqual({ own: OF_MACS, others: WIDE })
+  expect(sizesHere(SIZES, on(OWN.id.toLowerCase()), [OWN, BESIDE])).toEqual({ own: OF_MACS, others: WIDE })
 })
 
 test('none larger than that screen', () => {
   const air = { ...OWN, width: 2560, height: 1664 }
-  expect(sizesHere(SIZES, on('primary'), [air])).toEqual(SIZES.filter((s) => !['3456x2160', '3024x1890'].includes(s)))
+  expect(sizesHere(SIZES, on('primary'), [air])).toEqual({ own: ['2304x1440', '1728x1080'], others: WIDE })
 })
 
 test('a screen beside the Mac, a PC and a screen nobody knows yet have none of them', () => {
-  expect(sizesHere(SIZES, on(BESIDE.id), [OWN, BESIDE])).toEqual(WIDE)
+  expect(sizesHere(SIZES, on(BESIDE.id), [OWN, BESIDE])).toEqual(NONE)
   const lid = [{ ...BESIDE, primary: true }]
-  expect(sizesHere(SIZES, on('last'), lid)).toEqual(WIDE)
-  expect(sizesHere(SIZES, on('last'), [])).toEqual(WIDE)
-  expect(sizesHere(SIZES, on('last'), null)).toEqual(WIDE)
+  for (const displays of [lid, [], null]) expect(sizesHere(SIZES, on('last'), displays)).toEqual(NONE)
 })
 
 test('the one that is chosen stays, wherever the game opens', () => {
-  expect(sizesHere(SIZES, on('last', '2304x1440'), [{ ...BESIDE, primary: true }])).toEqual([
-    '3840x2160',
-    '2560x1440',
-    '2304x1440',
-    '1920x1080',
-  ])
-  expect(sizesHere(['default', ...WIDE], on('last'), null)).toEqual(['default', ...WIDE])
+  expect(sizesHere(SIZES, on('last', '2304x1440'), [{ ...BESIDE, primary: true }])).toEqual({
+    own: [],
+    others: ['3840x2160', '2560x1440', '2304x1440', '1920x1080'],
+  })
 })

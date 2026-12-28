@@ -11,9 +11,10 @@
     xefgTwoTimesOnly,
     xefgWrites,
   } from '../../lib/settings/rules'
-  import { sizesHere } from '../../lib/settings/macSizes'
   import { PS5_PRO, ps5ProTooHeavy } from '../../lib/settings/profile'
+  import { sizeChoices } from '../../lib/state/sizeChoices'
   import { ps5ProUpscaler } from '../../lib/state/upscalingLabel'
+  import { onMac } from '../../lib/util'
   import Button from '../../lib/ui/Button.svelte'
   import Drawer from '../../lib/ui/Drawer.svelte'
   import Segmented from '../../lib/ui/Segmented.svelte'
@@ -37,9 +38,19 @@
 
   const config = $derived(settings.config)
   const values = $derived(settings.values)
-  const resolutions = $derived(
-    sizesHere(settings.definitions.find((d) => d.key === 'resolution')?.choices ?? [], config.launch, displays.current),
+  const sizes = $derived(
+    sizeChoices(
+      settings.definitions.find((d) => d.key === 'resolution')?.choices ?? [],
+      config.launch,
+      displays.current,
+      hardware.current,
+    ),
   )
+
+  /** (The sizes of a MacBook's own screen are offered on that screen alone.) */
+  $effect(() => {
+    if (open && onMac()) void displays.refresh()
+  })
 
   const twoTimesOnly = $derived(xefgTwoTimesOnly(values, hardware.current))
 
@@ -50,9 +61,15 @@
         row,
         value,
         dim: quickDimmed(row, config, values),
-        options: quickChoices(row, value, resolutions, settings.definitions).map((v) => ({
+        options: quickChoices(
+          row,
+          value,
+          sizes.map((size) => size.value),
+          settings.definitions,
+        ).map((v) => ({
           value: v,
           label: quickLabel(row, v),
+          ...(row.id === 'resolution' ? sizes.find((size) => size.value === v) : undefined),
           // XeFG off an Intel card makes 2× only: 3× and up are shown, not offered.
           ...(row.id === 'frame_generation' && twoTimesOnly && pastTwoTimes(v)
             ? { disabled: true, title: t('settings.upscaling.xefg.two_times') }

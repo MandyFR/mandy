@@ -56,7 +56,9 @@ test('on a Mac the advice goes by the chip, and has nothing of NVIDIA’s or AMD
     ['Apple M4 Max', 'Apple M3 Ultra', 'Apple M4 Pro', 'Apple M2'].map((gpu) => recommendedProfile(mac(gpu))),
   ).toEqual(['balanced', 'balanced', 'performance', 'performance'])
   const reco = recommendedSetup(mac('Apple M4 Max'))
-  expect(reco?.resolution).toBeNull()
+  // The sizes were measured beside each other: the one of the Mac's own screen fills it, and is the faster one.
+  expect(reco?.resolution).toEqual({ over: '2560x1440', value: '2304x1440' })
+  expect(recommendedSetup(mac('Apple M2'))?.resolution?.value).toBe('1728x1080')
   expect(Object.fromEntries(reco!.advised.map(({ key, value }) => [key, value]))).toEqual({
     console: 'series-x',
     upscaler: 'dlss',

@@ -69,7 +69,13 @@ export function recommendedSetup(hardware: Hardware | null): Recommended | null 
     )
   }
   if (isNvidiaOrUnknown(hardware)) advised.push({ key: 'reflex', kind: 'setting', value: 'on' })
-  const small = !isApple(hardware) && (hardware.vramBytes ?? 0) / 2 ** 20 < 9000
+  const small = (hardware.vramBytes ?? 0) / 2 ** 20 < 9000
+  if (isApple(hardware)) {
+    // Of those that fill a Mac's own screen; whether the game opens on it only the list knows (`sizeChoices`). Measured on
+    // an M4 Max: faster than 2560x1440 (docs/macos.md). The smaller chips were not: the next size down is a guess.
+    const value = profile === 'balanced' ? '2304x1440' : '1728x1080'
+    return { profile, advised, resolution: { over: '2560x1440', value } }
+  }
   return { profile, advised, resolution: small ? { over: '3840x2160', value: '1920x1080' } : null }
 }
 
@@ -135,9 +141,14 @@ export function rowAdvice(id: string, reco: Recommended | null, config: Config, 
   return recommendedMisses(reco, config, values)[id] ?? null
 }
 
+/** An output size as the rows show it: "2560 × 1440". */
+export function sizeName(size: string): string {
+  return size.replace(/^(\d+)\s*x\s*(\d+)$/i, '$1 × $2')
+}
+
 /** An advised value as the Settings rows show it ("Series S", "−2 levels", "Quality"). */
 export function advisedLabel(key: string, value: string): string {
-  if (key === 'resolution') return value.replace('x', ' × ')
+  if (key === 'resolution') return sizeName(value)
   if (key === 'console') {
     return value === 'series-x'
       ? t('settings.graphics.console.option.series_x')

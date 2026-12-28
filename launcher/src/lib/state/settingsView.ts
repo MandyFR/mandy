@@ -432,6 +432,9 @@ export interface Choice {
   /** Shown but not offered, `title` saying why (Intel XeSS frame generation's 3× and up off Intel cards). */
   disabled?: boolean
   title?: string
+  /** In a list: the heading it stands under, and a word beside it (`sizeChoices`). */
+  group?: string
+  note?: string
 }
 
 /** The settings whose choices the game lists from the most to the least. */

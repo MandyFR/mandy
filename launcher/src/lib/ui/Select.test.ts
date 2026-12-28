@@ -249,3 +249,24 @@ test('the list is kept inside the window by its layout width, not by its width w
     rect.mockRestore()
   }
 })
+
+test('headings part the options, are none themselves, and a word can stand beside an option', async () => {
+  const onchange = vi.fn()
+  const sizes = [
+    { value: 'auto', label: 'Auto' },
+    { value: 'a', label: '2304 × 1440', group: 'This screen', note: 'Recommended' },
+    { value: 'b', label: '1728 × 1080', group: 'This screen' },
+    { value: 'c', label: '2560 × 1440', group: 'Others' },
+  ]
+  render(Select, { props: { label: 'Mode', options: sizes, value: 'auto', onchange } })
+  const user = userEvent.setup()
+  await user.tab()
+  await user.keyboard('{Enter}')
+  const lines = [...screen.getByRole('listbox').querySelectorAll('li')].map((li) => li.textContent?.trim())
+  expect(lines).toEqual(['Auto', 'This screen', '2304 × 1440 Recommended', '1728 × 1080', 'Others', '2560 × 1440'])
+  expect(screen.getAllByRole('option')).toHaveLength(4)
+  expect(screen.getByRole('option', { name: '2560 × 1440' })).toHaveAccessibleDescription('Others')
+  // The keyboard goes from option to option, over the headings.
+  await user.keyboard('{ArrowDown}{ArrowDown}{ArrowDown}{Enter}')
+  expect(onchange).toHaveBeenCalledExactlyOnceWith('c')
+})
