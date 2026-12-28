@@ -3,7 +3,7 @@
 //! Pads, keys and mouse are read at one moment, on the thread that makes the frame, when the engine asks for the first of them
 //! ([`crate::engine`]). Everything it asks afterwards is answered from that, so a press reaches the game in the very frame that reads it.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -113,6 +113,29 @@ fn answers(on: bool, since: Duration, world: bool) -> bool {
     const EVERY: u128 = 2000;
     const HELD: u128 = 200;
     on && !world && since.as_millis() % EVERY >= EVERY - HELD
+}
+
+/// A push of our own on the left stick, forward, as an f32's bits: the smallest step, which keeps the title's idle camera away while the menu measures.
+static STEP: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn set_step(forward: f32) {
+    STEP.store(forward.to_bits(), Relaxed);
+}
+
+/// How far the left stick is pushed forward, with that push where the player does not move it.
+pub(crate) fn with_step(pad: PadState) -> f32 {
+    stepped(pad, f32::from_bits(STEP.load(Relaxed)))
+}
+
+fn stepped(pad: PadState, forward: f32) -> f32 {
+    if forward != 0.0 && pad.left_x.abs().max(pad.left_y.abs()) < forward.abs() { forward } else { pad.left_y }
+}
+
+#[cfg(test)]
+#[test]
+fn a_step_of_ours_gives_way_to_the_players() {
+    let pad = |left_x, left_y| PadState { left_x, left_y, ..PadState::default() };
+    assert_eq!([(pad(0.05, 0.0), 0.35), (pad(0.05, 0.0), 0.0), (pad(0.9, 0.1), -0.35)].map(|(pad, push)| stepped(pad, push)), [0.35, 0.0, 0.1]);
 }
 
 pub(crate) fn shown() -> Shown {

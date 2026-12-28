@@ -1420,3 +1420,7 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
 - From recompdev/tequila (`f804bb17`, `ca3dfe5e`, GPL-3.0-or-later): generated pictures on a queue that computes, beside the next frame, and
   presented without the window's lock.
+`../crates/leonida-game/src/tune.rs`, `../launcher/src-tauri/src/pcsetup.rs` (`check_microcode`)
+
+- After Suspect 3.0.1 (DKSus17, `eb76851`, GPL-3.0): settings measured in the game and the player's own as the way back; which Intel processors need
+  their microcode corrected.

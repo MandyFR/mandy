@@ -66,6 +66,8 @@
   "{ram} GB RAM": "{ram} ГБ ОЗУ",
   "{ram} GB RAM · {free} GB free": "{ram} ГБ ОЗУ · {free} ГБ свободно",
   "{ram} GB RAM · {swap} GB swap": "{ram} ГБ ОЗУ · {swap} ГБ swap",
+  "Microcode {version}": "Микрокод {version}",
+  "This processor is one of Intel's 13th and 14th generation that can become unstable until it is corrected, and a game that closes by itself is a usual sign. The correction is in a BIOS update of the motherboard's or PC's maker.": "Этот процессор — один из Intel 13-го и 14-го поколений, которые до исправления могут стать нестабильными; игра, которая закрывается сама, — частый признак. Исправление — в обновлении BIOS от производителя материнской платы или ПК.",
   "Two channels (the motherboard's manual says which slots)": "Два канала (какие слоты — в инструкции к материнской плате)",
   "Choose a name of 1 to 40 characters.": "Введите название от 1 до 40 символов.",
   "There is already a profile of that name.": "Профиль с таким названием уже есть.",

@@ -86,6 +86,7 @@
   "check.maxmap.title": "Speicher-Mappings (vm.max_map_count)",
   "check.memory.title": "Speicher und Festplatte",
   "check.memory_channels.title": "Speicherkanäle",
+  "check.microcode.title": "Mikrocode des Prozessors (Intel)",
   "check.nvprofile.fix": "Erhöhen",
   "check.nvprofile.title": "Shader-Speicher (NVIDIA)",
   "check.overlays.title": "Overlays",

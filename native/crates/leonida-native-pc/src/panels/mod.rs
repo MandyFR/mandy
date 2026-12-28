@@ -33,7 +33,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WM_KEYUP, WM_SYSKE
 
 use crate::{screenshot, settings, system};
 use notice::Notices;
-pub(crate) use notice::{brief, lasting as lasting_notice, show as notice};
+pub(crate) use notice::{brief, holds, lasting as lasting_notice, show as notice};
 use page::Page;
 
 /// A panel as it lies over a picture.
@@ -165,6 +165,16 @@ pub(crate) fn over(size: [u32; 2]) -> Vec<Arc<Pane>> {
         return own;
     }
     if open() { own.into_iter().chain(of_a_session).collect() } else { of_a_session.into_iter().chain(own).collect() }
+}
+
+/// Whether the settings menu is open.
+pub(crate) fn menu_is_open() -> bool {
+    f1::is_open()
+}
+
+/// What a run of `crate::tune` came to: the menu opens with it.
+pub(crate) fn measured(levers: Vec<leonida_game::tune::Lever>, end: Result<leonida_game::tune::Verdict, leonida_game::tune::Stop>) {
+    say(Changed::Menu(f1::Heard::Measured(levers, end)));
 }
 
 fn picture() -> [u32; 2] {
