@@ -6,7 +6,7 @@
 //! While the game loads nobody gets more: the card looks empty then, and what the world itself takes of it is still to come.
 //!
 //! The budgets alone change little. The engine only goes through what it shows, to see what can do with less, after its pool refused something, and a pool
-//! as large as the console's never does here. So while textures are over their budget and the card is full, the engine is told to ([`Press`]).
+//! as large as the console's never does here. So while textures are over their budget and the card is far too full, the engine is told to ([`Press`]).
 use std::time::Duration;
 
 use super::memory::PAGE;
@@ -70,6 +70,13 @@ pub(super) fn room(used: [u64; KINDS], budgets: [u64; KINDS]) -> i64 {
     budgets[TEXTURES] as i64 - used[TEXTURES] as i64 - over as i64
 }
 
+/// The card has to be so much over its line before the engine is pressed. Each time thousands of textures give a size away and take it back within
+/// seconds, which has to be read and copied again: on an RTX 4070 Laptop with 8 GB, near its line in the city, it was pressed 16 to 26 times
+/// in five minutes, textures changed size 80,000 times and not 35,000, and more frames were long. What lies past the line by less costs less than that.
+const FAR: i64 = 512 << 20;
+/// Seconds it is left alone after that.
+const RESTS: u32 = 60;
+
 /// Whether the engine is to show less of what matters least, until it is within its budgets. (After an earlier port's, origin: NOTICE.md, which goes by
 /// the pool alone.)
 #[derive(Clone, Copy, Debug, Default)]
@@ -79,14 +86,17 @@ pub(super) struct Press {
     pub(super) times: u64,
     pub(super) seconds: u64,
     pub(super) most: u64,
+    /// Seconds it is still left alone.
+    rests: u32,
 }
 
 impl Press {
-    /// A second has passed. `room`: see [`room`]; `left`: what the card has left before it is near its limit, nothing if nobody knows. It begins when both
-    /// are below nought, and ends when either is well above. Whether it began or ended just now.
+    /// A second has passed. `room`: see [`room`]; `left`: what the card has left before it is near its limit, nothing if nobody knows. It begins when
+    /// the first is below nought and the other by [`FAR`], and ends when either is well above. Whether it began or ended just now.
     pub(super) fn step(&mut self, room: i64, left: Option<i64>) -> bool {
         let was = self.on;
-        self.on = left.is_some_and(|left| if was { left < ROOM && room < 2 * SLACK } else { left < 0 && room < 0 });
+        self.on = left.is_some_and(|left| if was { left < ROOM && room < 2 * SLACK } else { self.rests == 0 && left < -FAR && room < 0 });
+        self.rests = if was && !self.on { RESTS } else { self.rests.saturating_sub(1) };
         self.times += u64::from(self.on && !was);
         self.seconds += u64::from(self.on);
         if self.on {
@@ -314,19 +324,24 @@ mod tests {
     }
 
     #[test]
-    fn the_engine_is_pressed_only_over_its_budgets_on_a_full_card_and_does_not_swing() {
+    fn the_engine_is_pressed_only_over_its_budgets_on_a_card_far_too_full_and_does_not_swing() {
         const M: i64 = MIB as i64;
         let mut press = Press::default();
         assert!(!press.step(-60 * M, None), "nobody knows how full the card is");
         assert!(!press.step(-60 * M, Some(0)), "the card has room");
-        assert!(!press.step(0, Some(-400 * M)), "it is something else that fills the card");
-        assert!(press.step(-60 * M, Some(-400 * M)) && press.on);
+        assert!(!press.step(-60 * M, Some(-FAR)), "it is full, and pressing costs more than that");
+        assert!(!press.step(0, Some(-600 * M)), "it is something else that fills the card");
+        assert!(press.step(-60 * M, Some(-600 * M)) && press.on);
         // It goes on where the engine aims for, however long the card stays full, and while there is only a little room.
         for (room, left) in [(-190 * M, -300 * M), (SLACK, -300 * M), (SLACK, ROOM - 1), (2 * SLACK - 1, -1)] {
             assert!(!press.step(room, Some(left)) && press.on);
         }
         assert!(press.step(-10 * M, Some(ROOM)) && !press.on);
-        assert!(!press.step(-10 * M, Some(1)) && press.step(-1, Some(-1)) && press.step(2 * SLACK, Some(-1)));
+        // Then it is left alone for a while, whatever the card says.
+        for _ in 0..RESTS {
+            assert!(!press.step(-60 * M, Some(-600 * M)) && !press.on);
+        }
+        assert!(press.step(-1, Some(-FAR - 1)) && press.step(2 * SLACK, Some(-1)));
         assert_eq!((press.on, press.times, press.seconds, press.most), (false, 2, 6, 190 * MIB));
     }
 

@@ -268,7 +268,8 @@ player's stays as it is. The log's line about streamed memory says what the text
 matters, and lets the last of a kind that is over its budget get by with less (title+0x1B2CD0). It runs only while a byte is set, title+0x98CC2A6, and the
 engine sets that when its pool refuses something: with 6236 MiB it never does. (An RTX 4070 with 8 GB at 2560x1440 had up to 977 MiB of textures with a
 budget of 788, and 380 MB more in use than Windows gave.) So once a second, when the world stands, the byte is set where the textures are over their
-budget, as it is by then, **and** the card is over its line. It is cleared when the card has 128 MiB to spare, or the textures are 64 MiB under. In between
+budget, as it is by then, **and** the card is more than 512 MiB over its line, and not within a minute of the last time. (It was set at the line itself at first. In five minutes of driving through
+the city that was 16 to 26 times; textures changed size 80,000 times and not 35,000, and twice as many frames were long.) It is cleared when the card has 128 MiB to spare, or the textures are 64 MiB under. In between
 the engine aims for 32 MiB under, so that it does not swing.
 
 The pass also asks how much there may be, twice (title+0x3E448A0, title+0x3E446F4): for what is too much, and for how much room to make beyond that. The
