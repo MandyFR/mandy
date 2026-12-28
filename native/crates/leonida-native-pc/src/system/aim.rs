@@ -3,6 +3,9 @@
 //! The engine shows less of a kind that is over its budget: of textures, up to half of their size in both directions. For a card with less than
 //! 10 GiB the budgets begin at a part of the console's. From there on they follow the room the card really has: while some is left, a kind the game
 //! wants more of gets it, a little each second, up to what the console gives it; when the card comes near its limit, all of them give some back.
+//! While the game loads nobody gets more: the card looks empty then, and what the world itself takes of it is still to come.
+use std::time::Duration;
+
 use super::memory::PAGE;
 
 pub(super) const KINDS: usize = 10;
@@ -15,6 +18,14 @@ const FIXED: usize = 2;
 const STEPS: u64 = 16;
 /// Bytes the card has to have left for another step: what the last ones asked for is still on its way.
 const ROOM: i64 = 128 << 20;
+
+/// The world has to have been drawn for so long before what the card has left says how much there is for more.
+const STANDS: Duration = Duration::from_secs(12);
+
+/// Whether it has. `drawn`: how long ago that began. (origin: NOTICE.md)
+pub(super) fn stands(drawn: Option<Duration>) -> bool {
+    drawn.is_some_and(|drawn| drawn >= STANDS)
+}
 
 /// A budget of the engine's for one kind, when it is to aim for `target` instead of the `pool` it has.
 pub(super) fn lowered(share: u64, target: u64, pool: u64) -> u64 {
@@ -37,8 +48,9 @@ impl Aim {
     }
 
     /// A second has passed. `used`: bytes there are of each kind; `left`: what the card has left before it is near its limit (below nought: what is
-    /// over), nothing if nobody knows; `spare`: whether the PC has memory left for more. Whether a budget is another one now.
-    pub(super) fn step(&mut self, used: [u64; KINDS], left: Option<i64>, spare: bool) -> bool {
+    /// over), nothing if nobody knows; `more`: whether there may be more at all, for the PC has memory left and the world [`stands`]. Whether a budget
+    /// is another one now.
+    pub(super) fn step(&mut self, used: [u64; KINDS], left: Option<i64>, more: bool) -> bool {
         let before = self.now;
         for (i, now) in self.now.iter_mut().enumerate().filter(|&(i, _)| i != FIXED) {
             let (least, most) = (self.least[i], self.most[i]);
@@ -46,7 +58,7 @@ impl Aim {
             let near = if i == TEXTURES { TEXTURES_LEFT } else { *now / 8 };
             match left {
                 Some(left) if left < 0 => *now = now.saturating_sub(2 * step).max(least),
-                Some(left) if left >= ROOM && spare && used[i] + near >= *now => *now = (*now + step).min(most),
+                Some(left) if left >= ROOM && more && used[i] + near >= *now => *now = (*now + step).min(most),
                 _ => {}
             }
         }
@@ -112,6 +124,22 @@ mod tests {
         assert!(!aim.step(full, Some(ROOM), false), "the PC has no memory left");
         assert!(!aim.step(full, None, true), "nobody knows");
         assert!(!aim.step([0; KINDS], Some(10 * ROOM), true), "nobody wants more");
+    }
+
+    #[test]
+    fn while_the_world_is_not_there_yet_nothing_grows_and_a_full_card_still_gets_some_back() {
+        let drawn = [None, Some(0), Some(11), Some(12), Some(3600)].map(|s| s.map(Duration::from_secs));
+        assert_eq!(drawn.map(stands), [false, false, false, true, true]);
+        let mut aim = small();
+        let begin = aim.now;
+        // Forty seconds of loading on a card that looks empty, and the first of the world.
+        for _ in 0..40 {
+            assert!(!aim.step(OWN, Some(4 << 30), stands(None)));
+        }
+        assert!(!aim.step(OWN, Some(ROOM), stands(drawn[2])));
+        assert!(aim.step(OWN, Some(ROOM), stands(drawn[3])));
+        assert!(aim.step(OWN, Some(-1), false));
+        assert_eq!(aim.now, begin);
     }
 
     #[test]

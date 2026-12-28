@@ -250,7 +250,9 @@ here: a byte switches it on, title+0x7129388, which is nought and which nobody s
 
 So a third of the card is only where it begins (`system/aim.rs`). Once a second, while the card has 128 MiB left before it is near its limit (a tenth of
 it, 512 MiB at the least; textures that only stay for later count as room) and the PC has 2 GiB of memory left, a category that is at its budget gets a
-sixteenth of the way to the console's. When the card is over that line all of them give back twice as much, down to where they began. A figure of the
+sixteenth of the way to the console's. That begins when the world has been drawn for twelve seconds: while the game loads the card looks empty, and budgets
+raised then are full just as the world wants its own part and Windows takes some of the card back (reported for 8 GB cards, not measured here;
+`LEONIDA_NATIVE_STREAM_RAISE_EARLY=1` raises them from the start). When the card is over that line all of them give back twice as much, down to where they began. A figure of the
 player's stays as it is. The log's line about streamed memory says what the textures have of their budget and how large the engine makes them.
 
 ## Memory goes back

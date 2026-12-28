@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::aim::{Aim, KINDS, TEXTURES};
+use super::aim::{self, Aim, KINDS, TEXTURES};
 use super::memory::{self, PAGE};
 
 const SLOT: usize = 4 << 10;
@@ -654,6 +654,28 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
     }
 }
 
+/// Whether the world has been there for long enough ([`aim::stands`]); `left`: for the log.
+fn world_stands(left: Option<i64>) -> bool {
+    static SINCE: OnceLock<Instant> = OnceLock::new();
+    static STANDS: OnceLock<()> = OnceLock::new();
+    if STANDS.get().is_some() {
+        return true;
+    }
+    let since = crate::render::frames::world_drawn().then(|| *SINCE.get_or_init(Instant::now));
+    let stands = aim::stands(since.map(|since| since.elapsed()));
+    if stands && STANDS.set(()).is_ok() {
+        let left = left.map_or("an unknown number of".into(), |left| (left >> 20).to_string());
+        tracing::info!("streamed memory: the world is there, and the card has {left} MiB left: from now on the budgets grow where there is room");
+    }
+    stands
+}
+
+/// `LEONIDA_NATIVE_STREAM_RAISE_EARLY=1`: the budgets grow while the game loads, too.
+fn raises_early() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_NATIVE_STREAM_RAISE_EARLY").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Once a second the budgets follow the room on the card.
 pub(super) fn follow() {
     let mut aim = AIM.lock().unwrap_or_else(PoisonError::into_inner);
@@ -661,7 +683,8 @@ pub(super) fn follow() {
     *last = Instant::now();
     let (left, spare) = crate::render::card_memory_left().map_or((None, false), |(left, spare)| (Some(left), spare));
     let before = aim.end();
-    if aim.step(of_kinds(place::OF_KINDS).map(|used| used.load(Relaxed)), left, spare) {
+    let more = spare && (world_stands(left) || raises_early());
+    if aim.step(of_kinds(place::OF_KINDS).map(|used| used.load(Relaxed)), left, more) {
         of_kinds(place::SHARES).iter().zip(aim.now).for_each(|(share, now)| share.store(now, Relaxed));
         if let Some(most) = aim.end().filter(|_| before != aim.end()) {
             let what = if most { "the card has room: the engine aims for as much as on the console" } else { "the card is full: the engine aims for less again" };

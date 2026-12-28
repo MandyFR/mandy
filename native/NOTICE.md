@@ -1388,3 +1388,7 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 `crates/leonida-native-pc/src/render/space.rs` (`only_copied`), `files_card.rs` (`back_step`)
 
 - From recompdev/tequila (`490f6709`, GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/system/aim.rs` (`stands`)
+
+- From Yotikz (Kosko4578, `206b4a4`, GPL-3.0-or-later).
