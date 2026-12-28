@@ -80,6 +80,11 @@ describe('stepProgress and compileFraction', () => {
     expect(stepProgress(preparing('shaders', null, null), 2)).toEqual({ step: 0, fraction: 0 })
     expect(compileFraction(preparing('shaders', null, null))).toBeNull()
   })
+  test('on a Mac the bar goes by the time: how many are made says nothing of it, the large ones go first', () => {
+    const run = { ...preparing('pipelines', 5795, 91243), share: 610 } as RunState
+    expect(compileFraction(run)).toBe(0.61)
+    expect(compileFraction({ ...run, total: 0 } as RunState)).toBe(1)
+  })
   test('a step with nothing to do (0 of 0: every pipeline made before) is complete', () => {
     expect(compileFraction(preparing('pipelines', 0, 0))).toBe(1)
     expect(stepProgress(preparing('pipelines', 0, 0), 2)).toEqual({ step: 1, fraction: 1 })

@@ -111,6 +111,34 @@ fn how_long_it_takes_follows_the_last_half_minute() {
     assert_eq!((speed.left(began, far(5, 10)), speed.left(began + Duration::from_secs(9), far(5, 10))), (None, None));
 }
 
+/// The largest go first and count once they are done, so the work of the last half minute says little: that of two whole runs on an M4 Max, at the seconds
+/// given, had it wrong by 192 and 72 in a hundred.
+#[test]
+fn on_a_mac_it_begins_with_what_was_measured_on_one() {
+    const GOING_ON: &[(u64, u32)] = &[(11, 8745), (21, 72603), (31, 107839), (41, 122286), (51, 139285), (61, 156131), (71, 179887), (81, 588498), (91, 1330757), (101, 1992637), (111, 2388225), (121, 2841207), (131, 3323765), (141, 3517439), (151, 3919557), (161, 4333944), (171, 4805403), (181, 5239746), (191, 5818751), (201, 6571183), (211, 7166575), (217, 7173349)];
+    const FROM_ITS_CACHE: &[(u64, u32)] = &[(10, 2494170), (20, 3111989), (30, 4052330), (40, 4970912), (50, 5411283), (60, 5843860), (70, 6296058), (80, 6889330), (90, 7020703), (100, 7094551), (110, 7174270), (120, 7528991), (130, 7923197), (140, 8392728), (150, 8824878), (160, 9354328), (170, 10132345), (180, 10814433), (187, 10825077)];
+    for (run, threads) in [(GOING_ON, 10), (FROM_ITS_CACHE, 12)] {
+        let (began, &(whole, work)) = (Instant::now(), run.last().unwrap());
+        let mut speed = Speed::on_a_mac(threads);
+        let far = |done| Far { looked: 7, missing: 5, made: 1, work, done };
+        let first = speed.left(began, far(0)).unwrap().as_secs();
+        assert!((100..400).contains(&first), "said at once: {first}");
+        let (mut wrong, mut shares) = (Vec::new(), vec![0]);
+        for &(at, done) in run {
+            let now = began + Duration::from_secs(at);
+            let left = speed.left(now, far(done)).unwrap();
+            wrong.push((left.as_secs_f64() - (whole - at) as f64).abs() / (whole - at).max(15) as f64);
+            shares.push(speed.share(now, left));
+        }
+        let mean = wrong.iter().sum::<f64>() / wrong.len() as f64;
+        assert!(mean < 0.4, "{mean} {wrong:?}");
+        assert!(shares.windows(2).all(|two| two[0] <= two[1]) && *shares.last().unwrap() == 1000, "{shares:?}");
+        // The bar goes by the time and not by how many there are, of which most take next to none.
+        let half = shares[run.iter().position(|&(at, _)| at >= whole / 2).unwrap() + 1];
+        assert!((350..700).contains(&half), "{half}");
+    }
+}
+
 #[test]
 fn work_is_shared_and_can_be_broken_off() {
     let done = Mutex::new(Vec::new());

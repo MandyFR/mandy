@@ -5,7 +5,7 @@ import type { Config, PrepareState, Values } from '../backend/types'
 import { t, tBackend, tId, tn, type MessageId } from '../i18n/index.svelte'
 import { choiceId } from '../settings/choices'
 import { PS5_PRO, graphicsPreset } from '../settings/profile'
-import { onLinux } from '../util'
+import { onLinux, onMac } from '../util'
 import { gameSaid } from './gameSaid'
 import type { PlayScreen } from './playScreen'
 import { crashMessageId, type RunState } from './run'
@@ -53,6 +53,7 @@ export function compileSteps(prepare: PrepareState): 1 | 2 {
 export function compileFraction(run: RunState): number | null {
   if (run.kind !== 'preparing' || run.done === null || run.total === null) return null
   if (run.total <= 0) return 1
+  if (run.share !== undefined) return Math.min(1, Math.max(0, run.share / 1000))
   return Math.min(1, Math.max(0, run.done / run.total))
 }
 
@@ -130,7 +131,8 @@ export function quickSummary(config: Config, values: Values): string {
     scaling = name === auto && how === auto ? auto : `${name} ${how}`
   }
 
-  const engine = config.launch.engine === 'native' ? [t('play.summary.native')] : []
+  // (A Mac has no other.)
+  const engine = config.launch.engine === 'native' && !onMac() ? [t('play.summary.native')] : []
   const parts = [...engine, preset, resolutionLabel(config.launch.resolution), scaling]
   const generation = values.frame_generation ?? 'default'
   if (generation !== 'default' && generation !== 'off') parts.push(`FG ${generation.replace(/x$/i, '×')}`)

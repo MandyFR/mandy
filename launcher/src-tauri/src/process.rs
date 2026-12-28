@@ -51,6 +51,8 @@ struct Status {
     message: String,
     done: Option<u64>,
     total: Option<u64>,
+    /// How much of the step's time is over, in thousandths, where that is told ([`precompile_share`]).
+    share: Option<u64>,
     failed: bool,
     /// PLAY in diagnostic mode (device-removed data on; the logs folder opens at the end).
     diagnostic: bool,
@@ -1046,10 +1048,18 @@ fn precompile_progress(text: &str) -> Option<(&'static str, u64, u64, u64)> {
     let done: u64 = parts.next()?.parse().ok()?;
     let total: u64 = parts.next()?.parse().ok()?;
     let left: u64 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
+    let more = parts.count();
+    if more > 1 || more == 1 && precompile_share(text).is_none() {
         return None;
     }
     Some((phase, done.min(total), total, left))
+}
+
+/// What a Mac's engine says besides: how much of the time that step takes is over, in thousandths. (How many are made says nothing of it there: the
+/// large ones go first.)
+fn precompile_share(text: &str) -> Option<u64> {
+    let share = text.trim().strip_prefix("@progress pipelines ")?.split_whitespace().nth(3)?;
+    share.parse().ok().filter(|share| *share <= 1000)
 }
 
 /// The precompile's line when its list is known: "94112 pipelines known, 36709 made before (...), 0 bad; 94112 to
@@ -1350,6 +1360,7 @@ fn line_status(status: &mut Status, ended: bool, text: &str) -> Option<String> {
         // above says "".
         status.done = Some(done);
         status.total = Some(total);
+        status.share = precompile_share(text);
         Some(format!("@{phase} {left}"))
     } else if status.kind == Kind::Shaders {
         let lower = text.to_ascii_lowercase();
@@ -1941,6 +1952,7 @@ impl Runner {
                 message: String::new(),
                 done: None,
                 total: None,
+                share: None,
                 failed: false,
                 diagnostic,
                 reason: None,
@@ -2932,6 +2944,7 @@ mod tests {
             message: String::new(),
             done: None,
             total: None,
+            share: None,
             failed: false,
             diagnostic: false,
             reason: None,
@@ -3309,6 +3322,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 message: String::new(),
                 done: None,
                 total: None,
+                share: None,
                 failed: false,
                 diagnostic: false,
                 reason: None,
@@ -3344,6 +3358,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             message: String::new(),
             done: None,
             total: None,
+            share: None,
             failed: false,
             diagnostic: false,
             reason: None,
@@ -4409,7 +4424,14 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         assert_eq!(precompile_progress("@progress pipelines 10 5 0"), Some(("pipelines", 5, 5, 0)));
         assert_eq!(precompile_progress("@progress other 1 2 3"), None);
         assert_eq!(precompile_progress("@progress pipelines 1 2"), None);
-        assert_eq!(precompile_progress("@progress pipelines 1 2 3 4"), None);
+        // On a Mac: how much of the time is over, in thousandths.
+        assert_eq!(precompile_progress("@progress pipelines 1 2 3 4"), Some(("pipelines", 1, 2, 3)));
+        assert_eq!(precompile_share("@progress pipelines 1 2 3 4"), Some(4));
+        for none in ["@progress pipelines 1 2 3", "@progress pipelines 1 2 3 1001", "@progress shaders 1 2 3 4", "@progress pipelines 1 2 3 x"] {
+            assert_eq!(precompile_share(none), None, "{none}");
+        }
+        assert_eq!(precompile_progress("@progress pipelines 1 2 3 4 5"), None);
+        assert_eq!(precompile_progress("@progress shaders 1 2 3 4"), None);
         assert_eq!(precompile_progress("progress pipelines 1 2 3"), None);
     }
 
@@ -4537,8 +4559,9 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
 
         // Only the game is told: the shader step has no session.
         config.launch.advanced = String::new();
+        // (On a Mac that step is a start of the game's that ends before it: `on_a_mac_compiling_is_a_start_that_ends_before_the_game`.)
         let shaders = prepare_command(&config, &root, Kind::Shaders).unwrap();
-        assert_eq!(env_value(&shaders, ONLINE_READS), None);
+        assert!(cfg!(target_os = "macos") || env_value(&shaders, ONLINE_READS).is_none());
     }
 
     /// The thread more for the lighting's lists is left to the game on an NVIDIA or an AMD card, and turned off on the others,
@@ -4562,7 +4585,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         assert_eq!(env_value(&play, LISTS_NOTED).as_deref(), Some("1"), "typed in the advanced options, it wins");
         config.launch.advanced = String::new();
         let shaders = prepare_command(&config, &root, Kind::Shaders).unwrap();
-        assert_eq!(env_value(&shaders, LISTS_NOTED), None);
+        assert!(cfg!(target_os = "macos") || env_value(&shaders, LISTS_NOTED).is_none());
     }
 
     /// A PLAY config on a temporary game folder, and the launcher folder to start it from.
@@ -4947,6 +4970,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         assert!(!args.iter().any(|a| a == "--stream-budget" || a == "--card-budget"), "{args:?}");
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn prepare_shaders_runs_first_start_with_plays_data_folder() {
         let temp = tempfile::tempdir().unwrap();
@@ -5408,6 +5432,7 @@ mod run_end_and_precompile_lines {
             message: String::new(),
             done: None,
             total: None,
+            share: None,
             failed: false,
             diagnostic: false,
             reason: None,

@@ -14,6 +14,8 @@ export type RunState =
       step: 'shaders' | 'pipelines'
       done: number | null
       total: number | null
+      /** How much of the step's time is over, in thousandths, where the backend says it (a Mac's pipelines). */
+      share?: number
       secondsLeft: number | null
       note: { note: NoteId | null; text: string } | null
     }
@@ -101,6 +103,7 @@ function unlessSame(state: RunState, next: Preparing): RunState {
     state.step === next.step &&
     state.done === next.done &&
     state.total === next.total &&
+    state.share === next.share &&
     state.secondsLeft === next.secondsLeft &&
     state.note === next.note
   return same ? state : next
@@ -149,6 +152,7 @@ function reduceStatus(state: RunState, status: ProcessStatus): RunState {
       step: message.phase,
       done: status.done,
       total: status.total,
+      ...(typeof status.share === 'number' ? { share: status.share } : {}),
       secondsLeft: message.secondsLeft,
       note: noteOf(state),
     })

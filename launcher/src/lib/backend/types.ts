@@ -779,6 +779,8 @@ export interface ProcessStatus {
   message: string
   done: number | null
   total: number | null
+  /** How much of the step’s time is over, in thousandths, where the backend is told it (process.rs `precompile_share`). */
+  share?: number | null
   failed: boolean
   /** PLAY in diagnostic mode (device-removed data on; the logs folder opens at the end). */
   diagnostic: boolean

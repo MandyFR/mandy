@@ -118,6 +118,7 @@ test('a Mac, which has no other engine, does not say which one it is', async () 
     await start('native-ready')
     expect(stores.engine.native).toBe(true)
     expect(marks()).toEqual([false, false])
+    expect(screen.queryByText(/Native ·/)).toBeNull()
     await user.click(screen.getByRole('tab', { name: /^Settings/i }))
     await waitFor(() =>
       expect(screen.getByRole('tab', { name: /^Settings/i })).toHaveAttribute('aria-selected', 'true'),

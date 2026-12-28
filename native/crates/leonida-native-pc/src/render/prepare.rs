@@ -187,6 +187,15 @@ fn gone_from(folder: &Path, all: bool) -> std::io::Result<usize> {
 /// How many threads compile before play; nought: all but two.
 static THREADS: AtomicU32 = AtomicU32::new(0);
 
+/// The same as a number.
+fn threads_to_compile() -> u32 {
+    let all = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+    match THREADS.load(Relaxed) {
+        0 => all.saturating_sub(2).max(1),
+        n => n,
+    }
+}
+
 pub(crate) fn set_threads(n: u32) {
     THREADS.store(n, Relaxed);
 }
@@ -356,7 +365,8 @@ fn makes_what_is_missing(device: &ID3D12Device, places: &Places) {
         return;
     }
     ready.no_longer();
-    let (began, mut speed) = (Instant::now(), Speed::default());
+    let (began, mac) = (Instant::now(), crate::panels::on_mac());
+    let mut speed = if mac { Speed::on_a_mac(threads_to_compile()) } else { Speed::default() };
     let (mut tried, mut shown, mut said, mut last) = (false, false, false, Far::default());
     // The launcher that started all this shows it too (`apps/game/src/play.rs` hands it on).
     let shows = std::env::var("MANDY_LAUNCHER").is_ok_and(|v| v.trim() == "1");
@@ -374,11 +384,14 @@ fn makes_what_is_missing(device: &ID3D12Device, places: &Places) {
             tracing::info!("PC renderer: {n} of the engine's pipelines are not finished for this driver, these programs and this place: that is done before play");
         }
         let left = (shows || shown).then(|| speed.left(Instant::now(), far)).flatten();
-        if shows && far.missing > 0 && tried && told.is_none_or(|(at, was): (Instant, Far)| was != far && at.elapsed() >= TELLS) {
+        // (On a Mac also while the large ones take their time and none is done: the time goes on.)
+        let news = |(at, was): (Instant, Far)| was != far && at.elapsed() >= TELLS || mac && at.elapsed() >= Duration::from_secs(1);
+        if shows && far.missing > 0 && tried && told.is_none_or(news) {
             told = Some((Instant::now(), far));
-            // (Whoever reads it may be gone.)
+            // (Whoever reads it may be gone. On a Mac it is also told how much of the time is over: how many are made says nothing of that.)
+            let share = left.filter(|_| mac).map_or(String::new(), |left| format!(" {}", speed.share(Instant::now(), left)));
             let left = left.map_or(0, |left| left.as_secs());
-            let _ = std::io::Write::write_all(&mut std::io::stdout(), format!("@progress pipelines {} {} {left}\n", far.made, far.missing).as_bytes());
+            let _ = std::io::Write::write_all(&mut std::io::stdout(), format!("@progress pipelines {} {} {left}{share}\n", far.made, far.missing).as_bytes());
         }
         if !shown {
             return true;
@@ -551,21 +564,48 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
 
 /// How fast it goes, by the last half minute.
 #[derive(Default)]
-struct Speed(VecDeque<(Instant, u32)>);
+struct Speed {
+    seen: VecDeque<(Instant, u32)>,
+    /// On a Mac: the work of a second, as it was measured on one, and when this began.
+    measured: Option<f64>,
+    began: Option<Instant>,
+    share: u32,
+}
 
 impl Speed {
+    /// On a Mac the first are the largest, and they count once they are done. So it begins with what an M4 Max does (a quarter of a millisecond of a
+    /// thread for each of [`Pipelines::work`]), and goes over to what this one does in two minutes.
+    fn on_a_mac(threads: u32) -> Speed {
+        const OF_A_THREAD: f64 = 1000.0 / 0.25;
+        Speed { measured: Some(f64::from(threads.max(1)) * OF_A_THREAD), ..Speed::default() }
+    }
+
+    /// How much of the time it takes is over when so much is `left`, in thousandths. It never goes back.
+    fn share(&mut self, now: Instant, left: Duration) -> u32 {
+        let over = (now - *self.began.get_or_insert(now)).as_secs_f64();
+        let share = if left.is_zero() { 1.0 } else { over / (over + left.as_secs_f64()) };
+        self.share = self.share.max((share * 1000.0) as u32);
+        self.share
+    }
+
     /// How long the rest takes; nothing: that is not known yet.
     fn left(&mut self, now: Instant, Far { done, work, .. }: Far) -> Option<Duration> {
-        const BACK: Duration = Duration::from_secs(30);
         const FIRST: Duration = Duration::from_secs(5);
-        if self.0.back().is_none_or(|(then, _)| now - *then >= Duration::from_secs(1)) {
-            self.0.push_back((now, done));
+        const GOES_OVER: f64 = 120.0;
+        let back = Duration::from_secs(if self.measured.is_some() { 60 } else { 30 });
+        self.began.get_or_insert(now);
+        if self.seen.back().is_none_or(|(then, _)| now - *then >= Duration::from_secs(1)) {
+            self.seen.push_back((now, done));
         }
-        while self.0.get(1).is_some_and(|(then, _)| now - *then >= BACK) {
-            self.0.pop_front();
+        while self.seen.get(1).is_some_and(|(then, _)| now - *then >= back) {
+            self.seen.pop_front();
         }
-        let &(then, was) = self.0.front()?;
+        let &(then, was) = self.seen.front()?;
         let (time, made) = (now - then, done.saturating_sub(was));
+        if let Some(measured) = self.measured {
+            let speed = (f64::from(made) + measured * GOES_OVER) / (time.as_secs_f64() + GOES_OVER);
+            return Some(Duration::from_secs_f64(f64::from(work.saturating_sub(done)) / speed));
+        }
         (time >= FIRST && made > 0).then(|| time.mul_f64(f64::from(work.saturating_sub(done)) / f64::from(made)))
     }
 }
