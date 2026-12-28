@@ -17,7 +17,11 @@ fn shown(each: u32, made: &[Duration]) -> Vec<(u64, One, f64)> {
             planned += 1;
         }
         let done = made.iter().filter(|&&at| start + at <= now).count() as u64;
-        while let Next::Show(of, one) = pace.next(done, now) {
+        loop {
+            let ahead = pace.ahead();
+            let Next::Show(of, one) = pace.next(done, now) else { break };
+            // (Later ones of the same frame, if some were late.)
+            assert!(ahead.is_some_and(|(frame, first)| frame == of && (first == one || first != One::Real)), "{ahead:?}: {of} {one:?}");
             all.push((of, one, (now - start).as_secs_f64() * 1000.0));
         }
     }
@@ -62,7 +66,9 @@ fn late_pictures_are_left_out_but_never_the_engine_s_own() {
     let now = start + ms(264);
     pace.plan(11, 3, 11);
     assert_eq!(pace.next(10, now), Next::Card);
+    assert_eq!(pace.ahead(), Some((11, One::Generated(0))));
     assert_eq!(pace.next(11, now), Next::Show(11, One::Generated(0)));
+    assert_eq!(pace.ahead(), Some((11, One::Generated(1))));
     assert_eq!(pace.next(11, now + ms(5)), Next::At(now + ms(6)));
     assert_eq!(pace.next(11, now + ms(13)), Next::Show(11, One::Generated(2)));
     // The next one is there and waits: no more of this one's.
@@ -158,6 +164,10 @@ pub(in super::super) const SAID_SMALL: Said = Said { render: [640, 360], vectors
 
 /// For whoever tries the window with it.
 pub(in super::super) const SAID_LARGE: Said = Said { render: [1280, 720], vectors_size: [1280, 720], ..SAID };
+
+pub(in super::super) fn view_with(at: [f32; 3], near: f32, far: f32, degrees: f32, aspect: f32) -> View {
+    View::of(&Camera { near, far, degrees, aspect, ..camera_at(at, 0.0) }, [far, near], degrees.to_radians(), true).unwrap()
+}
 
 pub(in super::super) fn view_at(x: f32) -> View {
     View::of(&camera_at([x, 0.0, 0.0], 0.0), [900.0, 0.2], 60f32.to_radians(), true).unwrap()

@@ -189,6 +189,11 @@ const COPIES_CODE: &[u8] = &[0x48, 0x83, 0xEC, 0x28, 0xE8, 0x9E, 0xED, 0x05, 0x0
 const INSISTS: usize = 0x56A_BF90;
 const INSISTS_CODE: &[u8] =
     &[0x48, 0x83, 0xEC, 0x28, 0xB2, 0x01, 0xE8, 0x95, 0x92, 0x9C, 0xFA, 0x48, 0x85, 0xC0, 0x74, 0x05, 0x48, 0x83, 0xC4, 0x28, 0xC3, 0xCC, 0xEB, 0xF8];
+/// The end of the function that says how many materials rays may hit fit in a frame (`mov eax, 0x2000`, `ret`), how many there are, and the limits' page.
+const FIT: usize = 0x4EE_01C7;
+const FIT_CODE: &[u8] = &[0xB8, 0x00, 0x20, 0x00, 0x00, 0xC3];
+const MATERIALS_USED: usize = 0x840_D918;
+const BYTES_MOST: usize = 0x842_07F0;
 
 /// The engine's allocator for buffers: what it was asked for last, and what it gives.
 const MEMORY: usize = 0x247_4690;
@@ -283,9 +288,9 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     assert_eq!(functions.len(), 85);
     // (The engine's allocator is only called: it goes on to the test's.)
     let there = [&[0x48, 0xB8][..], &(memory as *const () as usize).to_le_bytes(), &[0xFF, 0xE0]].concat();
-    let all = [functions, vec![(MEMORY, &*there.leak(), false), (COPIES, COPIES_CODE, false), (INSISTS, INSISTS_CODE, false), (HEAPS_TURN, HEAPS_TURN_CODE, true), (HEAPS_TURNED_TOO, HEAPS_TURNED_TOO_CODE, false), (HEAPS_TURNED, HEAPS_TURNED_CODE, false), (DESCRIBE_DRAW, HEAPS_TURN_CODE, true), (DESCRIBES, DESCRIBES_CODE, false)]].concat();
+    let all = [functions, vec![(MEMORY, &*there.leak(), false), (COPIES, COPIES_CODE, false), (INSISTS, INSISTS_CODE, false), (FIT, FIT_CODE, false), (HEAPS_TURN, HEAPS_TURN_CODE, true), (HEAPS_TURNED_TOO, HEAPS_TURNED_TOO_CODE, false), (HEAPS_TURNED, HEAPS_TURNED_CODE, false), (DESCRIBE_DRAW, HEAPS_TURN_CODE, true), (DESCRIBES, DESCRIBES_CODE, false)]].concat();
     let all = [all, on256::places().into_iter().map(|(place, was)| (place, was, false)).collect()].concat();
-    let base = image(&all, &[0xA94_3AA8, 0xA94_37B0, 0x75E_7408, FRAMES, SIZES, LISTS_GONE, TRANSIENT, MATERIALS, FRAME_HEAPS, COUNTED, COUNT, VIEW_POOL]);
+    let base = image(&all, &[0xA94_3AA8, 0xA94_37B0, 0x75E_7408, FRAMES, SIZES, LISTS_GONE, TRANSIENT, MATERIALS, FRAME_HEAPS, COUNTED, COUNT, VIEW_POOL, MATERIALS_USED, BYTES_MOST]);
     BASE.store(base, Relaxed);
     put(base + 0xA94_3AA8, d.records);
     let lists = Arc::new(Submission::new(&d.gpu.device, d.gpu.queue.clone(), d.r.space.mapper().clone()).unwrap());
@@ -440,7 +445,7 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     assert_eq!(at_place!(FRAMES_LAID_OUT, fn() -> u64)(), 0x101);
     assert_eq!(share(shares, 5, 6), 0x101);
     // SAFETY: as above; the page of the variables.
-    assert_eq!(unsafe { (get::<[u64; 2]>(base + FRAMES_WANTED), get::<[u32; 9]>(shares)) }, ([93 << 20, 100 << 20], [1, 2, 3, 4, 5, 6, 7, 64 << 10, 9]));
+    assert_eq!(unsafe { (get::<[u64; 2]>(base + FRAMES_WANTED), get::<[u32; 9]>(shares)) }, ([(47 << 20) + super::super::super::pool::MORE, 100 << 20], [1, 2, 3, 4, 5, 6, 7, (18 << 10) + (super::super::super::pool::MORE >> 10) as u32, 9]));
     let was = calls();
     assert_eq!(was.iter().map(|c| c.0).collect::<Vec<_>>(), [FRAMES_SHARED_OUT, FRAMES_LAID_OUT, FRAMES_SHARED_OUT]);
     assert_eq!(was[2].1[..3], [shares as u64, 5, 6]);
@@ -675,7 +680,19 @@ fn structures(d: &mut Desk, base: usize, b: usize) {
     put(gone + 0x30 + 0x10, 0x3333u64);
     put(base + LISTS_GONE + 32, 2u32);
     put(base + LISTS_GONE + 36, gone);
+    // (How full the engine's lists were is read before they are begun anew.)
+    assert_eq!(at_place!(FIT, fn() -> u32)(), 0x4000, "as many as on the larger console");
+    put(base + MATERIALS_USED, 9000u16);
+    put(base + 0x840_D8E8, 256u32);
+    put(base + 0x840_D908, 256u32);
+    put(base + 0x840_DB10, 60u64 << 20);
+    put(base + BYTES_MOST, 250u64 << 20);
+    put(base + 0x842_0800, 50u64 << 20);
     at_place!(GONE, fn(u32))(2);
+    let full = "9000 materials (16384 fit), 256 new of files; 1 frames with as many new ones as may be; 60 of the engine's 200 MiB counted";
+    let line = rays.line();
+    assert!(line.contains(full), "{line}");
+    put(base + 0x840_D8E8, 0u32);
     // SAFETY: as above.
     assert_eq!(unsafe { (get::<u64>(gone + 0x10), get::<u64>(gone + 0x40)) }, (0, 0x3333));
     assert_eq!((rays.at(second), calls()[0].0), (None, GONE));

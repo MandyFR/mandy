@@ -49,6 +49,8 @@ type CreateHeap = unsafe extern "C" fn(*mut c_void, *const D3D12_HEAP_DESC, *con
 static ASKED: AtomicBool = AtomicBool::new(false);
 /// How heaps are made, once a card gets them this way.
 static MAKES: OnceLock<CreateHeap> = OnceLock::new();
+/// How much of it there is, asked again while the game runs ([`left`]).
+static ASKS: OnceLock<Query> = OnceLock::new();
 
 #[cfg(test)]
 pub(crate) fn asked() -> bool {
@@ -94,6 +96,9 @@ pub(super) fn by_windows(device: &ID3D12Device) -> bool {
     if *TAKEN.get_or_init(|| std::env::var("LEONIDA_NATIVE_RENDER_GPU_UPLOAD").is_ok_and(|v| matches!(v.trim(), "0" | "off"))) {
         return false;
     }
+    if super::crawl::by_copies() {
+        return false;
+    }
     let mut said = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
     // SAFETY: a plain query into our own structure.
     let known = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, (&raw mut said).cast(), size_of_val(&said) as u32) };
@@ -108,12 +113,14 @@ pub(super) fn there(device: &ID3D12Device, vendor: u32) -> bool {
         }
         return true;
     }
-    if vendor != NVIDIA || !ASKED.load(Relaxed) {
+    // (The driver's own lie in the same memory.)
+    if vendor != NVIDIA || !ASKED.load(Relaxed) || super::crawl::by_copies() {
         return false;
     }
     match seen(device) {
         Ok(all) if enough(all) => {
-            tracing::info!("nvapi_cvv: on: memory of the card the processor writes in place comes from NVIDIA's driver, which shows {} MiB of it", all >> 20);
+            let left = left(device).map_or(0, |(_, left)| left);
+            tracing::info!("nvapi_cvv: on: memory of the card the processor writes in place comes from NVIDIA's driver, which shows {} MiB of it, {} MiB of them free", all >> 20, left >> 20);
             true
         }
         Ok(all) => {
@@ -149,7 +156,7 @@ pub(super) fn advice(vendor: u32) -> &'static str {
     if vendor == NVIDIA && !ASKED.load(Relaxed) { "; if it is on, `nvapi_cvv = on` in settings.ini gets it from NVIDIA's driver" } else { "" }
 }
 
-/// How much of the card's memory the driver shows the processor. From here on it can make heaps of it.
+/// How much of the card's memory the driver shows the processor. From here on it can make heaps of it, if that is [`enough`].
 fn seen(device: &ID3D12Device) -> Result<u64, String> {
     let driver = Driver::load().map_err(|e| e.0)?;
     // SAFETY: the functions' numbers and types from NVIDIA's header; a live device and two places for the answers.
@@ -159,12 +166,23 @@ fn seen(device: &ID3D12Device) -> Result<u64, String> {
         let (mut all, mut free) = (0, 0);
         match query(device.as_raw(), &mut all, &mut free) {
             0 => {
-                let _ = MAKES.set(makes);
+                // (With too little of it none may be made: [`heap`] goes by this, and the game crawled in heaps that found no room there.)
+                if enough(all) {
+                    let _ = (MAKES.set(makes), ASKS.set(query));
+                }
                 Ok(all)
             }
             said => Err(format!("NvAPI_D3D12_QueryCpuVisibleVidmem: {said}")),
         }
     }
+}
+
+/// How much of the card's memory the driver shows the processor, and how much of that is free now. `None`: its heaps are not used. (A card may show
+/// less than it has, and what finds no room there can only lie somewhere else.)
+pub(super) fn left(device: &ID3D12Device) -> Option<(u64, u64)> {
+    let (mut all, mut free) = (0, 0);
+    // SAFETY: as in [`seen`].
+    (unsafe { ASKS.get()?(device.as_raw(), &mut all, &mut free) } == 0).then_some((all, free))
 }
 
 /// A heap for buffers in memory of the card's that the processor writes in place: `desc` is one of Windows' own kind. Where there is none it is ordinary
@@ -227,6 +245,10 @@ mod tests {
             Err(why) => return println!("none here: {why}"),
         };
         println!("the driver shows {} MiB", all >> 20);
+        if !enough(all) {
+            assert!(left(&gpu.device).is_none() && has(&gpu.device) == by_windows(&gpu.device), "too little of it is used all the same");
+            return;
+        }
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: 4 << 20,
             Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT.into(),
@@ -241,5 +263,8 @@ mod tests {
         let heap = heap(&gpu.device, &desc).expect("a heap");
         // SAFETY: a plain question.
         assert_eq!(unsafe { heap.GetDesc() }.SizeInBytes, desc.SizeInBytes);
+        let (shown, free) = left(&gpu.device).expect("the driver says how much is free");
+        println!("{} MiB of {} are free", free >> 20, shown >> 20);
+        assert!(shown == all && free <= all);
     }
 }

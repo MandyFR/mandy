@@ -21,12 +21,13 @@
 //! ([`Views::born`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::Interface;
 
 use super::cvv;
 use super::decode::{self, BufferView, Form, Why};
@@ -71,6 +72,8 @@ pub(super) const FRAMES: u64 = 6;
 const RING_FRAMES: usize = super::ends::BEHIND;
 /// How long after a buffer's views the engine has said that it made the buffer.
 const ANNOUNCED: Duration = Duration::from_micros(200);
+/// Frames in which every persistent slot is looked at once ([`Views::look_through`]).
+const ROUND: u32 = 32;
 /// The bytes of the persistent records' words at the beginning of the tables' buffer: once plain, once with the shifts of raw views.
 pub(crate) const WORDS: u64 = (2 * 4 * TITLE as u64).next_multiple_of(65536);
 /// A word with this bit names bytes: the rest is a short address divided by 16.
@@ -241,8 +244,8 @@ struct Copies {
     look: Vec<(u64, u32, u64)>,
 }
 
-/// Bytes for all of them.
-const COPIES: u64 = 32 << 20;
+/// Bytes for all of them. (Of the title's own memory constants are hardly ever shown: in 25 minutes of play not once.)
+const COPIES: u64 = 8 << 20;
 /// Copies of a frame that are looked at again.
 const LOOKS: usize = 64;
 
@@ -295,13 +298,17 @@ enum Keep {
 
 /// How long work that is done only once waits for a texture whose bytes are on their way ([`Views::bring`]).
 const BRING: Duration = Duration::from_millis(if cfg!(test) { 2_000 } else { 50 });
+/// And how long for one the title writes again and again (a film's picture, its own small map of depths): the slot shows the one before, which
+/// is a frame old, and the next frame has it.
+const BRING_AGAIN: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 8 });
 
 /// What a slot waits for ([`Views::waits`]): a texture of the files is on its way to it, that is worth waiting for (nobody has in vain), and it is one
-/// the title writes itself. Above these the slot counts what came to it.
+/// the title writes itself, or has written [`COUNTED`] times since the slot shows it. Above these the slot counts what came to it.
 const COMING: u8 = 1;
 const WORTH: u8 = 2;
 const WRITTEN: u8 = 4;
-const CAME: u8 = 8;
+const OFTEN: u8 = 8;
+const CAME: u8 = 16;
 const COUNTED: u8 = u8::MAX / CAME + 1;
 
 /// A slot that shows a texture of the files' kind.
@@ -324,6 +331,9 @@ struct Shown {
 
 #[derive(Default)]
 pub(crate) struct Counts {
+    /// Slots with a texture that were emptied because their place borrows another's, and those found showing one they did not keep.
+    vacated: AtomicU64,
+    stale: AtomicU64,
     pub(crate) records: AtomicU64,
     buffers: AtomicU64,
     constants: AtomicU64,
@@ -377,6 +387,39 @@ pub(crate) enum RawView {
     Other,
 }
 
+/// Places that borrow another's slot while their own shows a texture that lists may read yet.
+#[derive(Default)]
+struct Vacant {
+    /// By the frame since which they borrow. One that had a view of its own again meanwhile stands here twice.
+    queue: VecDeque<(u64, u32)>,
+    /// The frame that counts for each of them.
+    since: HashMap<u32, u64>,
+}
+
+impl Vacant {
+    /// `place` borrows from frame `now` on; `had_its_own`: until then lists were given its own slot.
+    fn add(&mut self, place: u32, now: u64, had_its_own: bool) {
+        // (One that goes from lender to lender is not read since the first of them.)
+        if had_its_own || !self.since.contains_key(&place) {
+            self.since.insert(place, now);
+            self.queue.push_back((now, place));
+        }
+    }
+
+    /// Those whose own slot no list reads any more in frame `now`.
+    fn done(&mut self, now: u64) -> Vec<u32> {
+        let mut done = Vec::new();
+        while let Some(&(since, place)) = self.queue.front().filter(|(since, _)| since + FRAMES <= now) {
+            self.queue.pop_front();
+            if self.since.get(&place) == Some(&since) {
+                self.since.remove(&place);
+                done.push(place);
+            }
+        }
+        done
+    }
+}
+
 /// See the module.
 pub(crate) struct Views {
     device: ID3D12Device,
@@ -391,6 +434,10 @@ pub(crate) struct Views {
     pub(crate) tables: Arc<Mapped>,
     /// The shift of each slot in dwords, for the processor.
     shift_of: Box<[AtomicU8]>,
+    /// The texture whose view stands in a persistent slot, by its interface's address (0: none), whether the slot keeps it or not.
+    stands_in: Box<[AtomicUsize]>,
+    /// Places that borrow another's slot, whose own shows a texture yet, and since which frame.
+    vacant: Mutex<Vacant>,
     /// The word that stands for the slot's constants by a short address (0: there is none).
     short_of: Box<[AtomicU32]>,
     /// The card's address of the first byte of a slot's buffer view or constants (0: it shows none).
@@ -458,6 +505,8 @@ impl Views {
             va_of: (0..SLOTS).map(|_| AtomicU64::new(0)).collect(),
             told: (0..TITLE).map(|_| AtomicU64::new(0)).collect(),
             places: Places::new(TITLE),
+            stands_in: (0..TITLE).map(|_| AtomicUsize::new(0)).collect(),
+            vacant: Mutex::default(),
             shapes: Shapes::new(SHAPES),
             described: Samplers::new(),
             shows: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
@@ -594,6 +643,9 @@ impl Views {
     /// What programs and the recorder are told of the slot beside its view: the card's address of its bytes, the word with their short
     /// address, and its entries in the shift and stride lists.
     fn says(&self, slot: u32, va: u64, short: u32, shift: u32, stride: u32) {
+        if let Some(stands) = self.stands_in.get(slot as usize) {
+            stands.store(0, Release);
+        }
         self.shifts.put(slot, shift);
         self.strides.put(slot, stride);
         let at = slot as usize;
@@ -844,6 +896,9 @@ impl Views {
             }
         }
         self.says(slot, 0, 0, 0, 0);
+        if let Some(stands) = self.stands_in.get(slot as usize) {
+            stands.store(resource.as_raw() as usize, Release);
+        }
     }
 
     /// Writes the title's sampler into its slot.
@@ -907,13 +962,22 @@ impl Views {
             && let Some(lender) = records::origin(&w)
         {
             let making = self.places.making(place);
+            let had_its_own = self.of(place) == place;
             if let Some(anew) = self.places.borrow(place, lender, records::sum(&w)) {
                 self.counts.same.fetch_add(1, Relaxed);
                 if anew {
                     self.tell(place);
                     // (As long as nobody else makes the place a view: that one's texture would be let go here. Its own slot stays as it is until
                     // then, for lists that read it still: what it showed is kept for them.)
-                    self.turn(place, None);
+                    // (Its lender may have been written meanwhile, and the place have a view of its own again: that stays, and what it shows.)
+                    if self.of(place) != place {
+                        if self.keeps[place as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()).contains_key(&place) {
+                            // Programs find the slot by its number too. So it keeps its texture until it is emptied, when no list reads it ([`Self::vacate`]).
+                            self.vacant.lock().unwrap_or_else(|e| e.into_inner()).add(place, self.frame.load(Relaxed), had_its_own);
+                        } else {
+                            self.turn(place, None);
+                        }
+                    }
                     drop(making);
                     // (It shows nothing new any more: neither to those that borrowed that.)
                     // SAFETY: the caller's.
@@ -924,6 +988,60 @@ impl Views {
         }
         // SAFETY: the caller's.
         unsafe { self.record(place, record) };
+    }
+
+    /// The own slots of places that have borrowed another's for [`FRAMES`] show nothing from now on, and their textures go.
+    fn vacate(&self, now: u64) {
+        let done = self.vacant.lock().unwrap_or_else(|e| e.into_inner()).done(now);
+        done.into_iter().for_each(|place| self.empty(place));
+    }
+
+    /// The own slot of `place`, whose time has come ([`Vacant::done`]), shows nothing any more.
+    fn empty(&self, place: u32) {
+        let _making = self.places.making(place);
+        // (Until this had it, the engine may have given the place a view of its own, which lists read, and had it borrow again: it has a new time then.)
+        let anew = self.vacant.lock().unwrap_or_else(|e| e.into_inner()).since.contains_key(&place);
+        if self.of(place) != place && !anew {
+            self.turn(place, None);
+            self.null(place, 4);
+            self.counts.vacated.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Whether the slot shows a texture that it does not keep alive.
+    fn is_stale(&self, slot: u32) -> bool {
+        let stands = || self.stands_in[slot as usize].load(Acquire);
+        if stands() == 0 {
+            return false;
+        }
+        let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+        let is = |r: &ID3D12Resource| r.as_raw() as usize == stands();
+        !match shard.get(&slot) {
+            Some(Keep::Ours(t)) => is(&t.resource) || t.twins.iter().flatten().any(is),
+            Some(Keep::File(t)) => is(t.resource()),
+            None => false,
+        }
+    }
+
+    /// Looks through some of the slots in each frame, through all in [`ROUND`]: one that shows a texture it does not keep would have the card read
+    /// memory that is gone, and lose the device. It shows nothing instead, and the log hears of it.
+    fn look_through(&self, now: u64) {
+        let each = TITLE.div_ceil(ROUND);
+        let first = (now % u64::from(ROUND)) as u32 * each;
+        for slot in first..(first + each).min(TITLE) {
+            if !self.is_stale(slot) {
+                continue;
+            }
+            // (Whoever writes it has this, and may have been between the two.)
+            let _making = self.places.making(slot);
+            if self.is_stale(slot) {
+                if self.counts.stale.fetch_add(1, Relaxed) < 32 {
+                    tracing::warn!("PC renderer: slot {slot} (of {}) showed a texture that it did not keep: {:?}", self.of(slot), self.shown(slot));
+                }
+                self.turn(slot, None);
+                self.null(slot, 4);
+            }
+        }
     }
 
     /// The engine wrote its persistent record `place`, at `record`.
@@ -1436,7 +1554,8 @@ impl Views {
             return;
         }
         let turn = self.turns[slot as usize].fetch_add(1, Relaxed) + 1;
-        self.waits[slot as usize].fetch_and(!WRITTEN, Release);
+        // (What came is counted anew: another texture, as a rule.)
+        self.waits[slot as usize].fetch_and(COMING | WORTH, Release);
         let now = self.files.view(handle, slot, turn, words);
         if matches!(now, Seen::Here { what: None, .. }) {
             no_view();
@@ -1459,7 +1578,8 @@ impl Views {
         let waits = &self.waits[slot as usize];
         let w = waits.load(Relaxed);
         let came = (w / CAME + 1) % COUNTED * CAME;
-        waits.store(came | if coming { COMING | WORTH | w & WRITTEN } else { 0 }, Release);
+        let often = if came == 0 && w & WRITTEN != 0 { OFTEN } else { w & OFTEN };
+        waits.store(came | often | if coming { COMING | WORTH | w & WRITTEN } else { 0 }, Release);
     }
 
     /// A view of a texture the title fills itself, in memory of its own.
@@ -1501,15 +1621,17 @@ impl Views {
 
     /// The view in `slot` is about to be read by work the engine may do only once: it copies a tile of a map out of a texture it has just loaded, and
     /// lets go of that one. (On the console the bytes are there by then; here they go to the card first.) So a texture whose bytes are on their way
-    /// is waited for, up to [`BRING`] and by one alone; one that is not there at all is not.
+    /// is waited for, up to [`BRING`] and by one alone; one that is not there at all is not. One the title keeps writing is no such work: it is waited
+    /// for no longer than [`BRING_AGAIN`].
     pub(crate) fn bring(&self, slot: u32) {
         let began = Instant::now();
         let waits = &self.waits[slot as usize];
-        let first = waits.load(Acquire) / CAME;
+        let now = waits.load(Acquire);
+        let (first, limit) = (now / CAME, if now & OFTEN != 0 { BRING_AGAIN } else { BRING });
         // (One the title writes itself may be written faster than it is brought. The next to come may have been read before the last write, the one
         // behind it was not: nobody waits for a third.)
         let there = |w: u8| w & COMING == 0 || w & WRITTEN != 0 && (w / CAME + COUNTED - first) % COUNTED >= 2;
-        let came = self.files.wait(BRING, &For::Slot(slot), || there(waits.load(Acquire)));
+        let came = self.files.wait(limit, &For::Slot(slot), || there(waits.load(Acquire)));
         let took = began.elapsed().as_micros() as u64;
         let c = &self.counts;
         let n = if came { &c.brought } else { &c.without }.fetch_add(1, Relaxed);
@@ -1585,6 +1707,8 @@ impl Views {
     pub(crate) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         self.places.frame();
+        self.vacate(now);
+        self.look_through(now);
         self.blocks.frame();
         {
             let mut c = self.copies.lock().unwrap_or_else(|e| e.into_inner());
@@ -1629,14 +1753,33 @@ impl Views {
         self.counts.transient.load(Relaxed)
     }
 
+    /// How many slots name something by a short address now, and how many granules of the second addresses they do name: with those that are given
+    /// out ([`Space::line`]) it says how many could be taken back.
+    fn named(&self) -> (usize, usize) {
+        let (mut slots, mut granules) = (0, vec![false; 1 << 15]);
+        for word in &self.short_of {
+            let word = word.load(Relaxed);
+            if word & BYTES != 0 {
+                slots += 1;
+                if let Some(there) = self.space.second_at(u64::from(word & !BYTES) * 16).and_then(|n| granules.get_mut(n)) {
+                    *there = true;
+                }
+            }
+        }
+        (slots, granules.iter().filter(|&&there| there).count())
+    }
+
     pub(crate) fn line(&self) -> String {
+        let (naming, named) = self.named();
         let c = &self.counts;
         let mut n: Vec<(String, u64)> = self.nulls.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (k.clone(), *v)).collect();
         n.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
         n.truncate(12);
         let (unborn, its, written) = self.unborn().values().fold((0, 0, 0), |(n, all, uav), v| (n + 1, all + v.len(), uav + usize::from(v.iter().any(|v| v.unordered))));
         format!(
-            "views: {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}",
+            "views: {} own slots of borrowers emptied, {} slots found with a texture they did not keep; {} textures ({} MiB) ended with a place that was given back; {unborn} textures nothing was done with yet have {its} ({written} have some for shaders to write); {} records written (highest number {}, {} past the title's slots; {} by the emulation, for want of room; {} kinds of placed textures), {} places of ready tables ({} of them another record's, {} given views of their own when that one changed): {} of buffers, {} of constants ({} off 256 bytes; {} copied, {} KiB, {} of some looked at again had changed), {} of our textures, {} of file textures without memory, {} of others ({} shown; {} waited for by the work that reads them, {} of them in vain, {:.1} ms in all, the longest {:.1}), {} samplers, {} for one draw, {} of memory without a buffer, {} constants without a short address; ring: at most {} of {} blocks in a frame, {} too many; showing nothing: {n:?}; {naming} slots name something by a short address, in {named} granules of the second ones",
+            c.vacated.load(Relaxed),
+            c.stale.load(Relaxed),
             c.ended.load(Relaxed),
             c.ended_bytes.load(Relaxed) >> 20,
             c.records.load(Relaxed),
@@ -1884,6 +2027,25 @@ mod tests {
 
     const NOTHING: Says = Says::Constant { address: 0, size: 0 };
 
+    /// Its own slot is emptied [`FRAMES`] after lists were given it last, whatever the place did before that.
+    #[test]
+    fn a_place_that_had_its_own_view_again_is_emptied_by_its_last_borrowing() {
+        let mut vacant = Vacant::default();
+        vacant.add(5, 10, true);
+        // A view of its own at 12, and borrowed again at 14.
+        vacant.add(5, 14, true);
+        assert_eq!(vacant.done(10 + FRAMES), [0u32; 0], "lists of frame 13 read the slot yet");
+        assert_eq!(vacant.done(14 + FRAMES), [5]);
+        // From lender to lender, never its own in between: the first counts, or one that does so all the time would keep its texture for good.
+        vacant.add(6, 20, true);
+        (21..21 + FRAMES).for_each(|now| vacant.add(6, now, false));
+        assert_eq!(vacant.done(20 + FRAMES), [6]);
+        // One nobody saw begin is emptied all the same, and each of them once.
+        vacant.add(7, 40, false);
+        assert_eq!((vacant.done(40 + FRAMES), vacant.done(100)), (vec![7], vec![]));
+        assert!(vacant.queue.is_empty() && vacant.since.is_empty());
+    }
+
     #[test]
     fn blocks_go_round_and_say_when_they_are_too_few() {
         let b = Blocks::new(4);
@@ -1950,6 +2112,7 @@ mod tests {
         // Constants up high are named by an address the short form has room for, and can still be named by their slot.
         let short = space.short(address & !255, 300).expect("a short address");
         assert!(v.is_short(8) && !v.is_short(9) && !v.is_short(3));
+        assert_eq!(v.named(), (1, 1));
         assert_eq!((v.word(8, false), v.word(8, true), v.slot_word(8, true), v.va(8)), (short_word(short), short_word(short), 8, space.va(address & !255)));
         // The words of a ready table that begins at record 3, as programs read them.
         for packed in [false, true] {
@@ -2257,6 +2420,24 @@ mod tests {
         assert_eq!((v.is_coming(54), counts()), (true, [2, 0]));
         files.settle();
         assert_eq!((v.is_coming(54), reads(54)), (false, row(0)));
+        // One written again and again is waited for a short time only, and the slot shows the one before.
+        let often = || v.waits[54].load(Acquire) & OFTEN != 0;
+        assert!(!often());
+        for _ in 0..COUNTED {
+            files.memory_written(at);
+            files.settle();
+        }
+        assert!(often());
+        files.memory_written(at);
+        let began = Instant::now();
+        v.bring(54);
+        assert!((BRING_AGAIN..BRING).contains(&began.elapsed()), "{:?}", began.elapsed());
+        assert_eq!((v.is_coming(54), counts(), reads(54)), (false, [2, 1], row(0)));
+        files.settle();
+        // Another texture in its place: from the beginning.
+        v.describe(54, &record(at, 1));
+        files.settle();
+        assert_eq!((often(), reads(54)), (false, row(1)));
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
@@ -2460,6 +2641,53 @@ mod tests {
             assert_eq!((v.of(5020), v.va(5020), v.va(102)), (5020, space.va(address + 80), 0));
             (0..FRAMES).for_each(|_| v.frame());
             assert_eq!((holders(), v.counts.ended.load(Relaxed)), (before, 0));
+            // A place with a texture of its own begins to borrow: programs may find its slot by the number, so it shows the texture and keeps it until
+            // no list reads it, and nothing after that. (It showed a texture nobody kept, and the card read memory that was gone.)
+            buffer(5030, 30);
+            v.record(5030, at(5030));
+            v.own(5030, object, &shape, None, false);
+            copy(103, 5030);
+            buffer(103, 21);
+            v.record(103, at(103));
+            (0..200).for_each(|_| v.frame());
+            copy(103, 5030);
+            v.entry(5030, at(5030));
+            assert!(!v.is_stale(5030), "its slot shows a texture that nobody keeps");
+            assert_eq!((v.of(5030), holders()), (103, before + 1));
+            (0..=2 * FRAMES).for_each(|_| v.frame());
+            assert_eq!((holders(), v.stands_in[5030].load(Relaxed), v.counts.vacated.load(Relaxed)), (before, 0, 1));
+            // One that borrows, has a view of its own again and borrows once more keeps it for the lists that were given it in between.
+            let own = |n: u32| {
+                buffer(5032, n);
+                v.record(5032, at(5032));
+                v.own(5032, object, &shape, None, false);
+            };
+            let borrows = || {
+                copy(103, 5032);
+                v.entry(5032, at(5032));
+                assert_eq!(v.of(5032), 103);
+            };
+            own(32);
+            borrows();
+            (0..2).for_each(|_| v.frame());
+            own(33);
+            assert_eq!(v.of(5032), 5032);
+            (0..2).for_each(|_| v.frame());
+            borrows();
+            (0..FRAMES - 1).for_each(|_| v.frame());
+            assert_eq!((v.is_stale(5032), v.counts.vacated.load(Relaxed)), (false, 1), "emptied by the first borrowing");
+            // (Whoever empties it may have been about to since before it borrowed again.)
+            v.empty(5032);
+            assert_eq!((v.stands_in[5032].load(Relaxed) != 0, v.counts.vacated.load(Relaxed)), (true, 1));
+            v.frame();
+            assert_eq!((v.stands_in[5032].load(Relaxed), v.counts.vacated.load(Relaxed)), (0, 2));
+            // Were one to lose its texture any other way, it is found.
+            v.own(5031, object, &shape, None, false);
+            assert!(!v.is_stale(5031));
+            v.turn(5031, None);
+            assert!(v.is_stale(5031));
+            (0..ROUND).for_each(|_| v.frame());
+            assert_eq!((v.is_stale(5031), v.counts.stale.load(Relaxed), v.stands_in[5031].load(Relaxed)), (false, 1, 0));
             // (One that shows a buffer is left as it is.)
             v.given_back(100, at(100));
             assert_eq!(v.va(100), space.va(address + 24));
@@ -2471,7 +2699,7 @@ mod tests {
             assert_eq!((v.of(5002), v.va(5002)), (5002, space.va(address + 512)));
         }
         let c = &v.counts;
-        assert_eq!((c.entries.load(Relaxed), c.same.load(Relaxed), c.no_room.load(Relaxed)), (11, 4, 0));
+        assert_eq!((c.entries.load(Relaxed), c.same.load(Relaxed), c.no_room.load(Relaxed)), (14, 7, 0));
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
     }

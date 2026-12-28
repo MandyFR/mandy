@@ -259,7 +259,7 @@ mod tests {
         let before = files();
         menu.review(&laptop);
         let view = menu.view(Default::default(), None);
-        assert_eq!((view.entries.len(), view.buttons.len(), view.button), (1 + 5, 2, Some(1)), "{:?}", view.entries);
+        assert_eq!((view.entries.len(), view.buttons.len(), view.button), (1 + 4, 2, Some(1)), "{:?}", view.entries);
         // Enter is on the button that changes nothing; Escape is a no as well, and leaves the menu open.
         for act in [Act::Confirm, Act::Back] {
             menu.review(&laptop);
@@ -269,11 +269,11 @@ mod tests {
         menu.review(&laptop);
         [Act::Down, Act::Left, Act::Confirm].into_iter().for_each(|act| menu.act(act));
         let said = heard.take();
-        for word in ["resolution = 1920x1080", "upscaler_mode = balanced", "texture_detail = 1 level down"] {
+        for word in ["resolution = 1920x1080", "upscaler_mode = quality"] {
             assert!(said.iter().any(|s| s == word), "{word}: {said:?}");
         }
         let [settings, style] = files();
-        assert!(settings.contains("resolution = 1920x1080") && settings.contains("texture_detail = 1 level down"));
+        assert!(settings.contains("resolution = 1920x1080") && settings.contains("upscaler_mode = quality"));
         assert_eq!(style, "console = series-s\nrecommend_prompt = done\n");
         // Nothing is left to do then.
         menu.review(&laptop);

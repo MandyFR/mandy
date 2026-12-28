@@ -16,7 +16,7 @@ use windows::core::Interface;
 use super::generate::{self, Generator};
 
 #[path = "fsr_files.rs"]
-mod files;
+pub(super) mod files;
 #[path = "fsr_generated.rs"]
 pub(super) mod generated;
 

@@ -53,7 +53,7 @@ extern "system" fn lookup(class: u32) -> usize {
     let index = index as usize;
     // SAFETY: the title's find, as the original calls it.
     let find: extern "system" fn(u32) -> usize = unsafe { std::mem::transmute(FIND_FN.load(Ordering::Acquire)) };
-    if super::haptics::playing() {
+    if super::haptics::playing() || leonida_native_grips::capturing() {
         let found = find(PS5[index]);
         note(index, found != 0);
         if found != 0 {

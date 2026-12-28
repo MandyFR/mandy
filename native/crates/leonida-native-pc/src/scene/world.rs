@@ -54,9 +54,12 @@ pub(super) trait World {
     /// No new pedestrians or traffic this frame; the title asks again every
     /// frame.
     fn no_population(&self) {}
-    /// Removes what the title may remove (its own pedestrians and traffic)
-    /// within `radius` of `at`.
-    fn clear_area(&self, _at: [f32; 3], _radius: f32) {}
+    /// Turns the usual engine's `world.empty` on or off: while it is on, the
+    /// title's update removes the pedestrians and traffic around the player.
+    /// An error: it cannot be asked for now.
+    fn empty_streets(&self, _on: bool) -> Result<(), String> {
+        Ok(())
+    }
     /// Where the picture on the screen is taken from; `None` when the world
     /// cannot say.
     fn camera(&self) -> Option<[f32; 3]> {
@@ -71,8 +74,8 @@ pub(super) trait World {
     fn idle_camera(&self) -> bool {
         false
     }
-    /// Has it go back to the player's camera.
-    fn end_idle_camera(&self) {}
+    /// Has the player take a step too small to see, as a stick barely moved does: forward, or back.
+    fn step(&self, _forward: bool) {}
     /// The title is saving.
     fn saving(&self) -> bool {
         false
@@ -178,11 +181,16 @@ impl World for Natives<'_> {
             self.call(native, &mut cells(&[u64::from(0f32.to_bits())]), 1, 0);
         }
     }
-    /// The vector in two cells, then the radius and the flag (`0x0B5C0583`,
-    /// the one seen to clear vehicles).
-    fn clear_area(&self, at: [f32; 3], radius: f32) {
-        let v = vector(at);
-        self.call(Native::ClearArea, &mut cells(&[v[0], v[1], u64::from(radius.to_bits()), 0x0B5C_0583]), 4, 0);
+    /// Not a native called here: the game actions run theirs in the title's
+    /// deferred call, from its cheat update.
+    fn empty_streets(&self, on: bool) -> Result<(), String> {
+        use leonida_native_menu::trainer::{knobs, model::Value};
+        const ID: &str = "world.empty";
+        let hook = knobs::game().ok_or("the game actions are off (the trainer in settings.ini, or LEONIDA_GAME_ACTIONS=1)")?;
+        if on {
+            (hook.available)(ID).unwrap_or_else(|| Err(format!("{ID} is not an action")))?;
+        }
+        (hook.apply)(ID, Value::Bool(on)).unwrap_or_else(|| Err(format!("{ID} was not taken"))).map(|_| ())
     }
     /// The handler writes the whole vector register: x and y, then z.
     fn camera(&self) -> Option<[f32; 3]> {
@@ -200,8 +208,15 @@ impl World for Natives<'_> {
     fn idle_camera(&self) -> bool {
         self.call(Native::IsIdleCam, &mut cells(&[]), 0, 1).0[0] & 0xFF != 0
     }
-    fn end_idle_camera(&self) {
-        self.call(Native::EndIdleCam, &mut cells(&[]), 0, 0);
+    fn step(&self, forward: bool) {
+        /// Of 1; the least that was tried and keeps the idle camera away.
+        const LEAST: f32 = 0.01;
+        for (control, way) in super::go::WALK {
+            // (`INPUT_MOVE_UP_ONLY` knows no way back.)
+            if forward || way < 0.0 {
+                self.press(control, if forward { way * LEAST } else { -way * LEAST });
+            }
+        }
     }
     fn saving(&self) -> bool {
         self.call(Native::IsSaveInProgress, &mut cells(&[]), 0, 1).0[0] & 0xFF != 0
@@ -232,6 +247,10 @@ pub(super) struct Fake {
     pub(super) saves: std::cell::Cell<bool>,
     /// The title makes no camera for the scene.
     pub(super) no_camera: std::cell::Cell<bool>,
+    /// The title cannot be asked to empty its streets now.
+    pub(super) no_emptying: std::cell::Cell<bool>,
+    /// The steps the player took, `true` forward. (Not in `did`: it happens every few seconds of any scene.)
+    pub(super) steps: std::cell::RefCell<Vec<bool>>,
 }
 
 #[cfg(test)]
@@ -260,8 +279,8 @@ impl World for Fake {
     fn idle_camera(&self) -> bool {
         self.idle.get()
     }
-    fn end_idle_camera(&self) {
-        self.did.borrow_mut().push("idle camera ends".into());
+    fn step(&self, forward: bool) {
+        self.steps.borrow_mut().push(forward);
     }
     fn saving(&self) -> bool {
         self.saves.get()
@@ -304,8 +323,12 @@ impl World for Fake {
     fn no_population(&self) {
         self.did.borrow_mut().push("no population".into());
     }
-    fn clear_area(&self, _at: [f32; 3], _radius: f32) {
-        self.did.borrow_mut().push("clear".into());
+    fn empty_streets(&self, on: bool) -> Result<(), String> {
+        if self.no_emptying.get() {
+            return Err("not yet".into());
+        }
+        self.did.borrow_mut().push(format!("empty {on}"));
+        Ok(())
     }
 }
 

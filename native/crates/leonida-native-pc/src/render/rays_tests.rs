@@ -10,6 +10,25 @@ fn rays() -> Option<(Gpu, Rays)> {
 }
 
 #[test]
+fn nothing_of_the_engines_can_lie_at_a_structures_number() {
+    let Some((gpu, r)) = rays() else { return };
+    let at = r.structures.va;
+    assert!(at >= ENGINES || (r._numbers.is_some() && Numbers::keep(at + SPAN / 2, 1 << 16).is_none()), "{at:#x}");
+    // Where something lies already another place is found.
+    let mapper = crate::render::mapper::Mapper::new(&gpu.device).unwrap();
+    let mut taken = None;
+    let (field, _numbers) = apart(|| {
+        let field = Field::new(&gpu.device, &mapper, SPAN, false)?;
+        if taken.is_none() && field.va < ENGINES {
+            taken = Some((field.va, Numbers::keep(field.va + SPAN / 2, 1 << 16)));
+        }
+        Ok(field)
+    })
+    .unwrap();
+    assert!(taken.is_none_or(|(first, _)| first != field.va));
+}
+
+#[test]
 fn memory_goes_to_who_gives_it_back() {
     let Some((gpu, r)) = rays() else { return };
     let quiet = r.structures.bytes().0;
@@ -29,7 +48,9 @@ fn memory_goes_to_who_gives_it_back() {
     assert_eq!(r.at(stretch), None);
     assert!(r.piece(stretch, 4096) && r.piece(stretch + 8192, 256) && !r.piece(0x7000, 16));
     assert_eq!(r.at(stretch + 8192), Some((256, None)));
+    assert!(r.whereabouts(stretch + 8192 + 128).ends_with("128 bytes into one of 256") && r.whereabouts(stretch + 65536 - 256).contains("dealt out to nobody"));
     assert!(!r.given_back(stretch + 8192, ""), "the engine's books have to hear of it");
+    assert!(r.whereabouts(stretch + 8192).ends_with("given back 0 frames ago"));
     assert_eq!(r.at(stretch + 8192), None);
     assert!(r.piece(stretch + 8192, 512));
     assert!(!r.given_back(stretch, ""), "its first piece");
@@ -44,6 +65,25 @@ fn memory_goes_to_who_gives_it_back() {
     assert_eq!(r.structures.bytes().0, quiet + 1024, "{}", r.line());
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// The engine's cubes and quads take their memory through a function that ends the game if it gets no address.
+#[test]
+fn with_ray_tracing_off_only_who_can_go_on_without_memory_gets_none() {
+    let Some((_gpu, mut r)) = rays() else { return };
+    assert_eq!([r.room_for(1000, true), r.room_for(1000, false), r.room_for(0, true)], [Some(1000), Some(1000), Some(0)]);
+    r.on = false;
+    // A quad as the engine describes it: two triangles.
+    let quad = triangles([NUMBERS_16, FLOATS_3], [6, 4], 0x1000, 0x2000, 12);
+    let of = Inputs { kind: BOTTOM, flags: FAST_TRACE, count: 1, layout: 0, at: std::ptr::from_ref(&quad) as u64 };
+    // SAFETY: descriptions of the test's own.
+    let bytes = unsafe { r.sizes_of(std::ptr::from_ref(&of) as usize) }[0];
+    assert_eq!((bytes, r.room_for(bytes, false)), (0, None), "a piece of the stretch: the engine goes on without");
+    let least = r.room_for(bytes, true).expect("the heap for everything");
+    let at = r.take(least).unwrap();
+    assert!(least > 0 && at != 0 && r.at(at) == Some((least, None)));
+    assert!(r.given_back(at, ""), "the engine's own heap does not hear of it");
+    assert_eq!([r.room_for(1000, true), r.room_for(1000, false)], [Some(1000); 2], "structures of instances have a size");
 }
 
 /// The API's description of a geometry of triangles with the engine's formats in it.
@@ -70,6 +110,10 @@ fn what_is_kept_beside_a_structure_follows_it() {
     assert_eq!((place(b), r.beside(b), r.beside(a), r.at(b)), (more, Some(more.into()), None, Some((4096, Some(Built { small: true, ..is })))));
     // Built, with nothing kept: the list says so, for those who only ask whether there is a structure. Given back, it says there is none.
     assert_eq!((r.built(b, is, 0, false), place(b)), (NOWHERE, UNKEPT));
+    // A structure of instances has its bytes beside it, and is none an instance may name.
+    let top = r.take(4096).unwrap();
+    assert!(r.built(top, is, 100, true) != NOWHERE && r.beside(top).is_some());
+    assert_eq!(place(top), NOWHERE);
     // (Not before the card is through with the frames that name it.)
     r.given_back(b, "");
     for _ in 1..super::super::field::FRAMES {
@@ -277,4 +321,9 @@ fn a_card_without_rays_has_room_for_what_nobody_builds() {
     }
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+#[test]
+fn a_variable_goes_before_what_the_card_wants() {
+    assert_eq!([Some("1"), Some(" 0 "), Some("x"), None].map(|v| (said(v, true), said(v, false))), [(true, true), (false, false), (true, false), (true, false)]);
 }

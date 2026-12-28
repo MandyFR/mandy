@@ -270,18 +270,52 @@ fn contours(bytes: &[u8]) -> Option<Vec<Contour<EmPoint>>> {
 mod tests {
     use leonida_native_core::pad::fallback_key;
 
-    use super::super::{ICONS, key_label};
+    use super::super::{ICONS, key_label, label};
     use leonida_native_formats::gfx::{Contour, Edge};
 
     use super::{EM_PIXELS, Fonts, contours};
 
     #[test]
+    fn a_sign_keeps_its_size_and_place_beside_a_letter() {
+        let fonts = Fonts::open();
+        let glyphs = ["H", ".", ",", "'", "-", "[", "/", "^", "\u{DC}"].iter().flat_map(|s| s.chars()).map(|c| (c, fonts.glyph(c).unwrap())).collect();
+        let drawn = |key: &str| {
+            let points: Vec<_> = label(&[key], &glyphs).unwrap().iter().flat_map(|c| c.points().map(|p| (p.x, p.y)).collect::<Vec<_>>()).collect();
+            let of = |f: fn(&(i32, i32)) -> i32| (points.iter().map(f).min().unwrap(), points.iter().map(f).max().unwrap());
+            (of(|p| p.0), of(|p| p.1))
+        };
+        let (_, (top, bottom)) = drawn("H");
+        let tall = bottom - top;
+        for sign in [".", ",", "'", "-"] {
+            let ((left, right), (high, low)) = drawn(sign);
+            assert!((low - high) * 2 < tall && (right - left) * 4 < tall * 3, "{sign}: {left}..{right}, {high}..{low} beside {top}..{bottom}");
+        }
+        // The stop stands on the line, the apostrophe hangs from the top, and the dash is between them.
+        let at = |key| drawn(key).1;
+        assert!((at(".").1 - bottom).abs() * 10 < tall && at("'").1 < at("-").0 && at("-").1 < at(".").0, "{:?}", [at("'"), at("-"), at(".")]);
+        assert!(at("[").1 - at("[").0 <= tall && at("/").1 - at("/").0 <= tall);
+    }
+
+    #[test]
+    fn the_host_font_has_every_nintendo_button_label() {
+        let fonts = Fonts::open();
+        for character in "BAYXLRZ+-".chars() {
+            let glyph = fonts.glyph(character).unwrap_or_else(|| panic!("{character}"));
+            assert!(!glyph.contours.is_empty(), "{character}");
+        }
+    }
+
+    #[test]
     fn the_host_font_outlines_every_label_character_within_its_advance() {
         let fonts = Fonts::open();
+        let punctuation = [
+            0xBAu8, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xDB, 0xDC, 0xDD, 0xDE,
+        ];
         let characters: Vec<char> = ICONS
             .iter()
             .flat_map(|(_, controls)| controls.iter())
             .filter_map(|&control| key_label(fallback_key(control)))
+            .chain(punctuation.into_iter().filter_map(key_label))
             .flat_map(str::chars)
             .collect();
 

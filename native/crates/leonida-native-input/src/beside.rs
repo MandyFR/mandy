@@ -139,6 +139,11 @@ impl Turn {
     }
 }
 
+/// Whether the menu has this key now.
+pub(crate) fn has(vk: u8) -> bool {
+    BESIDE.get().is_some_and(|menu| (menu.keeps_key)(vk))
+}
+
 /// The keys of a frame without those the menu has.
 pub(crate) fn keys(down: Keys) -> Keys {
     match BESIDE.get() {
@@ -176,6 +181,28 @@ mod tests {
         let short = all(&[(0, BOTH), (10, BOTH | MENU), (100, BOTH), (200, BOTH), (260, BOTH)]);
         assert_eq!(short.iter().map(|s| s.0).collect::<Vec<_>>(), [BOTH, BOTH, BOTH | MENU, BOTH | MENU, BOTH]);
         assert_eq!(all(&[(0, MENU), (500, MENU | BOTH)]), [(MENU, false), (MENU | BOTH, false)], "Menu first is the game's");
+    }
+
+    /// A player's phone came out with each tap of the trainer's arrow: held it was kept from the game, a tap was remembered for it.
+    #[test]
+    fn a_tap_of_a_key_the_menu_has_is_not_remembered_for_the_game() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        use windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
+
+        if !crate::alone(concat!(module_path!(), "::a_tap_of_a_key_the_menu_has_is_not_remembered_for_the_game"), &[]) {
+            return;
+        }
+        static OPEN: AtomicBool = AtomicBool::new(true);
+        const ARROW_UP: u8 = 0x26;
+        has_beside(Beside { on: || true, keeps_key: |vk| vk == ARROW_UP && OPEN.load(Relaxed), keeps_buttons: || 0, pads: |_| {}, axes: |_, _| {}, turn: || {} });
+        let taps = |vk: u8| {
+            crate::keys::forget_all();
+            crate::keys::window_message(WM_KEYDOWN, vk.into(), 1 | 1 << 24);
+            crate::keys::pressed().has(vk)
+        };
+        assert!(!taps(ARROW_UP) && taps(b'W'));
+        OPEN.store(false, Relaxed);
+        assert!(taps(ARROW_UP), "the menu is closed: it is the game's again");
     }
 
     #[test]

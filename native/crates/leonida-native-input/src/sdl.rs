@@ -29,9 +29,20 @@ use crate::playstation;
 /// (PS4, PS5): ours there ([`CREATE`]), the touchpad is Select.
 const SDL_GAMEPAD_TYPE_PS4: c_int = 5;
 const SDL_GAMEPAD_TYPE_PS5: c_int = 6;
+/// `SDL_GamepadType`s of Nintendo's Switch Pro Controller and a combined
+/// pair of Joy-Cons: their face labels are Nintendo's.
+const SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO: c_int = 7;
+const SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: c_int = 10;
 
 fn create_back(kind: c_int) -> bool {
     matches!(kind, SDL_GAMEPAD_TYPE_PS4 | SDL_GAMEPAD_TYPE_PS5)
+}
+
+fn nintendo_kind(kind: c_int) -> bool {
+    matches!(
+        kind,
+        SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO | SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR
+    )
 }
 
 /// The bits of one reading: on PlayStation pads Back (Create) is ours, View
@@ -135,6 +146,8 @@ fn native_playstation() -> bool {
     playstation::mode() != playstation::Mode::Off
 }
 
+pub(crate) mod gyro;
+
 type Gamepad = *mut c_void;
 type Export = unsafe extern "system" fn() -> isize;
 
@@ -174,6 +187,9 @@ api! {
     open_gamepad: c"SDL_OpenGamepad" => unsafe extern "C" fn(u32) -> Gamepad,
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
+    set_sensor: c"SDL_SetGamepadSensorEnabled" => unsafe extern "C" fn(Gamepad, c_int, bool) -> bool,
+    sensor_data: c"SDL_GetGamepadSensorData" => unsafe extern "C" fn(Gamepad, c_int, *mut f32, c_int) -> bool,
+    get_gamepad_path: c"SDL_GetGamepadPath" => unsafe extern "C" fn(Gamepad) -> *const c_char,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
@@ -181,6 +197,10 @@ api! {
     get_gamepad_type_for_id: c"SDL_GetGamepadTypeForID" => unsafe extern "C" fn(u32) -> c_int,
     get_gamepad_vendor_for_id: c"SDL_GetGamepadVendorForID" => unsafe extern "C" fn(u32) -> u16,
     get_gamepad_product_for_id: c"SDL_GetGamepadProductForID" => unsafe extern "C" fn(u32) -> u16,
+    get_joysticks: c"SDL_GetJoysticks" => unsafe extern "C" fn(*mut c_int) -> *mut u32,
+    get_joystick_name_for_id: c"SDL_GetJoystickNameForID" => unsafe extern "C" fn(u32) -> *const c_char,
+    get_joystick_vendor_for_id: c"SDL_GetJoystickVendorForID" => unsafe extern "C" fn(u32) -> u16,
+    get_joystick_product_for_id: c"SDL_GetJoystickProductForID" => unsafe extern "C" fn(u32) -> u16,
 }
 
 /// Why a pad SDL lists is left out, if it is: F1 > Controls' STADIA
@@ -230,9 +250,18 @@ impl Api {
     /// The pads SDL lists now, in the order they connected; `None` when SDL
     /// fails to say.
     fn gamepads(&self) -> Option<Vec<u32>> {
+        self.ids(self.get_gamepads)
+    }
+
+    /// Everything SDL sees that has sticks or buttons, the pads among them.
+    fn joysticks(&self) -> Option<Vec<u32>> {
+        self.ids(self.get_joysticks)
+    }
+
+    fn ids(&self, of: unsafe extern "C" fn(*mut c_int) -> *mut u32) -> Option<Vec<u32>> {
         let mut count = 0;
-        // SAFETY: room for the count.
-        let list = unsafe { (self.get_gamepads)(&mut count) };
+        // SAFETY: one of SDL's two lists, and room for the count.
+        let list = unsafe { of(&mut count) };
         if list.is_null() {
             return None;
         }
@@ -242,6 +271,14 @@ impl Api {
         unsafe { (self.free)(list.cast()) };
         Some(ids)
     }
+}
+
+/// What SDL sees now but does not know as a pad, and `named` lacks: nobody reads these. `named` keeps those still there.
+fn unknown(seen: &[u32], pads: &[u32], named: &mut Vec<u32>) -> Vec<u32> {
+    named.retain(|id| seen.contains(id) && !pads.contains(id));
+    let new: Vec<u32> = seen.iter().copied().filter(|id| !pads.contains(id) && !named.contains(id)).collect();
+    named.extend(&new);
+    new
 }
 
 /// A C string of SDL's, or "" for none.
@@ -257,16 +294,27 @@ unsafe fn text(s: *const c_char) -> String {
     }
 }
 
+/// The pads' states and controller families, by their places.
+#[derive(Clone, Copy)]
+struct Slots {
+    pads: [Option<PadState>; PADS],
+    nintendo: [bool; PADS],
+}
+
 /// Between SDL's thread and the others.
 struct Shared {
-    pads: Mutex<[Option<PadState>; PADS]>,
+    pads: Mutex<Slots>,
     /// The motors asked for last, by place, until the thread has told the pad.
     rumble: Mutex<[Option<Motors>; PADS]>,
     /// SDL runs: the pads are its.
     active: AtomicBool,
 }
 
-static SHARED: Shared = Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]), active: AtomicBool::new(false) };
+static SHARED: Shared = Shared {
+    pads: Mutex::new(Slots { pads: [None; PADS], nintendo: [false; PADS] }),
+    rumble: Mutex::new([None; PADS]),
+    active: AtomicBool::new(false),
+};
 
 /// Whether the pads are read here.
 pub(crate) fn active() -> bool {
@@ -275,7 +323,14 @@ pub(crate) fn active() -> bool {
 
 /// What the pads read now, by their places.
 pub(crate) fn pads() -> [Option<PadState>; PADS] {
-    *lock(&SHARED.pads)
+    lock(&SHARED.pads).pads
+}
+
+/// What the pads read now and which are Nintendo's Switch Pro or paired
+/// Joy-Con, by their places.
+pub(crate) fn read() -> ([Option<PadState>; PADS], [bool; PADS]) {
+    let slots = lock(&SHARED.pads);
+    (slots.pads, slots.nintendo)
 }
 
 /// Leaves the motors of a place for the thread, which owns SDL.
@@ -332,9 +387,15 @@ fn sdl() -> Result<(Api, String), String> {
 struct Pad {
     id: u32,
     gamepad: Gamepad,
+    /// How a Steam Controller of 2026 is turned.
+    motion: Option<gyro::Motion>,
     name: String,
     /// A PlayStation pad: its Back is Create ([`create_back`]).
     sony: bool,
+    /// A Switch Pro or paired Joy-Con ([`nintendo_kind`]).
+    nintendo: bool,
+    /// It gave input since it was connected.
+    used: bool,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
@@ -398,6 +459,8 @@ struct Thread {
     pads: [Option<Pad>; PADS],
     /// Pads SDL did not open, not tried again while it lists them.
     refused: Vec<u32>,
+    /// What SDL sees and does not know as a pad ([`unknown`]), named in the log.
+    unknown: Vec<u32>,
     /// The [`pads::generation`] `refused` was decided at: F1's
     /// OTHER CONTROLLERS and STADIA CONTROLLER decide again when it moves.
     decided_at: u64,
@@ -411,11 +474,13 @@ pub(crate) fn run() -> String {
         Ok(started) => started,
         Err(why) => return why,
     };
+    leonida_native_grips::begin(crate::playstation::touchpad_vibration);
     let mut thread = Thread {
         api,
         shared: &SHARED,
         pads: [const { None }; PADS],
         refused: Vec::new(),
+        unknown: Vec::new(),
         decided_at: pads::generation(),
         rumble_refused: false,
     };
@@ -439,11 +504,30 @@ impl Thread {
         self.rumble();
     }
 
+    /// Names what SDL sees and does not know as a pad: a player whose controller does nothing finds it in the log.
+    fn name_unknown(&mut self, pads: &[u32]) {
+        let Some(seen) = self.api.joysticks() else {
+            return;
+        };
+        for id in unknown(&seen, pads, &mut self.unknown) {
+            // SAFETY: an id SDL listed; plain queries, and a name of SDL's or null.
+            let (vendor, product, name) = unsafe {
+                (
+                    (self.api.get_joystick_vendor_for_id)(id),
+                    (self.api.get_joystick_product_for_id)(id),
+                    text((self.api.get_joystick_name_for_id)(id)),
+                )
+            };
+            tracing::warn!(id, "pads: {vendor:04X}:{product:04X} is there, but SDL does not know it as a pad, so it is not read: {name}");
+        }
+    }
+
     /// Closes the pads that went, opens those that came.
     fn plug(&mut self) {
         let Some(listed) = self.api.gamepads() else {
             return;
         };
+        self.name_unknown(&listed);
         let now = pads::generation();
         let redecide = now != self.decided_at;
         if redecide {
@@ -480,10 +564,14 @@ impl Thread {
                 }
                 None => tracing::info!(slot, "pads: disconnected: {}", pad.name),
             }
+            leonida_native_grips::closed(pad.gamepad as usize);
+            crate::haptics::follow_grips();
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
-            lock(&self.shared.pads)[slot] = None;
+            let mut slots = lock(&self.shared.pads);
+            slots.pads[slot] = None;
+            slots.nintendo[slot] = false;
         }
         self.refused.retain(|id| listed.contains(id));
         for id in listed {
@@ -519,32 +607,59 @@ impl Thread {
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
-            tracing::info!(slot, "pads: connected: {name}");
+            let nintendo = nintendo_kind(kind);
+            tracing::info!(slot, nintendo, "pads: connected: {name}");
             let sony = create_back(kind);
             let raw = Raw::read(&self.api, gamepad, sony);
+            let motion = leonida_native_grips::is_one(vendor, product).then(|| {
+                // SAFETY: an open gamepad, and SDL's own text of where it is.
+                let path = unsafe {
+                    let path = (self.api.get_gamepad_path)(gamepad);
+                    (!path.is_null()).then(|| text(path))
+                };
+                leonida_native_grips::opened(gamepad as usize, vendor, product, path);
+                crate::haptics::follow_grips();
+                gyro::Motion::new()
+            });
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
+                motion,
                 name,
                 sony,
+                nintendo,
+                used: false,
                 raw,
                 rumble: None,
             });
-            lock(&self.shared.pads)[slot] = Some(raw.state());
+            let mut slots = lock(&self.shared.pads);
+            slots.pads[slot] = Some(raw.state());
+            slots.nintendo[slot] = nintendo;
         }
     }
 
     /// The open pads' states into the snapshot.
     fn read(&mut self) {
         let mut snapshot = lock(&self.shared.pads);
-        for (pad, shown) in self.pads.iter_mut().zip(snapshot.iter_mut()) {
-            let Some(pad) = pad else {
+        for slot in 0..PADS {
+            let Some(pad) = &mut self.pads[slot] else {
                 continue;
             };
+            snapshot.nintendo[slot] = pad.nintendo;
             let raw = Raw::read(&self.api, pad.gamepad, pad.sony);
+            if let Some(motion) = &mut pad.motion {
+                leonida_native_grips::trigger_positions(pad.gamepad as usize, [raw.axes[4], raw.axes[5]]);
+                motion.read(&self.api, pad.gamepad, raw.axes[4]);
+            }
             if raw != pad.raw {
                 pad.raw = raw;
-                *shown = Some(raw.state());
+                let state = raw.state();
+                // (A pad that is connected and never comes to this line gives SDL nothing, whatever the game does with pads.)
+                if !pad.used && state.pressed() {
+                    pad.used = true;
+                    tracing::info!(slot, "pads: the first input of {}", pad.name);
+                }
+                snapshot.pads[slot] = Some(state);
             }
         }
     }
@@ -565,15 +680,15 @@ impl Thread {
                 continue;
             };
             let stop = speeds == (0, 0);
-            // SAFETY: an open gamepad.
-            let sent = unsafe {
-                (self.api.rumble_gamepad)(
-                    pad.gamepad,
-                    low,
-                    high,
-                    if stop { 0 } else { RUMBLE_HOLD_MS },
-                )
+            let hold = if stop { 0 } else { RUMBLE_HOLD_MS };
+            // (A Steam Controller whose grips play has its rumble in that.)
+            let sdls = match leonida_native_grips::rumble(pad.gamepad as usize, low, high, hold) {
+                leonida_native_grips::Rumble::Pass => Some((low, high, hold)),
+                leonida_native_grips::Rumble::StopOnce => Some((0, 0, 0)),
+                leonida_native_grips::Rumble::Withhold => None,
             };
+            // SAFETY: an open gamepad.
+            let sent = sdls.is_none_or(|(low, high, hold)| unsafe { (self.api.rumble_gamepad)(pad.gamepad, low, high, hold) });
             if !sent && !self.rumble_refused {
                 self.rumble_refused = true;
                 tracing::warn!(
@@ -664,12 +779,34 @@ mod tests {
     }
 
     #[test]
+    fn nintendo_prompts_accept_switch_pro_and_paired_joycons_only() {
+        for kind in [SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO, SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR] {
+            assert!(nintendo_kind(kind));
+        }
+        // Individual Joy-Cons (8/9) and GameCube (11) have different layouts.
+        for kind in [-1, 0, 1, 2, 3, 4, 5, 6, 8, 9, 11, 12, 255, c_int::MAX] {
+            assert!(!nintendo_kind(kind), "SDL type {kind}");
+        }
+    }
+
+    #[test]
     fn unmapped_sdl_buttons_do_not_leak_bits() {
         // Misc2+ (21..=25) are not read; Guide (5), Misc1 (15) and the paddles
         // (16..=19) only as ours (`hotkeys::EXTRA`), never as the title's.
         assert_eq!(buttons_from(|b| matches!(b, 21..=25)), 0);
         assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=19)) & !crate::pad::OURS, 0);
         assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 4 || b == 20), A | MENU, "Back and the touchpad: pad_bits");
+    }
+
+    #[test]
+    fn what_is_no_pad_is_named_once_for_as_long_as_it_is_there() {
+        let mut named = Vec::new();
+        assert_eq!(unknown(&[1, 2, 3], &[2], &mut named), [1, 3]);
+        assert!(unknown(&[1, 2, 3], &[2], &mut named).is_empty());
+        // One goes, the other becomes a pad: neither is kept.
+        assert!(unknown(&[3], &[3], &mut named).is_empty());
+        assert!(named.is_empty());
+        assert_eq!(unknown(&[1], &[], &mut named), [1]);
     }
 
     /// With `LEONIDA_NATIVE_SDL_PATH` naming the folder of an `SDL3.dll`. Turns no motor.

@@ -21,7 +21,7 @@ pub(super) struct Shape {
 /// the smaller console's settings. What was asked for and cannot be is said.
 pub(super) fn shape(chosen: Size, aspect: usize, factor: f64, small: bool) -> (Shape, Option<String>) {
     // (At 1440 lines, as an earlier port has them.)
-    const ASPECTS: [Size; 4] = [(2304, 1440), (3440, 1440), (5120, 1440), (1920, 1440)];
+    const ASPECTS: [Size; 5] = [(2304, 1440), (3440, 1440), (5120, 1440), (1920, 1440), (2160, 1440)];
     let plain = |output| Shape { output, smaller: None };
     let other = aspect.checked_sub(1).and_then(|i| ASPECTS.get(i));
     let (size, mut why) = match other {
@@ -69,6 +69,8 @@ mod tests {
         assert_eq!(at((2560, 1440), 0, 0.0, false), ((2560, 1440), None, false));
         assert_eq!(at((3440, 1440), 0, 0.0, false), ((3440, 1440), None, false));
         assert_eq!(at((2560, 1440), 2, 0.0, false), ((3440, 1440), None, false));
+        assert_eq!(at((2560, 1440), 5, 0.0, false), ((2160, 1440), None, false));
+        assert_eq!(at((2560, 1440), 6, 0.0, false), ((2560, 1440), None, false));
         assert_eq!(at((1920, 1080), 2, 0.0, false), ((1920, 1080), None, true));
         assert_eq!(at((2560, 1440), 3, 0.0, true), ((2560, 1440), None, true));
         // Larger than the window: the engine's largest, or not at all.

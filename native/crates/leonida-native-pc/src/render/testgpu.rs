@@ -33,6 +33,16 @@ pub(crate) fn committed(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, bytes: u64
     r.expect("a buffer")
 }
 
+/// `LEONIDA_NATIVE_TEST_UNLOCKER`: MFG Unlocker's file, for an RTX 20 or 30. Before Streamline and the device.
+pub(crate) fn unlocker() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if let Some(file) = std::env::var_os("LEONIDA_NATIVE_TEST_UNLOCKER") {
+            println!("MFG Unlocker: {:?}", super::streamline::tests::unlock(file.as_ref()));
+        }
+    });
+}
+
 impl Gpu {
     /// `None` without a card, or where it may not be used (the test passes by).
     pub(crate) fn get() -> Option<Gpu> {
@@ -46,6 +56,7 @@ impl Gpu {
                     d.EnableDebugLayer();
                 }
             }
+            unlocker();
             let device = crate::d3d::tests::open(D3D_FEATURE_LEVEL_12_1)?;
             super::cvv::tried(&device);
             let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).ok()?;
@@ -106,6 +117,11 @@ impl Gpu {
 
     /// Copies rows of `pitch` bytes from a buffer into a texture at home, or from it.
     pub(crate) fn copy_rows(&self, texture: &ID3D12Resource, buffer: &ID3D12Resource, format: DXGI_FORMAT, size: [u32; 2], pitch: u32, into: bool) {
+        self.run(|list| Gpu::records_rows(list, texture, buffer, format, size, pitch, into));
+    }
+
+    /// The same in an open list.
+    pub(crate) fn records_rows(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, buffer: &ID3D12Resource, format: DXGI_FORMAT, size: [u32; 2], pitch: u32, into: bool) {
         let whole = |r: &ID3D12Resource, kind, what| D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer nobody releases.
             pResource: unsafe { std::mem::transmute_copy(r) },
@@ -120,7 +136,7 @@ impl Gpu {
         let b = whole(buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: rows });
         let (to, from) = if into { (&t, &b) } else { (&b, &t) };
         // SAFETY: the caller's rows lie inside the buffer.
-        self.run(|l| unsafe { l.CopyTextureRegion(to, 0, 0, 0, from, None) });
+        unsafe { list.CopyTextureRegion(to, 0, 0, 0, from, None) };
     }
 
     /// What the card has at an address of the engine's: also where the processor does not see its memory.

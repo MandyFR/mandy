@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::*;
@@ -32,6 +32,7 @@ use super::clock;
 use super::crash;
 use super::layouts::{Bound, Range, Tracker};
 use super::listing;
+use super::many;
 use super::pipelines::{Made, Rectangles};
 use super::plan::{Plan, Run, Source, StagePlan, WordsAt};
 use super::programs::{Program, Programs};
@@ -213,6 +214,10 @@ counts! {
     /// leaves nothing.
     left_out,
     not_made,
+    /// Of those, the dispatches.
+    not_made_compute,
+    /// Draws that waited for another thread to make their pipeline's object.
+    met,
     masked,
     /// Tables put together for a draw, their words, and ready ones that needed words of their own.
     tables,
@@ -418,7 +423,7 @@ impl Renderer {
         whys.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
         whys.truncate(16);
         format!(
-            "recorded: {} draws, {} dispatches ({} of both with arguments of the card's), {} clears ({} of a depth that is only tested: kept), {} copies in {} lists ({} with nothing in them); left out {} ({} of them because the engine has no pipeline for them yet) and {} by \
+            "recorded: {} draws, {} dispatches ({} of both with arguments of the card's), {} clears ({} of a depth that is only tested: kept), {} copies in {} lists ({} with nothing in them); left out {} ({} of them because the engine has no pipeline for them yet, {} of these dispatches; {} draws waited for one) and {} by \
              their quad mask; {} tables of {} words, {} ready ones ({} copied); {} runs of views copied, {} in place, {} copied before in the frame; {} entries of ready tables written; {} constants copied for a list ({} KiB); pieces: at most {} a frame, {} too \
              many; {whys:?}",
             n(&c.draws),
@@ -431,6 +436,8 @@ impl Renderer {
             n(&c.wasted),
             n(&c.left_out),
             n(&c.not_made),
+            n(&c.not_made_compute),
+            n(&c.met),
             n(&c.masked),
             n(&c.tables),
             n(&c.table_words),
@@ -451,6 +458,23 @@ impl Renderer {
             n(&c.entered),
             n(&c.handed)
         )
+    }
+}
+
+/// How long a draw waits for a pipeline's object that another thread is making. (One takes well under a millisecond. The engine's list may be long.)
+const LONGEST_FOR_ANOTHER: Duration = Duration::from_millis(5);
+
+/// Waits until `there` or for so long; whether it is there.
+fn soon(longest: Duration, there: impl Fn() -> bool) -> bool {
+    let began = Instant::now();
+    loop {
+        if there() {
+            return true;
+        }
+        if began.elapsed() >= longest {
+            return false;
+        }
+        std::thread::yield_now();
     }
 }
 
@@ -619,6 +643,8 @@ pub(crate) struct Recorder {
     /// The engine's pipeline record of the last draw, and the program of the API object in use.
     object: usize,
     program: Option<(usize, Arc<Program>)>,
+    /// Recent programs by API object, so alternating pipelines need no lookup each time (cleared between segments).
+    program_cache: [Option<(usize, Arc<Program>)>; 16],
     /// The runs of views copied in a frame, by the slots they were copied from: most draws with other tables show the same ones.
     copies: Rows,
     /// How often textures went from under the views so far ([`Views::let_go_of`]): copies from before that may show one.
@@ -697,6 +723,7 @@ impl Recorder {
             bound: Vec::new(),
             object: 0,
             program: None,
+            program_cache: std::array::from_fn(|_| None),
             copies: Rows::default(),
             went: 0,
             frame: 0,
@@ -871,9 +898,7 @@ impl Recorder {
                 // SAFETY: the list's end; everything went home.
                 unsafe { listing::left(self.number, &open.list, &r.device, self.tracker.seen()) };
             }
-            if let Some(clock) = clock::running() {
-                clock.close(&mut open);
-            }
+            clock::closes(&mut open);
             work::ends(&open);
             // SAFETY: a list of ours, recorded on this thread.
             if let Err(e) = unsafe { open.list.Close() } {
@@ -908,7 +933,10 @@ impl Recorder {
         self.mark(clock::ASIDE, || "lists of our own".into());
         let list = self.list();
         self.tracker.emit(&list);
-        f(&list);
+        match &mut self.open {
+            Some(open) => clock::parts(clock::running(), open, || f(&list)),
+            None => f(&list),
+        }
         textures.iter().for_each(|t| self.tracker.after_visit(t, Range::whole(t)));
         self.tracker.memory();
         self.worked = true;
@@ -929,6 +957,7 @@ impl Recorder {
         self.bound.clear();
         self.skin = None;
         self.program = None;
+        self.program_cache = std::array::from_fn(|_| None);
         self.object = 0;
     }
 
@@ -1054,7 +1083,7 @@ impl Recorder {
                 return;
             }
             let (mut made, mut quad) = made;
-            if (self.skin.is_some() || rr::on()) && self.skin_turns() {
+            if (self.skin.is_some() || rr::makes()) && self.skin_turns() {
                 // (Ours went between: this draw begins a list of its own, which knows nothing yet.)
                 let again = if self.begin() { self.graphics_program(bits) } else { None };
                 let bound = again.is_some() && self.bind_targets(&self.list()).is_ok();
@@ -1115,7 +1144,7 @@ impl Recorder {
             }
             self.worked = true;
             self.tally.draws += 1;
-            if rr::on() {
+            if rr::makes() {
                 self.tell_of_rays(Pipe::Graphics);
             }
             if role == Some(Role::MirrorColours) {
@@ -1218,6 +1247,7 @@ impl Recorder {
             let made = self.program_of(object).and_then(|p| r.programs.ready(p, false));
             let Some(made) = made else {
                 r.counts.left_out.fetch_add(1, Relaxed);
+                r.counts.not_made_compute.fetch_add(u64::from(object == 0), Relaxed);
                 self.write_down(pipe, "LEFT OUT (no pipeline)", None, None, None);
                 return;
             };
@@ -1253,6 +1283,10 @@ impl Recorder {
                 }
             }
             slow::is_over(began, || format!("to dispatch {} ({pipe:?}, {indirect:x?})", made.past()));
+            if many::OURS.counts() {
+                let program = self.program.as_ref().map(|(_, p)| p);
+                many::OURS.takes(object, indirect.is_none().then_some(groups), || program.map(|p| p.names()).unwrap_or_default());
+            }
             if listing::on() {
                 let what = indirect.map_or_else(|| format!("dispatch {} {} {}", groups[0], groups[1], groups[2]), |a| format!("dispatch at {a:#x}"));
                 self.write_down(pipe, &what, indirect.map(|a| (2, a)), Some((made, 0)), None);
@@ -1262,16 +1296,17 @@ impl Recorder {
             }
             self.worked = true;
             self.tally.dispatches += 1;
-            if rr::on() {
+            if rr::makes() {
                 self.tell_of_rays(pipe);
             }
             if let Some(role) = role {
                 self.follow(&list, pipe, &made.plan, role);
             }
-            if rr::on() {
+            if rr::makes() {
                 self.even_out(pipe);
                 self.own_rays(pipe);
             }
+            self.smooth(pipe);
         }
     }
 
@@ -1506,10 +1541,19 @@ impl Recorder {
         {
             return Some(of(p));
         }
+        let slot = (object >> 4 ^ object >> 9 ^ object >> 14) & (self.program_cache.len() - 1);
+        if let Some((o, p)) = &self.program_cache[slot]
+            && *o == object
+        {
+            let p = p.clone();
+            self.program = Some((object, p));
+            return Some(of(&self.program.as_ref()?.1));
+        }
         match self.r.programs.of(object) {
             Some(p) => {
-                let (_, p) = self.program.insert((object, p));
-                Some(of(p))
+                self.program_cache[slot] = Some((object, p.clone()));
+                self.program = Some((object, p));
+                Some(of(&self.program.as_ref()?.1))
             }
             None => {
                 self.r.why("a pipeline object nobody described");
@@ -1533,6 +1577,11 @@ impl Recorder {
                 while get::<i8>(object + 0x1d) >= 0 && ctx!(self, at::PIPELINE_WAIT, u8) != 0 {
                     std::thread::yield_now();
                 }
+            }
+            if get::<usize>(object + 0x38) == 0 {
+                // Another thread is just making it, or the engine had it put on its list elsewhere.
+                r.counts.met.fetch_add(1, Relaxed);
+                soon(LONGEST_FOR_ANOTHER, || get::<i8>(object + 0x1d) < 0);
             }
             let p = self.program_of(get::<usize>(object + 0x38))?;
             let quad = engine::quad_pixels(ctx!(self, at::QUAD_MASK), p.samples, p.sample_mask);
@@ -1589,7 +1638,7 @@ impl Recorder {
                 list.OMSetRenderTargets(colours, (colours != 0).then_some(handles.as_ptr()), false, depth.as_ref().map(std::ptr::from_ref));
             }
             self.targets_of = Some((views, colours));
-            if rr::on() {
+            if rr::makes() {
                 rr::targets(&formats[..colours as usize], &self.bound, r.space.frames());
             }
         }
@@ -1730,6 +1779,10 @@ impl Recorder {
             // SAFETY: the caller's.
             unsafe { self.table(pipe, n, i, &roots) };
         }
+        // SAFETY: the caller's.
+        if self.r.rays.waits() && unsafe { self.traces_unbuilt(n, &roots, &made.plan) } {
+            return false;
+        }
         // SAFETY: objects that live as long as the pipelines do; a list of ours.
         unsafe {
             if self.state != state.as_raw() as usize {
@@ -1867,7 +1920,7 @@ impl Recorder {
         let r = self.shared();
         if let Some(place) = self.persistent(record) {
             let slot = r.views.of(place);
-            return Cell { record, slot, short: 0, va: r.views.va(slot), known: true };
+            return Cell { record, slot, short: 0, va: 0, known: true };
         }
         // Made for this draw. Constants stand whole in their record.
         // SAFETY: the caller's: 32 bytes the engine wrote.
@@ -1923,10 +1976,20 @@ impl Recorder {
     }
 
     /// The slot with the view of an entry, made now if it is a draw's own.
+    #[inline]
     unsafe fn slot_of(&mut self, n: usize, i: usize, entry: u32) -> u32 {
         // Ready tables are a run of persistent records: their slot is known without making a Cell
         // (which would also read the record and its card address, neither needed here).
         let run = self.tables[n][i].run;
+        // A table put together for the draw keeps the slot it already gave the entry.
+        if run == NONE
+            && let Some(c) = self.tables[n][i].cells.get(entry as usize)
+            && c.known
+            && c.slot != NONE
+        {
+            self.last_view = None;
+            return c.slot;
+        }
         if run != NONE {
             let place = run + entry;
             if place >= TITLE {
@@ -2008,6 +2071,14 @@ impl Recorder {
     unsafe fn bytes_of(&mut self, n: usize, i: usize, entry: u32) -> u64 {
         // Ready tables: only the slot's card address is needed, not a whole Cell.
         let run = self.tables[n][i].run;
+        // A table put together for the draw keeps the address it already looked up.
+        if run == NONE
+            && let Some(c) = self.tables[n][i].cells.get(entry as usize)
+            && c.known
+            && c.va != 0
+        {
+            return c.va;
+        }
         if run != NONE {
             let place = run + entry;
             if place >= TITLE {
@@ -2021,11 +2092,14 @@ impl Recorder {
         // SAFETY: the caller's.
         unsafe {
             let c = self.cell(n, i, entry);
-            if c.va == 0 && c.slot == NONE {
-                let slot = self.slot_of(n, i, entry);
-                return self.r.views.va(slot);
+            if c.va != 0 {
+                return c.va;
             }
-            c.va
+            if c.slot != NONE {
+                return self.r.views.va(c.slot);
+            }
+            let slot = self.slot_of(n, i, entry);
+            self.r.views.va(slot)
         }
     }
 
@@ -2096,16 +2170,12 @@ impl Recorder {
     /// Where the words of table `i` lie in the tables' buffer, for a program that wants them so.
     ///
     /// Most programs take a word with a short address as well as a slot's number. `plan` names the entries it takes as a number only, and
-    /// `halves` those it wants shown another way: a table with such an entry gets words of its own.
+    /// `stage`'s halves those it wants shown another way: a table with such an entry gets words of its own.
     #[expect(clippy::too_many_arguments, reason = "all of it is the call's")]
-    unsafe fn words(&mut self, n: usize, i: usize, title_slot: u8, packed: bool, plan: &Plan, stage_no: u32, halves: &[(u8, u32)]) -> u64 {
+    unsafe fn words(&mut self, n: usize, i: usize, title_slot: u8, packed: bool, plan: &Plan, stage_no: u32, stage: &StagePlan) -> u64 {
         let r = self.shared();
-        let of_table = |all: &[(u8, u32)]| -> (usize, usize) {
-            let from = all.partition_point(|&(s, _)| s < title_slot);
-            (from, all[from..].partition_point(|&(s, _)| s == title_slot) + from)
-        };
-        let ((s0, s1), (h0, h1)) = (of_table(&plan.slot_entries), of_table(halves));
-        let (numbers, halves) = (&plan.slot_entries[s0..s1], &halves[h0..h1]);
+        let numbers = plan.entries_of(title_slot);
+        let halves = stage.halves_of(title_slot);
         if n == 1 {
             for &(_, e) in numbers {
                 // SAFETY: the caller's.
@@ -2145,13 +2215,34 @@ impl Recorder {
                 words.reserve(count as usize);
             }
             if halves.is_empty() && numbers.is_empty() {
+                // (Read once for this table.)
+                let first = get::<u64>(r.engine.views);
                 for e in 0..count {
                     self.last_view = None;
-                    let c = self.cell(n, i, e);
+                    let known = self.tables[n][i].cells.get(e as usize).copied();
+                    let c = match known {
+                        Some(c) if c.known => c,
+                        Some(c) if c.record != 0 && c.record.wrapping_sub(first) / 32 < u64::from(TITLE) => {
+                            let place = (c.record.wrapping_sub(first) / 32) as u32;
+                            let slot = r.views.of(place);
+                            let c = Cell { record: c.record, slot, short: 0, va: 0, known: true };
+                            self.tables[n][i].cells[e as usize] = c;
+                            c
+                        }
+                        Some(c) => {
+                            let c = self.look_up(c.record);
+                            self.tables[n][i].cells[e as usize] = c;
+                            c
+                        }
+                        None => EMPTY,
+                    };
                     let word = if c.short != 0 {
                         c.short
+                    } else if c.slot != NONE {
+                        r.views.word(c.slot, packed)
                     } else {
-                        let slot = self.slot_after_cell(n, i, e, c);
+                        // (The cell was just looked up for this entry.)
+                        let slot = self.slot_of_cell(n, i, e, c);
                         r.views.word(slot, packed)
                     };
                     words.push(word);
@@ -2179,7 +2270,8 @@ impl Recorder {
                             r.views.slot_word(slot, packed)
                         }
                     } else if number {
-                        let copy = if c.va % 256 != 0 { self.beside(n, i, e) } else { None };
+                        let va = if c.va != 0 { c.va } else if c.slot != NONE { r.views.va(c.slot) } else { 0 };
+                        let copy = if va % 256 != 0 { self.beside(n, i, e) } else { None };
                         if let Some((va, size)) = copy {
                             let slot = self.ring_slots(1);
                             r.views.copied(slot, va, size);
@@ -2271,7 +2363,7 @@ impl Recorder {
                 stage.root_cbvs.iter().for_each(|v| self.set(list, n, v.param, Kind::Constants, nothing));
             }
             for run in stage.srvs.iter().chain(&stage.uavs) {
-                let (slot, of_run) = self.run(n, roots, run, &stage.halves);
+                let (slot, of_run) = self.run(n, roots, run);
                 shifts |= of_run;
                 self.set(list, n, run.param, Kind::Views, r.views.card(slot).ptr);
             }
@@ -2288,7 +2380,7 @@ impl Recorder {
                 let word = match from {
                     Source::Constant { dword, .. } => ctx!(self, constants + 4 * dword as usize),
                     Source::Table { slot, packed } => match roots.table_at(slot) {
-                        Some(i) => (self.words(n, i, slot, packed, plan, stage_no, &stage.halves) * 8) as u32,
+                        Some(i) => (self.words(n, i, slot, packed, plan, stage_no, stage) * 8) as u32,
                         None => {
                             r.why("a program wants a table the engine's layout does not have");
                             0
@@ -2301,6 +2393,7 @@ impl Recorder {
                     }
                     Source::QuadMask => quad,
                     Source::RawShifts => shifts,
+                    Source::Frames => r.space.frames() as u32,
                     Source::Other(what) => {
                         r.why(&format!("a program wants a word of kind {what:#x}"));
                         0
@@ -2339,23 +2432,34 @@ impl Recorder {
     ///
     /// (What came of a run is not kept by its tables: that answered 15 of 1000 in 326 runs of players, and a place that names another slot, a
     /// shift that changed or other slots of the same tables all have to be in such a key.)
-    unsafe fn run(&mut self, n: usize, roots: &Roots, run: &Run, halves: &[(u8, u32)]) -> (u32, u32) {
-        let r = self.shared();
-        let shift = |v: &super::plan::TableView, slot: u32| if v.shift_index < 16 { r.views.shift(slot) << (2 * v.shift_index) } else { 0 };
+    #[inline]
+    unsafe fn run(&mut self, n: usize, roots: &Roots, run: &Run) -> (u32, u32) {
         // SAFETY: the caller's.
         unsafe {
             if let (1, [(0, v)]) = (run.count, &run.views[..])
-                && halves.binary_search(&(v.slot, v.entry)).is_err()
+                && !run.is_half[0]
             {
+                let r = self.shared();
                 return match roots.table_at(v.slot) {
                     Some(i) => {
                         let slot = self.slot_of(n, i, v.entry);
                         self.bring(slot);
-                        (slot, shift(v, slot))
+                        let shifts = if v.shift_index < 16 { r.views.shift(slot) << (2 * v.shift_index) } else { 0 };
+                        (slot, shifts)
                     }
                     None => (NULL, 0),
                 };
             }
+            self.run_many(n, roots, run)
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn run_many(&mut self, n: usize, roots: &Roots, run: &Run) -> (u32, u32) {
+        let r = self.shared();
+        let shift = |v: &super::plan::TableView, slot: u32| if v.shift_index < 16 { r.views.shift(slot) << (2 * v.shift_index) } else { 0 };
+        // SAFETY: the caller's.
+        unsafe {
             /// Nearly all runs are shorter: those take no memory of the heap's.
             const SHORT: usize = 64;
             let (mut few, mut many);
@@ -2367,11 +2471,11 @@ impl Recorder {
                 &mut many
             };
             let mut shifts = 0;
-            for (place, v) in &run.views {
+            for ((place, v), &is_half) in run.views.iter().zip(&run.is_half) {
                 let Some(i) = roots.table_at(v.slot) else { continue };
                 let mut slot = self.slot_of(n, i, v.entry);
                 self.bring(slot);
-                if halves.binary_search(&(v.slot, v.entry)).is_ok() {
+                if is_half {
                     let (twin, record) = (self.ring_slots(1), self.cell(n, i, v.entry).record);
                     if record != 0 && r.views.twin(twin, record) {
                         slot = twin;

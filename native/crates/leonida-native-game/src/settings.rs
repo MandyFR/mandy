@@ -83,6 +83,7 @@ pub enum Target {
     NeuralScale,
     NeuralLocalTone,
     NeuralAutoMask,
+    NeuralKeepLights,
     /// The pictures frame generation makes to each of the title's frames
     /// (`leonida_native_gpu::dlssfg`): 0 none, 1 to 5.
     FrameGeneration,
@@ -97,8 +98,8 @@ pub enum Target {
     TextureDetail,
     /// The title's first-person camera: 0 off, 1 on.
     FirstPerson,
-    /// Horizontal field of view in whole degrees at 16:9. Default leaves the camera alone.
-    FirstPersonFov,
+    /// Horizontal field of view in whole degrees at 16:9 for one view ([`Fov`]). Default leaves the camera alone.
+    Fov(Fov),
     /// One of the title's screen effects ([`ScreenEffect`]): 0 left out, 1 kept (the
     /// title's own look).
     ScreenEffect(ScreenEffect),
@@ -140,6 +141,8 @@ pub enum Target {
     CrowdDensity,
     /// Live road & parked vehicle traffic density multiplier (`leonida_native_hle::population`).
     TrafficDensity,
+    /// How far cars keep their detail (`crate::engine::car_detail` of `leonida-native-pc`), as a share of the title's own: 0.1 to 1.5.
+    CarDetailDistance,
     /// F9 performance overlay size relative to the monitor's text scale.
     PanelScale,
     /// Which top corner the F9 performance overlay sits in
@@ -212,6 +215,7 @@ impl Target {
             Target::NeuralScale => title::Target::NeuralScale.layer_default(),
             Target::NeuralLocalTone => title::Target::NeuralLocalTone.layer_default(),
             Target::NeuralAutoMask => title::Target::NeuralAutoMask.layer_default(),
+            Target::NeuralKeepLights => title::Target::NeuralKeepLights.layer_default(),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
@@ -223,7 +227,9 @@ impl Target {
             Target::UnderScreen | Target::SharperTextures => Some("off"),
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
-            Target::FirstPersonFov => Some("game"),
+            // (In a vehicle through the eyes: the angle on foot, as when there was one angle for both.)
+            Target::Fov(Fov::FirstInVehicle) => Some("as on foot"),
+            Target::Fov(_) => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
             Target::Darkening => Some("custom"),
             Target::EffectVignettes => Some("on"),
@@ -237,7 +243,7 @@ impl Target {
             Target::FramePacer => Some("on"),
             Target::Anisotropic16 => Some("on"),
             Target::PerfAlerts => Some("off"),
-            Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
+            Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::CarDetailDistance | Target::PanelScale => Some("100%"),
             Target::PanelSide => Some("left"),
             Target::Ours(ours) => Some(ours.usual()),
         }
@@ -273,13 +279,14 @@ impl Target {
             | Target::NeuralScale
             | Target::NeuralLocalTone
             | Target::NeuralAutoMask
+            | Target::NeuralKeepLights
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::UnderScreen
             | Target::SharperTextures
             | Target::TextureDetail
             | Target::FirstPerson
-            | Target::FirstPersonFov
+            | Target::Fov(_)
             | Target::ScreenEffect(_)
             | Target::Darkening
             | Target::EffectVignettes
@@ -296,6 +303,7 @@ impl Target {
             | Target::PerfAlerts
             | Target::CrowdDensity
             | Target::TrafficDensity
+            | Target::CarDetailDistance
             | Target::PanelScale
             | Target::PanelSide
             | Target::Ours(_) => false,
@@ -317,6 +325,19 @@ impl Ours {
             Ours::Pace | Ours::PauseIdle | Ours::RecordSide | Ours::SkipIntro | Ours::SkipStart | Ours::Supersampling | Ours::Stretch => "off",
         }
     }
+}
+
+/// The view a field of view is for ([`Target::Fov`]): through the eyes or from behind, on foot or in a vehicle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fov {
+    FirstOnFoot,
+    FirstInVehicle,
+    ThirdOnFoot,
+    ThirdInVehicle,
+}
+
+impl Fov {
+    pub const ALL: [Fov; 4] = [Fov::FirstOnFoot, Fov::FirstInVehicle, Fov::ThirdOnFoot, Fov::ThirdInVehicle];
 }
 
 /// One of the title's screen effects the layer can leave out ([`Target::ScreenEffect`]).
@@ -384,12 +405,27 @@ impl Light {
 /// [`Target::MipBias`]: by how much smaller than the output the scene is drawn for the upscaler, less one level; and without that level.
 pub const MIP_AUTO: f64 = 100.0;
 pub const MIP_AUTO_SOFT: f64 = 101.0;
+/// The same: nothing, not even what the engine itself adds for its upscaler ("off" leaves that as it is).
+pub const MIP_NONE: f64 = 102.0;
 
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
 /// width x 65536 + height. Both sides are below 65536, so the number is
 /// below 2^32 and an f64 holds it exactly; [`size_of`] gives the two back.
 pub const fn size(width: u32, height: u32) -> f64 {
     (width as u64 * 65536 + height as u64) as f64
+}
+
+/// The size a short name such as `1440p` means, as a number made by [`size`]: `LEONIDA_RESOLUTION` and the launcher have them.
+pub fn short_size(text: &str) -> Option<f64> {
+    let (w, h) = match text.trim().to_ascii_lowercase().as_str() {
+        "4k" | "2160p" => (3840, 2160),
+        "1440p" => (2560, 1440),
+        "1080p" => (1920, 1080),
+        "936p" => (1664, 936),
+        "720p" => (1280, 720),
+        _ => return None,
+    };
+    Some(size(w, h))
 }
 
 /// The width and the height of a number made by [`size`].
@@ -540,9 +576,30 @@ macro_rules! degrees {
     ($($angle:literal),+ $(,)?) => {
         &[$(c(stringify!($angle), $angle as f64)),+]
     };
+    // (The game's own angle as a choice of its own, before the degrees.)
+    (game; $($angle:literal),+ $(,)?) => {
+        &[c("game", 0.0), $(c(stringify!($angle), $angle as f64)),+]
+    };
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+/// The angles a field of view can be set to, in horizontal degrees at 16:9.
+const FOV_DEGREES: &[Choice] = degrees![
+    70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+    80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
+    90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
+    100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
+    110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
+];
+/// The same with the game's own angle as a choice, for a view whose default is another view's angle.
+const FOV_DEGREES_OR_GAME: &[Choice] = degrees![game;
+    70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+    80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
+    90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
+    100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
+    110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
+];
+
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
@@ -581,6 +638,7 @@ const MIP_BIASES: &[Choice] = &[
     c("off", 0.0),
     c("auto", MIP_AUTO),
     c("auto-soft", MIP_AUTO_SOFT),
+    c("0", MIP_NONE),
     c("-3", -3.0),
     c("-2.75", -2.75),
     c("-2.5", -2.5),
@@ -601,6 +659,8 @@ const MIP_BIASES: &[Choice] = &[
 
 /// The F9 overlay's corner.
 const PANEL_SIDES: &[Choice] = &[c("left", 0.0), c("right", 1.0)];
+
+const CAR_DETAIL: &[Choice] = &[c("12.5%", 0.125), c("25%", 0.25), c("37.5%", 0.375), c("50%", 0.5), c("62.5%", 0.625), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)];
 
 const DENSITY_SCALE: &[Choice] = &[
     c("0%", 0.0),
@@ -713,7 +773,7 @@ pub fn anothers_key(key: &str) -> bool {
 pub const USUAL_LACKS: &[(&str, &[&str])] = &[
     ("ultimate_edition", &[]),
     ("memory_warning", &[]),
-    ("resolution", &["3840x1080", "5120x2160"]),
+    ("resolution", &["3840x1080"]),
 ];
 
 /// Whether `value` (or `default`) of the usual engine's option `key` does something here.
@@ -745,6 +805,7 @@ pub const SETTINGS: &[Setting] = &[
         // camera, the UI and the render pools its aspect.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
+            c("5120x2160", size(5120, 2160)),
             c("5120x1440", size(5120, 1440)),
             c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
@@ -924,6 +985,7 @@ pub const SETTINGS: &[Setting] = &[
     usual("neural_level", Target::NeuralLevel, When::Now),
     usual("neural_scale", Target::NeuralScale, When::Now),
     usual("neural_auto_mask", Target::NeuralAutoMask, When::Now),
+    usual("neural_keep_lights", Target::NeuralKeepLights, When::Now),
     Setting {
         key: "hud_placement",
         page: Page::Picture,
@@ -1115,25 +1177,50 @@ pub const SETTINGS: &[Setting] = &[
         key: "first_person",
         page: Page::Picture,
         label: "First-person view",
-        about: "Switches to the character's view on foot and while driving. F7 also toggles it. Game build 1.0.2.1 only.",
+        about: "Switches to the character's view on foot and while driving. F7 also toggles it. Game build b99f876b only.",
         target: Target::FirstPerson,
         choices: SWITCH,
         when: When::Now,
         env: Some("LEONIDA_NATIVE_FIRST_PERSON"),
     },
+    // (The first keeps its key from when it was the only one, so files that set it still do.)
     Setting {
         key: "first_person_fov",
         page: Page::Picture,
-        label: "First-person FOV",
-        about: "Base horizontal field of view at 16:9. Zoom still works.",
-        target: Target::FirstPersonFov,
-        choices: degrees![
-            70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
-            80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
-            90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
-            100, 101, 102, 103, 104, 105, 106, 107, 108, 109,
-            110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120,
-        ],
+        label: "First-person FOV on foot",
+        about: "Base horizontal field of view at 16:9, through the character's eyes on foot. Zoom still works. 84 is about the game's own.",
+        target: Target::Fov(Fov::FirstOnFoot),
+        choices: FOV_DEGREES,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "first_person_vehicle_fov",
+        page: Page::Picture,
+        label: "First-person FOV in vehicles",
+        about: "Base horizontal field of view at 16:9, through the character's eyes in any seat of a vehicle. Default: the angle on foot. Zoom still works.",
+        target: Target::Fov(Fov::FirstInVehicle),
+        choices: FOV_DEGREES_OR_GAME,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "third_person_fov",
+        page: Page::Picture,
+        label: "Third-person FOV on foot",
+        about: "Base horizontal field of view at 16:9, from behind the character on foot. Aiming still zooms.",
+        target: Target::Fov(Fov::ThirdOnFoot),
+        choices: FOV_DEGREES,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "third_person_vehicle_fov",
+        page: Page::Picture,
+        label: "Third-person FOV in vehicles",
+        about: "Base horizontal field of view at 16:9, from behind a vehicle the character is in. Aiming still zooms.",
+        target: Target::Fov(Fov::ThirdInVehicle),
+        choices: FOV_DEGREES,
         when: When::Now,
         env: None,
     },
@@ -1151,7 +1238,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "aim_vignette",
         page: Page::Picture,
         label: "Aim and speed vignette",
-        about: "Experimental, game build 1.0.2.1 only. Off: no dark vignette when aiming or moving fast; the exposure then stays as it is too.",
+        about: "Experimental, game build b99f876b only. Off: no dark vignette when aiming or moving fast; the exposure then stays as it is too.",
         target: Target::ScreenEffect(ScreenEffect::AimVignette),
         choices: SWITCH,
         when: When::Now,
@@ -1387,7 +1474,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "crowd_density",
         page: Page::Picture,
         label: "Crowd density",
-        about: "Scales ambient pedestrian and scenario spawn density live (0% to 150%) to cut CPU AI and draw load (1.0.2.1).",
+        about: "Scales ambient pedestrian and scenario spawn density live (0% to 150%) to cut CPU AI and draw load (b99f876b).",
         target: Target::CrowdDensity,
         choices: DENSITY_SCALE,
         when: When::Now,
@@ -1397,11 +1484,21 @@ pub const SETTINGS: &[Setting] = &[
         key: "traffic_density",
         page: Page::Picture,
         label: "Traffic density",
-        about: "Scales road and parked vehicle spawn density live (0% to 150%) to cut CPU simulation and draw load (1.0.2.1).",
+        about: "Scales road and parked vehicle spawn density live (0% to 150%) to cut CPU simulation and draw load (b99f876b).",
         target: Target::TrafficDensity,
         choices: DENSITY_SCALE,
         when: When::Now,
         env: Some("LEONIDA_NATIVE_TRAFFIC_DENSITY"),
+    },
+    Setting {
+        key: "car_detail_distance",
+        page: Page::Picture,
+        label: "Car detail distance",
+        about: "How far cars keep their full detail, as a share of the game's own (10% to 150%). The game has a distance of its own for cars, which Draw distance and Object detail distance do not change. Lower helps most in fights and explosions with many cars or wrecks around, and little in normal play. At 50% small loose parts of wrecks go sooner; from 37.5% down cars further off get simpler lights and trim; at 25% and lower cars close by look blocky.",
+        target: Target::CarDetailDistance,
+        choices: CAR_DETAIL,
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "scaling_mode",
@@ -1533,8 +1630,8 @@ pub const SETTINGS: &[Setting] = &[
     untested("subsurface_scatter_quality", "Subsurface scattering", "Quality of subsurface scattering (skin and the like).", 0x4c8, Kind::I32, QUALITY, When::Reset),
     untested("tessellation", "Tessellation", "Tessellation level.", 0x4d0, Kind::I32, QUALITY, When::Now),
     untested("texture_quality", "Texture quality", "Texture quality; no reader of it was found.", 0x4d4, Kind::I32, QUALITY, When::Now),
-    untested("volumetrics_quality", "Volumetrics quality", "Quality of volumetric effects (fog, light shafts).", 0x4d8, Kind::I32, QUALITY, When::Now),
-    untested("water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, QUALITY, When::Now),
+    untested("volumetrics_quality", "Volumetrics quality", "Fog and light shafts as a whole. The game leaves this one unused and goes by \"Volumetric lighting quality\" and \"Volumetric ray marching quality\": change those.", 0x4d8, Kind::I32, QUALITY, When::Now),
+    untested("water_quality", "Water quality", "Water as a whole. The game leaves this one unused and goes by \"Water lighting quality\" and \"Water simulation quality\": change those.", 0x4dc, Kind::I32, QUALITY, When::Now),
     untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
     untested("alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now),
     untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Now),
@@ -1588,6 +1685,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("vehicle_texture_limit", "Vehicle texture limit", "Highest texture quality of vehicles.", 0x5d8, Kind::I32, QUALITY, When::Now),
     untested("vehicle_hd_count", "High-detail vehicles", "Vehicles in high detail at once.", 0x5dc, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0)], When::Now),
     untested("volumetrics_lighting_quality", "Volumetric lighting quality", "Quality of the lighting of volumetric effects.", 0x5e0, Kind::I32, QUALITY, When::Reset),
+    untested("volumetrics_raymarch_quality", "Volumetric ray marching quality", "How finely fog and light shafts are sampled along each ray.", 0x5e4, Kind::I32, QUALITY, When::Reset),
     untested("volumetrics_raymarch_resolution_unclamped", "Volumetric full resolution", "Ray marching of volumetric effects at an unclamped resolution.", 0x5e8, Kind::Bool, SWITCH, When::Reset),
     untested("water_lighting_quality", "Water lighting quality", "Quality of the lighting of water.", 0x5ec, Kind::I32, QUALITY, When::Reset),
     untested("water_reflection_res_x", "Water reflection width", "Width of the water reflection.", 0x5f0, Kind::I32, &[c("256", 256.0), c("512", 512.0), c("1024", 1024.0), c("2048", 2048.0)], When::Now),
@@ -1599,7 +1697,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("weapon_texture_limit", "Weapon texture limit", "Highest texture quality of weapons.", 0x610, Kind::I32, QUALITY, When::Now),
     untested("world_height_shadow_quality", "Height-map shadow quality", "Quality of the world height-map shadows.", 0x614, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
     untested("map_msaa", "Map multisampling", "Multisampling of the map.", 0x618, Kind::Bool, SWITCH, When::Now),
-    untested("vrs_enabled", "Variable-rate shading", "Variable-rate shading.", 0x619, Kind::Bool, SWITCH, When::Now),
+    untested("vrs_enabled", "Variable-rate shading", "Variable-rate shading, the console's way to draw parts of the picture coarser. It does nothing on a PC yet: every pixel is shaded.", 0x619, Kind::Bool, SWITCH, When::Now),
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("texture_level_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
     ours(
@@ -1689,7 +1787,7 @@ pub const SETTINGS: &[Setting] = &[
         "Aspect ratio",
         "The shape of the picture at a Resolution of 2560x1440, with as many lines: 21:9 is 3440x1440.",
         Ours::AspectRatio,
-        &[c("16:9", 0.0), c("16:10", 1.0), c("21:9", 2.0), c("32:9", 3.0), c("4:3", 4.0)],
+        &[c("16:9", 0.0), c("16:10", 1.0), c("21:9", 2.0), c("32:9", 3.0), c("4:3", 4.0), c("3:2", 5.0)],
         When::Start("the title makes its window and back buffers at this size once, at start"),
         Some("LEONIDA_NATIVE_ASPECT"),
     ),
@@ -1776,7 +1874,7 @@ mod tests {
             assert_eq!(output_choice(&c.text.to_uppercase()), Some((w, h)));
             // Only offer unlisted sizes covered by the hosted patches.
             if !title_lists(w, h) {
-                assert!(w * 10 == h * 16 || [(2560, 1080), (3440, 1440), (3840, 1600), (5120, 1440)].contains(&(w, h)), "{w}x{h}");
+                assert!(w * 10 == h * 16 || [(2560, 1080), (3440, 1440), (3840, 1600), (5120, 1440), (5120, 2160)].contains(&(w, h)), "{w}x{h}");
                 assert!((640..=7680).contains(&w) && (360..=4320).contains(&h));
             }
         }

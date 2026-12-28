@@ -8,10 +8,11 @@
 //! The library changes the picture's and the place's states by barriers of the older kind. Between those and ours a texture has to be at home, or
 //! Direct3D's debug layer complains: so all of them are given to it, and taken back, by the older kind here ([`old`]). From an earlier port's `fsrfg.rs`
 //! (GPL-3.0-or-later).
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 use super::super::dlssg::For;
-use super::super::generate::{Inputs, Said, View};
+use super::super::generate::{self, Copies, Inputs, Said, View};
+use super::super::passes::{self, Is, Pass};
 use super::*;
 
 /// How many it makes to a frame.
@@ -164,6 +165,112 @@ pub(in super::super) struct Generation {
     size: [u32; 2],
     /// The next frame's number.
     next: AtomicU64,
+    distances: Mutex<Distances>,
+}
+
+/// A frame's depth as the camera of the frame before saw it, which is what the library takes it for (`shaders/earlier_depth.hlsl`): with a frame's
+/// own, the back of a car that drives on is drawn once more on the road that has just come out from under it.
+#[derive(Default)]
+struct Distances {
+    pass: Option<Pass>,
+    /// Depth and movements, one pair for each size there was: a list on its way may still use one of another.
+    depths: Vec<([u32; 2], [ID3D12Resource; 2])>,
+    /// The picture of the frame before, by size and format, and whether the last frame left one.
+    pictures: Vec<([u32; 2], DXGI_FORMAT, ID3D12Resource)>,
+    left: Option<usize>,
+    /// None are to be had.
+    broken: bool,
+}
+
+const EARLIER_DEPTH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/earlier_depth.dxil"));
+const EARLIER_DEPTH_WORDS: usize = 24;
+
+/// What the program is told of the way from `view` to the camera before it; none: that is nowhere to be reckoned with.
+fn distance_words(said: &Said, view: &View, earlier: &View) -> Option<[u32; EARLIER_DEPTH_WORDS]> {
+    let to_earlier = generate::single(&view.to(earlier));
+    if !to_earlier.iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    let mut words = [0; EARLIER_DEPTH_WORDS];
+    words.iter_mut().zip(to_earlier.iter().flatten()).for_each(|(w, v)| *w = v.to_bits());
+    words[16..18].copy_from_slice(&said.render);
+    words[18..20].copy_from_slice(&said.vectors_size);
+    words[20..22].copy_from_slice(&scale(said).map(f32::to_bits));
+    Some(words)
+}
+
+/// What makes pixels of a movement.
+fn scale(said: &Said) -> [f32; 2] {
+    said.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v })
+}
+
+impl Distances {
+    /// Records both. All is at home, before it and behind it.
+    fn record(&mut self, list: &ID3D12GraphicsCommandList7, copies: &Copies, picture: &ID3D12Resource, words: &[u32], render: [u32; 2]) -> Result<[ID3D12Resource; 2], String> {
+        let reads = [&copies.depth, &copies.vectors];
+        // SAFETY: plain questions.
+        let descs = reads.map(|t| unsafe { t.GetDesc() });
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a plain question.
+        unsafe { copies.depth.GetDevice(&mut device) }.map_err(crate::d3d::err("the card of a texture"))?;
+        let device = device.ok_or("a texture without a card")?;
+        let size = [descs[0].Width as u32, descs[0].Height];
+        if self.pass.is_none() {
+            self.pass = Some(Pass::new(&device, EARLIER_DEPTH, EARLIER_DEPTH_WORDS as u32, 4, 2)?);
+        }
+        if !self.depths.iter().any(|(of, _)| *of == size) {
+            self.depths.push((size, [passes::texture(&device, size, DXGI_FORMAT_R32_FLOAT)?, passes::texture(&device, size, DXGI_FORMAT_R16G16_FLOAT)?]));
+        }
+        // SAFETY: a plain question.
+        let shown = unsafe { picture.GetDesc() };
+        let of = ([shown.Width as u32, shown.Height], shown.Format);
+        let before = self.left.take().map(|i| &self.pictures[i]).filter(|p| (p.0, p.1) == of);
+        let mut words = words.to_vec();
+        if before.is_some() {
+            words[22..].copy_from_slice(&of.0);
+        }
+        let pictures: Vec<_> = std::iter::once(picture).chain(before.map(|p| &p.2)).collect();
+        let (Some(pass), Some((_, into))) = (&mut self.pass, self.depths.iter().find(|(of, _)| *of == size)) else { return Err("no texture for it".into()) };
+        let [a, b] = [0, 1].map(|i| Some((reads[i], passes::plain(descs[i].Format))));
+        let seen = [a, b, Some((picture, passes::plain(of.1))), before.map(|p| (&p.2, passes::plain(of.1)))];
+        reads.iter().chain(&pictures).for_each(|t| passes::turn(list, t, Is::Home, Is::Read));
+        into.iter().for_each(|t| passes::turn(list, t, Is::Home, Is::Written));
+        pass.run(&device, list, &words, &seen, &[(&into[0], DXGI_FORMAT_R32_FLOAT), (&into[1], DXGI_FORMAT_R16G16_FLOAT)], render.map(|n| n.div_ceil(8)));
+        into.iter().for_each(|t| passes::turn(list, t, Is::Written, Is::Home));
+        reads.iter().chain(&pictures).for_each(|t| passes::turn(list, t, Is::Read, Is::Home));
+        Ok(into.clone())
+    }
+
+    /// Keeps the picture for the next frame.
+    fn keep(&mut self, list: &ID3D12GraphicsCommandList7, picture: &ID3D12Resource) -> Result<(), String> {
+        // SAFETY: a plain question.
+        let shown = unsafe { picture.GetDesc() };
+        let of = ([shown.Width as u32, shown.Height], shown.Format);
+        let there = self.pictures.iter().position(|p| (p.0, p.1) == of);
+        let i = match there {
+            Some(i) => i,
+            None => {
+                let mut device: Option<ID3D12Device> = None;
+                // SAFETY: a plain question.
+                unsafe { picture.GetDevice(&mut device) }.map_err(crate::d3d::err("the card of a texture"))?;
+                let made = generate::texture(&device.ok_or("a texture without a card")?, &generate::plain(of.0, of.1, D3D12_RESOURCE_FLAG_NONE))?;
+                self.pictures.push((of.0, of.1, made));
+                self.pictures.len() - 1
+            }
+        };
+        let kept = &self.pictures[i].2;
+        // SAFETY: an open list; both are at home, where copies read, and live until the list has run.
+        unsafe {
+            // (The library's barriers for the picture are of the older kind: so is this one.)
+            old(list, &[picture], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            generate::turn(list, &[kept], generate::Lie::Home, generate::Lie::CopiedInto);
+            list.CopyResource(kept, picture);
+            generate::turn(list, &[kept], generate::Lie::CopiedInto, generate::Lie::Home);
+            old(list, &[picture], D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        }
+        self.left = Some(i);
+        Ok(())
+    }
 }
 
 impl Drop for Generation {
@@ -227,6 +334,8 @@ pub(in super::super) struct Work<'a> {
     pub(in super::super) into: &'a [ID3D12Resource],
     pub(in super::super) inputs: &'a Inputs,
     pub(in super::super) view: &'a View,
+    /// The camera of the frame before; none: this one begins anew.
+    pub(in super::super) earlier: Option<&'a View>,
     /// Since the engine's last frame.
     pub(in super::super) milliseconds: f32,
     pub(in super::super) reset: bool,
@@ -250,7 +359,7 @@ impl Generation {
         if said != 0 || context.is_null() {
             return Err(format!("FSR refuses {of:?}, marks {marks:#x} ({said})"));
         }
-        let made = Generation { library, context: context as usize, format: of.format, size: of.size, next: AtomicU64::new(0) };
+        let made = Generation { library, context: context as usize, format: of.format, size: of.size, next: AtomicU64::new(0), distances: Mutex::default() };
         let (mut provider, mut bytes) = (Provider { header: alone(PROVIDER), id: 0, name: std::ptr::null() }, [0u64; 2]);
         let mut memory = Memory { header: alone(MEMORY), bytes: &mut bytes };
         // SAFETY: the context just made, and places for the answers.
@@ -268,26 +377,47 @@ impl Generation {
     /// # Safety
     /// `list` is open; the textures are at home, where they are left, and live, as does this, until the list has run.
     pub(in super::super) unsafe fn record(&self, list: &ID3D12GraphicsCommandList7, work: &Work) -> Result<(), String> {
+        let earlier = self.distances(list, work);
+        let copies = &work.inputs.copies;
+        let [depth, vectors] = earlier.as_ref().map_or([&copies.depth, &copies.vectors], |[depth, vectors]| [depth, vectors]);
         let (home, read, written) = (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        let reads = [work.picture, &work.inputs.copies.depth, &work.inputs.copies.vectors];
+        let reads = [work.picture, depth, vectors];
         let writes: Vec<_> = work.into.iter().collect();
         // SAFETY: the caller's.
         unsafe {
             old(list, &reads, home, read);
             old(list, &writes, home, written);
-            let done = self.calls(list, work);
+            let done = self.calls(list, work, depth, vectors);
             old(list, &writes, written, home);
             old(list, &reads, read, home);
             done
         }
     }
 
+    /// Records the frame's depth as it was for the camera before, and its movements with those of shadows, at home. None: there was no such camera, or
+    /// they are not to be had.
+    fn distances(&self, list: &ID3D12GraphicsCommandList7, work: &Work) -> Option<[ID3D12Resource; 2]> {
+        let (said, copies) = (&work.inputs.said, &work.inputs.copies);
+        let mut distances = self.distances.lock().unwrap_or_else(|e| e.into_inner());
+        if distances.broken {
+            return None;
+        }
+        let words = work.earlier.filter(|_| !work.reset).and_then(|earlier| distance_words(said, work.view, earlier));
+        if words.is_none() {
+            distances.left = None;
+        }
+        let made = words.map(|words| distances.record(list, copies, work.picture, &words, said.render)).transpose();
+        let made = made.and_then(|made| distances.keep(list, work.picture).map(|()| made));
+        distances.broken = made.is_err();
+        made.inspect_err(|why| tracing::warn!("frame generation: FSR gets each frame's depth and movements as they are from now on: {why}")).ok().flatten()
+    }
+
     /// The three calls.
     ///
     /// # Safety
     /// As [`Self::record`], but what the library reads is there for compute programs to read, and what it writes for them to write.
-    unsafe fn calls(&self, list: &ID3D12GraphicsCommandList7, work: &Work) -> Result<(), String> {
-        let (said, copies) = (&work.inputs.said, &work.inputs.copies);
+    unsafe fn calls(&self, list: &ID3D12GraphicsCommandList7, work: &Work, depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Result<(), String> {
+        let said = &work.inputs.said;
         let frame = self.next.fetch_add(1, Relaxed);
         let part = part(self.size);
         let mut context = self.context as *mut c_void;
@@ -315,15 +445,15 @@ impl Generation {
             list: list.as_raw(),
             render: said.render,
             jitter: said.jitter,
-            vectors_scale: said.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v }),
+            vectors_scale: scale(said),
             milliseconds: work.milliseconds,
             reset: work.reset,
             planes: said.planes,
             fov: said.fov,
             // (The library's own.)
             meters: 0.0,
-            depth: describe(&copies.depth, READ),
-            vectors: describe(&copies.vectors, READ),
+            depth: describe(depth, READ),
+            vectors: describe(vectors, READ),
             at,
             up,
             right,
