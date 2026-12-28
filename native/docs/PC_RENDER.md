@@ -922,6 +922,10 @@ HDR10 (ten bits a colour, PQ, BT.2020) until the program ends. Otherwise nothing
 `LEONIDA_NATIVE_HDR_PAPER_WHITE` (80 to 500 nits, 150 by itself; the menu changes it at once) is how bright the interface's white is, `LEONIDA_NATIVE_HDR_MAX_NITS` stands for the screen's brightest,
 `LEONIDA_NATIVE_HDR_MIN_NITS` (0.0001 to 10) for its darkest.
 
+At 3840x2160 the interface is added to the picture as light, by the engine's own sum, which it uses there where it draws the interface into its picture. Mixed as the
+numbers the screen gets, as at the other sizes, a panel one can see through darkens the picture under it far more. Its white is the engine's own there (worked out from
+the brightness and the black level in the game's settings) unless the player or the variable names one. The sum is an earlier port's reading; not yet seen on a screen in HDR here.
+
 ### Reflex
 
 `render/reflex.rs`. On an NVIDIA card the driver may hold the engine's thread before each tick of the game until the card can take the frame the tick
@@ -954,7 +958,14 @@ screen in HDR in nits, on another one with a gamma of 2.2; the interface and the
 red and blue of the same light, one up and one down, so that grey stays as bright as it was. `hud_scale` and `hud_placement` are for the radar: the
 lower left corner of the interface's picture (a fifth of its width, a quarter of its height) is laid down larger, smaller or further left than the rest.
 A menu may have something in that corner, so this is done only while the engine draws into the texture its radar has for itself. On a picture wider than
-the interface, that lies in the middle in its own shape. At 3840x2160 the interface has no picture of its own, and neither option does anything.
+the interface, that lies in the middle in its own shape.
+
+The interface has a picture of its own at every size. The console's program draws it into the picture where that is 3840x2160 itself, and then whatever makes others
+of the picture takes the interface along: generated pictures and Frame Warp bent it, and exposure, colours and filters changed it. So the engine is told to keep it
+apart there too (a field of its settings; `engine/budget.rs`), whether pictures are generated or not: it makes its back buffers once, and the player may turn that on at any time.
+It takes 64 MiB more on the card (two pictures of 3840x2160), 32 more for each set of generated pictures, as at the other sizes, and one more texture read a pixel in the present's
+draw. Without an upscaler the engine also has a depth of its own for the interface then. `LEONIDA_NATIVE_INTERFACE_APART=0`: it is drawn into the picture at 3840x2160 as before,
+from the next start, and `hud_scale` does nothing there. The log's line "MiB for the back buffers" says which it is.
 
 On an output wider than 16:9 the interface's picture is as wide as the output (`engine/budget.rs`: 7680x2160 for 5120x1440, 64 MiB more on the card), and
 `engine/wide_interface.rs` has the engine use all of it. Until then what stands beside something in the world was too close to the middle: the engine works
@@ -1369,7 +1380,7 @@ the reason in the log; the other goes on only if none was named. A size a librar
 
 * Depth, movements and camera are gathered where the engine calls DLSS or FSR to make its picture as large as the screen; it does not matter which of the two. With
   `upscaler = off` the engine calls neither, so there is nothing to make pictures of: none are made, and the menu says why.
-* The interface is laid over each picture afterwards and does not go through a generator. At 3840x2160 the engine draws it into the picture: there it does.
+* The interface is laid over each picture afterwards and does not go through a generator. (At 3840x2160 with `LEONIDA_NATIVE_INTERFACE_APART=0` it is in the picture, and does.)
 * The window shows them at even steps by a thread of ours, for both alike, unless Streamline makes DLSS's (`streamline.rs`). AMD's own swap chain and its pacing are not used.
 * With `frame_generator = fsr` at the start Streamline is not begun: the window would be its own. Changed to that while Streamline runs, it counts from the next start.
 * On a card of AMD's or Intel's under Windows, FSR and XeSS make none to the world's first 120 frames, nor to the 120 after a loading screen: those are shown as they are
@@ -1406,7 +1417,7 @@ then. The player's own `nvngx_latewarp.dll`, version 310, does it; it is looked 
 * `frame_warp_reach` (`LEONIDA_NATIVE_FRAME_WARP_MAX_DEG`) is the most a picture is turned, 1.9 degrees if not set: from 2 on NVIDIA's library works another way, which can
   leave holes.
 * `warp_edges.hlsl` lays 96 mirrored pixels around the picture, so that the strip a turn brings into view shows something.
-* The interface and the panels are laid over it afterwards and stay where they are. At 3840x2160 the engine draws its interface into the picture: there it turns too.
+* The interface and the panels are laid over it afterwards and stay where they are. (At 3840x2160 with `LEONIDA_NATIVE_INTERFACE_APART=0` it is in the picture, and turns too.)
 * With DLSS frame generation the engine's picture is turned before the others are made from it, only about the eye, and `warp_field.hlsl` writes for DLSS where
   everything went. If DLSS refuses that, pictures of that size are not turned any more. Streamline is told the same. With FSR's nothing is turned.
 

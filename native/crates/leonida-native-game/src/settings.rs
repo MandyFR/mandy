@@ -1003,7 +1003,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hud_scale",
         page: Page::Picture,
         label: "HUD scale",
-        about: "Experimental: the size of the radar, which stays in the lower left corner. Not at 3840x2160, where the engine draws the interface into the picture itself.",
+        about: "Experimental: the size of the radar, which stays in the lower left corner.",
         target: Target::HudScale,
         choices: &[c("50%", 0.5), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)],
         when: When::Now,

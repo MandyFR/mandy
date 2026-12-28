@@ -5,7 +5,8 @@
 //! copy, in a folder DLSS's is looked for in) takes the picture, its depth and both cameras, and turns it. A turn brings a strip into view that was not
 //! drawn: it shows the picture's edge mirrored, which `shaders/warp_edges.hlsl` lays around it before.
 //!
-//! The interface is no part of the picture and stays where it is, except where the engine draws it into the picture (3840x2160).
+//! The interface is no part of the picture and stays where it is, except where the engine draws it into the picture (3840x2160 with
+//! `LEONIDA_NATIVE_INTERFACE_APART=0`).
 //!
 //! A frame's depth and camera come from [`generate`], as those for generated pictures do. With DLSS making those, the engine's picture is turned before
 //! they are made, about the eye alone, and DLSS is told of the turn by a field of where everything went. From an earlier port's `dlss/framewarp.rs`
