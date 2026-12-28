@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Direct3D12::{ID3D12Heap, ID3D12Resource};
 pub(super) const UNIT: usize = 64;
 
 pub(super) struct Marks {
-    len: usize,
+    pub(super) len: usize,
     /// A bit for each [`UNIT`], and one for each of these words with a bit in it.
     units: Box<[AtomicU64]>,
     words: Box<[AtomicU64]>,

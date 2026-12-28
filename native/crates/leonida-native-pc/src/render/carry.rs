@@ -109,8 +109,8 @@ pub(super) struct Carrier {
     fence: ID3D12Fence,
     books: Mutex<Books>,
     some: Condvar,
-    /// The frames' data, where the card has its like of them.
-    mirror: OnceLock<Mirror>,
+    /// The frames' data, where the card has its like of them: each part of it.
+    mirrors: OnceLock<Vec<Mirror>>,
     /// (One batch after the other, and the fence's values go up. Taken before the books.)
     under: Mutex<Under>,
     /// As [`Under::value`], for who has no lock.
@@ -139,7 +139,7 @@ impl Carrier {
             fence,
             books: Mutex::default(),
             some: Condvar::new(),
-            mirror: OnceLock::new(),
+            mirrors: OnceLock::new(),
             under: Mutex::default(),
             told: AtomicU64::new(0),
             pieces: AtomicU64::new(0),
@@ -153,8 +153,8 @@ impl Carrier {
     }
 
     /// What is marked there goes along from now on. (Once.)
-    pub(super) fn mirrors(&self, mirror: Mirror) {
-        let _ = self.mirror.set(mirror);
+    pub(super) fn mirrors(&self, mirrors: Vec<Mirror>) {
+        let _ = self.mirrors.set(mirrors);
     }
 
     fn books(&self) -> MutexGuard<'_, Books> {
@@ -274,10 +274,11 @@ impl Carrier {
     /// Gives the queue what was written so far. `mapped` lets it wait for the memory behind the card's addresses.
     pub(super) fn send(&self, mapped: impl FnOnce(&ID3D12CommandQueue) -> Result<(), String>) -> Result<(), String> {
         let mut u = self.under();
-        let frames = self.mirror.get().map_or(Vec::new(), |m| m.marks.take());
+        let mirrors = self.mirrors.get().map_or(&[][..], Vec::as_slice);
+        let frames: Vec<Vec<(u64, u64)>> = mirrors.iter().map(|m| m.marks.take()).collect();
         let batch = {
             let mut b = self.books();
-            if b.batch.pieces.is_empty() && frames.is_empty() {
+            if b.batch.pieces.is_empty() && frames.iter().all(Vec::is_empty) {
                 return Ok(());
             }
             std::mem::take(&mut b.batch)
@@ -308,15 +309,15 @@ impl Carrier {
                 l.list.CopyBufferRegion(&p.to, p.at, &batch.chunks[p.chunk].buffer, p.from, p.len);
             }
             // (No buffer of the engine's lies in the block of its frames: none of these lies over one of those.)
-            if let Some(m) = self.mirror.get() {
-                frames.iter().for_each(|&(from, len)| l.list.CopyBufferRegion(&m.to, m.at + from, &m.from, from, len));
+            for (m, all) in mirrors.iter().zip(&frames) {
+                all.iter().for_each(|&(from, len)| l.list.CopyBufferRegion(&m.to, m.at + from, &m.from, from, len));
             }
             l.list.Close().map_err(err("a list of copies"))?;
             self.queue.ExecuteCommandLists(&[Some(l.list.cast().map_err(err("a list of copies"))?)]);
         }
         self.signal(&mut u)?;
-        self.stretches.fetch_add(frames.len() as u64, Relaxed);
-        self.their_bytes.fetch_add(frames.iter().map(|f| f.1).sum(), Relaxed);
+        self.stretches.fetch_add(frames.iter().flatten().count() as u64, Relaxed);
+        self.their_bytes.fetch_add(frames.iter().flatten().map(|f| f.1).sum(), Relaxed);
         u.bytes += batch.bytes;
         let value = u.value;
         u.sent.push_back(Sent { value, bytes: batch.bytes, chunks: batch.chunks, list: l });
@@ -402,7 +403,7 @@ impl Carrier {
             n(&self.over),
             n(&self.waits),
             n(&self.held_up)
-        ) + &self.mirror.get().map_or(String::new(), |_| {
+        ) + &self.mirrors.get().map_or(String::new(), |_| {
             format!("; the frames' data to the card's own memory: {} MiB in {} stretches", n(&self.their_bytes) >> 20, n(&self.stretches))
         })
     }

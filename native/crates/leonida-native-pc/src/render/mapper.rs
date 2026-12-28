@@ -432,9 +432,9 @@ impl Mapper {
     }
 
     /// What is marked there goes to the card with the next lists. (Nowhere without copies.)
-    pub(super) fn mirrors(&self, mirror: Mirror) {
+    pub(super) fn mirrors(&self, mirrors: Vec<Mirror>) {
         if let Some(c) = &self.carrier {
-            c.mirrors(mirror);
+            c.mirrors(mirrors);
         }
     }
 
