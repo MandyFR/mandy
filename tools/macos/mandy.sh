@@ -58,10 +58,10 @@ win() { printf 'Z:%s' "$1" | tr / '\\'; }
 export WINEDEBUG="${WINEDEBUG:--all}" WINEMSYNC="${WINEMSYNC:-1}" ROSETTA_ADVERTISE_AVX="${ROSETTA_ADVERTISE_AVX:-1}"
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b;d3dcompiler_47=n,b}"
 export LEONIDA_GAME_DIR="${LEONIDA_GAME_DIR:-$(win "$MANDY_GAME_DIR")}"
+options="$MANDY_HOME/data/7952987A/settings.ini"; [ -z "$LEONIDA_DATA_DIR" ] || options=
 export LEONIDA_CACHE_DIR="${LEONIDA_CACHE_DIR:-$(win "$MANDY_HOME/cache")}" LEONIDA_DATA_DIR="${LEONIDA_DATA_DIR:-$(win "$MANDY_HOME/data")}"
 export LEONIDA_NATIVE="${LEONIDA_NATIVE:-1}" LEONIDA_NATIVE_RAY_TRACING="${LEONIDA_NATIVE_RAY_TRACING:-hardware}"
 export LEONIDA_NATIVE_RENDER_PREPARE="${LEONIDA_NATIVE_RENDER_PREPARE:-0}"
-export LEONIDA_DISPLAY_MODE="${LEONIDA_DISPLAY_MODE:-windowed}" LEONIDA_RESOLUTION="${LEONIDA_RESOLUTION:-1920x1080}"
 
 # Apple's bridge from DLSS to MetalFX comes with D3DMetal, under a name of its own. Wine looks for it as nvngx, and it for the names of NVIDIA's models: empty files do.
 # (Links in a folder of ours: Wine's own is not touched. And no D3DM_ENABLE_METALFX: with it the card says it is NVIDIA's, and all programs would be made anew for one.)
@@ -72,6 +72,11 @@ if [ -f "$lib/wine/x86_64-windows/nvngx-on-metalfx.dll" ] && [ -f "$lib/external
   ln -sf "$lib/external/libd3dshared.dylib" "$fx/x86_64-unix/nvngx.so"
   for model in dlss dlssd dlssg; do [ -e "$fx/models/nvngx_$model.dll" ] || : > "$fx/models/nvngx_$model.dll"; done
   export WINEDLLPATH="$fx${WINEDLLPATH:+:$WINEDLLPATH}" LEONIDA_NATIVE_DLSS_PATH="${LEONIDA_NATIVE_DLSS_PATH:-$(win "$fx/models")}"
+  picture='resolution = 2560x1440\nupscaler = dlss\nupscaler_mode = performance\nframe_generation = 2x\n'
+else picture='resolution = 1920x1080\n'; fi
+# (Mandy's own file, once: a variable would keep the menu from changing it. What was measured with these: docs/macos.md.)
+if [ -n "$options" ] && [ ! -e "$options" ]; then
+  mkdir -p "$(dirname "$options")" && printf "; What a first start on a Mac begins with. The menu (F1) changes it.\n[picture]\n$picture" > "$options"
 fi
 
 log="$MANDY_HOME/logs/mandy.log"; [ -f "$log" ] && mv "$log" "$MANDY_HOME/logs/mandy-before.log"
@@ -79,6 +84,8 @@ if ! theirs "$COMPILER"; then
   "$WINE" wineboot --init >> "$log" 2>&1
   cp "$MANDY_HOME/d3dcompiler_47.dll" "$COMPILER" || { echo "Mandy: d3dcompiler_47.dll could not be put into $WINEPREFIX." >&2; exit 2; }
 fi
+# (Else Wine draws for a screen of half the size each way, and macOS blows that up. Said once: what the player makes of it stays.)
+grep -qs '"RetinaMode"=' "$WINEPREFIX/user.reg" || "$WINE" reg add 'HKCU\Software\Wine\Mac Driver' /v RetinaMode /t REG_SZ /d Y /f >> "$log" 2>&1
 cd "$MANDY_PROGRAM" || exit 2
 "$WINE" leonida.exe run "$(win "$GAME")" --console "${MANDY_CONSOLE:-series-s}" --execute "$@" >> "$log" 2>&1
 code=$?

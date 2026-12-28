@@ -12,6 +12,7 @@ fresh() {
   rm -rf "$T/all"; A="$T/all"; H="$A/My Mandy"; G="$A/the game's files"; P="$A/a program"; W="$A/wine"
   mkdir -p "$H/prefix/drive_c/windows/system32" "$G" "$P/native" "$W/bin" "$W/lib/external/D3DMetal.framework"
   : > "$G/game_scarlett_master.exe"; : > "$P/leonida.exe"; : > "$P/native/leonida-native.exe"
+  printf '[Software\\\\Wine\\\\Mac Driver]\n"RetinaMode"="Y"\n' > "$H/prefix/user.reg"
   printf compiler > "$H/prefix/drive_c/windows/system32/d3dcompiler_47.dll"; SUM=$(printf compiler | shasum -a 256 | cut -d' ' -f1)
   cat > "$W/bin/wine" <<'FAKE'
 #!/bin/bash
@@ -59,8 +60,29 @@ ok "$(said LEONIDA_RESOLUTION)" 1280x720 "outside goes before mandy.conf"
 fresh; echo "MANDY_GAME_DIR=$G" > "$H/mandy.conf"; run MANDY_GAME_DIR= bash "$MANDY"
 ok "$CODE" 0 "the game's folder from mandy.conf"
 
-echo "-- MetalFX, where D3DMetal brings its bridge"
+echo "-- the picture a first start begins with"
+INI="data/7952987A/settings.ini"; option() { sed -n "s/^$1 = //p" "$H/$INI" 2>/dev/null; }
 bridge() { mkdir -p "$W/lib/wine/x86_64-windows"; : > "$W/lib/wine/x86_64-windows/nvngx-on-metalfx.dll"; : > "$W/lib/external/libd3dshared.dylib"; }
+fresh; bridge; run bash "$MANDY"
+ok "$(option resolution) $(option upscaler) $(option upscaler_mode) $(option frame_generation)" "2560x1440 dlss performance 2x" "with MetalFX"
+ok "$(said LEONIDA_RESOLUTION)$(said LEONIDA_DISPLAY_MODE)$(said LEONIDA_NATIVE_FRAME_GENERATION)" "" "no variable says it: the menu may change it"
+echo "upscaler = fsr" > "$H/$INI"; run bash "$MANDY"
+ok "$(cat "$H/$INI")" "upscaler = fsr" "a file that is there is the player's"
+fresh; run bash "$MANDY"
+ok "$(option resolution) $(option upscaler)$(option frame_generation)" "1920x1080 " "without MetalFX: the size alone"
+fresh; run LEONIDA_DATA_DIR='Z:\\elsewhere' bash "$MANDY"
+ok "$([ -e "$H/$INI" ] && echo there)" "" "saves elsewhere: nothing is written for them here"
+fresh; run bash "$MANDY" check; ok "$([ -e "$H/data" ] && echo there)" "" "check writes none"
+
+echo "-- the screen's own pixels"
+retina() { grep '^== reg' "$SAID"; }
+fresh; run bash "$MANDY"; ok "$(retina)" "" "a prefix that says something of them is left alone"
+fresh; printf '"RetinaMode"="N"\n' > "$H/prefix/user.reg"; run bash "$MANDY"; ok "$(retina)" "" "whatever it says"
+fresh; : > "$H/prefix/user.reg"; run bash "$MANDY"
+ok "$(retina)" '== reg add HKCU\Software\Wine\Mac Driver /v RetinaMode /t REG_SZ /d Y /f' "else Wine is told once to use them"
+has "$(grep '^== ' "$SAID" | tail -1)" "== leonida.exe run" "before the game"
+
+echo "-- MetalFX, where D3DMetal brings its bridge"
 fresh; bridge; run bash "$MANDY"
 ok "$(said WINEDLLPATH)" "$H/metalfx" "Wine finds the bridge by the name it goes by"
 ok "$(readlink "$H/metalfx/x86_64-windows/nvngx.dll") $(readlink "$H/metalfx/x86_64-unix/nvngx.so")" "$W/bin/../lib/wine/x86_64-windows/nvngx-on-metalfx.dll $W/bin/../lib/external/libd3dshared.dylib" "links to Apple's files, no copies"

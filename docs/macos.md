@@ -48,7 +48,9 @@ MANDY_GAME_DIR="/path/to/the game" MANDY_PROGRAM="/path/to/the folder with leoni
 Both can stand in `~/Library/Application Support/Mandy/mandy.conf`, a line `NAME=value` each, as can any `LEONIDA_*`. Saves, cache, logs and the Wine prefix are in
 the same folder. It looks first whether Wine, D3DMetal, Microsoft's `d3dcompiler_47.dll`, the game and the program are there and names all that is not (`mandy.sh check` does only
 that). `tools/macos/make-app.sh --program "/path/to/the folder with leonida.exe"` makes `target/macos/Mandy.app` of it, for a double click: it asks once where the game is and says
-in a window what is missing. It is for the Mac it was made on. A first start makes `render.pack`, some six minutes; a small window (`tools/macos/progress.js`) says how far it is until the game has one.
+in a window what is missing. It is for the Mac it was made on. Where there is no `settings.ini` yet, a start writes one for the picture (`data/7952987A`; the menu, F1, changes it, which no variable would let it): 2560x1440 made by
+MetalFX of 1280x720, one generated picture to a frame, over the whole screen. It also tells Wine once to use the screen's own pixels (`RetinaMode`): else it draws for a screen of half the
+size each way. A first start makes `render.pack`, some six minutes; a small window (`tools/macos/progress.js`) says how far it is until the game has one.
 `tools/macos/tests` tests all three with a made-up Wine.
 
 ## What is other there
@@ -104,6 +106,23 @@ Measured on the Mac above unless it says otherwise.
   programs, which D3DMetal is said to get wrong, the pack has none of.
 * Some tests cannot pass there: Wine has no software device (WARP), tells no thread's cycles, and gives memory below the engine's own offsets, over which
   sums in the tests run past the end in a debug build.
+
+## How large the picture may be
+
+Measured on 28 December 2026 on the Mac above, by day, with rays and one picture generated to a frame by MVFG; one run each (what `mandy.sh` begins with: two), 25 s in a street and 25 s where much is to be seen. Frames a second of the engine:
+
+| console | drawn at | shown at | street | much to be seen |
+|---|---|---|---|---|
+| Series S | 960x544 | 1920x1080 | 30.0 | 30.0 |
+| Series S | 1280x720 | 1920x1080 | 29.4 | 30.0 |
+| Series S | 1280x720 | 2560x1440, whole screen | 28.6, 27.7 | 30.0, 30.0 |
+| Series S | 1704x960 | 2560x1440 | 24.0 | 30.0 |
+| Series X | 1280x720 | 1920x1080 | 29.2 | 30.0 |
+| Series X | 1280x720 | 2560x1440 | 27.4 | 30.0 |
+| Series X | 1280x720 | 2560x1440, whole screen | 26.1 | 30.0 |
+| Series X | 1488x832 | 2560x1440 | 25.9 | 30.0 |
+
+To the eye Series S and Series X are nearly the same there. Not measured: other Macs.
 
 ## When the card gives up
 
