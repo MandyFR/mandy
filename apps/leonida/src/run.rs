@@ -239,6 +239,7 @@ pub fn run(
     crate::reset_pass::install(&hash, image.base());
     crate::first_move::install(&hash, image.base());
     crate::broken_halves::install(&hash, image.base());
+    crate::missing_part::install(&hash, image.base());
     crate::script_end::install(&hash, image.base());
     crate::script_rate::install(&hash, image.base());
     crate::record_sets::install(&hash, image.base());

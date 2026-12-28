@@ -44,6 +44,7 @@ mod late_unsubscribe;
 mod launcher_contract;
 mod list_search;
 mod mips;
+mod missing_part;
 mod mod_files;
 mod mods;
 mod native;
