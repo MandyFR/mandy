@@ -1392,3 +1392,5 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 `crates/leonida-native-pc/src/system/aim.rs` (`stands`, `taken`, `beginning`), `src/render/strayed.rs` (`others_hold`)
 
 - From Yotikz (Kosko4578, `206b4a4`, `d879c11`, GPL-3.0-or-later).
+- **What a card short of memory keeps in reserve, and what goes beside it** (`leonida-native-pc` `render/space.rs`, `card.rs`): Tequila (`05539adb`, `b78fddeb`, up to
+  `7a1051a2`, GPL-3.0-or-later): buffers beside a card of 8 GB, a smaller reserve there, a margin before the card counts as well off again, and the first heaps ahead.
