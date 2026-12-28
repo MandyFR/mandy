@@ -440,6 +440,8 @@ pub struct Enough {
     pub kind: String,
     /// The processor writes its memory in place (Resizable BAR).
     pub in_place: bool,
+    /// The cards that came before it, the chosen one among them, each with what it lacks.
+    pub passed: Vec<String>,
 }
 
 /// The card this renderer would draw with, or what each of this PC's lacks. Nothing stays of the devices it asks.
@@ -461,7 +463,7 @@ pub fn enough() -> Result<Enough, String> {
             // SAFETY: a plain query with the structure it is for.
             let lanes = unsafe { asked::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>(&device, D3D12_FEATURE_D3D12_OPTIONS1) }.WaveLaneCountMax;
             let kind = kind_of(said.VendorId, said.DeviceId, lanes, can.rays >= D3D12_RAYTRACING_TIER_1_1.0);
-            return Ok(Enough { name, memory: said.DedicatedVideoMemory as u64, kind, in_place: can.in_place });
+            return Ok(Enough { name, memory: said.DedicatedVideoMemory as u64, kind, in_place: can.in_place, passed: refused });
         }
         refused.push(format!("{name} does not have {}", lacks.join(", ")));
     }
