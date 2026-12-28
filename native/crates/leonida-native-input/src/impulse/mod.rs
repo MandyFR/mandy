@@ -8,7 +8,8 @@
 //!
 //! A passenger feels the last alone: the triggers are not the pedals then. What has no gearbox (a bicycle, a boat, an aircraft) shifts none.
 //!
-//! The four motors go out through Windows.Gaming.Input every 12 ms while exactly one Xbox pad is there; otherwise the grips stay with whoever
+//! The four motors go out through Windows.Gaming.Input while exactly one Xbox pad is there, looked at every 12 ms and told when they change (a
+//! wireless pad has little room for more), and four times a second while they turn; otherwise the grips stay with whoever
 //! reads the pads ([`crate::pads`]). Bluetooth pads may not show Windows their trigger motors. What the vehicle does is read by the program
 //! around us, on the game's script thread ([`vehicle`]).
 //!
@@ -30,6 +31,12 @@ mod wheels;
 /// The output period (about 80 Hz) and how often the pad is looked for.
 const OUTPUT: Duration = Duration::from_millis(12);
 const LOOK_FOR_PAD: Duration = Duration::from_secs(2);
+/// Levels that stay as they are go out again after so long, should the pad have missed them; motors that rest are told so a few times and then left
+/// alone.
+const AGAIN: Duration = Duration::from_millis(250);
+const RESTS_TOLD: u32 = 4;
+/// Two reports to the pad are at least so far apart: a pad over Bluetooth takes no eighty a second.
+const REPORTS_APART: Duration = Duration::from_millis(20);
 /// The vehicle's levels end when none came for so long: the game's scripts stand still.
 const STALE_MS: u64 = 250;
 /// Readings closer than this are one: the game runs its scripts in several parts a frame.
@@ -199,24 +206,43 @@ pub(crate) fn start() {
 fn output() {
     let mut pad: Option<Gamepad> = None;
     let mut looked: Option<Instant> = None;
+    let mut told: Option<Told> = None;
+    let mut refused = false;
     while !OVER.load(Ordering::Acquire) {
         std::thread::sleep(if pad.is_some() { OUTPUT } else { LOOK_FOR_PAD / 4 });
         if looked.is_none_or(|at| at.elapsed() >= LOOK_FOR_PAD) {
             looked = Some(Instant::now());
             let found = find_pad();
             match (&pad, &found) {
-                (None, Some(_)) => tracing::info!("impulse triggers: an Xbox pad's trigger motors are ours (Windows.Gaming.Input)"),
+                (None, Some(new)) => {
+                    // (Its motors may be heard by cable and not without one: the log has to tell which.)
+                    let by = new.IsWireless().map_or("it does not say how it is connected", |without| if without { "without a cable" } else { "by cable" });
+                    tracing::info!("impulse triggers: an Xbox pad's trigger motors are ours (Windows.Gaming.Input), {by}");
+                }
                 (Some(old), None) => {
                     let _ = old.SetVibration(GamepadVibration::default());
                     tracing::info!("impulse triggers: no single Xbox pad any more");
                 }
                 _ => {}
             }
+            if pad.is_none() || found.is_none() {
+                told = None;
+            }
             pad = found;
             DRIVING.store(pad.is_some(), Ordering::Release);
         }
         if let Some(pad) = &pad {
-            let _ = pad.SetVibration(levels(now_ms()));
+            let (next, now) = (levels(now_ms()), Instant::now());
+            let steps = steps(&next);
+            if Told::is_due(told.as_ref(), steps, now) {
+                told = Some(Told::next(told.as_ref(), steps, now));
+                if let Err(why) = pad.SetVibration(next)
+                    && !refused
+                {
+                    refused = true;
+                    tracing::warn!(%why, "impulse triggers: Windows refused to turn the pad's motors (said once)");
+                }
+            }
         }
     }
     // The end: this thread told the pad last, so it says the last word.
@@ -224,6 +250,35 @@ fn output() {
         let _ = pad.SetVibration(GamepadVibration::default());
     }
     DRIVING.store(false, Ordering::Release);
+}
+
+/// What the pad was told last, when, and how often in a row.
+#[derive(Clone, Copy)]
+struct Told {
+    steps: [u8; 4],
+    at: Instant,
+    times: u32,
+}
+
+impl Told {
+    fn is_due(last: Option<&Told>, steps: [u8; 4], now: Instant) -> bool {
+        let Some(last) = last else { return true };
+        let since = now.duration_since(last.at);
+        if last.steps != steps {
+            return since >= REPORTS_APART;
+        }
+        since >= AGAIN && (steps != [0; 4] || last.times < RESTS_TOLD)
+    }
+
+    fn next(last: Option<&Told>, steps: [u8; 4], now: Instant) -> Told {
+        let times = last.filter(|last| last.steps == steps).map_or(1, |last| last.times + 1);
+        Told { steps, at: now, times }
+    }
+}
+
+/// The levels as a pad tells them apart: in hundredths, and nothing only when it is nothing.
+fn steps(levels: &GamepadVibration) -> [u8; 4] {
+    [levels.LeftMotor, levels.RightMotor, levels.LeftTrigger, levels.RightTrigger].map(|level| (level.clamp(0.0, 1.0) * 100.0).ceil() as u8)
 }
 
 /// The motors now. The triggers rest while something of ours has the pad, and with the game's own strength at zero, as the grips do.
@@ -833,6 +888,39 @@ mod tests {
         assert_eq!(peak_without(Some(Source::Traction), &spin), (0.0, 0.0));
         assert_eq!(peak_without(Some(Source::Traction), &slide), (0.0, 0.0));
         assert_eq!(peak_without(Some(Source::Braking), &lock), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_pad_is_told_of_what_it_can_tell_apart() {
+        let all = |level: f64| steps(&GamepadVibration { LeftMotor: level, RightMotor: level, LeftTrigger: level, RightTrigger: level });
+        assert_eq!((all(0.0), all(1.0), all(2.0)), ([0; 4], [100; 4], [100; 4]));
+        assert_eq!(all(0.503), all(0.506), "too little to feel");
+        assert_ne!(all(0.001), all(0.0), "a motor that is to rest rests at once");
+        let one = GamepadVibration { LeftMotor: 0.1, RightMotor: 0.2, LeftTrigger: 0.3, RightTrigger: 0.4 };
+        assert!(steps(&one).windows(2).all(|two| two[0] < two[1]), "each motor in its place");
+    }
+
+    #[test]
+    fn a_resting_pad_is_left_alone_and_no_pad_is_told_too_often() {
+        // Ten seconds of the loop, a look every 12 ms.
+        let reports = |levels: &dyn Fn(u64) -> [u8; 4]| {
+            let from = Instant::now();
+            let (mut told, mut sent) = (None, Vec::new());
+            for ms in (0..10_000).step_by(12) {
+                let (steps, now) = (levels(ms), from + Duration::from_millis(ms));
+                if Told::is_due(told.as_ref(), steps, now) {
+                    told = Some(Told::next(told.as_ref(), steps, now));
+                    sent.push((ms, steps));
+                }
+            }
+            sent
+        };
+        assert_eq!(reports(&|_| [0; 4]).len(), RESTS_TOLD as usize);
+        assert!((38..=40).contains(&reports(&|_| [50; 4]).len()), "four a second while they turn alike");
+        let changing = reports(&|ms| [1 + (ms / 12 % 90) as u8; 4]);
+        assert!(changing.len() <= 500 && changing.windows(2).all(|two| two[1].0 - two[0].0 >= 20));
+        let stops = reports(&|ms| if ms < 996 { [50; 4] } else { [0; 4] });
+        assert!(stops.iter().any(|&(ms, steps)| steps == [0; 4] && ms <= 1_020), "rests within a moment");
     }
 
     #[test]

@@ -991,6 +991,19 @@ impl Shader {
         }
     }
 
+    /// Barycentrics nobody reads any more are not asked for: a card without them (Intel's Arc A series) refuses every program that names them.
+    /// (NVIDIA's and AMD's take such a program, and keep what their driver made of it: [`super::set_host_sparing_barycentrics`].)
+    fn forget_barycentrics(&mut self) {
+        let (read, at_corners) = self.m.inputs_read();
+        // (An element is called by its place, so only the last ones can go. The lowering puts its own there.)
+        while self.inputs.last().is_some_and(|e| e.kind == 28) && !read.iter().any(|&id| id as usize >= self.inputs.len() - 1) {
+            self.inputs.pop();
+        }
+        if !at_corners && !self.inputs.iter().any(|e| e.kind == 28) {
+            self.flags &= !flags::BARYCENTRICS;
+        }
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         if self.read_alone {
@@ -1083,6 +1096,9 @@ impl Shader {
                 if !used {
                     self.flags &= !flag;
                 }
+            }
+            if self.pixel && self.flags & flags::BARYCENTRICS != 0 && super::host_sparing_barycentrics() {
+                self.forget_barycentrics();
             }
         }
         let mut resources = None;
@@ -1534,7 +1550,9 @@ impl Shader {
             inputs: &self.inputs,
             outputs: &self.outputs,
             prims: &self.prims,
-            mesh: self.mesh.map(|m| (m, self.lds_dwords * 4)),
+            // The shared memory the module names: a program told of some that it never touches names none, and the validator holds the
+            // two against each other.
+            mesh: self.mesh.map(|m| (m, if self.lds.is_some() { self.lds_dwords * 4 } else { 0 })),
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.host_threads().unwrap_or_default(),
@@ -1672,6 +1690,34 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    /// Barycentrics that are read stay asked for; those nobody reads do not, nor their mark in the container. What stands before them keeps its place.
+    #[test]
+    fn barycentrics_nobody_reads_are_not_asked_for() {
+        let shader = |reads: bool| {
+            let mut s = Shader::new(true);
+            let element = |name: &str, kind: u8, row| SigElement { name: name.into(), index: 0, kind, comp: 9, interp: 2, row, col: 0, cols: 3, usage: 1, half: false };
+            s.inputs = vec![element("TEXCOORD", 0, Some(0)), element("SV_Barycentrics", 28, None)];
+            s.flags |= flags::BARYCENTRICS;
+            let (entry, f32t) = (s.entry, s.t.f32);
+            let load = |s: &mut Shader, id: u32| {
+                let undef = s.m.undef(s.t.i32);
+                let args = [s.m.i32(id), s.m.i32(0), s.m.i8(0), undef];
+                s.op(entry, "loadInput.f32", Attr::ReadNone, f32t, 4, &args)
+            };
+            load(&mut s, 0);
+            if reads {
+                load(&mut s, 1);
+            }
+            s
+        };
+        let mut read = shader(true);
+        read.forget_barycentrics();
+        assert!(read.inputs.len() == 2 && read.flags & flags::BARYCENTRICS != 0);
+        let mut unread = shader(false);
+        unread.forget_barycentrics();
+        assert_eq!((unread.inputs.len(), unread.inputs[0].kind, unread.flags & flags::BARYCENTRICS), (1, 0, 0));
     }
 
     #[test]

@@ -572,8 +572,8 @@ pub(super) fn follow_grips() {
     GRIPS.store(wanted && leonida_native_grips::has_pad(), Ordering::Release);
 }
 
-/// Whether a DualSense is there and the pad in use: the Steam Controller beside it lies still.
-pub(super) fn grips_aside() -> bool {
+/// Whether a DualSense is there and the pad in use: a Steam Controller beside it lies still then.
+pub(super) fn dualsense_in_use() -> bool {
     !LOST.load(Ordering::Relaxed) && super::pad::playstation_in_use()
 }
 
@@ -837,7 +837,7 @@ unsafe fn take(group: usize, feedback: super::Feedback) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        if GRIPS.load(Ordering::Relaxed) && !grips_aside() && feedback.allows() && super::frame::focused() {
+        if GRIPS.load(Ordering::Relaxed) && !dualsense_in_use() && feedback.allows() && super::frame::focused() {
             leonida_native_grips::push(left, right, super::vibration::haptics_scale());
         }
         if ACTIVE.load(Ordering::Relaxed)

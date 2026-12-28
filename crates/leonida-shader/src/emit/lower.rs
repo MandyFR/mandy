@@ -622,6 +622,9 @@ struct Lower<'a> {
     /// While there, the dwords an instruction makes go here and to no register
     /// ([`Self::constant_at`]).
     taken: Option<Vec<V>>,
+    /// The limit lifted in this program ([`super::lifted_limits`]), and what its compare found.
+    lifted_limit: Option<super::lifted_limits::Lifted>,
+    within_limit: Option<V>,
     // option-only: end
     s: Shader,
     x: &'a Parts<'a>,
@@ -4994,6 +4997,8 @@ impl<'a> Lower<'a> {
             // option-only: begin
             reflections: raw_reflections::Changes::of_this_program(),
             taken: None,
+            lifted_limit: super::lifted_limits::of_this_program(p),
+            within_limit: None,
             // option-only: end
             s,
             x,
@@ -16075,10 +16080,28 @@ impl<'a> Lower<'a> {
         };
         // option-only: begin
         let r = self.reflections_compare(inst, r)?;
+        let r = self.lift_limit(inst, r);
         // option-only: end
         self.lane_bits_for(inst, r);
         Ok(())
     }
+    // option-only: begin
+
+    /// The result `r` of the compare `inst`, or what the program's lifted limit makes of it: true for the limit's own
+    /// compare, and for one behind it the fixed result where the limit did not hold.
+    fn lift_limit(&mut self, inst: &Inst, r: V) -> V {
+        let Some(lifted) = self.lifted_limit else { return r };
+        let at = inst.machine.offset;
+        if at == lifted.limit {
+            self.within_limit = Some(r);
+            return self.s.m.bool(true);
+        }
+        let over = lifted.over.iter().find(|e| e.0 == at);
+        let (Some(&(_, over)), Some(within)) = (over, self.within_limit) else { return r };
+        let over = self.s.m.bool(over);
+        self.s.m.select(self.cur, within, r, over)
+    }
+    // option-only: end
 
     fn lane(&mut self, inst: &Inst, value: Option<bool>) {
         let b = self.s.m.bool(value == Some(true));

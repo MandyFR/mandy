@@ -1,7 +1,7 @@
 //! Which symbols the game's button prompts show: the caps of the keys, a PlayStation pad's, a Nintendo pad's, or the game's own.
 //!
-//! `LEONIDA_NATIVE_PROMPTS` says it (`auto`, `keys`, `playstation`, `nintendo`, `xbox`), else `Prompts` in `bindings.ini`. With `auto` they follow
-//! the device the player used last, from one load of the pictures to the next.
+//! `LEONIDA_NATIVE_PROMPTS` says it (`auto`, `nomouse`, `keys`, `playstation`, `nintendo`, `xbox`), else `Prompts` in `bindings.ini`. With `auto` they follow
+//! the device the player used last, from one load of the pictures to the next; with `nomouse` too, but the mouse does not count.
 
 use leonida_native_game::prompts::Style;
 use leonida_native_game::prompts::hook::{self, Pick};
@@ -9,13 +9,15 @@ use leonida_native_loader::LoadedImage;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_CHAR, MapVirtualKeyW};
 
 use crate::mnk::{self, PromptMode};
-use crate::pad::{LastInput, last_input};
+use crate::pad::{LastInput, last_input, last_input_but_mouse};
 use crate::{BUILD, pads, playstation};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Choice {
     /// By the device used last.
     Auto,
+    /// The same, but the mouse does not count.
+    NoMouse,
     Always(Style),
     /// The game's own pictures.
     Own,
@@ -29,8 +31,10 @@ fn choice(asked: Option<&str>, setting: impl FnOnce() -> PromptMode) -> Choice {
         Some("nintendo" | "switch" | "switch-pro") => Choice::Always(Style::Nintendo),
         Some("keys" | "keycaps" | "keyboard" | "kb") => Choice::Always(Style::KeyCaps),
         Some("auto") => Choice::Auto,
+        Some("nomouse") => Choice::NoMouse,
         _ => match setting() {
             PromptMode::Auto => Choice::Auto,
+            PromptMode::NoMouse => Choice::NoMouse,
             PromptMode::Keys => Choice::Always(Style::KeyCaps),
             PromptMode::PlayStation => Choice::Always(Style::PlayStation),
             PromptMode::Nintendo => Choice::Always(Style::Nintendo),
@@ -70,14 +74,16 @@ pub(crate) unsafe fn install(image: &LoadedImage) {
         leonida_native_game::prompts::use_printed_signs(|key| unsafe { MapVirtualKeyW(key.into(), MAPVK_VK_TO_CHAR) });
     }
     let asked = std::env::var("LEONIDA_NATIVE_PROMPTS").ok();
-    let (styles, pick): (_, Pick) = match choice(asked.as_deref(), mnk::prompt_mode) {
+    let chosen = choice(asked.as_deref(), mnk::prompt_mode);
+    let last = if chosen == Choice::NoMouse { last_input_but_mouse } else { last_input };
+    let (styles, pick): (_, Pick) = match chosen {
         Choice::Own => return,
         Choice::Always(style) => (vec![style], Box::new(move || Some(style))),
-        Choice::Auto => (
+        Choice::Auto | Choice::NoMouse => (
             vec![Style::KeyCaps, Style::PlayStation, Style::Nintendo],
-            Box::new(|| {
+            Box::new(move || {
                 style(
-                    last_input(),
+                    last(),
                     playstation::present(),
                     pads::nintendo_present(),
                     pads::connected(),
@@ -106,6 +112,7 @@ mod tests {
         let choice = |asked, setting| choice(asked, || setting);
         for (asked, wanted) in [
             (" Auto ", Choice::Auto),
+            ("NoMouse", Choice::NoMouse),
             ("keys", Choice::Always(Style::KeyCaps)),
             ("PS", Choice::Always(Style::PlayStation)),
             ("Nintendo", Choice::Always(Style::Nintendo)),
@@ -117,6 +124,7 @@ mod tests {
         }
         for asked in [None, Some(""), Some("unknown")] {
             assert_eq!(choice(asked, PromptMode::Auto), Choice::Auto);
+            assert_eq!(choice(asked, PromptMode::NoMouse), Choice::NoMouse);
             assert_eq!(choice(asked, PromptMode::Keys), Choice::Always(Style::KeyCaps));
             assert_eq!(choice(asked, PromptMode::PlayStation), Choice::Always(Style::PlayStation));
             assert_eq!(choice(asked, PromptMode::Nintendo), Choice::Always(Style::Nintendo));

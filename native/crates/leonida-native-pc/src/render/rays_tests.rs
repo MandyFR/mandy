@@ -10,6 +10,25 @@ fn rays() -> Option<(Gpu, Rays)> {
 }
 
 #[test]
+fn nothing_of_the_engines_can_lie_at_a_structures_number() {
+    let Some((gpu, r)) = rays() else { return };
+    let at = r.structures.va;
+    assert!(at >= ENGINES || (r._numbers.is_some() && Numbers::keep(at + SPAN / 2, 1 << 16).is_none()), "{at:#x}");
+    // Where something lies already another place is found.
+    let mapper = crate::render::mapper::Mapper::new(&gpu.device).unwrap();
+    let mut taken = None;
+    let (field, _numbers) = apart(|| {
+        let field = Field::new(&gpu.device, &mapper, SPAN, false)?;
+        if taken.is_none() && field.va < ENGINES {
+            taken = Some((field.va, Numbers::keep(field.va + SPAN / 2, 1 << 16)));
+        }
+        Ok(field)
+    })
+    .unwrap();
+    assert!(taken.is_none_or(|(first, _)| first != field.va));
+}
+
+#[test]
 fn memory_goes_to_who_gives_it_back() {
     let Some((gpu, r)) = rays() else { return };
     let quiet = r.structures.bytes().0;
@@ -29,7 +48,9 @@ fn memory_goes_to_who_gives_it_back() {
     assert_eq!(r.at(stretch), None);
     assert!(r.piece(stretch, 4096) && r.piece(stretch + 8192, 256) && !r.piece(0x7000, 16));
     assert_eq!(r.at(stretch + 8192), Some((256, None)));
+    assert!(r.whereabouts(stretch + 8192 + 128).ends_with("128 bytes into one of 256") && r.whereabouts(stretch + 65536 - 256).contains("dealt out to nobody"));
     assert!(!r.given_back(stretch + 8192, ""), "the engine's books have to hear of it");
+    assert!(r.whereabouts(stretch + 8192).ends_with("given back 0 frames ago"));
     assert_eq!(r.at(stretch + 8192), None);
     assert!(r.piece(stretch + 8192, 512));
     assert!(!r.given_back(stretch, ""), "its first piece");
@@ -300,4 +321,9 @@ fn a_card_without_rays_has_room_for_what_nobody_builds() {
     }
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+#[test]
+fn a_variable_goes_before_what_the_card_wants() {
+    assert_eq!([Some("1"), Some(" 0 "), Some("x"), None].map(|v| (said(v, true), said(v, false))), [(true, true), (false, false), (true, false), (true, false)]);
 }

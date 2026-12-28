@@ -151,13 +151,16 @@ pub(super) extern "system" fn folder(size: usize, buffer: *mut u8, used: *mut us
     put_text(&as_the_engine_takes_it(&game().storage), size, buffer, used)
 }
 
-/// A folder of this machine for the engine. It has drives of its own, `g:`, `t:` and `R:`, and tells small letters from capitals: the player's have the
-/// other kind.
+/// A folder of this machine for the engine. It has drives of its own, `g:`, `t:` and `R:`, in small letters or capitals. What begins with `g:` it hands to
+/// its device for the game's files, which cannot list a folder (it looks for a file that names what is in it). So a folder on a drive of the player's with
+/// one of these letters is spelled as Windows has it in full, and then it is a file like any other ([`super::files`] takes that start off again).
 fn as_the_engine_takes_it(folder: &Path) -> String {
     let mut folder = format!("{}\\", folder.to_string_lossy().replace('/', "\\").trim_end_matches('\\'));
     if folder.as_bytes().get(1) == Some(&b':') {
-        let letter = folder[..1].to_ascii_uppercase();
-        folder.replace_range(..1, if letter == "R" { "r" } else { &letter });
+        folder[..1].make_ascii_uppercase();
+        if folder.starts_with(['G', 'T', 'R']) {
+            folder.insert_str(0, r"\\?\");
+        }
     }
     folder
 }
@@ -318,9 +321,9 @@ mod tests {
     #[test]
     fn a_drive_of_the_players_is_none_of_the_engines() {
         let taken = |folder: &str| as_the_engine_takes_it(Path::new(folder));
-        assert_eq!(taken(r"g:\Mandy\storage"), r"G:\Mandy\storage\");
-        assert_eq!(taken("t:/Mandy/storage/"), r"T:\Mandy\storage\");
-        assert_eq!(taken(r"R:\Mandy\storage"), r"r:\Mandy\storage\");
+        assert_eq!(taken(r"g:\Mandy\storage"), r"\\?\G:\Mandy\storage\");
+        assert_eq!(taken("t:/Mandy/storage/"), r"\\?\T:\Mandy\storage\");
+        assert_eq!(taken(r"R:\Mandy\storage"), r"\\?\R:\Mandy\storage\");
         assert_eq!(taken(r"C:\Users\Z\storage"), r"C:\Users\Z\storage\");
         assert_eq!(taken(r"\\nas\Mandy\storage"), r"\\nas\Mandy\storage\");
     }

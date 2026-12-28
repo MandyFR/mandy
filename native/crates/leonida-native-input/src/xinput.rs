@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, PoisonError, TryLockError};
 use std::time::Duration;
 
+use windows_sys::Win32::Foundation::{ERROR_DEVICE_NOT_CONNECTED, ERROR_SUCCESS};
 use windows_sys::Win32::UI::Input::XboxController::{
     XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK, XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT,
     XINPUT_GAMEPAD_DPAD_RIGHT, XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_LEFT_THUMB,
@@ -121,6 +122,9 @@ pub(crate) fn pressed() -> bool {
     (0..PADS).any(|place| CONNECTED[place].load(Relaxed) && ask(place).is_some_and(|pad| pad.pressed()))
 }
 
+/// Windows refused to turn a pad's motors (said once).
+static REFUSED: AtomicBool = AtomicBool::new(false);
+
 /// Turns the motors of the pad in a place, if there is one. This can take a while.
 pub(crate) fn rumble(place: usize, motors: Motors) {
     let _library = LIBRARY.lock().unwrap_or_else(PoisonError::into_inner);
@@ -129,8 +133,12 @@ pub(crate) fn rumble(place: usize, motors: Motors) {
     }
     let (low, high) = motors.speeds();
     let speeds = XINPUT_VIBRATION { wLeftMotorSpeed: low, wRightMotorSpeed: high };
-    // SAFETY: a valid vibration; for a pad that has just left it fails, and that is all.
-    unsafe { XInputSetState(place as u32, &speeds) };
+    // SAFETY: a valid vibration.
+    let error = unsafe { XInputSetState(place as u32, &speeds) };
+    // (A pad that has just left is no fault.)
+    if error != ERROR_SUCCESS && error != ERROR_DEVICE_NOT_CONNECTED && !REFUSED.swap(true, Relaxed) {
+        tracing::warn!(place, error, "pads: Windows refused to turn the pad's motors (said once)");
+    }
 }
 
 #[cfg(test)]

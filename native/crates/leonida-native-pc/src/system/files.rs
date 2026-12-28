@@ -70,7 +70,7 @@ fn spelled(path: &str) -> String {
 fn real(drives: &[Drive], kept: &str, spelled: &str) -> Vec<u16> {
     let bare = [r"\??\", r"\\?\", r"\?\"].iter().find_map(|start| spelled.strip_prefix(start)).unwrap_or(spelled);
     let drive = match bare.as_bytes() {
-        _ if is_kept(kept, bare) => None,
+        _ if is_kept(kept, bare) => return bare.encode_utf16().collect(),
         [letter, b':', ..] => drives.iter().find(|drive| drive.letter == letter.to_ascii_lowercase()),
         _ => None,
     };
@@ -538,6 +538,8 @@ extern "system" fn first_in(name: *const u16, out: *mut WIN32_FIND_DATAW) -> HAN
     // SAFETY: the engine's text.
     let path = unsafe { wide(name) };
     if !is_kept(kept(), &path) {
+        // (It says the same to the player when its saves or photos lie somewhere else than we think: the log names the place.)
+        said(format_args!("the folder {path} could not be listed: {why}"));
         // SAFETY: the engine may ask for it.
         unsafe { SetLastError(why.raw_os_error().unwrap_or_default() as u32) };
         return found;

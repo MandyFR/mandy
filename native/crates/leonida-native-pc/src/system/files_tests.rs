@@ -158,6 +158,9 @@ fn a_path_goes_to_its_drive() {
     // A drive of the player's may have the same letter: what the game keeps there is where it was told.
     assert_eq!(real(r"G:\Mandy\data\storage\settings/settings.xml"), r"G:\Mandy\data\storage\settings\settings.xml");
     assert_eq!(real(r"g:\mandy\data\STORAGE"), r"g:\mandy\data\STORAGE");
+    // (It is told of it with this start, or it would take the drive for its own.)
+    assert_eq!(real(r"\\?\G:\Mandy\data\storage\settings/settings.xml"), r"G:\Mandy\data\storage\settings\settings.xml");
+    assert_eq!(real(r"\\?\G:\Mandy\data\storage"), r"G:\Mandy\data\storage");
     assert_eq!(real(r"G:\Mandy\data\storages\x"), r"C:\a game\Mandy\data\storages\x");
     assert_eq!(real(r"G:\Mandy"), r"C:\a game\Mandy");
     // What is on none of them stays as it is.

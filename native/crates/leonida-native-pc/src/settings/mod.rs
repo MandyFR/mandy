@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use leonida_native_core::patience::Patience;
 use leonida_native_game::hooks::SettingsManager;
-use leonida_native_game::settings::{BLOCK_SIZE, Kind, Light, Ours, SETTINGS, ScreenEffect, Setting, Target, When, anothers_key, size, size_of};
+use leonida_native_game::settings::{BLOCK_SIZE, Kind, Light, Ours, SETTINGS, ScreenEffect, Setting, Target, When, anothers_key, short_size, size, size_of};
 
 use crate::engine;
 
@@ -169,6 +169,8 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         },
         Target::NeuralStrength(_) | Target::NeuralLocalTone if text.parse::<f64>().is_ok() => text.parse().ok().filter(|v| (0.0..=1.0).contains(v)),
         Target::HdrPaperWhite => text.parse().ok().filter(|v| (80.0..=500.0).contains(v)),
+        // (Those are no choices of the row: anything else goes by it, below.)
+        Target::OutputSize { .. } if short_size(text).is_some() => short_size(text),
         // (The usual engine's variable names the rules of its pacer; one of them is here.)
         Target::FramePacer if word == "steady" => Some(1.0),
         Target::DisplayMode => match word.as_str() {
@@ -306,10 +308,11 @@ pub fn load(path: PathBuf, mandys: &[(&'static str, &'static str)], turns_off: i
     let mut opts = options(&path, &file);
     follow(&mut opts, mandys);
     let turned_off = without_what_lost_the_card(&path, &mut opts, turns_off);
+    crate::render::crawl::beside(&path);
     // (Under Wine the record has nothing in it, and each draw takes four times as long.)
     if watched_start(&path) && !crate::panels::on_wine() {
         crate::render::watch_the_card();
-        tracing::info!("the card was lost lately: this start writes down what it is at, which costs a little speed (LEONIDA_NATIVE_D3D12_DRED=0: not)");
+        tracing::info!("the card was lost lately: this start alone writes down what it is at, and the card needs about a fifth longer for a frame; the next one is as fast as ever (LEONIDA_NATIVE_D3D12_DRED=0: not)");
     }
     let set = opts.iter().filter(|o| o.value().is_some());
     let (later, now): (Vec<_>, Vec<_>) = set.partition(|o| idle(o.def));
@@ -357,28 +360,28 @@ pub(crate) fn is_one(key: &str) -> bool {
     SETTINGS.iter().any(|d| d.key == key)
 }
 
-/// Beside the settings: how many starts are still to write down what the card is at.
+/// Beside the settings: the next start writes down what the card is at.
 fn watch(path: &Path) -> PathBuf {
     path.with_file_name("watch-the-card.txt")
 }
 
-/// The card's device is gone: the next starts write down what it is at. (The program ends now.)
-pub(crate) fn watch_next_starts() {
-    /// A card that is lost once in a while is not lost in the very next start.
-    const STARTS: &str = "3";
+/// The card's device is gone: the next start writes down what it is at. (The program ends now.)
+///
+/// One start alone: the card needs about a fifth more for a frame with it (four players' runs with it and without: 8 to 50 % more, 21 in the middle). It
+/// was three, and who had lost the card once had a slower game for as long, whatever was tried. A card that is lost again has the next one, too.
+pub(crate) fn watch_next_start() {
     let Some(path) = STATE.try_lock().ok().and_then(|s| s.as_ref().map(|s| watch(&s.path))) else { return };
-    if let Err(e) = std::fs::write(&path, STARTS) {
-        tracing::warn!("settings: the next starts do not know that the card was lost: {e}");
+    if let Err(e) = std::fs::write(&path, "1") {
+        tracing::warn!("settings: the next start does not know that the card was lost: {e}");
     }
 }
 
-/// Whether this start is one of those, and one less is to come.
+/// Whether this start is that one. (Versions before wrote how many were to come: that counts as one, too.)
 fn watched_start(path: &Path) -> bool {
     let path = watch(path);
     let Some(left) = std::fs::read_to_string(&path).ok().and_then(|text| text.trim().parse::<u32>().ok()) else { return false };
-    let kept = if left > 1 { std::fs::write(&path, (left - 1).to_string()) } else { std::fs::remove_file(&path) };
-    // (If the count can't go down, no start is one: it would never end.)
-    left > 0 && kept.is_ok()
+    // (If it can't go, no start is one: it would never end.)
+    std::fs::remove_file(&path).is_ok() && left > 0
 }
 
 /// Turns off what the last run lost the card with, in the file that has it too: which, and what to say of it.
@@ -430,6 +433,7 @@ fn tell(o: &Opt) {
         Target::NeuralScale => crate::render::neural::ask_scale(value.map(|v| v as f32)),
         Target::NeuralLocalTone => crate::render::neural::ask_local_tone(value.map(|v| v as f32)),
         Target::NeuralAutoMask => crate::render::neural::ask_auto_mask(value == Some(1.0)),
+        Target::NeuralKeepLights => crate::render::neural::ask_keep_lights(value == Some(1.0)),
         Target::FrameGeneration => crate::render::generate::ask(value.unwrap_or(0.0) as u32),
         Target::FrameGenerator => crate::render::generate::ask_generator(value.map(|v| v as u32)),
         Target::UnderScreen => crate::render::frames::keep_under_screen(value == Some(1.0)),
@@ -1346,6 +1350,9 @@ mod tests {
             ("color_tint", "gold", Some(50.0)),
             ("color_tint", "215", Some(215.0)),
             ("color_grain", "off", Some(0.0)),
+            ("resolution", "1440p", Some(size(2560, 1440))),
+            ("resolution", "4K", Some(size(3840, 2160))),
+            ("resolution", "1080x", None),
             ("hud_scale", "75%", Some(0.75)),
             ("hud_scale", "2", None),
             ("hud_placement", "Screen Edges", Some(1.0)),
@@ -1653,14 +1660,16 @@ mod tests {
     }
 
     #[test]
-    fn the_starts_after_a_lost_card_are_watched_and_then_no_more() {
+    fn the_start_after_a_lost_card_is_watched_and_then_no_more() {
         let at = std::env::temp_dir().join(format!("leonida-native-watch-{}", std::process::id()));
         std::fs::create_dir_all(&at).unwrap();
         let path = at.join("settings.ini");
         assert!(!watched_start(&path));
-        std::fs::write(watch(&path), "3").unwrap();
-        assert_eq!([(); 5].map(|_| watched_start(&path)), [true, true, true, false, false]);
-        assert!(!watch(&path).exists());
+        for left in ["1", "3"] {
+            std::fs::write(watch(&path), left).unwrap();
+            assert_eq!([(); 3].map(|_| watched_start(&path)), [true, false, false]);
+            assert!(!watch(&path).exists());
+        }
         std::fs::write(watch(&path), "what").unwrap();
         assert!(!watched_start(&path));
         std::fs::remove_dir_all(&at).unwrap();

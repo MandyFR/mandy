@@ -55,6 +55,8 @@ const HELD_MOST_MS: u128 = 20_000;
 const ARRIVE_M: f32 = 5.0;
 /// The engine's teleport not done in this long loses the go.
 const TELEPORT_WAIT_MS: u128 = 60_000;
+/// Once arrived, the player may slide or drift by less than this while the place loads; farther off, the game has put them somewhere else.
+const PUT_BACK_M: f32 = 25.0;
 /// A teleport that never began or ended away is asked again this often.
 const TELEPORT_RETRY_TICKS: u32 = 60;
 const FALL_MOST_MS: u128 = 30_000;
@@ -79,7 +81,7 @@ const CAMERA_TICKS: u32 = 5;
 const CAMERA_MOST_MS: u128 = 15_000;
 /// What a pad's left stick or W sets to walk forward: the joaat hashes of
 /// `INPUT_MOVE_UP_ONLY` (0 to 1) and `INPUT_MOVE_UD` (-1 is forward).
-const WALK: [(u32, f32); 2] = [(0x8FD0_15D8, 1.0), (0xFDA8_3190, -1.0)];
+pub(super) const WALK: [(u32, f32); 2] = [(0x8FD0_15D8, 1.0), (0xFDA8_3190, -1.0)];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Loaded {
@@ -193,13 +195,15 @@ pub(super) struct Go {
     again: bool,
     /// The camera was put behind the player (a go with a heading).
     turned: bool,
+    /// The game took the player away after they had arrived, and they were asked to the spot once more.
+    asked_back: bool,
     /// The player has the controls: nobody walks them or turns their camera.
     theirs: bool,
 }
 
 impl Go {
     pub(super) fn new(stop: Stop, ms: fn() -> u128) -> Go {
-        Go { stop, phase: Phase::Place, ms, load: None, again: false, turned: false, theirs: false }
+        Go { stop, phase: Phase::Place, ms, load: None, again: false, turned: false, asked_back: false, theirs: false }
     }
 
     fn label(&self) -> String {
@@ -411,6 +415,21 @@ impl Go {
 
     /// The place has loaded: waits until the picture is taken from there.
     fn following(&mut self, was: Camera, frame: u32, world: &dyn World) -> Option<Result<(), String>> {
+        // The first go after the save is loaded arrives, and while its place loads the game puts the player back where the save has them. The camera is
+        // by them there too. (Walked, they are off the spot by our own doing, and are placed again below.)
+        let p = world.coords(world.player());
+        let off = (p[0] - self.stop.x).hypot(p[1] - self.stop.y);
+        if !self.theirs && !was.walked && off > PUT_BACK_M {
+            if self.asked_back {
+                self.phase = Phase::Done;
+                return Some(Err(format!("go {}: the game put the player back twice, {off:.1} m from the target", self.stop.name)));
+            }
+            tracing::warn!("{} arrived, and the game put the player back at {}, {off:.1} m away; placing again, {}", self.label(), at(p), stamp(frame));
+            self.asked_back = true;
+            self.turned = false;
+            self.phase = Phase::Place;
+            return None;
+        }
         let there = |away: Option<f32>| {
             let away = away.map_or_else(|| "unknown".to_owned(), |m| format!("{m:.1} m away"));
             tracing::info!("{} there at {}, the camera {away}, {}", self.label(), at(world.coords(world.player())), stamp(frame));
@@ -632,6 +651,72 @@ mod tests {
         let (end, _) = run(&mut go, &world, 100, 1_000);
         assert_eq!(end, Some(Ok(())));
         assert_eq!((world.presses.get(), world.did.borrow().len()), (0, 1));
+    }
+
+    /// Ticks until the go ends, with the player taken to `to` at each of the ticks in `moved`.
+    fn run_taken_away(go: &mut Go, world: &Fake, moved: &[u32], to: [f32; 3], theirs: bool) -> Option<Result<(), String>> {
+        (0..1_000).find_map(|frame| {
+            TICK_MS.with(|c| c.set(u128::from(frame) * 100));
+            if moved.contains(&frame) {
+                world.at.set(to);
+            }
+            go.tick(frame, world, theirs)
+        })
+    }
+
+    /// Where the save has the player, far from the spot.
+    const SAVED: [f32; 3] = [2201.7, 1547.7, 30.0];
+
+    /// The first go after a save is loaded: the game puts the player back while the place loads, with the camera by them.
+    #[test]
+    fn a_player_put_back_after_arriving_is_placed_once_more() {
+        for heading in [None, Some(90.0)] {
+            let world = Fake::default();
+            world.camera.set(Some([0.0; 3]));
+            let mut go = Go::new(Stop { heading, ..stop(Height::Feet(3.0)) }, now);
+            assert_eq!(run_taken_away(&mut go, &world, &[10], SAVED, false), Some(Ok(())));
+            assert_eq!(world.at.get(), [100.0, 200.0, 3.0]);
+            assert_eq!(world.did.borrow().iter().filter(|did| did.starts_with("go ")).count(), 2);
+        }
+    }
+
+    #[test]
+    fn a_player_put_back_each_time_loses_the_go() {
+        let world = Fake::default();
+        let mut go = Go::new(stop(Height::Feet(3.0)), now);
+        let why = run_taken_away(&mut go, &world, &[10, 35], SAVED, false).and_then(Result::err).expect("lost");
+        assert!(why.starts_with("go a: the game put the player back twice, "), "{why}");
+    }
+
+    /// In the water, on a slope: they are where they were asked to be, nearly.
+    #[test]
+    fn a_player_who_drifts_while_the_place_loads_is_left_there() {
+        let world = Fake::default();
+        let mut go = Go::new(stop(Height::Feet(3.0)), now);
+        assert_eq!(run_taken_away(&mut go, &world, &[10], [110.0, 208.0, 1.0], false), Some(Ok(())));
+        assert_eq!((world.at.get(), world.did.borrow().len()), ([110.0, 208.0, 1.0], 1));
+    }
+
+    /// Walked farther than that until the camera follows, they are not taken for one the game put back: they return to the spot once, as ever.
+    #[test]
+    fn a_long_walk_for_the_camera_is_no_putting_back() {
+        TICK_MS.with(|c| c.set(0));
+        let world = Fake::default();
+        world.camera.set(Some([2201.7, 1547.7, 30.0]));
+        world.follows_after.set(280);
+        let mut go = Go::new(stop(Height::Feet(3.0)), now);
+        let (end, _) = run(&mut go, &world, 50, 2_000);
+        assert_eq!(end, Some(Ok(())));
+        assert_eq!((world.presses.get(), world.did.borrow().len()), (280, 2));
+        assert_eq!(world.at.get(), [100.0, 200.0, 3.0]);
+    }
+
+    #[test]
+    fn a_player_with_the_controls_goes_where_they_like() {
+        let world = Fake::default();
+        let mut go = Go::new(stop(Height::Feet(3.0)), now);
+        assert_eq!(run_taken_away(&mut go, &world, &[10], SAVED, true), Some(Ok(())));
+        assert_eq!((world.at.get(), world.did.borrow().len()), (SAVED, 1));
     }
 
     /// With a heading the camera is put behind the player, once, when the player stands on the spot for good.

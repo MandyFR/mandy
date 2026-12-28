@@ -535,6 +535,11 @@ impl Card for State {
         unsafe { self.r.space.written_back_whole(at, bytes) };
     }
 
+    fn copy_lasting(&self, at: usize, bytes: usize) {
+        // SAFETY: as above; persistent lasting-data pool may shadow-diff unchanged 64-byte lines.
+        unsafe { self.r.space.written_back_lasting(at, bytes) };
+    }
+
     /// The engine's processor is through with what the graphics queue waits for at the beginning of a frame: its count goes into a word.
     fn told(&self, count: u64) {
         // SAFETY: the engine's own variable: where the word is (0: nowhere yet).
@@ -1052,7 +1057,7 @@ impl State {
             tracing::info!("PC renderer: {}", self.stock.line());
             tracing::info!("PC renderer: {}", self.turns.line());
         }
-        for line in [crate::system::line(), crate::system::others(), crate::engine::order::line(), crate::engine::bones::line(), super::reflex::line(), super::lead::line(), super::tick::line(), super::warp::line(), super::streamline::line()].into_iter().flatten().chain(crate::engine::jobs::lines()) {
+        for line in [crate::system::line(), crate::system::others(), crate::engine::order::line(), crate::engine::bones::line(), crate::engine::object_room::line(), super::reflex::line(), super::lead::line(), super::tick::line(), super::warp::line(), super::streamline::line()].into_iter().flatten().chain(crate::engine::jobs::lines()) {
             tracing::info!("{line}");
         }
         if let Some(line) = super::work::line() {

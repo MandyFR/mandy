@@ -27,7 +27,7 @@ const KEEPS: [u8; 21] = {
 /// The program of this build is mapped at `base` and nothing of it runs yet.
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     // SAFETY: by contract; the bytes are compared.
-    unsafe { super::change(base, AT, &FREES, &KEEPS, "a shader that is drawn with") }
+    unsafe { super::mend(base, AT, &FREES, &KEEPS, "a shader that is drawn with") }
 }
 
 #[cfg(test)]

@@ -83,6 +83,7 @@ pub enum Target {
     NeuralScale,
     NeuralLocalTone,
     NeuralAutoMask,
+    NeuralKeepLights,
     /// The pictures frame generation makes to each of the title's frames
     /// (`leonida_native_gpu::dlssfg`): 0 none, 1 to 5.
     FrameGeneration,
@@ -214,6 +215,7 @@ impl Target {
             Target::NeuralScale => title::Target::NeuralScale.layer_default(),
             Target::NeuralLocalTone => title::Target::NeuralLocalTone.layer_default(),
             Target::NeuralAutoMask => title::Target::NeuralAutoMask.layer_default(),
+            Target::NeuralKeepLights => title::Target::NeuralKeepLights.layer_default(),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
@@ -277,6 +279,7 @@ impl Target {
             | Target::NeuralScale
             | Target::NeuralLocalTone
             | Target::NeuralAutoMask
+            | Target::NeuralKeepLights
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::UnderScreen
@@ -402,12 +405,27 @@ impl Light {
 /// [`Target::MipBias`]: by how much smaller than the output the scene is drawn for the upscaler, less one level; and without that level.
 pub const MIP_AUTO: f64 = 100.0;
 pub const MIP_AUTO_SOFT: f64 = 101.0;
+/// The same: nothing, not even what the engine itself adds for its upscaler ("off" leaves that as it is).
+pub const MIP_NONE: f64 = 102.0;
 
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
 /// width x 65536 + height. Both sides are below 65536, so the number is
 /// below 2^32 and an f64 holds it exactly; [`size_of`] gives the two back.
 pub const fn size(width: u32, height: u32) -> f64 {
     (width as u64 * 65536 + height as u64) as f64
+}
+
+/// The size a short name such as `1440p` means, as a number made by [`size`]: `LEONIDA_RESOLUTION` and the launcher have them.
+pub fn short_size(text: &str) -> Option<f64> {
+    let (w, h) = match text.trim().to_ascii_lowercase().as_str() {
+        "4k" | "2160p" => (3840, 2160),
+        "1440p" => (2560, 1440),
+        "1080p" => (1920, 1080),
+        "936p" => (1664, 936),
+        "720p" => (1280, 720),
+        _ => return None,
+    };
+    Some(size(w, h))
 }
 
 /// The width and the height of a number made by [`size`].
@@ -620,6 +638,7 @@ const MIP_BIASES: &[Choice] = &[
     c("off", 0.0),
     c("auto", MIP_AUTO),
     c("auto-soft", MIP_AUTO_SOFT),
+    c("0", MIP_NONE),
     c("-3", -3.0),
     c("-2.75", -2.75),
     c("-2.5", -2.5),
@@ -966,6 +985,7 @@ pub const SETTINGS: &[Setting] = &[
     usual("neural_level", Target::NeuralLevel, When::Now),
     usual("neural_scale", Target::NeuralScale, When::Now),
     usual("neural_auto_mask", Target::NeuralAutoMask, When::Now),
+    usual("neural_keep_lights", Target::NeuralKeepLights, When::Now),
     Setting {
         key: "hud_placement",
         page: Page::Picture,
@@ -1767,7 +1787,7 @@ pub const SETTINGS: &[Setting] = &[
         "Aspect ratio",
         "The shape of the picture at a Resolution of 2560x1440, with as many lines: 21:9 is 3440x1440.",
         Ours::AspectRatio,
-        &[c("16:9", 0.0), c("16:10", 1.0), c("21:9", 2.0), c("32:9", 3.0), c("4:3", 4.0)],
+        &[c("16:9", 0.0), c("16:10", 1.0), c("21:9", 2.0), c("32:9", 3.0), c("4:3", 4.0), c("3:2", 5.0)],
         When::Start("the title makes its window and back buffers at this size once, at start"),
         Some("LEONIDA_NATIVE_ASPECT"),
     ),

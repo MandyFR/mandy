@@ -705,7 +705,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             // Returning false here would release both ordering locks. A
             // signal could pass us or another call could take the owed copy.
             let (taken, order) = crate::list::detach(lists);
-            drop(host.execute_late_group(taken, order, queue, [0; 2], submitted));
+            drop(host.execute_late_group(taken, order, queue, [0; 2], submitted, false, None));
             return true;
         }
         Cuts::Split(bounds) => bounds,
@@ -739,7 +739,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         } else {
             add(UNMATCHED, 1);
         }
-        drop(host.execute_late_group(taken, order, queue, [0; 2], submitted));
+        drop(host.execute_late_group(taken, order, queue, [0; 2], submitted, false, None));
         return true;
     }
     CALL.with(|c| {
@@ -764,7 +764,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             }
         });
         let (taken, order) = crate::list::detach(&lists[bounds[g]..bounds[g + 1]]);
-        submitted = host.execute_late_group(taken, order, queue, [0; 2], submitted);
+        submitted = host.execute_late_group(taken, order, queue, [0; 2], submitted, g + 1 < groups, None);
     }
     drop(submitted);
     let sends = CALL.with(|c| c.borrow_mut().as_mut().map(|call| std::mem::take(&mut call.sends))).unwrap_or_default();

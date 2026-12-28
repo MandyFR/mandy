@@ -128,9 +128,9 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use postfx::{Strips, postfx_asked, postfx_key, postfx_strip_flags, postfx_strips_for, with_postfx_strips};
 pub use sampler::StaticSampler;
-pub use lower::{with_agreed_branches, with_idle_lds_reads, with_own_turns, with_rooted, with_tables, with_typed_counts, with_unknown_rows,
+pub use lower::{with_agreed_branches, with_first_bits_of_nothing, with_idle_lds_reads, with_own_turns, with_rooted, with_tables, with_typed_counts, with_unknown_rows,
     host_amd, host_float_bits, host_nvidia, host_ray_queries, host_uses_wave32, set_host_amd, set_host_max_wave,
-    set_host_nvidia, set_host_ray_queries,
+    host_sparing_barycentrics, set_host_nvidia, set_host_ray_queries, set_host_sparing_barycentrics,
 };
 pub use lower::raw_rays::{has_raw_rays, with_raw_rays};
 pub use lower::reflection_color::raw_reflection_for;

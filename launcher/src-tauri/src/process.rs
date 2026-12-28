@@ -62,6 +62,8 @@ struct Status {
     mods: Vec<String>,
     /// PLAY only, set when it crashed: the mod whose code is among the calls it stopped in ([`mod_at_fault`]).
     mod_at_fault: Option<String>,
+    /// PLAY only, set when it crashed: the game's file whose copy did not finish (`diagnostics::cut_short`).
+    short_file: Option<String>,
     /// It ended on something the team can look into ([`Runner::crash`]): the interface offers to send a report.
     reportable: bool,
     /// What the game itself gave up with ([`last_words`]), for the interface to show before any general sentence.
@@ -104,6 +106,8 @@ pub(crate) enum CrashReason {
 
 /// The exit code Windows gives a program it closed for not responding.
 const NOT_RESPONDING: u32 = 0xCFFF_FFFF;
+/// What is said of it after a game of the native engine (`native.not_responding` in the interface).
+const NATIVE_NOT_RESPONDING: &str = "Windows closed the game because it had stopped responding (0xCFFFFFFF). The native engine is still being tried out: send the report, and go back to Classic to play meanwhile.";
 
 /// Sorts an exit code into a [`CrashReason`], the same way `diagnose_exit_code` words it; a Rust panic wins.
 pub(crate) fn crash_reason(code: Option<i32>, panicked: bool) -> CrashReason {
@@ -955,14 +959,34 @@ pub fn parse_fg_tools(stdout: &str) -> Option<serde_json::Value> {
         .find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok().filter(|v| v.is_object()))
 }
 
-/// Mandy's advanced options (`parse_advanced`): `NAME=value` pairs separated by `;` or new lines, each NAME a
+/// The options of one part of the advanced options: a space ahead of the next `LEONIDA_NAME=` parts two of them, as people write
+/// variables in a shell. A part whose value begins with a quote stays whole.
+fn apart(part: &str) -> Vec<&str> {
+    if part.split_once('=').is_some_and(|(_, value)| value.trim_start().starts_with(['"', '\''])) {
+        return vec![part];
+    }
+    let begins = |at: usize| {
+        part[..at].ends_with(char::is_whitespace)
+            && part[at..].split_once('=').is_some_and(|(name, _)| name.starts_with("LEONIDA_") && advanced_name(name))
+    };
+    let mut out = Vec::new();
+    let mut from = 0;
+    for (at, _) in part.match_indices("LEONIDA_").filter(|&(at, _)| at > 0 && begins(at)) {
+        out.push(part[from..at].trim_end());
+        from = at;
+    }
+    out.push(&part[from..]);
+    out
+}
+
+/// Mandy's advanced options (`parse_advanced`): `NAME=value` pairs separated by `;`, new lines or a space ([`apart`]), each NAME a
 /// LEONIDA_* variable (`LEONIDA_` then 1 to 64 of A-Z, 0-9, _). A value in matching quotes loses them; a value with a
 /// double quote or a NUL is not passed. Returns the pairs in order (a later one of the same name wins), and the
 /// parts that are not such a pair (shown, not passed).
 pub(crate) fn parse_advanced(text: &str) -> (Vec<(String, String)>, Vec<String>) {
     let mut values: Vec<(String, String)> = Vec::new();
     let mut wrong = Vec::new();
-    for part in text.split([';', '\r', '\n']) {
+    for part in text.split([';', '\r', '\n']).flat_map(apart) {
         let part = part.trim();
         if part.is_empty() {
             continue;
@@ -1924,6 +1948,7 @@ impl Runner {
                 played_secs: None,
                 mods: Vec::new(),
                 mod_at_fault: None,
+                short_file: None,
                 reportable: false,
                 said: None,
                 unmade_why: None,
@@ -2007,6 +2032,7 @@ impl Runner {
                 output.note(&note);
             }
             output.status.mod_at_fault = at_fault;
+            output.status.short_file = output.status.reportable.then(|| crate::diagnostics::cut_short(&config.paths.game_dir, &config.launch.advanced)).flatten().filter(|_| kind == Kind::Play);
             output.record_time(false);
             output.message(message);
             *active = Active::default();
@@ -2387,6 +2413,10 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
     for line in &report.fault {
         tail.push('\n');
         tail.push_str(line);
+    }
+    // (Compile only prepares the usual engine's shaders: no help to a game of the native one.)
+    if report.native.is_some() && crash_reason(report.code(), false) == CrashReason::NotResponding {
+        return NATIVE_NOT_RESPONDING.into();
     }
     let mut said = diagnose_exit_code(kind, report.code(), &tail, report.vendor);
     // (The message of a fast fail names no place of its own.)
@@ -2907,6 +2937,7 @@ mod tests {
             played_secs: None,
             mods: Vec::new(),
             mod_at_fault: None,
+            short_file: None,
             reportable: false,
             said: None,
             unmade_why: None,
@@ -3211,6 +3242,11 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         assert_eq!(parse_advanced("LEONIDA_X=\"quoted\"").0, vec![("LEONIDA_X".to_owned(), "quoted".to_owned())]);
         assert!(parse_advanced(&format!("LEONIDA_{}=1", "A".repeat(65))).0.is_empty());
         assert!(parse_advanced("").0.is_empty());
+        // Two on one line, as in a shell; a value with a space in it stays whole, and so does one in quotes.
+        let read = |text| parse_advanced(text).0.into_iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>();
+        assert_eq!(read("LEONIDA_A=b8e4 LEONIDA_B=1  LEONIDA_C=x"), ["LEONIDA_A=b8e4", "LEONIDA_B=1", "LEONIDA_C=x"]);
+        assert_eq!(read(r"LEONIDA_A=C:\My games\LEONIDA_B LEONIDA_C=1"), [r"LEONIDA_A=C:\My games\LEONIDA_B", "LEONIDA_C=1"]);
+        assert_eq!(read("LEONIDA_A='x LEONIDA_B=1'"), ["LEONIDA_A=x LEONIDA_B=1"]);
     }
 
     #[test]
@@ -3283,6 +3319,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 played_secs: None,
                 mods: Vec::new(),
                 mod_at_fault: None,
+                short_file: None,
                 reportable: false,
                 said: None,
                 unmade_why: None,
@@ -3317,6 +3354,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             played_secs: None,
             mods: Vec::new(),
             mod_at_fault: None,
+            short_file: None,
             reportable: false,
             said: None,
             unmade_why: None,
@@ -3768,6 +3806,15 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let crash = report.crash(Kind::Play).unwrap();
         assert_eq!(crash.in_driver().as_deref(), Some("nvwgf2umx.dll"));
         assert_eq!(crash, exited_like(&report).unwrap().by_native(true));
+        // Closed by Windows for not responding, it is not sent to Compile only, which is the usual engine's.
+        let hung = |native| {
+            let report = RunReport { native, ..exited(0xCFFF_FFFF) };
+            diagnose_exit(Kind::Play, &report, Path::new("nowhere"), Path::new("nowhere"))
+        };
+        assert_eq!(hung(Some(Some(0xCFFF_FFFF_u32 as i32))), NATIVE_NOT_RESPONDING);
+        // (Elsewhere a process ends with eight bits of its code, and nothing tells that it hung.)
+        #[cfg(windows)]
+        assert!(hung(None).contains("Compile only"));
     }
 
     fn exited_like(report: &RunReport) -> Option<Crash> {
@@ -5353,6 +5400,7 @@ mod run_end_and_precompile_lines {
             played_secs: None,
             mods: Vec::new(),
             mod_at_fault: None,
+            short_file: None,
             reportable: false,
             said: None,
             unmade_why: None,

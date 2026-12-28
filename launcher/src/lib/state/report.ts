@@ -1,4 +1,4 @@
-import type { BugReport } from '../backend/types'
+import type { BugReport, MyReport } from '../backend/types'
 
 /** The most the relay takes of it (tools/live-count, "Bug reports"; report.rs cuts there too). */
 export const MAX_SAID = 900
@@ -47,4 +47,9 @@ export function pieces(answer: string): Piece[] {
     else if (part) found.push({ kind: 'text', text: part })
   }
   return found
+}
+
+/** Whether the player can write back: to an answer, once, and not where it is fixed. That needs the key the report came with. */
+export function canWriteBack({ key, answer, back, state }: MyReport): boolean {
+  return key !== '' && answer !== '' && back === '' && state !== 'fixed'
 }

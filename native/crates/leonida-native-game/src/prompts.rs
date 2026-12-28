@@ -355,6 +355,18 @@ impl KeyCapLayout {
         Self::inverse(FOOT_SOURCES, FOOT_LOOK, |source| Some(destination(source)), &[])
     }
 
+    /// In the pilot's seat: `swapped` where the first keys of X and RB change places, `own_a` where the first key of A flies the aircraft, so that A
+    /// has the first one that is left (the one a car's A has beside the handbrake).
+    pub fn flying(swapped: bool, own_a: bool) -> Self {
+        let to = |from| match from {
+            6 if own_a => None,
+            7 if swapped => Some(11),
+            11 if swapped => Some(7),
+            other => swapped.then_some(other),
+        };
+        Self::inverse(FOOT_SOURCES, FOOT_LOOK, to, if own_a { &[6] } else { &[] })
+    }
+
     /// The input path supplies each *effective* destination, including
     /// handbrake suppression on boats and manual stick overrides.
     pub fn driving(destination: impl FnMut(u8) -> Option<u8>) -> Self {
@@ -1316,6 +1328,14 @@ mod tests {
         assert_eq!(foot.marker(9), 0, "LT's key now presses LB");
         let collision = KeyCapLayout::foot(|_| 6);
         assert_eq!(collision.marker(6), 1);
+        assert_eq!(KeyCapLayout::flying(false, false), KeyCapLayout::default());
+        assert_eq!(KeyCapLayout::flying(true, false), KeyCapLayout::foot(|from| match from { 7 => 11, 11 => 7, other => other }));
+        for swapped in [false, true] {
+            let air = KeyCapLayout::flying(swapped, true);
+            assert_eq!((air.driving_label(6), air.foot_label(6)), (Some(6), None), "what is left of A's keys");
+            assert_eq!([air.foot_label(7), air.foot_label(11)], if swapped { [Some(11), Some(7)] } else { [None; 2] });
+            assert!([5, 7, 10, 11].iter().all(|&from| air.marker(from) != 0));
+        }
         let last = KeyCapLayout::driving(|from| (from == 4).then_some(15));
         assert_eq!(last.driving_label(15), Some(4));
         assert_eq!(last.marker(15), foot.marker(4));

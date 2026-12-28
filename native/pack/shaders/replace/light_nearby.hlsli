@@ -8,9 +8,12 @@
 // for each point). Leaves have both all the time, for they move, are thin, and have probes on them that do the same. By day the sky lights
 // them evenly and nobody sees it; at night, by a few lamps, they flicker.
 //
-// Mandy's own, for the diffuse light alone. What the title finds in its four texels stays as the title has it but for leaves, which keep it for
-// `LEAVES_KEEP` frames; where it finds nothing, light of the frame before from a texel or two further on (`light_nearby`), else the mean of this
+// Mandy's own, for the diffuse light alone. Leaves keep what the title finds in its four texels for `LEAVES_KEEP` frames; where it finds nothing,
+// they take light of the frame before from a texel or two further on (`light_nearby`). All else, and leaves without any, take the mean of this
 // frame's round the point (`light_round`).
+//
+// Light from nearby is for leaves alone. The ground a wheel has just left finds some within those two texels only along the wheel's edge as it was,
+// and has none further in: with it a thin ring stood where the wheel had been.
 
 /// The kind of surface leaves are.
 static const uint LEAVES = 3u;

@@ -5,12 +5,14 @@
 
 mod advisor;
 mod agility;
+mod allocator;
 mod broken_halves;
 mod census;
 mod child_guard;
 mod constant_room;
 mod copyback;
 mod dark_edges;
+mod detail_points;
 mod draw_records;
 #[cfg(windows)]
 mod drawn_first;
@@ -51,6 +53,7 @@ mod occlusion_stats;
 mod out;
 mod phasesample;
 mod phone_exposure;
+mod photo_flash;
 mod pool_take;
 mod raw_reflections;
 mod pause_entry;
@@ -64,8 +67,10 @@ mod room;
 mod record_sets;
 mod run;
 mod script_end;
+mod script_rate;
 mod shader;
 mod slot_pools;
+mod spare_jobs;
 mod stream_speed;
 mod subrender;
 mod reset_pass;
@@ -78,6 +83,7 @@ mod warm;
 mod water_order;
 mod weather;
 mod wide;
+mod title_fixes;
 mod world_light;
 mod ziplogs;
 
@@ -88,8 +94,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[cfg(windows)]
 use leonida_gpu::nvprofile;
 
-/// The process's allocator: mimalloc v3 (3.3.2, as the `mimalloc` crate
-/// bundles it with its default features), whose per-thread heaps keep the
+/// The process's allocator: mimalloc v3 (3.7.3, as the `mimalloc` crate
+/// bundles it with its default features), told how to behave by
+/// [`allocator::settings`], whose per-thread heaps keep the
 /// translation workers and the recording threads from queueing on the
 /// system heap's locks. It replaces no `malloc`: only what goes through
 /// Rust's global allocator comes from mimalloc (ours, and the blocks
@@ -345,7 +352,7 @@ enum Command {
     #[cfg(windows)]
     #[command(visible_alias = "nvprofile")]
     NvProfile {
-        /// Set the heap to this many MiB (1024 or 2048) for leonida.exe, leonida_sm.exe and this exe's
+        /// Set the heap to this many MiB (1024 or 2048) for leonida.exe, leonida_sm.exe, the native engine and this exe's
         /// own name.
         #[arg(long, conflicts_with = "remove")]
         mb: Option<u32>,
@@ -357,7 +364,7 @@ enum Command {
         /// code 0), not (1), or no NVIDIA driver (2).
         #[arg(long, conflicts_with_all = ["mb", "remove"])]
         check: bool,
-        /// More exe names to set or show, besides leonida.exe, leonida_sm.exe and this exe's own name.
+        /// More exe names to set or show, besides leonida.exe, leonida_sm.exe, leonida-native-game.exe and this exe's own name.
         #[arg(long = "exe")]
         exes: Vec<String>,
     },
@@ -398,6 +405,7 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
+    allocator::settings();
     let cli = Cli::try_parse();
     // The title's 32-bit graphics heap needs 185 MB in one piece below 4 GB.
     // Keep its place before the log's thread, the mods, the title's images
@@ -492,6 +500,11 @@ fn main() -> Result<()> {
             #[cfg(windows)]
             let own = nvprofile::own_name();
             let host = execute.then(host_name::apply);
+            // The cards as they are: a tool may have one given as another from the first library on that brings it in, and
+            // `nvapi64.dll`, just below, is one.
+            if execute {
+                leonida_gpu::real_card::note();
+            }
             #[cfg(windows)]
             let heap = nvprofile::query_heap_mb(&own);
             #[cfg(not(windows))]
@@ -733,6 +746,15 @@ mod tests {
     }
 
     #[test]
+    fn the_cards_are_noted_before_anything_that_can_bring_a_tool_in() {
+        let source = include_str!("main.rs");
+        let run = &source[source.find("            let host = execute.then(host_name::apply);").unwrap()..];
+        let at = |text: &str| run.find(text).unwrap_or_else(|| panic!("{text}"));
+        let noted = at("leonida_gpu::real_card::note();");
+        assert!(noted < at("nvprofile::query_heap_mb(") && noted < at("mods::load_all("));
+    }
+
+    #[test]
     fn run_budgets_reject_zero_and_values_above_one_tib() {
         for option in ["--stream-budget", "--card-budget"] {
             for value in ["0", "1048577"] {
@@ -908,10 +930,10 @@ mod nv_profile_tests {
             let extra = extra.iter().map(|s| (*s).to_owned()).collect();
             nvprofile::exe_names(&with_own_name(own.to_owned(), extra))
         };
-        assert_eq!(names("leonida.exe", &[]), ["leonida.exe", "leonida_sm.exe"]);
+        assert_eq!(names("leonida.exe", &[]), ["leonida.exe", "leonida_sm.exe", "leonida-native-game.exe"]);
         assert_eq!(
             names("leonida.exe", &["game_scarlett_master.exe"]),
-            ["leonida.exe", "leonida_sm.exe", "game_scarlett_master.exe"]
+            ["leonida.exe", "leonida_sm.exe", "leonida-native-game.exe", "game_scarlett_master.exe"]
         );
         // A renamed runtime: the start reads the heap by this exe's own name (`query_heap_mb`).
         assert_eq!(
@@ -919,6 +941,7 @@ mod nv_profile_tests {
             [
                 "leonida.exe",
                 "leonida_sm.exe",
+                "leonida-native-game.exe",
                 "leonida-diag.exe",
                 "other.exe"
             ]
@@ -1024,7 +1047,7 @@ mod nv_profile_tests {
         assert_eq!(
             dispatch(Some(true), "leonida-diag.exe", &["--mb", "1024"]),
             (
-                calls(&["install 1024 leonida.exe,leonida_sm.exe,leonida-diag.exe"]),
+                calls(&["install 1024 leonida.exe,leonida_sm.exe,leonida-native-game.exe,leonida-diag.exe"]),
                 None,
                 true
             )
@@ -1036,7 +1059,7 @@ mod nv_profile_tests {
                 &["--mb", "2048", "--exe", "title.exe"]
             )
             .0,
-            calls(&["install 2048 leonida.exe,leonida_sm.exe,title.exe"])
+            calls(&["install 2048 leonida.exe,leonida_sm.exe,leonida-native-game.exe,title.exe"])
         );
     }
 
@@ -1055,7 +1078,7 @@ mod nv_profile_tests {
         assert_eq!(
             dispatch(Some(true), "leonida-diag.exe", &[]),
             (
-                calls(&["status leonida.exe,leonida_sm.exe,leonida-diag.exe"]),
+                calls(&["status leonida.exe,leonida_sm.exe,leonida-native-game.exe,leonida-diag.exe"]),
                 None,
                 true
             )

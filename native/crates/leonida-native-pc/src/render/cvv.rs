@@ -96,6 +96,9 @@ pub(super) fn by_windows(device: &ID3D12Device) -> bool {
     if *TAKEN.get_or_init(|| std::env::var("LEONIDA_NATIVE_RENDER_GPU_UPLOAD").is_ok_and(|v| matches!(v.trim(), "0" | "off"))) {
         return false;
     }
+    if super::crawl::by_copies() {
+        return false;
+    }
     let mut said = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
     // SAFETY: a plain query into our own structure.
     let known = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, (&raw mut said).cast(), size_of_val(&said) as u32) };
@@ -110,7 +113,8 @@ pub(super) fn there(device: &ID3D12Device, vendor: u32) -> bool {
         }
         return true;
     }
-    if vendor != NVIDIA || !ASKED.load(Relaxed) {
+    // (The driver's own lie in the same memory.)
+    if vendor != NVIDIA || !ASKED.load(Relaxed) || super::crawl::by_copies() {
         return false;
     }
     match seen(device) {
@@ -152,7 +156,7 @@ pub(super) fn advice(vendor: u32) -> &'static str {
     if vendor == NVIDIA && !ASKED.load(Relaxed) { "; if it is on, `nvapi_cvv = on` in settings.ini gets it from NVIDIA's driver" } else { "" }
 }
 
-/// How much of the card's memory the driver shows the processor. From here on it can make heaps of it.
+/// How much of the card's memory the driver shows the processor. From here on it can make heaps of it, if that is [`enough`].
 fn seen(device: &ID3D12Device) -> Result<u64, String> {
     let driver = Driver::load().map_err(|e| e.0)?;
     // SAFETY: the functions' numbers and types from NVIDIA's header; a live device and two places for the answers.
@@ -162,7 +166,10 @@ fn seen(device: &ID3D12Device) -> Result<u64, String> {
         let (mut all, mut free) = (0, 0);
         match query(device.as_raw(), &mut all, &mut free) {
             0 => {
-                let _ = (MAKES.set(makes), ASKS.set(query));
+                // (With too little of it none may be made: [`heap`] goes by this, and the game crawled in heaps that found no room there.)
+                if enough(all) {
+                    let _ = (MAKES.set(makes), ASKS.set(query));
+                }
                 Ok(all)
             }
             said => Err(format!("NvAPI_D3D12_QueryCpuVisibleVidmem: {said}")),
@@ -238,6 +245,10 @@ mod tests {
             Err(why) => return println!("none here: {why}"),
         };
         println!("the driver shows {} MiB", all >> 20);
+        if !enough(all) {
+            assert!(left(&gpu.device).is_none() && has(&gpu.device) == by_windows(&gpu.device), "too little of it is used all the same");
+            return;
+        }
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: 4 << 20,
             Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT.into(),

@@ -45,15 +45,21 @@ pub fn install(blake3_hex: &str, base: usize) {
     }));
     // (Ray Reconstruction is for NVIDIA's cards: the shaders of any other stay as they are.)
     let nvidia = leonida_hle::settings::recommend::hardware().vendor == leonida_gpu::hwinfo::Vendor::Nvidia;
-    if !leonida_hle::settings::raw_reflections() || !nvidia {
+    use leonida_shader::emit::raw_reflections;
+    let raw = nvidia && leonida_hle::settings::raw_reflections();
+    // (The full grid of the title's own reflections has a ray for every pixel as well, `crate::gi_levels`.)
+    let full = leonida_hle::settings::full_reflections() || std::env::var("LEONIDA_RT_GI_ULTRA").is_ok_and(|v| v.trim() == "1");
+    let output = leonida_core::NATIVE_OUTPUT.get().map_or([0; 2], |&(w, h)| [w, h]);
+    if counts_whole(nvidia, raw || full, output) {
+        raw_reflections::count_places_whole();
+        if !raw {
+            tracing::info!(?output, "reflections on the full grid: the places of a pixel's words are counted in whole numbers");
+        }
+    }
+    if !raw {
         return;
     }
-    use leonida_shader::emit::raw_reflections;
     raw_reflections::ask_from_the_start();
-    let [width, height] = leonida_core::NATIVE_OUTPUT.get().map_or([0; 2], |&(w, h)| [w, h]);
-    if raw_reflections::uncounted([width, height]) {
-        raw_reflections::count_places_whole();
-    }
     let (aside, whole) = leonida_hle::modules::d3d12x::shader_replace::raw_reflections_change();
     tracing::info!(
         set_aside = %aside.join(" "),
@@ -62,6 +68,14 @@ pub fn install(blake3_hex: &str, base: usize) {
     );
     // (No reset can be asked of a title that is still starting: its first set-up has the full grid.)
     leonida_gpu::rr::raw::from_the_start();
+}
+
+/// Whether the reflections' programs count the places of a pixel's words in whole numbers from the start: with a ray for
+/// `every_pixel`, on an `output` that has more pixels than a float counts (`leonida_shader::emit::raw_reflections`). On
+/// NVIDIA's cards alone: the hand-written ones of these programs have that build for no other, and those that write the
+/// words and those that read them have to change together.
+fn counts_whole(nvidia: bool, every_pixel: bool, output: [u32; 2]) -> bool {
+    nvidia && every_pixel && leonida_shader::emit::raw_reflections::uncounted(output)
 }
 
 /// The image's own, or why it is not one that is known.
@@ -259,6 +273,16 @@ fn on_screen(known: &Known, titles: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The full grid of the title's own reflections at 3840x2160 needs it as the raw ones do; a grid of a quarter of the
+    /// pixels does not, nor does a smaller display, and nobody else's programs are made again.
+    #[test]
+    fn the_places_are_counted_whole_where_a_float_does_not_hold_them() {
+        assert!(counts_whole(true, true, [3840, 2160]));
+        assert!(!counts_whole(true, false, [3840, 2160]), "a quarter of the pixels");
+        assert!(!counts_whole(true, true, [2560, 1440]) && !counts_whole(true, true, [0, 0]));
+        assert!(!counts_whole(false, true, [3840, 2160]), "no such build for this card");
+    }
 
     #[test]
     fn the_grid_goes_full_and_comes_back_as_it_was() {

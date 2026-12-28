@@ -77,6 +77,7 @@ export const SCENARIO_NAMES = [
   'report-offline',
   'my-reports',
   'native-offered',
+  'native-left-out',
   'native-first',
   'native-shaders',
   'native-ready',
@@ -534,7 +535,19 @@ const busyScript: StatusStep[] = [
 const hoursAgo = (hours: number): number => Math.floor(Date.now() / 1000) - hours * 3600
 
 function myReport(number: number, about: string, more: Partial<MyReport>): MyReport {
-  return { number, about, sentAt: 0, crash: false, state: 'looking', version: '', answer: '', news: false, ...more }
+  return {
+    number,
+    about,
+    sentAt: 0,
+    crash: false,
+    state: 'looking',
+    version: '',
+    answer: '',
+    news: false,
+    key: 'sample',
+    back: '',
+    ...more,
+  }
 }
 
 function scenario(overrides: Partial<Scenario>): Scenario {
@@ -814,6 +827,7 @@ export const scenarios: Record<ScenarioName, Scenario> = {
   }),
   // The native engine: offered, chosen before its first start, preparing, ready, played without, ended badly.
   'native-offered': scenario({ nativeEngine: withNative }),
+  'native-left-out': scenario({ nativeEngine: { ...noNative, leftOut: true } }),
   'native-first': natively({ prepareState: 'not_prepared', nativeEngine: withNative }),
   'native-shaders': natively({
     prepareState: 'not_prepared',

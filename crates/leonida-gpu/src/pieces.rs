@@ -471,6 +471,9 @@ fn slot_address(slot: u32) -> u64 {
     RANGE[0].load(Relaxed) + u64::from(slot) * LARGE
 }
 
+// Piece address, generation, source, byte count and destination offset.
+type Refills = Vec<(u64, u64, usize, usize, u64)>;
+
 impl State {
     /// The piece holding `address`.
     fn at(&self, address: u64) -> Option<(&u64, &Piece)> {
@@ -486,6 +489,38 @@ impl State {
         }
         found.sort_unstable();
         found.dedup();
+        found
+    }
+
+    /// Snapshot the uploads for a nonempty vertex fill before releasing the lock.
+    fn refills(&mut self, a: usize, b: usize) -> Refills {
+        let mut found = Refills::new();
+        if a >= b {
+            return found;
+        }
+        let first = a / REACH;
+        for part in first..=(b - 1) / REACH {
+            let Some(there) = self.by_system.get(&part) else { continue };
+            for &address in there {
+                let Some(p) = self.pieces.get_mut(&address) else { continue };
+                // A piece is indexed on every page it touches. Handle it
+                // only on the first page shared with the fill.
+                if !p.meets(a, b) || (part != first && p.system / REACH < part) {
+                    continue;
+                }
+                #[cfg(feature = "diagnostics")]
+                if p.bound {
+                    add(FILLED_BOUND, 1);
+                    p.bound = false;
+                }
+                let from = a.max(p.system);
+                let to = b.min(p.system + p.used);
+                if to > from {
+                    found.push((address, p.id, from, to - from, (from - p.system) as u64));
+                }
+            }
+        }
+        found.sort_unstable_by_key(|entry| entry.0);
         found
     }
 
@@ -1241,25 +1276,10 @@ pub(crate) fn filled(system: usize, len: usize) {
     if RANGE[1].load(Relaxed) == 0 || len == 0 {
         return;
     }
-    let found: Vec<(u64, u64, usize, usize, u64)> = {
+    let found = {
         let mut g = state();
         let Some(s) = g.as_mut() else { return };
-        let (a, b) = (system, system + len);
-        let meeting = s.meeting(a, b);
-        meeting
-            .into_iter()
-            .filter_map(|address| {
-                let p = s.pieces.get_mut(&address)?;
-                #[cfg(feature = "diagnostics")]
-                if p.bound {
-                    add(FILLED_BOUND, 1);
-                    p.bound = false;
-                }
-                let from = a.max(p.system);
-                let to = b.min(p.system + p.used);
-                (to > from).then(|| (address, p.id, from, to - from, (from - p.system) as u64))
-            })
-            .collect()
+        s.refills(system, system + len)
     };
     if found.is_empty() {
         add(FILLS_NO_PIECE, 1);
@@ -1418,6 +1438,24 @@ mod tests {
         ends[2].store(13, Ordering::Release);
         s.rest_of_ended_lists();
         assert_eq!((s.held_bytes, s.resting.len()), (UNIT, 3));
+    }
+
+    #[test]
+    fn refills_clip_crossing_pieces_once_in_address_order() {
+        let mut s = State::default();
+        insert(&mut s, 3 * UNIT, REACH - 4, 3 * REACH);
+        insert(&mut s, 2 * UNIT, 2 * REACH - 1, 5);
+        insert(&mut s, UNIT, 3 * REACH, 8);
+        insert(&mut s, 4 * UNIT, 2 * REACH, 0);
+        insert(&mut s, 5 * UNIT, 3 * REACH + 1, 1);
+        s.pieces.get_mut(&UNIT).unwrap().id = 7;
+        assert!(s.refills(REACH, REACH).is_empty());
+        let found = s.refills(REACH + 1, 3 * REACH + 1);
+        assert_eq!(&found[..], &[
+            (UNIT, 7, 3 * REACH, 1, 0),
+            (2 * UNIT, 2 * UNIT, 2 * REACH - 1, 5, 0),
+            (3 * UNIT, 3 * UNIT, REACH + 1, 2 * REACH, 5),
+        ]);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
 use super::super::records;
 use super::*;
+use crate::system::pieces;
 
 /// Room for builds to work in, at first. A build that needs more gets it.
 const BENCH: u64 = 32 << 20;
@@ -161,6 +162,30 @@ impl Recorder {
         }
     }
 
+    /// Whether a program of `plan` would trace a structure that is named but not built. (Where none is named it gets the empty one, or on RDNA 2 waits
+    /// as well.)
+    ///
+    /// # Safety
+    /// As [`Recorder::begin`].
+    pub(super) unsafe fn traces_unbuilt(&mut self, n: usize, roots: &Roots, plan: &Plan) -> bool {
+        let r = self.shared();
+        for v in plan.stages.iter().flat_map(|s| &s.structures) {
+            // SAFETY: the caller's.
+            let Some(at) = roots.table_at(v.slot).and_then(|i| unsafe { self.structure_named(n, i, v.entry) }) else {
+                if r.rays.unnamed() {
+                    r.why_of("work left out: no structure for rays is named for it", || format!("slot {} entry {}", v.slot, v.entry));
+                    return true;
+                }
+                continue;
+            };
+            if r.rays.at(at).is_none_or(|(_, built)| built.is_none()) {
+                r.why_of("work left out: its structure for rays is not built yet", || format!("{at:#x}"));
+                return true;
+            }
+        }
+        false
+    }
+
     /// The address in the record there, whether something is built at it or not.
     ///
     /// # Safety
@@ -185,7 +210,11 @@ impl Recorder {
             let mut batch = Batch::default();
             for job in jobs {
                 if let Err(why) = self.prepare(&mut batch, job) {
-                    r.why(&why);
+                    if r.rays.at(job.to).is_none() {
+                        r.why_of(&why, || format!("{}: {} of {}{}", r.rays.whereabouts(job.to), if job.of.kind == TOP { "instances" } else { "geometries" }, job.of.count, if job.again { ", again" } else { "" }));
+                    } else {
+                        r.why(&why);
+                    }
                     // Rays may come to it nevertheless: then there is nothing in it.
                     if let Some((room, None)) = r.rays.at(job.to)
                         && room >= r.rays.least
@@ -240,7 +269,15 @@ impl Recorder {
     fn on_card(&self, address: u64, len: u64) -> u64 {
         let space = &self.shared().space;
         let address = space.title_address(address);
-        self.reach("a ray structure's input", address, len);
+        if address != 0 && !space.backed(address, len) && pieces::around(address as usize).is_none() {
+            // (Streamed memory, and its buffer is gone: see [`Space::copy_for_now`](super::super::space::Space::copy_for_now).)
+            if let Err(why) = space.copy_for_now(address, len) {
+                self.shared().why_of("a ray structure's input is gone", || why.clone());
+                return 0;
+            }
+        } else {
+            self.reach("a ray structure's input", address, len);
+        }
         space.va(address)
     }
 
@@ -428,8 +465,13 @@ impl Recorder {
             let buffer = rays::own_buffer(&r.device, bytes)?;
             // SAFETY: a plain query.
             let va = unsafe { buffer.GetGPUVirtualAddress() };
+            let counts = &r.rays.counts;
+            counts.bench_bytes.fetch_add(bytes, Relaxed);
             if let Some(old) = self.bench.replace(Bench { buffer, va, bytes, used: 0 }) {
+                counts.bench_bytes.fetch_sub(old.bytes, Relaxed);
                 r.rays.no_longer(old.buffer);
+            } else {
+                counts.benches.fetch_add(1, Relaxed);
             }
         }
         Ok(())

@@ -6,6 +6,9 @@
 //!
 //! Reads only. A read that fails leaves its field at "not known": an empty
 //! name, zero, `None` or [`Vendor::Other`].
+//!
+//! The native engine's menu builds this file too (`native/crates/leonida-native-menu/src/lib.rs`): what is asked of
+//! `crate` here has to be there as well.
 
 /// The card's maker, by its PCI vendor id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,7 +268,8 @@ fn card() -> Option<(String, Vendor, u64, Option<Display>)> {
             };
             // SAFETY: a live adapter.
             if let Ok(d) = unsafe { a.GetDesc1() } {
-                adapters.push((a, d));
+                // (Not as a frame generation tool has it: what is advised goes by the card.)
+                adapters.push((a, crate::real_card::of(d)));
             }
         }
     }
@@ -277,7 +281,8 @@ fn card() -> Option<(String, Vendor, u64, Option<Display>)> {
             };
             // SAFETY: a live adapter.
             if let Ok(d) = unsafe { a.GetDesc1() } {
-                adapters.push((a, d));
+                // (Not as a frame generation tool has it: what is advised goes by the card.)
+                adapters.push((a, crate::real_card::of(d)));
             }
         }
     }

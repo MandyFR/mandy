@@ -5,7 +5,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
-use leonida_native_game::settings::{MIP_AUTO, MIP_AUTO_SOFT};
+use leonida_native_game::settings::{MIP_AUTO, MIP_AUTO_SOFT, MIP_NONE};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::records::Numbers;
@@ -23,8 +23,8 @@ pub(super) struct Samplers {
     numbers: Numbers<Desc>,
     /// Texels an anisotropic sampler takes at least, and whether those that only mix two levels become such ones.
     finer: (u32, bool),
-    /// What is added to the level they read.
-    bias: fn() -> f32,
+    /// What the player wants added to the level they read, in place of what the engine adds for its upscaler. `None`: the engine's own.
+    bias: fn() -> Option<f32>,
 }
 
 impl Samplers {
@@ -34,7 +34,11 @@ impl Samplers {
 
     /// What the engine keeps for the sampler it describes. `None`: there is no room for another one.
     pub(super) fn record(&self, described: &[u32; 27]) -> Option<Record> {
-        let d = moved(sharpened(plain(described), self.finer), (self.bias)());
+        let d = sharpened(plain(described), self.finer);
+        let d = match (self.bias)() {
+            Some(bias) => moved(d, bias),
+            None => for_its_upscaler(d, f32::from_bits(described[12])),
+        };
         // SAFETY: 52 bytes of numbers.
         let words = unsafe { (&raw const d).cast::<Desc>().read() };
         Some([TAG, self.numbers.number(&words)?.into(), 0, 0])
@@ -73,16 +77,16 @@ pub(crate) fn set_bias(bias: Option<f64>) {
     BIAS.store((bias.unwrap_or(0.0) as f32).to_bits(), Relaxed);
 }
 
-fn bias() -> f32 {
+fn bias() -> Option<f32> {
     let wanted = f32::from_bits(BIAS.load(Relaxed));
     if wanted == 0.0 {
-        return 0.0;
+        return None;
     }
     let part = super::upscaler::part();
     let added = added(wanted, part);
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| tracing::info!("PC renderer: {added:+.3} is added to the level of textures (part of the output that is drawn: {part:?})"));
-    added
+    Some(added)
 }
 
 /// `part`: how much of the output's width is drawn for an upscaler of ours. The scene has fewer pixels than the screen then, and textures would be read
@@ -92,8 +96,20 @@ fn added(wanted: f32, part: Option<f32>) -> f32 {
     match f64::from(wanted) {
         MIP_AUTO => coarser.map_or(0.0, |c| c - 1.0),
         MIP_AUTO_SOFT => coarser.unwrap_or(0.0),
+        MIP_NONE => 0.0,
         _ => wanted,
     }
+}
+
+/// The engine has a second number to add to a sampler's level (`second`, word 12): `log2(drawn / output) - 1` for those of its materials while an
+/// upscaler makes the picture larger, 0 for all others. It asks for more than sharpness: the program that lights what a ray hits takes glass for
+/// solid where its texture says so, and a level too coarse knows of no clear glass at all, so that no daylight came through a window.
+/// The console's card has it in steps from -2 to 31/16.
+fn for_its_upscaler(mut d: D3D12_SAMPLER_DESC, second: f32) -> D3D12_SAMPLER_DESC {
+    if second.is_finite() && second != 0.0 {
+        d.MipLODBias = (d.MipLODBias + second.clamp(-2.0, 31.0 / 16.0)).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX);
+    }
+    d
 }
 
 /// With `bias` added to the level it reads. (Not where a sampler compares, or takes the least or greatest, or reads one level alone, or mixes no texels:
@@ -110,7 +126,7 @@ fn moved(mut d: D3D12_SAMPLER_DESC, bias: f32) -> D3D12_SAMPLER_DESC {
 /// The engine's description as the PC has it. Its words: flags; how it mixes texels when it magnifies and when it shrinks (0 not, 1 four of them,
 /// 2 and 3 the same with several samples), levels (0: there is only the first, 1 not, 2 two of them) and depth; what it makes of the texels (0 their mix,
 /// 1 the least, 2 the greatest); how it goes on past the edges, three words; the least and the greatest level and what is added to it (decimals);
-/// another such; samples; two words on those; the comparison; the colour past the edges, four words; the rest is the console's.
+/// another such ([`for_its_upscaler`]); samples; two words on those; the comparison; the colour past the edges, four words; the rest is the console's.
 fn plain(w: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     const COMPARES: std::ops::RangeInclusive<u32> = 2..=7;
     let number = |i: usize| f32::from_bits(w[i]);
@@ -214,9 +230,26 @@ mod tests {
         }
     }
 
+    /// Without it the glass of a window was solid to every ray (its texture is 1024 texels wide, of which 128 are loaded).
+    #[test]
+    fn what_the_engine_adds_for_its_upscaler_is_kept_unless_the_player_chose() {
+        let level = |second: f32, bias: fn() -> Option<f32>| {
+            let all = Samplers { numbers: Numbers::new(1), finer: (16, true), bias };
+            let mut w = described([1, 1, 2], 0, 0);
+            w[12] = second.to_bits();
+            let d: D3D12_SAMPLER_DESC = as_desc(all.read(&all.record(&w).unwrap()).unwrap());
+            d.MipLODBias
+        };
+        assert_eq!(level(-1.75, || None), -2.25, "on top of its first number");
+        assert_eq!([level(0.0, || None), level(f32::NAN, || None)], [-0.5; 2]);
+        assert_eq!(level(-9.0, || None), -2.5, "no more than the console's card can");
+        assert_eq!(level(-1.75, || Some(-1.0)), -1.5, "the player's stands in its place, not on top");
+        assert_eq!(level(-1.75, || Some(added(MIP_NONE as f32, Some(0.5)))), -0.5, "neither");
+    }
+
     #[test]
     fn a_record_says_which_sampler_it_is() {
-        let all = Samplers { numbers: Numbers::new(2), finer: (16, false), bias: || 0.0 };
+        let all = Samplers { numbers: Numbers::new(2), finer: (16, false), bias: || None };
         let (a, b) = (described([1, 1, 2], 0, 0), described([0, 0, 1], 0, 0));
         let (first, second) = (all.record(&a).unwrap(), all.record(&b).unwrap());
         assert_ne!(first, second);

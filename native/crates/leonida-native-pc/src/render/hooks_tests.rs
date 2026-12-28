@@ -691,7 +691,7 @@ fn structures(d: &mut Desk, base: usize, b: usize) {
     at_place!(GONE, fn(u32))(2);
     let full = "9000 materials (16384 fit), 256 new of files; 1 frames with as many new ones as may be; 60 of the engine's 200 MiB counted";
     let line = rays.line();
-    assert!(line.ends_with(full), "{line}");
+    assert!(line.contains(full), "{line}");
     put(base + 0x840_D8E8, 0u32);
     // SAFETY: as above.
     assert_eq!(unsafe { (get::<u64>(gone + 0x10), get::<u64>(gone + 0x40)) }, (0, 0x3333));

@@ -194,7 +194,9 @@ void main(uint2 id : SV_DispatchThreadID, uint2 of : SV_GroupID, uint2 within : 
     GroupMemoryBarrierWithGroupSync();
     if (water) InterlockedOr(wet, 1u);
     GroupMemoryBarrierWithGroupSync();
-    float2 scale = scales_const != 0u ? float2(in_scale_const, out_scale_const) : asfloat(scales.Load2(0));
+    // (No "?:": before HLSL 2021 both of its sides are read, and with the constants there is no buffer.)
+    float2 scale = float2(in_scale_const, out_scale_const);
+    [branch] if (scales_const == 0u) scale = asfloat(scales.Load2(0));
     float k = scale.x * weight * adapted.Load(int3(0, 0, 0)).x;
     if (!(k > 0.0 && k < 1e30)) k = 0.0;
     if (wet != 0u) {

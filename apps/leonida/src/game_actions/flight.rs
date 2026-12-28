@@ -168,8 +168,102 @@ const GROUND_WAIT: Duration = Duration::from_secs(8);
 const FAR_WAIT: Duration = Duration::from_millis(700);
 const FAR: f32 = 200.0;
 
+/// START_PLAYER_TELEPORT (a byte: 0 is the player's ped; Vector3, float heading in radians, five BOOLs, the first: with the
+/// vehicle), IS_PLAYER_TELEPORT_ACTIVE () -> BOOL and STOP_PLAYER_TELEPORT (): the title's own way to take the player far, as
+/// its missions do. Read in their handlers; the native engine's benchmark goes by the first two.
+const START_PLAYER_TELEPORT: u64 = 0xA122_59A4_2077_DD3A;
+const IS_PLAYER_TELEPORT_ACTIVE: u64 = 0x787C_014A_F7A1_1514;
+const STOP_PLAYER_TELEPORT: u64 = 0xB99F_E417_F7A7_479E;
+
+/// Farther than this, in metres along the ground, the title's own teleport takes the player: what is around has to be
+/// loaded anew then. To set the entity's place across the map from a script's update hung or crashed the title now and then.
+const ACROSS: f32 = 150.0;
+
+pub(super) fn across(from: [f32; 3], to: [f32; 3]) -> bool {
+    away(from, to) > ACROSS
+}
+
+fn away(from: [f32; 3], to: [f32; 3]) -> f32 {
+    (from[0] - to[0]).hypot(from[1] - to[1])
+}
+
+/// The title's own teleport, under way.
+#[derive(Clone, Copy, Default)]
+struct Travel {
+    /// How long it has taken, and when it was asked for last. (A menu over the world is none of its time.)
+    took: Duration,
+    asked: Duration,
+    /// The title said that it is under way.
+    begun: bool,
+    /// The title's update before this one.
+    seen: Option<Instant>,
+}
+
+/// What to do about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Next {
+    Wait,
+    Ask,
+    There,
+    Lost,
+}
+
+impl Travel {
+    /// How long it may take, and after how long without a beginning it is asked for again.
+    const LONGEST: Duration = Duration::from_secs(30);
+    const AGAIN: Duration = Duration::from_secs(2);
+    /// So near to the place counts as there, in metres.
+    const NEAR: f32 = 15.0;
+
+    /// `active`: the title says it is under way; `away`: how far from the place the player is; `took`: so far. (While it is
+    /// under way the player can be at the place and be put back again: that is not there yet.)
+    fn next(&mut self, active: bool, away: f32, took: Duration) -> Next {
+        self.took = took;
+        self.begun |= active;
+        let there = away <= Self::NEAR;
+        if took >= Self::LONGEST {
+            return if there { Next::There } else { Next::Lost };
+        }
+        if active {
+            return Next::Wait;
+        }
+        if there {
+            return Next::There;
+        }
+        if took.saturating_sub(self.asked) < Self::AGAIN {
+            return Next::Wait;
+        }
+        (self.asked, self.begun) = (took, false);
+        Next::Ask
+    }
+}
+
+/// `LEONIDA_TELEPORT_BY_TITLE=0`: a far teleport sets the entity's place, as a near one does.
+fn by_title(game: &Game) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_TELEPORT_BY_TITLE"))
+        && [START_PLAYER_TELEPORT, IS_PLAYER_TELEPORT_ACTIVE, STOP_PLAYER_TELEPORT].iter().all(|&hash| game.natives.find(hash).is_some())
+}
+
+/// Has the title take the player to `to`, in the vehicle if there is one, facing as before.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+unsafe fn travel(game: &Game, to: [f32; 3]) -> Result<(), String> {
+    // SAFETY: forwarded from this function's contract.
+    let car = unsafe { game.vehicle_ref() }.is_ok();
+    let heading = game.forward().map_or(0.0, |way| (-way[0]).atan2(way[1]));
+    let [a, b] = slots(to);
+    // SAFETY: as above; its nine slots.
+    unsafe { game.native(START_PLAYER_TELEPORT, &[0, a, b, float(heading), u64::from(car), 0, 0, 0, 0]) }.map(|_| ())
+}
+
 struct Arrival {
     to: [f32; 3],
+    /// The title's own teleport is under way.
+    travel: Option<Travel>,
+    /// It is over: what is left is a small move at the place.
+    travelled: bool,
     /// The height is not known: the ground's is taken once it is there.
     seeks: bool,
     /// What is held, and since when; none until the title's next update.
@@ -181,7 +275,7 @@ static ARRIVING: Mutex<Option<Arrival>> = Mutex::new(None);
 /// Sends the player (and the vehicle driven) to `to` at the title's next update and holds it there until the ground
 /// is loaded; `seeks`: `to`'s height is only where to wait.
 pub(super) fn arrive(to: [f32; 3], seeks: bool) {
-    *locked(&ARRIVING) = Some(Arrival { to, seeks, held: None });
+    *locked(&ARRIVING) = Some(Arrival { to, travel: None, travelled: false, seeks, held: None });
 }
 
 pub(super) fn waits() -> bool {
@@ -217,6 +311,35 @@ pub(super) unsafe fn land(game: &Game) {
 /// # Safety
 /// On the title's thread, from the deferred call.
 unsafe fn land_step(game: &Game, going: &mut Arrival) -> Result<Option<String>, String> {
+    if let Some(mut travel) = going.travel {
+        let now = Instant::now();
+        // (Its time stands still with the world's.)
+        let step = travel.seen.replace(now).map_or(Duration::ZERO, |seen| now - seen);
+        let step = if leonida_menu::knobs::title_menu_shown() { Duration::ZERO } else { step.min(Duration::from_millis(250)) };
+        // SAFETY: forwarded from this function's contract; IS_PLAYER_TELEPORT_ACTIVE takes nothing.
+        let (active, here) = unsafe { (game.native(IS_PLAYER_TELEPORT_ACTIVE, &[])?[0] & 0xFF != 0, game.world_position()) };
+        let next = travel.next(active, here.map_or(f32::MAX, |here| away(here, going.to)), travel.took + step);
+        going.travel = Some(travel);
+        let (took, begun) = (travel.took.as_secs_f32(), travel.begun);
+        match next {
+            Next::Wait => {}
+            Next::Ask => {
+                log(&format!("teleport: the title's own is asked for again after {took:.1} s"));
+                // SAFETY: as above.
+                unsafe { self::travel(game, going.to) }?;
+            }
+            Next::There => {
+                log(&format!("teleport: the title's own is over after {took:.1} s (begun: {begun})"));
+                (going.travel, going.travelled) = (None, true);
+            }
+            Next::Lost => {
+                // SAFETY: as above; it takes nothing.
+                unsafe { game.native(STOP_PLAYER_TELEPORT, &[]) }?;
+                return Err(format!("the title's own did not come to its place in {took:.0} s (begun: {begun})"));
+            }
+        }
+        return Ok(None);
+    }
     let Some((entity, since, far)) = going.held else {
         // SAFETY: forwarded from this function's contract.
         let entity = match unsafe { game.vehicle_ref() } {
@@ -226,6 +349,12 @@ unsafe fn land_step(game: &Game, going: &mut Arrival) -> Result<Option<String>, 
         };
         // SAFETY: as above.
         let from = unsafe { game.world_position() }.ok_or("no player")?;
+        if !going.travelled && across(from, going.to) && by_title(game) {
+            // SAFETY: as above.
+            unsafe { travel(game, going.to) }?;
+            going.travel = Some(Travel { seen: Some(Instant::now()), ..Travel::default() });
+            return Ok(None);
+        }
         let far = (0..3).any(|i| (going.to[i] - from[i]).abs() > FAR);
         // SAFETY: as above; FREEZE_ENTITY_POSITION takes the entity and a BOOL.
         unsafe {
@@ -298,6 +427,31 @@ mod tests {
         assert!(!landed(true, true, s(0.3)), "far: what was loaded before may still answer");
         assert!(landed(true, true, s(0.8)));
         assert!(!landed(false, false, s(7.9)) && landed(false, true, s(8.0)));
+    }
+
+    #[test]
+    fn the_titles_teleport_is_over_when_it_says_so_and_the_player_is_there() {
+        let ms = Duration::from_millis;
+        let mut t = Travel::default();
+        // At the place and put back again while it is under way.
+        for (at, active, away, next) in [
+            (16, false, 4800.0, Next::Wait),
+            (32, true, 4800.0, Next::Wait),
+            (900, true, 2.0, Next::Wait),
+            (2500, true, 4800.0, Next::Wait),
+            (4000, false, 3.0, Next::There),
+        ] {
+            assert_eq!(t.next(active, away, ms(at)), next, "{at}");
+        }
+        assert!(t.begun);
+        // It never begins: asked again every two seconds, and given up at last.
+        let mut t = Travel::default();
+        let said = [1999, 2000, 2016, 4000, 29_999, 30_000].map(|at| t.next(false, 4800.0, ms(at)));
+        assert_eq!(said, [Next::Wait, Next::Ask, Next::Wait, Next::Ask, Next::Ask, Next::Lost]);
+        // It says for ever that it is under way.
+        let late = |away| Travel::default().next(true, away, ms(30_000));
+        assert_eq!([late(1.0), late(900.0)], [Next::There, Next::Lost]);
+        assert!(across([-2765.0, 1098.0, 0.0], [-793.0, 5525.0, 0.0]) && !across([0.0; 3], [5.0, 0.0, 800.0]));
     }
 
     #[test]

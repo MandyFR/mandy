@@ -215,6 +215,7 @@ pub fn run(
     // Every thread's stack when the title stops for good (the stall observer).
     leonida_hle::modules::d3d12x::stacks_at_stall(leonida_loader::dump_stacks);
     script_guard(&hash, image.base());
+    script_reads(&hash, image.base());
     fault_guard(&hash, image.base());
     leonida_hle::modules::d3d12x::notices_from(guards_notice);
     #[cfg(feature = "diagnostics")]
@@ -230,12 +231,16 @@ pub fn run(
     crate::late_unsubscribe::install(&hash, image.base());
     crate::slot_pools::install(&hash, image.base());
     crate::list_search::install(&hash, image.base());
+    crate::detail_points::install(&hash, image.base());
+    crate::spare_jobs::install(&hash, image.base());
+    crate::photo_flash::install(&hash, image.base());
     crate::late_mark::install(&hash, image.base());
     crate::texture_room::install(&hash, image.base());
     crate::reset_pass::install(&hash, image.base());
     crate::first_move::install(&hash, image.base());
     crate::broken_halves::install(&hash, image.base());
     crate::script_end::install(&hash, image.base());
+    crate::script_rate::install(&hash, image.base());
     crate::record_sets::install(&hash, image.base());
     crate::water_order::install(&hash, image.base());
     crate::occlusion_stats::install(&hash, image.base());
@@ -298,6 +303,8 @@ pub fn run(
     crate::no_rays::install(&hash, image.base());
     crate::glass_under_water::install(&hash, image.base());
     crate::phone_exposure::install(&hash, image.base());
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::title_fixes::install(&hash, image.base()) }.map_err(anyhow::Error::msg)?;
     crate::near_detail::install(&hash, image.base());
     if let Some(line) = leonida_shader::emit::reflect::summary() {
         tracing::info!("{line}");
@@ -364,6 +371,17 @@ fn script_guard(hash: &str, base: usize) {
     }
 }
 
+/// `LEONIDA_SCRIPT_READS` (on): what the title's scripts read through nothing is 0.
+fn script_reads(hash: &str, base: usize) {
+    if !leonida_core::switch::on_by_default("LEONIDA_SCRIPT_READS") {
+        tracing::info!("script reads: off (LEONIDA_SCRIPT_READS)");
+    } else if leonida_loader::enable_script_reads(hash, base) {
+        tracing::info!("script reads: what a script reads through nothing is 0");
+    } else {
+        tracing::info!("script reads: none for this build");
+    }
+}
+
 /// `LEONIDA_FAULT_GUARD` (on): places of the title that read through nothing go on with the title's own answer for it.
 fn fault_guard(hash: &str, base: usize) {
     if !leonida_core::switch::on_by_default("LEONIDA_FAULT_GUARD") {
@@ -384,7 +402,14 @@ fn fault_guard(hash: &str, base: usize) {
 
 /// What the guards have to say; where they act they only count.
 fn guards_notice() -> Option<String> {
-    let said = [leonida_loader::script_guard_notice(), leonida_loader::title_fault_notice(), crate::list_search::notice()];
+    let said = [
+        leonida_loader::script_guard_notice(),
+        leonida_loader::script_reads_notice(),
+        leonida_loader::title_fault_notice(),
+        crate::list_search::notice(),
+        crate::detail_points::notice(),
+        crate::spare_jobs::notice(),
+    ];
     let said: Vec<String> = said.into_iter().flatten().collect();
     (!said.is_empty()).then(|| said.join("; "))
 }

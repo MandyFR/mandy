@@ -99,12 +99,13 @@ pub struct TableView {
 }
 
 /// `count` descriptors in one run of the view heap from parameter `param`; `views` are the ones a program reads, by their place in the run
-/// (a place nobody names wants a null view).
+/// (a place nobody names wants a null view). `is_half[i]` is whether `views[i]` is in the stage's [`StagePlan::halves`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Run {
     pub param: u32,
     pub count: u32,
     pub views: Vec<(u32, TableView)>,
+    pub is_half: Vec<bool>,
 }
 
 /// `count` samplers from entry `first` of a table, in one run of the sampler heap.
@@ -135,6 +136,17 @@ pub struct StagePlan {
     pub samplers: Vec<Samplers>,
     /// Entries (slot, entry) whose 16-bit float or signed buffer views are shown as the unsigned format of the same layout.
     pub halves: Vec<(u8, u32)>,
+    /// For each slot in `halves`, its range `(slot, first, end)` there.
+    pub half_ranges: Vec<(u8, u32, u32)>,
+}
+
+impl StagePlan {
+    /// The entries of `halves` for the table at the title's `slot`.
+    #[inline]
+    pub fn halves_of(&self, slot: u8) -> &[(u8, u32)] {
+        let (from, to) = range(&self.half_ranges, slot);
+        &self.halves[from..to]
+    }
 }
 
 /// The plan of a pipeline.
@@ -144,9 +156,63 @@ pub struct Plan {
     /// binding data, all stages together, sorted, each once): the recorder gives these a descriptor and never the short form that names
     /// bytes of the constants' ring.
     pub slot_entries: Vec<(u8, u32)>,
+    /// For each slot in `slot_entries`, its range `(slot, first, end)` there.
+    pub slot_ranges: Vec<(u8, u32, u32)>,
     /// The parameter of the table of [`SYSTEM_VIEWS`], when a program reads one of them.
     pub system: Option<u32>,
     pub stages: Vec<StagePlan>,
     /// The words of the root signature all this takes (at most 64).
     pub dwords: u32,
+}
+
+impl Plan {
+    /// The entries of `slot_entries` for the table at the title's `slot`.
+    #[inline]
+    pub fn entries_of(&self, slot: u8) -> &[(u8, u32)] {
+        let (from, to) = range(&self.slot_ranges, slot);
+        &self.slot_entries[from..to]
+    }
+}
+
+/// For each slot of sorted `entries`, its range `(slot, first, end)`.
+pub fn ranges(entries: &[(u8, u32)]) -> Vec<(u8, u32, u32)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while from < entries.len() {
+        let slot = entries[from].0;
+        let mut to = from + 1;
+        while to < entries.len() && entries[to].0 == slot {
+            to += 1;
+        }
+        out.push((slot, from as u32, to as u32));
+        from = to;
+    }
+    out
+}
+
+/// The range of `slot` in sorted `ranges`, empty where it has none.
+#[inline]
+fn range(ranges: &[(u8, u32, u32)], slot: u8) -> (usize, usize) {
+    match ranges.binary_search_by_key(&slot, |&(s, _, _)| s) {
+        Ok(i) => {
+            let (_, from, to) = ranges[i];
+            (from as usize, to as usize)
+        }
+        Err(_) => (0, 0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slots_entries_are_found_by_its_range() {
+        let entries = [(1, 9), (2, 1), (2, 4)];
+        let plan = Plan { slot_entries: entries.to_vec(), slot_ranges: ranges(&entries), system: None, stages: Vec::new(), dwords: 0 };
+        assert!(plan.entries_of(0).is_empty());
+        assert_eq!(plan.entries_of(1), &[(1, 9)][..]);
+        assert_eq!(plan.entries_of(2), &[(2, 1), (2, 4)][..]);
+        assert!(plan.entries_of(3).is_empty());
+    }
 }

@@ -67,7 +67,8 @@ const OPTIONS: &[(&str, Does)] = &[
     // (The corners of the picture, its edges, and what comes while aiming.)
     ("no_vignette", one(&[("vignette", As::Not), ("dark_edges", As::Not), ("aim_vignette", As::Not)])),
     ("no_letterbox", one(&[("cutscene_bars", As::Not)])),
-    ("texture_sharpness", one(&[("mip_bias", As::Words(&[("off", "off"), ("soft", "auto-soft"), ("full", "auto")]))])),
+    // (As in the usual engine: "full" is what the game adds to its textures itself, and "off" leaves that out.)
+    ("texture_sharpness", one(&[("mip_bias", As::Words(&[("off", "0"), ("soft", "auto-soft"), ("full", "off")]))])),
     ("sharp_at_speed", one(&[("sharper_textures", As::Words(&[("off", "off"), ("auto", "at speed, with room"), ("always", "at speed")]))])),
     ("language", Does::Kept),
     ("trainer", Does::Kept),
@@ -105,6 +106,8 @@ const OF_STARTS: &[(&str, Does, As)] = &[
     ("fog_filter", Does::Row("fog_filter"), As::Same),
     ("water_filter", Does::Row("water_filter"), As::Same),
     ("fg_backend", Does::Variable("LEONIDA_NATIVE_FG_BACKEND", As::Words(&[("auto", ""), ("own", "mandy"), ("streamline", "streamline")])), As::Same),
+    // (By the name it has in the usual engine: the module that reads it is that one's, `crates/leonida-gpu/src/mfg.rs`.)
+    ("mfg_unlocker", Does::Variable("LEONIDA_MFG_UNLOCKER", As::Words(&[("auto", ""), ("1", "1"), ("0", "0")])), As::Same),
     ("sensitivity", Does::Keys, As::Same),
     ("invert_y", Does::Keys, As::Same),
     ("wheel_invert", Does::Keys, As::Same),
@@ -124,6 +127,7 @@ const OF_STARTS: &[(&str, Does, As)] = &[
     ("ds_trigger_shoot", Does::Pad(Pad::Number("ds_shoot_trigger")), As::Same),
     ("ds_trigger_brake", Does::Pad(Pad::Number("ds_brake_trigger")), As::Same),
     ("ds_trigger_gas", Does::Pad(Pad::Number("ds_gas_trigger")), As::Same),
+    ("ds_speed_limiter", Does::Pad(Pad::Number("ds_speed_limiter")), As::Same),
     ("ds_stiffness", Does::Pad(Pad::Number("ds_stiffness")), As::Same),
     // (Alone on the pad is another number there.)
     ("ds_speaker", Does::Pad(Pad::Number("ds_speaker")), As::Words(&[("2", "2"), ("3", "1"), ("0", "0")])),
@@ -146,6 +150,8 @@ const OF_STARTS: &[(&str, Does, As)] = &[
     ("ds_swipe_down_hold", Does::Pad(Pad::Number("ds_swipe_down_hold")), As::Same),
     ("ds_swipe_left_hold", Does::Pad(Pad::Number("ds_swipe_left_hold")), As::Same),
     ("ds_swipe_right_hold", Does::Pad(Pad::Number("ds_swipe_right_hold")), As::Same),
+    ("sc_haptics", Does::Pad(Pad::Number("sc_haptics")), As::Same),
+    ("sc_gyro", Does::Pad(Pad::Number("sc_gyro")), As::Same),
     // (An Edge's back buttons are its upper pair here, and its Fn buttons the lower one.)
     ("ds_edge_left_paddle", Does::Pad(Pad::Extra("paddle_l1")), As::Same),
     ("ds_edge_right_paddle", Does::Pad(Pad::Extra("paddle_r1")), As::Same),
@@ -156,7 +162,7 @@ const OF_STARTS: &[(&str, Does, As)] = &[
 /// The start options this engine has nothing for.
 #[cfg(test)]
 // (`fps_line` has a row in `rows.rs`, but nothing there draws the line yet.)
-pub(crate) const NOTHING_AT_THE_START: &[&str] = &["mfg_unlocker", "fps_line"];
+pub(crate) const NOTHING_AT_THE_START: &[&str] = &["fps_line"];
 
 /// What comes of an option (by its key).
 pub fn of_option(key: &str) -> Does {

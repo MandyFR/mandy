@@ -1,6 +1,6 @@
 //! What is known of a card that stopped answering: why, and with `LEONIDA_NATIVE_D3D12_DRED=1` the address it could not read, what lies there, and what
 //! it was at. (`LEONIDA_NATIVE_D3D12_DRED=faults`: the address alone, which costs next to nothing. `0`: nothing of it.) Without that variable the record is
-//! on in the few starts after the card was lost (`settings::watch_next_starts`): a card that stops often stops again, and the log then says where.
+//! on in the one start after the card was lost (`settings::watch_next_start`): a card that stops often stops again, and the log then says where.
 //!
 //! The runtime then keeps the kinds of the commands of each list and how many of them the card has finished, but not whose they are. So each
 //! piece of our work has a marker in front of it, and what the markers stand for is kept here: the n-th marker in what the runtime kept of a
@@ -220,7 +220,7 @@ pub(crate) fn told(device: &ID3D12Device) -> String {
     // SAFETY: a plain query.
     let Err(why) = (unsafe { device.GetDeviceRemovedReason() }) else { return known(device) };
     SAID.get_or_init(|| {
-        crate::settings::watch_next_starts();
+        crate::settings::watch_next_start();
         let known = known(device);
         let options = to_blame(&known);
         if !options.is_empty() {
@@ -281,6 +281,9 @@ fn fault(device: &ID3D12Device) -> String {
         if let Some(what) = WHERE.get().and_then(|says| says(found.PageFaultVA)) {
             let _ = write!(text, ": {what}");
         }
+        if let Some(what) = crate::system::pieces::at_card(found.PageFaultVA) {
+            let _ = write!(text, "; of the pieces of the title's memory: {what}");
+        }
         for (what, mut node) in [("there now", found.pHeadExistingAllocationNode), ("gone lately", found.pHeadRecentFreedAllocationNode)] {
             let mut all = Vec::new();
             while let Some(n) = node.as_ref()
@@ -302,19 +305,35 @@ fn lists_of(device: &ID3D12Device) -> String {
     let Ok(kept) = device.cast::<ID3D12DeviceRemovedExtendedData>() else { return text };
     // SAFETY: what the runtime kept is there as long as the device; the nodes are walked as they are linked, each record has its count.
     unsafe {
-        let Ok(crumbs) = kept.GetAutoBreadcrumbsOutput() else { return text };
+        let crumbs = match kept.GetAutoBreadcrumbsOutput() {
+            Ok(crumbs) => crumbs,
+            Err(e) => return format!("; no record of the lists ({e})"),
+        };
         let lists = lists();
-        let mut waiting = 0;
+        let (mut seen, mut under_way, mut waiting) = (0, 0, 0);
         let mut node = crumbs.pHeadAutoBreadcrumbNode;
         while let Some(n) = node.as_ref() {
             node = n.pNext;
+            seen += 1;
             let done = n.pLastBreadcrumbValue.as_ref().map_or(0, |&d| d as usize);
-            if done == 0 || done >= n.BreadcrumbCount as usize || n.pCommandHistory.is_null() {
-                waiting += u32::from(done == 0 && n.BreadcrumbCount != 0);
+            if done >= n.BreadcrumbCount as usize || n.pCommandHistory.is_null() {
                 continue;
             }
             let history = std::slice::from_raw_parts(n.pCommandHistory, n.BreadcrumbCount as usize);
             let names = n.pCommandList.as_ref().and_then(|l| lists.get(&(l.as_raw() as usize)));
+            // (Which queue: 0 graphics, 2 compute, 3 copy.)
+            let kind = n.pCommandQueue.as_ref().map_or(-1, |q| q.GetDesc().Type.0);
+            if done == 0 {
+                // Not begun, or stopped at its very first command: the first few are told of, for the card may have stood at one of them.
+                waiting += 1;
+                if waiting <= 4 {
+                    let first: Vec<String> = history.iter().take(8).map(|op| op.0.to_string()).collect();
+                    let whose = if names.is_some() { "of the PC renderer" } else { "that is not the PC renderer's" };
+                    let _ = write!(text, "; a list {whose} (queue of type {kind}) had not finished its first command of {}: ops {}", history.len(), first.join(" "));
+                }
+                continue;
+            }
+            under_way += 1;
             let called = |wide: PCWSTR, narrow: *const u8| match () {
                 () if !wide.is_null() => wide.to_string().unwrap_or_default(),
                 () if !narrow.is_null() => PCSTR(narrow).to_string().unwrap_or_default(),
@@ -323,16 +342,19 @@ fn lists_of(device: &ID3D12Device) -> String {
             let _ = match names {
                 Some(crumbs) => {
                     let names: Vec<String> = crumbs.iter().map(Crumb::says).collect();
-                    write!(text, "; a list of the PC renderer stopped at command {done} of {}: {}", history.len(), at(history, &names, done))
+                    write!(text, "; a list of the PC renderer (queue of type {kind}) stopped at command {done} of {}: {}", history.len(), at(history, &names, done))
                 }
                 None => {
                     let [list, queue] = [called(n.pCommandListDebugNameW, n.pCommandListDebugNameA), called(n.pCommandQueueDebugNameW, n.pCommandQueueDebugNameA)];
-                    write!(text, "; {}", other(&list, &queue, history, done))
+                    write!(text, "; {} (queue of type {kind})", other(&list, &queue, history, done))
                 }
             };
         }
         if waiting != 0 {
             let _ = write!(text, "; {waiting} lists with no command done");
+        }
+        if under_way == 0 {
+            let _ = write!(text, "; none of the {seen} lists the runtime kept was under way");
         }
     }
     text

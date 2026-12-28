@@ -303,8 +303,8 @@ pub(crate) fn window_message(message: u32, wparam: usize, lparam: isize) {
             let vk = key(wparam as u8, lparam);
             if games().has(vk) {
                 asked().known.insert(vk);
-                // Only a key that was up before: one held down repeats itself.
-                if lparam & 1 << 30 == 0 && !crate::held_out() && !crate::ways::pads_alone() {
+                // Only a key that was up before: one held down repeats itself. (Nor one of the trainer's: a tap of its arrow opened the phone.)
+                if lparam & 1 << 30 == 0 && !crate::held_out() && !crate::ways::pads_alone() && !crate::beside::has(vk) {
                     press(vk);
                 }
             }

@@ -2755,6 +2755,25 @@ impl Module {
         true
     }
 
+    /// The input elements the code reads, over the blocks reached from the entry, and whether it reads any at a triangle's corners. (An element
+    /// that is not named by a plain number counts as every one.)
+    pub(crate) fn inputs_read(&self) -> (Vec<u32>, bool) {
+        let named = |start: &str| -> Vec<bool> { self.funcs.iter().map(|f| f.name.starts_with(start)).collect() };
+        let (loads, corners) = (named("dx.op.loadInput"), named("dx.op.attributeAtVertex"));
+        let reached = self.reached();
+        let (mut read, mut at_corners) = (Vec::new(), false);
+        for (_, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
+            for &i in &blk.body {
+                let Op::Call(f, args) = &self.insts[i as usize].op else { continue };
+                at_corners |= corners[*f as usize];
+                if loads[*f as usize] {
+                    read.push(args.get(1).and_then(|&id| self.int_k(id)).map_or(u32::MAX, |(_, id)| id as u32));
+                }
+            }
+        }
+        (read, at_corners)
+    }
+
     /// See [`Usage`]: over the blocks reached from the entry.
     pub(crate) fn usage(&self) -> Usage {
         let mut u = Usage::default();

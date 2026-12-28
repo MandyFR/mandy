@@ -120,6 +120,8 @@ pub enum Target {
     /// Whether it tells people and what stands in front apart by itself: 0
     /// off, 1 on.
     NeuralAutoMask,
+    /// DLSS 5: what is bright keeps its brightness.
+    NeuralKeepLights,
     /// NVIDIA Reflex 2 Frame Warp (`leonida_gpu::framewarp`): 0 off, 1 on.
     FrameWarp,
     /// The most Frame Warp turns a frame, in degrees
@@ -233,7 +235,7 @@ impl Target {
             Target::NeuralLevel => Some("x1"),
             Target::NeuralScale => Some("100%"),
             Target::NeuralLocalTone => Some("auto"),
-            Target::NeuralAutoMask => Some("off"),
+            Target::NeuralAutoMask | Target::NeuralKeepLights => Some("off"),
             Target::FrameWarp => Some("off"),
             Target::FrameWarpReach => Some("1.9"),
             Target::RayReconstruction | Target::RawReflections => Some("off"),
@@ -294,6 +296,7 @@ impl Target {
             | Target::NeuralScale
             | Target::NeuralLocalTone
             | Target::NeuralAutoMask
+            | Target::NeuralKeepLights
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::RayReconstruction
@@ -1069,6 +1072,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LEONIDA_DLSS_NR_AUTO_MASK"),
+    },
+    Setting {
+        key: "neural_keep_lights",
+        page: Page::Picture,
+        label: "Neural rendering: keep lights",
+        about: "What is bright, as lamps, signs and highlights, keeps at least 95% of its brightness and its color.",
+        target: Target::NeuralKeepLights,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LEONIDA_DLSS_NR_KEEP_LIGHTS"),
     },
     Setting {
         key: "hdr",
@@ -2012,7 +2025,7 @@ mod neural_tests {
     /// size, the local contrast with light and colour, no mask.
     #[test]
     fn neural_rendering_controls_are_live_and_default_to_what_there_was() {
-        for (key, default) in [("neural_scale", "100%"), ("neural_local_tone", "auto"), ("neural_auto_mask", "off"), ("neural_skin", "0.5")] {
+        for (key, default) in [("neural_scale", "100%"), ("neural_local_tone", "auto"), ("neural_auto_mask", "off"), ("neural_keep_lights", "off"), ("neural_skin", "0.5")] {
             let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
             assert_eq!((def.page, def.when), (Page::Picture, When::Now), "{key}");
             assert_eq!(def.target.layer_default(), Some(default), "{key}");

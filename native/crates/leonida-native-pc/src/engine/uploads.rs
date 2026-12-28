@@ -28,7 +28,7 @@ const GETS: [u8; 10] = [
 /// The program of this build is mapped at `base` and nothing of it runs yet.
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     // SAFETY: by contract; the bytes are compared.
-    unsafe { super::change(base, AT, &HAS, &GETS, "a list of work that went on after its end") }
+    unsafe { super::mend(base, AT, &HAS, &GETS, "a list of work that went on after its end") }
 }
 
 #[cfg(test)]

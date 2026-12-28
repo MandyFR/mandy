@@ -74,7 +74,6 @@ pub(super) enum Native {
     SetControlValueNextFrame,
     ResetGameplayCam,
     IsIdleCam,
-    EndIdleCam,
     IsSaveInProgress,
     SetCamCoord,
     SetCamRot,
@@ -85,7 +84,7 @@ pub(super) enum Native {
 /// Each native: its slot, its name, the id its handler registers (`mov rcx,
 /// id`), and the handler's offset in the image. The last four of the engine's
 /// own teleport were read in their handlers, which have the usual shape.
-const NATIVES: [(Native, &str, u64, usize); 33] = [
+const NATIVES: [(Native, &str, u64, usize); 32] = [
     (Native::PlayerPedId, "PLAYER_PED_ID", 0x6471_F11F_F69D_8A77, 0x450_4480),
     (Native::GetEntityCoords, "GET_ENTITY_COORDS", 0x6C66_0BB2_5792_A0F9, 0x3c0_9d00),
     (Native::RequestCollisionAtCoord, "REQUEST_COLLISION_AT_COORD", 0x9D5F_CC36_F5C8_DF0E, 0x446_9e80),
@@ -128,7 +127,6 @@ const NATIVES: [(Native, &str, u64, usize); 33] = [
     (Native::SetControlValueNextFrame, "SET_CONTROL_VALUE_NEXT_FRAME", 0x045C_4FA1_175D_A798, 0x4BD_5E70),
     (Native::ResetGameplayCam, "_RESET_GAMEPLAY_CAM_HEADING_AND_PITCH", 0x9594_1094_E5DD_8264, 0x3CD_6210),
     (Native::IsIdleCam, "IS_CINEMATIC_IDLE_CAM_RENDERING", 0x7A1B_32DF_74B5_2D9A, 0x3CD_3DC0),
-    (Native::EndIdleCam, "_TRIGGER_CINEMATIC_CAM_EXIT", 0x2C3F_3E76_6539_A5C9, 0x3CD_9730),
     (Native::IsSaveInProgress, "_IS_SAVE_IN_PROGRESS", 0xF5B0_5E48_C919_637E, 0x446_00C0),
     (Native::SetCamCoord, "SET_CAM_COORD", 0x611B_6219_0611_82BE, 0x3CD_6540),
     (Native::SetCamRot, "SET_CAM_ROT", 0xF528_78E6_9C20_597E, 0x3CD_67E0),

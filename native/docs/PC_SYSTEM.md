@@ -310,6 +310,9 @@ was writing. At most 20 GB (`LEONIDA_NATIVE_DSTORAGE_CACHE_GB`; 0 = none).
 screen it is on, or an ordinary one with an edge; Alt+Enter changes that, and it follows to another screen, or to another size of its own, also if that
 changed while it was minimised. A wish to close it ends the game. Keys and the mouse go to the input side first.
 
+It begins on the screen `LEONIDA_NATIVE_DISPLAY` names as Windows does (`\\.\DISPLAY2`), else on the main one. `leonida.exe` sets it from the display chosen in
+the launcher (`LEONIDA_DISPLAY`); without a choice, the display the usual engine was last on is not looked up.
+
 The player's input method (Chinese, Japanese, Korean) is off in it while the game has the keys: with it every letter comes as "in the making" and not as its
 key. It is on while a box of the menu takes text (F1's search, a row that needs words), and what it has finished goes there.
 
@@ -438,6 +441,8 @@ silent it decodes a frame itself. Every ten seconds the log says how many voices
 The engine plays on the output Windows names, if that has spatial sound (`endpoint.rs`). If it has none, or another program has it for itself, the others
 are tried, each also in plain stereo. The engine looks again only when Windows reports another output, so somebody here tells it to, every two seconds
 while there is no sound at all, and when the right output can be had again.
+How many loudspeakers there are the engine asks Windows itself, and picks its layout by that. The log says both ("Windows mixes for … channels").
+On headphones it takes two channels or eight, so an output that says it is headphones and is set to 5.1 (some sound cards) counts as loudspeakers.
 
 ## What nobody has
 

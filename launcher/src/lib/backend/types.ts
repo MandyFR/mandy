@@ -202,6 +202,8 @@ export interface Definition {
 export interface NativeEngine {
   /** Its programs lie beside leonida.exe: it can be chosen. */
   there: boolean
+  /** The last update left them out: an antivirus, as a rule, did not let one be written. */
+  leftOut?: boolean
   /** The bytes it made in the cache folder. */
   made: number
   /** The folder with the copies of the saves it makes before it has them. */
@@ -709,6 +711,15 @@ export interface MyReport {
   answer: string
   /** The team did something of it since the player last looked. */
   news: boolean
+  /** What the relay knows this launcher by when the player writes back; empty for one sent before that was there. */
+  key: string
+  /** What the player wrote back to `answer`; empty until they do. */
+  back: string
+}
+
+/** `write_back`: how it went. `late`: it is fixed by now, or there is a newer answer. */
+export interface WrittenBack {
+  kind: 'sent' | 'many' | 'late' | 'failed' | 'development'
 }
 
 export interface SavedLogs {
@@ -777,6 +788,8 @@ export interface ProcessStatus {
   mods?: string[]
   /** PLAY only, when it crashed: the mod whose code is among the calls it stopped in. */
   modAtFault?: string | null
+  /** PLAY that crashed: the game's file whose copy did not finish, with both sizes. */
+  shortFile?: string | null
   /** It ended on something the team can look into: a report on it can be sent. */
   reportable?: boolean
   /** What the game itself gave up with, in English (`gameSaid`). */

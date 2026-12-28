@@ -473,7 +473,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
         reprojW = select(tapValid, bilinW * (1.0f - disocc), 0.0f);
 
         float wSum = reprojW.x + reprojW.y + reprojW.z + reprojW.w;
-        if (!(wSum > 0.0f))
+        if (!(wSum > 0.0f) && surfaceClass != LEAVES)
+        {
+            // This frame's light, evened out below (`light_nearby.hlsli` says why).
+        }
+        else if (!(wSum > 0.0f))
         {
             float4 nearby = light_nearby(prevPixF, floor(prevPixF), screenParams.zw, maxCoord, surfaceClass, N, linearZ, depthRejScale, depthBias,
                 asfloat(prevExpBuf.Load(srv_bias(2u))));
