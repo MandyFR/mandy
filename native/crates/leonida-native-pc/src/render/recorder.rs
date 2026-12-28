@@ -165,6 +165,8 @@ pub(crate) struct Renderer {
     /// Indirect arguments: draws, indexed draws, dispatches, mesh draws.
     signatures: [ID3D12CommandSignature; 4],
     nothing: Mapped,
+    /// What takes a mesh pipeline's place in a list ([`mesh_rest`]); none where mesh pipelines may stay.
+    mesh_rest: Option<ID3D12PipelineState>,
     pub(crate) kept: Kept,
     pub(crate) rays: Rays,
     estimate: Estimate,
@@ -287,6 +289,7 @@ impl Renderer {
             ],
             pieces: Blocks::new((views.tables.bytes - WORDS) / PIECE),
             nothing: Mapped::new(device, NOTHING)?,
+            mesh_rest: mesh_rest::pipeline(device),
             kept: Kept::new(space.clone()),
             rays: Rays::new(device, space.mapper())?,
             estimate: Estimate::default(),
@@ -671,6 +674,8 @@ pub(crate) struct Recorder {
     word_scratch: Vec<u32>,
     /// A table of the call that is being recorded is longer than [`MOST_WORDS`]: the call is left out.
     too_long: bool,
+    /// A mesh pipeline is in place that must not stay there ([`mesh_rest`]).
+    mesh: bool,
 }
 
 /// Reads a `T` of the context.
@@ -695,6 +700,8 @@ mod transfer;
 use transfer::{Asking, Queries, Uploads};
 #[path = "structures.rs"]
 mod structures;
+#[path = "mesh_rest.rs"]
+mod mesh_rest;
 #[path = "estimate.rs"]
 pub(crate) mod estimate;
 use estimate::{Estimate, Role};
@@ -741,6 +748,7 @@ impl Recorder {
             last_view: None,
             word_scratch: Vec::new(),
             too_long: false,
+            mesh: false,
         })
     }
 
@@ -812,6 +820,14 @@ impl Recorder {
     /// This and every other `unsafe` function here: the recorder's context is one of the engine's, and this is the thread that records
     /// into it.
     pub(crate) unsafe fn begin(&mut self) -> bool {
+        // SAFETY: the caller's.
+        let open = unsafe { self.begin_draw() };
+        self.rest();
+        open
+    }
+
+    /// The same for a draw, which may go on with the mesh pipeline that is in place ([`mesh_rest`]).
+    unsafe fn begin_draw(&mut self) -> bool {
         let r = self.shared();
         let list = self.block + block::LIST;
         let take = if self.compute_queue { r.engine.take_async } else { r.engine.take };
@@ -857,7 +873,7 @@ impl Recorder {
         self.sets = Default::default();
         self.fixed = Fixed::default();
         self.vertices.clear();
-        self.state = 0;
+        (self.state, self.mesh) = (0, false);
         self.targets_of = None;
         self.beside.clear();
         // What is left of a piece or a block goes with its frame: some frames on it is another recorder's. (Each of the engine's: a copy shows what a
@@ -884,6 +900,7 @@ impl Recorder {
     /// Our list ends here, if one is open: it runs in front of the engine's list it was begun for.
     pub(crate) fn end(&mut self) {
         self.loose = false;
+        self.rest();
         let Some(mut open) = self.open.take() else { return };
         let r = self.shared();
         self.end_queries(&open.list);
@@ -1062,7 +1079,7 @@ impl Recorder {
     pub(crate) unsafe fn draw(&mut self, work: Work) {
         // SAFETY: the caller's, all the way down.
         unsafe {
-            if !self.begin() {
+            if !self.begin_draw() {
                 return;
             }
             let (bits, before) = self.raised(Pipe::Graphics);
@@ -1103,6 +1120,9 @@ impl Recorder {
             self.mark_draw();
             let role = self.role();
             let mut fixed = self.fixed_state(&list, made, work);
+            if role == Some(Role::MirrorSky) {
+                self.rest();
+            }
             if role == Some(Role::MirrorSky) && fixed.is_some() && self.light_mirror(&list) {
                 fixed = self.bind_targets(&list).ok().and_then(|()| self.fixed_state(&list, made, work));
             }
@@ -1119,7 +1139,7 @@ impl Recorder {
             if waits_for_windows(self.hashes()[2], work) {
                 self.tracker.memory();
             }
-            self.tracker.emit(&list);
+            self.emit_for_draw(&list, made);
             let counted = if listing::on() { listing::count(&list) } else { None };
             let mut drawn = true;
             let began = slow::begins();
@@ -1330,6 +1350,7 @@ impl Recorder {
         if let Some(clock) = clock::running()
             && let Some(open) = &mut self.open
         {
+            mesh_rest::take_off(self.r.mesh_rest.as_ref(), &open.list, &mut self.mesh, &mut self.state);
             let mut kind = DefaultHasher::new();
             let by_program = clock::wanted() > 1;
             (self.targets_of, by_program.then_some(self.object)).hash(&mut kind);
@@ -1350,7 +1371,9 @@ impl Recorder {
             r.why("arguments of the card's outside the space");
             return false;
         };
+        // (It copies them: not behind a mesh pipeline that must not stay.)
         if crash::on()
+            && !self.mesh
             && let Some(open) = &mut self.open
         {
             // SAFETY: the list being recorded and a live buffer.
@@ -1796,8 +1819,8 @@ impl Recorder {
         }
         // SAFETY: objects that live as long as the pipelines do; a list of ours.
         unsafe {
-            if self.state != state.as_raw() as usize {
-                self.state = state.as_raw() as usize;
+            if self.state != state.as_raw() as usize && !self.sets_later(made) {
+                (self.state, self.mesh) = (state.as_raw() as usize, false);
                 made.set(&list);
             }
             if self.sets[n].signature != signature.as_raw() as usize {
