@@ -41,8 +41,8 @@ pub(super) fn interval() -> u32 {
     }
 }
 
-/// For how many refreshes each picture of frame generation stays on a Mac's screen. A thread of ours sends them at even steps, but the card is at the
-/// engine's next frame then and comes to them early or late, by up to a step: at 120 a second, one in three was seen for one refresh too few or too
+/// For how many refreshes each picture stays on a Mac's screen. The engine's frames, and those generated between them, are sent at even steps, but the card
+/// is at the next frame then and comes to them early or late, by up to a step: at 120 refreshes a second, one in three was seen for one too few or too
 /// many (measured, `docs/macos.md`). A present that says how long it stays is kept until then by the system, whenever the card was through with it.
 #[derive(Default)]
 pub(super) struct Stays {

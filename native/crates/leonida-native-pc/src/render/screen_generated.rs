@@ -92,8 +92,7 @@ pub(super) struct Generated {
     made: u64,
     /// The times of what is shown; none inside: they are not to be had.
     even: Option<Option<Even>>,
-    /// For how many refreshes each stays on a Mac's screen; elsewhere they go as they come.
-    came: refresh::Stays,
+    /// For how many refreshes each stays on a Mac's screen; 0: they go as they come.
     stays: u32,
 }
 
@@ -254,7 +253,7 @@ impl State {
         // (How long the frame took, for AMD's.)
         let milliseconds = self.generated.shown.replace(now).map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f32() * 1000.0);
         if self.apart {
-            self.generated.stays = self.generated.came.frame(now, each, frames::screen_hertz());
+            self.generated.stays = self.came.frame(now, each, frames::screen_hertz());
         }
         if earlier.is_none() && let Some(Some(even)) = &mut self.generated.even {
             even.anew();

@@ -81,8 +81,9 @@ Measured on the Mac above unless it says otherwise.
 * **A picture is on the screen for as long as its present says.** Generated pictures are sent every 15 to 18 ms at 60 a second, but the card is at the engine's next frame then, and was
   through with them 5 to 28 ms apart. (The window's queue has a high priority, which D3DMetal shows no sign of handing on.) By Apple's own figures for the window (`MTL_HUD_LOG_ENABLED=1`), on the 120 Hz screen of a MacBook,
   none was lost, and one in three stayed for one refresh too few or too many. Drawing them ahead of their time changed next to nothing (70 % right for 66 %), and `Present(1)` made it worse (51 %). With
-  `Present(2)` the system keeps each for two refreshes whenever the card was through with it: 6,421 of 6,421 to the nearest percent, turn about in the same run with 70 % without; on a tour of six minutes 21,585 of
-  21,641. `refresh.rs` (`Stays`) counts how many refreshes that is, by the frames of late and the screen's rate. Not measured: a screen of 60 Hz, one with a variable rate, and what it adds to the delay of the controls.
+  `Present(2)` the system keeps each for two refreshes whenever the card was through with it: all of 6,421 to the nearest percent, where 70 % were right in the
+  same run without, by turns of 20 seconds; on a tour of six minutes 21,585 of 21,641. The engine's own frames, 30 a second without any generated, gain as much: 72 % stayed for four refreshes, and to the nearest percent all with
+  `Present(4)`. `refresh.rs` (`Stays`) counts how many refreshes that is, by the frames of late and the screen's rate; `sync_interval` and `pace` go before it. Not measured: a screen of 60 Hz, one with a variable rate, and what it adds to the delay of the controls.
 * **`GetCachedBlob` gives no bytes** ("Pipelines before play" in PC_RENDER.md).
 * **A stuck card stays stuck.** No device is lost, and the process cannot be ended: it stays, with its memory, and the card goes on at full load until
   the Mac is started again. `LEONIDA_NATIVE_D3D12_DRED=1` says in the log what the card was at.

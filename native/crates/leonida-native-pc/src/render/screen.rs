@@ -103,6 +103,8 @@ struct State {
     apart: bool,
     chain: Option<Chain>,
     generated: Generated,
+    /// When the engine's frames came, where the window stands apart: for how long each stays.
+    came: refresh::Stays,
     /// The picture without what lies over it, for Streamline, and whether that wanted anything of the frame before.
     plain: Option<Plain>,
     gathered: bool,
@@ -155,6 +157,7 @@ impl Screen {
             apart,
             chain: None,
             generated: Generated::default(),
+            came: refresh::Stays::default(),
             plain: None,
             gathered: false,
             inside: None,
@@ -419,7 +422,10 @@ impl State {
         if intels {
             xefg::before_present();
         }
-        let done = chain.present(if through { streamline::on() } else { intels || self.generated.on() }, 0);
+        // (With pictures of ours between, [`Self::generates`] has counted this one.)
+        let paced = if through { streamline::on() } else { intels || self.generated.on() };
+        let stays = if self.apart && !through && !paced && !refresh::sees_to_it() { self.came.frame(Instant::now(), 0, frames::screen_hertz()) } else { 0 };
+        let done = chain.present(paced, stays);
         if intels {
             xefg::after_present();
         }
@@ -1016,7 +1022,7 @@ impl Chain {
     /// `paced`: a thread of ours sees to the time, and nobody waits here; `stays`: for so many refreshes at the least ([`refresh::Stays`]; 0: not said).
     fn present(&self, paced: bool, stays: u32) -> Result<(), String> {
         let even = !paced && refresh::wait(&self.swap, frames::drawn());
-        let interval = if paced { stays } else { refresh::interval() };
+        let interval = if paced || stays > 0 { stays } else { refresh::interval() };
         let (interval, how) = match (interval, !even && self.past_refresh()) {
             (0, true) => (0, DXGI_PRESENT_ALLOW_TEARING),
             (n, _) => (n, DXGI_PRESENT(0)),
