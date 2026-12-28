@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
-use super::super::bindings::tests::{COMPUTE, Data, PIXEL, TABLE, VERTEX};
+use super::super::bindings::tests::{COMPUTE, Data, MESH, PIXEL, TABLE, VERTEX};
 use super::super::decode::{BufferView, Form};
 use super::super::files::Files;
 use super::super::pack::tests::pack;
@@ -466,6 +466,61 @@ fn a_runaway_count_of_particles_is_held() {
     d.rec.segment();
     let said = d.gpu.complaints();
     assert!(said.is_empty(), "{said:?}");
+}
+
+/// Constants read at a place a program works out: as they are within the engine's view of them, and nought past its end where they have one.
+#[test]
+fn constants_read_anywhere_end_on_amds_cards() {
+    use super::super::card::{Radeon, TEST_RADEON};
+    const READS: &str = "
+        cbuffer W : register(b0) { uint4 w[1]; };
+        cbuffer Taken : register(b128, space1) { uint4 rows[4096]; };
+        RWByteAddressBuffer o : register(u4, space1);
+        [numthreads(1, 1, 1)] void main() { o.Store2(0, uint2(rows[w[0].x].y, rows[w[0].y].x)); }";
+    let Some(code) = compiled("cs_6_6", READS) else { return };
+    let (a, constants) = (u32::from(TABLE_A), u32::from(CONSTANTS));
+    let data = Data {
+        words: vec![[0, constants, FROM_CONSTANTS, 0], [1, constants, FROM_CONSTANTS, 1]],
+        constant_reads: vec![[a, 0, 0, 2]],
+        cbvs: vec![[128, a, 0]],
+        roots: [vec![128], vec![], vec![ROOT_UAV]],
+        ..Data::of(COMPUTE)
+    };
+    const ONE: u64 = 0x1d44_a723_bdeb_bf27;
+    for amd in [false, true] {
+        TEST_RADEON.set(amd.then_some(Radeon::Rdna3));
+        let object = Object { programs: vec![(5, ONE)], parts: vec![] };
+        let Some(mut d) = Desk::new("anywhere", &[(ONE, 3, 0, data.written(), code.clone())], &[object]) else { return };
+        let layout = d.layout(1, &[], &[], &[(1, 0)]);
+        let program = d.m.take(0x130);
+        put(program + 0xe8, layout);
+        put(program + 0x108, [TABLE_A, 0xff, 0xff, 0xff]);
+        put(program + 0x112, [ROOT_UAV, 1]);
+        put(program + 0x120, 1usize);
+        d.set(at::PROGRAM, program);
+        d.set(Pipe::Compute.values().3, RESULTS);
+        // (The second time they begin on a multiple of 16 bytes and not of 256: a copy is read then.)
+        for at in [0x400, 0x810] {
+            d.arena_words(at, &(100..164).collect::<Vec<u32>>());
+            // Behind the view, in the same memory.
+            d.arena_words(at + 0x100, &(900..964).collect::<Vec<u32>>());
+            d.constants(1, ARENA + at as u64, 256);
+            d.set(Pipe::Compute.values().1, [3u32, 16]);
+            d.raise(engine::table_bits(0));
+            // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+            unsafe { d.rec.dispatch([1, 1, 1], None) };
+            let read = d.results(2);
+            assert_eq!(read[0], 113, "{amd} {at:#x}");
+            if amd {
+                assert_eq!(read[1], 0, "{at:#x}: past the end");
+            } else if at == 0x400 {
+                assert_eq!(read[1], 900, "a root view has no end");
+            }
+        }
+        d.rec.segment();
+        d.quiet();
+    }
+    TEST_RADEON.set(None);
 }
 
 #[test]
@@ -1159,6 +1214,165 @@ fn draws_of_every_kind_make_the_picture_they_should() {
     d.rec.segment();
     d.r.frame();
     d.quiet();
+}
+
+/// What the steps of [`meshes`] leave: the picture, how many lists they took, and after which of them a mesh pipeline was in place.
+struct Meshes {
+    picture: Vec<u32>,
+    lists: usize,
+    barriers: u64,
+    stays: Vec<bool>,
+}
+
+/// Mesh draws of a row each with a dispatch, copied bytes and a wait between them, eight rows in all, and then so many `more` of the last.
+/// `cut`: how long a list gets ([`list_cut`]); as it is by itself without.
+fn meshes(name: &str, hash: u64, cut: Option<u32>, more: usize) -> Option<Meshes> {
+    const MESHES: &str = "
+        cbuffer W : register(b0) { uint4 w[1]; };
+        struct O { float4 at : SV_Position; };
+        [outputtopology(\"triangle\")] [numthreads(1, 1, 1)] void main(out vertices O v[3], out indices uint3 t[1]) {
+            SetMeshOutputCounts(3, 1);
+            for (uint n = 0; n < 3; ++n) v[n].at = float4(n == 1 ? 3 : -1, n == 2 ? 3 : -1, 0, 1);
+            t[0] = uint3(0, 1, 2);
+        }";
+    const COLOUR: &str = "cbuffer W : register(b0) { uint4 w[1]; }; float4 main() : SV_Target { return float4(w[0].x / 255.0, 0, 0, 1); }";
+    let code: Vec<_> = [("ms_6_5", MESHES), ("ps_6_0", COLOUR), ("cs_6_0", READS_PICTURE)].iter().map_while(|(profile, source)| compiled(profile, source)).collect();
+    let Ok([mesh, colour, picture]) = <[Vec<u8>; 3]>::try_from(code) else { return None };
+    let (a, constant) = (u32::from(TABLE_A), [0, u32::from(CONSTANTS), FROM_CONSTANTS, 0]);
+    let programs = [
+        (hash, 4, 0, Data { words: vec![constant], ..Data::of(MESH) }.written(), mesh),
+        (0x62, 2, 0, Data { words: vec![constant], ..Data::of(PIXEL) }.written(), colour),
+        (0x54, 3, 0, Data { srvs: vec![[0, a, 0, 2]], roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::of(COMPUTE) }.written(), picture),
+    ];
+    let mut parts = drawing(3, 0x62, false).parts;
+    parts.retain(|(kind, _)| !matches!(kind, 12 | 14 | 16 | 21));
+    let objects = [Object { programs: vec![(7, hash), (1, 0x62)], parts }, Object { programs: vec![(5, 0x54)], parts: vec![] }];
+    let mut d = Desk::new(name, &programs, &objects)?;
+    d.rec.cut = cut.unwrap_or(d.rec.cut);
+    let pipeline = d.m.take(0x40);
+    put(pipeline + 0x1d, 0x80u8);
+    put(pipeline + 0x38, 1usize);
+    let layout = d.m.take(0x90);
+    put(layout + 0x30, d.layout(0, &[], &[], &[]));
+    put(layout + 0x50, [0xffu8; 4]);
+    put(layout + 0x56, [CONSTANTS, 2]);
+    d.set(at::LAYOUT, layout);
+    let of_dispatches = d.layout(1, &[(6, 0)], &[], &[]);
+    let program = d.m.take(0x130);
+    put(program + 0xe8, of_dispatches);
+    put(program + 0x108, [TABLE_A, 0xff, 0xff, 0xff]);
+    put(program + 0x112, [ROOT_UAV, 1]);
+    put(program + 0x120, 2usize);
+    d.set(at::PROGRAM, program);
+    d.set(Pipe::Compute.values().3, RESULTS);
+    let shape = [3, 0, 0, 0, 8, 0, 8, 1 | 1 << 16, 28, 1, 0, 0, TARGET, 0u32];
+    let target = api::plain(shape, 0);
+    let onto = d.onto(0, target, false, None);
+    d.r.views.own(30, target, &shape, None, false);
+    d.set(at::TARGETS, onto);
+    d.set(at::TARGET_COUNT, 1u32);
+    d.set(at::VIEWPORT, [0f32, 0.0, 8.0, 8.0, 0.0, 1.0]);
+    d.set(at::PIPELINE, pipeline);
+    d.bind(0, 6, d.record(30));
+    // The engine says so before a program reads the target.
+    let record = d.m.take(64);
+    put(record + 0x10, [2u32, 6]);
+    put(record + 0x18, target);
+    put(record + 0x20, [u32::MAX, 0, 0, 0, 0, 0]);
+    let reads = |d: &mut Desk| {
+        let b = engine::GRAPHICS_BLOCK;
+        d.set(b + block::GROUPS, [1u32, 1]);
+        d.set(b + block::GROUPS + 8, record);
+        d.set(b + block::GROUP_COUNT, 1u32);
+        d.raise(engine::table_bits(0));
+        // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+        unsafe { d.rec.dispatch([1, 1, 1], None) };
+    };
+    let mut stays = Vec::new();
+    // SAFETY: the context is as the engine leaves it before each call, and this is its thread.
+    unsafe {
+        for row in 0..8 + more as i32 {
+            let y = row.min(7);
+            d.set(at::SCISSOR, [0i32, y, 8, 1]);
+            d.set(Pipe::Graphics.values().1, [10 * (y as u32 + 1), 0]);
+            d.rec.draw(Work::Groups { count: 1 });
+            stays.push(d.rec.mesh);
+            match row {
+                // A dispatch that reads what is there so far, bytes copied, and a wait alone.
+                2 => reads(&mut d),
+                4 => assert!(d.rec.begin() && d.rec.copy_bytes(HIGH + 0x40, HIGH, 16).is_ok()),
+                5 => d.rec.tracker.memory(),
+                _ => continue,
+            }
+            stays.push(d.rec.mesh);
+        }
+    }
+    reads(&mut d);
+    let picture = d.results(64);
+    d.rec.segment();
+    d.rec.tell();
+    assert_eq!((d.count(|c| &c.draws), d.count(|c| &c.left_out)), (8 + more as u64, 0), "{}", d.r.line());
+    d.quiet();
+    let lists = d.ran.lock().unwrap().tokens.len();
+    Some(Meshes { picture, lists, barriers: d.count(|c| &c.barriers), stays })
+}
+
+fn rows_of_meshes() -> Vec<u32> {
+    (0..64).map(|n| 0xff00_0000 | 10 * (n / 8 + 1)).collect()
+}
+
+/// On Intel's cards no mesh pipeline is in place when something else is recorded; on others all is as it was. The picture is the same.
+#[test]
+fn a_mesh_pipeline_does_not_stay_behind_its_draws_on_intels_cards() {
+    use super::super::card::{Intel, TEST_INTEL};
+    let Some(usual) = meshes("meshes", 0x61, None, 0) else { return };
+    assert_eq!((&usual.picture, usual.lists), (&rows_of_meshes(), 1));
+    assert!(usual.stays.iter().all(|stays| !stays), "nothing is kept of it on another card");
+    for card in [Intel::First, Intel::Other] {
+        TEST_INTEL.set(Some(card));
+        let spared = meshes("meshes-rest", 0x61, None, 0);
+        TEST_INTEL.set(None);
+        let spared = spared.expect("as before");
+        assert_eq!((spared.picture, spared.lists), (usual.picture.clone(), 1), "{card:?}");
+        // (Behind each draw; not behind the dispatch and the copy. What only waits comes with the next draw.)
+        assert_eq!(spared.stays, [true, true, true, false, true, true, false, true, true, true, true], "{card:?}");
+    }
+}
+
+/// A long list goes on in the next one, in the same order and in front of the same list of the engine's; nothing of the picture is another.
+#[test]
+fn a_long_list_is_cut_on_intels_newer_cards() {
+    use super::super::card::{Intel, TEST_INTEL};
+    assert_eq!([None, Some(Intel::First), Some(Intel::Other)].map(|card| list_cut_for(None, card)), [0, 0, 256]);
+    assert_eq!([None, Some(Intel::Other)].map(|card| [list_cut_for(Some(0), card), list_cut_for(Some(64), card)]), [[0, 64]; 2]);
+    const MORE: usize = 100;
+    let Some(whole) = meshes("whole", 0x61, None, MORE) else { return };
+    assert_eq!((&whole.picture, whole.lists), (&rows_of_meshes(), 1), "on another card nothing is cut");
+    TEST_INTEL.set(Some(Intel::Other));
+    let cut = meshes("cut", 0x61, None, MORE);
+    TEST_INTEL.set(None);
+    let cut = cut.expect("as before");
+    assert_eq!(cut.picture, whole.picture);
+    // (More than 108 mesh draws of eight, and fewer than twice as many units with their barriers.)
+    assert!((4..=8).contains(&cut.lists), "{} lists", cut.lists);
+    assert_eq!(meshes("short", 0x61, Some(24), 0).expect("as before").picture, whole.picture);
+}
+
+/// The plants a car throws up in a field wait for each other on an RX 7000, and on no other card; other mesh draws wait nowhere.
+#[test]
+fn plants_thrown_up_are_drawn_one_after_the_other_on_an_rx_7000() {
+    use super::super::card::{Radeon, TEST_RADEON};
+    const PLANTS: u64 = 0xb092_3317_5cb8_6373;
+    let Some(usual) = meshes("plants", PLANTS, None, 0) else { return };
+    for (card, hash, more) in [(Radeon::Rdna3, PLANTS, true), (Radeon::Rdna3, 0x61, false), (Radeon::Rdna2, PLANTS, false), (Radeon::Later, PLANTS, false)] {
+        TEST_RADEON.set(Some(card));
+        let drawn = meshes("plants-in-turn", hash, None, 0);
+        TEST_RADEON.set(None);
+        let drawn = drawn.expect("as before");
+        assert_eq!(drawn.picture, usual.picture);
+        // (Eight draws. In front of the first, the ones behind the dispatch, the copy and the wait there is a barrier in any case.)
+        assert_eq!(drawn.barriers - usual.barriers, if more { 4 } else { 0 }, "{card:?} {hash:x}");
+    }
 }
 
 /// The engine's objects of textures and buffers.
