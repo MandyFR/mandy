@@ -128,10 +128,6 @@ fn has_pack(folder: &Path) -> bool {
 
 /// `ready-<number>.bin`: once everything is compiled for a card and driver (`render/prepare.rs`).
 fn has_pipelines(folder: &Path) -> bool {
-    // (On a Mac they are made as the game asks for them: mandy.sh, LEONIDA_NATIVE_RENDER_PREPARE.)
-    if cfg!(target_os = "macos") {
-        return true;
-    }
     let ready = |name: &str| name.starts_with("ready-") && name.ends_with(".bin");
     let files = [folder.join("pipelines/pc"), folder.join("pipelines")];
     files.iter().flat_map(fs::read_dir).flatten().flatten().any(|entry| entry.file_name().to_str().is_some_and(ready))
@@ -379,21 +375,6 @@ mod tests {
         assert!(include_str!("../../../apps/leonida/src/mod_files.rs").contains(r#"tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded")"#));
     }
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn on_a_mac_a_first_start_makes_the_pack_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = Config::default();
-        config.paths.cache_dir = dir.path().to_owned();
-        assert_eq!((state(&config), needs(&config).len()), (PrepareState::NotPrepared, 1));
-        let program = dir.path().join(FOLDER).join("program");
-        fs::create_dir_all(&program).unwrap();
-        fs::write(program.join("render.pack"), b"pack").unwrap();
-        fs::write(program.join("render.pack.from"), b"for").unwrap();
-        assert_eq!((state(&config), needs(&config).len()), (PrepareState::Prepared, 0));
-    }
-
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn what_it_made_says_what_its_next_start_makes() {
         let dir = tempfile::tempdir().unwrap();

@@ -9,6 +9,14 @@ use crate::render::testgpu::Gpu;
 /// The other process of [`another_process_compiles_what_is_missing`]: its folder.
 const OTHER: &str = "LEONIDA_NATIVE_TEST_COMPILES";
 
+/// The launcher's "Compile" asks for all of it and for no game.
+#[test]
+fn only_the_launchers_word_ends_a_start_behind_its_preparation() {
+    assert!(nothing_else("only") && nothing_else(" only "));
+    assert!(["", "0", "1", "later: it looked", "only this"].iter().all(|asked| !nothing_else(asked)));
+    assert_eq!(not_now("only"), None, "it looks for what is missing first");
+}
+
 #[test]
 fn nothing_is_missing_only_for_what_was_looked_at() {
     let folder = test_folder("ready");

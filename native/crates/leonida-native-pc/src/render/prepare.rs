@@ -47,7 +47,7 @@ use crate::system::{gone, log_beside, roomy};
 
 /// So many threads do it (1: all of the processor's but two), and then the process ends.
 const COMPILES: &str = "LEONIDA_NATIVE_RENDER_COMPILE";
-/// `0`: the start does not look whether something is missing. `later: <why>`: nor does it, for leonida.exe did just before; the starts after it that
+/// `only`: this start makes what is missing and ends; no game begins (the launcher's "Compile", on a Mac). `0`: the start does not look whether something is missing. `later: <why>`: nor does it, for leonida.exe did just before; the starts after it that
 /// the menu makes have that too, but for one that is to look ([`begins_again`]).
 const LOOKS: &str = "LEONIDA_NATIVE_RENDER_PREPARE";
 /// For the process that compiles: handles of the sheet and of the game's process.
@@ -162,6 +162,11 @@ const DONE: &str = "prepared.txt";
 /// Why leonida.exe, which has just looked, wants no other look in this start.
 fn not_now(asked: &str) -> Option<&str> {
     asked.trim().strip_prefix("later:").map(str::trim)
+}
+
+/// Nothing else is wanted of this start: the game does not begin behind it.
+fn nothing_else(asked: &str) -> bool {
+    asked.trim() == "only"
 }
 
 /// Removes what says that nothing is missing, and with `all` what was compiled, the names of what is finished and of what the driver crashes on. The lists
@@ -321,6 +326,14 @@ impl Drop for Shared {
 /// Before the game begins: has everything compiled that is missing for this card, its driver and these programs. Whatever comes of it, the game can
 /// begin behind this; what is not kept is compiled when it is first drawn with.
 pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
+    makes_what_is_missing(device, places);
+    if std::env::var(LOOKS).is_ok_and(|asked| nothing_else(&asked)) {
+        tracing::info!("PC renderer: nothing else was asked of this start ({LOOKS}=only): the game does not begin");
+        gone(0);
+    }
+}
+
+fn makes_what_is_missing(device: &ID3D12Device, places: &Places) {
     let Some(folder) = folder(places) else { return };
     // (Why there is no card to name is said where what is kept is opened.)
     let Ok(head) = compiled::card(device) else { return };

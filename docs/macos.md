@@ -11,7 +11,7 @@ fitted Metal's 32 KiB (below); in the two places looked at since, nothing is. By
 signs and headlights light what they should, roads and skin are wet, at 26.7 to 30.0 frames a second. Falling drops could not be made out for certain in still pictures. A tour of
 fifteen stops in the city (760 s, with rays) had 28.8 or more at thirteen of them, 26.2 at one, and 16.3 at one where programs were compiled for 8 s in one frame; the next one 30.0 at
 thirteen, 28.6 at one and 25.5 at one, where the camera stood lower and saw down the street. Views that full come to some 25 in both. Those starts had
-`LEONIDA_NATIVE_RENDER_PREPARE=0`: without it some 110,000 pipelines are compiled before play. It has been played by hand for an hour, on that Mac, with no address fault
+`LEONIDA_NATIVE_RENDER_PREPARE=0`, with which the pipelines are compiled as they are first drawn with. It has been played by hand for an hour, on that Mac, with no address fault
 in the system's log. The launcher runs there as a program of the Mac's own ("The launcher", below); what is given out is built for Windows alone.
 On a PC nothing of this counts: it goes by `wine_get_host_version` (`on_mac`) or by the kind of card.
 
@@ -50,7 +50,7 @@ the same folder. It looks first whether Wine, D3DMetal, Microsoft's `d3dcompiler
 that). `tools/macos/make-app.sh --program "/path/to/the folder with leonida.exe"` makes `target/macos/Mandy.app` of it, for a double click: it asks once where the game is and says
 in a window what is missing. It is for the Mac it was made on. Where there is no `settings.ini` yet, a start writes one for the picture (`data/7952987A`; the menu, F1, changes it, which no variable would let it): 2560x1440 made by
 MetalFX of 1280x720, or on a MacBook's own screen 2304x1440 of 1152x720, one generated picture to a frame. It also tells Wine once to use the screen's own pixels (`RetinaMode`): else it draws for a screen of half the
-size each way. The console is the one the menu was told last, else Series S; `MANDY_CONSOLE` goes before both. A first start makes `render.pack`, some six minutes; a small window (`tools/macos/progress.js`) says how far it is until the game has one.
+size each way. The console is the one the menu was told last, else Series S; `MANDY_CONSOLE` goes before both. A first start makes `render.pack`, some six minutes, and then compiles the pipelines, about 110,000 ("Pipelines before play" in PC_RENDER.md): 7 min 33 s on that Mac with 10 threads on 28 December 2026, a sixth of them known to D3DMetal from play before, and 4.3 GB in D3DMetal's own file. Whoever breaks off goes on there the next time. Compiled in play each new one held the picture up for some 0.4 s. In the launcher "Compile only" under PLAY and "Compile now" on MAC SETUP do that and begin no game (`LEONIDA_NATIVE_RENDER_PREPARE=only`); a small window (`tools/macos/progress.js`) says how far it is until the game has one.
 `tools/macos/tests` tests all three with a made-up Wine.
 
 **The game begins in a window** with nearly all of the screen, as other programs do on a Mac: its green button gives it a full screen of its own, right below the camera. (The menu's "Borderless" covers the screen by itself and

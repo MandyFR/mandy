@@ -72,7 +72,6 @@ data="$MANDY_HOME/data"; [ -z "$LEONIDA_DATA_DIR" ] || data="$(printf %s "${LEON
 options="$data/7952987A/settings.ini"; [ -d "$data" ] || options=
 export LEONIDA_CACHE_DIR="${LEONIDA_CACHE_DIR:-$(win "$MANDY_HOME/cache")}" LEONIDA_DATA_DIR="${LEONIDA_DATA_DIR:-$(win "$MANDY_HOME/data")}"
 export LEONIDA_NATIVE="${LEONIDA_NATIVE:-1}" LEONIDA_NATIVE_RAY_TRACING="${LEONIDA_NATIVE_RAY_TRACING:-hardware}"
-export LEONIDA_NATIVE_RENDER_PREPARE="${LEONIDA_NATIVE_RENDER_PREPARE:-0}"
 
 # Apple's bridge from DLSS to MetalFX comes with D3DMetal, under a name of its own. Wine looks for it as nvngx, and it for the names of NVIDIA's models: empty files do.
 # (Links in a folder of ours: Wine's own is not touched. And no D3DM_ENABLE_METALFX: with it the card says it is NVIDIA's, and all programs would be made anew for one.)

@@ -457,6 +457,12 @@ fn same_folder(a: &Path, b: &Path) -> bool {
 }
 
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
+    #[cfg(target_os = "macos")]
+    if kind == Kind::Shaders {
+        let mut child = prepare_command(config, root, Kind::Play)?;
+        child.env(PREPARES, "only");
+        return Ok(child);
+    }
     let mut child = prepare_env(config, root, kind)?;
     if kind != Kind::Play {
         return Ok(child);
@@ -482,8 +488,16 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     Ok(child)
 }
 
+/// `only`: the native engine compiles what is missing, and no game begins behind it (`render/prepare.rs`).
+#[cfg(target_os = "macos")]
+const PREPARES: &str = "LEONIDA_NATIVE_RENDER_PREPARE";
+
 /// "Prepare shaders"' arguments: `first-start <game exe>`, the precompile PLAY runs before the title.
 fn shader_args(child: &mut Command, config: &Config) {
+    // (A start of the native engine's, which has its arguments already: `prepare_command`.)
+    if cfg!(target_os = "macos") {
+        return;
+    }
     child.arg("first-start").arg(config.paths.game_dir.join(GAME_EXE));
 }
 
@@ -4653,6 +4667,23 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         fs::write(&ini, text).unwrap();
         assert_eq!(passed(&config, &root, "LEONIDA_RESOLUTION"), None);
         assert_eq!(settings::load(&data).unwrap()["resolution"], DEFAULT);
+    }
+
+    /// The usual engine's step (`first-start`) knows nothing of the native one's pipelines, and a Mac has no other engine.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn on_a_mac_compiling_is_a_start_that_ends_before_the_game() {
+        let temp = tempfile::tempdir().unwrap();
+        let (config, root) = play_config(temp.path());
+        let mut child = prepare_command(&config, &root, Kind::Shaders).unwrap();
+        shader_args(&mut child, &config);
+        let args: Vec<_> = child.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert_eq!(args.first().map(String::as_str), Some("run"), "{args:?}");
+        assert!(args.contains(&"--execute".to_owned()) && !args.contains(&"first-start".to_owned()));
+        let of = |child: &Command, name: &str| child.get_envs().find(|(key, _)| *key == name).and_then(|(_, value)| Some(value?.to_string_lossy().into_owned()));
+        assert_eq!((of(&child, PREPARES).as_deref(), of(&child, "LEONIDA_NATIVE").as_deref()), (Some("only"), Some("1")));
+        // PLAY prepares what is missing and goes on.
+        assert_eq!(of(&prepare_command(&config, &root, Kind::Play).unwrap(), PREPARES), None);
     }
 
     #[test]

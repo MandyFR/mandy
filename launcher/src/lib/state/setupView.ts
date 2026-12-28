@@ -38,7 +38,7 @@ export interface CheckRowsInput {
   checks: SetupCheck[]
   run: RunState
   prepare: PrepareState
-  /** PLAY starts the native engine: the usual engine's shaders are nobody's concern, and it makes its own as it starts. */
+  /** PLAY starts the native engine where there is another: the usual engine's shaders are nobody's concern, and it makes its own as it starts. */
   native?: boolean
   stats: LauncherStats | null
   packages: Package[]

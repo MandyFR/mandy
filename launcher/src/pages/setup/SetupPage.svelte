@@ -48,7 +48,7 @@
       fixProgress: setup.fixProgress,
       run: run.state,
       prepare: prepare.state,
-      native: engine.native,
+      native: engine.marked,
       stats: stats.current,
       packages: runtimes.packages,
       installFailed,

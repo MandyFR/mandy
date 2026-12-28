@@ -128,6 +128,21 @@ test('a Mac, which has no other engine, does not say which one it is', async () 
   }
 })
 
+test('on a Mac its pipelines are compiled from PLAY’s line and from the setup page', async () => {
+  const user = userEvent.setup()
+  const agent = vi
+    .spyOn(navigator, 'userAgent', 'get')
+    .mockReturnValue('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)')
+  try {
+    await start('native-first')
+    expect(within(await screen.findByTestId('status-line')).getByRole('button', { name: 'Compile only' })).toBeEnabled()
+    await user.click(screen.getByRole('tab', { name: /^Mac Setup/i }))
+    expect(await screen.findByRole('button', { name: 'Compile now' })).toBeEnabled()
+  } finally {
+    agent.mockRestore()
+  }
+})
+
 test('PC SETUP has no row for the usual engine’s shaders while the native one is chosen', async () => {
   const user = userEvent.setup()
   await start('native-first')
