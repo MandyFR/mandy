@@ -86,6 +86,7 @@
   "check.maxmap.title": "Mapeos de memoria (vm.max_map_count)",
   "check.memory.title": "Memoria y disco",
   "check.memory_channels.title": "Canales de memoria",
+  "check.microcode.title": "Microcódigo del procesador (Intel)",
   "check.nvprofile.fix": "Aumentar",
   "check.nvprofile.title": "Memoria de shaders (NVIDIA)",
   "check.overlays.title": "Overlays",

@@ -510,6 +510,20 @@ const rebarOff: SetupCheck = {
   reboot: false,
 }
 
+// A processor whose correction is in a BIOS update: the backend's own sentence (pcsetup.rs `check_microcode`).
+const oldMicrocode: SetupCheck = {
+  id: 'microcode',
+  title: 'Processor microcode (Intel)',
+  status: 'info',
+  detail:
+    "This processor is one of Intel's 13th and 14th generation that can become unstable until it is corrected, and a game that closes by itself is a usual sign. The correction is in a BIOS update of the motherboard's or PC's maker.",
+  fix: null,
+  admin: false,
+  reboot: false,
+  measured: { text: 'Microcode {version}', vars: { version: '0x129' } },
+  expected: { text: '{version} or newer', vars: { version: '0x12B' } },
+}
+
 const oneChannel: SetupCheck = {
   id: 'memory_channels',
   title: 'Memory channels',
@@ -771,7 +785,7 @@ export const scenarios: Record<ScenarioName, Scenario> = {
   'setup-problems': scenario({ checks: problemChecks }),
   'setup-full': {
     ...onCard(desktop12, { console: 'series-x' }, balanced12, measured(desktop12, 'series-x', balanced12)),
-    checks: [...fullChecks, rebarOff],
+    checks: [...fullChecks, rebarOff, oldMicrocode],
   },
   'one-channel': scenario({ checks: [...okChecks, oneChannel] }),
   'settings-loaded': scenario({

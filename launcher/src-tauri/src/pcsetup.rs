@@ -598,6 +598,49 @@ fn check_rebar(state: Option<rebar::State>) -> Option<Check> {
     })
 }
 
+/// The microcode in which Intel corrected the instability of its desktop processors of the 13th and 14th generation; a
+/// lower one asks them for too high a voltage.
+const MICROCODE_CORRECTED: u32 = 0x12B;
+
+/// Whether `cpu` is one of the 24 models Intel lists as concerned, by Windows' name for it. Laptops' (HX, H) and the
+/// smaller ones (T, i5-13600) are not.
+fn unstable_intel(cpu: &str) -> bool {
+    const MODELS: [(&str, &[&str]); 3] =
+        [("i9", &["900", "900F", "900K", "900KF", "900KS"]), ("i7", &["700", "700F", "700K", "700KF", "790F"]), ("i5", &["600K", "600KF"])];
+    cpu.contains("Intel")
+        && cpu.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').filter_map(|word| word.split_once('-')).any(|(family, model)| {
+            let rest = model.strip_prefix("13").or_else(|| model.strip_prefix("14"));
+            MODELS.iter().any(|(of, models)| *of == family && rest.is_some_and(|rest| models.contains(&rest)))
+        })
+}
+
+/// The number in Windows' "Update Revision" as `reg query` prints it: four bytes, or eight with the number in the last
+/// four, the lowest first.
+fn microcode_of(data: &str) -> Option<u32> {
+    let data = data.trim();
+    if !data.is_ascii() || !matches!(data.len(), 8 | 16) {
+        return None;
+    }
+    u32::from_str_radix(&data[data.len() - 8..], 16).ok().map(u32::swap_bytes)
+}
+
+/// Told, once it is sure: a processor that fails by itself looks like a fault of the game. Nothing is changed from here, and
+/// no row where the microcode is the corrected one or could not be read.
+fn check_microcode(cpu: Option<&str>, microcode: Option<u32>) -> Option<Check> {
+    let now = microcode.filter(|n| (1..MICROCODE_CORRECTED).contains(n))?;
+    cpu.filter(|cpu| unstable_intel(cpu))?;
+    let version = |n: u32| [("version", format!("0x{n:X}"))];
+    Some(
+        Check::new(
+            "microcode",
+            "Processor microcode (Intel)",
+            Status::Info,
+            "This processor is one of Intel's 13th and 14th generation that can become unstable until it is corrected, and a game that closes by itself is a usual sign. The correction is in a BIOS update of the motherboard's or PC's maker.",
+        )
+        .facts(Some(fact("Microcode {version}", version(now))), fact("{version} or newer", version(MICROCODE_CORRECTED))),
+    )
+}
+
 /// The game folder against the package's manifest (diagnostics.rs): every file there with its size, one stat each,
 /// the check PLAY makes before it starts. The full SHA-256 check is the button under the table.
 fn check_game_files(game_dir: &Path, advanced: &str) -> Check {
@@ -1044,6 +1087,8 @@ pub fn run_checks(config: &Config, root: &Path, _base: &Path, console: &str, tex
     checks.extend(check_overlays(&procs));
     checks.push(memory_for(&facts, config, free_gb));
     checks.extend(check_memory_channels(crate::memory::detect()));
+    let processor = |name| reg_value(r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0", name);
+    checks.extend(check_microcode(processor("ProcessorNameString").as_deref(), processor("Update Revision").as_deref().and_then(microcode_of)));
     checks
 }
 
@@ -2318,6 +2363,35 @@ mod tests {
             let row = row(state);
             assert!(row.status == Status::Info && row.fix.is_none() && row.detail.starts_with(says), "{row:?}");
         }
+    }
+
+    /// The 24 models and no other, with an old microcode that was read; told, never as something to fix from here.
+    #[test]
+    fn an_intel_processor_with_the_faulty_microcode_is_told_and_no_other() {
+        let mut listed = 0;
+        for (family, models) in [("i9", &["900", "900F", "900K", "900KF", "900KS"][..]), ("i7", &["700", "700F", "700K", "700KF", "790F"]), ("i5", &["600K", "600KF"])] {
+            for (model, name) in models.iter().flat_map(|m| [(m, "13th Gen Intel(R) Core(TM) %-13"), (m, "Intel(R) Core(TM) %-14")]) {
+                let cpu = format!("{}{model}", name.replace('%', family));
+                let row = check_microcode(Some(&cpu), Some(0x129)).unwrap_or_else(|| panic!("{cpu}"));
+                assert!(row.status == Status::Info && row.fix.is_none(), "{row:?}");
+                assert_eq!((row.measured.unwrap().vars["version"].as_str(), row.expected.unwrap().vars["version"].as_str()), ("0x129", "0x12B"));
+                assert!([None, Some(0), Some(0x12B), Some(0x12F)].into_iter().all(|now| check_microcode(Some(&cpu), now).is_none()), "{cpu}");
+                listed += 1;
+            }
+        }
+        assert_eq!(listed, 24);
+        assert!(check_microcode(Some("13th Gen Intel(R) Core(TM) i9-13900K @ 3.00GHz"), Some(0x11D)).is_some());
+        for cpu in [
+            "13th Gen Intel(R) Core(TM) i9-13980HX", "Intel(R) Core(TM) i9-14900HX", "13th Gen Intel(R) Core(TM) i9-13900T", "13th Gen Intel(R) Core(TM) i7-13700H",
+            "13th Gen Intel(R) Core(TM) i5-13600", "13th Gen Intel(R) Core(TM) i5-13400F", "12th Gen Intel(R) Core(TM) i9-12900K", "Intel(R) Core(TM) Ultra 9 285K",
+            "AMD Ryzen 9 7950X 16-Core Processor", "",
+        ] {
+            assert!(check_microcode(Some(cpu), Some(0x11D)).is_none(), "{cpu}");
+        }
+        assert!(check_microcode(None, Some(0x11D)).is_none());
+        let line = "    Update Revision    REG_BINARY    000000002B010000";
+        assert_eq!(parse_reg_value(line, "Update Revision").as_deref().and_then(microcode_of), Some(0x12B));
+        assert_eq!(["1D010000", "", "2B01", "zz010000"].map(microcode_of), [Some(0x11D), None, None, None]);
     }
 
     #[test]
