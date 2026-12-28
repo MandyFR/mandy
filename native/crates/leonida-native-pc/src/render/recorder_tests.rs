@@ -1224,7 +1224,8 @@ struct Meshes {
 }
 
 /// Mesh draws of a row each with a dispatch, copied bytes and a wait between them, eight rows in all, and then so many `more` of the last.
-fn meshes(name: &str, more: usize) -> Option<Meshes> {
+/// `cut`: how long a list gets ([`list_cut`]); as it is by itself without.
+fn meshes(name: &str, cut: Option<u32>, more: usize) -> Option<Meshes> {
     const MESHES: &str = "
         cbuffer W : register(b0) { uint4 w[1]; };
         struct O { float4 at : SV_Position; };
@@ -1246,6 +1247,7 @@ fn meshes(name: &str, more: usize) -> Option<Meshes> {
     parts.retain(|(kind, _)| !matches!(kind, 12 | 14 | 16 | 21));
     let objects = [Object { programs: vec![(7, 0x61), (1, 0x62)], parts }, Object { programs: vec![(5, 0x54)], parts: vec![] }];
     let mut d = Desk::new(name, &programs, &objects)?;
+    d.rec.cut = cut.unwrap_or(d.rec.cut);
     let pipeline = d.m.take(0x40);
     put(pipeline + 0x1d, 0x80u8);
     put(pipeline + 0x38, 1usize);
@@ -1322,18 +1324,37 @@ fn rows_of_meshes() -> Vec<u32> {
 #[test]
 fn a_mesh_pipeline_does_not_stay_behind_its_draws_on_intels_cards() {
     use super::super::card::{Intel, TEST_INTEL};
-    let Some(usual) = meshes("meshes", 0) else { return };
+    let Some(usual) = meshes("meshes", None, 0) else { return };
     assert_eq!((&usual.picture, usual.lists), (&rows_of_meshes(), 1));
     assert!(usual.stays.iter().all(|stays| !stays), "nothing is kept of it on another card");
     for card in [Intel::First, Intel::Other] {
         TEST_INTEL.set(Some(card));
-        let spared = meshes("meshes-rest", 0);
+        let spared = meshes("meshes-rest", None, 0);
         TEST_INTEL.set(None);
         let spared = spared.expect("as before");
         assert_eq!((spared.picture, spared.lists), (usual.picture.clone(), 1), "{card:?}");
         // (Behind each draw; not behind the dispatch and the copy. What only waits comes with the next draw.)
         assert_eq!(spared.stays, [true, true, true, false, true, true, false, true, true, true, true], "{card:?}");
     }
+}
+
+/// A long list goes on in the next one, in the same order and in front of the same list of the engine's; nothing of the picture is another.
+#[test]
+fn a_long_list_is_cut_on_intels_newer_cards() {
+    use super::super::card::{Intel, TEST_INTEL};
+    assert_eq!([None, Some(Intel::First), Some(Intel::Other)].map(|card| list_cut_for(None, card)), [0, 0, 256]);
+    assert_eq!([None, Some(Intel::Other)].map(|card| [list_cut_for(Some(0), card), list_cut_for(Some(64), card)]), [[0, 64]; 2]);
+    const MORE: usize = 100;
+    let Some(whole) = meshes("whole", None, MORE) else { return };
+    assert_eq!((&whole.picture, whole.lists), (&rows_of_meshes(), 1), "on another card nothing is cut");
+    TEST_INTEL.set(Some(Intel::Other));
+    let cut = meshes("cut", None, MORE);
+    TEST_INTEL.set(None);
+    let cut = cut.expect("as before");
+    assert_eq!(cut.picture, whole.picture);
+    // (More than 108 mesh draws of eight, and fewer than twice as many units with their barriers.)
+    assert!((4..=8).contains(&cut.lists), "{} lists", cut.lists);
+    assert_eq!(meshes("short", Some(24), 0).expect("as before").picture, whole.picture);
 }
 
 /// The engine's objects of textures and buffers.

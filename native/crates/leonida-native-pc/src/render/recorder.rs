@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::RECT;
@@ -28,6 +28,7 @@ use super::ends::Ends;
 use super::engine::{self, Engine, Pipe, Roots, at, block};
 use super::fast::{Map, Rows};
 use super::kept::Kept;
+use super::card::{self, Intel};
 use super::clock;
 use super::crash;
 use super::layouts::{Bound, Range, Tracker};
@@ -676,6 +677,31 @@ pub(crate) struct Recorder {
     too_long: bool,
     /// A mesh pipeline is in place that must not stay there ([`mesh_rest`]).
     mesh: bool,
+    /// How long the open list is, and how long one gets ([`list_cut`]).
+    units: u32,
+    cut: u32,
+}
+
+/// How long a list gets before what comes goes on in the next one, which runs right behind it: a draw or a dispatch counts [`DRAW`], a mesh draw
+/// [`mesh_length`], a barrier and whatever else the engine asks for one. `0`: as long as the engine's own. That is so on every card but Intel's, and on
+/// the first kind of those, which ran without and loses time by it. The driver of an Arc B580 went wrong behind the first 64 KiB of a list's memory;
+/// each of our lists has memory of its own ([`super::submit`]), so one of this length stays within. (`LEONIDA_LIST_CUT` and `LEONIDA_LIST_CUT_MESH`, the
+/// classic renderer's switches.)
+fn list_cut() -> u32 {
+    static ASKED: OnceLock<Option<u32>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| std::env::var("LEONIDA_LIST_CUT").ok()?.trim().parse().ok());
+    list_cut_for(asked, card::intel())
+}
+
+fn list_cut_for(asked: Option<u32>, card: Option<Intel>) -> u32 {
+    asked.unwrap_or(if card.is_some_and(Intel::careful) { 256 } else { 0 })
+}
+
+const DRAW: u32 = 4;
+
+fn mesh_length() -> u32 {
+    static UNITS: OnceLock<u32> = OnceLock::new();
+    *UNITS.get_or_init(|| std::env::var("LEONIDA_LIST_CUT_MESH").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(8))
 }
 
 /// Reads a `T` of the context.
@@ -749,6 +775,8 @@ impl Recorder {
             word_scratch: Vec::new(),
             too_long: false,
             mesh: false,
+            units: 0,
+            cut: list_cut(),
         })
     }
 
@@ -839,10 +867,14 @@ impl Recorder {
                     (self.loose, self.token) = (false, token);
                 }
                 if token == self.token || self.loose {
-                    return true;
+                    self.units += 1;
+                    if !self.is_long() {
+                        return true;
+                    }
+                } else {
+                    // (The engine closed its list without telling us: a way out we do not know.)
+                    r.why("a list of the engine's went before ours was ended");
                 }
-                // (The engine closed its list without telling us: a way out we do not know.)
-                r.why("a list of the engine's went before ours was ended");
                 self.end();
             }
             if get::<usize>(list) == 0 {
@@ -869,6 +901,7 @@ impl Recorder {
             }
         }
         self.worked = false;
+        self.units = 0;
         self.calls = 0;
         self.sets = Default::default();
         self.fixed = Fixed::default();
@@ -889,6 +922,12 @@ impl Recorder {
         self.tables.iter_mut().flatten().for_each(|t| t.dirty = true);
         self.tracker.enter();
         true
+    }
+
+    /// Whether the open list ends before what comes next ([`list_cut`]): not with a query open, which ends in the list it began in, and not while the
+    /// engine has no list the next one could run in front of.
+    fn is_long(&self) -> bool {
+        self.cut != 0 && self.units + self.tracker.counts.emitted as u32 + mesh_length() > self.cut && self.worked && !self.loose && self.asking.is_empty()
     }
 
     /// The engine does something with its own list that ours need not end for; `closes`: it begins another one in the same segment. (The lists of a
@@ -1169,6 +1208,7 @@ impl Recorder {
                 self.tell_of_writes(Pipe::Graphics, made, &format!("{work:?}"));
             }
             self.worked = true;
+            self.units += if matches!(work, Work::Groups { .. } | Work::Indirect { kind: 3, .. }) { mesh_length() } else { DRAW } - 1;
             self.tally.draws += 1;
             if rr::makes() {
                 self.tell_of_rays(Pipe::Graphics);
@@ -1326,6 +1366,7 @@ impl Recorder {
                 self.tell_of_writes(pipe, made, &format!("{groups:?} {indirect:x?}"));
             }
             self.worked = true;
+            self.units += DRAW - 1;
             self.tally.dispatches += 1;
             if rr::makes() {
                 self.tell_of_rays(pipe);

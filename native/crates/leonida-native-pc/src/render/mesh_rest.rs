@@ -4,9 +4,6 @@
 //! the list were recorded behind it. So a plain pipeline, a vertex program of ours that nothing is ever drawn with, takes its place before any of
 //! those, and the mesh pipeline comes back before its next draw. Mesh draws in a row with nothing between them keep theirs. The picture is the same:
 //! what is in place between two pieces of work draws nothing. With other makers' cards there is no plain pipeline, and every list is as it was.
-use std::sync::OnceLock;
-
-use super::super::card::{self, Intel};
 use super::super::desc::Stage;
 use super::*;
 
