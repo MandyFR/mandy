@@ -525,6 +525,9 @@ fn constants_read_anywhere_end_on_amds_cards() {
 
 #[test]
 fn a_dispatch_reads_everything_the_engine_bound() {
+    if Gpu::seen().is_none() {
+        return;
+    }
     for (flags, raw) in [(0, "plain_raw"), (1, "packed_raw")] {
         let Some(code) = compiled("cs_6_6", &format!("#define raw {raw}\n#define OWN_VIEW\n{FINDS}{READS}")) else { return };
         if !reads(raw, flags, code) {

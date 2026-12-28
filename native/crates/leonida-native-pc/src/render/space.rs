@@ -2501,7 +2501,7 @@ mod tests {
 
     #[test]
     fn what_the_processor_writes_the_card_reads_at_the_same_address_and_back() {
-        let Some(gpu) = Gpu::get() else { return };
+        let Some(gpu) = Gpu::seen() else { return };
         let space = Space::new(&gpu.device).expect("the space");
         let gib = 1u64 << 30;
         // Over a granule's end, the same places 4 GiB apart, over the seam of two windows, right behind it, and at the top.
@@ -3139,7 +3139,7 @@ mod tests {
 
     #[test]
     fn the_arena_is_the_cards_memory_in_one_piece() {
-        let Some(gpu) = Gpu::get() else { return };
+        let Some(gpu) = Gpu::seen() else { return };
         let space = Space::new(&gpu.device).expect("the space");
         // The engine's own: 216 pages of 128 KiB.
         let (address, len) = (0x2ff3_0000u64, 216u64 << 17);
@@ -3240,7 +3240,7 @@ mod tests {
 
     #[test]
     fn an_address_and_a_view_reach_the_same_bytes() {
-        let Some(gpu) = Gpu::get() else { return };
+        let Some(gpu) = Gpu::seen() else { return };
         let space = Space::new(&gpu.device).expect("the space");
         let gib = 1u64 << 30;
         // SAFETY: a descriptor heap of our own, one shader-visible and one the clear reads; the buffers live to the end.

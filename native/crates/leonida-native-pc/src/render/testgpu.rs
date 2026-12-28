@@ -144,6 +144,16 @@ impl Gpu {
         }
     }
 
+    /// The same for a test that needs the processor to see the card's memory: without Resizable BAR it says so and passes by.
+    pub(crate) fn seen() -> Option<Gpu> {
+        let gpu = Gpu::get()?;
+        if super::cvv::has(&gpu.device) {
+            return Some(gpu);
+        }
+        println!("skipped: no Resizable BAR");
+        None
+    }
+
     /// Records with `f`, runs it and waits for it.
     pub(crate) fn run(&self, f: impl FnOnce(&ID3D12GraphicsCommandList7)) {
         // SAFETY: a list of our own, run to its end before its allocator goes.
