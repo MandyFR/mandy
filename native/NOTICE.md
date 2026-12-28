@@ -93,6 +93,7 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
 - **Room for every recording job, a thread that waits for its turn at a queue** (`leonida-native-pc` `engine/phase_room.rs`, `engine/queue_put.rs`,
   and `engine/mapped.rs` for their tests): Clancy 2.1 (GPL-3.0-or-later), by way of Hustler AMD (`6c78810`, GPL-3.0-or-later).
 - **One thread at a time for an animated object** (`leonida-native-pc` `engine/bones.rs`): Hustler AMD (its development branch, 27 December 2026, GPL-3.0-or-later).
+- **The memory of a card inside a processor** (`leonida-native-pc` `render/card.rs`, `memory_for`): Hustler AMD (`5378dc8`, GPL-3.0-or-later).
 - **A texture that moves before it is filled** (`leonida-native-pc` `render/files_card.rs`): pyrodonkey's Hustler-AMD, by way of Hustler AMD (`2bc16e9`,
   GPL-3.0-or-later).
 - **Plants thrown up in a field drawn one after the other on an RX 7000** (`leonida-native-pc` `render/programs.rs`): Coroq (`020ea0c9`, GPL-3.0-or-later).

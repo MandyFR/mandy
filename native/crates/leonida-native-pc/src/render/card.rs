@@ -191,11 +191,11 @@ pub(super) fn shares_memory() -> bool {
     get().is_some_and(|c| c.shares)
 }
 
-/// The memory of a card with `own` bytes. One that `shares` the PC's has a small corner of it by name (128 MiB on Intel's), and may use the `half` of the
-/// PC's that Windows lets every card have: a third of the PC's counts, for the game needs the rest. (By the corner alone the game aimed for 43 MiB of
-/// textures.)
+/// The memory of a card with `own` bytes. One that `shares` the PC's has a corner of it by name (128 MiB on Intel's, often 512 on AMD's), and may use the
+/// `half` of what is left that Windows lets every card have: with the corner a third of it counts, for the game needs the rest. (By the corner alone the
+/// game aimed for 43 MiB of textures. That both count: origin: NOTICE.md)
 fn memory_for(own: u64, half: u64, shares: bool) -> u64 {
-    if shares { own.max(half / 3 * 2) } else { own }
+    if shares { own + half / 3 * 2 } else { own }
 }
 
 /// The card's device and the queue for graphics, once [`make`] has made them, and the bytes of memory it has.
@@ -623,9 +623,9 @@ mod tests {
     fn a_card_inside_a_processor_has_a_part_of_the_pcs_memory() {
         const GIB: u64 = 1 << 30;
         assert_eq!(memory_for(8 * GIB, 16 * GIB, false), 8 * GIB, "a card with its own");
-        assert_eq!(memory_for(GIB / 8, 15 * GIB, true), 10 * GIB, "an Arc B390 with 32 GiB beside it, less what the PC keeps");
-        assert_eq!(memory_for(GIB / 8, 6 * GIB, true), 4 * GIB);
-        assert_eq!(memory_for(8 * GIB, 6 * GIB, true), 8 * GIB, "what the player set aside for it counts");
+        assert_eq!(memory_for(GIB / 8, 15 * GIB, true), 10 * GIB + GIB / 8, "an Arc B390 in a PC with 30 GiB");
+        assert_eq!(memory_for(GIB / 8, 6 * GIB, true), 4 * GIB + GIB / 8);
+        assert_eq!(memory_for(8 * GIB, 12 * GIB, true), 16 * GIB, "what the player set aside for it comes on top");
     }
 
     #[test]
