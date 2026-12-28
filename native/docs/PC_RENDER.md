@@ -194,7 +194,7 @@ six frames after the last one went (frames that count, see below). It is card me
   back.) Short begins with less than 768 MiB left and ends with 1 GiB. `LEONIDA_NATIVE_RENDER_RESERVE_IN_HOLES=0`: the same reserve on every card.
 * **What no hole takes goes beside a card of 8 GB that is short**, into ordinary memory the processor writes in place (`SPILL`), and likewise with Ray
   Reconstruction once 1.75 GiB of buffers are on it. Something has to go there then; else Windows chooses what, late, and brings it back later still. What
-  lies on the card stays there. `LEONIDA_NATIVE_RENDER_BUFFERS_BESIDE=0`: never. Not without Resizable BAR.
+  lies on the card stays there. Only with `LEONIDA_NATIVE_RENDER_BUFFERS_BESIDE=1`: measured on an RTX 4070 of 8 GB it cost 10 ms of the card's time a frame. Not without Resizable BAR.
 * **The first buffers' heaps are made ahead** while the engine starts, 832 MiB where 6 GiB are free (`LEONIDA_NATIVE_RENDER_FIRST_HEAPS=0`: none).
 * **The size of a heap** is `LEONIDA_NATIVE_RENDER_HEAP_MB`: 1, 2 or 4 (4). In the simulation 2 gives back another 18 MiB and 1 another 38; but with 1 a
   player's card fell from 25 fps to 10.8.

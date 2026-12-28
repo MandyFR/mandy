@@ -1581,11 +1581,12 @@ impl Space {
     }
 
     /// [`spills`] as things are; never where the processor does not reach the card's memory, for there a buffer's bytes take another way.
-    /// `LEONIDA_NATIVE_RENDER_BUFFERS_BESIDE=0`: never at all.
+    /// Only with `LEONIDA_NATIVE_RENDER_BUFFERS_BESIDE=1`: on an RTX 4070 of 8 GB at 1440p, 600 MiB of buffers read over the bus cost the card 10 ms a
+    /// frame (27 ms without them, 37 with), more than what Windows moves out by itself.
     fn spills(&self) -> bool {
         static IS: OnceLock<bool> = OnceLock::new();
         let on_card = self.counts.heaps.load(Relaxed).saturating_sub(self.counts.spilled.load(Relaxed));
-        !self.copies && spills(card::short(), card::room(), super::rr::on(), on_card) && *IS.get_or_init(|| unless_off("LEONIDA_NATIVE_RENDER_BUFFERS_BESIDE"))
+        !self.copies && spills(card::short(), card::room(), super::rr::on(), on_card) && (cfg!(test) || *IS.get_or_init(|| std::env::var("LEONIDA_NATIVE_RENDER_BUFFERS_BESIDE").is_ok_and(|v| v.trim() == "1")))
     }
 
     /// Whether heaps are to be made ahead: not on a card that is short where what comes goes beside it ([`spills`]).
