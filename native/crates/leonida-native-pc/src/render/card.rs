@@ -66,10 +66,43 @@ impl Radeon {
 
 static RADEON: OnceLock<Option<Radeon>> = OnceLock::new();
 
+/// Intel's cards by their kind, told apart as the classic renderer does (`leonida-gpu`, `arc.rs`): what their driver is spared goes by that ([`intel`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Intel {
+    /// The Arc A series, and the graphics of a Core Ultra 100 or 200H on the same driver.
+    First,
+    /// Every other: the Arc B series, a Core Ultra 200V, and numbers nobody here knows.
+    Other,
+}
+
+impl Intel {
+    /// By a card's maker and number.
+    fn of(vendor: u32, device: u32) -> Option<Intel> {
+        (vendor == 0x8086).then_some(match device & 0xff00 {
+            0x5600 | 0x7d00 => Intel::First,
+            _ => Intel::Other,
+        })
+    }
+
+    /// Whether it gets what only costs time on the first kind, which ran without.
+    pub(super) fn careful(self) -> bool {
+        self == Intel::Other
+    }
+
+    /// For what every kind gets.
+    pub(super) fn any(self) -> bool {
+        true
+    }
+}
+
+static INTEL: OnceLock<Option<Intel>> = OnceLock::new();
+
 #[cfg(test)]
 thread_local! {
     /// What [`radeon`] says on this thread (tests).
     pub(super) static TEST_RADEON: std::cell::Cell<Option<Radeon>> = const { std::cell::Cell::new(None) };
+    /// The same for [`intel`].
+    pub(super) static TEST_INTEL: std::cell::Cell<Option<Intel>> = const { std::cell::Cell::new(None) };
 }
 
 /// Which of AMD's cards the renderer's is, if it is one. (Nobody's until there is one.)
@@ -79,6 +112,25 @@ pub(super) fn radeon() -> Option<Radeon> {
         return Some(kind);
     }
     RADEON.get().copied().flatten()
+}
+
+/// Which of Intel's cards the renderer's is, if it is one with Intel's own driver: not under Wine. (Nobody's until there is one.)
+pub(super) fn intel() -> Option<Intel> {
+    #[cfg(test)]
+    if let Some(kind) = TEST_INTEL.get() {
+        return Some(kind);
+    }
+    INTEL.get().copied().flatten()
+}
+
+/// Whether something Intel's driver is spared is on: what its switch says (`asked`: `0` or `off`, `1` or `on`), else what `usual` says of the
+/// renderer's card. Never by itself with another maker's.
+pub(super) fn for_intel(asked: Option<&str>, usual: fn(Intel) -> bool) -> bool {
+    match asked.map(str::trim) {
+        Some("0" | "off") => false,
+        Some("1" | "on") => true,
+        _ => intel().is_some_and(usual),
+    }
 }
 
 impl Can {
@@ -483,6 +535,9 @@ pub(super) fn make() -> Result<(), String> {
         if let Some(kind) = *RADEON.get_or_init(|| Radeon::of(said.VendorId, said.DeviceId)) {
             tracing::info!("PC renderer: one of AMD's cards ({kind:?}, {:#06x}): made for with the care its driver wants", said.DeviceId);
         }
+        if let Some(kind) = *INTEL.get_or_init(|| Intel::of(said.VendorId, said.DeviceId).filter(|_| !crate::panels::on_wine())) {
+            tracing::info!("PC renderer: one of Intel's cards ({kind:?}, {:#06x}): made for with the care its driver wants", said.DeviceId);
+        }
         let _ = CARD.set(Card { device, graphics, memory: said.DedicatedVideoMemory as u64, _samplers: samplers });
         return Ok(());
     }
@@ -519,6 +574,31 @@ mod tests {
         assert_eq!([0x744c, 0x73f0].map(of), [Some(Radeon::Rdna3); 2]);
         assert_eq!([0x7550, 0x7590, 0x15bf].map(of), [Some(Radeon::Later); 3]);
         assert_eq!(Radeon::of(0x10de, 0x73df), None);
+    }
+
+    #[test]
+    fn intels_cards_are_told_apart() {
+        let of = |device| Intel::of(0x8086, device);
+        assert_eq!([0x56a0, 0x56a5, 0x7d55].map(of), [Some(Intel::First); 3], "an A770, an A380, a Core Ultra 7 155H");
+        assert_eq!([0xe20b, 0x64a0, 0x9a49, 0xb080].map(of), [Some(Intel::Other); 4], "a B580, a Core Ultra 7 258V, and what is not known here");
+        for maker in [0x10de, 0x1002, 0x1414, 0] {
+            assert!([0xe20b, 0x56a0, 0x2820].iter().all(|&device| Intel::of(maker, device).is_none()), "{maker:#x}");
+        }
+    }
+
+    #[test]
+    fn what_intels_driver_is_spared_goes_by_the_card_and_its_switch() {
+        let said = |asked| [for_intel(asked, Intel::any), for_intel(asked, Intel::careful)];
+        assert_eq!([said(None), said(Some("?"))], [[false; 2]; 2], "no card of Intel's");
+        assert_eq!([said(Some(" 1 ")), said(Some("off"))], [[true; 2], [false; 2]]);
+        for (card, usual) in [(Intel::First, [true, false]), (Intel::Other, [true, true])] {
+            TEST_INTEL.set(Some(card));
+            assert_eq!([said(None), said(Some("0")), said(Some("on"))], [usual, [false; 2], [true; 2]], "{card:?}");
+        }
+        TEST_INTEL.set(None);
+        TEST_RADEON.set(Some(Radeon::Rdna3));
+        assert_eq!(said(None), [false; 2], "one of AMD's");
+        TEST_RADEON.set(None);
     }
 
     #[test]

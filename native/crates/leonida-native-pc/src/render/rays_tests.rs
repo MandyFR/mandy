@@ -176,6 +176,31 @@ fn a_structure_is_as_big_as_what_the_card_takes_for_it() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+#[test]
+fn what_is_brought_up_to_date_is_built_fast_on_intels_newer_cards() {
+    use crate::render::card::{Intel, TEST_INTEL};
+    let wanted = |kind, flags| Inputs::new(kind, flags, 1, 0).wanted();
+    let moving = ALLOW_UPDATE | FAST_TRACE | ALLOW_COMPACTION;
+    let as_asked = || {
+        assert_eq!(wanted(BOTTOM, moving), moving);
+        assert_eq!(wanted(BOTTOM, moving | PERFORM_UPDATE), moving);
+    };
+    as_asked();
+    for (card, fast) in [(Intel::First, false), (Intel::Other, true)] {
+        TEST_INTEL.set(Some(card));
+        if fast {
+            assert_eq!(wanted(BOTTOM, moving), ALLOW_UPDATE | FAST_BUILD | ALLOW_COMPACTION);
+            assert_eq!(wanted(BOTTOM, moving | PERFORM_UPDATE), wanted(BOTTOM, moving), "the first build and an update are of one kind");
+        } else {
+            as_asked();
+        }
+        assert_eq!(wanted(BOTTOM, FAST_TRACE), FAST_TRACE, "never updated");
+        assert_eq!(wanted(BOTTOM, ALLOW_UPDATE), ALLOW_UPDATE);
+        assert_eq!([wanted(TOP, FAST_TRACE | ALLOW_UPDATE), wanted(TOP, FAST_BUILD)], [FAST_TRACE | ALLOW_UPDATE, FAST_TRACE], "of instances");
+    }
+    TEST_INTEL.set(None);
+}
+
 /// Numbers that look like chance and are the same every time.
 fn chance(seed: &mut u64) -> u32 {
     *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);

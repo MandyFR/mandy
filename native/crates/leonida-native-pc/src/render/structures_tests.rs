@@ -167,6 +167,15 @@ fn rays_hit_what_the_engine_described_on_a_card_of_amds() {
     rays_hit_what_was_described();
 }
 
+/// And with what Intel's driver is spared.
+#[test]
+fn rays_hit_what_the_engine_described_on_a_card_of_intels() {
+    use super::super::super::card::{Intel, TEST_INTEL};
+    TEST_INTEL.set(Some(Intel::Other));
+    rays_hit_what_was_described();
+    TEST_INTEL.set(None);
+}
+
 #[test]
 fn work_waits_for_a_structure_that_is_not_built() {
     let Some(mut s) = Scene::new() else { return };

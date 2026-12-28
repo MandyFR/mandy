@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFac
 use windows::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
 use windows::core::{Interface, w};
 
-use super::card::Radeon;
+use super::card::{Intel, Radeon};
 use super::fast::Sum;
 use super::field::{ALIGN, Field};
 use super::mapper::Mapper;
@@ -88,6 +88,14 @@ fn as_asked() -> bool {
     })
 }
 
+/// `LEONIDA_RT_FAST_UPDATES`, the classic renderer's switch: whether structures of geometry that are brought up to date later are built to be built
+/// fast, not to be traced fast as the engine asks. By itself on Intel's cards but those of the first kind: an Arc B580 is reported to have stopped
+/// updating one made to be traced fast. What rays hit is the same.
+fn fast_updates() -> bool {
+    static ASKED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    super::card::for_intel(ASKED.get_or_init(|| std::env::var("LEONIDA_RT_FAST_UPDATES").ok()).as_deref(), Intel::careful)
+}
+
 impl Inputs {
     /// A structure rays go through without hitting anything.
     pub(super) fn of_nothing() -> Inputs {
@@ -100,9 +108,12 @@ impl Inputs {
     }
 
     /// The flags for the card's builder. Rays go through the structures of instances many times a frame, and they are small: they are built to
-    /// be traced fast, not to be built fast.
+    /// be traced fast, not to be built fast. (The first build and each update ask here, so they agree, as D3D12 wants it.)
     pub(super) fn wanted(&self) -> u32 {
         let flags = self.flags & KNOWN & !PERFORM_UPDATE;
+        if self.kind != TOP && flags & ALLOW_UPDATE != 0 && flags & FAST_TRACE != 0 && fast_updates() {
+            return flags & !FAST_TRACE | FAST_BUILD;
+        }
         if self.kind == TOP && flags & FAST_BUILD != 0 && !as_asked() { flags & !FAST_BUILD | FAST_TRACE } else { flags }
     }
 
