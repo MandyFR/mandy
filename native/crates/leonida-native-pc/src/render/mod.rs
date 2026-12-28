@@ -123,6 +123,7 @@ pub(crate) mod records;
 pub(crate) mod renewed;
 mod shorter;
 pub(crate) mod resources;
+mod rings;
 mod rows_asked;
 mod runaway;
 mod sampler_places;

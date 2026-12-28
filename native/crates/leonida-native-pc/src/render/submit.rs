@@ -373,6 +373,7 @@ impl Submission {
                 for (pair, marks) in &l.ran {
                     clock::landed(card.kind, *pair, marks);
                     super::work::landed(card.kind, *pair);
+                    super::rings::landed(*pair);
                     self.give_back(*pair);
                 }
                 for &(address, value) in &l.notes {
@@ -573,6 +574,7 @@ impl Lists for Submission {
     }
 
     fn waste(&self, open: Open) {
+        super::rings::wasted(open.number);
         self.give_back(open.number);
     }
 
