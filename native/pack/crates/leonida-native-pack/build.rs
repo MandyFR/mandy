@@ -1,5 +1,4 @@
 //! Compiles our own HLSL (`shaders/replace` of an earlier port) for the programs we wrote ourselves, so that a player's PC needs no compiler.
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -112,7 +111,8 @@ fn main() {
     });
     let failed = failed.into_inner().unwrap();
     assert!(failed.is_empty(), "our programs:\n{}", failed.join("\n"));
-    // All their code as one deflated file, and where each has its own in it. Forms of one program lie side by side.
+    // All their code as one file, and where each has its own in it. As it is, not deflated: a program of which most is packed is what
+    // an antivirus takes for one that hides something, and one took this for it. The archive of a release packs it anyway.
     let mut all: Vec<u8> = Vec::new();
     let mut put = |name: String| {
         let code = std::fs::read(out.join(format!("{name}.dxil"))).expect("a compiled program");
@@ -144,9 +144,6 @@ fn main() {
         list += &format!("        Ours {{ hash: 0x{hash}, stage: {stage:?}, code: {code}, views: {}, interface: {}, tabled: {tabled}, raw: {raw}, no_rays: {no_rays}, registers: {} }},\n", text("views"), text("interface"), text("tabled"));
     }
     list += "    ]\n}\n";
-    let mut deflated = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
-    deflated.write_all(&all).expect("deflating to memory");
-    std::fs::write(out.join("ours.z"), deflated.finish().expect("deflating to memory")).expect("our programs");
-    list += &format!("/// All of their code, inflated: `ours.z`.\nconst SIZE: usize = {};\n", all.len());
+    std::fs::write(out.join("ours.bin"), all).expect("our programs");
     std::fs::write(out.join("ours.rs"), list).expect("the list of our programs");
 }
