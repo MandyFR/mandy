@@ -532,7 +532,7 @@ impl Rays {
             builds,
             not_again: if of_nvidia(device) { ALLOW_COMPACTION } else { 0 },
             radeon,
-            waits: AtomicBool::new(asked("LEONIDA_NATIVE_RENDER_RAYS_WAIT", radeon.is_some())),
+            waits: AtomicBool::new(asked("LEONIDA_NATIVE_RENDER_RAYS_WAIT", radeon.is_some() || super::card::intels())),
             unnamed: asked("LEONIDA_NATIVE_RENDER_RAYS_UNNAMED", radeon == Some(Radeon::Rdna2)),
             structures,
             _numbers: numbers,
@@ -769,7 +769,8 @@ impl Rays {
 
     /// Work that traces a structure nobody has built yet is left out until it is there. Else it is given [`Self::nothing`], which rays hit nothing
     /// in: on Radeon cards some of the title's programs never come back from that, and the card is lost. Not where no structures are built at all.
-    /// (On AMD's cards, unless `LEONIDA_NATIVE_RENDER_RAYS_WAIT` says 1 or 0.)
+    /// (On AMD's and Intel's cards, as in the classic renderer, unless `LEONIDA_NATIVE_RENDER_RAYS_WAIT` says 1 or 0: an Arc was seen to stop there too as
+    /// the world is entered.)
     pub(super) fn waits(&self) -> bool {
         self.waits.load(Relaxed) && self.on()
     }

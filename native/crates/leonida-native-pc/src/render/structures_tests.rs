@@ -177,6 +177,22 @@ fn rays_hit_what_the_engine_described_on_a_card_of_intels() {
 }
 
 #[test]
+fn work_waits_by_itself_on_amds_and_intels_cards_alone() {
+    use super::super::super::card::{Intel, Radeon, TEST_INTEL, TEST_RADEON};
+    let waits = || Some(Scene::new()?.d.r.rays.waits());
+    let Some(usual) = waits() else { return };
+    assert!(!usual, "neither");
+    for card in [Intel::First, Intel::Other] {
+        TEST_INTEL.set(Some(card));
+        assert_eq!(waits(), Some(true), "{card:?}");
+    }
+    TEST_INTEL.set(None);
+    TEST_RADEON.set(Some(Radeon::Later));
+    assert_eq!(waits(), Some(true));
+    TEST_RADEON.set(None);
+}
+
+#[test]
 fn work_waits_for_a_structure_that_is_not_built() {
     let Some(mut s) = Scene::new() else { return };
     s.d.r.rays.wait(true);

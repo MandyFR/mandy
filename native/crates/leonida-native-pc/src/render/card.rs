@@ -123,6 +123,11 @@ pub(super) fn intel() -> Option<Intel> {
     INTEL.get().copied().flatten()
 }
 
+/// Whether the renderer's card is one of Intel's, whoever's driver it has.
+pub(super) fn intels() -> bool {
+    intel().is_some() || super::figures::card_ids().is_some_and(|(vendor, ..)| vendor == 0x8086)
+}
+
 /// Whether something Intel's driver is spared is on: what its switch says (`asked`: `0` or `off`, `1` or `on`), else what `usual` says of the
 /// renderer's card. Never by itself with another maker's.
 pub(super) fn for_intel(asked: Option<&str>, usual: fn(Intel) -> bool) -> bool {
