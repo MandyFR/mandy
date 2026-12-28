@@ -140,9 +140,137 @@ pub struct StagePlan {
     pub halves: Vec<(u8, u32)>,
     /// For each slot in `halves`, its range `(slot, first, end)` there.
     pub half_ranges: Vec<(u8, u32, u32)>,
+    /// All of this but for `structures`, `pool`, `root_cbvs` and `halves` as the recorder goes through it for a draw ([`Self::arrange`]).
+    pub asks: Asks,
+}
+
+/// One thing a program wants, in eight bytes; what its numbers mean the stretch of [`Asks::all`] says in which it lies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct Ask {
+    /// The entry of a table (of a run's head: how many descriptors it has; of a word: its dword, or whatever else it is made from).
+    pub entry: u32,
+    /// The root parameter (of a view in a run: its place there; of a word: its number).
+    pub at: u16,
+    /// The title's root parameter.
+    pub slot: u8,
+    pub how: u8,
+}
+
+impl Ask {
+    /// In `how` of a view: the shift index of a raw one, below 16.
+    pub const SHIFT: u8 = 0x1f;
+    /// It is one of the stage's `halves`.
+    pub const HALF: u8 = 0x20;
+    /// In `how` of constants: [`TableCbv::bounded`].
+    pub const BOUNDED: u8 = 1;
+    /// In `how` of a word: what it is made from. (Those that are nought are not named.)
+    pub const QUAD_MASK: u8 = 0;
+    pub const RAW_SHIFTS: u8 = 1;
+    pub const FRAMES: u8 = 2;
+    pub const ADDRESS: u8 = 3;
+    pub const ADDRESS_HIGH: u8 = 4;
+    pub const OTHER: u8 = 5;
+
+    /// Where the raw view's bits of [`Source::RawShifts`] are. `None`: it has none.
+    #[inline]
+    pub fn shift(self) -> Option<u32> {
+        let index = u32::from(self.how & Self::SHIFT);
+        (index < 16).then_some(2 * index)
+    }
+}
+
+/// What a stage wants, in one piece of memory, in the order the recorder takes it: with a list for each kind, and one for the views of each run, a draw
+/// waited for a dozen places of the heap to learn what a few numbers say. There are thousands of pipelines, and a plan is seldom in the processor's caches.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Asks {
+    all: Box<[Ask]>,
+    /// Where each stretch of it ends: raw buffers, constants, root shader views, root unordered views, runs of one view, samplers, longer runs (a head
+    /// whose `how` says how many views follow it), words out of root constants, words that name tables (`how`: packed), other words.
+    ends: [u16; 10],
+    /// The parameter of the words, how many there are (0: none), and whether they go behind a view.
+    pub words_at: u16,
+    pub words: u8,
+    pub behind_view: bool,
+    /// It wants structures, their pool or constants of the title's own root views, which stand in the plan alone.
+    pub more: bool,
+}
+
+/// A stretch of [`Asks::all`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Raw,
+    Constants,
+    Shader,
+    Unordered,
+    Single,
+    Samplers,
+    Runs,
+    FromConstants,
+    Tables,
+    Words,
+}
+
+impl Asks {
+    #[inline]
+    pub fn of(&self, part: Part) -> &[Ask] {
+        let n = part as usize;
+        let from = if n == 0 { 0 } else { self.ends[n - 1] };
+        self.all.get(usize::from(from)..usize::from(self.ends[n])).unwrap_or(&[])
+    }
+
+    fn new(s: &StagePlan) -> Asks {
+        let small = |param: u32| u16::try_from(param).expect("a root signature has 64 words");
+        let ask = |entry, at, slot, how| Ask { entry, at: small(at), slot, how };
+        let view = |v: &TableView, at, half| ask(v.entry, at, v.slot, v.shift_index.min(Ask::SHIFT) | if half { Ask::HALF } else { 0 });
+        let mut parts: [Vec<Ask>; 10] = Default::default();
+        let mut put = |part: Part, w: Ask| parts[part as usize].push(w);
+        s.raw_srvs.iter().for_each(|v| put(Part::Raw, ask(v.entry, v.param, v.slot, v.shift_index)));
+        s.cbvs.iter().for_each(|v| put(Part::Constants, ask(v.entry, v.param, v.slot, u8::from(v.bounded))));
+        s.root_srvs.iter().for_each(|v| put(Part::Shader, ask(0, v.param, v.slot, 0)));
+        s.root_uavs.iter().for_each(|v| put(Part::Unordered, ask(0, v.param, v.slot, 0)));
+        for run in s.srvs.iter().chain(&s.uavs) {
+            if let (1, [(0, v)], [false]) = (run.count, &run.views[..], &run.is_half[..]) {
+                put(Part::Single, view(v, run.param, false));
+                continue;
+            }
+            put(Part::Runs, ask(run.count, run.param, 0, u8::try_from(run.views.len()).expect("fewer registers than that")));
+            run.views.iter().zip(&run.is_half).for_each(|((place, v), &half)| put(Part::Runs, view(v, *place, half)));
+        }
+        s.samplers.iter().for_each(|v| put(Part::Samplers, ask(v.first, v.param, v.slot, 0)));
+        for &(index, from) in s.words.iter().flat_map(|w| &w.from) {
+            match from {
+                Source::Constant { slot, dword } => put(Part::FromConstants, ask(dword, index, slot, 0)),
+                Source::Table { slot, packed } => put(Part::Tables, ask(0, index, slot, packed.into())),
+                Source::Zero | Source::FirstGroupX => {}
+                Source::QuadMask => put(Part::Words, ask(0, index, 0, Ask::QUAD_MASK)),
+                Source::RawShifts => put(Part::Words, ask(0, index, 0, Ask::RAW_SHIFTS)),
+                Source::Frames => put(Part::Words, ask(0, index, 0, Ask::FRAMES)),
+                Source::Address { slot, entry, high } => put(Part::Words, ask(entry, index, slot, if high { Ask::ADDRESS_HIGH } else { Ask::ADDRESS })),
+                Source::Other(what) => put(Part::Words, ask(what, index, 0, Ask::OTHER)),
+            }
+        }
+        let mut end = 0;
+        let ends = parts.each_ref().map(|p| {
+            end += p.len() as u16;
+            end
+        });
+        let (words_at, words, behind_view) = match &s.words {
+            None => (0, 0, false),
+            Some(Words { at: WordsAt::Constants { param }, count, .. }) => (small(*param), (*count).min(64) as u8, false),
+            Some(Words { at: WordsAt::View { param }, count, .. }) => (small(*param), (*count).min(64) as u8, true),
+        };
+        let more = !s.structures.is_empty() || s.pool.is_some() || !s.root_cbvs.is_empty();
+        Asks { all: parts.concat().into(), ends, words_at, words, behind_view, more }
+    }
 }
 
 impl StagePlan {
+    /// Puts [`Self::asks`] together, when all else is there.
+    pub fn arrange(&mut self) {
+        self.asks = Asks::new(self);
+    }
+
     /// The entries of `halves` for the table at the title's `slot`.
     #[inline]
     pub fn halves_of(&self, slot: u8) -> &[(u8, u32)] {
@@ -216,5 +344,63 @@ mod tests {
         assert_eq!(plan.entries_of(1), &[(1, 9)][..]);
         assert_eq!(plan.entries_of(2), &[(2, 1), (2, 4)][..]);
         assert!(plan.entries_of(3).is_empty());
+    }
+    /// The one piece of memory says what the lists say, each in its stretch.
+    #[test]
+    fn what_a_stage_asks_for_is_what_its_plan_says() {
+        let view = |shift_index, slot, entry| TableView { shift_index, slot, entry, shape: 2 };
+        let mut s = StagePlan {
+            stage: Stage::Pixel,
+            words: Some(Words {
+                at: WordsAt::View { param: 9 },
+                count: 8,
+                from: vec![
+                    (0, Source::Table { slot: 2, packed: true }),
+                    (1, Source::Constant { slot: 1, dword: 300 }),
+                    (2, Source::Zero),
+                    (3, Source::Address { slot: 3, entry: 70_000, high: true }),
+                    (4, Source::RawShifts),
+                    (5, Source::Table { slot: 0, packed: false }),
+                    (6, Source::Other(0x177)),
+                    (7, Source::FirstGroupX),
+                ],
+            }),
+            root_srvs: vec![RootView { slot: 4, param: 5 }],
+            root_uavs: vec![RootView { slot: 5, param: 6 }, RootView { slot: 6, param: 7 }],
+            root_cbvs: vec![],
+            cbvs: vec![TableCbv { slot: 2, entry: 1, param: 0, bounded: true }, TableCbv { slot: 2, entry: 2, param: 1, bounded: false }],
+            raw_srvs: vec![TableRawSrv { shift_index: 3, slot: 2, entry: 9, max_bytes: 0, param: 2 }],
+            structures: vec![],
+            pool: None,
+            srvs: vec![
+                Run { param: 10, count: 1, views: vec![(0, view(15, 2, 3))], is_half: vec![false] },
+                Run { param: 11, count: 5, views: vec![(0, view(0xff, 2, 4)), (4, view(0, 3, 5))], is_half: vec![false, true] },
+            ],
+            uavs: vec![Run { param: 12, count: 1, views: vec![(0, view(0xff, 2, 6))], is_half: vec![true] }],
+            samplers: vec![Samplers { slot: 0xff, first: 7, count: 2, param: 13 }],
+            halves: vec![],
+            half_ranges: vec![],
+            asks: Asks::default(),
+        };
+        s.arrange();
+        let ask = |entry, at, slot, how| Ask { entry, at, slot, how };
+        let of = |part| s.asks.of(part);
+        assert_eq!(of(Part::Raw), [ask(9, 2, 2, 3)]);
+        assert_eq!(of(Part::Constants), [ask(1, 0, 2, Ask::BOUNDED), ask(2, 1, 2, 0)]);
+        assert_eq!((of(Part::Shader), of(Part::Unordered)), (&[ask(0, 5, 4, 0)][..], &[ask(0, 6, 5, 0), ask(0, 7, 6, 0)][..]));
+        assert_eq!((of(Part::Single), of(Part::Single)[0].shift()), (&[ask(3, 10, 2, 15)][..], Some(30)));
+        // A view that is shown another way is a run, even alone.
+        let runs = [ask(5, 11, 0, 2), ask(4, 0, 2, Ask::SHIFT), ask(5, 4, 3, Ask::HALF), ask(1, 12, 0, 1), ask(6, 0, 2, Ask::SHIFT | Ask::HALF)];
+        assert_eq!(of(Part::Runs), runs);
+        assert_eq!([1, 2, 4].map(|i| runs[i].shift()), [None, Some(0), None]);
+        assert_eq!(of(Part::Samplers), [ask(7, 13, 0xff, 0)]);
+        assert_eq!((of(Part::FromConstants), of(Part::Tables)), (&[ask(300, 1, 1, 0)][..], &[ask(0, 0, 2, 1), ask(0, 5, 0, 0)][..]));
+        assert_eq!(of(Part::Words), [ask(70_000, 3, 3, Ask::ADDRESS_HIGH), ask(0, 4, 0, Ask::RAW_SHIFTS), ask(0x177, 6, 0, Ask::OTHER)]);
+        assert_eq!((s.asks.words_at, s.asks.words, s.asks.behind_view, s.asks.more), (9, 8, true, false));
+        s.pool = Some(3);
+        s.words = None;
+        s.arrange();
+        assert_eq!((s.asks.words, s.asks.more, s.asks.of(Part::Tables).len(), s.asks.of(Part::Runs)), (0, true, 0, &runs[..]));
+        assert!(Asks::default().of(Part::Raw).is_empty());
     }
 }

@@ -229,6 +229,8 @@ struct Arena {
     cached: Option<Cached>,
     /// What of the arena's pages is to go to the card, where they lie in its own memory.
     pages: Option<Arc<Marks>>,
+    /// None of it was the title's own memory shown in place when it was made; it cannot become that later ([`Space::lies_in`]).
+    apart: bool,
 }
 
 /// Second addresses, below [`SHORT`].
@@ -460,6 +462,8 @@ pub(crate) struct Space {
     /// Where the stretch of second addresses begins (0: there is none).
     second_from: u64,
     frame: AtomicU64,
+    /// [`Space::gone`].
+    gone: AtomicU64,
     arena: OnceLock<Arena>,
     pub(crate) counts: Counts,
 }
@@ -752,6 +756,7 @@ impl Space {
             worker: AtomicBool::new(false),
             called: Condvar::new(),
             frame: AtomicU64::new(0),
+            gone: AtomicU64::new(0),
             arena: OnceLock::new(),
             counts: Counts::default(),
         })
@@ -793,6 +798,31 @@ impl Space {
         let p = self.part_of(g / PER);
         p.granules[(g % PER) as usize].store(cpu, Release);
         p.written[(g % PER) as usize].fetch_add(1, Release);
+        if cpu == 0 {
+            self.gone.fetch_add(1, Release);
+        }
+    }
+
+    /// A number that changes when memory behind an address went, or is other memory than it was: what [`Self::lasting`] said before holds no longer. (It
+    /// changes behind the change itself: who asks for the number first and for the memory then never has an old answer with a new number.)
+    #[inline]
+    pub(crate) fn gone(&self) -> u64 {
+        self.gone.load(Acquire)
+    }
+
+    /// The bytes have memory behind them, and so has a stretch around them, in one piece for the card: from where to where, and the card's address of its
+    /// beginning. That is so until [`Self::gone`] is another number.
+    pub(crate) fn lasting(&self, address: u64, len: u64) -> Option<(u64, u64, u64)> {
+        if len == 0 || !self.backed(address, len) {
+            return None;
+        }
+        let (whole, end) = granules(address, address + len);
+        let from = if self.backed(whole, GRANULE) { whole } else { address };
+        let to = if self.backed(from, end - from) { end } else { address + len };
+        match self.va(from) {
+            0 => None,
+            va => Some((from, to, va)),
+        }
     }
 
     /// A number that changes when somebody has written one of the 64 KiB these bytes lie in ([`Self::write`]). `None`: nobody would see it (the
@@ -1294,7 +1324,10 @@ impl Space {
                     0 => LOOSE,
                     before => before & !BLOCK,
                 };
-                self.part_of(g / PER).shown_at[(g % PER) as usize].store((n as u16 + 1) | loose, Release);
+                let before = self.part_of(g / PER).shown_at[(g % PER) as usize].swap((n as u16 + 1) | loose, Release);
+                if before & BLOCK != 0 {
+                    self.gone.fetch_add(1, Release);
+                }
             }
         }
     }
@@ -1805,7 +1838,9 @@ impl Space {
                 self.counts.instead.fetch_add(1, Relaxed);
             }
             self.set_granule(g, cpu);
-            self.part_of(g / PER).shown_at[(g % PER) as usize].store(0, Release);
+            if self.part_of(g / PER).shown_at[(g % PER) as usize].swap(0, Release) != 0 {
+                self.gone.fetch_add(1, Release);
+            }
         }
         for g in over_seam {
             self.set_also_before(g, true);
@@ -1930,7 +1965,7 @@ impl Space {
             self.mapper.mirrors(all.into_iter().chain(pages.clone().map(|(marks, from, heap)| of(marks, from, heap, 0))).collect());
         }
         let short = self.short(address, named).unwrap_or(0);
-        let _ = self.arena.set(Arena { cpu: cpu as u64, address, len, named, short, on_card, cached, pages: pages.map(|p| p.0) });
+        let _ = self.arena.set(Arena { apart: (from..to).all(|g| self.shown_at(g) == 0), cpu: cpu as u64, address, len, named, short, on_card, cached, pages: pages.map(|p| p.0) });
         Ok(cpu)
     }
 
@@ -1962,19 +1997,22 @@ impl Space {
 
     /// The card's address and short address (0: none) of bytes that are already backed for good in memory shown in place or in the arena.
     /// `None`: use the general backing, short and address lookups.
+    #[inline]
     pub(crate) fn known_bytes(&self, address: u64, len: u64) -> Option<(u64, u64)> {
         if len == 0 {
             return None;
         }
         let end = address.checked_add(len)?;
-        if let Some(s) = self.shown(address) {
+        let b = self.arena.get();
+        // (What a draw brings itself lies there, nearly all of it.)
+        let within = |b: &&Arena| address.wrapping_sub(b.address) < b.len && end - b.address <= b.len;
+        if !b.is_some_and(|b| b.apart && within(&b))
+            && let Some(s) = self.shown(address)
+        {
             return (end <= s.to).then(|| (s.va + (address - s.from), 0));
         }
-        let b = self.arena.get()?;
-        let offset = address.wrapping_sub(b.address);
-        if offset >= b.len || end.wrapping_sub(b.address) > b.len {
-            return None;
-        }
+        let b = b.filter(within)?;
+        let offset = address - b.address;
         let va = self.window_at(address)?.va + address % STEP;
         if address % 16 != 0 {
             return Some((va, 0));
@@ -2453,6 +2491,37 @@ mod tests {
         space.back(seam - 1, 2).expect("both windows");
         assert!(space.backed(start, 3 * GRANULE + 1));
         drop(space); // Submit and settle the pending mappings before checking the debug queue.
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// Whoever keeps what is said of some memory is told by a number when that is over: when the memory goes, and when other memory takes its place.
+    #[test]
+    fn what_is_said_of_memory_holds_until_the_number_changes() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        let at = 5 * STEP + 7 * GRANULE;
+        assert_eq!((space.lasting(at, 4), space.lasting(0, 4)), (None, None));
+        space.hold(at, 2 * GRANULE).expect("held");
+        let (gone, va) = (space.gone(), space.va(at));
+        assert_eq!(space.lasting(at + 100, 8), Some((at, at + GRANULE, va)));
+        assert_eq!(space.lasting(at + 100, GRANULE), Some((at, at + 2 * GRANULE, va)));
+        assert_eq!((space.lasting(at + 100, 2 * GRANULE), space.lasting(at + 100, 0)), (None, None));
+        // Others come and go; what is let go stays until no list reads it.
+        space.hold(at + 9 * GRANULE, 64).expect("held");
+        space.let_go(at, 2 * GRANULE);
+        space.frame();
+        assert_eq!((space.gone(), space.lasting(at, 8)), (gone, Some((at, at + GRANULE, va))));
+        (0..FRAMES + 1).for_each(|_| space.frame());
+        assert_eq!((space.gone() != gone, space.lasting(at, 8)), (true, None));
+        // The title's own memory shown in place, and then a buffer of the card's there.
+        pieces::open_with(&gpu.device).expect("a device that opens memory");
+        let piece = pieces::new(16 << 20, 0).expect("a piece") as u64 + 3 * GRANULE;
+        assert_eq!(space.show(piece + 512, 8, Wants::Always("a test")), Ok(true));
+        let (gone, va) = (space.gone(), space.va(piece));
+        assert_eq!(space.lasting(piece + 512, 8).map(|(from, _, at)| at + (piece - from)), Some(va));
+        assert_eq!(space.hold(piece, 4096), Ok(true));
+        assert!(space.gone() != gone && space.va(piece) != va);
+        assert_eq!(space.lasting(piece, 8), Some((piece, piece + GRANULE, space.va(piece))));
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 

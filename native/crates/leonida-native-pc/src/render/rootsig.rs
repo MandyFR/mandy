@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use super::bindings::{Bindings, Constants, FIRST_SYSTEM, FIRST_TAKEN_OUT, POOL, RawBuffer, SamplerRun, Structure};
 use super::desc::Stage;
-use super::plan::{Plan, RootView, Run, SYSTEM_VIEWS, Samplers, StagePlan, TableCbv, TableRawSrv, TableStructure, TableView, Words, WordsAt, ranges};
+use super::plan::{Plan, RootView, Run, SYSTEM_VIEWS, Samplers, StagePlan, TableCbv, TableRawSrv, TableStructure, TableView, Asks, Words, WordsAt, ranges};
 
 /// The words a root signature holds at most.
 pub const MOST_WORDS: u32 = 64;
@@ -95,6 +95,7 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool, ends: bool) -> Result<
         };
         plan.samplers = b.samplers.iter().map(run).collect();
     }
+    plans.iter_mut().for_each(StagePlan::arrange);
     let system = stages.iter().any(|s| s.1.system).then(|| params.system());
 
     let dwords = params.words();
@@ -154,6 +155,7 @@ fn empty(stage: Stage, b: &Bindings) -> StagePlan {
         samplers: Vec::new(),
         halves: b.halves.clone(),
         half_ranges: ranges(&b.halves),
+        asks: Asks::default(),
     }
 }
 
