@@ -4,6 +4,9 @@
 //! 10 GiB the budgets begin at a part of the console's. From there on they follow the room the card really has: while some is left, a kind the game
 //! wants more of gets it, a little each second, up to what the console gives it; when the card comes near its limit, all of them give some back.
 //! While the game loads nobody gets more: the card looks empty then, and what the world itself takes of it is still to come.
+//!
+//! The budgets alone change little. The engine only goes through what it shows, to see what can do with less, after its pool refused something, and a pool
+//! as large as the console's never does here. So while textures are over their budget and the card is full, the engine is told to ([`Press`]).
 use std::time::Duration;
 
 use super::memory::PAGE;
@@ -44,6 +47,55 @@ pub(super) fn beginning(target: u64, taken: u64, pool: u64) -> u64 {
 /// A budget of the engine's for one kind, when it is to aim for `target` instead of the `pool` it has.
 pub(super) fn lowered(share: u64, target: u64, pool: u64) -> u64 {
     ((u128::from(share) * u128::from(target) / u128::from(pool)) as u64) & !(PAGE as u64 - 1)
+}
+
+/// So much less than its budgets the engine aims for while it is pressed. (It would stop and begin again all the time where the two are the same.)
+pub(super) const SLACK: i64 = 32 << 20;
+
+/// How much more there may be of textures (below nought: how much is too much). What other kinds have past their budget comes off it. A kind without a
+/// budget does not count: the console has none for it either.
+pub(super) fn room(used: [u64; KINDS], budgets: [u64; KINDS]) -> i64 {
+    let over: u64 = (0..KINDS).filter(|&i| i != TEXTURES && budgets[i] > 0).map(|i| used[i].saturating_sub(budgets[i])).sum();
+    budgets[TEXTURES] as i64 - used[TEXTURES] as i64 - over as i64
+}
+
+/// Whether the engine is to show less of what matters least, until it is within its budgets. (After an earlier port's, origin: NOTICE.md, which goes by
+/// the pool alone.)
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Press {
+    pub(super) on: bool,
+    /// For the log: how often it began, how many seconds it was so, and the most that was too much.
+    pub(super) times: u64,
+    pub(super) seconds: u64,
+    pub(super) most: u64,
+}
+
+impl Press {
+    /// A second has passed. `room`: see [`room`]; `left`: what the card has left before it is near its limit, nothing if nobody knows. It begins when both
+    /// are below nought, and ends when either is well above. Whether it began or ended just now.
+    pub(super) fn step(&mut self, room: i64, left: Option<i64>) -> bool {
+        let was = self.on;
+        self.on = left.is_some_and(|left| if was { left < ROOM && room < 2 * SLACK } else { left < 0 && room < 0 });
+        self.times += u64::from(self.on && !was);
+        self.seconds += u64::from(self.on);
+        if self.on {
+            self.most = self.most.max(room.min(0).unsigned_abs());
+        }
+        self.on != was
+    }
+}
+
+/// What the engine is told it may have in all as it works out what has to go: it takes `used`, which is all there is in the pool, off that. While it is
+/// not pressed any more, detail comes back as the budgets allow, or half of what the card has to spare if that is more: all of it at once, and the
+/// card would be full again. Never more than the pool has.
+pub(super) fn allowed(used: u64, pool: u64, room: i64, pressed: bool, left: Option<i64>) -> u64 {
+    let room = if pressed { room } else { left.map_or(i64::MAX, |left| if left > ROOM { room.max((left - ROOM) / 2) } else { room }) };
+    pool.min(used.saturating_add_signed(room))
+}
+
+/// How much room it is to make beyond that, in the end. When the pool itself is full that is for the engine to say, as on the console: all there is.
+pub(super) fn beyond(used: u64, pool: u64) -> u64 {
+    if pool.saturating_sub(used) < SLACK as u64 { pool } else { SLACK as u64 }
 }
 
 /// The budgets of all kinds.
@@ -194,6 +246,50 @@ mod tests {
         }
         assert_eq!(aim.now, least);
         assert!(aim.step(OWN, Some(ROOM), true, true) && aim.now[TEXTURES] > least[TEXTURES]);
+    }
+
+    #[test]
+    fn what_other_kinds_have_too_much_of_comes_off_the_room_for_textures() {
+        let budgets = small().now;
+        let mut used = [0; KINDS];
+        used[TEXTURES] = budgets[TEXTURES] - 100 * MIB;
+        assert_eq!(room(used, budgets), 100 * MIB as i64, "what others leave is not for textures");
+        used[3] = budgets[3] + 30 * MIB;
+        used[9] = 5 * MIB;
+        assert_eq!(room(used, budgets), 70 * MIB as i64, "and one without a budget does not count");
+        used[TEXTURES] += 200 * MIB;
+        assert_eq!(room(used, budgets), -130 * MIB as i64);
+    }
+
+    #[test]
+    fn the_engine_is_pressed_only_over_its_budgets_on_a_full_card_and_does_not_swing() {
+        const M: i64 = MIB as i64;
+        let mut press = Press::default();
+        assert!(!press.step(-60 * M, None), "nobody knows how full the card is");
+        assert!(!press.step(-60 * M, Some(0)), "the card has room");
+        assert!(!press.step(0, Some(-400 * M)), "it is something else that fills the card");
+        assert!(press.step(-60 * M, Some(-400 * M)) && press.on);
+        // It goes on where the engine aims for, however long the card stays full, and while there is only a little room.
+        for (room, left) in [(-190 * M, -300 * M), (SLACK, -300 * M), (SLACK, ROOM - 1), (2 * SLACK - 1, -1)] {
+            assert!(!press.step(room, Some(left)) && press.on);
+        }
+        assert!(press.step(-10 * M, Some(ROOM)) && !press.on);
+        assert!(!press.step(-10 * M, Some(1)) && press.step(-1, Some(-1)) && press.step(2 * SLACK, Some(-1)));
+        assert_eq!((press.on, press.times, press.seconds, press.most), (false, 2, 6, 190 * MIB));
+    }
+
+    #[test]
+    fn the_engine_hears_what_it_may_have_in_all() {
+        const M: i64 = MIB as i64;
+        let (used, pool) = (3600 * MIB, 6236 * MIB);
+        let of = |room: i64, pressed: bool, left: Option<i64>| allowed(used, pool, room * M, pressed, left.map(|l| l * M)) / MIB;
+        assert_eq!(of(-190, true, Some(-400)), 3410, "that much has to go, whatever the pool has");
+        assert_eq!(of(-190, false, Some(-1)), 3410, "nothing comes back while the card is full");
+        assert_eq!(of(50, false, Some(0)), 3650);
+        assert_eq!(of(50, false, Some(1128)), 4100, "half of what the card has to spare");
+        assert_eq!([of(50, false, None), of(9000, true, Some(0))], [6236; 2], "never more than there is");
+        assert_eq!(allowed(pool, pool, i64::MAX, false, Some(i64::MAX)), pool);
+        assert_eq!([beyond(used, pool), beyond(pool - MIB, pool), beyond(pool + 1, pool)], [32 * MIB, pool, pool]);
     }
 
     #[test]
