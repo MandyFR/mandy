@@ -1551,10 +1551,14 @@ impl Views {
 
     /// A slot shows this texture of the files from now on (`None`: nothing). `coming`: one it waits for is on its way.
     fn show(&self, slot: u32, what: Option<FileTexture>, coming: bool) {
-        // (A place that shows nothing may be read by work that is done only once: it has its texture with the next lists.)
-        let first = !self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()).contains_key(&slot);
+        // (A place that shows nothing may be read by work that is done only once, and one that shows another texture is read for this one: both have
+        // it with the next lists.)
+        let finer = |t: &FileTexture| {
+            let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+            matches!(shard.get(&slot), Some(Keep::File(before)) if before.of == t.of)
+        };
         match &what {
-            Some(t) => self.texture(slot, t.resource(), Some(&t.words), false, (t.since(), Of::Files, first)),
+            Some(t) => self.texture(slot, t.resource(), Some(&t.words), false, (t.since(), Of::Files, !finer(t))),
             None => self.null(slot, 4),
         }
         let before = {
@@ -2220,7 +2224,7 @@ mod tests {
     fn a_slot_shows_what_its_handle_has() {
         use crate::render::files_tiles::{self as tiles, tests as painted};
         use crate::render::files::Landing;
-        use crate::render::handles::{Kind, Range};
+        use crate::render::handles::{Content, Kind, Range};
         const READS: &str = "Texture2D<float4> of : register(t0); RWByteAddressBuffer o : register(u0);
             [RootSignature(\"DescriptorTable(SRV(t0)), UAV(u0)\")] [numthreads(4, 1, 1)] void main(uint i : SV_DispatchThreadID) {
                 uint4 c = uint4(of.Load(int3(i, 3, 0)) * 255.0 + 0.5); o.Store(4 * i, c.x | c.y << 8 | c.z << 16 | c.w << 24); }";
@@ -2234,9 +2238,9 @@ mod tests {
         let key = painted::described(3, 256, 256, 1, 9, 28);
         let layout = tiles::layout(&key).expect("a layout");
         let (tiled, pieces) = painted::painted(&layout, 3);
-        let brought = |first: u32| {
+        let brought_of = |tiled: &[u8], first: u32, content: Option<Content>| {
             let size = layout.bytes_from(first);
-            let of = Range { kind: Kind::Whole, desc: key, first, cpu_read: false, shifted: false, content: None };
+            let of = Range { kind: Kind::Whole, desc: key, first, cpu_read: false, shifted: false, content };
             let handle = port.hand_out(&of);
             let at = port.read_into(handle, 0, size) as usize;
             // SAFETY: memory of the read.
@@ -2246,6 +2250,7 @@ mod tests {
             port.issued(handle);
             handle
         };
+        let brought = |first: u32| brought_of(&tiled, first, None);
         let record = |handle: u64, first: u32| {
             let mut desc = [0; 16];
             (desc[0], desc[1], desc[2], desc[4], desc[5]) = (28, 4, 0x1688, first, u32::MAX);
@@ -2341,12 +2346,14 @@ mod tests {
         let behind = Behind::new(&gpu.device, [&queue].into_iter()).expect("a fence");
         v.hold_new_memory_back();
         let nothing = vec![0; 16];
-        let new = |slot: u32, level: u32| {
+        let (other, its) = painted::painted(&layout, 4);
+        let new_of = |slot: u32, bytes: &[u8], index: u32, level: u32| {
             crate::render::fresh::sending();
             files.fresh_heaps();
-            v.describe(slot, &record(brought(level), level));
+            v.describe(slot, &record(brought_of(bytes, level, Some(Content { path: 7, index })), level));
             files.settle();
         };
+        let new = |slot: u32, level: u32| new_of(slot, &tiled, 0, level);
         new(55, 3);
         assert_eq!((v.is_coming(55), reads(55)), (false, nothing.clone()), "it stands aside");
         v.before_sending(&behind);
@@ -2365,6 +2372,42 @@ mod tests {
             v.before_sending(&behind);
         });
         assert_eq!(reads(55), row(0));
+        // Another texture is no finer form of the one that is there: the next lists have it, though the card has to be waited for.
+        // SAFETY: as above.
+        unsafe { queue.Wait(&gate, 2) }.expect("a wait");
+        new_of(55, &other, 1, 1);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                // SAFETY: as above.
+                unsafe { gate.Signal(2) }.expect("a signal");
+            });
+            v.before_sending(&behind);
+        });
+        assert_eq!(reads(55), its[&(1, 0)][3 * 4 * 128..][..16].to_vec(), "what it showed before is another texture");
+        // One the title writes itself is not the same any more once it is written: whoever reads it next was to have that.
+        let mut own = tiled.clone();
+        let of_title = own.as_ptr() as u64;
+        v.describe(58, &record(of_title, 0));
+        files.settle();
+        v.before_sending(&behind);
+        assert_eq!(reads(58), row(0));
+        // SAFETY: as above.
+        unsafe { queue.Wait(&gate, 3) }.expect("a wait");
+        own.copy_from_slice(&other);
+        crate::render::fresh::sending();
+        files.fresh_heaps();
+        files.memory_written(of_title);
+        files.settle();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                // SAFETY: as above.
+                unsafe { gate.Signal(3) }.expect("a signal");
+            });
+            v.before_sending(&behind);
+        });
+        assert_eq!(reads(58), its[&(0, 0)][3 * 4 * 256..][..16].to_vec(), "what was written before is not what it is to show");
         new(55, 2);
         v.let_go_of(&HashSet::new());
         assert!(v.late.lock().unwrap().values().all(|l| l.needed), "what it showed before may be gone when the next lists run");

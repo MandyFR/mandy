@@ -68,9 +68,20 @@ fn late_files() -> Duration {
     *LATE.get_or_init(|| Duration::from_millis(std::env::var("LEONIDA_NATIVE_RENDER_LATE_FILES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)))
 }
 
+/// Which texture it is: by what is in it, or by its handle where nobody knows that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Whose {
+    Content(Content),
+    Handle(u64),
+    /// One the title writes itself, by its handle and how often it came: it is another each time.
+    Written(u64, u32),
+}
+
 /// A texture of the files as a view shows it.
 #[derive(Clone)]
 pub(crate) struct FileTexture {
+    /// Two with the same are one texture, whatever levels each has.
+    pub(crate) of: Whose,
     /// The view's words, with the levels as the texture has them.
     pub(crate) words: [u32; 10],
     /// (Whoever shows it holds the place it lies in.)
@@ -411,6 +422,14 @@ impl Record {
         }
     }
 
+    fn whose(&self, handle: u64) -> Whose {
+        match self.content {
+            _ if self.own.is_some() => Whose::Written(handle, self.came),
+            Some(c) => Whose::Content(c),
+            None => Whose::Handle(handle),
+        }
+    }
+
     /// The slots that show it.
     fn asks(&self) -> Vec<Ask> {
         self.slots.iter().map(|(&slot, &(turn, words))| (slot, turn, words)).collect()
@@ -643,8 +662,8 @@ fn with_copy<R>(address: u64, bytes: usize, look: impl FnOnce(Option<(u64, &[u8]
 }
 
 /// What a texture shows with a view's words.
-fn shown(tex: &Arc<Tex>, words: Option<&[u32; 10]>) -> Option<FileTexture> {
-    Some(FileTexture { words: tex.view(words)?, there: tex.there()? })
+fn shown(of: Whose, tex: &Arc<Tex>, words: Option<&[u32; 10]>) -> Option<FileTexture> {
+    Some(FileTexture { of, words: tex.view(words)?, there: tex.there()? })
 }
 
 /// A view asks for finer levels than the texture has.
@@ -1270,18 +1289,18 @@ impl Files {
 
     /// What there is to show of a handle just now with these words.
     fn seen(&self, handle: u64, words: Option<&[u32; 10]>) -> Seen {
-        let (tex, coming) = {
+        let (of, tex, coming) = {
             let mut books = self.books();
             match books.get(handle) {
                 Some(r) => match &r.shown {
-                    Some(t) => (t.clone(), r.coming(words, t)),
+                    Some(t) => (r.whose(handle), t.clone(), r.coming(words, t)),
                     None if r.flying > 0 => return Seen::Coming,
                     None => return Seen::Nothing,
                 },
                 None => return Seen::Nothing,
             }
         };
-        Seen::Here { what: shown(&tex, words), coming }
+        Seen::Here { what: shown(of, &tex, words), coming }
     }
 
     /// What the books say of the textures a slot shows, for the log.
@@ -1313,8 +1332,8 @@ impl Files {
         if !ready() {
             self.wait(limit, &For::Handle(handle), ready);
         }
-        let tex = self.books().get(handle)?.shown.clone()?;
-        shown(&tex, words)
+        let (of, tex) = self.books().get(handle).and_then(|r| Some((r.whose(handle), r.shown.clone()?)))?;
+        shown(of, &tex, words)
     }
 
     /// What somebody stands still for goes before the rest that is not on its way to the card yet.
