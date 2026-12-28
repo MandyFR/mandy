@@ -1433,3 +1433,8 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
 - After Suspect 3.0.1 (DKSus17, `eb76851`, GPL-3.0): settings measured in the game and the player's own as the way back; which Intel processors need
   their microcode corrected.
+
+`../crates/leonida-gpu/src/ownedslab.rs` (`Heaps`, `Charge`)
+
+- From LarpCity Neo (`82a95e5` by Assaf112, `9877502` by gamingwithhomie, GPL-3.0-or-later): a heap for small copies made with no lock held, by one
+  thread for all that need it. The heap made ahead is ours.

@@ -925,6 +925,22 @@ pub(crate) fn shadow_slab_reuse() -> bool {
     env_default_on(&ON, "LEONIDA_SHADOW_SLAB_REUSE", "ranges of small host copies placed again")
 }
 
+/// Whether a heap for small host copies is made with its set's lock let go
+/// (`LEONIDA_SLAB_MAKE_APART`, `crate::ownedslab`; on by default, `0`: every
+/// thread that places a copy of the set waits for it, as before).
+pub(crate) fn slab_make_apart() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_SLAB_MAKE_APART", "heaps for small host copies made with no other thread waiting")
+}
+
+/// Whether the next of those heaps is made on a thread of its own once the
+/// last is nearly full (`LEONIDA_SLAB_HEAP_AHEAD`, `crate::ownedslab`; on by
+/// default, `0`: by the thread that needs it). Only with [`slab_make_apart`].
+pub(crate) fn slab_heap_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_SLAB_HEAP_AHEAD", "the next heap for small host copies made ahead")
+}
+
 /// Whether the streaming allocator's pages stay committed between a release
 /// and the next hand-out while the PC has the memory
 /// (`LEONIDA_STREAM_KEEP_COMMIT`, `crate::pager`; on by default, `0` turns it
@@ -1825,7 +1841,7 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 71] = [
+        let flags: [(&str, fn() -> bool); 73] = [
             ("LEONIDA_STREAM_KEEP_COMMIT", super::stream_keep_commit),
             ("LEONIDA_FED_SAME_CARDS", super::fed_same_cards),
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
@@ -1835,6 +1851,8 @@ mod tests {
             ("LEONIDA_PLACED_READY", super::placed_ready),
             ("LEONIDA_SHADOW_SLABS", super::shadow_slabs),
             ("LEONIDA_SHADOW_SLAB_REUSE", super::shadow_slab_reuse),
+            ("LEONIDA_SLAB_MAKE_APART", super::slab_make_apart),
+            ("LEONIDA_SLAB_HEAP_AHEAD", super::slab_heap_ahead),
             ("LEONIDA_COPY_SOURCE_BARRIER", super::copy_source_barrier),
             ("LEONIDA_DESCRIPTOR_READ_PARK", super::descriptor_read_park),
             ("LEONIDA_RT_WRITE_RECHECK", super::rt_write_recheck),
