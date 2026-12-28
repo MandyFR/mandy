@@ -1,0 +1,11 @@
+[package]
+name = "leonida-time-left"
+description = "How long a preparation before the game still takes: what this PC needed before, the pace now, and the time said. Both engines use it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

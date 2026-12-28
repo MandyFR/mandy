@@ -15,6 +15,7 @@ use anyhow::{Context, Result};
 use leonida_gpu::pipeline::fallback::{self, Standing, listed_entry};
 use leonida_gpu::pipeline::precompile::{Memory, Worker};
 use leonida_hle::known_pipelines as known;
+use leonida_time_left::{Countdown, Pace, Pipelines, Preparation, Times, ToDo, WorkLeft, step};
 
 use crate::out::say;
 
@@ -441,9 +442,10 @@ fn drive(
 }
 
 /// A step's progress for the launcher's bar (`MANDY_LAUNCHER=1`): `@progress <what> <made> <all> <seconds left>`
-/// (`pipelines`, `shaders`; 0 s left: not known yet, or all made), which the launcher reads and never shows as a line.
+/// (`pipelines`, `shaders`; the seconds of the whole preparation when they are known, 0: not known yet, or nothing is
+/// left), which the launcher reads and never shows as a line.
 pub(crate) fn progress_line(what: &str, made: usize, all: usize, _secs: f64, left: f64) -> String {
-    format!("@progress {what} {made} {all} {:.0}", left.max(0.0))
+    format!("@progress {what} {made} {all} {:.0}", left.max(0.0).min(Countdown::MOST))
 }
 
 /// Whether the launcher started this process (`MANDY_LAUNCHER=1`): its steps then tell their progress as
@@ -452,158 +454,66 @@ pub(crate) fn for_launcher() -> bool {
     std::env::var_os("MANDY_LAUNCHER").is_some_and(|v| v == "1")
 }
 
-/// When the progress line goes out, and the time left it says. A line goes out at once for the first pipeline,
-/// then at most every 250 ms, and always for the last one. The time left is the work left at the pace of the last
-/// minute, not of the start. None is said (0) until both are known: a few pipelines made while the processes start
-/// said days.
-pub(crate) struct ProgressClock {
-    /// What the lines count (`pipelines`, `shaders`).
-    what: &'static str,
-    /// The first line's time, and the last one's (seconds since the start).
-    first: Option<f64>,
-    last: Option<f64>,
-    /// (seconds since the start, work done) at each line of the last minute.
-    seen: std::collections::VecDeque<(f64, f64)>,
-    /// The time left last said.
-    left: Option<f64>,
+/// The preparation a start begins, with what earlier ones took on this PC (`preparation-times.txt` in the cache folder).
+pub(crate) fn preparation() -> Preparation {
+    Preparation::new(leonida_core::Config::load().ok().map(|cfg| cfg.cache_dir.join(Times::FILE)))
 }
 
-impl ProgressClock {
-    const EVERY: f64 = 0.25;
-    const WINDOW: f64 = 60.0;
-    /// No time left is said before this long after the first line.
-    const SETTLES: f64 = 15.0;
-    /// The time left said moves to the one the pace gives in about this long, so that it counts down evenly.
-    const EASE: f64 = 20.0;
+/// When the progress line of a step goes out, and the time left it says. A line goes out at once for the first pipeline,
+/// then at most every 250 ms, and always for the last one. The time left is that of the whole preparation
+/// ([`Preparation::say`]), this step's by its [`Pace`], if it has one, or as the caller knows it.
+pub(crate) struct ProgressClock<'a> {
+    /// What the lines count (`pipelines`, `shaders`).
+    what: &'static str,
+    of: &'a Preparation,
+    pace: Option<Pace>,
+    /// The time the step has until (seconds since the preparation began), if it has a limit.
+    until: f64,
+    /// The last line's time.
+    last: Option<f64>,
+}
 
-    pub(crate) fn new(what: &'static str) -> Self {
-        Self { what, first: None, last: None, seen: std::collections::VecDeque::new(), left: None }
+impl<'a> ProgressClock<'a> {
+    const EVERY: f64 = 0.25;
+
+    /// The lines of a step of the preparation `of`, which goes at `pace`.
+    pub(crate) fn new(what: &'static str, of: &'a Preparation, pace: Option<Pace>) -> Self {
+        Self { what, of, pace, until: f64::INFINITY, last: None }
     }
 
     /// The line of `made` of `all`, each the same work.
     pub(crate) fn tick(&mut self, made: usize, all: usize, secs: f64) -> Option<String> {
-        self.tick_work(made, all, made as f64, Some(all.saturating_sub(made) as f64), secs)
+        self.tick_work(made, all, made as f64, all.saturating_sub(made) as f64, secs)
     }
 
-    /// The line of `made` of `all`: `work` done so far, and `more` to do (none: not known yet).
-    fn tick_work(&mut self, made: usize, all: usize, work: f64, more: Option<f64>, secs: f64) -> Option<String> {
-        if made < all && self.last.is_some_and(|l| secs - l < Self::EVERY) {
+    /// The line of `made` of `all`: `work` done so far, and `more` to do.
+    pub(crate) fn tick_work(&mut self, made: usize, all: usize, work: f64, more: f64, secs: f64) -> Option<String> {
+        if !self.due(made, all, secs) {
             return None;
         }
-        let since = self.last.map_or(0.0, |l| secs - l);
+        let limit = (self.until - secs).max(1.0);
+        let own = match &mut self.pace {
+            _ if made >= all => Some(0.0),
+            pace => pace.as_mut().and_then(|pace| pace.left(secs, work, more)).map(|own| own.min(limit)),
+        };
+        Some(self.line(made, all, own, secs))
+    }
+
+    fn due(&self, made: usize, all: usize, secs: f64) -> bool {
+        made >= all || self.last.is_none_or(|last| secs - last >= Self::EVERY)
+    }
+
+    /// The line of `made` of `all` at `secs`, with `own` seconds left of this step (none: not known).
+    fn line(&mut self, made: usize, all: usize, own: Option<f64>, secs: f64) -> String {
         self.last = Some(secs);
-        self.seen.push_back((secs, work));
-        while self.seen.len() > 2 && self.seen.front().is_some_and(|&(t, _)| secs - t > Self::WINDOW) {
-            self.seen.pop_front();
-        }
-        let (from, before) = self.seen.front().copied().unwrap_or((secs, work));
-        let settled = secs - *self.first.get_or_insert(secs) >= Self::SETTLES;
-        let left = match more {
-            Some(more) if made < all && settled && work > before => {
-                let now = more * (secs - from) / (work - before);
-                // (Never 0 while some are left: 0 says that the time is not known.)
-                let said = self.left.map_or(now, |said| {
-                    let said = (said - since).max(0.0);
-                    said + (now - said) * (since / Self::EASE).min(1.0)
-                });
-                self.left = Some(said);
-                said.max(1.0)
-            }
-            _ => 0.0,
-        };
-        Some(progress_line(self.what, made, all, secs, left))
+        progress_line(self.what, made, all, secs, self.of.say(secs, own))
     }
 }
 
-/// The pipelines of a precompile that take about the same time: how many there are, how many are made, and how long
-/// the last ones took.
-#[derive(Clone, Copy, Default)]
-struct Alike {
-    all: usize,
-    made: usize,
-    /// How many of those made `ms` is from.
-    timed: usize,
-    ms: f64,
-}
-
-/// The work left of a precompile, in milliseconds of its processes: the pipelines earlier runs drew with
-/// (`early-pipelines.txt`), made first, take longer than the others, and by how much depends on the PC (7.5 times on an
-/// RTX 4070 Laptop, 3.6 to 14 on an RTX 5090). Their pace given to all the others said three hours for a precompile of
-/// 28 min. So each kind has its own time, measured here ([`sampled`] has some of the others made among the first).
-///
-/// The first others say nothing of the rest: every program is new to the driver then. In a whole first precompile on an
-/// RTX 4070 Laptop (61,399 pipelines in 20 min) the first 40 took 11 to 16 times what those around the 2,000th did, those around
-/// the 120th 5 times, around the 240th 2.2 and around the 800th 1.4; taken as they are, they said 222 min, and 45 hours on
-/// a PC that makes four at once. So the first ones are left out, and the next count for less ([`WorkLeft::cold`]).
-#[derive(Default)]
-struct WorkLeft {
-    drawn: Alike,
-    others: Alike,
-    /// Milliseconds the pipelines made so far took, together.
-    done: f64,
-}
-
-impl WorkLeft {
-    /// The fewest drawn before that are timed before their time is known, and the fewest others: a few of these take a
-    /// hundred times longer than most, so it takes many to know what they take together (fewer, a twentieth, when there
-    /// are few).
-    const DRAWN_KNOWN: usize = 40;
-    const OTHERS_KNOWN: usize = 240;
-    /// How many of the last ones a kind's time follows.
-    const FOLLOWS: usize = 1000;
-    /// How many are made before the others are timed (a tenth at most).
-    const COLD: usize = 160;
-    /// A precompile of at least this many begins with programs new to the driver. (Fewer come with an update of the
-    /// list or of the translation: 1,498 of them went at one pace from the first on.)
-    const WHOLE: usize = 10_000;
-    /// The others take less and less time as a precompile goes on, more of their programs being compiled already: over
-    /// a whole one they took 0.83 of what the first of them did on an RTX 4070 Laptop, 0.80 on an RTX 5090 and 0.47 on
-    /// an RTX 4060. So all of them are taken for this much less than the last ones made, and those left for less as
-    /// they are fewer.
-    const QUICKENS: f64 = 0.25;
-
-    fn new(all: usize, drawn: usize) -> Self {
-        let kind = |all| Alike { all, ..Alike::default() };
-        Self { drawn: kind(drawn), others: kind(all.saturating_sub(drawn)), done: 0.0 }
-    }
-
-    /// How many times longer one of the others takes, made after `before` pipelines, than once the driver knows most of
-    /// the programs: drawn through the times above.
-    fn cold(before: usize) -> f64 {
-        1.0 + 10.0 / (1.0 + (before as f64 / 70.0).powf(1.5))
-    }
-
-    /// A pipeline (`drawn`: an earlier run drew with it) made in `ms`.
-    fn made(&mut self, drawn: bool, ms: f64) {
-        // (One found made takes next to nothing: work all the same, or the pace would stop.)
-        let ms = ms.max(0.1);
-        let (all, before) = (self.drawn.all + self.others.all, self.drawn.made + self.others.made);
-        self.done += ms;
-        let kind = if drawn { &mut self.drawn } else { &mut self.others };
-        kind.made += 1;
-        if !drawn && before < Self::COLD.min(all / 10) {
-            return;
-        }
-        let ms = if drawn || all < Self::WHOLE { ms } else { ms / Self::cold(before) };
-        kind.timed += 1;
-        kind.ms += (ms - kind.ms) / kind.timed.min(Self::FOLLOWS) as f64;
-    }
-
-    /// The milliseconds left; none while a kind with some left has too few made to tell.
-    fn left(&self) -> Option<f64> {
-        let of = |kind: &Alike, known: usize, quickens: f64| match kind.all.saturating_sub(kind.made) {
-            0 => Some(0.0),
-            _ if kind.timed < known => None,
-            left => Some(left as f64 * kind.ms * (1.0 - quickens * left as f64 / kind.all as f64)),
-        };
-        let others_known = Self::OTHERS_KNOWN.min(self.others.all / 20).max(20);
-        Some(of(&self.drawn, Self::DRAWN_KNOWN, 0.0)? + of(&self.others, others_known, Self::QUICKENS)?)
-    }
-}
-
-/// How many chunks ([`AT_ONCE`]) of the pipelines no earlier run drew with [`sampled`] puts among the first.
-const SAMPLED: usize = 8;
-/// How many of the drawn ones go before them: the first pipelines made tell nothing of the others ([`WorkLeft::COLD`]).
+/// How many chunks ([`AT_ONCE`]) of the pipelines no earlier run drew with [`sampled`] puts among the first: as many as
+/// their time takes to be known, and one for those that are never made (they end their process).
+const SAMPLED: usize = WorkLeft::SAMPLE.div_ceil(AT_ONCE) + 1;
+/// How many of the drawn ones go before them: the first pipelines made tell nothing of the others ([`WorkLeft`]).
 const DRAWN_BEFORE: usize = 4 * AT_ONCE;
 
 /// `all` with a few of the pipelines that are not `drawn`, taken evenly over them, among the first ones: their time
@@ -647,13 +557,14 @@ pub fn run(
     these: Option<String>,
     store: bool,
     shaders: &[PathBuf],
+    preparation: &Preparation,
 ) -> Result<()> {
     let dir = folder()?;
     ensure_folder(&dir)?;
     if let Some(these) = these {
         return if store { store_these(&dir, &these, false) } else { make(&dir, &these) };
     }
-    let began = Instant::now();
+    let (began, looks_from) = (Instant::now(), preparation.secs());
     // `LEONIDA_PIPELINE_RECIPES` (off by default): the shipped recipes the book lacks go into it first, with the
     // containers found in the player's own files, and are made below as the book's own.
     crate::recipes::before_warm(&dir, shaders, known::learn_on(), leonida_hle::pipeline_tags::current())?;
@@ -735,7 +646,7 @@ pub fn run(
     // per card and driver) is empty: no blob to pass a pipeline over for, so every pipeline of the book is compiled
     // again (Mandy's precompile also made them all again then: its marks followed the driver).
     let by_content = driver_mark(&known::made_for(&dir));
-    let content_on = !again && std::env::var_os("LEONIDA_WARM_BY_CONTENT").is_none_or(|v| v != "0");
+    let content_on = !again && by_content_on();
     let content_done: HashSet<&str> = if content_on { marked(&listed, &by_content) } else { HashSet::new() };
     // The first time (marks by content not written yet), the pipelines made for this translation are named
     // too, once, so that a later translation finds them.
@@ -746,11 +657,13 @@ pub fn run(
     };
     let mut names = std::collections::HashMap::new();
     let mut reused = Vec::new();
+    let mut looked_over = 0;
     // `LEONIDA_WARM_TWINS`: the pipelines left out for the name of a pipeline made (its twins), by it.
     let mut twins_of: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
     if content_on && (!all.is_empty() || !backfill.is_empty()) {
         let naming = Instant::now();
         let asked: Vec<usize> = all.iter().chain(&backfill).copied().collect();
+        looked_over = asked.len();
         let named = known::names(&dir, &asked, jobs);
         let unnamed = named.iter().filter(|n| n.is_none()).count();
         names = asked.iter().copied().zip(named).filter_map(|(n, name)| Some((n, name?))).collect();
@@ -822,14 +735,34 @@ pub fn run(
     }
     let made_learned = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
-    let clock = Mutex::new(ProgressClock::new("pipelines"));
     let for_launcher = for_launcher();
     // The launcher shows the time left: what each kind of pipeline takes on this PC is measured from the start.
     let drawn = |n: usize| early.contains(keys[n].as_str());
     if for_launcher {
         all = sampled(&all, drawn);
     }
-    let work = Mutex::new(WorkLeft::new(all.len(), all.iter().filter(|&&n| drawn(n)).count()));
+    let makes_from = preparation.secs();
+    preparation.note_list(step::LOOK_OVER, makes_from - looks_from, looked_over, keys.len());
+    let known_drawn = all.iter().filter(|&&n| drawn(n)).count();
+    let of = Pipelines { drawn: known_drawn, others: all.len() - known_drawn, at_once: jobs, each: AT_ONCE };
+    let work = Mutex::new(WorkLeft::new(of, makes_from, preparation.times()));
+    // (`work` knows the time of these.)
+    let clock = Mutex::new(ProgressClock::new("pipelines", preparation, None));
+    // (The blobs of the pipelines listed when it began: a few more are slow by its end.)
+    let after = ToDo {
+        stored: if blob_store_on() { keys.len() } else { 0 },
+        driver_blobs: driver_blobs_ahead(&dir, keys.len()),
+        driver_blobs_most: driver_blobs_limit().map(|most| most.as_secs_f64()),
+        ..ToDo::default()
+    };
+    preparation.then(&after);
+    if for_launcher
+        && !all.is_empty()
+        && let Some(line) = progress_said(0, all.len(), &lock(&work), makes_from, true, &clock)
+    {
+        // The launcher took the time away with the line of what is known.
+        say!("{line}");
+    }
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
@@ -886,7 +819,11 @@ pub fn run(
                             start_retry_on(),
                             &interrupted,
                             |rest| {
-                                child_with(std::env::current_exe(), rest, None, None, &Mutex::default(), |n, ms, came| {
+                                let from = preparation.secs();
+                                lock(&work).begins(from);
+                                let mut spent = 0.0;
+                                let ended = child_with(std::env::current_exe(), rest, None, None, &Mutex::default(), |n, ms, came| {
+                                spent += ms;
                                 let there = matches!(came, 1 | 2);
                                 if ms >= SLOW_MS {
                                     let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
@@ -906,7 +843,7 @@ pub fn run(
                                 // Started by the launcher: its bar follows every pipeline made (a line as soon as
                                 // one is ready, at most four times a second, and for the last one). In a console:
                                 // a line every 1,000, as before.
-                                let secs = began.elapsed().as_secs_f64();
+                                let secs = if for_launcher { preparation.secs() } else { began.elapsed().as_secs_f64() };
                                 let mut work = lock(&work);
                                 work.made(drawn(n), ms);
                                 if let Some(line) = progress_said(count, all.len(), &work, secs, for_launcher, &clock) {
@@ -928,7 +865,10 @@ pub fn run(
                                         }
                                     }
                                 }
-                                })
+                                });
+                                let to = preparation.secs();
+                                lock(&work).ends(to, (to - from) * 1000.0 - spent);
+                                ended
                             },
                             &blame,
                             std::thread::sleep,
@@ -962,6 +902,9 @@ pub fn run(
         }
     }
     drop(blame);
+    if !interrupted.load(Ordering::Relaxed) {
+        preparation.note(&lock(&work).took());
+    }
     // Leonida (this base): what the last round left unanswered (its workers stopped, its processes ended early).
     let answered = answered.into_inner().unwrap_or_else(|e| e.into_inner());
     let unmade = todo.iter().filter(|&&n| !answered.contains(&n)).count();
@@ -1026,10 +969,15 @@ pub fn run(
         .collect();
     todo.sort_by_key(|&n| &keys[n]);
     todo.truncate(limit.unwrap_or(usize::MAX));
-    let unkept = store_as_blobs(&dir, &fingerprint, &mark, &keys, &todo)?;
+    if for_launcher && !times.is_empty() {
+        // (As above: the line of what was made took the time away.)
+        let left = preparation.say(preparation.secs(), Some(0.0));
+        say!("{}", progress_line("pipelines", times.len(), all.len(), 0.0, left));
+    }
+    let unkept = store_as_blobs(&dir, &fingerprint, &mark, &keys, &todo, preparation)?;
     // Leonida: then the blobs given to the driver once for this executable (`LEONIDA_WARM_DRIVER_BLOBS`). It does not
     // change how the precompile ends.
-    driver_blobs(&dir, limit);
+    driver_blobs(&dir, limit, preparation);
     // Leonida (this base): pipelines left unmade or not kept: the first start notes a failure ([`ended`]).
     ended(unmade, unkept)
 }
@@ -1079,6 +1027,65 @@ pub(crate) fn to_make(dir: &Path, list: &Path, fingerprint: &str) -> usize {
     let bad = std::fs::read_to_string(dir.join(known::BAD_FILE)).unwrap_or_default();
     let bad = strikes(dir, &bad, known::bad_fp_on().then_some(fingerprint)).out;
     keys.iter().filter(|key| !done.contains(key.as_str()) && !bad.contains(key.as_str())).count()
+}
+
+/// Whether a pipeline made before by what is in it is passed over ([`run`]): on unless `LEONIDA_WARM_BY_CONTENT=0`.
+fn by_content_on() -> bool {
+    std::env::var_os("LEONIDA_WARM_BY_CONTENT").is_none_or(|v| v != "0")
+}
+
+/// So many pipelines are named to foresee how many a precompile makes ([`share_to_make`]), on so many threads: the
+/// share of them is then known to a few hundredths.
+const FORESEEN: usize = 200;
+const FORESEEN_THREADS: usize = 8;
+
+/// What comes after the shaders of a first start, where at most `most` pipelines are to be made for `fingerprint`
+/// ([`to_make`]): for the time left said while they are translated.
+pub(crate) fn foreseen(dir: &Path, fingerprint: &str, most: usize) -> ToDo {
+    let share = share_to_make(dir, fingerprint);
+    let made = |pipelines: usize| (pipelines as f64 * share).round() as usize;
+    let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).map_or(0, |early| early.lines().count());
+    let (all, drawn) = (made(most), made(early.min(most)));
+    let known = known::keys(dir).len().max(most);
+    ToDo {
+        looked_over: most,
+        pipelines: Pipelines { drawn, others: all - drawn, at_once: default_jobs(None), each: AT_ONCE },
+        stored: if blob_store_on() { known } else { 0 },
+        driver_blobs: driver_blobs_ahead(dir, known),
+        driver_blobs_most: driver_blobs_limit().map(|most| most.as_secs_f64()),
+    }
+}
+
+/// Of the pipelines not marked made for `fingerprint`, the share a precompile makes: it finds the others made by what is
+/// in them ([`run`]), which it knows once all their shaders are translated (after an update of the translation 8,914 of
+/// 100,366 were to be made, after another 91,462). So [`FORESEEN`] of them, evenly taken, are named beside the first
+/// shaders; what is translated for it stays in the cache.
+fn share_to_make(dir: &Path, fingerprint: &str) -> f64 {
+    let listed = std::fs::read_to_string(dir.join("warm-done.txt")).unwrap_or_default();
+    let by_content = marked(&listed, &driver_mark(&known::made_for(dir)));
+    if by_content.is_empty() || !by_content_on() || leonida_gpu::pipeline::precompile::blobs_kept() == Some(false) {
+        return 1.0;
+    }
+    let done = marked(&listed, &driver_mark(fingerprint));
+    let keys = known::keys(dir);
+    let left: Vec<usize> = (0..keys.len()).filter(|&n| !done.contains(keys[n].as_str())).collect();
+    let some: Vec<usize> = evenly(left.len(), FORESEEN).map(|at| left[at]).collect();
+    share_unmade(&known::names(dir, &some, FORESEEN_THREADS), &by_content)
+}
+
+/// `take` places of `len`, evenly over them; all of them when there are no more.
+fn evenly(len: usize, take: usize) -> impl Iterator<Item = usize> {
+    let take = take.min(len);
+    (0..take).map(move |k| k * len / take)
+}
+
+/// The share of the pipelines of these names that `made` does not hold (one without a name is asked for: it counts).
+fn share_unmade(names: &[Option<String>], made: &HashSet<&str>) -> f64 {
+    if names.is_empty() {
+        return 1.0;
+    }
+    let unmade = names.iter().filter(|name| name.as_deref().is_none_or(|name| !made.contains(name)));
+    unmade.count() as f64 / names.len() as f64
 }
 
 /// Whether pipelines of another translation were made here for this driver, some of which this one may find made by what
@@ -1153,7 +1160,8 @@ fn progress_said(
     clock: &Mutex<ProgressClock>,
 ) -> Option<String> {
     if for_launcher {
-        lock(clock).tick_work(count, all, work.done, work.left(), secs)
+        let mut clock = lock(clock);
+        clock.due(count, all, secs).then(|| clock.line(count, all, work.left(secs), secs))
     } else {
         count.is_multiple_of(1000).then(|| format!("{count} of {all}, {secs:.0} s"))
     }
@@ -1452,6 +1460,7 @@ fn store_as_blobs(
     mark: &str,
     keys: &[String],
     todo: &[usize],
+    preparation: &Preparation,
 ) -> io::Result<usize> {
     if !blob_store_on() || todo.is_empty() {
         return Ok(0);
@@ -1464,7 +1473,7 @@ fn store_as_blobs(
         return Ok(0);
     }
     say!("{} pipelines through the pipeline blobs (kept there, or passed over: kept already)", todo.len());
-    let began = Instant::now();
+    let (began, from) = (Instant::now(), preparation.secs());
     let mut there = Vec::new();
     let mut refused = 0;
     let mut count = 0;
@@ -1496,6 +1505,7 @@ fn store_as_blobs(
         return Err(io::Error::new(io::ErrorKind::StorageFull, DISK_FULL));
     }
     if well {
+        preparation.note_list(step::STORE, preparation.secs() - from, todo.len(), keys.len());
         say!(
             "{} of {} kept as pipeline blobs, in {:.0} s",
             there.len(),
@@ -2125,39 +2135,18 @@ const PRESENT_NOTE_EVERY: Duration = Duration::from_secs(10);
 /// their blob", 2026-12-15). They came back with every new executable: the driver's own cache is cold for it, and it
 /// compiles again behind a blob it accepts. Neither the marks of `warm-done.txt` nor the store (which passes over a
 /// pipeline whose blob is kept) gave a blob to the driver before.
-pub(crate) fn driver_blobs(dir: &Path, limit: Option<usize>) {
-    let want = present_from(std::env::var("LEONIDA_WARM_DRIVER_BLOBS").ok().as_deref());
-    if want == Present::Off {
-        say!("driver blobs: skipped (LEONIDA_WARM_DRIVER_BLOBS=0)");
-        return;
-    }
-    if !blob_store_on() || !leonida_gpu::pipeline::precompile::blobs_folder() {
-        say!("driver blobs: skipped (no pipeline blobs kept on this device)");
-        return;
-    }
-    let exe = std::env::current_exe().ok();
-    let (Some(exe_id), Some(driver)) =
-        (exe.as_deref().and_then(exe_identity), leonida_gpu::pipeline::precompile::driver_scope())
-    else {
-        say!("driver blobs: skipped (the executable or the driver is not known)");
-        return;
+pub(crate) fn driver_blobs(dir: &Path, limit: Option<usize>, preparation: &Preparation) {
+    let Asked { want, mark, driver, text, exe } = match driver_blobs_asked(dir) {
+        Ok(asked) => asked,
+        Err(why) => {
+            say!("driver blobs: skipped{why}");
+            return;
+        }
     };
-    let mark = present_mark(&exe_id, &driver);
     let noted = dir.join(PRESENTED_FILE);
-    let text = std::fs::read_to_string(&noted).unwrap_or_default();
-    match present_due(&text, &mark, want) {
-        PresentDue::Done(scope) => {
-            say!("driver blobs: skipped, done already for this executable and driver (mark {mark}, {scope})");
-            return;
-        }
-        PresentDue::GaveUp => {
-            say!("driver blobs: skipped, given up for this executable and driver (mark {mark}, {PRESENTED_FILE})");
-            return;
-        }
-        PresentDue::Due => {}
-    }
     let began = Instant::now();
-    let cap = present_cap(std::env::var("LEONIDA_WARM_DRIVER_BLOBS_SECS").ok().as_deref());
+    let from_secs = preparation.secs();
+    let cap = driver_blobs_limit();
     let keys = known::keys(dir);
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
@@ -2174,7 +2163,7 @@ pub(crate) fn driver_blobs(dir: &Path, limit: Option<usize>) {
     let mut todo = order[from..].to_vec();
     todo.truncate(limit.unwrap_or(usize::MAX));
     let scope = present_scope(want);
-    let about = format!("# {} {driver}", exe.as_deref().map_or_else(String::new, |p| p.display().to_string()));
+    let about = format!("# {} {driver}", exe.display());
     let note = |lines: Vec<String>| {
         if lines.is_empty() {
             return;
@@ -2213,7 +2202,10 @@ pub(crate) fn driver_blobs(dir: &Path, limit: Option<usize>) {
     let begun = Mutex::new(HashSet::new());
     let (mut count, mut noted_at, mut last_note) = (0, from, Instant::now());
     let for_launcher = for_launcher();
-    let mut clock = ProgressClock::new("pipelines");
+    preparation.then(&ToDo::default());
+    let pace = Pace::new(preparation.each(step::DRIVER_BLOBS), todo.len() as f64, preparation.secs());
+    let mut clock = ProgressClock::new("pipelines", preparation, Some(pace));
+    clock.until = cap.map_or(f64::INFINITY, |cap| from_secs + cap.as_secs_f64());
     // The time left once the lists are read: the process begins no pipeline past it (none: ten days).
     let left = cap.map_or(Duration::from_secs(10 * 24 * 3600), |cap| cap.saturating_sub(began.elapsed()).max(Duration::from_millis(1)));
     let (_, ended, _) = child_with(std::env::current_exe(), &todo, Some(&listed), Some(left), &begun, |n, ms, came| {
@@ -2224,7 +2216,7 @@ pub(crate) fn driver_blobs(dir: &Path, limit: Option<usize>) {
         count += 1;
         let next = at.map_or(reached.next, |at| reached.answer(at));
         if for_launcher {
-            if let Some(line) = clock.tick(count, todo.len(), began.elapsed().as_secs_f64()) {
+            if let Some(line) = clock.tick(count, todo.len(), preparation.secs()) {
                 say!("{line}");
             }
         } else if count % 1000 == 0 {
@@ -2257,6 +2249,9 @@ pub(crate) fn driver_blobs(dir: &Path, limit: Option<usize>) {
     let said = present_said(&mut done, todo.len(), began.elapsed().as_secs_f64());
     let next = reached.next;
     let capped = cap.is_some_and(|cap| began.elapsed() + Duration::from_secs(1) >= cap);
+    if ended.is_none() || capped {
+        note_driver_blobs(preparation, preparation.secs() - from_secs, count, order.len(), capped);
+    }
     let end = present_end(ended, next, from + todo.len(), capped);
     match &end {
         PresentEnd::Well if next >= order.len() => {
@@ -2274,6 +2269,70 @@ pub(crate) fn driver_blobs(dir: &Path, limit: Option<usize>) {
     }
     note(present_notes(&mark, scope, &end, next, &order_keys, limit, &about, &aside));
     compact_presented(&noted);
+}
+
+/// What the driver-blobs step was asked for, and the marks of the executable and driver it is for.
+struct Asked {
+    want: Present,
+    mark: String,
+    driver: String,
+    /// The text of [`PRESENTED_FILE`].
+    text: String,
+    exe: PathBuf,
+}
+
+/// The driver-blobs step as it is due; else why it is skipped, as its line goes on.
+fn driver_blobs_asked(dir: &Path) -> Result<Asked, String> {
+    let want = present_from(std::env::var("LEONIDA_WARM_DRIVER_BLOBS").ok().as_deref());
+    if want == Present::Off {
+        return Err(" (LEONIDA_WARM_DRIVER_BLOBS=0)".to_owned());
+    }
+    if !blob_store_on() || !leonida_gpu::pipeline::precompile::blobs_folder() {
+        return Err(" (no pipeline blobs kept on this device)".to_owned());
+    }
+    let exe = std::env::current_exe().ok().and_then(|exe| Some((exe_identity(&exe)?, exe)));
+    let (Some((exe_id, exe)), Some(driver)) = (exe, leonida_gpu::pipeline::precompile::driver_scope()) else {
+        return Err(" (the executable or the driver is not known)".to_owned());
+    };
+    let mark = present_mark(&exe_id, &driver);
+    let text = std::fs::read_to_string(dir.join(PRESENTED_FILE)).unwrap_or_default();
+    match present_due(&text, &mark, want) {
+        PresentDue::Done(scope) => {
+            Err(format!(", done already for this executable and driver (mark {mark}, {scope})"))
+        }
+        PresentDue::GaveUp => {
+            Err(format!(", given up for this executable and driver (mark {mark}, {PRESENTED_FILE})"))
+        }
+        PresentDue::Due => Ok(Asked { want, mark, driver, text, exe }),
+    }
+}
+
+/// Keeps for the next preparations that the driver-blobs step went through `count` of the `all` listed in `secs`: when
+/// that was most of them, or as many as its time limit let it (`capped`), as it will the next time.
+fn note_driver_blobs(preparation: &Preparation, secs: f64, count: usize, all: usize, capped: bool) {
+    if capped {
+        preparation.note(&[(step::DRIVER_BLOBS, secs, count as f64)]);
+    } else {
+        preparation.note_list(step::DRIVER_BLOBS, secs, count, all);
+    }
+}
+
+/// The time the driver-blobs step has at each start.
+fn driver_blobs_limit() -> Option<Duration> {
+    present_cap(std::env::var("LEONIDA_WARM_DRIVER_BLOBS_SECS").ok().as_deref())
+}
+
+/// About how many pipelines the driver-blobs step at the end of this start gives the driver, of the `known` ones.
+fn driver_blobs_ahead(dir: &Path, known: usize) -> usize {
+    let Ok(asked) = driver_blobs_asked(dir) else { return 0 };
+    if asked.want == Present::All {
+        return known;
+    }
+    let read = |name| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+    let (early, slow) = (read("early-pipelines.txt"), read("slow-pipelines.txt"));
+    let mut listed: HashSet<&str> = early.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    listed.extend(recorded_ms(&slow).into_keys());
+    listed.len().min(known)
 }
 
 /// Leonida: [`PRESENTED_FILE`] at `path` written again short ([`present_compact`]) when that leaves lines out.
@@ -2926,18 +2985,24 @@ pub(crate) mod tests {
     fn the_progress_line_is_for_the_launchers_bar() {
         assert_eq!(super::progress_line("pipelines", 1000, 4000, 30.0, 90.4), "@progress pipelines 1000 4000 90");
         assert_eq!(super::progress_line("pipelines", 4000, 4000, 125.0, 0.0), "@progress pipelines 4000 4000 0");
+        // Whatever was estimated, the launcher can read it: a number, of a hundred hours at most.
+        for (left, said) in [(1e300, 359_999), (f64::INFINITY, 359_999), (f64::NAN, 0), (-5.0, 0)] {
+            assert_eq!(super::progress_line("shaders", 1, 2, 0.0, left), format!("@progress shaders 1 2 {said}"));
+        }
     }
 
     /// The line goes out for the first pipeline, then at most every 250 ms and always for the last; the time left
     /// follows the pace of the last minute, not the slow start.
     #[test]
     fn the_progress_clock_follows_each_pipeline_and_the_recent_pace() {
-        let mut c = super::ProgressClock::new("pipelines");
+        let of = first();
+        let mut c = clock_of(&of, 1000);
         assert!(c.tick(1, 1000, 1.0).is_some(), "the first one");
         assert!(c.tick(2, 1000, 1.1).is_none(), "under 250 ms");
         assert!(c.tick(3, 1000, 1.3).is_some());
         // A slow start: 10 made in the first 100 s, then 100 a second.
-        let mut c = super::ProgressClock::new("pipelines");
+        let of = first();
+        let mut c = clock_of(&of, 10_000);
         c.tick(10, 10_000, 100.0);
         for s in 1..=40 {
             c.tick(10 + s * 100, 10_000, 100.0 + s as f64);
@@ -2948,6 +3013,93 @@ pub(crate) mod tests {
         assert_eq!(left(&c.tick(10_000, 10_000, 141.05).expect("the last one always")), 0);
     }
 
+    /// The lines of a step of `all` pipelines from the beginning of the preparation `of` on.
+    fn clock_of(of: &Preparation, all: usize) -> ProgressClock<'_> {
+        ProgressClock::new("pipelines", of, Some(Pace::new(None, all as f64, 0.0)))
+    }
+
+    /// A PC's first preparation, nothing being known of what comes after the step at hand.
+    fn first() -> Preparation {
+        let of = Preparation::new(None);
+        of.then(&ToDo::default());
+        of
+    }
+
+    /// A preparation that remembers what each `(step, seconds, units)` took.
+    pub(crate) fn remembering(name: &str, took: &[(&str, f64, f64)]) -> Preparation {
+        let dir = std::env::temp_dir().join(format!("leonida-warm-times-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Times::add(&dir.join(Times::FILE), took).unwrap();
+        let of = Preparation::new(Some(dir.join(Times::FILE)));
+        std::fs::remove_dir_all(dir).unwrap();
+        of
+    }
+
+    /// While the shaders are made the line says the time of all that is left, from the first one on: theirs, and what
+    /// comes after them as it went before on this PC.
+    #[test]
+    fn the_shaders_line_has_the_time_of_all_that_is_left() {
+        let took = [(step::SHADERS, 170.0, 400.0), (step::OTHERS, 1_600.0, 10_000.0), (step::STARTS, 800.0, 250.0)];
+        let of = remembering("shaders", &took);
+        let pipelines = Pipelines { drawn: 0, others: 10_000, at_once: 16, each: AT_ONCE };
+        of.then(&ToDo { pipelines, ..ToDo::default() });
+        let mut c = ProgressClock::new("shaders", &of, Some(Pace::new(of.each(step::SHADERS), 400.0, 0.0)));
+        // (1,600 + 800) / 16 s of pipelines after 170 s of shaders.
+        assert_eq!(c.tick_work(1, 400, 0.0, 400.0, 0.0).unwrap(), "@progress shaders 1 400 0", "not in the first second");
+        let mut line = c.tick_work(6, 400, 400.0 / 170.0, 400.0 - 400.0 / 170.0, 1.0).unwrap();
+        assert_eq!(line, "@progress shaders 6 400 319");
+        // The small ones first: 9 of 10 are gone through, and a third of the time.
+        for s in 2..=57 {
+            line = c.tick_work(6 * s, 400, 400.0 * s as f64 / 170.0, 400.0 - 400.0 * s as f64 / 170.0, s as f64).unwrap();
+        }
+        assert_eq!(left(&line), 263, "{line}");
+        assert_eq!(left(&c.tick_work(400, 400, 400.0, 0.0, 170.0).unwrap()).div_ceil(10), 15, "the pipelines are left");
+        // A step with a time limit has no more than that.
+        let of = remembering("limit", &took);
+        of.then(&ToDo::default());
+        let mut c = ProgressClock::new("pipelines", &of, Some(Pace::new(Some(0.2), 10_000.0, 0.0)));
+        c.until = 31.0;
+        assert_eq!(left(&c.tick(1, 10_000, 1.0).unwrap()), 30);
+        // One without a pace of its own says no time but what it is given.
+        let of = first();
+        let mut c = ProgressClock::new("pipelines", &of, None);
+        assert_eq!(left(&c.tick(500, 10_000, 100.0).unwrap()), 0);
+        assert_eq!(left(&c.line(501, 10_000, Some(77.0), 100.0)), 77);
+    }
+
+    /// The driver-blobs step is remembered when it went through its list, and when its time limit ended it: with 5,000 of
+    /// 11,681 done in 120 s nothing was, and the next preparation had two minutes more than it said. A few pipelines say
+    /// nothing.
+    #[test]
+    fn a_driver_blobs_step_that_came_to_its_limit_is_remembered() {
+        let dir = std::env::temp_dir().join(format!("leonida-warm-blobs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(Times::FILE);
+        let next = |count, all, secs, capped| {
+            let _ = std::fs::remove_file(&file);
+            note_driver_blobs(&Preparation::new(Some(file.clone())), secs, count, all, capped);
+            let of = Preparation::new(Some(file.clone()));
+            of.then(&ToDo { driver_blobs: 11_681, driver_blobs_most: Some(120.0), ..ToDo::default() });
+            of.say(0.0, Some(1.0)).round()
+        };
+        assert_eq!(next(5_000, 11_681, 120.0, true), 121.0);
+        assert_eq!(next(11_681, 11_681, 27.4, false), 28.0);
+        // (What is guessed of a step nobody timed: 3 ms each.)
+        assert_eq!(next(30, 11_681, 2.0, false), 36.0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// How many a precompile makes is told by some of its pipelines, evenly taken; one without a name is asked for.
+    #[test]
+    fn some_pipelines_tell_how_many_are_to_be_made() {
+        assert_eq!(evenly(10, 4).collect::<Vec<_>>(), [0, 2, 5, 7]);
+        assert_eq!(evenly(3, 200).collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(evenly(0, 200).count(), 0);
+        let names: Vec<Option<String>> = ["a", "b", "c", "d"].map(|n| Some(n.to_owned())).into_iter().chain([None]).collect();
+        assert_eq!(share_unmade(&names, &HashSet::from(["a", "c", "d", "z"])), 0.4);
+        assert_eq!(share_unmade(&[], &HashSet::from(["a"])), 1.0);
+    }
+
     /// The seconds left a progress line says.
     fn left(line: &str) -> u64 {
         line.rsplit(' ').next().unwrap().parse().unwrap()
@@ -2956,14 +3108,15 @@ pub(crate) mod tests {
     /// No time is said while the processes start: the first pipeline made after 8 s, of 95,000, said nine days.
     #[test]
     fn no_time_left_is_said_before_the_pace_is_known() {
-        let mut c = super::ProgressClock::new("pipelines");
+        let of = first();
+        let mut c = clock_of(&of, 95_000);
         assert_eq!(left(&c.tick(1, 95_000, 8.0).unwrap()), 0);
-        for s in 1..15 {
+        for s in 1..30 {
             assert_eq!(left(&c.tick(1 + s, 95_000, 8.0 + s as f64).unwrap()), 0, "{s} s after the first");
         }
-        assert!(left(&c.tick(16, 95_000, 23.0).unwrap()) > 0);
+        assert!(left(&c.tick(31, 95_000, 38.0).unwrap()) > 0);
         // Known and not all made: never 0, which would say it is not known.
-        for s in 16..1000 {
+        for s in 31..1000 {
             let made = (s * 100).min(94_999);
             assert!(left(&c.tick(made, 95_000, 8.0 + s as f64).unwrap()) > 0, "{made}");
         }
@@ -2979,8 +3132,9 @@ pub(crate) mod tests {
         slow: f64,
         quick: f64,
         ends: f64,
-        /// Whether the programs are new to the driver at first ([`WARMS_UP`]).
+        /// Whether the programs of the others are new to the driver at first ([`WARMS_UP`]), and those of the drawn ones.
         cold: bool,
+        drawn_cold: bool,
     }
 
     /// (Pipelines made, how many times longer one took up to there than around the 2,000th): a whole first precompile on
@@ -2990,13 +3144,15 @@ pub(crate) mod tests {
 
     /// That precompile, `processes` taking chunks in turn. (Seconds, seconds left said) at each line, and how long it took.
     fn played(goes: Goes) -> (Vec<(f64, u64)>, f64) {
-        let Goes { processes, drawn, all, slow, quick, ends, cold } = goes;
+        let Goes { processes, drawn, all, slow, quick, ends, cold, drawn_cold } = goes;
         let order = sampled(&(0..all).collect::<Vec<_>>(), |n| n < drawn);
         let mut chunks = order.chunks(AT_ONCE);
-        // Each process: when it is done with its pipeline, that one and its time, and what is left of its chunk.
+        // Each process slot: when it is done with its pipeline, that one and its time, and what is left of its process's.
         let mut at: Vec<(f64, Option<(usize, f64)>, &[usize])> =
             (0..processes).map(|k| (3.0 + k as f64 * 0.1, None, &[][..])).collect();
-        let (clock, mut work) = (Mutex::new(ProgressClock::new("pipelines")), WorkLeft::new(all, drawn));
+        let of = first();
+        let pipelines = Pipelines { drawn, others: all - drawn, at_once: processes, each: AT_ONCE };
+        let (clock, mut work) = (Mutex::new(clock_of(&of, all)), WorkLeft::new(pipelines, 3.0, of.times()));
         let (mut said, mut count, mut end) = (Vec::new(), 0, 0.0);
         while count < all {
             let k = (0..processes).min_by(|&a, &b| at[a].0.total_cmp(&at[b].0)).unwrap();
@@ -3010,15 +3166,25 @@ pub(crate) mod tests {
                 }
             }
             // (A process takes a third of a second to start.)
-            let (starts, chunk) =
-                if chunk.is_empty() { (0.3, chunks.next().unwrap_or(&[])) } else { (0.0, chunk) };
+            let (starts, chunk) = if chunk.is_empty() {
+                if making.is_some() {
+                    work.ends(now, 300.0);
+                }
+                (0.3, chunks.next().unwrap_or(&[]))
+            } else {
+                (0.0, chunk)
+            };
             let Some((&n, rest)) = chunk.split_first() else {
                 at[k] = (f64::INFINITY, None, &[]);
                 continue;
             };
+            if starts > 0.0 {
+                work.begins(now);
+            }
             let gone = count as f64 / all as f64;
             let warms = WARMS_UP.iter().find(|&&(to, _)| count < to).map_or(1.0, |&(_, times)| times);
-            let ms = if n < drawn { slow } else { quick * (1.0 + (ends - 1.0) * gone) * if cold { warms } else { 1.0 } };
+            let ms = if n < drawn { slow } else { quick * (1.0 + (ends - 1.0) * gone) };
+            let ms = ms * if (n < drawn && drawn_cold) || (n >= drawn && cold) { warms } else { 1.0 };
             // Uneven, as they are: a half to one and a half times those drawn before; of ten others one takes 7 times
             // what they do on average, and the nine a third.
             let mixed = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -3048,6 +3214,7 @@ pub(crate) mod tests {
             quick,
             ends,
             cold,
+            drawn_cold: false,
         };
         for (goes, first_by) in [
             (goes(14, 4_300, 82_900, (1_600.0, 240.0, 0.7), true), 120.0),
@@ -3073,6 +3240,36 @@ pub(crate) mod tests {
                     "{processes} processes, {drawn} drawn of {all}, {secs:.0} s: {left} said, {truly:.0} left"
                 );
             }
+        }
+    }
+
+    /// With several processes the others of the sample, the quick ones, end before the drawn ones given out with them. In a
+    /// first start on an RTX 4060 (10 processes, 7,005 drawn of 100,244) 98 of the first 160 made were others, which are
+    /// not timed. The other 222 of the sample, 320 then, were too few: no time was said for 446 s, until the drawn ones
+    /// were nearly all made.
+    #[test]
+    fn a_first_start_says_its_time_long_before_the_drawn_ones_are_made() {
+        for processes in [1, 4, 6, 10, 16, 24, 32] {
+            let (drawn, all, cold) = (7_005, 100_244, true);
+            let (said, end) =
+                played(Goes { processes, drawn, all, slow: 500.0, quick: 120.0, ends: 0.5, cold, drawn_cold: true });
+            let first = said.iter().find(|&&(_, left)| left > 0).expect("a time left is said").0;
+            assert!(first < end / 10.0, "{processes} processes: first said at {first:.0} s of {end:.0}");
+        }
+    }
+
+    /// The others of the sample are enough for their time to be known in whatever order they end, and with a process's
+    /// worth of them never made: here all of them before any drawn one.
+    #[test]
+    fn the_sample_is_enough_in_whatever_order_it_ends() {
+        for (drawn, all) in [(7_005, 100_244), (7_000, 12_000), (7_000, 7_500), (400, 1_500)] {
+            let order = sampled(&(0..all).collect::<Vec<_>>(), |n| n < drawn);
+            let first = &order[..DRAWN_BEFORE + (2 * SAMPLED - 1) * AT_ONCE];
+            let pipelines = Pipelines { drawn, others: all - drawn, at_once: 10, each: AT_ONCE };
+            let mut work = WorkLeft::new(pipelines, 0.0, &Times::default());
+            first.iter().filter(|&&n| n >= drawn).skip(AT_ONCE).for_each(|_| work.made(false, 100.0));
+            first.iter().filter(|&&n| n < drawn).for_each(|_| work.made(true, 500.0));
+            assert!(work.left(60.0).is_some(), "{drawn} drawn of {all}: no time after {} pipelines", first.len());
         }
     }
 
@@ -4477,13 +4674,15 @@ d x
     /// `@progress` lines instead.
     #[test]
     fn the_progress_goes_to_the_console_or_to_the_launcher() {
-        let clock = Mutex::new(ProgressClock::new("pipelines"));
-        assert_eq!(progress_said(999, 5000, &WorkLeft::new(5000, 0), 12.0, false, &clock), None);
-        assert_eq!(progress_said(990, 5000, &WorkLeft::new(5000, 0), 12.0, false, &clock), None);
-        assert_eq!(progress_said(1000, 5000, &WorkLeft::new(5000, 0), 12.0, false, &clock).as_deref(), Some("1000 of 5000, 12 s"));
-        let first = progress_said(1, 5000, &WorkLeft::new(5000, 0), 1.0, true, &clock).unwrap();
+        let of = first();
+        let clock = Mutex::new(clock_of(&of, 5000));
+        let work = WorkLeft::new(Pipelines { drawn: 0, others: 5000, at_once: 4, each: AT_ONCE }, 0.0, of.times());
+        assert_eq!(progress_said(999, 5000, &work, 12.0, false, &clock), None);
+        assert_eq!(progress_said(990, 5000, &work, 12.0, false, &clock), None);
+        assert_eq!(progress_said(1000, 5000, &work, 12.0, false, &clock).as_deref(), Some("1000 of 5000, 12 s"));
+        let first = progress_said(1, 5000, &work, 1.0, true, &clock).unwrap();
         assert!(first.starts_with("@progress pipelines 1 5000 "), "{first}");
-        assert!(progress_said(1000, 5000, &WorkLeft::new(5000, 0), 12.0, true, &clock).is_some_and(|l| l.starts_with("@progress")));
+        assert!(progress_said(1000, 5000, &work, 12.0, true, &clock).is_some_and(|l| l.starts_with("@progress")));
     }
 
     /// Leonida (this base): a pipeline that ended a process is written in `warm-bad.txt`, its key first.

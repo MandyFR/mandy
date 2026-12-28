@@ -85,22 +85,62 @@ fn both_see_the_same_sheet() {
     assert_eq!(read.len(), (16 << 10) / (many[0].len() + 1));
 }
 
+/// Nobody knows how fast this PC is: nothing is said in the first half minute ("over an hour" was, of twelve minutes), then the time goes by all of it
+/// or by the last half minute, whichever is faster, and moves to another a little at a time.
 #[test]
-fn how_long_it_takes_follows_the_last_half_minute() {
-    let (mut speed, began) = (Speed::default(), Instant::now());
+fn how_long_it_takes_is_measured_where_nobody_knows() {
     let far = |done, work| Far { looked: 7, missing: 5, made: 1, work, done };
-    let mut at = |s: u64, done| speed.left(began + Duration::from_secs(s), far(done, 10_000)).map(|l| l.as_secs());
-    assert_eq!((at(0, 0), at(3, 300)), (None, None), "too early to say");
-    assert_eq!(at(10, 1000), Some(90));
-    // From here on it is ten times slower; half a minute later nothing of the first is counted any more.
-    for s in 11..=60 {
-        at(s, 1000 + 10 * (s as u32 - 10));
+    let mut speed = Speed::default();
+    let mut at = |s: u32, done| speed.left(f64::from(s), far(done, 100_000)).map(|l| l.as_secs());
+    // The first ones are long: next to nothing is done for ten seconds.
+    assert!((0..30).all(|s| at(s, 100 * s.saturating_sub(10)).is_none()), "too early to say");
+    assert_eq!(at(30, 2000), Some(1470));
+    let mut before = 1470;
+    for s in 31..=200 {
+        let now = at(s, 2000 + 200 * (s - 30)).unwrap();
+        assert!(now.abs_diff(before) < 80, "{s} s: {before}, then {now}");
+        before = now;
     }
-    assert_eq!(at(61, 1510), Some(849));
-    assert_eq!(at(62, 10_000), Some(0));
+    // Twice as fast from there on: 64,000 are left at 200 a second.
+    assert!((300..345).contains(&before), "{before}");
+    assert_eq!(at(201, 100_000), Some(0));
     // Nothing done for long: nobody knows.
     let mut speed = Speed::default();
-    assert_eq!((speed.left(began, far(5, 10)), speed.left(began + Duration::from_secs(9), far(5, 10))), (None, None));
+    assert!((0..100).all(|s| speed.left(f64::from(s), far(5, 10)).is_none()));
+}
+
+/// As it went before on this PC, from the first second, and then as it goes now.
+#[test]
+fn how_long_it_takes_is_known_from_the_start_before() {
+    let far = |done, work| Far { looked: 110_000, missing: 110_000, made: 1, work, done };
+    let (mut speed, begun) = (Speed::new(Some(0.07)), 50.0);
+    let mut at = |s: u32, done, work| speed.left(begun + f64::from(s), far(done, work)).map(|l| l.as_secs());
+    assert_eq!(at(0, 0, 0), None, "what is missing is still looked for");
+    assert_eq!(at(3, 0, 10_000), None);
+    assert!(at(4, 10, 10_000).is_some_and(|left| (690..715).contains(&left)));
+    for s in 2..=300 {
+        at(3 + s, 10 * s, 10_000);
+    }
+    // 7,000 are left at ten a second, where it was fourteen.
+    assert!(at(304, 3_010, 10_000).is_some_and(|left| (600..700).contains(&left)));
+    assert_eq!(at(320, 10_000, 10_000), Some(0));
+    // Whatever the file held, the game starts.
+    for known in [1e300, 1e16, f64::INFINITY, f64::NAN, -1.0, 0.0] {
+        let mut speed = Speed::new(Some(known));
+        assert!((0..100).all(|s| speed.left(f64::from(s), far(s, 10_691_183)).is_none_or(|left| left.as_secs() < 360_000)), "{known}");
+    }
+}
+
+/// Three small pipelines, 2 s with looking for them, had the next whole list take 49 hours: only most of a list tells its time.
+#[test]
+fn a_few_pipelines_say_nothing_of_the_list() {
+    let whole = Far { looked: 110_153, missing: 110_153, made: 110_153, work: 10_691_183, done: 10_691_183 };
+    let few = Far { missing: 3, made: 3, work: 12, done: 12, ..whole };
+    assert_eq!(took(few, 2.0), []);
+    assert_eq!(took(Far { missing: 50_000, ..whole }, 300.0), []);
+    assert_eq!(took(Far { looked: 40, missing: 40, ..whole }, 5.0), [], "nor does a list of a few");
+    let told = [(step::NATIVE_PIPELINES, 702.0, 10_691_183.0), (step::NATIVE_LIST, 702.0, step::NATIVE_LIST_PARTS)];
+    assert_eq!(took(whole, 702.0), told);
 }
 
 #[test]
