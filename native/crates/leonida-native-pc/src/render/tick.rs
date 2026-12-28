@@ -80,8 +80,29 @@ pub(super) fn slow_cores() -> u64 {
     *CORES.get_or_init(|| slow(&cores()))
 }
 
+/// Whether the processor has room for one thread more that the frame waits for: 12 logical processors, and six cores of its fastest kind (the usual
+/// engine's rule for the same thing, `list/notes/rule.rs`).
+pub(crate) fn has_room() -> bool {
+    let sets = sets();
+    sets.is_empty() && std::thread::available_parallelism().is_ok_and(|n| n.get() >= LOGICAL) || room(&sets)
+}
+
+const LOGICAL: usize = 12;
+const FAST_CORES: usize = 6;
+
+fn room(sets: &[(u8, u8, u8)]) -> bool {
+    let fastest = sets.iter().map(|c| c.1).max().unwrap_or(0);
+    let fast: std::collections::BTreeSet<u8> = sets.iter().filter(|c| c.1 == fastest).map(|c| c.2).collect();
+    sets.len() >= LOGICAL && fast.len() >= FAST_CORES
+}
+
 /// Number and class of each (the higher the faster).
 fn cores() -> Vec<(u8, u8)> {
+    sets().into_iter().map(|(number, class, _)| (number, class)).collect()
+}
+
+/// Number, class and core of each logical processor.
+fn sets() -> Vec<(u8, u8, u8)> {
     let mut bytes = 0;
     // SAFETY: a question for the size, then one with room for as much; the entries say how long they are.
     unsafe {
@@ -95,7 +116,7 @@ fn cores() -> Vec<(u8, u8)> {
             let one = room.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_CPU_SET_INFORMATION>().read_unaligned();
             let set = one.Anonymous.CpuSet;
             if one.Type == 0 && set.Group == 0 {
-                all.push((set.LogicalProcessorIndex, set.EfficiencyClass));
+                all.push((set.LogicalProcessorIndex, set.EfficiencyClass, set.CoreIndex));
             }
             at += (one.Size as usize).max(1);
         }
@@ -189,6 +210,15 @@ mod tests {
         sum.add((40_000, 25_000));
         assert_eq!(sum.take(), (2, [30.0, 15.0, 15.0, 40.0]));
         assert_eq!(sum.take(), (0, [0.0; 4]));
+    }
+
+    #[test]
+    fn there_is_room_from_twelve_processors_and_six_fast_cores_on() {
+        let made = |fast: u8, slow: u8| -> Vec<(u8, u8, u8)> {
+            (0..fast).map(|n| (n, 1, n / 2 * 2)).chain((0..slow).map(|n| (fast + n, 0, fast + n))).collect()
+        };
+        assert!(room(&made(12, 0)) && room(&made(12, 10)) && room(&made(16, 0)));
+        assert!(!room(&made(8, 0)) && !room(&made(8, 8)) && !room(&made(10, 4)) && !room(&[]));
     }
 
     #[test]

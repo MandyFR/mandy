@@ -7,7 +7,8 @@
 //! a second, at them and at the two pools of workers. A line for each place: how long a frame is there, how many workers have a job in hand, for how much
 //! of that time it is two at the most, and for how much a job is queued while a worker sleeps, which is time a wake would have saved.
 //!
-//! `LEONIDA_NATIVE_WAIT_LOOK=<microseconds>` (off): the main thread looks on for so long whether the graph is done before it goes to sleep as the engine has
+//! `LEONIDA_NATIVE_WAIT_LOOK=<microseconds>` (50 where the processor has room, `0`: not at all): the main
+//! thread looks on for so long whether the graph is done before it goes to sleep as the engine has
 //! it. If it is done by then the engine's function finds nothing to wait for, as it does when the jobs were quicker; nobody has to wake anybody. It costs a
 //! processor for that time.
 use std::arch::x86_64::_mm_pause;
@@ -297,10 +298,13 @@ pub(super) fn counted() -> bool {
     leonida_native_core::switch::on(COUNTS)
 }
 
+/// What nothing said means: about what Windows takes to wake a thread.
+const USUAL: Duration = Duration::from_micros(50);
+
 /// So many microseconds, 20,000 at the most.
 fn micros(value: Option<&str>) -> Option<Duration> {
     match value.map(str::trim) {
-        None | Some("") => Some(Duration::ZERO),
+        None | Some("") => Some(USUAL),
         Some(n) => n.parse().ok().filter(|&n| n <= 20_000).map(Duration::from_micros),
     }
 }
@@ -310,7 +314,8 @@ fn micros(value: Option<&str>) -> Option<Duration> {
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     let counts = counted();
     let asked = std::env::var(LOOKS).ok();
-    let look = micros(asked.as_deref()).unwrap_or_else(|| {
+    let nothing_said = asked.as_deref().is_none_or(|v| v.trim().is_empty());
+    let look = if nothing_said && !crate::render::has_room() { Some(Duration::ZERO) } else { micros(asked.as_deref()) }.unwrap_or_else(|| {
         tracing::warn!("the engine: {LOOKS}={} says nothing: microseconds, 20000 at the most", asked.unwrap_or_default());
         Duration::ZERO
     });
@@ -399,7 +404,7 @@ mod tests {
 
     #[test]
     fn how_long_it_looks() {
-        assert_eq!(micros(None), Some(Duration::ZERO));
+        assert_eq!((micros(None), micros(Some("0"))), (Some(USUAL), Some(Duration::ZERO)));
         assert_eq!(micros(Some(" 3000 ")), Some(Duration::from_millis(3)));
         for not in ["-1", "20001", "a"] {
             assert_eq!(micros(Some(not)), None, "{not}");

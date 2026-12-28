@@ -17,8 +17,8 @@ pub const FILE: &str = "render.woven.pack";
 
 const NVIDIA: u32 = 0x10de;
 
-/// On where nothing is said. Not before it was measured in the game: its pipelines are compiled anew.
-const BY_ITSELF: bool = false;
+/// On where nothing is said.
+const BY_ITSELF: bool = true;
 
 /// The renderer's card is one of those it is for.
 static FOR_IT: AtomicBool = AtomicBool::new(false);

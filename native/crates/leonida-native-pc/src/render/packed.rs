@@ -12,7 +12,7 @@
 //! * a program binds the same in both forms, byte for byte, or it has no packed one: the root signature and all that is set for it stay;
 //! * what the driver refuses or crashes on is made of the usual pair, from then on.
 //!
-//! `LEONIDA_NATIVE_HALF_PAIRS=1` turns it on, with NVIDIA's cards under Windows alone; `=0` is the way back. The pipelines of the pairs are other ones and
+//! On with NVIDIA's cards under Windows; `LEONIDA_NATIVE_HALF_PAIRS=0` is the way back. The pipelines of the pairs are other ones and
 //! are compiled once; those there were stay on the disk, and count again without it.
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -21,8 +21,8 @@ pub const FILE: &str = "render.packed.pack";
 
 const NVIDIA: u32 = 0x10de;
 
-/// On where nothing is said. Not before it was measured in the game with this engine.
-const BY_ITSELF: bool = false;
+/// On where nothing is said.
+const BY_ITSELF: bool = true;
 
 /// The renderer's card is one of those it is for.
 static FOR_IT: AtomicBool = AtomicBool::new(false);
