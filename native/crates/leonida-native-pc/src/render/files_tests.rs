@@ -850,13 +850,13 @@ fn a_kept_texture_comes_back_from_gpu_visible_memory_without_a_read() {
         let mut books = f.books();
         let allowed = books.store.host.allowed();
         let mut released = Vec::new();
-        let captures = f.take_evicted(&mut books, evicted, allowed, true, &mut released);
+        let chosen = f.take_evicted(&mut books, evicted, allowed, true, &mut released);
         books.store.host.publish();
         drop(released);
-        captures
+        chosen
     };
     assert_eq!(captures.len(), 1, "captured on eviction");
-    for capture in captures {
+    for capture in f.captures(captures) {
         f.card.send_capture(capture);
     }
     f.settle();
@@ -1008,13 +1008,13 @@ fn p_release_evict(f: &Files, handle: u64) {
         let mut books = f.books();
         let allowed = books.store.host.allowed();
         let mut released = Vec::new();
-        let captures = f.take_evicted(&mut books, evicted, allowed, true, &mut released);
+        let chosen = f.take_evicted(&mut books, evicted, allowed, true, &mut released);
         books.store.host.publish();
         drop(released);
-        captures
+        chosen
     };
     assert!(captures.is_empty());
-    for capture in captures {
+    for capture in f.captures(captures) {
         f.card.send_capture(capture);
     }
 }
@@ -1067,12 +1067,12 @@ fn a_restored_texture_released_before_it_is_made_is_not_kept() {
         let mut books = f.books();
         let allowed = books.store.host.allowed();
         let mut released = Vec::new();
-        let captures = f.take_evicted(&mut books, evicted, allowed, true, &mut released);
+        let chosen = f.take_evicted(&mut books, evicted, allowed, true, &mut released);
         books.store.host.publish();
         drop(released);
-        captures
+        chosen
     };
-    for capture in captures {
+    for capture in f.captures(captures) {
         f.card.send_capture(capture);
     }
     f.settle();

@@ -27,7 +27,8 @@ use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Threading::GetCurrentProcess;
 
 use super::fast::Map;
-use super::files_card::{Capture, Captured, Card, Done, HostSnapshot, Job, Made, SNAPSHOT_FULL, Tex, Upload, Worker};
+use super::files_card::{Capture, Captured, Card, Done, GIVE_EVERY, HostSnapshot, Job, Made, SNAPSHOT_FULL, Tex, Upload, Worker};
+use super::slow::{self, On};
 use super::files_tiles::{self as tiles, Key, Read, Rows};
 use super::handles::{self, Content, CpuImage, HANDLE, Kind, Loaded, Range};
 use super::host_cache;
@@ -291,6 +292,15 @@ struct HostCache {
     resident_bytes: u64,
     resident_peak: u64,
     started: Instant,
+}
+
+/// A texture that left the card and is to have a snapshot ([`Files::captures`]).
+struct Chosen {
+    name: Name,
+    key: Key,
+    tex: Arc<Tex>,
+    held: u64,
+    tick: u64,
 }
 
 struct HostEntry {
@@ -1123,6 +1133,8 @@ pub(crate) struct Files {
     /// The frame in which the first of those slots were given up that still wait to leave; the last there is: none waits ([`Leaving`]).
     first_left: Arc<AtomicU64>,
     host_limit: AtomicU64,
+    /// When it fell last ([`host_cache::eased`]).
+    fell: Mutex<Instant>,
     counts: Counts,
     odd: Mutex<BTreeMap<&'static str, u64>>,
 }
@@ -1236,6 +1248,7 @@ impl Files {
             frame: AtomicU64::new(0),
             first_left,
             host_limit: AtomicU64::new(host_limit),
+            fell: Mutex::new(Instant::now()),
             counts: Counts::default(),
             odd: Mutex::default(),
         }))
@@ -1281,7 +1294,7 @@ impl Files {
     }
 
     fn books(&self) -> MutexGuard<'_, Books> {
-        lock(&self.books)
+        slow::locked(&self.books, On::TextureBooks)
     }
 
     /// Counts something that should not be, and says the first of its kind whole.
@@ -1942,8 +1955,19 @@ impl Files {
         // (While some lie beside the card, those nobody shows go first.)
         let (beside, _) = self.card.memory_beside();
         self.card.snapshot_trim();
-        let pool_used = self.card.snapshot_stats().0;
-        let allowed = HostCache::allowed_bytes(pool_used);
+        let (held, ours) = self.card.snapshot_holds();
+        let allowed = HostCache::allowed_bytes(ours);
+        // (What the player turned off goes at once.)
+        let allowed = if host_cache::off() {
+            allowed
+        } else {
+            let mut fell = lock(&self.fell);
+            let (next, falls) = host_cache::eased(self.host_limit.load(Relaxed), allowed, held, fell.elapsed() >= GIVE_EVERY);
+            if falls {
+                *fell = Instant::now();
+            }
+            next
+        };
         self.host_limit.store(allowed, Relaxed);
         self.card.snapshot_set_limit(allowed);
         let mut released = Vec::new();
@@ -1953,16 +1977,10 @@ impl Files {
         books.store.host.allowed = allowed;
         books.store.host.trim(&mut released);
         // Release expired snapshots first, so that enforcing the allocated pool limit does not evict the cache twice.
-        if !released.is_empty() {
-            drop(released.drain(..));
-            self.card.snapshot_trim();
-        }
-        let mut pool_bytes = self.card.snapshot_stats().0;
-        while pool_bytes > allowed {
+        released.clear();
+        while self.card.snapshot_holds().0 > allowed {
             let Some(snap) = books.store.host.evict_one() else { break };
             drop(snap);
-            self.card.snapshot_trim();
-            pool_bytes = self.card.snapshot_stats().0;
         }
         let kept = books.store.kept_bytes;
         let pressure = budget.is_some_and(|(room, used)| under_pressure(room, used));
@@ -1975,20 +1993,25 @@ impl Files {
         let most = most.min(promise::may_stay(kept, spare)).saturating_sub(headroom).min(most_kept());
         let evicted = books.store.trim(most);
         self.counts.trimmed.fetch_add(evicted.len() as u64, Relaxed);
-        let captures = self.take_evicted(&mut books, evicted, allowed, pressure, &mut released);
+        let chosen = self.take_evicted(&mut books, evicted, allowed, pressure, &mut released);
         books.store.host.publish();
         drop(books);
         drop(released);
-        self.card.snapshot_trim();
+        let captures = self.captures(chosen);
+        if host_cache::off() {
+            self.card.snapshot_clear();
+        }
         for capture in captures {
             self.card.send_capture(capture);
         }
     }
 
-    /// Keeps snapshots of textures that just left VRAM, if the cache is on and has room for them; those with a live snapshot keep it.
-    fn take_evicted(&self, books: &mut Books, evicted: Vec<(Name, Key, Arc<Tex>)>, allowed: u64, pressure: bool, released: &mut Vec<Arc<HostSnapshot>>) -> Vec<Capture> {
+    /// Which textures that just left VRAM are to have a snapshot, if the cache is on and has room for them; those with a live snapshot keep it. (The
+    /// snapshots are made without the books, by [`Self::captures`].)
+    fn take_evicted(&self, books: &mut Books, evicted: Vec<(Name, Key, Arc<Tex>)>, allowed: u64, pressure: bool, released: &mut Vec<Arc<HostSnapshot>>) -> Vec<Chosen> {
         let off = host_cache::off() || allowed == 0;
-        let mut captures = Vec::new();
+        let mut pending = self.counts.capture_bytes.load(Relaxed);
+        let mut chosen = Vec::new();
         for (name, key, tex) in evicted {
             if tex.failed() {
                 books.store.host.clear_resident(name, &key);
@@ -2005,59 +2028,49 @@ impl Files {
             if books.store.host.refresh(name, &key, tick, released) {
                 continue;
             }
-            if !released.is_empty() {
-                drop(released.drain(..));
-                self.card.snapshot_trim();
-            }
             let held = tex.bytes();
-            if held == 0 {
+            if held == 0 || pending.saturating_add(held) > CAPTURE_PENDING_MAX {
                 books.store.host.skip();
                 continue;
             }
-            let pending = self.counts.capture_bytes.load(Relaxed).saturating_add(held);
-            if pending > CAPTURE_PENDING_MAX {
-                books.store.host.skip();
-                continue;
-            }
+            pending += held;
+            chosen.push(Chosen { name, key, tex, held, tick });
+        }
+        chosen
+    }
+
+    /// Makes room for snapshots of these, to be filled by the copy queue. Without the books: a chunk of memory takes Windows milliseconds to make or to
+    /// take back, and everybody who draws needs the books.
+    fn captures(&self, chosen: Vec<Chosen>) -> Vec<Capture> {
+        let mut captures = Vec::new();
+        for Chosen { name, key, tex, held, tick } in chosen {
             let Some(layout) = self.layout(&key) else {
-                books.store.host.skip();
+                self.books().store.host.skip();
                 continue;
             };
-            let mut failed = None;
-            let prepared = {
-                let host = &mut books.store.host;
-                let mut make_room = || {
-                    let Some(old) = host.evict_one() else { return false };
-                    drop(old);
-                    self.card.snapshot_trim();
-                    true
-                };
-                match self.card.capture_snapshot(&tex, &layout, &mut make_room) {
-                    Ok(snap) => Ok(snap),
-                    Err(why) => {
-                        if why == SNAPSHOT_FULL {
-                            host.skip();
-                        } else {
-                            failed = Some(why.clone());
-                            host.capture_failed();
-                            host_cache::failed();
-                        }
-                        Err(why)
-                    }
+            let mut make_room = || {
+                if self.card.snapshot_make_room() {
+                    return true;
                 }
+                let old = self.books().store.host.evict_one();
+                let some = old.is_some();
+                drop(old);
+                self.card.snapshot_make_room();
+                some
             };
-            match prepared {
+            match self.card.capture_snapshot(&tex, &layout, &mut make_room) {
                 Ok(snap) => {
                     self.counts.capturing.fetch_add(1, Relaxed);
                     let pending = self.counts.capture_bytes.fetch_add(held, Relaxed) + held;
-                    books.store.host.note_pending(pending);
+                    self.books().store.host.note_pending(pending);
                     captures.push(Capture { name, key, tex, snap, held_bytes: held, tick });
                 }
-                Err(_) => {
-                    if let Some(why) = failed {
-                        self.counts.host_errors.fetch_add(1, Relaxed);
-                        self.odd("a texture that could not be kept", || format!("{}/{}: {why}", name.path, name.index));
-                    }
+                Err(why) if why == SNAPSHOT_FULL => self.books().store.host.skip(),
+                Err(why) => {
+                    self.books().store.host.capture_failed();
+                    host_cache::failed();
+                    self.counts.host_errors.fetch_add(1, Relaxed);
+                    self.odd("a texture that could not be kept", || format!("{}/{}: {why}", name.path, name.index));
                 }
             }
         }

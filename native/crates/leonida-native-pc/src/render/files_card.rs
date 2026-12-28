@@ -70,6 +70,13 @@ fn rows_go() -> bool {
 const AHEAD: u64 = 4 << 20;
 /// Bytes of one buffer of rows kept for the RAM-VRAM cache (GPU-visible system memory).
 const SNAPSHOT_CHUNK: u64 = 16 << 20;
+/// Snapshot chunks nobody has anything in go back to Windows one at a time, so far apart. (Windows takes 0.15 ms for each MiB, and nobody else gets to
+/// the card's memory meanwhile: 3 GiB at once were two frames of 190 and 245 ms.) Until then they are there for the next snapshot.
+pub(super) const GIVE_EVERY: Duration = Duration::from_millis(25);
+/// So many heaps of textures go back at a time.
+const GONE_AT_ONCE: usize = 2;
+/// What went back so lately still counts as the snapshots': Windows does not say at once that it is free.
+const GIVEN_LATELY: Duration = Duration::from_secs(1);
 /// Why a snapshot could not be made room for: the limit is reached, not the card or the PC.
 pub(super) const SNAPSHOT_FULL: &str = "snapshot budget exhausted";
 /// Bytes of rows the card gets in one go, and textures.
@@ -573,6 +580,22 @@ struct PoolState {
     bytes: u64,
     reserved: u64,
     limit: u64,
+    /// What went back to Windows, and when ([`GIVEN_LATELY`]).
+    given: VecDeque<(Instant, u64)>,
+}
+
+impl PoolState {
+    /// Takes `most` chunks out that nobody has anything in.
+    fn empty(&mut self, most: usize) -> Vec<Arc<Chunk>> {
+        let empty: Vec<u64> = self.chunks.iter().filter(|(_, c)| c.used == 0 && Arc::strong_count(&c.chunk) == 1).map(|(&id, _)| id).take(most).collect();
+        let gone: Vec<Arc<Chunk>> = empty.into_iter().filter_map(|id| self.chunks.remove(&id)).map(|c| c.chunk).collect();
+        let bytes: u64 = gone.iter().map(|c| c.bytes).sum();
+        if bytes > 0 {
+            self.bytes = self.bytes.saturating_sub(bytes);
+            self.given.push_back((Instant::now(), bytes));
+        }
+        gone
+    }
 }
 
 /// Persistent system-memory buffers the card can read directly, where texture snapshots live.
@@ -1375,21 +1398,38 @@ impl Card {
         Ok(Arc::new(SnapshotBlock { pool: self.snapshots.clone(), chunk_id, chunk, offset, bytes }))
     }
 
-    /// Drops snapshot chunks nobody holds any of any more.
+    /// Gives a snapshot chunk back that nobody holds any of any more, if the last one went long enough ago ([`GIVE_EVERY`]).
     pub(super) fn snapshot_trim(&self) {
-        let gone: Vec<Arc<Chunk>> = {
+        let gone = {
             let mut state = lock(&self.snapshots.state);
-            let empty: Vec<u64> = state.chunks.iter().filter(|(_, c)| c.used == 0 && Arc::strong_count(&c.chunk) == 1).map(|(&id, _)| id).collect();
-            let mut gone = Vec::new();
-            for id in empty {
-                if let Some(c) = state.chunks.remove(&id) {
-                    state.bytes = state.bytes.saturating_sub(c.chunk.bytes);
-                    gone.push(c.chunk);
-                }
+            if state.given.back().is_some_and(|(at, _)| at.elapsed() < GIVE_EVERY) {
+                return;
             }
-            gone
+            state.empty(1)
         };
         drop(gone);
+    }
+
+    /// Somebody needs room for a snapshot now: gives one such chunk back. Whether there was one.
+    pub(super) fn snapshot_make_room(&self) -> bool {
+        let gone = lock(&self.snapshots.state).empty(1);
+        !gone.is_empty()
+    }
+
+    /// Gives all such chunks back at once.
+    pub(super) fn snapshot_clear(&self) {
+        let gone = lock(&self.snapshots.state).empty(usize::MAX);
+        drop(gone);
+    }
+
+    /// Bytes of chunks somebody has something in, and bytes that are the snapshots' as Windows counts: all chunks, and those that went back just now.
+    pub(super) fn snapshot_holds(&self) -> (u64, u64) {
+        let mut state = lock(&self.snapshots.state);
+        while state.given.front().is_some_and(|(at, _)| at.elapsed() >= GIVEN_LATELY) {
+            state.given.pop_front();
+        }
+        let held = state.chunks.values().filter(|c| c.used > 0 || Arc::strong_count(&c.chunk) > 1).map(|c| c.chunk.bytes).sum();
+        (held, state.bytes + state.given.iter().map(|(_, bytes)| bytes).sum::<u64>())
     }
 
     /// Bytes of snapshot chunks and bytes dealt out of them.
@@ -2117,7 +2157,11 @@ impl Worker {
         let mut gone = Vec::new();
         if !card.keep_heaps.load(Relaxed) {
             let short = card.short.load(Relaxed);
+            // (No more at a time: Windows is at it a while for each, and nobody else gets to the card's memory meanwhile.)
             for h in lock(&card.heaps).iter_mut().flatten() {
+                if gone.len() == GONE_AT_ONCE {
+                    break;
+                }
                 if h.as_ref().is_some_and(|h| h.empty.is_some_and(|e| short || h.closing.is_some() || e.elapsed() >= KEPT)) {
                     card.counts.emptied.fetch_add(u64::from(h.as_ref().is_some_and(|h| h.closing.is_some())), Relaxed);
                     gone.extend(h.take());
@@ -2134,6 +2178,7 @@ impl Worker {
             // (Rows go into the first that is free, so it is the last ones that rest.)
             let mut spare = if room.now.is_none() || rows_go() { room.all.len().saturating_sub(CHUNKS_KEPT) } else { 0 };
             let mut gone = Vec::new();
+            spare = spare.min(1);
             for n in (0..room.all.len()).rev() {
                 let c = &room.all[n];
                 if spare > 0 && Arc::strong_count(c) == 1 && lock(&c.taken).elapsed() >= CHUNK_RESTS {
@@ -2303,6 +2348,31 @@ mod tests {
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
+    /// Empty chunks go back one at a time and count as ours for a while; whoever wants room gets one at once, and a new snapshot takes an empty one.
+    #[test]
+    fn empty_snapshot_chunks_go_back_one_at_a_time() {
+        let Some(gpu) = Gpu::alone() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        card.snapshot_set_limit(256 << 20);
+        let whole = || (0..4).map(|_| card.snapshot_alloc(SNAPSHOT_CHUNK).expect("a chunk")).collect::<Vec<_>>();
+        let blocks = whole();
+        assert_eq!((card.snapshot_holds(), card.snapshot_stats().0), ((4 * SNAPSHOT_CHUNK, 4 * SNAPSHOT_CHUNK), 4 * SNAPSHOT_CHUNK));
+        drop(blocks);
+        assert_eq!(card.snapshot_holds(), (0, 4 * SNAPSHOT_CHUNK));
+        card.snapshot_trim();
+        card.snapshot_trim();
+        assert_eq!((card.snapshot_stats().0, card.snapshot_holds()), (3 * SNAPSHOT_CHUNK, (0, 4 * SNAPSHOT_CHUNK)), "one of two so close together");
+        std::thread::sleep(GIVE_EVERY);
+        card.snapshot_trim();
+        assert_eq!(card.snapshot_stats().0, 2 * SNAPSHOT_CHUNK);
+        drop(card.snapshot_alloc(PLACEMENT).expect("a small one"));
+        assert_eq!(card.snapshot_stats().0, 2 * SNAPSHOT_CHUNK, "it takes an empty one");
+        assert!(card.snapshot_make_room() && card.snapshot_make_room() && !card.snapshot_make_room());
+        std::thread::sleep(GIVEN_LATELY);
+        assert_eq!((card.snapshot_stats(), card.snapshot_holds()), ((0, 0), (0, 0)));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
     /// An evicted texture is copied into its snapshot by the copy queue; its VRAM stays until the fence, and a block still read
     /// by a restore list is not reused.
     #[test]
@@ -2380,7 +2450,7 @@ mod tests {
         }
         assert_eq!(card.read(&t2, &l, 0).as_ref(), Some(&painted[&(0, 0)]));
         drop((second, t2));
-        card.snapshot_trim();
+        card.snapshot_clear();
         assert_eq!(card.snapshot_stats(), (0, 0));
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0), "{:?}", lock(&card.failures));
 
@@ -3023,12 +3093,15 @@ mod tests {
         // Something goes on being loaded, and somebody holds one of the last.
         let held = lock(&card.room).all[4].clone();
         let busy = [one(), one(), one()];
+        // (One at a time.)
         Worker::tidy(&card);
+        assert_eq!(count(), 5);
+        (0..5).for_each(|_| Worker::tidy(&card));
         assert!(count() == 3 && lock(&card.room).all.iter().any(|c| Arc::ptr_eq(c, &held)));
         drop((held, busy));
         lock(&card.room).now = None;
         long_ago();
-        Worker::tidy(&card);
+        (0..3).for_each(|_| Worker::tidy(&card));
         assert_eq!(count(), CHUNKS_KEPT);
     }
 

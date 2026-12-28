@@ -81,6 +81,9 @@ fn heap_said(value: Option<&str>) -> u64 {
 }
 /// Frames such a heap stays with nothing in it.
 const KEPT: u64 = 300;
+/// They go back one by one, so far apart: Windows takes 0.25 ms for each MiB, nobody else gets to the card's memory meanwhile, and after a fast drive
+/// there are a hundred at once.
+const BETWEEN: std::time::Duration = std::time::Duration::from_millis(4);
 /// With fewer free granules than this, heaps are made ahead of need ...
 const LOW: usize = (32 << 20) / GRANULE as usize;
 /// ... and so many bytes of heaps with nothing in them stay for good. (No less than [`LOW`], or what goes back is made ahead again at once.)
@@ -1092,7 +1095,7 @@ impl Space {
     }
 
     fn lock(&self) -> MutexGuard<'_, Backing> {
-        self.backing.lock().unwrap_or_else(|e| e.into_inner())
+        slow::locked(&self.backing, On::SpaceBooks)
     }
 
     /// The window of a step, made at its first use (under the backing's lock).
@@ -1592,7 +1595,7 @@ impl Space {
                 self.called.notify_one();
             }
         } else {
-            let gone = self.past(&mut b);
+            let gone = self.past(&mut b, usize::MAX);
             drop(b);
             self.let_heaps_go(gone);
         }
@@ -1621,7 +1624,7 @@ impl Space {
         let (gone, more) = {
             let mut b = self.lock();
             loop {
-                let (gone, more) = (self.past(&mut b), self.wants_more(&b));
+                let (gone, more) = (self.past(&mut b, 1), self.wants_more(&b));
                 if more || !gone.is_empty() {
                     break (gone, more);
                 }
@@ -1631,7 +1634,11 @@ impl Space {
                 b = self.called.wait(b).unwrap_or_else(|e| e.into_inner());
             }
         };
+        let rests = wait && !more && !gone.is_empty();
         self.let_heaps_go(gone);
+        if rests {
+            std::thread::sleep(BETWEEN);
+        }
         if more {
             let heap = self.heap_to_deal()?;
             self.counts.ahead.fetch_add(1, Relaxed);
@@ -1676,13 +1683,13 @@ impl Space {
         Ok(())
     }
 
-    /// Heaps nothing leads to any more, out of the books.
-    fn past(&self, b: &mut Backing) -> Vec<Heap> {
+    /// Heaps nothing leads to any more, out of the books: `most` of them.
+    fn past(&self, b: &mut Backing, most: usize) -> Vec<Heap> {
         if b.gone.is_empty() {
             return Vec::new();
         }
         let done = self.mapper.done();
-        let count = b.gone.iter().take_while(|(sent, _)| *sent <= done).count();
+        let count = b.gone.iter().take(most).take_while(|(sent, _)| *sent <= done).count();
         b.gone.drain(..count).map(|(_, h)| h).collect()
     }
 
