@@ -2,11 +2,11 @@
   import { t } from '../lib/i18n/index.svelte'
   import { useStores } from '../lib/state/context'
 
-  /** Says that the native engine is the one PLAY starts: over the headline of PLAY, and on the bar of the other pages. */
+  /** Says that the native engine is the one PLAY starts, where there is another: over the headline of PLAY, and on the bar of the other pages. */
   const { engine } = useStores()
 </script>
 
-{#if engine.native}
+{#if engine.marked}
   <span class="badge" data-testid="native-badge">
     <i aria-hidden="true"></i>{t('settings.paths.engine.option.native')}
   </span>

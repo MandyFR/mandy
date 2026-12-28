@@ -3,12 +3,12 @@
 
   /**
    * The light round the window while the native engine is chosen, on every page: nobody starts the experimental engine
-   * without seeing it. Decoration only; the words are `NativeBadge`'s. It rests while the game runs.
+   * without seeing it. (On a Mac there is no other.) Decoration only; the words are `NativeBadge`'s. It rests while the game runs.
    */
   const { engine, run } = useStores()
 </script>
 
-{#if engine.native}
+{#if engine.marked}
   <div class="aura" class:rests={run.state.kind === 'playing'} aria-hidden="true" data-testid="native-aura">
     <span class="light left loop"></span>
     <span class="light right loop"></span>

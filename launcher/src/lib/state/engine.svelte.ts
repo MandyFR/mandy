@@ -32,6 +32,11 @@ export class EngineStore {
     return this.#deps.settings.config.launch.engine === NATIVE
   }
 
+  /** The window says that the native engine is chosen: not on a Mac, where there is no other. */
+  get marked(): boolean {
+    return this.native && !onMac()
+  }
+
   /** The choice is shown: its programs are there, or it was chosen while they were. A Mac has no other engine. */
   get offered(): boolean {
     if (onMac()) return false

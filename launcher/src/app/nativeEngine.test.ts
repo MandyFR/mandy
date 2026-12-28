@@ -1,6 +1,6 @@
-import { render, screen, waitFor, within } from '@testing-library/svelte'
+import { cleanup, render, screen, waitFor, within } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
-import { beforeEach, describe, expect, test } from 'vitest'
+import { beforeEach, describe, expect, test, vi } from 'vitest'
 import type { ScenarioName } from '../lib/backend/mock/scenarios'
 import { i18n } from '../lib/i18n/index.svelte'
 import { processStatus, testBackend } from '../lib/state/fixtures/testBackend'
@@ -101,6 +101,31 @@ describe('a game with the native engine chosen', () => {
     await screen.findByText('The native engine crashed')
     expect(screen.getByRole('button', { name: 'Back to Classic' })).toBeInTheDocument()
   })
+})
+
+/** What says that the native engine is chosen: the word, and the light round the window. */
+const marks = (): boolean[] => ['native-badge', 'native-aura'].map((id) => screen.queryByTestId(id) !== null)
+
+test('a Mac, which has no other engine, does not say which one it is', async () => {
+  const user = userEvent.setup()
+  await start('native-ready')
+  expect(marks()).toEqual([true, true])
+  cleanup()
+  const agent = vi
+    .spyOn(navigator, 'userAgent', 'get')
+    .mockReturnValue('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)')
+  try {
+    await start('native-ready')
+    expect(stores.engine.native).toBe(true)
+    expect(marks()).toEqual([false, false])
+    await user.click(screen.getByRole('tab', { name: /^Settings/i }))
+    await waitFor(() =>
+      expect(screen.getByRole('tab', { name: /^Settings/i })).toHaveAttribute('aria-selected', 'true'),
+    )
+    expect(marks()).toEqual([false, false])
+  } finally {
+    agent.mockRestore()
+  }
 })
 
 test('PC SETUP has no row for the usual engine’s shaders while the native one is chosen', async () => {
