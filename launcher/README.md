@@ -1,7 +1,8 @@
 # Mandy (launcher)
 
 The desktop launcher, Tauri 2 + Svelte. `pnpm check`, `pnpm lint`, `pnpm test` and `pnpm build` for the front end,
-`cargo test --offline` in `src-tauri`, and `pnpm tauri build` for `Mandy.exe`.
+`cargo test --offline` in `src-tauri`, and `pnpm tauri build` for `Mandy.exe`. On a Mac: [docs/macos.md](../docs/macos.md), on Linux:
+[README-LINUX.md](README-LINUX.md).
 
 ## Benchmark
 

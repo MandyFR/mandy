@@ -12,7 +12,7 @@ signs and headlights light what they should, roads and skin are wet, at 26.7 to 
 fifteen stops in the city (760 s, with rays) had 28.8 or more at thirteen of them, 26.2 at one, and 16.3 at one where programs were compiled for 8 s in one frame; the next one 30.0 at
 thirteen, 28.6 at one and 25.5 at one, where the camera stood lower and saw down the street. Views that full come to some 25 in both. Those starts had
 `LEONIDA_NATIVE_RENDER_PREPARE=0`: without it some 110,000 pipelines are compiled before play. It has been played by hand for an hour, on that Mac, with no address fault
-in the system's log; the launcher knows nothing of Macs, and what is given out is built for Windows alone.
+in the system's log. The launcher runs there as a program of the Mac's own ("The launcher", below); what is given out is built for Windows alone.
 On a PC nothing of this counts: it goes by `wine_get_host_version` (`on_mac`) or by the kind of card.
 
 ## Building it on a Mac
@@ -52,6 +52,20 @@ in a window what is missing. It is for the Mac it was made on. Where there is no
 MetalFX of 1280x720, one generated picture to a frame, over the whole screen. It also tells Wine once to use the screen's own pixels (`RetinaMode`): else it draws for a screen of half the
 size each way. The console is the one the menu was told last, else Series S; `MANDY_CONSOLE` goes before both. A first start makes `render.pack`, some six minutes; a small window (`tools/macos/progress.js`) says how far it is until the game has one.
 `tools/macos/tests` tests all three with a made-up Wine.
+
+### The launcher
+
+It is built for the Mac itself, and starts the game through the `mandy.sh` that lies beside it in the app, which stays the one place that knows Wine (`launcher/src-tauri/src/mac.rs`):
+
+```sh
+cd launcher && pnpm install --frozen-lockfile && pnpm build && (cd src-tauri && cargo build --release --locked) && cd ..
+tools/macos/make-app.sh --program "/path/to/the folder with leonida.exe" --launcher launcher/src-tauri/target/release/leonida-launcher
+```
+
+That `Mandy.app` has its icon in the Dock, and nothing of Apple's, Microsoft's or the game's in it. It plays with the native engine alone, takes the folders and the console `mandy.sh` had before it, and
+shows the settings a Mac has (`ON_A_MAC` in `crates/leonida-game/src/settings.rs`): DLSS is called MetalFX there, which is what answers to that name. Its advice goes by the chip. Windows' packages (SDL, FSR, Direct3D's own files)
+are neither fetched nor missed. **An engine in `scripts/native` of the program's folder goes over the one in `native/`** at the launcher's start, as after an update: a published folder with an engine built here in
+`native/` loses the latter so, and `make-app.sh` makes no app of one. Tried twice on 28 December 2026: from PLAY to the world 31 and 26 s, from STOP to no program left 3 and 8 s, no address fault.
 
 ## What is other there
 
