@@ -531,6 +531,10 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   there. So all of those are made at the start, and stay (below). For one a draw waited 20 ms and more for, the log says how much of that its thread was at
   work: next to nothing means that it stood at that lock.
 
+  And what no run has drawn with yet still comes from that file, in hundreds of small reads. So the start reads it from end to end once, in the
+  background (`Place::read_ahead`), if it leaves 12 GB of the PC's memory free: Windows keeps it as long as nobody needs the memory. So it does behind the step
+  before play, which writes far more than Windows keeps. (Not AMD's own archives.) `LEONIDA_NATIVE_RENDER_READ_FINISHED=0`: not read.
+
   What was tried with 568 pipelines that had been drawn with, on one thread, each time in a program at a path the driver had never seen
   (`trial.rs`, 12-23, driver 621.47):
 
@@ -1032,6 +1036,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_RENDER_PACK=<file>` | the finished programs, with the list of the engine's pipelines beside them (`.pipelines`); without it `render.pack` beside the program |
 | `LEONIDA_NATIVE_RENDER_COMPILE=<threads>` | compiles every pipeline that is not kept yet, and ends; the title does not run |
 | `LEONIDA_NATIVE_RENDER_PREPARE=0` | the start does not look whether pipelines are missing, and compiles none before play |
+| `LEONIDA_NATIVE_RENDER_READ_FINISHED=0` | the finished programs are not read into memory at the start; draws want them from the drive one by one |
 | `LEONIDA_NATIVE_RENDER_KEEP=0` | compiled pipelines are neither kept nor used from disk |
 | `LEONIDA_NATIVE_RENDER_PIPELINES=<n>` | so many pipeline states stay at the most, whatever memory the PC has (few of them: a test of taking away and making again) |
 | `LEONIDA_NATIVE_CARD_BUDGET_MB=<n>` | the game takes no more of the card's memory than this (4096, 6144, 8192, 10240, 12288) |

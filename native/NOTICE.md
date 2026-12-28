@@ -1362,4 +1362,5 @@ The lines of the first commit that named somebody, with their numbers there. The
 
 Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
-- From vodka-continued 1.1.3 (`b2676aa`, GPL-3.0-or-later): the line `shown` of a scene's measure (`scene/mod.rs`, `1dcbc82`).
+- From vodka-continued 1.1.3 (`b2676aa`, GPL-3.0-or-later): the line `shown` of a scene's measure (`scene/mod.rs`, `1dcbc82`);
+  reading the finished programs ahead (`render/driver.rs`, `render/prepare.rs`, `afd96fe`).
