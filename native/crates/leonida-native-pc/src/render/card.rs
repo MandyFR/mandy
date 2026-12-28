@@ -71,7 +71,9 @@ static RADEON: OnceLock<Option<Radeon>> = OnceLock::new();
 pub(super) enum Intel {
     /// The Arc A series, and the graphics of a Core Ultra 100 or 200H on the same driver.
     First,
-    /// Every other: the Arc B series, a Core Ultra 200V, and numbers nobody here knows.
+    /// The Arc B series, and the graphics of a Core Ultra 200V.
+    Second,
+    /// Every other: numbers nobody here knows.
     Other,
 }
 
@@ -80,13 +82,19 @@ impl Intel {
     fn of(vendor: u32, device: u32) -> Option<Intel> {
         (vendor == 0x8086).then_some(match device & 0xff00 {
             0x5600 | 0x7d00 => Intel::First,
+            0xe200 | 0x6400 => Intel::Second,
             _ => Intel::Other,
         })
     }
 
     /// Whether it gets what only costs time on the first kind, which ran without.
     pub(super) fn careful(self) -> bool {
-        self == Intel::Other
+        self != Intel::First
+    }
+
+    /// For what was seen on the B series alone.
+    pub(super) fn second(self) -> bool {
+        self == Intel::Second
     }
 
     /// For what every kind gets.
@@ -675,7 +683,8 @@ mod tests {
     fn intels_cards_are_told_apart() {
         let of = |device| Intel::of(0x8086, device);
         assert_eq!([0x56a0, 0x56a5, 0x7d55].map(of), [Some(Intel::First); 3], "an A770, an A380, a Core Ultra 7 155H");
-        assert_eq!([0xe20b, 0x64a0, 0x9a49, 0xb080].map(of), [Some(Intel::Other); 4], "a B580, a Core Ultra 7 258V, and what is not known here");
+        assert_eq!([0xe20b, 0x64a0].map(of), [Some(Intel::Second); 2], "a B580, a Core Ultra 7 258V");
+        assert_eq!([0x9a49, 0xb080].map(of), [Some(Intel::Other); 2], "what is not known here");
         for maker in [0x10de, 0x1002, 0x1414, 0] {
             assert!([0xe20b, 0x56a0, 0x2820].iter().all(|&device| Intel::of(maker, device).is_none()), "{maker:#x}");
         }
@@ -686,7 +695,7 @@ mod tests {
         let said = |asked| [for_intel(asked, Intel::any), for_intel(asked, Intel::careful)];
         assert_eq!([said(None), said(Some("?"))], [[false; 2]; 2], "no card of Intel's");
         assert_eq!([said(Some(" 1 ")), said(Some("off"))], [[true; 2], [false; 2]]);
-        for (card, usual) in [(Intel::First, [true, false]), (Intel::Other, [true, true])] {
+        for (card, usual) in [(Intel::First, [true, false]), (Intel::Second, [true, true]), (Intel::Other, [true, true])] {
             TEST_INTEL.set(Some(card));
             assert_eq!([said(None), said(Some("0")), said(Some("on"))], [usual, [false; 2], [true; 2]], "{card:?}");
         }

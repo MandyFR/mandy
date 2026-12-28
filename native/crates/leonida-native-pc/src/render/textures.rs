@@ -265,6 +265,9 @@ impl Tex {
     /// The format a view asks for, as the card can show it of this texture; `None`: it cannot.
     pub(super) fn view_format(&self, asked: u32, unordered: bool, plane: u32) -> Option<u32> {
         let mut f = pc_format(asked);
+        if self.format == 39 && matches!(pc_format(self.title.format), 53 | 55) {
+            f = super::depth16::viewed_as(f);
+        }
         if unordered && self.twinned {
             // (Its depth format, or none: the plain numbers. 16-bit depth beside a stencil is 32-bit here, the same number.)
             let plain = twin_format(self.format, plane);
@@ -634,7 +637,7 @@ impl Textures {
             if let Some(&(_, typeless)) = DEPTH_FORMATS.iter().find(|&&(typed, _)| typed == format) {
                 format = typeless;
             }
-            return (format, Vec::new(), flags);
+            return (super::depth16::made_in(format), Vec::new(), flags);
         }
         if flags & (TARGET | UNORDERED) != 0
             && let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format)
@@ -1512,6 +1515,23 @@ mod tests {
         assert!(all.line().contains("; 1 with "));
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    /// The same with 16-bit depth in 32 bits, as on an Arc of the B series: the depth the title names in 16 bits is that of 32 for every view.
+    #[test]
+    fn depth_of_16_bits_is_32_on_the_b_series() {
+        super::super::card::TEST_INTEL.set(Some(super::super::card::Intel::Second));
+        textures_and_their_views_are_what_the_card_takes();
+        if let Some(gpu) = Gpu::get() {
+            let all = Textures::new(&gpu.device).expect("textures");
+            let t = all.of(0x9000, &words(3, 128, 128, 6, 1, 53, 1, DEPTH | UNORDERED)).expect("made");
+            assert_eq!((t.format, t.planes, t.twinned), (39, 1, true));
+            let seen = |asked: u32, unordered| t.view_format(asked, unordered, 0);
+            assert_eq!([54, 56, 0].map(|f| seen(f, false)), [Some(41); 3]);
+            assert_eq!(([55, 56, 57, 0].map(|f| seen(f, true)), seen(28, true)), ([Some(41), Some(41), Some(42), Some(41)], None));
+            assert_eq!(t.target_view(None, true).map(|(w, _)| w[0]), Some(40));
+        }
+        super::super::card::TEST_INTEL.set(None);
     }
 
     /// Every kind of texture the game draws into, made on the card, with views of every kind made of it: the debug layer has no word
