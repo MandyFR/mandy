@@ -188,18 +188,16 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     }
     {
         let (r, lists) = (r.clone(), lists.clone());
-        let mut tell = std::env::var("LEONIDA_NATIVE_RENDER_LEARN").is_ok_and(|v| v.trim() == "0").then(|| device.clone());
+        let mut learning = driver::Learning::of(&device);
         let turns = move || {
-            let mut driver_last = None;
+            let (mut driver_last, mut put_aside) = (None, Vec::new());
             for turn in 0u64.. {
                 std::thread::sleep(TURN);
                 if turn.is_multiple_of(5) {
                     driver::look(&mut driver_last);
+                    driver::put_aside(&mut put_aside);
                 }
-                if let Some(Err(why)) = tell.as_ref().map(driver::learnt_nothing) {
-                    tracing::warn!(why, "PC renderer: the driver goes on learning");
-                    tell = None;
-                }
+                learning.turn(turn);
                 // SAFETY: a draw has a pipeline in its list, or is through with it, within microseconds; or the title stands still for good.
                 unsafe { r.programs.turn(&|when| lists.through(when)) };
             }
