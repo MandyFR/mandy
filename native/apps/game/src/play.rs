@@ -434,7 +434,7 @@ fn run(at: &Folders, program: &Path, game: &Path, raw_by: &str, only_prepares: b
     }
     if only_prepares && ended.code() == Some(render::NOT_WHOLE as i32) {
         println!("native: not everything is prepared: {} says why, and the next time goes on there", at.log.display());
-        return Ok(render::NOT_WHOLE as i32);
+        return Ok(render::NOT_WHOLE as u8);
     }
     outcome(ended, &said)
 }
