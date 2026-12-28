@@ -94,6 +94,17 @@ fn standing_lines(flight: &Flight) -> Vec<String> {
     lines
 }
 
+/// Of `flight`, a line for each list the card has begun and not finished: what it asked of the card ([`crate::stoodin`]).
+pub(super) fn stood_in(flight: &Flight) -> Vec<String> {
+    let lists = flight.order.iter().filter_map(|&i| Some((i, flight.lists.get(i)?.host())));
+    lists
+        .filter_map(|(i, list)| {
+            let names = at_once(&list.pipelines).map(|p| p.clone()).unwrap_or_default();
+            Some(format!("submission {}, list {i}, begun and not finished: {}", flight.number, list.list.asked_in(&names)?))
+        })
+        .collect()
+}
+
 /// The card has been waited for `ms` and has not answered: says what it was given and has not finished, and what happened
 /// around the game, while there is still a process to say it. Windows resets a card after two seconds, and a driver may end
 /// the process with it: a player's report of a card that stood for ten seconds had not one word of what it stood in.
@@ -104,7 +115,9 @@ pub(crate) fn say_standing(ms: u64) {
     // (Read whole before a line is written: a log that stands must not keep the line of flights with it.)
     let lines = at_once(&LINE).map(|line| {
         let flights = flights_of(&line);
-        firsts(flights.iter().map(|&f| (f.queue, f))).into_iter().flat_map(standing_lines).collect::<Vec<_>>()
+        // (What the lists it stood in asked for ahead: the lines behind it may be cut.)
+        let firsts = firsts(flights.iter().map(|&f| (f.queue, f)));
+        firsts.iter().flat_map(|f| stood_in(f)).chain(firsts.iter().flat_map(|f| standing_lines(f))).collect::<Vec<_>>()
     });
     tracing::warn!("{head}; {}", crate::outside::said());
     match lines {
