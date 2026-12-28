@@ -1,12 +1,13 @@
 // The rows of the quick settings drawer (INVENTORY 3.5): the layout's own rows for these keys, with the few choices the
 // drawer offers for each. The full lists are SETTINGS's (T17); a value outside the short list shows as an extra choice.
 
-import type { Config, LaunchOptions, Values } from '../../lib/backend/types'
+import type { Config, Definition, LaunchOptions, Values } from '../../lib/backend/types'
 import { t, tId, type MessageId } from '../../lib/i18n/index.svelte'
 import { choiceId } from '../../lib/settings/choices'
 import { SETTINGS_LAYOUT, isDimmed, type LayoutRow } from '../../lib/settings/layout'
 import { PS5_PRO, graphicsPreset } from '../../lib/settings/profile'
 import { settingValue } from '../../lib/settings/rules'
+import { onMac } from '../../lib/util'
 
 export const QUICK_IDS = [
   'console',
@@ -73,12 +74,26 @@ export function quickValue(row: LayoutRow, config: Config, values: Values): stri
   return row.id === 'frame_generation' && value === 'default' ? 'off' : value
 }
 
+/** The short list of a row; on a Mac what it has of it (the launcher is told of no other choice), and Mandy's own generator. */
+function shortList({ id, source }: LayoutRow, definitions: readonly Definition[]): readonly string[] {
+  const list = SHORT_LISTS[id] ?? []
+  const there = onMac() && source.kind === 'setting' && definitions.find(({ key }) => key === source.key)?.choices
+  if (!there) return list
+  const wanted = id === 'frame_generator' ? ['default', 'mvfg', 'dlss'] : list
+  return wanted.filter((value) => value === 'default' || there.includes(value))
+}
+
 /** The values a quick row offers: its short list, the current value if that is not in it. */
-export function quickChoices(row: LayoutRow, current: string, resolutions: readonly string[]): string[] {
+export function quickChoices(
+  row: LayoutRow,
+  current: string,
+  resolutions: readonly string[],
+  definitions: readonly Definition[] = [],
+): string[] {
   const base =
     row.id === 'resolution'
       ? ['default', ...(resolutions.length > 0 ? resolutions : RESOLUTIONS)]
-      : [...(SHORT_LISTS[row.id] ?? [])]
+      : [...shortList(row, definitions)]
   return current !== '' && !base.includes(current) ? [...base, current] : base
 }
 

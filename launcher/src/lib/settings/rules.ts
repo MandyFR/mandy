@@ -1,5 +1,6 @@
 import type { Definition, Hardware, LaunchOptions, Package, Values } from '../backend/types'
 import type { MessageId } from '../i18n/index.svelte'
+import { onMac } from '../util'
 
 /** What the rules read: the launch options as they are and by default, the title settings, the definitions. */
 export interface RuleState {
@@ -305,10 +306,11 @@ const NVIDIA_PACKAGES = /^(dlss|streamline|mfg)/
  * The one rule for the runtime packages a card uses (legacy `autoInstallRuntimes`' filter): DLSS, Streamline and the
  * MFG Unlocker only on an NVIDIA card or one not known yet, the MFG Unlocker only on an RTX 20 or 30, Ray
  * Reconstruction only on an RTX (its option can be turned on in the game, where nothing installs it), the others
- * (Agility SDK, SDL, FSR) everywhere. What the card does not use is neither installed by itself nor counted as a
+ * (Agility SDK, SDL, FSR) everywhere, but none on a Mac: they are for Windows. What the card does not use is neither installed by itself nor counted as a
  * problem.
  */
 export function runtimeNeeded(id: string, hardware: Card | null | undefined): boolean {
+  if (onMac()) return false
   if (id === RAY_RECONSTRUCTION_PACKAGE) return hasDlss(hardware)
   return (!NVIDIA_PACKAGES.test(id) || !isKnownNonNvidia(hardware)) && (id !== 'mfg' || isRtx20or30(hardware))
 }

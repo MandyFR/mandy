@@ -50,7 +50,7 @@
         row,
         value,
         dim: quickDimmed(row, config, values),
-        options: quickChoices(row, value, resolutions).map((v) => ({
+        options: quickChoices(row, value, resolutions, settings.definitions).map((v) => ({
           value: v,
           label: quickLabel(row, v),
           // XeFG off an Intel card makes 2× only: 3× and up are shown, not offered.
