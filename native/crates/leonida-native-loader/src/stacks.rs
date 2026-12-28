@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationThread, ThreadBasicInformation, ThreadQuerySetWin32StartAddress,
 };
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree, STATUS_NO_MORE_ENTRIES};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree, STATUS_NO_MORE_ENTRIES, STATUS_PENDING};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext, RtlLookupFunctionEntry,
 };
@@ -82,9 +82,11 @@ impl Thread {
             return None;
         }
         let mut thread = Thread { id, handle, teb: std::ptr::null() };
-        thread.teb = thread.basic()?.teb;
-        // (None: it has ended. It is still counted among the process's as long as anybody has it open.)
-        (!thread.teb.is_null()).then_some(thread)
+        let basic = thread.basic()?;
+        thread.teb = basic.teb;
+        // (None: it has ended. It is still counted among the process's as long as anybody has it open. Wine keeps the address of an ended one's
+        // block; that it has ended its status says.)
+        (!thread.teb.is_null() && basic.exit_status == STATUS_PENDING).then_some(thread)
     }
 
     /// The system's number for it.
