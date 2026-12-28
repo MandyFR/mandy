@@ -474,6 +474,7 @@ describe('toCrashReason', () => {
     'internal_error',
     'no_memory',
     'unsupported_gpu',
+    'old_processor',
     'not_responding',
     'other',
   ])('keeps %s', (reason) => {

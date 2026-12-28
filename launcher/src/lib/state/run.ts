@@ -71,6 +71,7 @@ const CRASH_REASONS: readonly CrashReason[] = [
   'internal_error',
   'no_memory',
   'unsupported_gpu',
+  'old_processor',
   'not_responding',
   'other',
 ]
