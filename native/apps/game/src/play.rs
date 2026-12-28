@@ -387,12 +387,14 @@ fn last_words_of(says: impl std::io::Read, words: &Mutex<Vec<String>>) {
     });
 }
 
-/// Whether a line is neither the log's (which begins with its time, in colours where it has them) nor of a crash's report, both of which are kept elsewhere.
+/// Whether a line is neither the log's (which begins with its time, in colours where it has them) nor of a crash's report, both of which are kept elsewhere,
+/// nor one of a session's first ones (`session.rs`): those name the player's folder.
 fn beside_the_log(line: &str) -> bool {
     let time = |line: &str| line.len() > 20 && line.as_bytes()[..4].iter().all(u8::is_ascii_digit) && line.as_bytes()[10] == b'T';
     let plain = line.trim_start_matches(|c: char| c == '\u{1b}');
     let plain = plain.strip_prefix("[2m").unwrap_or(plain);
-    !(line.trim().is_empty() || line.starts_with("  ") || line.starts_with("mandy: ") || time(plain))
+    let first = ["console", "title", "exe"].iter().any(|about| line.strip_prefix(about).is_some_and(|rest| rest.starts_with(' ')) && line.len() > 15);
+    !(first || line.trim().is_empty() || line.starts_with("  ") || line.starts_with("mandy: ") || time(plain))
 }
 
 /// Hands on how far the game's program is, and nothing else it says.
@@ -564,7 +566,8 @@ mod tests {
     fn the_last_words_are_those_that_are_nowhere_else() {
         let words = Mutex::new(Vec::new());
         let said = "2026-12-28T10:00:00.000000Z  INFO x: all is well\n\u{1b}[2m2026-12-28T10:00:00.000000Z\u{1b}[0m  INFO x: in colours\n\
-                    mandy: unhandled exception 0xc0000005 at a.exe+0x1\n  rax 0x0\n\nmemory allocation of 1048576 bytes failed\n";
+                    mandy: unhandled exception 0xc0000005 at a.exe+0x1\n  rax 0x0\n\nconsole        a model\n\
+                    title          0, storage C:\\Users\\somebody\\data/storage (1 MB)\nexe            game.exe 1 bytes\nmemory allocation of 1048576 bytes failed\n";
         last_words_of(said.as_bytes(), &words);
         assert_eq!(*words.lock().unwrap(), ["memory allocation of 1048576 bytes failed"]);
         let many: String = (0..9).map(|n| format!("{n}{}\n", "é".repeat(400))).collect();
