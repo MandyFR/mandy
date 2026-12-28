@@ -207,6 +207,7 @@ const HEAP_ROOM: usize = 0x4E3_19C0;
 const MATERIAL_ROOM: usize = 0xF_9F00;
 const MATERIALS: usize = 0x760_E158;
 const PAGE: usize = 0x49B0;
+const ASYNC_PAGE: usize = 0x3_1B90;
 /// The frame heaps: what has them begin anew, and the function that calls it with every frame; how far each is used.
 const HEAPS_TURN: usize = 0x267_84B0;
 const HEAPS_TURN_CODE: &[u8] = &[0x48, 0x83, 0xEC, 0x28];
@@ -285,7 +286,7 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
 
     // With one function that is another than it should be nothing is put in.
     let functions = hooks::places();
-    assert_eq!(functions.len(), 85);
+    assert_eq!(functions.len(), 86);
     // (The engine's allocator is only called: it goes on to the test's.)
     let there = [&[0x48, 0xB8][..], &(memory as *const () as usize).to_le_bytes(), &[0xFF, 0xE0]].concat();
     let all = [functions, vec![(MEMORY, &*there.leak(), false), (COPIES, COPIES_CODE, false), (INSISTS, INSISTS_CODE, false), (FIT, FIT_CODE, false), (HEAPS_TURN, HEAPS_TURN_CODE, true), (HEAPS_TURNED_TOO, HEAPS_TURNED_TOO_CODE, false), (HEAPS_TURNED, HEAPS_TURNED_CODE, false), (DESCRIBE_DRAW, HEAPS_TURN_CODE, true), (DESCRIBES, DESCRIBES_CODE, false)]].concat();
@@ -460,9 +461,11 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     // SAFETY: as above.
     assert_eq!(unsafe { get::<[u64; 2]>(to) }, [0x8000_1000, 0]);
     // A page, and the frame heaps' turn.
-    assert_eq!(at_place!(PAGE, fn(usize, usize, usize) -> u64)(1, 2, 3), 0x101);
+    let (from, room) = (d.m.of([0x7000_0000usize]), d.m.of([0x1_FFE8usize]));
+    assert_eq!(at_place!(PAGE, fn(usize, usize, usize) -> u64)(ctx, from, room), 0x101);
+    assert_eq!(at_place!(ASYNC_PAGE, fn(usize, usize, usize) -> u64)(ctx, from, room), 0x101);
     at_place!(HEAPS_TURNED, fn())();
-    assert_eq!(calls().iter().map(|c| c.0).collect::<Vec<_>>(), [PAGE, HEAPS_TURN]);
+    assert_eq!(calls().iter().map(|c| c.0).collect::<Vec<_>>(), [PAGE, ASYNC_PAGE, HEAPS_TURN]);
     // The record of a draw reaches the card, though nobody says that it is written: in the part of the frames' data the processor reads too.
     let (draw, record) = (d.m.take(0x68), d.arena + (1 << 20) + 0x5c);
     put(draw + 0x60, record);

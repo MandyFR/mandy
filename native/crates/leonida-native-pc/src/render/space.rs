@@ -176,6 +176,8 @@ struct Arena {
     on_card: u64,
     /// The rest, which the processor reads too.
     cached: Option<Cached>,
+    /// What of the arena's pages is to go to the card, where they lie in its own memory.
+    pages: Option<Arc<Marks>>,
 }
 
 /// Second addresses, below [`SHORT`].
@@ -397,6 +399,8 @@ pub(crate) struct Space {
     any_copied: AtomicBool,
     /// There the card has the frames' data in memory of its own, too, as far as the engine says when it is done with them ([`super::mirror`]).
     pub(super) frames_on_card: bool,
+    /// And the arena's pages, as far as contexts fill them ([`super::filled`]).
+    pub(super) pages_on_card: bool,
     /// Somebody is in [`Space::work`], and is to look at the books.
     worker: AtomicBool,
     called: Condvar,
@@ -640,7 +644,7 @@ impl Second {
     }
 }
 
-/// Whether the card gets the frames' data in memory of its own, too: where what the processor writes goes by copies, unless somebody says no.
+/// Whether the card gets a part of the frames' data in memory of its own, too: where what the processor writes goes by copies, unless somebody says no.
 fn frames_on_card(copies: bool, said: Option<&str>) -> bool {
     copies && !said.is_some_and(|v| matches!(v.trim(), "0" | "off"))
 }
@@ -682,6 +686,8 @@ impl Space {
             copies,
             any_copied: AtomicBool::new(false),
             frames_on_card: frames_on_card(copies, std::env::var("LEONIDA_NATIVE_RENDER_FRAMES_ON_CARD").ok().as_deref()),
+            // (Tests write into the pages and tell nobody; the one that is about them turns it on.)
+            pages_on_card: !cfg!(test) && frames_on_card(copies, std::env::var("LEONIDA_NATIVE_RENDER_PAGES_ON_CARD").ok().as_deref()),
             worker: AtomicBool::new(false),
             called: Condvar::new(),
             frame: AtomicU64::new(0),
@@ -968,6 +974,18 @@ impl Space {
         {
             // SAFETY: in the block, which is one piece for the processor.
             unsafe { self.written_back(at as usize, len as usize) };
+        }
+    }
+
+    /// Bytes of the arena's pages were written, by the address the processor wrote them at, for lists that are submitted from now on.
+    pub(crate) fn page_filled(&self, at: usize, bytes: usize) {
+        if let Some(b) = self.arena.get()
+            && let Some(pages) = &b.pages
+        {
+            let off = (at as u64).wrapping_sub(b.cpu);
+            if off < pages.len as u64 {
+                pages.add(off as usize, bytes.min(pages.len - off as usize));
+            }
         }
     }
 
@@ -1751,22 +1769,34 @@ impl Space {
                 Err(why) => tracing::warn!(why, "PC renderer: the frames' data stays beside the card"),
             }
         }
+        // (Whole granules of them: the arena's pages are 128 KiB each. What the processor wrote there is copied from where they lay.)
+        let paged = if self.pages_on_card && self.frames_on_card && on_card == 0 { (named / GRANULE).min(card) } else { 0 };
+        let pages = (paged != 0).then(|| self.heap_of(paged * GRANULE, UNSEEN, D3D12_HEAP_FLAG_NONE)).and_then(|there| {
+            there.inspect_err(|why| tracing::warn!(why, "PC renderer: the pages of the frames' data stay beside the card")).ok()
+        });
+        let paged = if pages.is_some() { paged } else { 0 };
+        let pages = pages.map(|there| (there, Arc::new(Marks::new((paged * GRANULE) as usize)), heaps[0].1._whole.clone(), heaps[0].1.heap.clone()));
         let first = b.heaps.len() as u32;
         b.heaps.extend(heaps.into_iter().map(|(_, h)| Tiles::whole(h)));
         let second = b.heaps.len() as u32;
         b.heaps.extend(copy.map(Tiles::whole));
+        let third = b.heaps.len() as u32;
+        let pages = pages.map(|(there, marks, from, heap)| {
+            b.heaps.push(Tiles::whole(there));
+            (marks, from, heap)
+        });
         let mut runs = Vec::new();
         let begins_in = address / STEP;
         let mut over_seam = Runs::default();
-        for (heap, tile, count) in [(first, 0, card), (second, card, own)].into_iter().filter(|(.., count)| *count != 0) {
-            runs.push(Run { window: begins_in, earlier: 0, to: (address % STEP / GRANULE + tile) as u32, heap, from: 0, tiles: count as u32 });
+        for (heap, skip, tile, count) in [(third, 0, 0, paged), (first, paged, paged, card - paged), (second, 0, card, own)].into_iter().filter(|(.., count)| *count != 0) {
+            runs.push(Run { window: begins_in, earlier: 0, to: (address % STEP / GRANULE + tile) as u32, heap, from: skip as u32, tiles: count as u32 });
             for t in 0..count {
-                let (g, place) = (from + tile + t, (heap, t as u32));
+                let (g, place) = (from + tile + t, (heap, (skip + t) as u32));
                 b.places.insert(g, place);
                 if g / PER != begins_in {
                     over_seam.add(g / PER, 0, (g % PER) as u32, place);
                 }
-                runs.extend(self.seen_earlier(g).map(|(window, earlier, to)| Run { window, earlier, to, heap, from: t as u32, tiles: 1 }));
+                runs.extend(self.seen_earlier(g).map(|(window, earlier, to)| Run { window, earlier, to, heap, from: (skip + t) as u32, tiles: 1 }));
             }
         }
         runs.extend(over_seam.0);
@@ -1780,12 +1810,14 @@ impl Space {
             self.set_granule(g, cpu + tile * GRANULE as usize);
         }
         drop(b);
-        if let Some((marks, beside)) = mirror {
+        if mirror.is_some() || pages.is_some() {
             let (to, at) = self.place(address).ok_or("an arena without a window")?;
-            self.mapper.mirrors(Mirror { marks, from: beside._whole, _heap: beside.heap, to: to.clone(), at: at + card * GRANULE });
+            let of = |marks, from, heap, tile| Mirror { marks, from, _heap: heap, to: to.clone(), at: at + tile * GRANULE };
+            let all = mirror.map(|(marks, beside)| of(marks, beside._whole, beside.heap, card));
+            self.mapper.mirrors(all.into_iter().chain(pages.clone().map(|(marks, from, heap)| of(marks, from, heap, 0))).collect());
         }
         let short = self.short(address, named).unwrap_or(0);
-        let _ = self.arena.set(Arena { cpu: cpu as u64, address, len, named, short, on_card, cached });
+        let _ = self.arena.set(Arena { cpu: cpu as u64, address, len, named, short, on_card, cached, pages: pages.map(|p| p.0) });
         Ok(cpu)
     }
 
@@ -2530,6 +2562,51 @@ mod tests {
             assert_eq!(gpu.read_buffer(window, at, 4), 77u32.to_le_bytes());
             assert_eq!(space.bytes_on_card(), LEN - READ);
             println!("{}", sent());
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// And there the pages of its beginning can lie in the card's memory too: the card sees what contexts filled of them, and nothing else.
+    #[test]
+    fn without_resizable_bar_filled_pages_go_to_the_cards_own_memory() {
+        let Some(gpu) = Gpu::get() else { return };
+        const NAMED: u64 = 40 * GRANULE;
+        const READ: u64 = 100 * GRANULE;
+        const LEN: u64 = 160 * GRANULE;
+        // (The second lies over the border of two windows, within the pages.)
+        for frames in [3u64 << 34, 0x2b_0000_0000 - 20 * GRANULE] {
+            let mut space = Space::by_copies(&gpu.device).expect("the space");
+            (space.frames_on_card, space.pages_on_card) = (true, true);
+            let cpu = space.arena(frames, LEN, NAMED, READ).expect("the arena");
+            // SAFETY: inside the block, which is mapped for good; nobody else is there.
+            let mine = unsafe { std::slice::from_raw_parts_mut(cpu as *mut u8, READ as usize) };
+            let seen = |from: u64, len: u64| {
+                let (window, at) = space.place(frames + from).expect("a window");
+                gpu.read_buffer(window, at, len)
+            };
+            mine.copy_from_slice(&bytes_of(5, READ as u32));
+            // Behind the pages the card sees at once what is written; of the pages nothing yet.
+            assert!(seen(NAMED, READ - NAMED) == mine[NAMED as usize..], "behind the pages");
+            assert!(seen(0, NAMED).iter().all(|b| *b == 0), "nobody said that a page is filled");
+            let mut must = vec![0u8; NAMED as usize];
+            for (off, n) in [(64 * 9, 640), (20 * GRANULE as usize - 128, 256), (NAMED as usize - 64, 64)] {
+                space.page_filled(cpu + off, n);
+                must[off..off + n].copy_from_slice(&mine[off..off + n]);
+                assert!(seen(0, NAMED) == must, "{n} bytes at {off}: the card read something else");
+            }
+            // What is no page is nobody's.
+            space.page_filled(cpu + NAMED as usize, 64);
+            space.page_filled(cpu - 64, 64);
+            space.page_filled(cpu, NAMED as usize + 5000);
+            assert!(seen(0, NAMED) == mine[..NAMED as usize], "all of them");
+            // The part that the processor reads too goes as it did.
+            // SAFETY: as above.
+            unsafe {
+                ((cpu + READ as usize + 64) as *mut u32).write_volatile(77);
+                assert!(space.written_back(cpu + READ as usize + 64, 4));
+            }
+            assert_eq!(seen(READ + 64, 4), 77u32.to_le_bytes());
+            assert_eq!(space.bytes_on_card(), LEN - READ + NAMED);
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
