@@ -20,11 +20,12 @@ pub(super) struct Even {
     /// Ticks a millisecond.
     ticks: f64,
     next: usize,
-    /// The place of a time, and the signal behind the list that writes it.
-    waiting: VecDeque<(usize, u64)>,
-    last: Option<u64>,
-    /// Milliseconds from one picture to the next.
+    /// The place of a time, the signal behind the list that writes it, and when that was sent.
+    waiting: VecDeque<(usize, u64, Instant)>,
+    last: Option<(u64, Instant)>,
+    /// Milliseconds from one picture to the next, and between the two when they were sent.
     gaps: Vec<f64>,
+    sent: Vec<f64>,
     said: Instant,
 }
 
@@ -54,7 +55,7 @@ impl Even {
             let (heap, back): (ID3D12QueryHeap, ID3D12Resource) = (heap.ok_or_else(gone)?, back.ok_or_else(gone)?);
             back.Map(0, None, Some(&mut at))?;
             let ticks = queue.GetTimestampFrequency()? as f64 / 1000.0;
-            Ok(Even { heap, back, at: at.cast(), ticks, next: 0, waiting: VecDeque::new(), last: None, gaps: Vec::new(), said: Instant::now() })
+            Ok(Even { heap, back, at: at.cast(), ticks, next: 0, waiting: VecDeque::new(), last: None, gaps: Vec::new(), sent: Vec::new(), said: Instant::now() })
         }
     }
 
@@ -71,27 +72,29 @@ impl Even {
             list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, i as u32);
             list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, i as u32, 1, &self.back, i as u64 * 8);
         }
-        self.waiting.push_back((i, until));
+        self.waiting.push_back((i, until, Instant::now()));
     }
 
     fn read(&mut self, done: u64) {
-        while let Some(&(i, _)) = self.waiting.front().filter(|&&(_, until)| until <= done) {
+        while let Some(&(i, _, sent)) = self.waiting.front().filter(|&&(_, until, _)| until <= done) {
             self.waiting.pop_front();
             // SAFETY: within the mapped buffer; the list that wrote it has run.
             let at = unsafe { self.at.add(i).read_volatile() };
-            if let Some(last) = self.last.replace(at) {
+            if let Some((last, before)) = self.last.replace((at, sent)) {
                 let gap = at.saturating_sub(last) as f64 / self.ticks;
                 if gap < APART {
                     self.gaps.push(gap);
+                    self.sent.push(sent.saturating_duration_since(before).as_secs_f64() * 1000.0);
                 }
             }
         }
         if self.said.elapsed() >= EVERY {
             self.said = Instant::now();
-            if let Some(line) = said(&mut self.gaps) {
-                tracing::info!("frame generation: {line}");
+            if let Some((line, sent)) = said(&mut self.gaps).zip(sent(&mut self.sent)) {
+                tracing::info!("frame generation: {line}; {sent}");
             }
             self.gaps.clear();
+            self.sent.clear();
         }
     }
 
@@ -99,6 +102,12 @@ impl Even {
     #[cfg(test)]
     pub(super) fn gaps(&self) -> &[f64] {
         &self.gaps
+    }
+
+    /// How far apart they were sent.
+    #[cfg(test)]
+    pub(super) fn sent(&self) -> &[f64] {
+        &self.sent
     }
 
     /// The next picture does not follow the last one (none were made in between).
@@ -125,6 +134,17 @@ fn said(gaps: &mut [f64]) -> Option<String> {
     ))
 }
 
+/// The same of when they were sent: uneven already there, it is our doing, and otherwise the card's.
+fn sent(gaps: &mut [f64]) -> Option<String> {
+    if gaps.len() < 20 {
+        return None;
+    }
+    let mean = gaps.iter().sum::<f64>() / gaps.len() as f64;
+    gaps.sort_by(f64::total_cmp);
+    let at = |part: usize| gaps[(gaps.len() - 1) * part / 100];
+    Some(format!("they were sent {mean:.1} ms apart on the average; one in ten after less than {:.1} ms, one in ten after more than {:.1}", at(10), at(90)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,5 +156,13 @@ mod tests {
         let pairs = line(&[2.0, 24.4]);
         assert!(pairs.contains("13.2 ms apart") && pairs.contains("less than 2.0 ms") && pairs.contains("; 50 of 100"), "{pairs}");
         assert_eq!(said(&mut [5.0; 19]), None);
+    }
+
+    /// Pairs that were sent evenly are the card's doing, others ours.
+    #[test]
+    fn what_was_sent_is_told_beside_what_came() {
+        assert_eq!(sent(&mut [16.6; 19]), None);
+        let line = sent(&mut [16.0, 17.0].repeat(20)).unwrap();
+        assert_eq!(line, "they were sent 16.5 ms apart on the average; one in ten after less than 16.0 ms, one in ten after more than 17.0");
     }
 }

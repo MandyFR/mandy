@@ -77,7 +77,12 @@ Measured on the Mac above unless it says otherwise.
   part. In play it made 1920x1080 of 960x544 at 30 frames a second, as sharp to the eye as the game's own upscaler from two thirds. It says it takes the noise out of rays as well, which
   has not been tried. Its frame generation makes one picture to a frame, and refuses all of them (`0xbad00000`) without a place to copy the engine's own picture to
   (`DLSSG.OutputReal`), which NVIDIA's part may go without: `dlssg.rs` gives it one on a Mac. Behind MetalFX it and Mandy's own (MVFG) both had 60 pictures a second shown for 30, as even as
-  each other: one in ten after more than 18.5 to 25.6 ms where 16.7 would be even, by ten seconds. Six looks at the window showed no trails. With `D3DM_ENABLE_METALFX=1` the card says it is NVIDIA's, and all programs would be made anew for one: it is not set, and not needed.
+  each other by the card's clock. Six looks at the window showed no trails. With `D3DM_ENABLE_METALFX=1` the card says it is NVIDIA's, and all programs would be made anew for one: it is not set, and not needed.
+* **A picture is on the screen for as long as its present says.** Generated pictures are sent every 15 to 18 ms at 60 a second, but the card is at the engine's next frame then, and was
+  through with them 5 to 28 ms apart. (The window's queue has a high priority, which D3DMetal shows no sign of handing on.) By Apple's own figures for the window (`MTL_HUD_LOG_ENABLED=1`), on the 120 Hz screen of a MacBook,
+  none was lost, and one in three stayed for one refresh too few or too many. Drawing them ahead of their time changed next to nothing (70 % right for 66 %), and `Present(1)` made it worse (51 %). With
+  `Present(2)` the system keeps each for two refreshes whenever the card was through with it: 6,421 of 6,421 to the nearest percent, turn about in the same run with 70 % without; on a tour of six minutes 21,585 of
+  21,641. `refresh.rs` (`Stays`) counts how many refreshes that is, by the frames of late and the screen's rate. Not measured: a screen of 60 Hz, one with a variable rate, and what it adds to the delay of the controls.
 * **`GetCachedBlob` gives no bytes** ("Pipelines before play" in PC_RENDER.md).
 * **A stuck card stays stuck.** No device is lost, and the process cannot be ended: it stays, with its memory, and the card goes on at full load until
   the Mac is started again. `LEONIDA_NATIVE_D3D12_DRED=1` says in the log what the card was at.

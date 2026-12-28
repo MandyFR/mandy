@@ -92,6 +92,9 @@ pub(super) struct Generated {
     made: u64,
     /// The times of what is shown; none inside: they are not to be had.
     even: Option<Option<Even>>,
+    /// For how many refreshes each stays on a Mac's screen; elsewhere they go as they come.
+    came: refresh::Stays,
+    stays: u32,
 }
 
 impl Generated {
@@ -107,6 +110,11 @@ impl Generated {
     #[cfg(test)]
     pub(super) fn gaps(&self) -> Vec<f64> {
         self.even.iter().flatten().flat_map(|even| even.gaps().to_vec()).collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn sent(&self) -> Vec<f64> {
+        self.even.iter().flatten().flat_map(|even| even.sent().to_vec()).collect()
     }
 
     #[cfg(test)]
@@ -245,6 +253,9 @@ impl State {
         let now = Instant::now();
         // (How long the frame took, for AMD's.)
         let milliseconds = self.generated.shown.replace(now).map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f32() * 1000.0);
+        if self.apart {
+            self.generated.stays = self.generated.came.frame(now, each, frames::screen_hertz());
+        }
         if earlier.is_none() && let Some(Some(even)) = &mut self.generated.even {
             even.anew();
         }
@@ -436,7 +447,7 @@ impl State {
         self.air.before(&front.queue, frame.made)?;
         front.air.fly(n, &front.queue)?;
         self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = front.air.n);
-        chain.present(true)?;
+        chain.present(true, self.generated.stays)?;
         frames::given(one != One::Real);
         Ok(())
     }

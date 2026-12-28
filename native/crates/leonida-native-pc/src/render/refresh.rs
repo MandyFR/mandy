@@ -6,6 +6,7 @@
 //! once, and it is counted from there. `auto` begins with as many as come closest to 30 frames a second. When more than a quarter of 192 frames were
 //! late, each stays for one more; now and then one fewer is tried, and kept if no more than a sixth is late. From an earlier port's `refreshpace.rs`
 //! (GPL-3.0-or-later).
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -37,6 +38,43 @@ pub(super) fn interval() -> u32 {
     match INTERVAL.load(Relaxed) {
         0 => u32::from(*ALWAYS.get_or_init(|| super::screen::on("LEONIDA_NATIVE_VSYNC"))),
         n => n,
+    }
+}
+
+/// For how many refreshes each picture of frame generation stays on a Mac's screen. A thread of ours sends them at even steps, but the card is at the
+/// engine's next frame then and comes to them early or late, by up to a step: at 120 a second, one in three was seen for one refresh too few or too
+/// many (measured, `docs/macos.md`). A present that says how long it stays is kept until then by the system, whenever the card was through with it.
+#[derive(Default)]
+pub(super) struct Stays {
+    /// When the engine's last frames came.
+    came: VecDeque<Instant>,
+}
+
+impl Stays {
+    /// So many steps between frames are looked at; fewer than [`Self::LEAST`] say nothing.
+    const OVER: usize = 32;
+    const LEAST: usize = 8;
+    /// Longer than this apart, something else happened (a load, a menu).
+    const APART: Duration = Duration::from_millis(160);
+    /// The most a present can say.
+    const MOST: f64 = 4.0;
+
+    /// One more of the engine's frames, with `each` generated to it, on a screen of `hertz` (0: not known). 0: they go as they come.
+    pub(super) fn frame(&mut self, now: Instant, each: u32, hertz: u32) -> u32 {
+        if self.came.back().is_some_and(|last| now.saturating_duration_since(*last) > Self::APART) {
+            self.came.clear();
+        }
+        self.came.push_back(now);
+        if self.came.len() > Self::OVER + 1 {
+            self.came.pop_front();
+        }
+        let steps = self.came.len() - 1;
+        if steps < Self::LEAST {
+            return 0;
+        }
+        let frame = now.saturating_duration_since(self.came[0]).as_secs_f64() / steps as f64;
+        // (The lower number: more than the frames bring would hold them up. A little below a whole one is that one still.)
+        (frame / f64::from(each + 1) * f64::from(hertz) + 0.1).min(Self::MOST) as u32
     }
 }
 
@@ -249,6 +287,30 @@ mod tests {
         assert!(go(29, &[60]).iter().all(|is| *is));
         assert!(go(100, &[60]).iter().all(|is| !is));
         assert!(go(1000, &[190, 210]).iter().all(|is| !is));
+    }
+
+    /// What is said after forty frames so many milliseconds apart.
+    fn stays(milliseconds: f64, each: u32, hertz: u32) -> u32 {
+        let (began, mut s) = (Instant::now(), Stays::default());
+        (0..40).map(|n| s.frame(began + Duration::from_secs_f64(f64::from(n) * milliseconds / 1000.0), each, hertz)).last().unwrap()
+    }
+
+    #[test]
+    fn a_picture_stays_for_as_many_refreshes_as_its_step_has() {
+        assert_eq!([(1, 120), (1, 60), (3, 120), (0, 120)].map(|(each, hertz)| stays(33.33, each, hertz)), [2, 1, 1, 4]);
+        // Between two numbers it is the lower: more than the frames bring would hold them up.
+        assert_eq!([40.0, 32.0, 28.0, 25.0].map(|ms| stays(ms, 1, 120)), [2, 2, 1, 1]);
+        // More than the screen shows, and a screen nothing is known of.
+        assert_eq!((stays(16.67, 1, 60), stays(33.33, 1, 0)), (0, 0));
+    }
+
+    #[test]
+    fn a_load_is_no_step_and_a_few_frames_say_nothing() {
+        let (began, mut s) = (Instant::now(), Stays::default());
+        let mut at = |ms: u64| s.frame(began + Duration::from_millis(ms), 1, 120);
+        assert_eq!((0..8).map(|n| at(n * 33)).collect::<Vec<_>>(), [0; 8]);
+        assert_eq!(at(8 * 33), 2);
+        assert_eq!((at(5000), at(5033)), (0, 0));
     }
 
     #[test]

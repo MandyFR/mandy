@@ -419,7 +419,7 @@ impl State {
         if intels {
             xefg::before_present();
         }
-        let done = chain.present(if through { streamline::on() } else { intels || self.generated.on() });
+        let done = chain.present(if through { streamline::on() } else { intels || self.generated.on() }, 0);
         if intels {
             xefg::after_present();
         }
@@ -1013,10 +1013,10 @@ impl Chain {
         self.tears && !window::larger_than_screen(self.size)
     }
 
-    /// `paced`: a thread of ours sees to the time, and nobody waits here.
-    fn present(&self, paced: bool) -> Result<(), String> {
+    /// `paced`: a thread of ours sees to the time, and nobody waits here; `stays`: for so many refreshes at the least ([`refresh::Stays`]; 0: not said).
+    fn present(&self, paced: bool, stays: u32) -> Result<(), String> {
         let even = !paced && refresh::wait(&self.swap, frames::drawn());
-        let interval = if paced { 0 } else { refresh::interval() };
+        let interval = if paced { stays } else { refresh::interval() };
         let (interval, how) = match (interval, !even && self.past_refresh()) {
             (0, true) => (0, DXGI_PRESENT_ALLOW_TEARING),
             (n, _) => (n, DXGI_PRESENT(0)),

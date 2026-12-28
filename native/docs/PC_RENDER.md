@@ -745,6 +745,9 @@ card takes for a frame lately. Up to three frames wait, each with textures of it
 the engine's drawing and before what it draws next. Without generated pictures, and with Streamline, there is no such queue. The buffers are made anew when
 that changes, but not for a cutscene.
 
+On a Mac each present also says for how many refreshes its picture stays (`Stays` in `refresh.rs`): the queue does not go first there (`docs/macos.md`). The
+log's figures are the card's clock at the end of each picture's list, and beside them when they were sent: uneven only in the first, it is the card's doing.
+
 The test `generated_pictures_come_evenly_on_a_busy_card` measures it: with 26 ms of work a frame and the processor two frames ahead, half of the pictures
 came right behind the one before when all went by one queue, and none do now. (Copies are its work, not the game's own drawing.)
 

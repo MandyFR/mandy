@@ -45,6 +45,11 @@ pub(crate) fn screen_shows(hertz: u32) {
     SCREEN.store(if hertz > 1 { hertz } else { 0 }, Relaxed);
 }
 
+/// How many that is; 0 where nobody knows.
+pub(super) fn screen_hertz() -> u32 {
+    SCREEN.load(Relaxed)
+}
+
 /// Fewer frames where the finished ones, generated ones too, would be more than the screen shows (`stay_under_screen`).
 pub(crate) fn keep_under_screen(on: bool) {
     UNDER_SCREEN.store(on, Relaxed);

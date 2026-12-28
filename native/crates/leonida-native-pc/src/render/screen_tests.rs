@@ -758,6 +758,10 @@ fn generated_pictures_come_evenly_on_a_busy_card() {
         "{}x, {times} copies of {takes:.3} ms, a frame every {took:.1} ms: {} pictures {mean:.1} ms apart, 10 % after less than {:.1}, half after {:.1}, 10 % after more than {:.1}, {close} of 100 too close; {} made; {:?}",
         each + 1, gaps.len(), at(10), at(50), at(90), s.generated.made(), s.whys
     );
+    let mut sent = s.generated.sent();
+    sent.sort_by(f64::total_cmp);
+    let at = |part: usize| sent[(sent.len() - 1) * part / 100];
+    println!("they were sent: 10 % after less than {:.1}, half after {:.1}, 10 % after more than {:.1}", at(10), at(50), at(90));
     let said = gpu.complaints();
     assert!(s.whys.is_empty() && said.is_empty(), "{}", said.join(" | "));
     // (Half of them, when they went to the card behind the engine's lists.)
