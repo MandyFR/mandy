@@ -17,11 +17,22 @@ const NAMES: Readonly<Record<string, string>> = { dlss: 'DLSS', fsr: 'FSR', ditt
 
 type Card = Pick<Hardware, 'gpu' | 'vendor' | 'series'>
 
-/** The upscaler's name: the one chosen, else the one the game takes on this card; null when that is not known. */
+/**
+ * The upscaler's name: the one chosen, else the one the game takes on this card; null when that is not known. On a Mac
+ * DLSS is MetalFX, as the choice itself is called there.
+ */
 export function upscalerName(upscaler: string, hardware: Card | null): string | null {
-  if (upscaler === 'default') return cardName(hardware) ? (hasDlss(hardware) ? 'DLSS' : 'FSR') : null
-  return NAMES[upscaler] ?? null
+  const own = upscaler !== 'default' ? upscaler : cardName(hardware) ? cardUpscaler(hardware) : ''
+  const name = NAMES[own]
+  return name === undefined ? null : tId(choiceId('upscaler', own), name)
 }
+
+/** The name of the upscaler PS5 Pro sets on this card: FSR where the card is not known. */
+export function ps5ProUpscaler(hardware: Card | null): string {
+  return upscalerName(cardUpscaler(hardware), hardware) ?? 'FSR'
+}
+
+const cardUpscaler = (hardware: Card | null): string => (hasDlss(hardware) ? 'dlss' : 'fsr')
 
 /** An upscaler's mode in words: "DLSS Quality", "DLAA" (DLSS at the full size), or the mode alone. */
 export function modeLabel(name: string | null, mode: string): string {

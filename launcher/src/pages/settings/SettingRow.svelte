@@ -9,7 +9,6 @@
   import {
     advancedWrongParts,
     dittoMissing,
-    hasDlss,
     isNvidiaOrUnknown,
     mfgUnlockerShown,
     offeredWithDitto,
@@ -42,7 +41,7 @@
     type Choice,
     type RowContext,
   } from '../../lib/state/settingsView'
-  import { currentName, modeLabel } from '../../lib/state/upscalingLabel'
+  import { currentName, modeLabel, ps5ProUpscaler } from '../../lib/state/upscalingLabel'
   import Button from '../../lib/ui/Button.svelte'
   import Segmented from '../../lib/ui/Segmented.svelte'
   import Select from '../../lib/ui/Select.svelte'
@@ -140,7 +139,7 @@
   /** What the setting does. PS5 Pro says what it is, and what else it sets. */
   const hint = $derived(
     ps5Pro
-      ? t('settings.graphics.console.ps5_pro.hint', { upscaler: hasDlss(stores.hardware.current) ? 'DLSS' : 'FSR' })
+      ? t('settings.graphics.console.ps5_pro.hint', { upscaler: ps5ProUpscaler(stores.hardware.current) })
       : searchText(rowHint(row, ctx.definitions), row.hint),
   )
 

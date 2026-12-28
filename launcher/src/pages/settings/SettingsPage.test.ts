@@ -204,6 +204,12 @@ describe('a change goes to the store of its source', () => {
     expect(skip).toHaveAttribute('aria-checked', 'true')
   })
 
+  test('on a Mac PS5 Pro says MetalFX', async () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)')
+    await open({ gpu: 'Apple M4 Max', values: { picture_preset: 'ps5-pro' } })
+    expect(rowOf('Graphics preset')).toHaveTextContent('PS5 Pro also sets MetalFX Quality and 2× frame generation.')
+  })
+
   test('the graphics preset: PS5 Pro says what it also sets, keeps the other settings, and a console takes it off', async () => {
     const save = vi.fn(async (_dir: string, changes: Record<string, string>) => changes)
     await open({ values: { mirror_quality: 'low' }, commands: { saveSettings: save } as never })

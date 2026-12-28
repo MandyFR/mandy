@@ -2,6 +2,7 @@
   import { formatCount } from '../../lib/i18n/format'
   import { t, tId } from '../../lib/i18n/index.svelte'
   import { useStores } from '../../lib/state/context'
+  import { onMac } from '../../lib/util'
   import Card from './Card.svelte'
 
   const { hardware, settings } = useStores()
@@ -32,16 +33,22 @@
   })
   const driver = $derived(hardware.current?.driver || NONE)
   const preset = $derived(presetName(settings.config.launch.console))
+  /** A Mac's chip has no memory and no driver of its own: such a line is left out there, not shown empty. */
+  const said = (value: string): boolean => value !== NONE || !onMac()
 </script>
 
 <Card title={t('setup.pc.title')}>
   <dl class="pc">
     <dt>{t('setup.pc.card')}</dt>
     <dd title={gpu}>{short}</dd>
-    <dt>{t('setup.pc.vram')}</dt>
-    <dd>{vram}</dd>
-    <dt>{t('setup.pc.driver')}</dt>
-    <dd>{driver}</dd>
+    {#if said(vram)}
+      <dt>{t('setup.pc.vram')}</dt>
+      <dd>{vram}</dd>
+    {/if}
+    {#if said(driver)}
+      <dt>{t('setup.pc.driver')}</dt>
+      <dd>{driver}</dd>
+    {/if}
     <dt>{t('setup.pc.preset')}</dt>
     <dd>{preset}</dd>
   </dl>

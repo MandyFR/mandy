@@ -121,8 +121,8 @@ async function openSetup(options: Options = {}) {
   })
   await screen.findByRole('tablist')
   const user = userEvent.setup()
-  await user.click(screen.getByRole('tab', { name: /PC Setup/ }))
-  await screen.findByRole('heading', { name: 'PC Setup' })
+  await user.click(screen.getByRole('tab', { name: /(PC|Mac) Setup/ }))
+  await screen.findByRole('heading', { name: /^(PC|Mac) Setup$/ })
   return { t, user, progress: (p: GameFilesProgress) => progress(p) }
 }
 
@@ -698,6 +698,24 @@ describe('This PC', () => {
     expect(pc.getByText('12 GB')).toBeInTheDocument()
     expect(pc.getByText('999.99')).toBeInTheDocument()
     expect(pc.getByText('Series X')).toBeInTheDocument()
+  })
+
+  test('on a Mac, neither a video memory nor a driver of its own: it has none', async () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)')
+    const mac = {
+      platform: 'macos',
+      gpu: 'Apple M4 Max',
+      vramBytes: null,
+      logicalCores: 16,
+      os: 'macOS 26',
+      driver: null,
+    }
+    await openSetup({ commands: { hardwareInfo: () => Promise.resolve(mac) } })
+    const pc = within(screen.getByRole('heading', { name: 'This Mac' }).closest('section') as HTMLElement)
+    await waitFor(() => expect(pc.getByText('Apple M4 Max')).toBeInTheDocument())
+    expect(pc.queryByText('Video memory')).toBeNull()
+    expect(pc.queryByText('Driver')).toBeNull()
+    expect(pc.queryByText('—')).toBeNull()
   })
 })
 

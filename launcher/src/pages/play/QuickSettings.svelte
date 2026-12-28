@@ -4,7 +4,6 @@
   import {
     cardName,
     dittoMissing,
-    hasDlss,
     isRtx20or30,
     mfgUnlockerShown,
     pastTwoTimes,
@@ -14,6 +13,7 @@
   } from '../../lib/settings/rules'
   import { sizesHere } from '../../lib/settings/macSizes'
   import { PS5_PRO, ps5ProTooHeavy } from '../../lib/settings/profile'
+  import { ps5ProUpscaler } from '../../lib/state/upscalingLabel'
   import Button from '../../lib/ui/Button.svelte'
   import Drawer from '../../lib/ui/Drawer.svelte'
   import Segmented from '../../lib/ui/Segmented.svelte'
@@ -108,7 +108,7 @@
             {#if dim && row.off}<span>{t(row.off)}</span>{:else if noDitto}<span>{t(noDitto)}</span>{/if}
             {#if row.id === 'console' && value === PS5_PRO}
               <span>
-                {t('settings.graphics.console.ps5_pro.hint', { upscaler: hasDlss(hardware.current) ? 'DLSS' : 'FSR' })}
+                {t('settings.graphics.console.ps5_pro.hint', { upscaler: ps5ProUpscaler(hardware.current) })}
               </span>
               {#if ps5ProTooHeavy(hardware.current)}
                 <span>{t('settings.graphics.console.ps5_pro.memory')}</span>
