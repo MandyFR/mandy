@@ -22,7 +22,7 @@
 //! * *The memory for commands.* The oldest jobs have shares of its pages, a younger one only what is kept for all. With little of that left none goes ahead.
 //! * *Structures for rays.* A structure of instances is recorded from what is known to be built by then (`render/rays.rs`): a job that ever built any does
 //!   not go ahead of an earlier one that did, whether that waits or is being recorded.
-//! * *The distance.* None goes ahead of one that is [`REACH`] or more places older.
+//! * *The distance.* None goes ahead of one that is [`REACH`] or more places older (`LEONIDA_NATIVE_JOB_REACH`: another number of places).
 //! * *The longest of all has a place of its own*: it may go ahead with half of the threads ahead already, as long as two keep the order.
 //!
 //! `LEONIDA_NATIVE_JOB_RULES=0` has none of these five, and learns when a job can begin ([`ready_at`]).
@@ -51,8 +51,9 @@ const MOST: usize = 128;
 
 /// The least a job has to take to go ahead of its turn (microseconds): a shorter one cannot hold the frame up by much, wherever it stands.
 const LONG: u32 = 3_000;
-/// The places a job goes ahead of at the most: near the most a frame was seen to have.
-const REACH: u32 = 60;
+/// The places a job goes ahead of at the most, where nobody says otherwise ([`reach`]): more than a frame was seen to have. (It was 60 when no frame had
+/// more than 61 jobs. At the wheel one has 76 to 88 now, and 40 to 100 times a frame a long job that could begin was held back for it.)
+const REACH: u32 = 120;
 /// A kind that was not recorded for so many frames is not the longest of all.
 const GONE: u32 = 8;
 /// No kind of job.
@@ -285,6 +286,17 @@ fn ready_at(before: u32, taken: u32, began: u32) -> u32 {
     }
 }
 
+/// The places a job goes ahead of at the most: what `LEONIDA_NATIVE_JOB_REACH` says, else [`REACH`].
+fn reach() -> u32 {
+    static PLACES: OnceLock<u32> = OnceLock::new();
+    *PLACES.get_or_init(|| reach_of(std::env::var("LEONIDA_NATIVE_JOB_REACH").ok().as_deref()))
+}
+
+/// [`reach`] with the variable saying `asked`.
+fn reach_of(asked: Option<&str>) -> u32 {
+    asked.and_then(|v| v.trim().parse().ok()).filter(|n| (1..=MOST as u32).contains(n)).unwrap_or(REACH)
+}
+
 /// The average `before` (nought: there is none) with another reading: an eighth of it, and one far longer than usual counts as four times that.
 fn average(before: u32, now: u32) -> u32 {
     if before == 0 {
@@ -451,7 +463,7 @@ impl State {
                     }
                     let w = &mut waits[n];
                     w.ready = ready;
-                    if number - first >= REACH {
+                    if number - first >= reach() {
                         far += u64::from(w.ready && w.takes >= LONG);
                         w.ready = false;
                     }
@@ -1008,7 +1020,21 @@ mod tests {
         ring.queue(&[Some(90); REACH as usize]);
         ring.queue(&[Some(1)]);
         assert_eq!(ring.take().0, Some(90));
-        assert_eq!(ring.take().0, Some(1), "59 places");
+        assert_eq!(ring.take().0, Some(1), "one place less");
+    }
+
+    #[test]
+    fn a_long_job_at_the_end_of_a_full_frame_goes_ahead() {
+        let mut ring = Ring::with(70, true, true);
+        ring.takes(&[(1, 9_000), (90, 10)]);
+        ring.queue(&[Some(90); 87]);
+        ring.queue(&[Some(1)]);
+        assert_eq!(ring.take().0, Some(1));
+    }
+
+    #[test]
+    fn how_far_a_job_goes_can_be_said() {
+        assert_eq!([None, Some("60"), Some(" 1 "), Some("0"), Some("129"), Some("far")].map(reach_of), [REACH, 60, 1, REACH, REACH, REACH]);
     }
 
     #[test]
