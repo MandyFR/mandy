@@ -1438,3 +1438,7 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
 - From LarpCity Neo (`82a95e5` by Assaf112, `9877502` by gamingwithhomie, GPL-3.0-or-later): a heap for small copies made with no lock held, by one
   thread for all that need it. The heap made ahead is ours.
+
+`../crates/leonida-gpu/src/shadow.rs` (`Merging`), `regions.rs` (`hold_takes`)
+
+- From LarpCity Neo (`12ddf58` by gamingwithhomie and what it builds on, GPL-3.0-or-later).

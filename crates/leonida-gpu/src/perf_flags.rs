@@ -925,6 +925,14 @@ pub(crate) fn shadow_slab_reuse() -> bool {
     env_default_on(&ON, "LEONIDA_SHADOW_SLAB_REUSE", "ranges of small host copies placed again")
 }
 
+/// Whether what shaders wrote is put into title memory around the buffers the
+/// GPU owns there (`LEONIDA_MERGE_AROUND_TAKEN`, `crate::shadow`'s `Merging`; on
+/// by default, `0`: read and written over them, as before).
+pub(crate) fn merge_around_taken() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_MERGE_AROUND_TAKEN", "shader writes put back around the buffers the GPU owns")
+}
+
 /// Whether a heap for small host copies is made with its set's lock let go
 /// (`LEONIDA_SLAB_MAKE_APART`, `crate::ownedslab`; on by default, `0`: every
 /// thread that places a copy of the set waits for it, as before).
@@ -1841,7 +1849,7 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 73] = [
+        let flags: [(&str, fn() -> bool); 74] = [
             ("LEONIDA_STREAM_KEEP_COMMIT", super::stream_keep_commit),
             ("LEONIDA_FED_SAME_CARDS", super::fed_same_cards),
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
@@ -1851,6 +1859,7 @@ mod tests {
             ("LEONIDA_PLACED_READY", super::placed_ready),
             ("LEONIDA_SHADOW_SLABS", super::shadow_slabs),
             ("LEONIDA_SHADOW_SLAB_REUSE", super::shadow_slab_reuse),
+            ("LEONIDA_MERGE_AROUND_TAKEN", super::merge_around_taken),
             ("LEONIDA_SLAB_MAKE_APART", super::slab_make_apart),
             ("LEONIDA_SLAB_HEAP_AHEAD", super::slab_heap_ahead),
             ("LEONIDA_COPY_SOURCE_BARRIER", super::copy_source_barrier),
