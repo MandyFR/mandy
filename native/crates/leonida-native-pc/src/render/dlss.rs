@@ -483,22 +483,38 @@ pub(crate) fn ask_model(model: Option<u32>) {
     MODEL.store(model.unwrap_or(OURS), Relaxed);
 }
 
-/// Whether DLSS works out for itself how bright the picture is, as the engine asks of its own upscaler: `LEONIDA_NATIVE_DLSS_AUTO_EXPOSURE`, on.
-/// Without it a dark place's black samples are averaged with its lit ones better: a third fewer dark specks on roads under headlights at night
-/// (model K, measured in the usual engine: 3.9 to 4.1 % of the pixels there and not 5.9 to 6.2). Ray Reconstruction is not concerned.
-fn own_exposure() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !std::env::var("LEONIDA_NATIVE_DLSS_AUTO_EXPOSURE").is_ok_and(|v| ["0", "off", "false", "no"].contains(&v.trim().to_ascii_lowercase().as_str()));
-        tracing::info!(on, "PC renderer: DLSS works out how bright the picture is by itself");
-        on
+/// Who says how bright DLSS is to take the picture. Ray Reconstruction is not concerned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Brightness {
+    /// We do, by its light ([`exposure`]).
+    Ours,
+    /// The library finds it, as the engine asks of its own upscaler: at night model K then keeps black samples as dark specks.
+    Its,
+    /// 8 always, right at night and too bright by day.
+    Night,
+}
+
+/// `LEONIDA_NATIVE_DLSS_AUTO_EXPOSURE`: ours by itself; `1` leaves it to the library, `0` is the night's number always.
+fn brightness_of(said: Option<&str>) -> Brightness {
+    match said.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Brightness::Its,
+        "0" | "off" | "false" | "no" => Brightness::Night,
+        _ => Brightness::Ours,
+    }
+}
+
+fn brightness() -> Brightness {
+    static SAID: OnceLock<Brightness> = OnceLock::new();
+    *SAID.get_or_init(|| {
+        let who = brightness_of(std::env::var("LEONIDA_NATIVE_DLSS_AUTO_EXPOSURE").ok().as_deref());
+        tracing::info!(?who, "PC renderer: who says how bright DLSS is to take the picture (LEONIDA_NATIVE_DLSS_AUTO_EXPOSURE)");
+        who
     })
 }
 
-/// How much brighter than given it takes the picture to be (what it makes keeps the engine's brightness). At 1 it cannot tell old samples from new
-/// ones in the dark, and whoever runs there leaves copies of themselves behind; at 8 it can.
-fn exposure_scale(auto_exposure: bool, rays: bool) -> f32 {
-    if auto_exposure || rays { 1.0 } else { 8.0 }
+/// How much brighter than given it takes the picture to be (what it makes keeps the engine's brightness), beside what a texture says.
+fn exposure_scale(auto_exposure: bool, rays: bool, who: Brightness) -> f32 {
+    if who == Brightness::Night && !auto_exposure && !rays { 8.0 } else { 1.0 }
 }
 
 fn marks(flags: u32, auto_exposure: bool, rays: bool) -> i32 {
@@ -630,7 +646,9 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     // (No longer once Intel's library failed: then it is as if DLSS had been asked for.)
     asked.by_xess &= xess::there();
     let masks = if asked.fsr.is_some() || (rr::on() && rr::raw()) { [0xD8, 0x108].map(|offset| renderer.textures.get(at(offset))) } else { [None, None] };
-    let auto_exposure = own_exposure() && (asked.flags & AUTO_EXPOSURE != 0 || exposure.is_none());
+    let its = asked.flags & AUTO_EXPOSURE != 0 || exposure.is_none();
+    // (Where ours cannot be made, the library finds it from the next picture on.)
+    let auto_exposure = its && (brightness() == Brightness::Its || (brightness() == Brightness::Ours && super::exposure::refused()));
     let fits = |f: &Feature, model: u32| f.model == model && f.output == output && render[0] <= f.render[0] && render[1] <= f.render[1] && (f.auto_exposure || !auto_exposure);
     if !asked.feature.as_ref().is_some_and(|f| fits(f, MODEL.load(Relaxed))) {
         leave(asked.feature.take());
@@ -733,13 +751,14 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         }
         let most = [asked.most[0].max(render[0]), asked.most[1].max(render[1])];
         // What both of its kinds are told; the answer of the library.
-        let make = |f: &Feature, rays: bool, fresh: bool, picture: &ID3D12Resource| {
+        let make = |f: &Feature, rays: bool, fresh: bool, picture: &ID3D12Resource, ours: Option<&ID3D12Resource>| {
             let map = Map(f.params as *mut Params);
             map.resource(c"Color", picture.as_raw());
             map.resource(c"Output", between.as_ref().unwrap_or(&out.resource).as_raw());
             map.resource(c"Depth", depth.resource.as_raw());
             map.resource(c"MotionVectors", vectors.resource.as_raw());
-            map.resource(c"ExposureTexture", exposure.as_ref().map_or(std::ptr::null_mut(), |t| t.resource.as_raw()));
+            let bright = ours.or(exposure.as_ref().map(|t| &t.resource));
+            map.resource(c"ExposureTexture", bright.map_or(std::ptr::null_mut(), |t| t.as_raw()));
             let or_one = |v: f32| if v == 0.0 { 1.0 } else { v };
             for (name, value) in [
                 (c"Jitter.Offset.X", jitter[0]),
@@ -748,7 +767,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 (c"MV.Scale.Y", or_one(number(0x174))),
                 (c"Sharpness", 0.0),
                 (c"DLSS.Pre.Exposure", or_one(number(0x194))),
-                (c"DLSS.Exposure.Scale", exposure_scale(f.auto_exposure, rays)),
+                (c"DLSS.Exposure.Scale", exposure_scale(f.auto_exposure, rays, brightness())),
                 (c"FrameTimeDeltaInMsec", number(0x190)),
             ] {
                 map.f32(name, value);
@@ -805,7 +824,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     map.pointer(c"ViewToClipMatrix", projection.as_ptr().cast());
                     let clean = if hdr && rr::raw() { rr::light(&renderer.device, list, &color, masks[0].as_deref(), render) } else { None };
                     map.resource(c"DLSS.Input.Bias.Current.Color.Mask", clean.as_ref().map_or(std::ptr::null_mut(), |c| c[1].as_raw()));
-                    make(f, true, asked.last != Some(true), clean.as_ref().map_or(picture, |c| &c[0]))
+                    make(f, true, asked.last != Some(true), clean.as_ref().map_or(picture, |c| &c[0]), None)
                 })();
                 match made {
                     Ok(()) => {
@@ -848,7 +867,15 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     }
                 }
             }
-            let done = make(asked.feature.as_ref().ok_or("it is not made")?, false, asked.last != Some(false), picture);
+            let f = asked.feature.as_ref().ok_or("it is not made")?;
+            let fresh = asked.last != Some(false);
+            let ours = if its && !f.auto_exposure && brightness() == Brightness::Ours {
+                let format = plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(color.view_format(0, false, 0).unwrap_or(color.format) as i32));
+                super::exposure::record(&renderer.device, list, (&color.resource, format), render, number(0x194), reset || fresh)
+            } else {
+                None
+            };
+            let done = make(f, false, fresh, picture, ours.as_ref());
             asked.last = done.is_ok().then_some(false);
             done
         })();
@@ -935,7 +962,9 @@ mod tests {
         assert_eq!([true, false].map(|auto_exposure| marks(flags, auto_exposure, false)), [1 | 2 | 8 | 64, 1 | 2 | 8]);
         assert_eq!([true, false].map(|auto_exposure| marks(flags, auto_exposure, true)), [1 | 2 | 8; 2]);
         assert_eq!(marks(VECTORS_AT_OUTPUT | VECTORS_JITTERED, false, true), 4);
-        assert_eq!([(true, false), (false, false), (true, true), (false, true)].map(|(own, rays)| exposure_scale(own, rays)), [1.0, 8.0, 1.0, 1.0]);
+        assert_eq!([(true, false), (false, false), (true, true), (false, true)].map(|(own, rays)| exposure_scale(own, rays, Brightness::Night)), [1.0, 8.0, 1.0, 1.0]);
+        assert_eq!([Brightness::Ours, Brightness::Its].map(|who| exposure_scale(false, false, who)), [1.0; 2]);
+        assert_eq!([None, Some(""), Some("1"), Some(" Off ")].map(brightness_of), [Brightness::Ours, Brightness::Ours, Brightness::Its, Brightness::Night]);
     }
 
     #[test]

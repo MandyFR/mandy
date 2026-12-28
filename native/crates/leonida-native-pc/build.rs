@@ -180,6 +180,7 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("rectangles", "rectangles", "gs_6_0", "main", &[]),
     ("rectangles_c4_t2", "rectangles", "gs_6_0", "main", &["-DCOLOUR=float4", "-DFIRST=float2"]),
     ("noughts", "noughts", "cs_6_6", "main", &[]),
+    ("exposure", "exposure", "cs_6_0", "main", &[]),
     ("rectangles_t2", "rectangles", "gs_6_0", "main", &["-DFIRST=float2"]),
     ("rectangles_t4", "rectangles", "gs_6_0", "main", &["-DFIRST=float4"]),
     ("rectangles_t4_t4", "rectangles", "gs_6_0", "main", &["-DFIRST=float4", "-DSECOND=float4"]),
