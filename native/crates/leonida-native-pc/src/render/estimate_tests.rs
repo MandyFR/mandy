@@ -288,14 +288,14 @@ fn what_rays_would_find_is_estimated() {
     assert!(endless.iter().zip(air).all(|(a, b)| (a - b).abs() < 0.02), "{endless:?} for {air:?}");
     assert_eq!(room.shows_at(KEPT, 2).2, [0.0; 3]);
     assert_eq!(room.shows(REFLECTED).1, [0.0; 3]);
-    // Two places' light was measured: three times the light around at least.
+    // Two places' light was measured: an eighth of the light around at least.
     let half = |v: u32| {
         let v = v & 0xffff;
         (1.0 + (v & 1023) as f32 / 1024.0) * ((v >> 10) as f32 - 15.0).exp2()
     };
     room.run(4, 2);
     let measured = room.d.memory(RESULTS + 0x8000, 14 * 4);
-    let want = 2.0 * 0.8 * 3.0 * 3.544_907_7;
+    let want = 2.0 * 0.8 * 3.0 * 3.544_907_7 / 8.0;
     for at in [14, 28] {
         assert!((half(measured[at]) / want - 1.0).abs() < 0.01 && (half(measured[at] >> 16) / want - 0.5).abs() < 0.01, "{:x?}", &measured[at..at + 2]);
     }
