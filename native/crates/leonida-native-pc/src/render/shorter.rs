@@ -38,6 +38,10 @@ macro_rules! shorter {
 
 static ALL: &[Shorter] = include!("shorter/list.rs");
 
+/// Runs only where it is asked for (`LEONIDA_NATIVE_SHORTER_PIECES=1`), until `alike::the_card_makes_the_same_of_both` has set it beside the pack's own
+/// with odd inputs too.
+const WHEN_ASKED: u64 = 0x764c_a63d_aec9_c616;
+
 /// The renderer's card is NVIDIA's.
 static ON_NVIDIA: AtomicBool = AtomicBool::new(false);
 
@@ -65,6 +69,15 @@ impl Off {
         }
     }
 
+    /// Without this one too.
+    fn and(self, hash: u64) -> Self {
+        match self {
+            Self::None => Self::Some(vec![hash]),
+            Self::All => Self::All,
+            Self::Some(named) => Self::Some([named, vec![hash]].concat()),
+        }
+    }
+
     fn has(&self, hash: u64) -> bool {
         match self {
             Self::None => false,
@@ -78,6 +91,8 @@ fn off() -> &'static Off {
     static OFF: OnceLock<Off> = OnceLock::new();
     OFF.get_or_init(|| {
         let off = Off::read(std::env::var("LEONIDA_NATIVE_SHORTER").ok().as_deref(), ON_NVIDIA.load(Relaxed));
+        let asked = std::env::var("LEONIDA_NATIVE_SHORTER_PIECES").is_ok_and(|v| v.trim() == "1");
+        let off = if asked { off } else { off.and(WHEN_ASKED) };
         if off != Off::All {
             tracing::info!(but = ?off, "PC renderer: programs of the game in a shorter form (LEONIDA_NATIVE_SHORTER)");
         }
@@ -195,6 +210,12 @@ mod tests {
         assert_eq!([None, Some("")].map(|v| Off::read(v, false)), [Off::All, Off::All]);
         let named = Off::read(Some("5c6224a6bc3a4066, 0x9e67b86ced357358"), false);
         assert!(named.has(0x5c62_24a6_bc3a_4066) && named.has(0x9e67_b86c_ed35_7358) && !named.has(1));
+        // What runs only where it is asked for is left out whatever else is said.
+        for (off, other) in [(Off::None, false), (Off::All, true), (Off::Some(vec![1]), true)] {
+            let off = off.and(WHEN_ASKED);
+            assert!(off.has(WHEN_ASKED) && off.has(1) == other);
+        }
+        assert!(ALL.iter().any(|s| s.hash == WHEN_ASKED));
     }
 
     /// With a real pack (`LEONIDA_NATIVE_TEST_PACK=<file>`, made for an NVIDIA card): every one runs.
@@ -204,7 +225,7 @@ mod tests {
         let pack = super::super::pack::Pack::open(&super::super::pack::tests::real()).unwrap();
         ON_NVIDIA.store(true, Relaxed);
         // (It is read once: another test may have asked before the card was said.)
-        assert_eq!(*off(), Off::None, "to be run alone, or with LEONIDA_NATIVE_SHORTER=1");
+        assert_eq!(*off(), Off::None, "to be run with LEONIDA_NATIVE_SHORTER=1 LEONIDA_NATIVE_SHORTER_PIECES=1");
         let runs = |s: &&Shorter| pack.program(s.hash, s.stage).is_ok_and(|p| *p.code == *s.code);
         let not: Vec<_> = ALL.iter().filter(|s| !runs(s)).map(|s| format!("{:016x} {:?}", s.hash, s.stage)).collect();
         assert!(not.is_empty(), "{} of {} do not run: {not:?}", not.len(), ALL.len());
