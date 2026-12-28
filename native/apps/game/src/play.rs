@@ -12,6 +12,7 @@ use std::io::Write as _;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use leonida_native_pc::{render, title};
@@ -83,6 +84,9 @@ fn begin(exe: &Path) -> Said<u8> {
         return Err("the game is running already".into());
     }
     let card = render::enough()?;
+    for why in &card.passed {
+        println!("native: passed over: {why}");
+    }
     println!("native: {}, programs for {}", card.name, card.kind);
     if !card.in_place {
         println!("native: no Resizable BAR: what the processor writes goes to the card by copies, which is slower");
@@ -122,7 +126,7 @@ fn begin(exe: &Path) -> Said<u8> {
     list(&at.here, &at.made);
     // (Once more: somebody may have played with the other engine meanwhile.)
     keep_saves(&at.data)?;
-    run(&at, &program, game)
+    run(&at, &program, game, &format!("{}|{}|{made_for}", parts.maker.display(), game.display()))
 }
 
 fn folders() -> Said<Folders> {
@@ -309,8 +313,9 @@ fn keep_saves(data: &Path) -> Said<Option<PathBuf>> {
     super::kept::keep(data).map_err(|e| format!("the saves could not be copied first, and without that this engine does not touch them: {e}"))
 }
 
-/// Runs the game to its end. An error: it ended before it began.
-fn run(at: &Folders, program: &Path, game: &Path) -> Said<u8> {
+/// Runs the game to its end. An error: it ended before it began. `raw_by`: how the game has the raw forms of some programs made, should the player want
+/// raw reflections (`render/rr/made.rs`).
+fn run(at: &Folders, program: &Path, game: &Path, raw_by: &str) -> Said<u8> {
     let _ = std::fs::create_dir_all(at.log.parent().unwrap_or(&at.made));
     let _ = std::fs::remove_file(&at.log);
     let mut run = Command::new(program);
@@ -320,6 +325,7 @@ fn run(at: &Folders, program: &Path, game: &Path) -> Said<u8> {
         ("LEONIDA_NATIVE_CACHE_DIR", &at.config.cache_dir),
         ("LEONIDA_NATIVE_DATA_DIR", &at.config.data_dir),
     ]);
+    run.env("LEONIDA_NATIVE_RAW_BY", raw_by);
     if std::env::var_os("LEONIDA_NATIVE_DSTORAGE_CACHE_GB").is_none() {
         // Unpacked textures are kept on the disk to save the processor work: only where there is plenty.
         run.env("LEONIDA_NATIVE_DSTORAGE_CACHE_GB", unpacked(free(&at.made).unwrap_or(0)).to_string());
@@ -328,10 +334,15 @@ fn run(at: &Folders, program: &Path, game: &Path) -> Said<u8> {
     let _ = std::io::stdout().flush();
     let shows = std::env::var(SHOWS).is_ok_and(|v| v.trim() == "1");
     let to = if shows { Stdio::piped() } else { Stdio::null() };
-    let mut child = run.stdin(Stdio::null()).stdout(to).stderr(Stdio::null()).spawn().map_err(|e| of(program, e))?;
+    let mut child = run.stdin(Stdio::null()).stdout(to).stderr(Stdio::piped()).spawn().map_err(|e| of(program, e))?;
     if let Some(says) = child.stdout.take() {
         // (Until the game and all it started are gone: one that begins anew has the same place to say it.)
         std::thread::spawn(move || progress_of(says));
+    }
+    let words = Arc::new(Mutex::new(Vec::new()));
+    if let Some(says) = child.stderr.take() {
+        let words = words.clone();
+        std::thread::spawn(move || last_words_of(says, &words));
     }
     let mut begun = false;
     let ended = loop {
@@ -346,7 +357,44 @@ fn run(at: &Folders, program: &Path, game: &Path) -> Said<u8> {
         std::thread::sleep(Duration::from_millis(200));
     };
     let said = std::fs::read(&at.log).map(|text| String::from_utf8_lossy(&text).into_owned()).unwrap_or_default();
+    if !ended.success() {
+        // (What it wrote as it ended may still be on its way.)
+        std::thread::sleep(Duration::from_millis(200));
+        let words = words.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !words.is_empty() {
+            println!("native: its last words: {}", words.join(" | "));
+        }
+    }
     outcome(ended, &said)
+}
+
+/// So many of them are kept, and so much of each.
+const WORDS: usize = 4;
+const LETTERS: usize = 300;
+
+/// Keeps the last lines the game's program wrote beside its log. An end by the system's own quick way out (0xC0000409: memory that could not be had, a
+/// failure in the middle of another) passes every handler of crashes by, and this is the one place that says which it was.
+fn last_words_of(says: impl std::io::Read, words: &Mutex<Vec<String>>) {
+    lines_of(says, |line| {
+        if beside_the_log(line) {
+            let mut words = words.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if words.len() == WORDS {
+                words.remove(0);
+            }
+            words.push(line.chars().take(LETTERS).collect());
+        }
+        Ok(())
+    });
+}
+
+/// Whether a line is neither the log's (which begins with its time, in colours where it has them) nor of a crash's report, both of which are kept elsewhere,
+/// nor one of a session's first ones (`session.rs`): those name the player's folder.
+fn beside_the_log(line: &str) -> bool {
+    let time = |line: &str| line.len() > 20 && line.as_bytes()[..4].iter().all(u8::is_ascii_digit) && line.as_bytes()[10] == b'T';
+    let plain = line.trim_start_matches(|c: char| c == '\u{1b}');
+    let plain = plain.strip_prefix("[2m").unwrap_or(plain);
+    let first = ["console", "title", "exe"].iter().any(|about| line.strip_prefix(about).is_some_and(|rest| rest.starts_with(' ')) && line.len() > 15);
+    !(first || line.trim().is_empty() || line.starts_with("  ") || line.starts_with("mandy: ") || time(plain))
 }
 
 /// Hands on how far the game's program is, and nothing else it says.
@@ -511,6 +559,22 @@ mod tests {
         assert_eq!(outcome(badly, &format!("INFO {BEGINS}\nERROR the game ends here: the card was lost")), Ok(1));
         assert_eq!(outcome(badly, "ERROR the game cannot start: no card.\n"), Err("no card.".into()));
         assert!(outcome(badly, "").is_err_and(|why| why.contains("before it began")));
+    }
+
+    /// What the runtime writes as it ends a program at once is kept; the log's lines and a crash's report are not.
+    #[test]
+    fn the_last_words_are_those_that_are_nowhere_else() {
+        let words = Mutex::new(Vec::new());
+        let said = "2026-12-28T10:00:00.000000Z  INFO x: all is well\n\u{1b}[2m2026-12-28T10:00:00.000000Z\u{1b}[0m  INFO x: in colours\n\
+                    mandy: unhandled exception 0xc0000005 at a.exe+0x1\n  rax 0x0\n\nconsole        a model\n\
+                    title          0, storage C:\\Users\\somebody\\data/storage (1 MB)\nexe            game.exe 1 bytes\nmemory allocation of 1048576 bytes failed\n";
+        last_words_of(said.as_bytes(), &words);
+        assert_eq!(*words.lock().unwrap(), ["memory allocation of 1048576 bytes failed"]);
+        let many: String = (0..9).map(|n| format!("{n}{}\n", "é".repeat(400))).collect();
+        last_words_of(many.as_bytes(), &words);
+        let words = words.lock().unwrap();
+        assert_eq!((words.len(), words[0].chars().count()), (WORDS, LETTERS));
+        assert!(words[0].starts_with('5') && words[3].starts_with('8'), "the last ones");
     }
 
     #[test]

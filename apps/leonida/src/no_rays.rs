@@ -15,7 +15,9 @@
 //! does where it has no material: they run over lists that no ray fills.
 //!
 //! Each of these ways is the title's own, so whatever is read after was written, or is what the title has there without
-//! rays. The reflections keep their "yes": their "no" takes those of the screen away too. So do the title's waits between
+//! rays. The light the title measures at a few places from those probes keeps its "yes": with "no" nobody writes it, it is
+//! read all the same, and a phone's screen, which has its brightness from there, would be black. Its program traces nothing.
+//! The reflections keep theirs: their "no" takes those of the screen away too. So do the title's waits between
 //! its passes, and everything our estimate reads (`leonida_gpu`'s `ambient`): it stands behind passes that run both ways.
 //!
 //! `LEONIDA_RT_OFF_SKIP=0` leaves the title's code as it is. With ray tracing on nothing here is read or written.
@@ -117,8 +119,9 @@ mod tests {
         let count = at.len();
         at.sort_unstable();
         assert!(at.windows(2).all(|w| w[1] - w[0] >= 6), "{count}");
-        // The calls whose "no" takes the screen's reflections away too, and those of the title's order of its passes.
-        for kept in [0x359_A329, 0x359_A3A8, 0x557_98EB, 0x358_EF4F, 0x359_3CB6, 0x359_3D9A, 0x6B_6CF8, 0x6B_6D56, 0xC4_CF8B, 0x15B_4E0F] {
+        // The calls whose "no" takes the screen's reflections away too, those of the title's order of its passes, and that of
+        // the light at a few places.
+        for kept in [0x359_A329, 0x359_A3A8, 0x557_98EB, 0x358_EF4F, 0x359_3CB6, 0x359_3D9A, 0x6B_6CF8, 0x6B_6D56, 0xC4_CF8B, 0x15B_4E0F, 0x358_4193] {
             assert!(!at.contains(&kept), "{kept:#x}");
         }
     }

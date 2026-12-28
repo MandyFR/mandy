@@ -105,6 +105,8 @@ instruction each that reads a number of ours. It has not been measured in the ga
 |---|---|
 | `threads` | eight recording threads instead of five |
 | `jobs` | workers look a moment longer for the next job before they sleep (below) |
+| `job_share` | every job counts for a whole worker when the engine wakes them (`LEONIDA_NATIVE_JOB_SHARE=0`: as the engine has it) |
+| `waits` | only when asked for: where a frame waits, and a main thread that looks before it sleeps (`LEONIDA_NATIVE_WAITS=1`, `LEONIDA_NATIVE_WAIT_LOOK`) |
 | `ranges`, `tables` | two races between recording threads that a PC's speed brings out |
 | `textures` | streaming of textures names files and levels instead of memory |
 | `small` | the upscaler there is only on the console; a limit on how far the camera turns in a frame; how far reflected light reaches at the finest quality; the limit on how far apart the light's probes are, which the engine overwrote (after "ultra" every other quality was dark, dotted and slow); probes twice as far apart at "ultra" in pictures so large that a ray's 16 bits cannot name them all (above 2560x1440 the lower part had no light but that of lamps); the dark edges when aiming |
@@ -249,7 +251,7 @@ keeps 200 back. With a third of an 8 GiB card that was 490 MiB instead of 829, a
 here: a byte switches it on, title+0x7129388, which is nought and which nobody sets. In ten runs, twenty hours, their size was always the whole.)
 
 So a third of the card is only where it begins (`system/aim.rs`). Once a second, while the card has 128 MiB left before it is near its limit (a tenth of
-it, 512 MiB at the least; textures that only stay for later count as room) and the PC has 2 GiB of memory left, a category that is at its budget gets a
+it, 512 MiB at the least; textures that only stay for later count as room, and so do long free stretches in the heaps textures lie in) and the PC has 2 GiB of memory left, a category that is at its budget gets a
 sixteenth of the way to the console's. That begins when the world has been drawn for twelve seconds: while the game loads the card looks empty, and budgets
 raised then are full just as the world wants its own part and Windows takes some of the card back (reported for 8 GB cards, not measured here;
 `LEONIDA_NATIVE_STREAM_RAISE_EARLY=1` raises them from the start).

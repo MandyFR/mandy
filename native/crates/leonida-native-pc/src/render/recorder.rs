@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::RECT;
@@ -28,6 +28,7 @@ use super::ends::Ends;
 use super::engine::{self, Engine, Pipe, Roots, at, block};
 use super::fast::{Map, Rows};
 use super::kept::Kept;
+use super::card::{self, Intel};
 use super::clock;
 use super::crash;
 use super::layouts::{Bound, Range, Tracker};
@@ -75,6 +76,41 @@ pub(crate) struct Open {
     pub(crate) marks: Vec<u64>,
     /// What its markers stand for, while the runtime keeps its commands ([`crash`]).
     pub(crate) crumbs: Vec<crash::Crumb>,
+}
+
+/// The list a call records into, while it does so: a draw asks for it twice, and need not count that it has it. The list itself stays with the lists' keeper,
+/// which has it reset when the card is through and never lets go of one ([`Lists`]); who ended it asks for the next one before recording on.
+struct Borrowed {
+    list: std::mem::ManuallyDrop<ID3D12GraphicsCommandList7>,
+    /// Counted all the same (`LEONIDA_NATIVE_RENDER_LIST_COUNTED=1`).
+    counted: bool,
+}
+
+impl Borrowed {
+    #[inline]
+    fn of(list: &ID3D12GraphicsCommandList7, counted: bool) -> Borrowed {
+        // SAFETY: the same pointer. Only a counted one is ever released ([`Drop`]); the other is no owner.
+        let list = if counted { list.clone() } else { unsafe { std::ptr::read(list) } };
+        Borrowed { list: std::mem::ManuallyDrop::new(list), counted }
+    }
+}
+
+impl std::ops::Deref for Borrowed {
+    type Target = ID3D12GraphicsCommandList7;
+    #[inline]
+    fn deref(&self) -> &ID3D12GraphicsCommandList7 {
+        &self.list
+    }
+}
+
+impl Drop for Borrowed {
+    #[inline]
+    fn drop(&mut self) {
+        if self.counted {
+            // SAFETY: once, and nobody uses it after.
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.list) };
+        }
+    }
 }
 
 /// What the engine says of textures' states and of memory.
@@ -165,6 +201,8 @@ pub(crate) struct Renderer {
     /// Indirect arguments: draws, indexed draws, dispatches, mesh draws.
     signatures: [ID3D12CommandSignature; 4],
     nothing: Mapped,
+    /// What takes a mesh pipeline's place in a list ([`mesh_rest`]); none where mesh pipelines may stay.
+    mesh_rest: Option<ID3D12PipelineState>,
     pub(crate) kept: Kept,
     pub(crate) rays: Rays,
     estimate: Estimate,
@@ -237,6 +275,9 @@ counts! {
     /// Constants copied for a list, and their bytes.
     beside,
     beside_bytes,
+    /// Constants of a program that were looked up, and those the list still had from the same entry of the same table.
+    constants,
+    constants_kept,
 }
 
 impl Renderer {
@@ -287,6 +328,7 @@ impl Renderer {
             ],
             pieces: Blocks::new((views.tables.bytes - WORDS) / PIECE),
             nothing: Mapped::new(device, NOTHING)?,
+            mesh_rest: mesh_rest::pipeline(device),
             kept: Kept::new(space.clone()),
             rays: Rays::new(device, space.mapper())?,
             estimate: Estimate::default(),
@@ -460,7 +502,7 @@ impl Renderer {
             n(&c.changes),
             n(&c.entered),
             n(&c.handed)
-        )
+        ) + &format!("; {} constants of programs, {} of them where the list had them", n(&c.constants), n(&c.constants_kept))
     }
 }
 
@@ -560,6 +602,8 @@ struct Set {
     values: [u64; 64],
     /// Parameters of `values` that were set for this signature.
     valid: u64,
+    /// The table (its stamp) and the entry a value was found by, where that would find the same again ([`Recorder::lasts`]).
+    from: [(u64, u32); 64],
     /// The root constants: at which parameter and how many ([`NONE`]: none yet), and the words. (A stage has one block of them, and there are two at most.)
     blocks: [(u32, u32); 2],
     words: [[u32; 64]; 2],
@@ -567,7 +611,7 @@ struct Set {
 
 impl Default for Set {
     fn default() -> Self {
-        Set { signature: 0, system: false, values: [0; 64], valid: 0, blocks: [(NONE, 0); 2], words: [[0; 64]; 2] }
+        Set { signature: 0, system: false, values: [0; 64], valid: 0, from: [(0, 0); 64], blocks: [(NONE, 0); 2], words: [[0; 64]; 2] }
     }
 }
 
@@ -671,6 +715,49 @@ pub(crate) struct Recorder {
     word_scratch: Vec<u32>,
     /// A table of the call that is being recorded is longer than [`MOST_WORDS`]: the call is left out.
     too_long: bool,
+    /// A mesh pipeline is in place that must not stay there ([`mesh_rest`]).
+    mesh: bool,
+    /// How long the open list is, and how long one gets ([`list_cut`]).
+    units: u32,
+    cut: u32,
+    /// Switches ([`counts_lists`], [`keeps_constants`]).
+    counts_lists: bool,
+    keeps_constants: bool,
+}
+
+/// How long a list gets before what comes goes on in the next one, which runs right behind it: a draw or a dispatch counts [`DRAW`], a mesh draw
+/// [`mesh_length`], a barrier and whatever else the engine asks for one. `0`: as long as the engine's own. That is so on every card but Intel's, and on
+/// the first kind of those, which ran without and loses time by it. The driver of an Arc B580 went wrong behind the first 64 KiB of a list's memory;
+/// each of our lists has memory of its own ([`super::submit`]), so one of this length stays within. (`LEONIDA_LIST_CUT` and `LEONIDA_LIST_CUT_MESH`, the
+/// classic renderer's switches.)
+fn list_cut() -> u32 {
+    static ASKED: OnceLock<Option<u32>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| std::env::var("LEONIDA_LIST_CUT").ok()?.trim().parse().ok());
+    list_cut_for(asked, card::intel())
+}
+
+fn list_cut_for(asked: Option<u32>, card: Option<Intel>) -> u32 {
+    asked.unwrap_or(if card.is_some_and(Intel::careful) { 256 } else { 0 })
+}
+
+const DRAW: u32 = 4;
+
+fn mesh_length() -> u32 {
+    static UNITS: OnceLock<u32> = OnceLock::new();
+    *UNITS.get_or_init(|| std::env::var("LEONIDA_LIST_CUT_MESH").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(8))
+}
+
+/// `LEONIDA_NATIVE_RENDER_LIST_COUNTED=1`: whoever records into a list counts that it has it, as before ([`Borrowed`]).
+fn counts_lists() -> bool {
+    static COUNTED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| leonida_native_core::switch::on("LEONIDA_NATIVE_RENDER_LIST_COUNTED"));
+    *COUNTED
+}
+
+/// `LEONIDA_NATIVE_RENDER_CONSTANTS_KEPT=0`: the address of a program's constants is looked up for every draw, as before ([`Recorder::lasts`]).
+fn keeps_constants() -> bool {
+    const SWITCH: &str = "LEONIDA_NATIVE_RENDER_CONSTANTS_KEPT";
+    static KEPT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os(SWITCH).is_none() || leonida_native_core::switch::on(SWITCH));
+    *KEPT
 }
 
 /// Reads a `T` of the context.
@@ -695,6 +782,8 @@ mod transfer;
 use transfer::{Asking, Queries, Uploads};
 #[path = "structures.rs"]
 mod structures;
+#[path = "mesh_rest.rs"]
+mod mesh_rest;
 #[path = "estimate.rs"]
 pub(crate) mod estimate;
 use estimate::{Estimate, Role};
@@ -741,6 +830,11 @@ impl Recorder {
             last_view: None,
             word_scratch: Vec::new(),
             too_long: false,
+            mesh: false,
+            units: 0,
+            cut: list_cut(),
+            counts_lists: counts_lists(),
+            keeps_constants: keeps_constants(),
         })
     }
 
@@ -802,8 +896,9 @@ impl Recorder {
     }
 
     /// The list, as long as one is open.
-    fn list(&self) -> ID3D12GraphicsCommandList7 {
-        self.open.as_ref().expect("a list is open").list.clone()
+    #[inline]
+    fn list(&self) -> Borrowed {
+        Borrowed::of(&self.open.as_ref().expect("a list is open").list, self.counts_lists)
     }
 
     /// Opens a list of ours: the next thing the engine's list has its queue do ([`super::submit::Order`]). `false`: there is none to be had.
@@ -812,6 +907,14 @@ impl Recorder {
     /// This and every other `unsafe` function here: the recorder's context is one of the engine's, and this is the thread that records
     /// into it.
     pub(crate) unsafe fn begin(&mut self) -> bool {
+        // SAFETY: the caller's.
+        let open = unsafe { self.begin_draw() };
+        self.rest();
+        open
+    }
+
+    /// The same for a draw, which may go on with the mesh pipeline that is in place ([`mesh_rest`]).
+    unsafe fn begin_draw(&mut self) -> bool {
         let r = self.shared();
         let list = self.block + block::LIST;
         let take = if self.compute_queue { r.engine.take_async } else { r.engine.take };
@@ -823,10 +926,14 @@ impl Recorder {
                     (self.loose, self.token) = (false, token);
                 }
                 if token == self.token || self.loose {
-                    return true;
+                    self.units += 1;
+                    if !self.is_long() {
+                        return true;
+                    }
+                } else {
+                    // (The engine closed its list without telling us: a way out we do not know.)
+                    r.why("a list of the engine's went before ours was ended");
                 }
-                // (The engine closed its list without telling us: a way out we do not know.)
-                r.why("a list of the engine's went before ours was ended");
                 self.end();
             }
             if get::<usize>(list) == 0 {
@@ -853,11 +960,12 @@ impl Recorder {
             }
         }
         self.worked = false;
+        self.units = 0;
         self.calls = 0;
         self.sets = Default::default();
         self.fixed = Fixed::default();
         self.vertices.clear();
-        self.state = 0;
+        (self.state, self.mesh) = (0, false);
         self.targets_of = None;
         self.beside.clear();
         // What is left of a piece or a block goes with its frame: some frames on it is another recorder's. (Each of the engine's: a copy shows what a
@@ -875,6 +983,12 @@ impl Recorder {
         true
     }
 
+    /// Whether the open list ends before what comes next ([`list_cut`]): not with a query open, which ends in the list it began in, and not while the
+    /// engine has no list the next one could run in front of.
+    fn is_long(&self) -> bool {
+        self.cut != 0 && self.units + self.tracker.counts.emitted as u32 + mesh_length() > self.cut && self.worked && !self.loose && self.asking.is_empty()
+    }
+
     /// The engine does something with its own list that ours need not end for; `closes`: it begins another one in the same segment. (The lists of a
     /// segment run one after the other, with nothing of others between.)
     pub(super) fn goes_on(&mut self, closes: bool) {
@@ -884,6 +998,7 @@ impl Recorder {
     /// Our list ends here, if one is open: it runs in front of the engine's list it was begun for.
     pub(crate) fn end(&mut self) {
         self.loose = false;
+        self.rest();
         let Some(mut open) = self.open.take() else { return };
         let r = self.shared();
         self.end_queries(&open.list);
@@ -1062,7 +1177,7 @@ impl Recorder {
     pub(crate) unsafe fn draw(&mut self, work: Work) {
         // SAFETY: the caller's, all the way down.
         unsafe {
-            if !self.begin() {
+            if !self.begin_draw() {
                 return;
             }
             let (bits, before) = self.raised(Pipe::Graphics);
@@ -1103,6 +1218,9 @@ impl Recorder {
             self.mark_draw();
             let role = self.role();
             let mut fixed = self.fixed_state(&list, made, work);
+            if role == Some(Role::MirrorSky) {
+                self.rest();
+            }
             if role == Some(Role::MirrorSky) && fixed.is_some() && self.light_mirror(&list) {
                 fixed = self.bind_targets(&list).ok().and_then(|()| self.fixed_state(&list, made, work));
             }
@@ -1116,10 +1234,10 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
-            if waits_for_windows(self.hashes()[2], work) {
+            if waits_for_windows(self.hashes()[2], work) || self.program.as_ref().is_some_and(|(_, program)| program.in_turn) {
                 self.tracker.memory();
             }
-            self.tracker.emit(&list);
+            self.emit_for_draw(&list, made);
             let counted = if listing::on() { listing::count(&list) } else { None };
             let mut drawn = true;
             let began = slow::begins();
@@ -1149,6 +1267,7 @@ impl Recorder {
                 self.tell_of_writes(Pipe::Graphics, made, &format!("{work:?}"));
             }
             self.worked = true;
+            self.units += if matches!(work, Work::Groups { .. } | Work::Indirect { kind: 3, .. }) { mesh_length() } else { DRAW } - 1;
             self.tally.draws += 1;
             if rr::makes() {
                 self.tell_of_rays(Pipe::Graphics);
@@ -1306,6 +1425,7 @@ impl Recorder {
                 self.tell_of_writes(pipe, made, &format!("{groups:?} {indirect:x?}"));
             }
             self.worked = true;
+            self.units += DRAW - 1;
             self.tally.dispatches += 1;
             if rr::makes() {
                 self.tell_of_rays(pipe);
@@ -1330,6 +1450,7 @@ impl Recorder {
         if let Some(clock) = clock::running()
             && let Some(open) = &mut self.open
         {
+            mesh_rest::take_off(self.r.mesh_rest.as_ref(), &open.list, &mut self.mesh, &mut self.state);
             let mut kind = DefaultHasher::new();
             let by_program = clock::wanted() > 1;
             (self.targets_of, by_program.then_some(self.object)).hash(&mut kind);
@@ -1350,7 +1471,9 @@ impl Recorder {
             r.why("arguments of the card's outside the space");
             return false;
         };
+        // (It copies them: not behind a mesh pipeline that must not stay.)
         if crash::on()
+            && !self.mesh
             && let Some(open) = &mut self.open
         {
             // SAFETY: the list being recorded and a live buffer.
@@ -1796,8 +1919,8 @@ impl Recorder {
         }
         // SAFETY: objects that live as long as the pipelines do; a list of ours.
         unsafe {
-            if self.state != state.as_raw() as usize {
-                self.state = state.as_raw() as usize;
+            if self.state != state.as_raw() as usize && !self.sets_later(made) {
+                (self.state, self.mesh) = (state.as_raw() as usize, false);
                 made.set(&list);
             }
             if self.sets[n].signature != signature.as_raw() as usize {
@@ -1829,6 +1952,7 @@ impl Recorder {
         }
         set.valid |= bit;
         set.values[param as usize] = value;
+        set.from[param as usize] = (0, 0);
         let handle = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value };
         // SAFETY: a parameter of the root signature in place, of this kind (the plan is made with it), and a value for it.
         unsafe {
@@ -2114,6 +2238,30 @@ impl Recorder {
         }
     }
 
+    /// How many bytes of constants an entry shows, as far as its record says (a view of constants has 64 KiB at the most).
+    unsafe fn constants_size(&mut self, n: usize, i: usize, entry: u32) -> u32 {
+        const MOST: u32 = 65536;
+        // SAFETY: the caller's: a record the engine wrote.
+        unsafe {
+            let record = self.cell(n, i, entry).record;
+            if record == 0 {
+                return MOST;
+            }
+            let says = Views::constants_at(record).map(|(_, size)| u64::from(size));
+            says.or_else(|| self.r.views.raw_bytes(record).map(|(_, bytes)| bytes)).map_or(MOST, |bytes| bytes.min(MOST.into()) as u32)
+        }
+    }
+
+    /// Whether an entry's address, once found, is the same until its table is put together anew: then the table's stamp. So it is in a table put together for
+    /// a draw where the entry is a record of that draw's own: its address stands in the cell, and what is copied for it serves the whole list. Not where
+    /// the entry is one of the engine's lasting records, alone or in a ready table: the engine may write those anew while they are bound, and says nothing of it.
+    #[inline]
+    fn lasts(&self, n: usize, i: usize, entry: u32) -> Option<u64> {
+        let t = &self.tables[n][i];
+        let own = t.run == NONE && t.stamp != 0 && t.cells.get(entry as usize).is_some_and(|c| c.known && c.va != 0);
+        own.then_some(t.stamp)
+    }
+
     /// The card's address of a copy of an entry's constants that begins on 256 bytes, made once a list, and their size. (Blocks of constants in
     /// the game's files begin on 16 bytes, which a card of a PC does not take as constants.) `None`: they are no constants, or have no memory.
     unsafe fn beside(&mut self, n: usize, i: usize, entry: u32) -> Option<(u64, u32)> {
@@ -2344,12 +2492,23 @@ impl Recorder {
                 self.set(list, n, param, Kind::Unordered, r.rays.pool());
             }
             for v in &stage.cbvs {
-                let va = match roots.table_at(v.slot) {
+                self.tally.constants += 1;
+                let place = roots.table_at(v.slot).filter(|_| self.keeps_constants);
+                // (Another table, list or signature: another stamp, or nothing valid.)
+                if let Some(i) = place
+                    && let Some(stamp) = self.lasts(n, i, v.entry)
+                    && self.sets[n].valid & 1 << v.param != 0
+                    && self.sets[n].from[v.param as usize] == (stamp, v.entry)
+                {
+                    self.tally.constants_kept += 1;
+                    continue;
+                }
+                let (va, copied) = match roots.table_at(v.slot) {
                     Some(i) => match self.bytes_of(n, i, v.entry) {
-                        va if va % 256 == 0 => va,
-                        _ => self.beside(n, i, v.entry).map_or(0, |(va, _)| va),
+                        va if va % 256 == 0 => (va, None),
+                        _ => self.beside(n, i, v.entry).map_or((0, None), |(va, size)| (va, Some(size))),
                     },
-                    None => 0,
+                    None => (0, None),
                 };
                 if va == 0 {
                     let c = roots.table_at(v.slot).map(|i| self.cell(n, i, v.entry)).filter(|c| c.record != 0);
@@ -2359,7 +2518,23 @@ impl Recorder {
                         r.why_of("a program's constants that are nowhere", || format!("entry {} of table {}: {:?} says {}", v.entry, v.slot, c.map(|c| (c.slot, c.short)), r.of_record(c.map_or(0, |c| c.record))));
                     }
                 }
+                if v.bounded {
+                    let size = match roots.table_at(v.slot) {
+                        Some(i) if va != 0 => copied.unwrap_or_else(|| self.constants_size(n, i, v.entry)),
+                        _ => 0,
+                    };
+                    let (va, size) = if size == 0 { (nothing, 256) } else { (va, size) };
+                    let slot = self.ring_slots(1);
+                    r.views.copied(slot, va, size);
+                    self.set(list, n, v.param, Kind::Views, r.views.card(slot).ptr);
+                    continue;
+                }
                 self.set(list, n, v.param, Kind::Constants, if va == 0 { nothing } else { va });
+                if va != 0
+                    && let Some(stamp) = place.and_then(|i| self.lasts(n, i, v.entry))
+                {
+                    self.sets[n].from[v.param as usize] = (stamp, v.entry);
+                }
             }
             for (all, (first, count), values, kind) in
                 [(&stage.root_srvs, roots.shader, shader, Kind::Shader), (&stage.root_uavs, roots.unordered, unordered, Kind::Unordered)]

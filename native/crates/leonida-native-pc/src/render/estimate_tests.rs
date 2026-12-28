@@ -19,7 +19,7 @@ const RESOLVES_BY_NUMBER: &str = "RWTexture2D<uint> o : register(u0, space2);
 const MISSES: &str = "RWTexture2D<float3> o : register(u0, space2);
     [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { o[p] = 1; }";
 const AIR: &str = "RWTexture3D<float3> o : register(u0, space2);
-    [numthreads(8, 8, 8)] void main(uint3 p : SV_DispatchThreadID) { o[p] = 100; }";
+    [numthreads(8, 8, 8)] void main(uint3 p : SV_DispatchThreadID) { o[p] = p.x == 1 ? asfloat(0x7f800000) : p.x == 2 ? asfloat(0x7fc00000) : 100; }";
 const NOTHING: &str = "[numthreads(1, 1, 1)] void main() {}";
 /// Draws nothing, but has the picture it reads.
 const DRAWS_NOTHING: &str = "Texture2D<float4> colours : register(t0, space2);
@@ -104,9 +104,9 @@ impl Room {
             }
             d.rec.first_use(object, [0xffff; 3], i != FAR);
         }
-        // The bytes of two places' light.
+        // The bytes of two places' light, behind one that is not shown: they begin 8 bytes past a multiple of 16.
         let bytes = api::buffer(RESULTS + 0x8000, 4096);
-        put(d.record(60), records::of_object(true, Name::of(bytes), Some(&[39, 1, 0, 0, 28, 0, 0, 0, 1, 0]), 0).unwrap());
+        put(d.record(60), records::of_object(true, Name::of(bytes), Some(&[39, 1, 14, 0, 28, 0, 0, 0, 1, 0]), 0).unwrap());
         // SAFETY: as above.
         unsafe { d.r.views.record(60, d.record(60) as u64) };
 
@@ -152,6 +152,11 @@ impl Room {
 
     /// The light's bits, and the picture `of`, at a texel in the middle.
     fn shows(&mut self, of: usize) -> (u32, [f32; 3], [f32; 3]) {
+        self.shows_at(of, 4)
+    }
+
+    /// The same at column `x`.
+    fn shows_at(&mut self, of: usize, x: usize) -> (u32, [f32; 3], [f32; 3]) {
         self.d.bind(0, 8, self.d.record(40 + 2 * of as u32));
         for p in &self.pictures[..FAR] {
             self.d.rec.texture_barrier([3, 6], *p, [u32::MAX, 0, 0, 0, 0, 0]);
@@ -161,7 +166,7 @@ impl Room {
         for p in &self.pictures[..FAR] {
             self.d.rec.texture_barrier([6, 3], *p, [u32::MAX, 0, 0, 0, 0, 0]);
         }
-        let at = &all[16 * (4 * 8 + 4)..];
+        let at = &all[16 * (4 * 8 + x)..];
         let three = |i: usize| std::array::from_fn(|c| f32::from_bits(at[i + c]));
         (at[0], three(4), three(8))
     }
@@ -278,6 +283,10 @@ fn what_rays_would_find_is_estimated() {
     assert!((light[0] / light[1] - 2.0).abs() < 0.1 && (light[1] / light[2] - 2.0).abs() < 0.1, "{light:?}");
     // The air scatters no more than the light around, which is 1.2 bright.
     assert!(air[0] > 0.5 && air[0] < 1.5, "{air:?}");
+    // Air that scatters without end is as bright as the rest, not no number; what was none is nothing.
+    let endless = room.shows_at(KEPT, 1).2;
+    assert!(endless.iter().zip(air).all(|(a, b)| (a - b).abs() < 0.02), "{endless:?} for {air:?}");
+    assert_eq!(room.shows_at(KEPT, 2).2, [0.0; 3]);
     assert_eq!(room.shows(REFLECTED).1, [0.0; 3]);
     // Two places' light was measured: three times the light around at least.
     let half = |v: u32| {
@@ -285,12 +294,13 @@ fn what_rays_would_find_is_estimated() {
         (1.0 + (v & 1023) as f32 / 1024.0) * ((v >> 10) as f32 - 15.0).exp2()
     };
     room.run(4, 2);
-    let measured = room.d.memory(RESULTS + 0x8000, 14 * 3);
+    let measured = room.d.memory(RESULTS + 0x8000, 14 * 4);
     let want = 2.0 * 0.8 * 3.0 * 3.544_907_7;
-    for at in [0, 14] {
+    for at in [14, 28] {
         assert!((half(measured[at]) / want - 1.0).abs() < 0.01 && (half(measured[at] >> 16) / want - 0.5).abs() < 0.01, "{:x?}", &measured[at..at + 2]);
     }
-    assert_eq!(measured[28..], [0; 14], "a third nobody measured");
+    assert_eq!((&measured[..14], &measured[42..]), (&[0; 14][..], &[0; 14][..]), "places the view does not show");
+    assert!([14, 28].iter().all(|at| measured[at + 1] >> 16 == 0 && measured[at + 2..at + 14] == [0; 12]), "{measured:x?}");
 
     // Half of the light around in the air, and more light with another share.
     choose(Wanted { share: 0.4, air: 0.5, ..USUAL });

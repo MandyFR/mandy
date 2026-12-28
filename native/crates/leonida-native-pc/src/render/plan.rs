@@ -58,12 +58,14 @@ pub struct RootView {
     pub param: u32,
 }
 
-/// The constant view at an entry of a table, as a root constant view.
+/// The constant view at an entry of a table, as a root constant view, or (`bounded`) as a table of its own with that one view: a card reads past
+/// the end of the former wherever it is told to, and gives nought past the end of the latter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TableCbv {
     pub slot: u8,
     pub entry: u32,
     pub param: u32,
+    pub bounded: bool,
 }
 
 /// The raw buffer at an entry of a table, as a root shader view: the address on 16 bytes, the rest as two bits of the word

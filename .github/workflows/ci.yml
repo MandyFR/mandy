@@ -43,6 +43,9 @@ jobs:
       - name: Test PR guardrail cache classification
         run: node --test .github/tests/pr-guardrails-cache.test.cjs
 
+      - name: Test the comment guard
+        run: node --test .github/tests/anti-malware-comments.test.cjs
+
       - name: Validate locales JSON files
         run: |
           if [ -d locales ]; then

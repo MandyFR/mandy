@@ -132,6 +132,12 @@ pub(super) fn ours() -> bool {
     ACTIVE.load(Relaxed) && !BY_STREAMLINE.load(Relaxed) && GIVEN.load(Relaxed) & OURS != 0
 }
 
+/// `LEONIDA_NATIVE_LEAD=always`: ticks wait by our own reckoning too where nobody makes pictures between the engine's ([`lead`]).
+fn always() -> bool {
+    static ALWAYS: OnceLock<bool> = OnceLock::new();
+    *ALWAYS.get_or_init(|| std::env::var("LEONIDA_NATIVE_LEAD").is_ok_and(|v| v.trim().eq_ignore_ascii_case("always")))
+}
+
 fn mode(value: Option<f64>) -> u8 {
     match value {
         None => ON,
@@ -171,7 +177,7 @@ fn api() -> Option<Way> {
     static BOTH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("LEONIDA_REFLEX_WITH_XEFG").is_ok_and(|v| v.trim() == "1"));
     let intels = crate::classic::xefg::presents() && !*BOTH;
     let wanted = if intels { OFF } else { WANTED.load(Relaxed) };
-    let wanted = waited(meant(wanted, streamline::needs_reflex()), GENERATES.load(Relaxed));
+    let wanted = waited(meant(wanted, streamline::needs_reflex()), GENERATES.load(Relaxed) || always());
     if GIVEN.load(Acquire) != wanted {
         give(wanted);
     }

@@ -796,7 +796,7 @@ impl Shared {
             Pixel::Of(p) => stages.push((p.stage, &p.bindings)),
             Pixel::MaskAlone => stages.push((Stage::Quad, &QUAD_MASK_BINDINGS)),
         }
-        let rootsig::Signature { bytes, plan } = rootsig::build(&stages, inputs).map_err(|e| self.wrong(&programs, e))?;
+        let rootsig::Signature { bytes, plan } = rootsig::build(&stages, inputs, constants_end(of.compute)).map_err(|e| self.wrong(&programs, e))?;
         let mut name = compiled::name(compiled::name(NAMELESS, &key(of, quad)), &bytes);
         let thinner = plain_raster(of);
         if thinner {
@@ -1037,6 +1037,50 @@ fn plain_raster(p: &Pipeline) -> bool {
     });
     let conservative = p.graphics.as_ref().is_some_and(|g| g.rasterizer.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF);
     p.mesh.is_some() && conservative && asked.unwrap_or_else(|| card::radeon() == Some(Radeon::Rdna3) && !crate::panels::on_wine())
+}
+
+/// Compute programs that work out where in their constants they read, before they know whether they will want it: `select(there is one, its number,
+/// the bits of a number with a point)`. The console's view has an end, and past it lies nought. A root constant view has none on a PC, and what is
+/// read lies up to 4 GiB behind it, where a Radeon can lose the device over it. (origin: NOTICE.md)
+const ANYWHERE: [u64; 19] = [
+    0x1d44_a723_bdeb_bf27,
+    0x20b7_8ee1_2ecd_b57d,
+    0x240c_b516_c1af_0bc3,
+    0x31d7_0320_7b51_549a,
+    0x5dc3_b259_8662_2949,
+    0x6f22_5b64_1c5b_0708,
+    0x922e_1d0e_e1e1_9a85,
+    0xab54_55fc_6abb_804f,
+    0xabd7_a221_0689_8c66,
+    0xb4b0_4272_3270_7598,
+    0xbad0_1f53_f532_48e5,
+    0xbe6c_e5d8_49d5_1127,
+    0xc6a4_ca48_4a40_cc64,
+    0xcbf9_b65f_2249_ba96,
+    0xce79_e9eb_a7ae_0348,
+    0xd7db_5773_1ada_919b,
+    0xf133_e35e_fed2_a48a,
+    0xfa0b_d10a_35bf_ef3c,
+    0xfd6e_1cbe_c58e_93a9,
+];
+
+/// Whether the constants the compute program reads at places it works out come through a table, where they have an end ([`rootsig::build`]).
+/// `LEONIDA_NATIVE_CONSTANTS_END`: `0` nobody's, `1` those of [`ANYWHERE`], `all` every program's; without it `1` on AMD's cards. (The signature is
+/// another one then, so the pipeline has another name on disk.)
+fn constants_end(compute: Option<u64>) -> bool {
+    static SWITCH: OnceLock<Option<String>> = OnceLock::new();
+    let asked = SWITCH.get_or_init(|| std::env::var("LEONIDA_NATIVE_CONSTANTS_END").ok());
+    ends(asked.as_deref(), card::radeon().is_some(), compute)
+}
+
+fn ends(asked: Option<&str>, amd: bool, compute: Option<u64>) -> bool {
+    let known = compute.is_some_and(|hash| ANYWHERE.contains(&hash));
+    match asked.map(str::trim) {
+        Some("0") => false,
+        Some("1") => known,
+        Some("all") => true,
+        _ => amd && known,
+    }
 }
 
 /// By name, for a message.
@@ -1657,6 +1701,35 @@ pub(crate) mod tests {
             assert_eq!(said(), [plain, false, false], "{card:?}");
         }
         card::TEST_RADEON.set(None);
+    }
+
+    #[test]
+    fn constants_have_an_end_on_amds_cards_in_the_programs_that_read_anywhere() {
+        let (known, other) = (Some(ANYWHERE[0]), Some(1));
+        let said = |asked, amd| [known, other, None].map(|compute| ends(asked, amd, compute));
+        assert_eq!(said(None, false), [false; 3], "no card of AMD's");
+        assert_eq!(said(None, true), [true, false, false]);
+        for amd in [false, true] {
+            assert_eq!([said(Some("0"), amd), said(Some(" 1 "), amd), said(Some("all"), amd)], [[false; 3], [true, false, false], [true; 3]]);
+        }
+        assert!(ANYWHERE.is_sorted_by(|a, b| a < b));
+        assert!(!constants_end(known), "no renderer's card");
+        for kind in [Radeon::Rdna2, Radeon::Rdna3, Radeon::Later] {
+            card::TEST_RADEON.set(Some(kind));
+            assert!(constants_end(known) && !constants_end(other), "{kind:?}");
+        }
+        card::TEST_RADEON.set(None);
+    }
+
+    /// The pack says of every one of these that it works places out, in constants out of a table.
+    #[test]
+    #[ignore = "needs the pack of the game's programs"]
+    fn the_programs_that_read_anywhere_say_so() {
+        let pack = Pack::open(&super::super::pack::tests::real()).unwrap();
+        let says = |hash| pack.find(hash, Stage::Compute).is_some_and(|p| p.bindings.cbvs.iter().any(|c| c.anywhere));
+        let all = pack.programs().filter(|&(hash, stage)| stage == Stage::Compute && says(hash)).count();
+        println!("{all} compute programs of the pack read constants of a table at places they work out");
+        assert_eq!(ANYWHERE.into_iter().filter(|&hash| !says(hash)).map(|h| format!("{h:016x}")).collect::<Vec<_>>(), Vec::<String>::new());
     }
 
     #[test]

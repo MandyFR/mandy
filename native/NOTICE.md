@@ -93,8 +93,12 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
 - **Room for every recording job, a thread that waits for its turn at a queue** (`leonida-native-pc` `engine/phase_room.rs`, `engine/queue_put.rs`,
   and `engine/mapped.rs` for their tests): Clancy 2.1 (GPL-3.0-or-later), by way of Hustler AMD (`6c78810`, GPL-3.0-or-later).
 - **One thread at a time for an animated object** (`leonida-native-pc` `engine/bones.rs`): Hustler AMD (its development branch, 27 December 2026, GPL-3.0-or-later).
+- **The memory of a card inside a processor** (`leonida-native-pc` `render/card.rs`, `memory_for`): Hustler AMD (`5378dc8`, GPL-3.0-or-later).
 - **A texture that moves before it is filled** (`leonida-native-pc` `render/files_card.rs`): pyrodonkey's Hustler-AMD, by way of Hustler AMD (`2bc16e9`,
   GPL-3.0-or-later).
+- **Plants thrown up in a field drawn one after the other on an RX 7000** (`leonida-native-pc` `render/programs.rs`): Coroq (`020ea0c9`, GPL-3.0-or-later).
+- **Constants with an end on AMD's cards** (`leonida-native-pc` `render/pipelines.rs`, `bindings.rs`, `rootsig.rs`, `recorder.rs`): the 19 programs were found by pyrodonkey
+  (Hustler-AMD `7a36721`), the view in the root address's place is Hustler AMD's (`a34a4c4`, GPL-3.0-or-later).
 - **More than sixteen lights in a tile of the shadows** (`leonida_native_shader` `emit/by_hash.rs`, `UNCOUNTED`): r3d, Fidelity pull request 10, by way of
   RYUKI 3.0.0 and Hustler AMD (`6c78810`, GPL-3.0-or-later).
 - **Both words of a ballot on cards with waves of 64** (`leonida_native_shader` `emit/bitcode/opt/both_words.rs`): pyrodonkey's Hustler-AMD (`3f038a6`,
@@ -1402,3 +1406,30 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 `crates/leonida-native-pc/src/render/reflex.rs` (`Way::Listener`, `follows_limit`), and `latency.rs` and `pcl.rs` of `leonida-core`, which both engines share
 
 - After larp-more-better (its `crates/larp-gpu/src/reflex.rs` of 26 December 2026, GPL-3.0-or-later), and the format in NVIDIA's `pclstats.h`.
+
+`crates/leonida-native-pc/src/render/files_card.rs` (`room_in_heaps`)
+
+- From Yotikz (Kosko4578, `760fa01`, GPL-3.0-or-later): what is free in our own heaps is no reason to stream less.
+
+`crates/leonida-native-pc/src/engine/bvh_pool.rs` (`corners`, `size_small`)
+
+- From recompdev/tequila (`f98d88b1`, after Ememas07's `ff6eb5b0`, GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/render/pool.rs` (`take`), `decode.rs` (`FAMILY`)
+
+- From recompdev/tequila (`d2ef39c6`, `b3739cd6`, GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/render/files_spares.rs`
+
+- From Yotikz (Kosko4578, `0eab4e1`, `spares.rs`, GPL-3.0-or-later).
+- **What a card short of memory keeps in reserve, and what goes beside it** (`leonida-native-pc` `render/space.rs`, `card.rs`): Tequila (`05539adb`, `b78fddeb`, up to
+  `7a1051a2`, GPL-3.0-or-later): buffers beside a card of 8 GB, a smaller reserve there, a margin before the card counts as well off again, and the first heaps ahead.
+
+`crates/leonida-native-pc/src/render/screen_generated.rs`, `screen.rs` (`Front::of`), `generate.rs` (`Copies::like`, `Copies::copy_to`)
+
+- From recompdev/tequila (`f804bb17`, `ca3dfe5e`, GPL-3.0-or-later): generated pictures on a queue that computes, beside the next frame, and
+  presented without the window's lock.
+`../crates/leonida-game/src/tune.rs`, `../launcher/src-tauri/src/pcsetup.rs` (`check_microcode`)
+
+- After Suspect 3.0.1 (DKSus17, `eb76851`, GPL-3.0): settings measured in the game and the player's own as the way back; which Intel processors need
+  their microcode corrected.

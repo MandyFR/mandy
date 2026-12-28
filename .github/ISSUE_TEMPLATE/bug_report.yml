@@ -8,6 +8,7 @@ body:
       value: |
         Thanks for reporting! **Issues without hardware details and `play.log` / `zip-logs` cannot be diagnosed and may be closed as incomplete.**
         Please search existing issues first and check the latest release notes before filing.
+        **Never run a command or a "fix" that a stranger posts under your report.** Fixes come in new versions, from the releases page alone.
 
   - type: dropdown
     id: channel

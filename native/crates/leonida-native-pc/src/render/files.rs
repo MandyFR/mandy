@@ -1089,6 +1089,11 @@ impl Files {
         self.card.memory()
     }
 
+    /// Of those nobody has, the bytes the next textures can go into ([`Card::room_in_heaps`]).
+    pub(super) fn room_in_heaps(&self) -> u64 {
+        self.card.room_in_heaps()
+    }
+
     /// Of that, textures nobody has any more, which stay while there is room ([`Files::trim`]).
     pub(super) fn kept_for_later(&self) -> u64 {
         self.books().store.kept_bytes

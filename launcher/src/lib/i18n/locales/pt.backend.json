@@ -66,6 +66,8 @@
   "{ram} GB RAM": "{ram} GB de RAM",
   "{ram} GB RAM · {free} GB free": "{ram} GB de RAM · {free} GB livres",
   "{ram} GB RAM · {swap} GB swap": "{ram} GB RAM · {swap} GB swap",
+  "Microcode {version}": "Microcódigo {version}",
+  "This processor is one of Intel's 13th and 14th generation that can become unstable until it is corrected, and a game that closes by itself is a usual sign. The correction is in a BIOS update of the motherboard's or PC's maker.": "Este processador é um dos Intel de 13.ª e 14.ª geração que podem ficar instáveis até serem corrigidos, e um jogo que fecha sozinho é um sinal comum. A correção vem numa atualização da BIOS do fabricante da placa-mãe ou do PC.",
   "Two channels (the motherboard's manual says which slots)": "Dois canais (o manual da placa-mãe diz quais slots)",
   "Choose a name of 1 to 40 characters.": "Escolha um nome de 1 a 40 caracteres.",
   "There is already a profile of that name.": "Já existe um perfil com esse nome.",

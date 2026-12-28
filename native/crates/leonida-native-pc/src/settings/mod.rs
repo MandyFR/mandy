@@ -1038,6 +1038,11 @@ extern "system" fn apply(manager: usize, block: *mut u8, flag: u32) -> u64 {
 
 /// Something waits for the engine to hear of it.
 static CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a change is still to be handed to the engine.
+pub(crate) fn changes() -> bool {
+    CHANGED.load(Acquire)
+}
 static ASKED: AtomicUsize = AtomicUsize::new(0);
 /// So much memory of the card's may be in pictures the engine gave up for the change before when it hears of the next: a change may have it make
 /// all of them anew, and there is not room for many sets of them.
@@ -1182,6 +1187,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
             engine::shapes::fit(base, w, h)?;
             if engine::budget::wide() {
                 engine::wide_interface::install(base)?;
+                // (What F3 shows stands at the left end of the game's interface, which is the screen's now.)
+                leonida_native_menu::hud::interface_to_the_edges();
                 // (A mod may have its own there. The map works without it.)
                 if let Err(why) = engine::map_cursor::install(base, engine::budget::interface_size(w, h)) {
                     tracing::warn!("{why}");

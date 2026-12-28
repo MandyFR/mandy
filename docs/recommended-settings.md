@@ -51,6 +51,28 @@ textures two levels down under 7 GB, Series X from 11 GB; also the console profi
 this table. Both put the console's bound at 11 GB
 (`SERIES_X_FROM_MB`): Series S under it, Series X from it.
 
+## Measured in the game
+
+**Measure**, in the same review in F1 (both engines), has the game try a few settings by itself for some three to four
+minutes while the player stands still (`crates/leonida-game/src/tune.rs`, whose tests play it on made-up PCs):
+
+- Tried are the upscaling mode, the object detail distance, the global illumination and the sun's shadows, each only
+  where the run can change it at once: on Radeon cards, where a frame reset in play waits for the next start, that is the
+  object detail distance alone. Ray tracing is never turned off, the light of its rays never put at its lowest, and Ultra
+  performance never proposed.
+- The aim is 60 of the game's own frames a second, or the player's frame-rate cap where that is lower. Below it the best
+  picture that reaches it is proposed; with room to spare, a finer picture that still holds it. Frame generation is named
+  where the aim stays out of reach, and never turned on.
+- The player's own settings are measured again after every two others, and what is proposed is measured twice more. A
+  measure in which shaders were made or the scene changed does not count. More frames that come less evenly, and a gain
+  under a tenth that does not reach the aim, are not proposed.
+- Nothing tried is written to a file. The answer shows the figures, and only **Apply** changes something; **Undo** then
+  brings back what was before the last **Apply**, of a measuring or of the table.
+- The settings menu's key, a menu, a cutscene or another window in front end it. Between two measures the player takes a
+  tiny step, or the game's idle camera would come after half a minute.
+
+`LEONIDA_TUNE=0` leaves it out.
+
 ## `leonida recommend`
 
 ```text

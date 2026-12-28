@@ -191,6 +191,7 @@ mod fgcap;
 mod fgclock;
 mod longsession;
 mod lostbefore;
+pub mod measured;
 mod low_commit;
 pub use low_commit::ask as ask_memory_warning;
 #[cfg(windows)]

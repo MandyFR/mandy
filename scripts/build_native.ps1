@@ -58,7 +58,8 @@ if (-not $Check) {
         $env:CARGO_TARGET_DIR = $TargetDir
         $env:LEONIDA_NATIVE_BUILD_ID = (& git -C $repo rev-parse --short=12 HEAD).Trim()
         # (No line tables: nobody of the players has a use for them, and they cost gigabytes on this drive.)
-        $env:CARGO_PROFILE_RELEASE_DEBUG = 'false'
+        # (LEONIDA_NATIVE_NAMES=1: functions keep their names and lines, for a profile.)
+        $env:CARGO_PROFILE_RELEASE_DEBUG = if ($env:LEONIDA_NATIVE_NAMES -eq '1') { 'line-tables-only' } else { 'false' }
         # (Its target is named, so that build scripts and macros do not count; and in all three kinds of build, for the functions' names go by it.)
         & cargo build --release --locked --target x86_64-pc-windows-msvc -p leonida-native
         if ($LASTEXITCODE -ne 0) { throw 'the build failed' }

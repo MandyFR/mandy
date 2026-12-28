@@ -192,7 +192,7 @@ impl Pack {
         Ok(Self { map: Arc::new(map), programs, others: None, raw: None, more: None, is_raw: false, file: path.to_owned(), damaged: AtomicBool::new(false) })
     }
 
-    /// With the programs of `file` as the raw forms of its own ([`raw_of`]), if it is there: `leonida.exe` makes one for players who want raw
+    /// With the programs of `file` as the raw forms of its own ([`raw_of`]), if it is there: [`super::rr`]'s `made` has it made for players who want raw
     /// reflections. Without them it is the same pack.
     pub(crate) fn with_raw(self, file: &Path) -> Self {
         if !file.is_file() {

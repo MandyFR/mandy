@@ -51,6 +51,7 @@ mod view;
 pub use controls::Functions;
 pub use does::{given, has_trainer, lacking, turn_off, variables};
 pub use menu::{Act, Menu, Mouse};
+pub use recommend::Measuring;
 pub use picture::{Painted, Painter, shade, trainer_picture};
 
 /// How large the picture is on the screen, where that is known: the menu and the counter take the same room there whatever the picture's own size is.
@@ -104,4 +105,10 @@ pub trait Engine: Send {
     fn has_dlss(&self) -> bool;
     /// This run has the settings of the smaller console.
     fn small_console(&self) -> bool;
+    /// Whether the settings could be measured in the game now, but for the menu; if so, the frames a second it is held to.
+    fn can_measure(&self) -> Option<Option<f64>> {
+        None
+    }
+    /// Measures them, and says it to [`Menu::measured`].
+    fn measure(&self, _run: Measuring) {}
 }

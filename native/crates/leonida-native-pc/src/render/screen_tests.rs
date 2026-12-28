@@ -262,7 +262,7 @@ fn a_window_whose_old_buffers_somebody_holds_shows_new_ones() {
     };
     let state = || {
         let s = lock(&screen.0);
-        (s.chain.as_ref().map(|c| (c._lies.is_some(), c.size, c.presents.get())), s.whys.clone())
+        (s.chain.as_ref().map(|c| (c._lies.is_some(), c.size, c.told.presents.load(std::sync::atomic::Ordering::Relaxed))), s.whys.clone())
     };
     show();
     assert_eq!(state(), (Some((false, [64, 32], 5)), Default::default()));
@@ -691,6 +691,7 @@ fn a_library_makes_pictures_between_those_of_a_window() {
     let shown = frames::with_generated();
     let s = lock(&screen.0);
     println!("{} of the engine's, {} made, {shown:?} shown in the last second; {:?}", s.shown, s.generated.made(), s.whys);
+    assert_eq!(s.beside.is_some(), super::generated::made_beside(generate::stands().1), "made beside the engine's next frame");
     // The first of all and the first after the menu have nothing before them.
     assert_eq!((s.shown, s.generated.made()), (40, 28 * u64::from(each)), "{:?}", s.whys);
     assert!(s.whys.is_empty(), "{:?}", s.whys);

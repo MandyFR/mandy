@@ -2233,6 +2233,58 @@ fn direct_a_guest_whose_own_street_goes_on_says_so() {
     forget_able();
 }
 
+/// Host and guests say where their stories stand; a guest's at another mission is known to the host, and a word in another
+/// player's name is not taken. Nothing is said while this game does not know its own.
+#[test]
+fn direct_a_guest_whose_story_stands_elsewhere_is_known_to_the_host() {
+    use menyoo_mp_proto::story_at::StoryAtPacket;
+    let (_shut, host, secret) = Shut::direct();
+    forget_stories();
+    let mut alike = Pal::comes(FRIEND, host, Some(secret.clone()));
+    let mut ahead = Pal::comes(OTHER, host, Some(secret));
+    assert!(until(&mut [&mut alike, &mut ahead], |p| p[0].hears_us() && p[1].hears_us() && there().len() == 2));
+    let said = |pal: &Pal| pal.heard.iter().filter_map(|(_, p)| StoryAtPacket::decode(p)).collect::<Vec<_>>();
+    go(&mut [&mut alike, &mut ahead], 300);
+    assert_eq!(said(&alike), []);
+    leonida_story_is_at(0x10);
+    alike.send(Way::Straight(host), &StoryAtPacket { peer_id: FRIEND, mission: 0x10 }.encode());
+    alike.send(Way::Straight(host), &StoryAtPacket { peer_id: 77, mission: 0x99 }.encode());
+    go(&mut [&mut alike, &mut ahead], 300);
+    assert!(!leonida_another_story(), "all at one mission so far");
+    let peer_id = COOP_RUNTIME.lock().unwrap().local_peer_id;
+    for pal in [&alike, &ahead] {
+        let said = said(pal);
+        assert!(!said.is_empty() && said.iter().all(|one| *one == StoryAtPacket { peer_id, mission: 0x10 }), "{said:?}");
+    }
+    ahead.send(Way::Straight(host), &StoryAtPacket { peer_id: OTHER, mission: 0x30 }.encode());
+    go(&mut [&mut alike, &mut ahead], 300);
+    assert!(leonida_another_story());
+    forget_stories();
+    assert!(!leonida_another_story());
+}
+
+/// This engine as a guest: the host's word counts, and it stays as it was when they met.
+#[test]
+fn direct_a_guest_knows_that_the_hosts_story_stands_elsewhere() {
+    use menyoo_mp_proto::story_at::StoryAtPacket;
+    let _shut = Shut::new();
+    forget_stories();
+    let mut host = Pal::hosts(FRIEND, wrong());
+    leonida_carry(Some(wrong()));
+    join_lobby(&host.here().to_string(), OURS).expect("join");
+    host.to = us().0;
+    assert!(until(&mut [&mut host], |p| p[0].hears_us() && there() == [FRIEND]));
+    let us = us().0;
+    leonida_story_is_at(0x30);
+    host.send(Way::Straight(us), &StoryAtPacket { peer_id: FRIEND, mission: 0x10 }.encode());
+    go(&mut [&mut host], 300);
+    assert!(leonida_another_story());
+    host.send(Way::Straight(us), &StoryAtPacket { peer_id: FRIEND, mission: 0x30 }.encode());
+    go(&mut [&mut host], 300);
+    assert!(leonida_another_story(), "a mission later it is still another story");
+    forget_stories();
+}
+
 /// What goes through the relay in a session of eight whose guests are all behind it, while the host's street is as full as it
 /// gets. A relay passes on 1,200 packets a second of each, and drops all that come after them in that second.
 #[test]
