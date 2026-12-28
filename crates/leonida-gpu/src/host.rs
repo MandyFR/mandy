@@ -17529,6 +17529,27 @@ pub(crate) fn on_wine() -> bool {
     })
 }
 
+/// Whether that is Wine on a Mac: its ntdll says what system it runs on.
+/// (After WinMac's `wine_darwin`: docs/credits.md.)
+pub(crate) fn on_mac() -> bool {
+    use std::ffi::{CStr, c_char};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    type HostVersion = unsafe extern "C" fn(*mut *const c_char, *mut *const c_char);
+    static MAC: OnceLock<bool> = OnceLock::new();
+    // SAFETY: a plain lookup in ntdll, always loaded; Wine's function (cdecl)
+    // sets both pointers to strings that stay: the system's name and release.
+    *MAC.get_or_init(|| unsafe {
+        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+        let Some(host) = GetProcAddress(ntdll, c"wine_get_host_version".as_ptr().cast()) else {
+            return false;
+        };
+        let host: HostVersion = std::mem::transmute(host);
+        let (mut system, mut release) = (std::ptr::null(), std::ptr::null());
+        host(&mut system, &mut release);
+        !system.is_null() && CStr::from_ptr(system) == c"Darwin"
+    })
+}
+
 /// The Lua mods' checked read of title memory (`leonida.memory`): false
 /// where a page of the range is not readable.
 fn lua_read(address: usize, out: &mut [u8]) -> bool {

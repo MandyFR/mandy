@@ -49,6 +49,8 @@ pub enum Os {
     Proton,
     /// Proton on a Steam Deck (its `SteamDeck=1`).
     SteamDeck,
+    /// Wine on a Mac, whose card D3DMetal gives as an AMD one of no known model.
+    Mac,
 }
 
 impl Os {
@@ -58,6 +60,7 @@ impl Os {
             Self::Windows11 => "Windows 11",
             Self::Proton => "Linux (Wine/Proton)",
             Self::SteamDeck => "Steam Deck",
+            Self::Mac => "macOS",
         }
     }
 }
@@ -120,6 +123,9 @@ fn ram_bytes() -> u64 {
 
 #[cfg(windows)]
 fn os() -> Os {
+    if crate::host::on_mac() {
+        return Os::Mac;
+    }
     if crate::host::on_wine() {
         let deck = std::env::var("SteamDeck").is_ok_and(|v| v.trim() == "1");
         return if deck { Os::SteamDeck } else { Os::Proton };

@@ -110,11 +110,13 @@ fn mode(part: f32) -> &'static str {
 }
 
 /// What makes the picture now.
-fn making(made: &Made, runs: &Runs) -> Making {
+fn making(made: &Made, runs: &Runs, mac: bool) -> Making {
     static SUPER: OnceLock<[u16; 4]> = OnceLock::new();
     static GENERATED: OnceLock<[u16; 4]> = OnceLock::new();
     static AMD: OnceLock<[u16; 4]> = OnceLock::new();
     let up = match made.upscaler.map(|(name, _)| name) {
+        // (It is Apple's that answers for it there: docs/macos.md.)
+        Some("DLSS") if mac => Up::Other("MetalFX"),
         Some("DLSS") => Up::Dlss(dlss(&SUPER, "nvngx_dlss.dll"), runs.newer_model),
         Some("FSR") => Up::Fsr(library("amd_fidelityfx_upscaler_dx12.dll", &AMD)),
         Some(name) => Up::Other(name),
@@ -122,6 +124,7 @@ fn making(made: &Made, runs: &Runs) -> Making {
     };
     let running = match (runs.each, runs.by) {
         (0, _) => FgRun::Off,
+        (each, "DLSS") if mac => FgRun::Other("MetalFX", each + 1),
         (each, "DLSS") => FgRun::Dlss(each + 1, dlss(&GENERATED, "nvngx_dlssg.dll")),
         (_, "FSR") => FgRun::Fsr(Tech { family: "FSR", version: None }),
         (each, name) => FgRun::Other(name, each + 1),
@@ -226,7 +229,7 @@ impl Shown {
             return Some(None);
         }
         let (made, runs) = (render::figures::made(picture), render::figures::runs());
-        let (per, making) = (runs.each + 1, making(&made, &runs));
+        let (per, making) = (runs.each + 1, making(&made, &runs, super::on_mac()));
         let shaders_left = self.numbers.waiting;
         let painted = if self.level == Level::Pill {
             painter.pill(&PillData { fps, per, making, shaders_left }, picture)
@@ -292,15 +295,17 @@ mod tests {
     fn the_picture_is_named_as_it_is_made() {
         let mut made = Made { output: [2560, 1440], upscaler: Some(("DLSS", [1706, 960])), ..Default::default() };
         let of = |made: &Made, runs: &Runs| {
-            let m = making(made, runs);
+            let m = making(made, runs, false);
             (m.tags(|key| key).into_iter().map(|(text, _)| text).collect::<Vec<_>>(), m.mode, m.reconstruction)
         };
         // (The library is not loaded here: the family alone.)
         assert_eq!(of(&made, &runs()), (vec!["DLSS".to_owned()], Some("menu.choice.quality"), None));
         assert_eq!(of(&made, &Runs { newer_model: true, each: 1, asked: 1, ..runs() }).0, ["DLSS 4.5", "FG 2x"]);
         // Each generator has its own name.
-        let by = |by| making(&made, &Runs { each: 2, asked: 2, by, ..runs() }).fg.running.name();
+        let by = |by| making(&made, &Runs { each: 2, asked: 2, by, ..runs() }, false).fg.running.name();
         assert_eq!(["DLSS", "FSR", "MVFG", "DittoSR", "XeFG"].map(|name| by(name).unwrap()), ["DLSS FG 3x", "FSR FG", "MVFG FG 3x", "DittoSR FG 3x", "XeFG FG 3x"]);
+        let on_a_mac = making(&made, &Runs { newer_model: true, each: 1, asked: 1, ..runs() }, true);
+        assert_eq!((on_a_mac.up.name(), on_a_mac.fg.running.name()), (Some("MetalFX".to_owned()), Some("MetalFX FG 2x".to_owned())));
         made.reconstruction = State::Not("no rays".into());
         assert_eq!(of(&made, &runs()).2, Some(false));
         (made.upscaler, made.reconstruction) = (None, State::Off);

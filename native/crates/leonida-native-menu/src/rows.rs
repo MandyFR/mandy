@@ -1,7 +1,7 @@
 //! The pages and their rows: the usual engine's, whatever this one does with them.
 use std::collections::BTreeSet;
 
-use leonida_game::settings::{Page, SETTINGS};
+use leonida_game::settings::{self as usual_settings, OnMac, Page, SETTINGS};
 
 use crate::does::{self, Does};
 use crate::usual::{CONTROLS, FOLDS, IN_CONSOLE_ROW, LAYOUT, STARTS, UNTESTED, untested_tab};
@@ -149,9 +149,22 @@ pub(crate) fn kept_by(fold: usize) -> Vec<Item> {
     keys.iter().filter_map(|key| Item::of(key)).chain(of_untested).collect()
 }
 
-/// The pages, with the rows of what is `open` under what opens them. `hidden`: an option has no row as the others stand.
-pub(crate) fn tabs(open: &BTreeSet<usize>, hidden: impl Fn(usize) -> bool) -> Vec<Tab> {
-    let shown = |item: &Item| !matches!(item, Item::Opt(o) if hidden(*o));
+/// The start options of NVIDIA's own: the models of its files, and who shows the pictures they generate.
+const OF_NVIDIA: [&str; 4] = ["dlss_preset", "rr_preset", "fg_backend", "mfg_unlocker"];
+
+/// Whether a Mac has the row: not one for NVIDIA's cards alone, nor one this engine has nothing for, as no other engine runs there. (A row that opens others is
+/// there with one of them.)
+pub(crate) fn on_a_mac(item: Item) -> bool {
+    match item {
+        Item::Opt(o) if usual_settings::on_a_mac(SETTINGS[o].key) == OnMac::Nothing => false,
+        Item::Start(i) if OF_NVIDIA.contains(&STARTS[i].key) => false,
+        _ => item.is_there(),
+    }
+}
+
+/// The pages, with the rows of what is `open` under what opens them. `hidden`: a row is not there as the others stand.
+pub(crate) fn tabs(open: &BTreeSet<usize>, hidden: impl Fn(Item) -> bool) -> Vec<Tab> {
+    let shown = |item: &Item| matches!(item, Item::Fold(_)) || !hidden(*item);
     let mut tabs: Vec<Tab> = Vec::with_capacity(LAYOUT.len() + 1);
     for (name, sections) in LAYOUT {
         let of = |(title, keys): &(&'static str, &[&str])| {

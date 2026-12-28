@@ -130,7 +130,7 @@ fn idle(menu: &Menu, item: Item) -> Option<String> {
     };
     let needs = |name: &str| Some(i18n::format("look.idle.needs", &[&name]));
     if OF_DLSS.contains(&key.as_str()) {
-        return if menu.value("upscaler") == Some(1.0) { None } else { needs("DLSS") };
+        return if menu.value("upscaler") == Some(1.0) { None } else { needs(crate::choices::dlss()) };
     }
     let other = NEEDS.iter().find(|(row, _)| *row == key).and_then(|(_, other)| Item::of(other))?;
     if is_off(menu, other) { needs(&label(menu, other)) } else { None }

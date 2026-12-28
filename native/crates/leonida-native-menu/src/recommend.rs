@@ -243,6 +243,23 @@ mod tests {
         Hardware { gpu: gpu.into(), vendor, vram_mb, ram_gb: 32, threads: 16, os: Os::Windows11, display: None }
     }
 
+    /// D3DMetal calls every Mac's card "AMD Compatibility Mode", which is none of the cards the table knows.
+    #[test]
+    fn a_mac_is_offered_what_was_measured_on_one() {
+        let _one = crate::tests::one();
+        let at = Folder::new("recommend-mac");
+        std::fs::write(at.0.join("settings.ini"), "resolution = 3840x2160\nupscaler_mode = quality\nframe_generation = 4x\n").unwrap();
+        let heard = Heard::on_a_mac((3456, 2234));
+        let mut menu = Menu::new(&at.0, at.0.join("controls.ini"), Box::new(heard.clone()));
+        menu.open();
+        menu.review(&Hardware { os: Os::Mac, ..pc("AMD Compatibility Mode", Vendor::Amd, 28753) });
+        let review = menu.place.review.as_ref().unwrap();
+        let lines: Vec<_> = review.changes.iter().map(|c| (c.line.key, c.line.value)).collect();
+        assert_eq!(lines, [("resolution", "2560x1440"), ("upscaler", "dlss"), ("upscaler_mode", "performance")], "what the player generates stays");
+        assert!(review.advice.is_empty() && !review.pc.contains("AMD"), "{}", review.pc);
+        Menu::new(&at.0, at.0.join("controls.ini"), Box::new(Heard::default()));
+    }
+
     #[test]
     fn it_is_offered_and_taken_only_on_a_yes() {
         let _one = crate::tests::one();

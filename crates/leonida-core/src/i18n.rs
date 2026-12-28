@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::fmt::Display;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub const LANGUAGE: &str = "LEONIDA_LANGUAGE";
 
@@ -24,6 +24,10 @@ include!(concat!(env!("OUT_DIR"), "/locales.rs"));
 
 const UNSET: usize = usize::MAX;
 static SELECTED: AtomicUsize = AtomicUsize::new(UNSET);
+/// The texts are for a Mac ([`for_a_mac`]).
+static MAC: AtomicBool = AtomicBool::new(false);
+/// What ends the key of a text that is another one on a Mac.
+const OF_A_MAC: &str = ".mac";
 
 fn find_index(tag: &str) -> Option<usize> {
     let tag = tag.trim().split(['.', '@']).next().unwrap_or_default();
@@ -137,21 +141,33 @@ pub fn language() -> &'static str {
     current_catalog().tag
 }
 
+/// Whether the game runs on a Mac: a text that has another one there (its key
+/// and `.mac`) is that one from now on.
+pub fn for_a_mac(yes: bool) {
+    MAC.store(yes, Ordering::Release);
+}
+
+/// What [`for_a_mac`] was told last.
+pub fn is_for_a_mac() -> bool {
+    MAC.load(Ordering::Acquire)
+}
+
 pub fn lookup(key: &str) -> Option<&'static str> {
-    lookup_in(current_catalog(), key)
+    lookup_in(current_catalog(), key, is_for_a_mac())
 }
 
 /// [`text`] in the language `tag` names, whatever the one shown; `None` where there is no such language.
 pub fn text_of(tag: &str, key: &str) -> Option<&'static str> {
-    lookup_in(&CATALOGS[find_index(tag)?], key)
+    lookup_in(&CATALOGS[find_index(tag)?], key, is_for_a_mac())
 }
 
 pub fn text(key: &str) -> &str {
     lookup(key).unwrap_or(key)
 }
 
-fn lookup_in(selected: &'static Catalog, key: &str) -> Option<&'static str> {
-    selected.message(key).or_else(|| CATALOGS[ENGLISH].message(key))
+fn lookup_in(selected: &'static Catalog, key: &str, mac: bool) -> Option<&'static str> {
+    let of = |key: &str| selected.message(key).or_else(|| CATALOGS[ENGLISH].message(key));
+    if mac { of(&format!("{key}{OF_A_MAC}")).or_else(|| of(key)) } else { of(key) }
 }
 
 fn format_template(mut message: &str, args: &[&dyn Display]) -> String {
@@ -239,6 +255,28 @@ mod tests {
         // Each language has one of the two.
         for catalog in CATALOGS {
             assert!(matches!(catalog.message("cards.decimal"), Some("." | ",")), "{}", catalog.tag);
+        }
+    }
+
+    /// A Mac has a text of its own where there is one, and each such text is
+    /// another way to say one there is, with no more to fill in.
+    #[test]
+    fn a_mac_has_the_texts_made_for_it_and_the_others_for_the_rest() {
+        let french = &CATALOGS[find_index("fr").unwrap()];
+        let of = |key, mac| lookup_in(french, key, mac).unwrap();
+        assert!(of("recommend.row.label", true).contains("Mac") && of("recommend.row.label", false).contains("PC"));
+        assert_eq!(of("menu.choice.off", true), of("menu.choice.off", false));
+        assert_eq!(lookup_in(french, "no.such.key", true), None);
+        let of_macs: Vec<_> = CATALOGS[ENGLISH].messages.iter().filter_map(|(key, text)| Some((key.strip_suffix(OF_A_MAC)?, text))).collect();
+        assert!(!of_macs.is_empty());
+        for (key, text) in of_macs {
+            let usual = CATALOGS[ENGLISH].message(key).unwrap_or_else(|| panic!("{key} is no text"));
+            assert!(placeholders(text).is_subset(&placeholders(usual)), "{key}");
+        }
+        for (key, text) in CATALOGS.iter().flat_map(|c| c.messages).filter(|(key, _)| key.ends_with(OF_A_MAC)) {
+            for word in ["NVIDIA", "DLSS", "XeSS", "FSR", "RTX", "Radeon", "Windows", "G-SYNC"] {
+                assert!(!text.contains(word), "{key}: {text}");
+            }
         }
     }
 

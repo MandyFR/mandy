@@ -297,6 +297,32 @@ const fn heap_for(vram_mb: u64) -> u32 {
     if vram_mb <= 8 * 1024 { 1024 } else { 2048 }
 }
 
+/// What was measured to go well on a Mac, and what its first start begins with
+/// (`tools/macos/mandy.sh`, docs/macos.md). Its card has no name to go by:
+/// D3DMetal gives those of all Macs the same. The console is left to the
+/// player, as one Mac alone was measured.
+fn for_a_mac(hw: &Hardware) -> Proposal {
+    let line = |key, value, guard| Line {
+        place: Place::Settings,
+        key,
+        value,
+        guard,
+        why: "recommend.why.on_a_mac",
+        source: "measured on an M4 Max of 32 cores (docs/macos.md)",
+    };
+    Proposal {
+        family: family(hw),
+        tier: tier(hw.vram_mb),
+        lines: vec![
+            line("resolution", "2560x1440", Guard::Always),
+            line("upscaler", "dlss", Guard::Always),
+            line("upscaler_mode", "performance", Guard::Always),
+            line("frame_generation", "2x", Guard::Is("default")),
+        ],
+        advice: Vec::new(),
+    }
+}
+
 /// The table: this PC to its recommended settings. `heap` is NVIDIA's shader
 /// heap as read (`None`: not read; `Some(None)`: the driver's default).
 /// `optiscaler_generates`: OptiScaler next to `leonida.exe` makes frames by
@@ -309,6 +335,9 @@ const fn heap_for(vram_mb: u64) -> u32 {
 pub fn propose(hw: &Hardware, heap: Option<Option<u32>>, optiscaler_generates: bool) -> Proposal {
     use Guard::{AboveMb, Always, Is};
     use Place::{Menu, Settings};
+    if hw.os == Os::Mac {
+        return for_a_mac(hw);
+    }
     let line = |place, key, value, guard, why, source| Line {
         place,
         key,
@@ -576,12 +605,16 @@ fn same_value(place: Place, key: &str, a: &str, b: &str) -> bool {
 /// This PC in one line: "NVIDIA GeForce RTX 4070, 12 GB · 32 GB RAM · 16 threads · Windows 11 · 2560x1440 144 Hz".
 pub fn hardware_line(hw: &Hardware) -> String {
     let mut parts = Vec::new();
-    let gpu = if hw.gpu.is_empty() {
+    // (Of a Mac's card D3DMetal says neither its name nor memory of its own.)
+    let mac = hw.os == Os::Mac;
+    let gpu = if mac {
+        "Mac"
+    } else if hw.gpu.is_empty() {
         "?"
     } else {
         hw.gpu.as_str()
     };
-    parts.push(if hw.vram_mb > 0 {
+    parts.push(if hw.vram_mb > 0 && !mac {
         format!("{gpu}, {} GB", (hw.vram_mb + 512) >> 10)
     } else {
         gpu.to_owned()
@@ -1742,6 +1775,21 @@ mod tests {
     /// guard holds: a stream budget above the card's share, 4K on a small
     /// card, frame generation left at its default, ultra global illumination
     /// on an RX 9000.
+    /// D3DMetal calls the card of every Mac "AMD Compatibility Mode", which is
+    /// none the table knows: without this it was told it has no ray tracing.
+    #[test]
+    fn a_mac_is_offered_what_was_measured_on_one() {
+        let mut mac = pc("AMD Compatibility Mode", Vendor::Amd, 28753);
+        mac.os = Os::Mac;
+        let p = propose(&mac, None, false);
+        assert!(p.advice.is_empty());
+        assert_eq!(value(&p, "upscaler_mode"), Some("performance"));
+        assert!(p.lines.iter().all(|l| l.place == Place::Settings && leonida_game::settings::on_a_mac(l.key).has(l.value)));
+        let set = |_: Place, key: &str| if key == "frame_generation" { "4x" } else { "" }.to_owned();
+        assert!(changes(&p, &set).iter().all(|c| c.line.key != "frame_generation"), "what the player generates stays");
+        assert!(hardware_line(&mac).starts_with("Mac \u{b7} 32 GB RAM") && !hardware_line(&mac).contains("AMD"));
+    }
+
     #[test]
     fn changes_are_what_differs_and_guards_hold() {
         let p = propose(&pc("NVIDIA GeForce RTX 3070", Vendor::Nvidia, 8192), None, false);

@@ -26,6 +26,21 @@ mod host {
             !module.is_null() && windows_sys::Win32::System::LibraryLoader::GetProcAddress(module, c"wine_get_version".as_ptr().cast()).is_some()
         }
     }
+
+    /// (After WinMac's `wine_darwin`: docs/credits.md.)
+    pub(crate) fn on_mac() -> bool {
+        use std::ffi::{CStr, c_char};
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        type HostVersion = unsafe extern "C" fn(*mut *const c_char, *mut *const c_char);
+        // SAFETY: a plain lookup in ntdll, always loaded; Wine's function (cdecl) sets both pointers to strings that stay: the system's name and release.
+        unsafe {
+            let Some(host) = GetProcAddress(GetModuleHandleA(c"ntdll.dll".as_ptr().cast()), c"wine_get_host_version".as_ptr().cast()) else { return false };
+            let host: HostVersion = std::mem::transmute(host);
+            let (mut system, mut release) = (std::ptr::null(), std::ptr::null());
+            host(&mut system, &mut release);
+            !system.is_null() && CStr::from_ptr(system) == c"Darwin"
+        }
+    }
 }
 /// The same. The usual engine notes the cards before a frame generation tool can give one as another; this engine loads no such tool, and a card is what
 /// Windows says it is.

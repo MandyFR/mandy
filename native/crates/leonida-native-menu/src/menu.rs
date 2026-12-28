@@ -192,6 +192,7 @@ impl Menu {
             Some(tag) => i18n::set_language(Some(tag)),
             None => i18n::initialize(None),
         }
+        i18n::for_a_mac(self.engine.on_mac());
         leonida_menu::i18n::set_host(i18n::lookup);
         leonida_menu::i18n::set_host_language(i18n::language);
     }
@@ -267,7 +268,7 @@ impl Menu {
         let steps = |key, values: &[u8], usual| Choices::percents(values, self.style_of(key, values, usual), usual);
         Some(match item {
             Item::Opt(o) => {
-                let mac = self.engine.on_mac().then(|| self.engine.screen()).flatten();
+                let mac = self.engine.on_mac().then(|| self.engine.screen());
                 choices::of_option(&SETTINGS[o], self.picks[o], self.default_of(o), mac)
             }
             Item::Start(i) if STARTS[i].key == "graphics_preset" => Choices::switch(self.is_fast(), Some(false)),
@@ -353,10 +354,12 @@ impl Menu {
     }
 
     pub(crate) fn tabs(&self) -> Vec<Tab> {
-        rows::tabs(&self.place.open, |o| match SETTINGS[o].key {
+        let mac = self.engine.on_mac();
+        rows::tabs(&self.place.open, |item| match item {
+            _ if mac && !rows::on_a_mac(item) => true,
             // (The screen's refreshes a frame lasts count only while the frame rate has no limit of the game's.)
-            "sync_interval" => self.value("frame_rate") != Some(0.0),
-            "sharp_at_speed" => !self.engine.large_card(),
+            Item::Opt(o) if SETTINGS[o].key == "sync_interval" => self.value("frame_rate") != Some(0.0),
+            Item::Opt(o) if SETTINGS[o].key == "sharp_at_speed" => !self.engine.large_card(),
             _ => false,
         })
     }

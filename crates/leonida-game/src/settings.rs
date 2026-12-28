@@ -808,6 +808,55 @@ pub const PS5_PRO_KEPT_BY_TITLE: &[(&str, &str)] = &[
     ("vrs_enabled", "off"),
 ];
 
+/// What a Mac has of an option (docs/macos.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnMac {
+    All,
+    /// These of its choices, by their texts.
+    Only(&'static [&'static str]),
+    /// None of it: it is not shown there.
+    Nothing,
+}
+
+impl OnMac {
+    /// Whether a Mac has the choice of that text. (An option can always be left at `default`.)
+    pub fn has(self, text: &str) -> bool {
+        match self {
+            OnMac::All => true,
+            OnMac::Only(texts) => text == "default" || texts.contains(&text),
+            OnMac::Nothing => text == "default",
+        }
+    }
+}
+
+/// The options a Mac has not, or not all of: they need NVIDIA's driver, files
+/// their makers have for Windows alone, or Windows itself. The menu (F1) and the
+/// launcher leave them out there. "dlss" is Apple's MetalFX, which goes by that
+/// name in D3DMetal, and `dlss_rr` its denoiser: both were seen at work.
+pub const ON_A_MAC: &[(&str, OnMac)] = &[
+    ("upscaler", OnMac::Only(&["off", "dlss"])),
+    ("frame_warp", OnMac::Nothing),
+    ("frame_warp_reach", OnMac::Nothing),
+    ("neural_rendering", OnMac::Nothing),
+    ("neural_intensity", OnMac::Nothing),
+    ("neural_tone", OnMac::Nothing),
+    ("neural_structure", OnMac::Nothing),
+    ("neural_skin", OnMac::Nothing),
+    ("neural_style", OnMac::Nothing),
+    ("neural_level", OnMac::Nothing),
+    ("neural_scale", OnMac::Nothing),
+    ("neural_local_tone", OnMac::Nothing),
+    ("neural_auto_mask", OnMac::Nothing),
+    ("frame_generator", OnMac::Only(&["dlss", "mvfg"])),
+    ("reflex", OnMac::Nothing),
+    ("nvapi_cvv", OnMac::Nothing),
+];
+
+/// What a Mac has of the option of that key.
+pub fn on_a_mac(key: &str) -> OnMac {
+    ON_A_MAC.iter().find(|(of, _)| *of == key).map_or(OnMac::All, |&(_, has)| has)
+}
+
 /// The current key of a renamed option's old key; none for any other key.
 pub fn renamed_key(key: &str) -> Option<&'static str> {
     RENAMED_KEYS.iter().find(|(old, _)| *old == key).map(|&(_, new)| new)
@@ -1947,6 +1996,39 @@ mod ps5_pro_tests {
             let kept = PS5_PRO_KEPT_BY_TITLE.iter().any(|(k, _)| *k == key);
             assert_eq!(saved, kept || same.contains(&key), "{key}");
         }
+    }
+}
+
+#[cfg(test)]
+mod mac_tests {
+    use super::*;
+
+    #[test]
+    fn what_a_mac_has_names_options_and_choices_that_are_there_once() {
+        for (n, &(key, has)) in ON_A_MAC.iter().enumerate() {
+            let s = SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key} is no option"));
+            assert!(ON_A_MAC[..n].iter().all(|(k, _)| *k != key), "{key} twice");
+            if let OnMac::Only(texts) = has {
+                assert!(!texts.is_empty() && texts.len() < s.choices.len(), "{key}");
+                assert!(texts.iter().all(|text| s.choices.iter().any(|c| c.text == *text)), "{key}: {texts:?}");
+            }
+            assert_ne!(has, OnMac::All, "{key}: said of every option that is not here");
+        }
+    }
+
+    #[test]
+    fn what_needs_a_card_of_nvidias_is_not_for_a_mac() {
+        for key in ["reflex", "frame_warp", "neural_rendering", "neural_style", "nvapi_cvv"] {
+            assert_eq!(on_a_mac(key), OnMac::Nothing, "{key}");
+            assert!(!on_a_mac(key).has("on"));
+        }
+        assert!(on_a_mac("upscaler").has("dlss"), "MetalFX goes by that name");
+        assert!(on_a_mac("dlss_rr").has("on"), "MetalFX takes the grain out of traced light too");
+        assert!(!on_a_mac("upscaler").has("xess"));
+        assert!(on_a_mac("frame_generator").has("mvfg"));
+        assert!(on_a_mac("color_saturation").has("0.5") && on_a_mac("no such option").has("on"));
+        // Whatever a Mac has not of it, an option can be left alone.
+        assert!(["upscaler", "reflex"].iter().all(|key| on_a_mac(key).has("default")));
     }
 }
 

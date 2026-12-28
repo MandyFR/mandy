@@ -27,6 +27,10 @@ pub(crate) struct Heard(Arc<Mutex<Vec<String>>>, Mac);
 type Mac = Option<(u32, u32)>;
 
 impl Heard {
+    pub(crate) fn on_a_mac(screen: (u32, u32)) -> Heard {
+        Heard(Arc::default(), Some(screen))
+    }
+
     fn write(&self, what: String) {
         self.0.lock().unwrap().push(what);
     }
@@ -298,6 +302,72 @@ fn a_mac_is_offered_pictures_of_its_screens_shape() {
     let [settings, ..] = files(&at);
     assert!(settings.contains("resolution = 2304x1440"), "{settings}");
     assert!(crate::given(&settings, "", None).contains(&("resolution", "2304x1440")));
+}
+
+/// What needs NVIDIA's driver, or a file its maker has for Windows alone, has no row on a Mac, and DLSS goes by the name of what it is there: MetalFX.
+#[test]
+fn a_mac_has_its_own_rows_and_words() {
+    let _one = one();
+    let screen = Some((3456, 2234));
+    let option = |key: &str| Item::Opt(Menu::option(key).unwrap());
+    let start = |key: &str| Item::Start(STARTS.iter().position(|s| s.key == key).unwrap());
+    let of_a_pc = [option("reflex"), option("frame_warp"), option("neural_rendering"), option("neural_skin"), option("nvapi_cvv"), start("dlss_preset"), start("rr_preset"), start("fg_backend"), start("mfg_unlocker"), Item::Own(Own::Heap)];
+    let of_both = [option("upscaler"), option("frame_generation"), option("color_grain"), start("vsync"), Item::Own(Own::Recommend)];
+    let names = |menu: &Menu, key: &str| menu.choices(option(key)).unwrap().list.into_iter().map(|c| c.name).collect::<Vec<_>>();
+    for mac in [None, screen] {
+        let at = Folder::new("mac-rows");
+        let (mut menu, _) = menu_on(&at, "", mac);
+        i18n::set_language(Some("en"));
+        let rows = every_row(&mut menu);
+        assert!(of_both.iter().all(|item| rows.contains(item)));
+        assert!(of_a_pc.iter().all(|item| rows.contains(item) == mac.is_none()), "{mac:?}");
+        // (Nor is one there that says "not yet": no other engine runs on a Mac.)
+        assert_eq!(rows.iter().all(|item| item.is_there() || matches!(item, Item::Fold(_))), mac.is_some());
+        assert!(menu.tabs().iter().flat_map(|tab| &tab.sections).all(|s| !s.items.is_empty()));
+        if mac.is_none() {
+            assert_eq!(names(&menu, "upscaler"), ["Off", "DLSS", "FSR", "DittoSR", "XeSS"]);
+            assert!(names(&menu, "frame_generator").contains(&"XeFG".to_owned()));
+        } else {
+            assert_eq!(names(&menu, "upscaler"), ["Off", "MetalFX"]);
+            assert_eq!(names(&menu, "frame_generator"), ["MetalFX", "MVFG"]);
+            assert_eq!(menu.choices(option("frame_generator")).unwrap().shown(), "MVFG", "what it takes by itself");
+        }
+        go(&mut menu, option("upscaler"));
+        let about = menu.view(Live::default(), None).detail.unwrap().text;
+        assert_eq!((about.contains("MetalFX"), about.contains("NVIDIA")), (mac.is_some(), mac.is_none()), "{about}");
+    }
+    // One of the player's own that a Mac has not is shown, as what stands in the file.
+    let at = Folder::new("mac-own");
+    let (menu, _) = menu_on(&at, "upscaler = fsr\n", screen);
+    i18n::set_language(Some("en"));
+    assert_eq!((names(&menu, "upscaler"), menu.choices(option("upscaler")).unwrap().shown().to_owned()), (vec!["Off".into(), "MetalFX".into(), "FSR".into()], "FSR".to_owned()));
+    menu_on(&at, "", None);
+}
+
+/// No text of a row a Mac has speaks of another maker's cards or of Windows. (That those made for a Mac do not in the other languages is a test of theirs.)
+#[test]
+fn the_words_on_a_mac_are_for_a_mac() {
+    let _one = one();
+    let at = Folder::new("mac-words");
+    let (mut menu, _) = menu_on(&at, "", Some((3456, 2234)));
+    i18n::set_language(Some("en"));
+    let rows = every_row(&mut menu);
+    let mut wrong = Vec::new();
+    for item in rows {
+        go(&mut menu, item);
+        let view = menu.view(Live::default(), None);
+        let detail = view.detail.unwrap();
+        let headings = view.entries.iter().filter_map(|e| if let Entry::Group(name, _) = e { Some(name) } else { None });
+        for text in [&detail.title, &detail.text].into_iter().chain(headings) {
+            if ["NVIDIA", "DLSS", "XeSS", "FSR", "RTX", "Radeon", "GeForce", "Windows", "G-SYNC", "Your PC", "your PC", "this PC"].iter().any(|word| text.contains(word)) {
+                wrong.push(format!("{item:?}: {text}"));
+            }
+        }
+    }
+    wrong.sort();
+    wrong.dedup();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    menu_on(&at, "", None);
 }
 
 #[test]
