@@ -571,7 +571,7 @@ mod tests {
     use crate::render::textures::{DEPTH, Shape, TARGET, Textures, UNORDERED};
 
     fn texture(textures: &Textures, mips: u32, slices: u32, format: u32, flags: u32) -> Arc<Tex> {
-        Arc::new(textures.make(Shape { dimension: 3, width: 64, height: 64, depth: slices, mips, format, samples: 1, flags }).expect("a texture"))
+        Arc::new(textures.make(Shape { dimension: 3, width: 64, height: 64, depth: slices, mips, format, samples: 1, flags }, false).expect("a texture"))
     }
 
     #[test]

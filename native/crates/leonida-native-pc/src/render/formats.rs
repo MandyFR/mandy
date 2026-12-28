@@ -9,15 +9,40 @@
 //!   one; the game has none with these.
 //! * **Formats a card may read and not draw to** ([`STAND_INS`]; NVIDIA's cards). The engine has full-screen targets in them, and a texture
 //!   of a format the card does not draw to cannot be made at all. Another format with the same channels, no less exact, stands in.
+//!
+//! And one kind is to be had and does harm on a Mac: **whole numbers of 8 and 16 bits that programs change by atomics** ([`narrow`]).
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 /// What stands in for a target: every value of the 4-bit and the shared-exponent format is one of the other's, a 5-bit one within 1/510.
-const STAND_INS: [(DXGI_FORMAT, DXGI_FORMAT); 3] = [
+const STAND_INS: [(DXGI_FORMAT, DXGI_FORMAT); 5] = [
     (DXGI_FORMAT_B5G5R5A1_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM),
     (DXGI_FORMAT_B4G4R4A4_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM),
     (DXGI_FORMAT_R9G9B9E5_SHAREDEXP, DXGI_FORMAT_R16G16B16A16_FLOAT),
+    (DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT),
+    (DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R32_UINT),
 ];
+
+/// Whole numbers narrower than an atomic. The title marks tiles of a picture of bytes by atomics of 32 bits (which have hair in them). D3DMetal has such
+/// an atomic go to four bytes for each texel, however few it has: most marks are lost, and what lies behind the picture is written over
+/// (`docs/macos.md`). Textures that the title's processor reads in place keep their format (`textures.rs`): nothing draws to those, and no atomics
+/// change them.
+fn narrow(format: DXGI_FORMAT) -> bool {
+    matches!(format, DXGI_FORMAT_R16_UINT | DXGI_FORMAT_R8_UINT)
+}
+
+/// Whether another format has to stand in for a target of this one of [`STAND_INS`], or a texture programs write.
+pub(super) fn refused(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+    if narrow(format) {
+        return crate::panels::on_mac();
+    }
+    // The engine draws to such a texture or writes it from a compute program, the same texture both ways.
+    let both = D3D12_FORMAT_SUPPORT1_RENDER_TARGET | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
+    // SAFETY: a question into a structure of ours, of its size.
+    let asked = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut support).cast(), size_of_val(&support) as u32) };
+    asked.is_err() || support.Support1 & both != both
+}
 
 /// The formats of one card.
 #[derive(Clone, Copy, Debug)]
@@ -28,16 +53,7 @@ pub struct Formats {
 
 impl Formats {
     pub fn of(device: &ID3D12Device) -> Self {
-        // The engine draws to such a texture or writes it from a compute program, the same texture both ways.
-        let both = D3D12_FORMAT_SUPPORT1_RENDER_TARGET | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
-        Self {
-            needed: STAND_INS.map(|(format, _)| {
-                let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
-                // SAFETY: a question into a structure of ours, of its size.
-                let asked = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut support).cast(), size_of_val(&support) as u32) };
-                asked.is_err() || support.Support1 & both != both
-            }),
-        }
+        Self { needed: STAND_INS.map(|(format, _)| refused(device, format)) }
     }
 
     /// The format of a target or of a texture compute programs write, for the engine's `format`.
@@ -63,12 +79,15 @@ mod tests {
 
     #[test]
     fn a_format_the_card_does_not_have_gets_its_stand_in() {
-        let (refusing, taking) = (Formats { needed: [true; 3] }, Formats { needed: [false; 3] });
+        let (refusing, taking) = (Formats { needed: [true; 5] }, Formats { needed: [false; 5] });
         assert_eq!(refusing.target(DXGI_FORMAT_B5G5R5A1_UNORM), DXGI_FORMAT_R8G8B8A8_UNORM);
         assert_eq!(refusing.target(DXGI_FORMAT_R9G9B9E5_SHAREDEXP), DXGI_FORMAT_R16G16B16A16_FLOAT);
         assert_eq!(taking.target(DXGI_FORMAT_B4G4R4A4_UNORM), DXGI_FORMAT_B4G4R4A4_UNORM);
-        for f in [DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R8_UINT] {
+        for f in [DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R8_UNORM] {
             assert_eq!((refusing.target(f), plain(f)), (f, f));
+        }
+        for f in [DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R8_UINT] {
+            assert_eq!([refusing.target(f), taking.target(f), plain(f)], [DXGI_FORMAT_R32_UINT, f, f]);
         }
         assert_eq!([118, 119, 120].map(|f| plain(DXGI_FORMAT(f)).0), [20, 21, 22]);
         assert_eq!(refusing.target(DXGI_FORMAT(118)), DXGI_FORMAT_D32_FLOAT_S8X24_UINT);

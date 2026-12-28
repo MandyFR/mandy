@@ -41,8 +41,11 @@ const DEPTH_FORMATS: [(u32, u32); 4] = [(20, 19), (40, 39), (45, 44), (55, 53)];
 const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 /// Formats the title writes as whole numbers and reads as another family (written, read).
 const CASTS: [(u32, u32); 1] = [(42, 67)];
-/// Formats some cards do not both render to and let shaders write, and what stands in.
-const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
+/// Formats some cards do not both render to and let shaders write, or a Mac's programs write past (the last two), and what stands in
+/// (`formats.rs`, which has the same ones for pipelines).
+const STAND_INS: [(u32, u32); 5] = [(86, 28), (115, 28), (67, 10), (57, 42), (62, 42)];
+/// `D3D12_TEXTURE_LAYOUT_ROW_MAJOR`, and the console's own word for it: how the title lays out what its processor reads in place.
+const PLAIN: [u32; 2] = [1, 0x100];
 
 /// The title's description of a texture, read out of `D3D12_RESOURCE_DESC`'s words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,7 +234,8 @@ impl Tex {
         if f == self.format && !typeless(f) || self.casts.contains(&f) {
             return Some(f);
         }
-        if STAND_INS.iter().any(|&(of, by)| of == f && by == self.format) {
+        // (The title has textures of 32-bit whole numbers of its own, and none of those shows as narrower ones.)
+        if STAND_INS.iter().any(|&(of, by)| of == f && by == self.format && (by != 42 || pc_format(self.title.format) == of)) {
             return Some(self.format);
         }
         // A typeless texture shows as any of its family.
@@ -408,7 +412,7 @@ impl Tex {
 /// What the card says of formats, asked once.
 struct Cards {
     /// Of [`STAND_INS`]: whether the other one is needed.
-    stand_in: [bool; 3],
+    stand_in: [bool; STAND_INS.len()],
     device: ID3D12Device10,
 }
 
@@ -476,13 +480,7 @@ pub(crate) struct Counts {
 
 impl Textures {
     pub(crate) fn new(device: &ID3D12Device) -> Result<Textures, String> {
-        let stand_in = STAND_INS.map(|(f, _)| {
-            let mut s = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: DXGI_FORMAT(f as i32), ..Default::default() };
-            let both = D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0 | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
-            // SAFETY: a plain query into our own structure.
-            let r = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut s).cast(), size_of_val(&s) as u32) };
-            r.is_err() || s.Support1.0 & both != both
-        });
+        let stand_in = STAND_INS.map(|(f, _)| super::formats::refused(device, DXGI_FORMAT(f as i32)));
         Ok(Textures {
             cards: Cards { stand_in, device: device.cast().map_err(err("the device is no ID3D12Device10"))? },
             by_object: RwLock::default(),
@@ -518,8 +516,9 @@ impl Textures {
         let _ = self.room.set(make);
     }
 
-    /// The card's description of a title texture: format, castable formats, flags.
-    fn plan(&self, t: &Shape) -> (u32, Vec<u32>, u32) {
+    /// The card's description of a title texture: format, castable formats, flags. (`rows`: the title's processor reads it in place, texels as they
+    /// are; what stands in for narrow ones is wider.)
+    fn plan(&self, t: &Shape, rows: bool) -> (u32, Vec<u32>, u32) {
         let mut flags = t.flags;
         let mut format = pc_format(t.format);
         if flags & DEPTH != 0 {
@@ -533,6 +532,7 @@ impl Textures {
         if flags & (TARGET | UNORDERED) != 0
             && let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format)
             && self.cards.stand_in[i]
+            && !(rows && STAND_INS[i].1 == 42)
         {
             format = STAND_INS[i].1;
         }
@@ -547,9 +547,9 @@ impl Textures {
         (format, casts, flags)
     }
 
-    /// Makes a texture for a description.
-    pub(crate) fn make(&self, title: Shape) -> Result<Tex, String> {
-        let (format, mut casts, flags) = self.plan(&title);
+    /// Makes a texture for a description (`rows`: see [`Self::plan`]).
+    pub(crate) fn make(&self, title: Shape, rows: bool) -> Result<Tex, String> {
+        let (format, mut casts, flags) = self.plan(&title, rows);
         let desc = |format: u32, flags: u32| D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION(title.dimension as i32),
             Width: title.width,
@@ -626,8 +626,6 @@ impl Textures {
     /// Whether the title's processor reads the texture in place, and where: the title lays those out in plain rows (which begin on 256 bytes, as a
     /// copy's into a buffer do), and nothing else that the card writes.
     fn in_place(&self, t: &Tex, object: usize, words: &[u32; 14]) -> Option<InPlace> {
-        /// `D3D12_TEXTURE_LAYOUT_ROW_MAJOR`, and the console's own word for it.
-        const PLAIN: [u32; 2] = [1, 0x100];
         let simple = t.title.mips == 1 && t.title.depth <= 1 && t.title.samples == 1 && !t.depth() && family(t.format) == family(pc_format(t.title.format));
         if !PLAIN.contains(&words[11]) || !simple {
             return None;
@@ -666,7 +664,7 @@ impl Textures {
         if known.is_some() {
             return known;
         }
-        match self.make(shape) {
+        match self.make(shape, PLAIN.contains(&words[11])) {
             Ok(mut t) => {
                 (t.laid, t.in_place) = (words[11], self.in_place(&t, object, words));
                 let t = Arc::new(t);
@@ -926,6 +924,7 @@ pub(crate) fn as_desc<T, const N: usize>(words: &[u32; N]) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::pipelines::tests::compiled;
     use crate::render::testgpu::Gpu;
 
     thread_local! {
@@ -988,6 +987,124 @@ mod tests {
         assert_eq!([&c.made, &c.again].map(|n| n.load(Relaxed)), [3, 1]);
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    /// Programs of the title's mark tiles of a picture of bytes (which have hair in them) by atomics, and those are of 32 bits. D3DMetal has them go to
+    /// four bytes for each texel, however few it has: over whatever lies behind the picture. (On a PC no such atomic is defined, and none is tried.)
+    #[test]
+    fn atomics_into_narrow_texels_stay_in_their_texture() {
+        const SIZE: [u32; 2] = [320, 180];
+        const MARKS: &str = "RWTexture2D<uint> t : register(u0);
+            [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { uint was; if (p.y < 180) InterlockedOr(t[p], p.x & 1 ? 2 : 1, was); }";
+        const COUNTS: &str = "Texture2D<uint> t : register(t0); RWByteAddressBuffer o : register(u1);
+            [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { uint was; if (p.y < 180) o.InterlockedAdd(t[p] == (p.x & 1 ? 2 : 1) ? 0 : 4, 1, was); }";
+        let Some(gpu) = Gpu::get().filter(|_| crate::panels::on_mac()) else { return };
+        let (Some(marks), Some(counts)) = (compiled("cs_6_0", MARKS), compiled("cs_6_0", COUNTS)) else { return };
+        let all = Textures::new(&gpu.device).expect("textures");
+        // SAFETY: objects of our own, which live until the lists have run; views inside their heap; the witnesses are read where they are mapped.
+        unsafe {
+            let ranges = [(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0), (D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1)].map(|(kind, at)| D3D12_DESCRIPTOR_RANGE {
+                RangeType: kind,
+                NumDescriptors: 1,
+                OffsetInDescriptorsFromTableStart: at,
+                ..Default::default()
+            });
+            let table = D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 2, pDescriptorRanges: ranges.as_ptr() };
+            let parameters = [
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 { DescriptorTable: table },
+                    ..Default::default()
+                },
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 1, RegisterSpace: 0 } },
+                    ..Default::default()
+                },
+            ];
+            let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 2, pParameters: parameters.as_ptr(), ..Default::default() };
+            let mut blob = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
+            let blob = blob.unwrap();
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            let signature: ID3D12RootSignature = gpu.device.CreateRootSignature(0, bytes).unwrap();
+            let [marks, counts] = [&marks, &counts].map(|code| {
+                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&signature),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                };
+                gpu.device.CreateComputePipelineState::<ID3D12PipelineState>(&desc).expect("a program")
+            });
+            let heap: ID3D12DescriptorHeap = gpu
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .unwrap();
+            let (first, step) =
+                (heap.GetCPUDescriptorHandleForHeapStart(), gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV));
+            let second = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first.ptr + step as usize };
+            for (n, format) in [62, 57].into_iter().enumerate() {
+                let (mut witnesses, mut textures, mut said) = (Vec::new(), Vec::new(), Vec::new());
+                for i in 0..5 {
+                    for _ in 0..8 {
+                        let b = crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_UPLOAD, 65536, D3D12_RESOURCE_FLAG_NONE);
+                        let mut p = std::ptr::null_mut();
+                        b.Map(0, None, Some(&mut p)).unwrap();
+                        std::ptr::write_bytes(p.cast::<u8>(), 0, 65536);
+                        witnesses.push((b, p.cast::<u32>()));
+                    }
+                    if i < 4 {
+                        textures.push(all.of(0x1000 * (n + 1) + i, &words(3, SIZE[0], SIZE[1], 1, 1, format, 1, TARGET | UNORDERED)).expect("made"));
+                    }
+                }
+                for t in &textures {
+                    let asked = [format, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+                    let (d, _) = t.view(Some(&asked), true).expect("a view to write");
+                    gpu.device.CreateUnorderedAccessView(t.viewed(true, 0), None, Some(&as_desc::<D3D12_UNORDERED_ACCESS_VIEW_DESC, 10>(&d)), first);
+                    let asked = [format, 4, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0, 0, u32::MAX, 0, 0, 0, 0];
+                    let (d, _) = t.view(Some(&asked), false).expect("a view to read");
+                    gpu.device.CreateShaderResourceView(&t.resource, Some(&as_desc::<D3D12_SHADER_RESOURCE_VIEW_DESC, 10>(&d)), second);
+                    let o = crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                    gpu.write_buffer(&o, 0, &[0; 256]);
+                    for program in [&marks, &counts] {
+                        gpu.run(|l| {
+                            l.SetDescriptorHeaps(&[Some(heap.clone())]);
+                            l.SetComputeRootSignature(&signature);
+                            l.SetPipelineState(program);
+                            l.SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
+                            l.SetComputeRootUnorderedAccessView(1, o.GetGPUVirtualAddress());
+                            l.Dispatch(SIZE[0].div_ceil(8), SIZE[1].div_ceil(8), 1);
+                        });
+                    }
+                    said.extend(gpu.read_buffer(&o, 0, 8).chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())));
+                }
+                let over: usize = witnesses.iter().map(|(_, p)| std::slice::from_raw_parts(*p, 65536 / 4).iter().filter(|&&w| w != 0).count()).sum();
+                let right = [SIZE[0] * SIZE[1], 0].repeat(textures.len());
+                assert_eq!((said, over), (right, 0), "format {format}: texels with their mark and without of each, and words of others' memory");
+            }
+        }
+    }
+
+    /// A texture that the title's processor reads in place, row by row, has the texels it knows, on a Mac too: another format would leave it nothing to
+    /// read ([`Textures::in_place`]). None of those is changed by atomics.
+    #[test]
+    fn what_the_titles_processor_reads_keeps_its_texels() {
+        let Some(gpu) = Gpu::get() else { return };
+        let all = Textures::new(&gpu.device).expect("textures");
+        let wide = |format| if crate::panels::on_mac() { 42 } else { format };
+        for format in [57, 62] {
+            for (laid, is) in [(0, wide(format)), (0x102, wide(format)), (1, format), (0x100, format)] {
+                let mut w = words(3, 256, 64, 1, 1, format, 1, TARGET | UNORDERED);
+                w[11] = laid;
+                let t = all.of(resources::tests::plain(w, 0), &w).expect("made");
+                assert_eq!((t.format, t.view(None, true).map(|(d, _)| d[0])), (is, Some(is)), "format {format} laid {laid:#x}");
+            }
+        }
     }
 
     /// Every kind of texture the game draws into, made on the card, with views of every kind made of it: the debug layer has no word
