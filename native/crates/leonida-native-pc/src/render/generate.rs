@@ -575,22 +575,48 @@ pub(super) fn plain([width, height]: [u32; 2], format: DXGI_FORMAT, flags: D3D12
 }
 
 fn copies(device: &ID3D12Device, depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Result<Arc<Copies>, String> {
-    // SAFETY: plain questions about live textures.
-    let descs = [depth, vectors].map(|t| unsafe { t.GetDesc() });
-    let of = descs.map(|d| (d.Width, d.Height, d.Format.0));
+    let of = Copies::are(depth, vectors);
     let mut now = held(&COPIES);
     if let Some(copies) = now.as_ref().filter(|c| c.of == of) {
         return Ok(copies.clone());
     }
-    let like = |d: &D3D12_RESOURCE_DESC| D3D12_RESOURCE_DESC1 {
-        DepthOrArraySize: d.DepthOrArraySize,
-        MipLevels: d.MipLevels,
-        ..plain([d.Width as u32, d.Height], d.Format, d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
-    };
-    let made = Arc::new(Copies { depth: texture(device, &like(&descs[0]))?, vectors: texture(device, &like(&descs[1]))?, of });
+    let made = Arc::new(Copies::like(device, depth, vectors)?);
     tracing::info!("copies of a frame's depth and movement (width, height, format): {of:?}");
     held(&LEFT).extend(now.replace(made.clone()).map(|old| (Instant::now(), old)));
     Ok(made)
+}
+
+impl Copies {
+    fn are(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> [(u64, u32, i32); 2] {
+        // SAFETY: plain questions about live textures.
+        [depth, vectors].map(|t| unsafe { t.GetDesc() }).map(|d| (d.Width, d.Height, d.Format.0))
+    }
+
+    /// New ones for two such textures, at home.
+    pub(super) fn like(device: &ID3D12Device, depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Result<Copies, String> {
+        let one = |t: &ID3D12Resource| {
+            // SAFETY: a plain question about a live texture.
+            let d = unsafe { t.GetDesc() };
+            let of = plain([d.Width as u32, d.Height], d.Format, d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+            texture(device, &D3D12_RESOURCE_DESC1 { DepthOrArraySize: d.DepthOrArraySize, MipLevels: d.MipLevels, ..of })
+        };
+        Ok(Copies { depth: one(depth)?, vectors: one(vectors)?, of: Copies::are(depth, vectors) })
+    }
+
+    /// Records a copy of these into others like them, both at home before and after.
+    ///
+    /// # Safety
+    /// An open list; all live until it has run.
+    pub(super) unsafe fn copy_to(&self, list: &ID3D12GraphicsCommandList7, to: &Copies) {
+        let ours = [&to.depth, &to.vectors];
+        // SAFETY: the caller's.
+        unsafe {
+            turn(list, &ours, Lie::Home, Lie::CopiedInto);
+            list.CopyResource(&to.depth, &self.depth);
+            list.CopyResource(&to.vectors, &self.vectors);
+            turn(list, &ours, Lie::CopiedInto, Lie::Home);
+        }
+    }
 }
 
 /// Copies the frame's depth and movements behind what is in `list`, which is open.

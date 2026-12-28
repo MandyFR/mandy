@@ -1399,3 +1399,8 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 - From Yotikz (Kosko4578, `206b4a4`, `d879c11`, GPL-3.0-or-later).
 - **What a card short of memory keeps in reserve, and what goes beside it** (`leonida-native-pc` `render/space.rs`, `card.rs`): Tequila (`05539adb`, `b78fddeb`, up to
   `7a1051a2`, GPL-3.0-or-later): buffers beside a card of 8 GB, a smaller reserve there, a margin before the card counts as well off again, and the first heaps ahead.
+
+`crates/leonida-native-pc/src/render/screen_generated.rs`, `screen.rs` (`Front::of`), `generate.rs` (`Copies::like`, `Copies::copy_to`)
+
+- From recompdev/tequila (`f804bb17`, `ca3dfe5e`, GPL-3.0-or-later): generated pictures on a queue that computes, beside the next frame, and
+  presented without the window's lock.

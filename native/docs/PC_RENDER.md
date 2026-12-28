@@ -943,6 +943,16 @@ programs of 5 ms each, or of `LEONIDA_NATIVE_DLSSG_LONG`. On an NVIDIA card at 6
 
 The log says it every ten seconds (`even.rs`), and for how many pictures the card was not through when their time came.
 
+**Beside the next frame.** DLSS's pictures and MVFG's are only computed. On the engine's queue its next frame would wait until they are. So that queue only
+copies what they are made of (the picture, the interface, depth and movements), and they are made on a queue that computes, while the card draws the next
+frame. They are made of the same, in the same order, so the pictures are the same. Each set of textures has its own copy of depth and movements: the
+engine's queue waits only for the last use of the set it is about to copy into, which is some frames back. AMD's library stays on the engine's queue, as it
+has its own way with queues. `LEONIDA_NATIVE_RENDER_PICTURES_BESIDE=0`: all on the engine's queue, as before.
+
+Now and then a present takes some tens of milliseconds in the driver. The thread that shows our pictures lets go of the window's lock before it presents and
+only keeps the window's turn (`State::turn`), so the engine's next frame need not wait for that. Not with AMD's library.
+`LEONIDA_NATIVE_PRESENT_UNLOCKED=0`: it keeps the lock, as before.
+
 ### Frame generation through Streamline
 
 `render/streamline.rs`. DLSS's pictures come from our own path (`dlssg.rs`, shown by a thread of ours: `screen_generated.rs`) or from NVIDIA's Streamline, which
@@ -1154,6 +1164,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_FPS_PANEL=off`, `=small`, `=full` | what F3 shows from the start, whatever it was left at |
 | `LEONIDA_NATIVE_SHORTER=0`, `=1`, `=<hash>[,...]` | 51 shorter versions of 40 of the game's programs, on with NVIDIA's cards and off with others until they were looked at there; `1`: all, hashes: all but those. Each is used only where its bindings, signatures and wanted features fit the pack's own |
 | `LEONIDA_NATIVE_ANISO=<0 to 16>`, `LEONIDA_NATIVE_ANISO_ALL=0` | samples for surfaces seen at a slant (16); only where the engine's sampler asks for several itself |
+| `LEONIDA_NATIVE_PRESENT_UNLOCKED=0` | the thread that shows generated pictures keeps the window's lock while it presents |
+| `LEONIDA_NATIVE_RENDER_PICTURES_BESIDE=0` | generated pictures are made on the engine's queue, not beside its next frame |
 | `LEONIDA_NATIVE_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 5 s |
 | `LEONIDA_NATIVE_RENDER_NOTHING_BY_KIND=0` | views of nothing that programs write to are views to read, as they were |
 | `LEONIDA_NATIVE_RENDER_RAYS=0` | no structures for rays are built: all are empty |
