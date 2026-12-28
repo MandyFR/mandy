@@ -5,6 +5,7 @@ export type CrashReason =
   | 'cpp_exception'
   | 'fail_fast'
   | 'internal_error'
+  | 'no_memory'
   | 'unsupported_gpu'
   | 'not_responding'
   | 'other'
