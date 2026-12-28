@@ -691,6 +691,7 @@ fn a_library_makes_pictures_between_those_of_a_window() {
     let shown = frames::with_generated();
     let s = lock(&screen.0);
     println!("{} of the engine's, {} made, {shown:?} shown in the last second; {:?}", s.shown, s.generated.made(), s.whys);
+    assert_eq!(s.beside.is_some(), super::generated::made_beside(generate::stands().1), "made beside the engine's next frame");
     // The first of all and the first after the menu have nothing before them.
     assert_eq!((s.shown, s.generated.made()), (40, 28 * u64::from(each)), "{:?}", s.whys);
     assert!(s.whys.is_empty(), "{:?}", s.whys);

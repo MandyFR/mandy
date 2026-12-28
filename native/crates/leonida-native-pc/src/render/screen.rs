@@ -100,6 +100,8 @@ struct State {
     air: Air,
     /// While we make pictures: what the window shows goes to the card by a queue of its own ([`Front`]).
     front: Option<Front>,
+    /// The queue the pictures are made on while the card draws the engine's next frame, once there are any ([`generated`]).
+    beside: Option<Front>,
     chain: Option<Chain>,
     generated: Generated,
     /// The picture without what lies over it, for Streamline, and whether that wanted anything of the frame before.
@@ -137,6 +139,7 @@ impl Screen {
             pass: Pass::new(device)?,
             air: Air::new(device)?,
             front: None,
+            beside: None,
             chain: None,
             generated: Generated::default(),
             plain: None,
@@ -431,7 +434,7 @@ impl State {
     /// Until the card is through with all of ours.
     fn settle(&mut self) -> Result<(), String> {
         self.air.settle(&self.queue)?;
-        self.front.as_mut().map_or(Ok(()), |front| front.air.settle(&front.queue))
+        [&mut self.beside, &mut self.front].into_iter().flatten().try_for_each(|own| own.air.settle(&own.queue))
     }
 
     /// The window's buffers go: a window has one set at a time, and other ones are to come. (The card is through with every present.)
@@ -738,15 +741,20 @@ struct Front {
 
 impl Front {
     fn new(device: &ID3D12Device) -> Result<Front, String> {
-        let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0, ..Default::default() };
+        Front::of(device, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_PRIORITY_HIGH, "a queue for the window")
+    }
+
+    fn of(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE, priority: D3D12_COMMAND_QUEUE_PRIORITY, what: &'static str) -> Result<Front, String> {
+        let desc = D3D12_COMMAND_QUEUE_DESC { Type: kind, Priority: priority.0, ..Default::default() };
         // SAFETY: a plain creation.
-        let queue = unsafe { device.CreateCommandQueue(&desc) }.map_err(err("a queue for the window"))?;
-        Ok(Front { queue, air: Air::new(device)? })
+        let queue = unsafe { device.CreateCommandQueue(&desc) }.map_err(err(what))?;
+        Ok(Front { queue, air: Air { kind, ..Air::new(device)? } })
     }
 }
 
 /// The present's lists.
 struct Air {
+    kind: D3D12_COMMAND_LIST_TYPE,
     fence: ID3D12Fence,
     n: u64,
     all: Vec<Flight>,
@@ -756,7 +764,7 @@ impl Air {
     fn new(device: &ID3D12Device) -> Result<Air, String> {
         // SAFETY: a plain creation.
         let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence for the present"))?;
-        Ok(Air { fence, n: 0, all: Vec::new() })
+        Ok(Air { kind: D3D12_COMMAND_LIST_TYPE_DIRECT, fence, n: 0, all: Vec::new() })
     }
 
     /// What `queue` is given from now on runs once the card has come to `n`, whose signal is on its way. (0: nothing was ever sent.)
@@ -804,9 +812,9 @@ impl Air {
                 // SAFETY: plain creations. (A new list is open; it is closed so that both kinds begin alike.)
                 let (allocator, list) = unsafe {
                     let allocator: ID3D12CommandAllocator =
-                        device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err("memory for the present's list"))?;
+                        device.CreateCommandAllocator(self.kind).map_err(err("memory for the present's list"))?;
                     let list: ID3D12GraphicsCommandList =
-                        device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).map_err(err("the present's list"))?;
+                        device.CreateCommandList(0, self.kind, &allocator, None).map_err(err("the present's list"))?;
                     list.Close().map_err(err("the present's list"))?;
                     (allocator, list.cast::<ID3D12GraphicsCommandList7>().map_err(err("a list that knows barriers"))?)
                 };
