@@ -849,6 +849,15 @@ at once.
   bytes a point are kept for it. Not with Ray Reconstruction, which wants the rays as they are. With a ray for each point the engine uses another step
   (`441c0b3940ddfa2d`); that one is left alone.
 
+One more goes **before** a step of the engine's, and is on:
+
+* **Double glass** (`smooth/panes.rs`, `glass_panes.hlsl`). The engine draws two panes that lie one behind the other in turns, as a chessboard or the one in one
+  point of four, and sends rays for some of the points only, others every few frames. Where the two are not quite parallel, as in the doors of some flats,
+  all that they mirror jumps to the side and back. Before the engine chooses its rays (`d2b169b82f67ec5b`) both get the direction of one of them; the layer is entry 117 of the
+  table every program can read. Bent glass, and panes more than 2 degrees or a hundredth of their depth apart, stay as they are. A first step looks at one point of
+  each eight by eight and writes down whether it found such glass; only while it did in the last 30 frames does the rest run, and the texture for that (8 bytes a point) goes
+  after 1800 frames without. The log's line "double glass" says how often it looked and how often there was some. `LEONIDA_NATIVE_GLASS_PANES=0`: as the engine draws it.
+
 What they take of the card at 2560x1440 (`what_the_filters_cost`, a measurement to run by name): 0.04 ms for fog, 0.05 ms for a picture without water, 1.1 ms
 where all of it is water. Neither has been looked at in the game yet.
 
@@ -1168,6 +1177,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_RAYS_DROP=0` | buffers of old builds of structures are freed at the end of a frame, not on a thread beside it |
 | `LEONIDA_NATIVE_RAY_SCENE_REST=0` | with ray tracing off the engine still prepares its scene for the rays in every frame |
 | `LEONIDA_NATIVE_REPORT_SPREAD=0` | the lines of the log are all made in one frame of 300 |
+| `LEONIDA_NATIVE_GLASS_PANES=0` | each pane of double glass keeps its own direction, and what they mirror jumps where they are not parallel; without this both get one (`smooth/panes.rs`) |
 | `LEONIDA_NATIVE_FOG_FILTER=1` | the pattern in fog and smoke is evened out (`smooth/fog.rs`) |
 | `LEONIDA_NATIVE_WATER_FILTER=1` | what water mirrors is gathered from its rays (`smooth/water.rs`) |
 | `LEONIDA_NATIVE_WHAT_LIMITS_FPS=1` | the panel that says what limits the frames (F2) is there from the start |

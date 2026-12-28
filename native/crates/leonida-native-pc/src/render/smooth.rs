@@ -3,8 +3,10 @@
 //!
 //! The engine's own step runs as ever and ours goes over what it wrote. Where something is not as it has to be, its picture stays, and the log
 //! says once why. Both are off until the player asks (F1, `crate::rows`), and count from the next frame on.
+//!
+//! One goes before a step of the engine's, and is on: double glass mirrors one picture ([`panes`]).
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use super::engine::Pipe;
 use super::recorder::Recorder;
@@ -12,6 +14,7 @@ use super::rr;
 use super::textures::Tex;
 
 mod fog;
+mod panes;
 mod water;
 
 static FOG: AtomicBool = AtomicBool::new(false);
@@ -44,7 +47,32 @@ fn said(once: &AtomicU8, what: &str, done: Result<(), String>) {
     }
 }
 
+/// `LEONIDA_NATIVE_GLASS_PANES=0`: each pane of double glass keeps its own direction, as the engine draws them.
+fn one_picture() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::stays_on("LEONIDA_NATIVE_GLASS_PANES"))
+}
+
+/// For the log.
+pub(super) fn line() -> Option<String> {
+    panes::line()
+}
+
 impl Recorder {
+    /// Before a dispatch: ours may have to go before that step of the engine's. Whether the list that was open has to be begun again.
+    ///
+    /// # Safety
+    /// As [`Recorder::dispatch`], with the program known and nothing of the dispatch in the list yet.
+    pub(super) unsafe fn smooth_before(&mut self, pipe: Pipe) -> bool {
+        static SAID: AtomicU8 = AtomicU8::new(1);
+        if !self.hashes()[0].is_some_and(panes::before) || !one_picture() {
+            return false;
+        }
+        // SAFETY: the caller's.
+        said(&SAID, "double glass", unsafe { self.one_picture_in_double_glass(pipe) });
+        true
+    }
+
     /// Behind a dispatch: was it one of those steps, ours follows it.
     ///
     /// # Safety
