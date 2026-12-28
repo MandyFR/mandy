@@ -81,13 +81,24 @@ impl Rows {
         self.all.extend_from_slice(row);
     }
 
+    /// (Four numbers with one multiplication: a row of 15 views is looked up for every other draw.)
+    #[inline]
     fn sum(row: &[u32]) -> u64 {
-        let mut sum = Sum::default();
-        sum.add(row.len() as u64);
-        let (pairs, last) = row.as_chunks::<2>();
-        pairs.iter().for_each(|&[a, b]| sum.add(u64::from(a) | u64::from(b) << 32));
-        last.iter().for_each(|&a| sum.add(a.into()));
-        sum.finish()
+        const OTHER: u64 = 0x1319_8a2e_0370_7345;
+        let two = |a: u32, b: u32| u64::from(a) | u64::from(b) << 32;
+        let folded = |a: u64, b: u64| {
+            let product = u128::from(a) * u128::from(b);
+            product as u64 ^ (product >> 64) as u64
+        };
+        let mut sum = Sum::default().0 ^ row.len() as u64;
+        let (fours, rest) = row.as_chunks::<4>();
+        for &[a, b, c, d] in fours {
+            sum = folded(sum ^ two(a, b), OTHER ^ two(c, d));
+        }
+        let mut last = [0; 4];
+        last[..rest.len()].copy_from_slice(rest);
+        // (Once more, for the places are taken from its low bits.)
+        folded(folded(sum ^ two(last[0], last[1]), OTHER ^ two(last[2], last[3])), 0x9e37_79b9_7f4a_7c15)
     }
 }
 

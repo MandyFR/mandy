@@ -47,7 +47,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::{OnceLock, RwLock};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use leonida_native_game::subrender::{Act, By, Fill, Subrender, Table};
 
@@ -172,6 +172,50 @@ thread_local! {
 /// title clears a record it allocates, and so are they then.
 static TRACK: [Shard<usize, &'static TrackCells>; SHARDS] = [const { Shard::EMPTY }; SHARDS];
 
+/// The same cells where they are found without a lock: a thread goes through
+/// more records in a frame than `TRACK_CACHE` holds, and even a lock that is
+/// only read is a write to a line all recording threads want. A place is
+/// taken once and never given up, as cells are not.
+struct Found {
+    entry: AtomicUsize,
+    cells: AtomicPtr<TrackCells>,
+}
+
+const FOUND: usize = 1 << 14;
+/// How many places behind each other a record can have. (One that finds them
+/// all taken is looked up in `TRACK` each time.)
+const FOUND_TRIES: usize = 8;
+
+static TRACK_FOUND: [Found; FOUND] =
+    [const { Found { entry: AtomicUsize::new(0), cells: AtomicPtr::new(std::ptr::null_mut()) } }; FOUND];
+
+fn found_places(entry: usize) -> impl Iterator<Item = &'static Found> {
+    let first = cache_slot((entry >> 4) as u64, FOUND);
+    (0..FOUND_TRIES).map(move |k| &TRACK_FOUND[(first + k) % FOUND])
+}
+
+fn found(entry: usize) -> Option<&'static TrackCells> {
+    for place in found_places(entry) {
+        match place.entry.load(Ordering::Acquire) {
+            0 => return None,
+            // SAFETY: null (somebody is just putting them there) or cells that were leaked.
+            e if e == entry => return unsafe { place.cells.load(Ordering::Acquire).as_ref() },
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_again(entry: usize, cells: &'static TrackCells) {
+    for place in found_places(entry) {
+        match place.entry.compare_exchange(0, entry, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return place.cells.store(std::ptr::from_ref(cells).cast_mut(), Ordering::Release),
+            Err(e) if e == entry => return,
+            Err(_) => {}
+        }
+    }
+}
+
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const AtomicU64 {
@@ -182,8 +226,12 @@ extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const Atomi
         if key == entry && let Some(cells) = cells {
             return cells;
         }
-        let cells = TRACK[(entry >> 6) & (SHARDS - 1)]
-            .get_or_make(entry, || Box::leak(Box::new([const { AtomicU64::new(0) }; 6])));
+        let cells = found(entry).unwrap_or_else(|| {
+            let cells: &'static TrackCells = TRACK[(entry >> 6) & (SHARDS - 1)]
+                .get_or_make(entry, || Box::leak(Box::new([const { AtomicU64::new(0) }; 6])));
+            find_again(entry, cells);
+            cells
+        });
         cached.set((entry, Some(cells)));
         cells
     });
@@ -192,7 +240,7 @@ extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const Atomi
 
 /// After the title cleared a record it just allocated (`entry`).
 fn track_made(entry: usize, _: usize) {
-    if let Some(cells) = TRACK[(entry >> 6) & (SHARDS - 1)].get(entry) {
+    if let Some(cells) = found(entry).or_else(|| TRACK[(entry >> 6) & (SHARDS - 1)].get(entry)) {
         for cell in cells {
             cell.store(0, Ordering::Relaxed);
         }
@@ -241,6 +289,32 @@ extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// More records than there are places without a lock: every thread gets the same cells for each, and no two have the same.
+    #[test]
+    fn every_record_has_its_own_cells_whoever_asks() {
+        let entry = |n: usize| 0x7_0000_0000 + n * 0x40;
+        let ask = move || (0..FOUND + 5000).map(|n| track_cell(entry(n), BUILT, 0) as usize).collect::<Vec<_>>();
+        let all: Vec<Vec<usize>> = (0..4).map(|_| std::thread::spawn(ask)).collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(all.windows(2).all(|w| w[0] == w[1]));
+        assert_eq!(all[0].iter().collect::<std::collections::HashSet<_>>().len(), FOUND + 5000);
+        assert_eq!(ask(), all[0]);
+    }
+
+    /// What a cell costs with some thousand records in turn.
+    #[test]
+    #[ignore = "takes its time, for its numbers"]
+    fn what_a_records_cell_costs() {
+        for records in [200usize, 2000, 6000] {
+            for _ in 0..2 {
+                let began = std::time::Instant::now();
+                for n in 0..2_000_000usize {
+                    std::hint::black_box(track_cell(0x9_0000_0000 + n * 7919 % records * 0x1c0, BUILT, 0));
+                }
+                println!("{records} records: {:.1} ns", began.elapsed().as_nanos() as f64 / 2e6);
+            }
+        }
+    }
 
     #[test]
     fn clearing_reused_record_preserves_cached_cells() {
