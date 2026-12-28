@@ -1108,6 +1108,12 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_FILES_AHEAD=0` | first views of textures and urgent reads do not go before finer levels and reads that may wait |
 | `LEONIDA_NATIVE_ROWS_GO=0` | buffers a rush of textures needed stay as long as any texture comes |
 | `LEONIDA_NATIVE_BARRIERS_SETTLE=0` | several changes of a texture in front of one command are given to the card one by one |
+| `LEONIDA_NATIVE_RENDER_CONSTANTS_KEPT=0` | the address of a program's constants is looked up for every draw; without this, one found through a table put together for the draw is used until that table, the list or the root signature is another (`Recorder::lasts`; the line "recorded" counts them) |
+| `LEONIDA_NATIVE_RENDER_LIST_COUNTED=1` | every call counts a reference to the list it records into, as before |
+| `LEONIDA_NATIVE_RENDER_DRAWN_BESIDE=0` | the thread that draws with a new pipeline writes it into `drawn.bin` itself, as before; without this a thread of its own does |
+| `LEONIDA_NATIVE_JOB_SHARE=whole` | a trial: every job counts for a whole worker when the engine decides how many to wake, so jobs that can run side by side do (`engine/job_share.rs`). Without it, or `0`: five sixteenths for most, as the engine has it |
+| `LEONIDA_NATIVE_WAIT_LOOK=<microseconds>` | a trial: the main thread looks on for so long whether its jobs are done before it sleeps (`engine/waits.rs`; it keeps a processor busy). Without it, or `0`: it sleeps at once, as the engine has it |
+| `LEONIDA_NATIVE_WAITS=1` | says with the log's other lines where the main and the render thread wait, for how long a frame, and what the engine's workers do meanwhile (`waits: ...`). Off without it; it is only there to measure with |
 | `LEONIDA_SPARE_JOBS=0` | a thread that finds the engine's pool of jobs empty waits for one, and the engine ends the game after 10,000 looks (the usual engine's fix, `leonida-native-usual`: without this the job is one of 16,384 of ours) |
 | `LEONIDA_NATIVE_PARTICLES_BOUND=0` | the program of the screen's particles (`186de5778eb555c8`) is dispatched with whatever count the engine has, not with 65,535 groups along an axis at the most and none past 2^20 (`runaway.rs`; dispatches whose numbers the card reads are the engine's either way) |
 | `LEONIDA_NATIVE_LAMP_SHADOWS=0` | with "Ray-traced local shadows" above Low the pack's own seven programs of the lamps' shadows run, as they did: the lighting reads the root of the visibility (`renewed.rs`, "The lamps' shadows") |
