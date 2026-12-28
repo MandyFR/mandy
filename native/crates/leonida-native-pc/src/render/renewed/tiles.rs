@@ -271,7 +271,7 @@ fn warp() -> Gpu {
         D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_1, &mut device).unwrap();
         let device = device.unwrap();
         let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
-        Gpu { device, queue, turn: crate::render::testgpu::Turn::NONE }
+        Gpu { device, queue }
     }
 }
 

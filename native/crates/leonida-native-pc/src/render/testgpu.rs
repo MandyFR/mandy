@@ -7,55 +7,61 @@ use windows::core::Interface;
 pub(crate) struct Gpu {
     pub(crate) device: ID3D12Device,
     pub(crate) queue: ID3D12CommandQueue,
-    /// Declared last: the next ones come once the device was let go of.
-    pub(crate) turn: Turn,
 }
 
 /// How many tests have the card now, or `ALONE`.
 static HAVE: (std::sync::Mutex<u32>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
 const ALONE: u32 = u32::MAX;
 
-/// A test's turn on the card: beside others, or alone ([`Gpu::alone`]).
-pub(crate) struct Turn(u32);
+/// A test's turn on the card: beside others, or alone ([`Gpu::alone`]). It is its thread's, and goes with it: some tests keep what they made, the device
+/// too, until the program ends.
+struct Turn(u32);
+
+thread_local! {
+    static TURN: std::cell::RefCell<Option<Turn>> = const { std::cell::RefCell::new(None) };
+}
 
 impl Turn {
-    /// For a device that is no card.
-    pub(crate) const NONE: Turn = Turn(0);
-
-    fn take(alone: bool) -> Turn {
-        // Who has it already may take it again beside others, so these wait for one that is alone and not for one that would like to be.
-        let mut have = HAVE.1.wait_while(HAVE.0.lock().unwrap_or_else(|e| e.into_inner()), |have| if alone { *have > 0 } else { *have == ALONE }).unwrap_or_else(|e| e.into_inner());
-        *have = if alone { ALONE } else { *have + 1 };
-        Turn(if alone { ALONE } else { 1 })
+    fn take(alone: bool) {
+        TURN.with_borrow_mut(|mine| {
+            if mine.as_ref().is_some_and(|turn| turn.0 == ALONE || !alone) {
+                return;
+            }
+            // (Its own beside others would be one to wait for.)
+            *mine = None;
+            // Those beside others wait for one that is alone, not for one that would like to be: a test's second thread would wait for its first.
+            let busy = |have: &mut u32| if alone { *have > 0 } else { *have == ALONE };
+            let mut have = HAVE.1.wait_while(HAVE.0.lock().unwrap_or_else(|e| e.into_inner()), busy).unwrap_or_else(|e| e.into_inner());
+            *have = if alone { ALONE } else { *have + 1 };
+            *mine = Some(Turn(if alone { ALONE } else { 1 }));
+        });
     }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        if self.0 > 0 {
-            *HAVE.0.lock().unwrap_or_else(|e| e.into_inner()) -= self.0;
-            HAVE.1.notify_all();
-        }
+        *HAVE.0.lock().unwrap_or_else(|e| e.into_inner()) -= self.0;
+        HAVE.1.notify_all();
     }
 }
 
 #[test]
 fn who_has_the_card_alone_has_it_alone() {
     use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
-    let (now, most) = (AtomicU32::new(0), AtomicU32::new(0));
+    let now = &AtomicU32::new(0);
     std::thread::scope(|s| {
         for i in 0..12 {
-            let (now, most) = (&now, &most);
             s.spawn(move || {
                 let alone = i % 3 == 0;
-                let _turn = Turn::take(alone);
-                let _again = (!alone).then(|| Turn::take(false));
+                // Twice is once, and who had it beside others may have it alone.
+                Turn::take(alone && i % 2 == 0);
+                Turn::take(alone);
                 let others = now.fetch_add(1, SeqCst);
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 if alone {
                     assert_eq!((others, now.load(SeqCst)), (0, 1));
                 }
-                most.fetch_max(now.fetch_sub(1, SeqCst), SeqCst);
+                now.fetch_sub(1, SeqCst);
             });
         }
     });
@@ -119,7 +125,7 @@ impl Gpu {
     }
 
     fn with(alone: bool) -> Option<Gpu> {
-        let turn = Turn::take(alone);
+        Turn::take(alone);
         // SAFETY: plain creations.
         unsafe {
             if std::env::var("LEONIDA_NATIVE_D3D_DEBUG").is_ok_and(|v| v == "1") {
@@ -134,7 +140,7 @@ impl Gpu {
             let device = crate::d3d::tests::open(D3D_FEATURE_LEVEL_12_1)?;
             super::cvv::tried(&device);
             let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).ok()?;
-            Some(Gpu { device, queue, turn })
+            Some(Gpu { device, queue })
         }
     }
 

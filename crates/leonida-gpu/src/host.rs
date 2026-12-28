@@ -4404,7 +4404,7 @@ fn shader_caps_refusal_names_missing_caps_and_cards() {
 }
 
 /// The device's ray-tracing tier (`D3D12_OPTIONS5.RaytracingTier`), `None`
-/// if the query fails. At most what `LEONIDA_RT_TIER` says (`0`: a card without, to try that way on any card).
+/// if the query fails. At most what `LEONIDA_RT_TIER` says (`10`: as a GTX 10 or 16, to try that way on any card).
 pub(crate) fn raytracing_tier(device: &ID3D12Device) -> Option<i32> {
     static MOST: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
     let most = *MOST.get_or_init(|| most_tier(std::env::var("LEONIDA_RT_TIER").ok().as_deref()));
