@@ -204,14 +204,28 @@ fn compiler() -> PathBuf {
     newest.unwrap_or_else(|| "dxc".into())
 }
 
+/// What is made of a source: its name, source, profile, where it begins, what else the compiler is told.
+type Made = (&'static str, &'static str, &'static str, &'static str, &'static [&'static str]);
+
+macro_rules! shorter {
+    ($(($hash:literal, $stage:ident, $binds:literal, $nvidia:literal, $name:literal, $profile:literal, $source:literal, [$($more:literal),*])),* $(,)?) => {
+        &[$((concat!("shorter-", $name), concat!("shorter/", $source), $profile, "main", &["-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug", $($more),*])),*]
+    };
+}
+
+/// The game's programs in a shorter form (`render/shorter.rs`).
+const SHORTER: &[Made] = include!("src/render/shorter/list.rs");
+
 fn programs(out: &Path) {
     println!("cargo:rerun-if-changed=shaders");
+    println!("cargo:rerun-if-changed=src/render/shorter/list.rs");
     println!("cargo:rerun-if-env-changed=DXC");
     let (dxc, next, failed) = (compiler(), AtomicUsize::new(0), Mutex::new(Vec::new()));
+    let all: Vec<&Made> = PROGRAMS.iter().chain(SHORTER).collect();
     std::thread::scope(|s| {
         for _ in 0..4 {
             s.spawn(|| {
-                while let Some((name, source, kind, begins, more)) = PROGRAMS.get(next.fetch_add(1, Relaxed)) {
+                while let Some((name, source, kind, begins, more)) = all.get(next.fetch_add(1, Relaxed)) {
                     let run = Command::new(&dxc)
                         .args(["-nologo", "-T", kind, "-E", begins])
                         .args(*more)
@@ -219,7 +233,7 @@ fn programs(out: &Path) {
                         .arg(out)
                         .arg("-Fo")
                         .arg(out.join(format!("{name}.dxil")))
-                        .arg(format!("shaders/{source}.hlsl"))
+                        .arg(format!("shaders/{}.hlsl", source.trim_end_matches(".hlsl")))
                         .output();
                     match run {
                         Ok(run) if run.status.success() => {}
