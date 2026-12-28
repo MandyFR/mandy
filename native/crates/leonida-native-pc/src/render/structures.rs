@@ -4,8 +4,20 @@ use super::super::records;
 use super::*;
 use crate::system::pieces;
 
-/// Room for builds to work in, at first. A build that needs more gets it.
+/// Room for builds to work in, at first: each context that records has some. A build that needs more gets it, and builds that do not fit beside each other run
+/// one after the other.
 const BENCH: u64 = 32 << 20;
+/// The same on a card with little memory ([`super::super::card::small`]): there are eight of them, and what is left over is of use to nobody else.
+const BENCH_SMALL: u64 = 8 << 20;
+/// `LEONIDA_NATIVE_BUILDS_ROOM_MB`: so many MiB on every card.
+fn bench_bytes() -> u64 {
+    static SAID: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let said = *SAID.get_or_init(|| std::env::var("LEONIDA_NATIVE_BUILDS_ROOM_MB").ok().and_then(|v| v.trim().parse().ok()).filter(|mib| (1..=256).contains(mib)));
+    begins_with(said, super::super::card::small())
+}
+fn begins_with(said: Option<u64>, small: bool) -> u64 {
+    said.map_or(if small { BENCH_SMALL } else { BENCH }, |mib| mib.next_power_of_two() << 20)
+}
 /// Threads of a group of our programs, and what one thread of the unpacking of triangles does.
 const THREADS: u32 = 64;
 const TRIANGLES_A_THREAD: u32 = 2;
@@ -474,7 +486,7 @@ impl Recorder {
         }
         if self.bench.as_ref().is_none_or(|b| bytes > b.bytes) {
             let r = self.shared();
-            let bytes = bytes.next_power_of_two().max(BENCH);
+            let bytes = bytes.next_power_of_two().max(bench_bytes());
             let buffer = rays::own_buffer(&r.device, bytes)?;
             // SAFETY: a plain query.
             let va = unsafe { buffer.GetGPUVirtualAddress() };
@@ -588,3 +600,14 @@ impl Recorder {
 
 /// (The least a packed buffer is, for a source that says nothing.)
 const _: () = assert!(PACKED_HEAD == 12 && NOWHERE == u32::MAX);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_small_card_gives_less_room_to_builds_unless_somebody_says_how_much() {
+        assert_eq!([begins_with(None, false), begins_with(None, true)], [BENCH, BENCH_SMALL]);
+        assert_eq!([begins_with(Some(12), false), begins_with(Some(32), true)], [16 << 20, 32 << 20]);
+    }
+}
