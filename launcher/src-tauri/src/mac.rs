@@ -5,6 +5,7 @@
 use std::{
     env, fs,
     ffi::OsString,
+    io::Read,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::OnceLock,
@@ -139,6 +140,24 @@ pub fn first_options(config: &Config) {
     if let Err(error) = asked {
         eprintln!("the settings of a first start could not be written: {error:#}");
     }
+}
+
+/// Reads the game's folder. True: it may. macOS guards the player's Documents, Desktop and Downloads and other disks, and asks the player when somebody first
+/// reads there; until the answer the reader stands still.
+fn may_read(game_dir: &Path) -> bool {
+    // (Whether a file is there is told without asking: one has to be read.)
+    fs::File::open(game_dir.join(crate::config::GAME_EXE)).and_then(|mut game| game.read_exact(&mut [0])).is_ok()
+}
+
+/// Has macOS ask for the game's folder as the launcher opens, by the app's name and with its reason (`make-app.sh`). Else it asks for it once PLAY was
+/// pressed, over a game that has just begun.
+pub fn ask_for_the_game(config: &Config) {
+    let game_dir = config.paths.game_dir.clone();
+    std::thread::spawn(move || {
+        if game_dir.join(crate::config::GAME_EXE).is_file() && !may_read(&game_dir) {
+            eprintln!("the game's folder may not be read: System Settings, Privacy & Security, Files and Folders, Mandy");
+        }
+    });
 }
 
 /// What mandy.sh finds missing, a line each; none when all is there.
@@ -364,6 +383,24 @@ pub fn screens() -> Vec<Screen> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (macOS itself cannot be made to ask by a test: a folder without rights stands for one the player said no to.)
+    #[test]
+    fn the_games_folder_is_read_and_not_only_looked_for() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = env::temp_dir().join(format!("mandy-may-read-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(crate::config::GAME_EXE), "the game").unwrap();
+        let rights = |bits| fs::set_permissions(&dir, fs::Permissions::from_mode(bits)).unwrap();
+        assert!(may_read(&dir));
+        rights(0o000);
+        let refused = may_read(&dir);
+        rights(0o700);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(!refused);
+        assert!(!may_read(&dir), "it is not there");
+        assert!(!may_read(Path::new("")), "no game was chosen yet");
+    }
 
     #[test]
     fn a_line_of_mandy_conf_is_taken_as_it_stands() {

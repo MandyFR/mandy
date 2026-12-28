@@ -1666,6 +1666,7 @@ fn main() {
             #[cfg(target_os = "macos")]
             if let Ok(config) = Config::load(&base) {
                 mac::first_options(&config);
+                mac::ask_for_the_game(&config);
             }
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
