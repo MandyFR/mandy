@@ -11,6 +11,8 @@ pub mod hooks {
     pub fn updates_are_seen() -> bool {
         crate::HOST.get().is_some_and(|host| host.updates)
     }
+
+    include!(concat!(env!("OUT_DIR"), "/jump.rs"));
 }
 
 pub mod mousehook {
