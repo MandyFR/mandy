@@ -18,6 +18,11 @@ case "$app" in *.app) ;; *) echo "make-app.sh: $app is no name of an app (…/Ma
 [ ! -e "$app" ] || [ -f "$app/Contents/Resources/made-for" ] || { echo "make-app.sh: $app is there and was not made by this" >&2; exit 2; }
 [ -f "$program/leonida.exe" ] || { echo "make-app.sh: --program names no folder with leonida.exe" >&2; exit 2; }
 [ -z "$launcher" ] || [ -x "$launcher" ] || { echo "make-app.sh: --launcher names no program" >&2; exit 2; }
+# (The launcher takes an engine in scripts/, where a release has it, for a newer one, and puts it over native/.)
+shipped="$program/scripts/native/leonida_native.dll"
+if [ -n "$launcher" ] && [ -f "$shipped" ] && [ -f "$program/native/leonida_native.dll" ] && ! cmp -s "$shipped" "$program/native/leonida_native.dll"; then
+  echo "make-app.sh: $program/scripts/native has another engine than $program/native, and the launcher would put it there: take one of them away" >&2; exit 2
+fi
 version=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$ROOT/launcher/src-tauri/tauri.conf.json" | head -1)
 
 rm -rf "$app"; mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"

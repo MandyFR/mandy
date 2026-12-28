@@ -74,5 +74,11 @@ ok "$(cat "$APP/Contents/Resources/made-for")" "$(printf 'MANDY_PROGRAM=%s\nWINE
 has "$(of NSDocumentsFolderUsageDescription)" "game" "what macOS asks for is said why"
 codesign --verify "$APP" 2>/dev/null; ok $? 0 "it is signed, by nobody"
 mk --launcher "$T/none" "$T/out/None.app"; ok "$? $([ -e "$T/out/None.app" ] && echo made)" "2 " "no launcher there: nothing is made"
+# (The launcher puts what lies in scripts/native in the place of native/: launcher/src-tauri/src/native_engine.rs, settle.)
+mkdir -p "$P/scripts/native"; echo built > "$P/native/leonida_native.dll"; echo published > "$P/scripts/native/leonida_native.dll"
+mk --launcher "$T/leonida-launcher" "$T/out/Two.app"; ok "$? $([ -e "$T/out/Two.app" ] && echo made)" "2 " "another engine in scripts/native, which the launcher would take: nothing is made"
+has "$(cat "$T/made")" "$P/scripts/native" "and it says where"
+cp "$P/native/leonida_native.dll" "$P/scripts/native/"; mk --launcher "$T/leonida-launcher" "$T/out/Two.app"; ok $? 0 "the same engine twice does no harm"
+rm -r "$P/scripts" "$P/native/leonida_native.dll"
 
 echo "$n checks, $failed failed"; [ "$failed" = 0 ]
