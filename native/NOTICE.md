@@ -1396,5 +1396,9 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 `crates/leonida-native-pc/src/render/files_card.rs` (`room_in_heaps`)
 
 - From Yotikz (Kosko4578, `760fa01`, GPL-3.0-or-later): what is free in our own heaps is no reason to stream less.
+
+`crates/leonida-native-pc/src/render/files_spares.rs`
+
+- From Yotikz (Kosko4578, `0eab4e1`, `spares.rs`, GPL-3.0-or-later).
 - **What a card short of memory keeps in reserve, and what goes beside it** (`leonida-native-pc` `render/space.rs`, `card.rs`): Tequila (`05539adb`, `b78fddeb`, up to
   `7a1051a2`, GPL-3.0-or-later): buffers beside a card of 8 GB, a smaller reserve there, a margin before the card counts as well off again, and the first heaps ahead.
