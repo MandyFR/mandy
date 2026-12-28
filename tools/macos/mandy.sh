@@ -10,6 +10,7 @@
 #   MANDY_GAME_DIR  the folder of the player's own copy of the game (it is only read)
 #   MANDY_PROGRAM   the folder with leonida.exe and native/
 #   MANDY_CONSOLE   the console the game is told it runs on: series-s or series-x (else what the menu, F1, was told last, else series-s)
+#   MANDY_SCREEN    the main screen's size in its own pixels, as 3456x2234 (else macOS is asked; a first start alone goes by it)
 #   WINE            CrossOver's Wine with D3DMetal in it (else target/wine-cx/bin/wine of this checkout)
 #   LEONIDA_*, WINE*, ROSETTA_*  anything of the game's or Wine's own: what the player says goes before what stands here
 # It ends with 2 and says what is missing, with 3 if Mandy is running already, else as the game ended.
@@ -82,10 +83,14 @@ if [ -f "$lib/wine/x86_64-windows/nvngx-on-metalfx.dll" ] && [ -f "$lib/external
   ln -sf "$lib/external/libd3dshared.dylib" "$fx/x86_64-unix/nvngx.so"
   for model in dlss dlssd dlssg; do [ -e "$fx/models/nvngx_$model.dll" ] || : > "$fx/models/nvngx_$model.dll"; done
   export WINEDLLPATH="$fx${WINEDLLPATH:+:$WINEDLLPATH}" LEONIDA_NATIVE_DLSS_PATH="${LEONIDA_NATIVE_DLSS_PATH:-$(win "$fx/models")}"
-  picture='resolution = 2560x1440\nupscaler = dlss\nupscaler_mode = performance\nframe_generation = 2x\n'
-else picture='resolution = 1920x1080\n'; fi
+  picture='upscaler = dlss\nupscaler_mode = performance\nframe_generation = 2x\n' size=2560x1440
+else picture= size=1920x1080; fi
 # (Mandy's own file, once: a variable would keep the menu from changing it. What was measured with these: docs/macos.md.)
 if [ -n "$plays" ] && [ -n "$options" ] && [ ! -e "$options" ]; then
+  # On a MacBook's own screen the size that fills it, as the menu recommends there (`suits_a_macs_own_screen` in leonida-game).
+  screen="${MANDY_SCREEN:-$(osascript -l JavaScript -e 'ObjC.import("AppKit"); const s = $.NSScreen.screens.js[0], k = s.backingScaleFactor; s.frame.size.width * k + "x" + s.frame.size.height * k' 2>/dev/null)}"
+  if [ -n "$picture" ] && [[ "$screen" =~ ^([0-9]{4,5})x([0-9]{3,5})$ ]] && [ "${BASH_REMATCH[1]}" -ge 2304 ] && [ $((BASH_REMATCH[1] * 10)) -le $((BASH_REMATCH[2] * 16)) ]; then size=2304x1440; fi
+  picture="resolution = $size\n$picture"
   mkdir -p "$(dirname "$options")" && printf "; What a first start on a Mac begins with. The menu (F1) changes it.\n[picture]\n$picture" > "$options"
 fi
 

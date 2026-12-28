@@ -25,7 +25,7 @@ FAKE
 }
 # mandy.sh as a player starts it, with nothing in the environment but what is named here. What it says is in OUT, how it ended in CODE.
 run() {
-  OUT=$(env -i HOME="$A" PATH="$PATH" SAID="$SAID" MANDY_HOME="$H" MANDY_GAME_DIR="$G" MANDY_PROGRAM="$P" WINE="$W/bin/wine" MANDY_D3DCOMPILER_SHA256="$SUM" "$@" 2>&1); CODE=$?
+  OUT=$(env -i HOME="$A" PATH="$PATH" SAID="$SAID" MANDY_HOME="$H" MANDY_GAME_DIR="$G" MANDY_PROGRAM="$P" WINE="$W/bin/wine" MANDY_D3DCOMPILER_SHA256="$SUM" MANDY_SCREEN=3840x2160 "$@" 2>&1); CODE=$?
 }
 said() { grep -m1 "^$1=" "$SAID" | cut -d= -f2-; }
 
@@ -76,6 +76,13 @@ bridge() { mkdir -p "$W/lib/wine/x86_64-windows"; : > "$W/lib/wine/x86_64-window
 fresh; bridge; run bash "$MANDY"
 ok "$(option resolution) $(option upscaler) $(option upscaler_mode) $(option frame_generation)" "2560x1440 dlss performance 2x" "with MetalFX"
 ok "$(said LEONIDA_RESOLUTION)$(said LEONIDA_DISPLAY_MODE)$(said LEONIDA_NATIVE_FRAME_GENERATION)" "" "no variable says it: the menu may change it"
+for of in "3456x2234 2304x1440" "2560x1664 2304x1440" "2560x1600 2304x1440" "1728x1117 2560x1440" "5120x2880 2560x1440" "nonsense 2560x1440"; do
+  fresh; bridge; run MANDY_SCREEN="${of% *}" bash "$MANDY"; ok "$(option resolution)" "${of#* }" "on a screen of ${of% *}"
+done
+macos() { mkdir "$A/macos"; printf '#!/bin/bash\n%s\n' "$1" > "$A/macos/osascript"; chmod +x "$A/macos/osascript"; }
+fresh; bridge; macos 'echo 3024x1964'; run MANDY_SCREEN= PATH="$A/macos:$PATH" bash "$MANDY"; ok "$(option resolution)" 2304x1440 "macOS is asked for the screen where nobody says it"
+fresh; bridge; macos 'exit 1'; run MANDY_SCREEN= PATH="$A/macos:$PATH" bash "$MANDY"; ok "$CODE $(option resolution)" "0 2560x1440" "and need not answer"
+fresh; run MANDY_SCREEN=3456x2234 bash "$MANDY"; ok "$(option resolution)" 1920x1080 "without MetalFX the Mac's own screen changes nothing"
 echo "upscaler = fsr" > "$H/$INI"; run bash "$MANDY"
 ok "$(cat "$H/$INI")" "upscaler = fsr" "a file that is there is the player's"
 fresh; run bash "$MANDY"
