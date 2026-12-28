@@ -1231,6 +1231,8 @@ the reason in the log; the other goes on only if none was named. A size a librar
 * The interface is laid over each picture afterwards and does not go through a generator. At 3840x2160 the engine draws it into the picture: there it does.
 * The window shows them at even steps by a thread of ours, for both alike, unless Streamline makes DLSS's (`streamline.rs`). AMD's own swap chain and its pacing are not used.
 * With `frame_generator = fsr` at the start Streamline is not begun: the window would be its own. Changed to that while Streamline runs, it counts from the next start.
+* On a card of AMD's or Intel's under Windows, FSR and XeSS make none to the world's first 120 frames, nor to the 120 after a loading screen: those are shown as they are
+  (`LEONIDA_FSR_FG_HOLD_FRAMES`: another number, on any card; 0: none). Some of AMD's cards stopped there in another port, while the world was still being made.
 * On a screen in HDR FSR is told that the picture is in PQ, up to 10000 nits.
 * Intel's is another kind: a swap chain of its own that stands in place of the window's and makes the pictures at the present, and shows them at their times itself. So the
   window's buffers are made anew when it is chosen or left, which it can be at any time. It needs Intel's library for low latency (XeLL), and NVIDIA's Reflex rests as long. That
