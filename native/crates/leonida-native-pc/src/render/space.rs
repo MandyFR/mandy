@@ -2863,6 +2863,11 @@ mod tests {
         }
         let small = 1u64 << 20;
         let before = space.counts.heaps.load(Relaxed);
+        // (One lock for both: two in one line would wait for each other.)
+        let left = || {
+            let b = space.lock();
+            [b.free.len(), b.beside.len()]
+        };
         {
             let mut b = space.lock();
             for (bytes, properties) in [(small, UPLOAD), (HEAP, UPLOAD), (small, SPILL)] {
@@ -2876,7 +2881,7 @@ mod tests {
         // What is asked for takes the card's, and never those beside it while the card has room.
         let (at, len) = (3u64 << 30, (HEAP + small) as u32);
         space.hold(at, len.into()).expect("held");
-        assert_eq!([space.lock().free.len(), space.lock().beside.len()], [0, (small / GRANULE) as usize]);
+        assert_eq!(left(), [0, (small / GRANULE) as usize]);
         // The card is taken to be short: the next lies beside it, and is read from there.
         card::TEST_SHORT.set(Some((true, 8 << 30)));
         let beyond = 9u64 << 30;
@@ -2893,7 +2898,7 @@ mod tests {
         // It goes back among its own, and the heap is counted out as what it was.
         space.let_go(beyond, 3 * GRANULE);
         (0..FRAMES).for_each(|_| space.frame());
-        assert_eq!([space.lock().free.len(), space.lock().beside.len()], [0, (small / GRANULE) as usize]);
+        assert_eq!(left(), [0, (small / GRANULE) as usize]);
         let gone = space.nothing_leads_to(&mut space.lock(), 2).expect("the one beside the card");
         assert!(gone.spill && space.lock().beside.is_empty());
         space.let_heaps_go(vec![gone]);
