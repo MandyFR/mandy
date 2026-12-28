@@ -124,6 +124,34 @@ Measured on 28 December 2026 on the Mac above, by day, with rays and one picture
 
 To the eye Series S and Series X are nearly the same there. Not measured: other Macs.
 
+## Two addresses of one memory
+
+What the card wrote at one of its addresses it does not see at another address of the same memory. A program of our own wrote bytes in one dispatch and read them in the next, by two
+reserved buffers over one heap, by two places of one, or by a reserved and a placed one (D3DMetal 4.0 beta 4, M4 Max, 28 December 2026):
+
+| between the two | rounds with old bytes |
+|---|---|
+| a barrier of everything, an aliasing or UAV barrier, barriers of the buffers, transitions | 199 to 300 of 200 to 300 |
+| the end of the list and another call; a signal and a wait; a list on another queue | 83 to 300 of 200 to 300 |
+| the processor waits until the card has nothing to do | 0 |
+| tiles mapped anew by the queue | 0 |
+| the bytes copied to the address that reads | 0 |
+| one address for both | 0 |
+
+WinMac found it first, with Metal alone, which has a barrier for it (`MTL4VisibilityOptionResourceAlias`); nothing we tried makes D3DMetal ask for that one. Mandy's space has several
+addresses for one memory: windows, short addresses below 2 GiB for constants and raw reads, windows that begin a little earlier for texels of twelve bytes ("Memory" in PC_RENDER.md).
+With pauses between frames the card forgets by itself. So on a Mac
+
+* the block of the frames' data has one address for everything, its short one (`Space::low`);
+* what a list copies into a buffer it copies to every address of it (`Space::elsewhere`);
+* all windows of a step are made at once. Two starts in which some were made as the world appeared had the card give up a tenth of a second later.
+
+A census of a start found no other buffer that programs write at one address and read at another.
+
+**Single dark frames are something else.** When other programs keep the processor busy, about every other start has single frames (up to 13 in a minute) with black or wrong light. We
+took them for this at first. Six starts with all of the above had 0, 0, 1, 10, 13 and 0 of them. Their cause is not known. Ruled out by measurement: Apple's frame generation and
+Mandy's, the memory the light's constants lie in (read out of plain memory of ours instead, the frames are still there), arguments that were not set again.
+
 ## When the card gives up
 
 When the card reads an address where nothing is, macOS ends the piece of work that did it. D3DMetal says none of that: the fence comes to its value, no device is lost, and

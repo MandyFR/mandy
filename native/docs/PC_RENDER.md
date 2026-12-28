@@ -201,7 +201,8 @@ right over all three.
 64 MiB, 2.1 ms for the title's gigabyte. One such question for each word a queue waits for, under a lock, brought the game from 50 to 10 frames a
 second. `files::word` reads one without asking.
 
-The programs name constants by an address below 2 GiB. Constants above get a second, short address that shows the same memory.
+The programs name constants by an address below 2 GiB. Constants above get a second, short address that shows the same memory. (On a Mac what the card writes at one address is not
+seen at another: [macos.md](../../docs/macos.md), "Two addresses of one memory".)
 
 The space spans 47 bits; only stretches that hold something are reserved. A view must begin at a multiple of its element, counted from its buffer's
 beginning. That is given by where the buffers begin for all elements but one: **texels of 12 bytes** (three floats). For those there are more windows

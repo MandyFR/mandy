@@ -318,6 +318,9 @@ pub(crate) struct Space {
     mapper: Arc<Mapper>,
     /// The processor cannot write the card's memory in place: what it writes goes by copies ([`Mapper::carry`]).
     copies: bool,
+    /// What the card wrote at one of its addresses it does not see at another of the same memory: a Mac's. So the arena has one address there, its short one,
+    /// for all that is done with it ([`Self::low`]), and what lists copy goes to every address ([`Self::elsewhere`]).
+    one: bool,
     /// Somebody is in [`Space::work`], and is to look at the books.
     worker: AtomicBool,
     called: Condvar,
@@ -500,6 +503,7 @@ impl Space {
             }),
             mapper: if copies { Mapper::with_copies(device) } else { Mapper::new(device) }?,
             copies,
+            one: !copies && crate::panels::on_mac(),
             worker: AtomicBool::new(false),
             called: Condvar::new(),
             frame: AtomicU64::new(0),
@@ -599,18 +603,65 @@ impl Space {
         self.part(address / STEP)?.window.get()
     }
 
+    /// The one address of a byte of the arena, where that has one alone: its short address.
+    ///
+    /// A Mac's card keeps what it wrote under the address it was written at, and no barrier of D3DMetal's makes it seen at another address of the same
+    /// memory, not even at the end of a list; only a card that has nothing to do forgets it. In the arena programs of the card's write by views and
+    /// others read by short addresses, and could be given what was there before. (Measured: `docs/macos.md`, "Two addresses of one memory".)
+    #[inline]
+    fn low(&self, address: u64) -> Option<u64> {
+        let b = self.arena.get().filter(|b| self.one && b.short != 0)?;
+        let at = address.wrapping_sub(b.address);
+        (at < b.len).then(|| b.short + at)
+    }
+
     /// The buffer an address lies in and the place in it (below [`STEP`]). `None` where nothing was ever put.
     #[inline]
     pub(crate) fn place(&self, address: u64) -> Option<(&ID3D12Resource, u64)> {
         if let Some(s) = self.shown(address) {
             return Some((&s.resource, address - s.from));
         }
+        let address = self.low(address).unwrap_or(address);
         Some((&self.window_at(address)?.resource, address % STEP))
+    }
+
+    /// Where else some bytes are shown, on a Mac: at each second address and in the windows that begin earlier. (A buffer, the place in it, and which of
+    /// the bytes: from where on, how many.) What a list copies there it has to copy to all of them, for what the card wrote at one address it does not see
+    /// at another ([`Self::low`]).
+    pub(crate) fn elsewhere(&self, address: u64, len: u64) -> Vec<(ID3D12Resource, u64, u64, u64)> {
+        let mut all = Vec::new();
+        if !self.one || len == 0 || !Self::holds(address, len) || self.shown(address).is_some() || self.low(address).is_some() {
+            return all;
+        }
+        let b = self.lock();
+        for g in address / GRANULE..=(address + len - 1) / GRANULE {
+            let from = (g * GRANULE).max(address);
+            let run = ((g + 1) * GRANULE).min(address + len) - from;
+            let second = b.second.as_ref().map(|s| (s.from, s.at.get(&g).cloned().unwrap_or_default()));
+            for at in second.into_iter().flat_map(|(first, all)| all.into_iter().map(move |n| first + u64::from(n) * GRANULE)) {
+                if let Some(w) = self.window_at(at) {
+                    all.push((w.resource.clone(), at % STEP + from % GRANULE, from - address, run));
+                }
+            }
+            for (step, earlier, tile) in self.seen_earlier(g) {
+                if let Some(w) = self.part(step).and_then(|p| p.earlier[earlier as usize - 1].get()) {
+                    all.push((w.resource.clone(), u64::from(tile) * GRANULE + from % GRANULE, from - address, run));
+                }
+            }
+        }
+        all
     }
 
     /// How many bytes from an address on lie in the buffer [`Self::place`] says.
     pub(crate) fn room(&self, address: u64) -> u64 {
-        self.shown(address).map_or(self.wide - address % STEP, |s| s.to - address)
+        if let Some(s) = self.shown(address) {
+            return s.to - address;
+        }
+        // (Behind the arena's end lies something else there.)
+        match self.arena.get().filter(|_| self.low(address).is_some()) {
+            Some(b) => b.address + b.len - address,
+            None => self.wide - address % STEP,
+        }
     }
 
     /// The longest thing that lies in one window wherever it begins.
@@ -632,6 +683,7 @@ impl Space {
         if let Some(s) = self.shown(address) {
             return s.va + (address - s.from);
         }
+        let address = self.low(address).unwrap_or(address);
         self.window_at(address).map_or(0, |w| w.va + address % STEP)
     }
 
@@ -737,6 +789,9 @@ impl Space {
     }
 
     /// The same, or the one that begins one or two granules before the step does.
+    ///
+    /// On a Mac all three are made at once: made later, for the first view that needs one, they would be memory that lists which were sent before do not know,
+    /// and may read all the same ([`super::fresh`]). (Seen in play: the card gave up a tenth of a second after the arena's were made.)
     fn window_from(&self, at: u64, earlier: u32) -> Result<&Window, String> {
         if at >= SPAN / STEP {
             return Err("past the span".into());
@@ -745,6 +800,10 @@ impl Space {
         let cell = if earlier == 0 { &part.window } else { &part.earlier[earlier as usize - 1] };
         if let Some(w) = cell.get() {
             return Ok(w);
+        }
+        if earlier == 0 && self.wide != wide(false) {
+            self.window_from(at, 1)?;
+            self.window_from(at, 2)?;
         }
         let desc = buffer_desc(self.wide, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         let mut resource: Option<ID3D12Resource> = None;
@@ -797,6 +856,10 @@ impl Space {
             return Some((cell.get()?, at - from, room));
         }
         let earlier = 3 - off / 4;
+        // (The arena's one address, if it has one, is below the first step. The books have its memory by the title's: so many granules further on.)
+        let title = address / GRANULE;
+        let address = self.low(address).unwrap_or(address);
+        let further = title - address / GRANULE;
         let (step, more) = (address / STEP, u64::from(earlier) * GRANULE);
         // (The last granules of the window's second half have moved out of it.)
         let last = ((address + len.max(1) - 1) / GRANULE).min(step * PER + self.wide / GRANULE - 1 - u64::from(earlier));
@@ -807,7 +870,7 @@ impl Space {
             let all: Vec<u64> = (address / GRANULE..=last).filter(fresh).collect();
             let mut runs = Runs::default();
             for g in &all {
-                if let Some(&tile) = b.places.get(g) {
+                if let Some(&tile) = b.places.get(&(g + further)) {
                     runs.add(step, earlier, (g - step * PER) as u32 + earlier, tile);
                 }
             }
@@ -1415,6 +1478,8 @@ impl Space {
             self.set_granule(g, cpu + tile * GRANULE as usize);
         }
         drop(b);
+        // (Where it has but one address, all of it has that one.)
+        let named = if self.one { len } else { named };
         let short = self.short(address, named).unwrap_or(0);
         let _ = self.arena.set(Arena { cpu: cpu as u64, address, len, named, short, on_card, cached });
         Ok(cpu)
@@ -1455,7 +1520,10 @@ impl Space {
         if offset >= b.len || end.wrapping_sub(b.address) > b.len {
             return None;
         }
-        let va = self.window_at(address)?.va + address % STEP;
+        let va = self.va(address);
+        if va == 0 {
+            return None;
+        }
         if address % 16 != 0 {
             return Some((va, 0));
         }
@@ -2249,7 +2317,7 @@ mod tests {
                 assert!(seen(at, 5000) == of(at, 5000), "{at:#x}");
                 assert!(space.backed(at, 5000) && space.in_arena(at) && space.pointer(at) == Some((cpu + (at - address) as usize) as *mut u8));
             }
-            assert!(space.place(BORDER - 4).unwrap().0.as_raw() != space.place(BORDER).unwrap().0.as_raw());
+            assert_eq!(space.place(BORDER - 4).unwrap().0.as_raw() == space.place(BORDER).unwrap().0.as_raw(), space.one);
             // Constants there have their short address, on both sides.
             for at in [address + 256, BORDER - 256, BORDER, BORDER + 512] {
                 let short = space.short(at, 256).expect("a second address");
@@ -2260,6 +2328,110 @@ mod tests {
             let there = gpu.read_buffer(window, at, 48);
             assert!((0..3).any(|n| there == of(BORDER - 24 + 4 * n, 48)) && at % 12 == 0);
             assert!(space.arena(address, len, len, len).is_err());
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn on_a_mac_all_windows_of_a_step_are_made_at_once() {
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        space.back(5u64 << 30, 4096).expect("backed");
+        let part = space.part(2).expect("the step");
+        assert_eq!(part.earlier.each_ref().map(|w| w.get().is_some()), [crate::panels::on_mac(); 2]);
+    }
+
+    /// What the title copies into a buffer is seen at its short address, and where texels of twelve bytes are read.
+    #[test]
+    fn on_a_mac_what_is_copied_is_seen_at_every_address() {
+        let Some(gpu) = Gpu::get() else { return };
+        if !crate::panels::on_mac() {
+            return;
+        }
+        let space = Space::new(&gpu.device).expect("the space");
+        // Over the end of a granule.
+        let (address, len) = ((5u64 << 30) + 0x1_f000, 0x2004u64);
+        space.hold(address, len).expect("held");
+        let short = space.short(address, len).expect("a short address");
+        let (low, from) = space.place(short).map(|(w, at)| (w.clone(), at)).expect("a window");
+        let (twelve, begins) = (0..3).filter_map(|n| space.on_twelve(address + 4 * n, len - 8).map(|(w, at, _)| (w.clone(), at, 4 * n))).find(|(.., n)| *n != 0).map(|(w, at, n)| (w, at - n)).expect("another window");
+        let plain = |flags| super::super::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 0x1_0000, flags);
+        let (news, back) = (plain(D3D12_RESOURCE_FLAG_NONE), plain(D3D12_RESOURCE_FLAG_NONE));
+        let mut old = [0; 2];
+        for value in 1..=20u32 {
+            gpu.write_buffer(&news, 0, &value.to_le_bytes().repeat(len as usize / 4));
+            // SAFETY: an open list, and live buffers.
+            gpu.run(|l| unsafe {
+                l.CopyBufferRegion(&back, 0, &low, from, len);
+                l.CopyBufferRegion(&back, 0x8000, &twelve, begins, len);
+                super::super::crash::all_done(l);
+                let (window, at) = space.place(address).expect("a window");
+                l.CopyBufferRegion(window, at, &news, 0, len);
+                for (other, at, more, run) in space.elsewhere(address, len) {
+                    l.CopyBufferRegion(&other, at, &news, more, run);
+                }
+                super::super::crash::all_done(l);
+                l.CopyBufferRegion(&back, 0, &low, from, len);
+                l.CopyBufferRegion(&back, 0x8000, &twelve, begins, len);
+            });
+            for (n, at) in [0, 0x8000].into_iter().enumerate() {
+                old[n] += u32::from(gpu.read_buffer(&back, at, len).chunks(4).any(|w| w != value.to_le_bytes()));
+            }
+        }
+        assert_eq!(old, [0, 0], "of 20 times the card read what was there before: at the short address, and as texels of twelve bytes");
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// D3DMetal has no barrier that makes what was written at one of the card's addresses seen at another of the same memory. So on a Mac the arena, where
+    /// the card writes too and programs read by short addresses, has one.
+    #[test]
+    fn on_a_mac_the_card_reads_in_the_arena_what_it_just_wrote() {
+        let Some(gpu) = Gpu::get() else { return };
+        if !crate::panels::on_mac() {
+            return;
+        }
+        let space = Space::new(&gpu.device).expect("the space");
+        let (address, len) = ((5u64 << 30) + 0x930_0000, 24u64 << 20);
+        space.arena(address, len, 1 << 20, 16 << 20).expect("the arena");
+        const BYTES: u64 = 4096;
+        let back = super::super::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 2 * BYTES, D3D12_RESOURCE_FLAG_NONE);
+        // SAFETY: descriptor heaps of our own, one shader-visible and one the clear reads; the buffers live to the end.
+        unsafe {
+            let heap = |flags| -> ID3D12DescriptorHeap {
+                gpu.device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, Flags: flags, NodeMask: 0 })
+                    .expect("a heap")
+            };
+            let (seen, plain) = (heap(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE), heap(D3D12_DESCRIPTOR_HEAP_FLAG_NONE));
+            // Among its pages, in what the processor only writes, and in what it reads too.
+            for at in [address + 0x1_0100, address + (9 << 20), address + (20 << 20)] {
+                let (window, place) = space.place(at).expect("a window");
+                let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV { FirstElement: place / 4, NumElements: (BYTES / 4) as u32, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
+                    },
+                };
+                let (handle, shown) = (plain.GetCPUDescriptorHandleForHeapStart(), seen.GetCPUDescriptorHandleForHeapStart());
+                [handle, shown].into_iter().for_each(|h| gpu.device.CreateUnorderedAccessView(window, None, Some(&desc), h));
+                let short = space.short(at, BYTES).expect("a short address");
+                let (low, from) = space.place(short).expect("a window");
+                let old = (1..=20u32)
+                    .filter(|&value| {
+                        gpu.run(|l| {
+                            l.SetDescriptorHeaps(&[Some(seen.clone())]);
+                            l.CopyBufferRegion(&back, BYTES, low, from, BYTES);
+                            super::super::crash::all_done(l);
+                            l.ClearUnorderedAccessViewUint(seen.GetGPUDescriptorHandleForHeapStart(), handle, window, &[value; 4], &[]);
+                            super::super::crash::all_done(l);
+                            l.CopyBufferRegion(&back, 0, low, from, BYTES);
+                        });
+                        gpu.read_buffer(&back, 0, BYTES).chunks(4).any(|w| w != value.to_le_bytes())
+                    })
+                    .count();
+                assert_eq!(old, 0, "of 20 times the card read what was there before, at {:#x} of the arena", at - address);
+            }
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }

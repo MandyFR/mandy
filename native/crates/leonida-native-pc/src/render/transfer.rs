@@ -343,6 +343,10 @@ impl Recorder {
             let run = r.space.run(to, len).min(r.space.run(from, len));
             // SAFETY: runs inside live buffers.
             unsafe { list.CopyBufferRegion(a, a_at, b, b_at, run) };
+            for (other, place, more, run) in r.space.elsewhere(to, run) {
+                // SAFETY: as above.
+                unsafe { list.CopyBufferRegion(&other, place, b, b_at + more, run) };
+            }
             self.worked = true;
             (to, from, len) = (to + run, from + run, len - run);
         }
@@ -521,6 +525,9 @@ impl Recorder {
                 let (buffer, place) = r.space.place_of_any(address).ok_or("bytes outside the title's space")?;
                 let run = len.min(r.space.room(address));
                 list.CopyBufferRegion(buffer, place, &m.resource, at, run);
+                for (other, place, more, run) in r.space.elsewhere(address, run) {
+                    list.CopyBufferRegion(&other, place, &m.resource, at + more, run);
+                }
                 self.worked = true;
                 (address, at, len) = (address + run, at + run, len - run);
             }
