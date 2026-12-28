@@ -133,6 +133,12 @@
       {#if stores.engine.leftOut && isSummaryScreen(screen)}
         <p class="left-out" data-testid="native-left-out">{t('native.left_out')}</p>
       {/if}
+      {#if stores.engine.held && isSummaryScreen(screen)}
+        <p class="left-out" data-testid="native-held">{t('native.held')}</p>
+      {/if}
+      {#if stores.engine.gone && isSummaryScreen(screen)}
+        <p class="left-out" data-testid="native-gone">{t('native.gone')}</p>
+      {/if}
       <StatusLine
         {screen}
         run={shown}

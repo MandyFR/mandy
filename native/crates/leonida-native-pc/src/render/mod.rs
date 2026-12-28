@@ -104,6 +104,7 @@ pub(crate) mod sharpen;
 mod sheet;
 pub(crate) mod sparkles;
 pub(crate) mod places;
+mod preload;
 mod prepare;
 pub(crate) mod refresh;
 pub(crate) mod programs;
@@ -115,6 +116,7 @@ mod rectangles;
 pub(crate) mod reflex;
 pub(crate) mod records;
 pub(crate) mod renewed;
+mod shorter;
 pub(crate) mod resources;
 mod sampler_places;
 pub(crate) mod samplers;
@@ -240,6 +242,15 @@ pub(crate) fn card_name() -> Option<String> {
     figures::card_name()
 }
 
+/// Whether something that is on as a rule stays on: `variable` is not `0` (or `off`, `false`, `no`).
+pub(crate) fn stays_on(variable: &str) -> bool {
+    !is_off(std::env::var(variable).ok().as_deref())
+}
+
+fn is_off(said: Option<&str>) -> bool {
+    said.is_some_and(|said| matches!(said.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
 /// Whether DLSS is to be had on this card.
 pub(crate) fn has_dlss() -> bool {
     dlss::there()
@@ -248,6 +259,11 @@ pub(crate) fn has_dlss() -> bool {
 /// NVIDIA's driver keeps so many MiB for this program's programs, from the next start on.
 pub(crate) fn keep_room(mib: u32) -> Result<(), String> {
     driver_profile::keep_room(mib)
+}
+
+/// Whether rays find anything in this run: what the player chose and the card can do, settled when it is asked first.
+pub(crate) fn finds_with_rays() -> bool {
+    light::rays()
 }
 
 /// How busy the card is, in percent, by its driver's word and by the time of our own lists ([`work`]).

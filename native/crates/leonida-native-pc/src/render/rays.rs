@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::hash::Hasher;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -319,6 +320,42 @@ pub(crate) struct Counts {
     pub(super) early: AtomicU64,
 }
 
+/// Batches that wait behind the one being freed, at the most.
+const DROPS_WAITING: usize = 4;
+
+/// Frees what no list uses any more on a thread of its own: Windows can take long to take a big buffer's memory back, and here a frame ends.
+struct Drops<T>(Option<(SyncSender<Vec<T>>, std::thread::JoinHandle<()>)>);
+
+impl<T: Send + 'static> Drops<T> {
+    /// `beside`: there is such a thread (`LEONIDA_NATIVE_RAYS_DROP=0`: none, and all is freed where it is handed over).
+    fn new(beside: bool) -> Self {
+        if !beside {
+            return Drops(None);
+        }
+        let (send, receive) = sync_channel::<Vec<T>>(DROPS_WAITING);
+        let worker = std::thread::Builder::new().name("pc-rays-drop".into()).spawn(move || receive.into_iter().for_each(drop));
+        Drops(worker.inspect_err(|why| tracing::warn!("PC renderer: buffers of builds are not freed in the background: {why}")).ok().map(|worker| (send, worker)))
+    }
+
+    /// Never waits, and never keeps more than the queue has room for: what does not fit is freed here.
+    fn release(&self, batch: Vec<T>) {
+        if let Some((send, _)) = &self.0 {
+            // (What comes back goes with the error.)
+            let _ = send.try_send(batch);
+        }
+    }
+}
+
+impl<T> Drop for Drops<T> {
+    /// Everything handed over is freed when this returns.
+    fn drop(&mut self) {
+        if let Some((send, worker)) = self.0.take() {
+            drop(send);
+            let _ = worker.join();
+        }
+    }
+}
+
 /// See the module.
 pub(crate) struct Rays {
     device: ID3D12Device5,
@@ -354,6 +391,7 @@ pub(crate) struct Rays {
     unnamed: bool,
     frame: AtomicU64,
     old: Mutex<Vec<(u64, ID3D12Resource)>>,
+    drops: Drops<ID3D12Resource>,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
     past: Mutex<Vec<(u64, &'static str, u64, u64)>>,
     pub(super) counts: Counts,
@@ -496,6 +534,7 @@ impl Rays {
             programs,
             frame: AtomicU64::new(0),
             old: Mutex::default(),
+            drops: Drops::new(super::stays_on("LEONIDA_NATIVE_RAYS_DROP")),
             past: Mutex::default(),
             counts: Counts::default(),
         })
@@ -833,7 +872,11 @@ impl Rays {
         }
         self.structures.frame(now);
         self.pool.frame(now);
-        self.old.lock().unwrap_or_else(|e| e.into_inner()).retain(|(since, _)| since + super::field::FRAMES > now);
+        // (The lock goes at the end of the statement: whoever gives a buffer up while it records does not wait until others are freed.)
+        let done: Vec<_> = self.old.lock().unwrap_or_else(|e| e.into_inner()).extract_if(.., |(since, _)| *since + super::field::FRAMES <= now).map(|(_, buffer)| buffer).collect();
+        if !done.is_empty() {
+            self.drops.release(done);
+        }
     }
 
     /// The buffers programs look a hit's triangle up in, for files: what their names end in, and the bytes that are used.

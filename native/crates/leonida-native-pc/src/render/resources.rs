@@ -136,27 +136,42 @@ impl Resource {
 }
 
 /// Places of objects: those free, the one free longest first, and how many there are in all.
-static PLACES: Mutex<(VecDeque<usize>, usize)> = Mutex::new((VecDeque::new(), 0));
+type Places = Mutex<(VecDeque<usize>, usize)>;
+static PLACES: Places = Mutex::new((VecDeque::new(), 0));
 /// Objects there are.
 static THERE: AtomicUsize = AtomicUsize::new(0);
 /// So many places are made at a time, and as many rest before the first of them is used again.
 const AT_ONCE: usize = 1024;
 
-/// An object for the engine, which has it from here on. `hears` is told of it if it is a texture.
-pub(super) fn make(of: Of, hears: Option<&Arc<dyn Hears>>) -> usize {
-    let texture = of.desc[0] != BUFFER;
-    let (address, drawn) = (of.address, of.desc[12] & DRAWN != 0);
-    let place = {
-        let mut p = PLACES.lock().unwrap_or_else(PoisonError::into_inner);
+/// The place that has been free for longest.
+fn free_place(places: &Places) -> usize {
+    // (Whoever else makes or lets go of an object need not wait while there is memory made for more.)
+    let mut more: Option<Box<[std::mem::MaybeUninit<Resource>]>> = None;
+    loop {
+        let mut p = places.lock().unwrap_or_else(PoisonError::into_inner);
         let (free, all) = &mut *p;
-        if free.len() < AT_ONCE {
-            let more: Box<[std::mem::MaybeUninit<Resource>]> = Box::new_zeroed_slice(AT_ONCE);
+        if free.len() < AT_ONCE
+            && let Some(more) = more.take()
+        {
             // (For good: see the module.)
             free.extend(Box::leak(more).iter().map(|r| r.as_ptr() as usize));
             *all += AT_ONCE;
         }
-        free.pop_front().expect("there are more than one")
-    };
+        if free.len() >= AT_ONCE
+            && let Some(place) = free.pop_front()
+        {
+            return place;
+        }
+        drop(p);
+        more = Some(Box::new_zeroed_slice(AT_ONCE));
+    }
+}
+
+/// An object for the engine, which has it from here on. `hears` is told of it if it is a texture.
+pub(super) fn make(of: Of, hears: Option<&Arc<dyn Hears>>) -> usize {
+    let texture = of.desc[0] != BUFFER;
+    let (address, drawn) = (of.address, of.desc[12] & DRAWN != 0);
+    let place = free_place(&PLACES);
     THERE.fetch_add(1, Relaxed);
     let hears = hears.filter(|_| texture).cloned();
     // SAFETY: a place for one that nobody uses; it was all noughts at first, and the count stays when its object goes.
@@ -352,9 +367,15 @@ pub(super) mod tests {
         assert_eq!((call!(o, 0x8), call!(o, 0x10), what(o).is_some(), GIVEN.load(Relaxed)), (2, 1, true, 0));
         assert_eq!((call!(o, 0x10), what(o), GIVEN.load(Relaxed)), (0, None, 1));
         assert_eq!(said(), [format!("gone {address:#x} false")]);
-        // Its place is used again after all the others.
-        let others: Vec<usize> = (0..AT_ONCE - 1).map(|n| buffer(n as u64, 16)).collect();
-        assert!(!others.contains(&o));
+        // Its place is used again after all the others. (Other tests take places meanwhile, thousands at a time: then it comes sooner, but not every time.)
+        let mut others = Vec::new();
+        let rests = (0..50).any(|_| {
+            let o = plain(TEXTURE, 0x7000);
+            assert_eq!(call!(o, 0x10), 0);
+            others = (0..AT_ONCE - 1).map(|n| buffer(n as u64, 16)).collect();
+            !others.contains(&o)
+        });
+        assert!(rests, "a place is used again at once");
         assert_eq!(what(others[5]), Some(What::Buffer { address: 5, bytes: 16 }));
         assert!(what(0).is_none() && Name::default().what().is_none());
     }
@@ -364,6 +385,23 @@ pub(super) mod tests {
         assert!(what(gone).is_none());
         // (Other tests make some meanwhile, but none of them for good, nor so many.)
         assert!((0..1 << 20).any(|_| buffer(address, bytes) == gone), "the place is never used again");
+    }
+
+    /// Many threads at once: no place is given out twice, and none is used again before as many rest as there should.
+    #[test]
+    fn places_are_given_out_once_whoever_comes_meanwhile() {
+        // (Places of its own: other tests count on how many are taken of the engine's.)
+        let places = Places::default();
+        let mut each: Vec<usize> = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..4).map(|_| s.spawn(|| (0..2 * AT_ONCE).map(|_| free_place(&places)).collect::<Vec<_>>())).collect();
+            threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
+        each.sort_unstable();
+        each.dedup();
+        assert_eq!(each.len(), 8 * AT_ONCE);
+        let (free, all) = places.into_inner().unwrap();
+        assert_eq!(free.len(), AT_ONCE, "as many as are to rest, and none made in vain");
+        assert!(all == 9 * AT_ONCE && free.iter().all(|p| each.binary_search(p).is_err()));
     }
 
     #[test]

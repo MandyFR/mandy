@@ -13,6 +13,7 @@
 //! deletes it ([`forget`]), and what there is of it the driver has to open while the game starts, for a program nobody needs ([`wake`]).
 use std::collections::BTreeSet;
 use std::ffi::c_void;
+use std::io::Read;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -25,6 +26,7 @@ use windows::Win32::System::ProcessStatus::K32GetMappedFileNameW;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
 use windows::core::Interface;
 
+use super::filling::Memory;
 use crate::d3d::err;
 
 const WAKE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wake.dxil"));
@@ -159,6 +161,23 @@ pub(super) fn files() -> Vec<String> {
 const WINDOWS: &str = r"D3DSCache\";
 const AMD: &str = r"AMD\DxcCache\";
 const AMD_PREFIX: &str = "amd-";
+/// So much memory has to be left for the game and everybody else.
+const FOR_THE_GAME: u64 = 12 << 30;
+
+/// Reads a file of no more than so many bytes for nothing but that Windows has it in memory then.
+fn read_through(file: &Path, most: u64) -> std::io::Result<Option<u64>> {
+    let mut file = std::fs::File::open(file)?;
+    if file.metadata()?.len() > most {
+        return Ok(None);
+    }
+    let (mut some, mut all) = (vec![0u8; 4 << 20], 0);
+    loop {
+        match file.read(&mut some)? {
+            0 => return Ok(Some(all)),
+            n => all += n as u64,
+        }
+    }
+}
 
 fn number(n: &str) -> bool {
     (1..=16).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_hexdigit())
@@ -285,11 +304,24 @@ impl Place {
     }
 
     fn now(local: &Path, folder: &str) -> Option<Place> {
+        Self::file(local, folder).map(|(_, file)| Place { name: folder.to_owned(), made: file.creation_time(), bytes: file.len(), sizes: Vec::new() })
+    }
+
+    /// Windows' file itself.
+    fn file(local: &Path, folder: &str) -> Option<(PathBuf, std::fs::Metadata)> {
         let all = std::fs::read_dir(local.join(WINDOWS).join(folder)).ok()?.flatten().map(|file| file.path());
         // (There is one more for Direct3D's own. Both begin with the same length.)
         let of_card = |path: &PathBuf| path.extension().is_some_and(|e| e == "dxcache") && path.to_string_lossy().contains("_VEN_");
-        let file = all.filter(of_card).filter_map(|path| std::fs::metadata(path).ok()).max_by_key(std::fs::Metadata::len)?;
-        Some(Place { name: folder.to_owned(), made: file.creation_time(), bytes: file.len(), sizes: Vec::new() })
+        all.filter(of_card).filter_map(|path| std::fs::metadata(&path).ok().map(|file| (path, file))).max_by_key(|(_, file)| file.len())
+    }
+
+    /// Reads Windows' file from one end to the other if the PC has the memory for it, and for all the game takes: Windows keeps what was read as long as
+    /// nobody needs the memory. The driver looks a program up in hundreds of small reads, and a draw waits for that when it is one no run has drawn with
+    /// before. So many bytes; none: there is too little memory.
+    pub(super) fn read_ahead(&self) -> std::io::Result<Option<u64>> {
+        let file = local().and_then(|local| Self::file(&local, &self.name)).ok_or(std::io::ErrorKind::NotFound)?.0;
+        let free = Memory::now().map_or(0, |m| m.free());
+        read_through(&file, free.saturating_sub(FOR_THE_GAME))
     }
 
     /// It is there still, with all that was in it.
@@ -415,6 +447,18 @@ mod tests {
         for name in others {
             assert!(local.join(name).exists(), "{name}");
         }
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    #[test]
+    fn a_file_is_read_through_if_there_is_room_for_it() {
+        let local = crate::render::compiled::tests::folder("through");
+        std::fs::create_dir_all(&local).unwrap();
+        let file = local.join("some.dxcache");
+        std::fs::write(&file, vec![3; (4 << 20) + 5]).unwrap();
+        assert_eq!(read_through(&file, 5 << 20).unwrap(), Some((4 << 20) + 5));
+        assert_eq!(read_through(&file, 4 << 20).unwrap(), None);
+        assert!(read_through(&local.join("none"), u64::MAX).is_err() && Memory::now().unwrap().free() > 0);
         let _ = std::fs::remove_dir_all(&local);
     }
 

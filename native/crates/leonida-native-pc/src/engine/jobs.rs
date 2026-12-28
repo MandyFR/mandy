@@ -334,7 +334,9 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
         return 0;
     }
     let mut found = 0;
-    if state.looking.0.fetch_add(1, Relaxed) < look.at_once {
+    // (Only a limit reads how many look on. Without one the two locked writes to a line all workers share are left out.)
+    let counted = look.at_once < ALL;
+    if !counted || state.looking.0.fetch_add(1, Relaxed) < look.at_once {
         // SAFETY: the engine's own, or none.
         let second = unsafe { pool.second.as_ref() };
         let (begun, most) = (ticks(), u64::from(look.micros) * state.ticks);
@@ -359,7 +361,9 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
         count(if found != 0 { What::Found } else { What::Nothing }, 1);
         count(What::Looked, gone);
     }
-    state.looking.0.fetch_sub(1, Relaxed);
+    if counted {
+        state.looking.0.fetch_sub(1, Relaxed);
+    }
     found
 }
 

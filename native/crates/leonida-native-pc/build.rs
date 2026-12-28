@@ -204,14 +204,28 @@ fn compiler() -> PathBuf {
     newest.unwrap_or_else(|| "dxc".into())
 }
 
+/// What is made of a source: its name, source, profile, where it begins, what else the compiler is told.
+type Made = (&'static str, &'static str, &'static str, &'static str, &'static [&'static str]);
+
+macro_rules! shorter {
+    ($(($hash:literal, $stage:ident, $binds:literal, $nvidia:literal, $name:literal, $profile:literal, $source:literal, [$($more:literal),*])),* $(,)?) => {
+        &[$((concat!("shorter-", $name), concat!("shorter/", $source), $profile, "main", &["-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug", $($more),*])),*]
+    };
+}
+
+/// The game's programs in a shorter form (`render/shorter.rs`).
+const SHORTER: &[Made] = include!("src/render/shorter/list.rs");
+
 fn programs(out: &Path) {
     println!("cargo:rerun-if-changed=shaders");
+    println!("cargo:rerun-if-changed=src/render/shorter/list.rs");
     println!("cargo:rerun-if-env-changed=DXC");
     let (dxc, next, failed) = (compiler(), AtomicUsize::new(0), Mutex::new(Vec::new()));
+    let all: Vec<&Made> = PROGRAMS.iter().chain(SHORTER).collect();
     std::thread::scope(|s| {
         for _ in 0..4 {
             s.spawn(|| {
-                while let Some((name, source, kind, begins, more)) = PROGRAMS.get(next.fetch_add(1, Relaxed)) {
+                while let Some((name, source, kind, begins, more)) = all.get(next.fetch_add(1, Relaxed)) {
                     let run = Command::new(&dxc)
                         .args(["-nologo", "-T", kind, "-E", begins])
                         .args(*more)
@@ -219,7 +233,7 @@ fn programs(out: &Path) {
                         .arg(out)
                         .arg("-Fo")
                         .arg(out.join(format!("{name}.dxil")))
-                        .arg(format!("shaders/{source}.hlsl"))
+                        .arg(format!("shaders/{}.hlsl", source.trim_end_matches(".hlsl")))
                         .output();
                     match run {
                         Ok(run) if run.status.success() => {}
@@ -234,18 +248,25 @@ fn programs(out: &Path) {
     assert!(failed.is_empty(), "programs for the card:\n{}", failed.join("\n"));
 }
 
-/// `LEONIDA_NATIVE_USUAL=<file>`: the names of what runs usually draw with (`render/usual.rs`, whose tests make the file). Without it there are none.
-fn usual(out: &Path) {
-    println!("cargo:rerun-if-env-changed=LEONIDA_NATIVE_USUAL");
-    let names = match std::env::var_os("LEONIDA_NATIVE_USUAL").filter(|file| !file.is_empty()) {
-        Some(file) => {
-            println!("cargo:rerun-if-changed={}", Path::new(&file).display());
-            std::fs::read(&file).unwrap_or_else(|e| panic!("LEONIDA_NATIVE_USUAL: {}: {e}", Path::new(&file).display()))
-        }
-        None => Vec::new(),
+/// Lists that are handed in when it is built, for they are not kept in the source: `LEONIDA_NATIVE_USUAL=<file>`, the names of what runs usually draw
+/// with (`render/usual.rs`, whose tests make the file), and `LEONIDA_NATIVE_ELSEWHERE=<file>`, pipelines met on other PCs (`render/created.rs`). Without
+/// them there are none.
+fn handed_in(out: &Path) {
+    let given = |variable: &str, to: &str| {
+        println!("cargo:rerun-if-env-changed={variable}");
+        let list = match std::env::var_os(variable).filter(|file| !file.is_empty()) {
+            Some(file) => {
+                println!("cargo:rerun-if-changed={}", Path::new(&file).display());
+                std::fs::read(&file).unwrap_or_else(|e| panic!("{variable}: {}: {e}", Path::new(&file).display()))
+            }
+            None => Vec::new(),
+        };
+        std::fs::write(out.join(to), &list).unwrap_or_else(|e| panic!("writing {to}: {e}"));
+        list
     };
-    assert!(names.len().is_multiple_of(16), "LEONIDA_NATIVE_USUAL is no list of names");
-    std::fs::write(out.join("usual.bin"), names).expect("writing usual.bin");
+    assert!(given("LEONIDA_NATIVE_USUAL", "usual.bin").len().is_multiple_of(16), "LEONIDA_NATIVE_USUAL is no list of names");
+    let elsewhere = given("LEONIDA_NATIVE_ELSEWHERE", "elsewhere.bin");
+    assert!(elsewhere.is_empty() || elsewhere.starts_with(b"LNPSOS01"), "LEONIDA_NATIVE_ELSEWHERE is no list of pipelines");
 }
 
 fn main() {
@@ -259,5 +280,5 @@ fn main() {
     classic(&out);
     filters(&out);
     programs(&out);
-    usual(&out);
+    handed_in(&out);
 }

@@ -130,10 +130,18 @@ pub(super) const SOMETIME: usize = 2;
 struct Lanes {
     waiting: [VecDeque<Underway>; 3],
     paid: [u64; 3],
+    /// So many threads at the most do what is wanted sometime while something else keeps coming (`None`: all of them may).
+    most: Option<usize>,
+    /// How many do.
+    sometime: usize,
+    /// When something more urgent came last.
+    pressed: Option<Instant>,
 }
 
 impl Lanes {
     const PRICE: [u64; 3] = [1, 4, 16];
+    /// So long after the last of the more urgent reads one thread stays free for the next.
+    const PRESSED: Duration = Duration::from_millis(250);
 
     fn add(&mut self, lane: usize, reads: impl Iterator<Item = Underway>) {
         // (One that had nothing to do cannot save up for later.)
@@ -141,6 +149,9 @@ impl Lanes {
             && let Some(least) = (0..3).filter(|&other| !self.waiting[other].is_empty()).map(|other| self.paid[other]).min()
         {
             self.paid[lane] = self.paid[lane].max(least);
+        }
+        if lane != SOMETIME {
+            self.pressed = Some(Instant::now());
         }
         self.waiting[lane].extend(reads);
     }
@@ -153,7 +164,24 @@ impl Lanes {
     /// The next one for a helper and how urgent it is, if so many wait that it is wanted. (Urgent ones too: the engine marks nearly all of its reads
     /// so. While they were left out, no helper did a read in any of 38 play logs, with up to 1979 waiting and the longest wait 5.8 s.)
     fn next_for_help(&mut self, from: usize) -> Option<(usize, Underway)> {
-        (self.waiting() >= from).then(|| self.take()).flatten()
+        // (They come besides, so none of them is one that has to stay free.)
+        (self.waiting() >= from).then(|| self.take_of(|_| true)).flatten()
+    }
+
+    /// Whether one more thread may do what is wanted sometime. If all of them did, a texture the player is about to see would wait until one is
+    /// through with it.
+    fn may(&self) -> bool {
+        self.most.is_none_or(|most| self.sometime < most || self.pressed.is_none_or(|at| at.elapsed() >= Self::PRESSED))
+    }
+
+    /// A thread is through with what it took from this lane.
+    fn over(&mut self, lane: usize) {
+        self.sometime -= usize::from(lane == SOMETIME);
+    }
+
+    /// Somebody who sleeps could do something: he may have found only what he was not to begin.
+    fn spare(&self) -> bool {
+        self.most.is_some() && !self.waiting[SOMETIME].is_empty() && self.may()
     }
 
     fn waiting(&self) -> usize {
@@ -184,7 +212,14 @@ impl Lanes {
     }
 
     fn take(&mut self) -> Option<(usize, Underway)> {
-        let lane = (0..3).filter(|&lane| !self.waiting[lane].is_empty()).min_by_key(|&lane| self.paid[lane])?;
+        let may = self.may();
+        let (lane, next) = self.take_of(|lane| lane != SOMETIME || may)?;
+        self.sometime += usize::from(lane == SOMETIME);
+        Some((lane, next))
+    }
+
+    fn take_of(&mut self, may: impl Fn(usize) -> bool) -> Option<(usize, Underway)> {
+        let lane = (0..3).filter(|&lane| !self.waiting[lane].is_empty() && may(lane)).min_by_key(|&lane| self.paid[lane])?;
         let next = self.waiting[lane].pop_front()?;
         self.paid[lane] += next.cost() * Self::PRICE[lane];
         Some((lane, next))
@@ -334,12 +369,17 @@ fn part(buffer: &mut Vec<u8>, bytes: usize) -> &mut [u8] {
     &mut buffer[..bytes]
 }
 
+/// How many of the threads may do what is wanted sometime while the rest keeps coming. (With fewer than three, one is too many to go without.)
+fn background(threads: usize, on: bool) -> Option<usize> {
+    (on && threads >= 3).then(|| threads - 1)
+}
+
 impl Reads {
     /// With `threads` threads and [`helpers`].
     fn new(threads: usize, store: Option<Store>) -> Reads {
         let tables = Tables::builtin().inspect_err(|why| tracing::error!("files: no packed texture can be read: {why:?}")).ok();
         Reads {
-            lanes: Mutex::default(),
+            lanes: Mutex::new(Lanes { most: background(threads, crate::render::stays_on("LEONIDA_NATIVE_FILES_AHEAD")), ..Default::default() }),
             more: Condvar::new(),
             help: Condvar::new(),
             help_from: threads * 4,
@@ -380,9 +420,13 @@ impl Reads {
     fn work(&self, helps: bool) {
         stand(READS_AT);
         let mut room = Room { unpacks_at: Some(THREAD_PRIORITY_NORMAL), ..Room::default() };
+        let mut done = None;
         loop {
-            let (lane, next, behind) = {
+            let (lane, next, behind, spare) = {
                 let mut lanes = lock(&self.lanes);
+                if let Some(lane) = done.take() {
+                    lanes.over(lane);
+                }
                 let (lane, next) = loop {
                     let next = if helps { lanes.next_for_help(self.help_from) } else { lanes.take() };
                     if let Some(next) = next {
@@ -392,8 +436,14 @@ impl Reads {
                     lanes = wakes.wait(lanes).unwrap_or_else(|e| e.into_inner());
                 };
                 let behind = if lanes.waiting() > self.enough { lanes.behind(lane, &next.read) } else { Vec::new() };
-                (lane, next, behind)
+                (lane, next, behind, lanes.spare())
             };
+            if !helps {
+                done = Some(lane);
+                if spare {
+                    self.more.notify_one();
+                }
+            }
             let waited = next.since.elapsed();
             self.counts.waited.fetch_max(waited.as_micros() as u64, Relaxed);
             self.counts.late.fetch_add(if waited < LATE { 0 } else { 1 + behind.len() as u64 }, Relaxed);

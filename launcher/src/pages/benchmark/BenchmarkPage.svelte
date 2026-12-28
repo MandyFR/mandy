@@ -56,6 +56,7 @@
     },
   ]
   const savedFields: [string, MessageId][] = [
+    ['engine', 'settings.paths.section.engine'],
     ['resolution', 'benchmark.resolution'],
     ['profile', 'benchmark.profile'],
     ['upscaler', 'benchmark.upscaler'],
@@ -106,6 +107,9 @@
   function displayValue(key: string, value: string): string {
     if (key === 'profile') {
       return { 'series-s': 'Series S', 'series-x': 'Series X', 'ps5-pro': 'PS5 Pro' }[value] ?? value
+    }
+    if (key === 'engine') {
+      return t(value === 'native' ? 'settings.paths.engine.option.native' : 'settings.paths.engine.option.usual')
     }
     return choiceLabel(key, value, value === 'default' ? t('benchmark.defaultValue') : undefined)
   }
@@ -242,7 +246,7 @@
         number: (value) => number.format(value),
         settings: (run) =>
           savedFields
-            .slice(0, 6)
+            .slice(0, 7)
             .map(
               ([key, label]) =>
                 `${t(label)}${i18n.lang === 'fr' ? '\u00a0: ' : ': '}${displayValue(key, run.settings[key] ?? 'default')}`,
@@ -580,7 +584,13 @@
                   </button>
                 </td>
                 <td>{date.format(run.started * 1000)}</td><td>{run.track}</td>
-                <td>{variantName(run.variant)} · {run.warmup ? t('benchmark.warmup') : run.repeat}</td>
+                <td>
+                  {variantName(run.variant)} · {run.warmup ? t('benchmark.warmup') : run.repeat}{run.settings[
+                    'engine'
+                  ] === 'native'
+                    ? ' · ' + displayValue('engine', 'native')
+                    : ''}
+                </td>
                 <td>{t(statusLabels[run.status] ?? 'benchmark.interrupted')}</td>
                 <td>{run.summary ? number.format(run.summary.fps_mean) : '—'}</td>
                 <td>

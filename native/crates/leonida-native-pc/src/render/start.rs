@@ -10,6 +10,8 @@ use super::ahead::{Drawn, Wanted};
 use super::broken::Broken;
 use super::card;
 use super::compiled::{self, Compiled};
+use super::created;
+use super::desc::Pipeline;
 use super::device::{self, Device, Parts};
 use super::driver;
 use super::engine::Engine;
@@ -22,7 +24,7 @@ use super::objects::Objects;
 use super::pace::Pace;
 use super::pack::Pack;
 use super::pipelines::{Pipelines, kept_here};
-use super::prepare;
+use super::{preload, prepare};
 use super::programs::Programs;
 use super::recorder::Renderer;
 use super::sampler_places;
@@ -112,12 +114,13 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let card::Card { device, graphics, .. } = card::get().ok_or("PC renderer: there is no device")?;
     let device = device.clone();
     let folder = folder(places);
-    prepare::before_play(&device, places);
+    let prepared = prepare::before_play(&device, places);
     let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref());
     super::rr::made::if_wanted(&places.programs.with_file_name("render.raw.pack"));
     let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("LEONIDA_NATIVE_RENDER_SWAP").map(Into::into)).with_raw(&places.programs.with_file_name("render.raw.pack")).with_more(&places.more()));
     super::rr::raw_is_there(pack.any_raw());
     let most = std::env::var("LEONIDA_NATIVE_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
+    let preload = preload::asked(most);
     let pipelines = Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most).without(broken(&device, folder.as_deref())).guarded(without_it);
     let space = Arc::new(Space::new(&device)?);
     let textures = Arc::new(Textures::new(&device)?);
@@ -137,7 +140,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let screen = Arc::new(Screen::new(&device, lists.queue(0).clone(), textures.clone(), Box::new(Asked), |_| window::handle(), crate::panels::over)?);
     // SAFETY: the caller's.
     let engine = unsafe { Engine::at(base) };
-    let met = Arc::new(Met::new(pack));
+    let met = Arc::new(Met::new(pack.clone()));
     let made: &'static Device = Box::leak(Device::new(Parts {
         objects: Objects::new(lists.clone(), screen.clone(), base),
         writer: Writer::new(views.clone(), engine.views),
@@ -166,8 +169,9 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         return Err("PC renderer: it is there already".into());
     }
     if let Some(folder) = folder {
-        let known = known(places);
-        thread("pc-met".into(), Box::new(move || met.work(&folder, &known)))?;
+        let (known, r, soon) = (known(places), r.clone(), super::stays_on("LEONIDA_NATIVE_PIPELINES_SOON"));
+        let make = move |of: &Pipeline| if soon { r.programs.soon(of) };
+        thread("pc-met".into(), Box::new(move || met.work(&folder, &known, &make)))?;
     }
     {
         let l = lists.clone();
@@ -222,7 +226,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         let ahead = move || {
             r.programs.ahead(&before);
             let began = Instant::now();
-            let usual = r.programs.usual(&lists, &before);
+            let others = r.programs.usual(&lists, &before);
+            let usual = others.len();
             let took = began.elapsed().as_secs_f64() * 1000.0;
             tracing::info!("PC renderer: made ahead: of {} pipelines this PC drew with, and {usual} more that runs usually draw with ({took:.0} ms)", before.len());
             match driver::wake(&device) {
@@ -232,6 +237,13 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             let new = r.programs.keep(&own);
             if new > 0 {
                 tracing::info!("PC renderer: {new} pipelines the last runs met are compiled and kept");
+            }
+            // (Where the step before play did not say that nothing is missing, most of the others are not on disk, and each would be a compile.)
+            let room = if prepared { preload.saturating_sub(before.len() + usual) } else { 0 };
+            if room > 0 {
+                let all = lists.iter().flat_map(|list| created::pipelines(list).unwrap_or_default()).chain(prepare::elsewhere(&pack).cloned());
+                let more = preload::likely(all.collect(), [before, others].concat(), room);
+                preload::fill(&r.programs, &more);
             }
         };
         thread("pc-ahead".into(), Box::new(ahead))?;

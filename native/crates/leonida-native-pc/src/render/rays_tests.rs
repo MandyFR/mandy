@@ -327,3 +327,36 @@ fn a_card_without_rays_has_room_for_what_nobody_builds() {
 fn a_variable_goes_before_what_the_card_wants() {
     assert_eq!([Some("1"), Some(" 0 "), Some("x"), None].map(|v| (said(v, true), said(v, false))), [(true, true), (false, false), (true, false), (true, false)]);
 }
+
+/// Says on which thread it was freed; may be held up there.
+struct Told(std::sync::mpsc::Sender<std::thread::ThreadId>, Option<std::sync::mpsc::Receiver<()>>);
+
+impl Drop for Told {
+    fn drop(&mut self) {
+        if let Some(held) = self.1.take() {
+            let _ = held.recv();
+        }
+        let _ = self.0.send(std::thread::current().id());
+    }
+}
+
+/// A frame's end hands buffers over and goes on, even while another is being freed; what the queue has no room for is freed at once, and nothing is left
+/// when it is all over.
+#[test]
+fn buffers_of_builds_are_freed_beside_the_frame() {
+    let (say, freed) = std::sync::mpsc::channel();
+    let (go, held) = std::sync::mpsc::channel();
+    let me = std::thread::current().id();
+    let drops = Drops::new(true);
+    drops.release(vec![Told(say.clone(), Some(held))]);
+    // (The first may still lie in the queue.)
+    for _ in 0..DROPS_WAITING + 2 {
+        drops.release(vec![Told(say.clone(), None)]);
+    }
+    let here = freed.try_iter().inspect(|by| assert_eq!(*by, me)).count();
+    assert!((2..=3).contains(&here), "{here}");
+    go.send(()).unwrap();
+    drop(drops);
+    let there = freed.try_iter().inspect(|by| assert_ne!(*by, me)).count();
+    assert_eq!(here + there, DROPS_WAITING + 3);
+}
