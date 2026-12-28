@@ -201,6 +201,23 @@ fn what_is_brought_up_to_date_is_built_fast_on_intels_newer_cards() {
     TEST_INTEL.set(None);
 }
 
+#[test]
+fn the_empty_structure_lies_apart_on_intels_cards() {
+    use crate::render::card::{Intel, TEST_INTEL};
+    let Some((_gpu, usual)) = rays() else { return };
+    assert!(usual.holds(usual.nothing) && usual._nothing.is_none());
+    for card in [Intel::First, Intel::Other] {
+        TEST_INTEL.set(Some(card));
+        let made = rays();
+        TEST_INTEL.set(None);
+        let (gpu, r) = made.expect("as before");
+        assert!(r.nothing != 0 && !r.holds(r.nothing) && r._nothing.is_some(), "{card:?}");
+        assert_eq!((r.nothing % ALIGN, r.at(r.nothing), r.beside(r.nothing)), (0, None, None));
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+}
+
 /// Numbers that look like chance and are the same every time.
 fn chance(seed: &mut u64) -> u32 {
     *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
