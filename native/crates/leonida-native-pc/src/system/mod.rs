@@ -177,9 +177,11 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
     let card = crate::render::card_memory();
     let may = crate::render::limit::of(card);
     let small = small_card(may).filter(|_| game.stream_budget.is_none());
+    let taken = small.map(|_| aim::taken(others_hold(), card, may));
+    let _ = TAKEN.set(taken);
     let asked = streamed::Asked {
         target: game.stream_budget.or(small),
-        taken: small.map_or(0, |_| aim::taken(others_hold(), card, may)),
+        taken: taken.unwrap_or(0),
         // (What the player says, counts.)
         follows: game.stream_budget.is_none(),
         awaited: reads::into,
@@ -233,6 +235,13 @@ fn others_hold() -> u64 {
     let has = others.map_or("an unknown number of".into(), |bytes| (bytes >> 20).to_string());
     tracing::info!("streamed memory: other programs hold {has} MiB of the card");
     others.unwrap_or(0)
+}
+
+static TAKEN: OnceLock<Option<u64>> = OnceLock::new();
+
+/// What other programs held of a card with little memory past the usual when the game began ([`aim::taken`]); nothing: nobody asked.
+pub(crate) fn taken_by_others() -> Option<u64> {
+    TAKEN.get().copied().flatten()
 }
 
 /// The engine begins a frame: once a second what it aims to have follows the room on the card, if that has little memory.
