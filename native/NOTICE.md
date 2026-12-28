@@ -1368,3 +1368,7 @@ threads), `files.rs`, `files_card.rs` (what goes ahead, buffers given back, work
 `crates/leonida-native-pc/src/render/itself.rs`, `driver_profile.rs` (`on_disk`, `closed`, `plain`)
 
 - From TrustNo1/Darner v2026.12.27.01 (`b60b90be`, `a1c03f62`, `20999b80`, `a8860e49`, `234959e4`, GPL-3.0-or-later).
+
+`crates/leonida-native-pc/shaders/shorter/`, `src/render/shorter.rs`, `src/render/shorter/list.rs`
+
+- The shorter programs are from recompdev/tequila 0.8.0 (`2f7e0130`, GPL-3.0-or-later).
