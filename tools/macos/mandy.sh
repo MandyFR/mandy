@@ -6,7 +6,7 @@
 #   MANDY_HOME      Mandy's own folder: its Wine prefix, cache, saves, logs, mandy.conf (~/Library/Application Support/Mandy)
 #   MANDY_GAME_DIR  the folder of the player's own copy of the game (it is only read)
 #   MANDY_PROGRAM   the folder with leonida.exe and native/
-#   MANDY_CONSOLE   the console the game is told it runs on: series-s (else this) or series-x
+#   MANDY_CONSOLE   the console the game is told it runs on: series-s or series-x (else what the menu, F1, was told last, else series-s)
 #   WINE            CrossOver's Wine with D3DMetal in it (else target/wine-cx/bin/wine of this checkout)
 #   LEONIDA_*, WINE*, ROSETTA_*  anything of the game's or Wine's own: what the player says goes before what stands here
 # It ends with 2 and says what is missing, with 3 if Mandy is running already, else as the game ended.
@@ -86,8 +86,10 @@ if ! theirs "$COMPILER"; then
 fi
 # (Else Wine draws for a screen of half the size each way, and macOS blows that up. Said once: what the player makes of it stays.)
 grep -qs '"RetinaMode"=' "$WINEPREFIX/user.reg" || "$WINE" reg add 'HKCU\Software\Wine\Mac Driver' /v RetinaMode /t REG_SZ /d Y /f >> "$log" 2>&1
+# (The native engine knows the console by the command line alone: what the menu keeps for the next start is read here.)
+chosen=; [ -z "$options" ] || chosen="$(tr -d '\r' < "$(dirname "$options")/menu_style.ini" 2>/dev/null | sed -n 's/^[[:blank:]]*console[[:blank:]]*=[[:blank:]]*\(series-[sx]\)[[:blank:]]*$/\1/p' | tail -1)"
 cd "$MANDY_PROGRAM" || exit 2
-"$WINE" leonida.exe run "$(win "$GAME")" --console "${MANDY_CONSOLE:-series-s}" --execute "$@" >> "$log" 2>&1
+"$WINE" leonida.exe run "$(win "$GAME")" --console "${MANDY_CONSOLE:-${chosen:-series-s}}" --execute "$@" >> "$log" 2>&1
 code=$?
 [ $code = 0 ] || echo "Mandy: the game ended with $code. Its log: $log" >&2
 exit $code

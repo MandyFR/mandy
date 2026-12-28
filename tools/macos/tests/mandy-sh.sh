@@ -46,6 +46,16 @@ has "$(cat "$H/logs/mandy.log" 2>/dev/null)" "the game says something" "the log 
 fresh; run FAKE_EXIT=7 bash "$MANDY"; ok "$CODE" 7 "a game that ends badly is told"
 fresh; echo MANDY_CONSOLE=series-x > "$H/mandy.conf"; run bash "$MANDY"; has "$(grep '^== ' "$SAID")" "--console series-x" "the console mandy.conf names"
 
+echo "-- the console chosen in the menu"
+MENU="data/7952987A/menu_style.ini"; menu() { mkdir -p "$H/data/7952987A"; printf "$1" > "$H/$MENU"; }
+console() { sed -n 's/^== leonida.exe .*--console \([^ ]*\).*/\1/p' "$SAID"; }
+fresh; menu 'menu_size = 120\nconsole = series-x\n'; run bash "$MANDY"; ok "$(console)" series-x "it is there at the next start"
+fresh; menu 'console = series-x\r\n'; run bash "$MANDY"; ok "$(console)" series-x "with the line ends of Windows too"
+fresh; menu 'console = series-x\nconsole=series-s\n'; run bash "$MANDY"; ok "$(console)" series-s "the last line goes, as in the menu"
+fresh; menu 'console = series-x\n'; run MANDY_CONSOLE=series-s bash "$MANDY"; ok "$(console)" series-s "MANDY_CONSOLE goes before it"
+fresh; menu 'console = $(touch ran) --strict\n'; run bash "$MANDY"; ok "$(console)" series-s "a word that is no console is none"
+fresh; menu 'menu_size = 120\n'; run bash "$MANDY"; ok "$(console)" series-s "nothing chosen: Series S"
+
 echo "-- what the player chose stays"
 fresh; run WINEMSYNC=0 LEONIDA_RESOLUTION=1280x720 LEONIDA_NATIVE_RAY_TRACING=off bash "$MANDY"
 ok "$(said WINEMSYNC)" 0 "WINEMSYNC from outside"
