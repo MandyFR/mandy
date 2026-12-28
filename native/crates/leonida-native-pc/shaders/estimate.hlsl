@@ -55,6 +55,12 @@ void put(uint at, float4 v) { raw_points.Store4(at * 16, asuint(v)); }
 // where its light goes.
 #define MORE (OTHER_Z + PX * PY)
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+// What the engine left in a picture, as numbers that can be reckoned with: no number and less than nothing are nothing, and what has no end is the
+// brightest there is (as in rr_energy.hlsl). Made darker by its own brightness it was no number (endless times nought), and so was all it was mixed with.
+float3 bounded(float3 c) {
+    const float most = 65000.0;
+    return float3(c.x > 0.0 ? min(c.x, most) : 0.0, c.y > 0.0 ? min(c.y, most) : 0.0, c.z > 0.0 ? min(c.z, most) : 0.0);
+}
 // The keep's share of the new frame in a cell's light (the rest is the frame before).
 static const float KEEP_NEW = 0.5;
 // A texel counts for no more than this many times the room's slow mean. The title lights what is
@@ -329,9 +335,11 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     }
     float far = float(at.z) / float(d);
     float cap = other * lerp(dot(room.rgb, LUMA), dot(seen_there, LUMA), far);
-    float3 c = scattered[at];
+    float3 was = scattered[at];
+    float3 c = bounded(was);
     float has = dot(c, LUMA);
-    if (has > cap) scattered[at] = c * (cap / has);
+    if (has > cap) c *= cap / has;
+    if (has > cap || any(isnan(was)) || any(isinf(was))) scattered[at] = c;
 }
 
 RWTexture2D<float3> reflected : register(u0);
@@ -382,8 +390,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.1 * all, 3.0 * all);
     found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
-    float3 was = reflected[at.xy];
-    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    float3 was = bounded(reflected[at.xy]);
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, other);
@@ -411,8 +418,7 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     }
     found *= level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
-    float3 was = reflected[at.xy];
-    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    float3 was = bounded(reflected[at.xy]);
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, other);
@@ -534,7 +540,7 @@ void measured(uint3 id : SV_DispatchThreadID) {
     float3 least = min(max(room, 0.0) * level * 3.5449077, 65000.0);
     uint2 was = records.Load2(id.x * 56);
     float3 mean = float3(f16tof32(was.x), f16tof32(was.x >> 16), f16tof32(was.y));
-    mean = float3(isnan(mean.x) ? 0.0 : mean.x, isnan(mean.y) ? 0.0 : mean.y, isnan(mean.z) ? 0.0 : mean.z);
+    mean = float3(mean.x <= 65504.0 ? mean.x : 0.0, mean.y <= 65504.0 ? mean.y : 0.0, mean.z <= 65504.0 ? mean.z : 0.0);
     uint3 now = f32tof16(max(mean, least));
     records.Store2(id.x * 56, uint2(now.x | now.y << 16, now.z | (was.y & 0xffff0000)));
 }
@@ -574,7 +580,7 @@ Corner corner(uint i : SV_VertexID) {
 }
 [RootSignature(RS)]
 float4 mirror(Corner at) : SV_Target {
-    float3 c = max(colour.Load(int3(int2(at.at.xy), 0)).rgb, 0.0);
-    if (decode > 0.0) c = pow(c, 2.2);
+    float3 c = bounded(colour.Load(int3(int2(at.at.xy), 0)).rgb);
+    if (decode > 0.0) c = min(pow(c, 2.2), 65000.0);
     return float4(c * at.around, 0.0);
 }

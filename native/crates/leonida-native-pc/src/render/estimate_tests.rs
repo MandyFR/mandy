@@ -19,7 +19,7 @@ const RESOLVES_BY_NUMBER: &str = "RWTexture2D<uint> o : register(u0, space2);
 const MISSES: &str = "RWTexture2D<float3> o : register(u0, space2);
     [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { o[p] = 1; }";
 const AIR: &str = "RWTexture3D<float3> o : register(u0, space2);
-    [numthreads(8, 8, 8)] void main(uint3 p : SV_DispatchThreadID) { o[p] = 100; }";
+    [numthreads(8, 8, 8)] void main(uint3 p : SV_DispatchThreadID) { o[p] = p.x == 1 ? asfloat(0x7f800000) : p.x == 2 ? asfloat(0x7fc00000) : 100; }";
 const NOTHING: &str = "[numthreads(1, 1, 1)] void main() {}";
 /// Draws nothing, but has the picture it reads.
 const DRAWS_NOTHING: &str = "Texture2D<float4> colours : register(t0, space2);
@@ -152,6 +152,11 @@ impl Room {
 
     /// The light's bits, and the picture `of`, at a texel in the middle.
     fn shows(&mut self, of: usize) -> (u32, [f32; 3], [f32; 3]) {
+        self.shows_at(of, 4)
+    }
+
+    /// The same at column `x`.
+    fn shows_at(&mut self, of: usize, x: usize) -> (u32, [f32; 3], [f32; 3]) {
         self.d.bind(0, 8, self.d.record(40 + 2 * of as u32));
         for p in &self.pictures[..FAR] {
             self.d.rec.texture_barrier([3, 6], *p, [u32::MAX, 0, 0, 0, 0, 0]);
@@ -161,7 +166,7 @@ impl Room {
         for p in &self.pictures[..FAR] {
             self.d.rec.texture_barrier([6, 3], *p, [u32::MAX, 0, 0, 0, 0, 0]);
         }
-        let at = &all[16 * (4 * 8 + 4)..];
+        let at = &all[16 * (4 * 8 + x)..];
         let three = |i: usize| std::array::from_fn(|c| f32::from_bits(at[i + c]));
         (at[0], three(4), three(8))
     }
@@ -278,6 +283,10 @@ fn what_rays_would_find_is_estimated() {
     assert!((light[0] / light[1] - 2.0).abs() < 0.1 && (light[1] / light[2] - 2.0).abs() < 0.1, "{light:?}");
     // The air scatters no more than the light around, which is 1.2 bright.
     assert!(air[0] > 0.5 && air[0] < 1.5, "{air:?}");
+    // Air that scatters without end is as bright as the rest, not no number; what was none is nothing.
+    let endless = room.shows_at(KEPT, 1).2;
+    assert!(endless.iter().zip(air).all(|(a, b)| (a - b).abs() < 0.02), "{endless:?} for {air:?}");
+    assert_eq!(room.shows_at(KEPT, 2).2, [0.0; 3]);
     assert_eq!(room.shows(REFLECTED).1, [0.0; 3]);
     // Two places' light was measured: three times the light around at least.
     let half = |v: u32| {
