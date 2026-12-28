@@ -86,6 +86,12 @@ its start, so being late once does not add up; an event happens once a tick; and
 length is what the limit in the engine's settings says (`frame_rate`, `LEONIDA_NATIVE_FRAME_RATE`), from the moment they become current, and not what the engine
 asks for: that is whole refreshes of a screen of 60, and for the limit before the last change, because it asks before it takes over new settings.
 
+Frames that take longer than a tick would be shown as they come, one after 15 ms and the next after 25. With `frame_pacer` (`LEONIDA_FRAME_PACER`, on unless
+the player turns it off) one that is ready early is held until the usual time between frames has passed; a late one is never held. That is the usual
+engine's own pacer (`classic/steady.rs`). It stands aside while pictures are generated, while `refresh.rs` counts by the screen and while the game rests
+(`evens`). Reflex hears that the frame's work is handed over before the hold, and Frame Warp turns the picture behind it. A scene's `measure` says in its line
+`shown` by how much one picture took longer than the one before.
+
 `stay_under_screen` (`frames.rs`) lowers that rate where the finished frames, generated ones too, would be more than the window's screen shows: a little
 under its rate (116 for 120 Hz, 138 for 144), divided by how many pictures there are to each of the engine's frames now, and never under 30. The screen's
 rate is what Windows says of the one the window is on, asked again when that changes. Off unless the player turns it on.
@@ -454,6 +460,9 @@ views lie in the engine's order, so its ready tables need no copy at all. A tabl
 | 606,784 .. +3 | tables, shifts, null, strides: the table every root signature has |
 | behind | a ring for the views made for one draw |
 
+Where the engine has no object, a view shows nothing: programs read noughts, and what they write goes nowhere. It is of the kind that was asked for, a buffer
+or a texture, to read or to write (`Views::nothing`): what a program finds in a view of another kind Direct3D does not say.
+
 A raw view on the PC begins at a multiple of 16 bytes; the rest is a shift, which stands in the word of a table and in `t253`.
 
 ### Records
@@ -536,6 +545,10 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   22 minutes of driving this made nearly all of the longest frames. Seven of ten programs made in that time had been drawn with before and were only not
   there. So all of those are made at the start, and stay (below). For one a draw waited 20 ms and more for, the log says how much of that its thread was at
   work: next to nothing means that it stood at that lock.
+
+  And what no run has drawn with yet still comes from that file, in hundreds of small reads. So the start reads it from end to end once, in the
+  background (`Place::read_ahead`), if it leaves 12 GB of the PC's memory free: Windows keeps it as long as nobody needs the memory. So it does behind the step
+  before play, which writes far more than Windows keeps. (Not AMD's own archives.) `LEONIDA_NATIVE_RENDER_READ_FINISHED=0`: not read.
 
   What was tried with 568 pipelines that had been drawn with, on one thread, each time in a program at a path the driver had never seen
   (`trial.rs`, 12-23, driver 621.47):
@@ -1050,6 +1063,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_RENDER_PACK=<file>` | the finished programs, with the list of the engine's pipelines beside them (`.pipelines`); without it `render.pack` beside the program |
 | `LEONIDA_NATIVE_RENDER_COMPILE=<threads>` | compiles every pipeline that is not kept yet, and ends; the title does not run |
 | `LEONIDA_NATIVE_RENDER_PREPARE=0` | the start does not look whether pipelines are missing, and compiles none before play |
+| `LEONIDA_NATIVE_RENDER_READ_FINISHED=0` | the finished programs are not read into memory at the start; draws want them from the drive one by one |
 | `LEONIDA_NATIVE_RENDER_KEEP=0` | compiled pipelines are neither kept nor used from disk |
 | `LEONIDA_NATIVE_RENDER_PIPELINES=<n>` | so many pipeline states stay at the most, whatever memory the PC has (few of them: a test of taking away and making again) |
 | `LEONIDA_NATIVE_CARD_BUDGET_MB=<n>` | the game takes no more of the card's memory than this (4096, 6144, 8192, 10240, 12288) |
@@ -1077,6 +1091,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_SHORTER=1`, `=<hash>[,...]` | 51 shorter versions of 40 of the game's programs, off until they were looked at in the game; `1`: all, hashes: all but those. Each is used only where its bindings, signatures and wanted features fit the pack's own |
 | `LEONIDA_NATIVE_ANISO=<0 to 16>`, `LEONIDA_NATIVE_ANISO_ALL=0` | samples for surfaces seen at a slant (16); only where the engine's sampler asks for several itself |
 | `LEONIDA_NATIVE_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 5 s |
+| `LEONIDA_NATIVE_RENDER_NOTHING_BY_KIND=0` | views of nothing that programs write to are views to read, as they were |
 | `LEONIDA_NATIVE_RENDER_RAYS=0` | no structures for rays are built: all are empty |
 | `LEONIDA_NATIVE_RENDER_TIMES=1`, `=2`, `=0` | the card's clock for all frames, or for none (else a few of every 3,600) |
 | `LEONIDA_NATIVE_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |

@@ -60,6 +60,11 @@ impl Memory {
         }
     }
 
+    /// What the PC has free.
+    pub(super) fn free(&self) -> u64 {
+        self.free
+    }
+
     /// This process has far more than it ever needs, or it fills the PC and that is nearly full. (Where others fill it, an end of this one would not
     /// help for long.)
     pub(super) fn is_too_much(&self) -> bool {

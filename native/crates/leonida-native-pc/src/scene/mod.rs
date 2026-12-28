@@ -144,6 +144,15 @@ fn latest(times: &[f32], ms: f32) -> Vec<f32> {
     times[times.len() - n.count()..].to_vec()
 }
 
+/// How evenly these pictures came: an eye sees by how much one takes longer than the one before, whatever the rate.
+fn steps(times: &[f32]) -> String {
+    let Some(most) = times.iter().copied().reduce(f32::max) else { return "nothing".into() };
+    let steps: Vec<f32> = times.windows(2).map(|w| (w[1] - w[0]).abs()).collect();
+    let mean = steps.iter().fold(0.0, |all, ms| all + ms) / steps.len().max(1) as f32;
+    let large = steps.iter().filter(|&&ms| ms > 5.0).count();
+    format!("{mean:.1} ms from one picture to the next, {large} times more than 5 ms, the longest {most:.1} ms")
+}
+
 fn number(s: &str, what: &str) -> Result<f32, String> {
     s.trim().parse::<f32>().ok().filter(|v| v.is_finite()).ok_or_else(|| format!("{what} `{s}` is not a number"))
 }
@@ -555,6 +564,7 @@ impl Scene {
                     let times = latest(&crate::render::frames::last_minute(), *ms as f32);
                     let long: f32 = times.iter().sum();
                     tracing::info!("scene: measure {name}: {} frames in {long:.0} ms, {:.1} a second, {}", times.len(), 1000.0 * times.len() as f32 / long.max(1.0), stamp(frame));
+                    tracing::info!("scene: shown {name}: {}", steps(&times));
                     if let Some(bench) = &mut self.bench {
                         bench.takes(name, times);
                     }
@@ -811,6 +821,8 @@ mod tests {
     fn a_measure_is_of_the_last_frames() {
         assert_eq!(latest(&[50.0, 20.0, 30.0, 10.0], 45.0), [30.0, 10.0]);
         assert_eq!((latest(&[], 10.0), latest(&[5.0], 10.0)), (vec![], vec![5.0]));
+        assert_eq!(steps(&[10.0, 20.0, 10.0, 20.0, 20.0]), "7.5 ms from one picture to the next, 3 times more than 5 ms, the longest 20.0 ms");
+        assert_eq!((steps(&[5.0]), steps(&[])), ("0.0 ms from one picture to the next, 0 times more than 5 ms, the longest 5.0 ms".into(), "nothing".to_owned()));
         assert_eq!(parse("measure city 10").unwrap(), [Step::Measure("city".into(), 10_000)]);
         assert!(parse("measure city").is_err() && parse("measure city 600").is_err() && parse("decide").is_err());
         assert_eq!(run("wait 1\nmeasure a 2\nclock 6:00", 1, false).0, End::Done);

@@ -1372,3 +1372,12 @@ threads), `files.rs`, `files_card.rs` (what goes ahead, buffers given back, work
 `crates/leonida-native-pc/shaders/shorter/`, `src/render/shorter.rs`, `src/render/shorter/list.rs`
 
 - The shorter programs are from recompdev/tequila 0.8.0 (`2f7e0130`, GPL-3.0-or-later).
+
+Parts of `crates/leonida-native-pc/src`, each with the commit it is after
+
+- From vodka-continued 1.1.3 (`b2676aa`, GPL-3.0-or-later): the line `shown` of a scene's measure (`scene/mod.rs`, `1dcbc82`);
+  reading the finished programs ahead (`render/driver.rs`, `render/prepare.rs`, `afd96fe`);
+  searching only earlier changes of textures (`render/layouts.rs`, `41e4719`);
+  tile mappings by range (`render/mapper.rs`, `0f0c510`, `007e9e1`);
+  views of nothing by their kind (`render/views.rs`, `8ff2471`);
+  the panels' empty texts (`panels/paint.rs`, `02cf4ed`).
