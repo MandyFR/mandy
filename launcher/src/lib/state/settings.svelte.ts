@@ -16,10 +16,12 @@ import { MENU_PREFIX, applyMfgDefault, mfgUnlockerMenuWrite, mfgUnlockerWrites, 
 import { tabModifiedCount } from './settingsView'
 import { CHECKED_AT_START } from './setupRules'
 import { THEME_PRESET, themeFromPreset, type ThemeId } from './theme'
-import { messageOf } from '../util'
+import { messageOf, onMac } from '../util'
 
-/** settings.ini's key of the output size, the launch option `resolution` (`#followResolution`). */
+/** settings.ini's key of the output size, the launch option `resolution` (`#followFile`). */
 const RESOLUTION = 'resolution'
+/** On a Mac: the console chosen in F1 for the next start (`settings.rs`, `CONSOLE`). */
+const F1_CONSOLE = MENU_PREFIX + 'console'
 
 /** The ids of closed messages that are kept: the team's file holds one message at a time. */
 const MESSAGES_KEPT = 50
@@ -189,7 +191,7 @@ export class SettingsStore {
         if (request !== this.#loadRequest || this.#valueWrites > 0) return
         this.#loaded = snapshot
         this.#readError = null
-        this.#followResolution()
+        this.#followFile()
       } catch (error) {
         if (request === this.#loadRequest) this.#readError = messageOf(error)
       }
@@ -205,13 +207,14 @@ export class SettingsStore {
 
   /**
    * A launch option: saved with config.json. The resolution is written into settings.ini too, where the game's F1 menu
-   * keeps it (`#followResolution`). A console chosen is that console alone: the PS5 Pro preset goes, with what it set.
+   * keeps it (`#followFile`). A console chosen is that console alone: the PS5 Pro preset goes, with what it set.
    */
   setLaunch<K extends keyof LaunchOptions>(key: K, value: LaunchOptions[K]): void {
     this.#config.launch[key] = value
     if (key === 'console') this.#undoPs5Pro()
     void this.#saveConfig()
     if (key === 'resolution') this.setValue(RESOLUTION, String(value))
+    if (key === 'console' && onMac()) this.setValue(F1_CONSOLE, String(value))
     if (key === 'console' && PICTURE_PRESET in this.values) this.setValue(PICTURE_PRESET, 'default')
   }
 
@@ -371,10 +374,20 @@ export class SettingsStore {
    * follows the file (a written `default` too) whenever it is read. A file without the line leaves the option as it is
    * (PLAY writes it there); a change of the row not written yet wins.
    */
-  #followResolution(): void {
+  #followFile(): void {
+    this.#followConsole()
     const written = this.#loaded[RESOLUTION]
     if (written === undefined || RESOLUTION in this.#pending || written === this.#config.launch.resolution) return
     this.#config.launch.resolution = written
+    void this.#saveConfig()
+  }
+
+  /** The same for the console on a Mac, whose engine is told it by PLAY alone: what F1 was told last is the launcher's too. */
+  #followConsole(): void {
+    const written = this.#loaded[F1_CONSOLE]
+    if (!onMac() || written === undefined || F1_CONSOLE in this.#pending || written === this.#config.launch.console)
+      return
+    this.#config.launch.console = written
     void this.#saveConfig()
   }
 
@@ -723,7 +736,7 @@ export class SettingsStore {
         this.#saves++
         if (this.#valueWrites === 0) {
           this.#loaded = result
-          this.#followResolution()
+          this.#followFile()
         }
         this.#busy--
         onAnswer?.(true)

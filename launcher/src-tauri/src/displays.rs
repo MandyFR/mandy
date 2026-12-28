@@ -25,6 +25,8 @@ pub struct Screen {
     pub primary: bool,
     /// Of its GDI name: 2 for `\\.\DISPLAY2`.
     pub number: u32,
+    /// A MacBook's own: sizes of its shape are offered for it alone (`macSizes.ts`).
+    pub builtin: bool,
 }
 
 /// `LEONIDA_DISPLAY` for the game, unset for the last used display. An unknown value counts as last used, and never
@@ -37,10 +39,8 @@ pub fn launch_value(value: &str) -> Option<String> {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
-pub fn screens() -> Vec<Screen> {
-    Vec::new()
-}
+#[cfg(target_os = "macos")]
+pub use crate::mac::screens;
 
 /// A monitor as the desktop knows it: its name, where it begins and its size, in physical pixels.
 #[cfg(target_os = "linux")]
@@ -72,6 +72,7 @@ pub fn of_wine(said: &serde_json::Value, monitors: &[Monitor]) -> Vec<Screen> {
                 height: size("height")?,
                 primary: of.get("primary")?.as_bool()?,
                 number: number("number")? as u32,
+                builtin: false,
             },
         })
     };
@@ -144,6 +145,7 @@ mod windows_displays {
                     height,
                     primary: found.StateFlags.0 & DISPLAY_DEVICE_PRIMARY_DEVICE.0 != 0,
                     number: digits.parse().unwrap_or_default(),
+                    builtin: false,
                     id: id.unwrap_or(device),
                 })
             })

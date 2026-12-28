@@ -141,13 +141,13 @@ struct Active {
     /// With the native engine, whose game is a program below leonida.exe.
     family: Option<closing::Family>,
     /// Linux: what asks the game to close ([`closing::askers`]), until it is used.
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     askers: Vec<Command>,
     /// Linux: the native engine is asked for, which takes longer.
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     asks_native: bool,
     /// Linux: it reached no window of the game, which has to be ended.
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     nobody: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -163,9 +163,9 @@ impl Active {
     /// Ends the game that was asked to close and did not in time: the time it had, when it did so. (On Linux also one that
     /// could not be asked, of which nothing is told.)
     fn end_if_late(&mut self, now: Instant) -> Result<Option<Duration>> {
-        #[cfg(target_os = "linux")]
+        #[cfg(not(windows))]
         let nobody = self.nobody.load(std::sync::atomic::Ordering::Acquire);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
         let nobody = false;
         let Some(asked) = self.asked.filter(|asked| nobody || now.saturating_duration_since(asked.at) >= asked.within) else {
             return Ok(None);
@@ -710,7 +710,7 @@ const ASK_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
 #[cfg(not(windows))]
 const ASK_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-#[cfg(target_os = "linux")]
+#[cfg(not(windows))]
 fn wrap_prepared(
     prepared: &Command,
     config: &Config,
@@ -725,7 +725,7 @@ fn wrap_prepared(
         .get_envs()
         .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_os_string())))
         .collect();
-    crate::linux::wrap_windows_command(
+    crate::host::wrap_windows_command(
         config,
         base,
         Path::new(prepared.get_program()),
@@ -740,7 +740,9 @@ fn wrap_prepared(
 fn end_child(child: &mut Child) -> Result<()> {
     #[cfg(target_os = "linux")]
     crate::linux::kill_process_group(child);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    crate::mac::end_game(child);
+    #[cfg(windows)]
     child.kill().context("Stopping leonida.exe")?;
     Ok(())
 }
@@ -749,9 +751,9 @@ fn end_child(child: &mut Child) -> Result<()> {
 /// it is stopped, so that nothing is written after the answer was given up: Proton, Wine and `gamemoderun` keep them in
 /// the wrapper's process group, and `umu-run`, which gives them a session of their own, passes the signal on to them.
 fn stop_question(child: &mut Child) {
-    #[cfg(target_os = "linux")]
-    crate::linux::kill_process_group(child);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(windows))]
+    crate::host::kill_process_group(child);
+    #[cfg(windows)]
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -837,10 +839,10 @@ pub(crate) fn ditto_found(config: &Config, root: &Path, of_this_pc: Option<std::
 /// the same environment (the card, an MFG Unlocker or OptiScaler found beside it, what is chosen and why). None
 /// when this leonida.exe has no such command (an older build) or its answer is not JSON.
 pub fn fg_tools(config: &Config, root: &Path, base: &Path) -> Result<Option<serde_json::Value>> {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     let _ = base;
     let mut child = question_env(config, root)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     let mut child = wrap_prepared(
         &child,
         config,
@@ -849,7 +851,7 @@ pub fn fg_tools(config: &Config, root: &Path, base: &Path) -> Result<Option<serd
         &["fg-tools".into(), "--json".into()],
         false,
     )?;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     child.current_dir(root).env("NO_COLOR", "1").arg("fg-tools").arg("--json");
     let Some(out) = output_within(&mut child, ASK_LIMIT).context("Starting leonida.exe fg-tools")? else {
         return Ok(None);
@@ -879,7 +881,7 @@ pub fn wines_displays(config: &Config, root: &Path, base: &Path) -> Result<Optio
 /// launcher does not report it as done. It is not proof that nothing was written: an answer stopped at the limit
 /// may have written part of the file, which the launcher reads again.
 pub fn recommend(config: &Config, root: &Path, base: &Path, action: &str) -> Result<Option<serde_json::Value>> {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     let _ = base;
     let mut child = question_env(config, root)?;
     let answer = match action {
@@ -887,7 +889,7 @@ pub fn recommend(config: &Config, root: &Path, base: &Path, action: &str) -> Res
         "decline" => Some("--decline"),
         _ => None,
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     let mut child = {
         let mut extra: Vec<std::ffi::OsString> = vec![
             "recommend".into(),
@@ -898,7 +900,7 @@ pub fn recommend(config: &Config, root: &Path, base: &Path, action: &str) -> Res
         }
         wrap_prepared(&child, config, base, root, &extra, false)?
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     {
         child.current_dir(root).env("NO_COLOR", "1").arg("recommend").arg(config.paths.game_dir.join(GAME_EXE));
         if let Some(flag) = answer {
@@ -1851,7 +1853,7 @@ impl Runner {
                 if let Some(family) = &active.family {
                     family.end();
                 }
-                #[cfg(target_os = "linux")]
+                #[cfg(not(windows))]
                 if !active.askers.is_empty() {
                     closing::ask_through(std::mem::take(&mut active.askers), Arc::clone(&active.nobody));
                     let within =
@@ -2036,7 +2038,7 @@ impl Runner {
         diagnostic: bool,
         output: &mut Output,
     ) -> Result<RunReport> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
         let _ = (base, diagnostic);
         let kind = output.status.kind;
         match kind {
@@ -2058,7 +2060,9 @@ impl Runner {
             Kind::Profile => {
                 #[cfg(target_os = "linux")]
                 anyhow::bail!("NVIDIA shader profile is managed automatically on Linux.");
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(target_os = "macos")]
+                anyhow::bail!("A Mac has no NVIDIA card.");
+                #[cfg(windows)]
                 first.args([NV_PROFILE, "--check"]);
             }
         };
@@ -2072,11 +2076,11 @@ impl Runner {
             )?;
             output.note(format!("Linux: {}", runner.label));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(not(windows))]
         let mut first = wrap_prepared(&first, config, base, root, &[], diagnostic)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(not(windows))]
         first.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        #[cfg(target_os = "linux")]
+        #[cfg(not(windows))]
         if kind == Kind::Play {
             let mut active = self.active.lock().unwrap();
             active.asks_native = native_engine::chosen(config);
@@ -2109,9 +2113,9 @@ impl Runner {
                 .arg("translate")
                 .arg(&config.paths.game_dir)
                 .arg("--pipelines");
-            #[cfg(target_os = "linux")]
+            #[cfg(not(windows))]
             let mut fallback = wrap_prepared(&fallback, config, base, root, &[], diagnostic)?;
-            #[cfg(target_os = "linux")]
+            #[cfg(not(windows))]
             fallback.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
             let mut report = self.execute(fallback, output)?;
             report.compatibility_mode = true;
@@ -3800,7 +3804,8 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
     fn play_alone_asks_for_the_native_engine_and_only_when_it_is_chosen() {
         let temp = tempfile::tempdir().unwrap();
         let (mut config, root) = play_config(temp.path());
-        assert_eq!(passed(&config, &root, native_engine::SWITCH), None);
+        // (A Mac has no other.)
+        assert_eq!(passed(&config, &root, native_engine::SWITCH).is_some(), cfg!(target_os = "macos"));
         config.launch.engine = native_engine::NATIVE.into();
         assert_eq!(passed(&config, &root, native_engine::SWITCH).as_deref(), Some("1"));
         for other in [prepare_env(&config, &root, Kind::Shaders), question_env(&config, &root)] {

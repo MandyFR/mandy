@@ -15,7 +15,7 @@ use crate::{config::Config, process, stats::PrepareState};
 /// Asks leonida.exe to play with the native engine (`apps/leonida/src/native.rs`).
 pub const SWITCH: &str = "LEONIDA_NATIVE";
 /// The program its game runs as, two below leonida.exe (`native/apps/game/src/play.rs`, `PROGRAM`).
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(not(windows), test))]
 pub const GAME: &str = "leonida-native-game.exe";
 /// `LaunchOptions::engine` when the player chose it.
 pub const NATIVE: &str = "native";
@@ -59,7 +59,6 @@ pub fn look(config: &Config, size: impl Fn(&Path) -> u64) -> NativeEngine {
 
 /// Puts the engine's programs in their place in `dir`, the folder of leonida.exe, when an update or an unpacked zip left
 /// them in [`SHIPPED_IN`]: all of them or none. Told in `log` when they stay there; the next start tries again.
-#[cfg(any(windows, target_os = "linux", test))]
 pub fn settle(dir: &Path, log: &dyn Fn(&str)) {
     let shipped = dir.join(SHIPPED_IN);
     if !waits(dir) {
@@ -97,7 +96,7 @@ pub fn settle(dir: &Path, log: &dyn Fn(&str)) {
 /// old one was made with. (On Linux it runs
 /// under Proton, as the usual one does.)
 fn is_there(leonida_exe: &Path) -> bool {
-    cfg!(any(windows, target_os = "linux")) && leonida_exe.parent().is_some_and(|dir| dir.join(FILES[0]).is_file() && !waits(dir) && !left_out(dir))
+    leonida_exe.parent().is_some_and(|dir| dir.join(FILES[0]).is_file() && !waits(dir) && !left_out(dir))
 }
 
 /// The last update left it out (`updater::LEFT_OUT`), or some of its programs went after they were written, as an antivirus
@@ -117,9 +116,9 @@ fn folder(config: &Config) -> Option<PathBuf> {
     (!cache.as_os_str().is_empty()).then(|| cache.join(FOLDER))
 }
 
-/// The next PLAY is for it. (Chosen, but its programs are gone: leonida.exe says so, and the window.)
+/// The next PLAY is for it. (Chosen, but its programs are gone: leonida.exe says so, and the window.) On a Mac it always is.
 pub fn chosen(config: &Config) -> bool {
-    config.launch.engine == NATIVE
+    cfg!(target_os = "macos") || config.launch.engine == NATIVE
 }
 
 fn has_pack(folder: &Path) -> bool {
@@ -301,7 +300,7 @@ mod tests {
         }
         assert!(!at("scripts/native").exists());
         assert!(at("scripts/mine.ps1").is_file());
-        assert!(is_there(&at("leonida.exe")) == cfg!(any(windows, target_os = "linux")));
+        assert!(is_there(&at("leonida.exe")));
         // One that was held as the others went is no engine left out; one of another kind is.
         write(&format!("scripts/{}", FILES[2]), "new");
         write(&format!("scripts/{}", FILES[3]), "newer");
@@ -309,7 +308,7 @@ mod tests {
         assert!(!at(&format!("scripts/{}", FILES[2])).exists() && left_out(dir.path()));
         write(&format!("scripts/{}", FILES[3]), "new");
         settled();
-        assert!(is_there(&at("leonida.exe")) == cfg!(any(windows, target_os = "linux")) && !left_out(dir.path()));
+        assert!(is_there(&at("leonida.exe")) && !left_out(dir.path()));
         write(crate::updater::LEFT_OUT, "why");
         assert!(!is_there(&at("leonida.exe")));
     }
@@ -395,7 +394,7 @@ mod tests {
         fs::write(native.join("pipelines/pc/ready-0123456789abcdef.bin"), b"").unwrap();
         assert_eq!((state(&config), sizes(&config).len()), (PrepareState::Prepared, 0));
         config.launch.engine = NATIVE.into();
-        assert!(chosen(&config) && !chosen(&Config::default()));
+        assert!(chosen(&config) && chosen(&Config::default()) == cfg!(target_os = "macos"));
     }
 
     #[test]

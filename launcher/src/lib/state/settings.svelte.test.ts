@@ -219,6 +219,25 @@ describe("the resolution, shared with the game's F1 menu in settings.ini", () =>
     expect(store.config.launch.resolution).toBe('default')
   })
 
+  test('on a Mac the console goes the same way, and nowhere else', async () => {
+    const f1 = 'menu_style.console'
+    const file: Values = { [f1]: 'series-x' }
+    const { store } = shared(file)
+    store.setLaunch('console', 'series-s')
+    await store.loadValues()
+    await store.flush()
+    expect([file[f1], store.config.launch.console], 'a PC has it in two places').toEqual(['series-x', 'series-s'])
+
+    const agent = vi.spyOn(navigator, 'userAgent', 'get')
+    agent.mockReturnValue('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)')
+    await store.loadValues()
+    expect(store.config.launch.console, 'chosen in F1').toBe('series-x')
+    store.setLaunch('console', 'series-s')
+    await store.flush()
+    expect(file[f1], 'chosen here').toBe('series-s')
+    agent.mockRestore()
+  })
+
   test('a file without the line (older launcher) keeps the launch option: PLAY writes it there', async () => {
     const { store, commands } = shared({})
     store.setLaunch('resolution', '2560x1440')

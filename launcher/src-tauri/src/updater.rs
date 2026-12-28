@@ -580,16 +580,11 @@ fn game_runs(counts: impl Fn(Option<&Path>) -> bool) -> bool {
     false
 }
 
-/// As on Windows, through `/proc`: Linux would let an update replace leonida.exe under the game, and the mods, the saves
+/// As on Windows, by the processes there are: Linux and macOS would let an update replace leonida.exe under the game, and the mods, the saves
 /// and the cache change while it reads and writes them.
-#[cfg(target_os = "linux")]
+#[cfg(not(windows))]
 fn game_runs(counts: impl Fn(Option<&Path>) -> bool) -> bool {
-    crate::linux::running_games().iter().any(|folder| counts(folder.as_deref()))
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
-fn game_runs(_counts: impl Fn(Option<&Path>) -> bool) -> bool {
-    false
+    crate::host::running_games().iter().any(|folder| counts(folder.as_deref()))
 }
 
 /// A code the interface words, as those of [`NoRelease`].

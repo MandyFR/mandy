@@ -22,6 +22,13 @@ test('each connected display is a choice, by name and number', () => {
   expect(displayChoices({ gameDisplay: 'primary', gameDisplayName: '' }, null)).toEqual([])
 })
 
+test("a Mac's own screen is named so", () => {
+  const own = { ...screen('\\\\.\\DISPLAY1', 1, ''), width: 3456, height: 2234, builtin: true }
+  expect(displayChoices({ gameDisplay: 'last', gameDisplayName: '' }, [own]).map((c) => c.label)).toEqual([
+    '1: Built-in display (3456×2234)',
+  ])
+})
+
 test('the display chosen keeps its place, connected or not', () => {
   const chosen = { gameDisplay: LEFT.toLowerCase(), gameDisplayName: 'Old one' }
   expect(displayChoices(chosen, all).map((c) => c.value)).toEqual([all[0]!.id, chosen.gameDisplay])

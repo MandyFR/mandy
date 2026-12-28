@@ -15,6 +15,8 @@ mod hardware;
 #[cfg(target_os = "linux")]
 mod linux;
 mod live_count;
+#[cfg(target_os = "macos")]
+mod mac;
 mod memory;
 mod message;
 mod mods;
@@ -50,6 +52,8 @@ mod updater;
 mod video_memory;
 #[cfg(windows)]
 mod windows_log;
+#[cfg(not(windows))]
+mod wine;
 
 use std::{
     fs,
@@ -63,6 +67,11 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use config::{Config, LaunchOptions, validate_path};
+// What runs a Windows program on this system, and opens things on its desktop.
+#[cfg(target_os = "linux")]
+use linux as host;
+#[cfg(target_os = "macos")]
+use mac as host;
 use serde::Serialize;
 use settings::Values;
 use tauri::{AppHandle, Manager, State, WindowEvent, async_runtime};
@@ -471,6 +480,10 @@ fn stop_process(state: State<'_, Launcher>) -> Reply<()> {
 
 #[tauri::command]
 async fn runtime_status(leonida_exe: PathBuf) -> Reply<Vec<runtimes::Status>> {
+    // NVIDIA's, AMD's and Intel's parts are for their cards: a Mac has Apple's own, which come with D3DMetal.
+    if cfg!(target_os = "macos") {
+        return Ok(Vec::new());
+    }
     async_runtime::spawn_blocking(move || {
         let root = process::runtime_dir(&leonida_exe).ok();
         runtimes::list(root.as_deref())
@@ -955,7 +968,7 @@ async fn pc_checks(state: State<'_, Launcher>, config: Config, console: String, 
         .map_err(|error| error.to_string())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[tauri::command]
 async fn pc_fix(state: State<'_, Launcher>, config: Config, id: String) -> Reply<String> {
     let root = runtime_root(&state, &config);
@@ -968,7 +981,7 @@ async fn pc_fix(state: State<'_, Launcher>, config: Config, id: String) -> Reply
 
 /// Setting Proton up downloads up to 600 MB: what it does goes to the window as `pcfix-progress` events, and
 /// [`cancel_pc_fix`] ends it.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 #[tauri::command]
 async fn pc_fix(app: AppHandle, state: State<'_, Launcher>, config: Config, id: String) -> Reply<String> {
     #[derive(Clone, Serialize)]
@@ -1123,7 +1136,8 @@ fn self_install_status(config: &Config) -> selfinstall::Status {
         in_place: false,
         older: None,
     };
-    if cfg!(debug_assertions) {
+    // (On a Mac it is an app, which the player puts where they like.)
+    if cfg!(any(debug_assertions, target_os = "macos")) {
         return skip();
     }
     selfinstall::Places::of_this_process(&config.install_dir).map(|places| selfinstall::status(&places)).unwrap_or_else(|_| skip())
@@ -1407,11 +1421,11 @@ fn community_link(name: &str, book: &address_book::Known) -> Result<String> {
 }
 
 fn open_in_browser(url: &str) -> Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     {
-        return crate::linux::open_url(url);
+        return host::open_url(url);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     {
         let explorer = std::env::var_os("WINDIR")
             .map(PathBuf::from)
@@ -1433,8 +1447,8 @@ fn clear_shader_cache(state: State<'_, Launcher>, config: config::Config, native
     let _guard = state.operations.lock().unwrap_or_else(|e| e.into_inner());
     reply((|| {
         anyhow::ensure!(!state.runner.busy(), "Close the game first: its cache is in use.");
-        // Windows keeps the files of a game started elsewhere from being deleted; Linux does not.
-        #[cfg(target_os = "linux")]
+        // Windows keeps the files of a game started elsewhere from being deleted; Linux and macOS do not.
+        #[cfg(not(windows))]
         anyhow::ensure!(!updater::any_game_runs(), "Close the game first: its cache is in use.");
         #[cfg(windows)]
         let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
@@ -1577,11 +1591,11 @@ fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
     reply((|| {
         let logs = state.base.join("logs");
         fs::create_dir_all(&logs).context("Creating the logs folder")?;
-        #[cfg(target_os = "linux")]
+        #[cfg(not(windows))]
         {
-            return crate::linux::open_dir(&logs);
+            return host::open_dir(&logs);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
         {
             let explorer = std::env::var_os("WINDIR")
                 .map(PathBuf::from)
@@ -1641,7 +1655,6 @@ fn main() {
             let core_exe = Config::saved_in(&base).map(|config| config.paths.leonida_exe).unwrap_or_default();
             updater::clean_up_after_update(&core_exe);
             // Beside the leonida.exe in use, and beside this launcher when it is another folder.
-            #[cfg(any(windows, target_os = "linux"))]
             {
                 let exes = [Some(core_exe.clone()), std::env::current_exe().ok()].into_iter().flatten();
                 let mut dirs: Vec<PathBuf> = exes.filter_map(|exe| exe.parent().map(Path::to_owned)).collect();
@@ -1650,6 +1663,10 @@ fn main() {
                 dirs.iter().for_each(|dir| native_engine::settle(dir, &|line| updater::log_line(&base, line)));
             }
             live_count::catch_up(&base);
+            #[cfg(target_os = "macos")]
+            if let Ok(config) = Config::load(&base) {
+                mac::first_options(&config);
+            }
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
             app.manage(Launcher {

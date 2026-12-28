@@ -11,6 +11,8 @@ tauri-build = { version = "2", features = [] }
 [features]
 # The checks against the real places (`cargo test -- --ignored`) know them from the file of MANDY_BOOK_PLACES.
 real-places = []
+# The sizes of MacBooks' screens in the list the game's own file has (`crates/leonida-game/src/settings.rs`): a Mac has them anyway.
+mac-sizes = []
 
 [dependencies]
 anyhow = "1"

@@ -12,6 +12,7 @@
     xefgTwoTimesOnly,
     xefgWrites,
   } from '../../lib/settings/rules'
+  import { sizesHere } from '../../lib/settings/macSizes'
   import { PS5_PRO, ps5ProTooHeavy } from '../../lib/settings/profile'
   import Button from '../../lib/ui/Button.svelte'
   import Drawer from '../../lib/ui/Drawer.svelte'
@@ -32,11 +33,13 @@
     onsettings: () => void
   } = $props()
 
-  const { settings, hardware, fgTools, runtimes, ditto } = useStores()
+  const { settings, hardware, fgTools, runtimes, ditto, displays } = useStores()
 
   const config = $derived(settings.config)
   const values = $derived(settings.values)
-  const resolutions = $derived(settings.definitions.find((d) => d.key === 'resolution')?.choices ?? [])
+  const resolutions = $derived(
+    sizesHere(settings.definitions.find((d) => d.key === 'resolution')?.choices ?? [], config.launch, displays.current),
+  )
 
   const twoTimesOnly = $derived(xefgTwoTimesOnly(values, hardware.current))
 

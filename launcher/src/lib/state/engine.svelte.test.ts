@@ -51,6 +51,15 @@ describe('the engine PLAY starts', () => {
     ])
   })
 
+  test('on a Mac it is the native one, and there is nothing to choose', async () => {
+    const agent = vi.spyOn(navigator, 'userAgent', 'get')
+    agent.mockReturnValue('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)')
+    const { engine } = store('native')
+    await engine.refresh()
+    expect([engine.native, engine.offered]).toEqual([true, false])
+    agent.mockRestore()
+  })
+
   test('chosen while its programs are gone, it is still shown: the way back is there', () => {
     expect(store('native').engine.offered).toBe(true)
   })

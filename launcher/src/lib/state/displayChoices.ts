@@ -2,11 +2,9 @@ import type { GameDisplay, LaunchOptions } from '../backend/types'
 import { t } from '../i18n/index.svelte'
 
 /** A display as Windows' own settings number it; the number tells two monitors of the same model apart. */
-export function displayName({ number, name, width, height }: GameDisplay): string {
-  return (
-    t('settings.graphics.gameDisplay.display', { name: name || t('settings.graphics.gameDisplay.unnamed'), number }) +
-    ` (${width}×${height})`
-  )
+export function displayName({ number, name, width, height, builtin }: GameDisplay): string {
+  const unnamed = t(builtin ? 'settings.graphics.gameDisplay.builtin' : 'settings.graphics.gameDisplay.unnamed')
+  return t('settings.graphics.gameDisplay.display', { name: name || unnamed, number }) + ` (${width}×${height})`
 }
 
 /** The connected displays as choices; the one chosen stays among them while it is not connected. */

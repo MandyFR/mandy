@@ -373,7 +373,10 @@ pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
 pub const MENU_PREFIX: &str = "menu_style.";
 
 /// The F1 menu's keys the launcher reads, each with the values the game takes from the file.
-const MENU_KEYS: [(&str, fn(&str) -> bool); 6] = [
+const MENU_KEYS: &[(&str, fn(&str) -> bool)] = &[
+    // (On a Mac the console has this one place: its engine goes by what PLAY says alone, and F1 keeps a choice only here.)
+    #[cfg(target_os = "macos")]
+    (CONSOLE, |v| matches!(v, "series-s" | "series-x")),
     ("display_mode", |v| matches!(v, "borderless" | "windowed")),
     ("stream_budget", menu_budget),
     ("card_budget", menu_budget),
@@ -381,6 +384,10 @@ const MENU_KEYS: [(&str, fn(&str) -> bool); 6] = [
     (SKIP_INTRO, |v| matches!(v, "0" | "1")),
     ("vsync", |v| matches!(v, "0" | "1")),
 ];
+
+/// The console chosen in F1 for the next start.
+#[cfg(target_os = "macos")]
+pub const CONSOLE: &str = "console";
 
 /// The game starts without its opening film: `1`, or no line. A game before 2.2.0 does not know it, and keeps the line.
 pub const SKIP_INTRO: &str = "skip_intro";
@@ -532,7 +539,11 @@ mod tests {
         fs::create_dir_all(menu_path(temp.path()).parent().unwrap()).unwrap();
         for bytes in [text.as_bytes().to_vec(), utf16] {
             fs::write(menu_path(temp.path()), bytes).unwrap();
-            let read = load_menu(temp.path());
+            #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+            let mut read = load_menu(temp.path());
+            // (A Mac's is kept there: `CONSOLE`.)
+            #[cfg(target_os = "macos")]
+            assert_eq!(read.remove(CONSOLE).as_deref(), Some("series-s"));
             assert_eq!(
                 read,
                 Values::from([
@@ -553,6 +564,7 @@ mod tests {
         let after = fs::read_to_string(menu_path(temp.path())).unwrap();
         assert_eq!(after, "console = series-s\ndisplay_mode = windowed\ncard_budget =\nsee = 30\nstream_budget = 5000\n");
         assert_eq!(load_menu(temp.path()).get("mfg_unlocker"), None);
+        #[cfg(not(target_os = "macos"))]
         assert!(save_menu(temp.path(), &Values::from([("console".into(), "series-x".into())])).is_err(), "not one of the four");
         assert!(save_menu(temp.path(), &Values::from([("display_mode".into(), "exclusive".into())])).is_err());
         // Changes parted from settings.ini's.

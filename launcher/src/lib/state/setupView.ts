@@ -263,6 +263,8 @@ const TOPIC: Record<string, CheckTopic> = {
   swap: 'windows',
   maxmap: 'windows',
   runner: 'windows',
+  // A Mac: Wine and what Apple gives for it.
+  wine: 'card',
   d3dcompiler: 'windows',
 }
 

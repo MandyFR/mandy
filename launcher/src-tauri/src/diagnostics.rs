@@ -457,7 +457,8 @@ pub fn pc_facts() -> PcFacts {
 
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn pc_facts() -> PcFacts {
-    PcFacts { os: std::env::consts::OS.to_owned(), ..Default::default() }
+    let facts = crate::pcsetup::facts();
+    PcFacts { os: crate::hardware::detect().os().to_owned(), gpu: facts.gpu, ram_gb: facts.ram_gb, ..Default::default() }
 }
 
 fn console_label(console: &str) -> &str {
@@ -702,7 +703,7 @@ pub fn write_zip(dir: &Path, entries: &[(String, Vec<u8>)]) -> Result<PathBuf> {
 /// `leonida.exe zip-logs` (the game's logs, settings and crash notes, redacted), with the data and cache folders
 /// PLAY passes; the zip's path, or why there is none.
 fn run_zip_logs(config: &Config, base: &Path) -> Result<PathBuf> {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     let _ = base;
     let root = process::runtime_dir(&config.paths.leonida_exe)?;
     let mut child = command(&config.paths.leonida_exe);
@@ -714,13 +715,13 @@ fn run_zip_logs(config: &Config, base: &Path) -> Result<PathBuf> {
     }
     child.env("NO_COLOR", "1");
     zip_logs_folders(&mut child, config);
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     let mut child = {
         let envs: Vec<(String, std::ffi::OsString)> = child
             .get_envs()
             .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_os_string())))
             .collect();
-        crate::linux::wrap_windows_command(
+        crate::host::wrap_windows_command(
             config,
             base,
             &config.paths.leonida_exe,
@@ -730,15 +731,15 @@ fn run_zip_logs(config: &Config, base: &Path) -> Result<PathBuf> {
             false,
         )?
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     child.arg("zip-logs");
     let out = child.stdin(std::process::Stdio::null()).output().context("Starting leonida.exe zip-logs")?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let parsed = parse_zip_path(&stdout);
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     let parsed = parsed.map(|p| {
-        let prefix = crate::linux::effective_wine_prefix(config, base);
-        let resolved = crate::linux::from_wine_path_in_prefix(&prefix, &p.to_string_lossy());
+        let prefix = crate::host::effective_wine_prefix(config, base);
+        let resolved = crate::host::from_wine_path_in_prefix(&prefix, &p.to_string_lossy());
         if resolved.is_relative() { root.join(resolved) } else { resolved }
     });
     match parsed {
@@ -762,7 +763,7 @@ fn zip_logs_folders(child: &mut std::process::Command, config: &Config) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(windows))]
 fn linux_logs_dir(config: &Config, base: &Path) -> PathBuf {
     config
         .paths
@@ -772,7 +773,7 @@ fn linux_logs_dir(config: &Config, base: &Path) -> PathBuf {
         .map_or_else(|| base.join("logs"), |p| p.join("logs"))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(windows))]
 fn move_zip_to_logs_dir(src: &Path, logs_dir: &Path) -> PathBuf {
     if src.parent() == Some(logs_dir) {
         return src.to_path_buf();
@@ -798,14 +799,14 @@ pub fn save_logs(config: &Config, base: &Path, diagnostic: bool) -> Result<(Path
     match run_zip_logs(config, base) {
         Ok(path) => {
             append_to_zip(&path, &entries)?;
-            #[cfg(target_os = "linux")]
+            #[cfg(not(windows))]
             let path = move_zip_to_logs_dir(&path, &linux_logs_dir(config, base));
             Ok((path, None))
         }
         Err(error) => {
-            #[cfg(target_os = "linux")]
+            #[cfg(not(windows))]
             let logs_dir = linux_logs_dir(config, base);
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(windows)]
             let logs_dir = base.join("logs");
             Ok((write_zip(&logs_dir, &entries)?, Some(format!("{error:#}"))))
         }
@@ -814,11 +815,11 @@ pub fn save_logs(config: &Config, base: &Path, diagnostic: bool) -> Result<(Path
 
 /// Explorer (or XDG file manager on Linux) on `path`: the file selected, or the folder opened.
 pub fn reveal(path: &Path) -> Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     {
-        return crate::linux::reveal_path(path);
+        return crate::host::reveal_path(path);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     {
         let explorer = std::env::var_os("WINDIR")
             .map(PathBuf::from)
@@ -826,13 +827,8 @@ pub fn reveal(path: &Path) -> Result<()> {
             .join("explorer.exe");
         let mut child = command(explorer);
         if path.is_file() {
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                child.raw_arg(format!("/select,\"{}\"", path.display()));
-            }
-            #[cfg(not(windows))]
-            child.arg(path);
+            use std::os::windows::process::CommandExt;
+            child.raw_arg(format!("/select,\"{}\"", path.display()));
         } else {
             child.arg(path);
         }

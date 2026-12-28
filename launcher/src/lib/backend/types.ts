@@ -539,6 +539,8 @@ export interface GameDisplay {
   primary: boolean
   /** Windows' number for it. */
   number: number
+  /** A Mac's own screen; not on a PC. */
+  builtin?: boolean
 }
 
 /** The latest release in a mod's repository (mods/releases.rs). */

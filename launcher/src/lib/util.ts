@@ -15,6 +15,9 @@ const pad = (n: number): string => String(n).padStart(2, '0')
  */
 export const onLinux = (): boolean => /X11;.* Linux/.test(navigator.userAgent)
 
+/** The same for WebKit on a Mac. The game has one engine there, the native one, whatever else is known of it. */
+export const onMac = (): boolean => /\(Macintosh;/.test(navigator.userAgent)
+
 /**
  * Puts `text` on the clipboard. The Clipboard API first; when the webview refuses it (WebKitGTK on Linux denies it
  * outside a direct user gesture, e.g. after an await), a hidden text area and `execCommand('copy')`, which it allows.

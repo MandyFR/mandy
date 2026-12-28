@@ -193,16 +193,18 @@ pub fn detect() -> Hardware {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+/// (The card's memory is the Mac's, and no figure to choose a console by: none is said.)
+#[cfg(target_os = "macos")]
 pub fn detect() -> Hardware {
+    let (chip, _, system) = crate::mac::this_mac();
     Hardware {
         platform: std::env::consts::OS,
-        gpu: None,
+        gpu: chip.clone(),
         vendor: None,
         series: None,
         vram_bytes: None,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
-        os: std::env::consts::OS.to_owned(),
+        os: system.clone(),
         driver: None,
         ids: None,
     }

@@ -106,7 +106,7 @@ pub struct Identity {
 /// keeps those of each apart (leonida-gpu `d3d12_runtime.rs`). Not under Wine, whose Direct3D 12 is vkd3d-proton whatever
 /// lies beside the exe: the game keeps nothing apart there, and nothing is said of it here.
 fn direct3d(exe: &Path) -> Option<String> {
-    if cfg!(target_os = "linux") {
+    if cfg!(not(windows)) {
         return None;
     }
     let version = |file: PathBuf| crate::selfinstall::file_numbers(&file);
@@ -185,12 +185,12 @@ impl Identity {
     /// The card as the game names its blobs folder. Under Wine/Proton the game reads the driver version from
     /// vkd3d-proton/Wine's DXGI (a fixed value of theirs, not Mesa's or NVIDIA's), which the launcher cannot know: no card
     /// is given, so the first start's note decides, and a new driver is still seen through the record's driver text.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     fn blob_card(hardware: &crate::hardware::Hardware) -> Option<Card> {
         hardware.ids().and_then(|(vendor, device, driver)| Card::of(vendor, device, driver))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     fn blob_card(_hardware: &crate::hardware::Hardware) -> Option<Card> {
         None
     }

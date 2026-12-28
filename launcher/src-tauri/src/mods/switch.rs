@@ -206,9 +206,13 @@ pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     Err(error)
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
-pub fn rename_new(_: &Path, _: &Path) -> io::Result<()> {
-    Err(io::ErrorKind::Unsupported.into())
+#[cfg(target_os = "macos")]
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let named = |path: &Path| CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other);
+    let (old, new) = (named(from)?, named(to)?);
+    // SAFETY: both strings are live and NUL-terminated.
+    if unsafe { libc::renamex_np(old.as_ptr(), new.as_ptr(), libc::RENAME_EXCL) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 pub fn move_file(from: &Path, to: &Path) -> Result<()> {

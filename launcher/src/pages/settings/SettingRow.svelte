@@ -21,6 +21,7 @@
   import { zoomCap } from '../../lib/state/zoom'
   import { advisedLabel, recommendedSetup, rowAdvice } from '../../lib/state/recommended'
   import { displayChoices } from '../../lib/state/displayChoices'
+  import { sizesHere } from '../../lib/settings/macSizes'
   import { commitRow, type RowInput } from '../../lib/state/settingsActions'
   import {
     definitionOfRow,
@@ -193,6 +194,14 @@
         label: kept ? t('settings.f1.default_kept', { default: named(option), value: named(kept) }) : named(option),
       }
     })
+    if (row.id === 'resolution') {
+      const here = sizesHere(
+        own.map((choice) => choice.value).filter((size) => size !== 'default'),
+        ctx.config.launch,
+        stores.displays.current,
+      )
+      return own.filter((choice) => choice.value === 'default' || here.includes(choice.value))
+    }
     if (row.id !== 'gameDisplay') return own
     return [...own, ...displayChoices(ctx.config.launch, stores.displays.current)]
   })

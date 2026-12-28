@@ -153,11 +153,6 @@ fn processes() -> Vec<String> {
     crate::linux::read_running_comms()
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
-fn processes() -> Vec<String> {
-    Vec::new()
-}
-
 /// Runs `script` in an elevated PowerShell (one UAC prompt) and waits for it.
 fn elevated_powershell(script: &str) -> Result<()> {
     let inner = script.replace('\'', "''");
@@ -273,9 +268,11 @@ pub(crate) fn facts() -> Facts {
     facts
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+/// (No figure for the card's memory: it is the Mac's.)
+#[cfg(target_os = "macos")]
 pub(crate) fn facts() -> Facts {
-    Facts::default()
+    let (chip, memory, _) = crate::mac::this_mac();
+    Facts { gpu: chip.clone().unwrap_or_default(), adapters: 1, ram_gb: *memory as f64 / (1u64 << 30) as f64, ..Facts::default() }
 }
 
 /// NVIDIA's version from the user-mode driver version `a.b.c.d` (e.g.
@@ -1046,7 +1043,43 @@ pub fn run_checks(config: &Config, root: &Path, _base: &Path, console: &str, tex
     checks
 }
 
-#[cfg(not(windows))]
+/// Wine with Apple's D3DMetal in it, and Microsoft's compiler, by what mandy.sh does not find (`missing`). It names the game and
+/// Mandy's own program as well: those have rows of their own.
+#[cfg(target_os = "macos")]
+fn check_mac_wine(missing: Result<Vec<String>>) -> Check {
+    let title = "Wine and D3DMetal";
+    let expected = fact("All of it", []);
+    let lines = match missing {
+        Ok(lines) => lines,
+        Err(error) => return Check::new("wine", title, Status::Bad, format!("{error:#}")).facts(Some(fact("Not found", [])), expected),
+    };
+    let names = [("Wine is missing", "Wine"), ("D3DMetal is missing", "D3DMetal"), ("Microsoft's d3dcompiler_47.dll is missing", "d3dcompiler_47.dll")];
+    let (mut gone, mut said) = (Vec::new(), Vec::new());
+    for line in &lines {
+        if let Some((_, name)) = names.iter().find(|(begins, _)| line.starts_with(begins)) {
+            gone.push(*name);
+            said.push(line.as_str());
+        }
+    }
+    if gone.is_empty() {
+        return Check::new("wine", title, Status::Ok, "All of it is there.").facts(Some(fact("All of it", [])), expected);
+    }
+    Check::new("wine", title, Status::Bad, said.join(" ")).facts(Some(fact("Missing: {names}", [("names", gone.join(", "))])), expected)
+}
+
+#[cfg(target_os = "macos")]
+pub fn run_checks(config: &Config, _root: &Path, _base: &Path, _console: &str, _texture: &str) -> Vec<Check> {
+    let facts = facts();
+    let chip = Check::new("gpu", "Graphics card", if facts.gpu.starts_with("Apple") { Status::Ok } else { Status::Warn }, facts.gpu.clone());
+    vec![
+        Check { measured: Some(fact("{name}", [("name", facts.gpu.clone())])), ..chip },
+        check_mac_wine(crate::mac::missing(config)),
+        check_game_files(&config.paths.game_dir, &config.launch.advanced),
+        memory_for(&facts, config, free_gb),
+    ]
+}
+
+#[cfg(target_os = "linux")]
 pub fn run_checks(config: &Config, _root: &Path, base: &Path, console: &str, texture: &str) -> Vec<Check> {
     let facts = facts();
     let procs = processes();
@@ -1113,8 +1146,14 @@ pub fn apply(id: &str, config: &Config, root: &Path, _base: &Path) -> Result<Str
     }
 }
 
+/// Nothing is fixed from here on a Mac: what is missing there comes from Apple, CodeWeavers and Microsoft (docs/macos.md).
+#[cfg(target_os = "macos")]
+pub fn apply(id: &str, _config: &Config, _root: &Path, _base: &Path) -> Result<String> {
+    bail!("Nothing to apply for {id}")
+}
+
 /// `say` and `canceled` are those of the long ones, which set Proton up (`proton_setup::ensure_ready`).
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 pub fn apply(
     id: &str,
     config: &Config,
@@ -1807,7 +1846,7 @@ fn canonical(path: &Path) -> PathBuf {
 /// nobody asked for these, and a network share that is gone holds a search up.
 pub fn folders_before(configs: &[PathBuf]) -> Vec<PathBuf> {
     // By the path's letters alone: asking Windows about a share would already wait for it.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     let here = {
         let drive = |path: &Path| path.to_string_lossy().replace('/', "\\").chars().take(3).collect::<String>().to_uppercase();
         let drives: Vec<String> = crate::selfinstall::fixed_drives().iter().map(|fixed| drive(&fixed.root)).collect();
@@ -1817,6 +1856,11 @@ pub fn folders_before(configs: &[PathBuf]) -> Vec<PathBuf> {
     let here = {
         let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
         move |path: &Path| path.is_absolute() && !crate::linux::on_network(&mounts, path)
+    };
+    #[cfg(target_os = "macos")]
+    let here = {
+        let shares = crate::mac::shares();
+        move |path: &Path| path.is_absolute() && !shares.iter().any(|share| path.starts_with(share))
     };
     let mut folders: Vec<PathBuf> = Vec::new();
     for config in configs.iter().filter_map(|folder| crate::config::Config::saved_in(folder)) {
@@ -2158,6 +2202,20 @@ pub fn import_saves(source: &Path, data_dir: &Path) -> std::result::Result<Impor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn what_a_mac_lacks_to_run_windows_programs_is_named_and_nothing_else() {
+        let of = |lines: &[&str]| check_mac_wine(Ok(lines.iter().map(|line| (*line).to_owned()).collect()));
+        let names = |check: &Check| check.measured.as_ref().unwrap().vars.get("names").cloned();
+        assert_eq!(of(&[]).status, Status::Ok);
+        let game = "the game is missing: MANDY_GAME_DIR names no folder.";
+        assert_eq!(of(&[game]).status, Status::Ok, "the game has a row of its own");
+        let two = of(&["D3DMetal is missing: copy redist/lib", "Microsoft's d3dcompiler_47.dll is missing: put it into", game]);
+        assert_eq!((two.status, names(&two).as_deref()), (Status::Bad, Some("D3DMetal, d3dcompiler_47.dll")));
+        assert!(two.detail.contains("copy redist/lib") && !two.detail.contains("MANDY_GAME_DIR"));
+        assert_eq!(check_mac_wine(Err(anyhow::anyhow!("no script"))).status, Status::Bad);
+    }
 
     /// A layout is told only where the firmware names the channels.
     #[test]

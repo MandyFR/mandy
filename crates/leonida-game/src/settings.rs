@@ -362,7 +362,7 @@ pub fn title_lists(width: u32, height: u32) -> bool {
 
 /// Whether a size is one for the screen of a MacBook, which is 16:10 below its
 /// camera: no other size of the list has that shape. (They are in it with the
-/// feature `mac-sizes` alone.)
+/// feature `mac-sizes` and in a program for macOS alone.)
 pub fn for_macs(width: u32, height: u32) -> bool {
     width * 10 == height * 16
 }
@@ -857,20 +857,20 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[
             c("5120x2160", size(5120, 2160)),
             c("3840x2160", size(3840, 2160)),
-            #[cfg(feature = "mac-sizes")]
+            #[cfg(any(feature = "mac-sizes", target_os = "macos"))]
             c("3456x2160", size(3456, 2160)),
             c("5120x1440", size(5120, 1440)),
             c("3840x1600", size(3840, 1600)),
-            #[cfg(feature = "mac-sizes")]
+            #[cfg(any(feature = "mac-sizes", target_os = "macos"))]
             c("3024x1890", size(3024, 1890)),
             c("3440x1440", size(3440, 1440)),
             c("3840x1080", size(3840, 1080)),
             c("2560x1440", size(2560, 1440)),
-            #[cfg(feature = "mac-sizes")]
+            #[cfg(any(feature = "mac-sizes", target_os = "macos"))]
             c("2304x1440", size(2304, 1440)),
             c("2560x1080", size(2560, 1080)),
             c("1920x1080", size(1920, 1080)),
-            #[cfg(feature = "mac-sizes")]
+            #[cfg(any(feature = "mac-sizes", target_os = "macos"))]
             c("1728x1080", size(1728, 1080)),
             c("1664x936", size(1664, 936)),
             c("1280x720", size(1280, 720)),
@@ -1848,7 +1848,7 @@ mod auto_output_tests {
         assert!(TITLE_SIZES.iter().all(|s| sizes.contains(s)));
         for (c, (w, h)) in choices.iter().zip(sizes) {
             assert_eq!(c.text, format!("{w}x{h}"));
-            assert!(title_lists(w, h) || w * 9 > h * 16, "{}", c.text);
+            assert!(title_lists(w, h) || w * 9 > h * 16 || super::for_macs(w, h), "{}", c.text);
             assert!(title_lists(listed_within(w, h).0, listed_within(w, h).1));
         }
         assert_eq!(listed_within(3440, 1440), (2560, 1440));

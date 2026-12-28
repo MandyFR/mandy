@@ -213,7 +213,10 @@ impl Config {
     /// for (`pcsetup::initial_console`; a saved config is never changed by it). The drives are looked at once the window
     /// is there ([`Config::found_game`]).
     pub fn initial(base: &Path) -> Self {
-        Self::initial_with(base, &GameSearch::beside_the_launcher(), vram_of_this_pc())
+        let config = Self::initial_with(base, &GameSearch::beside_the_launcher(), vram_of_this_pc());
+        #[cfg(target_os = "macos")]
+        let config = Self::on_a_mac(config, true);
+        config
     }
 
     fn initial_with(base: &Path, search: &GameSearch, vram_bytes: Option<usize>) -> Self {
@@ -254,7 +257,24 @@ impl Config {
     }
 
     pub fn load(base: &Path) -> Result<Self> {
-        Self::load_with(base, &GameSearch::beside_the_launcher(), vram_of_this_pc)
+        let config = Self::load_with(base, &GameSearch::beside_the_launcher(), vram_of_this_pc);
+        #[cfg(target_os = "macos")]
+        let config = config.map(|config| Self::on_a_mac(config, Self::saved_in(base).is_none()));
+        config
+    }
+
+    /// A Mac has one engine, the native one, whatever a file says; `first`: nothing was saved yet.
+    #[cfg(target_os = "macos")]
+    fn on_a_mac(mut config: Self, first: bool) -> Self {
+        config.launch.engine = crate::native_engine::NATIVE.into();
+        if first {
+            crate::mac::begin_with(&mut config);
+        }
+        // (F1 may have been told another one since the launcher was.)
+        if let Some(console) = settings::load_menu(&config.paths.data_dir).remove(settings::CONSOLE) {
+            config.launch.console = console;
+        }
+        config
     }
 
     /// The paths a longer look finds, on every drive but for `limit` at most: the folder with the game for a config that
@@ -927,8 +947,8 @@ fn search_roots() -> Vec<PathBuf> {
         }
     }
     // Drives mounted anywhere else (`/data`), each once.
-    #[cfg(target_os = "linux")]
-    for drive in crate::linux::other_drives() {
+    #[cfg(not(windows))]
+    for drive in crate::host::other_drives() {
         if !roots.contains(&drive) {
             roots.push(drive);
         }

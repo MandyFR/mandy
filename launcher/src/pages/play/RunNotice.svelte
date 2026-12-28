@@ -31,7 +31,7 @@
     {sendsReports}
     onpaths={() => navigate('settings', 'paths')}
     oncompile={() => void run.prepare()}
-    onusual={engine.native ? () => engine.choose('usual') : undefined}
+    onusual={engine.native && engine.offered ? () => engine.choose('usual') : undefined}
     ondismiss={() => {
       run.dismiss()
       ondismissed?.()

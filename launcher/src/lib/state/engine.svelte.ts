@@ -1,5 +1,6 @@
 import type { Commands } from '../backend/commands'
 import type { Config, NativeEngine } from '../backend/types'
+import { onMac } from '../util'
 import type { SettingsStore } from './settings.svelte'
 
 /** `LaunchOptions.engine`: the usual engine, or the native one (experimental). */
@@ -31,8 +32,9 @@ export class EngineStore {
     return this.#deps.settings.config.launch.engine === NATIVE
   }
 
-  /** The choice is shown: its programs are there, or it was chosen while they were. */
+  /** The choice is shown: its programs are there, or it was chosen while they were. A Mac has no other engine. */
   get offered(): boolean {
+    if (onMac()) return false
     return this.#known?.there === true || this.native
   }
 

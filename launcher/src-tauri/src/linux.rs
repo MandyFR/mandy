@@ -1,5 +1,5 @@
 //! Linux-native runtime integration for Mandy Launcher:
-//! - Wine/Proton path translation (`Z:\...`) and runner detection (`umu-run`, Proton, Wine)
+//! - Runner detection (`umu-run`, Proton, Wine); Wine's paths and the end of what runs under it are in `wine.rs`
 //! - Command wrapping (prefix isolation, `d3dcompiler_47=n,b`, `LEONIDA_AGILITY=0`, GameMode, PRIME offload, VKD3D)
 //! - Hardware detection via sysfs (`/sys/class/drm`), `vulkaninfo` and `nvidia-smi`
 //! - Virtual memory / swap + zram + `vm.max_map_count` inspection and `pkexec` fixes (Btrfs-aware swapfile)
@@ -15,7 +15,7 @@ use std::{
         fs::PermissionsExt,
     },
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -24,55 +24,8 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::{config::Config, selfinstall::Drive};
 
-// ---------------------------------------------------------------------------
-// Path translation (Linux <-> Wine Z:\)
-// ---------------------------------------------------------------------------
-
-/// Converts a Linux path (`/home/user/game`) to a Wine `Z:` path (`Z:\home\user\game`).
-/// Existing Windows drive paths (`C:\...`) are returned as-is.
-pub fn to_wine_path(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let bytes = raw.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return raw.replace('/', "\\");
-    }
-    if raw == "/" {
-        return "Z:\\".to_owned();
-    }
-    let trimmed = raw.trim_start_matches('/');
-    format!("Z:\\{}", trimmed.replace('/', "\\"))
-}
-
-/// Converts a Wine path (`X:\...`, `C:\...`, `Z:\...`) back to a Linux path using the prefix's
-/// `dosdevices` drive symlinks, falling back to `/` for `Z:` when no prefix link is present.
-pub fn from_wine_path_in_prefix(prefix: &Path, text: &str) -> PathBuf {
-    let trimmed = text.trim();
-    let bytes = trimmed.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        let drive = (bytes[0] as char).to_ascii_lowercase();
-        let rest = trimmed[2..].replace('\\', "/");
-        let rel = rest.trim_start_matches('/');
-        for dos_dir in [prefix.join("dosdevices"), prefix.join("pfx/dosdevices")] {
-            let link = dos_dir.join(format!("{drive}:"));
-            let target = fs::canonicalize(&link).ok().or_else(|| {
-                fs::read_link(&link)
-                    .ok()
-                    .map(|t| if t.is_absolute() { t } else { dos_dir.join(t) })
-            });
-            if let Some(root) = target {
-                return if rel.is_empty() { root } else { root.join(rel) };
-            }
-        }
-        if drive == 'z' {
-            return if rel.is_empty() {
-                PathBuf::from("/")
-            } else {
-                PathBuf::from(format!("/{rel}"))
-            };
-        }
-    }
-    PathBuf::from(trimmed.replace('\\', "/"))
-}
+pub use crate::wine::{from_wine_path_in_prefix, kill_process_group, to_wine_path};
+use crate::wine::should_translate_env_value;
 
 // ---------------------------------------------------------------------------
 // Running games (`/proc`)
@@ -473,27 +426,6 @@ pub fn validate_runner_path(path: &Path) -> Result<()> {
 // Command wrapping & process-group termination
 // ---------------------------------------------------------------------------
 
-const PATH_ENV_VARS: &[&str] = &[
-    "LEONIDA_GAME_DIR",
-    "LEONIDA_CACHE_DIR",
-    "LEONIDA_DATA_DIR",
-    "LEONIDA_SHADER_REPLACE",
-    "LEONIDA_DLSS_PATH",
-    "LEONIDA_FSR_PATH",
-    "LEONIDA_STREAMLINE_DIR",
-    "LEONIDA_XESS_PATH",
-    "LEONIDA_DLSS_NR_DIR",
-    "LEONIDA_DLSS_NR_COMPAT_DIR",
-    "LEONIDA_PIPELINE_CACHE_DIR",
-];
-
-fn should_translate_env_value(key: &str, value: &str) -> bool {
-    if PATH_ENV_VARS.contains(&key) {
-        return true;
-    }
-    key == "LEONIDA_MFG_UNLOCKER" && value != "0" && value != "1"
-}
-
 /// Merges comma/semicolon-separated environment tokens without duplicating entries.
 pub fn merge_env_tokens(existing: Option<&str>, additions: &[&str], sep: char) -> String {
     let mut parts: Vec<String> = existing
@@ -844,45 +776,9 @@ pub fn wrap_windows_command(
     let chosen = |name: &str| std::env::var_os(name).is_some() || envs.iter().any(|(key, _)| key == name);
     cmd.envs(card_variables(&gpus, chosen));
 
-    // Put child in its own process group so stopping the launcher/run terminates Wine/wineserver children cleanly.
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: `setpgid(0, 0)` is async-signal-safe and called in the forked child before exec.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setpgid(0, 0);
-                Ok(())
-            });
-        }
-    }
+    crate::wine::in_a_group_of_its_own(&mut cmd);
 
     Ok(cmd)
-}
-
-/// Terminates `child` and its entire process group (`SIGTERM` followed by `SIGKILL` fallback).
-pub fn kill_process_group(child: &mut Child) {
-    let pid = child.id() as libc::pid_t;
-    if pid > 0 {
-        // SAFETY: sends SIGTERM to the child's process group `-pid`.
-        unsafe {
-            libc::kill(-pid, libc::SIGTERM);
-        }
-        // Up to two seconds, as `umu-run` must live to pass the signal on, on a PC that may be busy.
-        for _ in 0..40 {
-            // Proton's or Wine's own process may end before what it started: the group is gone when nobody is left in it.
-            let ended = !matches!(child.try_wait(), Ok(None));
-            // SAFETY: signal 0 only asks whether the group still has a process.
-            if ended && unsafe { libc::kill(-pid, 0) } != 0 {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        // SAFETY: escalates to SIGKILL for the process group if still alive.
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
-        }
-    }
-    let _ = child.kill();
 }
 
 /// Lets the next `set_focus` bring the window to the front on Wayland, with the `token` the desktop gave for a click

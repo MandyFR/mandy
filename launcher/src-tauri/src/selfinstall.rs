@@ -425,14 +425,9 @@ pub fn drive_space(path: &Path) -> Option<(u64, u64)> {
     Some((free, total))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(windows))]
 pub fn drive_space(path: &Path) -> Option<(u64, u64)> {
-    crate::linux::statvfs_space(path)
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
-pub fn drive_space(_path: &Path) -> Option<(u64, u64)> {
-    None
+    crate::host::statvfs_space(path)
 }
 
 /// This PC's fixed drives (no removable, network or optical ones), with their space.
@@ -461,14 +456,9 @@ pub fn fixed_drives() -> Vec<Drive> {
         .collect()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(windows))]
 pub fn fixed_drives() -> Vec<Drive> {
-    crate::linux::mounted_drives()
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
-pub fn fixed_drives() -> Vec<Drive> {
-    Vec::new()
+    crate::host::mounted_drives()
 }
 
 /// The folder can be made and written by this user (no administrator rights): a temporary file is made and removed.

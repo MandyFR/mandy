@@ -1,5 +1,7 @@
 {
   "A compatibility build (310.9.16) of nvngx_dlssnr.dll that NVIDIA did not sign, made by third parties, for DLSS 5 (Neural Rendering) on GeForce RTX 20, 30 and 40 cards. Experimental. The game loads it itself, from its own folder, only if its SHA-256 is the one pinned here. Taken from a third-party release (192 MB download) and not redistributed by the launcher. Downloaded only on request.": "Совместимая сборка (310.9.16) файла nvngx_dlssnr.dll, не подписанная NVIDIA и сделанная сторонними разработчиками, для DLSS 5 (Neural Rendering) на видеокартах GeForce RTX 20, 30 и 40. Экспериментальная. Игра загружает её сама, из собственной папки, и только если её SHA-256 совпадает с закреплённым здесь. Берётся из стороннего выпуска (скачать нужно 192 МБ), лаунчер её не распространяет. Скачивается только по запросу.",
+  "All of it": "Всё",
+  "All of it is there.": "Всё на месте.",
   "At the driver's 512 MiB: the game fills it and the device is lost (0x887A0005). PLAY asks to raise it.": "512 МиБ, значение драйвера: игра его заполняет, и происходит потеря устройства (0x887A0005). Кнопка «ИГРАТЬ» предложит его увеличить.",
   "Automatic PRIME offload": "Автоматический PRIME offload",
   "Automatic PRIME offload enabled for multi-GPU systems.": "Для систем с несколькими GPU включён автоматический PRIME offload.",
@@ -14,6 +16,7 @@
   "Intel XeSS upscaling (libxess.dll), from Intel's release: made for Intel Arc, runs on every card. Downloaded only when XeSS is the upscaler; under Intel's licence (XeSS-SR-LICENSE.txt).": "Апскейлинг Intel XeSS (libxess.dll) из выпуска Intel: создан для Intel Arc, работает на любой видеокарте. Скачивается, только когда XeSS выбран апскейлером; по лицензии Intel (XeSS-SR-LICENSE.txt).",
   "Microsoft native d3dcompiler_47.dll is installed in the Wine prefix.": "Нативная DLL Microsoft d3dcompiler_47.dll установлена в префиксе Wine.",
   "Microsoft’s Direct3D 12 runtime.": "Компонент Direct3D 12 от Microsoft.",
+  "Missing: {names}": "Не хватает: {names}",
   "NVIDIA": "NVIDIA",
   "NVIDIA's nvngx_dlssnr.dll for DLSS 5 (Neural Rendering) on GeForce RTX 50, taken from NVIDIA's RTX Remix 1.6.1 release (188 MB download, 254 MB kept) and not redistributed by the launcher. Downloaded only on request.": "Файл NVIDIA nvngx_dlssnr.dll для DLSS 5 (Neural Rendering) на GeForce RTX 50, взят из выпуска NVIDIA RTX Remix 1.6.1 (скачать нужно 188 МБ, останется 254 МБ); лаунчер его не распространяет. Скачивается только по запросу.",
   "NVIDIA's nvngx_latewarp.dll, used only by Frame Warp (off by default, F1 > Advanced). Downloaded from a third-party repository, not from NVIDIA or Mandy; its SHA-256 and NVIDIA signature are checked. Downloaded only on request.": "Файл NVIDIA nvngx_latewarp.dll, нужен только для Frame Warp (по умолчанию выключено, F1 > Дополнительно). Скачивается из стороннего репозитория, а не от NVIDIA или Mandy; его SHA-256 и подпись NVIDIA проверяются. Скачивается только по запросу.",
