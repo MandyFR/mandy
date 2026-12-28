@@ -1,0 +1,209 @@
+{
+  "version": "2.2.4",
+  "texts": {
+    "en": {
+      "title": "Less graphics memory, more fixes",
+      "lead": "The first start prepares the shaders again, once only.",
+      "items": [
+        {
+          "name": "Native engine: memory",
+          "text": "Less held on the graphics card, most of all on cards of 8 GB. When it is full, a little less detail far away"
+        },
+        {
+          "name": "Native engine: speed",
+          "text": "Less work for the processor and fewer stutters. Still experimental"
+        },
+        {
+          "name": "Picture",
+          "text": "In Native, lamps stay on at night without ray tracing, and the phone’s screen is no longer black"
+        },
+        {
+          "name": "Shader preparation",
+          "text": "“Compile only” prepares the engine you chose, and OptiScaler no longer fills the PC’s memory"
+        },
+        {
+          "name": "AMD and Intel",
+          "text": "Native has many of Stable’s protections for these cards"
+        },
+        {
+          "name": "Stable",
+          "text": "Cards without ray tracing no longer stop as the world loads"
+        },
+        {
+          "name": "Also new",
+          "text": "In F1, “Measure” tries settings in your own game"
+        }
+      ]
+    },
+    "fr": {
+      "title": "Moins de mémoire, plus de corrections",
+      "lead": "Le premier démarrage prépare de nouveau les shaders, une seule fois.",
+      "items": [
+        {
+          "name": "Moteur natif : mémoire",
+          "text": "Il en garde moins sur la carte graphique, surtout avec 8 Go. Quand elle est pleine, un peu moins de détails au loin"
+        },
+        {
+          "name": "Moteur natif : vitesse",
+          "text": "Moins de travail pour le processeur et moins de saccades. Encore expérimental"
+        },
+        {
+          "name": "Image",
+          "text": "Dans le Natif, les lampes restent allumées la nuit sans ray tracing, et l’écran du téléphone n’est plus noir"
+        },
+        {
+          "name": "Préparation des shaders",
+          "text": "« Compiler sans jouer » prépare le moteur choisi, et OptiScaler ne remplit plus la mémoire du PC"
+        },
+        {
+          "name": "AMD et Intel",
+          "text": "Le Natif a beaucoup des protections de Stable pour ces cartes"
+        },
+        {
+          "name": "Stable",
+          "text": "Les cartes sans ray tracing ne s’arrêtent plus au chargement du monde"
+        },
+        {
+          "name": "Aussi",
+          "text": "Dans F1, « Mesurer » essaie des réglages dans ta partie"
+        }
+      ]
+    },
+    "de": {
+      "title": "Weniger Grafikspeicher, mehr Korrekturen",
+      "lead": "Der erste Start bereitet die Shader neu vor, nur einmal.",
+      "items": [
+        {
+          "name": "Native Engine: Speicher",
+          "text": "Belegt weniger auf der Grafikkarte, vor allem bei 8 GB. Ist sie voll, gibt es in der Ferne etwas weniger Details"
+        },
+        {
+          "name": "Native Engine: Tempo",
+          "text": "Weniger Arbeit für den Prozessor und weniger Ruckler. Noch experimentell"
+        },
+        {
+          "name": "Bild",
+          "text": "In Native bleiben Lampen nachts ohne Raytracing an, und das Handydisplay ist nicht mehr schwarz"
+        },
+        {
+          "name": "Shader-Vorbereitung",
+          "text": "„Nur kompilieren“ bereitet die gewählte Engine vor, und OptiScaler füllt nicht mehr den Arbeitsspeicher"
+        },
+        {
+          "name": "AMD und Intel",
+          "text": "Native hat viele Schutzmaßnahmen von Stable für diese Karten"
+        },
+        {
+          "name": "Stable",
+          "text": "Karten ohne Raytracing bleiben beim Laden der Welt nicht mehr stehen"
+        },
+        {
+          "name": "Außerdem neu",
+          "text": "In F1 probiert „Messen“ Einstellungen in deinem Spiel aus"
+        }
+      ]
+    },
+    "es": {
+      "title": "Menos memoria gráfica, más arreglos",
+      "lead": "El primer inicio vuelve a preparar los shaders, una sola vez.",
+      "items": [
+        {
+          "name": "Motor nativo: memoria",
+          "text": "Ocupa menos en la tarjeta gráfica, sobre todo con 8 GB. Cuando está llena, algo menos de detalle a lo lejos"
+        },
+        {
+          "name": "Motor nativo: velocidad",
+          "text": "Menos trabajo para el procesador y menos tirones. Aún experimental"
+        },
+        {
+          "name": "Imagen",
+          "text": "En el nativo, las farolas siguen encendidas de noche sin ray tracing, y la pantalla del móvil ya no está negra"
+        },
+        {
+          "name": "Preparación de shaders",
+          "text": "«Solo compilar» prepara el motor elegido, y OptiScaler ya no llena la memoria del PC"
+        },
+        {
+          "name": "AMD e Intel",
+          "text": "El nativo tiene muchas de las protecciones de Stable para estas tarjetas"
+        },
+        {
+          "name": "Stable",
+          "text": "Las tarjetas sin ray tracing ya no se detienen al cargar el mundo"
+        },
+        {
+          "name": "También",
+          "text": "En F1, «Medir» prueba ajustes en tu partida"
+        }
+      ]
+    },
+    "pt": {
+      "title": "Menos memória de vídeo, mais correções",
+      "lead": "A primeira abertura prepara os shaders de novo, uma vez só.",
+      "items": [
+        {
+          "name": "Motor nativo: memória",
+          "text": "Ocupa menos na placa de vídeo, principalmente com 8 GB. Quando ela enche, um pouco menos de detalhe ao longe"
+        },
+        {
+          "name": "Motor nativo: velocidade",
+          "text": "Menos trabalho para o processador e menos engasgos. Ainda experimental"
+        },
+        {
+          "name": "Imagem",
+          "text": "No nativo, as lâmpadas ficam acesas à noite sem ray tracing, e a tela do celular não fica mais preta"
+        },
+        {
+          "name": "Preparação dos shaders",
+          "text": "“Só compilar” prepara o motor escolhido, e o OptiScaler não enche mais a memória do PC"
+        },
+        {
+          "name": "AMD e Intel",
+          "text": "O nativo tem muitas das proteções do Stable para essas placas"
+        },
+        {
+          "name": "Stable",
+          "text": "Placas sem ray tracing não param mais ao carregar o mundo"
+        },
+        {
+          "name": "Também",
+          "text": "No F1, “Medir” testa ajustes na sua partida"
+        }
+      ]
+    },
+    "ru": {
+      "title": "Меньше видеопамяти, больше исправлений",
+      "lead": "Первый запуск один раз заново подготовит шейдеры.",
+      "items": [
+        {
+          "name": "Нативный: память",
+          "text": "Занимает меньше на видеокарте, особенно с 8 ГБ. Когда она полна, вдали чуть меньше деталей"
+        },
+        {
+          "name": "Нативный: скорость",
+          "text": "Меньше работы процессору и меньше рывков. Всё ещё экспериментальный"
+        },
+        {
+          "name": "Картинка",
+          "text": "В нативном движке лампы ночью горят и без трассировки лучей, а экран телефона больше не чёрный"
+        },
+        {
+          "name": "Подготовка шейдеров",
+          "text": "«Только компиляция» готовит выбранный движок, а OptiScaler больше не забивает память ПК"
+        },
+        {
+          "name": "AMD и Intel",
+          "text": "В нативном движке теперь многие защиты Stable для этих карт"
+        },
+        {
+          "name": "Stable",
+          "text": "Карты без трассировки лучей больше не останавливаются при загрузке мира"
+        },
+        {
+          "name": "Ещё",
+          "text": "В F1 «Измерить» пробует настройки в вашей игре"
+        }
+      ]
+    }
+  }
+}
