@@ -352,9 +352,11 @@ fn limit_us(interval: Duration, generated: bool) -> u32 {
 }
 
 /// Whether frames that come `between` microseconds apart are as many as `limit`
-/// lets through (0: no limit). With fewer it is no part of what holds them.
-fn at_cap(limit: u32, between: u32) -> bool {
-    limit != 0 && between <= limit + limit / 16
+/// lets through (0: no limit). With fewer it is no part of what holds them. While
+/// the mode is `paused` they have to come closer to it: a pause may make them a
+/// little faster, and one threshold for both would end it for that again and again.
+fn at_cap(limit: u32, between: u32, paused: bool) -> bool {
+    limit != 0 && between <= limit + limit / if paused { 32 } else { 8 }
 }
 
 /// The microseconds from one present to the next, a mean of some 16 frames. To be
@@ -491,7 +493,8 @@ fn pause_driver(api: &Api, paused: bool, generation: u64) {
 /// CPU-bound verdict, and the pause it asks for.
 fn cpu_bound_frame(api: &Api, frame: u64, present_us: u64) {
     // (A cap the frames reach is kept by the sleep: without it the frame clock holds the frames again.)
-    let held = crate::reflex_cpu::needs_sleep() || at_cap(LIMIT_US.load(Relaxed), between_presents());
+    let between = between_presents();
+    let held = crate::reflex_cpu::needs_sleep() || at_cap(LIMIT_US.load(Relaxed), between, crate::reflex_cpu::skips_sleep());
     let issued = crate::reflex_cpu::whole().then(|| LAST.load(Relaxed));
     let want = crate::reflex_cpu::presented(frame, crate::reflex_cpu::load(present_us), held, issued, |results| {
         // SAFETY: the host device and a structure of the version it names.
@@ -1433,9 +1436,13 @@ mod tests {
 
     #[test]
     fn a_cap_holds_only_the_frames_that_reach_it() {
-        assert!(super::at_cap(16_667, 16_700) && super::at_cap(16_667, 15_000));
-        assert!(!super::at_cap(16_667, 20_000), "the processor holds them, and the driver may rest");
-        assert!(!super::at_cap(0, 0) && !super::at_cap(0, 16_667));
+        for paused in [false, true] {
+            assert!(super::at_cap(16_667, 16_700, paused) && super::at_cap(16_667, 15_000, paused));
+            assert!(!super::at_cap(16_667, 20_000, paused), "the processor holds them, and the driver may rest");
+            assert!(!super::at_cap(0, 0, paused) && !super::at_cap(0, 16_667, paused));
+        }
+        // 18.0 ms a frame with the driver's sleep and 17.5 without: no to and fro.
+        assert!(super::at_cap(16_667, 18_000, false) && !super::at_cap(16_667, 17_500, true));
         let slowed = (0..40).fold(16_667, |mean, _| super::mean_of(mean, 25_000));
         assert!((23_500..=25_000).contains(&slowed), "{slowed}");
         assert_eq!((super::mean_of(0, 8_000), super::mean_of(0, u64::MAX)), (8_000, 100_000));

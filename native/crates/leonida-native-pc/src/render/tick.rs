@@ -84,7 +84,8 @@ pub(super) fn slow_cores() -> u64 {
 /// engine's rule for the same thing, `list/notes/rule.rs`).
 pub(crate) fn has_room() -> bool {
     let sets = sets();
-    sets.is_empty() && std::thread::available_parallelism().is_ok_and(|n| n.get() >= LOGICAL) || room(&sets)
+    // (A player may hold the game to some of the processors.)
+    leonida_core::processors().is_some_and(|n| n.get() >= LOGICAL) && (sets.is_empty() || room(&sets))
 }
 
 const LOGICAL: usize = 12;
