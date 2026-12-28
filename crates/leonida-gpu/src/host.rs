@@ -17109,6 +17109,10 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
             }
         }
     }
+    // Last, nearest to the end of a log that is cut.
+    for line in flights.iter().flat_map(|f| removal::stood_in(f)) {
+        say!("{what}, {line}");
+    }
 }
 
 /// Diagnostics: the flights the card has not finished, as the line holds

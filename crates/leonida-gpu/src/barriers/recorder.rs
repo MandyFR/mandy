@@ -450,6 +450,8 @@ pub(crate) struct Recorder {
     /// Where the card writes the program it goes on with, for the report on a lost device (`crate::standing`); 0 on a
     /// list with no mark.
     program_at: AtomicU64,
+    /// What a list with a mark asked of the card, for that report (`crate::stoodin`).
+    asked: crate::stoodin::Asked,
     /// What notes the calls on a list of the title's for a thread of ours
     /// (`LEONIDA_DEFERRED_RECORD`); none on any other, or with the switch off.
     stream: Option<Arc<Stream>>,
@@ -659,6 +661,7 @@ impl Recorder {
             armed: AtomicBool::new(false),
             pending: Mutex::default(),
             program_at: AtomicU64::new(0),
+            asked: crate::stoodin::Asked::default(),
             stream: None,
             rest: crate::meshrest::pipeline(),
             mesh: AtomicU8::new(NO_MESH),
@@ -688,7 +691,11 @@ impl Recorder {
 
     /// The list was opened.
     pub(crate) fn opened(&self) {
-        self.program_at.store(crate::standing::begins(&self.list7), Ordering::Relaxed);
+        let marked = crate::standing::begins(&self.list7);
+        self.program_at.store(marked, Ordering::Relaxed);
+        if marked != 0 {
+            self.asked.opens(crate::frame::current());
+        }
         if let Some(stream) = &self.stream {
             stream.begin();
         }
@@ -793,6 +800,20 @@ impl Recorder {
     /// How the card stood to the list, for a report on a lost device ([`crate::standing`]).
     pub(crate) fn stood(&self) -> String {
         crate::standing::said(&self.list7)
+    }
+
+    /// A direct mesh draw of `groups` groups was asked for, with the host pipeline at `pipeline` called `name`: kept for that
+    /// report on a list with marks ([`crate::stoodin`]), and nothing but a look at one number on any other.
+    #[inline]
+    pub(crate) fn asks_groups(&self, pipeline: usize, groups: u32, name: impl FnOnce() -> String) {
+        if self.program_at.load(Ordering::Relaxed) != 0 {
+            self.asked.draws(pipeline, groups, name);
+        }
+    }
+
+    /// What the list, that binds `names`, asked of the card, where the card had begun it and not finished it.
+    pub(crate) fn asked_in(&self, names: &std::collections::BTreeSet<String>) -> Option<String> {
+        crate::standing::stands_in(&self.list7).then(|| self.asked.said(names))
     }
 
     /// Commands of the closed list no thread has begun on.
