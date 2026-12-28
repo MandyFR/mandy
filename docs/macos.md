@@ -53,7 +53,7 @@ MetalFX of 1280x720, or on a MacBook's own screen 2304x1440 of 1152x720, one gen
 size each way. The console is the one the menu was told last, else Series S; `MANDY_CONSOLE` goes before both. A first start makes `render.pack`, some six minutes; a small window (`tools/macos/progress.js`) says how far it is until the game has one.
 `tools/macos/tests` tests all three with a made-up Wine.
 
-**The game begins in a window**, as other programs do on a Mac: its green button gives it a full screen of its own, right below the camera. (The menu's "Borderless" covers the screen by itself and
+**The game begins in a window** with nearly all of the screen, as other programs do on a Mac: its green button gives it a full screen of its own, right below the camera. (The menu's "Borderless" covers the screen by itself and
 has no such button; what is chosen there or in the launcher stays.) Command-Q ends the game as the red button does. Wine itself knows Option-Command-Q and the Dock's "Quit" alone, and would take
 the program away whatever it was saving: they end it in the same way now (`wish` in `system/window.rs`). The launcher reads a byte of the game as it opens (`ask_for_the_game` in `mac.rs`), so that macOS
 asks for the folder then and not over a game that has just begun. It asks again for an app that was made anew: `make-app.sh` signs it without a certificate, and macOS knows it by its contents alone.

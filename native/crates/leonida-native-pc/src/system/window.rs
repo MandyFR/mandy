@@ -166,10 +166,17 @@ fn within(size: [i32; 2], room: [i32; 2]) -> [i32; 2] {
 }
 
 /// Where an ordinary window stands whose inside is as large as the pictures, or as large as `work` (what the taskbar leaves of the screen) has
-/// room for: in the middle. `frame`: what its edges and its title take.
-fn place(picture: [i32; 2], work: &RECT, frame: [i32; 2]) -> RECT {
+/// room for: in the middle. `frame`: what its edges and its title take. `large`: it has nearly all of that room, however small the pictures are (on a
+/// Mac, whose pixels are small).
+fn place(picture: [i32; 2], work: &RECT, frame: [i32; 2], large: bool) -> RECT {
     let room = size(work);
-    let inside = within(picture, [room[0] - frame[0], room[1] - frame[1]]);
+    let inside = if large && !picture.contains(&0) {
+        // (Made larger than any screen first, its shape kept.)
+        let most = room.map(|n| n / 25 * 24);
+        within(picture.map(|n| n * 16), [most[0] - frame[0], most[1] - frame[1]])
+    } else {
+        within(picture, [room[0] - frame[0], room[1] - frame[1]])
+    };
     let [w, h] = [inside[0] + frame[0], inside[1] + frame[1]];
     let (left, top) = (work.left + (room[0] - w) / 2, work.top + (room[1] - h) / 2);
     RECT { left, top, right: left + w, bottom: top + h }
@@ -230,7 +237,7 @@ fn ordinary_place(of: HWND) -> RECT {
     let mut frame = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     // SAFETY: a plain question.
     unsafe { AdjustWindowRectEx(&mut frame, ORDINARY, 0, 0) };
-    place(picture(), &screen(of, MONITOR_DEFAULTTOPRIMARY).2, size(&frame))
+    place(picture(), &screen(of, MONITOR_DEFAULTTOPRIMARY).2, size(&frame), crate::panels::on_mac())
 }
 
 fn move_to(window: HWND, r: &RECT, more: SET_WINDOW_POS_FLAGS) {
@@ -583,9 +590,25 @@ mod tests {
         assert_eq!(within([0, 0], [100, 100]), [0, 0]);
         let at = |r: RECT| [r.left, r.top, r.right, r.bottom];
         // In the middle of what the taskbar leaves; the frame comes on top of the picture.
-        assert_eq!(at(place([1280, 720], &rect(0, 0, 2560, 1400), [16, 40])), [632, 320, 1928, 1080]);
+        assert_eq!(at(place([1280, 720], &rect(0, 0, 2560, 1400), [16, 40], false)), [632, 320, 1928, 1080]);
         // As large as the screen: smaller, with its shape kept.
-        assert_eq!(at(place([2560, 1440], &rect(100, 0, 2660, 1400), [16, 40])), [163, 0, 2596, 1400]);
+        assert_eq!(at(place([2560, 1440], &rect(100, 0, 2660, 1400), [16, 40], false)), [163, 0, 2596, 1400]);
+    }
+
+    /// The pixels of a Mac's screen are small: a window as large as the picture has a third of it.
+    #[test]
+    fn a_macs_window_has_nearly_all_of_the_screen() {
+        let (work, frame) = (rect(0, 66, 3456, 2094), [8, 34]);
+        for picture in [[2304, 1440], [1728, 1080], [1920, 1080], [3456, 2160]] {
+            let r = place(picture, &work, frame, true);
+            let inside = [size(&r)[0] - frame[0], size(&r)[1] - frame[1]];
+            let share = f64::from(size(&r)[1]) / f64::from(size(&work)[1]);
+            assert!((0.9..1.0).contains(&share), "{picture:?} {share}");
+            assert!((inside[0] * picture[1] - inside[1] * picture[0]).abs() <= picture[0].max(picture[1]), "{picture:?} keeps its shape: {inside:?}");
+            assert!(r.left > work.left && r.right < work.right && r.top > work.top && r.bottom < work.bottom);
+        }
+        // Nothing is known of the picture yet.
+        assert_eq!(size(&place([0, 0], &work, frame, true)), frame);
     }
 
     #[test]
