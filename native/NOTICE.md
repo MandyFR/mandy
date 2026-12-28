@@ -1389,6 +1389,6 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
 - From recompdev/tequila (`490f6709`, GPL-3.0-or-later).
 
-`crates/leonida-native-pc/src/system/aim.rs` (`stands`)
+`crates/leonida-native-pc/src/system/aim.rs` (`stands`, `taken`, `beginning`), `src/render/strayed.rs` (`others_hold`)
 
-- From Yotikz (Kosko4578, `206b4a4`, GPL-3.0-or-later).
+- From Yotikz (Kosko4578, `206b4a4`, `d879c11`, GPL-3.0-or-later).

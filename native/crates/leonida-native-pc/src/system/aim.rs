@@ -27,6 +27,20 @@ pub(super) fn stands(drawn: Option<Duration>) -> bool {
     drawn.is_some_and(|drawn| drawn >= STANDS)
 }
 
+/// What the desktop and small programs hold of a card beside a game as a rule: a third of the card leaves room for that.
+const USUAL: u64 = 1280 << 20;
+
+/// How much less there is to begin with than a card of `card` bytes says, of which the game may have `may`: what others hold of it past the usual, unless
+/// that lies in what the game leaves alone anyway. (origin: NOTICE.md)
+pub(super) fn taken(others: u64, card: u64, may: u64) -> u64 {
+    others.saturating_sub(USUAL).saturating_sub(card.saturating_sub(may))
+}
+
+/// Where it begins when others have `taken` so much: half the pool at the least, if it would begin with as much without them.
+pub(super) fn beginning(target: u64, taken: u64, pool: u64) -> u64 {
+    target.saturating_sub(taken).max((pool / 2).min(target))
+}
+
 /// A budget of the engine's for one kind, when it is to aim for `target` instead of the `pool` it has.
 pub(super) fn lowered(share: u64, target: u64, pool: u64) -> u64 {
     ((u128::from(share) * u128::from(target) / u128::from(pool)) as u64) & !(PAGE as u64 - 1)
@@ -47,14 +61,29 @@ impl Aim {
         Aim { least, most, now: least }
     }
 
+    /// It begins at `start` instead, below the least, until the world [`stands`].
+    pub(super) fn from(mut self, start: u64, pool: u64) -> Aim {
+        for i in (0..KINDS).filter(|&i| i != FIXED) {
+            self.now[i] = lowered(self.most[i], start, pool).min(self.least[i]);
+        }
+        self
+    }
+
     /// A second has passed. `used`: bytes there are of each kind; `left`: what the card has left before it is near its limit (below nought: what is
     /// over), nothing if nobody knows; `more`: whether there may be more at all, for the PC has memory left and the world [`stands`]. Whether a budget
-    /// is another one now.
-    pub(super) fn step(&mut self, used: [u64; KINDS], left: Option<i64>, more: bool) -> bool {
+    /// is another one now. `known`: the world stands, so Windows' figures are the real ones, and what began below the least goes up to it, whatever
+    /// they are.
+    pub(super) fn step(&mut self, used: [u64; KINDS], left: Option<i64>, more: bool, known: bool) -> bool {
         let before = self.now;
         for (i, now) in self.now.iter_mut().enumerate().filter(|&(i, _)| i != FIXED) {
             let (least, most) = (self.least[i], self.most[i]);
             let step = ((most - least) / STEPS).next_multiple_of(PAGE as u64);
+            if *now < least {
+                if known {
+                    *now = (*now + step).min(least);
+                }
+                continue;
+            }
             let near = if i == TEXTURES { TEXTURES_LEFT } else { *now / 8 };
             match left {
                 Some(left) if left < 0 => *now = now.saturating_sub(2 * step).max(least),
@@ -100,30 +129,30 @@ mod tests {
         let begin = aim.now;
         let mut used = [0; KINDS];
         used[TEXTURES] = 500 * MIB;
-        assert!(aim.step(used, Some(ROOM), true));
+        assert!(aim.step(used, Some(ROOM), true, true));
         assert!(aim.now[TEXTURES] > begin[TEXTURES] && aim.now[TEXTURES] < begin[TEXTURES] + 25 * MIB);
         assert_eq!(aim.now[1..9], begin[1..9], "nobody wants more of the others");
         // The game takes what it gets.
         for _ in 0..STEPS {
             used = aim.now;
             used[TEXTURES] -= 200 * MIB;
-            aim.step(used, Some(ROOM), true);
+            aim.step(used, Some(ROOM), true, true);
         }
         let mut most = OWN;
         most[FIXED] = begin[FIXED];
         assert_eq!(aim.now, most);
         assert_eq!(aim.end(), Some(true));
-        assert!(!aim.step(used, Some(10 * ROOM), true), "the console's are the most");
+        assert!(!aim.step(used, Some(10 * ROOM), true, true), "the console's are the most");
     }
 
     #[test]
     fn nothing_grows_without_room_or_want() {
         let mut aim = small();
         let full = OWN;
-        assert!(!aim.step(full, Some(ROOM - 1), true), "the card is nearly full");
-        assert!(!aim.step(full, Some(ROOM), false), "the PC has no memory left");
-        assert!(!aim.step(full, None, true), "nobody knows");
-        assert!(!aim.step([0; KINDS], Some(10 * ROOM), true), "nobody wants more");
+        assert!(!aim.step(full, Some(ROOM - 1), true, true), "the card is nearly full");
+        assert!(!aim.step(full, Some(ROOM), false, true), "the PC has no memory left");
+        assert!(!aim.step(full, None, true, true), "nobody knows");
+        assert!(!aim.step([0; KINDS], Some(10 * ROOM), true, true), "nobody wants more");
     }
 
     #[test]
@@ -134,26 +163,51 @@ mod tests {
         let begin = aim.now;
         // Forty seconds of loading on a card that looks empty, and the first of the world.
         for _ in 0..40 {
-            assert!(!aim.step(OWN, Some(4 << 30), stands(None)));
+            assert!(!aim.step(OWN, Some(4 << 30), stands(None), true));
         }
-        assert!(!aim.step(OWN, Some(ROOM), stands(drawn[2])));
-        assert!(aim.step(OWN, Some(ROOM), stands(drawn[3])));
-        assert!(aim.step(OWN, Some(-1), false));
+        assert!(!aim.step(OWN, Some(ROOM), stands(drawn[2]), true));
+        assert!(aim.step(OWN, Some(ROOM), stands(drawn[3]), true));
+        assert!(aim.step(OWN, Some(-1), false, true));
         assert_eq!(aim.now, begin);
+    }
+
+    #[test]
+    fn others_on_the_card_make_it_begin_lower_and_only_begin() {
+        let of = |others: u64, card: u64, may: u64| taken(others * MIB, card * MIB, may * MIB) / MIB;
+        assert_eq!([of(0, 8188, 8188), of(1003, 8188, 8188), of(1843, 8188, 8188)], [0, 0, 563], "the usual desktop changes nothing");
+        assert_eq!([of(3000, 24576, 8192), of(20000, 24576, 8192)], [0, 2336], "a large card has it beside what the player lets the game have");
+        let start = |target: u64, taken: u64| beginning(target * MIB, taken * MIB, POOL) / MIB;
+        assert_eq!([start(2672, 0), start(2672, 563), start(2672, 6000)], [2672, 2109, 1988]);
+        assert_eq!(start(1365, 6000), 1365, "a card of 4 GB begins with less than half anyway");
+
+        let least = small().now;
+        let mut aim = small().from(2109 * MIB, POOL);
+        assert!(aim.now[TEXTURES] < least[TEXTURES] && aim.now[FIXED] == least[FIXED]);
+        assert_eq!(small().from(2672 * MIB, POOL).now, least);
+        let begin = aim.now;
+        // Nothing moves it while the game loads: neither room nor the want of it.
+        assert!(!aim.step(OWN, Some(4 << 30), true, false) && !aim.step(OWN, Some(-1), false, false));
+        assert_eq!(aim.now, begin);
+        // Then it is where it always began within some seconds, on a full card too, and follows the room from there.
+        for _ in 0..STEPS {
+            aim.step(OWN, Some(-1), true, true);
+        }
+        assert_eq!(aim.now, least);
+        assert!(aim.step(OWN, Some(ROOM), true, true) && aim.now[TEXTURES] > least[TEXTURES]);
     }
 
     #[test]
     fn a_card_that_fills_up_gets_them_back_and_never_more_than_was_given() {
         let mut aim = small();
         let begin = aim.now;
-        while aim.step(OWN, Some(ROOM), true) {}
-        assert!(aim.step(OWN, Some(-1), true));
+        while aim.step(OWN, Some(ROOM), true, true) {}
+        assert!(aim.step(OWN, Some(-1), true, true));
         assert_eq!(aim.end(), None);
-        assert!(!aim.step(OWN, Some(0), true), "it stays there until there is room");
+        assert!(!aim.step(OWN, Some(0), true, true), "it stays there until there is room");
         for _ in 0..STEPS {
-            aim.step(OWN, Some(-1), true);
+            aim.step(OWN, Some(-1), true, true);
         }
         assert_eq!(aim.now, begin);
-        assert!(!aim.step(OWN, Some(i64::MIN), true));
+        assert!(!aim.step(OWN, Some(i64::MIN), true, true));
     }
 }

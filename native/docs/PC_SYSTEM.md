@@ -252,7 +252,14 @@ So a third of the card is only where it begins (`system/aim.rs`). Once a second,
 it, 512 MiB at the least; textures that only stay for later count as room) and the PC has 2 GiB of memory left, a category that is at its budget gets a
 sixteenth of the way to the console's. That begins when the world has been drawn for twelve seconds: while the game loads the card looks empty, and budgets
 raised then are full just as the world wants its own part and Windows takes some of the card back (reported for 8 GB cards, not measured here;
-`LEONIDA_NATIVE_STREAM_RAISE_EARLY=1` raises them from the start). When the card is over that line all of them give back twice as much, down to where they began. A figure of the
+`LEONIDA_NATIVE_STREAM_RAISE_EARLY=1` raises them from the start).
+
+A third of the card is also too much to begin with where other programs hold much of it. Windows says at the start that nearly all of the card is the
+game's, and takes off what the others have only when it fills up (on one of 8 GB: 7188 MiB said, 5728 or 4704 left; reported, not measured here). So what they
+hold past 1280 MiB, by the counter `GPU Adapter Memory\Dedicated Usage`, comes off the beginning, down to half the pool. When the world has been drawn
+for twelve seconds Windows' figures are the real ones: the budgets go up to where they would have begun, a step a second, on a full card too, and
+follow the room from there as ever. The log says how much others hold, not who they are. `LEONIDA_NATIVE_OTHERS_MB=<n>` takes them to hold so much
+(to try it; `0`: a third of the card, whatever they hold). When the card is over that line all of them give back twice as much, down to where they began. A figure of the
 player's stays as it is. The log's line about streamed memory says what the textures have of their budget and how large the engine makes them.
 
 ## Memory goes back

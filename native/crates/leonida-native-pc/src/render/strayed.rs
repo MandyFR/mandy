@@ -3,7 +3,7 @@
 //! For a moment the programs of a PC want more of the card than it has: Windows puts some of it into ordinary memory, where the card reads it over the
 //! bus, and leaves it there when there is room again. Its answer to a program that asks how much it has (DXGI's) counts that as if it still lay on the card.
 //! The counters Task Manager reads know better: the PC's memory that this process has in use for the card grows by it.
-use std::sync::Once;
+use std::sync::{Arc, Condvar, Mutex, Once, PoisonError};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
@@ -35,6 +35,29 @@ pub(super) fn begin(card: LUID) {
     });
 }
 
+/// How many bytes of the card's own memory other programs have now. (Windows opens its counters within some tenths of a second, on a thread of its own here:
+/// nobody waits longer than [`PATIENCE`] for it. origin: NOTICE.md)
+pub(crate) fn others_hold() -> Option<u64> {
+    const PATIENCE: Duration = Duration::from_secs(2);
+    if crate::panels::on_wine() {
+        return None;
+    }
+    // SAFETY: a plain question.
+    let luid = unsafe { card::get()?.device.GetAdapterLuid() };
+    let answer = Arc::new((Mutex::new(None), Condvar::new()));
+    let its = answer.clone();
+    let ask = move || {
+        let all = Counter::of_all(luid).and_then(|counter| counter.read());
+        *its.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(all);
+        its.1.notify_one();
+    };
+    std::thread::Builder::new().name("pc-card-others".into()).spawn(ask).ok()?;
+    let none_yet = |answer: &mut Option<Option<u64>>| answer.is_none();
+    let guard = answer.0.lock().unwrap_or_else(PoisonError::into_inner);
+    let all = answer.1.wait_timeout_while(guard, PATIENCE, none_yet).unwrap_or_else(PoisonError::into_inner).0.flatten()?;
+    Some(all.saturating_sub(card::memory()?[0]))
+}
+
 fn watch(luid: LUID) {
     let (mut counter, mut usual) = (None, None);
     loop {
@@ -56,7 +79,7 @@ fn outside(shared: u64, beside: u64, usual: &mut Option<u64>) -> u64 {
     more - least
 }
 
-/// `\GPU Process Memory(..)\Shared Usage` of this process. Its query is closed with it.
+/// One of Windows' counters: `\GPU Process Memory(..)\Shared Usage` of this process, or another. Its query is closed with it.
 struct Counter {
     query: PDH_HQUERY,
     counter: PDH_HCOUNTER,
@@ -64,12 +87,21 @@ struct Counter {
 
 impl Counter {
     fn of(card: LUID) -> Option<Counter> {
-        let path = format!(
+        Self::at(&format!(
             "\\GPU Process Memory(pid_{}_luid_0x{:08X}_0x{:08X}_phys_0)\\Shared Usage\0",
             std::process::id(),
             card.HighPart,
             card.LowPart
-        );
+        ))
+    }
+
+    /// What all programs together have of the card's own memory.
+    fn of_all(card: LUID) -> Option<Counter> {
+        Self::at(&format!("\\GPU Adapter Memory(luid_0x{:08X}_0x{:08X}_phys_0)\\Dedicated Usage\0", card.HighPart, card.LowPart))
+    }
+
+    /// (`path` ends with a nought.)
+    fn at(path: &str) -> Option<Counter> {
         let path: Vec<u16> = path.encode_utf16().collect();
         let mut it = Counter { query: std::ptr::null_mut(), counter: std::ptr::null_mut() };
         // SAFETY: room for both handles, and a text with an end.
@@ -122,5 +154,9 @@ mod tests {
         let luid = unsafe { gpu.device.GetAdapterLuid() };
         let counter = Counter::of(luid).expect("the counter of this process");
         println!("{} MiB of the PC's memory for the card", counter.read().expect("its value") >> 20);
+        // All programs have more than none of the card's own, and no more than there is.
+        let all = Counter::of_all(luid).and_then(|c| c.read()).expect("the counter of all programs");
+        println!("{} MiB of the card's own for all programs", all >> 20);
+        assert!((1..64 << 30).contains(&all));
     }
 }
