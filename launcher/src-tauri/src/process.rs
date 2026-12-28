@@ -959,14 +959,34 @@ pub fn parse_fg_tools(stdout: &str) -> Option<serde_json::Value> {
         .find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok().filter(|v| v.is_object()))
 }
 
-/// Mandy's advanced options (`parse_advanced`): `NAME=value` pairs separated by `;` or new lines, each NAME a
+/// The options of one part of the advanced options: a space ahead of the next `LEONIDA_NAME=` parts two of them, as people write
+/// variables in a shell. A part whose value begins with a quote stays whole.
+fn apart(part: &str) -> Vec<&str> {
+    if part.split_once('=').is_some_and(|(_, value)| value.trim_start().starts_with(['"', '\''])) {
+        return vec![part];
+    }
+    let begins = |at: usize| {
+        part[..at].ends_with(char::is_whitespace)
+            && part[at..].split_once('=').is_some_and(|(name, _)| name.starts_with("LEONIDA_") && advanced_name(name))
+    };
+    let mut out = Vec::new();
+    let mut from = 0;
+    for (at, _) in part.match_indices("LEONIDA_").filter(|&(at, _)| at > 0 && begins(at)) {
+        out.push(part[from..at].trim_end());
+        from = at;
+    }
+    out.push(&part[from..]);
+    out
+}
+
+/// Mandy's advanced options (`parse_advanced`): `NAME=value` pairs separated by `;`, new lines or a space ([`apart`]), each NAME a
 /// LEONIDA_* variable (`LEONIDA_` then 1 to 64 of A-Z, 0-9, _). A value in matching quotes loses them; a value with a
 /// double quote or a NUL is not passed. Returns the pairs in order (a later one of the same name wins), and the
 /// parts that are not such a pair (shown, not passed).
 pub(crate) fn parse_advanced(text: &str) -> (Vec<(String, String)>, Vec<String>) {
     let mut values: Vec<(String, String)> = Vec::new();
     let mut wrong = Vec::new();
-    for part in text.split([';', '\r', '\n']) {
+    for part in text.split([';', '\r', '\n']).flat_map(apart) {
         let part = part.trim();
         if part.is_empty() {
             continue;
@@ -3222,6 +3242,11 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         assert_eq!(parse_advanced("LEONIDA_X=\"quoted\"").0, vec![("LEONIDA_X".to_owned(), "quoted".to_owned())]);
         assert!(parse_advanced(&format!("LEONIDA_{}=1", "A".repeat(65))).0.is_empty());
         assert!(parse_advanced("").0.is_empty());
+        // Two on one line, as in a shell; a value with a space in it stays whole, and so does one in quotes.
+        let read = |text| parse_advanced(text).0.into_iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>();
+        assert_eq!(read("LEONIDA_A=b8e4 LEONIDA_B=1  LEONIDA_C=x"), ["LEONIDA_A=b8e4", "LEONIDA_B=1", "LEONIDA_C=x"]);
+        assert_eq!(read(r"LEONIDA_A=C:\My games\LEONIDA_B LEONIDA_C=1"), [r"LEONIDA_A=C:\My games\LEONIDA_B", "LEONIDA_C=1"]);
+        assert_eq!(read("LEONIDA_A='x LEONIDA_B=1'"), ["LEONIDA_A=x LEONIDA_B=1"]);
     }
 
     #[test]

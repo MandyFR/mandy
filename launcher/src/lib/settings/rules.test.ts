@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, test } from 'vitest'
 import type { Definition, Hardware, LaunchOptions, Package, Values } from '../backend/types'
 import {
   advancedCacheDir,
+  advancedValue,
   advancedWrongParts,
   applyMfgDefault,
   autoInstallIds,
@@ -409,6 +410,13 @@ describe('advancedWrongParts', () => {
     expect(advancedWrongParts('')).toEqual([])
     expect(advancedWrongParts(' ; \n ;')).toEqual([])
   })
+  test('two on one line with a space between them are two, in quotes they are one value', () => {
+    const line = 'LEONIDA_A=b8e4 LEONIDA_B=1'
+    expect([advancedWrongParts(line), advancedValue(line, 'LEONIDA_A'), advancedValue(line, 'LEONIDA_B')]).toEqual([[], 'b8e4', '1'])
+    expect(advancedValue('LEONIDA_A=C:\\My games LEONIDA_B=1', 'LEONIDA_A')).toBe('C:\\My games')
+    expect(advancedValue("LEONIDA_A='x LEONIDA_B=1'", 'LEONIDA_A')).toBe('x LEONIDA_B=1')
+  })
+
   test('a part without = is wrong', () => {
     expect(advancedWrongParts('LEONIDA_A')).toEqual(['LEONIDA_A'])
   })
