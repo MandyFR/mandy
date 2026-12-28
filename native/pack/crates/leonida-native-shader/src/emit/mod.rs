@@ -114,6 +114,7 @@ mod lower;
 mod made;
 mod meshexact;
 mod own_bits;
+pub mod packed;
 mod postfx;
 mod rect;
 mod sampler;

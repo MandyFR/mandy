@@ -68,7 +68,10 @@ pub fn too_much(container: &[u8]) -> Result<bool, ShaderError> {
     let native = super::translated_program(&c)?;
     let StageIo::Ms(ms) = &native.io else { return Ok(false) };
     let of = |part| c.part(part).map_or_else(|| Ok(Vec::new()), |p| signature(p.data));
-    let (outputs, mut prims) = (of(FourCC::OSG1)?, of(FourCC::PSG1)?);
+    let (mut outputs, mut prims) = (of(FourCC::OSG1)?, of(FourCC::PSG1)?);
+    if let Some((packed, _)) = super::packed::signature(&native.io, &outputs) {
+        outputs = packed;
+    }
     prims.retain(|e| !matches!(e.kind, 10 | 30));
     let rows = outputs.iter().filter_map(|e| e.row).max().map_or(0, |r| r as usize + 1);
     let bytes = mesh_output_bytes(&outputs, &prims, ms.max_vertices.min(ms.threads), ms.max_primitives.min(ms.threads));

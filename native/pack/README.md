@@ -99,6 +99,14 @@ component that is read (`leonida-native-shader`, `emit/handed.rs`).
   forms: key `n` of a mesh program is its hash xor the first eight bytes, little endian, of the BLAKE3 of `n` as a word, from 0 on without a gap.
   The renderer looks for both.
 
+## Packed pairs
+
+`make-pack --packed <the game's folder> <render.packed.pack>` makes a file of the same kind with form 4 alone, for NVIDIA's cards: the mesh programs that hand on
+16-bit values two to a dword of the console's, and the pixel programs that take the very values one of those hands on, each with and without the quad mask
+(`leonida-native-shader`, `emit/packed.rs`). A parameter that holds whole rows of 16-bit values and nothing else is one element of whole numbers there, a component
+a dword, called by a digest of what is in it. Each program stands with its binding data, which the renderer compares with the usual form's.
+Ours have none, and none is made of a mesh program that hands on too much in this form too.
+
 ## Programs written by hand
 
 Measured: 68 programs of the ready pack were compiled from HLSL (they alone have no `STAT` part): 65 compute, 3 pixel. For all 65 compute programs

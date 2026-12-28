@@ -1,5 +1,6 @@
-//! `make-pack <the game's folder, or a created-shaders.bin> <render.pack> [--check] [--against <a ready pack>] [--threads n] [--amd | --rdna2 | --other] [--raw] [--before <a pack>]`: makes the pack from
-//! the game's files or collected containers. `--raw` makes the raw forms alone, for Ray Reconstruction (`render.raw.pack`). `--check` has each program looked at by Microsoft's validator (of the Windows SDK), `--against` says what a
+//! `make-pack <the game's folder, or a created-shaders.bin> <render.pack> [--check] [--against <a ready pack>] [--threads n] [--amd | --rdna2 | --other] [--raw | --packed] [--before <a pack>]`: makes the pack from
+//! the game's files or collected containers. `--raw` makes the raw forms alone, for Ray Reconstruction (`render.raw.pack`), `--packed` the forms with
+//! 16-bit values two to a dword (`render.packed.pack`). `--check` has each program looked at by Microsoft's validator (of the Windows SDK), `--against` says what a
 //! ready pack has and ours has not (it is only looked at for its list).
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -9,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 use leonida_native_shader::emit::validator::Validator;
-use leonida_native_pack::{Card, Made, has_raw, hash, make, make_raw, of_game, of_game_raw};
+use leonida_native_pack::{Card, Made, has_raw, hash, make, make_packed, make_raw, of_game, of_game_raw};
 
 /// The containers of an earlier port's file: `LNPSHD01`, then each behind its length.
 fn collected(data: &[u8]) -> Result<Vec<&[u8]>, String> {
@@ -50,13 +51,14 @@ fn seconds_left(gone: f64, done: u64, all: u64) -> u64 {
 
 fn run() -> Result<(), String> {
     let (mut files, mut check, mut against, mut threads) = (Vec::new(), false, None, std::thread::available_parallelism().map_or(4, |n| n.get()));
-    let (mut raw, mut before) = (false, None);
+    let (mut raw, mut packed, mut before) = (false, false, None);
     let mut card = Card { nvidia: true, amd: false, rdna2: false, lanes: 32, rays: true };
     let mut arguments = std::env::args().skip(1);
     while let Some(a) = arguments.next() {
         match a.as_str() {
             "--check" => check = true,
             "--raw" => raw = true,
+            "--packed" => packed = true,
             "--against" => against = arguments.next(),
             // (The pack of the version before, for the same card: what has not changed comes from it.)
             "--before" => before = arguments.next().map(PathBuf::from),
@@ -70,7 +72,7 @@ fn run() -> Result<(), String> {
             _ => files.push(a),
         }
     }
-    let [from, to] = &files[..] else { return Err("make-pack <created-shaders.bin> <render.pack> [--check] [--against <pack>] [--threads n] [--card <kind> | --amd | --rdna2 | --other] [--no-rays] [--raw]".to_owned()) };
+    let [from, to] = &files[..] else { return Err("make-pack <created-shaders.bin> <render.pack> [--check] [--against <pack>] [--threads n] [--card <kind> | --amd | --rdna2 | --other] [--no-rays] [--raw | --packed]".to_owned()) };
     let of = |e: std::io::Error| format!("{from}: {e}");
     let containers = if std::path::Path::new(from).is_dir() {
         if raw { of_game_raw(from.as_ref(), threads) } else { of_game(from.as_ref(), threads) }.map_err(of)?
@@ -110,11 +112,13 @@ fn run() -> Result<(), String> {
     };
     let went = if raw {
         make_raw(&containers, card, &work, out, threads, &looked_at, &tell)?
+    } else if packed {
+        make_packed(&containers, card, &work, out, threads, &looked_at, &tell)?
     } else {
         make(&containers, card, before.as_deref(), &work, out, threads, &looked_at, &tell)?
     };
     std::fs::remove_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
-    println!("{} containers in {:.0} s: quad {}, vertex {}, pixel {}, compute {}, mesh {} made ({} ours), {} joined, {} kept from a stopped start, {} taken from the pack before", containers.len(), began.elapsed().as_secs_f64(), went.made[0], went.made[1], went.made[2], went.made[3], went.made[4], went.ours, went.joined, went.kept, went.taken);
+    println!("{} containers in {:.0} s: quad {}, vertex {}, pixel {}, compute {}, mesh {} made ({} ours), {} joined, {} packed, {} kept from a stopped start, {} taken from the pack before", containers.len(), began.elapsed().as_secs_f64(), went.made[0], went.made[1], went.made[2], went.made[3], went.made[4], went.ours, went.joined, went.packed, went.kept, went.taken);
     let mut why: BTreeMap<&str, usize> = BTreeMap::new();
     went.missing.iter().for_each(|m| *why.entry(&m.why).or_default() += 1);
     println!("{} not made", went.missing.len());
