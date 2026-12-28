@@ -174,6 +174,12 @@ impl Can {
     }
 }
 
+/// Whether the device is there, in words for the log: who failed first is told by it, for behind a card that is gone every call fails.
+pub(super) fn standing(device: &ID3D12Device) -> String {
+    // SAFETY: a plain query.
+    unsafe { device.GetDeviceRemovedReason() }.map_or_else(|why| format!("gone ({:#010x})", why.code().0), |()| "there".to_owned())
+}
+
 /// How much of ray tracing a device has (`D3D12_RAYTRACING_TIER_…`): from 1.1 on ordinary programs trace, from 1.0 on it builds structures.
 pub(super) fn rays_of(device: &ID3D12Device) -> i32 {
     // SAFETY: a plain query with the structure it is for.
