@@ -44,6 +44,7 @@ Shaders are translated when the title creates a pipeline, from the bytes it pass
 | `leonida-lua` | Lua mods ([lua-modding.md](lua-modding.md)) |
 | `leonida-ultrawide` | what is changed in the title for a screen wider than 16:9 |
 | `leonida-tracy` | instrumentation for the Tracy profiler (feature `tracy`) |
+| `leonida-time-left` | how long a preparation before the game still takes, by what earlier ones took on this PC; the native engine uses it too |
 | `apps/leonida` | `leonida.exe`, the command-line front end: `run`, `first-start`, `warm`, `translate`, `census`, `config`, `recommend`, `zip-logs`, `nv-profile` and the others ([environment-variables.md](environment-variables.md)) |
 
 The launcher (`launcher/`) is a separate program: a Tauri 2 app with a Svelte front end (`launcher/src`) and a Rust

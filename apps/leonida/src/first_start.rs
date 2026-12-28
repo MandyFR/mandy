@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 
 use leonida_gpu::disk::Unprepared;
 use leonida_hle::modules::d3d12x::shader_replace;
+use leonida_time_left::{Preparation, ToDo};
 
 use crate::out::say;
 use crate::room::{self, NoRoom};
@@ -237,10 +238,43 @@ fn version_before<'a>(text: &'a str, id: &str, since: u64) -> Option<(&'a str, u
 }
 
 /// The first start's own steps; for the precompile that is to remove an earlier version's pipelines, when it first
-/// began, its id and the bytes of `warm-done.txt` before it.
+/// began, its id and the bytes of `warm-done.txt` before it; and with the whole list due, how many pipelines are to be
+/// made at most and the fingerprint they are made for.
 #[derive(Default)]
 struct Real {
     since: Option<(u64, String, u64)>,
+    most: Option<(String, usize)>,
+}
+
+/// With the whole list due (no `met`), the fingerprint it is made for and how many pipelines that is at most: the launcher
+/// can be told while the shaders are made how long all of it takes. Not for a few pipelines the game met: their shaders
+/// are in the cache and go by in seconds, and "4 min" was said for 21 s.
+fn foreseeable(identity: &str, met: Option<usize>, most: usize) -> Option<(String, usize)> {
+    met.is_none().then(|| (identity.to_owned(), most))
+}
+
+/// Does `translate`, the first step of `preparation`, and beside it looks how much comes after it (`foresee`, for what is
+/// [`foreseeable`]), when an earlier preparation tells how long that takes. The time left is said from there on, and
+/// without it not before the pipelines begin.
+fn translated_beside<T>(
+    preparation: &Preparation,
+    most: Option<(String, usize)>,
+    foresee: impl FnOnce(&str, usize) -> Option<ToDo> + Send,
+    translate: impl FnOnce() -> T,
+) -> T {
+    std::thread::scope(|s| {
+        let looks = most.filter(|_| preparation.foresees()).map(|(identity, most)| {
+            s.spawn(move || {
+                if let Some(to_do) = foresee(&identity, most) {
+                    preparation.then(&to_do);
+                }
+            })
+        });
+        let translated = translate();
+        // (Whatever comes of it: the precompile sees for itself what it has to make.)
+        let _ = looks.map(std::thread::ScopedJoinHandle::join);
+        translated
+    })
 }
 
 impl Steps for Real {
@@ -281,10 +315,12 @@ impl Steps for Real {
                 room::check_settled(needs)
             })
         };
+        let most = met.unwrap_or_else(|| crate::warm::to_make(pipelines, list, identity));
+        self.most = foreseeable(identity, met, most);
         if let Some(met) = met {
             return settled(&[(pipelines, met as u64 * each)]);
         }
-        let made = room::compiled_of(crate::warm::to_make(pipelines, list, identity)) * each;
+        let made = room::compiled_of(most) * each;
         let whole = settled(&[(&shaders, translations), (pipelines, book + made)]);
         // An earlier version's pipelines may serve again: how many is known once the shaders are translated, and the
         // precompile looks at the room then.
@@ -303,12 +339,17 @@ impl Steps for Real {
     }
 
     fn make(&mut self, from: PathBuf) -> anyhow::Result<()> {
-        crate::translate::precompile(vec![from.clone()], None)
-            .and_then(|()| crate::warm::run(None, None, false, false, None, false, &[from]))
+        let preparation = crate::warm::preparation();
+        let most = self.most.take().filter(|_| crate::warm::for_launcher());
+        let foresee = |identity: &str, most| Some(crate::warm::foreseen(&crate::warm::folder().ok()?, identity, most));
+        translated_beside(&preparation, most, foresee, || {
+            crate::translate::precompile(vec![from.clone()], None, &preparation)
+        })
+        .and_then(|()| crate::warm::run(None, None, false, false, None, false, &[from], &preparation))
     }
 
     fn present(&mut self, pipelines: &Path) {
-        crate::warm::driver_blobs(pipelines, None);
+        crate::warm::driver_blobs(pipelines, None, &crate::warm::preparation());
     }
 
     fn before(&mut self, pipelines: &Path, id: &str) {
@@ -827,6 +868,34 @@ fn start_and_wait(game: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// While the shaders are made a time is said only with the whole list due, and only when an earlier preparation tells
+    /// how long it takes: not for a few pipelines the game met, nor at a PC's first preparation.
+    #[test]
+    fn a_time_is_said_beside_the_shaders_only_for_the_whole_list() {
+        use leonida_time_left::{Pipelines, step};
+        let said = |of: &Preparation, met: Option<usize>| {
+            let foresee = |identity: &str, most| {
+                assert_eq!(identity, "B1");
+                let pipelines = Pipelines { drawn: 0, others: most, at_once: 16, each: 40 };
+                Some(ToDo { pipelines, ..ToDo::default() })
+            };
+            // (It is looked at on a thread of its own: up to 5 s are waited for it where it is.)
+            let looks = if met.is_none() && of.foresees() { 500 } else { 5 };
+            translated_beside(of, foreseeable("B1", met, 100_000), foresee, || {
+                (0..looks).find_map(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    Some(of.say(of.secs(), Some(170.0))).filter(|left| *left > 0.0)
+                })
+            })
+        };
+        let took = [(step::OTHERS, 1_600.0, 100_000.0), (step::STARTS, 7_500.0, 2_500.0)];
+        let known = |name| crate::warm::tests::remembering(name, &took);
+        // 170 s of shaders, and (1,600 + 7,500) / 16 of pipelines.
+        assert_eq!(said(&known("beside"), None).map(f64::round), Some(739.0));
+        assert_eq!(said(&known("beside-met"), Some(27)), None);
+        assert_eq!(said(&Preparation::new(None), None), None);
+    }
 
     #[test]
     fn a_list_is_made_once_and_given_up_after_two_failures() {
@@ -1998,7 +2067,7 @@ mod tests {
                 let marks: String = keys.iter().map(|key| format!("{mark} {key}\n")).collect();
                 std::fs::write(dir.join("warm-done.txt"), marks).unwrap();
             }
-            let ended = crate::warm::run(None, None, false, false, None, false, &[]);
+            let ended = crate::warm::run(None, None, false, false, None, false, &[], &crate::warm::preparation());
             println!(
                 "{what} {}",
                 ended.map_or_else(|e| format!("{e:#}"), |()| "ok".to_owned())
@@ -2112,7 +2181,7 @@ mod tests {
         if mode == "seeding" {
             // The warm-up as the first start runs it, the shipped recipes given (`LEONIDA_PIPELINE_RECIPES`) and an
             // empty folder for the player's files: the keys noted missing in the pipelines folder.
-            let _ = crate::warm::run(None, None, false, false, None, false, &[root.join("no shaders")]);
+            let _ = crate::warm::run(None, None, false, false, None, false, &[root.join("no shaders")], &crate::warm::preparation());
             let missing = std::fs::read_to_string(crate::warm::folder().unwrap().join("recipes-missing.txt")).unwrap_or_default();
             println!("{what} {}", missing.trim());
             return;
