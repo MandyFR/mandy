@@ -11,8 +11,8 @@ fitted Metal's 32 KiB (below); in the two places looked at since, nothing is. By
 signs and headlights light what they should, roads and skin are wet, at 26.7 to 30.0 frames a second. Falling drops could not be made out for certain in still pictures. A tour of
 fifteen stops in the city (760 s, with rays) had 28.8 or more at thirteen of them, 26.2 at one, and 16.3 at one where programs were compiled for 8 s in one frame; the next one 30.0 at
 thirteen, 28.6 at one and 25.5 at one, where the camera stood lower and saw down the street. Views that full come to some 25 in both. Those starts had
-`LEONIDA_NATIVE_RENDER_PREPARE=0`: without it some 110,000 pipelines are compiled before play. Nobody has played with it yet,
-the launcher knows nothing of Macs, and what is given out is built for Windows alone.
+`LEONIDA_NATIVE_RENDER_PREPARE=0`: without it some 110,000 pipelines are compiled before play. It has been played by hand for an hour, on that Mac, with no address fault
+in the system's log; the launcher knows nothing of Macs, and what is given out is built for Windows alone.
 On a PC nothing of this counts: it goes by `wine_get_host_version` (`on_mac`) or by the kind of card.
 
 ## Building it on a Mac
@@ -50,7 +50,7 @@ the same folder. It looks first whether Wine, D3DMetal, Microsoft's `d3dcompiler
 that). `tools/macos/make-app.sh --program "/path/to/the folder with leonida.exe"` makes `target/macos/Mandy.app` of it, for a double click: it asks once where the game is and says
 in a window what is missing. It is for the Mac it was made on. Where there is no `settings.ini` yet, a start writes one for the picture (`data/7952987A`; the menu, F1, changes it, which no variable would let it): 2560x1440 made by
 MetalFX of 1280x720, one generated picture to a frame, over the whole screen. It also tells Wine once to use the screen's own pixels (`RetinaMode`): else it draws for a screen of half the
-size each way. A first start makes `render.pack`, some six minutes; a small window (`tools/macos/progress.js`) says how far it is until the game has one.
+size each way. The console is the one the menu was told last, else Series S; `MANDY_CONSOLE` goes before both. A first start makes `render.pack`, some six minutes; a small window (`tools/macos/progress.js`) says how far it is until the game has one.
 `tools/macos/tests` tests all three with a made-up Wine.
 
 ## What is other there
@@ -127,6 +127,19 @@ Measured on 28 December 2026 on the Mac above, by day, with rays and one picture
 | Series X | 1488x832 | 2560x1440 | 25.9 | 30.0 |
 
 To the eye Series S and Series X are nearly the same there. Not measured: other Macs.
+
+**A MacBook's own screen is 16:10 below its camera**, which none of a PC's sizes are: the menu (F1) has 3456x2160, 3024x1890, 2304x1440 and 1728x1080 there as well, up to the width of the
+screen. A screen beside the Mac is wider than 16:10 and is offered none of them, nor is a PC (`mac-sizes`, `suits_a_macs_own_screen` in `leonida-game`). Over the whole screen such a picture begins
+right below the camera and ends with the screen; one that is less high stays in the middle, where the camera covers black alone (`render/canvas.rs`, `camera`). In the same street on the same day, over
+the whole screen of 3456x2234, one start each, 10 to 15 s once the world was there:
+
+| console | drawn at | shown at | street |
+|---|---|---|---|
+| Series S | 864x544 | 1728x1080 | 30.0 |
+| Series S | 1152x720 | 2304x1440 | 30.0 |
+| Series S | 1512x944 | 3024x1890 | 25.6 |
+| Series S | 1728x1080 | 3456x2160 | 22.0 to 22.9 |
+| Series X | 1152x720 | 2304x1440 | 28.8 to 30.1 |
 
 ## Two addresses of one memory
 
