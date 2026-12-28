@@ -212,6 +212,8 @@ impl Made {
         used.get_or_init(|| {
             first = true;
             set();
+            // (In a list that is noted, too: the others wait here until the driver has it.)
+            super::noted::done_here();
         });
         if !first {
             set();

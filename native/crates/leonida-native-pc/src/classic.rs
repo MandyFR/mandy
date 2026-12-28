@@ -7,6 +7,7 @@
 //! * `advisor`: what is said on the picture when something slows the game down for long ([`crate::render::advisor`]).
 //! * `firefly`: the rule and the program that take points that flash out of a picture ([`crate::render::sparkles`]).
 //! * `dlssnr`: NVIDIA's neural rendering over DLSS's picture ([`crate::render::neural`]).
+//! * `tape`: calls noted one behind the other, for another thread to make ([`crate::render`], `noted.rs`).
 //! * `wakes`: the recording threads are woken once a frame's jobs are all queued ([`crate::engine::order`]).
 //! * `xefg`: Intel's frame generation, which is a window's buffers of its own ([`crate::render::screen`]).
 //! * `mfg`: more than 2x of DLSS's frame generation on an RTX 40, and whether the player's own MFG Unlocker is in ([`crate::render::unlocker`]).

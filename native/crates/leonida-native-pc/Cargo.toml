@@ -28,6 +28,8 @@ leonida-time-left.workspace = true
 memchr.workspace = true
 tracing.workspace = true
 zlib-rs.workspace = true
+# (What `windows::core::implement` writes names it.)
+windows-core = "0.62.2"
 windows-sys = { workspace = true, features = [
     "Wdk_Graphics_Direct3D",
     "Win32_Foundation",

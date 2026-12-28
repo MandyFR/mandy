@@ -1113,7 +1113,7 @@ impl State {
             25 => other(super::warp::line()),
             26 => other(super::streamline::line()),
             27 => crate::engine::jobs::lines().into_iter().chain(crate::engine::waits::lines()).for_each(|line| tracing::info!("{line}")),
-            28 => super::work::line().into_iter().for_each(ours),
+            28 => super::work::line().into_iter().chain(super::noted::line()).for_each(ours),
             29 => clock::running().filter(|_| clock::wanted() > 0).into_iter().for_each(|clock| ours(clock.line())),
             30 => self.say_unsaid(),
             31 => super::strangers::watch(),

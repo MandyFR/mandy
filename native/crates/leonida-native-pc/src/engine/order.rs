@@ -500,6 +500,7 @@ impl State {
         kind.ready.store(ready_at(kind.ready.load(Relaxed), kind.taken.load(Relaxed), began), Relaxed);
         kind.begins.store(average(kind.begins.load(Relaxed), began.max(1)), Relaxed);
         let own = if self.on && kind.takes.load(Relaxed) >= LONG { raise() } else { None };
+        let noted = crate::render::noted::job(took.kind);
         BUILDS.set(false);
         let answer = super::phases::records(f);
         if let Some(own) = own {
@@ -507,8 +508,11 @@ impl State {
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(own)) };
         }
         let ended = self.now();
+        // (The frame waits for the last list of one whose lists another thread does the driver's part of.)
+        let takes = ended.saturating_sub(began).max(1);
+        let takes = noted.map_or(takes, |job| job.counts_as(takes));
         // (Two threads with jobs of the same kind may lose one of two readings: it is an average of many.)
-        kind.takes.store(average(kind.takes.load(Relaxed), ended.saturating_sub(began).max(1)), Relaxed);
+        kind.takes.store(average(kind.takes.load(Relaxed), takes), Relaxed);
         kind.frame.store(self.frame.load(Relaxed), Relaxed);
         if BUILDS.take() {
             kind.builds.store(true, Relaxed);

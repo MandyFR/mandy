@@ -44,6 +44,7 @@ const CLASSIC: &[(&str, Option<&str>)] = &[
     ("dlssnr/backoff.rs", None),
     ("firefly/temporal.rs", Some("static GIVEN_UP: OnceLock<String>")),
     ("subrender/wakes.rs", None),
+    ("list/notes/tape.rs", None),
 ];
 /// Those of them that are not of `leonida-gpu`: the folder their names go from.
 const OF_ANOTHER: &[(&str, &str)] = &[("subrender/wakes.rs", "../../../apps/leonida/src")];
@@ -65,6 +66,8 @@ const INSTEAD: &[(&str, &str, &str)] = &[
     ("subrender/wakes.rs", "leonida_loader::", "leonida_native_loader::"),
     ("subrender/wakes.rs", "LEONIDA_PHASES_WAKE_LATE", "LEONIDA_NATIVE_PHASES_WAKE_LATE"),
     ("subrender/wakes.rs", "pub(super) fn", "pub fn"),
+    ("list/notes/tape.rs", "use crate::object::This;", "pub type This = *const std::ffi::c_void;"),
+    ("list/notes/tape.rs", "pub(super) ", "pub "),
     ("overlay/advisor.rs", "leonida_menu::input::function_name(MENU_KEY.load(Ordering::Relaxed))", "Some(format!(\"F{}\", MENU_KEY.load(Ordering::Relaxed).wrapping_sub(0x6F)))"),
 ];
 
@@ -105,6 +108,8 @@ pub mod firefly {
 }
 #[path = "<subrender/wakes.rs>"]
 pub mod wakes;
+#[path = "<list/notes/tape.rs>"]
+pub mod tape;
 "##;
 
 /// Puts them beside what else is made here. What they say of their own crate is of [`src/classic.rs`] here.
