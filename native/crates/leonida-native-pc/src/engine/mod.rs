@@ -24,6 +24,7 @@ mod fast_sim;
 pub mod first_person;
 pub mod full_reflections;
 mod instance_list;
+mod job_share;
 pub(crate) mod jobs;
 pub mod map_cursor;
 #[cfg(test)]
@@ -140,6 +141,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         textures::install(base)?;
         small::install(base, hooks)?;
         jobs::install(base)?;
+        job_share::install(base)?;
         order::install(base, hooks)?;
         phase_room::install(base)?;
         queue_put::install(base)?;
