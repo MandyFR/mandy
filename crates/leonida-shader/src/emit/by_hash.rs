@@ -1023,6 +1023,8 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let digest = super::class_bits::keyed(digest, program.as_ref());
     // And the forms of a Radeon's that take some programs only (`amd::keyed`): every other program keeps its key.
     let digest = super::amd::keyed(digest, h, program.as_ref());
+    // And a limit that is lifted (`lifted_limits::LIMITS`).
+    let digest = super::lifted_limits::keyed(digest, h);
     // option-only: end
     // And the ray-tracing diagnostics switched on, for those programs too.
     rt_diagnostics_keyed(digest, rt_diagnostics_of(h, super::sites::rt_diagnostics()))
@@ -1516,7 +1518,7 @@ mod tests {
         // (and the options' own file, `emit::postfx`, in the key of what it changes alone)
         // (and the reflections' second translation, `emit::raw_reflections`, and `emit::class_bits`, likewise)
         // (and the nested joins of a Radeon's one program, `emit::amd::NESTS`)
-        assert_eq!(scoped.len(), 14);
+        assert_eq!(scoped.len(), 15);
         assert!(scoped[8..].iter().all(|s| !core.contains(s) && !aux.contains(s)));
         let scoped = &scoped[..8];
         // option-only: end
