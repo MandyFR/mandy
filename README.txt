@@ -1,0 +1,2 @@
+RTX 4060 8 GB + Ryzen 7 5800X3D, feat/2.2.4 26cf5ec9a8f98a7972d31fd3c9bc40485f2d41fb, native engine only, 1080p DLSS Quality, ray tracing on, frame generation off, Series S settings: one lap of the city driven fast by the autopilot (408 s). No walking, no pause menu. Merged with llvm-profdata (Rust 1.98.1). Built without --locked: rustc-hash 2.1.4 and autocfg 1.5.1, as there was no download.
+SHA-256 63e3946ad77381634055133333856661f0f81089eb8fb77c42946a61c103ee75
