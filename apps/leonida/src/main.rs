@@ -377,6 +377,12 @@ impl Command {
     fn starts_title(&self) -> bool {
         matches!(self, Command::Run { execute: true, .. })
     }
+
+    /// Whether this makes shaders and pipelines and never plays.
+    #[cfg_attr(not(windows), expect(dead_code))]
+    fn only_prepares(&self) -> bool {
+        matches!(self, Command::Warm { .. } | Command::FirstStart { .. })
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -417,6 +423,10 @@ fn main() -> Result<()> {
         .is_ok_and(|cli| cli.command.starts_title())
         .then(leonida_hle::modules::xmem::reserve_low4g_cushion);
     agility::choose();
+    #[cfg(windows)]
+    if cli.as_ref().is_ok_and(|cli| cli.command.only_prepares()) {
+        agility::windows_own();
+    }
     leonida_core::logging::init();
     if let Some(low_memory) = low_memory {
         low_memory.log("at the start");
