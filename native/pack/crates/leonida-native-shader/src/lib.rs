@@ -147,6 +147,7 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt/lean/tests.rs"),
         include_str!("emit/bitcode/opt/more/tests.rs"),
         include_str!("emit/buffer_tests.rs"),
+        include_str!("emit/cards_tests.rs"),
         include_str!("emit/fastfp_tests.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/rect.rs"),
@@ -177,6 +178,7 @@ pub const SWITCHES: &[&str] = &[
     "LEONIDA_NATIVE_RR",
     "LEONIDA_NATIVE_SHADER_LOOP_LIMIT",
     "LEONIDA_NATIVE_SHADER_NONUNIFORM_HELPER",
+    "LEONIDA_NATIVE_SHADER_NO_LIVE_QUADS",
     "LEONIDA_NATIVE_SHADER_OPT",
     "LEONIDA_NATIVE_SMEM_VEC",
 ];

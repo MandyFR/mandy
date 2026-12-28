@@ -102,6 +102,8 @@ mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
+#[cfg(test)]
+mod cards_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
@@ -391,6 +393,35 @@ pub(crate) fn radeon() -> Option<Radeon> {
         1 => Some(Radeon::Rdna2),
         _ => Some(Radeon::Later),
     }
+}
+
+static INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For the programs of the native renderer's pack on an Intel card with Intel's own driver, in this process: what that driver's compiler wants
+/// otherwise ([`kills`]). Each has a switch that takes it off. The programs for every other card stay as they are, byte for byte.
+pub fn set_intel(on: bool) {
+    INTEL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether the card is one of Intel's on this thread, over [`set_intel`] (tests).
+    pub(crate) static TEST_INTEL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn intel() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_INTEL.get() {
+        return on;
+    }
+    INTEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `LEONIDA_NATIVE_SHADER_NO_LIVE_QUADS` (on; `0` off, [`on_by_default`]): on an Intel card no pixel program's killed lanes ask their quad
+/// whether to go on ([`kills`]). In [`crate::SWITCHES`].
+fn no_live_quads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    intel() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_NO_LIVE_QUADS").ok().as_deref()))
 }
 
 thread_local! {
@@ -972,18 +1003,18 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 ///
 /// On an AMD card ([`set_radeon`]) no lane asks its quad: with that form its driver lost the card seconds into the world. Every lane goes on
 /// past the kill there and is left out where the program writes, so its neighbours keep what they sample with; on RX 6000 cards, where nobody
-/// has tried that, the killed ones leave at the kill, and so do those of one program ([`TEXTURED_EIGHT`]) on the later ones.
+/// has tried that, the killed ones leave at the kill, and so do those of one program ([`TEXTURED_EIGHT`]) on the later ones. For Intel's: [`kills`].
 fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
-    let translated = || match radeon() {
-        Some(Radeon::Rdna2) => structure::without_live_quads(|| translate_structured(c, native, p)),
-        Some(Radeon::Later) if by_hash::hash(c) == TEXTURED_EIGHT => structure::without_live_quads(|| translate_structured(c, native, p)),
-        Some(Radeon::Later) => lower::with_kills_going_on(|| translate_structured(c, native, p)),
-        None => translate_structured(c, native, p),
+    let one = || translate_structured(c, native, p);
+    let translated = || match kills(by_hash::hash(c), p) {
+        Kills::Leave => structure::without_live_quads(one),
+        Kills::GoOn => lower::with_kills_going_on(one),
+        Kills::AskTheirQuad => one(),
     };
     match translated() {
         Err(e) if !structure::live_quad_sources(p).is_empty() => {
@@ -991,6 +1022,34 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
             structure::without_live_quads(|| translate_structured(c, native, p))
         }
         r => r,
+    }
+}
+
+/// What a pixel program's killed lanes do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kills {
+    /// They go on where a lane of their quad lives, as on the console: they ask at the kill.
+    AskTheirQuad,
+    /// They leave at the kill.
+    Leave,
+    /// All go on, and the export discards them.
+    GoOn,
+}
+
+/// What the killed lanes of program `hash`, `p`, do on this card ([`translate_built`]).
+///
+/// Intel's compiler read a null pointer over the form in which they ask, which ends the process that compiles. So there they leave at the kill, but
+/// for the programs that read their quad behind one ([`lower::reads_quad_behind_a_kill`]): a lane that left has nothing to give its quad, and glass,
+/// which adds up what its quad's four lanes took of the light grid, showed bright points of every colour that changed with each frame. In those all
+/// go on. (As the classic renderer does; origin: NOTICE.md.)
+fn kills(hash: u64, p: &ir::Program) -> Kills {
+    match radeon() {
+        Some(Radeon::Rdna2) => Kills::Leave,
+        Some(Radeon::Later) if hash == TEXTURED_EIGHT => Kills::Leave,
+        Some(Radeon::Later) => Kills::GoOn,
+        None if !no_live_quads() => Kills::AskTheirQuad,
+        None if lower::reads_quad_behind_a_kill(p) => Kills::GoOn,
+        None => Kills::Leave,
     }
 }
 

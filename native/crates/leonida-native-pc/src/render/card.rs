@@ -436,7 +436,7 @@ fn device_of(card: &IDXGIAdapter1) -> Result<ID3D12Device, String> {
 pub struct Enough {
     pub name: String,
     pub memory: u64,
-    /// Whose programs it runs, in one word: `nvidia-32`, `amd-64-rdna2`, and with `-without-rays` behind it for one that traces none.
+    /// Whose programs it runs, in one word: `nvidia-32`, `amd-64-rdna2`, `intel-32`, and with `-without-rays` behind it for one that traces none.
     pub kind: String,
     /// The processor writes its memory in place (Resizable BAR).
     pub in_place: bool,
@@ -462,7 +462,7 @@ pub fn enough() -> Result<Enough, String> {
         if lacks.is_empty() {
             // SAFETY: a plain query with the structure it is for.
             let lanes = unsafe { asked::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>(&device, D3D12_FEATURE_D3D12_OPTIONS1) }.WaveLaneCountMax;
-            let kind = kind_of(said.VendorId, said.DeviceId, lanes, can.rays >= D3D12_RAYTRACING_TIER_1_1.0);
+            let kind = kind_of(said.VendorId, said.DeviceId, lanes, can.rays >= D3D12_RAYTRACING_TIER_1_1.0, crate::panels::on_wine());
             return Ok(Enough { name, memory: said.DedicatedVideoMemory as u64, kind, in_place: can.in_place, passed: refused });
         }
         refused.push(format!("{name} does not have {}", lacks.join(", ")));
@@ -470,11 +470,12 @@ pub fn enough() -> Result<Enough, String> {
     Err(if refused.is_empty() { "this PC has no graphics card".into() } else { refused.join("; ") })
 }
 
-/// The word `make-pack --card` takes (`leonida_native_pack::Card` reads it).
-fn kind_of(vendor: u32, device: u32, lanes: u32, rays: bool) -> String {
+/// The word `make-pack --card` takes (`leonida_native_pack::Card` reads it). Under Wine (`wine`) another compiler than the maker's takes the programs.
+fn kind_of(vendor: u32, device: u32, lanes: u32, rays: bool, wine: bool) -> String {
     let maker = match vendor {
         driver_profile::NVIDIA => "nvidia",
         0x1002 => "amd",
+        _ if !wine && Intel::of(vendor, device).is_some() => "intel",
         _ => "other",
     };
     let care = match Radeon::of(vendor, device) {
@@ -610,9 +611,11 @@ mod tests {
 
     #[test]
     fn a_cards_kind_is_one_word() {
-        let of = |vendor, device, lanes| kind_of(vendor, device, lanes, true);
-        assert_eq!([of(0x10de, 0x2820, 32), of(0x1002, 0x73df, 64), of(0x1002, 0x744c, 64), of(0x8086, 0xe20b, 0)], ["nvidia-32", "amd-64-rdna2", "amd-64-later", "other-32"]);
-        assert_eq!(kind_of(0x10de, 1, 32, false), "nvidia-32-without-rays");
+        let of = |vendor, device, lanes| kind_of(vendor, device, lanes, true, false);
+        assert_eq!([of(0x10de, 0x2820, 32), of(0x1002, 0x73df, 64), of(0x1002, 0x744c, 64), of(0x8086, 0xe20b, 0)], ["nvidia-32", "amd-64-rdna2", "amd-64-later", "intel-32"]);
+        assert_eq!(kind_of(0x10de, 1, 32, false, false), "nvidia-32-without-rays");
+        // Under Wine Intel's cards have another compiler, and what no maker's care is for is `other` anywhere.
+        assert_eq!([kind_of(0x8086, 0xe20b, 32, true, true), kind_of(0x5143, 1, 0, true, false)], ["other-32", "other-32"]);
     }
 
     #[test]

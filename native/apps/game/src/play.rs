@@ -32,6 +32,11 @@ const PACK: &str = "render.pack";
 /// (2: the light grid, foliage and one answer for both halves of a pair, after Mandy 2.2.2.)
 /// (3: the light on the ground behind what moves away, the clean-up of the visibility heap, and Arc A cards.)
 const PACK_IS: u32 = 3;
+/// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here. `make-pack`
+/// reads the switches itself; a pack made with one off is another pack ([`without`]).
+const SPARED: &[(&str, &str, &str)] = &[
+    ("intel-", "LEONIDA_NATIVE_SHADER_NO_LIVE_QUADS", "-quads"),
+];
 /// In front of what the launcher shows of a start that takes minutes: `@progress <shaders | pipelines> <done> <of so many> <seconds left>`, the one
 /// form it reads. Its own process says so with this variable.
 const PROGRESS: &str = "@progress ";
@@ -106,7 +111,8 @@ fn begin(exe: &Path) -> Said<u8> {
     put(&parts.library, LIBRARY)?;
     put(&parts.runtime, RUNTIME)?;
     let game = exe.parent().ok_or("the game's folder")?;
-    let made_for = format!("{build} {} {PACK_IS}", card.kind);
+    let off = without(&card.kind, |name| std::env::var(name).ok());
+    let made_for = format!("{build} {} {PACK_IS}{off}", card.kind);
     let has_pack = pack_is_there(&at.made, &made_for);
     let has_pipelines = at.config.cache_dir.join("pipelines").is_dir();
     room(&at.made, u64::from(!has_pack) * ROOM[0] + u64::from(!has_pipelines) * ROOM[1])?;
@@ -117,7 +123,7 @@ fn begin(exe: &Path) -> Said<u8> {
     if !has_pack {
         // (Only where none is compiled yet is it known how many pipelines come after it: all of them.)
         let file = at.config.cache_dir.join(Times::FILE);
-        make_pack(&parts.maker, game, &at.made, &card.kind, &made_for, &file, !has_pipelines)?;
+        make_pack(&parts.maker, game, &at.made, [&card.kind, &off, &made_for], &file, !has_pipelines)?;
     }
     let program = at.made.join(PROGRAM);
     super::make(exe, &program, option_env!("LEONIDA_NATIVE_BUILD_ID").unwrap_or("dev"))?;
@@ -229,14 +235,21 @@ impl Left {
     }
 }
 
-/// What is begun has the number too: the next version must not go on with programs the one before translated.
-fn unfinished() -> String {
-    format!("{PACK}.part{PACK_IS}")
+/// What of [`SPARED`] is switched off for this kind of card; nothing, as with nearly everybody: the pack is the usual one.
+fn without(kind: &str, set: impl Fn(&str) -> Option<String>) -> String {
+    // (As the converter reads them.)
+    let off = |name: &str| set(name).is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no"));
+    SPARED.iter().filter(|(cards, name, _)| kind.starts_with(cards) && off(name)).map(|(_, _, short)| *short).collect()
+}
+
+/// What is begun has the number too: the next version must not go on with programs the one before translated. `off`: [`without`].
+fn unfinished(off: &str) -> String {
+    format!("{PACK}.part{PACK_IS}{off}")
 }
 
 /// What another version began and nobody ends any more (`make-pack` keeps its pieces in `<name>.work`).
-fn forget_older_work(made: &Path) {
-    let (part, ours) = (format!("{PACK}.part"), unfinished());
+fn forget_older_work(made: &Path, off: &str) {
+    let (part, ours) = (format!("{PACK}.part"), unfinished(off));
     for entry in std::fs::read_dir(made).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if !name.starts_with(&part) || name == ours || name == format!("{ours}.work") {
@@ -248,16 +261,16 @@ fn forget_older_work(made: &Path) {
 
 /// The game's programs, out of the player's own files. What is begun is kept, and the next time goes on there. `times`: what it took before, and
 /// `all_due`: whether every pipeline comes after it ([`Left`]).
-fn make_pack(maker: &Path, game: &Path, made: &Path, kind: &str, made_for: &str, times: &Path, all_due: bool) -> Said<()> {
+fn make_pack(maker: &Path, game: &Path, made: &Path, [kind, off, made_for]: [&str; 3], times: &Path, all_due: bool) -> Said<()> {
     println!("native: the game's shaders are made ready for this card, once: this takes minutes");
     let _ = std::io::stdout().flush();
-    let (pack, new) = (made.join(PACK), made.join(unfinished()));
-    forget_older_work(made);
+    let (pack, new) = (made.join(PACK), made.join(unfinished(off)));
+    forget_older_work(made, off);
     let (began, from) = (Instant::now(), awake());
     // (One thread is left to whatever else the player does meanwhile.)
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1);
     // (Programs a start before this one had made take no time.)
-    let goes_on = made.join(format!("{}.work", unfinished())).exists();
+    let goes_on = made.join(format!("{}.work", unfinished(off))).exists();
     let mut run = Command::new(maker)
         .args([game, &new])
         .args(["--threads", &threads.to_string(), "--card", kind])
@@ -473,18 +486,34 @@ mod tests {
         assert!(!pack_is_there(&at.0, "game nvidia-32 1"));
     }
 
+    /// A switch of the converter's makes another pack, for the cards it is for alone; without one everybody's note is what it was.
+    #[test]
+    fn a_switch_has_the_pack_made_again_for_its_own_cards() {
+        let all = |value: &'static str| move |_: &str| Some(value.to_owned());
+        for kind in ["nvidia-32", "nvidia-32-without-rays", "amd-64-rdna2", "amd-64-later", "other-32"] {
+            assert_eq!(without(kind, all("0")), "", "{kind}");
+        }
+        for (cards, name, short) in SPARED {
+            let kind = format!("{cards}32");
+            assert_eq!(without(&kind, |asked| (asked == *name).then(|| " 0 ".to_owned())), *short);
+            assert!(without(&kind, |_| None).is_empty() && without(&kind, all("1")).is_empty());
+            assert!(include_str!("../../../pack/crates/leonida-native-shader/src/lib.rs").contains(&format!("\"{name}\"")), "{name} is no switch of the converter's");
+        }
+    }
+
     #[test]
     fn what_another_version_began_is_not_gone_on_with() {
         let at = Scratch::new("begun");
-        let ours = format!("{}.work", unfinished());
-        for folder in ["render.pack.part.work", "render.pack.part1.work", &ours, "D3D12"] {
+        let ours = format!("{}.work", unfinished(""));
+        let without_one = format!("{}.work", unfinished("-quads"));
+        for folder in ["render.pack.part.work", "render.pack.part1.work", &without_one, &ours, "D3D12"] {
             std::fs::create_dir_all(at.0.join(folder)).unwrap();
             std::fs::write(at.0.join(folder).join("programs-nvidia-32"), b"1").unwrap();
         }
         for file in ["render.pack.part", PACK, "render.pack.from"] {
             std::fs::write(at.0.join(file), b"1").unwrap();
         }
-        forget_older_work(&at.0);
+        forget_older_work(&at.0, "");
         let mut left: Vec<String> = std::fs::read_dir(&at.0).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         left.sort();
         let mut kept = ["D3D12".to_owned(), PACK.to_owned(), "render.pack.from".to_owned(), ours];
