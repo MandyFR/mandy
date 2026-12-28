@@ -252,7 +252,14 @@ mod tests {
         let heard = Heard::on_a_mac((3456, 2234));
         let mut menu = Menu::new(&at.0, at.0.join("controls.ini"), Box::new(heard.clone()));
         menu.open();
-        menu.review(&Hardware { os: Os::Mac, ..pc("AMD Compatibility Mode", Vendor::Amd, 28753) });
+        let mac = Hardware { os: Os::Mac, ..pc("AMD Compatibility Mode", Vendor::Amd, 28753) };
+        let display = |width, height| Some(crate::hwinfo::Display { width, height, refresh_hz: 0, hdr: false });
+        // On its own screen the size that fills it, which was the faster one too; beside it the one of a PC's screen.
+        for (display, size) in [(display(3456, 2234), "2304x1440"), (display(3840, 2160), "2560x1440")] {
+            menu.review(&Hardware { display, ..mac.clone() });
+            assert_eq!(menu.place.review.as_ref().unwrap().changes[0].line.value, size);
+        }
+        menu.review(&mac);
         let review = menu.place.review.as_ref().unwrap();
         let lines: Vec<_> = review.changes.iter().map(|c| (c.line.key, c.line.value)).collect();
         assert_eq!(lines, [("resolution", "2560x1440"), ("upscaler", "dlss"), ("upscaler_mode", "performance")], "what the player generates stays");

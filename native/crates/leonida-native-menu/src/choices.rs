@@ -81,7 +81,10 @@ pub fn dlss() -> &'static str {
 pub(crate) fn name_of(def: &Setting, i: usize) -> String {
     let c = &def.choices[i];
     match def.target {
-        Target::OutputSize { .. } => c.text.replacen('x', " \u{d7} ", 1),
+        Target::OutputSize { .. } => {
+            let (width, height) = size_of(c.value);
+            format!("{width} \u{d7} {height}{}", if for_macs(width, height) { " \u{b7} MacBook" } else { "" })
+        }
         Target::Color(Color::Warmth) if c.value > 0.0 => format!("+{}", percent(c.value)),
         Target::FirstPersonFov | Target::FrameWarpReach => figure(format!("{}\u{b0}", c.text)),
         _ if matches!(def.key, "hdr_peak_brightness" | "hdr_paper_white") => format!("{} nits", c.text),
@@ -105,8 +108,8 @@ fn most(def: &Setting) -> Option<f64> {
 /// The screen of the Mac the game is on, where its size is known; none: it is on no Mac.
 type Mac = Option<Option<(u32, u32)>>;
 
-/// The values of an option which has `pick`, and `default` when nothing is chosen (none: not known). A size for Macs' own screens is offered on one alone, and
-/// what a Mac has not is left out there; one that is chosen is shown everywhere.
+/// The values of an option which has `pick`, and `default` when nothing is chosen (none: not known). A size for Macs' own screens is offered on one alone, before
+/// the others, which leave black bars there, and what a Mac has not is left out; one that is chosen is shown everywhere.
 pub(crate) fn of_option(def: &'static Setting, pick: Option<usize>, default: Option<f64>, mac: Mac) -> Choices {
     let offered = most(def).map_or(def.choices.len(), |most| def.choices.iter().take_while(|c| c.value <= most).count());
     let all = &def.choices[..offered];
@@ -123,12 +126,16 @@ pub(crate) fn of_option(def: &'static Setting, pick: Option<usize>, default: Opt
         };
         list.push((Choice { raw: 0, name }, known.unwrap_or(f64::NEG_INFINITY)));
     }
+    let is_size = matches!(def.target, Target::OutputSize { .. });
+    let fills = |i: usize| is_size && mac.flatten().is_some_and(|screen| suits_a_macs_own_screen(size_of(all[i].value), screen));
     let left_out = |i: usize| {
-        let size = size_of(all[i].value);
-        let of_another_mac = matches!(def.target, Target::OutputSize { .. }) && for_macs(size.0, size.1) && !mac.flatten().is_some_and(|screen| suits_a_macs_own_screen(size, screen));
+        let (width, height) = size_of(all[i].value);
+        let of_another_mac = is_size && for_macs(width, height) && !fills(i);
         pick != Some(i) && (of_another_mac || mac.is_some() && !on_a_mac(def.key).has(all[i].text))
     };
-    for (i, c) in all.iter().enumerate().filter(|&(i, _)| !left_out(i)) {
+    let mut kept: Vec<usize> = (0..offered).filter(|&i| !left_out(i)).collect();
+    kept.sort_by_key(|&i| !fills(i));
+    for (i, c) in kept.into_iter().map(|i| (i, &all[i])) {
         list.push((Choice { raw: if same == Some(i) { 0 } else { i + 1 }, name: name_of(def, i) }, c.value));
     }
     if numbers {

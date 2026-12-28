@@ -284,7 +284,7 @@ fn a_mac_is_offered_pictures_of_its_screens_shape() {
     let offered = |mac: Mac, settings: &str| -> Vec<String> {
         let at = Folder::new("mac-sizes");
         let (menu, _) = menu_on(&at, settings, mac);
-        let names = menu.choices(size).unwrap().list.into_iter().map(|c| c.name.replace(" \u{d7} ", "x"));
+        let names = menu.choices(size).unwrap().list.into_iter().map(|c| c.name.replace(" \u{d7} ", "x").replace(" \u{b7} MacBook", ""));
         names.filter(|name| name.split_once('x').and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))).is_some_and(|(w, h)| w * 10 == h * 16)).collect()
     };
     assert_eq!(offered(Some((3456, 2234)), ""), ["3456x2160", "3024x1890", "2304x1440", "1728x1080"]);
@@ -297,7 +297,10 @@ fn a_mac_is_offered_pictures_of_its_screens_shape() {
     // What is chosen goes into the file, and to the engine at the next start.
     let at = Folder::new("mac-size");
     let (mut menu, _) = menu_on(&at, "", Some((3456, 2234)));
-    let to = menu.choices(size).unwrap().list.iter().position(|c| c.name == "2304 \u{d7} 1440").unwrap();
+    // They are told from the others, and come before them.
+    let names: Vec<_> = menu.choices(size).unwrap().list.into_iter().map(|c| c.name).collect();
+    assert_eq!(names[..5], ["3456 \u{d7} 2160 \u{b7} MacBook", "3024 \u{d7} 1890 \u{b7} MacBook", "2304 \u{d7} 1440 \u{b7} MacBook", "1728 \u{d7} 1080 \u{b7} MacBook", "5120 \u{d7} 2160"], "{names:?}");
+    let to = names.iter().position(|name| name.starts_with("2304")).unwrap();
     menu.set_to(size, to);
     let [settings, ..] = files(&at);
     assert!(settings.contains("resolution = 2304x1440"), "{settings}");

@@ -300,8 +300,14 @@ const fn heap_for(vram_mb: u64) -> u32 {
 /// What was measured to go well on a Mac, and what its first start begins with
 /// (`tools/macos/mandy.sh`, docs/macos.md). Its card has no name to go by:
 /// D3DMetal gives those of all Macs the same. The console is left to the
-/// player, as one Mac alone was measured.
+/// player, as one Mac alone was measured. On its own screen the size is one
+/// that fills it: no slower there than the one for a PC's screen.
 fn for_a_mac(hw: &Hardware) -> Proposal {
+    let fills = |size| {
+        hw.display
+            .is_some_and(|d| leonida_game::settings::suits_a_macs_own_screen(size, (d.width, d.height)))
+    };
+    let size = if fills((2304, 1440)) { "2304x1440" } else { "2560x1440" };
     let line = |key, value, guard| Line {
         place: Place::Settings,
         key,
@@ -314,7 +320,7 @@ fn for_a_mac(hw: &Hardware) -> Proposal {
         family: family(hw),
         tier: tier(hw.vram_mb),
         lines: vec![
-            line("resolution", "2560x1440", Guard::Always),
+            line("resolution", size, Guard::Always),
             line("upscaler", "dlss", Guard::Always),
             line("upscaler_mode", "performance", Guard::Always),
             line("frame_generation", "2x", Guard::Is("default")),
@@ -1771,10 +1777,6 @@ mod tests {
         assert!(!p.advice.contains(&Advice::LowMemory) && !p.advice.contains(&Advice::FewThreads));
     }
 
-    /// Only what differs is a change, and a guarded line only where its
-    /// guard holds: a stream budget above the card's share, 4K on a small
-    /// card, frame generation left at its default, ultra global illumination
-    /// on an RX 9000.
     /// D3DMetal calls the card of every Mac "AMD Compatibility Mode", which is
     /// none the table knows: without this it was told it has no ray tracing.
     #[test]
@@ -1788,8 +1790,23 @@ mod tests {
         let set = |_: Place, key: &str| if key == "frame_generation" { "4x" } else { "" }.to_owned();
         assert!(changes(&p, &set).iter().all(|c| c.line.key != "frame_generation"), "what the player generates stays");
         assert!(hardware_line(&mac).starts_with("Mac \u{b7} 32 GB RAM") && !hardware_line(&mac).contains("AMD"));
+        // On its own screen the size that fills it; on one beside it, or one not known, a PC's.
+        let screen = |width, height| Some(leonida_gpu::hwinfo::Display { width, height, refresh_hz: 0, hdr: false });
+        for (display, size) in [
+            (None, "2560x1440"),
+            (screen(3456, 2234), "2304x1440"),
+            (screen(2560, 1664), "2304x1440"),
+            (screen(3840, 2160), "2560x1440"),
+        ] {
+            mac.display = display;
+            assert_eq!(value(&propose(&mac, None, false), "resolution"), Some(size), "{display:?}");
+        }
     }
 
+    /// Only what differs is a change, and a guarded line only where its
+    /// guard holds: a stream budget above the card's share, 4K on a small
+    /// card, frame generation left at its default, ultra global illumination
+    /// on an RX 9000.
     #[test]
     fn changes_are_what_differs_and_guards_hold() {
         let p = propose(&pc("NVIDIA GeForce RTX 3070", Vendor::Nvidia, 8192), None, false);
