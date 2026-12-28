@@ -621,7 +621,10 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     });
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
-    original(list, b, c, d)
+    super::phases::run_begins();
+    let result = original(list, b, c, d);
+    super::phases::run_ends();
+    result
 }
 
 /// The function of `reset` as it was.

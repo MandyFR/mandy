@@ -270,6 +270,7 @@ impl State {
                 put_first(slots, r.len, read, chosen);
                 self.ahead.fetch_add(1, Relaxed);
             }
+            super::phases::takes(job(0));
             let kind = kind(job(0));
             self.kinds.get(kind)?.taken.store(now, Relaxed);
             Some(Took { kind, ahead: chosen > 0 })
@@ -283,7 +284,7 @@ impl State {
         kind.ready.store(ready_at(kind.ready.load(Relaxed), kind.taken.load(Relaxed), began), Relaxed);
         kind.begins.store(average(kind.begins.load(Relaxed), began.max(1)), Relaxed);
         let own = if self.on && kind.takes.load(Relaxed) >= LONG { raise() } else { None };
-        let answer = f();
+        let answer = super::phases::records(f);
         if let Some(own) = own {
             // SAFETY: the calling thread's own.
             let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(own)) };
@@ -335,6 +336,11 @@ pub(crate) fn line() -> Option<String> {
     STATE.get()?.line()
 }
 
+/// What a kind of job is called.
+pub(super) fn name(kind: usize) -> String {
+    STATE.get().map_or_else(|| format!("job {kind}"), |s| s.name(kind))
+}
+
 /// In place of the engine's `(job, record, number, index, count)`: a job is about to be queued, as the frame's `index`th.
 extern "system" fn made(job: usize, record: usize, number: u32, index: u32, count: u32) {
     // SAFETY: the function this stands in for, with its arguments.
@@ -345,6 +351,10 @@ extern "system" fn made(job: usize, record: usize, number: u32, index: u32, coun
             s.begins();
         }
         s.jobs.fetch_add(1, Relaxed);
+        if super::phases::on() {
+            // SAFETY: the job the engine has just filled in.
+            super::phases::queues(job, unsafe { ((job + s.ring.task_id) as *const u32).read() }, index);
+        }
     }
 }
 
@@ -379,12 +389,21 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
     let to = i32::from_le_bytes(ring.take.bytes[1..].try_into().expect("four bytes"));
     let lock = (base + ring.take.rva + 5).wrapping_add_signed(to as isize);
     let _ = STATE.set(State::new(ring, phases.names, lock, base + ring.threads, on));
+    let usual = super::known(leonida_game::hooks::hooks(crate::title::BUILD).and_then(|h| h.subrender), WHAT)?;
+    let queue = &usual.phase_queue;
+    super::phases::begin(base + queue.tasks, queue.task_size);
     // SAFETY (all of it): by contract; ours take and give what the engine's do.
     unsafe {
         super::before(base, &phases.invoke, record as *const () as usize, &RECORD, WHAT)?;
         super::before(base, &ring.task_init, made as *const () as usize, &MADE, WHAT)?;
         leonida_native_loader::call_site(base + ring.take.rva, &ring.take.bytes, lock_to_take as *const () as usize)
             .map_err(|e| format!("the engine: {WHAT} at +{:#x}: {e}", ring.take.rva))?;
+    }
+    if super::phases::on() {
+        let wait = &queue.wakes.wait;
+        // SAFETY: as above.
+        unsafe { leonida_native_loader::call_site(base + wait.rva, &wait.bytes(), super::phases::waits_through(base + wait.target)) }
+            .map_err(|e| format!("the engine: {WHAT} at +{:#x}: {e}", wait.rva))?;
     }
     tracing::info!("the engine: {}", if on { "the longest recording jobs go first" } else { "its recording jobs keep their order" });
     Ok(())
