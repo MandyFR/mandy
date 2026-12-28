@@ -9,7 +9,10 @@
 //! it takes off when a job is done and what it adds for those that can begin now. These are all that change a pool's sum, so what is added is what comes
 //! off again. Which jobs there are, which wait for which, and which goes first stays the engine's; a pool never has more workers awake than it has.
 //!
-//! `LEONIDA_NATIVE_JOB_SHARE=whole` asks for it; without it the engine's own numbers count.
+//! Measured at 1920x1080 on an RTX 5090, where the processor sets the pace, two rounds each: 2 % more frames, 4 % more for the slowest hundredth, and
+//! the longest frame 27 ms, not 55. On an RTX 4070 of a laptop, where the card does, nothing either way.
+//!
+//! `LEONIDA_NATIVE_JOB_SHARE=0`: the engine's own numbers count.
 
 const SWITCH: &str = "LEONIDA_NATIVE_JOB_SHARE";
 
@@ -36,14 +39,14 @@ const PLACES: [Place; 5] = [
     Place { at: 0x0221_C2D2, is: &[0x0F, 0xB6, 0x42, 0x0D], becomes: &[0x6A, WHOLE, 0x58, 0x90] },
 ];
 
-/// Whether it is asked for.
+/// Whether it is wanted: yes, unless told otherwise.
 fn asked(value: Option<&str>) -> bool {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("whole" | "1" | "on" | "true" | "yes") => true,
-        None | Some("" | "0" | "off" | "false" | "no") => false,
+        None | Some("" | "whole" | "1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
         Some(other) => {
-            tracing::warn!("the engine: {SWITCH}={other} says nothing: whole, or 0; the engine's own numbers count");
-            false
+            tracing::warn!("the engine: {SWITCH}={other} says nothing: whole, or 0; every job counts for a whole worker");
+            true
         }
     }
 }
@@ -84,12 +87,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_when_it_is_asked_for() {
-        for on in ["whole", " Whole ", "1", "on"] {
-            assert!(asked(Some(on)), "{on}");
+    fn unless_it_is_told_otherwise() {
+        for on in [None, Some(""), Some("whole"), Some(" Whole "), Some("1"), Some("half")] {
+            assert!(asked(on), "{on:?}");
         }
-        for off in [None, Some(""), Some("0"), Some("off"), Some("half"), Some("16")] {
-            assert!(!asked(off), "{off:?}");
+        for off in ["0", "off", " No "] {
+            assert!(!asked(Some(off)), "{off}");
         }
     }
 

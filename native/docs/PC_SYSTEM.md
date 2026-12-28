@@ -105,7 +105,7 @@ instruction each that reads a number of ours. It has not been measured in the ga
 |---|---|
 | `threads` | eight recording threads instead of five |
 | `jobs` | workers look a moment longer for the next job before they sleep (below) |
-| `job_share` | only when asked for: every job counts for a whole worker when the engine wakes them (`LEONIDA_NATIVE_JOB_SHARE=whole`) |
+| `job_share` | every job counts for a whole worker when the engine wakes them (`LEONIDA_NATIVE_JOB_SHARE=0`: as the engine has it) |
 | `waits` | only when asked for: where a frame waits, and a main thread that looks before it sleeps (`LEONIDA_NATIVE_WAITS=1`, `LEONIDA_NATIVE_WAIT_LOOK`) |
 | `ranges`, `tables` | two races between recording threads that a PC's speed brings out |
 | `textures` | streaming of textures names files and levels instead of memory |
