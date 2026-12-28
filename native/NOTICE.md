@@ -1399,3 +1399,6 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
 - That these two of the engine's functions are worth another in their place, triangles by eight and jobs by 32 bytes, is after larp-more-better v0.8.1
   (`82a3657`, GPL-3.0-or-later) and COROQ (`a148326d`, GPL-3.0-or-later); the code is not theirs.
+`crates/leonida-native-pc/src/render/reflex.rs` (`Way::Listener`, `follows_limit`), and `latency.rs` and `pcl.rs` of `leonida-core`, which both engines share
+
+- After larp-more-better (its `crates/larp-gpu/src/reflex.rs` of 26 December 2026, GPL-3.0-or-later), and the format in NVIDIA's `pclstats.h`.

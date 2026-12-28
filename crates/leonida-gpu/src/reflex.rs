@@ -71,15 +71,20 @@
 //! the host device is sure to be there, and is not loaded at all while the
 //! mode stays off.
 //!
+//! The same marks go to a program that measures latency from outside, while one
+//! listens ([`leonida_core::pcl`], `LEONIDA_LATENCY_MARKS`), with the mode off
+//! and on a card that is not NVIDIA's too: the numbers then come from the same
+//! places, and no driver is told ([`MARKS_ONLY`]).
+//!
 //! While the title draws next to nothing the card is held at its highest clock
 //! too, with the mode at on ([`lift`], [`crate::cardawake`]).
 
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::Interface;
 
@@ -129,9 +134,13 @@ enum Kind {
     SubmitEnd = 3,
     PresentStart = 4,
     PresentEnd = 5,
+    /// The first frame to begin behind a ping's arrival ([`leonida_core::pcl`]).
+    PcLatencyPing = leonida_core::pcl::PING,
 }
 
 struct Api {
+    /// There is no driver to tell or to sleep in ([`MARKS_ONLY`]).
+    marks_only: bool,
     /// Through Streamline (`crate::slfg`, whose frame generation needs its
     /// Reflex): the NVAPI fields are not used.
     streamline: bool,
@@ -141,8 +150,42 @@ struct Api {
     sleep: unsafe extern "C" fn(*mut c_void) -> i32,
     marker: unsafe extern "C" fn(*mut c_void, *mut Marker) -> i32,
     /// `NvAPI_D3D_GetLatency`, looked for with `LEONIDA_REFLEX_CPU_BOUND=1`
-    /// only ([`crate::reflex_cpu`]).
+    /// ([`crate::reflex_cpu`]) or for the log's line ([`reports`]).
     latency: Option<crate::reflex_cpu::GetLatency>,
+}
+
+unsafe extern "C" fn no_mode(_: *mut c_void, _: *mut SleepMode) -> i32 {
+    -1
+}
+unsafe extern "C" fn no_sleep(_: *mut c_void) -> i32 {
+    -1
+}
+unsafe extern "C" fn no_marker(_: *mut c_void, _: *mut Marker) -> i32 {
+    -1
+}
+
+/// For a listener while the driver has no low latency mode on: the frames are
+/// numbered and marked for it, and nothing else is called.
+static MARKS_ONLY: Api = Api {
+    marks_only: true,
+    streamline: false,
+    device: 0,
+    set_sleep_mode: no_mode,
+    sleep: no_sleep,
+    marker: no_marker,
+    latency: None,
+};
+
+/// `LEONIDA_LATENCY_MARKS`: the marks go to who listens for them.
+fn marks_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_LATENCY_MARKS"))
+}
+
+/// `LEONIDA_LATENCY_REPORT`: the log's line of how old frames are.
+fn reports() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_LATENCY_REPORT"))
 }
 
 /// What the driver's low latency mode is asked to be.
@@ -223,11 +266,24 @@ fn reflex_with_xefg() -> bool {
 }
 
 fn api() -> Option<&'static Api> {
+    #[cfg(test)]
+    if testing::listens() {
+        return Some(&MARKS_ONLY);
+    }
     let wanted = wanted_now();
     if GIVEN.load(Relaxed) != wanted {
         give(wanted);
     }
-    if ACTIVE.load(Relaxed) { API.get()?.as_ref().ok() } else { None }
+    active_api()
+}
+
+/// Whether frames are numbered and marked: for the driver, or for a listener.
+fn marks() -> bool {
+    #[cfg(test)]
+    if testing::listens() {
+        return true;
+    }
+    ACTIVE.load(Relaxed) || leonida_core::pcl::listened()
 }
 
 /// Held while a mode, a pause of it ([`pause_driver`]) or a lift ([`lift`])
@@ -255,7 +311,7 @@ fn tell(api: &Api, (low_latency, boost): (bool, bool)) -> i32 {
         version: version::<SleepMode>(),
         low_latency: u8::from(low_latency),
         boost: u8::from(boost),
-        minimum_interval_us: 0,
+        minimum_interval_us: if low_latency { LIMIT_US.load(Relaxed) } else { 0 },
         use_markers: 1,
         use_min_queue_time: 0,
         reserved: [0; 30],
@@ -263,6 +319,36 @@ fn tell(api: &Api, (low_latency, boost): (bool, bool)) -> i32 {
     // SAFETY: the host device and a structure of the version it names. The
     // mode is the device's: a swap chain made later takes it.
     unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
+}
+
+/// The shortest frame the driver's sleep is to allow, 0 for no limit
+/// ([`follow_cap`]).
+static LIMIT_US: AtomicU32 = AtomicU32::new(0);
+
+/// `LEONIDA_REFLEX_LIMIT=1`: the title's frame-rate cap is kept by the driver's
+/// sleep too. By itself the cap holds a finished frame before its present, and
+/// the frames behind it in turn, so all of them are that much older when they
+/// are seen; the sleep holds the tick before it reads the input. The frame clock
+/// stays, and finds next to nothing left to wait for.
+fn follow_cap() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| leonida_core::switch::on("LEONIDA_REFLEX_LIMIT")) {
+        return;
+    }
+    let generated = crate::dlssfg::runs_or_is_wanted() || crate::xefg::presents();
+    let limit = limit_us(crate::frame::interval(), generated);
+    if LIMIT_US.swap(limit, Relaxed) != limit {
+        tracing::info!(limit, "Reflex: the shortest frame its sleep allows, in microseconds (LEONIDA_REFLEX_LIMIT; 0: any)");
+        // The mode is given anew with it.
+        GIVEN.store(NONE, Relaxed);
+    }
+}
+
+/// Never shorter than the clock's `interval`, so that the clock does not wait on
+/// top. None while pictures are `generated`, which the driver counts too, and
+/// none for a cap under 20 frames a second: the sleep cannot be ended early.
+fn limit_us(interval: Duration, generated: bool) -> u32 {
+    if generated || interval > Duration::from_millis(50) { 0 } else { interval.as_nanos().div_ceil(1000) as u32 }
 }
 
 /// Whether the driver has its low latency mode on (or paused while the
@@ -283,7 +369,7 @@ pub(crate) fn lift(awake: bool) {
     }
     let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
     LIFTED.store(awake, Relaxed);
-    let Some(api) = active_api() else { return };
+    let Some(api) = active_api().filter(|api| !api.marks_only) else { return };
     let (mode, paused) = (GIVEN.load(Relaxed), crate::reflex_cpu::skips_sleep());
     let now = told(mode, paused, awake);
     if now == told(mode, paused, !awake) {
@@ -343,6 +429,10 @@ fn give(wanted: u8) {
             }
         }
     };
+    if marks_wanted() {
+        // (Streamline sends the events itself.)
+        leonida_core::pcl::begin(!matches!(api, Some(Ok(api)) if api.streamline), crate::host::shown_window);
+    }
     ACTIVE.store(active, Relaxed);
     GIVEN.store(wanted, Relaxed);
     // A new mode: no pause, the CPU-bound verdict starts anew.
@@ -375,7 +465,8 @@ fn pause_driver(api: &Api, paused: bool, generation: u64) {
 /// A frame presented through NVAPI's mode ([`around_present`]): the
 /// CPU-bound verdict, and the pause it asks for.
 fn cpu_bound_frame(api: &Api, frame: u64, present_us: u64) {
-    let held = crate::reflex_cpu::needs_sleep();
+    // (A limit is kept by the sleep: without it the frame clock holds the frames again.)
+    let held = crate::reflex_cpu::needs_sleep() || LIMIT_US.load(Relaxed) != 0;
     let issued = crate::reflex_cpu::whole().then(|| LAST.load(Relaxed));
     let want = crate::reflex_cpu::presented(frame, crate::reflex_cpu::load(present_us), held, issued, |results| {
         // SAFETY: the host device and a structure of the version it names.
@@ -390,22 +481,14 @@ fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let host = crate::host::host().ok_or("no host device")?;
     if crate::slfg::reflex_ready() {
-        unsafe extern "C" fn unused_mode(_: *mut c_void, _: *mut SleepMode) -> i32 {
-            -1
-        }
-        unsafe extern "C" fn unused_sleep(_: *mut c_void) -> i32 {
-            -1
-        }
-        unsafe extern "C" fn unused_marker(_: *mut c_void, _: *mut Marker) -> i32 {
-            -1
-        }
         tracing::info!("Reflex: through Streamline (its frame generation needs Streamline's Reflex and PCL markers)");
         return Ok(Api {
+            marks_only: false,
             streamline: true,
             device: 0,
-            set_sleep_mode: unused_mode,
-            sleep: unused_sleep,
-            marker: unused_marker,
+            set_sleep_mode: no_mode,
+            sleep: no_sleep,
+            marker: no_marker,
             latency: None,
         });
     }
@@ -449,14 +532,14 @@ fn load() -> Result<Api, String> {
     }
     // SAFETY: NVAPI's function of that number, with its signature from
     // NVAPI's header. Optional: without it the sleep stays.
-    let latency = crate::reflex_cpu::enabled()
+    let latency = (crate::reflex_cpu::enabled() || reports())
         .then(|| find(crate::reflex_cpu::GET_LATENCY, "NvAPI_D3D_GetLatency").ok())
         .flatten()
         .map(|f| unsafe { std::mem::transmute::<*mut c_void, crate::reflex_cpu::GetLatency>(f) });
     if crate::reflex_cpu::enabled() && latency.is_none() {
         tracing::info!("Reflex: NVAPI has no NvAPI_D3D_GetLatency; LEONIDA_REFLEX_CPU_BOUND has no effect");
     }
-    Ok(Api { streamline: false, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker, latency })
+    Ok(Api { marks_only: false, streamline: false, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker, latency })
 }
 
 /// Where the submission's and the present's markers go
@@ -651,6 +734,12 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
         }
         return;
     }
+    leonida_core::pcl::mark(kind as u32, frame);
+    #[cfg(test)]
+    testing::marked(frame, kind);
+    if api.marks_only {
+        return;
+    }
     let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, reserved0: 0, reserved: [0; 56] };
     // SAFETY: the host device and a structure of the version it names.
     if unsafe { (api.marker)(api.device as *mut c_void, &mut marker) } != 0 {
@@ -707,8 +796,13 @@ fn sl_sleep_now() -> bool {
 
 /// The calls while the mode is on, without giving the driver a change of
 /// what is asked for (the queue calls' path: [`queue_turn`]).
+/// With the mode off, a listener's ([`MARKS_ONLY`]).
 fn active_api() -> Option<&'static Api> {
-    if ACTIVE.load(Relaxed) { API.get()?.as_ref().ok() } else { None }
+    #[cfg(test)]
+    if testing::listens() {
+        return Some(&MARKS_ONLY);
+    }
+    if ACTIVE.load(Relaxed) { API.get()?.as_ref().ok() } else { leonida_core::pcl::listened().then_some(&MARKS_ONLY) }
 }
 
 fn parse_sleep_enabled(value: Option<&str>) -> bool {
@@ -738,13 +832,16 @@ fn sleep_enabled() -> bool {
 /// drawn behind the sleep, next to its first marker, except through
 /// Streamline (and with the legacy placement), whose sleep takes it.
 pub fn tick_begin() {
+    follow_cap();
     let Some(api) = api() else { return };
     let mut frame = if every_frame(placement(), api.streamline) { number() } else { 0 };
     if crate::reflex_cpu::whole() && crate::reflex_cpu::skips_sleep() && crate::reflex_cpu::needs_sleep() {
         // Frame generation was asked for since the last present.
         pause_driver(api, false, crate::reflex_cpu::generation());
     }
-    if sleep_enabled() && crate::reflex_cpu::skips_sleep() {
+    if api.marks_only {
+        // Nobody to sleep in.
+    } else if sleep_enabled() && crate::reflex_cpu::skips_sleep() {
         // The CPU limits the frame rate: the mode is paused, no sleep.
         crate::reflex_cpu::skipped();
     } else if sleep_enabled() {
@@ -772,6 +869,9 @@ pub fn tick_begin() {
     }
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
+    if leonida_core::pcl::first_since() {
+        mark(api, frame, Kind::PcLatencyPing);
+    }
 }
 
 /// Counts a sleep before a game tick of `us` microseconds, for [`line`].
@@ -828,7 +928,7 @@ pub fn frame_posted(token: u64) {
         NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
         return;
     }
-    if !ACTIVE.load(Relaxed) {
+    if !marks() {
         return;
     }
     // (A frame without a number joins the queue too: it has an item.)
@@ -1030,14 +1130,31 @@ pub(crate) fn around_present<R>(call: impl FnOnce() -> R) -> R {
         end_submission(api, frame);
     }
     mark(api, frame, Kind::PresentStart);
-    let cpu_bound = !api.streamline && crate::reflex_cpu::enabled();
+    let cpu_bound = !api.streamline && !api.marks_only && crate::reflex_cpu::enabled();
     let before = cpu_bound.then(Instant::now);
     let result = call();
     mark(api, frame, Kind::PresentEnd);
     if let Some(before) = before {
         cpu_bound_frame(api, frame, before.elapsed().as_micros() as u64);
     }
+    if let Some(latency) = api.latency.filter(|_| reports()) {
+        report(api, latency, frame);
+    }
     result
+}
+
+/// The log's line of how old frames are, every ten seconds.
+fn report(api: &Api, latency: crate::reflex_cpu::GetLatency, frame: u64) {
+    static WATCH: Mutex<leonida_core::latency::Watch> = Mutex::new(leonida_core::latency::Watch::new());
+    let mut watch = WATCH.lock().unwrap_or_else(PoisonError::into_inner);
+    let line = watch.presented(frame, Instant::now(), |all| {
+        // SAFETY: the host device, and the driver's structure in its version
+        // (both descriptions of it here have its size).
+        unsafe { latency(api.device as *mut c_void, std::ptr::from_mut(all).cast()) }
+    });
+    if let Some(line) = line {
+        tracing::info!("Reflex: {line}");
+    }
 }
 
 /// The number of the frame being presented (0: none, Reflex inactive), for
@@ -1116,6 +1233,27 @@ pub(crate) fn line() {
 #[cfg(test)]
 pub(crate) mod testing {
     use super::{ACTIVE, LONGEST_US, Relaxed, SLEEPS, SLEPT_US};
+
+    thread_local! {
+        /// What this thread marked, while it is one with a listener.
+        static HEARD: std::cell::RefCell<Option<Vec<(u64, u32)>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn listens() -> bool {
+        HEARD.with_borrow(Option::is_some)
+    }
+
+    pub(super) fn marked(frame: u64, kind: super::Kind) {
+        HEARD.with_borrow_mut(|heard| heard.iter_mut().for_each(|h| h.push((frame, kind as u32))));
+    }
+
+    /// The marks this thread makes in `frames`, as a listener gets them while
+    /// the mode is off.
+    pub(super) fn heard(frames: impl FnOnce()) -> Vec<(u64, u32)> {
+        HEARD.set(Some(Vec::new()));
+        frames();
+        HEARD.take().unwrap_or_default()
+    }
 
     /// The mode on, as if the driver had taken it, until dropped; then off
     /// with no sleeps counted.
@@ -1207,11 +1345,65 @@ mod tests {
         unsafe extern "C" fn marker(_: *mut std::ffi::c_void, _: *mut super::Marker) -> i32 {
             0
         }
-        let api = Api { streamline: false, device: 0, set_sleep_mode: mode, sleep, marker, latency: None };
+        let api = Api { marks_only: false, streamline: false, device: 0, set_sleep_mode: mode, sleep, marker, latency: None };
         for (low_latency, boost) in [(true, false), (true, true), (false, true), (false, false)] {
             assert_eq!(tell(&api, (low_latency, boost)), 0);
         }
         assert_eq!(*SEEN.lock().unwrap(), [(1, 0), (1, 1), (0, 1), (0, 0)]);
+    }
+
+    /// Two frames on their way at once, as the title's threads have them: each
+    /// has its own number from its tick to its present, its marks come in the
+    /// order of the driver's numbers, and only the first tick behind a ping has
+    /// the ping.
+    #[test]
+    fn a_listeners_marks_follow_each_frame_from_its_tick_to_its_present() {
+        use super::{around_present, frame_built, frame_posted, present_begin, present_end, submit_begin, submitted, testing, tick_begin, tick_end};
+        use windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
+        let tick = || {
+            tick_begin();
+            frame_built();
+            tick_end();
+            frame_posted(0);
+        };
+        let shows = || {
+            submit_begin();
+            let frame = present_begin();
+            submitted();
+            around_present(|| ());
+            around_present(|| ()); // a generated picture
+            present_end(frame);
+        };
+        leonida_core::pcl::begin(false, || 0);
+        // SAFETY: a terminated name; the one name gives the one number.
+        let ping = unsafe { RegisterWindowMessageW(windows::core::w!("PC_Latency_Stats_Ping")) };
+        let heard = testing::heard(|| {
+            tick();
+            assert!(leonida_core::pcl::arrived(ping));
+            tick();
+            shows();
+            tick();
+            shows();
+            shows();
+        });
+        let numbers: Vec<u64> = heard.iter().filter(|m| m.1 == 0).map(|m| m.0).collect();
+        assert_eq!(numbers.len(), 3);
+        assert!(numbers.is_sorted_by(|a, b| a < b), "{numbers:?}");
+        let of = |n: u64| heard.iter().filter(|m| m.0 == n).map(|m| m.1).collect::<Vec<_>>();
+        assert_eq!(numbers.iter().map(|&n| of(n)).collect::<Vec<_>>(), [vec![0, 1, 2, 3, 4, 5], vec![0, 8, 1, 2, 3, 4, 5], vec![0, 1, 2, 3, 4, 5]]);
+        let shown: Vec<u64> = heard.iter().filter(|m| m.1 == 4).map(|m| m.0).collect();
+        assert_eq!(shown, numbers, "presented in the ticks' order");
+        assert_eq!(heard.len(), 19, "nothing else is marked: {heard:?}");
+    }
+
+    #[test]
+    fn the_drivers_limit_is_the_caps_and_never_shorter() {
+        use std::time::Duration;
+        let us = Duration::from_micros;
+        assert_eq!(super::limit_us(Duration::from_secs(1) / 60, false), 16_667);
+        assert_eq!(super::limit_us(us(25_000), false), 25_000);
+        assert_eq!(super::limit_us(us(16_667), true), 0, "the driver counts generated pictures too");
+        assert_eq!(super::limit_us(us(200_000), false), 0, "a game that rests");
     }
 
     #[test]

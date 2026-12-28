@@ -882,6 +882,16 @@ makes, and it is told where a frame's simulation, its lists and its present begi
 frame heaps and the thread that draws to the one that feeds the card. The setting `reflex` (off, on, boost; `LEONIDA_NATIVE_REFLEX`) counts at once. The log says
 how often and how long a tick waited, and how many presents had a tick's number.
 
+Every ten seconds the log says how old frames are by the driver's own times (`Reflex: latency by the driver, ...`): from a tick's beginning until its present is
+over, and until the card is through. What an input waits before the tick and what the screen takes are not in it. Two runs can be compared by it. There is none
+through Streamline, nor with Reflex off.
+
+A program that measures latency from outside (NVIDIA's app and FrameView, PresentMon with `--track_pc_latency`) is told of the same marks by Windows' event
+tracing, in the format NVIDIA publishes (`leonida_core::pcl`), with Reflex off and on other cards too. For what an input waits a message is posted to the game's
+window a few times a second, while it is in front, and the first tick after it has come is marked. The engine takes its window's messages once a frame, so that
+wait can be somewhat longer than the mouse's own. While no program listens nothing is sent and there is no thread; nothing leaves the PC. Streamline sends these
+events itself and its message is answered. Not yet tried with such a program.
+
 While we make pictures between the engine's, the driver takes each present of the window for a frame: it reckons with half of one and never holds a tick.
 (Telling it of the window's queue, or marking the presents on it, does not help: v2026.12.24.04, driver of an RTX 5070.) How long a tick waits is our own
 reckoning then (`render/lead.rs`), and the driver's low latency mode is off for as long, and `boost` with it (a player's RTX 40 held
@@ -1082,6 +1092,9 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_RENDER_COMPILE=<threads>` | compiles every pipeline that is not kept yet, and ends; the title does not run |
 | `LEONIDA_NATIVE_RENDER_PREPARE=0` | the start does not look whether pipelines are missing, and compiles none before play |
 | `LEONIDA_NATIVE_RENDER_READ_FINISHED=0` | the finished programs are not read into memory at the start; draws want them from the drive one by one |
+| `LEONIDA_NATIVE_LATENCY_MARKS=0` | programs that measure latency are not told of the frames, as it was, and their pings go to the engine |
+| `LEONIDA_NATIVE_LATENCY_REPORT=0` | no line in the log of how old frames are, as it was |
+| `LEONIDA_NATIVE_REFLEX_LIMIT=1` | the limit of frames a second is also kept by the driver's sleep before a tick, not only by our clock before a present, where finished frames wait and grow old; while no pictures are generated. Without it, as it was. Not measured |
 | `LEONIDA_NATIVE_RENDER_KEEP=0` | compiled pipelines are neither kept nor used from disk |
 | `LEONIDA_NATIVE_RENDER_PIPELINES=<n>` | so many pipeline states stay at the most, whatever memory the PC has (few of them: a test of taking away and making again) |
 | `LEONIDA_NATIVE_CARD_BUDGET_MB=<n>` | the game takes no more of the card's memory than this (4096, 6144, 8192, 10240, 12288) |

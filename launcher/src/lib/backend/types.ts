@@ -7,6 +7,7 @@ export type CrashReason =
   | 'internal_error'
   | 'no_memory'
   | 'unsupported_gpu'
+  | 'old_processor'
   | 'not_responding'
   | 'other'
 export type PrepareState = 'prepared' | 'not_prepared' | 'new_driver' | 'unknown'

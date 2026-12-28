@@ -163,6 +163,12 @@ fn current_interval() -> Duration {
     paced(asked, CAP.load(Ordering::Relaxed))
 }
 
+/// The interval the clock holds the title's frames to now.
+pub(crate) fn interval() -> Duration {
+    let _clock = clock();
+    current_interval()
+}
+
 /// Leonida: the frames a second the clock holds the title to now (its cap, else the interval it asked for).
 pub(crate) fn paced_fps() -> f64 {
     let _clock = clock();
