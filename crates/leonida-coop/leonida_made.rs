@@ -170,7 +170,7 @@ fn stays_with_the_guest(base: u64, rvas: &RvaTable, entity: u64) -> bool {
         || trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, entity)
             && (goes_on_rails(rvas, entity) || is_somebodys(base, rvas, entity))
         || trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, entity)
-            && u32::from(read_entity_pop_type(entity, rvas)) == VEH_POP_TYPE_PERMANENT
+            && (u32::from(read_entity_pop_type(entity, rvas)) == VEH_POP_TYPE_PERMANENT || stays_by_name(base, rvas, entity))
 }
 
 /// One of the guest's own streets: a car or somebody, where, and since which update they are around ([`note_seen`]).
