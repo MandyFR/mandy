@@ -39,9 +39,9 @@ use super::driver::Place;
 use super::filling::{self, Memory};
 use super::finished::Finished;
 use super::pack::Pack;
-use super::pipelines::{Missing, Pipelines};
+use super::pipelines::{Missing, Pipelines, QUAD_MASK_SHADER};
 use super::start::{Places, broken as known_broken, folder, kept, known};
-use super::{card, created, driver, trial};
+use super::{card, created, driver, renewed, trial, usual};
 use crate::panels::waiting::{self, Wish};
 use crate::system::{gone, log_beside, roomy};
 
@@ -326,21 +326,23 @@ impl Drop for Shared {
 // ---- The game's side ---------------------------------------------------------------------------------------------------------------------
 
 /// Before the game begins: has everything compiled that is missing for this card, its driver and these programs. Whatever comes of it, the game can
-/// begin behind this; what is not kept is compiled when it is first drawn with.
-pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
+/// begin behind this; what is not kept is compiled when it is first drawn with. Whether nothing is missing.
+pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> bool {
     let amd = card::radeon().is_some();
     if amd && BEFORE_THE_CARD.load(Relaxed) {
-        return;
+        return NOTHING_IS_MISSING.load(Relaxed);
     }
     // (Why there is no card to name is said where what is kept is opened.)
-    let Ok(head) = compiled::card(device) else { return };
-    compiled_for(&head, places, &depends(places), amd);
+    let Ok(head) = compiled::card(device) else { return false };
+    compiled_for(&head, places, &depends(places), amd)
 }
 
 /// `0`: on AMD's cards, too, what is missing is compiled when the game has its device already.
 const AMD_FIRST: &str = "LEONIDA_NATIVE_RENDER_AMD_FIRST";
 /// [`before_the_card`] saw to it.
 static BEFORE_THE_CARD: AtomicBool = AtomicBool::new(false);
+/// And found, or made, all there is.
+static NOTHING_IS_MISSING: AtomicBool = AtomicBool::new(false);
 
 /// [`before_play`] for a PC whose first card is one of AMD's. Call it before this process has a device.
 ///
@@ -356,29 +358,31 @@ pub fn before_the_card(places: &Places) {
     let direct3d = std::env::current_exe().ok().and_then(|program| Some(program.parent()?.join(r"D3D12\D3D12Core.dll")));
     let files: Vec<PathBuf> = depends(places).into_iter().chain(direct3d).collect();
     BEFORE_THE_CARD.store(true, Relaxed);
-    compiled_for(&head, places, &files, true);
+    NOTHING_IS_MISSING.store(compiled_for(&head, places, &files, true), Relaxed);
 }
 
 /// `head` names the card, `files` are what the pipelines are made of. `amd`: it is one of AMD's.
-fn compiled_for(head: &[u8], places: &Places, files: &[PathBuf], amd: bool) {
-    let Some(folder) = folder(places) else { return };
+/// Whether nothing is missing.
+fn compiled_for(head: &[u8], places: &Places, files: &[PathBuf], amd: bool) -> bool {
+    let Some(folder) = folder(places) else { return false };
+    let Ok(program) = std::env::current_exe() else { return false };
+    let ready = Ready::new(&folder, &program, &goes_by(head), files);
+    let is = ready.is();
     let asked = std::env::var(LOOKS).unwrap_or_default();
     if asked.trim() == "0" {
         tracing::info!("PC renderer: whether pipelines are missing is not looked at before play ({LOOKS}=0)");
-        return;
+        return is;
     }
     if let Some(why) = not_now(&asked) {
         tracing::info!("PC renderer: pipelines that are missing are not made before play: {why}");
-        return;
+        return is;
     }
-    let Ok(program) = std::env::current_exe() else { return };
-    let ready = Ready::new(&folder, &program, head, files);
-    if ready.is() {
-        return;
+    if is {
+        return true;
     }
     if !roomy(&folder) {
         tracing::warn!("PC renderer: whether pipelines are missing is not looked at: there is too little room for them in {}", folder.display());
-        return;
+        return false;
     }
     ready.no_longer();
     let (began, mut speed) = (Instant::now(), Speed::default());
@@ -427,6 +431,7 @@ fn compiled_for(head: &[u8], places: &Places, files: &[PathBuf], amd: bool) {
     };
     other.env(COMPILES, threads).envs(card::chosen().map(|which| (card::CHOSEN_BY, which)));
     let came = by_another(other, &mut look);
+    let whole = matches!(came, Ok((true, _)));
     let (Far { looked, missing, made, work, done }, minutes) = (last, began.elapsed().as_secs_f64() / 60.0);
     match came {
         Ok((true, names)) => {
@@ -456,6 +461,21 @@ fn compiled_for(head: &[u8], places: &Places, files: &[PathBuf], amd: bool) {
     }
     // (It goes when the game's own window is there.)
     waiting::begins();
+    whole
+}
+
+/// What of this program a preparation goes by, besides the files ([`depends`]). A new version has other programs of its own and other lists: without those
+/// here it would take the last one's preparation for whole, and compile them in the middle of play.
+fn goes_by(head: &[u8]) -> Vec<u8> {
+    [head, usual::NAMES, created::ELSEWHERE, &(created::elsewhere().len() as u64).to_le_bytes(), &renewed::named().to_le_bytes(), &super::rectangles::named().to_le_bytes(), QUAD_MASK_SHADER].concat()
+}
+
+/// What was met on other PCs ([`created::elsewhere`]) and this pack has the programs of.
+pub(super) fn elsewhere(pack: &Pack) -> impl Iterator<Item = &'static Pipeline> {
+    created::elsewhere().iter().filter(|of| {
+        let programs = [(of.compute, Stage::Compute), (of.mesh, Stage::Mesh), (of.vertex, Stage::Vertex), (of.pixel, Stage::Pixel)];
+        programs.into_iter().all(|(hash, stage)| hash.is_none_or(|hash| pack.has(hash, stage)))
+    })
 }
 
 /// What the names of kept pipelines come from: the programs, and the lists that do not grow while the game runs. (This PC's own is looked at beside
@@ -736,8 +756,13 @@ fn all(
     if !has_list {
         listed = alone(pack);
         tracing::info!("PC renderer: no list of the engine's pipelines is there yet: the {} of compute programs are compiled, which need none", listed.len());
+    } else {
+        // (In the lists of some PCs they are, too: each is compiled once.)
+        listed.extend(elsewhere(pack).cloned());
     }
-    let wanted = in_order(listed, drawn);
+    // (Behind this PC's own: also in the form for what fades, where that is what runs draw with.)
+    let others = usual::among(&listed, &drawn);
+    let wanted = in_order(listed, [drawn, others].concat());
     let (failed, missing) = (Mutex::new(Vec::<String>::new()), Mutex::new(Vec::<(usize, Missing)>::new()));
     let (first, never) = (Mutex::new(HashMap::<usize, usize>::new()), AtomicUsize::new(0));
     let mut looks = |n: usize| look(Far { looked: n as u32, ..Far::default() });

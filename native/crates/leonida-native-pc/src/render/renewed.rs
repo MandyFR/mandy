@@ -86,6 +86,17 @@ pub(super) fn of(hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> 
     on(RADV.load(Relaxed), hash, stage, code)
 }
 
+/// Another name when other programs of ours run in the place of the pack's: what was compiled of those before is of no use, and the pack's file says
+/// nothing of it.
+pub(super) fn named() -> super::compiled::Name {
+    named_by(RENEWED.iter().chain(RADV.load(Relaxed).then_some(&ROUNDS_ON_RADV)))
+}
+
+fn named_by<'a>(programs: impl Iterator<Item = &'a (u64, &'a [&'a [u8]])>) -> super::compiled::Name {
+    use super::compiled::{NAMELESS, name};
+    programs.fold(NAMELESS, |of, (hash, forms)| forms.iter().fold(name(of, &hash.to_le_bytes()), |of, form| name(of, blake3::hash(form).as_bytes())))
+}
+
 fn on(radv: bool, hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> {
     if stage != Stage::Compute {
         return None;
@@ -109,6 +120,17 @@ mod tiles;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A preparation counts for the programs it was made with ([`super::super::prepare`]).
+    #[test]
+    fn other_programs_of_ours_have_another_name() {
+        let one = |hash, form: &'static [u8]| named_by([(hash, &[form][..])].iter());
+        assert_eq!(named_by(RENEWED.iter()), named_by(RENEWED.iter()));
+        assert_ne!(named_by(RENEWED.iter()), named_by([].iter()));
+        assert_ne!(named_by(RENEWED.iter()), named_by(RENEWED.iter().chain([&ROUNDS_ON_RADV])));
+        assert_ne!(one(1, b"a"), one(1, b"b"));
+        assert_ne!(one(1, b"a"), one(2, b"a"));
+    }
 
     #[test]
     fn a_newer_program_takes_the_place_of_one_that_binds_the_same() {
