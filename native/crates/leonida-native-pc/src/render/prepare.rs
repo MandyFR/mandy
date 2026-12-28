@@ -483,7 +483,7 @@ fn compiled_for(head: &[u8], places: &Places, files: &[PathBuf], amd: bool) -> b
 /// What of this program a preparation goes by, besides the files ([`depends`]). A new version has other programs of its own and other lists: without those
 /// here it would take the last one's preparation for whole, and compile them in the middle of play.
 fn goes_by(head: &[u8]) -> Vec<u8> {
-    [head, usual::NAMES, created::ELSEWHERE, &(created::elsewhere().len() as u64).to_le_bytes(), &renewed::named().to_le_bytes(), &super::rectangles::named().to_le_bytes(), QUAD_MASK_SHADER].concat()
+    [head, usual::NAMES, created::ELSEWHERE, &(created::elsewhere().len() as u64).to_le_bytes(), &renewed::named().to_le_bytes(), &super::shorter::named().to_le_bytes(), &super::rectangles::named().to_le_bytes(), QUAD_MASK_SHADER].concat()
 }
 
 /// What was met on other PCs ([`created::elsewhere`]) and this pack has the programs of.

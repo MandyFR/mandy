@@ -124,6 +124,17 @@ pub(super) fn of(hash: u64, stage: Stage, bindings: &[u8], code: &[u8]) -> Optio
     on(ON_NVIDIA.load(Relaxed), off(), hash, stage, bindings, code)
 }
 
+/// Another name when others of these run: a preparation from before has their pipelines with other programs ([`super::prepare`]).
+pub(super) fn named() -> super::compiled::Name {
+    named_by(ON_NVIDIA.load(Relaxed), off(), ALL)
+}
+
+fn named_by(nvidia: bool, off: &Off, all: &[Shorter]) -> super::compiled::Name {
+    use super::compiled::{NAMELESS, name};
+    let run = all.iter().filter(|s| (nvidia || !s.nvidia) && !off.has(s.hash));
+    run.fold(NAMELESS, |of, s| name(name(of, &s.hash.to_le_bytes()), blake3::hash(s.code).as_bytes()))
+}
+
 fn on(nvidia: bool, off: &Off, hash: u64, stage: Stage, bindings: &[u8], code: &[u8]) -> Option<&'static [u8]> {
     let one = ALL.iter().find(|s| s.hash == hash && s.stage == stage && (nvidia || !s.nvidia))?;
     (!off.has(hash) && one.fits(bindings, code)).then_some(one.code)
@@ -159,6 +170,15 @@ mod tests {
         for s in ALL {
             assert!([false, true].iter().all(|&nvidia| on(nvidia, &Off::None, s.hash, s.stage, bindings, s.code).is_none()), "{:016x}", s.hash);
         }
+    }
+
+    /// A preparation counts for the programs it was made with.
+    #[test]
+    fn others_have_another_name() {
+        let all = named_by(true, &Off::None, ALL);
+        assert_eq!(all, named_by(true, &Off::None, ALL));
+        let other = [named_by(true, &Off::All, ALL), named_by(false, &Off::None, ALL), named_by(true, &Off::Some(vec![ALL[0].hash]), ALL), named_by(true, &Off::None, &ALL[1..])];
+        assert!(other.iter().all(|o| *o != all));
     }
 
     #[test]
