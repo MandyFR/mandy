@@ -398,7 +398,7 @@ impl<'a> Stand<'a> {
         let compute = stage == Stage::Compute;
         let front = Bindings { stage: Stage::Vertex, words: Vec::new(), static_samplers: Vec::new(), root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(), system: false, cbvs: Vec::new(), raw_srvs: Vec::new(), structures: Vec::new(), srvs: Vec::new(), bundle: 0, uavs: Vec::new(), samplers: Vec::new(), halves: Vec::new(), slot_entries: Vec::new() };
         let stages: &[(Stage, &Bindings)] = if compute { &[(stage, b)] } else { &[(Stage::Vertex, &front), (stage, b)] };
-        let built = rootsig::build(stages, false).unwrap();
+        let built = rootsig::build(stages, false, false).unwrap();
         // SAFETY: plain creations.
         let (signature, heap): (ID3D12RootSignature, ID3D12DescriptorHeap) = unsafe {
             (
