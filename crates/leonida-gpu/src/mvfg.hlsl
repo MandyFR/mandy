@@ -36,6 +36,9 @@ cbuffer Constants : register(b0)
 #define F_NOCORE 64u
 #define F_NOBOTH 128u
 #define F_MVFLIP 256u  // the title's vectors point the other way
+#define F_NODEPTH 512u
+#define F_NOLEFT 1024u
+#define F_NOLOOSE 2048u
 #define F_NOFRINGE 0x80000000u
 
 Texture2D<float4> frameA : register(t0);
@@ -67,6 +70,20 @@ float rzB(int2 q) { return rz_of(depthB.Load(int3(clamp(q, int2(0, 0), int2(rsz)
 float rzA(int2 q) { return rz_of(depthA.Load(int3(clamp(q, int2(0, 0), int2(rszA) - 1), 0)).x); }
 float2 mB(int2 q) { return mv_of(mvB, clamp(q, int2(0, 0), int2(rsz) - 1), vscale); }
 float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vscaleA); }
+// How much of its way from B back to A (`m`, from B's texel `q` with depth `rz`) a thing has at time t. What comes
+// nearer at an even speed moves ever faster on the screen, so that is not 1 - t: its place is the mean of the two,
+// each weighted with its time and its distance. Where A does not show the same thing (it moves otherwise there, or is
+// much nearer or farther), 1 - t.
+float back_to_A(float2 q, float2 m, float rz)
+{
+    const float2 a = (q + 0.5 + m) * float2(rszA) / float2(rsz);
+    if ((flags & F_NODEPTH) != 0u || rz <= 0.0 || any(a < 0.0) || any(a >= float2(rszA)))
+        return 1.0 - t;
+    const float zA = meters(rzA(int2(a))), zB = meters(rz);
+    if (zA > zB * 2.0 || zB > zA * 2.0 || length(mA(int2(a)) - m) > 0.5 * length(m) + 2.0)
+        return 1.0 - t;
+    return (1.0 - t) * zA / ((1.0 - t) * zA + t * zB);
+}
 
 #if PASS == 1 // ---------------- prep: dilate B's motion by nearest depth ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
@@ -136,6 +153,16 @@ float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vsca
     lvl[0][o] = float4(0.0, 0.0, 0.0, 0.0);
 }
 #elif PASS == 2 || PASS == 3 // ---------------- scatter: B's texels to their place at time t ----------------
+// The nearest texel wins a place, but depth is B's, and the road just behind a car has come nearer since the time
+// being generated: depths within 20 % tie (log steps), and of those the slower texel wins - what stands still on
+// screen is what was in front.
+uint key_of(float4 v)
+{
+    if (v.z <= 0.0)
+        return 1u; // the sky (depth 0) still counts
+    const int q = max(int(floor((log2(v.z) + 40.0) * 3.8018)), 0); // 1 / log2(1.2)
+    return ((uint(q) << 8) | uint(255 - min(int(length(v.xy)), 255))) + 1u;
+}
 void splat(float2 pos, uint key, float4 v)
 {
     const int2 f = int2(floor(pos));
@@ -159,19 +186,37 @@ void splat(float2 pos, uint key, float4 v)
     const int2 o = int2(id.xy);
     if (o.x >= int(rsz.x) || o.y >= int(rsz.y))
         return;
+    // What leaves the frame between A and B is in no texel of B: a post passing at the side was gone in every generated
+    // frame. A's texels, moved on as they moved before A: those that are past the frame's edge by B, and at time t
+    // still stand in front of what B shows there. Not where B has a thing as near on that way: it stopped, or slowed.
+    if ((flags & F_NOLEFT) == 0u)
+    {
+        const int2 a = int2((float2(o) + 0.5) * float2(rszA) / float2(rsz));
+        const float2 am = mA(a) * float2(rsz) / float2(rszA), gone = float2(o) - am, now = float2(o) - t * am;
+        const float az = rzA(a);
+        if (az > 0.0 && (any(gone < 0.0) || any(gone >= float2(rsz))) && all(now >= 0.0) && all(now < float2(rsz))
+            && meters(rzB(int2(now))) > meters(az) * 1.2 + 0.1)
+        {
+            bool still = false;
+            for (int k = 0; k <= 8 && !still; ++k)
+            {
+                const float2 q = float2(o) - am * (float(k) / 8.0);
+                if (any(q < 0.0) || any(q >= float2(rsz)))
+                    break;
+                const float zq = meters(rzB(int2(q)));
+                still = zq < meters(az) * 1.2 + 0.1 && meters(az) < zq * 1.2 + 0.1;
+            }
+            const float4 left = float4(am, az, 2.0 - t);
+            if (!still)
+                splat(now, key_of(left), left);
+        }
+    }
     const float4 v = dil[o];
     if (v.w < 0.5)
         return;
-    // The nearest texel wins a place, but depth is B's, and the road just behind a car has come nearer since the time
-    // being generated: depths within 20 % tie (log steps), and of those the slower texel wins - what stands still on
-    // screen is what was in front.
-    uint key = 1u; // the sky (depth 0) still counts
-    if (v.z > 0.0)
-    {
-        const int q = max(int(floor((log2(v.z) + 40.0) * 3.8018)), 0); // 1 / log2(1.2)
-        key = ((uint(q) << 8) | uint(255 - min(int(length(v.xy)), 255))) + 1u;
-    }
-    splat(float2(o) + (1.0 - t) * v.xy, key, float4(v.xy, v.z, 1.0));
+    // (The levels' fourth value: 0 for none, else 1 and the way back to A.)
+    const float back = back_to_A(float2(o), v.xy, v.z);
+    splat(float2(o) + back * v.xy, key_of(v), float4(v.xy, v.z, 1.0 + back));
 }
 #elif PASS == 4 // ---------------- pyramid down: each cell = its farthest valid child ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
@@ -211,7 +256,7 @@ void splat(float2 pos, uint key, float4 v)
         return;
     const float4 p = lvl[level + 1][min(o / 2, int2(pw, ph) - 1)];
     if (p.w > 0.5)
-        lvl[level][o] = float4(p.xyz, 1.0);
+        lvl[level][o] = p;
 }
 #elif PASS == 6 // ---------------- resolve: the generated frame at time t ----------------
 // Colors are worked on in "8-bit units", 0..255 of a display encoding (as stored for the title's 8-bit pictures, PQ
@@ -275,7 +320,7 @@ bool near_edge(bool inA_, int2 q, float zP)
     // no motion found at any pyramid level (a band wider than the coarsest cell where the scene enters the frame while
     // turning): B's own motion here
     if (v.w < 0.5)
-        v = float4(mB(r), rzB(r), 1.0);
+        v = float4(mB(r), rzB(r), 2.0 - t);
     const bool hole = keys[uint(r.y) * rsz.x + uint(r.x)] == 0u;
     // A gap because B's part has left the frame, not because something covers it (at speed: a line and a box along the
     // bottom and right): B's own motion continued past the frame edge, followed back to the last place inside the frame.
@@ -291,23 +336,25 @@ bool near_edge(bool inA_, int2 q, float zP)
             const bool out_ = !(all(q >= float2(0.0, 0.0)) && all(q < rlim));
             if (out_)
             {
+                // (By the edge itself, not the middle of its texels: a place in the outer half of one, moving along the
+                // edge, would not go anywhere.)
                 float s = 1.0;
-                if (q.x < 0.5)
-                    s = min(s, (pr.x - 0.5) / max(d.x, 1e-3));
-                if (q.x > rlim.x - 0.5)
-                    s = min(s, (pr.x - (rlim.x - 0.5)) / min(d.x, -1e-3));
-                if (q.y < 0.5)
-                    s = min(s, (pr.y - 0.5) / max(d.y, 1e-3));
-                if (q.y > rlim.y - 0.5)
-                    s = min(s, (pr.y - (rlim.y - 0.5)) / min(d.y, -1e-3));
-                q = pr - max(s, 0.0) * d;
+                if (q.x < 0.0)
+                    s = min(s, pr.x / d.x);
+                if (q.x > rlim.x)
+                    s = min(s, (pr.x - rlim.x) / d.x);
+                if (q.y < 0.0)
+                    s = min(s, pr.y / d.y);
+                if (q.y > rlim.y)
+                    s = min(s, (pr.y - rlim.y) / d.y);
+                q = pr - s * d;
             }
             const int2 iq = clamp(int2(q), int2(0, 0), int2(rsz) - 1);
             const float2 n = mB(iq);
             if (out_ && length(n - M) < 0.25 * length(M) + 2.0)
             {
                 offB = true;
-                v.xyz = float3(n, rzB(iq));
+                v = float4(n, rzB(iq), 1.0 + back_to_A(float2(iq), n, rzB(iq)));
             }
             M = n;
         }
@@ -341,12 +388,13 @@ bool near_edge(bool inA_, int2 q, float zP)
             }
             cm = am;
         }
-        v.xyz = best_z >= 0.0 ? best : near_;
+        v = float4(best_z >= 0.0 ? best : near_, 2.0 - t);
     }
     const float2 m = v.xy * sc;
     const float2 c = float2(p) + 0.5;
-    const float2 qA = c + t * m;
-    const float2 qB = c - (1.0 - t) * m;
+    const float to_B = (flags & F_NODEPTH) != 0u ? 1.0 - t : v.w - 1.0;
+    const float2 qA = c + (1.0 - to_B) * m;
+    const float2 qB = c - to_B * m;
     const float4 cA = bilinear(frameA, qA);
     const float4 cB = bilinear(frameB, qB);
     const float2 lim = float2(osz);
@@ -436,7 +484,11 @@ bool near_edge(bool inA_, int2 q, float zP)
         {
             const float3 A0 = lp5(frameA, float2(p)), B0 = lp5(frameB, float2(p));
             const float3 d0 = abs(A0 - B0);
-            const float kst = kdis * (1.0 - saturate((max(d0.r, max(d0.g, d0.b)) - 6.0) / 6.0));
+            // (Where B's part is past the frame edge there is A alone, the shadow in it: about equally bright beside how
+            // much darker that is, for the ground's own grain is more than 6 apart.)
+            const float3 off = max(A0 * (1.0 - t) + B0 * t - o.rgb, 0.0);
+            const float even = !offB || (flags & F_NOLOOSE) != 0u ? 6.0 : max(6.0, 0.2 * max(off.r, max(off.g, off.b)));
+            const float kst = kdis * (1.0 - saturate((max(d0.r, max(d0.g, d0.b)) - even) / even));
             if (kst > 0.0 && (flags & F_NOCORE) == 0u)
                 o.rgb = lerp(o.rgb, a0.rgb * (1.0 - t) + b0.rgb * t, kst);
             else if (kst > 0.0)
@@ -450,9 +502,11 @@ bool near_edge(bool inA_, int2 q, float zP)
     // car): neither frame has this place, so the same place in both
     if (offB && inA && length(mA_land) * sc.x < 24.0 && length(mA_land - v.xy) > 0.6 * length(v.xy))
         o = a0 * (1.0 - t) + b0 * t;
-    // a thin near thing (a pole, a wire) passing between its places in A and B: both frames show the far background
+    // a thin near thing (a pole, a wire) passing between its places in A and B, or one that has left the frame by B:
+    // both frames show the far background
     const float z0 = min(meters(dA0), meters(rzB(r)));
-    const bool thin = visA && visB && z0 > 15.0 && meters(v.z) < z0 * 0.9;
+    const bool left = (flags & F_NOLEFT) == 0u && !hole && !inB && meters(v.z) * 1.2 + 0.1 < meters(rzB(r));
+    const bool thin = visA && (left || (visB && z0 > 15.0 && meters(v.z) < z0 * 0.9));
     // text that is not in the title's interface plane (subtitles): the place and at least three of its four neighbors
     // 2 px away unchanged between A and B
     bool text_here = false;
