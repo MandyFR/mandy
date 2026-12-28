@@ -67,6 +67,7 @@ mod room;
 mod record_sets;
 mod run;
 mod script_end;
+mod script_rate;
 mod shader;
 mod slot_pools;
 mod spare_jobs;
