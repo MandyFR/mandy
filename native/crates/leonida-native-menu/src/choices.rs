@@ -166,8 +166,8 @@ pub(crate) fn name_of_start(i: usize, value: usize) -> String {
     figure(i18n::lookup(text).unwrap_or(text).to_owned())
 }
 
-/// The values of a start option which has the one at `now`; `own`: a value of the player's that is none of them.
-pub(crate) fn of_start(i: usize, now: usize, own: Option<String>) -> Choices {
+/// The values of a start option which has the one at `now`, and the one at `usual` when nothing is chosen; `own`: a value of the player's that is none of them.
+pub(crate) fn of_start(i: usize, now: usize, own: Option<String>, usual: usize) -> Choices {
     let o = &STARTS[i];
     let mut list: Vec<Choice> = (0..o.values.len()).map(|raw| Choice { raw, name: name_of_start(i, raw) }).collect();
     let numbers = o.values.iter().all(|v| v.0.parse::<f64>().is_ok());
@@ -187,7 +187,7 @@ pub(crate) fn of_start(i: usize, now: usize, own: Option<String>) -> Choices {
         control = Control::Level { from: 0 };
     }
     let place = |raw: usize| list.iter().position(|c| c.raw == raw);
-    Choices { at: place(now).unwrap_or(0), default: place(0), own: own.map(figure), control, list }
+    Choices { at: place(now).unwrap_or(0), default: place(usual), own: own.map(figure), control, list }
 }
 
 /// The value an option has at its default where the usual engine or the game says it.

@@ -254,6 +254,13 @@ pub(crate) fn for_screen(def: &Setting, screen: Option<(u32, u32)>, mac: bool) -
     def.choices.iter().find(|c| c.value == usual_settings::size(w, h)).map(|c| c.text)
 }
 
+/// The place of the value a start option has where none is chosen: its first. But a Mac's game begins in a window, whose green button gives it a full screen of
+/// its own; one that covers the screen by itself has no such button.
+pub(crate) fn usual_start(start: &crate::usual::Start, mac: bool) -> usize {
+    let windowed = || start.values.iter().position(|(word, _)| *word == "windowed");
+    if mac && start.key == "display_mode" { windowed().unwrap_or(0) } else { 0 }
+}
+
 /// Everything this engine is to be told at a start, by its own keys and words: what stands in the usual engine's `settings.ini` and in the file of the menu
 /// beside it (`menu_style.ini`), and that engine's defaults for the rest. `screen`: how many pixels the screen has that the game is on; `mac`: it is one of a Mac.
 pub fn given(settings_ini: &str, menu_style_ini: &str, screen: Option<(u32, u32)>, mac: bool) -> Vec<(&'static str, &'static str)> {
@@ -274,7 +281,7 @@ pub fn given(settings_ini: &str, menu_style_ini: &str, screen: Option<(u32, u32)
         }
     }
     for start in STARTS.iter().filter(|s| s.store == Store::Menu) {
-        let kept = menu.get(start.key).and_then(|kept| start.values.iter().find(|(v, _)| v == kept)).unwrap_or(&start.values[0]).0;
+        let kept = menu.get(start.key).and_then(|kept| start.values.iter().find(|(v, _)| v == kept)).unwrap_or(&start.values[usual_start(start, mac)]).0;
         for (key, r#as) in settings_of(of_start(start.key).0, start.key) {
             all.push((key, said(key, r#as, kept, None).unwrap_or("default")));
         }

@@ -313,6 +313,31 @@ fn a_mac_is_offered_pictures_of_its_screens_shape() {
     assert_eq!(menu.choices(size).unwrap().shown(), "2304 \u{d7} 1440 \u{b7} MacBook");
 }
 
+/// A Mac's window has a button that gives it a full screen of its own, which one that covers the screen by itself has not: the game begins in one there.
+#[test]
+fn a_mac_begins_in_a_window() {
+    let _one = one();
+    i18n::set_language(Some("en"));
+    let mode = Item::Start(STARTS.iter().position(|s| s.key == "display_mode").unwrap());
+    let told = |style: &str, mac: bool| crate::given("", style, None, mac).into_iter().rev().find(|(key, _)| *key == "display_mode").unwrap().1;
+    assert_eq!((told("", true), told("", false)), ("windowed", "borderless"));
+    for mac in [true, false] {
+        assert_eq!((told("display_mode = borderless\n", mac), told("display_mode = windowed\n", mac)), ("borderless", "windowed"), "what is chosen goes before it");
+    }
+    let at = Folder::new("mac-window");
+    let (mut menu, heard) = menu_on(&at, "", Some((3456, 2234)));
+    let shown = |menu: &Menu| menu.choices(mode).map(|c| (c.at, c.default)).unwrap();
+    assert_eq!(shown(&menu), (1, Some(1)));
+    heard.take();
+    // What is no default is written down, and the default is not.
+    menu.set_raw(mode, 0);
+    let style = || files(&at)[1].clone();
+    assert!(style().contains("display_mode = borderless") && heard.take().contains(&"display_mode = borderless".to_owned()), "{}", style());
+    assert_eq!(shown(&menu), (0, Some(1)));
+    menu.set_raw(mode, 1);
+    assert!(!style().contains("display_mode") && heard.take().contains(&"display_mode = windowed".to_owned()), "{}", style());
+}
+
 /// What needs NVIDIA's driver, or a file its maker has for Windows alone, has no row on a Mac, and DLSS goes by the name of what it is there: MetalFX.
 #[test]
 fn a_mac_has_its_own_rows_and_words() {

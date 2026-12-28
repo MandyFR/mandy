@@ -49,9 +49,14 @@ Both can stand in `~/Library/Application Support/Mandy/mandy.conf`, a line `NAME
 the same folder. It looks first whether Wine, D3DMetal, Microsoft's `d3dcompiler_47.dll`, the game and the program are there and names all that is not (`mandy.sh check` does only
 that). `tools/macos/make-app.sh --program "/path/to/the folder with leonida.exe"` makes `target/macos/Mandy.app` of it, for a double click: it asks once where the game is and says
 in a window what is missing. It is for the Mac it was made on. Where there is no `settings.ini` yet, a start writes one for the picture (`data/7952987A`; the menu, F1, changes it, which no variable would let it): 2560x1440 made by
-MetalFX of 1280x720, or on a MacBook's own screen 2304x1440 of 1152x720, one generated picture to a frame, over the whole screen. It also tells Wine once to use the screen's own pixels (`RetinaMode`): else it draws for a screen of half the
+MetalFX of 1280x720, or on a MacBook's own screen 2304x1440 of 1152x720, one generated picture to a frame. It also tells Wine once to use the screen's own pixels (`RetinaMode`): else it draws for a screen of half the
 size each way. The console is the one the menu was told last, else Series S; `MANDY_CONSOLE` goes before both. A first start makes `render.pack`, some six minutes; a small window (`tools/macos/progress.js`) says how far it is until the game has one.
 `tools/macos/tests` tests all three with a made-up Wine.
+
+**The game begins in a window**, as other programs do on a Mac: its green button gives it a full screen of its own, right below the camera. (The menu's "Borderless" covers the screen by itself and
+has no such button; what is chosen there or in the launcher stays.) Command-Q ends the game as the red button does. Wine itself knows Option-Command-Q and the Dock's "Quit" alone, and would take
+the program away whatever it was saving: they end it in the same way now (`wish` in `system/window.rs`). The launcher reads a byte of the game as it opens (`ask_for_the_game` in `mac.rs`), so that macOS
+asks for the folder then and not over a game that has just begun. It asks again for an app that was made anew: `make-app.sh` signs it without a certificate, and macOS knows it by its contents alone.
 
 ### The launcher
 

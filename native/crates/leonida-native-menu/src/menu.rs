@@ -255,12 +255,16 @@ impl Menu {
             };
             return (place(&kept).unwrap_or(0), None);
         }
-        let Some(kept) = self.style.get(o.key) else { return (0, None) };
+        let Some(kept) = self.style.get(o.key) else { return (self.usual_start(i), None) };
         match (place(kept), kept.parse::<f32>()) {
             (Some(at), _) => (at, None),
             (None, Ok(mb)) if in_mb(o.key) && mb >= 1.0 => (nearest(o.values, mb).0, Some(format!("{mb} MB"))),
-            _ => (0, None),
+            _ => (self.usual_start(i), None),
         }
+    }
+
+    fn usual_start(&self, i: usize) -> usize {
+        does::usual_start(&STARTS[i], self.engine.on_mac())
     }
 
     /// The values of a row; none for one that has none.
@@ -274,7 +278,7 @@ impl Menu {
             Item::Start(i) if STARTS[i].key == "graphics_preset" => Choices::switch(self.is_fast(), Some(false)),
             Item::Start(i) => {
                 let (at, own) = self.start_value(i);
-                choices::of_start(i, at, own)
+                choices::of_start(i, at, own, self.usual_start(i))
             }
             Item::Own(Own::Console) => Choices::plain(["Series S", "Series X", "PS5 Pro"].map(str::to_owned), self.console(), None, Control::Choice),
             Item::Own(Own::Look) => {
@@ -490,7 +494,7 @@ impl Menu {
                     let done = self.keys_changed(done);
                     return self.kept_in("controls.ini", done);
                 }
-                self.set_style(key, (raw != 0 && !value.is_empty()).then_some(value));
+                self.set_style(key, (raw != self.usual_start(i) && !value.is_empty()).then_some(value));
                 let told = if key == "prompts" { self.engine.prompts(value) } else { self.tell_start(i) };
                 if let Err(why) = told {
                     self.place.note = Some(why);

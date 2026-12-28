@@ -2,7 +2,8 @@
 //!
 //! The engine makes one window as it starts and asks Windows for its messages once a frame, on the same thread; its own procedure only hands them
 //! on to Windows. So the window is made here, in the way the player wants it, and what comes for it is looked at here first: a wish to close it
-//! ends the game, Alt+Enter changes its way, keys and the mouse are the input side's, and the rest is Windows'.
+//! ends the game, Alt+Enter changes its way, keys and the mouse are the input side's, and the rest is Windows'. On a Mac it begins as an ordinary one:
+//! that has the green button, and with it macOS' own full screen.
 use std::ffi::c_void;
 use std::sync::atomic::Ordering::{Acquire, Release};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64};
@@ -412,9 +413,12 @@ const STILL_DOWN: isize = 1 << 30;
 /// The name of a timer.
 const HELD: usize = 0x850;
 
-fn wish(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<Wish> {
+/// `mac`: it is Wine on one. Command is Alt there, and Command-Q ends a program; Wine itself has Option-Command-Q and the Dock's "Quit", which ask the window
+/// whether the session may end and then take the program away, whatever it was saving. It is told no, and the game ends as it does otherwise.
+fn wish(message: u32, wparam: WPARAM, lparam: LPARAM, mac: bool) -> Option<Wish> {
     const ALT: isize = 1 << 29;
     const ENTER: usize = 13;
+    const Q: usize = b'Q' as usize;
     const SC_SCREENSAVE: u32 = 0xF140;
     /// (Windows' own name for what a click on the taskbar asks for.)
     const WM_POPUPSYSTEMMENU: u32 = 0x0313;
@@ -430,12 +434,14 @@ fn wish(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<Wish> {
         WM_NCRBUTTONDOWN | WM_NCRBUTTONUP | WM_POPUPSYSTEMMENU => Some(Wish::Nothing),
         WM_SYSKEYDOWN if wparam == ENTER && lparam & (ALT | STILL_DOWN) == ALT => Some(Wish::Change),
         WM_SYSKEYDOWN | WM_SYSCHAR if wparam == ENTER && lparam & ALT != 0 => Some(Wish::Nothing),
+        WM_SYSKEYDOWN if mac && wparam == Q && lparam & (ALT | STILL_DOWN) == ALT => Some(Wish::End),
+        WM_QUERYENDSESSION if mac && lparam as u32 & ENDSESSION_LOGOFF == 0 => Some(Wish::End),
         _ => None,
     }
 }
 
 fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
-    match wish(message, wparam, lparam) {
+    match wish(message, wparam, lparam, crate::panels::on_mac()) {
         Some(Wish::End) => {
             super::ending::end("the window was closed");
             return Some(0);
@@ -638,7 +644,7 @@ mod tests {
     #[test]
     fn messages_are_told_apart() {
         const ALT: isize = 1 << 29;
-        let of = |message, wparam: u32, lparam| wish(message, wparam as usize, lparam);
+        let of = |message, wparam: u32, lparam| wish(message, wparam as usize, lparam, false);
         assert_eq!(of(WM_CLOSE, 0, 0), Some(Wish::End));
         // (Windows uses the lowest four bits itself.)
         assert_eq!(of(WM_SYSCOMMAND, SC_CLOSE | 3, 0), Some(Wish::End));
@@ -653,5 +659,21 @@ mod tests {
         assert_eq!(of(WM_SYSCHAR, 13, ALT), Some(Wish::Nothing));
         assert_eq!(of(WM_SYSKEYDOWN, 13, 0), None);
         assert_eq!(of(WM_KEYDOWN, 13, ALT), None);
+    }
+
+    /// Command is Alt to Wine, and Option is none. Its own menu has Option-Command-Q alone, which asks the window whether the session may end.
+    #[test]
+    fn a_mac_ends_the_game_with_its_own_keys() {
+        const ALT: isize = 1 << 29;
+        let q = usize::from(b'Q');
+        for (mac, ends) in [(true, Some(Wish::End)), (false, None)] {
+            assert_eq!(wish(WM_SYSKEYDOWN, q, ALT, mac), ends);
+            assert_eq!(wish(WM_QUERYENDSESSION, 0, 0, mac), ends);
+        }
+        assert_eq!(wish(WM_SYSKEYDOWN, q, ALT | STILL_DOWN, true), None, "once");
+        assert_eq!((wish(WM_KEYDOWN, q, 0, true), wish(WM_SYSKEYDOWN, q, 0, true)), (None, None), "the letter alone is the game's");
+        assert_eq!(wish(WM_SYSKEYDOWN, usize::from(b'W'), ALT, true), None);
+        // (Who logs out is not held up.)
+        assert_eq!(wish(WM_QUERYENDSESSION, 0, ENDSESSION_LOGOFF as isize, true), None);
     }
 }
