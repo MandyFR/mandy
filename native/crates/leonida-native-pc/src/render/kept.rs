@@ -249,7 +249,7 @@ mod tests {
     /// without any they were read back from the card for every draw.
     #[test]
     fn there_is_room_for_copies_when_no_second_address_is_left() {
-        let Some(gpu) = Gpu::get() else { return };
+        let Some(gpu) = Gpu::seen() else { return };
         let space = Arc::new(Space::new(&gpu.device).expect("the space"));
         let kept = Kept::new(space.clone());
         let (from, each, count) = (7u64 << 30, 65536u64, 150u32);
@@ -295,7 +295,7 @@ mod tests {
 
     #[test]
     fn a_copy_serves_until_its_memory_is_written_again() {
-        let Some(gpu) = Gpu::get() else { return };
+        let Some(gpu) = Gpu::seen() else { return };
         let space = Arc::new(Space::new(&gpu.device).expect("the space"));
         let kept = Kept::new(space.clone());
         let address = (7u64 << 30) + 65536 - 32;
