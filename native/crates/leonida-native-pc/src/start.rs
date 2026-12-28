@@ -239,7 +239,7 @@ fn mandys(data: &Path) -> [String; 2] {
 
 /// The same in this engine's words.
 fn given(set: &str, style: &str) -> Vec<(&'static str, &'static str)> {
-    leonida_native_menu::given(set, style, system::window::first_screen().map(|[w, h]| (w, h)))
+    leonida_native_menu::given(set, style, system::window::first_screen().map(|[w, h]| (w, h)), crate::panels::on_mac())
 }
 
 /// The trainer's actions, where the player has it `on` (`trainer` in `settings.ini`): the game's own code is changed for nobody else.

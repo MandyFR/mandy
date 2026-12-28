@@ -244,18 +244,19 @@ pub(crate) fn of_the_pro(key: &str) -> Option<&'static str> {
     PS5_PRO.iter().find(|(of, _)| *of == key).map(|(_, text)| *text)
 }
 
-/// The size of the picture on a screen so large, where none is chosen: the usual engine's.
-pub(crate) fn for_screen(def: &Setting, screen: Option<(u32, u32)>) -> Option<&'static str> {
+/// The size of the picture on a screen so large, where none is chosen: the usual engine's, but on a Mac's own screen one that fills it.
+pub(crate) fn for_screen(def: &Setting, screen: Option<(u32, u32)>, mac: bool) -> Option<&'static str> {
     if !matches!(def.target, Target::OutputSize { .. }) {
         return None;
     }
-    let (w, h) = usual_settings::auto_output_size(screen?, None)?;
+    let macs_own = screen.filter(|_| mac).and_then(usual_settings::macs_own_size);
+    let (w, h) = macs_own.or_else(|| usual_settings::auto_output_size(screen?, None))?;
     def.choices.iter().find(|c| c.value == usual_settings::size(w, h)).map(|c| c.text)
 }
 
 /// Everything this engine is to be told at a start, by its own keys and words: what stands in the usual engine's `settings.ini` and in the file of the menu
-/// beside it (`menu_style.ini`), and that engine's defaults for the rest. `screen`: how many pixels the screen has that the game is on.
-pub fn given(settings_ini: &str, menu_style_ini: &str, screen: Option<(u32, u32)>) -> Vec<(&'static str, &'static str)> {
+/// beside it (`menu_style.ini`), and that engine's defaults for the rest. `screen`: how many pixels the screen has that the game is on; `mac`: it is one of a Mac.
+pub fn given(settings_ini: &str, menu_style_ini: &str, screen: Option<(u32, u32)>, mac: bool) -> Vec<(&'static str, &'static str)> {
     let file = crate::file::File::parse(settings_ini);
     let menu = crate::files::pairs(menu_style_ini);
     // (Of a key that stands there twice the last value counts.)
@@ -267,7 +268,7 @@ pub fn given(settings_ini: &str, menu_style_ini: &str, screen: Option<(u32, u32)
     let of_rays = |key: &str| matches!(key, "global_illumination_quality" | "reflection_quality");
     let mut all = Vec::new();
     for def in SETTINGS {
-        let instead = for_screen(def, screen).or_else(|| of_the_pro(def.key).filter(|_| pro && !small && (rays || !of_rays(def.key))));
+        let instead = for_screen(def, screen, mac).or_else(|| of_the_pro(def.key).filter(|_| pro && !small && (rays || !of_rays(def.key))));
         for (key, r#as) in settings_of(of_option(def.key), def.key) {
             all.push((key, told(def, r#as, key, pick(def), instead).unwrap_or("default")));
         }
@@ -421,7 +422,7 @@ mod tests {
     #[test]
     fn a_start_has_the_usual_engines_defaults() {
         let of = |ini: &str, menu: &str| {
-            let all = given(ini, menu, Some((2560, 1440)));
+            let all = given(ini, menu, Some((2560, 1440)), false);
             move |key: &str| all.iter().rev().find(|(k, _)| *k == key).unwrap_or_else(|| panic!("{key} is not said")).1
         };
         let by_itself = of("", "");
@@ -449,7 +450,7 @@ mod tests {
     #[test]
     fn the_consoles_row_gives_the_pros_picture_to_what_is_left_at_its_default() {
         let ini = "picture_preset = ps5-pro\nwater_quality = low\n";
-        let of = |menu: &str, key: &str| given(ini, menu, None).into_iter().find(|(k, _)| *k == key).unwrap().1;
+        let of = |menu: &str, key: &str| given(ini, menu, None, false).into_iter().find(|(k, _)| *k == key).unwrap().1;
         assert_eq!((of("", "mirror_quality"), of("", "water_quality")), ("high", "low"));
         assert_eq!(of("console = series-s\n", "mirror_quality"), "default", "the smaller console has none of it");
     }

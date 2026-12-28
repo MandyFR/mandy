@@ -186,7 +186,7 @@ fn no_live_row_is_without_effect() {
             let read_later = matches!(item.does(), Does::Variable(..)) || matches!(item, Item::Own(Own::Console | Own::See | Own::MenuOpacity)) || matches!(item, Item::Opt(o) if SETTINGS[o].key == "language");
             assert!(!said.is_empty() || read_later, "{what}: nobody hears of it");
             let [settings, style, _] = files(&at);
-            let next = crate::given(&settings, &style, Some((2560, 1440)));
+            let next = crate::given(&settings, &style, Some((2560, 1440)), false);
             for (key, value) in said.iter().filter_map(|said| said.split_once(" = ")) {
                 if let Some((_, given)) = next.iter().rev().find(|(of, _)| *of == key) {
                     assert_eq!(*given, value, "{what}: {key} at the next start");
@@ -300,11 +300,17 @@ fn a_mac_is_offered_pictures_of_its_screens_shape() {
     // They are told from the others, and come before them.
     let names: Vec<_> = menu.choices(size).unwrap().list.into_iter().map(|c| c.name).collect();
     assert_eq!(names[..5], ["3456 \u{d7} 2160 \u{b7} MacBook", "3024 \u{d7} 1890 \u{b7} MacBook", "2304 \u{d7} 1440 \u{b7} MacBook", "1728 \u{d7} 1080 \u{b7} MacBook", "5120 \u{d7} 2160"], "{names:?}");
-    let to = names.iter().position(|name| name.starts_with("2304")).unwrap();
+    let to = names.iter().position(|name| name.starts_with("3024")).unwrap();
     menu.set_to(size, to);
     let [settings, ..] = files(&at);
-    assert!(settings.contains("resolution = 2304x1440"), "{settings}");
-    assert!(crate::given(&settings, "", None).contains(&("resolution", "2304x1440")));
+    assert!(settings.contains("resolution = 3024x1890"), "{settings}");
+    assert!(crate::given(&settings, "", None, true).contains(&("resolution", "3024x1890")));
+    // With nothing chosen its own screen gets the one that is recommended there, and not the widest one of a PC's that goes into it.
+    for (screen, mac, size) in [((3456, 2234), true, "2304x1440"), ((1728, 1117), true, "1728x1080"), ((3840, 2160), true, "3840x2160"), ((3456, 2234), false, "3440x1440")] {
+        assert!(crate::given("", "", Some(screen), mac).contains(&("resolution", size)), "{screen:?} {mac}");
+    }
+    let (menu, _) = menu_on(&Folder::new("mac-size-default"), "", Some((3456, 2234)));
+    assert_eq!(menu.choices(size).unwrap().shown(), "2304 \u{d7} 1440 \u{b7} MacBook");
 }
 
 /// What needs NVIDIA's driver, or a file its maker has for Windows alone, has no row on a Mac, and DLSS goes by the name of what it is there: MetalFX.

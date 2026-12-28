@@ -156,10 +156,10 @@ Measured on 28 December 2026 on the Mac above, by day, with rays and one picture
 To the eye Series S and Series X are nearly the same there. Not measured: other Macs.
 
 **A MacBook's own screen is 16:10 below its camera**, which none of a PC's sizes are: the menu (F1) has 3456x2160, 3024x1890, 2304x1440 and 1728x1080 there as well, up to the width of the
-screen. They come before the others and say MacBook, and what is recommended there is 2304x1440. A screen beside the Mac is wider than 16:10 and is offered none of them, nor is a PC
-(`mac-sizes`, `suits_a_macs_own_screen` in `leonida-game`). Over the whole screen such a picture begins right below the camera and ends with the screen; one that is less high stays in the
-middle, where the camera covers black alone (`render/canvas.rs`, `camera`). In the same street on the same day, over the whole screen of 3456x2234, one start each, 10 to 15 s once the world
-was there:
+screen. They come before the others and say MacBook, and what is recommended there, and taken where nothing is chosen, is 2304x1440. A screen beside the Mac is wider than 16:10 and is
+offered none of them, nor is a PC (`mac-sizes`, `suits_a_macs_own_screen` in `leonida-game`). Over the whole screen such a picture begins right below the camera and ends with the screen; one
+that is less high stays in the middle, where the camera covers black alone (`render/canvas.rs`, `camera`). In the same street on the same day, over the whole screen of 3456x2234, one start
+each, 10 to 15 s once the world was there:
 
 | console | drawn at | shown at | street |
 |---|---|---|---|

@@ -374,6 +374,13 @@ pub fn suits_a_macs_own_screen((width, height): (u32, u32), screen: (u32, u32)) 
     for_macs(width, height) && screen.0 * 10 <= screen.1 * 16 && width <= screen.0
 }
 
+/// The size for a Mac's own screen of `screen` pixels where none is chosen:
+/// the one recommended there (docs/macos.md), else the next one down. `None`:
+/// it is none of a Mac's own, or too small.
+pub fn macs_own_size(screen: (u32, u32)) -> Option<(u32, u32)> {
+    [(2304, 1440), (1728, 1080)].into_iter().find(|&size| suits_a_macs_own_screen(size, screen))
+}
+
 /// The largest of the title's own sizes inside `width` x `height` (the
 /// smallest of them when none fits).
 pub fn listed_within(width: u32, height: u32) -> (u32, u32) {

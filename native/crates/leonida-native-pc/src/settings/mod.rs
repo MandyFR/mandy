@@ -1106,7 +1106,7 @@ mod tests {
     #[test]
     fn what_mandys_files_say_counts_over_this_engines_own() {
         let mut all = opts("upscaler_mode = quality\nfirst_person = on\nvignette = off\npace = 2\n");
-        follow(&mut all, &leonida_native_menu::given("upscaler_mode = balanced\n", "", None));
+        follow(&mut all, &leonida_native_menu::given("upscaler_mode = balanced\n", "", None, false));
         let text = |all: &mut [Opt], key: &str| {
             let o = opt(all, key);
             o.pick.map_or("default", |i| o.def.choices[i].text)
@@ -1123,7 +1123,7 @@ mod tests {
         std::fs::write(&theirs, "picture_preset = ps5-pro\nrt_local_shadows = ultra\nvignette = on ; mine\n").unwrap();
         let start = || {
             let mut opts = options(&own, &file::File::parse(""));
-            follow(&mut opts, &leonida_native_menu::given(&std::fs::read_to_string(&theirs).unwrap(), "", None));
+            follow(&mut opts, &leonida_native_menu::given(&std::fs::read_to_string(&theirs).unwrap(), "", None, false));
             let off = without_what_lost_the_card(&own, &mut opts, |key| leonida_native_menu::turn_off(&at, key));
             (off.map(|(key, _)| key), opts.iter().find(|o| o.def.key == "rt_local_shadows").unwrap().value())
         };
