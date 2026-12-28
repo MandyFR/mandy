@@ -265,8 +265,10 @@ impl State {
         if earlier.is_none() && let Some(Some(even)) = &mut self.generated.even {
             even.anew();
         }
-        let Some((inputs, view)) = generate::take().filter(|_| !plain).and_then(|i| i.view.map(|view| (i, view))) else { return Ok(false) };
         let by = self.generated.by.unwrap_or(Generator::Dlss);
+        let taken = generate::take();
+        let back = generate::held_back(by, taken.is_some());
+        let Some((inputs, view)) = taken.filter(|_| !plain && !back).and_then(|i| i.view.map(|view| (i, view))) else { return Ok(false) };
         let bright = of.format == DXGI_FORMAT_R16G16B16A16_FLOAT || of.bright && self.chain.as_ref().is_some_and(|c| c.white > 0.0);
         let made_for = Made {
             by,
