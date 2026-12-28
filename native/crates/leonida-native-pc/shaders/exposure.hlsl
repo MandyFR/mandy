@@ -39,7 +39,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     all /= 64 * 32;
     float wanted = most * saturate((bright - all) / (bright - dark));
     float had = exposure[uint2(0, 0)];
-    float now = had >= 1 && weight < 1 ? lerp(log2(had), wanted, weight) : wanted;
+    float now = had > 0 && weight < 1 ? lerp(log2(had), wanted, weight) : wanted;
     exposure[uint2(0, 0)] = exp2(now);
     said.Store2(0, asuint(float2(all, exp2(now))));
 }

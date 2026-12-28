@@ -45,6 +45,9 @@ fn a_night_is_taken_to_be_brighter_and_a_day_as_it_is() {
     let way: Vec<f32> = (0..3).map(|_| look(&day, 1.0, false)).collect();
     assert!(way[0] < 8.0 && way.windows(2).all(|w| w[1] < w[0]) && way[2] >= 1.0, "{way:?}");
     is(look(&day, 1.0, true), 1.0);
+    // And from a day to a night: into a tunnel not all at once.
+    let way: Vec<f32> = (0..3).map(|_| look(&night, 1.0, false)).collect();
+    assert!(way[0] < 8.0 && way.windows(2).all(|w| w[1] > w[0]), "{way:?}");
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
 }

@@ -2839,7 +2839,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let raw = list.list.as_raw();
         let wanted_render = feature_render(ctx.max_render, render, upscale);
         let title_auto = ctx.flags & FFX_AUTO_EXPOSURE != 0;
-        let auto_exposure_of = |rr: bool| finds_exposure(rr, title_auto, exposure.is_some(), crate::brightness::who() == crate::brightness::Who::Dlss);
+        let who = crate::brightness::who_for(model::now(false, perf_quality_of(wanted_render, upscale)));
+        let auto_exposure_of = |rr: bool| finds_exposure(rr, title_auto, exposure.is_some(), who == crate::brightness::Who::Dlss);
         // DLSS Ray Reconstruction (`crate::rr`), where it is asked for and
         // this frame has its guides and camera; else Super Resolution.
         let rr_inputs = if crate::rr::wanted() {
@@ -3058,7 +3059,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let title_reset = reset;
         // How bright Super Resolution is to take the colour, where the title would have it found.
         let found = title_auto || exposure.is_none();
-        let ours = if rr.is_none() && found && !feature.auto_exposure && crate::brightness::who() == crate::brightness::Who::Ours {
+        let ours = if rr.is_none() && found && !feature.auto_exposure && who == crate::brightness::Who::Ours {
             // SAFETY: the host texture DLSS is given as its colour, alive through this call and readable.
             unsafe { ID3D12Resource::from_raw_borrowed(&color) }.and_then(|colour| {
                 let fresh = feature.history.needs_reset(dispatch, title_reset, now_ms());
@@ -3137,7 +3138,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
             map.set_f32(c"DLSS.Pre.Exposure", usable_pre_exposure(pre_exposure));
-            map.set_f32(c"DLSS.Exposure.Scale", exposure_scale(feature.auto_exposure, guides.is_some(), crate::brightness::who()));
+            map.set_f32(c"DLSS.Exposure.Scale", exposure_scale(feature.auto_exposure, guides.is_some(), who));
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
             // SAFETY: an open host list, a live feature and its map.
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };

@@ -147,7 +147,7 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, p
         && kept.said.is_none_or(|said| now - said >= SAYS)
         && let Some([light, number]) = kept.read(kept.pictures % BACK)
     {
-        tracing::info!("PC renderer: DLSS takes the picture to be {number:.2} times as bright: its light is 2^{light:.2} ({day} and more: a day, 1; {night} and less: a night, 8)");
+        tracing::info!("PC renderer: DLSS takes the picture to be {number:.2} times as bright: its light is 2^{light:.2}, the engine multiplied it by {before} ({day} and more: a day, 1; {night} and less: a night, 8)");
         kept.said = Some(now);
     }
     Some(kept.texel.clone())

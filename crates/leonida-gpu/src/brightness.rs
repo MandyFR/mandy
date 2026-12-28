@@ -66,6 +66,18 @@ pub(crate) fn who() -> Who {
     if who == Who::Ours && matches!(PASS.get(), Some(None)) { Who::Dlss } else { who }
 }
 
+/// The presets of Super Resolution that read the number they are given: J and K, says NVIDIA's guide (3.9). L finds it by itself whatever it is given, and of M
+/// nothing is said there.
+const TAKEN_BY: [u32; 2] = [10, 11];
+
+/// [`who`], for a feature of `preset`: DLSS where it would not read ours.
+pub(crate) fn who_for(preset: u32) -> Who {
+    match who() {
+        Who::Ours if !TAKEN_BY.contains(&preset) => Who::Dlss,
+        who => who,
+    }
+}
+
 /// How much of the new number is taken after so many seconds.
 fn weight(seconds: f32) -> f32 {
     1.0 - (-seconds / FOLLOWS).exp()
@@ -221,7 +233,7 @@ pub(crate) fn record(
         // SAFETY: the mapping of 8 aligned bytes kept for the run; a frame or two old.
         let [light, number] = unsafe { [pass.seen.read_volatile(), pass.seen.add(1).read_volatile()] };
         tracing::info!(
-            "DLSS: the colour is taken as {number:.2} times as bright: its light is 2^{light:.2} ({} and more: a day, 1; {} and less: a night, 8)",
+            "DLSS: the colour is taken as {number:.2} times as bright: its light is 2^{light:.2}, the title multiplied it by {pre_exposure} ({} and more: a day, 1; {} and less: a night, 8)",
             LIGHTS[0],
             LIGHTS[1]
         );
@@ -283,6 +295,14 @@ mod tests {
     #[test]
     fn ours_unless_somebody_says_otherwise() {
         assert_eq!([None, Some(""), Some("1"), Some(" Off "), Some("x")].map(who_of), [Who::Ours, Who::Ours, Who::Dlss, Who::Night, Who::Ours]);
+    }
+
+    #[test]
+    fn what_is_said_goes_by_the_preset() {
+        // (Nothing said: ours, which J and K alone read.)
+        if who() == Who::Ours {
+            assert_eq!([10, 11, 12, 13, 0].map(who_for), [Who::Ours, Who::Ours, Who::Dlss, Who::Dlss, Who::Dlss]);
+        }
     }
 
     /// The compiler Windows has takes the native engine's file, which that engine gives another one.
