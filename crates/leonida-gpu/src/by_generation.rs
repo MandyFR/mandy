@@ -31,10 +31,20 @@ pub enum Generation {
 /// The switches one generation has another value of, and that value.
 type Off = (Generation, &'static [(&'static str, &'static str)]);
 
-/// What goes in was seen to go wrong on a card of that generation, and to be right there with the value.
+/// What goes in was seen to go wrong on a card of that generation, and to be right there with the value (but for
+/// [`BOUNDED_READS`]).
 ///
 /// A name that is in here must be one of [`READ_LATER`].
-const OFF: &[Off] = &[(Generation::Ampere, OLDER_TABLES), (Generation::Turing, OLDER_TABLES)];
+const OFF: &[Off] =
+    &[(Generation::Ampere, OLDER_TABLES), (Generation::Turing, OLDER_TABLES), (Generation::Blackwell, BOUNDED_READS)];
+
+/// Every read and write at an offset the code does not bound itself is bounded again (bit 4 of the switch off, the other
+/// three as elsewhere). The bound was left out for a view of the heap checks its own: measured on RTX 40 and WARP, never
+/// on an RTX 50. Players' RTX 5070 and 5080 stop for good, with no page fault, in mesh programs that read so, and an
+/// access far past its buffer was seen before to be a submission that never ends on an RTX 5090 (`Shader::op`).
+///
+/// The one entry that is here before it was seen to help: it can change no picture.
+const BOUNDED_READS: &[(&str, &str)] = &[("LEONIDA_CONSTANTS_CBV", "11")];
 
 /// The tables read as they were before they went through the root. With the root, an RTX 3090 has the ground in the shade
 /// lighter by two thirds (165/157/189 where it is 96/91/109) and a ghost behind all that moves; without, what it had
@@ -291,7 +301,7 @@ mod tests {
     #[test]
     fn the_table_names_what_it_may() {
         for (generation, off) in OFF {
-            assert!(!matches!(generation, Generation::Ada | Generation::Blackwell), "{generation:?}");
+            assert_ne!(*generation, Generation::Ada);
             assert!(off.iter().all(|(name, _)| READ_LATER.contains(name)), "{off:?}");
         }
     }
@@ -353,7 +363,6 @@ mod tests {
         std::thread::scope(|s| {
             let same = [
                 ("ours", "ada"),
-                ("ours", "blackwell"),
                 ("some", "ada"),
                 ("some", "blackwell"),
             ];
@@ -370,6 +379,13 @@ mod tests {
                 assert_ne!(older.as_ref(), Some(&plain));
                 for (path, generation) in [("game", "ampere"), ("warm", "ampere"), ("game", "turing"), ("warm", "turing")] {
                     assert_eq!(key(path, "ours", &[on(generation)]), older, "{path} {generation}");
+                }
+            });
+            s.spawn(|| {
+                let bounded = key("game", "ours", &[("LEONIDA_CONSTANTS_CBV", "11")]);
+                assert_ne!(bounded.as_ref(), Some(&plain));
+                for path in ["game", "warm"] {
+                    assert_eq!(key(path, "ours", &[on("blackwell")]), bounded, "{path}");
                 }
             });
             s.spawn(|| {
