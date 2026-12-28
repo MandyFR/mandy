@@ -647,6 +647,23 @@ fn goes_through_lanes(program: &crate::native::NativeProgram) -> bool {
         && crate::gfx10::has_instruction(&program.patched_code(), |name| name == "s_ff1_i32_b32")
 }
 
+/// `LEONIDA_GLASS_LEAVES`: off unless `1` asks it, on a Radeon alone. In the see-through surfaces of [`HELPER_AT_ENTRY_PROGRAMS`] killed pixels
+/// leave at the kill, though every other program's go on ([`KILLS_GO_ON`]). Ports for Radeons have it by default against stops
+/// of RX 7000 cards in these. Not the default here: they read their quad behind the kill, and what a pixel that left gives its
+/// neighbours there is anything, which on an Arc card were bright points in glass. For who still loses the card in one of them.
+// Adapted: see native/NOTICE.md.
+pub static GLASS_LEAVES: AmdForm = AmdForm::on_windows("LEONIDA_GLASS_LEAVES");
+
+/// Whether the killed pixels of the program `hash` leave at the kill by [`GLASS_LEAVES`].
+pub(super) fn glass_leaves(hash: u64) -> bool {
+    GLASS_LEAVES.asked() == Some(true) && host_amd() && leaves(hash)
+}
+
+/// [`glass_leaves`] with the form on.
+fn leaves(hash: u64) -> bool {
+    HELPER_AT_ENTRY_PROGRAMS.contains(&hash)
+}
+
 /// `LEONIDA_FAST_GRAPHICS`: off unless `1` asks it, on a Radeon alone. The programs that draw take the card's own arithmetic
 /// ([`super::passes::FastMath::Full`], as on NVIDIA's cards), and those that compute keep what the card has by default: some
 /// keep from frame to frame what once was no number. So a port for Radeons has it by default, after timing the two forms on
@@ -705,12 +722,13 @@ fn draws_fast(stage: crate::native::HwStage, hash: u64) -> bool {
 }
 
 /// The forms of a Radeon's that take some programs only, for the log.
-pub fn forms_by_program() -> [(&'static str, bool); 4] {
+pub fn forms_by_program() -> [(&'static str, bool); 5] {
     [
         (UPPER_LANES.name(), upper_lanes()),
         (NEST_JOINS.name(), NEST_JOINS.on()),
         (WHOLE_WAVES.name(), form_on(WHOLE_WAVES.asked(), WHOLE_WAVES.on() && host_rx_9000()) && host_amd()),
         (FAST_GRAPHICS.name(), FAST_GRAPHICS.asked() == Some(true) && host_amd()),
+        (GLASS_LEAVES.name(), GLASS_LEAVES.asked() == Some(true) && host_amd()),
     ]
 }
 
@@ -724,6 +742,7 @@ pub(super) fn keyed(digest: [u8; 32], hash: u64, program: Option<&crate::native:
         (NESTS, nests_joins(hash)),
         (WHOLE_WAVES.name(), whole_waves(hash)),
         (FAST_GRAPHICS.name(), fast_graphics(stage, hash)),
+        (GLASS_LEAVES.name(), glass_leaves(hash)),
     ];
     keyed_with(digest, &made)
 }
@@ -1203,7 +1222,7 @@ mod tests {
     /// maker's card, where no program's key says anything of them.
     #[test]
     fn the_forms_by_program_are_a_radeons_and_change_no_other_cards_keys() {
-        if [&UPPER_LANES, &NEST_JOINS, &WHOLE_WAVES, &FAST_GRAPHICS].iter().any(|form| form.asked().is_some()) {
+        if [&UPPER_LANES, &NEST_JOINS, &WHOLE_WAVES, &FAST_GRAPHICS, &GLASS_LEAVES].iter().any(|form| form.asked().is_some()) {
             return; // (a form's switch set where the tests run)
         }
         let on = |amd: bool, rx_9000: bool| {
@@ -1213,10 +1232,10 @@ mod tests {
             got
         };
         for rx_9000 in [false, true] {
-            assert_eq!(on(false, rx_9000), ([false; 4], [7; 32]), "NVIDIA's, Intel's");
+            assert_eq!(on(false, rx_9000), ([false; 5], [7; 32]), "NVIDIA's, Intel's");
         }
-        assert_eq!(on(true, false).0, [true, true, false, false]);
-        assert_eq!(on(true, true).0, [true, true, true, false], "the fast graphics only where they are asked for");
+        assert_eq!(on(true, false).0, [true, true, false, false, false]);
+        assert_eq!(on(true, true).0, [true, true, true, false, false], "the fast graphics and the glass only where they are asked for");
         assert_ne!(on(true, false).1, [7; 32], "code that does not decode goes through lanes, as far as the key goes");
         assert!(!nests_joins(NESTED_PROGRAM), "not on this thread's own host, no Radeon");
         // Which are on, not which there are, makes the key.
@@ -1232,6 +1251,15 @@ mod tests {
             let mut once = list.to_vec();
             once.sort_unstable();
             assert!(once.windows(2).all(|w| w[0] != w[1]));
+        }
+    }
+
+    /// The glass alone, and only where it is asked for: its programs keep their keys else.
+    #[test]
+    fn killed_pixels_of_glass_leave_only_where_it_is_asked_for() {
+        assert!(HELPER_AT_ENTRY_PROGRAMS.iter().all(|&hash| leaves(hash)) && !leaves(1));
+        if GLASS_LEAVES.asked().is_none() {
+            assert!(HELPER_AT_ENTRY_PROGRAMS.iter().all(|&hash| !glass_leaves(hash)));
         }
     }
 

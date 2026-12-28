@@ -1468,6 +1468,9 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
 - After Suspect 3.0.1 (DKSus17, `eb76851`, GPL-3.0): settings measured in the game and the player's own as the way back; which Intel processors need
   their microcode corrected.
+`../crates/leonida-shader/src/emit/amd.rs` (`GLASS_LEAVES`)
+
+- After VGLALALA's vodka-rdna (#63), by way of Hustler AMD (GPL-3.0-or-later): the glass whose killed pixels leave at the kill. That it is off unless asked for is ours.
 
 `../crates/leonida-gpu/src/ownedslab.rs` (`Heaps`, `Charge`)
 
