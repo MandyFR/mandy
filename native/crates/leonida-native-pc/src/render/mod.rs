@@ -144,6 +144,7 @@ pub(crate) mod streamline;
 mod stretch;
 pub(crate) mod submit;
 pub(crate) mod targets;
+mod targets_ahead;
 pub(crate) mod textures;
 mod unlocker;
 pub mod upscaler;

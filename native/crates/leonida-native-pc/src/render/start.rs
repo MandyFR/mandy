@@ -169,6 +169,11 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let thread = |name: String, f: Box<dyn FnOnce() + Send>| {
         std::thread::Builder::new().name(name).spawn(f).map(drop).map_err(|e| format!("PC renderer: a thread: {e}"))
     };
+    if let Some(folder) = folder.clone() {
+        let textures = r.textures.clone();
+        let budget = || card::memory().map(|[used, room, _]| (room, used));
+        thread("pc-targets".into(), Box::new(move || super::targets_ahead::work(&textures, &folder, &budget)))?;
+    }
     {
         let f = files.clone();
         thread("pc-files".into(), Box::new(move || f.work()))?;

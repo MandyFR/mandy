@@ -109,6 +109,7 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
   RYUKI 3.0 and Hustler AMD (GPL-3.0-or-later).
 - **A search without end in the last job of a view** (`leonida-native-pc` `engine/unheld.rs`): after Fidelity's `heap_events.rs`, by way of Hustler AMD
   (GPL-3.0-or-later).
+- **The engine's own pictures made while the game loads** (`leonida-native-pc` `render/targets_ahead.rs`): Hustler AMD (GPL-3.0-or-later).
 - **AMD Anti-Lag 2** (`leonida-native-pc` `render/antilag.rs`): Hustler AMD (GPL-3.0-or-later), and AMD's SDK (MIT, its notice is in the file).
 - **A texture that moves before it is filled** (`leonida-native-pc` `render/files_card.rs`): pyrodonkey's Hustler-AMD, by way of Hustler AMD (`2bc16e9`,
   GPL-3.0-or-later).

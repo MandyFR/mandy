@@ -46,7 +46,7 @@ const CASTS: [(u32, u32); 1] = [(42, 67)];
 const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
 
 /// The title's description of a texture, read out of `D3D12_RESOURCE_DESC`'s words.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Shape {
     pub(crate) dimension: u32,
     pub(crate) width: u64,
@@ -465,6 +465,8 @@ pub(crate) struct Textures {
     born: OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
     /// Is told the bytes of the title's memory that were shown for a texture ([`InPlace::show`]) when it is given up.
     left: OnceLock<Box<dyn Fn(u64, u64) + Send + Sync>>,
+    /// Those that were made before anybody wanted them.
+    pub(super) ahead: super::targets_ahead::Ahead,
 }
 
 #[derive(Default)]
@@ -515,6 +517,7 @@ impl Textures {
             frame: AtomicU64::new(0),
             born: OnceLock::new(),
             left: OnceLock::new(),
+            ahead: Default::default(),
         })
     }
 
@@ -682,7 +685,7 @@ impl Textures {
         if known.is_some() {
             return known;
         }
-        match self.make(shape) {
+        match self.ahead.take(&shape).map_or_else(|| self.make(shape), Ok) {
             Ok(mut t) => {
                 (t.laid, t.in_place) = (words[11], self.in_place(&t, object, words));
                 let t = Arc::new(t);
@@ -800,6 +803,11 @@ impl Textures {
         self.waiting.fetch_add(t.bytes, Relaxed);
         let mut gone = self.gone.lock().unwrap_or_else(|e| e.into_inner());
         gone.push_back(Gone { frame: self.frame.load(Relaxed), held: false, tex: t });
+    }
+
+    /// These were made ahead, and nobody has seen them: they go.
+    pub(super) fn unwanted(&self, these: &[Tex]) {
+        self.counts.given_up.fetch_add(these.iter().map(|t| t.bytes).sum(), Relaxed);
     }
 
     /// How many bytes were given up and are not gone yet.
