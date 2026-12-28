@@ -410,6 +410,7 @@ fn mark(way: Way, frame: u64, kind: Kind) {
 }
 
 fn tick_begins() {
+    super::antilag::hold(WANTED.load(Relaxed) != OFF && !GENERATES.load(Relaxed) && !crate::classic::xefg::presents());
     follows_limit();
     let Some(api) = api() else { return };
     let began = Instant::now();
