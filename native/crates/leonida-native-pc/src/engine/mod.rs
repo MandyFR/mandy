@@ -49,6 +49,7 @@ mod textures;
 pub mod threads;
 mod uploads;
 pub mod view_angle;
+pub(crate) mod waits;
 mod weather;
 mod weathers;
 pub mod wide_interface;
@@ -142,6 +143,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         small::install(base, hooks)?;
         jobs::install(base)?;
         job_share::install(base)?;
+        waits::install(base)?;
         order::install(base, hooks)?;
         phase_room::install(base)?;
         queue_put::install(base)?;
