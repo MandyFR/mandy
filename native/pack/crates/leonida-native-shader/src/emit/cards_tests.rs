@@ -180,3 +180,15 @@ fn bytes_put_together_apart_give_the_same_word() {
         });
     }
 }
+
+/// A fence before each access to the group's memory where a console wave is one of the host's, on an Intel card alone; where the halves of a wave
+/// meet around their accesses, the meetings alone.
+#[cfg(windows)]
+#[test]
+fn a_wave_of_an_intel_card_fences_each_access_to_its_groups_memory() {
+    use super::buffer_tests::gpu::barriers_at_accesses;
+    let barriers = |threads| [true, false].map(|intel| on(intel, None, || barriers_at_accesses(threads)));
+    assert_eq!([barriers(32), barriers(8)], [[3, 0]; 2]);
+    let [intel, usual] = barriers(64);
+    assert!(intel == usual && usual > 0, "{intel}, {usual}: two host waves, which meet");
+}

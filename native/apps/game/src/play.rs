@@ -37,6 +37,7 @@ const PACK_IS: u32 = 3;
 const SPARED: &[(&str, &str, &str)] = &[
     ("intel-", "LEONIDA_NATIVE_SHADER_NO_LIVE_QUADS", "-quads"),
     ("intel-", "LEONIDA_NATIVE_SHADER_BYTES_APART", "-bytes"),
+    ("intel-", "LEONIDA_NATIVE_SHADER_LDS_FENCE", "-fence"),
 ];
 /// In front of what the launcher shows of a start that takes minutes: `@progress <shaders | pipelines> <done> <of so many> <seconds left>`, the one
 /// form it reads. Its own process says so with this variable.

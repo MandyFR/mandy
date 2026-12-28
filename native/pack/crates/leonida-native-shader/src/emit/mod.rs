@@ -432,6 +432,15 @@ fn bytes_apart() -> bool {
     intel() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_BYTES_APART").ok().as_deref()))
 }
 
+/// `LEONIDA_NATIVE_SHADER_LDS_FENCE` (on; `0` off, [`on_by_default`]): on an Intel card a fence of the group's memory, with no wait for its threads,
+/// goes before each access to it in a compute program whose console wave is one of the host's (`lower.rs`, `Lower::inst`). The console runs a wave's
+/// lanes in step, so that one reads what another stored by the instruction before; the host promises no such thing, and Intel's compiler moves the
+/// read ahead: tiles of 8 x 8 shadows lit or dark at random. In [`crate::SWITCHES`]. (Origin: NOTICE.md.)
+fn lds_fence() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    intel() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_LDS_FENCE").ok().as_deref()))
+}
+
 thread_local! {
     /// See [`without_lean`].
     static PLAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
