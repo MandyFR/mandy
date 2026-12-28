@@ -4404,14 +4404,30 @@ fn shader_caps_refusal_names_missing_caps_and_cards() {
 }
 
 /// The device's ray-tracing tier (`D3D12_OPTIONS5.RaytracingTier`), `None`
-/// if the query fails.
+/// if the query fails. At most what `LEONIDA_RT_TIER` says (`0`: a card without, to try that way on any card).
 pub(crate) fn raytracing_tier(device: &ID3D12Device) -> Option<i32> {
+    static MOST: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| most_tier(std::env::var("LEONIDA_RT_TIER").ok().as_deref()));
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: a plain query into a struct of its size.
     let asked = unsafe {
         device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut options).cast(), size_of_val(&options) as u32)
     };
-    asked.is_ok().then_some(options.RaytracingTier.0)
+    asked.is_ok().then_some(options.RaytracingTier.0.min(most))
+}
+
+/// `LEONIDA_RT_TIER`: a tier as D3D12 writes it (`0`, `10`, `11`); what is none asks for nothing.
+fn most_tier(value: Option<&str>) -> i32 {
+    value.and_then(|v| v.trim().parse().ok()).filter(|t| (0..100).contains(t)).unwrap_or(i32::MAX)
+}
+
+#[cfg(test)]
+mod most_tier_tests {
+    #[test]
+    fn a_card_is_taken_for_a_lesser_one_only_where_that_is_asked() {
+        assert_eq!([Some("0"), Some(" 10 ")].map(super::most_tier), [0, 10]);
+        assert_eq!([None, Some(""), Some("-1"), Some("1.1"), Some("off")].map(super::most_tier), [i32::MAX; 5]);
+    }
 }
 
 /// A ray-tracing tier as it is written, `1.1` for 11.

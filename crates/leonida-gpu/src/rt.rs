@@ -2320,93 +2320,26 @@ fn structure_buffer(
     }
 }
 
-/// The title's large blocks of structure memory where the host has no ray tracing.
+/// The bytes to make a block of, for a block the title asks for `size` bytes.
 ///
-/// The title takes its arena in one piece as it enters the world, whatever the card can do: 250 MiB as a Series S, 500
-/// or 700 as a Series X. Without host ray tracing no structure is ever built there. But it came out of the title's
-/// write-combined heap, and where that has no such piece left the title stops (`0x80000003` at title+0x56abfa5, a GTX
-/// 1660 SUPER). So a large block is memory of its own: nothing touches its pages, so they take none of the PC's.
-mod unused {
-    use std::ffi::c_void;
-    use std::sync::Mutex;
-
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
-
-    /// From this size on a block is ours.
-    pub(super) const LARGE: u64 = 16 << 20;
-
-    static HELD: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-
-    fn held() -> std::sync::MutexGuard<'static, Vec<u64>> {
-        HELD.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// A block of `size` bytes: ours where it is large and Windows has it, else the title's.
-    pub(super) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
-        if size < LARGE {
-            return title(size);
-        }
-        // SAFETY: new memory, at an address of Windows' choice.
-        let at = unsafe { VirtualAlloc(std::ptr::null(), size as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
-        if at == 0 {
-            tracing::warn!(size, "ray tracing off: no memory beside the title's for its structures; its own heap is asked");
-            return title(size);
-        }
-        held().push(at);
-        tracing::info!(mb = size >> 20, "ray tracing off: the title's memory for structures is none of its heap's, and stays unused");
-        at
-    }
-
-    /// Whether a block of ours begins at `at`.
-    pub(super) fn holds(at: u64) -> bool {
-        held().contains(&at)
-    }
-
-    /// Gives the block of ours at `at` back; false where there is none.
-    pub(super) fn freed(at: u64) -> bool {
-        let mut held = held();
-        let Some(i) = held.iter().position(|&b| b == at) else { return false };
-        held.swap_remove(i);
-        // SAFETY: made by `block`, and taken out of the list: given back once.
-        unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
-        true
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn a_large_block_is_beside_the_titles_heap_and_a_small_one_in_it() {
-            let title = |size| size + 1;
-            assert_eq!(block(LARGE - 1, title), LARGE);
-            // The arena of a Series S.
-            let at = block(0xFA0_0000, |_| panic!("the title's heap was asked"));
-            assert!(at != 0 && at % 256 == 0 && holds(at) && !holds(at + 256));
-            // Its pages are there, should anything read them.
-            // SAFETY: the block's last byte.
-            assert_eq!(unsafe { std::ptr::read_volatile((at + 0xFA0_0000 - 1) as *const u8) }, 0);
-            assert!(freed(at) && !holds(at) && !freed(at));
-        }
-
-        #[test]
-        fn what_windows_does_not_have_is_asked_of_the_title() {
-            assert_eq!(block(1 << 62, |_| 7), 7);
-            assert!(!holds(7));
-        }
-    }
+/// With ray tracing off no bottom level has any bytes ([`prebuild`]). Most pieces come out of the title's arena, and it
+/// goes on without one; but its own cube and quad ask for a block of their own, and the title's heap has none of no
+/// bytes: the function that asks it stops the title at a null (0x80000003 at title+0x56abfa5), at every start on a card
+/// without ray tracing. They get the least there is. Nothing is built in it.
+fn never_nothing(size: u64) -> u64 {
+    size.max(256)
 }
 
 /// In place of `xmem_alloc_wc_256_or_break(size)`: a host buffer of `size` bytes in the
 /// structures' state ([`structure_buffer`]), and its card address, the name the title uses for
-/// the block from now on. Without host ray tracing ([`ready`]) a large one is memory beside the
-/// title's ([`unused`]). The title's own function (`title`) makes the small ones then, and all
-/// where no buffer could be made: rather than a null the title breaks on,
+/// the block from now on. The title's own function (`title`) makes it without host ray tracing
+/// ([`ready`]), and where no buffer could be made: rather than a null the title breaks on,
 /// title memory, in which every build is then refused as in no block of ours (counted, said
 /// once), and whose free is the title's.
 pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
+    let size = never_nothing(size);
     if ready().is_none() {
-        return unused::block(size, title);
+        return title(size);
     }
     let Some((resource, sparse)) = structure_buffer(size, "ray tracing structure memory", true, false) else {
         C[C_BLOCKS_TITLE].fetch_add(1, Ordering::Relaxed);
@@ -2449,15 +2382,10 @@ pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
 ///   when the write-combined heap owns it, `xmem_bvh_deferred_free_list_flush_q`): counted,
 ///   its record (if any) ends, and the title's function does what it does with it.
 ///
-/// Without host ray tracing only [`unused`] may have made it, else the title's function runs.
+/// Without host ray tracing nothing here was made, and the title's function runs.
 pub(crate) fn freed(at: u64) -> bool {
-    if at == 0 {
+    if at == 0 || made().is_none() {
         return true;
-    }
-    if made().is_none() {
-        // The arena's first range has the address of its block: what the arena handed out is the arena's.
-        let ranges = || crate::bvh::in_arena(at) && crate::bvh::handed_out(at) != 0;
-        return !unused::holds(at) || ranges() || !unused::freed(at);
     }
     // The title's arena first: its entries take a lock of the title's.
     if crate::bvh::in_arena(at) && crate::bvh::handed_out(at) != 0 {
@@ -7701,5 +7629,17 @@ mod write_recheck_tests {
         assert_eq!(build_write_size(rebuilt, full, Some(compact), compact), None);
         assert_eq!(build_write_size(rebuilt, full, Some(compact), full), Some(full));
         assert_eq!(build_write_size(rebuilt, full, None, full - 1), None);
+    }
+}
+
+#[cfg(test)]
+mod empty_block_tests {
+    #[test]
+    fn a_block_of_no_bytes_is_never_asked_of_the_titles_heap() {
+        assert_eq!(super::never_nothing(0), 256);
+        for size in [1, 255, 256] {
+            assert_eq!(super::never_nothing(size), 256);
+        }
+        assert_eq!(super::never_nothing(0xFA0_0000), 0xFA0_0000);
     }
 }
