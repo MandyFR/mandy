@@ -310,6 +310,15 @@ impl Carrier {
         Ok(())
     }
 
+    /// Waits for the copies that are on their way: they write into buffers that go.
+    pub(super) fn settle(&self) {
+        let n = self.told.load(Acquire);
+        if self.done() < n {
+            // SAFETY: our fence; without an event the call returns when it has come so far.
+            let _ = unsafe { self.fence.SetEventOnCompletion(n, Default::default()) };
+        }
+    }
+
     /// Lists sent to `queue` from now on find all that was written before.
     pub(super) fn before(&self, queue: &ID3D12CommandQueue, mapped: impl FnOnce(&ID3D12CommandQueue) -> Result<(), String>) -> Result<(), String> {
         self.send(mapped)?;

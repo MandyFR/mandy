@@ -43,6 +43,15 @@ pub(crate) fn unlocker() {
     });
 }
 
+/// The test that loses the card is the one that fails, not only those behind it. (Declared first, this goes last: behind what the test made.)
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        // SAFETY: a plain query.
+        let lost = unsafe { self.device.GetDeviceRemovedReason() };
+        assert!(std::thread::panicking() || lost.is_ok(), "this test lost the card: {lost:?}");
+    }
+}
+
 impl Gpu {
     /// `None` without a card, or where it may not be used (the test passes by).
     pub(crate) fn get() -> Option<Gpu> {
