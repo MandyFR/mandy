@@ -619,8 +619,10 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
         d.rec.dispatch([1, 1, 1], None);
         d.rec.tell();
         let before = [&d.r.counts.tables, &d.r.counts.table_words, &d.r.counts.runs].map(|c| c.load(Relaxed));
+        assert_eq!((d.count(|c| &c.constants), d.count(|c| &c.constants_kept)), (2, 0), "a list looks them up once");
         d.rec.dispatch([1, 1, 1], None);
         d.rec.tell();
+        assert_eq!((d.count(|c| &c.constants), d.count(|c| &c.constants_kept)), (3, 1));
         assert_eq!([&d.r.counts.tables, &d.r.counts.table_words, &d.r.counts.runs].map(|c| c.load(Relaxed)), before);
         // Other constants for the next one: the table is another, and only it. (It writes where the others did, in the same list: the engine
         // says so between them, else the card may run them side by side and any of them can be the last to write.)
@@ -632,6 +634,7 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
         d.rec.dispatch([1, 1, 1], None);
         d.rec.tell();
         assert_eq!(d.count(|c| &c.tables), before[0] + 1);
+        assert_eq!(d.count(|c| &c.constants_kept), 1, "another table");
     }
     (want[0], want[1]) = (77, 99);
     assert_eq!(d.results(want.len()), want);
@@ -717,6 +720,18 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
     (want[1], want[8], want[3]) = (801, 803, 805);
     assert_eq!(d.results(want.len()), want);
     assert_eq!((d.count(|c| &c.beside), d.r.kept.numbers().0), (1, 1));
+    // A lasting record the engine writes anew while it is bound, and says nothing of it: the next call in the same list has what it says now.
+    let kept = d.count(|c| &c.constants_kept);
+    for (n, first) in [850u32, 860].into_iter().enumerate() {
+        let at = HIGH + 0x1400 + 0x100 * n as u64;
+        d.write(at, &[first, first + 1, first + 2, first + 3, first + 4, first + 5]);
+        put(d.record(24), constant_record(at, 64));
+        d.r.views.describe(24, &Says::Constant { address: at, size: 64 });
+        d.rec.tracker.memory();
+        unsafe { d.rec.dispatch([1, 1, 1], None) };
+    }
+    assert_eq!(d.results(want.len())[8], 863);
+    assert_eq!(d.count(|c| &c.constants_kept), kept);
     // The engine's own record for no constants, copied into a slot: nought, and nothing is said about it.
     let none = constant_record(0, 0);
     let engines = d.m.of(none);
@@ -1865,4 +1880,65 @@ fn rows_that_are_left_are_not_copied_until_the_game_asks() {
     asked::mark(other, place + (64 << 10));
     d.r.views.made(other, place + (64 << 10), true);
     assert!(!asked::marked(other));
+}
+
+/// What the reference costs that a call to [`Recorder::list`] took: with and without.
+#[test]
+#[ignore = "takes its time, for its numbers"]
+fn what_a_list_costs_that_is_counted() {
+    let Some(mut d) = Desk::new("counted", &[], &[]) else { return };
+    // SAFETY: the context's thread.
+    assert!(unsafe { d.rec.begin() });
+    for round in 0..3 {
+        for counted in [true, false] {
+            d.rec.counts_lists = counted;
+            let began = std::time::Instant::now();
+            for _ in 0..1_000_000 {
+                std::hint::black_box(&*d.rec.list());
+            }
+            println!("{round}: counted {counted}: {:.1} ns", began.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+}
+
+/// What a dispatch costs that has all it needs already, with the constants of its program looked up again and kept.
+#[test]
+#[ignore = "takes its time, for its numbers"]
+fn what_constants_cost_that_are_looked_up_again() {
+    let code = "cbuffer A : register(b128, space1) { uint4 a; }; cbuffer B : register(b129, space1) { uint4 b; }; RWByteAddressBuffer o : register(u4, space1);
+        [numthreads(1, 1, 1)] void main() { o.Store(0, a.x + b.x); }";
+    let Some(code) = compiled("cs_6_6", code) else { return };
+    let data = Data {
+        stage: COMPUTE,
+        roots: [vec![128, 129], vec![], vec![ROOT_UAV]],
+        cbvs: vec![[128, u32::from(TABLE_A), 0], [129, u32::from(TABLE_A), 1]],
+        ..Data::default()
+    };
+    let object = Object { programs: vec![(5, 0xc0de)], parts: vec![] };
+    let Some(mut d) = Desk::new("constants kept", &[(0xc0de, 3, 0, data.written(), code)], &[object]) else { return };
+    let table = d.layout(2, &[], &[], &[(1, 0), (2, 1)]);
+    let program = d.m.take(0x130);
+    [0xffu8, 0xff, TABLE_A, 0xff].iter().enumerate().for_each(|(i, s)| put(program + 0x108 + i, *s));
+    put(program + 0xe8 + 16, table);
+    put(program + 0x112, [ROOT_UAV, 1]);
+    put(program + 0x120, 1usize);
+    d.set(at::PROGRAM, program);
+    d.set(Pipe::Compute.values().3, RESULTS);
+    // (One where the card takes it, one between two multiples of 256.)
+    d.constants(1, ARENA + 0x100, 16);
+    d.constants(2, ARENA + 0x250, 16);
+    for round in 0..3 {
+        for kept in [false, true] {
+            d.rec.keeps_constants = kept;
+            // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+            unsafe { d.rec.dispatch([1, 1, 1], None) };
+            let began = std::time::Instant::now();
+            for _ in 0..20_000 {
+                // SAFETY: as above.
+                unsafe { d.rec.dispatch([1, 1, 1], None) };
+            }
+            println!("{round}: kept {kept}: {:.0} ns a dispatch", began.elapsed().as_secs_f64() * 1e9 / 20_000.0);
+            d.rec.end();
+        }
+    }
 }

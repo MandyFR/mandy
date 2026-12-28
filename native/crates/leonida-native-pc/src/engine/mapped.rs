@@ -41,3 +41,24 @@ pub fn mapped() -> usize {
     }
     base
 }
+
+/// The game's program as a file, from `LEONIDA_GAME_DIR` or `LEONIDA_NATIVE_TEST_PROGRAM`. `None`, and said: there is none on this PC.
+pub fn program() -> Option<Vec<u8>> {
+    let of_folder = std::env::var_os("LEONIDA_GAME_DIR").map(|dir| std::path::Path::new(&dir).join(crate::title::PROGRAM));
+    let file = of_folder.or_else(|| std::env::var_os("LEONIDA_NATIVE_TEST_PROGRAM").map(Into::into)).and_then(|path| std::fs::read(path).ok());
+    if file.is_none() {
+        println!("SKIP: no program of the game's (LEONIDA_GAME_DIR)");
+    }
+    file
+}
+
+/// `len` bytes of it that are at `rva` when it is mapped.
+pub fn code(file: &[u8], rva: usize, len: usize) -> Option<&[u8]> {
+    let u16_at = |at: usize| u16::from_le_bytes([file[at], file[at + 1]]) as usize;
+    let u32_at = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+    let optional = u32_at(0x3C) + 24;
+    (0..u16_at(optional - 18)).map(|i| optional + u16_at(optional - 4) + 40 * i).find_map(|s| {
+        let (to, bytes, from) = (u32_at(s + 12), u32_at(s + 16), u32_at(s + 20));
+        (to <= rva && rva + len <= to + bytes).then(|| &file[from + rva - to..][..len])
+    })
+}
