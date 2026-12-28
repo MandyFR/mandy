@@ -1076,6 +1076,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_FILES_AHEAD=0` | first views of textures and urgent reads do not go before finer levels and reads that may wait |
 | `LEONIDA_NATIVE_ROWS_GO=0` | buffers a rush of textures needed stay as long as any texture comes |
 | `LEONIDA_NATIVE_BARRIERS_SETTLE=0` | several changes of a texture in front of one command are given to the card one by one |
+| `LEONIDA_SPARE_JOBS=0` | a thread that finds the engine's pool of jobs empty waits for one, and the engine ends the game after 10,000 looks (the usual engine's fix, `leonida-native-usual`: without this the job is one of 16,384 of ours) |
 | `LEONIDA_MESH_PLAIN_RASTER` | `0`: an RX 7000 under Windows draws mesh pipelines with the conservative rasterization the engine asks for, with which AMD's driver was seen to hang there; `1`: every card goes without. The classic renderer's switch |
 | `LEONIDA_NATIVE_RAYS_DROP=0` | buffers of old builds of structures are freed at the end of a frame, not on a thread beside it |
 | `LEONIDA_NATIVE_RAY_SCENE_REST=0` | with ray tracing off the engine still prepares its scene for the rays in every frame |

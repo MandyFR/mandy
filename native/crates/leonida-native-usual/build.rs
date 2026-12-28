@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Of `apps/leonida/src`. `src/lib.rs` says of each what it does, and why others are not here.
-const TAKEN: [&str; 27] = [
+const TAKEN: [&str; 28] = [
     "advisor",
     "broken_halves",
     "child_guard",
@@ -27,6 +27,7 @@ const TAKEN: [&str; 27] = [
     "reset_pass",
     "script_end",
     "slot_pools",
+    "spare_jobs",
     "texture_room",
     "water_order",
     "weather",
@@ -43,8 +44,9 @@ const OF_THE_SYSTEM: [(&str, &str, bool); 5] = [
     ("settings/highlights", "highlights", false),
 ];
 /// Of files there of which the rest is that engine's: items by how their line begins, whoever may see them.
-const PARTS: [(&str, &str, &[&str]); 5] = [
+const PARTS: [(&str, &str, &[&str]); 6] = [
     ("../../../apps/leonida/src/hooks", "hair", &["fn hair_sun_shadows("]),
+    ("../../../apps/leonida/src/hooks", "jump", &["fn jump_to("]),
     (
         "../../../apps/leonida/src/fgtools",
         "tools",
