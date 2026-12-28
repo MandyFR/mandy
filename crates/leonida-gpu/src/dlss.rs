@@ -2839,7 +2839,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let raw = list.list.as_raw();
         let wanted_render = feature_render(ctx.max_render, render, upscale);
         let title_auto = ctx.flags & FFX_AUTO_EXPOSURE != 0;
-        let auto_exposure_of = |rr: bool| finds_exposure(rr, title_auto, exposure.is_some(), own_exposure());
+        let auto_exposure_of = |rr: bool| finds_exposure(rr, title_auto, exposure.is_some(), crate::brightness::who() == crate::brightness::Who::Dlss);
         // DLSS Ray Reconstruction (`crate::rr`), where it is asked for and
         // this frame has its guides and camera; else Super Resolution.
         let rr_inputs = if crate::rr::wanted() {
@@ -3056,6 +3056,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
         crate::cardzones::own(list, CARD_UPSCALING);
         let title_reset = reset;
+        // How bright Super Resolution is to take the colour, where the title would have it found.
+        let found = title_auto || exposure.is_none();
+        let ours = if rr.is_none() && found && !feature.auto_exposure && crate::brightness::who() == crate::brightness::Who::Ours {
+            // SAFETY: the host texture DLSS is given as its colour, alive through this call and readable.
+            unsafe { ID3D12Resource::from_raw_borrowed(&color) }.and_then(|colour| {
+                let fresh = feature.history.needs_reset(dispatch, title_reset, now_ms());
+                crate::brightness::record(list, state, colour, render, usable_pre_exposure(pre_exposure), fresh)
+            })
+        } else {
+            None
+        };
         // One evaluation of `feature`, with ray reconstruction's guides and
         // camera where they are given.
         let evaluate = |feature: &Feature, guides: Option<(&crate::rr::Decoded, &[[[f32; 4]; 4]; 2])>| {
@@ -3110,7 +3121,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Output", out);
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
-            map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+            let bright = ours.as_ref().filter(|_| guides.is_none()).map(ID3D12Resource::as_raw);
+            map.set_resource(c"ExposureTexture", bright.or(exposure).unwrap_or(std::ptr::null_mut()));
             if reactive_wanted() {
                 // Null where this frame has none: the feature's parameters
                 // keep what an earlier evaluation set.
@@ -3125,7 +3137,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
             map.set_f32(c"DLSS.Pre.Exposure", usable_pre_exposure(pre_exposure));
-            map.set_f32(c"DLSS.Exposure.Scale", exposure_scale(feature.auto_exposure, guides.is_some()));
+            map.set_f32(c"DLSS.Exposure.Scale", exposure_scale(feature.auto_exposure, guides.is_some(), crate::brightness::who()));
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
             // SAFETY: an open host list, a live feature and its map.
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
@@ -3315,33 +3327,18 @@ fn report_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool
 ///
 /// The title asks its FidelityFX upscaler to, and that request is passed on. Without it (`own` off)
 /// Super Resolution averages a dark scene's black samples better (fewer dark specks on roads under
-/// headlights, preset K), but at the title's brightness it no longer tells old samples from new ones in
-/// the dark: whoever runs at night leaves copies of themselves behind, hence [`exposure_scale`]. Ray
+/// headlights, preset K), as long as it is told how bright the colour is: [`crate::brightness`]. Ray
 /// Reconstruction always keeps the title's request.
 fn finds_exposure(rr: bool, title: bool, given: bool, own: bool) -> bool {
     (rr || own) && (title || !given)
 }
 
 /// How much brighter than given DLSS takes the colour to be (`DLSS.Exposure.Scale`; its output keeps the
-/// title's brightness). 1 where the feature finds the exposure itself and for Ray Reconstruction (`rr`);
-/// otherwise 8, at which a night scene is bright enough for old samples to be dropped behind what moves.
-fn exposure_scale(auto: bool, rr: bool) -> f32 {
-    if auto || rr { 1.0 } else { 8.0 }
-}
-
-/// `LEONIDA_DLSS_AUTO_EXPOSURE` (on): `0` has DLSS Super Resolution take the colour as it is.
-fn own_exposure() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = leonida_core::switch::word_in(
-            "LEONIDA_DLSS_AUTO_EXPOSURE",
-            std::env::var_os("LEONIDA_DLSS_AUTO_EXPOSURE").as_deref(),
-            &["0", "off", "false", "no"],
-        )
-        .is_none();
-        tracing::info!(on, "DLSS: Super Resolution finds the exposure itself (LEONIDA_DLSS_AUTO_EXPOSURE)");
-        on
-    })
+/// title's brightness), beside what the exposure's texture says ([`crate::brightness`]): 8 for Super Resolution
+/// with `LEONIDA_DLSS_AUTO_EXPOSURE=0`, at which a night scene is bright enough for old samples to be dropped
+/// behind what moves.
+fn exposure_scale(auto: bool, rr: bool, who: crate::brightness::Who) -> f32 {
+    if who == crate::brightness::Who::Night && !auto && !rr { 8.0 } else { 1.0 }
 }
 
 /// The title's pre-exposure as DLSS is given it: as it is where it is
@@ -3541,9 +3538,10 @@ mod tests {
     #[test]
     fn the_colour_is_taken_as_brighter_only_where_super_resolution_does_not_find_the_exposure() {
         use super::exposure_scale;
-        assert_eq!(exposure_scale(false, false), 8.0);
+        use crate::brightness::Who;
+        assert_eq!([Who::Night, Who::Ours, Who::Dlss].map(|who| exposure_scale(false, false, who)), [8.0, 1.0, 1.0]);
         for (auto, rr) in [(true, false), (true, true), (false, true)] {
-            assert_eq!(exposure_scale(auto, rr), 1.0, "{auto} {rr}");
+            assert_eq!(exposure_scale(auto, rr, Who::Night), 1.0, "{auto} {rr}");
         }
     }
 

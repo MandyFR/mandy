@@ -21,6 +21,7 @@ mod ab;
 mod submitzones;
 mod submitpath;
 mod budget_notice;
+mod brightness;
 mod bringover;
 mod buswrite;
 pub mod framewaits;
