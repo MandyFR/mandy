@@ -45,10 +45,12 @@ pub(crate) enum On {
     TextureBooks,
     /// Somebody else has the books of the engine's memory on the card.
     SpaceBooks,
+    /// Windows gets memory of the card's back.
+    Freeing,
 }
 
 /// How many kinds there are.
-pub(crate) const KINDS: usize = 17;
+pub(crate) const KINDS: usize = 18;
 
 const NAMES: [&str; KINDS] = [
     "waiting for graphics programs",
@@ -68,6 +70,7 @@ const NAMES: [&str; KINDS] = [
     "lines for the log",
     "waiting for the textures' books",
     "waiting for the memory's books",
+    "giving memory back",
 ];
 /// How many of the longest are told of at a time.
 const TOLD: usize = 4;
@@ -88,6 +91,13 @@ pub(crate) fn spent(on: On, time: Duration) {
     let [all, times] = &SPENT[on as usize];
     all.fetch_add(time.as_nanos() as u64, Relaxed);
     times.fetch_add(1, Relaxed);
+}
+
+/// Lets go of memory of the card's, and notes how long Windows took to take it back.
+pub(super) fn freed<T>(it: T) {
+    let began = Instant::now();
+    drop(it);
+    spent(On::Freeing, began.elapsed());
 }
 
 /// Locks books, and counts the time if somebody else has them.

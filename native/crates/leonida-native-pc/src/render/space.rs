@@ -1697,6 +1697,7 @@ impl Space {
         self.counts.heaps.fetch_sub(gone.iter().map(|h| h.bytes).sum(), Relaxed);
         self.counts.spilled.fetch_sub(gone.iter().filter(|h| h.spill).map(|h| h.bytes).sum(), Relaxed);
         self.counts.heaps_gone.fetch_add(gone.len() as u64, Relaxed);
+        slow::freed(gone);
     }
 
     /// The granules of a heap are there for whoever needs some.

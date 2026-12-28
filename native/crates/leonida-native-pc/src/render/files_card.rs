@@ -2190,7 +2190,7 @@ impl Worker {
         };
         card.snapshot_trim();
         // (Outside the locks: it takes a while.)
-        drop((gone, chunks));
+        slow::freed((gone, chunks));
     }
 
     /// Sleeps until there is something to do.

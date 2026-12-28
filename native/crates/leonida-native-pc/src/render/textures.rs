@@ -1230,7 +1230,7 @@ impl Textures {
         };
         self.tell_of_many(done.iter().map(|g| g.bytes).chain(shed.iter().map(|(_, t)| t.bytes)).sum());
         // (Freed outside the locks.)
-        drop((done, shed));
+        super::slow::freed((done, shed));
         if let Some(now) = stale::frame() {
             self.put_behind(now);
             if twins_when_written() && super::card::small() {
@@ -1360,13 +1360,19 @@ pub(crate) fn as_desc<T, const N: usize>(words: &[u32; N]) -> T {
     unsafe { words.as_ptr().cast::<T>().read_unaligned() }
 }
 
+/// Where that is in the engine's memory; 0: nowhere, for a texture of the game's files has the loader's handle in place of an address. (Their numbers follow
+/// one another: taken for addresses, they would all lie in one place.)
+fn place(address: u64) -> u64 {
+    if super::files::is_handle(address) { 0 } else { address }
+}
+
 /// Where these lie in the engine's memory, how large they are, and when each was last written.
 fn lies(all: &[(usize, Arc<Tex>)]) -> Vec<stale::Lies> {
     all.iter()
         .map(|(object, t)| {
             // (No memory lies this low: a test's texture, which stands for no object.)
             let (at, bytes) = match (*object >= 0x1_0000).then(|| resources::what(*object)).flatten() {
-                Some(What::Texture { desc, address }) => (address, sizes::of(&desc).map_or(0, |s| s.bytes)),
+                Some(What::Texture { desc, address }) => (place(address), sizes::of(&desc).map_or(0, |s| s.bytes)),
                 _ => (0, 0),
             };
             stale::Lies { at, bytes, size: [t.title.width, t.title.height.into()], last: t.used.last() }
@@ -1498,6 +1504,17 @@ mod tests {
         WHEN_WRITTEN.set(None);
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    /// A handle is no address: of two that follow one another neither was written over by the other.
+    #[test]
+    fn textures_of_the_files_lie_nowhere() {
+        let now = 5 * stale::OLD;
+        let of = |address: u64, last: u32| stale::Lies { at: place(address), bytes: 1 << 20, size: [1024, 256], last };
+        let [first, next] = [7, 8].map(|n| super::super::handles::handle_of(n, 1));
+        assert_eq!(stale::over_with(&[of(first, 1), of(next, now)], now), [false, false]);
+        // (Addresses do lie in one place.)
+        assert_eq!(stale::over_with(&[of(0x1000_0000, 1), of(0x1000_0000, now)], now), [true, false]);
     }
 
     /// The log says how many textures nobody wrote for long, and how much of that is old pictures of the frame's size.
