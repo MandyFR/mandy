@@ -93,6 +93,7 @@ mod met;
 mod mirror;
 mod filled;
 mod mvfg;
+pub(crate) mod noted;
 mod objects;
 mod on256;
 pub(crate) mod idle;

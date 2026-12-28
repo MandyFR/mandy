@@ -179,6 +179,8 @@ pub(crate) trait Lists: Send + Sync {
     fn send(&self, open: Open, token: usize);
     /// Nothing in it is worth running.
     fn waste(&self, open: Open);
+    /// The list is about to be given to somebody who has to have one of Direct3D's own ([`super::noted`]).
+    fn plain(&self, _: &mut Open) {}
     /// Runs `f` when there is no list that was begun and that the card is not through with; none is begun meanwhile. An error: it did not come to
     /// that soon; so many were not sent yet, and so many the card had.
     fn still(&self, f: &mut dyn FnMut()) -> Result<(), [usize; 2]>;
@@ -1128,6 +1130,9 @@ impl Recorder {
         // SAFETY: the caller's.
         if !unsafe { self.begin() } {
             return false;
+        }
+        if let Some(open) = &mut self.open {
+            self.r.lists.plain(open);
         }
         textures.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
         self.mark(clock::ASIDE, || "lists of our own".into());

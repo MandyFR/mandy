@@ -32,6 +32,7 @@ mod mapped;
 pub(crate) mod object_room;
 pub(crate) mod order;
 mod phase_room;
+pub(crate) mod phases;
 mod queue_put;
 pub mod rain;
 mod rain_range;

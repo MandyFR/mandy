@@ -52,7 +52,7 @@ use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use leonida_native_game::subrender::{Act, By, Fill, Subrender, Table};
 
 /// The build's recording threads, and the elements it has by slot.
-const BUILT: usize = 5;
+pub(super) const BUILT: usize = 5;
 
 struct Live {
     table: &'static Subrender,
@@ -695,7 +695,12 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     });
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
-    original(list, b, c, d)
+    super::phases::run_begins();
+    let result = original(list, b, c, d);
+    super::phases::run_ends();
+    // (No recording thread is left waiting to be woken: `order.rs`.)
+    crate::classic::wakes::run_ended();
+    result
 }
 
 /// The function of `reset` as it was.
