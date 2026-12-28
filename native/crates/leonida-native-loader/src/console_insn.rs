@@ -22,6 +22,11 @@
 //!
 //! The decoding, the bit-field arithmetic and the loop's arithmetic touch no
 //! Windows interface; the rest is compiled for Windows only.
+//!
+//! `insertq` with immediates is not emulated past its first execution at a
+//! site: it becomes a call to native code ([`insertq_thunk`]).
+
+mod insertq_thunk;
 
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, OpKind, Register};
 #[cfg(windows)]
@@ -517,7 +522,15 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), WINDOW) };
         decoded = classify(&bytes, rip);
     }
-    let Some(op) = decoded.op else { return 0 };
+    let Some(op) = decoded.op else {
+        // What this thread faulted on became a call meanwhile: run it.
+        return if insertq_thunk::resumes(rip) { -1 } else { 0 };
+    };
+    // Its bytes are being replaced by a call, or were after they were read,
+    // which may have been read part old and part new: run what is there now.
+    if insertq_thunk::resumes(rip) {
+        return -1;
+    }
     // SAFETY: forwarded from the caller.
     if !unsafe { apply(ctx, op, decoded.next) } {
         return 0;
@@ -626,6 +639,10 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             };
         }
         Op::Insertq { dst, src, field } => {
+            if let Field::Immediate { len, index } = field {
+                // SAFETY: the instruction the processor ran, ending at `next`.
+                unsafe { insertq_thunk::patch(ctx.Rip, next, dst, src, len, index) };
+            }
             // SAFETY: as above.
             let xmm = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let Some(&s) = xmm.get(src) else { return false };
@@ -1132,6 +1149,7 @@ pub(crate) unsafe fn patch_clzero_loops(
     base: usize,
     info: &leonida_native_pe::ImageInfo,
 ) -> anyhow::Result<usize> {
+    insertq_thunk::configure();
     if host_has_clzero() {
         return Ok(0);
     }

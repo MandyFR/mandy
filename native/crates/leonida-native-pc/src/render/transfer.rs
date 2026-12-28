@@ -44,13 +44,14 @@ impl Uploads {
 
     /// Room for bytes of one list: the buffer and the place in it.
     fn take(&self, bytes: u64, align: u64) -> Result<(Arc<Mapped>, u64), String> {
-        let now = self.frame.load(Relaxed);
-        let mut c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
         if bytes > CHUNK {
+            // (Made under no lock: other lists take room meanwhile. It is of the frame in which it is put with the others, which stay in their order.)
             let m = Arc::new(Mapped::new(&self.device, bytes.next_multiple_of(65536))?);
-            c.used.push_back((now, m.clone()));
+            let mut c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            c.used.push_back((self.frame.load(Relaxed), m.clone()));
             return Ok((m, 0));
         }
+        let mut c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((m, used)) = &mut c.open {
             let at = used.next_multiple_of(align);
             if at + bytes <= CHUNK {
@@ -63,7 +64,7 @@ impl Uploads {
             None => Arc::new(Mapped::new(&self.device, CHUNK)?),
         };
         if let Some((full, _)) = c.open.replace((next.clone(), bytes)) {
-            c.used.push_back((now, full));
+            c.used.push_back((self.frame.load(Relaxed), full));
         }
         Ok((next, 0))
     }
@@ -79,6 +80,36 @@ impl Uploads {
         drop(c);
         // (Freed outside the lock.)
         drop(gone);
+    }
+}
+
+/// `count` rows of `row` bytes, one behind the other, to where they lie `pitch` bytes apart: in one go where that is the same.
+///
+/// # Safety
+/// `from` has `row * count` bytes, `to` has `pitch * count`, and `pitch` is no less than `row`.
+unsafe fn put_rows(from: *const u8, to: *mut u8, row: usize, pitch: usize, count: usize) {
+    // SAFETY: the caller's.
+    unsafe {
+        if row == pitch {
+            std::ptr::copy_nonoverlapping(from, to, row * count);
+        } else {
+            (0..count).for_each(|i| std::ptr::copy_nonoverlapping(from.add(i * row), to.add(i * pitch), row));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rows_lie_where_the_card_wants_them() {
+    for (row, count) in [(1usize, 3), (255, 21), (256, 65), (257, 6), (1024, 16)] {
+        let pitch = row.next_multiple_of(256);
+        let from: Vec<u8> = (0..row * count).map(|i| (i % 251) as u8).collect();
+        let mut to = vec![0xcd; pitch * count + 32];
+        let mut must = to.clone();
+        (0..count).for_each(|i| must[i * pitch..][..row].copy_from_slice(&from[i * row..][..row]));
+        // SAFETY: memory of the test's, with room for all rows.
+        unsafe { put_rows(from.as_ptr(), to.as_mut_ptr(), row, pitch, count) };
+        assert!(to == must, "{count} rows of {row}");
     }
 }
 
@@ -604,10 +635,8 @@ impl Recorder {
             let pitch = row.next_multiple_of(256);
             let r = self.shared();
             let (m, at) = r.uploads.take(pitch * u64::from(rows) * u64::from(layers), 512)?;
-            let source = get::<usize>(from + end::OBJECT);
-            for i in 0..u64::from(rows) * u64::from(layers) {
-                std::ptr::copy_nonoverlapping((source + (i * row) as usize) as *const u8, (m.cpu + (at + i * pitch) as usize) as *mut u8, row as usize);
-            }
+            let count = rows as usize * layers as usize;
+            put_rows(get::<*const u8>(from + end::OBJECT), (m.cpu + at as usize) as *mut u8, row as usize, pitch as usize, count);
             let rows = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: at,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {

@@ -89,6 +89,57 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `LEONIDA_NATIVE_SIZES_KNOWN=0`: the driver is asked for a texture's bytes each time one is made.
+fn sizes_known() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::stays_on("LEONIDA_NATIVE_SIZES_KNOWN"))
+}
+
+/// What the driver said about the memory of textures by their description, for the next ones of the same: few shapes come again and again. A description
+/// is compared whole. (Origin: NOTICE.md.)
+#[derive(Default)]
+struct Sizes {
+    known: std::sync::RwLock<std::collections::HashMap<(Shape, bool), (D3D12_RESOURCE_DESC1, usize, u64)>>,
+    asked: AtomicU64,
+}
+
+/// So many shapes are kept at most.
+const SHAPES: usize = 2048;
+
+impl Sizes {
+    /// The kind of heap (in [`STEP`]) `d` goes to, its bytes, and the description to make it by. `small`: steps of 4 KiB may do. Nobody waits for a
+    /// lock here, and the driver is asked under none.
+    fn of(
+        &self,
+        d: &D3D12_RESOURCE_DESC1,
+        small: bool,
+        keeps: bool,
+        ask: impl Fn(&D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_ALLOCATION_INFO,
+    ) -> (usize, u64, D3D12_RESOURCE_DESC1) {
+        let aligned = |kind: usize| D3D12_RESOURCE_DESC1 { Alignment: if kind == 0 { STEP[0] } else { 0 }, ..*d };
+        let shape = (spares::shape(d), small);
+        if keeps
+            && let Ok(known) = self.known.try_read()
+            && let Some(&(whole, kind, bytes)) = known.get(&shape)
+            && whole == *d
+        {
+            return (kind, bytes, aligned(kind));
+        }
+        self.asked.fetch_add(1, Relaxed);
+        let little = small.then(|| ask(&aligned(0))).filter(|i| i.Alignment == STEP[0] && i.SizeInBytes < HEAP[0]);
+        let (kind, bytes) = little.map_or_else(|| (1, ask(&aligned(1)).SizeInBytes), |i| (0, i.SizeInBytes));
+        if keeps
+            && bytes != 0
+            && bytes != u64::MAX
+            && let Ok(mut known) = self.known.try_write()
+            && known.len() < SHAPES
+        {
+            known.insert(shape, (*d, kind, bytes));
+        }
+        (kind, bytes, aligned(kind))
+    }
+}
+
 /// What nobody has of a heap (or of other things in a row), in stretches that do not touch.
 #[derive(Default)]
 pub(super) struct Stretches {
@@ -408,18 +459,14 @@ impl Tex {
         {
             return Ok(Made { card: self.card.clone(), resource, place, shape });
         }
-        let ask = |alignment: u64| {
-            let desc = D3D12_RESOURCE_DESC1 { Alignment: alignment, ..self.desc };
+        let (kind, bytes, desc) = self.card.sizes.of(&self.desc, self.finest <= STEP[1], sizes_known(), |desc| {
             // SAFETY: a plain query.
-            (unsafe { device.GetResourceAllocationInfo2(0, 1, &desc, None) }, desc)
-        };
-        let small = (self.finest <= STEP[1]).then(|| ask(STEP[0])).filter(|(i, _)| i.Alignment == STEP[0] && i.SizeInBytes < HEAP[0]);
-        let kind = usize::from(small.is_none());
-        let (info, desc) = small.unwrap_or_else(|| ask(0));
-        if info.SizeInBytes == u64::MAX {
+            unsafe { device.GetResourceAllocationInfo2(0, 1, desc, None) }
+        });
+        if bytes == u64::MAX {
             return Err(format!("{:?}: no texture of a card's", self.desc));
         }
-        let (heap, place) = self.card.take(kind, info.SizeInBytes, &self.me, since)?;
+        let (heap, place) = self.card.take(kind, bytes, &self.me, since)?;
         let mut made: Option<ID3D12Resource> = None;
         let casts = (!self.casts.is_empty()).then_some(&self.casts[..]);
         // SAFETY: a stretch of a heap of ours that nobody else has; the description and the list live for the call.
@@ -725,6 +772,7 @@ pub(super) struct Card {
     sent: Mutex<u64>,
     /// Textures in blocks may begin with a level that ends within one.
     broken_blocks: bool,
+    sizes: Sizes,
     heaps: Mutex<[Vec<Option<Heap>>; 2]>,
     graves: Mutex<Vec<Grave>>,
     /// Textures let go that the next of their shape may have. (Never locked together with the heaps.)
@@ -782,6 +830,7 @@ impl Card {
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("the files' fence"))?,
                 sent: Mutex::new(0),
                 broken_blocks: asked.is_ok() && o.UnalignedBlockTexturesSupported.as_bool(),
+                sizes: Sizes::default(),
                 heaps: Mutex::default(),
                 graves: Mutex::default(),
                 spares: Mutex::default(),
@@ -3008,6 +3057,44 @@ mod tests {
             assert!(view(not).is_none(), "{format} as {not}");
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_driver_says_once_how_large_a_texture_of_a_shape_is() {
+        let sizes = Sizes::default();
+        let d = D3D12_RESOURCE_DESC1 { Width: 256, Height: 128, DepthOrArraySize: 1, MipLevels: 7, Format: DXGI_FORMAT_BC7_UNORM, ..Default::default() };
+        // A driver that has small steps for what is no wider than 256 texels.
+        let ask = |d: &D3D12_RESOURCE_DESC1| {
+            let little = d.Alignment == STEP[0] && d.Width <= 256;
+            D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: if little { 12 << 10 } else { d.Width << 10 }, Alignment: if little { STEP[0] } else { STEP[1] } }
+        };
+        let asked = || sizes.asked.load(Relaxed);
+        for _ in 0..3 {
+            let (kind, bytes, made) = sizes.of(&d, true, true, ask);
+            assert_eq!((kind, bytes, made.Alignment, made.Width), (0, 12 << 10, STEP[0], 256));
+        }
+        assert_eq!(asked(), 1);
+        // The same where small steps are out of the question, and one the driver has none for: other answers.
+        for (width, small) in [(256, false), (512, true)] {
+            let d = D3D12_RESOURCE_DESC1 { Width: width, ..d };
+            for _ in 0..2 {
+                let (kind, bytes, made) = sizes.of(&d, small, true, ask);
+                assert_eq!((kind, bytes, made.Alignment), (1, width << 10, 0));
+            }
+        }
+        assert_eq!(asked(), 3);
+        // Another flag is another description, though it is looked up by the same: it is asked for, and takes the place. With the switch off all is asked.
+        let other = D3D12_RESOURCE_DESC1 { Flags: D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, ..d };
+        (0..2).for_each(|_| _ = sizes.of(&other, true, true, ask));
+        assert_eq!(asked(), 4);
+        (0..2).for_each(|_| _ = sizes.of(&d, true, false, ask));
+        assert_eq!(asked(), 6);
+        // No size at all is not kept.
+        let none = D3D12_RESOURCE_DESC1 { Width: 9, ..d };
+        for _ in 0..2 {
+            assert_eq!(sizes.of(&none, false, true, |_| D3D12_RESOURCE_ALLOCATION_INFO { SizeInBytes: u64::MAX, Alignment: 0 }).1, u64::MAX);
+        }
+        assert_eq!(asked(), 8);
     }
 
     /// With `keep_heaps` enabled (Wine/vkd3d-proton), `tidy` neither queues compaction moves nor drops empty heaps,

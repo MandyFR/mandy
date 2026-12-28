@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicUsize;
 
 use leonida_native_game::hooks::{Function, Hooks};
 
+mod aim;
 mod audio_cmd_ring;
 pub(crate) mod bones;
 mod buffer_deadline;
@@ -49,6 +50,7 @@ mod sooner;
 mod tables;
 mod textures;
 pub mod threads;
+mod unheld;
 mod uploads;
 pub mod view_angle;
 pub(crate) mod waits;
@@ -162,6 +164,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         uploads::install(base)?;
         object_room::install(base)?;
         shared_shader::install(base)?;
+        unheld::install(base, hooks);
+        aim::install(base);
     }
     cutscene_bars::install(base);
     // SAFETY: by contract.

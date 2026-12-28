@@ -804,14 +804,12 @@ impl Shared {
             // (Another pipeline than the one that may lie on disk under the engine's name.)
             name = compiled::name(name, b"plain raster");
         }
-        if let Some(g) = &of.graphics {
-            // (The same: what Intel's driver is spared.)
-            if depth16::changes(g.depth_format.0 as u32) {
-                name = compiled::name(name, b"wide depth");
-            }
-            if keeps_masked() && !masked(&g.blend, &g.targets).is_empty() {
-                name = compiled::name(name, b"masked targets kept");
-            }
+        if of.graphics.as_ref().is_some_and(|g| depth16::changes(g.depth_format.0 as u32)) {
+            name = compiled::name(name, b"wide depth");
+        }
+        let held = of.graphics.as_ref().filter(|_| masks_are_held()).and_then(|g| with_masks_held(&g.blend, &g.targets));
+        if held.is_some() {
+            name = compiled::name(name, b"masks held");
         }
         let (signature, plan) = self.signature(bytes, plan)?;
         let rectangles = if of.graphics.as_ref().is_some_and(|g| g.topology == TOPOLOGY_RECTANGLES) { Rectangles::GeometryStage } else { Rectangles::No };
@@ -819,7 +817,7 @@ impl Shared {
         if !lasting && !self.said.swap(true, Ordering::AcqRel) {
             tracing::warn!("PC renderer: {programs}: a sampler that is not in the list; such pipelines are compiled anew in every run");
         }
-        Ok((plan, Recipe { signature, programs, rectangles, graphics: of.graphics.as_ref().map(|g| self.state_of(g, quad, thinner)), name, lasting }))
+        Ok((plan, Recipe { signature, programs, rectangles, graphics: of.graphics.as_ref().map(|g| self.state_of(g, held.as_ref().unwrap_or(&g.blend), quad, thinner)), name, lasting }))
     }
 
     fn wrong(&self, programs: &Programs, why: impl std::fmt::Display) -> String {
@@ -843,8 +841,8 @@ impl Shared {
         Ok((signature.clone(), plan))
     }
 
-    /// The engine's state as the card takes it. `thinner`: [`plain_raster`].
-    fn state_of(&self, g: &Graphics, quad: bool, thinner: bool) -> Graphics {
+    /// The engine's state as the card takes it, with `blended` for its blend state. `thinner`: [`plain_raster`].
+    fn state_of(&self, g: &Graphics, blended: &D3D12_BLEND_DESC, quad: bool, thinner: bool) -> Graphics {
         let mut rasterizer = g.rasterizer;
         if thinner {
             rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
@@ -858,7 +856,7 @@ impl Shared {
             *f = self.formats.target(*f);
         }
         Graphics {
-            blend: if keeps_masked() { kept(blend(&g.blend, &g.targets), &masked(&g.blend, &g.targets)) } else { blend(&g.blend, &g.targets) },
+            blend: blend(blended, &g.targets),
             sample_mask: if quad { u32::MAX } else { g.sample_mask },
             rasterizer,
             inputs: g.inputs.iter().map(|i| Input { format: plain(i.format), ..i.clone() }).collect(),
@@ -1533,42 +1531,43 @@ fn blend(engine: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BL
     out
 }
 
-/// `LEONIDA_MASKED_BLEND`, the classic renderer's switch: a colour target the engine masks whole is written with what is there, the same picture. Intel's
-/// compiler drops such an output while it compiles a pixel program that discards, then reads it, and ends the process. By itself on Intel's cards under
-/// Windows but the Arc A series.
-fn keeps_masked() -> bool {
-    static ASKED: OnceLock<Option<String>> = OnceLock::new();
-    card::for_intel(ASKED.get_or_init(|| std::env::var("LEONIDA_MASKED_BLEND").ok()).as_deref(), card::Intel::careful)
+/// Whether a colour target the engine masks whole is written with what it holds: on Intel's cards under Windows but the first kind, as in the classic
+/// renderer (`pipeline/host.rs`, `KEPT`), whose switch this is too (`LEONIDA_MASKED_BLEND`). Intel's compiler leaves such an output of a pixel program that
+/// discards out, reads it all the same, and ends the game.
+fn masks_are_held() -> bool {
+    static SWITCH: OnceLock<Option<String>> = OnceLock::new();
+    let asked = SWITCH.get_or_init(|| std::env::var("LEONIDA_MASKED_BLEND").ok());
+    card::for_intel(asked.as_deref(), card::Intel::careful)
 }
 
-/// The targets there that nothing is written to. (One of whole numbers may not blend.)
-fn masked(engine: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> Vec<usize> {
-    let of = |i: usize| engine.RenderTarget[if engine.IndependentBlendEnable.as_bool() { i } else { 0 }];
-    let there = |i: usize| targets.RTFormats[i] != DXGI_FORMAT_UNKNOWN && !whole_numbers(targets.RTFormats[i]);
-    (0..targets.NumRenderTargets.min(8) as usize).filter(|&i| there(i) && of(i).RenderTargetWriteMask == 0).collect()
-}
+/// All channels written, with nothing of the pixel program's and all of what is there.
+const HELD: D3D12_RENDER_TARGET_BLEND_DESC = D3D12_RENDER_TARGET_BLEND_DESC {
+    BlendEnable: windows::core::BOOL(1),
+    LogicOpEnable: windows::core::BOOL(0),
+    SrcBlend: D3D12_BLEND_ZERO,
+    DestBlend: D3D12_BLEND_ONE,
+    BlendOp: D3D12_BLEND_OP_ADD,
+    SrcBlendAlpha: D3D12_BLEND_ZERO,
+    DestBlendAlpha: D3D12_BLEND_ONE,
+    BlendOpAlpha: D3D12_BLEND_OP_ADD,
+    LogicOp: D3D12_LOGIC_OP_NOOP,
+    RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+};
 
-/// `blend` with nothing of the source and all of the target written to `masked`.
-fn kept(mut blend: D3D12_BLEND_DESC, masked: &[usize]) -> D3D12_BLEND_DESC {
-    if !masked.is_empty() && !blend.IndependentBlendEnable.as_bool() {
-        blend.IndependentBlendEnable = true.into();
-        blend.RenderTarget = [blend.RenderTarget[0]; 8];
+/// The engine's blend state with [`HELD`] for each colour target it masks whole. `None`: it masks none. (One of whole numbers cannot blend.)
+fn with_masks_held(engine: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> Option<D3D12_BLEND_DESC> {
+    let mut out = *engine;
+    if !engine.IndependentBlendEnable.as_bool() {
+        out.RenderTarget = [engine.RenderTarget[0]; 8];
     }
-    for &i in masked {
-        blend.RenderTarget[i] = D3D12_RENDER_TARGET_BLEND_DESC {
-            BlendEnable: true.into(),
-            LogicOpEnable: false.into(),
-            SrcBlend: D3D12_BLEND_ZERO,
-            DestBlend: D3D12_BLEND_ONE,
-            BlendOp: D3D12_BLEND_OP_ADD,
-            SrcBlendAlpha: D3D12_BLEND_ZERO,
-            DestBlendAlpha: D3D12_BLEND_ONE,
-            BlendOpAlpha: D3D12_BLEND_OP_ADD,
-            LogicOp: D3D12_LOGIC_OP_NOOP,
-            RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
-        };
-    }
-    blend
+    let masked = |i: &usize| {
+        let format = targets.RTFormats[*i];
+        format != DXGI_FORMAT_UNKNOWN && !whole_numbers(format) && out.RenderTarget[*i].RenderTargetWriteMask == 0
+    };
+    let masked: Vec<usize> = (0..targets.NumRenderTargets.min(8) as usize).filter(masked).collect();
+    masked.iter().for_each(|&i| out.RenderTarget[i] = HELD);
+    out.IndependentBlendEnable = true.into();
+    (!masked.is_empty()).then_some(out)
 }
 
 /// Everything a pipeline is made of, in bytes: the same bytes are the same pipeline. The structures are taken apart without a rest, so
@@ -1689,23 +1688,26 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_masked_target_is_written_with_what_is_there() {
+    fn a_target_masked_whole_is_written_with_what_it_holds() {
         const COLOUR: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let all = drawing_to(&[COLOUR, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_UNKNOWN]);
         let mut b = state().blend;
-        assert_eq!((masked(&b, &drawing_to(&[COLOUR; 2])), kept(b, &[])), (vec![], b));
-        // One state for all, that masks: every target there but the one of whole numbers.
+        b.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+        b.RenderTarget[0].RenderTargetWriteMask = 15;
+        assert_eq!(with_masks_held(&b, &all), None, "none is masked");
+        // One state for all: the two that can blend hold what they have; whole numbers, no target and those behind the last stay as they were.
         b.RenderTarget[0].RenderTargetWriteMask = 0;
-        let to = drawing_to(&[COLOUR, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_UNKNOWN, COLOUR]);
-        assert_eq!(masked(&b, &to), [0, 3]);
-        let out = kept(b, &[0, 3]);
+        let out = with_masks_held(&b, &all).expect("two of them");
         assert!(out.IndependentBlendEnable.as_bool());
-        assert_eq!(out.RenderTarget.map(|t| (t.BlendEnable.as_bool(), t.RenderTargetWriteMask))[..4], [(true, 15), (false, 0), (false, 0), (true, 15)]);
-        assert_eq!((out.RenderTarget[3].SrcBlend, out.RenderTarget[3].DestBlend), (D3D12_BLEND_ZERO, D3D12_BLEND_ONE));
-        // A state each: only the masked one changes.
-        let mut each = D3D12_BLEND_DESC { IndependentBlendEnable: true.into(), RenderTarget: [state().blend.RenderTarget[0]; 8], ..b };
-        each.RenderTarget[1].RenderTargetWriteMask = 0;
-        assert_eq!(masked(&each, &drawing_to(&[COLOUR; 3])), [1]);
-        assert_eq!(kept(each, &[1]).RenderTarget[0], each.RenderTarget[0]);
+        assert_eq!(out.RenderTarget[..2], [HELD; 2]);
+        assert_eq!(out.RenderTarget[2..], [b.RenderTarget[0]; 6]);
+        assert_eq!(blend(&out, &all), out, "and the card takes it so");
+        assert_eq!(with_masks_held(&b, &drawing_to(&[DXGI_FORMAT_R8_UINT])), None);
+        // A state each: the masked one alone.
+        let mut each = D3D12_BLEND_DESC { IndependentBlendEnable: true.into(), RenderTarget: [b.RenderTarget[0]; 8], ..b };
+        each.RenderTarget[0].RenderTargetWriteMask = 15;
+        let out = with_masks_held(&each, &all).expect("the second");
+        assert_eq!((out.RenderTarget[0], out.RenderTarget[1]), (each.RenderTarget[0], HELD));
     }
 
     /// Whatever is changed in a description, another pipeline comes of it.

@@ -97,6 +97,20 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
   v0.7.6 and v0.9.0) and larp-more-better by cuddlyblanket (`v0.8.1`), GPL-3.0-or-later; `docs/credits.md` has the rest.
 - **One thread at a time for an animated object** (`leonida-native-pc` `engine/bones.rs`): Hustler AMD (its development branch, 27 December 2026, GPL-3.0-or-later).
 - **The memory of a card inside a processor** (`leonida-native-pc` `render/card.rs`, `memory_for`): Hustler AMD (`5378dc8`, GPL-3.0-or-later).
+- **A target masked whole that is written with what it holds** (`leonida-native-pc` `render/pipelines.rs`, `HELD`): as in the classic renderer, after Zum0DePapaya's
+  larp#3990 (GPL-3.0-or-later).
+- **64-bit numbers compared by their dwords on AMD's cards** (`leonida_native_shader` `emit/lower.rs`, `Lower::compare64`): as in the classic renderer; whose it is
+  says `docs/credits.md`.
+- **Which Radeons inside a processor go with the RX 7000 cards** (`leonida-native-pc` `render/card.rs`, `goes_with_rx_7000`): Hustler AMD (`60e20d0`, `2705618`,
+  GPL-3.0-or-later).
+- **A second program whose places differ between the lanes on RX 6000 cards** (`leonida_native_shader` `emit/shader.rs`, `LIGHT_AROUND`): vcrpj3v2, by way of
+  RYUKI (GPL-3.0) and Hustler AMD (GPL-3.0-or-later).
+- **Aiming that brings in nothing more** (`leonida-native-pc` `engine/aim.rs`): geanpn, larp-more-better's pull request 120, by way of Golden Hour 0.6.8,
+  RYUKI 3.0 and Hustler AMD (GPL-3.0-or-later).
+- **A search without end in the last job of a view** (`leonida-native-pc` `engine/unheld.rs`): after Fidelity's `heap_events.rs`, by way of Hustler AMD
+  (GPL-3.0-or-later).
+- **The engine's own pictures made while the game loads** (`leonida-native-pc` `render/targets_ahead.rs`): Hustler AMD (GPL-3.0-or-later).
+- **AMD Anti-Lag 2** (`leonida-native-pc` `render/antilag.rs`): Hustler AMD (GPL-3.0-or-later), and AMD's SDK (MIT, its notice is in the file).
 - **A texture that moves before it is filled** (`leonida-native-pc` `render/files_card.rs`): pyrodonkey's Hustler-AMD, by way of Hustler AMD (`2bc16e9`,
   GPL-3.0-or-later).
 - **Plants thrown up in a field drawn one after the other on an RX 7000** (`leonida-native-pc` `render/programs.rs`): Coroq (`020ea0c9`, GPL-3.0-or-later).
@@ -1460,6 +1474,12 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 - From recompdev/tequila (`252087f5`, GPL-3.0-or-later): the bounds of the particles' emitters in the card's memory, and their way back. The switch,
   and that a function which is not as expected leaves things as they were, are ours.
 
+`crates/leonida-native-pc/src/render/cached.rs` (`Piece`), `files_card.rs` (`Sizes`), `transfer.rs` (`Uploads::take`, `put_rows`)
+
+- From Cointoss (`c82124a`, GPL-3.0-or-later): of a block only what somebody was at is copied again; the driver's word on a texture's size is kept; rows in
+  one go, and large uploads made under no lock. The switches are ours, and that a thread says once and not twice that it
+  is done.
+
 `crates/leonida-native-pc/src/engine/jobs.rs` (`by_itself`)
 
 - From Cointoss (`5419661`, GPL-3.0-or-later): workers sleep at once on processors with twelve threads or fewer.
@@ -1468,6 +1488,10 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
 - After Suspect 3.0.1 (DKSus17, `eb76851`, GPL-3.0): settings measured in the game and the player's own as the way back; which Intel processors need
   their microcode corrected.
+
+`../crates/leonida-shader/src/emit/amd.rs` (`GLASS_LEAVES`)
+
+- After VGLALALA's vodka-rdna (#63), by way of Hustler AMD (GPL-3.0-or-later): the glass whose killed pixels leave at the kill. That it is off unless asked for is ours.
 
 `../crates/leonida-gpu/src/ownedslab.rs` (`Heaps`, `Charge`)
 

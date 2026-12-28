@@ -331,6 +331,14 @@ static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// ([`super::set_radeon`]); on later ones that brings the driver down.
 const DECALS_CUT: u64 = 0x3e28_ebd6_128b_d351;
 
+/// The same of the light around, the one program under way when an RX 6800 XT was lost the same way ([`super::light_apart`]).
+const LIGHT_AROUND: u64 = 0x3e7c_51f5_a390_d0f0;
+
+/// Whether the places in the heap of program `hash` differ between the lanes on this card, whatever its code says.
+fn places_differ(hash: u64) -> bool {
+    super::radeon() == Some(super::Radeon::Rdna2) && (hash == DECALS_CUT || hash == LIGHT_AROUND && super::light_apart())
+}
+
 /// See [`VIEW_LIMIT`]: `null_slot` is the last slot of the host's view heap, kept null.
 pub fn set_view_heap_limit(null_slot: u32) {
     VIEW_LIMIT.store(null_slot, std::sync::atomic::Ordering::Relaxed);
@@ -886,7 +894,7 @@ impl Shader {
     ) -> V {
         // (Asked before the index is one for all lanes: `set_radeon`.)
         let nonuniform = nonuniform
-            || !matches!(index, V::Const(_)) && super::radeon() == Some(super::Radeon::Rdna2) && super::by_hash::current_hash() == DECALS_CUT;
+            || !matches!(index, V::Const(_)) && places_differ(super::by_hash::current_hash());
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
@@ -1778,4 +1786,19 @@ pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
     let out = f();
     let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
     (out, all)
+}
+
+#[cfg(test)]
+#[test]
+fn two_programs_places_differ_between_lanes_on_rx_6000_cards() {
+    let on = |card, hash| {
+        super::TEST_RADEON.set(card);
+        let said = places_differ(hash);
+        super::TEST_RADEON.set(None);
+        said
+    };
+    assert!([DECALS_CUT, LIGHT_AROUND].iter().all(|&hash| on(Some(super::Radeon::Rdna2), hash)) && !on(Some(super::Radeon::Rdna2), 1));
+    for card in [None, Some(super::Radeon::Rdna3), Some(super::Radeon::Later)] {
+        assert!([DECALS_CUT, LIGHT_AROUND].iter().all(|&hash| !on(card, hash)), "{card:?}");
+    }
 }

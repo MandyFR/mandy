@@ -1142,7 +1142,7 @@ impl State {
             19 => other(crate::engine::order::line()),
             20 => other(crate::engine::bones::line()),
             21 => other(crate::engine::object_room::line()),
-            22 => other(super::reflex::line()),
+            22 => other(super::reflex::line().or_else(super::antilag::line)),
             23 => other(super::lead::line()),
             24 => other(super::tick::line()),
             25 => other(super::warp::line()),

@@ -368,7 +368,7 @@ static RADEON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0)
 /// * no lane asks its quad whether to go on past a kill ([`translate_built`]): SousaTrashBin;
 /// * what a group's threads hand each other through memory is coherent for all of them (`shader::Shader::coherent_views`): the console
 ///   runs a group on one unit of its card, these cards on two with a cache each;
-/// * one program's places are said to differ between lanes on RX 6000 cards (`shader::Shader::heap_handle`): ka1qux.
+/// * two programs' places are said to differ between lanes on RX 6000 cards (`shader::Shader::heap_handle`): ka1qux; the second: NOTICE.md.
 ///
 /// The programs of an earlier port's own renderer stay as they are, and so do the translations players keep.
 pub fn set_radeon(card: Option<Radeon>) {
@@ -444,6 +444,22 @@ fn bytes_apart() -> bool {
 fn lds_fence() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     intel() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_LDS_FENCE").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_DWORD_COMPARES` (on; `0` off, [`on_by_default`]): on an AMD card 64-bit whole numbers are compared by their dwords, the high ones
+/// first (`lower.rs`, `Lower::compare64`), as the classic renderer does. AMD's compiler puts them in order as if the dwords were swapped where both sides
+/// have one alike: wrong in 124 of 324 cases on an RX 7900 XT and an RX 9070. Every value has the same answer both ways. In [`crate::SWITCHES`]. (Origin:
+/// docs/credits.md of the classic renderer.)
+fn dword_compares() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    radeon().is_some() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_DWORD_COMPARES").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_LIGHT_APART` (on; `0` off, [`on_by_default`]): on an RX 6000 card the light around, too, says of its places in the heap that
+/// they differ between the lanes (`shader.rs`, `LIGHT_AROUND`). In [`crate::SWITCHES`].
+fn light_apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_LIGHT_APART").ok().as_deref()))
 }
 
 /// `LEONIDA_NATIVE_SHADER_HELPER_AT_ENTRY` (on; `0` off, [`on_by_default`]): on an RX 7000 card the programs of [`HELPERS`] ask once, as they begin,
