@@ -66,6 +66,7 @@ const AUX: &[&str] = &[
     "emit/buffer_tests.rs",
     "emit/cards_tests.rs",
     "emit/fastfp_tests.rs",
+    "emit/packed_tests.rs",
     "emit/host.rs",
     "emit/rect.rs",
     "emit/validator.rs",
@@ -282,7 +283,7 @@ fn core_reaches_scoped_only_at_known_sites() {
     );
     assert_eq!(
         extract_exports("emit/bitcode/pairs.rs"),
-        vec!["fn dx_code", "fn pair_lanes"]
+        vec!["fn pair_lanes"]
     );
     assert_eq!(
         extract_exports("emit/intersect.rs"),
