@@ -1182,6 +1182,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
             engine::shapes::fit(base, w, h)?;
             if engine::budget::wide() {
                 engine::wide_interface::install(base)?;
+                // (What F3 shows stands at the left end of the game's interface, which is the screen's now.)
+                leonida_native_menu::hud::interface_to_the_edges();
                 // (A mod may have its own there. The map works without it.)
                 if let Err(why) = engine::map_cursor::install(base, engine::budget::interface_size(w, h)) {
                     tracing::warn!("{why}");
