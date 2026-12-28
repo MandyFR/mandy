@@ -100,6 +100,8 @@ pub(crate) enum CrashReason {
     /// One of the game's pools was full because Windows gave no memory for it.
     NoMemory,
     UnsupportedGpu,
+    /// 0xC000001D on a processor without what leonida.exe is built for ([`processor_lacks`]).
+    OldProcessor,
     InternalError,
     /// 0xCFFFFFFF: Windows had it closed as a window that did not respond (its cross, or the Task Manager).
     NotResponding,
@@ -110,6 +112,27 @@ pub(crate) enum CrashReason {
 const NOT_RESPONDING: u32 = 0xCFFF_FFFF;
 /// What is said of it after a game of the native engine (`native.not_responding` in the interface).
 const NATIVE_NOT_RESPONDING: &str = "Windows closed the game because it had stopped responding (0xCFFFFFFF). The native engine is still being tried out: send the report, and go back to Classic to play meanwhile.";
+
+/// An instruction the processor does not know.
+const ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
+
+/// The first of what leonida.exe and the game are built for (x86-64-v3) that this processor does not have. Such a PC ends every
+/// start with 0xC000001D, before leonida.exe can say a word; the launcher is built for any processor.
+fn processor_lacks() -> Option<&'static str> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::is_x86_feature_detected as has;
+        let all = [("AVX2", has!("avx2")), ("BMI2", has!("bmi2")), ("FMA", has!("fma")), ("F16C", has!("f16c")), ("LZCNT", has!("lzcnt"))];
+        all.into_iter().find(|(_, there)| !there).map(|(name, _)| name)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    None
+}
+
+/// What 0xC000001D is a sign of, on a processor that `lacks` this.
+fn illegal_instruction(lacks: Option<&str>) -> CrashReason {
+    if lacks.is_some() { CrashReason::OldProcessor } else { CrashReason::Other }
+}
 
 /// Sorts an exit code into a [`CrashReason`], the same way `diagnose_exit_code` words it; a Rust panic wins.
 pub(crate) fn crash_reason(code: Option<i32>, panicked: bool) -> CrashReason {
@@ -122,6 +145,7 @@ pub(crate) fn crash_reason(code: Option<i32>, panicked: bool) -> CrashReason {
         Some(0xE06D_7363) => CrashReason::CppException,
         Some(0xC000_0409) => CrashReason::FailFast,
         Some(78) => CrashReason::UnsupportedGpu,
+        Some(ILLEGAL_INSTRUCTION) => illegal_instruction(processor_lacks()),
         Some(NOT_RESPONDING) => CrashReason::NotResponding,
         _ => CrashReason::Other,
     }
@@ -2642,8 +2666,13 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, vendor: O
         78 => {
             "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which GTA VI requires (RTX 20-series / RX 6000-series or newer). A GTX 1660 starts without it.".into()
         }
+        ILLEGAL_INSTRUCTION if let Some(lacks) = processor_lacks() => old_processor(lacks),
         _ => format!("{} ended with exit code {raw} ({hex:#010x})", kind.label()),
     }
+}
+
+fn old_processor(lacks: &str) -> String {
+    format!("This processor cannot run the game: it has no {lacks}. The game needs AVX2, which Intel Core processors have since 2013 (4th generation) and AMD since Ryzen. No setting changes that.")
 }
 
 /// An unhandled C++ exception (0xE06D7363): thrown by the game or by a graphics
@@ -2804,6 +2833,11 @@ mod tests {
         assert_eq!(r(0xE06D_7363, false), CrashReason::CppException);
         assert_eq!(r(0xC000_0409, false), CrashReason::FailFast);
         assert_eq!(r(78, false), CrashReason::UnsupportedGpu);
+        assert_eq!(illegal_instruction(Some("AVX2")), CrashReason::OldProcessor);
+        assert_eq!(illegal_instruction(None), CrashReason::Other);
+        assert_eq!(r(0xC000_001D, false), illegal_instruction(processor_lacks()));
+        assert_eq!(serde_json::to_value(CrashReason::OldProcessor).unwrap(), "old_processor");
+        assert!(old_processor("AVX2").contains("no AVX2"));
         assert_eq!(r(0xC000_0409, true), CrashReason::InternalError);
         assert_eq!(r(0x8000_0003, false), CrashReason::Other);
         assert_eq!(r(0xCFFF_FFFF, false), CrashReason::NotResponding);
