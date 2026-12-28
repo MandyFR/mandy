@@ -53,6 +53,8 @@ use crate::title::get;
 
 /// A piece of the tables' buffer a recorder writes words and constants to.
 const PIECE: u64 = 64 << 10;
+/// The most entries of a table whose words fit into one.
+const MOST_WORDS: u32 = (PIECE / 4) as u32;
 /// Zeros that stand for constants and raw bytes nobody bound.
 const NOTHING: u64 = 1 << 20;
 /// No slot, no place, no value.
@@ -667,6 +669,8 @@ pub(crate) struct Recorder {
     last_view: Option<(u64, BufferView)>,
     /// Words gathered for a table before they are copied into the tables' buffer.
     word_scratch: Vec<u32>,
+    /// A table of the call that is being recorded is longer than [`MOST_WORDS`]: the call is left out.
+    too_long: bool,
 }
 
 /// Reads a `T` of the context.
@@ -736,6 +740,7 @@ impl Recorder {
             skin: None,
             last_view: None,
             word_scratch: Vec::new(),
+            too_long: false,
         })
     }
 
@@ -1812,7 +1817,7 @@ impl Recorder {
             // SAFETY: the caller's.
             unsafe { self.stage(list, pipe, n, &roots, plan, stage_no as u32, stage, quad) };
         }
-        true
+        !std::mem::take(&mut self.too_long)
     }
 
     #[inline]
@@ -2160,7 +2165,7 @@ impl Recorder {
         slot
     }
 
-    /// Room in the tables' buffer: its place there and where to write.
+    /// Room in the tables' buffer: its place there and where to write. No more than a [`PIECE`]: behind it is another recorder's ([`Self::words`] looks).
     fn room(&mut self, bytes: u64, align: u64) -> (u64, *mut u32) {
         debug_assert!(bytes <= PIECE);
         let mut at = self.piece.1.next_multiple_of(align);
@@ -2214,6 +2219,12 @@ impl Recorder {
             } else {
                 self.tables[n][i].cells.len() as u32
             };
+            // (The layout has the number in 16 bits, four times what there is room for.)
+            if count > MOST_WORDS {
+                r.why_of("a table of views too long to be written down; what wants it is left out", || format!("{count} entries, {MOST_WORDS} at the most"));
+                self.too_long = true;
+                return 0;
+            }
             // (Looked up first: a view made on the way takes room of the ring, not of the words.)
             let mut words = std::mem::take(&mut self.word_scratch);
             words.clear();

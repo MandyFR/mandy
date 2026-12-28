@@ -809,6 +809,40 @@ fn a_plain_table_word_reuses_the_cell_view_and_rejects_a_stale_one() {
     assert_eq!(d.r.views.transient_count(), before + 1, "a stale view is not reused");
 }
 
+/// A table of as many entries as fit into a piece is written there; the call that wants a longer one is left out, and the next one runs again.
+#[test]
+fn a_table_longer_than_its_room_is_refused() {
+    let code = format!("{FINDS} cbuffer W : register(b0) {{ uint4 w[1]; }}; RWByteAddressBuffer o : register(u4, space1); [numthreads(1, 1, 1)] void main() {{ o.Store(0, entry(w[0].x, 0) + 1); }}");
+    let Some(code) = compiled("cs_6_6", &code) else { return };
+    let data = Data { stage: COMPUTE, words: vec![[0, u32::from(TABLE_A), TABLE, 0]], roots: [vec![], vec![252, 253], vec![ROOT_UAV]], ..Data::default() }.written();
+    let object = Object { programs: vec![(5, 0xc0de)], parts: vec![] };
+    let Some(mut d) = Desk::new("too-long", &[(0xc0de, 3, 0, data, code)], &[object]) else { return };
+    let program = d.m.take(0x130);
+    put(program + 0x108, [0xffu8, 0xff, TABLE_A, 0xff]);
+    put(program + 0x112, [ROOT_UAV, 1]);
+    put(program + 0x120, 1usize);
+    d.set(at::PROGRAM, program);
+    d.set(Pipe::Compute.values().3, RESULTS);
+    let mut ran = |entries: u16| {
+        let layout = d.layout(entries, &[], &[], &[]);
+        put(program + 0xe8 + 16, layout);
+        d.raise(engine::table_bits(2));
+        d.write(RESULTS, &[0]);
+        // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+        unsafe { d.rec.dispatch([1, 1, 1], None) };
+        assert!(d.rec.piece.1 <= PIECE);
+        (d.results(1)[0] != 0, d.count(|c| &c.left_out), d.r.whys.lock().unwrap().values().sum::<u64>())
+    };
+    assert_eq!(ran(3), (true, 0, 0));
+    assert_eq!(ran(MOST_WORDS as u16), (true, 0, 0));
+    assert_eq!(ran(MOST_WORDS as u16 + 1), (false, 1, 1));
+    assert_eq!(ran(u16::MAX), (false, 2, 2));
+    assert_eq!(ran(4), (true, 2, 2));
+    d.rec.segment();
+    let said = d.gpu.complaints();
+    assert!(said.is_empty(), "{said:?}");
+}
+
 const PLACES: &str = "
     cbuffer W : register(b0) { uint4 w[1]; };
     struct I { float2 at : POSITION; float4 colour : COLOR; };
