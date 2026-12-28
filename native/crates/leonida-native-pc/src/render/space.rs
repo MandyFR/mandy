@@ -2413,7 +2413,8 @@ mod tests {
         assert_eq!(space.known_bytes(start + 1, 3 * GRANULE - 1), None);
         space.back(start + GRANULE, 1).expect("middle granule");
         assert!(space.backed(start + GRANULE, 0));
-        assert!(space.known_bytes(start + 1, 3 * GRANULE - 1).is_some());
+        assert!(space.backed(start, 3 * GRANULE));
+        assert_eq!(space.known_bytes(start + 1, 3 * GRANULE - 1), None, "known without a look are the arena's alone");
         space.back(seam, 1).expect("next window");
         assert!(space.backed(seam, 1));
         assert!(!space.backed(start, 3 * GRANULE + 1));
