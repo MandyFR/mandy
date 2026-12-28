@@ -1,0 +1,209 @@
+{
+  "version": "2.2.3",
+  "texts": {
+    "en": {
+      "title": "Native goes on, fewer crashes",
+      "lead": "The first start may prepare part of the shaders again, once only.",
+      "items": [
+        {
+          "name": "Native engine",
+          "text": "Frame generation, and a lot of work against stutters and memory use. Still experimental"
+        },
+        {
+          "name": "Antivirus",
+          "text": "Bitdefender took one of our files by mistake. It is made another way now, and the launcher tells you if a file is missing"
+        },
+        {
+          "name": "Fewer crashes",
+          "text": "In the city, in missions, at the start, and in Native after choosing the hurricane"
+        },
+        {
+          "name": "Picture",
+          "text": "No more dark boxes under street lamps at night, and full reflections without stripes at 4K on NVIDIA"
+        },
+        {
+          "name": "Online",
+          "text": "As a guest, people stay on their feet, cars stop without jerks, and shops work"
+        },
+        {
+          "name": "Your reports",
+          "text": "You can write back to our answer"
+        },
+        {
+          "name": "Also new",
+          "text": "VSync, and the Benchmark page can measure Native"
+        }
+      ]
+    },
+    "fr": {
+      "title": "Le Natif avance, moins de plantages",
+      "lead": "Le premier démarrage peut préparer de nouveau une partie des shaders, une seule fois.",
+      "items": [
+        {
+          "name": "Moteur natif",
+          "text": "Génération d’images, et beaucoup de travail contre les saccades et la mémoire prise. Encore expérimental"
+        },
+        {
+          "name": "Antivirus",
+          "text": "Bitdefender prenait un de nos fichiers par erreur. Il est fait autrement, et le launcher te dit si un fichier manque"
+        },
+        {
+          "name": "Moins de plantages",
+          "text": "En ville, en mission, au démarrage, et dans le Natif après avoir choisi l’ouragan"
+        },
+        {
+          "name": "Image",
+          "text": "Plus de carrés sombres sous les lampadaires la nuit, ni de rayures dans les reflets complets en 4K sur NVIDIA"
+        },
+        {
+          "name": "En ligne",
+          "text": "Chez un ami, les passants restent debout, les voitures s’arrêtent sans à-coups et les magasins marchent"
+        },
+        {
+          "name": "Tes rapports",
+          "text": "Tu peux répondre à notre réponse"
+        },
+        {
+          "name": "Et aussi",
+          "text": "La VSync, et la page Benchmark peut mesurer le Natif"
+        }
+      ]
+    },
+    "de": {
+      "title": "Native geht weiter, weniger Abstürze",
+      "lead": "Der erste Start bereitet vielleicht einen Teil der Shader neu vor, nur einmal.",
+      "items": [
+        {
+          "name": "Native Engine",
+          "text": "Bildgenerierung und viel Arbeit gegen Ruckler und Speicherverbrauch. Noch experimentell"
+        },
+        {
+          "name": "Virenscanner",
+          "text": "Bitdefender hielt eine unserer Dateien fälschlich für gefährlich. Sie ist nun anders gebaut, und der Launcher meldet fehlende Dateien"
+        },
+        {
+          "name": "Weniger Abstürze",
+          "text": "In der Stadt, in Missionen, beim Start und in Native nach der Wahl des Hurrikans"
+        },
+        {
+          "name": "Bild",
+          "text": "Keine dunklen Kästen mehr unter Straßenlampen, volle Spiegelungen ohne Streifen in 4K auf NVIDIA"
+        },
+        {
+          "name": "Online",
+          "text": "Als Gast bleiben Passanten stehen, Autos halten ohne Ruckeln, und Läden funktionieren"
+        },
+        {
+          "name": "Deine Berichte",
+          "text": "Du kannst auf unsere Antwort antworten"
+        },
+        {
+          "name": "Außerdem",
+          "text": "VSync, und die Benchmark-Seite kann Native messen"
+        }
+      ]
+    },
+    "es": {
+      "title": "El nativo avanza, menos cierres",
+      "lead": "El primer inicio puede volver a preparar parte de los shaders, una sola vez.",
+      "items": [
+        {
+          "name": "Motor nativo",
+          "text": "Generación de fotogramas y mucho trabajo contra los tirones y el uso de memoria. Aún experimental"
+        },
+        {
+          "name": "Antivirus",
+          "text": "Bitdefender retiraba por error uno de nuestros archivos. Ahora se hace de otra forma, y el launcher avisa si falta un archivo"
+        },
+        {
+          "name": "Menos cierres",
+          "text": "En la ciudad, en misiones, al iniciar, y en el nativo tras elegir el huracán"
+        },
+        {
+          "name": "Imagen",
+          "text": "Sin recuadros oscuros bajo las farolas de noche, y reflejos completos sin rayas en 4K con NVIDIA"
+        },
+        {
+          "name": "En línea",
+          "text": "Como invitado, la gente sigue de pie, los coches paran sin tirones y las tiendas funcionan"
+        },
+        {
+          "name": "Tus informes",
+          "text": "Puedes contestar a nuestra respuesta"
+        },
+        {
+          "name": "Además",
+          "text": "VSync, y la página Benchmark puede medir el nativo"
+        }
+      ]
+    },
+    "pt": {
+      "title": "O nativo avança, menos travamentos",
+      "lead": "A primeira abertura pode preparar parte dos shaders de novo, uma vez só.",
+      "items": [
+        {
+          "name": "Motor nativo",
+          "text": "Geração de quadros e muito trabalho contra engasgos e uso de memória. Ainda experimental"
+        },
+        {
+          "name": "Antivírus",
+          "text": "O Bitdefender retirava por engano um dos nossos arquivos. Agora ele é feito de outro jeito, e o launcher avisa se faltar um arquivo"
+        },
+        {
+          "name": "Menos travamentos",
+          "text": "Na cidade, em missões, ao abrir, e no nativo depois de escolher o furacão"
+        },
+        {
+          "name": "Imagem",
+          "text": "Sem quadrados escuros sob os postes à noite, e reflexos completos sem listras em 4K na NVIDIA"
+        },
+        {
+          "name": "Online",
+          "text": "Como convidado, as pessoas ficam de pé, os carros param sem trancos e as lojas funcionam"
+        },
+        {
+          "name": "Seus relatórios",
+          "text": "Você pode responder à nossa resposta"
+        },
+        {
+          "name": "E também",
+          "text": "VSync, e a página Benchmark pode medir o nativo"
+        }
+      ]
+    },
+    "ru": {
+      "title": "Нативный движок и меньше вылетов",
+      "lead": "Первый запуск может один раз заново подготовить часть шейдеров.",
+      "items": [
+        {
+          "name": "Нативный движок",
+          "text": "Генерация кадров и много работы против рывков и расхода памяти. Всё ещё экспериментальный"
+        },
+        {
+          "name": "Антивирус",
+          "text": "Bitdefender по ошибке забирал один наш файл. Теперь он собран иначе, а лаунчер скажет, если файла нет"
+        },
+        {
+          "name": "Меньше вылетов",
+          "text": "В городе, в миссиях, при запуске и в нативном движке после выбора урагана"
+        },
+        {
+          "name": "Картинка",
+          "text": "Нет тёмных квадратов под фонарями ночью и полос в полных отражениях в 4K на NVIDIA"
+        },
+        {
+          "name": "Онлайн",
+          "text": "В гостях люди стоят на ногах, машины тормозят без рывков, магазины работают"
+        },
+        {
+          "name": "Твои отчёты",
+          "text": "Теперь можно ответить на наш ответ"
+        },
+        {
+          "name": "А ещё",
+          "text": "VSync, а страница Benchmark измеряет и нативный движок"
+        }
+      ]
+    }
+  }
+}

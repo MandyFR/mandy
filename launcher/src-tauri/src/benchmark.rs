@@ -426,7 +426,7 @@ mod tests {
 /// The native engine is measured only once it has made what it needs on this PC: VIrage waits a minute and a half for the
 /// game, and what is made takes longer.
 fn ensure_native_ready(there: bool, state: PrepareState) -> Result<()> {
-    ensure!(there, "The native engine's files are not beside leonida.exe. Choose the Classic engine in Settings, or update Mandy");
+    ensure!(there, "The native engine's files are not beside leonida.exe. Choose the Stable engine in Settings, or update Mandy");
     ensure!(
         state == PrepareState::Prepared,
         "The native engine has not prepared itself on this PC yet. Start the game with it once, then run the benchmark"
