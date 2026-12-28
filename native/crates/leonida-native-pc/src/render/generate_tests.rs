@@ -98,11 +98,14 @@ fn what_is_asked_for_is_what_the_card_offers_at_the_most() {
 
 #[test]
 fn whoever_can_does_it_unless_one_is_named() {
-    let who = |number| [[true; 4], [true, false, true, true], [false, true, true, false], [false, false, true, false], [false; 4]].map(|can| chosen(number, can));
+    let who = |number| [[true; 4], [true, false, true, true], [false, true, true, false], [false, false, true, false], [false; 4]].map(|can| chosen(number, can, false));
     use Generator::{Ditto, Dlss, Fsr, Mvfg};
     assert_eq!(who(0), [Dlss, Dlss, Fsr, Mvfg, Dlss]);
     assert_eq!((who(1), who(2), who(3)), ([Dlss; 5], [Fsr; 5], [Mvfg; 5]));
     assert_eq!((who(5), who(4)), ([Generator::Xefg; 5], [Ditto; 5]));
+    // On a Mac DLSS is Apple's, some of whose pictures have a black band (docs/macos.md): only if it is asked for.
+    let mac = |number| [[true; 4], [true, false, true, true], [true, false, false, false], [false; 4]].map(|can| chosen(number, can, true));
+    assert_eq!((mac(0), mac(1)), ([Mvfg, Mvfg, Dlss, Dlss], [Dlss; 4]));
 }
 
 #[test]
