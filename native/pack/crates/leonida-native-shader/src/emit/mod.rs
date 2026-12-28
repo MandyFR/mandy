@@ -424,6 +424,14 @@ fn no_live_quads() -> bool {
     intel() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_NO_LIVE_QUADS").ok().as_deref()))
 }
 
+/// `LEONIDA_NATIVE_SHADER_BYTES_APART` (on; `0` off, [`on_by_default`]): on an Intel card a `v_perm_b32` that puts bytes together from more than one
+/// distance, a swap of a word's bytes among them, takes each by itself (`lower/perm.rs`, `bytes_apart`). Intel's compiler knows a byte swap in the
+/// shifts and masks of the whole word, and made a wrong one of it on the B series, the low byte twice. In [`crate::SWITCHES`]. (Origin: NOTICE.md.)
+fn bytes_apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    intel() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_BYTES_APART").ok().as_deref()))
+}
+
 thread_local! {
     /// See [`without_lean`].
     static PLAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

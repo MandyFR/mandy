@@ -138,3 +138,45 @@ fn killed_lanes_do_not_ask_their_quad_on_an_intel_card() {
     let (last, discard) = (ops.iter().rposition(|o| o.contains("quad")), ops.iter().position(|o| o.contains("discard")));
     assert!(last.is_some() && last < discard, "{ops:#?}");
 }
+
+/// Bytes from several distances are taken one by one on an Intel card, and give the console's word; what moves by one distance, or repeats a sign,
+/// is made as for every other card.
+#[cfg(windows)]
+#[test]
+fn bytes_put_together_apart_give_the_same_word() {
+    use super::buffer_tests::gpu::{build_valu_cs, run_cases};
+    let model = |a: u32, b: u32, sel: u32| {
+        (0..4).fold(0, |sum, i| {
+            let byte = match sel >> (8 * i) & 0xff {
+                pick @ 0..=3 => b >> (8 * pick) & 0xff,
+                pick @ 4..=7 => a >> (8 * (pick - 4)) & 0xff,
+                12 => 0,
+                13.. => 0xff,
+                sign => 0xff * ([b, a][(sign as usize - 8) / 2] >> [15, 31][sign as usize % 2] & 1),
+            };
+            sum | byte << (8 * i)
+        })
+    };
+    let cases = [[0x8142_a3c4, 0x1526_f7e8, 0, 0], [0, u32::MAX, 0, 0], [0x0102_0304, 0x7f80_ff00, 0, 0]];
+    for (sel, apart) in [
+        (0x0001_0203, 4), // the bytes of src1 the other way round
+        (0x0405_0607, 4),
+        (0x0504_0706, 4),
+        (0x0c02_0406, 3),
+        (0x0d0c_0301, 2),
+        (0x0605_0201, 4),
+        (0x0c06_0504, 0), // one distance
+        (0x0302_0100, 0),
+        (0x0908_0100, 0), // signs
+    ] {
+        // v_perm_b32 v0, v1, v2, sel
+        let body = [0xd744_0000, 0xff << 18 | 258 << 9 | 257, sel];
+        let build = |intel| on(intel, None, || shader::recording(|| build_valu_cs(&body)));
+        let ((shader, ops), (plain, plain_ops)) = (build(true), build(false));
+        assert_eq!((count(&ops, "tertiary.i32"), count(&plain_ops, "tertiary.i32")), (apart, 0), "{sel:#010x}");
+        assert_eq!(apart == 0, shader.dxil == plain.dxil, "{sel:#010x}: another program, or the same");
+        run_cases(&shader, &cases, |backend, case, got| {
+            assert_eq!(got, model(case[0], case[1], sel), "{backend}: {sel:#010x} of {case:x?}");
+        });
+    }
+}

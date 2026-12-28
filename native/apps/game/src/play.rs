@@ -36,6 +36,7 @@ const PACK_IS: u32 = 3;
 /// reads the switches itself; a pack made with one off is another pack ([`without`]).
 const SPARED: &[(&str, &str, &str)] = &[
     ("intel-", "LEONIDA_NATIVE_SHADER_NO_LIVE_QUADS", "-quads"),
+    ("intel-", "LEONIDA_NATIVE_SHADER_BYTES_APART", "-bytes"),
 ];
 /// In front of what the launcher shows of a start that takes minutes: `@progress <shaders | pipelines> <done> <of so many> <seconds left>`, the one
 /// form it reads. Its own process says so with this variable.
