@@ -189,6 +189,25 @@ impl Side {
     }
 }
 
+/// Says once for each pair that texels go bit for bit into a texture whose format reads them as other numbers (a picture gets wrong colours that way,
+/// where the engine did not mean it).
+fn other_numbers(to: &Tex, from: &Tex) {
+    static SAID: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+    let pair = (to.format, from.format);
+    if family(pair.0) == family(pair.1) || compressed(pair.0) || compressed(pair.1) || to.depth() || from.depth() {
+        return;
+    }
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.len() < 32 && !said.contains(&pair) {
+        said.push(pair);
+        let (a, b) = (&to.title, &from.title);
+        tracing::info!(
+            "PC renderer: a copy bit for bit into another format: {} by {} of format {} <- {} by {} of format {}",
+            a.width, a.height, pair.0, b.width, b.height, pair.1
+        );
+    }
+}
+
 /// Levels, slices and planes an engine's subresource number (all ones: everything) names of a texture of a shape: the first and how many.
 fn parts(n: u32, [mips, slices, planes]: [u32; 3]) -> [[u32; 2]; 3] {
     if n == u32::MAX { [[0, mips], [0, slices], [0, planes]] } else { [[n % mips, 1], [n / mips % slices, 1], [n / (mips * slices) % planes, 1]] }
@@ -277,8 +296,11 @@ impl Recorder {
             }
             self.worked = true;
             r.counts.clears.fetch_add(1, Relaxed);
-            let to: Vec<String> = self.bound.iter().map(|b| b.says()).collect();
-            self.note(|| format!("clear targets {targets_of:b} depth {depth} stencil {stencil} TO [{}]", to.join(" ")));
+            // (Texts for every target of every clear, and as a rule nobody reads them.)
+            if listing::on() {
+                let to: Vec<String> = self.bound.iter().map(|b| b.says()).collect();
+                self.note(|| format!("clear targets {targets_of:b} depth {depth} stencil {stencil} TO [{}]", to.join(" ")));
+            }
         }
     }
 
@@ -389,7 +411,7 @@ impl Recorder {
         // SAFETY: as above.
         unsafe { self.barriers() };
         written.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
-        self.mark(clock::COPIES, || "rows for the title's processor".into());
+        self.mark(clock::ROWS, || "rows for the title's processor".into());
         let list = self.list();
         self.tracker.emit(&list);
         for t in &written {
@@ -618,6 +640,9 @@ impl Recorder {
                         spots.push((a, b));
                     }
                 }
+            }
+            if let (Side::Ours(a), Side::Ours(b)) = (&to_side, &from_side) {
+                other_numbers(a, b);
             }
             // (Depth and textures of several samples are copied whole.)
             let whole_only = [&to_side, &from_side].iter().any(|s| matches!(s, Side::Ours(t) if t.depth() || t.title.samples > 1));

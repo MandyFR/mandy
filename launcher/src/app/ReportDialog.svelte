@@ -3,7 +3,8 @@
   import { formatAgo } from '../lib/i18n/format'
   import { t } from '../lib/i18n/index.svelte'
   import { useStores } from '../lib/state/context'
-  import { MAX_SAID, pieces, reportText } from '../lib/state/report'
+  import type { MyReport } from '../lib/backend/types'
+  import { canWriteBack, MAX_SAID, pieces, reportText } from '../lib/state/report'
   import Button from '../lib/ui/Button.svelte'
   import { modal } from '../lib/ui/modal'
   import Segmented from '../lib/ui/Segmented.svelte'
@@ -39,7 +40,43 @@
   const preview = $derived(report.report ? reportText(report.report, report.said) : '')
   const fileName = $derived(report.saved?.split(/[\\/]/).pop() ?? '')
 
-  const close = () => report.close()
+  /** The report whose answer the player writes back to, their words, and how the last press of Send went. */
+  let answering = $state<number | null>(null)
+  let words = $state('')
+  let writing = $state(false)
+  let wentWrong = $state<keyof typeof BACKS | null>(null)
+  const BACKS = {
+    many: 'report.several',
+    late: 'report.back.late',
+    failed: 'report.not_sent',
+    error: 'report.not_sent',
+    development: 'report.development',
+  } as const
+
+  async function answer(one: MyReport): Promise<void> {
+    if (answering !== one.number) words = ''
+    answering = one.number
+    wentWrong = null
+    await tick()
+    card?.querySelector<HTMLElement>('#report-back')?.focus()
+  }
+
+  async function writeBack(one: MyReport): Promise<void> {
+    writing = true
+    const went = await report.writeBack(one, words)
+    writing = false
+    wentWrong = went === 'sent' ? null : went
+    if (went === 'sent' || went === 'late') {
+      answering = null
+      words = ''
+    }
+    await tick()
+    card?.querySelector<HTMLElement>(answering === null ? '.btn.primary' : '#report-back')?.focus()
+  }
+
+  const close = () => {
+    if (!writing) report.close()
+  }
 
   let card: HTMLElement | undefined
   /** A greyed button loses the focus: the one that comes next has it once it is known how it went. */
@@ -94,6 +131,25 @@
                     </code>{:else}{piece.text}{/if}
                 {/each}
               </p>
+              {#if one.back}
+                <p class="back"><b>{t('report.back.you')}</b> {one.back}</p>
+              {:else if canWriteBack(one) && answering === one.number}
+                <label class="line" for="report-back">{t('report.back.words')}</label>
+                <textarea id="report-back" rows="3" maxlength={MAX_SAID} disabled={writing} bind:value={words}
+                ></textarea>
+                <p class="where">{t('report.back.where')}</p>
+                <div class="write">
+                  <Button variant="ghost" small disabled={writing || !words.trim()} onclick={() => writeBack(one)}>
+                    {t(writing ? 'report.sending' : 'report.send')}
+                  </Button>
+                </div>
+              {:else if canWriteBack(one)}
+                <div class="write">
+                  <Button variant="ghost" small disabled={writing} onclick={() => answer(one)}>
+                    {t('report.back')}
+                  </Button>
+                </div>
+              {/if}
             {/if}
           </li>
         {/each}
@@ -126,7 +182,7 @@
     <!-- Always there, so that a screen reader says what comes in it. -->
     <div class="said" role="status">
       {#if mine}
-        <!-- What is said of the new one is beside it. -->
+        {#if wentWrong}<p class="bad">{t(BACKS[wentWrong])}</p>{/if}
       {:else if report.sending}
         <p>{t('report.sending')}</p>
       {:else if sent}
@@ -313,6 +369,21 @@
     line-height: 1.5;
     white-space: pre-wrap;
     user-select: text;
+  }
+  .back {
+    margin-top: 8px;
+    font-size: var(--fs-control);
+    color: var(--mute);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .where {
+    margin-top: 6px;
+    font-size: var(--fs-small);
+    color: var(--sub);
+  }
+  .write {
+    margin-top: 8px;
   }
   .answer.news {
     box-shadow: inset 2px 0 0 var(--accent);

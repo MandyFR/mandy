@@ -19,6 +19,19 @@ pub(super) mod place {
     /// Where the engine asks for memory it cannot do without: it stops itself when there is none.
     pub(crate) const INSISTED: usize = 0x56A_BF96;
     pub(crate) const INSISTED_CALL: [u8; 5] = [0xE8, 0x95, 0x92, 0x9C, 0xFA];
+    /// The one function that says how many materials of what rays may hit fit in a frame. Tables are made and filled by what it says. This is its
+    /// answer for the smaller console, half of the other's.
+    pub(crate) const MATERIALS_FIT: usize = 0x4EE_01C7;
+    pub(crate) const MATERIALS_FIT_SMALL: [u8; 5] = [0xB8, 0x00, 0x20, 0x00, 0x00];
+    pub(crate) const MATERIALS_FIT_LARGE: [u8; 5] = [0xB8, 0x00, 0x40, 0x00, 0x00];
+    /// Of this frame: how many there are (16 bits), how many structures of files are new and how many may be, and the bytes of the engine's own.
+    pub(crate) const MATERIALS_USED: usize = 0x840_D918;
+    pub(crate) const FILES_NEW: usize = 0x840_D8E8;
+    pub(crate) const FILES_NEW_MOST: usize = 0x840_D908;
+    pub(crate) const BYTES_COUNTED: usize = 0x840_DB10;
+    /// The most of those bytes, and how many of them wait to be given back.
+    pub(crate) const BYTES_MOST: usize = 0x842_07F0;
+    pub(crate) const BYTES_GOING: usize = 0x842_0800;
 }
 
 slots! { O_MEMORY O_MEMORY_BACK O_FILE O_GONE O_STRETCH }
@@ -37,10 +50,7 @@ fn put<T>(at: usize, value: T) {
 extern "system" fn memory(bytes: u64, of_heap: u8) -> u64 {
     let Some(s) = STATE.get() else { return 0 };
     let rays = &s.r.rays;
-    // (With ray tracing off a structure is as big as nothing.)
-    if bytes == 0 && !rays.on() {
-        return 0;
-    }
+    let Some(bytes) = rays.room_for(bytes, of_heap != 0) else { return 0 };
     if of_heap != 0 {
         let at = if STRETCH.get() { rays.take_stretch(bytes) } else { rays.take(bytes) };
         return at.unwrap_or_else(|| {
@@ -111,7 +121,10 @@ extern "system" fn of_file(
 /// Structures nobody uses any more are given back, list by list.
 extern "system" fn gone(list: u32) {
     // SAFETY: the engine's own call, before it empties the list.
-    listening("structures' end", |s| unsafe { s.gone(list) });
+    listening("structures' end", |s| unsafe {
+        s.how_full();
+        s.gone(list);
+    });
     original!(O_GONE, fn(u32) -> (), list);
 }
 
@@ -162,6 +175,24 @@ impl State {
             if at.is_none() {
                 put(entry + 0x18, 0u64);
             }
+        }
+    }
+
+    /// How much of what the engine keeps for rays the frame took. What finds no room is left out of the frame, and its structure is given back: over
+    /// a limit things come and go from frame to frame.
+    ///
+    /// # Safety
+    /// The engine's variables.
+    unsafe fn how_full(&self) {
+        // SAFETY: the caller's.
+        unsafe {
+            let at = |place: usize| self.base + place;
+            let most = get::<u64>(at(place::BYTES_MOST)).saturating_sub(get(at(place::BYTES_GOING)));
+            self.r.rays.full(
+                u64::from(get::<u16>(at(place::MATERIALS_USED))),
+                [get::<u32>(at(place::FILES_NEW)), get::<u32>(at(place::FILES_NEW_MOST))].map(u64::from),
+                [get::<u64>(at(place::BYTES_COUNTED)), most],
+            );
         }
     }
 
@@ -253,6 +284,8 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         leonida_native_loader::patch(base + place::SIZES, &was, &(sizes as *const () as usize).to_le_bytes()).map_err(|e| format!("the import of a structure's sizes: {e}"))?;
         leonida_native_loader::call_site(base + place::INSISTED, &place::INSISTED_CALL, insisted as *const () as usize)
             .map_err(|e| format!("the memory the engine insists on: {e}"))?;
+        leonida_native_loader::patch(base + place::MATERIALS_FIT, &place::MATERIALS_FIT_SMALL, &place::MATERIALS_FIT_LARGE)
+            .map_err(|e| format!("how many materials rays may hit: {e}"))?;
         leonida_native_loader::call_site(base + place::BYTES_COPIED, &place::BYTES_COPIED_CALL, bytes_copied as *const () as usize)
             .map_err(|e| format!("the copy of a file's structure: {e}"))
     }

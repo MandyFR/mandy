@@ -511,6 +511,84 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
 }
 
+/// The program whose dispatches are held to the clamp's limits on every card, direct ones ([`cap_direct`]) and
+/// indirect ones ([`bound_capped`]): `ptfx_CS_PreRenderViewportSprite`, the screen's particles. In a GPL-3.0-or-later
+/// port two cards were lost in it during explosions, once behind each kind of dispatch: its record is not one with a
+/// bound that was read ([`Bound::Unread`]).
+const CAPPED: &str = "186de5778eb555c8";
+
+/// Whether the dispatches of the program `hash` are held to the clamp's limits (asked once a pipeline:
+/// `HostPipeline::capped`).
+pub(crate) fn capped(hash: &str) -> bool {
+    hash.eq_ignore_ascii_case(CAPPED)
+}
+
+/// The most groups of one dispatch, as the clamp has it (`GROUPS` in its source); one of more runs empty.
+const MOST_GROUPS: u64 = 1 << 20;
+
+/// What the clamp makes of one record, for a direct dispatch of [`CAPPED`]: at most [`PART`] groups an axis, and none
+/// at all past [`MOST_GROUPS`].
+pub(crate) fn cap_direct(groups: [u32; 3]) -> [u32; 3] {
+    let groups = groups.map(|n| n.min(PART));
+    // (Three axes of 16 bits each: the product fits.)
+    let all: u64 = groups.into_iter().map(u64::from).product();
+    if all > MOST_GROUPS { [0; 3] } else { groups }
+}
+
+/// The one record at `src` of [`CAPPED`], clamped into a place of the list's scratch memory: as [`bound_split`], not in
+/// parts.
+pub(crate) fn bound_capped(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
+    let spec = (2, 12, 1);
+    validate_layout(spec, src.1, None)?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(PART_BYTES)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, 0).then_some((dst, at))
+}
+
+/// The records of an indirect call of the title's, of the kind, the stride and the most records in `spec`, with its
+/// `count` of them if it gives one, clamped into a place of the list's scratch memory: they lie there as the title's do in
+/// its own. For a call whose numbers may be old memory (`crate::unwritten`).
+pub(crate) fn bound_call(
+    list: &HostList,
+    spec: (u32, u32, u32),
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+) -> Option<(ID3D12Resource, u64)> {
+    let bytes = validate_layout(spec, src.1, count.map(|(_, at)| at))?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (dst, at) = list.indirect_slot(bytes)?;
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
+}
+
+/// `LEONIDA_MESH_RECORDS_BOUND=1`: the title's mesh records are held to the clamp's limits ahead of the execution. To find out
+/// whether an RTX 50 stops for one: those stop in the pass that draws the world's objects by such records, and one that
+/// nothing wrote asks for more groups than a card may be given. Off everywhere: a clamp and its barrier for each draw took an
+/// RTX 4070 from 37 frames a second to 11.
+pub(crate) fn mesh_records_bound() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on("LEONIDA_MESH_RECORDS_BOUND");
+        if on {
+            tracing::info!("the title's mesh records are held to what a card may be given, and the game is much slower (LEONIDA_MESH_RECORDS_BOUND)");
+        }
+        on
+    })
+}
+
+/// `records` mesh records at `src`, `stride` bytes apart and as many as `count` says of them, clamped into a place of the
+/// list's scratch memory. `None`: not, and they are executed where they are.
+pub(crate) fn bound_mesh(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (stride, records): (u32, u32),
+) -> Option<(ID3D12Resource, u64)> {
+    if records == 0 {
+        return None;
+    }
+    bound_call(list, (10, stride, records), src, count)
+}
+
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
 /// The check of a record executed as made ([`record_check`]).
@@ -1008,6 +1086,28 @@ mod parts_tests {
         assert_eq!(widest(&[]), 0);
     }
 
+    /// In parts it would pass the cap, and a record with a bound that was read would need none.
+    #[test]
+    fn the_capped_program_is_in_no_other_list() {
+        assert!(super::capped(super::CAPPED) && !super::capped("0000000000000000"));
+        assert_eq!(super::bounded(super::CAPPED), Some(super::Bound::Unread));
+    }
+
+    #[test]
+    fn a_direct_dispatch_is_capped_as_the_clamp_caps_a_record() {
+        use super::{MOST_GROUPS, PART, SOURCE, cap_direct};
+        assert!(SOURCE.contains("static const uint GROUPS = 1u << 20;"));
+        assert_eq!(MOST_GROUPS, 1 << 20);
+        for kept in [[0; 3], [1; 3], [PART, 1, 1], [1024, 1024, 1], [0, PART, PART]] {
+            assert_eq!(cap_direct(kept), kept);
+        }
+        assert_eq!(cap_direct([PART + 1, 1, 1]), [PART, 1, 1]);
+        assert_eq!(cap_direct([u32::MAX, 0, 1]), [PART, 0, 1]);
+        for runaway in [[1024, 1024, 2], [1025, 1024, 1], [PART, 17, 1], [u32::MAX; 3]] {
+            assert_eq!(cap_direct(runaway), [0; 3], "{runaway:?}");
+        }
+    }
+
     #[test]
     fn the_programs_run_in_parts_are_in_order_and_not_bounded() {
         assert!(LONG.windows(2).all(|w| w[0].0 < w[1].0));
@@ -1309,6 +1409,20 @@ fn record_passes(c: &Clamp, l: &impl ComputePass, budget: u64, passes: &[Pass]) 
             l.pass_uav(3, dst_gpu);
             l.pass_dispatch(records.div_ceil(64), 1, 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod mesh_bound_tests {
+    use super::validate_layout;
+
+    /// As the title has them: some strides, and counts of none to thousands.
+    #[test]
+    fn the_places_of_mesh_records_are_as_far_apart_as_the_titles() {
+        assert_eq!(validate_layout((10, 12, 1), 4, None), Some(12));
+        assert_eq!(validate_layout((10, 32, 4096), 64, Some(8)), Some(131_072));
+        assert_eq!(validate_layout((10, 8, 1), 0, None), None);
+        assert_eq!(validate_layout((10, 14, 1), 0, None), None);
     }
 }
 

@@ -13,6 +13,9 @@ const KEEPS: &str = "RWTexture2D<float3> o : register(u0, space2);
     [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { o[p] = float3(2, 1, 0.5); }";
 const RESOLVES: &str = "RWTexture2D<uint> o : register(u0, space2); Texture2D<float> depth : register(t0, space2);
     [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { o[p] = depth[p] < 0 ? 1 : 0x12345678; }";
+/// The same as a program of ours has it that takes the depth from the heap by its number: nothing of it is at a register.
+const RESOLVES_BY_NUMBER: &str = "RWTexture2D<uint> o : register(u0, space2);
+    [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { o[p] = 0x12345678; }";
 const MISSES: &str = "RWTexture2D<float3> o : register(u0, space2);
     [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { o[p] = 1; }";
 const AIR: &str = "RWTexture3D<float3> o : register(u0, space2);
@@ -45,16 +48,22 @@ const DEEP: usize = 3;
 const FAR: usize = 4;
 
 impl Room {
-    fn new() -> Option<Room> {
-        let sources = [KEEPS, RESOLVES, MISSES, AIR, NOTHING, SHOWS].map(|s| ("cs_6_0", s)).into_iter().chain([("vs_6_0", PLACES), ("ps_6_0", DRAWS_NOTHING)]);
+    fn new(by_number: bool) -> Option<Room> {
+        let resolves = if by_number { RESOLVES_BY_NUMBER } else { RESOLVES };
+        let sources = [KEEPS, resolves, MISSES, AIR, NOTHING, SHOWS].map(|s| ("cs_6_0", s)).into_iter().chain([("vs_6_0", PLACES), ("ps_6_0", DRAWS_NOTHING)]);
         let code: Vec<_> = sources.map_while(|(profile, s)| compiled(profile, s)).collect();
         let Ok([keeps, resolves, misses, air, nothing, shows, places, draws]) = <[Vec<u8>; 8]>::try_from(code) else { return None };
         let (scene, written) = (u32::from(SCENE), u32::from(WRITTEN));
         let of = |srvs, uavs| Data { srvs, uavs, ..Data::of(COMPUTE) };
+        // (Beside the depth such a program names what it writes, and an entry that comes first and shows no depth.)
+        let depth = |uavs| match by_number {
+            true => Data { slot_views: vec![[scene, 0], [scene, 80], [written, 22]], ..of(vec![], uavs) },
+            false => of(vec![[0, scene, 80, 2]], uavs),
+        };
         let sums = |role| ROLES.iter().find(|r| r.1 == role).unwrap().0;
         let all = [
             (sums(Role::Keeps), of(vec![], vec![[0, written, 2, 2]]), keeps),
-            (sums(Role::Resolves), of(vec![[0, scene, 80, 2]], vec![[0, written, 22, 2]]), resolves),
+            (sums(Role::Resolves), depth(vec![[0, written, 22, 2]]), resolves),
             (sums(Role::Misses), of(vec![], vec![[0, written, 13, 2]]), misses),
             (sums(Role::Air), of(vec![], vec![[0, written, 4, 4]]), air),
             (sums(Role::Measures), of(vec![], vec![]), nothing),
@@ -244,7 +253,7 @@ fn choose(w: Wanted) {
 fn what_rays_would_find_is_estimated() {
     set(Light::Air, None);
     assert_eq!(Wanted::now(), USUAL, "as it is without a choice");
-    let Some(mut room) = Room::new() else { return };
+    let Some(mut room) = Room::new(false) else { return };
     // Off: all is as the engine's programs leave it, but for what rays without a hit reflect.
     choose(Wanted { share: 0.0, ..USUAL });
     (0..5).for_each(|p| room.run(p, 0));
@@ -311,5 +320,16 @@ fn what_rays_would_find_is_estimated() {
     choose(Wanted { mirror: 0.0, share: 0.1, ..USUAL });
     assert!(mirrored(&mut room, 28).iter().all(|p| near(*p, 0x8000_0000)));
     choose(USUAL);
+    room.d.quiet();
+    drop(room);
+
+    // The same light where the program has no register for the depth, but takes it by its number.
+    let Some(mut room) = Room::new(true) else { return };
+    for _ in 0..3 {
+        (0..2).for_each(|p| room.run(p, 0));
+        room.d.r.frame();
+    }
+    let by_number = unpacked(room.shows(KEPT).0);
+    assert!(by_number.iter().zip(light).all(|(a, b)| (a - b).abs() < 0.02), "{by_number:?} for {light:?}: {}", room.d.r.line());
     room.d.quiet();
 }

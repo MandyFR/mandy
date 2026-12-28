@@ -24,6 +24,28 @@ impl Drop for Folder {
     }
 }
 
+/// A file whose copy in memory is another than what the drive has: `kept` is what reads get, `drive` what is there past Windows' memory.
+pub(in crate::system) fn went_bad(kept: &Path, drive: &Path) -> &'static File {
+    let wide = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    let mut file = File::open(&wide(kept), &format!("g:\\{}", kept.file_name().unwrap().to_string_lossy())).unwrap();
+    file.path = wide(drive).into();
+    Box::leak(Box::new(file))
+}
+
+/// Any part of a file is had from the drive as it is from memory, and what is behind its end is not.
+#[test]
+fn the_drive_gives_the_same_bytes() {
+    let folder = Folder::new("drive");
+    let all = bytes(20_000, 3);
+    let file = folder.file("a.bin", &all).file();
+    for (at, n) in [(0, 20_000), (0, 1), (4096, 4096), (4095, 2), (5000, 9001), (19_999, 1)] {
+        assert_eq!(file.from_drive(at, n).unwrap(), all[at as usize..][..n], "{at} {n}");
+    }
+    for (at, n) in [(19_999, 2), (20_000, 1), (16_384, 4096), (40_960, 10)] {
+        assert!(file.from_drive(at, n).is_err(), "{at} {n}");
+    }
+}
+
 pub(in crate::system) fn open_at(path: &Path) -> &'static GameFile {
     let there: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let name = format!("g:\\{}", path.file_name().unwrap().to_string_lossy());
@@ -94,9 +116,36 @@ pub(in crate::system) fn packed(blocks: &[(u64, Vec<u8>)]) -> Vec<u8> {
 }
 
 #[test]
+fn the_folder_for_photos_can_always_be_listed() {
+    let home = std::env::temp_dir().join(format!("leonida_native_listed_{}", std::process::id()));
+    let storage = home.join("storage");
+    KEPT.set(storage.to_string_lossy().into_owned()).unwrap();
+    let list = |folder: &Path| {
+        let name: Vec<u16> = folder.join("*").as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: a structure of numbers, and room for the answer.
+        let mut about: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+        let found = first_in(name.as_ptr(), &mut about);
+        let why = io::Error::last_os_error().raw_os_error();
+        if found == INVALID_HANDLE_VALUE {
+            return Err(why);
+        }
+        // SAFETY: its own.
+        unsafe { windows_sys::Win32::Storage::FileSystem::FindClose(found) };
+        Ok(about.cFileName[0])
+    };
+    assert!(!storage.exists());
+    assert_eq!(list(&storage), Ok(u16::from(b'.')));
+    assert!(storage.is_dir());
+    // Another is not made, and the engine can ask why it cannot be listed (3: there is no such path).
+    assert_eq!(list(&home.join("other")), Err(Some(3)));
+    assert!(!home.join("other").exists());
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
 fn a_path_goes_to_its_drive() {
     let drives = [Drive::new(b'g', Path::new(r"C:\a game")), Drive::new(b't', Path::new(r"D:\while\"))];
-    let real = |path: &str| String::from_utf16(&real(&drives, &spelled(path))).unwrap();
+    let real = |path: &str| String::from_utf16(&real(&drives, r"G:\Mandy\data\storage", &spelled(path))).unwrap();
     assert_eq!(real("g:/common/data.meta"), r"C:\a game\common\data.meta");
     assert_eq!(real(r"G:\one\two"), r"C:\a game\one\two");
     assert_eq!(real("G://settings/"), r"C:\a game\settings\");
@@ -106,6 +155,14 @@ fn a_path_goes_to_its_drive() {
     assert_eq!(real(r"\??\t:\x.tmp"), r"D:\while\x.tmp");
     assert_eq!(real("/?/T:"), r"D:\while\");
     assert_eq!(real(r"\\?\g:\x"), r"C:\a game\x");
+    // A drive of the player's may have the same letter: what the game keeps there is where it was told.
+    assert_eq!(real(r"G:\Mandy\data\storage\settings/settings.xml"), r"G:\Mandy\data\storage\settings\settings.xml");
+    assert_eq!(real(r"g:\mandy\data\STORAGE"), r"g:\mandy\data\STORAGE");
+    // (It is told of it with this start, or it would take the drive for its own.)
+    assert_eq!(real(r"\\?\G:\Mandy\data\storage\settings/settings.xml"), r"G:\Mandy\data\storage\settings\settings.xml");
+    assert_eq!(real(r"\\?\G:\Mandy\data\storage"), r"G:\Mandy\data\storage");
+    assert_eq!(real(r"G:\Mandy\data\storages\x"), r"C:\a game\Mandy\data\storages\x");
+    assert_eq!(real(r"G:\Mandy"), r"C:\a game\Mandy");
     // What is on none of them stays as it is.
     assert_eq!(real("D:/LocalDumps"), r"D:\LocalDumps");
     assert_eq!(real("a name.txt"), "a name.txt");

@@ -81,9 +81,28 @@ What the usual engine does to the game itself, picture aside, is done here too, 
 files of `apps/leonida/src` and `crates/leonida-hle/src`): its fixes of the game's crashes and faults, each with the switch it has there (`LEONIDA_USUAL_FIXES=0`
 leaves all out), « Quit game » in the pause menu (`LEONIDA_QUIT_ENTRY`), and where the photos of the game's camera go (`LEONIDA_PHOTO_DIR`, `LEONIDA_PHOTOS`).
 
+Further changes of this engine's own to the game, each with a switch that leaves the game as it was:
+
+| Switch | Without it |
+|---|---|
+| `LEONIDA_NATIVE_PHASE_QUEUE_WAIT=0` | a recording job waits for room when 128 of them wait already; the game itself loses it and ends half a minute later |
+| `LEONIDA_NATIVE_QUEUE_PUT_YIELD=0` | a thread that waits for its turn at one of the game's queues lets others go first instead of keeping its processor busy |
+| `LEONIDA_NATIVE_ONE_HAND=0` | one thread at a time brings an animated object up to date |
+| `LEONIDA_NATIVE_RENDER_AMD_FIRST=0` | with one of AMD's cards what is missing is compiled before the game opens the card: AMD's driver keeps nothing of it otherwise |
+| `LEONIDA_NATIVE_OBJECT_ROOM=0` | room for 3,000 of the world's objects in full and for 60,000 things by name; the game has 1,500 and 40,000, and ends itself when they are used up |
+| `LEONIDA_NATIVE_HOST_CACHE=0`, `=<MiB>` | textures that leave a full card wait half a minute in the PC's memory, a quarter of it at the most |
+| `LEONIDA_NATIVE_FETCH_BACK=0` | textures Windows moved out of the card's memory are laid into it again when there is room |
+| `LEONIDA_NATIVE_OVER_GOES_FIRST=0` | pictures a frame no longer uses leave a full card before its textures do |
+| `LEONIDA_NATIVE_DRAW_AT_ONCE=0` | what is drawn for the first time is there at once, not a frame or a few later |
+| `LEONIDA_NATIVE_PIECES_STAY=0`, `=1`, `=<MiB>` | with one of AMD's cards up to 3 GiB of the game's memory stay in reach of the card from when they are new; 1: all, 0: none |
+| `LEONIDA_NATIVE_RENDER_RAYS_WAIT=0`, `=1` | with one of AMD's cards work whose structure for rays is not built yet is left out until it is |
+| `LEONIDA_NATIVE_RENDER_RAYS_UNNAMED=0`, `=1` | with one of the RX 6000 cards work that names no structure for rays is left out, too |
+| `LEONIDA_NATIVE_FAST_SIM=1` | a trial, off by itself: what is far or unseen is simulated less often |
+
 Mods are looked for in the same folders. Lua mods have all they have with the usual engine ([lua-modding.md](lua-modding.md)).
 `.dll` and `.asi` files are loaded once this engine is in place. One that changes a function of the game's which this engine does itself has no effect there: the log
 names the mod and the function. Loaders beside `leonida.exe` (`winmm.dll`) are loaded too, but for MFG Unlocker and OptiScaler.
+(On an RTX 20 or 30 the launcher's option **MFG Unlocker** has this engine load that mod itself, before NVIDIA's Streamline: `native/docs/PC_RENDER.md`.)
 
 ## Measuring
 
@@ -107,6 +126,19 @@ $env:LEONIDA_NATIVE_FRAME_GENERATION = "off"
 ```
 
 F3 shows how the game runs, as with the usual engine. `LEONIDA_NATIVE_SCENE=<file>` plays a script (`native/docs/scenes`).
+
+## Rows of the F1 menu that only this engine has
+
+| row | where | values, the first by itself | variable |
+|---|---|---|---|
+| Smoother fog and smoke | Quality, Water and fog | off, on | `LEONIDA_NATIVE_FOG_FILTER=0/1` |
+| Smoother water reflections (nothing with Ray Reconstruction) | Quality, Water and fog | off, on | `LEONIDA_NATIVE_WATER_FILTER=0/1` |
+| Processor cores (grey without two parts of six cores or more, and on Wine) | Advanced, If something goes wrong | Windows decides, one part | `LEONIDA_NATIVE_CORES=free/ccd` |
+| Frame rate line (grey: nothing draws it yet) | Display, the menu's section | none yet | none yet |
+
+A change counts at once and is kept in `menu_style.ini` under the row's key (`fog_filter`, `water_filter`, `cores`); what is kept there goes before the
+variable. A row left at its default shows that default, whatever the variable says. Choosing the default again removes the key: the
+variable counts again at the next start.
 
 ## What it does not have
 

@@ -1,6 +1,6 @@
 //! What is known of a card that stopped answering: why, and with `LEONIDA_NATIVE_D3D12_DRED=1` the address it could not read, what lies there, and what
 //! it was at. (`LEONIDA_NATIVE_D3D12_DRED=faults`: the address alone, which costs next to nothing. `0`: nothing of it.) Without that variable the record is
-//! on in the few starts after the card was lost (`settings::watch_next_starts`): a card that stops often stops again, and the log then says where.
+//! on in the one start after the card was lost (`settings::watch_next_start`): a card that stops often stops again, and the log then says where.
 //!
 //! The runtime then keeps the kinds of the commands of each list and how many of them the card has finished, but not whose they are. So each
 //! piece of our work has a marker in front of it, and what the markers stand for is kept here: the n-th marker in what the runtime kept of a
@@ -204,9 +204,14 @@ fn keep(list: usize, crumbs: Vec<Crumb>) {
 type Where = Box<dyn Fn(u64) -> Option<String> + Send + Sync>;
 static WHERE: OnceLock<Where> = OnceLock::new();
 
-/// `says` is asked what lies at the address a card could not read.
-pub(crate) fn ask(says: Where) {
+/// Who can say where the card has what is ours.
+type All = Box<dyn Fn() -> String + Send + Sync>;
+static ALL: OnceLock<All> = OnceLock::new();
+
+/// `says` is asked what lies at the address a card could not read, `all` where everything is if nobody knows that address.
+pub(crate) fn ask(says: Where, all: All) {
     let _ = WHERE.set(says);
+    let _ = ALL.set(all);
 }
 
 /// All that is known of a device that is gone, for the end of a message. Whoever asks later (the present that fails) is told the same.
@@ -215,24 +220,32 @@ pub(crate) fn told(device: &ID3D12Device) -> String {
     // SAFETY: a plain query.
     let Err(why) = (unsafe { device.GetDeviceRemovedReason() }) else { return known(device) };
     SAID.get_or_init(|| {
-        crate::settings::watch_next_starts();
+        crate::settings::watch_next_start();
         let known = known(device);
-        if let Some(key) = to_blame(&known) {
+        let options = to_blame(&known);
+        if !options.is_empty() {
             BLAMED.store(true, Relaxed);
-            crate::settings::off_after_loss(key);
+            crate::settings::off_after_loss(options);
         }
         format!("; the card's device is gone: {why}{known}")
     })
     .clone()
 }
 
-/// The report named a program that only one option brings.
+/// The report named a program that only a few options bring.
 static BLAMED: AtomicBool = AtomicBool::new(false);
 
-/// The option without which the program the card was at does not run, if there is one. (These two trace the shadows of hair in the light of lamps, and
-/// the game takes them only where that option is raised. Cards were lost at the first again and again, at every start for some players.)
-fn to_blame(known: &str) -> Option<&'static str> {
-    ["888af37a584acf98", "2889c21328c69e58"].iter().any(|cs| known.contains(&format!(" of \"cs={cs}\""))).then_some("rt_local_shadows")
+/// Whether the report itself says which option the card was lost with. (Nobody has to guess then.)
+pub(super) fn blamed() -> bool {
+    BLAMED.load(Relaxed)
+}
+
+/// The options without which the program the card was at does not run, the likeliest first. (These two build the mask of the shadows with the hair
+/// looked up in the picture, and the game takes them only where some option of the shadows is raised. Cards were lost at the first again and
+/// again, at every start for some players: most with the lamps' shadows traced, one with the sun's alone.)
+fn to_blame(known: &str) -> &'static [&'static str] {
+    let there = ["888af37a584acf98", "2889c21328c69e58"].iter().any(|cs| known.contains(&format!(" of \"cs={cs}\"")));
+    if there { &["rt_local_shadows rt_directional_shadows", "shadow_soft_shadows shadow_alpha_tinted_shadows"] } else { &[] }
 }
 
 /// What the runtime kept, as far as it was to.
@@ -244,8 +257,15 @@ fn known(device: &ID3D12Device) -> String {
     if on() {
         text += &lists_of(device);
     }
+    if !text.contains(COULD_NOT_READ)
+        && let Some(all) = ALL.get()
+    {
+        let _ = write!(text, "; addresses of the card's: {}", all());
+    }
     text
 }
+
+const COULD_NOT_READ: &str = "; it could not read ";
 
 /// The address the card could not read, what is there now, and what was there and went lately.
 fn fault(device: &ID3D12Device) -> String {
@@ -257,9 +277,12 @@ fn fault(device: &ID3D12Device) -> String {
             Ok(_) => return "; no address it could not read".into(),
             Err(e) => return format!("; nothing of an address it could not read ({e})"),
         };
-        let mut text = format!("; it could not read {:#x}", found.PageFaultVA);
+        let mut text = format!("{COULD_NOT_READ}{:#x}", found.PageFaultVA);
         if let Some(what) = WHERE.get().and_then(|says| says(found.PageFaultVA)) {
             let _ = write!(text, ": {what}");
+        }
+        if let Some(what) = crate::system::pieces::at_card(found.PageFaultVA) {
+            let _ = write!(text, "; of the pieces of the title's memory: {what}");
         }
         for (what, mut node) in [("there now", found.pHeadExistingAllocationNode), ("gone lately", found.pHeadRecentFreedAllocationNode)] {
             let mut all = Vec::new();
@@ -282,19 +305,35 @@ fn lists_of(device: &ID3D12Device) -> String {
     let Ok(kept) = device.cast::<ID3D12DeviceRemovedExtendedData>() else { return text };
     // SAFETY: what the runtime kept is there as long as the device; the nodes are walked as they are linked, each record has its count.
     unsafe {
-        let Ok(crumbs) = kept.GetAutoBreadcrumbsOutput() else { return text };
+        let crumbs = match kept.GetAutoBreadcrumbsOutput() {
+            Ok(crumbs) => crumbs,
+            Err(e) => return format!("; no record of the lists ({e})"),
+        };
         let lists = lists();
-        let mut waiting = 0;
+        let (mut seen, mut under_way, mut waiting) = (0, 0, 0);
         let mut node = crumbs.pHeadAutoBreadcrumbNode;
         while let Some(n) = node.as_ref() {
             node = n.pNext;
+            seen += 1;
             let done = n.pLastBreadcrumbValue.as_ref().map_or(0, |&d| d as usize);
-            if done == 0 || done >= n.BreadcrumbCount as usize || n.pCommandHistory.is_null() {
-                waiting += u32::from(done == 0 && n.BreadcrumbCount != 0);
+            if done >= n.BreadcrumbCount as usize || n.pCommandHistory.is_null() {
                 continue;
             }
             let history = std::slice::from_raw_parts(n.pCommandHistory, n.BreadcrumbCount as usize);
             let names = n.pCommandList.as_ref().and_then(|l| lists.get(&(l.as_raw() as usize)));
+            // (Which queue: 0 graphics, 2 compute, 3 copy.)
+            let kind = n.pCommandQueue.as_ref().map_or(-1, |q| q.GetDesc().Type.0);
+            if done == 0 {
+                // Not begun, or stopped at its very first command: the first few are told of, for the card may have stood at one of them.
+                waiting += 1;
+                if waiting <= 4 {
+                    let first: Vec<String> = history.iter().take(8).map(|op| op.0.to_string()).collect();
+                    let whose = if names.is_some() { "of the PC renderer" } else { "that is not the PC renderer's" };
+                    let _ = write!(text, "; a list {whose} (queue of type {kind}) had not finished its first command of {}: ops {}", history.len(), first.join(" "));
+                }
+                continue;
+            }
+            under_way += 1;
             let called = |wide: PCWSTR, narrow: *const u8| match () {
                 () if !wide.is_null() => wide.to_string().unwrap_or_default(),
                 () if !narrow.is_null() => PCSTR(narrow).to_string().unwrap_or_default(),
@@ -303,16 +342,19 @@ fn lists_of(device: &ID3D12Device) -> String {
             let _ = match names {
                 Some(crumbs) => {
                     let names: Vec<String> = crumbs.iter().map(Crumb::says).collect();
-                    write!(text, "; a list of the PC renderer stopped at command {done} of {}: {}", history.len(), at(history, &names, done))
+                    write!(text, "; a list of the PC renderer (queue of type {kind}) stopped at command {done} of {}: {}", history.len(), at(history, &names, done))
                 }
                 None => {
                     let [list, queue] = [called(n.pCommandListDebugNameW, n.pCommandListDebugNameA), called(n.pCommandQueueDebugNameW, n.pCommandQueueDebugNameA)];
-                    write!(text, "; {}", other(&list, &queue, history, done))
+                    write!(text, "; {} (queue of type {kind})", other(&list, &queue, history, done))
                 }
             };
         }
         if waiting != 0 {
             let _ = write!(text, "; {waiting} lists with no command done");
+        }
+        if under_way == 0 {
+            let _ = write!(text, "; none of the {seen} lists the runtime kept was under way");
         }
     }
     text
@@ -410,8 +452,9 @@ mod tests {
         const D: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_DISPATCH;
         let names = ["cs=02737aba304c298a", "cs=888af37a584acf98", "cs=47608b6c13152cd1"].map(String::from);
         let blamed = [1, 3, 5].map(|done| to_blame(&at(&[M, D, M, D, M, D], &names, done)));
-        assert_eq!(blamed, [None, Some("rt_local_shadows"), None]);
-        assert_eq!(to_blame("; no address it could not read"), None);
+        assert_eq!(blamed.map(<[_]>::len), [0, 2, 0]);
+        assert!(blamed[1].iter().flat_map(|row| row.split(' ')).all(|key| crate::settings::is_one(key)));
+        assert!(to_blame("; no address it could not read").is_empty());
     }
 
     #[test]

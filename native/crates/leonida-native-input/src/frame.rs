@@ -11,7 +11,7 @@ use crate::joined::{AutoHid, MotorTarget, any_pressed, joined_input, select_host
 use crate::keys::{self, Kept, Keys};
 use crate::chord_gate::Gate;
 use crate::hotkeys::{Hotkeys, OURS};
-use crate::pad::{A, LastInput, MENU, PADS, PadState, fallback, note_input, with_keys};
+use crate::pad::{A, LastInput, MENU, PADS, PadState, fallback, note_input, note_mouse, with_keys};
 use crate::pad_bindings::Router;
 use crate::script::Scripted;
 use crate::{Asked, Look, flight, menumouse, mnk, pads, playstation, pointer, rumble, strength};
@@ -22,6 +22,8 @@ static FOCUSED: AtomicBool = AtomicBool::new(true);
 static THE_GAMES: AtomicBool = AtomicBool::new(false);
 /// Nothing of ours has the pads. They are the game's behind another program's window too, as in Classic; keys and mouse are not.
 static PADS_THE_GAMES: AtomicBool = AtomicBool::new(false);
+/// The key that leaves the game's menu.
+const ESCAPE: u8 = 0x1B;
 /// When the player last did something in the game's window: milliseconds by [`clock`] and one (0: nothing yet).
 static TOUCHED: AtomicU64 = AtomicU64::new(0);
 
@@ -139,6 +141,8 @@ struct Reader {
     xbox: [Option<PadState>; PADS],
     /// What they and those beside them read, by our places.
     pads: [Option<PadState>; PADS],
+    /// Which places are Nintendo's Switch Pro or paired Joy-Con.
+    nintendo: [bool; PADS],
     /// What the PlayStation pads read, by their numbers.
     reports: Vec<(u64, PadState)>,
     /// The pads whose motors turn.
@@ -156,6 +160,8 @@ struct Reader {
     out: bool,
     /// The next frame shows every press since this one, not only the last.
     every_press: bool,
+    /// An entry of ours in the game's menu was confirmed with a key: that menu is left with one, too.
+    by_key: bool,
 }
 
 /// What all pads together read, and which kind of them the player is using.
@@ -172,6 +178,7 @@ impl Reader {
             auto: AutoHid::default(),
             xbox: [None; PADS],
             pads: [None; PADS],
+            nintendo: [false; PADS],
             reports: Vec::new(),
             motors: Vec::new(),
             pad_used: false,
@@ -184,6 +191,7 @@ impl Reader {
             keys: Kept::default(),
             out: false,
             every_press: false,
+            by_key: false,
         }
     }
 
@@ -205,7 +213,8 @@ impl Reader {
             pads[0] = Some(script.over(pads[0].unwrap_or_default()));
         }
         let hid = self.reports.first().map(|&(_, pad)| pad);
-        let used = select_host_pads(mode, &mut pads, active, hid);
+        let nintendo = self.nintendo;
+        let used = select_host_pads(mode, &mut pads, active, hid, &nintendo);
         Pads { all: joined_input(mode, &pads, hid), used }
     }
 
@@ -252,7 +261,7 @@ pub(crate) fn next() -> Keys {
     if let Some(script) = &mut reader.script {
         script.advance(Instant::now(), made, world);
     }
-    reader.pads = pads::read(&mut reader.xbox);
+    reader.pads = pads::read(&mut reader.xbox, &mut reader.nintendo);
     crate::pad::note_other_pad(reader.pads.iter().any(Option::is_some));
     let now = reader.began.elapsed().as_micros() as u64;
     let Pads { all, used } = reader.pads(playstation::mode(), !pads::left_out(), now, playstation::pads_into);
@@ -269,6 +278,7 @@ pub(crate) fn next() -> Keys {
     }
     let games = reader.game_pad(out, all);
     let mut pad = flight::pad(reader.situation.pad(&all, games, out));
+    crate::sdl::gyro::allow(focused && !out);
     if let Some(told) = crate::aim::told() {
         (told.stick)(pad.right_x, pad.right_y, crate::vehicle::seat() != crate::vehicle::Seat::None);
     }
@@ -303,12 +313,16 @@ pub(crate) fn next() -> Keys {
     let mut keyboard = held.without(keys::MOUSE);
     let mut typed = match typed {
         Some(typed) => typed.pad,
-        None if reader.pad_used => PadState::REST,
+        None if reader.pad_used || crate::library::controls_are_a_mods() => PadState::REST,
         None => fallback(keyboard),
     };
-    match crate::first_look((pad.buttons | typed.buttons) & A != 0, all.buttons & A != 0 || !down.is_empty()) {
+    let (by_pad, by_key) = ((pad.buttons | typed.buttons) & A != 0, confirms_for_a_mod(held));
+    match crate::first_look(by_pad || by_key, all.buttons & A != 0 || !down.is_empty()) {
         Look::Games => {}
         Look::Ours => {
+            if by_pad || by_key {
+                reader.by_key = by_key && !by_pad;
+            }
             // (What is held now is the game's again only once it was let go.)
             (pad, typed, keyboard) = (reader.game_pad(true, all), PadState::REST, reader.keys.pass(true, down));
             ours = 0;
@@ -317,15 +331,26 @@ pub(crate) fn next() -> Keys {
             THE_GAMES.store(false, Relaxed);
             PADS_THE_GAMES.store(false, Relaxed);
         }
+        // (While the keys are in use, the game hears no button of a pad.)
+        Look::Menu if reader.by_key => keyboard.insert(ESCAPE),
         Look::Menu => {
             ours |= MENU;
             pad.buttons |= MENU;
         }
     }
-    if !pad.pressed() && (!keyboard.is_empty() || typed.pressed()) {
-        note_input(LastInput::KeyboardMouse);
+    if !pad.pressed() {
+        if !keyboard.without(keys::MOUSE).is_empty() {
+            note_input(LastInput::KeyboardMouse);
+        } else if !keyboard.is_empty() || typed.pressed() {
+            // (What is pressed without a key is the mouse's.)
+            note_mouse();
+        }
     }
-    let given = with_keys(pad, &typed);
+    let mut given = with_keys(pad, &typed);
+    // (Mods that sit in the console's controller library have their say, but not while a panel of ours is open.)
+    if let Some(theirs) = crate::library::through(given, keyboard).filter(|_| !out) {
+        (given, keyboard) = theirs;
+    }
     crate::beside::axes(&given, crate::paused);
     {
         let mut shown = lock(&SHOWN);
@@ -337,6 +362,14 @@ pub(crate) fn next() -> Keys {
     crate::seat::sample(|| !out && crate::vehicle::plays());
     asked.into_iter().for_each(crate::ask);
     keyboard
+}
+
+/// Enter or Space while the keyboard and the mouse are a mod's: `typed` does not have them then. (Not the click: nobody here knows whether
+/// the mod's pointer is over that entry.)
+fn confirms_for_a_mod(held: Keys) -> bool {
+    const ENTER: u8 = 0x0D;
+    const SPACE: u8 = 0x20;
+    crate::library::controls_are_a_mods() && (held.has(ENTER) || held.has(SPACE))
 }
 
 /// The frame could not be read: nothing is pressed in it.

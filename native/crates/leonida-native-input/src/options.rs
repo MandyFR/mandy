@@ -48,9 +48,15 @@ pub(crate) enum ControllerOption {
     GasTrigger,
     /// 0 to 10.
     AlwaysOnStiffness,
+    /// The road's speed limit holds while the right trigger is not pulled past its notch.
+    SpeedLimiter,
+    /// The engine's haptics in the grips of a Steam Controller of 2026.
+    GripHaptics,
+    /// Times its turning, while the player aims. Not chosen: none.
+    GyroAim,
 }
 
-const COUNT: usize = ControllerOption::AlwaysOnStiffness as usize + 1;
+const COUNT: usize = ControllerOption::GyroAim as usize + 1;
 
 /// No choice made: the default.
 const NONE: u32 = u32::MAX;
@@ -73,6 +79,9 @@ pub(crate) fn set(option: ControllerOption, value: Option<f32>) {
     CHOSEN[option as usize].store(value.filter(|v| v.is_finite()).map_or(NONE, f32::to_bits), Ordering::Relaxed);
     if option == ControllerOption::MuteButton && value != Some(1.0) {
         super::speaker::unmute();
+    }
+    if option == ControllerOption::GripHaptics {
+        super::haptics::follow_grips();
     }
 }
 

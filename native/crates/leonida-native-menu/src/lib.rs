@@ -27,6 +27,15 @@ mod host {
         }
     }
 }
+/// The same. The usual engine notes the cards before a frame generation tool can give one as another; this engine loads no such tool, and a card is what
+/// Windows says it is.
+mod real_card {
+    use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1;
+
+    pub(crate) fn of(given: DXGI_ADAPTER_DESC1) -> DXGI_ADAPTER_DESC1 {
+        given
+    }
+}
 /// What this PC is: the usual engine's own look at it.
 #[allow(dead_code, clippy::all, reason = "another crate's source")]
 #[path = "../../../../crates/leonida-gpu/src/hwinfo.rs"]
@@ -66,6 +75,10 @@ pub trait Engine: Send {
     fn fixed(&self, key: &str) -> Option<(String, &'static str)>;
     /// A row of its own by its name and word.
     fn row(&self, key: &str, value: &str) -> bool;
+    /// Why this computer has nothing such a row could change, where another has; none: it can be chosen.
+    fn not_here(&self, _key: &str) -> Option<&'static str> {
+        None
+    }
     fn pad(&self, what: does::Pad, value: &str) -> bool;
     /// All the keys, as `controls.ini` would have them if it said every one.
     fn controls(&self, whole: &str) -> Result<(), String>;

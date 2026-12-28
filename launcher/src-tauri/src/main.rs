@@ -1,4 +1,5 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// (The tests have a console: without one, each program they start opens a window of its own on the screen.)
+#![cfg_attr(not(any(test, debug_assertions)), windows_subsystem = "windows")]
 
 mod address_book;
 mod benchmark;
@@ -17,6 +18,7 @@ mod live_count;
 mod memory;
 mod message;
 mod mods;
+mod moves;
 mod my_reports;
 mod native_engine;
 mod page_file;
@@ -377,8 +379,8 @@ async fn send_report(state: State<'_, Launcher>, said: String) -> Reply<report::
     let (report, base) = (shown_report(&state)?, state.base.clone());
     async_runtime::spawn_blocking(move || {
         let sent = report::send(&report, &said, &base);
-        if let report::Sent::Sent { number } = sent {
-            my_reports::sent(&base, number, &said, report.is_crash(), stats::now());
+        if let report::Sent::Sent { number, key } = &sent {
+            my_reports::sent(&base, *number, key, &said, report.is_crash(), stats::now());
         }
         sent
     })
@@ -391,6 +393,13 @@ async fn send_report(state: State<'_, Launcher>, said: String) -> Reply<report::
 async fn my_reports(state: State<'_, Launcher>, ask: bool) -> Reply<Vec<my_reports::Mine>> {
     let base = state.base.clone();
     async_runtime::spawn_blocking(move || my_reports::mine(&base, ask)).await.map_err(|error| error.to_string())
+}
+
+/// The player pressed Send under our `answer` to their report `number`.
+#[tauri::command]
+async fn write_back(state: State<'_, Launcher>, number: u64, answer: String, said: String) -> Reply<my_reports::Back> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || my_reports::back(&base, number, &answer, &said)).await.map_err(|error| error.to_string())
 }
 
 /// The player looked at them.
@@ -1747,6 +1756,7 @@ fn main() {
             save_report,
             my_reports,
             my_reports_seen,
+            write_back,
             check_game_files,
             cancel_game_files_check,
             runtime_status,

@@ -2,7 +2,6 @@
 //! program binds, and the structures for rays its `.views` file names. For a program that does not translate, what it binds is made
 //! from the game's own layout and an `.interface` file. (an earlier port's `shader_replace.rs` has the same rules, its README the files.)
 use std::collections::BTreeSet;
-use std::io::Read;
 use std::sync::LazyLock;
 
 use leonida_native_shader::emit::sites::{RTAS_VIEWS, SLOT_RTAS};
@@ -15,13 +14,8 @@ use crate::bindings::Structure;
 
 include!(concat!(env!("OUT_DIR"), "/ours.rs"));
 
-/// Ours, their code inflated at the first use and kept as long as the program runs.
-static OURS: LazyLock<Vec<Ours>> = LazyLock::new(|| {
-    let mut all = Vec::with_capacity(SIZE);
-    let read = flate2::read::DeflateDecoder::new(&include_bytes!(concat!(env!("OUT_DIR"), "/ours.z"))[..]).read_to_end(&mut all);
-    assert!(read.is_ok() && all.len() == SIZE, "our own programs in this file are damaged: {read:?}");
-    ours(all.leak())
-});
+/// Ours.
+static OURS: LazyLock<Vec<Ours>> = LazyLock::new(|| ours(include_bytes!(concat!(env!("OUT_DIR"), "/ours.bin"))));
 
 pub(crate) struct Ours {
     pub(crate) hash: u64,
@@ -42,7 +36,7 @@ pub(crate) struct Ours {
 /// the heap: on NVIDIA's cards the pack takes the translation as well. (Those that trace rays: the translator puts
 /// the queries in the place of the walks itself.) Not here: what the ready pack has by hand
 /// too; the two programs of the shadow atlas, whose layout five more of ours share; and the water's two with guards against broken values.
-const TRANSLATED: [u64; 24] = [
+const TRANSLATED: [u64; 23] = [
     0x07fb_4c72_3c42_41ed,
     0x0873_f80d_d84a_3c5c, // rays
     0x0908_c3a8_5098_c08c,
@@ -50,7 +44,6 @@ const TRANSLATED: [u64; 24] = [
     0x1f1f_bd86_759b_3da2,
     0x2dc3_64df_5d32_78b8,
     0x32ed_072b_9f84_5048, // rays
-    0x34fb_51b8_a031_2e82,
     0x3592_426e_3e91_42d8, // rays
     0x36f0_4a4e_d0ad_1d9b, // rays
     0x7c14_19b5_888b_6d38,

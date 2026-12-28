@@ -2780,6 +2780,7 @@ struct MockOsState {
     ops: Vec<MockOsOp>,
     thread_cursor_counts: HashMap<std::thread::ThreadId, (usize, usize)>,
     foreground: usize,
+    pointer_over_client: bool,
 }
 
 #[cfg(all(windows, test))]
@@ -2920,6 +2921,32 @@ fn os_is_foreground(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     // SAFETY: a plain query.
     !hwnd.is_null()
         && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == hwnd }
+}
+
+/// Whether the pointer is over `hwnd`'s client area, with no other window in between.
+#[cfg(windows)]
+fn os_pointer_over_client(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    #[cfg(test)]
+    if let Some(over) = with_mock_os(|mock| mock.pointer_over_client) {
+        return over;
+    }
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos, IsChild, WindowFromPoint};
+    let mut at = POINT { x: 0, y: 0 };
+    let mut client = RECT::default();
+    // SAFETY: plain queries; a stale window handle fails them.
+    unsafe {
+        if GetCursorPos(&mut at) == 0 {
+            return false;
+        }
+        let under = WindowFromPoint(at);
+        (under == hwnd || IsChild(hwnd, under) != 0)
+            && ScreenToClient(hwnd, &mut at) != 0
+            && GetClientRect(hwnd, &mut client) != 0
+            && (0..client.right).contains(&at.x)
+            && (0..client.bottom).contains(&at.y)
+    }
 }
 
 #[cfg(windows)]
@@ -3330,10 +3357,10 @@ fn held_by_a_menu() -> bool {
     crate::settings::is_open() || (MAP_OPEN_HINT.load(Ordering::Relaxed) && !crate::mapmouse::wheel_only())
 }
 
-/// Whether a hand is on the mouse: with a gamepad used last, a menu or the map shows no pointer until the mouse is
-/// moved on purpose ([`super::mouse_moved`]).
+/// Whether a hand is on the mouse: with a gamepad used last, a menu or the map shows no pointer, and the map's cursor is
+/// not the mouse's, until the mouse is moved on purpose ([`super::mouse_moved`]).
 #[cfg(windows)]
-fn hand_on_the_mouse() -> bool {
+pub(crate) fn hand_on_the_mouse() -> bool {
     matches!(super::last_input(), None | Some(super::LastInput::KeyboardMouse))
 }
 
@@ -3365,7 +3392,17 @@ pub(super) fn look_for_a_closed_menu() {
     MAP_OPEN_HINT.store(map, Ordering::Relaxed);
     let open = crate::settings::is_open() || (map && !crate::mapmouse::wheel_only());
     if OPEN.swap(open, Ordering::Relaxed) && !open {
-        listener::menu_closed();
+        listener::pointer_due();
+    }
+}
+
+/// The player went from the mouse and keyboard to a gamepad: the map's cursor is no longer the mouse's, and a pointer
+/// over the menu or the map goes, the mouse at rest.
+#[cfg(windows)]
+pub(super) fn pad_taken_up() {
+    crate::mapmouse::leave_cursor();
+    if held_by_a_menu() {
+        listener::pointer_due();
     }
 }
 
@@ -3404,14 +3441,13 @@ pub fn handle_window_message(
         listener::heard();
         crate::mousehook::steps::window_emptied();
         let _ = window_message(hwnd, wm::WM_INPUT, 0, NO_REPORT);
-        if wparam == listener::CLOSED
+        if wparam == listener::POINTER_DUE
             && !owns_capture(hwnd as usize)
-            && !held_by_a_menu()
-            && !MOUSE_LET_GO.load(Ordering::Relaxed)
             && os_is_foreground(hwnd)
+            && os_pointer_over_client(hwnd)
         {
-            // Windows asks for a shape only when the mouse moves: the menu's arrow goes now.
-            os_set_cursor(ClientCursor::Hidden);
+            // Windows asks for a shape only when the mouse moves: asked here as it does, the menu's arrow goes now.
+            let _ = window_message(hwnd, wm::WM_SETCURSOR, hwnd as usize, wm::HTCLIENT as isize);
         }
         return true;
     }
@@ -5804,6 +5840,7 @@ pub(crate) mod tests {
                 ops: Vec::new(),
                 thread_cursor_counts: HashMap::new(),
                 foreground: 0,
+                pointer_over_client: true,
             });
             Self
         }
@@ -5833,6 +5870,13 @@ pub(crate) mod tests {
             let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(mock) = guard.as_mut() {
                 mock.foreground = hwnd;
+            }
+        }
+
+        fn set_pointer_over_client(over: bool) {
+            let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mock) = guard.as_mut() {
+                mock.pointer_over_client = over;
             }
         }
 
@@ -6074,6 +6118,9 @@ pub(crate) mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _mock = MockOsGuard::install();
         let _reset = CaptureStateReset::save_and_reset(false);
+        // The arrow over a menu goes by the device used last: no pad of the hub's tests meanwhile, nor one from before.
+        let _alone = super::super::trainer_chord_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        super::super::note_input(super::super::LastInput::KeyboardMouse, "test");
 
         const TEST_RAW: usize = 0x1003;
         let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
@@ -6916,14 +6963,19 @@ pub(crate) mod tests {
         assert_eq!(taken(MockOsGuard::take_ops()), 1);
     }
 
-    /// A window of this thread that nobody sees, for the game's.
+    /// A window of this thread that nobody sees, for the game's. While there is one, no test of the hub presses a pad:
+    /// it would be the device in use here too.
     #[cfg(windows)]
-    struct HiddenWindow(windows_sys::Win32::Foundation::HWND);
+    pub(crate) struct HiddenWindow(
+        pub(crate) windows_sys::Win32::Foundation::HWND,
+        #[expect(dead_code, reason = "held")] std::sync::MutexGuard<'static, ()>,
+    );
 
     #[cfg(windows)]
     impl HiddenWindow {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+            let alone = super::super::trainer_chord_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
             let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
             // SAFETY: a system class, a message-only window of this thread.
             let hwnd = unsafe {
@@ -6944,7 +6996,7 @@ pub(crate) mod tests {
             };
             assert!(!hwnd.is_null());
             listener::heard();
-            Self(hwnd)
+            Self(hwnd, alone)
         }
 
         /// What a frame of the title does: its messages taken, all of them. How many were of the mouse's motion.
@@ -7087,6 +7139,73 @@ pub(crate) mod tests {
         MockOsGuard::take_ops();
         assert_eq!((game.frame(), mouse_captured()), (1, false));
         assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::SetCursor(ClientCursor::Hidden)]);
+        note_input(LastInput::KeyboardMouse, "test");
+    }
+
+    /// The arrow over the map or the menu goes when the player takes up a gamepad, though the mouse stays where it is and
+    /// Windows asks for no shape.
+    #[cfg(windows)]
+    #[test]
+    fn a_gamepad_taken_up_over_a_menu_or_the_map_hides_the_pointer_with_the_mouse_at_rest() {
+        use super::super::{LastInput, note_input};
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        let game = HiddenWindow::new();
+        assert!(register_raw_mouse_if_unset(game.0 as usize));
+        MockOsGuard::set_foreground(game.0 as usize);
+        const HIDDEN: MockOsOp = MockOsOp::SetCursor(ClientCursor::Hidden);
+        const ARROW: MockOsOp = MockOsOp::SetCursor(ClientCursor::Arrow);
+        // From the mouse to `pad`: what the window was told, and what it did.
+        let take_up = |pad| {
+            note_input(LastInput::KeyboardMouse, "test");
+            MockOsGuard::take_ops();
+            note_input(pad, "test");
+            (game.frame(), MockOsGuard::take_ops())
+        };
+        let nothing = || (0, vec![]);
+
+        // The settings menu, with either kind of pad; once, not at each reading of it.
+        crate::settings::set_menu_open_for_test(true);
+        for pad in [LastInput::Pad, LastInput::PlayStationPad] {
+            assert_eq!(take_up(pad), (1, vec![HIDDEN]), "{pad:?}");
+            note_input(pad, "test");
+            assert_eq!((game.frame(), MockOsGuard::take_ops()), nothing(), "{pad:?}");
+        }
+        // The mouse moved on purpose brings it back.
+        for _ in 0..200 {
+            mouse_reports((9, 9));
+        }
+        game.frame();
+        MockOsGuard::take_ops();
+        handle_window_message(game.0, wm::WM_SETCURSOR, 0, wm::HTCLIENT as isize);
+        assert_eq!(MockOsGuard::take_ops(), vec![ARROW]);
+        // Taken in hand again before the window hears of the pad: the arrow stays.
+        note_input(LastInput::Pad, "test");
+        note_input(LastInput::KeyboardMouse, "test");
+        assert_eq!((game.frame(), MockOsGuard::take_ops()), (1, vec![ARROW]));
+
+        // Not over the picture, or another program in front: the pointer is not ours.
+        MockOsGuard::set_pointer_over_client(false);
+        assert_eq!(take_up(LastInput::Pad), (1, vec![]));
+        MockOsGuard::set_pointer_over_client(true);
+        MockOsGuard::set_foreground(0x9999);
+        assert_eq!(take_up(LastInput::Pad), nothing());
+        MockOsGuard::set_foreground(game.0 as usize);
+        // Let go with F6, it is there for any device.
+        MOUSE_LET_GO.store(true, Ordering::Relaxed);
+        assert_eq!(take_up(LastInput::Pad), (1, vec![ARROW]));
+        MOUSE_LET_GO.store(false, Ordering::Relaxed);
+
+        // In play there is none to hide; over the map, as the poll saw it, there is.
+        crate::settings::set_menu_open_for_test(false);
+        assert_eq!(take_up(LastInput::Pad), nothing());
+        let hint = MAP_OPEN_HINT.swap(true, Ordering::Relaxed);
+        let over_the_map = take_up(LastInput::PlayStationPad);
+        MAP_OPEN_HINT.store(hint, Ordering::Relaxed);
+        assert_eq!(over_the_map, (1, vec![HIDDEN]));
         note_input(LastInput::KeyboardMouse, "test");
     }
 

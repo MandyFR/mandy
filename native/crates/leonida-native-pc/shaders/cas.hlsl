@@ -49,9 +49,12 @@ float3 load(int2 at) {
     float3 c = max(in_texture.Load(int3(clamp(at, int2(0, 0), int2(size) - 1), 0)).rgb, 0.0);
     return c / (1.0 + max(max(c.r, c.g), c.b));
 }
-float3 store(float3 t) {
-    t = min(t, 0.999);
-    return t / (1.0 - max(max(t.r, t.g), t.b));
+// The nearer to 1, the more light a little more is on the way back. A pixel gets as bright as 999
+// at the most, or 5/3 of the brightest of the five: the sun is far brighter than 999, and as no
+// more than that it had no flare. (The last is what a half can hold.)
+float3 store(float3 t, float most) {
+    t = min(t, max(0.999, most * (5.0 / 3.0) / (1.0 - most + most * (5.0 / 3.0))));
+    return min(t / max(1.0 - max(max(t.r, t.g), t.b), 1e-6), 65000.0);
 }
 // Near 1 a little more is many times the light on the way back: a bright pixel among
 // dark ones came out hundreds of times too bright. No channel gets above 5/3 of the
@@ -67,7 +70,7 @@ float3 load(int2 at) {
     float3 c = saturate(in_texture.Load(int3(clamp(at, int2(0, 0), int2(size) - 1), 0)).rgb);
     return c * c;
 }
-float3 store(float3 c) {
+float3 store(float3 c, float most) {
     return sqrt(c);
 }
 #endif
@@ -89,10 +92,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     // The smooth distance to the signal's limit, over the maximum (all black: none).
     float amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-6)));
     float w = amp * peak;
-#if CAS_HDR
     float3 all = max(max(max(b, d), max(f, h)), e);
-    w = held(w, b + d + f + h, e, max(max(all.r, all.g), all.b));
+    float most = max(max(all.r, all.g), all.b);
+#if CAS_HDR
+    w = held(w, b + d + f + h, e, most);
 #endif
     float3 c = saturate(((b + d + f + h) * w + e) / (1.0 + 4.0 * w));
-    out_texture[id.xy] = float4(store(c), in_texture.Load(int3(at, 0)).a);
+    out_texture[id.xy] = float4(store(c, most), in_texture.Load(int3(at, 0)).a);
 }

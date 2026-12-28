@@ -306,7 +306,7 @@ impl Made {
 
     /// A pipeline there will be no state of.
     fn refused(why: String, name: Name) -> Self {
-        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, name);
+        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), slot_ranges: Vec::new(), system: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, name);
         made.finish(Err(why));
         made
     }
@@ -773,6 +773,7 @@ impl Shared {
 
     /// A thread's work, until it is over.
     fn make_all(&self) {
+        crate::system::cores::anywhere();
         let mut behind = false;
         while let Some((made, ahead)) = self.next() {
             if behind != ahead {
@@ -2553,7 +2554,7 @@ pub(crate) mod tests {
         assert!(!asked.is_empty() && taken.is_empty());
     }
 
-    /// The raw forms beside a pack bind what the usual ones do, and the card takes them.
+    /// The raw forms beside a pack bind what the usual ones do, some with the count of the frames beside it, and the card takes them.
     #[test]
     #[ignore = "needs the pack, and render.raw.pack beside it"]
     fn the_card_takes_every_raw_form() {
@@ -2566,9 +2567,11 @@ pub(crate) mod tests {
         for hash in forms {
             let [usual, own] = [hash, raw_of(hash)].map(|h| pack.program(h, Stage::Compute).unwrap());
             assert!(*usual.code != *own.code, "{hash:016x}");
-            let [usual, own] = [hash, raw_of(hash)].map(|h| pipelines.get(&Pipeline { compute: Some(h), mesh: None, vertex: None, pixel: None, graphics: None }, false));
+            let mut bound = Bindings::clone(&own.bindings);
+            bound.words.retain(|word| word.1 != Source::Frames);
+            assert_eq!(bound, *usual.bindings, "{hash:016x} binds something else");
+            let own = pipelines.get(&Pipeline { compute: Some(raw_of(hash)), mesh: None, vertex: None, pixel: None, graphics: None }, false);
             assert!(own.wait(Duration::from_secs(60)).is_some(), "{hash:016x}: {:?}", own.failed());
-            assert!(Arc::ptr_eq(&usual.plan, &own.plan), "{hash:016x} binds something else");
         }
     }
 

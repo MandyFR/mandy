@@ -55,6 +55,7 @@ struct SPIRV_Cross_Input
 groupshared uint _92[640];
 
 #include "trace_shadow_rays.hlsli"
+#include "counts.hlsli"
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -7220,7 +7221,7 @@ void comp_main()
                     else
                     {
                         uint _22468;
-                        heap_uav_raw(min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedAdd(shifted(min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT), (min(0u, 2147483584u) >> 2u) * 4 + 0), countbits(_22450), _22468);
+                        _22468 = counted_add(_62, min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT), shifted(min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT), (min(0u, 2147483584u) >> 2u) * 4 + 0), countbits(_22450));
                         _24222 = _22468;
                     }
                     _22469 = _24222;
@@ -7242,7 +7243,7 @@ void comp_main()
                     if (!_22487)
                     {
                         uint _22498;
-                        heap_uav_raw(min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedMax(shifted(min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT), (min(4u, 2147483584u) >> 2u) * 4 + 0), _22482, _22498);
+                        _22498 = counted_max(_62, min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT), shifted(min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT), (min(4u, 2147483584u) >> 2u) * 4 + 0), _22482);
                     }
                     bool _22500 = _22333 ? (!_22423) : true;
                     if (!(_15594 ? (_22317 ? (_22319 || _22500) : _22500) : true))
@@ -7267,7 +7268,7 @@ void comp_main()
                             else
                             {
                                 uint _22534;
-                                heap_uav_raw(min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedAdd(shifted(min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT), (_453 >> 2u) * 4 + 0), countbits(_22518), _22534);
+                                _22534 = counted_add(_62, min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT), shifted(min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT), (_453 >> 2u) * 4 + 0), countbits(_22518));
                                 _24221 = _22534;
                             }
                             _22535 = _24221;

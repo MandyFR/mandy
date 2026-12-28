@@ -27,8 +27,10 @@ const LIBRARY: &str = "leonida_native.dll";
 const MAKER: &str = "make-pack.exe";
 const RUNTIME: &str = "D3D12/D3D12Core.dll";
 const PACK: &str = "render.pack";
-/// Another number, and every player's pack is made again.
-const PACK_IS: u32 = 1;
+/// Another number, and every player's pack is made again: one more with each change of what `make-pack` makes.
+/// (2: the light grid, foliage and one answer for both halves of a pair, after Mandy 2.2.2.)
+/// (3: the light on the ground behind what moves away, the clean-up of the visibility heap, and Arc A cards.)
+const PACK_IS: u32 = 3;
 /// In front of what the launcher shows of a start that takes minutes: `@progress <shaders | pipelines> <done> <of so many> <seconds left>`, the one
 /// form it reads. Its own process says so with this variable.
 const PROGRESS: &str = "@progress ";
@@ -188,11 +190,29 @@ fn pack_is_there(made: &Path, made_for: &str) -> bool {
     !made.join("render.pack.damaged").exists() && std::fs::read_to_string(note(made)).is_ok_and(|n| n.trim() == format!("{made_for} {}", pack.len()))
 }
 
+/// What is begun has the number too: the next version must not go on with programs the one before translated.
+fn unfinished() -> String {
+    format!("{PACK}.part{PACK_IS}")
+}
+
+/// What another version began and nobody ends any more (`make-pack` keeps its pieces in `<name>.work`).
+fn forget_older_work(made: &Path) {
+    let (part, ours) = (format!("{PACK}.part"), unfinished());
+    for entry in std::fs::read_dir(made).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(&part) || name == ours || name == format!("{ours}.work") {
+            continue;
+        }
+        let _ = if entry.path().is_dir() { std::fs::remove_dir_all(entry.path()) } else { std::fs::remove_file(entry.path()) };
+    }
+}
+
 /// The game's programs, out of the player's own files. What is begun is kept, and the next time goes on there.
 fn make_pack(maker: &Path, game: &Path, made: &Path, kind: &str, made_for: &str) -> Said<()> {
     println!("native: the game's shaders are made ready for this card, once: this takes minutes");
     let _ = std::io::stdout().flush();
-    let (pack, new) = (made.join(PACK), made.join("render.pack.part"));
+    let (pack, new) = (made.join(PACK), made.join(unfinished()));
+    forget_older_work(made);
     let began = Instant::now();
     // (One thread is left to whatever else the player does meanwhile.)
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1);
@@ -364,6 +384,25 @@ mod tests {
     }
 
     #[test]
+    fn what_another_version_began_is_not_gone_on_with() {
+        let at = Scratch::new("begun");
+        let ours = format!("{}.work", unfinished());
+        for folder in ["render.pack.part.work", "render.pack.part1.work", &ours, "D3D12"] {
+            std::fs::create_dir_all(at.0.join(folder)).unwrap();
+            std::fs::write(at.0.join(folder).join("programs-nvidia-32"), b"1").unwrap();
+        }
+        for file in ["render.pack.part", PACK, "render.pack.from"] {
+            std::fs::write(at.0.join(file), b"1").unwrap();
+        }
+        forget_older_work(&at.0);
+        let mut left: Vec<String> = std::fs::read_dir(&at.0).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        let mut kept = ["D3D12".to_owned(), PACK.to_owned(), "render.pack.from".to_owned(), ours];
+        kept.sort();
+        assert_eq!(left, kept);
+    }
+
+    #[test]
     fn two_games_do_not_play_with_the_same_saves() {
         let at = Scratch::new("playing");
         assert!(!somebody_plays(&at.0));
@@ -410,10 +449,10 @@ mod tests {
     #[test]
     fn mandys_settings_are_only_read() {
         let at = Scratch::new("settings");
-        let text = "resolution = 5120x2160\nupscaler = xess\n";
+        let text = "resolution = 3840x1080\nupscaler = xess\n";
         std::fs::write(at.0.join("settings.ini"), text).unwrap();
         settings(&at.0);
-        assert_eq!(leonida_native_pc::settings::lacking(&at.0), ["resolution = 5120x2160"]);
+        assert_eq!(leonida_native_pc::settings::lacking(&at.0), ["resolution = 3840x1080"]);
         assert_eq!(std::fs::read_to_string(at.0.join("settings.ini")).unwrap(), text);
         assert_eq!(std::fs::read_dir(&at.0).unwrap().count(), 1, "no copy of them is made");
     }

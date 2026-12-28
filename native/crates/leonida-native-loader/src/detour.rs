@@ -269,6 +269,29 @@ unsafe fn replace_code(target: usize, entry: &[u8], hook: usize) -> Result<(), D
     Ok(())
 }
 
+/// Whether a function begins with a jump to somewhere else: another
+/// program's hook (a mod's, an overlay's). None of the title's begins so.
+fn hooked(begins: &[u8]) -> bool {
+    matches!(begins, [0xE9, ..] | [0xFF, 0x25, ..] | [0x48, 0xB8, ..])
+}
+
+/// [`replace`], for a hook that needs nothing of what was there: another
+/// program's hook that was there first goes, and what the function began
+/// with then comes back, for the log. Any other code is refused as there,
+/// and the error says how it begins.
+///
+/// # Safety
+/// As for [`replace`]; 16 bytes are mapped there.
+pub unsafe fn take(target: usize, entry: &[u8], hook: usize) -> Result<Option<[u8; 16]>, String> {
+    // SAFETY: the function's beginning, in mapped code.
+    let is: [u8; 16] = unsafe { (target as *const [u8; 16]).read_unaligned() };
+    let theirs = entry.len() <= is.len() && is[..entry.len()] != *entry && hooked(&is);
+    let begins = if theirs { &is[..entry.len()] } else { entry };
+    // SAFETY: as this function's contract; none of the title runs yet, so nobody is in the hook that goes.
+    unsafe { replace(target, begins, hook) }.map_err(|e| format!("{e} (it begins {is:02x?})"))?;
+    Ok(theirs.then_some(is))
+}
+
 /// Makes the call at `target` (the five bytes `old`: `E8` and a 32-bit
 /// displacement) call `hook` in place of the function it named; the
 /// arguments and the return are the instruction's own, so `hook` has the
@@ -441,6 +464,37 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mod's hook that was there first gives way; other code is refused, and said.
+    #[test]
+    fn a_hook_that_was_there_first_gives_way() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, VirtualAlloc};
+        extern "system" fn ours() -> u32 {
+            7
+        }
+        // SAFETY: a page of our own, which stays.
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as usize;
+        assert_ne!(page, 0);
+        // mov eax, 5; ret
+        let entry = [0xB8, 5, 0, 0, 0, 0xC3];
+        let took = |begins: &[u8]| {
+            // SAFETY: the page has room for it, and nobody runs it meanwhile.
+            unsafe {
+                std::ptr::write_bytes(page as *mut u8, 0xCC, 32);
+                std::ptr::copy_nonoverlapping(begins.as_ptr(), page as *mut u8, begins.len());
+                take(page, &entry, ours as *const () as usize)
+            }
+        };
+        // SAFETY: the function that is there by then.
+        let run = || unsafe { std::mem::transmute::<usize, extern "system" fn() -> u32>(page)() };
+        assert_eq!((took(&entry), run()), (Ok(None), 7));
+        for hook in [&[0xE9, 1, 2, 3, 4, 0x90][..], &[0xFF, 0x25, 0, 0, 0, 0], &[0x48, 0xB8, 1, 2, 3, 4]] {
+            let was = took(hook).unwrap().unwrap();
+            assert_eq!((&was[..6], run()), (hook, 7));
+        }
+        let why = took(&[0xB8, 6, 0, 0, 0, 0xC3]).unwrap_err();
+        assert!(why.contains("is not the code") && why.contains("(it begins [b8, 06, 00"), "{why}");
+    }
 
     /// One instruction is changed over and over while another thread runs it: it answers as the old one or the new one.
     #[test]

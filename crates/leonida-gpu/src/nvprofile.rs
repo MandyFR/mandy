@@ -23,8 +23,9 @@ pub const SHADER_HEAP_SETTING: u32 = 0x001A_BC0F;
 pub const PROFILE: &str = "Mandy (shader heap)";
 /// The sizes offered, MiB.
 pub const SIZES_MB: [u32; 2] = [1024, 2048];
-/// The exe names the game runs under: the runtime, and the copy the launcher starts for Smooth Motion.
-pub const GAME_EXES: [&str; 2] = ["leonida.exe", "leonida_sm.exe"];
+/// The exe names the game runs under: the runtime, the copy the launcher starts for Smooth Motion, and the native engine's
+/// program, which the driver knows by its own name.
+pub const GAME_EXES: [&str; 3] = ["leonida.exe", "leonida_sm.exe", "leonida-native-game.exe"];
 /// The exe names `--check` reads ([`checked_exe_names`]): the runtime only, as nothing on this line starts
 /// `leonida_sm.exe`; [`install`] still writes all of [`GAME_EXES`].
 pub const RUN_EXES: [&str; 1] = ["leonida.exe"];
@@ -629,9 +630,9 @@ mod tests {
         ];
         assert_eq!(
             exe_names(&extra),
-            ["leonida.exe", "leonida_sm.exe", "other.exe"]
+            ["leonida.exe", "leonida_sm.exe", "leonida-native-game.exe", "other.exe"]
         );
-        assert_eq!(exe_names(&[]), ["leonida.exe", "leonida_sm.exe"]);
+        assert_eq!(exe_names(&[]), GAME_EXES);
     }
 
     #[test]
@@ -649,7 +650,7 @@ mod tests {
         assert_eq!(PROFILE, "Mandy (shader heap)");
         assert_eq!(SHADER_HEAP_SETTING, 0x001A_BC0F);
         assert_eq!(SIZES_MB, [1024, 2048]);
-        assert_eq!(GAME_EXES, ["leonida.exe", "leonida_sm.exe"]);
+        assert_eq!(GAME_EXES, ["leonida.exe", "leonida_sm.exe", "leonida-native-game.exe"]);
         assert_eq!(BETA_PROFILE, "Leonida (shader heap)");
     }
 
@@ -807,7 +808,7 @@ mod tests {
             drs.left(),
             [
                 (BETA_PROFILE.to_owned(), heap, names(&["leonida.exe"])),
-                (PROFILE.to_owned(), heap, names(&["leonida_sm.exe"])),
+                (PROFILE.to_owned(), heap, names(&["leonida_sm.exe", "leonida-native-game.exe"])),
             ]
         );
         assert_eq!(drs.saves.get(), 1);

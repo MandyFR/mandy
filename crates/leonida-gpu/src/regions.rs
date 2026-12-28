@@ -674,7 +674,7 @@ impl<const INLINE: usize> RangeSet<INLINE> {
             .any(|&(b, e)| b < end && at < e)
     }
 
-    #[cfg(feature = "diagnostics")]
+    /// What the ranges have of `[from, to)`: (start, end), in order.
     fn parts(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
         let count = self.count.load(Acquire);
         if count == 0 || from >= to {
@@ -906,6 +906,11 @@ fn coherent(base: usize, len: usize, protect: u32) {
 /// write-combined heap committed as it is used (`crate::wcdemand`) stays
 /// one of them: a read outside a live allocation commits its page.
 static COMMITTED: RangeSet<HEAP_INLINE> = RangeSet::new();
+
+/// Those heaps: (start, length).
+pub(crate) fn committed_heaps() -> Vec<(usize, usize)> {
+    COMMITTED.parts(0, usize::MAX).into_iter().map(|(from, to)| (from, to - from)).collect()
+}
 
 /// Whether all of `[at, at + len)` lies in one of the title's heaps
 /// committed at their reservation; a `len` of 0 asks about the byte at

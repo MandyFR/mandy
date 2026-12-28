@@ -1,4 +1,4 @@
-//! A frame's jobs find no context free (`+0x8f67e7`, build 1.0.2.1).
+//! A frame's jobs find no context free (`+0x8f67e7`, build b99f876b).
 //!
 //! The game keeps a few contexts for the jobs of its frames in a pool. Where none is free it stops itself with `int3`: that happens when a frame took
 //! so long that the ones before still hold all of them. They come back when those jobs end, so the thread waits here and then takes one the game's own

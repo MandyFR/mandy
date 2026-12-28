@@ -227,8 +227,9 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     const refused = await settings.setPath('leonidaExe', leonidaExe)
     if (refused === null) notify({ tone: 'info', title: t('update.installed', { version }) })
     else notify({ tone: 'error', title: t('update.failed'), body: refused })
-    // An update on offer may be this one, given as a zip.
-    if (update.state.kind === 'available') void update.check()
+    // An update on offer may be this one, given as a zip; after an older version there is one again. (Not while an update
+    // installs: the store does not check then.)
+    void update.check()
     // Another path is read anew by itself (wiring.svelte.ts `watchPaths`).
     if (!same) return
     void settings.loadValues().then(() => setup.refresh())

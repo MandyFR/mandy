@@ -1263,6 +1263,26 @@ pub struct HeapEvents {
     /// the record's size.
     pub draw_record_at: usize,
     pub draw_record: usize,
+    pub page_leaving: PageLeaving,
+}
+
+/// Where a context lets its transient page go, detoured to learn what it
+/// never wrote of it (`LEONIDA_FED_FLOOR`). Each takes the
+/// context's page state (`cmdbuf`) first, where the cursor still stands at
+/// entry. All five are needed: with one missing the switch is off.
+#[derive(Debug, Clone, Copy)]
+pub struct PageLeaving {
+    /// The page is full: the allocation is tried again, then a new page is
+    /// taken and the old one's reference dropped. Graphics, graphics with
+    /// 16-byte alignment, async compute.
+    pub page_full: Function,
+    pub page_full_aligned: Function,
+    pub async_page_full: Function,
+    /// The graphics context's close, which drops the page when the byte of
+    /// its second argument is 0.
+    pub close: Function,
+    /// The async compute context's close.
+    pub async_close: Function,
 }
 
 /// The instance lists a view's finish job fills on the CPU
@@ -1818,6 +1838,9 @@ pub struct SlotPool {
     pub take: Function,
     /// The whole of it.
     pub whole: Code,
+    /// Gives a slot back: its address. As above.
+    pub give: Function,
+    pub give_whole: Code,
     /// Offsets in the image: the word, and the first slot.
     pub free: usize,
     pub slots: usize,
@@ -1832,6 +1855,9 @@ pub const SLOT_POOLS: [SlotPool; 2] = [
         // mov rax, [rip + ...].
         take: Function { rva: 0x55D_43A0, entry: Code::new(7, 0x07c2_6fc7_512e_9dea), rip_relative: &[3] },
         whole: Code::new(48, 0xef36_c9a9_4fd7_0874),
+        // lea rax, [rip + ...].
+        give: Function { rva: 0x503_0CD0, entry: Code::new(7, 0x2cda_9ea7_3ca8_76bd), rip_relative: &[3] },
+        give_whole: Code::new(31, 0x1d0f_8259_0675_a75f),
         free: 0x9FE_5F00,
         slots: 0x9FE_5BC0,
         stride: 8,
@@ -1840,12 +1866,89 @@ pub const SLOT_POOLS: [SlotPool; 2] = [
     SlotPool {
         take: Function { rva: 0xAD_5DB0, entry: Code::new(7, 0xd0c4_8284_7f5b_b83f), rip_relative: &[3] },
         whole: Code::new(55, 0xccfd_5ed6_4f72_9824),
+        give: Function { rva: 0x44_8320, entry: Code::new(7, 0xc71b_ca11_bfc1_6d76), rip_relative: &[3] },
+        give_whole: Code::new(37, 0x72f6_2cac_8b61_b570),
         free: 0x9FE_5F08,
         slots: 0x9FE_5D00,
         stride: 0x20,
         count: 16,
     },
 ];
+
+/// The copy of the phone's photo, called right after its shutter flash is drawn over the same image (`apps/leonida`
+/// `photo_flash.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct PhotoFlash {
+    /// In the same pass, the load of the flash's colour from the pass's state (`rdi`), whose fourth float at
+    /// [`Self::ALPHA`] is its alpha. (Not a function: only compared.)
+    pub colour: Function,
+    /// The copy, with that state in `rdi` still.
+    pub copy: CallSite,
+}
+
+impl PhotoFlash {
+    /// The flash's alpha in the pass's state.
+    pub const ALPHA: usize = 0x1_0FEC;
+}
+
+/// The further points a vehicle's distances to the cameras are worked out from: a list on the heap that one function
+/// adds to every frame, and that another copies now and then into 256 floats on its stack (`apps/leonida`
+/// `detail_points.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct DetailPoints {
+    /// The function that copies them and empties the list, whole. (Only compared.)
+    pub reader: Function,
+    /// What adds a point: from the load of `rdx` ahead of [`Self::room`] to the jump behind it. (Not a function.)
+    pub around: Function,
+    /// In there, `mov eax, [rbp + COUNT]` and `cmp eax, [rbp + ROOM]`: the list's owner in `rbp`.
+    pub room: Function,
+}
+
+impl DetailPoints {
+    /// In the owner: how many the list has room for, how many it has, and where they are.
+    pub const ROOM: usize = 0x4C8;
+    pub const COUNT: usize = 0x4CC;
+    pub const POINTS: usize = 0x4D0;
+}
+
+/// The title's pool of jobs it hands to its workers, where it is found empty and where a job goes back (`apps/leonida`
+/// `spare_jobs.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct SpareJobs {
+    /// From the look at the pool's head to the end of the wait for a job. (Not a function: only compared.)
+    pub taking: Function,
+    /// The wait's first instruction, `mov [rsp + 0x28], r14`: the pool in `r12`, the request in `rsi`.
+    pub empty: Function,
+    /// Where the title goes on with its job in `rbx`.
+    pub taken: usize,
+    /// What gives a job (`rsi`) back to the pool. (Not a function: only compared.)
+    pub giving: Function,
+    /// Its first instruction, the load of the pool into `rcx`.
+    pub give: Function,
+    /// Where the title goes on once it is back.
+    pub given: usize,
+    /// The offset in the image of the pool's address.
+    pub pool: usize,
+}
+
+impl SpareJobs {
+    /// In a request's flags (at 8): the caller wants the job's number in the pool as well.
+    pub const NUMBERED: u8 = 0x10;
+    /// The bytes of a job, and where the pool has them.
+    pub const JOB: usize = 0x130;
+    pub const STRIDE: usize = 8;
+}
+
+/// [`SpareJobs`] of build 1.0.2.1.
+pub const SPARE_JOBS: SpareJobs = SpareJobs {
+    taking: Function { rva: 0x5_4907, entry: Code::new(318, 0x5c43_1f12_c146_c554), rip_relative: &[] },
+    empty: Function { rva: 0x5_4982, entry: Code::new(5, 0x47bc_5304_92b6_955a), rip_relative: &[] },
+    taken: 0x5_4A45,
+    giving: Function { rva: 0x256_FD63, entry: Code::new(146, 0xc6fa_acce_a9ba_8bfa), rip_relative: &[] },
+    give: Function { rva: 0x256_FD63, entry: Code::new(7, 0xa836_f32e_8666_918a), rip_relative: &[3] },
+    given: 0x256_FDF5,
+    pool: 0x764_A8F0,
+};
 
 /// A search in the title's table of what a frame draws that has no end where there is nothing to find (`apps/leonida`
 /// `list_search.rs`). Every other search of the table ends at a group with a place never used.
@@ -2214,6 +2317,9 @@ pub struct Hooks {
     pub unsubscribes: Option<[Unsubscribe; 2]>,
     pub slot_pools: Option<[SlotPool; 2]>,
     pub list_search: Option<ListSearch>,
+    pub photo_flash: Option<PhotoFlash>,
+    pub detail_points: Option<DetailPoints>,
+    pub spare_jobs: Option<SpareJobs>,
     pub late_mark: Option<LateMark>,
     pub texture_pool: Option<TexturePool>,
     pub reset_pass: Option<ResetPass>,
@@ -2223,6 +2329,8 @@ pub struct Hooks {
     pub way_stored: Option<Function>,
     pub broken_halves: Option<BrokenHalves>,
     pub script_end: Option<ScriptEnd>,
+    /// `() -> i32`: the frame rate the title runs for, as the command of the scripts that answers it asks (`apps/leonida` `script_rate.rs`).
+    pub script_rate: Option<CallSite>,
     pub record_sets: Option<RecordSets>,
     pub water_order: Option<WaterOrder>,
     pub occlusion: Option<Occlusion>,
@@ -2773,6 +2881,16 @@ const HOOKS: &[Hooks] = &[Hooks {
         look: 0x50E_B80F,
         leave: 0x50E_B910,
     }),
+    photo_flash: Some(PhotoFlash {
+        colour: Function { rva: 0x17C_1AA2, entry: Code::new(8, 0xf3a0_5ae2_5ae3_54d9), rip_relative: &[] },
+        copy: CallSite { rva: 0x17C_1B25, target: 0x28C_04D0 },
+    }),
+    detail_points: Some(DetailPoints {
+        reader: Function { rva: 0x3D4_3BD0, entry: Code::new(4261, 0xa90d_e379_ac70_d7ca), rip_relative: &[] },
+        around: Function { rva: 0x314_BC8F, entry: Code::new(23, 0x8dbe_9061_c726_3d43), rip_relative: &[] },
+        room: Function { rva: 0x314_BC94, entry: Code::new(12, 0xf3c7_6adc_5100_a4d1), rip_relative: &[] },
+    }),
+    spare_jobs: Some(SPARE_JOBS),
     late_mark: Some(LateMark {
         whole: Function { rva: 0xE5_0F40, entry: Code::new(272, 0x55f6_aaf3_37e2_fb0c), rip_relative: &[] },
         mark: Function { rva: 0xE5_0F92, entry: Code::new(11, 0xecac_06d4_b997_eadf), rip_relative: &[] },
@@ -2799,6 +2917,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         named: CallSite { rva: 0x131_A940, target: 0x6_E840 },
         named_code: Function { rva: 0x6_E840, entry: Code::new(52, 0xb33b_ace0_9aa2_bb8f), rip_relative: &[] },
     }),
+    script_rate: Some(CallSite { rva: 0x3E8_7E6E, target: 0x3EA_F5D0 }),
     script_end: Some(ScriptEnd {
         around: Function { rva: 0x29D_FB5A, entry: Code::new(36, 0x6640_fa8f_53d3_b460), rip_relative: &[] },
         once: CallSite { rva: 0x29D_FB69, target: 0x404_6C20 },
@@ -3282,6 +3401,14 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         draw_record_at: 0x60,
         draw_record: 92,
+        // The whole instructions a detour displaces.
+        page_leaving: PageLeaving {
+            page_full: Function { rva: 0x4D9_F450, entry: Code::new(5, 0x32e7_a4b4_3d7f_319c), rip_relative: &[] },
+            page_full_aligned: Function { rva: 0x517_A480, entry: Code::new(6, 0xfe94_e844_7ef0_8eb7), rip_relative: &[] },
+            async_page_full: Function { rva: 0x4E3_2460, entry: Code::new(6, 0xfe94_e744_7ef0_8d04), rip_relative: &[] },
+            close: Function { rva: 0x4DA_A110, entry: Code::new(6, 0x0441_9686_f252_4e8f), rip_relative: &[] },
+            async_close: Function { rva: 0x4FB_3B70, entry: Code::new(5, 0xfd28_cb75_7896_35ec), rip_relative: &[] },
+        },
     }),
     // The append at title+0x25E6310 (push rsi; push rdi; push rbx; mov eax, 0x20) and its
     // array of 47,500 records of 32 bytes, followed by the next-record pointer.
@@ -3944,7 +4071,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 297);
+        assert_eq!(all.len(), 314);
         let menu = h.pause_menu.unwrap();
         for at in [menu.row, menu.texts[0], menu.texts[1], menu.picture, menu.focusable, menu.confirm] {
             let first = u64::from_le_bytes(there(at, 8).unwrap().try_into().unwrap());

@@ -56,6 +56,15 @@ pub(crate) fn wished() -> u32 {
     [&FIXED, &SET].map(|n| n.load(Relaxed)).into_iter().find(|&bits| bits != 0).unwrap_or_else(|| OTHERWISE.load(Relaxed))
 }
 
+/// Which of these parts the title draws while the settings say nothing. Its own setting says "1/1" then, and it draws two thirds all the same.
+pub(crate) fn unsaid<'a>(parts: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    named(f32::from_bits(OTHERWISE.load(Relaxed)), parts)
+}
+
+fn named<'a>(scale: f32, parts: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    parts.into_iter().find(|text| part(text) == Some(scale))
+}
+
 /// The title's upscaler is asked how large to draw: `(upscaler, *width, *height, output's width, output's height)`. It takes the number at its 0x90.
 const SIZES: Function = Function { rva: 0x7E_9440, entry: &[0xC5, 0xFA, 0x10, 0x81, 0x90, 0x00, 0x00, 0x00], rip_relative: &[] };
 /// `(upscaler) -> f32`: the least the title draws. The larger of that and the number is at its 0x94 ([`SETTING`]'s function puts it there).
@@ -130,6 +139,15 @@ mod tests {
         set(None);
         assert_eq!(f32::from_bits(wished()), TWO_THIRDS);
         assert_eq!(part("2/3"), Some(TWO_THIRDS));
+    }
+
+    #[test]
+    fn the_menu_names_what_is_drawn_while_nothing_is_chosen() {
+        let row = leonida_native_game::settings::SETTINGS.iter().find(|s| s.key == "scaling_mode").unwrap();
+        let parts = || row.choices.iter().map(|c| c.text);
+        assert_eq!(named(TWO_THIRDS, parts()), Some("2/3"));
+        assert_eq!(named(1.0, parts()), Some("1/1"));
+        assert_eq!(named(0.77, parts()), None);
     }
 
     #[test]

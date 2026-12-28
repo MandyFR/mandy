@@ -20,6 +20,7 @@
 //!   [`broken`]: those its compiler crashes on.
 pub(crate) mod advisor;
 mod ahead;
+mod alike;
 mod arch;
 pub mod bindings;
 mod broken;
@@ -31,6 +32,7 @@ mod card;
 pub(crate) mod clock;
 pub(crate) mod compiled;
 mod crash;
+pub(crate) mod crawl;
 pub(crate) use crash::after_loss as watch_the_card;
 pub(crate) mod cvv;
 mod driver;
@@ -39,6 +41,7 @@ pub(crate) mod created;
 pub mod desc;
 pub(crate) mod dlss;
 mod dlssg;
+mod many;
 pub(crate) mod neural;
 mod nvidia_files;
 pub(crate) use nvidia_files::signed as is_signed;
@@ -64,6 +67,7 @@ mod finished;
 pub mod generate;
 mod given_back;
 pub(crate) mod files;
+pub(crate) mod host_cache;
 mod files_card;
 mod files_tiles;
 pub mod frames;
@@ -116,15 +120,19 @@ mod sampler_places;
 pub(crate) mod samplers;
 mod sizes;
 pub(crate) mod slow;
+pub(crate) mod smooth;
 pub(crate) mod space;
+mod stale;
 mod start;
 mod stock;
 mod strangers;
+pub(crate) mod strayed;
 pub(crate) mod streamline;
 mod stretch;
 pub(crate) mod submit;
 pub(crate) mod targets;
 pub(crate) mod textures;
+mod unlocker;
 pub mod upscaler;
 mod tokens;
 mod trial;
@@ -141,10 +149,11 @@ pub(crate) mod testgpu;
 mod barriers_cost;
 #[cfg(test)]
 mod indirect_cost;
+mod itself;
 
 pub use card::{Enough, enough};
 pub(crate) use files::Landing;
-pub use prepare::{compile_everything, only_compiles};
+pub use prepare::{before_the_card, compile_everything, only_compiles};
 pub use start::{Places, install};
 
 /// Makes the device this renderer draws with. An error says what the PC's cards lack. Call once, before anything else asks for a device.

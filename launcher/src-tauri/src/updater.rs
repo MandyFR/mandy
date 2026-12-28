@@ -1600,8 +1600,45 @@ pub(crate) fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(O
     let installed_mandy_exe = entries.iter().any(|(rel, _)| rel == Path::new("mandy.exe"));
 
     entries.extend(launcher.iter().map(|bytes| (PathBuf::from(LAUNCHER_EXE), bytes.clone())));
-    replace::replace_all(install_dir, &entries, |_, _| {})?;
+    place(install_dir, entries)?;
     Ok((launcher, installed_mandy_exe))
+}
+
+/// Puts `entries` in `dir`, all or none; but for the native engine's programs, which the game does not need: an antivirus
+/// that takes one of them does not keep the player from the update. Its ones of before go then, as they fit the `leonida.exe`
+/// of before, and the usual engine plays.
+fn place(dir: &Path, entries: Vec<(PathBuf, Vec<u8>)>) -> Result<()> {
+    let Err(error) = replace::replace_all(dir, &entries, |_, _| {}) else {
+        let _ = fs::remove_file(dir.join(LEFT_OUT));
+        return Ok(());
+    };
+    let (native, rest): (Vec<_>, Vec<_>) = entries.into_iter().partition(|(file, _)| is_native(file));
+    // (`replace_all` put everything back. One that fails for another reason fails again, and says why.)
+    // By its whole name in the folder: the game has a `D3D12Core.dll` of its own. And not for a full disk, nor for a file
+    // another program holds, which are the player's to mend and take nothing away.
+    let said = error.to_string();
+    let its_own = native.iter().any(|(file, _)| said.contains(&*file.to_string_lossy()));
+    if rest.is_empty() || !its_own || said.starts_with("[disk-full]") || said.starts_with("[in-use]") {
+        return Err(error);
+    }
+    replace::replace_all(dir, &rest, |_, _| {})?;
+    // (Before the older ones go: one that is held and stays is not offered then, `native_engine::is_there`.)
+    let _ = fs::write(dir.join(LEFT_OUT), format!("{error:#}\n"));
+    for (file, _) in &native {
+        let _ = fs::remove_file(dir.join(file));
+    }
+    for file in crate::native_engine::FILES {
+        let _ = fs::remove_file(dir.join(file));
+    }
+    Ok(())
+}
+
+/// Beside `leonida.exe` where the last update went on without the native engine: why.
+pub(crate) const LEFT_OUT: &str = "native-left-out.txt";
+
+fn is_native(file: &Path) -> bool {
+    let shipped = file.strip_prefix(crate::native_engine::SHIPPED_IN).unwrap_or(file);
+    crate::native_engine::FILES.iter().any(|native| shipped == Path::new(native))
 }
 
 /// Download, SHA-256 verify, extract, self-replace, and relaunch Mandy from the latest release (see [`check`]).
@@ -1658,16 +1695,31 @@ pub fn note_runtime_version(folder: &Path, version: &str) -> Result<()> {
     fs::write(folder.join(RUNTIME_VERSION_FILE), version).context("Noting the installed version")
 }
 
-/// `info` against the runtime in use (`core_exe`), when an update made it newer than this launcher.
+/// `info` against the runtime in use (`core_exe`), whose version is its own here: an update may have made it newer than
+/// this launcher, and going back to an older version ([`OLDER`]) older. Then the way up again is an update, to this
+/// launcher's version when there is none after it.
 #[cfg(target_os = "linux")]
 pub fn against_installed_runtime(mut info: UpdateInfo, core_exe: &Path) -> UpdateInfo {
-    if let Some(version) = core_exe.parent().and_then(runtime_version)
-        && is_newer(&info.current_version, &version)
-    {
+    if let Some(version) = core_exe.parent().and_then(runtime_version) {
         info.current_version = version;
-        info.update_available &= is_newer(&info.current_version, &info.latest_version);
+        info.update_available = is_newer(&info.current_version, &info.latest_version);
     }
     info
+}
+
+/// The version of Mandy the player has: this launcher's, and on Linux that of the runtime in use.
+fn version_in_use(base: &Path) -> String {
+    let of_runtime = || runtime_version(Config::saved_in(base)?.paths.leonida_exe.parent()?);
+    Some(()).filter(|()| cfg!(target_os = "linux")).and_then(|()| of_runtime()).unwrap_or_else(|| CURRENT_VERSION.to_owned())
+}
+
+/// The release of this launcher's own version, for a runtime that went back to an older one.
+#[cfg(target_os = "linux")]
+fn own_release(base: &Path) -> Result<Option<Offer>> {
+    let log = |line: &str| log_line(base, line);
+    let known = address_book::current(base, &log);
+    let fetch = HttpFetch::new(http_client(Duration::from_secs(20))?, &known);
+    find(&fetch, &Sides::ask(&fetch, &known), &[CURRENT_VERSION.to_owned()], &log).map_err(|error| with_places(base, error))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1678,6 +1730,13 @@ pub fn against_installed_runtime(info: UpdateInfo, _core_exe: &Path) -> UpdateIn
 fn install_latest(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<UpdateInfo> {
     let Checked { info, offer } = checked(base)?;
     let info = against_installed_runtime(info, core_exe);
+    #[cfg(target_os = "linux")]
+    let offer = match offer {
+        None if info.update_available => {
+            Some(own_release(base)?.with_context(|| format!("Mandy v{CURRENT_VERSION} is not online now"))?)
+        }
+        offer => offer,
+    };
     let Some(offer) = offer.filter(|_| info.update_available) else {
         bail!("Mandy v{} is already up to date", info.current_version)
     };
@@ -1689,7 +1748,12 @@ fn install_latest(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<Updat
     ensure_game_closed(&install_dir)?;
     #[cfg(target_os = "linux")]
     let launcher = {
-        let launcher = new_linux_launcher(app, &client, &offer, &temp, &install_dir, base);
+        // (This launcher's own version: it is there.)
+        let launcher = if is_newer(CURRENT_VERSION, &offer.version) {
+            new_linux_launcher(app, &client, &offer, &temp, &install_dir, base)
+        } else {
+            Ok(None)
+        };
         // That download took its time too.
         ensure_game_closed(&install_dir)?;
         launcher
@@ -1878,8 +1942,9 @@ pub fn look_at_zip(base: &Path, path: &Path) -> Result<GivenZip> {
     let fetch = HttpFetch::new(http_client(Duration::from_secs(20))?, &known);
     let origin = origin_of(&fetch, &version, &sha256, &known, &log);
     log(&format!("a zip given by hand, v{version} ({sha256}): {origin:?}"));
-    let older = is_newer(&version, CURRENT_VERSION);
-    let given = GivenZip { path: path.to_owned(), sha256, version, current_version: CURRENT_VERSION.to_owned(), origin, older };
+    let current_version = version_in_use(base);
+    let older = is_newer(&version, &current_version);
+    let given = GivenZip { path: path.to_owned(), sha256, version, current_version, origin, older };
     *GIVEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(given.clone());
     Ok(given)
 }
@@ -1891,6 +1956,15 @@ pub(crate) const OLDER: &[(&str, &str, &str)] = &[
     ("2.2.1", "2026-12-25", "eee33be65a8a3b085af9933c18b0271c1648a992624edc19929419bbd94ffa3c"),
     ("2.2.0", "2026-12-24", "a7b8a80d3343e8710ac26f71f8108cf5fa04c019a349bddb4bd1705a973f8148"),
 ];
+
+/// The first version released for Linux. Those before it run under Proton without what was mended for it: on NVIDIA's
+/// driver the game may not get past its loading screen.
+const FIRST_FOR_LINUX: &str = "2.2.2";
+
+/// Those of [`OLDER`] offered on this system.
+fn older_here(linux: bool) -> Vec<(&'static str, &'static str, &'static str)> {
+    OLDER.iter().copied().filter(|(version, ..)| !linux || !is_newer(version, FIRST_FOR_LINUX)).collect()
+}
 
 /// A version the player can go back to, and the day it came out (`2026-12-25`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -1925,7 +1999,7 @@ pub fn older_versions(base: &Path) -> Result<Vec<Older>> {
     let log = |line: &str| log_line(base, line);
     let known = address_book::current(base, &log);
     let fetch = HttpFetch::new(http_client(Duration::from_secs(20))?, &known);
-    still_there(&fetch, &known, OLDER, &log).map_err(|error| with_places(base, error))
+    still_there(&fetch, &known, &older_here(cfg!(target_os = "linux")), &log).map_err(|error| with_places(base, error))
 }
 
 /// Where the zips of [`OLDER`] are kept between their download and their install.
@@ -1943,7 +2017,8 @@ fn offer_of(sides: &Sides, (version, sha256): (&str, &str)) -> Offer {
 /// Downloads one of the versions of [`OLDER`], for the player who wants it back, and looks at it as at a zip they gave:
 /// nothing is installed before they say so ([`install_zip`]). One downloaded already is not downloaded again.
 pub fn fetch_older(app: &AppHandle, base: &Path, version: &str) -> Result<GivenZip> {
-    let older = OLDER.iter().find(|(known, ..)| *known == version).map(|(known, _, sha256)| (*known, *sha256)).context("No version to go back to")?;
+    let offered = older_here(cfg!(target_os = "linux")).into_iter().find(|(known, ..)| *known == version);
+    let older = offered.map(|(known, _, sha256)| (known, sha256)).context("No version to go back to")?;
     let folder = older_folder();
     let path = folder.join(format!("mandy-{}.zip", older.0));
     let there = selfinstall::file_digest(&path).is_ok_and(|(_, sha256)| sha256 == older.1);
@@ -2054,8 +2129,22 @@ pub(crate) mod tests {
         // Another folder chosen since has its own version, and one never updated has none.
         assert!(against_installed_runtime(info("2.1.5"), &other).update_available);
         assert!(against_installed_runtime(info("2.1.5"), Path::new("")).update_available);
+        // Gone back to an older one: the version of this launcher is the way up again.
         note_runtime_version(other.parent().unwrap(), "2.1.3").unwrap();
-        assert_eq!(against_installed_runtime(info("2.1.4"), &other).current_version, "2.1.4");
+        let back = against_installed_runtime(info("2.1.4"), &other);
+        assert_eq!((back.current_version.as_str(), back.update_available), ("2.1.3", true));
+    }
+
+    #[test]
+    fn the_version_in_use_is_that_of_the_runtime_where_it_has_its_own() {
+        let base = tempfile::tempdir().unwrap();
+        assert_eq!(version_in_use(base.path()), CURRENT_VERSION);
+        let mut config = Config::default();
+        config.paths.leonida_exe = base.path().join(GAME_RUNTIME);
+        config.save(base.path()).unwrap();
+        assert_eq!(version_in_use(base.path()), CURRENT_VERSION, "never noted");
+        note_runtime_version(base.path(), "2.1.3").unwrap();
+        assert_eq!(version_in_use(base.path()), if cfg!(target_os = "linux") { "2.1.3" } else { CURRENT_VERSION });
     }
 
     #[test]
@@ -2769,6 +2858,15 @@ pub(crate) mod tests {
         assert!(is_unreachable(&there(&nobody_answers).unwrap_err()) || no_answer(&there(&nobody_answers).unwrap_err()).is_some());
     }
 
+    #[test]
+    fn linux_goes_back_to_no_version_from_before_its_first() {
+        assert_eq!(older_here(false), OLDER);
+        let of_linux = older_here(true);
+        assert!(of_linux.iter().all(|(version, ..)| *version == FIRST_FOR_LINUX || is_newer(FIRST_FOR_LINUX, version)), "{of_linux:?}");
+        // All the others are there, that first one too once it is an older one.
+        assert_eq!(OLDER.len() - of_linux.len(), OLDER.iter().filter(|(version, ..)| ["2.2.1", "2.2.0"].contains(version)).count());
+    }
+
     /// Going back: an older version, and that very file, whatever the hosts have or say.
     #[test]
     fn the_version_to_go_back_to_is_an_older_one_and_its_own_file() {
@@ -3227,6 +3325,53 @@ pub(crate) mod tests {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).unwrap();
         assert_eq!((bytes, length), (body, Some(300 * 1024)));
+    }
+
+    /// As a player met it: an antivirus took `make-pack.exe`, and there was no update at all.
+    #[test]
+    fn a_native_program_that_cannot_be_written_does_not_keep_the_update_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |file: &str| dir.path().join(file);
+        let files = || [("leonida.exe", "new"), ("native/leonida-native.exe", "new"), ("native/make-pack.exe", "new")].map(|(f, b)| (PathBuf::from(f), b.as_bytes().to_vec())).to_vec();
+        fs::create_dir_all(at("native")).unwrap();
+        fs::write(at("leonida.exe"), "old").unwrap();
+        fs::write(at("native/leonida-native.exe"), "old").unwrap();
+        // (A folder where the file is to be written first: refused, as by an antivirus.)
+        let refused = replace::staged(&at("native/make-pack.exe"));
+        fs::create_dir(&refused).unwrap();
+        place(dir.path(), files()).unwrap();
+        assert_eq!(fs::read(at("leonida.exe")).unwrap(), b"new");
+        assert!(!at("native/leonida-native.exe").exists(), "the one of before does not fit the new leonida.exe");
+        assert!(fs::read_to_string(at(LEFT_OUT)).unwrap().contains("make-pack.exe"));
+        // The next one has them all, and nothing is said any more.
+        fs::remove_dir(&refused).unwrap();
+        place(dir.path(), files()).unwrap();
+        assert_eq!(fs::read(at("native/make-pack.exe")).unwrap(), b"new");
+        assert!(!at(LEFT_OUT).exists());
+        // Another file that is refused stops it all, as before.
+        fs::create_dir(replace::staged(&at("leonida.exe"))).unwrap();
+        let newer = files().into_iter().map(|(file, _)| (file, b"newer".to_vec())).collect();
+        assert!(place(dir.path(), newer).is_err());
+        assert_eq!((fs::read(at("leonida.exe")).unwrap(), fs::read(at("native/make-pack.exe")).unwrap()), (b"new".to_vec(), b"new".to_vec()));
+        fs::remove_dir(replace::staged(&at("leonida.exe"))).unwrap();
+        // The game's own file of the same name as one of the native engine's is the game's.
+        fs::create_dir_all(at("D3D12")).unwrap();
+        fs::create_dir(replace::staged(&at("D3D12/D3D12Core.dll"))).unwrap();
+        let two = ["D3D12/D3D12Core.dll", "native/D3D12/D3D12Core.dll"].map(|file| (PathBuf::from(file), b"newer".to_vec())).to_vec();
+        assert!(place(dir.path(), two).is_err());
+        assert!(at("native/make-pack.exe").exists());
+        // One of the native engine's that another program holds: nothing is taken away, and the player is told.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let held = fs::OpenOptions::new().read(true).share_mode(0).open(at("native/make-pack.exe")).unwrap();
+            let newer = files().into_iter().map(|(file, _)| (file, b"newer".to_vec())).collect();
+            assert!(place(dir.path(), newer).unwrap_err().to_string().starts_with("[in-use]"));
+            drop(held);
+            assert_eq!(fs::read(at("leonida.exe")).unwrap(), b"new");
+            assert!(at("native/leonida-native.exe").exists() && !at(LEFT_OUT).exists());
+        }
+        assert!(is_native(Path::new("scripts/native/make-pack.exe")) && !is_native(Path::new("leonida.exe")));
     }
 
     #[test]

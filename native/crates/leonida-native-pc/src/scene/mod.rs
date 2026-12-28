@@ -48,6 +48,9 @@ use world::{World, camera_away};
 /// A shot not written in this long loses the run: the presenter stopped
 /// presenting, or the picture was never read back.
 const SHOT_MOST_MS: u128 = 30_000;
+/// A measure waits this long at most for the title's idle camera to go, and this long after it for the streets to be back.
+const IDLE_MOST_MS: u128 = 30_000;
+const AFTER_IDLE_MS: u128 = 2_000;
 /// No pipeline may be asked for in this long before the PC renderer counts as ready.
 const STILL_MS: u128 = 3_000;
 /// Ticks the player ped must be there, and then ticks of the world after
@@ -326,7 +329,8 @@ enum Doing {
     Next,
     Go(Box<Go>),
     Wait { until_ms: u128 },
-    Measure { name: String, ms: u128, until_ms: u128 },
+    /// `most_ms`: when it ends whatever the title's idle camera does.
+    Measure { name: String, ms: u128, until_ms: u128, most_ms: u128 },
     /// Until the PC renderer has every pipeline it asked for, for [`STILL_MS`] together (`since_ms`), or that long.
     Ready { until_ms: u128, since_ms: Option<u128> },
     Shot { name: String, path: PathBuf, since_ms: u128 },
@@ -475,7 +479,7 @@ impl Scene {
                             tracing::info!("scene: weather {name}, {}", stamp(frame));
                         }
                         Step::Wait(ms) => self.doing = Doing::Wait { until_ms: now + ms },
-                        Step::Measure(name, ms) => self.doing = Doing::Measure { name, ms, until_ms: now + ms },
+                        Step::Measure(name, ms) => self.doing = Doing::Measure { name, ms, until_ms: now + ms, most_ms: now + ms + IDLE_MOST_MS },
                         Step::Decide => match self.bench.as_mut().map_or(Ok(Vec::new()), bench::Bench::decide) {
                             Ok(more) => self.steps.extend(more),
                             Err(why) => return Some(End::Lost(why)),
@@ -536,9 +540,17 @@ impl Scene {
                     }
                     self.doing = Doing::Next;
                 }
-                Doing::Measure { name, ms, until_ms } => {
-                    if (self.ms)() < *until_ms {
+                Doing::Measure { name, ms, until_ms, most_ms } => {
+                    let now = (self.ms)();
+                    // What the idle camera looks at (the ground, the sky) says nothing about the place: the time begins again once it is gone.
+                    if self.hold.idle() && now < *most_ms {
+                        *until_ms = (now + AFTER_IDLE_MS + *ms).min(*most_ms + *ms);
+                    }
+                    if now < *until_ms {
                         return None;
+                    }
+                    if self.hold.idle() {
+                        tracing::warn!("scene: measure {name}: the title's idle camera stayed, so this is what it looked at, {}", stamp(frame));
                     }
                     let times = latest(&crate::render::frames::last_minute(), *ms as f32);
                     let long: f32 = times.iter().sum();
@@ -911,7 +923,8 @@ mod tests {
         assert!(order("wind 0") < order("scale 0"));
         assert!(seen.contains(&"visible false".to_owned()));
         assert!(seen.contains(&"no population".to_owned()));
-        assert!(seen.contains(&"clear".to_owned()));
+        assert!(seen.contains(&"empty true".to_owned()));
+        assert!(seen.contains(&"empty false".to_owned()), "{seen:?}");
         // The end gives time and wind back and shows the player again.
         assert!(seen.contains(&"scale 1".to_owned()) && seen.contains(&"wind -1".to_owned()), "{seen:?}");
         assert!(world.hidings.get() <= 1);

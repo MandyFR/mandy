@@ -1,6 +1,6 @@
 //! What a program reads, written as the renderer reads it (`leonida-native-pc`, `render/bindings.rs`: tag `VSH5`).
 use leonida_native_shader::emit::sites::{RTAS_VIEWS, SLOT_RTAS, USER_RTAS};
-use leonida_native_shader::emit::{EVERY_ENTRY, HostShader, ROOTED_CBV, SLOT_FAULTS, USER_GROUP_BASE, USER_QUAD_MASK, USER_RAW_SHIFTS, USER_VIEW_ADDRESS, WHOLE_LIST};
+use leonida_native_shader::emit::{EVERY_ENTRY, HostShader, ROOTED_CBV, SLOT_FAULTS, USER_FRAMES, USER_GROUP_BASE, USER_QUAD_MASK, USER_RAW_SHIFTS, USER_VIEW_ADDRESS, WHOLE_LIST};
 use leonida_native_shader::{HwStage, NativeProgram, ResourceType, RootType};
 
 /// Words of a view's record in a table.
@@ -10,6 +10,7 @@ const FROM_US: u32 = 6;
 const ZERO: u32 = FROM_US + 0x10a;
 /// The renderer's word of how early the raw views begin that a program's own registers show.
 const RAW_SHIFTS: u32 = FROM_US + 0x10b;
+const FRAMES: u32 = FROM_US + 0x10c;
 
 /// A structure for rays a program traces: `t<248 + k>`, at an entry of a table. `places`: it looks up the triangles it hits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,24 +37,6 @@ impl Words {
         self.word(b.len() as u32);
         self.0.extend(b);
     }
-}
-
-/// Whether what [`written`] made of a program has constants of a table in the root signature (`b128` and on). None where it cannot be read.
-pub fn roots_constants(written: &[u8]) -> Option<bool> {
-    let mut rest = written.strip_prefix(b"VSH5")?;
-    let mut take = |bytes: usize| {
-        let (one, behind) = rest.split_at_checked(bytes)?;
-        rest = behind;
-        Some(one)
-    };
-    take(4)?;
-    // (An empty list, the user data, the samplers and the static ones, by the bytes of a row.)
-    for row in [1, 16, 16, 40] {
-        let count = u32::from_le_bytes(*take(4)?.first_chunk()?) as usize;
-        take(count.checked_mul(row)?)?;
-    }
-    let count = u32::from_le_bytes(*take(4)?.first_chunk()?) as usize;
-    Some(take(count)?.iter().any(|&b| b >= ROOTED_CBV))
 }
 
 /// The entries of the views in table `slot` the game's program says it uses, without those of constants.
@@ -89,6 +72,7 @@ pub fn written(s: &HostShader, native: &NativeProgram, structures: &[Structure])
                 (ZERO, 0)
             }
             RootType::Other(USER_RAW_SHIFTS) => (RAW_SHIFTS, 0),
+            RootType::Other(USER_FRAMES) => (FRAMES, 0),
             RootType::Other(n @ (USER_GROUP_BASE | USER_QUAD_MASK)) => (FROM_US + n, 0),
             RootType::Other(n) if n == USER_VIEW_ADDRESS || n == USER_VIEW_ADDRESS + 1 => (FROM_US + n, u.dword),
             // How far a root view begins early: nought, the renderer binds the very address. an earlier port's reflections, glass and screen effects:

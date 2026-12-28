@@ -17,18 +17,20 @@ cbuffer C : register(b0) {
     float fit, radar, edge;
     // Where the picture begins on the buffer (src/render/canvas.rs); `size` is how large it is there, and black is around it.
     float2 origin;
-    // How many of the picture's texels go into a pixel, across and down.
-    float by;
+    // How many of the picture's texels go into a pixel across.
+    float by_across;
     // How much of the height is black, from above and from below, beside the interface.
     float beside;
     // How much lighter its dark parts get, on an ordinary screen (origin: NOTICE.md).
     float lift;
-    float unused;
+    // As `by_across`, down: another number where the window stretches its buffers (`Canvas::within`).
+    float by_down;
     // What its red, green and blue are multiplied by besides, for how warm it is (`Wanted::tint`); 1 each: they stay as they are.
     float3 tint;
 };
 SamplerState stretch : register(s0);
 
+static const float2 texels = float2(by_across, by_down);
 static const uint COVERED = 1, UNDER_IS_PLAIN = 2, OVER_IS_PLAIN = 4;
 
 float4 corner(uint i : SV_VertexID) : SV_Position {
@@ -88,8 +90,8 @@ float4 interface_at(Texture2D<float4> laid, float2 p) {
 
 // What is on the picture under a pixel that takes several of its texels: their mean, each as much as is under the pixel, as light.
 float3 mean(Texture2D<float4> picture, float2 p, bool bright) {
-    float2 first = (p - 0.5) * by, last = first + by;
-    float2 most = size * by - 1.0;
+    float2 first = (p - 0.5) * texels, last = first + texels;
+    float2 most = size * texels - 1.0;
     float3 sum = 0.0;
     float parts = 0.0;
     for (float y = floor(first.y); y < last.y; y++) {
@@ -109,7 +111,7 @@ float3 mean(Texture2D<float4> picture, float2 p, bool bright) {
 // The engine's picture under a pixel of the part of the buffer it lies on, as the screen takes its colours.
 float4 picture_at(float2 at) {
     Texture2D<float4> picture = ResourceDescriptorHeap[under];
-    float4 c = float4(by == 1.0 ? picture.Load(int3(at, 0)).rgb : mean(picture, at, white > 0.0 && !(what & UNDER_IS_PLAIN)), 1.0);
+    float4 c = float4(all(texels == 1.0) ? picture.Load(int3(at, 0)).rgb : mean(picture, at, white > 0.0 && !(what & UNDER_IS_PLAIN)), 1.0);
     if (what & UNDER_IS_PLAIN)
         c = brought(c, white);
     return c;

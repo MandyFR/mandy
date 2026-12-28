@@ -62,7 +62,7 @@ pub fn with_raw_rays<R>(f: impl FnOnce() -> R) -> R {
 
 /// Whether program `hash` has a raw form here.
 pub fn has_raw_rays(hash: u64) -> bool {
-    hash == CULL || PASSES.iter().any(|p| p.hash == hash)
+    hash == CULL || PASSES.iter().any(|p| p.hash == hash) || !raw_light::edits(hash).is_empty()
 }
 
 /// What is to be changed in the program that is translated, and what of it was met.
@@ -70,13 +70,21 @@ pub fn has_raw_rays(hash: u64) -> bool {
 pub(super) struct Raw {
     /// 0: nothing.
     hash: u64,
-    met: u8,
+    pub(super) met: u8,
+    pub(super) edits: &'static [(usize, raw_light::Edit)],
 }
 
 impl Raw {
     pub(super) fn of_now() -> Raw {
         let hash = crate::emit::by_hash::current_hash();
-        Raw { hash: if RAW.get() && has_raw_rays(hash) { hash } else { 0 }, met: 0 }
+        if !(RAW.get() && has_raw_rays(hash)) {
+            return Raw::default();
+        }
+        Raw { hash, met: 0, edits: raw_light::edits(hash) }
+    }
+
+    pub(super) fn edit_at(&self, at: usize) -> Option<(usize, raw_light::Edit)> {
+        self.edits.iter().position(|edit| edit.0 == at).map(|which| (which, self.edits[which].1))
     }
 
     /// An error where one of the places was not met.
@@ -84,6 +92,7 @@ impl Raw {
         let all = match self.hash {
             0 => 0,
             CULL => 1,
+            _ if !self.edits.is_empty() => u8::MAX >> (8 - self.edits.len()),
             _ => 3,
         };
         if self.met == all { Ok(()) } else { Err(unsupported(0, "a raw ray's place that is not there")) }
@@ -95,14 +104,18 @@ impl Lower<'_> {
         self.x.p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.machine.offset == at)
     }
 
+    pub(super) fn raw_value(&self, at: usize, reg: Reg) -> Result<Value, Why> {
+        self.raw_inst(at).and_then(|i| i.read(reg)).ok_or("a raw ray's operand")
+    }
+
     /// What the instruction at `at` reads in `reg`.
-    fn raw_read(&mut self, at: usize, reg: Reg) -> Result<V, Why> {
-        let value = self.raw_inst(at).and_then(|i| i.read(reg)).ok_or("a raw ray's operand")?;
+    pub(super) fn raw_read(&mut self, at: usize, reg: Reg) -> Result<V, Why> {
+        let value = self.raw_value(at, reg)?;
         self.i32_of(value)
     }
 
     /// The dword at `byte` of the constants the scalar load at `at` reads.
-    fn raw_constant(&mut self, at: usize, byte: i32) -> Result<V, Why> {
+    pub(super) fn raw_constant(&mut self, at: usize, byte: i32) -> Result<V, Why> {
         let blocks = &self.x.p.blocks;
         let site = blocks.iter().enumerate().find_map(|(b, block)| Some((b, block.insts.iter().position(|i| i.machine.offset == at)?)));
         let (b, i) = site.ok_or("a raw ray's constants")?;
@@ -224,8 +237,22 @@ mod tests {
     #[test]
     fn a_place_that_was_not_met_refuses_the_program() {
         for (hash, all) in [(0, 0), (CULL, 1), (OPAQUE, 3), (PASSES[1].hash, 3), (PASSES[2].hash, 3)] {
-            assert!(Raw { hash, met: all }.whole().is_ok());
-            assert!(hash == 0 || Raw { hash, met: all >> 1 }.whole().is_err());
+            assert!(Raw { hash, met: all, edits: &[] }.whole().is_ok());
+            assert!(hash == 0 || Raw { hash, met: all >> 1, edits: &[] }.whole().is_err());
         }
+    }
+
+    #[test]
+    fn a_program_of_the_light_wants_every_one_of_its_places() {
+        let _hash = crate::emit::by_hash::enter_hash(0x1171_43a2_78e9_a631);
+        assert!(Raw::of_now().edits.is_empty());
+        let mut raw = with_raw_rays(Raw::of_now);
+        let places = raw.edits.len();
+        assert!(places > 0);
+        for which in 0..places {
+            assert!(raw.whole().is_err(), "{which} of {places}");
+            raw.met |= 1 << which;
+        }
+        assert!(raw.whole().is_ok());
     }
 }

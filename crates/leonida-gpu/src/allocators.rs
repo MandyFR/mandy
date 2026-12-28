@@ -442,4 +442,5 @@ pub(crate) fn log(frames: f64) {
         skipped as f64 / frames,
     );
     crate::meshrest::log(frames);
+    crate::meshfence::log(frames);
 }

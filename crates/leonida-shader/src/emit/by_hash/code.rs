@@ -2445,5 +2445,27 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     Code { len: 115072, fnv: 0xeea0_1d78_0b42_dd7c, every_host: true, from: 0xe0, to: 0x100,
         words: &[0x9380_FF01, 0x0009_0000, 0x9382_FF01, 0x0008_0009, 0x8F00_8400, 0x8F02_8402, 0x9001_9001, 0x8801_8101] },
     // (The lighting tiles' lists end here.)
+    // The indirect light's temporal resolve (34fb51b8a0312e82): its history at the setting Low. The program weighs the
+    // history by how well the four texels it comes from match the pixel's surface (v52, 0 until one matches) and multiplies
+    // the history's weight (v35) by that at 0xd84. Its constants give the comparison a tolerance (s42, a float). Where that is
+    // 0, as at Low, all four comparisons are skipped: the match stays 0, the history gets no weight, and each frame starts
+    // from nothing.
+    //
+    // The multiplication goes behind a test of that same tolerance, to the unused words after the program's last instruction:
+    // left out where nothing was compared. A tolerance above 0 takes it as before. (As integers the bits of 0.0 and of every
+    // negative float are at or below 0, those of every float above 0 are over it.) The replacement does the same
+    // (`screen_probes_resolve.hlsli`, `accNormalConf`); this is for where it does not run.
+    // Adapted from a GPL-3.0-or-later port (docs/credits.md).
+    // s_branch 0x1dfc (v_mul_legacy_f32 v35, v35, v52)
+    Code { len: 7808, fnv: 0xe36f_ad00_adf6_e332, from: 0xd84, to: 0xd88, words: &[0xBF82_041D], every_host: true },
+    // s_cmp_le_i32 s42, 0; s_cbranch_scc1 0x1e08; v_mul_legacy_f32 v35, v35, v52; s_branch 0xd88
+    Code {
+        len: 7808,
+        fnv: 0xe36f_ad00_adf6_e332,
+        from: 0x1dfc,
+        to: 0x1e0c,
+        words: &[0xBF05_802A, 0xBF85_0001, 0x0E46_6923, 0xBF82_FBDF],
+        every_host: true,
+    },
 ]
 }

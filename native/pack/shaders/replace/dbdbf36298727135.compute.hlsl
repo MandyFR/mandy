@@ -86,6 +86,7 @@ struct SPIRV_Cross_Input
 
 // view_shifts (t253 space1), table_cbv and spvTextureSize come with the include.
 #include "trace_shadow_rays.hlsli"
+#include "counts.hlsli"
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -8329,7 +8330,7 @@ void comp_main()
                             {
                                 uint _33444 = asuint(asfloat(table_lists.Load<uint>((_33379 >> 2u) * 4 + 0)));
                                 uint _33458;
-                                heap_RWByteAddressBuffer(min(_33444, NULL_SLOT)).InterlockedAdd((min(asuint(asfloat(view_shifts.Load<uint>((min((min(_33444, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 2147483584u) >> 2u) * 4 + 0, countbits(_33432), _33458);
+                                _33458 = counted_add(view_strides, min(_33444, NULL_SLOT), (min(asuint(asfloat(view_shifts.Load<uint>((min((min(_33444, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 2147483584u) >> 2u) * 4 + 0, countbits(_33432));
                                 _35442 = _33458;
                             }
                             _33459 = _35442;
@@ -8354,7 +8355,7 @@ void comp_main()
                                 uint _33490 = asuint(asfloat(view_shifts.Load<uint>((min((min(_33482, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                                 uint _33491 = 4u + _33490;
                                 uint _33499;
-                                heap_RWByteAddressBuffer(min(_33482, NULL_SLOT)).InterlockedMax((min(((_33491 < _33490) ? 4u : _33491), 2147483584u) >> 2u) * 4 + 0, _33472, _33499);
+                                _33499 = counted_max(view_strides, min(_33482, NULL_SLOT), (min(((_33491 < _33490) ? 4u : _33491), 2147483584u) >> 2u) * 4 + 0, _33472);
                             }
                             bool _33501 = _33384 ? (!_33317) : true;
                             if (!(((1u & (_366 >> 4u)) == 1u) ? (_17688 ? (_33330 ? false : _33501) : _33501) : _33501))
@@ -8382,7 +8383,7 @@ void comp_main()
                                         uint _33535 = asuint(asfloat(view_shifts.Load<uint>((min((min(_33527, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                                         uint _33536 = 16u + _33535;
                                         uint _33544;
-                                        heap_RWByteAddressBuffer(min(_33527, NULL_SLOT)).InterlockedAdd((min(((_33536 < _33535) ? 16u : _33536), 2147483584u) >> 2u) * 4 + 0, countbits(_33516), _33544);
+                                        _33544 = counted_add(view_strides, min(_33527, NULL_SLOT), (min(((_33536 < _33535) ? 16u : _33536), 2147483584u) >> 2u) * 4 + 0, countbits(_33516));
                                         _35441 = _33544;
                                     }
                                     _33545 = _35441;
