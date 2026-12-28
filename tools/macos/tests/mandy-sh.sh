@@ -84,6 +84,30 @@ fresh; run LEONIDA_DATA_DIR='Z:\\elsewhere' bash "$MANDY"
 ok "$([ -e "$H/$INI" ] && echo there)" "" "saves elsewhere: nothing is written for them here"
 fresh; run bash "$MANDY" check; ok "$([ -e "$H/data" ] && echo there)" "" "check writes none"
 
+echo "-- for the launcher: exec runs what it names, in the same surroundings"
+args() { grep '^== ' "$SAID" | tail -1; }
+fresh; bridge; run LEONIDA_LANGUAGE=fr bash "$MANDY" exec leonida.exe run 'Z:\game' --console series-x --execute -- -skipToIIS
+ok "$CODE" 0 "it ends as the program does"; ok "$(args)" '== leonida.exe run Z:\game --console series-x --execute -- -skipToIIS' "with these arguments and no others"
+has "$OUT" "the game says something" "what it says goes to who asked"; ok "$(cat "$H/logs/mandy.log" 2>/dev/null)" "" "and not into the log"
+ok "$(said WINEMSYNC) $(said LEONIDA_NATIVE) $(said LEONIDA_LANGUAGE) $(said WINEDLLPATH)" "1 1 fr $H/metalfx" "Wine's settings, and the caller's"
+ok "$([ -e "$H/running" ] && echo there)" "" "nothing is left behind"
+ok "$(option resolution)" "2560x1440" "a first start's picture is written for it too"
+fresh; run FAKE_EXIT=7 bash "$MANDY" exec leonida.exe run x; ok "$CODE" 7 "one that ends badly is told"
+fresh; echo $$ > "$H/running"; run bash "$MANDY" exec leonida.exe displays; ok "$CODE $(args)" "0 == leonida.exe displays" "a question"; ok "$([ -e "$H/$INI" ] && echo there)" "" "writes nothing"
+ok "$(cat "$H/running")" "$$" "nor touches who plays"
+fresh; ln -s /bin/sleep "$A/mandy.sh"; "$A/mandy.sh" 60 & other=$!; echo $other > "$H/running"
+run bash "$MANDY" exec leonida.exe run x; ok "$CODE" 3 "a second game is refused"
+: > "$SAID"; run bash "$MANDY" exec taskkill -im leonida.exe; ok "$CODE $(args)" "0 == taskkill -im leonida.exe" "one that runs can be asked to close"; kill $other
+fresh; rm -r "$H/prefix"; printf compiler > "$H/d3dcompiler_47.dll"; run bash "$MANDY" exec leonida.exe displays
+ok "$CODE $(cat "$SAID")" "2 " "a question makes no prefix"; run bash "$MANDY" exec leonida.exe run x; ok "$CODE" 0 "a game does"; has "$(sed -n 1p "$SAID")" "wineboot" "by wineboot, first"
+fresh; run bash "$MANDY" exec; ok "$CODE $(cat "$SAID")" "2 " "exec of nothing"
+
+echo "-- options writes a first start's picture, and does no more"
+fresh; bridge; run bash "$MANDY" options; ok "$CODE $(option resolution)$(cat "$SAID")" "0 2560x1440" "it is there before a start"
+fresh; bridge; mkdir "$A/other saves"; run LEONIDA_DATA_DIR="Z:$(printf %s "$A/other saves" | tr / '\\')" bash "$MANDY" options
+ok "$(sed -n 's/^resolution = //p' "$A/other saves/7952987A/settings.ini" 2>/dev/null)$([ -e "$H/$INI" ] && echo here)" 2560x1440 "where the saves are"
+fresh; rm "$W/bin/wine"; run bash "$MANDY" options; ok "$CODE $([ -e "$H/$INI" ] && echo there)" "2 " "not before all is there: what Wine can do decides it"
+
 echo "-- the screen's own pixels"
 retina() { grep '^== reg' "$SAID"; }
 fresh; run bash "$MANDY"; ok "$(retina)" "" "a prefix that says something of them is left alone"

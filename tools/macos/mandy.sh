@@ -2,6 +2,9 @@
 # Starts Mandy on a Mac: its native engine under Wine with Apple's D3DMetal (docs/macos.md).
 #   mandy.sh [play]   looks whether all is there, and plays
 #   mandy.sh check    only looks
+#   mandy.sh options  looks, and writes what a first start's picture begins with, if nothing stands there yet
+#   mandy.sh exec <program> [...]  for the launcher: looks, and runs that program in the game's surroundings (leonida.exe with a question, taskkill), or with
+#                     `leonida.exe run` the game; what it says goes to who asked, and only a game is prepared for
 # What it goes by, from the environment or from a line NAME=value in mandy.conf (the environment goes first):
 #   MANDY_HOME      Mandy's own folder: its Wine prefix, cache, saves, logs, mandy.conf (~/Library/Application Support/Mandy)
 #   MANDY_GAME_DIR  the folder of the player's own copy of the game (it is only read)
@@ -46,19 +49,26 @@ if [ -z "$MANDY_PROGRAM" ]; then lacks "Mandy's own program is missing: MANDY_PR
 else for f in leonida.exe native/leonida-native.exe; do [ -f "$MANDY_PROGRAM/$f" ] || lacks "Mandy's own program is missing: no $f in $MANDY_PROGRAM."; done; fi
 [ $missing = 0 ] || exit 2
 [ "${1:-play}" = check ] && { echo "Mandy: all is there."; exit 0; }
-[ "$1" = play ] && shift
+mode="${1:-play}"; case "$mode" in play|options|exec) [ $# = 0 ] || shift;; *) mode=play;; esac
+[ "$mode" != exec ] || [ $# != 0 ] || { echo "Mandy: exec of what?" >&2; exit 2; }
+# Whether a game is to start: a question asks for nothing to be made, and is answered while one runs.
+plays=1; [ "$mode" != exec ] || [ "$2" = run ] || plays=
 
 mkdir -p "$MANDY_HOME/logs" "$MANDY_HOME/cache" "$MANDY_HOME/data"
+if [ -n "$plays" ] && [ "$mode" != options ]; then
 # (After a Mac that went off the number may be anybody's.)
 if [ -f "$MANDY_HOME/running" ] && ps -p "$(cat "$MANDY_HOME/running")" -o command= 2>/dev/null | grep -q 'mandy\.sh'; then echo "Mandy: it is running already." >&2; exit 3; fi
 echo $$ > "$MANDY_HOME/running"
 trap 'rm -f "$MANDY_HOME/running"' EXIT
+fi
 
 win() { printf 'Z:%s' "$1" | tr / '\\'; }
 export WINEDEBUG="${WINEDEBUG:--all}" WINEMSYNC="${WINEMSYNC:-1}" ROSETTA_ADVERTISE_AVX="${ROSETTA_ADVERTISE_AVX:-1}"
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b;d3dcompiler_47=n,b}"
 export LEONIDA_GAME_DIR="${LEONIDA_GAME_DIR:-$(win "$MANDY_GAME_DIR")}"
-options="$MANDY_HOME/data/7952987A/settings.ini"; [ -z "$LEONIDA_DATA_DIR" ] || options=
+# (Where the saves are, as the Mac names it: the launcher gives it as Windows does.)
+data="$MANDY_HOME/data"; [ -z "$LEONIDA_DATA_DIR" ] || data="$(printf %s "${LEONIDA_DATA_DIR#[Zz]:}" | tr '\\' /)"
+options="$data/7952987A/settings.ini"; [ -d "$data" ] || options=
 export LEONIDA_CACHE_DIR="${LEONIDA_CACHE_DIR:-$(win "$MANDY_HOME/cache")}" LEONIDA_DATA_DIR="${LEONIDA_DATA_DIR:-$(win "$MANDY_HOME/data")}"
 export LEONIDA_NATIVE="${LEONIDA_NATIVE:-1}" LEONIDA_NATIVE_RAY_TRACING="${LEONIDA_NATIVE_RAY_TRACING:-hardware}"
 export LEONIDA_NATIVE_RENDER_PREPARE="${LEONIDA_NATIVE_RENDER_PREPARE:-0}"
@@ -75,20 +85,24 @@ if [ -f "$lib/wine/x86_64-windows/nvngx-on-metalfx.dll" ] && [ -f "$lib/external
   picture='resolution = 2560x1440\nupscaler = dlss\nupscaler_mode = performance\nframe_generation = 2x\n'
 else picture='resolution = 1920x1080\n'; fi
 # (Mandy's own file, once: a variable would keep the menu from changing it. What was measured with these: docs/macos.md.)
-if [ -n "$options" ] && [ ! -e "$options" ]; then
+if [ -n "$plays" ] && [ -n "$options" ] && [ ! -e "$options" ]; then
   mkdir -p "$(dirname "$options")" && printf "; What a first start on a Mac begins with. The menu (F1) changes it.\n[picture]\n$picture" > "$options"
 fi
 
-log="$MANDY_HOME/logs/mandy.log"; [ -f "$log" ] && mv "$log" "$MANDY_HOME/logs/mandy-before.log"
+[ "$mode" != options ] || exit 0
+
+log="$MANDY_HOME/logs/mandy.log"; [ "$mode" = play ] && [ -f "$log" ] && mv "$log" "$MANDY_HOME/logs/mandy-before.log"
 if ! theirs "$COMPILER"; then
+  [ -n "$plays" ] || { echo "Mandy: its Wine prefix is not made yet. The first start of the game makes it." >&2; exit 2; }
   "$WINE" wineboot --init >> "$log" 2>&1
   cp "$MANDY_HOME/d3dcompiler_47.dll" "$COMPILER" || { echo "Mandy: d3dcompiler_47.dll could not be put into $WINEPREFIX." >&2; exit 2; }
 fi
 # (Else Wine draws for a screen of half the size each way, and macOS blows that up. Said once: what the player makes of it stays.)
-grep -qs '"RetinaMode"=' "$WINEPREFIX/user.reg" || "$WINE" reg add 'HKCU\Software\Wine\Mac Driver' /v RetinaMode /t REG_SZ /d Y /f >> "$log" 2>&1
+[ -z "$plays" ] || grep -qs '"RetinaMode"=' "$WINEPREFIX/user.reg" || "$WINE" reg add 'HKCU\Software\Wine\Mac Driver' /v RetinaMode /t REG_SZ /d Y /f >> "$log" 2>&1
 # (The native engine knows the console by the command line alone: what the menu keeps for the next start is read here.)
 chosen=; [ -z "$options" ] || chosen="$(tr -d '\r' < "$(dirname "$options")/menu_style.ini" 2>/dev/null | sed -n 's/^[[:blank:]]*console[[:blank:]]*=[[:blank:]]*\(series-[sx]\)[[:blank:]]*$/\1/p' | tail -1)"
 cd "$MANDY_PROGRAM" || exit 2
+if [ "$mode" = exec ]; then "$WINE" "$@"; exit $?; fi
 "$WINE" leonida.exe run "$(win "$GAME")" --console "${MANDY_CONSOLE:-${chosen:-series-s}}" --execute "$@" >> "$log" 2>&1
 code=$?
 [ $code = 0 ] || echo "Mandy: the game ended with $code. Its log: $log" >&2
