@@ -510,8 +510,9 @@ impl<'a> ProgressClock<'a> {
     }
 }
 
-/// How many chunks ([`AT_ONCE`]) of the pipelines no earlier run drew with [`sampled`] puts among the first.
-const SAMPLED: usize = 8;
+/// How many chunks ([`AT_ONCE`]) of the pipelines no earlier run drew with [`sampled`] puts among the first: as many as
+/// their time takes to be known, and one for those that are never made (they end their process).
+const SAMPLED: usize = WorkLeft::SAMPLE.div_ceil(AT_ONCE) + 1;
 /// How many of the drawn ones go before them: the first pipelines made tell nothing of the others ([`WorkLeft`]).
 const DRAWN_BEFORE: usize = 4 * AT_ONCE;
 
@@ -3131,8 +3132,9 @@ pub(crate) mod tests {
         slow: f64,
         quick: f64,
         ends: f64,
-        /// Whether the programs are new to the driver at first ([`WARMS_UP`]).
+        /// Whether the programs of the others are new to the driver at first ([`WARMS_UP`]), and those of the drawn ones.
         cold: bool,
+        drawn_cold: bool,
     }
 
     /// (Pipelines made, how many times longer one took up to there than around the 2,000th): a whole first precompile on
@@ -3142,7 +3144,7 @@ pub(crate) mod tests {
 
     /// That precompile, `processes` taking chunks in turn. (Seconds, seconds left said) at each line, and how long it took.
     fn played(goes: Goes) -> (Vec<(f64, u64)>, f64) {
-        let Goes { processes, drawn, all, slow, quick, ends, cold } = goes;
+        let Goes { processes, drawn, all, slow, quick, ends, cold, drawn_cold } = goes;
         let order = sampled(&(0..all).collect::<Vec<_>>(), |n| n < drawn);
         let mut chunks = order.chunks(AT_ONCE);
         // Each process slot: when it is done with its pipeline, that one and its time, and what is left of its process's.
@@ -3181,7 +3183,8 @@ pub(crate) mod tests {
             }
             let gone = count as f64 / all as f64;
             let warms = WARMS_UP.iter().find(|&&(to, _)| count < to).map_or(1.0, |&(_, times)| times);
-            let ms = if n < drawn { slow } else { quick * (1.0 + (ends - 1.0) * gone) * if cold { warms } else { 1.0 } };
+            let ms = if n < drawn { slow } else { quick * (1.0 + (ends - 1.0) * gone) };
+            let ms = ms * if (n < drawn && drawn_cold) || (n >= drawn && cold) { warms } else { 1.0 };
             // Uneven, as they are: a half to one and a half times those drawn before; of ten others one takes 7 times
             // what they do on average, and the nine a third.
             let mixed = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -3211,6 +3214,7 @@ pub(crate) mod tests {
             quick,
             ends,
             cold,
+            drawn_cold: false,
         };
         for (goes, first_by) in [
             (goes(14, 4_300, 82_900, (1_600.0, 240.0, 0.7), true), 120.0),
@@ -3236,6 +3240,36 @@ pub(crate) mod tests {
                     "{processes} processes, {drawn} drawn of {all}, {secs:.0} s: {left} said, {truly:.0} left"
                 );
             }
+        }
+    }
+
+    /// With several processes the others of the sample, the quick ones, end before the drawn ones given out with them. In a
+    /// first start on an RTX 4060 (10 processes, 7,005 drawn of 100,244) 98 of the first 160 made were others, which are
+    /// not timed. The other 222 of the sample, 320 then, were too few: no time was said for 446 s, until the drawn ones
+    /// were nearly all made.
+    #[test]
+    fn a_first_start_says_its_time_long_before_the_drawn_ones_are_made() {
+        for processes in [1, 4, 6, 10, 16, 24, 32] {
+            let (drawn, all, cold) = (7_005, 100_244, true);
+            let (said, end) =
+                played(Goes { processes, drawn, all, slow: 500.0, quick: 120.0, ends: 0.5, cold, drawn_cold: true });
+            let first = said.iter().find(|&&(_, left)| left > 0).expect("a time left is said").0;
+            assert!(first < end / 10.0, "{processes} processes: first said at {first:.0} s of {end:.0}");
+        }
+    }
+
+    /// The others of the sample are enough for their time to be known in whatever order they end, and with a process's
+    /// worth of them never made: here all of them before any drawn one.
+    #[test]
+    fn the_sample_is_enough_in_whatever_order_it_ends() {
+        for (drawn, all) in [(7_005, 100_244), (7_000, 12_000), (7_000, 7_500), (400, 1_500)] {
+            let order = sampled(&(0..all).collect::<Vec<_>>(), |n| n < drawn);
+            let first = &order[..DRAWN_BEFORE + (2 * SAMPLED - 1) * AT_ONCE];
+            let pipelines = Pipelines { drawn, others: all - drawn, at_once: 10, each: AT_ONCE };
+            let mut work = WorkLeft::new(pipelines, 0.0, &Times::default());
+            first.iter().filter(|&&n| n >= drawn).skip(AT_ONCE).for_each(|_| work.made(false, 100.0));
+            first.iter().filter(|&&n| n < drawn).for_each(|_| work.made(true, 500.0));
+            assert!(work.left(60.0).is_some(), "{drawn} drawn of {all}: no time after {} pipelines", first.len());
         }
     }
 

@@ -73,6 +73,9 @@ impl WorkLeft {
     const FOLLOWS: usize = 1000;
     /// How many are made before the others are timed (a tenth at most).
     const COLD: usize = 160;
+    /// So many of the others among the first are enough for their time to be known in whatever order they end: those that
+    /// are timed, and as many as may be made before any is.
+    pub const SAMPLE: usize = Self::COLD + Self::OTHERS_KNOWN;
     /// A precompile of at least this many begins with programs new to the driver. (Fewer come with an update of the
     /// list or of the translation: 1,498 of them went at one pace from the first on.)
     const WHOLE: usize = 10_000;
