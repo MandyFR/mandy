@@ -1442,3 +1442,8 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 `../crates/leonida-gpu/src/shadow.rs` (`Merging`), `regions.rs` (`hold_takes`)
 
 - From LarpCity Neo (`12ddf58` by gamingwithhomie and what it builds on, GPL-3.0-or-later).
+
+`../crates/leonida-gpu/src/pipeline/make.rs` (`Queue::drawn`)
+
+- After LarpCity Neo (`76b2070` by Assaf112, `fcdb69d` by gamingwithhomie, GPL-3.0-or-later): three pipelines drawn with before for one of the others;
+  the two lanes are ours.
