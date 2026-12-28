@@ -275,7 +275,14 @@ The pass also asks how much there may be, twice (title+0x3E448A0, title+0x3E446F
 pool's size would tell it that nothing is. It hears what is in use, and the room the textures have left (or what is too much); what other kinds have past their
 budgets comes off it, for they go by the same pass. When the byte is cleared the detail comes back as the budgets allow, or by half of what the card has to
 spare. Nothing is refused for any of this: a map or a phone comes out of the same pool, and is not among what the pass goes through. The log's line says how
-often the engine was pressed, for how long and for how much. A card of 10 GiB and more has none of it. `LEONIDA_NATIVE_STREAM_PRESS=0`: the budgets are only
+often the engine was pressed, for how long and for how much.
+
+**What makes pictures between the game's comes off the budgets** (`besides`, `Aim::beside`). It is made after the budgets, and nobody says how much of the card it
+takes, but what is neither a texture nor a buffer of the engine's can be told: on the RTX 4070 above 1450 MiB, 1800 with MVFG and 2220 with DLSS's generated
+frames. What is more than 1408 MiB goes off the least the budgets go down to when the card is full, in steps of 64, by a quarter at the most: with half of them
+roads were blurry. When it is gone they come back. `LEONIDA_NATIVE_STREAM_BESIDES=0`: the least is what it was at the start.
+
+A card of 10 GiB and more has none of it. `LEONIDA_NATIVE_STREAM_PRESS=0`: the budgets are only
 said.
 
 ## Memory goes back

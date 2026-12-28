@@ -603,6 +603,8 @@ struct Follows {
     /// They follow the room on the card. (What the player says stays.)
     moves: bool,
     press: Press,
+    /// What else holds of the card past the usual ([`aim::besides`]).
+    besides: u64,
 }
 
 /// What the pool has to know from others.
@@ -666,7 +668,7 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
                 if asked.follows { ", and for more while the card has room" } else { "" }
             );
             if asked.follows || ASKS_US.load(Relaxed) {
-                *AIM.lock().unwrap_or_else(PoisonError::into_inner) = Some(Follows { aim, last: Instant::now(), moves: asked.follows, press: Press::default() });
+                *AIM.lock().unwrap_or_else(PoisonError::into_inner) = Some(Follows { aim, last: Instant::now(), moves: asked.follows, press: Press::default(), besides: 0 });
             }
         }
         let awaited = asked.map_or((|_, _| false) as fn(usize, usize) -> bool, |asked| asked.awaited);
@@ -694,6 +696,12 @@ fn world_stands(left: Option<i64>) -> bool {
 fn raises_early() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LEONIDA_NATIVE_STREAM_RAISE_EARLY").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `LEONIDA_NATIVE_STREAM_BESIDES=0`: the budgets do not begin lower for what generated pictures, Ray Reconstruction and the like hold of the card.
+fn counts_besides() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::render::stays_on("LEONIDA_NATIVE_STREAM_BESIDES"))
 }
 
 /// The byte of the engine's that presses it ([`place::PRESSED`]).
@@ -741,7 +749,7 @@ fn press(press: &mut Press, used: [u64; KINDS], budgets: [u64; KINDS], left: Opt
 /// Once a second the budgets follow the room on the card, and the engine is pressed for them where there is none.
 pub(super) fn follow() {
     let mut all = AIM.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(Follows { aim, last, moves, press: pressing }) = all.as_mut().filter(|all| all.last.elapsed() >= Duration::from_secs(1)) else { return };
+    let Some(Follows { aim, last, moves, press: pressing, besides }) = all.as_mut().filter(|all| all.last.elapsed() >= Duration::from_secs(1)) else { return };
     *last = Instant::now();
     let (left, spare) = crate::render::card_memory_left().map_or((None, false), |(left, spare)| (Some(left), spare));
     let (before, was) = (aim.end(), aim.now[TEXTURES]);
@@ -751,6 +759,13 @@ pub(super) fn follow() {
     LEFT.store(left.filter(|_| stands).unwrap_or(UNKNOWN), Relaxed);
     if stands && ASKS_US.load(Relaxed) {
         press(pressing, used, aim.now, left);
+    }
+    if *moves && stands && counts_besides() {
+        let now = crate::render::card_memory_of_the_rest().map_or(0, aim::besides);
+        if now != *besides {
+            *besides = now;
+            aim.beside(now);
+        }
     }
     if *moves && aim.step(used, left, more, stands) {
         of_kinds(place::SHARES).iter().zip(aim.now).for_each(|(share, now)| share.store(now, Relaxed));
@@ -779,14 +794,15 @@ fn full_line(refused: u64, used: [u64; KINDS]) -> String {
     format!("; the pool is full: the ten kinds have {} MiB of it ({})", used.iter().sum::<u64>() >> 20, kinds.join(", "))
 }
 
-/// How often the engine was pressed for its budgets.
+/// How often the engine was pressed for its budgets, and what comes off them.
 fn press_line() -> String {
-    if !ASKS_US.load(Relaxed) {
-        return String::new();
-    }
     let all = AIM.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(p) = all.as_ref().map(|all| all.press) else { return String::new() };
-    format!("; pressed {} times, for {} s in all, by {} MiB at the most{}", p.times, p.seconds, p.most >> 20, if p.on { ", and now" } else { "" })
+    let Some((p, besides)) = all.as_ref().map(|all| (all.press, all.besides)) else { return String::new() };
+    let besides = if besides == 0 { String::new() } else { format!("; the rest of the card's memory is {} MiB more than usual, which comes off the budgets", besides >> 20) };
+    if !ASKS_US.load(Relaxed) {
+        return besides;
+    }
+    format!("{besides}; pressed {} times, for {} s in all, by {} MiB at the most{}", p.times, p.seconds, p.most >> 20, if p.on { ", and now" } else { "" })
 }
 
 /// The engine wants the memory of a list. (What it passes first are the console's orders for its page tables.)
