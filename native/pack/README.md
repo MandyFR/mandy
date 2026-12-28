@@ -107,6 +107,12 @@ component that is read (`leonida-native-shader`, `emit/handed.rs`).
 a dword, called by a digest of what is in it. Each program stands with its binding data, which the renderer compares with the usual form's.
 Ours have none, and none is made of a mesh program that hands on too much in this form too.
 
+## Several lanes in a thread
+
+`make-pack --woven <the game's folder> <render.woven.pack>` makes a file of the same kind with form 5 alone, for NVIDIA's cards: the mesh programs of the list
+`LANES` (`leonida-native-pack`, `lib.rs`) with two or four of the console's lanes in each thread (`leonida-native-shader`, `emit/bitcode/weave.rs`). Each stands with its
+binding data, which the renderer compares with the usual form's. It takes a few seconds.
+
 ## Programs written by hand
 
 Measured: 68 programs of the ready pack were compiled from HLSL (they alone have no `STAT` part): 65 compute, 3 pixel. For all 65 compute programs

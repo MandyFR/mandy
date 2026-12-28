@@ -72,6 +72,11 @@ impl Places {
     pub(super) fn packed(&self) -> Option<PathBuf> {
         super::packed::wanted().then(|| self.programs.with_file_name(super::packed::FILE)).filter(|file| file.is_file())
     }
+
+    /// The pack beside it with several lanes in a thread ([`super::woven`]), where they are wanted.
+    pub(super) fn woven(&self) -> Option<PathBuf> {
+        super::woven::wanted().then(|| self.programs.with_file_name(super::woven::FILE)).filter(|file| file.is_file())
+    }
 }
 
 /// The folder for what is kept of pipelines (`LEONIDA_NATIVE_RENDER_KEEP=0`: nothing is).
@@ -138,7 +143,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     }
     let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref());
     super::rr::made::if_wanted(&places.programs.with_file_name("render.raw.pack"));
-    let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("LEONIDA_NATIVE_RENDER_SWAP").map(Into::into)).with_raw(&places.programs.with_file_name("render.raw.pack")).with_more(&places.more()).with_packed(places.packed().as_deref()));
+    let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("LEONIDA_NATIVE_RENDER_SWAP").map(Into::into)).with_raw(&places.programs.with_file_name("render.raw.pack")).with_more(&places.more()).with_packed(places.packed().as_deref()).with_woven(places.woven().as_deref()));
     super::rr::raw_is_there(pack.any_raw());
     let most = std::env::var("LEONIDA_NATIVE_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
     let preload = preload::asked(most);

@@ -13,7 +13,7 @@
 //! hands on its positions alone (what the depth passes want), and the joined one the values the pixel program reads. A joined program
 //! reads the same bindings as its usual form, so the file has none beside it. [`super::joined`] says which are whose. [`PLAIN`] is the program
 //! once more, made another way, for a driver that refuses its usual form; it, too, reads the same bindings. A fourth, [`PACKED`], stands in a file
-//! of its own beside the pack ([`super::packed`]).
+//! of its own beside the pack ([`super::packed`]). So does a fifth, [`WOVEN`] ([`super::woven`]).
 //!
 //! A file can come to harm on a disk with its length, its name and its list as they were: one had nothing but noughts behind two thirds of its
 //! list, and the picture was black. So where a program does not read, or the card refuses it, its digest is looked at, and a word beside the
@@ -50,6 +50,7 @@ const PLAIN: u8 = 3;
 
 /// A mesh or a pixel program that hands on, or takes, 16-bit values two to a dword. With its bindings, which are to be those of the usual form.
 const PACKED: u8 = 4;
+const WOVEN: u8 = 5;
 
 /// The end of the name of the file beside a pack that came to harm (`apps/an earlier port`'s `making.rs` looks for it).
 const DAMAGED: &str = "damaged";
@@ -146,6 +147,13 @@ impl Deref for Code {
     }
 }
 
+impl Code {
+    /// Whether it is the very same place of the same file.
+    fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.map, &other.map) && self.at == other.at
+    }
+}
+
 /// A finished program.
 #[derive(Clone)]
 pub struct Program {
@@ -165,6 +173,8 @@ pub struct Pack {
     more: Option<Box<Pack>>,
     /// See [`Self::with_packed`].
     packed: Option<Box<Pack>>,
+    /// See [`Self::with_woven`].
+    woven: Option<Box<Pack>>,
     /// It is such a pack of raw forms.
     is_raw: bool,
     file: PathBuf,
@@ -195,7 +205,7 @@ impl Pack {
     pub fn open(path: &Path) -> Result<Self, String> {
         let map = Map::of(path)?;
         let programs = index(map.bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(Self { map: Arc::new(map), programs, others: None, raw: None, more: None, packed: None, is_raw: false, file: path.to_owned(), damaged: AtomicBool::new(false) })
+        Ok(Self { map: Arc::new(map), programs, others: None, raw: None, more: None, packed: None, woven: None, is_raw: false, file: path.to_owned(), damaged: AtomicBool::new(false) })
     }
 
     /// With the programs of `file` as the raw forms of its own ([`raw_of`]), if it is there: [`super::rr`]'s `made` has it made for players who want raw
@@ -246,12 +256,40 @@ impl Pack {
         }
     }
 
+    /// With the mesh programs of `file` that take several lanes in a thread ([`super::woven`]), if it is there, in the place of its own.
+    pub(crate) fn with_woven(self, file: Option<&Path>) -> Self {
+        let Some(file) = file.filter(|file| file.is_file()) else { return self };
+        match Self::open(file) {
+            Ok(woven) => {
+                tracing::info!("PC renderer: {} mesh programs with several lanes in a thread (LEONIDA_NATIVE_SHADER_LANES)", woven.programs.iter().filter(|e| e.form == WOVEN).count());
+                Self { woven: Some(Box::new(woven)), ..self }
+            }
+            Err(why) => {
+                tracing::warn!("PC renderer: no mesh programs with several lanes in a thread: {why}");
+                self
+            }
+        }
+    }
+
+    /// The form of `entry` with several lanes in a thread, if both bind the very same.
+    fn woven(&self, entry: &Entry) -> Option<Code> {
+        let woven = self.woven.as_deref().filter(|_| entry.stage == Stage::Mesh && entry.form == USUAL)?;
+        let form = woven.entry((entry.hash, Stage::Mesh, WOVEN))?;
+        (self.binds(entry) == woven.binds(form)).then(|| woven.code(form))
+    }
+
+    /// Whether `runs` is such a form of program `hash`.
+    pub(super) fn is_woven(&self, hash: u64, stage: Stage, runs: &Code) -> bool {
+        self.entry((hash, stage, USUAL)).and_then(|entry| self.woven(entry)).is_some_and(|woven| woven.is(runs))
+    }
+
     /// The packed form of program `hash` of `stage`, where `runs` is what would run of it. Only of this pack's own code, and only if both bind the very
-    /// same: one of ours, a mod's or a raw one that runs in its place has no packed form, and neither has a program of another version.
+    /// same: one of ours, a mod's or a raw one that runs in its place has no packed form, and neither has a program of another version. (One with several
+    /// lanes in a thread is its own: the packed form is made the same way.)
     pub(super) fn packed(&self, hash: u64, stage: Stage, runs: &Code) -> Option<Code> {
         let packed = self.packed.as_deref()?;
         let (own, entry) = (self.entry((hash, stage, USUAL))?, packed.entry((hash, stage, PACKED))?);
-        let is_own = Arc::ptr_eq(&runs.map, &self.map) && runs.at == own.at + own.bindings;
+        let is_own = runs.is(&self.code(own)) || self.is_woven(hash, stage, runs);
         (is_own && self.binds(own) == packed.binds(entry)).then(|| packed.code(entry))
     }
 
@@ -324,7 +362,7 @@ impl Pack {
             // (The newer ones are all of the usual form: in the place of a raw one it would be as if nobody had asked for that.)
             match self.newer(entry, &code).filter(|_| !self.is_raw) {
                 Some(newer) => Code { map: Arc::new(Map::ours(newer)), at: 0, len: newer.len() },
-                None => code,
+                None => self.woven(entry).unwrap_or(code),
             }
         });
         Ok(Program { code, bindings })
@@ -336,11 +374,15 @@ impl Pack {
         super::renewed::of(entry.hash, entry.stage, code).or_else(|| super::shorter::of(entry.hash, entry.stage, bindings, code))
     }
 
-    /// The pack's own code of program `hash`, where `ours` is the newer one that runs in its place.
+    /// The pack's own code of program `hash`, where `ours` is the newer one that runs in its place, or the one with several lanes in a thread.
     pub(super) fn own(&self, hash: u64, stage: Stage, ours: &[u8]) -> Option<Code> {
         let entry = self.entry((hash, stage, USUAL))?;
         let code = self.code(entry);
-        (self.newer(entry, &code)? == ours && *code != *ours).then_some(code)
+        let is_other = match self.newer(entry, &code) {
+            Some(newer) => newer == ours,
+            None => *self.woven(entry)? == *ours,
+        };
+        (is_other && *code != *ours).then_some(code)
     }
 
     /// The code of a joined program: of `stage` `Mesh` under a key of [`super::joined`], of `Pixel` or `Quad` under the program's hash.
@@ -373,7 +415,7 @@ impl Pack {
 
     /// The same for a code the card refuses. (One that is not out of the file has nothing to do with it.)
     pub(super) fn look_at(&self, code: &Code) {
-        for pack in [Some(self), self.raw.as_deref(), self.more.as_deref(), self.packed.as_deref()].into_iter().flatten().filter(|pack| Arc::ptr_eq(&pack.map, &code.map) && !pack.damaged.load(Relaxed)) {
+        for pack in [Some(self), self.raw.as_deref(), self.more.as_deref(), self.packed.as_deref(), self.woven.as_deref()].into_iter().flatten().filter(|pack| Arc::ptr_eq(&pack.map, &code.map) && !pack.damaged.load(Relaxed)) {
             pack.programs.iter().filter(|e| e.at + e.bindings == code.at && e.code == code.len).for_each(|e| pack.look(e));
         }
     }
@@ -429,7 +471,7 @@ fn index(file: &[u8]) -> Result<Vec<Entry>, String> {
         let Some(&stage) = STAGES.get(usize::from(stage)) else {
             return Err(format!("program {hash:016x} of stage number {stage}"));
         };
-        if [USUAL, JOINED, PLAIN, PACKED].contains(&form) {
+        if [USUAL, JOINED, PLAIN, PACKED, WOVEN].contains(&form) {
             let mark = *file[e + 24..].first_chunk().expect("inside a row");
             out.push(Entry { hash, stage, form, at: at as usize, bindings, code, mark, read: OnceLock::new() });
         }

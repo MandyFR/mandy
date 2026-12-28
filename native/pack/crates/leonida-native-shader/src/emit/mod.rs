@@ -594,6 +594,24 @@ pub(crate) fn mesh_exact() -> bool {
     !lean() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_MESH_EXACT").ok().as_deref()))
 }
 
+thread_local! {
+    /// See [`with_mesh_lanes`].
+    static MESH_LANES: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
+}
+
+/// Runs `f` with each thread of this thread's mesh programs taking `lanes` of the console's lanes at once, 2 or 4, where the program can be made so
+/// and a wave of the host's then still holds whole ones of the console's (`bitcode/weave.rs`).
+pub fn with_mesh_lanes<R>(lanes: u32, f: impl FnOnce() -> R) -> R {
+    let before = MESH_LANES.replace(lanes);
+    let out = f();
+    MESH_LANES.set(before);
+    out
+}
+
+pub(crate) fn mesh_lanes() -> u32 {
+    MESH_LANES.get()
+}
+
 /// `LEONIDA_NATIVE_SHADER_NONUNIFORM_HELPER` (#1118): whether a pixel program's heap handle whose
 /// descriptor address comes from a first-lane read that helper lanes take their own value of
 /// (`lower::Lower::helper_reads_own`) is made with `NonUniformResourceIndex`. On unless `0`.

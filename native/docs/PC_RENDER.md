@@ -380,6 +380,26 @@ of programs, are packed, none for want of agreement left out, and hand on 23 % f
 The pipelines of such pairs have another name, so they are compiled once more, and the usual ones stay on the disk: `=0` has them back at once.
 The classic renderer has the same as `LEONIDA_HALF_PAIRS`; `docs/design.md` has what it gained there. Here it is off by itself until it was measured in the game.
 
+### Several lanes in a thread
+
+NVIDIA's cards run a mesh group 32 lanes at a time. In the pack a group of 128 threads is one of 32 that go round the whole program four times, one round behind
+the other, each waiting for its own reads. With `LEONIDA_NATIVE_SHADER_LANES=1`, on NVIDIA's cards under Windows, `leonida-native` makes a file beside the pack
+within seconds, `render.woven.pack` (`make-pack --woven`): 25 mesh programs whose threads take two or four of those lanes side by side (`emit/bitcode/weave.rs`). Their reads go
+out together, and what the lanes compute alike is computed once. (NVIDIA's own advice is a group of 32 threads that loop over the vertices, with the loop unrolled
+so that the reads overlap. Direct3D ties no thread to an output: which thread writes a vertex makes no difference.) The pack is not touched.
+
+Such a program runs in the place of the pack's own where both bind the same, byte for byte (`render/woven.rs`). It hands on the same vertices and triangles, bit for
+bit, each at its place: what one is not proven so for is not in the list. What the driver refuses or crashes on is made of the pack's own, from then on. The packed
+forms (`LEONIDA_NATIVE_HALF_PAIRS`) are made this way too with both switches on. A program that hands on too much for its usual form stays as it is.
+
+Whether a program gains depends on what it does: one with much behind branches, or with loops whose length its data says, can take three times as long with four
+lanes. So the list (`LANES` in `leonida-native-pack`) has those alone that were quicker with each of four kinds of made-up inputs on an RTX 4070 Laptop, in two runs, both forms
+and the usual one by turns: three measurements in four below 0.99 of the usual form's time (`render/mesh_forms.rs`, run by hand). There they take 11 to 48 % less
+time, 21 % in the middle; the usual form against itself was within 2 %. 161 programs were looked at, those a frame spends most on among them. **It has
+not been measured in the game yet**, whose data is other data; the time of a program that is not the card's limit just then is not saved. So it is off by itself.
+
+The pipelines of these programs (some 190 of the 99,323 in the list) have another name, so they are compiled once more; the usual ones stay on the disk: `=0` has them back at once.
+
 ### Leaves at night
 
 The program that gathers the indirect light over the frames (`34fb51b8a0312e82`) takes a point's light from the four texels of the frame before that it
@@ -1338,6 +1358,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_FPS_PANEL=off`, `=small`, `=full` | what F3 shows from the start, whatever it was left at |
 | `LEONIDA_NATIVE_SHORTER=0`, `=1`, `=<hash>[,...]` | 53 shorter versions of 42 of the game's programs, on with NVIDIA's cards and off with others until they were looked at there; `1`: all, hashes: all but those. Each is used only where its bindings, signatures and wanted features fit the pack's own. `render/shorter/alike.rs` sets one beside the game's own on the card |
 | `LEONIDA_NATIVE_SHORTER_PIECES=1` | the shorter version of `764ca63daec9c616` (which pieces of single objects are drawn) runs too; off, as without the variable, until its comparison with odd inputs has been run (`the_card_makes_the_same_of_both`, `LEONIDA_NATIVE_ALIKE=764ca63daec9c616`) |
+| `LEONIDA_NATIVE_SHADER_LANES=1`, `=0` | NVIDIA's cards under Windows: some mesh programs take several of the console's lanes in a thread (off; "Several lanes in a thread"). The first start with it makes `render.woven.pack` within seconds and compiles the pipelines of those programs; `0`, or nothing, is the way back, and finds the usual pipelines as they were |
 | `LEONIDA_NATIVE_HALF_PAIRS=1`, `=0` | NVIDIA's cards under Windows: 16-bit values go from mesh to pixel programs two to a dword (off; "16-bit values two to a dword"). The first start with it makes `render.packed.pack` and compiles the pipelines of those pairs; `0`, or nothing, is the way back, and finds the usual pipelines as they were |
 | `LEONIDA_NATIVE_ANISO=<0 to 16>`, `LEONIDA_NATIVE_ANISO_ALL=0` | samples for surfaces seen at a slant (16); only where the engine's sampler asks for several itself |
 | `LEONIDA_NATIVE_PRESENT_UNLOCKED=0` | the thread that shows generated pictures keeps the window's lock while it presents |

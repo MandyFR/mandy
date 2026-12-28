@@ -1482,3 +1482,8 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
 - After LarpCity Neo (`76b2070` by Assaf112, `fcdb69d` by gamingwithhomie, GPL-3.0-or-later): three pipelines drawn with before for one of the others;
   the two lanes are ours.
+
+`crates/leonida-native-shader/src/emit/bitcode/weave.rs`
+
+- From Yotikz (Kosko4578, `1f1711e2c`, `emit/bitcode/weave.rs`, GPL-3.0-or-later): several of a mesh group's lanes in one thread. Which programs it is
+  for, the file beside the pack and the tests are ours.

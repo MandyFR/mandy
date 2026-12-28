@@ -62,6 +62,7 @@ const AUX: &[&str] = &[
     "emit/bitcode/opt/guards/tests.rs",
     "emit/bitcode/opt/lean/tests.rs",
     "emit/bitcode/opt/more/tests.rs",
+    "emit/bitcode/weave/tests.rs",
     "emit/buffer_tests.rs",
     "emit/cards_tests.rs",
     "emit/fastfp_tests.rs",
@@ -179,7 +180,6 @@ fn core_reaches_scoped_only_at_known_sites() {
                 || trimmed.contains("self.perm_constant(")
                 || trimmed.contains("self.perm_dynamic(")
                 || trimmed.contains(".pair_lanes(")
-                || trimmed.contains("dx_code(")
                 || trimmed.contains("mod plan;")
                 || trimmed.contains("plan::")
             {

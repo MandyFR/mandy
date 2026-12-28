@@ -107,7 +107,7 @@ pub struct Made {
     pub code: Vec<u8>,
     /// It is one we wrote.
     pub ours: bool,
-    /// Its form: [`USUAL`], [`JOINED`], [`PLAIN`] or [`PACKED`].
+    /// Its form: [`USUAL`], [`JOINED`], [`PLAIN`], [`PACKED`] or [`WOVEN`].
     pub form: u8,
 }
 
@@ -122,6 +122,35 @@ pub const PLAIN: u8 = 3;
 /// A mesh or a pixel program that hands on, or takes, the console's 16-bit values two to a dword (`emit::packed`), in a file of its own
 /// ([`make_packed`]). With what it binds, so that the renderer sees that it is the same as the usual form's.
 pub const PACKED: u8 = 4;
+
+/// A mesh program whose threads each take several of the console's lanes ([`LANES`]), in a file of its own ([`make_woven`]). With what it binds, as a
+/// packed one.
+pub const WOVEN: u8 = 5;
+
+/// The mesh programs that gain by it on NVIDIA's cards, and how many lanes a thread takes (`emit::with_mesh_lanes`). Such a card runs a group 32
+/// lanes at a time. In the usual form 32 threads go round the program four times, and each round waits for its own reads; with four lanes in a
+/// thread the reads of all go out together, and what the lanes compute alike is computed once. A program with much behind branches, or that needs more
+/// registers then than there are, loses by it: so only those are here that were quicker with all the made-up inputs they were timed with
+/// (`render/mesh_forms.rs` of `leonida-native-pc`; docs/PC_RENDER.md, "Several lanes in a thread").
+const LANES: [(u64, u32); 25] = [
+    (0x351e_6df7_2de6_b425, 2), (0x3839_9c46_0697_b9ae, 2), (0x3c06_7b19_9b10_fea2, 2), (0x4f23_fd8d_9948_2703, 2),
+    (0x53a2_a19c_f91c_6088, 2), (0x5b8b_7845_4467_9a76, 4), (0x5cbc_ffe7_dfa1_8da4, 2), (0x6937_838f_6f0a_9992, 2),
+    (0x8321_0228_2628_1144, 2), (0x84f2_6a52_a0d1_6172, 4), (0x8827_97cb_b499_9358, 2), (0x9417_2d16_747e_d84e, 2),
+    (0x9735_6b4f_cf9f_bb3f, 2), (0x9c7a_8b08_e9fa_748a, 2), (0xa4fc_ba22_59cd_aae0, 2), (0xadb3_ace5_98f9_5ee2, 4),
+    (0xb7a8_1f5b_96f4_ca93, 2), (0xbb25_605b_faf6_2070, 2), (0xc9de_e8dc_4ad0_7dd4, 2), (0xd27a_28b2_a81e_6227, 2),
+    (0xd463_2447_5c33_409b, 2), (0xda22_b2ad_fd4f_76d3, 2), (0xea2e_adde_5509_0b27, 2), (0xecfe_2f83_17bd_a619, 2),
+    (0xf841_ad74_ec6e_7367, 2),
+];
+
+/// How many lanes a thread of mesh program `hash` takes in the forms that are not the usual one.
+fn lanes(hash: u64) -> u32 {
+    LANES.iter().find(|of| of.0 == hash).map_or(1, |of| of.1)
+}
+
+/// `LEONIDA_NATIVE_SHADER_LANES`, as `render/woven.rs` reads it: whether the packed forms are made with several lanes in a thread too.
+fn lanes_are_wanted() -> bool {
+    std::env::var("LEONIDA_NATIVE_SHADER_LANES").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
 
 /// The 32 forms of the pass that gathers the light of lamps. Some older drivers of NVIDIA's refuse all of them on RTX 30 and 40 cards, at every start
 /// (0x8007000E after a fifth of a second; Windows' word for it is memory, of which there is enough). The same drivers take them from an earlier port's classic
@@ -156,6 +185,8 @@ pub struct Went {
     pub plain: usize,
     /// Packed forms.
     pub packed: usize,
+    /// Forms with several lanes in a thread.
+    pub woven: usize,
     /// Of all, those a start before this one had made.
     pub kept: usize,
     /// Of all, those the pack of the version before had, which come out the same.
@@ -166,6 +197,11 @@ pub struct Went {
 /// Every different container in the files of the game in folder `game`, with its [`hash`], in one order whichever thread was first.
 pub fn of_game(game: &Path, threads: usize) -> std::io::Result<Vec<(u64, Vec<u8>)>> {
     of_game_where(game, threads, |_| true)
+}
+
+/// Those of [`of_game`] whose programs have a form with several lanes in a thread.
+pub fn of_game_woven(game: &Path, threads: usize) -> std::io::Result<Vec<(u64, Vec<u8>)>> {
+    of_game_where(game, threads, |hash| lanes(hash) > 1)
 }
 
 /// Those of [`of_game`] whose programs have a raw form ([`has_raw`]).
@@ -411,12 +447,31 @@ pub fn packed_program(hash: u64, container: &[u8]) -> Vec<Result<Made, Missing>>
             }
             let translate = || if stage == Stage::Quad { emit::translate_quad_masked(container) } else { emit::translate(container) };
             let bound = || by_program(hash, || emit::with_unknown_rows(stage != Stage::Mesh, || bound(true, translate)));
-            let host = guarded(|| packed::with(bound).map_err(|e| e.to_string()))?;
+            let lanes = if lanes_are_wanted() { lanes(hash) } else { 1 };
+            let host = guarded(|| packed::with(|| emit::with_mesh_lanes(lanes, bound)).map_err(|e| e.to_string()))?;
             Ok(Made { hash, stage, bindings: bindings::written(&host, &native, &[])?, code: host.dxil, ours: false, form: PACKED })
         };
         made().map_err(|why| Missing { hash, stage: Some(stage), why: format!("its packed form: {why}") })
     };
     stages.iter().map(one).collect()
+}
+
+/// The form of mesh program `hash` with several lanes in a thread, for one of [`LANES`]. One that hands on too much in its usual form has none: it
+/// runs in its joined ones.
+fn woven_program(hash: u64, container: &[u8]) -> Result<Made, Missing> {
+    let made = || {
+        let native = guarded(|| native(container))?;
+        if native.stage != HwStage::Ms || ours::has(hash) || too_much(container)? {
+            return Err("it runs in another form".to_owned());
+        }
+        let form = |lanes| guarded(|| emit::with_mesh_lanes(lanes, || by_program(hash, || bound(true, || emit::translate(container)))).map_err(|e| e.to_string()));
+        let host = form(lanes(hash))?;
+        if form(1)?.dxil == host.dxil {
+            return Err("it cannot be made so".to_owned());
+        }
+        Ok(Made { hash, stage: Stage::Mesh, bindings: bindings::written(&host, &native, &[])?, code: host.dxil, ours: false, form: WOVEN })
+    };
+    made().map_err(|why| Missing { hash, stage: Some(Stage::Mesh), why: format!("several lanes in a thread: {why}") })
 }
 
 fn too_much(container: &[u8]) -> Result<bool, String> {
@@ -737,6 +792,7 @@ impl State<'_> {
         self.went.joined += usize::from(m.form == JOINED);
         self.went.plain += usize::from(m.form == PLAIN);
         self.went.packed += usize::from(m.form == PACKED);
+        self.went.woven += usize::from(m.form == WOVEN);
         self.went.ours += usize::from(m.ours);
         self.went.kept += usize::from(is_kept);
     }
@@ -875,6 +931,23 @@ pub fn make_packed<C: AsRef<[u8]> + Sync>(
     })
 }
 
+/// [`make`] of the mesh programs of [`LANES`] with several lanes in a thread: a pack to stand beside the other, which stays as it is. For NVIDIA's cards
+/// alone: it was measured on those.
+pub fn make_woven<C: AsRef<[u8]> + Sync>(
+    containers: &[(u64, C)],
+    card: Card,
+    work: &Path,
+    out: &Path,
+    threads: usize,
+    check: Check<'_>,
+    tell: &dyn Fn(u64, u64),
+) -> Result<Went, String> {
+    if !card.nvidia {
+        return Err(format!("no mesh programs with several lanes in a thread for {card}: they are for NVIDIA's cards"));
+    }
+    make_of(containers, card, &|_| None, &[], work, out, threads, check, tell, &|hash, container| if lanes(hash) > 1 { vec![woven_program(hash, container)] } else { Vec::new() })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_of<C: AsRef<[u8]> + Sync>(
     containers: &[(u64, C)],
@@ -979,6 +1052,12 @@ mod tests {
             assert_eq!(no.parse::<Card>(), Err(()), "{no}");
         }
         assert_eq!(Card { rdna2: true, rays: false, ..AMDS }.to_string(), "amd-64-rdna2-without-rays");
+    }
+
+    #[test]
+    fn a_program_with_several_lanes_in_a_thread_is_listed_once() {
+        assert!(LANES.is_sorted_by(|a, b| a.0 < b.0) && LANES.iter().all(|of| matches!(of.1, 2 | 4) && lanes(of.0) == of.1 && !ours::has(of.0)));
+        assert_eq!(lanes(0), 1);
     }
 
     #[test]

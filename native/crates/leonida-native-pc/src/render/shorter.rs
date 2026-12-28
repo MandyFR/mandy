@@ -103,7 +103,7 @@ fn off() -> &'static Off {
 /// A program's signature: stream, name, index, meaning, type, register, components, precision of each entry.
 type Signature = Vec<(u32, Vec<u8>, [u32; 6])>;
 
-fn signature(code: &[u8], name: &[u8; 4]) -> Option<Signature> {
+pub(super) fn signature(code: &[u8], name: &[u8; 4]) -> Option<Signature> {
     let Some(part) = part(code, name) else { return Some(Vec::new()) };
     let word = |at: usize| Some(u32::from_le_bytes(part.get(at..at.checked_add(4)?)?.try_into().ok()?));
     let mut out = (0..word(0)? as usize)
