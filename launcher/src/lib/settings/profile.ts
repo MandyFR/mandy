@@ -1,5 +1,5 @@
 import type { Hardware, LaunchOptions, Values } from '../backend/types'
-import { hasDlss, isRtx40or50, settingValue } from './rules'
+import { hasDlss, isApple, isRtx40or50, settingValue } from './rules'
 
 /** settings.ini's key of the picture preset (settings.rs `PICTURE_PRESET`). */
 export const PICTURE_PRESET = 'picture_preset'
@@ -29,16 +29,17 @@ export const DLSS_PRESET = 'dlssPreset'
 /**
  * What choosing PS5 Pro in the launcher sets besides the picture, as settings of the player's: the upscaler at Quality
  * (DLSS with its preset K, FSR on a card without DLSS), frame generation 2× (DLSS's on an RTX 40 or 50, FSR's on any
- * other card), Reflex Boost on NVIDIA and no frame-rate cap.
+ * other card), Reflex Boost on NVIDIA and no frame-rate cap. On a Mac: MetalFX, by DLSS's name, and MVFG.
  */
 export function ps5ProWrites(hardware: Card | null | undefined): Values {
   const dlss = hasDlss(hardware)
+  const mac = isApple(hardware)
   return {
     upscaler: dlss ? 'dlss' : 'fsr',
     upscaler_mode: 'quality',
     frame_generation: '2x',
-    frame_generator: isRtx40or50(hardware) ? 'dlss' : 'fsr',
+    frame_generator: mac ? 'mvfg' : isRtx40or50(hardware) ? 'dlss' : 'fsr',
     frame_rate: 'unlimited',
-    ...(dlss ? { [DLSS_PRESET]: 'K', reflex: 'boost' } : {}),
+    ...(dlss && !mac ? { [DLSS_PRESET]: 'K', reflex: 'boost' } : {}),
   }
 }

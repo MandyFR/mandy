@@ -309,6 +309,20 @@ class StaticIds(unittest.TestCase):
         self.assertEqual(ci.check_used_ids(tree.launcher), [])
 
 
+class OfAMac(unittest.TestCase):
+    def test_a_text_for_macs_goes_with_the_one_it_stands_in_for(self):
+        self.assertEqual([ci.usual_id("a.b.mac"), ci.usual_id("a.b")], ["a.b", "a.b"])
+        tree = Tree(self)
+        tree.source("a.ts", "t('a.b')\n")
+        tree.all_locales(["a.b"])
+        tree.locale("en", {"a.b": "{n} on a PC", "a.b.mac": "On a Mac"})
+        self.assertEqual(ci.check_used_ids(tree.launcher), [])
+        tree.locale("en", {"a.b": "{n} on a PC", "a.b.mac": "{more}", "no.such.mac": "x"})
+        problems = ci.check_used_ids(tree.launcher)
+        self.assertTrue(has(problems, "there is no 'no.such'"), problems)
+        self.assertTrue(has(problems, "'a.b.mac'", "placeholder"), problems)
+
+
 class DynamicIds(unittest.TestCase):
     def test_dynamic_ids_required(self):
         tree = Tree(self)

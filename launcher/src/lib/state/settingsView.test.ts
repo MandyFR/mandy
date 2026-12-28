@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { afterEach, describe, expect, test } from 'vitest'
+import { afterEach, describe, expect, test, vi } from 'vitest'
 import type { Config, Definition } from '../backend/types'
 import { i18n, t } from '../i18n/index.svelte'
 import { NOT_LISTED, SETTINGS_LAYOUT, type LayoutRow, type SettingsTabId } from '../settings/layout'
@@ -138,6 +138,31 @@ describe('a row that does nothing for now has no place', () => {
     const values = { sync_interval: '2' }
     expect(tabModifiedCount('display', at('', values))).toBe(0)
     expect(tabModifiedCount('display', at('LEONIDA_FRAME_RATE=0', values))).toBe(1)
+  })
+})
+
+describe('on a Mac', () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  test('what is for Windows or NVIDIA’s cards has no place, nor a setting the game has not there', () => {
+    const ctx = { ...context({ values: { reflex: 'boost' } }), definitions: [def('upscaler')] }
+    const there = (id: string) => hasPlace(row(id), ctx)
+    const ofAPc = [
+      'shortcuts',
+      'nvProfile',
+      'useMfgUnlocker',
+      'mfgDll',
+      'dlssPreset',
+      'gameDisplay',
+      'givenZip',
+      'reflex',
+    ]
+    expect(ofAPc.map(there)).toEqual(ofAPc.map(() => true))
+    expect(tabModifiedCount('image', ctx)).toBe(1)
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)')
+    expect(ofAPc.map(there)).toEqual(ofAPc.map(() => false))
+    expect(['upscaler', 'resolution', 'displayMode', 'playtime'].map(there)).toEqual([true, true, true, true])
+    expect(tabModifiedCount('image', ctx)).toBe(0)
   })
 })
 

@@ -3,7 +3,7 @@ import { t, tId } from '../i18n/index.svelte'
 import { choiceId } from '../settings/choices'
 import { graphicsPreset } from '../settings/profile'
 import { BESIDE_KEYS, profileSettings, type ProfileId } from '../settings/profiles'
-import { cardName, isNvidiaOrUnknown, isRtx40or50, settingValue } from '../settings/rules'
+import { cardName, isApple, isNvidiaOrUnknown, isRtx40or50, settingValue } from '../settings/rules'
 import type { SettingsStore } from './settings.svelte'
 import { recommendedPreset } from './setup.svelte'
 
@@ -25,10 +25,12 @@ export interface Recommended {
 
 /**
  * The profile advised for a card, by its memory (`recommendedPreset`, PC Setup's and `leonida recommend`'s bound: Series S
- * under 11 GB, Series X from it). Null for a card whose name or memory is not known: nothing is advised then.
+ * under 11 GB, Series X from it). Null for a card whose name or memory is not known: nothing is advised then. A Mac's
+ * chip has no memory of its own: the Series X is for the largest, one of which it was measured on (docs/macos.md).
  */
 export function recommendedProfile(hardware: Hardware | null): ProfileId | null {
   if (!cardName(hardware)) return null
+  if (isApple(hardware)) return /\b(Max|Ultra)\b/.test(hardware?.gpu ?? '') ? 'balanced' : 'performance'
   const preset = recommendedPreset(hardware)
   if (!preset) return null
   return preset.console === 'series-x' ? 'balanced' : 'performance'
@@ -36,8 +38,15 @@ export function recommendedProfile(hardware: Hardware | null): ProfileId | null 
 
 /** The line `frame_generation` of the game's table (crates/leonida-hle/src/settings/recommend.rs `propose`): from 10 GB. */
 function advisesFrameGeneration(hardware: Hardware): boolean {
+  if (isApple(hardware)) return true
   const mb = (hardware.vramBytes ?? 0) / 2 ** 20
   return mb >= 9000 && (isRtx40or50(hardware) || /\bRX\s*[679]\d{3}\b/i.test(hardware.gpu ?? ''))
+}
+
+/** What the game generates with by itself on that card. */
+function generatorOf(hardware: Hardware): string {
+  if (isApple(hardware)) return 'mvfg'
+  return isNvidiaOrUnknown(hardware) ? 'dlss' : 'fsr'
 }
 
 /**
@@ -56,11 +65,11 @@ export function recommendedSetup(hardware: Hardware | null): Recommended | null 
   if (advisesFrameGeneration(hardware)) {
     advised.push(
       { key: 'frame_generation', kind: 'setting', value: '2x' },
-      { key: 'frame_generator', kind: 'setting', value: isNvidiaOrUnknown(hardware) ? 'dlss' : 'fsr' },
+      { key: 'frame_generator', kind: 'setting', value: generatorOf(hardware) },
     )
   }
   if (isNvidiaOrUnknown(hardware)) advised.push({ key: 'reflex', kind: 'setting', value: 'on' })
-  const small = (hardware.vramBytes ?? 0) / 2 ** 20 < 9000
+  const small = !isApple(hardware) && (hardware.vramBytes ?? 0) / 2 ** 20 < 9000
   return { profile, advised, resolution: small ? { over: '3840x2160', value: '1920x1080' } : null }
 }
 

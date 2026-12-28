@@ -9,6 +9,7 @@ import esBackend from './locales/es.backend.json'
 import frBackend from './locales/fr.backend.json'
 import ptBackend from './locales/pt.backend.json'
 import ruBackend from './locales/ru.backend.json'
+import { onMac } from '../util'
 
 /** A language of the launcher's window; English is the source of the message ids. */
 export type Lang = 'en' | 'fr' | 'de' | 'es' | 'pt' | 'ru'
@@ -72,6 +73,12 @@ export function pickLanguage(setting: string, system: readonly string[]): Lang {
   return 'en'
 }
 
+/** What ends the id of a text that is another one on a Mac: `x.mac` is said there for `x`. */
+const OF_A_MAC = '.mac'
+
+/** Any other text says "Mac" there where it says "PC" ("ПК" in Russian). */
+const A_PC = /(?<![\p{L}\p{N}_])(?:PC|ПК)(?![\p{L}\p{N}_])/gu
+
 /** Replaces `{name}` for the names present in `values` only, in one pass (inserted text is not read again). */
 function fill(text: string, values?: Values): string {
   if (!values) return text
@@ -106,10 +113,13 @@ export function createI18n<Id extends string = string, Base extends string = str
     setLang: (lang) => state.setLang(lang),
   }
 
-  const lookup = (id: string): string | undefined => {
+  const textOf = (id: string): string | undefined => {
     const own = Object.hasOwn(tables[state.lang], id) ? tables[state.lang][id] : undefined
     return own ?? (Object.hasOwn(tables.en, id) ? tables.en[id] : undefined)
   }
+
+  const lookup = (id: string): string | undefined =>
+    onMac() ? (textOf(id + OF_A_MAC) ?? textOf(id)?.replace(A_PC, 'Mac')) : textOf(id)
 
   /** The text of an id in the current language, else in English, else the id itself. */
   function t(id: Id, values?: Values): string {

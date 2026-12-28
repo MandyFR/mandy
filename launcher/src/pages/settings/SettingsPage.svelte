@@ -74,21 +74,10 @@
     >,
   )
 
-  /** What is for Windows, or for NVIDIA's cards alone. */
-  const NOT_ON_A_MAC: ReadonlySet<string> = new Set([
-    'shortcuts',
-    'nvProfile',
-    'useMfgUnlocker',
-    'mfgDll',
-    'dlssPreset',
-    'dlss_rr',
-    'raw_reflections',
-  ])
   /** The switch of a launcher that has nobody to tell is not there, nor is a row that does nothing for now. */
   const offered = (row: LayoutRow): boolean =>
     (row.id !== 'countPlays' || stores.liveCount) &&
     (row.id !== 'engine' || stores.engine.offered) &&
-    !(onMac() && NOT_ON_A_MAC.has(row.id)) &&
     (row.id !== 'clearNative' || stores.engine.made > 0) &&
     hasPlace(row, ctx)
 
@@ -117,9 +106,13 @@
   )
   // The two sections that are no rows of the layout are found by their names and what they say.
   const holds = (...ids: MessageId[]): boolean => ids.some((id) => matches(query, t(id)))
-  const foundDlssNr = $derived(searching && holds('settings.upscaling.dlssNr.label', 'settings.upscaling.dlssNr.hint'))
+  // (Neither is for a Mac: they are DLLs of NVIDIA's.)
+  const ofNvidia = !onMac()
+  const foundDlssNr = $derived(
+    ofNvidia && searching && holds('settings.upscaling.dlssNr.label', 'settings.upscaling.dlssNr.hint'),
+  )
   const foundFrameWarp = $derived(
-    searching && holds('settings.upscaling.section.frame_warp', 'settings.upscaling.frameWarp.hint'),
+    ofNvidia && searching && holds('settings.upscaling.section.frame_warp', 'settings.upscaling.frameWarp.hint'),
   )
   /** The keys, the mouse and the button icons are the game's own menu's: a search for them says where they are. */
   const foundControls = $derived(searching && holds('settings.controls.title', 'settings.controls.words'))
@@ -286,11 +279,11 @@
             {#each section.rows.filter(offered) as row (row.id)}
               <SettingRow {row} {ctx} />
             {/each}
-            {#if section.id === 'quality'}
+            {#if section.id === 'quality' && ofNvidia}
               <!-- DLSS 5 (Neural Rendering) works over DLSS upscaling: right after it, RTX cards only. -->
               <DlssNrSection />
             {/if}
-            {#if section.id === 'smoothness'}
+            {#if section.id === 'smoothness' && ofNvidia}
               <!-- Frame Warp's DLL (Reflex 2): right after NVIDIA Reflex, RTX cards only. -->
               <FrameWarpSection />
             {/if}

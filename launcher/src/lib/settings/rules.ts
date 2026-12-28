@@ -270,9 +270,14 @@ function isKnownNonNvidia(hardware: Card | null | undefined): boolean {
   return !isNvidiaOrUnknown(hardware)
 }
 
+/** The chip of a Mac, by its name ("Apple M4 Max"). */
+export function isApple(hardware: Card | null | undefined): boolean {
+  return /^Apple /.test(hardware?.gpu ?? '')
+}
+
 /** The card runs DLSS: a GeForce or workstation RTX by its name (no name yet is not known to), and a Mac, whose MetalFX answers to that name (docs/macos.md). */
 export function hasDlss(hardware: Card | null | undefined): boolean {
-  if (/^Apple /.test(hardware?.gpu ?? '')) return true
+  if (isApple(hardware)) return true
   return isNvidiaOrUnknown(hardware) && /\brtx\b/i.test(cardName(hardware))
 }
 

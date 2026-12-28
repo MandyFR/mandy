@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest'
 import type { Config, Hardware, Values } from '../backend/types'
 import { testBackend } from './fixtures/testBackend'
-import { applyRecommended, recommendedSetup } from './recommended'
+import { applyRecommended, recommendedMisses, recommendedProfile, recommendedSetup } from './recommended'
 import { SettingsStore } from './settings.svelte'
 
 const RTX_12: Hardware = {
@@ -48,6 +48,27 @@ function launcher(values: Values) {
 }
 
 const all = (settings: SettingsStore) => ({ ...settings.values, console: settings.config.launch.console })
+
+test('on a Mac the advice goes by the chip, and has nothing of NVIDIA’s or AMD’s', async () => {
+  const mac = (gpu: string): Hardware =>
+    ({ gpu, vendor: null, vramBytes: null, logicalCores: 16, os: 'macOS' }) as Hardware
+  expect(
+    ['Apple M4 Max', 'Apple M3 Ultra', 'Apple M4 Pro', 'Apple M2'].map((gpu) => recommendedProfile(mac(gpu))),
+  ).toEqual(['balanced', 'balanced', 'performance', 'performance'])
+  const reco = recommendedSetup(mac('Apple M4 Max'))
+  expect(reco?.resolution).toBeNull()
+  expect(Object.fromEntries(reco!.advised.map(({ key, value }) => [key, value]))).toEqual({
+    console: 'series-x',
+    upscaler: 'dlss',
+    upscaler_mode: 'performance',
+    frame_generation: '2x',
+    frame_generator: 'mvfg',
+  })
+  // What a first start on a Mac begins with is as advised, but for the console (tools/macos/mandy.sh).
+  const settings = await launcher({ upscaler: 'dlss', upscaler_mode: 'performance', frame_generation: '2x' })()
+  settings.setLaunch('console', 'series-x')
+  expect(recommendedMisses(reco, settings.config, settings.values)).toEqual({})
+})
 
 test('"Custom" gives back all that the advice changed, frame generation and Reflex too', async () => {
   const start = launcher({

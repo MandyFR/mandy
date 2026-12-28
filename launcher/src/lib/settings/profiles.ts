@@ -1,6 +1,6 @@
 import type { Definition, Hardware, LaunchOptions, Values } from '../backend/types'
 import { PICTURE_PRESET, PS5_PRO, graphicsPreset } from './profile'
-import { cardName, hasDlss, settingValue } from './rules'
+import { cardName, hasDlss, isApple, settingValue } from './rules'
 
 /** The four profiles of the SETTINGS page, from the lightest. "Custom" is any other state (`activeProfile` null). */
 export const PROFILE_IDS = ['performance', 'balanced', 'quality', 'ultra'] as const
@@ -25,6 +25,12 @@ const RECIPES: Record<ProfileId, { preset: string; modes: readonly string[] }> =
   quality: { preset: PS5_PRO, modes: ['quality'] },
   // DLAA, or FSR's own: the upscaler as anti-aliasing alone, at the full size.
   ultra: { preset: PS5_PRO, modes: ['native', 'ultra quality', 'quality'] },
+}
+
+/** On a Mac the lighter two have MetalFX at Performance, as a first start there: measured on an M4 Max (docs/macos.md). */
+const MODES_ON_A_MAC: Partial<Record<ProfileId, readonly string[]>> = {
+  performance: ['performance'],
+  balanced: ['performance'],
 }
 
 type Card = Pick<Hardware, 'gpu' | 'vendor' | 'series' | 'vramBytes'>
@@ -64,7 +70,8 @@ export function profileSettings(
   hardware: Card | null | undefined,
   definitions: readonly Definition[] = [],
 ): ProfileSettings {
-  const { preset, modes } = RECIPES[id]
+  const { preset, modes: usual } = RECIPES[id]
+  const modes = (isApple(hardware) && MODES_ON_A_MAC[id]) || usual
   const offered = definitions.find((d) => d.key === 'upscaler_mode')?.choices ?? []
   return {
     preset,

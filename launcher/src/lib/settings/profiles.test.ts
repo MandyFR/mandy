@@ -52,6 +52,14 @@ describe('what a profile sets', () => {
     expect(profileSettings('balanced', card('NVIDIA GeForce GTX 1080', 8)).upscaler).toBe('fsr')
   })
 
+  // Measured on an M4 Max: MetalFX from more than half the size costs the frames its 30 a second are made of (docs/macos.md).
+  test('on a Mac, MetalFX at Performance up to the Series X', () => {
+    const of = (id: ProfileId) => profileSettings(id, card('Apple M4 Max', null))
+    expect(of('performance')).toEqual({ preset: 'series-s', upscaler: 'dlss', mode: 'performance', texture: null })
+    expect(of('balanced')).toEqual({ preset: 'series-x', upscaler: 'dlss', mode: 'performance', texture: null })
+    expect([of('quality').mode, of('ultra').mode]).toEqual(['quality', 'native'])
+  })
+
   // The bounds of `tier` (recommend.rs): a driver reports a little under the nominal size.
   test.each([
     [null, null],

@@ -57,6 +57,37 @@ describe('constants', () => {
   })
 })
 
+describe('on a Mac', () => {
+  const MAC = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)'
+  const fixture = {
+    ...tables,
+    en: {
+      'test.up': 'DLSS',
+      'test.up.mac': 'MetalFX',
+      'test.pc': 'Your PC, this PC: PCIe, {n} PC',
+      'test.plain': 'Off',
+    },
+    fr: { 'test.up': 'Le DLSS', 'test.pc': 'Ton PC' },
+    ru: { 'test.pc': 'Ваш ПК' },
+  }
+
+  test('a text made for it is said there, and any other calls it a Mac', () => {
+    const { i18n, t } = createI18n(fixture)
+    expect([t('test.up'), t('test.pc', { n: 2 })]).toEqual(['DLSS', 'Your PC, this PC: PCIe, 2 PC'])
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(MAC)
+    expect([t('test.up'), t('test.pc', { n: 2 }), t('test.plain')]).toEqual([
+      'MetalFX',
+      'Your Mac, this Mac: PCIe, 2 Mac',
+      'Off',
+    ])
+    i18n.setLang('fr')
+    // (The language's own table is asked first; every language has the Mac's texts: scripts/check_i18n.py.)
+    expect([t('test.up'), t('test.pc')]).toEqual(['MetalFX', 'Ton Mac'])
+    i18n.setLang('ru')
+    expect(t('test.pc')).toBe('Ваш Mac')
+  })
+})
+
 describe('t', () => {
   test('follows the language live', () => {
     const stop = $effect.root(() => {

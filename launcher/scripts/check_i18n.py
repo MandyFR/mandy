@@ -37,6 +37,9 @@ LANGUAGES = (SOURCE_LANGUAGE,) + TRANSLATIONS
 # Ids built at runtime (backend keys, crash kinds, notes): the code never spells them out, so they are not "unused".
 DYNAMIC_PREFIXES = ("setting.", "check.", "crash.", "note.")
 
+# "x.mac" is said on a Mac in the place of "x" (src/lib/i18n/index.svelte.ts): used where "x" is.
+OF_A_MAC = ".mac"
+
 PLURAL_FORMS = ("zero", "one", "two", "few", "many", "other")
 # The plural forms a language needs beyond the .one and .other of en.json (its CLDR categories). Its .one is also said of
 # 21, 31..., so there {n} cannot be left out of it.
@@ -78,6 +81,11 @@ def read(path):
 
 def unescape_rust(text):
     return text.replace(BS + '"', '"').replace(BS + BS, BS)
+
+
+def usual_id(key):
+    """The id a text for Macs stands in for; any other id is its own."""
+    return key[: -len(OF_A_MAC)] if key.endswith(OF_A_MAC) else key
 
 
 def placeholders(text):
@@ -187,7 +195,12 @@ def check_used_ids(launcher):
             problems.append("en.json: missing %r (used at %s; message ids are dotted identifiers)" % (key, where))
     used = used_ids(src, en)
     for key in en:
-        if key not in used and not key.startswith(DYNAMIC_PREFIXES):
+        usual = usual_id(key)
+        if usual not in en:
+            problems.append("en.json: %r is for a Mac, and there is no %r" % (key, usual))
+        elif not placeholders(en[key]) <= placeholders(en[usual]):
+            problems.append("en.json: %r has a placeholder %r has not" % (key, usual))
+        if usual not in used and not key.startswith(DYNAMIC_PREFIXES):
             problems.append("en.json: unused id %r" % key)
     return problems
 
@@ -315,7 +328,7 @@ def check_unknown_dynamic_ids(launcher, repo):
     crashes = {"crash." + snake_case(v) for v in crash_variants(read(os.path.join(repo, *PROCESS_RS.split("/"))))}
     notes = note_ids(launcher)
     problems = []
-    for key in en:
+    for key in map(usual_id, en):
         parts = key.split(".")
         if key.startswith("setting.") and parts[1] not in settings:
             problems.append("en.json: %r: no setting %r in settings.rs" % (key, parts[1]))

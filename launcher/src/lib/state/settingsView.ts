@@ -12,6 +12,7 @@ import {
 } from '../settings/layout'
 import { PS5_PRO, graphicsPreset } from '../settings/profile'
 import { MENU_PREFIX, advancedValue, f1Choice } from '../settings/rules'
+import { onMac } from '../util'
 import type { ThemeId } from './theme'
 
 export type RowValue = string | number | boolean
@@ -126,11 +127,29 @@ export function rowF1Choice(row: LayoutRow, ctx: RowContext): string | null {
     : null
 }
 
+/** Rows of the launcher's own that are for Windows, for NVIDIA's cards, or for what the native engine does not hear of. */
+const NOT_ON_A_MAC: ReadonlySet<string> = new Set([
+  'shortcuts',
+  'nvProfile',
+  'useMfgUnlocker',
+  'mfgDll',
+  'dlssPreset',
+  'gameDisplay',
+  'givenZip',
+])
+
+/** Of the game's settings the launcher is told only those a Mac has (`ON_A_MAC` in crates/leonida-game/src/settings.rs). */
+function hasPlaceOnAMac(row: LayoutRow, definitions: readonly Definition[]): boolean {
+  const { id, source } = row
+  return !NOT_ON_A_MAC.has(id) && (source.kind !== 'setting' || definitions.some(({ key }) => key === source.key))
+}
+
 /**
  * Whether a row has a place as the others stand, as in F1: the sync interval does nothing under a frame-rate cap, and
  * every choice of the cap is one. Only a cap of 0 in the advanced options takes it away.
  */
 export function hasPlace(row: LayoutRow, ctx: RowContext): boolean {
+  if (onMac() && !hasPlaceOnAMac(row, ctx.definitions)) return false
   return (
     row.id !== 'sync_interval' || Number(advancedValue(ctx.config.launch.advanced, 'LEONIDA_FRAME_RATE') || 1) === 0
   )

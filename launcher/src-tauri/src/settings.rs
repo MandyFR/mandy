@@ -86,18 +86,27 @@ fn keys() -> impl Iterator<Item = Key> {
 }
 
 pub fn definitions() -> Vec<Definition> {
+    definitions_for(cfg!(target_os = "macos"))
+}
+
+/// (`mac`: those a Mac has, with the choices it has: `title::ON_A_MAC`, and what the native engine does.)
+fn definitions_for(mac: bool) -> Vec<Definition> {
+    let there = |def: &&title::Setting| !mac || title::on_a_mac(def.key) != title::OnMac::Nothing && native::usual_does(def.key, DEFAULT);
+    let offered = |key: &str, choice: &str| !mac || title::on_a_mac(key).has(choice) && native::usual_does(key, choice);
     SETTINGS
         .iter()
+        .filter(there)
         .map(|def| Definition {
             key: def.key,
             label: def.label,
             description: def.about,
-            choices: def.choices.iter().map(|choice| choice.text).collect(),
+            choices: def.choices.iter().map(|choice| choice.text).filter(|choice| offered(def.key, choice)).collect(),
             default_detail: def.target.layer_default(),
             advanced: def.page == Page::Untested,
             launch_only: def.at_launch(),
             native: native::usual_does(def.key, DEFAULT).then(|| {
-                def.choices.iter().map(|choice| choice.text).filter(|&choice| native::usual_does(def.key, choice)).collect()
+                let does = |choice: &&str| offered(def.key, choice) && native::usual_does(def.key, choice);
+                def.choices.iter().map(|choice| choice.text).filter(does).collect()
             }),
         })
         .collect()
@@ -513,7 +522,7 @@ mod tests {
     /// The rows that do nothing with the native engine say so: by its own table, not by a list kept here.
     #[test]
     fn what_the_native_engine_makes_of_a_setting_is_told() {
-        let all = definitions();
+        let all = definitions_for(false);
         let native = |key: &str| all.iter().find(|def| def.key == key).unwrap().native.clone();
         assert_eq!(native("trainer").as_deref(), Some(&["off", "on"][..]));
         assert_eq!(native("ultimate_edition"), None);
@@ -526,6 +535,24 @@ mod tests {
         for key in ["resolution", "frame_rate", "frame_generation", "upscaler_mode", "reflex", "hdr", "texture_detail"] {
             assert!(native(key).is_some_and(|choices| choices.len() > 1), "{key}");
         }
+    }
+
+    /// What a Mac has not is not sent to the window, so it has no row there: neither what needs another maker's files, nor
+    /// what the native engine, the only one there, does nothing with. The file is read and written whole all the same.
+    #[test]
+    fn a_mac_is_told_of_the_settings_it_has() {
+        let (pc, mac) = (definitions_for(false), definitions_for(true));
+        let of = |all: &[Definition], key: &str| all.iter().find(|def| def.key == key).map(|def| def.choices.clone());
+        assert_eq!(pc.len(), SETTINGS.len());
+        for key in ["reflex", "frame_warp", "nvapi_cvv", NEURAL_RENDERING, "neural_skin", "ultimate_edition", "memory_warning"] {
+            assert!(of(&pc, key).is_some() && of(&mac, key).is_none(), "{key}");
+        }
+        assert_eq!(of(&mac, "upscaler").unwrap(), ["off", "dlss"]);
+        assert_eq!(of(&mac, "frame_generator").unwrap(), ["dlss", "mvfg"]);
+        assert_eq!(of(&mac, "dlss_rr"), of(&pc, "dlss_rr"));
+        assert!(!of(&mac, "resolution").unwrap().contains(&"5120x2160"), "not of the native engine's");
+        assert!(mac.iter().all(|def| def.native.as_ref() == Some(&def.choices)), "nothing is there that does nothing");
+        assert_eq!(parse("upscaler = fsr\nreflex = boost\n").len(), 2);
     }
 
     #[test]

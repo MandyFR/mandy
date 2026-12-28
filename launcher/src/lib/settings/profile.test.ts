@@ -22,6 +22,9 @@ describe('ps5ProWrites', () => {
   test.each(['NVIDIA GeForce RTX 3090', 'NVIDIA GeForce RTX 2060'])('%s: DLSS, and FSR frame generation', (gpu) => {
     expect(writes(gpu)).toEqual({ ...all, ...dlss, frame_generator: 'fsr' })
   })
+  test('on a Mac: MetalFX, and Mandy’s own frame generation', () => {
+    expect(writes('Apple M4 Max')).toEqual({ ...all, upscaler: 'dlss', frame_generator: 'mvfg' })
+  })
   test.each(['AMD Radeon RX 7900 XTX', 'NVIDIA GeForce GTX 1080 Ti', 'Intel(R) Arc(TM) B580 Graphics', null])(
     '%s: FSR for both, and nothing of NVIDIA’s',
     (gpu) => expect(writes(gpu)).toEqual({ ...all, upscaler: 'fsr', frame_generator: 'fsr' }),
