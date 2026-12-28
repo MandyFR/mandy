@@ -302,6 +302,23 @@ One of them, `0aa7934094794dbf` (animation graphs, worked out in rounds), does s
 `ROUNDS_ON_RADV`; `card.rs` says which card it is). It is in no pack: a pack knows the card, but not Wine.
 `renewed/rounds.rs` runs it on this PC's card and on WARP against the same sums done by the processor.
 
+### The lamps' shadows
+
+With "Ray-traced local shadows" above Low, seven programs share an atlas of tiles of 8 by 8 pixels: five trace, two filter. The lighting reads it as byte / 255, but
+got the root of the visibility with the frames it was gathered over in the two lowest bits: dark tiles stood out in the shadows and light leaked in beside them.
+It gets the visibility itself now, and the next frame's traces read it back by the inverse (`shaders/replace/shadow_atlas_byte.hlsli`). The seven change
+together, or the tiles of one are wrong for the next.
+
+They come from here (`renewed.rs`, `LAMPS`): `build.rs` compiles the pack's sources with `LEONIDA_NATIVE_PLAIN_LAMPS`. Without that word they come out byte for byte
+as they were, which is how a pack has them. So no pack is made again; the next start compiles seven pipelines, once. The way back is
+`LEONIDA_NATIVE_LAMP_SHADOWS=0`, from the next start. `renewed/lamps.rs` has the tests. Nobody has looked at it in the game yet.
+
+What stays: two translated programs, for lights whose shadows come from the screen alone (`e6ac855a4cddb16d`, `eb9a057a81d18c42`), still write the root, without
+the frames. The lighting has their half shadows too bright, as before, and a tile that goes from them to a trace begins too bright for some frames. And if a driver
+refuses one of the seven, the pack's own of that one runs beside the six others.
+
+### Leaves in the sun's shadows
+
 The sun's ray traced shadows (`RTShadowTrace32*`, twenty programs of `shaders/replace`) cut leaves out of their cards: `sun_uv_alpha.hlsli` tests the
 leaf's texture at a hit, as the lamps' pass does. They come with the pack, not from here: the lists of lighting tiles they read have another word since
 then, and a copy with the old one would undo that. `renewed/leaves.rs` runs the test itself on this PC's card.
@@ -1079,6 +1096,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_BARRIERS_SETTLE=0` | several changes of a texture in front of one command are given to the card one by one |
 | `LEONIDA_SPARE_JOBS=0` | a thread that finds the engine's pool of jobs empty waits for one, and the engine ends the game after 10,000 looks (the usual engine's fix, `leonida-native-usual`: without this the job is one of 16,384 of ours) |
 | `LEONIDA_NATIVE_PARTICLES_BOUND=0` | the program of the screen's particles (`186de5778eb555c8`) is dispatched with whatever count the engine has, not with 65,535 groups along an axis at the most and none past 2^20 (`runaway.rs`; dispatches whose numbers the card reads are the engine's either way) |
+| `LEONIDA_NATIVE_LAMP_SHADOWS=0` | with "Ray-traced local shadows" above Low the pack's own seven programs of the lamps' shadows run, as they did: the lighting reads the root of the visibility (`renewed.rs`, "The lamps' shadows") |
 | `LEONIDA_NATIVE_RR_ENDLESS=0` | with Ray Reconstruction, a mirrored sample that is endlessly bright is black, as it was, not the brightest the picture holds (`rr/energy.rs`) |
 | `LEONIDA_MESH_PLAIN_RASTER` | `0`: an RX 7000 under Windows draws mesh pipelines with the conservative rasterization the engine asks for, with which AMD's driver was seen to hang there; `1`: every card goes without. The classic renderer's switch |
 | `LEONIDA_NATIVE_RAY_INPUTS_ANEW=0` | corners of a ray structure in streamed memory whose buffer is gone are not copied where another such copy lies in the same 64 KiB, as it was: rays may see old ones (`Space::only_copied`; the log's line "space" counts the copies) |
