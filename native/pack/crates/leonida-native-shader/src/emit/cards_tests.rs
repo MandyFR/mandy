@@ -213,3 +213,18 @@ fn an_rx_7000_asks_once_whether_a_lane_is_a_helper() {
     assert_eq!((count(&once, "isHelperLane"), count(&usual, "isHelperLane")), (1, 2), "{once:#?}");
     assert!(later == other, "an RX 7000 has the later cards' form of every other program");
 }
+
+/// The programs of NVIDIA's cards, and of every other nobody here has care for, are byte for byte what they were before there was any for Intel's
+/// and the RX 7000: their players have nothing to make again. (All 38,120 of a pack were compared, too: pack/README.md.)
+#[cfg(windows)]
+#[test]
+fn everybody_elses_programs_are_what_they_were() {
+    use super::buffer_tests::gpu::{barriers_at_accesses, build_valu_cs};
+    let digest = |code: &[u8]| blake3::hash(code).to_hex()[..16].to_owned();
+    let swap = || build_valu_cs(&[0xd744_0000, 0xff << 18 | 258 << 9 | 257, 0x0001_0203]).dxil;
+    let all = on(false, None, || {
+        let killed = [killing(&[], &quad_sum()), killing(&quad_sum(), &[])].map(|native| digest(&made(&native, super::HELPERS[0]).0));
+        (killed, digest(&swap()), [32, 64].map(barriers_at_accesses))
+    });
+    assert_eq!(all, (["57be18e9c9099862", "b52a1ece12be6deb"].map(str::to_owned), "fc6c1b948e5c8e97".to_owned(), [0, 3]));
+}
