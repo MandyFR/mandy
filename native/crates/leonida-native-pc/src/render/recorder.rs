@@ -1175,7 +1175,7 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
-            if waits_for_windows(self.hashes()[2], work) {
+            if waits_for_windows(self.hashes()[2], work) || self.program.as_ref().is_some_and(|(_, program)| program.in_turn) {
                 self.tracker.memory();
             }
             self.emit_for_draw(&list, made);

@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use super::ahead::{Drawn, Wanted, may_fade};
+use super::card::{self, Radeon};
 use super::created;
 use super::desc::Pipeline;
 use super::fast::Map;
@@ -39,6 +40,8 @@ pub(crate) struct Program {
     pub(crate) adds_up: bool,
     /// Its dispatches are held to what a card may be given ([`super::runaway`]).
     pub(crate) bounded: bool,
+    /// Each of its draws waits for the one before it ([`in_turn`]).
+    pub(crate) in_turn: bool,
 }
 
 /// The program that adds up how much of the picture is how bright, from which the exposure is measured. The engine clears its two buffers with one dispatch
@@ -54,6 +57,21 @@ fn adds_up(of: &Pipeline) -> bool {
     static WAITS: OnceLock<bool> = OnceLock::new();
     let intels = || super::figures::card_ids().is_some_and(|(vendor, ..)| vendor == 0x8086);
     (of.compute == Some(ADDS_UP) || of.compute == Some(MEASURES) && intels()) && *WAITS.get_or_init(|| waits(std::env::var("LEONIDA_EXPOSURE_WAIT").ok().as_deref()))
+}
+
+/// The mesh program of the plants a car throws up in a field.
+const PLANTS_THROWN_UP: u64 = 0xb092_3317_5cb8_6373;
+
+/// Whether the draws of `of` go one after the other: those of [`PLANTS_THROWN_UP`] on an RX 7000 under Windows, where they are reported to have stopped
+/// an RX 7900 XT. The picture is the same. `LEONIDA_NATIVE_PLANTS_IN_TURN`: `0` never, `1` on any card. (origin: NOTICE.md)
+fn in_turn(of: &Pipeline) -> bool {
+    static SWITCH: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *SWITCH.get_or_init(|| match std::env::var("LEONIDA_NATIVE_PLANTS_IN_TURN").ok()?.trim() {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    });
+    of.mesh == Some(PLANTS_THROWN_UP) && asked.unwrap_or_else(|| card::radeon() == Some(Radeon::Rdna3) && !crate::panels::on_wine())
 }
 
 fn waits(said: Option<&str>) -> bool {
@@ -199,7 +217,7 @@ impl Programs {
                 let (samples, sample_mask) = of.graphics.as_ref().map_or((1, 1), |g| (g.samples.Count.max(1), g.sample_mask));
                 self.counts.objects.fetch_add(1, Relaxed);
                 let light = light::part_of(&of);
-                Some(Arc::new(Program { light, role: super::recorder::estimate::role_of(&of), adds_up: adds_up(&of), bounded: super::runaway::bounds(of.compute), of, words: words.clone(), whole, quad: OnceLock::new(), raw, samples, sample_mask }))
+                Some(Arc::new(Program { light, role: super::recorder::estimate::role_of(&of), adds_up: adds_up(&of), bounded: super::runaway::bounds(of.compute), in_turn: in_turn(&of), of, words: words.clone(), whole, quad: OnceLock::new(), raw, samples, sample_mask }))
             }
             Err(why) => {
                 self.counts.unknown.fetch_add(1, Relaxed);

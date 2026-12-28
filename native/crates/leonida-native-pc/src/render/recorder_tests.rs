@@ -1220,12 +1220,13 @@ fn draws_of_every_kind_make_the_picture_they_should() {
 struct Meshes {
     picture: Vec<u32>,
     lists: usize,
+    barriers: u64,
     stays: Vec<bool>,
 }
 
 /// Mesh draws of a row each with a dispatch, copied bytes and a wait between them, eight rows in all, and then so many `more` of the last.
 /// `cut`: how long a list gets ([`list_cut`]); as it is by itself without.
-fn meshes(name: &str, cut: Option<u32>, more: usize) -> Option<Meshes> {
+fn meshes(name: &str, hash: u64, cut: Option<u32>, more: usize) -> Option<Meshes> {
     const MESHES: &str = "
         cbuffer W : register(b0) { uint4 w[1]; };
         struct O { float4 at : SV_Position; };
@@ -1239,13 +1240,13 @@ fn meshes(name: &str, cut: Option<u32>, more: usize) -> Option<Meshes> {
     let Ok([mesh, colour, picture]) = <[Vec<u8>; 3]>::try_from(code) else { return None };
     let (a, constant) = (u32::from(TABLE_A), [0, u32::from(CONSTANTS), FROM_CONSTANTS, 0]);
     let programs = [
-        (0x61, 4, 0, Data { words: vec![constant], ..Data::of(MESH) }.written(), mesh),
+        (hash, 4, 0, Data { words: vec![constant], ..Data::of(MESH) }.written(), mesh),
         (0x62, 2, 0, Data { words: vec![constant], ..Data::of(PIXEL) }.written(), colour),
         (0x54, 3, 0, Data { srvs: vec![[0, a, 0, 2]], roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::of(COMPUTE) }.written(), picture),
     ];
     let mut parts = drawing(3, 0x62, false).parts;
     parts.retain(|(kind, _)| !matches!(kind, 12 | 14 | 16 | 21));
-    let objects = [Object { programs: vec![(7, 0x61), (1, 0x62)], parts }, Object { programs: vec![(5, 0x54)], parts: vec![] }];
+    let objects = [Object { programs: vec![(7, hash), (1, 0x62)], parts }, Object { programs: vec![(5, 0x54)], parts: vec![] }];
     let mut d = Desk::new(name, &programs, &objects)?;
     d.rec.cut = cut.unwrap_or(d.rec.cut);
     let pipeline = d.m.take(0x40);
@@ -1313,7 +1314,7 @@ fn meshes(name: &str, cut: Option<u32>, more: usize) -> Option<Meshes> {
     assert_eq!((d.count(|c| &c.draws), d.count(|c| &c.left_out)), (8 + more as u64, 0), "{}", d.r.line());
     d.quiet();
     let lists = d.ran.lock().unwrap().tokens.len();
-    Some(Meshes { picture, lists, stays })
+    Some(Meshes { picture, lists, barriers: d.count(|c| &c.barriers), stays })
 }
 
 fn rows_of_meshes() -> Vec<u32> {
@@ -1324,12 +1325,12 @@ fn rows_of_meshes() -> Vec<u32> {
 #[test]
 fn a_mesh_pipeline_does_not_stay_behind_its_draws_on_intels_cards() {
     use super::super::card::{Intel, TEST_INTEL};
-    let Some(usual) = meshes("meshes", None, 0) else { return };
+    let Some(usual) = meshes("meshes", 0x61, None, 0) else { return };
     assert_eq!((&usual.picture, usual.lists), (&rows_of_meshes(), 1));
     assert!(usual.stays.iter().all(|stays| !stays), "nothing is kept of it on another card");
     for card in [Intel::First, Intel::Other] {
         TEST_INTEL.set(Some(card));
-        let spared = meshes("meshes-rest", None, 0);
+        let spared = meshes("meshes-rest", 0x61, None, 0);
         TEST_INTEL.set(None);
         let spared = spared.expect("as before");
         assert_eq!((spared.picture, spared.lists), (usual.picture.clone(), 1), "{card:?}");
@@ -1345,16 +1346,33 @@ fn a_long_list_is_cut_on_intels_newer_cards() {
     assert_eq!([None, Some(Intel::First), Some(Intel::Other)].map(|card| list_cut_for(None, card)), [0, 0, 256]);
     assert_eq!([None, Some(Intel::Other)].map(|card| [list_cut_for(Some(0), card), list_cut_for(Some(64), card)]), [[0, 64]; 2]);
     const MORE: usize = 100;
-    let Some(whole) = meshes("whole", None, MORE) else { return };
+    let Some(whole) = meshes("whole", 0x61, None, MORE) else { return };
     assert_eq!((&whole.picture, whole.lists), (&rows_of_meshes(), 1), "on another card nothing is cut");
     TEST_INTEL.set(Some(Intel::Other));
-    let cut = meshes("cut", None, MORE);
+    let cut = meshes("cut", 0x61, None, MORE);
     TEST_INTEL.set(None);
     let cut = cut.expect("as before");
     assert_eq!(cut.picture, whole.picture);
     // (More than 108 mesh draws of eight, and fewer than twice as many units with their barriers.)
     assert!((4..=8).contains(&cut.lists), "{} lists", cut.lists);
-    assert_eq!(meshes("short", Some(24), 0).expect("as before").picture, whole.picture);
+    assert_eq!(meshes("short", 0x61, Some(24), 0).expect("as before").picture, whole.picture);
+}
+
+/// The plants a car throws up in a field wait for each other on an RX 7000, and on no other card; other mesh draws wait nowhere.
+#[test]
+fn plants_thrown_up_are_drawn_one_after_the_other_on_an_rx_7000() {
+    use super::super::card::{Radeon, TEST_RADEON};
+    const PLANTS: u64 = 0xb092_3317_5cb8_6373;
+    let Some(usual) = meshes("plants", PLANTS, None, 0) else { return };
+    for (card, hash, more) in [(Radeon::Rdna3, PLANTS, true), (Radeon::Rdna3, 0x61, false), (Radeon::Rdna2, PLANTS, false), (Radeon::Later, PLANTS, false)] {
+        TEST_RADEON.set(Some(card));
+        let drawn = meshes("plants-in-turn", hash, None, 0);
+        TEST_RADEON.set(None);
+        let drawn = drawn.expect("as before");
+        assert_eq!(drawn.picture, usual.picture);
+        // (Eight draws. In front of the first, the ones behind the dispatch, the copy and the wait there is a barrier in any case.)
+        assert_eq!(drawn.barriers - usual.barriers, if more { 4 } else { 0 }, "{card:?} {hash:x}");
+    }
 }
 
 /// The engine's objects of textures and buffers.
