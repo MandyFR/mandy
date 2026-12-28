@@ -122,7 +122,7 @@ fn begin(exe: &Path) -> Said<u8> {
     list(&at.here, &at.made);
     // (Once more: somebody may have played with the other engine meanwhile.)
     keep_saves(&at.data)?;
-    run(&at, &program, game)
+    run(&at, &program, game, &format!("{}|{}|{made_for}", parts.maker.display(), game.display()))
 }
 
 fn folders() -> Said<Folders> {
@@ -309,8 +309,9 @@ fn keep_saves(data: &Path) -> Said<Option<PathBuf>> {
     super::kept::keep(data).map_err(|e| format!("the saves could not be copied first, and without that this engine does not touch them: {e}"))
 }
 
-/// Runs the game to its end. An error: it ended before it began.
-fn run(at: &Folders, program: &Path, game: &Path) -> Said<u8> {
+/// Runs the game to its end. An error: it ended before it began. `raw_by`: how the game has the raw forms of some programs made, should the player want
+/// raw reflections (`render/rr/made.rs`).
+fn run(at: &Folders, program: &Path, game: &Path, raw_by: &str) -> Said<u8> {
     let _ = std::fs::create_dir_all(at.log.parent().unwrap_or(&at.made));
     let _ = std::fs::remove_file(&at.log);
     let mut run = Command::new(program);
@@ -320,6 +321,7 @@ fn run(at: &Folders, program: &Path, game: &Path) -> Said<u8> {
         ("LEONIDA_NATIVE_CACHE_DIR", &at.config.cache_dir),
         ("LEONIDA_NATIVE_DATA_DIR", &at.config.data_dir),
     ]);
+    run.env("LEONIDA_NATIVE_RAW_BY", raw_by);
     if std::env::var_os("LEONIDA_NATIVE_DSTORAGE_CACHE_GB").is_none() {
         // Unpacked textures are kept on the disk to save the processor work: only where there is plenty.
         run.env("LEONIDA_NATIVE_DSTORAGE_CACHE_GB", unpacked(free(&at.made).unwrap_or(0)).to_string());
