@@ -453,6 +453,7 @@ fn tell(o: &Opt) {
         Target::FrameWarp => crate::render::warp::ask(value == Some(1.0)),
         Target::FrameWarpReach => crate::render::warp::ask_reach(value),
         Target::NvapiCvv => crate::render::cvv::ask(value == Some(1.0)),
+        Target::UltimateEdition => crate::system::own_ultimate_edition(value == Some(1.0)),
         Target::ScreenEffect(effect) => engine::effects::keep(effect, value != Some(0.0)),
         Target::EffectVignettes => engine::effects::keep_effects_corners(value != Some(0.0)),
         Target::ReflectionSparkles => crate::render::sparkles::ask(value.map(|v| v != 0.0)),

@@ -509,7 +509,8 @@ mod tests {
         let all = definitions();
         let native = |key: &str| all.iter().find(|def| def.key == key).unwrap().native.clone();
         assert_eq!(native("trainer").as_deref(), Some(&["off", "on"][..]));
-        assert_eq!(native("ultimate_edition"), None);
+        assert_eq!(native("ultimate_edition").as_deref(), Some(&["off", "on"][..]));
+        assert_eq!(native("memory_warning"), None);
         assert_eq!(native("dlss_rr").as_deref(), Some(&["off", "on"][..]), "under another name there");
         assert!(native("resolution").is_some_and(|sizes| sizes.contains(&"5120x2160") && !sizes.contains(&"3840x1080")));
         for key in ["upscaler", "frame_generator", NEURAL_RENDERING, "color_cine", "frame_pacer"] {

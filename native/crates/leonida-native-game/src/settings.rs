@@ -59,6 +59,9 @@ pub enum Target {
     HudScale,
     /// Memory of the card's the processor writes, from NVIDIA's driver where Windows has none: 0 off, 1 on.
     NvapiCvv,
+    /// The Ultimate Edition's add-on and the Vintage Vice City Pack are answered as owned (`crate::system::title` of `leonida-native-pc`):
+    /// 0 not owned, 1 owned.
+    UltimateEdition,
     /// Which sharpening filter runs on DLSS output (`leonida_native_gpu::sharpen`):
     /// 0 AMD RCAS (default), 1 AMD CAS.
     Sharpener,
@@ -220,7 +223,7 @@ impl Target {
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
             Target::FrameWarpReach => Some("1.9°"),
-            Target::NvapiCvv => Some("off"),
+            Target::NvapiCvv | Target::UltimateEdition => Some("off"),
             Target::FrameGeneration => Some("off"),
             // (No other generator is in this program.)
             Target::FrameGenerator => Some("dlss"),
@@ -266,6 +269,7 @@ impl Target {
             | Target::HudPlacement
             | Target::HudScale
             | Target::NvapiCvv
+            | Target::UltimateEdition
             | Target::Sharpener
             | Target::RayReconstruction
             | Target::DlssPreset
@@ -771,7 +775,6 @@ pub fn anothers_key(key: &str) -> bool {
 /// of its rows by this: it reads this file. What does something, and as which setting of these, stands in one place, `leonida-native-menu/src/does.rs`; a
 /// test there holds this list to it.
 pub const USUAL_LACKS: &[(&str, &[&str])] = &[
-    ("ultimate_edition", &[]),
     ("memory_warning", &[]),
     ("resolution", &["3840x1080"]),
 ];
@@ -1143,6 +1146,7 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Start("the card's memory is taken once, at the start"),
         env: Some("LEONIDA_NATIVE_CVV"),
     },
+    usual("ultimate_edition", Target::UltimateEdition, When::Start("the game asks which add-ons are owned while it starts")),
     Setting {
         key: "sharper_textures",
         page: Page::Picture,
