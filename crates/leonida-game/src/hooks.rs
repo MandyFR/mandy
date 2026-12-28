@@ -2329,6 +2329,8 @@ pub struct Hooks {
     pub way_stored: Option<Function>,
     pub broken_halves: Option<BrokenHalves>,
     pub script_end: Option<ScriptEnd>,
+    /// `() -> i32`: the frame rate the title runs for, as the command of the scripts that answers it asks (`apps/leonida` `script_rate.rs`).
+    pub script_rate: Option<CallSite>,
     pub record_sets: Option<RecordSets>,
     pub water_order: Option<WaterOrder>,
     pub occlusion: Option<Occlusion>,
@@ -2915,6 +2917,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         named: CallSite { rva: 0x131_A940, target: 0x6_E840 },
         named_code: Function { rva: 0x6_E840, entry: Code::new(52, 0xb33b_ace0_9aa2_bb8f), rip_relative: &[] },
     }),
+    script_rate: Some(CallSite { rva: 0x3E8_7E6E, target: 0x3EA_F5D0 }),
     script_end: Some(ScriptEnd {
         around: Function { rva: 0x29D_FB5A, entry: Code::new(36, 0x6640_fa8f_53d3_b460), rip_relative: &[] },
         once: CallSite { rva: 0x29D_FB69, target: 0x404_6C20 },
