@@ -26,7 +26,7 @@ use crate::{
     config::Config,
     device_removed,
     diagnostics::{self, PcFacts},
-    live_count, pcsetup,
+    live_count, native_engine, pcsetup,
     process::Kind,
     report_log::Run,
     scrub::Private,
@@ -288,14 +288,17 @@ fn key(text: &str) -> String {
 // What it says
 // ---------------------------------------------------------------------------
 
-/// The report on `crash`, or on nothing in particular (the player reports a bug): the log is that of the last game.
+/// The report on `crash`, or on nothing in particular (the player reports a bug): the log is that of the last game, or of the
+/// shaders made for it where that came last (a PC can stand still over those, and the player reports it by hand).
 pub fn prepare(config: &Config, base: &Path, diagnostic: bool, crash: Option<&Crash>) -> Report {
     let values = settings::load(&config.paths.data_dir).unwrap_or_default();
     let cpu = pcsetup::reg_value(r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString");
     let pc = pc_text(&diagnostics::pc_facts(), cpu.as_deref(), config, &values, diagnostic);
-    let kind = crash.map_or(Kind::Play, |crash| crash.kind);
-    let log = fs::File::open(base.join("logs").join("launcher.log")).and_then(|log| Run::last(BufReader::new(log), kind, MAX_LOG));
-    build(updater::CURRENT_VERSION, crash, &pc, &log.unwrap_or_default(), &Private::of(config, base))
+    let kinds = crash.map_or_else(|| vec![Kind::Play, Kind::Shaders], |crash| vec![crash.kind]);
+    let log = fs::File::open(base.join("logs").join("launcher.log")).and_then(|log| Run::last(BufReader::new(log), &kinds, MAX_LOG));
+    let mut log = log.unwrap_or_default();
+    log.hears(MAX_LOG, |began| native_engine::log_since(config, began));
+    build(updater::CURRENT_VERSION, crash, &pc, &log, &Private::of(config, base))
 }
 
 fn build(version: &str, crash: Option<&Crash>, pc: &str, log: &Run, private: &Private) -> Report {
@@ -566,7 +569,7 @@ mod tests {
     }
 
     fn run(log: &str) -> Run {
-        Run::last(log.as_bytes(), Kind::Play, MAX_LOG).unwrap()
+        Run::last(log.as_bytes(), &[Kind::Play], MAX_LOG).unwrap()
     }
 
     fn report(log: &str) -> Report {
