@@ -202,7 +202,7 @@ fn with(ctx: usize, compute: bool, what: &'static str, f: impl FnOnce(&mut Recor
         s.r.why(&format!("{what} inside another command of its context"));
         return;
     }
-    let done = catch_unwind(AssertUnwindSafe(|| {
+    let done = crate::engine::phases::ours(|| catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: this thread has the context, and nothing else has the cell as long as it is marked busy.
         let cell = unsafe { &mut *c.recorder.get() };
         if cell.is_none() {
@@ -214,7 +214,7 @@ fn with(ctx: usize, compute: bool, what: &'static str, f: impl FnOnce(&mut Recor
         if let Some(r) = cell {
             f(r);
         }
-    }));
+    })));
     c.busy.set(false);
     if done.is_err() {
         s.panicked(what);
@@ -1148,7 +1148,7 @@ impl State {
                 super::smooth::line().into_iter().for_each(ours);
             }
             27 => crate::engine::jobs::lines().into_iter().chain(crate::engine::waits::lines()).for_each(|line| tracing::info!("{line}")),
-            28 => super::work::line().into_iter().for_each(ours),
+            28 => super::work::line().into_iter().chain(super::noted::line()).for_each(ours),
             29 => clock::running().filter(|_| clock::wanted() > 0).into_iter().for_each(|clock| ours(clock.line())),
             30 => self.say_unsaid(),
             31 => super::strangers::watch(),
