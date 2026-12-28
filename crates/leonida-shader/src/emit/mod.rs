@@ -586,11 +586,6 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
     // Where killed lanes do not ask their quad ([`amd::NO_LIVE_QUADS`]): every lane goes on
     // past the kills ([`amd::KILLS_GO_ON`]), else they leave at them.
     if amd::NO_LIVE_QUADS.on() {
-        // option-only: begin
-        if amd::glass_leaves(by_hash::hash(c)) {
-            return structure::without_live_quads(|| translate_structured(c, native, p));
-        }
-        // option-only: end
         if kills_go_on(p) {
             let at_entry = amd::HELPER_AT_ENTRY.on() && amd::HELPER_AT_ENTRY_PROGRAMS.contains(&by_hash::hash(c));
             let run = || {

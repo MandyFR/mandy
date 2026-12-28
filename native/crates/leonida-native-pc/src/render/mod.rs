@@ -21,7 +21,6 @@
 pub(crate) mod advisor;
 mod ahead;
 mod alike;
-mod antilag;
 mod arch;
 pub mod bindings;
 mod broken;
