@@ -1397,4 +1397,5 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
 `crates/leonida-native-pc/src/render/screen_generated.rs`, `screen.rs` (`Front::of`), `generate.rs` (`Copies::like`, `Copies::copy_to`)
 
-- From recompdev/tequila (`f804bb17`, GPL-3.0-or-later): generated pictures on a queue that computes, beside the next frame.
+- From recompdev/tequila (`f804bb17`, `ca3dfe5e`, GPL-3.0-or-later): generated pictures on a queue that computes, beside the next frame, and
+  presented without the window's lock.

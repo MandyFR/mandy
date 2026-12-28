@@ -4,6 +4,8 @@
 //! a frame's pictures is shown) and laid over each. A thread of ours shows them, the engine's own last, at even steps from when the card has made them.
 //! Each is drawn into the window's buffer as soon as the one before is shown, and only handed over when its time comes: the card does not leave a long
 //! piece of work for a picture, and one that is drawn when it is to be seen comes late by what is left of that.
+//! Now and then a present takes some tens of milliseconds, somewhere in the driver. So that thread lets go of the window's lock before it presents and has
+//! only the window's turn ([`State::turn`]): the engine's next frame goes on meanwhile, and waits only where the window's buffers are needed again.
 //! A frame that has nothing to be made of (a menu, a film, a load), or nothing before it, is shown as if there were none of this.
 //!
 //! **Beside the next frame.** DLSS's pictures and MVFG's are only computed. On the engine's queue its next frame would wait for them. So that queue copies
@@ -11,7 +13,6 @@
 //! They are made of the same, in the same order: the pictures are the same. Each set of [`Pictures`] has copies of its own, so the engine's queue waits for
 //! nobody but the last use of the set it copies into. (origin: NOTICE.md)
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Condvar, Weak};
 use std::time::Duration;
 
@@ -35,6 +36,12 @@ pub(super) fn made_beside(by: Generator) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     matches!(by, Generator::Dlss | Generator::Mvfg)
         && *ON.get_or_init(|| !std::env::var("LEONIDA_NATIVE_RENDER_PICTURES_BESIDE").is_ok_and(|v| matches!(v.trim(), "0" | "off")))
+}
+
+/// Whether the thread that shows pictures presents without the window's lock. `LEONIDA_NATIVE_PRESENT_UNLOCKED=0`: it keeps it.
+fn unlocked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LEONIDA_NATIVE_PRESENT_UNLOCKED").is_ok_and(|v| matches!(v.trim(), "0" | "off")))
 }
 
 /// Ours for a frame, at home between lists.
@@ -224,7 +231,19 @@ fn paces(screen: Weak<Mutex<State>>, wake: Arc<Condvar>) {
                 if s.generated.pace.makes() { ASKS.min(left - AWAKE) } else { left - AWAKE }
             }
             Next::Show(frame, one) => {
-                if let Err(why) = s.put(&frame, one) {
+                let turn = s.turn.clone();
+                let its = lock(&turn);
+                let shown = s.ready(&frame, one).and_then(|out| {
+                    // (AMD's library is told of the window's buffers while it makes pictures.)
+                    let alone = unlocked() && matches!(s.generated.by, Some(Generator::Dlss | Generator::Mvfg));
+                    let kept = Some(s).filter(|_| !alone);
+                    let done = out.present(true);
+                    drop(kept);
+                    done
+                });
+                drop(its);
+                if let Err(why) = shown {
+                    let mut s = lock(&screen);
                     // (The engine's own thread hands its frames over to this one, and hears of no failure here.)
                     ends_if_gone(&s.device, &format!("a generated frame: {why}"));
                     note(&mut s.whys, format!("a generated frame: {why}"));
@@ -546,16 +565,23 @@ impl State {
 
     /// One of a frame's pictures goes to the window.
     fn put(&mut self, frame: &Arc<Frame>, one: One) -> Result<(), String> {
+        let turn = self.turn.clone();
+        let _its = lock(&turn);
+        self.ready(frame, one)?.present(true)
+    }
+
+    /// The same up to the present, which is all that is left. The window's turn is the caller's.
+    fn ready(&mut self, frame: &Arc<Frame>, one: One) -> Result<Out, String> {
         let until = match self.generated.drawn.take() {
             Some((of, which, until)) if Arc::ptr_eq(&of, frame) && which == one => until,
             _ => self.draw(frame, one)?,
         };
-        self.chain.as_ref().ok_or("there is no window")?.present(true)?;
+        let out = self.chain.as_ref().ok_or("there is no window")?.out();
         if let Some(Some(even)) = &mut self.generated.even {
             even.given(until);
         }
         frames::given(one != One::Real);
-        Ok(())
+        Ok(out)
     }
 
     /// One of a frame's pictures goes into the window's next buffer, with what lies over it. The signal behind the list that does it.

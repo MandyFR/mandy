@@ -262,7 +262,7 @@ fn a_window_whose_old_buffers_somebody_holds_shows_new_ones() {
     };
     let state = || {
         let s = lock(&screen.0);
-        (s.chain.as_ref().map(|c| (c._lies.is_some(), c.size, c.presents.get())), s.whys.clone())
+        (s.chain.as_ref().map(|c| (c._lies.is_some(), c.size, c.told.presents.load(std::sync::atomic::Ordering::Relaxed))), s.whys.clone())
     };
     show();
     assert_eq!(state(), (Some((false, [64, 32], 5)), Default::default()));

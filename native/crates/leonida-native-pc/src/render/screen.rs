@@ -8,9 +8,9 @@
 //! Over both lie the panels of ours that are open ([`crate::panels`]): the draw reads their texels from ordinary memory, as they were painted.
 //!
 //! The window is the engine's own ([`crate::system`] makes it); [`frames`] counts what it shows, and [`pictures`] of it are for whoever asks.
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -103,6 +103,9 @@ struct State {
     /// The queue the pictures are made on while the card draws the engine's next frame, once there are any ([`generated`]).
     beside: Option<Front>,
     chain: Option<Chain>,
+    /// Whose turn it is with the window's buffers and its queue: a present needs this and not the rest, which the engine's thread goes on with meanwhile
+    /// ([`generated`]). Taken only by who has the lock of all this; let go without it.
+    turn: Arc<Mutex<()>>,
     generated: Generated,
     /// The picture without what lies over it, for Streamline, and whether that wanted anything of the frame before.
     plain: Option<Plain>,
@@ -141,6 +144,7 @@ impl Screen {
             front: None,
             beside: None,
             chain: None,
+            turn: Arc::default(),
             generated: Generated::default(),
             plain: None,
             gathered: false,
@@ -228,6 +232,7 @@ fn shown_as(format: u32) -> Option<DXGI_FORMAT> {
 impl State {
     fn show(&mut self, planes: &[Plane]) -> Result<(), String> {
         let frame = frames::so_far() + 1;
+        let turn = self.turn.clone();
         // The picture is the one for a bright screen, if there is one (it comes second then); else the first.
         let under = planes.iter().position(|p| p.colours == BRIGHT).unwrap_or(0);
         let texture = |p: &Plane| -> Result<(Arc<Tex>, DXGI_FORMAT), String> {
@@ -256,6 +261,7 @@ impl State {
         let size = canvas.size;
         if self.chain.as_ref().is_some_and(|c| c.through) && streamline::is_over() {
             // (A window has one set of buffers at a time: these go first.)
+            let _its = lock(&turn);
             self.settle()?;
             self.let_go();
             self.plain = None;
@@ -277,6 +283,7 @@ impl State {
         }
         if self.chain.as_ref().is_some_and(|c| (c.size, c.format) != (size, shown)) {
             self.catch_up()?;
+            let _its = lock(&turn);
             self.settle()?;
             let chain = self.chain.as_mut().ok_or("there is no window")?;
             window::shows(meant);
@@ -306,6 +313,7 @@ impl State {
             return Ok(());
         }
         self.catch_up()?;
+        let _its = lock(&turn);
         let gathers = through && self.gathers();
         let inputs = if gathers { generate::take() } else { None };
         // (Apart from it, if there is something apart.)
@@ -411,7 +419,7 @@ impl State {
         if intels {
             xefg::before_present();
         }
-        let done = chain.present(if through { streamline::on() } else { intels || self.generated.on() });
+        let done = chain.out().present(if through { streamline::on() } else { intels || self.generated.on() });
         if intels {
             xefg::after_present();
         }
@@ -459,6 +467,8 @@ impl State {
             return Ok(());
         }
         self.catch_up()?;
+        let turn = self.turn.clone();
+        let _its = lock(&turn);
         self.settle()?;
         self.let_go();
         // (Numbers of the other queue's.)
@@ -870,10 +880,23 @@ struct Chain {
     intels: bool,
     /// They lie on the window and are not its own: it still has others that somebody holds.
     _lies: Option<over::Over>,
-    /// Presents so far; what the last answered; how Windows brought them to the screen.
-    presents: Cell<u64>,
-    answered: Cell<i32>,
-    brought: Cell<i32>,
+    told: Arc<Told>,
+}
+
+/// Presents so far; what the last answered; how Windows brought them to the screen.
+struct Told {
+    presents: AtomicU64,
+    answered: AtomicI32,
+    brought: AtomicI32,
+}
+
+/// The window's buffers as far as a present needs them. (To go before the window's turn does: nobody can make others while this has them.)
+struct Out {
+    swap: IDXGISwapChain3,
+    size: [u32; 2],
+    tears: bool,
+    through: bool,
+    told: Arc<Told>,
 }
 
 impl Chain {
@@ -961,7 +984,7 @@ impl Chain {
             let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: buffers, ..Default::default() };
             let views = device.CreateDescriptorHeap(&desc).map_err(err("views of a window's buffers"))?;
             let swap = swap.cast::<IDXGISwapChain3>().map_err(err("a window's buffers"))?;
-            Chain { swap, window, size, format, tears, views, targets: Vec::new(), white: 0.0, buffers, through: false, intels: false, _lies: lies, presents: Cell::new(0), answered: Cell::new(0), brought: Cell::new(-1) }
+            Chain { swap, window, size, format, tears, views, targets: Vec::new(), white: 0.0, buffers, through: false, intels: false, _lies: lies, told: Arc::new(Told { presents: AtomicU64::new(0), answered: AtomicI32::new(0), brought: AtomicI32::new(-1) }) }
         };
         chain.take(device)?;
         tracing::info!(
@@ -970,7 +993,7 @@ impl Chain {
             size[1],
             format.0,
             window::screens_size().unwrap_or_default(),
-            if chain.past_refresh() { ", not held by the screen's refresh" } else { "" }
+            if chain.out().past_refresh() { ", not held by the screen's refresh" } else { "" }
         );
         Ok(chain)
     }
@@ -1004,6 +1027,13 @@ impl Chain {
         Ok(())
     }
 
+    /// What a present needs of all this.
+    fn out(&self) -> Out {
+        Out { swap: self.swap.clone(), size: self.size, tears: self.tears, through: self.through, told: self.told.clone() }
+    }
+}
+
+impl Out {
     /// Whether a present goes past the screen's refresh. Pictures larger than the screen the window is on now are left to the desktop, which makes them
     /// smaller.
     fn past_refresh(&self) -> bool {
@@ -1021,7 +1051,7 @@ impl Chain {
         // SAFETY: the window's own buffers, which nothing draws into now but what was sent.
         let answer = unsafe { self.swap.Present(interval, how) };
         // (Some answers are no failures and yet say that nothing was seen.)
-        if answer.is_ok() && self.answered.replace(answer.0) != answer.0 {
+        if answer.is_ok() && self.told.answered.swap(answer.0, Relaxed) != answer.0 {
             tracing::info!("PC renderer: a present answers {:#010x} now (0: shown; 0x087a0001: nobody sees the window)", answer.0);
         }
         self.says_how(interval, how);
@@ -1032,8 +1062,7 @@ impl Chain {
     fn says_how(&self, interval: u32, how: DXGI_PRESENT) {
         /// It is asked with every so many presents.
         const ASKS: u64 = 64;
-        let n = self.presents.get() + 1;
-        self.presents.set(n);
+        let n = self.told.presents.fetch_add(1, Relaxed) + 1;
         if self.through || !n.is_multiple_of(ASKS) {
             return;
         }
@@ -1043,7 +1072,7 @@ impl Chain {
             return;
         }
         let mode = now.CompositionMode;
-        if self.brought.replace(mode.0) != mode.0 {
+        if self.told.brought.swap(mode.0, Relaxed) != mode.0 {
             let by = match mode {
                 DXGI_FRAME_PRESENTATION_MODE_COMPOSED => "the desktop composes them",
                 DXGI_FRAME_PRESENTATION_MODE_OVERLAY => "the display's own hardware lays them on the screen",
