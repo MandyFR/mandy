@@ -1366,4 +1366,5 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
   reading the finished programs ahead (`render/driver.rs`, `render/prepare.rs`, `afd96fe`);
   searching only earlier changes of textures (`render/layouts.rs`, `41e4719`);
   tile mappings by range (`render/mapper.rs`, `0f0c510`, `007e9e1`);
-  views of nothing by their kind (`render/views.rs`, `8ff2471`).
+  views of nothing by their kind (`render/views.rs`, `8ff2471`);
+  the panels' empty texts (`panels/paint.rs`, `02cf4ed`).
