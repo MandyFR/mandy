@@ -298,6 +298,14 @@ there before and back behind. The engine's formats 118, 119 and 120 are depth fo
 (The light classes depend on it: a program writes each block's class into a depth texture, and the lighting's draws test for "equal". Without the
 twin whole blocks of 128 pixels stayed dark.)
 
+**A twin is there only when shaders write it.** The engine says of nearly every depth texture that shaders may write it, of its maps of shadows above all, and
+writes few: in three frames of a street at 2560x1440 14 to 16 of 165 to 232. Twins made with their textures took as much again as those: 395 MiB there, of which
+those written needed 30 to 50. (The interface's depth is 3840x2160 with a stencil, 40 MiB and as much for its twins, and no shader writes it.) So they are made when the engine's
+barrier says that shaders write the texture next (`Textures::to_be_written`). Nothing is in them before that, for the texels are copied there first; views for
+shaders to write through show nothing until then, and whoever records waits until they do. With at most 10 GiB twins no shader wrote for 1,200 frames go again: nothing is in them
+either, between the copy back and the next one there. The log's line of the textures says how many have twins, and how much those without save.
+`LEONIDA_NATIVE_TWINS_WHEN_WRITTEN=0`: all from the beginning, for good.
+
 ### What the processor reads
 
 The game's code reads a few textures the card draws (the exposure, what lies under the crosshair, a map's tiles). It lays exactly those out in plain rows
@@ -1195,6 +1203,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_RENDER_COMPILE_ROOM=0` | before play as many pipelines are compiled at once as there are threads, whatever that takes of the memory; by itself fewer begin on an Intel card of the Arc A kind or inside a Core Ultra 100 or 200H, and on every PC one waits for another while the process has much already (`filling.rs`) |
 | `LEONIDA_NATIVE_RAY_INPUTS_ANEW=0` | corners of a ray structure in streamed memory whose buffer is gone are not copied where another such copy lies in the same 64 KiB, as it was: rays may see old ones (`Space::only_copied`; the log's line "space" counts the copies) |
 | `LEONIDA_NATIVE_BUILDS_ROOM_MB=<n>` | each context that records has so many MiB for the builds of structures for rays to work in, at first; without it 32, and 8 on a card with at most 10 GiB (there are eight contexts: 64 MiB of the card and not 256). A build that needs more gets it (`structures.rs`) |
+| `LEONIDA_NATIVE_TWINS_WHEN_WRITTEN=0` | a depth texture shaders may write has the second one for that from the beginning and as long as it is there, as it was, not from the first time one does (`Textures::to_be_written`; the log's line "textures" says what this saves) |
 | `LEONIDA_NATIVE_KEPT_RULE=age` | of the textures nobody shows the one let go first goes first, and each size of a picture is kept and brought for itself; without this it counts how often one was wanted and how large it is, and a smaller size is copied out of a larger one that is there (`files.rs`, `Store`) |
 | `LEONIDA_NATIVE_STREAM_BESIDES=0` | on a card with less than 10 GiB the budgets for textures do not go lower for what generated pictures, Ray Reconstruction and the like hold of it (`system/aim.rs`) |
 | `LEONIDA_NATIVE_STREAM_PRESS=0` | on a card with less than 10 GiB the engine is not told to show less of what matters least while textures are over their budget and the card is full; the budgets are only said, as before (`system/aim.rs`, `Press`) |

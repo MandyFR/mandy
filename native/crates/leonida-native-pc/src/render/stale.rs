@@ -37,6 +37,11 @@ pub(super) fn frame() -> Option<u32> {
     now.is_multiple_of(EVERY).then_some(now)
 }
 
+/// The number of the frame.
+pub(super) fn now() -> u32 {
+    NOW.load(Relaxed)
+}
+
 /// A size as the one it is counted with: the second set of pictures is rounded up to 32, 3840x2176 beside a frame of 3840x2160.
 fn rounded(size: [u64; 2]) -> [u64; 2] {
     size.map(|n| n.next_multiple_of(32))
@@ -117,7 +122,7 @@ pub(super) fn over_with(all: &[Lies], now: u32) -> Vec<bool> {
 }
 
 /// These count least when the card has not enough for everybody, or as much as others that are drawn into.
-pub(super) fn count(these: &[&ID3D12Resource], least: bool) {
+pub(super) fn count(these: &[ID3D12Resource], least: bool) {
     let Some(one) = these.first() else { return };
     let how = vec![if least { D3D12_RESIDENCY_PRIORITY_MINIMUM } else { D3D12_RESIDENCY_PRIORITY_HIGH }; these.len()];
     let all: Vec<Option<ID3D12Pageable>> = these.iter().map(|r| r.cast().ok()).collect();
