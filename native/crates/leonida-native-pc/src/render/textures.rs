@@ -34,6 +34,8 @@ const PC_FLAGS: u32 = 0xf;
 const FRAMES: u64 = 6;
 /// Of so many MiB made or given up in one frame the log hears.
 const MANY: u64 = 64;
+/// Smaller textures are not looked through for noughts ([`Textures::forgotten`]).
+const RESTS: u64 = 1 << 20;
 /// When so many bytes wait for their frames to pass, they go before the engine makes others ([`Textures::make_room`]).
 const WAITING: u64 = 256 << 20;
 /// Depth formats and the typeless ones shaders read them through.
@@ -164,6 +166,8 @@ pub(crate) struct Tex {
     /// How the title lays it out in its memory (`D3D12_TEXTURE_LAYOUT`, its own numbers and all).
     pub(crate) laid: u32,
     pub(super) used: stale::Used,
+    /// When it was written last before the card looked through it ([`super::noughts`]), and one more (0: it never was).
+    looked: AtomicU32,
 }
 
 /// What shaders write in place of a depth texture: textures of the same texels, one for each plane, which lie at home as well. The copies there and
@@ -477,11 +481,15 @@ struct Gone {
     /// With its twins as it was given up.
     bytes: u64,
     tex: Arc<Tex>,
+    /// It was let go because nothing was in it: the object it is still the texture of, and when it was written last.
+    empty: Option<(usize, u32)>,
 }
 
 /// Takes the textures with these numbers out of every view when no list is begun that the card is not through with. An error: it did not come to
 /// that, and nothing was done; so many lists were not sent, and so many the card had.
 type Room = dyn Fn(&HashSet<u32>) -> Result<(), [usize; 2]> + Send + Sync;
+
+type StandsIn = dyn Fn(usize, Arc<Tex>) + Send + Sync;
 
 /// See the module.
 pub(crate) struct Textures {
@@ -512,6 +520,8 @@ pub(crate) struct Textures {
     born: OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
     /// Is told the objects of depth textures whose twins came or went: every view shaders write one through is to look again.
     twins_changed: OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
+    /// Is told the objects of textures whose memory went because nothing was in it, with what stands for them ([`Textures::rests`]).
+    resting: OnceLock<Box<StandsIn>>,
     /// Is told the bytes of the title's memory that were shown for a texture ([`InPlace::show`]) when it is given up.
     left: OnceLock<Box<dyn Fn(u64, u64) + Send + Sync>>,
 }
@@ -525,6 +535,10 @@ pub(crate) struct Counts {
     /// Twins made, and those of them that were let go again ([`Textures::twins_rest`]).
     pub(crate) twins: AtomicU64,
     pub(crate) twins_gone: AtomicU64,
+    /// Textures whose memory went because nothing was in it, their bytes, and those of them that were written while they went.
+    pub(crate) rests: AtomicU64,
+    pub(crate) rest_bytes: AtomicU64,
+    pub(crate) woken: AtomicU64,
     /// Textures of the files' kind the game copied into.
     pub(crate) taken_over: AtomicU64,
     pub(crate) bytes: AtomicU64,
@@ -567,6 +581,7 @@ impl Textures {
             frame: AtomicU64::new(0),
             born: OnceLock::new(),
             twins_changed: OnceLock::new(),
+            resting: OnceLock::new(),
             left: OnceLock::new(),
         })
     }
@@ -579,6 +594,11 @@ impl Textures {
     /// Who is told the object of a depth texture whose twins came or went, on the thread that saw to it. (Once.)
     pub(crate) fn on_twins(&self, tell: Box<dyn Fn(usize) + Send + Sync>) {
         let _ = self.twins_changed.set(tell);
+    }
+
+    /// Who is told of a texture whose memory went because nothing was in it. (Once.)
+    pub(crate) fn on_rest(&self, tell: Box<StandsIn>) {
+        let _ = self.resting.set(tell);
     }
 
     /// Who is told of memory that was shown for a texture and needs to be no longer. (Once.)
@@ -723,6 +743,111 @@ impl Textures {
         }
     }
 
+    /// The largest texture nobody wrote for [`stale::OLD_PICTURE`] frames that nobody has looked through since, with its object and when it was written last: while the
+    /// world is drawn. Not one the title's processor reads, one that began as a file's, a small one, or depth with a
+    /// stencil: of that the card makes no texture without memory.
+    pub(super) fn forgotten(&self, now: u32) -> Option<(usize, Arc<Tex>, u32)> {
+        let all = self.by_object.read().unwrap_or_else(|e| e.into_inner());
+        if !stale::drawing(all.values().map(|t| ([t.title.width, t.title.height.into()], t.used.last())), now) {
+            return None;
+        }
+        let fits = |t: &Tex| {
+            let s = &t.title;
+            let (flat, last) = (s.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32 && s.samples == 1, t.used.last());
+            t.bytes >= RESTS && flat && t.planes == 1 && s.drawn() && t.in_place.is_none() && now.saturating_sub(last) >= stale::OLD_PICTURE && t.looked.load(Relaxed) != last.wrapping_add(1)
+        };
+        let (object, t) = all.iter().filter(|(_, t)| fits(t)).max_by_key(|(_, t)| t.bytes)?;
+        let last = t.used.last();
+        t.looked.store(last.wrapping_add(1), Relaxed);
+        Some((*object, t.clone(), last))
+    }
+
+    /// A texture that looks like `t` to whoever reads it, and has no memory: the card reads noughts where there is none.
+    pub(super) fn stand_in(&self, t: &Tex) -> Result<Tex, String> {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION(t.title.dimension as i32),
+            Alignment: 0,
+            Width: t.title.width,
+            Height: t.title.height,
+            DepthOrArraySize: t.title.depth.max(1) as u16,
+            MipLevels: t.title.mips as u16,
+            Format: DXGI_FORMAT(t.format as i32),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let list: Vec<DXGI_FORMAT> = t.casts.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: a plain creation; the description and the list live for the call. (None of its tiles leads anywhere, and nobody ever changes that.)
+        unsafe {
+            let casts = if list.is_empty() { None } else { Some(list.as_slice()) };
+            self.cards.device.CreateReservedResource2(&desc, D3D12_BARRIER_LAYOUT_COMMON, None, None, casts, &mut made)
+        }
+        .map_err(|e| format!("{:?} without memory: {e}", t.title))?;
+        Ok(Tex {
+            resource: made.ok_or("nothing came back")?,
+            id: self.next.fetch_add(1, Relaxed),
+            title: t.title,
+            format: t.format,
+            casts: t.casts.clone(),
+            // (As a depth texture's are its views, for it is read in the formats of one.)
+            flags: t.flags & DEPTH,
+            planes: t.planes,
+            twinned: false,
+            twins: Twinned::default(),
+            bytes: 0,
+            in_place: None,
+            laid: t.laid,
+            used: stale::Used::now(),
+            looked: AtomicU32::new(0),
+        })
+    }
+
+    /// The card found nothing but noughts in the object's texture, which was written in frame `last` for the last time. Its memory goes: whoever reads it reads
+    /// noughts from here on, and whoever writes it makes a new one, in which there are noughts too.
+    pub(super) fn rests(&self, object: usize, t: &Arc<Tex>, last: u32) {
+        let stand_in = match self.stand_in(t) {
+            Ok(s) => Arc::new(s),
+            Err(why) => return tracing::info!("PC renderer: a texture with nothing in it stays: {why}"),
+        };
+        {
+            let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
+            if t.used.last() != last || all.get(&object).is_none_or(|its| its.id != t.id) {
+                return;
+            }
+            all.remove(&object);
+        }
+        self.counts.rests.fetch_add(1, Relaxed);
+        self.counts.rest_bytes.fetch_add(t.all_bytes(), Relaxed);
+        self.retire_as(t.clone(), Some((object, last)));
+        if let Some(tell) = self.resting.get() {
+            tell(object, stand_in);
+        }
+    }
+
+    /// Of textures that went because nothing was in them: whoever had one in hand at that moment may have written it since. Then it is the object's again.
+    fn wake(&self, done: &[Gone]) {
+        for g in done {
+            let Some((object, _)) = g.empty.filter(|&(_, last)| g.tex.used.last() != last) else { continue };
+            // (The engine may have given the object up since.)
+            if !matches!(resources::what(object), Some(What::Texture { desc, .. }) if g.tex.fits(&Shape::of(&desc))) {
+                continue;
+            }
+            {
+                let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
+                if all.contains_key(&object) {
+                    continue;
+                }
+                all.insert(object, g.tex.clone());
+            }
+            self.counts.woken.fetch_add(1, Relaxed);
+            self.counts.bytes.fetch_add(g.bytes, Relaxed);
+            if let Some(tell) = self.born.get() {
+                tell(object);
+            }
+        }
+    }
+
     /// Makes a texture for a description.
     pub(crate) fn make(&self, title: Shape) -> Result<Tex, String> {
         let (format, mut casts, flags) = self.plan(&title);
@@ -757,7 +882,7 @@ impl Textures {
         }
         let twins = Twinned { bytes: of_twins, ..Default::default() };
         let tex =
-            Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twinned, twins, bytes, in_place: None, laid: 0, used: stale::Used::now() };
+            Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twinned, twins, bytes, in_place: None, laid: 0, used: stale::Used::now(), looked: AtomicU32::new(0) };
         if twinned && !twins_when_written() {
             let twins = self.make_twins(&tex)?;
             *tex.twins.there.write().unwrap_or_else(|e| e.into_inner()) = Some(twins);
@@ -918,6 +1043,10 @@ impl Textures {
     }
 
     fn retire(&self, t: Arc<Tex>) {
+        self.retire_as(t, None);
+    }
+
+    fn retire_as(&self, t: Arc<Tex>, empty: Option<(usize, u32)>) {
         if let Some(p) = &t.in_place {
             // (Nobody reads it there any more, and by the frame's end the memory may be somebody else's.)
             self.wrote.lock().unwrap_or_else(|e| e.into_inner()).retain(|o| o.id != t.id);
@@ -931,7 +1060,7 @@ impl Textures {
         self.counts.given_up.fetch_add(bytes, Relaxed);
         self.waiting.fetch_add(bytes, Relaxed);
         let mut gone = self.gone.lock().unwrap_or_else(|e| e.into_inner());
-        gone.push_back(Gone { frame: self.frame.load(Relaxed), held: false, bytes, tex: t });
+        gone.push_back(Gone { frame: self.frame.load(Relaxed), held: false, bytes, tex: t, empty });
     }
 
     /// How many bytes were given up and are not gone yet.
@@ -1021,6 +1150,7 @@ impl Textures {
                 done.extend(gone.pop_front());
             }
         }
+        self.wake(&done);
         self.waiting.fetch_sub(done.iter().filter(|g| !g.held).map(|g| g.bytes).sum(), Relaxed);
         let shed: Vec<_> = {
             let mut shed = self.shed.lock().unwrap_or_else(|e| e.into_inner());
@@ -1126,6 +1256,8 @@ impl Textures {
         let c = &self.counts;
         let (there, bytes) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().fold((0, 0), |(n, all), t| (n + 1, all + t.all_bytes()));
         let twins = self.twins_line();
+        let [rests, rest_bytes, woken] = [&c.rests, &c.rest_bytes, &c.woken].map(|n| n.load(Relaxed));
+        let twins = format!("{twins}; {rests} with nothing in them gave {} MiB back ({woken} were written just then)", rest_bytes >> 20);
         format!(
             "textures: {there} there with {} MiB; {} made ({} at a used address, {} released, {} failed, {} in place of a file's), {} MiB asked for in all; {twins}; {} the title's processor \
              reads, for which {} copies carried {} MiB ({} put off by a frame){}",

@@ -497,7 +497,8 @@ impl Recorder {
             self.mark(clock::COPIES, || "copies".into());
             let object = get::<usize>(item + 0x30);
             let api = get::<usize>(object + 0x20);
-            let done = match self.shared().textures.get(api) {
+            let r = self.shared();
+            let done = match r.textures.get(api).or_else(|| r.views.stand_in_for(api)) {
                 Some(t) => self.rows_of_item(item, &t),
                 // (Nothing was drawn into it so far.)
                 None if self.r.draws(api) => return,

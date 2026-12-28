@@ -43,6 +43,7 @@ pub(crate) mod dlss;
 mod dlssg;
 mod many;
 pub(crate) mod neural;
+mod noughts;
 mod nvidia_files;
 pub(crate) use nvidia_files::signed as is_signed;
 mod device;

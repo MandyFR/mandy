@@ -24,6 +24,7 @@ pub(super) const OLD_PICTURE: u32 = 1200;
 const EVERY: u32 = 600;
 /// Written lately: within so many.
 const LATELY: u32 = 600;
+const JUST_NOW: u32 = 30;
 /// A size so many were written in lately is one of the frame's pictures, from this width on; what is square is as a rule a map of shadows or of the world.
 const PICTURES: usize = 8;
 const WIDE: u64 = 640;
@@ -40,6 +41,11 @@ pub(super) fn frame() -> Option<u32> {
 /// The number of the frame.
 pub(super) fn now() -> u32 {
     NOW.load(Relaxed)
+}
+
+/// The world is being drawn: so many pictures as wide as a frame's were written just now. (While a menu stands before it, nothing says who is still read.)
+pub(super) fn drawing(all: impl Iterator<Item = ([u64; 2], u32)>, now: u32) -> bool {
+    all.filter(|(size, last)| size[0] >= WIDE && size[0] != size[1] && now.saturating_sub(*last) < JUST_NOW).take(PICTURES).count() == PICTURES
 }
 
 /// A size as the one it is counted with: the second set of pictures is rounded up to 32, 3840x2176 beside a frame of 3840x2160.
