@@ -274,6 +274,89 @@ fn a_texture_gets_finer_and_coarser_in_its_place() {
     b.quiet();
 }
 
+/// A smaller size of a picture that is on the card in a larger one is copied out of it, and is not kept beside it. Of what is kept, the one that was wanted
+/// least goes first.
+#[test]
+fn a_smaller_one_comes_out_of_the_larger_one() {
+    let Some(b) = Bench::new() else { return };
+    let f = &b.port;
+    let file = File::new(described(3, 1024, 1024, 1, 11, 98), 2);
+    let ask = |first: u32, index: u32, reads: bool| {
+        let handle = f.hand_out(&file.range(Kind::Whole, first, Some(index)));
+        assert_eq!(f.wants_reads(handle), reads, "{index} from {first} on");
+        if reads {
+            b.read(handle, 0, &file.tiled[..file.layout.bytes_from(first) as usize], true);
+        }
+        f.issued(handle);
+        f.settle();
+        b.holds(handle, &file, first);
+        handle
+    };
+    // (The books are locked while somebody looks: once in a line.)
+    let kept = || {
+        let books = f.books();
+        (books.store.kept.len(), books.store.kept_bytes, books.store.within[0])
+    };
+    let large = ask(1, 1, true);
+    let small = ask(3, 1, false);
+    assert!(!Arc::ptr_eq(&b.texture(large).expect("a texture"), &b.texture(small).expect("a texture")), "it is a texture of its own");
+    f.release(small);
+    assert_eq!(kept(), (0, 0, 1), "the larger one is there");
+    f.release(large);
+    let (n, one, _) = kept();
+    assert!(n == 1 && one > 0);
+    // Out of one that is only kept, too; and what is larger than what there is has to be read.
+    let small = ask(4, 1, false);
+    f.release(ask(0, 1, true));
+    assert_eq!((kept().0, kept().2), (1, 2), "the one from level 1 on is in it");
+    f.release(small);
+    assert_eq!((kept().0, kept().2, f.counts.out_of.load(Relaxed)), (1, 3, 2));
+
+    // Another picture that was wanted three times outlives one that was wanted once and let go later.
+    for n in 0..3 {
+        f.release(ask(1, 2, n == 0));
+    }
+    assert_eq!(f.books().store.again, [2, 2 * one]);
+    f.release(ask(1, 3, true));
+    let names = || f.books().store.kept.values().map(|n| n.index).collect::<Vec<_>>();
+    assert_eq!(names(), [1, 3, 2]);
+    assert_eq!(f.books().store.trim(one).len(), 2);
+    assert_eq!(names(), [2]);
+    // One that comes later begins where the last one had to go.
+    f.release(ask(1, 4, true));
+    {
+        let mut books = f.books();
+        let store = &mut books.store;
+        assert!(store.bar >= 1 && store.kept.keys().all(|k| k.0 > store.bar), "{}: {:?}", store.bar, store.kept);
+        store.trim(0);
+        assert!(store.kept.is_empty() && store.named.is_empty() && store.kept_bytes == 0);
+    }
+    b.quiet();
+}
+
+/// No card needed: which of those nobody has goes first.
+#[test]
+fn what_is_wanted_often_and_what_is_small_stays_longer() {
+    const KIB: u64 = 1 << 10;
+    let mut s = Store { learns: true, ..Store::default() };
+    let name = |index| Name { path: 1, index, first: 0 };
+    for (index, times) in [(1, 1), (2, 3)] {
+        (0..times).for_each(|_| s.want(name(index)));
+    }
+    let large = 4096 * KIB;
+    assert!(s.rank(name(1), large) < s.rank(name(2), large));
+    assert!(s.rank(name(2), large) < s.rank(name(1), 16 * KIB), "a small one takes the room of nobody");
+    s.bar = 10 * s.rank(name(2), large);
+    assert!(s.rank(name(1), large) > s.bar, "one that is let go now comes behind those that went");
+    // The counts do not grow without end.
+    (10..COUNTED as u32 + 8).for_each(|n| s.want(name(n)));
+    assert_eq!(s.wanted.len(), COUNTED);
+    s.want(name(5));
+    assert_eq!((s.wanted.len(), s.wanted[&name(2)], s.wanted[&name(5)]), (2, 1, 1));
+    s.learns = false;
+    assert_eq!([s.rank(name(1), KIB), s.rank(name(2), large)], [0, 0], "the first that came goes first");
+}
+
 #[test]
 fn reads_that_fail_leave_what_was_there() {
     let Some(b) = Bench::new() else { return };
@@ -785,13 +868,21 @@ fn a_kept_texture_comes_back_from_gpu_visible_memory_without_a_read() {
         assert_eq!(snap.pieces.len() as u32, file.layout.desc.mips);
         assert_eq!(snap.bytes, file.pieces.values().map(|p| p.len() as u64).sum::<u64>());
     }
+    // A smaller size of the picture is a part of the snapshot.
+    let small = p.hand_out(&file.range(Kind::Whole, 2, Some(1)));
+    assert!(!p.wants_reads(small), "the larger snapshot answers the read");
+    p.issued(small);
+    f.settle();
+    assert_eq!((f.counts.out_of_host.load(Relaxed), f.counts.out_of.load(Relaxed)), (1, 0));
+    b.holds(small, &file, 2);
+    p.release(small);
     // Ask for the same file texture again: no read, one direct copy-queue restore.
     let second = p.hand_out(&range);
     assert!(!p.wants_reads(second), "the snapshot answers the read");
     p.issued(second);
     f.settle();
     assert_eq!(f.counts.reads.load(Relaxed), reads_before, "no storage reads");
-    assert_eq!(f.counts.host_restores.load(Relaxed), restores_before + 1);
+    assert_eq!(f.counts.host_restores.load(Relaxed), restores_before + 2);
     assert_eq!(f.counts.host_errors.load(Relaxed), 0);
     b.holds(second, &file, 0);
     // The entry stays as a duplicate until its TTL, without being renewed by use in VRAM.

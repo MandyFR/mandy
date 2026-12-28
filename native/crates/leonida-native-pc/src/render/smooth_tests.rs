@@ -92,6 +92,83 @@ fn a_pattern_of_four_points_in_fog_is_evened_out_and_edges_stay() {
     assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
 }
 
+// ---- Double glass --------------------------------------------------------------------------------------------------------------------------
+
+/// The layer of glass after two frames of a piece of it (the first only finds what there is), and whether there was double glass.
+fn after_two_frames(gpu: &Gpu, all: &Textures, of: &dyn Fn(u32, u32) -> (u32, f32)) -> (Vec<(u32, f32)>, bool) {
+    const SIZE: [u32; 2] = [60, 34];
+    let layer = made(all, 0x100, SIZE, 17);
+    assert!(panes::fits(&layer).is_ok() && panes::fits(&made(all, 0x200, SIZE, 41)).is_err());
+    let format = DXGI_FORMAT(layer.format as i32);
+    let rows: Vec<u8> = (0..SIZE[1])
+        .flat_map(|y| {
+            let mut row: Vec<u8> = (0..SIZE[0]).map(|x| of(x, y)).flat_map(|(way, depth)| [way.to_le_bytes(), depth.to_le_bytes()].concat()).collect();
+            row.resize(PITCH as usize, 0);
+            row
+        })
+        .collect();
+    let [from, back] = [(); 2].map(|()| committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, rows.len() as u64, D3D12_RESOURCE_FLAG_NONE));
+    gpu.write_buffer(&from, 0, &rows);
+    panes::forget();
+    let mut found = [true; 2];
+    for found in &mut found {
+        gpu.copy_rows(&layer.resource, &from, format, SIZE, PITCH, true);
+        gpu.run(|list| *found = panes::record(&gpu.device, list, &layer).unwrap());
+    }
+    assert!(!found[0], "nothing is known in the first frame");
+    gpu.copy_rows(&layer.resource, &back, format, SIZE, PITCH, false);
+    let bytes = gpu.read_buffer(&back, 0, rows.len() as u64);
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let texel = |x: u32, y: u32| (y * PITCH + 8 * x) as usize;
+    let is = (0..SIZE[1]).flat_map(|y| (0..SIZE[0]).map(move |x| texel(x, y))).map(|at| (word(at), f32::from_bits(word(at + 4)))).collect();
+    (is, found[1])
+}
+
+#[test]
+fn two_panes_of_double_glass_get_one_direction_and_other_glass_keeps_its_own() {
+    let _one = held(&ONE);
+    let Some(gpu) = Gpu::get() else { return };
+    let all = Textures::new(&gpu.device).unwrap();
+    // Half a degree apart, with a mark above the direction.
+    let turned = |by: f32| direction([by.sin(), 0.3, -by.cos()]) | 0x4000_0000;
+    let [front, behind] = [turned(0.4), turned(0.409)];
+    let chess = |x: u32, y: u32| (x + y) % 2 == 0;
+    let quarter = |x: u32, y: u32| x % 2 == 0 && y % 2 == 1;
+    let inside = |x: u32, y: u32| (4..56).contains(&x) && (4..30).contains(&y);
+    let ways: [&dyn Fn(u32, u32) -> bool; 3] = [&chess, &quarter, &|x, y| !quarter(x, y)];
+    for (n, is_front) in ways.into_iter().enumerate() {
+        let of = |x: u32, y: u32| match (inside(x, y), is_front(x, y)) {
+            (false, _) => (0, 0.0),
+            (_, true) => (front, 0.01098),
+            _ => (behind | 0x0300_0000, 0.01097),
+        };
+        let (after, found) = after_two_frames(&gpu, &all, &of);
+        assert!(found, "way {n}");
+        let mut seen = std::collections::BTreeSet::new();
+        for (i, &(way, depth)) in after.iter().enumerate() {
+            let (x, y) = (i as u32 % 60, i as u32 / 60);
+            let was = of(x, y);
+            assert_eq!((way >> 24, depth), (was.0 >> 24, was.1), "marks and depth stay: way {n}, {x} {y}");
+            // (At the edge a point may have nothing to both sides.)
+            if (5..55).contains(&x) && (5..29).contains(&y) {
+                seen.insert(way & 0xff_ffff);
+            }
+        }
+        assert!(seen.len() == 1 && [front, behind].iter().any(|w| seen.contains(&(w & 0xff_ffff))), "way {n}: {seen:x?}");
+    }
+    let others: [(&str, &dyn Fn(u32, u32) -> (u32, f32)); 4] = [
+        ("one pane", &|_, _| (front, 0.01)),
+        ("a bent pane", &|x, y| (0x40_0000 + ((0x700 + 4 * y) << 12) + 0x600 + 6 * x, 0.01)),
+        ("panes far behind each other", &|x, y| if chess(x, y) { (front, 0.01) } else { (behind, 0.008) }),
+        ("panes that face different ways", &|x, y| if chess(x, y) { (front, 0.01) } else { (turned(0.9), 0.01) }),
+    ];
+    for (what, of) in others {
+        let (after, found) = after_two_frames(&gpu, &all, of);
+        assert!(!found && after.iter().enumerate().all(|(i, &is)| is == of(i as u32 % 60, i as u32 / 60)), "{what}");
+    }
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
 // ---- Water --------------------------------------------------------------------------------------------------------------------------------
 
 type Axis = [f32; 3];
@@ -286,6 +363,17 @@ fn what_the_filters_cost() {
     };
     const FOG: [u32; 2] = [960, 540];
     let [lit, clear, depth] = [(0x100, 42), (0x200, 24), (0x300, 41)].map(|(o, f)| made(&all, o, FOG, f));
+    // (As large as it is drawn at 2560x1440: without glass, then a chessboard of two panes all over.)
+    let layer = made(&all, 0xc00, [2560, 1440], 17);
+    let rows = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 20480 * 1440, D3D12_RESOURCE_FLAG_NONE);
+    let ways = [0.4f32, 0.409].map(|by| direction([by.sin(), 0.3, -by.cos()]));
+    for (what, glass) in [("none", false), ("all over", true)] {
+        let bytes: Vec<u8> = (0..1440u32).flat_map(|y| (0..2560u32).map(move |x| (x + y) % 2)).flat_map(|n| if glass { u64::from(ways[n as usize]) | u64::from(0.01f32.to_bits()) << 32 } else { 0 }.to_le_bytes()).collect();
+        gpu.write_buffer(&rows, 0, &bytes);
+        gpu.copy_rows(&layer.resource, &rows, DXGI_FORMAT(layer.format as i32), [2560, 1440], 20480, true);
+        panes::forget();
+        println!("double glass, {what}: {:.3} ms", timed(&|list| drop(panes::record(&gpu.device, list, &layer).unwrap())));
+    }
     println!("fog: {:.3} ms", timed(&|list| fog::record(&gpu.device, list, &lit, &clear, &depth).unwrap()));
 
     const SIZE: [u32; 2] = [2560, 1440];

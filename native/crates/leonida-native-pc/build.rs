@@ -152,6 +152,8 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("estimate_measured", "estimate", "cs_6_6", "measured", &["-HV", "2018"]),
     ("estimate_corner", "estimate", "vs_6_6", "corner", &["-HV", "2018"]),
     ("estimate_mirror", "estimate", "ps_6_6", "mirror", &["-HV", "2018"]),
+    ("glass_panes_look", "glass_panes", "cs_6_0", "main", &["-DLOOK"]),
+    ("glass_panes_even", "glass_panes", "cs_6_0", "main", &[]),
     ("guides", "guides", "cs_6_0", "main", &[]),
     ("quad_mask", "quad_mask", "ps_6_0", "main", &[]),
     ("rays_triangles", "rays", "cs_6_6", "triangles", &[]),

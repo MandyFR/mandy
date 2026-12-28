@@ -264,6 +264,27 @@ follow the room from there as ever. The log says how much others hold, not who t
 (to try it; `0`: a third of the card, whatever they hold). When the card is over that line all of them give back twice as much, down to where they began. A figure of the
 player's stays as it is. The log's line about streamed memory says what the textures have of their budget and how large the engine makes them.
 
+**The budgets are kept to (`aim.rs`, `Press`).** By themselves they change little. The engine has a pass that goes through what it shows, by how much it
+matters, and lets the last of a kind that is over its budget get by with less (title+0x1B2CD0). It runs only while a byte is set, title+0x98CC2A6, and the
+engine sets that when its pool refuses something: with 6236 MiB it never does. (An RTX 4070 with 8 GB at 2560x1440 had up to 977 MiB of textures with a
+budget of 788, and 380 MB more in use than Windows gave.) So once a second, when the world stands, the byte is set where the textures are over their
+budget, as it is by then, **and** the card is over its line. It is cleared when the card has 128 MiB to spare, or the textures are 64 MiB under. In between
+the engine aims for 32 MiB under, so that it does not swing.
+
+The pass also asks how much there may be, twice (title+0x3E448A0, title+0x3E446F4): for what is too much, and for how much room to make beyond that. The
+pool's size would tell it that nothing is. It hears what is in use, and the room the textures have left (or what is too much); what other kinds have past their
+budgets comes off it, for they go by the same pass. When the byte is cleared the detail comes back as the budgets allow, or by half of what the card has to
+spare. Nothing is refused for any of this: a map or a phone comes out of the same pool, and is not among what the pass goes through. The log's line says how
+often the engine was pressed, for how long and for how much.
+
+**What makes pictures between the game's comes off the budgets** (`besides`, `Aim::beside`). It is made after the budgets, and nobody says how much of the card it
+takes, but what is neither a texture nor a buffer of the engine's can be told: on the RTX 4070 above 1450 MiB, 1800 with MVFG and 2220 with DLSS's generated
+frames. What is more than 1408 MiB goes off the least the budgets go down to when the card is full, in steps of 64, by a quarter at the most: with half of them
+roads were blurry. When it is gone they come back. `LEONIDA_NATIVE_STREAM_BESIDES=0`: the least is what it was at the start.
+
+A card of 10 GiB and more has none of it. `LEONIDA_NATIVE_STREAM_PRESS=0`: the budgets are only
+said.
+
 ## Memory goes back
 
 `system/trim.rs`, from an earlier port's RAM trim. When the PC has less than a tenth of its memory free (3 to 8 GB), what the graphics driver has mapped of its

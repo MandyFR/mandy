@@ -245,6 +245,11 @@ pub(crate) fn card_memory_left() -> Option<(i64, bool)> {
     Some((left_for_textures(used, later, free), limit::ordinary_has(0)))
 }
 
+/// Bytes of the card the game has for what is neither a texture nor a buffer of the engine's ([`figures::Kept::rest`]).
+pub(crate) fn card_memory_of_the_rest() -> Option<u64> {
+    figures::rest()
+}
+
 /// `later`: bytes of textures nobody shows; `free`: bytes nobody has in the heaps they lie in. (Buffers' heaps hold no textures: their holes are no room.)
 fn left_for_textures([used, room]: [u64; 2], later: u64, free: u64) -> i64 {
     limit::left([used.saturating_sub(later).saturating_sub(free), room])

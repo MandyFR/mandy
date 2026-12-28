@@ -1394,6 +1394,20 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
   that a reflection without end is bright, not black (`shaders/rr_energy.hlsl`, `5f4b424`, after Bionov's for larp-more-better);
   that a table too long for its room is refused (`render/recorder.rs`, `563f991`, Ibn_razzi after hungryshark).
 
+`crates/leonida-native-pc/src/system/aim.rs` (`Press`), `streamed.rs` (`ASKS`)
+
+- From Hustler AMD (`52d2976`, grumpyOrange, GPL-3.0-or-later): the engine's own switch for showing less, and where it asks for its budget.
+
+`crates/leonida-native-pc/src/render/files.rs` (`Store`: `rank`, `larger`)
+
+- From Hustler AMD (`e9bcf71`, grumpyOrange, GPL-3.0-or-later): textures nobody shows are ranked by how often they were wanted, and a smaller size is copied out of a
+  larger one. That their size counts, and that a snapshot in ordinary memory does as well, is ours.
+
+`crates/leonida-native-pc/src/render/smooth/panes.rs`, `shaders/glass_panes.hlsl`
+
+- From Hustler AMD (`0ca8b35`, grumpyOrange, GPL-3.0-or-later): both panes of double glass get the direction of one. That it is looked for first, and that the rest
+  runs only where there is some, is ours.
+
 `crates/leonida-native-pc/src/render/space.rs` (`only_copied`), `files_card.rs` (`back_step`)
 
 - From recompdev/tequila (`490f6709`, GPL-3.0-or-later).

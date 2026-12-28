@@ -1111,7 +1111,10 @@ impl State {
             23 => other(super::lead::line()),
             24 => other(super::tick::line()),
             25 => other(super::warp::line()),
-            26 => other(super::streamline::line()),
+            26 => {
+                other(super::streamline::line());
+                super::smooth::line().into_iter().for_each(ours);
+            }
             27 => crate::engine::jobs::lines().into_iter().chain(crate::engine::waits::lines()).for_each(|line| tracing::info!("{line}")),
             28 => super::work::line().into_iter().for_each(ours),
             29 => clock::running().filter(|_| clock::wanted() > 0).into_iter().for_each(|clock| ours(clock.line())),
