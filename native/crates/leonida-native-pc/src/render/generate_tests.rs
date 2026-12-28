@@ -191,3 +191,21 @@ fn a_point_is_where_the_other_camera_sees_it() {
     assert!(View::of(&camera_at([0.0; 3], 0.0), [900.0, 0.2], fov * 1.1, true).is_none());
     assert!(View::of(&camera_at([f32::NAN; 3], 0.0), [900.0, 0.2], fov, true).is_none());
 }
+
+#[test]
+fn the_worlds_first_frames_go_without_on_the_cards_that_stopped() {
+    // AMD's and Intel's on Windows; who says a number has it on any card.
+    assert_eq!([0x1002, 0x8086, 0x10de].map(|maker| holds(None, Some(maker), false)), [HOLDS, HOLDS, 0]);
+    assert_eq!([holds(None, Some(0x1002), true), holds(None, None, false), holds(Some("0"), Some(0x1002), false), holds(Some(" 9 "), Some(0x10de), true)], [0, 0, 0, 9]);
+    let mut hold = Hold { without: 0, left: 3 };
+    let mut run = |n: u32, inputs, paused| (0..n).filter(|_| hold.step(inputs, paused, 3)).count();
+    assert_eq!(run(50, true, false), 3, "the start");
+    run(LOADS, false, false);
+    assert_eq!(run(50, true, false), 0, "a moment without inputs");
+    run(LOADS, false, false);
+    assert_eq!(run(50, true, false), 0, "another one is not added to it");
+    run(1000, false, true);
+    assert_eq!(run(50, true, false), 0, "the map");
+    run(LOADS + 1, false, false);
+    assert_eq!(run(50, true, false), 3, "a loading screen");
+}

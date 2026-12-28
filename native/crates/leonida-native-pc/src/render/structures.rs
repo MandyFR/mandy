@@ -10,6 +10,12 @@ const BENCH: u64 = 32 << 20;
 const THREADS: u32 = 64;
 const TRIANGLES_A_THREAD: u32 = 2;
 
+/// `LEONIDA_NATIVE_RAY_INPUTS_ANEW=0`: a structure's input that no buffer is announced for is not copied where another copy lies in the same 64 KiB.
+fn inputs_anew() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::super::stays_on("LEONIDA_NATIVE_RAY_INPUTS_ANEW"))
+}
+
 /// Memory of the card's for what lies between the engine's data and a structure: unpacked triangles and corners, the builder's own notes, and
 /// the sizes structures can be made smaller to. What one build wrote there is of no use to the next.
 pub(super) struct Bench {
@@ -269,8 +275,10 @@ impl Recorder {
     fn on_card(&self, address: u64, len: u64) -> u64 {
         let space = &self.shared().space;
         let address = space.title_address(address);
-        if address != 0 && !space.backed(address, len) && pieces::around(address as usize).is_none() {
-            // (Streamed memory, and its buffer is gone: see [`Space::copy_for_now`](super::super::space::Space::copy_for_now).)
+        let missing = !space.backed(address, len) || inputs_anew() && space.only_copied(address, len);
+        if address != 0 && missing && pieces::around(address as usize).is_none() {
+            // (Streamed memory, and its buffer is gone: see [`Space::copy_for_now`](super::super::space::Space::copy_for_now). It is copied for each
+            // build: that there is memory in the same 64 KiB says only that something of it was copied.)
             if let Err(why) = space.copy_for_now(address, len) {
                 self.shared().why_of("a ray structure's input is gone", || why.clone());
                 return 0;
