@@ -2248,6 +2248,7 @@
   "native.not_responding": "Windows cerró el juego porque dejó de responder (0xCFFFFFFF). El motor nativo todavía está en pruebas: envía el informe y vuelve al motor clásico para jugar mientras tanto.",
   "native.lacks": "Todavía en pruebas: el multijugador es muy reciente y algunos ajustes del menú F1 siguen en gris.",
   "native.left_out": "La última actualización se instaló sin el motor nativo: no se pudo escribir uno de sus archivos, casi siempre por un antivirus. El motor clásico está al día.",
+  "native.gone": "Falta el motor nativo: su programa leonida-native.exe ya no está en la carpeta del launcher, casi siempre por un antivirus. El motor clásico sigue funcionando.",
   "native.off": "Volver al motor clásico",
   "native.row.choice": "El motor nativo no tiene esta opción: usa su valor predeterminado.",
   "native.row.none": "Todavía no hace nada con el motor nativo.",

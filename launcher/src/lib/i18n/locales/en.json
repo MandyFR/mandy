@@ -2248,6 +2248,7 @@
   "native.not_responding": "Windows closed the game because it had stopped responding (0xCFFFFFFF). The native engine is still being tried out: send the report, and go back to Classic to play meanwhile.",
   "native.lacks": "Still being tried out: multiplayer is brand new there, and a few settings of the F1 menu are greyed out.",
   "native.left_out": "The last update left out the native engine: one of its files could not be written, most often because of an antivirus. The Classic engine is up to date.",
+  "native.gone": "The native engine is missing: its program leonida-native.exe is no longer in the launcher’s folder, most often because of an antivirus. The Classic engine still works.",
   "native.off": "Back to Classic",
   "native.row.choice": "The native engine does not have this choice: it uses its own default.",
   "native.row.none": "Does nothing with the native engine yet.",

@@ -41,6 +41,11 @@ export class EngineStore {
     return this.#known?.there === false && this.#known.leftOut === true
   }
 
+  /** It was here, and its program went after that. */
+  get gone(): boolean {
+    return this.#known?.there === false && !this.leftOut && this.#known.gone === true
+  }
+
   /** The bytes it made on this PC. */
   get made(): number {
     return this.#known?.made ?? 0

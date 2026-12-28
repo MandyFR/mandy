@@ -2248,6 +2248,7 @@
   "native.not_responding": "Windows hat das Spiel beendet, weil es nicht mehr reagierte (0xCFFFFFFF). Die native Engine wird noch erprobt: Senden Sie den Bericht und spielen Sie so lange mit der klassischen Engine.",
   "native.lacks": "Noch in Erprobung: Der Mehrspielermodus ist ganz neu, und einige Einstellungen im F1-Menü sind noch ausgegraut.",
   "native.left_out": "Das letzte Update wurde ohne die native Engine installiert: Eine ihrer Dateien konnte nicht geschrieben werden, meist wegen eines Virenscanners. Die klassische Engine ist aktuell.",
+  "native.gone": "Die native Engine fehlt: Ihr Programm leonida-native.exe ist nicht mehr im Ordner des Launchers, meist wegen eines Virenscanners. Die klassische Engine funktioniert weiterhin.",
   "native.off": "Zurück zur klassischen Engine",
   "native.row.choice": "Die native Engine hat diese Auswahl nicht: Sie nimmt ihren Standardwert.",
   "native.row.none": "Bewirkt mit der nativen Engine noch nichts.",

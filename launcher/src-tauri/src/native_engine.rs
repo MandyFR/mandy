@@ -42,6 +42,8 @@ pub struct NativeEngine {
     there: bool,
     /// The last update went on without them, for one could not be written: an antivirus, as a rule (`updater::LEFT_OUT`).
     left_out: bool,
+    /// It was here, and its program is not any more: an antivirus takes files later, too.
+    gone: bool,
     /// The bytes it made on this PC.
     made: u64,
     /// Where the saves are copied before it has them.
@@ -52,6 +54,7 @@ pub fn look(config: &Config, size: impl Fn(&Path) -> u64) -> NativeEngine {
     NativeEngine {
         there: is_there(&config.paths.leonida_exe),
         left_out: config.paths.leonida_exe.parent().is_some_and(left_out),
+        gone: config.paths.leonida_exe.parent().is_some_and(gone),
         made: folder(config).map_or(0, |folder| size(&folder)),
         copies: config.paths.data_dir.join("7952987A").join(COPIES),
     }
@@ -98,6 +101,11 @@ pub fn settle(dir: &Path, log: &dyn Fn(&str)) {
 /// under Proton, as the usual one does.)
 pub fn is_there(leonida_exe: &Path) -> bool {
     cfg!(any(windows, target_os = "linux")) && leonida_exe.parent().is_some_and(|dir| dir.join(FILES[0]).is_file() && !waits(dir) && !left_out(dir))
+}
+
+/// Its folder is there and the program leonida.exe would run is not, with no update that left it out.
+fn gone(dir: &Path) -> bool {
+    dir.join("native").is_dir() && !dir.join(FILES[0]).is_file() && !waits(dir) && !left_out(dir)
 }
 
 /// The last update left it out (`updater::LEFT_OUT`), or some of its programs went after they were written, as an antivirus
@@ -310,6 +318,11 @@ mod tests {
         write(&format!("scripts/{}", FILES[3]), "new");
         settled();
         assert!(is_there(&at("leonida.exe")) == cfg!(any(windows, target_os = "linux")) && !left_out(dir.path()));
+        // Its program is taken later: that is told, and not as an update's doing.
+        assert!(!gone(dir.path()));
+        fs::rename(at(FILES[0]), at("taken")).unwrap();
+        assert!(gone(dir.path()) && !left_out(dir.path()) && !is_there(&at("leonida.exe")));
+        fs::rename(at("taken"), at(FILES[0])).unwrap();
         write(crate::updater::LEFT_OUT, "why");
         assert!(!is_there(&at("leonida.exe")));
     }

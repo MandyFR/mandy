@@ -78,6 +78,7 @@ export const SCENARIO_NAMES = [
   'my-reports',
   'native-offered',
   'native-left-out',
+  'native-gone',
   'native-first',
   'native-shaders',
   'native-ready',
@@ -828,6 +829,7 @@ export const scenarios: Record<ScenarioName, Scenario> = {
   // The native engine: offered, chosen before its first start, preparing, ready, played without, ended badly.
   'native-offered': scenario({ nativeEngine: withNative }),
   'native-left-out': scenario({ nativeEngine: { ...noNative, leftOut: true } }),
+  'native-gone': scenario({ nativeEngine: { ...noNative, gone: true } }),
   'native-first': natively({ prepareState: 'not_prepared', nativeEngine: withNative }),
   'native-shaders': natively({
     prepareState: 'not_prepared',

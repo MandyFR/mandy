@@ -204,6 +204,8 @@ export interface NativeEngine {
   there: boolean
   /** The last update left them out: an antivirus, as a rule, did not let one be written. */
   leftOut?: boolean
+  /** It was here, and its program is not any more. */
+  gone?: boolean
   /** The bytes it made in the cache folder. */
   made: number
   /** The folder with the copies of the saves it makes before it has them. */
