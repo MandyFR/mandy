@@ -325,14 +325,14 @@ fn tell(api: &Api, (low_latency, boost): (bool, bool)) -> i32 {
 /// ([`follow_cap`]).
 static LIMIT_US: AtomicU32 = AtomicU32::new(0);
 
-/// `LEONIDA_REFLEX_LIMIT=1`: the title's frame-rate cap is kept by the driver's
-/// sleep too. By itself the cap holds a finished frame before its present, and
+/// The title's frame-rate cap is kept by the driver's sleep too
+/// (`LEONIDA_REFLEX_LIMIT=0`: not). By itself the cap holds a finished frame before its present, and
 /// the frames behind it in turn, so all of them are that much older when they
 /// are seen; the sleep holds the tick before it reads the input. The frame clock
 /// stays, and finds next to nothing left to wait for.
 fn follow_cap() {
     static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| leonida_core::switch::on("LEONIDA_REFLEX_LIMIT")) {
+    if !*ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_REFLEX_LIMIT")) {
         return;
     }
     let generated = crate::dlssfg::runs_or_is_wanted() || crate::xefg::presents();
@@ -349,6 +349,31 @@ fn follow_cap() {
 /// none for a cap under 20 frames a second: the sleep cannot be ended early.
 fn limit_us(interval: Duration, generated: bool) -> u32 {
     if generated || interval > Duration::from_millis(50) { 0 } else { interval.as_nanos().div_ceil(1000) as u32 }
+}
+
+/// Whether frames that come `between` microseconds apart are as many as `limit`
+/// lets through (0: no limit). With fewer it is no part of what holds them.
+fn at_cap(limit: u32, between: u32) -> bool {
+    limit != 0 && between <= limit + limit / 16
+}
+
+/// The microseconds from one present to the next, a mean of some 16 frames. To be
+/// asked once a frame, by the thread that presents.
+fn between_presents() -> u32 {
+    static BEGAN: OnceLock<Instant> = OnceLock::new();
+    static LAST_US: AtomicU64 = AtomicU64::new(0);
+    static MEAN_US: AtomicU32 = AtomicU32::new(0);
+    let now = BEGAN.get_or_init(Instant::now).elapsed().as_micros() as u64;
+    let mean = mean_of(MEAN_US.load(Relaxed), now - LAST_US.swap(now, Relaxed).min(now));
+    MEAN_US.store(mean, Relaxed);
+    mean
+}
+
+/// `mean` with one more frame of `us` in it; one of more than 100 ms, a loading
+/// screen's or a hitch's, counts as that.
+fn mean_of(mean: u32, us: u64) -> u32 {
+    let us = us.min(100_000) as u32;
+    if mean == 0 { us } else { (mean * 15 + us) / 16 }
 }
 
 /// Whether the driver has its low latency mode on (or paused while the
@@ -465,8 +490,8 @@ fn pause_driver(api: &Api, paused: bool, generation: u64) {
 /// A frame presented through NVAPI's mode ([`around_present`]): the
 /// CPU-bound verdict, and the pause it asks for.
 fn cpu_bound_frame(api: &Api, frame: u64, present_us: u64) {
-    // (A limit is kept by the sleep: without it the frame clock holds the frames again.)
-    let held = crate::reflex_cpu::needs_sleep() || LIMIT_US.load(Relaxed) != 0;
+    // (A cap the frames reach is kept by the sleep: without it the frame clock holds the frames again.)
+    let held = crate::reflex_cpu::needs_sleep() || at_cap(LIMIT_US.load(Relaxed), between_presents());
     let issued = crate::reflex_cpu::whole().then(|| LAST.load(Relaxed));
     let want = crate::reflex_cpu::presented(frame, crate::reflex_cpu::load(present_us), held, issued, |results| {
         // SAFETY: the host device and a structure of the version it names.
@@ -1404,6 +1429,16 @@ mod tests {
         assert_eq!(super::limit_us(us(25_000), false), 25_000);
         assert_eq!(super::limit_us(us(16_667), true), 0, "the driver counts generated pictures too");
         assert_eq!(super::limit_us(us(200_000), false), 0, "a game that rests");
+    }
+
+    #[test]
+    fn a_cap_holds_only_the_frames_that_reach_it() {
+        assert!(super::at_cap(16_667, 16_700) && super::at_cap(16_667, 15_000));
+        assert!(!super::at_cap(16_667, 20_000), "the processor holds them, and the driver may rest");
+        assert!(!super::at_cap(0, 0) && !super::at_cap(0, 16_667));
+        let slowed = (0..40).fold(16_667, |mean, _| super::mean_of(mean, 25_000));
+        assert!((23_500..=25_000).contains(&slowed), "{slowed}");
+        assert_eq!((super::mean_of(0, 8_000), super::mean_of(0, u64::MAX)), (8_000, 100_000));
     }
 
     #[test]

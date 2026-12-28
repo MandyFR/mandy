@@ -190,11 +190,11 @@ fn api() -> Option<Way> {
 /// The shortest frame the driver's sleep is to allow, in microseconds; 0: any ([`follows_limit`]).
 static LEAST_US: AtomicU32 = AtomicU32::new(0);
 
-/// `LEONIDA_NATIVE_REFLEX_LIMIT=1`: the limit of frames a second is kept by the driver's sleep too. By itself it holds a finished frame before its present, and
+/// The limit of frames a second is kept by the driver's sleep too (`LEONIDA_NATIVE_REFLEX_LIMIT=0`: not). By itself it holds a finished frame before its present, and
 /// the ones behind it in turn, so all of them are that much older when they are seen; the sleep holds the tick before it reads the pads. Our clock (`pace.rs`)
 /// stays, and finds next to nothing left to wait for.
 fn follows_limit() {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| leonida_core::switch::on("LEONIDA_NATIVE_REFLEX_LIMIT"));
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| leonida_core::switch::on_by_default("LEONIDA_NATIVE_REFLEX_LIMIT"));
     if !*ON {
         return;
     }

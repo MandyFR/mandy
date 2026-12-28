@@ -25,7 +25,6 @@ shorter! {
     (0x6578_e645_5aa7_bedc, Quad, 0xaa2c_215b_54d5_769a, false, "6578e6455aa7bedc.quad-mask-pixel", "ps_6_6", "6578e6455aa7bedc.pixel.hlsl", ["-DQUAD_MASK=1"]),
     (0x6800_ca45_31a4_15e8, Quad, 0xa00f_f4bc_84da_1c5b, false, "6800ca4531a415e8.quad-mask-pixel", "ps_6_6", "6800ca4531a415e8.pixel.hlsl", ["-DQUAD_MASK=1"]),
     (0x6802_9c67_dca0_1425, Compute, 0x9e23_093d_3c5d_273b, false, "68029c67dca01425.compute", "cs_6_6", "68029c67dca01425.compute.hlsl", []),
-    (0x764c_a63d_aec9_c616, Compute, 0xc2ee_60c6_72aa_3234, false, "764ca63daec9c616.compute", "cs_6_6", "764ca63daec9c616.compute.hlsl", []),
     (0x7923_14ea_e4f7_da77, Mesh, 0x57c2_1e59_23ad_785c, false, "792314eae4f7da77.mesh", "ms_6_6", "792314eae4f7da77.mesh.hlsl", []),
     (0x84ca_b312_955c_0693, Compute, 0xabc0_ab29_a968_e087, false, "84cab312955c0693.compute", "cs_6_6", "84cab312955c0693.compute.hlsl", []),
     (0x84fa_3f0e_36ec_63f4, Pixel, 0x2bdb_0c86_d8e9_552f, true, "84fa3f0e36ec63f4.pixel", "ps_6_6", "84fa3f0e36ec63f4.pixel.hlsl", []),

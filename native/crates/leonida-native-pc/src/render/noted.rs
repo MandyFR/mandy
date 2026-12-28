@@ -45,7 +45,12 @@ const AGAIN: Duration = Duration::from_millis(1);
 
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| if std::env::var_os(SWITCH).is_some_and(|v| !v.is_empty()) { leonida_native_core::switch::on(SWITCH) } else { super::tick::has_room() })
+    *ON.get_or_init(|| wanted(std::env::var_os(SWITCH).is_some_and(|v| !v.to_string_lossy().trim().is_empty()), super::tick::has_room()))
+}
+
+/// As it is `said`; where nothing is, by the processor's `room`.
+fn wanted(said: bool, room: bool) -> bool {
+    if said { leonida_native_core::switch::on(SWITCH) } else { room }
 }
 
 thread_local! {

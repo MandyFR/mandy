@@ -482,7 +482,11 @@ fn a_carrier_that_sleeps_is_woken() {
 }
 
 #[test]
-fn without_being_asked_for_no_list_is_noted() {
+fn where_nothing_is_said_the_processor_decides() {
     let _alone = alone();
-    assert!(!on() && job(LIGHTING).is_none() && !begins());
+    assert!(wanted(false, true) && !wanted(false, false));
+    if std::env::var_os(SWITCH).is_none() {
+        assert_eq!(on(), super::super::tick::has_room());
+        assert!(on() || job(LIGHTING).is_none() && !begins());
+    }
 }
