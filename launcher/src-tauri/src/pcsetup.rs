@@ -654,7 +654,7 @@ fn check_platform_tick(options: Option<&str>) -> Option<Check> {
             "platform_tick",
             "Windows timers",
             Status::Warn,
-            "Windows was told to run its timers from a slow clock (useplatformtick, a \"tweak\" some guides give). They fire several milliseconds late then: the sound has gaps, and frames come unevenly. To undo it, open Terminal as administrator, run bcdedit /deletevalue useplatformtick and restart Windows.",
+            "Windows was told to run its timers from a slow clock (useplatformtick, a \"tweak\" some guides give). They can fire several milliseconds late then: the sound may have gaps, and frames may come unevenly. To undo it, open the Command Prompt as administrator, run bcdedit /deletevalue useplatformtick and restart Windows.",
         )
         .facts(Some(fact("On", [])), fact("Off", [])),
     )
