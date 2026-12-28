@@ -10,7 +10,9 @@
 //! one line changes both sides.
 //!
 //! The launcher's side of the contract: `precompile_progress` reads
-//! `@progress <pipelines|shaders> <made> <all> <seconds left>`;
+//! `@progress <pipelines|shaders> <made> <all> <seconds left>` (the seconds of
+//! the whole preparation once this PC has been through one, so a full bar can
+//! have some; 0: not known);
 //! `precompile_start` reads `<n> pipelines known, … bad; <n> to make, <n>
 //! processes`; `precompile_end` reads `<n> made in <s> s (` and `The pipeline
 //! list is made`; `first_start_note` reads six prefixes, fixed below with the

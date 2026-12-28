@@ -342,6 +342,7 @@ dependencies = [
  "leonida-menu",
  "leonida-pe",
  "leonida-shader",
+ "leonida-time-left",
  "leonida-tracy",
  "leonida-ultrawide",
  "memchr",
@@ -534,6 +535,10 @@ dependencies = [
  "windows-sys 0.61.2",
  "zlib-rs",
 ]
+
+[[package]]
+name = "leonida-time-left"
+version = "2.2.3"
 
 [[package]]
 name = "leonida-tracy"
