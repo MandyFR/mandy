@@ -64,9 +64,9 @@ pub(crate) const STEP: u64 = 2 << 30;
 pub(crate) const GRANULE: u64 = 64 << 10;
 /// Granules between the beginnings of two windows.
 const PER: u64 = STEP / GRANULE;
-/// The size of a heap whose granules are dealt out one by one. Small: one granule in use keeps all of it. And it costs no more: memory of the
-/// card that the processor sees takes 0.35 ms to make for each MiB and 0.25 ms to give back, in heaps of whatever size.
-const HEAP: u64 = 1 << 20;
+/// The size of a heap whose granules are dealt out one by one. One granule in use keeps all of it, so 1 MiB leaves less of them half empty, and
+/// costs no more to make. But with heaps that small a player's card drew 10.8 fps where it had drawn 25, and 24 without memory of this kind.
+const HEAP: u64 = 4 << 20;
 /// Frames such a heap stays with nothing in it.
 const KEPT: u64 = 300;
 /// With fewer free granules than this, heaps are made ahead of need ...
