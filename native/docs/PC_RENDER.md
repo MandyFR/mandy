@@ -452,6 +452,9 @@ views lie in the engine's order, so its ready tables need no copy at all. A tabl
 | 606,784 .. +3 | tables, shifts, null, strides: the table every root signature has |
 | behind | a ring for the views made for one draw |
 
+Where the engine has no object, a view shows nothing: programs read noughts, and what they write goes nowhere. It is of the kind that was asked for, a buffer
+or a texture, to read or to write (`Views::nothing`): what a program finds in a view of another kind Direct3D does not say.
+
 A raw view on the PC begins at a multiple of 16 bytes; the rest is a shift, which stands in the word of a table and in `t253`.
 
 ### Records
@@ -1053,6 +1056,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_FPS_PANEL=off`, `=small`, `=full` | what F3 shows from the start, whatever it was left at |
 | `LEONIDA_NATIVE_ANISO=<0 to 16>`, `LEONIDA_NATIVE_ANISO_ALL=0` | samples for surfaces seen at a slant (16); only where the engine's sampler asks for several itself |
 | `LEONIDA_NATIVE_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 5 s |
+| `LEONIDA_NATIVE_RENDER_NOTHING_BY_KIND=0` | views of nothing that programs write to are views to read, as they were |
 | `LEONIDA_NATIVE_RENDER_RAYS=0` | no structures for rays are built: all are empty |
 | `LEONIDA_NATIVE_RENDER_TIMES=1`, `=2`, `=0` | the card's clock for all frames, or for none (else a few of every 3,600) |
 | `LEONIDA_NATIVE_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |

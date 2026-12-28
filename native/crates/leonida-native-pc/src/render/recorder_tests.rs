@@ -635,7 +635,7 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
     assert_eq!(d.results(want.len()), want);
     assert_eq!((d.count(|c| &c.beside), d.r.kept.numbers().0), (1, 1));
     // The engine's own record for no constants, copied into a slot: nought, and nothing is said about it.
-    let none = [u32::from_le_bytes(*b"vVIE"), 0x17ae, 1, 0, 0, 0, 0, 0];
+    let none = constant_record(0, 0);
     let engines = d.m.of(none);
     put(d.r.engine.nulls[2], engines);
     put(d.record(25), none);
