@@ -267,6 +267,11 @@ fn known(device: &ID3D12Device) -> String {
 
 const COULD_NOT_READ: &str = "; it could not read ";
 
+/// The address the card used, of the one Windows gives: on Intel's cards addresses have the upper 16 bits set like the 48th, and they are cut off there.
+fn whole(va: u64) -> u64 {
+    if va >> 47 == 1 { va | 0xffff << 48 } else { va }
+}
+
 /// The address the card could not read, what is there now, and what was there and went lately.
 fn fault(device: &ID3D12Device) -> String {
     let Ok(kept) = device.cast::<ID3D12DeviceRemovedExtendedData>() else { return "; the runtime keeps nothing".into() };
@@ -277,11 +282,14 @@ fn fault(device: &ID3D12Device) -> String {
             Ok(_) => return "; no address it could not read".into(),
             Err(e) => return format!("; nothing of an address it could not read ({e})"),
         };
-        let mut text = format!("{COULD_NOT_READ}{:#x}", found.PageFaultVA);
-        if let Some(what) = WHERE.get().and_then(|says| says(found.PageFaultVA)) {
-            let _ = write!(text, ": {what}");
+        let va = whole(found.PageFaultVA);
+        let mut text = format!("{COULD_NOT_READ}{va:#x}");
+        match (WHERE.get().and_then(|says| says(va)), ALL.get()) {
+            (Some(what), _) => _ = write!(text, ": {what}"),
+            (None, Some(all)) => _ = write!(text, ", where nothing of ours is; addresses of the card's: {}", all()),
+            _ => {}
         }
-        if let Some(what) = crate::system::pieces::at_card(found.PageFaultVA) {
+        if let Some(what) = crate::system::pieces::at_card(va) {
             let _ = write!(text, "; of the pieces of the title's memory: {what}");
         }
         for (what, mut node) in [("there now", found.pHeadExistingAllocationNode), ("gone lately", found.pHeadRecentFreedAllocationNode)] {
@@ -388,6 +396,12 @@ fn at(history: &[D3D12_AUTO_BREADCRUMB_OP], names: &[String], done: usize) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_of_intels_gets_its_upper_bits_back() {
+        assert_eq!(whole(0xb804_251f_a000), 0xffff_b804_251f_a000);
+        assert_eq!([0x12_0000_0000, 0x7fff_ffff_f000, 0xffff_8004_040d_0000].map(whole), [0x12_0000_0000, 0x7fff_ffff_f000, 0xffff_8004_040d_0000]);
+    }
 
     #[test]
     fn the_record_is_on_when_asked_for_and_after_a_loss() {
