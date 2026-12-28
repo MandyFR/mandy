@@ -501,4 +501,6 @@ The compiler can lay out and inline a program by what really runs often (profile
    (`system/training.rs`).
 2. `llvm-profdata merge` makes one `.profdata` of those files (`rustup component add llvm-tools`), and `-Cprofile-use=<file>` builds with it.
 
+`scripts\build_native.ps1` does both: `-Train`, then `-Profile <file>`.
+
 What was counted fits the source it was counted with. A function that changed since is built as without it; after larger changes somebody plays again.
