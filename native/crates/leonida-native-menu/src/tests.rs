@@ -21,7 +21,7 @@ pub(crate) fn one() -> MutexGuard<'static, ()> {
 
 /// An engine that takes everything and writes it down.
 #[derive(Clone, Default)]
-pub(crate) struct Heard(Arc<Mutex<Vec<String>>>);
+pub(crate) struct Heard(Arc<Mutex<Vec<String>>>, /* a processor of one part */ bool);
 
 impl Heard {
     fn write(&self, what: String) {
@@ -50,6 +50,10 @@ impl Engine for Heard {
     fn row(&self, key: &str, value: &str) -> bool {
         self.write(format!("row {key} = {value}"));
         true
+    }
+
+    fn not_here(&self, key: &str) -> Option<&'static str> {
+        (self.1 && key == "cores").then_some("one part")
     }
 
     fn pad(&self, what: Pad, value: &str) -> bool {
@@ -182,6 +186,98 @@ fn no_live_row_is_without_effect() {
         }
     }
     assert!(rows > 180 && values > 1000 && kept > 600, "{rows} rows, {values} values, {kept} of them settings");
+}
+
+/// The rows only this engine has are on their pages, with the values `rows.rs` takes, the first its own. The line of the frame rate is grey: nothing
+/// draws it yet.
+#[test]
+fn the_rows_of_this_engine_alone_are_in_the_menu() {
+    let _one = one();
+    let at = Folder::new("own-rows");
+    let (mut menu, heard) = menu(&at, "");
+    i18n::set_language(Some("en"));
+    let shown = every_row(&mut menu);
+    let want: [(&str, [&str; 2], bool); 4] =
+        [("fps_line", ["1", "0"], false), ("cores", ["free", "ccd"], true), ("fog_filter", ["0", "1"], true), ("water_filter", ["0", "1"], true)];
+    for (key, values, live) in want {
+        let i = STARTS.iter().position(|s| s.key == key).unwrap();
+        let item = Item::Start(i);
+        assert_eq!(shown.iter().filter(|row| **row == item).count(), 1, "{key}");
+        assert_eq!(STARTS[i].values.iter().map(|(value, _)| *value).collect::<Vec<_>>(), values, "{key}");
+        assert_eq!(item.is_there(), live, "{key}");
+        if live {
+            assert!(matches!(item.does(), Does::Row(row) if row == key), "{key}");
+            menu.set_raw(item, 1);
+            assert_eq!(heard.take(), [format!("row {key} = {}", values[1])]);
+            menu.set_raw(item, 0);
+            assert_eq!(heard.take(), [format!("row {key} = {}", values[0])]);
+        }
+    }
+}
+
+/// The row of the speed limiter is on the page of the controls, off by itself, counts at once and is said again at the next start.
+#[test]
+fn the_speed_limiter_has_its_row() {
+    let _one = one();
+    let at = Folder::new("speed-limiter");
+    let (mut menu, heard) = menu(&at, "");
+    let i = STARTS.iter().position(|s| s.key == "ds_speed_limiter").unwrap();
+    let item = Item::Start(i);
+    assert_eq!(every_row(&mut menu).iter().filter(|row| **row == item).count(), 1);
+    assert_eq!((STARTS[i].values[0].0, menu.start_value(i).0), ("0", 0));
+    heard.take();
+    menu.set_raw(item, 1);
+    assert_eq!(heard.take(), ["pad Number(\"ds_speed_limiter\") = 1"]);
+    let again = Heard::default();
+    let _menu = Menu::new(&at.0, at.0.join("controls.ini"), Box::new(again.clone()));
+    assert!(again.take().contains(&"pad Number(\"ds_speed_limiter\") = 1".to_owned()));
+}
+
+/// The rows of a Steam Controller are on the page of the controls, count at once, and are said again at the next start from the menu's file.
+#[test]
+fn a_steam_controller_has_its_rows() {
+    let _one = one();
+    let at = Folder::new("steam-controller");
+    let (mut menu, heard) = menu(&at, "");
+    let shown = every_row(&mut menu);
+    for (key, usual, other) in [("sc_haptics", "1", "0"), ("sc_gyro", "0", "1.5")] {
+        let i = STARTS.iter().position(|s| s.key == key).unwrap();
+        let item = Item::Start(i);
+        assert_eq!(shown.iter().filter(|row| **row == item).count(), 1, "{key}");
+        assert!(item.is_there(), "{key}");
+        assert_eq!(STARTS[i].values[0].0, usual, "{key}");
+        heard.take();
+        menu.set_raw(item, STARTS[i].values.iter().position(|(value, _)| *value == other).unwrap());
+        assert_eq!(heard.take(), [format!("pad Number(\"{key}\") = {other}")]);
+        let again = Heard::default();
+        let _menu = Menu::new(&at.0, at.0.join("controls.ini"), Box::new(again.clone()));
+        assert!(again.take().contains(&format!("pad Number(\"{key}\") = {other}")), "{key}");
+    }
+}
+
+/// On a processor of one part the row of the cores is grey, says why, and takes nothing.
+#[test]
+fn a_row_with_nothing_to_choose_here_says_why() {
+    let _one = one();
+    let at = Folder::new("not-here");
+    let heard = Heard(Arc::default(), true);
+    let mut menu = Menu::new(&at.0, at.0.join("controls.ini"), Box::new(heard.clone()));
+    menu.open();
+    heard.take();
+    i18n::set_language(Some("en"));
+    let item = Item::Start(STARTS.iter().position(|s| s.key == "cores").unwrap());
+    every_row(&mut menu);
+    go(&mut menu, item);
+    let why = i18n::lookup("look.native.not_here.cores").unwrap().to_owned();
+    let row = entry(&menu);
+    assert_eq!((row.under, row.control, row.idle), (Some((why.clone(), Tone::Info)), Control::Info, true));
+    let before = files(&at);
+    for act in [Act::Confirm, Act::Right, Act::Left, Act::Reset] {
+        menu.act(act);
+        assert!(menu.place.choosing.is_none(), "{act:?}");
+    }
+    menu.set_to(item, 1);
+    assert_eq!((files(&at), heard.take(), menu.place.note.clone()), (before, Vec::new(), Some(why)));
 }
 
 /// A grey row says why, shows no control, and nothing comes of any press or click on it.

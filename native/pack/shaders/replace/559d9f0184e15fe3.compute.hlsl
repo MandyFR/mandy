@@ -14,6 +14,7 @@
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
+#include "counts.hlsli"
 
 static int _6435;
 static bool _6441;
@@ -45,6 +46,8 @@ RWTexture2D<float4> heap_rwtex2d(uint i) { RWTexture2D<float4> r = ResourceDescr
 // console's view (leonida_native_shader::emit::SLOT_SHIFTS, t253 space1): added to every byte offset through a
 // view from the heap, except where the sum passes 2^32, as the translation does.
 ByteAddressBuffer view_shifts : register(t253, space1);
+// The stride of the view at each slot, and what kind of typed view it is (leonida_native_shader::emit::SLOT_STRIDES).
+ByteAddressBuffer view_strides : register(t255, space1);
 uint shifted(uint slot, uint off) { uint s = view_shifts.Load<uint>(min(slot, 2097151u) * 4); uint b = off + s; return b < s ? off : b; }
 ByteAddressBuffer heap_srv_raw(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -1964,7 +1967,7 @@ void comp_main()
                 if (firstbitlow(_5641) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
                 {
                     uint _5655;
-                    heap_uav_raw(min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedAdd(shifted(min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT), (_372 >> 2u) * 4 + 0), countbits(_5641), _5655);
+                    _5655 = counted_add(view_strides, min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT), shifted(min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT), (_372 >> 2u) * 4 + 0), countbits(_5641));
                     _5656 = _5655;
                 }
                 else
@@ -2002,7 +2005,7 @@ void comp_main()
                 if (firstbitlow(_5408) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
                 {
                     uint _5422;
-                    heap_uav_raw(min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedAdd(shifted(min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT), (min(0u, 2147483584u) >> 2u) * 4 + 0), countbits(_5408), _5422);
+                    _5422 = counted_add(view_strides, min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT), shifted(min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT), (min(0u, 2147483584u) >> 2u) * 4 + 0), countbits(_5408));
                     _5423 = _5422;
                 }
                 else
@@ -2017,7 +2020,7 @@ void comp_main()
                 if (asuint(table_cbv(asuint(asfloat(_47.Load<uint>((_5120 >> 2u) * 4 + 0))), 5u)).y > _5447)
                 {
                     uint _5459;
-                    heap_uav_raw(min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedMax(shifted(min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT), (min(4u, 2147483584u) >> 2u) * 4 + 0), _5447, _5459);
+                    _5459 = counted_max(view_strides, min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT), shifted(min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT), (min(4u, 2147483584u) >> 2u) * 4 + 0), _5447);
                     if (!_5353)
                     {
                         uint4 _5467 = WaveActiveBallot(true);
@@ -2026,7 +2029,7 @@ void comp_main()
                         if (firstbitlow(_5468) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
                         {
                             uint _5481;
-                            heap_uav_raw(min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedAdd(shifted(min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT), (_372 >> 2u) * 4 + 0), countbits(_5468), _5481);
+                            _5481 = counted_add(view_strides, min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT), shifted(min(asuint(asfloat(_47.Load<uint>((_5331 >> 2u) * 4 + 0))), NULL_SLOT), (_372 >> 2u) * 4 + 0), countbits(_5468));
                             _5482 = _5481;
                         }
                         else

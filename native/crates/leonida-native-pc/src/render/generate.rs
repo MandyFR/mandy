@@ -745,6 +745,12 @@ impl<T: Clone> Pace<T> {
         Next::Show(of, one)
     }
 
+    /// What is shown next, if nothing is left out for being late.
+    pub(super) fn ahead(&self) -> Option<(T, One)> {
+        let turn = self.turns.front()?;
+        Some((turn.of.clone(), if turn.next < turn.each { One::Generated(turn.next as usize) } else { One::Real }))
+    }
+
     /// Something else is shown now: the last frame that waits, whose own picture was not shown yet.
     pub(super) fn over(&mut self) -> Option<T> {
         let last = self.turns.pop_back().map(|turn| turn.of);

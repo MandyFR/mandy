@@ -6,7 +6,8 @@ use std::sync::{Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::keys::Keys;
-use crate::pad::{A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, PadState, RIGHT_SHOULDER, RIGHT_STICK, X};
+use crate::native_actions::PadLayout;
+use crate::pad::{B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, PadState, RIGHT_SHOULDER, RIGHT_STICK, X};
 use crate::vehicle::Seat;
 use crate::ways::{self, Melee};
 
@@ -39,14 +40,16 @@ const ACTIONS: [Action; 21] = [
     action("phone", 0x4cf8_71d0, 0, 0),
     action("switch_character", 0x970e_ed9e, 0, 0),
     action("character_wheel", 0x972f_8d1e, 0, 0),
-    action("special_ability", 0xcee1_2b50, 0, 0),
+    action("special_ability", FOCUS, 0, 0),
     action("map_key", 0xe31c_6a41, 0xe31c_6a41, 0xe31c_6a41),
     action("skip_cutscene", 0xcdc4_e4e9, 0xcdc4_e4e9, 0xcdc4_e4e9),
 ];
 const NITROUS: usize = 0;
 
-/// On foot these press their button and not the control: it does the same, and answers the prompts that ask for it.
-const BUTTON_ONLY: [(&str, u32); 3] = [("jump_on_foot", A), ("crouch_on_foot", B), ("take_cover", RIGHT_SHOULDER)];
+/// On foot these press their button and not the control: it does the same, and answers the prompts that ask for it. The first two are the buttons of the
+/// game's own layout "Classic", as `bindings.ini` names them; in another layout of the game's the action is on another button ([`foot_button`]).
+const MOVED: [(&str, u32); 2] = [("jump_on_foot", X), ("crouch_on_foot", LEFT_STICK)];
+const BUTTON_ONLY: [(&str, u32); 1] = [("take_cover", RIGHT_SHOULDER)];
 /// ... and these their button besides the control, which the game was seen to pass over.
 const BUTTON_TOO: [(&str, u32); 3] = [("switch_character", DOWN), ("character_wheel", DOWN), ("special_ability", LEFT_STICK | RIGHT_STICK)];
 
@@ -56,6 +59,12 @@ const OTHERS: [&str; 8] =
 const RADIO: usize = 0;
 const DRAGS: [usize; 2] = [1, 2];
 const PILOT: std::ops::Range<usize> = 3..8;
+
+/// The button that does what the line says on foot, in the layout the game has for its pad.
+fn foot_button(line: &str, layout: PadLayout) -> Option<u32> {
+    let of = |all: &[(&str, u32)]| all.iter().find(|(l, _)| *l == line).map(|(_, bits)| *bits);
+    of(&MOVED).map(|bits| crate::mnk::route_bits(layout, bits)).or_else(|| of(&BUTTON_ONLY))
+}
 
 struct Bound {
     actions: [Vec<u8>; ACTIONS.len()],
@@ -100,15 +109,20 @@ pub(crate) fn drags(held: impl Fn(u8) -> bool) -> [bool; 2] {
     DRAGS.map(|i| bound.others[i].iter().any(|&vk| held(vk)))
 }
 
+/// The control for the focus.
+const FOCUS: u32 = 0xcee1_2b50;
+
 /// `held`: whether a key of the frame is. `world`: the game is played, with no menu, map or wheel over it. `wheel`: one of the game's wheels is up.
-pub(crate) fn poll(held: impl Fn(u8) -> bool, seat: Seat, world: bool, wheel: bool) -> Taken {
+/// `focus`: the keys `bindings.ini` has for both sticks' buttons. These two are the focus in one of the game's layouts for the pad and something else in
+/// another, so on foot such a key holds the control as well.
+pub(crate) fn poll(held: impl Fn(u8) -> bool, focus: &[u8], seat: Seat, world: bool, wheel: bool) -> Taken {
     let mut taken = Taken::default();
     if !world {
         crate::hold(&[]);
         return taken;
     }
     let bound = BOUND.read().unwrap_or_else(PoisonError::into_inner);
-    let mut claims = |keys: &[u8]| {
+    let claims = |taken: &mut Taken, keys: &[u8]| {
         for &vk in keys {
             taken.claimed.insert(vk);
             crate::mnk::key_sides(vk).into_iter().for_each(|side| taken.claimed.insert(side));
@@ -125,23 +139,26 @@ pub(crate) fn poll(held: impl Fn(u8) -> bool, seat: Seat, world: bool, wheel: bo
     // (Without the controls a key keeps what `bindings.ini` has it do. On a wheel, they are the wheel's.)
     if !wheel && crate::controls_ready() {
         for (i, (action, keys)) in ACTIONS.iter().zip(&bound.actions).enumerate().filter(|(_, (a, _))| a.controls[place] != 0) {
-            if !claims(keys) {
+            if !claims(&mut taken, keys) {
                 continue;
             }
             nitrous |= i == NITROUS;
-            if let Some(bits) = button(&BUTTON_ONLY, action.line) {
+            if let Some(bits) = foot_button(action.line, crate::native_actions::pad_layout(Seat::None)).filter(|_| place == 0) {
                 buttons |= bits;
                 continue;
             }
             controls.push(action.controls[place]);
             buttons |= button(&BUTTON_TOO, action.line).unwrap_or(0);
         }
+        if place == 0 && !controls.contains(&FOCUS) && focus.iter().any(|&vk| !taken.claimed.has(vk) && held(vk)) {
+            controls.push(FOCUS);
+        }
     }
-    if place == 1 && claims(&bound.others[RADIO]) {
+    if place == 1 && claims(&mut taken, &bound.others[RADIO]) {
         buttons |= LEFT;
     }
     if place == 2 {
-        let [up, down, left, right, fire] = std::array::from_fn(|i| claims(&bound.others[PILOT.start + i]));
+        let [up, down, left, right, fire] = std::array::from_fn(|i| claims(&mut taken, &bound.others[PILOT.start + i]));
         let push = |on| f32::from(u8::from(on));
         (taken.throttle, taken.roll) = ([push(up), push(down)], push(right) - push(left));
         buttons |= if fire { RIGHT_SHOULDER } else { 0 };
@@ -190,6 +207,14 @@ mod tests {
             let of = ACTIONS.iter().find(|a| a.line == line).unwrap();
             assert_eq!(of.controls[place], crate::native_actions::joaat(name), "{line}");
         }
-        assert!(poll(|_| true, Seat::None, false, false).claimed.is_empty());
+        assert!(poll(|_| true, &[], Seat::None, false, false).claimed.is_empty());
+    }
+
+    #[test]
+    fn jumping_and_crouching_press_what_the_games_layout_has_them_on() {
+        let on = |layout| ["jump_on_foot", "crouch_on_foot", "take_cover", "phone"].map(|line| foot_button(line, layout));
+        assert_eq!(on(PadLayout::default()), [Some(X), Some(LEFT_STICK), Some(RIGHT_SHOULDER), None]);
+        // Sprint, crouch, jump and reload of the game's layout "Default".
+        assert_eq!(on(PadLayout::with_routes(&[(6, 10), (10, 5), (7, 6), (5, 7)])), [Some(crate::pad::A), Some(B), Some(RIGHT_SHOULDER), None]);
     }
 }

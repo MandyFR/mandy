@@ -63,6 +63,13 @@
     // 0x7b90).
     (0xbc76_c37f_9fa3_672b, Rule::WaveWide),
     (0x12b0_005a_30bc_18a9, Rule::WaveWide),
+    // The same two with the hair looked up in the picture, which the game takes with some of the shadow options raised (hair only, and whole tiles):
+    // one 8 x 8-pixel tile per console wave as well, the same reductions over the tile, the same walk over the lights of the whole tile (in
+    // `888a`: the first and last word of the tile's light bits at 0x98-0xd4, a word at a time at 0x11d0-0x1204, a bit at a time at 0x1220-0x50d4) and
+    // the same first-lane atomics. Left to the forms without skips they translate too, with every lane walking through all that its pixel has no part
+    // in; cards of at least six players were lost at `888a`, and none at the builder it stands in for.
+    (0x888a_f37a_584a_cf98, Rule::WaveWide),
+    (0x2889_c213_28c6_9e58, Rule::WaveWide),
     // The projected-decal resolve (vector form) (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is
     // the number of lanes inside the target (`s_bcnt1_i32_b64` of EXEC after the bounds test).
     // Each round of the decal loop (0x1c30) takes the lowest decal of every lane's own mask

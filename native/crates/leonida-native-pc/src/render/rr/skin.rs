@@ -67,6 +67,7 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, p
     }
     let (Some(pass), Some(skin)) = (&mut kept.pass, &mut kept.skin) else { return Err("no guide".into()) };
     let words = [size[0], size[1], LEAST.to_bits(), u32::from(behind)];
+    clock::part("skin");
     turn(list, &skin.guide, Is::Home, Is::Written);
     pass.run(device, list, &words, &[Some((&picture.resource, format))], &[(&skin.guide, FORMAT)], size.map(|s| s.div_ceil(8)));
     turn(list, &skin.guide, Is::Written, Is::Home);

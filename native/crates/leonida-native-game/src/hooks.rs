@@ -1200,7 +1200,7 @@ pub struct FenceWait {
 }
 
 /// The title's spatial audio endpoint initializer (`title+0x1E7_F580` on
-/// 1.0.2.1), called from `aud_engine_init_devices_q` (`title+0x43A_EA20`)
+/// b99f876b), called from `aud_engine_init_devices_q` (`title+0x43A_EA20`)
 /// with the selected `IMMDevice*`. It runs `IMMDevice::Activate(IID_ISpatialAudioClient)`
 /// through `ActivateSpatialAudioStream` and returns 0 when any step fails,
 /// which leaves the title silent. When `*force_stereo` (`title+0x9AE_A534`,
@@ -1488,6 +1488,8 @@ pub struct Hooks {
     /// The aim and speed vignette's two blocks (`apps/an earlier port` `hooks.rs` `aim_vignette`).
     pub aim_vignette: Option<AimVignette>,
     pub population: Option<Population>,
+    /// How far cars keep their detail, times the view's own scale (returns an `f32` in `xmm0`).
+    pub car_detail_distance: Option<Function>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2275,10 +2277,39 @@ const HOOKS: &[Hooks] = &[Hooks {
         new: &[0x0F, 0x84, 0x32, 0x05, 0, 0],
     }),
     first_person: Some(FirstPerson {
-        // push r15, r14, rsi, rdi, rbx.
-        select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
-        view_state: 0x507_3C20,
-        view_mode_at: 0x98,
+        // Call to `title+0x20B9640` inside `view_state::Update`, immediately before the native 1P toggle block.
+        view_state_pre_toggle_call: 0x422_42BA,
+        view_state_pre_toggle_target: 0x20B_9640,
+        // Call to `title+0x417E80` inside `view_state::Update` that registers the camera-cycle prompt (`0xb36375c2`).
+        register_prompt_call: 0x422_426F,
+        register_prompt_target: 0x41_7E80,
+        // `mov eax, 0x198` refusal in `CanActivate()` of the native 1P/3P prompt (`0x5596a781`).
+        native_prompt_allow_patch: 0x36C_A407,
+        // Call to `title+0xB2CB00` inside `camAnimPostFXBehavior::Update` (`title+0x4238A40`).
+        cam_postfx_start_call: 0x423_8A7D,
+        cam_postfx_start_target: 0xB2_CB00,
+        prompt_mgr: 0xA9B_3E18,
+        prompt_fired: 0x14_C9A0,
+        dominant_director: 0x98C_14E8,
+        gameplay_director: 0x99F_ECE8,
+        set_view_mode: 0x571_1080,
+        get_pref_dist: 0x6D_E5D0,
+        apply_dist_mode: 0x571_0FC0,
+        update_presets: 0x422_4500,
+        view_state_layout: ViewStateLayout {
+            suppress_owner_at: 0x30,
+            suppress_flag_ptr_at: 0x38,
+            mode_at: 0x98,
+            override_target_at: 0xA8,
+            suppress_frame_at: 0xD3,
+            suspended_fp_at: 0xD4,
+            override_active_at: 0xD6,
+            pref_tp_at: 0xD8,
+            ped_forbids_fp_at: 0xDE,
+            user_toggled_at: 0xDF,
+            use_pref_dist_at: 0xE8,
+            director_override_at: 0xE9,
+        },
     }),
     record_set_guard: Some(RecordSetGuard {
         // push r14, rsi, rdi, rbx; sub rsp, 28h.
@@ -2480,6 +2511,12 @@ const HOOKS: &[Hooks] = &[Hooks {
         blends: [0x49_6ADA, 0x49_6B8B],
         blend: 0x52A_9890,
     }),
+    // push rsi; sub rsp, 30h; vmovaps [rsp+20h], xmm6. The one reader of the f32 at +0x908F6E8 (0.8 on Series S).
+    car_detail_distance: Some(Function {
+        rva: 0x4E6_FB30,
+        entry: &[0x56, 0x48, 0x83, 0xEC, 0x30, 0xC5, 0xF8, 0x29, 0x74, 0x24, 0x20],
+        rip_relative: &[],
+    }),
     population: Some(Population {
         // sub rsp, 48h; vmovaps [rsp+30h], xmm7.
         ped_desired_scale: Function {
@@ -2514,25 +2551,79 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
 }];
 
-/// The title's first-person view, which no control of its reaches
-/// (`leonida_native_hle::firstperson`). Seen working in this build on foot and in a
-/// car (2026-12-04, under another layer, from the same hook). What did not
-/// work there: asking for the camera's hash at the camera switch
-/// (title+0x1DBBD50) or holding the director's phone flags (+0xBEB to
-/// +0xBEE) leaves the camera at the hips; the class
-/// `camFirstPersonOrFreeCam` (factory title+0x3236360) ships no metadata.
+/// Byte offsets of fields inside the title's view-state object.
+#[derive(Debug, Clone, Copy)]
+pub struct ViewStateLayout {
+    /// Non-null owner pointer guarding `suppress_flag_ptr_at`.
+    pub suppress_owner_at: usize,
+    /// Pointer to an external byte that suppresses first-person view when non-zero.
+    pub suppress_flag_ptr_at: usize,
+    /// Active view mode (`0` third person, `2` first person).
+    pub mode_at: usize,
+    /// Persistent override target view mode (`-1` none, `0` third person, `2` first person).
+    pub override_target_at: usize,
+    /// Per-frame first-person suppress byte cleared during view-state update.
+    pub suppress_frame_at: usize,
+    /// Non-zero when first-person view was dropped to third person and will auto-restore.
+    pub suspended_fp_at: usize,
+    /// Non-zero while a temporary view-mode override is active this frame.
+    pub override_active_at: usize,
+    /// Preferred third-person byte (`0` first-person preferred, `1` third-person preferred).
+    pub pref_tp_at: usize,
+    /// Non-zero when the current ped or vehicle state forbids first-person view.
+    pub ped_forbids_fp_at: usize,
+    /// Non-zero when the user toggled view mode on the current frame.
+    pub user_toggled_at: usize,
+    /// Non-zero when exiting first-person view restores the per-context third-person distance.
+    pub use_pref_dist_at: usize,
+    /// Non-zero while a special camera director overrides view-mode preference updates.
+    pub director_override_at: usize,
+}
+
+/// The title's first-person view (`leonida_native_pc::engine::first_person`), driven
+/// through the title's native `view_state::Update` transition path
+/// (`title+0x42240E0`) instead of holding the view mode at 2 from the camera
+/// selector every frame. The title's own 1P/3P prompt (`0x5596a781`) is
+/// unlocked and registered, so a controller reaches the view.
+/// Earlier failed approaches on this build: forcing the camera hash at the
+/// camera switch (`title+0x1DBBD50`) or holding the director's `+0xBEB..+0xBEE`
+/// first-person/phone flags leaves the camera at the hips, and
+/// `camFirstPersonOrFreeCam` (`title+0x3236360`) ships no metadata.
+///
+/// Ported (origin: NOTICE.md).
 #[derive(Debug, Clone, Copy)]
 pub struct FirstPerson {
-    /// The camera selector, on the title's camera thread: it picks the
-    /// first-person camera (metadata hash 0xE7F48565, the one the phone
-    /// uses in a car) when the title's own test (title+0xB79480) finds the
-    /// view mode 2. Its arguments are not known: the hook keeps every
-    /// register.
-    pub select: Function,
-    /// Offset in the image of the accessor (no arguments) of the object
-    /// that holds the view mode, a u32 at `view_mode_at` in it.
-    pub view_state: usize,
-    pub view_mode_at: usize,
+    /// RVA of the `call` inside `view_state::Update` immediately preceding the native 1P toggle block.
+    pub view_state_pre_toggle_call: usize,
+    /// RVA of the callee targeted by `view_state_pre_toggle_call` (`rcx` is `view_state *this`).
+    pub view_state_pre_toggle_target: usize,
+    /// RVA of the `call` inside `view_state::Update` that registers the camera prompt via `register_prompt_target`.
+    pub register_prompt_call: usize,
+    /// RVA of the prompt registration helper `RegisterPrompt(mgr, hash, ctx)` (`title+0x417E80`).
+    pub register_prompt_target: usize,
+    /// RVA of `mov eax, 0x198` inside the native 1P prompt's `CanActivate()`, patched to `mov eax, 1`.
+    pub native_prompt_allow_patch: usize,
+    /// RVA of the `call` inside `camAnimPostFXBehavior::Update` that queues camera transition PostFX.
+    pub cam_postfx_start_call: usize,
+    /// RVA of `AnimPostFX::Start(hash, layer, ...)` (`title+0xB2CB00`), no-op when `hash == 0`.
+    pub cam_postfx_start_target: usize,
+    /// RVA of the prompt manager global (`title+0xA9B3E18`; fired count at `+0xE94`, list at `+0xE98`).
+    pub prompt_mgr: usize,
+    /// RVA of `PromptFired(count, list, hash) -> u8` (`title+0x14C9A0`).
+    pub prompt_fired: usize,
+    /// RVA of the `camInterface::ms_DominantRenderedDirector` pointer global.
+    pub dominant_director: usize,
+    /// RVA of the `camInterface::ms_GameplayDirector` pointer global.
+    pub gameplay_director: usize,
+    /// `SetViewMode(view_state *this, u32 mode)` helper (`0` third person, `2` first person).
+    pub set_view_mode: usize,
+    /// `GetPreferredDistance(view_state *this) -> u32` helper for restoring third-person distance.
+    pub get_pref_dist: usize,
+    /// `ApplyDistanceMode(view_state *this, u32 dist, u32 fallback_ac)` helper.
+    pub apply_dist_mode: usize,
+    /// `UpdatePresets(view_state *this)` helper that refreshes view-mode preset slots.
+    pub update_presets: usize,
+    pub view_state_layout: ViewStateLayout,
 }
 
 /// Dynamic weather progression and seasonal schedule fixes (`apps/an earlier port`
@@ -2747,7 +2838,7 @@ mod tests {
     fn record_room_layout_and_pool_sites_hang_together() {
         let room = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
             .and_then(|h| h.record_room)
-            .expect("1.0.2.1 record room entry");
+            .expect("b99f876b record room entry");
         let [op, rel @ ..] = room.laid_out.bytes;
         assert_eq!(op, 0xE8);
         assert_eq!((room.laid_out.rva + 5).checked_add_signed(i32::from_le_bytes(rel) as isize), Some(0xCC_8170));
@@ -2806,14 +2897,14 @@ mod tests {
         }
         let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
             .and_then(|h| h.turn_limit)
-            .expect("1.0.2.1 turn_limit entry");
+            .expect("b99f876b turn_limit entry");
         assert_eq!(l.rva, 0x87_52D4);
         assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
     }
 
     #[test]
     fn the_audio_mix_unlock_is_a_je_to_the_unlocking_exit() {
-        let p = retail().audio_mix_unlock.expect("1.0.2.1 audio_mix_unlock entry");
+        let p = retail().audio_mix_unlock.expect("b99f876b audio_mix_unlock entry");
         assert_eq!(p.rva, 0x526_7747);
         let target = |bytes: &[u8]| {
             assert_eq!(bytes.len(), 6);

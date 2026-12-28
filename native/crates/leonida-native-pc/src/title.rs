@@ -1,6 +1,6 @@
 //! The game's program: which build of it all this is for, and reading and writing its memory.
 
-/// The build every address here is of: 1.0.2.1 (the BLAKE3 of `game_scarlett_master.exe`).
+/// The build every address here is of: b99f876b (the BLAKE3 of `game_scarlett_master.exe`).
 pub const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 /// Its file as the game comes with it.

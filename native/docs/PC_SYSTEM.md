@@ -108,6 +108,8 @@ instruction each that reads a number of ours. It has not been measured in the ga
 | `ranges`, `tables` | two races between recording threads that a PC's speed brings out |
 | `textures` | streaming of textures names files and levels instead of memory |
 | `small` | the upscaler there is only on the console; a limit on how far the camera turns in a frame; how far reflected light reaches at the finest quality; the limit on how far apart the light's probes are, which the engine overwrote (after "ultra" every other quality was dark, dotted and slow); probes twice as far apart at "ultra" in pictures so large that a ray's 16 bits cannot name them all (above 2560x1440 the lower part had no light but that of lamps); the dark edges when aiming |
+| `requests` | a crash (`+0x1EC8C3D`, reading at 0x28): a request of an object that is emptied while the engine works on it is left alone |
+| `shared_shader` | a crash (`+0x5387667`): a shader that a frame on its way still draws with stays when a setting has the engine make its pictures anew |
 | `budget` | room for the back buffers of this output |
 | `rain_range` | the ground's fog jumped in the rain |
 | `first_person`, `view_angle`, `crowds`, `effects` | what the player's settings ask for |
@@ -133,7 +135,7 @@ The game reaches the console's services through 161 small functions of its own. 
 called one of its methods. Eighty-odd are replaced at their first instruction by ours (`system/services.rs` has the table: where, how each
 begins, what stands in its place). So no object of the console's exists any more, and no library is looked for.
 Where another program's hook (a mod's, an overlay's) is at one of them already, ours goes over it, and the log says so. Only the photo service
-is left to whoever was there first.
+is left to whoever was there first. The same goes for the functions for files, streams and memory.
 
 The helper itself is replaced by one that finds nothing. A function that is not in the table then answers "not implemented" (or no, or nothing),
 which the game handles everywhere, and the log says once who asked:
@@ -240,8 +242,9 @@ what was in it, for it is often asked for again.
 
 How much the engine aims for (its *budget*) is the console's. A card with less than 10 GiB, or a figure of the player's, lowers it by the same ratio
 for every category. The ten categories together are 1446 MiB on the smaller console (of a pool of 3977), 1029 of them for textures. Of those the engine
-keeps 200 back, and while the textures are over the rest it makes them smaller, down to half in both directions. With a third of an 8 GiB card that was
-490 MiB instead of 829, and roads and signs were blurry there with a gigabyte of the card free.
+keeps 200 back. With a third of an 8 GiB card that was 490 MiB instead of 829, and roads and signs were blurry there with a gigabyte of the card free.
+(The engine also has code that makes all textures smaller while they are over the rest, down to half in both directions, title+0x5497190. It does nothing
+here: a byte switches it on, title+0x7129388, which is nought and which nobody sets. In ten runs, twenty hours, their size was always the whole.)
 
 So a third of the card is only where it begins (`system/aim.rs`). Once a second, while the card has 128 MiB left before it is near its limit (a tenth of
 it, 512 MiB at the least; textures that only stay for later count as room) and the PC has 2 GiB of memory left, a category that is at its budget gets a
@@ -264,6 +267,9 @@ The engine has one object for that (its "device" for the game's files) and calls
 never asked for.
 
 - **Paths** all go through one function of the engine's. The game knows two drives: `g:` is its folder, `t:` the folder for what it needs for a while.
+  The player's own drives may have the same letters, and Mandy's data may be on one: `storage` (the game's photos and settings) is where the game was
+  told, on any drive. The phone's camera lists that folder first and says "Your game hasn't saved properly" if it cannot: it is made when it went, and
+  the log says why when that does not help ("the game's own folder ... could not be listed").
 - **Files** stay open once opened. Any number of threads read one at once, each at its own place and with a handle of its own that is not opened for
   overlapped reads: the reading thread itself waits for the drive. Windows leaves an overlapped read of bytes it has not got in memory to a few threads
   of its own, and those get no turn while the game keeps the processor busy: a read took 1.1 ms then instead of 0.2 (i5-12400F, NVMe). Every read has
@@ -285,7 +291,8 @@ never asked for.
   and behind them while they unpack, the helpers behind everybody unless the read is urgent. Helpers take urgent reads too: the engine marks nearly all of its reads so.
 - **What fails** because the file cannot be read just then (a drive wakes up, a cable was touched, Windows has no memory for the read) is tried again
   for two seconds, and for ten if the drive has gone. A handle to a drive that went stays dead though the drive is back, so the file is opened anew
-  meanwhile, if it is still the same one. Bytes that make no sense are read once more. Then it is said with file and place, and its bytes are
+  meanwhile, if it is still the same one. Bytes that make no sense are read once more, and
+  then from the drive itself, past Windows' copy in memory, which may be what went bad. Then it is said with file and place, and its bytes are
   nought. Whoever waits goes on. If they make no sense or the file ends before them, and it is one of the game's archives, the player is told once which
   file is damaged (40 seconds over the picture): the engine may wait for what was in it for good, and only show black.
 - **A read into a texture** goes to the renderer's memory for it (`render::landing`), which hears when it is there (`render::landed`).
@@ -302,6 +309,9 @@ was writing. At most 20 GB (`LEONIDA_NATIVE_DSTORAGE_CACHE_GB`; 0 = none).
 `system/window.rs`. The engine makes one window and asks for its messages once a frame, on the same thread. The window is made here: over the whole
 screen it is on, or an ordinary one with an edge; Alt+Enter changes that, and it follows to another screen, or to another size of its own, also if that
 changed while it was minimised. A wish to close it ends the game. Keys and the mouse go to the input side first.
+
+It begins on the screen `LEONIDA_NATIVE_DISPLAY` names as Windows does (`\\.\DISPLAY2`), else on the main one. `leonida.exe` sets it from the display chosen in
+the launcher (`LEONIDA_DISPLAY`); without a choice, the display the usual engine was last on is not looked up.
 
 The player's input method (Chinese, Japanese, Korean) is off in it while the game has the keys: with it every letter comes as "in the making" and not as its
 key. It is on while a box of the menu takes text (F1's search, a row that needs words), and what it has finished goes there.
@@ -321,8 +331,10 @@ is in front.
 `src/player/`, for the menu's rows. **Profiles**: `profiles.txt` in the player's folder lists them; the first has its saves where they always were, each
 other one in `profiles/<id>`. `LEONIDA_NATIVE_PROFILE` names the one that plays; with more than one, `leonida.exe` asks before it starts this program and sets it (`profile_pick.rs`). Settings are everybody's. **Saves to share**: a zip in `Saves` beside the game's
 program, or one put there; it waits in `import-pending` and is put in place at the next start, before the game asks for saves. What it replaces is zipped
-first, nothing that is there is written over, and if a step fails everything is as it was. The game's own settings are in no such zip. **Logs**: the
-logs, `settings.ini`, `crashes.log` and `bindings.ini` in a new zip in an earlier port's `logs`, without the player's name in paths.
+first, nothing that is there is written over, and if a step fails everything is as it was. (Windows gives no folder another name while anybody has a
+file in it open, as a virus scanner has new ones for a moment: each step waits up to three seconds for that.) A notice over the picture says how it
+went. The game's own settings are in no such zip. **Logs**: the
+logs, `settings.ini`, `crashes.log` and `bindings.ini` in a new zip in Mandy's `logs`, without the player's name in paths.
 
 What would replace or delete something says so and does nothing until it is called again with a yes.
 
@@ -348,6 +360,12 @@ passed on, a little lower where there are few processors, and never below "below
 world does, would wait for seconds behind other programs and the driver's compiler (`LEONIDA_NATIVE_TITLE_PRIORITIES=0`: as it asks). What the engine's arithmetic counts on is kept on every thread: numbers next to nothing are
 nothing. The process asks for waits as short as a millisecond, for its own pixels, and for full speed behind other windows. With `record_side` the
 engine's threads that record and send the drawing are as important as those of its jobs.
+
+`system/cores.rs`. A processor may be made of pieces with a cache each (a Ryzen 9's two chiplets), and Windows spreads the threads over all of them. The
+menu's row `cores` (`LEONIDA_NATIVE_CORES=ccd`; `free`, the default: Windows decides) keeps the process to one piece, that with the largest cache, the first where they are
+alike: a wish with `SetProcessDefaultCpuSets`, not a mask, taken back at once when the row is off. The threads that make pipelines and read files are
+excepted. It is offered where two pieces have six cores or more. Nothing of the kind happens by itself: on processors of the same kind some players
+had fewer long frames with it, others more.
 
 ## The network
 
@@ -403,6 +421,17 @@ What the player wrote into `bindings.ini` is theirs. A line that is not understo
 cannot be read is played without, never written to, and counts as soon as it can be. Another text takes its place only as a whole and once it is on
 disk. "All as it was in the beginning" keeps what was there as `bindings.ini.old`.
 
+### External controls
+
+A mod that brings its own keyboard and mouse is found by itself while the mods are loaded. `LEONIDA_NATIVE_CONTROLS=external`, set before the start, is for
+one that is not: a mod that comes later, or a program beside the game. It wins over `LEONIDA_NATIVE_MNK` and over the choice in F1, which still shows the kept
+one. Mandy's own controls, the keys as a pad, raw mouse input, the mouse's camera and the key pictures stay off then, and Frame Warp has no
+turning of the camera to go by. The engine's keyboard, F1 and the other panels, and controllers stay as they are; if F1 keeps controllers off, choose
+Auto there first.
+
+It loads nothing. If nobody has the keyboard and the mouse then, take the variable away and start again. The log says `input: external keyboard and
+mouse`.
+
 ## Sound
 
 `crates/leonida-native-sound`. The engine mixes on the processor and plays through Windows by itself. Three things it had left to hardware are ours, on three
@@ -412,6 +441,8 @@ silent it decodes a frame itself. Every ten seconds the log says how many voices
 The engine plays on the output Windows names, if that has spatial sound (`endpoint.rs`). If it has none, or another program has it for itself, the others
 are tried, each also in plain stereo. The engine looks again only when Windows reports another output, so somebody here tells it to, every two seconds
 while there is no sound at all, and when the right output can be had again.
+How many loudspeakers there are the engine asks Windows itself, and picks its layout by that. The log says both ("Windows mixes for … channels").
+On headphones it takes two channels or eight, so an output that says it is headphones and is set to 5.1 (some sound cards) counts as loudspeakers.
 
 ## What nobody has
 

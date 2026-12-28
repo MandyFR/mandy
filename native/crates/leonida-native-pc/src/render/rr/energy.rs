@@ -47,6 +47,7 @@ pub(super) struct Lit<'a> {
 
 /// Records it; all textures are at home, before and after.
 pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, l: &Lit) -> Result<(), String> {
+    clock::part("how bright mirrored light is");
     let mut pass = held(&PASS);
     if pass.is_none() {
         *pass = Some(Pass::with_buffers(device, PROGRAM, WORDS as u32, 4, 1, [1, 0])?);

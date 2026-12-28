@@ -285,13 +285,14 @@ void main(uint3 group_id : SV_GroupID)
 
     // 0x1060-0x110c: per class of the thread, its element: the class's first, dword 2 c of table 1 +0x20
     // (stride 8; descriptor 0x1060, load 0x10b8), plus the group's, the wave's and the lane's; there the word
-    // (y << 8) | x | (word << 16), in table 0 +0x780's typed buffer (the tile list).
+    // (y << 8) | x | (word << 16), in table 0 +0x780's typed buffer (the tile list). Here the column has 9 bits
+    // and the word's lowest, which every tile in a list has, gives way: `by_hash/code.rs`, "Lighting tiles".
     if (live)
     {
         uint fe = list_word(table1, 32u);
         uint fs = view_shift(fe);
         RWByteAddressBuffer fv = ResourceDescriptorHeap[min(fe, NULL_SLOT)];
-        uint value = (y << 8u) | x | (word << 16u);
+        uint value = x | (y << 9u) | ((word << 16u) & 0xFFFE0000u);
         [unroll]
         for (uint c = 0u; c < 25u; c += 1u)     // 0x1108
         {

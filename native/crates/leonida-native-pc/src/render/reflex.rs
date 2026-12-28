@@ -147,6 +147,12 @@ fn waited(mode: u8, generates: bool) -> u8 {
     if mode != OFF && generates { mode | OURS } else { mode }
 }
 
+/// Whether the driver is asked for the card's highest clock. Not beside our own wait: asked for it with the low latency mode off, it held pictures back
+/// at 3x on an RTX 40, for a minute or two after each menu (with the mode "on" it did not).
+fn boosted(mode: u8, ours: bool) -> bool {
+    mode == BOOST && !ours
+}
+
 fn api() -> Option<Way> {
     // (Intel's buffers bring a latency mode of their own, and two that make threads sleep are at each other's throats. `LEONIDA_REFLEX_WITH_XEFG=1`: both.)
     static BOTH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("LEONIDA_REFLEX_WITH_XEFG").is_ok_and(|v| v.trim() == "1"));
@@ -193,7 +199,7 @@ fn give(wanted: u8) {
             false
         }
         Some(Ok(api)) => {
-            let boost = wanted == BOOST;
+            let boost = boosted(wanted, ours);
             let mut mode = SleepMode {
                 version: version::<SleepMode>(),
                 // (Its own way to wait would only come on top of ours.)
@@ -209,7 +215,11 @@ fn give(wanted: u8) {
             if answer != 0 {
                 tracing::warn!("Reflex: the driver refuses the low latency mode: {answer}");
             } else {
-                tracing::info!("Reflex: low latency mode {}{}", if boost { "on, with boost" } else if on { "on" } else { "off" }, if ours { ", and the wait is ours" } else { "" });
+                tracing::info!("Reflex: low latency mode {}{}", if boost { "on, with boost" } else if on { "on" } else { "off" }, match (ours, wanted == BOOST) {
+                    (true, true) => ", and the wait is ours; boost rests as long",
+                    (true, false) => ", and the wait is ours",
+                    _ => "",
+                });
             }
             on && answer == 0
         }
@@ -509,6 +519,8 @@ mod tests {
     fn the_wait_is_ours_while_we_make_pictures_and_the_mode_is_on() {
         assert_eq!([OFF, ON, BOOST].map(|m| waited(m, false)), [OFF, ON, BOOST]);
         assert_eq!([OFF, ON, BOOST].map(|m| waited(m, true)), [OFF, ON | OURS, BOOST | OURS]);
+        assert_eq!([OFF, ON, BOOST].map(|m| boosted(m, false)), [false, false, true]);
+        assert_eq!([OFF, ON, BOOST].map(|m| boosted(m, true)), [false; 3]);
     }
 
     #[test]

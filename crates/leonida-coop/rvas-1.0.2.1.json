@@ -1777,6 +1777,7 @@
   "scenario_turned_of": "0x20f33f0",
   "task_start_scenario_at_position": "0x44ddb80",
   "scenario_ends": "0x447ee40",
-  "scenario_ends_now": "0x447ee60"
+  "scenario_ends_now": "0x447ee60",
+  "persistent_character_of": "0x6afd10"
  }
 }

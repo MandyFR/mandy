@@ -150,6 +150,7 @@ fn show_own_streets(base: u64, rvas: &RvaTable) {
     *OWN_REACH.lock().unwrap_or_else(|e| e.into_inner()) = None;
     show_own_trains(base, rvas);
     cars_park_again(base, rvas);
+    forget_the_named();
     ASKED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
     show_what_was_hidden(base, rvas);

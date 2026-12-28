@@ -1,5 +1,7 @@
 //! What the driver and Windows do about pipelines beside us (`docs/PC_RENDER.md`, "Pipelines before play").
 //!
+//! AMD keeps its finished code under AMD\DxcCache. Track the primary process's archives separately from Windows' cache.
+//!
 //! NVIDIA's driver and Windows each keep something of every pipeline, in files that belong to the path of the program ([`files`]).
 //!
 //! Windows' has the finished code of the card ([`Place`]). Nothing else has it: neither what the driver gives us to keep nor a library of Direct3D's. A pipeline
@@ -155,6 +157,8 @@ pub(super) fn files() -> Vec<String> {
 }
 
 const WINDOWS: &str = r"D3DSCache\";
+const AMD: &str = r"AMD\DxcCache\";
+const AMD_PREFIX: &str = "amd-";
 
 fn number(n: &str) -> bool {
     (1..=16).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_hexdigit())
@@ -164,26 +168,120 @@ fn local() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
 }
 
-/// Where Windows keeps the finished code of a program's pipelines: the file of a folder that is named after the card.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Whether AMD's driver has archives of its own open, by the names [`files`] said.
+pub(super) fn of_amd(names: &[String]) -> bool {
+    names.iter().any(|name| name.starts_with(AMD))
+}
+
+/// Files containing the finished code for a program. The driver owns them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Place {
-    /// The folder's name.
+    /// Windows cache folder, or amd- followed by the program number.
     pub name: String,
-    /// When the file was made. (Another one is made when somebody deletes it.)
+    /// Windows file creation time or the identity of the AMD archive set.
     pub made: u64,
-    /// How long it was when somebody looked. (It only grows.)
+    /// Total size when preparation completed.
     pub bytes: u64,
+    /// AMD archives in deterministic filename order. Windows has a single file.
+    pub sizes: Vec<u64>,
 }
 
 impl Place {
     /// The one among a program's files, `names` as [`files`] said them there. (Only the smallest of the folder's files is seen in the process.)
-    pub(super) fn among(names: &[String]) -> Option<Place> {
-        Self::among_in(&local()?, names)
+    /// `amd`: the card is one of AMD's: its driver's own archives count if it has any open, and only the first process's.
+    pub(super) fn among(names: &[String], amd: bool) -> Option<Place> {
+        Self::among_in(&local()?, names, amd && of_amd(names))
     }
 
-    fn among_in(local: &Path, names: &[String]) -> Option<Place> {
+    fn among_in(local: &Path, names: &[String], amd: bool) -> Option<Place> {
+        if amd {
+            // The compiler must have mapped the primary archive itself. Another
+            // program or a concurrent process's numbered copy is insufficient.
+            let mut programs = names.iter().filter_map(|name| Self::primary(name.strip_prefix(AMD)?));
+            let program = programs.next()?;
+            if programs.any(|other| other != program) {
+                return None;
+            }
+            return Self::of_amd(local, program);
+        }
         let folder = names.iter().find_map(|name| name.strip_prefix(WINDOWS)?.split_once('\\')?.0.into()).filter(|name: &&str| number(name))?;
         Self::now(local, folder)
+    }
+
+    fn primary(name: &str) -> Option<&str> {
+        let (program, _) = name.split_once('.')?;
+        (number(program) && name.ends_with(".0.parc") && !name.contains(['/', '\\'])).then_some(program)
+    }
+
+    fn of_amd(local: &Path, program: &str) -> Option<Place> {
+        if !number(program) {
+            return None;
+        }
+        let mut files = Vec::new();
+        for file in std::fs::read_dir(local.join(AMD)).ok()? {
+            let file = file.ok()?;
+            let name = file.file_name();
+            let Some(name) = name.to_str().filter(|name| Self::primary(name) == Some(program)) else { continue };
+            // Directory sizes can lag writes to an open file on Windows.
+            let meta = std::fs::symlink_metadata(file.path()).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            files.push((name.to_owned(), meta.creation_time(), meta.len()));
+        }
+        // Track every archive, including a replaced older file hidden by
+        // growth of a newer one. Enumeration order and ordinary growth vary.
+        files.sort_unstable();
+        let mut identity = super::compiled::NAMELESS;
+        let mut bytes = 0u64;
+        let mut sizes = Vec::with_capacity(files.len());
+        for (name, created, len) in files {
+            sizes.push(len);
+            identity = super::compiled::name(super::compiled::name(identity, name.as_bytes()), &created.to_le_bytes());
+            bytes = bytes.checked_add(len)?;
+        }
+        (bytes > 0).then(|| Place { name: format!("{AMD_PREFIX}{program}"), made: identity as u64, bytes, sizes })
+    }
+
+    pub(super) fn is_amd(&self) -> bool {
+        self.name.strip_prefix(AMD_PREFIX).is_some_and(number)
+    }
+
+    /// The completion index can outlive a readiness marker or executable.
+    /// Keep the minimum size of each archive alongside that index. A lost
+    /// or incomplete snapshot means the old completions cannot be trusted.
+    pub(super) fn remember_sizes(&self, folder: &Path) -> std::io::Result<()> {
+        if !self.is_amd() {
+            return Ok(());
+        }
+        let bytes: Vec<_> = std::iter::once(self.made).chain(self.sizes.iter().copied()).flat_map(u64::to_le_bytes).collect();
+        std::fs::write(folder.join(format!("{}.sizes", self.name)), bytes)
+    }
+
+    pub(super) fn read_sizes(&mut self, folder: &Path) -> Option<()> {
+        if !self.is_amd() {
+            return Some(());
+        }
+        let bytes = std::fs::read(folder.join(format!("{}.sizes", self.name))).ok()?;
+        let (sizes, tail) = bytes.strip_prefix(&self.made.to_le_bytes())?.as_chunks::<8>();
+        if sizes.is_empty() || !tail.is_empty() {
+            return None;
+        }
+        self.sizes = sizes.iter().copied().map(u64::from_le_bytes).collect();
+        Some(())
+    }
+
+    fn covers(&self, before: &Place) -> bool {
+        self.made == before.made && self.bytes >= before.bytes && self.sizes.len() == before.sizes.len()
+            && self.sizes.iter().zip(&before.sizes).all(|(now, old)| now >= old)
+    }
+
+    pub(super) fn can_resume(&self, folder: &Path) -> bool {
+        if !self.is_amd() {
+            return true;
+        }
+        let mut previous = Place { name: self.name.clone(), made: self.made, ..Default::default() };
+        previous.read_sizes(folder).is_some() && self.covers(&previous)
     }
 
     fn now(local: &Path, folder: &str) -> Option<Place> {
@@ -191,7 +289,7 @@ impl Place {
         // (There is one more for Direct3D's own. Both begin with the same length.)
         let of_card = |path: &PathBuf| path.extension().is_some_and(|e| e == "dxcache") && path.to_string_lossy().contains("_VEN_");
         let file = all.filter(of_card).filter_map(|path| std::fs::metadata(path).ok()).max_by_key(std::fs::Metadata::len)?;
-        Some(Place { name: folder.to_owned(), made: file.creation_time(), bytes: file.len() })
+        Some(Place { name: folder.to_owned(), made: file.creation_time(), bytes: file.len(), sizes: Vec::new() })
     }
 
     /// It is there still, with all that was in it.
@@ -200,7 +298,12 @@ impl Place {
     }
 
     fn is_in(&self, local: &Path) -> bool {
-        number(&self.name) && Self::now(local, &self.name).is_some_and(|now| now.made == self.made && now.bytes >= self.bytes)
+        let now = match self.name.strip_prefix(AMD_PREFIX) {
+            Some(program) => Self::of_amd(local, program),
+            None if number(&self.name) => Self::now(local, &self.name),
+            None => None,
+        };
+        now.is_some_and(|now| now.covers(self))
     }
 }
 
@@ -329,12 +432,12 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let file = |name: &str, bytes: usize| std::fs::write(folder.join(name), vec![1; bytes]).unwrap();
         let names = [r"NVIDIA\DXCache\0002a91a6a9d96db.nvph", r"D3DSCache\5b2c7ac7e4c6900b\6F75_VEN_10DE&DEV_2F04.dxcache-shm"].map(str::to_owned);
-        assert_eq!(Place::among_in(&local, &names), None, "nothing is in it");
+        assert_eq!(Place::among_in(&local, &names, false), None, "nothing is in it");
         file("F4EB.dxcache", 4000);
-        assert_eq!(Place::among_in(&local, &names), None, "the other one");
+        assert_eq!(Place::among_in(&local, &names, false), None, "the other one");
         file("6F75_VEN_10DE&DEV_2F04.dxcache", 1000);
         file("6F75_VEN_10DE&DEV_2F04.dxcache-wal", 5000);
-        let place = Place::among_in(&local, &names).unwrap();
+        let place = Place::among_in(&local, &names, false).unwrap();
         assert_eq!((&*place.name, place.bytes), ("5b2c7ac7e4c6900b", 1000));
         assert!(place.is_in(&local));
         file("6F75_VEN_10DE&DEV_2F04.dxcache", 1200);
@@ -348,9 +451,48 @@ mod tests {
         assert!(!place.is_in(&local));
         // (Names nobody says, which nothing may come of.)
         for name in [r"D3DSCache\..\Else", r"D3DSCache\loose.txt", ""] {
-            assert_eq!(Place::among_in(&local, &[name.to_owned()]), None);
+            assert_eq!(Place::among_in(&local, &[name.to_owned()], false), None);
         }
-        assert!(!Place { name: "..".into(), made: 0, bytes: 0 }.is_in(&local));
+        assert!(!Place { name: "..".into(), made: 0, bytes: 0, ..Default::default() }.is_in(&local));
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    /// Only the primary AMD archives for this program can confirm preparation.
+    #[test]
+    fn amd_cache_requires_the_same_primary_archives() {
+        let local = crate::render::compiled::tests::folder("place-amd");
+        let folder = local.join(r"AMD\DxcCache");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = |name: &str, bytes: usize| std::fs::write(folder.join(name), vec![1; bytes]).unwrap();
+        let mut names = [r"D3DSCache\5b2c7ac7e4c6900b\6F75_VEN_1002&DEV_73FF.dxcache-shm", r"AMD\DxcCache\c9675185.71357db9.7deb3888.d874c1e2.1.parc"].map(str::to_owned);
+        assert_eq!(Place::among_in(&local, &names, true), None, "nothing is there");
+        file("c9675185.71357db9.7deb3888.d874c1e2.1.parc", 70);
+        file("f8c70aa9.71357db9.7deb3888.d874c1e2.0.parc", 900);
+        assert_eq!(Place::among_in(&local, &names, true), None, "only a second process' file, and another program's");
+        file("c9675185.71357db9.7deb3888.d874c1e2.0.parc", 1000);
+        file("c9675185.71357db9.a4a986a3.d874c1e2.0.parc", 200);
+        assert_eq!(Place::among_in(&local, &names, true), None, "only the secondary file was mapped");
+        names[1] = r"AMD\DxcCache\c9675185.71357db9.7deb3888.d874c1e2.0.parc".into();
+        assert_eq!(Place::among_in(&local, &names, false), None, "non-AMD lookup");
+        let place = Place::among_in(&local, &names, true).unwrap();
+        assert_eq!((&*place.name, place.bytes), ("amd-c9675185", 1200));
+        assert!(place.is_amd() && place.is_in(&local));
+        file("c9675185.71357db9.a4a986a3.d874c1e2.0.parc", 10);
+        assert!(!place.is_in(&local), "it shrank");
+        file("c9675185.71357db9.a4a986a3.d874c1e2.0.parc", 1500);
+        assert!(place.is_in(&local), "it grew");
+
+        file("c9675185.71357db9.7deb3888.d874c1e2.0.parc", 100);
+        assert!(!place.is_in(&local), "the other archive grew enough to hide a loss");
+        file("c9675185.71357db9.7deb3888.d874c1e2.0.parc", 1000);
+        assert!(!Place { made: place.made ^ 1, ..place.clone() }.is_in(&local), "made anew");
+        std::fs::remove_file(folder.join("c9675185.71357db9.7deb3888.d874c1e2.0.parc")).unwrap();
+        assert!(!place.is_in(&local), "somebody reset the driver's cache");
+        names[0] = r"AMD\DxcCache\f8c70aa9.71357db9.7deb3888.d874c1e2.0.parc".into();
+        assert_eq!(Place::among_in(&local, &names, true), None, "ambiguous program");
+        for name in ["amd-..", "amd-", "amd-123456789abcdef01"] {
+            assert!(!Place { name: name.into(), made: 0, bytes: 0, ..Default::default() }.is_in(&local));
+        }
         let _ = std::fs::remove_dir_all(&local);
     }
 
@@ -372,7 +514,7 @@ mod tests {
         let number = now();
         let took = [number, number, number, number ^ 1, number ^ 2].map(|n| compile(&gpu.device, n).expect("a pipeline").as_secs_f64() * 1000.0);
         println!("woken in {:.1} ms; then a new number, twice the same, two new: {took:.2?} ms", first.as_secs_f64() * 1000.0);
-        println!("kept in {:?}: {:?}", files(), Place::among(&files()));
+        println!("kept in {:?}: {:?}", files(), Place::among(&files(), true));
         let mut looks = 0;
         quiet(&mut |_| {
             looks += 1;

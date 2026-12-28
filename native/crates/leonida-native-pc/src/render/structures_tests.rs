@@ -167,8 +167,31 @@ fn rays_hit_what_the_engine_described_on_a_card_of_amds() {
     rays_hit_what_was_described();
 }
 
+#[test]
+fn work_waits_for_a_structure_that_is_not_built() {
+    let Some(mut s) = Scene::new() else { return };
+    s.d.r.rays.wait(true);
+    let before = [7u32; 96];
+    // Named and not built: the work is left out, what it would have written stays as it was.
+    let unbuilt = s.d.r.rays.take(0x1000).unwrap();
+    s.show(unbuilt);
+    s.d.write(RESULTS, &before);
+    // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+    unsafe { s.d.rec.dispatch([1, 1, 1], None) };
+    assert_eq!(s.d.results(96), before);
+    // With the rule off it runs, and hits nothing.
+    s.d.r.rays.wait(false);
+    assert_eq!(s.hits(), [MISS; 8]);
+    // Built, though of nothing: it runs.
+    s.d.r.rays.wait(true);
+    s.d.write(RESULTS, &before);
+    s.top(&[]);
+    assert_eq!(s.hits(), [MISS; 8]);
+}
+
 fn rays_hit_what_was_described() {
     let Some(mut s) = Scene::new() else { return };
+    s.d.r.rays.wait(false);
     // Nothing is shown, and then something nobody built: rays hit nothing.
     assert_eq!(s.hits(), [MISS; 8]);
     let unbuilt = s.d.r.rays.take(4096).expect("memory for a structure");

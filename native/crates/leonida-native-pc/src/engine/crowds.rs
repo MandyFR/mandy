@@ -64,6 +64,7 @@ macro_rules! times {
         }
     )*};
 }
+pub(super) use times;
 times! {
     people_at_once, PEOPLE_AT_ONCE, ROOM;
     people, PEOPLE_THERE, PEOPLE;

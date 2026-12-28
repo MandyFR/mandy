@@ -422,6 +422,72 @@ fn from_env() -> Option<Layout> {
     })
 }
 
+/// A Switch Pro Controller's full report. Over Bluetooth the pad begins with the simple one its descriptor describes; a program that talks to it
+/// (Steam, SDL) has it send this one, and it goes on with it after that program is gone, until it is connected anew. HID's parser finds nothing in
+/// it, so that the pad was there and did nothing.
+const FULL_REPORT: u8 = 0x30;
+/// How far a stick goes from its centre at the least, of 4096 steps in all.
+const FULL_REACH: i64 = 1400;
+/// A stick's first place counts as its centre if it is no farther than this from the middle.
+const FULL_CENTRE: i64 = 400;
+
+/// The full reports of one connection: where the sticks' four axes rest, by the first one.
+#[derive(Default)]
+struct Full(Option<[i64; 4]>);
+
+impl Full {
+    const AXIS: Option<Range> = Some(Range { min: -FULL_REACH, max: FULL_REACH, signed: true, bits: 32 });
+    /// What [`Full::raw`] fills: X, Y, Rx, Ry and the hat, as the simple report has them.
+    const SHAPE: Shape = Shape {
+        axes: [Self::AXIS, Self::AXIS, None, Self::AXIS, Self::AXIS, None],
+        hat: Some(Range { min: 0, max: 7, signed: false, bits: 4 }),
+        pedals: [None; 2],
+        flight: false,
+    };
+
+    /// The report as the simple one would have it, with its button numbers, so that a player's own layout holds for both.
+    fn raw(&mut self, report: &[u8]) -> Option<Raw> {
+        if report.len() < 12 || report[0] != FULL_REPORT {
+            return None;
+        }
+        let bits = u32::from(report[3]) | u32::from(report[4]) << 8 | u32::from(report[5]) << 16;
+        // Y X B A, R ZR; minus plus, the right and the left stick, Home, Capture; L ZL.
+        const NUMBERS: [(u32, u16); 14] =
+            [(0, 3), (1, 4), (2, 1), (3, 2), (6, 6), (7, 8), (8, 9), (9, 10), (10, 12), (11, 11), (12, 13), (13, 14), (22, 5), (23, 7)];
+        let mut buttons: Vec<u16> = NUMBERS.iter().filter(|(bit, _)| bits >> bit & 1 != 0).map(|&(_, n)| n).collect();
+        buttons.sort_unstable();
+        let [down, up, right, left] = [16, 17, 18, 19].map(|bit| bits >> bit & 1 != 0);
+        let hat = match (i32::from(right) - i32::from(left), i32::from(down) - i32::from(up)) {
+            (0, -1) => 0,
+            (1, -1) => 1,
+            (1, 0) => 2,
+            (1, 1) => 3,
+            (0, 1) => 4,
+            (-1, 1) => 5,
+            (-1, 0) => 6,
+            (-1, -1) => 7,
+            _ => 8,
+        };
+        // Two numbers of 12 bits in three bytes.
+        let pair = |at: usize| {
+            let [a, b, c] = [report[at], report[at + 1], report[at + 2]].map(i64::from);
+            [a | (b & 0xF) << 8, b >> 4 | c << 4]
+        };
+        let ([lx, ly], [rx, ry]) = (pair(6), pair(9));
+        let now = [lx, ly, rx, ry];
+        let rest = *self.0.get_or_insert_with(|| now.map(|v| if (v - 2048).abs() <= FULL_CENTRE { v } else { 2048 }));
+        let from = |i: usize| (now[i] - rest[i]).clamp(-FULL_REACH, FULL_REACH);
+        // (Up is more here, and less in the simple report.)
+        Some(Raw { axes: [Some(from(0)), Some(-from(1)), None, Some(from(2)), Some(-from(3)), None], hat: Some(hat), buttons, ..Raw::default() })
+    }
+}
+
+/// Whether these ids are Nintendo's Switch Pro Controller (not an
+/// individual Joy-Con, GameCube, SNES or N64 controller).
+fn is_nintendo_pro(vendor: u16, product: u16) -> bool {
+    vendor == 0x057E && product == 0x2009
+}
+
 /// The layout for a pad of this vendor: `LEONIDA_NATIVE_PAD_BUTTONS`'s when set
 /// (and readable), else F1's map, else the vendor's.
 fn layout(vendor: u16) -> Layout {
@@ -452,8 +518,8 @@ mod host {
     use crate::playstation::{Sony, hid_paths};
     use super::{
         AXES, AXIS_NAMES, BUTTON_PAGE, GENERIC_DESKTOP, ID, PAD_USAGES, PEDAL_USAGES,
-        PadState, Range, Raw, SIMULATION, Shape, Stuck, USAGE_HAT, USAGE_X, flight_usage, layout,
-        off_centre, state,
+        Full, PadState, Range, Raw, SIMULATION, Shape, Stuck, USAGE_HAT, USAGE_X, flight_usage,
+        is_nintendo_pro, layout, off_centre, state,
     };
 
     /// How often to look for newly connected pads.
@@ -471,6 +537,8 @@ mod host {
         /// The Stadia controller's ids: the Stadia reader's once STADIA
         /// CONTROLLER is on (`LEONIDA_NATIVE_HID_PADS`).
         stadia: bool,
+        /// A Switch Pro Controller: its face labels are Nintendo's.
+        nintendo: bool,
     }
 
     /// The open pads, in the order they were found.
@@ -506,10 +574,10 @@ mod host {
         lock().iter().any(|pad| pad.shape.hat.is_some())
     }
 
-    /// The open pads' latest states, oldest
-    /// connection first, without the pads yet to report; the first call
-    /// starts looking for them.
-    pub(in crate) fn pads() -> Vec<PadState> {
+    /// The open pads' latest states and whether each is a Nintendo Switch
+    /// Pro Controller, oldest connection first, without the pads yet to
+    /// report; the first call starts looking for them.
+    pub(in crate) fn pads() -> Vec<(PadState, bool)> {
         static STARTED: LazyLock<()> = LazyLock::new(|| {
             let started = std::thread::Builder::new()
                 .name("generic pad scan".into())
@@ -526,7 +594,7 @@ mod host {
             }
         });
         LazyLock::force(&STARTED);
-        lock().iter().filter_map(|pad| pad.state).collect()
+        lock().iter().filter_map(|pad| pad.state.map(|state| (state, pad.nintendo))).collect()
     }
 
     /// A device handle, closed when dropped.
@@ -865,6 +933,7 @@ mod host {
                 raw: Raw::default(),
                 state: None,
                 stadia: crate::stadia::is_stadia_ids(vendor, product),
+                nintendo: is_nintendo_pro(vendor, product),
             });
             let reader = Reader {
                 id,
@@ -873,6 +942,7 @@ mod host {
                 input,
                 shape,
                 vendor,
+                nintendo: is_nintendo_pro(vendor, product),
             };
             if let Err(error) = std::thread::Builder::new()
                 .name("generic pad reader".into())
@@ -893,6 +963,8 @@ mod host {
         shape: Shape,
         /// The layout is looked up on each report ([`layout`]), so F1's map applies at once.
         vendor: u16,
+        /// A Switch Pro Controller, which has a second kind of report ([`Full`]).
+        nintendo: bool,
     }
 
     impl Reader {
@@ -907,6 +979,7 @@ mod host {
             // The axes seen in a report yet, and those not read ([`off_centre`]).
             let (mut seen, mut off) = ([false; AXES], [false; AXES]);
             let (mut stuck, mut stuck_desktop) = (Stuck::default(), Stuck::default());
+            let (mut full, mut told) = (Full::default(), false);
             let why = loop {
                 let mut got = 0;
                 // SAFETY: a buffer as long as we say, read into while we wait.
@@ -930,6 +1003,19 @@ mod host {
                 let got = (got as usize).min(report.len());
                 report[got..].fill(0);
                 let report = report.as_mut_slice();
+                if let Some(raw) = self.nintendo.then(|| full.raw(report)).flatten() {
+                    if !told {
+                        told = true;
+                        tracing::info!("generic pad: a Switch Pro Controller in the mode another program put it in; its full reports are read");
+                    }
+                    let state = state(&Full::SHAPE, &raw, &layout(self.vendor));
+                    let mut pads = lock();
+                    let Some(pad) = pads.iter_mut().find(|pad| pad.id == self.id) else {
+                        break "forgotten";
+                    };
+                    (pad.state, pad.raw) = (Some(state), raw);
+                    continue;
+                }
                 for (i, range) in self.shape.axes.iter().enumerate() {
                     if let Some(range) = range
                         && let Some(value) = self.parser.value(GENERIC_DESKTOP, USAGE_X + i as u16, report)
@@ -1111,6 +1197,46 @@ mod tests {
     }
 
     #[test]
+    fn a_switch_pads_full_report_reads_as_its_simple_one() {
+        // At rest, the sticks a little off the middle: 2100, 1990 and 2048, 2048.
+        let stick = |x: u16, y: u16| [x as u8, (x >> 8) as u8 | (y << 4) as u8, (y >> 4) as u8];
+        let report = |buttons: [u8; 3], left: [u8; 3], right: [u8; 3]| {
+            let mut r = vec![0x30, 7, 0x8E];
+            r.extend(buttons.into_iter().chain(left).chain(right));
+            r.resize(49, 0);
+            r
+        };
+        let mut full = Full::default();
+        let mut pad = |r: &[u8]| full.raw(r).map(|raw| state(&Full::SHAPE, &raw, &Layout::NINTENDO));
+        let rest = pad(&report([0; 3], stick(2100, 1990), stick(2048, 2048))).unwrap();
+        assert!(rest.buttons == 0 && !rest.pressed() && rest.left_x.abs() < 1e-6 && rest.left_y.abs() < 1e-6);
+        // Each of the pad's buttons, by position; ZL and ZR are the triggers.
+        for (buttons, wanted) in [
+            ([0x04, 0, 0], A), ([0x08, 0, 0], B), ([0x01, 0, 0], X), ([0x02, 0, 0], Y), ([0x40, 0, 0], RIGHT_SHOULDER), ([0, 0, 0x40], LEFT_SHOULDER),
+            ([0, 1, 0], VIEW), ([0, 2, 0], MENU), ([0, 4, 0], RIGHT_STICK), ([0, 8, 0], LEFT_STICK),
+            ([0, 0, 1], DOWN), ([0, 0, 2], UP), ([0, 0, 4], RIGHT), ([0, 0, 8], LEFT), ([0, 0, 6], UP | RIGHT), ([0, 0, 9], DOWN | LEFT),
+        ] {
+            assert_eq!(pad(&report(buttons, stick(2100, 1990), stick(2048, 2048))).unwrap().buttons, wanted, "{buttons:?}");
+        }
+        let triggers = pad(&report([0x80, 0, 0], stick(2100, 1990), stick(2048, 2048))).unwrap();
+        assert_eq!((triggers.left_trigger, triggers.right_trigger), (0.0, 1.0));
+        // Up and right are positive, and a stick's end is its end.
+        let moved = pad(&report([0; 3], stick(2100, 3500), stick(3600, 500))).unwrap();
+        assert_eq!((moved.left_x, moved.left_y, moved.right_x, moved.right_y), (0.0, 1.0, 1.0, -1.0));
+        // Other reports are not its.
+        assert!(pad(&[0x3F; 49]).is_none() && pad(&[0x30; 11]).is_none());
+    }
+
+    #[test]
+    fn a_stick_that_is_held_as_the_pad_comes_does_not_rest_there() {
+        let mut full = Full::default();
+        let mut held = vec![0x30, 0, 0, 0, 0, 0, 0xFF, 0x0F, 0x80, 0x00, 0x08, 0x80];
+        assert_eq!(full.raw(&held).unwrap().axes[0], Some(FULL_REACH));
+        held[6..9].copy_from_slice(&[0x00, 0x08, 0x80]);
+        assert_eq!(full.raw(&held).unwrap().axes[0], Some(0));
+    }
+
+    #[test]
     fn z_alone_is_both_triggers_and_rx_ry_beside_z_rz_are_the_triggers() {
         let signed = range(-32768, 32767, 16);
         let shape = Shape {
@@ -1286,6 +1412,10 @@ mod tests {
 
     #[test]
     fn layouts_by_vendor() {
+        assert!(is_nintendo_pro(0x057E, 0x2009));
+        for (vendor, product) in [(0x057E, 0x2006), (0x057E, 0x2007), (0x057E, 0x2017), (0x2DC8, 0x2009)] {
+            assert!(!is_nintendo_pro(vendor, product), "{vendor:04X}:{product:04X}");
+        }
         assert_eq!(Layout::for_pad(0x0079), Layout::PLAYSTATION);
         assert_eq!(Layout::for_pad(0x046D), Layout::DIRECTINPUT);
         assert_eq!(Layout::for_pad(0x057E), Layout::NINTENDO);

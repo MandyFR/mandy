@@ -2340,7 +2340,7 @@ fn find(r: &Registry, view: &View) -> Found {
 /// was filled from title level `held` on: the most detailed level and the
 /// level count, clamped to the levels filled, and the minimum level clamp.
 /// False for a view that is not of a texture.
-fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
+pub(crate) fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
     // Where the minimum level clamp is, by view dimension (1D, 1D array,
     // 2D, 2D array, 3D, cube, cube array); the most detailed level and the
     // level count are words 4 and 5 in all of them.

@@ -4,6 +4,9 @@
 //! little: 33 % was said between frames of 25 ms with 24 ms of work in each. So while somebody asks, each of our lists takes the card's time where it
 //! begins and where it ends, and the work of a frame is held against how long frames usually take ([`super::frames::usual`]): one long pause changes
 //! neither. While nobody asks, no list has a clock. ([`super::clock`] tells the kinds of work apart, and is for looking into it.)
+//!
+//! The log asks too, with each of its regular lines, for the three seconds behind it ([`line`]): with a limit of the frame rate, a card that needs longer
+//! and longer for a frame shows in nothing else until it is over the limit.
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::*};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -49,18 +52,29 @@ struct Sums {
     /// Until when the card is known to have worked (nought: no list was through yet).
     last: u64,
     answer: Option<f32>,
+    /// For the log: frames, and the ticks of work in them, since its last line.
+    told: (u32, u64),
 }
 
 impl Sums {
     /// The card worked from one tick to the other. (Lists of a queue follow each other, and may overlap.)
     fn worked(&mut self, from: u64, to: u64) {
-        self.busy += to.saturating_sub(from.max(self.last));
+        let more = to.saturating_sub(from.max(self.last));
+        self.busy += more;
+        self.told.1 += more;
         self.last = self.last.max(to);
     }
 
     /// A frame is over.
     fn frame(&mut self) {
         self.frames += u32::from(self.last > 0);
+        self.told.0 += u32::from(self.last > 0);
+    }
+
+    /// The milliseconds the card worked for a frame since the last time this was asked, and of how many frames that is.
+    fn told(&mut self) -> Option<(f64, u32)> {
+        let (frames, busy) = std::mem::take(&mut self.told);
+        (frames >= FRAMES && self.rate > 0.0).then(|| (busy as f64 / self.rate / f64::from(frames), frames))
     }
 
     /// How much of a frame the card works, in percent, if one usually takes `usual`.
@@ -74,7 +88,7 @@ impl Sums {
     }
 
     fn forget(&mut self) {
-        *self = Sums { rate: self.rate, ..Sums::default() };
+        *self = Sums { rate: self.rate, told: self.told, ..Sums::default() };
     }
 }
 
@@ -182,12 +196,21 @@ pub(super) fn frame() {
     }
 }
 
-/// How much of a frame the card works, in percent. Nothing in the first second somebody asks.
-pub(super) fn share() -> Option<f32> {
+fn ask() -> Option<&'static Work> {
     let device = &super::card::get()?.device;
     UNTIL.store(time() + ASKED.as_millis() as u64, Relaxed);
-    let work = WORK.get_or_init(|| Work::new(device).inspect_err(|why| tracing::warn!("PC renderer: the card's work is not timed: {why}")).ok()).as_ref()?;
-    work.sums().share(super::frames::usual())
+    WORK.get_or_init(|| Work::new(device).inspect_err(|why| tracing::warn!("PC renderer: the card's work is not timed: {why}")).ok()).as_ref()
+}
+
+/// How much of a frame the card works, in percent. Nothing in the first second somebody asks.
+pub(super) fn share() -> Option<f32> {
+    ask()?.sums().share(super::frames::usual())
+}
+
+/// For the log's regular lines.
+pub(super) fn line() -> Option<String> {
+    let (each, frames) = ask()?.sums().told()?;
+    Some(format!("the card worked {each:.1} ms for a frame on the graphics queue ({frames} frames looked at)"))
 }
 
 /// How busy the card is, by the driver's word and by our own: a pause makes the driver's too little, and what is not in our lists (generated pictures,
@@ -230,6 +253,10 @@ mod tests {
         assert_eq!((busier(Some(98.0), Some(25.0)), busier(None, Some(25.0)), busier(Some(40.0), None), busier(None, None)), (Some(98.0), Some(25.0), Some(40.0), None));
         sums.forget();
         assert_eq!((sums.share(usual), sums.rate), (None, 1000.0));
+        // The log has its own sums, which stay when nobody else asks any more.
+        let told = sums.told().unwrap();
+        assert_eq!((told.0.round(), told.1), (15.0, 2 * FRAMES));
+        assert_eq!(sums.told(), None);
     }
 
     #[test]

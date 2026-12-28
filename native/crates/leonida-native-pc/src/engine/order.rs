@@ -341,6 +341,7 @@ extern "system" fn made(job: usize, record: usize, number: u32, index: u32, coun
     unsafe { std::mem::transmute::<usize, extern "system" fn(usize, usize, u32, u32, u32)>(MADE.load(Acquire))(job, record, number, index, count) };
     if let Some(s) = STATE.get() {
         if index == 0 {
+            super::object_room::look();
             s.begins();
         }
         s.jobs.fetch_add(1, Relaxed);

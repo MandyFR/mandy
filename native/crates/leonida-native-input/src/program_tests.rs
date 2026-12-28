@@ -35,7 +35,8 @@ const REPLACED: [(usize, usize); 10] = [
 ];
 
 /// What the rest of this crate changes in the program, and how many bytes at most.
-const CHANGED_TOO: [(usize, usize, &str); 23] = [
+const CHANGED_TOO: [(usize, usize, &str); 25] = [
+    (0x381_FEE6, 5, "the road's speed limit on a PlayStation pad's trigger"),
     (0x7C_5EE1, 5, "the camera's turn back to the middle in a vehicle"),
     (0xD1_AB6A, 5, "the notch in a PlayStation pad's trigger in vehicles"),
     (0xE4_E3D0, 8, "the camera by the mouse"),
@@ -54,6 +55,7 @@ const CHANGED_TOO: [(usize, usize, &str); 23] = [
     (0x4DE_6BC0, 6, "a sound's way to that speaker"),
     (0x4E5_9960, 17, "a PlayStation pad's haptics"),
     (0x5AD_0DD4, 5, "their level"),
+    (0x526_74F2, 9, "an Xbox pad's grips, by that level"),
     (0x43A_2BA0, 16, "a rumble's two motors"),
     (0x112_D920, 12, "a shake's two motors"),
     (0x223_4860, 12, "the rumble of sounds"),
@@ -273,6 +275,51 @@ fn a_pad_alone_has_the_camera_watched() {
     assert!(!places.is_empty() && places.iter().all(|&(begin, end)| (0xE4_E3D0..=0xE4_E3D8).contains(&begin) && end <= 0xE4_E3D8), "{places:x?}");
 }
 
+/// A mod that brings its own keyboard and mouse was there first: nothing of ours is where it is, and nobody says that something is wrong.
+#[test]
+#[ignore = "needs the game's program"]
+fn a_mods_own_controls_stay_as_they_are() {
+    if !alone(concat!(module_path!(), "::a_mods_own_controls_stay_as_they_are"), &[("LEONIDA_NATIVE_MNK", &"1")]) {
+        return;
+    }
+    let program = Program::read();
+    let (base, size) = map(&program);
+    // What such a mod changes: the camera, the input's update, and the map.
+    let theirs = [mouselook::camera().0, native_actions::update().0, 0x232_2EA0];
+    for place in theirs {
+        // SAFETY: code in the room.
+        unsafe { ((base + place) as *mut [u8; 5]).write_unaligned([0xE9, 1, 2, 3, 4]) };
+    }
+    let said = Warnings::default();
+    tracing::subscriber::with_default(said.clone(), || {
+        // SAFETY: the program is mapped at `base`, and none of it runs.
+        unsafe {
+            mods_are_in(base);
+            engine::install(base).unwrap();
+            playstation::install_hook(base, size);
+            haptics::install(base, size);
+            mouselook::install_asked(base);
+            vehicle::install(base);
+            native_actions::install(base);
+        }
+    });
+    assert!(library::controls_are_a_mods() && !mnk::enabled());
+    assert_eq!(*said.0.lock().unwrap(), [""; 0]);
+    let places = changed(&program, base);
+    for place in theirs {
+        // SAFETY: code in the room.
+        assert_eq!(unsafe { ((base + place) as *const [u8; 5]).read_unaligned() }, [0xE9, 1, 2, 3, 4]);
+    }
+    // Whatever else is changed is the engine's part or a pad's.
+    let (vehicle, map) = (0x7C_5EE1, 0x22B_F310..=0x232_3DF0);
+    let pads = CHANGED_TOO.into_iter().map(|(rva, size, _)| (rva, size)).filter(|(rva, _)| *rva != vehicle && !map.contains(rva) && !theirs.contains(rva));
+    let replaced = engine::replaced().into_iter().map(|function| (function.rva, function.entry.len()));
+    let known: Vec<_> = replaced.chain([(engine::UNUSED_CALL.0, 5)]).chain(pads).chain(theirs.map(|place| (place, 5))).collect();
+    let unknown: Vec<_> = places.iter().filter(|(begin, end)| !known.iter().any(|(rva, size)| rva <= begin && *end <= rva + size)).collect();
+    assert!(unknown.is_empty(), "{unknown:x?}");
+    assert!(places.len() > theirs.len() + 10, "{places:x?}");
+}
+
 /// The program's own functions share a rumble out between the motors as they always did, and as a PlayStation 5's do while a DualSense has the haptics.
 #[test]
 #[ignore = "needs the game's program"]
@@ -373,6 +420,41 @@ mod rest_of_the_engine {
 
 /// The book and the first pad object are the program's own, made by its own code; of the engine around them there is only room, and locks that
 /// nobody else wants.
+/// The program's own meter, before and after: the group ten times as loud gives an Xbox pad's grips what they had.
+#[test]
+#[ignore = "needs the game's program"]
+fn an_xbox_pads_grips_feel_no_more_though_the_haptics_are_louder() {
+    let program = Program::read();
+    let (base, size) = map(&program);
+    // SAFETY: the program's function with an object and a group of our own, both zero but for what it reads: the group's channels and their samples,
+    // and no buffers for the levels, so it only keeps them.
+    let meter = |sound: &dyn Fn(usize) -> f32| -> [f32; 2] {
+        let (mut object, mut group) = ([0u64; 64], vec![0u64; haptics::GROUP_SIZE / 8]);
+        let samples: Vec<f32> = (0..haptics::FRAME).map(sound).collect();
+        let half: Vec<f32> = samples.iter().map(|x| x / 2.0).collect();
+        group[haptics::GROUP_CHANNELS / 8] = 2;
+        group[haptics::GROUP_BUFFERS / 8] = samples.as_ptr() as u64;
+        group[haptics::GROUP_BUFFERS / 8 + 1] = half.as_ptr() as u64;
+        let step = unsafe { std::mem::transmute::<usize, extern "system" fn(*mut u64, *const u64)>(base + 0x526_7460) };
+        for _ in 0..20 {
+            step(object.as_mut_ptr(), group.as_ptr());
+        }
+        [f32::from_bits(object[0] as u32), f32::from_bits((object[0] >> 32) as u32)]
+    };
+    let hum = |loud: f32| move |i: usize| (i as f32 * 0.05).sin() * loud;
+    let (soft, hard) = (meter(&hum(0.05)), meter(&hum(0.5)));
+    assert!(soft[0] > 0.05 && soft[0] < 0.2 && soft[1] < soft[0], "a car's engine on a smooth road is felt a little: {soft:?}");
+    assert_eq!(hard[0], 1.0, "and what is loud wholly");
+    assert_eq!(meter(&hum(0.5))[0], 1.0, "ten times as loud, that engine shakes the pad at full");
+    // SAFETY: the program mapped here, none of whose threads run.
+    unsafe { haptics::patch_gain(base, size) }.unwrap();
+    for (was, now) in [(soft, meter(&hum(0.5))), (hard, meter(&hum(5.0)))] {
+        assert!(was.iter().zip(now).all(|(a, b)| (a - b).abs() < 1e-4), "{was:?} {now:?}");
+    }
+    // SAFETY: as above; it is no longer as it was read, so nothing more is changed.
+    assert!(unsafe { haptics::patch_gain(base, size) }.is_err());
+}
+
 #[test]
 #[ignore = "needs the game's program"]
 fn the_programs_own_book_gives_our_pad_to_a_player() {

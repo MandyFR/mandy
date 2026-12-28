@@ -37,6 +37,11 @@ pub(crate) fn lasting(head: impl Into<String>, text: impl Into<String>) {
     put(Notice { head: head.into(), text: text.into(), stays: LASTS });
 }
 
+/// Whether one waits to be seen. (One may come before there is anybody to show it.)
+pub(super) fn waits() -> bool {
+    !lock(&WAITING).is_empty()
+}
+
 fn put(notice: Notice) {
     tracing::info!("notice: {}: {}", notice.head, notice.text);
     let mut waiting = lock(&WAITING);

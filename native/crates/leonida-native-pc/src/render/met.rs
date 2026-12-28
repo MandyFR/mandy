@@ -2,7 +2,8 @@
 //!
 //! The renderer comes with a list of the pipelines the game was ever seen to create, and with the PC programs they are made of. An update of the
 //! game, or a corner of it nobody has been to, may bring others. Pipelines are then written into a list of this PC's own, which the step that
-//! compiles before play reads too ([`super::prepare`]); a program the pack lacks is kept as the engine has it, for whoever makes the pack.
+//! compiles before play reads too ([`super::prepare`]); a program the pack lacks (a mod's, as a rule) is kept as the engine has it: the
+//! next start of `leonida.exe` converts it.
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};

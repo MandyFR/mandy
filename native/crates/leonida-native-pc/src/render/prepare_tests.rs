@@ -47,7 +47,7 @@ fn nothing_is_missing_only_for_what_was_looked_at() {
     ready(b"a card").no_longer();
     assert!(!ready(b"a card").is());
     // Where Windows keeps its half there is nothing any more.
-    ready(b"a card").say(Some(&Place { name: "0".into(), made: 5, bytes: 7 })).unwrap();
+    ready(b"a card").say(Some(&Place { name: "0".into(), made: 5, bytes: 7, ..Default::default() })).unwrap();
     assert!(!ready(b"a card").is());
     // Cut short, or something else.
     let name = ready(b"a card").file.file_name().unwrap().to_string_lossy().into_owned();
@@ -255,7 +255,7 @@ fn another_process_compiles_what_is_missing() {
         let pack = Arc::new(Pack::open(&pack).unwrap());
         let pipelines = Pipelines::with(&gpu.device, pack.clone(), 0, Some(open(&kept).unwrap())).unwrap();
         let pipelines = pipelines.finishing(finished(&gpu.device, Some(&kept)));
-        let ended = work(pipelines, &pack, &[list], Vec::new(), 4, ByGame::handed());
+        let ended = work(pipelines, &pack, &[list], Vec::new(), 4, ByGame::handed(), true);
         gone(if ended.is_ok() { 0 } else { 5 });
     }
     if !pack.is_file() || !engine.is_file() {
@@ -299,7 +299,7 @@ fn another_process_compiles_what_is_missing() {
     // (Also then it says that it is at work.)
     assert_eq!((made(far), far.looked), ((0, 0), n));
     // Somebody emptied Windows' folder, as far as this knows: the other half is made of all of them, and no first one.
-    if let Some(place) = Place::among(&names) {
+    if let Some(place) = Place::among(&names, false) {
         assert!(place.is_there() && place.bytes > 0);
         let list = || std::fs::read_dir(&kept).unwrap().flatten().map(|f| f.file_name().to_string_lossy().into_owned()).filter(|f| f.starts_with("finished-"));
         assert_eq!(list().collect::<Vec<_>>(), [format!("finished-{}.bin", place.name)]);
@@ -339,7 +339,7 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
         let pack = Arc::new(Pack::open(&pack).unwrap());
         let pipelines = Pipelines::with(&gpu.device, pack.clone(), 0, Some(open(&kept))).unwrap();
         let pipelines = pipelines.finishing(finished(&gpu.device, Some(&kept))).without(known_broken(&gpu.device, Some(&kept)));
-        let ended = work(pipelines, &pack, &[list], Vec::new(), 4, ByGame::handed());
+        let ended = work(pipelines, &pack, &[list], Vec::new(), 4, ByGame::handed(), true);
         gone(if ended.is_ok() { 0 } else { 5 });
     }
     let folder = test_folder("crashing");

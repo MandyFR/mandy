@@ -172,26 +172,25 @@ extern "system" fn not_here(_provider: usize, _interface: usize, out: *mut usize
 /// console's service finds nothing, which the game takes as "not here".
 const SPARED: [usize; 1] = [0x55D_E988];
 
-/// Whether a function begins with a jump to somewhere else: another program's hook (a mod's, an overlay's). None of the game's begins so.
-fn hooked(begins: &[u8]) -> bool {
-    matches!(begins, [0xE9, ..] | [0xFF, 0x25, ..] | [0x48, 0xB8, ..])
-}
-
 /// Ours in place of one of them, at `at`. Another program's hook that was there first goes, for ours needs nothing of what was there: then `true`.
 ///
 /// # Safety
 /// As for [`install`].
 unsafe fn take(Service { rva, entry, ours }: &Service, at: usize) -> Result<bool, String> {
-    // SAFETY: the function's beginning, in mapped code.
-    let is = unsafe { std::slice::from_raw_parts(at as *const u8, 16) }.to_vec();
-    let theirs = is[..entry.len()] != **entry && hooked(&is) && !SPARED.contains(rva);
-    let begins = if theirs { &is[..entry.len()] } else { entry };
     // SAFETY: a function of the build's, whose beginning is compared first; ours has its signature, and nothing of the game runs yet.
-    unsafe { leonida_native_loader::replace(at, begins, *ours) }.map_err(|e| format!("the service at +{rva:x}: {e} (it begins {is:02x?})"))?;
-    if theirs {
+    let put = unsafe {
+        if SPARED.contains(rva) {
+            let is = std::slice::from_raw_parts(at as *const u8, 16);
+            leonida_native_loader::replace(at, entry, *ours).map(|()| None).map_err(|e| format!("{e} (it begins {is:02x?})"))
+        } else {
+            leonida_native_loader::take(at, entry, *ours)
+        }
+    };
+    let was = put.map_err(|e| format!("the service at +{rva:x}: {e}"))?;
+    if let Some(is) = was {
         tracing::warn!("the service at +{rva:x}: another program's hook was there first (it began {is:02x?}); ours is in its place");
     }
-    Ok(theirs)
+    Ok(was.is_some())
 }
 
 /// Before any code of the game's runs. An error stops the start: a part of them ours and a part not is no state to run in.

@@ -159,18 +159,32 @@ impl Kept {
         Kept { is: vec![0; (pages as usize).div_ceil(64)].into(), pages: 0, order: VecDeque::new(), most }
     }
 
-    fn has(&self, page: u32) -> bool {
-        self.is[(page / 64) as usize] & 1 << (page % 64) != 0
+    /// A mask for each word touched by the half-open page range.
+    fn masks(page: u32, pages: u32) -> impl Iterator<Item = (usize, u64)> {
+        let end = page + pages;
+        (page / 64..end.div_ceil(64)).map(move |word| {
+            let base = word * 64;
+            let low = u64::MAX << page.saturating_sub(base);
+            let high = u64::MAX >> 64u32.saturating_sub(end - base);
+            (word as usize, low & high)
+        })
     }
 
     /// `pages` from `page` on are in use again. Whether all of them have memory.
+    #[inline]
     fn take(&mut self, page: u32, pages: u32) -> bool {
+        if pages == 1 {
+            let word = &mut self.is[(page / 64) as usize];
+            let mask = 1 << (page % 64);
+            let had = *word & mask != 0;
+            *word &= !mask;
+            self.pages -= u32::from(had);
+            return had;
+        }
         let mut had = 0;
-        for p in page..page + pages {
-            if self.has(p) {
-                self.is[(p / 64) as usize] &= !(1 << (p % 64));
-                had += 1;
-            }
+        for (word, mask) in Self::masks(page, pages) {
+            had += (self.is[word] & mask).count_ones();
+            self.is[word] &= !mask;
         }
         self.pages -= had;
         had == pages
@@ -178,27 +192,58 @@ impl Kept {
 
     /// They came back. `gone` gets those that have waited the longest, once there are too many: what is no longer kept has no memory.
     fn give(&mut self, page: u32, pages: u32, mut gone: impl FnMut(u32, u32)) {
-        for p in page..page + pages {
-            self.is[(p / 64) as usize] |= 1 << (p % 64);
+        if pages == 1 {
+            self.is[(page / 64) as usize] |= 1 << (page % 64);
+        } else {
+            for (word, mask) in Self::masks(page, pages) {
+                self.is[word] |= mask;
+            }
         }
         self.pages += pages;
         self.order.push_back((page, pages));
         while self.pages > self.most {
             let Some((from, n)) = self.order.pop_front() else { return };
-            let mut run = 0;
-            for p in from..from + n {
-                if self.has(p) {
-                    self.is[(p / 64) as usize] &= !(1 << (p % 64));
-                    self.pages -= 1;
-                    run += 1;
-                } else if run != 0 {
-                    gone(p - run, run);
-                    run = 0;
+            if n == 1 {
+                if self.take(from, n) {
+                    gone(from, 1);
                 }
+                continue;
             }
-            if run != 0 {
-                gone(from + n - run, run);
+            self.release(from, n, &mut gone);
+        }
+    }
+
+    /// A queued range may be partly or entirely in use again. Release each
+    /// remaining run once, even if it crosses several words.
+    fn release(&mut self, from: u32, n: u32, gone: &mut impl FnMut(u32, u32)) {
+        let (mut start, mut end) = (0, 0);
+        for (word, mask) in Self::masks(from, n) {
+            let mut live = self.is[word] & mask;
+            if live == 0 {
+                continue;
             }
+            self.is[word] &= !mask;
+            self.pages -= live.count_ones();
+            // Each run begins at the lowest set bit left in this word.
+            while live != 0 {
+                let bit = live.trailing_zeros();
+                let count = (live >> bit).trailing_ones();
+                let at = word as u32 * 64 + bit;
+                if at != end {
+                    if start < end {
+                        gone(start, end - start);
+                    }
+                    start = at;
+                }
+                end = at + count;
+                if bit + count == 64 {
+                    break;
+                }
+                live &= u64::MAX << (bit + count);
+            }
+        }
+        if start < end {
+            gone(start, end - start);
         }
     }
 }
@@ -633,6 +678,15 @@ fn kinds_line(used: [u64; KINDS], shares: [u64; KINDS], size: f32) -> String {
     format!("textures have {} of {} MiB and {:.0} % of their size{over}", used[TEXTURES] >> 20, shares[TEXTURES] >> 20, size * 100.0)
 }
 
+/// What the pool is full of, while lists are refused: the engine waits with whatever comes close until something else has gone.
+fn full_line(refused: u64, used: [u64; KINDS]) -> String {
+    if refused == 0 {
+        return String::new();
+    }
+    let kinds: Vec<_> = used.iter().map(|bytes| (bytes >> 20).to_string()).collect();
+    format!("; the pool is full: the ten kinds have {} MiB of it ({})", used.iter().sum::<u64>() >> 20, kinds.join(", "))
+}
+
 /// The engine wants the memory of a list. (What it passes first are the console's orders for its page tables.)
 extern "system" fn hand_out(_orders: usize, list: *mut u8) -> bool {
     let Some(mut pool) = pool() else { return false };
@@ -689,7 +743,8 @@ pub(super) fn line() -> String {
     let figures = |rva| of_kinds(rva).map(|figure| figure.load(Relaxed));
     // SAFETY: a number of the engine's, which one of its threads writes.
     let size = f32::from_bits(unsafe { AtomicU32::from_ptr((super::base() + place::SIZE) as *mut u32) }.load(Relaxed));
-    let kinds = kinds_line(figures(place::OF_KINDS), figures(place::SHARES), size);
+    let used = figures(place::OF_KINDS);
+    let kinds = kinds_line(used, figures(place::SHARES), size) + &full_line(counts.over_budget, used);
     let mb = |bytes: &AtomicU64| bytes.load(Relaxed) >> 20;
     format!(
         "streamed memory: {} of {} MiB in use, {} at the most, {} MiB more kept; since the last line {} lists out, {} back, {} refused for the budget and {} for want \
@@ -712,7 +767,7 @@ pub(super) unsafe fn install(base: usize, asked: Asked) -> Result<(), String> {
     let _ = ASKED.set(asked);
     let replace = |what: &str, rva: usize, entry: &[u8], ours: usize| {
         // SAFETY: a function of the build's, compared with how it begins, and ours takes what it takes.
-        unsafe { leonida_native_loader::replace(base + rva, entry, ours) }.map_err(|e| format!("the pool of what is streamed, {what} at +{rva:x}: {e}"))
+        unsafe { super::take(&format!("the pool of what is streamed, {what}"), base, rva, entry, ours) }
     };
     replace("its beginning", 0x1E6_C110, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], begin as *const () as usize)?;
     replace("a list out", 0x14_C640, &[0x41, 0x56, 0x56, 0x57, 0x53], hand_out as *const () as usize)?;

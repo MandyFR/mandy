@@ -39,6 +39,7 @@ const CLASSIC: &[(&str, Option<&str>)] = &[
     ("xess.rs", Some("/// The XeSS side of a context the title made.")),
     ("overlay/advisor.rs", Some("/// `notice` as the overlay draws it")),
     ("xefg.rs", None),
+    ("mfg.rs", None),
     ("dlssnr.rs", None),
     ("dlssnr/backoff.rs", None),
     ("firefly/temporal.rs", Some("static GIVEN_UP: OnceLock<String>")),
@@ -83,6 +84,8 @@ pub mod mvfg;
 pub mod xess;
 #[path = "<xefg.rs>"]
 pub mod xefg;
+#[path = "<mfg.rs>"]
+pub mod mfg;
 #[path = "<dlssnr.rs>"]
 pub mod dlssnr;
 #[path = "<overlay/advisor.rs>"]
@@ -183,6 +186,9 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("wake", "wake", "cs_6_0", "main", &[]),
     ("warp_edges", "warp_edges", "cs_6_0", "main", &[]),
     ("warp_field", "warp_field", "cs_6_0", "main", &[]),
+    ("earlier_depth", "earlier_depth", "cs_6_0", "main", &[]),
+    ("fog_even", "fog_even", "cs_6_0", "main", &[]),
+    ("water_gather", "water_gather", "cs_6_0", "main", &[]),
     ("0e90505eff274aa4", "programs/0e90505eff274aa4.compute", "cs_6_6", "main", OF_THE_GAME),
     ("0aa7934094794dbf", "programs/0aa7934094794dbf.compute", "cs_6_6", "main", OF_THE_GAME),
 ];

@@ -157,6 +157,8 @@ pub struct Pack {
     others: Option<PathBuf>,
     /// See [`Self::with_raw`].
     raw: Option<Box<Pack>>,
+    /// See [`Self::with_more`].
+    more: Option<Box<Pack>>,
     /// It is such a pack of raw forms.
     is_raw: bool,
     file: PathBuf,
@@ -187,7 +189,7 @@ impl Pack {
     pub fn open(path: &Path) -> Result<Self, String> {
         let map = Map::of(path)?;
         let programs = index(map.bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(Self { map: Arc::new(map), programs, others: None, raw: None, is_raw: false, file: path.to_owned(), damaged: AtomicBool::new(false) })
+        Ok(Self { map: Arc::new(map), programs, others: None, raw: None, more: None, is_raw: false, file: path.to_owned(), damaged: AtomicBool::new(false) })
     }
 
     /// With the programs of `file` as the raw forms of its own ([`raw_of`]), if it is there: `leonida.exe` makes one for players who want raw
@@ -203,6 +205,29 @@ impl Pack {
                 self
             }
         }
+    }
+
+    /// With the programs of `file` behind its own, if it is there: those the game's files do not have, as mods bring them. ([`super::met`] writes down what
+    /// the engine asks for in vain, and the next start of `leonida.exe` makes a pack of that.)
+    pub(crate) fn with_more(self, file: &Path) -> Self {
+        if !file.is_file() {
+            return self;
+        }
+        match Self::open(file) {
+            Ok(more) => {
+                tracing::info!("PC renderer: {} programs the game's own files do not have (a mod's, as a rule)", more.programs().count());
+                Self { more: Some(Box::new(more)), ..self }
+            }
+            Err(why) => {
+                tracing::warn!("PC renderer: programs of mods are left out: {why}");
+                self
+            }
+        }
+    }
+
+    /// The other pack, where this one does not have the program.
+    fn behind(&self, key: (u64, Stage, u8)) -> Option<&Self> {
+        self.more.as_deref().filter(|more| self.entry(key).is_none() && more.entry(key).is_some())
     }
 
     /// Whether program `hash` of `stage` has a raw form.
@@ -230,7 +255,7 @@ impl Pack {
 
     /// Whether it has a finished program `hash` of `stage`.
     pub(super) fn has(&self, hash: u64, stage: Stage) -> bool {
-        self.entry((hash, stage, USUAL)).is_some()
+        self.entry((hash, stage, USUAL)).is_some() || self.behind((hash, stage, USUAL)).is_some()
     }
 
     fn entry(&self, key: (u64, Stage, u8)) -> Option<&Entry> {
@@ -246,6 +271,9 @@ impl Pack {
     pub fn program(&self, hash: u64, stage: Stage) -> Result<Program, String> {
         if let Some(raw) = self.raw.as_ref().filter(|raw| raw.has(raw_of(hash), stage)) {
             return raw.program(raw_of(hash), stage);
+        }
+        if let Some(more) = self.behind((hash, stage, USUAL)) {
+            return more.program(hash, stage);
         }
         let entry = self.entry((hash, stage, USUAL)).ok_or_else(|| format!("no finished {} program {hash:016x} in the pack", name(stage)))?;
         let bindings = entry.read.get_or_init(|| {
@@ -277,12 +305,14 @@ impl Pack {
     /// The code of a joined program: of `stage` `Mesh` under a key of [`super::joined`], of `Pixel` or `Quad` under the program's hash.
     /// What it reads stands with the usual form.
     pub fn joined(&self, key: u64, stage: Stage) -> Option<Code> {
-        self.entry((key, stage, JOINED)).map(|e| self.code(e))
+        let of = self.behind((key, stage, JOINED)).unwrap_or(self);
+        of.entry((key, stage, JOINED)).map(|e| of.code(e))
     }
 
     /// The code of program `hash` for a driver that refuses its usual form.
     pub(super) fn plain(&self, hash: u64, stage: Stage) -> Option<Code> {
-        self.entry((hash, stage, PLAIN)).map(|e| self.code(e))
+        let of = self.behind((hash, stage, PLAIN)).unwrap_or(self);
+        of.entry((hash, stage, PLAIN)).map(|e| of.code(e))
     }
 
     /// Whether what lies in the file for `entry`, of which something is wrong, is what was written there; if it is not, the word goes beside
@@ -302,7 +332,7 @@ impl Pack {
 
     /// The same for a code the card refuses. (One that is not out of the file has nothing to do with it.)
     pub(super) fn look_at(&self, code: &Code) {
-        for pack in [Some(self), self.raw.as_deref()].into_iter().flatten().filter(|pack| Arc::ptr_eq(&pack.map, &code.map) && !pack.damaged.load(Relaxed)) {
+        for pack in [Some(self), self.raw.as_deref(), self.more.as_deref()].into_iter().flatten().filter(|pack| Arc::ptr_eq(&pack.map, &code.map) && !pack.damaged.load(Relaxed)) {
             pack.programs.iter().filter(|e| e.at + e.bindings == code.at && e.code == code.len).for_each(|e| pack.look(e));
         }
     }
@@ -319,7 +349,8 @@ impl Pack {
 
     /// The programs it has as they are.
     pub fn programs(&self) -> impl Iterator<Item = (u64, Stage)> + '_ {
-        self.programs.iter().filter(|e| e.form == USUAL).map(|e| (e.hash, e.stage))
+        let more = self.more.iter().flat_map(|more| &more.programs).filter(|e| self.entry(e.key()).is_none());
+        self.programs.iter().chain(more).filter(|e| e.form == USUAL).map(|e| (e.hash, e.stage))
     }
 }
 
@@ -407,10 +438,12 @@ pub(crate) mod tests {
     pub(crate) fn pack(name: &str, programs: &[(u64, u8, u8, Vec<u8>, Vec<u8>)]) -> Pack {
         let dir = std::env::temp_dir().join("leonida_native_pc_render_test");
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(format!("{name}-{}.pack", std::process::id()));
+        // (Tests side by side may ask for the same name, and a file that is mapped cannot be written.)
+        static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = dir.join(format!("{name}-{}-{}.pack", std::process::id(), MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         std::fs::write(&path, written(programs)).unwrap();
         let pack = Pack::open(&path).unwrap();
-        // (Mapped, it cannot go: the next run of the test writes over it.)
+        // (Mapped, it may not go. It is a small one.)
         let _ = std::fs::remove_file(&path);
         pack
     }
@@ -446,6 +479,31 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&found.bindings, &pack.find(7, Stage::Pixel).unwrap().bindings));
         drop(pack);
         assert_eq!(&found.code[..], b"the pixel one");
+    }
+
+    #[test]
+    fn programs_of_mods_stand_behind_the_games_own() {
+        let words = |n| Data::of(PIXEL).with_words(n).written();
+        let dir = std::env::temp_dir().join(format!("leonida_native_pc_render_more_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("render.more.pack");
+        let own = || pack("own", &[(1, 2, 0, words(3), b"the game's".to_vec()), (1, 2, 3, vec![], b"plain".to_vec())]);
+        // (Without the file it is the same pack.)
+        assert!(own().with_more(&file).program(2, Stage::Pixel).is_err());
+        std::fs::write(&file, written(&[(1, 2, 0, words(5), b"another".to_vec()), (2, 2, 0, words(6), b"a mod's".to_vec()), (2, 2, 2, vec![], b"half".to_vec()), (2, 2, 3, vec![], b"its plain".to_vec())])).unwrap();
+        let both = own().with_more(&file);
+        let of = |hash| both.program(hash, Stage::Pixel).map(|p| (p.code.to_vec(), p.bindings.word_count()));
+        assert_eq!((of(1), of(2)), (Ok((b"the game's".to_vec(), 4)), Ok((b"a mod's".to_vec(), 8))));
+        assert_eq!([1, 2, 3].map(|hash| both.has(hash, Stage::Pixel)), [true, true, false]);
+        assert_eq!(both.program(3, Stage::Pixel).err().unwrap(), "no finished pixel program 0000000000000003 in the pack");
+        assert_eq!(both.programs().collect::<Vec<_>>(), [(1, Stage::Pixel), (2, Stage::Pixel)]);
+        assert_eq!([1, 2].map(|hash| both.plain(hash, Stage::Pixel).unwrap().to_vec()), [b"plain".to_vec(), b"its plain".to_vec()]);
+        assert_eq!(&both.joined(2, Stage::Pixel).unwrap()[..], b"half");
+        // One that is no pack costs nobody the other.
+        std::fs::write(dir.join("broken.pack"), b"nothing of the kind, but long enough").unwrap();
+        assert!(own().with_more(&dir.join("broken.pack")).has(1, Stage::Pixel));
+        drop(both);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

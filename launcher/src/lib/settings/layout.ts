@@ -510,6 +510,7 @@ export const NOT_LISTED: ReadonlySet<string> = new Set([
   'neural_scale',
   'neural_local_tone',
   'neural_auto_mask',
+  'neural_keep_lights',
   'picture_preset',
 ])
 
