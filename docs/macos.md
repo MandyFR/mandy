@@ -77,13 +77,17 @@ Measured on the Mac above unless it says otherwise.
   part. In play it made 1920x1080 of 960x544 at 30 frames a second, as sharp to the eye as the game's own upscaler from two thirds. It says it takes the noise out of rays as well, which
   has not been tried. Its frame generation makes one picture to a frame, and refuses all of them (`0xbad00000`) without a place to copy the engine's own picture to
   (`DLSSG.OutputReal`), which NVIDIA's part may go without: `dlssg.rs` gives it one on a Mac. Behind MetalFX it and Mandy's own (MVFG) both had 60 pictures a second shown for 30, as even as
-  each other by the card's clock. Six looks at the window showed no trails. With `D3DM_ENABLE_METALFX=1` the card says it is NVIDIA's, and all programs would be made anew for one: it is not set, and not needed.
+  each other by the card's clock. While the camera moves, one in some 27 of Apple's pictures has a black band across the left half of the middle row (960 by 16 texels of 1920 by 1080)
+  and black dots every 16 texels below it: about two a second, in every one of eight films of the window, some 13 of the engine's frames apart. Neither waits before, between or behind its
+  work, nor showing it later, other jitter, sizes or camera flags, the picture filled in beforehand, or either value of `D3DM_MTL4` changed that; without generated pictures, and with MVFG,
+  there was none. So MVFG makes them on a Mac unless `LEONIDA_NATIVE_FRAME_GENERATOR=dlss` asks for Apple's. MVFG's own fault is a torn outline around what moves fast. WinMac calls MetalFX
+  itself, not by this bridge. With `D3DM_ENABLE_METALFX=1` the card says it is NVIDIA's, and all programs would be made anew for one: it is not set, and not needed.
 * **A picture is on the screen for as long as its present says.** Generated pictures are sent every 15 to 18 ms at 60 a second, but the card is at the engine's next frame then, and was
   through with them 5 to 28 ms apart. (The window's queue has a high priority, which D3DMetal shows no sign of handing on.) By Apple's own figures for the window (`MTL_HUD_LOG_ENABLED=1`), on the 120 Hz screen of a MacBook,
   none was lost, and one in three stayed for one refresh too few or too many. Drawing them ahead of their time changed next to nothing (70 % right for 66 %), and `Present(1)` made it worse (51 %). With
   `Present(2)` the system keeps each for two refreshes whenever the card was through with it: all of 6,421 to the nearest percent, where 70 % were right in the
   same run without, by turns of 20 seconds; on a tour of six minutes 21,585 of 21,641. The engine's own frames, 30 a second without any generated, gain as much: 72 % stayed for four refreshes, and to the nearest percent all with
-  `Present(4)`. `refresh.rs` (`Stays`) counts how many refreshes that is, by the frames of late and the screen's rate; `sync_interval` and `pace` go before it. Not measured: a screen of 60 Hz, one with a variable rate, and what it adds to the delay of the controls.
+  `Present(4)`. `refresh.rs` (`Stays`) counts how many refreshes that is, by how long the engine's frames are to be and the screen's rate, and one in 128 stays for one fewer, so that what is behind catches up; `sync_interval` and `pace` go before it. Not measured: a screen of 60 Hz, one with a variable rate, and what it adds to the delay of the controls.
 * **`GetCachedBlob` gives no bytes** ("Pipelines before play" in PC_RENDER.md).
 * **A stuck card stays stuck.** No device is lost, and the process cannot be ended: it stays, with its memory, and the card goes on at full load until
   the Mac is started again. `LEONIDA_NATIVE_D3D12_DRED=1` says in the log what the card was at.
@@ -94,7 +98,7 @@ Measured on the Mac above unless it says otherwise.
 * `make-pack` once died in Wine's own heap (`find_free_block` in its `ntdll`; why is not known) and then stood still. Started again it goes on where it was, and a first start does that by itself
   now: one that dies, or has nothing new for three minutes, is begun again, four times at the most (`play.rs`, `watched`).
 * **The test of depth bounds is said to be there and is not done** (WinMac found it too): `draws_of_every_kind_make_the_picture_they_should` fails for it. 226 of the 99,323 pipelines ask
-  for it, all with a stencil; none of them drew in the sixteen frames written down so far, by day, by night, in fog and in rain.
+  for it, all with a stencil. In play they draw: 107,120 of 50 million draws had bounds that keep something out. The log names whose (`bounds of the depth that nothing tests`).
 * **Two things WinMac has to go round are right here**, with beta 4 on an M4 Max: 64-bit maxima on images (1,406 pixel programs and 2 compute programs of the pack have one) and typed
   views of three floats. A program of our own had all 256 texels and all 24 numbers right, twice. Older chips and other versions have not been tried. Samples with a bias in compute
   programs, which D3DMetal is said to get wrong, the pack has none of.

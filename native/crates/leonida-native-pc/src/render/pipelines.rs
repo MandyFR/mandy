@@ -224,9 +224,14 @@ impl Made {
         true
     }
 
+    /// The programs' names.
+    pub(super) fn programs(&self) -> String {
+        self.recipe.as_ref().map(|r| r.programs.to_string()).unwrap_or_default()
+    }
+
     /// The programs, and what became of the state so far.
     pub(super) fn past(&self) -> String {
-        let programs = self.recipe.as_ref().map(|r| r.programs.to_string()).unwrap_or_default();
+        let programs = self.programs();
         match self.there() {
             Some(s) => format!("{programs}, made {:.1} s ago and set {} times since", s.born.elapsed().as_secs_f64(), s.sets.load(Ordering::Relaxed)),
             None => format!("{programs}, which is gone"),

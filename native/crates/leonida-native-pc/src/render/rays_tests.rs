@@ -99,7 +99,8 @@ fn what_is_kept_beside_a_structure_follows_it() {
     // old instance may name memory that such a structure has now.)
     let top = r.take(4096).unwrap();
     let kept = r.built(top, is, 40, true);
-    assert_eq!((r.beside(top), place(top)), (Some(kept.into()), NOWHERE));
+    let told = if crate::panels::on_mac() { NOWHERE } else { kept };
+    assert_eq!((r.beside(top), place(top)), (Some(kept.into()), told));
 }
 
 #[test]

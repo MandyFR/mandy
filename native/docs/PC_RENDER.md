@@ -1013,7 +1013,7 @@ those programs a place to write to, which is nought now, and hand it to DLSS.
 
 ## Generated pictures
 
-`frame_generation` (`LEONIDA_NATIVE_FRAME_GENERATION`) says how many there are to each of the engine's frames, `frame_generator` (`LEONIDA_NATIVE_FRAME_GENERATOR`) who makes
+`frame_generation` (`LEONIDA_NATIVE_FRAME_GENERATION`) says how many there are to each of the engine's frames, `frame_generator` (`LEONIDA_NATIVE_FRAME_GENERATOR`; left open, MVFG on a Mac: `docs/macos.md`) who makes
 them. Both count while the game runs.
 
 | | `dlss` | `fsr` |
