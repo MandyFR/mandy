@@ -231,12 +231,21 @@ pub(crate) fn card_memory_used() -> Option<[u64; 2]> {
     card::memory_used()
 }
 
-/// What the game can still put on the card before that is near its limit; below nought: what is over. Textures that only stay for later make room.
+/// What the game can still put on the card before that is near its limit; below nought: what is over. Textures that only stay for later make room, and
+/// what is free in the heaps textures lie in is there already (`LEONIDA_NATIVE_ROOM_IN_HEAPS=0`: that counts as full).
 /// And whether the PC has memory to spare besides.
 pub(crate) fn card_memory_left() -> Option<(i64, bool)> {
-    let [used, room] = card::memory_used()?;
-    let later = handles::files().map_or(0, |files| files.kept_for_later());
-    Some((limit::left([used.saturating_sub(later), room]), limit::ordinary_has(0)))
+    static HOLES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let holes = *HOLES.get_or_init(|| stays_on("LEONIDA_NATIVE_ROOM_IN_HEAPS"));
+    let used = card::memory_used()?;
+    let files = handles::files();
+    let [later, free] = files.map_or([0, 0], |files| [files.kept_for_later(), if holes { files.room_in_heaps() } else { 0 }]);
+    Some((left_for_textures(used, later, free), limit::ordinary_has(0)))
+}
+
+/// `later`: bytes of textures nobody shows; `free`: bytes nobody has in the heaps they lie in. (Buffers' heaps hold no textures: their holes are no room.)
+fn left_for_textures([used, room]: [u64; 2], later: u64, free: u64) -> i64 {
+    limit::left([used.saturating_sub(later).saturating_sub(free), room])
 }
 
 /// The card's name.
@@ -294,4 +303,20 @@ pub(crate) fn memory_goes(address: usize, bytes: usize) {
 #[cfg(test)]
 pub(crate) fn places_of_ours() -> Vec<(usize, &'static [u8])> {
     hooks::places().into_iter().map(|(rva, code, _)| (rva, code)).chain(rows_asked::places()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_free_in_the_textures_heaps_is_not_full() {
+        const MIB: u64 = 1 << 20;
+        let room = 7000 * MIB;
+        let line = room - room / 10;
+        let left = |used: u64, later: u64, free: u64| left_for_textures([used, room], later * MIB, free * MIB) / MIB as i64;
+        // 50 MiB over by what Windows says, of which 80 are holes: nobody has to give anything back.
+        assert_eq!([left(line + 50 * MIB, 0, 0), left(line + 50 * MIB, 0, 80), left(line + 50 * MIB, 30, 80)], [-50, 30, 60]);
+        assert_eq!(left(10 * MIB, 40, 40), 6300, "no more than there is");
+    }
 }

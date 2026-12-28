@@ -32,6 +32,9 @@ use crate::d3d::err;
 const STEP: [u64; 2] = [4 << 10, 64 << 10];
 /// Bytes of a heap for either. (A larger texture gets one of its own size.)
 const HEAP: [u64; 2] = [4 << 20, 16 << 20];
+/// Free stretches this long count as room for textures to come ([`Card::room_in_heaps`]): one of 1024x1024 texels goes into the second, a small one into
+/// the first. Shorter ones stay empty for want of a texture that fits.
+const USABLE: [u64; 2] = [64 << 10, 3 << 19];
 /// A heap with nothing in it stays so long.
 const KEPT: Duration = Duration::from_secs(5);
 /// Textures that move at a time, and their bytes; the same when the card is short of memory. (The next go as soon as the card is through with those.
@@ -135,6 +138,11 @@ impl Stretches {
         let len = self.free.remove(&at)?;
         self.by_length.remove(&(len, at));
         Some(len)
+    }
+
+    /// The bytes in stretches of `least` or more.
+    fn in_long_ones(&self, least: u64) -> u64 {
+        self.by_length.range((least, 0)..).map(|&(len, _)| len).sum()
     }
 
     #[cfg(test)]
@@ -989,6 +997,16 @@ impl Card {
     /// The same of those beside it.
     pub(super) fn memory_beside(&self) -> (u64, u64) {
         self.memory_of(true)
+    }
+
+    /// Of what nobody has in the heaps on the card, the bytes the next textures can go into: the card counts them as used, but they take nothing more of
+    /// it. Not in heaps that are to become empty, for those take nobody in. (origin: NOTICE.md)
+    pub(super) fn room_in_heaps(&self) -> u64 {
+        if self.moving().is_some() {
+            return 0;
+        }
+        let open = |h: &&Heap| !h.beside && h.closing.is_none();
+        lock(&self.heaps).iter().zip(USABLE).map(|(heaps, least)| heaps.iter().flatten().filter(open).map(|h| h.stretches.in_long_ones(least)).sum::<u64>()).sum()
     }
 
     fn memory_of(&self, beside: bool) -> (u64, u64) {
@@ -2010,6 +2028,35 @@ mod tests {
         a.give(64, 16);
         a.give(80, 40);
         assert_eq!((a.longest(), a.free.clone()), (128, BTreeMap::from([(0, 128)])));
+    }
+
+    #[test]
+    fn only_long_stretches_in_open_heaps_are_room_for_more() {
+        let mut s = Stretches::of(100);
+        let taken = [s.take(10), s.take(20), s.take(30), s.take(15)];
+        assert_eq!(taken, [Some(0), Some(10), Some(30), Some(60)]);
+        s.give(10, 20);
+        // 10..30 and 75..100.
+        assert_eq!([1, 20, 21, 25, 26].map(|least| s.in_long_ones(least)), [45, 45, 25, 25, 0]);
+
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        assert_eq!(card.room_in_heaps(), 0);
+        let k = described(3, 1024, 1024, 1, 11, 98);
+        let l = tiles::layout(&k).expect("a layout");
+        let all: Vec<_> = (0..2).map(|_| Tex::new(&card, &k, &l, 0)).collect();
+        let used: u64 = all.iter().map(|t| t.there().expect("a texture").place.bytes).sum();
+        assert_eq!(card.room_in_heaps(), HEAP[1] - used);
+        // What is to become empty, or lies beside the card, is no room on it.
+        let heap = |what: &dyn Fn(&mut Heap)| lock(&card.heaps).iter_mut().flatten().flatten().for_each(what);
+        heap(&|h| h.closing = Some(Instant::now()));
+        assert_eq!(card.room_in_heaps(), 0);
+        heap(&|h| (h.closing, h.beside) = (None, true));
+        assert_eq!(card.room_in_heaps(), 0);
+        heap(&|h| h.beside = false);
+        lock(&card.back).0 = Back::Moving(Instant::now(), 0);
+        assert_eq!(card.room_in_heaps(), 0, "all of them are to become empty");
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     /// An evicted texture is copied into its snapshot by the copy queue; its VRAM stays until the fence, and a block still read
