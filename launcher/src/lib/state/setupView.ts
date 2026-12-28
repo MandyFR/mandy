@@ -258,6 +258,7 @@ const TOPIC: Record<string, CheckTopic> = {
   memory: 'windows',
   memory_channels: 'windows',
   microcode: 'windows',
+  platform_tick: 'windows',
   overlays: 'windows',
   remappers: 'windows',
   // Linux: the system's own memory settings, and what runs a Windows program there.

@@ -90,6 +90,7 @@
   "check.nvprofile.fix": "Увеличить",
   "check.nvprofile.title": "Память шейдеров (NVIDIA)",
   "check.overlays.title": "Оверлеи",
+  "check.platform_tick.title": "Таймеры Windows",
   "check.pagefile.fix": "Размер по выбору системы",
   "check.pagefile.title": "Файл подкачки Windows",
   "check.preset.fix": "Применить рекомендуемые",

@@ -641,6 +641,25 @@ fn check_microcode(cpu: Option<&str>, microcode: Option<u32>) -> Option<Check> {
     )
 }
 
+/// Whether Windows was started with `useplatformtick` (`bcdedit`), by its "SystemStartOptions".
+fn platform_tick(options: &str) -> bool {
+    options.split_whitespace().any(|o| o.trim_start_matches('/').split('=').next().is_some_and(|name| name.eq_ignore_ascii_case("USEPLATFORMTICK")))
+}
+
+/// Told where it is so: a wait of 1 ms took a player's PC 7.4 ms with it, and a quarter of the sound was missing. Nothing is changed from here.
+fn check_platform_tick(options: Option<&str>) -> Option<Check> {
+    options.filter(|options| platform_tick(options))?;
+    Some(
+        Check::new(
+            "platform_tick",
+            "Windows timers",
+            Status::Warn,
+            "Windows was told to run its timers from a slow clock (useplatformtick, a \"tweak\" some guides give). They fire several milliseconds late then: the sound has gaps, and frames come unevenly. To undo it, open Terminal as administrator, run bcdedit /deletevalue useplatformtick and restart Windows.",
+        )
+        .facts(Some(fact("On", [])), fact("Off", [])),
+    )
+}
+
 /// The game folder against the package's manifest (diagnostics.rs): every file there with its size, one stat each,
 /// the check PLAY makes before it starts. The full SHA-256 check is the button under the table.
 fn check_game_files(game_dir: &Path, advanced: &str) -> Check {
@@ -1089,6 +1108,7 @@ pub fn run_checks(config: &Config, root: &Path, _base: &Path, console: &str, tex
     checks.extend(check_memory_channels(crate::memory::detect()));
     let processor = |name| reg_value(r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0", name);
     checks.extend(check_microcode(processor("ProcessorNameString").as_deref(), processor("Update Revision").as_deref().and_then(microcode_of)));
+    checks.extend(check_platform_tick(reg_value(r"HKLM\SYSTEM\CurrentControlSet\Control", "SystemStartOptions").as_deref()));
     checks
 }
 
@@ -2392,6 +2412,20 @@ mod tests {
         let line = "    Update Revision    REG_BINARY    000000002B010000";
         assert_eq!(parse_reg_value(line, "Update Revision").as_deref().and_then(microcode_of), Some(0x12B));
         assert_eq!(["1D010000", "", "2B01", "zz010000"].map(microcode_of), [Some(0x11D), None, None, None]);
+    }
+
+    #[test]
+    fn timers_from_the_slow_clock_are_told_and_nothing_else_is() {
+        for options in [" NOEXECUTE=OPTIN  FVEBOOT=2670592  NOVGA  USEPLATFORMTICK", "useplatformtick novga", "/USEPLATFORMTICK", "USEPLATFORMTICK=YES"] {
+            let row = check_platform_tick(Some(options)).unwrap_or_else(|| panic!("{options}"));
+            assert!(row.status == Status::Warn && row.fix.is_none(), "{row:?}");
+        }
+        for options in ["", " NOEXECUTE=OPTIN  FVEBOOT=2670592  NOVGA", "USEPLATFORMCLOCK", "NOUSEPLATFORMTICK"] {
+            assert!(check_platform_tick(Some(options)).is_none(), "{options}");
+        }
+        assert!(check_platform_tick(None).is_none());
+        let line = "    SystemStartOptions    REG_SZ     NOEXECUTE=OPTIN  NOVGA  USEPLATFORMTICK";
+        assert!(parse_reg_value(line, "SystemStartOptions").is_some_and(|options| platform_tick(&options)));
     }
 
     #[test]

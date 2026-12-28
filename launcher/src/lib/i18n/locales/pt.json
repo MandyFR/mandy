@@ -90,6 +90,7 @@
   "check.nvprofile.fix": "Aumentar",
   "check.nvprofile.title": "Memória de shaders (NVIDIA)",
   "check.overlays.title": "Overlays",
+  "check.platform_tick.title": "Temporizadores do Windows",
   "check.pagefile.fix": "Deixar o sistema gerenciar",
   "check.pagefile.title": "Arquivo de paginação do Windows",
   "check.preset.fix": "Aplicar o recomendado",

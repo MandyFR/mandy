@@ -90,6 +90,7 @@
   "check.nvprofile.fix": "Raise it",
   "check.nvprofile.title": "Shader memory (NVIDIA)",
   "check.overlays.title": "Overlays",
+  "check.platform_tick.title": "Windows timers",
   "check.pagefile.fix": "Set to System managed",
   "check.pagefile.title": "Windows pagefile",
   "check.preset.fix": "Apply recommended",

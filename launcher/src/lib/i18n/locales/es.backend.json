@@ -68,6 +68,7 @@
   "{ram} GB RAM · {swap} GB swap": "{ram} GB RAM · {swap} GB swap",
   "Microcode {version}": "Microcódigo {version}",
   "This processor is one of Intel's 13th and 14th generation that can become unstable until it is corrected, and a game that closes by itself is a usual sign. The correction is in a BIOS update of the motherboard's or PC's maker.": "Este procesador es uno de los Intel de 13.ª y 14.ª generación que pueden volverse inestables hasta que se corrigen, y un juego que se cierra solo es una señal habitual. La corrección viene en una actualización de la BIOS del fabricante de la placa base o del PC.",
+  "Windows was told to run its timers from a slow clock (useplatformtick, a \"tweak\" some guides give). They fire several milliseconds late then: the sound has gaps, and frames come unevenly. To undo it, open Terminal as administrator, run bcdedit /deletevalue useplatformtick and restart Windows.": "Se le indicó a Windows que use un reloj lento para sus temporizadores (useplatformtick, un «truco» de algunas guías). Entonces saltan con varios milisegundos de retraso: el sonido tiene cortes y los fotogramas llegan de forma irregular. Para deshacerlo, abre Terminal como administrador, ejecuta bcdedit /deletevalue useplatformtick y reinicia Windows.",
   "Two channels (the motherboard's manual says which slots)": "Dos canales (el manual de la placa base dice qué ranuras)",
   "Choose a name of 1 to 40 characters.": "Elige un nombre de 1 a 40 caracteres.",
   "There is already a profile of that name.": "Ya hay un perfil con ese nombre.",

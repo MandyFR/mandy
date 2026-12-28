@@ -90,6 +90,7 @@
   "check.nvprofile.fix": "Erhöhen",
   "check.nvprofile.title": "Shader-Speicher (NVIDIA)",
   "check.overlays.title": "Overlays",
+  "check.platform_tick.title": "Windows-Timer",
   "check.pagefile.fix": "Vom System verwalten lassen",
   "check.pagefile.title": "Windows-Auslagerungsdatei",
   "check.preset.fix": "Empfehlung übernehmen",

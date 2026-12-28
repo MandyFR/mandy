@@ -90,6 +90,7 @@
   "check.nvprofile.fix": "Augmenter",
   "check.nvprofile.title": "Mémoire des shaders (NVIDIA)",
   "check.overlays.title": "Surcouches",
+  "check.platform_tick.title": "Minuteries de Windows",
   "check.pagefile.fix": "Laisser Windows gérer",
   "check.pagefile.title": "Fichier d’échange de Windows",
   "check.preset.fix": "Appliquer la recommandation",
