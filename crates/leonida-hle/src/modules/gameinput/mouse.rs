@@ -712,9 +712,35 @@ struct Bindings {
     accept_vks: Vec<u8>,
     /// Turn the camera as a right stick does: up, left, down, right.
     look: [u8; 4],
+    /// Of the left and right click (Mouse1, Mouse2), those that a line of a control on foot has, but for shooting and
+    /// aiming.
+    clicks: Vec<u8>,
 }
 
 impl Bindings {
+    /// Whether the left or right click `vk` shoots or aims by itself. A control that has it has it alone: another one on
+    /// foot, one of the wheel's at the wheel, or the other of the two.
+    fn click_is_free(&self, vk: u8, driving: bool) -> bool {
+        let other = if vk == 0x01 { self.left_trigger_vk } else { self.right_trigger_vk };
+        let at_the_wheel = || self.handbrake_vk == vk || [&self.horn_vks, &self.radio_vks, &self.headlights_vks].iter().any(|keys| keys.contains(&vk));
+        other != vk && !self.clicks.contains(&vk) && !(driving && at_the_wheel())
+    }
+
+    /// The left click where it shoots on foot by itself, the right one where it aims: not where that is a button of the
+    /// mouse by its line.
+    fn click_of(&self, vk: u8) -> Vec<u8> {
+        let own = if vk == 0x01 { self.right_trigger_vk } else { self.left_trigger_vk };
+        Vec::from_iter((!is_mouse_vk(own) && self.click_is_free(vk, false)).then_some(vk))
+    }
+
+    /// Whether the button of the mouse that shoots is down.
+    fn shoot_click(&self, mb: u32, driving: bool) -> bool {
+        match self.right_trigger_vk {
+            own if is_mouse_vk(own) => bound_vk_held(&[], mb, own),
+            _ => mb & MB_LEFT != 0 && self.click_is_free(0x01, driving),
+        }
+    }
+
     /// Whether the title is given something for the key `vk`.
     fn plays(&self, vk: u8) -> bool {
         self.buttons.iter().any(|&(k, _)| k == vk)
@@ -1241,12 +1267,7 @@ fn build_bindings_on(custom: &HashMap<String, String>, letters: &Letters) -> (Bi
     if *letters == US_LETTERS {
         return (as_they_are, US_LETTERS);
     }
-    let on_foot = CONTROLS.iter().filter(|m| !is_function_key(m.key) && !not_on_foot(m.key));
-    let lines = on_foot.flat_map(|m| std::iter::once(m.key).chain(m.aliases.iter().copied())).chain(ROWLESS.iter().map(|(key, _)| *key));
-    let named: Vec<u8> = lines
-        .filter_map(|line| custom.get(line))
-        .flat_map(|text| text.split(',').filter_map(|name| parse_vk(name.trim())))
-        .collect();
+    let named = keys_named(custom, &lines_on_foot(&[]));
     let defaults = beside(*letters, |letter| used.get() >> at(letter) & 1 != 0, &named);
     let place = |vk: u8| if vk.is_ascii_uppercase() { defaults[at(vk)] } else { vk };
     (bindings_with(custom, letters, &place), defaults)
@@ -1385,6 +1406,8 @@ fn bindings_with(custom: &HashMap<String, String>, letters: &Letters, place: &dy
         chat_vks: optional_keys(&["online_chat", "onlinechat"]),
         accept_vks: optional_keys(&["online_accept", "onlineaccept"]),
         look: b"IJKL".map(place),
+        // (Enter's and Backspace's lines are the menus': a click there takes nothing away.)
+        clicks: keys_named(custom, &lines_on_foot(&["shoot_key", "aim_key", "confirm", "cancel"])).into_iter().filter(|vk| matches!(vk, 0x01 | 0x02)).collect(),
     };
     // The keys these have by themselves give way to what a player's own layout does with them.
     let own = |key: &str, alias: &str| custom.contains_key(key) || custom.contains_key(alias);
@@ -1427,6 +1450,19 @@ fn not_on_foot(control: &str) -> bool {
     control.starts_with("flight")
         || control.starts_with("online")
         || matches!(control, "handbrake" | "horn" | "radio_wheel" | "headlights" | "left_stick_drag" | "right_stick_drag")
+}
+
+/// The lines of the controls on foot, by all their names, without those of `but`.
+fn lines_on_foot(but: &[&str]) -> Vec<&'static str> {
+    let rows = CONTROLS.iter().filter(|m| !is_function_key(m.key) && !not_on_foot(m.key) && !but.contains(&m.key));
+    let names = rows.flat_map(|m| std::iter::once(m.key).chain(m.aliases.iter().copied()));
+    names.chain(ROWLESS.iter().map(|(key, _)| *key).filter(|key| !but.contains(key))).collect()
+}
+
+/// The keys that `lines` of a file name.
+fn keys_named(custom: &HashMap<String, String>, lines: &[&str]) -> Vec<u8> {
+    let texts = lines.iter().filter_map(|line| custom.get(*line));
+    texts.flat_map(|text| text.split(',').filter_map(|name| parse_vk(name.trim()))).collect()
 }
 
 /// Updates `key = value` inside an INI text in place while preserving comments,
@@ -2055,7 +2091,25 @@ pub(crate) fn binding_text(control_key: &str) -> Option<String> {
 
 /// [`binding_text`] for the player to read: the keys as their own keyboard has them. The file keeps its names.
 pub(crate) fn shown_binding(control_key: &str) -> Option<String> {
-    binding_text(control_key).map(|text| as_printed(&text, layout_char))
+    let text = shown_keys(&store().lock().unwrap_or_else(|e| e.into_inner()), control_key)?;
+    Some(as_printed(&text, layout_char))
+}
+
+/// [`binding_text`], and for shooting and aiming the click that does it by itself before the key; `none` for a control
+/// without either.
+fn shown_keys(s: &LiveStore, control_key: &str) -> Option<String> {
+    let click = match control_key {
+        "shoot_key" => s.bindings.click_of(0x01),
+        "aim_key" => s.bindings.click_of(0x02),
+        _ => Vec::new(),
+    };
+    let keys = match keys_text(s, control_key).as_str() {
+        "(unknown)" => return None,
+        "(unbound)" => None,
+        text => Some(text.to_owned()),
+    };
+    let all: Vec<String> = click.into_iter().map(vk_name).chain(keys).collect();
+    Some(if all.is_empty() { "none".to_owned() } else { all.join(", ") })
 }
 
 /// A key text from a settings file checked and written the way the file
@@ -2619,8 +2673,8 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(leonida_core::pad::PadControl, Vec<u8>)
         (C::LeftStick, keys(LEFT_STICK)),
         (C::RightStick, then_mouse(keys(RIGHT_STICK), VK_MBUTTON)),
         // The mouse buttons are the triggers first (`mnk_pad`): aim and shoot.
-        (C::LeftTrigger, then(vec![VK_RBUTTON], &[cfg.left_trigger_vk])),
-        (C::RightTrigger, then(vec![VK_LBUTTON], &[cfg.right_trigger_vk])),
+        (C::LeftTrigger, then(cfg.click_of(VK_RBUTTON), &[cfg.left_trigger_vk])),
+        (C::RightTrigger, then(cfg.click_of(VK_LBUTTON), &[cfg.right_trigger_vk])),
         (C::LeftStickUp, cfg.move_up.clone()),
         (C::LeftStickDown, cfg.move_down.clone()),
         (C::LeftStickLeft, cfg.move_left.clone()),
@@ -3662,6 +3716,16 @@ fn window_message(
     } else {
         false
     };
+    // A control waits for its key in the settings menu: either click is one, and no click of the menu's then.
+    let click = match message {
+        wm::WM_LBUTTONDOWN => 0x01,
+        wm::WM_RBUTTONDOWN => 0x02,
+        _ => 0,
+    };
+    if click != 0 && REBIND_CAPTURING.load(Ordering::Relaxed) && mnk_enabled() {
+        REBIND_MOUSE_VK.store(click, Ordering::Relaxed);
+        return true;
+    }
     // The settings menu's cards style takes the mouse while it is open (not
     // while the title still holds it clipped: the point means nothing then,
     // and the menu's release below comes first).
@@ -3817,7 +3881,7 @@ fn window_message(
             false
         }
         wm::WM_LBUTTONDOWN => {
-            if menu_open || REBIND_CAPTURING.load(Ordering::Relaxed) {
+            if menu_open {
                 return false;
             }
             if !owns_capture(target) {
@@ -4198,7 +4262,7 @@ fn apply_driving_overrides(
     } else {
         *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
         *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
-        if (mb & MB_LEFT) != 0 {
+        if cfg.shoot_click(mb, true) {
             *buttons |= RIGHT_SHOULDER;
         }
     }
@@ -4428,6 +4492,15 @@ fn trigger_for_seat(
     }
 }
 
+/// Both triggers as their keys and the two clicks hold them.
+fn triggers_held(cfg: &Bindings, keys: &[KeyState], mb: u32, driving: bool, flying: bool) -> (f32, f32) {
+    let by_itself = |bit: u32, vk: u8| if cfg.click_is_free(vk, driving) { bit } else { 0 };
+    (
+        trigger_for_seat(keys, mb, cfg.left_trigger_vk, by_itself(MB_RIGHT, 0x02), 0x02, flying, &cfg.flight),
+        trigger_for_seat(keys, mb, cfg.right_trigger_vk, by_itself(MB_LEFT, 0x01), 0x01, flying, &cfg.flight),
+    )
+}
+
 /// Keyboard arrow-style fallback for the right stick (`I/J/K/L`), normalized
 /// to the unit circle. While flying, any of `I/J/K/L` claimed by a pilot-seat
 /// flight bind (e.g. `flight_pitch_down = I`) is excluded so aircraft controls
@@ -4526,10 +4599,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // mouse buttons; the hard LMB/RMB claims only stand while that trigger
     // is not itself bound to a mouse button and, in the pilot's seat, while no
     // flight binding (e.g. `flight_fire = Mouse1`) claims that key or button.
-    let mut left_trigger =
-        trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
-    let mut right_trigger =
-        trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
+    let (mut left_trigger, mut right_trigger) = triggers_held(&cfg, keys, mb, driving, flying);
     let mut left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
     let mut left_x = on_any(&cfg.move_right) - on_any(&cfg.move_left);
     if driving {
@@ -4598,7 +4668,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let weapon_extras = LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0;
     let on_foot = weapon_extras && crate::vehicle::seat() == crate::vehicle::Seat::None;
     let unarmed = if weapon_extras && on_foot { crate::vehicle::is_unarmed() } else { None };
-    apply_lmb_melee(on_foot, wheel_open, mb, LMB_MELEE.load(Ordering::Relaxed), unarmed, &mut buttons);
+    let shoot = if cfg.shoot_click(mb, false) { MB_LEFT } else { 0 };
+    apply_lmb_melee(on_foot, wheel_open, shoot, LMB_MELEE.load(Ordering::Relaxed), unarmed, &mut buttons);
     ARMED_AIMING.store(
         on_foot && !wheel_open && unarmed == Some(false) && left_trigger > 0.5,
         Ordering::Relaxed,
@@ -4952,6 +5023,124 @@ pub(crate) mod tests {
         assert_eq!((ways(&s).as_str(), keys_text(&s, "cover").as_str()), ("W A S D", "Q, Mouse3"));
         assert!(s.has_keyboard(AZERTY_LETTERS));
         assert_eq!((ways(&s).as_str(), s.raw_text.as_str(), s.profile), ("Z Q S D", CLASSIC_FILE, Profile::Classic));
+    }
+
+    fn bound(text: &str) -> Bindings {
+        build_bindings(&parse_ini_text(text))
+    }
+
+    /// What the two clicks do to the triggers (aim, shoot): the left one, then the right one.
+    fn clicks(b: &Bindings, driving: bool, flying: bool) -> [(f32, f32); 2] {
+        [MB_LEFT, MB_RIGHT].map(|mb| triggers_held(b, &[], mb, driving, flying))
+    }
+    const AIMS: (f32, f32) = (1.0, 0.0);
+    const SHOOTS: (f32, f32) = (0.0, 1.0);
+    const NOTHING: (f32, f32) = (0.0, 0.0);
+
+    #[test]
+    fn a_click_that_another_control_has_neither_shoots_nor_aims() {
+        // By themselves: as ever, and with either trigger on a key.
+        for text in ["", "shoot_key = K\naim_key = none\n"] {
+            assert_eq!(clicks(&bound(text), false, false), [SHOOTS, AIMS], "{text}");
+        }
+        for text in ["jump = Mouse1\n", "x = B, Mouse1\n", "melee = Mouse1\n", "walk = Mouse1\n", "focus = Mouse1\n"] {
+            assert_eq!(clicks(&bound(text), false, false), [NOTHING, AIMS], "{text}");
+            assert_eq!(clicks(&bound(text), true, false), [NOTHING, AIMS], "{text}");
+        }
+        assert_eq!(clicks(&bound("cover = Mouse2\n"), false, false), [SHOOTS, NOTHING]);
+        assert_eq!(triggers_held(&bound("jump = Mouse1\n"), &[ks(b'X')], 0, false, false), SHOOTS, "its key still shoots");
+        // A click in the menus' own lines takes nothing away, nor one that does something in a puzzle or the pilot's
+        // seat only.
+        for text in ["confirm = Enter, Mouse1\n", "cancel = Mouse2\n", "right_stick_drag = Mouse2\n", "flight_fire = Mouse1\n"] {
+            assert_eq!(clicks(&bound(text), false, false), [SHOOTS, AIMS], "{text}");
+        }
+        // One of the wheel's is taken at the wheel.
+        for text in ["horn = Mouse1\n", "radio_wheel = Mouse1\n", "headlights = Mouse1\n", "handbrake = Mouse1\n"] {
+            assert_eq!(clicks(&bound(text), false, false), [SHOOTS, AIMS], "{text}");
+            assert_eq!(clicks(&bound(text), true, false), [NOTHING, AIMS], "{text}");
+        }
+    }
+
+    #[test]
+    fn the_two_clicks_change_places() {
+        let swapped = bound("shoot_key = Mouse2\naim_key = Mouse1\nflight_throttle_up = NumAdd\n");
+        for (driving, flying) in [(false, false), (true, false), (false, true)] {
+            assert_eq!(clicks(&swapped, driving, flying), [AIMS, SHOOTS], "driving {driving}, flying {flying}");
+        }
+        // At the wheel the one that shoots fires from the car, and the other one does nothing.
+        let at_the_wheel = |b: &Bindings, mb: u32| {
+            let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, 0.0);
+            apply_driving_overrides(b, &[], mb, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            (buttons, lt, rt)
+        };
+        assert_eq!(at_the_wheel(&swapped, MB_RIGHT), (RIGHT_SHOULDER, 0.0, 0.0));
+        assert_eq!(at_the_wheel(&swapped, MB_LEFT), (0, 0.0, 0.0));
+        assert_eq!(at_the_wheel(&bound("jump = Mouse1\n"), MB_LEFT).0, 0, "a click that melees");
+        assert_eq!(at_the_wheel(&bound(""), MB_LEFT).0, RIGHT_SHOULDER);
+        // In the pilot's seat the lines of the aircraft go first, as ever: there the left click is its throttle.
+        let b = bound("shoot_key = Mouse2\naim_key = Mouse1\n");
+        assert_eq!(clicks(&b, false, true), [NOTHING, NOTHING]);
+        assert_eq!(fly(&b, &[], MB_LEFT), (0, 0.0, 1.0, 0.0, 0.0));
+        // One of the two alone: the right click shoots, and no longer aims.
+        assert_eq!(clicks(&bound("shoot_key = Mouse2\n"), false, false)[1], SHOOTS);
+    }
+
+    #[test]
+    fn unarmed_the_click_that_shoots_melees() {
+        let swapped = bound("shoot_key = Mouse2\naim_key = Mouse1\n");
+        assert_eq!([MB_LEFT, MB_RIGHT].map(|mb| swapped.shoot_click(mb, false)), [false, true]);
+        assert_eq!([MB_LEFT, MB_RIGHT].map(|mb| bound("").shoot_click(mb, false)), [true, false]);
+        assert_eq!([MB_LEFT, MB_RIGHT].map(|mb| bound("jump = Mouse1\n").shoot_click(mb, false)), [false, false]);
+    }
+
+    #[test]
+    fn the_key_caps_show_the_click_that_does_it() {
+        use leonida_core::pad::PadControl as C;
+        let caps = |text: &str| {
+            let all = bound_keys_of(&bound(text));
+            [C::LeftTrigger, C::RightTrigger].map(|c| all.iter().find(|(of, _)| *of == c).expect("a trigger").1.clone())
+        };
+        assert_eq!(caps(""), [vec![0x02, b'Z'], vec![0x01, b'X']]);
+        assert_eq!(caps("shoot_key = Mouse2\naim_key = Mouse1\n"), [vec![0x01], vec![0x02]]);
+        assert_eq!(caps("jump = Mouse1\n"), [vec![0x02, b'Z'], vec![b'X']]);
+    }
+
+    #[test]
+    fn f1_shows_the_clicks_with_the_keys_that_shoot_and_aim() {
+        let shown = |text: &str| {
+            let s = store_of(text, US_LETTERS);
+            ["shoot_key", "aim_key"].map(|key| shown_keys(&s, key).expect("a control"))
+        };
+        assert_eq!(shown(CLASSIC_FILE), ["Mouse1, X", "Mouse2, Z"]);
+        assert_eq!(shown("shoot_key = none\n"), ["Mouse1", "Mouse2, Z"]);
+        assert_eq!(shown("shoot_key = Mouse2\naim_key = Mouse1\n"), ["Mouse2", "Mouse1"]);
+        assert_eq!(shown("jump = Mouse1\nshoot_key = none\n"), ["none", "Mouse2, Z"]);
+        // The other rows, and what a settings file is given, are the keys alone.
+        let s = store_of(CLASSIC_FILE, US_LETTERS);
+        assert_eq!((shown_keys(&s, "jump").as_deref(), keys_text(&s, "shoot_key").as_str()), (Some("B"), "X"));
+        assert_eq!(shown_keys(&s, "interact").as_deref(), Some("none"));
+    }
+
+    /// While F1 waits for a key either click is one; not before, and the menu does not get it as a click too.
+    #[cfg(windows)]
+    #[test]
+    fn a_click_is_a_key_while_one_is_waited_for() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        let hwnd = 0x1003 as windows_sys::Win32::Foundation::HWND;
+        crate::settings::set_menu_open_for_test(true);
+        for (message, vk) in [(wm::WM_LBUTTONDOWN, 0x01), (wm::WM_RBUTTONDOWN, 0x02), (wm::WM_MBUTTONDOWN, 0x04)] {
+            set_capturing_rebind(false);
+            handle_window_message(hwnd, message, 0, 0);
+            assert_eq!(take_rebind_mouse_vk(), None, "{message:#x}: nothing waits");
+            set_capturing_rebind(true);
+            assert!(handle_window_message(hwnd, message, 0, 0), "{message:#x}: taken");
+            assert_eq!(take_rebind_mouse_vk(), Some(vk), "{message:#x}");
+        }
+        set_capturing_rebind(false);
+        assert_eq!(MOUSE_BUTTONS.load(Ordering::Relaxed), 0, "nothing for the title");
     }
 
     /// Windows tells the window: another layout for its keyboard (Win+Space), or the focus back after it changed
@@ -5444,6 +5633,7 @@ pub(crate) mod tests {
             chat_vks: vec![b'Y'],
             accept_vks: vec![b'U'],
             look: *b"IJKL",
+            clicks: Vec::new(),
         }
     }
 

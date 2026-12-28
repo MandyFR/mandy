@@ -99,6 +99,19 @@ pub(super) struct Rebind {
     wait_release: Option<Instant>,
     /// Shift, Ctrl or Alt held alone: bound when let go.
     modifier: Option<u8>,
+    /// When it was asked for.
+    since: Instant,
+}
+
+/// The second press of a double click comes no later than this.
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+
+impl Rebind {
+    /// Whether the button `vk` of the mouse, pressed `now`, is the key: not the left one while it can be the second press
+    /// of a double click on the row.
+    fn takes(&self, vk: u8, now: Instant) -> bool {
+        vk != 0x01 || now.saturating_duration_since(self.since) > DOUBLE_CLICK
+    }
 }
 
 #[derive(Default)]
@@ -573,12 +586,13 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             }
             return true;
         }
-        // A side or middle mouse button, an ordinary key, or Shift, Ctrl or
+        // A mouse button, an ordinary key, or Shift, Ctrl or
         // Alt alone once let go (held, it can be the start of Alt+Tab).
         let is_modifier = |vk: u8| matches!(vk, 0x10..=0x12 | 0xA0..=0xA5);
         // The Windows keys are the system's.
         let is_windows = |vk: u8| matches!(vk, 0x5B | 0x5C);
         let key_vk = mouse::take_rebind_mouse_vk()
+            .filter(|&vk| rb.takes(vk, now))
             .or_else(|| {
                 raw_vks
                     .iter()
@@ -769,6 +783,7 @@ pub(super) fn start_rebind(s: &mut State, control: usize) {
         control,
         wait_release: Some(Instant::now() + SWALLOW_MAX),
         modifier: None,
+        since: Instant::now(),
     });
     s.menu.note = Some(leonida_core::i18n::format("look.key.press", &[&super::look::back_key(s)]));
 }
@@ -1163,6 +1178,21 @@ mod dialog_cap_tests {
             assert!(!s.menu.open, "a held key opened the menu: {action:#x}");
             assert!(s.menu.dialog_release.is_none());
         }
+    }
+
+    /// The left click is a key like another one while a key is waited for, but not the one that asked for it, nor the
+    /// second of a double click on the row.
+    #[test]
+    fn the_click_that_asks_for_a_key_is_not_that_key() {
+        let mut rb = Rebind { control: 0, wait_release: None, modifier: None, since: Instant::now() };
+        let at = |ms: u64| rb.since + Duration::from_millis(ms);
+        assert!(!rb.takes(0x01, at(150)), "the second of a double click");
+        assert!(rb.takes(0x01, at(600)));
+        for vk in [0x02, 0x04, 0x05, b'W'] {
+            assert!(rb.takes(vk, at(10)), "{vk:#x}");
+        }
+        rb.since = Instant::now();
+        assert!(!rb.takes(0x01, rb.since));
     }
 
     /// While Windows asks the player for the shader heap (as long as they like, its window perhaps behind the game's), the

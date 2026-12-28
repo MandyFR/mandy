@@ -179,7 +179,7 @@
         "look.key.none": "無",
         "look.key.online_chat": "在聊天中輸入（連線）",
         "look.key.online_accept": "接受別人送的東西（連線）",
-        "look.key.press": "請按一個按鍵或滑鼠側鍵。{0} 取消，Del 清除按鍵。",
+        "look.key.press": "請按一個按鍵或滑鼠按鍵。{0} 取消，Del 清除按鍵。",
         "look.key.radio_wheel": "電台",
         "look.key.reload": "蹲下、返回（B）",
         "look.key.right_stick_drag": "滑鼠控制右搖桿（按住）",
