@@ -276,13 +276,19 @@ pub fn last_mods(config: &Config) -> Vec<String> {
     log.map_or_else(Vec::new, |log| mods(&String::from_utf8_lossy(&log)))
 }
 
-/// The end of its log, for the Console and a report: what leonida.exe says of it is a few lines alone.
-pub fn log_end(config: &Config, lines: usize) -> Vec<String> {
+/// Its log for the Console and a report, for what leonida.exe says of it is a few lines alone: the first `first` lines, with the card and the
+/// settings, and the last `lines`.
+pub fn log_ends(config: &Config, first: usize, lines: usize) -> Vec<String> {
     let Some(path) = folder(config).map(|folder| folder.join("logs/native.log")) else { return Vec::new() };
     let Ok(bytes) = fs::read(path) else { return Vec::new() };
     let text = String::from_utf8_lossy(&bytes);
     let all: Vec<&str> = text.lines().collect();
-    all[all.len().saturating_sub(lines)..].iter().map(|line| (*line).to_owned()).collect()
+    if all.len() <= first + lines {
+        return all.into_iter().map(str::to_owned).collect();
+    }
+    let between = format!("[{} lines left out]", all.len() - first - lines);
+    let (begins, ends) = (&all[..first], &all[all.len() - lines..]);
+    begins.iter().copied().chain([between.as_str()]).chain(ends.iter().copied()).map(str::to_owned).collect()
 }
 
 #[cfg(test)]
@@ -466,11 +472,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         config.paths.cache_dir = dir.path().to_owned();
-        assert!(log_end(&config, 2).is_empty());
+        assert!(log_ends(&config, 0, 2).is_empty());
         let logs = dir.path().join("native/logs");
         fs::create_dir_all(&logs).unwrap();
         fs::write(logs.join("native.log"), "one\ntwo\nthree\n").unwrap();
-        assert_eq!(log_end(&config, 2), ["two", "three"]);
-        assert_eq!(log_end(&config, 20).len(), 3);
+        assert_eq!(log_ends(&config, 0, 2), ["[1 lines left out]", "two", "three"]);
+        assert_eq!(log_ends(&config, 1, 1), ["one", "[1 lines left out]", "three"]);
+        assert_eq!(log_ends(&config, 1, 2), ["one", "two", "three"]);
+        assert_eq!(log_ends(&config, 5, 20).len(), 3);
     }
 }
