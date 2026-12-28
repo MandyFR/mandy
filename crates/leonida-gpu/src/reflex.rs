@@ -1364,7 +1364,9 @@ mod tests {
             // SAFETY: the structure `tell` made.
             let mode = unsafe { &*mode };
             SEEN.lock().unwrap().push((mode.low_latency, mode.boost));
-            assert_eq!((mode.minimum_interval_us, mode.use_markers), (0, 1));
+            // (With the mode on it is the cap's, which another test's frames may have set.)
+            assert!(mode.low_latency != 0 || mode.minimum_interval_us == 0);
+            assert_eq!(mode.use_markers, 1);
             0
         }
         unsafe extern "C" fn sleep(_: *mut std::ffi::c_void) -> i32 {
