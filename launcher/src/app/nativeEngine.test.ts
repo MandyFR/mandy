@@ -55,6 +55,12 @@ describe('the choice of the engine on PLAY', () => {
     expect(screen.queryByTestId('engine-choice')).toBeNull()
   })
 
+  test('is not there while Windows holds one of its files, and the page says what to do', async () => {
+    await start('native-held')
+    expect(await screen.findByTestId('native-held')).toHaveTextContent('restart the launcher')
+    expect(screen.queryByTestId('native-gone')).toBeNull()
+  })
+
   test('is the usual engine first; the native one asks, with what it lacks, its cost and where the saves are', async () => {
     const user = userEvent.setup()
     await start('native-offered')

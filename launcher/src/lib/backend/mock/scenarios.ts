@@ -79,6 +79,7 @@ export const SCENARIO_NAMES = [
   'native-offered',
   'native-left-out',
   'native-gone',
+  'native-held',
   'native-first',
   'native-shaders',
   'native-ready',
@@ -830,6 +831,7 @@ export const scenarios: Record<ScenarioName, Scenario> = {
   'native-offered': scenario({ nativeEngine: withNative }),
   'native-left-out': scenario({ nativeEngine: { ...noNative, leftOut: true } }),
   'native-gone': scenario({ nativeEngine: { ...noNative, gone: true } }),
+  'native-held': scenario({ nativeEngine: { ...noNative, gone: true, held: true } }),
   'native-first': natively({ prepareState: 'not_prepared', nativeEngine: withNative }),
   'native-shaders': natively({
     prepareState: 'not_prepared',

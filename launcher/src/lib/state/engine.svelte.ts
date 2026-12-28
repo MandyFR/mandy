@@ -41,9 +41,14 @@ export class EngineStore {
     return this.#known?.there === false && this.#known.leftOut === true
   }
 
+  /** A newer one waits for its place: Windows refused a file, and the next start of the launcher tries again. */
+  get held(): boolean {
+    return this.#known?.there === false && !this.leftOut && this.#known.held === true
+  }
+
   /** It was here, and its program went after that. */
   get gone(): boolean {
-    return this.#known?.there === false && !this.leftOut && this.#known.gone === true
+    return this.#known?.there === false && !this.leftOut && !this.held && this.#known.gone === true
   }
 
   /** The bytes it made on this PC. */
