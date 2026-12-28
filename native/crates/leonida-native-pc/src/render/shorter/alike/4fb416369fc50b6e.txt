@@ -1,0 +1,49 @@
+# The pieces of objects that are drawn many at a time: 64 groups with a list each, of which some have none.
+rounds 16
+dispatch 64 1 1
+root 1 0 0
+root 1 1 0x04000014        # 20 bytes from one count to the next; the lamp of the view stands far away
+# A camera at the middle that looks along z, 60 degrees or so, the depth turned round.
+b128 = 0.0
+b128 @0 = 1.0 0.0 0.0 0.0  0.0 1.0 0.0 0.0  0.0 0.0 1.0 0.0  0.1 -0.2 0.3 0.0
+b128 @16 = 1.0 0.0 0.0 0.0  0.0 1.7 0.0 0.0  0.0 0.0 0.0 1.0  0.0 0.0 0.1 0.0
+b128 @40 = 0.3 0.8 0.52
+b128 @52 = 3.0 -2.0 1.5 0x00010000
+b128 @88 = 1.0 0.0 0.0 0.0  0.0 1.7 0.0 0.0  0.0 0.0 0.0 1.0  0.1 -0.34 0.1 0.3
+t128 @17 = 1280.0 720.0
+# Batches: mesh and tests, objects and list, place, first piece and name.
+s0 @0+4 one 300 301 301 302 5000
+s0 @0+4 bits 21 11 u 0 15
+s0 @1+4 one 200 200 200 0x2000c8 0x2000c8 700
+s0 @1+4 bits 22 10 seq 0 1
+s0 @2+4 u 0 400
+s0 @3+4 one 0 0 64 128
+s0 @3+4 bits 16 16 u 0 65535
+s2 @0+4 seq 0 4
+s2 @20 = 0xffffffff
+s2 @60 = 0xffffffff
+size s1 1024 512
+mips s1 6
+one s1
+s1 log 0.0006 0.02
+sorted u1
+u1 = 0x77777777
+kind h200 raw
+size h200 32768
+h200 f -0.06 0.06
+h200 @3+4 f -20 60
+kind h300 raw
+h300 u 0 0xffffffff
+h300 @0 = 150 0 0
+h300 @3+4 bits 16 16 u 0x3c00 0x5400
+h300 @5+4 bits 28 4 u 0 3
+h300 @6+16 = 0
+kind h301 raw
+h301 u 0 0xffffffff
+h301 @0 = 64
+h301 @3+4 bits 16 16 u 0x3c00 0x5400
+h301 @5+4 bits 28 4 u 0 1
+kind h302 raw
+h302 u 0 0xffffffff
+h302 @0 = 0
+edges h200 s1 b128 h300 h301

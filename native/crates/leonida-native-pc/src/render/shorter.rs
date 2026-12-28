@@ -141,6 +141,9 @@ fn on(nvidia: bool, off: &Off, hash: u64, stage: Stage, bindings: &[u8], code: &
 }
 
 #[cfg(test)]
+mod alike;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

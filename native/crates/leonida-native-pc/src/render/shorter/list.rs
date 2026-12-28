@@ -14,6 +14,7 @@ shorter! {
     (0x3e28_ebd6_128b_d351, Compute, 0x6177_53e0_3531_6a00, false, "3e28ebd6128bd351.compute", "cs_6_6", "3e28ebd6128bd351.compute.hlsl", []),
     (0x422b_8982_321f_5205, Compute, 0x1de9_6808_6fdc_61b2, true, "422b8982321f5205.compute", "cs_6_6", "422b8982321f5205.compute.hlsl", []),
     (0x4e65_e428_0be4_7b4b, Compute, 0xf2fe_557e_a661_5a35, false, "4e65e4280be47b4b.compute", "cs_6_6", "4e65e4280be47b4b.compute.hlsl", []),
+    (0x4fb4_1636_9fc5_0b6e, Compute, 0x6ab0_be41_3688_6200, false, "4fb416369fc50b6e.compute", "cs_6_6", "4fb416369fc50b6e.compute.hlsl", []),
     (0x565c_c0b3_8920_b229, Compute, 0x66cb_2d3c_e8e8_2c2e, false, "565cc0b38920b229.compute", "cs_6_6", "565cc0b38920b229.compute.hlsl", []),
     (0x5c62_24a6_bc3a_4066, Compute, 0x26d9_d6d9_3414_a1d9, false, "5c6224a6bc3a4066.compute", "cs_6_6", "5c6224a6bc3a4066.compute.hlsl", []),
     (0x5cde_73a5_84c9_955a, Mesh, 0x796b_de05_973f_e1f7, false, "5cde73a584c9955a.mesh", "ms_6_6", "5cde73a584c9955a.mesh.hlsl", []),
