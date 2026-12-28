@@ -56,7 +56,6 @@ fn sum(v: __m256i) -> i32 {
 ///
 /// # Safety
 /// As the title calls its own.
-#[expect(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2,fma,bmi1,bmi2")]
 pub(crate) unsafe extern "win64" fn at_time(
     count: i32,
