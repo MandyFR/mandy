@@ -214,12 +214,13 @@ function notStarted(run: Failed): string | null {
   return /^Starting leonida\.exe: (.+?)\.? \(os error \d+\)$/s.exec(run.message)?.[1] ?? null
 }
 
-/** The game never opened: its start was refused, the card cannot run it, or it gave up before it played. */
+/** The game never opened: its start was refused, the card or the processor cannot run it, or it gave up before it played. */
 export function neverOpened(run: Failed, reachedPlaying: boolean): boolean {
   return (
     run.refused === true ||
     notStarted(run) !== null ||
     run.reason === 'unsupported_gpu' ||
+    run.reason === 'old_processor' ||
     (run.said !== undefined && !reachedPlaying)
   )
 }

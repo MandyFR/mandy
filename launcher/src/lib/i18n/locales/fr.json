@@ -149,6 +149,7 @@
   "play.notice.in_driver": "Le jeu a planté dans le pilote de la carte graphique ({module}, 0xC0000005). Une autre version du pilote peut suffire : une plus récente, ou celle d’avant si tu viens de le mettre à jour. Si ça continue, envoie un rapport.",
   "crash.no_memory": "Windows n’avait plus de mémoire à donner, alors le jeu s’est fermé. Le fichier d’échange est désactivé ou trop petit. Dans Configuration PC, à la ligne Fichier d’échange de Windows, clique sur « Laisser Windows gérer », puis redémarre Windows.",
   "crash.not_responding": "Windows a fermé le jeu parce qu’il ne répondait plus (0xCFFFFFFF). Le plus souvent, des shaders n’étaient pas prêts : « Compiler sans jouer » les prépare avant de jouer.",
+  "crash.old_processor": "Ce processeur ne peut pas faire tourner le jeu : il n’a pas l’AVX2. Les Intel Core l’ont depuis 2013 (4e génération), AMD depuis Ryzen. Aucun réglage n’y change rien.",
   "crash.other": "Le jeu s’est fermé avec une erreur.",
   "crash.prepare.access_violation": "La préparation des shaders a planté (0xC0000005). Appuie de nouveau sur JOUER : les shaders terminés sont conservés.",
   "crash.unsupported_gpu": "Cette carte graphique ne gère pas le ray tracing matériel.",
