@@ -47,17 +47,24 @@ unsafe fn asked<T: Default>(device: &ID3D12Device, group: D3D12_FEATURE) -> T {
 pub(super) enum Radeon {
     /// The RX 6000 cards, and those inside a processor of that time.
     Rdna2,
-    /// The RX 7000 cards for sure.
+    /// The RX 7000 cards, and those inside a processor that go with them ([`goes_with_rx_7000`]).
     Rdna3,
     /// Every other.
     Later,
+}
+
+/// Whether a card inside a processor counts as an RX 7000, by its number: the Radeon 740M to 780M, and those of the half step after, the 840M to 890M and
+/// the 8000S. They have the same driver paths, and what is spared the RX 7000 cards there (origin: NOTICE.md). `LEONIDA_NATIVE_INSIDE_AS_RX7000=0`: no.
+fn goes_with_rx_7000(device: u32, asked: Option<&str>) -> bool {
+    asked.map(str::trim) != Some("0") && matches!(device, 0x15bf | 0x15c8 | 0x164f | 0x1900 | 0x1901 | 0x150e | 0x1586 | 0x1114 | 0x1902)
 }
 
 impl Radeon {
     /// By a card's maker and number. (`leonida_native_pack`'s `is_rdna2` has the same numbers.)
     fn of(vendor: u32, device: u32) -> Option<Radeon> {
         (vendor == 0x1002).then_some(match device {
-            0x744c | 0x747e | 0x73f0 | 0x7480 | 0x7483 | 0x7499 | 0x749f => Radeon::Rdna3,
+            0x7440..=0x749f | 0x73f0 => Radeon::Rdna3,
+            _ if goes_with_rx_7000(device, std::env::var("LEONIDA_NATIVE_INSIDE_AS_RX7000").ok().as_deref()) => Radeon::Rdna3,
             0x73a0..=0x73ff | 0x7420..=0x743f | 0x163f | 0x1435 | 0x1681 | 0x164e | 0x13c0 | 0x1506 => Radeon::Rdna2,
             _ => Radeon::Later,
         })
@@ -666,8 +673,12 @@ mod tests {
     fn amds_cards_are_told_apart() {
         let of = |device| Radeon::of(0x1002, device);
         assert_eq!([0x73df, 0x73ff, 0x73ef].map(of), [Some(Radeon::Rdna2); 3]);
-        assert_eq!([0x744c, 0x73f0].map(of), [Some(Radeon::Rdna3); 2]);
-        assert_eq!([0x7550, 0x7590, 0x15bf].map(of), [Some(Radeon::Later); 3]);
+        assert_eq!([0x744c, 0x73f0, 0x7470, 0x7499].map(of), [Some(Radeon::Rdna3); 4]);
+        assert_eq!([0x7550, 0x7590, 0x74a1].map(of), [Some(Radeon::Later); 3]);
+        // Inside a processor: a 780M, an 890M, an 8060S; then the Steam Deck's, a 680M and a Ryzen 7000's.
+        assert_eq!([0x15bf, 0x150e, 0x1586].map(of), [Some(Radeon::Rdna3); 3]);
+        assert_eq!([0x163f, 0x1681, 0x164e].map(of), [Some(Radeon::Rdna2); 3]);
+        assert!(goes_with_rx_7000(0x15bf, Some("x")) && !goes_with_rx_7000(0x15bf, Some(" 0 ")) && !goes_with_rx_7000(0x7550, None));
         assert_eq!(Radeon::of(0x10de, 0x73df), None);
     }
 
