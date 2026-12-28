@@ -119,6 +119,10 @@ struct State {
     covered: u64,
     microseconds: u64,
     whys: BTreeMap<String, u64>,
+    /// The engine's objects the window showed last: the picture, and what lies over it.
+    last: [usize; 2],
+    /// Those the engine draws into in turn get one texture ([`Textures::share`]).
+    shares: bool,
 }
 
 impl Screen {
@@ -155,6 +159,8 @@ impl Screen {
             covered: 0,
             microseconds: 0,
             whys: BTreeMap::new(),
+            last: [0; 2],
+            shares: !cfg!(test) && super::card::small() && super::stays_on("LEONIDA_NATIVE_SHOWN_IN_ONE"),
         }))))
     }
 
@@ -172,6 +178,8 @@ impl Screen {
         // SAFETY: the caller's.
         let done = s.show(unsafe { std::slice::from_raw_parts(first, count as usize) });
         s.has_pacer(&self.0);
+        // SAFETY: as above.
+        s.last_shown(unsafe { std::slice::from_raw_parts(first, count as usize) }, done.is_ok());
         s.microseconds += began.elapsed().as_micros() as u64;
         slow::spent(On::Screen, began.elapsed());
         if let Err(why) = done {
@@ -229,12 +237,33 @@ fn shown_as(format: u32) -> Option<DXGI_FORMAT> {
     })
 }
 
+/// Which is the picture: the one for a bright screen, if there is one (it comes second then); else the first.
+fn under(planes: &[Plane]) -> usize {
+    planes.iter().position(|p| p.colours == BRIGHT).unwrap_or(0)
+}
+
 impl State {
+    /// These were shown: the picture, and what lies over it. The engine draws into two of each in turn; from here on one texture is enough for them.
+    fn last_shown(&mut self, planes: &[Plane], done: bool) {
+        if !self.shares {
+            return;
+        }
+        let under = under(planes);
+        // SAFETY: the engine's array of as many resources.
+        let object = |p: &Plane| if p.count == 0 || p.resources.is_null() { 0 } else { unsafe { get::<usize>(p.resources as usize) } };
+        let over = planes.iter().enumerate().find(|&(i, _)| i != under).map_or(0, |(_, p)| object(p));
+        let now = [object(&planes[under]), over];
+        for (before, now) in std::mem::replace(&mut self.last, now).into_iter().zip(now) {
+            if done && before != 0 && now != 0 && before != now {
+                self.textures.share(before, now);
+            }
+        }
+    }
+
     fn show(&mut self, planes: &[Plane]) -> Result<(), String> {
         let frame = frames::so_far() + 1;
         let turn = self.turn.clone();
-        // The picture is the one for a bright screen, if there is one (it comes second then); else the first.
-        let under = planes.iter().position(|p| p.colours == BRIGHT).unwrap_or(0);
+        let under = under(planes);
         let texture = |p: &Plane| -> Result<(Arc<Tex>, DXGI_FORMAT), String> {
             if p.count == 0 || p.resources.is_null() {
                 return Err("a present without a picture".into());

@@ -24,6 +24,7 @@ pub(super) const OLD_PICTURE: u32 = 1200;
 const EVERY: u32 = 600;
 /// Written lately: within so many.
 const LATELY: u32 = 600;
+const JUST_NOW: u32 = 30;
 /// A size so many were written in lately is one of the frame's pictures, from this width on; what is square is as a rule a map of shadows or of the world.
 const PICTURES: usize = 8;
 const WIDE: u64 = 640;
@@ -35,6 +36,16 @@ static NOW: AtomicU32 = AtomicU32::new(0);
 pub(super) fn frame() -> Option<u32> {
     let now = NOW.fetch_add(1, Relaxed) + 1;
     now.is_multiple_of(EVERY).then_some(now)
+}
+
+/// The number of the frame.
+pub(super) fn now() -> u32 {
+    NOW.load(Relaxed)
+}
+
+/// The world is being drawn: so many pictures as wide as a frame's were written just now. (While a menu stands before it, nothing says who is still read.)
+pub(super) fn drawing(all: impl Iterator<Item = ([u64; 2], u32)>, now: u32) -> bool {
+    all.filter(|(size, last)| size[0] >= WIDE && size[0] != size[1] && now.saturating_sub(*last) < JUST_NOW).take(PICTURES).count() == PICTURES
 }
 
 /// A size as the one it is counted with: the second set of pictures is rounded up to 32, 3840x2176 beside a frame of 3840x2160.
@@ -117,7 +128,7 @@ pub(super) fn over_with(all: &[Lies], now: u32) -> Vec<bool> {
 }
 
 /// These count least when the card has not enough for everybody, or as much as others that are drawn into.
-pub(super) fn count(these: &[&ID3D12Resource], least: bool) {
+pub(super) fn count(these: &[ID3D12Resource], least: bool) {
     let Some(one) = these.first() else { return };
     let how = vec![if least { D3D12_RESIDENCY_PRIORITY_MINIMUM } else { D3D12_RESIDENCY_PRIORITY_HIGH }; these.len()];
     let all: Vec<Option<ID3D12Pageable>> = these.iter().map(|r| r.cast().ok()).collect();
