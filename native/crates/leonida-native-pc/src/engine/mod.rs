@@ -49,6 +49,7 @@ mod sooner;
 mod tables;
 mod textures;
 pub mod threads;
+mod unheld;
 mod uploads;
 pub mod view_angle;
 pub(crate) mod waits;
@@ -162,6 +163,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         uploads::install(base)?;
         object_room::install(base)?;
         shared_shader::install(base)?;
+        unheld::install(base, hooks);
     }
     cutscene_bars::install(base);
     // SAFETY: by contract.
