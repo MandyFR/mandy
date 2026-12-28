@@ -1990,8 +1990,9 @@ impl Runner {
             let mut result = runner.run(first, &config, &root, &base_dir, diagnostic, &mut output);
             if output.status.native {
                 // leonida.exe hands on a few lines of it alone: the Console and a report have the rest from here.
+                const FIRST: usize = 150;
                 const LINES: usize = 400;
-                let end = native_engine::log_end(&config, LINES);
+                let end = native_engine::log_ends(&config, FIRST, LINES);
                 output.lines(&end.into_iter().map(|text| Line { source: "native", text }).collect::<Vec<_>>());
                 if let Ok(report) = &mut result {
                     report.mods.extend(native_engine::last_mods(&config).into_iter().take(5).map(|name| name.chars().take(40).collect::<String>()));
