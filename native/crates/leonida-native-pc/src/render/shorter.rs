@@ -10,7 +10,8 @@
 //! A pack of another kind of card, one made by another version, or a program of ours in the pack therefore keeps what it has. A driver that refuses
 //! one gets the pack's ([`super::pack::Pack::own`]).
 //!
-//! Off until they were looked at in the game: `LEONIDA_NATIVE_SHORTER=1` turns them on, `=<hash>[,...]` all but those named.
+//! On with NVIDIA's cards, where water, fog and the lights of the night were compared in the game (RTX 4060: the same pictures, no gain above the noise).
+//! With other cards they are off until they were looked at there. `LEONIDA_NATIVE_SHORTER=0` turns them off, `=1` on, `=<hash>[,...]` all but those named.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -54,9 +55,11 @@ enum Off {
 }
 
 impl Off {
-    fn read(value: Option<&str>) -> Self {
+    /// `nvidia`: what it is where nothing is said.
+    fn read(value: Option<&str>, nvidia: bool) -> Self {
         match value.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
             "1" | "on" | "true" | "yes" => Self::None,
+            "" if nvidia => Self::None,
             "" | "0" | "off" | "false" | "no" => Self::All,
             named => Self::Some(named.split(',').filter_map(|n| u64::from_str_radix(n.trim().trim_start_matches("0x"), 16).ok()).collect()),
         }
@@ -74,7 +77,7 @@ impl Off {
 fn off() -> &'static Off {
     static OFF: OnceLock<Off> = OnceLock::new();
     OFF.get_or_init(|| {
-        let off = Off::read(std::env::var("LEONIDA_NATIVE_SHORTER").ok().as_deref());
+        let off = Off::read(std::env::var("LEONIDA_NATIVE_SHORTER").ok().as_deref(), ON_NVIDIA.load(Relaxed));
         if off != Off::All {
             tracing::info!(but = ?off, "PC renderer: programs of the game in a shorter form (LEONIDA_NATIVE_SHORTER)");
         }
@@ -160,9 +163,14 @@ mod tests {
 
     #[test]
     fn the_switch_takes_words_and_programs() {
-        assert_eq!([Some("1"), Some(" ON ")].map(Off::read), [Off::None, Off::None]);
-        assert_eq!([None, Some(""), Some("0"), Some("off")].map(Off::read), [Off::All, Off::All, Off::All, Off::All]);
-        let named = Off::read(Some("5c6224a6bc3a4066, 0x9e67b86ced357358"));
+        for nvidia in [false, true] {
+            assert_eq!([Some("1"), Some(" ON ")].map(|v| Off::read(v, nvidia)), [Off::None, Off::None]);
+            assert_eq!([Some("0"), Some("off")].map(|v| Off::read(v, nvidia)), [Off::All, Off::All]);
+        }
+        // Where nothing is said it goes by the card.
+        assert_eq!([None, Some("")].map(|v| Off::read(v, true)), [Off::None, Off::None]);
+        assert_eq!([None, Some("")].map(|v| Off::read(v, false)), [Off::All, Off::All]);
+        let named = Off::read(Some("5c6224a6bc3a4066, 0x9e67b86ced357358"), false);
         assert!(named.has(0x5c62_24a6_bc3a_4066) && named.has(0x9e67_b86c_ed35_7358) && !named.has(1));
     }
 
@@ -172,8 +180,8 @@ mod tests {
     fn all_stand_in_a_real_pack() {
         let pack = super::super::pack::Pack::open(&super::super::pack::tests::real()).unwrap();
         ON_NVIDIA.store(true, Relaxed);
-        // (`LEONIDA_NATIVE_SHORTER=1` has to be set: it is read once.)
-        assert_eq!(*off(), Off::None, "LEONIDA_NATIVE_SHORTER=1 is wanted");
+        // (It is read once: another test may have asked before the card was said.)
+        assert_eq!(*off(), Off::None, "to be run alone, or with LEONIDA_NATIVE_SHORTER=1");
         let runs = |s: &&Shorter| pack.program(s.hash, s.stage).is_ok_and(|p| *p.code == *s.code);
         let not: Vec<_> = ALL.iter().filter(|s| !runs(s)).map(|s| format!("{:016x} {:?}", s.hash, s.stage)).collect();
         assert!(not.is_empty(), "{} of {} do not run: {not:?}", not.len(), ALL.len());
