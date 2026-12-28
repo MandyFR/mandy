@@ -2258,7 +2258,7 @@ mod tests {
     /// by a restore list is not reused.
     #[test]
     fn a_snapshot_block_lives_until_its_copy_list_is_through() {
-        let Some(gpu) = Gpu::get() else { return };
+        let Some(gpu) = Gpu::alone() else { return };
         let card = Card::new(&gpu.device).expect("a card");
         card.snapshot_set_limit(64 << 20);
         let mut worker = Worker::default();
@@ -2415,7 +2415,7 @@ mod tests {
     /// While the card is behind, what comes waits for the next list and goes in it together; the order stays, and nothing is lost.
     #[test]
     fn a_card_that_is_behind_gets_few_lists_with_much_in_them() {
-        let Some(gpu) = Gpu::get() else { return };
+        let Some(gpu) = Gpu::alone() else { return };
         let card = Card::new(&gpu.device).expect("a card");
         let mut worker = Worker::default();
         // SAFETY: a plain creation.
@@ -2523,7 +2523,7 @@ mod tests {
     /// One somebody stands still for goes before the rest, behind what it builds on; everything else keeps its order, and shows what it should.
     #[test]
     fn who_is_waited_for_goes_first_with_what_he_builds_on() {
-        let Some(gpu) = Gpu::get() else { return };
+        let Some(gpu) = Gpu::alone() else { return };
         let card = Card::new(&gpu.device).expect("a card");
         let mut worker = Worker::default();
         // SAFETY: a plain creation.

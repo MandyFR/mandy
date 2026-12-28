@@ -531,10 +531,12 @@ mod tests {
     }
 
     #[test]
-    fn what_the_driver_learnt_may_be_thrown_away() {
+    fn what_the_driver_learnt_may_be_thrown_away_or_be_enough() {
         let Some(gpu) = Gpu::get() else { return };
         // (Without Windows' developer mode. To keep it from learning at all would take that.)
-        assert_eq!(learnt_nothing(&gpu.device), Ok(()));
+        for what in [Learnt::Nothing, Learnt::Enough] {
+            assert_eq!(learnt(&gpu.device, what), Ok(()), "{what:?}");
+        }
     }
 
     #[test]

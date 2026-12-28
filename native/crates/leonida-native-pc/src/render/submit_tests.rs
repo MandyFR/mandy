@@ -244,7 +244,7 @@ fn a_word_nobody_says_comes_behind_the_frames_data() {
 #[test]
 fn a_word_nobody_says_that_goes_on_is_not_heard_ahead_of_its_data() {
     const FRAMES: u64 = 3 << 34;
-    let Some(gpu) = Gpu::get() else { return };
+    let Some(gpu) = Gpu::alone() else { return };
     let mut space = super::super::space::Space::by_copies(&gpu.device).expect("the space");
     space.frames_on_card = true;
     let own = space.arena(FRAMES, 64 << 16, 1 << 16, 1 << 16).expect("the arena") as u64;

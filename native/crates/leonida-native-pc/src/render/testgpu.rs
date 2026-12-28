@@ -7,6 +7,59 @@ use windows::core::Interface;
 pub(crate) struct Gpu {
     pub(crate) device: ID3D12Device,
     pub(crate) queue: ID3D12CommandQueue,
+    /// Declared last: the next ones come once the device was let go of.
+    pub(crate) turn: Turn,
+}
+
+/// How many tests have the card now, or `ALONE`.
+static HAVE: (std::sync::Mutex<u32>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+const ALONE: u32 = u32::MAX;
+
+/// A test's turn on the card: beside others, or alone ([`Gpu::alone`]).
+pub(crate) struct Turn(u32);
+
+impl Turn {
+    /// For a device that is no card.
+    pub(crate) const NONE: Turn = Turn(0);
+
+    fn take(alone: bool) -> Turn {
+        // Who has it already may take it again beside others, so these wait for one that is alone and not for one that would like to be.
+        let mut have = HAVE.1.wait_while(HAVE.0.lock().unwrap_or_else(|e| e.into_inner()), |have| if alone { *have > 0 } else { *have == ALONE }).unwrap_or_else(|e| e.into_inner());
+        *have = if alone { ALONE } else { *have + 1 };
+        Turn(if alone { ALONE } else { 1 })
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            *HAVE.0.lock().unwrap_or_else(|e| e.into_inner()) -= self.0;
+            HAVE.1.notify_all();
+        }
+    }
+}
+
+#[test]
+fn who_has_the_card_alone_has_it_alone() {
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    let (now, most) = (AtomicU32::new(0), AtomicU32::new(0));
+    std::thread::scope(|s| {
+        for i in 0..12 {
+            let (now, most) = (&now, &most);
+            s.spawn(move || {
+                let alone = i % 3 == 0;
+                let _turn = Turn::take(alone);
+                let _again = (!alone).then(|| Turn::take(false));
+                let others = now.fetch_add(1, SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                if alone {
+                    assert_eq!((others, now.load(SeqCst)), (0, 1));
+                }
+                most.fetch_max(now.fetch_sub(1, SeqCst), SeqCst);
+            });
+        }
+    });
+    assert_eq!(now.load(SeqCst), 0);
 }
 
 pub(crate) fn committed(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> ID3D12Resource {
@@ -55,6 +108,18 @@ impl Drop for Gpu {
 impl Gpu {
     /// `None` without a card, or where it may not be used (the test passes by).
     pub(crate) fn get() -> Option<Gpu> {
+        Gpu::with(false)
+    }
+
+    /// The same for a test that has the card wait until the test says so, and with nobody beside it: what others hand in stands in the card's line then, and
+    /// where Windows moves memory for them it waits for that line with the driver's lock held. The test that would let the card go on waits for that lock:
+    /// all stood still, once in some twenty runs.
+    pub(crate) fn alone() -> Option<Gpu> {
+        Gpu::with(true)
+    }
+
+    fn with(alone: bool) -> Option<Gpu> {
+        let turn = Turn::take(alone);
         // SAFETY: plain creations.
         unsafe {
             if std::env::var("LEONIDA_NATIVE_D3D_DEBUG").is_ok_and(|v| v == "1") {
@@ -69,7 +134,7 @@ impl Gpu {
             let device = crate::d3d::tests::open(D3D_FEATURE_LEVEL_12_1)?;
             super::cvv::tried(&device);
             let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).ok()?;
-            Some(Gpu { device, queue })
+            Some(Gpu { device, queue, turn })
         }
     }
 
