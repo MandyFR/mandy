@@ -344,6 +344,20 @@ fn follow_cap() {
     }
 }
 
+/// Whether the driver's sleep keeps the cap now: the frame clock lets a flip go
+/// somewhat sooner then ([`crate::frame`]). With both at one length nothing
+/// drains the frames that wait for their turn since before the cap.
+/// `LEONIDA_REFLEX_LIMIT_DRAINS=0`: never. (Streamline is not told of the cap,
+/// and a paused mode keeps none.)
+pub(crate) fn keeps_cap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    LIMIT_US.load(Relaxed) != 0
+        && ACTIVE.load(Relaxed)
+        && !crate::reflex_cpu::skips_sleep()
+        && matches!(API.get(), Some(Ok(api)) if !api.streamline)
+        && *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_REFLEX_LIMIT_DRAINS"))
+}
+
 /// Never shorter than the clock's `interval`, so that the clock does not wait on
 /// top. None while pictures are `generated`, which the driver counts too, and
 /// none for a cap under 20 frames a second: the sleep cannot be ended early.
