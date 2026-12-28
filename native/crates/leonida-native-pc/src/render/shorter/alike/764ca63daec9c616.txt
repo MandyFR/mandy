@@ -1,0 +1,70 @@
+# The pieces of objects that are drawn one by one: 128 objects, in turn those that stand still and those with bones.
+rounds 24
+dispatch 128 1 1
+root 1 1 200
+root 1 0 0x18000008        # 8 bytes from one count to the next; the ball and the planes of the view are asked for
+t128 = 0.0
+t128 @0 = 0 0x1000
+t128 @3 = 1.0 0.0 0.0 0.0  0.0 1.0 0.0 0.0  0.0 0.0 1.0 0.0  0.1 -0.2 0.3 0.0
+t128 @19 = 1.0 0.0 0.0 0.0  0.0 1.7 0.0 0.0  0.0 0.0 0.0 1.0  0.0 0.0 0.1 0.0
+t128 @35 = 1.0 0.0 0.0 0.0  0.0 1.7 0.0 0.0  0.0 0.0 0.0 1.0  0.1 -0.34 0.1 0.3
+t128 @51 = 3.0 -2.0 1.5 0x00010000
+t128 @55 = 0.3 0.8 0.52  1.0 0.5 -2.0
+t128 @61 = 2.0 3.0 20.0
+t128 @64 one 60.0 25.0 0.0 -1.0
+t128 @65+1*48 f -0.5 0.5
+t128 @68+4*12 f 10 30
+t128 @113 one 0 1 4 12 12  # (There is room for twelve planes.)
+t129 @17 = 1280.0 720.0
+size s0 1024 512
+mips s0 6
+one s0
+s0 log 0.0006 0.02
+size u0 2048
+sorted u1
+u1 = 0x77777777
+size u1 65536
+kind h200 raw
+size h200 65536
+# Places everywhere, and over them the records, the list of numbers, and the marks of the bones that are there.
+h200 f -0.06 0.06
+h200 @3+4 f -20 60
+h200 @0+1*768 = 0
+h200 @0+6*128 one 300 301 301 302 5000
+h200 @0+6*128 bits 24 8 u 0 15
+h200 @1+6*128 one 300 305 360  # (Whole matrices. Lying over the records they are flat, and which way a flat object faces is what rounding leaves.)
+h200 @1+6*128 bits 30 1 one 0 1 1
+h200 @1+6*128 bits 31 1 u 0 1
+h200 @3+6*128 one 0 0 64 128
+h200 @3+6*128 bits 16 16 u 0 60
+h200 @4+6*128 seq 0 128
+h200 @4+6*128 bits 20 10 seq 0 1
+h200 @1+12*64 bits 24 6 one 16 28 28
+h200 @1+12*64 bits 12 12 one 0 2 1
+h200 @2+12*64 = 9000
+h200 @2+12*64 bits 24 8 one 0 0x01 0x41 0x81
+h200 @36000+1*400 u 0 40
+h200 @36000+1*400 bits 8 8 = 0
+h200 @7+12*64 bits 24 6 = 28
+h200 @8+12*64 = 5000
+h200 @8+12*64 bits 24 8 u 0 9
+h200 @10+12*64 bits 31 1 = 1
+h200 @11+12*64 one 0 10000
+h200 @40000+1*256 bits 16 16 u 0 20
+kind h300 raw
+h300 u 0 0xffffffff
+h300 @0 = 150 0 0
+h300 @3+4 bits 16 16 u 0x3c00 0x5400
+h300 @5+4 bits 28 4 u 0 3
+h300 @6+16 = 0
+h300 @603+1*200 one 0x00010002 0x0005ffff 0x000a0014 0x00000003
+kind h301 raw
+h301 u 0 0xffffffff
+h301 @0 one 0x200a0040 0x20140040 0x20000040
+h301 @1 = 0 0
+h301 @3+4 bits 16 16 u 0x3c00 0x5400
+h301 @5+4 bits 28 4 u 0 1
+kind h302 raw
+h302 u 0 0xffffffff
+h302 @0 = 0
+edges s0 t128@3-53 t128@55-112 h300 h301
