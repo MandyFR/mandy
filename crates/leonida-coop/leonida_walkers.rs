@@ -143,7 +143,7 @@ fn who_comes_on_foot(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], pl
     let mut all = walkers();
     all.look(slots, camera_now(base, rvas), now_ms);
     let comes = |s: &CoopWorldSyncSlot| coming.binary_search(&coop_world_sync_spawn_key(s.net_id)).is_ok();
-    let waits = |s: &&CoopWorldSyncSlot| !s.is_veh && s.ent_ptr <= 0x10000 && !is_left_out_dead(s) && !comes(s);
+    let waits = |s: &&CoopWorldSyncSlot| !s.is_veh && s.ent_ptr <= 0x10000 && !is_left_out_dead(s) && !is_here_by_name(s) && !comes(s);
     let mut waiting: Vec<(f32, u32, f32)> =
         slots.iter().filter(waits).map(|s| (all.score(s, player), s.net_id, on_the_map(s.target_pos, player))).collect();
     waiting.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -196,7 +196,7 @@ fn who_goes_on_foot(
     for (i, s) in slots.iter().enumerate().filter(|(_, s)| !s.is_veh) {
         let away = on_the_map(s.target_pos, player);
         if s.ent_ptr <= 0x10000 {
-            if !is_left_out_dead(s) && !all.does_not_come(s.net_id, now_ms) {
+            if !is_left_out_dead(s) && !is_here_by_name(s) && !all.does_not_come(s.net_id, now_ms) {
                 waiting.push(all.score(s, player));
             }
         } else if away > WALKER_NEAR_M && !(is_looked_at(s) && away * zoom_now() <= SEEN_STAYS_M) && may(s) {
