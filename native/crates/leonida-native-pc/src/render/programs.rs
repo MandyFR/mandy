@@ -37,6 +37,8 @@ pub(crate) struct Program {
     pub(crate) role: Option<super::recorder::estimate::Role>,
     /// It adds to what the dispatch right before it has cleared ([`adds_up`]).
     pub(crate) adds_up: bool,
+    /// Its dispatches are held to what a card may be given ([`super::runaway`]).
+    pub(crate) bounded: bool,
 }
 
 /// The program that adds up how much of the picture is how bright, from which the exposure is measured. The engine clears its two buffers with one dispatch
@@ -197,7 +199,7 @@ impl Programs {
                 let (samples, sample_mask) = of.graphics.as_ref().map_or((1, 1), |g| (g.samples.Count.max(1), g.sample_mask));
                 self.counts.objects.fetch_add(1, Relaxed);
                 let light = light::part_of(&of);
-                Some(Arc::new(Program { light, role: super::recorder::estimate::role_of(&of), adds_up: adds_up(&of), of, words: words.clone(), whole, quad: OnceLock::new(), raw, samples, sample_mask }))
+                Some(Arc::new(Program { light, role: super::recorder::estimate::role_of(&of), adds_up: adds_up(&of), bounded: super::runaway::bounds(of.compute), of, words: words.clone(), whole, quad: OnceLock::new(), raw, samples, sample_mask }))
             }
             Err(why) => {
                 self.counts.unknown.fetch_add(1, Relaxed);

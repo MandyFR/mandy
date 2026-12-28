@@ -38,6 +38,7 @@ use super::plan::{Plan, Run, Source, StagePlan, WordsAt};
 use super::programs::{Program, Programs};
 use super::rays::Rays;
 use super::rr;
+use super::runaway;
 use super::records::{Says, Words};
 use super::resources::{self, Name, What};
 use super::slow;
@@ -1272,6 +1273,11 @@ impl Recorder {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(pipe, "LEFT OUT (no rays)", None, None, None);
                 return;
+            }
+            let asked = groups;
+            let groups = if indirect.is_none() && self.program.as_ref().is_some_and(|(_, program)| program.bounded) { runaway::bounded(asked) } else { asked };
+            if groups != asked {
+                r.why_of("the screen's particles asked for more groups than a card may be given", || format!("{asked:?}, run as {groups:?}"));
             }
             let began = slow::begins();
             match indirect {
