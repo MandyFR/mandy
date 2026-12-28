@@ -90,6 +90,10 @@ Measured on the Mac above unless it says otherwise.
   `Present(2)` the system keeps each for two refreshes whenever the card was through with it: all of 6,421 to the nearest percent, where 70 % were right in the
   same run without, by turns of 20 seconds; on a tour of six minutes 21,585 of 21,641. The engine's own frames, 30 a second without any generated, gain as much: 72 % stayed for four refreshes, and to the nearest percent all with
   `Present(4)`. `refresh.rs` (`Stays`) counts how many refreshes that is, by how long the engine's frames are to be and the screen's rate, and one in 128 stays for one fewer, so that what is behind catches up; `sync_interval` and `pace` go before it. Not measured: a screen of 60 Hz, one with a variable rate, and what it adds to the delay of the controls.
+* **An atomic writes four bytes for each texel, however few a texel has.** The title marks tiles of a picture of bytes (320x180, `R8_UINT`, which of them have hair) by atomics of 32
+  bits. A program of our own did the same: of 57,600 marks 7,200 were right, and 72,704 words of buffers that lay behind such pictures had been written over; `R16_UINT` does it too, compute and pixel programs alike, and
+  `R32_UINT` was right in every round. In play root arguments of a list had single bits too many as the world appeared, in 11 of 39 starts (Series X), and single frames were dark for it ("Two addresses of one memory"). So on a Mac `R32_UINT` stands in for both
+  (`render/formats.rs`, `narrow`), but for the twelve textures that the title's processor reads in place, which no atomics change; since then in none of 16.
 * **`GetCachedBlob` gives no bytes** ("Pipelines before play" in PC_RENDER.md).
 * **A stuck card stays stuck.** No device is lost, and the process cannot be ended: it stays, with its memory, and the card goes on at full load until
   the Mac is started again. `LEONIDA_NATIVE_D3D12_DRED=1` says in the log what the card was at.
@@ -148,9 +152,9 @@ With pauses between frames the card forgets by itself. So on a Mac
 
 A census of a start found no other buffer that programs write at one address and read at another.
 
-**Single dark frames are something else.** When other programs keep the processor busy, about every other start has single frames (up to 13 in a minute) with black or wrong light. We
-took them for this at first. Six starts with all of the above had 0, 0, 1, 10, 13 and 0 of them. Their cause is not known. Ruled out by measurement: Apple's frame generation and
-Mandy's, the memory the light's constants lie in (read out of plain memory of ours instead, the frames are still there), arguments that were not set again.
+**Single dark frames were something else.** While other programs kept the processor busy, about every other start had single frames (up to 13 in a minute) with black or wrong light. We
+took them for this at first, and six starts with all of the above still had 0, 0, 1, 10, 13 and 0 of them. The reason was the picture of bytes that the hair's programs mark by atomics ("What is other there"): they wrote
+over the arguments of other work. Twenty starts of 24 s, by turns with `R32_UINT` in its place and without (Series S, 28 December 2026): without, five of ten had such frames, 42 in all; with it, none of ten.
 
 ## When the card gives up
 
