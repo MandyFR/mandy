@@ -817,6 +817,17 @@ pub(crate) fn find() -> Option<(PathBuf, Plan)> {
 mod tests {
     use super::*;
 
+    /// A file with one aircraft key: the others were unsaid, and are said where they are on the player's keyboard.
+    #[test]
+    fn the_aircraft_keys_that_were_unsaid_are_said_at_their_places() {
+        let (mut raw, mut entries) = (String::new(), HashMap::new());
+        let azerty = *b"QBCDEFGHIJKLMNOPARSTUVZXYW";
+        put_in(&plan_of("AircraftGear = K\n"), &mut raw, &mut entries, &azerty);
+        let of = |key: &str| entries[key].as_str();
+        assert_eq!([of("flight_gear"), of("flight_pitch_down"), of("flight_roll_left"), of("flight_yaw_left")], ["K", "Z, NUM8", "Q, NUM4", "A, NUM7"]);
+        assert_eq!(parse_ini_text(&raw), entries);
+    }
+
     /// A whole layout as those ports write it by themselves.
     const THEIRS: &str = "\
 # a comment

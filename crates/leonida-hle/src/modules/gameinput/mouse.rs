@@ -722,7 +722,8 @@ impl Bindings {
     /// foot, one of the wheel's at the wheel, or the other of the two.
     fn click_is_free(&self, vk: u8, driving: bool) -> bool {
         let other = if vk == 0x01 { self.left_trigger_vk } else { self.right_trigger_vk };
-        let at_the_wheel = || self.handbrake_vk == vk || [&self.horn_vks, &self.radio_vks, &self.headlights_vks].iter().any(|keys| keys.contains(&vk));
+        let wheel = [&self.horn_vks, &self.radio_vks, &self.headlights_vks];
+        let at_the_wheel = || self.handbrake_vk == vk || wheel.iter().any(|keys| keys.contains(&vk));
         other != vk && !self.clicks.contains(&vk) && !(driving && at_the_wheel())
     }
 
@@ -997,7 +998,10 @@ fn follow_keyboard(layout: isize) {
     let letters = letters_of(layout);
     let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
     if guard.has_keyboard(letters) {
-        tracing::info!(keyboard = %keyboard_name(&letters), "mouse & keyboard: the keyboard's layout changed, the keys keep their places");
+        tracing::info!(
+            keyboard = %keyboard_name(&letters),
+            "mouse & keyboard: the keyboard's layout changed, the keys keep their places"
+        );
         sync_atomics(&guard);
     }
 }
@@ -1370,7 +1374,10 @@ fn bindings_with(custom: &HashMap<String, String>, letters: &Letters, place: &dy
         CLASSIC_PRESET
             .iter()
             .find(|(key, _)| *key == names[0])
-            .map(|(_, value)| placed(value, letters).split(',').filter_map(|part| parse_vk(part.trim())).filter(|&vk| vk != 0).collect())
+            .map(|(_, value)| {
+                let here = placed(value, letters);
+                here.split(',').filter_map(|part| parse_vk(part.trim())).filter(|&vk| vk != 0).collect()
+            })
             .unwrap_or_default()
     };
 
@@ -1407,7 +1414,10 @@ fn bindings_with(custom: &HashMap<String, String>, letters: &Letters, place: &dy
         accept_vks: optional_keys(&["online_accept", "onlineaccept"]),
         look: b"IJKL".map(place),
         // (Enter's and Backspace's lines are the menus': a click there takes nothing away.)
-        clicks: keys_named(custom, &lines_on_foot(&["shoot_key", "aim_key", "confirm", "cancel"])).into_iter().filter(|vk| matches!(vk, 0x01 | 0x02)).collect(),
+        clicks: keys_named(custom, &lines_on_foot(&["shoot_key", "aim_key", "confirm", "cancel"]))
+            .into_iter()
+            .filter(|vk| matches!(vk, 0x01 | 0x02))
+            .collect(),
     };
     // The keys these have by themselves give way to what a player's own layout does with them.
     let own = |key: &str, alias: &str| custom.contains_key(key) || custom.contains_key(alias);
@@ -1833,6 +1843,7 @@ fn follow_file(s: &mut LiveStore, text: String) {
     }
     tracing::info!("controls.ini was changed outside the game: its lines are kept");
     (s.raw_text, s.entries, s.disk) = (raw, entries, Some(text));
+    s.rebuild();
 }
 
 pub(crate) fn capturing_rebind() -> bool {
@@ -2168,8 +2179,7 @@ pub(crate) fn import_controls(c: &ControlsImport) -> Result<PathBuf, String> {
 
 fn import_into(s: &mut LiveStore, c: &ControlsImport) {
     if let Some(p) = c.profile {
-        apply_profile_to(&mut s.raw_text, &mut s.entries, p);
-        s.profile = p;
+        take_profile(s, p);
     }
     if let Some(on) = c.enabled
         && controls_mode() != ControlsMode::Pad
@@ -2565,10 +2575,15 @@ pub(crate) fn profile() -> Profile {
 
 /// Switches to profile `p` and saves `controls.ini`.
 pub(crate) fn set_profile(p: Profile) -> Result<PathBuf, String> {
-    mutate_and_save(|s| {
-        apply_profile_to(&mut s.raw_text, &mut s.entries, p);
-        s.profile = p;
-    })
+    mutate_and_save(|s| take_profile(s, p))
+}
+
+fn take_profile(s: &mut LiveStore, p: Profile) {
+    if p == Profile::Custom {
+        say_the_keys_here(s);
+    }
+    apply_profile_to(&mut s.raw_text, &mut s.entries, p);
+    s.profile = p;
 }
 
 fn default_controls_ini_text(keyboard_driving: bool) -> String {
@@ -4992,6 +5007,24 @@ pub(crate) mod tests {
         assert_eq!((s.profile, s.raw_text.as_str(), ways(&s).as_str()), (Profile::Classic, CLASSIC_FILE, "Z Q S D"));
     }
 
+    #[test]
+    fn the_layout_called_ones_own_keeps_the_keys_there_are() {
+        let mut s = store_of(CLASSIC_FILE, AZERTY_LETTERS);
+        let before = all_keys(&s);
+        take_profile(&mut s, Profile::Custom);
+        s.rebuild();
+        assert_eq!((s.profile, all_keys(&s)), (Profile::Custom, before.clone()));
+        let mut s = store_of(CLASSIC_FILE, AZERTY_LETTERS);
+        import_into(&mut s, &ControlsImport { profile: Some(Profile::Custom), ..ControlsImport::default() });
+        s.rebuild();
+        assert_eq!((s.profile, all_keys(&s)), (Profile::Custom, before));
+        // The other way: a ready-made one is by place, whatever was there.
+        let mut s = store_of("move_up = K\nprofile = custom\n", AZERTY_LETTERS);
+        take_profile(&mut s, Profile::Classic);
+        s.rebuild();
+        assert_eq!((s.profile, ways(&s).as_str()), (Profile::Classic, "Z Q S D"));
+    }
+
     /// Two controls have a key in common on another keyboard only where they have one on a US one.
     #[test]
     fn no_two_controls_come_to_share_a_key() {
@@ -5162,7 +5195,8 @@ pub(crate) mod tests {
         for &layout in &layouts[..n.max(0) as usize] {
             other();
             let rev = CONFIG_REV.load(Ordering::Acquire);
-            assert!(!handle_window_message(std::ptr::null_mut(), wm::WM_INPUTLANGCHANGE, 0, layout as isize), "Windows' own answer goes on");
+            let ours = handle_window_message(std::ptr::null_mut(), wm::WM_INPUTLANGCHANGE, 0, layout as isize);
+            assert!(!ours, "Windows' own answer goes on");
             assert_eq!(letters(), letters_of(layout as isize));
             assert!(CONFIG_REV.load(Ordering::Acquire) > rev, "the threads that play have the new keys");
         }

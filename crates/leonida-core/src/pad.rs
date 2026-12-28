@@ -137,7 +137,8 @@ pub fn letter_position(vk: u8) -> Option<u32> {
     LETTER_POSITIONS.iter().find(|(_, letter)| *letter == vk).map(|&(scan, _)| scan)
 }
 
-/// The letter a layout has where the US layout has `letter` ([`LETTER_POSITIONS`]); `scan_to_vk` is the layout's scan code to virtual key
+/// The letter a layout has where the US layout has `letter` ([`LETTER_POSITIONS`]);
+/// `scan_to_vk` is the layout's scan code to virtual key
 /// (`MapVirtualKeyExW`). Any other key, or a place where the layout has no letter: `letter`.
 #[must_use]
 pub fn letter_in_layout(letter: u8, scan_to_vk: impl Fn(u32) -> u32) -> u8 {
