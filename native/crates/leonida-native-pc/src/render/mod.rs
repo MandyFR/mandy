@@ -241,6 +241,15 @@ pub(crate) fn card_name() -> Option<String> {
 }
 
 /// Whether DLSS is to be had on this card.
+/// Whether something that is on as a rule stays on: `variable` is not `0` (or `off`, `false`, `no`).
+pub(crate) fn stays_on(variable: &str) -> bool {
+    !is_off(std::env::var(variable).ok().as_deref())
+}
+
+fn is_off(said: Option<&str>) -> bool {
+    said.is_some_and(|said| matches!(said.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
 pub(crate) fn has_dlss() -> bool {
     dlss::there()
 }

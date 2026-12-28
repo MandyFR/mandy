@@ -10,6 +10,8 @@ use super::ahead::{Drawn, Wanted};
 use super::broken::Broken;
 use super::card;
 use super::compiled::{self, Compiled};
+use super::created;
+use super::desc::Pipeline;
 use super::device::{self, Device, Parts};
 use super::driver;
 use super::engine::Engine;
@@ -137,7 +139,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let screen = Arc::new(Screen::new(&device, lists.queue(0).clone(), textures.clone(), Box::new(Asked), |_| window::handle(), crate::panels::over)?);
     // SAFETY: the caller's.
     let engine = unsafe { Engine::at(base) };
-    let met = Arc::new(Met::new(pack));
+    let met = Arc::new(Met::new(pack.clone()));
     let made: &'static Device = Box::leak(Device::new(Parts {
         objects: Objects::new(lists.clone(), screen.clone(), base),
         writer: Writer::new(views.clone(), engine.views),
@@ -166,8 +168,9 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         return Err("PC renderer: it is there already".into());
     }
     if let Some(folder) = folder {
-        let known = known(places);
-        thread("pc-met".into(), Box::new(move || met.work(&folder, &known)))?;
+        let (known, r, soon) = (known(places), r.clone(), super::stays_on("LEONIDA_NATIVE_PIPELINES_SOON"));
+        let make = move |of: &Pipeline| if soon { r.programs.soon(of) };
+        thread("pc-met".into(), Box::new(move || met.work(&folder, &known, &make)))?;
     }
     {
         let l = lists.clone();
@@ -222,7 +225,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         let ahead = move || {
             r.programs.ahead(&before);
             let began = Instant::now();
-            let usual = r.programs.usual(&lists, &before);
+            let others = r.programs.usual(&lists, &before);
+            let usual = others.len();
             let took = began.elapsed().as_secs_f64() * 1000.0;
             tracing::info!("PC renderer: made ahead: of {} pipelines this PC drew with, and {usual} more that runs usually draw with ({took:.0} ms)", before.len());
             match driver::wake(&device) {
