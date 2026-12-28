@@ -3,6 +3,7 @@
   import { i18n, t } from '../lib/i18n/index.svelte'
   import { useStores } from '../lib/state/context'
   import { setupIssues } from '../lib/state/setupView'
+  import { onMac } from '../lib/util'
   import { PAGE_LABEL, pagesHere, panelId, tabId, type Page } from './routes'
   import StatusChip from './StatusChip.svelte'
   import UpdatePill from './UpdatePill.svelte'
@@ -26,6 +27,8 @@
 
   const stores = useStores()
   const pages = pagesHere()
+  /** macOS puts its own three buttons over the bar's left end (main.rs, `title_bar_style`). */
+  const mac = onMac()
 
   /** Mandy's Discord server in the browser (a link the backend knows by name). */
   async function openDiscord(): Promise<void> {
@@ -99,6 +102,7 @@
 
 <header
   class="top"
+  class:mac
   class:onplay={page === 'play'}
   class:long={LONG.includes(i18n.lang)}
   class:wait={introing && !uiin}
@@ -165,7 +169,7 @@
     {#if page === 'play'}<StatusChip dot />{/if}
     <UpdatePill version={page === 'play'} />
     <!-- Apart from the rest: a press meant for the news or the update must not close the window. -->
-    <div class="window"><WindowButtons /></div>
+    {#if !mac}<div class="window"><WindowButtons /></div>{/if}
   </div>
 </header>
 
@@ -182,6 +186,14 @@
     padding-left: var(--topbar-pad-left);
     z-index: 6;
     view-transition-name: topbar;
+  }
+  /* Beside macOS' own buttons. */
+  .top.mac {
+    padding-left: calc(var(--topbar-pad-left) + 66px);
+    padding-right: 20px;
+  }
+  .top.mac:not(.onplay) .mark {
+    left: 88px;
   }
   /*
    * A popup of the bar is open (the update card, whose button carries data-bar-popup): the bar goes over the notice

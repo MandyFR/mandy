@@ -1685,6 +1685,13 @@ fn main() {
             let window = tauri::WebviewWindowBuilder::from_config(app, window)?
                 .data_directory(webview_data)
                 .visible(false);
+            // A Mac's window has macOS' own three buttons, over the left end of our bar (`TopBar.svelte`), its corners and its full screen.
+            #[cfg(target_os = "macos")]
+            let window = window
+                .decorations(true)
+                .title_bar_style(tauri::TitleBarStyle::Overlay)
+                .hidden_title(true)
+                .traffic_light_position(tauri::LogicalPosition::new(20.0, 37.0));
             // A Wayland window has no screen until it is shown: it is made in the size of the main one.
             #[cfg(target_os = "linux")]
             let window = match app
