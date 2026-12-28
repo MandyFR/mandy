@@ -981,6 +981,21 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
+    /// A mesh program that gains by it ([`super::mesh_lanes`]) as one of fewer threads that take several lanes each, for a host of 32-lane waves
+    /// (`bitcode/weave.rs`). Each wave of what is left holds whole waves of the program as it came.
+    fn weave_mesh(&mut self, passes: u32) {
+        let lanes = super::mesh_lanes();
+        let (Some(mesh), Some([threads, 1, 1])) = (self.mesh, self.threads) else { return };
+        let alone = mesh.topology == 2 && self.lds_dwords == 0 && self.lds.is_none() && self.wave_size.is_none_or(|w| w == 32);
+        let whole = lanes > 1 && threads % (32 * lanes) == 0 && super::lower::host_uses_wave32();
+        if whole && alone && self.m.weave(lanes as usize, threads).is_ok() {
+            self.threads = Some([threads / lanes, 1, 1]);
+            self.m.optimise_for(passes, false, false);
+            self.m.optimise_lean(u32::MAX, false);
+            self.m.join_nought_for_nothing();
+        }
+    }
+
     /// A mesh program of up to 128 threads and triangles as one of 32 threads, for a host of 32-lane waves, where it can be
     /// (`bitcode::opt::lean`, `lean_fold_mesh`).
     fn fold_mesh(&mut self) {
@@ -1062,7 +1077,10 @@ impl Shader {
                 self.m.lean_wraps_as_max();
             }
             if super::lean() {
+                self.weave_mesh(passes);
                 self.fold_mesh();
+                #[cfg(test)]
+                super::bitcode::tell(&mut self);
             }
             // Nothing but its colours comes of the program, so the tests before it leave what tests after it would: said to the host for
             // every such program of the pack, as the ready pack does. (Coverage, depth, the two bounded depths, stencil.)
