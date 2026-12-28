@@ -1401,6 +1401,10 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
 - From recompdev/tequila (`f98d88b1`, after Ememas07's `ff6eb5b0`, GPL-3.0-or-later).
 
+`crates/leonida-native-pc/src/render/pool.rs` (`take`), `decode.rs` (`FAMILY`)
+
+- From recompdev/tequila (`d2ef39c6`, `b3739cd6`, GPL-3.0-or-later).
+
 `crates/leonida-native-pc/src/render/files_spares.rs`
 
 - From Yotikz (Kosko4578, `0eab4e1`, `spares.rs`, GPL-3.0-or-later).
