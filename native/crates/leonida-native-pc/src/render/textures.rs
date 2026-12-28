@@ -90,6 +90,8 @@ impl Shape {
 /// or more later.)
 pub(crate) struct InPlace {
     pub(crate) rows: Rows,
+    /// The title's resource object ([`super::rows_asked`]).
+    pub(super) object: usize,
     /// [`InPlace::NOT_YET`], [`InPlace::SHOWN`] or [`InPlace::GIVEN_UP`].
     stage: AtomicU8,
     /// Frames' ends at which the card still had memory of its own there.
@@ -653,7 +655,8 @@ impl Textures {
         // SAFETY: plain questions about a live texture.
         unsafe { self.cards.device.GetCopyableFootprints(&t.resource.GetDesc(), 0, 1, 0, Some(&mut at), Some(&mut rows), None, None) };
         let bytes = u64::from(at.Footprint.RowPitch) * u64::from(rows);
-        Some(InPlace { rows: Rows { address, bytes, footprint: at.Footprint }, stage: AtomicU8::new(InPlace::NOT_YET), waited: AtomicU8::new(0) })
+        let rows = Rows { address, bytes, footprint: at.Footprint };
+        Some(InPlace { rows, object, stage: AtomicU8::new(InPlace::NOT_YET), waited: AtomicU8::new(0) })
     }
 
     /// The texture of the title's object at `object`, if something was done with it already. (One of another object that had the address
@@ -767,6 +770,14 @@ impl Textures {
                 all.retain(|o| o.id != t.id);
                 all.push(t);
             }
+        }
+    }
+
+    /// One written in a frame before is to be read after all: before the others, which were written since.
+    pub(super) fn wrote_before(&self, t: Arc<Tex>) {
+        let mut all = self.wrote.lock().unwrap_or_else(|e| e.into_inner());
+        if all.iter().all(|o| o.id != t.id) {
+            all.insert(0, t);
         }
     }
 
