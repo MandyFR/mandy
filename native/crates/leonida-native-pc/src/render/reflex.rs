@@ -205,6 +205,14 @@ fn follows_limit() {
     }
 }
 
+/// Whether the driver's sleep keeps the limit now. Our clock lets a frame go somewhat sooner then ([`super::pace`]): with both at one length nothing drains the
+/// frames that wait for their turn since before (measured at 60: 48.7 ms from a tick to its picture, and 0.2 ms less every ten seconds).
+/// `LEONIDA_NATIVE_REFLEX_LIMIT_DRAINS=0`: never. (Streamline is not told of the limit, and [`OURS`] is our own way to wait.)
+pub(super) fn keeps_limit() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| leonida_core::switch::on_by_default("LEONIDA_NATIVE_REFLEX_LIMIT_DRAINS"));
+    LEAST_US.load(Relaxed) != 0 && ACTIVE.load(Relaxed) && !BY_STREAMLINE.load(Relaxed) && GIVEN.load(Relaxed) & OURS == 0 && *ON
+}
+
 /// Never shorter than what our clock waits for (`every`), so that it does not wait on top. None while pictures are made between the engine's, which the driver
 /// counts too, and none under 20 frames a second (a game that rests): the sleep cannot be ended early.
 fn least_us(every: Duration, makes: bool) -> u32 {

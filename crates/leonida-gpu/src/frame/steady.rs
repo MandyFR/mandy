@@ -58,6 +58,8 @@ pub(super) struct Timer {
     /// Of this timer alone: a wait that outlives it changes nothing.
     generation: u64,
     interval: Duration,
+    /// The flips' ticks are 1/32 closer: the driver's sleep keeps the cap ([`crate::reflex::keeps_cap`]).
+    sooner: bool,
     clocks: [EventClock; EVENT_KINDS],
     cadence: cadence::Cadence,
     /// A flip still waiting on a timer that is gone can finish without its
@@ -72,14 +74,30 @@ impl Timer {
         Self {
             generation: MADE.fetch_add(1, Ordering::Relaxed),
             interval: whole_us(interval),
+            sooner: false,
             clocks: [EventClock { start, first }; EVENT_KINDS],
             cadence: cadence::Cadence::default(),
             pacer: None,
         }
     }
 
+    #[cfg(test)]
     fn interval_us(&self) -> u32 {
-        self.interval.as_micros().min(u128::from(u32::MAX)) as u32
+        self.interval.as_micros() as u32
+    }
+
+    /// How far the ticks of `kind` are apart. When that changes, its clock goes
+    /// on from `now` and the last tick handed out: counted from its start, the
+    /// next one would be far off.
+    fn apart(&mut self, kind: u32, sooner: bool, last: u64, now: Instant) -> Duration {
+        if kind != FLIP {
+            return self.interval;
+        }
+        if self.sooner != sooner {
+            self.sooner = sooner;
+            self.clocks[FLIP as usize] = EventClock { start: now, first: last };
+        }
+        if sooner { whole_us(self.interval - self.interval / 32) } else { self.interval }
     }
 
     /// The controller of this wait, if it has one. Generation owns the
@@ -300,7 +318,7 @@ pub(super) fn wait(kind: u32, limit: Duration) -> Waited {
         let timer = clock
             .steady
             .get_or_insert_with(|| Timer::new(start, interval, first));
-        let interval = timer.interval;
+        let interval = timer.apart(kind, crate::reflex::keeps_cap(), previous, now);
         // A poll belongs to neither stage. Leave the preceding blocking
         // flip's gate intact until the present consumes it.
         let reserve = if kind == FLIP && limit >= interval {
@@ -324,7 +342,7 @@ pub(super) fn wait(kind: u32, limit: Duration) -> Waited {
             events.plan_with_rebase(now, interval, previous, limit)
         };
         let controller = timer.flip_pacer(kind, &plan, generating);
-        let interval_us = timer.interval_us();
+        let interval_us = interval.as_micros().min(u128::from(u32::MAX)) as u32;
         (start, interval_us, timer.generation, plan, now, controller, reserve)
     };
     let sample = plan.sample(controller.as_deref(), now, interval_us, limit);
