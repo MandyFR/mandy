@@ -1172,6 +1172,8 @@ struct Pass {
     made: Vec<((DXGI_FORMAT, Draws), ID3D12PipelineState)>,
     /// What the player wants of the picture.
     wanted: fn() -> Wanted,
+    /// On a screen in HDR: whether the interface is added as light, and its white then ([`hdr::laid_as_light`]).
+    as_light: fn([u32; 2]) -> Option<f32>,
 }
 
 /// A root signature of the present's; `filters`: its program is given what the filters are, too.
@@ -1259,6 +1261,7 @@ impl Pass {
             views: unsafe { device.CreateDescriptorHeap(&heap) }.map_err(err("views for the present"))?,
             made: Vec::new(),
             wanted: Wanted::now,
+            as_light: hdr::laid_as_light,
         })
     }
 
@@ -1391,7 +1394,11 @@ impl Pass {
                 what |= UNDER_IS_PLAIN;
             }
             if let Some(over) = &laid.over {
-                what |= COVERED | if bright && !over.bright { OVER_IS_PLAIN } else { 0 };
+                what |= COVERED;
+                if bright && !over.bright {
+                    // (In the upper three bytes, in sixteenths of a nit: there is no room for another number.)
+                    what |= OVER_IS_PLAIN | (self.as_light)(picture).map_or(0, |white| ((white * 16.0).round() as u32) << 8);
+                }
             }
             let size = canvas.picture;
             // (By the picture's own shape: the window may stretch the buffer.)

@@ -967,6 +967,58 @@ fn the_game_ends_when_the_device_is_gone() {
     println!("gone: goes on");
 }
 
+/// On a screen in HDR at 3840x2160 the interface is added to the picture as light, as the engine adds it where it draws it into its picture itself.
+#[test]
+fn an_interface_kept_apart_from_a_bright_picture_is_added_as_light() {
+    let Some(gpu) = Gpu::get() else { return };
+    const SIZE: [u32; 2] = [16, 16];
+    const WHITE: f64 = 203.4375;
+    let textures = Textures::new(&gpu.device).unwrap();
+    // From black to the brightest there is.
+    let scene = |_: u32, y: u32| 3 << 30 | (y * 68) | (1020 - y * 68) << 10 | (y * 37 + 100) << 20;
+    // Nothing; what covers and has no colour, a quarter to all; colours that cover half, all; what shines and covers nothing.
+    let colours = [
+        0u32, 0x4000_0000, 0x8000_0000, 0xc000_0000, 0xff00_0000, 0x8040_2010, 0x8080_8080, 0xffff_ffff, 0xff10_90e0, 0xffff_0000, 0xff80_8080, 0x4040_4040,
+        0x0020_4060, 0x0101_0101, 0xc010_c080, 0,
+    ];
+    let under = texture(&gpu, &textures, 0x100, SIZE, 24, scene);
+    let over = texture(&gpu, &textures, 0x200, SIZE, 28, |x, _| colours[x as usize]);
+    let mut pass = Pass::new(&gpu.device).unwrap();
+    pass.wanted = || PLAIN;
+    pass.as_light = |size| (size == SIZE).then_some(WHITE as f32);
+    let pq = |nits: f64| {
+        let p = (nits / 10000.0).clamp(0.0, 1.0).powf(0.1593017578125);
+        ((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p)).powf(78.84375)
+    };
+    let nits_of = |c: f64| {
+        let p = c.powf(1.0 / 78.84375);
+        10000.0 * ((p - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * p)).powf(1.0 / 0.1593017578125)
+    };
+    let shot = drawn(&gpu, &mut pass, SIZE, DXGI_FORMAT_R10G10B10A2_UNORM, 150.0, &under, true, Some(&over));
+    for (x, y) in (0..16).flat_map(|x| (0..16).map(move |y| (x, y))) {
+        let (is, was, i) = (ten(at(&shot, x, y)), ten(scene(x, y)), colours[x as usize]);
+        if i == 0 {
+            assert_eq!(is, was, "{x} {y}: nothing lies there");
+            continue;
+        }
+        let l = eight(i).map(|c| (f64::from(c) / 255.0).powf(2.2));
+        let wide = [[0.6274039, 0.3292830, 0.0433131], [0.0690973, 0.9195404, 0.0113623], [0.0163914, 0.0880133, 0.8955953]]
+            .map(|m| m.iter().zip(l).map(|(m, l)| m * l).sum::<f64>());
+        let left = 1.0 - (f64::from(i >> 24) / 255.0).powf(0.65);
+        let want: [i32; 3] = std::array::from_fn(|n| (pq(wide[n] * WHITE + left * nits_of(f64::from(was[n]) / 1023.0)) * 1023.0).round() as i32);
+        assert!(near(is, want, 1), "{x} {y}: {is:?} for {want:?}");
+    }
+    // An ordinary screen has none of it.
+    let plain = texture(&gpu, &textures, 0x300, SIZE, 28, |x, y| 0xff00_0000 | x * 16 | y * 16 << 8);
+    let mut ordinary = |pass: &mut Pass| drawn(&gpu, pass, SIZE, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0, &plain, false, Some(&over));
+    let with = ordinary(&mut pass);
+    pass.as_light = |_| None;
+    let without = ordinary(&mut pass);
+    assert!((0..16).flat_map(|x| (0..16).map(move |y| (x, y))).all(|(x, y)| at(&with, x, y) == at(&without, x, y)));
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
 /// The filters give what the usual engine's own reference on the processor gives, on either kind of screen, and leave the interface as it is; the picture
 /// before them, and with every one at its default, is the one without them, to the bit.
 #[test]
