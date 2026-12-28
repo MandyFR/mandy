@@ -23,8 +23,10 @@
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::SeqCst};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
+
+use super::mirror::Marks;
 
 /// A line of a cache, and what the card's memory is best written in.
 const LINE: usize = 64;
@@ -110,6 +112,8 @@ pub(crate) struct Cached {
     lasting_checked: AtomicU64,
     lasting_dirty: AtomicU64,
     lasting_full: AtomicU64,
+    /// The copy is ordinary memory, and its like on the card gets what is marked here.
+    marks: Option<Arc<Marks>>,
     /// With `LEONIDA_NATIVE_RENDER_CACHED_CHECK=1`.
     watch: Option<Watch>,
 }
@@ -164,8 +168,14 @@ impl Cached {
             lasting_checked: none(),
             lasting_dirty: none(),
             lasting_full: none(),
+            marks: None,
             watch: checked().then(|| Watch::new(len)),
         }
+    }
+
+    /// What goes to the copy is marked, for the copy's like on the card.
+    pub(super) fn marking(self, marks: Arc<Marks>) -> Cached {
+        Cached { marks: Some(marks), ..self }
     }
 
     /// The engine is done with a stretch of memory: the card is to see it. `false`: nothing of it is in here.
@@ -202,7 +212,7 @@ impl Cached {
     /// As [`Self::written_back_whole`].
     pub(crate) unsafe fn written_back_lasting(&self, at: usize, bytes: usize) {
         let mode = lasting_diff_mode();
-        if mode == 0 || self.watch.is_some() {
+        if mode == 0 || self.watch.is_some() || self.marks.is_some() {
             // SAFETY: caller's contract.
             unsafe { self.written_back_whole(at, bytes) };
             return;
@@ -305,6 +315,9 @@ impl Cached {
         let from = (self.own + off) as *const u8;
         // SAFETY: the caller's.
         unsafe { send(from, (self.card + off) as *mut u8, n) };
+        if let Some(marks) = &self.marks {
+            marks.add(off, n);
+        }
         if let Some(w) = &self.watch {
             // SAFETY: as above.
             unsafe { std::ptr::copy_nonoverlapping(from, w.shadow().as_mut_ptr().add(off), n) };
@@ -317,6 +330,10 @@ impl Cached {
         let from = (self.own + off) as *const u8;
         // SAFETY: the caller's.
         unsafe { send_wc_nofence(from, (self.card + off) as *mut u8, n) };
+        // (All of it, though most is what the copy had: the card writes into the frames' heaps too, and what it left there is to go.)
+        if let Some(marks) = &self.marks {
+            marks.add(off, n);
+        }
         if let Some(w) = &self.watch {
             // SAFETY: as above.
             unsafe { std::ptr::copy_nonoverlapping(from, w.shadow().as_mut_ptr().add(off), n) };
@@ -749,6 +766,30 @@ mod tests {
         let there: Vec<_> = words(to).enumerate().filter(|(_, w)| *w == 77).map(|(i, _)| i).collect();
         assert_eq!((there[0], there.len(), there.len() > 0), ((BLOCK - 100) / 4, (BLOCK + 200) / 4, true));
         assert_eq!(there[there.len() - 1], (2 * BLOCK + 100) / 4 - 1);
+    }
+
+    #[test]
+    fn what_is_to_go_on_to_the_card_is_marked() {
+        const LEN: usize = 2 * BLOCK;
+        let room = || vec![0u64; LEN / 8 + 8];
+        let (own, copy) = (room(), room());
+        let line = |v: &[u64]| (v.as_ptr() as usize).next_multiple_of(LINE);
+        let (from, to) = (line(&own), line(&copy));
+        let marks = Arc::new(Marks::new(LEN));
+        // SAFETY: the test's memory, which outlives it, for all of these; nobody but this thread is there.
+        let c = unsafe { Cached::new(from, to, LEN) }.marking(marks.clone());
+        let word = |at: usize, off: usize, value: u32| unsafe { ((at + off) as *mut u32).write_volatile(value) };
+        // Of a large stretch all, whatever the copy had: the card may have written there.
+        for off in [104, 5000, BLOCK - 64, BLOCK, LEN - 4] {
+            word(from, off, 7);
+        }
+        for _ in 0..2 {
+            unsafe { c.written_back_whole(from + 100, LEN - 100) };
+            assert_eq!(marks.take(), [(64, LEN as u64 - 64)]);
+        }
+        assert!((0..LEN).step_by(4).all(|off| unsafe { ((from + off) as *const u32).read() == ((to + off) as *const u32).read() }));
+        unsafe { assert!(c.written_back(from + 9000, 4)) };
+        assert_eq!(marks.take(), [(8960, 64)]);
     }
 
     #[test]

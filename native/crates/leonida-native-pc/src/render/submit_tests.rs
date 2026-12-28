@@ -27,6 +27,11 @@ impl Bench {
 
     /// A closed list that copies the number at `from` to `to`.
     fn copy(&self, compute: bool, from: u64, to: u64) -> Order {
+        self.copy_of(compute, &self.places, 4 * from, to)
+    }
+
+    /// The same for the number at byte `at` of another buffer.
+    fn copy_of(&self, compute: bool, of: &ID3D12Resource, at: u64, to: u64) -> Order {
         let o = self.s.open(compute).unwrap();
         let all = [D3D12_GLOBAL_BARRIER {
             SyncBefore: D3D12_BARRIER_SYNC_ALL,
@@ -43,7 +48,7 @@ impl Bench {
         unsafe {
             let between = own_buffer(&self.gpu.device, 256).unwrap();
             o.list.Barrier(&group);
-            o.list.CopyBufferRegion(&between, 0, &self.places, 4 * from, 4);
+            o.list.CopyBufferRegion(&between, 0, of, at, 4);
             o.list.Barrier(&group);
             o.list.CopyBufferRegion(&self.places, 4 * to, &between, 0, 4);
             o.list.Barrier(&group);
@@ -201,6 +206,91 @@ fn for_the_processor(which: usize) {
     b.s.go(which, vec![Order::Wait { address: at[1], value: 4 }, b.copy(which != 0, 0, 1)]);
     b.s.signal(which, &done, 4);
     b.until("a word that was there", || done.now() == 4);
+    b.quiet();
+}
+
+/// Without Resizable BAR the frames' data may be on their way to the card when such a word is seen: the queue goes on behind them.
+#[test]
+fn a_word_nobody_says_comes_behind_the_frames_data() {
+    const FRAMES: u64 = 3 << 34;
+    const LEN: u64 = 64 << 16;
+    let Some(gpu) = Gpu::get() else { return };
+    let mut space = super::super::space::Space::by_copies(&gpu.device).expect("the space");
+    space.frames_on_card = true;
+    let own = space.arena(FRAMES, LEN, 1 << 16, 1 << 16).expect("the arena");
+    let s = Arc::new(Submission::new(&gpu.device, gpu.queue.clone(), space.mapper().clone()).unwrap());
+    let places = own_buffer(&gpu.device, 1024).unwrap();
+    let b = Bench { gpu, s, places };
+    let word = AtomicU64::new(0);
+    let done: Arc<Word> = Arc::default();
+    for turn in 1..20u32 {
+        let at = (1 << 16) + 4096 * u64::from(turn);
+        let (window, place) = space.place(FRAMES + at).expect("a window");
+        b.s.go(0, vec![Order::Wait { address: word.as_ptr() as u64, value: turn.into() }, b.copy_of(false, window, place, 1)]);
+        b.s.signal(0, &done, turn.into());
+        // SAFETY: inside the block, which is mapped for good.
+        unsafe {
+            ((own as u64 + at) as *mut u32).write_volatile(turn);
+            assert!(space.written_back((own as u64 + at) as usize, 4));
+        }
+        word.store(turn.into(), Release);
+        b.until("the word was looked at", || done.now() == u64::from(turn));
+        assert_eq!(b.has(2)[1], turn);
+    }
+    b.quiet();
+}
+
+/// The word goes on while the data of what it said before are still on their way: the queue hears of each value behind its own data only.
+#[test]
+fn a_word_nobody_says_that_goes_on_is_not_heard_ahead_of_its_data() {
+    const FRAMES: u64 = 3 << 34;
+    let Some(gpu) = Gpu::get() else { return };
+    let mut space = super::super::space::Space::by_copies(&gpu.device).expect("the space");
+    space.frames_on_card = true;
+    let own = space.arena(FRAMES, 64 << 16, 1 << 16, 1 << 16).expect("the arena") as u64;
+    let s = Arc::new(Submission::new(&gpu.device, gpu.queue.clone(), space.mapper().clone()).unwrap());
+    let places = own_buffer(&gpu.device, 1024).unwrap();
+    let b = Bench { gpu, s, places };
+    let copies = space.mapper().copies_queue().expect("copies").clone();
+    // SAFETY: a plain creation.
+    let gate: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    let (word, done) = (AtomicU64::new(0), Arc::<Word>::default());
+    let at = |n: u64| (1 << 16) + 4096 * n;
+    for n in [1, 2] {
+        let (window, place) = space.place(FRAMES + at(n)).expect("a window");
+        b.s.go(0, vec![Order::Wait { address: word.as_ptr() as u64, value: n }, b.copy_of(false, window, place, n)]);
+        b.s.signal(0, &done, n);
+    }
+    let say = |n: u64| {
+        // SAFETY: inside the block, which is mapped for good.
+        unsafe {
+            ((own + at(n)) as *mut u32).write_volatile(70 + n as u32);
+            assert!(space.written_back((own + at(n)) as usize, 4));
+        }
+        word.store(n, Release);
+    };
+    let still = |n: u64| {
+        for _ in 0..100 {
+            b.s.land();
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        assert_eq!(done.now(), n, "a queue went on ahead of what was written for it");
+    };
+    // SAFETY: a queue and a fence of the same device, here and below.
+    unsafe { copies.Wait(&gate, 1) }.unwrap();
+    say(1);
+    still(0);
+    unsafe { copies.Wait(&gate, 2) }.unwrap();
+    say(2);
+    unsafe { gate.Signal(1) }.unwrap();
+    b.until("the first", || done.now() == 1);
+    still(1);
+    // It was seen to be there, and falls while the copies are on their way: the queue goes on all the same.
+    word.store(0, Release);
+    still(1);
+    unsafe { gate.Signal(2) }.unwrap();
+    b.until("the second", || done.now() == 2);
+    assert_eq!(b.has(3)[1..], [71, 72]);
     b.quiet();
 }
 
