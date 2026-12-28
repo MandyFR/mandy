@@ -586,8 +586,7 @@ fn main() -> Result<()> {
         // On this base: the pipelines folder is the one `run` takes for this executable (`first_start::ensure`).
         // (Of the engine the player chose. `run` starts this for the usual one alone.)
         Command::FirstStart { game } => known_build::check(&game).and_then(|()| match native::prepare(&game) {
-            Some(0) => Ok(()),
-            Some(code) => std::process::exit(code),
+            Some(ended) => ended,
             None => first_start::run(&game),
         }),
         Command::Config => show_config(),
