@@ -95,6 +95,10 @@ pub(super) fn base() -> Option<usize> {
     STATE.get().map(|s| s.base)
 }
 
+pub(super) fn space() -> Option<&'static super::space::Space> {
+    STATE.get().map(|s| s.r.space.as_ref())
+}
+
 pub(super) fn pipelines_waiting() -> u64 {
     STATE.get().map_or(0, |s| s.r.programs.waiting())
 }
@@ -529,6 +533,11 @@ impl Card for State {
     fn copy(&self, at: usize, bytes: usize) {
         // SAFETY: memory of the engine's that it is done with, but for what it goes on changing in its lasting data.
         unsafe { self.r.space.written_back_whole(at, bytes) };
+    }
+
+    fn copy_lasting(&self, at: usize, bytes: usize) {
+        // SAFETY: as above; persistent lasting-data pool may shadow-diff unchanged 64-byte lines.
+        unsafe { self.r.space.written_back_lasting(at, bytes) };
     }
 
     /// The engine's processor is through with what the graphics queue waits for at the beginning of a frame: its count goes into a word.
@@ -986,6 +995,7 @@ extern "system" fn frame_ends() -> u64 {
         });
         s.r.frame();
         super::frames::ends(s.r.counts.draws.load(Relaxed));
+        super::many::OURS.frame(s.r.counts.dispatches.load(Relaxed));
         super::lead::ended();
         s.r.views.settle();
         // SAFETY: the engine's image, with its pool, and records it gave back.
@@ -998,10 +1008,11 @@ extern "system" fn frame_ends() -> u64 {
         }
         // SAFETY: the engine's image, which is past the end of a frame.
         unsafe { s.left.look() };
-        if let Some(clock) = clock::running() {
-            clock.frame();
+        if let Some(line) = clock::frame() {
+            tracing::info!("PC renderer: {line}");
         }
         super::work::frame();
+        super::alike::frame(&s.r.space);
         s.forgotten();
         if s.frame_end.says() {
             let began = std::time::Instant::now();
@@ -1046,10 +1057,13 @@ impl State {
             tracing::info!("PC renderer: {}", self.stock.line());
             tracing::info!("PC renderer: {}", self.turns.line());
         }
-        for line in [crate::system::line(), crate::system::others(), crate::engine::order::line(), super::reflex::line(), super::lead::line(), super::tick::line(), super::warp::line(), super::streamline::line()].into_iter().flatten().chain(crate::engine::jobs::lines()) {
+        for line in [crate::system::line(), crate::system::others(), crate::engine::order::line(), crate::engine::bones::line(), crate::engine::object_room::line(), super::reflex::line(), super::lead::line(), super::tick::line(), super::warp::line(), super::streamline::line()].into_iter().flatten().chain(crate::engine::jobs::lines()) {
             tracing::info!("{line}");
         }
-        if let Some(clock) = clock::running() {
+        if let Some(line) = super::work::line() {
+            tracing::info!("PC renderer: {line}");
+        }
+        if let Some(clock) = clock::running().filter(|_| clock::wanted() > 0) {
             tracing::info!("PC renderer: {}", clock.line());
         }
         if let Some(c) = self.r.space.cached().filter(|c| c.watched()) {

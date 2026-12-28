@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use leonida_native_formats::bcpack::{self, Tables};
 use windows_sys::Win32::System::Threading::{
@@ -239,7 +239,20 @@ struct Counts {
     unpacking: AtomicU64,
     /// The longest a read has waited for its turn, in microseconds.
     waited: AtomicU64,
+    /// That waited for [`LATE`] or longer.
+    late: AtomicU64,
     failed: AtomicU64,
+}
+
+/// A read that waited for so long is not one of many that can wait.
+const LATE: Duration = Duration::from_millis(500);
+
+/// How a read is unpacked: the helpers' stand behind the game's threads. (What plays next does not, whoever does it. Neither does what is late: on
+/// a processor that is busy with the game on all its threads the helpers came to nothing, and what they had begun came last of all. A player's log,
+/// 6 threads: 39 MiB a second for each of ours, for 200 to 800 elsewhere, up to 2,700 reads waiting and the longest 1 to 3 s all the time; the
+/// road and what stands beside it were missing.)
+fn unpacked_at(helps: bool, lane: usize, waited: Duration) -> THREAD_PRIORITY {
+    if helps && lane != URGENT && waited < LATE { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL }
 }
 
 /// The threads and what they have to do.
@@ -322,7 +335,7 @@ fn part(buffer: &mut Vec<u8>, bytes: usize) -> &mut [u8] {
 }
 
 impl Reads {
-    /// With `threads` threads and as many helpers.
+    /// With `threads` threads and [`helpers`].
     fn new(threads: usize, store: Option<Store>) -> Reads {
         let tables = Tables::builtin().inspect_err(|why| tracing::error!("files: no packed texture can be read: {why:?}")).ok();
         Reads {
@@ -381,10 +394,11 @@ impl Reads {
                 let behind = if lanes.waiting() > self.enough { lanes.behind(lane, &next.read) } else { Vec::new() };
                 (lane, next, behind)
             };
-            self.counts.waited.fetch_max(next.since.elapsed().as_micros() as u64, Relaxed);
+            let waited = next.since.elapsed();
+            self.counts.waited.fetch_max(waited.as_micros() as u64, Relaxed);
+            self.counts.late.fetch_add(if waited < LATE { 0 } else { 1 + behind.len() as u64 }, Relaxed);
             self.counts.helped.fetch_add(if helps { 1 + behind.len() as u64 } else { 0 }, Relaxed);
-            // (What plays next does not stand behind the game's threads, whoever does it.)
-            room.unpacks_at = Some(if helps && lane != URGENT { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL });
+            room.unpacks_at = Some(unpacked_at(helps, lane, waited));
             if behind.is_empty() {
                 self.finish(next, None, &mut room);
             } else {
@@ -459,12 +473,45 @@ impl Reads {
                 }
             }
         }
-        said(read, &why);
-        if let (true, Source::File(file, _)) = (damaged, read.from) {
+        if let (true, Source::File(file, at)) = (damaged, read.from) {
+            match self.from_drive(read, out, room) {
+                Some(Ok(n)) => {
+                    room.tidy();
+                    out[n..].fill(0);
+                    self.counts.stored.fetch_add(u64::from(read.stored), Relaxed);
+                    self.counts.bytes.fetch_add(n as u64, Relaxed);
+                    static SAID: AtomicU64 = AtomicU64::new(0);
+                    if SAID.fetch_add(1, Relaxed) < 32 {
+                        tracing::warn!(
+                            "files: {} bytes of {} at {at:#x} are damaged in the PC's memory ({why}); on the drive they are as they should be, and were taken from there",
+                            read.stored,
+                            file.name
+                        );
+                    }
+                    return true;
+                }
+                Some(Err(Wrong::Damaged(_))) => why += "; the same from the drive itself",
+                Some(Err(Wrong::Gone(wrong))) => why = format!("{why}; from the drive itself: {wrong}"),
+                None => {}
+            }
             tell_of(&file.name);
         }
+        said(read, &why);
         out.fill(0);
         false
+    }
+
+    /// The same with the bytes the drive has, past Windows' copy in memory, which may be what is damaged. `None`: a mod changes what is read, and does
+    /// not know of such a read.
+    fn from_drive(&self, read: &Read, out: &mut [u8], room: &mut Room) -> Option<Result<usize, Wrong>> {
+        let Source::File(file, at) = read.from else { return None };
+        if file.each_by_itself() {
+            return None;
+        }
+        Some(match file.from_drive(at, read.stored as usize) {
+            Ok(bytes) => self.unpacked(&Read { from: Source::Memory(bytes.as_ptr() as usize), ..*read }, out, room),
+            Err(why) => Err(Wrong::Gone(why.to_string())),
+        })
     }
 
     /// Fills `out` from its beginning on, and says how far.
@@ -620,7 +667,7 @@ pub(super) fn line() -> String {
     let (counts, mb) = (&reads.counts, |bytes: u64| bytes as f64 / (1 << 20) as f64);
     let waiting = lock(&reads.lanes).waiting();
     format!(
-        "files: {} reads, {:.1} MiB to {:.1} MiB, {} textures as they were kept, {} by helpers; {} ms reading, {} ms unpacking, {} ms the longest wait, {waiting} waiting, {} tried again, {} failed, {} together with the one before; {}",
+        "files: {} reads, {:.1} MiB to {:.1} MiB, {} textures as they were kept, {} by helpers; {} ms reading, {} ms unpacking, {} ms the longest wait, {waiting} waiting, {} tried again, {} failed, {} together with the one before, {} late; {}",
         take(&counts.reads),
         mb(take(&counts.stored)),
         mb(take(&counts.bytes)),
@@ -632,27 +679,40 @@ pub(super) fn line() -> String {
         super::files::AGAIN.load(Relaxed),
         take(&counts.failed),
         take(&counts.together),
+        take(&counts.late),
         reads.store.as_ref().map_or_else(|| "nothing is kept".into(), Store::line),
     )
 }
 
-/// Starts the threads, and as many helpers. Most of a read's time goes by waiting for the drive, so on a processor with few threads all of ours can
+/// How many help so many threads: as many again, and four at least. (With two and two on 6 threads three of the four were busy all the time, half of
+/// it waiting for a SATA drive, which does several reads at once as fast as one. Unpacking itself is a quarter of a core's work there.)
+fn helpers(threads: usize) -> usize {
+    threads.max(4)
+}
+
+/// Starts the threads, and [`helpers`]. Most of a read's time goes by waiting for the drive, so on a processor with few threads all of ours can
 /// wait at once while hundreds of reads do (a player's log, 6 cores: 3 threads busy nearly all the time, the longest wait 1.5 s).
 pub(super) fn install(threads: usize, store: Option<Store>) -> Result<(), String> {
     let threads = threads.max(1);
     if READS.set(Reads::new(threads, store)).is_err() {
         return Err("the threads that read are there already".into());
     }
-    for i in 0..threads * 2 {
+    for i in 0..threads + helpers(threads) {
         std::thread::Builder::new()
             .name(format!("pc-reads-{i}"))
-            .spawn(move || reads().work(i >= threads))
+            .spawn(move || {
+                super::cores::anywhere();
+                reads().work(i >= threads)
+            })
             .map_err(|e| format!("a thread that reads files: {e}"))?;
     }
     if reads().store.is_some() {
         std::thread::Builder::new()
             .name("pc-kept".into())
-            .spawn(|| reads().store.as_ref().map(Store::work))
+            .spawn(|| {
+                super::cores::anywhere();
+                reads().store.as_ref().map(Store::work)
+            })
             .map_err(|e| format!("the thread that keeps textures: {e}"))?;
     }
     Ok(())

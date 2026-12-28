@@ -792,6 +792,19 @@ pub(super) unsafe fn set_place(game: &Game, to: [f32; 3]) -> Result<(), String> 
         .map(|_| ())
 }
 
+/// [`set_place`], or for a place across the map an arrival ([`flight::arrive`]), which goes there the title's own way: true then.
+/// `seeks`: the height is not the ground's.
+unsafe fn set_place_or_travel(game: &Game, to: [f32; 3], seeks: bool) -> Result<bool, String> {
+    // SAFETY: forwarded from this function's contract.
+    let from = unsafe { game.world_position() }.ok_or("no player")?;
+    if flight::across(from, to) && flight::can_arrive(game) {
+        flight::arrive(to, seeks);
+        return Ok(true);
+    }
+    // SAFETY: as above.
+    unsafe { set_place(game, to) }.map(|()| false)
+}
+
 /// A height read where a native wrote it: a float that looks like one (a world's height, not 0 or junk).
 pub(super) fn height(bits: u64) -> Option<f32> {
     let z = f32::from_bits(bits as u32);
@@ -838,7 +851,9 @@ unsafe fn to_waypoint(game: &Game) -> Result<String, String> {
         return Ok(format!("at the waypoint ({x:.1}, {y:.1}), its ground not known yet: ask again once the place has loaded"));
     };
     // SAFETY: forwarded from this function's contract.
-    unsafe { set_place(game, [x, y, to_z]) }?;
+    if unsafe { set_place_or_travel(game, [x, y, to_z], found.is_none()) }? {
+        return Ok(format!("to the waypoint ({x:.1}, {y:.1}, {to_z:.1}), held there until its ground is loaded"));
+    }
     Ok(format!(
         "at the waypoint ({x:.1}, {y:.1}, {to_z:.1}){}",
         if found.is_some() { "" } else { "; the ground there is not loaded yet: ask again if the place is wrong" }
@@ -1404,7 +1419,7 @@ unsafe fn to_second(game: &Game) -> Result<String, String> {
         return Err(format!("the other character's place does not read ({x}, {y}, {z})"));
     }
     // SAFETY: forwarded from this function's contract.
-    unsafe { set_place(game, [x + 1.5, y, z]) }?;
+    unsafe { set_place_or_travel(game, [x + 1.5, y, z], false) }?;
     Ok("beside the other character".into())
 }
 

@@ -6,7 +6,13 @@
 //!
 //! What was put right:
 //! * the sorting of tiles for projected decals, translated: with waves of 32 a tile of two objects, one in its upper and one in its lower half,
-//!   was taken for one, and whole squares of 8 by 8 pixels lost their stains. Ours; its source is in `shaders/programs`.
+//!   was taken for one, and whole squares of 8 by 8 pixels lost their stains. Ours; its source is in `shaders/programs`;
+//!
+//! and these, from `shaders/replace`:
+//! * the shadows of local lights, five programs: a tile's entry in the atlas and its flags reached half of the tile's pixels by luck; and
+//!   they count the rays a light asks for through the typed view the title made of that list, where they did so raw;
+//! * their two filters: the sum of nine values, where their mean was meant, does not fit the atlas's byte;
+//! * the masks of materials: the surface's specular colour by the game's own curve.
 //!
 //! And one that a single kind of PC runs ([`ROUNDS_ON_RADV`]): the program that works out animation graphs in rounds. On AMD cards under
 //! vkd3d-proton RADV can read old values between two rounds, which deforms faces; ours keeps the first 4096 words in group memory. Nobody
@@ -89,6 +95,10 @@ fn on(radv: bool, hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]>
     forms.iter().copied().find(|new| declared(new).as_ref() == Some(&there) && (traces(code) || !traces(new)))
 }
 
+#[cfg(test)]
+mod leaves;
+#[cfg(test)]
+mod nearby;
 #[cfg(test)]
 mod rounds;
 #[cfg(test)]

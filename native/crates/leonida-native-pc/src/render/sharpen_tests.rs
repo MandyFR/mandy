@@ -77,6 +77,31 @@ fn a_bright_pixel_does_not_become_a_white_dot() {
     }
 }
 
+/// The sun, a small round of light 2048 to 61440 in a sky of 1: it stays as bright as it was, for its flare is made of what is brightest.
+#[test]
+fn the_sun_keeps_its_light() {
+    let Some(gpu) = Gpu::get() else { return };
+    let light = |half: u16| f64::from(half & 0x3FF | 0x400) * 2f64.powi(i32::from(half >> 10) - 25);
+    for (n, kind) in [(1, Kind::Rcas), (3, Kind::Cas)] {
+        for strength in [0.2, 0.5, 1.0] {
+            for sun in [0x6800u16, 0x7000, 0x7800, 0x7B80] {
+                let sky = |x, y| {
+                    let v = if (14..18).contains(&x) && (6..10).contains(&y) { sun } else { ONE };
+                    [v, v, v, ONE]
+                };
+                let given = constants(kind, strength, SIZE, true);
+                let at = made(&gpu, PROGRAMS[n], &given, sky);
+                for (x, y) in [(14, 6), (15, 7), (16, 8), (17, 9)] {
+                    let is = light(at(x, y)) / light(sun);
+                    assert!((0.9..=5.0 / 3.0 + 0.1).contains(&is), "{kind:?} at {strength}: {is:.3} of {} at {x}, {y}", light(sun));
+                }
+                assert!(light(at(4, 4)) < 1.01 && light(at(13, 7)) <= 1.01, "{kind:?} at {strength}: the sky is {} and {}", light(at(4, 4)), light(at(13, 7)));
+            }
+        }
+    }
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
 #[test]
 fn a_strength_is_what_each_program_takes_for_it() {
     let first = |kind, strength| f32::from_bits(constants(kind, strength, SIZE, false)[0]);

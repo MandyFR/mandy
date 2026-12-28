@@ -170,7 +170,23 @@ pub(super) fn launch(
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
         ];
-        let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 3, pParameters: parameters.as_ptr(), ..Default::default() };
+        // (As the sun's shadows have it: it does not repeat a texture.)
+        let clamps = D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MaxLOD: D3D12_FLOAT32_MAX,
+            RegisterSpace: 2,
+            ..Default::default()
+        };
+        let desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: 3,
+            pParameters: parameters.as_ptr(),
+            NumStaticSamplers: 1,
+            pStaticSamplers: &clamps,
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+        };
         let mut blob = None;
         D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
         let blob = blob.unwrap();

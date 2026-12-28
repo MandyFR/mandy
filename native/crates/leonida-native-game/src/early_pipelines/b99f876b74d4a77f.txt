@@ -1,4 +1,4 @@
-# Title pipelines a first run of build b99f876b74d4a77f (1.0.2.1) starts
+# Title pipelines a first run of build b99f876b74d4a77f starts
 # while the title loads, before its world asks for them
 # (leonida_native_game::early_pipelines). One key per line: the key leonida-native-gpu
 # gives a title pipeline (pipeline/make.rs, Pending::new), BLAKE3 of the

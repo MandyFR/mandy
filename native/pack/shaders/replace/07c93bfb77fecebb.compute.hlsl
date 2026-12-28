@@ -51,6 +51,7 @@ groupshared uint _79[1155];
 groupshared uint _wave_pair[2][9];
 
 #include "trace_shadow_rays.hlsli"
+#include "counts.hlsli"
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -4034,7 +4035,7 @@ void comp_main()
                 if (((_14959 != 0u) ? firstbitlow(_14959) : ((_14960 == 0u) ? _14962 : (_14962 + 32u))) == _14977)
                 {
                     uint _14992;
-                    heap_uav_raw(min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedAdd(shifted(min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT), (min(0u, 2147483584u) >> 2u) * 4 + 0), countbits(_14959) + countbits(_14960), _14992);
+                    _14992 = counted_add(_62, min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT), shifted(min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT), (min(0u, 2147483584u) >> 2u) * 4 + 0), countbits(_14959) + countbits(_14960));
                     _14993 = _14992;
                 }
                 else
@@ -4052,7 +4053,7 @@ void comp_main()
                 if (_823 > _15012)
                 {
                     uint _15024;
-                    heap_uav_raw(min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedMax(shifted(min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT), (min(4u, 2147483584u) >> 2u) * 4 + 0), _15012, _15024);
+                    _15024 = counted_max(_62, min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT), shifted(min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT), (min(4u, 2147483584u) >> 2u) * 4 + 0), _15012);
                     if (!(((1u & (_315 >> 4u)) == 1u) ? ((_13703 != 0u) ? (!_14858) : true) : true))
                     {
                         uint4 _15028 = WaveActiveBallot(true);
@@ -4064,7 +4065,7 @@ void comp_main()
                         if (((_15030 != 0u) ? firstbitlow(_15030) : ((_15031 == 0u) ? _15033 : (_15033 + 32u))) == _14977)
                         {
                             uint _15052;
-                            heap_uav_raw(min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedAdd(shifted(min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT), (_555 >> 2u) * 4 + 0), countbits(_15030) + countbits(_15031), _15052);
+                            _15052 = counted_add(_62, min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT), shifted(min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT), (_555 >> 2u) * 4 + 0), countbits(_15030) + countbits(_15031));
                             _15053 = _15052;
                         }
                         else

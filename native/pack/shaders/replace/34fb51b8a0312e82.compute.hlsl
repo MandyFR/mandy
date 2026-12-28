@@ -31,6 +31,68 @@ cbuffer UserData : register(b0, space0)
     uint4 ud[2];
 };
 
+// With LEONIDA_NATIVE_PACK_TABLES (the native renderer's pack): the views, constants and raw buffers at the registers `34fb51b8a0312e82.compute.tabled`
+// names, bound by the root signature; the words of how early a raw view begins are in a user-data dword, two bits each. Of three outputs only one or
+// two are there in a frame, so those stay in the heap, by table 1's list.
+#ifdef LEONIDA_NATIVE_PACK_TABLES
+cbuffer Main : register(b128, space1) { uint4 cbMain_d_rows[33]; };
+uint4 cbMain_d(uint i) { return cbMain_d_rows[i]; }
+cbuffer Tonemap : register(b129, space1) { uint4 cbTonemap_d_rows[43]; };
+uint4 cbTonemap_d(uint i) { return cbTonemap_d_rows[i]; }
+cbuffer Tile : register(b130, space1) { uint4 cbTile_d_rows[158]; };
+uint4 cbTile_d(uint i) { return cbTile_d_rows[i]; }
+cbuffer PrevVP : register(b131, space1) { uint4 cbPrevVP_d_rows[30]; };
+uint4 cbPrevVP_d(uint i) { return cbPrevVP_d_rows[i]; }
+
+ByteAddressBuffer camBuf : register(t128, space1);
+ByteAddressBuffer prevExpBuf : register(t129, space1);
+ByteAddressBuffer expBuf : register(t130, space1);
+uint begins_early(uint k) { return ((ud[1].z >> (2u * k)) & 3u) << 2u; }
+#define camBuf_shift begins_early(0u)
+#define prevExpBuf_shift begins_early(1u)
+#define expBuf_shift begins_early(2u)
+
+Texture2D<float4> prevSpecTex : register(t0, space2);
+Texture2D<float4> prevDiffTex : register(t1, space2);
+Texture2D<float4> prevTransTex : register(t2, space2);
+Texture2D<float4> expLutTex : register(t3, space2);
+Texture2D<float4> halfDepthAoTex : register(t4, space2);
+Texture2D<float4> prevNormTex : register(t5, space2);
+Texture2D<uint4> tileMaskTex : register(t6, space2);
+Texture2D<uint4> gbufMatTex : register(t7, space2);
+Texture2D<float4> mvTex : register(t8, space2);
+Texture2D<float4> depthTex : register(t9, space2);
+Texture2D<float4> prevDepthTex : register(t10, space2);
+Texture2D<float4> gbufNormTex : register(t11, space2);
+Texture2D<float4> curTransTex : register(t12, space2);
+Texture2D<float4> prevMetaTex : register(t13, space2);
+Texture2D<uint4> gbufRoughTex : register(t14, space2);
+Texture2D<uint4> giFlagsTex : register(t15, space2);
+Texture2D<uint4> prevHalfTex : register(t16, space2);
+Texture2D<float4> curSpecTex : register(t17, space2);
+Texture2D<uint4> curHalfTex : register(t18, space2);
+Texture2D<float4> curDiffTex : register(t19, space2);
+RWTexture2D<float4> uavTab1_640 : register(u0, space2);
+RWTexture2D<float4> uavTab1_672 : register(u1, space2);
+RWTexture2D<float4> uavTab1_512 : register(u2, space2);
+RWTexture2D<float4> uavTab1_576 : register(u3, space2);
+RWTexture2D<float4> uavTab1_544 : register(u4, space2);
+RWTexture2D<float4> uavTab1_608 : register(u5, space2);
+RWTexture2D<float4> uavTab1_768 : register(u6, space2);
+RWTexture2D<float4> uavTab1_800 : register(u7, space2);
+
+ByteAddressBuffer t_tables : register(t252, space1);
+RWTexture2D<float4> listed(uint b)
+{
+    RWTexture2D<float4> r = ResourceDescriptorHeap[t_tables.Load(((ud[1].y + b) >> 5u) << 2u) & 0x0fffffffu];
+    return r;
+}
+#define uavTab1_704 listed(704u)
+#define uavTab1_736 listed(736u)
+#define uavTab1_832 listed(832u)
+void open_views() {}
+#else
+
 static ByteAddressBuffer cbMain_d_view; static uint cbMain_d_at;
 uint4 cbMain_d(uint i) { return cbMain_d_view.Load4(cbMain_d_at + (i << 4u)); }
 
@@ -135,6 +197,7 @@ void open_views()
     { RWTexture2D<float4> r = ResourceDescriptorHeap[min(list_word(1u, 800u), NULL_SLOT)]; uavTab1_800 = r; }
     { RWTexture2D<float4> r = ResourceDescriptorHeap[min(list_word(1u, 832u), NULL_SLOT)]; uavTab1_832 = r; }
 }
+#endif
 
 
 SamplerState s0 : register(s0, space0);
@@ -198,6 +261,8 @@ float3 weighted_gather_rgb(float4 w, float4 gR, float4 gG, float4 gB)
         dot(select(pos, gG, 0.0f), w),
         dot(select(pos, gB, 0.0f), w));
 }
+
+#include "light_nearby.hlsli"
 
 [WaveSize(32)]
 [numthreads(8, 4, 1)]
@@ -318,6 +383,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float  blendFactor = 0.0f;
     float  specHistFactor = 1.0f;
     int    effHistCount = 1;
+    int    lightFrames = 1; // of the diffuse light: Mandy's (`light_nearby.hlsli`)
+    bool   lightFound = false;
+    bool   lightNearby = false;
     float  negMaxPrevDepth = asfloat(0x80000000u);
     float  prevExp = 0.0f;
     bool4  prevProbe = false;
@@ -405,8 +473,25 @@ void main(uint3 dtid : SV_DispatchThreadID)
         reprojW = select(tapValid, bilinW * (1.0f - disocc), 0.0f);
 
         float wSum = reprojW.x + reprojW.y + reprojW.z + reprojW.w;
-        if (wSum > 0.0f)
+        if (!(wSum > 0.0f) && surfaceClass != LEAVES)
         {
+            // This frame's light, evened out below (`light_nearby.hlsli` says why).
+        }
+        else if (!(wSum > 0.0f))
+        {
+            float4 nearby = light_nearby(prevPixF, floor(prevPixF), screenParams.zw, maxCoord, surfaceClass, N, linearZ, depthRejScale, depthBias,
+                asfloat(prevExpBuf.Load(srv_bias(2u))));
+            lightNearby = nearby.w > 0.0f;
+            lightFound = lightNearby;
+            if (lightNearby)
+            {
+                lightFrames = clamp((int)(nearby.w + 0.5f) + 1, 2, max(2, min(select(isMat1Or2, maxHistB, maxHistA), NEARBY_KEEPS)));
+                diffOut = light_released(lerp(light_pressed(curDiff), nearby.xyz, 1.0f - 1.0f / (float)lightFrames));
+            }
+        }
+        else
+        {
+            lightFound = true;
             float invWSum = 1.0f / wSum;
             reprojW *= invWSum;
 
@@ -467,15 +552,23 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
             specHistFactor = specHistScale * roughMod4;
             effHistCount = min((int)max(1.0f, 16.0f * conf * specHistFactor), histCount);
-            int clampedHist = min(select(isMat1Or2, maxHistB, maxHistA), effHistCount);
+            int maxHist = select(isMat1Or2, maxHistB, maxHistA);
+            int clampedHist = min(maxHist, effHistCount);
             blendFactor = 1.0f - (1.0f / (float)clampedHist);
+            // Leaves keep their diffuse light for longer than the title says; all else is mixed as before.
+            lightFrames = surfaceClass == LEAVES ? max(effHistCount, min(LEAVES_KEEP, histCount)) : effHistCount;
+            float lightFactor = 1.0f - (1.0f / (float)min(maxHist, lightFrames));
 
             // Perceptually compressed HDR temporal blend for diffuse GI.
             float3 prevComp = select(prevDiff > 1.0f, sqrt(prevDiff), prevDiff);
             float3 curComp  = select(curDiff  > 1.0f, sqrt(curDiff),  curDiff);
-            float3 blended  = lerp(curComp, prevComp, blendFactor);
+            float3 blended  = lerp(curComp, prevComp, lightFactor);
             diffOut = select(blended > 1.0f, blended * blended, blended);
         }
+    }
+    if ((enableReproj != 0u) & !lightFound)
+    {
+        diffOut = light_released(light_round(int2(pix), int2(maxCoord), surfaceClass, linearZ, cam8.xy, light_pressed(curDiff), expCur.x));
     }
 
     // 6. Store diffuse GI, signed linear depth, octahedral normal, and packed history metadata.
@@ -503,7 +596,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
     outNormalOct[pix]   = float4(encode_oct_unorm(N), 0.0f, 0.0f);
 
     uint rough2Packed = (uint)(0.428571463f * (float)roughBits3);
-    uint metaWord = (surfaceClass << 6u) | (rough2Packed << 4u) | (uint)min(15, effHistCount);
+    if (lightNearby & (hasSpec | hasTrans))
+    {
+        lightFrames = min(lightFrames, NEARBY_KEEPS_MIRRORED);
+    }
+    uint metaWord = (surfaceClass << 6u) | (rough2Packed << 4u) | (uint)min(15, lightFrames);
     outMeta[pix] = asfloat(metaWord).xxxx;
 
     // Lazily compute shared tonemap parameters and view-ray alignment only when needed.

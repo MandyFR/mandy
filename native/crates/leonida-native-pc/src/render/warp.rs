@@ -273,9 +273,7 @@ fn stick(right: f32, up: f32, drives: bool) {
     DRIVES.store(drives, Relaxed);
     if !locked() {
         let now = now_ns();
-        let mut pose = pose();
-        let (x, y) = pose.integrate_stick(now, right, up);
-        (pose.consumed.stick_x, pose.consumed.stick_y, pose.consumed.stick_ts) = (x, y, now);
+        pose().read_stick(now, right, up);
     }
 }
 
@@ -539,17 +537,17 @@ impl Warp {
     }
 
     /// The same for a picture Streamline makes others of, about the eye: with what Streamline has to be told of the turn. `window`: the size of its buffers,
-    /// which the picture has to fill.
+    /// which the picture has to fill; none where there is black beside it.
     pub(super) fn before_streamline(
         &mut self,
         device: &ID3D12Device,
         list: &ID3D12GraphicsCommandList7,
         picture: Picture,
         inputs: Option<&Inputs>,
-        window: [u32; 2],
+        window: Option<[u32; 2]>,
         keeps: &mut Keeps,
     ) -> Option<(ID3D12Resource, Field)> {
-        if !wanted() || !tuning().generated || !tuning().field || picture.size != window {
+        if !wanted() || !tuning().generated || !tuning().field || window != Some(picture.size) {
             self.aside();
             return None;
         }

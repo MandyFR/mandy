@@ -5,7 +5,7 @@
 //! run. The scene's `freeze`, `empty` and `player` steps all go through here,
 //! once per script tick. So do the scene's own `camera` and what every scene
 //! wants: the title's idle camera, which comes when nobody touches the
-//! controls, is sent away.
+//! controls, is kept away.
 //!
 //! A player who takes the controls gets them: as long as they have them time
 //! runs, they are seen, and the camera is theirs, whatever the scene asked for.
@@ -21,9 +21,6 @@
 use super::camera::Pose;
 use super::world::World;
 
-/// How far from the player the title's own pedestrians and traffic go when
-/// the streets are emptied.
-pub(super) const CLEAR_RADIUS: f32 = 300.0;
 /// A hidden player is looked at this often and hidden again if the title
 /// showed it.
 const HIDE_TICKS: u32 = 60;
@@ -32,13 +29,22 @@ const HIDE_TICKS: u32 = 60;
 /// runs on whichever script calls first in a frame, so a show clears only the
 /// hiding of the script it runs on: it is asked until the player is seen.
 const SHOW_TICKS: u32 = 600;
+/// The player is asked to take a tiny step this often, forward and back in turn, so that the title takes it for a player and its idle camera does not
+/// come. (It comes after half a minute, and a touch of the stick ends it. Turning the camera does not count, however far. The title's own function for
+/// that, `_TRIGGER_CINEMATIC_CAM_EXIT`, is not used: the camera often stays, for a minute and more, and on a card with little memory the title's streamed
+/// memory was often full after it, never after a step.)
+const STEP_EVERY: u32 = 120;
+/// So many ticks the stick is held for one.
+const STEP_TICKS: u32 = 4;
 
 #[derive(Debug, Default)]
 pub(super) struct Hold {
     frozen: bool,
     frozen_applied: bool,
     empty: bool,
-    cleared: bool,
+    /// The title has been asked to empty its streets; that it could not was said.
+    empty_applied: bool,
+    empty_warned: bool,
     hidden: bool,
     hidden_applied: bool,
     /// Ticks left to ask the player to show again.
@@ -64,10 +70,8 @@ impl Hold {
         self.frozen = on;
     }
 
-    /// Turning it on clears the area around the player again on the next tick.
     pub(super) fn set_empty(&mut self, on: bool) {
         self.empty = on;
-        self.cleared = false;
     }
 
     pub(super) fn set_hidden(&mut self, on: bool) {
@@ -77,6 +81,11 @@ impl Hold {
     /// None: from the title's own cameras.
     pub(super) fn set_camera(&mut self, from: Option<Pose>) {
         self.camera = from;
+    }
+
+    /// The title's idle camera is up: what is on the screen is not what the scene is after.
+    pub(super) fn idle(&self) -> bool {
+        self.idle
     }
 
     /// While the player has the controls nothing holds the camera, the player or time.
@@ -111,13 +120,17 @@ impl Hold {
             None => {}
         }
         let idle = world.idle_camera();
-        if idle {
-            world.end_idle_camera();
-        }
         if idle != self.idle {
             self.idles += u32::from(idle);
-            tracing::info!(times = self.idles, "scene hold: the title's idle camera {}", if idle { "came and is sent away" } else { "is gone" });
+            tracing::info!(times = self.idles, "scene hold: the title's idle camera {}", if idle { "came: the player steps until it goes" } else { "is gone" });
             self.idle = idle;
+        }
+        if !self.theirs && !self.camera_up {
+            // (As far back as forward, or the player would wander off.)
+            let every = if idle { STEP_TICKS } else { STEP_EVERY };
+            if self.ticks % every < STEP_TICKS && (idle || self.ticks >= STEP_EVERY) {
+                world.step(self.ticks / every % 2 == 1);
+            }
         }
         if frozen != self.frozen_applied {
             if frozen {
@@ -158,14 +171,24 @@ impl Hold {
                 }
             }
         }
+        // Who is already there is removed by the usual engine's own action, in
+        // the title's deferred call: its area clear asked from this tick
+        // crashed one run and hung another.
+        if self.empty != self.empty_applied {
+            match world.empty_streets(self.empty) {
+                Ok(()) => {
+                    tracing::info!(empty = self.empty, "scene hold: the title's update asked to empty its streets");
+                    self.empty_applied = self.empty;
+                }
+                Err(why) if !self.empty_warned => {
+                    tracing::warn!("scene hold: who is in the streets stays: {why}");
+                    self.empty_warned = true;
+                }
+                Err(_) => {}
+            }
+        }
         if self.empty {
             world.no_population();
-            if !self.cleared {
-                let at = world.coords(world.player());
-                world.clear_area(at, CLEAR_RADIUS);
-                tracing::info!("scene hold: streets emptied within {CLEAR_RADIUS} m of {at:?}");
-                self.cleared = true;
-            }
         }
         Ok(())
     }
@@ -218,15 +241,36 @@ mod tests {
     }
 
     #[test]
-    fn the_idle_camera_is_sent_away_until_it_is_gone() {
+    fn the_player_steps_until_the_idle_camera_is_gone() {
         let (world, mut hold) = (Fake::default(), Hold::default());
         world.idle.set(true);
-        hold.tick(&world).unwrap();
-        hold.tick(&world).unwrap();
+        for _ in 0..3 * STEP_TICKS - 1 {
+            hold.tick(&world).unwrap();
+        }
         world.idle.set(false);
         hold.tick(&world).unwrap();
-        assert_eq!(world.did.take(), ["idle camera ends", "idle camera ends"]);
+        let steps = world.steps.take();
+        assert_eq!(steps.len() as u32, 3 * STEP_TICKS - 1, "from the first tick it is seen, without a pause");
+        let forward = steps.iter().filter(|&&forward| forward).count() as u32;
+        assert_eq!(forward, STEP_TICKS, "forward and back in turn");
+        assert!(world.did.take().is_empty());
         assert_eq!((hold.idle, hold.idles), (false, 1));
+    }
+
+    #[test]
+    fn the_player_steps_now_and_then_but_not_for_whoever_plays() {
+        let (world, mut hold) = (Fake::default(), Hold::default());
+        for _ in 0..2 * STEP_EVERY + STEP_TICKS {
+            hold.tick(&world).unwrap();
+        }
+        let there_and_back: Vec<bool> = [true, false].into_iter().flat_map(|forward| vec![forward; STEP_TICKS as usize]).collect();
+        assert_eq!(world.steps.take(), there_and_back);
+        // Whoever plays goes where they want.
+        hold.set_theirs(true);
+        for _ in 0..2 * STEP_EVERY {
+            hold.tick(&world).unwrap();
+        }
+        assert!(world.steps.take().is_empty());
     }
 
     #[test]
@@ -250,13 +294,24 @@ mod tests {
     }
 
     #[test]
-    fn empty_streets_clear_the_area_once_per_switch_on_and_hold_the_population_every_tick() {
+    fn empty_streets_ask_the_title_once_per_change_and_hold_the_population_every_tick() {
         let mut hold = Hold::default();
         hold.set_empty(true);
-        assert_eq!(tick(&mut hold), ["no population", "clear"]);
+        assert_eq!(tick(&mut hold), ["empty true", "no population"]);
         assert_eq!(tick(&mut hold), ["no population"]);
         hold.set_empty(true);
-        assert_eq!(tick(&mut hold), ["no population", "clear"]);
+        assert_eq!(tick(&mut hold), ["no population"]);
+        hold.set_empty(false);
+        assert_eq!(tick(&mut hold), ["empty false"]);
+        assert!(tick(&mut hold).is_empty());
+        // One that cannot be asked yet is asked again.
+        let world = Fake::default();
+        world.no_emptying.set(true);
+        hold.set_empty(true);
+        assert_eq!(hold.tick(&world), Ok(()));
+        assert_eq!(world.did.take(), ["no population"]);
+        world.no_emptying.set(false);
+        assert_eq!(tick(&mut hold), ["empty true", "no population"]);
     }
 
     #[test]

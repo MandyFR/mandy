@@ -412,6 +412,10 @@ impl Engine for Native {
         rows::set(key, value)
     }
 
+    fn not_here(&self, key: &str) -> Option<&'static str> {
+        rows::not_here(key)
+    }
+
     fn pad(&self, what: Pad, value: &str) -> bool {
         let number = value.trim().parse::<f32>().ok();
         match what {

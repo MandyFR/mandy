@@ -146,6 +146,7 @@ pub const ALL: u32 = MODULE | FIRST;
 /// `LEONIDA_NATIVE_OPT_MORE` adds, [`GUARDS`], and [`LICM`], asked for by its bit alone.
 pub const DEFAULT: u32 = ALL & !MORE & !LICM & !GUARDS;
 
+mod both_words;
 mod guards;
 mod lean;
 mod more;
@@ -424,6 +425,10 @@ pub(super) struct Tree {
     /// Per block: its depth in the tree (the entry 0).
     pub(super) depth: Vec<usize>,
 }
+
+/// The skinning of people with their velocity: AMD's compiler can take the wrong side of a test it makes twice, on RDNA 3 cards, and people's
+/// geometry goes wrong ([`Module::fold_repeated_test`]).
+const REPEATED_TEST_PROGRAM: u64 = 0xdd24_ff46_af3a_e6ee;
 
 /// Whether block `a` dominates block `b` in the dominator tree `idom`.
 fn dominates(idom: &[usize], a: usize, b: usize) -> bool {
@@ -744,6 +749,9 @@ impl Module {
             self.branch_on_plain_conditions();
         }
         self.optimise_in(passes, wave32);
+        if amd && passes & FACTS != 0 && crate::emit::by_hash::current_hash() == REPEATED_TEST_PROGRAM && self.fold_repeated_test() {
+            self.optimise_in(passes, wave32);
+        }
         if plain && self.branch_on_plain_conditions() && passes & DEAD != 0 {
             self.optimise_in(DEAD, wave32);
         }
@@ -768,6 +776,80 @@ impl Module {
             self.blocks[b].term = Some(Term::CondBr(c, t, f));
         }
         changed
+    }
+
+    /// The value `v` compares with the 32-bit constant `k`, and whether it holds where they
+    /// are equal (`==`) or not (`!=`).
+    fn tested_against(&self, v: V, k: u32) -> Option<(V, bool)> {
+        let V::Inst(i) = v else { return None };
+        let Op::Cmp(p @ (pred::EQ | pred::NE), a, b) = self.insts[i as usize].op else { return None };
+        let is_k = |v: V| self.int_k(v) == Some((32, u64::from(k)));
+        match (is_k(a), is_k(b)) {
+            (true, _) => Some((b, p == pred::EQ)),
+            (_, true) => Some((a, p == pred::EQ)),
+            _ => None,
+        }
+    }
+
+    /// [`REPEATED_TEST_PROGRAM`]: a search skipped when its list is empty
+    /// (`count == 0`) gives -1 or a record; on the side where it is not -1, a second branch on
+    /// the same `count == 0` value goes one way, as the search ran. Nothing else changes: the
+    /// first branch, the skip and the join stay as they are. Returns whether a branch changed.
+    ///
+    /// Exact: `found` is entered from the join alone, on the side where the joined value is not
+    /// -1; every edge that can bring another value comes from below `arm`, which the first
+    /// branch alone enters, on its `count != 0` side; and the branch block is above the join.
+    /// So where `found` runs, the last pass through the first branch took that side.
+    // (origin: NOTICE.md)
+    fn fold_repeated_test(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let dominators = |b: usize| std::iter::successors(Some(b), |&b| (b != 0).then(|| tree.idom[b]));
+        for &join in &tree.order {
+            let Some(Term::CondBr(test, yes, no)) = self.blocks[join].term else { continue };
+            let Some((V::Inst(record), equal)) = self.tested_against(test, u32::MAX) else { continue };
+            let found = if equal { no } else { yes };
+            if yes == no || tree.preds[found][..] != [join] || !self.blocks[join].phis.contains(&record) {
+                continue;
+            }
+            let Op::Phi(incoming) = &self.insts[record as usize].op else { continue };
+            // The blocks that may bring a record.
+            let from: Vec<usize> = incoming
+                .iter()
+                .filter(|&&(v, _)| self.int_k(v) != Some((32, u64::from(u32::MAX))))
+                .map(|&(_, b)| b)
+                .collect();
+            if from.is_empty() || from.len() == incoming.len() || incoming.len() != tree.preds[join].len() {
+                continue;
+            }
+            for arm in dominators(from[0]) {
+                let [first] = tree.preds[arm][..] else { continue };
+                let Some(Term::CondBr(c, t, f)) = self.blocks[first].term else { continue };
+                let Some((V::Inst(_), empty)) = self.tested_against(c, 0) else { continue };
+                if t == f
+                    || arm != if empty { f } else { t }
+                    || dominators(join).any(|b| b == arm)
+                    || !dominators(join).any(|b| b == first)
+                    || !from.iter().all(|&b| dominators(b).any(|b| b == arm))
+                {
+                    continue;
+                }
+                let again = tree.order.iter().copied().find(|&b| {
+                    matches!(self.blocks[b].term, Some(Term::CondBr(again, t, f)) if again == c && t != f)
+                        && dominators(b).any(|b| b == found)
+                });
+                if let Some(again) = again
+                    && let Some(Term::CondBr(_, t, f)) = self.blocks[again].term
+                {
+                    let known = self.bool(!empty);
+                    self.blocks[again].term = Some(Term::CondBr(known, t, f));
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// What the i1 `v` is the negation of (`xor x, true`), if it is one.
@@ -2673,6 +2755,25 @@ impl Module {
         true
     }
 
+    /// The input elements the code reads, over the blocks reached from the entry, and whether it reads any at a triangle's corners. (An element
+    /// that is not named by a plain number counts as every one.)
+    pub(crate) fn inputs_read(&self) -> (Vec<u32>, bool) {
+        let named = |start: &str| -> Vec<bool> { self.funcs.iter().map(|f| f.name.starts_with(start)).collect() };
+        let (loads, corners) = (named("dx.op.loadInput"), named("dx.op.attributeAtVertex"));
+        let reached = self.reached();
+        let (mut read, mut at_corners) = (Vec::new(), false);
+        for (_, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
+            for &i in &blk.body {
+                let Op::Call(f, args) = &self.insts[i as usize].op else { continue };
+                at_corners |= corners[*f as usize];
+                if loads[*f as usize] {
+                    read.push(args.get(1).and_then(|&id| self.int_k(id)).map_or(u32::MAX, |(_, id)| id as u32));
+                }
+            }
+        }
+        (read, at_corners)
+    }
+
     /// See [`Usage`]: over the blocks reached from the entry.
     pub(crate) fn usage(&self) -> Usage {
         let mut u = Usage::default();
@@ -3932,6 +4033,81 @@ mod tests {
             let (mut m, cond, head, _) = build(1);
             m.optimise_for(passes, false, amd);
             assert!(!matches!(m.blocks[head].term, Some(Term::CondBr(c, ..)) if c == cond), "{passes} {amd}");
+        }
+    }
+
+    /// A search skipped when `count == 0` (or entered when `count != 0`, `inverted`), its
+    /// record joined with -1, and on the found side a second branch on the same test (`same`)
+    /// or on another, whose sides store 3 and 2; with `bypass`, the skip may also jump past the
+    /// test of the record. The stores reached after [`ALL`], on an AMD host or not, of the
+    /// program `hash`.
+    fn stored_after_search(amd: bool, hash: u64, inverted: bool, same: bool, bypass: bool) -> Vec<u64> {
+        let mut m = Module::default();
+        let (i32t, void) = (m.int(32), m.void());
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let read_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(read_ty);
+        let read = m.function("dx.op.threadId.i32", read_ty, Some(Attr::ReadNone), false);
+        let sink_ty = m.func_ty(void, vec![i32t, i32t]);
+        m.ptr(sink_ty);
+        let sink = m.function("dx.op.sink", sink_ty, Some(Attr::NoUnwind), false);
+        let [entry, skip, search, join, body, wrong, work, exit] = std::array::from_fn(|_| m.new_block());
+        let [k93, zero, one, two, three, none] = [93, 0, 1, 2, 3, u32::MAX].map(|k| m.i32(k));
+        let count = m.call(entry, read, vec![k93, zero]);
+        let p = if inverted { pred::NE } else { pred::EQ };
+        let branch = |c, holds, not| if inverted { Term::CondBr(c, not, holds) } else { Term::CondBr(c, holds, not) };
+        let empty = m.cmp(entry, p, count, zero);
+        m.terminate(entry, branch(empty, skip, search));
+        if bypass {
+            let x = m.call(skip, read, vec![k93, one]);
+            let past = m.cmp(skip, pred::EQ, x, zero);
+            m.terminate(skip, Term::CondBr(past, body, join));
+        } else {
+            m.terminate(skip, Term::Br(join));
+        }
+        let found = m.call(search, read, vec![k93, two]);
+        m.terminate(search, Term::Br(join));
+        let record = m.phi(join, i32t);
+        m.set_phi(record, vec![(none, skip), (found, search)]);
+        let missing = m.cmp(join, p, none, record);
+        m.terminate(join, branch(missing, exit, body));
+        let again = if same { empty } else { m.cmp(body, p, count, three) };
+        m.terminate(body, branch(again, wrong, work));
+        m.call(wrong, sink, vec![zero, three]);
+        m.terminate(wrong, Term::Br(exit));
+        m.call(work, sink, vec![zero, two]);
+        m.terminate(work, Term::Br(exit));
+        m.terminate(exit, Term::Ret);
+        let entered = crate::emit::by_hash::enter_hash(hash);
+        m.optimise_for(ALL, false, amd);
+        drop(entered);
+        let reached = m.reached();
+        let mut stored = Vec::new();
+        for (_, blk) in m.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
+            for &i in &blk.body {
+                if let Op::Call(f, args) = &m.insts[i as usize].op
+                    && m.funcs[*f as usize].name == "dx.op.sink"
+                {
+                    stored.push(m.int_k(args[1]).expect("a constant").1);
+                }
+            }
+        }
+        stored.sort_unstable();
+        let _ = m.write();
+        stored
+    }
+
+    #[test]
+    fn a_test_repeated_after_a_search_goes_one_way_in_its_program_on_an_amd_host_only() {
+        let program = REPEATED_TEST_PROGRAM;
+        for inverted in [false, true] {
+            assert_eq!(stored_after_search(true, program, inverted, true, false), [2]);
+            assert_eq!(stored_after_search(false, program, inverted, true, false), [2, 3], "another host");
+            assert_eq!(stored_after_search(true, program + 1, inverted, true, false), [2, 3], "another program");
+            assert_eq!(stored_after_search(true, program, inverted, false, false), [2, 3], "another test");
+            assert_eq!(stored_after_search(true, program, inverted, true, true), [2, 3], "a way past the search");
         }
     }
 

@@ -256,6 +256,7 @@ pub(crate) fn select_host_pads(
     pads: &mut [Option<PadState>; PADS],
     active: bool,
     hid: Option<PadState>,
+    nintendo: &[bool; PADS],
 ) -> Option<LastInput> {
     let native = mode == playstation::Mode::Native && hid.is_some();
     if native {
@@ -264,7 +265,14 @@ pub(crate) fn select_host_pads(
     if hid.is_some_and(|pad| pad.pressed()) {
         return Some(LastInput::PlayStationPad);
     }
-    (active && !native).then_some(LastInput::Pad)
+    if active && !native {
+        let nintendo = pads
+            .iter()
+            .zip(nintendo)
+            .any(|(pad, &nintendo)| nintendo && pad.as_ref().is_some_and(|pad| pad.pressed()));
+        return Some(if nintendo { LastInput::NintendoPad } else { LastInput::Pad });
+    }
+    None
 }
 
 /// A pad whose motors turn: a Windows pad by its place, a PlayStation pad by its number.
@@ -817,7 +825,7 @@ mod tests {
         let read = |mode, hid| {
             let mut pads = host;
             let active = any_pressed(&pads);
-            let selected = select_host_pads(mode, &mut pads, active, hid);
+            let selected = select_host_pads(mode, &mut pads, active, hid, &[false; PADS]);
             let input = joined_input(mode, &pads, hid);
             (input.buttons, selected)
         };
@@ -830,5 +838,25 @@ mod tests {
         assert_eq!(read(Mode::Native, pressed), (A, Some(LastInput::PlayStationPad)));
         assert_eq!(read(Mode::Both, idle), (B, Some(LastInput::Pad)));
         assert_eq!(read(Mode::Both, pressed), (A | B, Some(LastInput::PlayStationPad)));
+    }
+
+    #[test]
+    fn a_pressed_nintendo_pad_is_selected_as_nintendo() {
+        let mut pads = [None; PADS];
+        pads[0] = Some(pad(A));
+        pads[1] = Some(pad(0));
+        let mut nintendo = [false; PADS];
+        nintendo[0] = true;
+        assert_eq!(select_host_pads(Mode::Auto, &mut pads, true, None, &nintendo), Some(LastInput::NintendoPad));
+        // An idle Nintendo pad beside a pressed Xbox pad is not the one in use.
+        pads[0] = Some(pad(0));
+        pads[1] = Some(pad(A));
+        assert_eq!(select_host_pads(Mode::Auto, &mut pads, true, None, &nintendo), Some(LastInput::Pad));
+        // Unclassified pads stay plain pads.
+        nintendo[0] = false;
+        pads[0] = Some(pad(A));
+        pads[1] = Some(pad(0));
+        assert_eq!(select_host_pads(Mode::Auto, &mut pads, true, None, &nintendo), Some(LastInput::Pad));
+        assert_eq!(select_host_pads(Mode::Auto, &mut pads, true, None, &[true; PADS]), Some(LastInput::NintendoPad));
     }
 }

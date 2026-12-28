@@ -394,7 +394,31 @@ pub(super) struct Lowering {
     pub rounded_points: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
+    /// [`UNCOUNTED`].
+    pub uncounted: Option<Uncounted>,
 }
+
+/// A loop that leaves out what is past a fixed count, made to take it all. (From an earlier port, origin: NOTICE.md.)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Uncounted {
+    /// The compare `count > n`, by offset: always true, what it was being remembered.
+    pub count: usize,
+    /// Compares behind it, by offset, and what they are where `count` was false.
+    pub past: &'static [(usize, bool)],
+}
+
+/// 2620618869072a85, which sorts the lights of a tile of 16 x 16 pixels: which are traced, and with how many rays. It has room for the weights of 16
+/// lights with a shadow and leaves out the others (0x255c). Nothing then writes their entries of the shadow mask's table, which stay at the clear's
+/// 0xffff_ffff; the lighting takes that for a block of the atlas outside the texture and reads 0: dark boxes where a night road has many headlights.
+/// The lights past the sixteenth are traced as the dimmest are, one ray in eight pixels: under 0.75 (0x2714), 0.25 (0x2720) and 0.5 (0x2734) of the
+/// tile's light, over the two thresholds for none (0x2754, 0x275c), without the mark of a light that matters (0x2764).
+const UNCOUNTED: &[(u64, Uncounted)] = &[(
+    0x2620_6188_6907_2a85,
+    Uncounted {
+        count: 0x255c,
+        past: &[(0x2714, true), (0x2720, true), (0x2734, true), (0x2754, false), (0x275c, false), (0x2764, false)],
+    },
+)];
 
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
@@ -418,7 +442,15 @@ fn lowering_of(h: u64) -> Lowering {
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
+        uncounted: UNCOUNTED.iter().find(|e| e.0 == h).map(|e| e.1),
     }
+}
+
+#[test]
+fn one_program_takes_the_lights_past_its_count() {
+    let u = lowering_of(0x2620_6188_6907_2a85).uncounted.expect("the classifier of the tiles");
+    assert!(u.past.iter().all(|&(at, _)| at > u.count), "each compare stands behind the count's");
+    assert_eq!(lowering_of(0x922e_1d0e_e1e1_9a85).uncounted, None);
 }
 
 thread_local! {
@@ -438,6 +470,7 @@ thread_local! {
             cube_array_sample: None,
             rounded_points: false,
             uint_buffer: None,
+            uncounted: None,
         }) };
 }
 
@@ -705,7 +738,7 @@ fn rules_digest_with_scoped(
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, cube_array_sample, rounded_points, uint_buffer, own_part,
+            bounded_scalar_reads, cube_array_sample, rounded_points, uint_buffer, own_part, uncounted,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -738,6 +771,14 @@ fn rules_digest_with_scoped(
         }
         if own_part {
             f.u64(15);
+        }
+        if let Some(Uncounted { count, past }) = uncounted {
+            f.u64(48);
+            f.usize(count);
+            f.list(past, |f, &(at, is)| {
+                f.usize(at);
+                f.bool(is);
+            });
         }
         any = true;
     }
@@ -1213,6 +1254,69 @@ mod tests {
         for r in CODE {
             assert!(r.from < r.to && r.to <= r.len && r.from % 4 == 0 && r.to % 4 == 0);
             assert!(r.words.len() * 4 <= r.to - r.from, "{:x} at {:x}", r.fnv, r.from);
+        }
+    }
+
+    /// The light grid's program takes the view's size while it still has the buffer that size is in, and makes a tile's four edges of it.
+    #[test]
+    fn a_tile_of_the_light_grid_has_its_edges_by_the_views_size() {
+        let rule = CODE.iter().find(|r| r.len == 47232 && r.fnv == 0xe7e7_54db_dba2_9163).unwrap();
+        // (With an end behind it: the program goes on there.)
+        const S_ENDPGM: u32 = 0xBF81_0000;
+        let code: Vec<u8> = rule.words.iter().chain([&S_ENDPGM]).flat_map(|w| w.to_le_bytes()).collect();
+        let text: Vec<String> = crate::gfx10::decode(&code).unwrap().iter().map(|i| i.text(true)).collect();
+        let at = |what: &str| text.iter().position(|t| t == what).unwrap_or_else(|| panic!("no {what} in {text:#?}"));
+        assert!(at("s_buffer_load_dwordx2 s[44:45], s[16:19], 0x000044") < at("s_buffer_load_dwordx4 s[16:19], s[16:19], 0x00001c"));
+        let loaded = text.iter().rposition(|t| t == "s_waitcnt lgkmcnt(0)").unwrap();
+        for (size, over, edges) in [
+            ("v_rcp_iflag_f32 v7, s44", "v_mul_legacy_f32 v7, lit(0x42000000), v7", ["v_mul_legacy_f32 v44, v6, v7", "v_mul_legacy_f32 v42, v5, v7 clamp"]),
+            ("v_rcp_iflag_f32 v2, s45", "v_mul_legacy_f32 v2, lit(0x42000000), v2", ["v_mul_legacy_f32 v43, v4, v2", "v_mul_legacy_f32 v41, v11, v2 clamp"]),
+        ] {
+            assert!(loaded < at(size) && at(size) < at(over));
+            assert!(edges.iter().all(|edge| at(over) < at(edge)));
+        }
+        // To the last byte of the stretch: nothing of the title's code is left standing half.
+        assert_eq!(rule.words.len() * 4, rule.to - rule.from);
+        assert_eq!(text.last().unwrap(), "s_endpgm");
+    }
+
+    /// A lighting tile's word is the same in the title's programs ([`CODE`], "Lighting tiles") and in ours in the place of
+    /// some: `x | y << 9 | (flags & ~1) << 16`.
+    #[test]
+    fn our_programs_have_the_lighting_tiles_word_of_the_replaced_code() {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let (mut read, mut written) = (0, 0);
+        for file in std::fs::read_dir(folder).unwrap() {
+            let path = file.unwrap().path();
+            if path.extension().is_none_or(|e| e != "hlsl") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let name = path.display();
+            // `((word >> 9u) & 255u) << 4u` is the tile's row in pixels, `(word & 511u) << 4u` its column. (One is written by hand.)
+            if text.contains("tile_x = (tile & 0x1ffu) << 4u;") {
+                assert!(text.contains("tile_y = ((tile >> 9u) & 0xffu) << 4u;") && text.contains("tile_flags = (tile >> 16u) | 1u;"), "{name}");
+                read += 1;
+            }
+            for (at, _) in text.match_indices("u) & 255u) << 4u") {
+                let (before, shift) = text[..at].rsplit_once(" >> ").unwrap();
+                let word = before.rsplit_once('(').unwrap().1;
+                assert_eq!(shift, "9", "{name}");
+                assert!(text.contains(&format!("({word} & 511u) << 4u")), "{name}");
+                assert!([format!("(({word} >> 16u) & 65535u) | 1u;"), format!("({word} >> 16u) | 1u;")].iter().any(|flags| text.contains(flags)), "{name}");
+                read += 1;
+            }
+            written += text.matches("x | (y << 9u) | ((word << 16u) & 0xFFFE0000u)").count();
+            assert!(!text.contains("(y << 8u) | x | (word << 16u)"), "{name}");
+        }
+        assert_eq!((read, written), (15, 1));
+        // Below column 256 a word tells the same as before, and from there on the column is whole.
+        let word = |x: u32, y: u32, flags: u32| x | (y << 9) | ((flags << 16) & 0xFFFE_0000);
+        let told = |w: u32| (w & 511, (w >> 9) & 255, (w >> 16) | 1);
+        for x in 0..512 {
+            for (y, flags) in [(0, 1), (134, 0x2005), (135, 0xFFFF), (255, 0x8001)] {
+                assert_eq!(told(word(x, y, flags)), (x, y, flags));
+            }
         }
     }
 

@@ -44,6 +44,7 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, s
     }
     let shown = samples.view_format(0, false, 0).ok_or("a texture cannot be read")?;
     let reads = [Some((&samples.resource, DXGI_FORMAT(shown as i32))), Some((&rays.resource, DXGI_FORMAT_R32_UINT))];
+    clock::part("each point's own ray");
     turn(list, &lit.resource, Is::Home, Is::Written);
     pass.as_mut().ok_or("no program")?.run(device, list, &[filled], &reads, &[(&lit.resource, DXGI_FORMAT_R32_UINT)], size(lit).map(|s| s.div_ceil(8)));
     turn(list, &lit.resource, Is::Written, Is::Home);

@@ -69,9 +69,17 @@ unsafe fn begin_with(engines: Begin, this: *mut c_void, output: *mut c_void, wor
     // SAFETY: the output is the engine's as long as it is in here.
     let named = unsafe { IMMDevice::from_raw_borrowed(&output) };
     guard((), || rich_again(named));
+    let there = guard(None, || named.and_then(speakers));
+    let worn = heard(worn, there);
     let mut answer = begin(output, worn);
     if yes(answer) {
         tracing::info!("sound: plays on the output Windows names (worn on the head: {}, another than before: {})", yes(worn), yes(changed));
+        if let Some(named) = named {
+            guard((), || {
+                let (output, _) = look_at(named);
+                tracing::info!("sound: {} (form {:?}, {} spatial formats): {}", output.name(), output.form, output.formats, layout(there, program::layout()));
+            });
+        }
         became(this, Now::Plays);
     } else if let (true, say) = others_too(FAILED.fetch_add(1, Relaxed)) {
         answer = guard(0, || {
@@ -174,6 +182,36 @@ fn watch() {
         drop(watch);
         program::outputs_changed(object);
     }
+}
+
+/// How many loudspeakers Windows mixes for on an output.
+fn speakers(output: &IMMDevice) -> Option<u16> {
+    // SAFETY: Windows' interfaces; the format is Windows' own and is freed.
+    unsafe {
+        let format = output.Activate::<IAudioClient>(CLSCTX_ALL, None).ok()?.GetMixFormat().ok()?;
+        let channels = format.read_unaligned().nChannels;
+        CoTaskMemFree(Some(format.cast()));
+        Some(channels)
+    }
+}
+
+/// Whether the engine is to take an output as worn on the head. Some sound cards say they are headphones and have six loudspeakers; the engine would
+/// give those two channels. Nobody wears six: what Windows mixes 5.1 for gets 5.1.
+fn heard(worn: u32, speakers: Option<u16>) -> u32 {
+    if speakers == Some(6) { 0 } else { worn }
+}
+
+/// What Windows mixes for and what the engine made of it: a player with more than two loudspeakers sees here which of the two left some out. (The
+/// engine asks the same question, and has a layout for two, for six, and for eight and more; on the head it takes two or eight.)
+fn layout(speakers: Option<u16>, engines: u32) -> String {
+    let speakers = speakers.map_or("an unknown number of".to_owned(), |n| n.to_string());
+    let engines = match engines {
+        0 => "stereo".to_owned(),
+        3 => "5.1".to_owned(),
+        10 => "7.1 or more".to_owned(),
+        other => format!("number {other}"),
+    };
+    format!("Windows mixes for {speakers} channels on it, the engine's layout is {engines}")
 }
 
 fn by_id(id: &str) -> Option<IMMDevice> {
@@ -473,6 +511,33 @@ mod tests {
         let of = |from: u32, what: fn((bool, bool)) -> bool| (from..60).filter(|&before| what(others_too(before))).collect::<Vec<_>>();
         assert_eq!((of(PATIENCE, |it| it.0), of(PATIENCE, |it| it.1)), (vec![10, 30, 50], vec![10]));
         assert_eq!((of(0, |it| it.0), of(0, |it| it.1)), (vec![10, 30, 50], vec![10]));
+    }
+
+    #[test]
+    fn six_loudspeakers_are_no_headphones() {
+        assert_eq!([heard(1, Some(6)), heard(0, Some(6)), heard(1, Some(2)), heard(1, Some(8)), heard(1, None), heard(0, Some(2))], [0, 0, 1, 1, 1, 0]);
+    }
+
+    #[test]
+    fn the_log_says_how_many_loudspeakers_there_are_and_what_the_engine_made_of_it() {
+        assert_eq!(layout(Some(6), 0), "Windows mixes for 6 channels on it, the engine's layout is stereo");
+        assert_eq!(layout(Some(6), 3), "Windows mixes for 6 channels on it, the engine's layout is 5.1");
+        assert_eq!(layout(None, 12), "Windows mixes for an unknown number of channels on it, the engine's layout is number 12");
+    }
+
+    /// The usual output of this PC, if there is one: only asked.
+    #[test]
+    fn an_output_says_how_many_loudspeakers_it_has() {
+        // SAFETY: Windows' interfaces, on this test's own thread.
+        let named = unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let Ok(all) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else { return };
+            let Ok(named) = all.GetDefaultAudioEndpoint(eRender, windows::Win32::Media::Audio::eConsole) else { return };
+            named
+        };
+        let there = speakers(&named);
+        println!("speakers: {there:?}");
+        assert!(there.is_none_or(|n| (1..=32).contains(&n)));
     }
 
     #[test]

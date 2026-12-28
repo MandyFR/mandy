@@ -444,7 +444,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float uvDiff = sqrt(du * du + dv * dv);
         float normalRejParam = asfloat(cbMain_d[8].w);
 
-        float accNormalConf = 0.0f;
+        // Where nothing is compared below (the parameter is 0 at the lowest setting of the indirect light) the history keeps
+        // its weight. The title leaves 0 here, and every frame of that setting then starts from nothing: grain that crawls.
+        float accNormalConf = 1.0f;
 
         [branch]
         if (normalRejParam > 0.0f)

@@ -138,6 +138,7 @@ pub mod reflect;
 pub mod vignette;
 // option-only: begin
 mod class_bits;
+mod lifted_limits;
 pub mod postfx;
 pub mod raw_reflections;
 // option-only: end

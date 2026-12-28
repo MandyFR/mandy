@@ -87,6 +87,11 @@ fn say(what: Changed) {
     }
 }
 
+/// Something that a panel shows was turned on or off elsewhere.
+pub(crate) fn changed() {
+    tell();
+}
+
 fn tell() {
     say(Changed::Look);
 }

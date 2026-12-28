@@ -1,10 +1,12 @@
-//! How evenly the pictures of frame generation come: the card's own clock at the end of each one's list. The log says it now and then, as the frames'
+//! How evenly the pictures of frame generation come: each one's time is when it was handed to Windows, or when the card was through with it if that was
+//! later (its own clock at the end of the picture's list, laid beside the processor's). The log says it now and then, as the frames'
 //! figures count the engine's alone, and a picture that comes right behind the one before is worth nothing to the eye.
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
 /// Pictures on their way at the most whose times are asked for; more than the window ever has.
 const PLACES: usize = 32;
@@ -17,15 +19,27 @@ pub(super) struct Even {
     heap: ID3D12QueryHeap,
     back: ID3D12Resource,
     at: *const u64,
-    /// Ticks a millisecond.
-    ticks: f64,
+    queue: ID3D12CommandQueue,
+    /// Ticks a millisecond, the card's and the processor's, and a moment as both of them have it.
+    ticks: [f64; 2],
+    both: [u64; 2],
     next: usize,
-    /// The place of a time, and the signal behind the list that writes it.
-    waiting: VecDeque<(usize, u64)>,
-    last: Option<u64>,
+    waiting: VecDeque<Shown>,
+    last: Option<f64>,
     /// Milliseconds from one picture to the next.
     gaps: Vec<f64>,
+    /// How many of them the card was not through with when they were handed over.
+    late: usize,
     said: Instant,
+}
+
+/// A picture whose list is on its way.
+struct Shown {
+    /// The place of the card's time, and the signal behind the list that writes it.
+    place: usize,
+    until: u64,
+    /// When it was handed to Windows, by the processor's clock. (One that was drawn and then left out never is.)
+    given: Option<i64>,
 }
 
 // SAFETY: the memory is the buffer's, mapped for as long as it lives, and only read behind the window's lock.
@@ -53,9 +67,36 @@ impl Even {
             let gone = || windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
             let (heap, back): (ID3D12QueryHeap, ID3D12Resource) = (heap.ok_or_else(gone)?, back.ok_or_else(gone)?);
             back.Map(0, None, Some(&mut at))?;
-            let ticks = queue.GetTimestampFrequency()? as f64 / 1000.0;
-            Ok(Even { heap, back, at: at.cast(), ticks, next: 0, waiting: VecDeque::new(), last: None, gaps: Vec::new(), said: Instant::now() })
+            // (Neither of these fails on any Windows there is.)
+            let mut second = 0;
+            QueryPerformanceFrequency(&mut second);
+            let ticks = [queue.GetTimestampFrequency()? as f64 / 1000.0, second as f64 / 1000.0];
+            let mut even = Even {
+                heap,
+                back,
+                at: at.cast(),
+                queue: queue.clone(),
+                ticks,
+                both: [0; 2],
+                next: 0,
+                waiting: VecDeque::new(),
+                last: None,
+                gaps: Vec::new(),
+                late: 0,
+                said: Instant::now(),
+            };
+            even.compares()?;
+            Ok(even)
         }
+    }
+
+    /// Asks for the moment both clocks have.
+    fn compares(&mut self) -> windows::core::Result<()> {
+        let [mut card, mut own] = [0; 2];
+        // SAFETY: a plain question.
+        unsafe { self.queue.GetClockCalibration(&mut card, &mut own)? };
+        self.both = [card, own];
+        Ok(())
     }
 
     /// Behind what draws a picture in `list`, which is open and whose signal will be `until`; `done`: the card's last one.
@@ -71,16 +112,35 @@ impl Even {
             list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, i as u32);
             list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, i as u32, 1, &self.back, i as u64 * 8);
         }
-        self.waiting.push_back((i, until));
+        self.waiting.push_back(Shown { place: i, until, given: None });
+    }
+
+    /// The picture whose list has the signal `until` was handed to Windows now.
+    pub(super) fn given(&mut self, until: u64) {
+        let mut now = 0;
+        // SAFETY: a plain question.
+        unsafe { QueryPerformanceCounter(&mut now) };
+        if let Some(shown) = self.waiting.iter_mut().rfind(|shown| shown.until == until) {
+            shown.given = Some(now);
+        }
     }
 
     fn read(&mut self, done: u64) {
-        while let Some(&(i, _)) = self.waiting.front().filter(|&&(_, until)| until <= done) {
+        while let Some(shown) = self.waiting.front().filter(|shown| shown.until <= done) {
+            let (place, given) = (shown.place, shown.given);
+            // (The last one is through, and waits for its time.)
+            if given.is_none() && self.waiting.len() == 1 {
+                break;
+            }
             self.waiting.pop_front();
+            let Some(given) = given else { continue };
             // SAFETY: within the mapped buffer; the list that wrote it has run.
-            let at = unsafe { self.at.add(i).read_volatile() };
+            let through = unsafe { self.at.add(place).read_volatile() };
+            let [through, given] = [(through.wrapping_sub(self.both[0]) as i64, self.ticks[0]), (given - self.both[1] as i64, self.ticks[1])].map(|(n, ticks)| n as f64 / ticks);
+            self.late += usize::from(through > given);
+            let at = through.max(given);
             if let Some(last) = self.last.replace(at) {
-                let gap = at.saturating_sub(last) as f64 / self.ticks;
+                let gap = (at - last).max(0.0);
                 if gap < APART {
                     self.gaps.push(gap);
                 }
@@ -89,9 +149,14 @@ impl Even {
         if self.said.elapsed() >= EVERY {
             self.said = Instant::now();
             if let Some(line) = said(&mut self.gaps) {
-                tracing::info!("frame generation: {line}");
+                tracing::info!("frame generation: {line}; the card was not through with {} when their time came", self.late);
             }
             self.gaps.clear();
+            self.late = 0;
+            // (The clocks drift. If this fails the old moment stays.)
+            if self.compares().is_ok() {
+                self.last = None;
+            }
         }
     }
 
@@ -99,6 +164,11 @@ impl Even {
     #[cfg(test)]
     pub(super) fn gaps(&self) -> &[f64] {
         &self.gaps
+    }
+
+    #[cfg(test)]
+    pub(super) fn late(&self) -> usize {
+        self.late
     }
 
     /// The next picture does not follow the last one (none were made in between).

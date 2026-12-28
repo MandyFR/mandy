@@ -224,6 +224,11 @@ fn ptr_ok(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
 }
 
+/// Where the program turns the camera, and how that begins.
+pub(crate) fn camera() -> (usize, &'static [u8]) {
+    (LOOK_PULL, &LOOK_PULL_PROLOGUE)
+}
+
 /// The look hook is in: the mouse aims 1:1.
 pub fn installed() -> bool {
     BASE.load(Ordering::Acquire) != 0
@@ -242,8 +247,12 @@ pub(super) unsafe fn install_asked(base: usize) {
         tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
     }
     let Some(aim) = aim.filter(|aim| aim.native) else {
-        // SAFETY: the caller's promise.
-        unsafe { watch(base) };
+        if crate::library::controls_are_a_mods() {
+            tracing::info!("camera: a mod turns it, so Frame Warp has nothing to turn");
+        } else {
+            // SAFETY: the caller's promise.
+            unsafe { watch(base) };
+        }
         return;
     };
     // SAFETY: the caller's promise.
@@ -349,7 +358,57 @@ pub(crate) unsafe fn looked(block: u64, now_ms: u32) -> (bool, bool) {
     if !block_locked {
         LOOKED_US.store(now_us(), Ordering::Relaxed);
     }
+    if crate::sdl::gyro::is_there() {
+        if !block_locked && crate::frame::is_the_games() {
+            let [yaw, pitch] = gyro_turn(block as usize, now_ms);
+            if yaw != 0.0 || pitch != 0.0 {
+                // SAFETY: the live block, as above.
+                unsafe { add_turn(block, now_ms, yaw * zoom(block, 0x30), pitch * zoom(block, 0x34)) };
+            }
+        } else if locked {
+            crate::sdl::gyro::take();
+        }
+    }
     (block_locked, locked)
+}
+
+/// One of the block's two scales of a look (0x30 sideways, 0x34 up and down): less than 1 through a scope.
+///
+/// # Safety
+/// A live `LookInputBlock`.
+unsafe fn zoom(block: u64, at: usize) -> f32 {
+    // SAFETY: as the caller promises.
+    let z = unsafe { (block as *const u8).add(at).cast::<f32>().read_unaligned() };
+    if (0.02..=2.0).contains(&z) { z } else { 1.0 }
+}
+
+/// Adds a turn in radians to what the sticks turned: left and up are more. The game then takes the look for a pad's, made now.
+///
+/// # Safety
+/// A live `LookInputBlock` that no camera holds.
+unsafe fn add_turn(block: u64, now_ms: u32, heading: f32, pitch: f32) {
+    // SAFETY: as the caller promises.
+    unsafe {
+        for (at, by) in [(0, heading), (4, pitch)] {
+            let turn = (block as *mut u8).add(at).cast::<f32>();
+            let was = turn.read_unaligned();
+            turn.write_unaligned(if was.is_finite() { was + by } else { by });
+        }
+        (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
+        (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
+        (block as *mut u8).add(0x94).write(1);
+    }
+}
+
+/// How far the controller turned since the last tick. A second camera asks in the same tick and gets the same.
+fn gyro_turn(block: usize, engine_ms: u32) -> [f32; 2] {
+    static LAST: std::sync::Mutex<(usize, u64, u32, [f32; 2])> = std::sync::Mutex::new((0, 0, 0, [0.0; 2]));
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = now_us();
+    if !share_latched(last.0, block, last.1, now, last.2, engine_ms) {
+        *last = (block, now, engine_ms, crate::sdl::gyro::take());
+    }
+    last.3
 }
 
 unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
@@ -374,12 +433,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     }
 
     let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed)) * if AIMING.load(Ordering::Relaxed) { *AIMED } else { 1.0 };
-    // SAFETY: these are the two look scales in the live LookInputBlock.
-    let zoom = |at: usize| {
-        let z = unsafe { (block as *const u8).add(at).cast::<f32>().read_unaligned() };
-        if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
-    };
-    let (sx, sy) = (zoom(0x30), zoom(0x34));
+    // SAFETY: the live `LookInputBlock` the look just filled.
+    let (sx, sy) = unsafe { (zoom(block, 0x30), zoom(block, 0x34)) };
     let inv_y = INVERT_Y.load(Ordering::Relaxed);
     let [dx, dy] = take_delta(block as usize, now_ms);
     if let Some(told) = crate::aim::told() {
@@ -395,15 +450,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             // up (dy < 0) raises the pitch.
             let dh = -dx * sens * sx;
             let dp = if inv_y { dy } else { -dy } * sens * sy;
-            let heading = (block as *mut u8).cast::<f32>();
-            let pitch = (block as *mut u8).add(0x04).cast::<f32>();
-            let (h, p) = (heading.read_unaligned(), pitch.read_unaligned());
-            heading.write_unaligned(if h.is_finite() { h + dh } else { dh });
-            pitch.write_unaligned(if p.is_finite() { p + dp } else { dp });
-            // As a pad's look would leave it: the input fresh, now.
-            (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
-            (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
-            (block as *mut u8).add(0x94).write(1);
+            add_turn(block, now_ms, dh, dp);
         }
     });
 }
@@ -915,7 +962,7 @@ fn raw_input(lparam: isize) {
         // Require at least 4 raw counts in a single packet so nudging the desk
         // does not switch live prompts back to keyboard/mouse.
         if mouse.lLastX.saturating_abs().saturating_add(mouse.lLastY.saturating_abs()) >= 4 {
-            crate::pad::note_input(crate::pad::LastInput::KeyboardMouse);
+            crate::pad::note_mouse();
         }
         if STICK_ROUTED.load(Ordering::Relaxed) {
             STICK_DELTA.add(mouse.lLastX, mouse.lLastY);
@@ -1645,7 +1692,7 @@ fn consider(best: &mut Option<(f32, Hover)>, area: f32, hover: Hover) {
 }
 
 /// Highlight background vtable present as a direct child of selectable Pause and
-/// Settings list rows on build `1.0.2.1` (Settings group headers and separators
+/// Settings list rows on build `b99f876b` (Settings group headers and separators
 /// omit it; focusing a header snaps list selection back to item 0).
 const ROW_HIGHLIGHT_VTABLE: u64 = 0x061a_0f90;
 
@@ -1984,6 +2031,16 @@ mod tests {
         // For as long as it is asked for.
         std::thread::sleep(std::time::Duration::from_micros(super::MINIGAME_LOCK_US + 20_000));
         assert!(!crate::aim::looks());
+    }
+
+    #[test]
+    fn a_turn_adds_to_the_sticks_and_is_new() {
+        let mut block = [0.0f32; 40];
+        (block[0], block[1]) = (0.125, f32::NAN);
+        // SAFETY: a block of the test's that reaches as far as what is written.
+        unsafe { super::add_turn(block.as_mut_ptr() as u64, 123, -0.25, 0.125) };
+        assert_eq!(block[..2], [-0.125, 0.125]);
+        assert_eq!((block[0x8c / 4], block[0x90 / 4].to_bits(), block[0x94 / 4].to_bits()), (1.0, 123, 1));
     }
 
     #[test]

@@ -36,6 +36,18 @@ fn hidden([width, height]: [u32; 2]) -> Option<usize> {
         .map(|w| w.0 as usize)
 }
 
+#[test]
+fn streamlines_pictures_wait_for_the_refresh_if_the_player_wants_no_tears() {
+    // Tears are fine: nobody waits, but for the player's own row.
+    assert_eq!((interval(true, true, 0, false), interval(true, true, 1, false), interval(true, true, 3, false)), (0, 1, 1));
+    // They are not.
+    assert_eq!((interval(true, true, 0, true), interval(true, true, 2, true)), (1, 1));
+    // A thread of ours sees to the time, or Streamline cannot wait.
+    assert_eq!((interval(true, false, 0, true), interval(true, false, 1, true)), (0, 0));
+    // No pictures between: the window's buffers see to the tears.
+    assert_eq!((interval(false, false, 0, true), interval(false, true, 2, false)), (0, 2));
+}
+
 /// A texture of the engine's object `object` with these texels of four bytes.
 fn texture(gpu: &Gpu, all: &Textures, object: usize, [width, height]: [u32; 2], format: u32, texel: impl Fn(u32, u32) -> u32) -> Arc<Tex> {
     let tex = all.of(object, &[3, 0, 0, 0, width, 0, height, 1 | 1 << 16, format, 1, 0, 0, 5, 0]).unwrap();
@@ -415,6 +427,46 @@ fn a_larger_picture_is_brought_to_the_window_as_light() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+/// Buffers that keep their size while the window has another shape have all of the picture and of its interface, narrower or lower, and black beside it.
+#[test]
+fn a_picture_in_buffers_that_stay_is_whole() {
+    let Some(gpu) = Gpu::get() else { return };
+    let textures = Textures::new(&gpu.device).unwrap();
+    const SIZE: [u32; 2] = [32, 16];
+    const QUARTERS: [u32; 4] = [0xff20_30c0, 0xff20_c030, 0xffc0_3020, 0xff80_8080];
+    let quarter = |x: u32, y: u32| QUARTERS[(usize::from(x >= 16)) + 2 * usize::from(y >= 8)];
+    let under = texture(&gpu, &textures, 0x100, SIZE, 28, quarter);
+    // The interface covers its last quarter.
+    let over = texture(&gpu, &textures, 0x200, SIZE, 28, |x, y| if x >= 16 && y >= 8 { 0xff10_f0f0 } else { 0 });
+    let mut pass = Pass::new(&gpu.device).unwrap();
+    pass.wanted = || PLAIN;
+    for inside in [[32, 32], [64, 16], [32, 16], [20, 40]] {
+        let canvas = Canvas::of(SIZE, Some(inside)).within(SIZE);
+        for over in [None, Some(&*over)] {
+            let shot = drawn_on(&gpu, &mut pass, canvas, DXGI_FORMAT_R8G8B8A8_UNORM, 0.0, &under, false, over);
+            for (i, colour) in QUARTERS.into_iter().enumerate() {
+                let [x, y] = [i % 2, i / 2].map(|n| 1 + 2 * n as u32);
+                let place = [canvas.at[0] + canvas.picture[0] * x / 4, canvas.at[1] + canvas.picture[1] * y / 4];
+                let colour = if i == 3 && over.is_some() { 0xff10_f0f0 } else { colour };
+                let is = at(&shot, place[0], place[1]);
+                assert!(near(eight(is), eight(colour), 2), "{inside:?}, quarter {i}: {is:x} for {colour:x}, {canvas:?}");
+            }
+            if !canvas.is_filled() {
+                assert_eq!([at(&shot, 0, 0), at(&shot, 31, 15)], [0xff00_0000; 2], "{inside:?}: black beside it");
+            }
+        }
+    }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+#[test]
+fn frame_warp_leaves_a_frame_to_xess_while_that_is_asked_for() {
+    assert!(intels_takes(true, 1));
+    // Turned off in F1, or another's buffers: Frame Warp has it.
+    assert!(!intels_takes(true, 0) && !intels_takes(false, 1));
+}
+
 /// The picture gets brighter as light does, on either kind of screen, and what lies over it stays as it is.
 #[test]
 fn the_picture_is_brighter_under_the_interface() {
@@ -558,7 +610,7 @@ fn an_interface_for_an_ordinary_screen_is_brought_to_a_bright_one() {
     let shot = drawn(100.0, &under, true, Some(&over));
     assert_eq!(ten(at(&shot, 0, 0)), [520; 3], "white");
     // Seen as an ordinary screen shows it, the interface has its own colours again, and the picture is as it was where nothing covers it.
-    let seen = plain(&shot).unwrap();
+    let seen = plain_up_to(&shot, 1.0).unwrap();
     for (x, c) in colours.iter().enumerate().take(4) {
         let there = u32::from_le_bytes(seen[4 * x..4 * x + 4].try_into().unwrap());
         assert!(near(eight(there), eight(*c), 2), "{x}: {there:x} for {c:x}");
@@ -653,7 +705,8 @@ fn a_library_makes_pictures_between_those_of_a_window() {
 }
 
 /// A card that has all it can do, with the processor two frames ahead of it as the engine is: the pictures between two frames come in even steps all the
-/// same. `LEONIDA_NATIVE_DLSSG_EACH`: so many to a frame; `LEONIDA_NATIVE_DLSSG_LOAD`: milliseconds of the card's to a frame.
+/// same. `LEONIDA_NATIVE_DLSSG_EACH`: so many to a frame; `LEONIDA_NATIVE_DLSSG_LOAD`: milliseconds of the card's to a frame; `LEONIDA_NATIVE_DLSSG_LONG`: half of them are
+/// programs that take so many milliseconds in one piece, as large effects do.
 #[test]
 #[ignore = "keeps the card busy for some seconds, on one with DLSS frame generation: by name, alone"]
 fn generated_pictures_come_evenly_on_a_busy_card() {
@@ -684,7 +737,10 @@ fn generated_pictures_come_evenly_on_a_busy_card() {
         gpu.run(|l| works(l, 100));
         takes = began.elapsed().as_secs_f64() * 10.0;
     }
-    let times = (load / takes).round().max(1.0) as u32;
+    let long = f64::from(number("LEONIDA_NATIVE_DLSSG_LONG", 5));
+    let slow = (long > 0.0).then(|| Slow::new(&gpu, long)).flatten();
+    let pieces = if slow.is_some() { (load / 2.0 / long).round().max(1.0) as u32 } else { 0 };
+    let times = ((load - f64::from(pieces) * long) / takes).round().max(1.0) as u32;
     // SAFETY: plain creations.
     let (fence, lists): (ID3D12Fence, Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList7)>) = unsafe {
         let list = |_| {
@@ -707,6 +763,7 @@ fn generated_pictures_come_evenly_on_a_busy_card() {
             a.Reset().unwrap();
             l.Reset(a, None).unwrap();
             works(l, times);
+            (0..pieces).for_each(|_| slow.iter().for_each(|s| s.record(l)));
             let inputs = generate::copied(l, &depth, &vectors, generate::tests::SAID_LARGE);
             l.Close().unwrap();
             gpu.queue.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
@@ -736,10 +793,61 @@ fn generated_pictures_come_evenly_on_a_busy_card() {
         "{}x, {times} copies of {takes:.3} ms, a frame every {took:.1} ms: {} pictures {mean:.1} ms apart, 10 % after less than {:.1}, half after {:.1}, 10 % after more than {:.1}, {close} of 100 too close; {} made; {:?}",
         each + 1, gaps.len(), at(10), at(50), at(90), s.generated.made(), s.whys
     );
+    println!("{pieces} pieces of {long} ms; the card was late with {}", s.generated.late());
     let said = gpu.complaints();
     assert!(s.whys.is_empty() && said.is_empty(), "{}", said.join(" | "));
-    // (Half of them, when they went to the card behind the engine's lists.)
+    // (Half of them, when they went to the card behind the engine's lists; a fifth at 6x, when they were drawn as late as they were shown.)
     assert!(close <= 10 && gaps.len() as f64 > 0.8 * s.generated.made() as f64, "{close} of 100");
+}
+
+/// One long piece of work for the card.
+struct Slow {
+    signature: ID3D12RootSignature,
+    pipeline: ID3D12PipelineState,
+    into: ID3D12Resource,
+    rounds: u32,
+}
+
+impl Slow {
+    const GROUPS: u32 = 2048;
+
+    /// One that takes `ms`; nothing without a compiler here.
+    fn new(gpu: &Gpu, ms: f64) -> Option<Slow> {
+        let code = super::super::pipelines::tests::compiled(
+            "cs_6_0",
+            "[RootSignature(\"UAV(u0), RootConstants(num32BitConstants=1, b0)\")] [numthreads(64, 1, 1)]
+            void main(uint3 at : SV_DispatchThreadID) { float x = at.x; for (uint n = 0; n < rounds; ++n) x = sin(x) * 1.7 + n; to.Store(at.x * 4, asuint(x)); }"
+                .replacen("[Root", "RWByteAddressBuffer to : register(u0); cbuffer C : register(b0) { uint rounds; }; [Root", 1)
+                .as_str(),
+        )?;
+        let into = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, u64::from(Self::GROUPS) * 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        // SAFETY: plain creations; the program holds its own signature, and lives for the calls.
+        let mut slow = unsafe {
+            let signature = gpu.device.CreateRootSignature(0, &code).unwrap();
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC { CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() }, ..Default::default() };
+            Slow { signature, pipeline: gpu.device.CreateComputePipelineState(&desc).unwrap(), into, rounds: 1000 }
+        };
+        // (The card needs a moment until it runs at its full clock.)
+        for _ in 0..6 {
+            let began = Instant::now();
+            gpu.run(|l| (0..8).for_each(|_| slow.record(l)));
+            let took = began.elapsed().as_secs_f64() * 1000.0 / 8.0;
+            slow.rounds = (f64::from(slow.rounds) * (ms / took).clamp(0.1, 10.0)).round().max(1.0) as u32;
+        }
+        Some(slow)
+    }
+
+    fn record(&self, l: &ID3D12GraphicsCommandList7) {
+        // SAFETY: an open list; all of it lives longer than the card has it.
+        unsafe {
+            l.SetComputeRootSignature(&self.signature);
+            l.SetPipelineState(&self.pipeline);
+            l.SetComputeRootUnorderedAccessView(0, self.into.GetGPUVirtualAddress());
+            l.SetComputeRoot32BitConstant(1, self.rounds, 0);
+            l.Dispatch(Self::GROUPS, 1, 1);
+            l.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        }
+    }
 }
 
 /// Streamline itself, on a window nobody sees: it makes pictures at our presents, stops and begins again, takes buffers of another size, and once it is
@@ -750,6 +858,7 @@ fn generated_pictures_come_evenly_on_a_busy_card() {
 fn streamline_makes_pictures_and_leaves_the_window_to_ours() {
     use super::super::{dlss, nvidia_files};
     leonida_native_core::logging::init();
+    super::super::testgpu::unlocker();
     // SAFETY: plain questions.
     let card = unsafe { CreateDXGIFactory1::<IDXGIFactory1>().unwrap().EnumAdapters1(0).unwrap().GetDesc1().unwrap() };
     let name = String::from_utf16_lossy(&card.Description).trim_end_matches('\0').to_owned();
@@ -809,6 +918,9 @@ fn streamline_makes_pictures_and_leaves_the_window_to_ours() {
         let s = lock(&screen.0);
         (s.chain.as_ref().map(|c| (c.through, c.buffers)), s.generated.made(), s.whys.clone())
     };
+    if streamline::keeps_buffers() {
+        assert_eq!(lock(&screen.0).chain.as_ref().map(|c| c.size), Some([1280, 720]), "made once");
+    }
     let through = state();
     streamline::retire("the test says so");
     let after = goes(&scene, 20, true);
@@ -817,8 +929,9 @@ fn streamline_makes_pictures_and_leaves_the_window_to_ours() {
     let said = gpu.complaints();
     assert_eq!((through.0, menu, off, after), (Some((true, streamline::BUFFERS)), 0, 0, 0));
     assert!(world >= 60 && larger >= 15 && barred[0] >= 70, "{world} {larger} {barred:?}");
-    assert_eq!(own.0, Some((false, BUFFERS)));
-    assert!(own.1 > 0 || generate::wanted().is_err(), "ours makes them");
+    // (With MFG Unlocker the window stays Streamline's.)
+    assert_eq!(own.0, Some(if streamline::is_over() { (false, BUFFERS) } else { (true, streamline::BUFFERS) }));
+    assert!(own.1 > 0 || generate::wanted().is_err() || !streamline::is_over(), "ours makes them");
     assert!(own.2.is_empty() && said.is_empty(), "{:?} {}", own.2, said.join(" | "));
 }
 
@@ -937,4 +1050,30 @@ fn the_filters_are_the_usual_engines() {
     assert!(said.is_empty(), "{}", said.join(" | "));
     // Nothing is set: there is nothing of them.
     assert_eq!(Filters::now(), None);
+}
+
+/// Sky and water by day were one white in the file, though the screen showed them.
+#[test]
+fn a_bright_picture_keeps_what_is_above_white() {
+    let code = |nits: f64| {
+        let p = (nits / 10000.0f64).powf(0.1593017578125);
+        ((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p)).powf(78.84375)
+    };
+    let grey = |nits: f64, top: f64| dimmed([code(nits); 3], 100.0, top)[1];
+    // (Nothing above white: every one as it is.)
+    assert!((grey(100.0, 1.0) - 1.0).abs() < 1e-3 && (grey(300.0, 1.0) - 1.0).abs() < 1e-9);
+    // Up to half of white nothing changes, above it brighter stays brighter, and the brightest is white.
+    assert!((grey(40.0, 4.0) - grey(40.0, 1.0)).abs() < 1e-9);
+    let steps = [50.0, 100.0, 200.0, 300.0, 400.0].map(|nits| grey(nits, 4.0));
+    assert!(steps.windows(2).all(|s| s[1] > s[0] + 0.02), "{steps:?}");
+    assert!((steps[4] - 1.0).abs() < 1e-3, "{steps:?}");
+    // How bright it gets: a tenth of the picture is at four times white; a single texel does not count.
+    let shot = |bright: usize| {
+        let word = |nits: f64| (0..3).fold(0u32, |w, i| w | ((code(nits) * 1023.0).round() as u32) << (10 * i));
+        let rows = (0..34_000).flat_map(|i| word(if i < bright { 400.0 } else { 20.0 }).to_le_bytes()).collect();
+        Shot { size: [340, 100], format: DXGI_FORMAT_R10G10B10A2_UNORM, pitch: 4 * 340, rows, white: 100.0 }
+    };
+    assert!((brightest(&shot(3_400)) - 4.0).abs() < 0.1, "{}", brightest(&shot(3_400)));
+    assert_eq!(brightest(&shot(1)), 1.0);
+    assert_eq!(brightest(&Shot { white: 0.0, ..shot(3_400) }), 1.0);
 }

@@ -356,6 +356,8 @@ impl Submission {
         let done: [u64; QUEUES] = std::array::from_fn(|which| unsafe { self.cards[which].done.GetCompletedValue() });
         if done.contains(&u64::MAX) {
             super::crash::stops();
+            // Before any list goes back and is begun anew: what the runtime kept is read as it stood when the card stopped.
+            super::crash::told(&self.device);
         }
         // (Behind that: a batch that is through finds the words it wrote in memory before its own is.)
         self.signals.look();
@@ -369,9 +371,7 @@ impl Submission {
                     landing.pop_front().expect("just seen")
                 };
                 for (pair, marks) in &l.ran {
-                    if let Some(clock) = clock::running() {
-                        clock.landed(card.kind, *pair, marks);
-                    }
+                    clock::landed(card.kind, *pair, marks);
                     super::work::landed(card.kind, *pair);
                     self.give_back(*pair);
                 }
