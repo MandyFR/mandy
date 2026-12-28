@@ -272,6 +272,9 @@ counts! {
     /// Constants copied for a list, and their bytes.
     beside,
     beside_bytes,
+    /// Constants of a program that were looked up, and those the list still had from the same entry of the same table.
+    constants,
+    constants_kept,
 }
 
 impl Renderer {
@@ -495,7 +498,7 @@ impl Renderer {
             n(&c.changes),
             n(&c.entered),
             n(&c.handed)
-        )
+        ) + &format!("; {} constants of programs, {} of them where the list had them", n(&c.constants), n(&c.constants_kept))
     }
 }
 
@@ -595,6 +598,8 @@ struct Set {
     values: [u64; 64],
     /// Parameters of `values` that were set for this signature.
     valid: u64,
+    /// The table (its stamp) and the entry a value was found by, where that would find the same again ([`Recorder::lasts`]).
+    from: [(u64, u32); 64],
     /// The root constants: at which parameter and how many ([`NONE`]: none yet), and the words. (A stage has one block of them, and there are two at most.)
     blocks: [(u32, u32); 2],
     words: [[u32; 64]; 2],
@@ -602,7 +607,7 @@ struct Set {
 
 impl Default for Set {
     fn default() -> Self {
-        Set { signature: 0, system: false, values: [0; 64], valid: 0, blocks: [(NONE, 0); 2], words: [[0; 64]; 2] }
+        Set { signature: 0, system: false, values: [0; 64], valid: 0, from: [(0, 0); 64], blocks: [(NONE, 0); 2], words: [[0; 64]; 2] }
     }
 }
 
@@ -706,14 +711,22 @@ pub(crate) struct Recorder {
     word_scratch: Vec<u32>,
     /// A table of the call that is being recorded is longer than [`MOST_WORDS`]: the call is left out.
     too_long: bool,
-    /// The switch ([`counts_lists`]).
+    /// Switches ([`counts_lists`], [`keeps_constants`]).
     counts_lists: bool,
+    keeps_constants: bool,
 }
 
 /// `LEONIDA_NATIVE_RENDER_LIST_COUNTED=1`: whoever records into a list counts that it has it, as before ([`Borrowed`]).
 fn counts_lists() -> bool {
     static COUNTED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| leonida_native_core::switch::on("LEONIDA_NATIVE_RENDER_LIST_COUNTED"));
     *COUNTED
+}
+
+/// `LEONIDA_NATIVE_RENDER_CONSTANTS_KEPT=0`: the address of a program's constants is looked up for every draw, as before ([`Recorder::lasts`]).
+fn keeps_constants() -> bool {
+    const SWITCH: &str = "LEONIDA_NATIVE_RENDER_CONSTANTS_KEPT";
+    static KEPT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os(SWITCH).is_none() || leonida_native_core::switch::on(SWITCH));
+    *KEPT
 }
 
 /// Reads a `T` of the context.
@@ -785,6 +798,7 @@ impl Recorder {
             word_scratch: Vec::new(),
             too_long: false,
             counts_lists: counts_lists(),
+            keeps_constants: keeps_constants(),
         })
     }
 
@@ -1874,6 +1888,7 @@ impl Recorder {
         }
         set.valid |= bit;
         set.values[param as usize] = value;
+        set.from[param as usize] = (0, 0);
         let handle = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value };
         // SAFETY: a parameter of the root signature in place, of this kind (the plan is made with it), and a value for it.
         unsafe {
@@ -2159,6 +2174,16 @@ impl Recorder {
         }
     }
 
+    /// Whether an entry's address, once found, is the same until its table is put together anew: then the table's stamp. So it is in a table put together for
+    /// a draw where the entry is a record of that draw's own: its address stands in the cell, and what is copied for it serves the whole list. Not where
+    /// the entry is one of the engine's lasting records, alone or in a ready table: the engine may write those anew while they are bound, and says nothing of it.
+    #[inline]
+    fn lasts(&self, n: usize, i: usize, entry: u32) -> Option<u64> {
+        let t = &self.tables[n][i];
+        let own = t.run == NONE && t.stamp != 0 && t.cells.get(entry as usize).is_some_and(|c| c.known && c.va != 0);
+        own.then_some(t.stamp)
+    }
+
     /// The card's address of a copy of an entry's constants that begins on 256 bytes, made once a list, and their size. (Blocks of constants in
     /// the game's files begin on 16 bytes, which a card of a PC does not take as constants.) `None`: they are no constants, or have no memory.
     unsafe fn beside(&mut self, n: usize, i: usize, entry: u32) -> Option<(u64, u32)> {
@@ -2389,6 +2414,17 @@ impl Recorder {
                 self.set(list, n, param, Kind::Unordered, r.rays.pool());
             }
             for v in &stage.cbvs {
+                self.tally.constants += 1;
+                let place = roots.table_at(v.slot).filter(|_| self.keeps_constants);
+                // (Another table, list or signature: another stamp, or nothing valid.)
+                if let Some(i) = place
+                    && let Some(stamp) = self.lasts(n, i, v.entry)
+                    && self.sets[n].valid & 1 << v.param != 0
+                    && self.sets[n].from[v.param as usize] == (stamp, v.entry)
+                {
+                    self.tally.constants_kept += 1;
+                    continue;
+                }
                 let va = match roots.table_at(v.slot) {
                     Some(i) => match self.bytes_of(n, i, v.entry) {
                         va if va % 256 == 0 => va,
@@ -2405,6 +2441,11 @@ impl Recorder {
                     }
                 }
                 self.set(list, n, v.param, Kind::Constants, if va == 0 { nothing } else { va });
+                if va != 0
+                    && let Some(stamp) = place.and_then(|i| self.lasts(n, i, v.entry))
+                {
+                    self.sets[n].from[v.param as usize] = (stamp, v.entry);
+                }
             }
             for (all, (first, count), values, kind) in
                 [(&stage.root_srvs, roots.shader, shader, Kind::Shader), (&stage.root_uavs, roots.unordered, unordered, Kind::Unordered)]
