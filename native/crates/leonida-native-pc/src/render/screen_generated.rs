@@ -31,11 +31,22 @@ const ENOUGH: u32 = 8;
 const AWAKE: Duration = Duration::from_micros(1200);
 
 /// Whether `by`'s pictures are made beside the engine's next frame. (AMD's library has its own way with queues, Intel's makes them at the present.)
-/// `LEONIDA_NATIVE_RENDER_PICTURES_BESIDE=0`: nobody's.
+///
+/// Not on a card with 10 GiB or less: its copies take memory such a card has not. Measured on an RTX 4070 of a laptop with 8 GB, 2560x1440 with DLSS's
+/// Quality, one run each: with MVFG nothing gained, and with DLSS's frame generation 0.2 GB more on a card that is a gigabyte over what it has already.
+/// `LEONIDA_NATIVE_RENDER_PICTURES_BESIDE=1`: there too; `0`: nobody's.
 pub(super) fn made_beside(by: Generator) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    matches!(by, Generator::Dlss | Generator::Mvfg)
-        && *ON.get_or_init(|| !std::env::var("LEONIDA_NATIVE_RENDER_PICTURES_BESIDE").is_ok_and(|v| matches!(v.trim(), "0" | "off")))
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| said_of_beside(std::env::var("LEONIDA_NATIVE_RENDER_PICTURES_BESIDE").ok().as_deref()));
+    matches!(by, Generator::Dlss | Generator::Mvfg) && asked.unwrap_or_else(|| !super::super::card::small())
+}
+
+fn said_of_beside(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        Some("0" | "off") => Some(false),
+        Some("1" | "on") => Some(true),
+        _ => None,
+    }
 }
 
 /// Whether the thread that shows pictures presents without the window's lock. `LEONIDA_NATIVE_PRESENT_UNLOCKED=0`: it keeps it.
