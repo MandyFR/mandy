@@ -1343,6 +1343,11 @@ impl Views {
     pub(crate) fn rests(&self, object: usize, stand_in: Arc<Tex>) {
         self.empty_ones().insert(object, stand_in);
         let all = self.seen_in().remove(&object).unwrap_or_default();
+        self.look_again(object, all);
+    }
+
+    /// These views of the object's are written anew, but for those whose slots show something else by now.
+    fn look_again(&self, object: usize, all: Vec<Unborn>) {
         for v in all {
             {
                 let _making = self.places.making(v.slot);
@@ -1354,6 +1359,12 @@ impl Views {
             self.tell_borrowers(v.slot);
         }
         self.went.fetch_add(1, Relaxed);
+    }
+
+    /// The object has another's texture from here on ([`Textures::share`]): its views show that.
+    pub(crate) fn shares(&self, object: usize) {
+        let all = self.seen_in().remove(&object).unwrap_or_default();
+        self.look_again(object, all);
     }
 
     /// Notes a view in the books, which forget those that were written over on the way.

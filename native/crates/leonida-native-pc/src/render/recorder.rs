@@ -319,6 +319,12 @@ impl Renderer {
             }
         }));
         let of = Arc::downgrade(&views);
+        textures.on_sharing(Box::new(move |object| {
+            if let Some(views) = of.upgrade() {
+                views.shares(object);
+            }
+        }));
+        let of = Arc::downgrade(&views);
         textures.on_rest(Box::new(move |object, stand_in| {
             if let Some(views) = of.upgrade() {
                 views.rests(object, stand_in);

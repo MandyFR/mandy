@@ -215,6 +215,44 @@ fn the_window_shows_the_picture_and_the_interface_over_it() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+/// The engine draws into two pictures in turn, and into two for what lies over them. The window shows the same if each two are one texture.
+#[test]
+fn pictures_shown_in_turn_are_one_and_the_window_shows_each_frame() {
+    let Some(gpu) = Gpu::get() else { return };
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    let every = Every::default();
+    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(every.clone()), hidden, |_| Vec::new()).unwrap();
+    lock(&screen.0).shares = true;
+    let (scenes, overs) = ([0x100usize, 0x200], [0x300usize, 0x400]);
+    let picture = |n: u32, x: u32, y: u32| 0xff00_0000 | x * 15 | y * 30 << 8 | n * 20 << 16;
+    // (All of a colour in the column of the frame, and nothing beside it.)
+    let interface = |n: u32, x: u32| if x == n { 0xff30_60c0 } else { 0 };
+    let mut ids = Vec::new();
+    for n in 0..8u32 {
+        let (scene, over) = (scenes[n as usize % 2], overs[n as usize % 2]);
+        let under = texture(&gpu, &textures, scene, [16, 8], 28, |x, y| picture(n, x, y));
+        let above = texture(&gpu, &textures, over, [16, 8], 28, |x, _| interface(n, x));
+        ids.push([under.id, above.id]);
+        let planes = [plane(&scene, 0), plane(&over, 0)];
+        // SAFETY: pictures of the test's, there for the call.
+        unsafe { screen.show(2, planes.as_ptr()) };
+    }
+    // The first two frames each have their own, and from then on there is one of each.
+    assert!(ids[0] != ids[1] && ids[2..].iter().all(|i| *i == ids[1]), "{ids:?}");
+    assert_eq!(textures.counts.shares.load(Relaxed), 2);
+    let shots = lock(&every.0);
+    assert_eq!(shots.len(), 8, "{}", screen.line());
+    for (n, shot) in (0..).zip(shots.iter()) {
+        for (x, y) in (0..16).flat_map(|x| (0..8).map(move |y| (x, y))) {
+            let want = if x == n { 0xff30_60c0 } else { picture(n, x, y) };
+            assert!(near(eight(at(shot, x, y)), eight(want), 1), "frame {n}, {x} {y}: {:x} for {want:x}", at(shot, x, y));
+        }
+    }
+    drop(shots);
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
 #[test]
 fn presents_go_round_with_few_lists_and_let_go_of_what_they_showed() {
     let Some(gpu) = Gpu::get() else { return };

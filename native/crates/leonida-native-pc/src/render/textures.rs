@@ -8,7 +8,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{
-    AtomicU8, AtomicU32, AtomicU64,
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed},
 };
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -168,6 +168,8 @@ pub(crate) struct Tex {
     pub(super) used: stale::Used,
     /// When it was written last before the card looked through it ([`super::noughts`]), and one more (0: it never was).
     looked: AtomicU32,
+    /// More than one object has it, or had ([`Textures::share`]).
+    shared: AtomicBool,
 }
 
 /// What shaders write in place of a depth texture: textures of the same texels, one for each plane, which lie at home as well. The copies there and
@@ -522,6 +524,8 @@ pub(crate) struct Textures {
     twins_changed: OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
     /// Is told the objects of textures whose memory went because nothing was in it, with what stands for them ([`Textures::rests`]).
     resting: OnceLock<Box<StandsIn>>,
+    /// Is told the objects that got another's texture ([`Textures::share`]).
+    sharing: OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
     /// Is told the bytes of the title's memory that were shown for a texture ([`InPlace::show`]) when it is given up.
     left: OnceLock<Box<dyn Fn(u64, u64) + Send + Sync>>,
 }
@@ -539,6 +543,9 @@ pub(crate) struct Counts {
     pub(crate) rests: AtomicU64,
     pub(crate) rest_bytes: AtomicU64,
     pub(crate) woken: AtomicU64,
+    /// Objects that got another's texture, and the bytes of what they had.
+    pub(crate) shares: AtomicU64,
+    pub(crate) share_bytes: AtomicU64,
     /// Textures of the files' kind the game copied into.
     pub(crate) taken_over: AtomicU64,
     pub(crate) bytes: AtomicU64,
@@ -582,6 +589,7 @@ impl Textures {
             born: OnceLock::new(),
             twins_changed: OnceLock::new(),
             resting: OnceLock::new(),
+            sharing: OnceLock::new(),
             left: OnceLock::new(),
         })
     }
@@ -599,6 +607,11 @@ impl Textures {
     /// Who is told of a texture whose memory went because nothing was in it. (Once.)
     pub(crate) fn on_rest(&self, tell: Box<StandsIn>) {
         let _ = self.resting.set(tell);
+    }
+
+    /// Who is told the object that got another's texture. (Once.)
+    pub(crate) fn on_sharing(&self, tell: Box<dyn Fn(usize) + Send + Sync>) {
+        let _ = self.sharing.set(tell);
     }
 
     /// Who is told of memory that was shown for a texture and needs to be no longer. (Once.)
@@ -754,7 +767,7 @@ impl Textures {
         let fits = |t: &Tex| {
             let s = &t.title;
             let (flat, last) = (s.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0 as u32 && s.samples == 1, t.used.last());
-            t.bytes >= RESTS && flat && t.planes == 1 && s.drawn() && t.in_place.is_none() && now.saturating_sub(last) >= stale::OLD_PICTURE && t.looked.load(Relaxed) != last.wrapping_add(1)
+            t.bytes >= RESTS && !t.shared.load(Relaxed) && flat && t.planes == 1 && s.drawn() && t.in_place.is_none() && now.saturating_sub(last) >= stale::OLD_PICTURE && t.looked.load(Relaxed) != last.wrapping_add(1)
         };
         let (object, t) = all.iter().filter(|(_, t)| fits(t)).max_by_key(|(_, t)| t.bytes)?;
         let last = t.used.last();
@@ -800,6 +813,7 @@ impl Textures {
             laid: t.laid,
             used: stale::Used::now(),
             looked: AtomicU32::new(0),
+            shared: AtomicBool::new(false),
         })
     }
 
@@ -882,7 +896,7 @@ impl Textures {
         }
         let twins = Twinned { bytes: of_twins, ..Default::default() };
         let tex =
-            Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twinned, twins, bytes, in_place: None, laid: 0, used: stale::Used::now(), looked: AtomicU32::new(0) };
+            Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twinned, twins, bytes, in_place: None, laid: 0, used: stale::Used::now(), looked: AtomicU32::new(0), shared: AtomicBool::new(false) };
         if twinned && !twins_when_written() {
             let twins = self.make_twins(&tex)?;
             *tex.twins.there.write().unwrap_or_else(|e| e.into_inner()) = Some(twins);
@@ -947,7 +961,8 @@ impl Textures {
                         self.counts.given_up.fetch_add(t.all_bytes(), Relaxed);
                         return Some(first);
                     }
-                    all.insert(object, t.clone())
+                    // (What another object still has does not go.)
+                    all.insert(object, t.clone()).filter(|t| !Self::is_anothers(&all, t))
                 };
                 self.counts.made.fetch_add(1, Relaxed);
                 self.counts.in_place.fetch_add(t.in_place.is_some().into(), Relaxed);
@@ -1011,10 +1026,55 @@ impl Textures {
         if all.get(&object).is_some_and(|t| t.id == id)
             && let Some(t) = all.remove(&object)
         {
+            let another = Self::is_anothers(&all, &t);
             drop(all);
             self.counts.released.fetch_add(1, Relaxed);
-            self.retire(t);
+            if !another {
+                self.retire(t);
+            }
         }
+    }
+
+    /// Whether an object among these has this texture.
+    fn is_anothers(all: &Map<usize, Arc<Tex>>, t: &Arc<Tex>) -> bool {
+        t.shared.load(Relaxed) && all.values().any(|o| Arc::ptr_eq(o, t))
+    }
+
+    /// The window shows `now`, and showed `before` the frame before. The engine draws into two in turn, for the console's display reads one while the next frame is
+    /// drawn into the other. Here nobody reads either after its present: the card has copied it, or drawn it into the window's buffer, before it comes to what the
+    /// next frame draws. So one texture is both objects', where they are alike, and the other's memory goes. `false`: they are not, or it is so already.
+    pub(crate) fn share(&self, before: usize, now: usize) -> bool {
+        let plain = |t: &Tex| !t.twinned && !t.depth() && t.in_place.is_none();
+        let alike = |a: &Tex, b: &Tex| (a.title, a.format, a.flags, a.laid) == (b.title, b.format, b.flags, b.laid) && a.casts == b.casts;
+        let [had, has] = [before, now].map(|o| self.get(o));
+        let (Some(had), Some(has)) = (had, has) else { return false };
+        if had.id == has.id || !plain(&had) || !plain(&has) || !alike(&had, &has) {
+            return false;
+        }
+        let goes = {
+            let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
+            if [(before, &had), (now, &has)].iter().any(|(o, t)| all.get(o).is_none_or(|its| its.id != t.id)) {
+                return false;
+            }
+            has.shared.store(true, Relaxed);
+            all.insert(before, has);
+            !Self::is_anothers(&all, &had)
+        };
+        self.counts.shares.fetch_add(1, Relaxed);
+        if goes {
+            self.counts.share_bytes.fetch_add(had.all_bytes(), Relaxed);
+            self.retire(had);
+        }
+        if let Some(tell) = self.sharing.get() {
+            tell(before);
+        }
+        true
+    }
+
+    /// Each texture there is, once.
+    fn each(&self) -> Vec<Arc<Tex>> {
+        let mut seen = HashSet::new();
+        self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().filter(|t| !t.shared.load(Relaxed) || seen.insert(t.id)).cloned().collect()
     }
 
     /// A list wrote these, which the title's processor reads in place.
@@ -1231,7 +1291,7 @@ impl Textures {
 
     /// The bytes of those that are there.
     pub(super) fn bytes_there(&self) -> u64 {
-        self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().map(|t| t.all_bytes()).sum()
+        self.each().iter().map(|t| t.all_bytes()).sum()
     }
 
     /// Of the depth textures shaders may write: how many have what they write, and what that takes; the same of those that do without so far.
@@ -1254,10 +1314,15 @@ impl Textures {
 
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
-        let (there, bytes) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().fold((0, 0), |(n, all), t| (n + 1, all + t.all_bytes()));
+        let (there, bytes) = self.each().iter().fold((0, 0), |(n, all), t| (n + 1, all + t.all_bytes()));
         let twins = self.twins_line();
         let [rests, rest_bytes, woken] = [&c.rests, &c.rest_bytes, &c.woken].map(|n| n.load(Relaxed));
-        let twins = format!("{twins}; {rests} with nothing in them gave {} MiB back ({woken} were written just then)", rest_bytes >> 20);
+        let [shares, share_bytes] = [&c.shares, &c.share_bytes].map(|n| n.load(Relaxed));
+        let twins = format!(
+            "{twins}; {rests} with nothing in them gave {} MiB back ({woken} were written just then); {shares} the window shows in turn are another's, which gave {} MiB back",
+            rest_bytes >> 20,
+            share_bytes >> 20
+        );
         format!(
             "textures: {there} there with {} MiB; {} made ({} at a used address, {} released, {} failed, {} in place of a file's), {} MiB asked for in all; {twins}; {} the title's processor \
              reads, for which {} copies carried {} MiB ({} put off by a frame){}",
@@ -1569,6 +1634,45 @@ mod tests {
         assert!(all.get(0x1000).is_none());
         assert_eq!((all.counts.again.load(Relaxed), all.counts.released.load(Relaxed), all.counts.failed.load(Relaxed)), (1, 1, 0));
         println!("{}", all.line());
+    }
+
+    /// Two objects the window shows in turn have one texture; it goes when neither object is there, and what is not alike stays apart.
+    #[test]
+    fn what_the_window_shows_in_turn_is_one_texture() {
+        let Some(gpu) = Gpu::get() else { return };
+        let all = Textures::new(&gpu.device).expect("textures");
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let hears = told.clone();
+        all.on_sharing(Box::new(move |object| hears.lock().unwrap().push(object)));
+        let shown = words(3, 512, 512, 1, 1, 28, 1, TARGET | UNORDERED);
+        let ids = || [1usize, 2, 3].map(|o| all.get(o).map_or(0, |t| t.id));
+        assert!(!all.share(1, 2), "neither is there");
+        let [first, second] = [1, 2].map(|o| all.of(o, &shown).unwrap());
+        let one = first.all_bytes();
+        assert_eq!(all.bytes_there(), 2 * one);
+        assert!(all.share(1, 2) && !all.share(1, 2) && !all.share(2, 1));
+        assert_eq!((ids(), all.bytes_there(), all.given_up(), told.lock().unwrap().clone()), ([second.id, second.id, 0], one, one, vec![1]));
+        // Whoever draws into either draws into that one, and neither is looked through for noughts any more.
+        assert!([1, 2].iter().all(|&o| all.of(o, &shown).is_some_and(|t| t.id == second.id)));
+        // A third joins them.
+        all.of(3, &shown).unwrap();
+        assert!(all.share(2, 3));
+        let third = ids()[2];
+        assert_eq!((ids(), all.bytes_there(), all.given_up()), ([second.id, third, third], 2 * one, one), "the first still has its own");
+        assert!(all.share(1, 3));
+        assert_eq!((ids(), all.bytes_there(), all.given_up()), ([third; 3], one, 2 * one));
+        // One object goes, or becomes something else: the texture stays for the others, and goes with the last.
+        all.let_go(1, 0);
+        assert_eq!((ids(), all.given_up()), ([0, third, third], 2 * one));
+        let other = all.of(2, &words(3, 256, 256, 1, 1, 28, 1, TARGET | UNORDERED)).unwrap();
+        assert_eq!((ids(), all.given_up()), ([0, other.id, third], 2 * one));
+        // (Another size, and depth.)
+        assert!(!all.share(2, 3));
+        let depths = [4, 5].map(|o| all.of(o, &words(3, 512, 512, 1, 1, 20, 1, DEPTH)).unwrap().id);
+        assert!(!all.share(4, 5) && depths[0] != depths[1]);
+        all.let_go(3, 0);
+        assert_eq!((ids(), all.given_up()), ([0, other.id, 0], 3 * one));
+        assert!(all.line().contains("3 the window shows in turn are another's"), "{}", all.line());
     }
 
     fn cases_first() -> [u32; 14] {
