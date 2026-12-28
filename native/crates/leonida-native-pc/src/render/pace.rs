@@ -46,8 +46,6 @@ struct Clock {
     asked: Duration,
     /// The length of a frame now, since when, and the tick that was then.
     every: Duration,
-    /// How far its ticks are apart: that, or 1/32 less while the driver's sleep keeps the limit ([`super::reflex::keeps_limit`]).
-    ticks: Duration,
     since: Instant,
     first: u64,
     /// The tick the last wait for each event ended on.
@@ -55,9 +53,8 @@ struct Clock {
 }
 
 impl Clock {
-    /// Frames are `every` long from `now` on; `sooner`: somebody else sees to that, and the clock only holds what comes much too early.
-    fn set(&mut self, every: Duration, sooner: bool, now: Instant) {
-        self.ticks = if sooner { every - every / 32 } else { every };
+    /// Frames are `every` long from `now` on.
+    fn set(&mut self, every: Duration, now: Instant) {
         EVERY.store(every.as_nanos() as u64, Relaxed);
         // (Ticks only count up.)
         let first = self.last.into_iter().max().unwrap_or(0);
@@ -67,7 +64,7 @@ impl Clock {
     /// The tick a wait for `event` that begins `now` and lasts `limit` at the most is to end on, and how long that takes. (Longer than `limit`: its
     /// time is up first.)
     fn next(&self, event: usize, limit: Duration, now: Instant) -> (u64, Duration) {
-        let (gone, every) = (now.saturating_duration_since(self.since).as_nanos(), self.ticks.as_nanos().max(1));
+        let (gone, every) = (now.saturating_duration_since(self.since).as_nanos(), self.every.as_nanos().max(1));
         let last = self.last[event];
         let tick = (self.first + (gone / every) as u64 + 1).max(last + 1);
         let left = Duration::from_nanos((u128::from(tick - self.first) * every).saturating_sub(gone) as u64);
@@ -114,7 +111,7 @@ pub(super) struct Pace {
 
 impl Pace {
     pub(super) fn new(cap: fn() -> Option<u32>, begins: fn(Duration) -> u64) -> Pace {
-        let clock = Clock { asked: SIXTIETH, every: SIXTIETH, ticks: SIXTIETH, since: Instant::now(), first: 0, last: [0; 3] };
+        let clock = Clock { asked: SIXTIETH, every: SIXTIETH, since: Instant::now(), first: 0, last: [0; 3] };
         Pace { clock: Mutex::new(clock), even: Mutex::default(), cap, begins, counts: Default::default() }
     }
 
@@ -129,7 +126,7 @@ impl Pace {
         {
             let mut c = self.clock();
             c.asked = asked;
-            c.set(every, super::reflex::keeps_limit(), Instant::now());
+            c.set(every, Instant::now());
         }
         tracing::info!("PC renderer: the engine wants a frame every {microseconds} microseconds; it gets one every {every:?}");
     }
@@ -143,9 +140,8 @@ impl Pace {
             let now = Instant::now();
             // (The player may have changed it.)
             let every = length(c.asked, (self.cap)());
-            let sooner = super::reflex::keeps_limit();
-            if every != c.every || sooner != (c.ticks != c.every) {
-                c.set(every, sooner, now);
+            if every != c.every {
+                c.set(every, now);
             }
             let (tick, left) = c.next(place, limit, now);
             (tick, left, every)
@@ -233,7 +229,7 @@ mod tests {
     #[test]
     fn an_event_happens_once_a_tick_and_lateness_does_not_add_up() {
         let start = Instant::now();
-        let mut c = Clock { asked: SIXTIETH, every: 10 * MS, ticks: 10 * MS, since: start, first: 0, last: [0; 3] };
+        let mut c = Clock { asked: SIXTIETH, every: 10 * MS, since: start, first: 0, last: [0; 3] };
         let ever = 1000 * MS;
         assert_eq!(c.next(2, ever, start + 3 * MS), (1, 7 * MS));
         c.last[2] = 1;
@@ -249,16 +245,9 @@ mod tests {
         // One that only looks finds nothing unless the tick is that near.
         assert_eq!(c.next(0, Duration::ZERO, start + 34 * MS), (4, 6 * MS));
         // Frames of another length count on from the last tick.
-        c.set(20 * MS, false, start + 50 * MS);
+        c.set(20 * MS, start + 50 * MS);
         assert_eq!(c.next(2, ever, start + 55 * MS), (4, 15 * MS));
         assert_eq!(c.next(0, ever, start + 55 * MS), (3, Duration::ZERO));
-        // The driver's sleep keeps the limit: its ticks come 1/32 sooner, the length a frame should have stays, and back again none is far off.
-        c.set(32 * MS, true, start + 100 * MS);
-        assert_eq!((c.every, c.ticks), (32 * MS, 31 * MS));
-        assert_eq!(c.next(2, ever, start + 101 * MS), (4, 30 * MS));
-        c.last[2] = 40;
-        c.set(32 * MS, false, start + 1200 * MS);
-        assert_eq!(c.next(2, ever, start + 1201 * MS), (41, 31 * MS));
     }
 
     /// Frames that are ready after 18 and 34 ms in turn, with one of 16 allowed: held, they are shown every 26 or so, and hardly any later in all.

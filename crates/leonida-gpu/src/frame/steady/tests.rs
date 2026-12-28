@@ -605,23 +605,3 @@ fn every_wait_is_answered_as_the_original_answers_it() {
     };
     assert_eq!(series::run(&mut ours, 0x2545_f491_4f6c_dd1d, 60), sum);
 }
-
-/// While the driver's sleep keeps the cap the flips' ticks come 1/32 sooner, and
-/// neither change of that leaves a flip far off. The other events keep theirs.
-#[test]
-fn flips_come_sooner_while_the_driver_keeps_the_cap() {
-    let ms = Duration::from_millis(1);
-    let (start, ever) = (Instant::now(), Duration::from_secs(1));
-    let mut timer = Timer::new(start, 32 * ms, 0);
-    let mut flip = |sooner, last, at| {
-        let now = start + at;
-        let apart = timer.apart(FLIP, sooner, last, now);
-        assert_eq!(timer.apart(ORIGIN, sooner, last, now), 32 * ms);
-        let p = timer.clocks[FLIP as usize].plan_with_rebase(now, apart, last, ever);
-        (p.tick, p.planned)
-    };
-    assert_eq!(flip(false, 40, 1290 * ms), (41, 22 * ms));
-    assert_eq!(flip(true, 41, 1312 * ms), (42, 31 * ms));
-    assert_eq!(flip(true, 42, 1350 * ms), (43, 24 * ms));
-    assert_eq!(flip(false, 43, 1374 * ms), (44, 32 * ms));
-}
