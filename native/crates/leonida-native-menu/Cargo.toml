@@ -10,7 +10,7 @@ publish.workspace = true
 [dependencies]
 # The usual engine's own: how the menu looks, its words, its settings.
 leonida-core = { path = "../../../crates/leonida-core" }
-leonida-game = { path = "../../../crates/leonida-game" }
+leonida-game = { path = "../../../crates/leonida-game", features = ["mac-sizes"] }
 leonida-menu = { path = "../../../crates/leonida-menu" }
 leonida-native-game.workspace = true
 tracing.workspace = true

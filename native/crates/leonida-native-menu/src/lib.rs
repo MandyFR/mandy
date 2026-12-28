@@ -100,4 +100,6 @@ pub trait Engine: Send {
     fn has_dlss(&self) -> bool;
     /// This run has the settings of the smaller console.
     fn small_console(&self) -> bool;
+    /// The game runs on a Mac, whose screens have a shape of their own.
+    fn on_mac(&self) -> bool;
 }

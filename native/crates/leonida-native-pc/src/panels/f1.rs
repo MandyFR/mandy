@@ -496,6 +496,10 @@ impl Engine for Native {
     fn small_console(&self) -> bool {
         system::model().ends_with('S')
     }
+
+    fn on_mac(&self) -> bool {
+        super::on_mac()
+    }
 }
 
 /// What a button presses that has the number `n` in the menu: the pad's buttons in the order of its lists; 0: what it does by itself.

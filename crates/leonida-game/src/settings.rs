@@ -360,6 +360,20 @@ pub fn title_lists(width: u32, height: u32) -> bool {
     TITLE_SIZES.contains(&(width, height))
 }
 
+/// Whether a size is one for the screen of a MacBook, which is 16:10 below its
+/// camera: no other size of the list has that shape. (They are in it with the
+/// feature `mac-sizes` alone.)
+pub fn for_macs(width: u32, height: u32) -> bool {
+    width * 10 == height * 16
+}
+
+/// Whether such a size suits a Mac's screen of `screen` pixels. The Mac's own
+/// is no wider than 16:10, with or without a camera in its upper edge; one
+/// beside it is wider, and the other sizes are for that.
+pub fn suits_a_macs_own_screen((width, height): (u32, u32), screen: (u32, u32)) -> bool {
+    for_macs(width, height) && screen.0 * 10 <= screen.1 * 16 && width <= screen.0
+}
+
 /// The largest of the title's own sizes inside `width` x `height` (the
 /// smallest of them when none fits).
 pub fn listed_within(width: u32, height: u32) -> (u32, u32) {
@@ -843,13 +857,21 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[
             c("5120x2160", size(5120, 2160)),
             c("3840x2160", size(3840, 2160)),
+            #[cfg(feature = "mac-sizes")]
+            c("3456x2160", size(3456, 2160)),
             c("5120x1440", size(5120, 1440)),
             c("3840x1600", size(3840, 1600)),
+            #[cfg(feature = "mac-sizes")]
+            c("3024x1890", size(3024, 1890)),
             c("3440x1440", size(3440, 1440)),
             c("3840x1080", size(3840, 1080)),
             c("2560x1440", size(2560, 1440)),
+            #[cfg(feature = "mac-sizes")]
+            c("2304x1440", size(2304, 1440)),
             c("2560x1080", size(2560, 1080)),
             c("1920x1080", size(1920, 1080)),
+            #[cfg(feature = "mac-sizes")]
+            c("1728x1080", size(1728, 1080)),
             c("1664x936", size(1664, 936)),
             c("1280x720", size(1280, 720)),
         ],

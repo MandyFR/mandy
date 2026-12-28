@@ -21,7 +21,10 @@ pub(crate) fn one() -> MutexGuard<'static, ()> {
 
 /// An engine that takes everything and writes it down.
 #[derive(Clone, Default)]
-pub(crate) struct Heard(Arc<Mutex<Vec<String>>>);
+pub(crate) struct Heard(Arc<Mutex<Vec<String>>>, Mac);
+
+/// The screen of the Mac it is on, if it is on one.
+type Mac = Option<(u32, u32)>;
 
 impl Heard {
     fn write(&self, what: String) {
@@ -94,7 +97,7 @@ impl Engine for Heard {
     }
 
     fn screen(&self) -> Option<(u32, u32)> {
-        Some((2560, 1440))
+        self.1.or(Some((2560, 1440)))
     }
 
     fn has_dlss(&self) -> bool {
@@ -104,11 +107,19 @@ impl Engine for Heard {
     fn small_console(&self) -> bool {
         false
     }
+
+    fn on_mac(&self) -> bool {
+        self.1.is_some()
+    }
 }
 
 fn menu(at: &Folder, settings: &str) -> (Menu, Heard) {
+    menu_on(at, settings, None)
+}
+
+fn menu_on(at: &Folder, settings: &str, mac: Mac) -> (Menu, Heard) {
     std::fs::write(at.0.join("settings.ini"), settings).unwrap();
-    let heard = Heard::default();
+    let heard = Heard(Arc::default(), mac);
     let mut menu = Menu::new(&at.0, at.0.join("controls.ini"), Box::new(heard.clone()));
     heard.take();
     menu.open();
@@ -257,6 +268,36 @@ fn what_waits_for_the_next_start_says_so_until_it_is_taken_back() {
     assert_eq!(menu.all_waiting(), 1);
     menu.act(Act::Reset);
     assert_eq!((menu.all_waiting(), entry(&menu).changed), (0, false));
+}
+
+/// The screen of a MacBook is 16:10 below its camera, and no PC's size fills it: a Mac is offered some that do, up to as wide as its screen. On a screen
+/// beside it, which is wider than that, and on a PC they are not offered; one that stands in the file is shown everywhere.
+#[test]
+fn a_mac_is_offered_pictures_of_its_screens_shape() {
+    let _one = one();
+    i18n::set_language(Some("en"));
+    let size = Item::Opt(Menu::option("resolution").unwrap());
+    let offered = |mac: Mac, settings: &str| -> Vec<String> {
+        let at = Folder::new("mac-sizes");
+        let (menu, _) = menu_on(&at, settings, mac);
+        let names = menu.choices(size).unwrap().list.into_iter().map(|c| c.name.replace(" \u{d7} ", "x"));
+        names.filter(|name| name.split_once('x').and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))).is_some_and(|(w, h)| w * 10 == h * 16)).collect()
+    };
+    assert_eq!(offered(Some((3456, 2234)), ""), ["3456x2160", "3024x1890", "2304x1440", "1728x1080"]);
+    assert_eq!(offered(Some((3024, 1964)), ""), ["3024x1890", "2304x1440", "1728x1080"]);
+    assert_eq!(offered(Some((1728, 1117)), ""), ["1728x1080"], "one that is not drawn for in its own pixels");
+    for other in [None, Some((3840, 2160)), Some((5120, 2880)), Some((3440, 1440))] {
+        assert!(offered(other, "").is_empty(), "{other:?}");
+        assert_eq!(offered(other, "resolution = 2304x1440\n"), ["2304x1440"], "{other:?}");
+    }
+    // What is chosen goes into the file, and to the engine at the next start.
+    let at = Folder::new("mac-size");
+    let (mut menu, _) = menu_on(&at, "", Some((3456, 2234)));
+    let to = menu.choices(size).unwrap().list.iter().position(|c| c.name == "2304 \u{d7} 1440").unwrap();
+    menu.set_to(size, to);
+    let [settings, ..] = files(&at);
+    assert!(settings.contains("resolution = 2304x1440"), "{settings}");
+    assert!(crate::given(&settings, "", None).contains(&("resolution", "2304x1440")));
 }
 
 #[test]

@@ -266,7 +266,10 @@ impl Menu {
     pub(crate) fn choices(&self, item: Item) -> Option<Choices> {
         let steps = |key, values: &[u8], usual| Choices::percents(values, self.style_of(key, values, usual), usual);
         Some(match item {
-            Item::Opt(o) => choices::of_option(&SETTINGS[o], self.picks[o], self.default_of(o)),
+            Item::Opt(o) => {
+                let mac = self.engine.on_mac().then(|| self.engine.screen()).flatten();
+                choices::of_option(&SETTINGS[o], self.picks[o], self.default_of(o), mac)
+            }
             Item::Start(i) if STARTS[i].key == "graphics_preset" => Choices::switch(self.is_fast(), Some(false)),
             Item::Start(i) => {
                 let (at, own) = self.start_value(i);

@@ -56,6 +56,9 @@ impl Engine for Card {
     fn has_dlss(&self) -> bool {
         true
     }
+    fn on_mac(&self) -> bool {
+        false
+    }
     fn small_console(&self) -> bool {
         false
     }

@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# The sizes of MacBooks' screens among those of the picture (`settings::for_macs`). The native engine has it: it alone runs on a Mac.
+mac-sizes = []
+
 [dependencies]
 memchr.workspace = true
 leonida-core.workspace = true

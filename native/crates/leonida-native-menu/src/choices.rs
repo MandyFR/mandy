@@ -1,7 +1,7 @@
 //! What a row can be set to, as the player reads it: the usual engine's rules (`crates/leonida-hle`, `settings/choices.rs`). Numbers go in order, levels from
 //! the lowest up, and a value left at its default is shown as what it is where that is known, else as "Auto".
 use leonida_core::i18n::{self, text as t};
-use leonida_game::settings::{Color, Neural, SETTINGS, Setting, Target};
+use leonida_game::settings::{Color, Neural, SETTINGS, Setting, Target, for_macs, size_of, suits_a_macs_own_screen};
 use leonida_menu::settings::Control;
 
 use crate::usual::{self, FINEST_FIRST, Free, STARTS, display_choice, names_things};
@@ -96,8 +96,9 @@ fn most(def: &Setting) -> Option<f64> {
     usual::held(def.key, None, Free::default()).map(|(most, ..)| most)
 }
 
-/// The values of an option which has `pick`, and `default` when nothing is chosen (none: not known).
-pub(crate) fn of_option(def: &'static Setting, pick: Option<usize>, default: Option<f64>) -> Choices {
+/// The values of an option which has `pick`, and `default` when nothing is chosen (none: not known). `mac`: the screen of the Mac the game is on, if it is
+/// on one; a size for Macs' own screens is offered there alone, and shown wherever it is chosen.
+pub(crate) fn of_option(def: &'static Setting, pick: Option<usize>, default: Option<f64>, mac: Option<(u32, u32)>) -> Choices {
     let offered = most(def).map_or(def.choices.len(), |most| def.choices.iter().take_while(|c| c.value <= most).count());
     let all = &def.choices[..offered];
     let default = default.map(|v| most(def).map_or(v, |most| v.min(most)));
@@ -113,7 +114,11 @@ pub(crate) fn of_option(def: &'static Setting, pick: Option<usize>, default: Opt
         };
         list.push((Choice { raw: 0, name }, known.unwrap_or(f64::NEG_INFINITY)));
     }
-    for (i, c) in all.iter().enumerate() {
+    let left_out = |i: usize| {
+        let size = size_of(all[i].value);
+        matches!(def.target, Target::OutputSize { .. }) && for_macs(size.0, size.1) && pick != Some(i) && !mac.is_some_and(|screen| suits_a_macs_own_screen(size, screen))
+    };
+    for (i, c) in all.iter().enumerate().filter(|&(i, _)| !left_out(i)) {
         list.push((Choice { raw: if same == Some(i) { 0 } else { i + 1 }, name: name_of(def, i) }, c.value));
     }
     if numbers {

@@ -306,7 +306,7 @@ fn a_window_whose_old_buffers_somebody_holds_shows_new_ones() {
 
 /// The present's draw into a target of the test's own, which is read back.
 fn drawn(gpu: &Gpu, pass: &mut Pass, size: [u32; 2], format: DXGI_FORMAT, white: f32, under: &Tex, bright: bool, over: Option<&Tex>) -> Shot {
-    drawn_on(gpu, pass, Canvas::of(size, None), format, white, under, bright, over)
+    drawn_on(gpu, pass, Canvas::of(size, None, None), format, white, under, bright, over)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -581,7 +581,7 @@ fn an_interface_for_an_ordinary_screen_is_brought_to_a_bright_one() {
             // (They outlive the call.)
             let lent = |t: &Tex| std::mem::transmute::<&ID3D12Resource, &'static ID3D12Resource>(&t.resource);
             let laid = Laid { under: part(lent(under), under.format, bright), over: over.map(|o| part(lent(o), o.format, false)), white };
-            pass.draw(&gpu.device, l, 0, view, Canvas::of(SIZE, None), SIZE, FORMAT, &laid, true).unwrap();
+            pass.draw(&gpu.device, l, 0, view, Canvas::of(SIZE, None, None), SIZE, FORMAT, &laid, true).unwrap();
             barrier(l, &target, Use::Target, Use::CopiedFrom);
             read = Some(read_back(&gpu.device, l, &target).unwrap());
         });

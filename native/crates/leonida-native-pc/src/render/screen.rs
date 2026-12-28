@@ -265,7 +265,8 @@ impl State {
         // (While it is put away, a window has no size: it keeps the one it had.)
         self.inside = window::inside().or(self.inside);
         let meant = canvas::meant_for(size);
-        let canvas = Canvas::of(canvas::on_screen(meant, window::screens_size()), self.inside);
+        let screen = window::screens_size();
+        let canvas = Canvas::of(canvas::on_screen(meant, screen), self.inside, screen);
         let picture_is = size;
         let size = canvas.size;
         if self.chain.as_ref().is_some_and(|c| c.through) && streamline::is_over() {
