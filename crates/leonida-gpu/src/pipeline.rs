@@ -772,6 +772,11 @@ pub(crate) fn host_pipeline_for_draw<'a>(this: This, may_skip: impl FnOnce() -> 
     make::ready_for(&pipeline(this).host, may_skip)
 }
 
+/// The hashes of `this`'s programs, one a stage. Not for none.
+pub(crate) fn hashes<'a>(this: This) -> impl Iterator<Item = &'a str> {
+    pipeline(this).shaders.iter().map(|shader| shader.hash.as_str())
+}
+
 /// A draw was recorded with a depth target of size `extent` (`make::note_draw_extent`).
 pub(crate) fn note_draw_extent(extent: u64) {
     make::note_draw_extent(extent);
@@ -932,6 +937,25 @@ pub(crate) fn listed_title_pipeline_for_test(key: &str) -> This {
 
 pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+}
+
+/// Whether a program of `shaders` may store into a buffer, and so write the numbers of an indirect call: so taken for one
+/// that is not translated (yet).
+fn writes_buffers(shaders: &[Arc<Shader>]) -> bool {
+    shaders.iter().any(|s| s.translated.get().and_then(Option::as_ref).is_none_or(|t| t.stores || t.stores_by_address))
+}
+
+/// A dispatch of `this` is left out because its program is not there: what it writes stays old memory
+/// (`crate::unwritten`). One of no pipeline writes nothing.
+#[cold]
+pub(crate) fn note_unwritten(this: This) {
+    if this.is_null() {
+        return;
+    }
+    let shaders = &pipeline(this).shaders;
+    if writes_buffers(shaders) {
+        crate::unwritten::left_out(shaders.first().map_or("?", |shader| shader.hash.as_str()));
+    }
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -1280,6 +1304,7 @@ pub fn notices_from(take: fn() -> Option<String>) {
 }
 
 pub use make::configure_graphics_pipeline_residency;
+pub(crate) use make::{page_files_may_grow, parse_hashes};
 
 /// Keeps compiled host pipelines (as blobs), and the list of title pipelines
 /// to start early, in `dir` (a folder of the cache) across runs. The old

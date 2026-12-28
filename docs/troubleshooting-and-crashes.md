@@ -73,10 +73,10 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **If the error says `options.ini: not an option: game_dir =`:** remove the `game_dir` line from `options.ini`. The launcher does not accept the game path as an `options.ini` setting; select the folder with `configure.cmd` (which writes `game-dir.txt`). When launching `leonida.exe` directly, the equivalent runtime setting is the `LEONIDA_GAME_DIR` environment variable.
 
 ### F. On-screen warning: "Windows is almost out of memory (commit)"
-- **What it means:** Windows can promise less than 2 GB more memory to programs. That figure is its *commit*: physical memory and the page files at their present size, together. When commit runs out, allocations fail and the game closes with no error of its own. PCs with 16–32 GB of RAM and a small or disabled page file meet it first. A system-managed page file grows when commit nears its end; the warning then clears by itself.
+- **What it means:** Windows can promise less than 2 GB more memory to programs. That figure is its *commit*: physical memory and the page files together, with what the files may still grow by (up to 8 GB short of filling their drive). When commit runs out, allocations fail and the game closes with no error of its own. PCs with 16–32 GB of RAM and a small or disabled page file, or a nearly full drive under it, meet it first.
 - **What you see:** a dark box near the top left of the picture (under the F3 pill) for 30 seconds, shown again every 5 minutes while commit stays low, and a `Windows is almost out of commit` warning in `play.log` (`free_commit_mb` says what was left). Once commit is 512 MB above the floor again, the box goes and `play.log` says `the low-commit warning is cleared`.
 - **Fix:** close other programs, or set the page file as in section C (**System managed size**, or at least 2× your physical RAM). Task Manager → **Performance** → **Memory** → **Committed** shows what is in use and the limit.
-- **Switch:** `LEONIDA_LOW_COMMIT_MB` sets the floor in MB (default `2048`); `0` turns the warning off.
+- **Switch:** **Low memory warning**, in `F1` (Display, Menus) or the launcher (Settings, Advanced, Menus), hides the box; the memory is as short as before. `LEONIDA_LOW_COMMIT_MB` sets the floor in MB (default `2048`), and `0` turns the warning off. Set in Windows it does not reach a game started from the launcher: write it in Settings, Advanced, **Options passed to the game**.
 
 ### G. On-screen warning: "The shaders could not be prepared" or "Drive ... is full"
 - **What it means:** the shaders the game needs are made before it starts, about 5 GB on the drive of the shader cache. That drive has not the room, so nothing was made, or not all: the game makes what it lacks while you play, and stutters at every start.
@@ -158,6 +158,11 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Exact Cause:** The game's own code reads through something that is not there: a script lets go of two handles it was started without, or a search among entities meets one without a model. Why they are missing is not known.
 - **Fix:** Since Leonida 2.2.0 both go on as the game does when there is nothing (`LEONIDA_SCRIPT_GUARD`, on). `play.log` says `script guard: went on past ...` when it happens. If a mission then stays stuck, load your save from before it and tell us, with `play.log` and `last-steps.txt`.
 
+### `+0x19bb7f5` — Crash While Playing in the City
+- **Seen on:** an RTX 4080 SUPER, once, with `0xC0000005` reading `0x9c`.
+- **Exact Cause:** The game asks twice in a row for a part of an object and looks whether there is one the first time alone. The second time it was gone.
+- **Fix:** It goes on as the game does when there is none (`LEONIDA_SCRIPT_GUARD`, on, after Mandy 2.2.2). `play.log` says `script guard: went on past ...` when it happens.
+
 ### `+0x3de5cea` or `+0x3de39f1` — Crashes in a Mission's Script
 - **Seen on:** any card, with `0xC0000005`. `+0x3de5cea` reads `0x0`; `+0x3de39f1` reads `0x8`, once before the world was there.
 - **Exact Cause:** The game's script interpreter calls a method of an object that is gone, or reads an entry of a list that is not there, and looks for neither.
@@ -190,6 +195,8 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **1440p Monitor Shows a White Picture in Borderless Fullscreen on `series-x.cmd`:**
   - Known quirk when stretching a `3840x2160` Series X swapchain borderless over certain `2560x1440` displays (opening the pause menu temporarily restores it). Borderless is the default start, so this can show without pressing anything.
   - **Workaround:** Play in a window (Windows DWM scales it cleanly without white-out): press `Alt+Enter`, pick it in **`F1` → Display → `Display mode`** (both are kept for the next start), or set `LEONIDA_DISPLAY_MODE=windowed`. Or run `series-s.cmd`.
+- **The Picture Tears (a Horizontal Break as the Camera Turns):**
+  - On a TV or monitor without G-SYNC or FreeSync, turn on **VSync** (the launcher's Settings → Display, or `F1` → Display) and restart the game. With one of those, leave it off. While it is on, frame generation shows no more frames than the screen's refresh rate: on a 60 Hz screen, 2x then leaves about 30 real frames a second. Under Proton the picture may still tear.
 - **Missing Voices / Audio During Phone Calls:**
   - **Fixed in [`v2026.12.05-enhanced-v5`](https://git.getmandy.ch/Mandy/Mandy/releases/latest)+** — ported full `DECODE_CONVERT_OPUS` and `CONVERT_PCM` sample-rate conversion (`xapu.dll`) along with XMA2 overlap-buffer carry/resume (`acphal.dll` / `leonida-formats`). Replace `Leonida\bin\leonida.exe` with the latest release.
   - *(Note: if the caller icon or subtitles shimmer/flicker while FSR Frame Generation is enabled, try toggling **Frame Generation: Off** in `F1`.)*

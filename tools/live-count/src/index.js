@@ -10,7 +10,7 @@
 //
 // A sender's address is held in memory for at most ten minutes, to refuse floods, and is never written or logged.
 
-import { MAX_REPORT, Reports, readReport, STATES } from './reports.js'
+import { MAX_BACK, MAX_REPORT, readBack, readReport, Reports, STATES } from './reports.js'
 import { Watch } from './watch.js'
 
 const PLAY = '/v1/play'
@@ -24,6 +24,8 @@ const COUNTED = '/v1/counts'
 const NOW = '/v1/now'
 /** Where the team is with some reports, by their numbers (`?n=16,21`): their launchers ask, and the forum says it too. */
 const FOLLOWED = '/v1/followed'
+/** A player writes back to our answer. */
+const BACK = '/v1/back'
 const NUMBERS = /^\d{1,7}(?:,\d{1,7}){0,19}$/
 const MAX_BODY = 128
 /** What is answered to a report, at most: a message of Discord's holds 2,000 characters. */
@@ -91,6 +93,7 @@ const SENT = {
   [PLAY]: { most: MAX_BODY, read: readPlay, to: 'https://counts/' },
   [REFUSED]: { most: MAX_BODY, read: readRefused, to: 'https://counts/refused' },
   [REPORT]: { most: 2 * MAX_REPORT, read: readReport, to: 'https://counts/report' },
+  [BACK]: { most: MAX_BACK, read: readBack, to: 'https://counts/back' },
 }
 
 /** What `/v1/now` last said, for this long. */
@@ -307,10 +310,19 @@ export class Counts {
     if (url.pathname === '/report') {
       const { from, ...report } = await request.json()
       try {
-        const { status, number } = await this.reports.take(report, from)
-        return answer(status, number && { number })
+        const { status, number, key } = await this.reports.take(report, from)
+        return answer(status, number && { number, key })
       } catch (error) {
         console.error(`report: ${error?.name ?? 'error'}`)
+        return answer(503)
+      }
+    }
+    if (url.pathname === '/back') {
+      const { from, ...words } = await request.json()
+      try {
+        return answer((await this.reports.back(words, from)).status)
+      } catch (error) {
+        console.error(`back: ${error?.name ?? 'error'}`)
         return answer(503)
       }
     }

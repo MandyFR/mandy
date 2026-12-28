@@ -16,7 +16,7 @@ static OPENED: AtomicBool = AtomicBool::new(false);
 /// The player's own choice of language, once it is read ([`speak`]).
 static LANGUAGE: Mutex<String> = Mutex::new(String::new());
 
-/// The box's text by language; WebView2 is by far the most common cause.
+/// The box's text by language; WebView2 is by far the most common cause. (On Linux without its last paragraph.)
 const TEXTS: &[(&str, &str)] = &[
     (
         "en",
@@ -72,13 +72,14 @@ pub fn opened() {
 
 fn text(language: &str, error: &str) -> String {
     let (_, text) = TEXTS.iter().find(|(code, _)| *code == language).unwrap_or(&TEXTS[0]);
+    let text = if cfg!(windows) { text } else { text.rsplit_once("\n\n").map_or(*text, |(text, _)| text) };
     let error: String = error.trim().chars().take(600).collect();
     text.replace("{error}", &error)
 }
 
 pub fn show(error: &str) {
     let chosen = LANGUAGE.try_lock().map(|language| language.clone()).unwrap_or_default();
-    let text = text(if chosen.is_empty() { of_windows() } else { &chosen }, error);
+    let text = text(if chosen.is_empty() { of_the_system() } else { &chosen }, error);
     #[cfg(windows)]
     {
         use windows::{
@@ -89,17 +90,52 @@ pub fn show(error: &str) {
         unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Mandy"), MB_OK | MB_ICONERROR | MB_SETFOREGROUND) };
     }
     #[cfg(not(windows))]
-    eprintln!("{text}");
+    {
+        eprintln!("{text}");
+        // The desktop's own program for it, GNOME's or KDE's; the launcher has no toolkit it can count on now.
+        let desktop = ["DISPLAY", "WAYLAND_DISPLAY"].into_iter().any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+        // (The first start with a driver is tried twice: the second one says it.)
+        #[cfg(target_os = "linux")]
+        let desktop = desktop && !crate::render::is_watched();
+        for (program, before) in BOXES.iter().filter(|_| desktop) {
+            let (mut shown, began) = (crate::process::command(program), std::time::Instant::now());
+            let ended = shown.args(*before).arg(&text).stderr(std::process::Stdio::null()).status();
+            // (One closed by its cross says that it failed, but it was there to be read; without a desktop it fails at once.)
+            if ended.is_ok_and(|status| status.success() || began.elapsed().as_secs() >= 1) {
+                break;
+            }
+        }
+    }
+}
+
+/// What shows a text in a window, best first, and its arguments before the text. (None takes it for markup.) The last says
+/// it in the desktop's notifications.
+#[cfg(not(windows))]
+const BOXES: &[(&str, &[&str])] = &[
+    ("zenity", &["--error", "--no-markup", "--title=Mandy", "--text"]),
+    ("kdialog", &["--title", "Mandy", "--error"]),
+    ("notify-send", &["--app-name=Mandy", "--urgency=critical", "Mandy"]),
+];
+
+/// The system's language, as the window follows it; English for one Mandy is not translated in.
+#[cfg(not(windows))]
+fn of_the_system() -> &'static str {
+    let set = |name| std::env::var(name).ok().filter(|value: &String| !value.is_empty());
+    of_locale(&["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().find_map(set).unwrap_or_default())
+}
+
+/// Of `de_AT.UTF-8`, `de`.
+#[cfg(any(not(windows), test))]
+fn of_locale(locale: &str) -> &'static str {
+    let code = locale.split(['_', '.', '@']).next().unwrap_or_default();
+    TEXTS.iter().map(|(known, _)| *known).find(|known| *known == code).unwrap_or("en")
 }
 
 /// Windows' own language, as the window follows it; English for one Mandy is not translated in.
-fn of_windows() -> &'static str {
-    #[cfg(windows)]
+#[cfg(windows)]
+fn of_the_system() -> &'static str {
     // SAFETY: no arguments.
-    let primary = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() } & 0x3ff;
-    #[cfg(not(windows))]
-    let primary = 0;
-    match primary {
+    match unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() } & 0x3ff {
         0x07 => "de",
         0x0a => "es",
         0x0c => "fr",
@@ -118,11 +154,15 @@ mod tests {
         for language in crate::config::LANGUAGES {
             assert!(TEXTS.iter().any(|(code, _)| code == language), "{language}");
             let text = text(language, " WebView2 error: not found (0x80070002)\n");
-            assert!(text.contains("\n\nWebView2 error: not found (0x80070002)\n\n"), "{text}");
-            assert!(text.contains("WebView2 Runtime") && !text.contains('{'), "{text}");
+            assert!(text.contains("\n\nWebView2 error: not found (0x80070002)"), "{text}");
+            assert_eq!(text.contains("WebView2 Runtime"), cfg!(windows), "{text}");
+            assert!(!text.contains('{'), "{text}");
         }
         assert_eq!(text("", "x"), text("en", "x"));
-        assert!(TEXTS.iter().any(|(code, _)| *code == of_windows()));
+        assert!(TEXTS.iter().any(|(code, _)| *code == of_the_system()));
+        for (locale, code) in [("de_AT.UTF-8", "de"), ("pt_BR", "pt"), ("ru", "ru"), ("fr@euro", "fr"), ("C.UTF-8", "en"), ("nl_NL", "en"), ("", "en")] {
+            assert_eq!(of_locale(locale), code, "{locale}");
+        }
     }
 
     /// The saved language is the one spoken.

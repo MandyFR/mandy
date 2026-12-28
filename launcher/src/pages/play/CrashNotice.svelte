@@ -31,7 +31,7 @@
     sendsReports?: boolean
     /** Opens Settings › Game & Paths, offered when a path the start needs was never chosen, or is another version's. */
     onpaths: () => void
-    /** Prepares the shaders without the game, offered when Windows closed a game that waited for them. */
+    /** Prepares the shaders without the game, offered when Windows closed a game of the usual engine that waited for them. */
     oncompile: () => void
     /** Goes back to the usual engine, offered after a game of the native one. */
     onusual?: () => void
@@ -48,7 +48,9 @@
   )
   const actions = $derived([
     ...(run.native && onusual ? [{ label: t('native.off'), onclick: onusual }] : []),
-    ...(run.reason === 'not_responding' ? [{ label: t('play.pre.compile_only'), onclick: oncompile }] : []),
+    ...(run.reason === 'not_responding' && !run.native
+      ? [{ label: t('play.pre.compile_only'), onclick: oncompile }]
+      : []),
     ...(onreport ? [{ label: t(sendsReports ? 'play.notice.send_report' : 'report.save'), onclick: onreport }] : []),
     // Nothing ran, so there is no log to export: the way to the path instead.
     ...(missingPath(run) || wrongBuild(run.said) ? [{ label: t('play.notice.open_paths'), onclick: onpaths }] : []),

@@ -37,7 +37,7 @@ use crate::{
 /// At the relay.
 const PATH: &str = "v1/report";
 const TIMEOUT: Duration = Duration::from_secs(15);
-/// `{"number":3}` and some room.
+/// `{"number":3,"key":"..."}` and some room.
 const MAX_ANSWER: u64 = 256;
 
 // The relay's limits (`tools/live-count/src/reports.js`), in UTF-16 units as it counts them. It would cut what is longer:
@@ -49,7 +49,7 @@ const BY_HAND: &str = "manual";
 const MAX_BUG: usize = 80;
 const MAX_TITLE: usize = 90;
 const MAX_PC: usize = 800;
-const MAX_SAID: usize = 900;
+pub(crate) const MAX_SAID: usize = 900;
 /// Kept free in the whole for what the player writes, each character of it escaped, and the names of the fields.
 const ROOM: usize = 2 * MAX_SAID + 200;
 
@@ -84,8 +84,13 @@ struct Body<'a> {
 #[derive(Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Sent {
-    /// It arrived: `number` is the player's to find it by, no other report has it.
-    Sent { number: u64 },
+    /// It arrived: `number` is the player's to find it by, no other report has it. With `key` its launcher, and nobody else, writes
+    /// back to our answer (`my_reports::back`).
+    Sent {
+        number: u64,
+        #[serde(skip)]
+        key: String,
+    },
     /// This player sent several already.
     Many,
     /// It did not leave: no network, or the relay cannot take it now.
@@ -341,7 +346,7 @@ fn escaped(json: &str) -> usize {
 }
 
 /// `text` as the relay writes it on Discord (`plain` in reports.js): no control character, and no way out of a block.
-fn plain(text: &str, most: usize, lines: bool) -> String {
+pub(crate) fn plain(text: &str, most: usize, lines: bool) -> String {
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let kept: String = text
         .chars()
@@ -412,12 +417,14 @@ fn post(relay: &str, report: &Report, said: &str, timeout: Duration) -> Result<S
     #[derive(Deserialize)]
     struct Answer {
         number: u64,
+        #[serde(default)]
+        key: String,
     }
     let mut bytes = Vec::new();
     answer.take(MAX_ANSWER + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= MAX_ANSWER, "too long an answer");
-    let Answer { number } = serde_json::from_slice(&bytes)?;
-    Ok(Sent::Sent { number })
+    let Answer { number, key } = serde_json::from_slice(&bytes)?;
+    Ok(Sent::Sent { number, key })
 }
 
 /// The report as a text file in the logs folder, for a player whose report did not leave.
@@ -652,8 +659,8 @@ mod tests {
     #[test]
     fn what_is_sent_is_what_is_shown() {
         let report = report("the end\nof \"the\" log\n");
-        let (answer, body) = sent(&report, " I drove `fast`\nat night ", &ok(r#"{"number":3}"#));
-        assert_eq!(answer.unwrap(), Sent::Sent { number: 3 });
+        let (answer, body) = sent(&report, " I drove `fast`\nat night ", &ok(r#"{"number":3,"key":"abc"}"#));
+        assert_eq!(answer.unwrap(), Sent::Sent { number: 3, key: "abc".into() });
         let shown = serde_json::to_value(&report).unwrap();
         let mut want = shown.clone();
         want["said"] = "I drove 'fast'\nat night".into();

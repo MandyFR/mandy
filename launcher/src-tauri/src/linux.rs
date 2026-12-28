@@ -80,7 +80,7 @@ pub fn from_wine_path_in_prefix(prefix: &Path, text: &str) -> PathBuf {
 
 /// What the launcher asks leonida.exe itself, a few seconds each under Wine: no game runs, and nothing it holds open
 /// is lost when its file is replaced.
-const QUESTIONS: &[&[u8]] = &[b"config", b"fg-tools", b"recommend", b"zip-logs"];
+const QUESTIONS: &[&[u8]] = &[b"config", b"displays", b"fg-tools", b"recommend", b"zip-logs"];
 
 /// The path a leonida.exe was started with, from its `/proc/<pid>/cmdline`. Wine writes the Windows command line there
 /// (`X:\Mandy\leonida.exe`, `run`, ...) while the process is named after its thread, and its file is Wine's own. The
@@ -178,7 +178,7 @@ pub fn is_valid_proton_dir(dir: &Path) -> bool {
 }
 
 /// The oldest Proton taken by itself. The vkd3d-proton of Proton 10 knows nothing of the descriptor heap the game runs
-/// with on NVIDIA ([`nvidia_vkd3d_config`]); the game was played with GE-Proton11. A build chosen in Settings is used
+/// with on NVIDIA ([`vkd3d_config`]); the game was played with GE-Proton11. A build chosen in Settings is used
 /// whatever its version: PC Setup says so.
 pub const MIN_PROTON: u64 = 11;
 
@@ -523,13 +523,27 @@ fn proton_version_label(proton_dir: &Path) -> Option<String> {
 /// prefix format (`11.0-100`), which builds share, not the build.
 const SETUP_MARK: &str = ".mandy-proton";
 
-/// What [`SETUP_MARK`] holds for `runner`: the build's folder and its version, as an update may keep the folder.
+/// Has Proton put its CUDA library (`nvcuda.dll`, in GE-Proton) into the prefix it sets up. MFG Unlocker asks it which card
+/// this is: without an answer it leaves out what an RTX 30 needs, and DLSS frame generation makes no frame. Proton takes
+/// it only on an NVIDIA card, and a build without that library passes over this.
+const PROTON_CUDA: (&str, &str) = ("PROTON_NVIDIA_NVCUDA", "1");
+/// Has the game load that library, which `runinprefix` leaves out like every other choice of Proton's.
+const CUDA_OVERRIDE: &str = "nvcuda=n,b";
+
+/// Whether the game is started with MFG Unlocker, by the variables it gets.
+fn starts_the_unlocker(envs: &[(String, OsString)]) -> bool {
+    envs.iter().any(|(key, value)| key == "LEONIDA_MFG_UNLOCKER" && !value.is_empty() && value != "0")
+}
+
+/// What [`SETUP_MARK`] holds for `runner`: the build's folder and its version, as an update may keep the folder, and what
+/// it was asked for beyond its own choice ([`PROTON_CUDA`]).
 fn setup_mark(runner: &DetectedRunner) -> String {
     let dir = runner.proton_dir.as_deref();
     format!(
-        "{}\n{}\n",
+        "{}\n{}\n{}\n",
         dir.map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_owned()).display().to_string()).unwrap_or_default(),
-        dir.and_then(proton_version_label).unwrap_or_default()
+        dir.and_then(proton_version_label).unwrap_or_default(),
+        PROTON_CUDA.0
     )
 }
 
@@ -563,6 +577,9 @@ pub fn prefix_is_ready(runner: &DetectedRunner, prefix: &Path) -> bool {
 pub fn prefix_command(runner: &DetectedRunner, prefix: &Path) -> Command {
     let mut init = Command::new(&runner.binary);
     init.env("WINEDEBUG", "-all");
+    if runner.kind != RunnerKind::Wine {
+        init.env(PROTON_CUDA.0, PROTON_CUDA.1);
+    }
     match runner.kind {
         RunnerKind::Umu => {
             init.env("WINEPREFIX", prefix).env("GAMEID", "0").env_remove("PROTON_VERB");
@@ -593,9 +610,17 @@ pub fn prefix_command(runner: &DetectedRunner, prefix: &Path) -> Command {
 const NVIDIA_VKD3D_CONFIG: &str = "single_queue";
 const NVIDIA_VKD3D_DISABLE_EXTENSIONS: &str = "VK_NV_raw_access_chains";
 
-/// `VKD3D_CONFIG` for an NVIDIA card when the player set none; `diagnostic` adds vkd3d-proton's fault report.
-fn nvidia_vkd3d_config(diagnostic: bool) -> String {
-    merge_env_tokens(Some(NVIDIA_VKD3D_CONFIG), if diagnostic { &["fault"] } else { &[] }, ',')
+/// What vkd3d-proton needs for the native engine. Its preparation is a process beside the game's and hands it what the card's
+/// compiler made in a file of its own (`pipelines.bin`). Without this vkd3d puts next to nothing in there, 112 bytes to a
+/// pipeline, and leaves it to the driver's cache, where NVIDIA's gives each process that runs a file of its own.
+const NATIVE_VKD3D_CONFIG: &str = "pipeline_library_app_cache";
+
+/// `VKD3D_CONFIG`: what the player has `chosen`, else ours for an `nvidia` card. `native`: the native engine plays;
+/// `diagnostic` adds vkd3d-proton's fault report. None: nothing to say.
+fn vkd3d_config(chosen: Option<&str>, nvidia: bool, native: bool, diagnostic: bool) -> Option<String> {
+    let base = chosen.or(nvidia.then_some(NVIDIA_VKD3D_CONFIG));
+    let added: Vec<&str> = native.then_some(NATIVE_VKD3D_CONFIG).into_iter().chain(diagnostic.then_some("fault")).collect();
+    (base.is_some() || !added.is_empty()).then(|| merge_env_tokens(base, &added, ','))
 }
 
 /// What the drivers are told for the card the game runs on, the first of `gpus`: which one it is when there are more
@@ -787,17 +812,14 @@ pub fn wrap_windows_command(
         }
         RunnerKind::Wine => &["d3dcompiler_47=n,b"],
     };
-    let merged_overrides = merge_env_tokens(base_overrides.as_deref(), dll_tokens, ';');
+    let mut merged_overrides = merge_env_tokens(base_overrides.as_deref(), dll_tokens, ';');
+    if runner.kind != RunnerKind::Wine && starts_the_unlocker(envs) {
+        merged_overrides = merge_env_tokens(Some(&merged_overrides), &[CUDA_OVERRIDE], ';');
+    }
     cmd.env("WINEDLLOVERRIDES", merged_overrides);
 
-    let vkd3d_chosen = vkd3d_override.is_some() || std::env::var_os("VKD3D_CONFIG").is_some();
     if diagnostic {
-        let base_vkd3d = vkd3d_override.or_else(|| std::env::var("VKD3D_CONFIG").ok());
-        let merged_vkd3d = merge_env_tokens(base_vkd3d.as_deref(), &["fault"], ',');
-        cmd.env("VKD3D_CONFIG", merged_vkd3d);
         cmd.env("VKD3D_DEBUG", "err");
-    } else if let Some(vkd3d) = vkd3d_override {
-        cmd.env("VKD3D_CONFIG", vkd3d);
     }
 
     if runner.kind == RunnerKind::Umu {
@@ -814,8 +836,10 @@ pub fn wrap_windows_command(
     }
 
     let gpus = detect_gpus();
-    if !vkd3d_chosen && gpus.first().is_some_and(|gpu| gpu.vendor == 0x10de) {
-        cmd.env("VKD3D_CONFIG", nvidia_vkd3d_config(diagnostic));
+    let vkd3d_chosen = vkd3d_override.or_else(|| std::env::var("VKD3D_CONFIG").ok());
+    let nvidia = gpus.first().is_some_and(|gpu| gpu.vendor == 0x10de);
+    if let Some(options) = vkd3d_config(vkd3d_chosen.as_deref(), nvidia, crate::native_engine::chosen(config), diagnostic) {
+        cmd.env("VKD3D_CONFIG", options);
     }
     let chosen = |name: &str| std::env::var_os(name).is_some() || envs.iter().any(|(key, _)| key == name);
     cmd.envs(card_variables(&gpus, chosen));
@@ -1582,11 +1606,33 @@ fn is_install_target(mount: &Path) -> bool {
     !SYSTEM.iter().any(|dir| mount == Path::new(dir)) && !SYSTEM_AND_BELOW.iter().any(|dir| mount.starts_with(dir))
 }
 
+/// Where the player's other local drives are mounted, without the home folder: places to look for a game or for saves in.
+pub fn other_drives() -> Vec<PathBuf> {
+    fs::read_to_string("/proc/mounts").map(|mounts| drives_in(&mounts)).unwrap_or_default()
+}
+
+/// The mounts of `/proc/mounts` that are drives of this PC, each once: neither the system's own nor a share.
+fn drives_in(mounts: &str) -> Vec<PathBuf> {
+    let mut drives: Vec<PathBuf> = Vec::new();
+    for line in mounts.lines() {
+        let mut fields = line.split_whitespace().skip(1);
+        let (Some(mount), Some(kind)) = (fields.next(), fields.next()) else { continue };
+        let mount = PathBuf::from(mount.replace("\\040", " "));
+        // (Some distributions mount folders of the system as volumes of their own: `/var/log`, `/srv`.)
+        const SYSTEMS: &[&str] = &["/etc", "/gnu", "/nix", "/opt", "/root", "/snap", "/srv", "/usr", "/var"];
+        let system = SYSTEMS.iter().any(|dir| mount.starts_with(dir)) || (mount.starts_with("/run") && !mount.starts_with("/run/media"));
+        if LOCAL_FS.contains(&kind) && is_install_target(&mount) && !system && !drives.contains(&mount) {
+            drives.push(mount);
+        }
+    }
+    drives
+}
+
+/// The file systems of a PC's own drives.
+const LOCAL_FS: &[&str] = &["ext4", "btrfs", "xfs", "ntfs", "ntfs3", "fuseblk", "exfat", "vfat", "zfs", "f2fs"];
+
 /// Lists writable install targets: `$HOME` first, followed by writable mounted local filesystems from `/proc/mounts`.
 pub fn mounted_drives() -> Vec<Drive> {
-    const LOCAL_FS: &[&str] = &[
-        "ext4", "btrfs", "xfs", "ntfs3", "fuseblk", "exfat", "vfat", "zfs", "f2fs",
-    ];
     let mut seen = BTreeSet::new();
     let mut drives = Vec::new();
     if let Some(home) = std::env::var_os("HOME")
@@ -1657,6 +1703,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_drives_beside_the_systems_are_looked_through() {
+        let mounts = "/dev/nvme0n1p2 / btrfs rw 0 0\n\
+                      /dev/nvme0n1p2 /home btrfs rw 0 0\n\
+                      /dev/nvme0n1p2 /root btrfs rw 0 0\n\
+                      /dev/nvme0n1p2 /srv btrfs rw 0 0\n\
+                      /dev/nvme0n1p2 /var/log btrfs rw 0 0\n\
+                      /dev/nvme0n1p2 /run/timeshift/1/backup btrfs rw 0 0\n\
+                      /dev/nvme0n1p1 /boot/efi vfat rw 0 0\n\
+                      tmpfs /tmp tmpfs rw 0 0\n\
+                      /dev/sda1 /mnt/Games ext4 rw 0 0\n\
+                      /dev/sda1 /mnt/Games ext4 rw 0 0\n\
+                      /dev/sdb1 /run/media/ann/Old\\040disk ntfs ro 0 0\n\
+                      /dev/sdc1 /data xfs rw 0 0\n\
+                      nas:/films /mnt/films nfs4 rw 0 0\n";
+        let drives = ["/mnt/Games", "/run/media/ann/Old disk", "/data"].map(PathBuf::from);
+        assert_eq!(drives_in(mounts), drives);
+    }
+
+    #[test]
     fn wine_path_round_trips_linux_and_keeps_windows_drives() {
         assert_eq!(
             to_wine_path(Path::new("/home/player/Games/Title")),
@@ -1684,7 +1749,7 @@ mod tests {
         assert_eq!(told(&[exe, "warm", "--part", "3"]).as_deref(), Some(exe));
         assert_eq!(told(&["/opt/Mandy/LEONIDA.EXE"]).as_deref(), Some("/opt/Mandy/LEONIDA.EXE"));
         assert_eq!(told(&["leonida.exe", "run"]).as_deref(), Some("leonida.exe"));
-        for question in [&["fg-tools", "--json"][..], &["recommend", xex], &["config"], &["--lang", "en", "zip-logs"]] {
+        for question in [&["fg-tools", "--json"][..], &["recommend", xex], &["config"], &["displays"], &["--lang", "en", "zip-logs"]] {
             assert_eq!(told(&[&[exe], question].concat()), None, "{question:?}");
         }
         for other in [
@@ -1786,6 +1851,28 @@ mod tests {
             Some(format!("/data:{text}"))
         );
         assert_eq!(container_shares(None, Some(home.path()), &[home.path()]), None);
+    }
+
+    #[test]
+    fn mfg_unlocker_gets_protons_cuda_library() {
+        let of = |value: &str| starts_the_unlocker(&[("LEONIDA_MFG_UNLOCKER".to_owned(), OsString::from(value))]);
+        assert!(of("/opt/mandy/mfg/MFGUnlocker.dll") && of("1"));
+        assert!(!of("0") && !of("") && !starts_the_unlocker(&[]));
+        let asked = |kind| {
+            let runner = DetectedRunner { kind, binary: PathBuf::from("runner"), proton_dir: None, label: String::new() };
+            let command = prefix_command(&runner, Path::new("/prefix"));
+            command.get_envs().any(|(key, value)| key == PROTON_CUDA.0 && value == Some(PROTON_CUDA.1.as_ref()))
+        };
+        assert!(asked(RunnerKind::Umu) && asked(RunnerKind::Proton) && !asked(RunnerKind::Wine));
+        // A prefix from before Proton was asked for it is set up once more.
+        let prefix = tempfile::tempdir().unwrap();
+        fs::create_dir_all(prefix.path().join("drive_c/windows/system32")).unwrap();
+        fs::write(prefix.path().join("drive_c/windows/system32/d3d12core.dll"), b"dll").unwrap();
+        let runner = DetectedRunner { kind: RunnerKind::Umu, binary: PathBuf::from("umu-run"), proton_dir: None, label: String::new() };
+        fs::write(prefix.path().join(SETUP_MARK), "\n\n").unwrap();
+        assert!(prefix_needs_sync(&runner, prefix.path()));
+        mark_prefix(&runner, prefix.path()).unwrap();
+        assert!(!prefix_needs_sync(&runner, prefix.path()));
     }
 
     #[test]
@@ -2032,12 +2119,23 @@ Device Extensions: count = 1
     #[test]
     fn nvidia_cards_keep_vkd3d_protons_descriptor_heap() {
         for diagnostic in [false, true] {
-            let config = nvidia_vkd3d_config(diagnostic);
+            let config = vkd3d_config(None, true, false, diagnostic).unwrap();
             let options: Vec<&str> = config.split(',').collect();
             assert!(!options.contains(&"no_descriptor_heap"), "{config}");
             assert!(options.contains(&"single_queue"), "{config}");
             assert_eq!(options.contains(&"fault"), diagnostic, "{config}");
         }
+    }
+
+    #[test]
+    fn the_native_engine_keeps_what_the_cards_compiler_made() {
+        let config = |chosen, nvidia, native, diagnostic| vkd3d_config(chosen, nvidia, native, diagnostic).unwrap_or_default();
+        assert_eq!(config(None, true, true, false), "single_queue,pipeline_library_app_cache");
+        assert_eq!(config(None, false, true, false), "pipeline_library_app_cache");
+        // The player's own replace ours, but not what this engine cannot do without.
+        assert_eq!(config(Some("dxr"), true, true, true), "dxr,pipeline_library_app_cache,fault");
+        assert_eq!(config(Some("dxr"), true, false, false), "dxr");
+        assert_eq!(vkd3d_config(None, false, false, false), None);
     }
 
     fn card(vendor: u32, device: u32, vram_gb: Option<usize>, integrated: bool) -> LinuxGpu {

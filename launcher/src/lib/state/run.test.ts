@@ -426,6 +426,10 @@ describe('reduceRun: the run ended', () => {
     const lost = { active: false, failed: true, reason: 'device_lost', message: 'lost' } as const
     expect(reduceRun(STARTING, status({ ...lost, mods: ['one'] }))).toMatchObject({ kind: 'failed', mods: ['one'] })
     expect(reduceRun(STARTING, status({ ...lost, mods: [] }))).not.toHaveProperty('mods')
+    expect(reduceRun(STARTING, status({ ...lost, modAtFault: 'one' }))).toMatchObject({ modAtFault: 'one' })
+    expect(reduceRun(STARTING, status({ ...lost, modAtFault: null }))).not.toHaveProperty('modAtFault')
+    expect(reduceRun(STARTING, status({ ...lost, shortFile: 'a.rpf (1.0 / 2.0 GB)' }))).toMatchObject({ shortFile: 'a.rpf (1.0 / 2.0 GB)' })
+    expect(reduceRun(STARTING, status({ ...lost, shortFile: null }))).not.toHaveProperty('shortFile')
   })
 
   test('an end event in ready returns the same state object', () => {

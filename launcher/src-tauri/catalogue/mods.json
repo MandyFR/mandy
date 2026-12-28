@@ -112,6 +112,14 @@
       "settings": [
         { "to": "palmline/settings.txt", "text": "# Written by Mandy's launcher: F8, F6 and F5 are keys of Mandy. F9 opens it, F10 acts on a prompt, Delete is its first person.\nkey_open=78\nkey_act=79\nkey_fp=2e\n" }
       ],
+      "caution": {
+        "en": "With this version, the game can close while it loads. If it does, turn Palmline off.",
+        "fr": "Avec cette version, le jeu peut se fermer pendant le chargement. Si ça arrive, éteins Palmline.",
+        "de": "Mit dieser Version kann sich das Spiel beim Laden schließen. Schalten Sie Palmline dann aus.",
+        "es": "Con esta versión, el juego puede cerrarse mientras carga. Si ocurre, desactiva Palmline.",
+        "pt": "Com esta versão, o jogo pode fechar durante o carregamento. Se acontecer, desative o Palmline.",
+        "ru": "С этой версией игра может закрыться во время загрузки. Если это случилось, выключите Palmline."
+      },
       "assets": [
         {
           "name": "palmline.dll",
@@ -1184,7 +1192,7 @@
       "name": "ViceX",
       "author": "Draco",
       "kind": "menu",
-      "version": "v2.1.1",
+      "version": "v2.2.0",
       "repo": "https://github.com/DracoZs/ViceX",
       "licence": "Proprietary",
       "pitch": {
@@ -1196,24 +1204,25 @@
         "ru": "Трейнер для сюжетного режима: более 400 настроек"
       },
       "description": {
-        "en": "A menu on F4 for the character, the garage, the weapons and the world, with a chaos mode, a search and favorites. It copies your saves as the game starts and says what each option costs in FPS. Some options stay in your save. For story mode only.",
-        "fr": "Un menu sur F4 pour le personnage, le garage, les armes et le monde, avec un mode chaos, une recherche et des favoris. Il copie tes sauvegardes au lancement du jeu et dit ce que chaque option coûte en FPS. Certaines options restent dans ta sauvegarde. Pour le mode histoire seulement.",
-        "de": "Ein Menü auf F4 für Figur, Garage, Waffen und Welt, mit Chaos-Modus, Suche und Favoriten. Es kopiert Ihre Spielstände beim Start des Spiels und zeigt, was jede Option an FPS kostet. Manche Optionen bleiben im Spielstand. Nur für den Story-Modus.",
-        "es": "Un menú en F4 para el personaje, el garaje, las armas y el mundo, con un modo caos, un buscador y favoritos. Copia tus partidas al arrancar el juego y dice cuántos FPS cuesta cada opción. Algunas opciones se quedan en tu partida. Solo para el modo historia.",
-        "pt": "Um menu no F4 para o personagem, a garagem, as armas e o mundo, com um modo caos, uma busca e favoritos. Ele copia seus saves quando o jogo inicia e diz quanto cada opção custa em FPS. Algumas opções ficam no seu save. Só para o modo história.",
-        "ru": "Меню на F4 для персонажа, гаража, оружия и мира, с режимом хаоса, поиском и избранным. При запуске игры оно копирует ваши сохранения и показывает, сколько FPS стоит каждая настройка. Некоторые настройки остаются в сохранении. Только для сюжетного режима."
+        "en": "A menu on F9 for the character, the garage, the weapons and the world, with a chaos mode, a search and favorites. It copies your saves as the game starts and says what each option costs in FPS. Some options stay in your save. For story mode only.",
+        "fr": "Un menu sur F9 pour le personnage, le garage, les armes et le monde, avec un mode chaos, une recherche et des favoris. Il copie tes sauvegardes au lancement du jeu et dit ce que chaque option coûte en FPS. Certaines options restent dans ta sauvegarde. Pour le mode histoire seulement.",
+        "de": "Ein Menü auf F9 für Figur, Garage, Waffen und Welt, mit Chaos-Modus, Suche und Favoriten. Es kopiert Ihre Spielstände beim Start des Spiels und zeigt, was jede Option an FPS kostet. Manche Optionen bleiben im Spielstand. Nur für den Story-Modus.",
+        "es": "Un menú en F9 para el personaje, el garaje, las armas y el mundo, con un modo caos, un buscador y favoritos. Copia tus partidas al arrancar el juego y dice cuántos FPS cuesta cada opción. Algunas opciones se quedan en tu partida. Solo para el modo historia.",
+        "pt": "Um menu no F9 para o personagem, a garagem, as armas e o mundo, com um modo caos, uma busca e favoritos. Ele copia seus saves quando o jogo inicia e diz quanto cada opção custa em FPS. Algumas opções ficam no seu save. Só para o modo história.",
+        "ru": "Меню на F9 для персонажа, гаража, оружия и мира, с режимом хаоса, поиском и избранным. При запуске игры оно копирует ваши сохранения и показывает, сколько FPS стоит каждая настройка. Некоторые настройки остаются в сохранении. Только для сюжетного режима."
       },
-      "key": "F4",
+      "key": "F9",
       "keys": [
-        "F4"
+        "F9",
+        "F11"
       ],
       "waits": "trial",
       "needs": [],
       "assets": [
         {
-          "name": "ViceX-2.1.1.zip",
-          "url": "https://github.com/DracoZs/ViceX/releases/download/v2.1.1/ViceX-2.1.1.zip",
-          "size": 2161344,
+          "name": "ViceX-2.2.0.zip",
+          "url": "https://github.com/DracoZs/ViceX/releases/download/v2.2.0/ViceX-2.2.0.zip",
+          "size": 6469022,
           "sha256": "pending",
           "files": [
             {

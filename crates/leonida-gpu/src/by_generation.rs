@@ -124,6 +124,13 @@ fn asked() -> Option<Generation> {
     Generation::WORDS.iter().find(|w| w.0 == word).map(|w| w.1)
 }
 
+static BLACKWELL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The host's card is an RTX 50. Known once the device is made ([`device_made`]).
+pub(crate) fn is_blackwell() -> bool {
+    BLACKWELL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The host device was made: what its card's generation has off is off from now on. Called once, before anything asks the
 /// translator what it does on this host.
 pub(crate) fn device_made(device: &ID3D12Device) {
@@ -134,6 +141,8 @@ pub(crate) fn device_made(device: &ID3D12Device) {
             .and_then(|adapter| adapter.GetDesc1())
             .ok()
     };
+    // (Not as a frame generation tool may have it.)
+    let desc = desc.map(crate::real_card::of);
     let card = desc.as_ref().and_then(|d| {
         let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
         Generation::of(d.VendorId, d.DeviceId, &String::from_utf16_lossy(&d.Description[..end]))
@@ -143,6 +152,7 @@ pub(crate) fn device_made(device: &ID3D12Device) {
     if asked.is_some() || is_nvidia {
         tracing::info!(card = ?card, as_on = ?asked, "host device: NVIDIA generation");
     }
+    BLACKWELL.store(card == Some(Generation::Blackwell), std::sync::atomic::Ordering::Relaxed);
     apply(asked.or(card));
     // Always, and as the translator has them, not as the variables say: a process started by another has the variables of
     // that one, and sets nothing.
@@ -384,6 +394,8 @@ mod tests {
             println!("SKIP: no D3D12 device");
             return;
         };
+        let nvidia = crate::host::host().and_then(|h| h.adapter_vendor_id()) == Some(NVIDIA);
+        let pairs_on = nvidia && !crate::host::on_wine();
         std::thread::scope(|s| {
             for half in READ_LATER.chunks(READ_LATER.len().div_ceil(3)) {
                 let plain = &plain;
@@ -391,7 +403,10 @@ mod tests {
                     for switch in half {
                         let by_hand = key("game", "ours", &[(switch, "0"), ("LEONIDA_HOST_GENERATION", "ada")]);
                         let programs_own = matches!(*switch, "LEONIDA_ROOT_TABLES_PIXEL" | "LEONIDA_CUBE_ARRAYS");
-                        assert_eq!(by_hand.as_ref() == Some(plain), programs_own, "{switch}");
+                        // (Off already on another card or under Wine: there, held against the key it gives on.)
+                        let on = (*switch == "LEONIDA_HALF_PAIRS" && !pairs_on)
+                            .then(|| key("game", "ours", &[(switch, "1"), ("LEONIDA_HOST_GENERATION", "ada")]).unwrap());
+                        assert_eq!(by_hand.as_ref() == Some(on.as_ref().unwrap_or(plain)), programs_own, "{switch}");
                         for path in ["game", "warm"] {
                             assert_eq!(key(path, switch, &[("LEONIDA_HOST_GENERATION", "ampere")]), by_hand, "{path} {switch}");
                         }

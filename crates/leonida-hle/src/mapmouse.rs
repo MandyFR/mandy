@@ -9,7 +9,9 @@
 //!
 //! While the map is open the mouse is let go (`gameinput::mouse` releases
 //! its capture and takes it back when the map closes) and:
-//! - the map's own cursor follows the Windows cursor;
+//! - the map's own cursor follows the Windows cursor, but for a player on a
+//!   gamepad: it is then the title's, until the mouse is moved on purpose,
+//!   clicked or its wheel turned;
 //! - a left click (no drag) presses A: a waypoint where the cursor is, or
 //!   the blip under it;
 //! - left or middle drag pans the map 1:1 under the cursor
@@ -27,8 +29,9 @@
 //! Hooks: `MapInputHandler` update / bind / unbind / destructor (which
 //! handler is live), the call that fetches the handler's `MapCam` (where the
 //! cursor, drag and zoom are applied, on the title's own map thread), and
-//! the call that centres the map's cursor (kept where the mouse is). Every
-//! hook and helper waits for its prologue to match that build's bytes.
+//! the call that centres the map's cursor (kept where the mouse is, while the
+//! cursor is the mouse's). Every hook and helper waits for its prologue to
+//! match that build's bytes.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -38,6 +41,8 @@ use std::time::Instant;
 use leonida_loader::callhook::{self, Regs};
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+use crate::modules::gameinput::mouse::hand_on_the_mouse;
 
 /// What the map's clicks press on the pad in one poll (`gameinput::mouse` turns it into pad bits).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -431,9 +436,31 @@ unsafe extern "C" fn map_unbind_or_dtor_entered(regs: *mut Regs) {
     }
 }
 
+/// Whether the map's cursor is the mouse's. With a gamepad used last it is the title's, wherever the mouse is.
+fn mouse_has_cursor() -> bool {
+    CURSOR_ACTIVE.load(Ordering::Relaxed) && hand_on_the_mouse()
+}
+
+/// The mouse takes the map's cursor to `norm`.
+fn take_cursor(norm: [f32; 2]) {
+    CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
+    CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
+    CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+}
+
+/// Where a gamepad's cursor rests, the map moving under it.
+const MIDDLE: [f32; 2] = [0.5, 0.5];
+
+/// The mouse leaves the map's cursor to the title, for a gamepad: centred, not at a corner the mouse was left in.
+pub(crate) fn leave_cursor() {
+    CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+    CURSOR_NX.store(MIDDLE[0].to_bits(), Ordering::Relaxed);
+    CURSOR_NY.store(MIDDLE[1].to_bits(), Ordering::Relaxed);
+}
+
 /// Before the title centres the map's cursor: put it where the mouse is.
 unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
-    if crate::settings::is_open() || !CURSOR_ACTIVE.load(Ordering::Relaxed) {
+    if crate::settings::is_open() || !mouse_has_cursor() {
         return;
     }
     // SAFETY: `callhook`'s saved volatile registers at `call MAP_SET_CURSOR_NORM`.
@@ -635,7 +662,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
         return;
     }
     let (drag_step, wheel_delta) = take_map_inputs();
-    let mouse_cursor = CURSOR_ACTIVE.load(Ordering::Relaxed);
+    let mouse_cursor = mouse_has_cursor();
     if !mouse_cursor && drag_step.is_none() && wheel_delta == 0 {
         return;
     }
@@ -868,6 +895,16 @@ fn client_norm(hwnd: HWND, x: i32, y: i32) -> Option<[f32; 2]> {
     (w > 0 && h > 0).then(|| [(x as f32 / w as f32).clamp(0.0, 1.0), (y as f32 / h as f32).clamp(0.0, 1.0)])
 }
 
+/// [`client_norm`] of a point of the screen, as the wheel's messages give it.
+fn screen_norm(hwnd: HWND, x: i32, y: i32) -> Option<[f32; 2]> {
+    let mut at = windows_sys::Win32::Foundation::POINT { x, y };
+    // SAFETY: a plain query on a live window.
+    if unsafe { windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut at) } == 0 {
+        return None;
+    }
+    client_norm(hwnd, at.x, at.y)
+}
+
 fn queue_drag(dx: i32, dy: i32, prev_norm: [f32; 2], cur_norm: [f32; 2]) {
     let mut step = lock(&DRAG_STEP);
     match step.as_mut() {
@@ -920,10 +957,7 @@ pub(crate) fn on_touchpad_drag(dnx: f32, dny: f32) {
     if !dnx.is_finite() || !dny.is_finite() || (dnx == 0.0 && dny == 0.0) {
         return;
     }
-    // Keep the centered gamepad reticle active instead of a stale mouse corner.
-    CURSOR_ACTIVE.store(false, Ordering::Relaxed);
-    CURSOR_NX.store(0.5_f32.to_bits(), Ordering::Relaxed);
-    CURSOR_NY.store(0.5_f32.to_bits(), Ordering::Relaxed);
+    leave_cursor();
     accumulate_touchpad_drag(&mut lock(&DRAG_STEP), dnx, dny);
 }
 
@@ -933,9 +967,7 @@ pub(crate) fn on_touchpad_zoom(delta: i32) {
     if BASE.load(Ordering::Acquire) == 0 || delta == 0 || !is_map_active() {
         return;
     }
-    CURSOR_ACTIVE.store(false, Ordering::Relaxed);
-    CURSOR_NX.store(0.5_f32.to_bits(), Ordering::Relaxed);
-    CURSOR_NY.store(0.5_f32.to_bits(), Ordering::Relaxed);
+    leave_cursor();
     if ZOOM_OK.load(Ordering::Relaxed) {
         WHEEL_DELTA.fetch_add(delta, Ordering::Relaxed);
     }
@@ -950,6 +982,11 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
     if !ui.sync(is_map_active()) {
         return;
     }
+    on_map_message(&mut ui, hwnd, message, wparam, lparam);
+}
+
+/// [`on_message`] with the map open.
+fn on_map_message(ui: &mut Ui, hwnd: HWND, message: u32, wparam: usize, lparam: isize) {
     let (x, y) = ((lparam & 0xffff) as i16 as i32, ((lparam >> 16) & 0xffff) as i16 as i32);
     let now = now_us();
     match message {
@@ -957,9 +994,11 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             let Some(norm) = client_norm(hwnd, x, y) else {
                 return;
             };
-            CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
-            CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
-            CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+            // Windows may send this with the mouse at rest, and a knock on the desk is no hand on it: a gamepad's player
+            // keeps the cursor until the mouse is moved on purpose.
+            if hand_on_the_mouse() {
+                take_cursor(norm);
+            }
             if let Some((dx, dy, prev_norm)) = ui.moved(x, y, norm)
                 && (dx != 0 || dy != 0)
             {
@@ -968,9 +1007,7 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
         }
         wm::WM_LBUTTONDOWN | wm::WM_MBUTTONDOWN => {
             let norm = client_norm(hwnd, x, y).unwrap_or_else(cursor_norm);
-            CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
-            CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
-            CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+            take_cursor(norm);
             let held = Some(Held {
                 origin: (x, y),
                 last: (x, y),
@@ -1016,7 +1053,12 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             let delta = wheel_delta(wparam, *WHEEL_INVERT);
             let wheel_only = *MODE == MapMouse::Wheel;
             if !wheel_only {
-                CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+                let mut norm = cursor_norm();
+                if norm == MIDDLE && !CURSOR_ACTIVE.load(Ordering::Relaxed) {
+                    // As a gamepad left it ([`leave_cursor`]): the wheel zooms where the pointer is.
+                    norm = screen_norm(hwnd, x, y).unwrap_or(norm);
+                }
+                take_cursor(norm);
             }
             if ZOOM_OK.load(Ordering::Relaxed) && !wheel_only {
                 WHEEL_DELTA.fetch_add(delta, Ordering::Relaxed);
@@ -1258,6 +1300,87 @@ mod tests {
         assert_eq!(map_stage_to_output([1920.0, 1080.0], (7680, 2160), (5120, 1440)), [2560.0, 720.0]);
         assert_eq!(map_stage_to_output([0.0, 0.0], (7680, 2160), (5120, 1440)), [1280.0, 0.0]);
         assert_eq!(map_stage_to_output([3840.0, 2160.0], (7680, 2160), (5120, 1440)), [3840.0, 1440.0]);
+    }
+
+    /// The map's cursor goes from the mouse to a gamepad and back: by the device in the player's hands, not by any
+    /// `WM_MOUSEMOVE`.
+    #[test]
+    fn the_map_s_cursor_is_the_mouse_s_only_with_a_hand_on_it() {
+        use crate::modules::gameinput::mouse::tests::{HiddenWindow, MOUSE_TEST_LOCK};
+        use crate::modules::gameinput::{LastInput, mouse_moved, note_input};
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let window = HiddenWindow::new();
+        let hwnd = window.0;
+        // SAFETY: this thread's window, which nobody sees.
+        unsafe { wm::SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 640, 480, wm::SWP_NOZORDER | wm::SWP_NOACTIVATE) };
+        let point = |x: i32, y: i32| ((y << 16) | (x & 0xffff)) as isize;
+        let place = |x, y| client_norm(hwnd, x, y).expect("a window with an area");
+        let (corner, side) = (place(40, 30), place(300, 90));
+        assert!(corner != MIDDLE && side != MIDDLE && corner != side);
+        let cursor = || (mouse_has_cursor(), cursor_norm());
+        let mut ui = Ui::new();
+        leave_cursor();
+
+        // Mouse and keyboard: each move takes it along.
+        note_input(LastInput::KeyboardMouse, "test");
+        on_map_message(&mut ui, hwnd, wm::WM_MOUSEMOVE, 0, point(40, 30));
+        assert_eq!(cursor(), (true, corner));
+
+        // A gamepad taken up, the mouse where it was: the cursor is the title's, and a move nobody made leaves it so.
+        for pad in [LastInput::Pad, LastInput::PlayStationPad] {
+            note_input(LastInput::KeyboardMouse, "test");
+            on_map_message(&mut ui, hwnd, wm::WM_MOUSEMOVE, 0, point(40, 30));
+            note_input(pad, "test");
+            assert_eq!(cursor(), (false, MIDDLE), "{pad:?}");
+            on_map_message(&mut ui, hwnd, wm::WM_MOUSEMOVE, 0, point(40, 30));
+            assert_eq!(cursor(), (false, MIDDLE), "{pad:?}");
+        }
+        // The same on a map closed and opened again with the gamepad.
+        forget_map();
+        ui = Ui::new();
+        on_map_message(&mut ui, hwnd, wm::WM_MOUSEMOVE, 0, point(40, 30));
+        assert_eq!(cursor(), (false, MIDDLE));
+        // A click under way as the gamepad was taken up does not give it to the mouse for good.
+        CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(!mouse_has_cursor());
+        leave_cursor();
+
+        // The mouse moved on purpose: its again.
+        mouse_moved(500, 10);
+        on_map_message(&mut ui, hwnd, wm::WM_MOUSEMOVE, 0, point(300, 90));
+        assert_eq!(cursor(), (true, side));
+
+        // A click after a gamepad: there at once. (The window notes the device before the map has the message.)
+        note_input(LastInput::Pad, "test");
+        note_input(LastInput::KeyboardMouse, "test");
+        on_map_message(&mut ui, hwnd, wm::WM_LBUTTONDOWN, 1, point(40, 30));
+        assert_eq!(cursor(), (true, corner));
+        // The gamepad touched while the button is held: the drag goes on, without the cursor.
+        note_input(LastInput::Pad, "test");
+        *lock(&DRAG_STEP) = None;
+        on_map_message(&mut ui, hwnd, wm::WM_MOUSEMOVE, 1, point(300, 90));
+        let drag = lock(&DRAG_STEP).take().expect("dragged");
+        assert_eq!((drag.dx_px, drag.dy_px, drag.prev_norm, drag.cur_norm), (260, 60, corner, side));
+        assert_eq!(cursor(), (false, MIDDLE));
+        on_map_message(&mut ui, hwnd, wm::WM_LBUTTONUP, 0, point(300, 90));
+
+        // The wheel after a gamepad zooms where the pointer is; after a move, where that left the cursor, as ever.
+        let wheel = |ui: &mut Ui, x, y| {
+            let mut at = POINT { x, y };
+            // SAFETY: a plain query on this thread's window.
+            assert_ne!(unsafe { ClientToScreen(hwnd, &mut at) }, 0);
+            on_map_message(ui, hwnd, wm::WM_MOUSEWHEEL, 120 << 16, point(at.x, at.y));
+        };
+        note_input(LastInput::KeyboardMouse, "test");
+        wheel(&mut ui, 300, 90);
+        assert_eq!(cursor(), (true, side));
+        wheel(&mut ui, 40, 30);
+        assert_eq!(cursor(), (true, side));
+        leave_cursor();
+        WHEEL_DELTA.store(0, Ordering::Relaxed);
     }
 
     #[test]

@@ -11,6 +11,7 @@
 //!
 //! | Free RAM or commit | What goes |
 //! | --- | --- |
+//! | under 6 GiB of RAM | with `LEONIDA_TRIM_EMPTY_PAGES`, until 8 GiB are free: pages of the title's heaps that hold only zeros leave the working set (`crate::emptypages`) |
 //! | under 2 GiB | the driver's shader cache leaves the working set (`crate::drivercache`: clean pages of files, read again from the standby list or the disk), at most once a minute; no heap is made ahead of need; the streamed pool's budget does not grow (`crate::pager`) |
 //! | still, [`HEAD_START`] s later | freed pages of the title's write-combined heap (`crate::wcdemand`), the streaming allocator's kept for its next hand-outs (`crate::pager`), mip read buffers and decoded storage requests nobody took for seconds, the empty read-back and shared heaps of 128 MiB (`crate::heaps`) |
 //! | under 1 GiB | the empty upload heap too |
@@ -104,9 +105,11 @@ pub(crate) enum Source {
     Heaps = 2,
     /// Streamed memory's pages kept for the next hand-outs (`crate::pager`).
     KeptPages = 3,
+    /// Empty pages of the title's heaps, out of RAM (`crate::emptypages`).
+    EmptyPages = 4,
 }
 
-static GIVEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static GIVEN: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Counts `bytes` that went only because the PC is short of memory.
 pub(crate) fn gave(source: Source, bytes: u64) {
@@ -268,6 +271,7 @@ fn run() {
 
 fn look(relief: &mut Relief, said: &mut Said) {
     let left = memory().map(|m| (m.commit_free, m.free));
+    crate::emptypages::second(left);
     let short = crate::heaps::ram_short(SHORT.load(Relaxed), left);
     SHORT.store(short, Relaxed);
     let give = relief.step(short, left, || crate::drivercache::on_low_ram(left.map(|(_, physical)| physical)));
@@ -298,7 +302,7 @@ fn line(when: &str) {
     let m = memory().unwrap_or_default();
     let (working_set, commit) = process();
     let account = crate::hostmem::now();
-    let [pages, reads, heaps, kept] = GIVEN.each_ref().map(|n| mb(n.swap(0, Relaxed)));
+    let [pages, reads, heaps, kept, empty] = GIVEN.each_ref().map(|n| mb(n.swap(0, Relaxed)));
     tracing::info!(
         level = when,
         ram_mb = mb(m.total),
@@ -316,6 +320,7 @@ fn line(when: &str) {
         let_go_reads_mb = reads,
         let_go_heaps_mb = heaps,
         let_go_streamed_pages_mb = kept,
+        let_go_empty_pages_mb = empty,
         "PC memory (LEONIDA_RAM_RELIEF)"
     );
 }

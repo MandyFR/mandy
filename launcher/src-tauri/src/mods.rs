@@ -246,6 +246,9 @@ pub struct Mod {
     /// No longer offered: shown only where its files are in the mods folder, to be removed, and never installed.
     #[serde(default)]
     pub withdrawn: bool,
+    /// What players met with this version, said on its card.
+    #[serde(default)]
+    pub caution: Option<Texts>,
     /// Files the mod needs in the mods folder that another mod brings (ViceHook.dll).
     #[serde(default)]
     pub needs: Vec<String>,
@@ -489,6 +492,8 @@ pub struct Status {
     pub pending: bool,
     /// No longer offered (`Mod::withdrawn`): it can only be removed.
     pub withdrawn: bool,
+    /// What players met with this version (`Mod::caution`).
+    pub caution: Option<Texts>,
     pub state: State,
     pub installed_version: Option<String>,
     /// The files of a `Changed` install that are missing or no longer as written.
@@ -611,6 +616,7 @@ fn status_of(entry: &Mod, dir: &Path, manifest: &Manifest) -> Status {
         size: entry.assets.iter().map(|asset| asset.size).sum(),
         pending: entry.pending(),
         withdrawn: entry.withdrawn,
+        caution: entry.caution.clone(),
         state,
         installed_version,
         changed,
@@ -1065,6 +1071,7 @@ mod tests {
             tried: None,
             waits: None,
             withdrawn: false,
+            caution: None,
             needs: Vec::new(),
             settings: Vec::new(),
             assets,
@@ -1291,9 +1298,8 @@ mod tests {
     /// them; one more fails here until it is given another key ([`Setting`]) or is looked at too.
     #[test]
     fn the_keys_a_mod_shares_with_mandy_are_known() {
-        let known: [(&str, &[&str]); 7] = [
+        let known: [(&str, &[&str]); 6] = [
             ("vicehook", &["F4"]),
-            ("vicex", &["F4"]),
             // In a police car, an ambulance or a fire truck.
             ("vice-native-els", &["U", "Y"]),
             // While a bodyguard is aimed at.

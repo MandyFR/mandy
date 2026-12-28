@@ -279,6 +279,12 @@ const rows: Row[] = [
   },
   { method: 'myReports', run: (c) => c.myReports(true), command: 'my_reports', args: { ask: true } },
   { method: 'myReportsSeen', run: (c) => c.myReportsSeen(), command: 'my_reports_seen', args: undefined },
+  {
+    method: 'writeBack',
+    run: (c) => c.writeBack(16, 'Which card?', 'yes'),
+    command: 'write_back',
+    args: { number: 16, answer: 'Which card?', said: 'yes' },
+  },
   { method: 'openLogs', run: (c) => c.openLogs(), command: 'open_logs', args: undefined },
   { method: 'openLink', run: (c) => c.openLink('site'), command: 'open_link', args: { name: 'site' } },
   { method: 'dittoFound', run: (c) => c.dittoFound(config), command: 'ditto_found', args: { config } },
@@ -329,7 +335,7 @@ describe('commands', () => {
   test('the table covers every command exactly once', () => {
     expect(rows.map((r) => r.command).sort()).toEqual([...COMMAND_NAMES].sort())
     expect(new Set(rows.map((r) => r.method)).size).toBe(rows.length)
-    expect(COMMAND_NAMES).toHaveLength(71)
+    expect(COMMAND_NAMES).toHaveLength(72)
   })
 
   test.each(rows)('$method sends $command with the exact arguments', async (row) => {

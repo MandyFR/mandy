@@ -309,6 +309,8 @@ describe('the reports already sent', () => {
     version: '',
     answer: '',
     news: false,
+    key: 'k',
+    back: '',
     ...more,
   })
   const items = () => within(screen.getByRole('list', { name: 'My reports' })).getAllByRole('listitem')
@@ -346,6 +348,40 @@ describe('the reports already sent', () => {
     expect(items()).toHaveLength(2)
     expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
     expect(calls('sendReport')).toEqual([])
+  })
+
+  test('the player writes back to an answer, once, and not to one that says it is fixed', async () => {
+    const mine = [
+      report(18, { state: 'fixed', version: '2.2.3', answer: 'Fixed in 2.2.3.' }),
+      report(17, { state: 'answered', answer: 'Does it do it without mods?' }),
+      report(16),
+      report(15, { state: 'answered', answer: 'Of a launcher before', key: '' }),
+    ]
+    const went: string[] = ['many', 'sent']
+    await start(undefined, {
+      myReports: () => Promise.resolve(mine),
+      writeBack: () => Promise.resolve({ kind: went.shift() as 'sent' }),
+    })
+    await user.click(entry())
+    await user.click(await screen.findByRole('radio', { name: 'My reports' }))
+    expect(within(dialog()!).getAllByRole('button', { name: 'Reply' })).toHaveLength(1)
+    await user.click(within(items()[1]!).getByRole('button', { name: 'Reply' }))
+    const words = screen.getByRole('textbox', { name: 'Your reply to the team' })
+    expect(words).toHaveFocus()
+    expect(button('Send')).toBeDisabled()
+    await user.type(words, 'Yes, the same')
+    await user.click(button('Send'))
+    await waitFor(() => expect(status()).toHaveTextContent('several'))
+    expect(words).toHaveValue('Yes, the same')
+    await user.click(button('Send'))
+    await waitFor(() => expect(items()[1]).toHaveTextContent('You Yes, the same'))
+    expect(items()[1]).toHaveTextContent('Looking into it')
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
+    expect(within(dialog()!).queryByRole('button', { name: 'Reply' })).not.toBeInTheDocument()
+    expect(calls('writeBack')).toEqual([
+      [17, 'Does it do it without mods?', 'Yes, the same'],
+      [17, 'Does it do it without mods?', 'Yes, the same'],
+    ])
   })
 
   test('one just sent is among them', async () => {

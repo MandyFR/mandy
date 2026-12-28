@@ -47,10 +47,57 @@ fn ask_windows(processes: &[u32]) -> bool {
     asked
 }
 
-/// Under Proton the game's window is Wine's, and nothing here can ask it.
+/// Under Proton the game's window is Wine's: a program in there asks it (`Runner::stop`, [`askers`]).
 #[cfg(not(windows))]
 pub fn ask(_process: u32, _family: Option<&Family>) -> Option<Duration> {
     None
+}
+
+/// [`CLOSES_WITHIN`] on Linux, with the time Proton takes to start what asks the game (about 2 s, more on a busy PC).
+#[cfg(target_os = "linux")]
+pub const LINUX_CLOSES_WITHIN: Duration = Duration::from_secs(16);
+
+/// The same for the native engine, by [`NATIVE_CLOSES_WITHIN`].
+#[cfg(target_os = "linux")]
+pub const LINUX_NATIVE_CLOSES_WITHIN: Duration = Duration::from_secs(20);
+
+/// The commands that ask the game of `config` to close, in the same Wine prefix: Wine's own `taskkill`, which sends its
+/// windows what their cross sends, and says so by its exit code when there is none. (By the program's name: the number a
+/// game has in Wine is not the one Linux gives it.) `native`: the native engine plays, whose game is a program of its own.
+#[cfg(target_os = "linux")]
+pub fn askers(config: &crate::config::Config, base: &std::path::Path, root: &std::path::Path, native: bool) -> Vec<std::process::Command> {
+    // (leonida.exe has no window then; where the usual engine had to start instead, it has.)
+    let names = config.paths.leonida_exe.file_name().map(ToOwned::to_owned).into_iter().chain(native.then(|| crate::native_engine::GAME.into()));
+    let mut config = config.clone();
+    config.launch.use_gamemode = false;
+    // (`-im`: an argument that begins with a slash is taken for a path.)
+    // One command for each: `taskkill` told two names says that it failed when it finds one of them alone.
+    let ask = |name| {
+        let asked = ["-im".into(), name];
+        crate::linux::wrap_windows_command(&config, base, std::path::Path::new("taskkill"), root, &asked, &[], false).ok()
+    };
+    names.filter_map(ask).collect()
+}
+
+/// Runs `askers` aside, all at once; `nobody` becomes true when none reached a window of a game. (One still at work when the game's time is
+/// up, on a PC with a lot to do, is no answer: the game has all of its time.)
+#[cfg(target_os = "linux")]
+pub fn ask_through(askers: Vec<std::process::Command>, nobody: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    std::thread::spawn(move || {
+        let ask = |mut asker: std::process::Command| {
+            std::thread::spawn(move || {
+                match crate::process::output_within(&mut asker, LINUX_NATIVE_CLOSES_WITHIN) {
+                    Ok(Some(said)) => said.status.success(),
+                    // (Still at work: it says neither.)
+                    Ok(None) => true,
+                    Err(_) => false,
+                }
+            })
+        };
+        let asked: Vec<_> = askers.into_iter().map(ask).collect();
+        let reached = asked.into_iter().filter_map(|one| one.join().ok()).filter(|reached| *reached).count() > 0;
+        nobody.store(!reached, std::sync::atomic::Ordering::Release);
+    });
 }
 
 /// leonida.exe and every program that came of it, however many parents are gone: the native engine's game is two programs
@@ -204,17 +251,24 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_family_has_what_came_of_the_process_and_ends_as_one() {
-        use std::{process::Stdio, time::Instant};
-        // (cmd waits, runs another cmd, and that one a ping of half a minute.)
+        use std::{os::windows::process::CommandExt, process::Stdio, time::Instant};
+        /// No console on the screen of whoever runs the tests.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // (cmd waits, runs another cmd, and that one says that it runs, then a ping of half a minute. Killed before the second
+        // one has the console, the first would take it along.)
+        let folder = tempfile::tempdir().unwrap();
         let mut child = std::process::Command::new("cmd")
-            .args(["/c", "ping -n 2 127.0.0.1 & cmd /c ping -n 30 127.0.0.1"])
+            .raw_arg(r#"/c "ping -n 2 127.0.0.1 & cmd /c "echo.>runs & ping -n 30 127.0.0.1"""#)
+            .current_dir(folder.path())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .unwrap();
         let family = Family::of(&child).unwrap();
         let start = Instant::now();
-        while family.processes().iter().filter(|&&id| id != child.id()).count() < 2 && start.elapsed() < Duration::from_secs(20) {
+        let others = || family.processes().iter().filter(|&&id| id != child.id()).count();
+        while (!folder.path().join("runs").exists() || others() < 2) && start.elapsed() < Duration::from_secs(20) {
             std::thread::sleep(Duration::from_millis(50));
         }
         let all = family.processes();

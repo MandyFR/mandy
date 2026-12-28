@@ -1,4 +1,5 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// (The tests have a console: without one, each program they start opens a window of its own on the screen.)
+#![cfg_attr(not(any(test, debug_assertions)), windows_subsystem = "windows")]
 
 mod address_book;
 mod benchmark;
@@ -377,8 +378,8 @@ async fn send_report(state: State<'_, Launcher>, said: String) -> Reply<report::
     let (report, base) = (shown_report(&state)?, state.base.clone());
     async_runtime::spawn_blocking(move || {
         let sent = report::send(&report, &said, &base);
-        if let report::Sent::Sent { number } = sent {
-            my_reports::sent(&base, number, &said, report.is_crash(), stats::now());
+        if let report::Sent::Sent { number, key } = &sent {
+            my_reports::sent(&base, *number, key, &said, report.is_crash(), stats::now());
         }
         sent
     })
@@ -391,6 +392,13 @@ async fn send_report(state: State<'_, Launcher>, said: String) -> Reply<report::
 async fn my_reports(state: State<'_, Launcher>, ask: bool) -> Reply<Vec<my_reports::Mine>> {
     let base = state.base.clone();
     async_runtime::spawn_blocking(move || my_reports::mine(&base, ask)).await.map_err(|error| error.to_string())
+}
+
+/// The player pressed Send under our `answer` to their report `number`.
+#[tauri::command]
+async fn write_back(state: State<'_, Launcher>, number: u64, answer: String, said: String) -> Reply<my_reports::Back> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || my_reports::back(&base, number, &answer, &said)).await.map_err(|error| error.to_string())
 }
 
 /// The player looked at them.
@@ -666,7 +674,30 @@ async fn remove_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, id: String
         .map_err(|error| error.to_string())?
 }
 
+/// The connected displays, for the choice of the one the game opens on: none on Linux until Proton is set up.
+#[cfg(target_os = "linux")]
+#[tauri::command]
+async fn game_displays(app: AppHandle, state: State<'_, Launcher>) -> Reply<Vec<displays::Screen>> {
+    let monitors = app.available_monitors().unwrap_or_default();
+    let monitors: Vec<_> = monitors
+        .iter()
+        .map(|monitor| displays::Monitor {
+            name: monitor.name().cloned().unwrap_or_default(),
+            at: (monitor.position().x, monitor.position().y),
+            size: (monitor.size().width, monitor.size().height),
+        })
+        .collect();
+    let base = state.base.clone();
+    let asked = move || {
+        let config = Config::load(&base).ok()?;
+        let root = process::runtime_dir(&config.paths.leonida_exe).ok()?;
+        Some(displays::of_wine(&process::wines_displays(&config, &root, &base).ok()??, &monitors))
+    };
+    async_runtime::spawn_blocking(move || asked().unwrap_or_default()).await.map_err(|error| error.to_string())
+}
+
 /// The connected displays, for the choice of the one the game opens on.
+#[cfg(not(target_os = "linux"))]
 #[tauri::command]
 async fn game_displays() -> Reply<Vec<displays::Screen>> {
     async_runtime::spawn_blocking(displays::screens).await.map_err(|error| error.to_string())
@@ -1610,7 +1641,7 @@ fn main() {
             let core_exe = Config::saved_in(&base).map(|config| config.paths.leonida_exe).unwrap_or_default();
             updater::clean_up_after_update(&core_exe);
             // Beside the leonida.exe in use, and beside this launcher when it is another folder.
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             {
                 let exes = [Some(core_exe.clone()), std::env::current_exe().ok()].into_iter().flatten();
                 let mut dirs: Vec<PathBuf> = exes.filter_map(|exe| exe.parent().map(Path::to_owned)).collect();
@@ -1724,6 +1755,7 @@ fn main() {
             save_report,
             my_reports,
             my_reports_seen,
+            write_back,
             check_game_files,
             cancel_game_files_check,
             runtime_status,

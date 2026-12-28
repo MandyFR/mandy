@@ -7,6 +7,7 @@
 //! next one is begun.
 
 use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -76,6 +77,30 @@ fn wanted(value: Option<&str>, phases: usize) -> usize {
     value.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(phases).clamp(1, MOST)
 }
 
+/// `LEONIDA_LISTS_NOTED_RAISED=1`: the carrier above normal priority. Off by default.
+const RAISED: &str = "LEONIDA_LISTS_NOTED_RAISED";
+
+/// Whether a carrier is raised: when asked, and only one carrier alone.
+/// (Several would take as many processors from the title.)
+fn is_raised(value: Option<&OsStr>, carriers: usize) -> bool {
+    carriers == 1 && leonida_core::switch::value_on(RAISED, value)
+}
+
+/// The calling thread, a carrier, above normal. True if it is.
+///
+/// Most of the title's threads are at normal (its sound's may be above):
+/// where they keep every processor busy, one of them may have the carrier's
+/// while the frame waits for it. Not under Wine, where a priority is its
+/// server's to change.
+fn first_in_turn(asked: bool) -> bool {
+    use windows_sys::Win32::System::Threading as t;
+    if !asked || crate::host::on_wine() {
+        return false;
+    }
+    // SAFETY: the calling thread's own priority.
+    unsafe { t::SetThreadPriority(t::GetCurrentThread(), t::THREAD_PRIORITY_ABOVE_NORMAL) != 0 }
+}
+
 impl Carriers {
     pub(super) const fn new() -> Self {
         Carriers {
@@ -93,7 +118,7 @@ impl Carriers {
             .take_while(|n| {
                 // (A title thread that records has a megabyte and more of its own.)
                 let thread = std::thread::Builder::new().name(format!("leonida-lists-{n}")).stack_size(8 << 20);
-                match thread.spawn(crate::ending::waited_for(|| self.carry())) {
+                match thread.spawn(crate::ending::waited_for(move || self.carry(wanted))) {
                     Ok(_) => true,
                     Err(e) => {
                         tracing::warn!(error = %e, "LEONIDA_LISTS_NOTED: a thread that carries the calls out was not started");
@@ -158,8 +183,10 @@ impl Carriers {
         }
     }
 
-    fn carry(&self) {
+    fn carry(&self, carriers: usize) {
         crate::host::frame_thread();
+        let raised = first_in_turn(is_raised(std::env::var_os(RAISED).as_deref(), carriers));
+        tracing::info!(raised, "command lists: the carrier's priority above normal ({RAISED})");
         loop {
             let next = self.next();
             // (Not taken: another thread was at it since, and left nothing.)
@@ -182,6 +209,32 @@ mod tests {
         let asked = [None, Some(""), Some("x"), Some("0"), Some("3"), Some(" 5 "), Some("99")];
         assert_eq!(asked.map(|value| wanted(value, 1)), [1, 1, 1, 1, 3, 5, 6]);
         assert_eq!(asked.map(|value| wanted(value, 3)), [3, 3, 3, 1, 3, 5, 6]);
+    }
+
+    #[test]
+    fn one_carrier_alone_goes_first_and_only_when_asked() {
+        let raised = |value: &str, carriers| is_raised(Some(value.as_ref()), carriers);
+        assert!(!is_raised(None, 1));
+        assert_eq!(["1", " on ", "TRUE", "yes"].map(|v| raised(v, 1)), [true; 4]);
+        assert_eq!(["", "0", " OFF ", "False", "no"].map(|v| raised(v, 1)), [false; 5]);
+        assert!(!raised("1", 2));
+    }
+
+    #[test]
+    fn a_carrier_is_above_the_titles_threads_when_asked() {
+        use windows_sys::Win32::System::Threading as t;
+        let wine = crate::host::on_wine();
+        for asked in [false, true] {
+            let (on, priority) = std::thread::spawn(move || {
+                let on = first_in_turn(asked);
+                // SAFETY: the pseudo-handle is the calling thread's.
+                (on, unsafe { t::GetThreadPriority(t::GetCurrentThread()) })
+            })
+            .join()
+            .unwrap();
+            assert_eq!(on, asked && !wine);
+            assert_eq!(priority, if on { t::THREAD_PRIORITY_ABOVE_NORMAL } else { 0 });
+        }
     }
 
     #[test]

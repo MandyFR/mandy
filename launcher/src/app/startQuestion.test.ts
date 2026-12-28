@@ -68,6 +68,6 @@ test('PLAY on a folder without the game picks another folder, then starts from t
   await user.click(screen.getByRole('button', { name: 'Choose folder' }))
   // The mock says the same of every folder: what matters is that the new one was taken and looked at.
   await waitFor(() => expect(handle.calls.startCheck).toHaveLength(2))
-  expect(await screen.findByText(/ are not in D:\\Whole game\. /)).toBeInTheDocument()
+  expect(await screen.findByText(/ are not in D:\\Whole game \(/)).toBeInTheDocument()
   expect(handle.calls.startProcess ?? []).toEqual([])
 })

@@ -5,12 +5,14 @@
 
 mod advisor;
 mod agility;
+mod allocator;
 mod broken_halves;
 mod census;
 mod child_guard;
 mod constant_room;
 mod copyback;
 mod dark_edges;
+mod detail_points;
 mod draw_records;
 #[cfg(windows)]
 mod drawn_first;
@@ -51,6 +53,7 @@ mod occlusion_stats;
 mod out;
 mod phasesample;
 mod phone_exposure;
+mod photo_flash;
 mod pool_take;
 mod raw_reflections;
 mod pause_entry;
@@ -66,6 +69,7 @@ mod run;
 mod script_end;
 mod shader;
 mod slot_pools;
+mod spare_jobs;
 mod stream_speed;
 mod subrender;
 mod reset_pass;
@@ -78,6 +82,7 @@ mod warm;
 mod water_order;
 mod weather;
 mod wide;
+mod title_fixes;
 mod world_light;
 mod ziplogs;
 
@@ -88,8 +93,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[cfg(windows)]
 use leonida_gpu::nvprofile;
 
-/// The process's allocator: mimalloc v3 (3.3.2, as the `mimalloc` crate
-/// bundles it with its default features), whose per-thread heaps keep the
+/// The process's allocator: mimalloc v3 (3.7.3, as the `mimalloc` crate
+/// bundles it with its default features), told how to behave by
+/// [`allocator::settings`], whose per-thread heaps keep the
 /// translation workers and the recording threads from queueing on the
 /// system heap's locks. It replaces no `malloc`: only what goes through
 /// Rust's global allocator comes from mimalloc (ours, and the blocks
@@ -337,6 +343,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The displays `LEONIDA_DISPLAY` can name, as one line of JSON (what the launcher reads on Linux). Reads only.
+    Displays,
     /// NVIDIA's shader heap for the game, through a driver profile of Mandy's own ("Mandy (shader
     /// heap)"): 1 or 2 GiB instead of the driver's 512 MiB, against device losses (0x887A0005) with ray
     /// tracing. Without an option: what applies now (reads only). Writing needs an administrator prompt.
@@ -396,6 +404,7 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
+    allocator::settings();
     let cli = Cli::try_parse();
     // The title's 32-bit graphics heap needs 185 MB in one piece below 4 GB.
     // Keep its place before the log's thread, the mods, the title's images
@@ -490,6 +499,11 @@ fn main() -> Result<()> {
             #[cfg(windows)]
             let own = nvprofile::own_name();
             let host = execute.then(host_name::apply);
+            // The cards as they are: a tool may have one given as another from the first library on that brings it in, and
+            // `nvapi64.dll`, just below, is one.
+            if execute {
+                leonida_gpu::real_card::note();
+            }
             #[cfg(windows)]
             let heap = nvprofile::query_heap_mb(&own);
             #[cfg(not(windows))]
@@ -565,6 +579,10 @@ fn main() -> Result<()> {
         }
         Command::ZipLogs => ziplogs::run(),
         Command::FgTools { json } => mods::fg_tools_report(json),
+        Command::Displays => {
+            println!("{}", leonida_gpu::windowplace::listed());
+            Ok(())
+        }
         #[cfg(windows)]
         Command::NvProfile {
             mb,
@@ -724,6 +742,15 @@ mod tests {
         let run = include_str!("run.rs");
         let again = run.find("reserve_low4g_cushion().log(\"before device creation\")").unwrap();
         assert!(again < run.find("dlss::prepare()").unwrap());
+    }
+
+    #[test]
+    fn the_cards_are_noted_before_anything_that_can_bring_a_tool_in() {
+        let source = include_str!("main.rs");
+        let run = &source[source.find("            let host = execute.then(host_name::apply);").unwrap()..];
+        let at = |text: &str| run.find(text).unwrap_or_else(|| panic!("{text}"));
+        let noted = at("leonida_gpu::real_card::note();");
+        assert!(noted < at("nvprofile::query_heap_mb(") && noted < at("mods::load_all("));
     }
 
     #[test]

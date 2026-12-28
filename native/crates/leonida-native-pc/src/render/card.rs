@@ -132,7 +132,7 @@ pub(super) struct Card {
     pub(super) graphics: ID3D12CommandQueue,
     pub(super) memory: u64,
     /// (Kept, so that the samplers keep their places.)
-    _samplers: Vec<ID3D12RootSignature>,
+    _samplers: sampler_places::Taken,
 }
 
 static CARD: OnceLock<Card> = OnceLock::new();
