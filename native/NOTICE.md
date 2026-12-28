@@ -1394,3 +1394,7 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 `crates/leonida-native-pc/src/system/aim.rs` (`stands`, `taken`, `beginning`), `src/render/strayed.rs` (`others_hold`)
 
 - From Yotikz (Kosko4578, `206b4a4`, `d879c11`, GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/render/reflex.rs` (`Way::Listener`, `follows_limit`), and `latency.rs` and `pcl.rs` of `leonida-core`, which both engines share
+
+- After larp-more-better (its `crates/larp-gpu/src/reflex.rs` of 26 December 2026, GPL-3.0-or-later), and the format in NVIDIA's `pclstats.h`.

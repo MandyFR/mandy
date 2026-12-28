@@ -21676,6 +21676,11 @@ static SAME_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// [`SHOWN_IN`], for the pings of who measures latency ([`crate::reflex`]).
+pub(crate) fn shown_window() -> usize {
+    SHOWN_IN.load(Ordering::Acquire)
+}
+
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
     let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
@@ -22861,6 +22866,10 @@ pub fn set_borderless(on: bool) -> bool {
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    // A ping of who measures latency: it is ours, the title does not know it.
+    if leonida_core::pcl::arrived(message) {
+        return true;
+    }
     if message == WM_APP_BORDERLESS || message == WM_APP_WINDOWED {
         let borderless = is_borderless(WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_ref(), hwnd as usize);
         if borderless != (message == WM_APP_BORDERLESS) {

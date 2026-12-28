@@ -3,17 +3,21 @@
 //! * [`config`]: where the user's files live (never inside the repository).
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
+//! * [`latency`]: how old frames are, by the driver's own reports.
 //! * [`live`]: variables the settings menu changes while the title runs.
 //! * [`logging`]: one tracing setup for all binaries.
+//! * [`pcl`]: the events by which other programs measure a frame's latency.
 //! * [`runinfo`]: facts about the run that the log's summaries repeat.
 //! * [`title_code`]: the title's code compared without keeping its bytes.
 //! * [`watched`]: which reads of title memory answer for their own faults.
 
 pub mod config;
 pub mod i18n;
+pub mod latency;
 pub mod live;
 pub mod logging;
 pub mod pad;
+pub mod pcl;
 pub mod policy;
 mod processors;
 pub mod runinfo;
