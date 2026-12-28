@@ -197,6 +197,12 @@ pub(super) fn shares_memory() -> bool {
     get().is_some_and(|c| c.shares)
 }
 
+/// Whether its memory is the PC's.
+fn is_inside_the_processor(device: &ID3D12Device) -> bool {
+    // SAFETY: a plain query with the structure it is for.
+    unsafe { asked::<D3D12_FEATURE_DATA_ARCHITECTURE>(device, D3D12_FEATURE_ARCHITECTURE) }.UMA.as_bool()
+}
+
 /// The memory of a card with `own` bytes. One that `shares` the PC's has a corner of it by name (128 MiB on Intel's, often 512 on AMD's), and may use the
 /// `half` of what is left that Windows lets every card have: with the corner a third of it counts, for the game needs the rest. (By the corner alone the
 /// game aimed for 43 MiB of textures. That both count: origin: NOTICE.md)
@@ -518,7 +524,8 @@ pub fn enough() -> Result<Enough, String> {
             // SAFETY: a plain query with the structure it is for.
             let lanes = unsafe { asked::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>(&device, D3D12_FEATURE_D3D12_OPTIONS1) }.WaveLaneCountMax;
             let kind = kind_of(said.VendorId, said.DeviceId, lanes, can.rays >= D3D12_RAYTRACING_TIER_1_1.0, crate::panels::on_wine());
-            return Ok(Enough { name, memory: said.DedicatedVideoMemory as u64, kind, in_place: can.in_place, passed: refused });
+            let memory = memory_for(said.DedicatedVideoMemory as u64, said.SharedSystemMemory as u64, is_inside_the_processor(&device));
+            return Ok(Enough { name, memory, kind, in_place: can.in_place, passed: refused });
         }
         refused.push(format!("{name} does not have {}", lacks.join(", ")));
     }
@@ -602,8 +609,7 @@ pub(super) fn make() -> Result<(), String> {
         if let Some(kind) = *INTEL.get_or_init(|| Intel::of(said.VendorId, said.DeviceId).filter(|_| !crate::panels::on_wine())) {
             tracing::info!("PC renderer: one of Intel's cards ({kind:?}, {:#06x}): made for with the care its driver wants", said.DeviceId);
         }
-        // SAFETY: a plain query with the structure it is for.
-        let shares = unsafe { asked::<D3D12_FEATURE_DATA_ARCHITECTURE>(&device, D3D12_FEATURE_ARCHITECTURE) }.UMA.as_bool();
+        let shares = is_inside_the_processor(&device);
         let memory = memory_for(said.DedicatedVideoMemory as u64, said.SharedSystemMemory as u64, shares);
         if shares {
             tracing::info!("PC renderer: the card shares the PC's memory: {} MiB of it count as the card's", memory >> 20);
