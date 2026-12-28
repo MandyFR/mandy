@@ -194,6 +194,15 @@ six frames after the last one went (frames that count, see below). It is card me
   nothing: they read as noughts, and no stray read finds memory that is somebody else's or nobody's. The field that structures for rays lie in
   does the same with blocks of 2 MiB (`field.rs`). (Until 12-22 nothing went back: at 2560x1440 a trip from the street to the beach left 3.5 GB of
   heaps for 1.4 GB of buffers and 1.6 GB for 0.2 GB of structures, the card's 12 GB ran over, and the game went at 3 to 5 frames a second.)
+* **The reserve goes by the card.** With at most 10 GiB, or while the card is short of memory, 16 MiB of free granules are kept ready, wherever they lie,
+  and no empty heap stays while more than 20 are free; else it is 32 MiB, and up to 48 in empty heaps. (In a simulation of two recorded runs: some 30 MiB
+  back.) Short begins with less than 768 MiB left and ends with 1 GiB. `LEONIDA_NATIVE_RENDER_RESERVE_IN_HOLES=0`: the same reserve on every card.
+* **What no hole takes goes beside a card of 8 GB that is short**, into ordinary memory the processor writes in place (`SPILL`), and likewise with Ray
+  Reconstruction once 1.75 GiB of buffers are on it. Something has to go there then; else Windows chooses what, late, and brings it back later still. What
+  lies on the card stays there. `LEONIDA_NATIVE_RENDER_BUFFERS_BESIDE=0`: never. Not without Resizable BAR.
+* **The first buffers' heaps are made ahead** while the engine starts, 832 MiB where 6 GiB are free (`LEONIDA_NATIVE_RENDER_FIRST_HEAPS=0`: none).
+* **The size of a heap** is `LEONIDA_NATIVE_RENDER_HEAP_MB`: 1, 2 or 4 (4). In the simulation 2 gives back another 18 MiB and 1 another 38; but with 1 a
+  player's card fell from 25 fps to 10.8.
 * **A frame counts only when the card is through with the older ones** (`ends.rs`). What lists used goes to others six frames after nobody wants it any
   more: granules, textures, views and their places, structures for rays, memory for the processor's copies. That is long enough while the engine waits
   for the card, which it lets fall two frames behind. But a loading screen goes by at four milliseconds a frame while another thread still fills a
@@ -1123,6 +1132,10 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_WHAT_LIMITS_FPS=1` | the panel that says what limits the frames (F2) is there from the start |
 | `LEONIDA_NATIVE_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
 | `LEONIDA_NATIVE_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`). Its own is two thirds: 1706x960 for 2560x1440. 1 draws every pixel |
+| `LEONIDA_NATIVE_RENDER_RESERVE_IN_HOLES=0` | the reserve for buffers is empty heaps on a card with little memory too, and not the holes in the others |
+| `LEONIDA_NATIVE_RENDER_HEAP_MB=1`, `2`, `4` | the size of the heaps buffers are dealt out of |
+| `LEONIDA_NATIVE_RENDER_BUFFERS_BESIDE=0` | no buffer goes beside a card of 8 GB that is short of memory |
+| `LEONIDA_NATIVE_RENDER_FIRST_HEAPS=0` | no heaps are made ahead for the first buffers |
 | `LEONIDA_NATIVE_RENDER_GPU_UPLOAD=0` | Windows is taken not to have heaps of the card's that the processor writes, to try those of NVIDIA's driver (`LEONIDA_NATIVE_CVV=1`), or copies in their place |
 | `LEONIDA_NATIVE_RENDER_FRAMES_ON_CARD=0` | by copies, the card reads the frames' data that the processor reads too over the bus, and not in its own memory (`mirror.rs`) |
 | `LEONIDA_NATIVE_VSYNC=1` | every present waits for the screen's refresh (as `sync_interval`) |

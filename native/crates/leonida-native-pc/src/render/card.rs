@@ -4,7 +4,7 @@
 //! before anything is made: a card that is not enough is named together with all it lacks.
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -217,15 +217,50 @@ pub(super) fn pretended(room: u64) -> u64 {
 
 /// So much of what Windows gives us is left free, or the card's memory is short.
 const SHORT: u64 = 768 << 20;
+/// And so much more until it is not any longer: what goes back at once, or beside the card, would else come and go from frame to frame.
+/// (origin: NOTICE.md)
+const NOT_SHORT: u64 = SHORT + (256 << 20);
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
+/// What Windows gave us of the card's memory when it was last asked (0: it was not, or does not say).
+static ROOM: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// What [`short`] and [`room`] say to a test, on its thread alone.
+    pub(super) static TEST_SHORT: std::cell::Cell<Option<(bool, u64)>> = const { std::cell::Cell::new(None) };
+}
 
 /// A frame ended: whether the card's memory is short is looked at anew.
 pub(super) fn look() {
-    IS_SHORT.store(memory_used().is_some_and(|[used, room]| used + SHORT > room), Relaxed);
+    let there = memory_used();
+    ROOM.store(there.map_or(0, |[_, room]| room), Relaxed);
+    IS_SHORT.store(there.is_some_and(|[used, room]| is_short(IS_SHORT.load(Relaxed), used, room)), Relaxed);
+}
+
+fn is_short(was: bool, used: u64, room: u64) -> bool {
+    used + if was { NOT_SHORT } else { SHORT } > room
+}
+
+/// How much of the card's memory Windows gives us, if it says so.
+pub(super) fn room() -> Option<u64> {
+    #[cfg(test)]
+    if let Some((_, room)) = TEST_SHORT.get() {
+        return Some(room);
+    }
+    Some(ROOM.load(Relaxed)).filter(|&room| room != 0)
+}
+
+/// Whether that is little: no memory is kept in reserve there that something else could have.
+pub(super) fn small() -> bool {
+    room().is_some_and(|room| room <= 10 << 30)
 }
 
 /// Whether the card's memory is short: what is only kept for the next one who might want it goes back at once then.
 pub(super) fn short() -> bool {
+    #[cfg(test)]
+    if let Some((short, _)) = TEST_SHORT.get() {
+        return short;
+    }
     IS_SHORT.load(Relaxed)
 }
 
@@ -554,6 +589,15 @@ pub(super) fn make() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_card_is_short_until_there_is_some_more_room() {
+        const MIB: u64 = 1 << 20;
+        let room = 7000 * MIB;
+        let with_left = |was, left| is_short(was, room - left, room);
+        assert_eq!([with_left(false, SHORT), with_left(false, SHORT - 1)], [false, true]);
+        assert_eq!([with_left(true, SHORT), with_left(true, NOT_SHORT - 1), with_left(true, NOT_SHORT)], [true, true, false]);
+    }
 
     #[test]
     fn a_card_that_is_not_enough_is_told_all_it_lacks() {
