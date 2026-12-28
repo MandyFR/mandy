@@ -1256,8 +1256,9 @@ impl Recorder {
     pub(crate) fn texture_barrier(&mut self, layouts: [u32; 2], object: usize, sub: [u32; 6]) {
         const WRITTEN: u32 = 3;
         let [before, after] = layouts;
-        // What a copy or shaders wrote, without a change of our layout to wait for it.
-        if matches!(before, WRITTEN | 8 | 10) {
+        // What a copy or shaders wrote, without a change of our layout to wait for it. And what a copy is to write: the texture stays at home for that, and
+        // who read it so far has to be through with it.
+        if matches!(before, WRITTEN | 8 | 10) || matches!(after, 8 | 10) {
             self.tracker.memory();
         }
         if let Some(tex) = self.r.texture(object, after == WRITTEN) {

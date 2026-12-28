@@ -523,6 +523,21 @@ fn constants_read_anywhere_end_on_amds_cards() {
     TEST_RADEON.set(None);
 }
 
+/// A texture that was read and is copied into stays at home for both: the engine's wait is all there is.
+#[test]
+fn a_copy_over_a_texture_waits_for_who_read_it() {
+    let Some(mut d) = Desk::new("over", &[], &[]) else { return };
+    let mut waits = |layouts: [u32; 2]| {
+        d.rec.tracker.forget();
+        d.rec.texture_barrier(layouts, 0, [0; 6]);
+        d.rec.tracker.waits()
+    };
+    assert!(waits([6, 8]) && waits([6, 10]), "read, then written by a copy");
+    assert!(waits([8, 6]) && waits([3, 6]), "written, then read");
+    // (The change of the layout waits itself.)
+    assert!(!waits([2, 6]) && !waits([6, 3]));
+}
+
 #[test]
 fn a_dispatch_reads_everything_the_engine_bound() {
     if Gpu::seen().is_none() {

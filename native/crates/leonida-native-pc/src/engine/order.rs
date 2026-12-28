@@ -1,6 +1,6 @@
 //! Which of a frame's recording jobs the engine's threads take first.
 //!
-//! The render thread cuts a frame into some fifty jobs, a stretch of its draws and dispatches each, and puts them into a ring in the frame's order; the
+//! The render thread cuts a frame into fifty to ninety jobs, a stretch of its draws and dispatches each, and puts them into a ring in the frame's order; the
 //! recording threads take the oldest there is. On the console recording is cheap and no job stands out. On a PC one does: in the city (583 frames of a
 //! drive on a Ryzen 7 7800X3D, 54 ms of recording a frame on eight threads) the lighting's took 9.6 ms. It stands so far back in the ring that it was
 //! begun 3.9 ms after the first one, and in 572 of those frames it was the last one done, after 13.9 ms, while the other threads had nothing left.
