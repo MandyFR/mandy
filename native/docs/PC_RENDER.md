@@ -814,6 +814,8 @@ passes of ours follow right behind them in the same list; with rays on none of t
 | measures light at places (a phone's screen has its light from there) | no less than three times the light around | |
 | makes a mirror's mask, then draws the sky into the mirror's view | the light around on the colours of what the mirror shows | `mirror_light` (1) |
 
+A light of the engine's without end counts as the brightest there is, and one that is no number as none: dimmed as it was it became no number, and that spread.
+
 The settings count from the next frame on; their variables are `LEONIDA_NATIVE_AMBIENT`, `LEONIDA_NATIVE_PROBE_NEUTRAL`, `LEONIDA_NATIVE_AMBIENT_AIR`, `LEONIDA_NATIVE_AMBIENT_SPECULAR` and
 `LEONIDA_NATIVE_MIRROR_AMBIENT`, with any number. Water keeps the sky it reflects. The log says once for each program
 `light estimate: follows the engine's program that Resolves, 2560x1440, at 0.8`; if a program takes the depth from the heap by its number instead of
