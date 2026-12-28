@@ -601,8 +601,8 @@ fn structures_without_rays(d: &mut Desk, base: usize, b: usize) {
         ask(0x99, record + 0x28, 0, &mut sizes);
     }
     assert_eq!(sizes, [0; 3]);
-    // Where the engine can do without there is none; where it insists there is some, or its own function stops the program.
-    assert_eq!(at_place!(STRUCTURE_MEMORY, fn(u64, u8) -> u64)(sizes[0], 1), 0);
+    // Where the engine can do without (its stretch) there is none; where it insists there is some, or its own function stops the program.
+    assert_eq!(at_place!(STRUCTURE_MEMORY, fn(u64, u8) -> u64)(sizes[0], 0), 0);
     let at = at_place!(INSISTS, fn(u64) -> u64)(sizes[0]);
     assert!(d.r.rays.at(at).is_some_and(|(len, built)| len >= 256 && built.is_none()));
     // It has it built then: nothing is, and nothing goes wrong.

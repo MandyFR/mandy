@@ -573,7 +573,13 @@ impl Tracker {
     /// over or give back, texels are copied on the way, and everything stays as it was said.
     fn settle(&mut self) {
         let changes = &mut self.pending.changes;
-        if changes.len() < 2 || changes.iter().any(Change::hands_over) {
+        if changes.len() < 2 {
+            // (One that went to and fro may have left the start of a further call behind it.)
+            self.pending.before.clear();
+            self.pending.batch = 0;
+            return;
+        }
+        if changes.iter().any(Change::hands_over) {
             return;
         }
         // The textures with more than one change.
