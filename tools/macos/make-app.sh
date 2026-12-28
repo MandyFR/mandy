@@ -6,8 +6,15 @@ set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"; ROOT="$(cd "$HERE/../.." && pwd)"
 program=; wine="$ROOT/target/wine-cx/bin/wine"; app="$ROOT/target/macos/Mandy.app"
 while [ $# -gt 0 ]; do
-  case "$1" in --program) program="$2"; shift 2;; --wine) wine="$2"; shift 2;; *) app="$1"; shift;; esac
+  case "$1" in
+    --program) program="$2"; shift 2;; --wine) wine="$2"; shift 2;;
+    -*) echo "make-app.sh: what is $1?" >&2; exit 2;;
+    *) app="${1%/}"; shift;;
+  esac
 done
+case "$app" in *.app) ;; *) echo "make-app.sh: $app is no name of an app (…/Mandy.app)" >&2; exit 2;; esac
+# (What is there goes, and only one of these does.)
+[ ! -e "$app" ] || [ -f "$app/Contents/Resources/made-for" ] || { echo "make-app.sh: $app is there and was not made by this" >&2; exit 2; }
 [ -f "$program/leonida.exe" ] || { echo "make-app.sh: --program names no folder with leonida.exe" >&2; exit 2; }
 version=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$ROOT/launcher/src-tauri/tauri.conf.json" | head -1)
 
@@ -49,11 +56,13 @@ while IFS= read -r line; do
   name="${line%%=*}"
   [ -n "${!name}" ] || grep -q "^$name=" "$conf" 2>/dev/null || export "$name=${line#*=}"
 done < "$HERE/made-for"
-if [ -z "$MANDY_GAME_DIR" ] && ! grep -q '^MANDY_GAME_DIR=' "$conf" 2>/dev/null; then
+named="$(sed -n 's/^MANDY_GAME_DIR=//p' "$conf" 2>/dev/null | head -1)"
+# (One that is named and gone was moved, or its disk is not there: it is asked for again.)
+if [ -z "$MANDY_GAME_DIR" ] && [ ! -f "$named/game_scarlett_master.exe" ]; then
   at=$(osascript -e 'POSIX path of (choose folder with prompt "Where is your copy of the game? (The folder with game_scarlett_master.exe)")' 2>/dev/null) || exit 0
   at="${at%/}"
   [ -f "$at/game_scarlett_master.exe" ] || { tell "There is no game_scarlett_master.exe in $at."; exit 2; }
-  echo "MANDY_GAME_DIR=$at" >> "$conf"
+  { grep -v '^MANDY_GAME_DIR=' "$conf" 2>/dev/null; echo "MANDY_GAME_DIR=$at"; } > "$conf.new" && mv "$conf.new" "$conf"
 fi
 said=$(bash "$HERE/mandy.sh" check 2>&1) || { tell "$said"; exit 2; }
 # (macOS guards these folders and asks the first time somebody reads them. It asks for Wine, which nobody has heard of, and until then the game stands still.)
