@@ -77,6 +77,41 @@ pub(crate) struct Open {
     pub(crate) crumbs: Vec<crash::Crumb>,
 }
 
+/// The list a call records into, while it does so: a draw asks for it twice, and need not count that it has it. The list itself stays with the lists' keeper,
+/// which has it reset when the card is through and never lets go of one ([`Lists`]); who ended it asks for the next one before recording on.
+struct Borrowed {
+    list: std::mem::ManuallyDrop<ID3D12GraphicsCommandList7>,
+    /// Counted all the same (`LEONIDA_NATIVE_RENDER_LIST_COUNTED=1`).
+    counted: bool,
+}
+
+impl Borrowed {
+    #[inline]
+    fn of(list: &ID3D12GraphicsCommandList7, counted: bool) -> Borrowed {
+        // SAFETY: the same pointer. Only a counted one is ever released ([`Drop`]); the other is no owner.
+        let list = if counted { list.clone() } else { unsafe { std::ptr::read(list) } };
+        Borrowed { list: std::mem::ManuallyDrop::new(list), counted }
+    }
+}
+
+impl std::ops::Deref for Borrowed {
+    type Target = ID3D12GraphicsCommandList7;
+    #[inline]
+    fn deref(&self) -> &ID3D12GraphicsCommandList7 {
+        &self.list
+    }
+}
+
+impl Drop for Borrowed {
+    #[inline]
+    fn drop(&mut self) {
+        if self.counted {
+            // SAFETY: once, and nobody uses it after.
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.list) };
+        }
+    }
+}
+
 /// What the engine says of textures' states and of memory.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Said {
@@ -671,6 +706,14 @@ pub(crate) struct Recorder {
     word_scratch: Vec<u32>,
     /// A table of the call that is being recorded is longer than [`MOST_WORDS`]: the call is left out.
     too_long: bool,
+    /// The switch ([`counts_lists`]).
+    counts_lists: bool,
+}
+
+/// `LEONIDA_NATIVE_RENDER_LIST_COUNTED=1`: whoever records into a list counts that it has it, as before ([`Borrowed`]).
+fn counts_lists() -> bool {
+    static COUNTED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| leonida_native_core::switch::on("LEONIDA_NATIVE_RENDER_LIST_COUNTED"));
+    *COUNTED
 }
 
 /// Reads a `T` of the context.
@@ -741,6 +784,7 @@ impl Recorder {
             last_view: None,
             word_scratch: Vec::new(),
             too_long: false,
+            counts_lists: counts_lists(),
         })
     }
 
@@ -802,8 +846,9 @@ impl Recorder {
     }
 
     /// The list, as long as one is open.
-    fn list(&self) -> ID3D12GraphicsCommandList7 {
-        self.open.as_ref().expect("a list is open").list.clone()
+    #[inline]
+    fn list(&self) -> Borrowed {
+        Borrowed::of(&self.open.as_ref().expect("a list is open").list, self.counts_lists)
     }
 
     /// Opens a list of ours: the next thing the engine's list has its queue do ([`super::submit::Order`]). `false`: there is none to be had.

@@ -776,7 +776,7 @@ impl Recorder {
     }
 
     /// Brings the parts of our textures home for a copy; the list to record it in.
-    fn visit(&mut self, sides: &[(&Side, [[u32; 2]; 3])]) -> ID3D12GraphicsCommandList7 {
+    fn visit(&mut self, sides: &[(&Side, [[u32; 2]; 3])]) -> Borrowed {
         for (side, part) in sides {
             if let Side::Ours(t) = side {
                 self.tracker.visit(t, range(*part));

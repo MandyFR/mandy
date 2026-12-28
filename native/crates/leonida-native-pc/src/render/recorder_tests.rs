@@ -1652,3 +1652,22 @@ fn rows_that_are_left_are_not_copied_until_the_game_asks() {
     d.r.views.made(other, place + (64 << 10), true);
     assert!(!asked::marked(other));
 }
+
+/// What the reference costs that a call to [`Recorder::list`] took: with and without.
+#[test]
+#[ignore = "takes its time, for its numbers"]
+fn what_a_list_costs_that_is_counted() {
+    let Some(mut d) = Desk::new("counted", &[], &[]) else { return };
+    // SAFETY: the context's thread.
+    assert!(unsafe { d.rec.begin() });
+    for round in 0..3 {
+        for counted in [true, false] {
+            d.rec.counts_lists = counted;
+            let began = std::time::Instant::now();
+            for _ in 0..1_000_000 {
+                std::hint::black_box(&*d.rec.list());
+            }
+            println!("{round}: counted {counted}: {:.1} ns", began.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+}
