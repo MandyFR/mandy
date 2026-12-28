@@ -77,6 +77,9 @@ are neither fetched nor missed. **An engine in `scripts/native` of the program's
 
 The Mac's window server took 45 % of a core with that window and 19 % without. So on a Mac the launcher minimises itself during play unless the player says otherwise (`minimizesByDefault` in `playWindow.svelte.ts`).
 
+**macOS leaves the keyboard with the launcher** after a click on PLAY, minimised or not: the game stood over the whole screen and was not the program in front. So the launcher puts it there as soon as it has a window, unless the player went elsewhere
+meanwhile (`hand_over` in `mac.rs`). Seen in one start: 8 s after PLAY the game was in front and stayed there; after STOP the launcher was.
+
 ## What is other there
 
 Measured on the Mac above unless it says otherwise.

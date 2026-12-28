@@ -1831,6 +1831,7 @@ dependencies = [
  "gdkwayland-sys",
  "gtk",
  "libc",
+ "objc2-app-kit",
  "regex",
  "reqwest 0.12.28",
  "serde",

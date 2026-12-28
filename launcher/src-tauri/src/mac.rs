@@ -158,6 +158,51 @@ pub fn end_game(child: &mut Child) {
     }
 }
 
+/// What is to be done for the game to have the keyboard, whenever it is looked at.
+#[derive(Debug, PartialEq)]
+enum Hand {
+    /// It has no window yet.
+    Wait,
+    Give,
+    Done,
+}
+
+/// `game`: whether it is in front, once it has a window; `ours`: whether the launcher is.
+fn hand(game: Option<bool>, ours: bool) -> Hand {
+    match game {
+        Some(true) => Hand::Done,
+        // (The player went to another program: that one stays in front.)
+        _ if !ours => Hand::Done,
+        Some(false) => Hand::Give,
+        None => Hand::Wait,
+    }
+}
+
+/// Puts the game in front once it has its window. macOS lets no program take the place of the one in front, which is the launcher
+/// after a click on PLAY, minimised or not: the game was seen over the whole screen and the keys went to the launcher.
+pub fn hand_over() {
+    use objc2_app_kit::{NSApplicationActivationOptions, NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
+    std::thread::spawn(|| {
+        let us = NSRunningApplication::currentApplication();
+        for _ in 0..240 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let game = NSWorkspace::sharedWorkspace().runningApplications().to_vec().into_iter().find(|app| {
+                let name = app.localizedName().map(|name| name.to_string().to_ascii_lowercase());
+                *app != us && app.activationPolicy() == NSApplicationActivationPolicy::Regular && name.is_some_and(|name| name.starts_with("leonida"))
+            });
+            match hand(game.as_ref().map(|game| game.isActive()), us.isActive()) {
+                Hand::Wait => {}
+                Hand::Give => {
+                    game.inspect(|game| {
+                        game.activateFromApplication_options(&us, NSApplicationActivationOptions::ActivateAllWindows);
+                    });
+                }
+                Hand::Done => return,
+            }
+        }
+    });
+}
+
 /// The command line of a leonida.exe that plays or prepares the game: its path as Wine was told it, which may be the name alone.
 fn plays(command: &str) -> Option<&str> {
     const QUESTIONS: &[&str] = &["config", "displays", "fg-tools", "recommend", "zip-logs"];
@@ -371,6 +416,16 @@ mod tests {
         assert_eq!((of("LEONIDA_CACHE_DIR").as_deref(), of("LEONIDA_LANGUAGE").as_deref()), (Some(r"Z:\a cache"), Some("fr")));
         assert_eq!(of("LEONIDA_DLSS_PATH"), None, "mandy.sh names Apple's");
         assert_eq!((of("MANDY_GAME_DIR").as_deref(), of("MANDY_PROGRAM").as_deref()), (Some("/the game"), Some("/a program")));
+    }
+
+    #[test]
+    fn the_keyboard_goes_to_the_game_from_the_launcher_alone() {
+        // (Whether the game has a window yet, and is in front; whether the launcher is in front.)
+        assert_eq!(hand(None, true), Hand::Wait);
+        assert_eq!(hand(Some(false), true), Hand::Give);
+        assert_eq!(hand(Some(true), false), Hand::Done);
+        // The player went to another program meanwhile: it stays in front.
+        assert_eq!((hand(None, false), hand(Some(false), false)), (Hand::Done, Hand::Done));
     }
 
     #[test]

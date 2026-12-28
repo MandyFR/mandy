@@ -1783,9 +1783,12 @@ impl Output {
         let (message, mut changed) = self.taken.line(&mut self.status, Instant::now(), text);
         if self.status.kind == Kind::Play
             && native_engine::said(text) == Some(native_engine::Said::Begins)
-            && let Some((base, _)) = &self.taken.record
         {
-            live_count::playing(base);
+            #[cfg(target_os = "macos")]
+            crate::mac::hand_over();
+            if let Some((base, _)) = &self.taken.record {
+                live_count::playing(base);
+            }
         }
         // The game says its card's memory every few seconds once it draws: it is running.
         if self.status.kind == Kind::Play
