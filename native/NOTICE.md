@@ -1460,6 +1460,12 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 - From recompdev/tequila (`252087f5`, GPL-3.0-or-later): the bounds of the particles' emitters in the card's memory, and their way back. The switch,
   and that a function which is not as expected leaves things as they were, are ours.
 
+`crates/leonida-native-pc/src/render/cached.rs` (`Piece`), `files_card.rs` (`Sizes`), `transfer.rs` (`Uploads::take`, `put_rows`)
+
+- From Cointoss (`c82124a`, GPL-3.0-or-later): of a block only what somebody was at is copied again; the driver's word on a texture's size is kept; rows in
+  one go, and large uploads made under no lock. The switches are ours, and that a thread says once and not twice that it
+  is done.
+
 `crates/leonida-native-pc/src/engine/jobs.rs` (`by_itself`)
 
 - From Cointoss (`5419661`, GPL-3.0-or-later): workers sleep at once on processors with twelve threads or fewer.
