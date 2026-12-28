@@ -1395,6 +1395,11 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
 - From Hustler AMD (`52d2976`, grumpyOrange, GPL-3.0-or-later): the engine's own switch for showing less, and where it asks for its budget.
 
+`crates/leonida-native-pc/src/render/files.rs` (`Store`: `rank`, `larger`)
+
+- From Hustler AMD (`e9bcf71`, grumpyOrange, GPL-3.0-or-later): textures nobody shows are ranked by how often they were wanted, and a smaller size is copied out of a
+  larger one. That their size counts, and that a snapshot in ordinary memory does as well, is ours.
+
 `crates/leonida-native-pc/src/render/space.rs` (`only_copied`), `files_card.rs` (`back_step`)
 
 - From recompdev/tequila (`490f6709`, GPL-3.0-or-later).

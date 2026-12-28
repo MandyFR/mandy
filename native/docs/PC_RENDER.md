@@ -426,7 +426,18 @@ processor reads is laid out there. The buffers a rush needed go back one by one,
 nobody has laid out rows for a while, which in play is never).
 
 Whole textures nobody shows any more are kept by their name in the files and their first level, for as long as Windows says the card has room (1 GB is left
-to everybody else, and with more than 12 GB a third of what is beyond them), the oldest go first. When the engine wants one again nothing is read.
+to everybody else, and with more than 12 GB a third of what is beyond them), and 128 MiB of them at the most (`LEONIDA_NATIVE_KEPT_TEXTURES_MB`). When the
+engine wants one again nothing is read.
+
+**Which of them go first is learnt while the game runs** (`Store`): each has a rank, and the lowest goes. The rank goes up with how often it was wanted, and down
+with its size, for bringing one back costs something whatever its size is, and a large one takes the room of many. What has gone raises the bar for all
+that are let go later, so those of a place that was left long ago go in the end.
+
+**A smaller size of a picture comes out of the larger one.** The engine goes back and forth between the sizes of a picture, and the smaller one is in the
+larger one. So where a larger one is on the card, the smaller one is copied out of it there, and is not kept beside it when nobody has it any
+more. Where only a snapshot of a larger one is in ordinary memory (below), the smaller one is a part of that. Otherwise it is read. The log's line of the files'
+textures counts both, what was wanted again while it was kept, and what was not kept for a larger one was there. Not for volumes, nor for what the
+processor reads. `LEONIDA_NATIVE_KEPT_RULE=age`: the one let go first goes first, and each size is kept and brought for itself, as before.
 
 When such a texture is evicted from the card, its detiled rows may be copied to a snapshot in GPU-visible system memory (`CUSTOM / WRITE_BACK / L0`,
 one copy queue per texture) and restored by the copy queue without reading the file again, unpacking it, or laying its rows out on the processor.
@@ -1145,6 +1156,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_PLANTS_IN_TURN` | `0`, `1`: the plants a car throws up in a field (mesh program `b09233175cb86373`) are drawn as the engine asks, or each draw waits for the one before it; by itself `1` on an RX 7000 under Windows, where they are reported to have stopped an RX 7900 XT, `0` on every other card (`programs.rs`) |
 | `LEONIDA_RT_EMPTY_APART` | `0`, `1`: the ray structure with nothing in it, which rays get where the engine names none that is built, is a piece of the memory of all structures, or has a buffer of its own; by itself `1` on Intel's cards under Windows, `0` on every other card. The classic renderer's switch (`rays.rs`) |
 | `LEONIDA_NATIVE_RAY_INPUTS_ANEW=0` | corners of a ray structure in streamed memory whose buffer is gone are not copied where another such copy lies in the same 64 KiB, as it was: rays may see old ones (`Space::only_copied`; the log's line "space" counts the copies) |
+| `LEONIDA_NATIVE_KEPT_RULE=age` | of the textures nobody shows the one let go first goes first, and each size of a picture is kept and brought for itself; without this it counts how often one was wanted and how large it is, and a smaller size is copied out of a larger one that is there (`files.rs`, `Store`) |
 | `LEONIDA_NATIVE_STREAM_PRESS=0` | on a card with less than 10 GiB the engine is not told to show less of what matters least while textures are over their budget and the card is full; the budgets are only said, as before (`system/aim.rs`, `Press`) |
 | `LEONIDA_NATIVE_STREAM_RAISE_EARLY=1` | on a card with less than 10 GiB the budgets for what is streamed grow while the game loads, too, as they did, not only once the world has been drawn for 12 s (`system/aim.rs`) |
 | `LEONIDA_NATIVE_OTHERS_MB=<n>` | on a card with less than 10 GiB other programs are taken to hold so many MiB of it when the game decides how much to stream at first; `0`: as before, a third of the card whatever they hold (`system/aim.rs`) |

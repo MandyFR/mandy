@@ -353,6 +353,11 @@ impl Tex {
         self.failed.load(Relaxed)
     }
 
+    /// The card was sent what is in it.
+    pub(super) fn is_filled(&self) -> bool {
+        self.filled.load(Relaxed) && self.bytes() > 0
+    }
+
     pub(super) fn mark_failed(&self) {
         self.failed.store(true, Relaxed);
     }
@@ -612,6 +617,11 @@ impl HostSnapshot {
 
     pub(super) fn fits(&self, layout: &Layout, first: u32) -> bool {
         Self::check(layout, first, &self.pieces).is_some()
+    }
+
+    /// The part of it that a smaller size of the same picture is: the levels from `first` on, in the memory they lie in.
+    pub(super) fn from(&self, layout: &Layout, first: u32) -> Option<HostSnapshot> {
+        HostSnapshot::new(layout, first, self.pieces.iter().filter(|p| p.level >= first).cloned().collect())
     }
 }
 
