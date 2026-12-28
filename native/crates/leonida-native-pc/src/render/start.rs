@@ -108,7 +108,7 @@ fn without_it(is_listed: bool) {
 
 /// `1`: this program is not to play. It ends where the game would begin: with 0 when nothing is missing for that, or with [`NOT_WHOLE`].
 pub const ONLY_PREPARES: &str = "LEONIDA_NATIVE_ONLY_PREPARES";
-pub const NOT_WHOLE: u32 = 3;
+pub const NOT_WHOLE: u32 = 75;
 
 /// Replaces the engine's graphics functions. On an error the title must not be started: it would draw with half of each.
 ///
