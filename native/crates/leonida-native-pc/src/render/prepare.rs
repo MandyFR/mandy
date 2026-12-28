@@ -53,6 +53,10 @@ const COMPILES: &str = "LEONIDA_NATIVE_RENDER_COMPILE";
 /// `0`: the start does not look whether something is missing. `later: <why>`: nor does it, for leonida.exe did just before; the starts after it that
 /// the menu makes have that too, but for one that is to look ([`begins_again`]).
 const LOOKS: &str = "LEONIDA_NATIVE_RENDER_PREPARE";
+/// For the process that compiles: so many times half of the threads, because the ones before it ran out of memory.
+const FEWER: &str = "LEONIDA_NATIVE_COMPILE_FEWER";
+/// So many of what a process had in hand when it crashed the game's log names.
+const NAMED: usize = 24;
 /// For the process that compiles: handles of the sheet and of the game's process.
 const SHARED: &str = "LEONIDA_NATIVE_SHARED";
 
@@ -538,6 +542,8 @@ struct Runs {
     /// So many of them one after another that made nothing and found nothing out.
     idle: u32,
     listed: u32,
+    /// So many times half of the threads the next one has.
+    fewer: u32,
     /// What those that crashed had made, and the same by what it costs.
     made: u32,
     done: u32,
@@ -566,6 +572,12 @@ impl Runs {
         (self.listed, self.made, self.done) = (listed, self.made + now.made, self.done + now.done);
         self.crashes < Self::MOST && self.idle < Self::IDLE
     }
+
+    /// One crashed because it had no memory left: the next has half of its threads. If it was over one pipeline `alone`, that is left out from now on,
+    /// and the crash before, with that one among others, says nothing against so many threads.
+    fn ran_out(&mut self, alone: bool) {
+        self.fewer = if alone { self.fewer.saturating_sub(1) } else { self.fewer + 1 };
+    }
 }
 
 /// Whether a process that ended so crashed: Windows ended it for an error (0xc...). One that was ended from outside, or ended itself, has another code;
@@ -582,28 +594,34 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
     // SAFETY: a handle of this process that says no more than whether it still runs; one started from here on can have it.
     let own = Owned(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, true, std::process::id()) }.map_err(|e| format!("a handle of this process: {e}"))?);
     other.env(SHARED, format!("{},{}", sheet.memory.number(), own.number())).creation_flags(BELOW_NORMAL_PRIORITY_CLASS.0);
-    let mut start = move || {
+    let mut start = move |fewer: u32| {
+        other.env(FEWER, fewer.to_string());
         match log_beside("pipelines") {
             Some(log) => other.env("LEONIDA_NATIVE_LOG_FILE", log),
             None => other.env_remove("LEONIDA_NATIVE_LOG_FILE"),
         };
         other.spawn().map_err(|e| format!("another process: {e}"))
     };
-    let mut other = start()?;
+    let mut other = start(0)?;
     let ((mut heard, mut last), mut stopped, mut runs, mut hung) = ((Instant::now(), Far::default()), None::<Instant>, Runs::default(), false);
     let ended = loop {
         match other.try_wait() {
             Ok(None) => {}
             Ok(Some(ended)) if stopped.is_none() && !hung && crashed(ended) => {
                 let far = sheet.far();
-                if !runs.again(far, sheet.listed.load(Acquire)) {
+                let (goes_on, held) = (runs.again(far, sheet.listed.load(Acquire)), sheet.hand.held());
+                if ended.code().is_some_and(|code| code as u32 == filling::NO_MEMORY) && filling::sees_to_room() {
+                    runs.ran_out(held.iter().any(|(alone, _)| *alone));
+                }
+                says_what_was_in_hand(&held, goes_on);
+                if !goes_on {
                     tracing::warn!("PC renderer: the process that compiles crashed {} times, now with {ended}; it is not started again", runs.crashes);
                     break ended;
                 }
                 tracing::warn!("PC renderer: the process that compiles crashed ({ended}) when it had made {} of {}; another one goes on", far.made, far.missing);
                 sheet.is(Far::default());
                 (heard, last) = (Instant::now(), Far::default());
-                other = start()?;
+                other = start(runs.fewer)?;
             }
             Ok(Some(ended)) => break ended,
             Err(e) => {
@@ -635,6 +653,21 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
     match (sheet.whole.load(Acquire) != 0, ended.success() || stopped.is_some()) {
         (whole, true) => Ok((whole, names)),
         (_, false) => Err(format!("the process that compiles ended with {ended}")),
+    }
+}
+
+/// What a process that crashed was making goes into the game's own log, too: that is the one players send.
+fn says_what_was_in_hand(held: &[(bool, String)], goes_on: bool) {
+    for (alone, of) in held.iter().take(NAMED) {
+        let what = match (alone, goes_on) {
+            (_, false) => "the next start tries it again",
+            (true, _) => "it was made alone, so it is left out from now on",
+            _ => "it was made beside others, so it is made alone next",
+        };
+        tracing::warn!("PC renderer: in hand at the crash: {of}: {what}");
+    }
+    if held.len() > NAMED {
+        tracing::warn!("PC renderer: and {} more", held.len() - NAMED);
     }
 }
 
@@ -680,15 +713,24 @@ impl Speed {
 
 /// Whether this process only compiles, and on how many threads.
 pub fn only_compiles() -> Option<usize> {
-    let threads = std::env::var(COMPILES).ok()?;
-    if threads.trim() == "one" {
+    let threads = threads_of(&std::env::var(COMPILES).ok()?, std::thread::available_parallelism().map_or(6, |n| n.get()))?;
+    Some(halved(threads, std::env::var(FEWER).ok().and_then(|n| n.trim().parse().ok()).unwrap_or(0)))
+}
+
+/// What [`COMPILES`] says on a processor with so many threads.
+fn threads_of(asked: &str, all: usize) -> Option<usize> {
+    if asked.trim() == "one" {
         return Some(1);
     }
-    match threads.trim().parse().ok()? {
+    match asked.trim().parse().ok()? {
         0 => None,
-        1 => Some(std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2)).max(1)),
+        1 => Some(all.saturating_sub(2).max(1)),
         n => Some(n),
     }
+}
+
+fn halved(threads: usize, times: u32) -> usize {
+    threads.checked_shr(times).unwrap_or(0).max(1)
 }
 
 /// The game that started this process.
@@ -722,6 +764,11 @@ impl ByGame {
 pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String> {
     filling::watch(Memory::is_too_much);
     let card::Card { device, graphics, .. } = card::get().ok_or("PC renderer: there is no device")?;
+    let threads = match Memory::now().filter(|_| card::intel() == Some(card::Intel::First) && filling::sees_to_room()) {
+        Some(memory) => filling::at_once(threads, memory.whole()),
+        None => threads,
+    };
+    tracing::info!("PC renderer: {threads} threads compile");
     let (compiled, _, drawn) = kept(device, graphics, folder(places).as_deref());
     let compiled = compiled.ok_or("PC renderer: pipelines cannot be kept")?;
     let finished = finished(device, folder(places).as_deref());
@@ -860,18 +907,25 @@ fn all(
             failed.first().map_or(String::new(), |f| format!("; the first that cannot be: {f}"))
         )
     };
+    // (What waits for room when nobody wants to wait any more is not begun, and then not everything is there.)
+    let (turn_of, over, skipped) = (filling::Turn::default(), AtomicBool::new(false), AtomicUsize::new(0));
+    let tight = || filling::sees_to_room() && Memory::now().is_some_and(|now| now.is_tight());
     let (mut last, mut at) = (Instant::now(), 0);
     let mut looks = |made: usize| {
+        let made = made.saturating_sub(skipped.load(Relaxed));
         at = made;
         if last.elapsed() >= SAID {
             last = Instant::now();
             tracing::info!("PC renderer: compiling before play: {}", said(made));
         }
         let far = Far { looked: wanted.len() as u32, missing: turn.len() as u32, made: made as u32, work, done: done.load(Relaxed) };
-        look(far) && pipelines.not_kept() < LOST
+        let goes_on = look(far) && pipelines.not_kept() < LOST;
+        over.fetch_or(!goes_on, Relaxed);
+        goes_on
     };
     let make = |k: usize| {
         let (i, work) = turn[k];
+        let Some(_begun) = turn_of.begins(&tight, &|| over.load(Relaxed)) else { return drop(skipped.fetch_add(1, Relaxed)) };
         let (_, (of, quad)) = &wanted[i];
         let (began, suspect) = (Instant::now(), first.get(&i).copied());
         let mut place = suspect;
@@ -900,7 +954,8 @@ fn all(
     let alone = turn.iter().filter(|(i, _)| first.contains_key(i)).count();
     let whole = looked
         && (alone == 0 || each(alone, 1, &mut looks, &make))
-        && each(turn.len() - alone, threads, &mut |made| looks(alone + made), &|k| make(alone + k));
+        && each(turn.len() - alone, threads, &mut |made| looks(alone + made), &|k| make(alone + k))
+        && skipped.load(Relaxed) == 0;
     if whole && !turn.is_empty() {
         // (What it gives Windows it betters behind everybody's back.)
         let since = Instant::now();

@@ -318,6 +318,20 @@ fn another_process_compiles_what_is_missing() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+#[test]
+fn whoever_ran_out_of_memory_goes_on_with_half_of_the_threads() {
+    assert_eq!(["one", "0", " 1 ", "14", "x"].map(|asked| threads_of(asked, 22)), [Some(1), None, Some(20), Some(14), None]);
+    assert_eq!([threads_of("1", 2), threads_of("1", 1)], [Some(1); 2]);
+    assert_eq!([0, 1, 2, 5, 80].map(|times| halved(20, times)), [20, 10, 5, 1, 1]);
+    // Twice too many at once; then one that takes it all by itself, among others and alone.
+    let mut runs = Runs::default();
+    let fewer = [false, false, false, true, true, true, true].map(|alone| {
+        runs.ran_out(alone);
+        runs.fewer
+    });
+    assert_eq!(fewer, [1, 2, 3, 2, 1, 0, 0]);
+}
+
 /// A driver whose compiler crashes on one pipeline, takes memory without end over another, and crashes once on a third: all others are made, the two are
 /// on the list, and the next start does not come near them. (Programs of our own: the game's are not needed.)
 #[test]
@@ -331,7 +345,7 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     if let Some(folder) = std::env::var_os(OF).map(PathBuf::from) {
         let (kept, pack, list, starts) = files(&folder);
         let before = std::fs::read(&starts).unwrap_or_default();
-        std::fs::write(&starts, [&before[..], b"x"].concat()).unwrap();
+        std::fs::write(&starts, [&before[..], std::env::var(FEWER).unwrap().as_bytes()].concat()).unwrap();
         leonida_native_core::logging::init();
         crash_on_purpose(&"the start");
         let before = Memory::now().unwrap().own;
@@ -364,7 +378,10 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
         let _ = std::fs::remove_file(&starts);
         let mut all = Vec::new();
         let came = by_another(other, &mut |far| (all.push(far), true).1).map(|(whole, _)| whole);
-        (came, *all.last().unwrap(), std::fs::read(&starts).unwrap().len(), all.is_sorted_by_key(|far| far.done))
+        let fewer = std::fs::read(&starts).unwrap();
+        // (Only behind one that ran out of memory over several has the next half of the threads, and none is left with fewer over one pipeline.)
+        assert!(fewer.first() == Some(&b'0') && fewer.last() == Some(&b'0'), "{fewer:?}");
+        (came, *all.last().unwrap(), fewer.len(), all.is_sorted_by_key(|far| far.done))
     };
     let named = || {
         let text = std::fs::read_to_string(kept.join(broken::FILE)).unwrap_or_default();

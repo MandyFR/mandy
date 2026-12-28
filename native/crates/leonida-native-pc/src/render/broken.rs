@@ -197,6 +197,15 @@ impl InHand {
         suspects
     }
 
+    /// For whoever started the process that crashed: what it had in hand, and whether each was made alone then. (Nothing changes by it.)
+    pub(super) fn held(&self) -> Vec<(bool, String)> {
+        let held = |slot: &Slot| match slot.state.load(Acquire) {
+            state @ (AMONG | ALONE) => Some((state == ALONE, format!("{:032x} {}", slot.name(), slot.text()))),
+            _ => None,
+        };
+        self.0.iter().filter_map(held).collect()
+    }
+
     pub(super) fn called(&self, at: usize) -> String {
         self.0[at].text()
     }
@@ -293,12 +302,14 @@ pub(super) mod tests {
         let places = [(1, "one"), (big, "two"), (3, "three")].map(|(name, of)| hand.begins(name, &of).unwrap());
         hand.ends(places[0]);
         // It crashed with two in hand.
+        assert_eq!(hand.held(), [(false, format!("{big:032x} two")), (false, format!("{:032x} three", 3))]);
         let suspects = left(&mut found);
         assert_eq!((suspects.len(), suspects[&big], suspects[&3], hand.called(places[1])), (2, places[1], places[2], "two".into()));
         // The first goes well, the other crashes again.
         hand.alone(places[1]);
         hand.ends(places[1]);
         hand.alone(places[2]);
+        assert_eq!(hand.held(), [(true, format!("{:032x} three", 3))]);
         assert!(found.is_empty() && left(&mut found).is_empty());
         assert_eq!(found, [(3, "three".to_owned())]);
         assert!(left(&mut found).is_empty() && found.len() == 1);
