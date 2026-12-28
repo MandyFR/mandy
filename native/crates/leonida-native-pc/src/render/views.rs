@@ -1893,6 +1893,7 @@ impl Hears for Views {
         if drawn {
             self.textures.make_room();
             self.textures.made_at(address, object);
+            super::rows_asked::forget(object);
         }
         if !files::is_handle(address) {
             self.files.memory_written(address);
@@ -1908,6 +1909,7 @@ impl Hears for Views {
 
     fn gone(&self, object: usize, address: u64, _: bool) {
         self.unborn().remove(&object);
+        super::rows_asked::forget(object);
         self.textures.let_go(object, address);
         if files::is_handle(address) {
             self.files.object_gone(address);

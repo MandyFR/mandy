@@ -64,7 +64,8 @@ const F_HDR: u32 = 2;
 const F_SHOW_B: u32 = 4;
 
 /// The rules turned off for comparing, as the shader's flag bits: `LEONIDA_MVFG_OFF`, names separated by commas
-/// (nogap, noedge, noshade, nocore, noboth, nofringe), and `mvflip` for vectors that point the other way.
+/// (nogap, noedge, noshade, nocore, noboth, nofringe, nodepth, noleft, noloose), and `mvflip` for vectors that point the
+/// other way.
 fn switches() -> u32 {
     static FLAGS: OnceLock<u32> = OnceLock::new();
     *FLAGS.get_or_init(|| {
@@ -78,6 +79,9 @@ fn switches() -> u32 {
                 "nocore" => 64,
                 "noboth" => 128,
                 "mvflip" => 256,
+                "nodepth" => 512,
+                "noleft" => 1024,
+                "noloose" => 2048,
                 "nofringe" => 0x8000_0000,
                 _ => 0,
             };
@@ -358,7 +362,8 @@ impl Context {
             Flags: uav,
             ..Default::default()
         };
-        let keys = make_resource(&keys_desc, state, "the scatter keys")?;
+        // (A buffer is made in the common state whatever is asked, and the debug layer says so.)
+        let keys = make_resource(&keys_desc, D3D12_RESOURCE_STATE_COMMON, "the scatter keys")?;
         let mut levels = Vec::with_capacity(LEVELS + 1);
         let mut level_size = Vec::with_capacity(LEVELS + 1);
         let mut s = render;

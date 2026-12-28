@@ -146,11 +146,13 @@ pub unsafe fn install(base: usize, host: Host) {
         child_guard::install,
         late_unsubscribe::install,
         slot_pools::install,
+        spare_jobs::install,
         list_search::install,
         late_mark::install,
         texture_room::install,
         reset_pass::install,
         broken_halves::install,
+        missing_part::install,
         script_end::install,
     ] {
         place(BUILD, base);
@@ -200,7 +202,7 @@ fn says_what_they_did() {
     }
     let says = || loop {
         std::thread::sleep(Duration::from_secs(5));
-        for said in [leonida_loader::title_fault_notice(), list_search::notice()].into_iter().flatten() {
+        for said in [leonida_loader::title_fault_notice(), list_search::notice(), spare_jobs::notice()].into_iter().flatten() {
             tracing::warn!("{said}");
         }
     };

@@ -35,7 +35,7 @@ engine starts ends with `leonida.exe`, however that one ends.
 |---|---|
 | `native/apps/game` | `leonida-native.exe` (`play`, `card`, `pc-program`) and `leonida_native.dll`, the library the game's program begins in |
 | `native/crates` | the engine: `-pc` (drawing, system, settings), `-input`, `-sound`, `-loader`, `-game` (the tables of 1.0.2.1), `-recipes` (our list of pipelines as its own), and small ones |
-| `native/pack` | what turns the game's shaders into programs for the player's card (`make-pack.exe`). **Nothing else depends on it**: it is a program that is run, and `render.pack` is what it leaves. The whole folder can be replaced |
+| `native/pack` | what turns the game's shaders into programs for the player's card (`make-pack.exe`). **Nothing else depends on it** but the build of `-pc`, which compiles the seven programs of the lamps' shadows from its `shaders/replace`: it is a program that is run, and `render.pack` is what it leaves. With those sources in place the folder can be replaced |
 | `native/docs` | how it works: `PC_RENDER.md`, `PC_SYSTEM.md` |
 | `native/NOTICE.md` | where the source comes from, and the licences |
 

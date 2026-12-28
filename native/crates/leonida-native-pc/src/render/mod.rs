@@ -118,6 +118,8 @@ pub(crate) mod records;
 pub(crate) mod renewed;
 mod shorter;
 pub(crate) mod resources;
+mod rows_asked;
+mod runaway;
 mod sampler_places;
 pub(crate) mod samplers;
 mod sizes;
@@ -291,5 +293,5 @@ pub(crate) fn memory_goes(address: usize, bytes: usize) {
 /// Where the renderer changes the game, and what is there before it does.
 #[cfg(test)]
 pub(crate) fn places_of_ours() -> Vec<(usize, &'static [u8])> {
-    hooks::places().into_iter().map(|(rva, code, _)| (rva, code)).collect()
+    hooks::places().into_iter().map(|(rva, code, _)| (rva, code)).chain(rows_asked::places()).collect()
 }

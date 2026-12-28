@@ -178,6 +178,36 @@ fn turns(wanted: bool, left: i64, heap: u64) -> Option<bool> {
     }
 }
 
+/// Whether the card has room for textures to begin to move back into it, and for those that do to go on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ForBack {
+    begin: bool,
+    go_on: bool,
+}
+
+impl ForBack {
+    /// `beside`: a new heap lies beside the card once that is near its limit ([`limit::left`]), and a texture that moves there has gained nothing.
+    fn of(used: u64, room: u64, beside: bool, stops: bool) -> ForBack {
+        let on_card = !stops || !beside || limit::left([used, room]) >= HEAP[1] as i64;
+        ForBack { begin: used + ROOM <= room && on_card, go_on: !stops || used + HEAP[1] <= room && on_card }
+    }
+}
+
+/// What comes after `now` in [`Card::fetch_back`], and how much is left outside as it is; nothing: it stays as it is. (origin: NOTICE.md)
+fn back_step(now: Back, stayed: u64, outside: u64, has: ForBack) -> Option<(Back, u64)> {
+    let wanted = outside >= stayed + OUTSIDE && has.begin;
+    Some(match now {
+        Back::No if wanted => (Back::Wanted(Instant::now()), stayed),
+        Back::No => (Back::No, stayed.min(outside)),
+        Back::Wanted(_) if !wanted => (Back::No, stayed),
+        Back::Wanted(since) if since.elapsed() >= STEADY => (Back::Moving(Instant::now(), outside), stayed),
+        // (What is outside still is no less wanted than before.)
+        Back::Moving(..) if !has.go_on => (Back::No, stayed),
+        Back::Over(at, _) if at.elapsed() >= STEADY => (Back::No, outside),
+        _ => return None,
+    })
+}
+
 struct Heap {
     heap: ID3D12Heap,
     bytes: u64,
@@ -897,29 +927,35 @@ impl Card {
 
     /// Windows has `outside` bytes of what counts as the card's in ordinary memory ([`super::strayed`]), and we have `used` of the `room` there is. It
     /// does not say which. So when there is room again all textures of the files, which go first, move into new heaps, a few at a time: new memory is the
-    /// card's. What stays outside after that is something else, or does not fit: only when more comes to it is it tried again. (`LEONIDA_NATIVE_FETCH_BACK=0`: it stays there.)
+    /// card's. What stays outside after that is something else, or does not fit: only when more comes to it is it tried again. When the room runs out
+    /// meanwhile they stop, and begin again once there is some for as long as the first time. (`LEONIDA_NATIVE_FETCH_BACK=0`: it stays there; `whole`: they
+    /// never stop.)
     pub(super) fn fetch_back(&self, outside: u64, used: u64, room: u64) {
-        static ASKED: OnceLock<bool> = OnceLock::new();
-        if self.keep_heaps.load(Relaxed) || !*ASKED.get_or_init(|| std::env::var("LEONIDA_NATIVE_FETCH_BACK").map_or(true, |v| v.trim() != "0")) {
+        /// Whether they move at all, and whether they stop for want of room.
+        static ASKED: OnceLock<(bool, bool)> = OnceLock::new();
+        let (moves, stops) = *ASKED.get_or_init(|| match std::env::var("LEONIDA_NATIVE_FETCH_BACK").as_deref().map(str::trim) {
+            Ok("0") => (false, false),
+            Ok("whole") => (true, false),
+            _ => (true, true),
+        });
+        if self.keep_heaps.load(Relaxed) || !moves {
             return;
         }
         let mut back = lock(&self.back);
-        let wanted = |stayed: u64| outside >= stayed + OUTSIDE && used + ROOM <= room;
         let (now, stayed) = *back;
-        *back = match now {
-            Back::No if wanted(stayed) => (Back::Wanted(Instant::now()), stayed),
-            Back::No => (Back::No, stayed.min(outside)),
-            Back::Wanted(_) if !wanted(stayed) => (Back::No, stayed),
-            Back::Wanted(since) if since.elapsed() >= STEADY => {
+        let has = ForBack::of(used, room, limit::beside(), stops);
+        let Some(next) = back_step(now, stayed, outside, has) else { return };
+        match (now, next.0) {
+            (Back::Wanted(_), Back::Moving(..)) => {
                 tracing::info!("PC renderer: Windows moved {} MiB of the card's memory out, and there is room again: the files' textures move into new memory", outside >> 20);
-                (Back::Moving(Instant::now(), outside), stayed)
             }
-            Back::Over(at, before) if at.elapsed() >= STEADY => {
-                tracing::info!("PC renderer: of {} MiB outside the card {} are left", before >> 20, outside >> 20);
-                (Back::No, outside)
+            (Back::Moving(..), Back::No) => {
+                tracing::info!("PC renderer: the files' textures stop moving into new memory: the card has {} of {} MiB in use", used >> 20, room >> 20);
             }
-            _ => return,
-        };
+            (Back::Over(_, before), Back::No) => tracing::info!("PC renderer: of {} MiB outside the card {} are left", before >> 20, outside >> 20),
+            _ => {}
+        }
+        *back = next;
     }
 
     /// Some of the textures that are to move.
@@ -2552,6 +2588,25 @@ mod tests {
         card.fetch_back(much, 0, room);
         assert!(matches!(state(&card), Back::Wanted(_)));
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn textures_on_their_way_back_stop_when_the_room_runs_out() {
+        const MIB: u64 = 1 << 20;
+        let (room, much) = (8 << 30, OUTSIDE + 16 * MIB);
+        let with = |free: u64, beside: bool| ForBack::of(room - free, room, beside, true);
+        let moving = Back::Moving(Instant::now(), much);
+        // 512 MiB are enough, but not where new heaps would lie beside the card by then.
+        assert_eq!((with(512 * MIB, false), with(512 * MIB, true)), (ForBack { begin: true, go_on: true }, ForBack { begin: false, go_on: false }));
+        assert!(matches!(back_step(Back::No, 0, much, with(512 * MIB, false)), Some((Back::Wanted(_), 0))));
+        assert!(matches!(back_step(Back::No, 0, much, with(512 * MIB, true)), Some((Back::No, 0))));
+        // Those under way go on with less than it takes to begin, and stop when there is none for a heap.
+        assert!(back_step(moving, 0, much, with(100 * MIB, false)).is_none());
+        let stopped = back_step(moving, 0, much, with(HEAP[1] - 1, false));
+        assert!(matches!(stopped, Some((Back::No, 0))));
+        // They are wanted again as soon as there is room.
+        assert!(matches!(back_step(Back::No, 0, much, with(2048 * MIB, true)), Some((Back::Wanted(_), 0))));
+        assert!(back_step(moving, 0, much, ForBack::of(room, room, true, false)).is_none(), "asked never to stop");
     }
 
     /// Lists that go before finer levels: nothing is lost or done twice, every handle's jobs keep their order, one that shows another's texture stays

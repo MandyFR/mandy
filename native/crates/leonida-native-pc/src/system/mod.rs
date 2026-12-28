@@ -174,8 +174,12 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
     }
     let own = program::own().ok_or("this is not the game's own PC program")?;
     BASE.store(base, Relaxed);
+    let card = crate::render::card_memory();
+    let may = crate::render::limit::of(card);
+    let small = small_card(may).filter(|_| game.stream_budget.is_none());
     let asked = streamed::Asked {
-        target: game.stream_budget.or_else(|| small_card(crate::render::limit::of(crate::render::card_memory()))),
+        target: game.stream_budget.or(small),
+        taken: small.map_or(0, |_| aim::taken(others_hold(), card, may)),
         // (What the player says, counts.)
         follows: game.stream_budget.is_none(),
         awaited: reads::into,
@@ -217,6 +221,18 @@ fn reading_threads() -> usize {
 /// How much of the world the game should aim for at first with a card of so many bytes: for one with less than 10 GiB, a third of them.
 fn small_card(bytes: u64) -> Option<u64> {
     (bytes != 0 && bytes < 10 << 30).then_some(bytes / 3)
+}
+
+/// Bytes of the card that other programs hold, for a card with little memory. Windows says at the start that nearly all of it is ours, and takes off what
+/// others have only when the card fills up. `LEONIDA_NATIVE_OTHERS_MB`: as if it were so many MiB (0: nobody has any).
+fn others_hold() -> u64 {
+    if let Some(mib) = std::env::var("LEONIDA_NATIVE_OTHERS_MB").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+        return u64::from(mib) << 20;
+    }
+    let others = crate::render::strayed::others_hold();
+    let has = others.map_or("an unknown number of".into(), |bytes| (bytes >> 20).to_string());
+    tracing::info!("streamed memory: other programs hold {has} MiB of the card");
+    others.unwrap_or(0)
 }
 
 /// The engine begins a frame: once a second what it aims to have follows the room on the card, if that has little memory.

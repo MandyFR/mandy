@@ -132,6 +132,8 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
   folders somebody keeps open (`launcher/src-tauri/src/moves.rs`; `dbece85e`), what XeSS frame generation is told of a frame's time (`crates/leonida-gpu/src/xefg.rs`;
   `c9494332`) and DLSS 5 that keeps lights (`crates/leonida-gpu/src/dlssnr.rs`; `7eedb024`): trustno1-coder. The rule for the lights and its numbers are Coroq's
   (`nr/shader.hlsl`, GPL-3.0-or-later). The idle camera kept away by small steps (`leonida-native-pc` `scene/`; `7d9a1480`) was measured by Baphomet's agent.
+- **The lamps' shadows as the lighting reads them** (`shaders/replace/shadow_atlas_byte.hlsli` and the seven programs that include it): the usual engine's own
+  (`b1a5a0389`), adapted there from a GPL-3.0-or-later port.
 - **Memory in reach, work that waits for its rays, and the record of a lost card** (`leonida-native-pc` `system/pieces.rs`, `render/rays.rs`, `structures.rs`, `crash.rs`,
   `space.rs`): LFreitag, by way of Hustler AMD (`425d431`, `8ea6a7d`, GPL-3.0-or-later).
 
@@ -1381,3 +1383,14 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
   tile mappings by range (`render/mapper.rs`, `0f0c510`, `007e9e1`);
   views of nothing by their kind (`render/views.rs`, `8ff2471`);
   the panels' empty texts (`panels/paint.rs`, `02cf4ed`).
+- From vodka-continued (GPL-3.0-or-later), later than that: which program's dispatches are held, and to what (`render/runaway.rs`, `2ceec4f`, samblian);
+  that a reflection without end is bright, not black (`shaders/rr_energy.hlsl`, `5f4b424`, after Bionov's for larp-more-better);
+  that a table too long for its room is refused (`render/recorder.rs`, `563f991`, Ibn_razzi after hungryshark).
+
+`crates/leonida-native-pc/src/render/space.rs` (`only_copied`), `files_card.rs` (`back_step`)
+
+- From recompdev/tequila (`490f6709`, GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/system/aim.rs` (`stands`, `taken`, `beginning`), `src/render/strayed.rs` (`others_hold`)
+
+- From Yotikz (Kosko4578, `206b4a4`, `d879c11`, GPL-3.0-or-later).

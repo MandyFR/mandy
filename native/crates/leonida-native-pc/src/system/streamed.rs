@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::aim::{Aim, KINDS, TEXTURES};
+use super::aim::{self, Aim, KINDS, TEXTURES};
 use super::memory::{self, PAGE};
 
 const SLOT: usize = 4 << 10;
@@ -593,6 +593,8 @@ static AIM: Mutex<Option<(Aim, Instant)>> = Mutex::new(None);
 pub struct Asked {
     /// How much the engine should aim to have streamed in; nothing: as much as it wants to. (See [`super::aim`].)
     pub target: Option<u64>,
+    /// How much less than that it begins with, for others have it ([`aim::taken`]).
+    pub taken: u64,
     /// That is only where it begins: it may have more while the card has room.
     pub follows: bool,
     /// Whether something is being read into these bytes.
@@ -637,12 +639,14 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
         // be there, such as a map or a phone, comes out of it too, and has nobody to make room for it.
         if let Some((asked, target)) = asked.and_then(|asked| Some((asked, asked.target?))).filter(|&(_, target)| target < budget) {
             let shares = of_kinds(place::SHARES);
-            let aim = Aim::new(shares.map(|share| share.load(Relaxed)), target, budget);
+            let start = aim::beginning(target, asked.taken, budget);
+            let aim = Aim::new(shares.map(|share| share.load(Relaxed)), target, budget).from(start, budget);
             shares.iter().zip(aim.now).for_each(|(share, now)| share.store(now, Relaxed));
             tracing::info!(
-                "streamed memory: the engine aims for {} MiB, in a pool of {} MiB{}",
-                target >> 20,
+                "streamed memory: the engine aims for {} MiB, in a pool of {} MiB{}{}",
+                start >> 20,
                 budget >> 20,
+                if start < target { format!(", {} less than it would for what other programs hold of the card, until the world is there", (target - start) >> 20) } else { String::new() },
                 if asked.follows { ", and for more while the card has room" } else { "" }
             );
             if asked.follows {
@@ -654,16 +658,41 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
     }
 }
 
+/// Whether the world has been there for long enough ([`aim::stands`]); `left`: for the log.
+fn world_stands(left: Option<i64>) -> bool {
+    static SINCE: OnceLock<Instant> = OnceLock::new();
+    static STANDS: OnceLock<()> = OnceLock::new();
+    if STANDS.get().is_some() {
+        return true;
+    }
+    let since = crate::render::frames::world_drawn().then(|| *SINCE.get_or_init(Instant::now));
+    let stands = aim::stands(since.map(|since| since.elapsed()));
+    if stands && STANDS.set(()).is_ok() {
+        let left = left.map_or("an unknown number of".into(), |left| (left >> 20).to_string());
+        tracing::info!("streamed memory: the world is there, and the card has {left} MiB left: from now on the budgets grow where there is room");
+    }
+    stands
+}
+
+/// `LEONIDA_NATIVE_STREAM_RAISE_EARLY=1`: the budgets grow while the game loads, too.
+fn raises_early() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_NATIVE_STREAM_RAISE_EARLY").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Once a second the budgets follow the room on the card.
 pub(super) fn follow() {
     let mut aim = AIM.lock().unwrap_or_else(PoisonError::into_inner);
     let Some((aim, last)) = aim.as_mut().filter(|(_, last)| last.elapsed() >= Duration::from_secs(1)) else { return };
     *last = Instant::now();
     let (left, spare) = crate::render::card_memory_left().map_or((None, false), |(left, spare)| (Some(left), spare));
-    let before = aim.end();
-    if aim.step(of_kinds(place::OF_KINDS).map(|used| used.load(Relaxed)), left, spare) {
+    let (before, was) = (aim.end(), aim.now[TEXTURES]);
+    let stands = world_stands(left);
+    let more = spare && (stands || raises_early());
+    if aim.step(of_kinds(place::OF_KINDS).map(|used| used.load(Relaxed)), left, more, stands) {
         of_kinds(place::SHARES).iter().zip(aim.now).for_each(|(share, now)| share.store(now, Relaxed));
-        if let Some(most) = aim.end().filter(|_| before != aim.end()) {
+        // (From below the least up to it: neither.)
+        if let Some(most) = aim.end().filter(|&most| before != aim.end() && (most || aim.now[TEXTURES] < was)) {
             let what = if most { "the card has room: the engine aims for as much as on the console" } else { "the card is full: the engine aims for less again" };
             tracing::debug!("streamed memory: {what}");
         }

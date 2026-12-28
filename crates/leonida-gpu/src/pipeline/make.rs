@@ -1185,6 +1185,8 @@ pub(crate) fn ready_for(p: &Arc<Pending>, may_skip: impl FnOnce() -> bool) -> Op
     let first = p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok();
     if first {
+        // (For the report on a lost card, where the card marks the lists: the name its host pipeline gets.)
+        crate::stoodin::first_asked(frame, || format!("{:?}", p.shaders));
         // The next start makes it at its creation ([`starts_at_creation`]), a graphics one kept resident once
         // made ([`drawn_before`]). Leonida: Mandy's early list (`super::library::note_used`), which notes
         // dispatches too. A quad mask variant made here is learned for the next precompile ([`Pending::make`]).

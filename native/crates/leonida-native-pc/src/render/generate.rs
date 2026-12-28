@@ -111,7 +111,11 @@ pub(crate) fn asks_intel() -> bool {
 
 /// What Intel's buffers take of the frame that is shown now.
 pub(crate) fn for_xefg() -> Option<crate::classic::dlssfg::XefgInputs> {
-    let Inputs { copies, said, view, .. } = take()?;
+    let taken = take();
+    if held_back(Generator::Xefg, taken.is_some()) {
+        return None;
+    }
+    let Inputs { copies, said, view, .. } = taken?;
     Some(crate::classic::dlssfg::XefgInputs {
         depth: copies.depth.clone(),
         vectors: copies.vectors.clone(),
@@ -276,6 +280,71 @@ fn allowed(count: u32, who: Generator, number: u32, answers: &[Result<u32, Strin
         (_, [Err(dlss), Err(fsr), Err(_), _]) if !(1..=XEFG).contains(&number) => Err(format!("DLSS: {dlss}; FSR: {fsr}")),
         (Err(why), _) => Err(format!("{who}: {why}")),
     }
+}
+
+// ---- When the world begins ----------------------------------------------------------------------------------------------------------------
+
+/// So many frames of the world are shown as they are before AMD's or Intel's library makes any, on a card of AMD's or Intel's.
+const HOLDS: u32 = 120;
+/// So many frames in a row that nothing was made as large as the screen for are a loading screen. (Those of the map and the pause menu do not count.)
+const LOADS: u32 = 30;
+
+/// `LEONIDA_FSR_FG_HOLD_FRAMES`: so many on any card, 0: none. Not set, [`HOLDS`] where the `maker`'s card asks for it.
+fn holds(asked: Option<&str>, maker: Option<u32>, wine: bool) -> u32 {
+    asked.and_then(|v| v.trim().parse().ok()).unwrap_or(if matches!(maker, Some(0x1002 | 0x8086)) && !wine { HOLDS } else { 0 })
+}
+
+/// How far the wait is.
+struct Hold {
+    /// Frames without inputs since the last one with them.
+    without: u32,
+    /// Frames with inputs that still go without generated pictures.
+    left: u32,
+}
+
+impl Hold {
+    /// A frame, with inputs or not, while the game stands still (`paused`) or not: whether none are made to it.
+    fn step(&mut self, inputs: bool, paused: bool, frames: u32) -> bool {
+        if !inputs {
+            self.without = self.without.saturating_add(u32::from(!paused));
+            if self.without > LOADS {
+                self.left = frames;
+            }
+            return false;
+        }
+        self.without = 0;
+        let held = self.left > 0;
+        self.left = self.left.saturating_sub(1);
+        held
+    }
+}
+
+/// Whether AMD's or Intel's library leaves this frame alone, for it is one of the world's first after the start or a loading screen: while its textures
+/// and structures are still made some cards stopped. Asked once a frame. From the usual engine's `dlssfg.rs`, `fsr_held` (docs/credits.md).
+pub(super) fn held_back(who: Generator, inputs: bool) -> bool {
+    if !matches!(who, Generator::Fsr | Generator::Xefg) {
+        return false;
+    }
+    static FRAMES: OnceLock<u32> = OnceLock::new();
+    let frames = *FRAMES.get_or_init(|| {
+        let asked = std::env::var("LEONIDA_FSR_FG_HOLD_FRAMES").ok();
+        let frames = holds(asked.as_deref(), super::figures::card_ids().map(|(maker, ..)| maker), crate::panels::on_wine());
+        if frames > 0 {
+            tracing::info!("frame generation: {who} makes none to the world's first {frames} frames, nor to those after a loading screen (LEONIDA_FSR_FG_HOLD_FRAMES=0: it does)");
+        }
+        frames
+    });
+    static HOLD: Mutex<Option<Hold>> = Mutex::new(None);
+    if frames == 0 {
+        return false;
+    }
+    let mut hold = held(&HOLD);
+    let hold = hold.get_or_insert(Hold { without: 0, left: frames });
+    let back = hold.step(inputs, leonida_native_input::paused(), frames);
+    if back && hold.left == 0 {
+        tracing::info!("frame generation: {who} begins with the next frame, {frames} of the world's have gone without");
+    }
+    back
 }
 
 // ---- The camera ---------------------------------------------------------------------------------------------------------------------------

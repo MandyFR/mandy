@@ -228,6 +228,11 @@ fn device_of(list: &ID3D12GraphicsCommandList7) -> windows::core::Result<ID3D12D
     device.ok_or_else(windows::core::Error::empty)
 }
 
+/// Whether the card marks the title's lists on this PC, for what is kept beside the marks ([`crate::stoodin`]).
+pub(crate) fn marks_lists() -> bool {
+    wanted()
+}
+
 /// Whether the lists are marked. (Of the tests, whose lists are not all D3D12's, in one alone.)
 fn wanted() -> bool {
     #[cfg(test)]
@@ -317,6 +322,11 @@ pub(crate) fn ends(list: &ID3D12GraphicsCommandList7) {
 /// For the report on a lost card: how it stood to `list`, as words ahead of what the list binds.
 pub(crate) fn said(list: &ID3D12GraphicsCommandList7) -> String {
     marks(list).and_then(|marks| marks.stood(list)).map_or_else(String::new, |(stood, program)| stood.said(program))
+}
+
+/// Whether the card had begun `list` and not finished it.
+pub(crate) fn stands_in(list: &ID3D12GraphicsCommandList7) -> bool {
+    marks(list).and_then(|marks| marks.stood(list)).is_some_and(|(stood, _)| stood == Stood::In)
 }
 
 #[cfg(test)]
@@ -471,6 +481,9 @@ mod tests {
     #[ignore = "requires a D3D12 device and its own process"]
     fn the_layers_lists_close_and_run_with_their_marks() {
         MARKED.store(true, Relaxed);
+        const NAME: &str = "[mesh 0123456789abcdef, pixel a1b2c3d4e5f60718]";
+        crate::stoodin::first_asked(crate::frame::current(), || NAME.to_owned());
+        let names = std::collections::BTreeSet::from([NAME.to_owned()]);
         let host = crate::host::host().expect("a D3D12 device");
         eprintln!("NVIDIA {}, calls noted {}", host.is_discrete_nvidia(), crate::deferrec::on());
         let (not_begun, done) = (Stood::NotBegun.words(), Stood::Done.words());
@@ -489,6 +502,7 @@ mod tests {
                     for _ in 0..600 {
                         list.list.CopyBufferRegion(&to, 0, &from, 0, 1 << 16);
                     }
+                    list.list.asks_groups(1, 7 + round, || NAME.to_owned());
                     list.close();
                     let send = list.list.to_send().expect("a closed list");
                     let unmarked = round == 0 && !(title && crate::deferrec::on());
@@ -498,6 +512,17 @@ mod tests {
                     queue.Signal(&fence, value).unwrap();
                     fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default()).unwrap();
                     assert_eq!(list.list.stood(), if unmarked { "" } else { done }, "title {title}, round {round}");
+                    // What it asked for is said where the card stood in it alone: as if it had not written the end.
+                    assert_eq!(list.list.asked_in(&names), None);
+                    if !unmarked {
+                        let raw: ID3D12GraphicsCommandList7 = list.list.cast().expect("the list");
+                        let marks = marks(&raw).expect("the marks");
+                        let (place, _) = marks.of(raw.as_raw() as usize).expect("its place");
+                        marks.word(place, ENDED).store(0, Relaxed);
+                        let text = list.list.asked_in(&names).expect("the card stands in it");
+                        assert!(text.contains(&format!("each asked for: {NAME} [{}];", 7 + round)), "{text}");
+                        assert!(text.ends_with(&format!("before this list: {NAME} 0")), "{text}");
+                    }
                     list.reset();
                 }
             }

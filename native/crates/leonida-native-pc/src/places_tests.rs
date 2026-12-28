@@ -97,6 +97,8 @@ fn the_usual_engines_fixes_find_their_places_behind_this_engines() {
     }
     let refused: Vec<_> = said.iter().filter(|(level, _)| *level <= Level::WARN).collect();
     assert!(refused.is_empty(), "{refused:#?}");
+    // (One that has no table for the build says nothing.)
+    assert!(said.iter().any(|(_, line)| line.contains("an empty pool of jobs is no wait without end")));
     assert!(render::reflex::sees_updates());
     // And none of them stands where the renderer has its own.
     for (rva, code) in render::places_of_ours() {
