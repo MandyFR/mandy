@@ -451,6 +451,9 @@ an object there, when it closes a lock it wrote through, when its film player ha
 
 ### What Windows moved out comes back
 
+(Not on a card inside a processor: it has no memory but the PC's, so all of ours is in that counter and none of it was moved. Until 2.2.3 that was not
+told apart, and on a Core Ultra 5 225H and an Arc B390 the files' textures were laid into new memory over and over, until the card was gone.)
+
 When the programs of a PC want more of the card for a moment than it has, Windows puts some of it into ordinary memory, and leaves it there when there is room
 again. The card reads it there over the bus. `QueryVideoMemoryInfo` goes on counting it as the card's; the counter `GPU Process Memory\Shared Usage`, which
 Task Manager shows, grows by it (`strayed.rs`). In a player's session of two and a half hours (12 GB card, 1920x1080 with DLAA) nothing was outside for the
@@ -1121,7 +1124,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_RENDER_CONSTANTS_KEPT=0` | the address of a program's constants is looked up for every draw; without this, one found through a table put together for the draw is used until that table, the list or the root signature is another (`Recorder::lasts`; the line "recorded" counts them) |
 | `LEONIDA_NATIVE_RENDER_LIST_COUNTED=1` | every call counts a reference to the list it records into, as before |
 | `LEONIDA_NATIVE_RENDER_DRAWN_BESIDE=0` | the thread that draws with a new pipeline writes it into `drawn.bin` itself, as before; without this a thread of its own does |
-| `LEONIDA_NATIVE_JOB_SHARE=whole` | a trial: every job counts for a whole worker when the engine decides how many to wake, so jobs that can run side by side do (`engine/job_share.rs`). Without it, or `0`: five sixteenths for most, as the engine has it |
+| `LEONIDA_NATIVE_JOB_SHARE=0` | the engine's own numbers count again: without it every job counts for a whole worker when the engine decides how many to wake, so jobs that can run side by side do (`engine/job_share.rs`); the engine has five sixteenths for most |
 | `LEONIDA_NATIVE_WAIT_LOOK=<microseconds>` | a trial: the main thread looks on for so long whether its jobs are done before it sleeps (`engine/waits.rs`; it keeps a processor busy). Without it, or `0`: it sleeps at once, as the engine has it |
 | `LEONIDA_NATIVE_WAITS=1` | says with the log's other lines where the main and the render thread wait, for how long a frame, and what the engine's workers do meanwhile (`waits: ...`). Off without it; it is only there to measure with |
 | `LEONIDA_SPARE_JOBS=0` | a thread that finds the engine's pool of jobs empty waits for one, and the engine ends the game after 10,000 looks (the usual engine's fix, `leonida-native-usual`: without this the job is one of 16,384 of ours) |

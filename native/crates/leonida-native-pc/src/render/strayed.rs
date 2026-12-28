@@ -3,6 +3,9 @@
 //! For a moment the programs of a PC want more of the card than it has: Windows puts some of it into ordinary memory, where the card reads it over the
 //! bus, and leaves it there when there is room again. Its answer to a program that asks how much it has (DXGI's) counts that as if it still lay on the card.
 //! The counters Task Manager reads know better: the PC's memory that this process has in use for the card grows by it.
+//!
+//! A card inside a processor has no other memory than the PC's. There everything we make grows that counter, and nothing was ever moved: taken for moved,
+//! all of the files' textures went into new memory again and again, and on two of Intel's the card was gone seconds after. So it is not looked at there.
 use std::sync::{Arc, Condvar, Mutex, Once, PoisonError};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
@@ -62,6 +65,11 @@ fn watch(luid: LUID) {
     let (mut counter, mut usual) = (None, None);
     loop {
         std::thread::sleep(EVERY);
+        // (By now there is a card.)
+        if card::shares_memory() {
+            tracing::info!("PC renderer: the card shares the PC's memory: nothing counts as moved out of it");
+            return;
+        }
         // (There is no counter until the card has given this process something.)
         if counter.is_none() {
             counter = Counter::of(luid);
