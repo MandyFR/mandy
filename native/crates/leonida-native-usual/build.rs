@@ -21,7 +21,6 @@ const TAKEN: [&str; 27] = [
     "near_detail",
     "no_rays",
     "pause_entry",
-    "phone_exposure",
     "player",
     "pool_take",
     "reset_pass",

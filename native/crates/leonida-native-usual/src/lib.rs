@@ -155,8 +155,8 @@ pub unsafe fn install(base: usize, host: Host) {
     ] {
         place(BUILD, base);
     }
-    // And from going wrong.
-    for place in [first_move::install, water_order::install, world_light::install, glass_under_water::install, phone_exposure::install, near_detail::install, no_rays::install, hdr_peak::install, light::hair_sun_shadows] {
+    // And from going wrong. (Not `phone_exposure`: the native engine has a correction of its own in that place.)
+    for place in [first_move::install, water_order::install, world_light::install, glass_under_water::install, near_detail::install, no_rays::install, hdr_peak::install, light::hair_sun_shadows] {
         place(BUILD, base);
     }
     if weather == Weather::Ours {
