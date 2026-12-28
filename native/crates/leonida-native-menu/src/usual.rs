@@ -3,6 +3,7 @@
 #![allow(clippy::all, dead_code, reason = "another crate's source")]
 use std::collections::HashMap;
 
+use leonida_core::pad::{Letters, letters_in_layout};
 use leonida_game::settings::Target;
 
 /// Where a start option is kept.
