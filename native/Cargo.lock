@@ -191,7 +191,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "leonida-coop"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "anyhow",
  "leonida-core",
@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-core"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "anyhow",
  "thiserror",
@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-formats"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "fast-bcpack",
  "tracing",
@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-game"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "leonida-core",
  "leonida-formats",
@@ -238,14 +238,14 @@ dependencies = [
 
 [[package]]
 name = "leonida-invite"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "ring",
 ]
 
 [[package]]
 name = "leonida-loader"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-lua"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "leonida-menu",
  "mlua",
@@ -270,7 +270,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-menu"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "ab_glyph",
  "brotli-decompressor",
@@ -280,11 +280,11 @@ dependencies = [
 
 [[package]]
 name = "leonida-mp"
-version = "2.2.2"
+version = "2.2.3"
 
 [[package]]
 name = "leonida-mp-relay"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "leonida-mp",
 ]
@@ -525,7 +525,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-pe"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "object",
  "thiserror",
@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "leonida-tracy"
-version = "2.2.2"
+version = "2.2.3"
 
 [[package]]
 name = "libc"
