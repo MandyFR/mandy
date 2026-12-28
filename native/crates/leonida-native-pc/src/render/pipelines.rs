@@ -1217,12 +1217,13 @@ impl Recipe {
         make().or_else(|why| if !own.get() && self.is_own(pack, broken) { make() } else { Err(why) }).map_err(|why: String| self.wrong(pack, &why))
     }
 
-    /// The driver refused pipeline `name`. Where the pack has its program in a plain form too, or it was a pair with values packed, that form or the
+    /// The driver refused pipeline `name`. Where the pack has its program in a plain form too, or it was one with several lanes in a thread
+    /// ([`super::woven`]: the pack's own is the other form) or a pair with values packed, that form or the
     /// usual pair is taken from now on: with this card, driver and build of Direct3D, for the list is of those.
     fn refused(&self, device: &ID3D12Device2, pack: &Pack, broken: Option<&Broken>, name: Name) {
         let of = &self.programs.first;
         // SAFETY: a plain query. (A device that is gone refuses everything.)
-        let other = || pack.plain(of.hash, of.stage).is_some() || self.is_packed(pack);
+        let other = || pack.plain(of.hash, of.stage).is_some() || pack.is_woven(of.hash, of.stage, &of.code) || self.is_packed(pack);
         if let Some(broken) = broken.filter(|_| other() && unsafe { device.GetDeviceRemovedReason() }.is_ok()) {
             tracing::warn!("PC renderer: the driver refuses {}, so another form is made ({name:032x})", self.programs);
             broken.add(name, &self.programs.to_string());
@@ -1230,7 +1231,8 @@ impl Recipe {
     }
 
     /// What it is made of, and the name it is kept under. In the place of one this driver cannot compile it is another form of the program (then
-    /// `true`): of a pair with values packed ([`Self::packed`]) both usual ones, of one of ours ([`super::renewed`]) the pack's own, else the plain one,
+    /// `true`): of a pair with values packed ([`Self::packed`]) both usual ones, of one of ours ([`super::renewed`]) or one with several
+    /// lanes in a thread ([`super::woven`]) the pack's own, else the plain one,
     /// if the pack has it.
     fn code(&self, pack: &Pack, broken: Option<&Broken>) -> Result<(Code, Option<Taken>, Name, bool), String> {
         let (first, pixel) = self.programs.code(pack)?;
@@ -2681,6 +2683,56 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// A mesh program with several lanes in a thread ([`super::super::woven`]) runs in the place of the pack's own where both bind the same; and once the
+    /// driver refuses it, the pack's own does, under the name it always had.
+    #[test]
+    fn several_lanes_in_a_thread_run_until_the_driver_refuses_them() {
+        use super::super::compiled::card;
+        use super::super::pack::tests::written;
+        const M: u64 = 0x61;
+        const P: u64 = 0x62;
+        let mesh = |threads: u32| {
+            compiled(
+                "ms_6_5",
+                &format!(
+                    "struct V {{ float4 at : SV_Position; }};
+                    [outputtopology(\"triangle\")] [numthreads({threads}, 1, 1)] void main(uint i : SV_GroupIndex, out vertices V v[4], out indices uint3 t[4]) {{
+                        SetMeshOutputCounts(4, 4);
+                        for (uint n = i; n < 4; n += {threads}) {{ v[n].at = float4(n == 2 ? 3 : -1, n == 1 ? -3 : 1, 0.5, 1); t[n] = n ? 0 : uint3(0, 1, 2); }} }}"
+                ),
+            )
+        };
+        let device = device();
+        let (Some(device), Some(m), Some(m_woven), Some(p)) = (device, mesh(4), mesh(2), compiled("ps_6_1", "float main() : SV_Depth { return 0.25; }")) else { return };
+        let (of_mesh, of_pixel) = (Data::of(MESH).written(), Data::of(PIXEL).written());
+        let folder = std::env::temp_dir().join(format!("leonida_native_pc_woven_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let usual = || pack("woven", &[(M, 4, 0, of_mesh.clone(), m.clone()), (P, 2, 0, of_pixel.clone(), p.clone())]);
+        let with = |name: &str, bindings: Vec<u8>| {
+            let file = folder.join(name);
+            std::fs::write(&file, written(&[(M, 4, 5, bindings, m_woven.clone())])).unwrap();
+            usual().with_woven(Some(&file))
+        };
+        let of = Pipeline { compute: None, mesh: Some(M), vertex: None, pixel: Some(P), graphics: Some(depth_alone()) };
+        let code = |pack: Pack| pack.program(M, Stage::Mesh).unwrap().code.to_vec();
+        assert!(code(with("same", of_mesh.clone())) == m_woven && code(usual()) == m);
+        assert!(code(with("other", Data::of(MESH).with_words(1).written())) == m, "it binds something else");
+        assert!(code(usual().with_woven(Some(&folder.join("none")))) == m, "no file");
+
+        let (pack, alone) = (Arc::new(with("same", of_mesh.clone())), Arc::new(usual()));
+        let pipelines = Pipelines::new(&device, pack.clone(), 0).unwrap().without(Some(Broken::open(&folder, &card(&device).expect("the card"))));
+        let before = Pipelines::new(&device, alone.clone(), 0).unwrap().shared.recipe(&of, false).unwrap().1.code(&alone, None).unwrap().2;
+        let (recipe, broken) = (pipelines.shared.recipe(&of, false).unwrap().1, pipelines.broken().unwrap());
+        let (first, _, name, is) = recipe.code(&pack, Some(broken)).unwrap();
+        assert!(*first == *m_woven && !is && name != before);
+        recipe.refused(&pipelines.shared.device, &pack, Some(broken), name);
+        let (first, _, name, is) = recipe.code(&pack, Some(broken)).unwrap();
+        assert!(*first == *m && is && name == before);
+        drop((pipelines, pack));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     /// A mesh and a pixel program with two 16-bit values between them, in their usual forms and packed ([`super::super::packed`]): both packed or neither,

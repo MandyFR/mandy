@@ -774,7 +774,7 @@ pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String>
     let finished = finished(device, folder(places).as_deref());
     // (Without it nobody knows which of those that are kept AMD's driver has finished: then it is not said that all are.)
     let known_finished = finished.is_some() || card::radeon().is_none();
-    let pack = Pack::open(&places.programs)?.with_others(std::env::var_os("LEONIDA_NATIVE_RENDER_SWAP").map(Into::into)).with_more(&places.more()).with_packed(places.packed().as_deref());
+    let pack = Pack::open(&places.programs)?.with_others(std::env::var_os("LEONIDA_NATIVE_RENDER_SWAP").map(Into::into)).with_more(&places.more()).with_packed(places.packed().as_deref()).with_woven(places.woven().as_deref());
     pack.read_ahead();
     let pack = Arc::new(pack);
     let broken = known_broken(device, folder(places).as_deref());

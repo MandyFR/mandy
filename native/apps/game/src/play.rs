@@ -43,6 +43,8 @@ const SPARED: &[(&str, &str, &str)] = &[
 ];
 /// The same for the packed forms beside it (`render/packed.rs`), which are made for whoever wants them and leave the pack as it is.
 const PACKED_IS: u32 = 1;
+/// And for the mesh programs with several lanes in a thread (`render/woven.rs`).
+const WOVEN_IS: u32 = 1;
 /// In front of what the launcher shows of a start that takes minutes: `@progress <shaders | pipelines> <done> <of so many> <seconds left>`, the one
 /// form it reads. Its own process says so with this variable.
 const PROGRESS: &str = "@progress ";
@@ -132,8 +134,17 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
         let file = at.config.cache_dir.join(Times::FILE);
         make_pack(&parts.maker, game, &at.made, [&card.kind, &off, &made_for], &file, !has_pipelines)?;
     }
+    if render::woven::is_wanted_for(&card.kind) {
+        // (Without them everything runs as it did.)
+        let woven = Beside { file: render::woven::FILE, word: "--woven", switch: "LEONIDA_NATIVE_SHADER_LANES" };
+        if let Err(why) = make_beside(&woven, &parts.maker, game, &at.made, &card.kind, &format!("{made_for} {WOVEN_IS}")) {
+            println!("native: no mesh programs with several lanes in a thread: {why}");
+        }
+    }
+    // (They are made with several lanes in a thread too, or without.)
+    let lanes = if render::woven::is_wanted_for(&card.kind) { "-lanes" } else { "" };
     if render::packed::is_wanted_for(&card.kind)
-        && let Err(why) = make_packed(&parts.maker, game, &at.made, &card.kind, &format!("{made_for} {PACKED_IS}"))
+        && let Err(why) = make_beside(&PACKED, &parts.maker, game, &at.made, &card.kind, &format!("{made_for} {PACKED_IS}{lanes}"))
     {
         // (Without them everything runs as it did.)
         println!("native: no programs with 16-bit values two to a dword: {why}");
@@ -313,24 +324,33 @@ fn make_pack(maker: &Path, game: &Path, made: &Path, [kind, off, made_for]: [&st
     Ok(())
 }
 
-/// The packed forms of the mesh programs and of those behind them, beside the pack. Nothing is done where they are there already; a word that they
-/// came to harm (`render/pack.rs`) has them made again.
-fn make_packed(maker: &Path, game: &Path, made: &Path, kind: &str, made_for: &str) -> Said<()> {
-    let of_it = |end: &str| made.join(format!("{}{end}", render::packed::FILE));
+/// Other forms of some programs in a file beside the pack: its name, the word `make-pack` makes it for, and the switch.
+struct Beside {
+    file: &'static str,
+    word: &'static str,
+    switch: &'static str,
+}
+
+/// The packed forms of the mesh programs and of those behind them.
+const PACKED: Beside = Beside { file: render::packed::FILE, word: "--packed", switch: "LEONIDA_NATIVE_HALF_PAIRS" };
+
+/// Makes such a file. Nothing is done where it is there already; a word that it came to harm (`render/pack.rs`) has it made again.
+fn make_beside(what: &Beside, maker: &Path, game: &Path, made: &Path, kind: &str, made_for: &str) -> Said<()> {
+    let of_it = |end: &str| made.join(format!("{}{end}", what.file));
     let (file, note, harmed, new) = (of_it(""), of_it(".from"), of_it(".damaged"), of_it(".part"));
     let is = |bytes: u64| format!("{made_for} {bytes}");
     let is_there = || Some(!harmed.exists() && std::fs::read_to_string(&note).ok()?.trim() == is(std::fs::metadata(&file).ok()?.len()));
     if is_there() == Some(true) {
         return Ok(());
     }
-    println!("native: more of the game's shaders are made ready for this card, once (LEONIDA_NATIVE_HALF_PAIRS)");
+    println!("native: more of the game's shaders are made ready for this card, once ({})", what.switch);
     let began = Instant::now();
     // (What a stopped start left is of no use: it takes a minute or so.)
     let _ = std::fs::remove_dir_all(of_it(".part.work"));
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1);
     let mut run = Command::new(maker)
         .args([game, &new])
-        .args(["--packed", "--threads", &threads.to_string(), "--card", kind])
+        .args([what.word, "--threads", &threads.to_string(), "--card", kind])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
@@ -584,7 +604,7 @@ mod tests {
         };
         let (makes, fails) = (maker("makes.cmd", "@echo %3 %6 %7>\"%~2\"\r\n"), maker("fails.cmd", "@exit /b 1\r\n"));
         let there = || std::fs::read_to_string(at.0.join(render::packed::FILE)).ok();
-        let make = |by: &Path, made_for| make_packed(by, Path::new("game"), &at.0, "nvidia-32", made_for);
+        let make = |by: &Path, made_for| make_beside(&PACKED, by, Path::new("game"), &at.0, "nvidia-32", made_for);
         assert!(make(&fails, "game nvidia-32 3 1").is_err() && there().is_none());
         make(&makes, "game nvidia-32 3 1").unwrap();
         assert!(there().is_some_and(|said| said.trim() == "--packed --card nvidia-32"));

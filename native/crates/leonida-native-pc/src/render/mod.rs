@@ -152,12 +152,15 @@ pub(crate) mod views;
 pub(crate) mod warp;
 pub(crate) mod xess;
 mod work;
+pub mod woven;
 #[cfg(test)]
 pub(crate) mod testgpu;
 #[cfg(test)]
 mod barriers_cost;
 #[cfg(test)]
 mod indirect_cost;
+#[cfg(test)]
+mod mesh_forms;
 mod itself;
 
 pub use card::{Enough, enough};
