@@ -2114,6 +2114,20 @@ impl Recorder {
         }
     }
 
+    /// How many bytes of constants an entry shows, as far as its record says (a view of constants has 64 KiB at the most).
+    unsafe fn constants_size(&mut self, n: usize, i: usize, entry: u32) -> u32 {
+        const MOST: u32 = 65536;
+        // SAFETY: the caller's: a record the engine wrote.
+        unsafe {
+            let record = self.cell(n, i, entry).record;
+            if record == 0 {
+                return MOST;
+            }
+            let says = Views::constants_at(record).map(|(_, size)| u64::from(size));
+            says.or_else(|| self.r.views.raw_bytes(record).map(|(_, bytes)| bytes)).map_or(MOST, |bytes| bytes.min(MOST.into()) as u32)
+        }
+    }
+
     /// The card's address of a copy of an entry's constants that begins on 256 bytes, made once a list, and their size. (Blocks of constants in
     /// the game's files begin on 16 bytes, which a card of a PC does not take as constants.) `None`: they are no constants, or have no memory.
     unsafe fn beside(&mut self, n: usize, i: usize, entry: u32) -> Option<(u64, u32)> {
@@ -2344,12 +2358,12 @@ impl Recorder {
                 self.set(list, n, param, Kind::Unordered, r.rays.pool());
             }
             for v in &stage.cbvs {
-                let va = match roots.table_at(v.slot) {
+                let (va, copied) = match roots.table_at(v.slot) {
                     Some(i) => match self.bytes_of(n, i, v.entry) {
-                        va if va % 256 == 0 => va,
-                        _ => self.beside(n, i, v.entry).map_or(0, |(va, _)| va),
+                        va if va % 256 == 0 => (va, None),
+                        _ => self.beside(n, i, v.entry).map_or((0, None), |(va, size)| (va, Some(size))),
                     },
-                    None => 0,
+                    None => (0, None),
                 };
                 if va == 0 {
                     let c = roots.table_at(v.slot).map(|i| self.cell(n, i, v.entry)).filter(|c| c.record != 0);
@@ -2358,6 +2372,17 @@ impl Recorder {
                     if !matches!(says, Some((0, _) | (_, 0))) && !c.is_some_and(|c| r.engine.no_constants(c.record as usize)) {
                         r.why_of("a program's constants that are nowhere", || format!("entry {} of table {}: {:?} says {}", v.entry, v.slot, c.map(|c| (c.slot, c.short)), r.of_record(c.map_or(0, |c| c.record))));
                     }
+                }
+                if v.bounded {
+                    let size = match roots.table_at(v.slot) {
+                        Some(i) if va != 0 => copied.unwrap_or_else(|| self.constants_size(n, i, v.entry)),
+                        _ => 0,
+                    };
+                    let (va, size) = if size == 0 { (nothing, 256) } else { (va, size) };
+                    let slot = self.ring_slots(1);
+                    r.views.copied(slot, va, size);
+                    self.set(list, n, v.param, Kind::Views, r.views.card(slot).ptr);
+                    continue;
                 }
                 self.set(list, n, v.param, Kind::Constants, if va == 0 { nothing } else { va });
             }

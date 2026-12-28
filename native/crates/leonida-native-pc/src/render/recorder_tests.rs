@@ -468,6 +468,61 @@ fn a_runaway_count_of_particles_is_held() {
     assert!(said.is_empty(), "{said:?}");
 }
 
+/// Constants read at a place a program works out: as they are within the engine's view of them, and nought past its end where they have one.
+#[test]
+fn constants_read_anywhere_end_on_amds_cards() {
+    use super::super::card::{Radeon, TEST_RADEON};
+    const READS: &str = "
+        cbuffer W : register(b0) { uint4 w[1]; };
+        cbuffer Taken : register(b128, space1) { uint4 rows[4096]; };
+        RWByteAddressBuffer o : register(u4, space1);
+        [numthreads(1, 1, 1)] void main() { o.Store2(0, uint2(rows[w[0].x].y, rows[w[0].y].x)); }";
+    let Some(code) = compiled("cs_6_6", READS) else { return };
+    let (a, constants) = (u32::from(TABLE_A), u32::from(CONSTANTS));
+    let data = Data {
+        words: vec![[0, constants, FROM_CONSTANTS, 0], [1, constants, FROM_CONSTANTS, 1]],
+        constant_reads: vec![[a, 0, 0, 2]],
+        cbvs: vec![[128, a, 0]],
+        roots: [vec![128], vec![], vec![ROOT_UAV]],
+        ..Data::of(COMPUTE)
+    };
+    const ONE: u64 = 0x1d44_a723_bdeb_bf27;
+    for amd in [false, true] {
+        TEST_RADEON.set(amd.then_some(Radeon::Rdna3));
+        let object = Object { programs: vec![(5, ONE)], parts: vec![] };
+        let Some(mut d) = Desk::new("anywhere", &[(ONE, 3, 0, data.written(), code.clone())], &[object]) else { return };
+        let layout = d.layout(1, &[], &[], &[(1, 0)]);
+        let program = d.m.take(0x130);
+        put(program + 0xe8, layout);
+        put(program + 0x108, [TABLE_A, 0xff, 0xff, 0xff]);
+        put(program + 0x112, [ROOT_UAV, 1]);
+        put(program + 0x120, 1usize);
+        d.set(at::PROGRAM, program);
+        d.set(Pipe::Compute.values().3, RESULTS);
+        // (The second time they begin on a multiple of 16 bytes and not of 256: a copy is read then.)
+        for at in [0x400, 0x810] {
+            d.arena_words(at, &(100..164).collect::<Vec<u32>>());
+            // Behind the view, in the same memory.
+            d.arena_words(at + 0x100, &(900..964).collect::<Vec<u32>>());
+            d.constants(1, ARENA + at as u64, 256);
+            d.set(Pipe::Compute.values().1, [3u32, 16]);
+            d.raise(engine::table_bits(0));
+            // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+            unsafe { d.rec.dispatch([1, 1, 1], None) };
+            let read = d.results(2);
+            assert_eq!(read[0], 113, "{amd} {at:#x}");
+            if amd {
+                assert_eq!(read[1], 0, "{at:#x}: past the end");
+            } else if at == 0x400 {
+                assert_eq!(read[1], 900, "a root view has no end");
+            }
+        }
+        d.rec.segment();
+        d.quiet();
+    }
+    TEST_RADEON.set(None);
+}
+
 #[test]
 fn a_dispatch_reads_everything_the_engine_bound() {
     for (flags, raw) in [(0, "plain_raw"), (1, "packed_raw")] {
