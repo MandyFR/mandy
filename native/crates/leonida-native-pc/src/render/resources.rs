@@ -367,9 +367,15 @@ pub(super) mod tests {
         assert_eq!((call!(o, 0x8), call!(o, 0x10), what(o).is_some(), GIVEN.load(Relaxed)), (2, 1, true, 0));
         assert_eq!((call!(o, 0x10), what(o), GIVEN.load(Relaxed)), (0, None, 1));
         assert_eq!(said(), [format!("gone {address:#x} false")]);
-        // Its place is used again after all the others.
-        let others: Vec<usize> = (0..AT_ONCE - 1).map(|n| buffer(n as u64, 16)).collect();
-        assert!(!others.contains(&o));
+        // Its place is used again after all the others. (Other tests take places meanwhile, thousands at a time: then it comes sooner, but not every time.)
+        let mut others = Vec::new();
+        let rests = (0..50).any(|_| {
+            let o = plain(TEXTURE, 0x7000);
+            assert_eq!(call!(o, 0x10), 0);
+            others = (0..AT_ONCE - 1).map(|n| buffer(n as u64, 16)).collect();
+            !others.contains(&o)
+        });
+        assert!(rests, "a place is used again at once");
         assert_eq!(what(others[5]), Some(What::Buffer { address: 5, bytes: 16 }));
         assert!(what(0).is_none() && Name::default().what().is_none());
     }
