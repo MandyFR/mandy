@@ -210,6 +210,7 @@ pub fn leonida_over() {
     crate::hook::leonida_forget_looks();
     forget_heard();
     forget_able();
+    forget_stories();
     forget_riders();
     crate::hook::leonida_forget_shocks();
     crate::hook::leonida_forget_who_went();

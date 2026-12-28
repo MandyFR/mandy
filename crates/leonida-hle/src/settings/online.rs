@@ -166,6 +166,8 @@ struct Now {
     world: bool,
     stars: bool,
     tagging: bool,
+    /// The stories are not at the same mission.
+    another_story: bool,
     /// The host's choice about the streets, whether anything comes of it or not ([`Row::Share`]).
     streets: bool,
     /// The mode chosen for a session of the player's own.
@@ -202,6 +204,7 @@ fn now(s: &State) -> Now {
         world: online::world_shared(),
         stars: on && online::together::stars_shared(),
         tagging: on && online::together::tagging(),
+        another_story: online::another_story(),
         streets: online::streets_chosen(),
         chosen: lock(&CHOSEN).mode,
         story_open: online::story_open(),
@@ -424,7 +427,10 @@ pub(super) fn heading(s: &State) -> (String, String, bool) {
             Some(n) => format("online.story.beside", &[&Mode::Story(n).text()]),
             None => {
                 let names = with(s);
-                if !names.is_empty() {
+                if is.another_story {
+                    // (Who is there is on the card's rows and over the players' heads; this is said nowhere else.)
+                    t("online.other_story").to_owned()
+                } else if !names.is_empty() {
                     format("online.with", &[&names.join(", ")])
                 } else if is.host && !is.invite {
                     // (A host always has one, but once the relay that knows the code is gone.)
@@ -461,6 +467,8 @@ pub(super) fn active(s: &State) -> Option<Aside> {
         fact("online.active.stars", is.stars),
         fact("online.share.label", switch(s, Row::Share)),
     ];
+    // Told only where it is not so.
+    facts.extend(is.another_story.then(|| fact("online.active.story", false)));
     // Told only while it is played.
     facts.extend(is.racing.then(|| fact("online.race.label", true)));
     facts.extend(is.tagging.then(|| fact("online.active.tag", true)));
@@ -1554,6 +1562,8 @@ pub(super) mod tests {
         shot(s, "invite");
         put(s, Now { shooting: true, untouched: false, racing: true, ..guest() }, Row::ShootTold);
         shot(s, "invite-course");
+        put(s, Now { another_story: true, ..guest() }, Row::Say);
+        shot(s, "invite-autre-histoire");
         let door = Now { mode: None, offered: Some(2), story_open: true, ..guest() };
         put(s, door, Row::Story);
         shot(s, "invite-histoire");
@@ -1582,6 +1592,15 @@ pub(super) mod tests {
         assert_eq!(on(&s), [false, true, true, false, true]);
         put(&mut s, Now { shooting: true, untouched: false, traffic: false, racing: true, tagging: true, ..guest() }, Row::Say);
         assert_eq!(on(&s), [true, false, true, false, true, true, true]);
+        // Two stories that are not at one mission: said over the page and on the card, and not else.
+        let line = t("online.active.story");
+        let told = |s: &State| active(s).expect("a session").facts.iter().any(|f| f.0 == line && !f.2);
+        for who in [host(), guest()] {
+            put(&mut s, who, Row::Say);
+            assert!(!told(&s) && heading(&s).1 != t("online.other_story"));
+            put(&mut s, Now { another_story: true, ..who }, Row::Say);
+            assert!(told(&s) && heading(&s).1 == t("online.other_story"));
+        }
         s.menu.look.online.pretended = None;
     }
 

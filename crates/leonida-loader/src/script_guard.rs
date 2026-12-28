@@ -216,6 +216,12 @@ pub(crate) fn for_the_report(fault: &EXCEPTION_RECORD, ctx: &CONTEXT) -> Option<
     Some(text)
 }
 
+/// The same for the report of an engine that has a guard of the scripts itself: what this one did, if it did anything.
+pub(crate) fn acted() -> Option<String> {
+    let counts = counts();
+    (BASE.load(Relaxed) != 0 && counts.0.iter().any(|n| *n != 0)).then(|| format!("  {counts}"))
+}
+
 /// What there is to say since the last time: the first eight of a kind, then each doubling. For the one thread that
 /// asks now and then.
 pub fn script_guard_notice() -> Option<String> {
