@@ -52,7 +52,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use leonida_native_game::subrender::{Act, By, Fill, Subrender, Table};
 
 /// The build's recording threads, and the elements it has by slot.
-const BUILT: usize = 5;
+pub(super) const BUILT: usize = 5;
 
 struct Live {
     table: &'static Subrender,
@@ -624,6 +624,8 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     super::phases::run_begins();
     let result = original(list, b, c, d);
     super::phases::run_ends();
+    // (No recording thread is left waiting to be woken: `order.rs`.)
+    crate::classic::wakes::run_ended();
     result
 }
 

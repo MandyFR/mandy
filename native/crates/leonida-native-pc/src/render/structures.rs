@@ -216,6 +216,7 @@ impl Recorder {
             if jobs.is_empty() || !self.shared().rays.on() || !self.begin() {
                 return;
             }
+            crate::engine::order::builds();
             self.barriers();
             let r = self.shared();
             let mut batch = Batch::default();
