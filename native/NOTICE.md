@@ -1394,3 +1394,8 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 `crates/leonida-native-pc/src/system/aim.rs` (`stands`, `taken`, `beginning`), `src/render/strayed.rs` (`others_hold`)
 
 - From Yotikz (Kosko4578, `206b4a4`, `d879c11`, GPL-3.0-or-later).
+
+`../crates/leonida-sooner/src/hidden.rs`, `waits.rs`
+
+- That these two of the engine's functions are worth another in their place, triangles by eight and jobs by 32 bytes, is after larp-more-better v0.8.1
+  (`82a3657`, GPL-3.0-or-later) and COROQ (`a148326d`, GPL-3.0-or-later); the code is not theirs.

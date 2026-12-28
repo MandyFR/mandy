@@ -43,6 +43,7 @@ mod requests;
 pub mod shapes;
 mod shared_shader;
 mod small;
+mod sooner;
 mod tables;
 mod textures;
 pub mod threads;
@@ -167,6 +168,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // (Only if it is asked for: `LEONIDA_NATIVE_FAST_SIM=1`.)
     // SAFETY: all engine sites are still idle. Abort startup on a partial installation.
     unsafe { fast_sim::install(base)? };
+    // SAFETY: by contract.
+    unsafe { sooner::install(base) };
     // (These two only if they are asked for: `LEONIDA_NATIVE_WEATHER_FIX=1`, `LEONIDA_NATIVE_RAIN_FIX=1` or the setting. Else the usual engine's are there.)
     if own_weather() {
         weather::install(base);

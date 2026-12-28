@@ -38,6 +38,7 @@ leonida-native-pack = { path = "pack/crates/leonida-native-pack" }
 leonida-native-shader = { path = "pack/crates/leonida-native-shader" }
 
 # How long the steps before the game take, for the launcher: the usual engine's, too.
+leonida-sooner = { path = "../crates/leonida-sooner" }
 leonida-time-left = { path = "../crates/leonida-time-left" }
 
 # External crates

@@ -450,6 +450,7 @@ dependencies = [
  "leonida-native-pe",
  "leonida-native-sound",
  "leonida-native-usual",
+ "leonida-sooner",
  "leonida-time-left",
  "leonida-tracy",
  "memchr",
@@ -531,6 +532,13 @@ version = "2.2.3"
 dependencies = [
  "object",
  "thiserror",
+]
+
+[[package]]
+name = "leonida-sooner"
+version = "2.2.3"
+dependencies = [
+ "leonida-core",
 ]
 
 [[package]]

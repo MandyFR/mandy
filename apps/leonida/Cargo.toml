@@ -27,6 +27,7 @@ memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
 leonida-tracy.workspace = true
+leonida-sooner.workspace = true
 leonida-time-left.workspace = true
 tracing.workspace = true
 # Win32_System_JobObjects, Win32_Security, Win32_System_Threading: the job the precompile's processes are in (`warm.rs`).

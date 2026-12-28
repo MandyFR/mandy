@@ -71,6 +71,7 @@ mod script_end;
 mod script_rate;
 mod shader;
 mod slot_pools;
+mod sooner;
 mod spare_jobs;
 mod stream_speed;
 mod subrender;

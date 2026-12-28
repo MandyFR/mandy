@@ -342,6 +342,7 @@ dependencies = [
  "leonida-menu",
  "leonida-pe",
  "leonida-shader",
+ "leonida-sooner",
  "leonida-time-left",
  "leonida-tracy",
  "leonida-ultrawide",
@@ -534,6 +535,13 @@ dependencies = [
  "windows",
  "windows-sys 0.61.2",
  "zlib-rs",
+]
+
+[[package]]
+name = "leonida-sooner"
+version = "2.2.3"
+dependencies = [
+ "leonida-core",
 ]
 
 [[package]]
