@@ -146,7 +146,10 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         small::install(base, hooks)?;
         jobs::install(base)?;
         job_share::install(base)?;
-        waits::install(base)?;
+        // (A frame less early at the worst: no reason not to start.)
+        if let Err(why) = waits::install(base) {
+            tracing::warn!("{why}; the engine waits as it did");
+        }
         order::install(base, hooks)?;
         phase_room::install(base)?;
         queue_put::install(base)?;
