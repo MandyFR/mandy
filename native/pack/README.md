@@ -126,7 +126,7 @@ them over into `render.more.bin` beside the packs and converts them within secon
 
 What is made stays in the step's folder with a row for each program and a digest, so a stopped start goes on behind the last whole program.
 The converter makes different programs for NVIDIA, AMD and others and for the most lanes of a wave, so a pack is for one kind of card
-(`nvidia-32`, `amd-64-rdna2`, `amd-64-later`), and is made again when another is put in.
+(`nvidia-32`, `amd-64-rdna2`, `amd-64-rdna3`, `amd-64-later`, `intel-32`, `other-32`), and is made again when another is put in.
 
 ## AMD's cards (`amd-64-rdna2`, `amd-64-later`)
 
@@ -141,7 +141,26 @@ for AMD's cards (`emit::set_radeon`, all of it an earlier port's, see `NOTICE.md
 * what the threads of a group hand each other through a view behind a barrier is coherent for the whole card;
 * `3e28ebd6128bd351` says of its places that they differ between lanes, on RX 6000 cards.
 
-Which of the two kinds a card is goes by its number (`leonida_native_pack::is_rdna2`). NVIDIA's programs are the same as before, byte for byte.
+Which kind a card is goes by its number (`leonida_native_pack::is_rdna2`, and `Radeon::of` in the renderer's `card.rs`). NVIDIA's programs are the same as before, byte for byte.
+
+**RX 7000 cards (`amd-64-rdna3`)** have the programs of the later ones, but for six pixel programs that ask once, as they begin, whether a lane is a helper, and
+not in each round of the loops that take their lanes apart (`emit/mod.rs`, `HELPERS`): AMD's driver hung in them. Under Wine they are `amd-64-later`.
+
+## Intel's cards (`intel-32`)
+
+With Intel's own driver, so not under Wine, where they are `other-32` as before. Three things its compiler wants otherwise (`emit::set_intel`), each of which the
+classic renderer does too:
+
+* no lane asks its quad whether it goes on past a kill: the compiler read a null pointer over that form. The killed ones leave there; all go on in the programs
+  that read their quad behind a kill, which glass does to add up its light;
+* bytes that a `v_perm_b32` puts together from several distances are taken one by one: of a byte swap in shifts and masks it made a wrong one;
+* a fence of the group's memory goes before each access to it where a console wave is one of the host's: it moved reads ahead of writes.
+
+**What is made again by these two.** Compared program by program with the packs of the version before (all of them seen by the Windows SDK's validator): of 38,088
+programs 19,878 are others on Intel's cards (4,818 pixel programs, each with its quad mask, 8,627 mesh, 994 vertex, 349 compute, 272 halves of pairs), and of the list's
+99,323 pipelines 42,641 are the driver's to make again. On RX 7000 cards 5 pixel programs with their quad masks (of the six named, `c10e7d95d8266d2a` comes out as it
+was) and 28 pipelines. There the whole pack is made once more, for its kind has another name. `nvidia-32`, `amd-64-rdna2`, `amd-64-later` and `other-32` are the
+same byte for byte, and their players make nothing again. `PACK_IS` stayed as it was.
 
 ## Constants at rows the driver does not know (NVIDIA, version 4)
 

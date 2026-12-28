@@ -1753,6 +1753,19 @@ pub(super) mod gpu {
         shader.lds_meetings
     }
 
+    /// The barriers of a program that writes, reads and counts at one place of its group's memory, in a group of `threads`.
+    pub(in crate::emit) fn barriers_at_accesses(threads: u32) -> usize {
+        let mut words = vec![vop1(0x001, 5, 128)]; // v_mov_b32 v5, 0
+        words.extend(ds(0x0D, 5, 1, 0, 0));
+        words.extend(ds(0x36, 5, 0, 7, 0));
+        words.extend(OWN_ADD);
+        words.push(vop1(0x001, 0, vgpr(7)));
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        let (_, ops) = super::super::shader::recording(|| build_cs_full(&words, false, [threads, 1, 1], true, false, 1, None, |_| {}));
+        lower::TEST_HOST_WAVE32.set(was);
+        ops.iter().filter(|o| *o == "barrier").count()
+    }
+
     /// Clears, a loop of atomics in a region not every lane enters, and a read of another
     /// thread's part behind it, as the program `by_hash::OWN_PART_LDS` names. By hand, the
     /// meetings asked for: before each of the two clears, before the loop's region and behind it,

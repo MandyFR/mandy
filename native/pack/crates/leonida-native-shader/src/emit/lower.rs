@@ -942,6 +942,8 @@ struct Lower<'a> {
     /// The SGPR values of first-lane reads a helper lane takes its own value of
     /// ([`Self::helper_reads_own`]): they may differ between the lanes of the host wave.
     helper_own: HashSet<Value>,
+    /// Whether this lane is a helper, once asked at the entry ([`with_helper_at_entry`]).
+    helper: Option<V>,
     /// [`quad_blocks`], made at the first kill.
     quad_whole: Option<Option<Vec<bool>>>,
     /// A pixel lane's position in its quad, once asked ([`Self::quad_position`]).
@@ -2236,6 +2238,8 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
 /// The mode of a group barrier the translation adds (host waves meeting):
 /// a wait for the group with a shared-memory fence.
 const MEETING_MODE: u32 = 1 | 8;
+/// That of a fence of the group's memory with no wait ([`super::lds_fence`]).
+const GROUP_FENCE_MODE: u32 = 8;
 
 /// LDS accesses of a console wave run as two host waves, where some sit in blocks that only
 /// some lanes run (`all` is [`all_lane_blocks`]): per IR block, whether the host waves meet (a
@@ -2763,6 +2767,17 @@ pub(super) fn with_table_words<R>(less: Option<u32>, f: impl FnOnce() -> R) -> R
 thread_local! {
     /// See [`with_kills_going_on`].
     static KILLS_GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_helper_at_entry`].
+    static HELPER_AT_ENTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with a pixel program asking whether a lane is a helper once, as it begins, and not at each first-lane read
+/// ([`Lower::helper_reads_own`]). Only inside [`with_kills_going_on`]: no lane becomes a helper behind its entry then. (Origin: NOTICE.md.)
+pub(super) fn with_helper_at_entry<R>(f: impl FnOnce() -> R) -> R {
+    let before = HELPER_AT_ENTRY.replace(true);
+    let out = f();
+    HELPER_AT_ENTRY.set(before);
+    out
 }
 
 /// Runs `f` with every lane of a pixel program going on past its kills ([`Lower::quad_live`] true everywhere): none asks its quad and none leaves
@@ -3100,6 +3115,37 @@ pub(super) fn lane_reads(p: &Program, stage: HwStage, wave64: bool) -> [usize; 3
         }
     }
     n
+}
+
+/// Whether a pixel program reads its quad (`ds_swizzle` and DPP quad permutations) where a kill whose lanes go on with their quad
+/// ([`crate::structure::live_quad_sources`]) may lie before it.
+pub(super) fn reads_quad_behind_a_kill(p: &Program) -> bool {
+    let live = crate::structure::live_quad_sources(p);
+    let kill = |i: &Inst| i.write(Reg::Scc).is_some() && i.writes.iter().any(|&(r, v)| matches!(r, Reg::S(_)) && live.contains(&v));
+    let read = |i: &Inst| match &i.fields {
+        Fields::Ds { offset0, offset1, .. } => i.name() == "ds_swizzle_b32" && quad_swizzle(u32::from(*offset0) | u32::from(*offset1) << 8),
+        Fields::Valu(v) => matches!(v.dpp, Some(Dpp::Row { ctrl: 0..=0xFF, .. })),
+        _ => false,
+    };
+    let mut seen = vec![false; p.blocks.len()];
+    let mut work = Vec::new();
+    for b in &p.blocks {
+        let Some(at) = b.insts.iter().position(kill) else { continue };
+        if b.insts[at..].iter().any(read) {
+            return true;
+        }
+        work.extend(b.exit.successors());
+    }
+    while let Some(b) = work.pop() {
+        if std::mem::replace(&mut seen[b], true) {
+            continue;
+        }
+        if p.blocks[b].insts.iter().any(read) {
+            return true;
+        }
+        work.extend(p.blocks[b].exit.successors());
+    }
+    false
 }
 
 /// Whether the host's widest wave has 64 lanes (AMD): a console wave64 program then runs one
@@ -3773,6 +3819,7 @@ impl<'a> Lower<'a> {
             every: &fixed.every,
             quad_live: HashMap::new(),
             helper_own: HashSet::new(),
+            helper: None,
             quad_live_on: HashSet::new(),
             quad_whole: None,
             quad_pos: None,
@@ -7780,7 +7827,12 @@ impl<'a> Lower<'a> {
             return first;
         }
         let c = self.cur;
-        let helper = self.s.op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
+        let once = KILLS_GO_ON.get() && HELPER_AT_ENTRY.get();
+        let helper = match self.helper.filter(|_| once) {
+            Some(asked) => asked,
+            None => self.s.op(if once { self.s.entry } else { c }, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]),
+        };
+        self.helper = Some(helper);
         self.s.m.select(c, helper, own, first)
     }
 
@@ -8663,6 +8715,19 @@ impl<'a> Lower<'a> {
             // half wrote is visible, and what it still reads is not overwritten
             self.meets.push(b);
             let mode = self.s.m.i32(MEETING_MODE);
+            let void = self.s.t.void;
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        }
+        // (Where the halves of a wave meet around their accesses, the fence is in the meeting.)
+        if !self.split_lds
+            && self.x.native.stage == HwStage::Cs
+            && self.s.lds_dwords > 0
+            && matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_swizzle") || name.contains("permute"))
+            && super::lds_fence()
+        {
+            self.close_span();
+            let mode = self.s.m.i32(GROUP_FENCE_MODE);
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }

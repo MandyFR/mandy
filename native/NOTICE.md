@@ -99,6 +99,9 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
 - **Plants thrown up in a field drawn one after the other on an RX 7000** (`leonida-native-pc` `render/programs.rs`): Coroq (`020ea0c9`, GPL-3.0-or-later).
 - **Constants with an end on AMD's cards** (`leonida-native-pc` `render/pipelines.rs`, `bindings.rs`, `rootsig.rs`, `recorder.rs`): the 19 programs were found by pyrodonkey
   (Hustler-AMD `7a36721`), the view in the root address's place is Hustler AMD's (`a34a4c4`, GPL-3.0-or-later).
+- **Programs for Intel's compiler** (`leonida_native_shader` `emit/mod.rs`, `emit/lower.rs`, `emit/lower/perm.rs`: no killed lane asks its quad, bytes apart, a fence before
+  each access to a group's memory): the usual engine's own forms, after MaxiMaster3557's `cnf-larp-arc-b580` (`0fbca5ac`, `4222c580`, GPL-3.0-or-later).
+- **Helpers asked for once on an RX 7000** (`leonida_native_shader` `emit/mod.rs`, `HELPERS`): hombx's, by way of VODKA (`1ccd338a`, GPL-3.0-or-later).
 - **More than sixteen lights in a tile of the shadows** (`leonida_native_shader` `emit/by_hash.rs`, `UNCOUNTED`): r3d, Fidelity pull request 10, by way of
   RYUKI 3.0.0 and Hustler AMD (`6c78810`, GPL-3.0-or-later).
 - **Both words of a ballot on cards with waves of 64** (`leonida_native_shader` `emit/bitcode/opt/both_words.rs`): pyrodonkey's Hustler-AMD (`3f038a6`,

@@ -1298,12 +1298,18 @@ impl Recipe {
 
     fn compile(&self, device: &ID3D12Device2, first: &[u8], pixel: Option<&[u8]>, compiled: &Compiled, broken: Option<&Broken>, name: Name) -> Result<ID3D12PipelineState, String> {
         let began = Instant::now();
+        // SAFETY: a plain query.
+        let there = || unsafe { device.GetDeviceRemovedReason() }.is_ok();
+        let was = there();
         let _now = broken.map(|broken| broken.compiling(name, &self.programs));
         let state = self.make_of(device, first, pixel, None).inspect_err(|why| {
             // SAFETY: a plain query. (A device that is gone refuses everything.)
-            if let Some(broken) = broken.filter(|_| began.elapsed() > too_long() && unsafe { device.GetDeviceRemovedReason() }.is_ok()) {
+            if let Some(broken) = broken.filter(|_| began.elapsed() > too_long() && there()) {
                 tracing::warn!("PC renderer: the driver gave up on this pipeline after {:.0} s, so it is not tried again: {name:032x} {}: {why}", began.elapsed().as_secs_f64(), self.programs);
                 broken.add(name, &self.programs.to_string());
+            }
+            if was && !there() {
+                tracing::warn!("PC renderer: the card was there when the driver began with {} and is gone {} ms later", self.programs, began.elapsed().as_millis());
             }
         })?;
         if let Some(blob) = blob(&state) {
