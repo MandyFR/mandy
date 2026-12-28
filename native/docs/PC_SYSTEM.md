@@ -198,7 +198,9 @@ would want one. **Their number must stay 0009000000000001: the saves are filed u
 ### The game and its machine
 
 `system/title.rs`. The game's number; the names of the machine (the game picks its settings by them); the screen's high range; the folder for other
-files, a real path; no network; the game as a package that is there whole; no add-ons.
+files, a real path; no network; the game as a package that is there whole; no add-ons, but for the Ultimate Edition's upgrade and
+the Vintage Vice City Pack where the player says they own them (`ultimate_edition`, off by default). The game asks for these two once, while it
+starts; the log says what it was told.
 
 ## Memory
 

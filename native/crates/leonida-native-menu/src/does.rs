@@ -77,7 +77,6 @@ const OPTIONS: &[(&str, Does)] = &[
 
 /// The options this engine has nothing for, and what is missing. (That none is forgotten is a test's.)
 pub(crate) const NOTHING: &[(&str, &str)] = &[
-    ("ultimate_edition", "the game is always told that there is no add-on"),
     ("memory_warning", "it has no such box: the log says it, and the performance alerts where they are on"),
 ];
 
@@ -486,7 +485,7 @@ mod tests {
         let set = "upscaler = xess\nupscaler_mode = quality\ncolor_cine = 0.5\nneural_rendering = default\ntrainer = on\nresolution = 3840x1080\nultimate_edition = on\n";
         let mut said = lacking(set);
         said.sort();
-        assert_eq!(said, ["resolution = 3840x1080", "ultimate_edition = on"]);
+        assert_eq!(said, ["resolution = 3840x1080"]);
     }
 
     #[test]
