@@ -387,6 +387,9 @@ impl Mapper {
             // SAFETY: our fence; without an event the call returns when it has come so far.
             let _ = unsafe { self.fence.SetEventOnCompletion(n, Default::default()) };
         }
+        if let Some(c) = &self.carrier {
+            c.settle();
+        }
     }
 
     /// The fence's value behind all that was asked for before, which is on its way to the queue.
