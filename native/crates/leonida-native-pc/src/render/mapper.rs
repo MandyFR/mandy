@@ -10,6 +10,7 @@
 //! that nobody has asked for yet. So it only wakes the thread. (It did it itself before that, or stood behind the thread's calls. 7 of 100 long
 //! frames on players' PCs had more than 5 ms in handing lists over, which was that and the driver's own call.)
 use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
@@ -76,12 +77,111 @@ unsafe impl Send for Mapper {}
 // SAFETY: as above.
 unsafe impl Sync for Mapper {}
 
-/// The calls that come to the same as `rows` one after the other, each a buffer (by some number), a heap (0: none) and the row: of each place in a buffer
-/// only what it shows in the end, and all of one buffer and one heap in one call. With each call the number of one of its rows.
+/// The calls that give the final mappings, grouped by buffer and heap. Each call uses the
+/// request that owns its first surviving tile. Later requests win at overlapping destinations.
 fn calls(rows: &[(usize, usize, Row)]) -> Vec<(usize, Vec<Row>)> {
-    // Tile by tile: the buffer, the place in it, which row it is of (the later first), and which of the heap's it is.
-    let tiles_of = |(n, &(buffer, _, r)): (usize, &(usize, usize, Row))| (0..r.tiles).map(move |i| (buffer, r.to + i, Reverse(n), r.from + i));
-    let mut tiles: Vec<_> = rows.iter().enumerate().flat_map(tiles_of).collect();
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    if let &[(_, heap, mut row)] = rows {
+        if row.tiles == 0 {
+            return Vec::new();
+        }
+        if heap == 0 {
+            row.from = 0;
+        }
+        return vec![(0, vec![row])];
+    }
+
+    // Keep the simple tile sort when it needs at most as many entries as range endpoints.
+    let tiles: u64 = rows.iter().map(|r| u64::from(r.2.tiles)).sum();
+    if tiles <= 2 * rows.len() as u64 {
+        return short_rows(rows, tiles as usize);
+    }
+
+    let mut spans = Vec::with_capacity(rows.len());
+    for (n, &(_, _, row)) in rows.iter().enumerate() {
+        if row.tiles != 0 {
+            spans.push((n, row));
+        }
+    }
+    spans.sort_unstable_by_key(|&(n, r)| (rows[n].0, r.to));
+    // Sorted starts make adjacent pairs enough to detect any overlap on a buffer.
+    if spans.windows(2).any(|w| {
+        let ((n, r), (m, s)) = (w[0], w[1]);
+        rows[n].0 == rows[m].0 && s.to - r.to < r.tiles
+    }) {
+        spans = visible_ranges(rows, &spans);
+    }
+
+    // A stable sort keeps destinations in order within each call.
+    let key = |&(n, _): &(usize, Row)| (rows[n].0, rows[n].1);
+    spans.sort_by_key(key);
+    spans.chunk_by(|a, b| key(a) == key(b)).map(|some| {
+        let n = some[0].0;
+        let nothing = rows[n].1 == 0;
+        let mut whole: Vec<Row> = Vec::new();
+        for &(_, mut r) in some {
+            if nothing {
+                r.from = 0;
+            }
+            if let Some(last) = whole.last_mut()
+                && last.to.checked_add(last.tiles) == Some(r.to)
+                && (nothing || last.from.checked_add(last.tiles) == Some(r.from))
+                && let Some(tiles) = last.tiles.checked_add(r.tiles)
+            {
+                last.tiles = tiles;
+            } else {
+                whole.push(r);
+            }
+        }
+        (n, whole)
+    }).collect()
+}
+
+/// Sweep in destination order. Between row starts and ends, the latest active request wins.
+/// Use wide exclusive ends so the last tile can be u32::MAX.
+fn visible_ranges(rows: &[(usize, usize, Row)], spans: &[(usize, Row)]) -> Vec<(usize, Row)> {
+    let mut result = Vec::with_capacity(spans.len());
+    // Request indices also give the priority. The heap drains before the next buffer.
+    let mut active = BinaryHeap::new();
+    for mut starts in spans.chunk_by(|a, b| rows[a.0].0 == rows[b.0].0) {
+        let mut at = 0;
+        while !starts.is_empty() || !active.is_empty() {
+            if active.is_empty() {
+                at = u64::from(starts[0].1.to);
+            }
+            while let Some(&(n, r)) = starts.first() && u64::from(r.to) == at {
+                active.push(n);
+                starts = &starts[1..];
+            }
+            let &n = active.peek().expect("a covering row");
+            let (_, heap, r) = rows[n];
+            let end = u64::from(r.to) + u64::from(r.tiles);
+            if end <= at {
+                // A newer row may have hidden this one's end.
+                active.pop();
+                continue;
+            }
+            let next = starts.first().map_or(end, |s| end.min(u64::from(s.1.to)));
+            let from = if heap == 0 { 0 } else { r.from + (at - u64::from(r.to)) as u32 };
+            result.push((n, Row { to: at as u32, from, tiles: (next - at) as u32 }));
+            at = next;
+            if at == end {
+                active.pop();
+            }
+        }
+    }
+    result
+}
+
+/// For short rows keep the last request per destination without tracking active ranges.
+fn short_rows(rows: &[(usize, usize, Row)], count: usize) -> Vec<(usize, Vec<Row>)> {
+    let mut tiles = Vec::with_capacity(count);
+    for (n, &(buffer, heap, r)) in rows.iter().enumerate() {
+        let from = if heap == 0 { 0 } else { r.from };
+        tiles.extend((0..r.tiles).map(|i| (buffer, r.to + i, Reverse(n), from + i)));
+    }
     tiles.sort_unstable();
     tiles.dedup_by_key(|t| (t.0, t.1));
     let heap = |t: &(usize, u32, Reverse<usize>, u32)| rows[t.2.0].1;
@@ -90,10 +190,49 @@ fn calls(rows: &[(usize, usize, Row)]) -> Vec<(usize, Vec<Row>)> {
     let of_a_call = tiles.chunk_by(|a, b| a.0 == b.0 && heap(a) == heap(b));
     let whole = |some: &[(usize, u32, Reverse<usize>, u32)]| {
         let nothing = heap(&some[0]) == 0;
-        let in_a_row = some.chunk_by(|a, b| a.1 + 1 == b.1 && (nothing || a.3 + 1 == b.3));
+        let in_a_row = some.chunk_by(|a, b| a.1 + 1 == b.1 && (nothing || a.3.checked_add(1) == Some(b.3)));
         (some[0].2.0, in_a_row.map(|r| Row { to: r[0].1, from: if nothing { 0 } else { r[0].3 }, tiles: r.len() as u32 }).collect())
     };
     of_a_call.map(whole).collect()
+}
+
+/// Keep every slice alive until the queue has consumed it. Small groups fit on the stack.
+/// Unmapping takes one NULL range covering all regions, with no heap offsets.
+fn with_mapping(
+    rows: &[Row],
+    mapped: bool,
+    send: impl FnOnce(&[D3D12_TILED_RESOURCE_COORDINATE], &[D3D12_TILE_REGION_SIZE], Option<&[u32]>, &[u32]),
+) {
+    let start = |r: &Row| D3D12_TILED_RESOURCE_COORDINATE { X: r.to, ..Default::default() };
+    let size = |r: &Row| D3D12_TILE_REGION_SIZE { NumTiles: r.tiles, ..Default::default() };
+    const SMALL: usize = 8;
+    let n = rows.len();
+    if n <= SMALL {
+        let mut starts = [D3D12_TILED_RESOURCE_COORDINATE::default(); SMALL];
+        let mut sizes = [D3D12_TILE_REGION_SIZE::default(); SMALL];
+        let mut from = [0; SMALL];
+        let mut tiles = [0; SMALL];
+        for (i, r) in rows.iter().enumerate() {
+            starts[i] = start(r);
+            sizes[i] = size(r);
+            from[i] = r.from;
+            tiles[i] = r.tiles;
+        }
+        if mapped {
+            send(&starts[..n], &sizes[..n], Some(&from[..n]), &tiles[..n]);
+        } else {
+            send(&starts[..n], &sizes[..n], None, &[tiles[..n].iter().sum()]);
+        }
+        return;
+    }
+    let starts: Vec<_> = rows.iter().map(start).collect();
+    let sizes: Vec<_> = rows.iter().map(size).collect();
+    if mapped {
+        let (from, tiles): (Vec<_>, Vec<_>) = rows.iter().map(|r| (r.from, r.tiles)).unzip();
+        send(&starts, &sizes, Some(&from), &tiles);
+    } else {
+        send(&starts, &sizes, None, &[rows.iter().map(|r| r.tiles).sum()]);
+    }
 }
 
 impl Mapper {
@@ -181,29 +320,25 @@ impl Mapper {
     }
 
     fn call(&self, buffer: &ID3D12Resource, heap: Option<&ID3D12Heap>, rows: &[Row]) {
-        let starts: Vec<_> = rows.iter().map(|r| D3D12_TILED_RESOURCE_COORDINATE { X: r.to, ..Default::default() }).collect();
-        let sizes: Vec<_> = rows.iter().map(|r| D3D12_TILE_REGION_SIZE { NumTiles: r.tiles, ..Default::default() }).collect();
-        let (from, tiles): (Vec<u32>, Vec<u32>) = rows.iter().map(|r| (r.from, r.tiles)).unzip();
-        let (nothing, all) = (D3D12_TILE_RANGE_FLAG_NULL, tiles.iter().sum::<u32>());
-        let (ranges, flags, from, tiles) = match heap {
-            Some(_) => (rows.len() as u32, None, Some(from.as_ptr()), tiles.as_ptr()),
-            None => (1, Some(&raw const nothing), None, &raw const all),
-        };
-        // SAFETY: tiles inside the caller's buffer and heap; the arrays live for the call and are as long as it is told.
-        unsafe {
-            self.queue.UpdateTileMappings(
-                buffer,
-                rows.len() as u32,
-                Some(starts.as_ptr()),
-                Some(sizes.as_ptr()),
-                heap,
-                ranges,
-                flags,
-                from,
-                Some(tiles),
-                D3D12_TILE_MAPPING_FLAG_NONE,
-            );
-        }
+        with_mapping(rows, heap.is_some(), |starts, sizes, from, tiles| {
+            let nothing = D3D12_TILE_RANGE_FLAG_NULL;
+            let flags = from.is_none().then_some(&raw const nothing);
+            // SAFETY: tiles inside the caller's buffer and heap. The slices live through the call.
+            unsafe {
+                self.queue.UpdateTileMappings(
+                    buffer,
+                    starts.len() as u32,
+                    Some(starts.as_ptr()),
+                    Some(sizes.as_ptr()),
+                    heap,
+                    tiles.len() as u32,
+                    flags,
+                    from.map(<[u32]>::as_ptr),
+                    Some(tiles.as_ptr()),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+        });
         self.calls.fetch_add(1, Relaxed);
     }
 
@@ -361,6 +496,105 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn mapping_ranges_keep_the_last_writer_and_resume_at_the_right_offset() {
+        let row = |to, from, tiles| Row { to, from, tiles };
+        let asked = [
+            (1, 2, row(4, 10, 16)),
+            (1, 3, row(7, 60, 6)),
+            (1, 4, row(7, 80, 2)),
+            (1, 0, row(10, 0, 5)),
+            (1, 2, row(17, 23, 1)),
+            (2, 2, row(4, 40, 2)),
+            (1, 3, row(10, 9, 0)),
+        ];
+        // The unmap hides the end of heap 3. Heap 2 resumes at offset 21.
+        // Rewriting tile 17 with its previous mapping must not split the final row.
+        assert_eq!(calls(&asked), [
+            (3, vec![row(10, 0, 5)]),
+            (0, vec![row(4, 10, 3), row(15, 21, 5)]),
+            (1, vec![row(9, 62, 1)]),
+            (2, vec![row(7, 80, 2)]),
+            (5, vec![row(4, 40, 2)]),
+        ]);
+    }
+
+    #[test]
+    fn mapping_ranges_split_only_at_changes_and_keep_the_last_tile() {
+        let row = |to, from, tiles| Row { to, from, tiles };
+        let at = u32::MAX - 65535;
+        let asked = [(1, 4, row(at, 0, 65536)), (1, 0, row(at + 1, 0, 65534))];
+        let sorted = [(0, asked[0].2), (1, asked[1].2)];
+        assert_eq!(visible_ranges(&asked, &sorted), [
+            (0, row(at, 0, 1)),
+            (1, row(at + 1, 0, 65534)),
+            (0, row(u32::MAX, 65535, 1)),
+        ]);
+        assert_eq!(calls(&asked), [(1, vec![row(at + 1, 0, 65534)]), (0, vec![row(at, 0, 1), row(u32::MAX, 65535, 1)])]);
+        assert_eq!(calls(&[(1, 0, row(4, 71, 32))]), [(0, vec![row(4, 0, 32)])]);
+        assert!(calls(&[(1, 3, row(4, 0, 0))]).is_empty());
+    }
+
+    #[test]
+    fn mapping_ranges_group_single_tiles_and_disjoint_rows_in_destination_order() {
+        let row = |to, from, tiles| Row { to, from, tiles };
+        let single = [
+            (1, 2, row(9, 8, 1)),
+            (1, 0, row(8, 0, 1)),
+            (1, 2, row(8, 7, 1)),
+            (2, 0, row(8, 11, 1)),
+        ];
+        assert_eq!(calls(&single), [(2, vec![row(8, 7, 2)]), (3, vec![row(8, 0, 1)])]);
+        let disjoint = [
+            (1, 0, row(5, 1, 7)),
+            (1, 3, row(21, 13, 5)),
+            (1, 0, row(2, 4, 3)),
+            (1, 3, row(12, 4, 9)),
+        ];
+        assert_eq!(calls(&disjoint), [(2, vec![row(2, 0, 10)]), (3, vec![row(12, 4, 14)])]);
+    }
+
+    #[test]
+    fn mapping_ranges_keep_the_same_winner_across_the_short_row_cutoff() {
+        let row = |to, from, tiles| Row { to, from, tiles };
+        // Three, four or five tiles in two requests. An unmap always wins the first two.
+        for tiles in 1..=3 {
+            let asked = [(1, 2, row(2, 8, tiles)), (1, 0, row(2, u32::MAX, 2))];
+            let mut expected = vec![(1, vec![row(2, 0, 2)])];
+            if tiles == 3 {
+                expected.push((0, vec![row(4, 10, 1)]));
+            }
+            assert_eq!(calls(&asked), expected);
+        }
+    }
+
+    #[test]
+    fn mapping_arguments_keep_every_region_but_only_one_null_range() {
+        let rows: Vec<_> = (0..17).map(|i| Row { to: 11 + 5 * i, from: 64 - 3 * i, tiles: 1 + i % 3 }).collect();
+        for n in [1, 2, 7, 8, 9, 17] {
+            for mapped in [false, true] {
+                let mut sent = 0;
+                let rows = &rows[..n];
+                with_mapping(rows, mapped, |starts, sizes, from, tiles| {
+                    sent += 1;
+                    assert_eq!((starts.len(), sizes.len()), (n, n));
+                    for (i, r) in rows.iter().enumerate() {
+                        assert_eq!(starts[i], D3D12_TILED_RESOURCE_COORDINATE { X: r.to, ..Default::default() });
+                        assert_eq!(sizes[i], D3D12_TILE_REGION_SIZE { NumTiles: r.tiles, ..Default::default() });
+                    }
+                    if mapped {
+                        assert_eq!(from.unwrap(), rows.iter().map(|r| r.from).collect::<Vec<_>>());
+                        assert_eq!(tiles, rows.iter().map(|r| r.tiles).collect::<Vec<_>>());
+                    } else {
+                        assert!(from.is_none());
+                        assert_eq!(tiles, [rows.iter().map(|r| r.tiles).sum::<u32>()]);
+                    }
+                });
+                assert_eq!(sent, 1);
+            }
+        }
+    }
+
+    #[test]
     fn many_rows_at_once_lie_where_they_should_and_go_again() {
         const TILE: u64 = 65536;
         let Some(gpu) = Gpu::get() else { return };
@@ -380,9 +614,10 @@ pub(super) mod tests {
             (buffer.unwrap(), heap.unwrap())
         };
         assert_eq!((m.sent(), m.done()), (0, 0), "nothing was mapped so far");
-        // Tiles 0..3 at 40, 8 and 9 at 2, and tile 1 a second time at 63.
+        // Overwrite the second tile of a longer run. Aliases at 62 and 63 check that
+        // tile 42 resumes at heap offset 2 and tile 41 uses the newer offset 7.
         let row = |to, from, tiles| Row { to, from, tiles };
-        m.map(&buffer, Some(&heap), &[row(40, 0, 3), row(2, 8, 2), row(63, 1, 1)]);
+        m.map(&buffer, Some(&heap), &[row(40, 0, 6), row(41, 7, 1), row(2, 8, 2), row(62, 2, 1), row(63, 7, 1)]);
         let n = m.sent();
         assert_eq!((n, m.done(), m.told.load(Relaxed)), (1, 0, 0), "it is only written down");
         for (tile, byte) in [(40u64, 1u8), (41, 2), (42, 3), (2, 4), (3, 5)] {
@@ -390,10 +625,10 @@ pub(super) mod tests {
         }
         assert!(m.done() >= n && m.sent() == n, "lists have run since");
         let seen = |tile: u64| gpu.read_buffer(&buffer, tile * TILE + 100, 4)[0];
-        assert_eq!([40, 41, 42, 2, 3, 63, 0].map(seen), [1, 2, 3, 4, 5, 2, 0]);
+        assert_eq!([40, 41, 42, 2, 3, 62, 63, 0].map(seen), [1, 2, 3, 4, 5, 3, 2, 0]);
         m.map(&buffer, None, &[row(41, 0, 2), row(2, 0, 1)]);
         assert!(m.sent() > n);
-        assert_eq!([40, 41, 42, 2, 3, 63].map(seen), [1, 0, 0, 0, 5, 2]);
+        assert_eq!([40, 41, 42, 2, 3, 62, 63].map(seen), [1, 0, 0, 0, 5, 3, 2]);
         // In one go what counts is what was asked for last: 41 shows the fourth tile and 40 nothing. And `settle` goes to the queue itself.
         m.map(&buffer, Some(&heap), &[row(41, 1, 1), row(40, 1, 1)]);
         m.map(&buffer, None, &[row(40, 0, 2)]);
