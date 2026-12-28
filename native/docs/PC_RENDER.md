@@ -341,6 +341,33 @@ The sun's ray traced shadows (`RTShadowTrace32*`, twenty programs of `shaders/re
 leaf's texture at a hit, as the lamps' pass does. They come with the pack, not from here: the lists of lighting tiles they read have another word since
 then, and a copy with the old one would undo that. `renewed/leaves.rs` runs the test itself on this PC's card.
 
+### 16-bit values two to a dword
+
+The console's mesh programs pass 16-bit values two to a dword. In the pack each is a component of 32 bits of its own, and NVIDIA's cards keep room for every
+component a mesh program declares. With `LEONIDA_NATIVE_HALF_PAIRS=1`, on NVIDIA's cards under Windows, `leonida-native` makes a second file beside the pack,
+`render.packed.pack` (`make-pack --packed`): the mesh programs with such values, and the pixel programs behind them, in a form that passes the dwords as they
+are. The pixel program weighs the halves of the three corners itself. The pack is not touched, and no player has to make it again.
+
+A pipeline takes both forms or neither (`render/packed.rs`, `Recipe::packed`):
+
+* a packed value's name is a digest of what is in it and where. Two programs that do not agree on that, or a packed one and a usual one, have no value in
+  common, so `values.rs` keeps the usual pair, and D3D12 itself would make no pipeline of them;
+* where a shorter program, a mod's or a folder's runs in the place of either, the pair stays usual;
+* the two forms of a program bind the same, byte for byte, or the packed one is not taken: root signature and tables stay as they are;
+* targets of several samples a pixel, and pipelines with a vertex program, stay as they are;
+* what the driver refuses or crashes on is made of the usual pair, from then on (`broken.rs`).
+
+The picture is not the same to the last bit: the pixel program's own weighing may round a 16-bit value the other way than the card's does. On an RTX 4070 Laptop
+that was 5 of 2,048 values of a triangle seen at a steep slant, each by the smallest step there is, and none face on (`emit/packed_tests.rs`). What is read flat
+is the same bit for bit.
+
+Counted over all of the game (1.0.2.1): 13,896 forms (4,328 mesh programs, 4,784 pixel programs with and without the quad mask), all made and taken by Microsoft's
+validator, 463 MB, about two minutes on ten threads. Of the 99,323 pipelines in the list 32,243 have a mesh and a pixel program; 10,067 of those, of 4,894 pairs
+of programs, are packed, none for want of agreement left out, and hand on 23 % fewer components in all. 63 stay usual for a shorter program.
+
+The pipelines of such pairs have another name, so they are compiled once more, and the usual ones stay on the disk: `=0` has them back at once.
+The classic renderer has the same as `LEONIDA_HALF_PAIRS`; `docs/design.md` has what it gained there. Here it is off by itself until it was measured in the game.
+
 ### Leaves at night
 
 The program that gathers the indirect light over the frames (`34fb51b8a0312e82`) takes a point's light from the four texels of the frame before that it
@@ -1244,6 +1271,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_FPS_PANEL=off`, `=small`, `=full` | what F3 shows from the start, whatever it was left at |
 | `LEONIDA_NATIVE_SHORTER=0`, `=1`, `=<hash>[,...]` | 53 shorter versions of 42 of the game's programs, on with NVIDIA's cards and off with others until they were looked at there; `1`: all, hashes: all but those. Each is used only where its bindings, signatures and wanted features fit the pack's own. `render/shorter/alike.rs` sets one beside the game's own on the card |
 | `LEONIDA_NATIVE_SHORTER_PIECES=1` | the shorter version of `764ca63daec9c616` (which pieces of single objects are drawn) runs too; off, as without the variable, until its comparison with odd inputs has been run (`the_card_makes_the_same_of_both`, `LEONIDA_NATIVE_ALIKE=764ca63daec9c616`) |
+| `LEONIDA_NATIVE_HALF_PAIRS=1`, `=0` | NVIDIA's cards under Windows: 16-bit values go from mesh to pixel programs two to a dword (off; "16-bit values two to a dword"). The first start with it makes `render.packed.pack` and compiles the pipelines of those pairs; `0`, or nothing, is the way back, and finds the usual pipelines as they were |
 | `LEONIDA_NATIVE_ANISO=<0 to 16>`, `LEONIDA_NATIVE_ANISO_ALL=0` | samples for surfaces seen at a slant (16); only where the engine's sampler asks for several itself |
 | `LEONIDA_NATIVE_PRESENT_UNLOCKED=0` | the thread that shows generated pictures keeps the window's lock while it presents |
 | `LEONIDA_NATIVE_RENDER_PICTURES_BESIDE=<0\|1>` | generated pictures are made on the engine's queue (`0`) or beside its next frame (`1`); by itself beside it on cards with more than 10 GiB |

@@ -12,7 +12,8 @@
 //! whose values between them would not fit a mesh program's output if the mesh program handed on all it can: there the usual mesh program
 //! hands on its positions alone (what the depth passes want), and the joined one the values the pixel program reads. A joined program
 //! reads the same bindings as its usual form, so the file has none beside it. [`super::joined`] says which are whose. [`PLAIN`] is the program
-//! once more, made another way, for a driver that refuses its usual form; it, too, reads the same bindings.
+//! once more, made another way, for a driver that refuses its usual form; it, too, reads the same bindings. A fourth, [`PACKED`], stands in a file
+//! of its own beside the pack ([`super::packed`]).
 //!
 //! A file can come to harm on a disk with its length, its name and its list as they were: one had nothing but noughts behind two thirds of its
 //! list, and the picture was black. So where a program does not read, or the card refuses it, its digest is looked at, and a word beside the
@@ -46,6 +47,9 @@ const USUAL: u8 = 0;
 const JOINED: u8 = 2;
 /// A program for a driver that refuses its usual form.
 const PLAIN: u8 = 3;
+
+/// A mesh or a pixel program that hands on, or takes, 16-bit values two to a dword. With its bindings, which are to be those of the usual form.
+const PACKED: u8 = 4;
 
 /// The end of the name of the file beside a pack that came to harm (`apps/an earlier port`'s `making.rs` looks for it).
 const DAMAGED: &str = "damaged";
@@ -159,6 +163,8 @@ pub struct Pack {
     raw: Option<Box<Pack>>,
     /// See [`Self::with_more`].
     more: Option<Box<Pack>>,
+    /// See [`Self::with_packed`].
+    packed: Option<Box<Pack>>,
     /// It is such a pack of raw forms.
     is_raw: bool,
     file: PathBuf,
@@ -189,7 +195,7 @@ impl Pack {
     pub fn open(path: &Path) -> Result<Self, String> {
         let map = Map::of(path)?;
         let programs = index(map.bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(Self { map: Arc::new(map), programs, others: None, raw: None, more: None, is_raw: false, file: path.to_owned(), damaged: AtomicBool::new(false) })
+        Ok(Self { map: Arc::new(map), programs, others: None, raw: None, more: None, packed: None, is_raw: false, file: path.to_owned(), damaged: AtomicBool::new(false) })
     }
 
     /// With the programs of `file` as the raw forms of its own ([`raw_of`]), if it is there: [`super::rr`]'s `made` has it made for players who want raw
@@ -223,6 +229,34 @@ impl Pack {
                 self
             }
         }
+    }
+
+    /// With the packed forms of `file` ([`super::packed`]), if it is there. Without them it is the same pack.
+    pub(crate) fn with_packed(self, file: Option<&Path>) -> Self {
+        let Some(file) = file.filter(|file| file.is_file()) else { return self };
+        match Self::open(file) {
+            Ok(packed) => {
+                tracing::info!("PC renderer: {} mesh and pixel programs with 16-bit values two to a dword (LEONIDA_NATIVE_HALF_PAIRS)", packed.programs.iter().filter(|e| e.form == PACKED).count());
+                Self { packed: Some(Box::new(packed)), ..self }
+            }
+            Err(why) => {
+                tracing::warn!("PC renderer: no 16-bit values two to a dword: {why}");
+                self
+            }
+        }
+    }
+
+    /// The packed form of program `hash` of `stage`, where `runs` is what would run of it. Only of this pack's own code, and only if both bind the very
+    /// same: one of ours, a mod's or a raw one that runs in its place has no packed form, and neither has a program of another version.
+    pub(super) fn packed(&self, hash: u64, stage: Stage, runs: &Code) -> Option<Code> {
+        let packed = self.packed.as_deref()?;
+        let (own, entry) = (self.entry((hash, stage, USUAL))?, packed.entry((hash, stage, PACKED))?);
+        let is_own = Arc::ptr_eq(&runs.map, &self.map) && runs.at == own.at + own.bindings;
+        (is_own && self.binds(own) == packed.binds(entry)).then(|| packed.code(entry))
+    }
+
+    fn binds(&self, entry: &Entry) -> &[u8] {
+        &self.map.bytes()[entry.at..entry.at + entry.bindings]
     }
 
     /// The other pack, where this one does not have the program.
@@ -339,7 +373,7 @@ impl Pack {
 
     /// The same for a code the card refuses. (One that is not out of the file has nothing to do with it.)
     pub(super) fn look_at(&self, code: &Code) {
-        for pack in [Some(self), self.raw.as_deref(), self.more.as_deref()].into_iter().flatten().filter(|pack| Arc::ptr_eq(&pack.map, &code.map) && !pack.damaged.load(Relaxed)) {
+        for pack in [Some(self), self.raw.as_deref(), self.more.as_deref(), self.packed.as_deref()].into_iter().flatten().filter(|pack| Arc::ptr_eq(&pack.map, &code.map) && !pack.damaged.load(Relaxed)) {
             pack.programs.iter().filter(|e| e.at + e.bindings == code.at && e.code == code.len).for_each(|e| pack.look(e));
         }
     }
@@ -395,7 +429,7 @@ fn index(file: &[u8]) -> Result<Vec<Entry>, String> {
         let Some(&stage) = STAGES.get(usize::from(stage)) else {
             return Err(format!("program {hash:016x} of stage number {stage}"));
         };
-        if [USUAL, JOINED, PLAIN].contains(&form) {
+        if [USUAL, JOINED, PLAIN, PACKED].contains(&form) {
             let mark = *file[e + 24..].first_chunk().expect("inside a row");
             out.push(Entry { hash, stage, form, at: at as usize, bindings, code, mark, read: OnceLock::new() });
         }

@@ -600,8 +600,7 @@ impl Pipelines {
     pub(super) fn trial(&self, of: &Pipeline, quad: bool, from: Option<&HashMap<Name, Vec<u8>>>, library: Option<&ID3D12PipelineLibrary1>) -> Result<Trial, String> {
         let s = &*self.shared;
         let recipe = s.recipe(of, quad)?.1;
-        let (first, pixel) = recipe.programs.code(&s.pack)?;
-        let name = recipe.name_with(&first, pixel.as_deref());
+        let (first, pixel, name, _) = recipe.code(&s.pack, None)?;
         let given = match from {
             Some(from) => from.get(&name).cloned(),
             None => s.compiled.as_ref().and_then(|kept| kept.get(name)),
@@ -1121,7 +1120,9 @@ impl Programs {
         if let Pixel::Of(p) = &self.pixel {
             pack.look_at(&p.code);
             pack.joined(p.hash, p.stage).iter().for_each(|code| pack.look_at(code));
+            pack.packed(p.hash, p.stage, &p.code).iter().for_each(|code| pack.look_at(code));
         }
+        pack.packed(self.first.hash, self.first.stage, &self.first.code).iter().for_each(|code| pack.look_at(code));
     }
 
     /// The code of the first program and of the pixel program, in the forms that fit each other. An error says what does not.
@@ -1216,21 +1217,31 @@ impl Recipe {
         make().or_else(|why| if !own.get() && self.is_own(pack, broken) { make() } else { Err(why) }).map_err(|why: String| self.wrong(pack, &why))
     }
 
-    /// The driver refused pipeline `name`. Where the pack has its program in a plain form too, that is taken from now on: with this card, driver and
-    /// build of Direct3D, for the list is of those.
+    /// The driver refused pipeline `name`. Where the pack has its program in a plain form too, or it was a pair with values packed, that form or the
+    /// usual pair is taken from now on: with this card, driver and build of Direct3D, for the list is of those.
     fn refused(&self, device: &ID3D12Device2, pack: &Pack, broken: Option<&Broken>, name: Name) {
         let of = &self.programs.first;
         // SAFETY: a plain query. (A device that is gone refuses everything.)
-        if let Some(broken) = broken.filter(|_| pack.plain(of.hash, of.stage).is_some() && unsafe { device.GetDeviceRemovedReason() }.is_ok()) {
-            tracing::warn!("PC renderer: the driver refuses {}, so its plain form is made ({name:032x})", self.programs);
+        let other = || pack.plain(of.hash, of.stage).is_some() || self.is_packed(pack);
+        if let Some(broken) = broken.filter(|_| other() && unsafe { device.GetDeviceRemovedReason() }.is_ok()) {
+            tracing::warn!("PC renderer: the driver refuses {}, so another form is made ({name:032x})", self.programs);
             broken.add(name, &self.programs.to_string());
         }
     }
 
     /// What it is made of, and the name it is kept under. In the place of one this driver cannot compile it is another form of the program (then
-    /// `true`): of one of ours ([`super::renewed`]) the pack's own, else the plain one, if the pack has it.
+    /// `true`): of a pair with values packed ([`Self::packed`]) both usual ones, of one of ours ([`super::renewed`]) the pack's own, else the plain one,
+    /// if the pack has it.
     fn code(&self, pack: &Pack, broken: Option<&Broken>) -> Result<(Code, Option<Taken>, Name, bool), String> {
         let (first, pixel) = self.programs.code(pack)?;
+        let mut packed_is_out = false;
+        if let Some((first, pixel)) = self.packed(pack, &first)? {
+            let name = self.name_with(&first, Some(&*pixel));
+            if !(self.lasting && broken.is_some_and(|b| b.has(name))) {
+                return Ok((first, Some(pixel), name, false));
+            }
+            packed_is_out = true;
+        }
         let name = self.name_with(&first, pixel.as_deref());
         if self.lasting && broken.is_some_and(|b| b.has(name)) {
             let of = &self.programs.first;
@@ -1239,12 +1250,32 @@ impl Recipe {
                 return Ok((own, pixel, name, true));
             }
         }
-        Ok((first, pixel, name, false))
+        Ok((first, pixel, name, packed_is_out))
+    }
+
+    /// Both programs with 16-bit values two to a dword ([`super::packed`]), where the pack has such forms of them and they fit each other: both, or
+    /// neither. None where that saves nothing, none for a target of several samples a pixel, for which they are not made, and none where a
+    /// refusal could not be remembered.
+    fn packed(&self, pack: &Pack, usual: &[u8]) -> Result<Option<(Code, Taken)>, String> {
+        let (first, Pixel::Of(pixel)) = (&self.programs.first, &self.programs.pixel) else { return Ok(None) };
+        let one_sample = self.graphics.as_ref().is_some_and(|g| g.samples.Count <= 1);
+        let Some(mesh) = pack.packed(first.hash, first.stage, &first.code).filter(|_| self.lasting && one_sample && first.stage == Stage::Mesh) else { return Ok(None) };
+        // (One that takes none of those values has no other form.)
+        let pixel = pack.packed(pixel.hash, pixel.stage, &pixel.code).unwrap_or_else(|| pixel.code.clone());
+        let handed = values::handed_on(&mesh)?;
+        let fits = values::misfit(&handed, &values::taken(&pixel)?, true).is_none();
+        let saves = values::components(&handed) < values::components(&values::handed_on(usual)?);
+        Ok((fits && saves).then_some((mesh, Taken::Of(pixel))))
     }
 
     /// See [`left_out`].
     fn is_left_out(&self) -> bool {
         matches!(&self.programs.pixel, Pixel::Of(p) if left_out(p.hash, card::radeon()))
+    }
+
+    /// Whether it is a pair with values packed as long as the driver takes it.
+    fn is_packed(&self, pack: &Pack) -> bool {
+        self.programs.code(pack).and_then(|(first, _)| self.packed(pack, &first)).is_ok_and(|packed| packed.is_some())
     }
 
     /// Whether it would be that other form now.
@@ -2652,6 +2683,111 @@ pub(crate) mod tests {
         }
     }
 
+    /// A mesh and a pixel program with two 16-bit values between them, in their usual forms and packed ([`super::super::packed`]): both packed or neither,
+    /// whatever is missing, other or refused of either; and the picture is the same.
+    #[test]
+    fn a_pair_is_packed_as_a_whole_or_not_at_all() {
+        use super::super::compiled::{Compiled, card};
+        use super::super::pack::tests::written;
+        const M: u64 = 0x51;
+        const P: u64 = 0x52;
+        const P_OTHER: u64 = 0x53;
+        // Two values at each corner, 0.25 and 0.75 at the first, 0.5 and 0.25 at the others; the second one is drawn.
+        let mesh = |declared: &str, set: &str| {
+            compiled(
+                "ms_6_5",
+                &format!(
+                    "struct V {{ float4 at : SV_Position; {declared} }};
+                    [outputtopology(\"triangle\")] [numthreads(1, 1, 1)] void main(out vertices V v[3], out indices uint3 t[1]) {{
+                        SetMeshOutputCounts(3, 1); t[0] = uint3(0, 1, 2);
+                        for (uint n = 0; n < 3; ++n) {{ v[n].at = float4(n == 2 ? 3 : -1, n == 1 ? -3 : 1, 0.5, 1); float2 x = n ? float2(0.5, 0.25) : float2(0.25, 0.75); {set} }} }}"
+                ),
+            )
+        };
+        let pixel = |takes: &str, value: &str| compiled("ps_6_1", &format!("float main(float4 at : SV_Position, {takes}) : SV_Depth {{ return {value}; }}"));
+        const HALF: &str = "f16tof32(GetAttributeAtVertex(both, 0) >> 16)";
+        let corner = |n: u32| HALF.replace(", 0)", &format!(", {n})"));
+        let weighed = format!("{} * weights.x + {} * weights.y + {} * weights.z", corner(0), corner(1), corner(2));
+        let packed_takes = "nointerpolation uint both : HALVES_ABCD, float3 weights : SV_Barycentrics";
+        let device = device();
+        let (Some(device), Some(m), Some(m_packed)) = (device, mesh("float a : A; float b : B;", "v[n].a = x.x; v[n].b = x.y;"), mesh("nointerpolation uint both : HALVES_ABCD;", "v[n].both = f32tof16(x.x) | f32tof16(x.y) << 16;")) else { return };
+        let (p, p_packed) = (pixel("float a : A, float b : B", "b").unwrap(), pixel(packed_takes, &weighed).unwrap());
+        // (One that was made for another layout: its value is called otherwise.)
+        let p_other = pixel(&packed_takes.replace("ABCD", "ABCE"), &weighed).unwrap();
+        let (of_mesh, of_pixel) = (Data::of(MESH).written(), Data::of(PIXEL).written());
+        let folder = std::env::temp_dir().join(format!("leonida_native_pc_packed_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let usual = || pack("packed", &[(M, 4, 0, of_mesh.clone(), m.clone()), (P, 2, 0, of_pixel.clone(), p.clone()), (P_OTHER, 2, 0, of_pixel.clone(), p.clone())]);
+        let n = Cell::new(0);
+        let with = |forms: &[(u64, u8, u8, Vec<u8>, Vec<u8>)]| {
+            let file = folder.join(format!("{}.pack", n.replace(n.get() + 1)));
+            std::fs::write(&file, written(forms)).unwrap();
+            usual().with_packed(Some(&file))
+        };
+        let (of_m, of_p) = ((M, 4, 4, of_mesh.clone(), m_packed.clone()), (P, 2, 4, of_pixel.clone(), p_packed.clone()));
+        let of = |pixel, samples| {
+            let mut g = depth_alone();
+            g.samples.Count = samples;
+            Pipeline { compute: None, mesh: Some(M), vertex: None, pixel: Some(pixel), graphics: Some(g) }
+        };
+        let is_packed = |pack: Pack, of: &Pipeline| {
+            let pack = Arc::new(pack);
+            let pipelines = Pipelines::new(&device, pack.clone(), 0).unwrap();
+            let recipe = pipelines.shared.recipe(of, false).unwrap().1;
+            let (first, pixel, ..) = recipe.code(&pack, None).unwrap();
+            let both = (*first == *m_packed, pixel.as_deref() == Some(&p_packed[..]));
+            assert!(both == (true, true) || *first == *m && pixel.as_deref() == Some(&p[..]), "one of the two alone");
+            both.0
+        };
+        let whole = || with(&[of_m.clone(), of_p.clone()]);
+        assert!(is_packed(whole(), &of(P, 1)));
+        assert!(!is_packed(usual(), &of(P, 1)), "no file");
+        assert!(!is_packed(whole(), &of(P, 4)), "several samples");
+        assert!(!is_packed(with(&[of_m.clone()]), &of(P, 1)), "no form of the pixel program");
+        assert!(!is_packed(with(&[of_p.clone()]), &of(P, 1)), "no form of the mesh program");
+        assert!(!is_packed(with(&[of_m.clone(), (P_OTHER, 2, 4, of_pixel.clone(), p_other)]), &of(P_OTHER, 1)), "another layout");
+        let words = |stage| Data::of(stage).with_words(1).written();
+        assert!(!is_packed(with(&[(M, 4, 4, words(MESH), m_packed.clone()), of_p.clone()]), &of(P, 1)), "the mesh program binds something else");
+        assert!(!is_packed(with(&[of_m.clone(), (P, 2, 4, words(PIXEL), p_packed.clone())]), &of(P, 1)), "the pixel program does");
+        // Another program runs in the place of either.
+        for (name, code) in [(format!("{M:016x}.mesh.dxil"), &m), (format!("{P:016x}.pixel.dxil"), &p)] {
+            let others = folder.join("others");
+            std::fs::create_dir_all(&others).unwrap();
+            std::fs::write(others.join(&name), code).unwrap();
+            assert!(!is_packed(whole().with_others(Some(others.clone())), &of(P, 1)), "{name}");
+            let _ = std::fs::remove_dir_all(&others);
+        }
+
+        // Drawn, on the card and in software.
+        for device in [device.clone(), software_device()] {
+            let card = Card::new(device.clone());
+            let [before, now] = [usual(), whole()].map(|pack| {
+                let pipelines = Pipelines::new(&device, Arc::new(pack), 1).unwrap();
+                card.draw(&pipelines.get(&of(P, 1), false), true, |from| panic!("{from:?}"))
+            });
+            assert!(before.iter().flatten().zip(now.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-3), "{before:?}, packed {now:?}");
+            assert!(before[0][0] > 0.55 && before[3][3] < 0.4, "{before:?}");
+        }
+
+        // What the driver refuses or crashes on is the usual pair from then on, under the name that one has without the file.
+        let head = card(&device).expect("the card");
+        let kept = Compiled::open(&folder, card(&device).expect("the card")).expect("the files");
+        let (pack, alone) = (Arc::new(whole()), Arc::new(usual()));
+        let pipelines = Pipelines::with(&device, pack.clone(), 0, Some(kept)).unwrap().without(Some(Broken::open(&folder, &head)));
+        let recipe = pipelines.shared.recipe(&of(P, 1), false).unwrap().1;
+        let (broken, before) = (pipelines.broken().unwrap(), recipe.code(&alone, None).unwrap().2);
+        let (first, _, name, is) = recipe.code(&pack, Some(broken)).unwrap();
+        assert!(*first == *m_packed && !is && name != before);
+        recipe.refused(&pipelines.shared.device, &pack, Some(broken), name);
+        assert!(broken.has(name) && recipe.is_own(&pack, Some(broken)));
+        let (first, pixel, name, is) = recipe.code(&pack, Some(broken)).unwrap();
+        assert!(*first == *m && pixel.as_deref() == Some(&p[..]) && is && name == before);
+        assert_eq!(pipelines.missing(&of(P, 1), false).unwrap(), (Missing::Whole, before));
+        drop((pipelines, pack));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
     /// The program we embed is signed, takes the position alone and at the row the finished programs hand it on.
     #[test]
     fn the_quad_masks_program_is_its_sources_signed_and_takes_the_position_alone() {
@@ -2825,6 +2961,42 @@ pub(crate) mod tests {
             let own = pipelines.get(&Pipeline { compute: Some(raw_of(hash)), mesh: None, vertex: None, pixel: None, graphics: None }, false);
             assert!(own.wait(Duration::from_secs(60)).is_some(), "{hash:016x}: {:?}", own.failed());
         }
+    }
+
+    /// The pairs of the game that have a packed form ([`super::super::packed`]): both programs, or neither; and the card takes them. One in ten of the
+    /// pairs, or as many as `LEONIDA_NATIVE_PART=1/<n>` says.
+    #[test]
+    #[ignore = "needs the pack with render.packed.pack beside it or in LEONIDA_NATIVE_TEST_PACKED, and the list of the game's pipelines; minutes of the card"]
+    fn the_card_takes_the_packed_pairs() {
+        let device = chosen_device(false);
+        let file = std::env::var_os("LEONIDA_NATIVE_TEST_PACKED").map_or_else(|| real().with_file_name(super::super::packed::FILE), Into::into);
+        let (usual, pack) = (Pack::open(&real()).unwrap(), Arc::new(Pack::open(&real()).unwrap().with_packed(Some(&file))));
+        let all = created::pipelines(&created::real()).unwrap();
+        let pipelines = Pipelines::new(&device, pack.clone(), 0).unwrap();
+        let (mut seen, mut pairs, mut packed) = (std::collections::BTreeSet::new(), Vec::new(), [0, 0]);
+        for p in all.iter().filter(|p| p.mesh.is_some() && p.pixel.is_some()) {
+            let is_new = seen.insert((p.mesh, p.pixel));
+            for quad in [false, true].into_iter().filter(|_| is_new) {
+                let recipe = pipelines.shared.recipe(p, quad).unwrap().1;
+                let (now, before) = (recipe.code(&pack, None).unwrap(), recipe.code(&usual, None).unwrap());
+                let (mesh, pixel) = (values::handed_on(&now.0).unwrap(), values::taken(now.1.as_deref().unwrap()).unwrap());
+                assert_eq!(values::misfit(&mesh, &pixel, true), None, "{}", recipe.programs);
+                if now.2 != before.2 {
+                    assert!(values::components(&mesh) < values::components(&values::handed_on(&before.0).unwrap()));
+                    packed[usize::from(quad)] += 1;
+                    pairs.push((p, quad));
+                }
+            }
+        }
+        println!("of {} pairs {packed:?} are packed", seen.len());
+        assert!(packed[0] > 0);
+        let part = std::env::var("LEONIDA_NATIVE_PART").ok().and_then(|p| p.split_once('/')?.1.parse().ok()).unwrap_or(10);
+        // (An odd step: with and without the quad mask by turns.)
+        let some: Vec<(&Pipeline, bool)> = pairs.into_iter().step_by(part | 1).collect();
+        let (began, mut went) = (Instant::now(), Went::default());
+        some.chunks(200).for_each(|some| make(&device, &pack, some, &mut went));
+        went.print(began);
+        assert!(went.failed.is_empty() && went.made as usize == some.len());
     }
 
     /// (c) Some of each kind of the game's pipelines, one of each set of targets and blending, and every pair of programs that is joined.
