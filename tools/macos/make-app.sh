@@ -1,13 +1,14 @@
 #!/bin/bash
-# Makes Mandy.app, for a double click: it asks once where the game is, says in a window what is missing, and starts mandy.sh.
-#   make-app.sh --program <the folder with leonida.exe and native/> [--wine <wine>] [<where>/Mandy.app]     (else target/macos/Mandy.app)
+# Makes Mandy.app, for a double click: the launcher (launcher/src-tauri, built for this Mac), or without one a small script that asks once where the
+# game is, says in a window what is missing, and starts mandy.sh.
+#   make-app.sh --program <the folder with leonida.exe and native/> [--launcher <leonida-launcher>] [--wine <wine>] [<where>/Mandy.app]     (else target/macos/Mandy.app)
 # The app names both and has neither in it, nor anything of Apple's, Microsoft's or the game's: it is for the Mac it was made on. mandy.conf goes before them.
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"; ROOT="$(cd "$HERE/../.." && pwd)"
-program=; wine="$ROOT/target/wine-cx/bin/wine"; app="$ROOT/target/macos/Mandy.app"
+program=; launcher=; wine="$ROOT/target/wine-cx/bin/wine"; app="$ROOT/target/macos/Mandy.app"
 while [ $# -gt 0 ]; do
   case "$1" in
-    --program) program="$2"; shift 2;; --wine) wine="$2"; shift 2;;
+    --program) program="$2"; shift 2;; --launcher) launcher="$2"; shift 2;; --wine) wine="$2"; shift 2;;
     -*) echo "make-app.sh: what is $1?" >&2; exit 2;;
     *) app="${1%/}"; shift;;
   esac
@@ -16,6 +17,7 @@ case "$app" in *.app) ;; *) echo "make-app.sh: $app is no name of an app (…/Ma
 # (What is there goes, and only one of these does.)
 [ ! -e "$app" ] || [ -f "$app/Contents/Resources/made-for" ] || { echo "make-app.sh: $app is there and was not made by this" >&2; exit 2; }
 [ -f "$program/leonida.exe" ] || { echo "make-app.sh: --program names no folder with leonida.exe" >&2; exit 2; }
+[ -z "$launcher" ] || [ -x "$launcher" ] || { echo "make-app.sh: --launcher names no program" >&2; exit 2; }
 version=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$ROOT/launcher/src-tauri/tauri.conf.json" | head -1)
 
 rm -rf "$app"; mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -29,6 +31,10 @@ for s in 16 32 128 256 512; do
 done
 iconutil -c icns "$set" -o "$app/Contents/Resources/Mandy.icns"; rm -r "$(dirname "$set")"
 
+# (The script has no icon of its own in the Dock while it runs, LSUIElement: the game's window has one. The launcher has.)
+[ -n "$launcher" ] && dock= || dock='
+  <key>LSUIElement</key><true/>'
+why="Mandy reads your copy of the game, wherever you keep it."
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -40,11 +46,19 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>LSMinimumSystemVersion</key><string>26.0</string>
-  <key>LSUIElement</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSDocumentsFolderUsageDescription</key><string>$why</string>
+  <key>NSDesktopFolderUsageDescription</key><string>$why</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>$why</string>
+  <key>NSRemovableVolumesUsageDescription</key><string>$why</string>
+  <key>NSNetworkVolumesUsageDescription</key><string>$why</string>$dock
 </dict></plist>
 PLIST
 
-# (No icon of its own in the Dock while it runs, LSUIElement: the game's window has one.)
+if [ -n "$launcher" ]; then
+  cp "$launcher" "$app/Contents/MacOS/Mandy"; chmod +x "$app/Contents/MacOS/Mandy"; rm "$app/Contents/Resources/progress.js"
+  codesign --force --sign - "$app" 2> /dev/null; echo "$app"; exit 0
+fi
 cat > "$app/Contents/MacOS/Mandy" <<'APP'
 #!/bin/bash
 HERE="$(cd "$(dirname "$0")/../Resources" && pwd)"

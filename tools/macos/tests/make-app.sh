@@ -63,4 +63,16 @@ has "$(cat "$A/asked")" "leonida.exe" "what is missing is said in a window"; ok 
 mv "$P/away" "$P/leonida.exe"; start FAKE_EXIT=9
 has "$(cat "$A/asked")" "mandy.log" "a game that ends badly: the window names the log"
 
+# With the launcher: it is what the app runs, and what it has beside it is what it looks for (launcher/src-tauri/src/mac.rs).
+printf 'the launcher' > "$T/leonida-launcher"; chmod +x "$T/leonida-launcher"
+mk --launcher "$T/leonida-launcher" "$T/out/With.app"; ok $? 0 "with the launcher: it is made"
+APP="$T/out/With.app"; of() { /usr/libexec/PlistBuddy -c "Print $1" "$APP/Contents/Info.plist" 2>/dev/null; }
+ok "$(cat "$APP/Contents/MacOS/$(of CFBundleExecutable)")" "the launcher" "it is what runs"; ok "$([ -x "$APP/Contents/MacOS/$(of CFBundleExecutable)" ] && echo runs)" runs "and can"
+ok "$(of LSUIElement)" "" "it has its icon in the Dock"
+ok "$(cmp "$HERE/../mandy.sh" "$APP/Contents/Resources/mandy.sh" && echo same)" same "mandy.sh lies beside it"
+ok "$(cat "$APP/Contents/Resources/made-for")" "$(printf 'MANDY_PROGRAM=%s\nWINE=%s' "$P" "$W/bin/wine")" "with what it was made for"
+has "$(of NSDocumentsFolderUsageDescription)" "game" "what macOS asks for is said why"
+codesign --verify "$APP" 2>/dev/null; ok $? 0 "it is signed, by nobody"
+mk --launcher "$T/none" "$T/out/None.app"; ok "$? $([ -e "$T/out/None.app" ] && echo made)" "2 " "no launcher there: nothing is made"
+
 echo "$n checks, $failed failed"; [ "$failed" = 0 ]
