@@ -213,11 +213,12 @@ fn mirrored_light_is_as_bright_as_the_engine_makes_it() {
     gpu.write_buffer(&scales, 0, &[2f32.to_le_bytes(), 0.5f32.to_le_bytes()].concat());
     // SAFETY: a plain question.
     let at = unsafe { scales.GetGPUVirtualAddress() };
+    let endless = std::cell::Cell::new(energy::BRIGHTEST);
     let run = |light: &dyn Fn(u32, u32) -> u32, scales: u64| {
         fill(&gpu, &samples, DXGI_FORMAT_R11G11B10_FLOAT, 4, light);
         fill(&gpu, &lit, DXGI_FORMAT_R32_UINT, 4, |_, _| 7);
         let own = if scales == 0 { [2f32.to_bits(), 0.5f32.to_bits(), 1] } else { [0; 3] };
-        let words = [1f32.to_bits(), 1f32.to_bits(), 4f32.to_bits(), 0x1688, own[0], own[1], own[2]];
+        let words = [1f32.to_bits(), 1f32.to_bits(), 4f32.to_bits(), 0x1688, own[0], own[1], own[2], endless.get().to_bits()];
         let l = energy::Lit { samples: &samples, rays: &rays, material: (&material, 28), exposure: &exposure, lit: &lit, scales, words };
         gpu.run(|list| energy::record(&gpu.device, list, &l).unwrap());
         let buffer = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, (PITCH * SIZE[1]).into(), D3D12_RESOURCE_FLAG_NONE);
@@ -243,6 +244,20 @@ fn mirrored_light_is_as_bright_as_the_engine_makes_it() {
         assert!(mean > 1.0 && mean < 0.6 * plain, "{mean} of {plain}");
         assert!(bright(spots(8, 8)) < 32.0 && bright(spots(8, 8)) > bright(spots(9, 9)), "{} beside {}", bright(spots(8, 8)), bright(spots(9, 9)));
     }
+    // Light without end is the brightest there is, everywhere and in a single point; what is no number stays black.
+    let (without_end, no_number) = (grey(16), grey(16) | 1 | 1 << 11 | 1 << 22);
+    let all_of_it = run(&|_, _| without_end, at);
+    assert!((2..SIZE[0]).all(|x| (bright(all_of_it(x, 9)) / energy::BRIGHTEST - 1.0).abs() < 0.01), "{}", bright(all_of_it(9, 9)));
+    let spot = |of: u32| {
+        let picture = run(&move |x, y| if (x, y) == (8, 8) { of } else { grey(0) }, at);
+        (bright(picture(8, 8)), bright(picture(9, 9)))
+    };
+    let (point, beside) = spot(without_end);
+    assert!(point > 1.0 && beside > 0.0, "{point} beside {beside}");
+    assert!((spot(grey(15)).0 / point - 1.0).abs() < 0.1, "{} and {point}", spot(grey(15)).0);
+    assert_eq!(spot(no_number).0, 0.0);
+    endless.set(0.0);
+    assert_eq!(spot(without_end).0, 0.0);
     // Scales that are numbers and whose product is none: all of it is the engine's.
     fill(&gpu, &exposure, DXGI_FORMAT_R32_FLOAT, 4, |_, _| f32::MAX.to_bits());
     let none = run(&|_, _| grey(2), at);

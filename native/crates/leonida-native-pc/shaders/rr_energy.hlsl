@@ -16,6 +16,8 @@ cbuffer Constants : register(b0) {
     float in_scale_const;
     float out_scale_const;
     uint scales_const;
+    // What a sample without end becomes: the most the picture holds, or nought.
+    float endless;
 };
 Texture2D<float4> samples : register(t0);
 Texture2D<uint> rays : register(t1);
@@ -140,7 +142,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
             if (inside) {
                 if (traced(rays[uint2(coord)])) {
                     float3 c = samples[uint2(coord)].rgb;
-                    c = select(isfinite(c), max(c, 0.0), 0.0);
+                    // (No number, or less than nothing, is black. Something endlessly bright is not: that was a black point in the brightest reflections.)
+                    c = select(isfinite(c), max(c, 0.0), select(c > 0.0, endless.xxx, 0.0));
                     if (ox == 0u && oy == 0u) {
                         own_rgb = c;
                         tile_has_traced = 1u;
