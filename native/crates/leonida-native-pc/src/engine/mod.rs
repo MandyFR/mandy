@@ -10,7 +10,7 @@ use leonida_native_game::hooks::{Function, Hooks};
 mod audio_cmd_ring;
 pub(crate) mod bones;
 mod buffer_deadline;
-mod bvh_pool;
+pub(crate) mod bvh_pool;
 mod image;
 mod patch_pair;
 mod phone_exposure;

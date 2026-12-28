@@ -1397,6 +1397,10 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
 - From Yotikz (Kosko4578, `760fa01`, GPL-3.0-or-later): what is free in our own heaps is no reason to stream less.
 
+`crates/leonida-native-pc/src/engine/bvh_pool.rs` (`corners`, `size_small`)
+
+- From recompdev/tequila (`f98d88b1`, after Ememas07's `ff6eb5b0`, GPL-3.0-or-later).
+
 `crates/leonida-native-pc/src/render/files_spares.rs`
 
 - From Yotikz (Kosko4578, `0eab4e1`, `spares.rs`, GPL-3.0-or-later).

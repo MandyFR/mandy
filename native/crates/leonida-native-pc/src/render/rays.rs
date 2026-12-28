@@ -914,7 +914,7 @@ impl Rays {
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
              {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built; at most in a frame since the last line: \
              {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted; \
-             the builds work in {} buffers of {} MiB",
+             the builds work in {} buffers of {} MiB{}",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -941,7 +941,8 @@ impl Rays {
             c.counted.swap(0, Relaxed) >> 20,
             n(&c.allowed) >> 20,
             n(&c.benches),
-            n(&c.bench_bytes) >> 20
+            n(&c.bench_bytes) >> 20,
+            crate::engine::bvh_pool::corners_line(),
         )
     }
 }
