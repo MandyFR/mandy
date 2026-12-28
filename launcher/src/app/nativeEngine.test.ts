@@ -48,6 +48,19 @@ describe('the choice of the engine on PLAY', () => {
     expect(screen.queryByTestId('engine-choice')).toBeNull()
   })
 
+  test('is not there where its program was taken after the install, and the page says so', async () => {
+    await start('native-gone')
+    expect(await screen.findByTestId('native-gone')).toHaveTextContent('leonida-native.exe is no longer')
+    expect(screen.queryByTestId('native-left-out')).toBeNull()
+    expect(screen.queryByTestId('engine-choice')).toBeNull()
+  })
+
+  test('is not there while Windows holds one of its files, and the page says what to do', async () => {
+    await start('native-held')
+    expect(await screen.findByTestId('native-held')).toHaveTextContent('restart the launcher')
+    expect(screen.queryByTestId('native-gone')).toBeNull()
+  })
+
   test('is the usual engine first; the native one asks, with what it lacks, its cost and where the saves are', async () => {
     const user = userEvent.setup()
     await start('native-offered')

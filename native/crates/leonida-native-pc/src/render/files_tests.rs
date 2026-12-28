@@ -1022,3 +1022,51 @@ fn zero_host_budget_never_allocates_snapshots() {
     assert_eq!(f.card.snapshot_stats(), (0, 0));
     b.quiet();
 }
+
+/// What a handle had comes out of the books whole, so that nobody lets go of it while they are locked.
+#[test]
+fn a_texture_nothing_names_is_let_go_of_outside_the_books() {
+    let Some(b) = Bench::new() else { return };
+    let f = &b.port;
+    let file = File::new(described(3, 128, 128, 1, 8, 98), 62);
+    let l = Loaded { desc: file.key, memory: file.tiled.as_ptr() as usize, size: file.tiled.len() as u64, row_prefix_len: 64 };
+    let handle = f.hand_out_loaded(&l);
+    f.settle();
+    let mut books = f.books();
+    let tex = books.get(handle).and_then(|r| r.shown.clone()).expect("a texture");
+    assert!(f.unnamed(&mut books, handle).is_none(), "nobody has said anything of it yet");
+    books.get(handle).and_then(|r| r.loaded.as_mut()).expect("a loaded one").told = true;
+    let gone = f.unnamed(&mut books, handle).expect("what it had");
+    assert!(books.get(handle).is_none());
+    drop(books);
+    let held = Arc::strong_count(&tex);
+    drop(gone);
+    assert!(Arc::strong_count(&tex) < held);
+    assert!(f.unnamed(&mut f.books(), handle).is_none());
+    b.quiet();
+}
+
+/// A frame asks for the books only when slots are due to leave.
+#[test]
+fn a_frame_in_which_nothing_leaves_does_without_the_books() {
+    let Some(b) = Bench::new() else { return };
+    let f = &b.port;
+    std::thread::scope(|s| {
+        let books = f.books();
+        let frames = s.spawn(|| (0..100).for_each(|_| f.frame()));
+        let began = Instant::now();
+        while !frames.is_finished() && began.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let free = frames.is_finished();
+        drop(books);
+        assert!(free, "a frame waited for the books");
+    });
+    let mut books = f.books();
+    let now = f.frame.load(Relaxed);
+    books.leaving.add(now, [(1, 1)].into_iter());
+    assert_eq!(f.first_left.load(Relaxed), now);
+    drop(books);
+    (0..FRAMES).for_each(|_| f.frame());
+    assert_eq!(f.first_left.load(Relaxed), u64::MAX, "it left in the frame it was due in");
+}

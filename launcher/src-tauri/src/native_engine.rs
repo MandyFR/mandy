@@ -42,6 +42,10 @@ pub struct NativeEngine {
     there: bool,
     /// The last update went on without them, for one could not be written: an antivirus, as a rule (`updater::LEFT_OUT`).
     left_out: bool,
+    /// It was here, and its program is not any more: an antivirus takes files later, too.
+    gone: bool,
+    /// A newer one could not be put in its place yet: Windows refused a file. The next start tries again.
+    held: bool,
     /// The bytes it made on this PC.
     made: u64,
     /// Where the saves are copied before it has them.
@@ -52,6 +56,8 @@ pub fn look(config: &Config, size: impl Fn(&Path) -> u64) -> NativeEngine {
     NativeEngine {
         there: is_there(&config.paths.leonida_exe),
         left_out: config.paths.leonida_exe.parent().is_some_and(left_out),
+        gone: config.paths.leonida_exe.parent().is_some_and(gone),
+        held: config.paths.leonida_exe.parent().is_some_and(waits),
         made: folder(config).map_or(0, |folder| size(&folder)),
         copies: config.paths.data_dir.join("7952987A").join(COPIES),
     }
@@ -75,8 +81,16 @@ pub fn settle(dir: &Path, log: &dyn Fn(&str)) {
         return;
     }
     let placed = crate::updater::ensure_game_closed(dir).and_then(|()| {
-        let read = |file: &&str| Ok((PathBuf::from(file), fs::read(shipped.join(file))?));
-        crate::replace::replace_all(dir, &FILES.iter().map(read).collect::<anyhow::Result<Vec<_>>>()?, |_, _| {})
+        // (One that lies there already, as after a way back and forth between two versions, is not asked to give way: Windows
+        // may refuse that, while an antivirus or a program still running has it.)
+        let mut files = Vec::new();
+        for file in FILES {
+            let new = fs::read(shipped.join(file))?;
+            if fs::read(dir.join(file)).ok().as_ref() != Some(&new) {
+                files.push((PathBuf::from(file), new));
+            }
+        }
+        if files.is_empty() { Ok(()) } else { crate::replace::replace_all(dir, &files, |_, _| {}) }
     });
     match placed {
         Ok(()) => {
@@ -96,8 +110,13 @@ pub fn settle(dir: &Path, log: &dyn Fn(&str)) {
 /// Not while a newer one waits for its place, nor where the update went on without one: this leonida.exe is not the one the
 /// old one was made with. (On Linux it runs
 /// under Proton, as the usual one does.)
-fn is_there(leonida_exe: &Path) -> bool {
+pub fn is_there(leonida_exe: &Path) -> bool {
     cfg!(any(windows, target_os = "linux")) && leonida_exe.parent().is_some_and(|dir| dir.join(FILES[0]).is_file() && !waits(dir) && !left_out(dir))
+}
+
+/// Its folder is there and the program leonida.exe would run is not, with no update that left it out.
+fn gone(dir: &Path) -> bool {
+    dir.join("native").is_dir() && !dir.join(FILES[0]).is_file() && !waits(dir) && !left_out(dir)
 }
 
 /// The last update left it out (`updater::LEFT_OUT`), or some of its programs went after they were written, as an antivirus
@@ -270,6 +289,36 @@ pub fn log_end(config: &Config, lines: usize) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// After a way back to an older version and forth again the same files lie there: one that Windows would not let go is not
+    /// asked for. One that is another keeps the engine waiting, whole.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_is_held_is_only_in_the_way_of_another() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let write = |name: &str, text: &str| {
+            fs::create_dir_all(at(name).parent().unwrap()).unwrap();
+            fs::write(at(name), text).unwrap();
+        };
+        let come = |text: &str| FILES.iter().for_each(|file| write(&format!("{SHIPPED_IN}/{file}"), text));
+        FILES.iter().for_each(|file| write(file, "same"));
+        write(FILES[0], "older");
+        let held = fs::OpenOptions::new().read(true).share_mode(1).open(at(FILES[2])).unwrap();
+        come("same");
+        settle(dir.path(), &|line| panic!("{line}"));
+        assert!(!waits(dir.path()) && is_there(&at("leonida.exe")));
+        assert_eq!(fs::read(at(FILES[0])).unwrap(), b"same");
+        let said = std::cell::Cell::new(0);
+        come("new");
+        settle(dir.path(), &|_| said.set(said.get() + 1));
+        assert!(said.get() == 1 && waits(dir.path()) && !is_there(&at("leonida.exe")));
+        assert!(FILES.iter().all(|file| fs::read(at(file)).unwrap() == b"same"));
+        drop(held);
+        settle(dir.path(), &|line| panic!("{line}"));
+        assert!(is_there(&at("leonida.exe")) && fs::read(at(FILES[2])).unwrap() == b"new");
+    }
+
     /// As the launcher of 2.2.1 leaves them: the next one puts them in their place, over those of an older version.
     #[test]
     fn what_an_older_launcher_left_goes_to_its_place() {
@@ -310,6 +359,11 @@ mod tests {
         write(&format!("scripts/{}", FILES[3]), "new");
         settled();
         assert!(is_there(&at("leonida.exe")) == cfg!(any(windows, target_os = "linux")) && !left_out(dir.path()));
+        // Its program is taken later: that is told, and not as an update's doing.
+        assert!(!gone(dir.path()));
+        fs::rename(at(FILES[0]), at("taken")).unwrap();
+        assert!(gone(dir.path()) && !left_out(dir.path()) && !is_there(&at("leonida.exe")));
+        fs::rename(at("taken"), at(FILES[0])).unwrap();
         write(crate::updater::LEFT_OUT, "why");
         assert!(!is_there(&at("leonida.exe")));
     }

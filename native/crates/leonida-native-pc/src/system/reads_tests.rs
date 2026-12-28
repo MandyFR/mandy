@@ -323,3 +323,63 @@ fn many_threads_ask_at_once() {
         }
     });
 }
+
+/// While urgent reads keep coming one thread stays free for the next of them; else all of them do what is wanted sometime.
+#[test]
+fn background_reads_leave_a_thread_free_while_urgent_ones_come() {
+    assert_eq!([1, 2, 3, 6].map(|n| background(n, true)), [None, None, Some(2), Some(5)]);
+    assert_eq!(background(6, false), None);
+    let left = Arc::new(Left::default());
+    let one = || std::iter::once(Underway::new(Read { from: Source::Memory(0), stored: 1, packing: Packing::None, to: 0, bytes: 1 }, left.clone()));
+    let lane = |lanes: &mut Lanes| lanes.take().map(|(lane, _)| lane);
+    let mut lanes = Lanes { most: Some(2), ..Default::default() };
+    // Nothing urgent came yet, as while the game loads.
+    (0..12).for_each(|_| lanes.add(SOMETIME, one()));
+    for _ in 0..4 {
+        assert_eq!(lane(&mut lanes), Some(SOMETIME));
+        assert!(lanes.spare());
+    }
+    for urgent in [URGENT, SOON] {
+        for _ in 0..2 {
+            lanes.add(urgent, one());
+            assert!(!lanes.spare());
+            assert_eq!(lane(&mut lanes), Some(urgent));
+            assert_eq!(lane(&mut lanes), None);
+        }
+    }
+    // The helpers come besides.
+    assert_eq!(lanes.next_for_help(1).map(|(lane, _)| lane), Some(SOMETIME));
+    lanes.over(URGENT);
+    assert_eq!((lane(&mut lanes), lanes.sometime), (None, 4));
+    (0..3).for_each(|_| lanes.over(SOMETIME));
+    assert!(lanes.spare());
+    assert_eq!((lane(&mut lanes), lanes.spare(), lane(&mut lanes)), (Some(SOMETIME), false, None));
+    // None of the urgent ones for a while: whoever comes back wakes the one that sleeps.
+    lanes.pressed = Instant::now().checked_sub(Lanes::PRESSED);
+    assert!(lanes.spare());
+    assert_eq!(lane(&mut lanes), Some(SOMETIME));
+}
+
+/// Threads that found nothing they may begin are not forgotten: all that is asked for lands, whatever comes in between.
+#[test]
+fn everything_lands_with_a_thread_kept_free() {
+    let reads: &'static Reads = Box::leak(Box::new(Reads::new(3, None)));
+    assert_eq!(lock(&reads.lanes).most, Some(2));
+    for _ in 0..3 {
+        std::thread::spawn(move || reads.work(false));
+    }
+    let from = vec![7u8; 64 << 10];
+    for round in 0..200 {
+        let mut out = vec![0u8; 24 * from.len()];
+        let left = Arc::new(Left::default());
+        left.add(24);
+        for (n, to) in out.chunks_mut(from.len()).enumerate() {
+            let bytes = from.len() as u32;
+            let read = Read { from: Source::Memory(from.as_ptr() as usize), stored: bytes, packing: Packing::None, to: to.as_mut_ptr() as usize, bytes };
+            let lane = if n % 8 == round % 8 { URGENT } else { SOMETIME };
+            reads.start(lane, vec![Underway::new(read, left.clone())]);
+        }
+        left.wait();
+        assert!(out.iter().all(|&b| b == 7), "round {round}");
+    }
+}

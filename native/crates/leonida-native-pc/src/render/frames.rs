@@ -101,6 +101,11 @@ pub fn world_drawn() -> bool {
     IN_THE_WORLD.load(Relaxed)
 }
 
+/// Somebody is in the world, and no menu stands before it.
+pub(super) fn somebody_plays() -> bool {
+    world_drawn() && !leonida_native_input::paused()
+}
+
 /// A frame begins: its number.
 pub(super) fn begins(_: Duration) -> u64 {
     BEGUN.fetch_add(1, Relaxed) + 1

@@ -288,7 +288,7 @@ impl Pack {
         let code = self.other(hash, stage).unwrap_or_else(|| {
             let code = self.code(entry);
             // (The newer ones are all of the usual form: in the place of a raw one it would be as if nobody had asked for that.)
-            match super::renewed::of(hash, stage, &code).filter(|_| !self.is_raw) {
+            match self.newer(entry, &code).filter(|_| !self.is_raw) {
                 Some(newer) => Code { map: Arc::new(Map::ours(newer)), at: 0, len: newer.len() },
                 None => code,
             }
@@ -296,10 +296,17 @@ impl Pack {
         Ok(Program { code, bindings })
     }
 
+    /// What of ours runs in the place of `code`, which the pack has for `entry`.
+    fn newer(&self, entry: &Entry, code: &[u8]) -> Option<&'static [u8]> {
+        let bindings = &self.map.bytes()[entry.at..entry.at + entry.bindings];
+        super::renewed::of(entry.hash, entry.stage, code).or_else(|| super::shorter::of(entry.hash, entry.stage, bindings, code))
+    }
+
     /// The pack's own code of program `hash`, where `ours` is the newer one that runs in its place.
     pub(super) fn own(&self, hash: u64, stage: Stage, ours: &[u8]) -> Option<Code> {
-        let code = self.code(self.entry((hash, stage, USUAL))?);
-        (super::renewed::of(hash, stage, &code)? == ours && *code != *ours).then_some(code)
+        let entry = self.entry((hash, stage, USUAL))?;
+        let code = self.code(entry);
+        (self.newer(entry, &code)? == ours && *code != *ours).then_some(code)
     }
 
     /// The code of a joined program: of `stage` `Mesh` under a key of [`super::joined`], of `Pixel` or `Quad` under the program's hash.

@@ -153,6 +153,12 @@ unsafe impl Send for Mapped {}
 // SAFETY: as above.
 unsafe impl Sync for Mapped {}
 
+/// `LEONIDA_NATIVE_RENDER_NOTHING_BY_KIND=0`: views of nothing that programs write to are views of a texture or a buffer to read, as they were.
+fn by_kind() -> bool {
+    static IS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS.get_or_init(|| std::env::var("LEONIDA_NATIVE_RENDER_NOTHING_BY_KIND").map_or(true, |v| v.trim() != "0"))
+}
+
 /// A heap by its numbers.
 struct Heap {
     heap: ID3D12DescriptorHeap,
@@ -607,7 +613,28 @@ impl Views {
         RING + block as u32 * BLOCK + n
     }
 
-    /// A slot of ours that shows nothing.
+    /// A slot that shows nothing, for programs that read it as a view of this kind, or write to it. The kind has to be right: what a
+    /// program finds in a view of another is not said in Direct3D.
+    fn nothing(&self, slot: u32, unordered: bool, dimension: u32) {
+        if !unordered || !by_kind() {
+            return self.null(slot, dimension.clamp(1, 10));
+        }
+        self.says(slot, 0, 0, 0, 0);
+        let mut w = [0u32; 10];
+        (w[0], w[1]) = (28, dimension);
+        match dimension {
+            decode::BUFFER => (w[0], w[4], w[8]) = (39, 1, 1),
+            3 | 5 | 8 => w[4] = 1,
+            2 | 4 => {}
+            _ => w[1] = 4,
+        }
+        for h in [&self.plain, &self.seen] {
+            // SAFETY: a view of nothing in our own heap.
+            unsafe { self.device.CreateUnorderedAccessView(None, None, Some(&as_desc::<D3D12_UNORDERED_ACCESS_VIEW_DESC, 10>(&w)), h.at(slot)) };
+        }
+    }
+
+    /// The same for programs that only read it.
     pub(crate) fn null(&self, slot: u32, dimension: u32) {
         self.says(slot, 0, 0, 0, 0);
         let mut w = [0u32; 10];
@@ -721,7 +748,7 @@ impl Views {
     pub(crate) fn buffer(&self, slot: u32, v: &BufferView) -> bool {
         let Some((mut window, mut at)) = self.space.place_of_any(v.address) else {
             self.why_of("a buffer outside the title's space", || format!("slot {slot}: {v:?}"));
-            self.null(slot, decode::BUFFER);
+            self.nothing(slot, v.unordered, decode::BUFFER);
             return false;
         };
         let (format, element, raw) = match v.form {
@@ -738,12 +765,12 @@ impl Views {
         if at % element != 0 {
             self.counts.between.fetch_add(1, Relaxed);
             self.why(&format!("a view of format {} that begins {} bytes behind a texel of its window", format.0, at % element));
-            self.null(slot, decode::BUFFER);
+            self.nothing(slot, v.unordered, decode::BUFFER);
             return false;
         }
         if !raw && self.texels[usize::from(v.unordered)] >> format.0 & 1 == 0 {
             self.why_of("a buffer in a format the card does not have for them", || format!("slot {slot}: {v:?}"));
-            self.null(slot, decode::BUFFER);
+            self.nothing(slot, v.unordered, decode::BUFFER);
             return false;
         }
         let count = u64::from(v.count).min(room / element) as u32;
@@ -1183,7 +1210,7 @@ impl Views {
                         if resource.object != 0 {
                             self.why_of("a view of an object that is gone", || format!("slot {slot}: {:#x} as {desc:?}", resource.object));
                         }
-                        self.null(slot, 4);
+                        self.nothing(slot, unordered, desc.map_or(4, |d| d[1]));
                     }
                 }
             }
@@ -1200,7 +1227,7 @@ impl Views {
                 } else if *unordered {
                     self.turn(slot, None);
                     self.why("a texture shaders write in memory without an object");
-                    self.null(slot, 4);
+                    self.nothing(slot, true, words[1]);
                 } else if address == 0 {
                     self.turn(slot, None);
                     self.counts.empty.fetch_add(1, Relaxed);
@@ -1230,17 +1257,21 @@ impl Views {
     pub(crate) fn became_ours(&self, object: usize, address: u64) -> usize {
         let mut n = 0;
         for shard in &self.shows {
-            let slots: Vec<(u32, Says)> = {
+            let slots: Vec<(u32, u32, Says)> = {
                 let mut shard = shard.lock().unwrap_or_else(|e| e.into_inner());
                 // (Slots that show something else by now are forgotten on the way.)
                 shard.retain(|&slot, s| s.turn.wrapping_sub(self.turns[slot as usize].load(Relaxed)) < 1 << 31);
-                shard.iter().filter(|(_, s)| s.what != 0 && (s.what == object as u64 || s.what == address)).map(|(&slot, s)| (slot, s.says.clone())).collect()
+                shard.iter().filter(|(_, s)| s.what != 0 && (s.what == object as u64 || s.what == address)).map(|(&slot, s)| (slot, s.turn, s.says.clone())).collect()
             };
-            n += slots.len();
-            for (slot, r) in &slots {
+            for (slot, turn, r) in &slots {
                 {
                     let _making = self.places.making(*slot);
+                    // (The engine may have written another view into it since: that one stays.)
+                    if !self.there(*slot, *turn) {
+                        continue;
+                    }
                     self.describe(*slot, r);
+                    n += 1;
                 }
                 self.tell_borrowers(*slot);
             }
@@ -1485,7 +1516,7 @@ impl Views {
                 if why != Why::Empty {
                     self.why(&format!("a buffer view: {why:?}, format {}", words[0]));
                 }
-                self.null(slot, decode::BUFFER);
+                self.nothing(slot, unordered, decode::BUFFER);
             }
         }
     }
@@ -1495,7 +1526,7 @@ impl Views {
         self.counts.ours.fetch_add(1, Relaxed);
         let mut tex = self.textures.fitting(object, shape);
         if tex.is_none() {
-            let nothing = || self.null(slot, words.map_or(4, |w| w[1].clamp(2, 10)));
+            let nothing = || self.nothing(slot, unordered, words.map_or(4, |w| w[1].clamp(2, 10)));
             if !Self::of_ring(slot) {
                 let turn = self.turn(slot, None);
                 nothing();
@@ -1530,7 +1561,7 @@ impl Views {
                     words.map(|w| &w[..6]),
                     tex.map(|t| (t.title, t.format))
                 ));
-                self.null(slot, words.map_or(4, |w| w[1].clamp(2, 10)));
+                self.nothing(slot, unordered, words.map_or(4, |w| w[1].clamp(2, 10)));
             }
         }
     }
@@ -2300,6 +2331,63 @@ mod tests {
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
+    /// What the engine has no object for is a view of nothing, of the kind the programs take it for: they read noughts there, and what they write
+    /// goes nowhere.
+    #[test]
+    fn views_of_nothing_are_of_the_kind_that_was_asked_for() {
+        const READS: &str = "struct Rows { uint4 row[4]; }; RWByteAddressBuffer o : register(u0);
+            [RootSignature(\"RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), UAV(u0)\")] [numthreads(1, 1, 1)] void main() {
+                ByteAddressBuffer bytes = ResourceDescriptorHeap[60]; Texture2D<float4> flat = ResourceDescriptorHeap[61];
+                Texture2DArray<float4> layers = ResourceDescriptorHeap[62]; Texture3D<float4> deep = ResourceDescriptorHeap[63];
+                ConstantBuffer<Rows> rows = ResourceDescriptorHeap[64];
+                RWByteAddressBuffer to = ResourceDescriptorHeap[65]; RWTexture2D<float4> flat_to = ResourceDescriptorHeap[66];
+                RWTexture3D<float4> deep_to = ResourceDescriptorHeap[67]; RWTexture2DArray<float4> layers_to = ResourceDescriptorHeap[68];
+                to.Store(16, 7); flat_to[uint2(1, 1)] = 1; deep_to[uint3(1, 1, 1)] = 1; layers_to[uint3(1, 1, 1)] = 1;
+                o.Store(0, bytes.Load(4)); o.Store(4, asuint(flat.Load(int3(1, 1, 0)).x)); o.Store(8, asuint(layers.Load(int4(1, 1, 0, 0)).x));
+                o.Store(12, asuint(deep.Load(int4(1, 1, 0, 0)).x)); o.Store(16, rows.row[1].y); o.Store(20, rows.row[3].w); o.Store(24, to.Load(16)); }";
+        let (Some(gpu), Some(code)) = (Gpu::get(), crate::render::pipelines::tests::compiled("cs_6_6", READS)) else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let v = Views::new(&gpu.device, space.clone(), textures, tables, Files::new(&gpu.device).expect("the books")).expect("views");
+        let resource = resources::Name { object: 0, turn: 0 };
+        let of = |format: u32, dimension: u32| {
+            let mut d = [0; 10];
+            (d[0], d[1]) = (format, dimension);
+            Some(d)
+        };
+        for (slot, format, dimension) in [(60, 39, 1), (61, 28, 4), (62, 28, 5), (63, 28, 8)] {
+            v.describe(slot, &Says::Shader { resource, desc: of(format, dimension) });
+        }
+        v.describe(64, &NOTHING);
+        for (slot, format, dimension) in [(65, 39, 1), (66, 28, 4), (67, 28, 8), (68, 28, 5)] {
+            v.describe(slot, &Says::Unordered { resource, desc: of(format, dimension) });
+        }
+        let out = 20u64 << 30;
+        space.hold(out, 4096).expect("held");
+        // SAFETY: a program of ours with its own signature; heaps, views and memory that live until the list has run.
+        unsafe {
+            let signature: ID3D12RootSignature = gpu.device.CreateRootSignature(0, &code).expect("a signature");
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(signature.clone())),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            let state: ID3D12PipelineState = gpu.device.CreateComputePipelineState(&desc).expect("a pipeline");
+            gpu.run(|l| {
+                l.SetDescriptorHeaps(&v.heaps());
+                l.SetComputeRootSignature(&signature);
+                l.SetPipelineState(&state);
+                l.SetComputeRootUnorderedAccessView(0, space.va(out));
+                l.Dispatch(1, 1, 1);
+            });
+            let (buffer, at) = space.place(out).expect("memory");
+            assert_eq!(gpu.read_buffer(buffer, at, 28), [0; 28]);
+            gpu.device.GetDeviceRemovedReason().expect("the card is there");
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
     /// A slot whose texture the engine streams shows what there is of it, then what comes, and nothing when the engine has given it up. The card
     /// reads the texels through the slot.
     #[test]
@@ -2438,6 +2526,19 @@ mod tests {
         v.describe(54, &record(at, 1));
         files.settle();
         assert_eq!((often(), reads(54)), (false, row(1)));
+        // It becomes ours while the engine writes another view into a slot that shows it: the engine's stays.
+        let other = brought(2);
+        files.settle();
+        v.describe(55, &record(at, 0));
+        let ours = std::thread::scope(|s| {
+            let making = v.places.making(55);
+            let ours = s.spawn(|| v.became_ours(0, at));
+            std::thread::sleep(Duration::from_millis(50));
+            v.describe(55, &record(other, 2));
+            drop(making);
+            ours.join().expect("he goes on")
+        });
+        assert_eq!((ours, reads(55)), (1, row(2)), "the other slot that showed it, and not this one");
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 

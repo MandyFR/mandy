@@ -15,8 +15,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     config::{self, Config, GAME_EXE},
-    diagnostics, process, runtimes,
+    diagnostics, native_engine, process, runtimes,
     settings::{self, Values},
+    stats::PrepareState,
 };
 
 const VERSION: &str = "0.7.2";
@@ -399,6 +400,38 @@ mod tests {
         assert_eq!(said("LEONIDA_FRAME_GENERATION").unwrap(), "off");
         assert_eq!(said("LEONIDA_MFG_UNLOCKER").unwrap(), "0");
     }
+
+    #[test]
+    fn the_native_engine_is_measured_once_it_has_prepared_itself() {
+        assert!(ensure_native_ready(true, PrepareState::Prepared).is_ok());
+        for (there, state) in [(false, PrepareState::Prepared), (true, PrepareState::NotPrepared), (true, PrepareState::Unknown)] {
+            assert!(ensure_native_ready(there, state).is_err(), "{there} {state:?}");
+        }
+    }
+
+    #[test]
+    fn the_card_is_read_from_either_engines_log() {
+        let temp = tempfile::tempdir().unwrap();
+        let card = |text: &str| {
+            let path = temp.path().join("victory.log");
+            fs::write(&path, text).unwrap();
+            selected_adapter(&path)
+        };
+        assert_eq!(card("gpu            A card (vendor 0x10de)\n").as_deref(), Some("A card (vendor 0x10de)"));
+        assert_eq!(card("native engine  asked for (LEONIDA_NATIVE=1)\nnative: A card, programs for nvidia-32\n").as_deref(), Some("A card"));
+        assert_eq!(card("native: the game begins\n"), None);
+    }
+}
+
+/// The native engine is measured only once it has made what it needs on this PC: VIrage waits a minute and a half for the
+/// game, and what is made takes longer.
+fn ensure_native_ready(there: bool, state: PrepareState) -> Result<()> {
+    ensure!(there, "The native engine's files are not beside leonida.exe. Choose the Classic engine in Settings, or update Mandy");
+    ensure!(
+        state == PrepareState::Prepared,
+        "The native engine has not prepared itself on this PC yet. Start the game with it once, then run the benchmark"
+    );
+    Ok(())
 }
 
 fn selected_adapter(path: &Path) -> Option<String> {
@@ -409,6 +442,8 @@ fn selected_adapter(path: &Path) -> Option<String> {
             line.strip_prefix("gpu            ")
                 .filter(|gpu| gpu.contains("(vendor "))
                 .map(str::to_owned)
+                // (The native engine's own line.)
+                .or_else(|| Some(line.strip_prefix("native: ")?.split_once(", programs for ")?.0.to_owned()))
         })
 }
 
@@ -522,6 +557,10 @@ pub fn run(base: &Path, config: &Config, request: &Request, control: &Control) -
     let root = process::runtime_dir(&core)?;
     let data = config::data_dir(&config.paths.data_dir)?;
     let title_settings = settings::read_optional(&settings::path(&data))?;
+    let native = native_engine::chosen(config);
+    if native {
+        ensure_native_ready(native_engine::is_there(&core), native_engine::state(config))?;
+    }
     let package = install(base)?;
     let track = if matches!(
         request.track.as_str(),
@@ -570,7 +609,7 @@ pub fn run(base: &Path, config: &Config, request: &Request, control: &Control) -
             if config.launch.resolution != "default" && config.launch.resolution != "current" {
                 effective_overrides.insert("resolution".into(), config.launch.resolution.clone());
             }
-            let snapshot =
+            let mut snapshot =
                 settings_for_run(&mut runner, &env, &config, &values, &effective_overrides);
             runner
                 .current_dir(&package)
@@ -579,6 +618,7 @@ pub fn run(base: &Path, config: &Config, request: &Request, control: &Control) -
                 .stderr(File::create(dir.join("runner-errors.log"))?)
                 .env("LEONIDA_LUA", "0")
                 .env("LEONIDA_NO_MODS", "1")
+                .envs(native.then_some((native_engine::SWITCH, "1")))
                 .env_remove("LEONIDA_BENCHMARK_DLL")
                 .env_remove("BENCHMARK_BOOT_FALLBACK")
                 .env_remove("VIRAGE_SCOUT");
@@ -619,6 +659,7 @@ pub fn run(base: &Path, config: &Config, request: &Request, control: &Control) -
                         .arg(format!("--arg={value}"));
                 }
             }
+            snapshot.insert("engine".into(), if native { native_engine::NATIVE } else { "usual" }.into());
             let mut meta = Metadata {
                 batch: batch.clone(),
                 variant,
