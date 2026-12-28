@@ -44,6 +44,23 @@ pub fn choose() {
     }
 }
 
+/// In a process that only prepares shaders and pipelines: `d3d12.dll` is Windows' own, not one a tool put beside the
+/// program. That one would be taken on its first use, in each of a dozen processes: on a player's PC (OptiScaler as
+/// `d3d12.dll`) their memory grew until 32 GB were full, and without it nothing did. The game itself loads it as before.
+/// A library that is loaded already is taken for every later request by its name. Call it behind [`choose`]: Windows reads the
+/// version then. (Under Wine the one beside the program can be the only one that draws: left alone.)
+#[cfg(windows)]
+pub fn windows_own() {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    // SAFETY: plain questions to the loader, by names that end in a nought; the library stays loaded.
+    unsafe {
+        let wine = GetProcAddress(GetModuleHandleW(windows_sys::w!("ntdll.dll")), c"wine_get_version".as_ptr().cast()).is_some();
+        if !wine && LoadLibraryExW(windows_sys::w!("d3d12.dll"), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32).is_null() {
+            eprintln!("Windows' own d3d12.dll: {}", std::io::Error::last_os_error());
+        }
+    }
+}
+
 /// [`choose`]'s version, `off` with `LEONIDA_AGILITY=0`; whether it is that of the runtime in
 /// `D3D12\`.
 fn choose_version(off: bool) -> bool {
@@ -150,6 +167,20 @@ pub static D3D12SDKPath: Path = Path(c".\\D3D12\\".as_ptr().cast());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a later request by the name alone gets is the one in Windows' folder.
+    #[cfg(windows)]
+    #[test]
+    fn a_preparing_process_has_windows_own_direct3d() {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+        windows_own();
+        let mut path = [0u16; 512];
+        // SAFETY: the name ends in a nought, and the buffer is as long as is said.
+        let n = unsafe { GetModuleFileNameW(GetModuleHandleW(windows_sys::w!("d3d12.dll")), path.as_mut_ptr(), path.len() as u32) };
+        let path = std::ffi::OsString::from_wide(&path[..n as usize]).to_string_lossy().to_lowercase();
+        assert!(path.ends_with(r"\system32\d3d12.dll"), "{path}");
+    }
 
     /// A file version `1.<sdk>.2.0` as `VS_FIXEDFILEINFO` holds it.
     fn fixed(major: u32, minor: u32) -> Vec<u8> {

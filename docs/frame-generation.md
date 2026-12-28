@@ -26,6 +26,10 @@ second shown through Streamline at 2x, 32.0 on the own path. The default of each
 | RTX 40/50, Streamline showed nothing at an earlier start (`LEONIDA_SL_GIVE_UP=0`: never kept) | own path, until the driver, Streamline or Mandy changes |
 | RTX 20/30, other cards, Wine, OptiScaler next to `leonida.exe` | as in "What is chosen" below |
 
+A `d3d12.dll` beside `leonida.exe` is loaded by the game alone. The processes that prepare shaders and pipelines take Windows' own
+(`agility::windows_own`): with OptiScaler in each of a dozen of them a PC with 32 GB ran out of memory. Under other names (`dxgi.dll`,
+`version.dll`, ...) Windows loads it into them before any code of ours runs.
+
 The menu's row is on **auto** until it is touched, and auto is written nowhere (`menu_style.ini` has no `fg_backend`
 line); leonida's own path picked there is kept as `fg_backend = own`. An `ngx` in a settings file shared from an older
 version was that version's default and is read as auto.
