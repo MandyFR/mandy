@@ -523,7 +523,7 @@ fn depends(places: &Places) -> Vec<PathBuf> {
     let own = own_list(places);
     // (Named only where it is: nobody without mods looks through everything again for it.)
     let more = Some(places.more()).filter(|more| more.is_file());
-    std::iter::once(places.programs.clone()).chain(more).chain(known(places).into_iter().filter(|list| *list != own)).collect()
+    std::iter::once(places.programs.clone()).chain(more).chain(places.packed()).chain(known(places).into_iter().filter(|list| *list != own)).collect()
 }
 
 /// This PC's own list ([`super::met`]).
@@ -727,7 +727,7 @@ pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String>
     let finished = finished(device, folder(places).as_deref());
     // (Without it nobody knows which of those that are kept AMD's driver has finished: then it is not said that all are.)
     let known_finished = finished.is_some() || card::radeon().is_none();
-    let pack = Pack::open(&places.programs)?.with_others(std::env::var_os("LEONIDA_NATIVE_RENDER_SWAP").map(Into::into)).with_more(&places.more());
+    let pack = Pack::open(&places.programs)?.with_others(std::env::var_os("LEONIDA_NATIVE_RENDER_SWAP").map(Into::into)).with_more(&places.more()).with_packed(places.packed().as_deref());
     pack.read_ahead();
     let pack = Arc::new(pack);
     let broken = known_broken(device, folder(places).as_deref());
