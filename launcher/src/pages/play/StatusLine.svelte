@@ -5,6 +5,7 @@
   import type { RunState } from '../../lib/state/run'
   import { compileSteps, stepProgress } from '../../lib/state/playView'
   import type { PrepareState } from '../../lib/backend/types'
+  import { onMac } from '../../lib/util'
 
   let {
     screen,
@@ -45,7 +46,7 @@
   )
   const reason = $derived(
     screen === 'first-start'
-      ? t(native ? 'play.pre.native_first' : 'play.pre.not_compiled')
+      ? t(!native ? 'play.pre.not_compiled' : onMac() ? 'play.pre.mac_first' : 'play.pre.native_first')
       : screen === 'new-driver'
         ? t('play.pre.new_driver')
         : screen === 'may-compile'

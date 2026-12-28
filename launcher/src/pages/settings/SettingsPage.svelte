@@ -6,6 +6,7 @@
   import { cardName } from '../../lib/settings/rules'
   import { useStores } from '../../lib/state/context'
   import { recommendedProfile } from '../../lib/state/recommended'
+  import { onMac } from '../../lib/util'
   import {
     advancedSections,
     definitionRow,
@@ -73,10 +74,21 @@
     >,
   )
 
+  /** What is for Windows, or for NVIDIA's cards alone. */
+  const NOT_ON_A_MAC: ReadonlySet<string> = new Set([
+    'shortcuts',
+    'nvProfile',
+    'useMfgUnlocker',
+    'mfgDll',
+    'dlssPreset',
+    'dlss_rr',
+    'raw_reflections',
+  ])
   /** The switch of a launcher that has nobody to tell is not there, nor is a row that does nothing for now. */
   const offered = (row: LayoutRow): boolean =>
     (row.id !== 'countPlays' || stores.liveCount) &&
     (row.id !== 'engine' || stores.engine.offered) &&
+    !(onMac() && NOT_ON_A_MAC.has(row.id)) &&
     (row.id !== 'clearNative' || stores.engine.made > 0) &&
     hasPlace(row, ctx)
 

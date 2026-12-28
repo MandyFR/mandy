@@ -2269,6 +2269,7 @@
   "native.unused.title": "Esta partida usa o motor clássico",
   "native.unused.version": "O motor nativo só conhece a versão 1.0.2.1 do jogo.",
   "play.pre.native_first": "Primeiro início: 23 min numa RTX 4070 de notebook, 11 GB livres",
+  "play.pre.mac_first": "Primeiro início: 6 min num M4 Max, 4 GB livres",
   "play.summary.native": "Nativo",
   "settings.clear_cache.size": "Liberar {size}",
   "settings.paths.clearNative.hint": "O que o motor nativo fez para a sua placa. Ele refaz no próximo início.",

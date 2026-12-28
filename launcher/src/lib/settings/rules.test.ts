@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, test } from 'vitest'
 import type { Definition, Hardware, LaunchOptions, Package, Values } from '../backend/types'
 import {
+  hasDlss,
   advancedCacheDir,
   advancedWrongParts,
   applyMfgDefault,
@@ -567,6 +568,14 @@ describe('autoInstallIds (legacy autoInstallRuntimes)', () => {
     const list = [pkg('agility', 'Verified'), pkg('sdl', 'Installed'), pkg('fsr')]
     expect(autoInstallIds(list, gpu('NVIDIA GeForce RTX 3090'))).toEqual(['fsr'])
   })
+})
+
+test("DLSS runs on an RTX, and on a Mac, whose MetalFX goes by that name; nothing else of NVIDIA's does", () => {
+  const card = (gpu: string | null, vendor: number | null = null) => ({ gpu, vendor, series: null })
+  expect(hasDlss(card('NVIDIA GeForce RTX 4070', 0x10de))).toBe(true)
+  expect(hasDlss(card('AMD Radeon RX 9070 XT', 0x1002))).toBe(false)
+  expect(hasDlss(card(null))).toBe(false)
+  expect([hasDlss(card('Apple M4 Max')), isNvidiaOrUnknown(card('Apple M4 Max'))]).toEqual([true, false])
 })
 
 describe('isNvidiaOrUnknown (the one NVIDIA rule: runtime packages, driver profile, upscaling preset)', () => {

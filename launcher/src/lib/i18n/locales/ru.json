@@ -2291,6 +2291,7 @@
   "native.unused.title": "Эта игра идёт на классическом движке",
   "native.unused.version": "Нативный движок знает только версию игры 1.0.2.1.",
   "play.pre.native_first": "Первый запуск: 23 мин на RTX 4070 для ноутбука, 11 ГБ свободно",
+  "play.pre.mac_first": "Первый запуск: 6 мин на M4 Max, 4 ГБ свободно",
   "play.summary.native": "Нативный",
   "settings.clear_cache.size": "Освободить {size}",
   "settings.paths.clearNative.hint": "То, что нативный движок собрал для вашей видеокарты. При следующем запуске он соберёт это снова.",

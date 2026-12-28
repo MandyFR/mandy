@@ -2269,6 +2269,7 @@
   "native.unused.title": "Dieses Spiel läuft mit der klassischen Engine",
   "native.unused.version": "Die native Engine kennt nur Version 1.0.2.1 des Spiels.",
   "play.pre.native_first": "Erster Start: 23 Min. auf einer RTX 4070 Laptop, 11 GB frei",
+  "play.pre.mac_first": "Erster Start: 6 Min. auf einem M4 Max, 4 GB frei",
   "play.summary.native": "Nativ",
   "settings.clear_cache.size": "{size} freigeben",
   "settings.paths.clearNative.hint": "Was die native Engine für Ihre Karte erstellt hat. Beim nächsten Start erstellt sie es neu.",

@@ -270,8 +270,9 @@ function isKnownNonNvidia(hardware: Card | null | undefined): boolean {
   return !isNvidiaOrUnknown(hardware)
 }
 
-/** The card runs DLSS: a GeForce or workstation RTX by its name (no name yet is not known to). */
+/** The card runs DLSS: a GeForce or workstation RTX by its name (no name yet is not known to), and a Mac, whose MetalFX answers to that name (docs/macos.md). */
 export function hasDlss(hardware: Card | null | undefined): boolean {
+  if (/^Apple /.test(hardware?.gpu ?? '')) return true
   return isNvidiaOrUnknown(hardware) && /\brtx\b/i.test(cardName(hardware))
 }
 

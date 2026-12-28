@@ -267,6 +267,8 @@ impl Config {
     #[cfg(target_os = "macos")]
     fn on_a_mac(mut config: Self, first: bool) -> Self {
         config.launch.engine = crate::native_engine::NATIVE.into();
+        // (No Start menu, and an app is where the player put it: nothing to ask about shortcuts.)
+        config.shortcuts_asked = true;
         if first {
             crate::mac::begin_with(&mut config);
         }
@@ -1339,7 +1341,8 @@ mod tests {
     fn shortcuts_asked_is_false_by_default_and_in_an_older_config_and_is_kept() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::initial(dir.path());
-        assert!(!config.shortcuts_asked);
+        // (Nothing is asked on a Mac.)
+        assert_eq!(config.shortcuts_asked, cfg!(target_os = "macos"));
         assert!(!Config::default().shortcuts_asked);
         let older: Config = serde_json::from_str(r#"{"launch": {"console": "series-x"}, "language": "fr"}"#).unwrap();
         assert!(!older.shortcuts_asked);
