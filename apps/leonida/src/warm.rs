@@ -405,6 +405,12 @@ fn drive(
             );
             return Drive::Stop;
         }
+        // It had made others before, whose memory it still held: the one it was at is made by a process of its own first
+        // before anything is said against it. (It may only have been the PC that was short.)
+        if let Some(why) = ended.as_deref().filter(|why| made > 0 && why.starts_with(fallback::GREW)) {
+            say!("a process to make pipelines was ended ({why}); the next one goes on where it was");
+            continue;
+        }
         if retry {
             match after(rest, ended.is_some(), at) {
                 After::Done => break,
@@ -2857,7 +2863,8 @@ fn watch_child(
             weighed = Instant::now();
             if let Some((own, free, commit)) = memory_of(&process).filter(|&(own, free, commit)| runs_away(own, free, commit)) {
                 let gb = |bytes: u64| bytes as f64 / f64::from(1 << 30);
-                break format!("took {:.1} GB of memory ({:.1} GB of RAM and {:.1} GB of commit left)", gb(own), gb(free), gb(commit));
+                let left = format!("{:.1} GB of RAM and {:.1} GB of commit left", gb(free), gb(commit));
+                break format!("{}{:.1} GB of memory ({left})", fallback::GREW, gb(own));
             }
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -3435,6 +3442,31 @@ abc fp=00000000000000aa
         assert_eq!(calls, 5);
         assert_eq!(waits, [2, 4, 8, 16]);
         assert!(blamed.is_empty());
+    }
+
+    /// Ended for its memory after it had made some, a process says nothing against the one it was at: the next begins with
+    /// it, and only one that takes that much for it alone has it noted.
+    #[test]
+    fn a_process_that_grew_blames_a_pipeline_only_when_it_was_its_first() {
+        let grew = format!("{}6.1 GB of memory", fallback::GREW);
+        for retry in [false, true] {
+            let mut runs = vec![(1, Some(grew.clone()), Some(2)), (0, Some(grew.clone()), Some(2)), (1, None, None)].into_iter();
+            let (mut seen, mut blamed) = (Vec::new(), Vec::new());
+            let stop = drive(
+                &[1, 2, 3],
+                retry,
+                &AtomicBool::new(false),
+                |rest| {
+                    seen.push(rest.to_vec());
+                    runs.next().unwrap()
+                },
+                |n, why| blamed.push((n, why.to_owned())),
+                |_| {},
+            );
+            assert_eq!(stop, Drive::Done);
+            assert_eq!(seen, [vec![1, 2, 3], vec![2, 3], vec![3]]);
+            assert_eq!(blamed, [(2, grew.clone())]);
+        }
     }
 
     #[test]
