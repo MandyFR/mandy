@@ -66,7 +66,7 @@ describe('the choice of the engine on PLAY', () => {
     await start('native-offered')
     const choice = await screen.findByTestId('engine-choice')
     const native = within(choice).getByRole('radio', { name: 'Native (experimental)' })
-    expect(within(choice).getByRole('radio', { name: 'Classic' })).toBeChecked()
+    expect(within(choice).getByRole('radio', { name: 'Stable' })).toBeChecked()
     expect(screen.queryByTestId('native-left-out')).toBeNull()
     await user.click(native)
     const box = await screen.findByRole('dialog')
@@ -75,7 +75,7 @@ describe('the choice of the engine on PLAY', () => {
     expect(box).toHaveTextContent('C:\\Example\\Data\\7952987A\\saves-before-native')
     expect(stores.engine.native).toBe(false)
     expect(screen.queryByTestId('native-badge')).toBeNull()
-    await user.click(within(box).getByRole('button', { name: 'Stay on Classic' }))
+    await user.click(within(box).getByRole('button', { name: 'Stay on Stable' }))
     expect(screen.queryByRole('dialog')).toBeNull()
     expect(stores.engine.native).toBe(false)
     await user.click(native)
@@ -97,12 +97,12 @@ describe('a game with the native engine chosen', () => {
     const status = processStatus({ kind: 'play', message: 'Game running', nativeUnused: 'the game is running already' })
     t.emit.status(status)
     t.emit.status({ ...status, message: '@pipelines 3', done: 1, total: 9 })
-    await screen.findByText('This game starts with the classic engine')
+    await screen.findByText('This game starts with the stable engine')
     expect(stores.notices.items.filter((n) => n.key === 'run.native_unused')).toHaveLength(1)
     expect(screen.getByText('The game is running already.')).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Back to Classic' }))
+    await user.click(screen.getByRole('button', { name: 'Back to Stable' }))
     expect(stores.engine.native).toBe(false)
-    expect(screen.queryByText('This game starts with the classic engine')).toBeNull()
+    expect(screen.queryByText('This game starts with the stable engine')).toBeNull()
   })
 
   test('that ended badly is told as the native engine’s', async () => {
@@ -112,7 +112,7 @@ describe('a game with the native engine chosen', () => {
       processStatus({ kind: 'play', active: false, failed: true, reason: 'fail_fast', message: 'x', native: true }),
     )
     await screen.findByText('The native engine crashed')
-    expect(screen.getByRole('button', { name: 'Back to Classic' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Back to Stable' })).toBeInTheDocument()
   })
 })
 
