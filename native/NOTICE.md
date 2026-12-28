@@ -1454,3 +1454,17 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
 - After Suspect 3.0.1 (DKSus17, `eb76851`, GPL-3.0): settings measured in the game and the player's own as the way back; which Intel processors need
   their microcode corrected.
+
+`../crates/leonida-gpu/src/ownedslab.rs` (`Heaps`, `Charge`)
+
+- From LarpCity Neo (`82a95e5` by Assaf112, `9877502` by gamingwithhomie, GPL-3.0-or-later): a heap for small copies made with no lock held, by one
+  thread for all that need it. The heap made ahead is ours.
+
+`../crates/leonida-gpu/src/shadow.rs` (`Merging`), `regions.rs` (`hold_takes`)
+
+- From LarpCity Neo (`12ddf58` by gamingwithhomie and what it builds on, GPL-3.0-or-later).
+
+`../crates/leonida-gpu/src/pipeline/make.rs` (`Queue::drawn`)
+
+- After LarpCity Neo (`76b2070` by Assaf112, `fcdb69d` by gamingwithhomie, GPL-3.0-or-later): three pipelines drawn with before for one of the others;
+  the two lanes are ours.

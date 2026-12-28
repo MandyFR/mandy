@@ -978,11 +978,25 @@ pub(crate) fn taken_spans(at: usize, len: usize) -> Vec<(usize, usize)> {
     OWNED.taken_spans(at, len)
 }
 
+/// Held shared by the merges of copies ([`hold_takes`]), alone by [`take`],
+/// which asks for it before any other lock of this module.
+static TAKES: RwLock<()> = RwLock::new(());
+
+/// While this is held no buffer is taken: [`take`] waits. A merge of a copy
+/// (`crate::shadow`'s `Merging`) holds it from before it asks which buffers
+/// are taken until its bytes are in title memory, so that no buffer the
+/// title makes there meanwhile, with the bytes it begins with, has the card's
+/// older ones put over them. Once a thread, and never around a [`take`].
+pub(crate) fn hold_takes() -> std::sync::RwLockReadGuard<'static, ()> {
+    TAKES.read().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The buffer at `[start, start + len)` of the write-combined heap is the
 /// GPU's from now on (`crate::wcheap`). False, and nothing changes, if any
-/// of it is the GPU's already.
+/// of it is the GPU's already. Waits for the merges under way ([`hold_takes`]).
 pub(crate) fn take(start: usize, len: usize) -> bool {
     let Some(end) = start.checked_add(len).filter(|_| len > 0) else { return false };
+    let _no_merge = TAKES.write().unwrap_or_else(|e| e.into_inner());
     let mut owned = OWNED.write();
     if !owned.insert_taken(start, end) {
         return false;
@@ -1897,6 +1911,27 @@ pub(crate) fn skipped(bytes: usize) {
     SKIPPED[1].fetch_add(bytes as u64, Relaxed);
 }
 
+/// Merges of what the card wrote (`crate::shadow`'s `Merging`) that met taken
+/// buffers and left them alone, and those bytes, since the start.
+pub(crate) static MERGED_AROUND: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A merge of `[at, at + len)` left `bytes` of taken buffers alone
+/// ([`MERGED_AROUND`]); the first said.
+#[cold]
+pub(crate) fn merged_around(at: usize, len: usize, bytes: usize) {
+    MERGED_AROUND[1].fetch_add(bytes as u64, Relaxed);
+    if MERGED_AROUND[0].fetch_add(1, Relaxed) == 0 {
+        tracing::info!(
+            at = format_args!("{at:#x}"),
+            len,
+            bytes,
+            buffers = %taken_met(at, len),
+            "memory the GPU owns: what shaders wrote is put back around the buffers the GPU owns there \
+             (LEONIDA_MERGE_AROUND_TAKEN; said once)"
+        );
+    }
+}
+
 /// A refresh of `[at, at + len)` of the copy of the title buffer `[start,
 /// start + bytes)`, not taken itself, left bytes of taken buffers in it
 /// alone ([`skipped`]): what reads that buffer there gets older bytes, not
@@ -2099,6 +2134,12 @@ pub(crate) fn log(frames: f64) {
                  since the start {} refreshes, {:.2} MB",
                 SKIPPED[0].load(Relaxed),
                 SKIPPED[1].load(Relaxed) as f64 / 1e6,
+            );
+            tracing::debug!(
+                "  memory the GPU owns, merges of what shaders wrote that left taken buffers' bytes alone: \
+                 since the start {} merges, {:.2} MB",
+                MERGED_AROUND[0].load(Relaxed),
+                MERGED_AROUND[1].load(Relaxed) as f64 / 1e6,
             );
         }
     }
