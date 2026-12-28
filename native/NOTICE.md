@@ -92,6 +92,9 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
   contributors (GPL-3.0-or-later), by way of Vodka (`github.com/skuza-oss/vodka` pull request 3916 by challi1337, GPL-3.0-or-later).
 - **Room for every recording job, a thread that waits for its turn at a queue** (`leonida-native-pc` `engine/phase_room.rs`, `engine/queue_put.rs`,
   and `engine/mapped.rs` for their tests): Clancy 2.1 (GPL-3.0-or-later), by way of Hustler AMD (`6c78810`, GPL-3.0-or-later).
+- **When a recording job may go ahead of its turn, and recording threads that are woken late** (`leonida-native-pc` `engine/order.rs`, "What keeps a
+  job from going ahead"; `apps/leonida/src/subrender/wakes.rs`, which it has in as it stands): as in the classic engine, after Vodka by skuza (`github.com/skuza-oss/vodka`,
+  v0.7.6 and v0.9.0) and larp-more-better by cuddlyblanket (`v0.8.1`), GPL-3.0-or-later; `docs/credits.md` has the rest.
 - **One thread at a time for an animated object** (`leonida-native-pc` `engine/bones.rs`): Hustler AMD (its development branch, 27 December 2026, GPL-3.0-or-later).
 - **The memory of a card inside a processor** (`leonida-native-pc` `render/card.rs`, `memory_for`): Hustler AMD (`5378dc8`, GPL-3.0-or-later).
 - **A texture that moves before it is filled** (`leonida-native-pc` `render/files_card.rs`): pyrodonkey's Hustler-AMD, by way of Hustler AMD (`2bc16e9`,
@@ -141,8 +144,12 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
   (`nr/shader.hlsl`, GPL-3.0-or-later). The idle camera kept away by small steps (`leonida-native-pc` `scene/`; `7d9a1480`) was measured by Baphomet's agent.
 - **The lamps' shadows as the lighting reads them** (`shaders/replace/shadow_atlas_byte.hlsli` and the seven programs that include it): the usual engine's own
   (`b1a5a0389`), adapted there from a GPL-3.0-or-later port.
+- **What the driver compiles behind the game, kept aside** (`leonida-native-pc` `render/driver_aside.rs`): after `crates/leonida-gpu/src/driverthreads.rs` of this repository, whose
+  origin is a GPL-3.0-or-later port (`docs/credits.md`).
 - **Memory in reach, work that waits for its rays, and the record of a lost card** (`leonida-native-pc` `system/pieces.rs`, `render/rays.rs`, `structures.rs`, `crash.rs`,
   `space.rs`): LFreitag, by way of Hustler AMD (`425d431`, `8ea6a7d`, GPL-3.0-or-later).
+- **The interface kept apart at 3840x2160** (`leonida-native-pc` `engine/budget.rs`, `render/hdr.rs`, `shaders/screen.hlsl`): that the engine can be told so with room for both, and
+  how it adds its interface to a picture for a screen in HDR, with the place of its white: recompdev's Tequila (`460fd4e9`, `6b501496`, `2b44d19a`, GPL-3.0-or-later).
 
 ## Under other licences
 
@@ -1381,6 +1388,7 @@ threads), `files.rs`, `files_card.rs` (what goes ahead, buffers given back, work
 `crates/leonida-native-pc/shaders/shorter/`, `src/render/shorter.rs`, `src/render/shorter/list.rs`
 
 - The shorter programs are from recompdev/tequila 0.8.0 (`2f7e0130`, GPL-3.0-or-later).
+- `4fb416369fc50b6e`, `764ca63daec9c616` and `meshlets.hlsli` are from COROQ (`a4ce2e71`, `7e7c01b1`, GPL-3.0-or-later), copyright (C) 2026 the Coroq contributors.
 
 Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
@@ -1446,7 +1454,31 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
 - From recompdev/tequila (`f804bb17`, `ca3dfe5e`, GPL-3.0-or-later): generated pictures on a queue that computes, beside the next frame, and
   presented without the window's lock.
+
+`crates/leonida-native-pc/src/render/rings.rs`, `transfer.rs` (`bytes_back`)
+
+- From recompdev/tequila (`252087f5`, GPL-3.0-or-later): the bounds of the particles' emitters in the card's memory, and their way back. The switch,
+  and that a function which is not as expected leaves things as they were, are ours.
+
+`crates/leonida-native-pc/src/engine/jobs.rs` (`by_itself`)
+
+- From Cointoss (`5419661`, GPL-3.0-or-later): workers sleep at once on processors with twelve threads or fewer.
+
 `../crates/leonida-game/src/tune.rs`, `../launcher/src-tauri/src/pcsetup.rs` (`check_microcode`)
 
 - After Suspect 3.0.1 (DKSus17, `eb76851`, GPL-3.0): settings measured in the game and the player's own as the way back; which Intel processors need
   their microcode corrected.
+
+`../crates/leonida-gpu/src/ownedslab.rs` (`Heaps`, `Charge`)
+
+- From LarpCity Neo (`82a95e5` by Assaf112, `9877502` by gamingwithhomie, GPL-3.0-or-later): a heap for small copies made with no lock held, by one
+  thread for all that need it. The heap made ahead is ours.
+
+`../crates/leonida-gpu/src/shadow.rs` (`Merging`), `regions.rs` (`hold_takes`)
+
+- From LarpCity Neo (`12ddf58` by gamingwithhomie and what it builds on, GPL-3.0-or-later).
+
+`../crates/leonida-gpu/src/pipeline/make.rs` (`Queue::drawn`)
+
+- After LarpCity Neo (`76b2070` by Assaf112, `fcdb69d` by gamingwithhomie, GPL-3.0-or-later): three pipelines drawn with before for one of the others;
+  the two lanes are ours.

@@ -113,6 +113,12 @@ struct Look {
 const USUAL: Look = Look { micros: 30, at_once: ALL };
 const ALL: u32 = 64;
 
+/// What the workers do by themselves on a processor with so many threads. There are 13 of them: with twelve threads or fewer those that look on take
+/// the cores from the threads that record, and they sleep at once, as the engine has it.
+fn by_itself(threads: usize) -> Look {
+    if threads > 12 { USUAL } else { Look { micros: 0, at_once: ALL } }
+}
+
 /// So many of them can take turns, and each has so long.
 const MOST: usize = 4;
 const TURN: Duration = Duration::from_secs(10);
@@ -439,7 +445,7 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         if let Some(asked) = &asked {
             tracing::warn!("the engine: LEONIDA_NATIVE_JOB_LOOK={asked} says nothing: microseconds[xworkers], up to {MOST} of them");
         }
-        vec![USUAL]
+        vec![by_itself(std::thread::available_parallelism().map_or(16, |n| n.get()))]
     });
     tracing::info!("the engine: its workers look on before they sleep: {looks:?}");
     let _ = STATE.set(State::new(base, looks));
@@ -454,6 +460,12 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workers_do_not_look_on_where_there_are_few_threads() {
+        assert!([4, 8, 12].iter().all(|&n| by_itself(n).micros == 0));
+        assert_eq!([16, 24].map(by_itself), [USUAL; 2]);
+    }
 
     #[test]
     fn the_calls_go_where_it_says() {

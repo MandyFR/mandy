@@ -1,4 +1,4 @@
-//! `LEONIDA_NATIVE_RENDER_ROWS_ASKED=1`, off unless asked for: the rows of a texture that the card writes are not carried to the title
+//! On unless `LEONIDA_NATIVE_RENDER_ROWS_ASKED=0`: the rows of a texture that the card writes are not carried to the title
 //! ([`super::textures::InPlace`], `docs/PC_RENDER.md`) when the game made it without a view for its processor (its function for a square target).
 //! The targets of its water queries are made that way and read all the same: they stay carried. And should the game ask for the processor's view
 //! of any texture that is left, it is carried again, from this frame's end on and for good. What it reads at once then is what was there before.
@@ -249,10 +249,10 @@ unsafe fn place(base: usize) -> Result<(), String> {
 }
 
 fn wanted(said: Option<&str>) -> bool {
-    said.is_some_and(|v| v.trim() == "1")
+    said.is_none_or(|v| v.trim() != "0")
 }
 
-/// Puts the rule in place, if it is asked for. It never stops the engine: without it everything is carried.
+/// Puts the rule in place, unless it is turned off. It never stops the engine: without it everything is carried.
 ///
 /// # Safety
 /// As [`place`].
@@ -301,7 +301,7 @@ pub(super) mod tests {
 
     #[test]
     fn nothing_is_left_while_it_is_off_or_a_function_is_missing() {
-        assert!(!wanted(None) && !wanted(Some("0")) && wanted(Some(" 1 ")));
+        assert!(wanted(None) && !wanted(Some(" 0 ")) && wanted(Some("1")));
         let mut r = Rule::default();
         r.mark(0x10, 0x1000);
         assert!(!r.leaves(0x10, 1, 64));

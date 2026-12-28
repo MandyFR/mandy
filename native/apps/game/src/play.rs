@@ -41,6 +41,8 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("intel-", "LEONIDA_NATIVE_SHADER_LDS_FENCE", "-fence"),
     ("amd-64-rdna3", "LEONIDA_NATIVE_SHADER_HELPER_AT_ENTRY", "-helper"),
 ];
+/// The same for the packed forms beside it (`render/packed.rs`), which are made for whoever wants them and leave the pack as it is.
+const PACKED_IS: u32 = 1;
 /// In front of what the launcher shows of a start that takes minutes: `@progress <shaders | pipelines> <done> <of so many> <seconds left>`, the one
 /// form it reads. Its own process says so with this variable.
 const PROGRESS: &str = "@progress ";
@@ -66,8 +68,9 @@ struct Folders {
     config: leonida_native_core::Config,
 }
 
-pub fn play(exe: &Path) -> u8 {
-    match begin(exe) {
+/// Plays the game, or makes all that comes before it and nothing more (`only_prepares`).
+pub fn play(exe: &Path, only_prepares: bool) -> u8 {
+    match begin(exe, only_prepares) {
         Ok(ended) => ended,
         Err(why) => {
             println!("{WHY}{why}");
@@ -80,7 +83,7 @@ fn of(path: &Path, e: impl std::fmt::Display) -> String {
     format!("{}: {e}", path.display())
 }
 
-fn begin(exe: &Path) -> Said<u8> {
+fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
     let exe = &std::path::absolute(exe).map_err(|e| of(exe, e))?;
     let at = folders()?;
     let parts = parts(&at.here)?;
@@ -129,13 +132,19 @@ fn begin(exe: &Path) -> Said<u8> {
         let file = at.config.cache_dir.join(Times::FILE);
         make_pack(&parts.maker, game, &at.made, [&card.kind, &off, &made_for], &file, !has_pipelines)?;
     }
+    if render::packed::is_wanted_for(&card.kind)
+        && let Err(why) = make_packed(&parts.maker, game, &at.made, &card.kind, &format!("{made_for} {PACKED_IS}"))
+    {
+        // (Without them everything runs as it did.)
+        println!("native: no programs with 16-bit values two to a dword: {why}");
+    }
     let program = at.made.join(PROGRAM);
     super::make(exe, &program, option_env!("LEONIDA_NATIVE_BUILD_ID").unwrap_or("dev"))?;
     settings(&at.data);
     list(&at.here, &at.made);
     // (Once more: somebody may have played with the other engine meanwhile.)
     keep_saves(&at.data)?;
-    run(&at, &program, game, &format!("{}|{}|{made_for}", parts.maker.display(), game.display()))
+    run(&at, &program, game, &format!("{}|{}|{made_for}", parts.maker.display(), game.display()), only_prepares)
 }
 
 fn folders() -> Said<Folders> {
@@ -304,6 +313,45 @@ fn make_pack(maker: &Path, game: &Path, made: &Path, [kind, off, made_for]: [&st
     Ok(())
 }
 
+/// The packed forms of the mesh programs and of those behind them, beside the pack. Nothing is done where they are there already; a word that they
+/// came to harm (`render/pack.rs`) has them made again.
+fn make_packed(maker: &Path, game: &Path, made: &Path, kind: &str, made_for: &str) -> Said<()> {
+    let of_it = |end: &str| made.join(format!("{}{end}", render::packed::FILE));
+    let (file, note, harmed, new) = (of_it(""), of_it(".from"), of_it(".damaged"), of_it(".part"));
+    let is = |bytes: u64| format!("{made_for} {bytes}");
+    let is_there = || Some(!harmed.exists() && std::fs::read_to_string(&note).ok()?.trim() == is(std::fs::metadata(&file).ok()?.len()));
+    if is_there() == Some(true) {
+        return Ok(());
+    }
+    println!("native: more of the game's shaders are made ready for this card, once (LEONIDA_NATIVE_HALF_PAIRS)");
+    let began = Instant::now();
+    // (What a stopped start left is of no use: it takes a minute or so.)
+    let _ = std::fs::remove_dir_all(of_it(".part.work"));
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1);
+    let mut run = Command::new(maker)
+        .args([game, &new])
+        .args(["--packed", "--threads", &threads.to_string(), "--card", kind])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| of(maker, e))?;
+    if let Some(says) = run.stdout.take() {
+        lines_of(says, |line| writeln!(std::io::stdout(), "{line}"));
+    }
+    let ended = run.wait().map_err(|e| of(maker, e))?;
+    if !ended.success() {
+        return Err(format!("they were not made ready ({ended})"));
+    }
+    for old in [&note, &harmed] {
+        let _ = std::fs::remove_file(old);
+    }
+    std::fs::rename(&new, &file).map_err(|e| of(&file, e))?;
+    let bytes = std::fs::metadata(&file).map_err(|e| of(&file, e))?.len();
+    std::fs::write(&note, is(bytes)).map_err(|e| of(&note, e))?;
+    println!("native: ready in {} s, {} MB", began.elapsed().as_secs(), bytes >> 20);
+    Ok(())
+}
+
 /// The pipelines to compile before play, out of the list shipped beside `leonida.exe` (or beside this program). One that is right already is not
 /// touched. Whatever goes wrong is said, and keeps nobody from playing: what is not listed is compiled when it is first drawn with.
 fn list(here: &Path, made: &Path) {
@@ -331,7 +379,7 @@ fn keep_saves(data: &Path) -> Said<Option<PathBuf>> {
 
 /// Runs the game to its end. An error: it ended before it began. `raw_by`: how the game has the raw forms of some programs made, should the player want
 /// raw reflections (`render/rr/made.rs`).
-fn run(at: &Folders, program: &Path, game: &Path, raw_by: &str) -> Said<u8> {
+fn run(at: &Folders, program: &Path, game: &Path, raw_by: &str, only_prepares: bool) -> Said<u8> {
     let _ = std::fs::create_dir_all(at.log.parent().unwrap_or(&at.made));
     let _ = std::fs::remove_file(&at.log);
     let mut run = Command::new(program);
@@ -342,6 +390,9 @@ fn run(at: &Folders, program: &Path, game: &Path, raw_by: &str) -> Said<u8> {
         ("LEONIDA_NATIVE_DATA_DIR", &at.config.data_dir),
     ]);
     run.env("LEONIDA_NATIVE_RAW_BY", raw_by);
+    if only_prepares {
+        run.env(render::ONLY_PREPARES, "1");
+    }
     if std::env::var_os("LEONIDA_NATIVE_DSTORAGE_CACHE_GB").is_none() {
         // Unpacked textures are kept on the disk to save the processor work: only where there is plenty.
         run.env("LEONIDA_NATIVE_DSTORAGE_CACHE_GB", unpacked(free(&at.made).unwrap_or(0)).to_string());
@@ -380,6 +431,10 @@ fn run(at: &Folders, program: &Path, game: &Path, raw_by: &str) -> Said<u8> {
         if !words.is_empty() {
             println!("native: its last words: {}", words.join(" | "));
         }
+    }
+    if only_prepares && ended.code() == Some(render::NOT_WHOLE as i32) {
+        println!("native: not everything is prepared: {} says why, and the next time goes on there", at.log.display());
+        return Ok(1);
     }
     outcome(ended, &said)
 }
@@ -517,6 +572,28 @@ mod tests {
         assert!(parts(&here).is_err_and(|why| why.contains("D3D12Core.dll")));
         std::fs::write(at.0.join(RUNTIME), b"").unwrap();
         assert!(parts(&here).is_ok_and(|p| p.runtime.is_file()));
+    }
+
+    /// The packed forms are made once for a game, a card and a version, and again when they came to harm; what fails leaves nothing behind that counts.
+    #[test]
+    fn packed_forms_are_made_once() {
+        let at = Scratch::new("packed");
+        let maker = |name: &str, text: &str| {
+            std::fs::write(at.0.join(name), text).unwrap();
+            at.0.join(name)
+        };
+        let (makes, fails) = (maker("makes.cmd", "@echo %3 %6 %7>\"%~2\"\r\n"), maker("fails.cmd", "@exit /b 1\r\n"));
+        let there = || std::fs::read_to_string(at.0.join(render::packed::FILE)).ok();
+        let make = |by: &Path, made_for| make_packed(by, Path::new("game"), &at.0, "nvidia-32", made_for);
+        assert!(make(&fails, "game nvidia-32 3 1").is_err() && there().is_none());
+        make(&makes, "game nvidia-32 3 1").unwrap();
+        assert!(there().is_some_and(|said| said.trim() == "--packed --card nvidia-32"));
+        make(&fails, "game nvidia-32 3 1").expect("they are there");
+        assert!(make(&fails, "game nvidia-32 4 1").is_err() && make(&fails, "game nvidia-32 3 2").is_err());
+        std::fs::write(at.0.join("render.packed.pack.damaged"), b"").unwrap();
+        assert!(make(&fails, "game nvidia-32 3 1").is_err());
+        make(&makes, "game nvidia-32 3 1").unwrap();
+        make(&fails, "game nvidia-32 3 1").expect("and the word is gone");
     }
 
     #[test]

@@ -75,7 +75,7 @@ static ENDED: Mutex<Option<At>> = Mutex::new(None);
 static LAST: Mutex<[Option<(Instant, u64, u64)>; 8]> = Mutex::new([None; 8]);
 
 /// The slow cores of a processor that has two kinds, by their numbers in Windows' first group; none if all are of one kind.
-fn slow_cores() -> u64 {
+pub(super) fn slow_cores() -> u64 {
     static CORES: OnceLock<u64> = OnceLock::new();
     *CORES.get_or_init(|| slow(&cores()))
 }

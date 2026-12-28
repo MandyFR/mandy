@@ -92,6 +92,8 @@ pub struct Menu {
     started: BTreeMap<Item, String>,
     pub(crate) place: Place,
     is_open: bool,
+    /// The console was chosen here since the game began: for the next start.
+    console_chosen: bool,
 }
 
 impl Menu {
@@ -100,7 +102,7 @@ impl Menu {
     pub fn new(folder: &Path, controls: PathBuf, engine: Box<dyn Engine>) -> Menu {
         let (options, picks) = Options::open(folder.join("settings.ini"));
         let style = Style::open(folder.join("menu_style.ini"));
-        let mut menu = Menu { folder: folder.to_owned(), engine, options, style, controls: Controls::open(controls), picks, started: BTreeMap::new(), place: Place::default(), is_open: false };
+        let mut menu = Menu { folder: folder.to_owned(), engine, options, style, controls: Controls::open(controls), picks, started: BTreeMap::new(), place: Place::default(), is_open: false, console_chosen: false };
         menu.speak();
         menu.engine.trainer(menu.on("trainer"));
         menu.engine.size(f32::from(menu.style_of("menu_size", &SIZES, SIZE_DEFAULT)) / 100.0);
@@ -157,6 +159,7 @@ impl Menu {
     }
 
     pub fn keep(&mut self, key: &str, value: Option<&str>) {
+        self.console_chosen |= key == "console";
         if let Err(why) = self.style.set(key, value) {
             tracing::warn!("menu: menu_style.ini: {why}");
         }
@@ -220,7 +223,8 @@ impl Menu {
 
     /// The console's row: 0 the smaller one, 1 the larger, 2 the larger with the PS5 Pro's picture.
     pub(crate) fn console(&self) -> usize {
-        let small = match self.style.get("console") {
+        // (The launcher says the console at every start. What a menu kept before that is no choice of this session's.)
+        let small = match self.style.get("console").filter(|_| self.console_chosen) {
             Some(console) => console == "series-s",
             None => self.engine.small_console(),
         };
@@ -449,6 +453,7 @@ impl Menu {
     }
 
     fn set_style(&mut self, key: &str, to: Option<&str>) {
+        self.console_chosen |= key == "console";
         let done = self.style.set(key, to);
         self.kept_in("menu_style.ini", done);
     }

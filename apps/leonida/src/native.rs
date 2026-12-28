@@ -19,6 +19,9 @@ const GAME: &str = "leonida-native-game.exe";
 /// In front of its one line that says why the game did not begin with it, and the code it ends with then (`native/apps/game/src/play.rs`).
 const WHY: &str = "native: not here: ";
 const CANNOT: i32 = 77;
+/// The words of [`PROGRAM`]: the game is played, or all that it needs before that is made and nothing more.
+const PLAY: &str = "play";
+const PREPARE: &str = "prepare";
 
 /// The folder of the title's saves, under the data folder.
 const TITLE: &str = "7952987A";
@@ -64,16 +67,28 @@ pub(crate) fn play(exe: &Path, asked: &Asked) -> Option<i32> {
     if !leonida_core::switch::on(SWITCH) {
         return None;
     }
-    match run(exe, asked) {
-        Ok(code) => Some(code),
-        Err(why) => {
-            println!("native engine  not used: {why}. The usual engine starts ({SWITCH})");
-            None
-        }
-    }
+    or_why_not(run(exe, asked, PLAY))
 }
 
-fn run(exe: &Path, asked: &Asked) -> Result<i32, String> {
+/// Makes what the other engine needs before a game (its programs and pipelines) if the player asked for it, and starts no game: what the process is to
+/// end with then. `None`: what this engine needs is to be made, for it is the one that would play.
+pub(crate) fn prepare(exe: &Path) -> Option<i32> {
+    if !leonida_core::switch::on(SWITCH) {
+        return None;
+    }
+    or_why_not(run(exe, &Asked { series_s: None, stream_budget: None, card_budget: None, title_args: &[] }, PREPARE))
+}
+
+fn or_why_not(ended: Result<i32, String>) -> Option<i32> {
+    ended.inspect_err(|why| println!("native engine  not used: {why}. The usual engine starts ({SWITCH})")).ok()
+}
+
+/// This process and those it starts are the usual engine's.
+pub(crate) fn not_asked_of(child: &mut Command) {
+    child.env_remove(SWITCH);
+}
+
+fn run(exe: &Path, asked: &Asked, what: &str) -> Result<i32, String> {
     let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned())).ok_or("this program does not know where it is")?;
     let folder = std::env::var_os(FOLDER).filter(|v| !v.is_empty()).map_or_else(|| beside.join("native"), PathBuf::from);
     let program = folder.join(PROGRAM);
@@ -83,7 +98,7 @@ fn run(exe: &Path, asked: &Asked) -> Result<i32, String> {
     let config = Config::load().map_err(|e| format!("{e:#}"))?;
     let mut other = Command::new(&program);
     other
-        .arg("play")
+        .arg(what)
         .arg(exe)
         .env("LEONIDA_NATIVE_CACHE_DIR", config.cache_dir.join("native"))
         .env("LEONIDA_NATIVE_DATA_DIR", &config.data_dir)

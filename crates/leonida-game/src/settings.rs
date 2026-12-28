@@ -207,7 +207,8 @@ pub enum Target {
     /// nothing and the menu keeps no key from the title; the Lua mods run
     /// either way.
     Trainer,
-    /// The Ultimate Edition's add-on answered as owned (`leonida_hle` `modules/xstore.rs`): 0 not owned, 1 owned.
+    /// The Ultimate Edition's add-on and the Vintage Vice City Pack answered as owned (`leonida_hle` `modules/xstore.rs`): 0 not owned,
+    /// 1 owned.
     UltimateEdition,
     /// Display language for the layer's menu, overlay and advisor
     /// (`leonida_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
@@ -1622,8 +1623,8 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "ultimate_edition",
         page: Page::Picture,
-        label: "Ultimate Edition",
-        about: "For owners of the Ultimate Edition or its upgrade: the game is told that you own it, and gives you its content as the story reaches it. Off by default: without the store nothing here can tell which edition is yours. No other add-on is touched. Takes effect at the next start.",
+        label: "Ultimate Edition & Vintage Vice City Pack",
+        about: "For owners of the Ultimate Edition (or its upgrade) and the Vintage Vice City Pack: the game is told that you own both, and gives you their content as the story reaches it. Off by default: without the store nothing here can tell what is yours. No other add-on is touched. Takes effect at the next start.",
         target: Target::UltimateEdition,
         choices: SWITCH,
         when: When::Start("the game asks which add-ons are owned while it starts"),

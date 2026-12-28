@@ -92,6 +92,17 @@
 //! zeros. The range of a copy placed again is zeroed or written whole, its tail
 //! with it, as on 64 KiB.
 //!
+//! **Who waits for a heap** (`LEONIDA_SLAB_MAKE_APART`, on by default; `0`: as
+//! before). Making a heap is a call into the driver and the kernel, and was made
+//! under the lock every placement of its set takes: each thread that wanted any
+//! copy of the set waited for it. Now one thread makes it with that lock let go
+//! ([`Heaps`]): a smaller copy still goes in the last heap's end or in a free range
+//! meanwhile, and only those that need the new heap wait, and share it.
+//! And the last heap nearly full ([`AHEAD`]), the next one is made on a thread of
+//! its own (`LEONIDA_SLAB_HEAP_AHEAD`, on by default; `0`: made by the thread that
+//! needs it), one at a time, within the same limit, and in the card's memory only
+//! while the card has room.
+//!
 //! **Counts** ([`counts_line`], on the `zoom stalls` line): per set, the
 //! copies placed in a fresh range, placed again, and left to commit, and
 //! the refusals by reason: past [`LARGEST`], at the limit of [`may_grow`],
@@ -122,6 +133,8 @@ const ALIGN: u64 = 1 << 16;
 const FINE: u64 = 4 << 10;
 /// The zeros kept behind a copy's last byte on [`FINE`] (the module's notes).
 const TAIL: u64 = 4 << 10;
+/// The room left in the last heap from which on the next is made ahead ([`Heaps::ahead`]).
+const AHEAD: u64 = 4 << 20;
 /// Where the first range of a heap begins with [`Fine::Lines`]: from there on every one
 /// has a line for its buffer ([`seat`]).
 const FIRST_LINE: u64 = 2 * ALIGN;
@@ -382,6 +395,18 @@ impl<H: 'static> Book<H> {
         self.largest.fetch_max(bytes, Relaxed);
     }
 
+    /// Whether a free range of at least `bytes` is there.
+    fn has_room(&self, bytes: u64) -> bool {
+        if self.largest.load(Relaxed) < bytes {
+            return false;
+        }
+        // (Not lowered when the largest range is taken: looked at again here.)
+        let free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        let largest = free.values().copied().max().unwrap_or(0);
+        self.largest.store(largest, Relaxed);
+        largest >= bytes
+    }
+
     /// The offset of a free range of at least `bytes` (the first such by
     /// offset), cut from the free ranges.
     fn take(&self, bytes: u64) -> Option<u64> {
@@ -562,6 +587,10 @@ struct Slabs<H: 'static> {
     /// How its copies lie: [`on_card`], or [`Layout::WIDE`] always.
     layout: fn() -> Layout,
     now: Option<Now<H>>,
+    /// The heap made ahead, placed in once `now` is full.
+    spare: Option<Arc<Book<H>>>,
+    /// The one after `now` was asked for (once a heap, whatever came of it).
+    asked: bool,
     /// Where ranges of copies let go go, for a set whose ranges may be
     /// placed again; `None` for the others.
     defer: Option<Defer<H>>,
@@ -575,6 +604,8 @@ impl<H: Clone + 'static> Slabs<H> {
             counts,
             layout,
             now: None,
+            spare: None,
+            asked: false,
             defer,
             books: Vec::new(),
         }
@@ -604,56 +635,205 @@ impl<H: Clone + 'static> Slabs<H> {
         search: bool,
         make: impl FnOnce() -> Option<H>,
     ) -> Result<Spot<H>, Refusal> {
-        if size == 0 || size > LARGEST {
-            return Err(Refusal::Size);
+        if let Some(spot) = self.find(size, reuse, search)? {
+            return Ok(spot);
         }
-        let layout = (self.layout)();
-        let bytes = size.next_multiple_of(layout.align);
-        // A copy's place at `at` of `book`'s heap.
-        let spot = |book: Arc<Book<H>>, at: u64, again: bool| {
-            let (line, lead) = layout.seat(at);
-            let heap = book.heap.clone();
-            Spot { heap, at: line, placed: Placed { book, at, bytes, again, handed: false, lead }, again }
-        };
         let counts = self.counts;
-        if let Some(n) = self.now.as_mut()
-            && let Some((at, end)) = fit(n.next, bytes, layout.align)
-        {
-            n.next = end;
-            counts.live.fetch_add(bytes, Relaxed);
-            return Ok(spot(n.book.clone(), at, false));
-        }
-        let reuse = reuse && self.defer.is_some();
-        if reuse && search {
-            self.books.retain(|b| b.strong_count() > 0);
-            for book in self.books.iter().filter_map(Weak::upgrade) {
-                if let Some(at) = book.take(bytes) {
-                    counts.live.fetch_add(bytes, Relaxed);
-                    return Ok(spot(book, at, true));
-                }
-            }
-        }
         // The last heap is let go here: the copies in it hold it.
         self.now = None;
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), self.bytes(size)) {
             return Err(Refusal::Limit);
         }
         let heap = make().ok_or(Refusal::Host)?;
-        counts.kept.fetch_add(HEAP, Relaxed);
+        self.grown(heap, Charge::of(counts), size, reuse).0
+    }
+
+    /// What a copy of `size` bytes takes of a heap.
+    fn bytes(&self, size: u64) -> u64 {
+        size.next_multiple_of((self.layout)().align)
+    }
+
+    /// The copy's place at `at` of `book`'s heap, counted alive.
+    fn spot(&self, book: Arc<Book<H>>, at: u64, bytes: u64, again: bool) -> Spot<H> {
+        self.counts.live.fetch_add(bytes, Relaxed);
+        let (line, lead) = (self.layout)().seat(at);
+        let heap = book.heap.clone();
+        Spot { heap, at: line, placed: Placed { book, at, bytes, again, handed: false, lead }, again }
+    }
+
+    /// [`Slabs::place_with`] in the heaps there are: `None` where one is to be made.
+    fn find(&mut self, size: u64, reuse: bool, search: bool) -> Result<Option<Spot<H>>, Refusal> {
+        if size == 0 || size > LARGEST {
+            return Err(Refusal::Size);
+        }
+        let (align, bytes) = ((self.layout)().align, self.bytes(size));
+        if let Some(n) = self.now.as_mut()
+            && let Some((at, end)) = fit(n.next, bytes, align)
+        {
+            n.next = end;
+            let book = n.book.clone();
+            return Ok(Some(self.spot(book, at, bytes, false)));
+        }
+        if reuse && search && self.defer.is_some() {
+            self.books.retain(|b| b.strong_count() > 0);
+            let found = self.books.iter().filter_map(Weak::upgrade).find_map(|book| book.take(bytes).map(|at| (book, at)));
+            if let Some((book, at)) = found {
+                return Ok(Some(self.spot(book, at, bytes, true)));
+            }
+        }
+        match self.spare.take() {
+            Some(book) => self.begin(book, bytes).0.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Room for one more heap in the limit, for a copy that takes `bytes`: counted as kept from here on, so
+    /// that no other is made on the same room, until the heap is there or the [`Charge`] is dropped. The last
+    /// heap stays the one placed in till then; one that no copy is left in goes where the limit asks for it.
+    fn reserve(&mut self, bytes: u64) -> Result<Charge, Refusal> {
+        let counts = self.counts;
+        let room = || may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes);
+        if !room() {
+            self.now.take_if(|n| Arc::strong_count(&n.book) == 1);
+            if !room() {
+                return Err(Refusal::Limit);
+            }
+        }
+        Ok(Charge::of(counts))
+    }
+
+    /// The books of a heap just made.
+    fn booked(&mut self, heap: H, charge: Charge, reuse: bool) -> Arc<Book<H>> {
+        let defer = self.defer.filter(|_| reuse);
         let book = Arc::new(Book {
-            counts,
+            counts: charge.kept(),
             heap,
-            defer: if reuse { self.defer } else { None },
+            defer,
             free: Mutex::new(BTreeMap::new()),
             largest: AtomicU64::new(0),
         });
-        if reuse {
+        if defer.is_some() {
             self.books.push(Arc::downgrade(&book));
         }
-        let (at, end) = fit(layout.first, bytes, layout.align).ok_or(Refusal::Size)?;
-        counts.live.fetch_add(bytes, Relaxed);
-        self.now = Some(Now { next: end, book: book.clone() });
-        Ok(spot(book, at, false))
+        book
+    }
+
+    /// The heap just made is the one placed in from now on, first by the copy of `size` bytes it was made for. With
+    /// the last one: to be dropped with no lock held, as its heap may go with it.
+    fn grown(&mut self, heap: H, charge: Charge, size: u64, reuse: bool) -> (Result<Spot<H>, Refusal>, Option<Now<H>>) {
+        let bytes = self.bytes(size);
+        let book = self.booked(heap, charge, reuse);
+        self.begin(book, bytes)
+    }
+
+    fn begin(&mut self, book: Arc<Book<H>>, bytes: u64) -> (Result<Spot<H>, Refusal>, Option<Now<H>>) {
+        let layout = (self.layout)();
+        let Some((at, end)) = fit(layout.first, bytes, layout.align) else {
+            return (Err(Refusal::Size), None);
+        };
+        self.asked = false;
+        let last = self.now.replace(Now { next: end, book: book.clone() });
+        (Ok(self.spot(book, at, bytes, false)), last)
+    }
+
+    /// Whether the next heap is to be made ahead now: the last one is nearly full, and no heap has a hole left for
+    /// the largest copy (one would be made that nothing is placed in for long). Said once a heap.
+    fn wants_next(&mut self) -> bool {
+        let wants = !self.asked
+            && self.spare.is_none()
+            && self.now.as_ref().is_some_and(|n| HEAP - n.next < AHEAD)
+            && self.books.iter().filter_map(Weak::upgrade).all(|book| !book.has_room(LARGEST));
+        self.asked |= wants;
+        wants
+    }
+}
+
+/// A heap's share of `Counts::kept` before it has a [`Book`]: given back if it never gets one.
+struct Charge(&'static Counts);
+
+impl Charge {
+    fn of(counts: &'static Counts) -> Charge {
+        counts.kept.fetch_add(HEAP, Relaxed);
+        Charge(counts)
+    }
+
+    /// The share is the book's now.
+    fn kept(self) -> &'static Counts {
+        std::mem::ManuallyDrop::new(self).0
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.0.kept.fetch_sub(HEAP, Relaxed);
+    }
+}
+
+/// A set's heaps, placed in by many threads (the module's notes, "Who waits for a heap"; origin: NOTICE.md).
+struct Heaps<H: 'static> {
+    slabs: Mutex<Slabs<H>>,
+    /// Held by the one thread that makes a heap of the set. Never asked for with `slabs` held.
+    growth: Mutex<()>,
+}
+
+impl<H: Clone + 'static> Heaps<H> {
+    const fn new(counts: &'static Counts, layout: fn() -> Layout, defer: Option<Defer<H>>) -> Self {
+        Heaps { slabs: Mutex::new(Slabs::new(counts, layout, defer)), growth: Mutex::new(()) }
+    }
+
+    fn slabs(&self) -> std::sync::MutexGuard<'_, Slabs<H>> {
+        self.slabs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// [`Slabs::place_with`]; `apart`: with the set's lock let go while `make` makes a heap.
+    fn place(
+        &self,
+        size: u64,
+        reuse: bool,
+        search: bool,
+        apart: bool,
+        make: impl FnOnce() -> Option<H>,
+    ) -> Result<Spot<H>, Refusal> {
+        if !apart {
+            return self.slabs().place_with(size, reuse, search, make);
+        }
+        let found = self.slabs().find(size, reuse, search)?;
+        if let Some(spot) = found {
+            return Ok(spot);
+        }
+        let _growing = self.growth.lock().unwrap_or_else(|e| e.into_inner());
+        let charge = {
+            let mut slabs = self.slabs();
+            // Another thread's heap, made while this one waited.
+            if let Some(spot) = slabs.find(size, reuse, search)? {
+                return Ok(spot);
+            }
+            let bytes = slabs.bytes(size);
+            slabs.reserve(bytes)?
+        };
+        let heap = make().ok_or(Refusal::Host)?;
+        let (spot, last) = self.slabs().grown(heap, charge, size, reuse);
+        drop(last);
+        spot
+    }
+
+    /// Makes the heap after the one placed in now, if it is still wanted and within the limit.
+    fn ahead(&self, reuse: bool, make: impl FnOnce() -> Option<H>) {
+        let _growing = self.growth.lock().unwrap_or_else(|e| e.into_inner());
+        let charge = {
+            let mut slabs = self.slabs();
+            // (Not asked any more: another thread made one, its copies too large for the last heap's end.)
+            if slabs.spare.is_some() || !slabs.asked {
+                return;
+            }
+            let bytes = slabs.bytes(1);
+            let Ok(charge) = slabs.reserve(bytes) else { return };
+            charge
+        };
+        let Some(heap) = make() else { return };
+        let mut slabs = self.slabs();
+        let book = slabs.booked(heap, charge, reuse);
+        slabs.spare = Some(book);
     }
 }
 
@@ -783,7 +963,7 @@ fn attach_with<H: 'static>(
     }
 }
 
-static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&COUNTS, on_card, None));
+static SLABS: Heaps<ID3D12Heap> = Heaps::new(&COUNTS, on_card, None);
 
 /// The heaps of `LEONIDA_SHADOW_SLABS` (`crate::perf_flags::shadow_slabs`),
 /// each set with its own counts so that one kind of memory never holds the
@@ -799,8 +979,8 @@ static SHARED_COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
 };
-static CARD: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&CARD_COUNTS, on_card, Some(retire_freed)));
-static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&SHARED_COUNTS, || Layout::WIDE, Some(retire_freed)));
+static CARD: Heaps<ID3D12Heap> = Heaps::new(&CARD_COUNTS, on_card, Some(retire_freed));
+static SHARED: Heaps<ID3D12Heap> = Heaps::new(&SHARED_COUNTS, || Layout::WIDE, Some(retire_freed));
 
 /// The heaps of the copies written in place (`LEONIDA_HOSTCOPY_INPLACE`,
 /// [`mapped_copy`]): card memory the CPU maps, with counts of their own.
@@ -808,7 +988,7 @@ static MAPPED_COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
 };
-static MAPPED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&MAPPED_COUNTS, on_card, Some(retire_freed)));
+static MAPPED: Heaps<ID3D12Heap> = Heaps::new(&MAPPED_COUNTS, on_card, Some(retire_freed));
 
 /// Of the mapped set: the bytes of the ranges placed and not yet back in
 /// their heaps (copies alive, and ranges waiting for the card to be done
@@ -830,6 +1010,49 @@ enum Set {
     /// Copies in card memory the CPU maps, written in place
     /// (`LEONIDA_HOSTCOPY_INPLACE`, with `LEONIDA_SHADOW_SLABS`).
     Mapped,
+}
+
+impl Set {
+    fn heaps(self) -> &'static Heaps<ID3D12Heap> {
+        match self {
+            Set::Owned => &SLABS,
+            Set::Card => &CARD,
+            Set::Shared => &SHARED,
+            Set::Mapped => &MAPPED,
+        }
+    }
+}
+
+/// [`Heaps::place`] in the heaps of `set`, by the switches; the heap after the last asked for in time.
+fn place_in(set: Set, size: u64, reuse: bool, search: bool) -> Result<Spot<ID3D12Heap>, Refusal> {
+    let apart = crate::perf_flags::slab_make_apart();
+    let spot = set.heaps().place(size, reuse, search, apart, || make(set));
+    if apart
+        && crate::perf_flags::slab_heap_ahead()
+        && set.heaps().slabs().wants_next()
+        && (set == Set::Shared || crate::cardmem::has_room())
+    {
+        ask_ahead(set);
+    }
+    spot
+}
+
+/// Has the next heap of `set` made on the thread that makes them ahead. Without one (it could not be started)
+/// the thread that needs the heap makes it.
+fn ask_ahead(set: Set) {
+    static ASKS: OnceLock<Option<std::sync::mpsc::Sender<Set>>> = OnceLock::new();
+    let asks = ASKS.get_or_init(|| {
+        let (asks, sets) = std::sync::mpsc::channel::<Set>();
+        let work = move || {
+            for set in sets {
+                set.heaps().ahead(crate::perf_flags::shadow_slab_reuse(), || make(set));
+            }
+        };
+        std::thread::Builder::new().name("leonida-copy-heaps".into()).spawn(work).ok().map(|_| asks)
+    });
+    if let Some(asks) = asks {
+        let _ = asks.send(set);
+    }
 }
 
 /// Per set (`Set as usize`): copies placed in a fresh range, placed again,
@@ -884,10 +1107,7 @@ pub(crate) fn counts_line() -> String {
 /// `size` bytes behind the place's lead ([`Placed::lead`]), and the place to keep with
 /// the copy; `None` for a copy to commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    let spot = SLABS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .place_with(size, false, false, || make(Set::Owned));
+    let spot = place_in(Set::Owned, size, false, false);
     tally(Set::Owned, spot.as_ref().map(|s| s.again).map_err(|&r| r));
     spot.ok().map(|s| (s.heap, s.at, s.placed))
 }
@@ -916,10 +1136,7 @@ pub(crate) fn card_copy(size: u64, reuse: bool) -> Option<(windows::Win32::Graph
     // The switch goes with every heap made; `reuse` only says whether this
     // copy may take a range placed before.
     let on = crate::perf_flags::shadow_slab_reuse();
-    let spot = CARD
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .place_with(size, on, reuse, || make(Set::Card));
+    let spot = place_in(Set::Card, size, on, reuse);
     let Spot { heap, at, mut placed, again } = match spot {
         Ok(spot) => spot,
         Err(r) => {
@@ -957,10 +1174,7 @@ pub(crate) fn shared_copy(size: u64) -> Option<(windows::Win32::Graphics::Direct
         return None;
     }
     let on = crate::perf_flags::shadow_slab_reuse();
-    let spot = SHARED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .place_with(size, on, on, || make(Set::Shared));
+    let spot = place_in(Set::Shared, size, on, on);
     let Spot { heap, at, mut placed, again } = match spot {
         Ok(spot) => spot,
         Err(r) => {
@@ -1021,10 +1235,7 @@ pub(crate) fn mapped_copy(
         return None;
     }
     let on = crate::perf_flags::shadow_slab_reuse();
-    let spot = MAPPED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .place_with(size, on, reuse, || make(Set::Mapped));
+    let spot = place_in(Set::Mapped, size, on, reuse);
     let Spot { heap, at, mut placed, again } = match spot {
         Ok(spot) => spot,
         Err(r) => {
@@ -1158,7 +1369,8 @@ fn make(set: Set) -> Option<ID3D12Heap> {
     tracing::debug!(
         ?set,
         live_mb = counts.live.load(Relaxed) >> 20,
-        kept_mb = (counts.kept.load(Relaxed) + HEAP) >> 20,
+        // (With this one: counted before it was made, but under the set's lock.)
+        kept_mb = (counts.kept.load(Relaxed) + if crate::perf_flags::slab_make_apart() { 0 } else { HEAP }) >> 20,
         "host copies: a heap made for copies"
     );
     Some(heap)
@@ -1396,6 +1608,28 @@ mod tests {
         );
     }
 
+    /// Measured: what making a heap of each kind takes the thread that makes it.
+    #[test]
+    #[ignore = "GPU: needs a D3D12 device, a measure; run only when no game is running"]
+    fn measure_the_making_of_a_heap() {
+        let _one = crate::cardwrite::tests::one_device_test();
+        crate::host::host().expect("a D3D12 device");
+        for set in [Set::Owned, Set::Card, Set::Shared, Set::Mapped] {
+            let mut held = Vec::new();
+            let mut took: Vec<_> = (0..24)
+                .map_while(|_| {
+                    let began = std::time::Instant::now();
+                    held.push(make(set)?);
+                    Some(began.elapsed())
+                })
+                .collect();
+            took.sort();
+            if let (Some(mid), Some(most)) = (took.get(took.len() / 2), took.last()) {
+                println!("{set:?}: {} heaps, half within {mid:?}, the longest {most:?}", took.len());
+            }
+        }
+    }
+
     /// Copies on 4 KiB in one heap of card memory the CPU maps, both ways: the card reads each
     /// copy's own bytes and zeros behind them, none of a neighbour's, and writes none.
     #[test]
@@ -1530,13 +1764,249 @@ mod tests {
     /// never.
     #[test]
     fn card_and_shared_copies_are_placed_again_owned_ones_never() {
-        let lock = |m: &'static Mutex<Slabs<ID3D12Heap>>| m.lock().unwrap_or_else(|e| e.into_inner()).defer.is_some();
+        let lock = |m: &'static Heaps<ID3D12Heap>| m.slabs().defer.is_some();
         assert!(lock(&CARD));
         assert!(lock(&SHARED));
         // The mapped set too (`LEONIDA_HOSTCOPY_INPLACE`): without it every
         // range let go would be lost to its heap.
         assert!(lock(&MAPPED));
         assert!(!lock(&SLABS));
+    }
+
+    fn heaps(c: &'static Counts, defer: Option<Defer<u32>>) -> Heaps<u32> {
+        Heaps::new(c, || Layout::WIDE, defer)
+    }
+
+    /// One thread, copies of all sizes that come and go: with the heaps made apart every copy goes where it went
+    /// with them made under the lock, up to the first left to commit at the limit, and no more are.
+    #[test]
+    fn made_apart_every_copy_goes_where_it_went() {
+        for (reuse, owned) in [(true, false), (false, false), (false, true)] {
+            let run = |apart: bool| {
+                let (c, mut seed, mut made) = (counts(), 0x2545_f491_4f6c_dd1du64, 0);
+                let heaps = heaps(c, (!owned).then_some(defer as Defer<u32>));
+                let mut alive: BTreeMap<u32, Vec<Placed<u32>>> = BTreeMap::new();
+                let mut went = Vec::new();
+                for n in 0..20_000u32 {
+                    alive.remove(&n);
+                    if n % 64 == 0 {
+                        finish();
+                    }
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let spot = heaps.place(1 + seed % LARGEST, reuse, reuse, apart, || {
+                        made += 1;
+                        Some(made)
+                    });
+                    went.push(spot.as_ref().map(|s| (s.heap, s.at, s.again)).map_err(|&r| r));
+                    if let Ok(spot) = spot {
+                        // One in 16 lives on: the limit is met where no range is placed again.
+                        let life = if seed >> 32 & 15 == 0 { 1 << 30 } else { 1 + (seed >> 36 & 255) as u32 };
+                        alive.entry(n + life).or_default().push(spot.placed);
+                    }
+                }
+                let kept = c.kept.load(Relaxed);
+                drop((alive, heaps));
+                finish();
+                assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (0, 0));
+                (went, made, kept)
+            };
+            let (before, apart) = (run(false), run(true));
+            let refused = |went: &[Result<_, Refusal>]| went.iter().filter(|w| **w == Err(Refusal::Limit)).count();
+            assert_eq!(refused(&before.0) > 0, !reuse, "the limit is met");
+            // From the first refusal on, the last heap's end is still there for smaller copies: fewer are refused.
+            let same = before.0.iter().position(|w| *w == Err(Refusal::Limit)).map_or(before.0.len(), |at| at + 1);
+            assert!(before.0[..same] == apart.0[..same], "reuse {reuse}");
+            assert!(refused(&apart.0) <= refused(&before.0));
+            assert!(!reuse || (before.1, before.2) == (apart.1, apart.2));
+        }
+    }
+
+    /// Threads that find no heap at once: one makes it, all are placed in it.
+    #[test]
+    fn threads_that_need_a_heap_at_once_share_the_one_made() {
+        let (c, made) = (counts(), AtomicU64::new(0));
+        let heaps = heaps(c, None);
+        let start = std::sync::Barrier::new(8);
+        let mut at: Vec<_> = std::thread::scope(|threads| {
+            let place = || {
+                start.wait();
+                heaps.place(ALIGN - 1, false, false, true, || {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    Some(made.fetch_add(1, Relaxed) as u32)
+                })
+            };
+            let all: Vec<_> = (0..8).map(|_| threads.spawn(place)).collect();
+            all.into_iter().map(|t| t.join().unwrap().unwrap()).collect()
+        });
+        at.sort_by_key(|s| s.at);
+        assert!(at.iter().enumerate().all(|(i, s)| (s.heap, s.at) == (0, i as u64 * ALIGN)));
+        assert_eq!((made.load(Relaxed), c.live.load(Relaxed), c.kept.load(Relaxed)), (1, 8 * ALIGN, HEAP));
+    }
+
+    /// While a heap is being made, copies that fit the last heap's end or a free range are placed.
+    #[test]
+    fn copies_that_fit_are_placed_while_a_heap_is_made() {
+        let c = counts();
+        let heaps = heaps(c, Some(defer));
+        let place = |size: u64, make: &dyn Fn() -> Option<u32>| heaps.place(size, true, true, true, make);
+        let mut spots: Vec<_> = (0..HEAP / ALIGN - 1).map(|_| place(ALIGN, &|| Some(1)).unwrap()).collect();
+        drop(spots.remove(9));
+        finish();
+        let meanwhile = RefCell::new(Vec::new());
+        let big = place(LARGEST, &|| {
+            assert_eq!(c.kept.load(Relaxed), 2 * HEAP, "counted before it is there");
+            for _ in 0..2 {
+                meanwhile.borrow_mut().push(place(ALIGN, &|| unreachable!()).unwrap());
+            }
+            Some(2)
+        })
+        .unwrap();
+        assert_eq!((big.heap, big.at), (2, 0));
+        let got: Vec<_> = meanwhile.borrow().iter().map(|s| (s.heap, s.at, s.again)).collect();
+        assert_eq!(got, [(1, HEAP - ALIGN, false), (1, 9 * ALIGN, true)]);
+        assert_eq!(c.kept.load(Relaxed), 2 * HEAP);
+    }
+
+    /// A heap that could not be made, or whose making panicked, leaves nothing counted, and the next copy asks again.
+    #[test]
+    fn a_heap_that_was_not_made_is_not_counted() {
+        let c = counts();
+        let heaps = heaps(c, None);
+        assert_eq!(heaps.place(1, false, false, true, || None).err(), Some(Refusal::Host));
+        assert_eq!(c.kept.load(Relaxed), 0);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            heaps.place(1, false, false, true, || panic!("the driver's wrapper")).is_ok()
+        }));
+        assert!(panicked.is_err());
+        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (0, 0));
+        assert_eq!(heaps.place(1, false, false, true, || Some(3)).unwrap().heap, 3);
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+    }
+
+    /// At the limit, a last heap with a copy in it keeps its end for smaller ones; one with none makes room.
+    #[test]
+    fn at_the_limit_the_last_heap_goes_only_where_that_makes_room() {
+        let c = counts();
+        let heaps = heaps(c, None);
+        let mut full: Vec<_> = (0..HEAP / LARGEST).map(|_| heaps.place(LARGEST, false, false, true, || Some(1)).unwrap()).collect();
+        // Others keep heaps with nothing in them, up to the limit.
+        c.kept.store(SLACK + 2 * HEAP, Relaxed);
+        full.truncate(1);
+        heaps.slabs().now.as_mut().unwrap().next = HEAP - ALIGN;
+        assert_eq!(heaps.place(LARGEST, false, false, true, || unreachable!()).err(), Some(Refusal::Limit));
+        assert_eq!(heaps.place(ALIGN, false, false, true, || unreachable!()).unwrap().at, HEAP - ALIGN);
+        full.clear();
+        c.kept.store(SLACK, Relaxed);
+        assert_eq!(heaps.place(LARGEST, false, false, true, || Some(2)).unwrap().heap, 2);
+        assert_eq!(c.kept.load(Relaxed), SLACK);
+    }
+
+    /// The next heap is asked for once, when the last is nearly full and no hole is left; the copy that needs it finds
+    /// it made. One that was not made ahead is made by that copy's thread.
+    #[test]
+    fn the_next_heap_is_made_ahead_once() {
+        let c = counts();
+        let heaps = heaps(c, Some(defer));
+        let place = |made: Option<u32>| heaps.place(LARGEST, true, true, true, || made).map(|s| (s.heap, s.at, s.placed));
+        let mut held = Vec::new();
+        let near = (HEAP - AHEAD) / LARGEST;
+        for n in 0..=near {
+            held.push(place(Some(1)).unwrap());
+            assert_eq!(heaps.slabs().wants_next(), n == near, "{n}");
+        }
+        assert!(!heaps.slabs().wants_next(), "asked once");
+        heaps.ahead(true, || Some(2));
+        heaps.ahead(true, || unreachable!("there is one"));
+        assert_eq!(c.kept.load(Relaxed), 2 * HEAP);
+        for _ in near + 1..HEAP / LARGEST {
+            held.push(place(None).unwrap());
+        }
+        assert_eq!(held.last().unwrap().0, 1);
+        held.push(place(None).unwrap());
+        assert_eq!((held.last().unwrap().0, held.last().unwrap().1), (2, 0));
+        // The second one's ranges are placed again as the first one's are, and a hole asks for no heap.
+        for _ in 1..=near {
+            held.push(place(None).unwrap());
+        }
+        drop(held.remove(3));
+        finish();
+        assert!(!heaps.slabs().wants_next(), "a hole for the largest copy is left");
+        // Taken by the tests' own look, once the last heap is full.
+        while held.last().unwrap().0 == 2 && held.len() < 2 * (HEAP / LARGEST) as usize {
+            held.push(place(None).unwrap());
+        }
+        assert!(heaps.slabs().wants_next());
+        heaps.ahead(true, || None);
+        assert_eq!(c.kept.load(Relaxed), 2 * HEAP, "refused: not counted");
+        assert!(!heaps.slabs().wants_next(), "nor asked for again");
+        held.push(place(Some(3)).unwrap());
+        assert_eq!(held.last().unwrap().0, 3);
+        // The heap was made by a copy's thread before the other came to it.
+        heaps.ahead(true, || unreachable!("not wanted any more"));
+        drop(held);
+        finish();
+        drop(heaps);
+        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (0, 0));
+    }
+
+    /// Measured: 8 threads place copies while heaps that take 0.9 ms ([`measure_the_making_of_a_heap`], an RTX 4070
+    /// Laptop) are made; how long a placement took at worst and how many took over half a millisecond, under the
+    /// lock, apart, and with the next made ahead: in one burst (each thread a copy every 40 us: the card cannot
+    /// make heaps as fast as they fill) and spread out (one every 500 us).
+    #[test]
+    #[ignore = "a measure"]
+    fn measure_the_waits_for_a_heap() {
+        use std::time::{Duration, Instant};
+        let ways = [("under the lock", false, false), ("apart", true, false), ("ahead", true, true)];
+        for (gap, (name, apart, ahead)) in [40, 500].into_iter().flat_map(|gap| ways.map(|way| (gap, way))) {
+            let heaps = heaps(counts(), None);
+            let (asks, asked) = std::sync::mpsc::channel();
+            let make = || {
+                std::thread::sleep(Duration::from_micros(900));
+                Some(0)
+            };
+            let (mut took, held): (Vec<Duration>, Vec<_>) = std::thread::scope(|threads| {
+                let heaps = &heaps;
+                threads.spawn(move || asked.iter().for_each(|()| heaps.ahead(false, make)));
+                let all: Vec<_> = (0..8u64)
+                    .map(|i| {
+                        let asks = asks.clone();
+                        threads.spawn(move || {
+                            let (mut took, mut held) = (Vec::new(), Vec::new());
+                            for n in 0..600u64 {
+                                let size = if (n + i) % 64 == 0 { LARGEST } else { ALIGN };
+                                let began = Instant::now();
+                                held.push(heaps.place(size, false, false, apart, make).unwrap().placed);
+                                if ahead && heaps.slabs().wants_next() {
+                                    let _ = asks.send(());
+                                }
+                                took.push(began.elapsed());
+                                let until = Instant::now() + Duration::from_micros(gap);
+                                while Instant::now() < until {
+                                    std::hint::spin_loop();
+                                }
+                            }
+                            (took, held)
+                        })
+                    })
+                    .collect();
+                drop(asks);
+                let (took, held): (Vec<_>, Vec<_>) = all.into_iter().map(|t| t.join().unwrap()).unzip();
+                (took.into_iter().flatten().collect(), held)
+            });
+            drop(held);
+            took.sort();
+            let long: Vec<_> = took.iter().filter(|t| **t > Duration::from_micros(500)).collect();
+            println!(
+                "every {gap} us, {name}: {} placements, {} waited over 0.5 ms, {:.1} ms in all, the longest {:?}",
+                took.len(),
+                long.len(),
+                long.iter().map(|t| t.as_secs_f64() * 1e3).sum::<f64>(),
+                took.last().unwrap()
+            );
+        }
     }
 
     /// Before the submissions running when a copy was let go finish, its

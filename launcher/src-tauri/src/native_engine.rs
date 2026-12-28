@@ -10,7 +10,7 @@ use std::{
 
 use serde::Serialize;
 
-use crate::{config::Config, process, stats::PrepareState};
+use crate::{config::Config, process, report_log::time_of, stats::PrepareState};
 
 /// Asks leonida.exe to play with the native engine (`apps/leonida/src/native.rs`).
 pub const SWITCH: &str = "LEONIDA_NATIVE";
@@ -291,6 +291,28 @@ pub fn log_ends(config: &Config, first: usize, lines: usize) -> Vec<String> {
     begins.iter().copied().chain([between.as_str()]).chain(ends.iter().copied()).map(str::to_owned).collect()
 }
 
+/// [`log_ends`] for a report on a game that never ended, for the PC was restarted: its log if that began no earlier than
+/// `began` (empty: not known), and then that of the program that compiled its pipelines, the last there is of that time.
+pub fn log_since(config: &Config, began: &str) -> Vec<String> {
+    const FIRST: usize = 150;
+    const LINES: usize = 400;
+    let Some(logs) = folder(config).map(|folder| folder.join("logs")) else { return Vec::new() };
+    let of_then = |path: &Path| {
+        let text = String::from_utf8_lossy(&fs::read(path).ok()?).into_owned();
+        let time = text.lines().map(time_of).find(|time| !time.is_empty())?.to_owned();
+        (time.as_str() >= began).then_some((time, text))
+    };
+    let compiled = fs::read_dir(&logs).into_iter().flatten().flatten().filter(|file| file.file_name().to_string_lossy().starts_with("native-pipelines"));
+    let compiled = compiled.filter_map(|file| of_then(&file.path())).max();
+    let told = of_then(&logs.join("native.log")).map_or_else(Vec::new, |_| log_ends(config, FIRST, LINES));
+    let ends = compiled.map_or_else(Vec::new, |(_, text)| {
+        let lines: Vec<&str> = text.lines().collect();
+        lines[lines.len().saturating_sub(FIRST)..].iter().map(|line| (*line).to_owned()).collect()
+    });
+    let between = (!ends.is_empty()).then(|| "[of its pipelines]".to_owned());
+    told.into_iter().chain(between).chain(ends).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,5 +502,26 @@ mod tests {
         assert_eq!(log_ends(&config, 1, 1), ["one", "[1 lines left out]", "three"]);
         assert_eq!(log_ends(&config, 1, 2), ["one", "two", "three"]);
         assert_eq!(log_ends(&config, 5, 20).len(), 3);
+    }
+
+    #[test]
+    fn a_game_that_never_ended_has_the_logs_of_its_own_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.paths.cache_dir = dir.path().to_owned();
+        assert!(log_since(&config, "").is_empty());
+        let logs = dir.path().join("native/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let write = |name: &str, hour: u32| fs::write(logs.join(name), format!("2026-12-28T{hour}:00:00.000000Z  INFO {name}\n")).unwrap();
+        write("native.log", 17);
+        write("native-pipelines.log", 12);
+        write("native-pipelines10.log", 18);
+        write("native-pipelines2.log", 16);
+        let said = |began: &str| log_since(&config, began).join("|");
+        let now = said("2026-12-28T16:59:00.000000Z");
+        assert!(now.contains("INFO native.log|[of its pipelines]|") && now.ends_with("INFO native-pipelines10.log"), "{now}");
+        assert_eq!(said("").matches("INFO").count(), 2);
+        assert!(!said("2026-12-28T17:30:00.000000Z").contains("native.log"), "an older game's");
+        assert!(said("2026-12-28T19:00:00.000000Z").is_empty());
     }
 }

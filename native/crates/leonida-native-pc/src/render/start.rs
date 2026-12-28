@@ -67,6 +67,11 @@ impl Places {
     pub(super) fn more(&self) -> PathBuf {
         self.programs.with_file_name("render.more.pack")
     }
+
+    /// The pack beside it with 16-bit values two to a dword ([`super::packed`]), where they are wanted.
+    pub(super) fn packed(&self) -> Option<PathBuf> {
+        super::packed::wanted().then(|| self.programs.with_file_name(super::packed::FILE)).filter(|file| file.is_file())
+    }
 }
 
 /// The folder for what is kept of pipelines (`LEONIDA_NATIVE_RENDER_KEEP=0`: nothing is).
@@ -114,6 +119,10 @@ fn without_it(is_listed: bool) {
     if is_listed { crate::system::again(Vec::new(), Vec::new()) } else { crate::system::end("a pipeline the driver finds no end with, which could not be put on the list") }
 }
 
+/// `1`: this program is not to play. It ends where the game would begin: with 0 when nothing is missing for that, or with [`NOT_WHOLE`].
+pub const ONLY_PREPARES: &str = "LEONIDA_NATIVE_ONLY_PREPARES";
+pub const NOT_WHOLE: u32 = 3;
+
 /// Replaces the engine's graphics functions. On an error the title must not be started: it would draw with half of each.
 ///
 /// # Safety
@@ -123,9 +132,13 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let device = device.clone();
     let folder = folder(places);
     let prepared = prepare::before_play(&device, places);
+    if std::env::var(ONLY_PREPARES).is_ok_and(|v| v.trim() == "1") {
+        tracing::info!("PC renderer: {}, and no game was asked for", if prepared { "everything is prepared" } else { "not everything is prepared" });
+        crate::system::gone(if prepared { 0 } else { NOT_WHOLE });
+    }
     let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref());
     super::rr::made::if_wanted(&places.programs.with_file_name("render.raw.pack"));
-    let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("LEONIDA_NATIVE_RENDER_SWAP").map(Into::into)).with_raw(&places.programs.with_file_name("render.raw.pack")).with_more(&places.more()));
+    let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("LEONIDA_NATIVE_RENDER_SWAP").map(Into::into)).with_raw(&places.programs.with_file_name("render.raw.pack")).with_more(&places.more()).with_packed(places.packed().as_deref()));
     super::rr::raw_is_there(pack.any_raw());
     let most = std::env::var("LEONIDA_NATIVE_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
     let preload = preload::asked(most);
@@ -198,18 +211,16 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     }
     {
         let (r, lists) = (r.clone(), lists.clone());
-        let mut tell = std::env::var("LEONIDA_NATIVE_RENDER_LEARN").is_ok_and(|v| v.trim() == "0").then(|| device.clone());
+        let mut learning = driver::Learning::of(&device);
         let turns = move || {
-            let mut driver_last = None;
+            let (mut driver_last, mut put_aside) = (None, Vec::new());
             for turn in 0u64.. {
                 std::thread::sleep(TURN);
                 if turn.is_multiple_of(5) {
                     driver::look(&mut driver_last);
+                    driver::put_aside(&mut put_aside);
                 }
-                if let Some(Err(why)) = tell.as_ref().map(driver::learnt_nothing) {
-                    tracing::warn!(why, "PC renderer: the driver goes on learning");
-                    tell = None;
-                }
+                learning.turn(turn);
                 // SAFETY: a draw has a pipeline in its list, or is through with it, within microseconds; or the title stands still for good.
                 unsafe { r.programs.turn(&|when| lists.through(when)) };
             }

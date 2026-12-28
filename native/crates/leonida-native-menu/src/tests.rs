@@ -175,7 +175,7 @@ fn no_live_row_is_without_effect() {
             let read_later = matches!(item.does(), Does::Variable(..)) || matches!(item, Item::Own(Own::Console | Own::See | Own::MenuOpacity)) || matches!(item, Item::Opt(o) if SETTINGS[o].key == "language");
             assert!(!said.is_empty() || read_later, "{what}: nobody hears of it");
             let [settings, style, _] = files(&at);
-            let next = crate::given(&settings, &style, Some((2560, 1440)));
+            let next = crate::given(&settings, &style, Some((2560, 1440)), crate::Asked::default());
             for (key, value) in said.iter().filter_map(|said| said.split_once(" = ")) {
                 if let Some((_, given)) = next.iter().rev().find(|(of, _)| *of == key) {
                     assert_eq!(*given, value, "{what}: {key} at the next start");

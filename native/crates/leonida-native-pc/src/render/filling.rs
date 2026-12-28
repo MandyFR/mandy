@@ -28,6 +28,10 @@ const PROMISE: u64 = 2 << 30;
 /// This much is a compiler that finds no end, however much the PC has: 4,000 of the engine's pipelines on 14 threads take 1.2 GB at the most.
 const ENDLESS: u64 = 16 << 30;
 
+/// Five times what compiling takes: where the PC has little left, this process is why. (A player's PC with 32 GB had 18 of them free. It stood still
+/// before this process had half of the memory, which was the limit then.)
+const RUNS_AWAY: u64 = 6 << 30;
+
 /// Below this a compiler is at work and no more, whatever the PC has free: the same 1.2 GB.
 const AT_WORK: u64 = 2 << 30;
 /// What one large program may take of a driver that shares its memory with the processor ([`at_once`]).
@@ -91,10 +95,10 @@ impl Memory {
         self.free
     }
 
-    /// This process has far more than it ever needs, or it fills the PC and that is nearly full. (Where others fill it, an end of this one would not
-    /// help for long.)
+    /// This process has far more than it ever needs, or it has much and the PC is nearly full. (Where others alone fill
+    /// it, an end of this one would not help for long.)
     pub(super) fn is_too_much(&self) -> bool {
-        self.own >= ENDLESS || self.own >= self.all / 2 && (self.free < self.all / 8 || self.promise < PROMISE)
+        self.own >= ENDLESS || self.own >= (self.all / 2).min(RUNS_AWAY) && (self.free < self.all / 8 || self.promise < PROMISE)
     }
 
     /// One more pipeline would better wait until another is made: this process has half of what ends it ([`Self::is_too_much`]), or the PC has little
@@ -223,7 +227,11 @@ mod tests {
         // The page file is as good as full, whatever is free now.
         assert!(too_much(9, 4, 1));
         // Another program has it.
-        assert!(!too_much(3, 1, 1) && !too_much(7, 0, 0));
+        assert!(!too_much(3, 1, 1) && !too_much(5, 0, 0));
+        // It has its share of that: much more than compiling takes.
+        assert!(too_much(6, 1, 20) && too_much(6, 9, 1) && !too_much(7, 2, 2));
+        let half_taken = |own, free| Memory { own: own * GB, all: 32 * GB, free: free * GB, promise: 26 * GB }.is_too_much();
+        assert!(half_taken(6, 3) && !half_taken(6, 4) && !half_taken(5, 1));
         // A PC with much more is not filled first.
         let large = |own| Memory { own: own * GB, all: 128 * GB, free: 90 * GB, promise: 100 * GB }.is_too_much();
         assert!(large(16) && !large(15));

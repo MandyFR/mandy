@@ -107,7 +107,7 @@ fn variable(name: &str) -> Option<String> {
 fn game(at: &Folders) -> Result<Game, String> {
     // The engine has its settings for two consoles, and asks which of them it is on: the larger one's are the usual, `LEONIDA_NATIVE_CONSOLE=series-s` asks for
     // the smaller one's, which cost less.
-    let small = variable("LEONIDA_NATIVE_CONSOLE").is_some_and(|which| which.trim().eq_ignore_ascii_case("series-s"));
+    let small = variable(CONSOLE).is_some_and(|which| which.trim().eq_ignore_ascii_case("series-s"));
     // Textures are kept as they are once unpacked, up to so many bytes.
     let gigabytes = variable("LEONIDA_NATIVE_DSTORAGE_CACHE_GB").and_then(|text| text.trim().parse::<u64>().ok()).unwrap_or(20);
     Ok(Game {
@@ -180,7 +180,20 @@ fn set_up() -> Result<Option<usize>, String> {
     unsafe { leonida_native_input::mods_are_in(base) };
     // (What the player set in Mandy is what counts, with its defaults for the rest.)
     let [set, style] = mandys(&at.data);
+    // (Whoever starts it without a word has the console the menu's file says, as with the usual engine. All that asks for it reads the variable.)
+    if variable(CONSOLE).is_none() && asked().is_small(&style) {
+        BY_THE_FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(CONSOLE.to_owned());
+        // SAFETY: the program's first thread, before there is another that reads the environment.
+        unsafe { std::env::set_var(CONSOLE, "series-s") };
+    }
     settings::load(at.data.join(SETTINGS), &given(&set, &style), |key| leonida_native_menu::turn_off(&at.data, key));
+    if asked().has_pro(&set, &style) {
+        PRO.store(true, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!("the picture: the PS5 Pro's, for every option left at its default");
+        if let Err(why) = leonida_native_menu::pro_runs(&at.data) {
+            tracing::warn!("the picture: that it was the PS5 Pro's is not written down: {why}");
+        }
+    }
     for (name, value) in leonida_native_menu::variables(&style).into_iter().filter(|(name, _)| variable(name).is_none()) {
         tracing::info!("{name}={value}, as the menu's file has it");
         BY_THE_FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(name.to_owned());
@@ -255,7 +268,23 @@ fn mandys(data: &Path) -> [String; 2] {
 
 /// The same in this engine's words.
 fn given(set: &str, style: &str) -> Vec<(&'static str, &'static str)> {
-    leonida_native_menu::given(set, style, system::window::first_screen().map(|[w, h]| (w, h)))
+    leonida_native_menu::given(set, style, system::window::first_screen().map(|[w, h]| (w, h)), asked())
+}
+
+/// The console, as whoever starts this says it (the launcher does at every start): `series-s`, or anything else for the larger one.
+const CONSOLE: &str = "LEONIDA_NATIVE_CONSOLE";
+
+/// What counts more than the player's files: the console, the picture, and options by the usual engine's names for them.
+fn asked() -> leonida_native_menu::Asked {
+    leonida_native_menu::Asked::by(variable)
+}
+
+/// This start has the PS5 Pro's picture.
+static PRO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What the game runs as, for the log's lines: the console, and the picture over it.
+pub(crate) fn runs_as() -> &'static str {
+    if PRO.load(std::sync::atomic::Ordering::Relaxed) { "Xbox Series X with the PS5 Pro's picture" } else { system::model() }
 }
 
 /// The trainer's actions, where the player has it `on` (`trainer` in `settings.ini`): the game's own code is changed for nobody else.

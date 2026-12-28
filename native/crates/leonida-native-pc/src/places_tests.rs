@@ -87,6 +87,9 @@ fn the_usual_engines_fixes_find_their_places_behind_this_engines() {
         engine::threads::recording_threads(base);
         render::reflex::install(base, hooks);
         engine::install(base).unwrap();
+        // (With the calls that wake the recording threads late, as with more threads than the engine's five.)
+        const LINE: &str = "the longest recording jobs go first, by the usual engine's rules; its recording threads are woken when all are queued";
+        assert!(SAID.lock().unwrap().iter().any(|(_, line)| line.contains(LINE)), "{:#?}", SAID.lock().unwrap());
         SAID.lock().unwrap().clear();
         let host = leonida_native_usual::Host { end: |_| {}, updates: render::reflex::sees_updates(), weather: leonida_native_usual::Weather::Ours, rays: false, without_rays: || {}, screen_peak: || None, peak_is_chosen: || Some(false) };
         leonida_native_usual::install(base, host);

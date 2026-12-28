@@ -913,6 +913,90 @@ fn store_runs(start: usize, bytes: &[u8], runs: &[(usize, usize)]) -> usize {
     stored
 }
 
+/// The title memory a merge reads and stores into, around the buffers the GPU
+/// owns there (taken, `crate::wcheap`): their title bytes are not what the card
+/// holds, and what a copy's refreshes leave alone ([`Shadow::takes_in`]) its
+/// merges do too. A window over title memory lies over many of them, and the
+/// stretch from the first byte the card changed to the last was read over them
+/// (an error each time, `crate::regions::stale_read`) and told as written
+/// ([`crate::watch::our_write`]), a run that went on into one stored there. From
+/// the reading to the last store no buffer is taken (`crate::regions::hold_takes`):
+/// one made and filled by the title between the two would have had the card's
+/// older bytes put over its own, and its copy is made from those.
+///
+/// (origin: NOTICE.md)
+struct Merging {
+    /// The address of the stretch's first byte.
+    start: usize,
+    /// The buffers left alone, in address order.
+    taken: Vec<(usize, usize)>,
+    _held: Option<std::sync::RwLockReadGuard<'static, ()>>,
+}
+
+impl Merging {
+    /// Reads title memory from `start` on into `title`; where a taken buffer
+    /// lies, `title` gets `card`'s bytes (what the merge puts in: it finds
+    /// nothing to store there). `None` if a part beside them is not there.
+    fn read(start: usize, title: &mut [u8], card: &[u8]) -> Option<Merging> {
+        Merging::read_as(crate::perf_flags::merge_around_taken(), start, title, card)
+    }
+
+    fn read_as(around: bool, start: usize, title: &mut [u8], card: &[u8]) -> Option<Merging> {
+        let read = |from: usize, title: &mut [u8]| crate::host::read_into(from as *const u8, title);
+        if !around {
+            return read(start, title).then_some(Merging { start, taken: Vec::new(), _held: None });
+        }
+        let held = Some(crate::regions::hold_takes());
+        let taken = crate::regions::taken_spans(start, title.len());
+        if taken.is_empty() {
+            return read(start, title).then_some(Merging { start, taken, _held: held });
+        }
+        // At one go, the buffers' bytes with the others (a read for each part between 40 buffers took half as long
+        // again as the whole merge); part by part only where a page is missing, which may be one of theirs.
+        let end = start + title.len();
+        if !crate::host::read_title(start as *const u8, title)
+            && !outside(start, end, taken.clone()).into_iter().all(|(a, b)| read(a, &mut title[a - start..b - start]))
+        {
+            return None;
+        }
+        let mut left = 0;
+        for &(a, b) in &taken {
+            let theirs = a.max(start) - start..b.min(end) - start;
+            left += theirs.len();
+            title[theirs.clone()].copy_from_slice(&card[theirs]);
+        }
+        crate::regions::merged_around(start, title.len(), left);
+        Some(Merging { start, taken, _held: held })
+    }
+
+    /// [`store_runs`] of the merged stretch `bytes`, once for each part
+    /// between the taken buffers: a run that goes on over one is cut there,
+    /// and nothing over one is told as written.
+    fn store(self, bytes: &[u8], runs: &[(usize, usize)]) -> usize {
+        if self.taken.is_empty() || runs.is_empty() {
+            return store_runs(self.start, bytes, runs);
+        }
+        let (mut stored, mut next, mut part) = (0, 0, Vec::new());
+        for (a, b) in outside(self.start, self.start + bytes.len(), self.taken) {
+            let (a, b) = (a - self.start, b - self.start);
+            part.clear();
+            while let Some(&(at, n)) = runs.get(next) {
+                let (lo, hi) = (at.max(a), (at + n).min(b));
+                if lo < hi {
+                    part.push((lo, hi - lo));
+                }
+                if at + n > b {
+                    // Goes on past this part: looked at again for the next.
+                    break;
+                }
+                next += 1;
+            }
+            stored += store_runs(self.start, bytes, &part);
+        }
+        stored
+    }
+}
+
 /// Diagnostics, since the last frame-rate line, of [`store_runs`]: stores,
 /// their runs, the bytes from each store's first run to its last, and the
 /// bytes stored ([`back_line`] says them).
@@ -1514,7 +1598,7 @@ pub(crate) fn back_line(frames: f64) {
 /// snapshot: `host` is the copy's bytes there, `old` the snapshot's. From
 /// the first byte that differs to the last, title memory is read into
 /// `title` (scratch, sized to that stretch) by `read` (the stretch's offset
-/// in the piece, where to), the GPU's bytes are put in ([`merge_piece`])
+/// in the piece, where to, the copy's bytes there), the GPU's bytes are put in ([`merge_piece`])
 /// and `host` takes the result. The stretch's offset in the piece, with
 /// `runs` (scratch) holding the runs to store, as offsets in the stretch
 /// (the bytes are `title`'s); none if nothing differs or title memory is
@@ -1524,7 +1608,7 @@ fn back_piece(
     old: &[u8],
     title: &mut Vec<u8>,
     runs: &mut Vec<(usize, usize)>,
-    read: impl FnOnce(usize, &mut [u8]) -> bool,
+    read: impl FnOnce(usize, &mut [u8], &[u8]) -> bool,
 ) -> Option<usize> {
     // From the first byte that differs to the last: title memory is read
     // there only (a shader that sets a few words of a piece cost a read, a
@@ -1535,7 +1619,7 @@ fn back_piece(
     let (host, old) = (&mut host[first..=last], &old[first..=last]);
     title.clear();
     title.resize(n, 0);
-    if !read(first, title) {
+    if !read(first, title, host) {
         return None;
     }
     // Title memory with the GPU's bytes put in; the copy takes the title's
@@ -2937,12 +3021,16 @@ impl Shadow {
                 // writes it.
                 let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                 let old = &before[at - from..at - from + n];
-                let read = |first: usize, title: &mut [u8]| crate::host::read_into((start + at + first) as *const u8, title);
-                let Some(first) = back_piece(host, old, &mut title, &mut runs, read) else {
-                    continue;
+                let mut merging = None;
+                let read = |first: usize, title: &mut [u8], card: &[u8]| {
+                    merging = Merging::read(start + at + first, title, card);
+                    merging.is_some()
                 };
+                if back_piece(host, old, &mut title, &mut runs, read).is_none() {
+                    continue;
+                }
                 // Only the runs the GPU changed ([`merge_piece`]).
-                written += store_runs(start + at + first, &title, &runs);
+                written += merging.map_or(0, |merging| merging.store(&title, &runs));
             }
             // Our write shows as a title write at the copy's next refresh,
             // which copies those pages once more (some dozens of MB a
@@ -3028,15 +3116,15 @@ impl Shadow {
         title.resize(n, 0);
         // Title memory not there: looked at again when the next flight
         // that declared the range lands (the snapshot stays as it is).
-        if !crate::host::read_into((start + at) as *const u8, title) {
+        let Some(merging) = Merging::read(start + at, title, now) else {
             let id = self.id;
             race(5, || format!("copy {id}: merge of {:#x}+{n:#x} left, title memory not there", start + at));
             return 0;
-        }
+        };
         let mut runs = Vec::new();
         merge_piece(now, held, title, 0, &mut runs);
         held.copy_from_slice(now);
-        store_runs(start + at, title, &runs)
+        merging.store(title, &runs)
     }
 
     /// After [`Shadow::copy_back_with`] of a submission's ranges: every submitted
@@ -3819,14 +3907,14 @@ impl Shadow {
         title.clear();
         title.resize(n, 0);
         let mut written = 0;
-        if crate::host::read_into((start + at) as *const u8, title) {
+        if let Some(merging) = Merging::read(start + at, title, gpu) {
             // As in `copy_back_with`: the card's byte where it is not what
             // it was before the submission, else the title's as read; the
             // CPU's side takes that, and only the card's runs are stored.
             let mut runs = Vec::new();
             merge_piece(gpu, old, title, 0, &mut runs);
             old.copy_from_slice(title);
-            written = store_runs(start + at, title, &runs);
+            written = merging.store(title, &runs);
         } else {
             // Title memory is not mapped there: the copy keeps what the
             // card wrote, as before.
@@ -3887,7 +3975,7 @@ impl Shadow {
         };
         title.clear();
         title.resize(n, 0);
-        let mapped = crate::host::read_into((start + at) as *const u8, title);
+        let merging = Merging::read(start + at, title, gpu);
         let mut runs = Vec::new();
         for (a, b) in outside(at, at + n, skip) {
             let (a, b) = (a - at, b - at);
@@ -3896,14 +3984,11 @@ impl Shadow {
             merge_piece(&gpu[a..b], &held[a..b], &mut title[a..b], a, &mut runs);
             held[a..b].copy_from_slice(&gpu[a..b]);
         }
-        if !mapped && !runs.is_empty() {
+        if merging.is_none() && !runs.is_empty() {
             let id = self.id;
             race(5, || format!("copy {id} (card): merge of {:#x}+{n:#x} into its CPU side only, title memory not there", start + at));
         }
-        if !mapped {
-            return 0;
-        }
-        store_runs(start + at, title, &runs)
+        merging.map_or(0, |merging| merging.store(title, &runs))
     }
 }
 
@@ -6823,6 +6908,152 @@ mod tests {
         assert_eq!(said(Some((taken + 0x800, 0x100))), (true, 1));
         assert_eq!(last(), ((taken + 0x800) as usize, 0x100));
         assert!(crate::regions::untake(taken as usize));
+    }
+
+    /// Title memory of the tests' own, on whole pages.
+    fn title_pages(bytes: usize) -> &'static mut [u8] {
+        let layout = std::alloc::Layout::from_size_align(bytes.next_multiple_of(PAGE), PAGE).unwrap();
+        // SAFETY: a fresh zeroed allocation, never given back.
+        unsafe { std::slice::from_raw_parts_mut(std::alloc::alloc_zeroed(layout), bytes) }
+    }
+
+    /// One merge of `card` over title memory at `start`, whose reference is zeros, as the four merges do it.
+    fn merged(around: bool, start: usize, card: &[u8]) -> (usize, Vec<u8>) {
+        let (mut title, mut runs) = (vec![0; card.len()], Vec::new());
+        let merging = Merging::read_as(around, start, &mut title, card).expect("title memory is there");
+        merge_piece(card, &vec![0; card.len()], &mut title, 0, &mut runs);
+        (merging.store(&title, &runs), title)
+    }
+
+    /// What shaders wrote goes back around the buffers the GPU owns: not a byte of theirs is read or written, a run
+    /// over two of them is cut, and the bytes between and beside go back. Without the switch all of it is stored.
+    #[test]
+    fn a_merge_leaves_the_buffers_the_gpu_owns_alone() {
+        let memory = title_pages(4 * PAGE);
+        memory.fill(7);
+        let start = memory.as_ptr() as usize + 0x220;
+        let taken = [(start + 3, 2), (start + 12, 2), (start + 0x700, 0x80)];
+        assert!(taken.iter().all(|&(at, n)| crate::regions::take(at, n)));
+        let in_taken = |i: usize| taken.iter().any(|&(at, n)| (at..at + n).contains(&(start + i)));
+        let mut card = vec![0; 0x1000];
+        card[..16].fill(0x5a);
+        card[0x740] = 0xb4;
+        card[0x900] = 0xa3;
+        let around = crate::regions::MERGED_AROUND[1].load(Ordering::Relaxed);
+        let (stored, title) = merged(true, start, &card);
+        assert_eq!(stored, 13);
+        assert!(crate::regions::MERGED_AROUND[1].load(Ordering::Relaxed) >= around + 0x84);
+        for i in 0..card.len() {
+            let there = memory[0x220 + i];
+            assert_eq!(there, if card[i] != 0 && !in_taken(i) { card[i] } else { 7 }, "{i:#x}");
+            // The copy takes the merged stretch: the title's bytes, and in the buffers its own.
+            assert_eq!(title[i], if in_taken(i) { card[i] } else { there }, "{i:#x}");
+        }
+        // As before, a run that differs somewhere is stored whole, over them.
+        assert_eq!(merged(false, start, &card).0, 17);
+        assert!(taken.iter().all(|&(at, _)| crate::regions::untake(at)));
+        assert_eq!(memory[0x220 + 0x740], 0xb4);
+    }
+
+    /// The parts stored are those a look at each byte gives, whatever the runs and the buffers.
+    #[test]
+    fn runs_are_cut_at_every_taken_buffer() {
+        let memory = title_pages(PAGE);
+        let start = memory.as_ptr() as usize;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |most: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % most) as usize
+        };
+        for _ in 0..400 {
+            let len = 1 + next(300);
+            let mut card = vec![0u8; len];
+            for _ in 0..next(6) {
+                let (at, n) = (next(len as u64), 1 + next(60));
+                card[at..(at + n).min(len)].fill(1 + next(255) as u8);
+            }
+            let mut taken = Vec::new();
+            for _ in 0..next(5) {
+                let (at, n) = (start + next(len as u64), 1 + next(40));
+                if crate::regions::take(at, n) {
+                    taken.push((at, n));
+                }
+            }
+            memory.fill(0);
+            let (stored, _) = merged(true, start, &card);
+            let want: Vec<u8> = (0..len)
+                .map(|i| if taken.iter().any(|&(at, n)| (at..at + n).contains(&(start + i))) { 0 } else { card[i] })
+                .collect();
+            assert!(taken.iter().all(|&(at, _)| crate::regions::untake(at)));
+            assert!(memory[..len] == want, "{taken:x?}");
+            assert_eq!(stored, want.iter().filter(|&&b| b != 0).count());
+        }
+    }
+
+    /// A buffer the title makes over a stretch being merged is the GPU's only once the merge's bytes are in; the next
+    /// merge leaves it alone.
+    #[test]
+    fn no_buffer_is_taken_between_a_merges_reading_and_its_storing() {
+        let memory = title_pages(PAGE);
+        let (start, card) = (memory.as_ptr() as usize, vec![9; 64]);
+        let mut title = vec![0; card.len()];
+        let merging = Merging::read_as(true, start, &mut title, &card).unwrap();
+        let (said, told) = std::sync::mpsc::channel();
+        let taker = std::thread::spawn(move || {
+            said.send(false).unwrap();
+            assert!(crate::regions::take(start + 16, 16));
+            said.send(true).unwrap();
+        });
+        assert_eq!(told.recv(), Ok(false));
+        assert!(told.recv_timeout(std::time::Duration::from_millis(50)).is_err(), "it waits");
+        assert!(!crate::regions::touches_taken(start, 64));
+        let mut runs = Vec::new();
+        merge_piece(&card, &[0; 64], &mut title, 0, &mut runs);
+        assert_eq!(merging.store(&title, &runs), 64);
+        taker.join().unwrap();
+        assert!(memory[..64] == card[..]);
+        // The title fills its buffer.
+        memory[16..32].fill(3);
+        assert_eq!(merged(true, start, &[5; 64]).0, 48);
+        assert!(memory[16..32] == [3; 16] && memory[..16] == [5; 16] && memory[32..64] == [5; 32]);
+        assert!(crate::regions::untake(start + 16));
+    }
+
+    /// Measured: a merge of 64 KiB with a changed run at each end, over no buffer the GPU owns and over 40 of them.
+    #[test]
+    #[ignore = "a measure"]
+    fn measure_a_merge() {
+        let memory = title_pages(1 << 16);
+        let start = memory.as_ptr() as usize;
+        let mut card = vec![0; 1 << 16];
+        for taken in [0, 40] {
+            let at = |i: usize| start + 0x200 + i * 0x600;
+            assert!((0..taken).all(|i| crate::regions::take(at(i), 0x500)));
+            for around in [false, true, false, true] {
+                let began = std::time::Instant::now();
+                for n in 0..2000u32 {
+                    card[..4].copy_from_slice(&(n | 1 << 31).to_le_bytes());
+                    card[0xfffc..].copy_from_slice(&(n | 1 << 31).to_le_bytes());
+                    std::hint::black_box(merged(around, start, &card));
+                }
+                println!("{taken} buffers, around them {around}: {:?} a merge", began.elapsed() / 2000);
+            }
+            assert!((0..taken).all(|i| crate::regions::untake(at(i))));
+        }
+    }
+
+    /// Every merge of a copy reads and stores title memory by [`Merging`].
+    #[test]
+    fn every_merge_goes_around_the_buffers_the_gpu_owns() {
+        let source = include_str!("shadow.rs").replace("\r\n", "\n");
+        for name in ["copy_back_with", "relay_merge", "card_merge", "card_merge_relay"] {
+            let from = source.find(&format!("\n    pub(crate) fn {name}(")).expect(name);
+            let body = &source[from..from + source[from..].find("\n    }\n").expect("its end")];
+            assert_eq!((body.matches("Merging::read(").count(), body.matches("merging.store(").count()), (1, 1), "{name}");
+            assert!(!body.contains("read_into(") && !body.contains("store_runs("), "{name}");
+        }
     }
 
     /// The kept asking list is lent while free and given back with its room

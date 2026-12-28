@@ -43,7 +43,11 @@ const CLASSIC: &[(&str, Option<&str>)] = &[
     ("dlssnr.rs", None),
     ("dlssnr/backoff.rs", None),
     ("firefly/temporal.rs", Some("static GIVEN_UP: OnceLock<String>")),
+    ("subrender/wakes.rs", None),
+    ("list/notes/tape.rs", None),
 ];
+/// Those of them that are not of `leonida-gpu`: the folder their names go from.
+const OF_ANOTHER: &[(&str, &str)] = &[("subrender/wakes.rs", "../../../apps/leonida/src")];
 /// What is another thing here: where the program is, beside which some libraries lie.
 const INSTEAD: &[(&str, &str, &str)] = &[
     // (Only the library NVIDIA signed, by way of the driver: nothing that loads another one is here.)
@@ -56,6 +60,14 @@ const INSTEAD: &[(&str, &str, &str)] = &[
         "    let exe = std::env::current_exe().map_err(|e| format!(\"the exe's folder is not known ({e})\"))?;\n    let parent = exe.parent().ok_or(\"the exe has no folder\")?;\n",
         "    let parent = crate::folder_with(\"xess\", FG_DLL).ok_or(\"the exe has no folder\")?;\n",
     ),
+    // (Its switch has a name of this engine's, and its wait goes on through what measures there.)
+    ("subrender/wakes.rs", "leonida_gpu::frame::comes_with_steady(\"LEONIDA_PHASES_WAKE_LATE\")", "crate::recording::wakes_late()"),
+    ("subrender/wakes.rs", "wait: base + w.wait.target,", "wait: crate::recording::waits_through(base + w.wait.target),"),
+    ("subrender/wakes.rs", "leonida_loader::", "leonida_native_loader::"),
+    ("subrender/wakes.rs", "LEONIDA_PHASES_WAKE_LATE", "LEONIDA_NATIVE_PHASES_WAKE_LATE"),
+    ("subrender/wakes.rs", "pub(super) fn", "pub fn"),
+    ("list/notes/tape.rs", "use crate::object::This;", "pub type This = *const std::ffi::c_void;"),
+    ("list/notes/tape.rs", "pub(super) ", "pub "),
     ("overlay/advisor.rs", "leonida_menu::input::function_name(MENU_KEY.load(Ordering::Relaxed))", "Some(format!(\"F{}\", MENU_KEY.load(Ordering::Relaxed).wrapping_sub(0x6F)))"),
 ];
 
@@ -94,6 +106,10 @@ pub mod firefly {
     #[path = "<firefly/temporal.rs>"]
     pub mod temporal;
 }
+#[path = "<subrender/wakes.rs>"]
+pub mod wakes;
+#[path = "<list/notes/tape.rs>"]
+pub mod tape;
 "##;
 
 /// Puts them beside what else is made here. What they say of their own crate is of [`src/classic.rs`] here.
@@ -103,7 +119,7 @@ fn classic(out: &Path) {
     let slashes = |path: &Path| path.display().to_string().replace('\\', "/");
     let own = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it")).join("src/classic");
     for &(file, before) in CLASSIC {
-        let path = from.join(file);
+        let path = OF_ANOTHER.iter().find(|(of, _)| *of == file).map_or(from, |(_, folder)| Path::new(folder)).join(file);
         println!("cargo:rerun-if-changed={}", path.display());
         let mut source = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())).replace('\r', "");
         for (_, there, here) in INSTEAD.iter().filter(|(of, ..)| *of == file) {
@@ -160,6 +176,7 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("rays_corners", "rays", "cs_6_6", "corners", &[]),
     ("rays_positions", "rays", "cs_6_6", "positions", &[]),
     ("rays_instances", "rays", "cs_6_6", "instances", &[]),
+    ("alike_corner", "alike", "vs_6_6", "corner", &[]),
     ("rectangles", "rectangles", "gs_6_0", "main", &[]),
     ("rectangles_c4_t2", "rectangles", "gs_6_0", "main", &["-DCOLOUR=float4", "-DFIRST=float2"]),
     ("noughts", "noughts", "cs_6_6", "main", &[]),

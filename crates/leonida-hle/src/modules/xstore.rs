@@ -1,9 +1,9 @@
 //! XStore as an offline console answers it: the game's own licence is
 //! local and active (a full, owned game); the user owns no add-ons, but for
-//! the Ultimate Edition's where the `ultimate_edition` option says so; what
-//! needs the store service (catalog, consumables, purchase and update
-//! pages, collection ids, update checks) fails with the documented store
-//! network error.
+//! the Ultimate Edition's and the Vintage Vice City Pack where the
+//! `ultimate_edition` option says so; what needs the store service (catalog,
+//! consumables, purchase and update pages, collection ids, update checks)
+//! fails with the documented store network error.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
@@ -147,16 +147,18 @@ extern "system" fn license_for_package_async(
 /// The store id of the Ultimate Edition Upgrade, the add-on by which the title
 /// (1.0.2.1) knows the Ultimate Edition.
 const ULTIMATE_EDITION: &str = "9PN4LLBR8RCH";
-/// Whether the user says they own it (the `ultimate_edition` option).
+/// The store id of the Vintage Vice City Pack, the other add-on it asks for.
+const VINTAGE_VICE_CITY_PACK: &str = "9PLVSSH8849X";
+/// Whether the user says they own both (the `ultimate_edition` option).
 static ULTIMATE: AtomicBool = AtomicBool::new(false);
 
 pub fn set_ultimate_edition(owned: bool) {
     ULTIMATE.store(owned, Ordering::Relaxed);
 }
-/// Whether the add-on `store_id` is owned: the Ultimate Edition's where the
-/// user says so, no other ever.
+/// Whether the add-on `store_id` is owned: the Ultimate Edition's and the
+/// Vintage Vice City Pack where the user says so, no other ever.
 fn owns(store_id: &str, ultimate: bool) -> bool {
-    ultimate && store_id == ULTIMATE_EDITION
+    ultimate && [ULTIMATE_EDITION, VINTAGE_VICE_CITY_PACK].contains(&store_id)
 }
 
 /// Says once for each add-on what the title was answered.
@@ -479,11 +481,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_ultimate_edition_is_owned_and_only_where_the_user_says_so() {
-        assert!(owns(ULTIMATE_EDITION, true));
-        assert!(!owns(ULTIMATE_EDITION, false));
-        // The game itself, the other add-on the title asks for, nothing at all.
-        for other in ["9NL3WWNZLZZN", "9PLVSSH8849X", ""] {
+    fn only_the_two_add_ons_are_owned_and_only_where_the_user_says_so() {
+        for add_on in [ULTIMATE_EDITION, VINTAGE_VICE_CITY_PACK] {
+            assert!(owns(add_on, true), "{add_on}");
+            assert!(!owns(add_on, false), "{add_on}");
+        }
+        // The game itself, nothing at all.
+        for other in ["9NL3WWNZLZZN", ""] {
             assert!(!owns(other, true), "{other}");
         }
     }

@@ -1155,9 +1155,9 @@ mod tests {
     }
 
     /// Somebody else has a file open: `others` says with what others may do meanwhile.
-    fn held_open(path: &Path, others: u32) -> std::fs::File {
+    fn held_open(path: &Path, others: u32) -> std::io::Result<std::fs::File> {
         use std::os::windows::fs::OpenOptionsExt as _;
-        std::fs::File::options().read(true).share_mode(others).open(path).unwrap()
+        std::fs::File::options().read(true).share_mode(others).open(path)
     }
 
     #[test]
@@ -1168,27 +1168,35 @@ mod tests {
         let slot = slot_folder(root, "Player");
         write(root, "Player", None, &vec![new("one", b"1"), new("two", b"2")]).unwrap();
         // A scanner has the next version's first file open as soon as it is there, whatever it lets others do. Windows renames no folder then: the save is
-        // made all the same, and at once.
-        let scanner = {
-            let file = slot.join("v2.new/0");
-            std::thread::spawn(move || {
-                let began = Instant::now();
-                while !file.exists() && began.elapsed() < Duration::from_secs(5) {
-                    std::hint::spin_loop();
-                }
-                let held = held_open(&file, ALL);
+        // made all the same, and at once. (On a busy PC the scanner may come too late, and find the folder renamed: it has the one after it, then.)
+        let caught = (2..30).find(|version| {
+            let file = slot.join(format!("v{version}.new/0"));
+            let (tell, over) = std::sync::mpsc::channel::<()>();
+            let scanner = std::thread::spawn(move || {
+                let held = loop {
+                    match held_open(&file, ALL) {
+                        Ok(held) => break held,
+                        Err(_) if over.try_recv() == Err(std::sync::mpsc::TryRecvError::Disconnected) => return false,
+                        Err(_) => std::hint::spin_loop(),
+                    }
+                };
                 std::thread::sleep(Duration::from_millis(400));
                 drop(held);
-            })
-        };
-        write(root, "Player", None, &vec![new("one", b"11")]).unwrap();
-        assert!(!scanner.is_finished(), "it was not held: the test shows nothing");
-        assert_eq!(all(root, "Player"), [("one".into(), b"11".to_vec()), ("two".into(), b"2".to_vec())]);
-        scanner.join().unwrap();
-        assert_eq!(all(root, "Player"), [("one".into(), b"11".to_vec()), ("two".into(), b"2".to_vec())]);
+                true
+            });
+            write(root, "Player", None, &vec![new("one", b"11")]).unwrap();
+            let at_once = !scanner.is_finished();
+            drop(tell);
+            assert_eq!(all(root, "Player"), [("one".into(), b"11".to_vec()), ("two".into(), b"2".to_vec())]);
+            let held = scanner.join().unwrap();
+            assert!(!held || at_once, "the save waited for the scanner");
+            assert_eq!(all(root, "Player"), [("one".into(), b"11".to_vec()), ("two".into(), b"2".to_vec())]);
+            held
+        });
+        let last = slot.join(format!("v{}", caught.expect("it was never held: the test shows nothing")));
         // Another one lets nobody read a file for a while: it is not taken for a slot with nothing in it.
         for name in ["manifest", "blobs", "0"] {
-            let held = held_open(&slot.join("v2").join(name), 0);
+            let held = held_open(&last.join(name), 0).unwrap();
             let ends = std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(200));
                 drop(held);
@@ -1219,7 +1227,7 @@ mod tests {
         // One that is broken for good has nothing to go on with, and is left out.
         std::fs::remove_file(slot_folder(root, "c").join("v1/0")).unwrap();
         assert_eq!(list(), (S_OK, 2));
-        let held = held_open(&slot_folder(root, "b").join("v1/manifest"), 0);
+        let held = held_open(&slot_folder(root, "b").join("v1/manifest"), 0).unwrap();
         let began = Instant::now();
         assert_eq!(list(), (NO_ACCESS, 0));
         assert!(began.elapsed() < PATIENCE + Duration::from_secs(1));
@@ -1239,14 +1247,14 @@ mod tests {
         assert_eq!((list(), told(c"b")), ((S_OK, 2), (S_OK, 1)));
         assert_eq!(all(root, "b"), [(HEADER.into(), b"1".to_vec())]);
         // One with a part that cannot be read looks as good as any, until somebody wants to read it.
-        let held = held_open(&slot_folder(root, "b").join("v1/0"), 0);
+        let held = held_open(&slot_folder(root, "b").join("v1/0"), 0).unwrap();
         assert_eq!(list(), (S_OK, 2));
         assert_eq!(read(root, "b", None), Err(NO_ACCESS));
         assert_eq!((list(), list()), ((S_OK, 1), (S_OK, 1)));
         // Several with the same trouble are one error.
         drop(held);
         assert_eq!(list(), (S_OK, 2));
-        let held = [("a", "v2"), ("b", "v1")].map(|(slot, version)| held_open(&slot_folder(root, slot).join(version).join(MANIFEST), 0));
+        let held = [("a", "v2"), ("b", "v1")].map(|(slot, version)| held_open(&slot_folder(root, slot).join(version).join(MANIFEST), 0).unwrap());
         assert_eq!((list(), list()), ((NO_ACCESS, 0), (S_OK, 0)));
         drop(held);
         assert_eq!(list(), (S_OK, 2));

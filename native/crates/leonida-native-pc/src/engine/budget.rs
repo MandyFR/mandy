@@ -2,7 +2,8 @@
 //!
 //! It asks for one block, as large as a number it has for each kind of console says, cuts every back buffer out of it, and stops the program unless
 //! less than 2 MiB are left. So the number must fit the output of this run: two pictures of that size, and two for the interface, which has a plane
-//! of its own except at 3840x2160. Wide output keeps a separate plane even when both sizes match.
+//! of its own ([`own_plane`]). The console's program draws it into the picture where both are 3840x2160; here it is kept apart there too, as for a
+//! wide output whose sizes match.
 
 /// The default interface size.
 const INTERFACE: (u32, u32) = (3840, 2160);
@@ -83,6 +84,33 @@ static WIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 /// The interface's size if it is narrower than 16:9, its width in the upper half.
 static NARROW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// 0: at 3840x2160 the interface is drawn into the picture, as the engine has it by itself.
+const APART: &str = "LEONIDA_NATIVE_INTERFACE_APART";
+/// There is no room for a plane of the interface's at 3840x2160 ([`no_room_apart`]).
+static NO_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the interface is kept out of a picture that is as large as itself. In the picture it would go through whatever makes others of it, generated
+/// pictures and Frame Warp, and bend. Decided once, whether any of those is on or not: the engine makes its back buffers once, and the player may turn
+/// them on at any time. (origin: NOTICE.md)
+fn apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::enabled(APART)) && !NO_ROOM.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The engine's block could not be made larger. It stops at one that does not fit, so at 3840x2160 the interface goes into the picture.
+pub(crate) fn no_room_apart() {
+    NO_ROOM.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The size of the plane the interface has to itself; none: it is drawn into the picture.
+pub(crate) fn own_plane(output: (u32, u32)) -> Option<(u32, u32)> {
+    plane_for(output, layout(), apart())
+}
+
+fn plane_for((width, height): (u32, u32), layout: Layout, apart: bool) -> Option<(u32, u32)> {
+    ((width, height) != INTERFACE || apart).then(|| layout.plane(width, height))
+}
+
 /// `auto` (by itself), `enabled`: also a picture narrower than 16:9 has an interface of its own shape, `disabled`: always the engine's.
 const MODE: &str = "LEONIDA_NATIVE_INTERFACE_SHAPE";
 /// 80, 100 (by itself) or 120: how large the interface is in percent, where it has a shape of its own.
@@ -117,13 +145,13 @@ pub(crate) fn interface_size(width: u32, height: u32) -> (u32, u32) {
     layout().plane(width, height)
 }
 
-fn bytes_for(width: u32, height: u32, ui: (u32, u32)) -> Option<u32> {
+/// `ui`: the interface's plane, if it has one.
+fn bytes_for(width: u32, height: u32, ui: Option<(u32, u32)>) -> Option<u32> {
     if width == 0 || height == 0 {
         return None;
     }
     let picture = |(w, h): (u32, u32)| u64::from(w.div_ceil(SQUARE)) * u64::from(h.div_ceil(SQUARE)) * SQUARE_BYTES;
-    let interface = if (width, height) == INTERFACE { 0 } else { picture(ui) };
-    u32::try_from((2 * (picture((width, height)) + interface)).next_multiple_of(STEP)).ok()
+    u32::try_from((2 * (picture((width, height)) + ui.map_or(0, picture))).next_multiple_of(STEP)).ok()
 }
 
 /// Makes the block fit an output of this size.
@@ -133,7 +161,8 @@ fn bytes_for(width: u32, height: u32, ui: (u32, u32)) -> Option<u32> {
 pub unsafe fn fit(base: usize, width: u32, height: u32) -> Result<(), String> {
     let sites = super::known(super::places()?.capacities.as_ref(), "the back buffers' block")?.backbuffer_budget;
     let ui = interface_size(width, height);
-    let bytes = bytes_for(width, height, ui).ok_or_else(|| format!("no back buffers for an output of {width}x{height}"))?;
+    let own = own_plane((width, height));
+    let bytes = bytes_for(width, height, own).ok_or_else(|| format!("no back buffers for an output of {width}x{height}"))?;
     if ui != INTERFACE {
         tracing::info!("Ultrawide: planned interface {}x{} for {width}x{height}", ui.0, ui.1);
     }
@@ -150,7 +179,8 @@ pub unsafe fn fit(base: usize, width: u32, height: u32) -> Result<(), String> {
     if u64::from(ui.0) * 9 < u64::from(ui.1) * 16 {
         NARROW.store(u64::from(ui.0) << 32 | u64::from(ui.1), std::sync::atomic::Ordering::Relaxed);
     }
-    tracing::info!("the engine: {} MiB for the back buffers of an output of {width}x{height}", bytes >> 20);
+    let lies = own.map_or("in the picture".into(), |(w, h)| format!("in a plane of its own of {w}x{h}"));
+    tracing::info!("the engine: {} MiB for the back buffers of an output of {width}x{height}, its interface {lies}", bytes >> 20);
     Ok(())
 }
 
@@ -158,9 +188,13 @@ pub unsafe fn fit(base: usize, width: u32, height: u32) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// As the engine has it by itself.
     fn bytes(w: u32, h: u32) -> Option<u32> {
-        bytes_for(w, h, INTERFACE)
+        bytes_for(w, h, plane_for((w, h), AUTO, false))
     }
+
+    const AUTO: Layout = Layout { mode: Mode::Auto, percent: 100 };
+    const SQUEEZED: Layout = Layout { mode: Mode::Disabled, percent: 100 };
 
     fn plane(w: u32, h: u32, mode: Mode) -> (u32, u32) {
         Layout { mode, percent: 100 }.plane(w, h)
@@ -188,7 +222,7 @@ mod tests {
         for (w, h, expected) in [(2560, 1600, (3840, 2400)), (1920, 1200, (3840, 2400)), (1920, 1440, (3840, 2880)), (1280, 1024, (3840, 3072))] {
             assert_eq!(plane(w, h, Mode::Enabled), expected);
             assert!([Mode::Auto, Mode::Disabled].iter().all(|&mode| plane(w, h, mode) == INTERFACE));
-            assert!(bytes_for(w, h, expected) > bytes(w, h));
+            assert!(bytes_for(w, h, Some(expected)) > bytes(w, h));
         }
         assert_eq!(Layout::from_words(Some("enabled"), Some("80")).plane(2560, 1600), (4800, 3000));
         assert_eq!(Layout::from_words(Some("enabled"), Some("120")).plane(2560, 1600), (3200, 2000));
@@ -204,11 +238,30 @@ mod tests {
         for (w, h, expected, mib) in [(5120, 1440, 7680, 188), (3440, 1440, 5160, 128), (2560, 1080, 5120, 108), (3840, 1600, 5184, 136)] {
             let ui = plane(w, h, Mode::Auto);
             assert_eq!(ui, (expected, 2160));
-            assert_eq!(bytes_for(w, h, ui), Some(mib << 20));
+            assert_eq!(bytes_for(w, h, Some(ui)), Some(mib << 20));
         }
         for (w, h) in [(3840, 2160), (1920, 1080), (1280, 1024)] {
             assert_eq!(plane(w, h, Mode::Auto), INTERFACE);
-            assert_eq!(bytes_for(w, h, plane(w, h, Mode::Auto)), bytes(w, h));
+        }
+    }
+
+    #[test]
+    fn at_3840x2160_the_interface_is_kept_apart_unless_somebody_says_no() {
+        for layout in [AUTO, SQUEEZED, Layout { mode: Mode::Enabled, percent: 80 }] {
+            assert_eq!(plane_for(INTERFACE, layout, true), Some(INTERFACE));
+            assert_eq!(plane_for(INTERFACE, layout, false), None);
+            // Any other output has one in any case.
+            for (w, h) in [(2560, 1440), (3840, 1600), (5120, 2160), (3840, 2400)] {
+                assert_eq!(plane_for((w, h), layout, false), Some(layout.plane(w, h)));
+                assert_eq!(plane_for((w, h), layout, true), Some(layout.plane(w, h)));
+            }
+        }
+        // Four pictures of 30 by 17 squares and not two; less than 2 MiB are left of either block.
+        let picture = 30 * 17 * SQUARE_BYTES;
+        for (apart, pictures, mib) in [(false, 2, 64), (true, 4, 128)] {
+            let block = u64::from(bytes_for(3840, 2160, plane_for(INTERFACE, AUTO, apart)).unwrap());
+            assert_eq!(block, mib << 20);
+            assert!((0..STEP).contains(&(block - pictures * picture)));
         }
     }
 
@@ -218,10 +271,11 @@ mod tests {
         assert_eq!((bytes(3840, 2160), bytes(1920, 1080)), (Some(0x0400_0000), Some(0x0520_0000)));
         assert_eq!([(2560, 1440), (1664, 936), (1280, 720)].map(|(w, h)| bytes(w, h)), [Some(0x05E0_0000), Some(0x04E0_0000), Some(0x0480_0000)]);
         // Outputs of another shape: as large as in an earlier port, where they run.
-        assert_eq!([(3440, 1440), (5120, 1440)].map(|(w, h)| bytes(w, h)), [Some(106 << 20), Some(124 << 20)]);
+        let squeezed = |w, h| bytes_for(w, h, plane_for((w, h), SQUEEZED, false));
+        assert_eq!([(3440, 1440), (5120, 1440)].map(|(w, h)| squeezed(w, h)), [Some(106 << 20), Some(124 << 20)]);
         // 30 by 13 squares and the interface's 30 by 17, each twice, 64 KiB each.
-        assert_eq!(bytes(3840, 1600), Some(114 << 20));
-        assert_eq!(bytes(2560, 1080), Some(88 << 20));
+        assert_eq!(squeezed(3840, 1600), Some(114 << 20));
+        assert_eq!(squeezed(2560, 1080), Some(88 << 20));
         assert_eq!((bytes(0, 1440), bytes(2560, 0)), (None, None));
     }
 }

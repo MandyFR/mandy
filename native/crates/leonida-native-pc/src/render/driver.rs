@@ -48,11 +48,69 @@ pub(super) fn with_its_own(device: &ID3D12Device) -> &'static str {
 /// Tells the driver that nothing it has found out about the programs while they ran is of use any more. By that it compiles some of them again, on two
 /// threads of its own beside the game, and puts them into Windows' file: `LEONIDA_NATIVE_RENDER_LEARN=0` says it every second, to see what the learning is
 /// worth and what it costs. (Not to do such a thing at all it can only be told where the PC is set up for developers.)
-pub(super) fn learnt_nothing(device: &ID3D12Device) -> Result<(), String> {
+fn learnt(device: &ID3D12Device, what: Learnt) -> Result<(), String> {
     let device = device.cast::<ID3D12Device6>().map_err(err("a device that learns"))?;
+    let action = match what {
+        Learnt::Enough => D3D12_MEASUREMENTS_ACTION_COMMIT_RESULTS,
+        Learnt::Nothing => D3D12_MEASUREMENTS_ACTION_DISCARD_PREVIOUS,
+    };
     // SAFETY: a plain call; there is nothing to signal.
-    unsafe { device.SetBackgroundProcessingMode(D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED, D3D12_MEASUREMENTS_ACTION_DISCARD_PREVIOUS, None, None) }
-        .map_err(err("what the driver learnt"))
+    unsafe { device.SetBackgroundProcessingMode(D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED, action, None, None) }.map_err(err("what the driver learnt"))
+}
+
+/// What the driver is told of its measuring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Learnt {
+    /// It ends the compiling that goes with it.
+    Enough,
+    Nothing,
+}
+
+/// What it is told, and every how many seconds, for `LEONIDA_NATIVE_RENDER_LEARN`. By itself: that it is enough, while DLSS generates pictures. NVIDIA's
+/// compiler can fail in that work then (in `nvwgf2umx.dll`), and the game ends with it. (As the usual engine's `LEONIDA_DRIVER_WORK`.)
+fn told(asked: Option<&str>, dlss_generates: bool) -> Option<(Learnt, u64)> {
+    const ENOUGH: Option<(Learnt, u64)> = Some((Learnt::Enough, 10));
+    match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0") => Some((Learnt::Nothing, 1)),
+        Some("1") => None,
+        Some("enough") => ENOUGH,
+        _ => ENOUGH.filter(|_| dlss_generates),
+    }
+}
+
+/// Tells it, a turn a second.
+pub(super) struct Learning {
+    device: ID3D12Device,
+    asked: Option<String>,
+    /// The last thing it was told; an error is the last word.
+    said: Option<Learnt>,
+    refused: bool,
+}
+
+impl Learning {
+    pub(super) fn of(device: &ID3D12Device) -> Learning {
+        Learning { device: device.clone(), asked: std::env::var("LEONIDA_NATIVE_RENDER_LEARN").ok(), said: None, refused: false }
+    }
+
+    pub(super) fn turn(&mut self, turn: u64) {
+        let dlss = || super::generate::makes() && super::generate::stands().1 == super::generate::Generator::Dlss;
+        let Some((what, every)) = told(self.asked.as_deref(), dlss()).filter(|_| !self.refused) else { return };
+        if !turn.is_multiple_of(every) {
+            return;
+        }
+        match learnt(&self.device, what) {
+            Err(why) => {
+                self.refused = true;
+                tracing::warn!(why, "PC renderer: the driver goes on learning");
+            }
+            Ok(()) if self.said != Some(what) => {
+                self.said = Some(what);
+                let what = if what == Learnt::Enough { "it has learnt enough of the programs" } else { "what it learnt of the programs is of no use" };
+                tracing::info!("PC renderer: the driver is told every {every} s that {what} (LEONIDA_NATIVE_RENDER_LEARN)");
+            }
+            Ok(()) => {}
+        }
+    }
 }
 
 /// A number no start had before, as far as anybody can tell.
@@ -339,7 +397,17 @@ impl Place {
     }
 }
 
-/// The time the threads of this process took that the driver compiles on with behind everybody.
+/// The threads of this process that the driver compiles on with behind everybody.
+fn its_threads() -> impl Iterator<Item = u32> {
+    leonida_native_loader::Thread::others().into_iter().filter(|t| t.name().starts_with("D3D Background")).map(|t| t.id())
+}
+
+/// Puts the new ones among them aside, if that is asked for ([`super::driver_aside`]).
+pub(super) fn put_aside(placed: &mut Vec<u32>) {
+    super::driver_aside::put(its_threads(), placed);
+}
+
+/// The time they took.
 pub(super) fn behind() -> Duration {
     let of = |id| {
         // SAFETY: a handle for the one question, closed behind it.
@@ -353,7 +421,7 @@ pub(super) fn behind() -> Duration {
             Some(Duration::from_nanos((hundreds(kernel) + hundreds(user)) * 100))
         }
     };
-    leonida_native_loader::Thread::others().iter().filter(|t| t.name().starts_with("D3D Background")).filter_map(|t| of(t.id())).sum()
+    its_threads().filter_map(of).sum()
 }
 
 /// Thousandths of a millisecond a second, by the last two looks.
@@ -463,10 +531,12 @@ mod tests {
     }
 
     #[test]
-    fn what_the_driver_learnt_may_be_thrown_away() {
+    fn what_the_driver_learnt_may_be_thrown_away_or_be_enough() {
         let Some(gpu) = Gpu::get() else { return };
         // (Without Windows' developer mode. To keep it from learning at all would take that.)
-        assert_eq!(learnt_nothing(&gpu.device), Ok(()));
+        for what in [Learnt::Nothing, Learnt::Enough] {
+            assert_eq!(learnt(&gpu.device, what), Ok(()), "{what:?}");
+        }
     }
 
     #[test]
@@ -538,6 +608,14 @@ mod tests {
             assert!(!Place { name: name.into(), made: 0, bytes: 0, ..Default::default() }.is_in(&local));
         }
         let _ = std::fs::remove_dir_all(&local);
+    }
+
+    #[test]
+    fn it_has_learnt_enough_while_dlss_generates_pictures() {
+        let of = |asked| [false, true].map(|dlss| told(asked, dlss));
+        let (enough, nothing) = (Some((Learnt::Enough, 10)), Some((Learnt::Nothing, 1)));
+        assert_eq!([None, Some(""), Some("what")].map(of), [[None, enough]; 3]);
+        assert_eq!([Some("0"), Some(" 1 "), Some("Enough")].map(of), [[nothing; 2], [None; 2], [enough; 2]]);
     }
 
     #[test]

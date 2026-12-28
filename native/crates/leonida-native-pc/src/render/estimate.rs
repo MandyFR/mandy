@@ -502,7 +502,7 @@ impl Recorder {
         }
     }
 
-    /// The light the engine measured is no less than the light around.
+    /// The light the engine measured is no less than an eighth of the light around.
     unsafe fn light_measured(&mut self, list: &ID3D12GraphicsCommandList7, pipe: Pipe, roots: &Roots, share: f32) {
         // SAFETY: the caller's: the engine's program wrote these bytes just now.
         unsafe {
