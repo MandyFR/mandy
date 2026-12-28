@@ -59,6 +59,9 @@ pub struct Stats {
     /// Unix time PLAY last started the game, and when that game ended.
     pub last_start_at: Option<u64>,
     pub last_stop_at: Option<u64>,
+    /// Pictures a second of the last game of the native engine's, computed and shown (on a Mac: `native_engine::last_pictures`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_pictures: Option<[u32; 2]>,
     /// How much of the card's memory the last game took (video_memory.rs); absent until one ran long enough.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub video_memory: Option<VideoMemory>,

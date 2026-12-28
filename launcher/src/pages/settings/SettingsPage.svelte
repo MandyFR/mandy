@@ -34,6 +34,7 @@
   import { SETTINGS_TABS, TAB_LABEL } from './tabs'
   import UntestedFold from './UntestedFold.svelte'
   import UpscalingCallout from './UpscalingCallout.svelte'
+  import PictureCard from './PictureCard.svelte'
   import VideoMemoryCard from './VideoMemoryCard.svelte'
 
   /** The tab to open on (another page's link); the first one otherwise. */
@@ -300,6 +301,7 @@
   </div>
 
   <div class="side">
+    {#if onMac()}<PictureCard />{/if}
     <VideoMemoryCard />
     <HelpCard {topic} />
   </div>

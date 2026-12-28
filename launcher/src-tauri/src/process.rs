@@ -2004,6 +2004,13 @@ impl Runner {
                 const LINES: usize = 400;
                 let end = native_engine::log_end(&config, LINES);
                 output.lines(&end.into_iter().map(|text| Line { source: "native", text }).collect::<Vec<_>>());
+                #[cfg(target_os = "macos")]
+                if let Some((made, shown)) = native_engine::last_pictures(&config)
+                    && let Some((_, record)) = &mut output.taken.record
+                {
+                    record.last_pictures = Some([made, shown]);
+                    output.save_record();
+                }
                 if let Ok(report) = &mut result {
                     report.mods.extend(native_engine::last_mods(&config).into_iter().take(5).map(|name| name.chars().take(40).collect::<String>()));
                     // (Where Windows' own code, or a driver, was called from: the game's place is in the calls.)
@@ -4096,6 +4103,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             last_full_precompile_made: Some(1234),
             last_start_at: Some(500),
             last_stop_at: Some(600),
+            last_pictures: None,
             video_memory: None,
             prepared_for: None,
         }

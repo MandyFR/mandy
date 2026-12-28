@@ -256,6 +256,32 @@ pub fn last_mods(config: &Config) -> Vec<String> {
     log.map_or_else(Vec::new, |log| mods(&String::from_utf8_lossy(&log)))
 }
 
+/// Pictures a second of a game by its log: what it computed, and what was shown with the generated ones; each the middle one of its five-second lines. (Its
+/// menus and what loads run at hundreds: they are left out.)
+fn pictures(log: &str) -> Option<(u32, u32)> {
+    const MOST: f64 = 125.0;
+    let line = |line: &str| {
+        let rest = line.split_once("render::frames: ")?.1;
+        let made: f64 = rest.split_once(" fps, ")?.0.parse().ok()?;
+        let shown = rest.split_once(" fps with generated ones").and_then(|(before, _)| before.rsplit(' ').next()?.parse().ok());
+        (made <= MOST).then_some((made, shown.unwrap_or(made)))
+    };
+    let mut all: Vec<(f64, f64)> = log.lines().skip_while(|text| !text.contains("render::frames: runs as: ")).filter_map(line).collect();
+    // (Less than half a minute is no game yet.)
+    if all.len() < 6 {
+        return None;
+    }
+    all.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let (made, shown) = all[all.len() / 2];
+    Some((made.round() as u32, shown.round() as u32))
+}
+
+/// [`pictures`] of its last game.
+pub fn last_pictures(config: &Config) -> Option<(u32, u32)> {
+    let log = folder(config).and_then(|folder| fs::read(folder.join("logs/native.log")).ok())?;
+    pictures(&String::from_utf8_lossy(&log))
+}
+
 /// The end of its log, for the Console and a report: what leonida.exe says of it is a few lines alone.
 pub fn log_end(config: &Config, lines: usize) -> Vec<String> {
     let Some(path) = folder(config).map(|folder| folder.join("logs/native.log")) else { return Vec::new() };
@@ -366,6 +392,22 @@ mod tests {
         let engine = include_str!("../../../native/crates/leonida-native-loader/src/crash.rs");
         assert!(engine.contains(r#""unix time {now}, process {}\n{text}""#) && engine.contains(r#""mandy: {what} {:#010x} at {}{detail}""#));
         assert!(include_str!("../../../native/crates/leonida-native-pc/src/start.rs").contains(r#"join("native-crashes.log")"#));
+    }
+
+    #[test]
+    fn a_games_pictures_a_second_are_the_middle_ones_of_play() {
+        let made = |fps: f64, shown: &str| format!("T INFO x::render::frames: {fps:.1} fps, 30.0 ms a frame, the longest 50.0 ms, 2 long; {shown}11642 of 12661 MiB on the card\n");
+        let play = |all: &[(f64, u32)]| all.iter().map(|(fps, shown)| made(*fps, &format!("{shown} fps with generated ones; "))).collect::<String>();
+        let menus = made(400.0, "");
+        let begins = "T INFO x::render::frames: runs as: Xbox Series X, 2304x1440\n";
+        let game = play(&[(26.4, 54), (27.0, 55), (12.0, 20), (30.2, 60), (28.1, 56), (27.6, 55)]);
+        assert_eq!(pictures(&format!("{menus}{begins}{menus}{game}")), Some((28, 55)));
+        assert_eq!(pictures(&format!("{begins}{}", made(41.3, "").repeat(6))), Some((41, 41)), "none are generated");
+        assert_eq!(pictures(&format!("{begins}{}", play(&[(30.0, 60); 5]))), None, "too short");
+        assert_eq!((pictures(""), pictures(&game)), (None, None), "it never began");
+        // The lines are the engine's own.
+        let engine = [include_str!("../../../native/crates/leonida-native-pc/src/render/figures.rs"), include_str!("../../../native/crates/leonida-native-pc/src/render/frames.rs")];
+        assert!(engine[0].contains("\"runs as: ") && engine[1].contains("{n} fps with generated ones"));
     }
 
     #[test]

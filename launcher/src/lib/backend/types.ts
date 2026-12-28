@@ -767,6 +767,8 @@ export interface LauncherStats {
   lastFullPrecompileMade?: number | null
   lastStartAt?: number | null
   lastStopAt?: number | null
+  /** Pictures a second of the last game, computed and shown (on a Mac). */
+  lastPictures?: [number, number] | null
   /** Absent until a game ran for a minute or so. */
   videoMemory?: VideoMemory | null
   preparedFor: PreparedFor | null

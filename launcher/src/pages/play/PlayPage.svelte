@@ -7,6 +7,7 @@
   import type { PlayScreen } from '../../lib/state/playScreen'
   import { compileSteps, headlineId, isSummaryScreen, notOpacity } from '../../lib/state/playView'
   import { setupIssues } from '../../lib/state/setupView'
+  import { onMac } from '../../lib/util'
   import PlayButton from '../../lib/ui/PlayButton.svelte'
   import NativeBadge from '../../app/NativeBadge.svelte'
   import EngineChoice from './EngineChoice.svelte'
@@ -21,6 +22,7 @@
   import RecommendedHint from './RecommendedHint.svelte'
   import RunNotice from './RunNotice.svelte'
   import SavesDrawer from './SavesDrawer.svelte'
+  import LastGameLine from './LastGameLine.svelte'
   import SavesLine from './SavesLine.svelte'
   import StatusLine from './StatusLine.svelte'
   import UnderLine from './UnderLine.svelte'
@@ -163,6 +165,7 @@
       />
       {#if isSummaryScreen(screen)}
         <SavesLine onopen={() => (savesOpen = true)} />
+        {#if onMac()}<LastGameLine />{/if}
       {/if}
       {#if isSummaryScreen(screen) && !installing}
         <RecommendedHint waits={run.active || stores.profileActive.current || recommend.busy} />
