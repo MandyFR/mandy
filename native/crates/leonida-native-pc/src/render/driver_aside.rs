@@ -1,4 +1,5 @@
-//! The driver's compiles behind the game, kept off the processors a frame is made on (`LEONIDA_NATIVE_DRIVER_ASIDE=1`, off by itself).
+//! The driver's compiles behind the game, kept off the processors a frame is made on (`LEONIDA_NATIVE_DRIVER_ASIDE`: on by itself on
+//! Intel's cards, whose driver kept four processors of a player's sixteen busy in the usual engine while a quarter of the sound came too late).
 //!
 //! For minutes after pipelines were made or read the driver compiles their programs again, better fitted to how they are used, on idle threads of
 //! Direct3D's ("D3D Background Thread N"). They run where a processor has nothing else to do: that may be the other half of a core the engine's
@@ -20,7 +21,13 @@ const LEAST: u32 = 12;
 
 fn asked_for() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| ["LEONIDA_NATIVE_DRIVER_ASIDE", "LEONIDA_DRIVER_THREADS_ASIDE"].iter().any(|name| leonida_native_core::switch::on(name)))
+    *ON.get_or_init(|| wanted(|name| std::env::var(name).ok(), super::card::intels()))
+}
+
+/// What somebody said, by this engine's name first; without a word, whether it is a card of Intel's.
+fn wanted(said: impl Fn(&str) -> Option<String>, intels: bool) -> bool {
+    let said = ["LEONIDA_NATIVE_DRIVER_ASIDE", "LEONIDA_DRIVER_THREADS_ASIDE"].iter().filter_map(|name| said(name)).find(|v| !v.trim().is_empty());
+    said.map_or(intels, |v| ["1", "on", "true", "yes"].contains(&v.trim().to_ascii_lowercase().as_str()))
 }
 
 /// Where they go, of the processors `allowed` with the slow ones `slow`. None: they stay where they are.
@@ -93,6 +100,13 @@ fn settle(id: u32, to: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn by_itself_it_is_for_intels_cards() {
+        assert_eq!([true, false].map(|intels| wanted(|_| None, intels)), [true, false]);
+        assert!(!wanted(|name| (name == "LEONIDA_DRIVER_THREADS_ASIDE").then(|| "0".into()), true));
+        assert!(wanted(|name| Some(if name == "LEONIDA_NATIVE_DRIVER_ASIDE" { "1".into() } else { "0".into() }), false));
+    }
 
     #[test]
     fn they_get_the_slow_cores_or_the_last_few_of_many() {

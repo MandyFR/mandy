@@ -4619,8 +4619,6 @@ fn create() -> windows::core::Result<Host> {
         // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
         // moment they stopped (one run), but whether
         // the card is slower with the shaders it then keeps is not known.
-        // (`LEONIDA_DRIVER_THREADS_ASIDE` moves the threads and keeps the work.)
-        crate::driverthreads::start();
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -4709,6 +4707,8 @@ fn create() -> windows::core::Result<Host> {
         // hit's getters: the listed structure walks (`leonida_shader::emit::sites`).
         let queries = raytracing_tier(&device).is_none_or(|t| t >= D3D12_RAYTRACING_TIER_1_1.0);
         let intel = vendor == Some(0x8086);
+        // (Moves the threads of the runtime's background work and keeps the work, see above.)
+        crate::driverthreads::start(intel);
         // (Where rays all miss, the programs that trace are translated for their replacements, which stand in for all.)
         let rays_miss = crate::shader_replace::rays_miss(queries, intel);
         leonida_shader::emit::sites::set_host_rt(queries || rays_miss, intel);
