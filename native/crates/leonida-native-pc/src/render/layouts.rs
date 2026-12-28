@@ -210,6 +210,41 @@ impl Pending {
     }
 }
 
+/// Puts what takes a texture of `mips` levels and `slices` slices from one set of layouts to another into as few parts as neighbours allow. `steps`: of
+/// each subresource, from what to what; each that changes is in one of the parts, no other is in any.
+fn parts([mips, slices]: [u32; 2], steps: &[(Layout, Layout)], mut put: impl FnMut(Layout, Layout, Option<Range>)) {
+    let Some(&first) = steps.first() else { return };
+    if steps.iter().all(|step| *step == first) {
+        if first.0 != first.1 {
+            put(first.0, first.1, None);
+        }
+        return;
+    }
+    // (Levels beside each other, and slices beside each other whose levels do the same; never over a hole or another plane.)
+    for (plane, steps) in steps.chunks_exact((mips * slices) as usize).enumerate() {
+        let row = |s: u32| &steps[(s * mips) as usize..((s + 1) * mips) as usize];
+        let mut s = 0;
+        while s < slices {
+            let end = (s + 1..slices).find(|&end| row(end) != row(s)).unwrap_or(slices);
+            let mut m = 0;
+            while m < mips {
+                let (start, step) = (m, row(s)[m as usize]);
+                m = (m + 1..mips).find(|&m| row(s)[m as usize] != step).unwrap_or(mips);
+                if step.0 != step.1 {
+                    put(step.0, step.1, Some(Range { mips: [start, m - start], slices: [s, end - s], planes: [plane as u32, 1] }));
+                }
+            }
+            s = end;
+        }
+    }
+}
+
+/// `LEONIDA_NATIVE_BARRIERS_SETTLE=0`: what changes a texture several times before a command is given to the card step by step ([`Tracker::settle`]).
+fn settles() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::stays_on("LEONIDA_NATIVE_BARRIERS_SETTLE"))
+}
+
 /// One texture barrier.
 fn barrier(resource: usize, from: Layout, to: Layout, range: Option<Range>) -> D3D12_TEXTURE_BARRIER {
     let ((before, wrote), (after, does)) = (from.uses(), to.uses());
@@ -323,6 +358,9 @@ pub(crate) struct Tracker {
     /// Scratch lists of barriers, kept between emits.
     before: Vec<D3D12_TEXTURE_BARRIER>,
     after: Vec<D3D12_TEXTURE_BARRIER>,
+    /// The same for [`Self::settle`].
+    several: Vec<usize>,
+    steps: Vec<(Layout, Layout)>,
     pub(crate) counts: Counts,
 }
 
@@ -508,8 +546,54 @@ impl Tracker {
         self.states.get(&tex.id).map_or(Layout::Home, |s| s.now[subresource])
     }
 
+    /// No command has seen a layout between two changes that wait. So of a texture that was changed several times only the way from the first to the
+    /// last counts, in as few parts as there can be, and no part has to wait for another: one call does for all. Where a depth texture's twins take
+    /// over or give back, texels are copied on the way, and everything stays as it was said.
+    fn settle(&mut self) {
+        let changes = &mut self.pending.changes;
+        if changes.len() < 2 || changes.iter().any(Change::hands_over) {
+            return;
+        }
+        // The textures with more than one change.
+        let several = &mut self.several;
+        several.clear();
+        several.extend(changes.iter().map(|c| c.resource));
+        several.sort_unstable();
+        let mut before = 0;
+        several.retain(|&r| std::mem::replace(&mut before, r) == r);
+        several.dedup();
+        for &resource in several.iter() {
+            // (What has changed is alive, and has a state as long as it waits.)
+            let Some(state) = self.states.values().find(|s| windows::core::Interface::as_raw(&s.tex.resource) as usize == resource) else { continue };
+            let [mips, slices, _] = shape(&state.tex);
+            self.steps.clear();
+            self.steps.extend(state.now.iter().map(|&now| (now, now)));
+            // Backwards from the layouts it is to have, to those it has on the card.
+            let mut like = None;
+            for c in changes.iter().rev().filter(|c| c.resource == resource) {
+                like = Some(*c);
+                let all = c.range.unwrap_or_else(|| Range::whole(&state.tex));
+                all.each(mips, slices).for_each(|i| self.steps[i].0 = c.from);
+            }
+            let Some(like) = like else { continue };
+            // As in [`Pending::push`]: what went to and fro has no barrier left, but what was written before must still be seen.
+            self.memory |= changes.iter().filter(|c| c.resource == resource).any(|c| {
+                let all = c.range.unwrap_or_else(|| Range::whole(&state.tex));
+                all.each(mips, slices).any(|i| self.steps[i].0 == self.steps[i].1)
+            });
+            changes.retain(|c| c.resource != resource);
+            parts([mips, slices], &self.steps, |from, to, range| changes.push(Change { from, to, range, ..like }));
+        }
+        // (Those with one change each never met anything.)
+        self.pending.before.clear();
+        self.pending.batch = 0;
+    }
+
     /// Puts the barriers that wait into the list.
     pub(crate) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) {
+        if settles() {
+            self.settle();
+        }
         if self.pending.changes.is_empty() {
             if self.memory {
                 self.counts.emitted += u64::from(put(list, true, &[]));
@@ -635,8 +719,7 @@ mod tests {
         let target = |tex: &Arc<Tex>, range, layout| Bound { tex: tex.clone(), range, layout };
         let level = |m| Range { mips: [m, 1], slices: [0, 1], planes: [0, 1] };
         let work = crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        // (The second time level 3 is written already, so its neighbours change one by one, and level 2 in the barrier that waits for it.)
-        for calls in [4, 2] {
+        for calls in [2, 2] {
             t.enter();
             gpu.run(|l| {
                 // (A list of barriers alone is something the debug layer remarks on.)
@@ -668,7 +751,7 @@ mod tests {
                 t.unbind();
                 t.emit(l);
                 assert_eq!((t.layout(&other, 0), t.layout(&depth, 1)), (Layout::Home, Layout::Home));
-                // Changed twice before a command: one barrier where it is the same part, two calls where it is not.
+                // Changed twice before a command: one barrier where it is the same part, one call too where it is not.
                 let before = (t.counts.emitted, t.counts.textures);
                 t.state(&colour, level(2), false, true);
                 t.bind(&[target(&colour, level(2), Layout::Target)]);
@@ -697,6 +780,105 @@ mod tests {
         assert!(t.pending.changes.is_empty());
         t.enter();
         assert_eq!(t.pending.changes.len(), 1);
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    /// What a card would make of the barriers that wait: each batch's are of different parts, and find the layouts they name. How many there are.
+    fn follow(p: &Pending, card: &mut std::collections::HashMap<usize, Vec<Layout>>) -> usize {
+        let starts: Vec<_> = p.before.iter().copied().chain([p.batch, p.changes.len()]).collect();
+        for batch in starts.windows(2) {
+            let mut seen = std::collections::HashSet::new();
+            for c in &p.changes[batch[0]..batch[1]] {
+                let layouts = card.get_mut(&c.resource).expect("one of the test's");
+                let which: Vec<_> = c.range.map_or_else(|| (0..layouts.len()).collect(), |r| r.each(c.of[0], c.of[1]).collect());
+                for i in which {
+                    assert!(seen.insert((c.resource, i)), "a part twice in one call");
+                    assert_eq!(layouts[i], c.from);
+                    layouts[i] = c.to;
+                }
+            }
+        }
+        p.changes.len()
+    }
+
+    /// Whatever is said between two commands: settled, the barriers lead to the same layouts, in one call, and a part that went to and fro still waits.
+    #[test]
+    fn settled_barriers_lead_to_the_same_layouts_in_one_call() {
+        let Some(gpu) = Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).unwrap();
+        let colours = [(); 2].map(|()| texture(&textures, 4, 3, 28, TARGET | UNORDERED));
+        let depth = texture(&textures, 1, 2, 45, DEPTH);
+        let raw = |x: &Arc<Tex>| windows::core::Interface::as_raw(&x.resource) as usize;
+        let all = [&colours[0], &colours[1], &depth];
+        let mut card: std::collections::HashMap<usize, Vec<Layout>> = all.iter().map(|x| (raw(x), vec![Layout::Home; shape(x).iter().product::<u32>() as usize])).collect();
+        let mut seed = 0x1234_5678_u32;
+        let mut next = |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % n
+        };
+        let mut t = Tracker::default();
+        let work = crate::render::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE);
+        let (mut told, mut settled, mut several) = (0, 0, 0);
+        for _ in 0..24 {
+            t.enter();
+            gpu.run(|l| {
+                for command in 0..13 {
+                    for _ in 0..1 + next(6) {
+                        let tex = all[next(2) as usize];
+                        let (m, s) = (next(4), next(3));
+                        let part = if next(4) == 0 { Range::whole(tex) } else { Range { mips: [m, 1 + next(4 - m)], slices: [s, 1 + next(3 - s)], planes: [0, 1] } };
+                        match next(6) {
+                            0 => t.state(tex, part, false, true),
+                            1 | 2 => t.state(tex, part, true, true),
+                            3 => {
+                                let colour = Bound { tex: tex.clone(), range: Range { mips: [m, 1], slices: [s, 1], planes: [0, 1] }, layout: Layout::Target };
+                                let plane = |p| Range { planes: [p, 1], ..Range::whole(&depth) };
+                                let stencil = if next(2) == 0 { Layout::Depth } else { Layout::DepthRead };
+                                t.bind(&[
+                                    colour,
+                                    Bound { tex: depth.clone(), range: plane(0), layout: Layout::DepthRead },
+                                    Bound { tex: depth.clone(), range: plane(1), layout: stencil },
+                                ]);
+                            }
+                            4 => t.unbind(),
+                            _ => {
+                                t.visit(tex, part);
+                                t.after_visit(tex, part);
+                            }
+                        }
+                    }
+                    if command == 12 {
+                        t.leave();
+                    }
+                    let (mut stepwise, before) = (card.clone(), t.memory);
+                    several += t.pending.before.len();
+                    told += follow(&t.pending, &mut stepwise);
+                    let same = |i: usize, x: &Arc<Tex>| stepwise[&raw(x)][i] == card[&raw(x)][i];
+                    let moved: Vec<(usize, Option<Range>)> = t.pending.changes.iter().map(|c| (c.resource, c.range)).collect();
+                    t.settle();
+                    // (Whoever went to and fro is waited for.)
+                    let returns = moved.iter().any(|(r, range)| {
+                        let x = all.iter().find(|x| raw(x) == *r).unwrap();
+                        let [m, s, _] = shape(x);
+                        range.unwrap_or_else(|| Range::whole(x)).each(m, s).any(|i| same(i, x))
+                    });
+                    assert_eq!(t.memory, before || returns);
+                    assert!(t.pending.before.is_empty() && t.pending.batch == 0);
+                    settled += follow(&t.pending, &mut card);
+                    assert_eq!(card, stepwise);
+                    for x in all {
+                        assert!((0..card[&raw(x)].len()).all(|i| t.layout(x, i) == card[&raw(x)][i]));
+                    }
+                    t.emit(l);
+                    // SAFETY: a buffer of ours that outlives the run. (A list of barriers alone is something the debug layer remarks on.)
+                    unsafe { l.WriteBufferImmediate(1, &D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: work.GetGPUVirtualAddress(), Value: 1 }, None) };
+                }
+            });
+        }
+        assert!(settled < told && several > 50, "{settled} of {told} barriers, {several} calls less");
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
     }

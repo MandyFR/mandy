@@ -6,7 +6,7 @@
 //! others. A stretch is looked for from the first heap on, so that the last ones run empty and can go. When much of the heaps is free and none is
 //! empty, the textures of the emptiest move into the others ([`Card::choose`]): a texture is the same one wherever it lies ([`Tex`], [`Made`]).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
@@ -54,6 +54,16 @@ const CHUNK: u64 = 16 << 20;
 const CHUNKS: usize = 16;
 /// Buffers for rows that nobody has used for a while go, but for these.
 const CHUNKS_KEPT: usize = 2;
+/// More than those stay for so long after they were last wanted. (While one plays something is always loaded: a pause would never come.)
+const CHUNK_RESTS: Duration = Duration::from_secs(30);
+
+/// `LEONIDA_NATIVE_ROWS_GO=0`: buffers a rush needed go only once nobody has laid out rows for a while ([`KEPT`]).
+fn rows_go() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::stays_on("LEONIDA_NATIVE_ROWS_GO"))
+}
+/// Textures nobody sees yet get a list of their own when finer levels with at least so many bytes are before them ([`Card::ahead`]).
+const AHEAD: u64 = 4 << 20;
 /// Bytes of one buffer of rows kept for the RAM-VRAM cache (GPU-visible system memory).
 const SNAPSHOT_CHUNK: u64 = 16 << 20;
 /// Why a snapshot could not be made room for: the limit is reached, not the card or the PC.
@@ -420,6 +430,8 @@ struct Chunk {
     resource: ID3D12Resource,
     cpu: usize,
     bytes: u64,
+    /// When rows were begun in it last.
+    taken: Mutex<Instant>,
 }
 
 #[derive(Default)]
@@ -580,6 +592,13 @@ pub(super) struct Job {
     pub(super) since: Instant,
 }
 
+impl Job {
+    /// Of rows for the card.
+    fn bytes(&self) -> u64 {
+        self.uploads.iter().map(|u| u.bytes).sum()
+    }
+}
+
 /// Textures that are to be filled: those somebody stands still for ([`Card::first`]), and the rest, behind them.
 #[derive(Default)]
 struct Jobs {
@@ -615,6 +634,8 @@ pub(super) struct Counts {
     alive: AtomicU64,
     alive_bytes: AtomicU64,
     lists: AtomicU64,
+    /// Lists that went before finer levels which had been asked for earlier.
+    ahead: AtomicU64,
     uploaded: AtomicU64,
     parts: AtomicU64,
     parts_kept: AtomicU64,
@@ -650,9 +671,13 @@ pub(super) struct Card {
     /// What is left until textures go beside the card ([`limit::left`]), less what was made since that was looked at.
     left: AtomicI64,
     room: Mutex<Room>,
+    /// Whoever makes another buffer for rows. (Never kept while waiting for the card: the worker may wait for it.)
+    widen: Mutex<()>,
     snapshots: Arc<SnapshotPool>,
     jobs: Mutex<Jobs>,
     captures: Mutex<VecDeque<Capture>>,
+    /// Textures nobody sees yet go before finer levels ([`Card::ahead`]).
+    goes_ahead: bool,
     /// How many stand still for a texture just now.
     waited: AtomicU32,
     /// Set when there is something to do; set when the card has come so far.
@@ -697,7 +722,9 @@ impl Card {
                 snapshots: Arc::new(SnapshotPool::default()),
                 jobs: Mutex::default(),
                 captures: Mutex::default(),
-            waited: AtomicU32::new(0),
+                goes_ahead: super::stays_on("LEONIDA_NATIVE_FILES_AHEAD"),
+                widen: Mutex::default(),
+                waited: AtomicU32::new(0),
                 woken: [Event::new()?, Event::new()?],
                 adapter,
                 failures: Mutex::default(),
@@ -960,7 +987,7 @@ impl Card {
             self.device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made).map_err(err("room for rows"))?;
             let resource = made.ok_or("no room for rows")?;
             resource.Map(0, None, Some(&mut cpu)).map_err(err("its mapping"))?;
-            Ok(Arc::new(Chunk { resource, cpu: cpu as usize, bytes }))
+            Ok(Arc::new(Chunk { resource, cpu: cpu as usize, bytes, taken: Mutex::new(Instant::now()) }))
         }
     }
 
@@ -971,6 +998,7 @@ impl Card {
             return Ok((self.chunk(bytes)?, 0));
         }
         let mut waited = false;
+        let mut widening = None;
         loop {
             {
                 let mut room = lock(&self.room);
@@ -982,23 +1010,32 @@ impl Card {
                         return Ok((chunk.clone(), at));
                     }
                 }
-                room.now = None;
-                let free = room.all.iter().find(|c| Arc::strong_count(c) == 1).cloned();
+                // (The last one is free as well when nothing in it is left on its way.)
+                let last = room.now.take();
+                let its = |c: &Arc<Chunk>| 1 + usize::from(last.as_ref().is_some_and(|(l, _)| Arc::ptr_eq(l, c)));
+                if let Some(c) = room.all.iter().find(|c| Arc::strong_count(c) == its(c)).cloned() {
+                    *lock(&c.taken) = Instant::now();
+                    room.now = Some((c.clone(), bytes));
+                    return Ok((c, 0));
+                }
                 // (Only for the card, and only while it has something to do.)
-                let next = match free {
-                    Some(c) => Some(c),
-                    None if room.all.len() < CHUNKS || !patient || !self.busy() => {
-                        let c = self.chunk(CHUNK)?;
-                        room.all.push(c.clone());
-                        Some(c)
-                    }
-                    None => None,
-                };
-                if let Some(c) = next {
+                let widens = room.all.len() < CHUNKS || !patient;
+                drop(room);
+                if widens || !self.busy() {
+                    // One thread makes another, which takes the driver a while, and the others go on in what there is meanwhile. Whoever comes to it second
+                    // looks again first.
+                    let Some(_one) = &widening else {
+                        widening = Some(lock(&self.widen));
+                        continue;
+                    };
+                    let c = self.chunk(CHUNK)?;
+                    let mut room = lock(&self.room);
+                    room.all.push(c.clone());
                     room.now = Some((c.clone(), bytes));
                     return Ok((c, 0));
                 }
             }
+            widening = None;
             if !waited {
                 self.counts.waits.fetch_add(1, Relaxed);
                 waited = true;
@@ -1284,13 +1321,62 @@ impl Card {
     }
 
     /// Jobs for one list. (Those somebody stands still for have one of their own: it is short.)
+    /// Jobs for a list that goes before the next one: textures nobody sees yet. In the lists with finer levels asked for earlier they would be shown only
+    /// when the card has copied all of those. None: nothing is gained by it. (`LEONIDA_NATIVE_FILES_AHEAD=0`: there are no such lists.)
+    ///
+    /// Every handle's jobs stay in their order, and one behind the job that fills its texture. (A finer level's older texture was filled for the same
+    /// handle.) Whoever calls this lets [`Card::next`] have its turn in between, so finer levels wait for one such list at the most.
+    fn ahead(&self) -> Vec<Job> {
+        let mut all = lock(&self.jobs);
+        let jobs = &mut all.rest;
+        // (Mostly there is no such thing.)
+        if !self.goes_ahead || jobs.len() < 2 || jobs.iter().filter(|j| j.kept.is_some()).map(Job::bytes).sum::<u64>() < AHEAD {
+            return Vec::new();
+        }
+        let (mut waiting, mut unfilled) = (HashSet::new(), HashSet::new());
+        let (mut bytes, mut before, mut many, mut gains) = (0, 0, 0, false);
+        let mut goes = Vec::with_capacity(jobs.len());
+        for j in &*jobs {
+            if bytes >= AT_ONCE || goes.len() >= jobs.len().min(16 * MANY) || many >= MANY {
+                break;
+            }
+            let go = j.kept.is_none() && !waiting.contains(&j.handle) && !unfilled.contains(&Arc::as_ptr(&j.into));
+            if go {
+                bytes += j.bytes();
+                many += 1;
+                gains |= !j.uploads.is_empty() && before >= AHEAD;
+            } else {
+                before += j.bytes();
+                waiting.insert(j.handle);
+                unfilled.insert(Arc::as_ptr(&j.into));
+            }
+            goes.push(go);
+        }
+        if !gains {
+            return Vec::new();
+        }
+        let (mut list, mut left) = (Vec::new(), 0);
+        for go in goes {
+            let j = jobs.pop_front().expect("one of those just seen");
+            if go {
+                list.push(j);
+            } else {
+                left += 1;
+                jobs.push_back(j);
+            }
+        }
+        jobs.rotate_right(left);
+        self.counts.ahead.fetch_add(1, Relaxed);
+        list
+    }
+
     fn next(&self) -> Vec<Job> {
         let mut jobs = lock(&self.jobs);
         let Jobs { first, rest } = &mut *jobs;
         let jobs = if first.is_empty() { rest } else { first };
         let (mut n, mut bytes) = (0, 0);
         while n < jobs.len().min(MANY) && bytes < AT_ONCE {
-            bytes += jobs[n].uploads.iter().map(|u| u.bytes).sum::<u64>();
+            bytes += jobs[n].bytes();
             n += 1;
         }
         jobs.drain(..n).collect()
@@ -1370,7 +1456,7 @@ impl Card {
         let room = lock(&self.room).all.len();
         let (snapshot_bytes, snapshot_used) = self.snapshot_stats();
         format!(
-            "{} textures there with {} MiB in {heaps} heaps and {small} small ones ({} MiB, {} free); {} made in {:.0} ms ({} failed); {} lists copied {} MiB in {} parts and {} \
+            "{} textures there with {} MiB in {heaps} heaps and {small} small ones ({} MiB, {} free); {} made in {:.0} ms ({} failed); {} lists ({} of them before finer levels) copied {} MiB in {} parts and {} \
              from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {} MiB of heaps beside the card, {} MiB moved out by Windows; \
              GPU-visible snapshots {} MiB ({} MiB used)",
             n(&c.alive),
@@ -1381,6 +1467,7 @@ impl Card {
             n(&c.making) as f64 / 1000.0,
             c.failed.load(Relaxed),
             n(&c.lists),
+            n(&c.ahead),
             n(&c.uploaded) >> 20,
             n(&c.parts),
             n(&c.parts_kept),
@@ -1560,6 +1647,8 @@ pub(super) struct Worker {
     flights: VecDeque<Flight>,
     idle: Vec<Recorded>,
     tidied: Option<Instant>,
+    /// The last list was one of [`Card::ahead`].
+    went_ahead: bool,
 }
 
 impl Worker {
@@ -1615,7 +1704,12 @@ impl Worker {
                 }
                 continue;
             }
-            let jobs = card.next();
+            let hurried = !lock(&card.jobs).first.is_empty();
+            let mut jobs = if self.went_ahead || hurried { Vec::new() } else { card.ahead() };
+            self.went_ahead = !jobs.is_empty();
+            if jobs.is_empty() {
+                jobs = card.next();
+            }
             if jobs.is_empty() {
                 break;
             }
@@ -1816,16 +1910,20 @@ impl Worker {
         }
         let chunks = {
             let mut room = lock(&card.room);
-            if room.used.is_some_and(|u| u.elapsed() >= KEPT) && room.all.len() > CHUNKS_KEPT {
+            if room.used.is_some_and(|u| u.elapsed() >= KEPT) {
                 room.now = None;
-                let (free, held): (Vec<_>, Vec<_>) = room.all.drain(..).partition(|c| Arc::strong_count(c) == 1);
-                let mut free = free.into_iter();
-                room.all = held;
-                room.all.extend(free.by_ref().take(CHUNKS_KEPT));
-                free.collect()
-            } else {
-                Vec::new()
             }
+            // (Rows go into the first that is free, so it is the last ones that rest.)
+            let mut spare = if room.now.is_none() || rows_go() { room.all.len().saturating_sub(CHUNKS_KEPT) } else { 0 };
+            let mut gone = Vec::new();
+            for n in (0..room.all.len()).rev() {
+                let c = &room.all[n];
+                if spare > 0 && Arc::strong_count(c) == 1 && lock(&c.taken).elapsed() >= CHUNK_RESTS {
+                    gone.push(room.all.remove(n));
+                    spare -= 1;
+                }
+            }
+            gone
         };
         card.snapshot_trim();
         // (Outside the locks: it takes a while.)
@@ -2454,6 +2552,138 @@ mod tests {
         card.fetch_back(much, 0, room);
         assert!(matches!(state(&card), Back::Wanted(_)));
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
+    }
+
+    /// Lists that go before finer levels: nothing is lost or done twice, every handle's jobs keep their order, one that shows another's texture stays
+    /// behind what fills it, and what is left keeps its order.
+    #[test]
+    fn what_goes_ahead_never_overtakes_what_it_needs() {
+        let Some(gpu) = Gpu::get() else { return };
+        let key = described(3, 64, 64, 1, 1, 28);
+        let layout = tiles::layout(&key).unwrap();
+        let mut lists = 0;
+        for (seed, on) in (1..80u64).flat_map(|seed| [(seed, false), (seed, true)]) {
+            let mut card = Card::new(&gpu.device).unwrap();
+            Arc::get_mut(&mut card).unwrap().goes_ahead = on;
+            let chunk = card.room(16, true).unwrap().0;
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut dice = |n: u64| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (state >> 33) % n
+            };
+            // (As the books send them: a hit only of a texture that some job before it fills, and none is filled twice.)
+            let mut filled: Vec<Arc<Tex>> = Vec::new();
+            let mut sent = Vec::new();
+            for n in 0..60u32 {
+                let (handle, kind) = (dice(30), dice(4));
+                let hit = kind == 0 && !filled.is_empty();
+                let into = if hit { filled[dice(filled.len() as u64) as usize].clone() } else { Tex::new(&card, &key, &layout, 0) };
+                let uploads = if hit { Vec::new() } else { vec![Upload { chunk: chunk.clone(), parts: vec![(n, Default::default())], bytes: (1 + dice(12)) << 20, blocks: Vec::new() }] };
+                let kept = (!hit && kind > 1).then(|| (into.clone(), Vec::new()));
+                if !hit {
+                    filled.push(into.clone());
+                }
+                // (The number of a job is the moment it began.)
+                let since = Instant::now() + Duration::from_secs(n.into());
+                sent.push((handle, Arc::as_ptr(&into), hit, kept.is_none(), since));
+                card.send(Job { handle, into, uploads, kept, since });
+            }
+            let of = |j: &Job| sent.iter().position(|s| s.4 == j.since).unwrap();
+            let mut order = Vec::new();
+            while !lock(&card.jobs).none() {
+                let list = card.ahead();
+                assert!(on || list.is_empty());
+                lists += usize::from(!list.is_empty());
+                assert!(list.iter().all(|j| sent[of(j)].3), "seed {seed}: finer levels go ahead");
+                assert!(list.iter().map(Job::bytes).sum::<u64>() < AT_ONCE + (13 << 20));
+                order.extend(list.iter().map(of));
+                assert!(lock(&card.jobs).rest.iter().map(of).is_sorted(), "seed {seed}");
+                order.extend(card.next().iter().map(of));
+                assert!(lock(&card.jobs).rest.iter().map(of).is_sorted(), "seed {seed}");
+            }
+            let mut place = vec![usize::MAX; sent.len()];
+            for (at, &n) in order.iter().enumerate() {
+                assert_eq!(std::mem::replace(&mut place[n], at), usize::MAX, "seed {seed}: twice");
+            }
+            assert_eq!(order.len(), sent.len(), "seed {seed}");
+            for (n, job) in sent.iter().enumerate() {
+                for (before, other) in sent[..n].iter().enumerate() {
+                    let needs = other.0 == job.0 || job.2 && !other.2 && other.1 == job.1;
+                    assert!(!needs || place[before] < place[n], "seed {seed}: {n} overtook {before}");
+                }
+            }
+        }
+        assert!(lists > 50, "{lists} lists");
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// The worker sends such a list first, and then the finer levels in the same turn; a little that is before it is not worth a list.
+    #[test]
+    fn a_first_view_has_its_own_list_only_before_much() {
+        let Some(gpu) = Gpu::get() else { return };
+        // (A MiB each.)
+        let key = described(3, 512, 512, 1, 1, 28);
+        let layout = tiles::layout(&key).unwrap();
+        for (on, finer, want) in [(true, 5u64, &[&[9][..], &[1, 2, 3, 4, 5]][..]), (true, 3, &[&[1, 2, 3, 9]]), (false, 5, &[&[1, 2, 3, 4, 5, 9]])] {
+            let mut card = Card::new(&gpu.device).unwrap();
+            Arc::get_mut(&mut card).unwrap().goes_ahead = on;
+            let mut worker = Worker::default();
+            let job = |handle, kept| {
+                let into = Tex::new(&card, &key, &layout, 0);
+                let uploads = vec![card.blank(&into, &layout, &[(0, 0)]).unwrap()];
+                Job { handle, into, uploads, kept, since: Instant::now() }
+            };
+            let old = Tex::new(&card, &key, &layout, 0);
+            (1..=finer).for_each(|n| card.send(job(n, Some((old.clone(), Vec::new())))));
+            card.send(job(9, None));
+            assert_eq!(settle(&card, &mut worker), want.concat());
+            assert_eq!(card.counts.lists.load(Relaxed), want.len() as u64);
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// Threads that need room at once never share a byte, and make no more buffers than there may be.
+    #[test]
+    fn room_for_rows_grows_for_many_threads_at_once() {
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).unwrap();
+        let all: Vec<(Arc<Chunk>, u64)> = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..8).map(|_| s.spawn(|| (0..10).map(|_| card.room(3 << 20, true).unwrap()).collect::<Vec<_>>())).collect();
+            threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+        });
+        let mut places: Vec<_> = all.iter().map(|(c, at)| (Arc::as_ptr(c), *at)).collect();
+        places.sort_unstable();
+        assert!(places.windows(2).all(|w| w[0].0 != w[1].0 || w[0].1 + (3 << 20) <= w[1].1));
+        // (Five in each. The card has nothing to do, so there is no most.)
+        assert_eq!(lock(&card.room).all.len(), 16);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// While one plays something is always on its way, so what a rush of loading took has to go without a pause.
+    #[test]
+    fn buffers_of_a_rush_go_back_while_others_are_in_use() {
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("the card");
+        let count = || lock(&card.room).all.len();
+        let one = || card.room(CHUNK / 2, false).expect("room").0;
+        let rush: Vec<_> = (0..12).map(|_| one()).collect();
+        assert_eq!(count(), 6);
+        // The rush is over: they stay for a while, in case there is another.
+        drop(rush);
+        Worker::tidy(&card);
+        assert_eq!(count(), 6);
+        let long_ago = || lock(&card.room).all.iter().for_each(|c| *lock(&c.taken) -= CHUNK_RESTS);
+        long_ago();
+        // Something goes on being loaded, and somebody holds one of the last.
+        let held = lock(&card.room).all[4].clone();
+        let busy = [one(), one(), one()];
+        Worker::tidy(&card);
+        assert!(count() == 3 && lock(&card.room).all.iter().any(|c| Arc::ptr_eq(c, &held)));
+        drop((held, busy));
+        lock(&card.room).now = None;
+        long_ago();
+        Worker::tidy(&card);
+        assert_eq!(count(), CHUNKS_KEPT);
     }
 
     /// Of an sRGB texture and one without a kind of numbers, views of every kind its bits are read as.

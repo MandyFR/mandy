@@ -195,6 +195,11 @@ fn of_the_world((mesh, pixel, targets, depth): &(bool, bool, Vec<i32>, i32)) -> 
     *depth == WORLD_DEPTH && (*pixel && WORLD.contains(&&**targets) || FADES.contains(&(*mesh, *pixel, &**targets)))
 }
 
+/// Whether the engine may draw with it in the form with the quad mask, before anybody saw it do so.
+pub(super) fn may_fade(of: &Pipeline) -> bool {
+    kind(of).is_some_and(|k| of_the_world(&k))
+}
+
 /// The pipelines of `all` and `drawn`, those that the game will most likely want first, each with a number for that: what was drawn with (0), what is
 /// made of programs something was drawn with, what has one of them, the rest; then, with the quad mask, all of a kind that something was drawn with so,
 /// and of the world's ([`WORLD`], [`FADES`]).

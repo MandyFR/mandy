@@ -234,18 +234,25 @@ fn programs(out: &Path) {
     assert!(failed.is_empty(), "programs for the card:\n{}", failed.join("\n"));
 }
 
-/// `LEONIDA_NATIVE_USUAL=<file>`: the names of what runs usually draw with (`render/usual.rs`, whose tests make the file). Without it there are none.
-fn usual(out: &Path) {
-    println!("cargo:rerun-if-env-changed=LEONIDA_NATIVE_USUAL");
-    let names = match std::env::var_os("LEONIDA_NATIVE_USUAL").filter(|file| !file.is_empty()) {
-        Some(file) => {
-            println!("cargo:rerun-if-changed={}", Path::new(&file).display());
-            std::fs::read(&file).unwrap_or_else(|e| panic!("LEONIDA_NATIVE_USUAL: {}: {e}", Path::new(&file).display()))
-        }
-        None => Vec::new(),
+/// Lists that are handed in when it is built, for they are not kept in the source: `LEONIDA_NATIVE_USUAL=<file>`, the names of what runs usually draw
+/// with (`render/usual.rs`, whose tests make the file), and `LEONIDA_NATIVE_ELSEWHERE=<file>`, pipelines met on other PCs (`render/created.rs`). Without
+/// them there are none.
+fn handed_in(out: &Path) {
+    let given = |variable: &str, to: &str| {
+        println!("cargo:rerun-if-env-changed={variable}");
+        let list = match std::env::var_os(variable).filter(|file| !file.is_empty()) {
+            Some(file) => {
+                println!("cargo:rerun-if-changed={}", Path::new(&file).display());
+                std::fs::read(&file).unwrap_or_else(|e| panic!("{variable}: {}: {e}", Path::new(&file).display()))
+            }
+            None => Vec::new(),
+        };
+        std::fs::write(out.join(to), &list).unwrap_or_else(|e| panic!("writing {to}: {e}"));
+        list
     };
-    assert!(names.len().is_multiple_of(16), "LEONIDA_NATIVE_USUAL is no list of names");
-    std::fs::write(out.join("usual.bin"), names).expect("writing usual.bin");
+    assert!(given("LEONIDA_NATIVE_USUAL", "usual.bin").len().is_multiple_of(16), "LEONIDA_NATIVE_USUAL is no list of names");
+    let elsewhere = given("LEONIDA_NATIVE_ELSEWHERE", "elsewhere.bin");
+    assert!(elsewhere.is_empty() || elsewhere.starts_with(b"LNPSOS01"), "LEONIDA_NATIVE_ELSEWHERE is no list of pipelines");
 }
 
 fn main() {
@@ -259,5 +266,5 @@ fn main() {
     classic(&out);
     filters(&out);
     programs(&out);
-    usual(&out);
+    handed_in(&out);
 }

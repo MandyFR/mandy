@@ -1353,6 +1353,15 @@ The lines of the first commit that named somebody, with their numbers there. The
 - From Darner (`73bad6ee`, `4431f06d`, `2474dec8`, GPL-3.0-or-later), after StuartVoid's dualsense-ps5-compatibility v1.3.0 and Chris346logo's
   dualsense-ps5-parity 1.3 (GPL-3.0-or-later), as Darner's file says.
 
+`crates/leonida-native-pc/src/render/preload.rs`, `prepare.rs`, `created.rs`, `usual.rs`, `met.rs`, `pipelines.rs` (what is made ahead, and by how many
+threads), `files.rs`, `files_card.rs` (what goes ahead, buffers given back, work outside the locks),
+`layouts.rs` (`settle`, `parts`), `views.rs` (`became_ours`), `rays.rs` (`Drops`), `resources.rs` (`free_place`), `hooks.rs` (`Report`), `system/reads.rs`
+(`background`), `engine/ray_scene.rs`, `engine/jobs.rs` (the count of who looks on)
+
+- From recompdev/tequila 0.8.0 (`2f7e0130`, GPL-3.0-or-later), whose changelog names for these: Ememas07 (the pipelines met in play, the reading threads, the
+  buffers given back) and albiiced (the wrong picture in a texture). `engine/ray_scene.rs` is COROQ's by
+  way of it (1.5.1, `43b9a8e`, `d509653`, GPL-3.0-or-later).
+
 `crates/leonida-native-pc/src/settings/shape.rs` (3:2)
 
 - From Darner (`e9f69454`, GPL-3.0-or-later).
