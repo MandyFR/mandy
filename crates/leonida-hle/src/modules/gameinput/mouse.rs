@@ -30,6 +30,8 @@ use std::sync::atomic::{
 };
 use std::time::Instant;
 
+use leonida_core::pad::{Letters, US_LETTERS, beside, letters_in_layout};
+
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK,
     UP, VIEW, X, Y, KeyState,
@@ -708,6 +710,8 @@ struct Bindings {
     chat_vks: Vec<u8>,
     /// Takes what another player holds out ([`accept_key_held`]).
     accept_vks: Vec<u8>,
+    /// Turn the camera as a right stick does: up, left, down, right.
+    look: [u8; 4],
 }
 
 impl Bindings {
@@ -930,6 +934,48 @@ fn layout_char(_: u8) -> u32 {
     0
 }
 
+/// The keys the layout `layout` of Windows' (a handle, `HKL`) has where a US keyboard has its letters.
+#[cfg(windows)]
+fn letters_of(layout: isize) -> Letters {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK, MapVirtualKeyExW};
+    // SAFETY: a plain query.
+    letters_in_layout(|scan| unsafe { MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK, layout as _) })
+}
+
+/// The layout of the thread that asks: its window's, on the window's thread.
+#[cfg(windows)]
+fn layout_here() -> isize {
+    // SAFETY: a plain query about this thread.
+    unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout(0) as isize }
+}
+
+/// The letters of the keyboard before there is a window: this thread has the player's layout. (Those of a US one in the
+/// tests, on whatever PC they run.)
+fn letters_at_start() -> Letters {
+    #[cfg(windows)]
+    if !cfg!(test) {
+        return letters_of(layout_here());
+    }
+    US_LETTERS
+}
+
+/// The first six letters of the keyboard, which it is called by: QWERTY, AZERTY.
+fn keyboard_name(letters: &Letters) -> String {
+    b"QWERTY".map(|letter| vk_name(letters[usize::from(letter - b'A')])).concat()
+}
+
+/// The window's keyboard has another layout, or may have: the ready-made keys go to their places on it. Nothing is
+/// written to the player's file.
+#[cfg(windows)]
+fn follow_keyboard(layout: isize) {
+    let letters = letters_of(layout);
+    let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.has_keyboard(letters) {
+        tracing::info!(keyboard = %keyboard_name(&letters), "mouse & keyboard: the keyboard's layout changed, the keys keep their places");
+        sync_atomics(&guard);
+    }
+}
+
 /// The keys whose sign is the layout's, with it: for the button pictures of the game (`leonida_game::prompts`).
 pub fn printed_signs() -> Vec<(u8, String)> {
     (0xBA..=0xE2).filter_map(|vk| Some((vk, sign_on_key(vk, layout_char)?))).collect()
@@ -1028,6 +1074,10 @@ struct LiveStore {
     disk: Option<String>,
     entries: HashMap<String, String>,
     bindings: Arc<Bindings>,
+    /// The keys the player's keyboard has where a US one has its letters ([`follow_keyboard`]).
+    letters: Letters,
+    /// The same for the keys the file does not name ([`build_bindings_on`]).
+    defaults: Letters,
     sens: f32,
     invert_y: bool,
     wheel_invert: bool,
@@ -1035,6 +1085,25 @@ struct LiveStore {
     keyboard_driving: bool,
     enabled: bool,
     profile: Profile,
+}
+
+impl LiveStore {
+    /// The bindings of what the file says now, on the keyboard there is.
+    fn rebuild(&mut self) {
+        let (bindings, defaults) = bindings_of(&self.entries, self.profile, &self.letters);
+        (self.bindings, self.defaults) = (Arc::new(bindings), defaults);
+    }
+
+    /// The player's keyboard has these letters from now on; whether that is another one than before. The file stays as
+    /// it is: a ready-made layout is in it by the names of a US keyboard, the player's own keys by those they gave.
+    fn has_keyboard(&mut self, letters: Letters) -> bool {
+        if self.letters == letters {
+            return false;
+        }
+        self.letters = letters;
+        self.rebuild();
+        true
+    }
 }
 
 /// The places a `controls.ini` is looked for, in order: `searched` (the
@@ -1119,7 +1188,7 @@ fn walk_keys(custom: &HashMap<String, String>) -> Vec<u8> {
     out
 }
 
-fn key_list(custom: &HashMap<String, String>, names: &[&str], default: u8) -> Vec<u8> {
+fn key_list(custom: &HashMap<String, String>, names: &[&str], default: impl Fn() -> u8) -> Vec<u8> {
     for &name in names {
         if let Some(raw) = custom.get(name) {
             let trimmed = raw.trim();
@@ -1139,7 +1208,7 @@ fn key_list(custom: &HashMap<String, String>, names: &[&str], default: u8) -> Ve
             }
         }
     }
-    vec![default]
+    vec![default()]
 }
 
 /// The words of the keys' lines that name no key, each with its control, in the order of [`CONTROLS`]. Such a word
@@ -1155,6 +1224,37 @@ fn not_keys(custom: &HashMap<String, String>) -> Vec<(&'static str, String)> {
 }
 
 fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
+    build_bindings_on(custom, &US_LETTERS).0
+}
+
+/// The bindings of the lines `custom` on a keyboard with `letters`, and the letters as the controls on foot without a
+/// line have them: at their places, but where a line of another one has that key ([`beside`]).
+fn build_bindings_on(custom: &HashMap<String, String>, letters: &Letters) -> (Bindings, Letters) {
+    let used = std::cell::Cell::new(0u32);
+    let at = |vk: u8| usize::from(vk - b'A');
+    let as_they_are = bindings_with(custom, letters, &|vk| {
+        if vk.is_ascii_uppercase() {
+            used.set(used.get() | 1 << at(vk));
+        }
+        vk
+    });
+    if *letters == US_LETTERS {
+        return (as_they_are, US_LETTERS);
+    }
+    let on_foot = CONTROLS.iter().filter(|m| !is_function_key(m.key) && !not_on_foot(m.key));
+    let lines = on_foot.flat_map(|m| std::iter::once(m.key).chain(m.aliases.iter().copied())).chain(ROWLESS.iter().map(|(key, _)| *key));
+    let named: Vec<u8> = lines
+        .filter_map(|line| custom.get(line))
+        .flat_map(|text| text.split(',').filter_map(|name| parse_vk(name.trim())))
+        .collect();
+    let defaults = beside(*letters, |letter| used.get() >> at(letter) & 1 != 0, &named);
+    let place = |vk: u8| if vk.is_ascii_uppercase() { defaults[at(vk)] } else { vk };
+    (bindings_with(custom, letters, &place), defaults)
+}
+
+/// The bindings of the lines `custom`. A control on foot without a line has its own key, which `place` puts where it is;
+/// what flies then, and the two keys of a session, are at their places by `letters`.
+fn bindings_with(custom: &HashMap<String, String>, letters: &Letters, place: &dyn Fn(u8) -> u8) -> Bindings {
     let key_for = |names: &[&str], default: u8| -> Vec<u8> {
         for &name in names {
             if let Some(raw) = custom.get(name) {
@@ -1173,7 +1273,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
                 }
             }
         }
-        vec![default]
+        vec![place(default)]
     };
 
     // Supports both leonida controls.ini names (sprint, jump, enter_vehicle, ...)
@@ -1229,7 +1329,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
                 }
             }
         }
-        default
+        place(default)
     };
 
     // Keys that are unbound unless the file names them.
@@ -1249,7 +1349,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         CLASSIC_PRESET
             .iter()
             .find(|(key, _)| *key == names[0])
-            .map(|(_, value)| value.split(',').filter_map(|part| parse_vk(part.trim())).filter(|&vk| vk != 0).collect())
+            .map(|(_, value)| placed(value, letters).split(',').filter_map(|part| parse_vk(part.trim())).filter(|&vk| vk != 0).collect())
             .unwrap_or_default()
     };
 
@@ -1258,10 +1358,10 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         focus_vks: key_for(&["focus"], 0x14),
         left_trigger_vk: single_key(&["lt", "aim_key"], b'Z'),
         right_trigger_vk: single_key(&["rt", "shoot_key"], b'X'),
-        move_up: key_list(custom, &["moveup", "move_up"], b'W'),
-        move_down: key_list(custom, &["movedown", "move_down"], b'S'),
-        move_left: key_list(custom, &["moveleft", "move_left"], b'A'),
-        move_right: key_list(custom, &["moveright", "move_right"], b'D'),
+        move_up: key_list(custom, &["moveup", "move_up"], || place(b'W')),
+        move_down: key_list(custom, &["movedown", "move_down"], || place(b'S')),
+        move_left: key_list(custom, &["moveleft", "move_left"], || place(b'A')),
+        move_right: key_list(custom, &["moveright", "move_right"], || place(b'D')),
         handbrake_vk: single_key(&["handbrake"], 0x20),
         right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
         walk_vks: walk_keys(custom),
@@ -1284,15 +1384,49 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         },
         chat_vks: optional_keys(&["online_chat", "onlinechat"]),
         accept_vks: optional_keys(&["online_accept", "onlineaccept"]),
+        look: b"IJKL".map(place),
     };
     // The keys these have by themselves give way to what a player's own layout does with them.
     let own = |key: &str, alias: &str| custom.contains_key(key) || custom.contains_key(alias);
-    let free = |key: &str| parse_vk(key).filter(|vk| !bindings.plays(*vk));
+    let free = |key: &str| parse_vk(&placed(key, letters)).filter(|vk| !bindings.plays(*vk));
     let chat = free(CHAT_KEY).filter(|_| !own("online_chat", "onlinechat"));
     let accept = free(ACCEPT_KEY).filter(|_| !own("online_accept", "onlineaccept"));
     bindings.chat_vks.extend(chat);
     bindings.accept_vks.extend(accept.filter(|vk| !bindings.chat_vks.contains(vk)));
     bindings
+}
+
+/// The keys `text` of a ready-made layout, by the names of a US keyboard, as they are on one with `letters`: the same
+/// places, under the same fingers.
+fn placed(text: &str, letters: &Letters) -> String {
+    let one = |name: &str| match parse_vk(name) {
+        Some(vk @ b'A'..=b'Z') => vk_name(letters[usize::from(vk - b'A')]),
+        _ => name.to_owned(),
+    };
+    text.split(',').map(|name| one(name.trim())).collect::<Vec<_>>().join(", ")
+}
+
+/// What a file's `entries` bind on a keyboard with `letters` ([`build_bindings_on`]). The lines of the Classic PC layout
+/// are places; every other line is a key of the player's own choice.
+fn bindings_of(entries: &HashMap<String, String>, profile: Profile, letters: &Letters) -> (Bindings, Letters) {
+    if profile != Profile::Classic {
+        return build_bindings_on(entries, letters);
+    }
+    let mut here = entries.clone();
+    for name in binding_key_names() {
+        if let Some(text) = here.get_mut(name) {
+            *text = placed(text, letters);
+        }
+    }
+    build_bindings_on(&here, letters)
+}
+
+/// The controls that do something in a seat or a puzzle only: their keys do another thing on foot, in the ready-made
+/// layouts too.
+fn not_on_foot(control: &str) -> bool {
+    control.starts_with("flight")
+        || control.starts_with("online")
+        || matches!(control, "handbrake" | "horn" | "radio_wheel" | "headlights" | "left_stick_drag" | "right_stick_drag")
 }
 
 /// Updates `key = value` inside an INI text in place while preserving comments,
@@ -1524,7 +1658,9 @@ fn store() -> &'static Mutex<LiveStore> {
         ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
         WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
 
-        let bindings = Arc::new(build_bindings(&custom));
+        let letters = letters_at_start();
+        let (bindings, defaults) = bindings_of(&custom, profile, &letters);
+        let bindings = Arc::new(bindings);
         for (control, word) in not_keys(&custom) {
             tracing::warn!(control, word, "controls.ini: no such key, passed over (the other keys are kept)");
         }
@@ -1554,6 +1690,7 @@ fn store() -> &'static Mutex<LiveStore> {
             wheel_invert = wheel_inv,
             binds = bindings.buttons.len(),
             profile = profile.as_str(),
+            keyboard = %keyboard_name(&letters),
             "mouse & keyboard config ready"
         );
 
@@ -1566,6 +1703,8 @@ fn store() -> &'static Mutex<LiveStore> {
             disk,
             entries: custom,
             bindings,
+            letters,
+            defaults,
             sens,
             invert_y,
             wheel_invert: wheel_inv,
@@ -1627,7 +1766,7 @@ fn edit_and_save(
             follow_file(&mut guard, text);
         }
         f(&mut guard);
-        guard.bindings = Arc::new(build_bindings(&guard.entries));
+        guard.rebuild();
         publish(&guard);
         (guard.path.clone(), guard.raw_text.clone())
     };
@@ -1771,17 +1910,24 @@ pub(crate) fn set_keyboard_driving(on: bool) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn format_binding(control_key: &str) -> String {
-    let guard = store().lock().unwrap_or_else(|e| e.into_inner());
+    keys_text(&store().lock().unwrap_or_else(|e| e.into_inner()), control_key)
+}
+
+/// The keys of a control as they are played: their names joined by `, `, `(unbound)` for none.
+fn keys_text(s: &LiveStore, control_key: &str) -> String {
     let Some(meta) = CONTROLS.iter().find(|m| m.key == control_key) else {
         return "(unknown)".to_owned();
     };
     if let Some(i) = function_place(control_key) {
-        let vk = function_keys(&guard.entries)[i];
+        let vk = function_keys(&s.entries)[i];
         return if vk == 0 { "(unbound)".to_owned() } else { vk_name(vk) };
     }
+    // (As [`bindings_of`] has them: the lines of the Classic PC layout, and what has no line, are places.)
     let lookup = std::iter::once(meta.key)
         .chain(meta.aliases.iter().copied())
-        .find_map(|k| guard.entries.get(k));
+        .find_map(|k| s.entries.get(k))
+        .map(|raw| if s.profile == Profile::Classic { placed(raw, &s.letters) } else { raw.clone() });
+    let usual = || placed(meta.default_text, if not_on_foot(meta.key) { &s.letters } else { &s.defaults });
     match lookup {
         Some(raw) => {
             let trimmed = raw.trim();
@@ -1792,21 +1938,70 @@ pub(crate) fn format_binding(control_key: &str) -> String {
                     .split(',')
                     .filter_map(|p| parse_vk(p.trim()).map(vk_name))
                     .collect();
-                if names.is_empty() {
-                    meta.default_text.to_owned()
-                } else {
-                    names.join(", ")
-                }
+                if names.is_empty() { usual() } else { names.join(", ") }
             }
         }
         None if meta.key == "walk" => {
-            let names: Vec<String> = guard.bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect();
+            let names: Vec<String> = s.bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect();
             if names.is_empty() { "(unbound)".to_owned() } else { names.join(", ") }
         }
         None if meta.default_text == "none" => "(unbound)".to_owned(),
-        None if meta.key == "online_chat" && guard.bindings.chat_vks.is_empty() => "(unbound)".to_owned(),
-        None if meta.key == "online_accept" && guard.bindings.accept_vks.is_empty() => "(unbound)".to_owned(),
-        None => meta.default_text.to_owned(),
+        None if meta.key == "online_chat" && s.bindings.chat_vks.is_empty() => "(unbound)".to_owned(),
+        None if meta.key == "online_accept" && s.bindings.accept_vks.is_empty() => "(unbound)".to_owned(),
+        None => usual(),
+    }
+}
+
+/// Before one key of a ready-made layout changes, the file says the others as they are on this keyboard: from then on its
+/// lines are the player's own, and count as they are written. On a US keyboard they say that already.
+fn say_the_keys_here(s: &mut LiveStore) {
+    let lines: Vec<(&str, &str)> = match s.profile {
+        Profile::Custom => return,
+        Profile::Classic => CLASSIC_PRESET.to_vec(),
+        Profile::Modern => {
+            let rows = CONTROLS.iter().filter(|m| !is_function_key(m.key) && !m.key.starts_with("online"));
+            rows.map(|m| (m.key, m.default_text)).chain(ROWLESS).collect()
+        }
+    };
+    let moved = |keys: &str| placed(keys, &s.letters) != keys;
+    // (One line of the aircraft's in a file, and it is the whole of them.)
+    let flies = lines.iter().any(|(key, keys)| key.starts_with("flight") && moved(keys));
+    let said: Vec<_> = lines.into_iter().filter(|(key, keys)| moved(keys) || flies && key.starts_with("flight")).collect();
+    for (key, keys) in said {
+        let here = placed(keys, &s.letters);
+        let aliases = CONTROLS.iter().find(|m| m.key == key).map_or(&[][..], |m| m.aliases);
+        for &alias in aliases {
+            s.entries.remove(alias);
+        }
+        s.raw_text = upsert_ini_key(&s.raw_text, key, aliases, &here);
+        s.entries.insert(key.to_owned(), here);
+    }
+}
+
+/// The key text `text` for a control, in the file's words and as it counts; the layout is the player's own from then on.
+fn give_keys(s: &mut LiveStore, meta: &ControlMeta, text: &str) {
+    if !is_function_key(meta.key) {
+        say_the_keys_here(s);
+    }
+    for &alias in meta.aliases {
+        s.entries.remove(alias);
+    }
+    s.entries.insert(meta.key.to_owned(), text.to_owned());
+    s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, text);
+    changed_layout(s, meta.key);
+}
+
+/// The key the Classic PC layout gives a control.
+fn classic_keys(meta: &ControlMeta) -> &'static str {
+    CLASSIC_PRESET.iter().find(|(k, _)| *k == meta.key).map_or(meta.default_text, |&(_, v)| v)
+}
+
+/// A control back on that key, at its place on this keyboard.
+fn give_usual_keys(s: &mut LiveStore, meta: &ControlMeta) {
+    let text = placed(classic_keys(meta), &s.letters);
+    // (Already its key: the layout stays what it is, and so does the file.)
+    if Some(keys_text(s, meta.key).replace("(unbound)", "none")) != clean_binding(&text) {
+        give_keys(s, meta, &text);
     }
 }
 
@@ -1820,14 +2015,7 @@ pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, P
         return Err(leonida_core::i18n::format(why, &[&vk_name(vk)]));
     }
     let name = vk_name(vk);
-    let path = mutate_and_save(|s| {
-        for &alias in meta.aliases {
-            s.entries.remove(alias);
-        }
-        s.entries.insert(meta.key.to_owned(), name.clone());
-        s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, &name);
-        changed_layout(s, meta.key);
-    })?;
+    let path = mutate_and_save(|s| give_keys(s, meta, &name))?;
     Ok((name, path))
 }
 
@@ -1839,14 +2027,7 @@ pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
         .iter()
         .find(|m| m.key == control_key)
         .ok_or_else(|| format!("unknown control: {control_key}"))?;
-    mutate_and_save(|s| {
-        for &alias in meta.aliases {
-            s.entries.remove(alias);
-        }
-        s.entries.insert(meta.key.to_owned(), "none".to_owned());
-        s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, "none");
-        changed_layout(s, meta.key);
-    })
+    mutate_and_save(|s| give_keys(s, meta, "none"))
 }
 
 /// A control back to the key the Classic PC layout gives it.
@@ -1855,25 +2036,10 @@ pub(crate) fn default_control(control_key: &str) -> Result<PathBuf, String> {
         .iter()
         .find(|m| m.key == control_key)
         .ok_or_else(|| format!("unknown control: {control_key}"))?;
-    let text = CLASSIC_PRESET
-        .iter()
-        .find(|(k, _)| *k == meta.key)
-        .map_or(meta.default_text, |&(_, v)| v);
     if let Some(why) = refused_default(control_key) {
-        return Err(leonida_core::i18n::format(why, &[&text]));
+        return Err(leonida_core::i18n::format(why, &[&classic_keys(meta)]));
     }
-    let was = binding_text(meta.key);
-    mutate_and_save(|s| {
-        for &alias in meta.aliases {
-            s.entries.remove(alias);
-        }
-        s.entries.insert(meta.key.to_owned(), text.to_owned());
-        s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, text);
-        // (Already its key: the layout stays what it is.)
-        if was != clean_binding(text) {
-            changed_layout(s, meta.key);
-        }
-    })
+    mutate_and_save(|s| give_usual_keys(s, meta))
 }
 
 /// The key text of a control as F1's keys page has it now, for the
@@ -1943,69 +2109,74 @@ impl ControlsImport {
 /// than Custom replaces every binding first; the listed bindings come after
 /// and make the profile Custom.
 pub(crate) fn import_controls(c: &ControlsImport) -> Result<PathBuf, String> {
-    mutate_and_save(|s| {
-        if let Some(p) = c.profile {
-            apply_profile_to(&mut s.raw_text, &mut s.entries, p);
-            s.profile = p;
+    mutate_and_save(|s| import_into(s, c))
+}
+
+fn import_into(s: &mut LiveStore, c: &ControlsImport) {
+    if let Some(p) = c.profile {
+        apply_profile_to(&mut s.raw_text, &mut s.entries, p);
+        s.profile = p;
+    }
+    if let Some(on) = c.enabled
+        && controls_mode() != ControlsMode::Pad
+    {
+        s.enabled = on;
+        let val = if on { "1" } else { "0" };
+        s.entries.insert("enabled".to_owned(), val.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, "enabled", &[], val);
+    }
+    if let Some(sens) = c.sensitivity {
+        let clamped = sens.clamp(MIN_SENS, MAX_SENS);
+        s.sens = clamped;
+        let val = format!("{clamped:.2}");
+        s.entries.insert("sensitivity".to_owned(), val.clone());
+        s.entries.remove("mouse_sensitivity");
+        s.raw_text = upsert_ini_key(&s.raw_text, "sensitivity", &["mouse_sensitivity"], &val);
+    }
+    if let Some(on) = c.invert_y {
+        s.invert_y = on;
+        let val = if on { "1" } else { "0" };
+        s.entries.insert("invert_y".to_owned(), val.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, "invert_y", &[], val);
+    }
+    if let Some(on) = c.wheel_invert {
+        s.wheel_invert = on;
+        let val = if on { "1" } else { "0" };
+        s.entries.insert("wheel_invert".to_owned(), val.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, "wheel_invert", &[], val);
+    }
+    if let Some(mode) = c.vehicle_auto_center {
+        s.vehicle_auto_center = mode;
+        let val = mode.ini_value();
+        s.entries.insert("vehicle_auto_center".to_owned(), val.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, "vehicle_auto_center", &[], val);
+    }
+    if let Some(on) = c.keyboard_driving {
+        s.keyboard_driving = on;
+        let val = if on { "1" } else { "0" };
+        s.entries.insert("keyboard_driving".to_owned(), val.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, "keyboard_driving", &[], val);
+    }
+    if let Some(ms) = c.gas_rise_ms {
+        keep_gas_rise(s, ms);
+    }
+    if c.binds.iter().any(|(key, _)| !is_function_key(key)) {
+        say_the_keys_here(s);
+    }
+    for (key, value) in &c.binds {
+        let Some(meta) = CONTROLS.iter().find(|m| m.key == *key) else { continue };
+        if is_function_key(key) && function_key(value).is_none() {
+            continue;
         }
-        if let Some(on) = c.enabled
-            && controls_mode() != ControlsMode::Pad
-        {
-            s.enabled = on;
-            let val = if on { "1" } else { "0" };
-            s.entries.insert("enabled".to_owned(), val.to_owned());
-            s.raw_text = upsert_ini_key(&s.raw_text, "enabled", &[], val);
+        for &alias in meta.aliases {
+            s.entries.remove(alias);
         }
-        if let Some(sens) = c.sensitivity {
-            let clamped = sens.clamp(MIN_SENS, MAX_SENS);
-            s.sens = clamped;
-            let val = format!("{clamped:.2}");
-            s.entries.insert("sensitivity".to_owned(), val.clone());
-            s.entries.remove("mouse_sensitivity");
-            s.raw_text = upsert_ini_key(&s.raw_text, "sensitivity", &["mouse_sensitivity"], &val);
-        }
-        if let Some(on) = c.invert_y {
-            s.invert_y = on;
-            let val = if on { "1" } else { "0" };
-            s.entries.insert("invert_y".to_owned(), val.to_owned());
-            s.raw_text = upsert_ini_key(&s.raw_text, "invert_y", &[], val);
-        }
-        if let Some(on) = c.wheel_invert {
-            s.wheel_invert = on;
-            let val = if on { "1" } else { "0" };
-            s.entries.insert("wheel_invert".to_owned(), val.to_owned());
-            s.raw_text = upsert_ini_key(&s.raw_text, "wheel_invert", &[], val);
-        }
-        if let Some(mode) = c.vehicle_auto_center {
-            s.vehicle_auto_center = mode;
-            let val = mode.ini_value();
-            s.entries.insert("vehicle_auto_center".to_owned(), val.to_owned());
-            s.raw_text = upsert_ini_key(&s.raw_text, "vehicle_auto_center", &[], val);
-        }
-        if let Some(on) = c.keyboard_driving {
-            s.keyboard_driving = on;
-            let val = if on { "1" } else { "0" };
-            s.entries.insert("keyboard_driving".to_owned(), val.to_owned());
-            s.raw_text = upsert_ini_key(&s.raw_text, "keyboard_driving", &[], val);
-        }
-        if let Some(ms) = c.gas_rise_ms {
-            keep_gas_rise(s, ms);
-        }
-        for (key, value) in &c.binds {
-            let Some(meta) = CONTROLS.iter().find(|m| m.key == *key) else { continue };
-            if is_function_key(key) && function_key(value).is_none() {
-                continue;
-            }
-            for &alias in meta.aliases {
-                s.entries.remove(alias);
-            }
-            s.entries.insert(meta.key.to_owned(), value.clone());
-            s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, value);
-        }
-        if c.binds.iter().any(|(key, _)| !is_function_key(key)) {
-            mark_custom(s);
-        }
-    })
+        s.entries.insert(meta.key.to_owned(), value.clone());
+        s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, value);
+    }
+    if c.binds.iter().any(|(key, _)| !is_function_key(key)) {
+        mark_custom(s);
+    }
 }
 
 /// A set of key & mouse bindings F1's keys page can switch between.
@@ -2147,6 +2318,9 @@ fn with_preset_additions(entries: &HashMap<String, String>, p: Profile) -> HashM
     filled
 }
 
+/// Lines of the layouts that have no row in F1, and the keys they have without one.
+const ROWLESS: [(&str, &str); 5] = [("melee", "none"), ("confirm", "ENTER"), ("cancel", "BACKSPACE"), ("pause", "P"), ("map", "M")];
+
 /// Every `controls.ini` key (and alias) that binds a key or mouse button in a layout.
 fn binding_key_names() -> Vec<&'static str> {
     let mut names: Vec<&'static str> = Vec::new();
@@ -2154,7 +2328,7 @@ fn binding_key_names() -> Vec<&'static str> {
         names.push(m.key);
         names.extend(m.aliases.iter().copied());
     }
-    names.extend(["melee", "confirm", "cancel", "pause", "map"]);
+    names.extend(ROWLESS.map(|(key, _)| key));
     names
 }
 
@@ -3436,6 +3610,12 @@ pub fn handle_window_message(
 ) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+    match message {
+        // (Its new layout is told; at the focus it is asked, as it may have changed elsewhere.)
+        wm::WM_INPUTLANGCHANGE => follow_keyboard(lparam),
+        wm::WM_SETFOCUS => follow_keyboard(layout_here()),
+        _ => {}
+    }
     if message == listener::MOVED {
         // The mouse moved, and its motion is taken already: the rest of what a report does here.
         listener::heard();
@@ -4561,6 +4741,261 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What `leonida_core::pad::letters_in_layout` gives on other keyboards.
+    const AZERTY_LETTERS: Letters = *b"QBCDEFGHIJKLMNOPARSTUVZXYW";
+    const QWERTZ_LETTERS: Letters = *b"ABCDEFGHIJKLMNOPQRSTUVWXZY";
+    const DVORAK_LETTERS: Letters = *b"AXJE\xBEUIDCHTNMBRL\xDEPOYGK\xBCQF\xBA";
+    const KEYBOARDS: [(&str, Letters); 4] =
+        [("US", US_LETTERS), ("AZERTY", AZERTY_LETTERS), ("QWERTZ", QWERTZ_LETTERS), ("Dvorak", DVORAK_LETTERS)];
+
+    /// A Classic PC file as F1 writes it: every line of the layout, by the names of a US keyboard.
+    const CLASSIC_FILE: &str = "# Mouse & Keyboard controls for leonida (editable live via F1 -> Keys)\n\
+        move_up = W\nmove_down = S\nmove_left = A\nmove_right = D\nwalk = G\nsprint = SPACE\njump = B\ncrouch = SHIFT\n\
+        reload = CTRL\nenter_vehicle = F, E\ninteract = none\nweapon_wheel = TAB\ncover = Q, MOUSE3\nlook_behind = C\n\
+        focus = CAPSLOCK\nconfirm = ENTER\ncancel = BACKSPACE\nview = V, M\nmenu = ESC\npause = P\nmap = none\n\
+        dpad_up = UP, T\ndpad_down = DOWN\ndpad_left = LEFT\ndpad_right = RIGHT\naim_key = Z\nshoot_key = X\n\
+        handbrake = SPACE\nright_stick_mouse = ALT\nhorn = G\nradio_wheel = Q\nheadlights = H\n\
+        left_stick_drag = MOUSE4\nright_stick_drag = R, MOUSE5\nflight_throttle_up = MOUSE1, NUMADD\n\
+        flight_throttle_down = MOUSE2, NUMSUBTRACT\nflight_yaw_left = Q, NUM7\nflight_yaw_right = E, NUM9\n\
+        flight_pitch_down = W, NUM8\nflight_pitch_up = S, NUM5\nflight_roll_left = A, NUM4\nflight_roll_right = D, NUM6\n\
+        flight_fire = SPACE, NUM0\nflight_gear = G\nprofile = classic\nkeyboard_driving = 1\nvehicle_auto_center = 1\n";
+
+    /// The store as the start makes it of a file with this text, for a keyboard with these letters.
+    fn store_of(text: &str, letters: Letters) -> LiveStore {
+        let (mut raw_text, mut entries) = (text.to_owned(), parse_ini_text(text));
+        let profile = load_profile(&mut raw_text, &mut entries);
+        let mut s = LiveStore {
+            path: PathBuf::new(),
+            disk: Some(text.to_owned()),
+            bindings: Arc::new(build_bindings(&entries)),
+            raw_text,
+            entries,
+            letters,
+            defaults: US_LETTERS,
+            sens: 1.0,
+            invert_y: false,
+            wheel_invert: false,
+            vehicle_auto_center: AutoCenterMode::default(),
+            keyboard_driving: true,
+            enabled: true,
+            profile,
+        };
+        s.rebuild();
+        s
+    }
+
+    fn control(key: &str) -> &'static ControlMeta {
+        CONTROLS.iter().find(|m| m.key == key).expect("a control")
+    }
+
+    /// Up, left, down, right.
+    fn ways(s: &LiveStore) -> String {
+        let b = &s.bindings;
+        let one = |keys: &Vec<u8>| keys.iter().map(|&vk| vk_name(vk)).collect::<Vec<_>>().join("+");
+        [&b.move_up, &b.move_left, &b.move_down, &b.move_right].map(one).join(" ")
+    }
+
+    /// The keys of each control of a layout, `none` without one.
+    fn all_keys(s: &LiveStore) -> Vec<(&'static str, String)> {
+        let keys = |key: &str| clean_binding(&keys_text(s, key).replace("(unbound)", "none")).expect("keys by their names");
+        CONTROLS.iter().filter(|m| !is_function_key(m.key)).map(|m| (m.key, keys(m.key))).collect()
+    }
+
+    /// The keys that press a button of the pad on foot.
+    fn pressing(s: &LiveStore, bit: u32) -> Vec<u8> {
+        s.bindings.buttons.iter().filter(|(_, b)| *b == bit).map(|(vk, _)| *vk).collect()
+    }
+
+    #[test]
+    fn the_classic_layout_is_under_the_same_fingers_on_every_keyboard() {
+        let us = store_of(CLASSIC_FILE, US_LETTERS);
+        assert_eq!((us.profile, ways(&us).as_str()), (Profile::Classic, "W A S D"));
+        let french = store_of(CLASSIC_FILE, AZERTY_LETTERS);
+        assert_eq!((french.profile, ways(&french).as_str()), (Profile::Classic, "Z Q S D"));
+        let b = &french.bindings;
+        assert_eq!((b.left_trigger_vk, b.right_trigger_vk), (b'W', b'X'));
+        assert_eq!(pressing(&french, RIGHT_SHOULDER), [b'A', 0x04]);
+        assert_eq!(pressing(&french, VIEW), [b'V', b'M'], "M is the map's by its name");
+        assert_eq!((b.flight.pitch_down[0], b.flight.yaw_left[0], b.radio_vks[0]), (b'Z', b'A', b'A'));
+        // What F1 shows, and the file, which has the names of a US keyboard on every one.
+        for (key, text) in [("move_up", "Z"), ("cover", "A, Mouse3"), ("aim_key", "W"), ("flight_roll_left", "Q, Num4"), ("jump", "B")] {
+            assert_eq!(keys_text(&french, key), text, "{key}");
+        }
+        assert_eq!(french.raw_text, CLASSIC_FILE);
+        assert_eq!(ways(&store_of(CLASSIC_FILE, DVORAK_LETTERS)), "Comma A O E");
+    }
+
+    #[test]
+    fn the_layout_without_lines_is_too() {
+        for text in ["", "profile = modern\n"] {
+            let s = store_of(text, AZERTY_LETTERS);
+            assert_eq!(ways(&s), "Z Q S D", "{text}");
+            assert_eq!((s.bindings.left_trigger_vk, keys_text(&s, "aim_key").as_str()), (b'W', "W"), "{text}");
+            assert_eq!((pressing(&s, RIGHT_SHOULDER)[0], s.bindings.flight.yaw_left[0]), (b'A', b'A'), "{text}");
+        }
+        let s = store_of("profile = modern\n", QWERTZ_LETTERS);
+        assert_eq!((s.profile, s.bindings.left_trigger_vk, keys_text(&s, "move_left").as_str()), (Profile::Modern, b'Y', "A"));
+        assert_eq!(s.bindings.chat_vks, [b'Z'], "the chat has the place of Y");
+        assert_eq!(keys_text(&s, "online_chat"), "Z");
+        // I, J, K, L turn the camera, by their places too.
+        let s = store_of("profile = modern\n", DVORAK_LETTERS);
+        assert_eq!(s.bindings.look, [b'C', b'H', b'T', b'N']);
+    }
+
+    #[test]
+    fn a_players_own_lines_are_the_keys_they_name() {
+        let text = "move_up = W\nmove_left = A\nmove_down = S\nmove_right = D\ncover = Q\naim_key = Z\nprofile = custom\n";
+        for (name, letters) in KEYBOARDS {
+            let s = store_of(text, letters);
+            assert_eq!((s.profile, ways(&s).as_str()), (Profile::Custom, "W A S D"), "{name}");
+            assert_eq!((s.bindings.left_trigger_vk, pressing(&s, RIGHT_SHOULDER)[0]), (b'Z', b'Q'), "{name}");
+            assert_eq!(keys_text(&s, "move_up"), "W", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_control_without_a_line_is_at_its_place_unless_another_line_has_the_key() {
+        // Written by hand for a French keyboard, only the two ways that are elsewhere.
+        let s = store_of("move_up = Z\nmove_left = Q\n", AZERTY_LETTERS);
+        assert_eq!(ways(&s), "Z Q S D");
+        assert_eq!((keys_text(&s, "cover").as_str(), keys_text(&s, "aim_key").as_str()), ("A", "W"));
+        assert_eq!((pressing(&s, RIGHT_SHOULDER)[0], s.bindings.left_trigger_vk), (b'A', b'W'));
+        // Z is another control's: forward keeps its letter, and what would have had that one keeps its own.
+        let s = store_of("interact = Z\n", AZERTY_LETTERS);
+        assert_eq!((ways(&s).as_str(), s.bindings.left_trigger_vk), ("W Q S D", b'Z'));
+        assert_eq!((keys_text(&s, "move_up").as_str(), keys_text(&s, "cover").as_str()), ("W", "A"));
+        // A key that does something in a seat only is in nobody's way on foot.
+        let s = store_of("horn = Z\nflight_gear = Q\n", AZERTY_LETTERS);
+        assert_eq!(ways(&s), "Z Q S D");
+    }
+
+    #[test]
+    fn another_key_for_one_control_leaves_the_others_under_the_fingers() {
+        for (name, letters) in KEYBOARDS {
+            for text in [CLASSIC_FILE, "profile = modern\n"] {
+                let mut s = store_of(text, letters);
+                let before = all_keys(&s);
+                // (A key that another control has too, as a player may: forward's.)
+                let forward = keys_text(&s, "move_up");
+                give_keys(&mut s, control("interact"), &forward);
+                s.rebuild();
+                // As it is played on, and as the file is read at the next start.
+                for s in [&s, &store_of(&s.raw_text, letters)] {
+                    assert_eq!(s.profile, Profile::Custom, "{name}");
+                    for (had, has) in before.iter().zip(all_keys(s)) {
+                        let had = if had.0 == "interact" { (had.0, forward.clone()) } else { had.clone() };
+                        assert_eq!(had, has, "{name} {text}");
+                    }
+                }
+            }
+        }
+        // The file says what the player has under their fingers, in the letters of their keyboard.
+        let mut s = store_of(CLASSIC_FILE, AZERTY_LETTERS);
+        give_keys(&mut s, control("jump"), "J");
+        for line in ["move_up = Z", "move_left = Q", "cover = A, MOUSE3", "aim_key = W", "jump = J", "profile = custom"] {
+            assert!(s.raw_text.lines().any(|l| l == line), "{line}: {}", s.raw_text);
+        }
+    }
+
+    #[test]
+    fn on_a_us_keyboard_a_change_writes_that_line_alone() {
+        let mut s = store_of(CLASSIC_FILE, US_LETTERS);
+        give_keys(&mut s, control("jump"), "J");
+        assert_eq!(s.raw_text, CLASSIC_FILE.replace("jump = B", "jump = J").replace("profile = classic", "profile = custom"));
+        let mut s = store_of("profile = modern\n", US_LETTERS);
+        give_keys(&mut s, control("jump"), "J");
+        assert_eq!(s.raw_text, "profile = custom\njump = J\n");
+    }
+
+    #[test]
+    fn the_key_back_as_usual_is_the_one_at_its_place() {
+        let mut s = store_of("move_up = K\nprofile = custom\n", AZERTY_LETTERS);
+        give_usual_keys(&mut s, control("move_up"));
+        s.rebuild();
+        assert_eq!(ways(&s), "Z Q S D");
+        assert!(s.raw_text.contains("move_up = Z\n"), "{}", s.raw_text);
+        // It has that one already: nothing changes, the layout least of all.
+        let mut s = store_of(CLASSIC_FILE, AZERTY_LETTERS);
+        give_usual_keys(&mut s, control("move_up"));
+        s.rebuild();
+        assert_eq!((s.profile, s.raw_text.as_str(), ways(&s).as_str()), (Profile::Classic, CLASSIC_FILE, "Z Q S D"));
+    }
+
+    /// Two controls have a key in common on another keyboard only where they have one on a US one.
+    #[test]
+    fn no_two_controls_come_to_share_a_key() {
+        let shared = |s: &LiveStore| -> Vec<(&str, &str)> {
+            let keys = all_keys(s);
+            let one = |text: &str| text.split(", ").map(str::to_owned).collect::<Vec<_>>();
+            let both = |a: &str, b: &str| a != "none" && one(a).iter().any(|key| one(b).contains(key));
+            keys.iter()
+                .enumerate()
+                .flat_map(|(i, a)| keys[i + 1..].iter().filter(move |b| both(&a.1, &b.1)).map(move |b| (a.0, b.0)))
+                .collect()
+        };
+        for text in [CLASSIC_FILE, "profile = modern\n", "move_up = K\ncover = X\n"] {
+            let us = shared(&store_of(text, US_LETTERS));
+            for (name, letters) in KEYBOARDS {
+                let s = store_of(text, letters);
+                let here = shared(&s);
+                assert!(here.iter().all(|two| us.contains(two)), "{name} {text}: {here:?}");
+                assert!(s.profile == Profile::Custom || here == us, "{name} {text}: {here:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn another_keyboard_while_playing_gives_its_keys_and_leaves_the_file() {
+        let mut s = store_of(CLASSIC_FILE, AZERTY_LETTERS);
+        assert!(!s.has_keyboard(AZERTY_LETTERS), "the one it has");
+        assert!(s.has_keyboard(US_LETTERS));
+        assert_eq!((ways(&s).as_str(), keys_text(&s, "cover").as_str()), ("W A S D", "Q, Mouse3"));
+        assert!(s.has_keyboard(AZERTY_LETTERS));
+        assert_eq!((ways(&s).as_str(), s.raw_text.as_str(), s.profile), ("Z Q S D", CLASSIC_FILE, Profile::Classic));
+    }
+
+    /// Windows tells the window: another layout for its keyboard (Win+Space), or the focus back after it changed
+    /// elsewhere. Every layout this PC has is tried.
+    #[cfg(windows)]
+    #[test]
+    fn the_window_is_told_of_another_keyboard() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutList;
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        let mut layouts = [std::ptr::null_mut(); 16];
+        // SAFETY: room for as many as is said.
+        let n = unsafe { GetKeyboardLayoutList(layouts.len() as i32, layouts.as_mut_ptr()) };
+        let letters = || store().lock().unwrap_or_else(|e| e.into_inner()).letters;
+        // (A layout of no keyboard first, so that each one is a change.)
+        let other = || store().lock().unwrap_or_else(|e| e.into_inner()).has_keyboard(DVORAK_LETTERS);
+        for &layout in &layouts[..n.max(0) as usize] {
+            other();
+            let rev = CONFIG_REV.load(Ordering::Acquire);
+            assert!(!handle_window_message(std::ptr::null_mut(), wm::WM_INPUTLANGCHANGE, 0, layout as isize), "Windows' own answer goes on");
+            assert_eq!(letters(), letters_of(layout as isize));
+            assert!(CONFIG_REV.load(Ordering::Acquire) > rev, "the threads that play have the new keys");
+        }
+        other();
+        handle_window_message(std::ptr::null_mut(), wm::WM_SETFOCUS, 0, 0);
+        assert_eq!(letters(), letters_of(layout_here()));
+    }
+
+    #[test]
+    fn keys_from_a_file_come_to_those_under_the_fingers() {
+        // A settings file with one key, and the rest as it is.
+        let mut s = store_of(CLASSIC_FILE, AZERTY_LETTERS);
+        import_into(&mut s, &ControlsImport { binds: vec![("jump", "J".to_owned())], ..ControlsImport::default() });
+        s.rebuild();
+        assert_eq!((ways(&s).as_str(), keys_text(&s, "cover").as_str()), ("Z Q S D", "A, Mouse3"));
+        // One of a whole layout by its name: that layout, here.
+        let mut s = store_of("move_up = K\nprofile = custom\n", AZERTY_LETTERS);
+        import_into(&mut s, &ControlsImport { profile: Some(Profile::Classic), ..ControlsImport::default() });
+        s.rebuild();
+        assert_eq!((s.profile, ways(&s).as_str()), (Profile::Classic, "Z Q S D"));
+    }
+
     /// A line written in the file with the game open stays when F1 changes another, and a change made here is not
     /// lost to the file either.
     #[test]
@@ -4577,6 +5012,8 @@ pub(crate) mod tests {
             disk: Some(start.to_owned()),
             bindings: Arc::new(build_bindings(&entries)),
             entries,
+            letters: US_LETTERS,
+            defaults: US_LETTERS,
             sens: 1.0,
             invert_y: false,
             wheel_invert: false,
@@ -5006,6 +5443,7 @@ pub(crate) mod tests {
             flight: FlightBinds::default(),
             chat_vks: vec![b'Y'],
             accept_vks: vec![b'U'],
+            look: *b"IJKL",
         }
     }
 
@@ -6017,6 +6455,8 @@ pub(crate) mod tests {
             MOUSE_LET_GO.store(self.mouse_let_go, Ordering::Relaxed);
             MOUSE_BUTTONS.store(self.mouse_buttons, Ordering::Relaxed);
             RIGHT_STICK_MOUSE_ACTIVE.store(self.right_stick_mouse_active, Ordering::Relaxed);
+            // (A focus message has the store follow this PC's own keyboard: the other tests are on a US one.)
+            store().lock().unwrap_or_else(|e| e.into_inner()).has_keyboard(US_LETTERS);
             RAW_DX.store(self.raw_dx, Ordering::Relaxed);
             RAW_DY.store(self.raw_dy, Ordering::Relaxed);
             WHEEL_ACCUM.store(self.wheel_accum, Ordering::Relaxed);

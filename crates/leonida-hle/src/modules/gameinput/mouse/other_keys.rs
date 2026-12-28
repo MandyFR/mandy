@@ -668,14 +668,15 @@ fn native_flight(lines: &Lines, whole: bool) -> Vec<(&'static str, &'static str,
 }
 
 /// Writes `plan` into a `controls.ini`'s text and entries.
-fn put_in(plan: &Plan, raw_text: &mut String, entries: &mut HashMap<String, String>) {
+fn put_in(plan: &Plan, raw_text: &mut String, entries: &mut HashMap<String, String>, letters: &Letters) {
     if !plan.whole && plan.binds.iter().any(|(key, _)| key.starts_with("flight")) {
         // One aircraft key in the file and it is the whole of them ([`build_bindings`]): those it had unsaid are said.
         let flies = |key: &str| key.starts_with("flight") && !matches!(key, "flight_mouse" | "flightmouse");
         if !parse_ini_text(raw_text).keys().any(|key| flies(key)) {
             for (key, value) in CLASSIC_PRESET.iter().filter(|(key, _)| flies(key)) {
-                *raw_text = upsert_ini_key(raw_text, key, &[], value);
-                entries.insert((*key).to_owned(), (*value).to_owned());
+                let here = placed(value, letters);
+                *raw_text = upsert_ini_key(raw_text, key, &[], &here);
+                entries.insert((*key).to_owned(), here);
             }
         }
     }
@@ -743,7 +744,8 @@ pub(crate) fn own_folder() -> PathBuf {
 pub(crate) fn take(plan: &Plan) -> Result<PathBuf, String> {
     keep_a_copy(&own_file())?;
     mutate_and_save(|s| {
-        put_in(plan, &mut s.raw_text, &mut s.entries);
+        say_the_keys_here(s);
+        put_in(plan, &mut s.raw_text, &mut s.entries, &s.letters);
         s.sens = plan.sensitivity.unwrap_or(s.sens);
         s.invert_y = plan.invert_y.unwrap_or(s.invert_y);
         if let Some(scale) = plan.walk_scale {
@@ -875,7 +877,7 @@ LookRight = L
     /// `before`, a `controls.ini`, once the file `text` is taken.
     fn entries_after(text: &str, before: &str) -> HashMap<String, String> {
         let (mut raw, mut entries) = (before.to_owned(), parse_ini_text(before));
-        put_in(&plan_of(text), &mut raw, &mut entries);
+        put_in(&plan_of(text), &mut raw, &mut entries, &US_LETTERS);
         // The text says what the entries say: it is what the next start reads.
         assert_eq!(parse_ini_text(&raw), entries);
         // Every line reads as this side writes them.
@@ -1127,7 +1129,7 @@ LookRight = L
         let plan = plan_of(&THEIRS.replace("View = V", "View = F10"));
         for profile in [Profile::Classic, Profile::Modern] {
             let (mut raw, mut entries) = (String::new(), HashMap::new());
-            put_in(&plan, &mut raw, &mut entries);
+            put_in(&plan, &mut raw, &mut entries, &US_LETTERS);
             assert!(!matches_preset(&entries, profile));
             apply_profile_to(&mut raw, &mut entries, profile);
             assert!(matches_preset(&entries, profile) && matches_preset(&parse_ini_text(&raw), profile), "{profile:?}");
