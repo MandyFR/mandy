@@ -261,6 +261,7 @@ fn check_mycp(p: &MycpPacket) {
         MycpPacket::Pins(p) => {
             assert!(p.peer_id != 0 && p.net_ids.len() <= leonida_mp::pins::PINS_MOST && !p.net_ids.contains(&0));
         }
+        MycpPacket::StoryAt(s) => assert!(s.peer_id != 0 && s.mission != 0),
         MycpPacket::Heard(h) => assert!(h.peer_id != 0),
         MycpPacket::Able(a) => assert!(a.peer_id != 0),
         MycpPacket::Holds(h) => assert!(h.peer_id != 0 && h.held.is_none_or(|held| held.net_id != 0)),
@@ -554,6 +555,7 @@ fn valid_packets() -> Vec<Vec<u8>> {
         }
     }
     v.push(CoopStatePacket { name: "Player".into(), peer_id: 5, ..Default::default() }.encode().to_vec());
+    v.push(leonida_mp::story_at::StoryAtPacket { peer_id: 5, mission: 0x1234_5678 }.encode());
     v
 }
 
