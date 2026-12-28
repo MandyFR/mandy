@@ -151,6 +151,7 @@ pub unsafe fn install(base: usize, host: Host) {
         texture_room::install,
         reset_pass::install,
         broken_halves::install,
+        missing_part::install,
         script_end::install,
     ] {
         place(BUILD, base);
