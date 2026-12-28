@@ -1526,3 +1526,67 @@ mod structures;
 mod estimate;
 #[path = "smooth_hook_tests.rs"]
 mod smooth;
+
+/// The rows of a texture that `LEONIDA_NATIVE_RENDER_ROWS_ASKED` leaves are copied neither at the frame's end nor by a list that puts them in place
+/// itself; they are again once the game asks for its processor's view; and what is said of an object goes when it is freed or made anew.
+#[test]
+fn rows_that_are_left_are_not_copied_until_the_game_asks() {
+    use super::super::resources::Hears;
+    use super::super::rows_asked::tests as asked;
+    use windows::Win32::System::Memory::*;
+    let Some(mut d) = Desk::new("rows asked", &[], &[]) else { return };
+    // SAFETY: memory of our own, which stays.
+    let place = unsafe { VirtualAlloc(None, 1 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+    assert_ne!(place, 0);
+    let (_, _, mut shape) = d.texture(28, TARGET, 1, false, place);
+    shape[11] = 0x100;
+    let api = api::plain(shape, place);
+    let t = d.r.textures.of(api, &shape).expect("a texture");
+    assert!(t.in_place.is_some());
+    // (Another in the same memory, written before.)
+    let api_before = api::plain(shape, place);
+    let before = d.r.textures.of(api_before, &shape).expect("a texture");
+    asked::arm();
+    asked::mark(api, place);
+    asked::mark(api_before, place);
+    let copied = |d: &Desk| d.r.textures.counts.rows.load(Relaxed);
+
+    // The frame's end: nothing to do, so no list is begun.
+    d.r.textures.wrote(vec![before, t.clone()]);
+    // SAFETY: the context's thread, as all below.
+    unsafe { d.rec.rows_in_place() };
+    assert!(d.rec.open.is_none());
+    assert_eq!(copied(&d), 0);
+    // A list that puts them in place itself (an asynchronous one does at its end).
+    // SAFETY: as above.
+    assert!(unsafe { d.rec.begin() });
+    let list = d.rec.list();
+    d.rec.put_in_place(&list, &t);
+    d.rec.end();
+    assert_eq!(copied(&d), 0);
+    // The game asks for the view of either: the one written last is put among those the next frame's end carries, before what was written since,
+    // which may lie in the same memory, and not twice.
+    assert!(d.r.textures.written().is_empty());
+    let (_, _, mut later) = d.texture(28, TARGET, 1, false, place + (128 << 10));
+    later[11] = 0x100;
+    let since = d.r.textures.of(api::plain(later, place + (128 << 10)), &later).expect("a texture");
+    d.r.textures.wrote(vec![since.clone()]);
+    asked::asked_for(&d.r.textures, api_before, place);
+    d.r.textures.wrote_before(t.clone());
+    let order: Vec<_> = d.r.textures.written().iter().map(|t| t.id).collect();
+    assert_eq!(order, [t.id, since.id]);
+    d.r.textures.wrote(vec![t.clone()]);
+    // SAFETY: as above.
+    unsafe { d.rec.rows_in_place() };
+    d.rec.end();
+    assert_eq!(copied(&d), 1, "{}", d.r.line());
+
+    // Freed, or another made at its place.
+    let other = api::plain(shape, place + (64 << 10));
+    asked::mark(other, place + (64 << 10));
+    d.r.views.gone(other, place + (64 << 10), true);
+    assert!(!asked::marked(other));
+    asked::mark(other, place + (64 << 10));
+    d.r.views.made(other, place + (64 << 10), true);
+    assert!(!asked::marked(other));
+}
