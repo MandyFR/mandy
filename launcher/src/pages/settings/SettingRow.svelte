@@ -20,6 +20,7 @@
   import { zoomCap } from '../../lib/state/zoom'
   import { advisedLabel, recommendedSetup, rowAdvice } from '../../lib/state/recommended'
   import { displayChoices } from '../../lib/state/displayChoices'
+  import { minimizesByDefault } from '../../lib/state/playWindow.svelte'
   import { sizesHere } from '../../lib/settings/macSizes'
   import { commitRow, type RowInput } from '../../lib/state/settingsActions'
   import {
@@ -316,7 +317,7 @@
         return yesNo(false)
       case 'app':
         if (source.key === 'theme') return t(THEME_DEFAULT)
-        if (source.key === 'minimizeWhilePlaying') return yesNo(false)
+        if (source.key === 'minimizeWhilePlaying') return yesNo(minimizesByDefault())
         if (source.key === 'countPlays') return yesNo(true)
         return named(row.options?.[0] ?? { value: '' })
       default:
@@ -334,7 +335,7 @@
         language: '',
         theme: 'sunset',
         uiSize: 'auto',
-        minimizeWhilePlaying: false,
+        minimizeWhilePlaying: minimizesByDefault(),
         countPlays: true,
       }
       commit(values[source.key])

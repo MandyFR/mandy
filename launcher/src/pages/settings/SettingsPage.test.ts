@@ -204,6 +204,16 @@ describe('a change goes to the store of its source', () => {
     expect(skip).toHaveAttribute('aria-checked', 'true')
   })
 
+  test('on a Mac the launcher gets out of the way by itself: that is the default there', async () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)')
+    await open({ gpu: 'Apple M4 Max', tab: /^Launcher/ })
+    const row = () => rowOf('Minimize the launcher during play')
+    expect(within(row()).getByRole('switch')).toBeChecked()
+    expect(row()).not.toHaveAttribute('data-changed')
+    await userEvent.setup().click(within(row()).getByRole('switch'))
+    expect(row()).toHaveAttribute('data-changed', 'true')
+  })
+
   test('on a Mac PS5 Pro says MetalFX', async () => {
     vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)')
     await open({ gpu: 'Apple M4 Max', values: { picture_preset: 'ps5-pro' } })

@@ -67,6 +67,16 @@ shows the settings a Mac has (`ON_A_MAC` in `crates/leonida-game/src/settings.rs
 are neither fetched nor missed. **An engine in `scripts/native` of the program's folder goes over the one in `native/`** at the launcher's start, as after an update: a published folder with an engine built here in
 `native/` loses the latter so, and `make-app.sh` makes no app of one. Tried twice on 28 December 2026: from PLAY to the world 31 and 26 s, from STOP to no program left 3 and 8 s, no address fault.
 
+**A window of the launcher in sight costs the game frames**, though nothing moves in it. The same street at noon, Series X, 1280x720 shown at 2560x1440 over the whole screen, frames a second of the engine some 15 to 25 s after the world was there:
+
+| | starts | |
+|---|---|---|
+| no launcher | 2 | 25.4 to 26.1 |
+| the launcher behind the game | 3 | 22.8 to 23.4 |
+| the launcher minimised once the game is up | 2 | 24.6 to 26.5 |
+
+The Mac's window server took 45 % of a core with that window and 19 % without. So on a Mac the launcher minimises itself during play unless the player says otherwise (`minimizesByDefault` in `playWindow.svelte.ts`).
+
 ## What is other there
 
 Measured on the Mac above unless it says otherwise.

@@ -13,6 +13,7 @@ import {
 import { PS5_PRO, graphicsPreset } from '../settings/profile'
 import { MENU_PREFIX, advancedValue, f1Choice } from '../settings/rules'
 import { onMac } from '../util'
+import { minimizesByDefault } from './playWindow.svelte'
 import type { ThemeId } from './theme'
 
 export type RowValue = string | number | boolean
@@ -101,8 +102,8 @@ function valueAndDefault(row: LayoutRow, ctx: RowContext): { value: RowValue; is
       if (source.key === 'language') return { value: ctx.app.language, isDefault: ctx.app.language === '' }
       if (source.key === 'theme') return { value: ctx.app.theme, isDefault: ctx.app.theme === 'sunset' }
       if (source.key === 'minimizeWhilePlaying') {
-        const on = ctx.app.minimizeWhilePlaying === true
-        return { value: on, isDefault: !on }
+        const on = ctx.app.minimizeWhilePlaying ?? minimizesByDefault()
+        return { value: on, isDefault: on === minimizesByDefault() }
       }
       if (source.key === 'countPlays') {
         const on = ctx.app.countPlays !== false

@@ -1,11 +1,20 @@
+import { onMac } from '../util'
+
 /** Where the window keeps the "minimise while playing" choice between starts. */
 export const MINIMIZE_WHILE_PLAYING_KEY = 'mandy.minimizeWhilePlaying'
 
+/**
+ * What it is until the player chooses. On on a Mac: a window of the launcher in sight cost the game 3 of 26 frames a
+ * second there (docs/macos.md).
+ */
+export const minimizesByDefault = (): boolean => onMac()
+
 function read(): boolean {
   try {
-    return localStorage.getItem(MINIMIZE_WHILE_PLAYING_KEY) === '1'
+    const chosen = localStorage.getItem(MINIMIZE_WHILE_PLAYING_KEY)
+    return chosen === null ? minimizesByDefault() : chosen === '1'
   } catch {
-    return false
+    return minimizesByDefault()
   }
 }
 
@@ -16,7 +25,7 @@ export interface PlayWindowControls {
 }
 
 /**
- * The launcher out of the way while the game runs: minimised once the game is up (off by default), brought back and
+ * The launcher out of the way while the game runs: minimised once the game is up (`minimizesByDefault`), brought back and
  * focused when the run ends. Only a window this store minimised is brought back: one the player minimised or
  * restored by hand while playing is left as it is.
  */
