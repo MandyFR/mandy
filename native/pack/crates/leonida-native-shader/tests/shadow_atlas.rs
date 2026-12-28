@@ -165,3 +165,26 @@ fn material_masks_square_the_specular_before_the_decode() {
         assert!(!text.contains("(2.0f - gbSpec"), "{name}");
     }
 }
+
+/// One program left on the packed byte would light the tiles of the others wrong. (What the bytes are: `renewed/lamps.rs` in the native renderer.)
+#[test]
+fn replacements_give_the_lighting_its_own_byte() {
+    let shared = replacement("shadow_atlas_byte.hlsli");
+    // (program, stores in the lighting's atlas, reads of the history)
+    for (hash, stores, reads) in [
+        ("96ccb14ef981fd85", 4, 8),
+        ("0e64f14fae060d04", 4, 4),
+        ("002e93a6cc2aa355", 2, 2),
+        ("dbdbf36298727135", 2, 2),
+        ("07c93bfb77fecebb", 1, 1),
+        ("b1eb5db361c10621", 2, 0),
+        ("c07823591d4c66c0", 2, 0),
+    ] {
+        let text = replacement(&format!("{hash}.compute.hlsl"));
+        let count = |word: &str| text.lines().filter(|l| !l.trim_start().starts_with("//") && l.contains(word)).count();
+        assert_eq!((count("lit_byte("), count("packed_byte("), count("#include \"shadow_atlas_byte.hlsli\"")), (stores, reads, 1), "{hash}");
+        // As many as it packs, so none is left out.
+        assert_eq!(count("mad(63.0f"), stores, "{hash}");
+        assert!(shared.contains(hash), "{hash}");
+    }
+}

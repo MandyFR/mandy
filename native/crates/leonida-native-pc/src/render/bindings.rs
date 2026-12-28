@@ -24,6 +24,8 @@ pub const POOL: u8 = 254;
 pub const FIRST_SYSTEM: u8 = 252;
 /// The byte shifts of raw views one word has room for ([`Source::RawShifts`]: two bits each).
 const SHIFTS: u8 = 16;
+/// Words of a view in one of the title's tables.
+const VIEW: u32 = 8;
 /// The kinds of sources a word can have, as the data numbers them: 0 the title's root constants, 2 a table, from 6 on values made for
 /// the programs. (1, 3, 4 and 5 are a root view, a sampler and the two heaps: no value a word could have.)
 const FROM_CONSTANTS: u32 = 0;
@@ -58,6 +60,8 @@ pub struct Constants {
     pub register: u8,
     pub slot: u8,
     pub entry: u32,
+    /// The program reads it at places it works out, not only at those that stand in its code.
+    pub anywhere: bool,
 }
 
 /// `t<register>, space1`: the raw buffer at an entry of a table, read up to `max_bytes`.
@@ -153,7 +157,7 @@ impl Bindings {
         }
         let halves = r.rows::<2>()?;
         let _counts_for_a_log = [r.word()?, r.word()?, r.word()?];
-        let _constant_reads = r.rows::<4>()?;
+        let constant_reads = r.rows::<4>()?;
         let slot_views = r.rows::<2>()?;
         let taken_cbvs = r.rows::<3>()?;
         let taken_srvs = r.rows::<4>()?;
@@ -172,7 +176,12 @@ impl Bindings {
         }
 
         let words = words(&user_data, flags & 1 != 0)?;
-        let cbvs = taken_cbvs.iter().map(|&[b, slot, entry]| Ok(Constants { register: byte(b, "a register")?, slot: byte(slot, "a table")?, entry })).collect::<Result<Vec<_>, String>>()?;
+        // (A read: the table, the view's first word in it, how far the places in the code reach, and how many it works out.)
+        let anywhere = |slot, entry: u32| constant_reads.iter().any(|&[of, word, _, worked_out]| worked_out != 0 && of == slot && Some(word) == entry.checked_mul(VIEW));
+        let cbvs = taken_cbvs
+            .iter()
+            .map(|&[b, slot, entry]| Ok(Constants { register: byte(b, "a register")?, slot: byte(slot, "a table")?, entry, anywhere: anywhere(slot, entry) }))
+            .collect::<Result<Vec<_>, String>>()?;
         let (structures, taken_srvs): (Vec<_>, Vec<_>) = taken_srvs.into_iter().partition(|r| (u32::from(FIRST_STRUCTURE)..u32::from(FIRST_SYSTEM)).contains(&r[0]));
         let structures = structures
             .iter()
@@ -365,6 +374,7 @@ pub(crate) mod tests {
         pub roots: [Vec<u8>; 3],
         pub indexed: Vec<[u32; 5]>,
         pub halves: Vec<[u32; 2]>,
+        pub constant_reads: Vec<[u32; 4]>,
         pub slot_views: Vec<[u32; 2]>,
         pub cbvs: Vec<[u32; 3]>,
         pub raw_srvs: Vec<[u32; 4]>,
@@ -414,7 +424,7 @@ pub(crate) mod tests {
             rows(&mut out, &self.indexed);
             rows(&mut out, &self.halves);
             out.extend([1u32, 2, 3].iter().flat_map(|w| w.to_le_bytes()));
-            rows(&mut out, &[[9u32; 4], [8; 4]]);
+            rows(&mut out, &self.constant_reads);
             rows(&mut out, &self.slot_views);
             rows(&mut out, &self.cbvs);
             rows(&mut out, &self.raw_srvs);
@@ -475,7 +485,7 @@ pub(crate) mod tests {
         assert_eq!((b.static_samplers[0].filter, b.static_samplers[0].address, b.static_samplers[0].lod_bias, b.static_samplers[0].max_lod), (0x15, [1, 2, 3], 0.5, 16.0));
         // The title's own root views stay, what came out of a table and the shared views do not stand among them.
         assert_eq!((&b.root_cbvs[..], &b.root_srvs[..], &b.root_uavs[..], b.system), (&[6u8][..], &[3u8][..], &[7u8][..], true));
-        assert_eq!(b.cbvs[1], Constants { register: 129, slot: 2, entry: 7 });
+        assert_eq!(b.cbvs[1], Constants { register: 129, slot: 2, entry: 7, anywhere: false });
         assert_eq!(b.raw_srvs[0], RawBuffer { register: 128, slot: 2, entry: 9, max_bytes: 64 });
         // A raw view at t0 has the last of the sixteen shifts, the first unordered one the next below the raw views at t.
         assert_eq!(b.srvs[0], (0, TableView { shift_index: 15, slot: 2, entry: 3, shape: 11 }));

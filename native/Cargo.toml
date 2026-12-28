@@ -32,7 +32,7 @@ leonida-native-deflate = { path = "crates/leonida-native-deflate" }
 # BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify cache parity before updating.
 fast-bcpack = "=0.2.0"
 leonida-native-opus = { path = "crates/leonida-native-opus" }
-# What makes `render.pack` (`pack/README.md`): nothing outside `pack/` depends on it, it is a program that is run.
+# What makes `render.pack` (`pack/README.md`): no crate outside `pack/` depends on it, it is a program that is run.
 leonida-native-archive = { path = "pack/crates/leonida-native-archive" }
 leonida-native-pack = { path = "pack/crates/leonida-native-pack" }
 leonida-native-shader = { path = "pack/crates/leonida-native-shader" }

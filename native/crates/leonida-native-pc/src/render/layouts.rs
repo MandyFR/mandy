@@ -611,6 +611,11 @@ impl Tracker {
         self.pending.batch = 0;
     }
 
+    /// Whether [`Self::emit`] would put anything into the list.
+    pub(crate) fn waits(&self) -> bool {
+        self.memory || !self.pending.changes.is_empty()
+    }
+
     /// Puts the barriers that wait into the list.
     pub(crate) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) {
         if settles() {

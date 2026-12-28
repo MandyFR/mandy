@@ -876,6 +876,7 @@ impl Recorder {
                 Ok((heap, kind)) => match self.asking.iter().position(|a| a.n == n && a.heap == heap) {
                     Some(k) => {
                         self.asking.swap_remove(k);
+                        self.rest();
                         self.list().EndQuery(&heap, kind, n);
                     }
                     None if kind == D3D12_QUERY_TYPE_TIMESTAMP => {

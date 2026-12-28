@@ -1138,6 +1138,24 @@ struct Pass {
 }
 
 /// A root signature of the present's; `filters`: its program is given what the filters are, too.
+/// A pipeline of the corners' program alone, with no target and nothing it reads: what stands in a list where no other may ([`super::recorder`]).
+pub(super) fn draws_nothing(device: &ID3D12Device) -> Result<ID3D12PipelineState, String> {
+    let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        pRootSignature: ManuallyDrop::new(Some(signature(device, false)?)),
+        VS: D3D12_SHADER_BYTECODE { pShaderBytecode: CORNER.as_ptr().cast(), BytecodeLength: CORNER.len() },
+        SampleMask: u32::MAX,
+        RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, DepthClipEnable: true.into(), ..Default::default() },
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    // SAFETY: a description that lives for the call, with a program of ours.
+    let made = unsafe { device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc) };
+    // SAFETY: the reference it took above, once.
+    unsafe { ManuallyDrop::drop(&mut desc.pRootSignature) };
+    made.map_err(err("a plain pipeline"))
+}
+
 fn signature(device: &ID3D12Device, filters: bool) -> Result<ID3D12RootSignature, String> {
     let numbers = |register, count| D3D12_ROOT_PARAMETER1 {
         ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,

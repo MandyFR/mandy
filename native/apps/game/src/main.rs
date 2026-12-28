@@ -33,7 +33,10 @@ fn main() -> ExitCode {
     let what = arguments.first().and_then(|what| what.to_str()).unwrap_or_default();
     let done = match (what, arguments.get(1..).unwrap_or_default()) {
         ("play", [exe]) => return play::play(exe.as_ref()).into(),
-        ("card", []) => render::enough().map(|card| println!("{}, programs for {}", card.name, card.kind)),
+        ("card", []) => render::enough().map(|card| {
+            card.passed.iter().for_each(|why| eprintln!("passed over: {why}"));
+            println!("{}, programs for {}", card.name, card.kind);
+        }),
         ("pc-program", [exe, out]) => make(exe.as_ref(), out.as_ref(), ""),
         ("pc-program", [exe, out, name]) => make(exe.as_ref(), out.as_ref(), &name.to_string_lossy()),
         _ => {

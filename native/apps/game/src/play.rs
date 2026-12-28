@@ -84,6 +84,9 @@ fn begin(exe: &Path) -> Said<u8> {
         return Err("the game is running already".into());
     }
     let card = render::enough()?;
+    for why in &card.passed {
+        println!("native: passed over: {why}");
+    }
     println!("native: {}, programs for {}", card.name, card.kind);
     if !card.in_place {
         println!("native: no Resizable BAR: what the processor writes goes to the card by copies, which is slower");
