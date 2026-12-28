@@ -706,8 +706,9 @@ impl Rays {
         }
         t.built = Some(built);
         let place = t.beside.map(|(place, _)| place as u32);
-        // (The list is asked for instances alone, and a structure of instances can be none. An old one may still name what lay here before.)
-        self.places.put((at / ALIGN) as u32, if top { NOWHERE } else { place.unwrap_or(UNKEPT) });
+        // (The list is asked for instances alone, and a structure of instances can be none. An old one may still name what lay here before, which a Mac's card
+        // gives up on: docs/macos.md. A PC's has always been told the place, and nobody has looked there what comes of it otherwise.)
+        self.places.put((at / ALIGN) as u32, if top && crate::panels::on_mac() { NOWHERE } else { place.unwrap_or(UNKEPT) });
         place.unwrap_or(NOWHERE)
     }
 

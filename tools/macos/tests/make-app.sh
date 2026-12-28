@@ -22,6 +22,14 @@ ok "$([ -f "$RUNS" ] && [ -x "$RUNS" ] && echo yes)" yes "what it names can be r
 ok "$([ -s "$APP/Contents/Resources/Mandy.icns" ] && echo yes)" yes "it has an icon"
 ok "$(find "$APP" -name '*.dll' -o -name '*.exe' -o -name '*.framework' | head -1)" "" "nothing of the game's, Apple's or Microsoft's is in it"
 
+# What is there already goes only if it is an app this made: the place may be named wrongly.
+mk() { bash "$HERE/../make-app.sh" --program "$P" --wine "$W/bin/wine" "$@" > "$T/made" 2>&1; }
+mkdir -p "$T/Desktop" "$T/Theirs.app/Contents"; : > "$T/Desktop/work"; : > "$T/Theirs.app/Contents/work"
+mk "$T/Desktop"; ok "$? $(ls "$T/Desktop")" "2 work" "a folder that is no app is left alone"
+mk "$T/Theirs.app"; ok "$? $(ls "$T/Theirs.app/Contents")" "2 work" "so is somebody else's app"
+mk --wien "$T/Desktop"; ok "$? $(ls "$T/Desktop")" "2 work" "a word that is mistyped is no place"
+mk "$APP"; ok "$? $([ -x "$RUNS" ] && echo runs)" "0 runs" "our own is made anew"
+
 start() { : > "$A/said"; : > "$A/asked"; env -i HOME="$A" PATH="$BIN:/usr/bin:/bin:/usr/sbin:/sbin" SAID="$A/said" ASKED="$A/asked" MANDY_D3DCOMPILER_SHA256="$SUM" "$@" "$RUNS" > "$A/out" 2>&1; CODE=$?; }
 start ANSWER="$G/"
 has "$(cat "$A/asked")" "choose folder" "the first start asks for the game's folder"
@@ -30,6 +38,13 @@ ok "$(grep -c '^MANDY_GAME_DIR=' "$H/mandy.conf" 2>/dev/null)" 1 "the folder is 
 start
 ok "$(grep -c 'choose folder' "$A/asked")" 0 "the next start does not ask"
 has "$(cat "$A/said")" "== leonida.exe run" "and plays"
+mv "$G" "$A/moved"; start ANSWER="$A/moved/"
+has "$(cat "$A/asked")" "choose folder" "a game that was moved: it asks again"
+has "$(cat "$A/said")" "== leonida.exe run Z:$(printf %s "$A/moved" | tr / '\\')" "and plays that one"
+ok "$(grep -c '^MANDY_GAME_DIR=' "$H/mandy.conf")" 1 "which is the only one kept"
+mv "$A/moved" "$G"
+printf 'LEONIDA_NATIVE_FRAME_RATE=40' > "$H/mandy.conf"; start ANSWER="$G/"
+ok "$(head -1 "$H/mandy.conf")" "LEONIDA_NATIVE_FRAME_RATE=40" "a last line without an end is not written on"
 rm "$H/mandy.conf"; start
 ok "$(cat "$A/said")" "" "somebody who gives up starts nothing"; ok "$CODE" 0 "and gets no error for it"
 D="$A/Documents/the game"; mkdir -p "$D"; : > "$D/game_scarlett_master.exe"; start ANSWER="$D/"

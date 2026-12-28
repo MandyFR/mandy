@@ -6,6 +6,7 @@
 #   MANDY_HOME      Mandy's own folder: its Wine prefix, cache, saves, logs, mandy.conf (~/Library/Application Support/Mandy)
 #   MANDY_GAME_DIR  the folder of the player's own copy of the game (it is only read)
 #   MANDY_PROGRAM   the folder with leonida.exe and native/
+#   MANDY_CONSOLE   the console the game is told it runs on: series-s (else this) or series-x
 #   WINE            CrossOver's Wine with D3DMetal in it (else target/wine-cx/bin/wine of this checkout)
 #   LEONIDA_*, WINE*, ROSETTA_*  anything of the game's or Wine's own: what the player says goes before what stands here
 # It ends with 2 and says what is missing, with 3 if Mandy is running already, else as the game ended.
@@ -18,7 +19,7 @@ if [ -f "$MANDY_HOME/mandy.conf" ]; then
   while IFS= read -r line || [ -n "$line" ]; do
     name="${line%%=*}"
     case "$line" in *=*) ;; *) continue;; esac
-    case "$name" in *[!A-Z0-9_]*) continue;; MANDY_GAME_DIR|MANDY_PROGRAM|LEONIDA_?*|WINE*|ROSETTA_?*) ;; *) continue;; esac
+    case "$name" in *[!A-Z0-9_]*) continue;; MANDY_GAME_DIR|MANDY_PROGRAM|MANDY_CONSOLE|LEONIDA_?*|WINE*|ROSETTA_?*) ;; *) continue;; esac
     [ -n "${!name}" ] || export "$name=${line#*=}"
   done < "$MANDY_HOME/mandy.conf"
 fi
@@ -48,7 +49,8 @@ else for f in leonida.exe native/leonida-native.exe; do [ -f "$MANDY_PROGRAM/$f"
 [ "$1" = play ] && shift
 
 mkdir -p "$MANDY_HOME/logs" "$MANDY_HOME/cache" "$MANDY_HOME/data"
-if [ -f "$MANDY_HOME/running" ] && kill -0 "$(cat "$MANDY_HOME/running")" 2>/dev/null; then echo "Mandy: it is running already." >&2; exit 3; fi
+# (After a Mac that went off the number may be anybody's.)
+if [ -f "$MANDY_HOME/running" ] && ps -p "$(cat "$MANDY_HOME/running")" -o command= 2>/dev/null | grep -q 'mandy\.sh'; then echo "Mandy: it is running already." >&2; exit 3; fi
 echo $$ > "$MANDY_HOME/running"
 trap 'rm -f "$MANDY_HOME/running"' EXIT
 

@@ -43,6 +43,7 @@ has "$(grep '^== ' "$SAID")" "== leonida.exe run Z:$(printf %s "$G/game_scarlett
 ok "$(sed -n 2p "$SAID")" "$P" "from the program's folder"
 has "$(cat "$H/logs/mandy.log" 2>/dev/null)" "the game says something" "the log is kept"
 fresh; run FAKE_EXIT=7 bash "$MANDY"; ok "$CODE" 7 "a game that ends badly is told"
+fresh; echo MANDY_CONSOLE=series-x > "$H/mandy.conf"; run bash "$MANDY"; has "$(grep '^== ' "$SAID")" "--console series-x" "the console mandy.conf names"
 
 echo "-- what the player chose stays"
 fresh; run WINEMSYNC=0 LEONIDA_RESOLUTION=1280x720 LEONIDA_NATIVE_RAY_TRACING=off bash "$MANDY"
@@ -91,9 +92,10 @@ has "$(sed -n 1p "$SAID")" "wineboot" "by wineboot, first"
 ok "$(cat "$H/prefix/drive_c/windows/system32/d3dcompiler_47.dll" 2>/dev/null)" compiler "with Microsoft's compiler in it"
 
 echo "-- one at a time"
-fresh; mkdir -p "$H"; echo $$ > "$H/running"; run bash "$MANDY"
+fresh; ln -s /bin/sleep "$A/mandy.sh"; "$A/mandy.sh" 60 & other=$!; echo $other > "$H/running"; run bash "$MANDY"; kill $other
 ok "$CODE" 3 "a second start is refused"; has "$OUT" "running" "and says why"; ok "$(cat "$SAID")" "" "and starts nothing"
 fresh; echo 999999 > "$H/running"; run bash "$MANDY"; ok "$CODE" 0 "one that ended badly does not stand in the way"
+fresh; echo $$ > "$H/running"; run bash "$MANDY"; ok "$CODE" 0 "nor does its number, once it is another program's"
 fresh; run bash "$MANDY"; ok "$([ -e "$H/running" ] && echo there)" "" "nothing is left behind"
 
 echo "$n checks, $failed failed"; [ "$failed" = 0 ]

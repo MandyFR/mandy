@@ -1136,7 +1136,13 @@ impl Recorder {
             self.worked = true;
             self.tally.draws += 1;
             // (Bounds from nought to one keep nothing out.)
-            self.tally.bounded += u64::from(made.bounded && self.fixed.bounds.is_some_and(|b| b != [0.0f32, 1.0].map(f32::to_bits)));
+            if made.bounded && let Some(b) = self.fixed.bounds.filter(|b| *b != [0.0f32, 1.0].map(f32::to_bits)) {
+                self.tally.bounded += 1;
+                if crate::panels::on_mac() {
+                    let [from, to] = b.map(f32::from_bits);
+                    self.r.why_of(&format!("bounds of the depth that nothing tests: {}", made.programs()), || format!("{from} to {to}, {work:?}"));
+                }
+            }
             if rr::on() {
                 self.tell_of_rays(Pipe::Graphics);
             }
