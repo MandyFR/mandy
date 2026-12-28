@@ -213,6 +213,36 @@ macro_rules! shorter {
     };
 }
 
+/// The programs of the lamps' shadow atlas, whose sources are the pack's: the five that trace, and the two filters.
+const LAMPS: ([&str; 5], [&str; 2]) =
+    (["96ccb14ef981fd85", "0e64f14fae060d04", "002e93a6cc2aa355", "dbdbf36298727135", "07c93bfb77fecebb"], ["b1eb5db361c10621", "c07823591d4c66c0"]);
+const REPLACE: &str = "../../pack/shaders/replace";
+
+/// Those as `render/renewed.rs` has them (`shadow_atlas_byte.hlsli`), each in the two forms a pack may have it in: one that traces as it is and with every ray
+/// a miss, a filter with its views at registers and in the heap.
+fn lamps(dxc: &Path, out: &Path) {
+    println!("cargo:rerun-if-changed={REPLACE}");
+    let traced = LAMPS.0.iter().flat_map(|hash| [(hash, "", "", ""), (hash, "-no-rays", "#include \"no_rays.hlsli\"\n", "")]);
+    let filters = LAMPS.1.iter().flat_map(|hash| [(hash, "-tabled", "", "-DLEONIDA_NATIVE_PACK_TABLES"), (hash, "", "", "")]);
+    for (hash, form, before, more) in traced.chain(filters) {
+        let name = format!("lamps-{hash}{form}");
+        let source = out.join(format!("{name}.hlsl"));
+        std::fs::write(&source, format!("{before}#include \"{hash}.compute.hlsl\"\n")).expect("a source of the lamps' shadows");
+        let run = Command::new(dxc)
+            .args(["-nologo", "-T", "cs_6_6", "-E", "main"])
+            .args(OF_THE_GAME)
+            .arg("-DLEONIDA_NATIVE_PLAIN_LAMPS")
+            .args(Some(more).filter(|more| !more.is_empty()))
+            .args(["-I", REPLACE])
+            .arg(&source)
+            .arg("-Fo")
+            .arg(out.join(format!("{name}.dxil")))
+            .output()
+            .unwrap_or_else(|e| panic!("{}: {e}; name the compiler in DXC", dxc.display()));
+        assert!(run.status.success(), "{name}: {}", String::from_utf8_lossy(&run.stderr));
+    }
+}
+
 /// The game's programs in a shorter form (`render/shorter.rs`).
 const SHORTER: &[Made] = include!("src/render/shorter/list.rs");
 
@@ -246,6 +276,7 @@ fn programs(out: &Path) {
     });
     let failed = failed.into_inner().unwrap();
     assert!(failed.is_empty(), "programs for the card:\n{}", failed.join("\n"));
+    lamps(&dxc, out);
 }
 
 /// Lists that are handed in when it is built, for they are not kept in the source: `LEONIDA_NATIVE_USUAL=<file>`, the names of what runs usually draw
