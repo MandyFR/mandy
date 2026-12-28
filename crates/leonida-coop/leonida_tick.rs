@@ -267,6 +267,7 @@ pub fn leonida_tick() {
         }
         step_in_hand(base, &rvas);
         say_what_became_of_the_player(base, &rvas);
+        note_the_story(base, &rvas, tick);
         step_census(base, &rvas);
         try_parked(base, &rvas);
     }
@@ -303,6 +304,25 @@ pub fn leonida_tick() {
     }
     now_in("the runtime's work, after the session's");
     MAIN_TICKS.store(tick, Ordering::Release);
+}
+
+/// Where this player's story stands, for the others' word on theirs (`leonida_story_at_net.rs`): the number the title
+/// names its saves by (`+0x289e1e0`, which reads one of its statistics and changes nothing). `LEONIDA_ONLINE_STORY_AT=0`:
+/// it is not looked at, and so neither said nor compared.
+fn note_the_story(base: u64, rvas: &RvaTable, tick: u64) {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    const EVERY: u64 = 128;
+    if !tick.is_multiple_of(EVERY)
+        || rvas.fn_get_active_mission_hash == 0
+        || *OFF.get_or_init(|| switched("LEONIDA_ONLINE_STORY_AT", "0"))
+    {
+        return;
+    }
+    // SAFETY: the title's own function of this build, no arguments, on the title's thread, as the engine calls it.
+    let mission = unsafe {
+        std::mem::transmute::<usize, extern "system" fn() -> u32>((base + rvas.fn_get_active_mission_hash) as usize)
+    }();
+    crate::coop::leonida_story_is_at(mission);
 }
 
 /// Everything was shared at the last step.
