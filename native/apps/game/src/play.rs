@@ -66,8 +66,9 @@ struct Folders {
     config: leonida_native_core::Config,
 }
 
-pub fn play(exe: &Path) -> u8 {
-    match begin(exe) {
+/// Plays the game, or makes all that comes before it and nothing more (`only_prepares`).
+pub fn play(exe: &Path, only_prepares: bool) -> u8 {
+    match begin(exe, only_prepares) {
         Ok(ended) => ended,
         Err(why) => {
             println!("{WHY}{why}");
@@ -80,7 +81,7 @@ fn of(path: &Path, e: impl std::fmt::Display) -> String {
     format!("{}: {e}", path.display())
 }
 
-fn begin(exe: &Path) -> Said<u8> {
+fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
     let exe = &std::path::absolute(exe).map_err(|e| of(exe, e))?;
     let at = folders()?;
     let parts = parts(&at.here)?;
@@ -135,7 +136,7 @@ fn begin(exe: &Path) -> Said<u8> {
     list(&at.here, &at.made);
     // (Once more: somebody may have played with the other engine meanwhile.)
     keep_saves(&at.data)?;
-    run(&at, &program, game, &format!("{}|{}|{made_for}", parts.maker.display(), game.display()))
+    run(&at, &program, game, &format!("{}|{}|{made_for}", parts.maker.display(), game.display()), only_prepares)
 }
 
 fn folders() -> Said<Folders> {
@@ -331,7 +332,7 @@ fn keep_saves(data: &Path) -> Said<Option<PathBuf>> {
 
 /// Runs the game to its end. An error: it ended before it began. `raw_by`: how the game has the raw forms of some programs made, should the player want
 /// raw reflections (`render/rr/made.rs`).
-fn run(at: &Folders, program: &Path, game: &Path, raw_by: &str) -> Said<u8> {
+fn run(at: &Folders, program: &Path, game: &Path, raw_by: &str, only_prepares: bool) -> Said<u8> {
     let _ = std::fs::create_dir_all(at.log.parent().unwrap_or(&at.made));
     let _ = std::fs::remove_file(&at.log);
     let mut run = Command::new(program);
@@ -342,6 +343,9 @@ fn run(at: &Folders, program: &Path, game: &Path, raw_by: &str) -> Said<u8> {
         ("LEONIDA_NATIVE_DATA_DIR", &at.config.data_dir),
     ]);
     run.env("LEONIDA_NATIVE_RAW_BY", raw_by);
+    if only_prepares {
+        run.env(render::ONLY_PREPARES, "1");
+    }
     if std::env::var_os("LEONIDA_NATIVE_DSTORAGE_CACHE_GB").is_none() {
         // Unpacked textures are kept on the disk to save the processor work: only where there is plenty.
         run.env("LEONIDA_NATIVE_DSTORAGE_CACHE_GB", unpacked(free(&at.made).unwrap_or(0)).to_string());
@@ -380,6 +384,10 @@ fn run(at: &Folders, program: &Path, game: &Path, raw_by: &str) -> Said<u8> {
         if !words.is_empty() {
             println!("native: its last words: {}", words.join(" | "));
         }
+    }
+    if only_prepares && ended.code() == Some(render::NOT_WHOLE as i32) {
+        println!("native: not everything is prepared: {} says why, and the next time goes on there", at.log.display());
+        return Ok(1);
     }
     outcome(ended, &said)
 }

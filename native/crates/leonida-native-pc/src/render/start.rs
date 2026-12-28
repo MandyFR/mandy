@@ -106,6 +106,10 @@ fn without_it(is_listed: bool) {
     if is_listed { crate::system::again(Vec::new(), Vec::new()) } else { crate::system::end("a pipeline the driver finds no end with, which could not be put on the list") }
 }
 
+/// `1`: this program is not to play. It ends where the game would begin: with 0 when nothing is missing for that, or with [`NOT_WHOLE`].
+pub const ONLY_PREPARES: &str = "LEONIDA_NATIVE_ONLY_PREPARES";
+pub const NOT_WHOLE: u32 = 3;
+
 /// Replaces the engine's graphics functions. On an error the title must not be started: it would draw with half of each.
 ///
 /// # Safety
@@ -115,6 +119,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let device = device.clone();
     let folder = folder(places);
     let prepared = prepare::before_play(&device, places);
+    if std::env::var(ONLY_PREPARES).is_ok_and(|v| v.trim() == "1") {
+        tracing::info!("PC renderer: {}, and no game was asked for", if prepared { "everything is prepared" } else { "not everything is prepared" });
+        crate::system::gone(if prepared { 0 } else { NOT_WHOLE });
+    }
     let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref());
     super::rr::made::if_wanted(&places.programs.with_file_name("render.raw.pack"));
     let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("LEONIDA_NATIVE_RENDER_SWAP").map(Into::into)).with_raw(&places.programs.with_file_name("render.raw.pack")).with_more(&places.more()));

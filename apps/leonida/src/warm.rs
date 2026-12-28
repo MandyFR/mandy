@@ -2425,7 +2425,8 @@ fn child_with(
     let at = AtomicUsize::new(NO_PIPELINE);
     // The driver-blobs step's process is ended past its time and a margin: no wait of the store's silence limit.
     let deadline = present.filter(|_| store.is_some()).map(|left| Instant::now() + left + PRESENT_MARGIN);
-    let watch = Watch { quiet_limit: silence_limit(store.is_some()), deadline, at: &at, begun };
+    // (The store's process holds thousands of them, and is large for that.)
+    let watch = Watch { quiet_limit: silence_limit(store.is_some()), deadline, grows: store.is_some() || !ends_growing(), at: &at, begun };
     let (made, ended) = collect_child_at(process, these.len(), &watch, each);
     (made, ended, Some(at.load(Ordering::Relaxed)).filter(|&n| n != NO_PIPELINE))
 }
@@ -2690,7 +2691,7 @@ fn collect_child(
     mut each: impl FnMut(usize, f64, bool),
 ) -> (usize, Option<String>) {
     let (at, begun) = (AtomicUsize::new(NO_PIPELINE), Mutex::default());
-    let watch = Watch { quiet_limit, deadline: None, at: &at, begun: &begun };
+    let watch = Watch { quiet_limit, deadline: None, grows: true, at: &at, begun: &begun };
     collect_child_at(process, total, &watch, |n, ms, came| each(n, ms, came == 1))
 }
 
@@ -2704,14 +2705,53 @@ fn collect_child_quiet_at(
     each: impl FnMut(usize, f64, u8),
 ) -> (usize, Option<String>) {
     let begun = Mutex::default();
-    collect_child_at(process, total, &Watch { quiet_limit, deadline: None, at, begun: &begun }, each)
+    collect_child_at(process, total, &Watch { quiet_limit, deadline: None, grows: true, at, begun: &begun }, each)
 }
 
-/// Leonida: how [`watch_child`] watches a process: ended after `quiet_limit` without a line, or past `deadline`; the
+/// `LEONIDA_PRECOMPILE_ENDS_GROWING`: `0` leaves a process that makes pipelines alone however much memory it takes.
+fn ends_growing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_PRECOMPILE_ENDS_GROWING"))
+}
+
+/// Whether a process that makes pipelines and has `own` bytes has run away, with `free` of the PC's memory and `commit` of
+/// what Windows can promise left. A compile holds 400 to 600 MB. On some pipelines a driver's compiler takes more and more
+/// until it crashes, which can last minutes: on a player's PC with 32 GB (NVIDIA 621.47) several of those at once took the
+/// 31 GB Windows had left, and nothing on it answered any more.
+fn runs_away(own: u64, free: u64, commit: u64) -> bool {
+    const GB: u64 = 1 << 30;
+    own >= 6 * GB || own >= 3 * GB && (free < 2 * GB || commit < 2 * GB)
+}
+
+/// What `process` has, and what the PC has left: of its memory, and of what Windows can promise.
+#[cfg(windows)]
+fn memory_of(process: &Child) -> Option<(u64, u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain queries into structures of ours that say how large they are, about a process whose handle is open.
+    unsafe {
+        let mut own: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        own.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let mut all: MEMORYSTATUSEX = std::mem::zeroed();
+        all.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        let known = K32GetProcessMemoryInfo(process.as_raw_handle(), &mut own, own.cb) != 0 && GlobalMemoryStatusEx(&mut all) != 0;
+        known.then_some((own.PagefileUsage as u64, all.ullAvailPhys, all.ullAvailPageFile))
+    }
+}
+
+#[cfg(not(windows))]
+fn memory_of(_: &Child) -> Option<(u64, u64, u64)> {
+    None
+}
+
+/// Leonida: how [`watch_child`] watches a process: ended after `quiet_limit` without a line, or past `deadline`, or, unless it
+/// is one that `grows`, when it takes too much memory ([`runs_away`]); the
 /// pipeline it last began and has not made in `at`, all of those in `begun`.
 struct Watch<'a> {
     quiet_limit: Duration,
     deadline: Option<Instant>,
+    grows: bool,
     at: &'a AtomicUsize,
     begun: &'a Mutex<HashSet<usize>>,
 }
@@ -2722,6 +2762,9 @@ const PRESENT_MARGIN: Duration = Duration::from_secs(30);
 
 /// Leonida: why a driver-blobs process was ended ([`PRESENT_MARGIN`]).
 const PAST_ITS_TIME: &str = "past its time limit";
+
+/// How often [`watch_child`] asks how much memory its process has.
+const WEIGHED_EVERY: Duration = Duration::from_millis(200);
 
 fn collect_child_at(
     process: Child,
@@ -2750,7 +2793,7 @@ fn watch_child(
     watch: &Watch<'_>,
     mut report: impl FnMut(usize, f64, u8),
 ) -> (usize, Option<String>) {
-    let Watch { quiet_limit, deadline, at, begun } = *watch;
+    let Watch { quiet_limit, deadline, grows, at, begun } = *watch;
     const STACK_OVERFLOW: &str = "compiler process stack overflow";
     let (Some(out), Some(err)) = (process.stdout.take(), process.stderr.take()) else {
         return (total, None);
@@ -2763,6 +2806,7 @@ fn watch_child(
         is_stack_overflow(line)
     };
     let heard = Cell::new(Instant::now());
+    let mut weighed = Instant::now();
     let mut made = 0;
     let mut report_progress = |line: &[u8]| {
         if let Ok(line) = std::str::from_utf8(line) {
@@ -2808,6 +2852,13 @@ fn watch_child(
         }
         if deadline.is_some_and(|deadline| Instant::now() > deadline) {
             break PAST_ITS_TIME.to_owned();
+        }
+        if !grows && weighed.elapsed() >= WEIGHED_EVERY {
+            weighed = Instant::now();
+            if let Some((own, free, commit)) = memory_of(&process).filter(|&(own, free, commit)| runs_away(own, free, commit)) {
+                let gb = |bytes: u64| bytes as f64 / f64::from(1 << 30);
+                break format!("took {:.1} GB of memory ({:.1} GB of RAM and {:.1} GB of commit left)", gb(own), gb(free), gb(commit));
+            }
         }
         std::thread::sleep(Duration::from_millis(50));
     };
@@ -3909,6 +3960,23 @@ d x
         });
         assert_eq!(reported, [(7, 2.0, true)]);
         assert_eq!(result, (2, None));
+    }
+
+    #[test]
+    fn a_process_that_takes_the_pcs_memory_is_ended_and_none_that_works() {
+        const GB: u64 = 1 << 30;
+        let away = |own: f64, free: u64, commit: u64| runs_away((own * GB as f64) as u64, free * GB, commit * GB);
+        // As on any PC, and on one that is short of memory for other reasons.
+        assert!(!away(0.6, 20, 30) && !away(2.9, 0, 0));
+        assert!(!away(5.9, 2, 2) && away(6.0, 20, 30));
+        assert!(away(3.0, 1, 30) && away(3.0, 20, 1));
+        // What it goes by is known of a process of ours.
+        let mut process = fixture_command("quiet").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let (own, free, commit) = memory_of(&process).unwrap();
+        let _ = process.kill();
+        let _ = process.wait();
+        assert!((1..GB).contains(&own) && free > 0 && commit > 0, "{own} {free} {commit}");
     }
 
     #[test]

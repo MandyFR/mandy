@@ -162,7 +162,7 @@ mod itself;
 pub use card::{Enough, enough};
 pub(crate) use files::Landing;
 pub use prepare::{before_the_card, compile_everything, only_compiles};
-pub use start::{Places, install};
+pub use start::{NOT_WHOLE, ONLY_PREPARES, Places, install};
 
 /// Makes the device this renderer draws with. An error says what the PC's cards lack. Call once, before anything else asks for a device.
 pub fn card() -> Result<(), String> {
