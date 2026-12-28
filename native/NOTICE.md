@@ -1394,3 +1394,8 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 `crates/leonida-native-pc/src/system/aim.rs` (`stands`, `taken`, `beginning`), `src/render/strayed.rs` (`others_hold`)
 
 - From Yotikz (Kosko4578, `206b4a4`, `d879c11`, GPL-3.0-or-later).
+
+`../crates/leonida-game/src/tune.rs`, `../launcher/src-tauri/src/pcsetup.rs` (`check_microcode`)
+
+- After Suspect 3.0.1 (DKSus17, `eb76851`, GPL-3.0): settings measured in the game and the player's own as the way back; which Intel processors need
+  their microcode corrected.

@@ -654,27 +654,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             close(s);
         } else {
-            s.menu.open = true;
-            super::set_menu_open(true);
-            // (The first press on a style is then shown at once.)
-            leonida_gpu::planes::make_ready();
-            s.menu.swallow = None;
-            // The pad's chord and the menu's key that opened it act only
-            // once let go: LB + RB + View let go one by one is then
-            // neither a page turned nor anything else. (Other buttons
-            // held then, A for a sprint or LB and RB to aim with View +
-            // Menu, do not hold the menu up.)
-            let keys: Vec<u8> = raw_vks
-                .iter()
-                .copied()
-                .filter(|&vk| vk == mouse::menu_key())
-                .collect();
-            let chord = crate::modules::gameinput::opening_chord(pad_buttons);
-            s.menu.opened_with = Some(Swallow::start(TOGGLE, chord, &keys, now));
-            s.menu.look.hover = None;
-            s.menu.mouse.clear();
-            super::online::follow(s);
-            show(s);
+            open(s);
         }
         return true;
     }
@@ -718,6 +698,29 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
     }
     true
+}
+
+/// Opens the menu, or shows it anew where it is open.
+pub(super) fn open(s: &mut State) {
+    if s.menu.open {
+        show(s);
+        return;
+    }
+    s.menu.open = true;
+    super::set_menu_open(true);
+    // (The first press on a style is then shown at once.)
+    leonida_gpu::planes::make_ready();
+    s.menu.swallow = None;
+    // The pad's chord and the menu's key that opened it act only once let go: LB + RB + View let go one by one is then
+    // neither a page turned nor anything else. (Other buttons held then, A for a sprint or LB and RB to aim with View +
+    // Menu, do not hold the menu up.)
+    let keys: Vec<u8> = s.menu.last_vks.iter().copied().filter(|&vk| vk == mouse::menu_key()).collect();
+    let chord = crate::modules::gameinput::opening_chord(s.menu.last_pad_buttons);
+    s.menu.opened_with = Some(Swallow::start(TOGGLE, chord, &keys, Instant::now()));
+    s.menu.look.hover = None;
+    s.menu.mouse.clear();
+    super::online::follow(s);
+    show(s);
 }
 
 /// Takes the cards off the screen.

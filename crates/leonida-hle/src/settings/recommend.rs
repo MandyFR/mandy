@@ -16,6 +16,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 
 use leonida_game::settings::SETTINGS;
+use leonida_game::tune;
 use leonida_gpu::hwinfo::{Hardware, Os, Vendor};
 
 use super::menu::{self, BACK, CONFIRM, DOWN, LEFT, RIGHT, UP};
@@ -857,22 +858,36 @@ pub(super) struct Review {
     picked: usize,
     /// The button the cursor is on.
     pub(super) button: usize,
+    /// What a run in the game said (`super::tune`), in the place of the table's reasons.
+    answer: Option<tune::Answer>,
+    /// The minutes a run would take; none: it is not offered.
+    minutes: Option<u32>,
+    /// There is something to bring back ([`tune::UNDO_KEY`]).
+    undo: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Button {
     Apply,
+    /// Measures in the game (`super::tune`).
+    Measure,
+    /// Back to what was before the last Apply.
+    Undo,
     Cancel,
     Close,
 }
 
 impl Review {
-    pub(super) fn buttons(&self) -> &'static [Button] {
-        if self.changes.iter().any(Compared::applies) {
-            &[Button::Apply, Button::Cancel]
-        } else {
-            &[Button::Close]
-        }
+    pub(super) fn buttons(&self) -> Vec<Button> {
+        let applies = self.changes.iter().any(Compared::applies);
+        let all = [
+            (Button::Apply, applies),
+            (Button::Measure, self.minutes.is_some()),
+            (Button::Undo, self.undo),
+            (Button::Cancel, applies),
+            (Button::Close, !applies),
+        ];
+        all.into_iter().filter(|b| b.1).map(|b| b.0).collect()
     }
 }
 
@@ -883,6 +898,8 @@ fn t(key: &str) -> &str {
 fn button_name(b: Button) -> &'static str {
     t(match b {
         Button::Apply => "recommend.button.apply",
+        Button::Measure => "tune.button.measure",
+        Button::Undo => "tune.button.undo",
         Button::Cancel => "recommend.button.cancel",
         Button::Close => "recommend.button.close",
     })
@@ -969,14 +986,41 @@ fn review(s: &State, hw: &Hardware, p: &Proposal) -> Review {
         advice: p.advice.clone(),
         picked: 0,
         button: 0,
+        answer: None,
+        minutes: None,
+        undo: false,
     };
-    // The cursor starts on the button that changes nothing.
-    r.button = r
-        .buttons()
-        .iter()
-        .position(|&b| b != Button::Apply)
-        .unwrap_or(0);
+    r.button = at_rest(&r);
     r
+}
+
+/// The button that changes nothing: the cursor starts there.
+fn at_rest(r: &Review) -> usize {
+    r.buttons().iter().position(|b| matches!(b, Button::Cancel | Button::Close)).unwrap_or(0)
+}
+
+/// What a run in the game came to, `end`, as the review of its proposal: nothing is changed yet.
+pub(super) fn answered(s: &mut State, levers: &[tune::Lever], end: &Result<tune::Verdict, tune::Stop>) {
+    let made = s.opts.iter().find(|o| o.def.target == leonida_game::settings::Target::FrameGeneration);
+    let can_generate = !OPTISCALER_GENERATES.load(Relaxed) && made.is_some_and(|o| o.written().unwrap_or(0.0) == 0.0);
+    let answer = tune::said(levers, end, can_generate);
+    let changes = answer.changes.iter().map(|c| {
+        let line = Line { place: Place::Settings, key: c.key, value: c.value, guard: Guard::Always, why: "tune.about", source: "measured in the game" };
+        let from = current_in(s, line.place, line.key);
+        Compared { line, from: if from.is_empty() { "default".to_owned() } else { from }, change: true, fixed: None }
+    });
+    let mut r = Review {
+        hardware: hardware_line(hardware()),
+        changes: changes.collect(),
+        advice: Vec::new(),
+        picked: 0,
+        button: 0,
+        answer: Some(answer),
+        minutes: None,
+        undo: false,
+    };
+    r.button = at_rest(&r);
+    s.menu.review = Some(r);
 }
 
 /// OptiScaler makes frames by itself in this run ([`set_optiscaler_generates`]).
@@ -993,7 +1037,11 @@ pub fn set_optiscaler_generates() {
 pub(super) fn open(s: &mut State) {
     let hw = hardware();
     let optiscaler = OPTISCALER_GENERATES.load(Relaxed);
-    let r = review(s, hw, &propose(hw, extra::heap(), optiscaler));
+    let mut r = review(s, hw, &propose(hw, extra::heap(), optiscaler));
+    let levers = super::tune::levers(s);
+    r.minutes = tune::offered().then(|| tune::length(&levers));
+    r.undo = menu::value(s, tune::UNDO_KEY).is_some();
+    r.button = at_rest(&r);
     println!("settings       recommended for {}:", r.hardware);
     for c in &r.changes {
         let by = c
@@ -1008,45 +1056,60 @@ pub(super) fn open(s: &mut State) {
     s.menu.review = Some(r);
 }
 
-/// Applies the changes as the menu's rows would. The number applied.
-fn apply(s: &mut State, list: &[Compared]) -> usize {
-    let mut n = 0;
-    for c in list.iter().filter(|c| c.applies()) {
-        match (c.line.place, c.line.key) {
-            (Place::Settings, key) => {
-                let Some(o) = s.opts.iter().position(|o| o.def.key == key) else {
-                    continue;
-                };
-                let Some(pick) = super::parse(s.opts[o].def, c.line.value) else {
-                    continue;
-                };
-                menu::change(s, o, pick);
-            }
-            (Place::Menu, "console") => {
-                if menu::series_s(s) != (c.line.value == "series-s") {
-                    menu::switch_console(s);
-                }
-            }
-            (Place::Menu, key) => {
-                let Some(i) = extra::start(key) else { continue };
-                let value = if c.line.value == "default" {
-                    ""
-                } else {
-                    c.line.value
-                };
-                let Some(to) = extra::STARTS[i]
-                    .values
-                    .iter()
-                    .position(|(v, _)| *v == value)
-                else {
-                    continue;
-                };
-                extra::set(s, i, to);
+/// Gives one option a value as the menu's rows would; false where there is no such option or value.
+fn give(s: &mut State, place: Place, key: &str, value: &str) -> bool {
+    match (place, key) {
+        (Place::Settings, key) => {
+            let Some(o) = s.opts.iter().position(|o| o.def.key == key) else { return false };
+            let Some(pick) = super::parse(s.opts[o].def, value) else { return false };
+            menu::change(s, o, pick);
+        }
+        (Place::Menu, "console") => {
+            if menu::series_s(s) != (value == "series-s") {
+                menu::switch_console(s);
             }
         }
-        n += 1;
+        (Place::Menu, key) => {
+            let Some(i) = extra::start(key) else { return false };
+            let value = if value == "default" { "" } else { value };
+            let Some(to) = extra::STARTS[i].values.iter().position(|(v, _)| *v == value) else { return false };
+            extra::set(s, i, to);
+        }
     }
-    n
+    true
+}
+
+/// Applies the changes, and keeps what was before for [`undo`]. The number applied.
+fn apply(s: &mut State, list: &[Compared]) -> usize {
+    let applied: Vec<&Compared> = list.iter().filter(|c| c.applies()).filter(|c| give(s, c.line.place, c.line.key, c.line.value)).collect();
+    if !applied.is_empty() {
+        let before = tune::undo_text(applied.iter().map(|c| (c.line.place.file(), c.line.key, c.from.as_str())));
+        menu::set_value(s, tune::UNDO_KEY, Some(&before));
+    }
+    applied.len()
+}
+
+/// Brings back what was before the last [`apply`]. The number brought back.
+fn undo(s: &mut State) -> usize {
+    let Some(before) = menu::value(s, tune::UNDO_KEY) else { return 0 };
+    menu::set_value(s, tune::UNDO_KEY, None);
+    let place = |file: &str| [Place::Settings, Place::Menu].into_iter().find(|p| p.file() == file);
+    let one = |&(file, key, value): &(&str, &str, &str)| place(file).is_some_and(|place| give(s, place, key, value));
+    tune::undo_of(&before).iter().map(one).filter(|done| *done).count()
+}
+
+/// Begins a run in the game, or says why there is none.
+fn measure(s: &mut State) {
+    let why = if !super::tune::can_begin() {
+        "tune.not_now"
+    } else if super::tune::levers(s).is_empty() {
+        "tune.nothing_to_try"
+    } else if super::tune::begin(s) {
+        return;
+    } else {
+        "tune.not_now"
+    };
+    s.menu.note = Some(t(why).to_owned());
 }
 
 /// A button of the review chosen: Apply applies and says how many; the
@@ -1055,11 +1118,20 @@ pub(super) fn choose(s: &mut State, b: Button) {
     let Some(r) = s.menu.review.take() else {
         return;
     };
-    if b == Button::Apply {
-        let n = apply(s, &r.changes);
-        menu::set_value(s, PROMPT_KEY, Some("done"));
-        println!("settings       recommended settings: {n} applied on the player's yes");
-        s.menu.note = Some(leonida_core::i18n::format("recommend.applied", &[&n]));
+    match b {
+        Button::Apply => {
+            let n = apply(s, &r.changes);
+            menu::set_value(s, PROMPT_KEY, Some("done"));
+            println!("settings       recommended settings: {n} applied on the player's yes");
+            s.menu.note = Some(leonida_core::i18n::format("recommend.applied", &[&n]));
+        }
+        Button::Undo => {
+            let n = undo(s);
+            println!("settings       recommended settings: {n} brought back as they were");
+            s.menu.note = Some(leonida_core::i18n::format("tune.undone", &[&n]));
+        }
+        Button::Measure => measure(s),
+        Button::Cancel | Button::Close => {}
     }
 }
 
@@ -1084,14 +1156,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         let b = buttons[r.button.min(n - 1)];
         choose(s, b);
     } else if act & BACK != 0 {
-        choose(
-            s,
-            if n == 1 {
-                Button::Close
-            } else {
-                Button::Cancel
-            },
-        );
+        // (It changes nothing, whichever of the two is there.)
+        choose(s, Button::Cancel);
     }
 }
 
@@ -1118,11 +1184,13 @@ pub(super) fn card_view(r: &Review, pad: bool) -> leonida_menu::settings::MenuVi
             ..Default::default()
         }));
     }
-    let advice: Vec<(String, CardTone)> = r
-        .advice
-        .iter()
-        .map(|a| (a.text(), CardTone::Info))
-        .collect();
+    let about = [
+        r.minutes.map(|n| leonida_core::i18n::format("tune.about", &[&n])),
+        r.undo.then(|| t("tune.undo.about").to_owned()),
+    ];
+    let measured = r.answer.iter().flat_map(|a| a.lines.iter().cloned());
+    let advice: Vec<(String, CardTone)> =
+        measured.chain(r.advice.iter().map(|a| a.text())).chain(about.into_iter().flatten()).map(|text| (text, CardTone::Info)).collect();
     let (selected, detail) = match r.changes.get(r.picked) {
         Some(c) => {
             let mut status = Vec::new();
@@ -1135,7 +1203,7 @@ pub(super) fn card_view(r: &Review, pad: bool) -> leonida_menu::settings::MenuVi
             status.extend(advice);
             let detail = Detail {
                 title: label(c),
-                text: t(c.line.why).to_owned(),
+                text: r.answer.as_ref().and_then(|a| a.changes.get(r.picked)).map_or_else(|| t(c.line.why).to_owned(), |c| c.why.clone()),
                 status,
                 ..Detail::default()
             };
@@ -1144,7 +1212,7 @@ pub(super) fn card_view(r: &Review, pad: bool) -> leonida_menu::settings::MenuVi
         None => {
             let detail = Detail {
                 title: t("recommend.title").to_owned(),
-                text: t("recommend.none").to_owned(),
+                text: r.answer.as_ref().map_or_else(|| t("recommend.none").to_owned(), |a| a.title.clone()),
                 status: advice,
                 ..Detail::default()
             };
@@ -1168,7 +1236,7 @@ pub(super) fn card_view(r: &Review, pad: bool) -> leonida_menu::settings::MenuVi
     MenuView {
         pages: vec![t("recommend.title").to_owned()],
         page: 0,
-        heading: Some((t("recommend.ask").to_owned(), r.hardware.clone())),
+        heading: Some((r.answer.as_ref().map_or_else(|| t("recommend.ask").to_owned(), |a| a.title.clone()), r.hardware.clone())),
         entries,
         selected,
         buttons,
@@ -1923,6 +1991,37 @@ mod tests {
     /// The review changes nothing by itself: the cursor starts on Cancel,
     /// Enter there and Escape leave every setting as it was, and only Apply
     /// writes.
+    /// What was measured is shown with its figures and its reasons, and applied on a yes alone; the way back is kept.
+    #[test]
+    fn what_was_measured_is_proposed_like_the_table() {
+        let dir = scratch("measured");
+        let mut s = state_in(&dir);
+        let levers = [tune::Lever::of("upscaler_mode", None, 2.0 / 3.0).unwrap()];
+        let rate = |fps| Some(tune::Rate { fps, low: fps / 2.0 });
+        let verdict = |pick| tune::Verdict::made(tune::Outcome::Faster, vec![pick], rate(40.0), rate(62.0));
+        let last = levers[0].rungs.len() - 1;
+        answered(&mut s, &levers, &Ok(verdict(last)));
+        let r = s.menu.review.as_ref().unwrap();
+        assert_eq!((r.buttons(), r.buttons()[r.button]), (vec![Button::Apply, Button::Cancel], Button::Cancel));
+        let view = card_view(r, false);
+        assert_eq!(view.entries.len(), 2);
+        let detail = view.detail.unwrap();
+        assert!(detail.status.iter().any(|(text, _)| text.contains("40") && text.contains("62")), "{detail:?}");
+        assert_eq!(detail.text, t("tune.why.lower"));
+        act_on(&mut s, BACK);
+        assert!(s.menu.review.is_none() && !dir.join("settings.ini").exists());
+        answered(&mut s, &levers, &Ok(verdict(last)));
+        choose(&mut s, Button::Apply);
+        assert_eq!(current_in(&s, Place::Settings, "upscaler_mode"), "performance");
+        assert_eq!(menu::value(&s, tune::UNDO_KEY).as_deref(), Some("settings.ini/upscaler_mode=default"));
+        // One that ended early has nothing to apply, and says why.
+        answered(&mut s, &levers, &Err(tune::Stop::Cancelled));
+        let r = s.menu.review.as_ref().unwrap();
+        assert_eq!(r.buttons(), [Button::Close]);
+        assert_eq!(card_view(r, false).detail.unwrap().text, t("tune.stopped"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn nothing_changes_without_the_players_yes() {
         let dir = scratch("ask");
@@ -1966,6 +2065,12 @@ mod tests {
         assert!(s.menu.note.is_some());
         let text = std::fs::read_to_string(dir.join("settings.ini")).unwrap_or_default();
         let after = review(&s, &hw, &p);
+        // The way back: what was there before, and once.
+        s.menu.review = Some(Review { undo: true, ..review(&s, &hw, &p) });
+        assert_eq!(s.menu.review.as_ref().unwrap().buttons(), [Button::Undo, Button::Close]);
+        choose(&mut s, Button::Undo);
+        assert_eq!((mode(&s), menu::value(&s, tune::UNDO_KEY)), (None, None));
+        assert_eq!(undo(&mut s), 0);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(text.contains("upscaler_mode = quality"), "{text}");
         assert!(after.changes.is_empty(), "{:?}", after.changes);

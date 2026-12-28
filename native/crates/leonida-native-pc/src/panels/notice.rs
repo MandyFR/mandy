@@ -26,6 +26,14 @@ pub(super) struct Notice {
 
 static WAITING: Mutex<VecDeque<Notice>> = Mutex::new(VecDeque::new());
 static AT_ONCE: Mutex<Option<Notice>> = Mutex::new(None);
+/// What is seen for as long as it is there, but while one of the others is.
+static HELD: Mutex<Option<Notice>> = Mutex::new(None);
+
+/// Shows these two lines until others come in their place, or none.
+pub(crate) fn holds(lines: Option<[String; 2]>) {
+    *lock(&HELD) = lines.map(|[head, text]| Notice { head, text, stays: Duration::ZERO });
+    tell();
+}
 
 /// Shows it as soon as those before it have been seen. From any thread; it does not wait.
 pub(crate) fn show(head: impl Into<String>, text: impl Into<String>) {
@@ -63,6 +71,7 @@ pub(crate) fn brief(text: &str) {
 #[derive(Default)]
 pub(super) struct Notices {
     now: Option<(Notice, Instant)>,
+    held: Option<Notice>,
 }
 
 impl Notices {
@@ -72,6 +81,13 @@ impl Notices {
 
     /// Goes on to the next one when it is time. Whether another is seen now, or none any more.
     pub(super) fn turn(&mut self, now: Instant) -> bool {
+        let held = lock(&HELD).clone();
+        let another = self.held != held;
+        self.held = held;
+        self.turns(now) || another && self.now.is_none()
+    }
+
+    fn turns(&mut self, now: Instant) -> bool {
         let at_once = lock(&AT_ONCE).take();
         let mut waiting = lock(&WAITING);
         if let Some(brief) = at_once {
@@ -104,7 +120,7 @@ impl Notices {
 
     pub(super) fn page(&self) -> Option<Page> {
         const MARGIN: f32 = 1.0;
-        let (notice, _) = self.now.as_ref()?;
+        let notice = self.now.as_ref().map(|(notice, _)| notice).or(self.held.as_ref())?;
         let letters = notice.text.chars().count().max(notice.head.chars().count()) as f32;
         let wide = (0.62 * letters + 2.0 * MARGIN).clamp(16.0, 44.0);
         let mut p = Page::wide(wide);
@@ -143,6 +159,21 @@ mod tests {
         assert!(notices.turn_with(&mut waiting, t + 4 * STAYS));
         assert!(!notices.turn_with(&mut waiting, t + 6 * STAYS) && notices.page().unwrap().text() == ["head", "third"]);
         assert!(notices.turn_with(&mut waiting, t + 4 * STAYS + LASTS) && notices.page().is_none());
+    }
+
+    /// What is held is seen between the others, whose time does not change with it.
+    #[test]
+    fn what_is_held_gives_way_and_comes_back() {
+        let of = |text: &str| Notice { head: "head".into(), text: text.into(), stays: STAYS };
+        let (mut notices, t) = (Notices { held: Some(of("held")), ..Default::default() }, Instant::now());
+        assert_eq!((notices.page().unwrap().text(), notices.until()), (vec!["head".into(), "held".into()], None));
+        let mut waiting = VecDeque::from([of("first")]);
+        assert!(notices.turn_with(&mut waiting, t));
+        assert_eq!(notices.page().unwrap().text(), ["head", "first"]);
+        assert!(notices.turn_with(&mut waiting, t + STAYS), "it is painted anew");
+        assert_eq!(notices.page().unwrap().text(), ["head", "held"]);
+        notices.held = None;
+        assert!(notices.page().is_none());
     }
 
     #[test]

@@ -29,7 +29,7 @@ const SHARE: &[&str] = &[
 
 /// And for what suits a PC.
 const RECOMMEND: &[&str] = &[
-    "Family", "Tier", "impl Tier {", "family", "tier", "SERIES_X_FROM_MB", "Place", "Guard", "Line", "Advice", "impl Advice {", "Proposal", "carries_4k", "gtx_16", "RT_OFF_TO_MB", "heap_for",
+    "Family", "Tier", "impl Tier {", "family", "tier", "SERIES_X_FROM_MB", "Place", "impl Place {", "Guard", "Line", "Advice", "impl Advice {", "Proposal", "carries_4k", "gtx_16", "RT_OFF_TO_MB", "heap_for",
     "propose", "Compared", "impl Compared {", "compare", "changes", "same_value", "hardware_line",
 ];
 

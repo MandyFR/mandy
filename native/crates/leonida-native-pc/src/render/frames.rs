@@ -87,7 +87,7 @@ pub(crate) fn screen_status() -> String {
 }
 
 /// All draws since the start, up to the frame that ended last.
-pub(super) fn drawn() -> u64 {
+pub(crate) fn drawn() -> u64 {
     DRAWN.load(Relaxed)
 }
 
@@ -121,8 +121,15 @@ pub(super) fn ends(draws: u64) {
     }
 }
 
+/// How long each of the last `n` took, in milliseconds, the oldest first.
+pub(crate) fn last(n: u64) -> Vec<f32> {
+    let mut times: Vec<f32> = SHOWN.back().take(n as usize).map(ms).collect();
+    times.reverse();
+    times
+}
+
 /// How many the window has shown.
-pub(super) fn so_far() -> u64 {
+pub(crate) fn so_far() -> u64 {
     SHOWN.all.load(Relaxed)
 }
 

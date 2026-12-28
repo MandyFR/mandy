@@ -1038,6 +1038,11 @@ extern "system" fn apply(manager: usize, block: *mut u8, flag: u32) -> u64 {
 
 /// Something waits for the engine to hear of it.
 static CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a change is still to be handed to the engine.
+pub(crate) fn changes() -> bool {
+    CHANGED.load(Acquire)
+}
 static ASKED: AtomicUsize = AtomicUsize::new(0);
 /// So much memory of the card's may be in pictures the engine gave up for the change before when it hears of the next: a change may have it make
 /// all of them anew, and there is not room for many sets of them.

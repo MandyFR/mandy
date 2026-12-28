@@ -410,6 +410,14 @@ pub fn waits_for_room() -> Option<bool> {
     waits_in(asked_for(), TAKEN.load(Relaxed), no_room)
 }
 
+/// Whether what is asked for is not yet what the title is answered with, and whether it will not be before the next
+/// start (`crate::measured`).
+pub(crate) fn change_waits() -> (bool, bool) {
+    let (asked, taken) = (asked_for(), TAKEN.load(Relaxed));
+    let changing = taken != NOT_TAKEN && asked != taken;
+    (changing, changing && no_room(asked))
+}
+
 /// [`waits_for_room`] for the choice `asked` where the title was answered with `taken`.
 fn waits_in(asked: u64, taken: u64, no_room: impl FnOnce(u64) -> bool) -> Option<bool> {
     (taken != NOT_TAKEN && asked != taken && no_room(asked)).then(|| upscaler_of(asked) != upscaler_of(taken))
