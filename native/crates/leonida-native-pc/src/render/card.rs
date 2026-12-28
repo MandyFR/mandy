@@ -480,6 +480,7 @@ fn kind_of(vendor: u32, device: u32, lanes: u32, rays: bool, wine: bool) -> Stri
     };
     let care = match Radeon::of(vendor, device) {
         Some(Radeon::Rdna2) => "-rdna2",
+        Some(Radeon::Rdna3) if !wine => "-rdna3",
         Some(_) => "-later",
         None => "",
     };
@@ -612,8 +613,11 @@ mod tests {
     #[test]
     fn a_cards_kind_is_one_word() {
         let of = |vendor, device, lanes| kind_of(vendor, device, lanes, true, false);
-        assert_eq!([of(0x10de, 0x2820, 32), of(0x1002, 0x73df, 64), of(0x1002, 0x744c, 64), of(0x8086, 0xe20b, 0)], ["nvidia-32", "amd-64-rdna2", "amd-64-later", "intel-32"]);
+        assert_eq!([of(0x10de, 0x2820, 32), of(0x1002, 0x73df, 64), of(0x1002, 0x744c, 64), of(0x8086, 0xe20b, 0)], ["nvidia-32", "amd-64-rdna2", "amd-64-rdna3", "intel-32"]);
         assert_eq!(kind_of(0x10de, 1, 32, false, false), "nvidia-32-without-rays");
+        // (RX 9070 XT, and one nobody here knows: they keep the packs they have.)
+        assert_eq!([of(0x1002, 0x7550, 64), of(0x1002, 1, 64)], ["amd-64-later"; 2]);
+        assert_eq!(kind_of(0x1002, 0x744c, 64, true, true), "amd-64-later");
         // Under Wine Intel's cards have another compiler, and what no maker's care is for is `other` anywhere.
         assert_eq!([kind_of(0x8086, 0xe20b, 32, true, true), kind_of(0x5143, 1, 0, true, false)], ["other-32", "other-32"]);
     }

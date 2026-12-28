@@ -106,6 +106,7 @@ fn made(native: &NativeProgram, hash: u64) -> (Vec<u8>, Vec<String>) {
         Kills::AskTheirQuad => one(),
         Kills::Leave => structure::without_live_quads(one),
         Kills::GoOn => lower::with_kills_going_on(one),
+        Kills::GoOnAskedOnce => lower::with_kills_going_on(|| lower::with_helper_at_entry(one)),
     });
     if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
         v.validate(&mut lowered.dxil.clone()).expect("DXIL validation failed");
@@ -191,4 +192,24 @@ fn a_wave_of_an_intel_card_fences_each_access_to_its_groups_memory() {
     assert_eq!([barriers(32), barriers(8)], [[3, 0]; 2]);
     let [intel, usual] = barriers(64);
     assert!(intel == usual && usual > 0, "{intel}, {usual}: two host waves, which meet");
+}
+
+/// On an RX 7000 the six programs named ask once whether a lane is a helper, before anything a lane may not come to; every other program, and every
+/// other card, as before.
+#[test]
+fn an_rx_7000_asks_once_whether_a_lane_is_a_helper() {
+    // v_readfirstlane_b32 s6, v4 and s7, v5; v_add_f32 v7, s6, v7 and v7, s7, v7
+    let native = killing(&[], &[vop1(0x02, 6, V + 4), vop1(0x02, 7, V + 5), vop2(0x03, 7, 7, 6), vop2(0x03, 7, 7, 7)]);
+    let (p, listed) = (built(&native), super::HELPERS);
+    let on_card = |card, hash| on(false, Some(card), || kills(hash, &p));
+    assert!(listed.iter().all(|&hash| on_card(Radeon::Rdna3, hash) == Kills::GoOnAskedOnce && on_card(Radeon::Later, hash) == Kills::GoOn));
+    assert_eq!([on_card(Radeon::Rdna3, ANY), on_card(Radeon::Rdna3, super::TEXTURED_EIGHT), on_card(Radeon::Rdna2, listed[0])], [Kills::GoOn, Kills::Leave, Kills::Leave]);
+    // One whose kills are of another kind asks where it did.
+    let plain = built(&NativeProgram { code: [0xF800_180F, 0x0707_0707, 0xBF81_0000_u32].iter().flat_map(|w| w.to_le_bytes()).collect(), ..native.clone() });
+    assert_eq!(on(false, Some(Radeon::Rdna3), || kills(listed[0], &plain)), Kills::GoOn);
+
+    let ops = |card, hash| on(false, Some(card), || made(&native, hash));
+    let ((_, once), (later, usual), (other, _)) = (ops(Radeon::Rdna3, listed[0]), ops(Radeon::Later, listed[0]), ops(Radeon::Rdna3, ANY));
+    assert_eq!((count(&once, "isHelperLane"), count(&usual, "isHelperLane")), (1, 2), "{once:#?}");
+    assert!(later == other, "an RX 7000 has the later cards' form of every other program");
 }

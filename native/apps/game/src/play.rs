@@ -38,6 +38,7 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("intel-", "LEONIDA_NATIVE_SHADER_NO_LIVE_QUADS", "-quads"),
     ("intel-", "LEONIDA_NATIVE_SHADER_BYTES_APART", "-bytes"),
     ("intel-", "LEONIDA_NATIVE_SHADER_LDS_FENCE", "-fence"),
+    ("amd-64-rdna3", "LEONIDA_NATIVE_SHADER_HELPER_AT_ENTRY", "-helper"),
 ];
 /// In front of what the launcher shows of a start that takes minutes: `@progress <shaders | pipelines> <done> <of so many> <seconds left>`, the one
 /// form it reads. Its own process says so with this variable.
@@ -496,7 +497,7 @@ mod tests {
             assert_eq!(without(kind, all("0")), "", "{kind}");
         }
         for (cards, name, short) in SPARED {
-            let kind = format!("{cards}32");
+            let kind = format!("{cards}-32");
             assert_eq!(without(&kind, |asked| (asked == *name).then(|| " 0 ".to_owned())), *short);
             assert!(without(&kind, |_| None).is_empty() && without(&kind, all("1")).is_empty());
             assert!(include_str!("../../../pack/crates/leonida-native-shader/src/lib.rs").contains(&format!("\"{name}\"")), "{name} is no switch of the converter's");

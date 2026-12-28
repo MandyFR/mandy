@@ -942,6 +942,8 @@ struct Lower<'a> {
     /// The SGPR values of first-lane reads a helper lane takes its own value of
     /// ([`Self::helper_reads_own`]): they may differ between the lanes of the host wave.
     helper_own: HashSet<Value>,
+    /// Whether this lane is a helper, once asked at the entry ([`with_helper_at_entry`]).
+    helper: Option<V>,
     /// [`quad_blocks`], made at the first kill.
     quad_whole: Option<Option<Vec<bool>>>,
     /// A pixel lane's position in its quad, once asked ([`Self::quad_position`]).
@@ -2765,6 +2767,17 @@ pub(super) fn with_table_words<R>(less: Option<u32>, f: impl FnOnce() -> R) -> R
 thread_local! {
     /// See [`with_kills_going_on`].
     static KILLS_GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_helper_at_entry`].
+    static HELPER_AT_ENTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with a pixel program asking whether a lane is a helper once, as it begins, and not at each first-lane read
+/// ([`Lower::helper_reads_own`]). Only inside [`with_kills_going_on`]: no lane becomes a helper behind its entry then. (Origin: NOTICE.md.)
+pub(super) fn with_helper_at_entry<R>(f: impl FnOnce() -> R) -> R {
+    let before = HELPER_AT_ENTRY.replace(true);
+    let out = f();
+    HELPER_AT_ENTRY.set(before);
+    out
 }
 
 /// Runs `f` with every lane of a pixel program going on past its kills ([`Lower::quad_live`] true everywhere): none asks its quad and none leaves
@@ -3806,6 +3819,7 @@ impl<'a> Lower<'a> {
             every: &fixed.every,
             quad_live: HashMap::new(),
             helper_own: HashSet::new(),
+            helper: None,
             quad_live_on: HashSet::new(),
             quad_whole: None,
             quad_pos: None,
@@ -7813,7 +7827,12 @@ impl<'a> Lower<'a> {
             return first;
         }
         let c = self.cur;
-        let helper = self.s.op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
+        let once = KILLS_GO_ON.get() && HELPER_AT_ENTRY.get();
+        let helper = match self.helper.filter(|_| once) {
+            Some(asked) => asked,
+            None => self.s.op(if once { self.s.entry } else { c }, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]),
+        };
+        self.helper = Some(helper);
         self.s.m.select(c, helper, own, first)
     }
 

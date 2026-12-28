@@ -352,6 +352,8 @@ pub fn lean() -> bool {
 pub enum Radeon {
     /// The RX 6000 cards.
     Rdna2,
+    /// The RX 7000 cards for sure, with AMD's own driver: not under Wine.
+    Rdna3,
     Later,
 }
 
@@ -373,6 +375,7 @@ pub fn set_radeon(card: Option<Radeon>) {
         None => 0,
         Some(Radeon::Rdna2) => 1,
         Some(Radeon::Later) => 2,
+        Some(Radeon::Rdna3) => 3,
     };
     RADEON.store(word, std::sync::atomic::Ordering::Relaxed);
 }
@@ -391,6 +394,7 @@ pub(crate) fn radeon() -> Option<Radeon> {
     match RADEON.load(std::sync::atomic::Ordering::Relaxed) {
         0 => None,
         1 => Some(Radeon::Rdna2),
+        3 => Some(Radeon::Rdna3),
         _ => Some(Radeon::Later),
     }
 }
@@ -440,6 +444,19 @@ fn lds_fence() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     intel() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_LDS_FENCE").ok().as_deref()))
 }
+
+/// `LEONIDA_NATIVE_SHADER_HELPER_AT_ENTRY` (on; `0` off, [`on_by_default`]): on an RX 7000 card the programs of [`HELPERS`] ask once, as they begin,
+/// whether a lane is a helper. In [`crate::SWITCHES`].
+fn helper_at_entry() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    radeon() == Some(Radeon::Rdna3) && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_HELPER_AT_ENTRY").ok().as_deref()))
+}
+
+/// See-through surfaces and other programs whose killed lanes go on on AMD's later cards ([`kills`]), and which take their lanes apart in loops where
+/// each round asks whether a lane is a helper (`lower.rs`, `Lower::helper_reads_own`). The driver of the RX 7000 cards hung in them. No lane becomes
+/// a helper behind the entry there, for all are killed at the export, so one answer stands. (As the classic renderer does; origin: NOTICE.md.)
+const HELPERS: [u64; 6] =
+    [0x1af4_a50c_7fb4_0c97, 0x35df_f737_5942_8365, 0x43fc_2af1_f709_20f1, 0x59b1_ba49_4f18_c894, 0xb375_6505_5f2f_7d3b, 0xc10e_7d95_d826_6d2a];
 
 thread_local! {
     /// See [`without_lean`].
@@ -1031,6 +1048,7 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
     let translated = || match kills(by_hash::hash(c), p) {
         Kills::Leave => structure::without_live_quads(one),
         Kills::GoOn => lower::with_kills_going_on(one),
+        Kills::GoOnAskedOnce => lower::with_kills_going_on(|| lower::with_helper_at_entry(one)),
         Kills::AskTheirQuad => one(),
     };
     match translated() {
@@ -1051,6 +1069,8 @@ enum Kills {
     Leave,
     /// All go on, and the export discards them.
     GoOn,
+    /// The same, and whether a lane is a helper is asked once ([`HELPERS`]).
+    GoOnAskedOnce,
 }
 
 /// What the killed lanes of program `hash`, `p`, do on this card ([`translate_built`]).
@@ -1062,8 +1082,10 @@ enum Kills {
 fn kills(hash: u64, p: &ir::Program) -> Kills {
     match radeon() {
         Some(Radeon::Rdna2) => Kills::Leave,
-        Some(Radeon::Later) if hash == TEXTURED_EIGHT => Kills::Leave,
-        Some(Radeon::Later) => Kills::GoOn,
+        Some(_) if hash == TEXTURED_EIGHT => Kills::Leave,
+        // (One that kills in another way may make helpers on its way.)
+        Some(_) if helper_at_entry() && HELPERS.contains(&hash) && !structure::live_quad_sources(p).is_empty() => Kills::GoOnAskedOnce,
+        Some(_) => Kills::GoOn,
         None if !no_live_quads() => Kills::AskTheirQuad,
         None if lower::reads_quad_behind_a_kill(p) => Kills::GoOn,
         None => Kills::Leave,
