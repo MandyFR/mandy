@@ -19,8 +19,8 @@ for a in "$@"; do
         # C++: clang does not look for MinGW's headers where Homebrew keeps them.
         -std=c++*|-std=gnu++*) CXX="$(ls -d "$M"/x86_64-w64-mingw32/include/c++/* | tail -n 1)"; set -- "$@" "$a" ;;
         -lunwind) set -- "$@" -lgcc_eh -lgcc ;;
-        # (libstdc++ locks with winpthreads, from its static library: no DLL to carry along. libuuid has IID_IUnknown.)
-        -lc++|-lstdc++) set -- "$@" -lstdc++ -l:libwinpthread.a -luuid ;;
+        # (Both from their static libraries, libstdc++ and winpthreads, with which it locks: no DLL to carry along. libuuid has IID_IUnknown.)
+        -lc++|-lstdc++) set -- "$@" -l:libstdc++.a -l:libwinpthread.a -luuid ;;
         *) set -- "$@" "$a" ;;
     esac
     shift
