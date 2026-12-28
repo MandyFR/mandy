@@ -6,7 +6,6 @@
 //! once, and it is counted from there. `auto` begins with as many as come closest to 30 frames a second. When more than a quarter of 192 frames were
 //! late, each stays for one more; now and then one fewer is tried, and kept if no more than a sixth is late. From an earlier port's `refreshpace.rs`
 //! (GPL-3.0-or-later).
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -41,40 +40,41 @@ pub(super) fn interval() -> u32 {
     }
 }
 
+/// How long the engine's frames are to be, in microseconds ([`super::pace`]); 0: nobody said yet.
+static LENGTH: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn frames_are(long: Duration) {
+    LENGTH.store(long.as_micros() as u64, Relaxed);
+}
+
 /// For how many refreshes each picture stays on a Mac's screen. The engine's frames, and those generated between them, are sent at even steps, but the card
 /// is at the next frame then and comes to them early or late, by up to a step: at 120 refreshes a second, one in three was seen for one too few or too
 /// many (measured, `docs/macos.md`). A present that says how long it stays is kept until then by the system, whenever the card was through with it.
+///
+/// By how long frames are to be, not by how long they took: a picture that stays holds up those behind it, and what holds them up would be taken for their
+/// own length. Frames that take longer are shown as they come.
 #[derive(Default)]
 pub(super) struct Stays {
-    /// When the engine's last frames came.
-    came: VecDeque<Instant>,
+    shown: u32,
 }
 
 impl Stays {
-    /// So many steps between frames are looked at; fewer than [`Self::LEAST`] say nothing.
-    const OVER: usize = 32;
-    const LEAST: usize = 8;
-    /// Longer than this apart, something else happened (a load, a menu).
-    const APART: Duration = Duration::from_millis(160);
     /// The most a present can say.
     const MOST: f64 = 4.0;
+    /// One in so many stays for one fewer. What a late picture, or a screen a little slower than it says, has put behind catches up by that.
+    const CATCHES_UP: u32 = 128;
 
-    /// One more of the engine's frames, with `each` generated to it, on a screen of `hertz` (0: not known). 0: they go as they come.
-    pub(super) fn frame(&mut self, now: Instant, each: u32, hertz: u32) -> u32 {
-        if self.came.back().is_some_and(|last| now.saturating_duration_since(*last) > Self::APART) {
-            self.came.clear();
-        }
-        self.came.push_back(now);
-        if self.came.len() > Self::OVER + 1 {
-            self.came.pop_front();
-        }
-        let steps = self.came.len() - 1;
-        if steps < Self::LEAST {
-            return 0;
-        }
-        let frame = now.saturating_duration_since(self.came[0]).as_secs_f64() / steps as f64;
+    /// One more picture, with `each` generated to every frame, on a screen of `hertz` (0: not known). 0: it goes as it comes.
+    pub(super) fn next(&mut self, each: u32, hertz: u32) -> u32 {
+        self.of(LENGTH.load(Relaxed), each, hertz)
+    }
+
+    fn of(&mut self, microseconds: u64, each: u32, hertz: u32) -> u32 {
+        let refreshes = microseconds as f64 / 1e6 / f64::from(each + 1) * f64::from(hertz);
         // (The lower number: more than the frames bring would hold them up. A little below a whole one is that one still.)
-        (frame / f64::from(each + 1) * f64::from(hertz) + 0.1).min(Self::MOST) as u32
+        let stays = (refreshes + 0.1).min(Self::MOST) as u32;
+        self.shown = self.shown.wrapping_add(1);
+        stays.saturating_sub(u32::from(stays > 1 && self.shown.is_multiple_of(Self::CATCHES_UP)))
     }
 }
 
@@ -289,28 +289,42 @@ mod tests {
         assert!(go(1000, &[190, 210]).iter().all(|is| !is));
     }
 
-    /// What is said after forty frames so many milliseconds apart.
-    fn stays(milliseconds: f64, each: u32, hertz: u32) -> u32 {
-        let (began, mut s) = (Instant::now(), Stays::default());
-        (0..40).map(|n| s.frame(began + Duration::from_secs_f64(f64::from(n) * milliseconds / 1000.0), each, hertz)).last().unwrap()
-    }
-
     #[test]
     fn a_picture_stays_for_as_many_refreshes_as_its_step_has() {
-        assert_eq!([(1, 120), (1, 60), (3, 120), (0, 120)].map(|(each, hertz)| stays(33.33, each, hertz)), [2, 1, 1, 4]);
+        let stays = |every: u64, each, hertz| Stays::default().of(every, each, hertz);
+        assert_eq!([(1, 120), (1, 60), (3, 120), (0, 120)].map(|(each, hertz)| stays(33_333, each, hertz)), [2, 1, 1, 4]);
         // Between two numbers it is the lower: more than the frames bring would hold them up.
-        assert_eq!([40.0, 32.0, 28.0, 25.0].map(|ms| stays(ms, 1, 120)), [2, 2, 1, 1]);
-        // More than the screen shows, and a screen nothing is known of.
-        assert_eq!((stays(16.67, 1, 60), stays(33.33, 1, 0)), (0, 0));
+        assert_eq!([40_000, 32_000, 28_000, 25_000].map(|every| stays(every, 1, 120)), [2, 2, 1, 1]);
+        // More than the screen shows, a screen nothing is known of, and an engine that has not said anything.
+        assert_eq!((stays(16_667, 1, 60), stays(33_333, 1, 0), stays(0, 1, 120)), (0, 0, 0));
     }
 
     #[test]
-    fn a_load_is_no_step_and_a_few_frames_say_nothing() {
-        let (began, mut s) = (Instant::now(), Stays::default());
-        let mut at = |ms: u64| s.frame(began + Duration::from_millis(ms), 1, 120);
-        assert_eq!((0..8).map(|n| at(n * 33)).collect::<Vec<_>>(), [0; 8]);
-        assert_eq!(at(8 * 33), 2);
-        assert_eq!((at(5000), at(5033)), (0, 0));
+    fn frames_that_were_slow_hold_up_none_that_are_not() {
+        // A screen of 120 that keeps each picture as long as it was told; the engine asks for 30 frames, and for 60 after a while.
+        let (mut s, mut at, mut free) = (Stays::default(), 0.0f64, 0.0f64);
+        let mut second = |every: u64, takes: f64| {
+            let (began, mut n) = (at, 0);
+            while at - began < 1e6 {
+                at += takes.max(every as f64);
+                let shown = at.max(free);
+                free = shown + f64::from(s.of(every, 0, 120)) * 1e6 / 120.0;
+                // (Whoever presents waits while two are ahead of his.)
+                at = at.max(shown - 2e6 / 120.0);
+                n += 1;
+            }
+            n
+        };
+        assert_eq!((second(33_333, 0.0), second(33_333, 50_000.0), second(33_333, 0.0), second(16_667, 0.0)), (31, 20, 31, 60));
+    }
+
+    #[test]
+    fn now_and_then_one_stays_shorter_so_that_what_is_behind_catches_up() {
+        let mut s = Stays::default();
+        let all: Vec<u32> = (0..256).map(|_| s.of(33_333, 1, 120)).collect();
+        assert_eq!((all.iter().filter(|n| **n == 2).count(), all.iter().filter(|n| **n == 1).count()), (254, 2));
+        // (Not where that would be no time at all.)
+        assert!((0..256).all(|_| s.of(33_333, 1, 60) == 1));
     }
 
     #[test]

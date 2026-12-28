@@ -103,8 +103,8 @@ struct State {
     apart: bool,
     chain: Option<Chain>,
     generated: Generated,
-    /// When the engine's frames came, where the window stands apart: for how long each stays.
-    came: refresh::Stays,
+    /// Where the window stands apart: for how long each picture stays.
+    stays: refresh::Stays,
     /// The picture without what lies over it, for Streamline, and whether that wanted anything of the frame before.
     plain: Option<Plain>,
     gathered: bool,
@@ -157,7 +157,7 @@ impl Screen {
             apart,
             chain: None,
             generated: Generated::default(),
-            came: refresh::Stays::default(),
+            stays: refresh::Stays::default(),
             plain: None,
             gathered: false,
             inside: None,
@@ -422,9 +422,8 @@ impl State {
         if intels {
             xefg::before_present();
         }
-        // (With pictures of ours between, [`Self::generates`] has counted this one.)
         let paced = if through { streamline::on() } else { intels || self.generated.on() };
-        let stays = if self.apart && !through && !paced && !refresh::sees_to_it() { self.came.frame(Instant::now(), 0, frames::screen_hertz()) } else { 0 };
+        let stays = if self.apart && !through && !paced && !refresh::sees_to_it() { self.stays.next(0, frames::screen_hertz()) } else { 0 };
         let done = chain.present(paced, stays);
         if intels {
             xefg::after_present();

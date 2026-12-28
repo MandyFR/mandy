@@ -138,6 +138,7 @@ impl Pace {
             let (tick, left) = c.next(place, limit, now);
             (tick, left, every)
         };
+        super::refresh::frames_are(every);
         let came = left <= limit;
         // (A present's turn that comes, waited for longer than a tick.)
         let holds = place == TURN && came && limit >= every;
