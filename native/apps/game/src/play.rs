@@ -40,7 +40,13 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("intel-", "LEONIDA_NATIVE_SHADER_BYTES_APART", "-bytes"),
     ("intel-", "LEONIDA_NATIVE_SHADER_LDS_FENCE", "-fence"),
     ("amd-64-rdna3", "LEONIDA_NATIVE_SHADER_HELPER_AT_ENTRY", "-helper"),
+    ("amd-64-rdna2", "LEONIDA_NATIVE_SHADER_LIGHT_APART", "-light"),
+    ("amd-", "LEONIDA_NATIVE_SHADER_DWORD_COMPARES", "-dwords"),
 ];
+/// The kinds of card whose packs changed when nobody else's did: what goes behind [`PACK_IS`] for them. Taken out with its next number.
+/// (AMD's: 64-bit numbers are compared by their dwords, and on RX 6000 cards the light around says that its places differ between the lanes. The RX 7000
+/// cards' packs are new with this version.)
+const AGAIN: &[(&str, &str)] = &[("amd-64-rdna2", ".1"), ("amd-64-later", ".1")];
 /// The same for the packed forms beside it (`render/packed.rs`), which are made for whoever wants them and leave the pack as it is.
 const PACKED_IS: u32 = 1;
 /// In front of what the launcher shows of a start that takes minutes: `@progress <shaders | pipelines> <done> <of so many> <seconds left>`, the one
@@ -118,7 +124,7 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
     put(&parts.library, LIBRARY)?;
     put(&parts.runtime, RUNTIME)?;
     let game = exe.parent().ok_or("the game's folder")?;
-    let off = without(&card.kind, |name| std::env::var(name).ok());
+    let off = again(&card.kind).to_owned() + &without(&card.kind, |name| std::env::var(name).ok());
     let made_for = format!("{build} {} {PACK_IS}{off}", card.kind);
     let has_pack = pack_is_there(&at.made, &made_for);
     let has_pipelines = at.config.cache_dir.join("pipelines").is_dir();
@@ -255,7 +261,12 @@ fn without(kind: &str, set: impl Fn(&str) -> Option<String>) -> String {
     SPARED.iter().filter(|(cards, name, _)| kind.starts_with(cards) && off(name)).map(|(_, _, short)| *short).collect()
 }
 
-/// What is begun has the number too: the next version must not go on with programs the one before translated. `off`: [`without`].
+/// What is behind [`PACK_IS`] for this kind of card ([`AGAIN`]).
+fn again(kind: &str) -> &'static str {
+    AGAIN.iter().find(|(cards, _)| kind.starts_with(cards)).map_or("", |(_, number)| number)
+}
+
+/// What is begun has the number too: the next version must not go on with programs the one before translated. `off`: [`again`] and [`without`].
 fn unfinished(off: &str) -> String {
     format!("{PACK}.part{PACK_IS}{off}")
 }
@@ -615,9 +626,11 @@ mod tests {
     #[test]
     fn a_switch_has_the_pack_made_again_for_its_own_cards() {
         let all = |value: &'static str| move |_: &str| Some(value.to_owned());
-        for kind in ["nvidia-32", "nvidia-32-without-rays", "amd-64-rdna2", "amd-64-later", "other-32"] {
-            assert_eq!(without(kind, all("0")), "", "{kind}");
+        for kind in ["nvidia-32", "nvidia-32-without-rays", "other-32"] {
+            assert_eq!((without(kind, all("0")).as_str(), again(kind)), ("", ""), "{kind}");
         }
+        // Another number for the kinds of card whose packs changed alone.
+        assert_eq!(["amd-64-rdna2", "amd-64-later-without-rays", "amd-64-rdna3", "intel-32"].map(again), [".1", ".1", "", ""]);
         for (cards, name, short) in SPARED {
             let kind = format!("{cards}-32");
             assert_eq!(without(&kind, |asked| (asked == *name).then(|| " 0 ".to_owned())), *short);

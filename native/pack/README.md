@@ -147,7 +147,10 @@ for AMD's cards (`emit::set_radeon`, all of it an earlier port's, see `NOTICE.md
 * no lane asks its quad whether it goes on past a kill: on RX 6000 cards killed lanes leave there, on later ones all go on, and what the killed ones
   write is thrown away;
 * what the threads of a group hand each other through a view behind a barrier is coherent for the whole card;
-* `3e28ebd6128bd351` says of its places that they differ between lanes, on RX 6000 cards.
+* `3e28ebd6128bd351` says of its places that they differ between lanes, on RX 6000 cards; and since version 3.1 of the packs,
+  which AMD's cards alone have, `3e7c51f5a390d0f0` too, the light around, in which an RX 6800 XT was lost (`LEONIDA_NATIVE_SHADER_LIGHT_APART=0`: as before);
+* since version 3.1 64-bit whole numbers are compared by their dwords, on all of them: AMD's compiler gets the order wrong where both sides have a dword
+  alike (`LEONIDA_NATIVE_SHADER_DWORD_COMPARES=0`: as before).
 
 Which kind a card is goes by its number (`leonida_native_pack::is_rdna2`, and `Radeon::of` in the renderer's `card.rs`). NVIDIA's programs are the same as before, byte for byte.
 

@@ -99,8 +99,12 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
 - **The memory of a card inside a processor** (`leonida-native-pc` `render/card.rs`, `memory_for`): Hustler AMD (`5378dc8`, GPL-3.0-or-later).
 - **A target masked whole that is written with what it holds** (`leonida-native-pc` `render/pipelines.rs`, `HELD`): as in the classic renderer, after Zum0DePapaya's
   larp#3990 (GPL-3.0-or-later).
+- **64-bit numbers compared by their dwords on AMD's cards** (`leonida_native_shader` `emit/lower.rs`, `Lower::compare64`): as in the classic renderer; whose it is
+  says `docs/credits.md`.
 - **Which Radeons inside a processor go with the RX 7000 cards** (`leonida-native-pc` `render/card.rs`, `goes_with_rx_7000`): Hustler AMD (`60e20d0`, `2705618`,
   GPL-3.0-or-later).
+- **A second program whose places differ between the lanes on RX 6000 cards** (`leonida_native_shader` `emit/shader.rs`, `LIGHT_AROUND`): vcrpj3v2, by way of
+  RYUKI (GPL-3.0) and Hustler AMD (GPL-3.0-or-later).
 - **Aiming that brings in nothing more** (`leonida-native-pc` `engine/aim.rs`): geanpn, larp-more-better's pull request 120, by way of Golden Hour 0.6.8,
   RYUKI 3.0 and Hustler AMD (GPL-3.0-or-later).
 - **A search without end in the last job of a view** (`leonida-native-pc` `engine/unheld.rs`): after Fidelity's `heap_events.rs`, by way of Hustler AMD
@@ -1483,6 +1487,7 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
 - After Suspect 3.0.1 (DKSus17, `eb76851`, GPL-3.0): settings measured in the game and the player's own as the way back; which Intel processors need
   their microcode corrected.
+
 `../crates/leonida-shader/src/emit/amd.rs` (`GLASS_LEAVES`)
 
 - After VGLALALA's vodka-rdna (#63), by way of Hustler AMD (GPL-3.0-or-later): the glass whose killed pixels leave at the kill. That it is off unless asked for is ours.
