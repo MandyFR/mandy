@@ -59,6 +59,8 @@ const FAST_RUN_RATE: f32 = 1.45;
 const SET_VEHICLE_TYRES_CAN_BURST: u64 = 0xCAEF_901A_142F_5B16;
 /// SET_VEHICLE_TYRE_FIXED (Vehicle, int tyre).
 const SET_VEHICLE_TYRE_FIXED: u64 = 0xE96D_F8FD_94B9_3678;
+/// How full the tank is (Vehicle, float 0 to 1). The title takes nothing else for the number, and does nothing for a vehicle without a tank.
+const SET_VEHICLE_FUEL_SHARE: u64 = 0x27AF_2B2C_B362_AC7B;
 /// SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS (Vehicle, BOOL).
 const SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS: u64 = 0xFD75_FA0D_36FC_7AA1;
 /// WASH_DECALS_FROM_VEHICLE (Vehicle, float) and REMOVE_DECALS_FROM_VEHICLE (Vehicle): marks, blood, mud.
@@ -322,7 +324,7 @@ static TOGGLES: [Toggle; 34] = [
     },
 ];
 
-static ACTIONS: [Action; 36] = [
+static ACTIONS: [Action; 37] = [
     Action { id: "player.extinguish", natives: &[PLAYER_PED_ID, STOP_ENTITY_FIRE], run: extinguish },
     Action { id: "weapons.drop", natives: &[PLAYER_PED_ID, MAKE_PED_DROP_WEAPON], run: drop_weapon },
     Action { id: "vehicle.explode", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, EXPLODE_VEHICLE], run: explode },
@@ -405,6 +407,7 @@ static ACTIONS: [Action; 36] = [
         natives: &[],
         run: super::weapons::give_all,
     },
+    Action { id: "vehicle.refuel", natives: &[PLAYER_PED_ID, GET_VEHICLE_PED_IS_USING, SET_VEHICLE_FUEL_SHARE], run: refuel },
     Action {
         id: "vehicle.clean",
         natives: &[
@@ -1294,6 +1297,12 @@ unsafe fn fix_tyres(game: &Game) -> Result<String, String> {
         unsafe { game.on_vehicle(SET_VEHICLE_TYRE_FIXED, &[tyre]) }?;
     }
     Ok("the vehicle's tyres fixed".into())
+}
+
+unsafe fn refuel(game: &Game) -> Result<String, String> {
+    // SAFETY: SET_VEHICLE_FUEL_SHARE takes the vehicle and a float.
+    unsafe { game.on_vehicle(SET_VEHICLE_FUEL_SHARE, &[float(1.0)]) }?;
+    Ok("the vehicle's tank filled".into())
 }
 
 unsafe fn tyres(game: &Game, on: bool) -> Result<(), String> {
