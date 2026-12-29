@@ -28,7 +28,9 @@ the loader relies on. `.cargo/config.toml` names the linker, the C compiler and 
 
 They look for Wine in `target/wine-cx` and for the compiler in `target/dxc` (a release of DirectXShaderCompiler); `WINE`, `WINEPREFIX` and `DXC_EXE` name others. Wine is
 CrossOver's, built from CodeWeavers' source; a stock Wine will not do for D3DMetal. D3DMetal comes from Apple's Game Porting Toolkit: everybody
-downloads it from Apple, and nothing of it may be in this repository.
+downloads it from Apple, and nothing of it may be in this repository. `d3dmetal-package.sh <Apple's image> <out.tar.xz>` packs what Mandy needs of that image, with Apple's
+licence, for the launcher to fetch: only version 4.0 beta 4, only as Apple signed it, and the same bytes each time. (The licence lets it be handed on for non-commercial
+purposes only.)
 
 ```sh
 export DXC="$PWD/tools/macos/dxc-wine.sh"
