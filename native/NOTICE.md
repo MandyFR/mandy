@@ -1662,3 +1662,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `../apps/leonida/src/vehicle_search.rs`, `crates/leonida-native-input/src/create_tap.rs` and `src/sdl.rs` (`steams`)
 
 - After Tequila (its request 288, GPL-3.0-or-later): `d85c28a1` by BadmanMassive, `8c3b142d` by dliedke, `98b63de7` by schema-naps.
+
+`crates/leonida-native-formats/src/xma.rs` (the quantisation step in `subframe`)
+
+- From vodka-continued (`0288403d`, Sinkleberg, GPL-3.0-or-later): a last piece of the step's extension that ends with the frame is read, and none is
+  counted twice. Written as the usual engine has it (`../crates/leonida-formats/src/xma.rs`), with its tests.
