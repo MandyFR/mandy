@@ -36,6 +36,9 @@ describe('commitRow sends a change to the store its source names', () => {
     ['skipIntro', false, ['setValue', 'menu_style.skip_intro', 'default']],
     ['vsync', true, ['setValue', 'menu_style.vsync', '1']],
     ['vsync', false, ['setValue', 'menu_style.vsync', 'default']],
+    // (On by itself: off is what the file says.)
+    ['rayTracing', true, ['setValue', 'menu_style.ray_tracing', 'default']],
+    ['rayTracing', false, ['setValue', 'menu_style.ray_tracing', '0']],
     ['console', 'ps5-pro', ['setGraphicsPreset', 'ps5-pro', CARD]],
     ['workers', '6', ['setLaunch', 'subrenderWorkers', 6]],
     ['streamBudget', null, ['setLaunch', 'streamBudget', null]],
