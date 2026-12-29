@@ -190,7 +190,7 @@ pub(crate) fn every_row(tab: &Tab) -> Vec<Item> {
     let mut all = tab.rows();
     for item in all.clone() {
         if let Item::Fold(fold) = item {
-            all.extend(kept_by(fold).into_iter().filter(|item| !tab.rows().contains(item)));
+            all.extend(kept_by(fold).into_iter().filter(|item| item.is_there() && !tab.rows().contains(item)));
         }
     }
     all
@@ -209,7 +209,7 @@ mod tests {
         let rows: Vec<Item> = all().iter().flat_map(Tab::rows).collect();
         for (o, def) in SETTINGS.iter().enumerate() {
             let n = rows.iter().filter(|r| **r == Item::Opt(o)).count();
-            assert_eq!(n, usize::from(def.key != IN_CONSOLE_ROW), "{}", def.key);
+            assert_eq!(n, usize::from(def.key != IN_CONSOLE_ROW && Item::Opt(o).is_there()), "{}", def.key);
         }
         for (i, start) in STARTS.iter().enumerate() {
             assert!(rows.contains(&Item::Start(i)), "{}", start.key);
