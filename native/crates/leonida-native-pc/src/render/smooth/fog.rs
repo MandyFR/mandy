@@ -4,7 +4,7 @@
 //!
 //! On cards of the RX 9000 series one point of each block of 8 by 4 that the engine traces comes out far too bright and blue, always the same one: a
 //! grid of dots, which shows where fog lies before something, in rain above all. Why is not known. There ([`lone`]) no point is brighter or darker than
-//! all those three points around it, whether the pattern is evened out or not.
+//! all those three points around it that are about as far away, whether the pattern is evened out or not.
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
