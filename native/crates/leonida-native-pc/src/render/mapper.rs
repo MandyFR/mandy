@@ -392,6 +392,14 @@ impl Mapper {
         }
     }
 
+    /// The same for good: all heaps behind the buffers go.
+    pub(super) fn end(&self) {
+        if let Some(c) = &self.carrier {
+            c.end();
+        }
+        self.settle();
+    }
+
     /// The fence's value behind all that was asked for before, which is on its way to the queue.
     fn hurried(&self) -> Result<u64, String> {
         if !self.works.load(Acquire) {

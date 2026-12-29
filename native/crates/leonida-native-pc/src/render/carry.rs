@@ -100,6 +100,8 @@ struct Under {
     lists: Vec<List>,
     /// The last value the fence was asked for.
     value: u64,
+    /// The memory it goes to is about to go ([`Carrier::end`]).
+    over: bool,
 }
 
 /// See the module.
@@ -274,6 +276,9 @@ impl Carrier {
     /// Gives the queue what was written so far. `mapped` lets it wait for the memory behind the card's addresses.
     pub(super) fn send(&self, mapped: impl FnOnce(&ID3D12CommandQueue) -> Result<(), String>) -> Result<(), String> {
         let mut u = self.under();
+        if u.over {
+            return Ok(());
+        }
         let mirrors = self.mirrors.get().map_or(&[][..], Vec::as_slice);
         let frames: Vec<Vec<(u64, u64)>> = mirrors.iter().map(|m| m.marks.take()).collect();
         let batch = {
@@ -339,6 +344,13 @@ impl Carrier {
             // SAFETY: our fence; without an event the call returns when it has come so far.
             let _ = unsafe { self.fence.SetEventOnCompletion(n, Default::default()) };
         }
+    }
+
+    /// The same for good: the memory they go to is let go behind this, and nothing is copied there any more, whoever asks. (What is not sent yet is
+    /// lost. Somebody may have been in [`Self::before`] with it: the card wrote to memory then that was another's already.)
+    pub(super) fn end(&self) {
+        self.under().over = true;
+        self.settle();
     }
 
     /// Lists sent to `queue` from now on find all that was written before.
