@@ -180,7 +180,7 @@
         "look.key.none": "无",
         "look.key.online_chat": "在聊天中输入（联机）",
         "look.key.online_accept": "接受别人送的东西（联机）",
-        "look.key.press": "请按一个按键或鼠标侧键。{0} 取消，Del 清除按键。",
+        "look.key.press": "请按一个按键或鼠标按键。{0} 取消，Del 清除按键。",
         "look.key.radio_wheel": "电台",
         "look.key.reload": "蹲下、返回（B）",
         "look.key.right_stick_drag": "鼠标控制右摇杆（按住）",

@@ -177,7 +177,7 @@
         "look.key.none": "none",
         "look.key.online_chat": "Write to the session (online)",
         "look.key.online_accept": "Accept what you are given (online)",
-        "look.key.press": "Press a key or a side mouse button. {0} cancels, Del removes the key.",
+        "look.key.press": "Press a key or a mouse button. {0} cancels, Del removes the key.",
         "look.key.radio_wheel": "Radio",
         "look.key.reload": "Crouch, back (B)",
         "look.key.right_stick_drag": "Right stick by mouse (hold)",

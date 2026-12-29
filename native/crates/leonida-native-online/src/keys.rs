@@ -24,20 +24,26 @@ pub(crate) fn has_menu_key(vk: u8) {
 
 /// The player's keys: `whole`, a line for every control as they stand, and `file`, what the player's file says by itself.
 pub(crate) fn follow(whole: &str, file: &str) {
+    *keys() = keys_of(whole, file);
+}
+
+fn keys_of(whole: &str, file: &str) -> Keys {
     let (whole, own) = (parse_ini_text(whole), parse_ini_text(file));
     let read = |text: &str| text.split(',').filter_map(|name| parse_vk(name.trim())).collect::<Vec<u8>>();
     let others = |vk: u8| whole.iter().any(|(control, keys)| !control.starts_with("online") && read(keys).contains(&vk));
-    // (Asked for by the player: as asked. The one it has by itself gives way to what the player's keys do with it.)
-    let of = |names: [&str; 2], usual: &str| match names.iter().find_map(|name| own.get(*name)) {
-        Some(keys) => read(keys),
-        None => read(usual).into_iter().filter(|vk| !others(*vk)).collect(),
+    // (Asked for by the player: as asked. The one it has by itself gives way to what the player's keys do with it. Either is where `whole` has it: at its
+    // place on the player's keyboard.)
+    let of = |names: [&str; 2], usual: &str| {
+        let asked = names.iter().find_map(|name| own.get(*name)).map(String::as_str);
+        let keys = read(whole.get(names[0]).map_or(asked.unwrap_or(usual), String::as_str));
+        keys.into_iter().filter(|vk| asked.is_some() || !others(*vk)).collect::<Vec<u8>>()
     };
     let chat = of(["online_chat", "onlinechat"], CHAT_KEY);
     let mut accept = of(["online_accept", "onlineaccept"], ACCEPT_KEY);
     if !["online_accept", "onlineaccept"].iter().any(|name| own.contains_key(*name)) {
         accept.retain(|vk| !chat.contains(vk));
     }
-    *keys() = Keys { chat, accept };
+    Keys { chat, accept }
 }
 
 /// The keys of a control as the player reads them; `none` where it has none.
@@ -65,4 +71,23 @@ pub(crate) fn accept_key_held(vks: &[u8]) -> bool {
 
 pub(crate) fn menu_key() -> u8 {
     MENU.load(Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_keys_of_a_session_are_where_the_others_are() {
+        let of = |whole: &str, file: &str| {
+            let keys = keys_of(whole, file);
+            (keys.chat, keys.accept)
+        };
+        assert_eq!(of("move_up = W\nonline_chat = Y\nonline_accept = U\n", ""), (vec![b'Y'], vec![b'U']));
+        // On a German keyboard Z has the place of Y, and aiming has Y.
+        assert_eq!(of("aim_key = Y\nonline_chat = Z\nonline_accept = U\n", "profile = classic\n"), (vec![b'Z'], vec![b'U']));
+        // By themselves they give way to a control's key; one the player asked for stays.
+        assert_eq!(of("jump = Y\nonline_chat = Y\nonline_accept = U\n", ""), (vec![], vec![b'U']));
+        assert_eq!(of("jump = K\nonline_chat = K\nonline_accept = U\n", "online_chat = K\n"), (vec![b'K'], vec![b'U']));
+    }
 }

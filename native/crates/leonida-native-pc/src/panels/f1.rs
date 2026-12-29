@@ -22,6 +22,8 @@ use crate::{render, rows, settings, system};
 static OPEN: AtomicBool = AtomicBool::new(false);
 /// A key is waited for.
 static WAITS: AtomicBool = AtomicBool::new(false);
+/// Since when.
+static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 /// The program's own keys, a byte each: first person, the trainer, the menu, the figures.
 static KEYS: AtomicU32 = AtomicU32::new(0);
 /// Where the mouse is over the picture: a wheel's message has another place.
@@ -47,6 +49,8 @@ pub(super) enum Heard {
     Keep(&'static str, &'static str),
     /// The settings were measured in the game.
     Measured(Vec<leonida_game::tune::Lever>, Result<leonida_game::tune::Verdict, leonida_game::tune::Stop>),
+    /// The keyboard has this layout of Windows' (`HKL`), another one than before or not.
+    Keyboard(isize),
 }
 
 fn hear(what: Heard) {
@@ -107,16 +111,37 @@ pub(super) fn key_to_bind(vk: u8, down: bool, first: bool) {
     }
 }
 
+/// The button of the mouse that a message presses, as the key that is waited for `since` so long. The second press of a double click on the row that asked
+/// for the key is none.
+fn button_to_bind(message: u32, wparam: usize, since: Duration) -> Option<u8> {
+    const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+    const LEFT: u8 = 1;
+    const RIGHT: u8 = 2;
+    const MIDDLE: u8 = 4;
+    const SIDES: [u8; 2] = [5, 6];
+    match message {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => (since > DOUBLE_CLICK).then_some(LEFT),
+        WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => Some(RIGHT),
+        WM_MBUTTONDOWN => Some(MIDDLE),
+        WM_XBUTTONDOWN => Some(SIDES[usize::from((wparam >> 16) as u16 == 2)]),
+        _ => None,
+    }
+}
+
 /// The mouse over the window, whose picture is as large as the window inside.
 pub(super) fn pointer(window: HWND, message: u32, wparam: usize, lparam: isize) {
     const LEFT_DOWN: usize = 1;
-    const MIDDLE: u8 = 4;
-    const SIDES: [u8; 2] = [5, 6];
-    let waits = waits_for_key();
     if matches!(message, WM_MOUSEMOVE | WM_LBUTTONDOWN) {
         *lock(&AT) = place(window, lparam);
     }
     let at = *lock(&AT);
+    if waits_for_key() && matches!(message, WM_LBUTTONDOWN..=WM_MBUTTONDBLCLK | WM_XBUTTONDOWN..=WM_XBUTTONDBLCLK) {
+        let since = lock(&SINCE).map_or(Duration::MAX, |at| at.elapsed());
+        if let Some(vk) = button_to_bind(message, wparam, since) {
+            hear(Heard::Key(vk));
+        }
+        return;
+    }
     match message {
         WM_MOUSEMOVE => hear(Heard::Mouse(Mouse::Move(wparam & LEFT_DOWN != 0), at)),
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => hear(Heard::Mouse(Mouse::Click, at)),
@@ -124,8 +149,6 @@ pub(super) fn pointer(window: HWND, message: u32, wparam: usize, lparam: isize) 
             let notches = i32::from((wparam >> 16) as i16) / WHEEL_DELTA as i32;
             hear(Heard::Mouse(Mouse::Wheel(notches.clamp(-5, 5)), at));
         }
-        WM_MBUTTONDOWN if waits => hear(Heard::Key(MIDDLE)),
-        WM_XBUTTONDOWN if waits => hear(Heard::Key(SIDES[usize::from((wparam >> 16) as u16 == 2)])),
         _ => {}
     }
 }
@@ -227,7 +250,10 @@ fn press(act: Act) -> Option<Press> {
 impl Side {
     pub(super) fn new(folder: &Path) -> Side {
         let controls = leonida_native_input::controls_path().unwrap_or_else(|| folder.join("controls.ini"));
-        Side { menu: Menu::new(folder, controls, Box::new(Native)), painter: Painter::default(), laid: None, pads: Pads::default(), changed: false, looked: None }
+        let mut menu = Menu::new(folder, controls, Box::new(Native));
+        // (There is no window yet to tell of its keyboard: this thread has the player's.)
+        menu.has_keyboard(super::keyboard_here());
+        Side { menu, painter: Painter::default(), laid: None, pads: Pads::default(), changed: false, looked: None }
     }
 
     /// Whether the page of a session is the one shown.
@@ -300,6 +326,7 @@ impl Side {
                 self.menu.measured(&levers, &end);
             }
             Heard::Keep(key, value) => self.menu.choose(key, value),
+            Heard::Keyboard(layout) => self.menu.has_keyboard(layout),
             _ if !self.menu.is_open() => return,
             Heard::Press(act) => {
                 self.menu.from_pad(false);
@@ -372,7 +399,9 @@ impl Side {
         self.changed = true;
         OPEN.store(self.menu.is_open(), Release);
         let waits = self.menu.waits_for_key();
-        if WAITS.swap(waits, AcqRel) != waits {
+        if waits != waits_for_key() {
+            *lock(&SINCE) = waits.then(Instant::now);
+            WAITS.store(waits, Release);
             mnk::set_capturing_rebind(waits);
         }
     }
@@ -532,6 +561,31 @@ fn pressed(n: usize) -> Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The window is told of another layout of its keyboard, and asks for it as it gets the focus.
+    #[test]
+    fn the_window_says_which_keyboard_it_has() {
+        assert_eq!(super::super::layout_told(WM_INPUTLANGCHANGE, 0x0409_0409), Some(0x0409_0409));
+        assert_eq!(super::super::layout_told(WM_SETFOCUS, 7), Some(super::super::keyboard_here()));
+        assert_eq!([WM_KILLFOCUS, WM_KEYDOWN, WM_INPUTLANGCHANGEREQUEST].map(|m| super::super::layout_told(m, 7)), [None; 3]);
+    }
+
+    /// Either click is a key while one is waited for, like the other buttons, but for the second press of a double click on the row that asked for it.
+    #[test]
+    fn a_button_of_the_mouse_is_a_key_while_one_is_waited_for() {
+        let long = Duration::from_secs(2);
+        let x = |button: usize| button << 16;
+        for (message, wparam, vk) in [(WM_LBUTTONDOWN, 1, 1), (WM_RBUTTONDOWN, 2, 2), (WM_RBUTTONDBLCLK, 2, 2), (WM_MBUTTONDOWN, 0, 4), (WM_XBUTTONDOWN, x(1), 5), (WM_XBUTTONDOWN, x(2), 6)] {
+            assert_eq!(button_to_bind(message, wparam, long), Some(vk), "{message:#x}");
+        }
+        for message in [WM_LBUTTONDOWN, WM_LBUTTONDBLCLK] {
+            assert_eq!(button_to_bind(message, 1, Duration::from_millis(150)), None, "{message:#x}");
+        }
+        assert_eq!(button_to_bind(WM_RBUTTONDOWN, 2, Duration::ZERO), Some(2));
+        for message in [WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_LBUTTONUP, WM_RBUTTONUP] {
+            assert_eq!(button_to_bind(message, 0, long), None, "{message:#x}");
+        }
+    }
 
     #[test]
     fn a_way_goes_on_while_it_is_held_and_a_button_does_not() {
