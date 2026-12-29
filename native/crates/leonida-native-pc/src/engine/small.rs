@@ -166,7 +166,7 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
         // It holds the camera's turn between two frames down to a few degrees, so what it says of where things moved is far too little in a fast
         // turn. (origin: NOTICE.md)
         super::change(base, turn.rva, turn.old, turn.new, "the camera's turn")?;
-        sun_layers(base, layers, crate::render::rays())?;
+        sun_layers(base, layers, crate::render::finds_with_rays())?;
         reflections(base)?;
         probes::install(base)?;
     }
