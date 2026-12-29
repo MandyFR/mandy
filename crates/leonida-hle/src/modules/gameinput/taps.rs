@@ -40,7 +40,7 @@ pub(super) struct Taps {
     expires: [u64; 16],
 }
 
-fn bits(p: PadState) -> u16 {
+pub(super) fn bits(p: PadState) -> u16 {
     let trigger = |level: f32, bit| if level > 0.5 { bit } else { 0 };
     (p.buttons & 0x3fff) as u16 | trigger(p.left_trigger, LEFT_TRIGGER) | trigger(p.right_trigger, RIGHT_TRIGGER)
 }
