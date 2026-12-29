@@ -76,7 +76,7 @@ fetches AMD's frame generation alone; the others (SDL, Direct3D's own files, NVI
 
 ### What is given out
 
-`tools/macos/build-release.sh --wine wine.tar.xz --from "/path/to/a release's folder" Mandy.dmg` makes a disk image with a `Mandy.app` for any Mac with Apple Silicon and macOS 26. In it are the launcher, Mandy's
+`tools/macos/build-release.sh --wine wine.tar.xz --from "/path/to/a release's folder" Mandy.dmg [Mandy.pkg]` makes a disk image with a `Mandy.app` for any Mac with Apple Silicon and macOS 26, and an installer with the same app if one is named. In it are the launcher, Mandy's
 program and Wine (35 MB packed); nothing of Apple's, Microsoft's compiler or the game's. `make-app.sh --whole` and `make-dmg.sh` look for that, and for the name of its maker's folder in what was built.
 
 | | |
@@ -84,6 +84,7 @@ program and Wine (35 MB packed); nothing of Apple's, Microsoft's compiler or the
 | `wine-package.sh` | packs a Wine that WinMac's `build-crossover-wine.sh` built, without the files D3DMetal puts in their place, debug data or its maker's name. It has to be offered with where its source is (`SOURCES.txt` in it, an address for each library) and with the licence of each of them (`licenses/`): without one of those it packs nothing |
 | `parts.sh` | in the app: puts Wine and D3DMetal into `~/Library/Application Support/Mandy`. Nothing is written into the app, which would no longer be as it was signed |
 | `dmg/` | the window the image opens in: `background.html` and the picture `background.sh` makes of it, and the places of the icons, which `layout.sh` has the Finder write down |
+| `make-pkg.sh` | the installer: the app goes into the player's own `~/Applications`, which wants no password, never over a `Mandy.app` elsewhere, and nothing else is run. What an installer writes is not marked as downloaded, so macOS should want "Open Anyway" for the installer alone (not seen yet) |
 | `d3dmetal-package.sh` | see above. The launcher fetches the package it made of 4.0 beta 4 from this site's packages (`generic/d3dmetal/4.0-beta4`), and takes that one file alone, by its SHA-256 |
 
 The launcher does the rest at the first PLAY (`launcher/src-tauri/src/mac_parts.rs`): it unpacks Wine and fetches Microsoft's compiler, as on Linux, and D3DMetal. Where that cannot be fetched the player gets the Game Porting Toolkit from
