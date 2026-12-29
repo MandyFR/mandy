@@ -149,9 +149,10 @@ pub(crate) fn kept_by(fold: usize) -> Vec<Item> {
     keys.iter().filter_map(|key| Item::of(key)).chain(of_untested).collect()
 }
 
-/// The pages, with the rows of what is `open` under what opens them. `hidden`: an option has no row as the others stand.
+/// The pages, with the rows of what is `open` under what opens them. `hidden`: an option has no row as the others stand. What this engine has nothing
+/// for has none either: a row nobody can change says nothing.
 pub(crate) fn tabs(open: &BTreeSet<usize>, hidden: impl Fn(usize) -> bool) -> Vec<Tab> {
-    let shown = |item: &Item| !matches!(item, Item::Opt(o) if hidden(*o));
+    let shown = |item: &Item| item.is_there() && !matches!(item, Item::Opt(o) if hidden(*o));
     let mut tabs: Vec<Tab> = Vec::with_capacity(LAYOUT.len() + 1);
     for (name, sections) in LAYOUT {
         let of = |(title, keys): &(&'static str, &[&str])| {

@@ -379,8 +379,7 @@ impl Menu {
             // (The screen's refreshes a frame lasts count only while the frame rate has no limit of the game's.)
             "sync_interval" => self.value("frame_rate") != Some(0.0),
             "sharp_at_speed" => !self.engine.large_card(),
-            // (What this engine has nothing for: a row nobody can change says nothing.)
-            key => matches!(does::of_option(key), Does::Nothing),
+            _ => false,
         })
     }
 
