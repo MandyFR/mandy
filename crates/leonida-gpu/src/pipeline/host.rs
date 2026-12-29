@@ -5,12 +5,13 @@
 //! user data, root views for the title's root views, static samplers for
 //! the immediate samplers, and directly indexed heaps.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 
 use leonida_shader::emit::hpairs::Primitive;
-use leonida_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
+use leonida_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, StaticSampler, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -1098,24 +1099,9 @@ impl HostPipeline {
             {
                 stage.promoted = Some(promoted_params(promoted, visibility, &mut params, &mut range_lists));
             }
-            places.extend(super::samplers::places(&host.device, &t.static_samplers));
-            for (n, s) in t.static_samplers.iter().enumerate() {
-                samplers.push(D3D12_STATIC_SAMPLER_DESC {
-                    Filter: D3D12_FILTER(s.filter as i32),
-                    AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
-                    AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
-                    AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
-                    MipLODBias: s.mip_lod_bias,
-                    MaxAnisotropy: s.max_anisotropy,
-                    ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
-                    BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
-                    MinLOD: s.min_lod,
-                    MaxLOD: s.max_lod,
-                    ShaderRegister: n as u32,
-                    RegisterSpace: SAMPLER_SPACE,
-                    ShaderVisibility: visibility,
-                });
-            }
+            let (given, described) = static_samplers(shader.stage, &t.static_samplers, visibility);
+            places.extend(super::samplers::places(&host.device, &given));
+            samplers.extend(described);
             bound.push(stage);
         }
         if bound.iter().any(|s| s.plan.table_lists) {
@@ -1796,6 +1782,33 @@ fn denied_stages(visible: &[D3D12_SHADER_VISIBILITY]) -> D3D12_ROOT_SIGNATURE_FL
     .into_iter()
     .filter(|(stage, _)| !visible.contains(stage))
     .fold(D3D12_ROOT_SIGNATURE_FLAG_NONE, |flags, (_, deny)| flags | deny)
+}
+
+/// The static samplers of a program, a `stage`, which has `own`: as they are to be
+/// (`super::samplers::given`), and as its root signature describes them.
+fn static_samplers<'a>(
+    stage: &str,
+    own: &'a [StaticSampler],
+    visibility: D3D12_SHADER_VISIBILITY,
+) -> (Cow<'a, [StaticSampler]>, Vec<D3D12_STATIC_SAMPLER_DESC>) {
+    let given = super::samplers::given(stage, own);
+    let described = given.iter().enumerate().map(|(n, s)| D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER(s.filter as i32),
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+        MipLODBias: s.mip_lod_bias,
+        MaxAnisotropy: s.max_anisotropy,
+        ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
+        BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
+        MinLOD: s.min_lod,
+        MaxLOD: s.max_lod,
+        ShaderRegister: n as u32,
+        RegisterSpace: SAMPLER_SPACE,
+        ShaderVisibility: visibility,
+    });
+    let described = described.collect();
+    (given, described)
 }
 
 // Leonida (this base): `pub(super)`, as Mandy's (`super::library`'s test makes one).

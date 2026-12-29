@@ -58,15 +58,34 @@ pub(crate) fn set_finer(on: bool) {
     FINER.store(on, Relaxed);
 }
 
+pub(crate) fn finer_asked() -> bool {
+    FINER.load(Relaxed)
+}
+
 /// `LEONIDA_NATIVE_ANISO`: 16 texels unless it says otherwise (0: as the engine wants it, which is one). `LEONIDA_NATIVE_ANISO_ALL=0`: only for the samplers that ask for
 /// several themselves. (The engine has the writing on trucks and the like read by others: seen from the side it was a smear with 16 texels, too.)
 fn finer() -> (u32, bool) {
     static SAID: OnceLock<(u32, bool)> = OnceLock::new();
     *SAID.get_or_init(|| {
         let var = |name| std::env::var(name).ok();
-        let texels = var("LEONIDA_NATIVE_ANISO").and_then(|v| v.trim().parse::<u32>().ok()).map_or(if FINER.load(Relaxed) { 16 } else { 0 }, |n| n.min(16));
+        let texels = var("LEONIDA_NATIVE_ANISO").and_then(|v| v.trim().parse::<u32>().ok()).map_or(if finer_asked() { 16 } else { 0 }, |n| n.min(16));
         (texels, var("LEONIDA_NATIVE_ANISO_ALL").is_none_or(|v| v.trim() != "0"))
     })
+}
+
+/// Whether the anisotropic samplers programs have of their own take 16 texels too ([`super::sampler_places::texels`]): where [`finer`] says 16, as only
+/// such ones have a place that lasts. `LEONIDA_NATIVE_STATIC_ANISO=0`: they stay as the engine has them. (origin: NOTICE.md)
+pub(super) fn programs_finer() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = in_programs(finer().0, |name| std::env::var(name).ok());
+        tracing::info!(on, "PC renderer: 16 texels for the anisotropic samplers in programs (LEONIDA_NATIVE_STATIC_ANISO)");
+        on
+    })
+}
+
+fn in_programs(texels: u32, var: impl Fn(&str) -> Option<String>) -> bool {
+    texels == 16 && var("LEONIDA_NATIVE_STATIC_ANISO").is_none_or(|v| v.trim() != "0")
 }
 
 /// What the player wants added to the level of every sampler of surfaces, the bits of it ([`leonida_native_game::settings::Target::MipBias`]).
@@ -212,6 +231,13 @@ mod tests {
         assert_eq!(of([1, 1, 2], 0, 4, (8, true)), (D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR, 1));
         assert_eq!(of([3, 3, 2], 2, 0, (8, true)), (D3D12_FILTER_MAXIMUM_ANISOTROPIC, 1));
         assert_eq!(of([3, 3, 0], 0, 0, (8, true)), (D3D12_FILTER_ANISOTROPIC, 1), "one level");
+    }
+
+    #[test]
+    fn the_samplers_in_programs_get_16_texels_with_the_engines_own() {
+        let says = |what: &'static str| move |name: &str| (name == "LEONIDA_NATIVE_STATIC_ANISO").then(|| what.to_owned());
+        assert!(in_programs(16, |_| None) && in_programs(16, says("1")) && !in_programs(16, says(" 0 ")));
+        assert!([0, 2, 8].iter().all(|&texels| !in_programs(texels, |_| None)), "as the engine has them, or without a place that lasts");
     }
 
     #[test]

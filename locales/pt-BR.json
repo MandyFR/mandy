@@ -792,7 +792,7 @@
         "recommend.why.tex_2": "Uma placa de 6 GB ou menos enche rápido: dois níveis abaixo mantêm as texturas na memória dela.",
         "setting.alpha_transmission.about": "Qualidade da luz através de superfícies finas (folhas, tecido).",
         "setting.alpha_transmission.label": "Luz em superfícies finas",
-        "setting.anisotropic_16.about": "Mantém ruas, pisos e paredes nítidos ao longe, por um pouco de tempo da placa de vídeo.",
+        "setting.anisotropic_16.about": "Mantém ruas, pisos e paredes nítidos ao longe, por um pouco de tempo da placa de vídeo. Vale por completo a partir do próximo início.",
         "setting.anisotropic_16.label": "Ruas e paredes nítidas ao longe (16x)",
         "setting.async_compute_enabled.about": "Deixa a placa fazer vários tipos de trabalho ao mesmo tempo.",
         "setting.async_compute_enabled.label": "Computação assíncrona",

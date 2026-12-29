@@ -441,6 +441,8 @@ pub(crate) fn use_caches(cfg: &leonida_core::Config, settings: &Path) -> Result<
     // Our replacement shaders (shader-replace beside the exe, or the folder LEONIDA_SHADER_REPLACE names; none with
     // LEONIDA_SHADER_REPLACE=0), before the title starts.
     leonida_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+    // The samplers in the shaders are part of the blobs' names too.
+    leonida_hle::settings::ask_aniso_16(settings);
     Ok(())
 }
 
@@ -495,11 +497,16 @@ pub(crate) fn precompile_for(title: &Path) {
 /// ([`precompile_title`]), as `run` takes it for that title's executable.
 pub(crate) fn pipelines_folder() -> Result<std::path::PathBuf> {
     let cfg = leonida_core::Config::load()?;
+    pipelines_dir(&cfg, &precompile_settings(&cfg))
+}
+
+/// The settings file of the precompile's title ([`precompile_title`]).
+pub(crate) fn precompile_settings(cfg: &leonida_core::Config) -> std::path::PathBuf {
     let title = precompile_title(
         std::env::var_os(PRECOMPILE_TITLE).as_deref(),
         cfg.game_dir.as_deref(),
     );
-    pipelines_folder_for(&cfg, &title)
+    settings_path(cfg, &title)
 }
 
 /// The folder compiled pipelines are kept in for the title in `title` (its

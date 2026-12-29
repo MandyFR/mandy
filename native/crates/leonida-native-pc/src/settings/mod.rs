@@ -330,12 +330,12 @@ pub fn load(path: PathBuf, mandys: &[(&'static str, &'static str)], turns_off: i
 }
 
 /// For the process that only compiles, before it opens the card: tells of the one option without which the card may not do there though it does in the
-/// game. Writes nothing.
+/// game, and of the one that the samplers in programs go by, which the pipelines' names have in them. Writes nothing.
 pub fn of_the_card(path: &Path, mandys: &[(&'static str, &'static str)]) {
     let text = read(path).ok().flatten().unwrap_or_default();
     let mut opts = options(path, &file::File::parse(&text));
     follow(&mut opts, mandys);
-    opts.iter().filter(|o| matches!(o.def.target, Target::NvapiCvv)).for_each(tell);
+    opts.iter().filter(|o| matches!(o.def.target, Target::NvapiCvv | Target::Anisotropic16)).for_each(tell);
 }
 
 /// What the player should know of the file.
@@ -1405,9 +1405,13 @@ mod tests {
             assert_eq!(crate::render::cvv::asked(), on, "{text}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         }
+        // (Nor would the game find what was compiled with other samplers in programs than its own.)
+        std::fs::write(&path, "anisotropic_16 = off\n").unwrap();
+        of_the_card(&path, &[]);
+        assert!(!crate::render::samplers::finer_asked());
         std::fs::remove_file(&path).unwrap();
         of_the_card(&path, &[]);
-        assert!(!path.exists() && !crate::render::cvv::asked());
+        assert!(!path.exists() && !crate::render::cvv::asked() && crate::render::samplers::finer_asked());
         std::fs::remove_dir(&folder).unwrap();
     }
 

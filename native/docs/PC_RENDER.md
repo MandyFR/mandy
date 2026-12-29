@@ -866,8 +866,8 @@ order it hears of them, and what it compiles has their places in that table in i
 whatever the places are then: the pipeline reads through other samplers, and neither an error nor the log says so. (Seen as few colours and
 blotches on faces: the table the last pass looks colours up in was read without mixing. The driver's own files do not have this mistake.)
 
-Hence `sampler_places.rs`: the 27 samplers of the game's 27,649 programs are named to the driver before anything else is made with the device, always in
-one order, and stay. **The list may only grow at its end.** A pipeline with a sampler that is not in it is not kept. And because somebody else may
+Hence `sampler_places.rs`: the 27 samplers of the game's 27,649 programs, and four more of ours (below), are named to the driver before anything else is
+made with the device, always in one order, and stay. **New ones may only go behind the last of ours (`WIDE`).** A pipeline with a sampler that is not in it is not kept. And because somebody else may
 have been first, an overlay or a mod, one program is kept with the others (`places.bin`) that reads through all 27 and has to read what it should;
 if it does not, the kept pipelines are left alone in this run, and the log says why. That takes 5 ms.
 
@@ -875,6 +875,12 @@ if it does not, the kept pipelines are left alone in this run, and the log says 
 driver frees their places with the last such pipeline. The places then came from whatever was compiled first, which is another pipeline in the game
 than in the step before play. The driver does see this there, and compiles again: about half of what was kept was of no use, and the first picture of the world
 took minutes. So on Wine the program that reads through all 27 is made with the device, too, and stays (`take`).
+
+Five of the 27 are anisotropic, with 2 to 8 samples: 276 pixel programs have such ones, and most of them read the ground and other surfaces through them. They
+get 16 in the root signature, as the engine's own samplers do (`samplers.rs`). (15 compute programs have some, too, and keep them: they name the level they read,
+where more samples change nothing.) The four that makes have places behind the 27, whether they are used or not, so the places
+before them and `places.bin` stay good; on Wine a second program reads through them. Pipelines with them have other names, and one more preparation
+compiles those. `LEONIDA_NATIVE_STATIC_ANISO=0`: as the game has them.
 
 ## Structures for rays
 
@@ -1392,6 +1398,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_SHADER_LANES=1`, `=0` | NVIDIA's cards under Windows: some mesh programs take several of the console's lanes in a thread (on; "Several lanes in a thread"). The first start with it makes `render.woven.pack` within seconds and compiles the pipelines of those programs; `0` is the way back, and finds the usual pipelines as they were |
 | `LEONIDA_NATIVE_HALF_PAIRS=1`, `=0` | NVIDIA's cards under Windows: 16-bit values go from mesh to pixel programs two to a dword (on; "16-bit values two to a dword"). The first start with it makes `render.packed.pack` and compiles the pipelines of those pairs; `0` is the way back, and finds the usual pipelines as they were |
 | `LEONIDA_NATIVE_ANISO=<0 to 16>`, `LEONIDA_NATIVE_ANISO_ALL=0` | samples for surfaces seen at a slant (16); only where the engine's sampler asks for several itself |
+| `LEONIDA_NATIVE_STATIC_ANISO=0` | the anisotropic samplers in programs (the ground and other surfaces) keep the engine's 2 to 8 samples instead of 16. They keep them too where `LEONIDA_NATIVE_ANISO` or the player's `anisotropic_16` says something else than 16 |
 | `LEONIDA_NATIVE_PRESENT_UNLOCKED=0` | the thread that shows generated pictures keeps the window's lock while it presents |
 | `LEONIDA_NATIVE_RENDER_PICTURES_BESIDE=<0\|1>` | generated pictures are made on the engine's queue (`0`) or beside its next frame (`1`); by itself beside it on cards with more than 10 GiB |
 | `LEONIDA_NATIVE_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 5 s |

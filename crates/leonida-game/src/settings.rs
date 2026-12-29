@@ -1523,7 +1523,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "anisotropic_16",
         page: Page::Picture,
         label: "16x anisotropic filtering",
-        about: "Keeps roads, floors and walls sharp far away and at a low angle, for a little of the card's time. On by default.",
+        about: "Keeps roads, floors and walls sharp far away and at a low angle, for a little of the card's time. On by default. Takes full effect at the next start.",
         target: Target::Anisotropic16,
         choices: SWITCH,
         when: When::Now,

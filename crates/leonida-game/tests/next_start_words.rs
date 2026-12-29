@@ -30,9 +30,9 @@ const WORDS: &[(&str, &[&str])] = &[
     ("zh-TW", &["下次啟動"]),
 ];
 
-/// Settings taken in play of which a part waits all the same, and says so: some of the trainer's actions, and one of the
-/// frame generators.
-const PARTLY: &[&str] = &["trainer", "frame_generator"];
+/// Settings taken in play of which a part waits all the same, and says so: some of the trainer's actions, one of the
+/// frame generators, and the samplers inside the title's shaders.
+const PARTLY: &[&str] = &["trainer", "frame_generator", "anisotropic_16"];
 
 /// The value of `key` in a file of texts, one to a line.
 fn text<'a>(all: &'a str, key: &str) -> Option<&'a str> {

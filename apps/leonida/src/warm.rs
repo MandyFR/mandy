@@ -576,9 +576,8 @@ pub fn run(
     crate::recipes::before_warm(&dir, shaders, known::learn_on(), leonida_hle::pipeline_tags::current())?;
     // Leonida (this base): the translations are in the cache's `shaders` folder, which the pipelines folder is not
     // always beside (`LEONIDA_PIPELINE_CACHE_DIR`, the title's `pipeline_cache_dir`).
-    leonida_hle::known_pipelines::use_translations(leonida_core::Config::load()?.cache_subdir("shaders")?);
     // Leonida (this base): the pipelines folder too, which this device's blobs folder is in (`blobs_kept` below).
-    known::use_library(dir.clone());
+    store_set_up(&dir)?;
     let fingerprint = known::fingerprint();
     // Leonida (this base): the marks below are not trusted without blobs in this device's blobs folder (the folder
     // deleted): every pipeline is looked at again. A precompile interrupted before its store keeps them: the next
@@ -1657,13 +1656,14 @@ fn failed_line(fingerprint: &str, why: &str) -> Option<String> {
     (!known::interrupted(why)).then(|| format!("{fingerprint} {why}"))
 }
 
-/// The store process's set-up ([`store_these`]): as the game has them, before the host device is made, the
-/// pipeline cache, and beside it the list the static samplers' places follow.
+/// The set-up of each of the precompile's processes: as the game has them (`run::use_caches`), before the host device
+/// is made, the pipeline cache, the translations and the option the samplers in the shaders go by.
 /// (Leonida, this base: in a function of its own, which the identity tests run as the store does.)
 pub(crate) fn store_set_up(dir: &Path) -> Result<()> {
     let cfg = leonida_core::Config::load()?;
     known::use_library(dir.to_path_buf());
     leonida_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
+    leonida_hle::settings::ask_aniso_16(&crate::run::precompile_settings(&cfg));
     Ok(())
 }
 
@@ -3011,13 +3011,11 @@ fn make(dir: &Path, these: &str) -> Result<()> {
 /// [`make`], on the thread with the larger stack.
 fn make_here(dir: &Path, these: &str) -> Result<()> {
     let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
-    let cfg = leonida_core::Config::load()?;
     // Each pipeline made here keeps its blob at once, as the game looks it up (the pipeline cache in use, the
     // static samplers in the game's places), as the other ports keep one blob per pipeline they make: the
     // precompile's work no longer waits for a second pass that makes every pipeline again for its blob. The store
     // after the processes passes over those with a blob and writes the lists.
-    known::use_library(dir.to_path_buf());
-    leonida_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
+    store_set_up(dir)?;
     let mut out = std::io::stdout();
     known::make(dir, &these, |n, came| {
         let told = match came {
