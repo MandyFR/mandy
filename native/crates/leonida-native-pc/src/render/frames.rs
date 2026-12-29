@@ -30,15 +30,16 @@ pub(crate) fn most() -> Option<u32> {
         return Some(super::idle::RATE);
     }
     let asked = Some(MOST.load(Relaxed)).filter(|&n| n > 0);
-    match for_screen() {
-        Some(few) => Some(asked.map_or(few, |n| n.min(few))),
-        None => asked,
-    }
+    [asked, for_screen(), for_all()].into_iter().flatten().min()
 }
 
 /// How many pictures the window's screen shows a second; nought: not known.
 static SCREEN: AtomicU32 = AtomicU32::new(0);
 static UNDER_SCREEN: AtomicBool = AtomicBool::new(false);
+/// The most finished frames a second (`total_frame_rate`); nought: any.
+static ALL: AtomicU32 = AtomicU32::new(0);
+/// ... just under what the screen shows.
+const AUTO: u32 = 1;
 
 /// The window is on a screen that shows so many a second. (Windows says 0 or 1 where it does not know.)
 pub(crate) fn screen_shows(hertz: u32) {
@@ -50,16 +51,33 @@ pub(crate) fn keep_under_screen(on: bool) {
     UNDER_SCREEN.store(on, Relaxed);
 }
 
+/// At most so many finished frames a second, generated ones too; nought: any, 1: just under what the screen shows.
+pub(crate) fn limit_all(most: u32) {
+    ALL.store(most, Relaxed);
+}
+
+/// The most of the engine's frames a second when `all` are to be shown with `made` more to each. (As [`under`]: never fewer than 30, unless fewer are asked for.)
+fn share(all: u32, made: u32) -> u32 {
+    (all / (made + 1)).max(LEAST.min(all))
+}
+
+/// That for the limit the player set on all of them.
+fn for_all() -> Option<u32> {
+    Some(ALL.load(Relaxed)).filter(|&all| all > AUTO).map(|all| share(all, super::generate::to_a_frame()))
+}
+
+/// Fewer than that nobody wants to play with.
+const LEAST: u32 = 30;
+
 /// The most of the engine's frames a second that a screen of `hertz` shows with `made` more to each: with a little to spare, for one that follows
-/// the frames tears at its own rate (116 for 120 and 138 for 144, as `frame_rate` has them). Fewer than 30 nobody wants to play with.
+/// the frames tears at its own rate (116 for 120 and 138 for 144, as `frame_rate` has them). Never fewer than [`LEAST`].
 fn under(hertz: u32, made: u32) -> u32 {
-    const LEAST: u32 = 30;
     ((hertz - hertz.saturating_mul(hertz).div_ceil(3600).min(hertz)) / (made + 1)).max(LEAST)
 }
 
 /// That for this screen now, if the player wants it.
 fn for_screen() -> Option<u32> {
-    let hertz = Some(SCREEN.load(Relaxed)).filter(|&hertz| hertz > 0 && UNDER_SCREEN.load(Relaxed))?;
+    let hertz = Some(SCREEN.load(Relaxed)).filter(|&hertz| hertz > 0 && (UNDER_SCREEN.load(Relaxed) || ALL.load(Relaxed) == AUTO))?;
     Some(under(hertz, super::generate::to_a_frame()))
 }
 
@@ -69,6 +87,21 @@ pub(crate) fn screen_holds() -> bool {
         0 => true,
         asked => few < asked,
     })
+}
+
+/// For the menu's row of the limit on all; none without one.
+pub(crate) fn all_status() -> Option<String> {
+    let made = super::generate::to_a_frame();
+    match ALL.load(Relaxed) {
+        0 => None,
+        AUTO => Some(screen_status()),
+        all => {
+            let few = share(all, made);
+            let shown = few * (made + 1);
+            let too_many = if shown > all { ": more than the cap, so choose a lower frame generation" } else { "" };
+            Some(if made == 0 { format!("At most {few} frames a second") } else { format!("At most {few} real frames a second, {shown} with frame generation{too_many}") })
+        }
+    }
 }
 
 /// For the menu's row.
@@ -468,6 +501,28 @@ mod tests {
         assert_eq!((most(), screen_holds()), (Some(40), false));
         keep_under_screen(false);
         limit(None);
+        // A limit on all of them, and the one just under the screen's rate.
+        assert_eq!(all_status(), None);
+        limit_all(120);
+        assert_eq!((most(), all_status().as_deref()), (Some(120), Some("At most 120 frames a second")));
+        limit(Some(60));
+        assert_eq!(most(), Some(60));
+        limit(None);
+        screen_shows(144);
+        assert_eq!((most(), screen_holds()), (Some(120), false));
+        limit_all(AUTO);
+        assert_eq!((most(), screen_holds()), (Some(138), true));
+        limit_all(0);
+        screen_shows(1);
+        assert_eq!(most(), None);
+    }
+
+    #[test]
+    fn a_limit_on_all_frames_counts_the_generated_ones() {
+        assert_eq!([0, 1, 2, 3].map(|made| share(120, made)), [120, 60, 40, 30]);
+        assert_eq!((share(100, 2), share(138, 1), share(240, 5)), (33, 69, 40));
+        // Never under 30 real ones, unless the player asks for fewer in all.
+        assert_eq!((share(60, 3), share(20, 0), share(20, 1)), (30, 20, 20));
     }
 
     #[test]
