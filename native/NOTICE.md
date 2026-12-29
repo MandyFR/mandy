@@ -1638,3 +1638,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/render/reflex.rs` and `../crates/leonida-gpu/src/reflex.rs` (`WITHIN`)
 
 - After larp-more-better (`e5404eb4`, request 882 by Erfan-XRay, GPL-3.0-or-later).
+
+`pack/crates/leonida-native-shader/src/emit/by_hash/code.rs` and `../crates/leonida-shader/src/emit/by_hash/code.rs` (the culling of far trees)
+
+- After larp-more-better (`53f70cb`, request 571 by manupa14, GPL-3.0-or-later).

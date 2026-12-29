@@ -351,7 +351,7 @@ const WHOLE_WAVES: [u64; 20] = [
 /// a whole pack was held against the one before it, and nothing else had changed. `|_| true` for one that changes them all, or where nobody looked.
 const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     (4, |h| emit::fences_its_group(h) || emit::halves_meet(h) || emit::draws_cables(h) || WAITS.contains(&h) || SKIN.contains(&h)),
-    (5, |h| emit::has_thirds(h) || h == PANES || WHOLE_WAVES.contains(&h)),
+    (5, |h| emit::has_thirds(h) || emit::halves_meet(h) || h == PANES || WHOLE_WAVES.contains(&h)),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
