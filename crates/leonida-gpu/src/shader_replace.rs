@@ -847,7 +847,8 @@ const FACE_RIG: u64 = 0x0aa7_9340_9479_4dbf;
 /// - `577248728544d74b`, the volumetric fog and cloud upsample and composite: so in that port too.
 /// - `117143a278e9a631`, the screen space bent cones of the ambient light (ScreenSpaceBentConesCheckerboard):
 ///   on a Radeon RX 6650 XT it took the ambient light in the shade down to black, and leaving out
-///   this one replacement of 141 brought it back. What in it a Radeon does otherwise is not known yet.
+///   this one replacement of 141 brought it back. The sign of a slice's tilt was the likely cause (another port found it on an
+///   RX 6800, and it is written otherwise now); to be seen on a Radeon before it runs there again.
 const NVIDIA_ONLY: [u64; 2] = [0x5772_4872_8544_d74b, 0x1171_43a2_78e9_a631];
 
 /// The sun's shadows, tile by tile (`CS_ShadowRenderTiledCascades`). Its replacement was written for NVIDIA's compiler,

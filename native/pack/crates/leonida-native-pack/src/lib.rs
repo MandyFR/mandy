@@ -324,7 +324,7 @@ const GRID: u64 = 0x5ad3_a82b_1c3c_c63a;
 
 /// Whether the converter makes program `hash` otherwise than for the pack of the version before.
 fn anew(hash: u64) -> bool {
-    COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || hash == GRID
+    COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || hash == GRID || emit::fences_its_group(hash)
 }
 
 /// Runs `f` with the rules for program `hash` alone.

@@ -172,6 +172,8 @@ fn advise() {
 /// Before the card, the sound and the system: the rows as the environment has them, else as they are by themselves. The title's program is at `base`.
 pub(crate) fn begins(base: usize, bytes: usize) {
     let _ = TITLE.set((base, bytes));
+    // (The one check that is always stepped over has to be known by its place.)
+    leonida_native_loader::step_over_checks(base, bytes, false);
     for row in ROWS {
         let (Some(var), Does::Now(values)) = (row.var, row.does) else { continue };
         let asked = std::env::var(var).ok();

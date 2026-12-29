@@ -365,6 +365,18 @@ const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
 /// (`lower`, `point_rounds`). Why: with the entries.
 const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
 
+/// Programs that write a value to group memory under a branch and read it where the lanes have
+/// come together again, with nothing between the two: on the console the wave does one after the
+/// other, but a driver may read first. On every card a fence of the group's memory goes ahead of
+/// each access, as it does for every program of an Intel card ([`super::lds_fence`]); no thread
+/// waits.
+pub(super) const GROUP_FENCES: &[u64] = include!("by_hash/group_fences.rs");
+
+/// Whether program `h` is one of [`GROUP_FENCES`].
+pub fn fences_its_group(h: u64) -> bool {
+    GROUP_FENCES.contains(&h)
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -396,6 +408,8 @@ pub(super) struct Lowering {
     pub uint_buffer: Option<(u8, u32)>,
     /// [`UNCOUNTED`].
     pub uncounted: Option<Uncounted>,
+    /// [`GROUP_FENCES`].
+    pub group_fence: bool,
 }
 
 /// A loop that leaves out what is past a fixed count, made to take it all. (From an earlier port, origin: NOTICE.md.)
@@ -425,7 +439,7 @@ pub(super) fn lowering(c: &Container) -> Lowering {
     lowering_of(hash(c))
 }
 
-fn lowering_of(h: u64) -> Lowering {
+pub(super) fn lowering_of(h: u64) -> Lowering {
     Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
@@ -443,6 +457,7 @@ fn lowering_of(h: u64) -> Lowering {
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
         uncounted: UNCOUNTED.iter().find(|e| e.0 == h).map(|e| e.1),
+        group_fence: fences_its_group(h),
     }
 }
 
@@ -471,6 +486,7 @@ thread_local! {
             rounded_points: false,
             uint_buffer: None,
             uncounted: None,
+            group_fence: false,
         }) };
 }
 
@@ -738,7 +754,7 @@ fn rules_digest_with_scoped(
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, cube_array_sample, rounded_points, uint_buffer, own_part, uncounted,
+            bounded_scalar_reads, cube_array_sample, rounded_points, uint_buffer, own_part, uncounted, group_fence,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -779,6 +795,9 @@ fn rules_digest_with_scoped(
                 f.usize(at);
                 f.bool(is);
             });
+        }
+        if group_fence {
+            f.u64(28);
         }
         any = true;
     }

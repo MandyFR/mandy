@@ -1516,3 +1516,9 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 `../crates/leonida-loader/src/title_faults.rs` (`slot`, `names`)
 
 - After KittenSX 0.0.12 (`500e8fb`, `known_faults.rs`, GPL-3.0-or-later).
+
+`crates/leonida-native-loader/src/crash.rs` (`SLOW_FRAMES`), `crates/leonida-native-pc/src/render/card.rs` (`no_stock`)
+and, for the usual engine, `../crates/leonida-gpu/src/driverthreads.rs` (`one_by_one`), `../shaders/replace/gather_classified.hlsli` (the shadow of the
+clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
+
+- After Tequila 0.8.2 (`dc9231d5`, GPL-3.0-or-later).
