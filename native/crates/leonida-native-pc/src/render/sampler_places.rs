@@ -89,9 +89,21 @@ pub(super) fn texels(s: &StaticSampler, wide: bool) -> u32 {
     if wide { raised(words(s))[5] } else { s.max_anisotropy }
 }
 
+/// The programs whose plain sampler that goes round gets 16 texels as well; a preparation goes by them. The one that draws the water's surface reads nine
+/// textures through it with derivatives. The ripples of far water are fine with it and a smear without (seen on an RTX 3090); that the foam is among them is
+/// taken from its name and its reads. (What it reads at a level it names is the same through either.) (origin: NOTICE.md)
+pub(super) const PLAIN_TOO: [u64; 1] = [0x87e1_b24c_2ba5_f304];
+
+/// The samplers of program `hash`, `wide` as for [`texels`].
+pub(super) fn of_program(hash: u64, samplers: &mut [StaticSampler], wide: bool) {
+    if wide && PLAIN_TOO.contains(&hash) {
+        samplers.iter_mut().filter(|s| words(s) == ORDER[1]).for_each(|s| (s.filter, s.max_anisotropy) = (0x55, 16));
+    }
+}
+
 /// Whether each of these has its place in every run, also with more [`texels`]. What has another one is of no use on disk.
 pub(super) fn lasting(samplers: &[StaticSampler]) -> bool {
-    samplers.iter().all(|s| ORDER.contains(&words(s)))
+    samplers.iter().map(words).all(|w| ORDER.contains(&w) || WIDE.contains(&w))
 }
 
 /// A root signature with these samplers, a texture (`t0`, in a table) and a buffer to write (`u0`). (`number`: with another one it is another
@@ -181,9 +193,9 @@ fn on_wine() -> [[Words; 27]; 2] {
     [ORDER, ORDER.map(raised)]
 }
 
-/// What of all this a preparation goes by: the ones with 16 texels.
+/// What of all this a preparation goes by: the ones with 16 texels, and [`PLAIN_TOO`].
 pub(super) fn mark() -> Vec<u8> {
-    WIDE.iter().flatten().flat_map(|w| w.to_le_bytes()).collect()
+    WIDE.iter().flatten().flat_map(|w| w.to_le_bytes()).chain(PLAIN_TOO.into_iter().flat_map(u64::to_le_bytes)).collect()
 }
 
 /// The program that reads through every sampler of the list (`samplers`: [`ORDER`], or that with 16 texels where they can be), with what the driver made
@@ -416,11 +428,30 @@ mod tests {
         assert_eq!(heard, all, "on Wine by what the programs read through");
     }
 
-    /// Prepared with other samplers of 16 texels is not prepared.
+    /// Prepared with other samplers of 16 texels, or for other programs, is not prepared.
     #[test]
-    fn the_mark_has_the_samplers_with_16_texels() {
+    fn the_mark_has_the_samplers_with_16_texels_and_the_programs() {
         let words: Vec<u8> = WIDE.iter().flatten().flat_map(|w| w.to_le_bytes()).collect();
-        assert_eq!(mark(), words);
+        assert_eq!(mark(), [words, PLAIN_TOO.map(u64::to_le_bytes).concat()].concat());
+    }
+
+    /// The water's program reads through the plain sampler that goes round. With 16 texels that is one of [`WIDE`].
+    #[test]
+    fn the_waters_plain_sampler_gets_16_texels_too() {
+        let of = |place: usize| {
+            let [filter, u, v, w, bias, max_anisotropy, comparison, border, min, max] = ORDER[place];
+            let [lod_bias, min_lod, max_lod] = [bias, min, max].map(f32::from_bits);
+            StaticSampler { filter, address: [u, v, w], lod_bias, max_anisotropy, comparison, border, min_lod, max_lod }
+        };
+        let read = |hash, wide| {
+            let mut samplers = [0, 1, 2].map(of);
+            of_program(hash, &mut samplers, wide);
+            assert!(lasting(&samplers), "each has its place");
+            samplers.map(|s| words(&s))
+        };
+        let usual = [ORDER[0], ORDER[1], ORDER[2]];
+        assert_eq!(read(PLAIN_TOO[0], true), [ORDER[0], WIDE[0], ORDER[2]]);
+        assert_eq!([read(PLAIN_TOO[0], false), read(7, true)], [usual; 2], "turned off, or another program");
     }
 
     /// On Wine they get their places by a pipeline that reads through them (`take`).
@@ -436,14 +467,14 @@ mod tests {
     #[ignore = "needs a pack (`LEONIDA_NATIVE_TEST_PACK`)"]
     fn the_games_programs_have_no_other_samplers() {
         let pack = Pack::open(&real()).unwrap();
-        let mut each = [0; ORDER.len()];
+        let mut each = [0; ORDER.len() + WIDE.len()];
         let mut others = std::collections::BTreeMap::<Words, u32>::new();
         let mut programs = 0;
         for (hash, stage) in pack.programs() {
             let Some(found) = pack.find(hash, stage) else { continue };
             programs += 1;
             for w in found.bindings.static_samplers.iter().map(words) {
-                match ORDER.iter().position(|o| *o == w) {
+                match ORDER.iter().chain(&WIDE).position(|o| *o == w) {
                     Some(place) => each[place] += 1,
                     None => *others.entry(w).or_default() += 1,
                 }

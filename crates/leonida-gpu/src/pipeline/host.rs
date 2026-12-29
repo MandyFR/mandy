@@ -1099,7 +1099,7 @@ impl HostPipeline {
             {
                 stage.promoted = Some(promoted_params(promoted, visibility, &mut params, &mut range_lists));
             }
-            let (given, described) = static_samplers(shader.stage, &t.static_samplers, visibility);
+            let (given, described) = static_samplers(&shader.hash, shader.stage, &t.static_samplers, visibility);
             places.extend(super::samplers::places(&host.device, &given));
             samplers.extend(described);
             bound.push(stage);
@@ -1784,14 +1784,15 @@ fn denied_stages(visible: &[D3D12_SHADER_VISIBILITY]) -> D3D12_ROOT_SIGNATURE_FL
     .fold(D3D12_ROOT_SIGNATURE_FLAG_NONE, |flags, (_, deny)| flags | deny)
 }
 
-/// The static samplers of a program, a `stage`, which has `own`: as they are to be
+/// The static samplers of program `hash`, a `stage`, which has `own`: as they are to be
 /// (`super::samplers::given`), and as its root signature describes them.
 fn static_samplers<'a>(
+    hash: &str,
     stage: &str,
     own: &'a [StaticSampler],
     visibility: D3D12_SHADER_VISIBILITY,
 ) -> (Cow<'a, [StaticSampler]>, Vec<D3D12_STATIC_SAMPLER_DESC>) {
-    let given = super::samplers::given(stage, own);
+    let given = super::samplers::given(hash, stage, own);
     let described = given.iter().enumerate().map(|(n, s)| D3D12_STATIC_SAMPLER_DESC {
         Filter: D3D12_FILTER(s.filter as i32),
         AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),

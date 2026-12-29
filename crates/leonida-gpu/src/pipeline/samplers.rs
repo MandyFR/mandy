@@ -160,19 +160,32 @@ pub(crate) fn claimed() -> bool {
     MADE.get().is_some_and(|made| !made.lock().unwrap_or_else(|e| e.into_inner()).claims.is_empty())
 }
 
-/// The static samplers of a program as its root signature has them: the
+/// The static samplers of program `hash` as its root signature has them: the
 /// anisotropic ones at 16 to 1 like those the title makes, unless that is
 /// off (`crate::sampler::aniso_16_in_shaders`). (origin: docs/credits.md)
-pub(crate) fn given<'a>(stage: &str, samplers: &'a [StaticSampler]) -> Cow<'a, [StaticSampler]> {
-    at_16(stage, samplers, crate::sampler::aniso_16_in_shaders())
+pub(crate) fn given<'a>(hash: &str, stage: &str, samplers: &'a [StaticSampler]) -> Cow<'a, [StaticSampler]> {
+    at_16(hash, stage, samplers, crate::sampler::aniso_16_in_shaders())
 }
+
+/// The programs whose plain sampler that wraps goes to 16 to 1 as well. Part
+/// of what the names say (`super::precompile::naming`).
+/// `PS_ResolveWaterSurface` reads nine textures through it with derivatives.
+/// The ripples of far water are fine with it and a smear without (seen on an
+/// RTX 3090 in the native version); that the foam is among them is taken from
+/// its name and reads.
+/// (What it reads at a level it names is the same through either.)
+/// (origin: docs/credits.md)
+pub(super) const PLAIN_TOO: [&str; 1] = ["87e1b24c2ba5f304"];
 
 /// One whose 16 to 1 is not in [`TITLE`] keeps its ratio: it would have no
 /// place that lasts. So do those of compute programs: they read through them
 /// at a level they name, where the ratio changes nothing, and some are the
 /// longest of all to compile.
-fn at_16<'a>(stage: &str, samplers: &'a [StaticSampler], on: bool) -> Cow<'a, [StaticSampler]> {
+fn at_16<'a>(hash: &str, stage: &str, samplers: &'a [StaticSampler], on: bool) -> Cow<'a, [StaticSampler]> {
     let raised = |s: &StaticSampler| {
+        if words(s) == TITLE[1] && PLAIN_TOO.contains(&hash) {
+            return StaticSampler { filter: 0x55, max_anisotropy: 16, ..*s };
+        }
         let finer = StaticSampler { max_anisotropy: 16, ..*s };
         if s.max_anisotropy > 1 && TITLE.contains(&words(&finer)) { finer } else { *s }
     };
@@ -180,9 +193,10 @@ fn at_16<'a>(stage: &str, samplers: &'a [StaticSampler], on: bool) -> Cow<'a, [S
 }
 
 /// What [`given`] changes, in what says which names a list was made with
-/// (`super::precompile::naming`): the samplers raised to.
+/// (`super::precompile::naming`): the samplers raised to, and [`PLAIN_TOO`].
 pub(super) fn mark() -> Vec<u8> {
-    TITLE[25..].iter().flatten().flat_map(|w| w.to_le_bytes()).collect()
+    let finer = TITLE[25..].iter().flatten().flat_map(|w| w.to_le_bytes());
+    finer.chain(PLAIN_TOO.concat().into_bytes()).collect()
 }
 
 /// What the name of a blob takes besides its root signature: the places of
@@ -411,11 +425,13 @@ mod tests {
         assert_eq!(refused.unwrap_err().0, TITLE[26]);
     }
 
-    /// A list made with other samplers at 16 to 1 is gone over again.
+    /// A list made with other samplers at 16 to 1, or for other programs, is gone over again.
     #[test]
-    fn the_mark_has_the_samplers_at_16() {
+    fn the_mark_has_the_samplers_at_16_and_the_programs() {
         let words: Vec<u8> = TITLE[25..].iter().flatten().flat_map(|w| w.to_le_bytes()).collect();
-        assert!(words.len() == 160 && mark().windows(160).any(|m| m == words));
+        let mark = mark();
+        assert!(words.len() == 160 && mark.windows(160).any(|m| m == words));
+        assert!(mark.ends_with(PLAIN_TOO.concat().as_bytes()));
     }
 
     /// The shaders' anisotropic samplers at 16 to 1 are listed behind the title's own, so each has a place in every run
@@ -425,9 +441,9 @@ mod tests {
         let mut raised = Vec::new();
         for w in &TITLE[..25] {
             let own = [sampler(w)];
-            assert_eq!(*at_16("pixel", &own, false), own, "turned off: as the title has it");
-            let now = words(&at_16("pixel", &own, true)[0]);
-            assert_eq!(*at_16("compute", &own, true), own, "read at a level of its own alone");
+            assert_eq!(*at_16("", "pixel", &own, false), own, "turned off: as the title has it");
+            let now = words(&at_16("", "pixel", &own, true)[0]);
+            assert_eq!(*at_16("", "compute", &own, true), own, "read at a level of its own alone");
             if w[0] == 0x55 {
                 assert_eq!((now[5], &now[..5], &now[6..]), (16, &w[..5], &w[6..]));
                 raised.push(now);
@@ -440,7 +456,17 @@ mod tests {
         assert_eq!(raised, TITLE[25..], "two of them are one at 16 to 1");
         // One that would have no place in every run keeps its ratio.
         let other = StaticSampler { max_lod: 11.0, ..sampler(&TITLE[10]) };
-        assert_eq!(*at_16("pixel", &[other], true), [other]);
+        assert_eq!(*at_16("", "pixel", &[other], true), [other]);
+    }
+
+    /// The water's program reads through the plain sampler that wraps. At 16 to 1 that is one of the list.
+    #[test]
+    fn the_water_s_plain_sampler_goes_to_16_too() {
+        let own = [0, 1, 2].map(|place: usize| sampler(&TITLE[place]));
+        let at = |hash: &str, on: bool| at_16(hash, "pixel", &own, on).iter().map(|s| TITLE.iter().position(|t| *t == words(s))).collect::<Vec<_>>();
+        assert_eq!(at(PLAIN_TOO[0], true), [Some(0), Some(25), Some(2)], "those that clamp or mix nothing stay");
+        assert_eq!(at(PLAIN_TOO[0], false), [Some(0), Some(1), Some(2)], "turned off");
+        assert_eq!(at("0123456789abcdef", true), [Some(0), Some(1), Some(2)], "another program");
     }
 
     /// A blob written by leonida 1.2.2 to 1.2.6-rc.1 was named by

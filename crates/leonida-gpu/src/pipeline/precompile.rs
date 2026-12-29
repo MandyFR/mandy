@@ -137,7 +137,7 @@ fn sources() -> &'static str {
 /// 1, and the one of 2.2.1 it is taken for: but for what [`naming`] says of these two, both name every blob alike, and
 /// nobody's list is to be gone over again. A later change of one of the files gives a hash that is not here, and
 /// `the_naming_files_hash_is_settled` fails until somebody says whether the names changed with it.
-const AS_BEFORE: (&str, &str) = ("b47c50785430", "1a95a0b46c99");
+const AS_BEFORE: (&str, &str) = ("a23e116ac614", "1a95a0b46c99");
 
 fn as_before(hash: String) -> String {
     if hash == AS_BEFORE.0 { AS_BEFORE.1.to_owned() } else { hash }
@@ -387,7 +387,7 @@ mod tests {
         for (i, name) in aniso.iter().enumerate() {
             assert!(name.len() == 12 && ![&*now, &places, &raster].contains(&&**name) && !aniso[..i].contains(name), "{i}: {name}");
         }
-        // With other samplers it is another again (`super::samplers::mark`).
+        // With other samplers or one program more it is another again (`super::samplers::mark`).
         assert_ne!(aniso[0], naming_with(&now, false, false, Some(b"another".to_vec())));
     }
 }

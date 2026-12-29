@@ -880,7 +880,9 @@ Five of the 27 are anisotropic, with 2 to 8 samples: 276 pixel programs have suc
 get 16 in the root signature, as the engine's own samplers do (`samplers.rs`). (15 compute programs have some, too, and keep them: they name the level they read,
 where more samples change nothing.) The four that makes have places behind the 27, whether they are used or not, so the places
 before them and `places.bin` stay good; on Wine a second program reads through them. Pipelines with them have other names, and one more preparation
-compiles those. `LEONIDA_NATIVE_STATIC_ANISO=0`: as the game has them.
+compiles those. The program that draws the water's surface (`87e1b24c2ba5f304`) reads nine textures through the plain sampler that goes round, and gets
+16 for that one too: the ripples of far water are fine with it and a smear without (seen on an RTX 3090). That the foam is among the nine is taken from its
+name and its reads. `LEONIDA_NATIVE_STATIC_ANISO=0`: as the game has them.
 
 ## Structures for rays
 
