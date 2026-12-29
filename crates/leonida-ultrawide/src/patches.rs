@@ -45,6 +45,10 @@ const CAMERA_ASPECT_CALLS: [usize; 5] =
     [0x417_AB11, 0x419_3A69, 0x418_AAC9, 0x417_98AA, 0x416_3225];
 const STUB: usize = 0x5F4_09EE;
 const FOV_ASPECT_DISP: usize = 0x416_3244;
+/// The call by which a camera's angle is scaled by the entry of [`ASPECTS`] nearest to the picture's shape, and not by
+/// the shape itself. For 32:9 the title takes 16:9 there: the angle came out twice as wide, and at 21:9 1.6 to 2.9%
+/// too wide. Without the call the shape stays what it is, divided by itself: the angle is the title's own.
+const NEAREST_SHAPE_CALL: Place = (0x416_323B, Code::new(5, 0x65dd_af33_d43c_d67a));
 
 fn f32b(v: f64) -> [u8; 4] {
     (v as f32).to_le_bytes()
@@ -371,6 +375,11 @@ fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), take: Take) -> List {
         FOV_ASPECT_DISP,
         rel(0x615A1C0, FOV_ASPECT_DISP + 4).to_vec(),
         rel(entry, FOV_ASPECT_DISP + 4).to_vec(),
+    ));
+    p.push((
+        NEAREST_SHAPE_CALL.0,
+        taken(take, NEAREST_SHAPE_CALL)?,
+        hex("0f1f440000"),
     ));
     Ok(p)
 }
