@@ -94,6 +94,13 @@ pub(super) struct Memory {
 
 impl Memory {
     pub(super) fn now() -> Option<Memory> {
+        let now = Memory::asked();
+        #[cfg(test)]
+        let now = now.map(tests::as_told);
+        now
+    }
+
+    fn asked() -> Option<Memory> {
         let mut own = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
         // SAFETY: questions about this process and the system; both structures say how large they are.
         unsafe {
@@ -247,8 +254,16 @@ pub(super) fn watch(too_much: impl Fn(&Memory) -> bool + Send + 'static) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// With this a process of the tests finds its PC nearly full as often as [`watch`] looks, and at no other time.
+    pub(in crate::render) const FULL: &str = "LEONIDA_NATIVE_TEST_FULL";
+
+    pub(super) fn as_told(now: Memory) -> Memory {
+        let watches = std::thread::current().name() == Some("pc-memory");
+        if watches && std::env::var_os(FULL).is_some_and(|v| !v.is_empty()) { Memory { free: 0, ..now } } else { now }
+    }
 
     #[test]
     fn it_ends_only_where_it_fills_the_pc_itself() {

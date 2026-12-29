@@ -581,6 +581,8 @@ impl Runs {
     /// With more crashes than this it is the driver or the PC, and not some pipelines.
     const MOST: u32 = 30;
     const IDLE: u32 = 3;
+    /// So many where the card was lost, or no memory was left: that may pass.
+    const LOST: u32 = 5;
 
     /// How far all of them are, when this one is so far. `over`: it has ended, and not because somebody wanted that.
     fn far(&mut self, now: Far, over: bool) -> Far {
@@ -598,7 +600,7 @@ impl Runs {
         self.crashes += 1;
         self.idle = if now.made > 0 || answers && listed > self.listed { 0 } else { self.idle + 1 };
         (self.listed, self.made, self.done) = (listed, self.made + now.made, self.done + now.done);
-        self.crashes < Self::MOST && self.idle < Self::IDLE
+        self.crashes < Self::MOST && self.idle < if answers { Self::IDLE } else { Self::LOST }
     }
 
     /// One crashed because it had no memory left: the next has half of its threads. If it was over one pipeline `alone`, that is left out from now on,
@@ -610,8 +612,11 @@ impl Runs {
 
 /// With this a process ends whose card is gone (DXGI_ERROR_DEVICE_REMOVED).
 const CARD_LOST: u32 = 0x887a_0005;
-/// So long the next process waits behind one whose card is gone, and longer when that one made nothing.
-const AFTER_A_LOSS: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+/// So long the next process waits behind one whose card is gone, and twice as long for each that made nothing, up to [`LONGEST_REST`]. (An eighth of it in
+/// the tests' processes.)
+const AFTER_A_LOSS: Duration = Duration::from_millis(4_000 / QUICKER);
+const LONGEST_REST: Duration = Duration::from_millis(30_000 / QUICKER);
+const QUICKER: u64 = if cfg!(test) { 8 } else { 1 };
 /// At the most so long the next process waits for memory.
 const FOR_MEMORY: Duration = Duration::from_secs(60);
 
@@ -624,7 +629,7 @@ fn says_nothing(ended: ExitStatus) -> bool {
 /// memory would find none at once (`short`: the PC still has little). `idle`: so many before it made nothing.
 fn rests(code: u32, idle: u32, since: Duration, short: &dyn Fn() -> bool) -> bool {
     match code {
-        CARD_LOST => since < AFTER_A_LOSS * 2u32.pow(idle.min(3)),
+        CARD_LOST => since < (AFTER_A_LOSS * 2u32.pow(idle.min(3))).min(LONGEST_REST),
         filling::NO_MEMORY | filling::NONE_LEFT => since < FOR_MEMORY && short(),
         _ => false,
     }
@@ -687,7 +692,10 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
                 if [filling::NO_MEMORY, filling::NONE_LEFT].contains(&code) && filling::sees_to_room() {
                     runs.ran_out(held.iter().any(|(alone, _)| *alone));
                 }
-                says_what_was_in_hand(&held, goes_on);
+                if code == CARD_LOST {
+                    sheet.hand.lost();
+                }
+                says_what_was_in_hand(&held, goes_on, code);
                 if !goes_on {
                     tracing::warn!("PC renderer: the process that compiles crashed {} times, now with {ended}; it is not started again", runs.crashes);
                     break ended;
@@ -742,10 +750,11 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
 }
 
 /// What a process that crashed was making goes into the game's own log, too: that is the one players send.
-fn says_what_was_in_hand(held: &[(bool, String)], goes_on: bool) {
+fn says_what_was_in_hand(held: &[(bool, String)], goes_on: bool, code: u32) {
     for (alone, of) in held.iter().take(NAMED) {
         let what = match (alone, goes_on) {
             (_, false) => "the next start tries it again",
+            (true, _) if code == CARD_LOST => "it was made alone; it is left out once the card was lost over it twice so, and does another one behind that",
             (true, _) => "it was made alone, so it is left out from now on",
             _ => "it was made beside others, so it is made alone next",
         };
@@ -902,8 +911,8 @@ fn finished(device: &ID3D12Device, folder: Option<&Path>) -> Option<Finished> {
 /// Whether everything there is to make is there now.
 fn work(pipelines: Pipelines, pack: &Pack, lists: &[PathBuf], drawn: Vec<Wanted>, threads: usize, game: Option<ByGame>, known_finished: bool) -> Result<bool, String> {
     let hand = game.as_ref().map(|g| &g.sheet.hand);
-    let (suspects, found) = game.as_ref().map(|g| after_a_crash(&pipelines, &g.sheet)).unwrap_or_default();
-    let (said, whole) = all(&pipelines, pack, lists, drawn, threads, hand, (&suspects, &found), &|far| game.as_ref().is_none_or(|g| g.goes_on(far)))?;
+    let (suspects, twice) = game.as_ref().map(|g| after_a_crash(&pipelines, &g.sheet)).unwrap_or_default();
+    let (said, whole) = all(&pipelines, pack, lists, drawn, threads, hand, (&suspects, &twice), &|far| game.as_ref().is_none_or(|g| g.goes_on(far)))?;
     // (While they are open.)
     let files = driver::files();
     // Behind this all of it is on disk.
@@ -919,12 +928,10 @@ fn work(pipelines: Pipelines, pack: &Pack, lists: &[PathBuf], drawn: Vec<Wanted>
 }
 
 /// What the process before this one left when it crashed: the pipeline it crashed on alone goes on the list, those it had in hand are to be made alone.
-/// Both, those to be made with their places.
-fn after_a_crash(pipelines: &Pipelines, sheet: &Sheet) -> (HashMap<Name, usize>, Vec<Name>) {
-    let mut found = Vec::new();
+/// The latter, with their places; and those the card was lost over twice so, which go on the list as soon as it does another ([`InHand::twice`]).
+fn after_a_crash(pipelines: &Pipelines, sheet: &Sheet) -> (HashMap<Name, usize>, Vec<(Name, String, usize)>) {
     let suspects = sheet.hand.left(&mut |name, of| {
-        found.push(name);
-        tracing::warn!("PC renderer: the driver's compiler crashed on this pipeline again, lost the card or took too much memory, when it was made alone, so it is left out from now on: {name:032x} {of}");
+        tracing::warn!("PC renderer: the driver's compiler crashed on this pipeline again, or took too much memory, when it was made alone, so it is left out from now on: {name:032x} {of}");
         if let Some(broken) = pipelines.broken() {
             broken.add(name, of);
         }
@@ -934,13 +941,13 @@ fn after_a_crash(pipelines: &Pipelines, sheet: &Sheet) -> (HashMap<Name, usize>,
         tracing::warn!("PC renderer: the process that compiled before crashed; {} pipelines that were in hand then are made first, one at a time:", suspects.len());
         suspects.iter().for_each(|(name, &at)| tracing::warn!("PC renderer: was in hand: {name:032x} {}", sheet.hand.called(at)));
     }
-    (suspects, found)
+    (suspects, sheet.hand.twice())
 }
 
 /// Compiles every pipeline the engine is known to create (`lists`: [`created`]; one that is not there is passed over) that is not kept on disk yet.
 /// It can be broken off at any time: what is written stays. `look` gets how far it is, again and again, and says whether to go on. What came of it, in
 /// words, and whether nothing is missing now. (Without a list nobody knows that: [`alone`].) `hand`: where it says what each thread compiles; `suspects`: what
-/// goes first, one at a time, with its places there, and `found`: what has just gone on the list ([`after_a_crash`]).
+/// goes first, one at a time, with its places there, and `twice`: what goes on the list once anything is made ([`after_a_crash`]).
 #[allow(clippy::too_many_arguments)]
 fn all(
     pipelines: &Pipelines,
@@ -949,7 +956,7 @@ fn all(
     drawn: Vec<Wanted>,
     threads: usize,
     hand: Option<&InHand>,
-    (suspects, found): (&HashMap<Name, usize>, &[Name]),
+    (suspects, twice): (&HashMap<Name, usize>, &[(Name, String, usize)]),
     look: &dyn Fn(Far) -> bool,
 ) -> Result<(String, bool), String> {
     let mut listed = Vec::new();
@@ -977,6 +984,7 @@ fn all(
     let looked = each(wanted.len(), threads, &mut looks, &|i| match pipelines.missing(&wanted[i].1.0, wanted[i].1.1) {
         Ok((Missing::Nothing, _)) => {}
         Ok((Missing::Never, _)) => drop(never.fetch_add(1, Relaxed)),
+        Ok((_, name)) if twice.iter().any(|(of, ..)| *of == name) => drop(never.fetch_add(1, Relaxed)),
         Ok((what, name)) => {
             lock(&missing).push((i, what));
             if let Some(&at) = suspects.get(&name) {
@@ -997,21 +1005,39 @@ fn all(
     let mut turn = in_turn(&wanted, &missing, &|of| pipelines.work(of));
     let first = first.into_inner().unwrap_or_else(PoisonError::into_inner);
     turn.sort_by_key(|(i, _)| !first.contains_key(i));
+    // One that is no suspect goes before them, alone too: if it is made, the card is well. (The last of all, which is the smallest: so that is known soon.)
+    let others = turn.len() > first.len();
+    let control = others && !(first.is_empty() && twice.is_empty());
+    turn.rotate_right(usize::from(control));
     if let Some(hand) = hand.filter(|_| looked) {
         // (Made after all, before the crash, or not wanted any more.)
         suspects.values().filter(|at| !first.values().any(|a| a == *at)).for_each(|&at| hand.ends(at));
     }
     let work: u32 = turn.iter().map(|(_, work)| work).sum();
-    let (done, took, began) = (AtomicU32::new(0), AtomicU32::new(0), Instant::now());
+    let lists = || {
+        for (name, of, at) in twice {
+            tracing::warn!("PC renderer: the card was lost twice when nothing but this pipeline was made, so it is left out from now on: {name:032x} {of}");
+            if let Some(broken) = pipelines.broken() {
+                broken.add(*name, of);
+            }
+            hand.into_iter().for_each(|hand| hand.ends(*at));
+        }
+    };
+    if !others && looked {
+        // (Nothing else is left that would tell the card from them, and no start would come to an end.)
+        lists();
+    }
+    let (done, took, began, no_room) = (AtomicU32::new(0), AtomicU32::new(0), Instant::now(), AtomicUsize::new(0));
     let said = |made: usize| {
         let (done, took, minutes, failed) = (done.load(Relaxed), took.load(Relaxed), began.elapsed().as_secs_f64() / 60.0, lock(&failed));
         format!(
             "{made} of {} compiled in {minutes:.1} minutes, {:.0} % of the work ({done} ms expected, {took} on {threads} threads), {there} of {} were \
-             there, {} cannot be{}; {}{}",
+             there, {} cannot be{}{}; {}{}",
             turn.len(),
             f64::from(done) / f64::from(work.max(1)) * 100.0,
             wanted.len(),
             failed.len(),
+            Some(no_room.load(Relaxed)).filter(|n| *n > 0).map_or(String::new(), |n| format!(" (for {n} of them there was no memory: the game makes those in play)")),
             if never > 0 { format!(", {never} the driver's compiler crashes on") } else { String::new() },
             pipelines.kept(),
             failed.first().map_or(String::new(), |f| format!("; the first that cannot be: {f}"))
@@ -1049,19 +1075,19 @@ fn all(
             }
         };
         let kept = pipelines.keep_told(of, *quad, &mut begins);
-        any.fetch_or(kept.is_ok(), Relaxed);
+        if kept.is_ok() && !any.swap(true, Relaxed) && others {
+            lists();
+        }
         if let Err(why) = kept {
             // (That is not the pipeline's doing, or nobody knows. Counted as one that cannot be, it would never be made: and with the card gone neither
             // would any behind it, and all of them would count as done.)
-            let none_left = || filling::says_none_left(&why) && filling::was_short(began);
-            let ends_with = if pipelines.is_card_gone() { Some(CARD_LOST) } else { none_left().then_some(filling::NONE_LEFT) };
+            // (One there is no memory for alone either cannot be made here. In play it may well be.)
+            let gone_by = pipelines.is_card_gone();
+            let none_left = !gone_by && filling::says_none_left(&why) && filling::was_short(began);
+            no_room.fetch_add(usize::from(none_left && suspect.is_some()), Relaxed);
+            let ends_with = if gone_by { Some(CARD_LOST) } else { (none_left && suspect.is_none()).then_some(filling::NONE_LEFT) };
             if let Some(code) = ends_with {
                 tracing::warn!(why, "PC renderer: the card is lost, or the driver has no memory left: this process ends, and another one goes on");
-                // (Nothing was made without those either: it is the card, and in play they would be missing for nothing. But where only suspects are left
-                // to make, nothing ever would tell the two apart, and no start would come to an end.)
-                if let Some(broken) = pipelines.broken().filter(|_| !found.is_empty() && !any.load(Relaxed) && turn.len() > first.len()) {
-                    broken.forget(found);
-                }
                 gone(code);
             }
             lock(&failed).push(why);
@@ -1077,7 +1103,7 @@ fn all(
         }
         done.fetch_add(work, Relaxed);
     };
-    let alone = turn.iter().filter(|(i, _)| first.contains_key(i)).count();
+    let alone = first.len() + usize::from(control);
     let whole = looked
         && (alone == 0 || each(alone, 1, &mut looks, &make))
         && each(turn.len() - alone, threads, &mut |made| looks(alone + made), &|k| make(alone + k))

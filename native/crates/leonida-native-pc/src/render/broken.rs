@@ -4,6 +4,9 @@
 //! threads has in hand ([`InHand`]): that memory is still there when the process is not, and costs no write to a disk. Started again, it first makes what
 //! was in hand then, one at a time. What it crashes on alone, too, goes on a list on disk ([`Broken`]) and is not compiled any more.
 //!
+//! A card that is lost ends that process as well, and there another program may be the cause. So such a pipeline is made alone once more, and is listed only
+//! when the card was lost over it then, too, and does another one behind that. Until then it stays in the shared memory.
+//!
 //! The names on the list are those of [`super::compiled`]: another description or another code of a program is another pipeline. And the list is for one
 //! card, driver and build of Direct3D, as what is kept is; with another one it begins anew.
 use std::collections::HashMap;
@@ -92,13 +95,6 @@ impl Broken {
         self.write(&all)
     }
 
-    /// Takes those off the list again: nothing says any more that it was them.
-    pub(super) fn forget(&self, names: &[Name]) {
-        let mut all = self.all();
-        all.retain(|name, _| !names.contains(name));
-        self.write(&all);
-    }
-
     fn write(&self, all: &HashMap<Name, String>) -> bool {
         let text = sorted(all).into_iter().fold(format!("{}\n", self.title), |text, line| text + &line + "\n");
         let beside = self.path.with_extension("new");
@@ -136,6 +132,10 @@ const AMONG: u32 = 1;
 const SUSPECT: u32 = 2;
 /// It is made now, and nothing else.
 const ALONE: u32 = 3;
+/// The card was lost when it was made alone; it is made so again now; and it was lost then, too.
+const ONCE: u32 = 4;
+const AGAIN: u32 = 5;
+const TWICE: u32 = 6;
 
 #[repr(C)]
 struct Slot {
@@ -178,7 +178,8 @@ impl InHand {
 
     /// A suspect is made now, alone.
     pub(super) fn alone(&self, at: usize) {
-        self.0[at].state.store(ALONE, Release);
+        let state = &self.0[at].state;
+        state.store(if state.load(Acquire) == ONCE { AGAIN } else { ALONE }, Release);
     }
 
     pub(super) fn ends(&self, at: usize) {
@@ -186,18 +187,18 @@ impl InHand {
     }
 
     /// For a process that begins: what the one before it had in hand when it crashed. First what it crashed on alone (`found` gets that before it is
-    /// forgotten here), then the suspects, with their places.
+    /// forgotten here), then the suspects, with their places. ([`Self::twice`] has the others.)
     pub(super) fn left(&self, found: &mut dyn FnMut(Name, &str)) -> HashMap<Name, usize> {
         let mut suspects = HashMap::new();
         for (at, slot) in self.0.iter().enumerate() {
             match slot.state.load(Acquire) {
-                NOTHING => {}
-                ALONE => {
+                NOTHING | TWICE => {}
+                ALONE | AGAIN => {
                     found(slot.name(), &slot.text());
                     self.ends(at);
                 }
-                AMONG | SUSPECT => {
-                    slot.state.store(SUSPECT, Release);
+                state @ (AMONG | SUSPECT | ONCE) => {
+                    slot.state.store(state.max(SUSPECT), Release);
                     if let Some(twice) = suspects.insert(slot.name(), at) {
                         self.ends(twice);
                     }
@@ -211,7 +212,7 @@ impl InHand {
     /// For whoever started the process that crashed: what it had in hand, and whether each was made alone then. (Nothing changes by it.)
     pub(super) fn held(&self) -> Vec<(bool, String)> {
         let held = |slot: &Slot| match slot.state.load(Acquire) {
-            state @ (AMONG | ALONE) => Some((state == ALONE, format!("{:032x} {}", slot.name(), slot.text()))),
+            state @ (AMONG | ALONE | AGAIN) => Some((state != AMONG, format!("{:032x} {}", slot.name(), slot.text()))),
             _ => None,
         };
         self.0.iter().filter_map(held).collect()
@@ -219,6 +220,21 @@ impl InHand {
 
     pub(super) fn called(&self, at: usize) -> String {
         self.0[at].text()
+    }
+
+    /// For whoever started the process: it lost the card. That says less of what was made alone than a crash does.
+    pub(super) fn lost(&self) {
+        for slot in &self.0 {
+            for (made, then) in [(ALONE, ONCE), (AGAIN, TWICE)] {
+                let _ = slot.state.compare_exchange(made, then, Acquire, Relaxed);
+            }
+        }
+    }
+
+    /// Those the card was lost over twice when nothing else was made, with their places. They stay until [`Self::ends`].
+    pub(super) fn twice(&self) -> Vec<(Name, String, usize)> {
+        let of = |(at, slot): (usize, &Slot)| (slot.state.load(Acquire) == TWICE).then(|| (slot.name(), slot.text(), at));
+        self.0.iter().enumerate().filter_map(of).collect()
     }
 }
 
@@ -273,15 +289,21 @@ pub(super) mod tests {
     pub(in crate::render) fn refuse_on_purpose(of: &dyn Display) -> Result<(), String> {
         let (all, of) = (std::env::var(REFUSES).unwrap_or_default(), of.to_string());
         let refused = all.split(',').any(|hash| !hash.is_empty() && of.contains(hash));
+        // (Long enough for whoever looks at the memory meanwhile.)
+        std::thread::sleep(std::time::Duration::from_millis(if refused { 300 } else { 0 }));
         if refused { Err(format!("the card refuses it: {}", windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))) } else { Ok(()) }
     }
 
-    /// Loses the card, for this process alone, when a pipeline called `of` is made.
+    /// Loses the card, for this process alone, when a pipeline called `of` is made. (With `<hash>=<n>`: so many times.)
     pub(in crate::render) fn lose_the_card_on_purpose(device: &ID3D12Device2, of: &dyn Display) {
         let all = std::env::var(LOSES).unwrap_or_default();
         let of = of.to_string();
-        let first = || std::fs::File::create_new(std::env::var(LOST).expect("a file")).is_ok();
-        if all.split(',').any(|hash| !hash.is_empty() && of.contains(hash.trim_end_matches('?')) && (!hash.ends_with('?') || first())) {
+        let first = |time: &str| std::fs::File::create_new(std::env::var(LOST).expect("a file") + time).is_ok();
+        let loses = |hash: &str| match hash.split_once('=') {
+            Some((hash, times)) => of.contains(hash) && (0..times.parse::<u32>().expect("a number")).any(|time| first(&time.to_string())),
+            None => !hash.is_empty() && of.contains(hash.trim_end_matches('?')) && (!hash.ends_with('?') || first("")),
+        };
+        if all.split(',').any(loses) {
             // (So that the others have begun with something, too.)
             std::thread::sleep(std::time::Duration::from_millis(100));
             crate::render::testgpu::take_away(device);
@@ -317,8 +339,6 @@ pub(super) mod tests {
         list.add(5, "compute 0000000000000007");
         list.add(Name::MAX, "mesh 0000000000000001 with pixel 0000000000000002");
         assert!(list.has(5) && list.has(Name::MAX) && !list.has(6));
-        list.add(6, "compute 0000000000000009");
-        list.forget(&[6, 7]);
         let list = open(1);
         assert_eq!(sorted(&list.all()), [
             "00000000000000000000000000000005 compute 0000000000000007",
@@ -356,8 +376,36 @@ pub(super) mod tests {
         // It crashes before it comes to a suspect: that stays one.
         hand.begins(9, &"x".repeat(200)).unwrap();
         assert_eq!((left(&mut found).len(), left(&mut found).len(), hand.called(0)), (1, 1, "x".repeat(96)));
+        // The card was lost while one was made alone: anybody may have done that. It is made alone once more, and only then it is one of those the card is
+        // lost over, which stay here until somebody has listed them.
+        let hand: Box<InHand> = unsafe { Box::new(std::mem::zeroed()) };
+        let left = |found: &mut Vec<(Name, String)>| hand.left(&mut |name, of| found.push((name, of.to_owned())));
+        let mut found = Vec::new();
+        let at = hand.begins(7, &"seven").unwrap();
+        hand.lost();
+        for time in 1..=2 {
+            assert_eq!((left(&mut found), hand.twice().len()), (HashMap::from([(7, at)]), 0), "{time}");
+            hand.alone(at);
+            assert_eq!(hand.held(), [(true, format!("{:032x} seven", 7))]);
+            hand.lost();
+        }
+        for _ in 0..2 {
+            assert_eq!((left(&mut found).len(), found.len(), hand.twice()), (0, 0, vec![(7, "seven".to_owned(), at)]));
+        }
+        hand.ends(at);
+        assert!(hand.twice().is_empty());
+        // One the driver crashes on alone is found at once, also when the card was lost over it before.
+        hand.begins(8, &"eight").unwrap();
+        for crashes in [false, true] {
+            left(&mut found);
+            hand.alone(at);
+            if !crashes {
+                hand.lost();
+            }
+        }
+        assert_eq!((left(&mut found).len(), found.len(), hand.twice().len()), (0, 1, 0));
         // More threads than places.
-        (1..SLOTS).for_each(|n| assert!(hand.begins(n as Name, &"").is_some()));
+        (0..SLOTS).for_each(|n| assert!(hand.begins(n as Name, &"").is_some()));
         assert!(hand.begins(500, &"").is_none());
     }
 }
