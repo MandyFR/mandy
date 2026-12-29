@@ -1553,3 +1553,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/engine/order.rs` (`raise`)
 
 - From Darner (`878edf25`, GPL-3.0-or-later; found, made and measured by Baphomet's agent): whoever records a short job goes first too. The switch is ours.
+
+`crates/leonida-native-pc/src/render/files_card.rs` (`new_heap`, `comes`, `Making`)
+
+- From Darner (`529881de`, GPL-3.0-or-later; found, made and measured by Baphomet's agent): heaps for textures get their memory in the background. That the
+  files' thread waits for it and not the card's queue, the counts and the switch are ours.
