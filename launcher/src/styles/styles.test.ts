@@ -112,6 +112,24 @@ describe('design foundation', () => {
     }
   })
 
+  test('no text can be selected but what the player writes', () => {
+    const base = stripComments(read(join(stylesDir, 'base.css')))
+    const rule = (selector: RegExp) => blockBody(base, base.indexOf('{', base.search(selector)))
+    for (const property of ['-webkit-user-select', 'user-select']) {
+      expect(rule(/html,\s*body \{/)).toMatch(new RegExp(`(^|\\s)${property}: none`))
+      expect(rule(/input,\s*textarea \{/)).toMatch(new RegExp(`(^|\\s)${property}: text`))
+    }
+    const others = sourceFiles().filter((path) => /user-select: (text|auto|all)/.test(read(path)))
+    expect(others.map((path) => relative(srcDir, path))).toEqual([join('styles', 'base.css')])
+  })
+
+  test('a control pressed with the mouse gets no ring', () => {
+    const base = stripComments(read(join(stylesDir, 'base.css')))
+    expect(base).toMatch(
+      /:root:not\(\[data-keys\]\) :focus-visible:not\(input, textarea\) \{\s*outline: none !important;/,
+    )
+  })
+
   test('continuous animations move only opacity and transform', () => {
     const all = new Map<string, string[]>()
     for (const path of sourceFiles().filter((p) => /\.(css|svelte)$/.test(p))) {

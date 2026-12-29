@@ -5,6 +5,7 @@
   import type { MotionEnv } from '../lib/state/motion.svelte'
   import { createStores, type Stores } from '../lib/state/stores'
   import { bootStores, connectStores, watchPaths } from '../lib/state/wiring.svelte'
+  import { watchKeys } from '../lib/ui/keys'
   import Shell from './Shell.svelte'
   import { messageOf } from '../lib/util'
 
@@ -31,6 +32,7 @@
       if (gone) undo()
       else disposers.push(undo)
     }
+    own(watchKeys())
 
     void (async () => {
       try {

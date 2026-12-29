@@ -13,6 +13,16 @@ body {
   color: var(--fg);
   font: var(--fs-base) / var(--lh-base) var(--font-sans);
   overflow: hidden;
+  /* An app's words are no page's: a drag over them selects nothing. What is worth copying has its button. */
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* What the player writes. */
+input,
+textarea {
+  -webkit-user-select: text;
+  user-select: text;
 }
 
 button,
@@ -37,6 +47,11 @@ button:focus-visible,
 input:focus-visible {
   outline: var(--focus-ring);
   outline-offset: var(--focus-offset);
+}
+
+/* Nobody goes about with the keyboard (lib/ui/keys.ts): no ring, whoever gave the focus. */
+:root:not([data-keys]) :focus-visible:not(input, textarea) {
+  outline: none !important;
 }
 
 .mono {

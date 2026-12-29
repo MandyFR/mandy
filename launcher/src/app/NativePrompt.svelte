@@ -86,7 +86,6 @@
     margin-top: 2px;
     font-size: var(--fs-hint);
     color: var(--fg);
-    user-select: text;
   }
   .acts {
     display: flex;

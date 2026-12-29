@@ -312,7 +312,6 @@
     font-size: var(--fs-small);
     line-height: 1.5;
     white-space: pre-wrap;
-    user-select: text;
   }
   .views {
     margin-top: 14px;
@@ -368,7 +367,6 @@
     font-size: var(--fs-control);
     line-height: 1.5;
     white-space: pre-wrap;
-    user-select: text;
   }
   .back {
     margin-top: 8px;
