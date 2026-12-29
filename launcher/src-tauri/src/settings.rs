@@ -369,7 +369,7 @@ pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
 /// for these four; at their launcher default they pass nothing, and the game then takes the F1 choice
 /// (`leonida run`'s `menu_choices`). The window gets the file's values with the other values, each key after
 /// [`MENU_PREFIX`] ([`with_menu`]), to show the F1 choice on those rows; a change the launcher makes of one goes there
-/// too ([`save_menu`]). Two more, [`SKIP_INTRO`] and `vsync`, are in this file alone: their rows read and write it.
+/// too ([`save_menu`]). Three more, [`SKIP_INTRO`], `vsync` and `ray_tracing`, are in this file alone: their rows read and write it.
 pub const MENU_PREFIX: &str = "menu_style.";
 
 /// The F1 menu's keys the launcher reads, each with the values the game takes from the file.
@@ -380,6 +380,7 @@ const MENU_KEYS: [(&str, fn(&str) -> bool); 6] = [
     ("mfg_unlocker", |v| matches!(v, "0" | "1")),
     (SKIP_INTRO, |v| matches!(v, "0" | "1")),
     ("vsync", |v| matches!(v, "0" | "1")),
+    ("ray_tracing", |v| matches!(v, "0" | "1")),
 ];
 
 /// The game starts without its opening film: `1`, or no line. A game before 2.2.0 does not know it, and keeps the line.
@@ -563,6 +564,21 @@ mod tests {
         ]));
         assert_eq!(settings, Values::from([("taa".into(), "on".into())]));
         assert_eq!(menu, Values::from([("mfg_unlocker".into(), "1".into())]));
+    }
+
+    /// So has ray tracing, which is on where no line says otherwise.
+    #[test]
+    fn ray_tracing_is_the_f1_menus_own_choice() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(menu_path(temp.path()).parent().unwrap()).unwrap();
+        for (text, shown) in [("ray_tracing = 0\n", Some("0")), ("ray_tracing = 1\n", Some("1")), ("ray_tracing = off\n", None)] {
+            fs::write(menu_path(temp.path()), text).unwrap();
+            assert_eq!(with_menu(temp.path(), Values::new()).get("menu_style.ray_tracing").map(String::as_str), shown, "{text:?}");
+        }
+        for (choice, after) in [("0", "ray_tracing = 0\n"), (DEFAULT, "")] {
+            save_menu(temp.path(), &Values::from([("ray_tracing".into(), choice.into())])).unwrap();
+            assert_eq!(fs::read_to_string(menu_path(temp.path())).unwrap(), after);
+        }
     }
 
     /// VSync has one place, the F1 menu's file: what the game's menu wrote is what the launcher shows, and the other way
