@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Of `apps/leonida/src`. `src/lib.rs` says of each what it does, and why others are not here.
-const TAKEN: [&str; 40] = [
+const TAKEN: [&str; 41] = [
     "advisor",
     "broken_halves",
     "child_guard",
@@ -38,6 +38,7 @@ const TAKEN: [&str; 40] = [
     "sound_effects",
     "spare_jobs",
     "texture_room",
+    "tree_reflections",
     "trees",
     "vehicle_search",
     "water_order",

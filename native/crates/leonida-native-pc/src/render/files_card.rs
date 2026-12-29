@@ -820,6 +820,11 @@ impl Job {
     fn bytes(&self) -> u64 {
         self.uploads.iter().map(|u| u.bytes).sum()
     }
+
+    /// Whether it writes to its texture. (Or it only waits until another has.)
+    fn fills(&self) -> bool {
+        self.kept.is_some() || !self.uploads.is_empty()
+    }
 }
 
 /// Textures that are to be filled: those somebody stands still for ([`Card::first`]), and the rest, behind them.
@@ -861,6 +866,8 @@ pub(super) struct Counts {
     lists: AtomicU64,
     /// Lists that went before finer levels which had been asked for earlier.
     ahead: AtomicU64,
+    /// Lists that ended before a texture which builds on one of theirs ([`Card::barriers`]).
+    cut: AtomicU64,
     uploaded: AtomicU64,
     parts: AtomicU64,
     parts_kept: AtomicU64,
@@ -933,6 +940,8 @@ pub(super) struct Card {
     captures: Mutex<VecDeque<Capture>>,
     /// Textures nobody sees yet go before finer levels ([`Card::ahead`]).
     goes_ahead: bool,
+    /// Lists for this queue have barriers in them ([`super::card::copy_barriers`]).
+    barriers: bool,
     /// How many stand still for a texture just now.
     waited: AtomicU32,
     /// Set when there is something to do; set when the card has come so far.
@@ -1013,6 +1022,7 @@ impl Card {
                 jobs: Mutex::default(),
                 captures: Mutex::default(),
                 goes_ahead: super::stays_on("LEONIDA_NATIVE_FILES_AHEAD"),
+                barriers: super::card::copy_barriers(),
                 widen: Mutex::default(),
                 waited: AtomicU32::new(0),
                 woken: [Event::new()?, Event::new()?],
@@ -1912,13 +1922,26 @@ impl Card {
         list
     }
 
+    /// Jobs for the next list, in their order. Without barriers it ends before one that takes levels from a texture the list fills itself: what a list handed
+    /// in before has written is there. (One that [`Card::ahead`] chose has no such job.)
     fn next(&self) -> Vec<Job> {
         let mut jobs = lock(&self.jobs);
         let Jobs { first, rest } = &mut *jobs;
         let jobs = if first.is_empty() { rest } else { first };
         let (mut n, mut bytes) = (0, 0);
+        let mut filled = HashSet::new();
         while n < jobs.len().min(MANY) && bytes < AT_ONCE {
-            bytes += jobs[n].bytes();
+            let job = &jobs[n];
+            if !self.barriers {
+                if job.kept.as_ref().is_some_and(|(old, _)| filled.contains(&Arc::as_ptr(old))) {
+                    self.counts.cut.fetch_add(1, Relaxed);
+                    break;
+                }
+                if job.fills() {
+                    filled.insert(Arc::as_ptr(&job.into));
+                }
+            }
+            bytes += job.bytes();
             n += 1;
         }
         jobs.drain(..n).collect()
@@ -2019,8 +2042,9 @@ impl Card {
             (spares.len(), spares.bytes())
         };
         let (snapshot_bytes, snapshot_used) = self.snapshot_stats();
+        let cut = if self.barriers { String::new() } else { format!(", {} cut short for want of a barrier", n(&c.cut)) };
         format!(
-            "{} textures there with {} MiB in {heaps} heaps and {small} small ones ({} MiB, {} free); {} made in {:.0} ms ({} failed, {} were one let go before; {rest} rest with {} MiB); {} lists ({} of them before finer levels) copied {} MiB in {} parts and {} \
+            "{} textures there with {} MiB in {heaps} heaps and {small} small ones ({} MiB, {} free); {} made in {:.0} ms ({} failed, {} were one let go before; {rest} rest with {} MiB); {} lists ({} of them before finer levels{cut}) copied {} MiB in {} parts and {} \
              from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {} MiB of heaps beside the card, {} MiB moved out by Windows; \
              GPU-visible snapshots {} MiB ({} MiB used); {} heaps made in {:.1} ms, the longest since the last line {:.1}; {} lists waited for a heap's memory, {:.1} ms, the longest since the last line {:.1}",
             n(&c.alive),
@@ -2138,6 +2162,19 @@ fn moves_ready<'a>(all: impl IntoIterator<Item = (&'a Place, &'a Place)>) -> u64
     last_ready(all.into_iter().flat_map(|(from, to)| [from, to]))
 }
 
+/// What the list copies from now on may be read out of what it copied before.
+fn from_what_was_copied(list: &ID3D12GraphicsCommandList7) {
+    let b = [D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COPY,
+        SyncAfter: D3D12_BARRIER_SYNC_COPY,
+        AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+        AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+    }];
+    let group = D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: b.as_ptr() } };
+    // SAFETY: one barrier, which lives for the call.
+    unsafe { list.Barrier(&[group]) };
+}
+
 /// Records the copies of some jobs; `held`: what lists that name it need to live.
 fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut Vec<Arc<Made>>) {
     let c = &card.counts;
@@ -2160,18 +2197,10 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut
         // SAFETY: the list names textures and buffers the jobs and `held` hold, which are kept until it has run.
         unsafe {
             if let Some((old, parts)) = older {
-                // (The older one may have been filled a moment ago, in this list.)
-                let b = [D3D12_GLOBAL_BARRIER {
-                    SyncBefore: D3D12_BARRIER_SYNC_COPY,
-                    SyncAfter: D3D12_BARRIER_SYNC_COPY,
-                    AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
-                    AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                }];
-                list.Barrier(&[D3D12_BARRIER_GROUP {
-                    Type: D3D12_BARRIER_TYPE_GLOBAL,
-                    NumBarriers: 1,
-                    Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: b.as_ptr() },
-                }]);
+                // (The older one may have been filled a moment ago, in this list: not without barriers, see `Card::next`.)
+                if card.barriers {
+                    from_what_was_copied(list);
+                }
                 for &(from, to) in parts {
                     list.CopyTextureRegion(&of_part(&into.resource, to), 0, 0, 0, &of_part(&old.resource, from), None);
                 }
@@ -2186,30 +2215,23 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut
                 c.uploaded.fetch_add(u.bytes, Relaxed);
             }
         }
-        if job.kept.is_some() || !job.uploads.is_empty() {
+        if job.fills() {
             job.into.filled.store(true, Relaxed);
         }
         held.push(into);
     }
 }
 
-/// Records the copies of textures that left the card into their GPU-visible RAM snapshots.
+/// Records the copies of textures that left the card into their GPU-visible RAM snapshots. (The list writes to no texture: what filled these is in lists
+/// handed in before it, so nothing is lost without the barriers.)
 fn fill_captures(card: &Card, list: &ID3D12GraphicsCommandList7, captures: &[(Capture, Arc<Made>)], held: &mut Vec<Arc<Made>>) {
     let c = &card.counts;
     for (cap, made) in captures {
         // SAFETY: the list names the texture and its snapshot buffer, both held until the list has run.
         unsafe {
-            let b = [D3D12_GLOBAL_BARRIER {
-                SyncBefore: D3D12_BARRIER_SYNC_COPY,
-                SyncAfter: D3D12_BARRIER_SYNC_COPY,
-                AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
-                AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
-            }];
-            list.Barrier(&[D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_GLOBAL,
-                NumBarriers: 1,
-                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: b.as_ptr() },
-            }]);
+            if card.barriers {
+                from_what_was_copied(list);
+            }
             let mut parts = 0u64;
             for p in &cap.snap.pieces {
                 let Some(part) = cap.tex.part(p.level, p.slice) else { continue };
@@ -3610,6 +3632,234 @@ mod tests {
         }
         assert!(lists > 50, "{lists} lists");
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// A card whose lists are watched, with barriers in them or not.
+    fn watched_card(gpu: &Gpu, barriers: bool) -> (Arc<Card>, Worker) {
+        let mut card = Card::new(&gpu.device).expect("a card");
+        Arc::get_mut(&mut card).expect("ours alone").barriers = barriers;
+        let idle = (0..8).map(|_| {
+            let (a, l) = card.list().expect("a list");
+            super::super::testgpu::watched(&l);
+            // SAFETY: an open list of our own.
+            unsafe { l.Close() }.expect("closed");
+            (a, l)
+        });
+        let worker = Worker { idle: idle.collect(), ..Worker::default() };
+        super::super::testgpu::calls();
+        (card, worker)
+    }
+
+    /// A job for a texture of all levels from `first` on: those that `old` has out of it, the others painted.
+    fn job_on(card: &Arc<Card>, handle: u64, k: &Key, l: &Layout, tiled: &[u8], first: u32, old: Option<&Arc<Tex>>) -> Job {
+        let read = Read { bytes: tiled, offset: 0, image: l, shift: 0 };
+        let into = Tex::new(card, k, l, first);
+        let last = old.map_or(l.desc.mips, |old| old.held);
+        let upload = card.lay(&into, &read, &read.pieces((first, last)).0).expect("room").0;
+        let kept = old.map(|old| (old.clone(), (last..l.desc.mips).flat_map(|m| (0..tiles::slices(l)).map(move |s| (m, s))).filter_map(|(m, s)| Card::common(old, &into, m, s)).collect()));
+        Job { handle, into, uploads: vec![upload], kept, since: Instant::now() }
+    }
+
+    /// Each of three textures takes levels from the one before, all asked for at once, and a fourth takes some from one that is there already. With barriers
+    /// they are in one list, call for call as ever; without, there is no barrier in any, and what builds on a texture is in a list after the one that fills it:
+    /// no list more than that. The bytes are right both ways.
+    #[test]
+    fn without_barriers_what_builds_on_a_texture_is_in_a_list_after_it() {
+        let Some(gpu) = Gpu::get() else { return };
+        let k = described(3, 512, 512, 1, 10, 98);
+        let l = tiles::layout(&k).expect("a layout");
+        assert_eq!(l.desc.mips, 10);
+        let (tiled, painted) = painted(&l, 41);
+        // (Parts of rows, and of an older texture: of the first 6, then 2 from the rows each.)
+        let t = |n: usize| "T".repeat(n);
+        for (barriers, want) in [(true, format!("{}|{}|{}|{}.", t(6), t(10), t(8), t(10))), (false, format!("{}.{}.{}.", t(6 + 10), t(8), t(10)))] {
+            let (card, mut worker) = watched_card(&gpu, barriers);
+            let there = job_on(&card, 1, &k, &l, &tiled, 4, None);
+            let old = there.into.clone();
+            card.send(there);
+            assert_eq!(settle(&card, &mut worker), [1]);
+            assert_eq!(super::super::testgpu::calls(), t(6) + ".");
+            let a = job_on(&card, 2, &k, &l, &tiled, 4, None);
+            let apart = job_on(&card, 3, &k, &l, &tiled, 0, Some(&old));
+            let b = job_on(&card, 4, &k, &l, &tiled, 2, Some(&a.into));
+            let c = job_on(&card, 5, &k, &l, &tiled, 0, Some(&b.into));
+            let all: Vec<_> = [&a, &apart, &b, &c].map(|j| j.into.clone()).into();
+            [a, apart, b, c].into_iter().for_each(|j| card.send(j));
+            assert_eq!(settle(&card, &mut worker), [2, 3, 4, 5]);
+            assert_eq!(super::super::testgpu::calls(), want, "barriers: {barriers}");
+            for t in &all {
+                for level in 0..l.desc.mips {
+                    assert_eq!(card.read(t, &l, level).as_ref(), (level >= t.held).then(|| &painted[&(level, 0)]), "level {level} of the one from {}", t.held);
+                }
+            }
+            // (Those asked for the levels they do not have are the four and the two of two of them.)
+            assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 4 + 2), "{:?}", lock(&card.failures));
+        }
+    }
+
+    /// A texture is copied out while the list that fills it is still on its way: a list of its own, and what comes back out of that is as it was painted.
+    #[test]
+    fn without_barriers_a_snapshot_right_behind_its_texture_is_whole() {
+        let Some(gpu) = Gpu::alone() else { return };
+        let k = described(3, 256, 256, 1, 9, 98);
+        let l = Arc::new(tiles::layout(&k).expect("a layout"));
+        let (tiled, painted) = painted(&l, 43);
+        for (barriers, want) in [(true, "TTTTTTTTT.|TTTTTTTTT.TTTTTTTTT."), (false, "TTTTTTTTT.TTTTTTTTT.TTTTTTTTT.")] {
+            let (card, mut worker) = watched_card(&gpu, barriers);
+            card.snapshot_set_limit(64 << 20);
+            // SAFETY: a plain creation.
+            let gate: ID3D12Fence = unsafe { gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+            let opens = Comes(gate.clone(), 1);
+            // SAFETY: our queue and fence.
+            unsafe { card.queue.Wait(&gate, 1) }.expect("a wait");
+            let job = job_on(&card, 1, &k, &l, &tiled, 0, None);
+            let t = job.into.clone();
+            card.send(job);
+            worker.turn(&card, &mut |_| {});
+            let snap = card.capture_snapshot(&t, &l, &mut || false).expect("a snapshot");
+            card.send_capture(Capture { name: Name { path: 1, index: 2, first: 0 }, key: k, tex: t.clone(), snap, held_bytes: t.bytes(), tick: 1 });
+            let mut came = Vec::new();
+            worker.turn(&card, &mut |d| came.push(d));
+            assert_eq!((worker.flights.len(), came.len()), (2, 0), "both are on their way");
+            drop(opens);
+            while !worker.idle(&card) {
+                worker.wait(&card);
+                worker.turn(&card, &mut |d| came.push(d));
+            }
+            let snap = came.into_iter().find_map(|d| if let Done::Captured(c) = d { c.snap } else { None }).expect("the snapshot");
+            let again = Tex::new(&card, &k, &l, 0);
+            card.send(Job { handle: 2, into: again.clone(), uploads: card.restore(&again, &snap).expect("restored"), kept: None, since: Instant::now() });
+            assert_eq!(settle(&card, &mut worker), [2]);
+            assert_eq!(super::super::testgpu::calls(), want, "barriers: {barriers}");
+            for level in 0..l.desc.mips {
+                assert_eq!(card.read(&again, &l, level).as_ref(), Some(&painted[&(level, 0)]), "level {level}");
+            }
+            assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0), "{:?}", lock(&card.failures));
+        }
+    }
+
+    /// The second of two lists cannot be sent while the first is still on its way: that one's texture is there and whole, and only once it is, the other's is
+    /// said to have failed, and so does the third's, which was to be built on it.
+    #[test]
+    fn without_barriers_a_list_that_fails_leaves_the_one_before_it_whole() {
+        let Some(gpu) = Gpu::alone() else { return };
+        let k = described(3, 512, 512, 1, 10, 98);
+        let l = tiles::layout(&k).expect("a layout");
+        let (tiled, painted) = painted(&l, 47);
+        let (card, mut worker) = watched_card(&gpu, false);
+        // (The last is taken first. One that is still open cannot be begun again.)
+        let good = worker.idle.pop().expect("a list");
+        worker.idle = vec![card.list().expect("an open list"), good];
+        // SAFETY: a plain creation.
+        let gate: ID3D12Fence = unsafe { gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+        let opens = Comes(gate.clone(), 1);
+        // SAFETY: our queue and fence.
+        unsafe { card.queue.Wait(&gate, 1) }.expect("a wait");
+        let a = job_on(&card, 1, &k, &l, &tiled, 4, None);
+        let b = job_on(&card, 2, &k, &l, &tiled, 2, Some(&a.into));
+        let c = job_on(&card, 3, &k, &l, &tiled, 0, Some(&b.into));
+        let all = [&a, &b, &c].map(|j| j.into.clone());
+        [a, b, c].into_iter().for_each(|j| card.send(j));
+        let opened = AtomicBool::new(false);
+        let mut came = Vec::new();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let opens = opens;
+                std::thread::sleep(Duration::from_millis(100));
+                opened.store(true, Relaxed);
+                drop(opens);
+            });
+            let mut done = |d| {
+                assert!(opened.load(Relaxed), "said before the first list was through");
+                came.push(match d {
+                    Done::Filled(j) => (j.handle, !j.into.failed()),
+                    Done::Failed(j) => (j.handle, false),
+                    _ => (0, false),
+                });
+            };
+            loop {
+                worker.turn(&card, &mut done);
+                if worker.idle(&card) {
+                    break;
+                }
+                worker.wait(&card);
+            }
+        });
+        assert_eq!(came, [(1, true), (2, false), (3, false)]);
+        assert_eq!(all.each_ref().map(|t| t.failed()), [false, true, true]);
+        for level in 4..l.desc.mips {
+            assert_eq!(card.read(&all[0], &l, level).as_ref(), Some(&painted[&(level, 0)]), "level {level}");
+        }
+        assert_eq!(card.counts.failed.load(Relaxed), 1, "{:?}", lock(&card.failures));
+    }
+
+    /// Whatever is asked for: without barriers no list has what it fills itself as an older texture, none ends sooner than it has to, and every job goes once
+    /// and in its turn. With them, lists are as long as ever.
+    #[test]
+    fn without_barriers_a_list_ends_only_before_what_builds_on_it() {
+        let Some(gpu) = Gpu::get() else { return };
+        let key = described(3, 64, 64, 1, 1, 28);
+        let layout = tiles::layout(&key).unwrap();
+        let mut early = 0;
+        for (seed, barriers) in (1..60u64).flat_map(|seed| [(seed, false), (seed, true)]) {
+            let mut card = Card::new(&gpu.device).unwrap();
+            Arc::get_mut(&mut card).unwrap().barriers = barriers;
+            let chunk = card.room(16, true).unwrap().0;
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut dice = |n: u64| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (state >> 33) % n
+            };
+            let mut filled: Vec<Arc<Tex>> = Vec::new();
+            let mut want = Vec::new();
+            for n in 0..400u64 {
+                let one = |dice: &mut dyn FnMut(u64) -> u64| (!filled.is_empty()).then(|| filled[filled.len() - 1 - dice(filled.len().min(40) as u64) as usize].clone());
+                // (One in eight shows a texture another fills: it copies nothing.)
+                let (shown, old) = match dice(8) {
+                    0 => (one(&mut dice), None),
+                    1..4 => (None, one(&mut dice)),
+                    _ => (None, None),
+                };
+                let copies = shown.is_none();
+                let into = shown.unwrap_or_else(|| Tex::new(&card, &key, &layout, 0));
+                let uploads = if copies && old.is_none() { vec![Upload { chunk: chunk.clone(), parts: Vec::new(), bytes: dice(2) << 20, blocks: Vec::new() }] } else { Vec::new() };
+                if copies {
+                    filled.push(into.clone());
+                }
+                want.push((n, copies.then(|| Arc::as_ptr(&into)), old.as_ref().map(Arc::as_ptr), uploads.iter().map(|u| u.bytes).sum::<u64>()));
+                card.send(Job { handle: n, into, uploads, kept: old.map(|old| (old, Vec::new())), since: Instant::now() });
+            }
+            let mut at = 0;
+            while !lock(&card.jobs).none() {
+                let list = card.next();
+                let mine = &want[at..at + list.len()];
+                assert!(!mine.is_empty() && list.iter().zip(mine).all(|(j, w)| j.handle == w.0), "seed {seed}: in turn");
+                let builds = |(n, w): (usize, &(u64, Option<*const Tex>, Option<*const Tex>, u64))| w.2.is_some() && want[at..at + n].iter().any(|f| f.1 == w.2);
+                assert!(barriers || !mine.iter().enumerate().any(builds), "seed {seed}: a list builds on itself");
+                let full = mine.len() == MANY || mine.iter().map(|w| w.3).sum::<u64>() >= AT_ONCE;
+                let next = want.get(at + mine.len());
+                let has_to = next.is_none() || !barriers && next.is_some_and(|w| builds((mine.len(), w)));
+                assert!(full || has_to, "seed {seed}: a list ended early at {}", at + mine.len());
+                early += u32::from(!full && next.is_some());
+                at += mine.len();
+            }
+            assert_eq!(at, want.len(), "seed {seed}");
+        }
+        assert!(early > 100, "{early} lists ended for it");
+    }
+
+    /// By itself only with AMD's own driver.
+    #[test]
+    fn the_files_lists_go_without_barriers_on_amds_cards_alone() {
+        let Some(gpu) = Gpu::get() else { return };
+        // (Where the tests run with the switch, that says.)
+        let asked = std::env::var("LEONIDA_COPY_QUEUE_BARRIER").ok();
+        for amds in [None, Some(super::super::card::Radeon::Rdna2), Some(super::super::card::Radeon::Rdna3), Some(super::super::card::Radeon::Later)] {
+            super::super::card::TEST_RADEON.set(amds);
+            let has = Card::new(&gpu.device).expect("a card").barriers;
+            super::super::card::TEST_RADEON.set(None);
+            assert_eq!(has, asked.as_deref().map_or(amds.is_none(), |a| a.trim() != "0"), "{amds:?}");
+        }
     }
 
     /// The worker sends such a list first, and then the finer levels in the same turn; a little that is before it is not worth a list.

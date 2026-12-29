@@ -35,7 +35,9 @@ pub fn run(
     let title = leonida_hle::runtime::Title::beside(title_dir);
     let settings = settings_path(&cfg, title_dir);
     // The trainer menu's favourites and positions, beside the settings.
-    leonida_menu::shelf::open(&settings.with_file_name("trainer.txt"));
+    if let Err(e) = leonida_menu::shelf::open(&settings.with_file_name("trainer.txt")) {
+        tracing::warn!("the trainer's file is left as it is: {e}");
+    }
     use_caches(&cfg, &settings)?;
     let images = cfg.cache_subdir("images")?;
     // DirectStorage's decoded results, beside the translations.
@@ -245,6 +247,8 @@ pub fn run(
     crate::cutscene_question::install(&hash, image.base());
     crate::many_doors::install(&hash, image.base());
     crate::no_model::install(&hash, image.base());
+    crate::named_room::install(&hash, image.base());
+    crate::tree_reflections::install(&hash, image.base());
     crate::sound_effects::install(&hash, image.base());
     crate::lists_of_returns::install(&hash, image.base());
     crate::vehicle_search::install(&hash, image.base());
