@@ -1608,3 +1608,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After Tequila (`3de2fbab`, recompdev, GPL-3.0-or-later): finished pipelines the driver's cache lost are counted in play and made again once, at the next
   start. That the file's length says it too, that the game's side takes the names back, and AMD's archives are ours.
+
+`crates/leonida-native-pc/src/render/transfer.rs` (`list_near`), `space.rs` (`left_of_buffer`) and their test
+
+- From a request to Suspect (Exxxy, `6a4897ac7`, GPL-3.0): lists that a vertex program reads itself come to the card before the draw.

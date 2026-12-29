@@ -31,6 +31,21 @@ struct Chunks {
     free: Vec<Arc<Mapped>>,
 }
 
+/// How many lists came to the card before their draw, and their bytes ([`Recorder::list_near`]).
+static NEAR: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// For the log's regular lines.
+pub(crate) fn near() -> String {
+    let [lists, bytes] = NEAR.each_ref().map(|n| n.load(Relaxed));
+    format!("; {lists} lists of vertex programs came to the card before their draws, {} KiB", bytes >> 10)
+}
+
+/// `LEONIDA_NATIVE_LISTS_NEAR=0`: all lists are read where they are.
+fn lists_go_near() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_NATIVE_LISTS_NEAR").map_or(true, |v| v.trim() != "0"))
+}
+
 pub(crate) struct Uploads {
     device: ID3D12Device,
     chunks: Mutex<Chunks>,
@@ -437,6 +452,30 @@ impl Recorder {
             self.tracker.memory();
             self.note(|| format!("{len:#x} bytes at {address:#x} come back for the processor"));
         }
+    }
+
+    /// A list that a vertex program reads itself, by an address the title sets, in the title's own memory: the card would fetch it over the bus corner
+    /// by corner and wait each time. It comes to the card first, in one piece, and only when the card is at the draw: what the title's processor has
+    /// written by then is what the draw would have read. The copy's address; `None` where it is read in place.
+    pub(super) fn list_near(&mut self, list: &ID3D12GraphicsCommandList7, address: u64) -> Option<u64> {
+        let r = self.shared();
+        if !lists_go_near() || !r.space.is_shown(address) {
+            return None;
+        }
+        // (To the end of the buffer it lies in: how much of that the program reads only the program knows.)
+        let bytes = r.space.left_of_buffer(address).filter(|&b| b <= CHUNK && r.space.run(address, b) == b)?;
+        let (from, from_at) = r.space.place(address)?;
+        let (near, at) = r.uploads.take(bytes, 256).ok()?;
+        self.tracker.emit(list);
+        // SAFETY: bytes inside live buffers, on a list of ours; the copy's place is this list's until the card is through with it.
+        unsafe { list.CopyBufferRegion(&near.resource, at, from, from_at, bytes) };
+        self.units += COPY;
+        self.worked = true;
+        // (The draw waits for the copy.)
+        self.tracker.memory();
+        NEAR[0].fetch_add(1, Relaxed);
+        NEAR[1].fetch_add(bytes, Relaxed);
+        Some(near.va + at)
     }
 
     /// Rows of a texture of ours into the title's memory at `address`: the card's copy, once the memory is shown to it.
