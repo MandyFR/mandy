@@ -306,6 +306,7 @@ pub fn run(
     crate::world_light::install(&hash, image.base());
     crate::no_rays::install(&hash, image.base());
     crate::glass_under_water::install(&hash, image.base());
+    crate::light_cache::install(&hash, image.base());
     crate::phone_exposure::install(&hash, image.base());
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { crate::title_fixes::install(&hash, image.base()) }.map_err(anyhow::Error::msg)?;

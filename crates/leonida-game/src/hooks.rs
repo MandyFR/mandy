@@ -1999,6 +1999,16 @@ pub struct TexturePool {
     pub table_made: usize,
 }
 
+/// The title's request to clear its light cache (`apps/leonida` `light_cache.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct LightCache {
+    /// `mov byte [flag], 1`, the request: it writes the byte behind the flag instead, which says that the last frame had a
+    /// loading screen.
+    pub asks: Load,
+    /// `cmp [that byte], bl`, by which each frame's preparation decides whether the cache is cleared. It is only compared.
+    pub decides: Function,
+}
+
 /// A callback of the title's frame reset that makes a pass's states again from the pass's render target and its effect, and
 /// reads through both without a look (`apps/leonida` `reset_pass.rs`).
 #[derive(Debug, Clone, Copy)]
@@ -2455,6 +2465,8 @@ pub struct Hooks {
     /// gets the default picture behind it. The first three become ones that read the low byte of `edi` as well, which
     /// is not 0 for the pass that was given a copy of the scene; the `je` stays.
     pub glass_under_water: Option<Load>,
+    /// The title's request to clear its light cache, which it loses (`apps/leonida` `light_cache.rs`).
+    pub light_cache: Option<LightCache>,
     /// The exposure's jump as the player's phone comes out.
     pub phone_exposure: Option<PhoneExposure>,
     /// The far corners of the view, which swing in single precision.
@@ -3663,6 +3675,10 @@ const HOOKS: &[Hooks] = &[Hooks {
         // lea eax, [rsi-0Bh]; and al, 0DFh; or al, dil: 0 for kinds 0Bh and 2Bh with dil 0.
         to: &[0x8D, 0x46, 0xF5, 0x24, 0xDF, 0x40, 0x08, 0xF8],
         new: Code::new(14, 0xa8d8_12dd_d2f0_c78f),
+    }),
+    light_cache: Some(LightCache {
+        asks: Load { rva: 0x570_97D1, old: Code::new(7, 0x2c37_9464_c069_6781), at: 2, to: &[0x01], new: Code::new(7, 0x7bb7_3532_1d9d_e0ea) },
+        decides: Function { rva: 0x22_CCDE, entry: Code::new(6, 0x889c_87ab_40a7_9a60), rip_relative: &[] },
     }),
     phone_exposure: Some(PhoneExposure {
         // sub rsp, 28h; mov edx, ecx.

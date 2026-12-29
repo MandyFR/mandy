@@ -39,6 +39,7 @@ mod join_wake;
 mod known_build;
 mod first_move;
 mod late_mark;
+mod light_cache;
 mod late_unsubscribe;
 #[cfg(test)]
 mod launcher_contract;
