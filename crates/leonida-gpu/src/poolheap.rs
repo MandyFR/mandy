@@ -34,9 +34,9 @@
 //! **The layout** of a reservation is made at the first host copy asked
 //! for in it ([`texture`], [`buffer`]): each member's size and alignment
 //! from the device, the physical pages under it from `leonida_hle`
-//! (`crate::regions::pool_pages`), the members packed largest first at the
-//! lowest offset where everything they would overlap shares a page with
-//! them, and a heap of what that comes to. A host whose heaps hold one kind
+//! (`crate::regions::pool_pages`), the members packed where everything they
+//! would overlap shares a page with them, in the smaller of two orders
+//! (`pack_placed`), and a heap of what that comes to. A host whose heaps hold one kind
 //! of resource gets a heap for targets, one for other textures and one for
 //! buffers. A member made after the layout, or whose description is not
 //! the one laid out, gets memory of its own as before (counted).
@@ -2458,12 +2458,36 @@ struct Block {
 }
 
 /// The placed layout (module comment) of `blocks` in `heaps` heaps, with
-/// `shares[i][j]` saying whether the title has `i` and `j` share a page:
-/// largest first, each at the lowest offset (0, or the end of one placed)
-/// on its alignment where everything placed that it would overlap shares a
-/// page with it. Each one's offset, and each heap's top and alignment
+/// `shares[i][j]` saying whether the title has `i` and `j` share a page: each
+/// at an offset (0, or the end of one placed) on its alignment where
+/// everything placed that it would overlap shares a page with it. Laid out
+/// largest first at the lowest such offset, and once more in another order
+/// ([`apart::pack_by_conflicts`]); the smaller of the two is taken, the first
+/// where they are alike. Each one's offset, and each heap's top and alignment
 /// ([`heap_bytes`]).
 fn pack_placed(blocks: &[Block], shares: &[Vec<bool>], heaps: usize) -> (Vec<u64>, Vec<(u64, u64)>) {
+    let first = pack_largest_first(blocks, shares, heaps);
+    let items: Vec<_> = blocks.iter().map(|b| (b.size, b.alignment, b.heap, b.address)).collect();
+    let offsets = apart::pack_by_conflicts(&items, shares, heaps);
+    let tops = tops_of(blocks, &offsets, heaps);
+    let bytes = |tops: &[(u64, u64)]| tops.iter().map(|&(top, alignment)| heap_bytes(top, alignment)).sum::<u64>();
+    if bytes(&tops) < bytes(&first.1) { (offsets, tops) } else { first }
+}
+
+/// Each heap's top and alignment with `blocks` at `offsets`.
+fn tops_of(blocks: &[Block], offsets: &[u64], heaps: usize) -> Vec<(u64, u64)> {
+    let mut tops = vec![(0, 0); heaps];
+    for (block, at) in blocks.iter().zip(offsets) {
+        let (top, alignment) = &mut tops[block.heap];
+        *top = (*top).max(at + block.size);
+        *alignment = (*alignment).max(block.alignment);
+    }
+    // (A heap with none in it.)
+    tops.into_iter().map(|(top, alignment)| (top, if alignment == 0 { PAGE as u64 } else { alignment })).collect()
+}
+
+/// [`pack_placed`], largest first, each at the lowest offset.
+fn pack_largest_first(blocks: &[Block], shares: &[Vec<bool>], heaps: usize) -> (Vec<u64>, Vec<(u64, u64)>) {
     let mut order: Vec<usize> = (0..blocks.len()).collect();
     order.sort_by_key(|&i| (std::cmp::Reverse(blocks[i].size), blocks[i].address));
     let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps];
@@ -2485,15 +2509,7 @@ fn pack_placed(blocks: &[Block], shares: &[Vec<bool>], heaps: usize) -> (Vec<u64
             ends.insert(spot, end);
         }
     }
-    let tops = placed
-        .iter()
-        .map(|there| {
-            (
-                there.iter().map(|p| p.1).max().unwrap_or(0),
-                there.iter().map(|p| blocks[p.2].alignment).max().unwrap_or(PAGE as u64),
-            )
-        })
-        .collect();
+    let tops = tops_of(blocks, &offsets, heaps);
     (offsets, tops)
 }
 
@@ -3359,7 +3375,7 @@ mod tile_tests {
     use super::tiles::{Member, Uses, heap_byte, in_pieces, lay_out, lay_out_in, piece_at, piece_sizes, runs, sound, unbroken};
     use super::{
         Block, D3D12_RESOURCE_DESC, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, Pending, Span, buffer_desc, common_bytes,
-        heap_bytes, in_part, kept_apart, largest, pack_placed, page_slots, reserved_desc, tiles_for, whole_in_tiles,
+        heap_bytes, in_part, kept_apart, largest, pack_largest_first, pack_placed, page_slots, reserved_desc, tiles_for, whole_in_tiles,
     };
 
     const T: u64 = 64 << 10;
@@ -4011,9 +4027,11 @@ mod tile_tests {
     #[test]
     fn the_placed_layout_is_the_one_before_tiles() {
         // The switch off: each member at its largest placed or castable size
-        // ([`largest`] with no size in tiles), packed ([`pack_placed`]) into
-        // heaps of [`heap_bytes`]: the offsets and heaps as before.
+        // ([`largest`] with no size in tiles), packed ([`pack_largest_first`])
+        // into heaps of [`heap_bytes`]: the offsets and heaps as before. And
+        // [`pack_placed`] keeps that one or a smaller one as sound.
         let mut rnd = Rng(0x1234_5678_9abc_def1);
+        let mut smaller = 0;
         for _ in 0..300 {
             let n = 1 + rnd.below(40) as usize;
             let heaps_n = if rnd.below(2) == 0 { 1 } else { 3 };
@@ -4047,10 +4065,23 @@ mod tile_tests {
                     Block { address, size, alignment, heap }
                 })
                 .collect();
+            let (offsets, tops) = pack_largest_first(&blocks, &shares, heaps_n);
+            let bytes = |tops: &[(u64, u64)]| -> Vec<(u64, u64)> { tops.iter().map(|&(top, a)| (heap_bytes(top, a), a)).collect() };
+            let first = bytes(&tops);
+            assert_eq!((offsets, first.clone()), placed_as_before(&infos, &shares, heaps_n));
+            // The layout taken: each on its alignment, over none it may not lie over, inside its heap, and no larger.
             let (offsets, tops) = pack_placed(&blocks, &shares, heaps_n);
-            let heaps: Vec<(u64, u64)> = tops.iter().map(|&(top, a)| (heap_bytes(top, a), a)).collect();
-            assert_eq!((offsets, heaps), placed_as_before(&infos, &shares, heaps_n));
+            for (i, (a, &at)) in blocks.iter().zip(&offsets).enumerate() {
+                assert!(at.is_multiple_of(a.alignment) && at + a.size <= tops[a.heap].0 && a.alignment <= tops[a.heap].1);
+                for (j, (b, &other)) in blocks.iter().zip(&offsets).enumerate().skip(i + 1) {
+                    assert!(a.heap != b.heap || shares[i][j] || at + a.size <= other || other + b.size <= at, "{i} and {j}");
+                }
+            }
+            let sum = |heaps: &[(u64, u64)]| heaps.iter().map(|h| h.0).sum::<u64>();
+            assert!(sum(&bytes(&tops)) <= sum(&first));
+            smaller += usize::from(sum(&bytes(&tops)) < sum(&first));
         }
+        assert!(smaller > 0, "the other order never gave less");
     }
 
     #[test]
