@@ -876,4 +876,4 @@ impl Noting {
 
 #[cfg(test)]
 #[path = "noted_tests.rs"]
-mod tests;
+pub(in crate::render) mod tests;

@@ -11,7 +11,8 @@ use crate::d3d::err;
 /// What a texture is at in a list of ours.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Is {
-    /// Where every list finds and leaves it.
+    /// `COMMON`: where lists find and leave the textures of our passes, and those of the game that a list of our own was given
+    /// ([`super::layouts::Tracker::open`]).
     Home,
     /// Compute programs read it (the layout the older kind of barriers has for that too).
     Read,

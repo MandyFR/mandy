@@ -10,6 +10,12 @@ use leonida_core::title_code::player_copy;
 unsafe extern "system" {
     fn VirtualAlloc(at: *const u8, len: usize, kind: u32, protect: u32) -> *mut u8;
     fn GetCurrentThread() -> isize;
+    fn GetModuleHandleExA(flags: u32, at: usize, module: *mut usize) -> i32;
+    fn GetModuleFileNameA(module: usize, name: *mut u8, len: u32) -> u32;
+    fn AddVectoredExceptionHandler(
+        first: u32,
+        handler: unsafe extern "system" fn(*const [*const u8; 2]) -> i32,
+    ) -> usize;
     fn SetThreadAffinityMask(thread: isize, mask: usize) -> usize;
     fn SetThreadPriority(thread: isize, priority: i32) -> i32;
 }
@@ -39,8 +45,120 @@ pub fn title() -> Option<usize> {
                     .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len())
             };
         }
+        // SAFETY: a function that may be called so, for as long as the program runs.
+        unsafe { AddVectoredExceptionHandler(1, say_where) };
         Some(base as usize)
     })
+}
+
+/// A read or write where nothing is ends a test: says where in the title that was.
+unsafe extern "system" fn say_where(about: *const [*const u8; 2]) -> i32 {
+    // SAFETY: the system's record and the registers beside it.
+    let (code, at, registers) = unsafe {
+        let [record, context] = *about;
+        let registers = context.add(0x78).cast::<[usize; 17]>().read_unaligned();
+        let at = record.add(16).cast::<usize>().read();
+        (record.cast::<u32>().read(), at, registers)
+    };
+    if code == 0xC000_0005 {
+        let base = title().unwrap_or(0);
+        println!("nothing is there: at title+{:#x}", at.wrapping_sub(base));
+        let mut name = [0u8; 260];
+        // SAFETY: the system's own table of what is loaded; the stack of this thread.
+        let on_stack: Vec<_> = unsafe {
+            let mut module = 0usize;
+            GetModuleHandleExA(6, at, &mut module);
+            GetModuleFileNameA(module, name.as_mut_ptr(), 260);
+            let name = String::from_utf8_lossy(&name);
+            println!("{} +{:#x}", name.trim_end_matches('\0'), at - module);
+            let mut own = 0usize;
+            GetModuleHandleExA(6, say_where as *const () as usize, &mut own);
+            (0..160)
+                .map(|n| ((registers[4] & !7) as *const usize).add(n).read())
+                .filter_map(|v| match v {
+                    v if v > base && v < base + 0x600_0000 => Some(("title", v - base)),
+                    v if v > own && v < own + 0x20_0000 => Some(("own", v - own)),
+                    _ => None,
+                })
+                .collect()
+        };
+        println!("{on_stack:x?}");
+        println!("rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8 to r15: {registers:x?}");
+    }
+    0
+}
+
+/// For the tests that change the title's code or its data, and those that look at all of it: one at
+/// a time.
+pub fn alone() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Writes a jump to `to` over the title's code at `at`, for a test that nobody else runs that code
+/// beside.
+///
+/// # Safety
+/// `at` is in [`title`], fourteen bytes that nobody runs meanwhile.
+pub unsafe fn jump_to(at: usize, to: usize) {
+    let mut code = [0xFF, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    code[6..].copy_from_slice(&to.to_le_bytes());
+    // SAFETY: by contract.
+    unsafe { (at as *mut [u8; 14]).write(code) };
+}
+
+/// Runs `f` with a longer block of its own for this thread's variables, `set` by the caller where
+/// the title keeps its (it is the first program's, as in the title's own process).
+pub fn with_own_block(set: impl FnOnce(*mut u8), f: impl FnOnce()) {
+    const SIZE: usize = 0x4000;
+    #[repr(C, align(64))]
+    struct Block([u8; SIZE]);
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *const u8;
+    }
+    /// Puts the thread's block back, also if a test fails.
+    struct Back {
+        slots: *mut *mut u8,
+        before: *mut u8,
+        own: *mut u8,
+        len: usize,
+    }
+    impl Drop for Back {
+        fn drop(&mut self) {
+            // SAFETY: this thread's, as it was found.
+            unsafe {
+                self.slots.write(self.before);
+                self.before.copy_from_nonoverlapping(self.own, self.len);
+            }
+        }
+    }
+    let block = Box::leak(Box::new(Block([0; SIZE])));
+    let own = block.0.as_mut_ptr();
+    // SAFETY: this program's header, and this thread's block for it, which the longer one stands
+    // for until `f` is done.
+    unsafe {
+        let module = GetModuleHandleW(std::ptr::null());
+        let word = |at: usize| module.add(at).cast::<u32>().read_unaligned() as usize;
+        let table = module.add(word(word(0x3C) + 24 + 112 + 9 * 8));
+        let [from, to] = table.cast::<[usize; 2]>().read_unaligned();
+        let nought = table.add(32).cast::<u32>().read_unaligned() as usize;
+        let len = to - from + nought;
+        assert!(len <= 0x1000, "the title's are behind ours");
+        let slots: *mut *mut u8;
+        std::arch::asm!("mov {}, gs:[0x58]", out(reg) slots);
+        let before = slots.read();
+        own.copy_from_nonoverlapping(before, len);
+        set(own);
+        let _back = Back {
+            slots,
+            before,
+            own,
+            len,
+        };
+        slots.write(own);
+        f();
+    }
 }
 
 /// Four numbers where the title wants them: at a multiple of 16.

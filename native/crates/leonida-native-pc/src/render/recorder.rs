@@ -287,6 +287,9 @@ counts! {
     own_copied,
 }
 
+/// Said once, and counted from there on ([`Renderer::why`]).
+const ANOTHER_QUEUE: &str = "a list for a compute queue, though async compute is off";
+
 impl Renderer {
     #[expect(clippy::too_many_arguments, reason = "the parts it is made of")]
     pub(crate) fn new(
@@ -1074,6 +1077,10 @@ impl Recorder {
             r.why("no list of the engine's to run ours in front of");
             return false;
         }
+        if self.compute_queue && crate::engine::threads::one_queue() {
+            // (Targets and depth may rest in a layout such a queue does not take: [`super::textures::Tex::near`].)
+            r.why(ANOTHER_QUEUE);
+        }
         match r.lists.open(self.compute_queue) {
             Ok(mut open) => {
                 self.number = listing::number();
@@ -1192,7 +1199,7 @@ impl Recorder {
         self.tell();
     }
 
-    /// Records something of our own in a list by itself, with textures of ours at home for it. `false`: there is no list to be had.
+    /// Records something of our own in a list by itself, with textures of ours in `COMMON` for it. `false`: there is no list to be had.
     ///
     /// # Safety
     /// See [`Self::begin`].
@@ -1205,16 +1212,13 @@ impl Recorder {
         if let Some(open) = &mut self.open {
             self.r.lists.plain(open);
         }
-        textures.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
         self.mark(clock::ASIDE, || "lists of our own".into());
         let list = self.list();
-        self.tracker.emit(&list);
-        match &mut self.open {
+        let open = &mut self.open;
+        self.tracker.aside(&list, textures, || match open {
             Some(open) => clock::parts(clock::running(), open, || f(&list)),
             None => f(&list),
-        }
-        textures.iter().for_each(|t| self.tracker.after_visit(t, Range::whole(t)));
-        self.tracker.memory();
+        });
         self.worked = true;
         self.end();
         true

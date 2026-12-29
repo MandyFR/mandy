@@ -5,7 +5,6 @@ use std::mem::ManuallyDrop;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
 
 use super::super::testgpu::{Gpu, committed};
 
@@ -263,25 +262,13 @@ fn run(gpu: &Gpu, code: &[u8], picture: &[usize], early: [u32; 6]) -> [BTreeSet<
     sorted
 }
 
-fn warp() -> Gpu {
-    // SAFETY: plain creations.
-    unsafe {
-        let adapter: IDXGIAdapter1 = CreateDXGIFactory1::<IDXGIFactory4>().unwrap().EnumWarpAdapter().unwrap();
-        let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_1, &mut device).unwrap();
-        let device = device.unwrap();
-        let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
-        Gpu { device, queue }
-    }
-}
-
 #[test]
 fn a_tile_of_two_objects_is_not_taken_for_one_whatever_the_size_of_a_wave() {
     let picture = picture();
     let want = reckoned(&picture);
     assert!(want.iter().all(|w| w.len() > 100));
     let code = super::RENEWED.iter().find(|r| r.0 == HASH).unwrap().1[0];
-    for gpu in Gpu::get().into_iter().chain([warp()]) {
+    for gpu in Gpu::get().into_iter().chain([Gpu::software()]) {
         for early in [[0; 6], [1, 2, 3, 1, 2, 3], [3, 1, 2, 2, 3, 1]] {
             assert!(run(&gpu, code, &picture, early) == want, "{early:?}");
         }

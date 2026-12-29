@@ -80,7 +80,7 @@ impl Beds {
             }
         };
         // (Without a word that anything is done with it, or it would be one that was used just now and stay: it is only read. The job keeps both.)
-        // SAFETY: the caller's; both have the same shape and format, one is at home and the other as new, which is the same layout, and both are kept.
+        // SAFETY: the caller's; both have the same shape and format, one is at home and the other as new, where a copy reads and writes, and both are kept.
         if unsafe { r.aside(&[], |list| list.CopyResource(&beside.resource, &tex.resource)) } {
             self.job = Some(Job { object, tex, last, beside, frames: 0 });
         }

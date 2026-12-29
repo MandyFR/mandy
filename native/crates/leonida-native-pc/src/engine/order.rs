@@ -30,8 +30,11 @@
 //! The engine wakes its recording threads with the first job it queues, and they find only what is queued by then. With `LEONIDA_NATIVE_PHASES_WAKE_LATE`
 //! (on, `0`: as the engine has it) they are woken when all of them are: the usual engine's `wakes.rs`, as it stands there ([`crate::classic`]).
 //!
-//! Whoever records a long job goes before the engine's other threads as long as it does ([`raise`]): the engine's workers stand above its recording
-//! threads, and pushed the lighting's off its processor twelve times a frame.
+//! Whoever records a job goes before the engine's other threads as long as it does ([`raise`]): the engine's workers stand above its recording
+//! threads, and pushed the lighting's off its processor twelve times a frame. A short job is raised as well, for the card gets its list no sooner than
+//! those before it, but no further than to the rank the engine's workers ask for. With twelve processors or fewer those stand one lower than they ask
+//! (`system/threads.rs`), so whoever records any job stands above them; with more a short job is level with them and only a long one above. (origin:
+//! NOTICE.md; `LEONIDA_NATIVE_JOB_SHORT_RAISED=0`: only the long ones.)
 //!
 //! `LEONIDA_NATIVE_JOB_ORDER=0` leaves all of it as the engine has it. What was measured is in the log either way.
 use std::cell::Cell;
@@ -328,9 +331,16 @@ pub(crate) fn above_the_rest() -> THREAD_PRIORITY {
     *RANK.get_or_init(|| if std::thread::available_parallelism().map_or(1, |n| n.get()) > 12 { THREAD_PRIORITY_TIME_CRITICAL } else { THREAD_PRIORITY_HIGHEST })
 }
 
-/// The calling thread goes before the engine's others from now on. What it was before, if it has to be put back.
-fn raise() -> Option<i32> {
-    let rank = above_the_rest();
+/// Whether who records a short job is raised too.
+fn short_too() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::render::stays_on("LEONIDA_NATIVE_JOB_SHORT_RAISED"))
+}
+
+/// The calling thread is raised from now on: above the engine's workers for a `long` job, for a short one to the rank they ask for. What it was before, if it
+/// has to be put back.
+fn raise(long: bool) -> Option<i32> {
+    let rank = if long { above_the_rest() } else { THREAD_PRIORITY_HIGHEST };
     // SAFETY: the calling thread's own.
     unsafe {
         let me = GetCurrentThread();
@@ -511,7 +521,8 @@ impl State {
         let began = self.now();
         kind.ready.store(ready_at(kind.ready.load(Relaxed), kind.taken.load(Relaxed), began), Relaxed);
         kind.begins.store(average(kind.begins.load(Relaxed), began.max(1)), Relaxed);
-        let own = if self.on && kind.takes.load(Relaxed) >= LONG { raise() } else { None };
+        let long = kind.takes.load(Relaxed) >= LONG;
+        let own = if self.on && (long || short_too()) { raise(long) } else { None };
         let noted = crate::render::noted::job(took.kind);
         BUILDS.set(false);
         let answer = super::phases::records(f);
@@ -897,18 +908,34 @@ mod tests {
     }
 
     #[test]
-    fn a_long_job_goes_before_others_only_while_it_is_recorded() {
+    fn whoever_records_a_job_goes_before_others_until_it_is_done() {
         // SAFETY: the thread's own.
         let rank = || unsafe { GetThreadPriority(GetCurrentThread()) };
         let ring = Ring::new(0, true);
         ring.takes(&[(1, LONG), (2, LONG - 1)]);
         let own = rank();
-        assert!(ring.state.record(Took { kind: 1, ahead: false, builds: false }, rank) > own);
-        assert_eq!(rank(), own);
-        assert_eq!(ring.state.record(Took { kind: 2, ahead: false, builds: false }, rank), own);
+        // (A kind that was never recorded has no length yet.)
+        for (kind, raised) in [(1, above_the_rest()), (2, THREAD_PRIORITY_HIGHEST), (3, THREAD_PRIORITY_HIGHEST)] {
+            assert_eq!(ring.state.record(Took { kind, ahead: false, builds: false }, rank), raised.0, "kind {kind}");
+            assert_eq!(rank(), own, "kind {kind}");
+        }
         let off = Ring::new(0, false);
         off.takes(&[(1, LONG)]);
-        assert_eq!(off.state.record(Took { kind: 1, ahead: false, builds: false }, rank), own);
+        for kind in [1, 2] {
+            assert_eq!(off.state.record(Took { kind, ahead: false, builds: false }, rank), own);
+        }
+    }
+
+    #[test]
+    fn a_short_job_lowers_nobody() {
+        // SAFETY: the thread's own.
+        let rank = || unsafe { GetThreadPriority(GetCurrentThread()) };
+        // SAFETY: as above.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) }.unwrap();
+        let ring = Ring::new(0, true);
+        ring.takes(&[(2, LONG - 1)]);
+        assert_eq!(ring.state.record(Took { kind: 2, ahead: false, builds: false }, rank), THREAD_PRIORITY_TIME_CRITICAL.0);
+        assert_eq!(rank(), THREAD_PRIORITY_TIME_CRITICAL.0);
     }
 
     #[test]

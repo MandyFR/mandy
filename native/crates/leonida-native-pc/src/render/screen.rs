@@ -23,6 +23,7 @@ use windows::core::{BOOL, Interface};
 
 use super::canvas::{self, Canvas};
 use super::laid::Wanted;
+use super::queues::Queue;
 use super::slow::{self, On};
 use super::submit::lock;
 use super::textures::{Tex, Textures};
@@ -88,7 +89,7 @@ pub(crate) struct Screen(Arc<Mutex<State>>);
 
 struct State {
     device: ID3D12Device,
-    queue: ID3D12CommandQueue,
+    queue: Queue,
     textures: Arc<Textures>,
     shots: Box<dyn Shots>,
     /// The window for pictures of a size, once there is one.
@@ -129,7 +130,7 @@ impl Screen {
     /// `queue`: the one the engine's graphics lists run on.
     pub(crate) fn new(
         device: &ID3D12Device,
-        queue: ID3D12CommandQueue,
+        queue: Queue,
         textures: Arc<Textures>,
         shots: Box<dyn Shots>,
         window: fn([u32; 2]) -> Option<usize>,
@@ -371,9 +372,14 @@ impl State {
         let read = unsafe {
             let bright = planes[under].colours == BRIGHT;
             let (texture, format_of_it) = (&picture.resource, format);
+            // (Frame Warp takes it in `COMMON` alone. The window's own passes read it at home. Asked once: the player may turn it on or off meanwhile.)
+            let opened = warp::wanted();
+            if opened {
+                super::layouts::lay_open(&list, &picture, true);
+            }
             let turned = if gathers {
                 let of = warp::Picture { texture, size: picture_is, format: format_of_it };
-                let turned = self.warp.before_streamline(&self.device, &list, of, inputs.as_ref(), canvas.is_filled().then_some(size), &mut flight.keeps);
+                let turned = self.warp.before_streamline(opened, &self.device, &list, of, inputs.as_ref(), canvas.is_filled().then_some(size), &mut flight.keeps);
                 turned.map(|(texture, said)| {
                     field = Some(said);
                     texture
@@ -384,8 +390,11 @@ impl State {
                 self.warp.aside();
                 None
             } else {
-                self.warp.shows(&self.device, &list, warp::Picture { texture, size: picture_is, format: format_of_it }, &mut flight.keeps)
+                self.warp.shows(opened, &self.device, &list, warp::Picture { texture, size: picture_is, format: format_of_it }, &mut flight.keeps)
             };
+            if opened {
+                super::layouts::lay_open(&list, &picture, false);
+            }
             let under = || Part { texture: turned.as_ref().unwrap_or(texture), format: format_of_it, bright };
             if let Some((plain, view)) = &plain {
                 let laid = Laid { under: under(), over: None, white: chain.white };
@@ -777,7 +786,7 @@ struct Flight {
 /// The window's own queue, and its lists. On the engine's a picture whose time has come would wait for all the engine has drawn since: with a card that has
 /// all it can do that is a frame or two, and the pictures between two frames would come out right behind one another. This one goes first.
 struct Front {
-    queue: ID3D12CommandQueue,
+    queue: Queue,
     air: Air,
 }
 
@@ -788,8 +797,7 @@ impl Front {
 
     fn of(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE, priority: D3D12_COMMAND_QUEUE_PRIORITY, what: &'static str) -> Result<Front, String> {
         let desc = D3D12_COMMAND_QUEUE_DESC { Type: kind, Priority: priority.0, ..Default::default() };
-        // SAFETY: a plain creation.
-        let queue = unsafe { device.CreateCommandQueue(&desc) }.map_err(err(what))?;
+        let queue = Queue::new(device, &desc).map_err(err(what))?;
         Ok(Front { queue, air: Air { kind, ..Air::new(device)? } })
     }
 }

@@ -29,13 +29,16 @@ mod balls;
 mod curves;
 mod hidden;
 mod keys;
+mod marks;
+mod seen;
+mod stages;
 #[cfg(test)]
 mod testing;
 mod waits;
 
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 
-use leonida_core::title_code::Code;
+use leonida_core::title_code::{Code, call_bytes};
 
 /// Where the title is mapped.
 static TITLE: AtomicUsize = AtomicUsize::new(0);
@@ -44,11 +47,30 @@ fn title() -> usize {
     TITLE.load(Relaxed)
 }
 
-/// One of the title's functions, by where it is in the image and all of its code, and ours.
+/// One of the title's functions (or a stretch of one that is only entered at its beginning), by
+/// where it is in the image and all of its code, and ours.
 pub struct Function {
     pub rva: usize,
     code: Code,
     ours: fn() -> usize,
+}
+
+/// A call of the title's that goes to ours, while its other calls of the same function, and ours
+/// where it wants, go on to the title's.
+pub struct Call {
+    pub rva: usize,
+    /// What it calls in the title.
+    target: usize,
+    ours: fn() -> usize,
+}
+
+/// What is written where one of ours is put in place: five bytes, either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Put {
+    /// A jump, over the beginning of a function.
+    Jump,
+    /// A call, over a call.
+    Call,
 }
 
 /// Functions that are switched together.
@@ -58,6 +80,9 @@ pub struct Group {
     /// Its switch, behind `LEONIDA_` or `LEONIDA_NATIVE_`.
     pub switch: &'static str,
     pub functions: &'static [Function],
+    pub calls: &'static [Call],
+    /// The title's code that ours count on beside those, and where it is.
+    known: &'static [(usize, Code)],
 }
 
 macro_rules! function {
@@ -70,6 +95,17 @@ macro_rules! function {
     };
 }
 
+macro_rules! call {
+    ($rva:literal => $target:literal, $ours:path) => {
+        Call {
+            rva: $rva,
+            target: $target,
+            ours: || $ours as *const () as usize,
+        }
+    };
+}
+
+/// In this order they go in: what one writes is in no code that a later one looks at.
 pub static GROUPS: &[Group] = &[
     Group {
         name: "curves",
@@ -85,6 +121,8 @@ pub static GROUPS: &[Group] = &[
             ),
             function!(0x54A_27D0, 647, 0x4885_60AF_C8F3_7553, curves::along),
         ],
+        calls: &[],
+        known: &[],
     },
     Group {
         name: "triangles that hide",
@@ -95,6 +133,8 @@ pub static GROUPS: &[Group] = &[
             0x4EFE_6036_8833_8187,
             hidden::put_in_tiles
         )],
+        calls: &[],
+        known: &[],
     },
     Group {
         name: "jobs that wait",
@@ -105,6 +145,8 @@ pub static GROUPS: &[Group] = &[
             0x4D73_464F_CD4A_537C,
             waits::done
         )],
+        calls: &[],
+        known: &[],
     },
     Group {
         name: "balls that hold a place",
@@ -115,6 +157,8 @@ pub static GROUPS: &[Group] = &[
             0x245E_5781_0ED9_4C86,
             balls::holding
         )],
+        calls: &[],
+        known: &[],
     },
     Group {
         name: "values from keys",
@@ -125,6 +169,69 @@ pub static GROUPS: &[Group] = &[
             0x83A5_EFDA_CDB1_E344,
             keys::at_time
         )],
+        calls: &[],
+        known: &[],
+    },
+    Group {
+        name: "stages that others wait for",
+        switch: "SOONER_STAGES",
+        functions: &[
+            function!(0x4E7_EEA0, 688, 0x5F20_4BF2_7508_6EFF, stages::done),
+            function!(0x4E7_F170, 461, 0x2596_AE9A_6EC1_4AE0, stages::release),
+        ],
+        calls: &[],
+        known: &[],
+    },
+    Group {
+        name: "marks of what is used",
+        switch: "SOONER_MARKS",
+        functions: &[function!(
+            0x4D9_EDF0,
+            93,
+            0x339F_954E_E19A_C876,
+            marks::used
+        )],
+        calls: &[],
+        known: &[],
+    },
+    Group {
+        name: "what becomes of what is seen",
+        switch: "SOONER_LINES",
+        functions: &[function!(
+            0x4F2_AB60,
+            1405,
+            0xB110_0251_E903_2131,
+            seen::emitted
+        )],
+        calls: &[],
+        known: &[
+            (0x9_67E0, Code::new(1661, 0x5441_C274_39AE_F5A2)),
+            (0x4E7_CD20, Code::new(1160, 0x2981_12F4_B3E7_18A2)),
+            (0x4F2_B110, Code::new(326, 0x1712_A217_3297_BEC7)),
+            (0x4F2_B260, Code::new(27, 0x181C_B6C5_F9D2_95FB)),
+            (0x4F2_B280, Code::new(70, 0xF28E_BF2C_949E_95F5)),
+            (0x4F2_B2D0, Code::new(101, 0xA4B1_D7E5_E78D_BAA4)),
+        ],
+    },
+    Group {
+        name: "grids of small things",
+        switch: "SOONER_GRIDS",
+        functions: &[],
+        calls: &[
+            call!(0xA_45C3 => 0x4EF_DE00, seen::grid_bounds),
+            call!(0xA_52AA => 0x4EF_DE00, seen::grid_bounds),
+            call!(0xA_5BE8 => 0x4E9_A620, seen::grid_touched),
+            call!(0xA_5C44 => 0x4E9_A620, seen::grid_touched),
+            call!(0xA_5CB9 => 0x4E9_A620, seen::grid_touched),
+            call!(0xA_5D2E => 0x4E9_A620, seen::grid_touched),
+        ],
+        known: &[
+            // (What is before it is not as in the file: the loader puts calls there.)
+            (0x4EF_DE51, Code::new(716, 0x5C35_30AA_E460_3E00)),
+            (0x4EF_E190, Code::new(3488, 0xC4CD_1876_1B0D_3D64)),
+            (0x4E9_A620, Code::new(163, 0x24D8_8609_5D76_E7C3)),
+            (0x4E9_A6D0, Code::new(1982, 0xDD0A_6478_D34D_8FBA)),
+        ],
     },
 ];
 
@@ -150,35 +257,53 @@ impl Function {
     }
 }
 
-/// Puts the functions of every group `wanted` in place: `replace` gets where a function is, its
-/// first bytes and ours. What came of each group is said in order; one of which any code is
+impl Call {
+    /// How its five bytes are, if they call what they are known to.
+    ///
+    /// # Safety
+    /// The title is mapped at `base`.
+    unsafe fn stands(&self, base: usize) -> Option<[u8; 5]> {
+        // SAFETY: by contract.
+        let begins = unsafe { *((base + self.rva) as *const [u8; 5]) };
+        (begins == call_bytes(self.rva, self.target)).then_some(begins)
+    }
+}
+
+/// Puts the functions of every group `wanted` in place: `replace` gets what to write, where, the
+/// five bytes there and ours. What came of each group is said in order; one of which any code is
 /// another's is left alone, all of it.
 ///
 /// # Safety
-/// The title is mapped at `base` and none of it runs yet. `replace` puts a jump there.
+/// The title is mapped at `base` and none of it runs yet. `replace` puts a jump or a call there.
 pub unsafe fn place(
     base: usize,
     wanted: impl Fn(&Group) -> bool,
-    mut replace: impl FnMut(usize, &[u8; 5], usize) -> Result<(), String>,
+    mut replace: impl FnMut(Put, usize, &[u8; 5], usize) -> Result<(), String>,
 ) -> Vec<(&'static Group, Result<(), String>)> {
     TITLE.store(base, Relaxed);
-    let group = |group: &Group| {
+    let mut group = |group: &Group| {
         let mut stand = Vec::new();
+        let another = |rva: usize| format!("the code at +{rva:#x} is another");
         for f in group.functions {
             // SAFETY: by contract.
-            let begins = unsafe { f.stands(base) };
-            stand.push((
-                f,
-                begins.ok_or(format!("the code at +{:#x} is another", f.rva))?,
-            ));
+            let begins = unsafe { f.stands(base) }.ok_or_else(|| another(f.rva))?;
+            stand.push((Put::Jump, f.rva, begins, f.ours));
         }
-        for (f, begins) in stand {
-            replace(base + f.rva, &begins, (f.ours)())
-                .map_err(|e| format!("+{:#x}: {e}; those before it are in place", f.rva))?;
+        for c in group.calls {
+            // SAFETY: by contract.
+            let begins = unsafe { c.stands(base) }.ok_or_else(|| another(c.rva))?;
+            stand.push((Put::Call, c.rva, begins, c.ours));
+        }
+        for (rva, code) in group.known {
+            // SAFETY: by contract.
+            unsafe { code.read(base + rva) }.ok_or_else(|| another(*rva))?;
+        }
+        for (put, rva, begins, ours) in stand {
+            replace(put, base + rva, &begins, ours())
+                .map_err(|e| format!("+{rva:#x}: {e}; those before it are in place"))?;
         }
         Ok(())
     };
-    let mut group = group;
     GROUPS
         .iter()
         .filter(|g| usable() && wanted(g))
@@ -192,6 +317,7 @@ mod tests {
 
     #[test]
     fn every_function_is_the_one_named() {
+        let _one = testing::alone();
         let Some(base) = testing::title() else { return };
         let mut others = Vec::new();
         for f in GROUPS.iter().flat_map(|g| g.functions) {
@@ -203,11 +329,49 @@ mod tests {
                 others.push(format!("{:#x}: {is:x?}", f.rva));
             }
         }
+        for c in GROUPS.iter().flat_map(|g| g.calls) {
+            // SAFETY: the title is mapped there.
+            if unsafe { c.stands(base) }.is_none() {
+                others.push(format!("{:#x} does not call {:#x}", c.rva, c.target));
+            }
+        }
+        for (rva, code) in GROUPS.iter().flat_map(|g| g.known) {
+            // SAFETY: as above.
+            let found =
+                unsafe { std::slice::from_raw_parts((base + rva) as *const u8, code.length()) };
+            if !code.is(found) {
+                others.push(format!("{rva:#x}: {:x?}", Code::of(found)));
+            }
+            // The loader puts calls where the title asks for its thread's own.
+            let own = |b: &[u8]| b[0] == 0x65 && b[2] == 0x8B && b[4..] == [0x25, 0x58, 0, 0, 0];
+            if found.windows(9).any(own) {
+                others.push(format!(
+                    "{rva:#x} is not as in the file when the title runs"
+                ));
+            }
+        }
         assert!(others.is_empty(), "{others:#?}");
     }
 
     #[test]
+    fn no_group_writes_where_a_later_one_looks() {
+        for (n, group) in GROUPS.iter().enumerate() {
+            let places = group.functions.iter().map(|f| f.rva);
+            for rva in places.chain(group.calls.iter().map(|c| c.rva)) {
+                for later in &GROUPS[n + 1..] {
+                    let functions = later.functions.iter().map(|f| (f.rva, f.code));
+                    for (at, code) in functions.chain(later.known.iter().copied()) {
+                        let apart = rva + 5 <= at || rva >= at + code.length();
+                        assert!(apart, "{} at {rva:#x}, {}", group.name, later.name);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_group_goes_in_whole_or_not_at_all() {
+        let _one = testing::alone();
         let Some(base) = testing::title() else { return };
         let mut placed = Vec::new();
         // SAFETY: the title is mapped there; nothing is written.
@@ -215,7 +379,7 @@ mod tests {
             place(
                 base,
                 |_| true,
-                |at, begins, _| {
+                |_, at, begins, _| {
                     assert_eq!(*(at as *const [u8; 5]), *begins);
                     placed.push(at - base);
                     Ok(())
@@ -225,8 +389,10 @@ mod tests {
         assert!(said.iter().all(|(_, done)| done.is_ok()));
         let all: Vec<_> = GROUPS
             .iter()
-            .flat_map(|g| g.functions)
-            .map(|f| f.rva)
+            .flat_map(|g| {
+                let functions = g.functions.iter().map(|f| f.rva);
+                functions.chain(g.calls.iter().map(|c| c.rva))
+            })
             .collect();
         assert_eq!(placed, all);
         // Of an image that is another nothing is touched.
@@ -237,11 +403,13 @@ mod tests {
             place(
                 empty.as_ptr() as usize,
                 |_| true,
-                |_, _, _| panic!("nothing is there"),
+                |_, _, _, _| panic!("nothing is there"),
             )
         };
         assert!(said.iter().all(|(_, done)| done.is_err()));
         // SAFETY: as above.
-        assert!(unsafe { place(base, |_| false, |_, _, _| panic!("none is wanted")) }.is_empty());
+        assert!(
+            unsafe { place(base, |_| false, |_, _, _, _| panic!("none is wanted")) }.is_empty()
+        );
     }
 }
