@@ -421,7 +421,7 @@ fn say_copy_refusal(
     said: &AtomicU32, why: CopyRefusal, slot: usize, resource: usize, desc: Option<&D3D12_RESOURCE_DESC>,
     bound_at: u64, next: u64,
 ) {
-    LET_GO[slot][3].store(why as u64 + 1, Relaxed);
+    became(slot, resource, why as u64 + 1);
     if !tracing::enabled!(tracing::Level::WARN) { return; }
     let bit = why.bit();
     if said.fetch_or(bit, Relaxed) & bit == 0 {
@@ -517,7 +517,7 @@ pub(crate) fn copy_let_go(list: &HostList, slot: usize, resource: usize, texture
     record_copy(&list.list, &ours.texture, &texture.texture, layout);
     let at = super::next_upscale();
     copied()[slot] = Some(Copied { at, resource, of: ours });
-    LET_GO[slot][3].store(WAS_COPIED, Relaxed);
+    became(slot, resource, WAS_COPIED);
     if_never_sent(list, move || {
         copied()[slot].take_if(|c| c.stands_for(resource, at));
     });
@@ -596,6 +596,13 @@ pub(crate) fn guide_slot(resource: usize) -> Option<(usize, u64)> {
 static LET_GO: [[AtomicU64; 4]; 3] = [const { [const { AtomicU64::new(0) }; 4] }; 3];
 const WAS_COPIED: u64 = 100;
 const WAS_KEPT: u64 = 200;
+
+/// Notes what became of `resource`, unless another was let go from its slot since.
+fn became(slot: usize, resource: usize, what: u64) {
+    if LET_GO[slot][0].load(Relaxed) == resource as u64 {
+        LET_GO[slot][3].store(what, Relaxed);
+    }
+}
 
 fn slot_in(shown: &[Shown; SETS], resource: usize) -> Option<(usize, u64)> {
     shown.iter().find_map(|row| {
@@ -790,13 +797,15 @@ mod tests {
         let subscriber = tracing_subscriber::fmt().with_max_level(tracing::Level::WARN)
             .with_ansi(false).with_writer({ let output = output.clone(); move || Capture(output.clone()) }).finish();
         let said = AtomicU32::new(0);
+        LET_GO[1][0].store(42, Relaxed);
         let desc = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, MipLevels: 2, DepthOrArraySize: 1, ..Default::default() };
         tracing::subscriber::with_default(subscriber, || {
             for _ in 0..2 { say_copy_refusal(&said, CopyRefusal::Mips, 1, 42, Some(&desc), 7, 8); }
         });
         let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
         assert_eq!(output.matches("guide copy not made").count(), 1, "{output}");
-        assert_eq!(LET_GO[1][3].load(Relaxed), CopyRefusal::Mips as u64 + 1);
+        became(1, 43, WAS_COPIED);
+        assert_eq!(LET_GO[1][3].load(Relaxed), CopyRefusal::Mips as u64 + 1, "another resource's end is not this one's");
         assert!(output.contains("mip_levels=Some(2)") && output.contains("mip_levels differs from 1"), "{output}");
     }
 
