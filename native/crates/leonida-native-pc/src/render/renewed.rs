@@ -68,6 +68,24 @@ static SOUND_LAMPS: [(u64, &[&[u8]]); 7] = lamps! {
     0xc078_2359_1d4c_66c0 "c07823591d4c66c0": "-tabled", "";
 };
 
+/// Those without the `fast` flag, which AMD's cards take unless `LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS` is off, as the pack's own there. (No pack
+/// for them has the filters with their views at registers: that form is the usual one.)
+static EXACT_LAMPS: [(u64, &[&[u8]]); 7] = lamps! {
+    0x96cc_b14e_f981_fd85 "96ccb14ef981fd85": "-sound-exact", "-no-rays-exact";
+    0x0e64_f14f_ae06_0d04 "0e64f14fae060d04": "-sound-exact", "-no-rays-exact";
+    0x002e_93a6_cc2a_a355 "002e93a6cc2aa355": "-sound-exact", "-no-rays-exact";
+    0xdbdb_f362_9872_7135 "dbdbf36298727135": "-sound-exact", "-no-rays-exact";
+    0x07c9_3bfb_77fe_cebb "07c93bfb77fecebb": "-sound-exact", "-no-rays-exact";
+    0xb1eb_5db3_61c1_0621 "b1eb5db361c10621": "-tabled", "-exact";
+    0xc078_2359_1d4c_66c0 "c07823591d4c66c0": "-tabled", "-exact";
+};
+
+/// The converter's switch of that name, read as it does.
+fn exact() -> bool {
+    static IS: OnceLock<bool> = OnceLock::new();
+    *IS.get_or_init(|| !std::env::var("LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS").is_ok_and(|v| v.trim().is_empty() || is_off(Some(&v))))
+}
+
 /// `LEONIDA_NATIVE_LAMP_SHADOWS=0`: the pack's own programs of the lamps' shadows run.
 fn plain_lamps() -> bool {
     static IS: OnceLock<bool> = OnceLock::new();
@@ -155,6 +173,7 @@ fn lamps_now() -> &'static [Program] {
     match (plain_lamps(), ON_AMD.load(Relaxed)) {
         (false, _) => &[],
         (true, false) => &LAMPS,
+        (true, true) if exact() => &EXACT_LAMPS,
         (true, true) => &SOUND_LAMPS,
     }
 }

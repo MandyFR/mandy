@@ -37,6 +37,8 @@ struct Job<'a> {
     /// Its views at registers.
     tabled: bool,
     raw: bool,
+    /// Without the `fast` flag on any operation (`-Gis`), for a Radeon (`emit::exact_replacements`).
+    exact: bool,
     /// The header in front of it, if any: `no_rays.hlsli`, whose rays all miss, for a card that refuses a program that traces, and
     /// `sound_rays.hlsli`, which keeps a ray without a place or a way from the card, for a Radeon.
     behind: &'static str,
@@ -59,21 +61,24 @@ fn main() {
         .collect();
     sources.sort();
     // Each as it is, and those with a `.tabled` file with their views at registers too.
-    let mut jobs: Vec<Job> = sources.iter().map(|(name, from)| Job { name: name.clone(), from, tabled: false, raw: false, behind: "" }).collect();
-    jobs.extend(sources.iter().filter(|(name, _)| root.join(format!("{name}.tabled")).is_file()).map(|(name, from)| Job { name: format!("{name}.tabled"), from, tabled: true, raw: false, behind: "" }));
+    let mut jobs: Vec<Job> = sources.iter().map(|(name, from)| Job { name: name.clone(), from, tabled: false, raw: false, exact: false, behind: "" }).collect();
+    jobs.extend(sources.iter().filter(|(name, _)| root.join(format!("{name}.tabled")).is_file()).map(|(name, from)| Job { name: format!("{name}.tabled"), from, tabled: true, raw: false, exact: false, behind: "" }));
     // And those that trace once more without, and with sound rays alone.
     let traces = |name: &str| root.join(format!("{name}.views")).is_file();
     for (form, behind) in [("no-rays", "no_rays.hlsli"), ("sound", "sound_rays.hlsli")] {
-        jobs.extend(sources.iter().filter(|(name, _)| traces(name)).map(|(name, from)| Job { name: format!("{name}.{form}"), from, tabled: false, raw: false, behind }));
+        jobs.extend(sources.iter().filter(|(name, _)| traces(name)).map(|(name, from)| Job { name: format!("{name}.{form}"), from, tabled: false, raw: false, exact: false, behind }));
     }
-    let raw: Vec<Job> = jobs.iter().filter(|j| j.name.starts_with(RAW.0)).map(|j| Job { name: format!("{}.raw", j.name), raw: true, ..*j }).collect();
+    // And all of them once more for a Radeon: exact, with sound rays alone where one traces, and those that trace without rays.
+    jobs.extend(sources.iter().map(|(name, from)| Job { name: format!("{name}.exact"), from, tabled: false, raw: false, exact: true, behind: if traces(name) { "sound_rays.hlsli" } else { "" } }));
+    jobs.extend(sources.iter().filter(|(name, _)| traces(name)).map(|(name, from)| Job { name: format!("{name}.no-rays.exact"), from, tabled: false, raw: false, exact: true, behind: "no_rays.hlsli" }));
+    let raw: Vec<Job> = jobs.iter().filter(|j| j.name.starts_with(RAW.0) && !j.exact).map(|j| Job { name: format!("{}.raw", j.name), raw: true, ..*j }).collect();
     assert!(!raw.is_empty(), "{} is not there for its raw form", RAW.0);
     jobs.extend(raw);
     let (next, failed) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
     std::thread::scope(|s| {
         for _ in 0..4 {
             s.spawn(|| {
-                while let Some(Job { name, from, tabled, raw, behind }) = jobs.get(next.fetch_add(1, Relaxed)) {
+                while let Some(Job { name, from, tabled, raw, exact, behind }) = jobs.get(next.fetch_add(1, Relaxed)) {
                     let profile = match name.split('.').nth(1).expect("two parts") {
                         "compute" => "cs_6_6",
                         "pixel" => "ps_6_6",
@@ -97,6 +102,7 @@ fn main() {
                     let run = Command::new(&dxc)
                         .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug", "-DLEONIDA_NATIVE_VIEW_HEAP_SIZE=1000000u"])
                         .args(tabled.then_some("-DLEONIDA_NATIVE_PACK_TABLES"))
+                        .args(exact.then_some("-Gis"))
                         .arg("-I")
                         .arg(&root)
                         .arg(&source)
@@ -143,9 +149,9 @@ fn main() {
             true => format!("Some({})", put(format!("{name}.{form}"))),
             false => "None".to_owned(),
         };
-        let (no_rays, sound) = (traced("no-rays"), traced("sound"));
-        let code = put(name.clone());
-        list += &format!("        Ours {{ hash: 0x{hash}, stage: {stage:?}, code: {code}, views: {}, interface: {}, tabled: {tabled}, raw: {raw}, no_rays: {no_rays}, sound: {sound}, registers: {} }},\n", text("views"), text("interface"), text("tabled"));
+        let (no_rays, sound, no_rays_exact) = (traced("no-rays"), traced("sound"), traced("no-rays.exact"));
+        let (code, exact) = (put(name.clone()), put(format!("{name}.exact")));
+        list += &format!("        Ours {{ hash: 0x{hash}, stage: {stage:?}, code: {code}, views: {}, interface: {}, tabled: {tabled}, raw: {raw}, no_rays: {no_rays}, sound: {sound}, exact: {exact}, no_rays_exact: {no_rays_exact}, registers: {} }},\n", text("views"), text("interface"), text("tabled"));
     }
     list += "    ]\n}\n";
     std::fs::write(out.join("ours.bin"), all).expect("our programs");

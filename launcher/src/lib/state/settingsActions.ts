@@ -1,6 +1,6 @@
 import type { LaunchOptions } from '../backend/types'
 import type { Lang } from '../i18n/index.svelte'
-import type { LayoutRow } from '../settings/layout'
+import { onByItself, type LayoutRow } from '../settings/layout'
 import { MENU_PREFIX, xefgWrites } from '../settings/rules'
 import type { ThemeId } from './theme'
 import type { Stores } from './stores'
@@ -48,7 +48,10 @@ export function commitRow(stores: Stores, row: LayoutRow, input: RowInput): void
       return
     }
     case 'f1':
-      stores.settings.setValue(MENU_PREFIX + source.key, input === true ? '1' : 'default')
+      stores.settings.setValue(
+        MENU_PREFIX + source.key,
+        input === onByItself(source.key) ? 'default' : input === true ? '1' : '0',
+      )
       return
     case 'app':
       if (source.key === 'language') stores.settings.setLanguage(String(input) as '' | Lang)

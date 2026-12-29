@@ -1664,6 +1664,8 @@
   "settings.graphics.gameDisplay.option.last": "Zuletzt benutzt",
   "settings.graphics.gameDisplay.option.primary": "Hauptbildschirm",
   "settings.graphics.gameDisplay.unnamed": "Bildschirm",
+  "settings.graphics.rayTracing.hint": "Realistisches Licht, Schatten und Spiegelungen. Ausschalten hilft kleinen Grafikkarten und Macs mit 16 GB, aber Innenräume sind dunkler. Dieselbe Einstellung wie in F1; gilt nach einem Neustart des Spiels",
+  "settings.graphics.rayTracing.label": "Raytracing",
   "settings.graphics.resolution.hint": "Die Größe des Bildes auf dem Bildschirm. Auto nimmt die des Bildschirms, auf dem sich das Spiel öffnet",
   "settings.graphics.resolution.label": "Auflösung",
   "settings.graphics.resolution.option.1280x720": "1280 × 720",

@@ -80,6 +80,7 @@ const SIGNS: &[(&str, char)] = &[
     ("vehicle.spawn_inside", '\u{e73e}'),
     ("vehicle.repair", '\u{e90f}'),
     ("vehicle.fix_tyres", '\u{e90f}'),
+    ("vehicle.refuel", '\u{eb42}'),
     ("vehicle.clean", '\u{eb42}'),
     ("vehicle.flip", '\u{e7ad}'),
     ("vehicle.launch", '\u{e74a}'),
