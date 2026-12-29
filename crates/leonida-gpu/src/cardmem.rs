@@ -1052,7 +1052,7 @@ pub(crate) struct CardMemory {
 /// Whether the card is small for the heaps' defaults: a discrete card of
 /// [`SMALL_DEFAULTS_MIN_MB`] to [`SMALL_DEFAULTS_MAX_MB`], or a larger one the
 /// launch holds to no more than that; not known (`None`) or UMA, not.
-fn small_for_heaps(card: Option<CardMemory>) -> bool {
+pub(crate) fn small_for_heaps(card: Option<CardMemory>) -> bool {
     small_for_heaps_at(card, LAUNCHED.load(Relaxed))
 }
 
