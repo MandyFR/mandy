@@ -940,7 +940,9 @@ pub fn make<C: AsRef<[u8]> + Sync>(
         }
         _ => HashSet::new(),
     };
-    let taken = |hash| before.as_ref().filter(|_| !anew_here.contains(&hash)).and_then(|before| before.has(hash));
+    // (A Radeon's are all made anew behind a pack before number 5: 691 of its 2,682 compute programs are others, `emit::joins_apart`, and of every stage
+    // those that ask for a buffer's size, `emit::heap_indices_apart`.)
+    let taken = |hash| before.as_ref().filter(|before| !anew_here.contains(&hash) && !(card.amd && !card.mac && before.since < 5)).and_then(|before| before.has(hash));
     let refused: &[u64] = if card.nvidia { &REFUSED } else { &[] };
     make_of(containers, card, &taken, refused, work, out, threads, check, tell, &|hash, container| program(hash, container, behind.contains(&hash)))
 }

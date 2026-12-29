@@ -105,6 +105,10 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
   larp#3990 (GPL-3.0-or-later).
 - **64-bit numbers compared by their dwords on AMD's cards** (`leonida_native_shader` `emit/lower.rs`, `Lower::compare64`): as in the classic renderer; whose it is
   says `docs/credits.md`.
+- **A descriptor joined behind a branch is each lane's own on AMD's cards** (`leonida_native_shader` `emit/mod.rs`, `joins_apart`): as in the classic renderer, after
+  VGLALALA's vodka-rdna (`e48536b`, GPL-3.0-or-later), by way of Palmline (`47b8ec9`).
+- **Two equal places in the heap that stay two on AMD's cards** (`leonida_native_shader` `emit/bitcode/opt.rs`, `heap_places`): as in the classic renderer, after
+  LarpCity's `1759379` and `c17045a` (SnakeD, gamingwithhomie, GPL-3.0-or-later).
 - **Which Radeons inside a processor go with the RX 7000 cards** (`leonida-native-pc` `render/card.rs`, `goes_with_rx_7000`): Hustler AMD (`60e20d0`, `2705618`,
   GPL-3.0-or-later).
 - **A second program whose places differ between the lanes on RX 6000 cards** (`leonida_native_shader` `emit/shader.rs`, `LIGHT_AROUND`): vcrpj3v2, by way of
@@ -115,6 +119,7 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
 - **A texture that moves before it is filled** (`leonida-native-pc` `render/files_card.rs`): pyrodonkey's Hustler-AMD, by way of Hustler AMD (`2bc16e9`,
   GPL-3.0-or-later).
 - **AMD FSR Ray Regeneration on Radeon RX 9000 cards** (`leonida-native-pc` `render/fsr_regeneration.rs`, `shaders/regeneration_*.hlsl`): Coroq (`ebbf1040`, GPL-3.0-or-later).
+- **What a lost card did not compile is left to another process** (`leonida-native-pc` `render/prepare.rs`): the idea is Coroq's (v1.6.0, `e4a1d5b`, GPL-3.0-or-later).
 - **Plants thrown up in a field drawn one after the other on an RX 7000** (`leonida-native-pc` `render/programs.rs`): Coroq (`020ea0c9`, GPL-3.0-or-later).
 - **Dull surfaces without their grain in raw reflections** (`leonida-native-pc` `render/rr/energy.rs`, `shaders/rr_energy.hlsl` with `GRAIN`, and `crates/leonida-gpu/src/rr/raw`): Coroq (`energy.hlsl` with `AVERAGE`, `wider.hlsl`, GPL-3.0-or-later), copyright (C) 2026 the Coroq contributors. The distance to the eye is found another way here.
 - **A mesh pipeline and what the layer itself records count in a long list's length on Intel cards** (`leonida-native-pc` `render/recorder.rs`, `crates/leonida-gpu/src/barriers/recorder.rs`): the idea is Coroq's (GPL-3.0-or-later); the weights were measured here.

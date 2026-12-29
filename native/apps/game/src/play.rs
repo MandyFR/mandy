@@ -50,6 +50,8 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("amd-64-rdna2", "LEONIDA_NATIVE_SHADER_LIGHT_APART", "-light"),
     ("amd-", "LEONIDA_NATIVE_SHADER_DWORD_COMPARES", "-dwords"),
     ("amd-", "LEONIDA_NATIVE_SHADER_RAY_SOUND", "-rays"),
+    ("amd-", "LEONIDA_NATIVE_SHADER_SPLIT_JOINS", "-joins"),
+    ("amd-", "LEONIDA_NATIVE_SHADER_HEAP_INDICES_APART", "-places"),
     ("", "LEONIDA_NATIVE_SHADER_CABLES", "-cables"),
 ];
 /// The kinds of card whose packs changed when nobody else's did: with which number, and what goes behind it for them. The last ones of a number stay

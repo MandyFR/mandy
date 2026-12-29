@@ -23,6 +23,8 @@ pub(super) struct Stock {
     took: AtomicU64,
     long: AtomicU64,
     longest: AtomicU64,
+    /// Since the last line: segments that ended in the middle of a pass which goes on filling its tables ([`super::filled`]).
+    tables: AtomicU64,
     /// The most bytes a frame had of each of its heaps.
     most: [AtomicU32; 6],
     /// Where each of them begins, the lowest and the highest place of all frames so far.
@@ -36,7 +38,7 @@ impl Stock {
     pub(super) fn new(base: usize) -> Stock {
         let none = || AtomicU64::new(0);
         let (most, from, to) = ([const { AtomicU32::new(0) }; 6], [const { AtomicU64::new(u64::MAX) }; 6], [const { AtomicU64::new(0) }; 6]);
-        Stock { base, pages: none(), took: none(), long: none(), longest: none(), most, from, to, again: Mutex::default() }
+        Stock { base, pages: none(), took: none(), long: none(), longest: none(), tables: none(), most, from, to, again: Mutex::default() }
     }
 
     /// A context has a page of the frames' memory, after `time`.
@@ -49,6 +51,11 @@ impl Stock {
         if time > LONG {
             self.long.fetch_add(1, Relaxed);
         }
+    }
+
+    /// A segment ended, and the pass has its tables still, or it has none.
+    pub(super) fn tables(&self, still: bool) {
+        self.tables.fetch_add(u64::from(still), Relaxed);
     }
 
     /// Of each frame heap how far it is filled from below, and how far down from above (with what comes after the rest was said to be done).
@@ -127,9 +134,9 @@ impl Stock {
         // SAFETY: the caller's. (The first of the six is no heap.)
         let sizes = unsafe { self.sizes() };
         let heaps: Vec<_> = (1..6).map(|i| format!("{} of {}", self.most[i].load(Relaxed) >> 10, sizes[i] >> 10)).collect();
-        let [pages, took, long, longest] = [&self.pages, &self.took, &self.long, &self.longest].map(|c| c.swap(0, Relaxed));
+        let [pages, took, long, longest, tables] = [&self.pages, &self.took, &self.long, &self.longest, &self.tables].map(|c| c.swap(0, Relaxed));
         format!(
-            "the engine's sizes: {pages} pages of the frames' memory taken since the last line, in {:.1} ms ({long} waited for, the longest {:.1} ms); the most of the frame heaps, in KiB: {}",
+            "the engine's sizes: {pages} pages of the frames' memory taken since the last line, in {:.1} ms ({long} waited for, the longest {:.1} ms); {tables} lists closed while a pass still fills its tables; the most of the frame heaps, in KiB: {}",
             took as f64 / 1e6,
             longest as f64 / 1e6,
             heaps.join(", ")
@@ -166,10 +173,11 @@ mod tests {
         turn(1);
         stock.page(Duration::from_micros(20));
         stock.page(Duration::from_millis(2));
+        [true, false, true].into_iter().for_each(|still| stock.tables(still));
         // SAFETY: as above.
         let line = || unsafe { stock.line() };
         let heaps = "9 of 8192, 18 of 16384, 27 of 24576, 36 of 32768, 45 of 40960";
-        assert_eq!(line(), format!("the engine's sizes: 2 pages of the frames' memory taken since the last line, in 2.0 ms (1 waited for, the longest 2.0 ms); the most of the frame heaps, in KiB: {heaps}; they begin at 0x1000..0x1000, 0x2000..0x2000, 0x3000..0x3000, 0x4000..0x4000, 0x5000..0x5000"));
+        assert_eq!(line(), format!("the engine's sizes: 2 pages of the frames' memory taken since the last line, in 2.0 ms (1 waited for, the longest 2.0 ms); 2 lists closed while a pass still fills its tables; the most of the frame heaps, in KiB: {heaps}; they begin at 0x1000..0x1000, 0x2000..0x2000, 0x3000..0x3000, 0x4000..0x4000, 0x5000..0x5000"));
         assert!(line().contains(": 0 pages of the frames' memory taken since the last line, in 0.0 ms (0 waited for, the longest 0.0 ms)"));
         // (Heap 5 begins last and is the longest: what lies behind all of the others is in it.)
         // SAFETY: as above.

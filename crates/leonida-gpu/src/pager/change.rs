@@ -51,32 +51,65 @@ pub fn ask(budget: Option<u64>) {
     again();
 }
 
-/// The card's budget was changed, which a small card's own streaming budget goes by.
+/// The card's budget was changed, which the streaming budget the card has by itself goes by.
 pub(crate) fn again() {
     CHANGED.store(true, Relaxed);
 }
 
-/// The budgets for the streaming budget `launch` and the card's budget `card` asked for (0: none): the pool's, the
-/// categories', and whether the pool's is lower than the title's own.
+/// The budgets to go by and what they come from, in bytes ([`goal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Goal {
+    /// The pool's and the categories', and whether the pool's is lower than the title's own.
+    pub(super) pool: u64,
+    pub(super) categories: [u64; CATEGORIES],
+    pub(super) lower: bool,
+    /// What the pool gets by itself on such a card, without a streaming budget of the player's; 0: the title's own.
+    pub(super) auto: u64,
+    /// What the title may have of the card, by the system and by the limit.
+    pub(super) process: u64,
+    /// The player's streaming budget, and the limit of the whole card as it was named; 0: none.
+    pub(super) launch: u64,
+    pub(super) limit: u64,
+}
+
+/// The budgets for the streaming budget `launch` asked for and the whole card's `limit`, `ours` of it the title's (0:
+/// none).
 fn goal(
     own: &Own,
     launch: u64,
-    card: u64,
-    auto: impl FnOnce(u64, u64) -> u64,
-) -> (u64, [u64; CATEGORIES], bool) {
-    let process = if card == 0 {
+    [limit, ours]: [u64; 2],
+    auto: impl Fn(u64, u64, OwnMemory, u64) -> u64,
+) -> Goal {
+    let launch = launch & !0xFFFF;
+    let process = if ours == 0 {
         own.system
     } else {
-        own.system.min(card)
+        own.system.min(ours)
     };
-    match auto(launch & !0xFFFF, process) {
-        asked if asked != 0 && asked < own.pool => (
-            asked,
-            own.categories.map(|c| category_budget(c, asked, own.pool)),
-            true,
-        ),
-        _ => (own.pool, own.categories, false),
+    let by_itself = auto(0, process, own.card, limit);
+    let asked = if launch == 0 { by_itself } else { launch };
+    let lower = asked != 0 && asked < own.pool;
+    let lowered = |c| category_budget(c, asked, own.pool);
+    Goal {
+        pool: if lower { asked } else { own.pool },
+        categories: if lower {
+            own.categories.map(lowered)
+        } else {
+            own.categories
+        },
+        lower,
+        auto: by_itself,
+        process,
+        launch,
+        limit,
     }
+}
+
+/// [`goal`] for what is asked for now, by the launch or by the menu since. The start and every change in play go by
+/// this one, so that what a player sees after a change is what a start with it gives.
+pub(super) fn now(own: &Own) -> Goal {
+    let launch = ASKED.load(Relaxed);
+    goal(own, launch, crate::cardmem::limit(), auto_stream_budget)
 }
 
 /// The pool's budget on its way down to `goal`, with `used` of it in use.
@@ -105,10 +138,16 @@ fn take() {
     let Some(own) = OWN.get().filter(|own| own.pool != 0) else {
         return;
     };
-    let (launch, card) = (ASKED.load(Relaxed), crate::cardmem::asked());
-    let (pool, categories, lower) = goal(own, launch, card, |launch, process| {
-        auto_stream_budget(launch, process, own.card)
-    });
+    let Goal {
+        pool,
+        categories,
+        lower,
+        auto,
+        process,
+        launch,
+        ..
+    } = now(own);
+    BY_ITSELF.store(by_itself(own.pool, auto), Relaxed);
     waited::budget_is(if lower { pool } else { 0 }, own.pool);
     let t = title();
     // What the render size's change took off for a while (`super::thin`) is taken off the new budgets, by it.
@@ -126,13 +165,8 @@ fn take() {
     // The elastic budget of a card's own choice: off with one of the player's, armed anew without.
     ELASTIC[0].store(0, std::sync::atomic::Ordering::Release);
     let from = if lower {
-        let process = if card == 0 {
-            own.system
-        } else {
-            own.system.min(card)
-        };
         elastic_arm(
-            launch & !0xFFFF,
+            launch,
             pool,
             own.pool,
             pool > third(process, own.card.bytes).max(super::STARTS_WITH),
@@ -182,16 +216,21 @@ mod tests {
         }
     }
 
+    /// What a goal has the title go by.
+    fn budgets(goal: Goal) -> (u64, [u64; CATEGORIES], bool) {
+        (goal.pool, goal.categories, goal.lower)
+    }
+
     /// As the start does it (`lower_budget`), without its switches.
-    fn auto(launch: u64, process: u64) -> u64 {
-        stream_budget_of(launch, process, own().card.bytes, || false)
+    fn auto(launch: u64, process: u64, card: OwnMemory, _: u64) -> u64 {
+        stream_budget_of(launch, process, card.bytes, || false)
     }
 
     #[test]
     fn a_change_in_play_ends_where_a_start_with_it_does() {
         let own = own();
         // The player's: the categories in its ratio, the small one whole.
-        let (pool, categories, lower) = goal(&own, 3_000 * MB, 0, auto);
+        let (pool, categories, lower) = budgets(goal(&own, 3_000 * MB, [0; 2], auto));
         assert_eq!((pool, lower), (3_000 * MB, true));
         assert_eq!(
             (categories[0], categories[1], categories[9]),
@@ -199,7 +238,7 @@ mod tests {
         );
         // One at or over the title's own leaves the title's, whole.
         for more in [4_000, 6_000] {
-            let (pool, categories, lower) = goal(&own, more * MB, 0, auto);
+            let (pool, categories, lower) = budgets(goal(&own, more * MB, [0; 2], auto));
             assert_eq!(
                 (pool, categories, lower),
                 (own.pool, own.categories, false),
@@ -207,20 +246,93 @@ mod tests {
             );
         }
         // Back to what the card has by itself; which goes by the card's budget too, where that is lower.
-        assert_eq!(goal(&own, 0, 0, auto).0, third(own.system, own.card.bytes));
         assert_eq!(
-            goal(&own, 0, 6_144 * MB, auto).0,
-            third(6_144 * MB, own.card.bytes)
-        );
-        assert_eq!(
-            goal(&own, 0, 12_288 * MB, auto).0,
+            goal(&own, 0, [0; 2], auto).pool,
             third(own.system, own.card.bytes)
         );
         assert_eq!(
-            goal(&own, 3_000 * MB, 6_144 * MB, auto).0,
+            goal(&own, 0, [6_144 * MB; 2], auto).pool,
+            third(6_144 * MB, own.card.bytes)
+        );
+        assert_eq!(
+            goal(&own, 0, [12_288 * MB; 2], auto).pool,
+            third(own.system, own.card.bytes)
+        );
+        assert_eq!(
+            goal(&own, 3_000 * MB, [6_144 * MB; 2], auto).pool,
             3_000 * MB,
             "the player's streaming budget stands"
         );
+    }
+
+    /// A card of 24 GB as a Series X.
+    fn large() -> Own {
+        Own {
+            pool: 6_236 * MB,
+            categories: [1855, 246, 200, 80, 100, 64, 8, 64, 1, 0].map(|mb| mb * MB),
+            system: 23_554 * MB,
+            card: OwnMemory {
+                bytes: 24_322 * MB,
+                shared: false,
+            },
+        }
+    }
+
+    /// Held to a limit it streams as a card of the size named, by the title's part of it; the player's own streaming
+    /// budget stands, and the menu still knows what there would be without.
+    #[test]
+    fn a_limit_lowers_a_large_cards_streaming_to_a_card_of_that_sizes() {
+        let own = large();
+        // Whatever part of the limit is the title's.
+        for (eighths, wanted) in [(6, [3_686, 1_096]), (7, [4_000, 1_189])] {
+            let asked = [8_192 * MB, 1_024 * eighths * MB];
+            let held = goal(&own, 0, asked, auto_stream_budget);
+            assert_eq!([held.pool / MB, held.categories[0] / MB], wanted);
+            assert_eq!(
+                (held.lower, held.categories[6]),
+                (true, 8 * MB),
+                "a small one stays whole"
+            );
+            let players = goal(&own, 5_000 * MB, asked, auto_stream_budget);
+            assert_eq!([players.pool / MB, players.auto / MB], [5_000, wanted[0]]);
+        }
+        let none = goal(&own, 0, [0, 0], auto_stream_budget);
+        assert_eq!(budgets(none), (own.pool, own.categories, false));
+        assert_eq!((none.auto, none.process), (0, own.system));
+    }
+
+    /// The way from the menu to the title: the limit is read as it was named, the rest of the card's others taken off
+    /// what there is and not off the size, and lifted all of it is back. (Of 7,800 MB 6,825 are the title's: a card of
+    /// that size would get a third, 2,275.)
+    #[test]
+    fn what_the_menu_asks_reaches_the_start_and_a_change_in_play() {
+        let own = large();
+        let at = |limit: Option<u64>| {
+            crate::cardmem::with_limit(limit.map(|mb| mb * MB), 3_800 * MB, || now(&own))
+        };
+        let held = at(Some(7_800));
+        assert_eq!(
+            [held.limit, held.process, held.pool].map(|b| b / MB),
+            [7_800, 6_825, 4_000]
+        );
+        assert_eq!(at(Some(6_144)).pool / MB, 1_792);
+        let lifted = at(None);
+        assert_eq!(budgets(lifted), (own.pool, own.categories, false));
+        assert_eq!([lifted.limit, lifted.process], [0, own.system]);
+    }
+
+    /// An integrated GPU started with a limit and lifted out of it has the title's own again: what the system lets it
+    /// have is kept, not what the limit left of that.
+    #[test]
+    fn an_integrated_gpu_has_all_of_it_back_too() {
+        let own = Own {
+            system: 15 << 30,
+            card: OwnMemory::of(512 * MB, Some(true), 15 << 30),
+            ..large()
+        };
+        let held = goal(&own, 0, [8_192 * MB, 7_168 * MB], auto_stream_budget);
+        assert_eq!((held.pool / MB, held.lower), (2_389, true));
+        assert_eq!(goal(&own, 0, [0, 0], auto_stream_budget).pool, own.pool);
     }
 
     #[test]

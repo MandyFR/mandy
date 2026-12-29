@@ -640,6 +640,12 @@ impl Pipelines {
         &self.shared.device
     }
 
+    /// Whether the card is gone: then nothing can be made any more, and what fails for that says nothing of the pipeline.
+    pub(super) fn is_card_gone(&self) -> bool {
+        // SAFETY: a plain query.
+        unsafe { self.shared.device.GetDeviceRemovedReason() }.is_err()
+    }
+
     /// How much of what was to be kept could not be written.
     pub(crate) fn not_kept(&self) -> u64 {
         self.shared.compiled.as_ref().map_or(0, Compiled::not_written)
@@ -1410,7 +1416,11 @@ impl Recipe {
     /// The pipeline state with these two codes for the programs, and what the driver made of it before, if that is known.
     fn make_of(&self, device: &ID3D12Device2, first: &[u8], pixel: Option<&[u8]>, before: Option<&[u8]>) -> Result<ID3D12PipelineState, String> {
         #[cfg(test)]
-        super::broken::tests::crash_on_purpose(&self.programs);
+        {
+            super::broken::tests::crash_on_purpose(&self.programs);
+            super::broken::tests::lose_the_card_on_purpose(device, &self.programs);
+            super::broken::tests::refuse_on_purpose(&self.programs)?;
+        }
         if self.programs.first.stage == Stage::Mesh
             && crate::panels::on_mac()
             && let Some(why) = values::too_much_for_metal(first)

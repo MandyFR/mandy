@@ -3011,6 +3011,62 @@ mod tests {
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
+    /// The engine closes a list in the middle of a pass and goes on in the tables the pass has already.
+    #[test]
+    fn without_resizable_bar_the_card_sees_what_a_pass_writes_into_its_tables_behind_a_close() {
+        use super::super::filled::{Filled, again};
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+        const PAGE: usize = 128 << 10;
+        const NAMED: u64 = 4 * GRANULE;
+        const READ: u64 = 8 * GRANULE;
+        const LEN: u64 = 12 * GRANULE;
+        let Some(gpu) = Gpu::get() else {
+            println!("skipped: no card (LEONIDA_NATIVE_TEST_CARD=1)");
+            return;
+        };
+        // SAFETY: plain questions.
+        let card = unsafe { CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(gpu.device.GetAdapterLuid())).and_then(|card| card.GetDesc1()) };
+        println!("the card: {}", String::from_utf16_lossy(&card.expect("the card").Description).trim_end_matches('\0'));
+        let mut space = Space::by_copies(&gpu.device).expect("the space");
+        (space.frames_on_card, space.pages_on_card) = (true, true);
+        let frames = 3u64 << 34;
+        let cpu = space.arena(frames, LEN, NAMED, READ).expect("the arena");
+        // SAFETY: inside the block, which is mapped for good; nobody else is there.
+        let write = |at: usize, what: u8, n: usize| unsafe { std::ptr::write_bytes(at as *mut u8, what, n) };
+        let seen = |at: usize, n: u64| {
+            let (window, place) = space.place(frames + (at - cpu) as u64).expect("a window");
+            gpu.read_buffer(window, place, n)
+        };
+        let mut filled = Filled::default();
+        filled.page(0, cpu, PAGE);
+        // The three tables, taken from the page's end downwards; the pass fills the beginning of each.
+        let tables = [cpu + PAGE - 0x6000, cpu + PAGE - 0xa000, cpu + PAGE - 0x1_6000];
+        tables.iter().for_each(|&at| write(at, 1, 0x100));
+        let mut had = [0; 3];
+        let mut close = |place: usize, now: [usize; 3]| {
+            filled.ends(place).chain(again(std::mem::replace(&mut had, now), now)).for_each(|(at, n)| space.page_filled(at, n));
+        };
+        close(tables[2], tables);
+        assert!(tables.iter().all(|&at| seen(at, 0x100) == [1; 0x100]), "what it wrote before the close");
+        // It goes on behind that, in another list, and closes that in its middle too.
+        tables.iter().for_each(|&at| write(at + 0x100, 2, 0x100));
+        close(tables[2], tables);
+        assert_eq!(tables.map(|at| seen(at + 0x100, 0x100) == [2; 0x100]), [true; 3], "what it wrote behind the first close");
+        // The pass is over: it gives them back before its last list is closed.
+        tables.iter().for_each(|&at| write(at + 0x200, 3, 0x100));
+        close(tables[2], [0; 3]);
+        assert_eq!(tables.map(|at| seen(at + 0x200, 0x100) == [3; 0x100]), [true; 3], "what it wrote behind the last close but one");
+        // Words that are no tables' addresses: nothing is read through them, and nothing on the card changes.
+        let before = seen(cpu, LEN);
+        for wild in [5, cpu - 0x4000, cpu + NAMED as usize, cpu + LEN as usize + 64, usize::MAX - 0x100] {
+            write(cpu, 9, 64);
+            close(tables[2], [wild; 3]);
+            close(tables[2], [0; 3]);
+            assert!(seen(cpu, LEN) == before, "{wild:#x} is taken for a table's address");
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
     #[test]
     fn memory_goes_with_the_last_buffer_and_serves_the_next() {
         let Some(gpu) = Gpu::get() else { return };

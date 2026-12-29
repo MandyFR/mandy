@@ -2969,6 +2969,34 @@ pub(super) mod gpu {
         assert!(all_non_uniform(&handles), "{handles:?}");
     }
 
+    /// On an AMD card (`LEONIDA_NATIVE_SHADER_SPLIT_JOINS`) the skip is each lane's own from the start, the handle
+    /// non-uniform, and the program is still translated. No other card's answer moves.
+    #[test]
+    fn a_descriptor_joined_after_a_skip_is_each_lanes_own_on_an_amd_card() {
+        use crate::emit::{Radeon, TEST_RADEON};
+        let on = |card: Option<Radeon>| {
+            TEST_RADEON.set(card);
+            let got = [translated(&per_lane_skip(), 32, false, true), translated(&per_lane_skip64(), 64, true, false)];
+            TEST_RADEON.set(None);
+            got
+        };
+        for card in [Radeon::Rdna2, Radeon::Rdna3, Radeon::Later] {
+            for (handles, widened) in on(Some(card)) {
+                assert_eq!(widened, 0, "{card:?}: {handles:?}");
+                assert!(!handles.is_empty() && all_non_uniform(&handles), "{card:?}: {handles:?}");
+            }
+        }
+        for (handles, widened) in on(None) {
+            assert_eq!(widened, 1, "{handles:?}");
+            assert!(!handles.is_empty() && all_uniform(&handles), "{handles:?}");
+        }
+        // A Mac's card says it is one of AMD's; its programs are what they were.
+        let was = lower::TEST_HOST_MAC.replace(Some(true));
+        let on_mac = on(Some(Radeon::Later));
+        lower::TEST_HOST_MAC.set(was);
+        assert!(on_mac.iter().all(|(handles, widened)| *widened == 1 && !handles.is_empty() && all_uniform(handles)), "{on_mac:?}");
+    }
+
     /// The same join after a branch on SCC of a scalar compare: the whole wave goes one way;
     /// uniform, nothing asked.
     #[test]
@@ -3305,7 +3333,7 @@ pub(super) mod gpu {
         let was = lower::TEST_HOST_MAC.replace(Some(true));
         let shader = image_size_cs(true);
         lower::TEST_HOST_MAC.set(was);
-        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for (backend, warp) in [("hardware", false), ("WARP", true)] {
             let host = match device(warp) {
                 Ok(host) => host,

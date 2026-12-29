@@ -158,7 +158,10 @@ for AMD's cards (`emit::set_radeon`, all of it an earlier port's, see `NOTICE.md
 * `3e28ebd6128bd351` says of its places that they differ between lanes, on RX 6000 cards; and since version 3.1 of the packs,
   which AMD's cards alone have, `3e7c51f5a390d0f0` too, the light around, in which an RX 6800 XT was lost (`LEONIDA_NATIVE_SHADER_LIGHT_APART=0`: as before);
 * since version 3.1 64-bit whole numbers are compared by their dwords, on all of them: AMD's compiler gets the order wrong where both sides have a dword
-  alike (`LEONIDA_NATIVE_SHADER_DWORD_COMPARES=0`: as before).
+  alike (`LEONIDA_NATIVE_SHADER_DWORD_COMPARES=0`: as before);
+* since version 5 a compute program that goes on with a descriptor of either side of a branch lets each lane go its own way there, and the handle says that
+  it differs between them. Before, the whole wave took the branch: AMD's compiler crashed on that form, and RX 7000 and RX 9000 cards were lost
+  on the way into the world (`LEONIDA_NATIVE_SHADER_SPLIT_JOINS=0`: as before). 691 of the 2,682 compute programs are others for it, and nothing else.
 
 Which kind a card is goes by its number (`leonida_native_pack::is_rdna2`, and `Radeon::of` in the renderer's `card.rs`). NVIDIA's programs are the same as before, byte for byte.
 

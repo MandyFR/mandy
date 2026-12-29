@@ -114,8 +114,8 @@ export async function renderReport(
     text(locale.name(run), x, y + 34, `700 21px ${FONT}`, '#fff7fa')
     const { fps_mean: fps, frametime_p95_ms: p95, frametime_p99_ms: p99 } = run.summary
     text(`${locale.number(fps)} FPS`, x, y + 74, `800 32px ${FONT}`, color)
-    text(`P95  ${locale.number(p95)} ms`, x + 260, y + 72, `600 18px ${FONT}`, '#fff7fa')
-    text(`P99  ${locale.number(p99)} ms`, x + 450, y + 72, `600 18px ${FONT}`, '#fff7fa')
+    text(`P95  ${p95 === null ? '—' : locale.number(p95)} ms`, x + 260, y + 72, `600 18px ${FONT}`, '#fff7fa')
+    text(`P99  ${p99 === null ? '—' : locale.number(p99)} ms`, x + 450, y + 72, `600 18px ${FONT}`, '#fff7fa')
     const meta = [`Mandy ${run.mandy}`, `VIrage ${run.virage}`, ...(run.adapter ? [run.adapter.split(' (')[0]!] : [])]
     // Shrink the type until the settings and versions fit the card: nothing is cut.
     let size = 16
@@ -146,8 +146,9 @@ export async function renderReport(
   ctx.fill()
   const values = runs.map((run) => [
     run.summary.fps_mean,
-    1000 / run.summary.frametime_p95_ms,
-    1000 / run.summary.frametime_p99_ms,
+    // No bar where a run left no frame times behind.
+    run.summary.frametime_p95_ms ? 1000 / run.summary.frametime_p95_ms : 0,
+    run.summary.frametime_p99_ms ? 1000 / run.summary.frametime_p99_ms : 0,
   ])
   const peak = Math.max(...values.flat(), 1)
   const step = peak > 200 ? 50 : peak > 80 ? 20 : 10
@@ -172,6 +173,7 @@ export async function renderReport(
     ctx.textAlign = 'center'
     values.forEach((row, index) => {
       const value = row[group] ?? 0
+      if (!value) return
       const height = ((plotBottom - plotTop) * value) / scale
       const x = groupX + index * (barWidth + 6)
       ctx.fillStyle = COLORS[index] ?? '#fff7fa'
