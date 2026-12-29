@@ -891,6 +891,13 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
     (The longest of 1,043 pipelines that players' draws waited for was there after 3.3 seconds.)
     After 30 crashes, or three in a row that brought nothing, it is over, and the next start goes on there. Only an end by an error of
     Windows' (0xc...) is a crash; one that was ended from outside is none.
+  * **When the card is lost** (Windows starts its driver again, or another program brings it down) nothing can be made any more, and every pipeline that is
+    left fails at once. Up to 2.2.4 those counted as ones that cannot be made: the step said that all was compiled, no later start looked again, and they
+    were compiled in play until another driver came. Now the process ends (0x887a0005), also while it still looks for what is missing, as it does where
+    the driver finds no memory for a pipeline (0xc000012d; only where the PC had little left at some time since that pipeline was begun, for a driver may
+    say so of one it merely failed on). Another goes on after five seconds, longer each time none was made, or once the PC has memory again (a minute at the most), with
+    what was in hand made alone, as behind a crash. A card that is lost whatever is made ends the step after three processes. `ready-<number>.bin` has
+    another first word since, so that every PC looks once more whether something is missing.
   * How far it is goes by what is left to do and not by how many: a pipeline whose two programs the driver has just had takes it 3 ms, the first of a pair
     220 on average and one of the large programs of compute 15 seconds. The driver's time goes with the length of a program's code
     (`Pipelines::work`: so many milliseconds for each KiB, by kind), and what is expected this way was within 5 % of what it took.

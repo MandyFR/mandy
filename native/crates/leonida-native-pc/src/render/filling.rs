@@ -10,7 +10,7 @@
 //! the next start on, and the game begins again by itself.
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
@@ -22,6 +22,8 @@ use crate::system::gone;
 
 /// Windows' own error for a process that finds no memory: one of those for which another process goes on.
 pub(super) const NO_MEMORY: u32 = 0xc000_0017;
+/// Windows' error where it can promise no more memory: a process ends with this for which the driver found none.
+pub(super) const NONE_LEFT: u32 = 0xc000_012d;
 const LOOK: Duration = Duration::from_millis(100);
 /// With less than this to give (memory and page file), Windows soon refuses it to everybody.
 const PROMISE: u64 = 2 << 30;
@@ -39,6 +41,26 @@ const EACH: u64 = 2 << 30;
 
 /// `0`: as many pipelines are compiled at once as there are threads, whatever that takes of the memory.
 pub(super) const ROOM: &str = "LEONIDA_NATIVE_RENDER_COMPILE_ROOM";
+
+/// Whether a pipeline could not be made (`why`) because the driver found no memory for it.
+pub(super) fn says_none_left(why: &str) -> bool {
+    // (E_OUTOFMEMORY, as an error of Windows' ends in its code.)
+    why.contains("(0x8007000E)")
+}
+
+/// When [`watch`] saw last that the PC had little left.
+static SHORT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Whether the PC had little left at some time since `since`. (A driver may say "no memory" of a pipeline its compiler merely failed on. And what did fail
+/// for want of memory has given its own back by the time it says so: how it is now is not enough.)
+pub(super) fn was_short(since: Instant) -> bool {
+    was_short_by(since, *SHORT.lock().unwrap_or_else(PoisonError::into_inner), Memory::now())
+}
+
+/// The same, by when it was last `seen` so and by what it has now.
+pub(super) fn was_short_by(since: Instant, seen: Option<Instant>, now: Option<Memory>) -> bool {
+    now.is_none_or(|now| now.is_short()) || seen.is_some_and(|at| at >= since)
+}
 
 pub(super) fn sees_to_room() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -98,7 +120,12 @@ impl Memory {
     /// This process has far more than it ever needs, or it has much and the PC is nearly full. (Where others alone fill
     /// it, an end of this one would not help for long.)
     pub(super) fn is_too_much(&self) -> bool {
-        self.own >= ENDLESS || self.own >= (self.all / 2).min(RUNS_AWAY) && (self.free < self.all / 8 || self.promise < PROMISE)
+        self.own >= ENDLESS || self.own >= (self.all / 2).min(RUNS_AWAY) && self.is_short()
+    }
+
+    /// The PC has little left, whoever has it.
+    pub(super) fn is_short(&self) -> bool {
+        self.free < self.all / 8 || self.promise < PROMISE
     }
 
     /// One more pipeline would better wait until another is made: this process has half of what ends it ([`Self::is_too_much`]), or the PC has little
@@ -110,7 +137,7 @@ impl Memory {
     /// So much has come to this process since `before`, over one program, that the PC is nearly full or soon will be.
     fn is_filling(&self, before: u64) -> bool {
         let came = self.own.saturating_sub(before);
-        came >= ENDLESS || came >= MUCH && (self.free < self.all / 8 || self.promise < PROMISE)
+        came >= ENDLESS || came >= MUCH && self.is_short()
     }
 }
 
@@ -199,7 +226,13 @@ pub(super) fn watch(too_much: impl Fn(&Memory) -> bool + Send + 'static) {
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
         loop {
             std::thread::sleep(LOOK);
-            let Some(now) = Memory::now().filter(|now| too_much(now)) else { continue };
+            let Some(now) = Memory::now() else { continue };
+            if now.is_short() {
+                *SHORT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+            }
+            if !too_much(&now) {
+                continue;
+            }
             let [own, all, free, promise] = [now.own, now.all, now.free, now.promise].map(|bytes| bytes >> 20);
             tracing::warn!(
                 "PC renderer: the driver's compiler has taken {own} MiB of this PC's {all}, {free} are free and Windows can give {promise}: this process ends \
