@@ -1361,6 +1361,11 @@ The lines of the first commit that named somebody, with their numbers there. The
 
 - 4: before the replacement's own source (`apps/darner/build.rs`).
 
+`crates/leonida-native-shader/src/emit/by_hash.rs` (`CABLES`)
+
+- After WingVIn 0.1.17 (`246e034a`, `crates/pengvin-gpu/src/d3d12x/cables.rs`, GPL-3.0-or-later): the noise that takes a thin
+  cable's pixels away. (There the width it is given goes too; here that stays.) The places in this build of the title and the rounded cables are ours.
+
 `crates/leonida-native-shader/src/emit/by_hash/code.rs` ("The light scattered under skin") and, for the usual engine,
 `../crates/leonida-shader/src/emit/by_hash/code.rs` (the same)
 

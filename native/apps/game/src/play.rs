@@ -34,10 +34,11 @@ const PACK: &str = "render.pack";
 /// (2: the light grid, foliage and one answer for both halves of a pair, after Mandy 2.2.2.)
 /// (3: the light on the ground behind what moves away, the clean-up of the visibility heap, and Arc A cards.)
 /// (4: fifteen programs fence what one lane writes to the group's memory for the others; eleven, of the water and of the scenery far away, have a wait
-/// of the console's back; five find the light under skin by the picture's own size.)
+/// of the console's back; five find the light under skin by the picture's own size; two draw the power cables of the main picture, with
+/// all of their pixels.)
 const PACK_IS: u32 = 4;
-/// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here. `make-pack`
-/// reads the switches itself; a pack made with one off is another pack ([`without`]).
+/// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here; for every card
+/// (no word) what a player may not want in the picture. `make-pack` reads the switches itself; a pack made with one off is another pack ([`without`]).
 const SPARED: &[(&str, &str, &str)] = &[
     ("intel-", "LEONIDA_NATIVE_SHADER_NO_LIVE_QUADS", "-quads"),
     ("intel-", "LEONIDA_NATIVE_SHADER_BYTES_APART", "-bytes"),
@@ -45,6 +46,7 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("amd-64-rdna3", "LEONIDA_NATIVE_SHADER_HELPER_AT_ENTRY", "-helper"),
     ("amd-64-rdna2", "LEONIDA_NATIVE_SHADER_LIGHT_APART", "-light"),
     ("amd-", "LEONIDA_NATIVE_SHADER_DWORD_COMPARES", "-dwords"),
+    ("", "LEONIDA_NATIVE_SHADER_CABLES", "-cables"),
 ];
 /// The kinds of card whose packs changed when nobody else's did: with which number, and what goes behind it for them. The last ones of a number stay
 /// here behind it: a pack with them is what the next number goes on from.
@@ -716,7 +718,7 @@ mod tests {
     fn a_switch_has_the_pack_made_again_for_its_own_cards() {
         let all = |value: &'static str| move |_: &str| Some(value.to_owned());
         for kind in ["nvidia-32", "nvidia-32-without-rays", "other-32"] {
-            assert_eq!((without(kind, all("0")).as_str(), again(PACK_IS, kind), again(3, kind)), ("", "", ""), "{kind}");
+            assert_eq!((without(kind, all("0")).as_str(), again(PACK_IS, kind), again(3, kind)), ("-cables", "", ""), "{kind}");
         }
         // Another number for the kinds of card whose packs changed alone.
         let cards = ["amd-64-rdna2", "amd-64-later-without-rays", "amd-64-rdna3", "intel-32"];

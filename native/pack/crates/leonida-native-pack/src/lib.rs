@@ -322,7 +322,7 @@ const SKIN: [u64; 5] = [0x0606_143b_82b9_8517, 0x3fda_1840_1a28_1695, 0x7146_7c3
 /// why). A pack of an earlier number has all others as they are now, and the next one takes them from it ([`Before`]): so a number may stand here only if
 /// a whole pack was held against the one before it, and nothing else had changed. `|_| true` for one that changes them all, or where nobody looked.
 const CHANGED: &[(u32, fn(u64) -> bool)] =
-    &[(4, |h| emit::fences_its_group(h) || emit::halves_meet(h) || WAITS.contains(&h) || SKIN.contains(&h))];
+    &[(4, |h| emit::fences_its_group(h) || emit::halves_meet(h) || emit::draws_cables(h) || WAITS.contains(&h) || SKIN.contains(&h))];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
 fn is_known(since: u32) -> bool {
