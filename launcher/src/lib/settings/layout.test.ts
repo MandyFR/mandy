@@ -72,6 +72,7 @@ describe('the tabs', () => {
         'film',
         'wide',
         'menu',
+        'sound',
         'camera',
         'overrides',
         'launch_options',
