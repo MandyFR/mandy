@@ -61,7 +61,8 @@ fn goes_to_sleep(gpu: &Gpu, textures: &Textures, object: usize, t: &Arc<Tex>) ->
 /// An old picture leaves the card with all that is in it: whoever reads it finds the same, and whoever writes it has the very same one back.
 #[test]
 fn an_old_picture_sleeps_beside_the_card_and_comes_back_whole() {
-    let Some(gpu) = Gpu::get() else { return };
+    // (Alone, for it asks how much of the card this process has.)
+    let Some(gpu) = Gpu::alone() else { return };
     let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
     let space = Arc::new(Space::new(&gpu.device).expect("space"));
     let tables = Arc::new(Mapped::new(&gpu.device, TABLES + 65536).expect("tables"));
@@ -180,7 +181,7 @@ fn old_depth_sleeps_too() {
         assert!(textures.get(object).is_none() && of(&beside) == texels, "whoever reads it finds the same");
         // Whoever reads it sees it as depth: in the formats of one, each half by its own.
         for (asked, plane) in [(41, 0), (62, 1)].into_iter().take(t.planes as usize) {
-            let view = |t: &Tex| t.view(Some(&[asked, 4, 0x1688, 0, 1, plane, 0, 0, 0, 0]), false).map(|(w, part)| (w, part.plane));
+            let view = |t: &Tex| t.view(Some(&[asked, 4, 0x1688, 0, 0, 1, plane, 0, 0, 0]), false).map(|(w, part)| (w, part.plane));
             assert!(view(&t).is_some() && view(&beside) == view(&t), "{asked}");
         }
         let back = textures.of(object, &shape).expect("it is back");
