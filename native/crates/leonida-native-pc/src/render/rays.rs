@@ -512,7 +512,7 @@ impl Rays {
                 };
                 let made = device.CreateComputePipelineState::<ID3D12PipelineState>(&desc);
                 std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
-                made.map_err(err("a program for builds"))
+                made.inspect(super::ours::pipeline).map_err(err("a program for builds"))
             };
             (queue, signature.clone(), [make(CODE[0])?, make(CODE[1])?, make(CODE[2])?, make(CODE[3])?])
         };
@@ -1061,6 +1061,7 @@ fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue,
     unsafe {
         let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err("an allocator"))?;
         let list: ID3D12GraphicsCommandList7 = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).map_err(err("a list"))?;
+        super::ours::recording(&allocator, &list);
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
             DestAccelerationStructureData: at,
             Inputs: of,

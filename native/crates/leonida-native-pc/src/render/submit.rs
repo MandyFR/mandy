@@ -599,6 +599,7 @@ impl Lists for Submission {
         let (allocator, list) = unsafe {
             let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind_of).map_err(err("memory for a list"))?;
             let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, kind_of, &allocator, None).map_err(err("a list"))?;
+            super::ours::recording(&allocator, &list);
             (allocator, list.cast::<ID3D12GraphicsCommandList7>().map_err(err("a list that knows barriers"))?)
         };
         let number = {

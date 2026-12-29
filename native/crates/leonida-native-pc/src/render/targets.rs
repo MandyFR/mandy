@@ -102,6 +102,7 @@ impl Small {
             let heap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: count, ..Default::default() })
                 .map_err(err("a heap for targets"))?;
+            super::ours::views(device, &heap);
             Ok(Small { heap, step: device.GetDescriptorHandleIncrementSize(kind) as usize, count, next: 0 })
         }
     }

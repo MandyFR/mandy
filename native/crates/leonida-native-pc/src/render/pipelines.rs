@@ -613,7 +613,7 @@ impl Pipelines {
             Some(library) => {
                 let called = windows::core::HSTRING::from(format!("{name:032x}"));
                 // SAFETY: a description that is whole while this is asked.
-                recipe.described(&first, pixel.as_deref(), None, |desc| unsafe { library.LoadPipeline(&called, desc) })?
+                recipe.described(&first, pixel.as_deref(), None, |desc| unsafe { library.LoadPipeline(&called, desc) }.inspect(super::ours::pipeline))?
             }
         };
         Ok(Trial { name, programs: recipe.programs.to_string(), took: began.elapsed(), given, state: Some(state) })
@@ -1377,7 +1377,7 @@ impl Recipe {
         #[cfg(test)]
         super::broken::tests::crash_on_purpose(&self.programs);
         // SAFETY: a description that is whole while this is asked.
-        self.described(first, pixel, before, |desc| unsafe { device.CreatePipelineState(desc) })
+        self.described(first, pixel, before, |desc| unsafe { device.CreatePipelineState(desc) }.inspect(super::ours::pipeline))
     }
 
     /// Has `make` make it by its description.

@@ -52,6 +52,7 @@ use super::files;
 use super::files_card::Stretches;
 use super::mapper::{Mapper, Row};
 use super::mirror::{Marks, Mirror};
+use super::ours::{self, Kind};
 use super::slow::{self, On};
 use super::views::Mapped;
 use crate::d3d::err;
@@ -1347,6 +1348,7 @@ impl Space {
                 // SAFETY: a heap over memory that stays.
                 unsafe { device.MakeResident(&[Some(its)]) }.map_err(err("memory of the title's in reach of the card"))?;
                 piece.shown();
+                ours::counted(Kind::of_shown(piece.stayed), &heap, (to - from) as u64);
                 (from as u64, to as u64, heap, None)
             }
             // Memory that came from somewhere else: no more of it than somebody asks for, because of what that does to it (see [`pieces`]).
@@ -1372,6 +1374,7 @@ impl Space {
                     );
                 }
                 let heap = heap.map_err(err("opening memory in place"))?;
+                ours::counted(Kind::Shown, &heap, to - from);
                 // SAFETY: a live heap. (Named for the record of where the card was when it stopped.)
                 let _ = unsafe { heap.SetName(&HSTRING::from(format!("title memory {from:#x}..{to:#x} (opened by its address)"))) };
                 (from, to, heap, Some(opened))
@@ -2209,6 +2212,10 @@ impl Space {
                 self.device.CreateHeap(&desc, &mut heap).map_err(err("a heap"))?;
                 heap.ok_or("no heap")?
             };
+            // (One the processor writes in place on the card is none of these, or `cvv::heap` has counted it.)
+            if properties.MemoryPoolPreference == D3D12_MEMORY_POOL_L0 {
+                ours::counted(if properties == SPILL { Kind::Buffers } else { Kind::Written }, &heap, bytes);
+            }
             // (Named for the record of where the card was when it stopped.)
             let _ = heap.SetName(&HSTRING::from(format!(
                 "space heap of {} MiB ({})",
@@ -2506,7 +2513,7 @@ mod tests {
     #[test]
     fn what_is_said_of_memory_holds_until_the_number_changes() {
         let Some(gpu) = Gpu::get() else { return };
-        let space = Space::new(&gpu.device).expect("the space");
+        let (books, space) = (ours::tests::own_books(), Space::new(&gpu.device).expect("the space"));
         let at = 5 * STEP + 7 * GRANULE;
         assert_eq!((space.lasting(at, 4), space.lasting(0, 4)), (None, None));
         space.hold(at, 2 * GRANULE).expect("held");
@@ -2525,6 +2532,9 @@ mod tests {
         pieces::open_with(&gpu.device).expect("a device that opens memory");
         let piece = pieces::new(16 << 20, 0).expect("a piece") as u64 + 3 * GRANULE;
         assert_eq!(space.show(piece + 512, 8, Wants::Always("a test")), Ok(true));
+        // (With AMD's cards, or if it is asked for, it stayed in reach from when it was new.)
+        let its = Kind::of_shown(pieces::around(piece as usize).expect("the piece").stayed);
+        assert_eq!((books.of(its), books.of(Kind::Kept)), ([1, 16 << 20, 0], [0; 3]), "the whole piece is shown, however little was asked for");
         let (gone, va) = (space.gone(), space.va(piece));
         assert_eq!(space.lasting(piece + 512, 8).map(|(from, _, at)| at + (piece - from)), Some(va));
         assert_eq!(space.hold(piece, 4096), Ok(true));
@@ -3022,6 +3032,12 @@ mod tests {
     #[test]
     fn heaps_beside_the_card_hold_what_the_card_has_no_room_for() {
         let Some(gpu) = Gpu::get() else { return };
+        let books = ours::tests::own_books();
+        // Where the processor does not reach the card's memory, what it writes in place lies beside the card.
+        let copies = Space::by_copies(&gpu.device).expect("the space");
+        let its = copies.heap(3 << 20).expect("a heap");
+        assert_eq!((books.of(Kind::Written), copies.counts.beside.load(Relaxed)), ([1, 3 << 20, 0], 3 << 20));
+        drop((its, copies));
         let space = Space::new(&gpu.device).expect("the space");
         if space.copies {
             return;
@@ -3041,6 +3057,7 @@ mod tests {
                 Space::deal(&mut b, heap);
             }
             space.counts.spilled.fetch_add(small, Relaxed);
+            assert_eq!((books.of(Kind::Buffers), books.of(Kind::Written)), ([1, small, 0], [0; 3]), "those on the card are none of these");
             assert_eq!([b.free.len() as u64, b.beside.len() as u64], [(HEAP + small) / GRANULE, small / GRANULE]);
         }
         // What is asked for takes the card's, and never those beside it while the card has room.
@@ -3067,6 +3084,7 @@ mod tests {
         let gone = space.nothing_leads_to(&mut space.lock(), 2).expect("the one beside the card");
         assert!(gone.spill && space.lock().beside.is_empty());
         space.let_heaps_go(vec![gone]);
+        assert_eq!(books.of(Kind::Buffers), [0; 3]);
         assert_eq!([space.counts.spilled.load(Relaxed), space.counts.heaps.load(Relaxed) - before], [0, HEAP + small]);
         let said = gpu.complaints();
         assert!(said.is_empty(), "{said:?}");

@@ -152,7 +152,7 @@ pub(super) fn buffer(device: &ID3D12Device, bytes: u64, kind: D3D12_HEAP_TYPE) -
     // SAFETY: a plain creation.
     unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &super::space::buffer_desc(bytes, flags), state, None, &mut r) }
         .map_err(err("a buffer for a contact sheet"))?;
-    r.ok_or_else(|| "no buffer for a contact sheet".into())
+    r.inspect(|made| super::ours::buffer(kind, made, bytes)).ok_or_else(|| "no buffer for a contact sheet".into())
 }
 
 /// Puts a view of a whole texture (the first level, slice and plane) at a place of a heap: how the programs load from it, its size, the slice
@@ -283,7 +283,7 @@ impl Programs {
                 };
                 let made = device.CreateComputePipelineState(&desc);
                 std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
-                made.map_err(err("the contact sheet's program"))
+                made.inspect(super::ours::pipeline).map_err(err("the contact sheet's program"))
             };
             Ok(Programs { range: make(RANGES)?, tile: make(TILES)?, signature })
         }
@@ -365,6 +365,7 @@ impl Sheets {
         // SAFETY: plain creations and queries.
         let (heap, start, step) = unsafe {
             let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&desc).map_err(err("the contact sheet's views"))?;
+            super::ours::views(device, &heap);
             let start = heap.GetCPUDescriptorHandleForHeapStart();
             (heap, start, device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize)
         };

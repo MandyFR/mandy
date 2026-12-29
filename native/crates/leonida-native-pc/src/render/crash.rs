@@ -126,6 +126,7 @@ impl Sizes {
         unsafe {
             let at = VirtualAlloc(None, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
             let heap: ID3D12Heap = device.cast::<ID3D12Device3>()?.OpenExistingHeapFromAddress(at)?;
+            super::ours::counted(super::ours::Kind::ReadBack, &heap, bytes as u64);
             let desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
                 Width: bytes as u64,

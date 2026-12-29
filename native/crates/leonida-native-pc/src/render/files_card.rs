@@ -25,6 +25,7 @@ use super::files::Name;
 use super::files_spares::{self as spares, Place, Shape, Spares};
 use super::files_tiles::{self as tiles, Key, Read, Rows};
 use super::limit;
+use super::ours::{self, Kind};
 use super::slow::{self, On};
 use super::space::buffer_desc;
 use crate::d3d::err;
@@ -951,6 +952,9 @@ impl Card {
             }
         };
         let heap = heap.ok_or("no heap for textures")?;
+        if beside {
+            ours::counted(Kind::Textures, &heap, size);
+        }
         // SAFETY: a live heap. (Named for the record of where the card was when it stopped.)
         let _ = unsafe { heap.SetName(&windows::core::HSTRING::from(format!("textures of the files: heap of {} MiB", size >> 20))) };
         let mut stretches = Stretches::of(size);
@@ -1211,7 +1215,7 @@ impl Card {
         Some((room, used))
     }
 
-    fn chunk(&self, bytes: u64) -> Result<Arc<Chunk>, String> {
+    fn chunk(&self, bytes: u64, of: Kind) -> Result<Arc<Chunk>, String> {
         // (Ordinary memory in the processor's caches: rows are laid out in no order the other kinds would like.)
         let props = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
@@ -1226,6 +1230,7 @@ impl Card {
             let desc = buffer_desc(bytes, D3D12_RESOURCE_FLAG_NONE);
             self.device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made).map_err(err("room for rows"))?;
             let resource = made.ok_or("no room for rows")?;
+            ours::counted(of, &resource, bytes);
             resource.Map(0, None, Some(&mut cpu)).map_err(err("its mapping"))?;
             Ok(Arc::new(Chunk { resource, cpu: cpu as usize, bytes, taken: Mutex::new(Instant::now()) }))
         }
@@ -1235,7 +1240,7 @@ impl Card {
     /// whoever has something the worker needs for that.)
     fn room(&self, bytes: u64, patient: bool) -> Result<(Arc<Chunk>, u64), String> {
         if bytes > CHUNK / 2 {
-            return Ok((self.chunk(bytes)?, 0));
+            return Ok((self.chunk(bytes, Kind::Copies)?, 0));
         }
         let mut waited = false;
         let mut widening = None;
@@ -1268,7 +1273,7 @@ impl Card {
                         widening = Some(lock(&self.widen));
                         continue;
                     };
-                    let c = self.chunk(CHUNK)?;
+                    let c = self.chunk(CHUNK, Kind::Copies)?;
                     let mut room = lock(&self.room);
                     room.all.push(c.clone());
                     room.now = Some((c.clone(), bytes));
@@ -1375,7 +1380,7 @@ impl Card {
         }
         state.reserved += chunk_bytes;
         drop(state);
-        let chunk = match self.chunk(chunk_bytes) {
+        let chunk = match self.chunk(chunk_bytes, Kind::Snapshots) {
             Ok(c) => c,
             Err(why) => {
                 let mut state = lock(&self.snapshots.state);
@@ -1658,6 +1663,7 @@ impl Card {
         unsafe {
             let a: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).map_err(err("the files' allocator"))?;
             let l: ID3D12GraphicsCommandList7 = self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &a, None).map_err(err("the files' list"))?;
+            ours::recording(&a, &l);
             Ok((a, l))
         }
     }
@@ -1677,6 +1683,7 @@ impl Card {
             unsafe {
                 self.device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut to).map_err(err("a buffer to read"))?;
                 let to = to.ok_or("no buffer to read")?;
+                ours::buffer(D3D12_HEAP_TYPE_READBACK, &to, desc.Width);
                 let (_allocator, list) = self.list()?;
                 for slice in 0..slices {
                     let part = from.part(level, slice).ok_or("a level it does not have")?;
@@ -2357,6 +2364,7 @@ mod tests {
         let Some(gpu) = Gpu::alone() else { return };
         let card = Card::new(&gpu.device).expect("a card");
         card.snapshot_set_limit(256 << 20);
+        let books = ours::tests::own_books();
         let whole = || (0..4).map(|_| card.snapshot_alloc(SNAPSHOT_CHUNK).expect("a chunk")).collect::<Vec<_>>();
         let blocks = whole();
         assert_eq!((card.snapshot_holds(), card.snapshot_stats().0), ((4 * SNAPSHOT_CHUNK, 4 * SNAPSHOT_CHUNK), 4 * SNAPSHOT_CHUNK));
@@ -2368,6 +2376,7 @@ mod tests {
         std::thread::sleep(GIVE_EVERY);
         card.snapshot_trim();
         assert_eq!(card.snapshot_stats().0, 2 * SNAPSHOT_CHUNK);
+        assert_eq!((books.of(Kind::Snapshots), books.of(Kind::Copies)), ([2, 2 * SNAPSHOT_CHUNK, 0], [0; 3]), "the log's line has the same");
         drop(card.snapshot_alloc(PLACEMENT).expect("a small one"));
         assert_eq!(card.snapshot_stats().0, 2 * SNAPSHOT_CHUNK, "it takes an empty one");
         assert!(card.snapshot_make_room() && card.snapshot_make_room() && !card.snapshot_make_room());
@@ -2785,6 +2794,7 @@ mod tests {
         let Some(gpu) = Gpu::get() else { return };
         let card = Card::new(&gpu.device).expect("a card");
         card.keep_heaps.store(false, Relaxed);
+        let books = ours::tests::own_books();
         let mut worker = Worker::default();
         let k = described(3, 1024, 1024, 1, 11, 98);
         let l = tiles::layout(&k).expect("a layout");
@@ -2807,6 +2817,7 @@ mod tests {
         (1..40).for_each(|n| fill(&mut worker, n));
         assert_eq!(card.memory().0, HEAP[1]);
         assert!(card.memory_beside().0 >= HEAP[1], "{}", card.line());
+        assert_eq!(books.of(Kind::Textures)[1], card.memory_beside().0, "the log's line has the same");
         // More than the card is to have: what is left there goes as well.
         card.left.store(-1, Relaxed);
         let mut until = |so: &dyn Fn() -> bool| {

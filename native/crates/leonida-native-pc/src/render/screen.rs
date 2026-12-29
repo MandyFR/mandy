@@ -536,6 +536,7 @@ impl State {
             // SAFETY: a plain creation, and a view of a live texture in a heap with room for it.
             let views: ID3D12DescriptorHeap = unsafe {
                 let views: ID3D12DescriptorHeap = self.device.CreateDescriptorHeap(&desc).map_err(err("a view of a picture of ours"))?;
+                super::ours::views(&self.device, &views);
                 self.device.CreateRenderTargetView(&texture, None, views.GetCPUDescriptorHandleForHeapStart());
                 views
             };
@@ -650,6 +651,7 @@ unsafe fn read_back(
             .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut to)
             .map_err(err("memory for a picture of the window"))?;
         let to = to.as_ref().ok_or("no memory for a picture of the window")?;
+        super::ours::buffer(D3D12_HEAP_TYPE_READBACK, to, bytes);
         let place = |r: &ID3D12Resource, kind, what| D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(r),
             Type: kind,
@@ -752,6 +754,7 @@ impl Sheet {
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buffer)
                 .map_err(err("memory for a panel"))?;
             let buffer = buffer.ok_or("no memory for a panel")?;
+            super::ours::buffer(D3D12_HEAP_TYPE_UPLOAD, &buffer, desc.Width);
             buffer.Map(0, Some(&D3D12_RANGE::default()), Some(&mut at)).map_err(err("memory for a panel"))?;
             Ok(Sheet { buffer, at: at.cast(), texels, has, until: 0 })
         }
@@ -854,6 +857,7 @@ impl Air {
                         device.CreateCommandAllocator(self.kind).map_err(err("memory for the present's list"))?;
                     let list: ID3D12GraphicsCommandList =
                         device.CreateCommandList(0, self.kind, &allocator, None).map_err(err("the present's list"))?;
+                    super::ours::recording(&allocator, &list);
                     list.Close().map_err(err("the present's list"))?;
                     (allocator, list.cast::<ID3D12GraphicsCommandList7>().map_err(err("a list that knows barriers"))?)
                 };
@@ -1012,6 +1016,7 @@ impl Chain {
             }
             let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: buffers, ..Default::default() };
             let views = device.CreateDescriptorHeap(&desc).map_err(err("views of a window's buffers"))?;
+            super::ours::views(device, &views);
             let swap = swap.cast::<IDXGISwapChain3>().map_err(err("a window's buffers"))?;
             Chain { swap, window, size, format, tears, views, targets: Vec::new(), white: 0.0, buffers, through: false, intels: false, _lies: lies, told: Arc::new(Told { presents: AtomicU64::new(0), answered: AtomicI32::new(0), brought: AtomicI32::new(-1) }) }
         };
@@ -1221,7 +1226,7 @@ pub(super) fn draws_nothing(device: &ID3D12Device) -> Result<ID3D12PipelineState
     let made = unsafe { device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc) };
     // SAFETY: the reference it took above, once.
     unsafe { ManuallyDrop::drop(&mut desc.pRootSignature) };
-    made.map_err(err("a plain pipeline"))
+    made.inspect(super::ours::pipeline).map_err(err("a plain pipeline"))
 }
 
 fn signature(device: &ID3D12Device, filters: bool) -> Result<ID3D12RootSignature, String> {
@@ -1287,7 +1292,7 @@ impl Pass {
             filters: None,
             no_filters: None,
             // SAFETY: a plain creation.
-            views: unsafe { device.CreateDescriptorHeap(&heap) }.map_err(err("views for the present"))?,
+            views: unsafe { device.CreateDescriptorHeap(&heap) }.inspect(|heap| super::ours::views(device, heap)).map_err(err("views for the present"))?,
             made: Vec::new(),
             wanted: Wanted::now,
             as_light: hdr::laid_as_light,
@@ -1339,7 +1344,7 @@ impl Pass {
         let made = unsafe { device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc) };
         // SAFETY: the reference it took above, once.
         unsafe { ManuallyDrop::drop(&mut desc.pRootSignature) };
-        let made = made.map_err(err("the present's pipeline"))?;
+        let made = made.inspect(super::ours::pipeline).map_err(err("the present's pipeline"))?;
         self.made.push(((format, draws), made.clone()));
         Ok(made)
     }

@@ -100,6 +100,7 @@ mod mvfg;
 pub(crate) mod noted;
 mod objects;
 mod on256;
+pub(crate) mod ours;
 pub(crate) mod idle;
 mod pace;
 #[allow(unused_imports, reason = "the line is for the menu")]

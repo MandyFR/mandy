@@ -884,7 +884,9 @@ impl Textures {
             self.cards.device.CreateCommittedResource3(&super::limit::ordinary(), D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_COMMON, None, None, casts, &mut made)
         }
         .map_err(|e| format!("{:?} beside the card: {e}", t.title))?;
-        Ok(self.stands_for(t, made.ok_or("nothing came back")?))
+        let made = made.ok_or("nothing came back")?;
+        super::ours::counted(super::ours::Kind::Asleep, &made, t.bytes);
+        Ok(self.stands_for(t, made))
     }
 
     /// The texels of the object's picture, which was written in frame `last` for the last time, are in `beside`: whoever reads it reads that from here on, and

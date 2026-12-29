@@ -199,7 +199,7 @@ pub(super) fn heap(device: &ID3D12Device, desc: &D3D12_HEAP_DESC) -> Result<ID3D
         let mut heap = None;
         // SAFETY: a plain creation.
         unsafe { device.CreateHeap(&desc, &mut heap) }.map_err(crate::d3d::err("a heap of ordinary memory"))?;
-        return heap.ok_or_else(|| "no heap of ordinary memory".into());
+        return heap.inspect(|heap| super::ours::counted(super::ours::Kind::Written, heap, desc.SizeInBytes)).ok_or_else(|| "no heap of ordinary memory".into());
     };
     let properties = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_CUSTOM,
@@ -234,6 +234,23 @@ mod tests {
     #[test]
     fn as_much_as_without_resizable_bar_is_too_little() {
         assert_eq!([0, 256 << 20, (256 << 20) + 1, 12 << 30].map(enough), [false, false, true, true]);
+    }
+
+    /// Where neither Windows nor the driver has such memory it is the PC's, and the log's line has it there.
+    #[test]
+    fn what_becomes_ordinary_memory_counts_beside_the_card() {
+        let Some(gpu) = Gpu::get() else { return };
+        let books = super::super::ours::tests::own_books();
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: 1 << 20,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            ..Default::default()
+        };
+        let _heap = heap(&gpu.device, &desc).expect("a heap");
+        let beside = if has(&gpu.device) { [0; 3] } else { [1, 1 << 20, 0] };
+        println!("on the card: {}", has(&gpu.device));
+        assert_eq!(books.of(super::super::ours::Kind::Written), beside);
     }
 
     /// (Passes by on a card without it.)

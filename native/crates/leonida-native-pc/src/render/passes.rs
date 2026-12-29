@@ -192,8 +192,12 @@ impl Pass {
             };
             Ok(Pass {
                 signature,
-                pipeline: pipeline.map_err(err("a program of ours"))?,
-                heap: if reads + writes == 0 { None } else { Some(device.CreateDescriptorHeap(&heap).map_err(err("the views for a program of ours"))?) },
+                pipeline: pipeline.inspect(super::ours::pipeline).map_err(err("a program of ours"))?,
+                heap: if reads + writes == 0 {
+                    None
+                } else {
+                    Some(device.CreateDescriptorHeap(&heap).inspect(|heap| super::ours::views(device, heap)).map_err(err("the views for a program of ours"))?)
+                },
                 step: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
                 reads,
                 writes,

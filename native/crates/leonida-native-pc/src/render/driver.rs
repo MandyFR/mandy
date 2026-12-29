@@ -179,7 +179,7 @@ fn compile(device: &ID3D12Device, number: u32) -> Result<Duration, String> {
         let made = device.CreateComputePipelineState::<ID3D12PipelineState>(&desc);
         let took = began.elapsed();
         std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
-        made.map(|_| took).map_err(err("a pipeline to wake the driver with"))
+        made.inspect(super::ours::pipeline).map(|_| took).map_err(err("a pipeline to wake the driver with"))
     }
 }
 

@@ -73,10 +73,12 @@ impl Look {
         unsafe {
             device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back).map_err(err("a buffer to read back"))?;
             let back = back.ok_or("no buffer to read back")?;
+            super::ours::buffer(D3D12_HEAP_TYPE_READBACK, &back, desc.Width);
             let kind = D3D12_COMMAND_LIST_TYPE_COPY;
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).map_err(err("a queue"))?;
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).map_err(err("an allocator"))?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None).map_err(err("a list"))?;
+            super::ours::recording(&allocator, &list);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("a fence"))?;
             for (n, (both, at, _)) in places.iter().enumerate() {
                 list.CopyBufferRegion(&back, n as u64 * EACH, &both.resource, both.at + *at as u64, EACH);
@@ -246,6 +248,7 @@ fn tried(device: &ID3D12Device, properties: D3D12_HEAP_PROPERTIES, bytes: u64) -
         let room = buffer_desc(2 * pages.len() as u64 * EACH, D3D12_RESOURCE_FLAG_NONE);
         device.CreateCommittedResource(&reads, D3D12_HEAP_FLAG_NONE, &room, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back).map_err(err("a buffer to read back"))?;
         let (whole, window, back) = (whole.ok_or("no buffer")?, window.ok_or("no window")?, back.ok_or("no buffer to read back")?);
+        super::ours::buffer(D3D12_HEAP_TYPE_READBACK, &back, room.Width);
         let mut cpu = std::ptr::null_mut();
         whole.Map(0, None, Some(&mut cpu)).map_err(err("a mapping"))?;
         for &page in &pages {
@@ -256,6 +259,7 @@ fn tried(device: &ID3D12Device, properties: D3D12_HEAP_PROPERTIES, bytes: u64) -
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).map_err(err("a queue"))?;
         let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).map_err(err("an allocator"))?;
         let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None).map_err(err("a list"))?;
+        super::ours::recording(&allocator, &list);
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("a fence"))?;
         let to = D3D12_TILED_RESOURCE_COORDINATE { X: TO as u32, ..Default::default() };
         let tiles = (bytes / GRANULE) as u32;

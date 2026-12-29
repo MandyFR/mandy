@@ -82,7 +82,7 @@ pub(super) struct Report {
 }
 
 impl Report {
-    pub(super) const PARTS: usize = 34;
+    pub(super) const PARTS: usize = 35;
 
     /// The parts for this frame. `begins`: the lines are due again; what is left of the last ones comes before them then.
     pub(super) fn parts(&self, begins: bool, spread: bool) -> impl Iterator<Item = usize> + use<> {
@@ -1158,6 +1158,7 @@ impl State {
             29 => clock::running().filter(|_| clock::wanted() > 0).into_iter().for_each(|clock| ours(clock.line())),
             30 => self.say_unsaid(),
             31 => super::strangers::watch(),
+            33 => ours(super::ours::line()),
             // (Libraries of drivers and overlays load long after the start.)
             32 => {
                 if let Some(who) = leonida_native_loader::take_back_the_reports() {

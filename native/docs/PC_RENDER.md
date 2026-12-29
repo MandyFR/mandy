@@ -595,6 +595,33 @@ more seconds with room; `LEONIDA_NATIVE_FETCH_BACK=whole` goes on regardless. Th
 about the card's memory say how much is outside now. Not under Wine, which has no
 such counter. `LEONIDA_NATIVE_FETCH_BACK=0` leaves it outside. That new heaps bring it back is not yet measured in the game.
 
+### What lies beside the card
+
+A line of the log, `beside the card: …`, has what Windows counts of the PC's memory as this process' for the card, what of it is ours, by kind and with how many
+there are, and the rest (`ours.rs`):
+
+* the title's memory the card is shown in place; and what of it stays in the card's reach from when it is new, once with what was shown since and once with what
+  was not yet. **With AMD's cards that is up to 3 GiB, by design** (`LEONIDA_NATIVE_PIECES_STAY`): a Radeon lost the device reading such memory that had been
+  put away. With the others it is none. What is put away until it is shown is in no kind, and Windows does not count it (seen on an
+  RTX 3090).
+* what the processor writes in place where it does not reach the card's memory (the frames' data and tables); heaps of buffers and of the files' textures there was
+  no room for on the card; old pictures that left a full card ("Pictures that sleep"); snapshots of textures that left it.
+* what the processor lays out for copies to the card, and what the card writes for the processor.
+
+Each thing is counted where it is made and goes from the sum by itself when Direct3D lets go of it. The rest is not ours: what the driver keeps for itself, and
+what DLSS, FSR, XeSS, Streamline and the usual engine's frame generation make with the same device. So the line also says how many command allocators, lists,
+pipelines and descriptor heaps there are, which is what a driver takes memory for. Nobody else knows the bytes of those. For descriptor heaps an estimate stands
+there, so many descriptors of the size the card says one has, and where they lie is the driver's choice too: it is in no sum. Not counted at all are root
+signatures, heaps of queries, what Windows keeps for each object, and addresses without memory (the windows of the title's memory, the field of the structures for
+rays, textures that stand in for others): those own no bytes, but the driver keeps tables for them. Where ours is more than Windows counts, the line says by how
+much and leaves the rest out: nobody knows it then. What did not take the mark it is counted by (a wrapper of somebody's around an object, say) is told of at
+the end of the line, with how many: that is in the rest too.
+
+The same line stands in the log once more at each moment of a start: when the device is just made, when the first pipelines that were asked for are there, when
+the world is up, and when the card is over its budget for the first time (what Windows gives the game, or the player's limit). So it also says when the rest came.
+On a card that shares the PC's memory Windows counts all of ours as the card's, and there is more of ours than it counts beside it. What Windows moved out itself
+is not in its number (see above).
+
 ## A limit for the card's memory
 
 By itself the renderer goes by what Windows gives the game of the card's memory, and keeps a part of that free (`SHORT`, `RESERVE`). `limit.rs` takes
@@ -1226,7 +1253,7 @@ when the usual time and the longest of all are taken away, the card's memory aga
 again what it learnt: `LEONIDA_NATIVE_RENDER_LEARN=0`). Then what the PC did meanwhile: the longest of the engine's last ticks and how much of it its thread was
 at work (`tick.rs`), and (`meanwhile.rs`) how many processors this program and all others had, the pages Windows put in place for it and what it read. Many
 pages at once mean memory that was taken away or is new; a tick mostly not at work waited for somebody. `compiling programs`: a pipeline that was not on disk; `programs from disk that stood still`: Windows'
-lock; `lines for the log`: the many lines every 300 frames, which are spread over 34 frames in play, one part in each: made in one frame, with every lock of the
+lock; `lines for the log`: the many lines every 300 frames, which are spread over 35 frames in play, one part in each: made in one frame, with every lock of the
 renderer, they were a hitch of their own every few seconds (`LEONIDA_NATIVE_REPORT_SPREAD=0`: all in one).
 
 If next to nothing is there, the engine itself was slow. `LEONIDA_NATIVE_RENDER_LOOKS=1` shows with what (`render/looks.rs`): a thread waits for the next picture,

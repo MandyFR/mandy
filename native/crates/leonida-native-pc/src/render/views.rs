@@ -184,6 +184,7 @@ impl Heap {
             let heap: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: count, Flags: flags, NodeMask: 0 })
                 .map_err(err("a descriptor heap"))?;
+            super::ours::views(device, &heap);
             let gpu = if seen { heap.GetGPUDescriptorHandleForHeapStart().ptr } else { 0 };
             Ok(Heap { cpu: heap.GetCPUDescriptorHandleForHeapStart().ptr, gpu, step: device.GetDescriptorHandleIncrementSize(kind) as usize, heap })
         }
