@@ -1897,20 +1897,26 @@ impl Module {
         // The reads of the block being walked since its last store.
         let mut read = InstSet::default();
         let mut places = self.heap_places();
+        // Of a place in the heap that stays two values ([`Self::may_be_one`]), the second one: what is equal to it later is it.
+        let mut apart = InstSet::default();
+        let mut apart_undo: Vec<(u64, u32)> = Vec::new();
         let mut facts = Facts::new(self.insts.len());
         let mut joins: FxHashMap<Vec<(usize, V)>, V> = FxHashMap::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(usize, usize, usize),
+            Leave(usize, usize, usize, usize),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(known_mark, bits_mark, cmp_mark) => {
+                Step::Leave(known_mark, apart_mark, bits_mark, cmp_mark) => {
                     for (hash, idx) in known_undo.drain(known_mark..) {
                         known.remove(hash, idx);
+                    }
+                    for (hash, idx) in apart_undo.drain(apart_mark..) {
+                        apart.remove(hash, idx);
                     }
                     for idx in facts.bits_undo.drain(bits_mark..) {
                         facts.bits[idx as usize] = 0;
@@ -1922,6 +1928,7 @@ impl Module {
                 }
             };
             let known_mark = known_undo.len();
+            let apart_mark = apart_undo.len();
             let bits_mark = facts.bits_undo.len();
             let cmp_mark = facts.compares_undo.len();
             // Reached from one block alone, by one side of its branch: the
@@ -2015,7 +2022,15 @@ impl Module {
                             changed = true;
                             continue;
                         }
-                        Lookup::Hit(_) => {}
+                        Lookup::Hit(_) => match apart.get_or_insert(&self.insts, &self.types, i) {
+                            Lookup::Hit(second) if Self::may_be_one(&mut places, i, second) => {
+                                repl[i as usize] = Some(second);
+                                changed = true;
+                                continue;
+                            }
+                            Lookup::Inserted(hash) => apart_undo.push((hash, i)),
+                            Lookup::Hit(_) | Lookup::Unkeyable => {}
+                        },
                         Lookup::Inserted(hash) => known_undo.push((hash, i)),
                         Lookup::Unkeyable => {}
                     }
@@ -2042,7 +2057,7 @@ impl Module {
                 let c = if has_bits { known_bit(&facts.bits, c) } else { c };
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(known_mark, bits_mark, cmp_mark));
+            steps.push(Step::Leave(known_mark, apart_mark, bits_mark, cmp_mark));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }

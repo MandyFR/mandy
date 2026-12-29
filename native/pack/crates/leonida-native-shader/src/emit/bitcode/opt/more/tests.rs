@@ -2346,9 +2346,11 @@ fn places_of(differ: &[bool]) -> Vec<V> {
     let b = s.entry;
     let (i32t, void, res_ret) = (s.t.i32, s.t.void, s.t.res_ret);
     let (undef, m1) = (s.m.undef(i32t), s.m.i8(1));
-    let (k0, k4, last) = (s.m.i32(0), s.m.i32(4), s.m.i32(999_999));
+    let (k0, k2, k4, last) = (s.m.i32(0), s.m.i32(2), s.m.i32(4), s.m.i32(999_999));
     let (table, out) = (s.root_srv_handle(0), s.root_uav_handle(1));
-    let r = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[table, k0, undef, m1, k4]);
+    let lane = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+    let row = s.m.bin(b, Bin::Shl, lane, k2);
+    let r = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[table, row, undef, m1, k4]);
     let slot = s.m.extract(b, r, 0);
     for (n, &differs) in differ.iter().enumerate() {
         let place = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
