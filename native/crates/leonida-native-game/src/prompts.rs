@@ -351,9 +351,10 @@ pub fn use_driving_keys(keys: Vec<(PadControl, Vec<u8>)>) {
     let _ = DRIVING_KEYS.set(keys);
 }
 
-/// The keys of each button in the pilot's seat, where other lines count than on foot: a button without one keeps its gamepad picture.
-pub fn use_pilot_keys(keys: Vec<(PadControl, Vec<u8>)>) {
-    let _ = PILOT_KEYS.set(keys);
+/// The keys of each button in the pilot's seat, where other lines count than on foot: a button without one keeps its gamepad picture. `false` when
+/// given already.
+pub fn use_pilot_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
+    PILOT_KEYS.set(keys).is_ok()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -421,6 +422,11 @@ impl KeyCapLayout {
             }
         }
         Self(result)
+    }
+
+    /// The one that is shown now.
+    pub fn shown() -> Self {
+        Self(KEY_CAPS.load(Ordering::Relaxed))
     }
 
     pub fn show(self) {
@@ -1072,6 +1078,35 @@ fn add_gameplay_caps(classes: &mut Vec<Vec<u8>>, number: u32, key_icons: u64, dr
     classes.push(icon_class(if pilots { PILOT_PLATFORM } else { keyboard }, number));
 }
 
+/// The class of each look of every icon some look has; a look without it shows the first look that has it. A button of the pad has its caps of play
+/// besides, a pilot's where one was copied for it.
+fn live_looks(exported: &[Exported], copies: &[gfx::SpriteCopy], driving_icons: u64) -> Vec<(u32, Vec<Vec<u8>>)> {
+    let any = exported.iter().fold(0, |all, look| all | look.numbers);
+    let key_icons = exported.iter().find(|look| look.style == Some(Style::KeyCaps))
+        .map_or(0, |look| look.numbers);
+    (0..u64::BITS)
+        .filter(|number| any & (1 << number) != 0)
+        .map(|number| {
+            let first = exported
+                .iter()
+                .find(|look| look.numbers & (1 << number) != 0)
+                .map_or(None, |look| look.style);
+            let class = |style: Option<Style>| {
+                let has = exported
+                    .iter()
+                    .any(|look| look.style == style && look.numbers & (1 << number) != 0);
+                icon_class(alternate_platform(if has { style } else { first }), number)
+            };
+            let mut classes = LOOKS.map(class).to_vec();
+            if key_icons & (1 << number) != 0 && PAD_ICONS.contains(&number) {
+                let pilots = icon_class(PILOT_PLATFORM, number);
+                add_gameplay_caps(&mut classes, number, key_icons, driving_icons, copies.iter().any(|copy| copy.class == pilots));
+            }
+            (number, classes)
+        })
+        .collect()
+}
+
 /// `base` (an icon movie, as the title's or redrawn) with a copy of each
 /// icon of every movie of `looks` (the title's icon movie and its redrawn
 /// copies) exported again under that look's [`alternate_platform`], and a
@@ -1162,33 +1197,7 @@ pub(crate) fn with_alternates(
     for copy in &copies {
         abc.sprite_asset(&copy.class).ok_or(Refusal::Unreadable)?;
     }
-    // A live class for each icon some look has; a look without it shows the
-    // first look that has it.
-    let any = exported.iter().fold(0, |all, look| all | look.numbers);
-    let key_icons = exported.iter().find(|look| look.style == Some(Style::KeyCaps))
-        .map_or(0, |look| look.numbers);
-    let live: Vec<_> = (0..u64::BITS)
-        .filter(|number| any & (1 << number) != 0)
-        .map(|number| {
-            let first = exported
-                .iter()
-                .find(|look| look.numbers & (1 << number) != 0)
-                .map_or(None, |look| look.style);
-            let class = |style: Option<Style>| {
-                let has = exported
-                    .iter()
-                    .any(|look| look.style == style && look.numbers & (1 << number) != 0);
-                icon_class(alternate_platform(if has { style } else { first }), number)
-            };
-            let mut classes = LOOKS.map(class).to_vec();
-            if key_icons & (1 << number) != 0 && PAD_ICONS.contains(&number) {
-                let pilots = icon_class(PILOT_PLATFORM, number);
-                add_gameplay_caps(&mut classes, number, key_icons, driving_icons, copies.iter().any(|copy| copy.class == pilots));
-            }
-            (number, classes)
-        })
-        .collect();
-    live_classes(&mut abc, &live).ok_or(Refusal::Unreadable)?;
+    live_classes(&mut abc, &live_looks(&exported, &copies, driving_icons)).ok_or(Refusal::Unreadable)?;
     let abc = abc.do_abc().ok_or(Refusal::Unreadable)?;
     let combined = movie.with_sprite_copies(&copies, &abc).ok_or(Refusal::Unreadable)?;
     Ok((combined, exported))
@@ -2015,6 +2024,12 @@ mod tests {
         assert_ne!(look(PILOT_PLATFORM, 30), look(on_foot, 30));
         assert_ne!(look(on_foot, 16), look(xbox, 16));
         assert_eq!(look(PILOT_PLATFORM, 16), look(xbox, 16), "no key presses it there");
+        // An icon in the game shows it as its last look, where it was copied, and else the cap of on foot.
+        let from = Movie::parse(&own).unwrap();
+        let exported = [None, Some(Style::KeyCaps)].map(|style| super::Exported { style, numbers: 1 << 32 | 1 << 36 });
+        let copies = [super::gfx::SpriteCopy { from: &from, sprite: 0, class: icon_class(PILOT_PLATFORM, 32) }];
+        let last = super::live_looks(&exported, &copies, 0).into_iter().map(|(number, mut looks)| (number, looks.remove(PILOT_LOOK), looks.len()));
+        assert_eq!(last.collect::<Vec<_>>(), [(32, icon_class(PILOT_PLATFORM, 32), PILOT_LOOK), (36, icon_class(on_foot, 36), PILOT_LOOK)]);
         // Each button asks for its own cap, and it is the last of an icon's looks.
         for (source, icon) in PAD_ICONS.into_iter().enumerate() {
             assert_eq!(KeyCapLayout::PILOT.marker(source as u8), PILOT_LOOK);
