@@ -2,7 +2,8 @@
 //! mirrors ([`water`]). (Origin: NOTICE.md.)
 //!
 //! The engine's own step runs as ever and ours goes over what it wrote. Where something is not as it has to be, its picture stays, and the log
-//! says once why. Both are off until the player asks (F1, `crate::rows`), and count from the next frame on.
+//! says once why. Both are off until the player asks (F1, `crate::rows`), and count from the next frame on. But lone dots in the fog go on the
+//! cards that make them, asked or not ([`fog::lone`]).
 //!
 //! One goes before a step of the engine's, and is on: double glass mirrors one picture ([`panes`]).
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
@@ -80,14 +81,15 @@ impl Recorder {
     pub(super) unsafe fn smooth(&mut self, pipe: Pipe) {
         static SAID: [AtomicU8; 2] = [AtomicU8::new(0), AtomicU8::new(0)];
         let [fog, water] = [&FOG, &WATER].map(|on| on.load(Relaxed));
-        if !(fog || water) {
+        let does = fog::Does { even: fog, lone: fog::lone() };
+        if !(fog || water || does.lone) {
             return;
         }
         let Some(hash) = self.hashes()[0] else { return };
         // SAFETY: the caller's.
         unsafe {
-            if fog && let Some(moved) = fog::after(hash) {
-                said(&SAID[0], "fog and smoke", self.even_fog(pipe, moved));
+            if (fog || does.lone) && let Some(moved) = fog::after(hash) {
+                said(&SAID[0], "fog and smoke", self.even_fog(pipe, moved, does));
             } else if water && water::after(hash) && !rr::makes() {
                 // (Ray Reconstruction wants the rays as they are, and does this itself.)
                 said(&SAID[1], "what water mirrors", self.gather_water(pipe));
