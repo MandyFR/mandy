@@ -3231,9 +3231,10 @@ mod tests {
         send(6, 0, None);
         assert!(!card.first(|h| h == 77), "nobody asked for that");
         assert!(card.first(|h| h == 3) && card.first(|h| h == 3), "found again while it waits");
-        // One more list than usual, and that is theirs.
+        // One more list than usual, and that is theirs: all four, or without barriers those before the first finer one, which goes when another list is through.
         worker.turn(&card, &mut take);
-        assert_eq!((worker.flights.len(), worker.flights.back().map(|f| f.jobs.len()), lock(&card.jobs).rest.len()), (FLYING + 1, Some(4), 4));
+        let theirs = if card.barriers { 4 } else { 2 };
+        assert_eq!((worker.flights.len(), worker.flights.back().map(|f| f.jobs.len()), lock(&card.jobs).rest.len()), (FLYING + 1, Some(theirs), 4));
         // SAFETY: our fence.
         unsafe { gate.Signal(1) }.expect("a signal");
         while !worker.idle(&card) {
@@ -3687,6 +3688,10 @@ mod tests {
             [a, apart, b, c].into_iter().for_each(|j| card.send(j));
             assert_eq!(settle(&card, &mut worker), [2, 3, 4, 5]);
             assert_eq!(super::super::testgpu::calls(), want, "barriers: {barriers}");
+            // (Each list was handed in by a call of its own, which is counted there.)
+            let sent = [&card.counts.lists, &card.counts.cut].map(|n| n.load(Relaxed));
+            assert_eq!(sent, if barriers { [1 + 1, 0] } else { [1 + 3, 2] });
+            assert_eq!(card.line().contains("2 cut short"), !barriers);
             for t in &all {
                 for level in 0..l.desc.mips {
                     assert_eq!(card.read(t, &l, level).as_ref(), (level >= t.held).then(|| &painted[&(level, 0)]), "level {level} of the one from {}", t.held);
@@ -3791,6 +3796,31 @@ mod tests {
             assert_eq!(card.read(&all[0], &l, level).as_ref(), Some(&painted[&(level, 0)]), "level {level}");
         }
         assert_eq!(card.counts.failed.load(Relaxed), 1, "{:?}", lock(&card.failures));
+        // (Of the open list's memory: that is ours to hear, not the next test's.)
+        gpu.complaints();
+    }
+
+    /// A list was handed in and the signal behind it fails: the card may be at it, so its rows, its texture and the list itself stay for good, and the texture is
+    /// said to have failed.
+    #[test]
+    fn what_a_list_names_stays_where_the_signal_behind_it_fails() {
+        let Some(gpu) = Gpu::alone() else { return };
+        let k = described(3, 256, 256, 1, 9, 98);
+        let l = tiles::layout(&k).expect("a layout");
+        let (card, mut worker) = watched_card(&gpu, true);
+        let job = job_on(&card, 1, &k, &l, &painted(&l, 53).0, 0, None);
+        let (t, chunk) = (job.into.clone(), job.uploads[0].chunk.clone());
+        let made = t.there().expect("a texture");
+        let held = || [Arc::strong_count(&chunk), Arc::strong_count(&made)];
+        let before = held();
+        super::super::testgpu::next_signal_fails(&card.queue);
+        card.send(job);
+        let mut came = Vec::new();
+        worker.turn(&card, &mut |d| came.push(matches!(d, Done::Failed(j) if j.handle == 1)));
+        assert_eq!((came, t.failed(), worker.flights.len(), worker.idle.len()), (vec![true], true, 0, 7));
+        // (The job's hold of its rows is gone: the one there is instead is the list's. And the texture has the list's as well.)
+        assert_eq!(held(), [before[0], before[1] + 1]);
+        assert_eq!(card.counts.failed.load(Relaxed), 1, "{:?}", lock(&card.failures));
     }
 
     /// Whatever is asked for: without barriers no list has what it fills itself as an older texture, none ends sooner than it has to, and every job goes once
@@ -3852,13 +3882,13 @@ mod tests {
     #[test]
     fn the_files_lists_go_without_barriers_on_amds_cards_alone() {
         let Some(gpu) = Gpu::get() else { return };
-        // (Where the tests run with the switch, that says.)
-        let asked = std::env::var("LEONIDA_COPY_QUEUE_BARRIER").ok();
         for amds in [None, Some(super::super::card::Radeon::Rdna2), Some(super::super::card::Radeon::Rdna3), Some(super::super::card::Radeon::Later)] {
             super::super::card::TEST_RADEON.set(amds);
-            let has = Card::new(&gpu.device).expect("a card").barriers;
+            let (has, says) = (Card::new(&gpu.device).expect("a card").barriers, super::super::card::copy_barriers());
             super::super::card::TEST_RADEON.set(None);
-            assert_eq!(has, asked.as_deref().map_or(amds.is_none(), |a| a.trim() != "0"), "{amds:?}");
+            // (Where the tests run with the switch, that says, in any of its words.)
+            let by_itself = std::env::var_os("LEONIDA_COPY_QUEUE_BARRIER").is_none();
+            assert_eq!(has, if by_itself { amds.is_none() } else { says }, "{amds:?}");
         }
     }
 

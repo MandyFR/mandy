@@ -246,11 +246,13 @@ const LAMPS: ([&str; 5], [&str; 2]) =
 const REPLACE: &str = "../../pack/shaders/replace";
 
 /// Those as `render/renewed.rs` has them (`shadow_atlas_byte.hlsli`), each in the forms a pack may have it in: one that traces as it is, with every ray
-/// a miss and, for AMD's cards, with sound rays alone (`sound_rays.hlsli`), a filter with its views at registers and in the heap.
+/// a miss and, for AMD's cards, with sound rays alone (`sound_rays.hlsli`), a filter with its views at registers and in the heap. What an AMD card takes is
+/// there without the `fast` flag too (`-exact`).
 fn lamps(dxc: &Path, out: &Path) {
     println!("cargo:rerun-if-changed={REPLACE}");
-    let traced = LAMPS.0.iter().flat_map(|hash| [(hash, "", "", ""), (hash, "-no-rays", "#include \"no_rays.hlsli\"\n", ""), (hash, "-sound", "#include \"sound_rays.hlsli\"\n", "")]);
-    let filters = LAMPS.1.iter().flat_map(|hash| [(hash, "-tabled", "", "-DLEONIDA_NATIVE_PACK_TABLES"), (hash, "", "", "")]);
+    let traced = LAMPS.0.iter().flat_map(|hash| [(hash, "", "", ""), (hash, "-no-rays", "#include \"no_rays.hlsli\"\n", ""), (hash, "-sound", "#include \"sound_rays.hlsli\"\n", ""),
+        (hash, "-no-rays-exact", "#include \"no_rays.hlsli\"\n", "-Gis"), (hash, "-sound-exact", "#include \"sound_rays.hlsli\"\n", "-Gis")]);
+    let filters = LAMPS.1.iter().flat_map(|hash| [(hash, "-tabled", "", "-DLEONIDA_NATIVE_PACK_TABLES"), (hash, "", "", ""), (hash, "-exact", "", "-Gis")]);
     for (hash, form, before, more) in traced.chain(filters) {
         let name = format!("lamps-{hash}{form}");
         let source = out.join(format!("{name}.hlsl"));
