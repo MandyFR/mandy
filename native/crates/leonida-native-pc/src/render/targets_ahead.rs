@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 use super::textures::{Shape, Tex, Textures};
 
 const NAME: &str = "targets.bin";
+/// The same for [`super::targets_in_play`].
+const IN_PLAY: &str = "targets-in-play.bin";
 const TAG: &[u8; 8] = b"LNPCTGT1";
 const WORDS: usize = 9;
 /// More than any run wants.
@@ -80,7 +82,7 @@ impl Ahead {
 }
 
 /// The descriptions of a file. Anything that is no such file is none.
-fn read(bytes: &[u8]) -> Vec<Shape> {
+pub(super) fn read(bytes: &[u8]) -> Vec<Shape> {
     let Some(rest) = bytes.strip_prefix(TAG) else { return Vec::new() };
     let (each, over) = rest.as_chunks::<{ 4 * WORDS }>();
     if !over.is_empty() || each.len() > MOST {
@@ -102,7 +104,7 @@ fn written(shapes: &[Shape]) -> Vec<u8> {
     all
 }
 
-fn keep(path: &Path, shapes: &[Shape]) -> std::io::Result<()> {
+pub(super) fn keep(path: &Path, shapes: &[Shape]) -> std::io::Result<()> {
     let new = path.with_extension("new");
     std::fs::write(&new, written(shapes))?;
     std::fs::rename(new, path)
@@ -124,13 +126,24 @@ pub(super) fn work(textures: &Textures, folder: &Path, budget: &dyn Fn() -> Opti
     ahead.notes.store(true, Relaxed);
     std::thread::sleep(FIRST);
     make(textures, &std::fs::read(&path).map(|b| read(&b)).unwrap_or_default(), budget);
+    let in_play = crate::panels::on_mac().then(|| folder.join(IN_PLAY));
+    if let Some(path) = &in_play {
+        textures.in_play.knows(textures, &std::fs::read(path).map(|b| read(&b)).unwrap_or_default(), Instant::now());
+        textures.in_play.fill(textures, Instant::now());
+    }
     while !super::frames::world_drawn() {
         std::thread::sleep(TURN);
     }
     let there = Instant::now();
+    if in_play.is_some() {
+        textures.in_play.begins();
+    }
     let mut rest = 0;
     while there.elapsed() < AFTER {
         std::thread::sleep(TURN);
+        if in_play.is_some() {
+            textures.in_play.fill(textures, Instant::now());
+        }
         if ahead.some.load(Relaxed) && !room(budget, SHORT) {
             let early = ahead.rest();
             textures.unwanted(&early);
@@ -148,8 +161,8 @@ pub(super) fn work(textures: &Textures, folder: &Path, budget: &dyn Fn() -> Opti
     {
         tracing::warn!(%why, "PC renderer: the textures of the world's entry are not written down");
     }
-    if crate::panels::on_mac() {
-        textures.in_play.work(textures);
+    if let Some(path) = in_play {
+        textures.in_play.work(textures, &path);
     }
 }
 

@@ -177,13 +177,18 @@ pub(crate) struct Tex {
     shared: AtomicBool,
 }
 
+/// A depth texture of this format has so many planes: its depth, and what stencils are.
+fn planes_of(format: u32) -> u32 {
+    if matches!(format, 19 | 44) { 2 } else { 1 }
+}
+
 /// What shaders write in place of a depth texture: textures of the same texels, one for each plane, which lie at home as well. The copies there and
 /// back are made where the engine says who comes next (`layouts.rs`), so nothing is in them but between those two.
 pub(crate) struct Twins {
     pub(crate) of: [Option<ID3D12Resource>; 2],
     bytes: u64,
     /// As [`Tex::since`].
-    since: u64,
+    pub(super) since: u64,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -718,23 +723,36 @@ impl Textures {
         unsafe { self.cards.device.GetResourceAllocationInfo2(0, 1, &Self::describe(title, format, flags), None) }.SizeInBytes
     }
 
-    /// The twins of depth texture `t`, made now.
-    fn make_twins(&self, t: &Tex) -> Result<Arc<Twins>, String> {
+    /// The twins of a depth texture with `title`'s description, made now.
+    pub(super) fn twins_ahead(&self, title: &Shape) -> Result<Twins, String> {
+        let format = self.plan(title, false).0;
         let mut of = [None, None];
-        for (plane, twin) in of.iter_mut().enumerate().take(t.planes as usize) {
-            let made = self.create(&t.title, family(twin_format(t.format, plane as u32)), UNORDERED, &[]);
-            *twin = Some(made.map_err(|e| format!("{:?}, the one shaders write: {e}", t.title))?.ok_or("nothing came back")?);
+        for (plane, twin) in of.iter_mut().enumerate().take(planes_of(format) as usize) {
+            let made = self.create(title, family(twin_format(format, plane as u32)), UNORDERED, &[]);
+            *twin = Some(made.map_err(|e| format!("{title:?}, the one shaders write: {e}"))?.ok_or("nothing came back")?);
         }
+        Ok(Twins { of, bytes: self.twins_would_take(title), since: super::fresh::now() })
+    }
+
+    /// What they take on the card.
+    pub(super) fn twins_would_take(&self, title: &Shape) -> u64 {
+        let format = self.plan(title, false).0;
+        (0..planes_of(format)).map(|plane| self.takes(title, family(twin_format(format, plane)), UNORDERED)).sum()
+    }
+
+    /// The twins of depth texture `t`: from those there are, else made now.
+    fn make_twins(&self, t: &Tex) -> Result<Arc<Twins>, String> {
+        let twins = self.in_play.take_twins(self, &t.title, std::time::Instant::now()).map_or_else(|| self.twins_ahead(&t.title), Ok)?;
         if super::crash::watched() {
             let name = HSTRING::from(format!("what shaders write of picture {}, {}x{}x{} format {}", t.id, t.title.width, t.title.height, t.title.depth, t.format));
-            for r in of.iter().flatten() {
+            for r in twins.of.iter().flatten() {
                 // SAFETY: a texture just made; the name is copied.
                 let _ = unsafe { r.SetName(&name) };
             }
         }
         self.counts.twins.fetch_add(1, Relaxed);
         self.counts.bytes.fetch_add(t.twins.bytes, Relaxed);
-        Ok(Arc::new(Twins { of, bytes: t.twins.bytes, since: super::fresh::now() }))
+        Ok(Arc::new(twins))
     }
 
     /// Shaders write the object's texture from here on, as the engine says, or through a view that is just being made. A depth texture has its twins when
@@ -903,7 +921,7 @@ impl Textures {
             Err(e) => return Err(format!("{title:?} as format {used}: {e}")),
         };
         let bytes = self.takes(&title, used, flags);
-        let planes = if matches!(used, 19 | 44) { 2 } else { 1 };
+        let planes = planes_of(used);
         // (24-bit depth is copied to and from nothing else; the console has none.)
         let twinned = title.flags & (DEPTH | UNORDERED) == DEPTH | UNORDERED && matches!(used, 19 | 39 | 53) && title.samples == 1;
         let of_twins = if twinned { (0..planes).map(|plane| self.takes(&title, family(twin_format(used, plane)), UNORDERED)).sum() } else { 0 };

@@ -3,36 +3,91 @@
 //! A texture that is made when it is wanted lies in memory that the lists on their way do not know, and whoever sends the next ones waits for those
 //! ([`super::fresh`]). In play the engine wants some five a second. Four in five are of the same five descriptions, 64 or 128 KiB each, and most of the others
 //! are shadows: on an M4 Max that was 211 waits with 3 seconds in a minute and a half. One of the stock was there before those lists were sent.
+//!
+//! It is nearly the same from run to run: in 100 s on foot 27 descriptions were not there when they were wanted, each of them twice, until the stock knew them. So they are
+//! written down, and there before the world is ([`InPlay::knows`]). The other texture that shaders write a depth texture through ([`Twins`]) is wanted as suddenly, and is kept as well.
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use super::textures::{Shape, Tex, Textures};
+use super::targets_ahead::{keep, read};
+use super::textures::{Shape, Tex, Textures, Twins};
 
-/// So many are kept of a description that takes no more than so much, by its first line that fits. (A tile of the ground's comes with the others of its place.)
-const KEPT: [(u64, usize); 2] = [(256 << 10, 12), (3 << 20, 2)];
+/// So many are kept of a description that takes no more than so much, by its first line that fits. (A tile of the ground's comes with the others of its place: some twenty in a second.)
+/// (The shadows of what drives by come five in a second, and one that was just made has to be waited for like none.)
+const KEPT: [(u64, usize); 4] = [(256 << 10, 24), (1 << 20, 8), (3 << 20, 3), (8 << 20, 1)];
 /// What nobody asked for so long is not kept any more.
 const FORGOTTEN: Duration = Duration::from_secs(60);
 /// All of them together take no more.
-const MOST: u64 = 48 << 20;
+const MOST: u64 = 128 << 20;
 const TURN: Duration = Duration::from_millis(20);
+/// How often what was asked for is written down, if there is anything new; how many descriptions, and the mark of one whose twins were wanted.
+const WRITES: Duration = Duration::from_secs(5);
+const NOTED: usize = 128;
+const TWINS: u32 = 1 << 31;
 
-/// The textures of one description.
-struct Shelf {
+/// The textures of one description, or their twins.
+struct Shelf<T> {
     /// What one takes.
     bytes: u64,
     /// How often one was asked for, and when last.
     asked: u32,
     last: Instant,
-    there: VecDeque<Tex>,
+    /// It was asked for in the last run: it stays.
+    known: bool,
+    there: VecDeque<T>,
+}
+
+type Shelves<T> = HashMap<Shape, Shelf<T>>;
+
+impl<T> Shelf<T> {
+    fn new(bytes: u64, now: Instant) -> Shelf<T> {
+        Shelf { bytes, asked: 0, last: now, known: false, there: VecDeque::new() }
+    }
+
+    /// Somebody wants one at `now`: the oldest.
+    fn take(&mut self, now: Instant) -> Option<T> {
+        (self.asked, self.last) = (self.asked.saturating_add(1), now);
+        self.there.pop_front()
+    }
+
+    fn held(&self) -> u64 {
+        self.bytes * self.there.len() as u64
+    }
+}
+
+/// Of which descriptions one more is lacking at `now`, each as often, while `held` bytes are no more than [`MOST`]. What nobody asks for any more is `gone`.
+fn lacking<T>(all: &mut Shelves<T>, now: Instant, held: &mut u64, gone: &mut Vec<T>) -> Vec<Shape> {
+    all.retain(|_, s| {
+        let stays = s.known || now.saturating_duration_since(s.last) < FORGOTTEN;
+        if !stays {
+            *held -= s.held();
+            gone.extend(s.there.drain(..));
+        }
+        stays
+    });
+    let mut lacking = Vec::new();
+    for (shape, s) in all.iter().filter(|(_, s)| s.known || s.asked > 1) {
+        let kept = KEPT.iter().find(|(bytes, _)| s.bytes <= *bytes).map_or(0, |k| k.1);
+        for _ in s.there.len()..kept {
+            if *held + s.bytes > MOST {
+                break;
+            }
+            *held += s.bytes;
+            lacking.push(*shape);
+        }
+    }
+    lacking
 }
 
 #[derive(Default)]
 pub(super) struct InPlay {
-    /// Somebody sees to it.
+    /// Somebody plays, and somebody sees to it.
     on: AtomicBool,
-    shelves: Mutex<HashMap<Shape, Shelf>>,
+    shelves: Mutex<Shelves<Tex>>,
+    twins: Mutex<Shelves<Twins>>,
     taken: AtomicU64,
     missed: AtomicU64,
 }
@@ -42,52 +97,70 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl InPlay {
+    /// These were asked for in the last run ([`Self::noted`]): from now on there are some of each.
+    pub(super) fn knows(&self, textures: &Textures, shapes: &[Shape], now: Instant) {
+        for s in shapes {
+            let shape = Shape { flags: s.flags & !TWINS, ..*s };
+            if s.flags & TWINS == 0 {
+                lock(&self.shelves).entry(shape).or_insert_with(|| Shelf::new(textures.would_take(&shape), now)).known = true;
+            } else {
+                lock(&self.twins).entry(shape).or_insert_with(|| Shelf::new(textures.twins_would_take(&shape), now)).known = true;
+            }
+        }
+    }
+
+    /// The world is there: what is asked for from here on is what is asked for in play.
+    pub(super) fn begins(&self) {
+        self.on.store(true, Relaxed);
+    }
+
     /// The engine wants a texture at `now`: the oldest one there is of that description.
     pub(super) fn take(&self, textures: &Textures, shape: &Shape, now: Instant) -> Option<Tex> {
         if !self.on.load(Relaxed) {
             return None;
         }
-        let mut all = lock(&self.shelves);
-        let shelf = all.entry(*shape).or_insert_with(|| Shelf { bytes: textures.would_take(shape), asked: 0, last: now, there: VecDeque::new() });
-        (shelf.asked, shelf.last) = (shelf.asked.saturating_add(1), now);
-        let mut one = shelf.there.pop_front();
-        drop(all);
-        (if one.is_some() { &self.taken } else { &self.missed }).fetch_add(1, Relaxed);
+        let mut one = lock(&self.shelves).entry(*shape).or_insert_with(|| Shelf::new(textures.would_take(shape), now)).take(now);
+        self.counts(one.is_some());
         // (Nobody has done anything with it: as if it was made now.)
         one.iter_mut().for_each(|t| t.used = super::stale::Used::now());
         one
     }
 
-    /// Makes what is lacking at `now`, and lets go what nobody asks for any more. How many it made.
-    fn fill(&self, textures: &Textures, now: Instant) -> usize {
-        let (mut gone, mut lacking) = (Vec::new(), Vec::new());
-        {
-            let mut all = lock(&self.shelves);
-            all.retain(|_, s| {
-                let stays = now.saturating_duration_since(s.last) < FORGOTTEN;
-                if !stays {
-                    gone.extend(s.there.drain(..));
-                }
-                stays
-            });
-            let mut held: u64 = all.values().map(|s| s.bytes * s.there.len() as u64).sum();
-            for (shape, s) in all.iter().filter(|(_, s)| s.asked > 1) {
-                let kept = KEPT.iter().find(|(bytes, _)| s.bytes <= *bytes).map_or(0, |k| k.1);
-                for _ in s.there.len()..kept {
-                    held += s.bytes;
-                    if held > MOST {
-                        break;
-                    }
-                    lacking.push(*shape);
-                }
-            }
+    /// Shaders write a depth texture of that description for the first time, at `now`: its twins.
+    pub(super) fn take_twins(&self, textures: &Textures, shape: &Shape, now: Instant) -> Option<Twins> {
+        if !self.on.load(Relaxed) {
+            return None;
         }
+        let one = lock(&self.twins).entry(*shape).or_insert_with(|| Shelf::new(textures.twins_would_take(shape), now)).take(now);
+        self.counts(one.is_some());
+        one
+    }
+
+    fn counts(&self, there: bool) {
+        (if there { &self.taken } else { &self.missed }).fetch_add(1, Relaxed);
+    }
+
+    /// Makes what is lacking at `now`, and lets go what nobody asks for any more. How many it made.
+    pub(super) fn fill(&self, textures: &Textures, now: Instant) -> usize {
+        let (mut gone, mut gone_twins) = (Vec::new(), Vec::new());
+        let mut held: u64 = lock(&self.shelves).values().map(Shelf::held).sum::<u64>() + lock(&self.twins).values().map(Shelf::held).sum::<u64>();
+        let wanted = lacking(&mut lock(&self.shelves), now, &mut held, &mut gone);
+        let twins = lacking(&mut lock(&self.twins), now, &mut held, &mut gone_twins);
         textures.unwanted(&gone);
         let mut made = 0;
-        for shape in lacking {
-            // (One the card does not take is told of when the engine wants it.)
-            let Ok(t) = textures.make(shape, false) else { continue };
-            if let Some(s) = lock(&self.shelves).get_mut(&shape) {
+        // (One the card does not take is told of when the engine wants it.)
+        for shape in wanted {
+            if let Ok(t) = textures.make(shape, false)
+                && let Some(s) = lock(&self.shelves).get_mut(&shape)
+            {
+                s.there.push_back(t);
+                made += 1;
+            }
+        }
+        for shape in twins {
+            if let Ok(t) = textures.twins_ahead(&shape)
+                && let Some(s) = lock(&self.twins).get_mut(&shape)
+            {
                 s.there.push_back(t);
                 made += 1;
             }
@@ -95,17 +168,43 @@ impl InPlay {
         made
     }
 
-    /// Sees to it from now on. (A thread of its own.)
-    pub(super) fn work(&self, textures: &Textures) -> ! {
-        self.on.store(true, Relaxed);
+    /// What the next run has to know: what was asked for in this one, and then what it knew itself.
+    fn noted(&self) -> Vec<Shape> {
+        fn of<T>(all: &Shelves<T>, mark: u32) -> Vec<(bool, Shape)> {
+            all.iter().filter(|(_, s)| s.known || s.asked > 0).map(|(shape, s)| (s.asked == 0, Shape { flags: shape.flags | mark, ..*shape })).collect()
+        }
+        let mut all = of(&lock(&self.shelves), 0);
+        all.extend(of(&lock(&self.twins), TWINS));
+        // (In one order, so that the same is the same.)
+        all.sort_unstable_by_key(|(old, s)| (*old, s.flags, s.format, s.width, s.height, s.depth, s.mips));
+        all.truncate(NOTED);
+        all.into_iter().map(|a| a.1).collect()
+    }
+
+    /// Sees to it from now on. `path`: where it is written down. (A thread of its own.)
+    pub(super) fn work(&self, textures: &Textures, path: &Path) -> ! {
+        let (mut there, mut last) = (std::fs::read(path).map(|b| read(&b)).unwrap_or_default(), Instant::now());
         loop {
             std::thread::sleep(TURN);
-            self.fill(textures, Instant::now());
+            let now = Instant::now();
+            self.fill(textures, now);
+            if now.saturating_duration_since(last) >= WRITES {
+                last = now;
+                let noted = self.noted();
+                if noted != there {
+                    if let Err(why) = keep(path, &noted) {
+                        tracing::warn!(%why, "PC renderer: the textures that play asks for are not written down");
+                    }
+                    there = noted;
+                }
+            }
         }
     }
 
     pub(super) fn line(&self) -> String {
-        let (count, bytes) = lock(&self.shelves).values().fold((0, 0), |(n, b), s| (n + s.there.len(), b + s.bytes * s.there.len() as u64));
+        let textures = lock(&self.shelves).values().map(|s| (s.there.len(), s.held())).collect::<Vec<_>>();
+        let all = textures.into_iter().chain(lock(&self.twins).values().map(|s| (s.there.len(), s.held())).collect::<Vec<_>>());
+        let (count, bytes) = all.fold((0, 0), |(n, b), s| (n + s.0, b + s.1));
         format!("{} asked for in play were there already and {} not, {count} are kept for it with {} MiB", self.taken.load(Relaxed), self.missed.load(Relaxed), bytes >> 20)
     }
 }
@@ -138,18 +237,47 @@ mod tests {
         assert_eq!(stock.fill(&all, now), 0);
         assert!([tile(), shadow(512), shadow(512), shadow(4096), shadow(4096)].iter().all(|s| stock.take(&all, s, now).is_none()));
         // (A large one is made when it is wanted.)
-        assert_eq!((stock.fill(&all, now), stock.fill(&all, now)), (14, 0));
+        assert_eq!((stock.fill(&all, now), stock.fill(&all, now)), (32, 0));
         // Lists are sent, and then one is wanted: its memory was there before them.
         fresh::sending();
         let (first, second) = (stock.take(&all, &tile(), now).expect("one"), stock.take(&all, &tile(), now).expect("two"));
         assert!(first.fits(&tile()) && first.id < second.id && first.since < fresh::now(), "the oldest first");
-        assert!((0..10).all(|_| stock.take(&all, &tile(), now).is_some()) && stock.take(&all, &tile(), now).is_none());
-        assert_eq!((stock.fill(&all, now), stock.taken.load(Relaxed), stock.missed.load(Relaxed)), (12, 12, 7));
+        assert!((0..22).all(|_| stock.take(&all, &tile(), now).is_some()) && stock.take(&all, &tile(), now).is_none());
+        assert_eq!((stock.fill(&all, now), stock.taken.load(Relaxed), stock.missed.load(Relaxed)), (24, 24, 7));
         // What nobody asks for any more goes.
         let later = now + FORGOTTEN + Duration::from_secs(1);
         assert!(stock.take(&all, &tile(), later).is_some());
         assert_eq!(stock.fill(&all, later), 1);
-        assert_eq!(lock(&stock.shelves).values().map(|s| s.there.len()).sum::<usize>(), 12, "the shadows are gone");
+        assert_eq!(lock(&stock.shelves).values().map(|s| s.there.len()).sum::<usize>(), 24, "the shadows are gone");
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn what_the_last_run_asked_for_is_there_before_the_world_is() {
+        let Some(gpu) = Gpu::get() else { return };
+        let all = Textures::new(&gpu.device).expect("textures");
+        let now = Instant::now();
+        let written = Shape { flags: 6, ..shadow(512) };
+        let last = InPlay::default();
+        last.begins();
+        assert!(last.take(&all, &tile(), now).is_none() && last.take(&all, &written, now).is_none() && last.take_twins(&all, &written, now).is_none());
+        let noted = last.noted();
+        assert_eq!(noted, [tile(), written, Shape { flags: 6 | TWINS, ..written }]);
+        // The next run: before anybody plays, and so before the lists of the world are sent.
+        let stock = InPlay::default();
+        stock.knows(&all, &noted, now);
+        assert_eq!((stock.fill(&all, now), stock.fill(&all, now)), (40, 0));
+        assert!(stock.take(&all, &tile(), now).is_none(), "the game loads: that is no habit of play");
+        stock.begins();
+        fresh::sending();
+        let one = stock.take(&all, &written, now).expect("a shadow");
+        assert!(one.since < fresh::now() && one.twins().is_none());
+        assert!(stock.take_twins(&all, &written, now).is_some_and(|t| t.since < fresh::now() && t.of[0].is_some()));
+        assert_eq!((stock.missed.load(Relaxed), stock.taken.load(Relaxed)), (0, 2));
+        // What the last run asked for stays, and is written down again behind what this one did.
+        let later = now + FORGOTTEN + Duration::from_secs(1);
+        assert_eq!(stock.fill(&all, later), 2);
+        assert_eq!(stock.noted(), [written, Shape { flags: 6 | TWINS, ..written }, tile()]);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 }
