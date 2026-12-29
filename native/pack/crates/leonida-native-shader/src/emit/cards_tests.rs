@@ -214,6 +214,29 @@ fn an_rx_7000_asks_once_whether_a_lane_is_a_helper() {
     assert!(later == other, "an RX 7000 has the later cards' form of every other program");
 }
 
+/// A program that asks in each round of a loop does so once on an RX 7000, whichever it is; one that would ask behind an export is left.
+#[test]
+fn an_rx_7000_asks_once_in_any_program_that_asks_in_rounds() {
+    let rounds = [
+        sop1(0x03, 2, EXEC),                   // s_mov_b32 s2, exec_lo
+        vop1(0x02, 6, V + 4),                  // round: v_readfirstlane_b32 s6, v4
+        0x7C00_0000 | 0xD2 << 17 | 4 << 9 | 6, // v_cmpx_eq_u32 s6, v4
+        sop2(0x14, 2, 2, EXEC),                // s_andn2_b32 s2, s2, exec_lo
+        sop1(0x03, EXEC, 2),                   // s_mov_b32 exec_lo, s2
+        0xBF85_FFFB,                           // s_cbranch_scc1 round
+        sop1(0x03, EXEC, 1),                   // s_mov_b32 exec_lo, s1
+    ];
+    let native = killing(&[], &rounds);
+    let p = built(&native);
+    let on_card = |card, hash| on(false, Some(card), || kills(hash, &p));
+    assert_eq!([on_card(Radeon::Rdna3, ANY), on_card(Radeon::Later, ANY), on_card(Radeon::Rdna2, ANY)], [Kills::GoOnAskedOnce, Kills::GoOn, Kills::Leave]);
+    assert_eq!(on_card(Radeon::Rdna3, super::TEXTURED_EIGHT), Kills::Leave);
+    let mut exported = vec![0xF800_100F, 0x0707_0707];
+    exported.extend(rounds);
+    let behind = built(&killing(&[], &exported));
+    assert_eq!(on(false, Some(Radeon::Rdna3), || kills(ANY, &behind)), Kills::GoOn);
+}
+
 /// The programs of NVIDIA's cards, and of every other nobody here has care for, are byte for byte what they were before there was any for Intel's
 /// and the RX 7000: their players have nothing to make again. (All 38,120 of a pack were compared, too: pack/README.md.)
 #[cfg(windows)]
