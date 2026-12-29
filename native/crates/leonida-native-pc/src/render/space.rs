@@ -140,6 +140,11 @@ const FIRST: u64 = 832 << 20;
 const FIRST_ROOM: u64 = 6 << 30;
 /// The most blocks of the title's memory that the card is shown.
 const SHOWS: usize = 4096;
+/// See [`slice`]. (A view of 12-byte texels begins up to two granules in front of its bytes, and who has an address alone looks at what lies behind it.)
+const SLICE: u64 = 4 << 20;
+const LONG: u64 = 64 << 20;
+const IN_FRONT: u64 = 2;
+const BEHIND: u64 = 1 << 20;
 /// How much is taken at the most until two kinds of memory lie in a row.
 const TRIED: u64 = 3 << 30;
 /// Frames after which no list reads what was let go any more.
@@ -447,6 +452,8 @@ struct Shown {
     va: u64,
     from: u64,
     to: u64,
+    /// Where in the heap that is.
+    at: u64,
     /// The same without its first granule, and without the first two, for views of 12-byte texels.
     later: [OnceLock<ID3D12Resource>; 2],
     heap: ID3D12Heap,
@@ -470,6 +477,9 @@ pub(crate) struct Space {
     /// What the card wrote at one of its addresses it does not see at another of the same memory: a Mac's. So the arena has one address there, its short one,
     /// for all that is done with it ([`Self::low`]), and what lists copy goes to every address ([`Self::elsewhere`]).
     one: bool,
+    /// Of a long piece of the title's memory the card is shown [`slice`]s: what it is shown stays locked in a Mac's memory (D3DMetal has no `Evict`), and the
+    /// longest have a gigabyte of which it needs a few MiB.
+    slices: bool,
     /// Whether there are any [`Backing::copied`].
     any_copied: AtomicBool,
     /// There the card has the frames' data in memory of its own, too, as far as the engine says when it is done with them ([`super::mirror`]).
@@ -728,6 +738,16 @@ impl Second {
     }
 }
 
+/// What of a piece of the title's memory the card is shown for the bytes from `address` to `end`: whole [`SLICE`]s, with [`IN_FRONT`] before them and [`BEHIND`]
+/// after; of one that is no longer than [`LONG`] all.
+fn slice((from, to): (u64, u64), address: u64, end: u64) -> (u64, u64) {
+    if to - from <= LONG {
+        return (from, to);
+    }
+    let first = (address - from).saturating_sub(IN_FRONT * GRANULE) / SLICE * SLICE;
+    (from + first, (from + (end - from + BEHIND).next_multiple_of(SLICE)).min(to))
+}
+
 /// Whether the card gets a part of the frames' data in memory of its own, too: where what the processor writes goes by copies, unless somebody says no.
 fn frames_on_card(copies: bool, said: Option<&str>) -> bool {
     copies && !said.is_some_and(|v| matches!(v.trim(), "0" | "off"))
@@ -772,6 +792,7 @@ impl Space {
             mapper: if copies { Mapper::with_copies(device) } else { Mapper::new(device) }?,
             copies,
             one: !copies && crate::panels::on_mac(),
+            slices: crate::panels::on_mac() && std::env::var("LEONIDA_NATIVE_TITLE_SLICES").map_or_else(|_| super::limit::on_a_small_mac(), |v| v.trim() != "0"),
             any_copied: AtomicBool::new(false),
             frames_on_card: frames_on_card(copies, std::env::var("LEONIDA_NATIVE_RENDER_FRAMES_ON_CARD").ok().as_deref()),
             // (Tests write into the pages and tell nobody; the one that is about them turns it on.)
@@ -1238,7 +1259,7 @@ impl Space {
             }
             let cell = &s.later[later as usize - 1];
             if cell.get().is_none() {
-                let made = self.over(&s.heap, from, s.to - s.from - from, s.flags).ok()?;
+                let made = self.over(&s.heap, s.at + from, s.to - s.from - from, s.flags).ok()?;
                 let _ = cell.set(made);
             }
             return Some((cell.get()?, at - from, room));
@@ -1407,8 +1428,9 @@ impl Space {
     fn show_locked(&self, address: u64, len: u64, asks: &dyn std::fmt::Debug) -> Result<(), String> {
         let end = address + len.max(1);
         let blocks = self.counts.shows.load(Relaxed) as usize;
-        // (Opened already, while the card had memory of its own for these bytes.)
-        if let Some(n) = self.shown.iter().take(blocks).position(|s| s.get().is_some_and(|s| s.from <= address && end <= s.to)) {
+        // (Opened already, while the card had memory of its own for these bytes. At the beginning of a slice there is nothing in front.)
+        let holds = |s: &Shown| s.from <= address && end <= s.to && (s.at == 0 || s.from + IN_FRONT * GRANULE <= address);
+        if let Some(n) = self.shown.iter().take(blocks).position(|s| s.get().is_some_and(holds)) {
             self.lies_in(n, address, end);
             return Ok(());
         }
@@ -1442,7 +1464,7 @@ impl Space {
     /// Opens the title's memory with these bytes in it for the card.
     fn open(&self, address: u64, end: u64, asks: &dyn std::fmt::Debug) -> Result<Shown, String> {
         let device: ID3D12Device13 = self.device.cast().map_err(err("a device that opens memory in place"))?;
-        let (from, to, heap, opened) = match pieces::around(address as usize) {
+        let (from, to, heap, opened, piece) = match pieces::around(address as usize) {
             Some(piece) if end > piece.to as u64 => return Err(format!("bytes in two pieces of the title's memory at {address:#x}, {} bytes", end - address)),
             Some(piece @ pieces::Piece { heap: Some(_), .. }) => {
                 let (from, to, heap) = (piece.from, piece.to, piece.heap.clone().expect("matched"));
@@ -1451,8 +1473,12 @@ impl Space {
                 // SAFETY: a heap over memory that stays.
                 unsafe { device.MakeResident(&[Some(its)]) }.map_err(err("memory of the title's in reach of the card"))?;
                 piece.shown();
-                ours::counted(Kind::of_shown(piece.stayed), &heap, (to - from) as u64);
-                (from as u64, to as u64, heap, None)
+                let whole = (from as u64, to as u64);
+                let (from, to) = if self.slices { self.beside_others(slice(whole, address, end), address, end) } else { whole };
+                if (from, to) == whole {
+                    ours::counted(Kind::of_shown(piece.stayed), &heap, to - from);
+                }
+                (from, to, heap, None, Some((whole, piece.stayed)))
             }
             // Memory that came from somewhere else: no more of it than somebody asks for, because of what that does to it (see [`pieces`]).
             _ => {
@@ -1480,13 +1506,17 @@ impl Space {
                 ours::counted(Kind::Shown, &heap, to - from);
                 // SAFETY: a live heap. (Named for the record of where the card was when it stopped.)
                 let _ = unsafe { heap.SetName(&HSTRING::from(format!("title memory {from:#x}..{to:#x} (opened by its address)"))) };
-                (from, to, heap, Some(opened))
+                (from, to, heap, Some(opened), None)
             }
         };
+        let at = piece.map_or(0, |((begin, _), _)| from - begin);
         // Memory the processor writes combined is for the card to read only.
         let both = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
-        let made = |flags| self.over(&heap, 0, to - from, flags).map(|r| (r, flags));
+        let made = |flags| self.over(&heap, at, to - from, flags).map(|r| (r, flags));
         let (resource, flags) = made(both).or_else(|_| made(D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER))?;
+        if let Some((_, stayed)) = piece.filter(|&(whole, _)| whole != (from, to)) {
+            ours::counted(Kind::of_shown(stayed), &resource, to - from);
+        }
         // SAFETY: a plain query.
         let va = unsafe { resource.GetGPUVirtualAddress() };
         Ok(Shown {
@@ -1494,11 +1524,29 @@ impl Space {
             va,
             from,
             to,
+            at,
             later: Default::default(),
             heap,
             opened,
             flags,
         })
+    }
+
+    /// Of a slice for the bytes from `address` to `end` what no block shows yet, as far as they and what they need in front allow: the card does not see at one
+    /// address what it wrote at another ([`Self::low`]).
+    fn beside_others(&self, (mut from, mut to): (u64, u64), address: u64, end: u64) -> (u64, u64) {
+        let first = (address / GRANULE).saturating_sub(IN_FRONT) * GRANULE;
+        for s in self.shown.iter().map_while(OnceLock::get) {
+            if s.to <= from || to <= s.from {
+                continue;
+            }
+            if s.to <= address {
+                from = from.max(s.to.min(first));
+            } else if s.from >= end {
+                to = to.min(s.from);
+            }
+        }
+        (from, to)
     }
 
     /// The whole granules some bytes lie in, if there is memory behind them that was asked for at one time.
@@ -3991,6 +4039,69 @@ mod tests {
         assert_eq!(gpu.complaints(), Vec::<String>::new());
         // SAFETY: our own allocation, no longer used.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }.expect("freed");
+    }
+
+    #[test]
+    fn a_slice_holds_what_is_asked_for_with_room_on_both_sides() {
+        const MIB: u64 = 1 << 20;
+        let piece = (1 << 32, (1 << 32) + 96 * MIB);
+        let of = |from: u64, len: u64| slice(piece, piece.0 + from, piece.0 + from + len);
+        let at = |from: u64, to: u64| (piece.0 + from * MIB, piece.0 + to * MIB);
+        assert_eq!([of(0, 1), of(21 * MIB, 4096), of(95 * MIB, MIB)], [at(0, 4), at(20, 24), at(92, 96)]);
+        // Views of 12-byte texels need two granules in front, and whoever knows an address alone reads on behind it.
+        assert_eq!([of(32 * MIB, 64), of(32 * MIB + 2 * GRANULE, 64), of(35 * MIB, 64)], [at(28, 36), at(32, 36), at(32, 40)]);
+        assert_eq!(of(10 * MIB, 40 * MIB), at(8, 52), "however long it is");
+        // A short piece is shown whole, as on every other card.
+        let short = (1 << 32, (1 << 32) + 16 * MIB);
+        assert_eq!(slice(short, short.0 + 5 * MIB, short.0 + 6 * MIB), short);
+    }
+
+    /// The card locks what it is shown in a Mac's memory: 1.2 GB for a few bytes of three long pieces.
+    #[test]
+    fn a_small_macs_card_is_shown_slices_of_a_long_piece() {
+        let Some(gpu) = Gpu::get() else { return };
+        const MIB: u64 = 1 << 20;
+        pieces::open_with(&gpu.device).expect("a device that opens memory");
+        let piece = pieces::new(96 << 20, 0).expect("a piece") as u64;
+        let mut space = Space::new(&gpu.device).expect("the space");
+        space.slices = true;
+        let fill = |from: u64, seed: usize, len: u32| {
+            let bytes = bytes_of(seed, len);
+            // SAFETY: inside the piece.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (piece + from) as *mut u8, bytes.len()) };
+            bytes
+        };
+        let card_reads = |address: u64, len: u64| {
+            let (buffer, place) = space.place(address).expect("a place");
+            gpu.read_buffer(buffer, place, len)
+        };
+        let far = [(5 * MIB + 100, 1, 4096), (41 * MIB, 2, 70_000), (95 * MIB, 3, 65_536)];
+        for (from, seed, len) in far {
+            let bytes = fill(from, seed, len);
+            assert_eq!(space.show(piece + from, len.into(), Wants::Always("a test")), Ok(true));
+            assert!(card_reads(piece + from, len.into()) == bytes, "{from:#x}");
+        }
+        assert_eq!((space.counts.shows.load(Relaxed), space.counts.shown.load(Relaxed)), (3, 12 * MIB));
+        // What lies in a slice already is in that one, and what the processor writes later is seen there.
+        let (near, va) = (fill(42 * MIB, 4, 4096), space.va(piece + 41 * MIB));
+        assert_eq!(space.show(piece + 42 * MIB, 4096, Wants::Perhaps), Ok(true));
+        assert!(card_reads(piece + 42 * MIB, 4096) == near && space.va(piece + 42 * MIB) == va + MIB);
+        // One that begins in a slice and ends behind it gets another, and is whole there; the next slice ends where that one begins.
+        let over = fill(43 * MIB, 5, 2 << 20);
+        assert_eq!(space.show(piece + 43 * MIB, 2 * MIB, Wants::Always("a test")), Ok(true));
+        assert!(card_reads(piece + 43 * MIB, 2 * MIB) == over);
+        let next = fill(66 * MIB, 6, 4096);
+        assert_eq!(space.show(piece + 66 * MIB, 4096, Wants::Always("a test")), Ok(true));
+        assert!(card_reads(piece + 66 * MIB, 4096) == next);
+        assert_eq!(space.counts.shows.load(Relaxed), 5);
+        // Texels of 12 bytes begin on any four, in a slice too.
+        for from in [41 * MIB, 41 * MIB + 4, 41 * MIB + 8, 64 * MIB + 4] {
+            let bytes = fill(from, 7, 1200);
+            assert_eq!(space.show(piece + from, 1200, Wants::Always("a test")), Ok(true));
+            let (buffer, at, room) = space.on_twelve(piece + from, 1200).expect("a view's place");
+            assert!(at % 12 == 0 && room >= 1200 && gpu.read_buffer(buffer, at, 1200) == bytes);
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     /// The engine writes a buffer's views before it says that it made it, so the title's memory can be shown where a buffer of the card's alone is

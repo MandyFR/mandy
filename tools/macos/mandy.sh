@@ -72,7 +72,7 @@ export LEONIDA_GAME_DIR="${LEONIDA_GAME_DIR:-$(win "$MANDY_GAME_DIR")}"
 data="$MANDY_HOME/data"; [ -z "$LEONIDA_DATA_DIR" ] || data="$(printf %s "${LEONIDA_DATA_DIR#[Zz]:}" | tr '\\' /)"
 options="$data/7952987A/settings.ini"; [ -d "$data" ] || options=
 export LEONIDA_CACHE_DIR="${LEONIDA_CACHE_DIR:-$(win "$MANDY_HOME/cache")}" LEONIDA_DATA_DIR="${LEONIDA_DATA_DIR:-$(win "$MANDY_HOME/data")}"
-export LEONIDA_NATIVE="${LEONIDA_NATIVE:-1}" LEONIDA_NATIVE_RAY_TRACING="${LEONIDA_NATIVE_RAY_TRACING:-hardware}"
+export LEONIDA_NATIVE="${LEONIDA_NATIVE:-1}"
 
 # Apple's bridge from DLSS to MetalFX comes with D3DMetal, under a name of its own. Wine looks for it as nvngx, and it for the names of NVIDIA's models: empty files do.
 # (Links in a folder of ours: Wine's own is not touched. And no D3DM_ENABLE_METALFX: with it the card says it is NVIDIA's, and all programs would be made anew for one.)
@@ -92,8 +92,14 @@ if [ -n "$plays" ] && [ -n "$options" ] && [ ! -e "$options" ]; then
   # On a MacBook's own screen the size that fills it, as the menu recommends there (`suits_a_macs_own_screen` in leonida-game).
   screen="${MANDY_SCREEN:-$(osascript -l JavaScript -e 'ObjC.import("AppKit"); const s = $.NSScreen.screens.js[0], k = s.backingScaleFactor; s.frame.size.width * k + "x" + s.frame.size.height * k' 2>/dev/null)}"
   if [ -n "$picture" ] && [[ "$screen" =~ ^([0-9]{4,5})x([0-9]{3,5})$ ]] && [ "${BASH_REMATCH[1]}" -ge 2304 ] && [ $((BASH_REMATCH[1] * 10)) -le $((BASH_REMATCH[2] * 16)) ]; then size=2304x1440; fi
-  # A Mac with no more than 18 GB has little for the card (`limit.rs`): a smaller picture takes less of it.
-  if [ -n "$picture" ] && [ "${MANDY_MEMORY:-$(sysctl -n hw.memsize 2>/dev/null || echo 99999999999)}" -le 19327352832 ]; then case $size in 2304x1440) size=1728x1080;; *) size=1920x1080;; esac; fi
+  # A Mac with no more than 18 GB has little for the card (`limit.rs`): a smaller picture takes less of it, and rays took 1.5 GB (4 to 8 frames a second in the
+  # city on an M3 with 16 GB, 16 without them).
+  if [ "${MANDY_MEMORY:-$(sysctl -n hw.memsize 2>/dev/null || echo 99999999999)}" -le 19327352832 ]; then
+    [ -z "$picture" ] || case $size in 2304x1440) size=1728x1080;; *) size=1920x1080;; esac
+    # (The menu keeps that with its own.)
+    style="$(dirname "$options")/menu_style.ini"; mkdir -p "$(dirname "$options")"
+    grep -qs '^[[:blank:]]*ray_tracing[[:blank:]]*=' "$style" || { [ ! -s "$style" ] || [ -z "$(tail -c 1 "$style")" ] || echo; echo 'ray_tracing = 0'; } >> "$style"
+  fi
   picture="resolution = $size\n$picture"
   mkdir -p "$(dirname "$options")" && printf "; What a first start on a Mac begins with. The menu (F1) changes it.\n[picture]\n$picture" > "$options"
 fi
