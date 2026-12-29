@@ -1549,9 +1549,6 @@ What the model gets besides, each found by a program of the engine's and each by
 * **How mirrored things move by themselves** (`rr/objects.rs`, `rr_objects.hlsl`): the ray's hit names an instance of the scene it was traced in; where that
   instance stood in the scene before is added to the above. The last four scenes are kept for it, on the card.
 * **Water** (`rr/water.rs`, `rr_water.hlsl`): the same guides as for glass, for its surface. Glass before water goes over it. The log: `knows of water`.
-* **Light under skin** (`rr/skin.rs`, `rr_skin.hlsl`): the engine lays its scattering over the lit picture in draws of their own. How bright the picture is
-  is measured before the first and behind the last of them, and the difference goes to DLSS. `LEONIDA_NATIVE_RR_SSS_GUIDE=0` leaves it out. The log: `knows of skin`.
-  Nobody has yet seen the game run with it.
 * **Raw reflections** (`rr_raw`, "a contributor RR", off by default; from an earlier port and an earlier port). Five programs run in another form while the engine's filters are off
   (`rr::raw`): the three that begin rays take their two random numbers from a hash of the pixel and the frame in place of a table of 128 by 128 that repeats
   (`leonida-native-shader`, `emit/lower/raw_rays.rs`), the one that leaves rays out for the budget keeps all of them, and the one that says which points get a ray takes

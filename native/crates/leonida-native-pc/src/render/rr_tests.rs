@@ -133,9 +133,12 @@ fn what_was_told_becomes_the_guides_of_the_picture_it_fits() {
     assert!(found.view == view && found.textures().count() == 5);
 
     // Up (0, 0, 1 is the middle of both numbers; red: how smooth), a sky in the first row, one ray that hit something.
-    fill(&gpu, &colour, DXGI_FORMAT_R8G8B8A8_UNORM, 4, |_, y| if y == 0 { 0 } else { 0xff00_00ff });
+    // (Skin, the kind with a scaled number and any other one, with a colour in place of how much they mirror.)
+    const KINDS: [u32; 3] = [21, 6, 20];
+    let kind = |y: u32| y.checked_sub(6).and_then(|n| KINDS.get(n as usize));
+    fill(&gpu, &colour, DXGI_FORMAT_R8G8B8A8_UNORM, 4, |_, y| if y == 0 { 0 } else { kind(y).unwrap_or(&0xff) << 24 | 0xff });
     fill(&gpu, &facing, DXGI_FORMAT_R8G8B8A8_UNORM, 4, |_, y| if y == 0 { 0 } else { (0x800 << 12 | if y == 12 { 0xfff } else { 0x800 }) << 8 | 0x40 });
-    fill(&gpu, &head_on, DXGI_FORMAT_R8G8B8A8_UNORM, 4, |_, y| if y == 0 { 0 } else { 0xff80_8080 });
+    fill(&gpu, &head_on, DXGI_FORMAT_R8G8B8A8_UNORM, 4, |_, y| if y == 0 { 0 } else if kind(y).is_some() { 0xffff_0080 } else { 0xff80_8080 });
     fill(&gpu, &far, DXGI_FORMAT_R16G16_FLOAT, 4, |x, y| if (x, y) == (20, 10) { 0x4900 } else { 0 });
     fill(&gpu, &whose, DXGI_FORMAT_R32_UINT, 4, |x, _| if x < 8 { 0x2000_0000 } else { 0 });
     fill(&gpu, &depth, DXGI_FORMAT_R32_TYPELESS, 4, |_, _| 0.01f32.to_bits());
@@ -167,6 +170,11 @@ fn what_was_told_becomes_the_guides_of_the_picture_it_fits() {
     assert!(near(&faces(5, 12), &[1.0, 0.0, 0.0, 1.0 - 64.0 / 255.0]), "{:?}", faces(5, 12));
     let m = mirrors(5, 5);
     assert!(m[0] > 0.0 && m[0] < 1.0 && m[0] == m[1] && m[1] == m[2], "{m:?}");
+    // Of skin only red says how much; the scaled number is that of what mirrors little; any other kind has its colour.
+    let [skin, scaled, other] = [6, 7, 8].map(|y| mirrors(5, y));
+    assert!(near(&skin, &m), "{skin:?}");
+    assert!(scaled[0] > 0.0 && scaled[0] < 0.1 && scaled[0] == scaled[1] && scaled[1] == scaled[2], "{scaled:?}");
+    assert!(other[2] > other[0] && other[0] > other[1], "{other:?}");
     // The hit itself, what lies beside it, and what nobody traced.
     assert_eq!([hits(20, 10)[0], hits(21, 10)[0], hits(26, 10)[0], hits(3, 10)[0]], [10.0, 10.0, 0.0, 0.0]);
 
@@ -609,38 +617,5 @@ fn water_has_guides_of_its_own() {
     assert!(m > 0.005 && m < 0.1 && colours(9, 5) == [1.0; 4], "{m}");
     assert_eq!([hits(9, 5)[0], hits(13, 5)[0], hits(16, 5)[0]], [10.0, 65504.0, 65504.0]);
     assert_eq!(hits(9, 13), [0.0]);
-    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
-}
-
-#[test]
-fn the_light_under_skin_is_what_its_draws_added() {
-    let _one = held(&MEASURES);
-    let Some(gpu) = Gpu::get() else { return };
-    let all = Textures::new(&gpu.device).unwrap();
-    let picture = made(&all, 0x100, SIZE, 26, 5);
-    let half = |rows: &[u8], x: u32, y: u32| {
-        let at = (y * PITCH + 2 * x) as usize;
-        u16::from_le_bytes(rows[at..at + 2].try_into().unwrap())
-    };
-    let run = |behind: bool| {
-        let mut guide = None;
-        gpu.run(|list| guide = Some(skin::record(&gpu.device, list, &picture, behind).unwrap()));
-        let buffer = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, (PITCH * SIZE[1]).into(), D3D12_RESOURCE_FLAG_NONE);
-        gpu.copy_rows(guide.as_ref().unwrap(), &buffer, skin::FORMAT, SIZE, PITCH, false);
-        gpu.read_buffer(&buffer, 0, (PITCH * SIZE[1]).into())
-    };
-    fill(&gpu, &picture, DXGI_FORMAT_R11G11B10_FLOAT, 4, |_, _| grey(0));
-    let before = run(false);
-    // (Half floats: 0x3c00 is one.)
-    assert_eq!([half(&before, 0, 0), half(&before, 31, 15)], [0x3c00; 2]);
-    // Four columns are twice as bright behind the draws; the others are as they were.
-    fill(&gpu, &picture, DXGI_FORMAT_R11G11B10_FLOAT, 4, |x, _| grey(u32::from(x < 4)));
-    let added = run(true);
-    for y in 0..SIZE[1] {
-        assert!((0..4).all(|x| half(&added, x, y) == 0x3c00), "row {y}: {:#x}", half(&added, 0, y));
-        assert!((4..SIZE[0]).all(|x| half(&added, x, y) == 0), "row {y}");
-    }
-    assert!(skin::guide(SIZE, 5).is_none(), "nobody told of a frame");
-    assert!(scatters(Some(0xe070_816c_3b88_9df0)) && !scatters(Some(1)) && !scatters(None));
     assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
 }
