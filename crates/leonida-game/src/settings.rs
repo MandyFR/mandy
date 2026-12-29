@@ -262,7 +262,7 @@ impl Target {
                 | Color::Grain
                 | Color::Vignette,
             ) => Some("off"),
-            Target::HudPlacement => Some("screen edges"),
+            Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
             Target::FramePacer => Some("on"),
@@ -364,7 +364,7 @@ pub fn size_of(v: f64) -> (u32, u32) {
 /// ([`CENTRED_SIZES`]).
 pub const TITLE_SIZES: [(u32, u32); 5] = [(3840, 2160), (2560, 1440), (1920, 1080), (1664, 936), (1280, 720)];
 
-/// The wide sizes whose interface can be kept in the middle, 16:9
+/// The wide sizes whose whole interface can be kept in the middle, 16:9
 /// (`apps/leonida` hooks' `ultrawide_output`).
 pub const CENTRED_SIZES: [(u32, u32); 2] = [(5120, 1440), (3440, 1440)];
 
@@ -1265,7 +1265,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hud_placement",
         page: Page::Picture,
         label: "HUD placement",
-        about: "On an ultrawide screen: the interface over the whole width, or 16:9 in the middle (3440x1440 and 5120x1440).",
+        about: "On an ultrawide screen: the HUD, the menus and the HUD of the mini-games in its 16:9 middle or at its edges. The map, backgrounds and fades fill the screen either way.",
         target: Target::HudPlacement,
         choices: &[c("centered", 0.0), c("screen edges", 1.0)],
         when: When::Now,
@@ -1275,7 +1275,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hud_scale",
         page: Page::Picture,
         label: "HUD scale",
-        about: "On an ultrawide screen: the size of the interface (80% at least); of the minimap alone with the interface in the middle.",
+        about: "On an ultrawide screen: the size of the interface (80% at least).",
         target: Target::HudScale,
         choices: &[c("50%", 0.5), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)],
         when: When::Now,

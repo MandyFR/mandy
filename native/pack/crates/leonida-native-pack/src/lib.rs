@@ -352,12 +352,20 @@ const WHOLE_WAVES: [u64; 20] = [
     0xdf3c_f10a_274e_26ca,
 ];
 
+/// The programs that keep the shape of what they show on a picture wider than 16:9 (the pictures of a lens, the blur around it and the "PAUSE" of the
+/// phone's camera), and the last, which leaves the interface's alpha alone in the opening credits (the converter's own rules: `by_hash/moved.rs`, and `by_hash/code.rs` for the last).
+const WIDE: [u64; 14] = [
+    0x4feb_144b_5ca8_0b1f, 0xc5ed_13ea_331f_b787, 0x768b_3b09_838c_cf17, 0xd775_4b8e_1866_57c7, 0x9932_994f_a054_f8b4, 0x67f5_88b1_9deb_97a1,
+    0xd70e_c263_638e_7cc4, 0x640b_1ce3_f47f_acfe, 0x4875_3c13_d394_68a0, 0x0fe2_a2b5_0c7f_cd19, 0xa8c1_5d25_bd53_72b5, 0x467e_87cc_8691_a377,
+    0x46cb_8297_277a_177f, 0x4763_1473_3171_7b20,
+];
+
 /// The programs the converter makes otherwise with each number of the pack, the oldest first (`PACK_IS` of `apps/game/src/play.rs`, where each number says
 /// why). A pack of an earlier number has all others as they are now, and the next one takes them from it ([`Before`]): so a number may stand here only if
 /// a whole pack was held against the one before it, and nothing else had changed. `|_| true` for one that changes them all, or where nobody looked.
 const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     (4, |h| emit::fences_its_group(h) || emit::halves_meet(h) || emit::draws_cables(h) || WAITS.contains(&h) || SKIN.contains(&h)),
-    (5, |h| emit::has_thirds(h) || emit::halves_meet(h) || h == PANES || WHOLE_WAVES.contains(&h)),
+    (5, |h| emit::has_thirds(h) || emit::halves_meet(h) || h == PANES || WHOLE_WAVES.contains(&h) || WIDE.contains(&h)),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
@@ -1343,6 +1351,7 @@ mod tests {
         assert!(CHANGED.windows(2).all(|two| two[0].0 + 1 == two[1].0));
         assert!(anew(FENCED, 3) && !anew(FENCED, 4) && !anew(1, 3));
         assert!(WAITS.into_iter().chain(SKIN).all(|h| anew(h, 3) && !anew(h, 4)));
+        assert!(WIDE.into_iter().all(|h| anew(h, 4) && !anew(h, 5)));
     }
 
     #[test]

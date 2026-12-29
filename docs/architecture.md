@@ -43,6 +43,7 @@ Shaders are translated when the title creates a pipeline, from the bytes it pass
 | `leonida-menu` | the F3 panel and the F4 trainer menu |
 | `leonida-lua` | Lua mods ([lua-modding.md](lua-modding.md)) |
 | `leonida-ultrawide` | what is changed in the title for a screen wider than 16:9 |
+| `leonida-wide` | what the title lays out, draws and shows for 16:9, put where it belongs on such a screen; both engines use it |
 | `leonida-tracy` | instrumentation for the Tracy profiler (feature `tracy`) |
 | `leonida-sooner` | functions of the title's that take much of its processor time, with the same outcome sooner; the native engine uses it too |
 | `leonida-time-left` | how long a preparation before the game still takes, by what earlier ones took on this PC; the native engine uses it too |

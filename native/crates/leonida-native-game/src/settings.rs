@@ -1020,10 +1020,10 @@ pub const SETTINGS: &[Setting] = &[
         key: "hud_placement",
         page: Page::Picture,
         label: "HUD placement",
-        about: "Experimental: where the radar is on a picture wider than 16:9, beside the rest of the interface or at the screen's edge.",
+        about: "On a picture wider than 16:9: the HUD, the menus and the HUD of the mini-games in its 16:9 middle or at the screen's edges. Backgrounds, the map and fades fill the screen either way.",
         target: Target::HudPlacement,
         choices: &[c("centered", 0.0), c("screen edges", 1.0)],
-        when: When::Now,
+        when: When::Start("the interface is laid out once, before the game begins"),
         env: Some("LEONIDA_NATIVE_HUD_PLACEMENT"),
     },
     Setting {

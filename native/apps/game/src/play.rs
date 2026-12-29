@@ -37,7 +37,8 @@ const PACK: &str = "render.pack";
 /// of the console's back; five find the light under skin by the picture's own size; two draw the power cables of the main picture, with
 /// all of their pixels.)
 /// (5: thirty-one programs find a ray's numbers in the long list at 3840x2160 too, the reflections in narrow panes of glass are read whole,
-/// twenty compute programs run as whole console waves, as in the usual engine, and the six that cull far trees keep all of them.)
+/// twenty compute programs run as whole console waves, as in the usual engine, and the six that cull far trees keep all of them;
+/// thirteen programs keep the shape of what they show on a picture wider than 16:9, and one leaves the interface's alpha alone in the opening credits.)
 const PACK_IS: u32 = 5;
 /// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here; for every card
 /// (no word) what a player may not want in the picture. `make-pack` reads the switches itself; a pack made with one off is another pack ([`without`]).
