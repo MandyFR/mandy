@@ -543,7 +543,7 @@ mod tests {
         };
         let by_itself = of("", "");
         let want = [
-            ("upscaler", "default"), ("upscaler_mode", "quality"), ("dlss_preset", "k"), ("rr_preset", "e"), ("upscaler_sharpening", "off"), ("hud_placement", "screen edges"),
+            ("upscaler", "default"), ("upscaler_mode", "quality"), ("dlss_preset", "k"), ("rr_preset", "e"), ("upscaler_sharpening", "off"), ("hud_placement", "centered"),
             ("ray_tracing", "hardware"), ("mip_bias", "auto-soft"), ("vignette", "on"), ("cutscene_bars", "on"), ("resolution", "2560x1440"), ("water_quality", "default"),
             ("frame_generation", "off"), ("color_warmth", "0.0"), ("display_mode", "borderless"),
         ];

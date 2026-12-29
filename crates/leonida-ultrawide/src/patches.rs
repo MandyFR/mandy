@@ -384,45 +384,6 @@ fn resolution((rx, ry): (u32, u32), (uw, uh): (u32, u32), take: Take) -> List {
     Ok(p)
 }
 
-/// "LOAD SAVED GAME?" and its like are full-screen 3840x2160 canvases set to stretch, so on a wider screen the text
-/// was drawn stretched. Where the layout fetches such a canvas's design size (+0x12a5002, rbx its owner, rdi the
-/// viewport size), first widen the design to the viewport's aspect: the stretch is then uniform and the band still
-/// spans the screen. Any other fit mode, design size, or a screen no wider than 16:9 is left as it was.
-const FIT_HOOK: usize = 0x12a5002;
-const FIT_CAVE: usize = 0x5F40A00; // zero-filled .text tail, before MENU_CAVE
-const DESIGN_GETTER: usize = 0x7bcd50;
-
-fn fit_cave() -> Vec<u8> {
-    let mut a = Asm {
-        at: FIT_CAVE,
-        c: vec![],
-        labels: vec![],
-        fix: vec![],
-    };
-    a.b("488b83e8000000")
-        .b("4885c0")
-        .j("0f84", "out") // mov rax, [rbx+0xe8]; test rax, rax
-        .b("83781c01")
-        .j("0f85", "out") // cmp dword [rax+0x1c], 1: stretch
-        .b("80b95501000000")
-        .j("0f84", "out") // cmp byte [rcx+0x155], 0: has its own design size
-        .b("48b8")
-        .d(3840f32.to_bits())
-        .d(2160f32.to_bits()) // mov rax, (3840.0, 2160.0)
-        .b("48398198000000")
-        .j("0f85", "out") // cmp [rcx+0x98], rax
-        .b("837f0400")
-        .j("0f84", "out") // cmp dword [rdi+4], 0
-        .b("c5fa10819c000000c5fa5907c5fa5e4704") // xmm0 = design.h * view.w / view.h
-        .b("c5fa5f8198000000c5fa118198000000") // design.w = max(xmm0, design.w)
-        .l("out")
-        .b("e9")
-        .to(DESIGN_GETTER);
-    a.resolve();
-    assert!(a.c.len() <= SHOWALL_CAVE - FIT_CAVE);
-    a.c
-}
-
 /// Loading screen art: Scaleform movies of the loading screens (2560x1440 stage) are set to NoBorder (scale mode 3),
 /// which zooms the stage until it covers the viewport, so on a wider screen the top and bottom of the art are cut off.
 /// Where MovieImpl's view update reads the scale mode (+0x13cc16f `mov eax, [rsi+0xf0]`, the jump table over 0..3
@@ -433,7 +394,7 @@ fn fit_cave() -> Vec<u8> {
 /// again. Only the loading screens were seen using NoBorder (every other movie is NoScale, laid out by the game).
 const VIEW_UPDATE: Place = (0x13C_C090, Code::new(11, 0x91b4_66f7_2dac_0e33));
 const SCALE_MODE_READ: Place = (0x13C_C16F, Code::new(6, 0xa94c_08a1_54b0_1774));
-const SHOWALL_CAVE: usize = FIT_CAVE + 0x6E; // right after FIT_CAVE's code (0x6e bytes), up to MENU_CAVE
+const SHOWALL_CAVE: usize = 0x5F40A6E; // zero-filled .text tail, before MENU_CAVE
 
 /// `entry` and `mode`: the title's code at the two places, put back in the cave.
 fn showall_cave(entry: &[u8], mode: &[u8]) -> (Vec<u8>, usize) {
@@ -504,17 +465,14 @@ fn loading_art(take: Take) -> List {
     Ok(p)
 }
 
-/// The prompts, the loading art, the pause submenus and the HUD: caves in the zero-filled tail of the last .text page,
+/// The loading art, the pause submenus and the HUD: caves in the zero-filled tail of the last .text page,
 /// which is not in the exe file, and one page of ours at `hud_at`, the offset of [`HUD_MEM`] fresh bytes near the image.
 fn interface(o: &Options, hud_at: usize, take: Take) -> List {
     let (rx, ry) = o.res;
     // The submenus are laid out at the HUD's factor (hud_k: 4K proportions, then hud_scale), not at 4K's: with hud_scale 1.2
     // the pause map's cursor ring and blips took the 4K layout while the rest of its UI took the scaled one.
     let menu_k = hud_k(o).filter(|k| *k > 1.001);
-    let cave = fit_cave();
-    let mut p = vec![(FIT_CAVE, vec![0; cave.len()], cave)];
-    let call = |to: usize| [vec![0xe8], rel(to, FIT_HOOK + 5).to_vec()].concat();
-    p.push((FIT_HOOK, call(DESIGN_GETTER), call(FIT_CAVE)));
+    let mut p = Vec::new();
     if !o.loading_fill {
         p.extend(loading_art(take)?);
     }

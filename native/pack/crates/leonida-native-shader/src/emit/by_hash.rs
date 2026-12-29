@@ -52,6 +52,55 @@ pub(crate) struct Code {
 /// The table.
 pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 
+/// A stretch of one program's code, on every host, whose new code is the program's own but for a few words: it is said by
+/// where its own words lie, so that only the new ones stand here.
+pub(crate) struct Moved {
+    /// The key, as [`Code`]'s.
+    pub len: usize,
+    pub fnv: u64,
+    /// The bytes replaced: `parts` one after another, then `s_nop` up to `to`.
+    pub from: usize,
+    pub to: usize,
+    pub parts: &'static [Part],
+}
+
+pub(crate) enum Part {
+    /// The program's own words from the first number up to the second, counted from its beginning.
+    Own(usize, usize),
+    New(&'static [u32]),
+}
+use Part::{New, Own};
+
+/// The table. (A program in it is not in [`CODE`].)
+pub(crate) const MOVED: &[Moved] = include!("by_hash/moved.rs");
+
+impl Moved {
+    /// The new words of `code`, the program as stored.
+    fn words(&self, code: &[u8]) -> Vec<u32> {
+        let own = |at: usize| u32::from_le_bytes([code[4 * at], code[4 * at + 1], code[4 * at + 2], code[4 * at + 3]]);
+        self.parts.iter().flat_map(|part| match *part {
+            Own(from, to) => (from..to).map(own).collect(),
+            New(words) => words.to_vec(),
+        }).collect()
+    }
+}
+
+/// The rule of [`MOVED`] for a program's code as stored.
+fn moved_rule(code: &[u8]) -> Option<&'static Moved> {
+    let mut alike = MOVED.iter().filter(|m| m.len == code.len()).peekable();
+    alike.peek()?;
+    let fnv = code_key(code);
+    alike.find(|m| m.fnv == fnv)
+}
+
+/// `words` written over `from..to` of `code`, padded with `s_nop`.
+fn put(code: &mut [u8], from: usize, to: usize, words: &[u32]) {
+    let words = words.iter().copied().chain(std::iter::repeat(S_NOP));
+    for (at, word) in (from..to).step_by(4).zip(words) {
+        code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+}
+
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
@@ -100,12 +149,13 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
 /// this host.
 pub(crate) fn replace_code(code: &mut [u8]) {
+    if let Some(moved) = moved_rule(code) {
+        let words = moved.words(code);
+        return put(code, moved.from, moved.to, &words);
+    }
     let rules: Vec<&Code> = code_rules(code).collect();
     for rule in rules {
-        let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
-        for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
-            code[at..at + 4].copy_from_slice(&word.to_le_bytes());
-        }
+        put(code, rule.from, rule.to, rule.words);
     }
 }
 
@@ -768,6 +818,17 @@ fn rules_digest_with_scoped(
         f.usize(*to);
         f.list(words, |f, &w| f.u32(w));
         f.bool(*every_host);
+        any = true;
+    }
+    // [`MOVED`], as the rule of [`CODE`] it comes to
+    if let Some((code, moved)) = program.and_then(|p| Some((&p.code, moved_rule(&p.code)?))) {
+        push_tag!(1);
+        f.usize(moved.len);
+        f.u64(moved.fnv);
+        f.usize(moved.from);
+        f.usize(moved.to);
+        f.list(&moved.words(code), |f, &w| f.u32(w));
+        f.bool(true);
         any = true;
     }
     // [`LDS_BYTES`], by the same code
@@ -1548,5 +1609,30 @@ mod cables_tests {
             // A host with the console's waves keeps the title's code.
             assert!(!count.every_host && !read.every_host, "{fnv:#018x}");
         }
+    }
+}
+
+#[cfg(test)]
+mod moved_tests {
+    use super::*;
+
+    #[test]
+    fn a_moved_stretch_fits_its_place_and_says_few_words() {
+        for m in MOVED {
+            assert!(!CODE.iter().any(|c| (c.len, c.fnv) == (m.len, m.fnv)), "one table for a program: {:#x}", m.fnv);
+            let count = |own: bool| m.parts.iter().map(|p| match *p { Own(a, b) if own => { assert!(a < b && 4 * b <= m.len); b - a } New(w) if !own => w.len(), _ => 0 }).sum::<usize>();
+            let (own, new) = (count(true), count(false));
+            assert!(m.to <= m.len && 4 * (own + new) <= m.to - m.from && own > new && new < 32, "{:#x}: {own} {new}", m.fnv);
+        }
+    }
+
+    #[test]
+    fn its_words_are_the_programs_where_they_now_stand() {
+        let code: Vec<u8> = (0..8u32).flat_map(u32::to_le_bytes).collect();
+        let m = Moved { len: 32, fnv: 0, from: 4, to: 28, parts: &[Own(5, 7), New(&[99]), Own(1, 2)] };
+        let (mut out, words) = (code.clone(), m.words(&code));
+        put(&mut out, m.from, m.to, &words);
+        let words: Vec<u32> = out.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        assert_eq!(words, [0, 5, 6, 99, 1, S_NOP, S_NOP, 7]);
     }
 }
