@@ -248,7 +248,8 @@ six frames after the last one went (frames that count, see below). It is card me
 * **What is to be mapped goes to that queue in one go.** One call and its signal take 40 to 60 us, for one tile or a hundred, and until 12-23 each buffer had
   its own, under the lock all others wait at: when a street came into sight, 283 of them took 12 ms of a frame of 38. Now it is only written down, and a thread
   that does nothing else takes it to the queue a moment later, or whoever submits lists before that. Of a place that was asked for twice the last counts.
-* A buffer the processor fills is copied there when it is made and at each unlock (`buffers.rs`).
+* A buffer the processor fills is copied there when it is made and at each unlock (`buffers.rs`). At six places the engine fills large
+  buffers from the first byte on and unlocks them without a word about how far: of those only what it wrote is copied (`written.rs`).
 * Memory both read and write at any time is shown to the card where it lies (a placed cross-adapter buffer over it). That takes whole granules of
   64 KiB that Windows gave in one piece. The title commits its heap for both processors page by page, so for this mode it is laid out larger and
   committed in granules, and those the card sees are not given back (`system/memory.rs`).
@@ -1400,6 +1401,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_RENDER_NOTHING_BY_KIND=0` | views of nothing that programs write to are views to read, as they were |
 | `LEONIDA_NATIVE_RENDER_RAYS=0` | no structures for rays are built: all are empty |
 | `LEONIDA_NATIVE_RENDER_ROWS_ASKED=0` | every row is carried to the title, as it was. Without it the rows of textures the game made without a processor view (function at 0x29134B0, water query targets excepted) are not carried to the title, until it asks for that view (`rows_asked.rs`; lines "rows asked") |
+| `LEONIDA_NATIVE_WRITTEN_PARTS=0`, `=check` | large buffers the engine fills in part only are copied whole at each unlock, as they were; or it is looked at whether anything had changed behind what was copied, and the `buffers:` line says how often (`written.rs`) |
 | `LEONIDA_NATIVE_RENDER_RINGS=0` | the bounds of the particles' emitters stay in the title's memory, across the bus, as they were; without this they are the card's own and come back by a copy (`rings.rs`) |
 | `LEONIDA_NATIVE_RENDER_TIMES=1`, `=2`, `=0` | the card's clock for all frames, or for none (else a few of every 3,600) |
 | `LEONIDA_NATIVE_RENDER_TIMES_NAMED=<n>` | how many kinds of work it names (36, and 14 kinds of draws) |
