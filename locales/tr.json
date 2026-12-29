@@ -936,6 +936,8 @@
         "status.streets_the_hosts": "Şu an kullanılmıyor: buradaki sokaklar kurucunun.",
         "setting.neural_auto_mask.about": "DLSS 5 insanları ve öndekileri geri kalandan kendi ayırır.",
         "setting.neural_auto_mask.label": "DLSS 5: otomatik maske",
+        "setting.neural_force.about": "Kartın belleği azaldığında DLSS 5 kendiliğinden duraklamak yerine açık kalır. Oyun takılabilir veya çok yavaşlayabilir.",
+        "setting.neural_force.label": "DLSS 5: zorla açık",
         "setting.neural_intensity.about": "DLSS 5 rötuşunun ne kadarının görüntüye yansıyacağı.",
         "setting.neural_intensity.label": "DLSS 5: genel güç",
         "setting.neural_keep_lights.about": "Lambalar, tabelalar ve parlak noktalar parlaklıklarının en az %95'ini ve renklerini korur.",

@@ -936,6 +936,8 @@
         "status.streets_the_hosts": "Non usato ora: qui le strade sono quelle dell’host.",
         "setting.neural_auto_mask.about": "DLSS 5 distingue da solo le persone e ciò che sta davanti dal resto.",
         "setting.neural_auto_mask.label": "DLSS 5: maschera automatica",
+        "setting.neural_force.about": "DLSS 5 resta attivo quando la memoria della scheda scarseggia, invece di mettersi in pausa da solo. Il gioco può andare a scatti o rallentare molto.",
+        "setting.neural_force.label": "DLSS 5: forza",
         "setting.neural_intensity.about": "Quanto del ritocco di DLSS 5 arriva all’immagine.",
         "setting.neural_intensity.label": "DLSS 5: intensità generale",
         "setting.neural_keep_lights.about": "Lampade, insegne e riflessi mantengono almeno il 95% della loro luminosità e il loro colore.",

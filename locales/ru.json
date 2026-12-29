@@ -938,6 +938,8 @@
     "status.streets_the_hosts": "Сейчас не действует: улицы здесь хоста.",
     "setting.neural_auto_mask.about": "DLSS 5 сам отличает людей и передний план от остального.",
     "setting.neural_auto_mask.label": "DLSS 5: автомаска",
+    "setting.neural_force.about": "DLSS 5 остаётся включённым, когда памяти видеокарты не хватает, а не приостанавливается сам. Игра может подтормаживать или идти намного медленнее.",
+    "setting.neural_force.label": "DLSS 5: не отключать",
     "setting.neural_intensity.about": "Какая доля изменений DLSS 5 попадает в картинку.",
     "setting.neural_intensity.label": "DLSS 5: общая сила",
     "setting.neural_keep_lights.about": "Лампы, вывески и блики сохраняют не меньше 95% своей яркости и свой цвет.",

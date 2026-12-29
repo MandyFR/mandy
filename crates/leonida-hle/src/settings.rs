@@ -545,6 +545,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::Hdr
         | Target::NeuralAutoMask
         | Target::NeuralKeepLights
+        | Target::NeuralForce
         | Target::NvapiCvv
         | Target::Trainer
         | Target::UltimateEdition
@@ -664,6 +665,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NeuralLocalTone => leonida_gpu::dlssnr::ask_local_tone(value.map(|v| v as f32)),
         Target::NeuralAutoMask => leonida_gpu::dlssnr::ask_auto_mask(value == Some(1.0)),
         Target::NeuralKeepLights => leonida_gpu::dlssnr::ask_keep_lights(value == Some(1.0)),
+        Target::NeuralForce => leonida_gpu::dlssnr::ask_force(value == Some(1.0)),
         Target::FrameWarp => leonida_gpu::framewarp::ask(value == Some(1.0)),
         Target::FrameWarpReach => leonida_gpu::framewarp::ask_reach(value.map(|v| v as f32)),
         Target::RayReconstruction => leonida_gpu::rr::ask(value == Some(1.0)),
@@ -785,7 +787,8 @@ fn ours_status(target: Target) -> String {
         | Target::NeuralScale
         | Target::NeuralLocalTone
         | Target::NeuralAutoMask
-        | Target::NeuralKeepLights => String::new(),
+        | Target::NeuralKeepLights
+        | Target::NeuralForce => String::new(),
         Target::NeuralLevel => leonida_gpu::dlssnr::level_status(),
         Target::FrameWarp => leonida_gpu::framewarp::status(),
         Target::RayReconstruction => leonida_gpu::rr::status(),
@@ -1701,6 +1704,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NeuralLocalTone
             | Target::NeuralAutoMask
             | Target::NeuralKeepLights
+            | Target::NeuralForce
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::RayReconstruction
@@ -1782,6 +1786,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NeuralLocalTone
             | Target::NeuralAutoMask
             | Target::NeuralKeepLights
+            | Target::NeuralForce
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::RayReconstruction

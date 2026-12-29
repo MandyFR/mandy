@@ -936,6 +936,8 @@
         "status.streets_the_hosts": "Not used now: the streets here are the host’s.",
         "setting.neural_auto_mask.about": "DLSS 5 tells people and what stands in front apart from the rest by itself.",
         "setting.neural_auto_mask.label": "DLSS 5: automatic mask",
+        "setting.neural_force.about": "DLSS 5 stays on when the card's memory is short, instead of pausing by itself. The game can then stutter or slow down a lot.",
+        "setting.neural_force.label": "DLSS 5: force on",
         "setting.neural_intensity.about": "How much of DLSS 5’s retouching reaches the picture.",
         "setting.neural_intensity.label": "DLSS 5: overall",
         "setting.neural_keep_lights.about": "Lamps, signs and highlights keep at least 95% of their brightness and their color.",
