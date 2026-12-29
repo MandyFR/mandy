@@ -349,7 +349,7 @@ impl Controls {
     /// The same with the keys as the file names them.
     pub(crate) fn put(&mut self, control: &str, keys: &str) -> Result<(), String> {
         let meta = meta(control).ok_or("nobody knows it")?;
-        let was = self.layout();
+        let (was, drives) = (self.layout(), self.keyboard_driving());
         self.said_whole(was, function_place(control).is_none());
         if flies(control) {
             say_what_flies(&mut self.text, &mut self.entries, &self.letters);
@@ -358,7 +358,15 @@ impl Controls {
         }
         self.change(&[(meta.key, meta.aliases, keys)])?;
         // (Another key makes a layout the player's own, but for the program's own keys.)
-        if function_place(control).is_none() && self.layout() != was { self.set("profile", "custom") } else { Ok(()) }
+        if function_place(control).is_none() && self.layout() != was { self.becomes_the_players(drives) } else { Ok(()) }
+    }
+
+    /// The layout is the player's own from now on, and the keys drive as they did: for the usual engine a layout of that kind without the line has them not.
+    fn becomes_the_players(&mut self, drives: bool) -> Result<(), String> {
+        if !self.entries.contains_key("keyboard_driving") {
+            self.change(&[("keyboard_driving", &[], if drives { "1" } else { "0" })])?;
+        }
+        self.set("profile", "custom")
     }
 
     /// Before one key of a layout changes the file says the others: without them it would be of another one. Where the layout ends with it (`here`), they
@@ -420,7 +428,9 @@ impl Controls {
     /// Every key as the layout has it; the rest of the file stays.
     pub(crate) fn take(&mut self, layout: Layout) -> Result<(), String> {
         if layout == Layout::Custom {
+            let drives = self.keyboard_driving();
             self.said_whole(self.layout(), true);
+            return self.becomes_the_players(drives);
         } else {
             let lines = binding_lines();
             if layout == Layout::Classic {
@@ -580,6 +590,15 @@ mod tests {
                     assert_eq!((c.layout(), c.keys_of("jump").as_str()), (Layout::Custom, "J"));
                     assert_eq!(all(c), before, "{letters:?} {text}");
                 }
+            }
+        }
+        // The keys drive as they did, which the file says from then on: the usual engine takes a layout of the player's own without the line for no.
+        for (text, drives) in [("profile = classic\n", "1"), ("profile = modern\n", "0"), ("profile = classic\nkeyboard_driving = 0\n", "0")] {
+            for bound in [true, false] {
+                let mut c = on(&at, Some(text), US_LETTERS);
+                if bound { c.bind("jump", Some(b'J')) } else { c.take(Layout::Custom) }.unwrap();
+                let said = parse_ini_text(&std::fs::read_to_string(at.0.join("controls.ini")).unwrap());
+                assert_eq!((said["profile"].as_str(), said["keyboard_driving"].as_str()), ("custom", drives), "{text} {bound}");
             }
         }
         // The key of the menu is of no layout: the lines stay places.
