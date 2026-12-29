@@ -1324,8 +1324,8 @@ impl Card {
     /// does not say which. So when there is room again all textures of the files, which go first, move into new heaps, a few at a time: new memory is the
     /// card's. What stays outside after that is something else, or does not fit: only when more comes to it is it tried again. When the room runs out
     /// meanwhile they stop, and begin again once there is some for as long as the first time. (`LEONIDA_NATIVE_FETCH_BACK=0`: it stays there; `whole`: they
-    /// never stop.) On Intel's cards only if it is asked for (`1`): of 15 whose players sent the log of a lost card 4 had done it, 3 of them were in the
-    /// middle of it; none of 13 of other makes had.
+    /// never stop.) On Intel's cards only if it is asked for (`1`): of 14 whose players sent the log of a lost card 4 had done it, 3 of them were in the
+    /// middle of it; none of 9 of other makes had.
     pub(super) fn fetch_back(&self, outside: u64, used: u64, room: u64) {
         /// Whether they move at all, and whether they stop for want of room.
         static ASKED: OnceLock<(bool, bool)> = OnceLock::new();
