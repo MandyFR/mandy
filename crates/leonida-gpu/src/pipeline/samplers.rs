@@ -51,7 +51,7 @@ type Words = [u32; 10];
 /// the anisotropic ones at 16 to 1 ([`given`]), made whether they are wanted
 /// or not.
 /// Append only: an entry's index is its place, which blobs are named by.
-const TITLE: [Words; 29] = [
+const TITLE: [Words; 28] = [
     [0x15, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x15, 0x1, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
     [0x0, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
@@ -80,7 +80,6 @@ const TITLE: [Words; 29] = [
     [0x55, 0x1, 0x1, 0x1, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000],
     [0x55, 0x4, 0x4, 0x4, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000],
     [0x55, 0x3, 0x3, 0x3, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000],
-    [0x55, 0x1, 0x1, 0x1, 0xbfc00000, 0x10, 0x1, 0x0, 0x0, 0x41400000],
 ];
 
 /// Part of the name of every blob with static samplers ([`places`]). Bumped
@@ -178,7 +177,10 @@ pub(crate) fn given<'a>(hash: &str, stage: &str, samplers: &'a [StaticSampler]) 
 pub(super) const PLAIN_TOO: [&str; 1] = ["87e1b24c2ba5f304"];
 
 /// One whose 16 to 1 is not in [`TITLE`] keeps its ratio: it would have no
-/// place that lasts. So do those of compute programs: they read through them
+/// place that lasts. The one with a bias of its own (-1.5, in the 22 programs
+/// that draw the cracks in car windows) is left out for that: the title asks a
+/// finer level than the picture's for it already, and 16 to 1 would add up to
+/// three more. So do those of compute programs: they read through them
 /// at a level they name, where the ratio changes nothing, and some are the
 /// longest of all to compile.
 fn at_16<'a>(hash: &str, stage: &str, samplers: &'a [StaticSampler], on: bool) -> Cow<'a, [StaticSampler]> {
@@ -430,7 +432,7 @@ mod tests {
     fn the_mark_has_the_samplers_at_16_and_the_programs() {
         let words: Vec<u8> = TITLE[25..].iter().flatten().flat_map(|w| w.to_le_bytes()).collect();
         let mark = mark();
-        assert!(words.len() == 160 && mark.windows(160).any(|m| m == words));
+        assert!(words.len() == 120 && mark.windows(120).any(|m| m == words));
         assert!(mark.ends_with(PLAIN_TOO.concat().as_bytes()));
     }
 
@@ -444,14 +446,14 @@ mod tests {
             assert_eq!(*at_16("", "pixel", &own, false), own, "turned off: as the title has it");
             let now = words(&at_16("", "pixel", &own, true)[0]);
             assert_eq!(*at_16("", "compute", &own, true), own, "read at a level of its own alone");
-            if w[0] == 0x55 {
+            if w[0] == 0x55 && w[4] == 0 {
                 assert_eq!((now[5], &now[..5], &now[6..]), (16, &w[..5], &w[6..]));
                 raised.push(now);
             } else {
-                assert_eq!(now, *w, "point, linear and comparison ones stay");
+                assert_eq!(now, *w, "point, linear and comparison ones stay, and the one with a bias of its own");
             }
         }
-        assert_eq!(raised.len(), 5);
+        assert_eq!(raised.len(), 4);
         raised.dedup();
         assert_eq!(raised, TITLE[25..], "two of them are one at 16 to 1");
         // One that would have no place in every run keeps its ratio.
