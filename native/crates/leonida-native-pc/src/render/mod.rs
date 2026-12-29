@@ -248,6 +248,16 @@ pub(crate) fn card_memory() -> u64 {
     card::get().map_or(0, |card| card.memory)
 }
 
+/// How many of them are its own, and not the PC's (what a card inside the processor has of that is little, or what the PC's setup gave it).
+pub(crate) fn card_memory_apart() -> u64 {
+    card::get().map_or(0, |card| card.apart)
+}
+
+/// Whether the card's memory is short, as of the last frame.
+pub(crate) fn card_memory_short() -> bool {
+    card::short()
+}
+
 /// What the game has of the card's memory, and what it may have.
 pub(crate) fn card_memory_used() -> Option<[u64; 2]> {
     card::memory_used()

@@ -383,3 +383,15 @@ fn everything_lands_with_a_thread_kept_free() {
         assert!(out.iter().all(|&b| b == 7), "round {round}");
     }
 }
+
+/// Theirs is the whole processor's count, not the quarter's; an explicit one stands above everything.
+#[test]
+fn how_many_threads_read_goes_by_the_processor() {
+    let quarter = |logical: usize| (logical / 4).clamp(2, 6);
+    let by_itself = |logical, shared| workers(quarter(logical), logical, shared, None);
+    assert_eq!([4, 8, 12, 16, 20, 24, 32, 64].map(|n| by_itself(n, false)), [2, 2, 5, 6, 8, 8, 8, 8]);
+    // Six fast cores of two threads each and some slow ones: two.
+    assert_eq!([16, 20, 22].map(|n| by_itself(n, true)), [2; 3]);
+    assert_eq!((workers(4, 0, false, None), workers(2, 1, false, None)), (4, 1));
+    assert_eq!(["6", " 2 ", "500", "0", "?"].map(|asked| workers(5, 20, true, Some(asked))), [6, 2, 16, 5, 2]);
+}

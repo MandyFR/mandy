@@ -804,6 +804,8 @@ enum WorkersWhy {
     /// No explicit count, a bigger card, an APU or integrated GPU, or its
     /// memory not known.
     Default,
+    /// No explicit count: by the processor ([`streaming_workers`]).
+    Streaming,
 }
 
 impl WorkersWhy {
@@ -812,6 +814,7 @@ impl WorkersWhy {
             Self::Explicit => "explicit",
             Self::SmallCard => "small card (\u{2264} 8.5 GiB)",
             Self::Default => "default",
+            Self::Streaming => "by the processor (LEONIDA_STREAMING_WORKERS)",
         }
     }
 }
@@ -829,7 +832,50 @@ fn workers_choice(explicit: Option<usize>, vram_mb: Option<u64>, default: usize)
     }
 }
 
-// Overflow workers (`LEONIDA_DSTORAGE_BURST`, off by default).
+// Workers by the processor (`LEONIDA_STREAMING_WORKERS`, on by default).
+//
+// A burst of ordinary reads can take every logical processor beside the
+// title's threads and the list translation. So the count capped by installed
+// memory ([`dstorage_workers_for`]) is held lower where the workers share the
+// frame's cores, and overflow workers, which sleep while the streaming is
+// light ([`Lanes::burst_needed`]), come beside them. A hybrid processor has
+// cores to spare for them: up to eight workers there, and no overflow ones.
+// The card's memory has no say: a card of 8 GB may get more than the four of
+// [`SMALL_CARD_WORKERS`]. An explicit `LEONIDA_DSTORAGE_WORKERS` wins, and
+// `LEONIDA_STREAMING_WORKERS=0` gives back the counts of [`workers_choice`]
+// and `LEONIDA_DSTORAGE_BURST`.
+// Adapted from a GPL-3.0-or-later port.
+
+/// `LEONIDA_STREAMING_WORKERS`: the counts by the processor (comment above).
+fn streaming_on() -> bool {
+    leonida_core::switch::on_by_default("LEONIDA_STREAMING_WORKERS")
+}
+
+/// Primary workers for `base` default ones on a processor of `parallelism`
+/// threads, `ecores` of them on spare efficiency cores
+/// (`placement::spare_processors`).
+fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
+    if ecores >= 8 {
+        base.min(8)
+    } else if ecores >= 4 {
+        base.min(4)
+    } else if parallelism <= 16 {
+        base.min(2)
+    } else if parallelism <= 24 {
+        base.min(4)
+    } else {
+        base
+    }
+}
+
+/// Overflow workers beside `primary` of `base` default ones: two at most,
+/// none on a hybrid processor.
+fn streaming_overflow(base: usize, primary: usize, ecores: usize) -> usize {
+    if ecores >= 4 { 0 } else { base.saturating_sub(primary).min(2) }
+}
+
+// Overflow workers without that (`LEONIDA_DSTORAGE_BURST`, off by default; it
+// counts only with `LEONIDA_STREAMING_WORKERS=0`).
 //
 // On a CPU of 12 threads or fewer with one kind of core, a burst of ordinary
 // reads (a cold drive)
@@ -924,20 +970,29 @@ fn scheduler() -> Option<&'static Scheduler> {
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok());
-        let asked_burst = explicit.is_none() && burst_on();
+        let by_processor = explicit.is_none() && streaming_on();
+        let asked_burst = explicit.is_none() && !by_processor && burst_on();
         // The card read by DXGI without a device (the scheduler can start
         // before it): the first hardware adapter in HIGH_PERFORMANCE order,
         // as `create_host_device` takes it, except in two rare cases where
         // the layer takes another one (that first card lacks enhanced
         // barriers, or it is a remote adapter, which `hwinfo` skips and the
         // layer does not). 0 MiB is "not known".
-        let vram_mb = explicit
-            .is_none()
+        let vram_mb = (explicit.is_none() && !by_processor)
             .then(|| crate::settings::recommend::hardware().vram_mb)
             .filter(|&mb| mb > 0);
-        let (chosen, why) = workers_choice(explicit, vram_mb, default_workers);
+        let (chosen, why) = if by_processor {
+            (default_workers, WorkersWhy::Streaming)
+        } else {
+            workers_choice(explicit, vram_mb, default_workers)
+        };
         let (workers, burst) = match why {
             WorkersWhy::Explicit => (chosen, 0),
+            WorkersWhy::Streaming => {
+                let ecores = crate::modules::placement::spare_processors();
+                let primary = streaming_workers(chosen, parallelism, ecores);
+                (primary, streaming_overflow(chosen, primary, ecores))
+            }
             WorkersWhy::SmallCard | WorkersWhy::Default => {
                 let ecores = if asked_burst { crate::modules::placement::efficiency_processors() } else { 0 };
                 burst_workers_for(chosen, parallelism, ecores, asked_burst)
@@ -962,7 +1017,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             burst = burst_started,
             reason = why.name(),
             card_mb = %match (why, vram_mb) {
-                (WorkersWhy::Explicit, _) => "not read".to_owned(),
+                (WorkersWhy::Explicit | WorkersWhy::Streaming, _) => "not read".to_owned(),
                 (_, Some(mb)) => mb.to_string(),
                 (_, None) => "not known".to_owned(),
             },
@@ -3026,6 +3081,32 @@ mod queue_tests {
             available(some).expect("a worker started"),
             some
         ));
+    }
+
+    /// Installed memory as the system reports it, a little under its name.
+    #[test]
+    fn dstorage_workers_go_by_the_processor() {
+        let pool = |ram, threads, ecores| {
+            let base = dstorage_workers_for(Some(ram), threads);
+            let primary = streaming_workers(base, threads, ecores);
+            (primary, streaming_overflow(base, primary, ecores))
+        };
+        // Cores of one kind.
+        assert_eq!(pool(15, 12, 0), (2, 2));
+        assert_eq!(pool(31, 16, 0), (2, 2));
+        assert_eq!(pool(32, 17, 0), (4, 2));
+        assert_eq!(pool(64, 24, 0), (4, 2));
+        assert_eq!(pool(16, 24, 0), (4, 0));
+        assert_eq!(pool(32, 25, 0), (12, 0));
+        assert_eq!([pool(32, 1, 0), pool(32, 2, 0), pool(32, 3, 0)], [(1, 0), (2, 0), (2, 1)]);
+        // Hybrid: 6P+4E, 6P+8E, 8P+8E, 6P+8E+2LPE, 8P+16E.
+        assert_eq!(pool(31, 16, 4), (4, 0));
+        assert_eq!(pool(31, 20, 8), (8, 0));
+        assert_eq!(pool(31, 24, 8), (8, 0));
+        assert_eq!(pool(39, 22, 8), (8, 0));
+        assert_eq!(pool(63, 32, 16), (8, 0));
+        // Little installed memory still caps them.
+        assert_eq!(pool(15, 24, 8), (4, 0));
     }
 
     #[test]

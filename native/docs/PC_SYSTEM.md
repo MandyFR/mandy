@@ -315,9 +315,11 @@ never asked for.
   whole it has: not at all, as zlib, or as a texture packed the console's own way, by format. A packed block can only be had whole, and
   the engine never asks for less.
 - **Streams**: the engine puts reads into one, hands them in, and asks now and then whether they are done. Handing in is one list appended to another.
-- **Threads**: a quarter of the processor's, 2 to 6. A read has one of three degrees of urgency; the more urgent pays less of what it costs
+- **Threads**: 5 on a processor of 12 threads, 6 on one of 16, 8 from 20 on, on smaller ones a quarter of its threads and 2 at least, and never more than half.
+  Two where the game's own workers share a hybrid processor's slower cores, because the faster ones are fewer than fourteen (`cores::shared_behind`).
+  `LEONIDA_NATIVE_READ_WORKERS=<n>` has the say over all that. With `LEONIDA_STREAMING_WORKERS=0` a quarter of the processor's, 2 to 6, and helpers. A read has one of three degrees of urgency; the more urgent pays less of what it costs
   (1 : 4 : 16), and whoever has paid least is next. So music does not wait for scenery, and scenery is never forgotten.
-  As many helpers join in while four reads or more wait for each of those threads: most of a read's time goes by waiting for the drive, and on a
+  As many helpers, where there are any, join in while four reads or more wait for each of those threads: most of a read's time goes by waiting for the drive, and on a
   processor with few threads all of ours did that while hundreds of reads waited.
   When more reads wait than there are threads, a thread also takes those that lie right behind its own in the file, up to 256 KB, and has all of them with
   one read of the drive: the engine asks for most things in pieces of 64 KB unpacked, one behind the other, and a drive that is behind answers so many reads

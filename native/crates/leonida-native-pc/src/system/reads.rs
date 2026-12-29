@@ -743,14 +743,51 @@ fn helpers(threads: usize) -> usize {
     threads.max(4)
 }
 
-/// Starts the threads, and [`helpers`]. Most of a read's time goes by waiting for the drive, so on a processor with few threads all of ours can
+/// How many threads read by themselves (`LEONIDA_STREAMING_WORKERS`): of the whole processor's `logical` ones, and `base` at least. Where the game's own
+/// workers share a hybrid processor's slower cores (`shared`, [`super::cores::shared_behind`]) two: more of them there keep the game waiting. `asked`
+/// (`LEONIDA_NATIVE_READ_WORKERS`) has the say over that; 0 is `base`.
+fn workers(base: usize, logical: usize, shared: bool, asked: Option<&str>) -> usize {
+    match asked.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => return base.max(1),
+        Some(n) => return n.min(16),
+        None => {}
+    }
+    let least = match logical {
+        20.. => 8,
+        16.. => 6,
+        12.. => 5,
+        _ => 1,
+    };
+    let count = base.max(least);
+    let count = if logical == 0 { count } else { count.min((logical / 2).max(1)) };
+    if shared { count.min(2) } else { count }
+}
+
+/// How many threads read, and how many help them, on this processor, whose quarter `base` is. By the processor alone nobody helps; with
+/// `LEONIDA_STREAMING_WORKERS=0` they are `base` and [`helpers`]. The rule is after a GPL-3.0-or-later port.
+pub(super) fn pool(base: usize) -> (usize, usize) {
+    let on = crate::render::stays_on("LEONIDA_STREAMING_WORKERS");
+    let logical = std::thread::available_parallelism().map_or(0, usize::from);
+    let shared = super::cores::shared_behind();
+    let base = base.max(1);
+    let asked = std::env::var("LEONIDA_NATIVE_READ_WORKERS").ok();
+    let (threads, helps) = if on { (workers(base, logical, shared, asked.as_deref()), 0) } else { (base, helpers(base)) };
+    tracing::info!(
+        "files: {threads} threads read and {helps} help, of {logical} the processor has{} (LEONIDA_STREAMING_WORKERS={})",
+        if shared { ", whose slower cores the game's workers share" } else { "" },
+        u8::from(on)
+    );
+    (threads, helps)
+}
+
+/// Starts the threads, and those that help ([`helpers`]). Most of a read's time goes by waiting for the drive, so on a processor with few threads all of ours can
 /// wait at once while hundreds of reads do (a player's log, 6 cores: 3 threads busy nearly all the time, the longest wait 1.5 s).
-pub(super) fn install(threads: usize, store: Option<Store>) -> Result<(), String> {
+pub(super) fn install((threads, helps): (usize, usize), store: Option<Store>) -> Result<(), String> {
     let threads = threads.max(1);
     if READS.set(Reads::new(threads, store)).is_err() {
         return Err("the threads that read are there already".into());
     }
-    for i in 0..threads + helpers(threads) {
+    for i in 0..threads + helps {
         std::thread::Builder::new()
             .name(format!("pc-reads-{i}"))
             .spawn(move || {

@@ -348,19 +348,30 @@ pub(crate) fn efficiency_processors() -> usize {
     })
 }
 
+/// The efficiency cores [`beside`] the performance cores, within the process's processors.
+fn spare_cores() -> Option<u64> {
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+    let (mut allowed, mut system) = (0usize, 0usize);
+    if get(process, &mut allowed, &mut system) == 0 {
+        return None;
+    }
+    beside(&classed_cores().ok()?, &third_level(u64::MAX), allowed as u64)
+}
+
+/// How many processors those are: 0 on a processor with one kind of core. For the count of the storage workers
+/// (`dstorage`, `LEONIDA_STREAMING_WORKERS`).
+pub(crate) fn spare_processors() -> usize {
+    spare_cores().map_or(0, |cores| cores.count_ones() as usize)
+}
+
 /// The CPU sets of the efficiency cores the storage workers are given in play (`dstorage`,
 /// `LEONIDA_STORAGE_ECORES`): those of [`beside`] within the process's processors. None where there are none, or
 /// where the host has no CPU sets. Read once.
 fn storage_sets() -> Option<&'static [u32]> {
     static SETS: OnceLock<Option<Vec<u32>>> = OnceLock::new();
     SETS.get_or_init(|| {
-        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
-        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
-        let (mut allowed, mut system) = (0usize, 0usize);
-        if get(process, &mut allowed, &mut system) == 0 {
-            return None;
-        }
-        let cores = beside(&classed_cores().ok()?, &third_level(u64::MAX), allowed as u64)?;
+        let cores = spare_cores()?;
         let sets = cpu_sets_of(cores).filter(|sets| sets.len() == cores.count_ones() as usize)?;
         tracing::info!(efficiency_cores = listed(cores), "thread placement: the storage workers' in play (LEONIDA_STORAGE_ECORES)");
         Some(sets)

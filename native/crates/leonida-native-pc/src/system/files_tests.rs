@@ -55,7 +55,7 @@ pub(in crate::system) fn open_at(path: &Path) -> &'static GameFile {
 /// The threads that read, for all tests.
 pub(in crate::system) fn threads() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| reads::install(3, None).unwrap());
+    ONCE.call_once(|| reads::install((3, 4), None).unwrap());
 }
 
 /// Bytes that are not alike.

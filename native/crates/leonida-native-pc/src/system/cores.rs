@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use windows_sys::Win32::System::SystemInformation::*;
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, SetProcessDefaultCpuSets, SetThreadSelectedCpuSets};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask, SetProcessDefaultCpuSets, SetThreadSelectedCpuSets};
 
 /// The fewest cores of a piece the game is kept to: the console gives it seven, and six with two threads each have carried it.
 const LEAST: usize = 6;
@@ -96,6 +96,43 @@ fn caches() -> Vec<Cache> {
     // `CACHE_RELATIONSHIP` behind the kind and the size: its level, its bytes, then its processors and their group.
     let of = |e: &Vec<u8>| (number(&e[48..50]) as u16, number(&e[40..48]), number(&e[12..16]) as u32);
     entries(4, ask).iter().filter(|e| e.len() >= 50 && e[8] == 3).map(of).collect()
+}
+
+/// Its cores: of each its class (the higher the faster) and its processors. None: it does not say, or has more than one group of them.
+fn classes() -> Vec<(u8, u64)> {
+    // SAFETY: as above.
+    let ask = |at: *mut u8, _, bytes: &mut u32| unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, at.cast(), bytes) };
+    // `PROCESSOR_RELATIONSHIP` behind the kind and the size: a flag and the class, and from 30 on how many groups, then its processors and their group.
+    let of = |e: &Vec<u8>| (e.len() >= 48 && number(&e[30..32]) == 1 && number(&e[40..42]) == 0).then(|| (e[9], number(&e[32..40])));
+    entries(4, ask).iter().map(of).collect::<Option<_>>().unwrap_or_default()
+}
+
+/// Processors the console gives the game, which has threads for as many.
+const CONSOLES: u32 = 14;
+
+/// Whether this is a hybrid processor whose faster cores are too few for all of the game's threads, so that its workers share the slower ones with what
+/// works behind it (six fast cores of two threads each and four or eight slow ones).
+pub(crate) fn shared_behind() -> bool {
+    let (mut allowed, mut system) = (0usize, 0usize);
+    // SAFETY: this process, and room for both answers.
+    let known = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut allowed, &mut system) } != 0;
+    known && shares(&classes(), &caches(), allowed as u64)
+}
+
+/// The same for such cores and caches, of which the process may use `allowed`. (The slower cores that count stand under a cache with faster ones; those of a
+/// Core Ultra's system die do not.)
+fn shares(cores: &[(u8, u64)], caches: &[Cache], allowed: u64) -> bool {
+    let Some(fastest) = cores.iter().map(|c| c.0).max() else { return false };
+    let fast = cores.iter().filter(|c| c.0 == fastest).fold(0, |all, c| all | c.1);
+    let known = cores.iter().fold(0, |all, c| all | c.1);
+    let over: Vec<&Cache> = caches.iter().filter(|c| c.0 == 0 && c.2 != 0 && c.1 & fast != 0).collect();
+    let slow = over.iter().fold(0, |all, c| all | c.1) & known & allowed & !fast;
+    let largest = over.iter().map(|c| c.2).max().unwrap_or(0);
+    // One of the largest caches has enough of the faster ones under it by itself, or all of them together have.
+    let largest = || over.iter().filter(|c| c.2 == largest).map(|c| c.1 & fast & allowed);
+    let enough = |mask: u64| mask.count_ones() >= CONSOLES;
+    let holds = largest().any(enough) || enough(largest().fold(0, |all, mask| all | mask));
+    slow.count_ones() >= 4 && (fast & allowed).count_ones() >= 4 && !holds
 }
 
 fn pieces() -> Option<&'static Pieces> {
@@ -217,5 +254,30 @@ mod tests {
         // (On a processor of one piece both change nothing.)
         keep(false);
         anywhere();
+    }
+
+    /// Fast cores with two threads each, slow ones under the same cache, and slower ones under none.
+    #[test]
+    fn a_hybrid_with_too_few_fast_cores_shares_the_slower_ones() {
+        let made = |fast: u32, slow: u32, away: u32| {
+            let mut cores: Vec<(u8, u64)> = (0..fast).map(|n| (2, 3 << (2 * n))).collect();
+            cores.extend((0..slow).map(|n| (1, 1 << (2 * fast + n))));
+            cores.extend((0..away).map(|n| (0, 1 << (2 * fast + slow + n))));
+            (cores, vec![(0, (1 << (2 * fast + slow)) - 1, 24 << 20)])
+        };
+        let shared = |(cores, caches): (Vec<(u8, u64)>, Vec<Cache>), allowed| shares(&cores, &caches, allowed);
+        // 6P+4E, 6P+8E, 6P+8E and two on the system die: yes. 8P+8E, 8P+16E, and one kind of core: no.
+        assert!([(6, 4, 0), (6, 8, 0), (6, 8, 2)].iter().all(|&(f, s, a)| shared(made(f, s, a), u64::MAX)));
+        assert!(![(8, 8, 0), (8, 16, 0), (6, 0, 0), (8, 0, 0), (6, 0, 4)].iter().any(|&(f, s, a)| shared(made(f, s, a), u64::MAX)));
+        // Held to its fast cores a process shares nothing; with too few of them left it does.
+        assert!(!shared(made(6, 8, 0), 0xfff) && shared(made(8, 8, 0), !0xf));
+        assert!(!shares(&[], &[], u64::MAX));
+    }
+
+    #[test]
+    fn this_computers_cores_are_named() {
+        let cores = classes();
+        assert!(cores.iter().all(|c| c.1 != 0));
+        println!("{} cores, shared behind: {}", cores.len(), shared_behind());
     }
 }

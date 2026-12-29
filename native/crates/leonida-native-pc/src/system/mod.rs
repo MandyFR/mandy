@@ -193,7 +193,7 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
         let store = store::Store::open(folder, *bytes);
         store.inspect_err(|why| tracing::warn!("files: textures are unpacked each time, for {} cannot be used: {why}", folder.display())).ok()
     });
-    reads::install(reading_threads(), store)?;
+    reads::install(reads::pool(reading_threads()), store)?;
     let _ = SAYS.set(game.says);
     window::tell(game.messages);
     ending::stops(game.stop);
@@ -218,7 +218,7 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
     }
 }
 
-/// How many threads read the game's files: a quarter of what the processor has, for the game wants most of it.
+/// How many threads read the game's files, before [`reads::pool`] has its say: a quarter of what the processor has, for the game wants most of it.
 fn reading_threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
 }
