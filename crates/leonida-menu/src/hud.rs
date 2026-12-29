@@ -259,6 +259,8 @@ impl Making {
     fn upscaler(&self) -> Option<String> {
         match self.up {
             Up::Dlss(..) if self.neural == Some(true) => Some(NEURAL.to_owned()),
+            // (The 4.5 models are Super Resolution's: Ray Reconstruction has its own.)
+            Up::Dlss(ref tech, _) if self.reconstruction == Some(true) => Some(tech.badge()),
             _ => self.up.name(),
         }
     }
@@ -1055,6 +1057,30 @@ mod tests {
         for reconstruction in [Some(true), None] {
             assert_eq!(of(reconstruction).tags(keys).len(), 1);
             assert_eq!(row(&PanelData { making: of(reconstruction), ..full() }, RECONSTRUCTION), None);
+        }
+    }
+
+    #[test]
+    fn a_newer_model_is_not_named_while_ray_reconstruction_makes_the_picture() {
+        let up = Up::Dlss(
+            Tech {
+                family: "DLSS",
+                version: Some([310, 5, 0, 0]),
+            },
+            true,
+        );
+        let name = |reconstruction| {
+            Making {
+                up: up.clone(),
+                reconstruction,
+                ..making(four(), FgRun::Off, None)
+            }
+            .upscaler()
+        };
+        assert_eq!(name(Some(true)).as_deref(), Some("DLSS 4"));
+        // Not asked for, or fallen back to Super Resolution: the model chosen for it draws.
+        for reconstruction in [None, Some(false)] {
+            assert_eq!(name(reconstruction).as_deref(), Some("DLSS 4.5"));
         }
     }
 
