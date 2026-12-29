@@ -1811,3 +1811,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-input/src/mnk.rs` (`sideways`), `actions.rs` (`rolls`)
 
 - After Darner (`acb8673ed`, `25766ae59`, GPL-3.0-or-later): a key that turns an aircraft does not roll it too where another key does.
+
+`crates/leonida-native-pc/src/render/recorder.rs` (`known_run`) and `plan.rs` (`Reads`)
+
+- After Hustler by CoinToss (`6f95d482`, K1NG_HAERIN, GPL-3.0-or-later): what came of a run of views is known by the tables it reads, not by all four. That
+  runs are told apart by what they say, that ready tables and places that borrow slots are left out, and the switch, are ours.

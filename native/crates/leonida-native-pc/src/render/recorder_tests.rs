@@ -1183,6 +1183,95 @@ fn a_row_that_a_dispatch_reads_ends() {
     d.quiet();
 }
 
+/// Ends the list and the frame, and begins the next.
+fn next_frame(d: &mut Desk) {
+    d.rec.end();
+    d.r.frame();
+    // SAFETY: the context's thread.
+    assert!(unsafe { d.rec.begin() });
+}
+
+/// What came of a run of views is known again by the tables it reads and by nothing else, and forgotten with whatever could make it another.
+#[test]
+fn a_run_is_known_by_the_tables_it_reads() {
+    let Some(mut d) = Desk::new("runs known", &[], &[]) else { return };
+    // Lasting records of views of numbers, each as the engine's device writes it.
+    let typed = [2, 1, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, 0, 0, 0, 8, 0, 0, 0];
+    let mut words = HashMap::new();
+    for (n, place) in [30u32, 32, 34, 36].into_iter().enumerate() {
+        let object = Name::of(api::buffer(HIGH + 0x1000 * (n as u64 + 1), 128));
+        words.insert(place, super::super::records::of_object(false, object, Some(&typed), place).expect("a record of the view"));
+        put(d.record(place), words[&place]);
+        // SAFETY: the record was just written.
+        unsafe { d.r.views.record(place, d.record(place) as u64) };
+    }
+    let lasting = |d: &Desk, place: u32| Cell { record: d.record(place) as u64, slot: place, lasting: true, ..EMPTY };
+    let table = |d: &Desk, places: &[u32], stamp: u64| Table { run: NONE, cells: places.iter().map(|&p| lasting(d, p)).collect(), stamp, ..Default::default() };
+    // SAFETY: the context's thread.
+    assert!(unsafe { d.rec.begin() });
+    d.rec.keeps_runs = true;
+    d.rec.tables[0][0] = table(&d, &[30, 32, 34], 5);
+    d.rec.tables[0][1] = table(&d, &[36, 30, 32], 6);
+    let views = [0u32, 1, 2].map(|e| Ask { entry: e, at: e as u16, slot: TABLE_A, how: Ask::SHIFT });
+    let reads = Reads::of(3, &views);
+    let as_they_are = Roots::at([TABLE_A, TABLE_B, 0xff, 0xff]);
+    // The run's place, and how many were copied, had been copied and were known since the last time.
+    let run = |d: &mut Desk, roots: &Roots| {
+        let before = [d.rec.tally.runs, d.rec.tally.runs_again, d.rec.tally.runs_kept];
+        // SAFETY: tables of lasting records, on the context's thread.
+        let (first, shifts) = unsafe { d.rec.run(0, roots, 3, &views, Some(&reads)) };
+        assert_eq!(shifts, 0);
+        let now = [d.rec.tally.runs, d.rec.tally.runs_again, d.rec.tally.runs_kept];
+        (first, [0, 1, 2].map(|i| now[i] - before[i]))
+    };
+    let (first, how) = run(&mut d, &as_they_are);
+    assert_eq!(how, [1, 0, 0]);
+    assert_eq!(run(&mut d, &as_they_are), (first, [0, 0, 1]));
+    // A table it does not read is another one; then its own is, with the same in it.
+    d.rec.tables[0][1].stamp = 7;
+    assert_eq!(run(&mut d, &as_they_are), (first, [0, 0, 1]));
+    d.rec.tables[0][0].stamp = 8;
+    assert_eq!(run(&mut d, &as_they_are), (first, [0, 1, 0]));
+    assert_eq!(run(&mut d, &as_they_are), (first, [0, 0, 1]));
+    // The two tables change places.
+    let changed = Roots::at([TABLE_B, TABLE_A, 0xff, 0xff]);
+    let (other, how) = run(&mut d, &changed);
+    assert!(other != first && how == [1, 0, 0]);
+    assert_eq!((run(&mut d, &changed), run(&mut d, &as_they_are)), ((other, [0, 0, 1]), (first, [0, 0, 1])));
+    // Textures went: copies from before may show one.
+    d.r.views.twins_changed(0x7000);
+    let (second, how) = run(&mut d, &as_they_are);
+    assert!(second != first && how == [1, 0, 0]);
+    // The next frame's copies are its own.
+    next_frame(&mut d);
+    let (third, how) = run(&mut d, &as_they_are);
+    assert!(third != second && how == [1, 0, 0]);
+    assert_eq!(run(&mut d, &as_they_are), (third, [0, 0, 1]));
+    // A place becomes the entry of a ready table with another's record: the table is the same, and shows another view. As long as it is one it is asked.
+    put(d.record(32), words[&36]);
+    // SAFETY: the record was just written.
+    unsafe { d.r.views.entry(32, d.record(32) as u64) };
+    assert_eq!(d.r.views.of(32), 36);
+    let (fourth, how) = run(&mut d, &as_they_are);
+    assert!(fourth != third && how == [1, 0, 0]);
+    assert_eq!(run(&mut d, &as_they_are), (fourth, [0, 1, 0]));
+    // It has a view of its own again.
+    put(d.record(32), words[&32]);
+    // SAFETY: as above.
+    unsafe { d.r.views.record(32, d.record(32) as u64) };
+    assert_eq!((run(&mut d, &as_they_are), run(&mut d, &as_they_are)), ((third, [0, 1, 0]), (third, [0, 0, 1])));
+    // A ready table is asked each time, and so is a run whose views lie in a row already, for one of them may wait for its texture.
+    d.rec.tables[0][0] = Table { run: 30, stamp: 1 << 40 | 30, ..Default::default() };
+    assert_eq!((run(&mut d, &as_they_are).1[2], run(&mut d, &as_they_are).1), (0, [0; 3]));
+    d.rec.tables[0][0] = table(&d, &[30, 31, 32], 9);
+    assert_eq!((run(&mut d, &as_they_are), run(&mut d, &as_they_are)), ((30, [0; 3]), (30, [0; 3])));
+    // Switched off, everything is.
+    d.rec.keeps_runs = false;
+    d.rec.tables[0][0] = table(&d, &[30, 32, 34], 5);
+    assert_eq!((run(&mut d, &as_they_are).1[2], run(&mut d, &as_they_are).1), (0, [0, 1, 0]));
+    d.quiet();
+}
+
 /// Where a buffer lies on the card is kept from draw to draw, and asked again when memory went or is other memory.
 #[test]
 fn a_place_on_the_card_is_kept_until_memory_goes() {

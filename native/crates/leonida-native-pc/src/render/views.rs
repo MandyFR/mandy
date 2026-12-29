@@ -498,6 +498,8 @@ pub(crate) struct Views {
     frame: AtomicU64,
     /// [`Views::let_go_of`].
     went: AtomicU64,
+    /// [`Views::turned`].
+    turned: AtomicU64,
     pub(crate) blocks: Blocks,
     copies: Mutex<Copies>,
     /// The card's address of their memory, and the short one.
@@ -571,6 +573,7 @@ impl Views {
             old: Mutex::new(VecDeque::new()),
             frame: AtomicU64::new(0),
             went: AtomicU64::new(0),
+            turned: AtomicU64::new(0),
             blocks: Blocks::new(u64::from((SLOTS - 1 - RING) / BLOCK)),
             copies_at: (copies.va, copies.short),
             copies: Mutex::new(Copies {
@@ -776,6 +779,21 @@ impl Views {
     #[inline]
     pub(crate) fn of(&self, place: u32) -> u32 {
         self.places.of(place)
+    }
+
+    /// Whether persistent place `place` names its own slot, and goes on doing so until [`Self::turned`] is another number: only entries of ready tables
+    /// borrow slots ([`Self::entry`]).
+    #[inline]
+    pub(crate) fn stays(&self, place: u32) -> bool {
+        let s = &self.slots[place as usize];
+        s.ready.load(Acquire) == 0 && s.of.load(Acquire) == 0
+    }
+
+    /// A number that changes when a place that had a view of its own becomes an entry of a ready table. (It does so before the place names another slot, and
+    /// behind the mark [`Self::stays`] looks at: who asks for the number first and for that then takes no slot for lasting that is about to be another.)
+    #[inline]
+    pub(crate) fn turned(&self) -> u64 {
+        self.turned.load(Acquire)
     }
 
     /// Slot `slot` has been written: whoever borrows it has the same words for it.
@@ -1086,6 +1104,12 @@ impl Views {
     /// As [`Self::read`].
     pub(crate) unsafe fn entry(&self, place: u32, record: u64) {
         self.counts.entries.fetch_add(1, Relaxed);
+        if let Some(s) = self.slots.get(place as usize)
+            && s.ready.load(Relaxed) == 0
+        {
+            s.ready.store(1, Release);
+            self.turned.fetch_add(1, Release);
+        }
         // SAFETY: the caller's.
         let w = unsafe { get::<Words>(record as usize) };
         if place < TITLE
@@ -1117,7 +1141,7 @@ impl Views {
             }
         }
         // SAFETY: the caller's.
-        unsafe { self.record(place, record) };
+        unsafe { self.write(place, record) };
     }
 
     /// The own slots of places that have borrowed another's for [`FRAMES`] show nothing from now on, and their textures go.
@@ -1202,6 +1226,21 @@ impl Views {
     /// # Safety
     /// As [`Self::read`].
     pub(crate) unsafe fn record(&self, place: u32, record: u64) {
+        // SAFETY: the caller's.
+        unsafe { self.write(place, record) };
+        // (It names its own slot by now.)
+        if let Some(s) = self.slots.get(place as usize)
+            && s.ready.load(Relaxed) != 0
+        {
+            s.ready.store(0, Release);
+        }
+    }
+
+    /// The place gets a view of its own, from the record at `record`.
+    ///
+    /// # Safety
+    /// As [`Self::read`].
+    unsafe fn write(&self, place: u32, record: u64) {
         self.counts.records.fetch_add(1, Relaxed);
         self.counts.highest.fetch_max(u64::from(place), Relaxed);
         if place >= TITLE {
