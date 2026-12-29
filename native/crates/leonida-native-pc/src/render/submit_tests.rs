@@ -11,7 +11,7 @@ struct Bench {
 
 impl Bench {
     fn new() -> Option<Bench> {
-        let gpu = Gpu::get()?;
+        let gpu = Gpu::alone()?;
         let s = Arc::new(Submission::new(&gpu.device, gpu.queue.clone(), Mapper::new(&gpu.device).unwrap()).unwrap());
         let places = own_buffer(&gpu.device, 1024).unwrap();
         Some(Bench { gpu, s, places })
@@ -214,7 +214,7 @@ fn for_the_processor(which: usize) {
 fn a_word_nobody_says_comes_behind_the_frames_data() {
     const FRAMES: u64 = 3 << 34;
     const LEN: u64 = 64 << 16;
-    let Some(gpu) = Gpu::get() else { return };
+    let Some(gpu) = Gpu::alone() else { return };
     let mut space = super::super::space::Space::by_copies(&gpu.device).expect("the space");
     space.frames_on_card = true;
     let own = space.arena(FRAMES, LEN, 1 << 16, 1 << 16).expect("the arena");

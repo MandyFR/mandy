@@ -119,7 +119,7 @@ impl Gpu {
 
     /// The same for a test that has the card wait until the test says so, and with nobody beside it: what others hand in stands in the card's line then, and
     /// where Windows moves memory for them it waits for that line with the driver's lock held. The test that would let the card go on waits for that lock:
-    /// all stood still, once in some twenty runs.
+    /// all stood still, once in some twenty runs. (Of those that hand batches in every one has it: which of them waits is hard to see.)
     pub(crate) fn alone() -> Option<Gpu> {
         Gpu::with(true)
     }
