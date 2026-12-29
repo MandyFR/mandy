@@ -146,6 +146,17 @@ fn native_playstation() -> bool {
     playstation::mode() != playstation::Mode::Off
 }
 
+/// `SDL_GUID`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Guid([u8; 16]);
+
+/// Whether the device of `guid` is Steam Input's virtual pad (28DE:11FF; the two numbers stand at its bytes 4 and 8). SDL names the pad behind it when
+/// asked for the maker, and a PlayStation pad there is none that we could read ourselves: Steam hides it, or it is on another PC.
+fn steams(Guid(guid): Guid) -> bool {
+    guid[4..6] == 0x28DE_u16.to_le_bytes() && guid[8..10] == 0x11FF_u16.to_le_bytes()
+}
+
 pub(crate) mod gyro;
 
 type Gamepad = *mut c_void;
@@ -194,6 +205,7 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    get_gamepad_guid_for_id: c"SDL_GetGamepadGUIDForID" => unsafe extern "C" fn(u32) -> Guid,
     get_gamepad_type_for_id: c"SDL_GetGamepadTypeForID" => unsafe extern "C" fn(u32) -> c_int,
     get_gamepad_vendor_for_id: c"SDL_GetGamepadVendorForID" => unsafe extern "C" fn(u32) -> u16,
     get_gamepad_product_for_id: c"SDL_GetGamepadProductForID" => unsafe extern "C" fn(u32) -> u16,
@@ -543,14 +555,15 @@ impl Thread {
             let dropped = if redecide && connected {
                 let id = pad.id;
                 // SAFETY: an id SDL listed; plain queries.
-                let (kind, vendor, product) = unsafe {
+                let (kind, vendor, product, steams) = unsafe {
                     (
                         (self.api.get_gamepad_type_for_id)(id),
                         (self.api.get_gamepad_vendor_for_id)(id),
                         (self.api.get_gamepad_product_for_id)(id),
+                        steams((self.api.get_gamepad_guid_for_id)(id)),
                     )
                 };
-                left_out(kind, vendor, product, pads::generic(), pads::stadia(), native_playstation())
+                left_out(kind, vendor, product, pads::generic(), pads::stadia(), native_playstation() && !steams)
             } else {
                 None
             };
@@ -582,14 +595,15 @@ impl Thread {
                 return;
             };
             // SAFETY: an id SDL listed; plain queries.
-            let (kind, vendor, product) = unsafe {
+            let (kind, vendor, product, steams) = unsafe {
                 (
                     (self.api.get_gamepad_type_for_id)(id),
                     (self.api.get_gamepad_vendor_for_id)(id),
                     (self.api.get_gamepad_product_for_id)(id),
+                    steams((self.api.get_gamepad_guid_for_id)(id)),
                 )
             };
-            if let Some(why) = left_out(kind, vendor, product, pads::generic(), pads::stadia(), native_playstation()) {
+            if let Some(why) = left_out(kind, vendor, product, pads::generic(), pads::stadia(), native_playstation() && !steams) {
                 tracing::info!(id, "pads: {vendor:04X}:{product:04X} left out ({why})");
                 self.refused.push(id);
                 continue;
@@ -725,6 +739,17 @@ fn pump() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steams_own_pad_is_known_by_its_own_numbers() {
+        let of = |vendor: u16, product: u16| {
+            let mut guid = [0; 16];
+            guid[4..6].copy_from_slice(&vendor.to_le_bytes());
+            guid[8..10].copy_from_slice(&product.to_le_bytes());
+            steams(Guid(guid))
+        };
+        assert!(of(0x28DE, 0x11FF) && !of(0x28DE, 0x1205) && !of(0x054C, 0x09CC), "a Steam Deck's and a DualShock 4 are no such");
+    }
 
     #[test]
     fn f1_leaves_out_other_controllers_and_the_stadia_controller() {
