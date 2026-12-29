@@ -686,7 +686,9 @@ fn parts(data: &PanelData, say: Say) -> Vec<Part> {
         _ => say_with(say, "f3.rendered", &format!("{low:.0}")),
     });
     out.push(row(say("f3.low"), low, String::new()));
-    if let Some(ms) = data.latency {
+    // (What does not run is told in its place: the panel is to stay over the title's minimap.)
+    let missing = [data.making.neural, data.making.reconstruction].contains(&Some(false));
+    if let Some(ms) = data.latency.filter(|_| !missing) {
         // (Frame generation keeps a frame back on top of it, which the driver does not count here.)
         let after = if per > 1 { say("f3.without_generated").to_owned() } else { String::new() };
         out.push(row(say("f3.latency"), say_with(say, "f3.ms", &format!("{ms:.0}")), after));
@@ -945,6 +947,8 @@ mod tests {
         assert_eq!(told(&full()).as_deref(), Some("f3.ms f3.without_generated"));
         assert_eq!(told(&PanelData { per: 1, ..full() }).as_deref(), Some("f3.ms"));
         assert_eq!(told(&PanelData { latency: None, ..full() }), None);
+        let making = Making { neural: Some(false), ..full().making };
+        assert_eq!(told(&PanelData { making, ..full() }), None, "what is missing takes its place");
     }
 
     #[test]
