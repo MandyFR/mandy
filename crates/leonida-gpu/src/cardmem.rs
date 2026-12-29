@@ -1037,7 +1037,7 @@ pub(crate) struct CardMemory {
 /// Whether the card is small for the heaps' defaults: a discrete card of
 /// [`SMALL_DEFAULTS_MIN_MB`] to [`SMALL_DEFAULTS_MAX_MB`]; not known (`None`)
 /// or UMA, not.
-fn small_for_heaps(card: Option<CardMemory>) -> bool {
+pub(crate) fn small_for_heaps(card: Option<CardMemory>) -> bool {
     card.is_some_and(|c| !c.uma && (SMALL_DEFAULTS_MIN_MB..=SMALL_DEFAULTS_MAX_MB).contains(&c.mb))
 }
 

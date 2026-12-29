@@ -68,7 +68,8 @@
 //! range it leaves comes back like any other of the set and may be placed
 //! again by a buffer object's copy, zeroed as said above.
 //!
-//! **On 4 KiB** (`LEONIDA_TIGHT_COPIES=1`, off until its picture is looked at). D3D12
+//! **On 4 KiB** (`LEONIDA_TIGHT_COPIES`, on by default on a small card,
+//! `crate::cardmem::small_for_heaps`: a discrete one of 2 to 8.5 GiB). D3D12
 //! places a buffer on 64 KiB and gives it whole 64 KiB, and nearly every copy
 //! here is of a few KiB: 5,900 of them took 370 MB of an 8 GB card. With the
 //! switch the copies in the card's memory of these heaps lie on [`FINE`]
@@ -157,10 +158,11 @@ enum Fine {
 }
 
 /// `LEONIDA_TIGHT_COPIES`: `lines` where that way is asked for; else, on, tight where the
-/// host `takes` it.
-fn fine_of(asked: Option<&str>, takes: impl FnOnce() -> bool) -> Fine {
+/// host `takes` it. Not set, on where the card is `small`.
+fn fine_of(asked: Option<&str>, small: impl Fn() -> bool, takes: impl FnOnce() -> bool) -> Fine {
     match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("" | "0" | "off" | "false" | "no") => Fine::Off,
+        Some("0" | "off" | "false" | "no") => Fine::Off,
+        None | Some("") if !small() => Fine::Off,
         Some("lines") => Fine::Lines,
         _ if takes() => Fine::Tight,
         _ => Fine::Lines,
@@ -173,13 +175,16 @@ fn fine() -> Fine {
     *WAY.get_or_init(|| {
         let asked = std::env::var("LEONIDA_TIGHT_COPIES").ok();
         let mut takes = None;
-        let fine = fine_of(asked.as_deref(), || {
+        // (The host first: before it is made its card is not known.)
+        let small = || crate::host::host().is_some() && crate::cardmem::small_for_heaps(crate::cardmem::host_card());
+        let fine = fine_of(asked.as_deref(), small, || {
             let mapped = |host: &crate::host::Host| host.card_mapped_kind() == Some(crate::cardwrite::MappedKind::GpuUpload);
             *takes.insert(crate::host::host().is_some_and(|host| takes_tight(&host.device, mapped(host))))
         });
         if fine != Fine::Off {
             tracing::info!(
                 way = ?fine,
+                source = if asked.is_some_and(|v| !v.trim().is_empty()) { "set" } else { "small card" },
                 tight_alignment = ?takes,
                 "small copies of title memory on the card: on 4 KiB in place of 64 (LEONIDA_TIGHT_COPIES; tight_alignment: what \
                  the Direct3D runtime loaded here and the driver answer, not asked for with `lines`)"
@@ -314,7 +319,9 @@ pub(crate) fn line() {
     let held = HELD.each_ref().map(|n| n.load(Relaxed));
     let heaps = [&COUNTS, &CARD_COUNTS, &MAPPED_COUNTS];
     let [taken, kept] = [0, 1].map(|i| heaps.iter().map(|c| [&c.live, &c.kept][i].load(Relaxed)).sum::<u64>());
-    tracing::info!("{}", line_text(held, taken, kept, fine()));
+    // (No host is made for a line of the log: before there is one there is no copy, and the way is not known.)
+    let way = if crate::host::host_if_initialized().is_some() { fine() } else { Fine::Off };
+    tracing::info!("{}", line_text(held, taken, kept, way));
 }
 
 fn line_text([copies, bytes, wide, on_4k]: [u64; 4], taken: u64, kept: u64, fine: Fine) -> String {
@@ -1589,13 +1596,28 @@ mod tests {
 
     #[test]
     fn the_way_is_the_hosts_unless_lines_are_asked_for() {
-        for off in [None, Some(""), Some("0"), Some("off"), Some(" No ")] {
-            assert_eq!(fine_of(off, || panic!("the host is not asked")), Fine::Off, "{off:?}");
+        let card = || -> bool { panic!("the card is not asked") };
+        let host = || -> bool { panic!("the host is not asked") };
+        for off in ["0", "off", " No "] {
+            assert_eq!(fine_of(Some(off), card, host), Fine::Off, "{off:?}");
         }
-        assert_eq!(fine_of(Some("lines"), || panic!("nor here")), Fine::Lines);
+        assert_eq!(fine_of(Some("lines"), card, host), Fine::Lines);
         for on in ["1", "on", "tight"] {
-            assert_eq!([true, false].map(|takes| fine_of(Some(on), || takes)), [Fine::Tight, Fine::Lines], "{on}");
+            assert_eq!([true, false].map(|takes| fine_of(Some(on), card, || takes)), [Fine::Tight, Fine::Lines], "{on}");
         }
+    }
+
+    #[test]
+    fn not_set_the_copies_are_on_4_kib_on_a_small_card_alone() {
+        use crate::cardmem::{CardMemory, small_for_heaps};
+        for unset in [None, Some(""), Some(" ")] {
+            assert_eq!(fine_of(unset, || false, || panic!("the host is not asked")), Fine::Off, "{unset:?}");
+            assert_eq!([true, false].map(|takes| fine_of(unset, || true, || takes)), [Fine::Tight, Fine::Lines], "{unset:?}");
+        }
+        // Cards of 4, 6 and 8 GB; of 10 and 16; an APU with 4; one not known.
+        let small = |mb, uma| small_for_heaps(Some(CardMemory { mb, uma }));
+        assert!([4_080, 6_144, 8_188].into_iter().all(|mb| small(mb, false)));
+        assert!(!small(10_240, false) && !small(16_376, false) && !small(4_096, true) && !small_for_heaps(None));
     }
 
     #[test]
