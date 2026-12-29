@@ -243,6 +243,9 @@ pub fn run(
     crate::missing_part::install(&hash, image.base());
     crate::script_end::install(&hash, image.base());
     crate::cutscene_question::install(&hash, image.base());
+    crate::many_doors::install(&hash, image.base());
+    crate::no_model::install(&hash, image.base());
+    crate::sound_effects::install(&hash, image.base());
     crate::script_rate::install(&hash, image.base());
     crate::record_sets::install(&hash, image.base());
     crate::water_order::install(&hash, image.base());
