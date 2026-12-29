@@ -506,19 +506,20 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     // SAFETY: a record of the test's.
     assert_eq!((next(), unsafe { get::<u32>(d.records + 3 * 32) }), (6 << 32 | 3, 7));
     // A buffer from its making to its end.
-    const AT: usize = 0x9_8000_0000;
     // SAFETY: a plain reservation of our own.
-    assert_eq!(unsafe { VirtualAlloc(Some(AT as *const _), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize, AT);
+    let own = |at: &usize| unsafe { VirtualAlloc(Some(*at as *const _), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize == *at;
+    // (Something else of the process may lie at the first of them.)
+    let at = (0..64).map(|i| 0x9_8000_0000 + (i << 28)).find(own).expect("a free place");
     let buffer = d.m.take(0x48);
     put(buffer + 8, [16u32, 4]);
-    put(buffer + 0x18, AT);
-    put(AT, 31u32);
+    put(buffer + 0x18, at);
+    put(at, 31u32);
     plain(CREATE, buffer, 0);
-    let on_card = |d: &Desk| d.gpu.word_at(&d.r.space, AT as u64);
+    let on_card = |d: &Desk| d.gpu.word_at(&d.r.space, at as u64);
     assert_eq!(on_card(&d), 31);
-    put(AT, 32u32);
+    put(at, 32u32);
     let lock = d.m.take(0x40);
-    put(lock, AT);
+    put(lock, at);
     put(lock + 0x10, 0x77usize);
     put(lock + 0x30, buffer);
     put(lock + 0x3c, 2u8);
@@ -533,8 +534,8 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     put(buffer + 0xc, [28u16, 0x88, 2]);
     plain(CREATE, buffer, 0);
     // SAFETY: as above: the processor writes that memory in place.
-    unsafe { d.r.space.pointer(AT as u64).unwrap().cast::<u32>().write(33) };
-    let there = || unsafe { get::<u32>(AT) };
+    unsafe { d.r.space.pointer(at as u64).unwrap().cast::<u32>().write(33) };
+    let there = || unsafe { get::<u32>(at) };
     assert_eq!(at_place!(rings::STAMPED, fn(usize, usize) -> u64)(ring, ctx), 0x101);
     at_place!(WAIT, fn(usize, u64, u64) -> u64)(b, 0x1234, 9);
     assert_eq!(calls().iter().map(|c| (c.0, c.1[0], c.1[1])).collect::<Vec<_>>(), [(rings::STAMPED, ring as u64, ctx as u64), (WAIT, b as u64, 0x1234)]);
@@ -543,7 +544,7 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     assert_eq!(there(), 33);
     // One that is gone before the list is through gets nothing.
     // SAFETY: as above.
-    unsafe { d.r.space.pointer(AT as u64).unwrap().cast::<u32>().write(34) };
+    unsafe { d.r.space.pointer(at as u64).unwrap().cast::<u32>().write(34) };
     at_place!(rings::STAMPED, fn(usize, usize) -> u64)(ring, ctx);
     at_place!(WAIT, fn(usize, u64, u64) -> u64)(b, 0x1234, 9);
     calls();
@@ -562,24 +563,24 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
         (*ASKED.lock().unwrap(), calls()[0].1[1] as usize, *MADE_WITH.lock().unwrap(), flags)
     };
     let init = d.m.take(24);
-    put(AT + 0x1000, 77u32);
-    put(AT, 0u32);
-    put(init, [AT + 0x1000, 4, 0]);
-    GIVES.store(AT, Relaxed);
+    put(at + 0x1000, 77u32);
+    put(at, 0u32);
+    put(init, [at + 0x1000, 4, 0]);
+    GIVES.store(at, Relaxed);
     let (asked, _, with, flags) = made(4, init);
     // SAFETY: the reservation above.
-    assert_eq!((asked, with, flags, unsafe { get::<u32>(AT) }), ([2, 1, 48 * 16, 256], [0, 0, AT], 0b1_0101, 77));
-    assert_eq!(made(4, 0).2, [0, 0, AT], "without bytes to put in");
+    assert_eq!((asked, with, flags, unsafe { get::<u32>(at) }), ([2, 1, 48 * 16, 256], [0, 0, at], 0b1_0101, 77));
+    assert_eq!(made(4, 0).2, [0, 0, at], "without bytes to put in");
     // No room, another kind of buffer, memory of the caller's: as the engine does it.
     GIVES.store(0, Relaxed);
     assert_eq!((made(4, init).1, made(4, init).3), (init, 0b1_0001));
-    GIVES.store(AT, Relaxed);
+    GIVES.store(at, Relaxed);
     assert_eq!((made(2, init).0, made(2, init).1), ([0; 4], init));
-    put(init, [0, 0, AT + 0x2000]);
+    put(init, [0, 0, at + 0x2000]);
     assert_eq!((made(4, init).0, made(4, init).1), ([0; 4], init));
     plain(RELEASE, buffer, 0);
     (0..10).for_each(|_| d.r.space.frame());
-    assert!(!d.r.space.backed(AT as u64, 16));
+    assert!(!d.r.space.backed(at as u64, 16));
     if !d.r.rays.on() {
         structures_without_rays(&mut d, base, b);
         let said = d.gpu.complaints();
