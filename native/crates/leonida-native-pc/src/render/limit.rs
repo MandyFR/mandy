@@ -26,6 +26,35 @@ const OTHERS: u64 = 2 << 30;
 /// all the time with 14 % free of 24 GB.)
 const OTHERS_OF_A_MAC: u64 = 8;
 
+/// Macs with no more memory than this have half of it for the card where the player says nothing. D3DMetal gives the card four fifths of any Mac's memory, but the
+/// game's own has to go there as well, some 8 GiB. A game that begins with less also wants less of the world at once (`system::small_card`). It has to be so
+/// from the start: what D3DMetal once had it keeps (WinMac's docs/macos.md).
+const SMALL_MAC: u64 = 18 << 30;
+
+fn for_a_small_mac(all: u64) -> Option<u64> {
+    (all <= SMALL_MAC).then_some(all / 2)
+}
+
+/// The limit that counts: the `player`'s, else a `small_mac`'s (0: none).
+fn most_of(player: u64, small_mac: u64) -> u64 {
+    if player == 0 { small_mac } else { player }
+}
+
+fn most() -> u64 {
+    static SMALL: OnceLock<u64> = OnceLock::new();
+    let small = || {
+        // (`LEONIDA_NATIVE_MAC_GIB`: as if the Mac had so much memory, to try on a large one what a small one does.)
+        let said = std::env::var("LEONIDA_NATIVE_MAC_GIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|gib| gib << 30);
+        let all = said.or_else(|| of_the_pc().map(|all| all.ullTotalPhys));
+        let small = crate::panels::on_mac().then_some(all).flatten().and_then(for_a_small_mac).unwrap_or(0);
+        if small != 0 {
+            tracing::info!("PC renderer: the card's memory: {} MiB at the most, as this Mac has {} GiB in all", small >> 20, all.unwrap_or(0) >> 30);
+        }
+        small
+    };
+    most_of(MOST.load(Relaxed), *SMALL.get_or_init(small))
+}
+
 /// No more than so many MiB of the card's memory are to be in use; none: what Windows gives the game. Counts at once.
 pub(crate) fn set_most(mib: Option<u64>) {
     let bytes = mib.unwrap_or(0) << 20;
@@ -45,9 +74,9 @@ pub(crate) fn beside() -> bool {
     BESIDE.load(Relaxed)
 }
 
-/// Whether the player has set one.
+/// Whether there is one: the player's, or a small Mac's.
 pub(crate) fn is_set() -> bool {
-    MOST.load(Relaxed) != 0
+    most() != 0
 }
 
 /// Other programs hold so many bytes of the card now.
@@ -64,7 +93,7 @@ pub(crate) fn others_hold(bytes: u64) {
 
 /// Of so many bytes that there are, those the game may have.
 pub(crate) fn of(bytes: u64) -> u64 {
-    match MOST.load(Relaxed) {
+    match most() {
         0 => bytes,
         most => bytes.min(ours(most, HELD.load(Relaxed))),
     }
@@ -149,6 +178,17 @@ mod tests {
         assert_eq!(left([4 * GIB, 10 * GIB]), 5 * GIB as i64);
         assert_eq!(left([4 * GIB, 4 * GIB]), -(FREE as i64));
         assert_eq!(left([GIB, 0]), -(GIB as i64));
+    }
+
+    /// A Mac with 16 or 18 GB says it has more for the card than it can do without; the larger ones are left as they are.
+    #[test]
+    fn a_small_mac_has_half_its_memory_for_the_card() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!([8, 16, 18].map(|all| for_a_small_mac(all * GIB)), [4, 8, 9].map(|card| Some(card * GIB)));
+        assert_eq!([24, 32, 36, 128].map(|all| for_a_small_mac(all * GIB)), [None; 4]);
+        // (Windows' count of the memory may be a little less than there is.)
+        assert_eq!(for_a_small_mac(16 * GIB - 1), Some(8 * GIB - 1));
+        assert_eq!([most_of(0, 8 * GIB), most_of(20 * GIB, 8 * GIB), most_of(6 * GIB, 0), most_of(0, 0)], [8 * GIB, 20 * GIB, 6 * GIB, 0], "what the player says counts");
     }
 
     /// A Mac's card has no memory of its own: what the game's own memory and other programs take is not there for the card either.

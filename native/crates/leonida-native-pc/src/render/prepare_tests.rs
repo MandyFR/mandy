@@ -190,6 +190,22 @@ fn on_a_mac_it_begins_with_what_was_measured_on_one() {
         // Another Mac has its own pace, and says it the next time; one that makes no sense is not taken.
         let said = |known| Speed::on_a_mac(known, threads).left(0.0, far(0)).unwrap().as_secs();
         assert_eq!((said(Some(60e-6)), said(Some(f64::NAN)), said(Some(0.0))), ((f64::from(work) * 60e-6) as u64, first, first));
+        // The same on a slower one, of which nothing is known: after two and a half minutes it goes by that Mac's own pace. (An M3 Air said 12 minutes, and went on
+        // saying about as many.)
+        for slower in [1.5, 2.0, 3.0] {
+            let (mut speed, whole) = (Speed::on_a_mac(None, threads), whole as f64 * slower);
+            speed.left(0.0, far(0));
+            let mut off = Vec::new();
+            for &(at, done) in &run[..run.len() - 1] {
+                let now = at as f64 * slower;
+                let left = speed.left(now, far(done)).unwrap().as_secs_f64();
+                if now > 150.0 {
+                    off.push((left - (whole - now)) / (whole - now).max(15.0));
+                }
+            }
+            let mean = off.iter().sum::<f64>() / off.len() as f64;
+            assert!(mean.abs() < 0.2, "{slower} times slower: {mean} {off:?}");
+        }
     }
 }
 

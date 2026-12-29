@@ -11,6 +11,7 @@
 #   MANDY_PROGRAM   the folder with leonida.exe and native/
 #   MANDY_CONSOLE   the console the game is told it runs on: series-s or series-x (else what the menu, F1, was told last, else series-s)
 #   MANDY_SCREEN    the main screen's size in its own pixels, as 3456x2234 (else macOS is asked; a first start alone goes by it)
+#   MANDY_MEMORY    the Mac's memory in bytes (else macOS is asked; a first start alone goes by it)
 #   WINE            CrossOver's Wine with D3DMetal in it (else target/wine-cx/bin/wine of this checkout)
 #   LEONIDA_*, WINE*, ROSETTA_*  anything of the game's or Wine's own: what the player says goes before what stands here
 # It ends with 2 and says what is missing, with 3 if Mandy is running already, else as the game ended.
@@ -91,6 +92,8 @@ if [ -n "$plays" ] && [ -n "$options" ] && [ ! -e "$options" ]; then
   # On a MacBook's own screen the size that fills it, as the menu recommends there (`suits_a_macs_own_screen` in leonida-game).
   screen="${MANDY_SCREEN:-$(osascript -l JavaScript -e 'ObjC.import("AppKit"); const s = $.NSScreen.screens.js[0], k = s.backingScaleFactor; s.frame.size.width * k + "x" + s.frame.size.height * k' 2>/dev/null)}"
   if [ -n "$picture" ] && [[ "$screen" =~ ^([0-9]{4,5})x([0-9]{3,5})$ ]] && [ "${BASH_REMATCH[1]}" -ge 2304 ] && [ $((BASH_REMATCH[1] * 10)) -le $((BASH_REMATCH[2] * 16)) ]; then size=2304x1440; fi
+  # A Mac with no more than 18 GB has little for the card (`limit.rs`): a smaller picture takes less of it.
+  if [ -n "$picture" ] && [ "${MANDY_MEMORY:-$(sysctl -n hw.memsize 2>/dev/null || echo 99999999999)}" -le 19327352832 ]; then case $size in 2304x1440) size=1728x1080;; *) size=1920x1080;; esac; fi
   picture="resolution = $size\n$picture"
   mkdir -p "$(dirname "$options")" && printf "; What a first start on a Mac begins with. The menu (F1) changes it.\n[picture]\n$picture" > "$options"
 fi

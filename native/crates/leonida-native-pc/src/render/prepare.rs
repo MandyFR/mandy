@@ -739,6 +739,7 @@ struct Speed {
     /// On a Mac: the seconds for a unit to begin with, and what was done when, lately.
     mac: Option<f64>,
     seen: VecDeque<(f64, u32)>,
+    first: Option<f64>,
     /// When it began, and how much of the time was over when that was asked last.
     began: Option<f64>,
     share: u32,
@@ -751,7 +752,7 @@ impl Speed {
 
     /// On a Mac the first are the largest, and they count once they are done: what goes by the last seconds has it wrong by twice as much and more. So it
     /// begins with what a start before took there, else with what an M4 Max does (a quarter of a millisecond of a thread for each of [`Pipelines::work`]),
-    /// and goes over to what this one does in two minutes.
+    /// and goes over to what this one does within some minutes.
     fn on_a_mac(known: Option<f64>, threads: u32) -> Speed {
         const OF_A_THREAD: f64 = 0.25e-3;
         let known = known.filter(|secs| (1e-7..1.0).contains(secs));
@@ -777,14 +778,18 @@ impl Speed {
         if let Some(each) = self.mac {
             const GOES_OVER: f64 = 120.0;
             const BACK: f64 = 60.0;
+            let over = secs - *self.first.get_or_insert(secs);
             if self.seen.back().is_none_or(|(then, _)| secs - then >= 1.0) {
                 self.seen.push_back((secs, done));
             }
-            while self.seen.get(1).is_some_and(|(then, _)| secs - then >= BACK) {
+            // (The half of the time so far: a minute says little where the large ones come first.)
+            while self.seen.get(1).is_some_and(|(then, _)| secs - then >= BACK.max(over / 2.0)) {
                 self.seen.pop_front();
             }
             let &(then, was) = self.seen.front()?;
-            let speed = (f64::from(done.saturating_sub(was)) + GOES_OVER / each) / (secs - then + GOES_OVER);
+            // What it began with counts less and less.
+            let begun = GOES_OVER * GOES_OVER / (GOES_OVER + over);
+            let speed = (f64::from(done.saturating_sub(was)) + begun / each) / (secs - then + begun);
             return Duration::try_from_secs_f64(f64::from(work - done) / speed).ok();
         }
         let pace = self.goes.get_or_insert_with(|| Pace::new(self.known, f64::from(work), secs));
