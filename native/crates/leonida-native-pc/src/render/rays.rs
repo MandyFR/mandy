@@ -483,6 +483,7 @@ pub(super) fn own_buffer(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Reso
     unsafe { device.CreateCommittedResource3(&properties, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, None, &mut made) }
         .map_err(err("a buffer for builds"))?;
     let made = made.ok_or("no buffer for builds")?;
+    super::ours::counted(super::ours::Kind::Rays, &made, bytes);
     // SAFETY: a name for whoever looks at a capture.
     let _ = unsafe { made.SetName(w!("the builds' bench")) };
     Ok(made)
@@ -512,7 +513,7 @@ impl Rays {
                 };
                 let made = device.CreateComputePipelineState::<ID3D12PipelineState>(&desc);
                 std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
-                made.map_err(err("a program for builds"))
+                made.inspect(super::ours::pipeline).map_err(err("a program for builds"))
             };
             (queue, signature.clone(), [make(CODE[0])?, make(CODE[1])?, make(CODE[2])?, make(CODE[3])?])
         };
@@ -1045,7 +1046,7 @@ fn structure_buffer(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Resource,
     // SAFETY: a plain creation.
     unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, None, &mut made) }
         .map_err(err("a buffer for a structure"))?;
-    made.ok_or_else(|| "no buffer for a structure".to_owned())
+    made.inspect(|made| super::ours::counted(super::ours::Kind::Rays, made, bytes)).ok_or_else(|| "no buffer for a structure".to_owned())
 }
 
 /// Builds a structure without instances, and waits for it: its address, and its memory where that is its own (`apart`).
@@ -1063,6 +1064,7 @@ fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue,
     unsafe {
         let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err("an allocator"))?;
         let list: ID3D12GraphicsCommandList7 = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).map_err(err("a list"))?;
+        super::ours::recording(&allocator, &list);
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
             DestAccelerationStructureData: at,
             Inputs: of,

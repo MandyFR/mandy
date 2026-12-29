@@ -240,6 +240,7 @@ pub(super) fn begin(device: &ID3D12Device, programs: &Programs) -> Result<(), St
     };
     // SAFETY: a plain creation.
     let views = unsafe { device.CreateDescriptorHeap(&desc) }.map_err(err("views for a frame's list"))?;
+    super::ours::views(device, &views);
     let buffer = |bytes, kind| sheet::buffer(device, bytes, kind);
     let range = RANGE * u64::from(MEASURED);
     let new = Listing {

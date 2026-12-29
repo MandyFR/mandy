@@ -39,6 +39,7 @@ impl Mark {
             seen.cast::<u64>().write_volatile(0);
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
             let list: ID3D12GraphicsCommandList7 = device.CreateCommandList::<_, _, ID3D12GraphicsCommandList>(0, kind, &allocator, None)?.cast()?;
+            super::ours::recording(&allocator, &list);
             crash::all_done(&list);
             list.CopyBufferRegion(&to, 0, &from, 0, size_of::<u64>() as u64);
             list.Close()?;

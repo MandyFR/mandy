@@ -34,6 +34,7 @@ use super::decode::{self, BufferView, Form, Why};
 use super::fast::Map;
 use super::files::{self, FileTexture, Files, For, Seen, Shows};
 use super::fresh::{Behind, Of};
+use super::ours::{self, Kind};
 use super::places::Places;
 use super::records::{self, SHAPES, Says, Shapes, Words};
 use super::resources::{self, Hears, Name, What};
@@ -140,10 +141,14 @@ impl Mapped {
                 device.CreateCommittedResource(&heap.Properties, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r)
             } else {
                 // (The buffer keeps its heap.)
-                device.CreatePlacedResource(&cvv::heap(device, &heap)?, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r)
+                device.CreatePlacedResource(&cvv::heap(device, &heap, Kind::Tables)?, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r)
             }
             .map_err(err("a mapped buffer"))?;
             let resource = r.ok_or("no buffer")?;
+            // (`cvv::heap` counts its own.)
+            if cvv::by_windows(device) {
+                ours::counted(Kind::Tables, &resource, bytes);
+            }
             let mut cpu = std::ptr::null_mut();
             resource.Map(0, None, Some(&mut cpu)).map_err(err("its mapping"))?;
             Ok(Mapped { va: resource.GetGPUVirtualAddress(), cpu: cpu as usize, resource, bytes, short: 0 })
@@ -185,6 +190,7 @@ impl Heap {
             let heap: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: count, Flags: flags, NodeMask: 0 })
                 .map_err(err("a descriptor heap"))?;
+            ours::views(device, &heap);
             let gpu = if seen { heap.GetGPUDescriptorHandleForHeapStart().ptr } else { 0 };
             Ok(Heap { cpu: heap.GetCPUDescriptorHandleForHeapStart().ptr, gpu, step: device.GetDescriptorHandleIncrementSize(kind) as usize, heap })
         }

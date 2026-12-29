@@ -2078,17 +2078,12 @@ impl Files {
                 self.books().store.host.skip();
                 continue;
             };
-            let mut make_room = || {
-                if self.card.snapshot_make_room() {
-                    return true;
-                }
+            // (It goes without the books.)
+            let mut drop_old = || {
                 let old = self.books().store.host.evict_one();
-                let some = old.is_some();
-                drop(old);
-                self.card.snapshot_make_room();
-                some
+                old.is_some()
             };
-            match self.card.capture_snapshot(&tex, &layout, &mut make_room) {
+            match self.card.capture_snapshot(&tex, &layout, &mut drop_old) {
                 Ok(snap) => {
                     self.counts.capturing.fetch_add(1, Relaxed);
                     let pending = self.counts.capture_bytes.fetch_add(held, Relaxed) + held;

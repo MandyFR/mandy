@@ -574,12 +574,19 @@ fn hags_check(title: &'static str, mode: Option<u32>) -> Check {
 }
 
 /// Resizable BAR for this card (`rebar.rs`); no row for a card that never had it. Off is told, not counted as something to
-/// fix: only the PC's own firmware turns it on, and not every motherboard can.
-fn check_rebar(state: Option<rebar::State>) -> Option<Check> {
+/// fix: only the PC's own firmware turns it on, and not every motherboard can. But an Arc card is made for it: one of a
+/// player's had 2 frames a second without, where another of its model had 20. There it is a warning.
+fn check_rebar(vendor: u32, state: Option<rebar::State>) -> Option<Check> {
     let title = "Resizable BAR";
     Some(match state? {
         rebar::State::On => Check::new("rebar", title, Status::Ok, "On."),
         rebar::State::Unknown => Check::new("rebar", title, Status::Info, "Could not be read."),
+        rebar::State::Off if vendor == 0x8086 => Check::new(
+            "rebar",
+            title,
+            Status::Warn,
+            "Off, and Arc cards need it: without it the game can run at a few frames a second. Turn on “Above 4G Decoding” and “Re-Size BAR Support” in the PC's BIOS.",
+        ),
         rebar::State::Off => Check::new(
             "rebar",
             title,
@@ -1097,7 +1104,7 @@ pub fn run_checks(config: &Config, root: &Path, _base: &Path, console: &str, tex
     }
     checks.extend(check_gpu_preference(&facts, exe));
     checks.extend(check_hags(&facts));
-    checks.extend(check_rebar(rebar::state(facts.vendor, facts.device, facts.vram_gb, crate::hardware::windows_build())));
+    checks.extend(check_rebar(facts.vendor, rebar::state(facts.vendor, facts.device, facts.vram_gb, crate::hardware::windows_build())));
     checks.push(check_game_files(&config.paths.game_dir, &config.launch.advanced));
     checks.push(check_controllers(&procs));
     checks.extend(check_overlays(&procs));
@@ -1160,7 +1167,7 @@ pub fn run_checks(config: &Config, _root: &Path, base: &Path, console: &str, tex
     checks.extend(check_linux_gpupref(&facts));
     if let Some((vendor, device, _)) = crate::hardware::detect().ids() {
         // (No version of Windows to ask for: Proton shows the game an older one, whatever the card can do.)
-        checks.extend(check_rebar(rebar::state(vendor, device, facts.vram_gb, None)));
+        checks.extend(check_rebar(vendor, rebar::state(vendor, device, facts.vram_gb, None)));
     }
     checks.push(check_game_files(&config.paths.game_dir, &config.launch.advanced));
     checks.push(check_linux_controllers(&procs));
@@ -2434,13 +2441,18 @@ mod tests {
     #[test]
     fn resizable_bar_is_told_and_accuses_nobody() {
         use rebar::State;
-        assert!(check_rebar(None).is_none());
-        let row = |state| check_rebar(Some(state)).unwrap();
+        assert!(check_rebar(0x10de, None).is_none() && check_rebar(0x8086, None).is_none());
+        let row = |state| check_rebar(0x10de, Some(state)).unwrap();
         assert_eq!(row(State::On).status, Status::Ok);
         for (state, says) in [(State::Off, "Off. It is turned on in the PC's BIOS"), (State::OldWindows, "On, but"), (State::Unknown, "Could not")] {
             let row = row(state);
             assert!(row.status == Status::Info && row.fix.is_none() && row.detail.starts_with(says), "{row:?}");
         }
+        // An Arc card needs it: only there it is a warning, and only when it is off.
+        let arc = |state| check_rebar(0x8086, Some(state)).unwrap();
+        let off = arc(State::Off);
+        assert!(off.status == Status::Warn && off.fix.is_none() && off.detail.starts_with("Off, and Arc cards need it"), "{off:?}");
+        assert!(arc(State::On).status == Status::Ok && arc(State::Unknown).status == Status::Info);
     }
 
     /// The 24 models and no other, with an old microcode that was read; told, never as something to fix from here.

@@ -63,6 +63,7 @@ fn goes_to_sleep(gpu: &Gpu, textures: &Textures, object: usize, t: &Arc<Tex>) ->
 fn an_old_picture_sleeps_beside_the_card_and_comes_back_whole() {
     // (Alone, for it asks how much of the card this process has.)
     let Some(gpu) = Gpu::alone() else { return };
+    let books = crate::render::ours::tests::own_books();
     let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
     let space = Arc::new(Space::new(&gpu.device).expect("space"));
     let tables = Arc::new(Mapped::new(&gpu.device, TABLES + 65536).expect("tables"));
@@ -103,7 +104,10 @@ fn an_old_picture_sleeps_beside_the_card_and_comes_back_whole() {
     assert!(textures.get(object).is_none() && textures.bytes_there() == there - t.bytes && *stood.lock().unwrap() == 1);
     assert_eq!(v.shown(300), name(beside.id));
     assert!(read(&gpu, &beside) == texels, "whoever reads it finds the same");
+    assert_eq!(books.of(crate::render::ours::Kind::Asleep), [1, t.bytes, 0], "the log's line of what lies beside the card has it");
     (0..8).for_each(|_| textures.frame());
+    let drawn = || books.of(crate::render::ours::Kind::Drawn)[1];
+    assert_eq!(drawn(), textures.bytes_there(), "the line of what is on the card is without it");
     let [after, _] = on_the_card(&gpu);
     assert!(before - after >= t.bytes / 2, "{} MiB before and {} after: it is still on the card", before >> 20, after >> 20);
     assert!(textures.line().contains("; 1 old pictures with ") && textures.line().contains(" left a full card, 0 came back"), "{}", textures.line());
@@ -111,6 +115,7 @@ fn an_old_picture_sleeps_beside_the_card_and_comes_back_whole() {
     // Somebody writes it: it is the same one, with what was in it.
     let back = textures.of(object, &shape).expect("it is back");
     assert!(Arc::ptr_eq(&back, &t) && textures.bytes_there() == there);
+    assert_eq!(drawn(), there, "and has it again");
     assert_eq!(v.shown(300), name(t.id));
     assert!(read(&gpu, &back) == texels, "nothing of it is lost");
     assert!(textures.line().contains(" left a full card, 1 came back"));

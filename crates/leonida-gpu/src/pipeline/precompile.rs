@@ -110,19 +110,21 @@ const NAMING_SOURCES: [&[u8]; 3] = [include_bytes!("host.rs"), include_bytes!("s
 /// names the blobs otherwise, its translation unchanged, makes the first start go over the list again before the
 /// title (Mandy's marks followed the translation and the driver alone).
 ///
-/// Another where the static samplers have their places under Wine (NVIDIA), and where the mesh pipelines are drawn
-/// without conservative rasterization (`super::plain_raster`): the names hold both there. To be asked with the device made.
+/// Another where the static samplers have their places under Wine (NVIDIA), where the mesh pipelines are drawn without
+/// conservative rasterization (`super::plain_raster`), and where the shaders' anisotropic samplers filter at 16 to 1
+/// (`crate::sampler::aniso_16_in_shaders`): the names hold these there. To be asked with the device made.
 pub fn naming() -> String {
-    naming_with(sources(), super::samplers::claimed(), super::plain_raster::on())
+    naming_with(sources(), super::samplers::claimed(), super::plain_raster::on(), crate::sampler::aniso_16_in_shaders().then(super::samplers::mark))
 }
 
-fn naming_with(sources: &str, places_under_wine: bool, plain_raster: bool) -> String {
+fn naming_with(sources: &str, places_under_wine: bool, plain_raster: bool, aniso_16: Option<Vec<u8>>) -> String {
     let places: Option<&[u8]> = places_under_wine.then_some(b"static samplers' places under Wine");
     let raster: Option<&[u8]> = plain_raster.then_some(b"mesh pipelines without conservative rasterization");
-    if places.is_none() && raster.is_none() {
+    let aniso = aniso_16.map(|mark| [b"static samplers at 16 to 1 but in compute", &mark[..]].concat());
+    if places.is_none() && raster.is_none() && aniso.is_none() {
         return sources.to_owned();
     }
-    naming_of([Some(sources.as_bytes()), places, raster].into_iter().flatten())
+    naming_of([Some(sources.as_bytes()), places, raster, aniso.as_deref()].into_iter().flatten())
 }
 
 /// The hash of [`NAMING_SOURCES`], or the one it is taken for ([`AS_BEFORE`]).
@@ -131,11 +133,11 @@ fn sources() -> &'static str {
     SOURCES.get_or_init(|| as_before(naming_of(NAMING_SOURCES.iter().copied())))
 }
 
-/// The hash of [`NAMING_SOURCES`] with the static samplers' places under Wine, and the one of 2.2.1 it is taken for: but
-/// for what [`naming`] says of those places, both name every blob alike, and nobody's list is to be gone over again. A
-/// later change of one of the files gives a hash that is not here, and `the_naming_files_hash_is_settled` fails until
-/// somebody says whether the names changed with it.
-const AS_BEFORE: (&str, &str) = ("c5b72f494426", "1a95a0b46c99");
+/// The hash of [`NAMING_SOURCES`] with the static samplers' places under Wine and the shaders' anisotropic ones at 16 to
+/// 1, and the one of 2.2.1 it is taken for: but for what [`naming`] says of these two, both name every blob alike, and
+/// nobody's list is to be gone over again. A later change of one of the files gives a hash that is not here, and
+/// `the_naming_files_hash_is_settled` fails until somebody says whether the names changed with it.
+const AS_BEFORE: (&str, &str) = ("55a1619acb89", "1a95a0b46c99");
 
 fn as_before(hash: String) -> String {
     if hash == AS_BEFORE.0 { AS_BEFORE.1.to_owned() } else { hash }
@@ -365,20 +367,27 @@ mod tests {
         );
     }
 
-    /// What 2.2.1 made stays made but where the static samplers have their places under Wine, whose list is gone over
-    /// again once; sources changed since have a hash of their own.
+    /// With none of what [`naming`] adds, what 2.2.1 made stays made. Each of the three is another naming, whose list is
+    /// gone over again once (the samplers at 16 to 1 by default); sources changed since have a hash of their own.
     #[test]
-    fn only_places_under_wine_are_another_naming_than_2_2_1s() {
+    fn each_thing_the_names_hold_is_another_naming_than_2_2_1s() {
         let now = as_before(AS_BEFORE.0.to_owned());
-        assert_eq!(naming_with(&now, false, false), "1a95a0b46c99");
-        let places = naming_with(&now, true, false);
+        assert_eq!(naming_with(&now, false, false, None), "1a95a0b46c99");
+        let places = naming_with(&now, true, false, None);
         assert_ne!(places, "1a95a0b46c99");
-        assert_eq!((places.len(), &places), (12, &naming_with(&now, true, false)));
+        assert_eq!((places.len(), &places), (12, &naming_with(&now, true, false, None)));
         let later = as_before("0123456789ab".to_owned());
-        assert_eq!(naming_with(&later, false, false), "0123456789ab");
-        assert_ne!(naming_with(&later, true, false), places);
+        assert_eq!(naming_with(&later, false, false, None), "0123456789ab");
+        assert_ne!(naming_with(&later, true, false, None), places);
         // The mesh pipelines of an RX 7000 have names of their own too.
-        let raster = naming_with(&now, false, true);
-        assert!(raster.len() == 12 && raster != places && raster != "1a95a0b46c99" && raster != naming_with(&now, true, true));
+        let raster = naming_with(&now, false, true, None);
+        assert!(raster.len() == 12 && raster != places && raster != "1a95a0b46c99" && raster != naming_with(&now, true, true, None));
+        // So have those that read through the shaders' anisotropic samplers at 16 to 1.
+        let aniso = [(false, false), (true, false), (false, true), (true, true)].map(|(places, raster)| naming_with(&now, places, raster, Some(b"a mark".to_vec())));
+        for (i, name) in aniso.iter().enumerate() {
+            assert!(name.len() == 12 && ![&*now, &places, &raster].contains(&&**name) && !aniso[..i].contains(name), "{i}: {name}");
+        }
+        // With other samplers or one program more it is another again (`super::samplers::mark`).
+        assert_ne!(aniso[0], naming_with(&now, false, false, Some(b"another".to_vec())));
     }
 }

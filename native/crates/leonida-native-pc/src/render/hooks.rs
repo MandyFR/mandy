@@ -36,6 +36,7 @@ use super::submit::Submission;
 use super::tokens::{Kept, Left};
 use super::turns::{Card, Turns};
 use super::views::TITLE;
+use super::written;
 use crate::title::get;
 
 /// What we keep for a context of the engine's, for good.
@@ -82,7 +83,7 @@ pub(super) struct Report {
 }
 
 impl Report {
-    pub(super) const PARTS: usize = 34;
+    pub(super) const PARTS: usize = 35;
 
     /// The parts for this frame. `begins`: the lines are due again; what is left of the last ones comes before them then.
     pub(super) fn parts(&self, begins: bool, spread: bool) -> impl Iterator<Item = usize> + use<> {
@@ -159,6 +160,11 @@ pub(super) fn drawn() -> Option<[u64; 3]> {
 /// Bytes of the engine's own textures, and of the title's memory on the card.
 pub(super) fn kept() -> Option<[u64; 2]> {
     STATE.get().map(|s| s.r.bytes_kept())
+}
+
+/// Bytes nobody has of the heaps for buffers on the card.
+pub(super) fn free_for_buffers() -> Option<u64> {
+    STATE.get().map(|s| s.r.space.free_on_card())
 }
 
 /// Rays are traced through structures of ours.
@@ -953,9 +959,15 @@ extern "system" fn created(object: usize, init: *const Init) -> u64 {
     result
 }
 
+/// The engine's unlock takes the lock alone. Ours is told as well where it was called from, and what its caller has in rbx (`written.rs`).
+#[unsafe(naked)]
 extern "system" fn unlocked(lock: usize) -> u64 {
-    // SAFETY: the engine's lock, still open.
-    listening("an unlock", |s| unsafe { s.buffers.unlocked(lock) });
+    core::arch::naked_asm!("mov rdx, [rsp]", "mov r8, rbx", "jmp {to}", to = sym unlocked_from)
+}
+
+extern "system" fn unlocked_from(lock: usize, back: usize, rbx: usize) -> u64 {
+    // SAFETY: the engine's lock, still open; the title lies where it is.
+    listening("an unlock", |s| unsafe { s.buffers.unlocked(lock, written::bytes(s.base, back, rbx)) });
     original!(O_UNLOCK, fn(usize) -> u64, lock)
 }
 
@@ -1158,6 +1170,7 @@ impl State {
             29 => clock::running().filter(|_| clock::wanted() > 0).into_iter().for_each(|clock| ours(clock.line())),
             30 => self.say_unsaid(),
             31 => super::strangers::watch(),
+            33 => super::ours::lines().into_iter().for_each(ours),
             // (Libraries of drivers and overlays load long after the start.)
             32 => {
                 if let Some(who) = leonida_native_loader::take_back_the_reports() {

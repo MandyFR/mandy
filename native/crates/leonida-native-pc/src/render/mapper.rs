@@ -268,6 +268,7 @@ impl Mapper {
             };
             // SAFETY: a plain creation.
             unsafe { device.CreateHeap(&desc, &mut noughts) }.map_err(err("a tile of noughts"))?;
+            noughts.iter().for_each(|heap| super::ours::counted(super::ours::Kind::Heaps, heap, desc.SizeInBytes));
         }
         let made = Arc::new(Mapper {
             queue,

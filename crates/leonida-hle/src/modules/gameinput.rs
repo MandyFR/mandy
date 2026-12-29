@@ -32,6 +32,7 @@ pub(crate) use feedback::set_feedback_strength;
 use feedback::Feedback;
 
 mod awake;
+mod both;
 pub mod mouse;
 mod drop_pause;
 #[cfg(any(windows, test))]
@@ -695,33 +696,10 @@ static HOST_OTHER_PAD: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-struct PadActivity([AtomicU64; PADS]);
-
-impl PadActivity {
-    const fn new() -> Self { Self([const { AtomicU64::new(0) }; PADS]) }
-
-    fn observe(&self, slot: usize, pad: &PadState, now: u64) {
-        if pad.pressed() {
-            self.0[slot].store(now.saturating_add(300_000), Ordering::Relaxed);
-        }
-    }
-
-    fn gone(&self, slot: usize) { self.0[slot].store(0, Ordering::Relaxed); }
-
-    fn maps_keys(&self, mode: mouse::ControlsMode, now: u64) -> bool {
-        match mode {
-            mouse::ControlsMode::Auto => !self.0.iter().any(|until| now < until.load(Ordering::Relaxed)),
-            mouse::ControlsMode::Mnk => true,
-            // The gamepad only: no key is a pad's button, before the first press of a pad either.
-            mouse::ControlsMode::Pad => false,
-        }
-    }
-}
-
-static ACTIVITY: PadActivity = PadActivity::new();
-
+/// Whether the keys and the mouse press the pad's buttons: with a pad in use beside them too, a hand on each (the weapon
+/// wheel held with the one and gone through with the other). Not with the gamepad only.
 fn maps_keys() -> bool {
-    ACTIVITY.maps_keys(mouse::controls_mode(), now())
+    mouse::controls_mode() != mouse::ControlsMode::Pad
 }
 
 /// The keys the title gets of those held: none with the gamepad only (`mouse::pad_only`). Ours have had theirs by then.
@@ -729,30 +707,6 @@ fn for_title(keys: Vec<KeyState>) -> Vec<KeyState> {
     if mouse::pad_only() { Vec::new() } else { keys }
 }
 
-#[cfg(test)]
-#[test]
-fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_another_pad() {
-    use mouse::ControlsMode::{Auto, Mnk, Pad};
-    let activity = PadActivity::new();
-    let pressed = PadState { buttons: A, ..Default::default() };
-    activity.observe(0, &PadState { left_x: 0.1, ..Default::default() }, 10);
-    assert!(activity.maps_keys(Auto, 10));
-    activity.observe(0, &pressed, 100);
-    assert!(!activity.maps_keys(Auto, 101));
-    assert!(activity.maps_keys(Mnk, 101));
-    // Polling a held, unchanged packet renews its priority.
-    activity.observe(0, &pressed, 290_100);
-    activity.observe(1, &pressed, 300_000);
-    activity.gone(0);
-    assert!(!activity.maps_keys(Auto, 599_999));
-    assert!(activity.maps_keys(Auto, 600_000));
-    activity.observe(1, &pressed, 610_000);
-    activity.gone(1);
-    assert!(activity.maps_keys(Auto, 610_001));
-    // The gamepad only: no key plays, whether a pad was ever pressed or not.
-    assert!(!PadActivity::new().maps_keys(Pad, 10));
-    assert!(!activity.maps_keys(Pad, 610_001));
-}
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
 static HOST_PACKETS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
@@ -797,7 +751,6 @@ impl Packets {
             );
             self.down[slot] = down;
         }
-        ACTIVITY.observe(slot, pad, now());
         if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
             tracing::debug!(slot, "input: first activity on a host pad");
@@ -806,7 +759,7 @@ impl Packets {
 
     /// `slot` was found empty: the next pad there starts a count of its own.
     fn gone(&mut self, slot: usize) {
-        if self.packet[slot].take().is_some() { ACTIVITY.gone(slot); }
+        self.packet[slot] = None;
     }
 }
 
@@ -932,17 +885,27 @@ fn a_step_of_ours_gives_way_to_the_players() {
 }
 
 /// A pad with the keyboard's stand-in state on top: its buttons added, and
-/// a trigger or stick the keys drive taking the keys' value while held.
+/// a trigger the keys drive taking the keys' value while held, and each stick
+/// the one pushed further, the pad's own or that of the keys and the mouse.
+/// Unless the player chose the keyboard, the pad's goes first as soon as it is
+/// pushed: programs that make a mouse or keys of a stick move with it.
 fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     let or = |pad: f32, key: f32| if key != 0.0 { key } else { pad };
+    let first = if mouse::controls_mode() == mouse::ControlsMode::Mnk { f32::INFINITY } else { both::PUSHED };
+    let further = |pad: (f32, f32), keys: (f32, f32)| {
+        let pushed = pad.0.hypot(pad.1);
+        if pushed > first || pushed > keys.0.hypot(keys.1) { pad } else { keys }
+    };
+    let (left_x, left_y) = further((pad.left_x, pad.left_y), (keys.left_x, keys.left_y));
+    let (right_x, right_y) = further((pad.right_x, pad.right_y), (keys.right_x, keys.right_y));
     PadState {
         buttons: pad.buttons | keys.buttons,
         left_trigger: or(pad.left_trigger, keys.left_trigger),
         right_trigger: or(pad.right_trigger, keys.right_trigger),
-        left_x: or(pad.left_x, keys.left_x),
-        left_y: or(pad.left_y, keys.left_y),
-        right_x: or(pad.right_x, keys.right_x),
-        right_y: or(pad.right_y, keys.right_y),
+        left_x,
+        left_y,
+        right_x,
+        right_y,
     }
 }
 
@@ -1543,6 +1506,7 @@ struct Slot {
 
 struct State {
     mapped: bool,
+    both: both::Both,
     grace: grace::Grace,
     drop_pause: drop_pause::DropPause,
     takeover: takeover::Takeover,
@@ -1670,6 +1634,7 @@ impl Hub {
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
+                both: Default::default(),
                 grace: grace::Grace::new(grace::from_env()),
                 drop_pause: Default::default(),
                 takeover: Default::default(),
@@ -1898,13 +1863,19 @@ impl State {
         let any_pad = pads.iter().any(Option::is_some);
         let mapped = !blocked && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
-            // Relative mouse packets received during the other device's turn
-            // must not all become one turn of the camera on hand-off.
+            // Relative mouse packets received while the mouse was not the title's
+            // must not all become one turn of the camera when it is again.
             mouse::discard_motion();
         }
         #[cfg(windows)]
         mouse::look_for_a_closed_menu();
-        let typed = if mapped { fallback(&keys) } else { PadState::default() };
+        // (Only by itself: who chose the mouse and keyboard has every key counted.)
+        let echoes = mapped && mouse::controls_mode() == mouse::ControlsMode::Auto;
+        let typed = match mapped {
+            true if echoes => fallback(&self.both.poll(&pads, &keys, now)),
+            true => fallback(&keys),
+            false => PadState::default(),
+        };
         let capture = mapped && mouse::mouse_captured();
         let ramped = mapped && mouse::gas_ramped();
         // A pad connecting beside the stand-in goes on its device: the
@@ -3290,6 +3261,65 @@ mod trainer_chord_tests {
         assert_ne!(menu_poll_state(&[None; PADS], &held()).0 & crate::settings::TOGGLE, 0);
     }
 
+    /// The weapon wheel held on the one device and gone through with the other: the title's pad has both, poll after poll.
+    #[test]
+    fn a_pad_and_the_keyboard_and_mouse_play_at_the_same_time() {
+        use mouse::ControlsMode::{Auto, Mnk, Pad};
+        let _mouse = mouse::tests::MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tab = || vec![KeyState { scan_code: 0, code_point: 0, virtual_key: 0x09, dead_key: false }];
+        let lb = PadState { buttons: LEFT_SHOULDER, right_x: 0.05, ..Default::default() };
+        let other = PadState { buttons: X, right_x: -0.8, ..Default::default() };
+        let given = |mode, pad: PadState, keys: Vec<KeyState>, dx: i32| {
+            mouse::MODE_IN_TEST.set(Some(mode));
+            let hub = Hub::with_trainer(Box::new(Pads(Arc::new([AtomicU64::new(GONE), AtomicU64::new(GONE)]))), trainer);
+            let mut state = hub.state();
+            // The key first, as a hand has it; then the pad, held, and the mouse that goes on.
+            state.poll_at(&hub.devices, [Some(PadState::default()), None, None, None], keys.clone(), false, Instant::now());
+            for _ in 0..4 {
+                mouse::tests::push(dx, 0);
+                state.poll_at(&hub.devices, [Some(pad), None, None, None], keys.clone(), false, Instant::now());
+            }
+            let Some(&Value::Pad(read)) = state.slots[0].history.back().map(|r| &r.value) else { panic!("no reading of the pad") };
+            // (All let go at the end: the wheel would stay open for what comes after, and the mouse go on.)
+            mouse::tests::rest();
+            state.poll_at(&hub.devices, [Some(PadState::default()), None, None, None], Vec::new(), false, Instant::now());
+            mouse::MODE_IN_TEST.set(None);
+            read
+        };
+        // A key that comes with a button is the button's, but not for who chose the keyboard.
+        let with_a_button = |mode| {
+            mouse::MODE_IN_TEST.set(Some(mode));
+            let hub = Hub::with_trainer(Box::new(Pads(Arc::new([AtomicU64::new(GONE), AtomicU64::new(GONE)]))), trainer);
+            let mut state = hub.state();
+            let mut buttons = 0;
+            // (Let go at the end: the wheel would stay open for what comes after.)
+            for keys in [tab(), tab(), Vec::new()] {
+                state.poll_at(&hub.devices, [Some(PadState { buttons: X, ..Default::default() }), None, None, None], keys, false, Instant::now());
+                match state.slots[0].history.back().map(|r| &r.value) {
+                    Some(Value::Pad(pad)) => buttons |= pad.buttons,
+                    _ => panic!("no reading of the pad"),
+                }
+            }
+            mouse::MODE_IN_TEST.set(None);
+            buttons
+        };
+        assert_eq!((with_a_button(Auto), with_a_button(Mnk)), (X, LEFT_SHOULDER | X));
+        for mode in [Auto, Mnk] {
+            // LB of the pad, the mouse to the right: past the stick's dead zone, where the pad's own rests.
+            let wheel = given(mode, lb, Vec::new(), 40);
+            assert!(wheel.buttons == LEFT_SHOULDER && wheel.right_x > 0.24, "{wheel:?}");
+            // The wheel's key, and a button and the stick of the pad.
+            let wheel = given(mode, other, tab(), 0);
+            assert_eq!((wheel.buttons, wheel.right_x), (LEFT_SHOULDER | X, -0.8));
+            // A knock of the mouse does not take a stick that is pushed.
+            assert_eq!(given(mode, other, Vec::new(), 1).right_x, -0.8);
+            // One pushed a little stays the pad's against a fast mouse, but for who chose the mouse.
+            let little = given(mode, PadState { right_x: -0.4, ..Default::default() }, Vec::new(), 400).right_x;
+            assert_eq!(little == -0.4, mode == Auto, "{little} with the keyboard chosen: {}", mode == Mnk);
+        }
+        assert_eq!(given(Pad, lb, tab(), 40), lb, "the gamepad only");
+    }
+
     /// The real switch: off while the settings menu (F1) is open, whatever the trainer says.
     #[test]
     fn the_trainer_takes_no_chord_while_f1_is_open() {
@@ -3490,7 +3520,6 @@ mod host {
 
     fn ps_slot(slot: usize, id: u64) {
         if PS_SLOT_IDS[slot].load(Ordering::Relaxed) != id {
-            ACTIVITY.gone(slot);
             PS_SLOT_IDS[slot].store(id, Ordering::Relaxed);
         }
     }
@@ -3558,7 +3587,6 @@ mod host {
                 .count();
             if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
                 ps_slot(slot, ps_id);
-                ACTIVITY.observe(slot, &ps_pad, now());
                 return Some(ps_pad);
             }
             ps_slot(slot, u64::MAX);

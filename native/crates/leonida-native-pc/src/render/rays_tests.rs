@@ -9,6 +9,17 @@ fn rays() -> Option<(Gpu, Rays)> {
     Some((gpu, rays))
 }
 
+/// What builds work in, and a structure apart from the others, are in the log's line of what is on the card.
+#[test]
+fn buffers_for_builds_are_counted() {
+    let Some(gpu) = Gpu::get() else { return };
+    let books = crate::render::ours::tests::own_books();
+    let both = [own_buffer(&gpu.device, 100_000).unwrap(), structure_buffer(&gpu.device, 70_000).unwrap()];
+    assert_eq!(books.of(crate::render::ours::Kind::Rays), [2, 4 << 16, 0]);
+    drop(both);
+    assert_eq!(books.of(crate::render::ours::Kind::Rays), [0; 3]);
+}
+
 #[test]
 fn nothing_of_the_engines_can_lie_at_a_structures_number() {
     let Some((gpu, r)) = rays() else { return };

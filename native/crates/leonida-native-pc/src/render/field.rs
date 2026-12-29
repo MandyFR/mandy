@@ -133,6 +133,9 @@ impl Field {
                 device.CreateReservedResource(&desc, state, None, &mut resource).map_err(err("a field's addresses"))?;
             }
             let resource = resource.ok_or("no addresses for a field")?;
+            if whole {
+                super::ours::counted(super::ours::Kind::Rays, &resource, span);
+            }
             // (For whoever looks at a capture.)
             let _ = resource.SetName(if structures { w!("structures for rays") } else { w!("beside the structures") });
             let books = Books {
@@ -197,6 +200,7 @@ impl Field {
             // SAFETY: a plain creation.
             unsafe { self.device.CreateHeap(&desc, &mut heap) }.map_err(err("a field's memory"))?;
             let heap = heap.ok_or("no memory for a field")?;
+            super::ours::counted(super::ours::Kind::Rays, &heap, BLOCK);
             // SAFETY: a live heap. (Named for the record of where the card was when it stopped.)
             let _ = unsafe { heap.SetName(w!("a block of a field")) };
             card::stays(&self.device, &heap, true);
@@ -292,12 +296,14 @@ mod tests {
     #[test]
     fn pieces_have_memory_and_are_dealt_out_again_later() {
         let Some(gpu) = Gpu::get() else { return };
+        let books = crate::render::ours::tests::own_books();
         let f = Field::new(&gpu.device, &Mapper::new(&gpu.device).unwrap(), 64 << 20, false, false).expect("a field");
         let a = f.take(100).unwrap();
         let b = f.take(TILE).unwrap();
         let c = f.take(BLOCK + 5).unwrap();
         assert_eq!((a, b, c), (0, 256, 256 + TILE), "one behind the other");
         assert_eq!(f.bytes(), (256 + TILE + BLOCK + 256, 2 * BLOCK));
+        assert_eq!(books.of(crate::render::ours::Kind::Rays), [2, 2 * BLOCK, 0], "the log's line has the same");
         assert_eq!(f.end(), 256 + TILE + BLOCK + 256);
         // (So big a piece begins in the first block and ends in the second.)
         gpu.write_buffer(f.resource(), c + BLOCK - 8, &[1, 2, 3, 4, 5, 6, 7, 8]);

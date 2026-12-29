@@ -146,6 +146,7 @@ impl Sizes {
         unsafe {
             let at = VirtualAlloc(None, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
             let heap: ID3D12Heap = device.cast::<ID3D12Device3>()?.OpenExistingHeapFromAddress(at)?;
+            super::ours::counted(super::ours::Kind::ReadBack, &heap, bytes as u64);
             let desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
                 Width: bytes as u64,
@@ -237,6 +238,7 @@ pub(super) fn shared(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, bytes: usize)
     unsafe {
         device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut buffer)?;
         let buffer = buffer.expect("made");
+        super::ours::buffer(kind, &buffer, bytes as u64);
         buffer.Map(0, None, Some(&mut at))?;
         Ok((buffer, at))
     }

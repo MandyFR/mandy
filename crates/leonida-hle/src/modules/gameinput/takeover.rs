@@ -167,6 +167,7 @@ mod connection_tests {
     fn state_with(grace: Option<Duration>) -> State {
         State {
             mapped: true,
+            both: Default::default(),
             grace: grace::Grace::new(grace),
             drop_pause: Default::default(),
             takeover: Default::default(),

@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::{Interface, PCSTR};
 
-use super::{crash, crawl, cvv, driver_profile, renewed, sampler_places, streamline};
+use super::{crash, crawl, cvv, driver_profile, ours, renewed, sampler_places, streamline};
 use crate::d3d::err;
 
 /// What this renderer cannot do without, as far as a device says it can.
@@ -386,9 +386,12 @@ pub(super) fn memory() -> Option<[u64; 3]> {
 
 /// The same in a few words, for the log.
 pub(super) fn memory_line([used, room, beside]: [u64; 3]) -> String {
-    let strayed = super::strayed::bytes();
-    let moved = if strayed < super::strayed::WORTH_A_WORD { String::new() } else { format!(" ({} MiB of the card's moved out by Windows)", strayed >> 20) };
-    format!("{} of {} MiB on the card, {} beside it{moved}", used >> 20, room >> 20, beside >> 20)
+    format!("{} of {} MiB on the card, {} beside it{}", used >> 20, room >> 20, beside >> 20, moved_out(super::strayed::bytes()))
+}
+
+/// What of the card's Windows moved out, in a few words, if that is worth one.
+pub(super) fn moved_out(strayed: u64) -> String {
+    if strayed < super::strayed::WORTH_A_WORD { String::new() } else { format!(" ({} MiB of the card's moved out by Windows)", strayed >> 20) }
 }
 
 /// What this process has of one kind of memory, and what Windows gives it.
@@ -691,6 +694,7 @@ pub(super) fn make() -> Result<(), String> {
             tracing::info!("PC renderer: the card shares the PC's memory: {} MiB of it count as the card's", memory >> 20);
         }
         let _ = CARD.set(Card { device, graphics, memory, shares, _samplers: samplers });
+        ours::say("the device is just made");
         return Ok(());
     }
     Err(if refused.is_empty() { "this PC has no graphics card".into() } else { refused.join("; ") })

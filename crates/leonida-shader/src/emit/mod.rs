@@ -588,6 +588,9 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
     if amd::NO_LIVE_QUADS.on() {
         if kills_go_on(p) {
             let at_entry = amd::HELPER_AT_ENTRY.on() && amd::HELPER_AT_ENTRY_PROGRAMS.contains(&by_hash::hash(c));
+            // option-only: begin
+            let at_entry = at_entry || amd::asks_once(p);
+            // option-only: end
             let run = || {
                 if at_entry {
                     lower::with_helper_at_entry(|| translate_structured(c, native, p))

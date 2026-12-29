@@ -261,6 +261,7 @@ fn presents_go_round_with_few_lists_and_let_go_of_what_they_showed() {
     let one = texture(&gpu, &textures, first, [64, 32], 28, |x, y| x * y);
     let two = texture(&gpu, &textures, second, [64, 32], 28, |x, _| x);
     for apart in [false, true] {
+        let books = crate::render::ours::tests::own_books();
         let screen = Screen::made(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(Never), (hidden, |_| Vec::new()), apart).unwrap();
         let before = (Arc::strong_count(&one), Arc::strong_count(&two));
         // SAFETY: as above.
@@ -273,6 +274,8 @@ fn presents_go_round_with_few_lists_and_let_go_of_what_they_showed() {
         let s = &mut *lock(&screen.0);
         let lists = s.front.as_ref().map_or(&s.air, |front| &front.air).all.len();
         assert!((1..=IN_THE_AIR).contains(&lists) && s.shown == 4 * IN_THE_AIR as u64 + 1, "{lists} lists, {:?}", s.whys);
+        let [count, bytes, _] = books.of(crate::render::ours::Kind::Window);
+        assert!(count == u64::from(s.chain.as_ref().unwrap().buffers) && bytes >= count * 64 * 32 * 4, "{count} buffers of the window with {bytes} bytes");
         s.settle().unwrap();
         assert!(Arc::strong_count(&two) <= before.1 + IN_THE_AIR);
         assert_eq!(Arc::strong_count(&one), before.0, "its list ran, and was used again");

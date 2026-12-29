@@ -541,6 +541,7 @@ export const NOT_LISTED: ReadonlySet<string> = new Set([
   'neural_local_tone',
   'neural_auto_mask',
   'neural_keep_lights',
+  'neural_force',
   'picture_preset',
 ])
 

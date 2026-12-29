@@ -249,6 +249,19 @@ pub(crate) fn last_input_but_mouse() -> Option<LastInput> {
 mod tests {
     use super::*;
 
+    /// The weapon wheel held on the one device and gone through with the other.
+    #[test]
+    fn a_pad_and_the_keyboard_and_mouse_play_at_the_same_time() {
+        let held = PadState { buttons: LEFT_SHOULDER, right_x: 0.05, ..PadState::REST };
+        let mouse = PadState { right_x: 0.6, ..PadState::REST };
+        let both = with_keys(held, &mouse);
+        assert_eq!((both.buttons, both.right_x), (LEFT_SHOULDER, 0.6));
+        let pushed = PadState { buttons: X, right_x: -0.8, ..PadState::REST };
+        let key = PadState { buttons: LEFT_SHOULDER, ..PadState::REST };
+        let both = with_keys(pushed, &key);
+        assert_eq!((both.buttons, both.right_x), (LEFT_SHOULDER | X, -0.8));
+    }
+
     #[test]
     fn a_playstation_pad_steps_aside_for_the_keyboard_and_for_another_pad_in_use() {
         assert!(playstation_aside_of(Some(LastInput::KeyboardMouse), false) && playstation_aside_of(Some(LastInput::Pad), true));

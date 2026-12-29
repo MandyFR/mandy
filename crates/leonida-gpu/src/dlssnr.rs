@@ -56,7 +56,8 @@
 //! # When the card's memory is short ([`backoff`])
 //!
 //! The extra passes go first, then the feature; it is made again once there
-//! was room for a while.
+//! was room for a while. With "force on" ([`ask_force`]) neither goes: the
+//! card then runs over its budget, which the player asked for.
 //!
 //! Both pictures of ours are at the network's size and rest in the unordered
 //! access state. The output stays in the unordered access layout the title
@@ -108,6 +109,29 @@ pub(crate) fn asked() -> bool {
             // (An answer of the settings' meanwhile stands.)
             let _ = ASKED.compare_exchange(UNSET, u32::from(on), Relaxed, Relaxed);
             ASKED.load(Relaxed) == 1
+        }
+        v => v == 1,
+    }
+}
+
+/// Neural rendering is kept whatever the card's memory says: [`UNSET`] until the settings say ([`ask_force`]), then 0 or 1.
+static FORCED: AtomicU32 = AtomicU32::new(UNSET);
+
+/// "Force on", from the next frame on: neither the extra passes nor the feature make way for the title when the card's memory is short, and a wait for
+/// room ends now. What it cannot do without (the card, the driver, NVIDIA's DLL) is asked for as before.
+pub fn ask_force(on: bool) {
+    if FORCED.swap(u32::from(on), Relaxed) != u32::from(on) && on {
+        LEVEL_ROOM.store(LEVEL_MAX, Relaxed);
+    }
+}
+
+/// As the settings say; before they do, `LEONIDA_DLSS_NR_FORCE=1`.
+fn forced() -> bool {
+    match FORCED.load(Relaxed) {
+        UNSET => {
+            let on = any_card_of(std::env::var("LEONIDA_DLSS_NR_FORCE").ok().as_deref());
+            let _ = FORCED.compare_exchange(UNSET, u32::from(on), Relaxed, Relaxed);
+            FORCED.load(Relaxed) == 1
         }
         v => v == 1,
     }
@@ -1092,6 +1116,13 @@ static PAUSED: AtomicU32 = AtomicU32::new(0);
 /// the network's pictures at `work`. Extra passes go first, for the run (as
 /// one that failed, [`LEVEL_ROOM`]).
 fn makes_way(work: [u32; 2]) -> bool {
+    if forced() {
+        if PAUSED.swap(0, Relaxed) != 0 {
+            tracing::info!("DLSS NR: forced on, it does not wait for room on the card");
+        }
+        *BACKOFF.lock().unwrap_or_else(|e| e.into_inner()) = backoff::Backoff::NEW;
+        return false;
+    }
     let frame = crate::frame::current();
     let memory = crate::cardmem::figures();
     let (stages, gone) = {
@@ -1316,7 +1347,7 @@ fn make(
 ) -> Option<Feature> {
     let device = &host.device;
     let via = via(ngx, device)?;
-    let no_room = matches!(via, Via::Direct(_)) && !fits_budget(host.video_memory(), work);
+    let no_room = matches!(via, Via::Direct(_)) && !forced() && !fits_budget(host.video_memory(), work);
     if NO_ROOM.swap(no_room, Relaxed) != no_room && no_room {
         tracing::warn!(
             output = format_args!("{}x{}", output[0], output[1]),
@@ -1610,6 +1641,22 @@ fn set_inputs(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn forced_on_it_makes_no_way_and_waits_for_nothing() {
+        super::ask_force(false);
+        {
+            let mut backoff = super::BACKOFF.lock().unwrap();
+            assert!(backoff.blocked(0, true, true, true, false));
+        }
+        super::PAUSED.store(300, super::Relaxed);
+        super::ask_force(true);
+        assert!(super::forced() && !super::makes_way([1920, 1080]));
+        assert_eq!(super::PAUSED.load(super::Relaxed), 0);
+        assert_eq!(super::BACKOFF.lock().unwrap().waits_for(), None);
+        super::ask_force(false);
+        assert!(!super::forced());
+    }
 
     #[test]
     fn any_card_is_asked_for_by_one_on_or_true_only() {

@@ -122,6 +122,8 @@ pub enum Target {
     NeuralAutoMask,
     /// DLSS 5: what is bright keeps its brightness.
     NeuralKeepLights,
+    /// DLSS 5 stays on when the card's memory is short.
+    NeuralForce,
     /// NVIDIA Reflex 2 Frame Warp (`leonida_gpu::framewarp`): 0 off, 1 on.
     FrameWarp,
     /// The most Frame Warp turns a frame, in degrees
@@ -238,7 +240,7 @@ impl Target {
             Target::NeuralLevel => Some("x1"),
             Target::NeuralScale => Some("100%"),
             Target::NeuralLocalTone => Some("auto"),
-            Target::NeuralAutoMask | Target::NeuralKeepLights => Some("off"),
+            Target::NeuralAutoMask | Target::NeuralKeepLights | Target::NeuralForce => Some("off"),
             Target::FrameWarp => Some("off"),
             Target::FrameWarpReach => Some("1.9"),
             Target::RayReconstruction | Target::RayRegeneration | Target::RawReflections => Some("off"),
@@ -300,6 +302,7 @@ impl Target {
             | Target::NeuralLocalTone
             | Target::NeuralAutoMask
             | Target::NeuralKeepLights
+            | Target::NeuralForce
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::RayReconstruction
@@ -1177,6 +1180,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LEONIDA_DLSS_NR_KEEP_LIGHTS"),
     },
     Setting {
+        key: "neural_force",
+        page: Page::Picture,
+        label: "Neural rendering: force on",
+        about: "Neural rendering stays on when the card's memory is short, instead of making way by itself. The game can then stutter or slow down a lot.",
+        target: Target::NeuralForce,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LEONIDA_DLSS_NR_FORCE"),
+    },
+    Setting {
         key: "hdr",
         page: Page::Picture,
         label: "HDR",
@@ -1602,7 +1615,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "anisotropic_16",
         page: Page::Picture,
         label: "16x anisotropic filtering",
-        about: "Keeps roads, floors and walls sharp far away and at a low angle, for a little of the card's time. On by default.",
+        about: "Keeps roads, floors and walls sharp far away and at a low angle, for a little of the card's time. On by default. Takes full effect at the next start.",
         target: Target::Anisotropic16,
         choices: SWITCH,
         when: When::Now,
@@ -2151,7 +2164,7 @@ mod neural_tests {
     /// size, the local contrast with light and colour, no mask.
     #[test]
     fn neural_rendering_controls_are_live_and_default_to_what_there_was() {
-        for (key, default) in [("neural_scale", "100%"), ("neural_local_tone", "auto"), ("neural_auto_mask", "off"), ("neural_keep_lights", "off"), ("neural_skin", "0.5")] {
+        for (key, default) in [("neural_scale", "100%"), ("neural_local_tone", "auto"), ("neural_auto_mask", "off"), ("neural_keep_lights", "off"), ("neural_force", "off"), ("neural_skin", "0.5")] {
             let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
             assert_eq!((def.page, def.when), (Page::Picture, When::Now), "{key}");
             assert_eq!(def.target.layer_default(), Some(default), "{key}");

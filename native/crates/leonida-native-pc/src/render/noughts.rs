@@ -91,7 +91,7 @@ impl Program {
             };
             let pipeline = device.CreateComputePipelineState(&desc);
             std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
-            Ok(Program { signature, pipeline: pipeline.map_err(err("a program of ours"))? })
+            Ok(Program { signature, pipeline: pipeline.inspect(super::ours::pipeline).map_err(err("a program of ours"))? })
         }
     }
 
@@ -109,6 +109,7 @@ impl Program {
         // SAFETY: plain creations and questions.
         let (heap, start, step) = unsafe {
             let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&desc).map_err(err("the views for a program of ours"))?;
+            super::ours::views(device, &heap);
             let start = heap.GetCPUDescriptorHandleForHeapStart();
             (heap, start, device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize)
         };

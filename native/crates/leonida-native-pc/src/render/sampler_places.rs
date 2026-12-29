@@ -21,7 +21,7 @@ use crate::d3d::err;
 /// The parts of a [`StaticSampler`] one after the other, the decimals as their words.
 type Words = [u32; 10];
 
-/// New ones come at the end, and none ever moves: what is on players' disks was compiled with these places.
+/// New ones come at the end (of [`WIDE`]), and none ever moves: what is on players' disks was compiled with these places.
 const ORDER: [Words; 27] = [
     [0x15, 3, 3, 3, 0, 1, 1, 0, 0, TWELVE],
     [0x15, 1, 1, 1, 0, 1, 1, 0, 0, TWELVE],
@@ -51,6 +51,14 @@ const ORDER: [Words; 27] = [
     [0x15, 2, 2, 2, 0, 1, 1, 0, 0, TWELVE],
     [0x00, 3, 3, 1, 0, 1, 1, 0, 0, TWELVE],
 ];
+/// The anisotropic ones of [`ORDER`] with 16 texels ([`texels`]). They take their places behind it whether they are wanted or not, so the places above
+/// stay what they were, and the program that is kept goes on telling of them: whoever comes before these comes before those too. New ones come at the end
+/// here as well, and none can go to [`ORDER`] any more. (origin: NOTICE.md)
+const WIDE: [Words; 3] = [
+    [0x55, 1, 1, 1, 0, 16, 1, 0, 0, TWELVE],
+    [0x55, 4, 4, 4, 0, 16, 1, 0, 0, TWELVE],
+    [0x55, 3, 3, 3, 0, 16, 1, 0, 0, TWELVE],
+];
 /// 12.0
 const TWELVE: u32 = 0x4140_0000;
 /// What each of them reads between the two texels 0 and 1 of the first row, at the upper edge, of a texture whose second row is 1 and 1. (One texel: 1.
@@ -67,9 +75,35 @@ fn words(s: &StaticSampler) -> Words {
     [s.filter, u, v, w, s.lod_bias.to_bits(), s.max_anisotropy, s.comparison, s.border, s.min_lod.to_bits(), s.max_lod.to_bits()]
 }
 
-/// Whether each of these has its place in every run. What has another one is of no use on disk.
+/// The sampler with 16 texels, if it is an anisotropic one of the list. Not the one with a bias of its own (-1.5, in the 22 programs that draw the cracks in
+/// car windows): the game asks a finer level than the picture's for it already, and 16 texels would add up to three more.
+fn raised(w: Words) -> Words {
+    let mut finer = w;
+    finer[5] = 16;
+    if w[5] > 1 && WIDE.contains(&finer) { finer } else { w }
+}
+
+/// How many texels a program's own sampler takes at most. `wide` ([`super::samplers::programs_finer`]): 16 if it is an anisotropic one of the list, as
+/// those the engine makes do. The ground and other surfaces are read through such ones, which ask for 4 or 8.
+pub(super) fn texels(s: &StaticSampler, wide: bool) -> u32 {
+    if wide { raised(words(s))[5] } else { s.max_anisotropy }
+}
+
+/// The programs whose plain sampler that goes round gets 16 texels as well; a preparation goes by them. The one that draws the water's surface reads nine
+/// textures through it with derivatives. The ripples of far water are fine with it and a smear without (seen on an RTX 3090); that the foam is among them is
+/// taken from its name and its reads. (What it reads at a level it names is the same through either.) (origin: NOTICE.md)
+pub(super) const PLAIN_TOO: [u64; 1] = [0x87e1_b24c_2ba5_f304];
+
+/// The samplers of program `hash`, `wide` as for [`texels`].
+pub(super) fn of_program(hash: u64, samplers: &mut [StaticSampler], wide: bool) {
+    if wide && PLAIN_TOO.contains(&hash) {
+        samplers.iter_mut().filter(|s| words(s) == ORDER[1]).for_each(|s| (s.filter, s.max_anisotropy) = (0x55, 16));
+    }
+}
+
+/// Whether each of these has its place in every run, also with more [`texels`]. What has another one is of no use on disk.
 pub(super) fn lasting(samplers: &[StaticSampler]) -> bool {
-    samplers.iter().all(|s| ORDER.contains(&words(s)))
+    samplers.iter().map(words).all(|w| ORDER.contains(&w) || WIDE.contains(&w))
 }
 
 /// A root signature with these samplers, a texture (`t0`, in a table) and a buffer to write (`u0`). (`number`: with another one it is another
@@ -136,22 +170,38 @@ fn signature(device: &ID3D12Device, samplers: &[Words], number: u32) -> Result<I
 /// What keeps the samplers of the list in their places, for as long as it is there.
 pub(super) struct Taken {
     _signatures: Vec<ID3D12RootSignature>,
-    _read: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
+    _read: Vec<(ID3D12RootSignature, ID3D12PipelineState)>,
 }
 
 /// Every sampler of the list takes its place, for a device nothing was made with yet. They have it for as long as what comes back is there.
 ///
 /// On Wine a root signature is not enough: vkd3d names its samplers to the driver only with a pipeline that has them, and the driver forgets them with
-/// the last such pipeline. So there one that reads through all of them is made at once, and stays.
+/// the last such pipeline. So there one that reads through all of [`ORDER`] is made at once, then one with those of [`WIDE`] in it, and both stay.
 pub(super) fn take(device: &ID3D12Device) -> Result<Taken, String> {
-    let _signatures = ORDER.iter().map(|&w| signature(device, &[w], 0)).collect::<Result<_, _>>()?;
-    let _read = crate::panels::on_wine().then(|| probe(device, 0, &[])).transpose()?;
+    let _signatures = in_turn().map(|w| signature(device, &[w], 0)).collect::<Result<_, _>>()?;
+    let _read = if crate::panels::on_wine() { on_wine().iter().map(|all| probe(device, all, 0, &[])).collect::<Result<_, _>>()? } else { Vec::new() };
     Ok(Taken { _signatures, _read })
 }
 
-/// The program that reads through every sampler of the list, with what the driver made of it before, if that is known.
-fn probe(device: &ID3D12Device, number: u32, before: &[u8]) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
-    let signature = signature(device, &ORDER, number)?;
+/// All that take a place, in the order of their places.
+fn in_turn() -> impl Iterator<Item = Words> {
+    ORDER.into_iter().chain(WIDE)
+}
+
+/// What the programs read through that name them to the driver on Wine: every one of [`in_turn`], each first where its turn is.
+fn on_wine() -> [[Words; 27]; 2] {
+    [ORDER, ORDER.map(raised)]
+}
+
+/// What of all this a preparation goes by: the ones with 16 texels, and [`PLAIN_TOO`].
+pub(super) fn mark() -> Vec<u8> {
+    WIDE.iter().flatten().flat_map(|w| w.to_le_bytes()).chain(PLAIN_TOO.into_iter().flat_map(u64::to_le_bytes)).collect()
+}
+
+/// The program that reads through every sampler of the list (`samplers`: [`ORDER`], or that with 16 texels where they can be), with what the driver made
+/// of it before, if that is known.
+fn probe(device: &ID3D12Device, samplers: &[Words; 27], number: u32, before: &[u8]) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+    let signature = signature(device, samplers, number)?;
     let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         pRootSignature: ManuallyDrop::new(Some(signature.clone())),
         CS: D3D12_SHADER_BYTECODE { pShaderBytecode: PROBE.as_ptr().cast(), BytecodeLength: PROBE.len() },
@@ -164,7 +214,7 @@ fn probe(device: &ID3D12Device, number: u32, before: &[u8]) -> Result<(ID3D12Roo
     let made = unsafe { device.CreateComputePipelineState(&desc) };
     // SAFETY: the reference taken above, given back once.
     unsafe { ManuallyDrop::drop(&mut desc.pRootSignature) };
-    made.map(|state| (signature, state)).map_err(err("a pipeline that reads through samplers"))
+    made.inspect(super::ours::pipeline).map(|state| (signature, state)).map_err(err("a pipeline that reads through samplers"))
 }
 
 /// Memory for the program: for the processor to write, for it to read, or the card's own.
@@ -173,7 +223,7 @@ fn memory(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, desc: &D3D12_RESOURCE_DE
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: a plain creation.
     unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) }.map_err(err("memory for reading through samplers"))?;
-    made.ok_or_else(|| "no memory for reading through samplers".to_owned())
+    made.inspect(|made| super::ours::buffer(kind, made, desc.Width)).ok_or_else(|| "no memory for reading through samplers".to_owned())
 }
 
 /// What the program reads.
@@ -234,9 +284,11 @@ fn read(device: &ID3D12Device, queue: &ID3D12CommandQueue, signature: &ID3D12Roo
             ..Default::default()
         };
         let view: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&heap).map_err(err(what))?;
+        super::ours::views(device, &view);
         device.CreateShaderResourceView(&texture, None, view.GetCPUDescriptorHandleForHeapStart());
         let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err(what))?;
         let l: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, state).map_err(err(what))?;
+        super::ours::recording(&allocator, &l);
         let place = |of: &ID3D12Resource, kind, what| D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(of), Type: kind, Anonymous: what };
         let laid = D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R32_FLOAT, Width: 2, Height: 2, Depth: 1, RowPitch: PITCH };
         let laid = D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: laid } };
@@ -273,16 +325,18 @@ pub(super) fn hold(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: &P
     let kept = std::fs::read(&path).unwrap_or_default();
     let kept = kept.split_first_chunk().map(|(number, blob)| (u32::from_le_bytes(*number), blob)).filter(|(_, blob)| !blob.is_empty());
     // (Refused: by another driver, and then the others begin anew, too.)
-    let kept = kept.and_then(|(number, blob)| probe(device, number, blob).ok());
+    let kept = kept.and_then(|(number, blob)| probe(device, &ORDER, number, blob).ok());
     let new = kept.is_none();
     let (signature, state) = match kept {
         Some(made) => made,
         None => {
             // (A number of its own: the driver finds this in none of its own files, unless it was compiled with these very places.)
             let number = std::time::UNIX_EPOCH.elapsed().map_or(1, |t| (t.as_nanos() / 100) as u32);
-            let made = probe(device, number, &[])?;
-            let blob = super::pipelines::blob(&made.1).ok_or("the driver does not say what it compiled")?;
-            std::fs::write(&path, [&number.to_le_bytes()[..], &blob].concat()).map_err(|e| format!("{}: {e}", path.display()))?;
+            let made = probe(device, &ORDER, number, &[])?;
+            // (Where nothing is kept of it, the next start compiles it again.)
+            if let Some(blob) = super::pipelines::blob(&made.1) {
+                std::fs::write(&path, [&number.to_le_bytes()[..], &blob].concat()).map_err(|e| format!("{}: {e}", path.display()))?;
+            }
             made
         }
     };
@@ -303,6 +357,7 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+    use crate::render::compiled;
     use crate::render::pack::{Pack, tests::real};
     use crate::render::testgpu::Gpu;
 
@@ -317,23 +372,109 @@ mod tests {
         }
         // One place further, and most read something else.
         assert!(READS.windows(2).filter(|p| p[0] != p[1]).count() > 12);
+        // And none of the 27 has another place than it had.
+        let bytes: Vec<u8> = ORDER.iter().flatten().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(compiled::name(compiled::NAMELESS, &bytes), 0xbe82_b664_9619_0e08_a0ee_1956_a01b_9718);
         let of = |max_lod| StaticSampler { filter: 0x15, address: [3; 3], lod_bias: 0.0, max_anisotropy: 1, comparison: 1, border: 0, min_lod: 0.0, max_lod };
         assert!(lasting(&[]) && lasting(&[of(12.0), of(12.0)]));
         assert!(!lasting(&[of(12.0), of(11.0)]));
+    }
+
+    /// Those of the list keep their places: what gets 16 texels stands behind them, in the order in which the list has it.
+    #[test]
+    fn anisotropic_samplers_in_programs_take_16_texels_and_have_a_place() {
+        let of = |&[filter, u, v, w, bias, max_anisotropy, comparison, border, min, max]: &Words| StaticSampler {
+            filter,
+            address: [u, v, w],
+            lod_bias: f32::from_bits(bias),
+            max_anisotropy,
+            comparison,
+            border,
+            min_lod: f32::from_bits(min),
+            max_lod: f32::from_bits(max),
+        };
+        let mut wide = Vec::new();
+        for w in &ORDER {
+            assert_eq!(texels(&of(w), false), w[5], "as the engine wants it");
+            let now = raised(*w);
+            assert_eq!(texels(&of(w), true), now[5]);
+            if w[0] == 0x55 && w[4] == 0 {
+                assert_eq!((now[5], &now[..5], &now[6..]), (16, &w[..5], &w[6..]));
+                wide.push(now);
+            } else {
+                assert_eq!(now, *w, "points, plain mixes and those that compare stay, and the one with a bias of its own");
+            }
+        }
+        assert_eq!(wide.len(), 4);
+        wide.dedup();
+        assert_eq!(wide, WIDE);
+        assert!(WIDE.iter().all(|w| !ORDER.contains(w)));
+        // One that is in no list keeps what it has: with more it would still have no place.
+        let other = StaticSampler { max_lod: 11.0, ..of(&ORDER[10]) };
+        assert_eq!(texels(&other, true), 4);
+    }
+
+    /// What the version before kept was compiled with the first 27 where they are.
+    #[test]
+    fn the_driver_hears_of_the_27_first_and_of_all() {
+        let all: Vec<Words> = in_turn().collect();
+        assert_eq!((all.len(), &all[..27], &all[27..]), (30, &ORDER[..], &WIDE[..]));
+        let mut heard: Vec<Words> = Vec::new();
+        for w in on_wine().into_iter().flatten() {
+            if !heard.contains(&w) {
+                heard.push(w);
+            }
+        }
+        assert_eq!(heard, all, "on Wine by what the programs read through");
+    }
+
+    /// Prepared with other samplers of 16 texels, or for other programs, is not prepared.
+    #[test]
+    fn the_mark_has_the_samplers_with_16_texels_and_the_programs() {
+        let words: Vec<u8> = WIDE.iter().flatten().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(mark(), [words, PLAIN_TOO.map(u64::to_le_bytes).concat()].concat());
+    }
+
+    /// The water's program reads through the plain sampler that goes round. With 16 texels that is one of [`WIDE`].
+    #[test]
+    fn the_waters_plain_sampler_gets_16_texels_too() {
+        let of = |place: usize| {
+            let [filter, u, v, w, bias, max_anisotropy, comparison, border, min, max] = ORDER[place];
+            let [lod_bias, min_lod, max_lod] = [bias, min, max].map(f32::from_bits);
+            StaticSampler { filter, address: [u, v, w], lod_bias, max_anisotropy, comparison, border, min_lod, max_lod }
+        };
+        let read = |hash, wide| {
+            let mut samplers = [0, 1, 2].map(of);
+            of_program(hash, &mut samplers, wide);
+            assert!(lasting(&samplers), "each has its place");
+            samplers.map(|s| words(&s))
+        };
+        let usual = [ORDER[0], ORDER[1], ORDER[2]];
+        assert_eq!(read(PLAIN_TOO[0], true), [ORDER[0], WIDE[0], ORDER[2]]);
+        assert_eq!([read(PLAIN_TOO[0], false), read(7, true)], [usual; 2], "turned off, or another program");
+    }
+
+    /// On Wine they get their places by a pipeline that reads through them (`take`).
+    #[test]
+    fn a_program_reads_through_the_samplers_with_16_texels() {
+        let Some(gpu) = Gpu::get() else { return };
+        let (signature, state) = probe(&gpu.device, &ORDER.map(raised), 0, &[]).expect("a program");
+        assert_eq!(read(&gpu.device, &gpu.queue, &signature, &state).expect("what it reads"), READS);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     #[test]
     #[ignore = "needs a pack (`LEONIDA_NATIVE_TEST_PACK`)"]
     fn the_games_programs_have_no_other_samplers() {
         let pack = Pack::open(&real()).unwrap();
-        let mut each = [0; ORDER.len()];
+        let mut each = [0; ORDER.len() + WIDE.len()];
         let mut others = std::collections::BTreeMap::<Words, u32>::new();
         let mut programs = 0;
         for (hash, stage) in pack.programs() {
             let Some(found) = pack.find(hash, stage) else { continue };
             programs += 1;
             for w in found.bindings.static_samplers.iter().map(words) {
-                match ORDER.iter().position(|o| *o == w) {
+                match ORDER.iter().chain(&WIDE).position(|o| *o == w) {
                     Some(place) => each[place] += 1,
                     None => *others.entry(w).or_default() += 1,
                 }
@@ -358,6 +499,42 @@ mod tests {
         // (Direct3D says itself that it cannot do anything with nonsense.)
         let complaints: Vec<_> = gpu.complaints().into_iter().filter(|c| others != "nonsense" || !c.contains("could not be understood")).collect();
         assert_eq!(complaints, Vec::<String>::new());
+    }
+
+    /// A process of its own for `what_is_kept_with_16_texels_is_good_in_the_next_run`.
+    #[test]
+    #[ignore = "a part of another test"]
+    fn one_run_with_16_texels() {
+        let Ok(file) = std::env::var(ASKED) else { return };
+        let Some(gpu) = Gpu::get() else { return };
+        let _places = take(&gpu.device).expect("the places");
+        let kept = std::fs::read(&file).unwrap_or_default();
+        // (Samplers of others that come later, as an upscaler's do. They mix nothing.)
+        let _theirs = (!kept.is_empty()).then(|| [1f32, 2.0, 3.0, 4.0].map(|max| signature(&gpu.device, &[[0, 1, 1, 1, 0, 1, 1, 0, 0, max.to_bits()]], 0).expect("another's root signature")));
+        let (signature, state) = probe(&gpu.device, &ORDER.map(raised), 1, &kept).expect("a program");
+        println!("READ {:?}", read(&gpu.device, &gpu.queue, &signature, &state).expect("what it reads") == READS);
+        if kept.is_empty() {
+            std::fs::write(&file, super::super::pipelines::blob(&state).unwrap_or_default()).unwrap();
+        }
+    }
+
+    #[test]
+    fn what_is_kept_with_16_texels_is_good_in_the_next_run() {
+        if Gpu::get().is_none() {
+            return;
+        }
+        let file = std::env::temp_dir().join(format!("leonida-native-places-16-{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        for run in ["compiled", "kept"] {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "render::sampler_places::tests::one_run_with_16_texels", "--ignored", "--nocapture"])
+                .env(ASKED, &file)
+                .output()
+                .expect("a process");
+            let said = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(out.status.success() && said.contains("READ true"), "{run}: {said}{}", String::from_utf8_lossy(&out.stderr));
+        }
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]

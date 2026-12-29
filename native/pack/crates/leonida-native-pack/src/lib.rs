@@ -588,6 +588,21 @@ fn behind_meshes_that(containers: &[(u64, &[u8])], threads: usize, wanted: &(dyn
     Ok(takes.into_iter().filter(|(_, values)| values.as_ref().is_none_or(|v| handed_on.contains(v))).map(|(hash, _)| hash).collect())
 }
 
+/// Those of `containers` that ask once, on this card, whether a lane is a helper ([`emit::asks_once_now`]).
+fn asked_once_now(containers: &[(u64, &[u8])], threads: usize) -> std::io::Result<HashSet<u64>> {
+    let found = Mutex::new(HashSet::new());
+    if emit::helper_at_entry() {
+        let look = |n: usize| {
+            let (hash, container) = containers[n];
+            if guarded(|| Ok::<_, String>(emit::asks_once_now(container))).unwrap_or(true) {
+                found.lock().unwrap_or_else(|e| e.into_inner()).insert(hash);
+            }
+        };
+        each(containers.len(), threads, &look, &|_| ())?;
+    }
+    Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// Where a program lies in the pack.
 #[derive(Clone, Copy)]
 struct Entry {
@@ -878,7 +893,16 @@ pub fn make<C: AsRef<[u8]> + Sync>(
     } else {
         HashSet::new()
     };
-    let taken = |hash| before.as_ref().and_then(|before| before.has(hash));
+    // (What a kind of Radeon has otherwise since packs of number 4 is told from the program, not its hash alone.)
+    let anew_here = match &before {
+        Some(before) if before.since < 4 => {
+            set_card(card);
+            let containers: Vec<(u64, &[u8])> = containers.iter().map(|c| (c.0, c.1.as_ref())).collect();
+            asked_once_now(&containers, threads).map_err(|e| format!("{}: {e}", out.display()))?
+        }
+        _ => HashSet::new(),
+    };
+    let taken = |hash| before.as_ref().filter(|_| !anew_here.contains(&hash)).and_then(|before| before.has(hash));
     let refused: &[u64] = if card.nvidia { &REFUSED } else { &[] };
     make_of(containers, card, &taken, refused, work, out, threads, check, tell, &|hash, container| program(hash, container, behind.contains(&hash)))
 }
