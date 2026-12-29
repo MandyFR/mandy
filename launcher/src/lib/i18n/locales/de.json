@@ -276,7 +276,7 @@
   "mods.import.no.mandy_file": "{file} würde eine Datei von Mandy ersetzen.",
   "mods.import.no.nested": "Die Mod steckt in einem weiteren Archiv ({file}). Entpacken Sie es zuerst und geben Sie mir dann den Ordner.",
   "mods.import.no.not_loadable": "Das Spiel kann {file} nicht laden: Es braucht 64-Bit-Mods für Windows.",
-  "mods.import.no.nothing": "Ich finde darin keine Mod, die das Spiel laden kann: Es braucht eine .dll, eine .asi oder den Ordner einer Lua-Mod.",
+  "mods.import.no.nothing": "Ich finde darin keine Mod, die das Spiel laden kann: Es braucht eine .dll, eine .asi, ein .luau-Skript oder den Ordner einer Lua-Mod.",
   "mods.import.no.other_mod": "{file} gehört schon zu {owner}. Entfernen Sie zuerst diese Mod.",
   "mods.import.no.password": "{file} ist mit einem Passwort geschützt. Entpacken Sie es und geben Sie mir den Ordner.",
   "mods.import.no.path": "Eine ihrer Dateien hat einen verbotenen Namen oder würde außerhalb des Mods-Ordners landen: {file}",

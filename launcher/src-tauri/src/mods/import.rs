@@ -371,7 +371,7 @@ impl Given {
             if is(&name, &ARCHIVES) {
                 return Err(refuse(Why::Archive, name));
             }
-            if !switch::native(&name) {
+            if !switch::native(&name) && !is(&name, &["luau"]) {
                 return Err(refuse(Why::Nothing, name));
             }
         }
@@ -563,14 +563,81 @@ fn lua_mods_in(given: &mut Given) -> Vec<LuaMod> {
     out
 }
 
+/// What a mod of VISE's is made of, beside its library: the game's files it stands in for lie in `mods`.
+const VISE_FOLDERS: [&str; 4] = ["plugins", "scripts", "profiles", "mods"];
+/// VISE itself, as its authors pack it, without the library that stands in for one of Windows' (the game starts it) and without the plugin that makes a
+/// gamepad of the keyboard and the mouse (Mandy does that itself: every key would count twice).
+const VISE_ITSELF: [&str; 4] = ["vise_core.dll", "vicehook.dll", "vise.ini", "vise-bundle.json"];
+const VISE_KEYS: &str = "plugins/vise-mnk.asi";
+/// What a plugin of VISE's exports.
+const VISE_PLUGIN: &[u8] = b"vise_plugin_init\0";
+
+/// The folder of the archive that stands for VISE's own: `plugins` with a plugin or `scripts` with a script is in it. None where a mod for the game itself is
+/// as high.
+fn vise_root(given: &Given) -> Option<String> {
+    let paths = || given.items.iter().map(|item| item.path.as_str()).filter(|path| !is_litter(path));
+    let root = paths()
+        .filter_map(|path| {
+            let (folder, file) = path.rsplit_once('/')?;
+            let wanted = if is(file, &["asi"]) { "plugins" } else if is(file, &["luau"]) { "scripts" } else { return None };
+            let mut parts: Vec<&str> = folder.split('/').collect();
+            let at = parts.iter().position(|part| part.eq_ignore_ascii_case(wanted))?;
+            parts.truncate(at);
+            Some(parts.join("/"))
+        })
+        .min_by_key(|root| depth(root))?;
+    let itself = paths().any(|path| seen_from(path, &root).is_some_and(|name| name.eq_ignore_ascii_case(VISE_ITSELF[0])));
+    let others = paths().any(|path| switch::native(last(path)) && depth(parent(path)) <= depth(&root));
+    (itself || !others).then_some(root)
+}
+
+fn vise_mod(given: &Given, root: &str) -> Result<Found> {
+    let itself = given.items.iter().any(|item| seen_from(&item.path, root).is_some_and(|name| name.eq_ignore_ascii_case(VISE_ITSELF[0])));
+    let (mut taken, mut left) = (Vec::new(), Vec::new());
+    for (index, item) in given.items.iter().enumerate().filter(|(_, item)| !is_litter(&item.path)) {
+        let goes = |to: &str| match to.split_once('/') {
+            Some((folder, _)) => VISE_FOLDERS.iter().any(|known| folder.eq_ignore_ascii_case(known)) && !(itself && to.eq_ignore_ascii_case(VISE_KEYS)),
+            None => itself && VISE_ITSELF.iter().any(|known| to.eq_ignore_ascii_case(known)),
+        };
+        match seen_from(&item.path, root).filter(|to| goes(to) && !is(to, &PROGRAMS) && !is_parked(&format!("{}{to}", switch::VISE))) {
+            Some(to) => taken.push((index, format!("{}{to}", switch::VISE))),
+            None => left.push(item.path.clone()),
+        }
+    }
+    let first = |plugin: bool| taken.iter().map(|(_, to)| to).find(|to| switch::of_vise(to) && is(to, &["asi"]) == plugin);
+    let name = if itself { Some("VISE") } else { first(true).or_else(|| first(false)).map(|to| stem(to)) };
+    let name = name.ok_or_else(|| nothing_in(given))?.to_owned();
+    Ok(Found { name, version: String::new(), taken, left, rewritten: HashMap::new() })
+}
+
+/// Scripts alone (`.luau`), which run on VISE, or on the other loader's script plugin where only that one is there: that one takes them from the mods folder.
+fn scripts(given: &Given, around: &Around) -> Option<Result<Found>> {
+    let scripts = || given.items.iter().filter(|item| !is_litter(&item.path) && is(&item.path, &["luau"]));
+    let root = scripts().map(|item| parent(&item.path)).min_by_key(|root| depth(root))?.to_owned();
+    let to_vise = around.dir.join(switch::VISE_CORE).is_file() || !around.dir.join("ViceLuau.asi").is_file();
+    let to = if to_vise { "vise/scripts/" } else { "" };
+    let (mut taken, mut left) = (Vec::new(), Vec::new());
+    for (index, item) in given.items.iter().enumerate().filter(|(_, item)| !is_litter(&item.path)) {
+        match seen_from(&item.path, &root) {
+            Some(name) if !is(name, &PROGRAMS) && (name.contains('/') || !is_paper(name)) => taken.push((index, format!("{to}{name}"))),
+            _ => left.push(item.path.clone()),
+        }
+    }
+    let name = scripts().find(|item| parent(&item.path) == root).map(|item| stem(&item.path).to_owned())?;
+    Some(Ok(Found { name, version: String::new(), taken, left, rewritten: HashMap::new() }))
+}
+
 /// Finds the mod and says where each of its files goes. The game loads the `.dll` and `.asi` files that are right in the
 /// mods folder, and the Lua mods of its folders: what is highest in the archive goes there, with all that is beside it.
-fn find(given: &mut Given) -> Result<Found> {
+fn find(given: &mut Given, around: &Around) -> Result<Found> {
     if given.items.iter().any(|item| last(&item.path).eq_ignore_ascii_case("leonida.exe")) {
         return Err(refuse(Why::Mandy, &given.name));
     }
     if let Some(setup) = given.items.iter().find(|item| is_installer(&item.path) && depth(parent(&item.path)) <= 1) {
         return Err(refuse(Why::Installer, &setup.path));
+    }
+    if let Some(root) = vise_root(given) {
+        return vise_mod(given, &root);
     }
     let lua = lua_mods_in(given);
     // The folder of the archive that stands for the mods folder, and whether that is for a `.dll` or `.asi`.
@@ -582,7 +649,7 @@ fn find(given: &mut Given) -> Result<Found> {
         .collect();
     roots.extend(lua.iter().map(|found| (parent(&found.folder).to_owned(), false)));
     let Some(highest) = roots.iter().map(|(root, _)| depth(root)).min() else {
-        return Err(nothing_in(given));
+        return scripts(given, around).unwrap_or_else(|| Err(nothing_in(given)));
     };
     roots.retain(|(root, _)| depth(root) == highest);
     let root = roots[0].0.clone();
@@ -628,7 +695,11 @@ fn native_mod(given: &mut Given, root: &str) -> Result<Found> {
     let natives: Vec<&(usize, String)> = taken.iter().filter(|(_, to)| switch::native(to)).collect();
     let main = natives.iter().find(|(_, to)| archive.starts_with(&bare(stem(to)))).or(natives.first());
     let (index, name) = main.map(|(index, to)| (*index, stem(to).to_owned())).ok_or_else(|| nothing_in(given))?;
-    let version = numbers_in(&given.bytes(index, MAX_MEMBER)?).map(version_text).unwrap_or_default();
+    let bytes = given.bytes(index, MAX_MEMBER)?;
+    let version = numbers_in(&bytes).map(version_text).unwrap_or_default();
+    if is(&given.items[index].path, &["asi"]) && bytes.windows(VISE_PLUGIN.len()).any(|text| text == VISE_PLUGIN) {
+        taken.iter_mut().for_each(|(_, to)| *to = format!("{}plugins/{to}", switch::VISE));
+    }
     Ok(Found { name, version, taken, left, rewritten: HashMap::new() })
 }
 
@@ -832,13 +903,17 @@ fn needs_of(imports: &[String], own: &BTreeSet<String>, mandy: &BTreeSet<String>
         // Not a plain name: nothing is looked for by it.
         let plain = switch::safe_name(import);
         let known = if plain { (around.system)(&lower) } else { Some(false) };
-        if known == Some(true) || (plain && around.loaded.iter().any(|folder| folder.join(import).is_file())) {
+        let beside_vise = plain && around.dir.join(switch::VISE).join(import).is_file();
+        if known == Some(true) || beside_vise || (plain && around.loaded.iter().any(|folder| folder.join(import).is_file())) {
             continue;
+        }
+        if plain && switch::parked(around.dir, &format!("{}{import}", switch::VISE)).is_some() {
+            return Err(refuse(Why::HostOff, import));
         }
         // Where Windows' own libraries cannot be known, only what is surely a mod's.
         if known == Some(false) || around.catalogue.iter().any(|entry| brings(entry, import)) {
-            let listed = listed(around.catalogue, import);
-            return Err(Refusal { why: Why::Host, file: import.clone(), owner: None, listed }.into());
+            let offered = listed(around.catalogue, import).or_else(|| listed(around.catalogue, &format!("{}{import}", switch::VISE)));
+            return Err(Refusal { why: Why::Host, file: import.clone(), owner: None, listed: offered }.into());
         }
     }
     Ok(needs)
@@ -872,7 +947,7 @@ fn check_libraries(given: &mut Given, taken: &[(usize, String)], places: &BTreeS
     let mandy = libraries_of_mandy(around);
     let own: BTreeSet<String> = places.iter().map(|place| last(place).to_owned()).collect();
     let mut needs = Vec::new();
-    for (index, to) in taken.iter().filter(|(_, to)| switch::native(to)) {
+    for (index, to) in taken.iter().filter(|(_, to)| switch::native(to) || switch::of_vise(to) && !is(to, &["luau"])) {
         let lower = to.to_lowercase();
         if mandy.contains(&lower) {
             return Err(refuse(Why::MandyFile, to));
@@ -893,11 +968,22 @@ fn check_libraries(given: &mut Given, taken: &[(usize, String)], places: &BTreeS
             }
         }
     }
+    let on_vise = places.iter().any(|place| place.starts_with(switch::VISE)) && !places.contains(switch::VISE_CORE);
+    if on_vise && !around.dir.join(switch::VISE_CORE).is_file() {
+        let file = last(switch::VISE_CORE).to_owned();
+        if switch::parked(around.dir, switch::VISE_CORE).is_some() {
+            return Err(refuse(Why::HostOff, file));
+        }
+        return Err(Refusal { why: Why::Host, file, owner: None, listed: listed(around.catalogue, switch::VISE_CORE) }.into());
+    }
+    if on_vise {
+        needs.push(switch::VISE_CORE.to_owned());
+    }
     Ok(needs)
 }
 
 fn plan(given: &mut Given, around: &Around) -> Result<Plan> {
-    let found = find(given)?;
+    let found = find(given, around)?;
     if found.taken.len() > MOST_FILES {
         return Err(refuse(Why::TooBig, &given.name));
     }
@@ -930,11 +1016,15 @@ fn plan(given: &mut Given, around: &Around) -> Result<Plan> {
     // The names a mod gives its own settings and folder: its file's, or its Lua folder's.
     let heads: BTreeSet<String> = loaded
         .iter()
-        .map(|to| to.split_once('/').map_or_else(|| stem(to), |(folder, _)| folder).to_lowercase())
+        .map(|to| match to.split_once('/') {
+            Some((folder, _)) if !switch::of_vise(to) => folder.to_lowercase(),
+            _ => stem(to).to_lowercase(),
+        })
         .collect();
-    let is_its_own = |to: &str| match to.split_once('/') {
+    // (Of VISE's folder, what is in one of the mod's name there, or has its name.)
+    let is_its_own = |to: &str| match to.strip_prefix(switch::VISE).and_then(|of_vise| of_vise.split_once('/')).map_or(to, |(_, rest)| rest).split_once('/') {
         Some((folder, _)) => heads.contains(&folder.to_lowercase()),
-        None => heads.contains(&stem(to).to_lowercase()),
+        None => heads.contains(&stem(to).to_lowercase()) || to.eq_ignore_ascii_case("vise/vise.ini"),
     };
 
     let mut shelf = Shelf { dir: around.dir, seen: HashMap::new() };
@@ -1239,11 +1329,14 @@ fn move_all(
 
 // ------------------------------------------------------------------------------------------------- once it is there
 
-/// The `mod.json` of the Lua mods the launcher brought.
-pub fn lua_mods(dir: &Path) -> Vec<String> {
+/// What the game loads of the mods in folders the launcher brought: the `mod.json` of imported Lua mods, and VISE with its plugins and scripts.
+pub fn in_folders(dir: &Path) -> Vec<String> {
     let manifest = load_manifest(dir).unwrap_or_default();
-    let imported = manifest.mods.into_values().filter(|installed| installed.imported.is_some());
-    imported.flat_map(|installed| installed.files).map(|file| file.path).filter(|path| switch::lua(path)).collect()
+    let of = |installed: Installed| {
+        let imported = installed.imported.is_some();
+        installed.files.into_iter().map(|file| file.path).filter(move |path| switch::of_vise(path) || imported && switch::lua(path))
+    };
+    manifest.mods.into_values().flat_map(of).collect()
 }
 
 /// The files of the record that are imported mods', in small letters.

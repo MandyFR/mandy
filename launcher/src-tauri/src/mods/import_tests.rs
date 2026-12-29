@@ -534,6 +534,90 @@ fn a_mod_whose_host_is_missing_or_off_is_refused_and_names_it() {
     world.import(&world.zip("Both.zip", &[("Plugin.asi", &library_for(&["Host.dll"], "a")), ("Host.dll", &body)]));
 }
 
+/// Plugins and scripts of VISE's go in its folder, whatever they come in; without it they are refused, and it is named.
+#[test]
+fn mods_of_vise_go_in_its_folder() {
+    let mut world = World::new();
+    let plugin = library_for(&["vise_core.dll"], "vise_plugin_init\0");
+    let pack = world.zip(
+        "Boats.zip",
+        &[
+            ("Boats-1.0/README.md", b"read me"),
+            ("Boats-1.0/plugins/boats.asi", &plugin),
+            ("Boats-1.0/plugins/boats.ini", b"fast=1\n"),
+            ("Boats-1.0/scripts/boats.luau", b"vise.log('boats')"),
+            ("Boats-1.0/mods/textures/hull.dgtex", b"hull"),
+        ],
+    );
+    let core = library("core");
+    world.catalogue = vec![offered("vise", "vise/vise_core.dll", &core)];
+    let refusal = world.refused(&pack);
+    let vise = Listed { id: "vise".to_owned(), name: "VISE".to_owned() };
+    assert_eq!((refusal.why, refusal.file.as_str(), refusal.listed), (Why::Host, "vise_core.dll", Some(vise)));
+
+    install_offered(&world, &world.catalogue[0], &core).unwrap();
+    assert_eq!(world.report().mods[0].files, ["vise/vise_core.dll"]);
+    world.import(&pack);
+    assert!(world.mods().contains(&"vise/plugins/boats.asi".to_owned()) && world.mods().contains(&"vise/mods/textures/hull.dgtex".to_owned()));
+    let status = |at: usize| world.report().imported[at].clone();
+    assert_eq!((status(0).name, status(0).files), ("boats".to_owned(), vec!["vise/plugins/boats.asi".to_owned(), "vise/scripts/boats.luau".to_owned()]));
+    assert_eq!((status(0).needs, status(0).missing_needs.len()), (vec!["vise/vise_core.dll".to_owned()], 0));
+
+    // A newer one takes its place, and the player's settings stay.
+    fs::write(world.dir.join("vise/plugins/boats.ini"), b"fast=2\n").unwrap();
+    let newer = library_for(&["vise_core.dll"], "newer vise_plugin_init\0");
+    world.import(&world.zip("Boats 2.zip", &[("plugins/boats.asi", &newer), ("plugins/boats.ini", b"fast=1\n")]));
+    assert_eq!((world.read("vise/plugins/boats.asi"), world.read("vise/plugins/boats.ini").as_slice()), (newer, &b"fast=2\n"[..]));
+
+    // Off, it lies beside where it was; and so does VISE, which is then said to be missing.
+    let off = |file: &str, on| switch::set(&world.dir, &[file.to_owned()], on).unwrap();
+    off("vise/plugins/boats.asi", false);
+    assert!(status(0).off && world.dir.join("vise/plugins/boats.asi.disabled").is_file());
+    off("vise/plugins/boats.asi", true);
+    off("vise/vise_core.dll", false);
+    assert!(world.report().mods[0].off);
+    assert_eq!((status(0).missing_needs, world.why(&pack)), (vec!["vise/vise_core.dll".to_owned()], Why::HostOff));
+    off("vise/vise_core.dll", true);
+
+    // Alone: a plugin is known by what it exports, a script by its kind.
+    world.import(&world.file("alone.asi", &library_for(&[], "vise_plugin_init\0")));
+    world.import(&world.file("hello.luau", b"vise.log('hello')"));
+    for file in ["vise/plugins/alone.asi", "vise/scripts/hello.luau"] {
+        assert!(world.dir.join(file).is_file(), "{file}");
+    }
+}
+
+/// VISE as its authors pack it: without the stand-in for Windows' library, and without the plugin that doubles the keys.
+#[test]
+fn vise_itself_can_be_imported_as_it_comes() {
+    let world = World::new();
+    let plugin = library_for(&[], "vise_plugin_init\0");
+    let members: Vec<(&str, &[u8])> = vec![
+        ("VISE/xinput1_4.dll", b"stand-in"),
+        ("VISE/vise_core.dll", &plugin),
+        ("VISE/vise.ini", b"[vise]\n"),
+        ("VISE/plugins/vise-luau.asi", &plugin),
+        ("VISE/plugins/vise-mnk.asi", &plugin),
+        ("VISE/scripts/lib/ui.luau", b"return {}"),
+        ("VISE/tools/manage.ps1", b"run"),
+    ];
+    let pack = world.zip("VISE-Runner.zip", &members);
+    let look = world.see(&pack);
+    assert_eq!((look.name.as_str(), look.left.len()), ("VISE", 3));
+    world.import(&pack);
+    let files: Vec<String> = world.mods().into_iter().filter(|name| !name.ends_with('/')).collect();
+    assert_eq!(files, ["vise/plugins/vise-luau.asi", "vise/scripts/lib/ui.luau", "vise/vise.ini", "vise/vise_core.dll"]);
+}
+
+/// Without VISE a script goes to the other loader's script plugin, where that is there.
+#[test]
+fn a_script_goes_to_the_loader_that_is_there() {
+    let world = World::new();
+    world.import(&world.file("ViceLuau.asi", &library("luau")));
+    world.import(&world.file("hello.luau", b"print('hello')"));
+    assert!(world.dir.join("hello.luau").is_file());
+}
+
 /// Where Windows' own libraries cannot be known (Linux), only what a mod of the catalogue brings is surely missing.
 #[test]
 fn without_windows_only_a_known_host_is_missing() {

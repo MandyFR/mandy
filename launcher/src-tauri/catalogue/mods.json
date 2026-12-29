@@ -2,6 +2,97 @@
   "schema": 1,
   "mods": [
     {
+      "id": "vise",
+      "name": "VISE",
+      "author": "letilav0",
+      "kind": "menu",
+      "version": "v1.2.1",
+      "repo": "https://github.com/letilav0/VISE",
+      "licence": "MIT",
+      "pitch": {
+        "en": "The base of hundreds of mods and scripts, with a menu",
+        "fr": "La base de centaines de mods et de scripts, avec un menu",
+        "de": "Die Basis hunderter Mods und Skripte, mit einem Menü",
+        "es": "La base de cientos de mods y scripts, con un menú",
+        "pt": "A base de centenas de mods e scripts, com um menu",
+        "ru": "Основа сотен модов и скриптов, с меню"
+      },
+      "description": {
+        "en": "A mod loader: it runs .asi plugins and .luau scripts, and lets mods replace the game’s textures and files. Import those mods here as they come: Mandy puts them in its folder. Its menu opens with Insert or F4.",
+        "fr": "Un chargeur de mods : il fait tourner des plugins .asi et des scripts .luau, et laisse les mods remplacer des textures et des fichiers du jeu. Importe ces mods ici tels quels : Mandy les range dans son dossier. Son menu s’ouvre avec F4 ou Inser.",
+        "de": "Ein Mod-Loader: Er führt .asi-Plugins und .luau-Skripte aus und lässt Mods Texturen und Dateien des Spiels ersetzen. Importiere solche Mods hier, wie sie sind: Mandy legt sie in seinen Ordner. Sein Menü öffnet sich mit Einfg oder F4.",
+        "es": "Un cargador de mods: ejecuta plugins .asi y scripts .luau, y deja que los mods sustituyan texturas y archivos del juego. Importa esos mods aquí tal como vienen: Mandy los pone en su carpeta. Su menú se abre con Insert o F4.",
+        "pt": "Um carregador de mods: ele executa plugins .asi e scripts .luau e deixa os mods substituírem texturas e arquivos do jogo. Importe esses mods aqui como vieram: o Mandy os coloca na pasta dele. O menu abre com Insert ou F4.",
+        "ru": "Загрузчик модов: запускает плагины .asi и скрипты .luau и позволяет модам заменять текстуры и файлы игры. Импортируйте такие моды сюда как есть: Mandy положит их в его папку. Меню открывается клавишей Insert или F4."
+      },
+      "key": "F4",
+      "keys": [
+        "Insert",
+        "F4"
+      ],
+      "needs": [],
+      "settings": [
+        {
+          "to": "vise/vise.ini",
+          "text": "[vise]\ntick_hz = 60\ngame_tick = frame\nlog_level = info\nenable_luau_watch = true\n# Optional QoL: set any to true to enable.\nhide_cursor = false\nauto_skip_intro = false\nskip_intro_videos = false\n"
+        }
+      ],
+      "assets": [
+        {
+          "name": "VISE-Runner-Bundle-1.2.1-windows-x64.zip",
+          "url": "https://github.com/letilav0/VISE/releases/download/v1.2.1/VISE-Runner-Bundle-1.2.1-windows-x64.zip",
+          "size": 19389362,
+          "sha256": "b874dc72a866b4664751e998f58dc87a9cf3fdd95afe233f6984e1f7f20348aa",
+          "files": [
+            {
+              "from": "vise_core.dll",
+              "to": "vise/vise_core.dll"
+            },
+            {
+              "from": "ViceHook.dll",
+              "to": "vise/ViceHook.dll"
+            },
+            {
+              "from": "vise-bundle.json",
+              "to": "vise/vise-bundle.json"
+            },
+            {
+              "from": "plugins/vise-luau.asi",
+              "to": "vise/plugins/vise-luau.asi"
+            },
+            {
+              "from": "plugins/vise-menu.asi",
+              "to": "vise/plugins/vise-menu.asi"
+            },
+            {
+              "from": "plugins/vise-textures.asi",
+              "to": "vise/plugins/vise-textures.asi"
+            },
+            {
+              "from": "plugins/vise-vfs.asi",
+              "to": "vise/plugins/vise-vfs.asi"
+            },
+            {
+              "from": "plugins/locales/",
+              "to": "vise/plugins/locales/"
+            },
+            {
+              "from": "profiles/",
+              "to": "vise/profiles/"
+            },
+            {
+              "from": "scripts/lib/",
+              "to": "vise/scripts/lib/"
+            },
+            {
+              "from": "licenses/",
+              "to": "vise/licenses/"
+            }
+          ]
+        }
+      ]
+    },
+    {
       "id": "vicehook",
       "name": "ViceHook",
       "author": "0x000NULL",

@@ -276,7 +276,7 @@
   "mods.import.no.mandy_file": "{file} prendrait la place d’un fichier de Mandy.",
   "mods.import.no.nested": "Le mod est dans une autre archive ({file}). Extrais-la d’abord, puis donne-moi le dossier.",
   "mods.import.no.not_loadable": "Le jeu ne peut pas charger {file} : il lui faut un mod Windows 64 bits.",
-  "mods.import.no.nothing": "Je n’y trouve aucun mod que le jeu sait charger : il faut un .dll, un .asi ou le dossier d’un mod Lua.",
+  "mods.import.no.nothing": "Je n’y trouve aucun mod que le jeu sait charger : il faut un .dll, un .asi, un script .luau ou le dossier d’un mod Lua.",
   "mods.import.no.other_mod": "{file} est déjà un fichier de {owner}. Retire d’abord ce mod.",
   "mods.import.no.password": "{file} est protégé par un mot de passe. Extrais-le, puis donne-moi le dossier.",
   "mods.import.no.path": "Un de ses fichiers a un nom interdit, ou irait hors du dossier des mods : {file}",
