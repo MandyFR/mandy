@@ -1,7 +1,6 @@
 //! What the game costs the PC: how busy its processor and its graphics card are, and the memory of both.
 use std::time::{Duration, Instant};
 
-use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
@@ -69,17 +68,10 @@ impl Load {
 
 /// The game's memory (what is its alone, in the PC's memory or put away), and what is free.
 fn memory() -> Option<[u64; 2]> {
-    let mut game = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
-    // SAFETY: questions about this process and the system; both structures say how large they are.
-    unsafe {
-        let own = windows::Win32::Foundation::HANDLE(GetCurrentProcess());
-        if !K32GetProcessMemoryInfo(own, (&raw mut game).cast::<PROCESS_MEMORY_COUNTERS>(), game.cb).as_bool() {
-            return None;
-        }
-        let mut all: MEMORYSTATUSEX = std::mem::zeroed();
-        all.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-        (GlobalMemoryStatusEx(&mut all) != 0).then_some([game.PrivateUsage as u64, all.ullAvailPhys])
-    }
+    let game = crate::system::own::memory()?;
+    let mut all = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: a question about the system, with a structure that says how large it is.
+    (unsafe { GlobalMemoryStatusEx(&mut all) } != 0).then_some([game, all.ullAvailPhys])
 }
 
 /// All of the PC's memory, in bytes.
