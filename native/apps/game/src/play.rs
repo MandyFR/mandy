@@ -288,10 +288,21 @@ struct Left {
 
 impl Left {
     /// `all_due`: every pipeline of the list is to be compiled after it. (Most may be there already, as behind a pack that came to harm: their time
-    /// would be said for nothing.)
-    fn new(times: &Times, all_due: bool) -> Left {
-        let list = times.each(step::NATIVE_LIST).filter(|_| all_due).map(|part| part * step::NATIVE_LIST_PARTS);
-        Left { known: times.each(step::NATIVE_PROGRAMS).zip(list), pace: None, said: Countdown::default(), all: 0.0 }
+    /// would be said for nothing.) `mac`: the threads it is done with on a Mac, where a time is said from the first start on: by what an M4 Max took, until
+    /// a start took its own there. [`Pace`] goes over to how fast this one is.
+    fn new(times: &Times, all_due: bool, mac: Option<usize>) -> Left {
+        // (The seconds of one thread: 26422 programs in 349 s with 13 of them, and 106627 pipelines in 187 s with 12.)
+        const A_PROGRAM: f64 = 0.172;
+        const THE_LIST: f64 = 2240.0;
+        let of_a_mac = |of_a_thread: f64| mac.map(|threads| of_a_thread / threads.max(1) as f64);
+        let list = if all_due {
+            times.each(step::NATIVE_LIST).map(|part| part * step::NATIVE_LIST_PARTS).or_else(|| of_a_mac(THE_LIST))
+        } else {
+            // (Behind an update 2223 of 110206 were missing there: half a minute's.)
+            mac.map(|_| 0.0)
+        };
+        let each = times.each(step::NATIVE_PROGRAMS).or_else(|| of_a_mac(A_PROGRAM));
+        Left { known: each.zip(list), pace: None, said: Countdown::default(), all: 0.0 }
     }
 
     /// A line of `make-pack`, `secs` after it was started, as the launcher is to get it: without a time (0) while one of the two is not known.
@@ -349,7 +360,7 @@ fn make_pack(maker: &Path, game: &Path, made: &Path, [kind, off, made_for]: [&st
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1);
     // (Programs a start before this one had made take no time.)
     let goes_on = made.join(format!("{}.work", unfinished(off))).exists();
-    let left = Arc::new(Mutex::new(Left::new(&Times::read(times), all_due)));
+    let left = Arc::new(Mutex::new(Left::new(&Times::read(times), all_due, kind.contains("-mac").then_some(threads))));
     let mut tellers = Vec::new();
     let begin = || {
         let mut run =
@@ -607,18 +618,18 @@ mod tests {
     /// other line stays as it is.
     #[test]
     fn the_programs_lines_have_the_time_of_the_pipelines_too() {
-        let mut first = Left::new(&Times::default(), true);
+        let mut first = Left::new(&Times::default(), true, None);
         assert_eq!(first.line("@progress shaders 100 400 180", 60.0), "@progress shaders 100 400 0");
         assert_eq!(first.all, 400.0);
         let mut times = Times::default();
         times.note(step::NATIVE_PROGRAMS, 400.0, 26_000.0);
-        let mut alone = Left::new(&times, true);
+        let mut alone = Left::new(&times, true, None);
         assert_eq!(alone.line("@progress shaders 65 26000 9", 1.0), "@progress shaders 65 26000 0");
         times.note(step::NATIVE_LIST, 700.0, step::NATIVE_LIST_PARTS);
         // A pack that is made again, most pipelines being there: how many come after it nobody knows here.
-        let mut again = Left::new(&times, false);
+        let mut again = Left::new(&times, false, None);
         assert_eq!(again.line("@progress shaders 65 26000 9", 1.0), "@progress shaders 65 26000 0");
-        let mut both = Left::new(&times, true);
+        let mut both = Left::new(&times, true, None);
         assert_eq!(both.line("@progress shaders 65 26000 9", 1.0), "@progress shaders 65 26000 1099");
         for s in 2..400 {
             both.line(&format!("@progress shaders {} 26000 9", 65 * s), f64::from(s));
@@ -635,6 +646,28 @@ mod tests {
             Ok(())
         });
         assert_eq!(heard, ["one", "two", "\u{fffd} three"]);
+    }
+
+    /// A Mac's first start says a time at once, by what one took, and goes over to its own: here one that is half as fast.
+    #[test]
+    fn a_macs_first_start_says_how_long_it_takes() {
+        let said = |line: String| line.rsplit(' ').next().unwrap().parse::<f64>().unwrap();
+        let mut left = Left::new(&Times::default(), true, Some(13));
+        let first = said(left.line("@progress shaders 73 26422 0", 1.0));
+        assert!((480.0..680.0).contains(&first), "{first}");
+        let half = |s: u32| format!("@progress shaders {} 26422 0", 36 * s);
+        let later = (2..300).map(|s| said(left.line(&half(s), f64::from(s)))).last().unwrap();
+        // (It has 435 s of its own left then, and 172 of the pipelines behind them: right by a tenth.)
+        assert!((later - 607.0).abs() < 60.7, "{later}");
+        // Fewer cores take longer; and what a start took there goes before what another Mac did.
+        assert!(said(Left::new(&Times::default(), true, Some(7)).line("@progress shaders 40 26422 0", 1.0)) > 1.6 * first);
+        let mut times = Times::default();
+        times.note(step::NATIVE_PROGRAMS, 100.0, 26_422.0);
+        times.note(step::NATIVE_LIST, 50.0, step::NATIVE_LIST_PARTS);
+        assert!((140.0..160.0).contains(&said(Left::new(&times, true, Some(13)).line("@progress shaders 264 26422 0", 1.0))));
+        // Behind an update nearly every pipeline is there already (2223 of 110206 were not, half a minute's): the programs' own time is said.
+        let update = said(Left::new(&Times::default(), false, Some(13)).line("@progress shaders 73 26422 0", 1.0));
+        assert!((300.0..400.0).contains(&update), "{update}");
     }
 
     #[test]
