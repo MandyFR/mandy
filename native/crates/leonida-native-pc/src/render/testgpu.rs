@@ -48,6 +48,11 @@ impl Drop for Turn {
     }
 }
 
+/// Whether the test on this thread has the card alone.
+pub(super) fn is_alone() -> bool {
+    TURN.with_borrow(|mine| mine.as_ref().is_some_and(|turn| turn.0 == ALONE))
+}
+
 #[test]
 fn who_has_the_card_alone_has_it_alone() {
     use std::sync::atomic::{AtomicU32, Ordering::SeqCst};

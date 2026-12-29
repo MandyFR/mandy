@@ -227,6 +227,9 @@ pub(super) fn file(t: &FileTexture) -> String {
 
 /// From now on it is written down.
 pub(super) fn begin(device: &ID3D12Device, programs: &Programs) -> Result<(), String> {
+    // (All lists of the program name what is made here. A test lets go of it when its own are through: another's may still be on their way.)
+    #[cfg(test)]
+    assert!(super::testgpu::is_alone(), "a frame's list is written down beside other tests, whose lists would name what goes with it");
     let desc = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1, Count: COUNTED, NodeMask: 0 };
     let mut queries: Option<ID3D12QueryHeap> = None;
     // SAFETY: a plain creation.

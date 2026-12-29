@@ -675,6 +675,8 @@ fn a_copy_over_a_texture_waits_for_who_read_it() {
 
 #[test]
 fn a_dispatch_reads_everything_the_engine_bound() {
+    // (It has the frame's list written, and all lists that run meanwhile name what that is written to.)
+    let Some(_alone) = Gpu::alone() else { return };
     if Gpu::seen().is_none() {
         return;
     }
