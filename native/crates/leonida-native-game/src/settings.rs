@@ -69,7 +69,7 @@ pub enum Target {
     RayReconstruction,
     /// AMD FSR Ray Regeneration ahead of FSR, on Radeon RX 9000 cards: 0 off, 1 on.
     RayRegeneration,
-    /// DLSS's model, as NGX's number for it (11 K, 13 M); not chosen: M, and K at the full size.
+    /// DLSS's model, as NGX's number for it (11 K, 13 M); not chosen: by the quality and the card.
     DlssPreset,
     /// Ray Reconstruction's (4 D, 5 E); not chosen: the library's own choice.
     RrPreset,
@@ -215,7 +215,7 @@ impl Target {
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::RayReconstruction | Target::RayRegeneration | Target::Fsr4Int8 => Some("off"),
-            Target::DlssPreset => Some("m, k at native"),
+            Target::DlssPreset => Some("by quality and card"),
             Target::RrPreset => Some("auto"),
             Target::RrRaw => Some("off"),
             Target::NeuralRendering => Some("off"),
@@ -984,7 +984,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "dlss_preset",
         page: Page::Picture,
         label: "DLSS model",
-        about: "The model DLSS works with. Default: M, and K at native size, where M costs more of the card's time.",
+        about: "The model DLSS works with. Default: K, and on RTX 40 and 50 cards M at Performance and L at Ultra Performance. M and L cost more of the card's time, on older cards most.",
         target: Target::DlssPreset,
         choices: &[c("k", 11.0), c("j", 10.0), c("m", 13.0), c("l", 12.0)],
         when: When::Now,

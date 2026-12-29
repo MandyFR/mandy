@@ -1438,7 +1438,9 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
   the panels' empty texts (`panels/paint.rs`, `02cf4ed`).
 - From vodka-continued (GPL-3.0-or-later), later than that: which program's dispatches are held, and to what (`render/runaway.rs`, `2ceec4f`, samblian);
   that a reflection without end is bright, not black (`shaders/rr_energy.hlsl`, `5f4b424`, after Bionov's for larp-more-better);
-  that a table too long for its room is refused (`render/recorder.rs`, `563f991`, Ibn_razzi after hungryshark).
+  that a table too long for its room is refused (`render/recorder.rs`, `563f991`, Ibn_razzi after hungryshark);
+  that a DLSS model not chosen goes by the usual engine's rule, not M at every quality (`render/dlss.rs`, `given`, `866b032c`, Ibn_razzi): the idea and
+  their measure of it, 37 against 34 frames a second at 4K Quality on an RTX 4070 SUPER. The rule is the one this project had (`docs/credits.md`).
 
 `crates/leonida-native-pc/src/system/aim.rs` (`Press`), `streamed.rs` (`ASKS`)
 
@@ -1676,3 +1678,13 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 - The barriers around the two gathers: after `fablinoo/kelvaroq` (GPL-3.0-or-later) by way of `DismalWraps/Palmline` (`5518716`), with `ka1qux/clancy-larp`
   (`de8f57a`) and `iamsandakelum/ravana` (`b16b825`, Sandakelum Senevirathna, GPL-3.0-or-later).
 - The structures' memory that stays: after the usual engine's `../crates/leonida-gpu/src/sparse.rs` (`LEONIDA_RT_STAYS_MAPPED`).
+
+`crates/leonida-native-pc/src/engine/small.rs` (`nearest`) and, for the other engine, `../crates/leonida-game/src/hooks.rs` (`stream_band_near`)
+
+- From hustler-amd (`e7889f9`, its `engine/small.rs`, GPL-3.0-or-later): the way out that gives the nearest textures the finest level at once goes on to where
+  the level is asked for.
+
+`crates/leonida-native-pc/src/engine/textures.rs` (`release_with`)
+
+- After smasimar (`37b2b2ae`) by way of vodka-continued (`2eb0fbc9`, Ibn_razzi, GPL-3.0-or-later): the release of a script's picture goes on behind the
+  title's breakpoint.
