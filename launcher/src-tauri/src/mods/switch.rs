@@ -106,17 +106,29 @@ pub fn lua(name: &str) -> bool {
     name.split_once('/').is_some_and(|(folder, file)| !folder.is_empty() && file.eq_ignore_ascii_case("mod.json"))
 }
 
-/// A file of the mods folder the game loads a mod by: without it, the mod's other files do nothing.
-pub fn loadable(name: &str) -> bool {
-    native(name) || lua(name)
+/// The folder of the mods folder that VISE has to itself, and its library there: the game starts it from there, with the plugins and scripts beside it
+/// (`apps/leonida/src/mod_files.rs`, `start_the_menu_host`).
+pub const VISE: &str = "vise/";
+pub const VISE_CORE: &str = "vise/vise_core.dll";
+
+/// Whether `name` is VISE, or a plugin or a script it runs.
+pub fn of_vise(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let right_in = |folder: &str, kind: &str| lower.strip_prefix(folder).is_some_and(|file| !file.contains('/') && file.len() > kind.len() && file.ends_with(kind));
+    lower == VISE_CORE || right_in("vise/plugins/", ".asi") || right_in("vise/scripts/", ".luau")
 }
 
-/// [`scan`], and the Lua mods the launcher knows (`lua_mods`, by their `mod.json`): those the player keeps there without
-/// it are switched in the game's own menu or by hand, as before.
+/// A file of the mods folder the game loads a mod by: without it, the mod's other files do nothing.
+pub fn loadable(name: &str) -> bool {
+    native(name) || lua(name) || of_vise(name)
+}
+
+/// [`scan`], and the mods in folders the launcher knows (`in_folders`: Lua mods by their `mod.json`, VISE and what it runs): those the
+/// player keeps there without it are switched in the game's own menu or by hand, as before.
 pub fn all(dir: &Path) -> Result<Vec<Item>> {
     let mut items = scan(dir)?;
-    for name in super::import::lua_mods(dir) {
-        let Some((folder, _)) = name.split_once('/') else { continue };
+    for name in super::import::in_folders(dir) {
+        let Some((folder, _)) = name.rsplit_once('/') else { continue };
         // One whose folder leads elsewhere by now is left alone, and does not stop the others.
         if !check_dir(&dir.join(folder)).unwrap_or(false) {
             continue;

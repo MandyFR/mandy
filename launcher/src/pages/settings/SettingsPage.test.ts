@@ -280,29 +280,32 @@ describe('a change goes to the store of its source', () => {
     expect(slider).toHaveAttribute('aria-valuetext', 'High')
   })
 
-  test('trees kept at Ultra show as Medium, and the file keeps its line until they are changed', async () => {
-    const file: Record<string, string> = { tree_quality: 'ultra' }
+  test('global illumination kept at Ultra shows as High, and the file keeps its line until they are changed', async () => {
+    const file: Record<string, string> = { global_illumination_quality: 'ultra' }
     await open({
-      bootstrap: (boot) => ({ ...boot, definitions: [...definitions, def('tree_quality', QUALITY, true)] }),
+      bootstrap: (boot) => ({
+        ...boot,
+        definitions: [...definitions, def('global_illumination_quality', QUALITY, true)],
+      }),
       values: file,
       commands: { saveSettings: async (_dir, changes) => ({ ...Object.assign(file, changes) }) },
       tab: /^Advanced/,
     })
     const user = userEvent.setup()
     await user.click(screen.getByRole('button', { name: /Untested/ }))
-    const slider = within(rowOf('Tree quality')).getByRole('slider')
-    expect(slider).toHaveAttribute('aria-valuetext', 'Medium')
-    // Auto, Low and Medium.
-    expect(slider).toHaveAttribute('aria-valuemax', '2')
+    const slider = within(rowOf('Global illumination quality')).getByRole('slider')
+    expect(slider).toHaveAttribute('aria-valuetext', 'High')
+    // Auto, Low, Medium and High.
+    expect(slider).toHaveAttribute('aria-valuemax', '3')
     // Another setting is written alone.
     stores.settings.setValue('gamma', '18')
     await stores.settings.flush()
-    expect(file).toEqual({ tree_quality: 'ultra', gamma: '18' })
-    expect(slider).toHaveAttribute('aria-valuetext', 'Medium')
+    expect(file).toEqual({ global_illumination_quality: 'ultra', gamma: '18' })
+    expect(slider).toHaveAttribute('aria-valuetext', 'High')
     await user.click(slider)
     await user.keyboard('{ArrowLeft}')
     await stores.settings.flush()
-    expect(file.tree_quality).toBe('low')
+    expect(file.global_illumination_quality).toBe('medium')
   })
 
   test('launch: a select (resolution, through the top-layer list) and the worker count as a number', async () => {

@@ -1020,6 +1020,8 @@ fn drawing(topology: u32, pixel: u64, writes: bool) -> Object {
 /// Draws of every kind into one picture, read by a dispatch after a barrier of the engine's.
 #[test]
 fn draws_of_every_kind_make_the_picture_they_should() {
+    // (The frame's list names every list that runs meanwhile, other tests' too.)
+    let Some(_alone) = Gpu::alone() else { return };
     let _one = crate::render::rr::MEASURES.lock().unwrap_or_else(|e| e.into_inner());
     let quad = format!("#define QUAD\n{FINDS}{COLOURS}");
     let sources = [("vs_6_0", PLACES), ("ps_6_6", &format!("{FINDS}{COLOURS}")), ("ps_6_6", &quad), ("ps_6_0", SHOWS_DEPTH), ("cs_6_0", READS_PICTURE), ("cs_6_0", WRITES_PICTURE)];
@@ -1421,8 +1423,8 @@ fn a_long_list_is_cut_on_intels_newer_cards() {
     TEST_INTEL.set(None);
     let cut = cut.expect("as before");
     assert_eq!(cut.picture, whole.picture);
-    // (More than 108 mesh draws of eight, and fewer than twice as many units with their barriers.)
-    assert!((4..=8).contains(&cut.lists), "{} lists", cut.lists);
+    // (108 mesh draws of four and most with a pipeline of twelve less four, as each puts its own in place behind a barrier; sixteen or fewer in a list.)
+    assert!((3..=9).contains(&cut.lists), "{} lists", cut.lists);
     assert_eq!(meshes("short", 0x61, Some(24), 0).expect("as before").picture, whole.picture);
 }
 
@@ -2385,4 +2387,35 @@ fn what_the_driver_takes_for_each_setting() {
         }
     }
     s.over();
+}
+
+/// A picture that is over with is copied and leaves the card, all by itself. (The copy once counted as something done with it: it was copied time and
+/// again, and never left.)
+#[test]
+fn an_old_picture_goes_to_sleep_by_itself() {
+    use super::super::{asleep::Beds, card, stale};
+    let Some(mut d) = Desk::new("asleep", &[], &[]) else { return };
+    let shape = |width: u32, height: u32| [3, 0, 0, 0, width, 0, height, 1 | 1 << 16, 87, 1, 0, 0, TARGET, 0];
+    let now = 10 * stale::OLD;
+    let frame: Vec<_> = (0..8).map(|n| d.r.textures.of(0xa000 + n, &shape(1280, 720)).expect("a texture")).collect();
+    frame.iter().for_each(|t| t.used.was(now));
+    let old = d.r.textures.of(0xb000, &shape(2560, 1440)).expect("a texture");
+    old.used.was(now - stale::OLD);
+    let mut beds = Beds::default();
+    // SAFETY: the test's context, with nothing open; all that is copied lives on.
+    let mut frames = |d: &mut Desk, n: usize| (0..n).for_each(|_| unsafe { beds.frame_at(&mut d.rec, now) });
+    card::TEST_SHORT.set(Some((false, 8 << 30)));
+    frames(&mut d, 2);
+    assert!(d.r.textures.line().contains("; 0 old pictures with "), "there is room");
+    card::TEST_SHORT.set(Some((true, 8 << 30)));
+    frames(&mut d, 1);
+    assert_eq!(old.used.last(), now - stale::OLD, "it is only read");
+    assert!(d.r.textures.get(0xb000).is_some(), "until the card is through with the copy");
+    frames(&mut d, 8);
+    card::TEST_SHORT.set(None);
+    assert!(d.r.textures.get(0xb000).is_none());
+    assert!(d.r.textures.line().contains("; 1 old pictures with "), "{}", d.r.textures.line());
+    assert!(frame.iter().enumerate().all(|(n, t)| d.r.textures.get(0xa000 + n).is_some_and(|its| Arc::ptr_eq(&its, t))), "the frame's own stay");
+    d.results(1);
+    d.quiet();
 }

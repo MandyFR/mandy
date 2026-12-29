@@ -115,6 +115,22 @@ fn whoever_can_does_it_unless_one_is_named() {
 }
 
 #[test]
+fn with_mfg_unlocker_off_at_the_start_dlss_waits_for_the_next_start_not_fsr() {
+    let waits = dlss_waits_for_next_start;
+    assert!(waits(1, 0, false, false, true));
+    assert!(waits(3, 1, false, false, true));
+    for args in [
+        (0, 0, false, false, true),
+        (1, 2, false, false, true),
+        (1, 0, true, false, true),
+        (1, 0, false, true, true),
+        (1, 0, false, false, false),
+    ] {
+        assert!(!waits(args.0, args.1, args.2, args.3, args.4), "{args:?}");
+    }
+}
+
+#[test]
 fn the_menu_says_what_is_made_or_why_not() {
     let said = |asked, who, wanted, refused| told(&(asked, who, wanted), refused);
     use leonida_core::i18n::{format, text};

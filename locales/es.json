@@ -850,6 +850,8 @@
         "setting.dlss_rr.about.mac": "La red de Apple limpia el grano de las luces y los reflejos del ray tracing: charcos, letreros y suelo quedan más nítidos. Cuesta unos 3 fotogramas por segundo en un M4 Max.",
         "setting.dlss_rr.label": "DLSS Ray Reconstruction",
         "setting.dlss_rr.label.mac": "Limpieza del ray tracing (MetalFX)",
+        "setting.fsr_rr.about": "Limpia el grano de las luces con ray tracing. Experimental. Solo AMD Radeon RX 9000 con FSR. Cuesta imágenes por segundo.",
+        "setting.fsr_rr.label": "FSR Ray Regeneration",
         "setting.raw_reflections.label": "Reflejos sin filtrar",
         "setting.raw_reflections.about": "Reflejos más nítidos: Ray Reconstruction los limpia sola, sin los filtros del juego. Experimental. Solo con Ray Reconstruction. Cuesta fotogramas y algo de memoria de la tarjeta. La imagen se para cerca de un segundo al cambiarlo.",
         "setting.raw_reflections.about.mac": "Reflejos más nítidos: los limpia solo la limpieza del ray tracing, sin los filtros del juego. Experimental. Solo con la limpieza del ray tracing. Cuesta 1 fotograma por segundo más, aproximadamente, en un M4 Max. La imagen se para cerca de un segundo al cambiar.",

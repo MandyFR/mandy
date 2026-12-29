@@ -231,12 +231,11 @@ static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 struct Free {
     local: bool,
     gi_ultra: bool,
-    trees: bool,
 }
 
 impl Free {
-    /// `LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL`, `LEONIDA_RT_GI_ULTRA` and
-    /// `LEONIDA_TREES_ABOVE_MEDIUM`, read once.
+    /// `LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL` and `LEONIDA_RT_GI_ULTRA`, read
+    /// once.
     fn now() -> Free {
         static FREE: OnceLock<Free> = OnceLock::new();
         *FREE.get_or_init(|| {
@@ -244,7 +243,6 @@ impl Free {
             Free {
                 local: on("LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL"),
                 gi_ultra: on("LEONIDA_RT_GI_ULTRA"),
-                trees: on("LEONIDA_TREES_ABOVE_MEDIUM"),
             }
         })
     }
@@ -258,13 +256,12 @@ impl Free {
 /// - `rt_local_shadows`: above Low, lamps cast blocky tiles and dark spots
 ///   indoors, whatever value the title starts with.
 /// - `global_illumination_quality`: at Ultra, white fog outdoors.
-/// - `tree_quality`: above Medium, trees at some distance are gone. The title
-///   has a tree give way to its flat stand-in 1, 1, 1.5 and 2 times as far at
-///   its four levels (a table at +0x62034b8, one reader at +0xdc576f), and
-///   nothing keeps the tree itself that much longer. `imposter_quality` is
-///   free: its two numbers (tables at +0x615a110 and +0x5fc6ef0) are read
-///   where one of four levels is picked for the stand-in's picture
-///   (+0xc7034a, +0xea1c30 and +0xea1c38), at no distance of a tree's.
+///
+/// `tree_quality` is free: above Medium trees at some distance were gone, until
+/// `apps/leonida/src/trees.rs` kept them. So is `imposter_quality`: its two
+/// numbers (tables at +0x615a110 and +0x5fc6ef0) are read where one of four
+/// levels is picked for the stand-in's picture (+0xc7034a, +0xea1c30 and
+/// +0xea1c38), at no distance of a tree's.
 fn held(key: &str, _title: Option<f64>, free: Free) -> Option<(f64, &'static str, &'static str)> {
     match key {
         // Low, the console's own: the title's value read at its first apply
@@ -275,9 +272,6 @@ fn held(key: &str, _title: Option<f64>, free: Free) -> Option<(f64, &'static str
         }
         "global_illumination_quality" if !free.gi_ultra => {
             Some((2.0, "above it outdoor white fog appears", "LEONIDA_RT_GI_ULTRA"))
-        }
-        "tree_quality" if !free.trees => {
-            Some((1.0, "above it trees are gone before their flat stand-ins are there", "LEONIDA_TREES_ABOVE_MEDIUM"))
         }
         _ => None,
     }
@@ -488,7 +482,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             let named = s.choices.iter().find(|c| c.text == t).map(|c| c.value);
             named.or_else(|| t.parse::<f64>().ok().filter(|v| (0.25..=1.0).contains(v)))
         }
-        Target::FrameWarp | Target::RayReconstruction | Target::RawReflections | Target::FramePacer => match text.trim().to_ascii_lowercase().as_str() {
+        Target::FrameWarp | Target::RayReconstruction | Target::RayRegeneration | Target::RawReflections | Target::FramePacer => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             // (On, by the other rules: `leonida_gpu::frame` reads which.)
@@ -673,6 +667,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameWarp => leonida_gpu::framewarp::ask(value == Some(1.0)),
         Target::FrameWarpReach => leonida_gpu::framewarp::ask_reach(value.map(|v| v as f32)),
         Target::RayReconstruction => leonida_gpu::rr::ask(value == Some(1.0)),
+        Target::RayRegeneration => leonida_gpu::regeneration::ask(value == Some(1.0)),
         Target::RawReflections => leonida_gpu::rr::raw::ask(value == Some(1.0)),
         Target::Exposure => leonida_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::Color(part) => leonida_gpu::color::ask(color_part(part), value),
@@ -794,6 +789,7 @@ fn ours_status(target: Target) -> String {
         Target::NeuralLevel => leonida_gpu::dlssnr::level_status(),
         Target::FrameWarp => leonida_gpu::framewarp::status(),
         Target::RayReconstruction => leonida_gpu::rr::status(),
+        Target::RayRegeneration => leonida_gpu::regeneration::status(),
         Target::RawReflections => leonida_gpu::rr::raw::status(),
         Target::Exposure => leonida_gpu::planes::exposure_status(),
         Target::Color(_) => leonida_gpu::color::status(),
@@ -1708,6 +1704,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::RayReconstruction
+            | Target::RayRegeneration
             | Target::RawReflections
             | Target::HudPlacement
             | Target::HudScale
@@ -1788,6 +1785,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::RayReconstruction
+            | Target::RayRegeneration
             | Target::RawReflections
             | Target::HudPlacement
             | Target::HudScale
@@ -2988,46 +2986,29 @@ mod tests {
         let opts = options_with(&keys.map(|key| (key, "ultra")));
         let (after, s) = applied(opts, &keys.map(|key| (key, 1.0)));
         // rt_local_shadows at Low though the title started at medium.
-        assert_eq!(after, [2.0, 0.0, 1.0, 3.0]);
+        assert_eq!(after, [2.0, 0.0, 3.0, 3.0]);
         let now = |key: &str| {
             let o = &s.opts[at(&s.opts, key)];
             (o.wanted.map(|i| o.def.choices[i].text), o.running == o.wanted, o.shown())
         };
         assert_eq!(now("global_illumination_quality"), (Some("high"), true, 3));
         assert_eq!(now("rt_local_shadows"), (Some("low"), true, 1));
-        assert_eq!(now("tree_quality"), (Some("medium"), true, 2));
+        assert_eq!(now("tree_quality"), (Some("ultra"), true, 4));
         assert_eq!(now("imposter_quality"), (Some("ultra"), true, 4));
     }
 
-    /// Trees are kept at Medium, also from a value the title saved in its own settings in an earlier run, and stay at
-    /// Low where that is asked for or is the console's.
-    #[test]
-    fn trees_are_held_at_medium() {
-        use super::{Free, clamp_ultra_setting};
-        let trees = |written, title, trees| {
-            clamp_ultra_setting("tree_quality", written, title, Free { trees, ..Free::default() })
-        };
-        assert_eq!(trees(Some(3.0), Some(0.0), false), Some(1.0));
-        assert_eq!(trees(Some(2.0), Some(1.0), false), Some(1.0));
-        assert_eq!(trees(None, Some(2.0), false), Some(1.0));
-        assert_eq!(trees(Some(1.0), Some(0.0), false), Some(1.0));
-        assert_eq!(trees(Some(0.0), Some(1.0), false), Some(0.0));
-        assert_eq!(trees(None, Some(0.0), false), None);
-        assert_eq!(trees(Some(3.0), Some(0.0), true), Some(3.0));
-    }
-
-    /// A player who had taken Ultra gets Medium in the title and in the menu; the settings file keeps what they wrote,
+    /// A player who had taken Ultra gets High in the title and in the menu; the settings file keeps what they wrote,
     /// comment and all, also once another option is changed.
     #[test]
-    fn a_tree_quality_kept_above_medium_stays_in_the_file() {
-        let dir = std::env::temp_dir().join(format!("leonida-trees-{}", std::process::id()));
+    fn a_quality_kept_above_its_hold_stays_in_the_file() {
+        let dir = std::env::temp_dir().join(format!("leonida-holds-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a scratch folder");
-        let text = "[picture]\ngamma = 18\n\n[untested]\ntree_quality = ultra ; mine\n";
-        let opts = options_with(&[("gamma", "18"), ("tree_quality", "ultra")]);
-        let (after, mut s) = applied(opts, &[("tree_quality", 0.0)]);
-        assert_eq!(after, [1.0]);
-        let trees = &s.opts[at(&s.opts, "tree_quality")];
-        assert_eq!(trees.wanted.map(|i| trees.def.choices[i].text), Some("medium"));
+        let text = "[picture]\ngamma = 18\n\n[untested]\nglobal_illumination_quality = ultra ; mine\n";
+        let opts = options_with(&[("gamma", "18"), ("global_illumination_quality", "ultra")]);
+        let (after, mut s) = applied(opts, &[("global_illumination_quality", 0.0)]);
+        assert_eq!(after, [2.0]);
+        let light = &s.opts[at(&s.opts, "global_illumination_quality")];
+        assert_eq!(light.wanted.map(|i| light.def.choices[i].text), Some("high"));
         s.path = dir.join("settings.ini");
         s.file = file::File::parse(text);
         let gamma = at(&s.opts, "gamma");

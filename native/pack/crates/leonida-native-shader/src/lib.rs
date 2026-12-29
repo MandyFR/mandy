@@ -99,6 +99,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/lower/raw_light.rs"),
         include_str!("emit/lower/raw_rays.rs"),
         include_str!("emit/lower/reflection_color.rs"),
+        include_str!("emit/lower/store_waits.rs"),
         include_str!("emit/lower/tables.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/meshexact.rs"),
@@ -182,6 +183,7 @@ pub const SWITCHES: &[&str] = &[
     "LEONIDA_NATIVE_ROOT_LISTS",
     "LEONIDA_NATIVE_RR",
     "LEONIDA_NATIVE_SHADER_BYTES_APART",
+    "LEONIDA_NATIVE_SHADER_CABLES",
     "LEONIDA_NATIVE_SHADER_DWORD_COMPARES",
     "LEONIDA_NATIVE_SHADER_HELPER_AT_ENTRY",
     "LEONIDA_NATIVE_SHADER_LDS_FENCE",
@@ -190,5 +192,6 @@ pub const SWITCHES: &[&str] = &[
     "LEONIDA_NATIVE_SHADER_NONUNIFORM_HELPER",
     "LEONIDA_NATIVE_SHADER_NO_LIVE_QUADS",
     "LEONIDA_NATIVE_SHADER_OPT",
+    "LEONIDA_NATIVE_SHADER_RAY_SOUND",
     "LEONIDA_NATIVE_SMEM_VEC",
 ];

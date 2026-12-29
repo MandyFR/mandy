@@ -711,6 +711,10 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     if let Some(display) = displays::launch_value(&launch.game_display) {
         child.env("LEONIDA_DISPLAY", display);
     }
+    // Both engines read this name (the native one is told it by its own, `apps/leonida/src/native.rs`).
+    if launch.total_frame_rate == "auto" || launch.total_frame_rate.parse::<u32>().is_ok() {
+        child.env("LEONIDA_FG_FRAME_CAP", &launch.total_frame_rate);
+    }
     // PLAY and what is made before it: the questions to leonida.exe and the benchmark are the usual engine's.
     if writes && native_engine::chosen(config) {
         child.env(native_engine::SWITCH, "1");
@@ -4848,6 +4852,23 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         // A value the launcher does not offer (a hand-edited file) is not passed.
         config.launch.display_mode = "fullscreen".into();
         assert_eq!(passed(&config, &root, "LEONIDA_DISPLAY_MODE"), None);
+    }
+
+    #[test]
+    fn the_total_cap_is_passed_only_when_chosen_and_the_raw_options_win() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut config, root) = play_config(temp.path());
+        assert_eq!(config.launch.total_frame_rate, "default");
+        assert_eq!(passed(&config, &root, "LEONIDA_FG_FRAME_CAP"), None);
+        for cap in ["auto", "120"] {
+            config.launch.total_frame_rate = cap.into();
+            config.validate().unwrap();
+            assert_eq!(passed(&config, &root, "LEONIDA_FG_FRAME_CAP").as_deref(), Some(cap));
+        }
+        config.launch.advanced = "LEONIDA_FG_FRAME_CAP=off".into();
+        assert_eq!(passed(&config, &root, "LEONIDA_FG_FRAME_CAP").as_deref(), Some("off"));
+        config.launch.total_frame_rate = "fast".into();
+        assert_eq!(config.validate().unwrap_err().to_string(), "Choose a total frame-rate cap");
     }
 
     /// HDR is the game's own setting, in settings.ini: passed, it would hold F1's row.

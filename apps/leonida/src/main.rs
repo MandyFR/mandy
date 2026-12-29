@@ -39,6 +39,7 @@ mod join_wake;
 mod known_build;
 mod first_move;
 mod late_mark;
+mod light_cache;
 mod late_unsubscribe;
 #[cfg(test)]
 mod launcher_contract;
@@ -77,6 +78,7 @@ mod stream_speed;
 mod subrender;
 mod reset_pass;
 mod texture_room;
+mod trees;
 mod translate;
 #[cfg(windows)]
 mod virage;
@@ -86,6 +88,7 @@ mod water_order;
 mod weather;
 mod wide;
 mod title_fixes;
+mod world_clear;
 mod world_light;
 mod ziplogs;
 

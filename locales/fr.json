@@ -852,6 +852,8 @@
         "setting.dlss_rr.about.mac": "Le réseau d’Apple nettoie le grain des lumières et des reflets en ray tracing : flaques, enseignes et sol sont plus nets. Coûte environ 3 images par seconde sur un M4 Max.",
         "setting.dlss_rr.label": "DLSS Ray Reconstruction",
         "setting.dlss_rr.label.mac": "Débruitage des rayons (MetalFX)",
+        "setting.fsr_rr.about": "Nettoie le grain des lumières en ray tracing. Expérimental. Cartes AMD Radeon RX 9000 seulement, avec FSR. Coûte des images par seconde.",
+        "setting.fsr_rr.label": "FSR Ray Regeneration",
         "setting.raw_reflections.label": "Reflets bruts",
         "setting.raw_reflections.about": "Des reflets plus nets : Ray Reconstruction les nettoie seul, sans les filtres du jeu. Expérimental. Seulement avec Ray Reconstruction. Coûte des images par seconde et un peu de mémoire de la carte. L’image s’arrête environ une seconde au changement.",
         "setting.raw_reflections.about.mac": "Des reflets plus nets : le débruitage des rayons les nettoie seul, sans les filtres du jeu. Expérimental. Seulement avec le débruitage des rayons. Coûte environ 1 image par seconde de plus sur un M4 Max. L’image s’arrête environ une seconde au changement.",

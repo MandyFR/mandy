@@ -19,6 +19,9 @@ use super::files::File;
 use super::store::{Key, Store};
 use crate::render::{Landing, landed, landing};
 
+#[path = "../../../../../crates/leonida-hle/src/modules/dstorage/paint.rs"]
+mod paint;
+
 /// What was done to a file's bytes, and has to be undone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Packing {
@@ -609,7 +612,7 @@ impl Reads {
                 if unpacker.is_none() {
                     *unpacker = leonida_native_deflate::Decompressor::new();
                 }
-                unpacker.as_mut().ok_or("no memory to unpack it")?.zlib(packed, out).map_err(|e| format!("a packed stream: {e:?}"))
+                unpacker.as_mut().ok_or("no memory to unpack it")?.zlib(packed, out).map_err(|e| format!("a packed stream: {e:?}")).inspect(|&n| paint::correct(stored, &mut out[..n]))
             }
         };
         if unpacks_at.is_some() {

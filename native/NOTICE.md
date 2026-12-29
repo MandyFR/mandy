@@ -110,7 +110,9 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
 - **The engine's own pictures made while the game loads** (`leonida-native-pc` `render/targets_ahead.rs`): Hustler AMD (GPL-3.0-or-later).
 - **A texture that moves before it is filled** (`leonida-native-pc` `render/files_card.rs`): pyrodonkey's Hustler-AMD, by way of Hustler AMD (`2bc16e9`,
   GPL-3.0-or-later).
+- **AMD FSR Ray Regeneration on Radeon RX 9000 cards** (`leonida-native-pc` `render/fsr_regeneration.rs`, `shaders/regeneration_*.hlsl`): Coroq (`ebbf1040`, GPL-3.0-or-later).
 - **Plants thrown up in a field drawn one after the other on an RX 7000** (`leonida-native-pc` `render/programs.rs`): Coroq (`020ea0c9`, GPL-3.0-or-later).
+- **A mesh pipeline and what the layer itself records count in a long list's length on Intel cards** (`leonida-native-pc` `render/recorder.rs`, `crates/leonida-gpu/src/barriers/recorder.rs`): the idea is Coroq's (GPL-3.0-or-later); the weights were measured here.
 - **Constants with an end on AMD's cards** (`leonida-native-pc` `render/pipelines.rs`, `bindings.rs`, `rootsig.rs`, `recorder.rs`): the 19 programs were found by pyrodonkey
   (Hustler-AMD `7a36721`), the view in the root address's place is Hustler AMD's (`a34a4c4`, GPL-3.0-or-later).
 - **Programs for Intel's compiler** (`leonida_native_shader` `emit/mod.rs`, `emit/lower.rs`, `emit/lower/perm.rs`: no killed lane asks its quad, bytes apart, a fence before
@@ -1359,6 +1361,22 @@ The lines of the first commit that named somebody, with their numbers there. The
 
 - 4: before the replacement's own source (`apps/darner/build.rs`).
 
+`shaders/replace/sound_rays.hlsli` (and, for the usual engine, `../shaders/replace/sound_rays.hlsli` and `emit_ray_sound` in
+`../crates/leonida-shader/src/emit/rayquery.rs`)
+
+- After WingVIn 0.1.17 (`246e034a`, `patches/windows/mesa.patch`, `ray_is_sound`, GPL-3.0-or-later): which rays the card is not given. There it is done in the driver.
+
+`crates/leonida-native-shader/src/emit/by_hash.rs` (`CABLES`)
+
+- After WingVIn 0.1.17 (`246e034a`, `crates/pengvin-gpu/src/d3d12x/cables.rs`, GPL-3.0-or-later): the noise that takes a thin
+  cable's pixels away. (There the width it is given goes too; here that stays.) The places in this build of the title and the rounded cables are ours.
+
+`crates/leonida-native-shader/src/emit/by_hash/code.rs` ("The light scattered under skin") and, for the usual engine,
+`../crates/leonida-shader/src/emit/by_hash/code.rs` (the same)
+
+- After PengVIn 0.3.3 (`ea4357c`, `crates/pengvin-gpu/src/d3d12x/skin_tiles.rs`, GPL-3.0-or-later): skin's tile found by the picture's size. The compute
+  programs, the words for this build and the tests are ours.
+
 `shaders/replace/trace_shadow_rays.hlsli`
 
 - 31: (8x8 blocks of dark or lit pixels). From VODKA (#1601, after hodenbaer #2460; GPL-3.0-or-later).
@@ -1506,3 +1524,43 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
 - From Yotikz (Kosko4578, `1f1711e2c`, `emit/bitcode/weave.rs`, GPL-3.0-or-later): several of a mesh group's lanes in one thread. Which programs it is
   for, the file beside the pack and the tests are ours.
+
+`../apps/leonida/src/light_cache.rs`, `../apps/leonida/src/world_clear.rs`
+
+- After WingVIn (`89fc708`, `light_cache.rs` and `world_clear_sync.rs`, GPL-3.0-or-later).
+
+`../crates/leonida-loader/src/title_faults.rs` (`slot`, `names`)
+
+- After KittenSX 0.0.12 (`500e8fb`, `known_faults.rs`, GPL-3.0-or-later).
+
+`crates/leonida-native-loader/src/crash.rs` (`SLOW_FRAMES`), `crates/leonida-native-pc/src/render/card.rs` (`no_stock`)
+and, for the usual engine, `../crates/leonida-gpu/src/driverthreads.rs` (`one_by_one`), `../shaders/replace/gather_classified.hlsli` (the shadow of the
+clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
+
+- After Tequila 0.8.2 (`dc9231d5`, GPL-3.0-or-later).
+
+`../apps/leonida/src/trees.rs`
+
+- After KittenSX 0.0.12 by way of WingVIn (`246e034a`, `tree_handoff.rs`: the four factors), GPL-3.0-or-later.
+
+`../crates/leonida-hle/src/modules/dstorage/paint.rs`
+
+- After WingVIn (`246e034a`, `dstorage/paint.rs`, GPL-3.0-or-later).
+
+`crates/leonida-native-sound/src/quiet.rs`
+
+- After Darner (`f71cb430`, GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/engine/small.rs` (`sun_layers`)
+
+- After Darner (`d3d39780`, GPL-3.0-or-later).
+
+`crates/leonida-native-usual/src/mods.rs` (`Header`) and, for both engines, `../apps/leonida/src/host_name.rs` (`apply_path`), `mod_files.rs`
+(`start_the_menu_host`)
+
+- After Tequila 0.8.2 (`dc9231d5`, its `mods.rs`, GPL-3.0-or-later): that mods look for the program by its size, its beginning and its path. The code is ours.
+
+`crates/leonida-native-pc/src/render/clock.rs` (`Answers`), `views.rs` (`unwritten`) and
+`crates/leonida-native-pc/shaders/stretch.hlsl` (`clean`), `screen.hlsl` (`lifted` in HDR)
+
+- After Tequila 0.8.2 (`6d9d9136`, `0bb9b166`, `7d757965`, `b2ede9d7`, GPL-3.0-or-later); the second is after VK 0.9.2 #1272 (GPL-3.0-or-later) there.

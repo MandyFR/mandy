@@ -852,6 +852,8 @@
         "setting.dlss_rr.about.mac": "Apples Netz entfernt das Rauschen aus Licht und Spiegelungen des Ray Tracings: Pfützen, Schilder und Boden werden schärfer. Kostet etwa 3 Bilder pro Sekunde auf einem M4 Max.",
         "setting.dlss_rr.label": "DLSS Ray Reconstruction",
         "setting.dlss_rr.label.mac": "Ray-Tracing-Entrauschung (MetalFX)",
+        "setting.fsr_rr.about": "Entfernt das Rauschen von Raytracing-Licht. Experimentell. Nur AMD Radeon RX 9000 mit FSR. Kostet Bilder pro Sekunde.",
+        "setting.fsr_rr.label": "FSR Ray Regeneration",
         "setting.raw_reflections.label": "Rohe Spiegelungen",
         "setting.raw_reflections.about": "Schärfere Spiegelungen: Ray Reconstruction säubert sie allein, ohne die Filter des Spiels. Experimentell. Nur mit Ray Reconstruction. Kostet Bilder pro Sekunde und etwas Speicher der Karte. Beim Umschalten steht das Bild etwa eine Sekunde.",
         "setting.raw_reflections.about.mac": "Schärfere Spiegelungen: Die Ray-Tracing-Entrauschung säubert sie allein, ohne die Filter des Spiels. Experimentell. Nur mit der Ray-Tracing-Entrauschung. Kostet etwa 1 weiteres Bild pro Sekunde auf einem M4 Max. Beim Umschalten steht das Bild etwa eine Sekunde.",

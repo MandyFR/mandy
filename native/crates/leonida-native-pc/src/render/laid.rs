@@ -54,7 +54,7 @@ fn is_radar(width: u32, height: u32, format: u32) -> bool {
 /// How much lighter the dark parts of it get, the bits of it.
 static LIFT: AtomicU32 = AtomicU32::new(0);
 
-/// 0 (not at all) to 0.3 of the screen's white. (On an ordinary screen only.)
+/// 0 (not at all) to 0.3: of the screen's white on an ordinary one, a tenth of how many times more light on one in HDR (`shaders/screen.hlsl`).
 pub(crate) fn set_lift(lift: f32) {
     LIFT.store(if lift.is_finite() { lift.clamp(0.0, 0.3) } else { 0.0 }.to_bits(), Relaxed);
 }

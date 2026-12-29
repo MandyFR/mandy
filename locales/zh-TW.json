@@ -863,6 +863,8 @@
         "setting.dlss_rr.about.mac": "Apple 的網路清除光線追蹤的光照與反射中的雜訊：水窪、招牌和地面更清晰。在 M4 Max 上每秒約少 3 格。",
         "setting.dlss_rr.label": "DLSS 光線重建",
         "setting.dlss_rr.label.mac": "光線追蹤降噪（MetalFX）",
+        "setting.fsr_rr.about": "清除光線追蹤光照中的噪點。實驗性。僅限使用 FSR 的 AMD Radeon RX 9000。會降低幀率。",
+        "setting.fsr_rr.label": "FSR 光線再生",
         "setting.raw_reflections.label": "原始反射",
         "setting.raw_reflections.about": "反射更清晰：只由 Ray Reconstruction 清理，不用遊戲自己的濾鏡。實驗性。僅在 Ray Reconstruction 開啟時有效。會降低影格率並佔用一些顯示記憶體。切換時畫面會停頓約一秒。",
         "setting.raw_reflections.about.mac": "更清晰的反射：僅由光線追蹤降噪處理，不用遊戲內建的濾鏡。實驗性功能。僅在開啟光線追蹤降噪時有效。在 M4 Max 上每秒再少約 1 格。切換時畫面會停頓約一秒。",

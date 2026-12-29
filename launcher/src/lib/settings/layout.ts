@@ -127,6 +127,7 @@ const action = (key: Extract<OwnSource, { kind: 'action' }>['key']): OwnSource =
 const FRAME_GENERATION_OFF: DimCondition = { id: 'frame_generation', is: ['default', 'off'] }
 const UPSCALER_OFF: DimCondition = { id: 'upscaler', is: 'off' }
 const NOT_DLSS: DimCondition = { id: 'upscaler', is: ['off', 'fsr', 'xess'] }
+const NOT_FSR: DimCondition = { id: 'upscaler', is: ['off', 'dlss', 'xess'] }
 const RECONSTRUCTION_OFF: DimCondition = { id: 'dlss_rr', is: ['default', 'off'] }
 const MOTION_BLUR_OFF: DimCondition = { id: 'motion_blur', is: 'off' }
 
@@ -161,6 +162,7 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
       row('upscaler_sharpening', setting('upscaler_sharpening'), 'stepper', { dimWhen: UPSCALER_OFF }),
       row('dlss_rr', setting('dlss_rr'), 'switch', { dimWhen: NOT_DLSS }),
       row('raw_reflections', setting('raw_reflections'), 'switch', { dimWhen: [NOT_DLSS, RECONSTRUCTION_OFF] }),
+      row('fsr_rr', setting('fsr_rr'), 'switch', { dimWhen: NOT_FSR }),
       own(
         'dlssPreset',
         launch('dlssPreset'),
@@ -253,6 +255,30 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         },
       ),
       row('frame_rate', setting('frame_rate'), 'segmented'),
+      // `frame_rate` counts the game's own frames; this one all that are shown, generated ones too.
+      own(
+        'totalFrameRate',
+        launch('totalFrameRate'),
+        'select',
+        { label: 'settings.graphics.totalFrameRate.label', hint: 'settings.graphics.totalFrameRate.hint' },
+        {
+          options: [
+            opt('default', 'settings.graphics.totalFrameRate.option.default'),
+            opt('auto', 'settings.graphics.totalFrameRate.option.auto'),
+            opt('60', 'settings.graphics.totalFrameRate.option.60'),
+            opt('90', 'settings.graphics.totalFrameRate.option.90'),
+            opt('116', 'settings.graphics.totalFrameRate.option.116'),
+            opt('120', 'settings.graphics.totalFrameRate.option.120'),
+            opt('138', 'settings.graphics.totalFrameRate.option.138'),
+            opt('144', 'settings.graphics.totalFrameRate.option.144'),
+            opt('158', 'settings.graphics.totalFrameRate.option.158'),
+            opt('165', 'settings.graphics.totalFrameRate.option.165'),
+            opt('180', 'settings.graphics.totalFrameRate.option.180'),
+            opt('224', 'settings.graphics.totalFrameRate.option.224'),
+            opt('240', 'settings.graphics.totalFrameRate.option.240'),
+          ],
+        },
+      ),
       // No tearing. `sync_interval` below is the title's own count of refreshes a frame, shown only without a cap.
       own('vsync', { kind: 'f1', key: 'vsync' }, 'switch', {
         label: 'settings.graphics.vsync.label',

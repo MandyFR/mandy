@@ -12,7 +12,7 @@ use super::figures::Figures;
 use super::load::Load;
 use crate::render::figures::{Made, Runs};
 use crate::render::rr::State;
-use crate::{render, system};
+use crate::render;
 
 /// How often there are new numbers.
 const EVERY: Duration = Duration::from_millis(500);
@@ -245,7 +245,7 @@ impl Shown {
                 times: self.numbers.last.clone(),
                 vram: self.numbers.card_memory.map(|[has, may]| (mb(has), mb(may))),
                 ram: self.numbers.memory.map(|[game, free]| Ram { game: mb(game), free: mb(free), total: mb(super::load::all_memory()) }),
-                preset: system::model().trim_start_matches("Xbox "),
+                preset: crate::start::shown_as(),
                 render: made.upscaler.map(|(_, drawn)| drawn),
                 output: made.output,
                 making,

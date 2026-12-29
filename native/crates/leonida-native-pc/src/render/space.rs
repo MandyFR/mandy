@@ -102,7 +102,7 @@ const LOW_SHORT: usize = LOW / 2;
 /// `LEONIDA_NATIVE_RENDER_RESERVE_IN_HOLES=0`: the reserve is empty heaps on such cards too, as many as [`LOW`] is.
 fn in_holes() -> bool {
     static IS: OnceLock<bool> = OnceLock::new();
-    *IS.get_or_init(|| unless_off("LEONIDA_NATIVE_RENDER_RESERVE_IN_HOLES")) && (card::short() || card::small())
+    *IS.get_or_init(|| unless_off("LEONIDA_NATIVE_RENDER_RESERVE_IN_HOLES")) && (card::no_stock() || card::small())
 }
 fn unless_off(name: &str) -> bool {
     !std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
@@ -633,7 +633,7 @@ fn low_addresses() -> Option<Second> {
 
 impl Drop for Space {
     fn drop(&mut self) {
-        self.mapper.settle();
+        self.mapper.end();
     }
 }
 
@@ -1816,7 +1816,7 @@ impl Space {
             let bytes = |t: &Tiles| t.heap.as_ref().map_or(0, |h| if h.spill { 0 } else { h.bytes });
             let left = remaining.get_or_insert_with(|| b.heaps.iter().filter(|t| idle(t)).map(bytes).sum::<u64>());
             let its = bytes(&b.heaps[n as usize]);
-            if its != 0 && stays_empty(card::short(), in_holes(), *left, b.free.len(), b.heaps[n as usize].shows.len()) {
+            if its != 0 && stays_empty(card::no_stock(), in_holes(), *left, b.free.len(), b.heaps[n as usize].shows.len()) {
                 spared.push(b.heaps[n as usize].emptied(now, n));
             } else if let Some(heap) = self.nothing_leads_to(b, n) {
                 going.push(heap);
@@ -2805,6 +2805,26 @@ mod tests {
         assert!([Some("0"), Some(" off ")].iter().all(|said| !frames_on_card(true, *said)));
     }
 
+    /// Its memory goes with it: who still has the mapper then sends no copy there. (The card would write to what is another's by now.)
+    #[test]
+    fn nothing_is_copied_to_a_space_that_is_gone() {
+        let Some(gpu) = Gpu::get() else { return };
+        let mut space = Space::by_copies(&gpu.device).expect("the space");
+        space.frames_on_card = true;
+        let own = space.arena(3 << 34, 4 * GRANULE, GRANULE, GRANULE).expect("the arena") + GRANULE as usize;
+        let (mapper, sent) = (space.mapper.clone(), |m: &Mapper| m.copies_sent());
+        // SAFETY: inside the block, which is mapped for as long as the space is there.
+        assert!(unsafe { space.written_back(own, 64) });
+        let first = sent(&mapper);
+        assert!(first != 0, "it goes");
+        // SAFETY: as above.
+        assert!(unsafe { space.written_back(own, 64) });
+        drop(space);
+        mapper.before(&gpu.queue).expect("nothing to wait for");
+        assert_eq!(sent(&mapper), first, "and this does not");
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
     /// There the card can have the frames' data in memory of its own: it sees all of it that the engine said it is done with, and nothing else.
     #[test]
     fn without_resizable_bar_the_frames_data_goes_to_the_cards_own_memory() {
@@ -2833,7 +2853,17 @@ mod tests {
                     // SAFETY: as above.
                     unsafe { if n < 100 { assert!(space.written_back(own + off, n)) } else { space.written_back_whole(own + off, n) } };
                     must[off..off + n].copy_from_slice(&mine[off..off + n]);
-                    assert!(seen() == must, "turn {turn}, {n} bytes at {off}: the card read something else");
+                    let card = seen();
+                    let other: Vec<usize> = (0..must.len()).filter(|&i| card[i] != must[i]).collect();
+                    assert!(
+                        other.is_empty(),
+                        "turn {turn}, {n} bytes at {off}: the card read something else in {} places, {:?} to {:?}; now {}; {}",
+                        other.len(),
+                        other.first(),
+                        other.last(),
+                        if seen() == must { "right" } else { "still" },
+                        sent()
+                    );
                 }
                 // What the card wrote there meanwhile is overwritten too, though the engine says the same again.
                 let (window, at) = space.place(frames + READ).expect("a window");

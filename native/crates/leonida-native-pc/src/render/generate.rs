@@ -221,14 +221,26 @@ fn told((asked, who, wanted): &(u32, Generator, Result<u32, String>), refused: b
     if made < *asked { said + " " + &format("status.fg_most", &[&(made + 1)]) } else { said }
 }
 
+/// Whether frames turned on now wait for DLSS at the next start: the card's DLSS is through MFG Unlocker and Streamline, and frame generation was off at the start (`unlocker_waits_for_next_start`).
+fn dlss_waits_for_next_start(count: u32, number: u32, dlss_offered: bool, streamline: bool, unlocker_waits: bool) -> bool {
+    unlocker_waits && !streamline && !dlss_offered && count > 0 && matches!(number, 0 | 1)
+}
+
 /// How many the player asks for, who is to make them, and how many are made to each frame, or why none.
 pub(super) fn stands() -> (u32, Generator, Result<u32, String>) {
     let (count, number, answers) = (ASKED.load(Relaxed), WHO.load(Relaxed), answers());
     let streamline = super::streamline::live();
     static MAC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let mac = *MAC.get_or_init(crate::panels::on_mac);
-    let who = chosen(number, [answers[0].is_ok() || streamline, answers[1].is_ok(), answers[2].is_ok(), answers[3].is_ok()], mac);
+    let dlss = answers[0].is_ok() || streamline;
+    let mut who = chosen(number, [dlss, answers[1].is_ok(), answers[2].is_ok(), answers[3].is_ok()], mac);
+    let waits = dlss_waits_for_next_start(count, number, dlss, streamline, super::streamline::unlocker_waits_for_next_start());
+    if waits {
+        // (FSR is no stand-in for DLSS here: the player asked for DLSS's pictures, which Streamline makes at the next start.)
+        who = Generator::Dlss;
+    }
     let wanted = match allowed(count, who, number, &answers) {
+        _ if waits => Err(later(Generator::Dlss)),
         // (So are they Intel's.)
         Ok(1..) if crate::classic::xefg::presents() => Err(later(who)),
         // (The window is Streamline's until the game ends.)

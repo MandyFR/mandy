@@ -73,6 +73,21 @@ fn a_bright_pixel_leaves_no_dark_ring_and_nothing_comes_in_from_outside() {
 }
 
 #[test]
+fn what_is_no_number_or_has_no_end_is_no_light() {
+    let Some(gpu) = Gpu::get() else { return };
+    let at = made(&gpu, [0.0, 0.0], |x, y| match (x, y) {
+        (4, 4) => f32::INFINITY,
+        (8, 4) => f32::NAN,
+        (12, 4) => -3.0,
+        _ => 0.5,
+    });
+    for (x, y) in (0..TO[1]).flat_map(|y| (0..TO[0]).map(move |x| (x, y))) {
+        assert!((0.0..=0.5001).contains(&at(x, y)), "{x} {y}: {}", at(x, y));
+    }
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
+#[test]
 fn only_the_first_few_in_a_row_are_stretched() {
     assert!(wanted(0) && wanted(FEW - 1) && !wanted(FEW) && !wanted(u32::MAX));
 }

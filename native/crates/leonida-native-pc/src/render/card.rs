@@ -72,6 +72,17 @@ impl Radeon {
 }
 
 static RADEON: OnceLock<Option<Radeon>> = OnceLock::new();
+static RX_9000: OnceLock<bool> = OnceLock::new();
+
+/// Navi 48 and Navi 44, by a card's maker and number.
+fn of_rx_9000(vendor: u32, device: u32) -> bool {
+    vendor == 0x1002 && matches!(device, 0x7550..=0x755f | 0x7590..=0x759f)
+}
+
+/// Whether the renderer's card is a Radeon RX 9000 with AMD's own driver: not under Wine. (No until there is one.)
+pub(super) fn is_rx_9000() -> bool {
+    RX_9000.get().copied().unwrap_or(false)
+}
 
 /// Intel's cards by their kind, told apart as the classic renderer does (`leonida-gpu`, `arc.rs`): what their driver is spared goes by that ([`intel`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,6 +157,16 @@ pub(super) fn intel() -> Option<Intel> {
 /// Whether the renderer's card is one of Intel's, whoever's driver it has.
 pub(super) fn intels() -> bool {
     intel().is_some() || super::figures::card_ids().is_some_and(|(vendor, ..)| vendor == 0x8086)
+}
+
+/// Memory of commands of our own that the card is through with (an allocator and its list): it goes, or stays until the game ends. `LEONIDA_KEEP_COMMAND_MEMORY`,
+/// the classic renderer's switch, by itself on with Intel's cards: an Arc B580 stopped, reading its driver's own memory, once an allocator other lists
+/// had followed was released. (Those of the frames' lists are kept on every card: [`super::submit`].)
+pub(super) fn through_with<T>(commands: T) {
+    static ASKED: OnceLock<Option<String>> = OnceLock::new();
+    if for_intel(ASKED.get_or_init(|| std::env::var("LEONIDA_KEEP_COMMAND_MEMORY").ok()).as_deref(), Intel::any) {
+        std::mem::forget(commands);
+    }
 }
 
 /// Whether something Intel's driver is spared is on: what its switch says (`asked`: `0` or `off`, `1` or `on`), else what `usual` says of the
@@ -271,6 +292,9 @@ const SHORT: u64 = 768 << 20;
 /// (origin: NOTICE.md)
 const NOT_SHORT: u64 = SHORT + (256 << 20);
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
+/// With less than this left there is no room even for what is about to be wanted.
+const FULL: u64 = 256 << 20;
+static IS_FULL: AtomicBool = AtomicBool::new(false);
 /// What Windows gave us of the card's memory when it was last asked (0: it was not, or does not say).
 static ROOM: AtomicU64 = AtomicU64::new(0);
 
@@ -285,6 +309,11 @@ pub(super) fn look() {
     let there = memory_used();
     ROOM.store(there.map_or(0, |[_, room]| room), Relaxed);
     IS_SHORT.store(there.is_some_and(|[used, room]| is_short(IS_SHORT.load(Relaxed), used, room)), Relaxed);
+    IS_FULL.store(there.is_some_and(|[used, room]| is_full(used, room)), Relaxed);
+}
+
+fn is_full(used: u64, room: u64) -> bool {
+    used + FULL > room
 }
 
 fn is_short(was: bool, used: u64, room: u64) -> bool {
@@ -312,6 +341,22 @@ pub(super) fn short() -> bool {
         return short;
     }
     IS_SHORT.load(Relaxed)
+}
+
+/// Whether empty heaps for buffers are too much to keep. A card with little memory gives them back as soon as it is [`short`]. One with more has all its
+/// buffers on it however short it is, and it is the textures of a street that is being loaded that make it short: the frames that need heaps then make
+/// them all the same, some milliseconds for each, while everybody waits (44.6 ms in one frame of an RTX 5070). It keeps them until it is all but full.
+/// (origin: NOTICE.md)
+pub(super) fn no_stock() -> bool {
+    #[cfg(test)]
+    if let Some((short, _)) = TEST_SHORT.get() {
+        return short;
+    }
+    no_stock_with(small(), short(), IS_FULL.load(Relaxed))
+}
+
+fn no_stock_with(small: bool, short: bool, full: bool) -> bool {
+    if small { short } else { full }
 }
 
 /// What is kept for so long with nothing in it is not wanted any more.
@@ -633,6 +678,7 @@ pub(super) fn make() -> Result<(), String> {
         super::shorter::drawn_with(said.VendorId);
         super::packed::drawn_with(said.VendorId, crate::panels::on_wine());
         super::woven::drawn_with(said.VendorId, crate::panels::on_wine());
+        RX_9000.get_or_init(|| of_rx_9000(said.VendorId, said.DeviceId) && !crate::panels::on_wine());
         if let Some(kind) = *RADEON.get_or_init(|| Radeon::of(said.VendorId, said.DeviceId)) {
             tracing::info!("PC renderer: one of AMD's cards ({kind:?}, {:#06x}): made for with the care its driver wants", said.DeviceId);
         }
@@ -661,6 +707,17 @@ mod tests {
         let with_left = |was, left| is_short(was, room - left, room);
         assert_eq!([with_left(false, SHORT), with_left(false, SHORT - 1)], [false, true]);
         assert_eq!([with_left(true, SHORT), with_left(true, NOT_SHORT - 1), with_left(true, NOT_SHORT)], [true, true, false]);
+    }
+
+    /// Empty heaps go back from a small card when it is short, from a larger one when there is no room left.
+    #[test]
+    fn a_larger_card_keeps_its_stock_until_it_is_all_but_full() {
+        const MIB: u64 = 1 << 20;
+        let room = 11_000 * MIB;
+        assert!(is_short(false, room - 500 * MIB, room) && !is_full(room - 500 * MIB, room), "short, and not full");
+        assert_eq!([is_full(room - FULL, room), is_full(room - FULL + 1, room)], [false, true]);
+        assert_eq!([(true, true, false), (true, false, false)].map(|(small, short, full)| no_stock_with(small, short, full)), [true, false]);
+        assert_eq!([(false, true, false), (false, true, true)].map(|(small, short, full)| no_stock_with(small, short, full)), [false, true]);
     }
 
     #[test]
@@ -728,6 +785,27 @@ mod tests {
         TEST_RADEON.set(Some(Radeon::Rdna3));
         assert_eq!(said(None), [false; 2], "one of AMD's");
         TEST_RADEON.set(None);
+    }
+
+    #[test]
+    fn memory_of_commands_stays_on_intels_cards_alone() {
+        let commands = std::sync::Arc::new(());
+        through_with(commands.clone());
+        assert_eq!(std::sync::Arc::strong_count(&commands), 1);
+        TEST_INTEL.set(Some(Intel::Second));
+        through_with(commands.clone());
+        TEST_INTEL.set(None);
+        assert_eq!(std::sync::Arc::strong_count(&commands), 2);
+    }
+
+    #[test]
+    fn an_rx_9000_is_known_by_its_number() {
+        for device in [0x7550, 0x7551, 0x7590] {
+            assert!(of_rx_9000(0x1002, device), "{device:#x}");
+        }
+        for (vendor, device) in [(0x1002, 0x744c), (0x1002, 0x73bf), (0x1002, 0x1586), (0x1002, 0x9999), (0x10de, 0x7550), (0x8086, 0xe20b)] {
+            assert!(!of_rx_9000(vendor, device), "{vendor:#x} {device:#x}");
+        }
     }
 
     #[test]

@@ -77,6 +77,11 @@ impl Card {
         Card { device, generation, integrated }
     }
 
+    /// A Radeon RX 9000: the cards AMD's networks for ray tracing are made for ([`crate::regeneration`]).
+    pub(crate) fn is_rx_9000(&self) -> bool {
+        self.generation == Some(Rdna::Four)
+    }
+
     /// Whether its graphics are of RDNA 2 or later: those that trace rays, on which other ports measured the defaults
     /// that ask this. False for an id the table does not know.
     pub(crate) fn traces(&self) -> bool {

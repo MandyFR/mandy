@@ -1049,6 +1049,7 @@ impl Card {
     /// Their memory goes back, the resources first.
     fn let_go(&self, some: Vec<(ID3D12Resource, Place)>) {
         for (resource, place) in some {
+            super::crash::goes(place.bytes, || format!("a file's texture at {:#x} of heap {} of kind {}", place.at, place.heap, place.kind));
             drop(resource);
             self.give(place);
         }
@@ -2236,7 +2237,9 @@ impl Worker {
                     if ours {
                         stays = false;
                     } else {
-                        gone.extend(h.take());
+                        let went = h.take();
+                        went.iter().for_each(|_| super::crash::goes(0, || "a whole heap of the files' textures".into()));
+                        gone.extend(went);
                     }
                 }
             }

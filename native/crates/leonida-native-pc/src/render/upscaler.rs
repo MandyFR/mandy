@@ -169,6 +169,12 @@ pub(super) fn is_dlss() -> bool {
     taken.unwrap_or_else(asked).who == Who::Dlss
 }
 
+/// The same of AMD's FSR.
+pub(super) fn is_fsr() -> bool {
+    let taken = *held(&TAKEN);
+    taken.unwrap_or_else(asked).who == Who::Fsr
+}
+
 /// The engine makes its picture as large as the screen by itself. (Not before it has asked.)
 pub(super) fn is_own() -> bool {
     (*held(&TAKEN)).is_some_and(|taken| taken.who == Who::Own)

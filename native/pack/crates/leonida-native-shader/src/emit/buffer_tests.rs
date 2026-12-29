@@ -1829,6 +1829,58 @@ pub(super) mod gpu {
         ops.iter().filter(|o| *o == "barrier").count()
     }
 
+    /// Each thread stores to the program's buffer, has what stands `between`, and reads there: translated for a group of 64 (one console wave) on
+    /// a host whose waves have 32 lanes.
+    fn stores_and_reads(between: u32, threads: u32) -> HostShader {
+        let mut body = buffer_store_dword(1, 8, 0).to_vec();
+        body.push(between);
+        body.extend(mubuf(0x0C, 0, 0, 8, false, 0)); // buffer_load_dword v0, s[8:11], 0
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        let shader = build_cs_full(&body, false, [threads, 1, 1], true, false, 0, None, |_| {});
+        lower::TEST_HOST_WAVE32.set(was);
+        shader
+    }
+
+    /// `s_waitcnt_vscnt null, 0` (the wave's stores have landed) with no `s_barrier` beside it: where a group is one console wave, the console's
+    /// compiler took the group's barrier out there. It is translated as that barrier.
+    #[test]
+    fn a_wait_for_stores_alone_is_the_groups_barrier_it_stood_beside() {
+        const STORES_DONE: u32 = 0xBBFD_0000;
+        const S_NOP: u32 = 0xBF80_0000;
+        let (nothing, barrier) = (stores_and_reads(S_NOP, 64), stores_and_reads(S_BARRIER, 64));
+        assert_ne!(barrier.dxil, nothing.dxil);
+        assert_eq!(stores_and_reads(STORES_DONE, 64).dxil, barrier.dxil);
+        lower::store_waits::TEST_DROPPED.set(true);
+        let dropped = stores_and_reads(STORES_DONE, 64);
+        lower::store_waits::TEST_DROPPED.set(false);
+        assert_eq!(dropped.dxil, nothing.dxil, "as it was");
+        // In a group of several waves the others may never come there: only the views are fenced.
+        let several = stores_and_reads(STORES_DONE, 128);
+        assert!(several.dxil != stores_and_reads(S_BARRIER, 128).dxil && several.dxil != stores_and_reads(S_NOP, 128).dxil);
+    }
+
+    /// `by_hash::HALVES_MEET`: in a listed program the halves of the wave meet ahead of the instruction at the listed offset, as a barrier there makes
+    /// them.
+    #[test]
+    fn the_halves_of_a_wave_meet_where_a_program_is_listed_to() {
+        use super::super::by_hash::{Lowering, enter_lowering, lowering_of};
+        const S_NOP: u32 = 0xBF80_0000;
+        // (Behind seven dwords of the start, the store and what stands between.)
+        const BEHIND: &[usize] = &[4 * (7 + 2 + 1)];
+        let listed = |halves_meet| {
+            let _details = enter_lowering(Lowering { halves_meet, ..Lowering::default() });
+            stores_and_reads(S_NOP, 64)
+        };
+        assert_eq!(listed(BEHIND).dxil, stores_and_reads(S_BARRIER, 64).dxil);
+        assert_eq!(listed(&[]).dxil, stores_and_reads(S_NOP, 64).dxil);
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        let culls = lowering_of(0x1c4b_3c05_47e3_e6fa).halves_meet;
+        lower::TEST_HOST_WAVE32.set(Some(false));
+        let whole = lowering_of(0x1c4b_3c05_47e3_e6fa).halves_meet;
+        lower::TEST_HOST_WAVE32.set(was);
+        assert_eq!((culls, whole), (&[0x51f8][..], &[][..]), "a host wave of 64 lanes is the console's");
+    }
+
     /// Clears, a loop of atomics in a region not every lane enters, and a read of another
     /// thread's part behind it, as the program `by_hash::OWN_PART_LDS` names. By hand, the
     /// meetings asked for: before each of the two clears, before the loop's region and behind it,

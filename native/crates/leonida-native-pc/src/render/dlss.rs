@@ -298,6 +298,8 @@ struct Asked {
     before: Option<rr::View>,
     /// AMD's, or DittoSR's, if that is who does it ([`super::fsr`]).
     fsr: Option<fsr::Context>,
+    /// What cleans its pictures first, on the cards that have it ([`fsr::regeneration`]).
+    cleaner: fsr::regeneration::Stage,
     /// Intel does it ([`super::xess`]), with this once there was a picture.
     by_xess: bool,
     xess: Option<xess::Upscaler>,
@@ -396,6 +398,7 @@ extern "system" fn destroy(context: *mut usize, _memory: usize) -> u32 {
             leave(asked.rays);
             xess::leave(asked.xess);
             held(&LEFT_FSR).extend(asked.fsr.map(|context| (Instant::now(), context)));
+            fsr::regeneration::leave(asked.cleaner);
         }
         None => return WRONG,
     }
@@ -702,7 +705,25 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     } else {
         None
     };
-    let used: Vec<_> = [&color, &depth, &vectors, &out].into_iter().chain(&exposure).chain(masks.iter().flatten()).chain(found.iter().flat_map(|f| f.textures())).cloned().collect();
+    // (AMD's network may clean the picture before AMD's FSR has it.)
+    let to_clean = fsr::regeneration::Said {
+        render,
+        jitter,
+        planes: [number(0x19C), number(0x1A0)],
+        vectors_scale: [number(0x170), number(0x174)],
+        pre_exposure: number(0x194),
+        reset,
+        exposure: exposure.is_some(),
+        marks: asked.flags,
+    };
+    let cleanable = if asked.fsr.as_ref().is_some_and(fsr::Context::is_amds) { asked.cleaner.find(&renderer, &to_clean, &depth, &vectors) } else { None };
+    let used: Vec<_> = [&color, &depth, &vectors, &out]
+        .into_iter()
+        .chain(&exposure)
+        .chain(masks.iter().flatten())
+        .chain(found.iter().chain(&cleanable).flat_map(|f| f.textures()))
+        .cloned()
+        .collect();
     let mut done = Err("no list to be had".to_owned());
     let mut inputs = None;
     let said = super::generate::Said {
@@ -719,18 +740,24 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     let record = |list: &ID3D12GraphicsCommandList7| {
         turn(list, &out.resource, Is::Home, Is::Written);
         if let Some(context) = &mut asked.fsr {
+            let cleaned = cleanable.as_ref().and_then(|found| asked.cleaner.record(&renderer.device, list, found, &color, &to_clean, renderer.space.frames()));
             let textures = [Some(&color), Some(&depth), Some(&vectors), exposure.as_ref(), masks[0].as_ref(), masks[1].as_ref()];
             let mut read: Vec<_> = textures.into_iter().flatten().collect();
             read.sort_by_key(|t| t.id);
             read.dedup_by_key(|t| t.id);
             read.iter().for_each(|t| turn(list, &t.resource, Is::Home, Is::Read));
+            cleaned.iter().for_each(|t| turn(list, t, Is::Home, Is::Read));
             let [a, b, c, d, e, f] = textures.map(|t| t.map(|t| &t.resource));
+            let a = cleaned.as_ref().or(a);
             // SAFETY: the engine's description; an open list of ours, which keeps the textures.
             done = unsafe { context.record(list, desc, [a, b, c, d, e, f, Some(&out.resource)], sharpen::strength()) };
             read.iter().for_each(|t| turn(list, &t.resource, Is::Read, Is::Home));
+            cleaned.iter().for_each(|t| turn(list, t, Is::Read, Is::Home));
             turn(list, &out.resource, Is::Written, Is::Home);
             if done.is_ok() {
                 inputs = super::generate::copied(list, &depth, &vectors, said);
+            } else {
+                asked.cleaner.missed();
             }
             return;
         }

@@ -20,7 +20,7 @@
 //! decode reads the copy ([`copy_let_go`]). One read all the same after it was
 //! let go is found when the list is sent ([`was_read`]).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -61,16 +61,36 @@ pub(crate) fn is_gbuffer(formats: &[u32; 9]) -> bool {
         && formats[8] != 0
 }
 
-static WATCHING: AtomicBool = AtomicBool::new(false);
+/// Who wants the G-buffer: [`FOR_DLSS`], [`FOR_FSR`]. One word, as every bind of targets reads it.
+static WATCHING: AtomicU32 = AtomicU32::new(0);
+/// Ray reconstruction.
+const FOR_DLSS: u32 = 1;
+/// AMD's denoiser (`crate::regeneration`).
+const FOR_FSR: u32 = 2;
+
+fn watch_for(who: u32, on: bool) {
+    if on {
+        WATCHING.fetch_or(who, Relaxed);
+    } else {
+        WATCHING.fetch_and(!who, Relaxed);
+    }
+}
 
 pub(crate) fn watch(on: bool) {
-    WATCHING.store(on, Relaxed);
+    watch_for(FOR_DLSS, on);
+}
+
+pub(crate) fn watch_for_fsr(on: bool) {
+    watch_for(FOR_FSR, on);
+    if !watching() {
+        clear();
+    }
 }
 
 /// Whether target binds are to be shown to [`targets_bound`] (`crate::draw`).
 #[inline]
 pub(crate) fn watching() -> bool {
-    WATCHING.load(Relaxed)
+    WATCHING.load(Relaxed) != 0
 }
 
 struct Seen {

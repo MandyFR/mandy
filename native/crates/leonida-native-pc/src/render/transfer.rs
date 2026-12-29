@@ -303,7 +303,10 @@ impl Recorder {
             };
             for view in targets {
                 match self.targets.get(&r.textures, view, false) {
-                    Ok((_, t)) => list.ClearRenderTargetView(t.at, &get::<[f32; 4]>(value(view)), None),
+                    Ok((_, t)) => {
+                        self.units += COPY;
+                        list.ClearRenderTargetView(t.at, &get::<[f32; 4]>(value(view)), None);
+                    }
                     Err(why) => r.why(&format!("a clear: {why}")),
                 }
             }
@@ -320,6 +323,7 @@ impl Recorder {
                         }
                         if what.0 != 0 {
                             let at = value(of_depth);
+                            self.units += COPY;
                             list.ClearDepthStencilView(t.at, what, get::<f32>(at), get::<u8>(at + 4), None::<&[RECT]>);
                         }
                     }
@@ -389,7 +393,7 @@ impl Recorder {
         let (mut to, mut from, mut len) = (r.space.title_address(to), r.space.title_address(from), len);
         self.reach("a copy", to, len);
         self.reach("a copy", from, len);
-        let list = self.list();
+        let mut list = self.list();
         self.tracker.emit(&list);
         while len != 0 {
             let place = |a: u64| r.space.place_of_any(a).ok_or_else(|| "bytes outside the title's space".to_owned());
@@ -401,7 +405,8 @@ impl Recorder {
                 // SAFETY: as above.
                 unsafe { list.CopyBufferRegion(&other, place, b, b_at + more, run) };
             }
-            self.worked = true;
+            // SAFETY: whoever began the list did so as the engine leaves the context for a copy, and nothing of that is another meanwhile.
+            unsafe { self.grows(&mut list, COPY)? };
             (to, from, len) = (to + run, from + run, len - run);
         }
         // (What reads them waits for the copy.)
@@ -431,6 +436,7 @@ impl Recorder {
             self.tracker.memory();
             self.tracker.emit(&list);
             list.CopyBufferRegion(to, place, from, at, len);
+            self.units += COPY;
             self.worked = true;
             self.tracker.memory();
             self.note(|| format!("{len:#x} bytes at {address:#x} come back for the processor"));
@@ -482,6 +488,7 @@ impl Recorder {
         self.tracker.emit(&list);
         for t in &written {
             self.put_in_place(&list, t);
+            self.units += COPY;
             self.tracker.after_visit(t, Range::whole(t));
         }
         self.tracker.memory();
@@ -540,6 +547,7 @@ impl Recorder {
         let shown = self.shared().space.show(to, bytes, Wants::Always("rows for the processor"));
         let done = self.rows_to(&list, t, level + slice * mips, Rows { address: to, bytes, footprint: at.Footprint }, shown);
         self.leave(&sides);
+        self.units += COPY;
         self.worked = true;
         done
     }
@@ -607,7 +615,7 @@ impl Recorder {
             let (m, mut at) = r.uploads.take(len, 16)?;
             std::ptr::copy_nonoverlapping(get::<*const u8>(from + end::OBJECT), (m.cpu + at as usize) as *mut u8, len as usize);
             self.reach("an update", address, len);
-            let list = self.list();
+            let mut list = self.list();
             self.tracker.emit(&list);
             while len != 0 {
                 let (buffer, place) = r.space.place_of_any(address).ok_or("bytes outside the title's space")?;
@@ -616,7 +624,7 @@ impl Recorder {
                 for (other, place, more, run) in r.space.elsewhere(address, run) {
                     list.CopyBufferRegion(&other, place, &m.resource, at + more, run);
                 }
-                self.worked = true;
+                self.grows(&mut list, COPY)?;
                 (address, at, len) = (address + run, at + run, len - run);
             }
             self.tracker.memory();
@@ -660,6 +668,7 @@ impl Recorder {
             let to_spot = self.spot(&to_side, part.map(|p| p[0]))?;
             let list = self.visit(&[(&to_side, part)]);
             list.CopyTextureRegion(&to_spot.api(), left, top, front, &from_spot.api(), None);
+            self.units += COPY;
             self.wrote(&to_side);
             self.leave(&[(&to_side, part)]);
             Ok(())
@@ -683,6 +692,8 @@ impl Recorder {
                 let whole = |s: &Side| parts(u32::MAX, s.shape());
                 let sides = [(&to_side, whole(&to_side)), (&from_side, whole(&from_side))];
                 self.visit(&sides).CopyResource(&a.resource, &b.resource);
+                // (One for each part, as the driver does it.)
+                self.units += COPY * (a.title.mips * a.title.depth.max(1)).clamp(1, 32);
                 self.wrote(&to_side);
                 self.leave(&sides);
                 return Ok(());
@@ -729,12 +740,20 @@ impl Recorder {
                 }
                 cut => cut,
             };
-            let list = self.visit(&sides);
-            for (a, b) in &spots {
-                list.CopyTextureRegion(&a.api(), x, y, 0, &b.api(), cut.as_ref().map(std::ptr::from_ref));
+            // (Where lists are cut a few parts at a time, so that the next ones may go into another list.)
+            let at_once = if self.cut == 0 { spots.len() } else { 8 };
+            for (n, some) in spots.chunks(at_once.max(1)).enumerate() {
+                if n != 0 && !self.begin() {
+                    return Err("no list for the rest of a texture's parts".into());
+                }
+                let list = self.visit(&sides);
+                for (a, b) in some {
+                    list.CopyTextureRegion(&a.api(), x, y, 0, &b.api(), cut.as_ref().map(std::ptr::from_ref));
+                }
+                self.units += COPY * some.len() as u32;
+                self.wrote(&to_side);
+                self.leave(&sides);
             }
-            self.wrote(&to_side);
-            self.leave(&sides);
             Ok(())
         }
     }
@@ -752,6 +771,7 @@ impl Recorder {
         let list = self.visit(&sides);
         // SAFETY: two textures of one shape; whoever gave the file's keeps it until the list has run.
         unsafe { list.CopyResource(&new.resource, file) };
+        self.units += COPY * new.title.mips.clamp(1, 32);
         self.wrote(&side);
         self.leave(&sides);
     }

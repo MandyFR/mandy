@@ -3787,6 +3787,7 @@ mod tests {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
     crate::rr::report();
+    crate::regeneration::report();
     if ![DLSS, FSR, DITTO, XESS].into_iter().any(ready) {
         return;
     }

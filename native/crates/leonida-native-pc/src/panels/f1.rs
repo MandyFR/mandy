@@ -507,6 +507,8 @@ impl Engine for Native {
             "upscaler" => render::xess::status(),
             // (Off it says so itself, which the row does already.)
             "frame_generation" | "frame_generator" => Some(render::generate::status()).filter(|_| settings::wanted(leonida_native_game::settings::Target::FrameGeneration).is_some_and(|n| n > 0.0)),
+            "total_frame_rate" => render::frames::all_status(),
+            "fsr_rr" => render::fsr::regeneration::status(),
             "neural_rendering" => Some(render::neural::status()),
             "neural_level" => Some(render::neural::level_status()),
             key if key.starts_with("color_") => Some(render::filters_line()),
@@ -534,6 +536,10 @@ impl Engine for Native {
 
     fn has_dlss(&self) -> bool {
         render::has_dlss()
+    }
+
+    fn is_rx_9000(&self) -> bool {
+        render::is_rx_9000()
     }
 
     fn small_console(&self) -> bool {

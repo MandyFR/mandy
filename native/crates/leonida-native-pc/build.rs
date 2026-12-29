@@ -172,6 +172,8 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("glass_panes_even", "glass_panes", "cs_6_0", "main", &[]),
     ("guides", "guides", "cs_6_0", "main", &[]),
     ("quad_mask", "quad_mask", "ps_6_0", "main", &[]),
+    ("regeneration_split", "regeneration_split", "cs_6_0", "main", &[]),
+    ("regeneration_compose", "regeneration_compose", "cs_6_0", "main", &[]),
     ("rays_triangles", "rays", "cs_6_6", "triangles", &[]),
     ("rays_corners", "rays", "cs_6_6", "corners", &[]),
     ("rays_positions", "rays", "cs_6_6", "positions", &[]),
@@ -239,11 +241,11 @@ const LAMPS: ([&str; 5], [&str; 2]) =
     (["96ccb14ef981fd85", "0e64f14fae060d04", "002e93a6cc2aa355", "dbdbf36298727135", "07c93bfb77fecebb"], ["b1eb5db361c10621", "c07823591d4c66c0"]);
 const REPLACE: &str = "../../pack/shaders/replace";
 
-/// Those as `render/renewed.rs` has them (`shadow_atlas_byte.hlsli`), each in the two forms a pack may have it in: one that traces as it is and with every ray
-/// a miss, a filter with its views at registers and in the heap.
+/// Those as `render/renewed.rs` has them (`shadow_atlas_byte.hlsli`), each in the forms a pack may have it in: one that traces as it is, with every ray
+/// a miss and, for AMD's cards, with sound rays alone (`sound_rays.hlsli`), a filter with its views at registers and in the heap.
 fn lamps(dxc: &Path, out: &Path) {
     println!("cargo:rerun-if-changed={REPLACE}");
-    let traced = LAMPS.0.iter().flat_map(|hash| [(hash, "", "", ""), (hash, "-no-rays", "#include \"no_rays.hlsli\"\n", "")]);
+    let traced = LAMPS.0.iter().flat_map(|hash| [(hash, "", "", ""), (hash, "-no-rays", "#include \"no_rays.hlsli\"\n", ""), (hash, "-sound", "#include \"sound_rays.hlsli\"\n", "")]);
     let filters = LAMPS.1.iter().flat_map(|hash| [(hash, "-tabled", "", "-DLEONIDA_NATIVE_PACK_TABLES"), (hash, "", "", "")]);
     for (hash, form, before, more) in traced.chain(filters) {
         let name = format!("lamps-{hash}{form}");

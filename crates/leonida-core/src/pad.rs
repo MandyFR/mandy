@@ -227,7 +227,7 @@ mod tests {
         ("AZERTY", [b"AZERTYUIOP", b"QSDFGHJKL", b"WXCVBN\xBC"]),
         ("QWERTZ", [b"QWERTZUIOP", b"ASDFGHJKL", b"YXCVBNM"]),
         ("Dvorak", [b"\xDE\xBC\xBEPYFGCRL", b"AOEUIDHTN", b"\xBAQJKXBM"]),
-        ("Bepo", [b"B\xDFPO\xC0\xDDVDLJ", b"AUIE\xBCCTSR", b"\xDCYX\xBEK\xDEQ"]),
+        ("Bepo", [b"B\xBAPO\xBF\xDBVDLJ", b"AUIE\xBCCTSR", b"\xDDYX\xBEK\xC0Q"]),
     ];
 
     fn on(name: &str) -> impl Fn(u32) -> u32 + use<> {
@@ -252,7 +252,7 @@ mod tests {
         assert_eq!(here("AZERTY", b"WASDQZE"), b"ZQSDAWE");
         assert_eq!(here("QWERTZ", b"WASDYZ"), b"WASDZY");
         assert_eq!(here("Dvorak", b"WASDQE"), b"\xBCAOE\xDE\xBE", "signs are keys as good as letters");
-        assert_eq!(here("Bepo", b"WASDQE"), b"\xDFAUIBP");
+        assert_eq!(here("Bepo", b"WASDQE"), b"\xBAAUIBP");
     }
 
     #[test]

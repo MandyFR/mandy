@@ -87,6 +87,7 @@ Further changes of this engine's own to the game, each with a switch that leaves
 |---|---|
 | `LEONIDA_NATIVE_PHASE_QUEUE_WAIT=0` | a recording job waits for room when 128 of them wait already; the game itself loses it and ends half a minute later |
 | `LEONIDA_NATIVE_QUEUE_PUT_YIELD=0` | a thread that waits for its turn at one of the game's queues lets others go first instead of keeping its processor busy |
+| `LEONIDA_NATIVE_STEADY_PLACES=0` | a place far from the player that the game's scripts name every now and then stays loaded in between, instead of coming and going in that beat |
 | `LEONIDA_NATIVE_ONE_HAND=0` | one thread at a time brings an animated object up to date |
 | `LEONIDA_NATIVE_RENDER_AMD_FIRST=0` | with one of AMD's cards what is missing is compiled before the game opens the card: AMD's driver keeps nothing of it otherwise |
 | `LEONIDA_NATIVE_OBJECT_ROOM=0` | room for 3,000 of the world's objects in full and for 60,000 things by name; the game has 1,500 and 40,000, and ends itself when they are used up |

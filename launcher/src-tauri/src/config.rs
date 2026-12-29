@@ -69,6 +69,8 @@ pub struct LaunchOptions {
     pub game_display: String,
     /// That display's own name, to show while it is not connected.
     pub game_display_name: String,
+    /// "default" (nothing passed: the game's own choice), "auto" or a number: LEONIDA_FG_FRAME_CAP.
+    pub total_frame_rate: String,
     /// Mandy's advanced options: LEONIDA_* variables as NAME=value, separated by ; or new lines, passed last at
     /// PLAY (they win over the launcher's own).
     pub advanced: String,
@@ -99,6 +101,7 @@ impl Default for LaunchOptions {
             display_mode: DEFAULT.into(),
             game_display: crate::displays::LAST.into(),
             game_display_name: String::new(),
+            total_frame_rate: DEFAULT.into(),
             advanced: String::new(),
             linux_runner: default_linux_runner(),
             use_gamemode: false,
@@ -438,6 +441,13 @@ impl Config {
         ensure!(
             matches!(options.display_mode.as_str(), "default" | "borderless" | "windowed"),
             "Choose a display mode"
+        );
+        ensure!(
+            matches!(
+                options.total_frame_rate.as_str(),
+                "default" | "auto" | "60" | "90" | "116" | "120" | "138" | "144" | "158" | "165" | "180" | "224" | "240"
+            ),
+            "Choose a total frame-rate cap"
         );
         ensure!(
             options.linux_runner.is_empty()

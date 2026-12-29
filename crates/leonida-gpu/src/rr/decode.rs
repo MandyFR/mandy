@@ -264,7 +264,7 @@ fn pass() -> Option<&'static Pass> {
 }
 
 /// Starts making the pass (ray reconstruction was asked for).
-pub(super) fn prepare() {
+pub(crate) fn prepare() {
     let _ = pass();
 }
 
@@ -413,6 +413,12 @@ fn view_format(format: DXGI_FORMAT, srgb: bool) -> DXGI_FORMAT {
         DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => DXGI_FORMAT_R8G8B8A8_UNORM,
         other => other,
     }
+}
+
+/// The format a G-buffer target's bytes are read in as they are.
+pub(crate) fn plain_format(target: &ID3D12Resource) -> DXGI_FORMAT {
+    // SAFETY: a live resource.
+    view_format(unsafe { target.GetDesc() }.Format, false)
 }
 
 /// The root constants: the size, then the camera's axes in the world (the

@@ -83,16 +83,23 @@ fn the_card_comes_to_the_same_bytes() {
 /// All seven, or none of them; and the preparation before play is another one then.
 #[test]
 fn the_programs_of_the_atlas_go_together() {
-    for (hash, forms) in LAMPS {
+    for (lamps, (hash, forms)) in [&LAMPS, &SOUND_LAMPS].into_iter().flat_map(|lamps| lamps.iter().map(move |l| (lamps, *l))) {
         assert_ne!(declared(forms[0]), declared(forms[1]), "{hash:016x}: which of the two a pack has cannot be told");
         for form in forms {
-            assert!(on(all(false, true), hash, Stage::Compute, form).is_some() && on(all(false, false), hash, Stage::Compute, form).is_none(), "{hash:016x}");
+            assert!(on(all(false, lamps), hash, Stage::Compute, form).is_some() && on(all(false, &[]), hash, Stage::Compute, form).is_none(), "{hash:016x}");
         }
         // (A pack for a card that traces no rays gets the form without.)
         let traced = hash != 0xb1eb_5db3_61c1_0621 && hash != 0xc078_2359_1d4c_66c0;
         assert_eq!(forms.iter().map(|form| traces(form)).collect::<Vec<_>>(), [traced, false], "{hash:016x}");
     }
-    assert_ne!(named_by(all(false, true)), named_by(all(false, false)));
+    assert_ne!(named_by(all(false, &LAMPS)), named_by(all(false, &[])));
+    // An AMD card's are other programs that bind the same: a pack's own of either kind gives way to them.
+    assert_ne!(named_by(all(false, &LAMPS)), named_by(all(false, &SOUND_LAMPS)));
+    for ((hash, plain), (other, sound)) in LAMPS.iter().zip(&SOUND_LAMPS) {
+        assert_eq!((hash, declared(plain[0]), declared(plain[1])), (other, declared(sound[0]), declared(sound[1])), "{hash:016x}");
+        assert_eq!((plain[0] == sound[0], plain[1] == sound[1]), (!traces(plain[0]), true), "{hash:016x}");
+        assert_eq!(on(all(false, &SOUND_LAMPS), *hash, Stage::Compute, plain[0]).unwrap(), sound[0], "{hash:016x}");
+    }
     assert_eq!([None, Some(""), Some("1"), Some("0"), Some(" Off ")].map(is_off), [false, false, false, true, true]);
 }
 

@@ -376,7 +376,7 @@ fn outputs() -> windows::core::Result<Vec<IMMDevice>> {
     }
 }
 
-fn id_of(output: &IMMDevice) -> Option<String> {
+pub(crate) fn id_of(output: &IMMDevice) -> Option<String> {
     // SAFETY: Windows' interface; what it allocated is freed.
     unsafe {
         let id = output.GetId().ok()?;

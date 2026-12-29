@@ -849,6 +849,8 @@
         "setting.dlss_rr.about.mac": "Apple’s network cleans the grain of ray-traced light and reflections: puddles, signs and the ground come out sharper. Costs about 3 frames a second on an M4 Max.",
         "setting.dlss_rr.label": "DLSS Ray Reconstruction",
         "setting.dlss_rr.label.mac": "Ray denoising (MetalFX)",
+        "setting.fsr_rr.about": "Cleans the grain of ray-traced light. Experimental. AMD Radeon RX 9000 cards only, with FSR. Costs some frames a second.",
+        "setting.fsr_rr.label": "FSR Ray Regeneration",
         "setting.raw_reflections.label": "Raw reflections",
         "setting.raw_reflections.about": "Sharper reflections: Ray Reconstruction alone cleans them, not the game’s own filters. Experimental. Only with Ray Reconstruction. Costs frames a second and some of the card’s memory. The picture stops for about a second when it changes.",
         "setting.raw_reflections.about.mac": "Sharper reflections: ray denoising alone cleans them, not the game’s own filters. Experimental. Only with ray denoising. Costs about 1 more frame a second on an M4 Max. The picture stops for about a second when it changes.",

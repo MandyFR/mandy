@@ -53,9 +53,8 @@ pub(crate) const ROWS: u64 = 6;
 
 pub(crate) struct Clock {
     heap: ID3D12QueryHeap,
-    answers: ID3D12Resource,
-    /// The answers, for the processor.
-    seen: usize,
+    /// The answers of each queue's lists: two queues may not write into one buffer at a time, wherever in it.
+    answers: [Answers; 2],
     /// As [`MARKS`], [`LISTS`] and [`NAMED`].
     marks: usize,
     lists: usize,
@@ -64,6 +63,30 @@ pub(crate) struct Clock {
     rate: f64,
     sums: Mutex<Sums>,
     names: Mutex<HashMap<u64, String>>,
+}
+
+/// A buffer of timestamps, and where the processor reads it. (It stays mapped as long as it lives.)
+struct Answers {
+    buffer: ID3D12Resource,
+    seen: usize,
+}
+
+impl Answers {
+    fn new(device: &ID3D12Device, count: u32) -> Result<Answers, String> {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let desc = super::space::buffer_desc(u64::from(count) * 8, D3D12_RESOURCE_FLAG_NONE);
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: a plain creation; the descriptions live for the calls.
+        unsafe {
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)
+                .map_err(err("room for timestamps"))?;
+            let buffer = buffer.ok_or("no room for timestamps")?;
+            let mut seen = std::ptr::null_mut();
+            buffer.Map(0, None, Some(&mut seen)).map_err(err("timestamps for the processor"))?;
+            Ok(Answers { buffer, seen: seen as usize })
+        }
+    }
 }
 
 /// Since the last report.
@@ -92,23 +115,15 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Clock {
     fn new(device: &ID3D12Device, (marks_of, lists, named): (usize, usize, [usize; 2])) -> Result<Clock, String> {
         let count = (marks_of * lists) as u32;
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
-        let desc = super::space::buffer_desc(u64::from(count) * 8, D3D12_RESOURCE_FLAG_NONE);
-        // SAFETY: plain creations; the descriptions live for the calls. The buffer stays mapped as long as it lives.
+        // SAFETY: plain creations; the descriptions live for the calls.
         unsafe {
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).map_err(err("a queue to ask"))?;
             let rate = queue.GetTimestampFrequency().map_err(err("the card's clock"))? as f64 / 1000.0;
             let mut marks: Option<ID3D12QueryHeap> = None;
             let of = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: count, NodeMask: 0 };
             device.CreateQueryHeap(&of, &mut marks).map_err(err("timestamps"))?;
-            let mut answers: Option<ID3D12Resource> = None;
-            device
-                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut answers)
-                .map_err(err("room for timestamps"))?;
-            let (heap, answers) = (marks.ok_or("no timestamps")?, answers.ok_or("no room for timestamps")?);
-            let mut seen = std::ptr::null_mut();
-            answers.Map(0, None, Some(&mut seen)).map_err(err("timestamps for the processor"))?;
-            Ok(Clock { heap, answers, seen: seen as usize, marks: marks_of, lists, named, rate, sums: Mutex::default(), names: Mutex::default() })
+            let (heap, answers) = (marks.ok_or("no timestamps")?, [Answers::new(device, count)?, Answers::new(device, count)?]);
+            Ok(Clock { heap, answers, marks: marks_of, lists, named, rate, sums: Mutex::default(), names: Mutex::default() })
         }
     }
 
@@ -130,10 +145,11 @@ impl Clock {
         }
         let first = (open.number * self.marks) as u32;
         let count = open.marks.len() as u32;
-        // SAFETY: as above; the answers have a place for each.
+        // SAFETY: as above; the answers have a place for each, and the queue's own lists alone write there.
         unsafe {
+            let answers = &self.answers[usize::from(open.list.GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE)].buffer;
             open.list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, first + count);
-            open.list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, first, count + 1, &self.answers, u64::from(first) * 8);
+            open.list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, first, count + 1, answers, u64::from(first) * 8);
         }
     }
 
@@ -145,7 +161,7 @@ impl Clock {
             return;
         }
         // SAFETY: the answers of this list, which the card has written: its list is through, and is not used again before this call is.
-        let at = unsafe { std::slice::from_raw_parts((self.seen as *const u64).add(number * self.marks), marks.len() + 1) };
+        let at = unsafe { std::slice::from_raw_parts((self.answers[queue].seen as *const u64).add(number * self.marks), marks.len() + 1) };
         for (i, &kind) in marks.iter().enumerate() {
             let k = s.kinds.entry((queue, kind)).or_default();
             k.0 += at[i + 1].saturating_sub(at[i]);

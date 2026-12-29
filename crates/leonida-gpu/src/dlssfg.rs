@@ -1777,6 +1777,16 @@ impl View {
         View::of_dispatch(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
     }
 
+    /// Where it is in the world.
+    pub(crate) fn place(&self) -> [f32; 3] {
+        [0, 1, 2].map(|j| self.to_world[3][j] as f32)
+    }
+
+    /// Its up and back axes in the world.
+    pub(crate) fn up_and_back(&self) -> [[f32; 3]; 2] {
+        [1, 2].map(|i: usize| [0, 1, 2].map(|j: usize| self.to_world[i][j] as f32))
+    }
+
     /// Where it is, where it looks and its field of view.
     fn pose(&self) -> Pose {
         let row = |i: usize| [0, 1, 2].map(|j| self.to_world[i][j]);

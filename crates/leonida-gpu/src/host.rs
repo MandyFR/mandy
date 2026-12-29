@@ -3330,6 +3330,7 @@ pub(crate) fn removal_context() -> String {
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
+    let _ = write!(text, "; {}", crate::unwritten::said());
     // Never waited for: the thread that holds it may be the one that fails,
     // or wait for something it holds.
     let Some(trail) = try_snapshot(&TRAIL, Clone::clone) else {

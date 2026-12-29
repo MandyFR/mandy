@@ -56,13 +56,43 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
+/// Power cables: a cable keeps all of its pixels.
+///
+/// The title draws a thin cable up to half again as wide as it is, and says how much of that is cable. The pixels of the main picture then go by a noise
+/// that is another in every frame, as many as are too many, and the title's own filter over the frames makes a thin line of what is left. An upscaler
+/// gets loose pixels in place of a line, and makes a frayed rope of them. Here no pixel goes. The width stays the title's: without what it adds a near
+/// cable came out thinner than the title's picture has it, with a broken dark line along its lit side. There are two kinds, one of straight pieces and
+/// one the card rounds, each with its pixel program. The passes for shadows, mirrors and see-through cables are the title's: no noise takes pixels there.
+///
+/// `LEONIDA_NATIVE_SHADER_CABLES=0` leaves the title's code. (With the title's own filter in place of an upscaler too: a pack is made for both.)
+// (origin: NOTICE.md)
+const CABLES: &[Code] = &[
+    // The pixel goes when the noise is above its share of cable: `v_cmpx_gt_f32 v4, v7`. Above itself it never is.
+    cable(2240, 0x9843_5f7c_a605_b139, 0x9C, &[0x7C28_0904]),
+    cable(2240, 0x3391_05b6_bb65_7ffe, 0x9C, &[0x7C28_0904]),
+];
+
+const fn cable(len: usize, fnv: u64, from: usize, words: &'static [u32]) -> Code {
+    Code { len, fnv, from, to: from + 4 * words.len(), words, every_host: true }
+}
+
+/// The programs of [`CABLES`] by their containers.
+const CABLE_PROGRAMS: [u64; 2] = [0xd42a_2d8a_9d2c_954a, 0xff25_dd14_b2e3_c94b];
+
+/// Whether program `h` draws the pixels of the main picture's cables ([`CABLES`]).
+pub fn draws_cables(h: u64) -> bool {
+    CABLE_PROGRAMS.contains(&h)
+}
+
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
+/// The rules of [`CODE`] (and [`CABLES`]) for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
+    let cables = if super::cables() { CABLES } else { &[] };
     CODE.iter()
+        .chain(cables)
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -365,6 +395,30 @@ const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
 /// (`lower`, `point_rounds`). Why: with the entries.
 const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
 
+/// Programs that write a value to group memory under a branch and read it where the lanes have
+/// come together again, with nothing between the two: on the console the wave does one after the
+/// other, but a driver may read first. On every card a fence of the group's memory goes ahead of
+/// each access, as it does for every program of an Intel card ([`super::lds_fence`]); no thread
+/// waits.
+pub(super) const GROUP_FENCES: &[u64] = include!("by_hash/group_fences.rs");
+
+/// Whether program `h` is one of [`GROUP_FENCES`].
+pub fn fences_its_group(h: u64) -> bool {
+    GROUP_FENCES.contains(&h)
+}
+
+/// Where the two halves of a console wave must meet, in programs whose group is that one wave and
+/// whose code relies on its lanes moving together (`lower`, `Lower::view_barrier`): the byte offset
+/// of each instruction the group waits ahead of. What one half reads and the other replaces: with
+/// the entries. Only where the host's waves are of 32 lanes; one of 64 is the console's.
+/// (Origin: docs/credits.md of the classic renderer.)
+const HALVES_MEET: &[(u64, &[usize])] = include!("by_hash/halves_meet.rs");
+
+/// Whether program `h` is one of [`HALVES_MEET`].
+pub fn halves_meet(h: u64) -> bool {
+    HALVES_MEET.iter().any(|e| e.0 == h)
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -396,6 +450,10 @@ pub(super) struct Lowering {
     pub uint_buffer: Option<(u8, u32)>,
     /// [`UNCOUNTED`].
     pub uncounted: Option<Uncounted>,
+    /// [`GROUP_FENCES`].
+    pub group_fence: bool,
+    /// [`HALVES_MEET`].
+    pub halves_meet: &'static [usize],
 }
 
 /// A loop that leaves out what is past a fixed count, made to take it all. (From an earlier port, origin: NOTICE.md.)
@@ -425,7 +483,7 @@ pub(super) fn lowering(c: &Container) -> Lowering {
     lowering_of(hash(c))
 }
 
-fn lowering_of(h: u64) -> Lowering {
+pub(super) fn lowering_of(h: u64) -> Lowering {
     Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
@@ -443,6 +501,8 @@ fn lowering_of(h: u64) -> Lowering {
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
         uncounted: UNCOUNTED.iter().find(|e| e.0 == h).map(|e| e.1),
+        group_fence: fences_its_group(h),
+        halves_meet: HALVES_MEET.iter().find(|e| e.0 == h && super::host_uses_wave32()).map_or(&[], |e| e.1),
     }
 }
 
@@ -471,6 +531,8 @@ thread_local! {
             rounded_points: false,
             uint_buffer: None,
             uncounted: None,
+            group_fence: false,
+            halves_meet: &[],
         }) };
 }
 
@@ -738,7 +800,7 @@ fn rules_digest_with_scoped(
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, cube_array_sample, rounded_points, uint_buffer, own_part, uncounted,
+            bounded_scalar_reads, cube_array_sample, rounded_points, uint_buffer, own_part, uncounted, group_fence, halves_meet,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -779,6 +841,13 @@ fn rules_digest_with_scoped(
                 f.usize(at);
                 f.bool(is);
             });
+        }
+        if group_fence {
+            f.u64(28);
+        }
+        if !halves_meet.is_empty() {
+            f.u64(27);
+            f.list(halves_meet, |f, &at| f.usize(at));
         }
         any = true;
     }
@@ -1408,6 +1477,32 @@ mod tiled_shadow_tests {
     fn every_shadow_program_is_stripped_gone() {
         for h in SHADOWS {
             assert!(stripped_gone_of(h), "{h:#018x}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod cables_tests {
+    use super::{CABLES, CODE};
+
+    /// The word the title has there: the same instruction, but for the one register.
+    const TITLES: [u32; 2] = [0x7C28_0F04; 2];
+
+    fn text(word: u32) -> String {
+        // (the decoder reads up to an s_endpgm)
+        let code: Vec<u8> = [word, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
+        crate::gfx10::decode(&code).unwrap()[0].text(true)
+    }
+
+    #[test]
+    fn a_cable_keeps_all_of_its_pixels() {
+        let said: Vec<_> = CABLES.iter().zip(TITLES).map(|(rule, title)| (text(title), text(rule.words[0]))).collect();
+        for (title, ours) in &said {
+            assert!(title.ends_with("v4, v7") && *ours == title.replace("v7", "v4"), "{title}: {ours}");
+        }
+        for rule in CABLES {
+            assert!(rule.every_host && rule.to == rule.from + 4 && rule.to <= rule.len);
+            assert!(!CODE.iter().any(|r| (r.len, r.fnv) == (rule.len, rule.fnv)), "another rule's program");
         }
     }
 }

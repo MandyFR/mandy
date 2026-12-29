@@ -93,6 +93,8 @@ export interface LaunchOptions {
   gameDisplay: string
   /** That display's own name, to show while it is not connected. */
   gameDisplayName: string
+  /** The most frames shown a second, generated ones too: `default` (nothing passed), `auto` (just under the screen's rate) or a number. */
+  totalFrameRate: string
   /** Mandy's advanced options: LEONIDA_* variables, NAME=value separated by ; or new lines. */
   advanced: string
   /** Linux compatibility runner (`auto`, `umu`, `proton`, `wine`). */

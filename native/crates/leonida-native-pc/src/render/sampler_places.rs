@@ -261,6 +261,7 @@ fn read(device: &ID3D12Device, queue: &ID3D12CommandQueue, signature: &ID3D12Roo
         back.Map(0, None, Some(&mut at)).map_err(err(what))?;
         let read = at.cast::<[f32; 27]>().read_unaligned();
         back.Unmap(0, None);
+        super::card::through_with((allocator, l));
         Ok(read)
     }
 }

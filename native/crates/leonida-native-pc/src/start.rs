@@ -186,6 +186,7 @@ fn set_up() -> Result<Option<usize>, String> {
         // SAFETY: the program's first thread, before there is another that reads the environment.
         unsafe { std::env::set_var(CONSOLE, "series-s") };
     }
+    system::comfort::notes_in(&at.data);
     settings::load(at.data.join(SETTINGS), &given(&set, &style), |key| leonida_native_menu::turn_off(&at.data, key));
     if asked().has_pro(&set, &style) {
         PRO.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -240,7 +241,7 @@ fn set_up() -> Result<Option<usize>, String> {
     // (Only with `LEONIDA_NATIVE_CENSUS`.)
     system::census::install(&programs)?;
     // SAFETY: as above; all of ours is in place.
-    unsafe { leonida_native_usual::mods::begin(base, image.info().size_of_image as usize) };
+    unsafe { leonida_native_usual::mods::begin(base, image.info().size_of_image, image.info().entry_rva) };
     if let Some(benchmark) = &benchmark {
         // SAFETY: as above.
         unsafe { benchmark.title_mapped(base, image.info().size_of_image as usize, &at.game.join(title::PROGRAM)) }?;
@@ -285,6 +286,15 @@ static PRO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(f
 /// What the game runs as, for the log's lines: the console, and the picture over it.
 pub(crate) fn runs_as() -> &'static str {
     if PRO.load(std::sync::atomic::Ordering::Relaxed) { "Xbox Series X with the PS5 Pro's picture" } else { system::model() }
+}
+
+/// The same for the panel over the game, in the words of the menu's console row.
+pub(crate) fn shown_as() -> &'static str {
+    named(PRO.load(std::sync::atomic::Ordering::Relaxed), system::model())
+}
+
+fn named(pro: bool, model: &'static str) -> &'static str {
+    if pro { "PS5 Pro" } else { model.trim_start_matches("Xbox ") }
 }
 
 /// The trainer's actions, where the player has it `on` (`trainer` in `settings.ini`): the game's own code is changed for nobody else.
@@ -346,6 +356,12 @@ fn crashes(at: &Folders, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_panel_names_the_console_as_the_menus_row_does() {
+        let shown = [(false, "Xbox Series S"), (false, "Xbox Series X"), (true, "Xbox Series X")].map(|(pro, model)| named(pro, model));
+        assert_eq!(shown, ["Series S", "Series X", "PS5 Pro"]);
+    }
 
     #[test]
     fn an_error_is_said_with_its_causes() {

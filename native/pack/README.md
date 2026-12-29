@@ -83,7 +83,9 @@ What `bindings.rs` of `crates/leonida-native-pack` bridges:
 4. **Memory by address (`t254`, `u253`)**: not served here. Only the translations of ray programs ask for it, and for all 52 of those there is one of
    ours, which binds what its code declares and nothing else.
    For a card that traces no rays (`nvidia-32-without-rays`) each of ours that traces, 64 of them, is compiled once more with `no_rays.hlsli` in front:
-   every ray misses, no structure is bound, and the rest of what the program does stays.
+   every ray misses, no structure is bound, and the rest of what the program does stays. For AMD's cards each is compiled with `sound_rays.hlsli` in
+   front: a ray that comes from or goes to infinity, or goes nowhere, meets nothing and never reaches the card, for Radeon cards were lost at times
+   where the title traces such rays (`LEONIDA_NATIVE_SHADER_RAY_SOUND=0`: as it is for the others).
 5. **Which signature elements share a row**: the validator wants those of one register in the order of the elements, and one interpolation mode for all.
    95 and 6 programs of an earlier port's converter had it otherwise.
 

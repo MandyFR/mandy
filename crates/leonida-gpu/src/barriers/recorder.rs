@@ -45,7 +45,7 @@
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::panic::Location;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Foundation::RECT;
@@ -474,6 +474,9 @@ pub(crate) struct Recorder {
     twin_due: AtomicBool,
     /// The copies into depth textures' twins the list owes (`super::duetwins`).
     due: Mutex<Vec<Due>>,
+    /// What was recorded since the list was opened takes so much of its memory ([`weight`]); counted with [`Recorder::rest`]
+    /// alone.
+    weight: AtomicU32,
 }
 
 /// [`Recorder::equal`]: every pair of [`Recorder::twins`] is equal.
@@ -540,6 +543,7 @@ macro_rules! work {
                 self.settle();
                 self.leave_mesh();
                 self.textures_written();
+                self.weighs(weight::of(stringify!($name)));
                 if self.note(|$chunk| $command) {
                     return;
                 }
@@ -548,6 +552,33 @@ macro_rules! work {
             }
         )*
     };
+}
+
+/// What a command takes of its list's memory, in units of 256 bytes (`crate::list`, where long lists are cut for an Intel
+/// card). Intel's driver was asked, on the graphics of a Core Ultra 100, how much of each kind goes into the first 64 KiB of a
+/// list: 264 dispatches and more, 40 to 44 copies or clears, 148 ray-tracing builds, 76 mesh dispatches with the plain pipeline
+/// behind each; and only 17 clears with such a dispatch behind each, for what follows a copy or a clear says everything anew.
+/// Each has some room here, as the title's pipelines set more than those of the measurement.
+pub(crate) mod weight {
+    /// A draw or a dispatch.
+    pub(crate) const WORK: u32 = 4;
+    /// A copy, a clear or a resolve, and what the work behind it says anew.
+    pub(crate) const COPY: u32 = 10;
+    /// A mesh pipeline put on the list.
+    pub(crate) const MESH_PIPELINE: u32 = 12;
+    /// A ray-tracing build.
+    pub(crate) const BUILD: u32 = 4;
+
+    /// That of the method `name`.
+    #[inline(always)]
+    pub(super) const fn of(name: &str) -> u32 {
+        match name.as_bytes() {
+            [b'D', b'r', b'a', b'w', ..] => WORK,
+            [b'C', b'o', b'p', b'y', ..] => COPY,
+            b"ResolveSubresource" => COPY,
+            _ => 0,
+        }
+    }
 }
 
 /// The calls of a compute pass of ours, for code that records one into a
@@ -670,7 +701,27 @@ impl Recorder {
             twins: Mutex::default(),
             twin_due: AtomicBool::new(false),
             due: Mutex::default(),
+            weight: AtomicU32::new(0),
         }
+    }
+
+    /// Whether the list keeps count of what it takes of its memory: on Intel cards.
+    pub(crate) fn is_weighed(&self) -> bool {
+        self.rest.is_some()
+    }
+
+    /// Commands of so much weight are recorded, by whoever does not go through a method here that says so.
+    #[inline]
+    pub(crate) fn weighs(&self, units: u32) {
+        if units != 0 && self.rest.is_some() {
+            // (One thread records a list.)
+            self.weight.store(self.weight.load(Ordering::Relaxed).saturating_add(units), Ordering::Relaxed);
+        }
+    }
+
+    /// The weight since the list was opened.
+    pub(crate) fn weight(&self) -> u32 {
+        self.weight.load(Ordering::Relaxed)
     }
 
     /// The list is one of the title's: with `LEONIDA_DEFERRED_RECORD`, its
@@ -691,6 +742,7 @@ impl Recorder {
 
     /// The list was opened.
     pub(crate) fn opened(&self) {
+        self.weight.store(0, Ordering::Relaxed);
         let marked = crate::standing::begins(&self.list7);
         self.program_at.store(marked, Ordering::Relaxed);
         if marked != 0 {
@@ -901,6 +953,7 @@ impl Recorder {
         if self.rest.is_some() {
             *self.mesh_pipeline.lock().unwrap_or_else(|e| e.into_inner()) = Some(pipeline.clone());
             self.mesh.store(MESH_ON, Ordering::Relaxed);
+            self.weighs(weight::MESH_PIPELINE);
             crate::meshrest::bound();
         }
     }
@@ -942,6 +995,7 @@ impl Recorder {
             let pipeline = self.mesh_pipeline.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(pipeline) = pipeline {
                 self.mesh.store(MESH_ON, Ordering::Relaxed);
+                self.weighs(weight::MESH_PIPELINE);
                 // SAFETY: as `take_mesh_off`.
                 unsafe { self.set_pipeline(&pipeline) };
             }
@@ -980,6 +1034,7 @@ impl Recorder {
     ) {
         self.settle();
         self.textures_written();
+        self.weighs(weight::WORK);
         let noted = self.note(|_| Command::Indirect {
             signature: signature.clone(),
             most,
@@ -1232,6 +1287,7 @@ impl Recorder {
                 self.settle_now();
             }
         }
+        self.weighs(weight::WORK);
         if self.note(|_| Command::Dispatch(x, y, z)) {
             return;
         }
@@ -1457,6 +1513,7 @@ impl Recorder {
     #[inline]
     pub(crate) unsafe fn DispatchMesh(&self, x: u32, y: u32, z: u32) {
         self.before_mesh();
+        self.weighs(weight::WORK);
         if !self.note(|_| Command::Mesh(x, y, z)) {
             // SAFETY: the caller's.
             unsafe { self.list7.DispatchMesh(x, y, z) }
@@ -1514,6 +1571,7 @@ impl Recorder {
         self.settle();
         self.leave_mesh();
         self.textures_written();
+        self.weighs(weight::COPY);
         self.note(|_| Command::ClearColour(Box::new(clear())))
     }
 
@@ -1522,6 +1580,7 @@ impl Recorder {
         self.settle();
         self.leave_mesh();
         self.textures_written();
+        self.weighs(weight::COPY);
         self.note(|_| Command::ClearDepth(Box::new(clear())))
     }
 }
