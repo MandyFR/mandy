@@ -63,7 +63,7 @@ export const definitions: Definition[] = [
   def('color_cine', ['off', '0.25', '0.5', '0.75', '1'], { by: 'off' }),
   def('no_vignette', SWITCH, { by: 'off' }),
   def('no_letterbox', SWITCH, { by: 'off' }),
-  def('texture_sharpness', ['off', 'soft', 'full'], { by: 'full', notNative: true }),
+  def('texture_sharpness', ['off', 'soft', 'full'], { by: 'soft', notNative: true }),
   def('anisotropic_16', SWITCH, { by: 'on' }),
   def('frame_generation', ['off', '2x', '3x', '4x', '5x', '6x'], { by: 'off' }),
   def('frame_generator', ['dlss', 'fsr', 'mvfg', 'ditto', 'xefg'], { by: CARDS_OWN }),
