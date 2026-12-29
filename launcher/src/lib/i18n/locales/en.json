@@ -76,6 +76,8 @@
   "check.driver.fix": "Get the latest driver",
   "check.driver.title": "NVIDIA driver",
   "check.gamefiles.title": "Game files",
+  "check.gamemode.fix": "Turn on",
+  "check.gamemode.title": "Windows Game Mode",
   "check.gpu.fix": "Open Mandy releases",
   "check.gpu.title": "Graphics card",
   "check.gpupref.fix": "Use High performance GPU",

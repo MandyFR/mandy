@@ -573,6 +573,22 @@ fn hags_check(title: &'static str, mode: Option<u32>) -> Check {
     }
 }
 
+const GAME_BAR_KEY: &str = r"HKCU\Software\Microsoft\GameBar";
+
+/// Windows' Game Mode, which keeps updates and other programs from the processor while a game is played. No row unless the
+/// player has turned it off, and then it is told, not counted as something to fix: it may have been on purpose.
+fn game_mode_check(on: Option<u32>) -> Option<Check> {
+    (on == Some(0)).then(|| {
+        Check::new(
+            "gamemode",
+            "Windows Game Mode",
+            Status::Info,
+            "Turned off. Turned on, Windows leaves more of the processor to the game and starts no update while you play.",
+        )
+        .fix("Turn on", false, false)
+    })
+}
+
 /// Resizable BAR for this card (`rebar.rs`); no row for a card that never had it. Off is told, not counted as something to
 /// fix: only the PC's own firmware turns it on, and not every motherboard can. But an Arc card is made for it: one of a
 /// player's had 2 frames a second without, where another of its model had 20. There it is a warning.
@@ -1104,6 +1120,7 @@ pub fn run_checks(config: &Config, root: &Path, _base: &Path, console: &str, tex
     }
     checks.extend(check_gpu_preference(&facts, exe));
     checks.extend(check_hags(&facts));
+    checks.extend(game_mode_check(reg_value(GAME_BAR_KEY, "AutoGameModeEnabled").and_then(|d| dword(&d))));
     checks.extend(check_rebar(facts.vendor, rebar::state(facts.vendor, facts.device, facts.vram_gb, crate::hardware::windows_build())));
     checks.push(check_game_files(&config.paths.game_dir, &config.launch.advanced));
     checks.push(check_controllers(&procs));
@@ -1214,6 +1231,13 @@ pub fn apply(id: &str, config: &Config, root: &Path, _base: &Path) -> Result<Str
                 bail!("Windows refused the GPU preference.");
             }
             Ok("leonida.exe now runs on the High performance GPU.".into())
+        }
+        "gamemode" => {
+            let status = command("reg.exe").args(["add", GAME_BAR_KEY, "/v", "AutoGameModeEnabled", "/t", "REG_DWORD", "/d", "1", "/f"]).status()?;
+            if !status.success() {
+                bail!("Windows refused to turn Game Mode on.");
+            }
+            Ok("Game Mode turned on.".into())
         }
         other => bail!("Nothing to apply for {other}"),
     }
@@ -2496,6 +2520,13 @@ mod tests {
         assert!(check_platform_tick(None).is_none());
         let line = "    SystemStartOptions    REG_SZ     NOEXECUTE=OPTIN  NOVGA  USEPLATFORMTICK";
         assert!(parse_reg_value(line, "SystemStartOptions").is_some_and(|options| platform_tick(&options)));
+    }
+
+    #[test]
+    fn game_mode_is_told_only_when_turned_off() {
+        let off = game_mode_check(Some(0)).expect("a row");
+        assert!(matches!(off.status, Status::Info) && off.fix.is_some() && !off.admin);
+        assert!(game_mode_check(Some(1)).is_none() && game_mode_check(None).is_none(), "on, or Windows' default, which is on");
     }
 
     #[test]

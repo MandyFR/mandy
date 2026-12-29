@@ -76,6 +76,8 @@
   "check.driver.fix": "Neuesten Treiber holen",
   "check.driver.title": "NVIDIA-Treiber",
   "check.gamefiles.title": "Spieldateien",
+  "check.gamemode.fix": "Einschalten",
+  "check.gamemode.title": "Windows-Spielmodus",
   "check.gpu.fix": "Mandy-Versionen öffnen",
   "check.gpu.title": "Grafikkarte",
   "check.gpupref.fix": "Hochleistungs-GPU nutzen",

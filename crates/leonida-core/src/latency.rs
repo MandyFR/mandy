@@ -6,6 +6,7 @@
 //! card is through with. What the screen takes after that is not in it, nor what an input waits before the tick.
 
 use std::ffi::c_void;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// `NvAPI_D3D_GetLatency`'s number for `nvapi_QueryInterface`.
@@ -98,6 +99,17 @@ pub struct Watch {
     all: Reports,
 }
 
+/// The newest frames' middle time until the card is through, in microseconds, and when it was read: for the F3 panel.
+static NEWEST: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+/// Past this it is of a game that no longer presents, or of a mode that was turned off.
+const NEWEST_FOR: Duration = Duration::from_secs(3);
+
+/// How old a frame is now when the card is through with it, in ms; none where the driver does not say.
+pub fn newest() -> Option<f64> {
+    let newest = *NEWEST.lock().unwrap_or_else(PoisonError::into_inner);
+    newest.filter(|(at, _)| at.elapsed() < NEWEST_FOR).map(|(_, us)| f64::from(us) / 1000.0)
+}
+
 impl Default for Watch {
     fn default() -> Self {
         Self::new()
@@ -121,7 +133,9 @@ impl Watch {
         self.all.version = size_of::<Reports>() as u32 | 1 << 16;
         self.all.reports.fill(Report::NONE);
         if ask(&mut self.all) == 0 {
-            self.takes(frame);
+            if let Some(us) = self.takes(frame) {
+                *NEWEST.lock().unwrap_or_else(PoisonError::into_inner) = Some((now, us));
+            }
         }
         let since = *self.since.get_or_insert(now);
         if now.saturating_duration_since(since) < LINE_EVERY {
@@ -131,16 +145,23 @@ impl Watch {
         self.line(now.saturating_duration_since(since))
     }
 
-    /// (A frame above `presented` is another program's: an overlay in the game marks its own.)
-    fn takes(&mut self, presented: u64) {
+    /// The middle one's time until the card is through, of the frames that are new. (A frame above `presented` is another
+    /// program's: an overlay in the game marks its own.)
+    fn takes(&mut self, presented: u64) -> Option<u32> {
         let before = self.seen;
+        let (mut new, mut count) = ([0; KEPT], 0);
         for r in self.all.reports.iter().filter(|r| r.frame > before && r.frame <= presented) {
             let Some(times) = r.times() else { continue };
             self.seen = self.seen.max(r.frame);
+            new[count] = times[1];
+            count += 1;
             if self.times[0].len() < MOST {
                 self.times.iter_mut().zip(times).for_each(|(all, t)| all.push(t));
             }
         }
+        let new = &mut new[..count];
+        new.sort_unstable();
+        new.get(count / 2).copied()
     }
 
     fn line(&mut self, over: Duration) -> Option<String> {
@@ -191,10 +212,11 @@ mod tests {
         let mut watch = Watch::new();
         let all: Vec<_> = (1..=64).map(|n| report(n, n * 16_000)).collect();
         watch.all.reports[..40].copy_from_slice(&all[..40]);
-        watch.takes(40);
+        assert_eq!(watch.takes(40), Some(22_000));
         watch.all.reports.copy_from_slice(&all);
-        watch.takes(60);
-        watch.takes(60);
+        watch.all.reports[45..].iter_mut().for_each(|r| r.card[1] += 5_000);
+        assert_eq!(watch.takes(60), Some(27_000), "the middle one of the new ones alone");
+        assert_eq!(watch.takes(60), None);
         assert_eq!((watch.times[0].len(), watch.seen), (60, 60));
         watch.all.reports[0] = report(900, 1);
         watch.takes(60);
@@ -222,6 +244,7 @@ mod tests {
         assert_eq!(lines.len(), 1, "{lines:?}");
         let [line] = &lines[..] else { unreachable!() };
         assert!(line.contains("present is over 14.0 ms") && line.contains("through 22.0 ms"), "{line}");
+        assert_eq!(newest(), Some(22.0));
         // A driver that refuses: no line, and no harm.
         let mut watch = Watch::new();
         assert!((1..=2000u64).all(|n| watch.presented(n, begin + Duration::from_millis(n * 16), |_| -1).is_none()));

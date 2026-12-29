@@ -243,6 +243,7 @@ impl Shown {
                 card: self.holds.busy,
                 shaders_left,
                 times: self.numbers.last.clone(),
+                latency: leonida_core::latency::newest(),
                 vram: self.numbers.card_memory.map(|[has, may]| (mb(has), mb(may))),
                 ram: self.numbers.memory.map(|[game, free]| Ram { game: mb(game), free: mb(free), total: mb(super::load::all_memory()) }),
                 preset: crate::start::shown_as(),

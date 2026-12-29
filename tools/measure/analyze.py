@@ -56,10 +56,10 @@ DEVICE_REMOVED_MARKERS = (
     "0x887a0005",
     "0x887a0006",
     "-2005270523",
-    "-2005270524",
+    "-2005270522",
 )
 CRASH_EXIT_CODES = frozenset((-1073740791, -1073741819, -2147483645, -1073740940))
-DEVICE_REMOVED_EXIT_CODES = frozenset((-2005270523, -2005270524))
+DEVICE_REMOVED_EXIT_CODES = frozenset((-2005270523, -2005270522))
 STALE_SECONDS = 24 * 60 * 60
 
 _LEVEL_RE = re.compile(r"(?:^|\s)(INFO|WARN|WARNING|ERROR|DEBUG|TRACE)(?=\s|$)", re.IGNORECASE | re.MULTILINE)
@@ -117,6 +117,15 @@ def _hostname() -> str | None:
 # The rest of a path: everything up to the end of the line, a quote, or the next command-line option: a word
 # that starts with "-" or "--" and holds no "/" or "\", so a folder named "-b" inside a path does not end it.
 _PATH_END = r"""(?:[^"'\r\n](?!\s+--?[A-Za-z][^\s\\/=]*(?:[\s=]|$)))*[^"'\r\n]?"""
+# One separator of a Windows path, or two of them when the string reached redact() still JSON-escaped: a
+# value that was itself serialized holds every backslash doubled.
+_BS = r"\\{1,2}"
+# The namespaces that can sit in front of a Windows path: \\?\ and \\.\ (Win32 device paths) and \??\ (the
+# object manager's). Behind them comes a drive letter, UNC\server\share or a device name (HarddiskVolume3,
+# Volume{guid}), so a prefix is matched together with the path it introduces, never left beside a token.
+_NS = r"(?:" + _BS + _BS + r"[?.]" + _BS + r"|" + _BS + r"\?\?" + _BS + r")"
+_NS_UNC = _NS + r"unc" + _BS + r"[a-z0-9._$-]+" + _BS
+_NS_DRIVE = _NS + r"[a-z]:" + _BS
 # Candidate IPv6 literals (optionally bracketed and with a zone id); ipaddress
 # validates each. Never begun inside a word nor ended in one: "std::vector" has
 # "d::" in it, a valid address.
@@ -155,9 +164,26 @@ def redact(text: str, *, redact_ip: bool = True) -> str:
     # runs to the end of the line, a quote, or the next command-line option (" -x" / " --x"). That can take
     # some text after a path with it, which is the safe side for a report meant to be attached publicly.
     end = _PATH_END
+    # Namespaced Windows paths first, so the prefix goes with the path: \\?\UNC\server\share\..., \\?\C:\...,
+    # \\.\C:\..., \??\C:\... and \\?\HarddiskVolume3\... or \\?\Volume{guid}\... hold neither the drive letter
+    # nor the plain UNC's double backslash, so the rules below never saw them as paths at all.
+    out = re.sub(r"(?i)" + _NS_UNC + end, "<UNC>", out)
+    out = re.sub(r"(?i)" + _NS_DRIVE + r"(?:users|documents and settings)" + _BS + end, "<USER>", out)
+    out = re.sub(r"(?i)" + _NS_DRIVE + end, "<PATH>", out)
+    out = re.sub(r"(?i)" + _NS + r"[a-z0-9._{}-]+" + _BS + end, "<PATH>", out)
     out = re.sub(r"(?i)\b[a-z]:[\\/](?:users|documents and settings)[\\/]" + end, "<USER>", out)
     out = re.sub(r"(?i)\b[a-z]:[\\/]" + end, "<PATH>", out)
-    out = re.sub(r"(?i)\\\\[a-z0-9._-]+\\" + end, "<UNC>", out)
+    # NT device paths with no namespace and no drive letter: \Device\HarddiskVolume3\... and the
+    # \GLOBALROOT\Device\... of kernel logs. A path rooted at the current drive's root, \Users\..., is
+    # C:\Users\... without the letter, with the profile in it all the same; the lookbehind keeps a relative
+    # folder of that name ("data\users\lists") alone, as the POSIX rule below does for "data/Users/lists".
+    # With the separators doubled both begin like a plain UNC, so they are matched before it.
+    out = re.sub(r"(?i)(?<!\w)" + _BS + r"(?:globalroot" + _BS + r")?device" + _BS + end, "<PATH>", out)
+    out = re.sub(r"(?i)(?<!\w)" + _BS + r"(?:users|documents and settings)" + _BS + end, "<USER>", out)
+    out = re.sub(r"(?i)\\\\[a-z0-9._$-]+\\" + end, "<UNC>", out)
+    # A UNC path in its forward-slash form (//server/share/...). The lookbehind keeps URL schemes
+    # (https://host/...) out, and a comment ("// plain text") has no server name behind the slashes.
+    out = re.sub(r"(?i)(?<![\w:/.~-])//[a-z0-9._$-]+/" + end, "<UNC>", out)
     # POSIX: a path starts with "/" that does not follow a word character, ":" or "/", so relative paths
     # (tools/measure), fractions (1/2) and URLs (https://host/path) stay; file:// URLs are paths.
     out = re.sub(r"(?i)\bfile://" + end, "<PATH>", out)
