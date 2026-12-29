@@ -2,6 +2,8 @@ import { messageOf } from '../util'
 
 export type MetalState =
   | { kind: 'idle' }
+  /** It is fetched from where Mandy's team keeps it, as Apple's licence lets them. */
+  | { kind: 'fetching' }
   /** `why`: what was wrong with the last file. */
   | { kind: 'asked'; why: string | null }
   /** Apple's page is open: the image is taken once it is among the downloads. */
@@ -12,6 +14,8 @@ export type MetalState =
 export const LOOKS_EVERY = 3000
 
 export interface MetalDeps {
+  /** Fetches D3DMetal and puts it in place; refused where nobody has it, or nobody answers. */
+  fetch: () => Promise<void>
   /** Apple's image among the downloads, once all of it is there. */
   image: () => Promise<string | null>
   /** Takes D3DMetal out of it. */
@@ -22,7 +26,7 @@ export interface MetalDeps {
   pick: () => Promise<string | null>
 }
 
-/** A Mac's first start: Apple alone gives out D3DMetal, to anybody with an Apple account. The player fetches it there, and Mandy takes it from the downloads. */
+/** A Mac's first start wants Apple's D3DMetal. Mandy fetches it; where that fails the player gets it from Apple, with an Apple account, and Mandy takes it from the downloads. */
 export class MetalStore {
   #state = $state.raw<MetalState>({ kind: 'idle' })
   #play: () => void = () => {}
@@ -40,9 +44,17 @@ export class MetalStore {
   }
 
   /** `play` goes on with the start once it is there. */
-  ask(play: () => void): void {
+  async ask(play: () => void): Promise<void> {
     this.#play = play
-    this.#state = { kind: 'asked', why: null }
+    this.#state = { kind: 'fetching' }
+    try {
+      await this.#deps.fetch()
+    } catch {
+      this.#state = { kind: 'asked', why: null }
+      return
+    }
+    this.#state = { kind: 'idle' }
+    this.#play()
   }
 
   /** Takes the one that is there already, else opens Apple's page and waits for it. */
@@ -64,7 +76,7 @@ export class MetalStore {
   }
 
   close(): void {
-    if (this.#state.kind !== 'putting') this.#stop({ kind: 'idle' })
+    if (this.#state.kind !== 'putting' && this.#state.kind !== 'fetching') this.#stop({ kind: 'idle' })
   }
 
   #stop(state: MetalState): void {

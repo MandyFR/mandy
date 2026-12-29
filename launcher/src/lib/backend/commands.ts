@@ -69,6 +69,7 @@ export const COMMAND_NAMES: readonly string[] = [
   'save_settings',
   'start_check',
   'quit_apps',
+  'fetch_metal',
   'metal_image',
   'take_metal',
   'start_process',
@@ -140,6 +141,8 @@ export interface Commands {
   startCheck(config: Config, state: PrepareState): Promise<StartCheck>
   /** Asks these programs to quit, and waits some seconds: the names of those that are still there. */
   quitApps(pids: number[]): Promise<string[]>
+  /** Fetches Apple's D3DMetal and sets up what it runs with: refused where that fails. */
+  fetchMetal(config: Config): Promise<void>
   /** Apple's image with D3DMetal in it, once all of it is among a Mac player's downloads; else null. */
   metalImage(): Promise<string | null>
   /** Takes D3DMetal out of Apple's image: refused with the reason. */
@@ -273,6 +276,7 @@ export function createCommands(invoke: InvokeFn): Commands {
     windowIsForeground: () => call('window_is_foreground'),
     startCheck: (config, state) => call('start_check', { config, state }),
     quitApps: (pids) => call('quit_apps', { pids }),
+    fetchMetal: (config) => call('fetch_metal', { config }),
     metalImage: () => call('metal_image'),
     takeMetal: (config, image) => call('take_metal', { config, image }),
     startProcess: (config, kind, diagnostic) => call('start_process', { config, kind, changes: {}, diagnostic }),

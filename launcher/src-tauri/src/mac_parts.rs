@@ -1,6 +1,6 @@
 //! What a Mac's Mandy runs on, put into its own folder by the launcher (`tools/macos/parts.sh`): Wine, which the app brings; Microsoft's compiler, which is
-//! fetched as on Linux; and Apple's D3DMetal, which each player has from Apple: a browser keeps the image where the launcher sees it ([`image_in`]), or the
-//! player names it.
+//! fetched as on Linux; and Apple's D3DMetal, which is fetched from where Mandy's team keeps it, with Apple's licence ([`fetch_metal`]). Where that fails the player
+//! gets it from Apple: a browser keeps the image where the launcher sees it ([`image_in`]), or the player names it.
 //!
 //! An app without a Wine of its own (`make-app.sh` without `--wine-package`) was made for one Mac and names what lies there: nothing is put anywhere then.
 
@@ -22,6 +22,11 @@ const WINE: &str = "wine.tar.xz";
 const COMPILER: &str = "d3dcompiler_47.dll";
 const COMPILER_URL: &str = "https://raw.githubusercontent.com/mozilla/fxc2/807d26f4e4e9e9d0d0d6c1e05493b28eafb20e91/dll/d3dcompiler_47.dll";
 const COMPILER_SHA256: &str = "4432bbd1a390874f3f0a503d45cc48d346abc3a8c0213c289f4b615bf0ee84f3";
+
+/// What `tools/macos/d3dmetal-package.sh` makes of Apple's image, byte for byte: nothing else is taken, and of that only what Apple signed (`parts.sh`).
+const METAL_URL: &str = "https://git.getmandy.ch/api/packages/Mandy/generic/d3dmetal/4.0-beta4/d3dmetal-4.0b4.tar.xz";
+const METAL_SHA256: &str = "7a4824e16375b5bceabdacd0b8e2859560fbb6994e7da5951f6ae194836a6beb";
+const METAL_BYTES: u64 = 27_920_788;
 
 /// The Wine that is Mandy's own to look after, once it is there; none where the app names another.
 pub fn own_wine() -> Option<PathBuf> {
@@ -66,6 +71,21 @@ fn parts(home: &Path, what: &str, file: &Path) -> Result<()> {
     let said = String::from_utf8_lossy(&out.stderr);
     ensure!(out.status.success(), "{}", said.lines().last().map_or("parts.sh failed", |line| line.trim_start_matches("Mandy: ")));
     Ok(())
+}
+
+/// Fetches D3DMetal and puts it in place.
+pub fn fetch_metal() -> Result<()> {
+    let home = mac::home();
+    fs::create_dir_all(&home).with_context(|| format!("Creating {}", home.display()))?;
+    // (parts.sh goes by the end of the name.)
+    let file = tempfile::Builder::new().prefix(".d3dmetal-").suffix(".tar.xz").tempfile_in(&home)?;
+    let file = runtimes::fetch_up_to(&runtimes::client()?, METAL_URL, "D3DMetal", file, METAL_BYTES, &mut |_, _| ()).map_err(runtimes::told_offline)?;
+    take_package(&home, file.path())
+}
+
+fn take_package(home: &Path, file: &Path) -> Result<()> {
+    runtimes::verify(&runtimes::hash(fs::File::open(file)?)?, METAL_SHA256, "D3DMetal")?;
+    parts(home, "d3dmetal", file)
 }
 
 /// Takes D3DMetal out of Apple's image.
@@ -133,6 +153,22 @@ mod tests {
         assert!(!has_metal(home.path()));
         fs::create_dir_all(home.path().join("d3dmetal/lib/external/D3DMetal.framework")).unwrap();
         assert!(has_metal(home.path()), "the next Wine is given it");
+    }
+
+    /// (With MANDY_TEST_D3DMETAL=<d3dmetal-package.sh's package> the real one is put in place as well.)
+    #[test]
+    fn no_other_package_than_the_pinned_one_is_unpacked() {
+        let home = tempfile::tempdir().unwrap();
+        let other = home.path().join("other.tar.xz");
+        fs::write(&other, "another").unwrap();
+        assert!(take_package(home.path(), &other).unwrap_err().to_string().starts_with("SHA-256 mismatch for D3DMetal"));
+        assert!(!has_metal(home.path()));
+        assert!(METAL_URL.starts_with("https://") && METAL_URL.ends_with("d3dmetal-4.0b4.tar.xz"));
+        if let Some(real) = env::var_os("MANDY_TEST_D3DMETAL") {
+            assert_eq!(fs::metadata(&real).unwrap().len(), METAL_BYTES);
+            take_package(home.path(), Path::new(&real)).unwrap();
+            assert!(has_metal(home.path()) && home.path().join("d3dmetal/License.rtf").is_file());
+        }
     }
 
     #[test]

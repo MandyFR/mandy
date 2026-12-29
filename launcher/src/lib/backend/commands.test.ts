@@ -38,6 +38,7 @@ const rows: Row[] = [
     args: { config, state: 'not_prepared' },
   },
   { method: 'quitApps', run: (c) => c.quitApps([7, 8]), command: 'quit_apps', args: { pids: [7, 8] } },
+  { method: 'fetchMetal', run: (c) => c.fetchMetal(config), command: 'fetch_metal', args: { config } },
   { method: 'metalImage', run: (c) => c.metalImage(), command: 'metal_image', args: undefined },
   {
     method: 'takeMetal',
@@ -343,7 +344,7 @@ describe('commands', () => {
   test('the table covers every command exactly once', () => {
     expect(rows.map((r) => r.command).sort()).toEqual([...COMMAND_NAMES].sort())
     expect(new Set(rows.map((r) => r.method)).size).toBe(rows.length)
-    expect(COMMAND_NAMES).toHaveLength(75)
+    expect(COMMAND_NAMES).toHaveLength(76)
   })
 
   test.each(rows)('$method sends $command with the exact arguments', async (row) => {

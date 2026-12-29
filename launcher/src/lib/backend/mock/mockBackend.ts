@@ -197,6 +197,8 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     startCheck: () => Promise.resolve(scenario.startCheck),
     // (One of them asks about unsaved work.)
     quitApps: (pids) => Promise.resolve(pids.includes(3) ? ['Pages'] : []),
+    // (As before anybody keeps it for Mandy: the player is asked.)
+    fetchMetal: () => Promise.reject(new Error('[offline] Nobody answers')),
     metalImage: () => Promise.resolve(null),
     takeMetal: () => {
       scenario.startCheck = { ...scenario.startCheck, metal: false }

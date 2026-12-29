@@ -274,15 +274,25 @@ async fn metal_image() -> Reply<Option<PathBuf>> {
     Ok(None)
 }
 
-/// Takes D3DMetal out of Apple's image, and sets up what it runs with.
+/// Fetches Apple's D3DMetal, and sets up what it runs with.
+#[tauri::command]
+async fn fetch_metal(state: State<'_, Launcher>, config: Config) -> Reply<()> {
+    put_metal(&state, config, None).await
+}
+
+/// Takes D3DMetal out of Apple's image instead.
 #[tauri::command]
 async fn take_metal(state: State<'_, Launcher>, config: Config, image: PathBuf) -> Reply<()> {
+    put_metal(&state, config, Some(image)).await
+}
+
+async fn put_metal(state: &Launcher, config: Config, image: Option<PathBuf>) -> Reply<()> {
     #[cfg(target_os = "macos")]
     {
         let operations = state.operations.clone();
         let work = move || {
             let _guard = operations.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            mac_parts::take_metal(&image)?;
+            image.map_or_else(mac_parts::fetch_metal, |image| mac_parts::take_metal(&image))?;
             mac_parts::ensure_ready(&mut |_| ())?;
             mac::first_options(&config);
             Ok(())
@@ -1819,6 +1829,7 @@ fn main() {
             save_settings,
             start_check,
             quit_apps,
+            fetch_metal,
             metal_image,
             take_metal,
             start_process,

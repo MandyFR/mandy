@@ -83,9 +83,9 @@ program and Wine (35 MB packed); nothing of Apple's, Microsoft's compiler or the
 |---|---|
 | `wine-package.sh` | packs a Wine that WinMac's `build-crossover-wine.sh` built, without the files D3DMetal puts in their place, debug data or its maker's name. It has to be offered with where its source is (`SOURCES.txt` in it) |
 | `parts.sh` | in the app: puts Wine and D3DMetal into `~/Library/Application Support/Mandy`. Nothing is written into the app, which would no longer be as it was signed |
-| `d3dmetal-package.sh` | see above; the launcher does not fetch such a package yet |
+| `d3dmetal-package.sh` | see above. The launcher fetches the package it made of 4.0 beta 4 from this site's packages (`generic/d3dmetal/4.0-beta4`), and takes that one file alone, by its SHA-256 |
 
-The launcher does the rest at the first PLAY (`launcher/src-tauri/src/mac_parts.rs`): it unpacks Wine, fetches Microsoft's compiler as on Linux, and asks for D3DMetal. The player gets the Game Porting Toolkit from
+The launcher does the rest at the first PLAY (`launcher/src-tauri/src/mac_parts.rs`): it unpacks Wine and fetches Microsoft's compiler, as on Linux, and D3DMetal. Where that cannot be fetched the player gets the Game Porting Toolkit from
 [Apple's page](https://developer.apple.com/games/game-porting-toolkit/), for which an Apple account is enough. The launcher sees it among the downloads, or the player names the file; only version 4.0 beta 4 is
 taken, and only as Apple signed it. An app with another Wine in it gives the player's folder that one at the next PLAY, with the D3DMetal that is there.
 

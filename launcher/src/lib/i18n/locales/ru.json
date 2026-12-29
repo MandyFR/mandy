@@ -2118,6 +2118,7 @@
   "start.metal.again": "Открыть страницу ещё раз",
   "start.metal.ask": "Mandy рисует игру через D3DMetal, который Apple делает и бесплатно раздаёт на своём сайте. Нужна только учётная запись Apple, и сделать это надо один раз.",
   "start.metal.choose": "Выбрать файл…",
+  "start.metal.fetching": "Загружается D3DMetal, часть от Apple (28 МБ)…",
   "start.metal.filter": "Образ диска Apple",
   "start.metal.get": "Взять у Apple",
   "start.metal.putting": "Устанавливается D3DMetal…",

@@ -32,9 +32,11 @@
       </div>
     </div>
   </div>
-{:else if state.kind === 'putting'}
+{:else if state.kind === 'putting' || state.kind === 'fetching'}
   <div class="veil" data-testid="metal">
-    <div class="card" role="status"><b>{t('start.metal.putting')}</b></div>
+    <div class="card" role="status">
+      <b>{t(state.kind === 'putting' ? 'start.metal.putting' : 'start.metal.fetching')}</b>
+    </div>
   </div>
 {/if}
 

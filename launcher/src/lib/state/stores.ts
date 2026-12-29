@@ -182,6 +182,10 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
   const playWindow = new PlayWindow(backend.window)
   const hungry = new HungryStore(commands)
   const metal = new MetalStore({
+    fetch: async () => {
+      await commands.fetchMetal(config())
+      await settings.loadValues()
+    },
     image: () => commands.metalImage(),
     take: async (image) => {
       await commands.takeMetal(config(), image)
@@ -204,7 +208,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     beforeStart: () => settings.flush(),
     startCheck: () => commands.startCheck(config(), prepare.state),
     askApps: (who, play) => hungry.ask(who, play),
-    askMetal: (play) => metal.ask(play),
+    askMetal: (play) => void metal.ask(play),
     withdraw: (key) => notices.withdraw(key),
     openSetup: () => navigate('setup'),
     turnGenerationOff: () => settings.setValue('frame_generation', 'off'),
