@@ -4953,6 +4953,27 @@ mod tests {
         )
     }
 
+    /// What the menu has this engine follow at every start, with a `controls.ini` of the Classic layout or without one: the usual engine's own keys. W and S
+    /// are gas and brake here in every seat, so they stay the throttle; the nose is left to the number pad, and either click is a throttle too.
+    #[test]
+    fn a_plane_takes_off_with_w_or_a_click_and_the_number_pad() {
+        const FLIGHT: &str = "profile = custom\nmove_up = W\nmove_down = S\nmove_left = A\nmove_right = D\nshoot_key = X\naim_key = Z\n\
+            flight_throttle_up = Mouse1, 0x6B\nflight_throttle_down = Mouse2, 0x6D\nflight_yaw_left = Q, Num7\nflight_yaw_right = E, Num9\n\
+            flight_pitch_down = W, Num8\nflight_pitch_up = S, Num5\nflight_roll_left = A, Num4\nflight_roll_right = D, Num6\nflight_fire = Space, Num0\nflight_gear = G\n";
+        let said = crate::controls_ini::lines(FLIGHT);
+        let lines = with_lines(DEFAULT_BINDINGS_INI, crate::layouts::rows(&said));
+        let b = parse(&lines).unwrap();
+        let fly = |vks: &[u8]| {
+            let pad = flight_pad(&b, vks, Seat::AircraftPilot, UiMode::None);
+            (pad.right_trigger, pad.left_trigger, pad.left_x, pad.left_y)
+        };
+        assert_eq!([b'W', b'S', 1, 2].map(|key| fly(&[key])), [(1.0, 0.0, 0.0, 0.0), (0.0, 1.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), (0.0, 1.0, 0.0, 0.0)]);
+        assert_eq!([0x68, 0x65, b'A', b'D'].map(|key| fly(&[key])), [(0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0, -1.0), (0.0, 0.0, -1.0, 0.0), (0.0, 0.0, 1.0, 0.0)]);
+        assert_eq!(fly(&[b'W', 0x65]), (1.0, 0.0, 0.0, -1.0), "up it goes");
+        assert_eq!([b'I', b'K', 0xA0, 0xA2].map(|key| fly(&[key])), [(0.0, 0.0, 0.0, 0.0); 4], "the camera's, and those of another layout");
+        assert_eq!([b'Q', b'E'].map(|key| flight_pad(&b, &[key], Seat::AircraftPilot, UiMode::None).buttons), [X, B]);
+    }
+
     #[test]
     fn aircraft_defaults_and_old_files_separate_throttle_pitch_and_gear() {
         for b in [parse(DEFAULT_BINDINGS_INI).unwrap(), stock_bindings()] {
