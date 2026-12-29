@@ -37,6 +37,8 @@ pub mod online;
 mod online_hud;
 pub mod inputnames;
 #[cfg(windows)]
+mod quiet;
+#[cfg(windows)]
 mod rear_speakers;
 mod registry;
 pub mod rainrange;
