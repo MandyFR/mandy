@@ -619,7 +619,7 @@ fn low_addresses() -> Option<Second> {
 
 impl Drop for Space {
     fn drop(&mut self) {
-        self.mapper.settle();
+        self.mapper.end();
     }
 }
 
@@ -2703,6 +2703,26 @@ mod tests {
         }
         assert!([None, Some("1"), Some("")].iter().all(|said| frames_on_card(true, *said)));
         assert!([Some("0"), Some(" off ")].iter().all(|said| !frames_on_card(true, *said)));
+    }
+
+    /// Its memory goes with it: who still has the mapper then sends no copy there. (The card would write to what is another's by now.)
+    #[test]
+    fn nothing_is_copied_to_a_space_that_is_gone() {
+        let Some(gpu) = Gpu::get() else { return };
+        let mut space = Space::by_copies(&gpu.device).expect("the space");
+        space.frames_on_card = true;
+        let own = space.arena(3 << 34, 4 * GRANULE, GRANULE, GRANULE).expect("the arena") + GRANULE as usize;
+        let (mapper, sent) = (space.mapper.clone(), |m: &Mapper| m.copies_sent());
+        // SAFETY: inside the block, which is mapped for as long as the space is there.
+        assert!(unsafe { space.written_back(own, 64) });
+        let first = sent(&mapper);
+        assert!(first != 0, "it goes");
+        // SAFETY: as above.
+        assert!(unsafe { space.written_back(own, 64) });
+        drop(space);
+        mapper.before(&gpu.queue).expect("nothing to wait for");
+        assert_eq!(sent(&mapper), first, "and this does not");
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     /// There the card can have the frames' data in memory of its own: it sees all of it that the engine said it is done with, and nothing else.

@@ -105,7 +105,7 @@ mod buffer_tests;
 #[cfg(test)]
 mod cards_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, fences_its_group, rules_for};
+pub use by_hash::{code_key, draws_cables, fences_its_group, halves_meet, rules_for};
 pub mod sites;
 mod container;
 mod counted;
@@ -427,6 +427,21 @@ pub(crate) fn intel() -> bool {
 fn no_live_quads() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     intel() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_NO_LIVE_QUADS").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_RAY_SOUND` (on; `0` off, [`on_by_default`]): on an AMD card the programs that trace are the form that keeps a ray which comes
+/// from or goes to infinity, or goes nowhere, from the card (`shaders/replace/sound_rays.hlsli`; every program that traces is one of ours there). The
+/// title traces some where it sorts its reflections' rays, and Radeon cards were lost there at times. In [`crate::SWITCHES`]. (Origin: NOTICE.md.)
+pub fn ray_sound() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    lower::host_amd() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_RAY_SOUND").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_CABLES` (on; `0` off, [`on_by_default`]): a power cable keeps all of its pixels (`by_hash::CABLES`).
+/// In [`crate::SWITCHES`].
+fn cables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_CABLES").ok().as_deref()))
 }
 
 /// `LEONIDA_NATIVE_SHADER_BYTES_APART` (on; `0` off, [`on_by_default`]): on an Intel card a `v_perm_b32` that puts bytes together from more than one

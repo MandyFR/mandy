@@ -1361,6 +1361,22 @@ The lines of the first commit that named somebody, with their numbers there. The
 
 - 4: before the replacement's own source (`apps/darner/build.rs`).
 
+`shaders/replace/sound_rays.hlsli` (and, for the usual engine, `../shaders/replace/sound_rays.hlsli` and `emit_ray_sound` in
+`../crates/leonida-shader/src/emit/rayquery.rs`)
+
+- After WingVIn 0.1.17 (`246e034a`, `patches/windows/mesa.patch`, `ray_is_sound`, GPL-3.0-or-later): which rays the card is not given. There it is done in the driver.
+
+`crates/leonida-native-shader/src/emit/by_hash.rs` (`CABLES`)
+
+- After WingVIn 0.1.17 (`246e034a`, `crates/pengvin-gpu/src/d3d12x/cables.rs`, GPL-3.0-or-later): the noise that takes a thin
+  cable's pixels away. (There the width it is given goes too; here that stays.) The places in this build of the title and the rounded cables are ours.
+
+`crates/leonida-native-shader/src/emit/by_hash/code.rs` ("The light scattered under skin") and, for the usual engine,
+`../crates/leonida-shader/src/emit/by_hash/code.rs` (the same)
+
+- After PengVIn 0.3.3 (`ea4357c`, `crates/pengvin-gpu/src/d3d12x/skin_tiles.rs`, GPL-3.0-or-later): skin's tile found by the picture's size. The compute
+  programs, the words for this build and the tests are ours.
+
 `shaders/replace/trace_shadow_rays.hlsli`
 
 - 31: (8x8 blocks of dark or lit pixels). From VODKA (#1601, after hodenbaer #2460; GPL-3.0-or-later).
@@ -1522,6 +1538,10 @@ and, for the usual engine, `../crates/leonida-gpu/src/driverthreads.rs` (`one_by
 clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After Tequila 0.8.2 (`dc9231d5`, GPL-3.0-or-later).
+
+`../apps/leonida/src/trees.rs`
+
+- After KittenSX 0.0.12 by way of WingVIn (`246e034a`, `tree_handoff.rs`: the four factors), GPL-3.0-or-later.
 
 `../crates/leonida-hle/src/modules/dstorage/paint.rs`
 

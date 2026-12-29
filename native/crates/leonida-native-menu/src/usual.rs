@@ -38,7 +38,6 @@ pub(crate) struct ControlMeta {
 pub(crate) struct Free {
     pub(crate) local: bool,
     pub(crate) gi_ultra: bool,
-    pub(crate) trees: bool,
 }
 
 include!(concat!(env!("OUT_DIR"), "/usual.rs"));

@@ -78,6 +78,7 @@ mod stream_speed;
 mod subrender;
 mod reset_pass;
 mod texture_room;
+mod trees;
 mod translate;
 #[cfg(windows)]
 mod virage;

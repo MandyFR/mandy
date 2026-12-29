@@ -56,6 +56,18 @@ static LAMPS: [(u64, &[&[u8]]); 7] = lamps! {
     0xc078_2359_1d4c_66c0 "c07823591d4c66c0": "-tabled", "";
 };
 
+/// The same for AMD's cards, which are given no ray that comes from or goes to infinity, or goes nowhere (`shaders/replace/sound_rays.hlsli`), as the
+/// pack's own are not (`LEONIDA_NATIVE_SHADER_RAY_SOUND`).
+static SOUND_LAMPS: [(u64, &[&[u8]]); 7] = lamps! {
+    0x96cc_b14e_f981_fd85 "96ccb14ef981fd85": "-sound", "-no-rays";
+    0x0e64_f14f_ae06_0d04 "0e64f14fae060d04": "-sound", "-no-rays";
+    0x002e_93a6_cc2a_a355 "002e93a6cc2aa355": "-sound", "-no-rays";
+    0xdbdb_f362_9872_7135 "dbdbf36298727135": "-sound", "-no-rays";
+    0x07c9_3bfb_77fe_cebb "07c93bfb77fecebb": "-sound", "-no-rays";
+    0xb1eb_5db3_61c1_0621 "b1eb5db361c10621": "-tabled", "";
+    0xc078_2359_1d4c_66c0 "c07823591d4c66c0": "-tabled", "";
+};
+
 /// `LEONIDA_NATIVE_LAMP_SHADOWS=0`: the pack's own programs of the lamps' shadows run.
 fn plain_lamps() -> bool {
     static IS: OnceLock<bool> = OnceLock::new();
@@ -74,10 +86,13 @@ fn is_off(value: Option<&str>) -> bool {
 
 /// The renderer's card is AMD's, and this is Wine.
 static RADV: AtomicBool = AtomicBool::new(false);
+/// It is AMD's, wherever this is.
+static ON_AMD: AtomicBool = AtomicBool::new(false);
 
 /// Says what the renderer draws with: the maker of its card, and whether this is Wine. Before the first program is asked for.
 pub(super) fn drawn_with(vendor: u32, wine: bool) {
     RADV.store(is_radv(vendor, wine), Relaxed);
+    ON_AMD.store(vendor == AMD, Relaxed);
     if is_radv(vendor, wine) {
         tracing::info!("PC renderer: an AMD card under Wine: the animation graphs' program is our own");
     }
@@ -124,20 +139,29 @@ pub(super) fn declared(code: &[u8]) -> Option<Vec<[u32; 4]>> {
 
 /// The newer code for program `hash`, of which a pack has `code`.
 pub(super) fn of(hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> {
-    on(all(RADV.load(Relaxed), plain_lamps()), hash, stage, code)
+    on(all(RADV.load(Relaxed), lamps_now()), hash, stage, code)
 }
 
 /// Another name when other programs of ours run in the place of the pack's: what was compiled of those before is of no use, and the pack's file says
 /// nothing of it.
 pub(super) fn named() -> super::compiled::Name {
-    named_by(all(RADV.load(Relaxed), plain_lamps()))
+    named_by(all(RADV.load(Relaxed), lamps_now()))
 }
 
 type Program = (u64, &'static [&'static [u8]]);
 
+/// Those of the lamps' shadows for this card, or none.
+fn lamps_now() -> &'static [Program] {
+    match (plain_lamps(), ON_AMD.load(Relaxed)) {
+        (false, _) => &[],
+        (true, false) => &LAMPS,
+        (true, true) => &SOUND_LAMPS,
+    }
+}
+
 /// Those that run in the place of the pack's.
-fn all(radv: bool, lamps: bool) -> impl Iterator<Item = &'static Program> {
-    RENEWED.iter().chain(radv.then_some(&ROUNDS_ON_RADV)).chain(lamps.then_some(&LAMPS).into_iter().flatten())
+fn all(radv: bool, lamps: &'static [Program]) -> impl Iterator<Item = &'static Program> {
+    RENEWED.iter().chain(radv.then_some(&ROUNDS_ON_RADV)).chain(lamps)
 }
 
 fn named_by<'a>(programs: impl Iterator<Item = &'a (u64, &'a [&'a [u8]])>) -> super::compiled::Name {
@@ -184,12 +208,12 @@ mod tests {
 
     #[test]
     fn a_newer_program_takes_the_place_of_one_that_binds_the_same() {
-        for &(hash, forms) in all(false, true) {
+        for &(hash, forms) in all(false, &LAMPS) {
             for (n, form) in forms.iter().enumerate() {
                 assert!(form.starts_with(b"DXBC") && u32::from_le_bytes(form[24..28].try_into().unwrap()) as usize == form.len(), "{hash:016x}");
                 assert!(!declared(form).unwrap().is_empty());
                 // Each form for its own kind of pack, whatever else is in the code there.
-                assert_eq!(on(all(false, true), hash, Stage::Compute, form).unwrap().as_ptr(), forms[n].as_ptr(), "{hash:016x}");
+                assert_eq!(on(all(false, &LAMPS), hash, Stage::Compute, form).unwrap().as_ptr(), forms[n].as_ptr(), "{hash:016x}");
             }
             assert!(of(hash, Stage::Pixel, forms[0]).is_none());
         }

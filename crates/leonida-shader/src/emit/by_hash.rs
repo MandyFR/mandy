@@ -129,10 +129,50 @@ fn glass_steady() -> bool {
     *ON.get_or_init(|| sun_tile_pack_asked(std::env::var("LEONIDA_GLASS_STEADY").ok().as_deref()))
 }
 
-/// The rules of [`CODE`] (and [`SUN_TILE_PACK`] and [`GLASS_STEADY`] when on) for a program's GFX10 code as stored,
+/// Power cables: a cable keeps all of its pixels.
+///
+/// The title draws a thin cable up to half again as wide as it is, and says how much of that is cable. The pixels of the main picture then go by a noise
+/// that is another in every frame, as many as are too many, and the title's own filter over the frames makes a thin line of what is left. An upscaler
+/// gets loose pixels in place of a line, and makes a frayed rope of them. Here no pixel goes. The width stays the title's: without what it adds a near
+/// cable came out thinner than the title's picture has it, with a broken dark line along its lit side. There are two kinds, one of straight pieces and
+/// one the card rounds, each with its pixel program. The passes for shadows, mirrors and see-through cables are the title's: no noise takes pixels there.
+///
+/// `LEONIDA_CABLES_WHOLE=0` leaves the title's code, and so does a start without an upscaler (`LEONIDA_UPSCALER=off`): its own filter is made for the noise.
+/// `1` does it there too. Only the keys of these programs depend on it.
+// Adapted: see native/NOTICE.md.
+const CABLES: &[Code] = &[
+    // The pixel goes when the noise is above its share of cable: `v_cmpx_gt_f32 v4, v7`. Above itself it never is.
+    cable(2240, 0x9843_5f7c_a605_b139, 0x9C, &[0x7C28_0904]),
+    cable(2240, 0x3391_05b6_bb65_7ffe, 0x9C, &[0x7C28_0904]),
+];
+
+const fn cable(len: usize, fnv: u64, from: usize, words: &'static [u32]) -> Code {
+    Code { len, fnv, from, to: from + 4 * words.len(), words, every_host: true }
+}
+
+fn cables_whole() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let var = |name| std::env::var(name).ok();
+        cables_asked(var("LEONIDA_CABLES_WHOLE").as_deref(), var("LEONIDA_UPSCALER").as_deref())
+    })
+}
+
+/// [`cables_whole`] by its own variable, or where that says nothing by the upscaler's (as `leonida-gpu`'s `dlss::wanted` reads it).
+fn cables_asked(own: Option<&str>, upscaler: Option<&str>) -> bool {
+    match own.map(str::trim) {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => upscaler.map(str::trim).is_none_or(|v| !(v.eq_ignore_ascii_case("off") || v == "0")),
+    }
+}
+
+/// The rules of [`CODE`] (and [`SUN_TILE_PACK`], [`GLASS_STEADY`] and [`CABLES`] when on) for a program's GFX10 code as stored,
 /// on this host, in the table's order: a program may have several, each a stretch of its own.
 pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    code_rules_with(code.len(), code_key(code), sun_tile_pack(), glass_steady())
+    let (len, fnv) = (code.len(), code_key(code));
+    let cables = if cables_whole() { CABLES } else { &[] };
+    code_rules_with(len, fnv, sun_tile_pack(), glass_steady()).chain(cables.iter().filter(move |r| r.len == len && r.fnv == fnv))
 }
 
 fn code_rules_with(len: usize, fnv: u64, sun_tiles: bool, glass: bool) -> impl Iterator<Item = &'static Code> {
@@ -2033,6 +2073,35 @@ mod tiled_shadow_tests {
     fn every_shadow_program_is_stripped_gone() {
         for h in SHADOWS {
             assert!(stripped_gone_of(h), "{h:#018x}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod cables_tests {
+    use super::{CABLES, CODE, cables_asked};
+
+    /// The word the title has there: the same instruction, but for the one register.
+    const TITLES: [u32; 2] = [0x7C28_0F04; 2];
+
+    fn text(word: u32) -> String {
+        // (the decoder reads up to an s_endpgm)
+        let code: Vec<u8> = [word, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
+        crate::gfx10::decode(&code).unwrap()[0].text(true)
+    }
+
+    #[test]
+    fn a_cable_keeps_all_of_its_pixels() {
+        let said: Vec<_> = CABLES.iter().zip(TITLES).map(|(rule, title)| (text(title), text(rule.words[0]))).collect();
+        for (title, ours) in &said {
+            assert!(title.ends_with("v4, v7") && *ours == title.replace("v7", "v4"), "{title}: {ours}");
+        }
+        // On with an upscaler, which is what there is if nobody says otherwise.
+        assert!(cables_asked(None, None) && cables_asked(None, Some("dlss")) && cables_asked(Some("1"), Some("off")));
+        assert!(!cables_asked(None, Some(" OFF ")) && !cables_asked(None, Some("0")) && !cables_asked(Some("0"), None));
+        for rule in CABLES {
+            assert!(rule.every_host && rule.to == rule.from + 4 && rule.to <= rule.len);
+            assert!(!CODE.iter().any(|r| (r.len, r.fnv) == (rule.len, rule.fnv)), "another rule's program");
         }
     }
 }

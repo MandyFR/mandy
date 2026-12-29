@@ -29,12 +29,16 @@ const LIBRARY: &str = "leonida_native.dll";
 const MAKER: &str = "make-pack.exe";
 const RUNTIME: &str = "D3D12/D3D12Core.dll";
 const PACK: &str = "render.pack";
-/// Another number, and every player's pack is made again: one more with each change of what `make-pack` makes.
+/// Another number, and every player's pack is made again: one more with each change of what `make-pack` makes. Which programs that is stands in
+/// `CHANGED` of the pack's `lib.rs`, and only those are made anew where a pack of the number before is there ([`earlier`]).
 /// (2: the light grid, foliage and one answer for both halves of a pair, after Mandy 2.2.2.)
 /// (3: the light on the ground behind what moves away, the clean-up of the visibility heap, and Arc A cards.)
-const PACK_IS: u32 = 3;
-/// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here. `make-pack`
-/// reads the switches itself; a pack made with one off is another pack ([`without`]).
+/// (4: fifteen programs fence what one lane writes to the group's memory for the others; eleven, of the water and of the scenery far away, have a wait
+/// of the console's back; five find the light under skin by the picture's own size; two draw the power cables of the main picture, with
+/// all of their pixels.)
+const PACK_IS: u32 = 4;
+/// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here; for every card
+/// (no word) what a player may not want in the picture. `make-pack` reads the switches itself; a pack made with one off is another pack ([`without`]).
 const SPARED: &[(&str, &str, &str)] = &[
     ("intel-", "LEONIDA_NATIVE_SHADER_NO_LIVE_QUADS", "-quads"),
     ("intel-", "LEONIDA_NATIVE_SHADER_BYTES_APART", "-bytes"),
@@ -42,11 +46,14 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("amd-64-rdna3", "LEONIDA_NATIVE_SHADER_HELPER_AT_ENTRY", "-helper"),
     ("amd-64-rdna2", "LEONIDA_NATIVE_SHADER_LIGHT_APART", "-light"),
     ("amd-", "LEONIDA_NATIVE_SHADER_DWORD_COMPARES", "-dwords"),
+    ("amd-", "LEONIDA_NATIVE_SHADER_RAY_SOUND", "-rays"),
+    ("", "LEONIDA_NATIVE_SHADER_CABLES", "-cables"),
 ];
-/// The kinds of card whose packs changed when nobody else's did: what goes behind [`PACK_IS`] for them. Taken out with its next number.
+/// The kinds of card whose packs changed when nobody else's did: with which number, and what goes behind it for them. The last ones of a number stay
+/// here behind it: a pack with them is what the next number goes on from.
 /// (AMD's: 64-bit numbers are compared by their dwords, and on RX 6000 cards the light around says that its places differ between the lanes. The RX 7000
-/// cards' packs are new with this version.)
-const AGAIN: &[(&str, &str)] = &[("amd-64-rdna2", ".1"), ("amd-64-later", ".1")];
+/// cards' packs were new with that version.)
+const AGAIN: &[(u32, &str, &str)] = &[(3, "amd-64-rdna2", ".1"), (3, "amd-64-later", ".1")];
 /// The same for the packed forms beside it (`render/packed.rs`), which are made for whoever wants them and leave the pack as it is.
 const PACKED_IS: u32 = 1;
 /// And for the mesh programs with several lanes in a thread (`render/woven.rs`).
@@ -126,8 +133,9 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
     put(&parts.library, LIBRARY)?;
     put(&parts.runtime, RUNTIME)?;
     let game = exe.parent().ok_or("the game's folder")?;
-    let off = again(&card.kind).to_owned() + &without(&card.kind, |name| std::env::var(name).ok());
-    let made_for = format!("{build} {} {PACK_IS}{off}", card.kind);
+    let without = without(&card.kind, |name| std::env::var(name).ok());
+    let off = again(PACK_IS, &card.kind).to_owned() + &without;
+    let made_for = made_for(build.as_str(), &card.kind, PACK_IS, &without);
     let has_pack = pack_is_there(&at.made, &made_for);
     let has_pipelines = at.config.cache_dir.join("pipelines").is_dir();
     room(&at.made, u64::from(!has_pack) * ROOM[0] + u64::from(!has_pipelines) * ROOM[1])?;
@@ -138,7 +146,8 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
     if !has_pack {
         // (Only where none is compiled yet is it known how many pipelines come after it: all of them.)
         let file = at.config.cache_dir.join(Times::FILE);
-        make_pack(&parts.maker, game, &at.made, [&card.kind, &off, &made_for], &file, !has_pipelines)?;
+        let since = earlier(&at.made, build.as_str(), &card.kind, &without);
+        make_pack(&parts.maker, game, &at.made, [&card.kind, &off, &made_for], since, &file, !has_pipelines)?;
     }
     if render::woven::is_wanted_for(&card.kind) {
         // (Without them everything runs as it did.)
@@ -232,6 +241,17 @@ fn pack_is_there(made: &Path, made_for: &str) -> bool {
     !made.join("render.pack.damaged").exists() && std::fs::read_to_string(note(made)).is_ok_and(|n| n.trim() == format!("{made_for} {}", pack.len()))
 }
 
+/// What a pack is noted for: the game's version, the kind of card and what it was made with.
+fn made_for(build: &str, kind: &str, number: u32, without: &str) -> String {
+    format!("{build} {kind} {number}{}{without}", again(number, kind))
+}
+
+/// The number of the pack that is there, if a version before this one made it: whole, for this game and card and with the same switches, and with all
+/// that its number had for this kind of card. None, and all of the programs are made.
+fn earlier(made: &Path, build: &str, kind: &str, without: &str) -> Option<u32> {
+    (1..PACK_IS).rev().find(|&number| pack_is_there(made, &made_for(build, kind, number, without)))
+}
+
 /// The time left of both steps that take minutes, the programs and behind them the pipelines, as they went on this PC before. `make-pack` knows only its
 /// own: how many programs are made.
 struct Left {
@@ -272,9 +292,9 @@ fn without(kind: &str, set: impl Fn(&str) -> Option<String>) -> String {
     SPARED.iter().filter(|(cards, name, _)| kind.starts_with(cards) && off(name)).map(|(_, _, short)| *short).collect()
 }
 
-/// What is behind [`PACK_IS`] for this kind of card ([`AGAIN`]).
-fn again(kind: &str) -> &'static str {
-    AGAIN.iter().find(|(cards, _)| kind.starts_with(cards)).map_or("", |(_, number)| number)
+/// What is behind `number` for this kind of card ([`AGAIN`]).
+fn again(number: u32, kind: &str) -> &'static str {
+    AGAIN.iter().find(|(of, cards, _)| *of == number && kind.starts_with(cards)).map_or("", |(.., again)| again)
 }
 
 /// What is begun has the number too: the next version must not go on with programs the one before translated. `off`: [`again`] and [`without`].
@@ -294,10 +314,14 @@ fn forget_older_work(made: &Path, off: &str) {
     }
 }
 
-/// The game's programs, out of the player's own files. What is begun is kept, and the next time goes on there. `times`: what it took before, and
-/// `all_due`: whether every pipeline comes after it ([`Left`]).
-fn make_pack(maker: &Path, game: &Path, made: &Path, [kind, off, made_for]: [&str; 3], times: &Path, all_due: bool) -> Said<()> {
-    println!("native: the game's shaders are made ready for this card, once: this takes minutes");
+/// The game's programs, out of the player's own files. What is begun is kept, and the next time goes on there. `since`: the number of the pack that is
+/// there, whose programs are taken where they have not changed ([`earlier`]). `times`: what it took before, and `all_due`: whether every pipeline
+/// comes after it ([`Left`]).
+fn make_pack(maker: &Path, game: &Path, made: &Path, [kind, off, made_for]: [&str; 3], since: Option<u32>, times: &Path, all_due: bool) -> Said<()> {
+    match since {
+        Some(number) => println!("native: some of the game's shaders are made ready anew for this card, once (the others are there since {number})"),
+        None => println!("native: the game's shaders are made ready for this card, once: this takes minutes"),
+    }
     let _ = std::io::stdout().flush();
     let (pack, new) = (made.join(PACK), made.join(unfinished(off)));
     forget_older_work(made, off);
@@ -306,14 +330,19 @@ fn make_pack(maker: &Path, game: &Path, made: &Path, [kind, off, made_for]: [&st
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1);
     // (Programs a start before this one had made take no time.)
     let goes_on = made.join(format!("{}.work", unfinished(off))).exists();
-    let mut run = Command::new(maker)
+    let mut run = Command::new(maker);
+    if let Some(number) = since {
+        run.arg("--before").arg(&pack).args(["--since", &number.to_string()]);
+    }
+    let mut run = run
         .args([game, &new])
         .args(["--threads", &threads.to_string(), "--card", kind])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| of(maker, e))?;
-    let mut left = Left::new(&Times::read(times), all_due);
+    // (What a program takes that is only copied is no measure of the others.)
+    let mut left = Left::new(&if since.is_none() { Times::read(times) } else { Times::default() }, all_due);
     if let Some(says) = run.stdout.take() {
         lines_of(says, |line| writeln!(std::io::stdout(), "{}", left.line(line, awake() - from)));
     }
@@ -321,7 +350,7 @@ fn make_pack(maker: &Path, game: &Path, made: &Path, [kind, off, made_for]: [&st
     if !ended.success() {
         return Err(format!("the game's shaders were not made ready ({ended})"));
     }
-    if !goes_on {
+    if !goes_on && since.is_none() {
         // (Only an estimate's.)
         let _ = Times::add(times, &[(step::NATIVE_PROGRAMS, awake() - from, left.all)]);
     }
@@ -642,15 +671,59 @@ mod tests {
         assert!(!pack_is_there(&at.0, "game nvidia-32 1"));
     }
 
+    /// The pack of the version before is gone on from: if it is whole, for this game and card, and has all its number had for the card.
+    #[test]
+    fn a_new_number_takes_what_the_pack_of_the_one_before_has() {
+        const OF_THE_PACK: &str = include_str!("../../../pack/crates/leonida-native-pack/src/lib.rs");
+        assert!(OF_THE_PACK.contains(&format!("({PACK_IS}, ")), "`CHANGED` of the pack says which programs number {PACK_IS} changed (`|_| true`: all)");
+        let at = Scratch::new("earlier");
+        let there = |noted: &str| {
+            std::fs::write(at.0.join(PACK), b"12345").unwrap();
+            std::fs::write(note(&at.0), format!("{noted} 5")).unwrap();
+        };
+        let since = |kind: &str, without: &str| earlier(&at.0, "game", kind, without);
+        assert_eq!(since("nvidia-32", ""), None, "none is there");
+        there(&format!("game nvidia-32 {}", PACK_IS - 1));
+        assert_eq!(since("nvidia-32", ""), Some(PACK_IS - 1));
+        assert_eq!([since("nvidia-32-without-rays", ""), since("intel-32", ""), since("nvidia-32", "-quads"), earlier(&at.0, "another", "nvidia-32", "")], [None; 4]);
+        std::fs::write(at.0.join("render.pack.damaged"), b"").unwrap();
+        assert_eq!(since("nvidia-32", ""), None, "it came to harm");
+        std::fs::remove_file(at.0.join("render.pack.damaged")).unwrap();
+        std::fs::write(at.0.join(PACK), b"1234").unwrap();
+        assert_eq!(since("nvidia-32", ""), None, "cut short");
+        for later in [PACK_IS, PACK_IS + 1] {
+            there(&format!("game nvidia-32 {later}"));
+            assert_eq!(since("nvidia-32", ""), None, "{later}");
+        }
+        // Without what number 3 had for these cards last, more than number 4 is new.
+        there("game amd-64-rdna2 3");
+        assert_eq!(since("amd-64-rdna2", ""), None);
+        there("game amd-64-rdna2 3.1");
+        assert_eq!(since("amd-64-rdna2", ""), Some(3));
+        // How `make-pack` is told, and that the pack it went on from is the new one's behind it.
+        let maker = |name: &str, text: &str| {
+            std::fs::write(at.0.join(name), text).unwrap();
+            at.0.join(name)
+        };
+        let (makes, fails) = (maker("makes.cmd", "@echo %1 %3 %4 >\"%~6\"\r\n"), maker("fails.cmd", "@exit /b 1\r\n"));
+        let make = |by: &Path| make_pack(by, Path::new("game"), &at.0, ["amd-64-rdna2", "", "game amd-64-rdna2 4"], Some(3), &at.0.join("times"), false);
+        assert!(make(&fails).is_err());
+        assert_eq!(since("amd-64-rdna2", ""), Some(3), "what is there stays until the new one is whole");
+        make(&makes).unwrap();
+        assert_eq!(std::fs::read_to_string(at.0.join(PACK)).unwrap().trim(), "--before --since 3");
+        assert!(pack_is_there(&at.0, "game amd-64-rdna2 4") && !at.0.join("times").exists());
+    }
+
     /// A switch of the converter's makes another pack, for the cards it is for alone; without one everybody's note is what it was.
     #[test]
     fn a_switch_has_the_pack_made_again_for_its_own_cards() {
         let all = |value: &'static str| move |_: &str| Some(value.to_owned());
         for kind in ["nvidia-32", "nvidia-32-without-rays", "other-32"] {
-            assert_eq!((without(kind, all("0")).as_str(), again(kind)), ("", ""), "{kind}");
+            assert_eq!((without(kind, all("0")).as_str(), again(PACK_IS, kind), again(3, kind)), ("-cables", "", ""), "{kind}");
         }
         // Another number for the kinds of card whose packs changed alone.
-        assert_eq!(["amd-64-rdna2", "amd-64-later-without-rays", "amd-64-rdna3", "intel-32"].map(again), [".1", ".1", "", ""]);
+        let cards = ["amd-64-rdna2", "amd-64-later-without-rays", "amd-64-rdna3", "intel-32"];
+        assert_eq!([3, 4].map(|number| cards.map(|kind| again(number, kind))), [[".1", ".1", "", ""], [""; 4]]);
         for (cards, name, short) in SPARED {
             let kind = format!("{cards}-32");
             assert_eq!(without(&kind, |asked| (asked == *name).then(|| " 0 ".to_owned())), *short);

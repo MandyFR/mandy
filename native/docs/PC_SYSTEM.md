@@ -114,6 +114,7 @@ instruction each that reads a number of ours. It has not been measured in the ga
 | `shared_shader` | a crash (`+0x5387667`): a shader that a frame on its way still draws with stays when a setting has the engine make its pictures anew |
 | `budget` | room for the back buffers of this output |
 | `rain_range` | the ground's fog jumped in the rain |
+| `steady_places` | a place some 300 m away that a script names every 0.4 s, for one frame each time, stays named in between: the cars there went to their finest level and back in that beat, which a screen that follows the frames shows as a flicker (`LEONIDA_NATIVE_STEADY_PLACES=0`: as the engine has it) |
 | `first_person`, `view_angle`, `crowds`, `effects` | what the player's settings ask for |
 | `weather`, `rain` | only when asked for |
 
