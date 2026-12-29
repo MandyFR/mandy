@@ -5250,6 +5250,47 @@ pub(crate) mod tests {
         assert_eq!(seen, 160, "the rows of the table");
     }
 
+    /// The pad of the pilot's seat with these keys down, by their names: `Mouse1+S`. As [`mnk_pad`] makes it.
+    fn piloted(b: &Bindings, names: &str) -> String {
+        let vks: Vec<u8> = names.split('+').map(|name| parse_vk(name).expect("a key")).collect();
+        let mb = [(0x01, MB_LEFT), (0x02, MB_RIGHT)].into_iter().filter(|(vk, _)| vks.contains(vk)).fold(0, |all, (_, bit)| all | bit);
+        let keys: Vec<KeyState> = vks.into_iter().filter(|&vk| !is_mouse_vk(vk)).map(ks).collect();
+        let flying = b.flight.any();
+        let mut buttons = if flying { eval_flight_buttons(b, &keys, mb, true) } else { eval_buttons(b, &keys, mb, false, false, true) };
+        let (mut lt, mut rt) = triggers_held(b, &keys, mb, false, flying);
+        let on = |vks: &[u8]| f32::from(u8::from(any_bound_vk_held(&keys, mb, vks)));
+        let (mut lx, mut ly) = (on(&b.move_right) - on(&b.move_left), on(&b.move_up) - on(&b.move_down));
+        if flying {
+            apply_flight_overrides(b, &keys, mb, &mut buttons, &mut lt, &mut rt, &mut lx, &mut ly);
+        }
+        let (rx, ry) = ijkl_right_stick(&keys, flying, b);
+        let bits = [(A, "A"), (B, "B"), (X, "X"), (Y, "Y"), (LEFT_SHOULDER, "LB"), (RIGHT_SHOULDER, "RB"), (LEFT_STICK, "L3"), (RIGHT_STICK, "R3"), (UP, "up"), (DOWN, "down"), (LEFT, "left"), (RIGHT, "right"), (MENU, "menu"), (VIEW, "view")];
+        let pressed = bits.into_iter().filter(|(bit, _)| buttons & bit != 0).map(|(_, name)| name);
+        let ways = [(rt, "RT"), (lt, "LT"), (ly, "L^"), (-ly, "Lv"), (-lx, "L<"), (lx, "L>"), (ry, "R^"), (-ry, "Rv"), (-rx, "R<"), (rx, "R>")];
+        let all: Vec<&str> = ways.into_iter().filter(|(far, _)| *far == 1.0).map(|(_, name)| name).chain(pressed).collect();
+        if all.is_empty() { "-".to_owned() } else { all.join("+") }
+    }
+
+    /// What each key does in the pilot's seat, by the player's file and keyboard: `L^` is the left stick pushed forward (the nose goes down), `RT` the
+    /// throttle. The native engine flies on the same keys: its menu's tests read this table for the lines it hands over (`told`), its input's for what
+    /// they press. (Not every file: where one has some of the aircraft's lines only, the others have no key here and the usual ones there.)
+    #[test]
+    fn a_key_flies_the_same_in_both_engines() {
+        let mut rows = include_str!("mouse/pilot_keys.tsv").lines().map(|row| row.split('\t').collect::<Vec<_>>());
+        let keys = rows.next().expect("the keys").split_off(3);
+        let mut seen = 0;
+        for row in rows {
+            let letters = KEYBOARDS.iter().find(|(of, _)| *of == row[1]).expect("a keyboard").1;
+            // As the player has it, and with every line said, which is a file as good as any.
+            for s in [store_of(&row[0].replace('|', "\n"), letters), store_of(&format!("profile = custom\n{}", row[2].replace('|', "\n")), US_LETTERS)] {
+                let pads: Vec<String> = keys.iter().map(|key| piloted(&s.bindings, key)).collect();
+                assert_eq!(pads, row[3..], "{}, {}", row[0], row[1]);
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, 23, "the rows of the table");
+    }
+
     #[test]
     fn on_a_us_keyboard_a_change_writes_that_line_alone() {
         let mut s = store_of(CLASSIC_FILE, US_LETTERS);

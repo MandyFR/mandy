@@ -172,7 +172,22 @@ impl Controls {
 
     /// The keys of a control as they are played: `Space, B`, `none`. Those of a ready-made layout are places on a US keyboard, as are those of a control
     /// that no line names; what the player set is the key they named.
+    ///
+    /// One of the aircraft's that the file does not say has none that another of its lines there has.
     pub(crate) fn keys_of(&self, control: &str) -> String {
+        let keys = self.placed(control);
+        if !flies(control) || self.says(control) {
+            return keys;
+        }
+        let said: Vec<u8> = CONTROLS.iter().filter(|m| flies(m.key) && self.says(m.key)).flat_map(|m| vks(&self.placed(m.key))).collect();
+        if !vks(&keys).iter().any(|vk| said.contains(vk)) {
+            return keys;
+        }
+        let left: Vec<_> = keys.split(',').map(str::trim).filter(|name| parse_vk(name).is_some_and(|vk| !said.contains(&vk))).collect();
+        if left.is_empty() { "none".into() } else { left.join(", ") }
+    }
+
+    fn placed(&self, control: &str) -> String {
         let keys = self.said_of(control);
         if function_place(control).is_some() || self.letters == US_LETTERS {
             return keys;
@@ -747,6 +762,73 @@ mod tests {
             seen += 1;
         }
         assert_eq!(seen, 160, "the rows of the table");
+    }
+
+    /// What flies by the player's file and keyboard, as this menu shows it and hands it over: `told` of the table that the tests of both engines read
+    /// (`gameinput/mouse.rs` and the native engine's `mnk.rs`, by the same name).
+    #[test]
+    fn a_key_flies_the_same_in_both_engines() {
+        let at = Folder::new("pilot");
+        let rows = include_str!("../../../../crates/leonida-hle/src/modules/gameinput/mouse/pilot_keys.tsv").lines().skip(1);
+        let mut seen = 0;
+        for row in rows {
+            let mut cells = row.split('\t');
+            let [text, name, told] = std::array::from_fn(|_| cells.next().expect("a cell"));
+            let letters = [("US", US_LETTERS), ("AZERTY", AZERTY), ("QWERTZ", QWERTZ)].into_iter().find(|(of, _)| *of == name).expect("a keyboard").1;
+            let c = on(&at, Some(&text.replace('|', "\n")), letters);
+            let whole = parse_ini_text(&c.whole());
+            for (line, keys) in told.split('|').map(|line| line.split_once(" = ").expect("a line")) {
+                assert_eq!(whole.get(line).map(String::as_str), Some(keys), "{line}, {name}: {text}");
+                assert!(!flies(line) || vks(&c.keys_of(line)) == vks(keys), "{line} is shown as {}, {name}: {text}", c.keys_of(line));
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, 23, "the rows of the table");
+    }
+
+    /// What F1 writes after these changes are files of the table, so that both engines' tests fly by them: the nose on N and O, the way out of 2.2.5 for a
+    /// keyboard without a number pad, and the throttle on W and S again, by the four rows that the guide names (`docs/controls-and-input.md`).
+    #[test]
+    fn the_keys_that_players_are_told_are_files_of_the_table() {
+        let at = Folder::new("rows");
+        let files: Vec<&str> = include_str!("../../../../crates/leonida-hle/src/modules/gameinput/mouse/pilot_keys.tsv").lines().filter_map(|row| row.split('\t').next()).collect();
+        let nose = [("flight_pitch_up", "N"), ("flight_pitch_down", "O")];
+        let before = |[gas, down, up]: [&'static str; 3]| [("flight_throttle_up", gas), ("flight_throttle_down", "S"), ("flight_pitch_down", down), ("flight_pitch_up", up)];
+        let (us, french) = (before(["W", "I", "K"]), before(["Z", "Num8", "Num5"]));
+        for (layout, letters, keys) in [("classic", US_LETTERS, &nose[..]), ("classic", AZERTY, &nose), ("modern", US_LETTERS, &nose), ("classic", US_LETTERS, &us), ("classic", AZERTY, &french)] {
+            let mut c = on(&at, Some(&format!("profile = {layout}\n")), letters);
+            let rest = ["flight_yaw_left", "flight_yaw_right", "flight_roll_left", "flight_roll_right", "flight_fire", "flight_gear", "move_up", "sprint"];
+            let was = told(&c, rest);
+            for (row, key) in keys {
+                c.bind(row, parse_vk(key)).unwrap();
+            }
+            assert!(files.contains(&c.text.trim_end().replace('\n', "|").as_str()), "{}", c.text);
+            for c in [&c, &on(&at, None, letters)] {
+                assert_eq!((told(c, rest), c.layout()), (was.clone(), Layout::Custom), "all else stays");
+                assert!(keys.iter().all(|(row, key)| c.keys_of(row) == *key), "{}", c.text);
+            }
+        }
+    }
+
+    /// A file with some of the aircraft's lines (up to 2.2.4 F1 wrote the one that was changed): what it does not say has the usual keys, but for those that
+    /// the player's lines have. W for the throttle is not the nose as well.
+    #[test]
+    fn the_aircraft_lines_a_player_wrote_go_before_the_usual_keys() {
+        let at = Folder::new("some");
+        const SOME: [&str; 6] = ["flight_throttle_up", "flight_throttle_down", "flight_pitch_down", "flight_pitch_up", "flight_roll_left", "flight_gear"];
+        let has = |text: &str, letters| told(&on(&at, Some(text), letters), SOME);
+        for profile in ["custom", "classic", "modern"] {
+            let text = format!("profile = {profile}\nflight_throttle_up = W\nflight_throttle_down = S, F\n");
+            assert_eq!(has(&text, US_LETTERS), ["W", "S, F", "Num8", "Num5", "A, Num4", "G"], "{profile}");
+            assert_eq!(has(&text, AZERTY), ["W", "S, F", "Z, Num8", "Num5", "Q, Num4", "G"], "{profile}");
+        }
+        assert_eq!(has("flight_pitch_down = O\nflight_pitch_up = N\n", US_LETTERS), ["Mouse1, NumAdd", "Mouse2, NumSubtract", "O", "N", "A, Num4", "G"]);
+        assert_eq!(has("flight_fire = G\n", US_LETTERS)[5], "none", "nothing is left of it");
+        // One line alone. (The native engine's `a_player_with_one_aircraft_line_flies` has these.)
+        assert_eq!(has("profile = custom\nflight_pitch_up = N\n", US_LETTERS), ["Mouse1, NumAdd", "Mouse2, NumSubtract", "W, Num8", "N", "A, Num4", "G"]);
+        assert_eq!(has("profile = custom\nflight_throttle_up = W\n", US_LETTERS), ["W", "Mouse2, NumSubtract", "Num8", "S, Num5", "A, Num4", "G"]);
+        // Lines on foot take nothing from the air.
+        assert_eq!(has("move_up = S\nreload = W\n", US_LETTERS)[2..4], ["W, Num8", "S, Num5"]);
     }
 
     #[test]
