@@ -445,9 +445,12 @@ enum Warn {
     /// The colour ramp's texture is no loaded handle's, or has no plain
     /// image (a resource object).
     RampTexture,
+    /// `tex_release` of a texture with description flag 0x40 that names
+    /// memory: the title stops at a breakpoint there, and goes on behind it.
+    ReleaseFlag,
 }
 
-static WARNED: [AtomicBool; 11] = [const { AtomicBool::new(false) }; 11];
+static WARNED: [AtomicBool; 12] = [const { AtomicBool::new(false) }; 12];
 
 fn warn(kind: Warn, what: impl FnOnce() -> String) {
     if !WARNED[kind as usize].swap(true, Ordering::Relaxed) {
@@ -1703,7 +1706,15 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
 /// (+0x18 is left as the title leaves it).
 extern "system" fn release(texture: u64) -> u64 {
     let t = at();
-    let c = &t.m.calls;
+    // SAFETY: the title's texture; the parts live through the call.
+    unsafe { release_with(texture, |parts| _ = t.call1(t.m.calls.release_parts, parts.at() as u64)) };
+    0
+}
+
+/// # Safety
+/// A texture as the title lays it out, with its attributes, that may be
+/// written; `release_parts` is done with the parts when it comes back.
+unsafe fn release_with(texture: u64, release_parts: impl FnOnce(&Block<32>)) {
     let tex = texture as usize;
     // SAFETY: the title's texture, its attribute list and functions; the
     // parts block lives through the call.
@@ -1711,7 +1722,8 @@ extern "system" fn release(texture: u64) -> u64 {
         let memory = get::<u64>(tex + 0x18);
         // 0x144FB0465
         if get::<u8>(tex + 0x44) & 0x40 != 0 && memory != 0 {
-            unreached(0x1_44FB_0508, "tex_release of a texture with description flag 0x40 and memory");
+            // 0x144FB0508, a breakpoint, and back to 0x144FB0479. (Pictures of the title's scripts come here.)
+            warn(Warn::ReleaseFlag, || "tex_release of a texture with description flag 0x40 and memory: it goes on as the title does".into());
         }
         // 0x144FB0479: the parts {+0 the object, +8 the owned memory's
         // address, +0x10 dword +0x14, +0x14 mem & 3, +0x15 mem & 0x40}.
@@ -1751,14 +1763,15 @@ extern "system" fn release(texture: u64) -> u64 {
             if private && get::<u8>(tex + 0x45) & 4 != 0 {
                 // 0x144FB04F0, 0x144FB0500: VirtualFree(address, 0,
                 // MEM_RELEASE) through the title's import.
-                let at = t.call2(c.cpu_address_of, memory, get::<u64>(tex + 0x20));
+                let t = at();
+                let at = t.call2(t.m.calls.cpu_address_of, memory, get::<u64>(tex + 0x20));
                 let free: extern "system" fn(u64, u64, u32) -> i32 =
                     std::mem::transmute(get::<usize>(t.g(t.m.globals.virtual_free)));
                 free(at, 0, 0x8000);
             }
         }
         // 0x144FB04BC
-        t.call1(c.release_parts, parts.at() as u64);
+        release_parts(&parts);
         put::<u64>(tex + 0x20, 0);
         if layer::is_loaded(memory) {
             layer::field_names(memory, false);
@@ -1766,7 +1779,6 @@ extern "system" fn release(texture: u64) -> u64 {
             ROWS_MISSING.lock().unwrap_or_else(|e| e.into_inner()).remove(&memory);
         }
     }
-    0
 }
 
 /// The texture's loaded handle: its address ([`texture_address`]) when
@@ -2665,6 +2677,34 @@ mod row_tests {
         let handle = layer::hand_out_loaded(&layer::Loaded { desc: [0; 14], memory: bytes.as_ptr() as usize, size: bytes.len() as u64, row_prefix_len });
         layer::field_names(handle, true);
         handle
+    }
+
+    /// A picture of the title's scripts with description flag 0x40 is given back like any other: its object and its own memory go, and its handle is
+    /// let go of.
+    #[test]
+    fn a_scripts_picture_is_released_like_any_other() {
+        for (flags, memory, object) in [(0, 123, 9), (0x40, 0, 7), (0x40, 123, 0), (0x40, 456, 9)] {
+            let mut tex = Block::<0x50>::new();
+            tex.0[0x44] = flags;
+            tex.u64(0x18, memory);
+            tex.u64(0x20, object);
+            let mut gone = None;
+            // SAFETY: a whole texture of the test's, neither depth nor with memory of its own.
+            unsafe { release_with(tex.at_mut() as u64, |parts| gone = Some([parts.get64(0), parts.get64(8)])) };
+            assert_eq!((gone, tex.get64(0x18), tex.get64(0x20)), (Some([object, 0]), memory, 0));
+        }
+        assert!(WARNED[Warn::ReleaseFlag as usize].load(Ordering::Relaxed));
+        let Some(gpu) = Gpu::get() else { return };
+        layer::HERE.set(Some(Files::new(&gpu.device).expect("the books")));
+        let (rows, words) = row_dimensions(13);
+        let handle = loaded(&[1; 32], (rows * words * 4) as usize);
+        let mut tex = Block::<0x50>::new();
+        tex.0[0x44] = 0x40;
+        tex.u64(0x18, handle);
+        // SAFETY: as above.
+        unsafe { release_with(tex.at_mut() as u64, |_| assert!(layer::is_loaded(handle))) };
+        assert!(!layer::is_loaded(handle));
+        layer::HERE.set(None);
     }
 
     #[test]
