@@ -22,7 +22,7 @@ fn a_program_is_known_by_its_hash_alone() {
     }
     assert!(ROLES.iter().all(|role| PROGRAMS.iter().any(|p| p.1 == *role)));
     assert_eq!(Role::of("0000000000000000"), None);
-    assert_eq!(ROLES.map(|role| role as usize), [0, 1, 2, 3, 4]);
+    assert_eq!(ROLES.map(|role| role as usize), [0, 1, 2, 3, 4, 5]);
 }
 
 #[test]
@@ -80,28 +80,35 @@ fn kit() -> Option<Kit> {
         eprintln!("no WARP adapter: not tested");
         return None;
     };
-    let passes = make(&gpu.device, |bytes| {
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: bytes,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ..Default::default()
-        };
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-        let mut made: Option<ID3D12Resource> = None;
-        // SAFETY: a plain creation into our own out value.
-        unsafe { gpu.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }.ok()?;
-        made
-    });
+    let passes = make(&gpu.device, |bytes| buffer(&gpu.device, bytes));
     Some(Kit { passes: passes.expect("every pass compiles and is made"), gpu })
 }
 
+/// A buffer the passes write, all zeros.
+fn buffer(device: &ID3D12Device, bytes: u64) -> Option<ID3D12Resource> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: a plain creation into our own out value.
+    unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }.ok()?;
+    made
+}
+
 impl Kit {
+    fn buffer(&self, bytes: u64) -> ID3D12Resource {
+        buffer(&self.gpu.device, bytes).expect("a buffer")
+    }
+
     /// A texture a pass writes, holding `bytes` before it.
     fn written(&mut self, size: [u32; 2], format: DXGI_FORMAT, bpp: usize, bytes: &[u8]) -> ID3D12Resource {
         let from = self.gpu.input(size, format, bpp, bytes);
@@ -140,7 +147,7 @@ impl Kit {
                 l.SetComputeRoot32BitConstants(0, WORDS as u32, run.words.as_ptr().cast(), 0);
                 l.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
                 l.SetComputeRootUnorderedAccessView(2, self.passes.cells.GetGPUVirtualAddress());
-                l.SetComputeRootUnorderedAccessView(3, self.passes.points.GetGPUVirtualAddress());
+                l.SetComputeRootUnorderedAccessView(3, run.third(&self.passes.points));
                 l.Dispatch(x, y, z);
                 l.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
             }
@@ -153,6 +160,7 @@ impl Kit {
             depth: None,
             frame: None,
             writes: [Some((light, DXGI_FORMAT_R16G16B16A16_FLOAT, false)), None],
+            places: None,
             words: words(SHARE, [SIZE[0], SIZE[1], 1], 0),
             passes: &[(Of::Keep, [64, 36, 1]), (Of::Mean, [1, 1, 1])],
         });
@@ -164,6 +172,7 @@ impl Kit {
             depth: Some((depth, DXGI_FORMAT_R32_FLOAT, false)),
             frame,
             writes,
+            places: None,
             words: words(SHARE, [SIZE[0], SIZE[1], 1], bound),
             passes: &[
                 (Of::Place, [8, 9, 1]),
@@ -290,6 +299,7 @@ fn a_sky_no_ray_should_have_found_does_not_shine_on_a_room_s_floor() {
         depth: None,
         frame: None,
         writes: [Some((&reflected, DXGI_FORMAT_R16G16B16A16_FLOAT, false)), None],
+        places: None,
         words: words(REFLECTED_SHARE, [SIZE[0], SIZE[1], 1], 0),
         passes: &[(Of::Mirrored, [40, 23, 1])],
     });
@@ -356,6 +366,7 @@ fn the_air_of_a_room_is_no_brighter_than_the_room() {
         depth: None,
         frame: None,
         writes: [Some((&air, format, true)), None],
+        places: None,
         words: words(SHARE, size, 0),
         passes: &[(Of::Air, [2, 1, 2])],
     });
@@ -390,6 +401,117 @@ fn the_air_of_a_room_is_no_brighter_than_the_room() {
     };
     assert_eq!(greens.len(), 512);
     assert!(greens.iter().all(|g| (0.2..=0.26).contains(g)), "{:?}", &greens[..16]);
+}
+
+/// A phone's screen by day, and lamps by night.
+#[test]
+fn a_place_has_much_light_by_day_and_little_at_night() {
+    let hours = [(0.0, 0.125), (5.9, 0.125), (6.5, 1.118_034), (7.0, 10.0), (12.0, 10.0), (19.0, 10.0), (19.75, 0.373_837), (20.0, 0.125), (23.9, 0.125)];
+    for (hour, part) in hours.map(|(h, part)| (Some(h), part)).into_iter().chain([(None, 0.125)]) {
+        assert!((part_measured(hour) - part).abs() < 1e-5, "{hour:?}: {}", part_measured(hour));
+    }
+}
+
+/// The hour goes from noon to the night: for a second or two what the pass gave at noon is known for its own.
+#[test]
+fn light_given_before_the_hour_lowered_it_is_known_for_a_while() {
+    let start = Instant::now();
+    let mut past = Past::NONE;
+    let mut over = |part, ms| past.over(part, start + Duration::from_millis(ms));
+    assert_eq!([over(BY_DAY, 0), over(BY_DAY, 1500)], [0.0; 2], "as light as before");
+    let jumped = AT_NIGHT + 2.0 * (BY_DAY - AT_NIGHT);
+    assert_eq!([over(AT_NIGHT, 1520), over(AT_NIGHT, 2490), over(AT_NIGHT, 2510), over(AT_NIGHT, 3500)], [jumped; 4]);
+    assert_eq!([over(AT_NIGHT, 3520), over(AT_NIGHT, 9000)], [0.0; 2], "it is all the title's own again");
+    assert_eq!([over(BY_DAY, 9010), over(BY_DAY, 60_000)], [0.0; 2], "lighter: nothing to take back");
+    assert_eq!(over(AT_NIGHT, 90_000), jumped, "after a pause too");
+}
+
+/// Places the title measured no light at, in a picture whose surfaces send out 0.25: by day they have ten times the
+/// light around, at night an eighth of it, also where the light of noon is still in them. One that is brighter is left, what is no number is no light, and neither the other
+/// coefficients nor what lies past the places counted is touched. Before there is a picture nothing is.
+#[test]
+fn the_light_measured_at_places_is_no_less_than_the_light_around() {
+    let Some(mut kit) = kit() else { return };
+    let half = crate::rr::software::to_half;
+    const COUNT: usize = 40;
+    const AT: usize = 256;
+    let one = MEASURED_BYTES as usize / 2;
+    // Dark places, a bright one, one of no numbers; every other coefficient a mark.
+    let mut before = vec![0x1234_u16; AT / 2 + one * (COUNT + 1)];
+    for i in 0..=COUNT {
+        let mean = match i {
+            3 => half(90.0),
+            5 => 0x7E00,
+            _ => 0,
+        };
+        before[AT / 2 + one * i..][..3].fill(mean);
+    }
+    let bytes = (before.len() * 2) as u64;
+    let light = kit.light(|_, _| 0.25);
+    let mut backs = Vec::new();
+    // The last: at night, by the light the pass gave at noon, half gone.
+    let around = 0.25 * SHARE * MEASURED_TIMES * 3.544_907_7;
+    for (frames, hour, was, mut past) in [
+        (0, Some(12.0), 0, Past::NONE),
+        (1, Some(12.0), 0, Past::NONE),
+        (1, Some(23.0), 0, Past::NONE),
+        (1, Some(23.0), half((around * BY_DAY * 0.5).floor()), Past { most: BY_DAY, ..Past::NONE }),
+    ] {
+        for _ in 0..frames {
+            kit.keep(&light);
+        }
+        let up = kit.gpu.buffer(bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let back = kit.gpu.buffer(bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        let places = kit.buffer(bytes);
+        // SAFETY: a mapped buffer of ours, written inside its length; an open list of ours; the buffers are leaked, so that
+        // they outlive the run.
+        unsafe {
+            let mut at = std::ptr::null_mut();
+            up.Map(0, None, Some(&mut at)).unwrap();
+            let past_them = AT / 2 + one * COUNT;
+            let given: Vec<u16> = before.iter().enumerate().map(|(i, &v)| if v == 0 && i < past_them { was } else { v }).collect();
+            at.cast::<u16>().copy_from_nonoverlapping(given.as_ptr(), given.len());
+            up.Unmap(0, None);
+            kit.gpu.list.CopyResource(&places, &up);
+            kit.gpu.list.ResourceBarrier(&[crate::host::transition(&places, D3D12_RESOURCE_STATE_COPY_DEST, UNORDERED)]);
+            kit.record(&Run {
+                depth: None,
+                frame: None,
+                writes: [None, None],
+                places: Some((&places, AT as u64)),
+                words: words_measured(SHARE, COUNT as u32, hour, &mut past, Instant::now()),
+                passes: &[(Of::Measured, [2, 1, 1])],
+            });
+            kit.gpu.list.ResourceBarrier(&[crate::host::transition(&places, UNORDERED, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            kit.gpu.list.CopyResource(&back, &places);
+        }
+        std::mem::forget((up, places));
+        backs.push(back);
+    }
+    kit.gpu.run();
+    // SAFETY: each buffer is mapped for its own length and read inside it, the run over.
+    let found = backs.iter().map(|back| unsafe {
+        let mut at = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut at)).unwrap();
+        let after = std::slice::from_raw_parts(at.cast::<u16>(), before.len()).to_vec();
+        back.Unmap(0, None);
+        after
+    });
+    let found: Vec<Vec<u16>> = found.collect();
+    assert!(found[0] == before, "nothing to go by yet");
+    for (after, part) in [(&found[1], BY_DAY), (&found[2], AT_NIGHT), (&found[3], AT_NIGHT)] {
+        assert_eq!(after[..AT / 2], before[..AT / 2]);
+        assert_eq!(after[AT / 2 + one * COUNT..], before[AT / 2 + one * COUNT..], "past the places counted");
+        for i in 0..COUNT {
+            let [is, was] = [after, &before].map(|v| &v[AT / 2 + one * i..][..one]);
+            assert_eq!(is[3..], was[3..], "the rest of place {i}");
+            let least = if i == 3 { 90.0 } else { around * part };
+            for c in &is[..3] {
+                let c = crate::rr::software::half(*c);
+                assert!((c - least).abs() < 0.02 * least, "place {i}: {c} for {least}");
+            }
+        }
+    }
 }
 
 /// What is no number, and what is without end, is no light: not kept, not shown.

@@ -21,15 +21,17 @@ cbuffer Words : register(b0)
     // The distance where the title's depth is 1, in metres, and the tangent of half its field of view.
     float near;
     float tan_y;
-    // The picture's size.
+    // The picture's size (of the light measured at places: how many there are).
     uint width;
     uint height;
     // How far the slow mean goes towards a frame's own.
     float follow;
-    // The most the air and the particles get, in light around.
+    // The most the air and the particles get, in light around; the least the light measured at places has.
     float air;
     // Which of its two images the resolve's light may go to (PACKED, PLAIN), and whether its constants are bound (KNOWN).
     uint bound;
+    // Up to how many times the light around the light measured at places may be `air`'s of an hour before (0: none is).
+    float past;
 };
 #define PACKED 1u
 #define PLAIN 2u
@@ -57,7 +59,7 @@ RWStructuredBuffer<float4> cells : register(u2);
 // (As bytes, for the count.)
 RWByteAddressBuffer points : register(u3);
 void put(uint at, float4 v) { points.Store4(at * 16, asuint(v)); }
-#else
+#elif !defined(MEASURED)
 RWStructuredBuffer<float4> points : register(u3);
 #endif
 
@@ -505,5 +507,33 @@ void main(uint3 at : SV_DispatchThreadID)
     float was = dot(reflected[at.xy], LUMA);
     was = was > 0.0 ? was : 0.0;
     reflected[at.xy] = most * min(1.0, was / max(dot(most, LUMA), 1e-6));
+}
+#endif
+
+#ifdef MEASURED
+// The light the title measures at places of its choosing, by which it lights a phone's screen among others: 56 bytes each,
+// nine coefficients of three colours as halves, the first three the mean. The mean is no less than so many times the light
+// around (`air`: ambient.rs' `part_measured`). What the pass gave goes into the title's next measurement: where the hour has
+// lowered it since, what may still come of that (`past`) counts for nothing.
+RWByteAddressBuffer places : register(u3);
+[RootSignature(ROOT)]
+[numthreads(32, 1, 1)]
+void main(uint3 at : SV_DispatchThreadID)
+{
+    float3 room = cells[WHOLE].rgb;
+    // (Turned round, so that what is no number is no light.)
+    if (at.x >= width || cells[CELLS].w == 0.0 || !(all(room >= 0.0) && all(room < 1e30)))
+        return;
+    // The first coefficient of light that is the same from everywhere: the light over the first harmonic,
+    // 1 / (2 * sqrt(pi)).
+    float3 around = room * share * 3.5449077;
+    float3 least = min(around * air, 65000.0);
+    uint2 was = places.Load2(at.x * 56);
+    float3 mean = float3(f16tof32(was.x), f16tof32(was.x >> 16), f16tof32(was.y));
+    mean = float3(mean.x <= 65504.0 ? mean.x : 0.0, mean.y <= 65504.0 ? mean.y : 0.0, mean.z <= 65504.0 ? mean.z : 0.0);
+    if (dot(mean, LUMA) <= dot(around, LUMA) * past)
+        mean = 0.0;
+    uint3 now = f32tof16(max(mean, least));
+    places.Store2(at.x * 56, uint2(now.x | now.y << 16, now.z | (was.y & 0xffff0000)));
 }
 #endif
