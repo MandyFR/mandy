@@ -83,7 +83,7 @@ fn the_card_comes_to_the_same_bytes() {
 /// All seven, or none of them; and the preparation before play is another one then.
 #[test]
 fn the_programs_of_the_atlas_go_together() {
-    for (lamps, (hash, forms)) in [&LAMPS, &SOUND_LAMPS].into_iter().flat_map(|lamps| lamps.iter().map(move |l| (lamps, *l))) {
+    for (lamps, (hash, forms)) in [&LAMPS, &SOUND_LAMPS, &EXACT_LAMPS].into_iter().flat_map(|lamps| lamps.iter().map(move |l| (lamps, *l))) {
         assert_ne!(declared(forms[0]), declared(forms[1]), "{hash:016x}: which of the two a pack has cannot be told");
         for form in forms {
             assert!(on(all(false, lamps), hash, Stage::Compute, form).is_some() && on(all(false, &[]), hash, Stage::Compute, form).is_none(), "{hash:016x}");
@@ -99,6 +99,11 @@ fn the_programs_of_the_atlas_go_together() {
         assert_eq!((hash, declared(plain[0]), declared(plain[1])), (other, declared(sound[0]), declared(sound[1])), "{hash:016x}");
         assert_eq!((plain[0] == sound[0], plain[1] == sound[1]), (!traces(plain[0]), true), "{hash:016x}");
         assert_eq!(on(all(false, &SOUND_LAMPS), *hash, Stage::Compute, plain[0]).unwrap(), sound[0], "{hash:016x}");
+    }
+    // And the exact ones, which are other programs in every form such a card has.
+    for ((hash, sound), (other, exact)) in SOUND_LAMPS.iter().zip(&EXACT_LAMPS) {
+        assert_eq!((hash, declared(sound[0]), declared(sound[1])), (other, declared(exact[0]), declared(exact[1])), "{hash:016x}");
+        assert!(sound[1] != exact[1] && (sound[0] != exact[0]) == traces(sound[0]), "{hash:016x}");
     }
     assert_eq!([None, Some(""), Some("1"), Some("0"), Some(" Off ")].map(is_off), [false, false, false, true, true]);
 }
