@@ -215,6 +215,26 @@ mod tests {
         assert!(poll(|_| true, &[], &[1], Seat::None, false, false).claimed.is_empty());
     }
 
+    /// The rest of the pilot's keys, by the usual engine's lines (the nose, the rudder and the gear are `bindings.ini`'s: `mnk.rs`).
+    #[test]
+    fn a_pilots_throttle_roll_and_fire_are_on_the_lines_of_the_usual_engine() {
+        if !crate::alone("leonida_native_input::actions::tests::a_pilots_throttle_roll_and_fire_are_on_the_lines_of_the_usual_engine", &[]) {
+            return;
+        }
+        let said = crate::controls_ini::lines("flight_throttle_up = Mouse1, 0x6B\nflight_throttle_down = Mouse2, 0x6D\nflight_roll_left = A, Num4\nflight_roll_right = D, Num6\nflight_fire = Space, Num0\n");
+        bind(|line| said.get(line).cloned());
+        let does = |key: u8| {
+            let pad = poll(|vk| vk == key, &[], &[1], Seat::AircraftPilot, true, false).over(PadState::default());
+            (pad.right_trigger, pad.left_trigger, pad.left_x, pad.buttons)
+        };
+        assert_eq!([1, 0x6B].map(does), [(1.0, 0.0, 0.0, 0); 2]);
+        assert_eq!([2, 0x6D].map(does), [(0.0, 1.0, 0.0, 0); 2]);
+        assert_eq!([b'A', 0x64].map(does), [(0.0, 0.0, -1.0, 0); 2]);
+        assert_eq!([b'D', 0x66].map(does), [(0.0, 0.0, 1.0, 0); 2]);
+        assert_eq!([0x20, 0x60].map(does), [(0.0, 0.0, 0.0, RIGHT_SHOULDER); 2]);
+        assert_eq!([b'W', b'S'].map(does), [(0.0, 0.0, 0.0, 0); 2], "no line here has them");
+    }
+
     #[test]
     fn the_fist_is_on_the_button_that_shoots() {
         assert_eq!([&[1, b'X'][..], &[2], &[b'X', 5], b"X", &[]].map(fist), [Some(1), Some(2), Some(5), None, None]);
