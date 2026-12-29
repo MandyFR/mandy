@@ -54,6 +54,11 @@ fn nothing_is_missing_only_for_what_was_looked_at() {
     assert!(ready(b"a card").is());
     ready(b"a card").no_longer();
     assert!(!ready(b"a card").is());
+    // Version 2.2.4 said it too where the card had been lost on the way.
+    ready(b"a card").say(None).unwrap();
+    let said = std::fs::read(ready(b"a card").file).unwrap();
+    std::fs::write(ready(b"a card").file, [b"HPCDONE5", &said[8..]].concat()).unwrap();
+    assert!(!ready(b"a card").is());
     // Where Windows keeps its half there is nothing any more.
     ready(b"a card").say(Some(&Place { name: "0".into(), made: 5, bytes: 7, ..Default::default() })).unwrap();
     assert!(!ready(b"a card").is());
@@ -216,7 +221,7 @@ fn without_a_list_the_compute_programs_are_compiled() {
     let pipelines = Pipelines::with(&gpu.device, pack.clone(), 0, Some(kept)).unwrap();
     let run = |lists: &[PathBuf]| {
         let last = std::cell::Cell::new(Far::default());
-        let (_, whole) = all(&pipelines, &pack, lists, Vec::new(), 2, None, &HashMap::new(), &|far| (last.set(far), true).1).unwrap();
+        let (_, whole) = all(&pipelines, &pack, lists, Vec::new(), 2, None, (&HashMap::new(), &[]), &|far| (last.set(far), true).1).unwrap();
         (last.get().missing, last.get().made, whole)
     };
     let no_list = [folder.join("not there")];
@@ -341,11 +346,67 @@ fn whoever_ran_out_of_memory_goes_on_with_half_of_the_threads() {
     assert_eq!(fewer, [1, 2, 3, 2, 1, 0, 0]);
 }
 
+/// How long the next process waits, by how the last one ended: for a driver that is started again, and longer each time; for memory, as long as the PC has
+/// little and never for good; not at all behind a crash, which was over a pipeline.
+#[test]
+fn the_next_process_waits_for_the_card_or_the_memory_to_be_back() {
+    let waited = |code: u32, idle: u32, short: bool| (0..1_000).find(|&s| !rests(code, idle, Duration::from_secs(s), &|| short)).expect("it ends");
+    let lost = [0, 1, 2].map(|idle| waited(CARD_LOST, idle, false));
+    assert!(lost[0] > 0 && lost.is_sorted() && lost[0] < lost[2] && lost[2] <= 60, "{lost:?}");
+    for code in [filling::NO_MEMORY, filling::NONE_LEFT] {
+        assert_eq!((waited(code, 0, false), waited(code, 0, true)), (0, FOR_MEMORY.as_secs()));
+    }
+    assert_eq!(waited(0xc000_0005, 2, true), 0);
+}
+
+/// A process that lost its card, or found no memory, is followed by another; but what it leaves out by that is no way forward.
+#[test]
+fn a_card_that_stays_lost_has_an_end() {
+    use std::os::windows::process::ExitStatusExt as _;
+    let ended = |code: u32| ExitStatus::from_raw(code);
+    assert!([CARD_LOST, filling::NO_MEMORY, filling::NONE_LEFT, 0xc000_0005].into_iter().all(|code| crashed(ended(code))));
+    assert!(![0, 1, 0xc000_013a].into_iter().any(|code| crashed(ended(code))));
+    let far = |made| Far { looked: 100, missing: 100, made, ..Far::default() };
+    // One more on the list each time, and none made.
+    let goes_on = |code: u32| {
+        let mut runs = Runs::default();
+        (1..100).find(|&n| !runs.again(far(0), n, !says_nothing(ended(code)))).unwrap()
+    };
+    assert_eq!([CARD_LOST, filling::NONE_LEFT].map(goes_on), [Runs::IDLE; 2]);
+    assert_eq!([0xc000_0005, filling::NO_MEMORY].map(goes_on), [Runs::MOST; 2], "a pipeline each");
+    // As long as it makes some, it goes on.
+    let mut runs = Runs::default();
+    assert!((1..Runs::MOST).all(|_| runs.again(far(5), 0, false)));
+}
+
+/// The driver's word for no memory, as a pipeline's reason has it.
+#[test]
+fn a_driver_without_memory_is_known_by_its_words() {
+    use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+    let why = |code: windows::core::HRESULT| format!("compute 0000000000000003: the card refuses it: {}", windows::core::Error::from(code));
+    assert!(filling::says_none_left(&why(E_OUTOFMEMORY)) && !filling::says_none_left(&why(E_INVALIDARG)));
+}
+
+/// The driver's word for no memory is believed where the PC had little at some time since the pipeline was begun: what failed for want of it has given its
+/// own back by the time it says so.
+#[test]
+fn a_driver_without_memory_is_believed_where_the_pc_had_little() {
+    const GB: u64 = 1 << 30;
+    let has = |free, promise| Some(Memory { own: GB, all: 32 * GB, free: free * GB, promise: promise * GB });
+    let (before, began) = (Instant::now() - Duration::from_secs(2), Instant::now() - Duration::from_secs(1));
+    let after = Instant::now();
+    assert!(!filling::was_short_by(began, None, has(20, 20)), "it had plenty all the time");
+    assert!(!filling::was_short_by(began, Some(before), has(20, 20)), "that was another one's doing");
+    assert!(filling::was_short_by(began, Some(after), has(20, 20)), "it was short meanwhile");
+    assert!(filling::was_short_by(began, None, has(3, 20)) && filling::was_short_by(began, None, has(20, 1)), "it is now");
+    assert!(filling::was_short_by(began, None, None), "nobody knows");
+}
+
 /// A driver whose compiler crashes on one pipeline, takes memory without end over another, and crashes once on a third: all others are made, the two are
 /// on the list, and the next start does not come near them. (Programs of our own: the game's are not needed.)
 #[test]
 fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
-    use crate::render::broken::tests::{CRASHES, ONCE, TAKEN, crash_on_purpose};
+    use crate::render::broken::tests::{CRASHES, LOSES, LOST, ONCE, REFUSES, TAKEN, crash_on_purpose, lose_the_card_on_purpose};
     const OF: &str = "LEONIDA_NATIVE_TEST_CRASHING";
     const ALL: u64 = 12;
     let Some(gpu) = Gpu::get() else { return };
@@ -362,6 +423,7 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
         let pack = Arc::new(Pack::open(&pack).unwrap());
         let pipelines = Pipelines::with(&gpu.device, pack.clone(), 0, Some(open(&kept))).unwrap();
         let pipelines = pipelines.finishing(finished(&gpu.device, Some(&kept))).without(known_broken(&gpu.device, Some(&kept)));
+        lose_the_card_on_purpose(&windows::core::Interface::cast(&gpu.device).unwrap(), &"the look");
         let ended = work(pipelines, &pack, &[list], Vec::new(), 4, ByGame::handed(), true);
         gone(if ended.is_ok() { 0 } else { 5 });
     }
@@ -375,15 +437,19 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     }
     std::fs::write(&pack, crate::render::pack::tests::written(&programs)).unwrap();
     let words = |hash: u64| [&[1, 5][..], &hash.to_le_bytes(), &[0]].concat();
-    let records = (1..=ALL).flat_map(|hash| [&(words(hash).len() as u32).to_le_bytes()[..], &words(hash)].concat());
-    std::fs::write(&list, created::TAG.iter().copied().chain(records).collect::<Vec<u8>>()).unwrap();
+    let write_list = |hashes: &[u64]| {
+        let records = hashes.iter().flat_map(|&hash| [&(words(hash).len() as u32).to_le_bytes()[..], &words(hash)].concat());
+        std::fs::write(&list, created::TAG.iter().copied().chain(records).collect::<Vec<u8>>()).unwrap();
+    };
+    write_list(&(1..=ALL).collect::<Vec<_>>());
     // (From a place of its own, always the same: Windows' file of finished code belongs to the path, and the tests beside this one use it, too.)
     let program = folder.with_file_name("crashing.exe");
     std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
-    let start = |crashes: &str| {
+    let refuses = std::cell::Cell::new("");
+    let begin = |crashes: &str, loses: &str| {
         let mut other = Command::new(&program);
         other.args(["--exact", "render::prepare::tests::a_pipeline_the_driver_crashes_on_does_not_stop_the_others", "--test-threads=1"]);
-        other.env(OF, &folder).env(CRASHES, crashes).env(ONCE, folder.join("crashed")).stdout(std::process::Stdio::null());
+        other.env(OF, &folder).env(CRASHES, crashes).env(ONCE, folder.join("crashed")).env(LOSES, loses).env(LOST, folder.join("lost")).env(REFUSES, refuses.get()).stdout(std::process::Stdio::null());
         let _ = std::fs::remove_file(&starts);
         let mut all = Vec::new();
         let came = by_another(other, &mut |far| (all.push(far), true).1).map(|(whole, _)| whole);
@@ -392,6 +458,7 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
         assert!(fewer.first() == Some(&b'0') && fewer.last() == Some(&b'0'), "{fewer:?}");
         (came, *all.last().unwrap(), fewer.len(), all.is_sorted_by_key(|far| far.done))
     };
+    let start = |crashes: &str| begin(crashes, "");
     let named = || {
         let text = std::fs::read_to_string(kept.join(broken::FILE)).unwrap_or_default();
         let mut all: Vec<String> = text.lines().skip(1).map(|line| line.split_once(' ').unwrap().1.to_owned()).collect();
@@ -427,6 +494,49 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     let (came, _, count, _) = start("the start");
     assert!(came.is_err_and(|why| why.contains("ended with")) && count == Runs::IDLE as usize, "{count} starts");
     assert_eq!(named().len(), 2);
+    // From here on nothing is there. The card is lost over one pipeline whenever that is made, and once over another: only the first is left out.
+    std::fs::remove_dir_all(&kept).unwrap();
+    std::fs::create_dir_all(&kept).unwrap();
+    let (came, far, count, _) = begin("-", "0000000000000004,0000000000000009?");
+    println!("lost: {came:?}, {far:?}, {count} starts");
+    assert_eq!((came, far.made, named()), (Ok(true), far.missing, vec!["compute 0000000000000004".to_owned()]));
+    assert_eq!(open(&kept).len() as u64, ALL - 1);
+    assert!((3..=5).contains(&count), "{count} starts");
+    // It is lost whatever is made: that ends, and nobody says that all is there.
+    std::fs::remove_dir_all(&kept).unwrap();
+    std::fs::create_dir_all(&kept).unwrap();
+    let (came, _, count, _) = begin("-", "compute");
+    println!("always lost: {came:?}, {count} starts");
+    assert!(came.is_err_and(|why| why.contains("ended with")) && count == Runs::IDLE as usize, "{count} starts");
+    assert!(named().is_empty() && open(&kept).len() == 0, "{:?}", named());
+    let anew = || {
+        std::fs::remove_dir_all(&kept).unwrap();
+        std::fs::create_dir_all(&kept).unwrap();
+    };
+    // It is lost while the step still looks at what is missing: no root signature is made then, and nothing would be missing.
+    anew();
+    let _ = std::fs::remove_file(folder.join("lost"));
+    let (came, far, count, _) = begin("-", "the look?");
+    println!("lost while it looks: {came:?}, {far:?}, {count} starts");
+    let looked = (came, far.made as u64, count, open(&kept).len() as u64);
+    // The driver says that it has no memory for one, and the PC has plenty: that one cannot be made, and there is nothing to wait for.
+    anew();
+    refuses.set("000000000000000a");
+    let short = Memory::now().is_none_or(|now| now.is_short());
+    let (came, far, count, _) = begin("-", "");
+    println!("no memory, with plenty: {came:?}, {far:?}, {count} starts, {:?}", named());
+    let refused = (came, count, named().len(), open(&kept).len() as u64);
+    // Two lose it, each by itself, and all others are there: nothing else can be made that would tell the card from them. Both are left out all the same, the
+    // second in the next start.
+    anew();
+    refuses.set("");
+    write_list(&[1, 2, 3, 5, 6, 7, 8, 10, 11, 12]);
+    assert_eq!(begin("-", "").0, Ok(true));
+    write_list(&(1..=ALL).collect::<Vec<_>>());
+    let pair = [(); 2].map(|()| (begin("-", "0000000000000004,0000000000000009").0.is_ok(), named().len()));
+    println!("two that lose it, and nothing else: {pair:?}");
+    assert_eq!((looked, pair), ((Ok(true), ALL, 2, ALL), [(false, 1), (true, 2)]));
+    assert!(short || refused == (Ok(true), 1, 0, ALL - 1), "{refused:?}");
     let _ = std::fs::remove_file(&program);
     let _ = std::fs::remove_dir_all(&folder);
 }

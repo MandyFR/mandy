@@ -89,7 +89,18 @@ impl Broken {
     pub(super) fn add(&self, name: Name, of: &str) -> bool {
         let mut all = self.all();
         all.insert(name, of.to_owned());
-        let text = sorted(&all).into_iter().fold(format!("{}\n", self.title), |text, line| text + &line + "\n");
+        self.write(&all)
+    }
+
+    /// Takes those off the list again: nothing says any more that it was them.
+    pub(super) fn forget(&self, names: &[Name]) {
+        let mut all = self.all();
+        all.retain(|name, _| !names.contains(name));
+        self.write(&all);
+    }
+
+    fn write(&self, all: &HashMap<Name, String>) -> bool {
+        let text = sorted(all).into_iter().fold(format!("{}\n", self.title), |text, line| text + &line + "\n");
         let beside = self.path.with_extension("new");
         let written = std::fs::write(&beside, text).and_then(|()| std::fs::rename(&beside, &self.path));
         if let Err(why) = &written {
@@ -213,6 +224,9 @@ impl InHand {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use windows::Win32::Graphics::Direct3D12::{ID3D12Device2, ID3D12Device5};
+    use windows::core::Interface as _;
+
     use super::*;
     use crate::render::compiled::tests::folder;
 
@@ -250,6 +264,32 @@ pub(super) mod tests {
         }
     }
 
+    /// The same of a process that loses its card when it makes one of these (`?`: only as long as the file [`LOST`] names is not there, which it makes).
+    pub(in crate::render) const LOSES: &str = "LEONIDA_NATIVE_TEST_LOSES";
+    pub(in crate::render) const LOST: &str = "LEONIDA_NATIVE_TEST_LOST";
+
+    /// And of a process whose driver says that it has no memory for one of these, whatever the PC has.
+    pub(in crate::render) const REFUSES: &str = "LEONIDA_NATIVE_TEST_REFUSES";
+
+    pub(in crate::render) fn refuse_on_purpose(of: &dyn Display) -> Result<(), String> {
+        let (all, of) = (std::env::var(REFUSES).unwrap_or_default(), of.to_string());
+        let refused = all.split(',').any(|hash| !hash.is_empty() && of.contains(hash));
+        if refused { Err(format!("the card refuses it: {}", windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))) } else { Ok(()) }
+    }
+
+    /// Loses the card, for this process alone, when a pipeline called `of` is made.
+    pub(in crate::render) fn lose_the_card_on_purpose(device: &ID3D12Device2, of: &dyn Display) {
+        let all = std::env::var(LOSES).unwrap_or_default();
+        let of = of.to_string();
+        let first = || std::fs::File::create_new(std::env::var(LOST).expect("a file")).is_ok();
+        if all.split(',').any(|hash| !hash.is_empty() && of.contains(hash.trim_end_matches('?')) && (!hash.ends_with('?') || first())) {
+            // (So that the others have begun with something, too.)
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            // SAFETY: Direct3D's own way to try this: this device is gone, and nobody else's.
+            unsafe { device.cast::<ID3D12Device5>().expect("a newer device").RemoveDevice() };
+        }
+    }
+
     #[test]
     fn what_the_driver_is_at_for_longest_is_known() {
         let at = folder("compiling");
@@ -279,6 +319,8 @@ pub(super) mod tests {
         list.add(5, "compute 0000000000000007");
         list.add(Name::MAX, "mesh 0000000000000001 with pixel 0000000000000002");
         assert!(list.has(5) && list.has(Name::MAX) && !list.has(6));
+        list.add(6, "compute 0000000000000009");
+        list.forget(&[6, 7]);
         let list = open(1);
         assert_eq!(sorted(&list.all()), [
             "00000000000000000000000000000005 compute 0000000000000007",
