@@ -1813,6 +1813,37 @@ impl Module {
         binding().unwrap_or(false)
     }
 
+    /// On an AMD card, for each value: whether a view of the heap that all lanes have together is opened at it (1), one that differs between them (2),
+    /// or one of each (3). Two equal places of which one is only of the first kind and the other only of the second stay two values in [`Self::merge`]:
+    /// AMD's compiler reads a null pointer where a buffer's size and its bytes are asked for at one ([`crate::emit::heap_indices_apart`]). Nothing on
+    /// the other cards.
+    fn heap_places(&self) -> Vec<u8> {
+        if !crate::emit::heap_indices_apart() {
+            return Vec::new();
+        }
+        let mut kinds = vec![0; self.insts.len()];
+        for &i in self.blocks.iter().flat_map(|b| &b.body) {
+            let Op::Call(f, args) = &self.insts[i as usize].op else { continue };
+            if let &[_, V::Inst(place), _, differs] = &args[..]
+                && self.funcs[*f as usize].name.starts_with("dx.op.createHandleFromHeap")
+            {
+                kinds[place as usize] |= if matches!(self.int_k(differs), Some((_, 0))) { 1 } else { 2 };
+            }
+        }
+        kinds
+    }
+
+    /// Whether value `i` may become `first`, by [`Self::heap_places`]; if so `first` is opened as `i` was, too.
+    fn may_be_one(kinds: &mut [u8], i: u32, first: V) -> bool {
+        let V::Inst(first) = first else { return true };
+        let (Some(&own), Some(&there)) = (kinds.get(i as usize), kinds.get(first as usize)) else { return true };
+        let one = own == 0 || there == 0 || own == there;
+        if one {
+            kinds[first as usize] |= own;
+        }
+        one
+    }
+
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
     /// dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32, effects: &[Effect]) -> bool {
@@ -1865,6 +1896,7 @@ impl Module {
         let mut known_undo: Vec<(u64, u32)> = Vec::new();
         // The reads of the block being walked since its last store.
         let mut read = InstSet::default();
+        let mut places = self.heap_places();
         let mut facts = Facts::new(self.insts.len());
         let mut joins: FxHashMap<Vec<(usize, V)>, V> = FxHashMap::default();
         let (yes, no) = (self.bool(true), self.bool(false));
@@ -1978,11 +2010,12 @@ impl Module {
                 };
                 if unchanging {
                     match known.get_or_insert(&self.insts, &self.types, i) {
-                        Lookup::Hit(first) => {
+                        Lookup::Hit(first) if Self::may_be_one(&mut places, i, first) => {
                             repl[i as usize] = Some(first);
                             changed = true;
                             continue;
                         }
+                        Lookup::Hit(_) => {}
                         Lookup::Inserted(hash) => known_undo.push((hash, i)),
                         Lookup::Unkeyable => {}
                     }
@@ -1992,6 +2025,7 @@ impl Module {
                 if passes & LOADS != 0
                     && matches!(class, Effect::Reads | Effect::Lanes)
                     && let Lookup::Hit(first) = read.get_or_insert(&self.insts, &self.types, i)
+                    && Self::may_be_one(&mut places, i, first)
                 {
                     repl[i as usize] = Some(first);
                     changed = true;
