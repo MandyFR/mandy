@@ -103,15 +103,10 @@ fn a_contact_sheet_shows_what_is_in_the_textures() {
     // SAFETY: as above.
     (0..9).for_each(|_| unsafe { sheets.frame(&mut d.rec) });
     let (list, picture) = (folder.join("s1-targets.txt"), folder.join("s1-targets1.bmp"));
-    let began = std::time::Instant::now();
-    while !list.exists() && began.elapsed() < Duration::from_secs(60) {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    // (The list is written last, and at once: what is there is all of it as soon as its last line ends.)
-    let mut text = String::new();
-    while !text.ends_with('\n') && began.elapsed() < Duration::from_secs(60) {
-        text = std::fs::read_to_string(&list).unwrap_or_default();
-    }
+    // (Its thread is waited for, however long a PC with much else to do takes: a file that is not there after so many seconds would not say why.)
+    let written = sheets.written.take().unwrap_or_else(|| panic!("nothing was written: {:?}; {}", sheets.why, d.r.line()));
+    assert_eq!(written.join().expect("the thread that writes"), Ok(these.len()));
+    let text = std::fs::read_to_string(&list).expect("the list of the textures");
     d.quiet();
     let bytes = std::fs::read(&picture).expect("the picture");
     // (This test draws nothing. What another's lists did in between may stand there too.)

@@ -139,6 +139,11 @@ pub(super) struct Sheets {
     /// A frame is being written down for the sheet of this name.
     listed: Option<PathBuf>,
     job: Option<Job>,
+    /// The thread that writes the files, and why there is none: a test waits for the one and says the other.
+    #[cfg(test)]
+    pub(super) written: Option<std::thread::JoinHandle<Result<usize, String>>>,
+    #[cfg(test)]
+    pub(super) why: Vec<String>,
 }
 
 pub(super) fn buffer(device: &ID3D12Device, bytes: u64, kind: D3D12_HEAP_TYPE) -> Result<ID3D12Resource, String> {
@@ -302,11 +307,17 @@ impl Sheets {
                 && let Some(job) = self.job.take()
             {
                 let name = job.path.display().to_string();
-                let write = move || match job.write() {
-                    Ok(n) => tracing::info!("PC renderer: contact sheet {name}: {n} textures"),
-                    Err(why) => tracing::warn!("PC renderer: contact sheet {name}: {why}"),
+                let write = move || {
+                    job.write()
+                        .inspect(|n| tracing::info!("PC renderer: contact sheet {name}: {n} textures"))
+                        .inspect_err(|why| tracing::warn!("PC renderer: contact sheet {name}: {why}"))
                 };
-                let _ = std::thread::Builder::new().name("pc-sheet".into()).spawn(write);
+                let _thread = std::thread::Builder::new().name("pc-sheet".into()).spawn(write);
+                #[cfg(test)]
+                match _thread {
+                    Ok(thread) => self.written = Some(thread),
+                    Err(why) => self.why.push(format!("no thread to write it: {why}")),
+                }
             }
             return;
         }
@@ -317,7 +328,11 @@ impl Sheets {
             // SAFETY: the caller's.
             match unsafe { self.record(r, path, listing.as_ref()) } {
                 Ok(job) => self.job = Some(Job { listing, ..job }),
-                Err(why) => tracing::warn!("PC renderer: no contact sheet: {why}"),
+                Err(why) => {
+                    tracing::warn!("PC renderer: no contact sheet: {why}");
+                    #[cfg(test)]
+                    self.why.push(why);
+                }
             }
             return;
         }
