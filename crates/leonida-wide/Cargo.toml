@@ -1,0 +1,15 @@
+[package]
+name = "leonida-wide"
+description = "What the title lays out, draws and shows for 16:9, put where it belongs on a wider picture. Both engines use it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+leonida-core.workspace = true
+windows-sys = { workspace = true, features = ["Win32_System_Memory"] }
+
+[lints]
+workspace = true

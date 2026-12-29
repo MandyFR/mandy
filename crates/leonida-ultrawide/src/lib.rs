@@ -3,8 +3,8 @@
 //! The title makes its picture at one of five 16:9 sizes. Given another one it keeps a 16:9 (or 21:9) camera, lays its
 //! interface out for a 4K screen and cuts its loading screens. Here the size asked for is put in its list, the camera
 //! and the cutscenes take the size's own shape, the interface keeps the proportions it has at 4K over the whole width,
-//! the prompts and the loading screens are not stretched nor cut, and the pause map's cursor and signs are where they
-//! belong.
+//! the loading screens are not cut, and the pause map's cursor and signs are where they belong. What the title makes for
+//! 16:9 besides (the HUD, menus and pages, films, the mini-games) is `leonida-wide`'s.
 //!
 //! Every change is one of the title's image in memory (build 1.0.2.1), made before the title runs, whole or not at all:
 //! every byte expected is compared first ([`install`]). At a size the title lists nothing is changed ([`way`]).
@@ -97,7 +97,7 @@ pub fn automatic(monitor: (u32, u32), max_pixels: Option<u64>) -> Option<(u32, u
     })
 }
 
-/// The sizes the interface can be kept in the middle at (`apps/leonida` hooks' `ultrawide_output`).
+/// The sizes at which the whole interface can be kept 16:9 in the middle (`apps/leonida` hooks' `ultrawide_output`).
 pub const CENTRED_SIZES: [(u32, u32); 2] = leonida_game::settings::CENTRED_SIZES;
 
 /// How an output size is given to the title.
@@ -105,7 +105,7 @@ pub const CENTRED_SIZES: [(u32, u32); 2] = leonida_game::settings::CENTRED_SIZES
 pub enum Way {
     /// One of the title's own sizes: nothing of this crate.
     Listed,
-    /// The interface in the middle, 16:9, as before this crate.
+    /// The whole interface in the middle, 16:9, as before this crate.
     Centred,
     /// This crate's changes.
     Whole,
@@ -114,7 +114,7 @@ pub enum Way {
 }
 
 /// How `res` is given to the title; `on` is whether this crate may (`LEONIDA_ULTRAWIDE`), `centred` whether the
-/// interface was asked for in the middle. Never two at once: they change the same places.
+/// whole interface was asked for in the middle (the experimental virtual HUD). Never two at once: they change the same places.
 pub fn way(res: (u32, u32), on: bool, centred: bool) -> Way {
     if title_lists(res.0, res.1) {
         Way::Listed

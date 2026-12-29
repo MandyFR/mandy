@@ -308,25 +308,9 @@ fn the_menu_cave_ends_with_the_code_it_replaced_and_follows_the_huds_factor() {
 }
 
 #[test]
-fn fit_cave_hooks_the_design_getter() {
-    let c = fit_cave();
-    // ends in jmp to the getter the replaced call went to
-    let end = FIT_CAVE + c.len();
-    let leads = i32::from_le_bytes(c[c.len() - 4..].try_into().unwrap()) as i64;
-    assert_eq!(leads, DESIGN_GETTER as i64 - end as i64);
-    let p = interface(&wide((3440, 1440)), 0xB10_0000, &ours).unwrap();
-    assert!(p.iter().any(|(at, old, new)| {
-        *at == FIT_HOOK
-            && old[..] == leonida_core::title_code::call_bytes(FIT_HOOK, DESIGN_GETTER)
-            && new[0] == 0xe8
-    }));
-}
-
-#[test]
 fn loading_art_is_fitted_unless_fill() {
     let (c, _) = showall_cave(&[0; 11], &[0; 6]);
     assert!(SHOWALL_CAVE + c.len() <= MENU_CAVE);
-    assert!(FIT_CAVE + fit_cave().len() <= SHOWALL_CAVE);
     let hooked = |fill| {
         let o = Options {
             loading_fill: fill,

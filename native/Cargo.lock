@@ -453,6 +453,7 @@ dependencies = [
  "leonida-sooner",
  "leonida-time-left",
  "leonida-tracy",
+ "leonida-wide",
  "memchr",
  "tracing",
  "windows",
@@ -549,6 +550,14 @@ version = "2.2.4"
 [[package]]
 name = "leonida-tracy"
 version = "2.2.4"
+
+[[package]]
+name = "leonida-wide"
+version = "2.2.4"
+dependencies = [
+ "leonida-core",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "libc"

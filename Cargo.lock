@@ -346,6 +346,7 @@ dependencies = [
  "leonida-time-left",
  "leonida-tracy",
  "leonida-ultrawide",
+ "leonida-wide",
  "memchr",
  "mimalloc",
  "tracing",
@@ -564,6 +565,14 @@ dependencies = [
  "leonida-core",
  "leonida-game",
  "leonida-loader",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "leonida-wide"
+version = "2.2.4"
+dependencies = [
+ "leonida-core",
  "windows-sys 0.61.2",
 ]
 

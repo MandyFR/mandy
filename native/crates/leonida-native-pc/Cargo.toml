@@ -26,6 +26,7 @@ leonida-native-online.workspace = true
 leonida-native-usual.workspace = true
 leonida-sooner.workspace = true
 leonida-time-left.workspace = true
+leonida-wide.workspace = true
 memchr.workspace = true
 tracing.workspace = true
 zlib-rs.workspace = true

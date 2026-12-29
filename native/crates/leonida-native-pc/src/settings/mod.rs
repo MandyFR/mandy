@@ -1219,11 +1219,16 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
             engine::budget::fit(base, w, h)?;
             engine::shapes::fit(base, w, h)?;
             if engine::budget::wide() {
+                let interface = engine::budget::interface_size(w, h);
                 engine::wide_interface::install(base)?;
-                // (What F3 shows stands at the left end of the game's interface, which is the screen's now.)
-                leonida_native_menu::hud::interface_to_the_edges();
+                let edges = wanted(Target::HudPlacement) == Some(1.0);
+                engine::wide_interface::keep_shapes(base, (w, h), interface, edges);
+                if edges {
+                    // (What F3 shows stands at the left end of the game's HUD, which is the screen's then.)
+                    leonida_native_menu::hud::interface_to_the_edges();
+                }
                 // (A mod may have its own there. The map works without it.)
-                if let Err(why) = engine::map_cursor::install(base, engine::budget::interface_size(w, h)) {
+                if let Err(why) = engine::map_cursor::install(base, interface) {
                     tracing::warn!("{why}");
                 }
             }
