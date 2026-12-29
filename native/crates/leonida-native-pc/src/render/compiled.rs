@@ -103,6 +103,11 @@ pub(super) fn card(device: &ID3D12Device) -> Result<[u8; HEAD], String> {
     Ok(head)
 }
 
+/// The card and its driver in what [`card`] says, which is all that [`super::card::amd_comes_first`] knows. Each begins with the card's maker.
+pub(super) fn card_alone(head: &[u8]) -> &[u8] {
+    head.strip_prefix(TAG).and_then(|head| head.get(..24)).unwrap_or(head)
+}
+
 fn sum(bytes: &[u8]) -> u64 {
     let mut s = Sum::default();
     s.write(bytes);

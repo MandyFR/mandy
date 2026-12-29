@@ -1601,3 +1601,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - From Darner (`ef80b712` by Avngr001, `e2862ff6` by trustno1-coder, GPL-3.0-or-later): targets and depth rest in the graphics queue's own layout, by
   itself with AMD's cards alone. The tests' follower of barriers is ours.
+
+`crates/leonida-native-pc/src/render/finished.rs` (`Mark`, `Watch`), `prepare.rs` (`compiled_for`) and `pipelines.rs` (`worked`)
+
+- After Tequila (`3de2fbab`, recompdev, GPL-3.0-or-later): finished pipelines the driver's cache lost are counted in play and made again once, at the next
+  start. That the file's length says it too, that the game's side takes the names back, and AMD's archives are ours.
