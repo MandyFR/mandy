@@ -1157,16 +1157,36 @@ fn check_mac_wine(missing: Result<Vec<String>>) -> Check {
     Check::new("wine", title, Status::Bad, said.join(" ")).facts(Some(fact("Missing: {names}", [("names", gone.join(", "))])), expected)
 }
 
+/// Where a Mac's power comes from and whether macOS saves it (`pmset -g batt`, `pmset -g custom`): in Low Power Mode it slows the chip down, and a battery is
+/// soon empty with this game. None: neither, on a Mac without a battery. (High Power is not asked for: it brought nothing in three minutes on an M4 Max.)
+#[cfg(target_os = "macos")]
+fn check_power(batt: &str, custom: &str) -> Option<Check> {
+    let source = batt.split_once("Now drawing from '")?.1.split_once('\'')?.0;
+    let mine = custom.lines().skip_while(|line| line.trim_end().strip_suffix(':') != Some(source)).skip(1).take_while(|line| line.starts_with(' '));
+    let saves = mine.map(str::split_whitespace).any(|mut words| matches!((words.next(), words.next()), (Some("powermode" | "lowpowermode"), Some("1"))));
+    let told = |status, measured, detail| Check::new("power", "Power", status, detail).facts(Some(fact(measured, [])), fact("Plugged in, without Low Power Mode", []));
+    if saves {
+        return Some(told(Status::Warn, "Low Power Mode is on", "macOS slows the Mac down to save power. Turn Low Power Mode off in System Settings, Battery."));
+    }
+    batt.contains("Battery-").then(|| match source {
+        "Battery Power" => told(Status::Warn, "On battery", "This game soon empties a battery. Plug the Mac in."),
+        _ => told(Status::Ok, "Plugged in", "Plugged in."),
+    })
+}
+
 #[cfg(target_os = "macos")]
 pub fn run_checks(config: &Config, _root: &Path, _base: &Path, _console: &str, _texture: &str) -> Vec<Check> {
     let facts = facts();
     let chip = Check::new("gpu", "Graphics card", if facts.gpu.starts_with("Apple") { Status::Ok } else { Status::Warn }, facts.gpu.clone());
-    vec![
+    let mut checks = vec![
         Check { measured: Some(fact("{name}", [("name", facts.gpu.clone())])), ..chip },
         check_mac_wine(crate::mac::missing(config)),
         check_game_files(&config.paths.game_dir, &config.launch.advanced),
         memory_for(&facts, config, free_gb),
-    ]
+    ];
+    let pmset = |what| crate::mac::asked("/usr/bin/pmset", &["-g", what]).unwrap_or_default();
+    checks.extend(check_power(&pmset("batt"), &pmset("custom")));
+    checks
 }
 
 #[cfg(target_os = "linux")]
@@ -2308,6 +2328,28 @@ mod tests {
         assert_eq!((two.status, names(&two).as_deref()), (Status::Bad, Some("D3DMetal, d3dcompiler_47.dll")));
         assert!(two.detail.contains("copy redist/lib") && !two.detail.contains("MANDY_GAME_DIR"));
         assert_eq!(check_mac_wine(Err(anyhow::anyhow!("no script"))).status, Status::Bad);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_that_saves_power_or_runs_on_its_battery_is_told() {
+        let custom = |battery: &str, plugged: &str| format!("Battery Power:\n Sleep On Power Button 1\n {battery}\n standby              1\nAC Power:\n {plugged}\n ttyskeepawake        1\n");
+        let on = |source: &str| format!("Now drawing from '{source}'\n -InternalBattery-0 (id=1)\t83%; discharging; 2:10 remaining present: true\n");
+        let said = |batt: &str, custom: &str| check_power(batt, custom).map(|check| (check.status, check.measured.unwrap().text));
+        let (battery, plugged) = (on("Battery Power"), on("AC Power"));
+        let all_normal = custom("powermode            0", "powermode            0");
+        assert_eq!(said(&plugged, &all_normal), Some((Status::Ok, "Plugged in".into())));
+        assert_eq!(said(&battery, &all_normal), Some((Status::Warn, "On battery".into())));
+        // Each source has a mode of its own: the one in use counts. Older Macs have another name for it.
+        let saves_unplugged = custom("powermode            1", "powermode            2");
+        assert_eq!(said(&plugged, &saves_unplugged), Some((Status::Ok, "Plugged in".into())));
+        assert_eq!(said(&battery, &saves_unplugged), Some((Status::Warn, "Low Power Mode is on".into())));
+        assert_eq!(said(&plugged, &custom("lowpowermode         0", "lowpowermode         1")), Some((Status::Warn, "Low Power Mode is on".into())));
+        // A Mac without a battery has nothing to hear, but for that mode.
+        let desk = "Now drawing from 'AC Power'\n";
+        assert_eq!(said(desk, "AC Power:\n powermode            0\n"), None);
+        assert_eq!(said(desk, "AC Power:\n lowpowermode         1\n"), Some((Status::Warn, "Low Power Mode is on".into())));
+        assert_eq!(said("", ""), None, "nothing is known, nothing is said");
     }
 
     /// A layout is told only where the firmware names the channels.

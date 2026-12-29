@@ -268,6 +268,7 @@ const TOPIC: Record<string, CheckTopic> = {
   runner: 'windows',
   // A Mac: Wine and what Apple gives for it.
   wine: 'card',
+  power: 'windows',
   d3dcompiler: 'windows',
 }
 
