@@ -194,6 +194,9 @@ static THREAD: OnceLock<std::thread::Thread> = OnceLock::new();
 /// The PC is short of memory, by the last look (never without the thread).
 static SHORT: AtomicBool = AtomicBool::new(false);
 
+/// Windows has commit left beyond what is short, by the last look (never without the thread).
+static COMMIT_LEFT: AtomicBool = AtomicBool::new(false);
+
 /// The layer gives back its own reserves, by the last look.
 static GIVING: AtomicBool = AtomicBool::new(false);
 
@@ -238,6 +241,12 @@ pub(crate) fn short() -> bool {
     SHORT.load(Relaxed)
 }
 
+/// Whether allocations are sure to work though the PC is [`short`]: it is the RAM alone, and
+/// Windows can put pages of others in the page file (by the last look; false without the thread).
+pub(crate) fn commit_left() -> bool {
+    COMMIT_LEFT.load(Relaxed)
+}
+
 /// The thread has a heap to release (`crate::heaps::extras`).
 pub(crate) fn wake() {
     if let Some(thread) = THREAD.get() {
@@ -274,6 +283,7 @@ fn look(relief: &mut Relief, said: &mut Said) {
     crate::emptypages::second(left);
     let short = crate::heaps::ram_short(SHORT.load(Relaxed), left);
     SHORT.store(short, Relaxed);
+    COMMIT_LEFT.store(left.is_some_and(|(commit, _)| commit >= COMMIT_SHORT), Relaxed);
     let give = relief.step(short, left, || crate::drivercache::on_low_ram(left.map(|(_, physical)| physical)));
     let reports = REPORTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for report in reports {

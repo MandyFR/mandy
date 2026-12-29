@@ -13,8 +13,16 @@
 //! [`LONG_MS`] gets the pool's budget raised by what it takes ([`raised`]) and its memory with it. The raise is never
 //! past the title's own budget for the console, so on a card that has that one nothing changes. It goes [`ALWAYS`]
 //! over the budget whatever the card and the PC have left, which is what a weapon and a mission's props take; further
-//! only while the card's use stays under the layer's target with it and the PC is not short of memory. As the title
-//! gives memory back the budget follows its use down again to where it was (`super::change`, or the elastic budget's
+//! only while the card's use stays under the layer's target with it and the PC is not short of memory ([`room`]).
+//!
+//! **Not for ever, though.** A loading screen ends when all it asked for is there. On a laptop with 16 GB of RAM,
+//! 2 GiB of it free, a card with 800 MB to spare and 10 GB of commit left, 192 loads of 66 MB in all were refused for
+//! minutes because the PC was short of RAM: the screen stayed black and the player took the game for hung. So while
+//! nothing is played such a load is let in though the RAM is short, as long as Windows can still give memory, and after
+//! [`LONGER_MS`] up to the card's whole budget. In play the RAM holds a load back for [`LONGER_MS`] at most, and what
+//! comes in that way stays within [`IN_PLAY`] over the budget.
+//!
+//! As the title gives memory back the budget follows its use down again to where it was (`super::change`, or the elastic budget's
 //! own steps). Nothing is lowered or left out for it, and a pool that refuses nothing for that long never sees it.
 //!
 //! **Which load.** The allocator is given a map: chunks and their sizes, no name and no owner. A load is known by them
@@ -30,11 +38,15 @@ use super::*;
 /// How long a load is asked for in vain before it is let in, in milliseconds: longer than a full pool takes to turn
 /// over while the title drives through the world, short enough that nobody takes it for a hang.
 const LONG_MS: u64 = 2_000;
+/// How long the PC's RAM, or the card's target on a loading screen, may hold one back, in milliseconds.
+const LONGER_MS: u64 = 10_000;
 /// A load not asked for again for this long is not waited for any more. (The title's streaming thread asks for all it
 /// was refused many times a frame.)
 const PAUSE_MS: u64 = 1_000;
 /// How far over its budget the pool goes for them whatever is left on the card and in the PC.
 const ALWAYS: u64 = 128 << 20;
+/// And how far in play while the PC is short of RAM.
+const IN_PLAY: u64 = 512 << 20;
 /// What the raise leaves over the title's estimate: small chunks of the CPU and of the GPU never share a page, which
 /// the estimate does not count.
 const SPARE: u64 = 2 * PAGE as u64;
@@ -243,11 +255,39 @@ fn now_ms() -> u64 {
     crate::host::now_us() / 1_000 + if cfg!(test) { 3_600_000 } else { 0 }
 }
 
-/// Whether the card stays under the layer's target with `bytes` more on it, and the PC is not short of memory.
-fn has_room(bytes: u64) -> bool {
-    !crate::ram::short()
-        && crate::cardmem::figures_last()
-            .is_some_and(|f| f.used.saturating_add(bytes) <= f.target())
+/// The PC and the card at the moment a load is asked for.
+#[derive(Clone, Copy, Debug)]
+struct Now {
+    /// The PC is short of memory (`crate::ram::short`), and has commit left though (`crate::ram::commit_left`).
+    short: bool,
+    commit_left: bool,
+    /// The title is in play: no loading screen, no menu (`crate::pipeline::in_play`).
+    play: bool,
+    /// The card's use, what the layer aims to stay under, and its budget (`crate::cardmem::Figures`).
+    card: [u64; 3],
+}
+
+/// Whether there is room for a load that has waited `waited` ms past [`ALWAYS`]: for `bytes` more on the card, with the
+/// pool `over` its chosen budget then (module comment).
+fn room(waited: u64, bytes: u64, over: u64, now: Now) -> bool {
+    let longer = waited >= LONGER_MS;
+    let ram = !now.short || now.commit_left && (!now.play || longer && over <= IN_PLAY);
+    let [used, target, budget] = now.card;
+    let most = if longer && !now.play { budget } else { target };
+    ram && used.saturating_add(bytes) <= most
+}
+
+/// [`room`] now.
+fn has_room(waited: u64, bytes: u64, over: u64) -> bool {
+    crate::cardmem::figures_last().is_some_and(|f| {
+        let now = Now {
+            short: crate::ram::short(),
+            commit_left: crate::ram::commit_left(),
+            play: crate::pipeline::in_play(),
+            card: [f.used, f.target(), f.budget],
+        };
+        room(waited, bytes, over, now)
+    })
 }
 
 /// `load`, of `total` bytes by the title's estimate, does not fit the budget (under the title's lock `t`): whether it
@@ -264,7 +304,8 @@ pub(super) fn let_in(t: &Locked, load: Load, total: u64) -> bool {
     let (budget, bounds) = (t.budget(), [0, 1].map(|i| CHOSEN[i].load(Relaxed)));
     // The card shows what was let in some frames later: that of the last second is counted on it again.
     let lately = waits.lately(now);
-    let room = || has_room(total.saturating_add(lately));
+    let over = t.used().saturating_add(total).saturating_sub(bounds[0]);
+    let room = || has_room(waited, total.saturating_add(lately), over);
     let Some(next) = raised([t.used(), total], bounds, waited, room).filter(|&next| next > budget)
     else {
         return false;
@@ -513,6 +554,25 @@ pub(super) mod tests {
             None,
             "a garbage estimate"
         );
+    }
+
+    /// A loading screen ends only when all is there. (The figures are those of a player's laptop: it stood for minutes.)
+    #[test]
+    fn a_loading_screen_is_not_held_for_ever_by_a_pc_short_of_ram() {
+        let loading = Now { short: true, commit_left: true, play: false, card: [3_585 * MB, 4_393 * MB, 4_686 * MB] };
+        let (load, over) = (22 * MB, 150 * MB);
+        assert!(room(LONG_MS, load, over, loading));
+        assert!(!room(60_000, load, over, Now { commit_left: false, ..loading }), "Windows has nothing left to give");
+        // In play the RAM holds it back a while, and never lets much in.
+        let play = Now { play: true, ..loading };
+        assert!(!room(LONGER_MS - 1, load, over, play) && room(LONGER_MS, load, over, play));
+        assert!(room(LONGER_MS, load, IN_PLAY, play) && !room(60_000, load, IN_PLAY + 1, play));
+        assert!(room(LONG_MS, load, 2 * IN_PLAY, Now { short: false, ..play }), "with RAM to spare as before");
+        // A card at its target: a loading screen may take the rest of the budget, later; play does not.
+        let full = |now: Now| Now { card: [4_380 * MB, 4_393 * MB, 4_686 * MB], ..now };
+        assert!(!room(LONGER_MS - 1, load, over, full(loading)) && room(LONGER_MS, load, over, full(loading)));
+        assert!(!room(60_000, load, over, full(play)));
+        assert!(!room(60_000, 400 * MB, over, full(loading)), "never past the budget");
     }
 
     #[test]
