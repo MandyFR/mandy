@@ -314,10 +314,15 @@ const ROUNDS: [u64; 2] = [0x8bb2_72e7_63f7_6148, 0x91ca_f91c_fd11_d512];
 const WAITS: [u64; 5] =
     [0x66da_3d56_8c61_9708, 0x6d3b_a582_b26a_ca9e, 0x9809_b8d9_65b0_4935, 0xa2f1_004f_8d6d_7aad, 0xbdf4_38d5_731d_36cc];
 
+/// The programs that scatter the light under skin, which find their tile by the picture's size now (the converter's own rules: `by_hash/code.rs`, "The
+/// light scattered under skin").
+const SKIN: [u64; 5] = [0x0606_143b_82b9_8517, 0x3fda_1840_1a28_1695, 0x7146_7c35_bb72_1a24, 0xe070_816c_3b88_9df0, 0xeb05_09de_8210_a2ee];
+
 /// The programs the converter makes otherwise with each number of the pack, the oldest first (`PACK_IS` of `apps/game/src/play.rs`, where each number says
 /// why). A pack of an earlier number has all others as they are now, and the next one takes them from it ([`Before`]): so a number may stand here only if
 /// a whole pack was held against the one before it, and nothing else had changed. `|_| true` for one that changes them all, or where nobody looked.
-const CHANGED: &[(u32, fn(u64) -> bool)] = &[(4, |h| emit::fences_its_group(h) || emit::halves_meet(h) || WAITS.contains(&h))];
+const CHANGED: &[(u32, fn(u64) -> bool)] =
+    &[(4, |h| emit::fences_its_group(h) || emit::halves_meet(h) || WAITS.contains(&h) || SKIN.contains(&h))];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
 fn is_known(since: u32) -> bool {
@@ -1273,7 +1278,7 @@ mod tests {
     fn every_number_since_the_first_says_what_it_changed() {
         assert!(CHANGED.windows(2).all(|two| two[0].0 + 1 == two[1].0));
         assert!(anew(FENCED, 3) && !anew(FENCED, 4) && !anew(1, 3));
-        assert!(WAITS.into_iter().all(|h| anew(h, 3) && !anew(h, 4)));
+        assert!(WAITS.into_iter().chain(SKIN).all(|h| anew(h, 3) && !anew(h, 4)));
     }
 
     #[test]

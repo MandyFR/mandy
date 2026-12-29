@@ -1361,6 +1361,12 @@ The lines of the first commit that named somebody, with their numbers there. The
 
 - 4: before the replacement's own source (`apps/darner/build.rs`).
 
+`crates/leonida-native-shader/src/emit/by_hash/code.rs` ("The light scattered under skin") and, for the usual engine,
+`../crates/leonida-shader/src/emit/by_hash/code.rs` (the same)
+
+- After PengVIn 0.3.3 (`ea4357c`, `crates/pengvin-gpu/src/d3d12x/skin_tiles.rs`, GPL-3.0-or-later): skin's tile found by the picture's size. The compute
+  programs, the words for this build and the tests are ours.
+
 `shaders/replace/trace_shadow_rays.hlsli`
 
 - 31: (8x8 blocks of dark or lit pixels). From VODKA (#1601, after hodenbaer #2460; GPL-3.0-or-later).
