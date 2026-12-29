@@ -1490,7 +1490,7 @@ mod tiled_shadow_tests {
 
 #[cfg(test)]
 mod cables_tests {
-    use super::{CABLES, CODE};
+    use super::{CABLES, CODE, Code};
 
     /// The word the title has there: the same instruction, but for the one register.
     const TITLES: [u32; 2] = [0x7C28_0F04; 2];
