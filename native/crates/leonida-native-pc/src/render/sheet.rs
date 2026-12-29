@@ -41,6 +41,14 @@ pub(super) fn ask(path: &Path) {
     ANY.store(true, Relaxed);
 }
 
+/// [`ask`], before anything asked for till now: the scenes' tests ask for sheets that nobody is to make.
+#[cfg(test)]
+pub(super) fn ask_first(path: &Path) {
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    asked.insert(0, path.to_owned());
+    ANY.store(true, Relaxed);
+}
+
 /// How the shader loads a texture's texels, how many of their channels there are, and whether they are colours to show as they are.
 pub(super) fn how(format: u32, volume: bool, samples: u32) -> (u32, u32, bool) {
     let whole = matches!(format, 3 | 7 | 12 | 17 | 22 | 25 | 30 | 36 | 42 | 47 | 50 | 57 | 62);

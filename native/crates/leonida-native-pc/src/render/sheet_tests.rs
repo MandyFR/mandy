@@ -1,6 +1,6 @@
 //! The contact sheet on the card: textures of known contents, and what the files say of them.
 use super::*;
-use crate::render::sheet::{Sheets, ask};
+use crate::render::sheet::{Sheets, ask_first};
 use crate::render::textures::{Tex, as_desc};
 
 /// Fills a texture that is at home, and leaves it there.
@@ -81,7 +81,7 @@ fn a_contact_sheet_shows_what_is_in_the_textures() {
 
     let folder = std::env::temp_dir().join(format!("leonida-native-sheet-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
-    ask(&folder.join("s1"));
+    ask_first(&folder.join("s1"));
     let mut sheets = Sheets::default();
     // SAFETY: as above.
     unsafe { sheets.frame(&mut d.rec) };
