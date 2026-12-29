@@ -934,7 +934,9 @@ pub fn make<C: AsRef<[u8]> + Sync>(
         }
         _ => HashSet::new(),
     };
-    let taken = |hash| before.as_ref().filter(|_| !anew_here.contains(&hash)).and_then(|before| before.has(hash));
+    // (A Radeon's compute programs are all made anew behind a pack before number 5: 691 of 2,682 are others, `emit::joins_apart`.)
+    let joins = |before: &Before, hash: u64| card.amd && before.since < 5 && before.list.contains_key(&(hash, Stage::Compute));
+    let taken = |hash| before.as_ref().filter(|before| !anew_here.contains(&hash) && !joins(before, hash)).and_then(|before| before.has(hash));
     let refused: &[u64] = if card.nvidia { &REFUSED } else { &[] };
     make_of(containers, card, &taken, refused, work, out, threads, check, tell, &|hash, container| program(hash, container, behind.contains(&hash)))
 }
