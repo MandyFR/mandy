@@ -34,16 +34,9 @@ mod light;
 mod motion;
 mod objects;
 mod own;
-mod skin;
 mod water;
 
-/// Whether a draw with this program for its pixels lays the light under skin over the picture.
-pub(super) fn scatters(pixel: Option<u64>) -> bool {
-    skin::scatters(pixel)
-}
-
-pub(super) use skin::guide as skin;
-/// One test at a time has the picture that is measured.
+/// One test at a time turns it on, or needs it as it was.
 #[cfg(test)]
 pub(super) static MEASURES: Mutex<()> = Mutex::new(());
 
