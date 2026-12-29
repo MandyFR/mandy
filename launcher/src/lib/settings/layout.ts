@@ -127,6 +127,7 @@ const action = (key: Extract<OwnSource, { kind: 'action' }>['key']): OwnSource =
 const FRAME_GENERATION_OFF: DimCondition = { id: 'frame_generation', is: ['default', 'off'] }
 const UPSCALER_OFF: DimCondition = { id: 'upscaler', is: 'off' }
 const NOT_DLSS: DimCondition = { id: 'upscaler', is: ['off', 'fsr', 'xess'] }
+const NOT_FSR: DimCondition = { id: 'upscaler', is: ['off', 'dlss', 'xess'] }
 const RECONSTRUCTION_OFF: DimCondition = { id: 'dlss_rr', is: ['default', 'off'] }
 const MOTION_BLUR_OFF: DimCondition = { id: 'motion_blur', is: 'off' }
 
@@ -161,6 +162,7 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
       row('upscaler_sharpening', setting('upscaler_sharpening'), 'stepper', { dimWhen: UPSCALER_OFF }),
       row('dlss_rr', setting('dlss_rr'), 'switch', { dimWhen: NOT_DLSS }),
       row('raw_reflections', setting('raw_reflections'), 'switch', { dimWhen: [NOT_DLSS, RECONSTRUCTION_OFF] }),
+      row('fsr_rr', setting('fsr_rr'), 'switch', { dimWhen: NOT_FSR }),
       own(
         'dlssPreset',
         launch('dlssPreset'),
