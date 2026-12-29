@@ -551,6 +551,17 @@ What a handle shows for the first time goes before what makes another one finer 
 a list of their own in front. Nothing overtakes what it builds on. The threads that read do the same: while urgent reads come, one of them is kept free
 of those that only may be wanted (`system/reads.rs`). `LEONIDA_NATIVE_FILES_AHEAD=0`: all in the order it came.
 
+**How many become finer in a frame** goes by the card's free memory (`settings/by_room.rs`). The engine's own number is five, for the console. Looked at every
+frame, it is 8 on a card of 8 GB while less than 75 % of what Windows gives is in use, 10 on one of 12 GB below 86 % and 20 on one of 16 GB below 78 %,
+both of what Windows gives less a 32nd; a step is taken again four points lower. The engine's own comes back as soon as memory is short, less than 1.5 GiB of up to
+10 GiB is free or less than 1 GiB of more, and on a card of 12 GB and more of which Windows gives 10 GiB or less. What the player chose stands.
+`LEONIDA_TEX_UPGRADES_BY_ROOM=0`: always the engine's own number.
+
+**Their bytes in one frame** are bounded, on every card (`Pace` in `files_card.rs`): of what makes a texture finer that is shown already 48 MiB go in a frame, one
+texture at least, and the rest waits for the next frame, with what builds on it. A frame that lasts longer than 250 ms counts as several. First views always go, and so does what
+somebody waits for. The log's line of the files' textures counts the frames that left something to the next. `LEONIDA_NATIVE_FINER_PACED=0`: all of them
+go as they come. Neither has been measured in the game yet.
+
 What takes long is done outside the books' lock, which every thread that writes a view needs: textures and records are let go of, buffers made, and what the
 processor reads is laid out there. The buffers a rush needed go back one by one, once each has rested for 30 seconds (`LEONIDA_NATIVE_ROWS_GO=0`: only when
 nobody has laid out rows for a while, which in play is never).
@@ -1434,6 +1445,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_PRELOAD=<n>` | so many likely pipelines come from disk while the game loads (by itself: as the PC's memory allows); `0`: only those drawn with here and the usual ones |
 | `LEONIDA_NATIVE_PIPELINES_IN_PLAY=<n>` | so many threads at the most make pipelines ahead in play (2); `0`: as many as while it loads |
 | `LEONIDA_NATIVE_FILES_AHEAD=0` | first views of textures and urgent reads do not go before finer levels and reads that may wait |
+| `LEONIDA_TEX_UPGRADES_BY_ROOM=0` | the engine makes as many textures finer in a frame as it does by itself, five; without this 8 at the most on a card of 8 GB, 10 on one of 12 and 20 from 16 GB on, while there is room (`settings/by_room.rs`). A number chosen in F1 stands above both |
+| `LEONIDA_NATIVE_FINER_PACED=0` | finer levels of textures go to the card as they come; without this 48 MiB of them a frame, and the rest with the next (`render/files_card.rs`) |
 | `LEONIDA_NATIVE_ROWS_GO=0` | buffers a rush of textures needed stay as long as any texture comes |
 | `LEONIDA_NATIVE_BARRIERS_SETTLE=0` | several changes of a texture in front of one command are given to the card one by one |
 | `LEONIDA_NATIVE_SOONER_CURVES=0` | the engine's own function runs, as it did, not ours with the same outcome (`engine/sooner.rs`, `leonida-sooner`): how long the engine's curves (roads, paths) are and where on them something is or is nearest, worked out by eight pieces at once |
