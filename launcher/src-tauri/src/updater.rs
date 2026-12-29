@@ -86,19 +86,8 @@ impl Host {
         })
     }
 
-    /// Where the forge keeps the versions for a Mac ([`MAC_NAME`]): in the packages of Mandy's team, as the release's page has the other files alone.
-    fn mac_packages(self) -> Option<String> {
-        let (host, repository) = self.parts().filter(|_| self == Host::Forge)?;
-        Some(format!("https://{host}/api/packages/{}/generic/mandy-mac/", repository.split('/').next()?))
-    }
-
     /// A file of the release of `version`, found by its tag (`v2.0.0`). Asked only of a host of the list.
     pub(crate) fn file(self, version: &str, name: &str) -> String {
-        if name == MAC_NAME
-            && let Some(packages) = self.mac_packages()
-        {
-            return format!("{packages}{version}/{name}");
-        }
         format!("{}/releases/download/v{version}/{name}", self.repository().unwrap_or_default())
     }
 
@@ -108,20 +97,18 @@ impl Host {
     }
 
     /// The only addresses opened, over https, the exact host name (no port number, no user part). On the forge, the
-    /// description of the latest release and a release's zip, Linux launcher and checksums. On GitHub, Mandy's repository: its releases
+    /// description of the latest release and a release's zip, Linux launcher, Mac's installer and checksums. On GitHub, Mandy's repository: its releases
     /// in the API, its release downloads and its latest release; the two hosts GitHub's downloads redirect to are taken
     /// whole (their paths are signed and change).
     fn allows(self, url: &str) -> bool {
         let (Some(home), Some((_, repository))) = (self.repository(), self.parts()) else { return false };
         if self == Host::Forge {
-            let of_a_mac = |rest: &str| rest.split_once('/').is_some_and(|(version, file)| is_version(version) && plain_name(version) && file == MAC_NAME);
             return Some(url) == self.latest_api().as_deref()
-                || self.mac_packages().and_then(|packages| url.strip_prefix(&packages)).is_some_and(of_a_mac)
                 || url
                     .strip_prefix(home)
                     .and_then(|rest| rest.strip_prefix("/releases/download/"))
                     .and_then(|rest| rest.split_once('/'))
-                    .is_some_and(|(tag, file)| plain_name(tag) && [ASSET_NAME, LINUX_NAME, CHECKSUMS_NAME].contains(&file));
+                    .is_some_and(|(tag, file)| plain_name(tag) && [ASSET_NAME, LINUX_NAME, MAC_NAME, CHECKSUMS_NAME].contains(&file));
         }
         let Some((host, path)) = https_parts(url) else { return false };
         let releases = |start: &str| path.strip_prefix(start)?.strip_prefix(repository)?.strip_prefix("/releases/");
@@ -143,6 +130,26 @@ pub(crate) fn release_page(repository: &str, version: &str) -> String {
     format!("{repository}/releases/tag/v{version}")
 }
 
+/// What the release in `zip`, whose SHA-256 was checked, says of the file `name` in its line of [`CHECKSUMS_NAME`]'s kind (`entry`). None: nothing.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn sum_in(zip: File, entry: &str, name: &str) -> Result<Option<String>> {
+    let mut archive = ZipArchive::new(zip).context("Opening the release")?;
+    let Ok(member) = archive.by_name(entry) else { return Ok(None) };
+    let mut text = String::new();
+    member.take(4096).read_to_string(&mut text).with_context(|| format!("Reading {entry} of the release"))?;
+    Ok(parse_checksum(&text, name))
+}
+
+/// The file `name` of the release in `offer`: beside its zip at each of its sources.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn beside(offer: &Offer, name: &'static str, sha256: String) -> Offer {
+    let beside = |source: &Source| match source {
+        Source::Host(host) => Some(Source::Host(*host)),
+        Source::Address(address) => address.strip_suffix(ASSET_NAME).map(|folder| Source::Address(format!("{folder}{name}"))),
+    };
+    Offer { file: name, sha256, sources: offer.sources.iter().filter_map(beside).collect(), size: None, ..offer.clone() }
+}
+
 /// How slow the first host's download of the zip may be before it is given up for the other's: fewer than `min_bytes` in
 /// `window` (no answer at all included). The second host keeps the client's own timeouts.
 #[derive(Clone, Copy, Debug)]
@@ -160,8 +167,8 @@ const FIRST_HOST_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const ASSET_NAME: &str = "mandy-win64.zip";
 /// The same release for Linux, with its launcher (`updater/linux_launcher.rs`).
 pub const LINUX_NAME: &str = "mandy-linux64.tar.gz";
-/// The same release for a Mac: the disk image with the app (`updater/mac_app.rs`).
-pub const MAC_NAME: &str = "Mandy.dmg";
+/// The same release for a Mac: the installer with the app (`updater/mac_app.rs`).
+pub const MAC_NAME: &str = "Mandy.pkg";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -695,7 +702,7 @@ fn checked(base: &Path) -> Result<Checked> {
     let fetch = HttpFetch::new(http_client(Duration::from_secs(20))?, &last);
     let found = LAUNCH_CHECK.check(&fetch, &last, read_book(base), &|line| log_line(base, line));
     #[cfg(target_os = "macos")]
-    let found = found.and_then(|checked| mac_app::for_a_mac(&fetch, checked, &|line| log_line(base, line)));
+    let found = found.map(|checked| mac_app::for_a_mac(&fetch, checked, &|line| log_line(base, line)));
     found.map_err(|error| with_places(base, error))
 }
 
@@ -1755,11 +1762,19 @@ fn install_latest(app: &AppHandle, base: &Path, _core_exe: &Path) -> Result<Upda
     };
     closed()?;
     let client = http_client(Duration::from_secs(900))?;
-    let image = download_verified_zip(app, &client, &offer, &std::env::temp_dir(), base)?;
+    // What every place agrees on is Windows' zip, which says what the Mac's installer has to be. Nothing else of it is taken.
+    let zip = download_verified_zip(app, &client, &offer, &std::env::temp_dir(), base)?;
+    let sum = mac_app::sum_in(zip.reopen().context("Reopening the release")?)?.with_context(|| format!("Mandy v{} has nothing for a Mac", offer.version))?;
+    drop(zip);
+    let own = beside(&offer, MAC_NAME, sum);
+    let fetch = HttpFetch::new(client, &address_book::last(base)).with(own.addresses());
+    let installer = download_verified_zip_with(&fetch, &own, Some(&std::env::temp_dir()), &|stage, message, bytes, total| {
+        if stage == SOURCE_STAGE { log_line(base, &message) } else { emit_progress(app, stage, message, bytes, total) }
+    })?;
     // The download takes minutes: started meanwhile?
     closed()?;
     emit_progress(app, "installing", format!("Installing Mandy v{}…", offer.version), 0, None);
-    mac_app::put(image.path(), &there, &offer.version)?;
+    mac_app::put(installer.path(), &there, &offer.version)?;
     log_line(base, &format!("Mandy v{} is in the place of v{CURRENT_VERSION}: {}", offer.version, there.display()));
     emit_progress(app, "restarting", format!("Updated to v{} — restarting Mandy…", offer.version), 0, None);
     std::process::Command::new("/usr/bin/open").arg("-n").arg(&there).spawn().with_context(|| format!("Starting {}", there.display()))?;
@@ -1835,7 +1850,7 @@ fn new_linux_launcher(
         return Ok(None);
     }
     let Some(sum) = linux_launcher::sum_in(temp.reopen().context("Reopening the release")?)? else { return Ok(None) };
-    let own = linux_launcher::offer_of(offer, sum);
+    let own = beside(offer, LINUX_NAME, sum);
     let fetch = HttpFetch::new(client.clone(), &address_book::last(base)).with(own.addresses());
     let bytes = linux_launcher::fetch(&fetch, &own, dir, &|stage, message, bytes, total| {
         if stage == SOURCE_STAGE { log_line(base, &message) } else { emit_progress(app, stage, message, bytes, total) }
@@ -3169,10 +3184,10 @@ pub(crate) mod tests {
             assert!(front.contains(&format!("case '{}':", why.code())), "{}", why.code());
         }
         let files = [112, 32, 5].map(|n| replace::code(&std::io::Error::from_raw_os_error(n)).trim_matches(['[', ']', ' ']));
-        for code in files.into_iter().chain([GAME_RUNNING, NOT_MANDY]) {
+        for code in files.into_iter().chain([GAME_RUNNING, NOT_MANDY, "mac-place", "mac-kept"]) {
             assert!(front.contains(&format!("case '{code}':")), "{code}");
         }
-        assert_eq!(front.matches("case '").count(), all.len() + 5);
+        assert_eq!(front.matches("case '").count(), all.len() + 7);
     }
 
     /// A repository taken down (HTTP 451) or gone is not one that cannot be reached, nor one that refuses for now.
@@ -3723,15 +3738,11 @@ pub(crate) mod tests {
         assert!(allowed_release_entry("shader-replace/heap-2097152/0123456789abcdef.compute.dxil").is_some());
         assert!(script.contains("\"$hash  $AssetName`n\""), "SHA256SUMS.txt line");
         assert!(script.contains(&format!("$entries['{}']", linux_launcher::SUM_ENTRY)) && script.contains(LINUX_NAME));
-        assert!(script.contains(&format!("$entries['{MAC_SUM_ENTRY}']")) && script.contains(MAC_NAME));
-        assert_eq!(allowed_release_entry(MAC_SUM_ENTRY), None, "every other launcher passes over it");
+        assert!(script.contains(&format!("$entries['{}']", mac_app::SUM_ENTRY)) && script.contains(MAC_NAME));
+        assert_eq!(allowed_release_entry(mac_app::SUM_ENTRY), None, "every other launcher passes over it");
         let line = format!("{}  {ASSET_NAME}\n", "ab".repeat(32));
         assert_eq!(parse_checksum(&line, ASSET_NAME), Some("ab".repeat(32)));
     }
-
-    /// What a Mac's launcher updates itself from, and the entry of the zip that says what it must be.
-    const MAC_NAME: &str = "Mandy.pkg";
-    const MAC_SUM_ENTRY: &str = "macos/SHA256SUMS.txt";
 
     /// A zip make-release.ps1 made: `MANDY_RELEASE_DIR=<its -Out folder> cargo test -- --ignored release_zip`.
     /// Every entry is one the updater extracts, the launcher is mandy-launcher.exe, no mandy.exe, SHA256SUMS.txt
@@ -3754,18 +3765,14 @@ pub(crate) mod tests {
             let name = member.name().to_owned();
             assert!(!member.is_dir(), "{name}");
             assert!(member.size() <= MAX_RELEASE_MEMBER, "{name}");
-            if name == linux_launcher::SUM_ENTRY || name == MAC_SUM_ENTRY {
+            if name == linux_launcher::SUM_ENTRY || name == mac_app::SUM_ENTRY {
                 continue;
             }
             assert_eq!(allowed_release_entry(&name), Some(PathBuf::from(&name)), "{name}");
             names.push(name);
         }
         // Beside it: the Mac's installer and the Linux launcher it speaks of.
-        let mac = archive.by_name(MAC_SUM_ENTRY).ok().map(|mut member| {
-            let mut text = String::new();
-            member.read_to_string(&mut text).unwrap();
-            parse_checksum(&text, MAC_NAME).expect("a line for Mandy.pkg")
-        });
+        let mac = mac_app::sum_in(File::open(&zip_path).unwrap()).unwrap();
         assert_eq!(mac, parse_checksum(&sums, MAC_NAME));
         if let Some(mac) = mac {
             assert_eq!(sha256(&fs::read(dir.join(MAC_NAME)).unwrap()), mac);

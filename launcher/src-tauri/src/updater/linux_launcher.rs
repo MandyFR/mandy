@@ -20,11 +20,10 @@ use std::{
 use anyhow::{Context, Result, ensure};
 #[cfg(unix)]
 use tempfile::NamedTempFile;
-use zip::ZipArchive;
 
-use super::{ASSET_NAME, CHECKSUMS_NAME, Fetch, LINUX_NAME, MAX_RELEASE_MEMBER, Offer, Progress, Source, download_verified_zip_with, parse_checksum};
+use super::{Fetch, LINUX_NAME, MAX_RELEASE_MEMBER, Offer, Progress, download_verified_zip_with};
 
-/// In mandy-win64.zip, a line of [`CHECKSUMS_NAME`]'s kind for [`LINUX_NAME`] (scripts/make-release.ps1, -LinuxFile).
+/// In mandy-win64.zip, a line of [`super::CHECKSUMS_NAME`]'s kind for [`LINUX_NAME`] (scripts/make-release.ps1, -LinuxFile).
 pub(super) const SUM_ENTRY: &str = "linux/SHA256SUMS.txt";
 /// The launcher in [`LINUX_NAME`] (scripts/make-release-linux.sh).
 const MEMBER: &str = "mandy-linux64/Mandy";
@@ -34,20 +33,7 @@ pub(crate) const STARTS: &str = "--starts";
 
 /// What the release in `zip`, whose SHA-256 was checked, says of its Linux launcher's file. None: nothing.
 pub(super) fn sum_in(zip: File) -> Result<Option<String>> {
-    let mut archive = ZipArchive::new(zip).context("Opening the release")?;
-    let Ok(member) = archive.by_name(SUM_ENTRY) else { return Ok(None) };
-    let mut text = String::new();
-    member.take(4096).read_to_string(&mut text).with_context(|| format!("Reading {CHECKSUMS_NAME} of the Linux launcher"))?;
-    Ok(parse_checksum(&text, LINUX_NAME))
-}
-
-/// The Linux launcher's file of the release in `offer`: beside its zip at each of its sources.
-pub(super) fn offer_of(offer: &Offer, sha256: String) -> Offer {
-    let beside = |source: &Source| match source {
-        Source::Host(host) => Some(Source::Host(*host)),
-        Source::Address(address) => address.strip_suffix(ASSET_NAME).map(|folder| Source::Address(format!("{folder}{LINUX_NAME}"))),
-    };
-    Offer { file: LINUX_NAME, sha256, sources: offer.sources.iter().filter_map(beside).collect(), size: None, ..offer.clone() }
+    super::sum_in(zip, SUM_ENTRY, LINUX_NAME)
 }
 
 /// The new launcher's bytes, out of its file, downloaded and checked.
@@ -119,7 +105,7 @@ mod tests {
     use std::io::Seek;
 
     use super::*;
-    use crate::updater::{Host, tests::Table};
+    use crate::updater::{ASSET_NAME, Host, Source, beside, tests::Table};
 
     fn zip_with(entries: &[(&str, &str)]) -> File {
         let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
@@ -169,11 +155,11 @@ mod tests {
         let file = tarball(dir.path(), &program());
         let sum = super::super::tests::sha256(&file);
         let zip = |place: &str| format!("https://{place}.example/files/{ASSET_NAME}");
-        let own = offer_of(&offer(vec![Source::Address(zip("one")), Source::Host(Host::GitHub), Source::Address("https://two.example/other".into())]), sum.clone());
+        let own = beside(&offer(vec![Source::Address(zip("one")), Source::Host(Host::GitHub), Source::Address("https://two.example/other".into())]), LINUX_NAME, sum.clone());
         let one = format!("https://one.example/files/{LINUX_NAME}");
         assert_eq!(own.sources, [Source::Address(one), Source::Host(Host::GitHub)]);
         // On both places of releases; the first has another file.
-        let own = offer_of(&offer(Host::BOTH.map(Source::Host).to_vec()), sum);
+        let own = beside(&offer(Host::BOTH.map(Source::Host).to_vec()), LINUX_NAME, sum);
         let at = |host: Host| host.file("9.0.0", LINUX_NAME);
         let hosts = Table::new().with(&at(Host::Forge), b"another").with(&at(Host::GitHub), &file);
         assert_eq!(fetch(&hosts, &own, dir.path(), &|_, _, _, _| {}).unwrap(), program());

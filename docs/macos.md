@@ -76,8 +76,8 @@ fetches AMD's frame generation alone; the others (SDL, Direct3D's own files, NVI
 
 ### What is given out
 
-`tools/macos/build-release.sh --wine wine.tar.xz --from "/path/to/a release's folder" Mandy.dmg [Mandy.pkg]` makes a disk image with a `Mandy.app` for any Mac with Apple Silicon and macOS 26, and an installer with the same app if one is named. In it are the launcher, Mandy's
-program and Wine (35 MB packed); nothing of Apple's, Microsoft's compiler or the game's. `make-app.sh --whole` and `make-dmg.sh` look for that, and for the name of its maker's folder in what was built.
+`tools/macos/build-release.sh --wine wine.tar.xz --from "/path/to/a release's folder" Mandy.pkg` makes an installer with a `Mandy.app` for any Mac with Apple Silicon and macOS 26. It is the only file a release has for a Mac (`make-dmg.sh` still makes a disk image of the same app, which is not given out). In it are the launcher, Mandy's
+program and Wine (35 MB packed); nothing of Apple's, Microsoft's compiler or the game's. `make-app.sh --whole` and `make-pkg.sh` look for that, and for the name of its maker's folder in what was built.
 
 | | |
 |---|---|
@@ -101,10 +101,11 @@ gets it on the clipboard: `softwareupdate --install-rosetta`. Seen with the answ
 
 Nobody's certificate has signed the app. macOS says so at the first start and does not open it: System Settings, Privacy & Security, "Open Anyway".
 
-**The launcher updates itself** (`updater/mac_app.rs`), as on Windows: the same places say which version there is. What it takes is the disk image, from the forge's packages (`generic/mandy-mac/<version>/Mandy.dmg`),
-and only with the sum a line `Mandy.dmg` in the release's `SHA256SUMS.txt` gives; a release without that line is none for a Mac, and `mandy-win64.zip` is never taken. The new app is copied beside the old one, has to be
+**The launcher updates itself** (`updater/mac_app.rs`), as on Windows: the same places say which version there is. They agree on the sum of
+`mandy-win64.zip`; that zip is fetched first, and its `macos/SHA256SUMS.txt` (`make-release.ps1 -MacFile`) says what `Mandy.pkg` has to be, which lies beside it at every place, as the Linux launcher does. A release whose page names no `Mandy.pkg`
+is none for a Mac. The installer is opened (`pkgutil --expand-full`) and not run. The new app is put beside the old one, has to be
 signed as it was made, of that version, and to start once (`--starts`) before it takes its place; whatever fails, the old one stays. `--places` of `build-release.sh` names the list of places; an app built without it asks nobody. Mandy
-does not update itself out of its disk image or where macOS runs it from a place of its own: it says to drag it into Applications. Rehearsed on 29 December 2026 with a made-up forge, in `~/Applications` too: 6 s, the settings were there,
+does not update itself out of its disk image or where macOS runs it from a place of its own: it says to drag it into Applications. Rehearsed on 29 December 2026 with a made-up forge and a disk image, before it was the installer, in `~/Applications` too: 6 s, the settings were there,
 macOS asked nothing; with a wrong sum nothing changed. Not seen: an app that a browser had downloaded, and one that macOS keeps from changing apps ("App Management").
 
 **Memory before a start.** The game takes up to 21 GiB of a Mac with 36 (its own and the card's together, Series X), and keeps fewer textures with less. When less is free, PLAY names the programs

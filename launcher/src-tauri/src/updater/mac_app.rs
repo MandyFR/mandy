@@ -1,14 +1,14 @@
 //! A Mac: the launcher's own update, which is the whole app.
 //!
-//! Which version there is, the address book and the places of releases say as everywhere. What is taken of it is the disk image players get ([`MAC_NAME`]), from
-//! the forge's packages, and what that has to be stands in the release's [`CHECKSUMS_NAME`], beside the line of the zip that was agreed on. A release without
-//! such a line is none for a Mac.
+//! Which version there is, the address book and the places of releases say as everywhere. They agree on one thing, the SHA-256 of mandy-win64.zip, so that zip
+//! says what the Mac's installer ([`MAC_NAME`]) must be ([`SUM_ENTRY`]), as it does for the Linux launcher, and nothing else is taken out of it. The installer
+//! lies beside the zip at each place. It is opened here and not run: nobody is asked anything, and only the app in it is wanted.
 //!
-//! The new app is copied beside the one there is, has to be signed as it was made, of that version, and start once ([`STARTS`]) before it takes its place.
+//! The new app is put beside the one there is, has to be signed as it was made, of that version, and start once ([`STARTS`]) before it takes its place.
 //! Whatever fails, the old one is there as it was. Saves, settings, shaders and Apple's part are in the player's folders, not in the app.
 
 use std::{
-    fs,
+    fs::{self, File},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -16,52 +16,55 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::{ASSET_NAME, CHECKSUMS_NAME, Checked, Fetch, Host, Log, MAC_NAME, MAX_CHECKSUMS, NoRelease, Offer, Source, is_not_found, parse_checksum};
+use super::{CHECKSUMS_NAME, Checked, Fetch, Host, Log, MAC_NAME, MAX_CHECKSUMS, Offer, Source, is_not_found, parse_checksum};
 
-/// The app in it.
+/// In mandy-win64.zip, a line of [`CHECKSUMS_NAME`]'s kind for [`MAC_NAME`] (scripts/make-release.ps1, -MacFile).
+pub(super) const SUM_ENTRY: &str = "macos/SHA256SUMS.txt";
+/// The app in it, and where it lies once the installer is opened (tools/macos/make-pkg.sh).
 const APP: &str = "Mandy.app";
+const INSIDE: &str = "Mandy.pkg/Payload";
 /// What a launcher is asked with to say that it starts: it ends at once, and well.
 pub(crate) const STARTS: &str = "--starts";
 /// The folders beside the app, for as long as it is changed.
 const NEW: &str = ".mandy-new-";
 const OLD: &str = ".mandy-old-";
 
-/// The image of the release in `offer`; none where a place that answers has no line for it, or not the zip that was agreed on.
-pub(super) fn offer_of(fetch: &dyn Fetch, offer: &Offer, log: Log<'_>) -> Result<Option<Offer>> {
-    let mut sum: Option<String> = None;
-    for host in Host::BOTH.into_iter().filter(|host| offer.sources.contains(&Source::Host(*host))) {
-        let sums = match fetch.text(&host.file(&offer.version, CHECKSUMS_NAME), MAX_CHECKSUMS) {
-            Ok(sums) => sums,
-            Err(error) if is_not_found(&error) => return Ok(None),
-            Err(error) => {
-                log(&format!("v{}: {} does not say what {MAC_NAME} is ({error:#})", offer.version, host.name()));
-                continue;
-            }
-        };
-        let same = parse_checksum(&sums, ASSET_NAME).is_some_and(|zip| zip.eq_ignore_ascii_case(&offer.sha256));
-        let Some(its) = parse_checksum(&sums, MAC_NAME).filter(|_| same) else {
-            log(&format!("v{}: {} has no {MAC_NAME} for it: nothing for a Mac", offer.version, host.name()));
-            return Ok(None);
-        };
-        if sum.as_ref().is_some_and(|other| *other != its) {
-            return Err(anyhow::anyhow!("v{}: not the same {MAC_NAME} everywhere", offer.version).context(NoRelease::FilesDiffer));
-        }
-        sum = Some(its);
-    }
-    let sources = vec![Source::Host(Host::Forge)];
-    Ok(sum.map(|sha256| Offer { file: MAC_NAME, sha256, sources, size: None, ..offer.clone() }))
+/// What the release in `zip`, whose SHA-256 was checked, says of the Mac's installer. None: nothing.
+pub(super) fn sum_in(zip: File) -> Result<Option<String>> {
+    super::sum_in(zip, SUM_ENTRY, MAC_NAME)
 }
 
-/// What was found, for a Mac: the image in the place of the zip, or no update.
-pub(super) fn for_a_mac(fetch: &dyn Fetch, checked: Checked, log: Log<'_>) -> Result<Checked> {
+/// Whether the release in `offer` has something for a Mac, as far as its page says: only whether it is offered hangs on this, what is taken goes by the zip
+/// ([`sum_in`]). Where no page answers it is offered.
+fn has_one(fetch: &dyn Fetch, offer: &Offer, log: Log<'_>) -> bool {
+    let mut silent = true;
+    for host in Host::BOTH.into_iter().filter(|host| offer.sources.contains(&Source::Host(*host))) {
+        match fetch.text(&host.file(&offer.version, CHECKSUMS_NAME), MAX_CHECKSUMS) {
+            Ok(sums) if parse_checksum(&sums, MAC_NAME).is_some() => return true,
+            Ok(_) => silent = false,
+            Err(error) => {
+                silent &= !is_not_found(&error);
+                log(&format!("v{}: {} does not say whether it has {MAC_NAME} ({error:#})", offer.version, host.name()));
+            }
+        }
+    }
+    if !silent {
+        log(&format!("v{}: no {MAC_NAME} in it: nothing for a Mac", offer.version));
+    }
+    silent
+}
+
+/// What was found, for a Mac: a release without anything for one is no update.
+pub(super) fn for_a_mac(fetch: &dyn Fetch, checked: Checked, log: Log<'_>) -> Checked {
     let Checked { mut info, offer } = checked;
-    let offer = offer.map(|offer| offer_of(fetch, &offer, log)).transpose()?.flatten();
+    let offer = offer.filter(|offer| has_one(fetch, offer, log));
     if offer.is_none() {
         info.latest_version = info.current_version.clone();
         info.update_available = false;
     }
+    // (That is the zip's.)
     info.asset_size = None;
-    Ok(Checked { info, offer })
+    Checked { info, offer }
 }
 
 /// The app `exe` is the program of.
@@ -87,24 +90,6 @@ fn quiet(program: &str) -> Command {
     let mut command = Command::new(program);
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     command
-}
-
-/// An image that is open, until this goes.
-struct Open(tempfile::TempDir);
-
-impl Open {
-    fn image(image: &Path) -> Result<Open> {
-        let at = tempfile::tempdir().context("A folder to open the image in")?;
-        let opened = quiet("/usr/bin/hdiutil").args(["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint"]).arg(at.path()).arg(image).status();
-        ensure!(opened.context("Starting hdiutil")?.success(), "{MAC_NAME} could not be opened");
-        Ok(Open(at))
-    }
-}
-
-impl Drop for Open {
-    fn drop(&mut self) {
-        let _ = quiet("/usr/bin/hdiutil").args(["detach", "-force"]).arg(self.0.path()).status();
-    }
 }
 
 /// A word of an app's Info.plist.
@@ -133,18 +118,18 @@ fn starts(app: &Path, patience: Duration) -> Result<()> {
     }
 }
 
-/// Puts the app of `version` that is in `image`, whose sum was checked, in the place of `app`: all of it or nothing.
-pub(super) fn put(image: &Path, app: &Path, version: &str) -> Result<()> {
+/// Puts the app of `version` that is in `installer`, whose sum was checked, in the place of `app`: all of it or nothing.
+pub(super) fn put(installer: &Path, app: &Path, version: &str) -> Result<()> {
     let folder = app.parent().context("The app's folder")?;
     let beside = tempfile::Builder::new().prefix(NEW).tempdir_in(folder).map_err(|error| super::replace::said(&error, folder))?;
     let new = beside.path().join(APP);
-    {
-        let open = Open::image(image)?;
-        let there = open.0.path().join(APP);
-        ensure!(there.is_dir(), "there is no {APP} in {MAC_NAME}");
-        // (It keeps what a signature looks at.)
-        ensure!(quiet("/usr/bin/ditto").arg(&there).arg(&new).status().context("Starting ditto")?.success(), "the new app could not be copied to {}", folder.display());
-    }
+    // (Opened beside the app it becomes: what is in it is moved, not copied, and keeps what a signature looks at.)
+    let opened = beside.path().join("opened");
+    let expanded = quiet("/usr/sbin/pkgutil").arg("--expand-full").arg(installer).arg(&opened).status().context("Starting pkgutil")?;
+    ensure!(expanded.success(), "{MAC_NAME} could not be opened in {}", folder.display());
+    let there = opened.join(INSIDE).join(APP);
+    ensure!(there.is_dir(), "there is no {APP} in {MAC_NAME}");
+    fs::rename(&there, &new).with_context(|| format!("The new app could not be put in {}", folder.display()))?;
     let its = says(&new, "CFBundleShortVersionString");
     ensure!(its.as_deref() == Some(version), "the app in {MAC_NAME} is {}, not {version}", its.as_deref().unwrap_or("of no version"));
     ensure!(says(&new, "CFBundleIdentifier") == says(app, "CFBundleIdentifier"), "the app in {MAC_NAME} is another one");
@@ -179,46 +164,52 @@ pub(crate) fn clean_up(app: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::updater::tests::Table;
+    use std::io::{Seek, Write};
 
-    const AGREED: &str = "abababababababababababababababababababababababababababababababab";
-    const OURS: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+    use crate::updater::{ASSET_NAME, beside, tests::Table};
 
     fn offer(hosts: &[Host]) -> Offer {
-        Offer { file: ASSET_NAME, version: "9.0.0".into(), sha256: AGREED.into(), sources: hosts.iter().map(|host| Source::Host(*host)).collect(), size: Some(5), both: false }
+        Offer { file: ASSET_NAME, version: "9.0.0".into(), sha256: "ab".repeat(32), sources: hosts.iter().map(|host| Source::Host(*host)).collect(), size: Some(5), both: false }
     }
 
-    fn sums(zip: &str, image: Option<&str>) -> String {
-        format!("{zip}  {ASSET_NAME}\n") + &image.map_or(String::new(), |image| format!("{image}  {MAC_NAME}\n"))
+    fn sums(names: &[&str]) -> Vec<u8> {
+        names.iter().map(|name| format!("{}  {name}\n", "cd".repeat(32))).collect::<String>().into_bytes()
     }
 
     #[test]
-    fn a_release_is_one_for_a_mac_where_its_sums_name_the_image() {
+    fn a_release_is_offered_to_a_mac_where_its_page_names_the_installer_or_no_page_answers() {
         let at = |host: Host| host.file("9.0.0", CHECKSUMS_NAME);
-        let of = |hosts: &Table, asked: &[Host]| offer_of(hosts, &offer(asked), &|_| {});
-        let one = Table::new().with(&at(Host::Forge), sums(AGREED, Some(OURS)).as_bytes());
-        let found = of(&one, &[Host::Forge]).unwrap().unwrap();
-        assert_eq!((found.file, found.sha256.as_str(), found.version.as_str()), (MAC_NAME, OURS, "9.0.0"));
-        assert_eq!(found.sources, [Source::Host(Host::Forge)]);
-        // No line, or the sums of another release than the one agreed on: nothing, and never the zip.
-        assert!(of(&Table::new().with(&at(Host::Forge), sums(AGREED, None).as_bytes()), &[Host::Forge]).unwrap().is_none());
-        assert!(of(&Table::new().with(&at(Host::Forge), sums(OURS, Some(OURS)).as_bytes()), &[Host::Forge]).unwrap().is_none());
-        assert!(of(&Table::new(), &[Host::Forge]).unwrap().is_none());
-        // Both answer: they have to say the same.
-        let both = |other: Option<&str>| Table::new().with(&at(Host::Forge), sums(AGREED, Some(OURS)).as_bytes()).with(&at(Host::GitHub), sums(AGREED, other).as_bytes());
-        assert!(of(&both(Some(OURS)), &Host::BOTH).unwrap().is_some());
-        assert!(of(&both(None), &Host::BOTH).unwrap().is_none());
-        assert_eq!(of(&both(Some(AGREED)), &Host::BOTH).unwrap_err().downcast_ref::<NoRelease>(), Some(&NoRelease::FilesDiffer));
+        let has = |hosts: &Table| has_one(hosts, &offer(&Host::BOTH), &|_| {});
+        let (with, without) = (sums(&[ASSET_NAME, MAC_NAME]), sums(&[ASSET_NAME]));
+        assert!(has(&Table::new().with(&at(Host::Forge), &with)));
+        assert!(has(&Table::new().with(&at(Host::Forge), &without).with(&at(Host::GitHub), &with)), "one of them is enough");
+        assert!(!has(&Table::new().with(&at(Host::Forge), &without).with(&at(Host::GitHub), &without)));
+        // It comes from another place of the address book, whose page nobody asks: the zip will say.
+        assert!(has_one(&Table::new(), &offer(&[]), &|_| {}));
     }
 
     #[test]
-    fn the_image_is_in_the_forges_packages_and_nothing_else_of_them_is_opened() {
-        let image = Host::Forge.file("9.0.0", MAC_NAME);
-        assert!(image.contains("/api/packages/") && image.ends_with("/generic/mandy-mac/9.0.0/Mandy.dmg"), "{image}");
-        assert_eq!(Host::of(&image), Some(Host::Forge));
-        for other in [image.replace("mandy-mac", "other"), image.replace("9.0.0", "../9.0.0"), image.replace("9.0.0", "latest"), image.replace(MAC_NAME, "Mandy.pkg"), format!("{image}/more"), image.replace("https", "http")] {
-            assert_eq!(Host::of(&other), None, "{other}");
+    fn the_installer_lies_beside_the_zip_and_the_zip_says_what_it_is() {
+        for host in Host::BOTH {
+            let installer = host.file("9.0.0", MAC_NAME);
+            assert_eq!(installer, host.file("9.0.0", ASSET_NAME).replace(ASSET_NAME, "Mandy.pkg"));
+            assert_eq!(Host::of(&installer), Some(host));
         }
+        assert_eq!(Host::of(&Host::Forge.file("9.0.0", "Mandy.dmg")), None);
+        let sum = "ef".repeat(32);
+        let own = beside(&offer(&Host::BOTH), MAC_NAME, sum.clone());
+        assert_eq!((own.file, &own.sha256, own.sources.len()), (MAC_NAME, &sum, 2));
+        let zip = |entry: &str, line: String| {
+            let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+            zip.start_file(entry, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(line.as_bytes()).unwrap();
+            let mut file = zip.finish().unwrap();
+            file.rewind().unwrap();
+            file
+        };
+        assert_eq!(sum_in(zip(SUM_ENTRY, format!("{sum}  {MAC_NAME}\n"))).unwrap(), Some(sum.clone()));
+        assert_eq!(sum_in(zip(SUM_ENTRY, format!("{sum}  {ASSET_NAME}\n"))).unwrap(), None);
+        assert_eq!(sum_in(zip("leonida.exe", "x".into())).unwrap(), None, "a release before");
     }
 
     #[test]
@@ -250,12 +241,16 @@ mod tests {
         app
     }
 
+    /// An installer of what is in `folder`, as tools/macos/make-pkg.sh makes one.
     #[cfg(target_os = "macos")]
-    fn image_of(folder: &Path, to: &Path) -> PathBuf {
-        let image = to.join(MAC_NAME);
-        let _ = fs::remove_file(&image);
-        assert!(quiet("/usr/bin/hdiutil").args(["create", "-quiet", "-fs", "HFS+", "-volname", "Mandy", "-srcfolder"]).arg(folder).arg(&image).status().unwrap().success());
-        image
+    fn installer_of(folder: &Path, to: &Path) -> PathBuf {
+        let (parts, installer) = (tempfile::tempdir().unwrap(), to.join(MAC_NAME));
+        let _ = fs::remove_file(&installer);
+        let part = parts.path().join("Mandy.pkg");
+        let packed = quiet("/usr/bin/pkgbuild").args(["--identifier", "app.mandy.test.pkg", "--version", "1", "--install-location", "/Applications", "--root"]).arg(folder).arg(&part).status();
+        assert!(packed.unwrap().success());
+        assert!(quiet("/usr/bin/productbuild").arg("--package").arg(&part).arg(&installer).status().unwrap().success());
+        installer
     }
 
     #[cfg(target_os = "macos")]
@@ -282,20 +277,19 @@ mod tests {
         let changed = of("changed", "2.0.0", &good);
         fs::write(changed.join(APP).join("Contents/Resources/version"), "other").unwrap();
         for (folder, why) in wrong.iter().map(|(folder, why)| (folder, *why)).chain([(&changed, "not as it was signed")]) {
-            let error = format!("{:#}", put(&image_of(folder, made.path()), &installed, "2.0.0").unwrap_err());
+            let error = format!("{:#}", put(&installer_of(folder, made.path()), &installed, "2.0.0").unwrap_err());
             assert!(error.contains(why), "{why}: {error}");
             assert_eq!((there(), left()), ("1.0.0".into(), vec![]), "{why}");
         }
-        fs::write(made.path().join("no.dmg"), "no image").unwrap();
-        assert!(put(&made.path().join("no.dmg"), &installed, "2.0.0").is_err());
+        fs::write(made.path().join("no.pkg"), "no installer").unwrap();
+        assert!(put(&made.path().join("no.pkg"), &installed, "2.0.0").is_err());
         // The right one does, and the next start takes the old one away.
-        put(&image_of(&of("good", "2.0.0", &good), made.path()), &installed, "2.0.0").unwrap();
+        put(&installer_of(&of("good", "2.0.0", &good), made.path()), &installed, "2.0.0").unwrap();
         assert_eq!(there(), "2.0.0");
         assert!(quiet("/usr/bin/codesign").args(["--verify", "--strict"]).arg(&installed).status().unwrap().success());
         assert!(matches!(&left()[..], [old] if old.starts_with(OLD)), "{:?}", left());
         clean_up(&installed);
         assert_eq!((there(), left()), ("2.0.0".into(), vec![]));
-        assert!(!fs::read_dir("/Volumes").unwrap().flatten().any(|entry| entry.file_name() == "Mandy 1"), "no image stays open");
     }
 
     #[cfg(target_os = "macos")]
