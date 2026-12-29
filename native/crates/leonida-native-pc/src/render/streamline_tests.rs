@@ -13,7 +13,7 @@ pub(in super::super) fn unlock(file: &Path) -> Result<(), String> {
     super::unlock(file).inspect(|()| UNLOCKED.store(true, Relaxed))
 }
 
-const PLAIN: Start = Start { wish: Wish::Auto, nvidia: true, card: Arch::Blackwell, wine: false, generates: true, upscaled: true, warp: false, unlocked: false, unfinished: false };
+const PLAIN: Start = Start { wish: Wish::Auto, nvidia: true, card: Arch::Blackwell, wine: false, dlss: true, generates: true, upscaled: true, warp: false, unlocked: false, unfinished: false, preload: false };
 
 #[test]
 fn the_row_says_who() {
@@ -67,12 +67,16 @@ fn by_itself_it_is_streamline_on_cards_that_have_it() {
         Start { wine: true, ..PLAIN },
         Start { warp: true, ..PLAIN },
         Start { unfinished: true, ..PLAIN },
+        Start { dlss: false, ..PLAIN },
         Start { generates: false, ..PLAIN },
         Start { upscaled: false, ..PLAIN },
         Start { wish: Wish::Own, ..PLAIN },
     ] {
         assert!(stays_out(&start).is_some(), "{start:?}");
     }
+    // `LEONIDA_SL_PRELOAD=1` loads it even where frame generation is off at the start, but not under Wine by itself.
+    assert_eq!(stays_out(&Start { generates: false, preload: true, ..PLAIN }), None);
+    assert!(stays_out(&Start { generates: false, preload: true, wine: true, ..PLAIN }).is_some());
 }
 
 /// In a window of another shape, with Frame Warp on, an RTX 30 lost its generated pictures for the rest of the run.
@@ -87,13 +91,20 @@ fn bars_with_frame_warp_go_to_ours_only_where_ours_makes_pictures() {
 fn an_older_card_has_it_with_mfg_unlocker() {
     let older = Start { card: Arch::AmpereTuring, unlocked: true, ..PLAIN };
     // There is no other way to DLSS's pictures on it, so what else speaks for ours does not.
-    for start in [older, Start { wine: true, ..older }, Start { warp: true, ..older }, Start { wish: Wish::Streamline, ..older }] {
+    for start in [
+        older,
+        Start { wine: true, ..older },
+        Start { warp: true, ..older },
+        Start { wish: Wish::Streamline, ..older },
+        // Frame generation off at the start: loaded all the same, so that F1 turns it on live.
+        Start { generates: false, ..older },
+    ] {
         assert_eq!(stays_out(&start), None, "{start:?}");
     }
     for start in [
         Start { unlocked: false, ..older },
         Start { wish: Wish::Own, ..older },
-        Start { generates: false, ..older },
+        Start { dlss: false, ..older },
         Start { upscaled: false, ..older },
         Start { unfinished: true, ..older },
     ] {
@@ -123,11 +134,13 @@ fn chosen_by_name_it_is_tried_wherever_it_could_be() {
         Start { card: Arch::Ada, ..named },
         Start { card: Arch::AmpereTuring, ..named },
         Start { warp: true, wine: true, ..named },
+        // Frame generation off at the start: loaded all the same, so that F1 turns it on live.
+        Start { generates: false, ..named },
     ] {
         assert_eq!(stays_out(&start), None, "{start:?}");
     }
     assert!(stays_out(&Start { nvidia: false, ..named }).is_some());
-    assert!(stays_out(&Start { generates: false, ..named }).is_some());
+    assert!(stays_out(&Start { dlss: false, generates: false, ..named }).is_some());
     assert!(stays_out(&Start { upscaled: false, ..named }).is_some());
     // It ended the last start: not again and again.
     assert!(stays_out(&Start { unfinished: true, ..named }).is_some_and(|why| why.contains("Pick Streamline again")));

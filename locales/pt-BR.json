@@ -429,8 +429,6 @@
         "look.start.fixed": "Definido pelo ambiente ou pela linha de comando: não é alterado aqui.",
         "look.start.fog_filter.about": "Uniformiza o padrão que se repete na neblina e na fumaça onde a luz delas se move. Em «Não», você vê a imagem do jogo.",
         "look.start.fog_filter.label": "Neblina e fumaça mais suaves",
-        "look.start.fps_line.about": "Uma pequena linha sobre o jogo com os quadros por segundo. O motor nativo ainda não a desenha.",
-        "look.start.fps_line.label": "Linha de quadros por segundo",
         "look.start.gas_rise_ms.about": "Quanto tempo uma tecla segurada leva para chegar ao máximo, no carro ou no barco. Um toque curto fica leve. Precisa da direção pelo teclado.",
         "look.start.gas_rise_ms.label": "Acelerador progressivo no teclado",
         "look.start.graphics_preset.about": "Mais quadros por segundo, imagem menos nítida: o upscaling mais rápido e texturas mais leves. Em «Não», suas configurações voltam.",

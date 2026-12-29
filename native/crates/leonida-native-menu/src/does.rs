@@ -158,11 +158,6 @@ const OF_STARTS: &[(&str, Does, As)] = &[
     ("ds_edge_right_fn", Does::Pad(Pad::Extra("paddle_r2")), As::Same),
 ];
 
-/// The start options this engine has nothing for.
-#[cfg(test)]
-// (`fps_line` has a row in `rows.rs`, but nothing there draws the line yet.)
-pub(crate) const NOTHING_AT_THE_START: &[&str] = &["fps_line"];
-
 /// What comes of an option (by its key).
 pub fn of_option(key: &str) -> Does {
     match OPTIONS.iter().find(|(of, _)| *of == key) {
@@ -484,13 +479,11 @@ mod tests {
             }
         }
         for start in STARTS {
-            let nothing = NOTHING_AT_THE_START.contains(&start.key);
-            assert_eq!(nothing, matches!(of_start(start.key).0, Does::Nothing), "{}", start.key);
+            assert!(!matches!(of_start(start.key).0, Does::Nothing), "{}", start.key);
         }
         assert!(NOTHING.iter().all(|(key, why)| SETTINGS.iter().any(|d| d.key == *key) && !why.is_empty()));
         assert!(OPTIONS.iter().all(|(key, _)| SETTINGS.iter().any(|d| d.key == *key)));
         assert!(OF_STARTS.iter().all(|(key, ..)| STARTS.iter().any(|s| s.key == *key)));
-        assert!(NOTHING_AT_THE_START.iter().all(|key| STARTS.iter().any(|s| s.key == *key)));
     }
 
     /// What cannot be had here is a known few: a new value of the usual engine's is looked at before it is offered or hidden.

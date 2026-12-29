@@ -277,12 +277,16 @@ pub(crate) fn makes() -> bool {
     to_a_frame() > 0
 }
 
+/// Whether the settings' generator is DLSS, or left open (DLSS where it can).
+pub(super) fn dlss_chosen() -> bool {
+    chosen(WHO.load(Relaxed), [true, false, false, false], false) == Generator::Dlss
+}
+
 /// How many Streamline is to make to each frame, where it is the one who does ([`super::streamline`]).
 pub(super) fn asked_of_streamline() -> u32 {
     let count = ASKED.load(Relaxed);
     // (Whether DLSS's own library is there besides does not count: Streamline has its own.)
-    let who = chosen(WHO.load(Relaxed), [true, false, false, false], false);
-    if who != Generator::Dlss || GAVE_UP[0].get().is_some() { 0 } else { count }
+    if !dlss_chosen() || GAVE_UP[0].get().is_some() { 0 } else { count }
 }
 
 /// `number`: whom the settings name.

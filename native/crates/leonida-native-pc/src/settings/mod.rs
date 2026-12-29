@@ -10,6 +10,7 @@
 //!
 //! The file is the player's: a key is only ever replaced in its line, when the player changes it here. An environment variable that says the same
 //! wins over it.
+mod by_room;
 mod controller;
 mod file;
 mod shape;
@@ -632,7 +633,7 @@ pub(crate) fn shown() -> Vec<Shown> {
         usual: match o.def.key {
             "scaling_mode" => crate::scale::unsaid(o.def.choices.iter().map(|c| c.text)).unwrap_or_default().to_owned(),
             "sync_interval" => crate::render::refresh::unsaid().to_string(),
-            _ => o.def.target.layer_default().map(str::to_owned).or_else(|| o.own.map(|v| o.text(v))).unwrap_or_default(),
+            _ => o.def.target.layer_default().map(str::to_owned).or_else(|| o.own.map(|v| o.text(by_room::number(o.def.key, v).unwrap_or(v)))).unwrap_or_default(),
         },
         pick: o.pick,
         fixed: o.env.map(|v| (o.text(v), o.def.env.unwrap_or_default())),
@@ -874,6 +875,11 @@ fn by_upscaler(key: &str, own: f64, ours_upscales: bool, output: Option<(u32, u3
     level_bias(key, own, ours_upscales).or_else(|| flares(key, own, ours_upscales, output.map(|(_, lines)| lines)))
 }
 
+/// What the engine gets in the place of its own where the player chose nothing: by who upscales, or by the card's free memory.
+fn of_itself(key: &str, own: f64, ours_upscales: bool, output: Option<(u32, u32)>) -> Option<f64> {
+    by_upscaler(key, own, ours_upscales, output).or_else(|| by_room::number(key, own))
+}
+
 /// The engine is about to make these settings current: the player's go in. What there is to say, the first time.
 ///
 /// # Safety
@@ -893,7 +899,7 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
         for o in &mut s.opts {
             let Some(was) = block.has(o.def.target) else { continue };
             let own = *o.own.get_or_insert(was);
-            let now = o.for_engine(upscaled).or_else(|| at_distance(o.def.key, own, scale?)).or_else(|| by_upscaler(o.def.key, own, ours_upscales, output));
+            let now = o.for_engine(upscaled).or_else(|| at_distance(o.def.key, own, scale?)).or_else(|| of_itself(o.def.key, own, ours_upscales, output));
             if now.is_none() && o.value().is_some() {
                 ours.push(format!("{} stays {} ({} is only for the engine's own upscaler)", o.def.key, o.text(was), o.text(o.value().unwrap_or_default())));
             }
@@ -932,8 +938,7 @@ unsafe fn otherwise(s: &State, block: Block) -> String {
     for o in s.opts.iter().filter(|o| !o.def.at_launch() && !s.changed.contains(&o.def.key)) {
         // SAFETY: by contract; the places of the fields are the table's.
         let (Some(own), Some(is)) = (o.own, unsafe { block.has(o.def.target) }) else { continue };
-        let of_upscaler = || by_upscaler(o.def.key, own, ours_upscales, s.output);
-        let meant = o.for_engine(upscaled).or_else(|| at_distance(o.def.key, own, scale?)).or_else(of_upscaler).unwrap_or(own);
+        let meant = o.for_engine(upscaled).or_else(|| at_distance(o.def.key, own, scale?)).or_else(|| of_itself(o.def.key, own, ours_upscales, s.output)).unwrap_or(own);
         if (is - meant).abs() > 1e-3 {
             found.push(format!("{} = {} (F1 has {})", o.def.key, o.text(is), o.text(meant)));
         }
@@ -1110,7 +1115,7 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
     for o in &s.opts {
         let key = o.def.key;
         let Some(own) = o.own.filter(|_| changed.contains(&key) || (farther && BY_DISTANCE.contains(&key))) else { continue };
-        let v = o.for_engine(upscaled).or_else(|| at_distance(key, own, scale?)).or_else(|| by_upscaler(key, own, ours_upscales, s.output)).unwrap_or(own);
+        let v = o.for_engine(upscaled).or_else(|| at_distance(key, own, scale?)).or_else(|| of_itself(key, own, ours_upscales, s.output)).unwrap_or(own);
         // SAFETY: by contract.
         unsafe { block.takes(o.def.target, v) };
         if key == "object_detail_distance" {
@@ -1140,6 +1145,7 @@ extern "system" fn asked(manager: usize) -> u64 {
             }
         }
     }
+    by_room::keep_up();
     if CHANGED.load(Acquire)
         && crate::render::pictures_given_up() < GIVEN_UP
         && settled(

@@ -61,7 +61,7 @@ describe('the choice of the engine on PLAY', () => {
     expect(screen.queryByTestId('native-gone')).toBeNull()
   })
 
-  test('is the usual engine first; the native one asks, with what it lacks, its cost and where the saves are', async () => {
+  test('is the usual engine first; the native one asks, with how far it is, its cost and where the saves are', async () => {
     const user = userEvent.setup()
     await start('native-offered')
     const choice = await screen.findByTestId('engine-choice')
@@ -70,7 +70,7 @@ describe('the choice of the engine on PLAY', () => {
     expect(screen.queryByTestId('native-left-out')).toBeNull()
     await user.click(native)
     const box = await screen.findByRole('dialog')
-    expect(box).toHaveTextContent('multiplayer is brand new')
+    expect(box).toHaveTextContent('It is still experimental')
     expect(box).toHaveTextContent('11 GB free')
     expect(box).toHaveTextContent('C:\\Example\\Data\\7952987A\\saves-before-native')
     expect(stores.engine.native).toBe(false)
@@ -86,7 +86,7 @@ describe('the choice of the engine on PLAY', () => {
     expect(screen.getByTestId('native-badge')).toHaveTextContent('Native (experimental)')
     expect(document.querySelector('button.play')).toHaveClass('native')
     expect(native).toBeChecked()
-    expect(choice).toHaveTextContent('multiplayer is brand new')
+    expect(choice).toHaveTextContent('better with every version')
   })
 })
 

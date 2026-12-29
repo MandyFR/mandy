@@ -557,6 +557,19 @@ What a handle shows for the first time goes before what makes another one finer 
 a list of their own in front. Nothing overtakes what it builds on. The threads that read do the same: while urgent reads come, one of them is kept free
 of those that only may be wanted (`system/reads.rs`). `LEONIDA_NATIVE_FILES_AHEAD=0`: all in the order it came.
 
+**How many become finer in a frame** goes by the card's free memory (`settings/by_room.rs`). The engine's own number is five, for the console. Looked at every
+frame, it is 8 on a card of 8 GB while less than 75 % of what Windows gives is in use, 10 on one of 12 GB below 86 % and 20 on one of 16 GB below 78 %,
+both of what Windows gives less a 32nd; a step is taken again four points lower. The engine's own comes back as soon as memory is short, less than 1.5 GiB of up to
+10 GiB is free or less than 1 GiB of more, and on a card of 12 GB and more of which Windows gives 10 GiB or less. What the player chose stands.
+`LEONIDA_TEX_UPGRADES_BY_ROOM=0`: always the engine's own number.
+
+**Their bytes in one frame** are bounded, on every card (`Pace` in `files_card.rs`): of what makes a texture finer that is shown already 48 MiB go in a frame, one
+texture at least, and the rest waits for the next frame, with what builds on it. A frame that lasts longer than 250 ms counts as several. First views always go, and so does what
+somebody waits for. The log's line of the files' textures counts the frames that left something to the next. `LEONIDA_NATIVE_FINER_PACED=0`: all of them
+go as they come. Nothing is held while somebody needs room to lay rows out in, for what is held has the buffers, nor while more than 256 MiB wait. A
+texture that becomes finer by a new handle is not among these: it counts as a first view. On an RTX 4070 Laptop with 8 GB, at 220 km/h through the city
+(1440p, DLSS Quality), neither made a difference that can be told from chance: 36.6 and 35.5 frames a second without, 35.8 and 35.4 with both.
+
 What takes long is done outside the books' lock, which every thread that writes a view needs: textures and records are let go of, buffers made, and what the
 processor reads is laid out there. The buffers a rush needed go back one by one, once each has rested for 30 seconds (`LEONIDA_NATIVE_ROWS_GO=0`: only when
 nobody has laid out rows for a while, which in play is never).
@@ -1323,12 +1336,12 @@ start on. It is settled once, before the card is opened, because Streamline has 
   `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll` and `nvngx_dlssg.dll` are there, Streamline's five signed. They are looked for where `LEONIDA_NATIVE_STREAMLINE_DIR`
   says or in `streamline` beside `leonida.exe`, then where DLSS's libraries are (`nvidia_files.rs`). Else ours. Ours too with the RTX 40's unlocker on (Streamline
   stays at 2x with it), with Frame Warp on, and under Wine.
-* `streamline`: tried on any NVIDIA card. `an earlier port`: ours, and nothing of Streamline is loaded.
+* `streamline`: tried on any NVIDIA card, and loaded at the start even if frame generation is off then (DLSS-G off until asked for), so F1 turns it on live. `an earlier port`: ours, and nothing of Streamline is loaded.
 * An RTX 20 or 30 has it only with MFG Unlocker: the launcher's option, which names that mod's file (`LEONIDA_MFG_UNLOCKER`: its path, or `1` for
   `mfg/MFGUnlocker.dll` beside `leonida.exe`). It is loaded before Streamline and works through that alone, so automatic is Streamline then, with Frame Warp and
-  under Wine too. It asks NVIDIA's `nvcuda.dll` which card this is. Under Linux that is GE-Proton's, which the launcher has it set up; without it nothing is loaded.
+  under Wine too; loaded at the start even if frame generation is off then, DLSS-G off until F1 asks for it, so F1 turns frame generation on live. It asks NVIDIA's `nvcuda.dll` which card this is. Under Linux that is GE-Proton's, which the launcher has it set up; without it nothing is loaded.
   Under Wine the window's buffers then keep the size they were made with, and the picture is fitted into them: made anew, they faulted an RTX 3060 (Xid 31).
-* Turned on in F1 after a start without it, frame generation is ours until the next start. On an RTX 20 or 30 with MFG Unlocker there is no own path for DLSS: it waits for DLSS at the next start and the menu says so, rather than using FSR in its place.
+* Turned on in F1 after a start where Streamline was not loaded, frame generation is ours until the next start. On an RTX 20 or 30 with MFG Unlocker there is no own path for DLSS: it then waits for DLSS at the next start instead of using FSR in its place, and the menu says so. `LEONIDA_SL_PRELOAD=1` loads Streamline at the start on an RTX 40 or 50 whose backend is automatic. Where Streamline was loaded at the start (named, with MFG Unlocker on an RTX 20 or 30, or preloaded), F1 turns it on and off live.
 
 The queue for graphics is then the one behind Streamline's, and the window has four buffers, made by its factory. Before each present it is told the frame's
 constants (camera, jitter, scale of the movements) and given depth, movements and the picture without interface and panels, if there are any over it. Reflex and its
@@ -1492,6 +1505,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_PRELOAD=<n>` | so many likely pipelines come from disk while the game loads (by itself: as the PC's memory allows); `0`: only those drawn with here and the usual ones |
 | `LEONIDA_NATIVE_PIPELINES_IN_PLAY=<n>` | so many threads at the most make pipelines ahead in play (2); `0`: as many as while it loads |
 | `LEONIDA_NATIVE_FILES_AHEAD=0` | first views of textures and urgent reads do not go before finer levels and reads that may wait |
+| `LEONIDA_TEX_UPGRADES_BY_ROOM=0` | the engine makes as many textures finer in a frame as it does by itself, five; without this 8 at the most on a card of 8 GB, 10 on one of 12 and 20 from 16 GB on, while there is room (`settings/by_room.rs`). A number chosen in F1 stands above both |
+| `LEONIDA_NATIVE_FINER_PACED=0` | finer levels of textures go to the card as they come; without this 48 MiB of them a frame, and the rest with the next (`render/files_card.rs`) |
 | `LEONIDA_NATIVE_ROWS_GO=0` | buffers a rush of textures needed stay as long as any texture comes |
 | `LEONIDA_NATIVE_BARRIERS_SETTLE=0` | several changes of a texture in front of one command are given to the card one by one |
 | `LEONIDA_NATIVE_SOONER_CURVES=0` | the engine's own function runs, as it did, not ours with the same outcome (`engine/sooner.rs`, `leonida-sooner`): how long the engine's curves (roads, paths) are and where on them something is or is nearest, worked out by eight pieces at once |

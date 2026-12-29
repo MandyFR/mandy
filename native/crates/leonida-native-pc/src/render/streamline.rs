@@ -73,6 +73,8 @@ struct Start {
     nvidia: bool,
     card: Arch,
     wine: bool,
+    /// The generator the settings name is DLSS, or left open (DLSS where it can).
+    dlss: bool,
     /// Pictures of DLSS's are asked for, and of an upscaler that says what they are made of.
     generates: bool,
     upscaled: bool,
@@ -81,6 +83,8 @@ struct Start {
     unlocked: bool,
     /// The last starts with it did not come to their first pictures.
     unfinished: bool,
+    /// `LEONIDA_SL_PRELOAD=1`: loaded at the start even where frame generation is off then.
+    preload: bool,
 }
 
 /// Why ours makes the pictures, before Streamline's files are looked at; none: they decide.
@@ -88,11 +92,15 @@ fn stays_out(s: &Start) -> Option<&'static str> {
     let without = s.card == Arch::AmpereTuring;
     // (With MFG Unlocker, which works through Streamline alone, there is no other way to choose from.)
     let auto = s.wish == Wish::Auto && !(without && s.unlocked);
+    // Loaded even where frame generation is off at the start, so that F1 can turn it on live: chosen by name, with the
+    // MFG Unlocker of an RTX 20 or 30 (DLSS has no path of its own there), or with `LEONIDA_SL_PRELOAD=1`.
+    let loads_early = s.wish == Wish::Streamline || (without && s.unlocked) || s.preload;
     [
         (s.wish == Wish::Own, "it was chosen"),
         (!s.nvidia, "Streamline's frame generation is for NVIDIA's cards"),
-        (!s.generates, "DLSS frame generation was off at the start, and Streamline has to be there from the start on"),
+        (!s.dlss, "another generator than DLSS is chosen"),
         (!s.upscaled, "the upscaler was off at the start, and Streamline has to be there from the start on"),
+        (!s.generates && !loads_early, "DLSS frame generation was off at the start, and Streamline has to be there from the start on"),
         (auto && s.wine, "Streamline is not tried by itself under Wine"),
         (auto && without, "DLSS frame generation needs an RTX 40 or 50, or MFG Unlocker"),
         (auto && s.card == Arch::Other, "this card is not known to have DLSS frame generation"),
@@ -595,13 +603,15 @@ pub(super) fn before_device(card: &DXGI_ADAPTER_DESC1, name: &str) {
         nvidia: card.VendorId == NVIDIA,
         card: kind,
         wine: crate::panels::on_wine(),
+        dlss: generate::dlss_chosen(),
         generates: generate::asked_of_streamline() > 0,
         upscaled: super::upscaler::may_be_ours() && !crate::settings::upscaler_kept(),
         warp: super::warp::meant(),
         unfinished: held(&TRIES).as_ref().is_some_and(|t| t.1.too_many()),
+        preload: std::env::var("LEONIDA_SL_PRELOAD").is_ok_and(|v| v.trim() == "1"),
     };
     NAMED.store(start.wish == Wish::Streamline, Relaxed);
-    // (The next start would load it: this one left it out only because frame generation was off at the start.)
+    // (If it was left out only because frame generation was off at the start, the next start would load it.)
     NEXT_START.store(
         older && unlocker.is_some() && !start.generates && stays_out(&Start { generates: true, ..start }).is_none(),
         Relaxed,

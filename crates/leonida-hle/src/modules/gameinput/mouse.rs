@@ -2371,8 +2371,8 @@ const CLASSIC_PRESET: &[(&str, &str)] = &[
     // on the mouse's side buttons, and classic PC flight keys (pilot seat only).
     ("left_stick_drag", "MOUSE4"),
     ("right_stick_drag", "R, MOUSE5"),
-    // W/S work the throttle, A/D the rudder. IJKL mirror the numpad pitch and roll
-    // so the throttle and stick can be held together on any keyboard.
+    // The two clicks work the throttle, as the game's prompt says; W/S lower and raise the nose, A/D roll,
+    // Q/E work the rudder. The numpad has all of it too.
     ("flight_throttle_up", "MOUSE1, NUMADD"),
     ("flight_throttle_down", "MOUSE2, NUMSUBTRACT"),
     ("flight_yaw_left", "Q, NUM7"),

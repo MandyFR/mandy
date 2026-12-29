@@ -99,6 +99,13 @@ const MANY: usize = 256;
 /// So many lists are on their way at most; what comes meanwhile goes into the next one together. (Some drivers are through with no more than about 200
 /// lists a second, however little is in them: with one for each texture thousands wait there, and textures come many seconds late.)
 const FLYING: usize = 3;
+/// Bytes of rows the card gets in one frame for textures that are shown already and become finer: however many of them the engine asks for in a frame
+/// (`settings/by_room.rs`), they do not all come in one ([`Pace`]).
+const FINER_A_FRAME: u64 = 48 << 20;
+/// So much may wait for its turn. With more nothing is held until it is less: rows are ordinary memory.
+const HELD_MOST: u64 = 256 << 20;
+/// When none begins for so long, as while the game loads, the next frame is taken to have begun.
+const FRAME_MOST: Duration = Duration::from_millis(250);
 /// Where the card wants a level's rows to begin.
 const PLACEMENT: u64 = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
 const PITCH: u32 = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
@@ -840,6 +847,22 @@ impl Jobs {
     }
 }
 
+/// Takes those out of the line that `goes` says, from its front on. All others stay, in their order.
+fn taken(jobs: &mut VecDeque<Job>, goes: Vec<bool>) -> Vec<Job> {
+    let (mut list, mut left) = (Vec::new(), 0);
+    for go in goes {
+        let j = jobs.pop_front().expect("one of those just seen");
+        if go {
+            list.push(j);
+        } else {
+            left += 1;
+            jobs.push_back(j);
+        }
+    }
+    jobs.rotate_right(left);
+    list
+}
+
 struct Event(HANDLE);
 // SAFETY: an event's handle, which any thread may use.
 unsafe impl Send for Event {}
@@ -866,6 +889,8 @@ pub(super) struct Counts {
     lists: AtomicU64,
     /// Lists that went before finer levels which had been asked for earlier.
     ahead: AtomicU64,
+    /// Frames that left finer levels to the next ([`Pace`]).
+    paced: AtomicU64,
     /// Lists that ended before a texture which builds on one of theirs ([`Card::barriers`]).
     cut: AtomicU64,
     uploaded: AtomicU64,
@@ -887,6 +912,22 @@ pub(super) struct Counts {
     memory_waits: AtomicU64,
     memory_waited: AtomicU64,
     memory_waited_most: AtomicU64,
+}
+
+/// One more in a number, for as long as this is there.
+struct Counted<'a>(&'a AtomicU32);
+
+impl<'a> Counted<'a> {
+    fn new(number: &'a AtomicU32) -> Self {
+        number.fetch_add(1, Relaxed);
+        Self(number)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
 }
 
 /// See the module.
@@ -944,6 +985,12 @@ pub(super) struct Card {
     barriers: bool,
     /// How many stand still for a texture just now.
     waited: AtomicU32,
+    /// How many frames began.
+    frames: AtomicU64,
+    /// A frame has so many bytes for finer levels ([`Pace`]; `LEONIDA_NATIVE_FINER_PACED=0`: as many as come).
+    paces: bool,
+    /// How many stand still for room for rows ([`Card::room`]).
+    crowded: AtomicU32,
     /// Set when there is something to do; set when the card has come so far.
     woken: [Event; 2],
     adapter: Option<IDXGIAdapter3>,
@@ -1025,6 +1072,9 @@ impl Card {
                 barriers: super::card::copy_barriers(),
                 widen: Mutex::default(),
                 waited: AtomicU32::new(0),
+                frames: AtomicU64::new(0),
+                paces: super::stays_on("LEONIDA_NATIVE_FINER_PACED"),
+                crowded: AtomicU32::new(0),
                 woken: [Event::new()?, Event::new()?],
                 adapter,
                 failures: Mutex::default(),
@@ -1504,7 +1554,7 @@ impl Card {
         if bytes > CHUNK / 2 {
             return Ok((self.chunk(bytes, Kind::Copies)?, 0));
         }
-        let mut waited = false;
+        let mut waited = None;
         let mut widening = None;
         loop {
             {
@@ -1543,9 +1593,11 @@ impl Card {
                 }
             }
             widening = None;
-            if !waited {
+            if waited.is_none() {
                 self.counts.waits.fetch_add(1, Relaxed);
-                waited = true;
+                // (What is held for the next frame has its rows in these buffers, and that frame may wait for the texture this room is for: it goes now.)
+                waited = Some(Counted::new(&self.crowded));
+                self.wake();
             }
             std::thread::sleep(Duration::from_micros(300));
         }
@@ -1862,17 +1914,18 @@ impl Card {
 
     /// Somebody begins to stand still for a texture, until what this returns is gone.
     pub(super) fn waits(&self) -> impl Drop + '_ {
-        struct Waits<'a>(&'a AtomicU32);
-        impl Drop for Waits<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Relaxed);
-            }
-        }
-        self.waited.fetch_add(1, Relaxed);
-        Waits(&self.waited)
+        Counted::new(&self.waited)
     }
 
-    /// Jobs for one list. (Those somebody stands still for have one of their own: it is short.)
+    /// A frame begins: it has bytes for finer levels again ([`Pace`]), and whatever waits for them goes.
+    pub(super) fn begins(&self) {
+        self.frames.fetch_add(1, Relaxed);
+        // (Whoever has the jobs now may have looked with the frame before in mind.)
+        if self.paces && self.jobs.try_lock().map_or(true, |jobs| !jobs.rest.is_empty()) {
+            self.wake();
+        }
+    }
+
     /// Jobs for a list that goes before the next one: textures nobody sees yet. In the lists with finer levels asked for earlier they would be shown only
     /// when the card has copied all of those. None: nothing is gained by it. (`LEONIDA_NATIVE_FILES_AHEAD=0`: there are no such lists.)
     ///
@@ -1907,31 +1960,42 @@ impl Card {
         if !gains {
             return Vec::new();
         }
-        let (mut list, mut left) = (Vec::new(), 0);
-        for go in goes {
-            let j = jobs.pop_front().expect("one of those just seen");
-            if go {
-                list.push(j);
-            } else {
-                left += 1;
-                jobs.push_back(j);
-            }
-        }
-        jobs.rotate_right(left);
         self.counts.ahead.fetch_add(1, Relaxed);
-        list
+        taken(jobs, goes)
     }
 
-    /// Jobs for the next list, in their order. Without barriers it ends before one that takes levels from a texture the list fills itself: what a list handed
-    /// in before has written is there. (One that [`Card::ahead`] chose has no such job.)
-    fn next(&self) -> Vec<Job> {
+    /// Jobs for the next list, in their order. (Those somebody stands still for have one of their own: it is short.) Without barriers it ends before one that
+    /// takes levels from a texture the list fills itself: what a list handed in before has written is there. (One that [`Card::ahead`] chose has no such job.)
+    ///
+    /// What makes a texture finer waits when `pace` has no more bytes for this frame, and with it what was asked for later for the same handle, or builds on
+    /// the texture that one fills. What somebody stands still for is not held, and nothing is while somebody stands still for room for rows
+    /// or more than [`HELD_MOST`] waits.
+    fn next(&self, pace: &mut Pace) -> Vec<Job> {
         let mut jobs = lock(&self.jobs);
         let Jobs { first, rest } = &mut *jobs;
+        // (Large levels have their rows in buffers of their own, which nothing else counts.)
+        let holds = self.paces && first.is_empty() && self.crowded.load(Relaxed) == 0 && rest.iter().map(Job::bytes).sum::<u64>() <= HELD_MOST;
         let jobs = if first.is_empty() { rest } else { first };
-        let (mut n, mut bytes) = (0, 0);
+        pace.turn(self.frames.load(Relaxed), Instant::now());
+        let (mut many, mut bytes) = (0, 0);
         let mut filled = HashSet::new();
-        while n < jobs.len().min(MANY) && bytes < AT_ONCE {
-            let job = &jobs[n];
+        let (mut waiting, mut unfilled) = (HashSet::new(), HashSet::new());
+        let mut goes = Vec::new();
+        for job in jobs.iter().take(16 * MANY) {
+            if many >= MANY || bytes >= AT_ONCE {
+                break;
+            }
+            let behind = !waiting.is_empty()
+                && (waiting.contains(&job.handle)
+                    || unfilled.contains(&Arc::as_ptr(&job.into))
+                    || job.kept.as_ref().is_some_and(|(old, _)| unfilled.contains(&Arc::as_ptr(old))));
+            let finer = if job.kept.is_some() { job.bytes() } else { 0 };
+            if behind || holds && pace.is_over(finer) {
+                waiting.insert(job.handle);
+                unfilled.insert(Arc::as_ptr(&job.into));
+                goes.push(false);
+                continue;
+            }
             if !self.barriers {
                 if job.kept.as_ref().is_some_and(|(old, _)| filled.contains(&Arc::as_ptr(old))) {
                     self.counts.cut.fetch_add(1, Relaxed);
@@ -1941,10 +2005,15 @@ impl Card {
                     filled.insert(Arc::as_ptr(&job.into));
                 }
             }
+            pace.spent += finer;
             bytes += job.bytes();
-            n += 1;
+            many += 1;
+            goes.push(true);
         }
-        jobs.drain(..n).collect()
+        if !waiting.is_empty() && !std::mem::replace(&mut pace.held, true) {
+            self.counts.paced.fetch_add(1, Relaxed);
+        }
+        taken(jobs, goes)
     }
 
     /// Sends a closed list, and says which value the fence has when it is done. `ready`: what it names has its memory when [`Self::resident`] has come so
@@ -2044,7 +2113,7 @@ impl Card {
         let (snapshot_bytes, snapshot_used) = self.snapshot_stats();
         let cut = if self.barriers { String::new() } else { format!(", {} cut short for want of a barrier", n(&c.cut)) };
         format!(
-            "{} textures there with {} MiB in {heaps} heaps and {small} small ones ({} MiB, {} free); {} made in {:.0} ms ({} failed, {} were one let go before; {rest} rest with {} MiB); {} lists ({} of them before finer levels{cut}) copied {} MiB in {} parts and {} \
+            "{} textures there with {} MiB in {heaps} heaps and {small} small ones ({} MiB, {} free); {} made in {:.0} ms ({} failed, {} were one let go before; {rest} rest with {} MiB); {} lists ({} of them before finer levels{cut}; {} frames left finer levels to the next) copied {} MiB in {} parts and {} \
              from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {} MiB of heaps beside the card, {} MiB moved out by Windows; \
              GPU-visible snapshots {} MiB ({} MiB used); {} heaps made in {:.1} ms, the longest since the last line {:.1}; {} lists waited for a heap's memory, {:.1} ms, the longest since the last line {:.1}",
             n(&c.alive),
@@ -2058,6 +2127,7 @@ impl Card {
             rest_bytes >> 20,
             n(&c.lists),
             n(&c.ahead),
+            n(&c.paced),
             n(&c.uploaded) >> 20,
             n(&c.parts),
             n(&c.parts_kept),
@@ -2245,9 +2315,37 @@ fn fill_captures(card: &Card, list: &ID3D12GraphicsCommandList7, captures: &[(Ca
     }
 }
 
+/// How many of a frame's bytes for finer levels are spent ([`FINER_A_FRAME`]).
+///
+/// After a GPL-3.0-or-later port. There whoever stands still for a texture names its handle, so that nothing of it is held; here [`Card::first`] has put
+/// what he waits for before the rest already.
+#[derive(Default)]
+struct Pace {
+    frame: u64,
+    since: Option<Instant>,
+    spent: u64,
+    /// This frame left something for the next.
+    held: bool,
+}
+
+impl Pace {
+    /// Everything may be spent again once another frame began, or none did for a while.
+    fn turn(&mut self, frame: u64, now: Instant) {
+        if self.frame != frame || self.since.is_none_or(|t| now.duration_since(t) >= FRAME_MOST) {
+            *self = Pace { frame, since: Some(now), spent: 0, held: false };
+        }
+    }
+
+    /// Whether so many bytes for a finer level are more than the frame has left. (One goes in every frame, however large it is.)
+    fn is_over(&self, finer: u64) -> bool {
+        finer > 0 && self.spent > 0 && self.spent + finer > FINER_A_FRAME
+    }
+}
+
 /// The thread that sends textures to the card and says when they are there.
 #[derive(Default)]
 pub(super) struct Worker {
+    pace: Pace,
     flights: VecDeque<Flight>,
     idle: Vec<Recorded>,
     tidied: Option<Instant>,
@@ -2315,7 +2413,7 @@ impl Worker {
             let mut jobs = if self.went_ahead || hurried { Vec::new() } else { card.ahead() };
             self.went_ahead = !jobs.is_empty();
             if jobs.is_empty() {
-                jobs = card.next();
+                jobs = card.next(&mut self.pace);
             }
             if jobs.is_empty() {
                 break;
@@ -3616,7 +3714,7 @@ mod tests {
                 assert!(list.iter().map(Job::bytes).sum::<u64>() < AT_ONCE + (13 << 20));
                 order.extend(list.iter().map(of));
                 assert!(lock(&card.jobs).rest.iter().map(of).is_sorted(), "seed {seed}");
-                order.extend(card.next().iter().map(of));
+                order.extend(card.next(&mut Pace::default()).iter().map(of));
                 assert!(lock(&card.jobs).rest.iter().map(of).is_sorted(), "seed {seed}");
             }
             let mut place = vec![usize::MAX; sent.len()];
@@ -3633,6 +3731,136 @@ mod tests {
         }
         assert!(lists > 50, "{lists} lists");
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// The first levels of twenty textures of 4096x4096 in BC7: what the engine may ask for in one frame with its number at 20.
+    #[test]
+    fn a_frame_has_so_many_bytes_for_finer_levels() {
+        let (now, mut pace, mut sent) = (Instant::now(), Pace::default(), Vec::new());
+        let mut left = 20;
+        while left > 0 {
+            pace.turn(sent.len() as u64 + 1, now);
+            let before = left;
+            while left > 0 && !pace.is_over(16 << 20) {
+                pace.spent += 16 << 20;
+                left -= 1;
+            }
+            sent.push((before - left) * 16);
+        }
+        assert_eq!(sent, [48, 48, 48, 48, 48, 48, 32]);
+        // One that is larger than all a frame has goes first or waits.
+        pace.turn(100, now);
+        assert!(!pace.is_over(85 << 20));
+        pace.spent += 1 << 20;
+        assert!(pace.is_over(85 << 20) && !pace.is_over(0));
+        // The same frame has no more; another one does, and so does a while without one.
+        pace.turn(100, now + FRAME_MOST / 2);
+        assert!(pace.is_over(48 << 20));
+        pace.turn(100, now + FRAME_MOST);
+        assert!(!pace.is_over(48 << 20));
+        pace.spent = FINER_A_FRAME;
+        pace.turn(101, now + FRAME_MOST);
+        assert!(!pace.is_over(48 << 20));
+    }
+
+    /// Every buffer has rows of something held for the next frame: whoever needs room gets it all the same, without that frame.
+    #[test]
+    fn what_is_held_gives_its_rows_back_to_whoever_needs_room() {
+        let Some(gpu) = Gpu::get() else { return };
+        let key = described(3, 64, 64, 1, 1, 28);
+        let layout = tiles::layout(&key).unwrap();
+        let mut card = Card::new(&gpu.device).unwrap();
+        Arc::get_mut(&mut card).unwrap().paces = true;
+        let old = Tex::new(&card, &key, &layout, 0);
+        for handle in 0..CHUNKS as u64 {
+            let halves = [card.room(CHUNK / 2, true).unwrap().0, card.room(CHUNK / 2, true).unwrap().0];
+            let uploads = halves.map(|chunk| Upload { chunk, parts: Vec::new(), bytes: CHUNK / 2, blocks: Vec::new() }).into();
+            card.send(Job { handle, into: Tex::new(&card, &key, &layout, 0), uploads, kept: Some((old.clone(), Vec::new())), since: Instant::now() });
+        }
+        assert_eq!(lock(&card.room).all.len(), CHUNKS);
+        let mut pace = Pace::default();
+        // (What went is still with the card.)
+        let went: Vec<_> = std::iter::from_fn(|| Some(card.next(&mut pace)).filter(|l| !l.is_empty())).flatten().collect();
+        assert_eq!(went.len() as u64, FINER_A_FRAME / CHUNK);
+        let there = AtomicBool::new(false);
+        let in_time = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _room = card.room(1 << 20, true).unwrap();
+                there.store(true, Relaxed);
+            });
+            let mut goes_on = |begins: bool| {
+                let until = Instant::now() + Duration::from_millis(150);
+                while !there.load(Relaxed) && Instant::now() < until {
+                    if begins {
+                        card.begins();
+                    }
+                    drop(card.next(&mut pace));
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                there.load(Relaxed)
+            };
+            // (In less than the time after which a frame is taken to have begun. Else it is let go, for the test to end.)
+            let in_time = goes_on(false);
+            while !goes_on(true) {}
+            in_time
+        });
+        assert!(in_time);
+        assert_eq!(card.crowded.load(Relaxed), 0);
+    }
+
+    /// What waits for the next frame's bytes holds what builds on it, and nothing else.
+    #[test]
+    fn finer_levels_wait_for_the_next_frame_and_first_views_do_not() {
+        let Some(gpu) = Gpu::get() else { return };
+        let key = described(3, 64, 64, 1, 1, 28);
+        let layout = tiles::layout(&key).unwrap();
+        for on in [true, false] {
+            let mut card = Card::new(&gpu.device).unwrap();
+            Arc::get_mut(&mut card).unwrap().paces = on;
+            let chunk = card.room(16, true).unwrap().0;
+            let tex = || Tex::new(&card, &key, &layout, 0);
+            let send = |handle, into: &Arc<Tex>, old: Option<&Arc<Tex>>, mib: u64| {
+                let uploads = if mib == 0 { Vec::new() } else { vec![Upload { chunk: chunk.clone(), parts: Vec::new(), bytes: mib << 20, blocks: Vec::new() }] };
+                card.send(Job { handle, into: into.clone(), uploads, kept: old.map(|old| (old.clone(), Vec::new())), since: Instant::now() });
+            };
+            let mut pace = Pace::default();
+            let mut frame = || {
+                let lists = std::iter::from_fn(|| Some(card.next(&mut pace)).filter(|l| !l.is_empty()));
+                lists.flatten().map(|j| j.handle).collect::<Vec<_>>()
+            };
+            let (old, held) = (tex(), tex());
+            send(1, &tex(), Some(&old), 40);
+            send(2, &held, Some(&old), 10);
+            // A first view, one of the held handle's, one that shows the held texture, a finer one made of it, and one there are bytes for.
+            send(3, &tex(), None, 30);
+            send(2, &tex(), None, 1);
+            send(4, &held, None, 0);
+            send(5, &tex(), Some(&held), 1);
+            send(6, &tex(), Some(&old), 8);
+            if !on {
+                assert_eq!(frame(), [1, 2, 3, 2, 4, 5, 6]);
+                continue;
+            }
+            assert_eq!(frame(), [1, 3, 6]);
+            assert_eq!(frame(), [0u64; 0], "the same frame has no more");
+            assert_eq!(card.counts.paced.load(Relaxed), 1);
+            card.begins();
+            assert_eq!(frame(), [2, 2, 4, 5]);
+            // Nothing is held of what somebody stands still for.
+            card.begins();
+            for handle in 11..=14 {
+                send(handle, &tex(), Some(&old), 40);
+            }
+            assert_eq!(frame(), [11]);
+            assert!(card.first(|h| h == 13));
+            assert_eq!(frame(), [13]);
+            for handle in [12, 14] {
+                assert_eq!(frame(), [0u64; 0]);
+                card.begins();
+                assert_eq!(frame(), [handle]);
+            }
+            assert!(lock(&card.jobs).none());
+        }
     }
 
     /// A card whose lists are watched, with barriers in them or not.
@@ -3861,7 +4089,7 @@ mod tests {
             }
             let mut at = 0;
             while !lock(&card.jobs).none() {
-                let list = card.next();
+                let list = card.next(&mut Pace::default());
                 let mine = &want[at..at + list.len()];
                 assert!(!mine.is_empty() && list.iter().zip(mine).all(|(j, w)| j.handle == w.0), "seed {seed}: in turn");
                 let builds = |(n, w): (usize, &(u64, Option<*const Tex>, Option<*const Tex>, u64))| w.2.is_some() && want[at..at + n].iter().any(|f| f.1 == w.2);

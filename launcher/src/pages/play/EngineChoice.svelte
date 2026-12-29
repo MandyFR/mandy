@@ -4,7 +4,7 @@
   import { NATIVE, USUAL } from '../../lib/state/engine.svelte'
   import Segmented from '../../lib/ui/Segmented.svelte'
 
-  /** Over PLAY: which engine it starts. With the native one, what is missing (what its first start costs stands in the line below, `StatusLine`). */
+  /** Over PLAY: which engine it starts. With the native one, how far it is (what its first start costs stands in the line below, `StatusLine`). */
   const { engine } = useStores()
 
   const options = $derived([

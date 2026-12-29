@@ -590,6 +590,9 @@ enum CopySend {
 /// lists go to the compute queue, or are waited for, they are sent before
 /// it ([`Host::flush_ahead`]).
 /// Adapted from a GPL-3.0 port (see docs/credits.md), which left the second.
+///
+/// With `leads` a list of the submission's uploads into buffers goes with them
+/// ([`upload_prelude`], which says what holds for it).
 #[derive(Default)]
 struct Ahead {
     /// Lists are held for the submission's own call.
@@ -597,6 +600,11 @@ struct Ahead {
     lists: Vec<Option<ID3D12CommandList>>,
     /// The mip handles whose uploads the held lists make.
     handles: Vec<u64>,
+    /// The submission's uploads into buffers go ahead of its lists too, else
+    /// to the copy queue ([`Host::uploads_lead`]).
+    leads: bool,
+    /// The held lists have some of them.
+    uploads: bool,
 }
 
 /// With `LEONIDA_SENDS_WITH_LISTS`, since the last line: the calls spared,
@@ -623,8 +631,10 @@ impl Ahead {
         held
     }
 
-    /// The held lists are on the graphics queue, `spared` calls less.
+    /// The held lists are on the graphics queue, `spared` calls less (the
+    /// one of the uploads into buffers is no texture's: not counted).
     fn on_the_queue(&mut self, spared: u64) {
+        let spared = spared.saturating_sub(u64::from(std::mem::take(&mut self.uploads)));
         if !self.handles.is_empty() {
             crate::mips::all_sent(self.handles.drain(..));
         }
@@ -865,6 +875,7 @@ impl Spans {
 
 mod cardstand;
 mod copy_stream;
+mod upload_prelude;
 mod card_results;
 pub(crate) mod removal;
 pub(crate) mod sendprep;
@@ -1974,7 +1985,7 @@ mod graphics_queue_calls_tests {
     /// is made.
     #[test]
     fn held_uploads_go_in_front_and_the_groups_ends_with_them() {
-        let mut ahead = super::Ahead { held: true, lists: vec![None, None], handles: Vec::new() };
+        let mut ahead = super::Ahead { held: true, lists: vec![None, None], ..Default::default() };
         ahead.mips_sent([7, 9].into_iter());
         assert_eq!(ahead.handles, [7, 9], "not told yet");
         let (mut lists, mut ends) = (vec![None; 3], vec![1, 2]);
@@ -10022,7 +10033,9 @@ impl Host {
     /// Unified path (`LEONIDA_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies into a single
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
-    fn small_and_heap_send(&self, number: u64) {
+    /// With `ahead` leading they go ahead of the lists in the submission's
+    /// own call instead ([`Host::uploads_ahead`]).
+    fn small_and_heap_send(&self, number: u64, ahead: &mut Ahead) {
         let _zone = leonida_tracy::zone!("small_and_heap_send");
         let take = copy_take(CopySend::Late, false);
         let pieces = if take.pieces { crate::pieces::take() } else { Vec::new() };
@@ -10043,7 +10056,7 @@ impl Host {
         } else {
             None
         };
-        self.copy_queue_batch(number, pieces, up, heap);
+        self.copy_queue_batch(number, pieces, up, heap, ahead);
         if owned.is_empty() {
             return;
         }
@@ -10082,7 +10095,7 @@ impl Host {
         if pieces.is_empty() && heap.is_none() {
             return;
         }
-        self.copy_queue_batch(number, pieces, Vec::new(), heap);
+        self.copy_queue_batch(number, pieces, Vec::new(), heap, &mut Ahead::default());
         // The copy queue's fence behind them now, not at the end of the
         // preparation: a host queue's wait for it ([`Host::behind_copies`])
         // is then often found already met on the CPU.
@@ -10097,12 +10110,17 @@ impl Host {
     /// `number` has finished. The tile mappings of the pieces' buffers and
     /// of the alias pool's reserved copies go to the graphics queue first,
     /// and the copy queue behind them ([`Host::copies_behind_tiles`]).
+    ///
+    /// With `ahead` leading, the copies a graphics list can make are held for
+    /// the submission's own call instead ([`Host::uploads_ahead`]), behind
+    /// those mappings on the same queue; the others go to the copy queue.
     fn copy_queue_batch(
         &self,
         number: u64,
         pieces: Vec<CopyUp>,
         up: Vec<crate::shadow::OwnedSend>,
         heap: Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
+        ahead: &mut Ahead,
     ) {
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
@@ -10111,12 +10129,8 @@ impl Host {
             // mappings on the graphics queue, then the copy queue behind
             // them (and the pieces' mappings) before any copy into them.
             crate::poolheap::send(self);
-            let pool = crate::poolheap::copies_wait_due();
             if !pieces.is_empty() {
                 crate::sparse::send(self);
-            }
-            if !pieces.is_empty() || pool {
-                self.copies_behind_tiles();
             }
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
             for c in &pieces {
@@ -10151,7 +10165,21 @@ impl Host {
                     });
                 }
             }
-            self.copy_send_refs(number, &copies);
+            if ahead.leads {
+                let (up, others) = upload_prelude::cut(copies, |to| self.upload_list_takes(to));
+                copies = others;
+                if !self.uploads_ahead(number, &up, ahead) {
+                    copies.extend(up);
+                }
+            }
+            // (With none for the copy queue its wait for the pool's mappings
+            // stays due.)
+            if !copies.is_empty() {
+                if crate::poolheap::copies_wait_due() || !pieces.is_empty() {
+                    self.copies_behind_tiles();
+                }
+                self.copy_send_refs(number, &copies);
+            }
             drop(copies);
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
@@ -10489,6 +10517,8 @@ impl Host {
         if count == 0 {
             return;
         }
+        // These copies may write bytes a submission's own call wrote.
+        self.copies_behind_uploads();
         let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
             runs.emit(k, info, opt, |i, len| {
                 let c = &copies[i];
@@ -10745,7 +10775,7 @@ impl Host {
             // SAFETY: closed lists on our queue.
             self.with_queue(crate::queues::GRAPHICS, |q| unsafe {
                 crate::pagein::gate(q);
-                // buswrite: reads no host copy written in place (texture uploads)
+                // buswrite: reads no host copy written in place (upload memory into textures and into copies a send is queued for)
                 q.ExecuteCommandLists(&ahead.lists)
             });
         });
@@ -13527,11 +13557,18 @@ impl Host {
         // and the queues").
         crate::poolheap::send(self);
         let mut ahead = Ahead { held: crate::perf_flags::sends_with_lists(), ..Ahead::default() };
+        // (Lists on the compute queue would go behind the graphics queue's
+        // work for them: their uploads keep the copy queue, as do those of a
+        // submission waited for.)
+        ahead.leads = late && queue == crate::queues::GRAPHICS && self.uploads_lead(ahead.held);
         self.object_send(this_submission, &mut submitted, &mut ahead);
         // The copies queued before this submission began, to the copy queue
         // now (`LEONIDA_COPY_EARLY`, off by default): its lists still go
-        // behind them where they are sent ([`Host::behind_copies`]).
-        self.copy_early(this_submission);
+        // behind them where they are sent ([`Host::behind_copies`]). Not where
+        // they go in its own call, which they cannot start before.
+        if !ahead.leads {
+            self.copy_early(this_submission);
+        }
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -13863,7 +13900,7 @@ impl Host {
         // in-place writes that replace them.
         let sends_began = std::time::Instant::now();
         if crate::perf_flags::opt_copy_batch() {
-            self.small_and_heap_send(this_submission);
+            self.small_and_heap_send(this_submission, &mut ahead);
         } else {
             if crate::shadow::owned_sends_waiting() {
                 self.small_send(this_submission);
@@ -13906,6 +13943,11 @@ impl Host {
         crate::poolheap::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
+        // Copies between host copies may read the uploads held for the
+        // submission's own call: those go first.
+        if CARD_COPIES.with(|c| !c.borrow().is_empty()) {
+            self.flush_uploads(&mut submitted, &mut ahead);
+        }
         let card = self.card_before(runs, &back, flown, writer);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
@@ -14008,6 +14050,9 @@ impl Host {
                     // The signal of the sends went before them: a compute
                     // submission goes behind the first behind them.
                     self.sends_at.store(*marks.first().unwrap_or(last), Ordering::Release);
+                    if ahead.uploads {
+                        upload_prelude::sent(*marks.first().unwrap_or(last));
+                    }
                     ahead.on_the_queue(held as u64);
                 }
                 sent
@@ -18615,6 +18660,7 @@ impl Meter {
             crate::submitzones::stats::line(line_frames);
             crate::shadow::written_pages_line(line_frames);
             sends_spared_line(line_frames);
+            upload_prelude::line(line_frames);
             crate::draw::byte_views_line(line_frames);
             crate::draw::stagedmemo::line(line_frames);
             crate::draw::transient::line(line_frames);
