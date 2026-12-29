@@ -927,7 +927,10 @@ impl Decoder {
         let mut b = Bits {
             data,
             pos: 0,
-            end: bits,
+            // Past the data there are only zeros to read. A count beyond it
+            // would never let a stereo tile header overread, and its loop
+            // takes no subframe on zero bits, so it would spin for good.
+            end: bits.min(data.len().saturating_mul(8)),
         };
         let len = b.read(LENGTH_BITS) as usize;
         let result = self.frame(&mut b, len);
@@ -1532,6 +1535,22 @@ mod tests {
         fn below(&mut self, n: u64) -> usize {
             (self.next() % n) as usize
         }
+
+        /// `len` bytes of even noise, or of mostly zeros (`density` 1) or
+        /// mostly ones (2), which take other paths through a frame.
+        fn bytes(&mut self, len: usize, density: usize) -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    let r = self.next();
+                    let (a, b, c) = (r as u8, (r >> 8) as u8, (r >> 16) as u8);
+                    match density {
+                        0 => a,
+                        1 => a & b & c,
+                        _ => a | b | c,
+                    }
+                })
+                .collect()
+        }
     }
 
     /// A frame of a built stream: where it starts, its bits, and where
@@ -1854,6 +1873,35 @@ mod tests {
                 out,
                 vec![0; (5 * FRAME_SAMPLES + FRAME_SAMPLES / 2) * channels]
             );
+        }
+    }
+
+    /// Bit counts past the end of a frame's data, up to `usize::MAX`: the
+    /// decoding ends, with a frame of samples. A stereo tile header that ran
+    /// out of data used to loop on the zeros past it for good (found by
+    /// this test).
+    #[test]
+    fn noise_frames_with_bit_counts_past_the_data() {
+        let mut noise = Rng(0xd1b5_4a32_d192_ed03);
+        for channels in [1, 2] {
+            let mut decoder = Decoder::new(channels, 48_000);
+            let mut pcm = Vec::new();
+            for round in 0..48 {
+                let len = [0, 1, 2, 3, 5, 8, 40, 300][round % 8];
+                let data = noise.bytes(len, [0, 0, 1, 2][round / 8 % 4]);
+                let bits = match round % 3 {
+                    0 => data.len() * 8 + 1 + noise.below(1 << 16),
+                    1 => usize::MAX / 2 + noise.below(1 << 20),
+                    _ => usize::MAX,
+                };
+                pcm.clear();
+                let _ = decoder.decode(&data, bits, &mut pcm);
+                assert_eq!(
+                    pcm.len(),
+                    FRAME_SAMPLES * channels,
+                    "{channels} channels, round {round}"
+                );
+            }
         }
     }
 
