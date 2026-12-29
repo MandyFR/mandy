@@ -4797,6 +4797,19 @@ pub(crate) mod tests {
     /// Also held by the tests elsewhere that set the settings menu open.
     pub(crate) static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    /// A hand moves the mouse this far before the next poll.
+    pub(crate) fn push(dx: i32, dy: i32) {
+        RAW_DX.store(dx, Ordering::Relaxed);
+        RAW_DY.store(dy, Ordering::Relaxed);
+    }
+
+    /// The hand left the mouse a while ago: nothing of how fast it went is left.
+    pub(crate) fn rest() {
+        push(0, 0);
+        let mut filter = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
+        *filter = LookFilter { vx: 0.0, vy: 0.0, last: None, last_motion: None };
+    }
+
     #[test]
     fn a_wheel_turn_is_whole_notches_and_never_lost() {
         assert_eq!(wheel_notches(0), 0);
