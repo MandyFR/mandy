@@ -2,7 +2,8 @@
 //! the same sooner (`leonida-sooner`, which the native engine has too).
 //!
 //! Each group has a switch, on by default: `LEONIDA_SOONER_CURVES`,
-//! `_HIDDEN`, `_WAITS`, `_BALLS` and `_KEYS`. With `0` the title's own run. So they do
+//! `_HIDDEN`, `_WAITS`, `_BALLS`, `_KEYS`, `_STAGES`, `_MARKS`, `_BOXES`,
+//! `_SEEN`, `_LINES` and `_GRIDS`. With `0` the title's own run. So they do
 //! on a processor without AVX2, and where the code is another than the one
 //! ours were compared with. With `LEONIDA_OCCLUSION_STATS=1` the one that it
 //! times stays the title's.
@@ -17,9 +18,13 @@ pub unsafe fn install(base: usize) {
         !(timed && group.switch == "SOONER_HIDDEN")
             && switch::on_by_default(&format!("LEONIDA_{}", group.switch))
     };
-    let replace = |at, begins: &[u8; 5], ours| {
-        // SAFETY: by contract; the bytes are compared.
-        unsafe { leonida_loader::replace(at, begins, ours) }.map_err(|e| e.to_string())
+    // SAFETY: by contract; the bytes are compared.
+    let replace = |put, at, begins: &[u8; 5], ours| unsafe {
+        match put {
+            leonida_sooner::Put::Jump => leonida_loader::replace(at, begins, ours),
+            leonida_sooner::Put::Call => leonida_loader::call_site(at, begins, ours),
+        }
+        .map_err(|e| e.to_string())
     };
     // SAFETY: by contract.
     for (group, done) in unsafe { leonida_sooner::place(base, wanted, replace) } {
