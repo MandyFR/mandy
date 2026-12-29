@@ -384,6 +384,11 @@ pub fn fences_its_group(h: u64) -> bool {
 /// (Origin: docs/credits.md of the classic renderer.)
 const HALVES_MEET: &[(u64, &[usize])] = include!("by_hash/halves_meet.rs");
 
+/// Whether program `h` is one of [`HALVES_MEET`].
+pub fn halves_meet(h: u64) -> bool {
+    HALVES_MEET.iter().any(|e| e.0 == h)
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {

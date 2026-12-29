@@ -33,7 +33,8 @@ const PACK: &str = "render.pack";
 /// `CHANGED` of the pack's `lib.rs`, and only those are made anew where a pack of the number before is there ([`earlier`]).
 /// (2: the light grid, foliage and one answer for both halves of a pair, after Mandy 2.2.2.)
 /// (3: the light on the ground behind what moves away, the clean-up of the visibility heap, and Arc A cards.)
-/// (4: fifteen programs fence what one lane writes to the group's memory for the others.)
+/// (4: fifteen programs fence what one lane writes to the group's memory for the others; eleven, of the water and of the scenery far away, have a wait
+/// of the console's back.)
 const PACK_IS: u32 = 4;
 /// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here. `make-pack`
 /// reads the switches itself; a pack made with one off is another pack ([`without`]).
