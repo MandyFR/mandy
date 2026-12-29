@@ -1646,3 +1646,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/engine/small.rs` and `../apps/leonida/src/hooks.rs` (`coarser`)
 
 - That fewer levels mean the engine's choice for twice the distance is after Ravana (`1c8f71ee`, GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/engine/small.rs` (`cells`), `src/render/estimate.rs` (what reflections gather), `src/render/structures.rs` (the order of what is unpacked) and `../apps/leonida/src/cutscene_question.rs`
+
+- After Darner (`171b59a8`, `ee044498`, `19d01ee0`, `602a3fa7`, GPL-3.0-or-later); the cells' width was found by larp-more-better and Tequila.

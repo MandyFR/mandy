@@ -68,6 +68,7 @@ mod recommend;
 mod room;
 mod record_sets;
 mod run;
+mod cutscene_question;
 mod script_end;
 mod script_rate;
 mod shader;

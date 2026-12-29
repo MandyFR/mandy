@@ -50,7 +50,7 @@ export const definitions: Definition[] = [
   def('frame_pacer', SWITCH, { by: 'on', notNative: true }),
   def('upscaler', ['off', 'dlss', 'fsr', 'dittosr', 'xess'], { by: CARDS_OWN }),
   def('upscaler_mode', ['native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'], {
-    by: 'performance',
+    by: 'quality',
   }),
   def('upscaler_sharpening', ['off', '0.05', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1'], {
     by: 'off',
@@ -63,7 +63,7 @@ export const definitions: Definition[] = [
   def('color_cine', ['off', '0.25', '0.5', '0.75', '1'], { by: 'off' }),
   def('no_vignette', SWITCH, { by: 'off' }),
   def('no_letterbox', SWITCH, { by: 'off' }),
-  def('texture_sharpness', ['off', 'soft', 'full'], { by: 'soft', notNative: true }),
+  def('texture_sharpness', ['off', 'soft', 'full'], { by: 'full', notNative: true }),
   def('anisotropic_16', SWITCH, { by: 'on' }),
   def('frame_generation', ['off', '2x', '3x', '4x', '5x', '6x'], { by: 'off' }),
   def('frame_generator', ['dlss', 'fsr', 'mvfg', 'ditto', 'xefg'], { by: CARDS_OWN }),

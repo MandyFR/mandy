@@ -43,7 +43,7 @@ fn levers_where(s: &State, resets: bool, upscales: bool) -> Vec<Lever> {
             return None;
         }
         // (The upscaler's mode has no value of the title's: at its default it is the layer's, as `super::ours` asks for it.)
-        let runs = o.written().or(o.title).or((o.def.target == Target::UpscalerScale).then_some(0.5))?;
+        let runs = o.written().or(o.title).or((o.def.target == Target::UpscalerScale).then_some(leonida_gpu::dlss::DEFAULT_SCALE))?;
         Lever::of(key, o.wanted.map(|i| o.def.choices[i].text), runs)
     };
     tune::keys().filter_map(lever).collect()

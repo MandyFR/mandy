@@ -648,7 +648,7 @@ fn ours(target: Target, value: Option<f64>) {
             leonida_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => leonida_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
-        Target::UpscalerScale => leonida_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+        Target::UpscalerScale => leonida_gpu::dlss::ask_scale(value.unwrap_or(leonida_gpu::dlss::DEFAULT_SCALE)),
         Target::Sharpening => leonida_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::NeuralRendering => leonida_gpu::dlssnr::ask(value == Some(1.0)),
         Target::NeuralStrength(part) => leonida_gpu::dlssnr::ask_strength(
@@ -705,7 +705,7 @@ fn ours(target: Target, value: Option<f64>) {
             #[cfg(windows)]
             crate::quiet::quiet_behind(value == Some(1.0));
         }
-        Target::TextureSharpness => leonida_gpu::ask_texture_sharpness(value.unwrap_or(1.0) as u32),
+        Target::TextureSharpness => leonida_gpu::ask_texture_sharpness(value.unwrap_or(2.0) as u32),
         Target::Anisotropic16 => leonida_gpu::ask_aniso_16(value != Some(0.0)),
         // Off or on from the next sample of the menu's thread on (`leonida_menu::set_trainer`).
         Target::Trainer => leonida_menu::set_trainer(value == Some(1.0)),
