@@ -1003,6 +1003,7 @@ describe('applyMfgDefault', () => {
 
   test('turns the MFG Unlocker on once for an RTX 20/30, writes only the DLSS generator, and saves it', async () => {
     const { store, commands } = setup()
+    await store.loadValues()
     await store.applyMfgDefault(hardware('NVIDIA GeForce RTX 3090'))
     await store.flush()
     expect(store.config.launch.useMfgUnlocker).toBe(true)
@@ -1045,6 +1046,29 @@ describe('applyMfgDefault', () => {
     await store.flush()
     expect(store.values).toEqual({ frame_generator: 'dlss' })
     expect(commands.saveSettings).toHaveBeenCalledWith('C:/data', { frame_generator: 'dlss' })
+  })
+  test('waits for a second read that began meanwhile, and keeps the generator that one finds', async () => {
+    const reads = [deferred<Values>(), deferred<Values>()]
+    let asked = 0
+    const { store, commands } = setup({ loadSettings: () => reads[asked++]!.promise })
+    void store.loadValues()
+    const applying = store.applyMfgDefault(hardware('NVIDIA GeForce RTX 3090'))
+    void store.loadValues()
+    reads[0]!.resolve({ frame_generation: '3x', frame_generator: 'fsr' })
+    await Promise.resolve()
+    reads[1]!.resolve({ frame_generation: '3x', frame_generator: 'fsr' })
+    await applying
+    await store.flush()
+    expect(store.values).toEqual({ frame_generation: '3x', frame_generator: 'fsr' })
+    expect(commands.saveSettings).not.toHaveBeenCalled()
+  })
+  test('writes no generator over a file that could not be read', async () => {
+    const { store, commands } = setup({ loadSettings: () => Promise.reject(new Error('os error 32')) })
+    await store.loadValues()
+    await store.applyMfgDefault(hardware('NVIDIA GeForce RTX 3090'))
+    await store.flush()
+    expect(store.config.launch.useMfgUnlocker).toBe(true)
+    expect(commands.saveSettings).not.toHaveBeenCalled()
   })
   test('turns the option off on another card but leaves the game settings alone', async () => {
     const build = boot()

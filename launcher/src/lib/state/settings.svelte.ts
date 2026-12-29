@@ -100,6 +100,8 @@ export class SettingsStore {
   #loadRequest = 0
   /** The newest `loadValues` read (it never rejects). */
   #lastRead: Promise<void> = Promise.resolve()
+  /** Whether what `values` says is what the file has: a read has worked, and none failed since. */
+  #hasRead = false
   #findingGame = $state(false)
   /** `setPath` calls not finished (the check, then the save): `flush` waits for them. */
   #pathChanges: readonly Promise<string | null>[] = []
@@ -196,15 +198,22 @@ export class SettingsStore {
         const snapshot = await this.#commands.loadSettings(dataDir)
         if (request !== this.#loadRequest || this.#valueWrites > 0) return
         this.#loaded = snapshot
+        this.#hasRead = true
         this.#readError = null
         this.#followResolution()
       } catch (error) {
-        if (request === this.#loadRequest) this.#readError = messageOf(error)
+        if (request !== this.#loadRequest) return
+        this.#hasRead = false
+        this.#readError = messageOf(error)
       }
     })()
     this.#lastRead = read
-    let waited = read
-    await waited
+    await this.#readsEnd()
+  }
+
+  /** Every read is through, those that began while an earlier one was waited for too. */
+  async #readsEnd(): Promise<void> {
+    let waited: Promise<void> | undefined
     while (this.#lastRead !== waited) {
       waited = this.#lastRead
       await waited
@@ -697,15 +706,15 @@ export class SettingsStore {
   /**
    * Once per PC: the MFG Unlocker on for an RTX 20/30, off for another card (the player's own choice then stays).
    * On an RTX 20/30 it also writes the DLSS generator when the file names none, so that F1 goes to DLSS the first
-   * time frame generation is turned on; frame generation itself is never touched. The settings' first read is waited
-   * for, so a generator the file already names is kept.
+   * time frame generation is turned on; frame generation itself is never touched. The settings' reads are waited for,
+   * and nothing is written where the last one failed: a generator the file already names is kept.
    */
   async applyMfgDefault(hardware: Pick<Hardware, 'gpu' | 'vendor' | 'series'> | null | undefined): Promise<void> {
-    await this.#lastRead
+    await this.#readsEnd()
     const want = applyMfgDefault(hardware, this.#config.launch.useMfgUnlocker)
     if (want === null) return
     this.setLaunch('useMfgUnlocker', want)
-    if (want && settingValue(this.values, 'frame_generator') === 'default') {
+    if (want && this.#hasRead && settingValue(this.values, 'frame_generator') === 'default') {
       this.setValue('frame_generator', 'dlss')
     }
   }
