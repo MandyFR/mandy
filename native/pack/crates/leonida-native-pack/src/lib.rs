@@ -321,12 +321,37 @@ const SKIN: [u64; 5] = [0x0606_143b_82b9_8517, 0x3fda_1840_1a28_1695, 0x7146_7c3
 /// The first look back of the reflections in glass, where a group with little glass is read whole (the converter's own rules: `by_hash/code.rs`).
 const PANES: u64 = 0x3499_2f2b_65a7_89a5;
 
+/// The programs that run as whole console waves since number 5 of the pack, as the usual engine has had them (the converter's own rules:
+/// `by_hash/whole.rs`).
+const WHOLE_WAVES: [u64; 20] = [
+    0xf133_e35e_fed2_a48a,
+    0x20b7_8ee1_2ecd_b57d,
+    0xce79_e9eb_a7ae_0348,
+    0xfa0b_d10a_35bf_ef3c,
+    0x0e90_505e_ff27_4aa4,
+    0x41aa_4d3d_5109_4531,
+    0x0c02_8454_b585_43f0,
+    0x2809_db6c_31de_483d,
+    0x369c_be90_6ea7_2764,
+    0x5567_9a05_4764_9d0b,
+    0x5dc3_b259_8662_2949,
+    0x89d0_8e56_1897_d4e5,
+    0x9d1d_228b_02e5_6a96,
+    0xa64f_464c_720e_baed,
+    0xa929_1095_52ce_1e84,
+    0xbad0_1f53_f532_48e5,
+    0xe75a_b410_050a_e3e0,
+    0xfd46_5200_3220_8bed,
+    0xc9da_71da_40af_2e28,
+    0xdf3c_f10a_274e_26ca,
+];
+
 /// The programs the converter makes otherwise with each number of the pack, the oldest first (`PACK_IS` of `apps/game/src/play.rs`, where each number says
 /// why). A pack of an earlier number has all others as they are now, and the next one takes them from it ([`Before`]): so a number may stand here only if
 /// a whole pack was held against the one before it, and nothing else had changed. `|_| true` for one that changes them all, or where nobody looked.
 const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     (4, |h| emit::fences_its_group(h) || emit::halves_meet(h) || emit::draws_cables(h) || WAITS.contains(&h) || SKIN.contains(&h)),
-    (5, |h| emit::has_thirds(h) || h == PANES),
+    (5, |h| emit::has_thirds(h) || h == PANES || WHOLE_WAVES.contains(&h)),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
