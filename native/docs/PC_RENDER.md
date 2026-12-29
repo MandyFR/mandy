@@ -1080,7 +1080,7 @@ of the line of counts and the engine's light stays.
 
 `smooth.rs`, after another port's filters. Two of the engine's steps make a picture of a few rays a frame and lean on the frames before for the rest. Ours run
 right behind them, over what they wrote, in a list by itself (`Recorder::aside`). Whatever is not as it has to be (a texture that is not found, another
-size or format, a camera that is none) leaves the engine's picture as it is, and the log says once why. Both are off until the player asks (F1) and count
+size or format, a camera that is none) leaves the engine's picture as it is, and the log says once why. Both are off until the player asks, but for lone dots in the fog of RX 9000 cards, which go by themselves (F1) and count
 at once.
 
 * **Fog and smoke** (`smooth/fog.rs`, `fog_even.hlsl`). The engine traces one point in four of them in a frame. Where the light in them moves, new points
