@@ -28,10 +28,14 @@ static OTHERS: AtomicU64 = AtomicU64::new(0);
 /// Whether the counter has answered once, or never will.
 static KNOWN: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 
-/// What is the title's of a budget of `asked` bytes for the whole card: less what `others` hold, a quarter at the
-/// most, so that no other program leaves the title without enough to run.
+/// Of the budget others take one part in so many at the most ([`ours`]).
+const OTHERS_PART: u64 = 8;
+
+/// What is the title's of a budget of `asked` bytes for the whole card: less what `others` hold, an eighth at the most.
+/// With a quarter a budget of 8 GB left the title 6,144 MB, where a card of 8 GB lets it have some 7,300, and what does
+/// not fit comes off the textures alone.
 fn ours(asked: u64, others: u64) -> u64 {
-    asked - others.min(asked / 4)
+    asked - others.min(asked / OTHERS_PART)
 }
 
 /// What is the title's of a budget of `asked` bytes now (0: none asked for).
@@ -39,9 +43,20 @@ pub(super) fn of(asked: u64) -> u64 {
     ours(asked, OTHERS.load(Relaxed))
 }
 
+/// Tests: others hold so much.
+#[cfg(test)]
+pub(super) fn others_hold(bytes: u64) {
+    OTHERS.store(bytes, Relaxed);
+}
+
 /// The others' share to go by, from the one so far and what they hold now.
 fn step(was: u64, now: u64) -> u64 {
     if now.abs_diff(was) < STEP { was } else { now }
+}
+
+/// Whether the title's part of a budget of `asked` bytes is another one when others hold `now` and not `was`.
+fn moves(asked: u64, was: u64, now: u64) -> bool {
+    ours(asked, was) != ours(asked, now)
 }
 
 /// Reads the counter from now on. `wait`: until it has answered, for the start's choices go by it.
@@ -79,9 +94,9 @@ fn watch() {
         {
             let was = OTHERS.load(Relaxed);
             let now = step(was, all.saturating_sub(own));
-            if now != was {
-                OTHERS.store(now, Relaxed);
-                let asked = super::ASKED.load(Relaxed);
+            OTHERS.store(now, Relaxed);
+            let asked = super::ASKED.load(Relaxed);
+            if moves(asked, was, now) {
                 tracing::info!(
                     "card memory: other programs hold {} MB; of the {} MB asked for the whole card {} are the title's",
                     now >> 20,
@@ -145,11 +160,29 @@ mod tests {
     const MB: u64 = 1 << 20;
 
     #[test]
-    fn the_title_gets_what_others_leave_of_the_budget_and_three_quarters_at_the_least() {
+    fn the_title_gets_what_others_leave_of_the_budget_and_seven_eighths_at_the_least() {
         assert_eq!(ours(8192 * MB, 0), 8192 * MB);
         assert_eq!(ours(8192 * MB, 900 * MB), 7292 * MB);
-        assert_eq!(ours(4096 * MB, 3000 * MB), 3072 * MB);
+        assert_eq!([1024, 1025, 3800, 20_000].map(|others| ours(8192 * MB, others * MB) / MB), [7168; 4]);
+        assert_eq!(ours(4096 * MB, 3000 * MB), 3584 * MB);
         assert_eq!(ours(0, 900 * MB), 0, "none asked for stays none");
+    }
+
+    /// Once others hold more than comes off, what they do besides leaves the title's part as it is: nothing is said and
+    /// no budget taken again.
+    #[test]
+    fn what_others_do_past_their_eighth_moves_nothing() {
+        let moves = |was: u64, now: u64| moves(8192 * MB, was * MB, now * MB);
+        assert_eq!([moves(0, 900), moves(900, 1028), moves(3800, 1000), moves(900, 3800)], [true; 4]);
+        assert_eq!([moves(1024, 3800), moves(3800, 5000), moves(3800, 1024), moves(900, 900)], [false; 4]);
+    }
+
+    /// The size of card to behave as is the limit as it was named; what others hold comes off the title's part alone.
+    #[test]
+    fn the_limit_is_told_as_it_was_named_with_the_titles_part_of_it() {
+        let at = |limit: Option<u64>, others: u64| super::super::with_limit(limit.map(|mb| mb * MB), others * MB, super::super::limit);
+        assert_eq!([at(Some(8192), 3800), at(Some(8192), 900)], [[8192 * MB, 7168 * MB], [8192 * MB, 7292 * MB]]);
+        assert_eq!(at(None, 3800), [0, 0]);
     }
 
     #[test]

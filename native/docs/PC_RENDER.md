@@ -167,6 +167,12 @@ six frames after the last one went (frames that count, see below). It is card me
   what is done, but a context takes room in its page from the end downwards, and the card reads none of it before the segment is submitted: what was
   taken since the last segment's end goes along with this one's lists. Looked at as pages came back, 13.2 million pieces of 64 bytes in two runs: 1189 were another
   on the card, each in one of the two places where the engine writes 24 bytes for itself (what to let go of once the page comes back).
+  One thing is written behind the end of the segment it was taken in. A pass that draws meshlets takes three tables for them (88 KiB). When its context has had more
+  than half of the pages it may have, the engine closes the list in the middle of the pass (`+0x93250`) and goes on filling the same tables behind it (`+0x399a10`);
+  the card read there what an earlier frame had left, with a number that was right. So a thread's tables go along again, whole, at every segment's end while its
+  pass has them, and once more at the end behind that (`LEONIDA_NATIVE_RENDER_TABLES_AGAIN=0`: not). Read in the engine's code, not seen in the game: the line
+  "the engine's sizes" counts such lists, with Resizable BAR too, where they do no harm. A fourth block from the same function (`+0x5574d60`: 0x240 bytes, the
+  dispatches' numbers of groups) is not concerned: it is written and given back before the close.
 * **Crawling** (`crawl.rs`): on a few PCs the card reads what the processor wrote into its memory in place hundreds of times too slowly: half a frame a second,
   1.9 s of the card's time a frame, nearly all of it in programs that read buffers. By copies the same PC had 54 frames a second. Nothing the card, its
   driver or Windows says tells such a PC apart, and why it is so is not known. So where the frames looked at (`clock.rs`) take the card 180 ms or more, and it is not more than a tenth over its memory, a
@@ -1472,6 +1478,8 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_SHADER_BYTES_APART=0` | the programs for Intel's cards swap bytes by shifts and masks of the whole word; by itself each byte is taken alone, for Intel's compiler made a wrong swap of the other form on the B series |
 | `LEONIDA_NATIVE_SHADER_LDS_FENCE=0` | the programs for Intel's cards have no fence before each access to a group's memory; by itself they do where a console wave is one of the host's, for Intel's compiler moved reads ahead of writes (tiles of shadow lit or dark at random) |
 | `LEONIDA_NATIVE_SHADER_DWORD_COMPARES=0` | on AMD's cards 64-bit whole numbers are compared at once, which AMD's compiler gets wrong where both have a dword alike; by itself dword by dword |
+| `LEONIDA_NATIVE_SHADER_HEAP_INDICES_APART=0` | on AMD's cards the clean-up of the programs makes one of two equal places in the heap, whatever is opened there; by itself a view that differs between the lanes and one that does not keep a place each, for AMD's compiler crashed where a buffer's size and its bytes were asked for at one (`LEONIDA_HEAP_INDICES_APART` in the classic renderer) |
+| `LEONIDA_NATIVE_SHADER_SPLIT_JOINS=0` | on AMD's cards the whole wave takes a branch behind which a compute program goes on with a descriptor of either side; by itself each lane goes its own way and keeps its own descriptor, for AMD's compiler crashed on the other form, and RX 7000 and RX 9000 cards were lost on the way into the world (`LEONIDA_SPLIT_JOINS` in the classic renderer) |
 | `LEONIDA_NATIVE_SHADER_RAY_SOUND=0` | on AMD's cards a ray that comes from or goes to infinity, or goes nowhere, is traced like any other; by itself it is a miss and never reaches the card, for Radeon cards were lost at times where the title traces such rays |
 | `LEONIDA_NATIVE_SHADER_CABLES=0` | power cables are as the game has them: a thin one up to half again as wide as it is, with the pixels that are too many taken away by a noise of the frame, which is made for the game's own filter and which an upscaler makes a frayed rope of; by itself a cable of the main picture keeps all of its pixels (another pack, made at the next start) |
 | `LEONIDA_NATIVE_SHADER_LIGHT_APART=0` | on RX 6000 cards the light around says that its lanes have one place in the heap together; by itself that they differ, for a card was lost in it |
@@ -1512,6 +1520,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_RENDER_GPU_UPLOAD=0` | Windows is taken not to have heaps of the card's that the processor writes, to try those of NVIDIA's driver (`LEONIDA_NATIVE_CVV=1`), or copies in their place |
 | `LEONIDA_NATIVE_RENDER_FRAMES_ON_CARD=0` | by copies, the card reads the frames' data that the processor reads too over the bus, and not in its own memory (`mirror.rs`); the pages of the next line too |
 | `LEONIDA_NATIVE_RENDER_PAGES_ON_CARD=0` | by copies, the card reads the pages that contexts fill while they record over the bus, and not in its own memory (`filled.rs`) |
+| `LEONIDA_NATIVE_RENDER_TABLES_AGAIN=0` | by copies, the tables a pass goes on filling behind a list closed in its middle go to the card only as far as they were filled then, as before (`filled.rs`) |
 | `LEONIDA_NATIVE_VSYNC=1` | every present waits for the screen's refresh (as `sync_interval`) |
 | `LEONIDA_NATIVE_NO_TEARING=1` | presents are left to the desktop, which shows them with the refresh (the menu's VSync, `LEONIDA_VSYNC` of the usual engine); pictures of Streamline's frame generation wait for the refresh, where it says that they can |
 | `LEONIDA_FPS_PANEL=off`, `=small`, `=full` | what F3 shows from the start, whatever it was left at |

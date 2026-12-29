@@ -438,7 +438,10 @@ extern "system" fn before(first: usize, which: u32, second: usize, third: u64) {
                     c.object.ends(b);
                     get::<usize>(b + filled::PLACE)
                 };
-                c.filled.borrow_mut().ends(place).for_each(|(at, bytes)| s.r.space.page_filled(at, bytes));
+                // SAFETY: the engine's call, on the thread that records.
+                let (still, tables) = unsafe { filled::tables_again(filled::block_of_this_thread()) };
+                c.filled.borrow_mut().ends(place).chain(tables).for_each(|(at, bytes)| s.r.space.page_filled(at, bytes));
+                s.stock.tables(still);
             }
         });
     }

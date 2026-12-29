@@ -472,6 +472,24 @@ fn dword_compares() -> bool {
     radeon().is_some() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_DWORD_COMPARES").ok().as_deref()))
 }
 
+/// `LEONIDA_NATIVE_SHADER_SPLIT_JOINS` (on; `0` off, [`on_by_default`]): on an AMD card a descriptor joined where lanes that took a branch of their own
+/// meet again is each lane's own from the start (`lower.rs`, `Lower::split_join`), as the classic renderer has it. The whole wave does not take the
+/// branch instead: AMD's compiler crashed on that wider form, and RX 7000 and RX 9000 cards were lost on the way into the world. In
+/// [`crate::SWITCHES`]. (Origin: NOTICE.md.)
+fn joins_apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    radeon().is_some() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_SPLIT_JOINS").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_HEAP_INDICES_APART` (on; `0` off, [`on_by_default`]): on an AMD card the clean-up does not make one value of two equal places in
+/// the heap where a view opened at one differs between the lanes and one at the other does not (`bitcode/opt.rs`, `heap_places`). The lowering keeps
+/// them apart for a buffer's size and its bytes (`Lower::size_view_handle`), and AMD's compiler crashed over the two made one again. In
+/// [`crate::SWITCHES`]. (Origin: NOTICE.md.)
+fn heap_indices_apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    radeon().is_some() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_HEAP_INDICES_APART").ok().as_deref()))
+}
+
 /// `LEONIDA_NATIVE_SHADER_LIGHT_APART` (on; `0` off, [`on_by_default`]): on an RX 6000 card the light around, too, says of its places in the heap that
 /// they differ between the lanes (`shader.rs`, `LIGHT_AROUND`). In [`crate::SWITCHES`].
 fn light_apart() -> bool {

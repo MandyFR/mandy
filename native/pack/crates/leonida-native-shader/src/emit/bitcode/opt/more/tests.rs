@@ -2337,3 +2337,56 @@ fn places_in_a_heap_are_read_of_the_first_lane_and_bounded_behind_that() {
     // Places that differ between the lanes stay each lane's own.
     assert_eq!(first_lanes(true, true), (0, vec![]));
 }
+
+/// The places in the heap that the views of a compute program are opened at, after every pass, for each of `differ` (whether that view differs between
+/// the lanes); all of them bounded alike, each for itself, as the lowering does.
+fn places_of(differ: &[bool]) -> Vec<V> {
+    let mut s = Shader::new(false);
+    s.threads = Some([64, 1, 1]);
+    let b = s.entry;
+    let (i32t, void, res_ret) = (s.t.i32, s.t.void, s.t.res_ret);
+    let (undef, m1) = (s.m.undef(i32t), s.m.i8(1));
+    let (k0, k2, k4, last) = (s.m.i32(0), s.m.i32(2), s.m.i32(4), s.m.i32(999_999));
+    let (table, out) = (s.root_srv_handle(0), s.root_uav_handle(1));
+    let lane = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+    let row = s.m.bin(b, Bin::Shl, lane, k2);
+    let r = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[table, row, undef, m1, k4]);
+    let slot = s.m.extract(b, r, 0);
+    for (n, &differs) in differ.iter().enumerate() {
+        let place = s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+        let view = s.heap_handle(b, place, false, differs, (11, 0));
+        let r = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[view, k0, undef, m1, k4]);
+        let (got, at) = (s.m.extract(b, r, 0), s.m.i32(4 * n as u32));
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[out, at, undef, got, undef, undef, undef, m1, k4]);
+    }
+    s.m.terminate(b, Term::Ret);
+    s.m.optimise_for(ALL, false, true);
+    let place = |&i: &u32| match &s.m.insts[i as usize].op {
+        Op::Call(f, args) if s.m.funcs[*f as usize].name == "dx.op.createHandleFromHeap" => Some(args[1]),
+        _ => None,
+    };
+    s.m.blocks[b].body.iter().filter_map(place).collect()
+}
+
+/// A buffer's size and its bytes are asked for at two places on an AMD card, however equal they are; two views of one kind are one still.
+#[test]
+fn a_place_is_not_shared_by_a_view_that_differs_and_one_that_does_not_on_an_amd_card() {
+    use crate::emit::{Radeon, TEST_RADEON};
+    let on = |card, differ: &[bool]| {
+        TEST_RADEON.set(card);
+        let mut places = places_of(differ);
+        TEST_RADEON.set(None);
+        let views = places.len();
+        places.sort();
+        places.dedup();
+        (views, places.len())
+    };
+    for card in [Radeon::Rdna2, Radeon::Rdna3, Radeon::Later].map(Some) {
+        for differ in [[false, true], [true, false]] {
+            assert_eq!(on(card, &differ), (2, 2), "{card:?} {differ:?}");
+        }
+        assert_eq!(on(card, &[false, true, false, true]), (2, 2), "{card:?}");
+        assert_eq!([on(card, &[false, false]), on(card, &[true, true])], [(1, 1); 2], "{card:?}");
+    }
+    assert_eq!(on(None, &[false, true]), (2, 1), "as before on the others");
+}
