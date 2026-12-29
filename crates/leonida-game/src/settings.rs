@@ -198,6 +198,8 @@ pub enum Target {
     PerfAlerts,
     /// Whether the picture says that Windows is almost out of commit (`leonida_gpu` `low_commit.rs`): 0 never, 1 yes.
     MemoryWarning,
+    /// Whether the game is silent while another window is in front (`leonida_hle` `quiet.rs`): 0 never, 1 yes.
+    QuietBehind,
     /// The title's limit on how fine a texture is loaded while the player drives fast (`apps/leonida`
     /// `stream_speed.rs`): 0 kept, 1 let go while the card has room, 2 let go. Asked for each texture.
     SharpAtSpeed,
@@ -275,7 +277,7 @@ impl Target {
             Target::NoVignette | Target::EffectVignettes | Target::NoLetterbox => Some("off"),
             Target::FullReflections | Target::ReflectionSparkles => Some("off"),
             Target::DepthOfField | Target::HeatHaze | Target::MemoryWarning => Some("on"),
-            Target::PerfAlerts | Target::SharpAtSpeed => Some("off"),
+            Target::PerfAlerts | Target::SharpAtSpeed | Target::QuietBehind => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
             Target::TextureSharpness => Some("soft"),
             Target::Anisotropic16 => Some("on"),
@@ -332,6 +334,7 @@ impl Target {
             | Target::TrafficDensity
             | Target::PerfAlerts
             | Target::MemoryWarning
+            | Target::QuietBehind
             | Target::SharpAtSpeed
             | Target::TextureSharpness
             | Target::Anisotropic16
@@ -1511,6 +1514,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LEONIDA_LOW_COMMIT_MB"),
+    },
+    Setting {
+        key: "quiet_behind",
+        page: Page::Picture,
+        label: "Mute in background",
+        about: "The game is silent while another window is in front. It goes on all the same. Off by default. At once.",
+        target: Target::QuietBehind,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LEONIDA_QUIET_BEHIND"),
     },
     Setting {
         key: "sharp_at_speed",

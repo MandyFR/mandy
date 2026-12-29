@@ -72,6 +72,7 @@ describe('the tabs', () => {
         'film',
         'wide',
         'menu',
+        'sound',
         'camera',
         'overrides',
         'launch_options',
@@ -313,7 +314,7 @@ describe('the headings of Advanced', () => {
     const headings = [...SETTINGS_LAYOUT.advanced, ...SETTINGS_LAYOUT.display]
       .filter((section) => section.id !== 'screen' && !own.includes(section.id))
       .map((section) => [section.title, `look.section.${section.id === 'fine_tuning' ? 'engine' : section.id}`])
-    expect(headings).toHaveLength(15)
+    expect(headings).toHaveLength(16)
     for (const [lang, table] of Object.entries({ en, fr, de, es, 'pt-BR': pt, ru } as Record<string, object>)) {
       const words = f1(lang)
       for (const [title, id] of headings)
