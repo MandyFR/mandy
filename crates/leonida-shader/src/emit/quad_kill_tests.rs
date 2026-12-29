@@ -174,3 +174,76 @@ fn a_quads_sum_behind_a_kill_has_its_killed_lanes() {
         assert_eq!(got.map(f32::from_bits), want, "pixel {x}, {y}");
     }
 }
+
+/// A pixel's lanes taken apart by a number: each round has those with the first one's, `behind` an export or before it.
+fn rounds(behind: bool) -> ir::Program {
+    let mut words = vec![sop1(0x03, 4, EXEC)]; // s_mov_b32 s4, exec_lo
+    let done = exp(0, 0xF, true, true, [V; 4]);
+    if behind {
+        words.extend(done);
+    }
+    words.extend([
+        vop1(0x02, 2, V + 4),                     // round: v_readfirstlane_b32 s2, v4
+        0x7C00_0000 | 0xD2 << 17 | 4 << 9 | 2,    // v_cmpx_eq_u32 s2, v4
+        sop2(0x14, 4, 4, EXEC),                   // s_andn2_b32 s4, s4, exec_lo
+        sop1(0x03, EXEC, 4),                      // s_mov_b32 exec_lo, s4
+        0xBF85_FFFB,                              // s_cbranch_scc1 round
+    ]);
+    if !behind {
+        words.extend(done);
+    }
+    words.push(S_ENDPGM);
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    ir::build(&code, false, 12).expect("ir::build")
+}
+
+/// Asked once at the entry only where that is the same: in a loop, before any export.
+#[test]
+fn a_program_that_asks_in_rounds_is_known_and_one_behind_an_export_is_left() {
+    assert!(super::amd::asks_in_rounds(&rounds(false)));
+    assert!(!super::amd::asks_in_rounds(&rounds(true)));
+    let (straight, ..) = program(true);
+    let straight = ir::build(&straight.code, false, straight.vgprs).expect("ir::build");
+    assert!(!super::amd::asks_in_rounds(&straight), "a loop, and no first lane's value");
+}
+
+/// How many of the title's pixel programs whose lanes go on past a kill ask in a loop whether a lane is a helper: the first
+/// ones a Radeon was lost in are among them.
+#[test]
+#[ignore = "reads the user's carved shaders (LEONIDA_CORPUS_DIR)"]
+fn the_titles_programs_that_ask_in_rounds() {
+    let Some(dir) = std::env::var_os("LEONIDA_CORPUS_DIR") else {
+        println!("SKIP: LEONIDA_CORPUS_DIR is not set");
+        return;
+    };
+    let mut files: Vec<_> = std::fs::read_dir(dir).expect("the corpus folder").flatten().map(|e| e.path()).collect();
+    files.retain(|f| f.extension().is_some_and(|x| x == "dxbc"));
+    let (next, found) = (std::sync::atomic::AtomicUsize::new(0), std::sync::Mutex::new((0, std::collections::BTreeSet::new())));
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                while let Some(file) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let bytes = std::fs::read(file).expect("a carved shader");
+                    let Ok(c) = crate::dxbc::Container::parse(&bytes) else { continue };
+                    let Ok(native) = super::translated_program(&c) else { continue };
+                    if native.stage != crate::native::HwStage::Ps {
+                        continue;
+                    }
+                    let Ok(p) = crate::spill::build(&native) else { continue };
+                    if structure::live_quad_sources(&p).is_empty() {
+                        continue;
+                    }
+                    let mut found = found.lock().unwrap();
+                    found.0 += 1;
+                    if super::amd::asks_in_rounds(&p) {
+                        found.1.insert(super::by_hash::hash(&c));
+                    }
+                }
+            });
+        }
+    });
+    let (kills, found) = found.into_inner().unwrap();
+    println!("{kills} pixel programs with lanes that go on past a kill, {} ask in rounds", found.len());
+    let lost_in = [0xc4a2_69f4_eeba_3cac, 0x5277_115a_95ef_db8d, 0x1af4_a50c_7fb4_0c97, 0xb375_6505_5f2f_7d3b];
+    assert!(lost_in.iter().all(|h| found.contains(h)));
+}

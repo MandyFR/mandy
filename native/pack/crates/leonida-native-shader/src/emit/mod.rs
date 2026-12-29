@@ -479,7 +479,7 @@ fn light_apart() -> bool {
 
 /// `LEONIDA_NATIVE_SHADER_HELPER_AT_ENTRY` (on; `0` off, [`on_by_default`]): on an RX 7000 card the programs of [`HELPERS`] ask once, as they begin,
 /// whether a lane is a helper. In [`crate::SWITCHES`].
-fn helper_at_entry() -> bool {
+pub fn helper_at_entry() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     radeon() == Some(Radeon::Rdna3) && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_HELPER_AT_ENTRY").ok().as_deref()))
 }
@@ -489,6 +489,43 @@ fn helper_at_entry() -> bool {
 /// a helper behind the entry there, for all are killed at the export, so one answer stands. (As the classic renderer does; origin: NOTICE.md.)
 const HELPERS: [u64; 6] =
     [0x1af4_a50c_7fb4_0c97, 0x35df_f737_5942_8365, 0x43fc_2af1_f709_20f1, 0x59b1_ba49_4f18_c894, 0xb375_6505_5f2f_7d3b, 0xc10e_7d95_d826_6d2a];
+
+/// Whether `p` asks in a loop whether a lane is a helper, and nowhere behind an export, where a lane may have become one: then the answer at the entry
+/// stands for it too. All 3162 of the game's programs that ask in rounds are so. The driver was seen to hang in two more of them than [`HELPERS`] has.
+fn asks_in_rounds(p: &ir::Program) -> bool {
+    let reach = |from: usize| {
+        let (mut seen, mut todo) = (vec![false; p.blocks.len()], p.blocks[from].exit.successors().to_vec());
+        while let Some(b) = todo.pop() {
+            if !std::mem::replace(&mut seen[b], true) {
+                todo.extend(p.blocks[b].exit.successors().iter());
+            }
+        }
+        seen
+    };
+    let asks = |i: &crate::ir::Inst| i.name() == "v_readfirstlane_b32";
+    let within = |insts: &[crate::ir::Inst]| insts.iter().any(asks);
+    let mut round = false;
+    for (b, block) in p.blocks.iter().enumerate() {
+        round |= within(&block.insts) && reach(b)[b];
+        if let Some(at) = block.insts.iter().position(|i| i.name().starts_with("exp")) {
+            let after = reach(b);
+            if within(&block.insts[at..]) || (0..after.len()).any(|o| after[o] && within(&p.blocks[o].insts)) {
+                return false;
+            }
+        }
+    }
+    round
+}
+
+/// Whether the program of `container` is made otherwise on this card since the packs of number 4 ([`asks_in_rounds`]).
+pub fn asks_once_now(container: &[u8]) -> bool {
+    let built = || {
+        let c = Container::parse(container).ok()?;
+        let native = translated_program(&c).ok().filter(|n| n.stage == HwStage::Ps)?;
+        crate::spill::build(&native).ok()
+    };
+    helper_at_entry() && built().is_some_and(|p| asks_in_rounds(&p))
+}
 
 thread_local! {
     /// See [`without_lean`].
@@ -1134,7 +1171,7 @@ fn kills(hash: u64, p: &ir::Program) -> Kills {
         Some(Radeon::Rdna2) => Kills::Leave,
         Some(_) if hash == TEXTURED_EIGHT => Kills::Leave,
         // (One that kills in another way may make helpers on its way.)
-        Some(_) if helper_at_entry() && HELPERS.contains(&hash) && !structure::live_quad_sources(p).is_empty() => Kills::GoOnAskedOnce,
+        Some(_) if helper_at_entry() && (HELPERS.contains(&hash) || asks_in_rounds(p)) && !structure::live_quad_sources(p).is_empty() => Kills::GoOnAskedOnce,
         Some(_) => Kills::GoOn,
         None if !no_live_quads() => Kills::AskTheirQuad,
         None if lower::reads_quad_behind_a_kill(p) => Kills::GoOn,
