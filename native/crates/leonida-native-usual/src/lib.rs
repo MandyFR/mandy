@@ -172,6 +172,7 @@ pub unsafe fn install(base: usize, host: Host) {
         spare_jobs::install,
         list_search::install,
         late_mark::install,
+        world_clear::install,
         texture_room::install,
         reset_pass::install,
         broken_halves::install,
