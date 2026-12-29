@@ -317,7 +317,8 @@ impl State {
                         let swap_chain = self.chain.as_ref().map_or(std::ptr::null_mut(), |c| c.swap.as_raw());
                         feature.record(&list, &fsrg::Work { swap_chain, picture, into, inputs, view, milliseconds, reset, bright })
                     }
-                    Library::Mvfg(context) => mvfg::record(&list, context, (picture, of.size, of.format), into, inputs, reset),
+                    // (The search for a motion both frames agree on was measured on a Mac only: elsewhere all is as it was.)
+                    Library::Mvfg(context) => mvfg::record(&list, context, (picture, of.size, of.format), into, inputs, reset, crate::panels::on_mac()),
                 }
             }
         });

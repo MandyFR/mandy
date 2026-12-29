@@ -62,9 +62,12 @@ const PASSES: usize = 8;
 const F_DEPTH_INVERTED: u32 = 1;
 const F_HDR: u32 = 2;
 const F_SHOW_B: u32 = 4;
+const F_MATCH: u32 = 512;
+/// Of ours: no [`F_MATCH`], whoever asks for it.
+const NO_MATCH: u32 = 1024;
 
 /// The rules turned off for comparing, as the shader's flag bits: `LEONIDA_MVFG_OFF`, names separated by commas
-/// (nogap, noedge, noshade, nocore, noboth, nofringe), and `mvflip` for vectors that point the other way.
+/// (nogap, noedge, noshade, nocore, noboth, nofringe, nomatch), and `mvflip` for vectors that point the other way.
 fn switches() -> u32 {
     static FLAGS: OnceLock<u32> = OnceLock::new();
     *FLAGS.get_or_init(|| {
@@ -78,6 +81,7 @@ fn switches() -> u32 {
                 "nocore" => 64,
                 "noboth" => 128,
                 "mvflip" => 256,
+                "nomatch" => NO_MATCH,
                 "nofringe" => 0x8000_0000,
                 _ => 0,
             };
@@ -125,6 +129,9 @@ pub(crate) struct Frame<'a> {
     pub planes: [f32; 2],
     pub depth_inverted: bool,
     pub reset: bool,
+    /// Where the two frames contradict the title's motion, look for one close by under which they agree
+    /// (`F_MATCH` in the shader).
+    pub matches: bool,
 }
 
 /// The root signature, the pipelines and the heap, made once for the run.
@@ -442,6 +449,9 @@ impl Context {
         }
         if show_b {
             flags |= F_SHOW_B;
+        }
+        if f.matches && flags & NO_MATCH == 0 {
+            flags |= F_MATCH;
         }
         let a_render = if history.valid { history.render } else { f.render };
         let a_scale = if history.valid { history.vectors_scale } else { f.vectors_scale };

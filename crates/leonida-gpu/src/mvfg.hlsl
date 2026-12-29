@@ -36,6 +36,7 @@ cbuffer Constants : register(b0)
 #define F_NOCORE 64u
 #define F_NOBOTH 128u
 #define F_MVFLIP 256u  // the title's vectors point the other way
+#define F_MATCH 512u   // where A and B contradict the title's motion, one close by under which they agree
 #define F_NOFRINGE 0x80000000u
 
 Texture2D<float4> frameA : register(t0);
@@ -209,6 +210,29 @@ void splat(float2 pos, uint key, float4 v)
         return;
     if (lvl[level][o].w > 0.5)
         return;
+    if ((flags & F_MATCH) != 0u)
+    {
+        // Between the four parents around (one motion for all of a coarse cell showed as a block), of those about as far
+        // away as the farthest: the motion of something nearer has no place in a gap.
+        const float2 at = (float2(o) + 0.5) * 0.5 - 0.5;
+        const int2 first = int2(floor(at));
+        const float2 k = at - float2(first);
+        float4 four[4];
+        float farthest = 1e30;
+        for (int j = 0; j < 4; ++j)
+        {
+            four[j] = lvl[level + 1][clamp(first + int2(j & 1, j >> 1), int2(0, 0), int2(pw, ph) - 1)];
+            if (four[j].w > 0.5)
+                farthest = min(farthest, four[j].z);
+        }
+        float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+        for (int i = 0; i < 4; ++i)
+            if (four[i].w > 0.5 && four[i].z <= farthest * 1.5 + 1e-6)
+                sum += float4(four[i].xyz, 1.0) * max(((i & 1) != 0 ? k.x : 1.0 - k.x) * ((i >> 1) != 0 ? k.y : 1.0 - k.y), 1e-3);
+        if (sum.w > 0.0)
+            lvl[level][o] = float4(sum.xyz / sum.w, 1.0);
+        return;
+    }
     const float4 p = lvl[level + 1][min(o / 2, int2(pw, ph) - 1)];
     if (p.w > 0.5)
         lvl[level][o] = float4(p.xyz, 1.0);
@@ -258,6 +282,23 @@ bool near_edge(bool inA_, int2 q, float zP)
     }
     return false;
 }
+static const int2 AROUND[8] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, -1), int2(1, -1), int2(-1, 1) };
+// How far A and B are from showing the same thing at c if it moves by mm (output pixels, B to A): the largest difference
+// of a color, over five texels.
+float differs(float2 c, float2 mm)
+{
+    const float2 a = c + t * mm, b = c - (1.0 - t) * mm, lim = float2(osz);
+    if (!(all(a >= float2(0.0, 0.0)) && all(a < lim) && all(b >= float2(0.0, 0.0)) && all(b < lim)))
+        return 1e6;
+    float sum = 0.0;
+    for (int j = 0; j < 5; ++j)
+    {
+        const float2 off = j == 4 ? float2(0.0, 0.0) : float2((j & 1) * 2 - 1, (j >> 1) * 2 - 1) * 3.0;
+        const float3 d = abs(bilinear(frameA, a + off).rgb - bilinear(frameB, b + off).rgb);
+        sum += max(d.r, max(d.g, d.b)) * (j == 4 ? 2.0 : 1.0);
+    }
+    return sum / 6.0;
+}
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
     const int2 p = int2(id.xy);
@@ -277,6 +318,8 @@ bool near_edge(bool inA_, int2 q, float zP)
     if (v.w < 0.5)
         v = float4(mB(r), rzB(r), 1.0);
     const bool hole = keys[uint(r.y) * rsz.x + uint(r.x)] == 0u;
+    const bool matching = (flags & F_MATCH) != 0u;
+    const float4 filled = v;
     // A gap because B's part has left the frame, not because something covers it (at speed: a line and a box along the
     // bottom and right): B's own motion continued past the frame edge, followed back to the last place inside the frame.
     bool offB = false;
@@ -341,10 +384,35 @@ bool near_edge(bool inA_, int2 q, float zP)
             }
             cm = am;
         }
-        v.xyz = best_z >= 0.0 ? best : near_;
+        if (matching) // (no candidate that is nearer than the fill: it shows a piece of who left)
+            v.xyz = best_z >= meters(filled.z) * 0.8 - 0.1 ? best : filled.xyz;
+        else
+            v.xyz = best_z >= 0.0 ? best : near_;
     }
     const float2 m = v.xy * sc;
-    const float2 c = float2(p) + 0.5;
+    float2 c = float2(p) + 0.5;
+    // A gap where A, too, shows something nearer (between an arm and the body it swings before): neither frame has this
+    // place. The closest one A has the background of, not a piece of who stands before it.
+    if (matching && hole && !offB)
+    {
+        const float away = meters(filled.z) * 0.8 - 0.1;
+        if (meters(rzA(int2((c + t * m) / scA))) < away)
+        {
+            int reach = 2;
+            for (int k = 0; k < 40; ++k)
+            {
+                if (k > 0 && (k & 7) == 0)
+                    reach = reach * 3 / 2 + 1;
+                const float2 at = c + float2(AROUND[k & 7] * reach) * sc;
+                const float2 q = (at + t * m) / scA;
+                if (all(q >= float2(0.0, 0.0)) && all(q < float2(rszA)) && meters(rzA(int2(q))) >= away)
+                {
+                    c = at;
+                    break;
+                }
+            }
+        }
+    }
     const float2 qA = c + t * m;
     const float2 qB = c - (1.0 - t) * m;
     const float4 cA = bilinear(frameA, qA);
@@ -396,6 +464,40 @@ bool near_edge(bool inA_, int2 q, float zP)
     const float wNone = inA != inB ? (inA ? 1.0 : 0.0) : 1.0 - t;
     const float wA = (shA + shB) > 0.0 ? shA / (shA + shB) : wNone;
     float4 o = cA * wA + cB * (1.0 - wA);
+    // The two frames contradict what the motion says is the same thing: a shadow, which has the ground's motion and goes
+    // with who throws it or hangs on the camera; the soft edge of an arm. A mix of both shows it twice, half there. Tried
+    // are no motion and those close by, and the one they agree best under is taken, the more so the clearer it is. (It
+    // does what the rules for shading, text and overlays below do, which had this wrong for who walks.)
+    const float3 apart = abs(cA.rgb - cB.rgb);
+    if (matching && !hole && inA && inB && (visA || visB) && max(apart.r, max(apart.g, apart.b)) > 14.0)
+    {
+        const float said = differs(c, m);
+        if (said > 10.0)
+        {
+            float2 mm = float2(0.0, 0.0), last = m;
+            float least = differs(c, mm);
+            int reach = 6;
+            for (int k = 0; k < 24; ++k)
+            {
+                if (k > 0 && (k & 7) == 0)
+                    reach *= 4;
+                const float4 w = lvl[0][clamp(r + AROUND[k & 7] * reach, int2(0, 0), int2(rsz) - 1)];
+                const float2 other = w.xy * sc;
+                if (w.w < 0.5 || length(other - m) < 1.0 || length(other - last) < 0.5)
+                    continue;
+                last = other;
+                const float e = differs(c, other) + 0.5;
+                if (e < least)
+                {
+                    least = e;
+                    mm = other;
+                }
+            }
+            const float sure = saturate((0.7 * said - 5.0 - least) / 16.0);
+            if (sure > 0.0 && ((visA && visB) || least < 8.0))
+                o = lerp(o, bilinear(frameA, c + t * mm) * (1.0 - t) + bilinear(frameB, c - (1.0 - t) * mm) * t, sure);
+        }
+    }
     const float4 a0 = fetch(frameA, p), b0 = fetch(frameB, p);
     const float3 dd = abs(a0.rgb - b0.rgb);
     const float du = max(dd.r, max(dd.g, dd.b));
@@ -403,7 +505,7 @@ bool near_edge(bool inA_, int2 q, float zP)
     // title's motion is the ground's, so the warp carries lit road into the shadow and the dark strip down the road.
     // Where only one frame gives the sample, or the two disagree, and the same place is about equally bright in both
     // real frames, take that place itself.
-    if ((flags & F_NOSHADE) == 0u)
+    if (!matching && (flags & F_NOSHADE) == 0u)
     {
         bool want = false;
         float kdis = 1.0;
@@ -456,7 +558,7 @@ bool near_edge(bool inA_, int2 q, float zP)
     // text that is not in the title's interface plane (subtitles): the place and at least three of its four neighbors
     // 2 px away unchanged between A and B
     bool text_here = false;
-    if (du < 2.5 && length(m) > 2.0 && !thin)
+    if (!matching && du < 2.5 && length(m) > 2.0 && !thin)
     {
         int ns = 0;
         for (int k = 0; k < 4; ++k)
@@ -471,7 +573,7 @@ bool near_edge(bool inA_, int2 q, float zP)
         o = (a0 + b0) * 0.5;
     // overlays the vectors do not describe: both warped samples valid but clearly disagreeing while the same place
     // barely changed -> the same place
-    else if (visA && visB && !thin)
+    else if (!matching && visA && visB && !thin)
     {
         const float3 dwv = abs(cA.rgb - cB.rgb);
         const float dw = max(dwv.r, max(dwv.g, dwv.b));
