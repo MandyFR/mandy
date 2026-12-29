@@ -5,7 +5,8 @@
 //! function every creator ends in). Behind the title's slots lie ours: the arena as one raw view, the four views every signature has
 //! (tables, shifts, a null, strides), and a ring for the views of one draw ([`Blocks`]).
 //!
-//! Two heaps hold the same slots: the one programs see and a plain one that runs of views are copied from (reading the seen one is slow).
+//! Runs of views are copied from a plain heap. Two heaps programs see take turns, so a file's texture can change at its own number
+//! while earlier lists still read the other heap ([`Editions`]).
 //!
 //! A program gets its views by a table of **words**, one for each entry: the slot's number, for a raw view with its shift, or the short
 //! address of constants. The engine's ready tables are runs of its persistent records, so the words of all of those, in their order, are
@@ -442,10 +443,66 @@ impl Vacant {
     }
 }
 
+/// Programs can name a slot by a number out of the game's data, without any bind saying which. Keep the whole edition of
+/// the files' views a list was given until its queue is through. Runs copied from the plain heap have their own slots already.
+struct Editions<T> {
+    recording: usize,
+    current: usize,
+    sent: [usize; 2],
+    /// What each heap still shows. The plain slot holds the latest view, even after several changes or a reuse.
+    behind: [Map<u32, Option<T>>; 2],
+    /// Between a slot's change of turn and the write of its new descriptor.
+    before: Map<u32, T>,
+}
+
+impl<T: Clone> Editions<T> {
+    fn new() -> Self {
+        Self { recording: 0, current: 0, sent: [0; 2], behind: Default::default(), before: Map::default() }
+    }
+
+    fn begin(&mut self) -> usize {
+        // A root table's handle and the heap set at the beginning of its list must be of the very same heap.
+        if self.recording == 0 && !self.behind[self.current].is_empty() && self.behind[self.current ^ 1].is_empty() {
+            self.current ^= 1;
+        }
+        self.recording += 1;
+        self.current
+    }
+
+    fn end(&mut self) {
+        self.recording -= 1;
+        self.sent[self.current] += 1;
+    }
+
+    fn write(&mut self, slot: u32, mut write: impl FnMut(usize)) {
+        let before = self.before.remove(&slot);
+        for i in 0..2 {
+            if self.sent[i] == 0 {
+                write(i);
+            } else {
+                self.behind[i].entry(slot).or_insert_with(|| before.clone());
+            }
+        }
+    }
+
+    fn through(&mut self, i: usize, mut copy: impl FnMut(u32)) {
+        self.sent[i] -= 1;
+        if self.sent[i] == 0 && !self.behind[i].is_empty() {
+            for (slot, _kept) in self.behind[i].drain() {
+                copy(slot);
+            }
+        }
+    }
+}
+
 /// See the module.
 pub(crate) struct Views {
     device: ID3D12Device,
-    seen: Heap,
+    seen: [Heap; 2],
+    current: AtomicUsize,
+    editions: Mutex<Editions<Keep>>,
+    /// A slot that has shown a file must take the same way even when emptied or put to another use.
+    guarded: Box<[AtomicBool]>,
     plain: Heap,
     samplers: Heap,
     /// Formats the card reads buffers in, and those shaders write them in: a bit for each. (A view in another takes the card down.)
@@ -513,7 +570,10 @@ impl Views {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let v = Arc::new(Views {
             device: device.clone(),
-            seen: Heap::new(device, kind, SLOTS, true)?,
+            seen: [Heap::new(device, kind, SLOTS, true)?, Heap::new(device, kind, SLOTS, true)?],
+            current: AtomicUsize::new(0),
+            editions: Mutex::new(Editions::new()),
+            guarded: (0..TITLE).map(|_| AtomicBool::new(false)).collect(),
             plain: Heap::new(device, kind, SLOTS, false)?,
             samplers: Heap::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SAMPLER_SLOTS, true)?,
             texels: texels(device),
@@ -559,6 +619,8 @@ impl Views {
         for slot in 0..SLOTS {
             v.null(slot, 4);
         }
+        // SAFETY: the ring just emptied, copied before any list begins. Later only the draw's heap gets its slots.
+        unsafe { device.CopyDescriptorsSimple(SLOTS - RING, v.seen[1].at(RING), v.plain.at(RING), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
         for s in 0..SAMPLER_SLOTS {
             v.sampler(s, &unwritten(s));
         }
@@ -589,13 +651,59 @@ impl Views {
         self.old.lock().unwrap_or_else(|e| e.into_inner()).push_back((self.frame.load(Relaxed), k));
     }
 
+    fn editions(&self) -> MutexGuard<'_, Editions<Keep>> {
+        self.editions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn begin_list(&self) -> usize {
+        let mut editions = self.editions();
+        let i = editions.begin();
+        if self.current.load(Relaxed) != i {
+            self.current.store(i, Release);
+            // Copies into the ring were made in the other heap.
+            self.went.fetch_add(1, Relaxed);
+        }
+        i
+    }
+
+    pub(super) fn end_list(&self) {
+        self.editions().end();
+    }
+
+    pub(super) fn through_list(&self, i: usize) {
+        self.editions().through(i, |slot| {
+            // SAFETY: the last list using this heap is through, and nobody writes this plain slot outside the lock.
+            unsafe { self.device.CopyDescriptorsSimple(1, self.seen[i].at(slot), self.plain.at(slot), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        });
+    }
+
+    #[inline]
+    fn visible(&self) -> &Heap {
+        &self.seen[self.current.load(Acquire)]
+    }
+
+    #[inline]
+    fn write(&self, slot: u32, mut write: impl FnMut(&Heap)) {
+        if slot >= RING {
+            write(&self.plain);
+            write(self.visible());
+        } else if slot < TITLE && self.guarded[slot as usize].load(Relaxed) {
+            let mut editions = self.editions();
+            write(&self.plain);
+            editions.write(slot, |i| write(&self.seen[i]));
+        } else {
+            write(&self.plain);
+            self.seen.iter().for_each(write);
+        }
+    }
+
     /// The heaps every list of ours sets.
     pub(crate) fn heaps(&self) -> [Option<ID3D12DescriptorHeap>; 2] {
-        [Some(self.seen.heap.clone()), Some(self.samplers.heap.clone())]
+        [Some(self.visible().heap.clone()), Some(self.samplers.heap.clone())]
     }
     #[inline]
     pub(crate) fn card(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
-        self.seen.card(slot)
+        self.visible().card(slot)
     }
     #[inline]
     pub(crate) fn sampler_card(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
@@ -616,7 +724,8 @@ impl Views {
                 Some(at) => format!("behind the end of the heap of {what}, as place {} of {count}", at / step),
             })
         };
-        let all: Vec<_> = [of(&self.seen, SLOTS, "views"), of(&self.samplers, SAMPLER_SLOTS, "samplers")].into_iter().flatten().collect();
+        let all: Vec<_> = [of(&self.seen[0], SLOTS, "views"), of(&self.seen[1], SLOTS, "views"), of(&self.samplers, SAMPLER_SLOTS, "samplers")]
+            .into_iter().flatten().collect();
         (!all.is_empty()).then(|| all.join("; "))
     }
     /// A slot of the ring's block.
@@ -640,10 +749,10 @@ impl Views {
             2 | 4 => {}
             _ => w[1] = 4,
         }
-        for h in [&self.plain, &self.seen] {
+        self.write(slot, |h| {
             // SAFETY: a view of nothing in our own heap.
             unsafe { self.device.CreateUnorderedAccessView(None, None, Some(&as_desc::<D3D12_UNORDERED_ACCESS_VIEW_DESC, 10>(&w)), h.at(slot)) };
-        }
+        });
     }
 
     /// The same for programs that only read it.
@@ -658,10 +767,10 @@ impl Views {
             10 => (w[5], w[7]) = (1, 1),
             _ => w[5] = 1,
         }
-        for h in [&self.plain, &self.seen] {
+        self.write(slot, |h| {
             // SAFETY: a view of nothing in our own heap.
             unsafe { self.device.CreateShaderResourceView(None, Some(&as_desc::<D3D12_SHADER_RESOURCE_VIEW_DESC, 10>(&w)), h.at(slot)) };
-        }
+        });
     }
 
     fn raw(&self, slot: u32, buffer: &ID3D12Resource, first: u64, dwords: u32) {
@@ -673,10 +782,10 @@ impl Views {
                 Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: dwords, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
             },
         };
-        for h in [&self.plain, &self.seen] {
+        self.write(slot, |h| {
             // SAFETY: a view of a live buffer in our own heap.
             unsafe { self.device.CreateShaderResourceView(buffer, Some(&desc), h.at(slot)) };
-        }
+        });
     }
 
     /// What programs and the recorder are told of the slot beside its view: the card's address of its bytes, the word with their short
@@ -776,10 +885,10 @@ impl Views {
 
     /// Writes a buffer view into a slot of either region. `false`: the card has no such view, the slot holds none.
     pub(crate) fn buffer(&self, slot: u32, v: &BufferView) -> bool {
-        self.buffer_in(&[&self.plain, &self.seen], slot, v)
+        self.buffer_in(&[], slot, v)
     }
 
-    /// The same into one of the two heaps, or both.
+    /// A draw's own heaps, or the usual ones for a persistent slot.
     fn buffer_in(&self, heaps: &[&Heap], slot: u32, v: &BufferView) -> bool {
         let Some((mut window, mut at)) = self.space.place_of_any(v.address) else {
             self.why_of("a buffer outside the title's space", || format!("slot {slot}: {v:?}"));
@@ -809,7 +918,7 @@ impl Views {
             return false;
         }
         let count = u64::from(v.count).min(room / element) as u32;
-        for h in heaps {
+        let write = |h: &Heap| {
             // SAFETY: a view inside a live window, in our own heap.
             unsafe {
                 if v.unordered {
@@ -843,6 +952,11 @@ impl Views {
                     self.device.CreateShaderResourceView(window, Some(&desc), h.at(slot));
                 }
             }
+        };
+        if heaps.is_empty() {
+            self.write(slot, write);
+        } else {
+            heaps.iter().copied().for_each(write);
         }
         self.says(slot, self.space.va(v.address) + u64::from(v.shift), 0, v.shift, v.stride);
         true
@@ -876,10 +990,10 @@ impl Views {
         } else {
             self.why_of("constants where none can be", || format!("slot {slot}: {size} bytes at {address:#x}"));
         }
-        for h in [&self.plain, &self.seen] {
+        self.write(slot, |h| {
             // SAFETY: a view inside a live window (or of nothing), in our own heap.
             unsafe { self.device.CreateConstantBufferView(Some(&desc), h.at(slot)) };
-        }
+        });
         self.says(slot, va, short, 0, 0);
     }
 
@@ -906,7 +1020,7 @@ impl Views {
     pub(crate) fn copied(&self, slot: u32, va: u64, size: u32) {
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: va, SizeInBytes: size.min(65536).next_multiple_of(256) };
         // SAFETY: a view of a buffer of ours that stays, in our own heap.
-        unsafe { self.device.CreateConstantBufferView(Some(&desc), self.seen.at(slot)) };
+        unsafe { self.device.CreateConstantBufferView(Some(&desc), self.visible().at(slot)) };
     }
 
     /// Sees to it that memory stands behind bytes a slot shows: the title's own where nobody says that a buffer lies there.
@@ -945,7 +1059,7 @@ impl Views {
     }
 
     fn texture(&self, slot: u32, resource: &ID3D12Resource, words: Option<&[u32; 10]>, unordered: bool) {
-        for h in [&self.plain, &self.seen] {
+        self.write(slot, |h| {
             // SAFETY: a view of a live texture (the slot keeps it), in our own heap.
             unsafe {
                 if unordered {
@@ -956,7 +1070,7 @@ impl Views {
                     self.device.CreateShaderResourceView(resource, d.as_ref().map(std::ptr::from_ref), h.at(slot));
                 }
             }
-        }
+        });
         self.says(slot, 0, 0, 0, 0);
         if let Some(stands) = self.stands_in.get(slot as usize) {
             stands.store(resource.as_raw() as usize, Release);
@@ -968,6 +1082,22 @@ impl Views {
         if slot < SAMPLER_SLOTS {
             // SAFETY: a sampler in our own heap.
             unsafe { self.device.CreateSampler(&as_desc::<D3D12_SAMPLER_DESC, 13>(words), self.samplers.at(slot)) };
+        }
+    }
+
+    fn replaced(&self, slot: u32, before: Option<Keep>, file: bool) {
+        let guarded = &self.guarded[slot as usize];
+        if file || guarded.load(Relaxed) {
+            let mut editions = self.editions();
+            // Once both heaps have caught up with a reuse, an ordinary slot follows the title's writes again.
+            let guard = file || matches!(before, Some(Keep::File(_))) || editions.behind.iter().any(|b| b.contains_key(&slot));
+            guarded.store(guard, Relaxed);
+            if guard && let Some(k) = &before {
+                editions.before.insert(slot, k.clone());
+            }
+        }
+        if let Some(k) = before {
+            self.past(k);
         }
     }
 
@@ -985,9 +1115,7 @@ impl Views {
             None => shard.remove(&slot),
         };
         drop(shard);
-        if let Some(k) = before {
-            self.old.lock().unwrap_or_else(|e| e.into_inner()).push_back((self.frame.load(Relaxed), k));
-        }
+        self.replaced(slot, before, false);
         turn
     }
 
@@ -1504,7 +1632,7 @@ impl Views {
                 self.why(&format!("memory that cannot be shown: {}", why.split(" at ").next().unwrap_or(&why)));
             }
         }
-        let both = [&self.seen, &self.plain];
+        let both = [self.visible(), &self.plain];
         self.buffer_in(&both[..1 + usize::from(plainly)], slot, v);
     }
 
@@ -1766,21 +1894,19 @@ impl Views {
 
     /// A slot shows this texture of the files from now on (`None`: nothing). `coming`: one it waits for is on its way.
     fn show(&self, slot: u32, what: Option<FileTexture>, coming: bool) {
+        let before = {
+            let mut shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+            match &what {
+                Some(t) => shard.insert(slot, Keep::File(t.clone())),
+                None => shard.remove(&slot),
+            }
+        };
+        self.replaced(slot, before, true);
         match &what {
             Some(t) => self.texture(slot, t.resource(), Some(&t.words), false),
             None => self.null(slot, 4),
         }
-        let before = {
-            let mut shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
-            match what {
-                Some(t) => shard.insert(slot, Keep::File(t)),
-                None => shard.remove(&slot),
-            }
-        };
         self.waits_for(slot, coming);
-        if let Some(k) = before {
-            self.past(k);
-        }
     }
 
     /// Whether the slot waits for a texture of the files that is worth waiting for ([`Self::bring`]).
@@ -1833,7 +1959,7 @@ impl Views {
     #[inline]
     pub(crate) fn copy(&self, to: u32, from: u32, count: u32) {
         // SAFETY: slots of our own heaps, the source the plain one. (A call for each view of a run is as fast as one for them all: `how_long_runs_of_views_take`.)
-        unsafe { self.device.CopyDescriptorsSimple(count, self.seen.at(to), self.plain.at(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        unsafe { self.device.CopyDescriptorsSimple(count, self.visible().at(to), self.plain.at(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     }
 
     /// Copies the views at `from` into a run of the ring beginning at `to`, batching fragmented source ranges.
@@ -1853,7 +1979,7 @@ impl Views {
             let mut n = 0;
             while at < from.len() && n < 16 {
                 let same = (1..from.len() - at).take_while(|&k| from[at + k] == from[at] + k as u32).count() + 1;
-                dst[n] = self.seen.at(to + at as u32);
+                dst[n] = self.visible().at(to + at as u32);
                 src[n] = self.plain.at(from[at]);
                 sizes[n] = same as u32;
                 n += 1;
@@ -2160,6 +2286,62 @@ fn whole_buffer(bytes: u64, unordered: bool) -> [u32; 10] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finer_texture_leaves_the_view_of_every_sent_list_alone() {
+        let mut heaps = Editions::new();
+        let mut shown = [3; 2];
+        let graphics = heaps.begin();
+        let compute = heaps.begin();
+        heaps.end();
+        let coarse = Arc::new(3);
+        heaps.before.insert(50, coarse.clone());
+        heaps.write(50, |i| shown[i] = 0);
+        assert_eq!(shown[graphics], 3);
+        // The compute list still being recorded keeps its heap, even for a list begun alongside it.
+        assert_eq!(heaps.begin(), compute);
+        heaps.end();
+        heaps.end();
+        let next = heaps.begin();
+        assert_eq!(shown[next], 0);
+        heaps.end();
+        heaps.through(graphics, |_| panic!("two lists still read it"));
+        heaps.through(compute, |_| panic!("one list still reads it"));
+        assert_eq!(Arc::strong_count(&coarse), 2);
+        heaps.through(compute, |slot| {
+            assert_eq!(slot, 50);
+            shown[compute] = 0;
+        });
+        assert_eq!(Arc::strong_count(&coarse), 1);
+        assert_eq!(shown, [0, 0]);
+        heaps.through(next, |_| panic!("already up to date"));
+    }
+
+    #[test]
+    fn a_slot_emptied_and_used_again_catches_up_to_its_last_view_only() {
+        let mut heaps = Editions::new();
+        let mut shown = [1; 2];
+        let first = heaps.begin();
+        heaps.end();
+        heaps.before.insert(50, 1);
+        heaps.write(50, |i| shown[i] = 2);
+        let second = heaps.begin();
+        heaps.end();
+        heaps.before.insert(50, 2);
+        heaps.write(50, |i| shown[i] = 0);
+        heaps.write(50, |i| shown[i] = 3);
+        assert_eq!((shown[first], shown[second]), (1, 2));
+        assert_eq!((heaps.behind[first][&50], heaps.behind[second][&50]), (Some(1), Some(2)));
+        let mut copied = Vec::new();
+        for i in [second, first] {
+            heaps.through(i, |slot| {
+                copied.push((i, slot));
+                shown[i] = 3;
+            });
+        }
+        assert_eq!(copied, [(second, 50), (first, 50)]);
+        assert_eq!(shown, [3, 3]);
+    }
 
     #[test]
     fn places_the_engine_never_writes_a_sampler_to_end_at_the_edge() {
@@ -2665,11 +2847,19 @@ mod tests {
         });
         assert_eq!((v.is_coming(50), counts(), reads(50)), (false, [1, 0], row(3)));
         // A finer one is on its way: until it is there the slot shows what it did.
+        let earlier = v.begin_list();
+        v.end_list();
         let fine = brought(0);
         v.describe(50, &record(fine, 0));
         assert_eq!((v.is_coming(50), reads(50)), (true, row(3)));
         files.settle();
+        assert_eq!(reads(50), row(3));
+        let later = v.begin_list();
+        assert_ne!(earlier, later);
         assert_eq!((v.is_coming(50), reads(50)), (false, row(0)));
+        v.end_list();
+        v.through_list(earlier);
+        v.through_list(later);
         // It is there: seen at once, by a draw's own view as well, from the level each asks for.
         v.describe(51, &record(fine, 2));
         v.describe(Views::ring_slot(0, 0), &record(fine, 1));

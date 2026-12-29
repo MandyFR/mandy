@@ -14,7 +14,7 @@
 //! them anew takes the driver up to half a millisecond after a long list, so a thread of its own does it ahead ([`Submission::make_ready`]).
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -34,6 +34,7 @@ use super::objects;
 use super::queues::Queue;
 use super::recorder::{Lists, Open};
 use super::slow::{self, On};
+use super::views::Views;
 use crate::d3d::err;
 
 /// The engine's queues: the one for graphics, four for dispatches alone.
@@ -152,6 +153,7 @@ struct Pair {
     /// It is begun, and the card is not through with it; and whether it was sent to a queue.
     begun: bool,
     sent: bool,
+    heap: usize,
     since: Instant,
     /// What stands for the list while it is noted, once it was; and whether it is this time ([`super::noted`]).
     stands: Option<(&'static Noting, ID3D12GraphicsCommandList7)>,
@@ -213,6 +215,7 @@ pub(crate) struct Submission {
     device: ID3D12Device1,
     /// Who puts memory behind addresses our lists use: the queues wait for it.
     mapper: Arc<Mapper>,
+    views: Weak<Views>,
     pairs: Mutex<Vec<Pair>>,
     /// Pairs nobody uses, by kind: as the card left them, and begun anew.
     free: [Mutex<Vec<usize>>; 2],
@@ -237,6 +240,7 @@ impl Submission {
             cards: [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?],
             device: device.cast().map_err(err("a device that waits for several fences"))?,
             mapper,
+            views: Weak::new(),
             pairs: Mutex::default(),
             free: Default::default(),
             ready: Default::default(),
@@ -244,6 +248,11 @@ impl Submission {
             signals: Signals::new(device)?,
             counts: Counts::default(),
         })
+    }
+
+    pub(super) fn with_views(mut self, views: &Arc<Views>) -> Self {
+        self.views = Arc::downgrade(views);
+        self
     }
 
     /// The card's queue for one of the engine's.
@@ -440,12 +449,15 @@ impl Submission {
     }
 
     fn give_back(&self, pair: usize) {
-        let kind = {
+        let (kind, heap) = {
             let pair = &mut lock(&self.pairs)[pair];
             (pair.begun, pair.sent) = (false, false);
             self.counts.longest.fetch_max(pair.since.elapsed().as_micros() as u64, Relaxed);
-            pair.kind
+            (pair.kind, pair.heap)
         };
+        if let Some(views) = self.views.upgrade() {
+            views.through_list(heap);
+        }
         lock(&self.free[kind]).push(pair);
         *lock(&self.more.0) = true;
         self.more.1.notify_one();
@@ -505,6 +517,9 @@ impl Submission {
     fn lent(&self, number: usize, compute: bool) -> Open {
         let mut pairs = lock(&self.pairs);
         let pair = &mut pairs[number];
+        if let Some(views) = self.views.upgrade() {
+            pair.heap = views.begin_list();
+        }
         pair.noted = false;
         let mut list = pair.list.clone();
         if !compute && noted::begins() {
@@ -601,13 +616,16 @@ impl Lists for Submission {
         };
         let number = {
             let mut pairs = lock(&self.pairs);
-            pairs.push(Pair { allocator, list, kind, begun: true, sent: false, since: Instant::now(), stands: None, noted: false });
+            pairs.push(Pair { allocator, list, kind, begun: true, sent: false, heap: 0, since: Instant::now(), stands: None, noted: false });
             pairs.len() - 1
         };
         Ok(self.lent(number, compute))
     }
 
     fn send(&self, open: Open, token: usize) {
+        if let Some(views) = self.views.upgrade() {
+            views.end_list();
+        }
         // SAFETY: the list a context of the engine's has open.
         match unsafe { objects::List::at(token) } {
             Some(list) => list.put(Order::Run(open)),
@@ -616,6 +634,9 @@ impl Lists for Submission {
     }
 
     fn waste(&self, open: Open) {
+        if let Some(views) = self.views.upgrade() {
+            views.end_list();
+        }
         super::rings::wasted(open.number);
         self.is_closed(open.number);
         self.give_back(open.number);

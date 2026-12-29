@@ -177,7 +177,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         let (space, views, all) = (space.clone(), views.clone(), space.clone());
         super::crash::ask(Box::new(move |va| space.what_is(va).or_else(|| views.beside(va)).or_else(|| space.nearest_below(va))), Box::new(move || all.whereabouts()));
     }
-    let lists = Arc::new(Submission::new(&device, graphics.clone(), space.mapper().clone())?);
+    let lists = Arc::new(Submission::new(&device, graphics.clone(), space.mapper().clone())?.with_views(&views));
     let screen = Arc::new(Screen::new(&device, lists.queue(0).clone(), textures.clone(), Box::new(Asked), |_| window::handle(), crate::panels::over)?);
     // SAFETY: the caller's.
     let engine = unsafe { Engine::at(base) };
