@@ -11,6 +11,9 @@
 //! one gets the pack's ([`super::pack::Pack::own`]).
 //!
 //! On with NVIDIA's cards, where water, fog and the lights of the night were compared in the game (RTX 4060: the same pictures, no gain above the noise).
+//! Two mesh programs were here once, 2ee026ab and 321d411b. With them huge triangles lay in the shadows a lamp keeps on an RTX 3090, and its light went out
+//! by halves (21 of 33 pictures of one place, 0 of 34 without the two); two RTX 50 cards never had it. Likely, not proven: each wave of theirs said its own
+//! count of vertices and triangles, and the card goes by the first thread of the whole group. A program here says one count that all of a group have.
 //! With other cards they are off until they were looked at there. `LEONIDA_NATIVE_SHORTER=0` turns them off, `=1` on, `=<hash>[,...]` all but those named.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
