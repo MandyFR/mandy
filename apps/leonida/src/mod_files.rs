@@ -29,17 +29,43 @@ pub(crate) fn dirs() -> Vec<PathBuf> {
 pub(crate) fn load_library(path: &Path) -> Result<(), u32> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::GetLastError;
-    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW, LoadLibraryW,
+    };
 
+    /// `ERROR_MOD_NOT_FOUND`: a library it needs was not found, and none of its code has run.
+    const NEEDS_ANOTHER: u32 = 126;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    // SAFETY: NUL-terminated UTF-16 path.
-    let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
-    if handle.is_null() {
-        Err(unsafe { GetLastError() })
-    } else {
-        Ok(())
+    // SAFETY: NUL-terminated UTF-16 path; plain questions for this thread's last error.
+    unsafe {
+        if !LoadLibraryW(wide.as_ptr()).is_null() {
+            return Ok(());
+        }
+        let code = GetLastError();
+        // What it needs may lie beside it or in a folder of the mods' ([`also_look_in`]), where Windows does not look by itself.
+        let folders = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+        if code == NEEDS_ANOTHER && !LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), folders).is_null() {
+            return Ok(());
+        }
+        Err(code)
     }
 }
+
+/// The libraries mods need are looked for in this folder too.
+#[cfg(windows)]
+pub(crate) fn also_look_in(dir: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::AddDllDirectory;
+
+    if dir.is_absolute() && dir.is_dir() {
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        // SAFETY: a NUL-terminated path; the folder stays in the list for the process.
+        unsafe { AddDllDirectory(wide.as_ptr()) };
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn also_look_in(_dir: &Path) {}
 
 #[cfg(not(windows))]
 pub(crate) fn load_library(_path: &Path) -> Result<(), u32> {
@@ -55,11 +81,67 @@ const ASI_HOSTS: &[&str] = &["vicehook.dll"];
 /// for it: its file beside `leonida.exe`, and the one of Windows' names it is started by.
 const MENU_HOST: [&str; 2] = ["vise_core.dll", "xinput1_4.dll"];
 
+/// The folder of the mods folder that loader may have to itself, with its plugins, scripts and settings: nothing of it lies beside `leonida.exe`
+/// then, and it is started from there ([`start_the_menu_host`]).
+const MENU_HOST_FOLDER: &str = "vise";
+
 /// That loader's file, where it is loaded or will be (it looks for the title once it runs).
 pub(crate) fn fills_the_pause_menu() -> Option<&'static str> {
-    let is_there = program_folder().is_some_and(|dir| MENU_HOST.iter().all(|file| dir.join(file).is_file()));
-    (is_there || is_loaded(MENU_HOST[0])).then_some(MENU_HOST[0])
+    let beside = || program_folder().is_some_and(|dir| MENU_HOST.iter().all(|file| dir.join(file).is_file()));
+    let none = || std::env::var("LEONIDA_NO_MODS").is_ok_and(|v| v.trim() == "1");
+    let of_ours = || !none() && menu_hosts(&dirs()).next().is_some();
+    (beside() || is_loaded(MENU_HOST[0]) || of_ours()).then_some(MENU_HOST[0])
 }
+
+/// Those of the mods folders `dirs` that have the loader in its folder: that one.
+pub(crate) fn menu_hosts(dirs: &[PathBuf]) -> impl Iterator<Item = PathBuf> + '_ {
+    dirs.iter().map(|dir| dir.join(MENU_HOST_FOLDER)).filter(|dir| dir.join(MENU_HOST[0]).is_file())
+}
+
+/// Starts that loader from `beside`, where its files are there, or else from its folder of the mods folders `dirs`, and tells it where the title is in
+/// memory: `size` bytes at `base`. By itself it waits for a program of the title's name. One that is loaded already goes its own way.
+#[cfg(windows)]
+pub(crate) fn start_the_menu_host(beside: Option<&Path>, dirs: &[PathBuf], base: usize, size: usize) {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+    let core = MENU_HOST[0];
+    if is_loaded(core) {
+        return;
+    }
+    let beside = beside.filter(|dir| MENU_HOST.iter().all(|file| dir.join(file).is_file())).map(Path::to_owned);
+    let Some(home) = beside.or_else(|| menu_hosts(dirs).next()) else { return };
+    also_look_in(&home);
+    if let Err(code) = load_library(&home.join(core)) {
+        tracing::warn!(path = %home.join(core).display(), error = code, "mod failed to load");
+        eprintln!("Mod {core} did not load (Windows error {code}): running without it.");
+        return;
+    }
+    let name: Vec<u16> = core.encode_utf16().chain([0]).collect();
+    let path: Vec<u16> = home.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: a library that is there for good; its two functions have these forms (what it exports for programs that load it themselves). The title's
+    // memory stays mapped, and `path` outlives the call.
+    unsafe {
+        let module = GetModuleHandleW(name.as_ptr());
+        let set = GetProcAddress(module, c"vise_core_set_game_image".as_ptr().cast());
+        let Some(start) = GetProcAddress(module, c"vise_core_bootstrap".as_ptr().cast()) else {
+            tracing::warn!(path = %home.display(), "mods: {core} is of a version that cannot be started from here");
+            return;
+        };
+        if let Some(set) = set {
+            let set: unsafe extern "C" fn(*const c_void, u64) = std::mem::transmute(set);
+            set(base as *const c_void, size as u64);
+        }
+        let start: unsafe extern "C" fn(*const u16) -> i32 = std::mem::transmute(start);
+        let answer = start(path.as_ptr());
+        tracing::info!(path = %home.display(), told = set.is_some(), answer, "mod loaded: {core}, with what is in its folder");
+        eprintln!("Mod {core} started ({}).", home.display());
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn start_the_menu_host(_beside: Option<&Path>, _dirs: &[PathBuf], _base: usize, _size: usize) {}
 
 #[cfg(windows)]
 pub(crate) fn is_loaded(file: &str) -> bool {
@@ -71,6 +153,16 @@ pub(crate) fn is_loaded(file: &str) -> bool {
 #[cfg(not(windows))]
 pub(crate) fn is_loaded(_file: &str) -> bool {
     false
+}
+
+/// Whether a mod's file goes by the name of a library of Windows' or of the card's maker, which programs find by that name: it has to be there before
+/// whoever asks for it. Any other changes the game, and is loaded once the game is in memory.
+pub(crate) fn stands_in(path: &Path) -> bool {
+    const NAMES: &[&str] = &[
+        "d3d11", "d3d12", "d3d9", "dinput8", "dsound", "dxgi", "mfgunlocker", "nvngx", "nvngx_dlss", "nvngx_dlssd", "nvngx_dlssg", "version", "winhttp",
+        "winmm", "xinput1_1", "xinput1_2", "xinput1_3", "xinput1_4", "xinput9_1_0", "xinputuap",
+    ];
+    has_ext(path, "dll") && NAMES.contains(&file_stem(path).to_ascii_lowercase().as_str())
 }
 
 /// What happened to one mod file in [`load_folders`].
@@ -153,8 +245,8 @@ pub(crate) fn load_folders(
     }
 }
 
-/// Loads the `.dll` and `.asi` files of `dirs` ([`load_folders`]).
-pub(crate) fn load_dirs(dirs: &[PathBuf]) {
+/// Loads those of the `.dll` and `.asi` files of `dirs` that `now` says ([`load_folders`]).
+pub(crate) fn load_dirs(dirs: &[PathBuf], now: impl Fn(&Path) -> bool) {
     let folders: Vec<Vec<PathBuf>> = dirs
         .iter()
         .filter_map(|dir| std::fs::read_dir(dir).ok())
@@ -162,11 +254,12 @@ pub(crate) fn load_dirs(dirs: &[PathBuf]) {
             entries
                 .flatten()
                 .map(|e| e.path())
-                .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
+                .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")) && now(p))
                 .collect()
         })
         .collect();
 
+    dirs.iter().for_each(|dir| also_look_in(dir));
     load_folders(folders, load_library, |event| match event {
         ModEvent::Loaded(dll) => {
             let name = file_stem(&dll);

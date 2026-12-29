@@ -240,7 +240,7 @@ fn set_up() -> Result<Option<usize>, String> {
     // (Only with `LEONIDA_NATIVE_CENSUS`.)
     system::census::install(&programs)?;
     // SAFETY: as above; all of ours is in place.
-    unsafe { leonida_native_usual::mods::begin(base, image.info().size_of_image as usize) };
+    unsafe { leonida_native_usual::mods::begin(base, image.info().size_of_image, image.info().entry_rva) };
     if let Some(benchmark) = &benchmark {
         // SAFETY: as above.
         unsafe { benchmark.title_mapped(base, image.info().size_of_image as usize, &at.game.join(title::PROGRAM)) }?;

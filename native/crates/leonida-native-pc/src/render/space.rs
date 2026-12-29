@@ -2733,7 +2733,17 @@ mod tests {
                     // SAFETY: as above.
                     unsafe { if n < 100 { assert!(space.written_back(own + off, n)) } else { space.written_back_whole(own + off, n) } };
                     must[off..off + n].copy_from_slice(&mine[off..off + n]);
-                    assert!(seen() == must, "turn {turn}, {n} bytes at {off}: the card read something else");
+                    let card = seen();
+                    let other: Vec<usize> = (0..must.len()).filter(|&i| card[i] != must[i]).collect();
+                    assert!(
+                        other.is_empty(),
+                        "turn {turn}, {n} bytes at {off}: the card read something else in {} places, {:?} to {:?}; now {}; {}",
+                        other.len(),
+                        other.first(),
+                        other.last(),
+                        if seen() == must { "right" } else { "still" },
+                        sent()
+                    );
                 }
                 // What the card wrote there meanwhile is overwritten too, though the engine says the same again.
                 let (window, at) = space.place(frames + READ).expect("a window");

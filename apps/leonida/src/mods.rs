@@ -9,6 +9,8 @@
 //!   and `%LOCALAPPDATA%\leonida\mods` (deduplicated by filename). Set `LEONIDA_NO_MODS=1` to disable.
 //!   The `.asi` files beside `ViceHook.dll` are left to ViceHook, which loads them itself,
 //!   once it has loaded; if it fails to load, leonida loads them as without it.
+//!   Those that go by a system library's name (`dxgi.dll`, `xinput1_4.dll`...) are loaded first of all, the others
+//!   once the game is in memory and before it runs.
 //! - A `winmm.dll` proxy beside `leonida.exe`: `winmm.dll` is delay-loaded (`build.rs`), so it is
 //!   loaded here, first, by its full path, instead of while Windows starts the process (the
 //!   log and the run summary say which `winmm.dll` was loaded and from where).
@@ -449,23 +451,38 @@ fn warn_ampere_external_unlocker_dlss() {
 }
 
 /// Loads `.dll` and `.asi` mods from `<leonida-root>\mods`, `<exe-dir>\mods`, and
-/// `%LOCALAPPDATA%\leonida\mods` ([`load_folders`]).
-pub fn load_mods() {
+/// `%LOCALAPPDATA%\leonida\mods` ([`load_folders`]): those that `now` says.
+fn load_mods(now: impl Fn(&Path) -> bool) {
     if std::env::var("LEONIDA_NO_MODS").is_ok_and(|v| v.trim() == "1") {
         return;
     }
-    load_dirs(&dirs());
+    load_dirs(&dirs(), now);
+}
+
+/// Loads the mods that change the game, once it is in memory with every change of leonida's own and before any of its
+/// code runs, as the native engine does: one that looks for the game's code as it loads finds it, and what it writes
+/// there stays. They are shown the same name of the program as the ones before ([`load_all`]).
+/// (`size` bytes at `base`: the title.)
+pub fn load_after_the_title(base: usize, size: usize) {
+    let host = crate::host_name::apply();
+    if !std::env::var("LEONIDA_NO_MODS").is_ok_and(|v| v.trim() == "1") {
+        // (Beside `leonida.exe` Windows has loaded it with the program.)
+        start_the_menu_host(None, &dirs(), base, size);
+    }
+    load_mods(|path| !stands_in(path));
+    drop(host);
 }
 
 /// Loads MFG Unlocker, `winmm.dll` (a proxy beside `leonida.exe`, else Windows'
-/// own), and `mods\`, in that order. `host` (from `host_name::apply`,
+/// own), and the files of `mods\` that go by a system library's name, in that order
+/// (the other mods: [`load_after_the_title`]). `host` (from `host_name::apply`,
 /// called before anything else that can load a mod) is dropped, and the main
 /// module's real name back, when they are loaded.
 pub fn load_all(host: crate::host_name::Guard) {
     load_mfg();
     note_fg_tools();
     load_winmm(host.shown_as());
-    load_mods();
+    load_mods(stands_in);
     drop(host);
 }
 
@@ -651,6 +668,43 @@ mod load_folders_tests {
             events,
             [loaded(r"C:\Leonida\mods\vicehook.DLL"), left(r"C:\Leonida\mods\Kerosene.ASI", r"C:\Leonida\mods\vicehook.DLL")]
         );
+    }
+
+    /// What Windows or a program finds by its name is there from the first; what changes the game waits for it.
+    #[test]
+    fn only_a_system_library_s_name_comes_before_the_game() {
+        for early in ["winmm.dll", "XInput1_4.dll", "dxgi.dll", "version.dll", "MFGUnlocker.dll"] {
+            assert!(stands_in(&Path::new(r"C:\Leonida\mods").join(early)), "{early}");
+        }
+        for late in ["ViceHook.dll", "Trainer.asi", "winmm.asi", "x3GPS.dll", "dxgi-overlay.dll", "local_achievements.dll"] {
+            assert!(!stands_in(&Path::new(r"C:\Leonida\mods").join(late)), "{late}");
+        }
+    }
+
+    /// The mods' turn is after the last change of leonida's own to the title, and before its first thread.
+    #[test]
+    fn mods_are_loaded_between_the_last_change_and_the_title_s_first_thread() {
+        let run = include_str!("run.rs");
+        let turn = run.find("crate::mods::load_after_the_title(").unwrap();
+        assert!(run.find("leonida_hle::vehicle::install(").unwrap() < turn);
+        assert!(run.find("crate::virage::title_mapped(").unwrap() < turn);
+        assert!(turn < run.find("spawn_main(").unwrap());
+        assert!(run.find("if !execute {").unwrap() < turn, "a look at the file alone has no mods");
+    }
+
+    /// The loader with a menu is started from a folder of its own in a mods folder, the first that has its library.
+    #[test]
+    fn the_menu_host_is_found_in_its_folder_of_the_mods_folders() {
+        let root = std::env::temp_dir().join(format!("leonida-menu-host-{}", std::process::id()));
+        let dirs = ["none", "empty", "one", "two"].map(|name| root.join(name));
+        std::fs::create_dir_all(dirs[1].join("vise")).unwrap();
+        for dir in &dirs[2..] {
+            std::fs::create_dir_all(dir.join("vise")).unwrap();
+            std::fs::write(dir.join("vise").join("vise_core.dll"), b"core").unwrap();
+        }
+        let found: Vec<_> = crate::mod_files::menu_hosts(&dirs).collect();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found, [dirs[2].join("vise"), dirs[3].join("vise")]);
     }
 
     #[test]
