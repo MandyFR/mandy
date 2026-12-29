@@ -175,9 +175,12 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
     let own = program::own().ok_or("this is not the game's own PC program")?;
     BASE.store(base, Relaxed);
     let card = crate::render::card_memory();
+    let asks = crate::render::limit::is_set() || (small_card(card).is_some() && game.stream_budget.is_none());
+    let others = if asks { others_hold() } else { 0 };
+    crate::render::limit::others_hold(others);
     let may = crate::render::limit::of(card);
     let small = small_card(may).filter(|_| game.stream_budget.is_none());
-    let taken = small.map(|_| aim::taken(others_hold(), card, may));
+    let taken = small.map(|_| aim::taken(others, card, may));
     let _ = TAKEN.set(taken);
     let asked = streamed::Asked {
         target: game.stream_budget.or(small),

@@ -111,13 +111,14 @@ pub(crate) fn class(pool: Pool) -> Class {
     }
 }
 
-/// The budget the launch asked for, in bytes; 0: the system's.
+/// The budget asked for, of the whole card, in bytes; 0: the system's.
 static ASKED: AtomicU64 = AtomicU64::new(0);
 
 /// The launch names a budget of the card's memory (`leonida run
 /// --card-budget`), in bytes: it takes the place of the system's (less a
-/// small card's margin, [`planned`]) where it is lower. Call before the
-/// title runs.
+/// small card's margin, [`planned`]) where it is lower. It is of the whole
+/// card: what other programs hold there comes off it ([`whole`]). Call
+/// before the title runs.
 pub fn ask(budget: Option<u64>) {
     ASKED.store(budget.unwrap_or(0), Relaxed);
     if let Some(b) = budget {
@@ -129,9 +130,9 @@ pub fn ask(budget: Option<u64>) {
     }
 }
 
-/// The budget asked for, by the launch or by the menu since ([`change`]), in bytes; 0: none.
+/// What is the title's of the budget asked for, by the launch or by the menu since ([`change`]), in bytes; 0: none.
 pub(crate) fn asked() -> u64 {
-    ASKED.load(Relaxed)
+    whole::of(ASKED.load(Relaxed))
 }
 
 /// The menu's budget of the card while the title runs, in bytes (none: the system's): the next frame's figures go by
@@ -456,11 +457,15 @@ fn look_seen() -> (Option<Figures>, u64, Option<(u64, Instant)>) {
         return (None, 0, None);
     };
     let frame = crate::frame::current();
+    if ASKED.load(Relaxed) != 0 {
+        // (Once a frame has begun nobody waits for it.)
+        whole::begin(frame == 0);
+    }
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if still_held(l.frame, l.at, frame, Instant::now()) {
         return (l.figures, l.heaps, l.at.map(|at| (l.frame, at)));
     }
-    let asked = ASKED.load(Relaxed);
+    let asked = asked();
     l.figures = host.video_memory().map(|[system, used, ..]| {
         figures_of(
             system,
@@ -488,6 +493,7 @@ fn look_seen() -> (Option<Figures>, u64, Option<(u64, Instant)>) {
 
 pub(crate) mod placeline;
 mod reserve;
+mod whole;
 
 /// Whether a look made in frame `looked` at `at` still holds in `frame` at
 /// `now`: the same frame, and less than [`HELD`] since.
