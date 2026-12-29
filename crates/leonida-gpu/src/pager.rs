@@ -211,8 +211,33 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// and the layer's own heaps; a third leaves that memory its room while
 /// staying near the 2500 MB the setup guide recommends there.
 /// [`lower_budget`] still only ever lowers.
-fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
-    stream_budget_of(asked, process_budget, physical, || crate::perf_flags::stream_budget_fifths(physical))
+fn auto_stream_budget(asked: u64, process_budget: u64, card: OwnMemory) -> u64 {
+    let budget = stream_budget_of(asked, process_budget, card.bytes, || !card.shared && crate::perf_flags::stream_budget_fifths(card.bytes));
+    if asked == 0 && budget != 0 { budget.max(STARTS_WITH) } else { budget }
+}
+
+/// The least an automatic budget is. The title starts with one hand-out for
+/// all its shaders, 420 MiB on a Series S and 900 MiB on a Series X; refused
+/// that, it goes on from address 0 and ends at the first shader it reads
+/// (`title+0x2219650`).
+const STARTS_WITH: u64 = 1280 << 20;
+
+/// What the card has for the title's streamed pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OwnMemory {
+    bytes: u64,
+    /// It is the PC's memory (an integrated GPU).
+    shared: bool,
+}
+
+impl OwnMemory {
+    /// Of a card with `dedicated` bytes. An integrated GPU's few hundred
+    /// megabytes are only what the firmware set aside: it has what the
+    /// system lets the process use, `process_budget`.
+    fn of(dedicated: u64, integrated: Option<bool>, process_budget: u64) -> Self {
+        let shared = integrated == Some(true);
+        Self { bytes: if shared { dedicated.max(process_budget) } else { dedicated }, shared }
+    }
 }
 
 /// A third of the smaller of the process's card budget and the adapter's
@@ -340,19 +365,20 @@ pub fn starving_budget() -> Option<u64> {
 fn lower_budget() {
     let launch = ASKED.load(Relaxed) & !0xFFFF;
     let source = if launch != 0 { "--stream-budget" } else { "auto for this card's memory" };
-    let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = process_budget(crate::cardmem::figures());
-    let asked = auto_stream_budget(launch, process, physical);
+    let card = crate::host::host().map_or(OwnMemory { bytes: 0, shared: false }, |h| OwnMemory::of(h.adapter_memory(), h.is_uma(), process));
+    let physical = card.bytes;
+    let asked = auto_stream_budget(launch, process, card);
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
-    BY_ITSELF.store(by_itself(own, auto_stream_budget(0, process, physical)), Relaxed);
+    BY_ITSELF.store(by_itself(own, auto_stream_budget(0, process, card)), Relaxed);
     change::start(change::Own {
         pool: own,
         // SAFETY: the title's ten budgets, eight bytes each, in its mapped image.
         categories: std::array::from_fn(|i| unsafe { ((t.categories + i * 8) as *const u64).read_volatile() }),
         system: crate::cardmem::figures().map_or(0, |f| f.system),
-        physical,
+        card,
     });
     waited::budget_is(if asked < own { asked } else { 0 }, own);
     if asked == 0 {
@@ -368,7 +394,7 @@ fn lower_budget() {
         return;
     }
     if launch != 0
-        && let Some(line) = over_auto_line(launch, auto_stream_budget(0, process, physical))
+        && let Some(line) = over_auto_line(launch, auto_stream_budget(0, process, card))
     {
         tracing::warn!("{line}");
     }
@@ -386,7 +412,7 @@ fn lower_budget() {
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
-    let from = elastic_arm(launch, asked, own, asked > third(process, physical));
+    let from = elastic_arm(launch, asked, own, asked > third(process, physical).max(STARTS_WITH));
     BUDGET_FROM.store(from, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
@@ -2388,6 +2414,30 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+    }
+
+    /// The figures of three PCs whose logs we have: a handheld and a thin
+    /// laptop got 139 and 42 MB, and the title did not start.
+    #[test]
+    fn an_integrated_gpu_goes_by_what_the_system_lets_it_use() {
+        const MIB: u64 = 1 << 20;
+        let of = |dedicated: u64, process: u64| {
+            let card = OwnMemory::of(dedicated * MIB, Some(true), process * MIB);
+            assert!(card.shared);
+            auto_stream_budget(0, process * MIB, card) / MIB
+        };
+        assert_eq!([of(418, 7537), of(128, 8382)], [2512, 2794]);
+        // One with enough has the title's own, one with little what the title starts with.
+        assert_eq!([of(512, 15 << 10), of(128, 3000)], [0, 1280]);
+        // No figures, no budget; and what the player asks for stands.
+        assert_eq!(of(0, 0), 0);
+        assert_eq!(auto_stream_budget(700 * MIB, 7537 * MIB, OwnMemory::of(418 * MIB, Some(true), 7537 * MIB)), 700 * MIB);
+        // Every other card goes by its own memory, as before.
+        for integrated in [Some(false), None] {
+            let card = OwnMemory::of(6001 * MIB, integrated, 5233 * MIB);
+            assert_eq!(card, OwnMemory { bytes: 6001 * MIB, shared: false });
+            assert_eq!(auto_stream_budget(0, 5233 * MIB, card) / MIB, 1744);
+        }
     }
 
     #[test]
