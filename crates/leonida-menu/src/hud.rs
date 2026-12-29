@@ -512,9 +512,47 @@ pub struct Ram {
     pub total: u64,
 }
 
+/// The card's memory in use by what it is for, in MB. What none of these is belongs to the driver, an upscaler, and
+/// whatever else nobody counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Kinds {
+    /// The textures of the game's files.
+    pub textures: u64,
+    /// The pictures the game draws into.
+    pub drawn: u64,
+    pub buffers: u64,
+    /// The structures rays are traced in.
+    pub rays: u64,
+}
+
+impl Kinds {
+    /// These and the rest of `used`, each with the key of its name and its ink.
+    fn all(&self, used: u64) -> [(&'static str, u64, Rgba); 5] {
+        let counted = self.textures + self.drawn + self.buffers + self.rays;
+        [
+            ("f3.kind.textures", self.textures, KINDS[0]),
+            ("f3.kind.drawn", self.drawn, KINDS[1]),
+            ("f3.kind.buffers", self.buffers, KINDS[2]),
+            ("f3.kind.rays", self.rays, KINDS[3]),
+            ("f3.kind.other", used.saturating_sub(counted), KINDS[4]),
+        ]
+    }
+}
+
+/// The inks of a memory's kinds: the accent, and from it to the letters' white.
+const KINDS: [Rgba; 5] = [
+    ink::PINK,
+    [0xb0, 0x6a, 0xf5, 255],
+    [0x7d, 0x8c, 0xf8, 255],
+    [0x6f, 0xc3, 0xe8, 255],
+    [0xb9, 0xb2, 0xc4, 255],
+];
+
 /// The panel's numbers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PanelData {
+    /// Which of the engines runs, by the key of its name (`f3.engine.native`, `f3.engine.stable`).
+    pub engine: &'static str,
     /// Frames rendered a second, and frames shown for each (1 without frame generation).
     pub fps: f64,
     pub per: u32,
@@ -530,7 +568,13 @@ pub struct PanelData {
     pub latency: Option<f64>,
     /// The card's memory in use and the budget the system gives the game, in MB, as the F1 menu has it.
     pub vram: Option<(u64, u64)>,
+    /// What that is in use for.
+    pub kinds: Option<Kinds>,
     pub ram: Option<Ram>,
+    /// The longest frame of the last minute, in ms.
+    pub longest: Option<f32>,
+    /// Pipelines there are for the game to draw with.
+    pub pipelines: Option<u64>,
     /// The console the game believes it runs on, as the F1 menu names it.
     pub preset: &'static str,
     /// The size the scene is drawn at, where the upscaler said it, and the picture's.
@@ -546,19 +590,27 @@ pub mod panel {
     pub const WIDTH: f32 = 256.0;
     pub const PAD: f32 = 12.0;
     /// The room over the first line and under the last.
-    pub const PAD_Y: f32 = 9.0;
+    pub const PAD_Y: f32 = 8.0;
     /// As a card of the F1 menu's ([`crate::settings::size::R_CARD`]).
     pub const RADIUS: f32 = 8.0;
     pub const FIGURE_PX: f32 = 22.0;
     pub const TEXT_PX: f32 = 12.0;
     pub const HEAD: f32 = 26.0;
-    pub const LOGO: f32 = 18.0;
-    pub const ROW: f32 = 18.0;
+    pub const LOGO: f32 = 13.0;
+    pub const TITLE: f32 = 18.0;
+    pub const ROW: f32 = 17.0;
+    /// The square before a name that says which part of a bar it is.
+    pub const KEY: f32 = 7.0;
     pub const CURVE: f32 = 28.0;
     /// The room above and below a line between two parts.
     pub const RULE: f32 = 6.0;
     pub const BAR: f32 = 3.0;
     pub const BAR_ROOM: f32 = 10.0;
+    /// The bar that shows what a memory is used for.
+    pub const KINDS_BAR: f32 = 5.0;
+    /// Pictures of fewer lines than this have a panel without the parts that explain the others: letters no smaller than
+    /// they can be read ([`super::scale`]) leave no room for them over the title's minimap.
+    pub const WHOLE_FROM: u32 = 860;
     /// How solid the ground is (of 255).
     pub const GROUND: u8 = 230;
 }
@@ -613,9 +665,22 @@ fn low(times: &[f32]) -> Option<f32> {
 /// A frame this many times as long as the mean is a hitch the player feels.
 const HITCH: f32 = 2.0;
 
+/// `n` in groups of three digits, as [`tenths`] has its sign: 3,916 or 3 916.
+fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let first = (digits.len() - 1) % 3 + 1;
+    let (head, rest) = digits.split_at(first);
+    rest.as_bytes().chunks(3).fold(head.to_owned(), |all, three| format!("{all}\u{a0}{}", String::from_utf8_lossy(three)))
+}
+
+/// A name with its figure and, before it, the ink it has in the bar above.
+type Named = (Rgba, String, String);
+
 /// A part of the panel, from the top down.
 #[derive(Clone, Debug, PartialEq)]
 enum Part {
+    /// The logo, the engine with its version, and the console the game believes it runs on.
+    Title { engine: String, console: String },
     /// The frames shown a second, and those rendered with frame generation.
     Head { shown: String, rendered: Option<String> },
     /// A sentence.
@@ -627,6 +692,10 @@ enum Part {
     Curve(Vec<f32>),
     /// A memory's bar, filled to this share.
     Bar(f32),
+    /// The same in parts, each its share of the whole and its ink.
+    Kinds([(f32, Rgba); 5]),
+    /// What two of them are.
+    Keys([Option<Named>; 2]),
     Rule,
 }
 
@@ -635,17 +704,28 @@ impl Part {
     fn high(&self) -> f32 {
         use panel::*;
         match self {
+            Part::Title { .. } => TITLE,
             Part::Head { .. } => HEAD,
-            Part::Text(_) | Part::Row { .. } | Part::Pair(_) => ROW,
+            Part::Text(_) | Part::Row { .. } | Part::Pair(_) | Part::Keys(_) => ROW,
             Part::Curve(_) => CURVE,
             Part::Bar(_) => BAR_ROOM,
+            Part::Kinds(_) => BAR_ROOM + KINDS_BAR - BAR,
             Part::Rule => 2.0 * RULE + 1.0,
         }
     }
 }
 
-/// What the panel says of `data`.
-fn parts(data: &PanelData, say: Say) -> Vec<Part> {
+/// What both engines call the picture preset of the PS5 Pro ([`PanelData::preset`]).
+const PS5_PRO: &str = "PS5 Pro";
+
+/// The console as the title says it. The PS5 Pro's picture is one of the Series X: both are named.
+fn console(preset: &str) -> String {
+    if preset == PS5_PRO { format!("Series X \u{b7} {PS5_PRO}") } else { preset.to_owned() }
+}
+
+/// What the panel says of `data` on a picture `height` lines high.
+fn parts(data: &PanelData, height: u32, say: Say) -> Vec<Part> {
+    let whole = height >= panel::WHOLE_FROM;
     let line = |name: &str, short, value: String, ink, after: String| Part::Row {
         name: name.to_owned(),
         short,
@@ -656,10 +736,13 @@ fn parts(data: &PanelData, say: Say) -> Vec<Part> {
     let row = |name: &str, value: String, after: String| line(name, None, value, ink::TEXT, after);
     let wrong = |name: &str, value: String| line(name, None, value, ink::WARN, String::new());
     let per = data.per.max(1);
-    let mut out = vec![Part::Head {
-        shown: format!("{:.0}", data.fps * f64::from(per)),
-        rendered: (per > 1).then(|| say_with(say, "f3.rendered", &format!("{:.0}", data.fps))),
-    }];
+    let mut out = vec![
+        Part::Title { engine: format!("{} {}", say(data.engine), env!("CARGO_PKG_VERSION")), console: console(data.preset) },
+        Part::Head {
+            shown: format!("{:.0}", data.fps * f64::from(per)),
+            rendered: (per > 1).then(|| say_with(say, "f3.rendered", &format!("{:.0}", data.fps))),
+        },
+    ];
     // While shaders are made, they are what holds it back.
     if data.shaders_left > 0 {
         out.push(Part::Text(say_with(say, "f3.shaders", &data.shaders_left.to_string())));
@@ -680,6 +763,10 @@ fn parts(data: &PanelData, say: Say) -> Vec<Part> {
         say_with(say, "f3.ms", &tenths(say, f64::from(1e3 / data.fps.max(0.1)))),
         say_with(say, "f3.longest", &format!("{longest:.0}")),
     ));
+    if let Some(ms) = data.longest.filter(|_| whole) {
+        let ink = if f64::from(ms) > 3e3 / data.fps.max(0.1) { ink::WARN } else { ink::TEXT };
+        out.push(line(say("f3.longest_minute"), None, say_with(say, "f3.ms", &format!("{ms:.0}")), ink, String::new()));
+    }
     // (Of the frames rendered, and said so where others are shown between them.)
     let low = low(&data.times).map_or_else(none, |low| match per {
         1 => format!("{low:.0} fps"),
@@ -699,8 +786,24 @@ fn parts(data: &PanelData, say: Say) -> Vec<Part> {
     let gb = |mb: u64| mb as f64 / 1024.0;
     if let Some((used, budget)) = data.vram.filter(|v| v.1 > 0) {
         let of = format!("/ {} {}", tenths(say, gb(budget)), say("cards.gb"));
-        out.push(row(say("cards.video_memory"), tenths(say, gb(used)), of));
-        out.push(Part::Bar(used as f32 / budget as f32));
+        let share = used as f32 / budget as f32;
+        match data.kinds.filter(|_| whole) {
+            None => {
+                out.push(row(say("cards.video_memory"), tenths(say, gb(used)), of));
+                out.push(Part::Bar(share));
+            }
+            // (The bar has the kinds' inks, so the figure says that it is nearly full.)
+            Some(kinds) => {
+                let ink = if ink::memory(share) == ink::CREAM { ink::TEXT } else { ink::memory(share) };
+                out.push(line(say("cards.video_memory"), None, tenths(say, gb(used)), ink, of));
+                let kinds = kinds.all(used);
+                out.push(Part::Kinds(kinds.map(|(_, mb, ink)| (mb as f32 / used.max(budget) as f32, ink))));
+                let named = |(name, mb, ink): (&str, u64, Rgba)| Some((ink, say(name).to_owned(), tenths(say, gb(mb))));
+                let left = (ink::OFF, say("f3.kind.left").to_owned(), tenths(say, gb(budget.saturating_sub(used))));
+                let [a, b, c, d, e] = kinds.map(named);
+                out.extend([Part::Keys([a, b]), Part::Keys([c, d]), Part::Keys([e, Some(left)])]);
+            }
+        }
     }
     if let Some(ram) = data.ram.filter(|r| r.total > 0) {
         let full = 1.0 - ram.free as f32 / ram.total as f32;
@@ -718,7 +821,6 @@ fn parts(data: &PanelData, say: Say) -> Vec<Part> {
     let making = &data.making;
     let size = |[w, h]: [u32; 2]| format!("{w}\u{d7}{h}");
     let sizes = data.render.map_or_else(String::new, |r| format!("{} \u{2192} ", size(r))) + &size(data.output);
-    out.push(row(say("look.console.label"), data.preset.to_owned(), String::new()));
     out.push(row(say("setting.resolution.label"), sizes, String::new()));
     out.push(match (making.upscaler(), making.mode) {
         (Some(name), Some(mode)) => row(&name, say(mode).to_owned(), String::new()),
@@ -741,6 +843,9 @@ fn parts(data: &PanelData, say: Say) -> Vec<Part> {
     out.push(line(say("setting.frame_generation.label"), Some(FG), generating, ink, String::new()));
     let traced = if data.ray_tracing { "f3.hardware" } else { "menu.choice.off" };
     out.push(row(say("f3.ray_tracing"), say(traced).to_owned(), String::new()));
+    if let Some(n) = data.pipelines.filter(|_| whole) {
+        out.push(row(say("f3.pipelines"), thousands(n), say("f3.ready").to_owned()));
+    }
     out
 }
 
@@ -758,6 +863,9 @@ struct Faces<'a> {
 /// The room between a row's name and its value, and before the word after it.
 const APART: f32 = 8.0;
 const AFTER: f32 = 4.0;
+/// Between two names of a bar's parts, and between a part's square and its name.
+const KEYS_APART: f32 = 16.0;
+const KEY_GAP: f32 = 5.0;
 
 /// How wide a row's value is with the word after it.
 fn value_width(f: &Faces, s: f32, value: &str, after: &str) -> f32 {
@@ -774,7 +882,9 @@ fn row_name<'n>(f: &Faces, name: &'n str, short: Option<&'n str>, room: f32) -> 
 fn want_words(parts: &[Part], fonts: &mut Type) {
     for part in parts {
         match part {
+            Part::Title { engine, console } => [engine, console].into_iter().for_each(|t| fonts.want(t)),
             Part::Head { rendered: Some(t), .. } | Part::Text(t) => fonts.want(t),
+            Part::Keys(both) => both.iter().flatten().for_each(|(_, name, value)| fonts.want(&format!("{name}{value}"))),
             Part::Row { name, value, after, .. } => [name, value, after].into_iter().for_each(|t| fonts.want(t)),
             Part::Pair(both) => both.iter().for_each(|(name, value)| fonts.want(&format!("{name}{value}"))),
             _ => {}
@@ -786,7 +896,7 @@ fn want_words(parts: &[Part], fonts: &mut Type) {
 pub fn paint_panel(data: &PanelData, height: u32, say: Say, fonts: &mut Type) -> Canvas {
     use panel::*;
     let s = scale(height);
-    let parts = parts(data, say);
+    let parts = parts(data, height, say);
     want_words(&parts, fonts);
     let px = |v: f32| (v * s).round() as u32;
     let [figure, text, strong] =
@@ -799,6 +909,12 @@ pub fn paint_panel(data: &PanelData, height: u32, say: Say, fonts: &mut Type) ->
     for part in &parts {
         let high = part.high() * s;
         match part {
+            Part::Title { engine, console } => {
+                let (base, logo) = (baseline(text, top, high), LOGO * s);
+                crate::mark::paint_logo(&mut c, left, top + (high - logo) / 2.0, logo);
+                c.text(strong, left + crate::mark::logo_width(logo) + 6.0 * s, base, engine, ink::TEXT);
+                c.text_right(text, right, base, console, ink::MUTED);
+            }
             Part::Head { shown, rendered } => {
                 let base = baseline(figure, top, high);
                 let x = c.text(figure, left, base, shown, fps_ink(data.fps));
@@ -806,8 +922,6 @@ pub fn paint_panel(data: &PanelData, height: u32, say: Say, fonts: &mut Type) ->
                 if let Some(rendered) = rendered {
                     c.text(text, x, base, &format!(" \u{b7} {rendered}"), ink::SUB);
                 }
-                let logo = LOGO * s;
-                crate::mark::paint_logo(&mut c, right - crate::mark::logo_width(logo), top + (high - logo) / 2.0, logo);
             }
             Part::Text(t) => {
                 c.text(text, left, baseline(text, top, high), &fit(text, t, right - left), ink::MUTED);
@@ -836,6 +950,30 @@ pub fn paint_panel(data: &PanelData, height: u32, say: Say, fonts: &mut Type) ->
                 c.round_rect(track, tall / 2.0, ink::OFF);
                 let filled = (track.w() * share.clamp(0.0, 1.0)).max(tall);
                 c.round_rect(Rect::new(left, track.y0, filled, tall), tall / 2.0, ink::memory(*share));
+            }
+            Part::Kinds(kinds) => {
+                let (tall, y, gap) = ((KINDS_BAR * s).round(), (top + 2.0 * s).round(), s.round().max(1.0));
+                c.round_rect(Rect::new(left, y, right - left, tall), tall / 2.0, ink::OFF);
+                let mut from = left;
+                for &(share, ink) in kinds {
+                    let wide = (right - left) * share;
+                    // (Less than a hair of it is there in its name's figure alone.)
+                    if wide > gap + 1.0 {
+                        c.round_rect(Rect::new(from.round(), y, (from + wide).round() - gap - from.round(), tall), 1.5 * s, ink);
+                    }
+                    from += wide;
+                }
+            }
+            Part::Keys(both) => {
+                let base = baseline(text, top, high);
+                let half = (right - left - KEYS_APART * s) / 2.0;
+                for (i, (ink, name, value)) in both.iter().enumerate().filter_map(|(i, one)| one.as_ref().map(|one| (i, one))) {
+                    let x = left + i as f32 * (half + KEYS_APART * s);
+                    let key = KEY * s;
+                    c.round_rect(Rect::new(x, top + (high - key) / 2.0, key, key), 2.0 * s, *ink);
+                    c.text(text, x + key + KEY_GAP * s, base, name, ink::MUTED);
+                    c.text_right(strong, x + half, base, value, ink::TEXT);
+                }
             }
             Part::Rule => c.rect(Rect::new(left, (top + RULE * s).round(), right - left, 1.0), ink::LINE),
         }
@@ -911,6 +1049,7 @@ mod tests {
     /// A panel with every figure, nothing wrong.
     fn full() -> PanelData {
         PanelData {
+            engine: "f3.engine.native",
             fps: 34.0,
             per: 2,
             limit: Some(Limit::Card),
@@ -920,6 +1059,9 @@ mod tests {
             times: vec![29.4; 400],
             latency: Some(41.6),
             vram: Some((6_560, 7_170)),
+            kinds: Some(Kinds { textures: 2_900, drawn: 1_350, buffers: 1_100, rays: 420 }),
+            longest: Some(76.4),
+            pipelines: Some(3_916),
             ram: Some(Ram { game: 13_700, free: 9_500, total: 32_400 }),
             preset: "Series X",
             render: Some([1706, 960]),
@@ -933,7 +1075,7 @@ mod tests {
     }
     /// The value of the row named `name`, with the word after it, and its ink.
     fn row(data: &PanelData, name: &str) -> Option<(String, Rgba)> {
-        parts(data, keys).into_iter().find_map(|part| match part {
+        parts(data, 1080, keys).into_iter().find_map(|part| match part {
             Part::Row { name: n, value, ink, after, .. } if n == name => {
                 Some((format!("{value} {after}").trim_end().to_owned(), ink))
             }
@@ -1201,12 +1343,13 @@ mod tests {
     #[test]
     fn the_panel_gives_the_figures_it_has() {
         let data = full();
-        assert_eq!(row(&data, "cards.video_memory"), Some(("6,4 / 7,0 cards.gb".into(), ink::TEXT)));
+        // (Nearly full: amber, as its bar was before that said what is in it.)
+        assert_eq!(row(&data, "cards.video_memory"), Some(("6,4 / 7,0 cards.gb".into(), ink::WARN)));
         assert_eq!(row(&data, "f3.ram"), Some(("13,4 / 32 cards.gb".into(), ink::TEXT)));
         let sizes = "1706\u{d7}960 \u{2192} 2560\u{d7}1440";
         assert_eq!(row(&data, "setting.resolution.label"), Some((sizes.into(), ink::TEXT)));
         assert_eq!(row(&data, "DLSS 4"), Some(("menu.choice.quality".into(), ink::TEXT)));
-        let bars = |d: &PanelData| parts(d, keys).iter().filter(|p| matches!(p, Part::Bar(_))).count();
+        let bars = |d: &PanelData| parts(d, 1080, keys).iter().filter(|p| matches!(p, Part::Bar(_) | Part::Kinds(_))).count();
         assert_eq!(bars(&data), 1);
         // The PC's memory nearly full: what is left of it, and its bar.
         let short = PanelData { ram: Some(Ram { game: 11_300, free: 1_430, total: 16_200 }), ..full() };
@@ -1223,7 +1366,7 @@ mod tests {
             making: making(Up::Own, FgRun::Off, None),
             ..full()
         };
-        let said = parts(&none, keys);
+        let said = parts(&none, 1080, keys);
         assert!(said.iter().any(|p| matches!(p, Part::Pair([a, b]) if a.1 == "\u{2013}" && b.1 == "\u{2013}")));
         assert_eq!(row(&none, "f3.low").unwrap().0, "\u{2013}");
         assert_eq!(row(&none, "setting.resolution.label").unwrap().0, "2560\u{d7}1440");
@@ -1231,17 +1374,17 @@ mod tests {
         assert_eq!((row(&none, "cards.video_memory"), row(&none, "f3.ram")), (None, None));
         // Shaders being made stand in the sentence's place: the panel stays as high.
         let made = PanelData { shaders_left: 12, ..full() };
-        assert_eq!(panel_height(&parts(&made, keys), 1.0), panel_height(&parts(&data, keys), 1.0));
-        assert!(parts(&made, keys).contains(&Part::Text("f3.shaders".into())));
+        assert_eq!(panel_height(&parts(&made, 1080, keys), 1.0), panel_height(&parts(&data, 1080, keys), 1.0));
+        assert!(parts(&made, 1080, keys).contains(&Part::Text("f3.shaders".into())));
     }
 
     #[test]
-    fn the_panel_is_as_high_as_its_parts_and_a_third_of_what_it_was() {
+    fn the_panel_is_as_high_as_its_parts_and_under_half_of_what_it_was() {
         let mut fonts = Type::new(Box::new(Dots));
         let c = paint_panel(&full(), 1080, keys, &mut fonts);
-        assert_eq!((c.w, c.h), (256, panel_height(&parts(&full(), keys), 1.0) as i32));
+        assert_eq!((c.w, c.h), (256, panel_height(&parts(&full(), 1080, keys), 1.0) as i32));
         // (376 x 715 pixels before, on a 1080-line picture.)
-        assert!(c.w * c.h * 100 <= 376 * 715 * 35, "{}x{}", c.w, c.h);
+        assert!(c.w * c.h * 100 <= 376 * 715 * 45, "{}x{}", c.w, c.h);
         // Rounded: the corner is clear, the ground is painted.
         assert_eq!(c.at(0, 0)[3], 0);
         assert!(c.at(c.w / 2, 3)[3] >= panel::GROUND);
@@ -1272,9 +1415,14 @@ mod tests {
             ..full()
         };
         for height in [720, 1080, 1440, 2160] {
-            let end = corner((height * 16 / 9, height)).1 + panel_height(&parts(&most, keys), scale(height));
+            let end = corner((height * 16 / 9, height)).1 + panel_height(&parts(&most, height, keys), scale(height));
             assert!(end < height as f32 * 0.5, "{height} lines: ends at {end}");
         }
+    }
+
+    #[test]
+    fn the_title_names_the_console_and_the_ps5_pros_picture() {
+        assert_eq!(["Series S", "Series X", PS5_PRO].map(console), ["Series S", "Series X", "Series X \u{b7} PS5 Pro"]);
     }
 
     /// Every word of every language, with the widest figures: nothing is cut nor meets its neighbour, and every letter
@@ -1318,7 +1466,7 @@ mod tests {
                 let s = scale(height);
                 let px = |v: f32| (v * s).round() as u32;
                 for data in &wide {
-                    let parts = parts(data, say);
+                    let parts = parts(data, height, say);
                     want_words(&parts, &mut fonts);
                     let [figure, text, strong] = fonts.atlases([
                         (Face::Bold, px(panel::FIGURE_PX)),
@@ -1354,6 +1502,15 @@ mod tests {
                                 has(name);
                                 w + text.measure(name) as f32 + APART * s + strong.measure(value) as f32
                             }),
+                            Part::Title { engine, console } => {
+                                [engine, console].iter().for_each(|t| has(t));
+                                crate::mark::logo_width(panel::LOGO * s) + (6.0 + APART) * s + (strong.measure(engine) + text.measure(console)) as f32
+                            }
+                            // (Each has half the panel.)
+                            Part::Keys(both) => both.iter().flatten().fold(0.0f32, |w, (_, name, value)| {
+                                has(name);
+                                w.max((text.measure(name) + strong.measure(value)) as f32 + (panel::KEY + KEY_GAP + 4.0) * s)
+                            }) * 2.0 + KEYS_APART * s,
                             _ => 0.0,
                         };
                         assert!(wide <= room, "{tag}, {height} lines: {part:?} takes {wide} of {room}");

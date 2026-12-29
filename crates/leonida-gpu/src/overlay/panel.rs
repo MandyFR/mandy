@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use leonida_menu::hud::{self, PanelData, Ram};
+use leonida_menu::hud::{self, Kinds, PanelData, Ram};
 
 use super::perf::Size;
 use super::{facts, pill};
@@ -63,12 +63,62 @@ impl Times {
     }
 }
 
-/// While the panel shows: when its numbers next change, the frames' times, the
+/// The longest frame of each of the last sixty seconds, in ms.
+struct Minute {
+    /// The second of the last frame, and each second's longest at its place.
+    second: u64,
+    ms: [f32; 60],
+}
+
+impl Default for Minute {
+    fn default() -> Self {
+        Minute {
+            second: Default::default(),
+            ms: [0.0; 60],
+        }
+    }
+}
+
+impl Minute {
+    /// A frame of `ms` ended `second` seconds after the panel's first.
+    fn push(&mut self, second: u64, ms: f32) {
+        // (The seconds since the last frame, but for this one's, had none that ended in them.)
+        for passed in (self.second + 1..=second).rev().take(self.ms.len()) {
+            self.ms[passed as usize % 60] = 0.0;
+        }
+        self.second = second;
+        let longest = &mut self.ms[second as usize % 60];
+        *longest = longest.max(ms);
+    }
+
+    fn longest(&self) -> Option<f32> {
+        self.ms.iter().copied().reduce(f32::max).filter(|&ms| ms > 0.0)
+    }
+}
+
+/// The card's memory in use by what it is for: the layer's own account.
+fn kinds() -> Kinds {
+    use crate::hostmem::{Place, Pool};
+    let account = crate::hostmem::now();
+    let of = |pools: &[Pool]| pools.iter().map(|&p| account.pools[p as usize][Place::Card as usize]).sum::<u64>();
+    // (What is free in the heaps is there for the textures: nearly all of it is in theirs.)
+    let free = account.free[Place::Card as usize];
+    Kinds {
+        textures: (of(&[Pool::Streamed]) + free) >> 20,
+        drawn: of(&[Pool::Textures, Pool::AliasPool]) >> 20,
+        buffers: of(&[Pool::Copies, Pool::FedHeap, Pool::Geometry, Pool::Bind, Pool::Upload, Pool::ReadBack]) >> 20,
+        rays: of(&[Pool::RayTracing]) >> 20,
+    }
+}
+
+/// While the panel shows: since when, when its numbers next change, the frames' times, the
 /// processor's use and its painter.
 struct Shown {
+    since: Instant,
     next: Instant,
     last: Instant,
     times: Times,
+    minute: Minute,
     cpu: facts::Cpu,
     /// One more each time the panel shows: its painter shows only its own
     /// session's pictures.
@@ -95,12 +145,14 @@ pub(super) fn frame(now: Instant) {
         // The first frame: no time of its own yet.
         let session = SESSIONS.fetch_add(1, Ordering::Relaxed) + 1;
         *held = Some(Shown {
+            since: now,
             next: now,
             last: now,
             times: Times {
                 ms: Vec::with_capacity(KEPT),
                 next: 0,
             },
+            minute: Minute::default(),
             cpu: facts::Cpu::default(),
             session,
             to_paint: painter(session),
@@ -108,7 +160,10 @@ pub(super) fn frame(now: Instant) {
         return;
     };
     let took = now.saturating_duration_since(std::mem::replace(&mut shown.last, now));
-    shown.times.push(took.as_secs_f32() * 1e3);
+    let took = took.as_secs_f32() * 1e3;
+    shown.times.push(took);
+    let second = now.saturating_duration_since(shown.since).as_secs();
+    shown.minute.push(second, took);
     if now < shown.next {
         return;
     }
@@ -131,6 +186,7 @@ fn gathered(fps: f64, shown: &mut Shown, output: (u32, u32)) -> PanelData {
     let generating = pill::Generating::now();
     let feature = pill::dlss_feature();
     PanelData {
+        engine: "f3.engine.stable",
         fps,
         per: generating.per.max(1),
         limit: pill::limit(),
@@ -140,6 +196,9 @@ fn gathered(fps: f64, shown: &mut Shown, output: (u32, u32)) -> PanelData {
         times: shown.times.oldest_first(),
         latency: leonida_core::latency::newest(),
         vram: super::live_figures().1,
+        kinds: Some(kinds()),
+        longest: shown.minute.longest(),
+        pipelines: Some(crate::pipeline::there()).filter(|&n| n > 0),
         ram: facts::memory().map(|[total, free, _]| Ram {
             game: crate::host::process_memory().0 >> 20,
             free: free >> 20,
@@ -202,6 +261,22 @@ fn paint_loop(from: Receiver<(PanelData, u32)>, session: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_longest_frame_of_a_minute_is_forgotten_after_it() {
+        let mut m = Minute::default();
+        assert_eq!(m.longest(), None);
+        [(0, 20.0), (0, 90.0), (1, 30.0), (59, 25.0)].into_iter().for_each(|(at, ms)| m.push(at, ms));
+        assert_eq!(m.longest(), Some(90.0));
+        m.push(60, 21.0);
+        assert_eq!(m.longest(), Some(30.0));
+        // A stop longer than a minute: nothing before it counts.
+        m.push(500, 400_000.0);
+        m.push(501, 22.0);
+        assert_eq!(m.longest(), Some(400_000.0));
+        m.push(560, 22.0);
+        assert_eq!(m.longest(), Some(22.0));
+    }
 
     #[test]
     fn the_last_frame_times_are_kept_oldest_first() {
