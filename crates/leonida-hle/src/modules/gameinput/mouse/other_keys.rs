@@ -669,16 +669,8 @@ fn native_flight(lines: &Lines, whole: bool) -> Vec<(&'static str, &'static str,
 
 /// Writes `plan` into a `controls.ini`'s text and entries.
 fn put_in(plan: &Plan, raw_text: &mut String, entries: &mut HashMap<String, String>, letters: &Letters) {
-    if !plan.whole && plan.binds.iter().any(|(key, _)| key.starts_with("flight")) {
-        // One aircraft key in the file and it is the whole of them ([`build_bindings`]): those it had unsaid are said.
-        let flies = |key: &str| key.starts_with("flight") && !matches!(key, "flight_mouse" | "flightmouse");
-        if !parse_ini_text(raw_text).keys().any(|key| flies(key)) {
-            for (key, value) in CLASSIC_PRESET.iter().filter(|(key, _)| flies(key)) {
-                let here = placed(value, letters);
-                *raw_text = upsert_ini_key(raw_text, key, &[], &here);
-                entries.insert((*key).to_owned(), here);
-            }
-        }
+    if !plan.whole && plan.binds.iter().any(|(key, _)| flies(key)) {
+        say_what_flies(raw_text, entries, letters);
     }
     if plan.whole {
         // (The two keys of an online session are no part of a layout made elsewhere.)
@@ -743,16 +735,18 @@ pub(crate) fn own_folder() -> PathBuf {
 /// copied first: nothing changes where it cannot be.
 pub(crate) fn take(plan: &Plan) -> Result<PathBuf, String> {
     keep_a_copy(&own_file())?;
-    mutate_and_save(|s| {
-        say_the_keys_here(s);
-        put_in(plan, &mut s.raw_text, &mut s.entries, &s.letters);
-        s.sens = plan.sensitivity.unwrap_or(s.sens);
-        s.invert_y = plan.invert_y.unwrap_or(s.invert_y);
-        if let Some(scale) = plan.walk_scale {
-            WALK_SCALE_BITS.store(scale.to_bits(), Ordering::Relaxed);
-        }
-        mark_custom(s);
-    })
+    mutate_and_save(|s| take_into(s, plan))
+}
+
+fn take_into(s: &mut LiveStore, plan: &Plan) {
+    say_the_keys_here(s);
+    put_in(plan, &mut s.raw_text, &mut s.entries, &s.letters);
+    s.sens = plan.sensitivity.unwrap_or(s.sens);
+    s.invert_y = plan.invert_y.unwrap_or(s.invert_y);
+    if let Some(scale) = plan.walk_scale {
+        WALK_SCALE_BITS.store(scale.to_bits(), Ordering::Relaxed);
+    }
+    mark_custom(s);
 }
 
 /// The text of the file at `path`, if it is one and no larger than such a file.
@@ -816,6 +810,21 @@ pub(crate) fn find() -> Option<(PathBuf, Plan)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The keys of another port, taken by a player on another keyboard than a US one: those it does not name stay under their fingers.
+    #[test]
+    fn what_the_other_file_does_not_name_stays_at_its_place() {
+        use super::super::tests::{AZERTY_LETTERS, store_of, ways};
+        for text in ["profile = classic\n", "profile = modern\n", "profile = custom\njump = J\n"] {
+            let mut s = store_of(text, AZERTY_LETTERS);
+            assert_eq!(ways(&s), "Z Q S D", "{text}");
+            take_into(&mut s, &plan_of("Horn = K\n"));
+            s.rebuild();
+            for s in [&s, &store_of(&s.raw_text, AZERTY_LETTERS)] {
+                assert_eq!((s.profile, ways(s).as_str(), s.bindings.left_trigger_vk, s.bindings.horn_vks.as_slice()), (Profile::Custom, "Z Q S D", b'W', &b"K"[..]), "{text}");
+            }
+        }
+    }
 
     /// A file with one aircraft key: the others were unsaid, and are said where they are on the player's keyboard.
     #[test]

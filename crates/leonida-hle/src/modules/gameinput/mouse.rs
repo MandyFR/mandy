@@ -1364,9 +1364,7 @@ fn bindings_with(custom: &HashMap<String, String>, letters: &Letters, place: &dy
     // A file that names no pilot-seat flight key (Modern, or a Custom layout
     // made before them) flies on the Classic PC keys, so a plane takes WASD out
     // of the box. Once the file names one, it is the whole flight layout.
-    let names_flight = custom
-        .keys()
-        .any(|key| key.starts_with("flight") && key != "flight_mouse" && key != "flightmouse");
+    let names_flight = custom.keys().any(|key| flies(key));
     let flight_keys = |names: &[&str]| -> Vec<u8> {
         if names_flight {
             return optional_keys(names);
@@ -1974,7 +1972,9 @@ fn keys_text(s: &LiveStore, control_key: &str) -> String {
         .chain(meta.aliases.iter().copied())
         .find_map(|k| s.entries.get(k))
         .map(|raw| if s.profile == Profile::Custom { raw.clone() } else { placed(raw, &s.letters) });
-    let usual = || placed(meta.default_text, if not_on_foot(meta.key) { &s.letters } else { &s.defaults });
+    // (Where the file has some of the aircraft's lines, what they do not say has no key: [`bindings_with`].)
+    let silent = flies(meta.key) && s.entries.keys().any(|key| flies(key));
+    let usual = || if silent { "(unbound)".to_owned() } else { placed(meta.default_text, if not_on_foot(meta.key) { &s.letters } else { &s.defaults }) };
     match lookup {
         Some(raw) => {
             let trimmed = raw.trim();
@@ -1999,6 +1999,32 @@ fn keys_text(s: &LiveStore, control_key: &str) -> String {
     }
 }
 
+/// Whether the line `key` is one of the aircraft's keys (`flight_mouse` is a switch).
+fn flies(key: &str) -> bool {
+    key.starts_with("flight") && !matches!(key, "flight_mouse" | "flightmouse")
+}
+
+/// One of the aircraft's keys in a file and it is the whole of them ([`bindings_with`]): before a file gets its first, it says
+/// them all, as they are on a keyboard with `letters`.
+fn say_what_flies(raw_text: &mut String, entries: &mut HashMap<String, String>, letters: &Letters) {
+    if parse_ini_text(raw_text).keys().any(|key| flies(key)) {
+        return;
+    }
+    for (key, keys) in CLASSIC_PRESET.iter().filter(|(key, _)| flies(key)) {
+        let here = placed(keys, letters);
+        *raw_text = upsert_ini_key(raw_text, key, &[], &here);
+        entries.insert((*key).to_owned(), here);
+    }
+}
+
+/// Whether a line of `entries` says the keys of the control `key`, or that it has none: `none` is the whole of a line, and
+/// one of which no key is known leaves a control on foot where it is without one ([`key_list`]).
+fn says_keys(entries: &HashMap<String, String>, key: &str) -> bool {
+    let aliases = CONTROLS.iter().find(|m| m.key == key).map_or(&[][..], |m| m.aliases);
+    let mut lines = std::iter::once(key).chain(aliases.iter().copied()).filter_map(|name| entries.get(name));
+    lines.any(|line| clean_binding(line).is_some() || line.split(',').any(|name| parse_vk(name.trim()).is_some()))
+}
+
 /// Before one key changes, the file says the others as they are on this keyboard: from then on its lines are the player's
 /// own, and count as they are written. On a US keyboard they say that already.
 fn say_the_keys_here(s: &mut LiveStore) {
@@ -2010,7 +2036,7 @@ fn say_the_keys_here(s: &mut LiveStore) {
     let said: Vec<(&str, String)> = if s.profile == Profile::Custom {
         // (Its lines are said. A control on foot without one would go back to its US letter, and the one that has its
         // place there too, once a line has either key.)
-        let unsaid = rows().filter(|(key, keys)| !not_on_foot(key) && !has_binding(&s.entries, key) && moved(keys));
+        let unsaid = rows().filter(|(key, keys)| !not_on_foot(key) && !says_keys(&s.entries, key) && moved(keys));
         unsaid.map(|(key, keys)| (key, placed(keys, &s.defaults))).collect()
     } else {
         let lines: Vec<(&str, &str)> = if s.profile == Profile::Classic { CLASSIC_PRESET.to_vec() } else { rows().collect() };
@@ -2035,6 +2061,9 @@ fn say_the_keys_here(s: &mut LiveStore) {
 fn give_keys(s: &mut LiveStore, meta: &ControlMeta, text: &str) {
     if !is_function_key(meta.key) {
         say_the_keys_here(s);
+    }
+    if flies(meta.key) {
+        say_what_flies(&mut s.raw_text, &mut s.entries, &s.letters);
     }
     for &alias in meta.aliases {
         s.entries.remove(alias);
@@ -2232,6 +2261,9 @@ fn import_into(s: &mut LiveStore, c: &ControlsImport) {
     }
     if c.binds.iter().any(|(key, _)| !is_function_key(key)) {
         say_the_keys_here(s);
+    }
+    if c.binds.iter().any(|(key, _)| flies(key)) {
+        say_what_flies(&mut s.raw_text, &mut s.entries, &s.letters);
     }
     for (key, value) in &c.binds {
         let Some(meta) = CONTROLS.iter().find(|m| m.key == *key) else { continue };
@@ -4835,7 +4867,7 @@ pub(crate) mod tests {
     }
 
     /// What `leonida_core::pad::letters_in_layout` gives on other keyboards.
-    const AZERTY_LETTERS: Letters = *b"QBCDEFGHIJKLMNOPARSTUVZXYW";
+    pub(super) const AZERTY_LETTERS: Letters = *b"QBCDEFGHIJKLMNOPARSTUVZXYW";
     const QWERTZ_LETTERS: Letters = *b"ABCDEFGHIJKLMNOPQRSTUVWXZY";
     const DVORAK_LETTERS: Letters = *b"AXJE\xBEUIDCHTNMBRL\xDEPOYGK\xBCQF\xBA";
     const KEYBOARDS: [(&str, Letters); 4] =
@@ -4854,7 +4886,7 @@ pub(crate) mod tests {
         flight_fire = SPACE, NUM0\nflight_gear = G\nprofile = classic\nkeyboard_driving = 1\nvehicle_auto_center = 1\n";
 
     /// The store as the start makes it of a file with this text, for a keyboard with these letters.
-    fn store_of(text: &str, letters: Letters) -> LiveStore {
+    pub(super) fn store_of(text: &str, letters: Letters) -> LiveStore {
         let (mut raw_text, mut entries) = (text.to_owned(), parse_ini_text(text));
         let profile = load_profile(&mut raw_text, &mut entries);
         let mut s = LiveStore {
@@ -4882,7 +4914,7 @@ pub(crate) mod tests {
     }
 
     /// Up, left, down, right.
-    fn ways(s: &LiveStore) -> String {
+    pub(super) fn ways(s: &LiveStore) -> String {
         let b = &s.bindings;
         let one = |keys: &Vec<u8>| keys.iter().map(|&vk| vk_name(vk)).collect::<Vec<_>>().join("+");
         [&b.move_up, &b.move_left, &b.move_down, &b.move_right].map(one).join(" ")
@@ -5038,7 +5070,9 @@ pub(crate) mod tests {
     /// A file that is the Modern layout, its lines written out or some of them.
     #[test]
     fn the_modern_layout_with_lines_is_under_the_same_fingers_too() {
-        let whole: String = Profile::Modern.preset().iter().map(|(key, keys)| format!("{key} = {keys}\n")).collect();
+        let rows = CONTROLS.iter().filter(|m| !is_function_key(m.key) && !m.key.starts_with("online")).map(|m| (m.key, m.default_text));
+        let whole: String = rows.chain(ROWLESS).map(|(key, keys)| format!("{key} = {keys}\n")).collect();
+        assert!(whole.contains("move_up = W\n") && whole.contains("map = M\n"));
         for text in ["move_up = W\n".to_owned(), "profile = modern\nmove_up = W\naim_key = Z\n".to_owned(), whole + "profile = modern\n"] {
             let mut s = store_of(&text, AZERTY_LETTERS);
             assert_eq!((s.profile, ways(&s).as_str()), (Profile::Modern, "Z Q S D"), "{text}");
@@ -5050,6 +5084,157 @@ pub(crate) mod tests {
                 assert_eq!(*had, has, "{text}");
             }
         }
+    }
+
+    /// One line of the aircraft's in a file and it is the whole of them: what flies is as it was, by the keys that are played and not only by those F1 shows.
+    #[test]
+    fn what_flies_stays_when_another_key_changes() {
+        for (name, letters) in KEYBOARDS {
+            for text in [CLASSIC_FILE, "profile = modern\n", "profile = custom\njump = J\n"] {
+                let mut s = store_of(text, letters);
+                let before = s.bindings.flight.clone();
+                assert!(!before.throttle_up.is_empty() && !before.gear.is_empty(), "{name}");
+                give_keys(&mut s, control("reload"), "K");
+                s.rebuild();
+                assert!(s.bindings.flight == before, "{name}: {}", s.raw_text);
+                assert!(store_of(&s.raw_text, letters).bindings.flight == before, "{name}, at the next start: {}", s.raw_text);
+            }
+        }
+    }
+
+    /// One aircraft key changed, in F1 or by a settings file, leaves the nine others: a file that has one of them has them all.
+    #[test]
+    fn one_aircraft_key_changed_leaves_the_others() {
+        for (name, letters) in KEYBOARDS {
+            for text in [CLASSIC_FILE, "", "profile = modern\n", "profile = custom\njump = J\n", "profile = modern\nflight_mouse = 1\n"] {
+                for (key, vks) in [("J", vec![b'J']), ("none", vec![])] {
+                    let want = FlightBinds { gear: vks, ..store_of(text, letters).bindings.flight.clone() };
+                    let mut changed = store_of(text, letters);
+                    give_keys(&mut changed, control("flight_gear"), key);
+                    let mut taken = store_of(text, letters);
+                    import_into(&mut taken, &ControlsImport { binds: vec![("flight_gear", key.to_owned())], ..Default::default() });
+                    for (how, mut s) in [("in F1", changed), ("by a settings file", taken)] {
+                        s.rebuild();
+                        assert_eq!(s.bindings.flight, want, "{how}, {name}, gear = {key}:\n{}", s.raw_text);
+                        assert_eq!(store_of(&s.raw_text, letters).bindings.flight, want, "{how}, {name}, at the next start:\n{}", s.raw_text);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A file with some of the aircraft's lines only, as F1 left them before: it says that the others have no key, and each can be put back.
+    #[test]
+    fn an_aircraft_key_that_is_not_played_is_shown_as_none() {
+        for (name, letters) in KEYBOARDS {
+            let mut s = store_of("flight_throttle_up = B\nflight_fire = ?\nprofile = custom\n", letters);
+            for key in ["flight_gear", "flight_fire", "flight_yaw_left"] {
+                assert_eq!(keys_text(&s, key), "(unbound)", "{name}, {key}");
+                give_usual_keys(&mut s, control(key));
+                s.rebuild();
+            }
+            assert_eq!(["flight_throttle_up", "flight_gear", "flight_fire", "flight_roll_left"].map(|key| keys_text(&s, key)), ["B", placed("G", &letters).as_str(), "Space, Num0", "(unbound)"], "{name}");
+            assert_eq!((&s.bindings.flight.gear[..], &s.bindings.flight.fire[..]), (&[letters[usize::from(b'G' - b'A')]][..], &[0x20, 0x60][..]), "{name}");
+            assert_eq!(s.bindings.flight.yaw_left, store_of("", letters).bindings.flight.yaw_left, "{name}");
+        }
+    }
+
+    /// The lines of a layout by their other names: those go when the keys are said, or they would count before the new ones.
+    #[test]
+    fn lines_by_their_other_names_are_said_too() {
+        let names = [("move_up", "moveup"), ("move_left", "moveleft"), ("cover", "rb"), ("aim_key", "lt")];
+        let text = names.iter().fold(CLASSIC_FILE.to_owned(), |text, (key, other)| text.replace(&format!("\n{key} ="), &format!("\n{other} =")));
+        for (name, letters) in KEYBOARDS {
+            let mut s = store_of(&text, letters);
+            assert_eq!(s.profile, Profile::Classic, "{name}");
+            let (before, played) = (all_keys(&s), ways(&s));
+            give_keys(&mut s, control("jump"), "J");
+            s.rebuild();
+            for s in [&s, &store_of(&s.raw_text, letters)] {
+                assert_eq!(ways(s), played, "{name}");
+                for (had, has) in before.iter().zip(all_keys(s)).filter(|(had, _)| had.0 != "jump") {
+                    assert_eq!(*had, has, "{name}");
+                }
+            }
+        }
+    }
+
+    /// A line of which no key is known is as good as none: its control is at its place, and stays there.
+    #[test]
+    fn a_line_without_a_known_key_moves_nothing() {
+        for (name, letters) in KEYBOARDS {
+            for key in ["A", "Q", "W", "Z"] {
+                let mut s = store_of("move_up = nothing\ncover = ?\nprofile = custom\n", letters);
+                let before = all_keys(&s);
+                give_keys(&mut s, control("reload"), key);
+                s.rebuild();
+                for s in [&s, &store_of(&s.raw_text, letters)] {
+                    for (had, has) in before.iter().zip(all_keys(s)).filter(|(had, _)| had.0 != "reload" && !had.0.starts_with("online")) {
+                        assert_eq!(*had, has, "{name}, reload = {key}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same files on four keyboards, and the keys they have: the native engine's menu reads this table in its tests too, so both give these files the same
+    /// ones. (Not every file: with some of the aircraft's lines, those of a session, or `profile = classic` over a few lines, the two still differ.)
+    /// One key given to a control moves none of the others, now or at the next start.
+    #[test]
+    fn a_file_has_the_same_keys_in_both_engines() {
+        let mut rows = include_str!("mouse/same_keys.tsv").lines().map(|row| row.split('\t').collect::<Vec<_>>());
+        let controls = rows.next().expect("the controls").split_off(2);
+        let keys = |s: &LiveStore| -> Vec<String> {
+            let of = |control: &&str| match *control {
+                "camera" => s.bindings.look.to_vec(),
+                control => keys_text(s, control).split(',').filter_map(|name| parse_vk(name.trim())).collect(),
+            };
+            let names = |vks: Vec<u8>| if vks.is_empty() { "none".to_owned() } else { vks.into_iter().map(vk_name).collect::<Vec<_>>().join("+") };
+            controls.iter().map(of).map(names).collect()
+        };
+        // What F1 says is what is played. (Of a line that shoots or aims, this engine plays the first key.)
+        let played = |s: &LiveStore, text: &str| {
+            for control in controls.iter().filter(|control| **control != "camera") {
+                let said: Vec<u8> = keys_text(s, control).split(',').filter_map(|name| parse_vk(name.trim())).collect();
+                let first = said.first().copied().unwrap_or(0);
+                let b = &s.bindings;
+                let right = match *control {
+                    "move_up" => b.move_up == said,
+                    "move_left" => b.move_left == said,
+                    "move_down" => b.move_down == said,
+                    "move_right" => b.move_right == said,
+                    "aim_key" => b.left_trigger_vk == first,
+                    "shoot_key" => b.right_trigger_vk == first,
+                    _ => {
+                        let buttons = [("cover", RIGHT_SHOULDER), ("jump", X), ("reload", B), ("view", VIEW), ("look_behind", RIGHT_STICK), ("enter_vehicle", Y), ("interact", RIGHT)];
+                        let bit = buttons.iter().find(|(of, _)| of == control).expect("its button").1;
+                        said.iter().all(|vk| pressing(s, bit).contains(vk))
+                    }
+                };
+                assert!(right, "{control} is not played as F1 says it, {said:?}:\n{text}");
+            }
+        };
+        let mut seen = 0;
+        for row in rows {
+            let (text, name) = (row[0].replace('|', "\n"), row[1]);
+            let letters = KEYBOARDS.iter().find(|(of, _)| *of == name).expect("a keyboard").1;
+            assert_eq!(keys(&store_of(&text, letters)), row[2..], "{name}:\n{text}");
+            played(&store_of(&text, letters), &text);
+            for key in ["A", "Q", "W", "Z", "Y"] {
+                let mut s = store_of(&text, letters);
+                give_keys(&mut s, control("reload"), key);
+                s.rebuild();
+                for s in [&s, &store_of(&s.raw_text, letters)] {
+                    played(s, &s.raw_text);
+                    // (The camera's keys have no line, and give way to one that has theirs.)
+                    for ((control, had), has) in controls.iter().zip(&row[2..]).zip(keys(s)).filter(|((control, _), _)| **control != "camera") {
+                        assert_eq!(if *control == "reload" { key } else { had }, has, "{control}, reload = {key}, {name}:\n{text}");
+                    }
+                }
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, 160, "the rows of the table");
     }
 
     #[test]
@@ -5187,6 +5372,18 @@ pub(crate) mod tests {
         assert_eq!(clicks(&bound("shoot_key = Mouse2\n"), false, false)[1], SHOOTS);
     }
 
+    /// A click that a control of the wheel has does that there, and does not fire from the car too.
+    #[test]
+    fn a_click_of_the_wheels_does_not_fire_from_the_car() {
+        for control in ["horn", "radio_wheel", "headlights", "handbrake"] {
+            for (text, mb) in [(format!("{control} = Mouse1\n"), MB_LEFT), (format!("{control} = Mouse2\nshoot_key = X\n"), MB_LEFT)] {
+                let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, 0.0);
+                apply_driving_overrides(&bound(&text), &[], mb, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+                assert_eq!(buttons, if text.contains("Mouse1") { 0 } else { RIGHT_SHOULDER }, "{text}");
+            }
+        }
+    }
+
     #[test]
     fn unarmed_the_click_that_shoots_melees() {
         let swapped = bound("shoot_key = Mouse2\naim_key = Mouse1\n");
@@ -5259,8 +5456,10 @@ pub(crate) mod tests {
         // SAFETY: room for as many as is said.
         let n = unsafe { GetKeyboardLayoutList(layouts.len() as i32, layouts.as_mut_ptr()) };
         let letters = || store().lock().unwrap_or_else(|e| e.into_inner()).letters;
-        // (A layout of no keyboard first, so that each one is a change.)
-        let other = || store().lock().unwrap_or_else(|e| e.into_inner()).has_keyboard(DVORAK_LETTERS);
+        // (Letters of no keyboard first, the alphabet from its end, so that each one is a change, whatever this PC has.)
+        let mut none = US_LETTERS;
+        none.reverse();
+        let other = || store().lock().unwrap_or_else(|e| e.into_inner()).has_keyboard(none);
         for &layout in &layouts[..n.max(0) as usize] {
             other();
             let rev = CONFIG_REV.load(Ordering::Acquire);
