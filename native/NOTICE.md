@@ -1437,7 +1437,9 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
   the panels' empty texts (`panels/paint.rs`, `02cf4ed`).
 - From vodka-continued (GPL-3.0-or-later), later than that: which program's dispatches are held, and to what (`render/runaway.rs`, `2ceec4f`, samblian);
   that a reflection without end is bright, not black (`shaders/rr_energy.hlsl`, `5f4b424`, after Bionov's for larp-more-better);
-  that a table too long for its room is refused (`render/recorder.rs`, `563f991`, Ibn_razzi after hungryshark).
+  that a table too long for its room is refused (`render/recorder.rs`, `563f991`, Ibn_razzi after hungryshark);
+  that a DLSS model not chosen goes by the usual engine's rule, not M at every quality (`render/dlss.rs`, `given`, `866b032c`, Ibn_razzi): the idea and
+  their measure of it, 37 against 34 frames a second at 4K Quality on an RTX 4070 SUPER. The rule is the one this project had (`docs/credits.md`).
 
 `crates/leonida-native-pc/src/system/aim.rs` (`Press`), `streamed.rs` (`ASKS`)
 

@@ -1575,7 +1575,7 @@ list of ours where they stand.
 | `ray_reconstruction` | `LEONIDA_NATIVE_RR` | DLSS takes the noise out of traced light too (`rr.rs`): `off` if not set |
 | `rr_preset` | `LEONIDA_NATIVE_RR_PRESET` | the model for that, a letter: the library's own choice if not set |
 | `rr_raw` | `LEONIDA_NATIVE_RR_RAW` | from the next start, with that: the five programs behind the reflections in their raw forms (`render.raw.pack`: random numbers of its own for every pixel and frame, no ray left out), and the picture cleaned for the library (`rr/light.rs`): `off` if not set |
-| `dlss_preset` | `LEONIDA_NATIVE_DLSS_PRESET` | DLSS's model, a letter: M if not set, and K at the full size |
+| `dlss_preset` | `LEONIDA_NATIVE_DLSS_PRESET` | DLSS's model, a letter. Not set, or `auto` in the menu: K, and on an RTX 40 or 50 M at Performance and L at Ultra Performance, by the usual engine's own rule (`crates/leonida-gpu/src/dlss/by_mode.rs`, taken as it stands). A letter counts at every quality |
 | `fsr4_int8` | `LEONIDA_NATIVE_FSR4_INT8` | from the next start: FSR with the player's `amd_fidelityfx_upscaler_dx12.dll` in `fsr4-int8` in the earlier port folder (`LEONIDA_NATIVE_HOME`, else `%LOCALAPPDATA%\an earlier port`), in a copy of AMD's folder, whichever of those below that is |
 | `upscaler_sharpening` | `LEONIDA_NATIVE_SHARPENING` | how much the picture is sharpened after it (`sharpen.rs`), 0 to 1: 0.2 if not set. Nothing with the engine's own |
 | `upscaler_sharpener` | `LEONIDA_NATIVE_SHARPENER` | with what after DLSS: `rcas` or `cas` |

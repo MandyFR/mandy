@@ -40,6 +40,7 @@ const CLASSIC: &[(&str, Option<&str>)] = &[
     ("overlay/advisor.rs", Some("/// `notice` as the overlay draws it")),
     ("xefg.rs", None),
     ("mfg.rs", None),
+    ("dlss/by_mode.rs", None),
     ("dlssnr.rs", None),
     ("dlssnr/backoff.rs", None),
     ("firefly/temporal.rs", Some("static GIVEN_UP: OnceLock<String>")),
@@ -98,6 +99,8 @@ pub mod xess;
 pub mod xefg;
 #[path = "<mfg.rs>"]
 pub mod mfg;
+#[path = "<dlss/by_mode.rs>"]
+pub mod by_mode;
 #[path = "<dlssnr.rs>"]
 pub mod dlssnr;
 #[path = "<overlay/advisor.rs>"]
