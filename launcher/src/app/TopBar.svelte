@@ -112,7 +112,7 @@
   <img class="mark" src={logo} alt="Mandy" />
   <!-- data-vt-moves: the tabs travel between PLAY and the other pages, so a press lost to that page change reaches a
        tab only once they stop, or when it was on that same tab before and after (withViewTransition). -->
-  <div class="tabs-slot" bind:this={strip}>
+  <div class="tabs-slot" bind:this={strip} data-tauri-drag-region>
     <div
       class="tabs"
       bind:this={tabRow}
@@ -120,6 +120,7 @@
       role="tablist"
       aria-label={t('top.pages')}
       data-vt-moves
+      data-tauri-drag-region
     >
       {#each pages as id (id)}
         <button

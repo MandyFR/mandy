@@ -375,6 +375,10 @@ describe('window buttons', () => {
   test('the top bar is a drag region (the double click that maximises is Tauri’s own)', async () => {
     await startPlain()
     expect(document.querySelector('header')).toHaveAttribute('data-tauri-drag-region')
+    // The tabs' part takes all the room the bar has left: without it only the bar's left end moved the window.
+    for (const part of ['.tabs-slot', '.tabs', '.right'])
+      expect(document.querySelector(`header ${part}`), part).toHaveAttribute('data-tauri-drag-region')
+    expect(document.querySelectorAll('header button[data-tauri-drag-region]')).toHaveLength(0)
   })
 })
 
