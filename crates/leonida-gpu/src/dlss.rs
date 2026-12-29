@@ -108,7 +108,9 @@ const DEFAULT: u32 = u32::MAX;
 /// What is asked for: the upscaler, and the render size as a part of the
 /// output size (an `f32`'s bits).
 static ASKED_UPSCALER: AtomicU32 = AtomicU32::new(DEFAULT);
-static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
+static ASKED_SCALE: AtomicU32 = AtomicU32::new((DEFAULT_SCALE as f32).to_bits());
+/// Of the output's sides where nothing else is asked for: quality, as in the native engine.
+pub const DEFAULT_SCALE: f64 = 2.0 / 3.0;
 
 /// What the title is answered with: the scale's bits, the upscaler above
 /// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.
@@ -598,7 +600,7 @@ pub fn render_frame_begins() {
             return Room::There;
         }
         // (The title's own upscaler picks its size: the change that takes most.)
-        let (from, to) = (scale_of(taken).unwrap_or(0.5), scale_of(asked).unwrap_or(1.0));
+        let (from, to) = (scale_of(taken).unwrap_or(DEFAULT_SCALE), scale_of(asked).unwrap_or(1.0));
         let besides = feature_needs(taken, asked, crate::host::output_size(), FEATURE_COST.load(Relaxed));
         crate::roomfirst::room(crate::roomfirst::Choice { id: asked, from, to, besides }, asks)
     };

@@ -648,7 +648,7 @@ fn ours(target: Target, value: Option<f64>) {
             leonida_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => leonida_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
-        Target::UpscalerScale => leonida_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+        Target::UpscalerScale => leonida_gpu::dlss::ask_scale(value.unwrap_or(leonida_gpu::dlss::DEFAULT_SCALE)),
         Target::Sharpening => leonida_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::NeuralRendering => leonida_gpu::dlssnr::ask(value == Some(1.0)),
         Target::NeuralStrength(part) => leonida_gpu::dlssnr::ask_strength(
