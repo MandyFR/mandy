@@ -418,6 +418,10 @@ impl Submission {
             group = after;
         }
         goes(queue, group);
+        fresh::sent();
+        if let Some(behind) = &self.fresh {
+            behind.follow();
+        }
         labels::went("called", which, began.elapsed().as_micros() as u64, sent as u64);
         self.counts.calls[which].fetch_add(1, Relaxed);
         self.counts.microseconds.fetch_add(began.elapsed().as_micros() as u64, Relaxed);

@@ -663,11 +663,17 @@ for nothing. And copies of evicted textures in ordinary memory (`LEONIDA_NATIVE_
 
 New memory costs a Mac more than its making. D3DMetal tells Metal which memory a list may touch when the list is sent, so whoever sends the next ones waits until those on their way are
 through (`render/fresh.rs`). So some of it is there ahead: an empty heap of either kind for the files' textures, taken last (`Card::see_ahead`), and of the title's own textures a few of each
-description that is asked for again in play (`render/targets_in_play.rs`: 24 up to 256 KiB, 8 up to 1 MiB, 3 up to 3 MiB, one up to 8 MiB, 128 MiB in all at the most), and of what shaders write
+description that is asked for again in play (`render/targets_in_play.rs`: 24 up to 256 KiB, 8 up to 1 MiB, 6 up to 3 MiB, two up to 9 MiB, 192 MiB in all at the most; one of each before the second of any, and what was asked for last goes first), and of what shaders write
 depth textures through. Which ones play asks for is nearly the same from run to run: they are written down (`targets-in-play.bin` beside the kept pipelines) and made while the game loads. Measured on
 29 December 2026 on an M4 Max with 36 GB (Series X, 1728x1080 from 1152x720, FSR 2x), 100 seconds on foot in the city, two runs of each: 3.6 and 3.0 s of waits for the title's own textures became
 0.7 and 1.2 with the stock, and 0.3 and 0.3 once it was there from the start, nearly half of that in the world's first picture. The frames a second did not change (33.9 and 34.0, then 32.5 and
 33.7), and the number of long ones hardly: the card is at work nearly all the time.
+
+That was by day. At night the lamps' shadows want others, and the stock was full of what earlier runs had asked for, dealt out by chance: on foot in a street 216 of 503 were not there, 24 of 24
+of the lamps' largest. With the last ones asked for going first 19 to 35 are not. And how far the card is was asked only at the moment somebody wanted a texture, so that one made a hundred calls
+before waited like a new one, for all that was under way. The queues say it about once a frame now (`Behind::follow`), but only while every call that is counted was handed over: else one
+would count as over that has not begun. Same day, same Mac, 40 s standing in that street at night, 70 s on foot and 35 s by day: 239 waits with 2.9 s and 43 long frames before, 78 with 0.5 s and 23
+after both (one run of each).
 
 F3 names what nobody shows any more and only stays while there is room "KEPT FOR LATER", beside the files' textures. It fills a card up to 1 GiB below what
 Windows gives (one of 24 GB up to 3.3 GiB below), and goes first when anything needs the room; so it does not count where F3 decides whether to write the card's memory in red.

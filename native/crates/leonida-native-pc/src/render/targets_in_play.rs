@@ -6,6 +6,7 @@
 //!
 //! It is nearly the same from run to run: in 100 s on foot 27 descriptions were not there when they were wanted, each of them twice, until the stock knew them. So they are
 //! written down, and there before the world is ([`InPlay::knows`]). The other texture that shaders write a depth texture through ([`Twins`]) is wanted as suddenly, and is kept as well.
+use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -16,12 +17,13 @@ use super::targets_ahead::{keep, read};
 use super::textures::{Shape, Tex, Textures, Twins};
 
 /// So many are kept of a description that takes no more than so much, by its first line that fits. (A tile of the ground's comes with the others of its place: some twenty in a second.)
-/// (The shadows of what drives by come five in a second, and one that was just made has to be waited for like none.)
-const KEPT: [(u64, usize); 4] = [(256 << 10, 24), (1 << 20, 8), (3 << 20, 3), (8 << 20, 1)];
+/// (The shadows of what drives by come five in a second, and one that was just made has to be waited for like none. Those of a street's lamps take 2 and 8 MiB each.)
+const KEPT: [(u64, usize); 4] = [(256 << 10, 24), (1 << 20, 8), (3 << 20, 6), (9 << 20, 2)];
 /// What nobody asked for so long is not kept any more.
 const FORGOTTEN: Duration = Duration::from_secs(60);
-/// All of them together take no more.
-const MOST: u64 = 128 << 20;
+/// All of them together take no more. (Of what a walk through a street at night asked for, 122 calls would wait for one with 128 MiB dealt out by chance, 49 with those that
+/// were asked for last going first, and 32 with this much.)
+const MOST: u64 = 192 << 20;
 const TURN: Duration = Duration::from_millis(20);
 /// How often what was asked for is written down, if there is anything new; how many descriptions, and the mark of one whose twins were wanted.
 const WRITES: Duration = Duration::from_secs(5);
@@ -58,28 +60,42 @@ impl<T> Shelf<T> {
     }
 }
 
-/// Of which descriptions one more is lacking at `now`, each as often, while `held` bytes are no more than [`MOST`]. What nobody asks for any more is `gone`.
-fn lacking<T>(all: &mut Shelves<T>, now: Instant, held: &mut u64, gone: &mut Vec<T>) -> Vec<Shape> {
+/// What nobody asks for any more at `now` is `gone`.
+fn forget<T>(all: &mut Shelves<T>, now: Instant, gone: &mut Vec<T>) {
     all.retain(|_, s| {
         let stays = s.known || now.saturating_duration_since(s.last) < FORGOTTEN;
         if !stays {
-            *held -= s.held();
             gone.extend(s.there.drain(..));
         }
         stays
     });
-    let mut lacking = Vec::new();
-    for (shape, s) in all.iter().filter(|(_, s)| s.known || s.asked > 1) {
-        let kept = KEPT.iter().find(|(bytes, _)| s.bytes <= *bytes).map_or(0, |k| k.1);
-        for _ in s.there.len()..kept {
-            if *held + s.bytes > MOST {
-                break;
+}
+
+/// What it is a habit to ask for: when that was last, what one takes, and whether it is `twins`.
+fn habits<T>(all: &Shelves<T>, twins: bool) -> impl Iterator<Item = (Instant, u64, bool, Shape)> {
+    all.iter().filter(|(_, s)| s.known || s.asked > 1).map(move |(shape, s)| (s.last, s.bytes, twins, *shape))
+}
+
+/// How many there are to be of each, by the bytes one takes: no more than [`MOST`] together, one of each before the second of any, and the first in the row goes first.
+fn goals(bytes: &[u64]) -> Vec<usize> {
+    let kept: Vec<usize> = bytes.iter().map(|b| KEPT.iter().find(|(most, _)| b <= most).map_or(0, |k| k.1)).collect();
+    let (mut goals, mut room) = (vec![0; bytes.len()], MOST);
+    for n in 0..kept.iter().copied().max().unwrap_or(0) {
+        for i in 0..bytes.len() {
+            if goals[i] == n && n < kept[i] && bytes[i] <= room {
+                goals[i] += 1;
+                room -= bytes[i];
             }
-            *held += s.bytes;
-            lacking.push(*shape);
         }
     }
-    lacking
+    goals
+}
+
+/// There are to be so many of `shape`: how many are lacking. What is over is `gone`, the newest first.
+fn settle<T>(all: &mut Shelves<T>, shape: &Shape, goal: usize, gone: &mut Vec<T>) -> usize {
+    let Some(s) = all.get_mut(shape) else { return 0 };
+    gone.extend(s.there.drain(goal.min(s.there.len())..));
+    goal - s.there.len()
 }
 
 #[derive(Default)]
@@ -140,26 +156,34 @@ impl InPlay {
         (if there { &self.taken } else { &self.missed }).fetch_add(1, Relaxed);
     }
 
-    /// Makes what is lacking at `now`, and lets go what nobody asks for any more. How many it made.
+    /// Makes what is lacking at `now`, and lets go what nobody asks for any more, or what has to give way to what was asked for later. How many it made.
     pub(super) fn fill(&self, textures: &Textures, now: Instant) -> usize {
-        let (mut gone, mut gone_twins) = (Vec::new(), Vec::new());
-        let mut held: u64 = lock(&self.shelves).values().map(Shelf::held).sum::<u64>() + lock(&self.twins).values().map(Shelf::held).sum::<u64>();
-        let wanted = lacking(&mut lock(&self.shelves), now, &mut held, &mut gone);
-        let twins = lacking(&mut lock(&self.twins), now, &mut held, &mut gone_twins);
-        textures.unwanted(&gone);
-        let mut made = 0;
-        // (One the card does not take is told of when the engine wants it.)
-        for shape in wanted {
-            if let Ok(t) = textures.make(shape, false)
-                && let Some(s) = lock(&self.shelves).get_mut(&shape)
-            {
-                s.there.push_back(t);
-                made += 1;
+        let (mut gone, mut gone_twins, mut lacking) = (Vec::new(), Vec::new(), Vec::new());
+        {
+            let (mut shelves, mut twins) = (lock(&self.shelves), lock(&self.twins));
+            forget(&mut shelves, now, &mut gone);
+            forget(&mut twins, now, &mut gone_twins);
+            let mut all: Vec<_> = habits(&shelves, false).chain(habits(&twins, true)).collect();
+            all.sort_unstable_by_key(|&(last, bytes, ..)| (Reverse(last), bytes));
+            let goals = goals(&all.iter().map(|a| a.1).collect::<Vec<_>>());
+            for (&(_, _, twin, shape), goal) in all.iter().zip(goals) {
+                let n = if twin { settle(&mut twins, &shape, goal, &mut gone_twins) } else { settle(&mut shelves, &shape, goal, &mut gone) };
+                lacking.extend(std::iter::repeat_n((twin, shape), n));
             }
         }
-        for shape in twins {
-            if let Ok(t) = textures.twins_ahead(&shape)
-                && let Some(s) = lock(&self.twins).get_mut(&shape)
+        textures.unwanted(&gone);
+        let mut made = 0;
+        // (Nobody waits for the shelves meanwhile. One the card does not take is told of when the engine wants it.)
+        for (twin, shape) in lacking {
+            if twin {
+                if let Ok(t) = textures.twins_ahead(&shape)
+                    && let Some(s) = lock(&self.twins).get_mut(&shape)
+                {
+                    s.there.push_back(t);
+                    made += 1;
+                }
+            } else if let Ok(t) = textures.make(shape, false)
+                && let Some(s) = lock(&self.shelves).get_mut(&shape)
             {
                 s.there.push_back(t);
                 made += 1;
@@ -249,6 +273,45 @@ mod tests {
         assert!(stock.take(&all, &tile(), later).is_some());
         assert_eq!(stock.fill(&all, later), 1);
         assert_eq!(lock(&stock.shelves).values().map(|s| s.there.len()).sum::<usize>(), 24, "the shadows are gone");
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn each_gets_one_before_any_gets_a_second() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(goals(&[]), Vec::<usize>::new());
+        assert_eq!(goals(&[MIB / 8, MIB, 2 * MIB, 8 * MIB, 10 * MIB]), [24, 8, 6, 2, 0], "there is room for all");
+        let many = goals(&[8 * MIB; 30]);
+        assert_eq!((&many[..24], &many[24..]), (&[1; 24][..], &[0; 6][..]), "the first in the row");
+        // (What is small finds room behind something large that has none.)
+        let mut last = vec![8 * MIB; 24];
+        last.extend([8 * MIB, MIB / 8]);
+        last[0] = 8 * MIB - MIB / 2;
+        assert_eq!(goals(&last)[24..], [0, 4]);
+    }
+
+    /// What other runs asked for, and nobody does in this one, gives way to what is wanted now: at night other shadows are than by day.
+    #[test]
+    fn what_was_asked_for_last_has_the_room() {
+        let Some(gpu) = Gpu::get() else { return };
+        let all = Textures::new(&gpu.device).expect("textures");
+        let now = Instant::now();
+        let old: Vec<Shape> = (0..30).map(|n| shadow(2048 - 8 * n)).collect();
+        let (stock, written) = (InPlay::default(), Shape { flags: 6, ..shadow(1024) });
+        stock.knows(&all, &old, now);
+        stock.fill(&all, now);
+        let held = || lock(&stock.shelves).values().map(Shelf::held).sum::<u64>() + lock(&stock.twins).values().map(Shelf::held).sum::<u64>();
+        assert!(held() <= MOST && held() + (8 << 20) > MOST, "full of what other runs asked for: {} MiB", held() >> 20);
+        stock.begins();
+        let later = now + Duration::from_secs(1);
+        for s in [&written, &written, &tile(), &tile()] {
+            assert!(stock.take(&all, s, later).is_none() && (s.flags == 0 || stock.take_twins(&all, s, later).is_none()));
+        }
+        stock.fill(&all, later);
+        assert!(held() <= MOST, "{} MiB", held() >> 20);
+        fresh::sending();
+        assert!([&written, &tile()].iter().all(|s| stock.take(&all, s, later).is_some()) && stock.take_twins(&all, &written, later).is_some());
+        assert_eq!(stock.fill(&all, later), 3, "and one more of each");
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
