@@ -146,9 +146,10 @@ pub fn change(budget: Option<u64>) {
 }
 
 /// Whether [`change`] is all there is to it in this run. On a card of 10 GB or more the budget of the start also
-/// chooses how the title's pool of targets is laid out ([`share_pool`]), which is for good: a change waits there.
+/// chooses how the title's pool of targets is laid out ([`share_pool`]), which is for good: a change waits there, but
+/// where the launch's limit had it shared, which suits every other one.
 pub fn change_follows() -> bool {
-    tight_budget()
+    tight_budget() || LAUNCHED.load(Relaxed) != 0 && share_pool()
 }
 
 /// The card's memory as the layer goes by it, in bytes.
@@ -821,7 +822,7 @@ pub(crate) fn share_pool() -> bool {
 /// the line (an integrated one can be) keeps a host copy for each
 /// resource.
 fn shares(f: &Figures) -> bool {
-    let line = share_line(std::env::var("LEONIDA_ALIAS_SHARE_UNDER_GB").ok().as_deref());
+    let line = share_line(std::env::var("LEONIDA_ALIAS_SHARE_UNDER_GB").ok().as_deref(), LAUNCHED.load(Relaxed));
     let share = shares_under(f.unplanned, line, crate::poolheap::tiles_expected);
     if line != SHARE_UNDER {
         tracing::info!(
@@ -836,9 +837,12 @@ fn shares(f: &Figures) -> bool {
 }
 
 /// The line `LEONIDA_ALIAS_SHARE_UNDER_GB` says, a whole number of GiB from 10 to
-/// 24, else [`SHARE_UNDER`].
-fn share_line(value: Option<&str>) -> u64 {
-    let Some(said) = value.map(str::trim).filter(|v| !v.is_empty()) else { return SHARE_UNDER };
+/// 24, else [`SHARE_UNDER`]; under a `limit` of the launch for the whole card (in
+/// bytes, 0: none) of [`SHARE_LIMIT`] or less, over all that such a limit leaves the title.
+fn share_line(value: Option<&str>, limit: u64) -> u64 {
+    let Some(said) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return if (1..=SHARE_LIMIT).contains(&limit) { SHARE_LIMIT + 1 } else { SHARE_UNDER };
+    };
     match said.parse::<u64>().ok().filter(|gb| (10..=24).contains(gb)) {
         Some(gb) => gb << 30,
         None => {
@@ -876,6 +880,10 @@ fn shares_under(budget: u64, line: u64, in_tiles: impl FnOnce() -> bool) -> bool
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
+/// Up to a limit of this for the whole card the pool is shared in tiles though the
+/// title's part of it is over [`SHARE_UNDER`]: a limit of 12 GB leaves some 10,750 MB
+/// where other programs hold as much as comes off, and at 4K a copy each took 2,649 of them more.
+const SHARE_LIMIT: u64 = 12 << 30;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
@@ -1668,8 +1676,27 @@ mod share_tests {
         assert!(shares_under(7 * GB, 12 * GB, || unreachable!("shared whichever the layout")));
         assert!(!shares_under(12 * GB, 12 * GB, || true));
         for (said, gb) in [(None, 10), (Some(""), 10), (Some(" 12 "), 12), (Some("24"), 24), (Some("9"), 10), (Some("25"), 10), (Some("on"), 10)] {
-            assert_eq!(share_line(said), gb * GB, "{said:?}");
+            assert_eq!(share_line(said, 0), gb * GB, "{said:?}");
         }
+    }
+
+    /// A limit of 12 GB leaves the title 10,752 MB with other programs beside it, over the line: with a copy each its
+    /// pool of targets takes 2,649 MB more at 4K. Under such a limit it is shared where it is laid out in tiles; without
+    /// one, and where the variable says a line, every card has what it had.
+    #[test]
+    fn under_a_limit_of_12_gb_the_alias_pool_is_shared_in_tiles() {
+        const MB: u64 = 1 << 20;
+        let shared = |title: u64, limit: u64, tiles: bool| shares_under(title * MB, share_line(None, limit * MB), || tiles);
+        for (limit, title) in [(12_288, 10_752), (12_288, 11_264), (12_288, 12_288), (11_776, 10_304)] {
+            assert!(shared(title, limit, true), "{title} of {limit}");
+            assert!(!shared(title, limit, false), "{title} of {limit}: laid out in another way, as it was");
+        }
+        assert!(shared(8_960, 10_240, false) && shared(7_168, 8_192, false), "under 10 GB in any layout");
+        for title in [10_240, 10_752, 11_226, 14_336, 23_554] {
+            assert!(!shared(title, 0, true), "{title} without a limit");
+        }
+        assert!(!shared(14_336, 16_384, true) && !shared(12_288, 12_289, true), "a larger limit is as none");
+        assert_eq!([Some("10"), Some("24")].map(|said| share_line(said, 12_288 * MB)), [10 << 30, 24 << 30]);
     }
 }
 
