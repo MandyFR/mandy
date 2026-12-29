@@ -2,7 +2,7 @@
   import type { Config } from '../../lib/backend/types'
   import { i18n, pickLanguage, t, type MessageId } from '../../lib/i18n/index.svelte'
   import { LAUNCH_FIELDS } from '../../lib/settings/fields'
-  import type { LayoutOption, LayoutRow } from '../../lib/settings/layout'
+  import { onByItself, type LayoutOption, type LayoutRow } from '../../lib/settings/layout'
   import { holdOf, offeredUnder } from '../../lib/settings/holds'
   import { PS5_PRO, ps5ProTooHeavy } from '../../lib/settings/profile'
   import { renderSize } from '../../lib/settings/renderSize'
@@ -305,7 +305,7 @@
         return option ? named(option) : String(value)
       }
       case 'f1':
-        return yesNo(false)
+        return yesNo(onByItself(source.key))
       case 'app':
         if (source.key === 'theme') return t(THEME_DEFAULT)
         if (source.key === 'minimizeWhilePlaying') return yesNo(false)
@@ -319,7 +319,7 @@
   function reset(): void {
     const { source } = row
     if (source.kind === 'setting') commit('default')
-    else if (source.kind === 'f1') commit(false)
+    else if (source.kind === 'f1') commit(onByItself(source.key))
     else if (source.kind === 'launch') commit(ctx.defaultLaunch[source.key])
     else if (source.kind === 'app') {
       const values: Record<typeof source.key, RowInput> = {
