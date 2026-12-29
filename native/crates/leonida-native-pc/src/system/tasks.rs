@@ -217,7 +217,7 @@ pub(super) extern "system" fn next_of_queue(queue: *const Queue, port: u32, time
     true
 }
 
-/// The queue takes no more work: what waits in it hears that it was called off. With `wait` all its callbacks have returned when this does;
+/// The queue takes no more work: what waits in it hears that it was called off. With `wait` from outside the queue, all callbacks have returned when this does;
 /// without, those of a port that is asked still have to be asked for.
 pub(super) extern "system" fn end_queue(
     queue: *const Queue,
@@ -238,10 +238,12 @@ pub(super) extern "system" fn end_queue(
             queue.run(job);
         }
     }
-    if wait {
-        // (Those this thread is in cannot return before it does.)
-        let mine = INSIDE.with_borrow(|inside| inside.iter().filter(|&&at| std::ptr::eq(at, &*queue)).count());
-        let _quiet = queue.fewer.wait_while(lock(&queue.life), |life| life.open > mine).unwrap_or_else(|e| e.into_inner());
+    // A callback cannot wait for another one ending this queue, or for the next one on its own InOrder port.
+    if wait && !INSIDE.with_borrow(|inside| inside.contains(&Arc::as_ptr(&queue))) {
+        let _quiet = queue
+            .fewer
+            .wait_while(lock(&queue.life), |life| life.open != 0)
+            .unwrap_or_else(|e| e.into_inner());
     }
     if let Some(then) = then {
         then(context);
@@ -701,6 +703,61 @@ pub(super) mod tests {
         assert_eq!(answered(one, Err(E_ABORT)), S_OK);
         assert_eq!(outcome::<u32>(one), Err(E_ABORT));
         free(one);
+    }
+
+    #[test]
+    fn callbacks_ending_their_queue_do_not_wait_for_each_other() {
+        let queue = Queue::new([Mode::AtOnce, Mode::InOrder]);
+        let both = Arc::new(std::sync::Barrier::new(2));
+        let (sent, received) = std::sync::mpsc::channel();
+        let threads = [(); 2].map(|_| {
+            let (queue, both, sent) = (queue.clone(), both.clone(), sent.clone());
+            std::thread::spawn(move || {
+                let own = queue.clone();
+                queue.hand_in(
+                    WORK,
+                    Box::new(move |_| {
+                        both.wait();
+                        let _ = sent.send(end_queue(
+                            Arc::as_ptr(&own),
+                            true,
+                            std::ptr::null_mut(),
+                            None,
+                        ));
+                    }),
+                );
+            })
+        });
+        for _ in 0..2 {
+            assert_eq!(received.recv_timeout(Duration::from_secs(5)), Ok(S_OK));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn ending_from_an_in_order_callback_leaves_the_next_one_its_turn() {
+        let queue = Queue::new([Mode::InOrder, Mode::Asked]);
+        let own = queue.clone();
+        let (sent, received) = std::sync::mpsc::channel();
+        queue.hand_in(
+            WORK,
+            Box::new(move |_| {
+                let next = sent.clone();
+                own.hand_in(
+                    WORK,
+                    Box::new(move |ended| {
+                        let _ = next.send((2, ended));
+                    }),
+                );
+                let result = end_queue(Arc::as_ptr(&own), true, std::ptr::null_mut(), None);
+                let _ = sent.send((1, result == S_OK));
+            }),
+        );
+        for n in 1..=2 {
+            assert_eq!(received.recv_timeout(Duration::from_secs(5)), Ok((n, true)));
+        }
     }
 
     #[test]
