@@ -17,7 +17,7 @@ const TAKEN: &[(&str, &[&str])] = &[
             "CONTROLS", "CHAT_KEY", "ACCEPT_KEY", "CLASSIC_PRESET", "FUNCTION_KEYS", "EYES", "TRAINER", "SETTINGS", "PANEL", "parse_vk", "vk_name", "sign_on_key", "layout_char", "as_printed",
             "normalize_rebind_vk", "parse_ini_text", "decode_controls", "clean_binding", "upsert_ini_key", "remove_ini_keys", "function_place", "of_function_keys", "function_key", "function_keys",
             "default_controls_ini_text", "GAS_RAMP_MAX_MS", "MIN_SENS", "MAX_SENS", "ROWLESS", "is_function_key", "not_on_foot", "lines_on_foot", "keys_named", "placed", "letters_of",
-            "PREVIOUS_CLASSIC_FLIGHT", "CLASSIC_FLIGHT_210",
+            "PREVIOUS_CLASSIC_FLIGHT", "CLASSIC_FLIGHT_210", "flies", "say_what_flies",
         ],
     ),
 ];

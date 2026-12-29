@@ -81,6 +81,16 @@ const SEEN_THROUGH: u32 = 1;
 /// The bytes of one place's light, and by how much more than the light around it is lit: with less a phone's screen is dark.
 const MEASURED: u64 = 56;
 const MEASURED_TIMES: f32 = 3.0;
+/// The part of the light around that such a place has at night. Not all of it: lamps of the engine go by the same places, and are off where it is light. The
+/// light around is the picture's mean, with the lamps in it, so at night a lamp put itself out by it (on at 0.15 of it, off at a third, on a terrace).
+const AT_NIGHT: f32 = 0.125;
+
+/// The part of the light around a place has at the least at this hour: all of it by day, when lamps are off anyway and a phone's screen is black in the sun
+/// with less, and [`AT_NIGHT`] while they are on. (Without an hour it is night.)
+pub(super) fn part_measured(hour: Option<f32>) -> f32 {
+    let day = hour.map_or(0.0, |h| (h - 6.0).min(20.0 - h).clamp(0.0, 1.0));
+    AT_NIGHT + (1.0 - AT_NIGHT) * day
+}
 
 /// The player's choices, as the bits of floats.
 struct Choices {
@@ -502,7 +512,7 @@ impl Recorder {
         }
     }
 
-    /// The light the engine measured is no less than an eighth of the light around.
+    /// The light the engine measured is no less than a part of the light around ([`part_measured`]).
     unsafe fn light_measured(&mut self, list: &ID3D12GraphicsCommandList7, pipe: Pipe, roots: &Roots, share: f32) {
         // SAFETY: the caller's: the engine's program wrote these bytes just now.
         unsafe {
@@ -515,7 +525,7 @@ impl Recorder {
             let count = ctx!(self, pipe.values().1, u32).min(u32::try_from(bytes / MEASURED).unwrap_or(u32::MAX));
             let at = self.r.space.va(address);
             let Some(p) = self.passes().filter(|_| count != 0 && at != 0) else { return };
-            let words = [(share * MEASURED_TIMES).to_bits(), 0, 0, 0, count, 0];
+            let words = [(share * MEASURED_TIMES).to_bits(), part_measured(crate::engine::hour::now()).to_bits(), 0, 0, count, 0];
             barrier(list, true);
             list.SetComputeRootSignature(&p.signature);
             list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
