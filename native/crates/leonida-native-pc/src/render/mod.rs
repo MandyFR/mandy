@@ -163,6 +163,7 @@ pub(crate) mod warp;
 pub(crate) mod xess;
 mod work;
 pub mod woven;
+mod written;
 #[cfg(test)]
 pub(crate) mod testgpu;
 #[cfg(test)]
