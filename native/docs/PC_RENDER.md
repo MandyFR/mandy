@@ -583,7 +583,7 @@ there for good, and draws waited 50 ms for something that had come.
 Textures of the game's that lie in its own memory at a plain address (about ten in a frame) are read from there by the same books: when the engine makes
 an object there, when it closes a lock it wrote through, when its film player has a picture ready, and now and then, for what nobody says.
 
-### What Windows moved out comes back
+### What Windows moves out
 
 (Not on a card inside a processor: it has no memory but the PC's, so all of ours is in that counter and none of it was moved. Until 2.2.3 that was not
 told apart, and on a Core Ultra 5 225H and an Arc B390 the files' textures were laid into new memory over and over, until the card was gone.)
@@ -593,12 +593,22 @@ again. The card reads it there over the bus. `QueryVideoMemoryInfo` goes on coun
 Task Manager shows, grows by it (`strayed.rs`). In a player's session of two and a half hours (12 GB card, 1920x1080 with DLAA) nothing was outside for the
 first 45 minutes. Later up to 860 MiB were, with about 2 GB free on the card, and the surfaces of the same place took 12 ms of the card instead of 3.
 
-Windows does not say what it took. So when 192 MiB or more are outside, and 384 MiB of the budget have been free for ten seconds, all textures of the
-files move into new heaps, one heap of each kind at a time (`Card::fetch_back`). What is outside after that is something else, and only more than that
+By itself nothing is done about it. With `LEONIDA_NATIVE_FETCH_BACK=1` the files' textures are laid into the card's memory again, as 2.2.3 and 2.2.4 did by
+themselves. The program this is from no longer does it by itself either: two of the four NVIDIA cards its players had lost hung in the middle of such a move,
+and in their logs the frames were no shorter afterwards. That it is the cause is not proven.
+
+Windows does not say what it took. So, with that switch, when 192 MiB or more are outside, and 384 MiB of the budget have been free for ten seconds, all
+textures of the files move into new heaps, one heap of each kind at a time (`Card::fetch_back`). What is outside after that is something else, and only more than that
 starts it again. When less than 16 MiB are left meanwhile (or, with `LEONIDA_NATIVE_RRB=1`, new heaps would lie beside the card), they stop, and begin again after ten
 more seconds with room; `LEONIDA_NATIVE_FETCH_BACK=whole` goes on regardless. The log says when it begins and what is left; the line of the files' textures and those
 about the card's memory say how much is outside now. Not under Wine, which has no
-such counter. `LEONIDA_NATIVE_FETCH_BACK=0` leaves it outside. That new heaps bring it back is not yet measured in the game.
+such counter.
+
+Measured in one run of each (RTX 5070 Ti, 3840x2160 with DLSS at Performance, the card filled by another program for 25 s). Without it Windows had moved
+442 MiB out, and had all of it back within a quarter of a minute of the card being free. With it 707 MiB were out, Windows had half of that back when the
+textures began to move, and they took 43 s. Half a minute after the card was free 61.7 frames a second were drawn without it and 61.9 with it, before the card
+was filled 62.0 and 63.1: one run of each shows no difference. The case of the long session above, where it stays outside, was not seen there, and whether new
+heaps help in it is not measured.
 
 ### What lies beside the card, and on it
 
@@ -1416,7 +1426,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_BVH_LOW_CORNERS=0` | on a card of 8 GB with memory to spare, structures for rays at Low have the engine's own room for the corners of moving objects, 1,048,576 a frame, and not Medium's 3,145,728 for 40 MiB of the card (`engine/bvh_pool.rs`); then cars can leave the reflections while others are near the camera |
 | `LEONIDA_NATIVE_RENDER_SHORTCUTS=0` | a format's family is looked for in a list each time, and materials' constants are marked as taken 16 bytes at a time, not by a table and by whole words (`decode.rs`, `pool.rs`; the results are the same) |
 | `LEONIDA_NATIVE_FILES_AGAIN=0` | every texture of the files is made anew; without this one that nobody has any more is the next of its shape for three seconds (`files_spares.rs`; the log's line about the files' textures counts them) |
-| `LEONIDA_NATIVE_FETCH_BACK=whole` | textures on their way back into the card's memory do not stop when the room runs out; `0`: none come back |
+| `LEONIDA_NATIVE_FETCH_BACK=1` | textures Windows moved out of the card's memory are laid into it again when there is room; `whole`: they do not stop when the room runs out |
 | `LEONIDA_NATIVE_RAYS_DROP=0` | buffers of old builds of structures are freed at the end of a frame, not on a thread beside it |
 | `LEONIDA_NATIVE_RAY_SCENE_REST=0` | with ray tracing off the engine still prepares its scene for the rays in every frame |
 | `LEONIDA_NATIVE_REPORT_SPREAD=0` | the lines of the log are all made in one frame of 300 |

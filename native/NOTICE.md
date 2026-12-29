@@ -1532,6 +1532,10 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 - From Yotikz (Kosko4578, `1f1711e2c`, `emit/bitcode/weave.rs`, GPL-3.0-or-later): several of a mesh group's lanes in one thread. Which programs it is
   for, the file beside the pack and the tests are ours.
 
+`crates/leonida-native-pc/src/render/files_card.rs` (`asked_back`)
+
+- After Darner (`439db16b` by trustno1-coder, GPL-3.0-or-later): what Windows moved out comes back only if that is asked for.
+
 `../apps/leonida/src/light_cache.rs`, `../apps/leonida/src/world_clear.rs`
 
 - After WingVIn (`89fc708`, `light_cache.rs` and `world_clear_sync.rs`, GPL-3.0-or-later).

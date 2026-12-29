@@ -1,4 +1,4 @@
-//! What Windows has moved out of the card's memory (`docs/PC_RENDER.md`, "What Windows moved out comes back").
+//! What Windows has moved out of the card's memory (`docs/PC_RENDER.md`, "What Windows moves out").
 //!
 //! For a moment the programs of a PC want more of the card than it has: Windows puts some of it into ordinary memory, where the card reads it over the
 //! bus, and leaves it there when there is room again. Its answer to a program that asks how much it has (DXGI's) counts that as if it still lay on the card.

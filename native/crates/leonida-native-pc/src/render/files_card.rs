@@ -266,6 +266,15 @@ impl ForBack {
     }
 }
 
+/// Whether textures come back that Windows moved out ([`Card::fetch_back`]), and whether they stop for want of room.
+fn asked_back(value: Option<&str>) -> (bool, bool) {
+    match value.map(str::trim) {
+        Some("1" | "on" | "true" | "yes") => (true, true),
+        Some("whole") => (true, false),
+        _ => (false, false),
+    }
+}
+
 /// What comes after `now` in [`Card::fetch_back`], and how much is left outside as it is; nothing: it stays as it is. (origin: NOTICE.md)
 fn back_step(now: Back, stayed: u64, outside: u64, has: ForBack) -> Option<(Back, u64)> {
     let wanted = outside >= stayed + OUTSIDE && has.begin;
@@ -1152,19 +1161,20 @@ impl Card {
     /// Windows has `outside` bytes of what counts as the card's in ordinary memory ([`super::strayed`]), and we have `used` of the `room` there is. It
     /// does not say which. So when there is room again all textures of the files, which go first, move into new heaps, a few at a time: new memory is the
     /// card's. What stays outside after that is something else, or does not fit: only when more comes to it is it tried again. When the room runs out
-    /// meanwhile they stop, and begin again once there is some for as long as the first time. (`LEONIDA_NATIVE_FETCH_BACK=0`: it stays there; `whole`: they
-    /// never stop.)
+    /// meanwhile they stop, and begin again once there is some for as long as the first time. Only if it is asked for (`LEONIDA_NATIVE_FETCH_BACK=1`; `whole`:
+    /// they never stop): cards were lost in the middle of it, which is not proven to be the cause, and no frames are known that were shorter afterwards.
+    /// (origin: NOTICE.md)
     pub(super) fn fetch_back(&self, outside: u64, used: u64, room: u64) {
         /// Whether they move at all, and whether they stop for want of room.
         static ASKED: OnceLock<(bool, bool)> = OnceLock::new();
-        let (moves, stops) = *ASKED.get_or_init(|| match std::env::var("LEONIDA_NATIVE_FETCH_BACK").as_deref().map(str::trim) {
-            Ok("0") => (false, false),
-            Ok("whole") => (true, false),
-            _ => (true, true),
-        });
-        if self.keep_heaps.load(Relaxed) || !moves {
-            return;
+        let (moves, stops) = *ASKED.get_or_init(|| asked_back(std::env::var("LEONIDA_NATIVE_FETCH_BACK").ok().as_deref()));
+        if moves && !self.keep_heaps.load(Relaxed) {
+            self.step_back(outside, used, room, stops);
         }
+    }
+
+    /// [`Self::fetch_back`] where it is asked for.
+    fn step_back(&self, outside: u64, used: u64, room: u64, stops: bool) {
         let mut back = lock(&self.back);
         let (now, stayed) = *back;
         let has = ForBack::of(used, room, limit::beside(), stops);
@@ -3120,8 +3130,8 @@ mod tests {
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
     }
 
-    /// Windows moved something out: when there is room all textures move into heaps of their own time, and are the same as before. Only when more is outside
-    /// than was left the last time do they move again.
+    /// Windows moved something out: by itself that changes nothing. Asked for, when there is room all textures move into heaps of their own time, and are the
+    /// same as before. Only when more is outside than was left the last time do they move again.
     #[test]
     fn what_windows_moved_out_comes_back_in_new_heaps() {
         let Some(gpu) = Gpu::get() else { return };
@@ -3144,16 +3154,19 @@ mod tests {
         let (before, _) = card.memory();
         let (much, room) = (900 << 20, 8 << 30);
         let state = |card: &Card| lock(&card.back).0;
+        // Nobody asked for it.
+        card.fetch_back(much, 0, room);
+        assert!(matches!(state(&card), Back::No), "by itself nothing moves");
         // No room; then too little outside; then room, but not for long yet.
-        card.fetch_back(much, room, room);
-        card.fetch_back(OUTSIDE - 1, 0, room);
+        card.step_back(much, room, room, true);
+        card.step_back(OUTSIDE - 1, 0, room, true);
         assert!(matches!(state(&card), Back::No));
-        card.fetch_back(much, 0, room);
-        card.fetch_back(much, 0, room);
+        card.step_back(much, 0, room, true);
+        card.step_back(much, 0, room, true);
         assert!(matches!(state(&card), Back::Wanted(_)));
         let long_ago = Instant::now() - STEADY;
         lock(&card.back).0 = Back::Wanted(long_ago);
-        card.fetch_back(much, 0, room);
+        card.step_back(much, 0, room, true);
         let since = card.moving().expect("they move");
         let (began, mut moved) = (Instant::now(), 0);
         while card.moving().is_some() && began.elapsed() < Duration::from_secs(20) {
@@ -3170,10 +3183,10 @@ mod tests {
         }
         // Something else stays outside: that is no reason to do it again, more than that is.
         lock(&card.back).0 = Back::Over(long_ago, much);
-        card.fetch_back(500 << 20, 0, room);
-        card.fetch_back(500 << 20, 0, room);
+        card.step_back(500 << 20, 0, room, true);
+        card.step_back(500 << 20, 0, room, true);
         assert!(matches!(state(&card), Back::No));
-        card.fetch_back(much, 0, room);
+        card.step_back(much, 0, room, true);
         assert!(matches!(state(&card), Back::Wanted(_)));
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
     }
@@ -3195,6 +3208,16 @@ mod tests {
         // They are wanted again as soon as there is room.
         assert!(matches!(back_step(Back::No, 0, much, with(2048 * MIB, true)), Some((Back::Wanted(_), 0))));
         assert!(back_step(moving, 0, much, ForBack::of(room, room, true, false)).is_none(), "asked never to stop");
+    }
+
+    /// (Of the switch; that nothing moves without it: `what_windows_moved_out_comes_back_in_new_heaps`.)
+    #[test]
+    fn textures_come_back_only_if_that_is_asked_for() {
+        for none in [None, Some(""), Some("0"), Some("off")] {
+            assert_eq!(asked_back(none), (false, false), "{none:?}");
+        }
+        assert_eq!([Some("1"), Some(" on ")].map(asked_back), [(true, true); 2]);
+        assert_eq!(asked_back(Some("whole")), (true, false));
     }
 
     /// Lists that go before finer levels: nothing is lost or done twice, every handle's jobs keep their order, one that shows another's texture stays
