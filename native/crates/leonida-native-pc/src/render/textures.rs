@@ -490,6 +490,14 @@ struct Gone {
     empty: Option<(usize, u32)>,
 }
 
+impl Gone {
+    /// For the crash record: this goes now.
+    fn goes(&self) {
+        let t = &self.tex.title;
+        super::crash::goes(self.bytes, || format!("texture {} of {}x{}x{} f{} flags {}, given up in frame {}", self.tex.id, t.width, t.height, t.depth, t.format, t.flags, self.frame));
+    }
+}
+
 /// Takes the textures with these numbers out of every view when no list is begun that the card is not through with. An error: it did not come to
 /// that, and nothing was done; so many lists were not sent, and so many the card had.
 type Room = dyn Fn(&HashSet<u32>) -> Result<(), [usize; 2]> + Send + Sync;
@@ -1183,6 +1191,7 @@ impl Textures {
             }
         }
         let (count, bytes) = (went.len(), went.iter().map(|g| g.bytes).sum::<u64>());
+        went.iter().for_each(Gone::goes);
         // (Released outside the lock.)
         drop(went);
         tracing::info!(
@@ -1229,6 +1238,8 @@ impl Textures {
             shed.drain(..over).collect()
         };
         self.tell_of_many(done.iter().map(|g| g.bytes).chain(shed.iter().map(|(_, t)| t.bytes)).sum());
+        done.iter().for_each(Gone::goes);
+        shed.iter().for_each(|(frame, t)| super::crash::goes(t.bytes, || format!("a depth texture's twins, let go in frame {frame}")));
         // (Freed outside the locks.)
         super::slow::freed((done, shed));
         if let Some(now) = stale::frame() {

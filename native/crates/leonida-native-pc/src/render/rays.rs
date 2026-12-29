@@ -1078,6 +1078,7 @@ fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue,
         queue.Signal(&fence, 1).map_err(err("a signal"))?;
         fence.SetEventOnCompletion(1, Default::default()).map_err(err("a wait"))?;
         device.GetDeviceRemovedReason().map_err(err("the card, after an empty structure"))?;
+        super::card::through_with((allocator, list));
     }
     Ok((at, memory))
 }

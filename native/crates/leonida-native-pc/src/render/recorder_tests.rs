@@ -1419,8 +1419,8 @@ fn a_long_list_is_cut_on_intels_newer_cards() {
     TEST_INTEL.set(None);
     let cut = cut.expect("as before");
     assert_eq!(cut.picture, whole.picture);
-    // (More than 108 mesh draws of eight, and fewer than twice as many units with their barriers.)
-    assert!((4..=8).contains(&cut.lists), "{} lists", cut.lists);
+    // (108 mesh draws of four and most with a pipeline of twelve less four, as each puts its own in place behind a barrier; sixteen or fewer in a list.)
+    assert!((3..=9).contains(&cut.lists), "{} lists", cut.lists);
     assert_eq!(meshes("short", 0x61, Some(24), 0).expect("as before").picture, whole.picture);
 }
 
