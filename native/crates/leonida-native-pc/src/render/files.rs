@@ -16,7 +16,7 @@
 //! The few textures the title fills itself lie in memory of its own, at an address. Their handles are ours alone ([`Files::plain`]); every time the
 //! title says that it wrote one, what lies there becomes a new texture, which takes the place of the one before ([`Plain`]).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -27,9 +27,11 @@ use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Threading::GetCurrentProcess;
 
 use super::fast::Map;
-use super::files_card::{Card, Done, Job, Made, Tex, Upload, Worker};
+use super::files_card::{Capture, Captured, Card, Done, GIVE_EVERY, HostSnapshot, Job, Made, SNAPSHOT_FULL, Tex, Upload, Worker};
+use super::slow::{self, On};
 use super::files_tiles::{self as tiles, Key, Read, Rows};
 use super::handles::{self, Content, CpuImage, HANDLE, Kind, Loaded, Range};
+use super::host_cache;
 use super::lend::Ranks;
 use super::promise;
 
@@ -44,6 +46,22 @@ const RESERVE: u64 = 1 << 30;
 const PLENTY: u64 = 12 << 30;
 /// The same if Windows does not say how much there is: bytes of such textures.
 const UNTOLD: u64 = 1 << 30;
+/// Of textures nobody shows, no more than this is kept, however much room there is (`LEONIDA_NATIVE_KEPT_TEXTURES_MB`). In a flight through the city the
+/// game was as fast with 128 MiB of them as with 2.4 GiB.
+const MOST_KEPT: u64 = 128;
+fn most_kept() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| std::env::var("LEONIDA_NATIVE_KEPT_TEXTURES_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(MOST_KEPT).saturating_mul(1 << 20))
+}
+/// What it takes to bring a texture back whatever its size, in bytes that could be copied meanwhile: so small ones are worth keeping before large ones.
+const EACH: u64 = 64 << 10;
+/// Names whose wants are counted. With more all counts are halved, and those that were wanted once are forgotten.
+const COUNTED: usize = 1 << 18;
+/// `LEONIDA_NATIVE_KEPT_RULE=age`: of the textures nobody shows the one let go first goes first, and each size of a picture is kept and brought for itself.
+fn learns() -> bool {
+    static LEARNS: OnceLock<bool> = OnceLock::new();
+    *LEARNS.get_or_init(|| std::env::var("LEONIDA_NATIVE_KEPT_RULE").map_or(true, |v| v.trim() != "age"))
+}
 /// Bytes of loaded textures that wait for a thread to lay them out. (Past it whoever brings one does it himself.)
 const STAGED: usize = 256 << 20;
 /// Memory for reads that is kept for the next ones, in blocks of two to the power of so much and more.
@@ -57,6 +75,10 @@ const ROUND: Duration = Duration::from_millis(250);
 const ROUND_BYTES: u64 = 8 << 20;
 /// Frames after which one of them that no slot shows is forgotten.
 const ALONE: u64 = 600;
+/// How much VRAM is left free for a texture that is being copied into its RAM snapshot while new textures arrive.
+const CAPTURE_HEADROOM: u64 = 128 << 20;
+/// How many bytes of textures leaving VRAM may wait in VRAM for their snapshot copy at the same time.
+const CAPTURE_PENDING_MAX: u64 = 256 << 20;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -233,10 +255,10 @@ impl Landed {
 
 /// What a texture is called in the game's files, and its first level: the same name is the same picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Name {
-    path: u32,
-    index: u32,
-    first: u32,
+pub(super) struct Name {
+    pub(super) path: u32,
+    pub(super) index: u32,
+    pub(super) first: u32,
 }
 
 /// A whole texture on the card.
@@ -247,25 +269,436 @@ struct Stored {
     users: u32,
     since: u64,
     bytes: u64,
+    /// Its place among the kept: the lowest goes first ([`Store::rank`]).
+    rank: u64,
+}
+
+/// How long a snapshot stays when the texture is not evicted from the card again.
+const HOST_TTL: Duration = Duration::from_secs(30);
+/// At most so many expired names are remembered for [`HostCache::expired_asked`].
+const EXPIRED_KEYS: usize = 4096;
+
+/// Whole textures evicted from the card and kept in GPU-visible system memory, so a later request comes back by a copy queue read.
+struct HostCache {
+    entries: HashMap<(Name, Key), HostEntry>,
+    /// Ordered by the time of eviction (or last refresh) and then insertion order: the order in which entries expire.
+    lru: BTreeMap<(u64, u64), (Name, Key)>,
+    since: u64,
+    bytes: u64,
+    allowed: u64,
+    hits: u64,
+    saved: u64,
+    /// Snapshots successfully captured and kept.
+    captures: u64,
+    /// A texture evicted again while its snapshot was still within the TTL.
+    refresh: u64,
+    /// Snapshots dropped to stay within the byte budget.
+    capacity_evicted: u64,
+    capacity_evicted_bytes: u64,
+    /// Snapshots dropped when their TTL ran out, and textures asked for after that.
+    expired: u64,
+    expired_bytes: u64,
+    expired_asked: u64,
+    expired_keys: HashSet<(Name, Key)>,
+    skipped: u64,
+    skipped_no_pressure: u64,
+    failed: u64,
+    pending_peak: u64,
+    /// Bytes of snapshots whose texture is back in VRAM (a duplicate for as long as it stays there).
+    resident_bytes: u64,
+    resident_peak: u64,
+    started: Instant,
+}
+
+/// A texture that left the card and is to have a snapshot ([`Files::captures`]).
+struct Chosen {
+    name: Name,
+    key: Key,
+    tex: Arc<Tex>,
+    held: u64,
+    tick: u64,
+}
+
+struct HostEntry {
+    snap: Arc<HostSnapshot>,
+    order: (u64, u64),
+    bytes: u64,
+    /// Coarse seconds when this texture was last evicted from the card (or the cache last refreshed).
+    last_tick: u64,
+    /// Its texture was restored into VRAM and the snapshot has not been dropped or renewed since.
+    resident: bool,
+}
+
+impl Default for HostCache {
+    fn default() -> HostCache {
+        HostCache {
+            entries: HashMap::new(),
+            lru: BTreeMap::new(),
+            since: 0,
+            bytes: 0,
+            allowed: 0,
+            hits: 0,
+            saved: 0,
+            captures: 0,
+            refresh: 0,
+            capacity_evicted: 0,
+            capacity_evicted_bytes: 0,
+            expired: 0,
+            expired_bytes: 0,
+            expired_asked: 0,
+            expired_keys: HashSet::new(),
+            skipped: 0,
+            skipped_no_pressure: 0,
+            failed: 0,
+            pending_peak: 0,
+            resident_bytes: 0,
+            resident_peak: 0,
+            started: Instant::now(),
+        }
+    }
+}
+
+impl HostCache {
+    /// What system memory may hold now ([`host_cache`]).
+    fn allowed_bytes(used: u64) -> u64 {
+        host_cache::allowed_bytes(used)
+    }
+
+    fn allowed(&self) -> u64 {
+        self.allowed
+    }
+
+    fn publish(&self) {
+        host_cache::publish(host_cache::Meter {
+            limit: self.allowed,
+            used: self.bytes,
+            entries: self.entries.len() as u64,
+            captures: self.captures,
+            refresh: self.refresh,
+            capacity_evicted: self.capacity_evicted,
+            expired: self.expired,
+            expired_asked: self.expired_asked,
+            skipped: self.skipped,
+            skipped_no_pressure: self.skipped_no_pressure,
+            pending_peak: self.pending_peak,
+            duplicate_bytes: self.resident_bytes,
+            duplicate_peak: self.resident_peak,
+        });
+    }
+
+    fn tick(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+
+    fn find(&self, name: Name, key: &Key) -> Option<Arc<HostSnapshot>> {
+        self.entries.get(&(name, *key)).map(|e| e.snap.clone())
+    }
+
+    /// The same picture in a larger size: all levels from `name`'s first on are in it.
+    fn larger(&self, name: Name, key: &Key) -> Option<Arc<HostSnapshot>> {
+        (0..name.first.min(16)).rev().find_map(|first| self.find(Name { first, ..name }, key))
+    }
+
+    /// A snapshot that expired by TTL was asked for again.
+    fn missed(&mut self, name: Name, key: &Key) {
+        if self.expired_keys.remove(&(name, *key)) {
+            self.expired_asked += 1;
+            self.publish();
+        }
+    }
+
+    /// A texture of this name lies in VRAM: a kept snapshot of it is a duplicate until its TTL runs out.
+    fn mark_resident(&mut self, name: Name, key: &Key) {
+        let id = (name, *key);
+        if self.entries.get(&id).is_some_and(|e| !e.resident) {
+            let bytes = self.entries.get(&id).map_or(0, |e| e.bytes);
+            if let Some(e) = self.entries.get_mut(&id) {
+                e.resident = true;
+            }
+            self.resident_bytes += bytes;
+            self.resident_peak = self.resident_peak.max(self.resident_bytes);
+            self.publish();
+        }
+    }
+
+    fn clear_resident(&mut self, name: Name, key: &Key) {
+        let id = (name, *key);
+        if self.entries.get(&id).is_some_and(|e| e.resident) {
+            let bytes = self.entries.get(&id).map_or(0, |e| e.bytes);
+            if let Some(e) = self.entries.get_mut(&id) {
+                e.resident = false;
+            }
+            self.resident_bytes = self.resident_bytes.saturating_sub(bytes);
+            self.publish();
+        }
+    }
+
+    /// A snapshot found by [`Self::find`] was checked against the texture and restored.
+    fn found(&mut self, name: Name, key: &Key, bytes: u64) {
+        self.hits += 1;
+        self.saved += bytes;
+        host_cache::hit(bytes);
+        self.mark_resident(name, key);
+        self.publish();
+    }
+
+    fn unlink(&mut self, id: (Name, Key)) -> Option<HostEntry> {
+        let e = self.entries.remove(&id)?;
+        self.lru.remove(&e.order);
+        self.bytes = self.bytes.saturating_sub(e.bytes);
+        if e.resident {
+            self.resident_bytes = self.resident_bytes.saturating_sub(e.bytes);
+        }
+        Some(e)
+    }
+
+    fn note_expired(&mut self, id: (Name, Key)) {
+        if self.expired_keys.len() >= EXPIRED_KEYS {
+            self.expired_keys.clear();
+        }
+        self.expired_keys.insert(id);
+    }
+
+    fn remove(&mut self, id: (Name, Key)) -> Option<Arc<HostSnapshot>> {
+        let e = self.unlink(id)?;
+        self.publish();
+        Some(e.snap)
+    }
+
+    /// Drops the least recently evicted snapshot to stay within the budget.
+    fn evict_one(&mut self) -> Option<Arc<HostSnapshot>> {
+        let (_, &id) = self.lru.first_key_value()?;
+        let e = self.unlink(id)?;
+        self.capacity_evicted += 1;
+        self.capacity_evicted_bytes += e.bytes;
+        self.publish();
+        Some(e.snap)
+    }
+
+    /// The texture was evicted again while its snapshot is still alive: keep it and renew its time.
+    fn refresh(&mut self, name: Name, key: &Key, tick: u64, released: &mut Vec<Arc<HostSnapshot>>) -> bool {
+        let id = (name, *key);
+        let Some((old_order, last_tick, resident)) = self.entries.get(&id).map(|e| (e.order, e.last_tick, e.resident)) else {
+            return false;
+        };
+        if tick.saturating_sub(last_tick) >= HOST_TTL.as_secs() {
+            if let Some(e) = self.unlink(id) {
+                self.expired += 1;
+                self.expired_bytes += e.bytes;
+                self.note_expired(id);
+                released.push(e.snap);
+            }
+            self.publish();
+            return false;
+        }
+        let bytes = self.entries.get(&id).map_or(0, |e| e.bytes);
+        self.since += 1;
+        let order = (tick, self.since);
+        self.lru.remove(&old_order);
+        self.lru.insert(order, id);
+        if let Some(e) = self.entries.get_mut(&id) {
+            e.order = order;
+            e.last_tick = tick;
+            e.resident = false;
+        }
+        if resident {
+            self.resident_bytes = self.resident_bytes.saturating_sub(bytes);
+        }
+        self.refresh += 1;
+        self.publish();
+        true
+    }
+
+    /// Drops entries that were not evicted from the card again within the TTL.
+    fn expire(&mut self, tick: u64, released: &mut Vec<Arc<HostSnapshot>>) {
+        let mut changed = false;
+        while let Some((&(last, _), &id)) = self.lru.first_key_value() {
+            if tick.saturating_sub(last) < HOST_TTL.as_secs() {
+                break;
+            }
+            if let Some(e) = self.unlink(id) {
+                self.expired += 1;
+                self.expired_bytes += e.bytes;
+                self.note_expired(id);
+                released.push(e.snap);
+                changed = true;
+            }
+        }
+        if changed {
+            self.publish();
+        }
+    }
+
+    fn insert(&mut self, name: Name, key: Key, snap: HostSnapshot, tick: u64, released: &mut Vec<Arc<HostSnapshot>>) {
+        let bytes = snap.bytes;
+        let allowed = self.allowed();
+        if bytes == 0 || bytes > allowed {
+            self.skipped += 1;
+            self.publish();
+            return;
+        }
+        let id = (name, key);
+        // A delayed copy of the same texture must not replace a snapshot whose TTL was renewed later.
+        if self.entries.get(&id).is_some_and(|e| e.last_tick >= tick) {
+            drop(snap);
+            self.publish();
+            return;
+        }
+        if let Some(old) = self.unlink(id) {
+            released.push(old.snap);
+        }
+        self.since += 1;
+        let order = (tick, self.since);
+        self.entries.insert(id, HostEntry { snap: Arc::new(snap), order, bytes, last_tick: tick, resident: false });
+        self.lru.insert(order, id);
+        self.bytes += bytes;
+        self.captures += 1;
+        self.trim_to(allowed, released);
+    }
+
+    fn skip(&mut self) {
+        self.skipped += 1;
+    }
+
+    fn skip_no_pressure(&mut self) {
+        self.skipped_no_pressure += 1;
+    }
+
+    fn capture_failed(&mut self) {
+        self.failed += 1;
+    }
+
+    fn note_pending(&mut self, bytes: u64) {
+        self.pending_peak = self.pending_peak.max(bytes);
+    }
+
+    fn trim(&mut self, released: &mut Vec<Arc<HostSnapshot>>) {
+        self.trim_to(self.allowed(), released);
+    }
+
+    fn trim_to(&mut self, allowed: u64, released: &mut Vec<Arc<HostSnapshot>>) {
+        while self.bytes > allowed {
+            let Some((_, &id)) = self.lru.first_key_value() else { break };
+            let Some(e) = self.unlink(id) else { break };
+            self.capacity_evicted += 1;
+            self.capacity_evicted_bytes += e.bytes;
+            released.push(e.snap);
+        }
+        self.publish();
+    }
+
+    fn line(&self) -> String {
+        format!(
+            "{} rows in {} MiB/{} MiB (hits {}, saved {} MiB; captures {}, refresh {}, full {} ({} MiB), expired {} ({} MiB), asked after expiry {}, skipped {} (no pressure {}), failed {}, pending peak {} MiB, duplicate resident {} MiB (peak {} MiB))",
+            self.entries.len(),
+            self.bytes >> 20,
+            self.allowed() >> 20,
+            self.hits,
+            self.saved >> 20,
+            self.captures,
+            self.refresh,
+            self.capacity_evicted,
+            self.capacity_evicted_bytes >> 20,
+            self.expired,
+            self.expired_bytes >> 20,
+            self.expired_asked,
+            self.skipped,
+            self.skipped_no_pressure,
+            self.failed,
+            self.pending_peak >> 20,
+            self.resident_bytes >> 20,
+            self.resident_peak >> 20
+        )
+    }
 }
 
 /// Every whole texture of a name.
-#[derive(Default)]
+///
+/// Which of those nobody has any more go first is learnt while the game runs: one that was wanted often stays longer than one that was wanted once, and a small
+/// one longer than a large one that takes the room of many. What has gone raises the bar for all that are let go later, so those of a place that was
+/// left long ago go in the end, however often they were wanted there.
+///
+/// The engine goes back and forth between the sizes of a picture, and the smaller one is in the larger one. So it is not kept beside it, and is copied out of
+/// it on the card instead of being read or brought from ordinary memory ([`Store::larger`]). (After an earlier port's, origin: NOTICE.md.)
 struct Store {
     named: HashMap<Name, Stored>,
-    /// Those nobody has, the one that was let go first in front.
-    kept: BTreeMap<u64, Name>,
+    /// Those nobody has, by their rank and when they were let go: the one that goes first in front.
+    kept: BTreeMap<(u64, u64), Name>,
     kept_bytes: u64,
     times: u64,
+    host: HostCache,
+    learns: bool,
+    /// How often each was wanted, and the rank of the last one that had to go.
+    wanted: HashMap<Name, u32>,
+    bar: u64,
+    /// For the log: kept ones that were wanted again, and those that were not kept for a larger one was there; how many and bytes.
+    again: [u64; 2],
+    within: [u64; 2],
+}
+
+impl Default for Store {
+    fn default() -> Store {
+        Store {
+            named: HashMap::new(),
+            kept: BTreeMap::new(),
+            kept_bytes: 0,
+            times: 0,
+            host: HostCache::default(),
+            learns: learns(),
+            wanted: HashMap::new(),
+            bar: 0,
+            again: [0; 2],
+            within: [0; 2],
+        }
+    }
 }
 
 impl Store {
-    fn find(&mut self, name: Name, key: &Key) -> Option<Arc<Tex>> {
-        let s = self.named.get_mut(&name).filter(|s| s.key == *key)?;
-        if s.users == 0 {
-            self.kept.remove(&s.since);
-            self.kept_bytes -= s.bytes;
+    /// If nobody has it, it is not among the kept any more: somebody is about to have it, or it goes.
+    fn unkeep(&mut self, name: Name) {
+        if let Some(s) = self.named.get(&name).filter(|s| s.users == 0) {
+            self.kept.remove(&(s.rank, s.since));
+            self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         }
+    }
+
+    fn want(&mut self, name: Name) {
+        if !self.learns {
+            return;
+        }
+        if self.wanted.len() >= COUNTED {
+            self.wanted.retain(|_, n| {
+                *n /= 2;
+                *n > 0
+            });
+        }
+        *self.wanted.entry(name).or_default() += 1;
+    }
+
+    /// The place of one that is let go now.
+    fn rank(&self, name: Name, bytes: u64) -> u64 {
+        let wanted = u64::from(self.wanted.get(&name).copied().unwrap_or(1));
+        if self.learns { self.bar + 16 * wanted * (EACH + bytes) / bytes.max(1) } else { 0 }
+    }
+
+    /// A larger one of the same picture on the card, which has all that this one has. (Nothing is copied from one the card was not sent anything for yet.)
+    fn larger(&self, name: Name, key: &Key) -> Option<Arc<Tex>> {
+        let larger = |first| self.named.get(&Name { first, ..name }).filter(|s| s.key == *key && s.tex.is_filled());
+        (0..name.first.min(16)).rev().filter(|_| self.learns).find_map(larger).map(|s| s.tex.clone())
+    }
+
+    fn find(&mut self, name: Name, key: &Key) -> Option<Arc<Tex>> {
+        if let Some(tex) = self.named.get(&name).filter(|s| s.key == *key && s.tex.failed()).map(|s| s.tex.clone()) {
+            self.forget_tex(&tex);
+            return None;
+        }
+        let kept = self.named.get(&name).filter(|s| s.key == *key).map(|s| (s.users == 0).then_some(s.bytes))?;
+        if let Some(bytes) = kept {
+            self.unkeep(name);
+            self.want(name);
+            self.again = [self.again[0] + 1, self.again[1] + bytes];
+        }
+        let s = self.named.get_mut(&name)?;
         s.users += 1;
         Some(s.tex.clone())
     }
@@ -276,37 +709,84 @@ impl Store {
             if s.users > 0 {
                 return false;
             }
-            self.kept.remove(&s.since);
-            self.kept_bytes -= s.bytes;
+            let old_key = s.key;
+            self.unkeep(name);
+            if old_key != key {
+                self.host.clear_resident(name, &old_key);
+            }
         }
-        self.named.insert(name, Stored { tex: tex.clone(), key, users: 1, since: 0, bytes: 0 });
+        self.want(name);
+        self.named.insert(name, Stored { tex: tex.clone(), key, users: 1, since: 0, bytes: 0, rank: 0 });
+        self.host.mark_resident(name, &key);
         true
+    }
+
+    /// The same by the texture alone: it may have been released or replaced on its handle already. (Rare failure path.)
+    fn forget_tex(&mut self, tex: &Arc<Tex>) {
+        let Some(name) = self.named.iter().find(|(_, s)| Arc::ptr_eq(&s.tex, tex)).map(|(&name, _)| name) else { return };
+        self.unkeep(name);
+        let Some(s) = self.named.remove(&name) else { return };
+        self.host.clear_resident(name, &s.key);
     }
 
     /// One less has it.
     fn leave(&mut self, name: Name, tex: &Arc<Tex>) {
         let Some(s) = self.named.get_mut(&name).filter(|s| Arc::ptr_eq(&s.tex, tex)) else { return };
         s.users -= 1;
-        if s.users == 0 {
-            self.times += 1;
-            (s.since, s.bytes) = (self.times, tex.bytes());
-            self.kept.insert(s.since, name);
-            self.kept_bytes += s.bytes;
+        if s.users > 0 {
+            return;
+        }
+        let key = s.key;
+        let bytes = tex.bytes();
+        if bytes == 0 {
+            // Nobody has it and the card has not made it yet: the job that brings it may let it go when done.
+            self.named.remove(&name);
+            self.host.clear_resident(name, &key);
+            return;
+        }
+        if self.larger(name, &key).is_some() {
+            return self.is_within(name, bytes);
+        }
+        self.times += 1;
+        let (since, rank) = (self.times, self.rank(name, bytes));
+        if let Some(s) = self.named.get_mut(&name) {
+            (s.since, s.bytes, s.rank) = (since, bytes, rank);
+        }
+        self.kept.insert((rank, since), name);
+        self.kept_bytes += bytes;
+        // Smaller ones that are kept are in this one now.
+        if self.learns && tex.is_filled() {
+            for first in name.first + 1..=16 {
+                let smaller = Name { first, ..name };
+                if let Some(bytes) = self.named.get(&smaller).filter(|s| s.users == 0 && s.key == key).map(|s| s.bytes) {
+                    self.unkeep(smaller);
+                    self.is_within(smaller, bytes);
+                }
+            }
         }
     }
 
-    /// Lets go of those nobody has, but for so many bytes. How many went.
-    fn trim(&mut self, bytes: u64) -> u64 {
-        let mut n = 0;
+    /// One nobody has goes, for a larger one of the same picture is there.
+    fn is_within(&mut self, name: Name, bytes: u64) {
+        if let Some(s) = self.named.remove(&name) {
+            self.host.clear_resident(name, &s.key);
+            self.within = [self.within[0] + 1, self.within[1] + bytes];
+        }
+    }
+
+    /// Lets go of those nobody has, but for so many bytes. The textures that left VRAM.
+    fn trim(&mut self, bytes: u64) -> Vec<(Name, Key, Arc<Tex>)> {
+        let mut gone = Vec::new();
         while self.kept_bytes > bytes
-            && let Some((_, name)) = self.kept.pop_first()
+            && let Some(((rank, _), name)) = self.kept.pop_first()
         {
+            self.bar = self.bar.max(rank);
             if let Some(s) = self.named.remove(&name) {
                 self.kept_bytes -= s.bytes;
-                n += 1;
+                gone.push((name, s.key, s.tex));
             }
         }
-        n
+        gone
     }
 }
 
@@ -314,6 +794,11 @@ impl Store {
 /// once it was filled up to its last gigabyte, and hardly ever while it had more room. Smaller ones did not, and have less to spare.)
 fn reserve(room: u64) -> u64 {
     RESERVE.max(room.saturating_sub(PLENTY) / 3)
+}
+
+/// Whether free memory is low enough that textures leaving the card are real pressure, not just the reserve being kept empty.
+fn under_pressure(room: u64, used: u64) -> bool {
+    room.saturating_sub(used) < reserve(room) * 3 / 4
 }
 
 /// The levels a handle is to have next: from `first` on, of which `new` (from, up to) come with reads of their own.
@@ -332,7 +817,18 @@ struct Change {
     name: Option<Name>,
     /// Its texture was on the card already.
     found: bool,
+    /// Rows kept in GPU-visible system memory to fill this change without a read.
+    host: Option<Arc<HostSnapshot>>,
+    /// All of it is copied out of this larger one on the card.
+    out_of: Option<Arc<Tex>>,
     since: Option<Instant>,
+}
+
+impl Change {
+    /// Nothing has to be read for it.
+    fn is_there(&self) -> bool {
+        self.found || self.host.is_some() || self.out_of.is_some()
+    }
 }
 
 /// What a loaded texture has beside the others: it came whole with its resource and never changes.
@@ -458,6 +954,58 @@ impl Record {
     }
 }
 
+/// Keep adjacent releases from one frame together. A slot can return in a
+/// different turn, so keep every pair in release order.
+#[derive(Default)]
+struct Leaving {
+    batches: VecDeque<(u64, Vec<(u32, u32)>)>,
+    /// The frame in which the first of them were given up ([`Files::first_left`]).
+    first: Arc<AtomicU64>,
+}
+
+impl Leaving {
+    // Limit growth under the books lock. A handle with more slots keeps its own vector.
+    const BATCH: usize = 4096;
+
+    fn add(&mut self, frame: u64, slots: impl ExactSizeIterator<Item = (u32, u32)>) {
+        if slots.len() == 0 {
+            return;
+        }
+        if self.batches.is_empty() {
+            self.first.store(frame, Relaxed);
+        }
+        if let Some((last, batch)) = self.batches.back_mut()
+            && *last == frame
+            && batch.len() + slots.len() <= Self::BATCH
+        {
+            batch.extend(slots);
+        } else {
+            self.batches.push_back((frame, slots.collect()));
+        }
+    }
+
+    /// Detach whole batches before notifying slots. Usually only one batch
+    /// expires, so keep the first without allocating a list for it.
+    fn due(&mut self, now: u64) -> Option<impl Iterator<Item = Vec<(u32, u32)>> + use<>> {
+        let due = self.detach(now);
+        self.first.store(self.batches.front().map_or(u64::MAX, |b| b.0), Relaxed);
+        due
+    }
+
+    fn detach(&mut self, now: u64) -> Option<impl Iterator<Item = Vec<(u32, u32)>> + use<>> {
+        let mut ready = std::iter::from_fn(|| {
+            let (since, _) = self.batches.front()?;
+            if since + FRAMES > now {
+                return None;
+            }
+            self.batches.pop_front().map(|(_, slots)| slots)
+        });
+        let first = ready.next()?;
+        let others: Vec<_> = ready.collect();
+        Some(std::iter::once(first).chain(others))
+    }
+}
+
 struct Books {
     /// By a handle's number: which generation of it is the one there is, and that.
     all: Vec<(u16, Option<Box<Record>>)>,
@@ -466,7 +1014,7 @@ struct Books {
     plain: BTreeMap<(u64, Key), u64>,
     store: Store,
     /// Slots of handles that were given up, and in which frame.
-    leaving: VecDeque<(u64, Vec<(u32, u32)>)>,
+    leaving: Leaving,
 }
 
 fn record(all: &mut [(u16, Option<Box<Record>>)], handle: u64) -> Option<&mut Record> {
@@ -519,9 +1067,7 @@ impl Books {
         if let (Some(name), Some(tex)) = (r.name, &r.latest) {
             self.store.leave(name, tex);
         }
-        if !r.slots.is_empty() {
-            self.leaving.push_back((frame, r.slots.iter().map(|(&slot, &(turn, _))| (slot, turn)).collect()));
-        }
+        self.leaving.add(frame, r.slots.iter().map(|(&slot, &(turn, _))| (slot, turn)));
         Some(r)
     }
 }
@@ -553,6 +1099,9 @@ struct Counts {
     /// Changes that were answered from the card, and the bytes nobody had to read for them.
     found: AtomicU64,
     saved: AtomicU64,
+    /// Changes that were copied out of a larger one of the same picture: one on the card, one in ordinary memory.
+    out_of: AtomicU64,
+    out_of_host: AtomicU64,
     reads: AtomicU64,
     read: AtomicU64,
     failed: AtomicU64,
@@ -578,6 +1127,12 @@ struct Counts {
     written: AtomicU64,
     unsaid: AtomicU64,
     alone: AtomicU64,
+    /// Textures filled again from GPU-visible snapshots, and those that could not be.
+    host_restores: AtomicU64,
+    host_errors: AtomicU64,
+    /// Snapshots being copied from VRAM to RAM, and their bytes still held in VRAM until the copy is through.
+    capturing: AtomicU64,
+    capture_bytes: AtomicU64,
 }
 
 /// See the module.
@@ -599,6 +1154,11 @@ pub(crate) struct Files {
     /// When somebody looked after the textures in the title's memory, and where he stopped.
     round: Mutex<(Instant, usize)>,
     frame: AtomicU64,
+    /// The frame in which the first of those slots were given up that still wait to leave; the last there is: none waits ([`Leaving`]).
+    first_left: Arc<AtomicU64>,
+    host_limit: AtomicU64,
+    /// When it fell last ([`host_cache::eased`]).
+    fell: Mutex<Instant>,
     counts: Counts,
     odd: Mutex<BTreeMap<&'static str, u64>>,
 }
@@ -677,15 +1237,28 @@ impl Files {
         self.card.memory()
     }
 
+    /// Of those nobody has, the bytes the next textures can go into ([`Card::room_in_heaps`]).
+    pub(super) fn room_in_heaps(&self) -> u64 {
+        self.card.room_in_heaps()
+    }
+
     /// Of that, textures nobody has any more, which stay while there is room ([`Files::trim`]).
     pub(super) fn kept_for_later(&self) -> u64 {
         self.books().store.kept_bytes
     }
 
     pub(crate) fn new(device: &ID3D12Device) -> Result<Arc<Files>, String> {
+        let card = Card::new(device)?;
+        host_cache::reset();
+        let host_limit = HostCache::allowed_bytes(0);
+        host_cache::set_limit(host_limit);
+        card.snapshot_set_limit(host_limit);
+        let mut store = Store::default();
+        store.host.allowed = host_limit;
+        let first_left = Arc::new(AtomicU64::new(u64::MAX));
         Ok(Arc::new(Files {
-            card: Card::new(device)?,
-            books: Mutex::new(Books { all: Vec::new(), free: VecDeque::new(), plain: BTreeMap::new(), store: Store::default(), leaving: VecDeque::new() }),
+            card,
+            books: Mutex::new(Books { all: Vec::new(), free: VecDeque::new(), plain: BTreeMap::new(), store, leaving: Leaving { first: first_left.clone(), ..Default::default() } }),
             buffers: RwLock::default(),
             reading: AtomicUsize::new(0),
             blocks: Arc::default(),
@@ -697,9 +1270,46 @@ impl Files {
             staged: AtomicUsize::new(0),
             round: Mutex::new((Instant::now(), 0)),
             frame: AtomicU64::new(0),
+            first_left,
+            host_limit: AtomicU64::new(host_limit),
+            fell: Mutex::new(Instant::now()),
             counts: Counts::default(),
             odd: Mutex::default(),
         }))
+    }
+
+    /// Finishes a snapshot captured from a texture that left VRAM, or records why it could not.
+    fn captured(&self, done: Captured) {
+        let held = done.held_bytes;
+        self.counts.capturing.fetch_sub(1, Relaxed);
+        self.counts.capture_bytes.fetch_sub(held, Relaxed);
+        if let Some(snap) = done.snap {
+            let mut released = Vec::new();
+            let mut books = self.books();
+            let tick = books.store.host.tick();
+            if tick.saturating_sub(done.tick) >= HOST_TTL.as_secs() {
+                books.store.host.skip();
+                books.store.host.publish();
+                drop(snap);
+            } else {
+                books.store.host.insert(done.name, done.key, snap, done.tick, &mut released);
+                if books.store.named.get(&done.name).is_some_and(|s| s.key == done.key) {
+                    books.store.host.mark_resident(done.name, &done.key);
+                }
+            }
+            drop(books);
+            drop(released);
+            self.card.snapshot_trim();
+        } else {
+            self.counts.host_errors.fetch_add(1, Relaxed);
+            host_cache::failed();
+            let why = done.why.unwrap_or_else(|| "no snapshot".into());
+            let mut books = self.books();
+            books.store.host.capture_failed();
+            books.store.host.publish();
+            drop(books);
+            self.odd("a texture that could not be kept", || format!("{}/{}: {why}", done.name.path, done.name.index));
+        }
     }
 
     /// Who writes the slots. (Once.)
@@ -708,7 +1318,7 @@ impl Files {
     }
 
     fn books(&self) -> MutexGuard<'_, Books> {
-        lock(&self.books)
+        slow::locked(&self.books, On::TextureBooks)
     }
 
     /// Counts something that should not be, and says the first of its kind whole.
@@ -746,9 +1356,33 @@ impl Files {
 
     fn open(&self, store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         let name = r.content.filter(|_| !r.cpu_read && r.layout.is_some()).map(|c| Name { path: c.path, index: c.index, first });
+        let cacheable = name.is_some() && matches!(r.kind, Kind::Whole | Kind::InPlace) && !r.cpu_read && !r.shifted && r.layout.is_some();
         let found = name.and_then(|n| store.find(n, &r.key));
-        self.counts.found.fetch_add(u64::from(found.is_some()), Relaxed);
         let tex = found.clone().or_else(|| r.layout.as_ref().map(|l| Tex::new(&self.card, &r.key, l, first)));
+        // (Where no level is new, it is copied out of what the handle has as it is.)
+        let within = found.is_none() && cacheable && new.0 < new.1 && r.layout.as_ref().is_some_and(|l| !tiles::volume(l) && first < l.desc.mips);
+        let out_of = name.filter(|_| within).and_then(|n| store.larger(n, &r.key));
+        self.counts.out_of.fetch_add(u64::from(out_of.is_some()), Relaxed);
+        let host = if found.is_none() && out_of.is_none() && cacheable && !(r.latest.is_some() && first > r.target) {
+            match (name, tex.as_ref(), r.layout.as_ref()) {
+                (Some(n), Some(_), Some(l)) => match store.host.find(n, &r.key) {
+                    Some(snap) => snap.fits(l, first).then_some(snap),
+                    None => {
+                        let part = if within && store.learns { store.host.larger(n, &r.key).and_then(|larger| larger.from(l, first)) } else { None };
+                        self.counts.out_of_host.fetch_add(u64::from(part.is_some()), Relaxed);
+                        if part.is_none() {
+                            store.host.missed(n, &r.key);
+                        }
+                        part.map(Arc::new)
+                    }
+                },
+                _ => None,
+            }
+        } else {
+            None
+        };
+        self.counts.found.fetch_add(u64::from(found.is_some()), Relaxed);
+        let new = if out_of.is_some() { (first, first) } else { new };
         r.changed += 1;
         r.target = first;
         r.changes.push_back(Change {
@@ -762,6 +1396,8 @@ impl Files {
             uploads: Vec::new(),
             name,
             found: found.is_some(),
+            host,
+            out_of,
             since: None,
         });
     }
@@ -779,6 +1415,41 @@ impl Files {
     fn complete(&self, store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         let (Some(l), Some(tex)) = (r.layout.clone(), c.tex) else { return };
         let since = c.since.unwrap_or_else(Instant::now);
+        let host = c.host;
+        if let Some(host) = host {
+            let host_bytes = host.bytes;
+            let (uploads, restored) = match self.card.restore(&tex, &host) {
+                Ok(uploads) => (uploads, true),
+                Err(why) => {
+                    self.counts.host_errors.fetch_add(1, Relaxed);
+                    host_cache::failed();
+                    self.odd("a kept texture that could not be filled again", || why);
+                    if let Some(n) = c.name {
+                        let gone = store.host.remove((n, r.key));
+                        drop(gone);
+                    }
+                    let slices = tiles::slices(&l);
+                    let missing: Vec<(u32, u32)> = (c.first..l.desc.mips).flat_map(|level| (0..slices).map(move |s| (level, s))).collect();
+                    (self.card.blank(&tex, &l, &missing).into_iter().collect(), false)
+                }
+            };
+            let mut name = c.name.filter(|_| restored);
+            name = name.filter(|&n| store.enter(n, r.key, &tex));
+            if restored {
+                self.counts.host_restores.fetch_add(1, Relaxed);
+                host_cache::restored();
+                if let Some(n) = c.name {
+                    store.host.found(n, &r.key, host_bytes);
+                }
+            }
+            r.flying += 1;
+            self.card.send(Job { handle, into: tex.clone(), uploads, kept: None, since });
+            if let (Some(n), Some(old)) = (r.name.take(), r.latest.take()) {
+                store.leave(n, &old);
+            }
+            (r.latest, r.name, r.whole) = (Some(tex), name, restored);
+            return;
+        }
         let mut name = c.name;
         let (mut whole, mut uploads, mut kept) = (true, c.uploads, None);
         if c.found {
@@ -790,12 +1461,13 @@ impl Files {
             }
         } else {
             let (mips, slices, volume) = (l.desc.mips, tiles::slices(&l), tiles::volume(&l));
-            let before = r.latest.as_ref().map(|t| t.held);
+            let from = c.out_of.as_ref().or(r.latest.as_ref());
+            let before = from.map(|t| t.held);
             let shrinks = c.new.0 == c.new.1;
             // Levels it counts on that never came, or none of those it brings.
             let lacks = c.new.1 < mips && before.is_none_or(|first| first > c.new.1);
             let nothing = !shrinks && !c.done.iter().any(|&(level, _)| (c.new.0..c.new.1).contains(&level));
-            if shrinks && before == Some(c.first) {
+            if shrinks && r.latest.as_ref().is_some_and(|t| t.held == c.first) {
                 return;
             }
             if lacks || nothing || c.first >= mips {
@@ -808,9 +1480,9 @@ impl Files {
             let older = pieces(&mut (c.first..mips).filter(|level| !is_new(level)));
             whole = missing.is_empty();
             if !older.is_empty()
-                && let Some(old) = &r.latest
+                && let Some(old) = from
             {
-                whole &= r.whole;
+                whole &= r.whole || c.out_of.is_some();
                 let mut parts = Vec::with_capacity(older.len());
                 for (level, slice) in older {
                     match Card::common(old, &tex, level, slice) {
@@ -913,7 +1585,11 @@ impl Files {
         if partly {
             self.odd("a read with levels cut in two", || format!("{} bytes at {:#x} of {:#x} for {new:?} of {:?}, slices of {:#x}", b.bytes, b.offset, b.handle, layout.desc, layout.slice_size));
         }
-        let laid = if pieces.is_empty() { None } else { self.card.lay(&tex, &read, &pieces) };
+        let laid = if pieces.is_empty() {
+            None
+        } else {
+            self.card.lay(&tex, &read, &pieces)
+        };
         let slices: Vec<(u32, Vec<u8>)> = if plain { pieces.iter().filter(|p| p.0 == 0).filter_map(|&p| Some((p.1, plain_rows(&read, p)?))).collect() } else { Vec::new() };
         self.counts.laid.fetch_add(b.bytes as u64, Relaxed);
         self.counts.laying.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -921,9 +1597,16 @@ impl Files {
         let Some(r) = books.get(b.handle) else { return };
         r.plain.extend(slices);
         if plain && r.image.is_none() && r.plain.len() as u32 >= tiles::slices(&layout) {
-            let bytes: Vec<u8> = std::mem::take(&mut r.plain).into_values().flatten().collect();
-            r.image = Some(picture(&layout, 0, bytes));
+            let slices = std::mem::take(&mut r.plain);
+            // (Megabytes to copy, with every handle locked, are too many. The read counts as open until the image is in its place, so nobody looks for it
+            // before.)
+            drop(books);
+            let image = picture(&layout, 0, joined(slices));
+            books = self.books();
+            let Some(r) = books.get(b.handle) else { return };
+            r.image.get_or_insert(image);
         }
+        let Some(r) = books.get(b.handle) else { return };
         let Some(c) = r.changes.iter_mut().find(|c| Some(c.id) == b.change) else { return };
         if let Some((upload, done)) = laid {
             c.uploads.push(upload);
@@ -1039,6 +1722,8 @@ impl Files {
         let who = self.tell.get().and_then(Weak::upgrade);
         let now = self.frame.load(Relaxed);
         let mut looks = Vec::new();
+        // (What they had may take the driver a while to let go: not while the handles are locked.)
+        let mut gone = Vec::new();
         {
             let mut round = lock(&self.round);
             let mut books = self.books();
@@ -1054,7 +1739,7 @@ impl Files {
                 if r.slots.is_empty() {
                     if now >= *p.alone.get_or_insert(now) + ALONE && r.flying == 0 {
                         self.counts.alone.fetch_add(1, Relaxed);
-                        books.remove(handle, now);
+                        gone.extend(books.remove(handle, now));
                     }
                     continue;
                 }
@@ -1067,6 +1752,7 @@ impl Files {
             }
             round.0 = Instant::now();
         }
+        drop(gone);
         for (handle, address, bytes) in looks {
             let Some(sum) = with_copy(address, bytes, |copy| copy.map(|c| c.0)) else { continue };
             let mut books = self.books();
@@ -1089,7 +1775,9 @@ impl Files {
     fn done(&self, what: Done) {
         match what {
             Done::Filled(job) => self.publish(job),
+            Done::Failed(job) => self.failed_job(job),
             Done::Moved(tex) => self.moved(&tex),
+            Done::Captured(done) => self.captured(done),
         }
     }
 
@@ -1111,25 +1799,54 @@ impl Files {
         }
     }
 
+    /// A failed job's texture is not shown and does not stay in the books for later use or snapshot capture.
+    fn discard_failed(&self, handle: u64, tex: &Arc<Tex>) {
+        tex.mark_failed();
+        let mut books = self.books();
+        let Books { all, store, .. } = &mut *books;
+        store.forget_tex(tex);
+        if let Some(r) = record(all, handle).filter(|r| r.latest.as_ref().is_some_and(|t| Arc::ptr_eq(t, tex))) {
+            r.name = None;
+            r.latest = r.shown.clone();
+            r.whole = false;
+        }
+    }
+
     /// The card is through with a texture: every slot that shows its handle shows it.
     fn publish(&self, job: Job) {
-        // (What the rows lay in is free again at once.)
         let Job { handle, into: tex, uploads, kept, since } = job;
-        drop((uploads, kept));
+        // (What the rows lay in is free again at once. But a buffer of its own for a large level takes the driver a while to let go: whoever waits
+        // for the texture has it first.)
+        let over = (uploads, kept);
         let there = tex.there().is_some();
+        if !there {
+            tex.mark_failed();
+            self.discard_failed(handle, &tex);
+        }
         let late = late_files();
         if !late.is_zero() {
             std::thread::sleep(late.saturating_sub(since.elapsed()));
         }
         self.arrive(handle, there.then_some(&tex));
+        drop(over);
         let (c, way) = (&self.counts, since.elapsed().as_micros() as u64);
         c.shown.fetch_add(1, Relaxed);
         c.way.fetch_add(way, Relaxed);
         c.way_most.fetch_max(way, Relaxed);
     }
 
+    /// A job whose copies did not complete: keep showing whatever the handle showed before, and forget its destination.
+    fn failed_job(&self, job: Job) {
+        let Job { handle, into: tex, uploads, kept, since: _ } = job;
+        drop((uploads, kept));
+        self.discard_failed(handle, &tex);
+        self.arrive(handle, None);
+    }
+
     /// What was on its way to a handle is there, or came to nothing.
     fn arrive(&self, handle: u64, tex: Option<&Arc<Tex>>) {
+        // (The one before may go with this: not while the handles are locked.)
+        let mut before = None;
         let told = {
             let mut books = self.books();
             if let Some(tex) = tex {
@@ -1146,7 +1863,7 @@ impl Files {
                 r.flying -= 1;
                 r.came = r.came.wrapping_add(1);
                 if tex.is_some() {
-                    r.shown = tex.cloned();
+                    before = std::mem::replace(&mut r.shown, tex.cloned());
                 }
                 if r.own.as_ref().is_some_and(|p| p.again) {
                     self.read_again(handle, r);
@@ -1158,11 +1875,16 @@ impl Files {
         self.tell(handle, told);
         *lock(&self.done.0) += 1;
         self.done.1.notify_all();
+        drop(before);
     }
 
     /// Sends textures to the card and shows them when they are there, until the process ends.
     pub(crate) fn work(&self) {
         self.ranks.join();
+        super::strayed::begin(self.card.luid());
+        if let Some(card) = super::figures::card_ids() {
+            super::itself::begin(card);
+        }
         let mut worker = Worker::default();
         loop {
             if worker.turn(&self.card, &mut |d| self.done(d)) {
@@ -1248,21 +1970,141 @@ impl Files {
         }
     }
 
+    /// Applies a change of the RAM→VRAM cache row at once.
+    pub(crate) fn refresh_host_cache(&self) {
+        self.trim();
+    }
+
     /// Textures nobody shows go when the card has no room for them, or Windows hardly any memory left to promise: what lies on the card counts there too.
     fn trim(&self) {
         let budget = self.card.budget();
+        if let Some((room, used)) = budget {
+            self.card.fetch_back(super::strayed::bytes(), used, room);
+        }
         let (_, spare) = self.card.memory();
         // (While some lie beside the card, those nobody shows go first.)
         let (beside, _) = self.card.memory_beside();
+        self.card.snapshot_trim();
+        let (held, ours) = self.card.snapshot_holds();
+        let allowed = HostCache::allowed_bytes(ours);
+        // (What the player turned off goes at once.)
+        let allowed = if host_cache::off() {
+            allowed
+        } else {
+            let mut fell = lock(&self.fell);
+            let (next, falls) = host_cache::eased(self.host_limit.load(Relaxed), allowed, held, fell.elapsed() >= GIVE_EVERY);
+            if falls {
+                *fell = Instant::now();
+            }
+            next
+        };
+        self.host_limit.store(allowed, Relaxed);
+        self.card.snapshot_set_limit(allowed);
+        let mut released = Vec::new();
         let mut books = self.books();
+        let tick = books.store.host.tick();
+        books.store.host.expire(tick, &mut released);
+        books.store.host.allowed = allowed;
+        books.store.host.trim(&mut released);
+        // Release expired snapshots first, so that enforcing the allocated pool limit does not evict the cache twice.
+        released.clear();
+        while self.card.snapshot_holds().0 > allowed {
+            let Some(snap) = books.store.host.evict_one() else { break };
+            drop(snap);
+        }
         let kept = books.store.kept_bytes;
+        let pressure = budget.is_some_and(|(room, used)| under_pressure(room, used));
         let most = budget.map_or(UNTOLD, |(budget, used)| {
             let others = used.saturating_sub(spare + kept);
             budget.saturating_sub(reserve(budget)).saturating_sub(others).saturating_sub(beside)
         });
-        let most = most.min(promise::may_stay(kept, spare));
-        let gone = books.store.trim(most);
-        self.counts.trimmed.fetch_add(gone, Relaxed);
+        // Leave room only for captures that actually still hold VRAM while waiting for their copy to finish.
+        let headroom = self.counts.capture_bytes.load(Relaxed).min(CAPTURE_HEADROOM);
+        let most = most.min(promise::may_stay(kept, spare)).saturating_sub(headroom).min(most_kept());
+        let evicted = books.store.trim(most);
+        self.counts.trimmed.fetch_add(evicted.len() as u64, Relaxed);
+        let chosen = self.take_evicted(&mut books, evicted, allowed, pressure, &mut released);
+        books.store.host.publish();
+        drop(books);
+        drop(released);
+        let captures = self.captures(chosen);
+        if host_cache::off() {
+            self.card.snapshot_clear();
+        }
+        for capture in captures {
+            self.card.send_capture(capture);
+        }
+    }
+
+    /// Which textures that just left VRAM are to have a snapshot, if the cache is on and has room for them; those with a live snapshot keep it. (The
+    /// snapshots are made without the books, by [`Self::captures`].)
+    fn take_evicted(&self, books: &mut Books, evicted: Vec<(Name, Key, Arc<Tex>)>, allowed: u64, pressure: bool, released: &mut Vec<Arc<HostSnapshot>>) -> Vec<Chosen> {
+        let off = host_cache::off() || allowed == 0;
+        let mut pending = self.counts.capture_bytes.load(Relaxed);
+        let mut chosen = Vec::new();
+        for (name, key, tex) in evicted {
+            if tex.failed() {
+                books.store.host.clear_resident(name, &key);
+                continue;
+            }
+            if off {
+                continue;
+            }
+            if !pressure {
+                books.store.host.skip_no_pressure();
+                continue;
+            }
+            let tick = books.store.host.tick();
+            if books.store.host.refresh(name, &key, tick, released) {
+                continue;
+            }
+            let held = tex.bytes();
+            if held == 0 || pending.saturating_add(held) > CAPTURE_PENDING_MAX {
+                books.store.host.skip();
+                continue;
+            }
+            pending += held;
+            chosen.push(Chosen { name, key, tex, held, tick });
+        }
+        chosen
+    }
+
+    /// Makes room for snapshots of these, to be filled by the copy queue. Without the books: a chunk of memory takes Windows milliseconds to make or to
+    /// take back, and everybody who draws needs the books.
+    fn captures(&self, chosen: Vec<Chosen>) -> Vec<Capture> {
+        let mut captures = Vec::new();
+        for Chosen { name, key, tex, held, tick } in chosen {
+            let Some(layout) = self.layout(&key) else {
+                self.books().store.host.skip();
+                continue;
+            };
+            let mut make_room = || {
+                if self.card.snapshot_make_room() {
+                    return true;
+                }
+                let old = self.books().store.host.evict_one();
+                let some = old.is_some();
+                drop(old);
+                self.card.snapshot_make_room();
+                some
+            };
+            match self.card.capture_snapshot(&tex, &layout, &mut make_room) {
+                Ok(snap) => {
+                    self.counts.capturing.fetch_add(1, Relaxed);
+                    let pending = self.counts.capture_bytes.fetch_add(held, Relaxed) + held;
+                    self.books().store.host.note_pending(pending);
+                    captures.push(Capture { name, key, tex, snap, held_bytes: held, tick });
+                }
+                Err(why) if why == SNAPSHOT_FULL => self.books().store.host.skip(),
+                Err(why) => {
+                    self.books().store.host.capture_failed();
+                    host_cache::failed();
+                    self.counts.host_errors.fetch_add(1, Relaxed);
+                    self.odd("a texture that could not be kept", || format!("{}/{}: {why}", name.path, name.index));
+                }
+            }
+        }
+        captures
     }
 
     // ---- Views.
@@ -1383,43 +2225,45 @@ impl Files {
 
     pub(crate) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
-        let mut gone = Vec::new();
-        {
-            let mut books = self.books();
-            while books.leaving.front().is_some_and(|(since, _)| since + FRAMES <= now) {
-                gone.extend(books.leaving.pop_front().expect("just seen").1);
-            }
+        // (Most frames nothing leaves: those need not wait for whoever has the handles.)
+        if now < self.first_left.load(Relaxed).saturating_add(FRAMES) {
+            return;
         }
+        let Some(gone) = self.books().leaving.due(now) else { return };
         if let Some(who) = self.tell.get().and_then(Weak::upgrade) {
-            gone.into_iter().for_each(|(slot, turn)| who.left(slot, turn));
+            gone.flatten().for_each(|(slot, turn)| who.left(slot, turn));
         }
     }
 
-    /// A loaded texture nothing of the title's names any more goes.
-    fn unnamed(&self, books: &mut Books, handle: u64) {
+    /// A loaded texture nothing of the title's names any more goes. What it had is given back, for the caller to let go of without the lock.
+    #[must_use]
+    fn unnamed(&self, books: &mut Books, handle: u64) -> Option<Box<Record>> {
         let over = books.get(handle).and_then(|r| r.loaded.as_ref()).is_some_and(|l| l.told && !l.named && l.objects == 0);
-        if over {
-            self.counts.released.fetch_add(1, Relaxed);
-            books.remove(handle, self.frame.load(Relaxed));
+        if !over {
+            return None;
         }
+        self.counts.released.fetch_add(1, Relaxed);
+        books.remove(handle, self.frame.load(Relaxed))
     }
 
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);
-        let (there, slots, flying, open, kept, kept_bytes, plain) = {
+        let (there, slots, flying, open, kept, kept_bytes, plain, host, [again, within]) = {
             let b = self.books();
             let all = b.all.iter().filter_map(|(_, r)| r.as_ref());
             let (there, slots, flying, open) = all.fold((0, 0, 0, 0), |(t, s, f, o), r| (t + 1, s + r.slots.len(), f + r.flying, o + r.changes.len()));
-            (there, slots, flying, open, b.store.kept.len(), b.store.kept_bytes, b.plain.len())
+            (there, slots, flying, open, b.store.kept.len(), b.store.kept_bytes, b.plain.len(), b.store.host.line(), [b.store.again, b.store.within])
         };
+        let host_restores = n(&c.host_restores);
+        let host_errors = n(&c.host_errors);
         let odd: Vec<String> = lock(&self.odd).iter().map(|(k, n)| format!("{k} ({n})")).collect();
         let shown = n(&c.shown).max(1);
         format!(
             "files: {there} handles in {slots} slots ({} whole, {} that grow, {} loaded so far; {} given up), {} times finer, {} coarser, {open} changes open, {flying} on their way; \
-             {} reads with {} MiB ({} failed), {} answered from the card ({} MiB not read); {} MiB laid out in {:.0} ms; {} shown, {:.2} ms after their first bytes, {:.0} at the most; \
-             {} came to nothing, {} patched; {kept} kept with {} MiB, {} let go; the processor looked into {}, took {} beginnings; {} objects; {} stale; in the title's own memory {plain}: written {} times, and {} without a word; {} read, {} the same as before, {} \
-             forgotten; {}{}",
+             {} reads with {} MiB ({} failed), {} answered from the card, {} out of a larger one there and {} out of one in ordinary memory ({} MiB not read); {} MiB laid out in {:.0} ms; {} shown, {:.2} ms after their first bytes, {:.0} at the most; \
+             {} came to nothing, {} patched; {kept} kept with {} MiB, {} let go, {} with {} MiB wanted again before that, {} with {} MiB not kept beside a larger one; the processor looked into {}, took {} beginnings; {} objects; {} stale; in the title's own memory {plain}: written {} times, and {} without a word; {} read, {} the same as before, {} \
+             forgotten; {}{}; host {host}, restores {host_restores}, errors {host_errors}",
             n(&c.whole),
             n(&c.in_place),
             n(&c.loaded),
@@ -1430,6 +2274,8 @@ impl Files {
             n(&c.read) >> 20,
             n(&c.failed),
             n(&c.found),
+            n(&c.out_of),
+            n(&c.out_of_host),
             n(&c.saved) >> 20,
             n(&c.laid) >> 20,
             n(&c.laying) as f64 / 1000.0,
@@ -1440,6 +2286,10 @@ impl Files {
             n(&c.patched),
             kept_bytes >> 20,
             n(&c.trimmed),
+            again[0],
+            again[1] >> 20,
+            within[0],
+            within[1] >> 20,
             n(&c.images),
             n(&c.starts),
             n(&c.objects),
@@ -1460,6 +2310,12 @@ fn plain_rows(read: &Read<'_>, piece: (u32, u32)) -> Option<Vec<u8>> {
     let r = Rows::of(read.image, piece.0 - read.shift, 1);
     let mut to = vec![0; r.bytes() as usize];
     read.lay(&[piece], &[(0, r)], &mut to)[0].then_some(to)
+}
+
+/// The slices' rows, one behind the other.
+fn joined(slices: BTreeMap<u32, Vec<u8>>) -> Vec<u8> {
+    let mut all: Vec<Vec<u8>> = slices.into_values().collect();
+    if all.len() == 1 { all.remove(0) } else { all.concat() }
 }
 
 /// A level's rows, slice after slice, as the title's readers get them.
@@ -1500,7 +2356,7 @@ impl Files {
     }
 
     pub(super) fn wants_reads(&self, handle: u64) -> bool {
-        self.books().get(handle).and_then(|r| r.changes.back()).is_none_or(|c| c.issued || !c.found)
+        self.books().get(handle).and_then(|r| r.changes.back()).is_none_or(|c| c.issued || !c.is_there())
     }
 
     pub(super) fn not_read(&self, bytes: u64) {
@@ -1514,7 +2370,7 @@ impl Files {
         let at = block.at;
         let change = {
             let mut books = self.books();
-            let open = books.get(handle).and_then(|r| r.changes.back_mut()).filter(|c| !c.issued && !c.found);
+            let open = books.get(handle).and_then(|r| r.changes.back_mut()).filter(|c| !c.issued && !c.is_there());
             open.map(|c| {
                 c.open += 1;
                 c.id
@@ -1600,7 +2456,9 @@ impl Files {
         let mut books = self.books();
         if let Some(l) = books.get(handle).and_then(|r| r.loaded.as_mut()) {
             (l.named, l.told) = (names, true);
-            self.unnamed(&mut books, handle);
+            let gone = self.unnamed(&mut books, handle);
+            drop(books);
+            drop(gone);
         }
     }
 
@@ -1653,7 +2511,9 @@ impl Files {
         let mut books = self.books();
         if let Some(l) = books.get(handle).and_then(|r| r.loaded.as_mut()) {
             l.objects = l.objects.saturating_sub(1);
-            self.unnamed(&mut books, handle);
+            let gone = self.unnamed(&mut books, handle);
+            drop(books);
+            drop(gone);
         }
     }
 

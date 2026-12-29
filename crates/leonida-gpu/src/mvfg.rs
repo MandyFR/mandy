@@ -62,12 +62,13 @@ const PASSES: usize = 8;
 const F_DEPTH_INVERTED: u32 = 1;
 const F_HDR: u32 = 2;
 const F_SHOW_B: u32 = 4;
-const F_MATCH: u32 = 512;
+const F_MATCH: u32 = 4096;
 /// Of ours: no [`F_MATCH`], whoever asks for it.
-const NO_MATCH: u32 = 1024;
+const NO_MATCH: u32 = 8192;
 
 /// The rules turned off for comparing, as the shader's flag bits: `LEONIDA_MVFG_OFF`, names separated by commas
-/// (nogap, noedge, noshade, nocore, noboth, nofringe, nomatch), and `mvflip` for vectors that point the other way.
+/// (nogap, noedge, noshade, nocore, noboth, nofringe, nodepth, noleft, noloose, nomatch), and `mvflip` for vectors that point the
+/// other way.
 fn switches() -> u32 {
     static FLAGS: OnceLock<u32> = OnceLock::new();
     *FLAGS.get_or_init(|| {
@@ -81,6 +82,9 @@ fn switches() -> u32 {
                 "nocore" => 64,
                 "noboth" => 128,
                 "mvflip" => 256,
+                "nodepth" => 512,
+                "noleft" => 1024,
+                "noloose" => 2048,
                 "nomatch" => NO_MATCH,
                 "nofringe" => 0x8000_0000,
                 _ => 0,
@@ -365,7 +369,8 @@ impl Context {
             Flags: uav,
             ..Default::default()
         };
-        let keys = make_resource(&keys_desc, state, "the scatter keys")?;
+        // (A buffer is made in the common state whatever is asked, and the debug layer says so.)
+        let keys = make_resource(&keys_desc, D3D12_RESOURCE_STATE_COMMON, "the scatter keys")?;
         let mut levels = Vec::with_capacity(LEVELS + 1);
         let mut level_size = Vec::with_capacity(LEVELS + 1);
         let mut s = render;

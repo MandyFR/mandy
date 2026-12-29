@@ -40,7 +40,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{Attr, Bin, Inst, Module, Op, Rmw, Term, Ty, TypeDef, V, for_each_operand, map_operands, pred, successors};
+use super::{Attr, Bin, Inst, Module, Op, Rmw, Term, Ty, TypeDef, V, for_each_operand, idoms, map_operands, pred, successors};
 
 type Why = &'static str;
 
@@ -82,77 +82,7 @@ const WAIT_IN_REGION: Why = "lane pairs: a group barrier inside a per-lane branc
 const ORDER_IN_REGION: Why = "lane pairs: a per-lane branch that reads and writes group memory";
 const BALLOT_USE: Why = "lane pairs: a ballot read other than by its dwords";
 const REDUCTION: Why = "lane pairs: a wave reduction the pairing does not combine";
-const MALFORMED: Why = "lane pairs: the paired module is not well formed";
 
-/// Immediate dominators of the graph `succ` from `root` (Cooper, Harvey and Kennedy;
-/// `usize::MAX` for nodes not reached).
-fn idoms(succ: &[Vec<usize>], root: usize) -> Vec<usize> {
-    let n = succ.len();
-    let mut seen = vec![false; n];
-    let mut post = Vec::new();
-    let mut stack = vec![(root, 0usize)];
-    seen[root] = true;
-    while let Some(top) = stack.last_mut() {
-        let (b, k) = *top;
-        top.1 += 1;
-        match succ[b].get(k) {
-            Some(&s) if !seen[s] => {
-                seen[s] = true;
-                stack.push((s, 0));
-            }
-            Some(_) => {}
-            None => {
-                post.push(b);
-                stack.pop();
-            }
-        }
-    }
-    post.reverse();
-    let rpo = post;
-    let mut order = vec![usize::MAX; n];
-    for (i, &b) in rpo.iter().enumerate() {
-        order[b] = i;
-    }
-    let mut preds = vec![Vec::new(); n];
-    for &b in &rpo {
-        for &s in &succ[b] {
-            preds[s].push(b);
-        }
-    }
-    let mut idom = vec![usize::MAX; n];
-    idom[root] = root;
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &b in rpo.iter().skip(1) {
-            let mut new = usize::MAX;
-            for &p in &preds[b] {
-                if idom[p] == usize::MAX {
-                    continue;
-                }
-                new = if new == usize::MAX {
-                    p
-                } else {
-                    let (mut x, mut y) = (p, new);
-                    while x != y {
-                        while order[x] > order[y] {
-                            x = idom[x];
-                        }
-                        while order[y] > order[x] {
-                            y = idom[y];
-                        }
-                    }
-                    x
-                };
-            }
-            if new != idom[b] {
-                idom[b] = new;
-                changed = true;
-            }
-        }
-    }
-    idom
-}
 
 struct Pairing<'m> {
     m: &'m mut Module,
@@ -176,16 +106,6 @@ struct Pairing<'m> {
 }
 
 impl Module {
-    /// The `dx.op` code of instruction `i`, if it is such a call.
-    pub(super) fn dx_code(&self, i: u32) -> Option<i64> {
-        match &self.insts[i as usize].op {
-            Op::Call(f, args) if self.funcs[*f as usize].name.starts_with("dx.op.") => {
-                args.first().and_then(|&a| self.int_value(a))
-            }
-            _ => None,
-        }
-    }
-
     /// Rewrites the module (one written for waves of 64 lanes, see the module notes) for
     /// host waves of 32 whose threads each run console lanes `n` and `n + 32`.
     ///
@@ -564,76 +484,6 @@ impl Module {
         }
     }
 
-    /// Whether every value read is defined where it is read (in a block dominating the
-    /// reader, or its predecessor for a phi), every phi names each predecessor once, and every
-    /// instruction stands in one block. The rewrite's own check: a module that fails it is
-    /// not written.
-    fn well_formed(&self) -> Result<(), Why> {
-        let (rpo, preds, idom) = self.analyze();
-        let mut place: Vec<Option<(usize, usize)>> = vec![None; self.insts.len()];
-        for &b in &rpo {
-            let blk = &self.blocks[b];
-            for (k, &i) in blk.phis.iter().chain(&blk.body).enumerate() {
-                if place[i as usize].replace((b, k)).is_some() {
-                    return Err(MALFORMED);
-                }
-            }
-        }
-        let dominates = |a: usize, mut b: usize| loop {
-            if a == b {
-                return true;
-            }
-            if b == 0 || idom[b] == usize::MAX {
-                return false;
-            }
-            b = idom[b];
-        };
-        // `v` is there at the end of block `b`
-        let at_end = |v: V, b: usize| match v {
-            V::Inst(x) => place[x as usize].is_some_and(|(d, _)| dominates(d, b)),
-            _ => true,
-        };
-        for &b in &rpo {
-            let blk = &self.blocks[b];
-            for (k, &i) in blk.phis.iter().chain(&blk.body).enumerate() {
-                let inst = &self.insts[i as usize];
-                if let Op::Phi(inc) = &inst.op {
-                    if k >= blk.phis.len() {
-                        return Err(MALFORMED);
-                    }
-                    let mut from: Vec<usize> = inc.iter().map(|x| x.1).collect();
-                    let mut want = preds[b].clone();
-                    from.sort_unstable();
-                    want.sort_unstable();
-                    want.dedup();
-                    if from != want || !inc.iter().all(|&(v, q)| at_end(v, q) && self.type_of(v) == inst.ty) {
-                        return Err(MALFORMED);
-                    }
-                    continue;
-                }
-                let mut ok = k >= blk.phis.len();
-                for_each_operand(&inst.op, |v| {
-                    ok &= match v {
-                        V::Inst(x) => match place[x as usize] {
-                            Some((d, at)) if d == b => at < k,
-                            Some((d, _)) => dominates(d, b),
-                            None => false,
-                        },
-                        _ => true,
-                    };
-                });
-                if !ok {
-                    return Err(MALFORMED);
-                }
-            }
-            match blk.term {
-                Some(Term::CondBr(c, ..)) if !at_end(c, b) => return Err(MALFORMED),
-                None => return Err(MALFORMED),
-                _ => {}
-            }
-        }
-        Ok(())
-    }
 }
 
 /// The pointer an instruction reads or writes memory through, whether it reads, and whether it

@@ -115,6 +115,17 @@ impl Canvas {
         Canvas { size: size.map(|n| n as u32), at: [(size[0] - w) as u32 / 2, (spare / 2).max(below_the_camera) as u32], picture }
     }
 
+    /// The same in buffers that stay `kept` large: the window stretches them to its own shape, which makes it right again.
+    pub(super) fn within(self, kept: [u32; 2]) -> Canvas {
+        if self.size == kept || self.size.contains(&0) {
+            return self;
+        }
+        let to = |n: u32, side: usize| ((u64::from(n) * u64::from(kept[side]) + u64::from(self.size[side]) / 2) / u64::from(self.size[side])) as u32;
+        let at = [to(self.at[0], 0), to(self.at[1], 1)];
+        let picture = [0, 1].map(|i| to(self.picture[i], i).clamp(1, kept[i] - at[i]));
+        Canvas { size: kept, at, picture }
+    }
+
     /// Nothing is beside the picture.
     pub(super) fn is_filled(&self) -> bool {
         self.at == [0; 2] && self.picture == self.size
@@ -131,6 +142,21 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffers_that_stay_hold_the_picture_in_its_shape() {
+        let kept = [1280, 720];
+        for (picture, inside) in [([1280, 720], [1280, 800]), ([1280, 720], [1600, 720]), ([1280, 720], [1280, 720]), ([1920, 1080], [1280, 720]), ([1920, 1080], [900, 1000])] {
+            let c = Canvas::made(picture, Some(inside), 0).within(kept);
+            assert_eq!(c.size, kept);
+            assert!(c.at[0] + c.picture[0] <= kept[0] && c.at[1] + c.picture[1] <= kept[1], "{c:?}");
+            // As the window shows it, stretched to `inside`.
+            let [w, h] = [0, 1].map(|i| f64::from(c.picture[i]) * f64::from(inside[i]) / f64::from(kept[i]));
+            assert!((w / h - 16.0 / 9.0).abs() < 0.01, "{picture:?} in {inside:?}: {c:?}");
+        }
+        let same = Canvas::made([1280, 720], None, 0);
+        assert_eq!(same.within(kept), same);
+    }
 
     #[test]
     fn the_windows_buffers_are_never_larger_than_its_screen() {
@@ -176,6 +202,7 @@ mod tests {
         assert_eq!(at([2560, 1440], [2560, 1430]), ([2560, 1440], [0, 0]), "nearly");
         assert_eq!(at([2560, 1440], [0, 0]).0, [2560, 1440], "a window that is put away");
         assert_eq!(Canvas::made([2560, 1440], None, 0).size, [2560, 1440]);
+        assert_eq!(Canvas::made([5120, 1440], Some([5120, 1440]), 0).interface(1.0), [0.0, 0.0, 1.0, 1.0]);
         let [x, y, w, h] = Canvas::made([3440, 1440], Some([3440, 1440]), 0).interface(2560.0 / 3440.0);
         assert!((x - 440.0 / 3440.0).abs() < 1e-5 && (w - 2560.0 / 3440.0).abs() < 1e-5 && (y, h) == (0.0, 1.0));
         assert_eq!(Canvas::made([2560, 1440], Some([5120, 1440]), 0).interface(1.0), [0.25, 0.0, 0.5, 1.0]);

@@ -156,15 +156,12 @@ export function hasPlace(row: LayoutRow, ctx: RowContext): boolean {
   )
 }
 
-/** The launch options the native engine does not hear of. */
-const NOT_NATIVE: ReadonlySet<string> = new Set(['useMfgUnlocker', 'mfgUnlocker', 'gameDisplay'])
-
 /** What the native engine makes of a row: nothing of the setting, nothing of this choice; null when it takes it. */
 export function nativeLack(row: LayoutRow, value: RowValue, definition: Definition | undefined): MessageId | null {
   const { source } = row
   if (source.kind === 'launch') {
-    if (source.key === 'console' && value === PS5_PRO) return 'native.row.ps5_pro'
-    return NOT_NATIVE.has(source.key) ? 'native.row.none' : null
+    // (The others count there as they are: `apps/leonida/src/native.rs` hands them on.)
+    return source.key === 'console' && value === PS5_PRO ? 'native.row.ps5_pro' : null
   }
   if (source.kind !== 'setting' || definition?.native === undefined) return null
   if (definition.native === null) return 'native.row.none'

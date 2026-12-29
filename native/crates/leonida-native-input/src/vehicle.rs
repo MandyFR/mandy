@@ -1,6 +1,6 @@
 //! Vehicle seat detection, camera auto-center hold (`auto` / `off` / `on`),
 //! and Cinematic Camera detection for mouse and keyboard on retail build
-//! 1.0.2.1 (`b99f876b`, RVAs from preferred base `0x140000000`).
+//! `b99f876b` (RVAs from preferred base `0x140000000`).
 //!
 //! - Seat detection (`Driver` land vehicles, `BoatDriver` boats/watercraft,
 //!   `AircraftPilot` planes/helicopters/blimps, `Passenger`, `None`): read
@@ -249,7 +249,7 @@ pub(super) unsafe fn install(base: usize) {
 }
 
 /// # Safety
-/// `base` is the mapped title image of build 1.0.2.1 and no title thread runs yet.
+/// `base` is the mapped title image of build b99f876b and no title thread runs yet.
 unsafe fn install_auto_center(base: usize, mode: AutoCenterMode) {
     let stub = match callhook::after_stub(ac_returned) {
         Ok(stub) => stub,
@@ -373,7 +373,7 @@ fn in_play(base: usize) -> bool {
     if crate::mouselook::map_active() {
         return false;
     }
-    // SAFETY: `.data` globals of build 1.0.2.1.
+    // SAFETY: `.data` globals of build b99f876b.
     unsafe {
         *((base + UI_FRONTEND_ACTIVE) as *const u8) == 0
             && *((base + USER_PAUSE) as *const u8) == 0
@@ -410,12 +410,12 @@ const CHARACTERS: [(Character, u32, u32); 2] = [
 /// that makes no sense.
 ///
 /// # Safety
-/// `base` is 0 or the title's image of build 1.0.2.1.
+/// `base` is 0 or the title's image of build b99f876b.
 pub(crate) unsafe fn character(base: usize) -> Option<Character> {
     if base == 0 {
         return None;
     }
-    // SAFETY: `.data` global of build 1.0.2.1; the ped and its model info are
+    // SAFETY: `.data` global of build b99f876b; the ped and its model info are
     // pointer-checked and the ped's type is checked first.
     unsafe {
         let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
@@ -444,12 +444,12 @@ pub(crate) const WANTED_MAX: u32 = 6;
 /// The wanted level and the title's copy of it; `None` where they cannot be read.
 ///
 /// # Safety
-/// `base` is 0 or the title's image of build 1.0.2.1.
+/// `base` is 0 or the title's image of build b99f876b.
 unsafe fn wanted_fields(base: usize) -> Option<(u32, u32)> {
     if base == 0 {
         return None;
     }
-    // SAFETY: `.data` globals of build 1.0.2.1, pointer- and size-checked.
+    // SAFETY: `.data` globals of build b99f876b, pointer- and size-checked.
     unsafe {
         let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
         if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
@@ -481,7 +481,7 @@ pub(crate) fn wanted_stars_of(fields: Option<(u32, u32)>) -> Option<u8> {
 /// The player's wanted stars, as [`wanted_stars_of`] takes them.
 ///
 /// # Safety
-/// `base` is 0 or the title's image of build 1.0.2.1.
+/// `base` is 0 or the title's image of build b99f876b.
 pub(crate) unsafe fn wanted_stars(base: usize) -> Option<u8> {
     // SAFETY: the caller's promise.
     wanted_stars_of(unsafe { wanted_fields(base) })
@@ -492,11 +492,15 @@ pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
     static LAST_WHEELCHAIR: AtomicBool = AtomicBool::new(false);
     let base = BASE.load(Ordering::Acquire);
-    // SAFETY: `BASE` is set only for the image of build 1.0.2.1.
+    // SAFETY: `BASE` is set only for the image of build b99f876b.
     let (seat, veh_type, wheelchair) = unsafe { seat_in(base) }.unwrap_or((Seat::None, None, false));
     let code = seat as u8;
     if LAST.swap(code, Ordering::Relaxed) != code {
-        tracing::debug!(?seat, ?veh_type, wheelchair, "vehicle controls: seat changed");
+        /// The changes that were said: a player's log tells which keys counted where, and does not fill with it.
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 60 {
+            tracing::info!(?seat, ?veh_type, wheelchair, "vehicle controls: seat changed");
+        }
     }
     if LAST_WHEELCHAIR.swap(wheelchair, Ordering::Relaxed) != wheelchair && wheelchair {
         tracing::info!(
@@ -523,7 +527,7 @@ pub(crate) enum TriggerPlace {
 /// wheelchair are on foot, as the title's own L2 and R2 are there.
 ///
 /// # Safety
-/// `base` is 0 or the title's image of build 1.0.2.1.
+/// `base` is 0 or the title's image of build b99f876b.
 pub(crate) unsafe fn trigger_place(base: usize) -> TriggerPlace {
     if base == 0 || !in_play(base) {
         return TriggerPlace::Unsure;
@@ -594,10 +598,10 @@ struct Unknown {
 /// there.
 ///
 /// # Safety
-/// `base` is the title's image of build 1.0.2.1.
+/// `base` is the title's image of build b99f876b.
 unsafe fn in_vehicle(base: usize) -> Result<bool, Unknown> {
     let unknown = |check, values| Err(Unknown { check, values });
-    // SAFETY: `.data` globals of build 1.0.2.1, pointer-checked at every step.
+    // SAFETY: `.data` globals of build b99f876b, pointer-checked at every step.
     unsafe {
         let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
         let kind = |entity: u64| if ptr_ok(entity) { ((entity + 0x30) as *const u8).read() } else { 0 };
@@ -650,12 +654,12 @@ unsafe fn in_vehicle(base: usize) -> Result<bool, Unknown> {
 /// play.
 ///
 /// # Safety
-/// `base` is 0 or the title's image of build 1.0.2.1.
+/// `base` is 0 or the title's image of build b99f876b.
 unsafe fn seat_in(base: usize) -> Option<(Seat, Option<u32>, bool)> {
     if base == 0 || !in_play(base) {
         return None;
     }
-    // SAFETY: build 1.0.2.1 local player & ECS state, pointer-checked at every step.
+    // SAFETY: build b99f876b local player & ECS state, pointer-checked at every step.
     unsafe {
         let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
         if !ptr_ok(player) {
@@ -686,7 +690,7 @@ static IMAGE: AtomicUsize = AtomicUsize::new(0);
 /// The player plays: in the world, with no menu, map, pause or wheel.
 pub(crate) fn plays() -> bool {
     let base = IMAGE.load(Ordering::Acquire);
-    // SAFETY: `IMAGE` is set only for the image of build 1.0.2.1.
+    // SAFETY: `IMAGE` is set only for the image of build b99f876b.
     base != 0 && unsafe { crate::mouselook::screen_shown(base) }.is_none() && !crate::mouselook::wheel_at(base)
 }
 
@@ -713,7 +717,7 @@ const QUARTER: std::time::Duration = std::time::Duration::from_millis(250);
 /// they cannot be read surely. One log line when the number changes.
 pub(crate) fn stars_now() -> Option<u8> {
     static LAST: std::sync::Mutex<Option<(Instant, Option<u8>)>> = std::sync::Mutex::new(None);
-    // SAFETY: `IMAGE` is set only for the image of build 1.0.2.1.
+    // SAFETY: `IMAGE` is set only for the image of build b99f876b.
     now_and_then(&LAST, QUARTER, |base| unsafe { wanted_stars(base) }, |stars| match stars {
         Some(stars) => tracing::info!(stars, "player lights: wanted stars"),
         None => tracing::info!("player lights: wanted stars not readable, normal lights"),
@@ -753,7 +757,7 @@ unsafe fn director_rendering(dir: u64, dominant: u64) -> bool {
 }
 
 unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
-    // SAFETY: `.data` globals of build 1.0.2.1 (or test arena).
+    // SAFETY: `.data` globals of build b99f876b (or test arena).
     unsafe {
         let dominant = ((base + CAM_DOMINANT_DIRECTOR) as *const u64).read_unaligned();
         let gameplay = ((base + CAM_GAMEPLAY_DIRECTOR) as *const u64).read_unaligned();
@@ -780,7 +784,7 @@ pub fn is_cinematic_camera_active() -> bool {
     let (active, src) = if base == 0 || !in_play(base) {
         (false, "inactive")
     } else {
-        // SAFETY: `BASE` is set only for build 1.0.2.1.
+        // SAFETY: `BASE` is set only for build b99f876b.
         unsafe { cinematic_camera_active_in(base) }
     };
     if LAST.swap(active, Ordering::Relaxed) != active {
@@ -796,7 +800,7 @@ pub fn is_true_cinematic_camera_active() -> bool {
     if base == 0 || !in_play(base) {
         return false;
     }
-    // SAFETY: `BASE` is set only for build 1.0.2.1; director globals lie in `.data`.
+    // SAFETY: `BASE` is set only for build b99f876b; director globals lie in `.data`.
     unsafe {
         let dominant = ((base + CAM_DOMINANT_DIRECTOR) as *const u64).read_unaligned();
         let cin_a = ((base + CAM_CINEMATIC_DIRECTOR) as *const u64).read_unaligned();
@@ -854,7 +858,7 @@ unsafe fn ped_comp(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> 
     if (ped_handle & 0x003e_0000) != 0x0006_0000 {
         return None;
     }
-    // SAFETY: `.data` globals of build 1.0.2.1.
+    // SAFETY: `.data` globals of build b99f876b.
     unsafe {
         let stride = ((base + PED_COMP_STRIDE) as *const u32).read_unaligned() as usize;
         let map = ((base + PED_COMP_MAP) as *const u64).read_unaligned();
@@ -878,7 +882,7 @@ pub(crate) fn unarmed() -> bool {
     if base == 0 || !in_play(base) {
         return false;
     }
-    // SAFETY: globals of build 1.0.2.1, and every pointer is looked at before it is followed; the weapon lies within the component's size.
+    // SAFETY: globals of build b99f876b, and every pointer is looked at before it is followed; the weapon lies within the component's size.
     unsafe {
         let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
         if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
@@ -961,7 +965,7 @@ unsafe fn vehicle_ped_is_in(base: usize, player: u64, ped_handle: u32) -> Option
 /// The vehicle the player is in, and its handle.
 ///
 /// # Safety
-/// `base` is the 1.0.2.1 image; on the game's script thread.
+/// `base` is the b99f876b image; on the game's script thread.
 pub(crate) unsafe fn players_vehicle(base: usize) -> Option<(u64, u32)> {
     // SAFETY: `.data` globals of the image, each pointer checked before it is read through.
     unsafe {
@@ -978,7 +982,7 @@ pub(crate) unsafe fn players_vehicle(base: usize) -> Option<(u64, u32)> {
 /// Whether the player drives the vehicle they are in with the triggers: not as a passenger, and not in a wheelchair, where they aim and shoot.
 ///
 /// # Safety
-/// `base` is the 1.0.2.1 image; on the game's script thread.
+/// `base` is the b99f876b image; on the game's script thread.
 pub(crate) unsafe fn drives(base: usize) -> bool {
     // SAFETY: the caller's promise; `players_vehicle` checked the vehicle, and the player before it.
     unsafe {
@@ -991,7 +995,7 @@ pub(crate) unsafe fn drives(base: usize) -> bool {
 /// Whether the vehicle the player is in has a gearbox, by its model's type: a car, a quad, a motorbike, and what is not known.
 ///
 /// # Safety
-/// `base` is the 1.0.2.1 image; on the game's script thread.
+/// `base` is the b99f876b image; on the game's script thread.
 pub(crate) unsafe fn has_gears(base: usize) -> bool {
     // SAFETY: the caller's promise; the vehicle is checked there.
     unsafe { players_vehicle(base).is_none_or(|(vehicle, _)| gears_of(vehicle_model_type(vehicle))) }
@@ -1001,10 +1005,18 @@ fn gears_of(veh_type: Option<u32>) -> bool {
     veh_type.is_none_or(|t| t > 31 || ((VEH_TYPE_AIRCRAFT_MASK | VEH_TYPE_BOAT_MASK | VEH_TYPE_BICYCLE_MASK) >> t) & 1 == 0)
 }
 
+/// Whether the local player is in a vehicle, in any seat (`leonida-native-pc` `engine::view_angle`, for the angle of the view in a vehicle): [`in_vehicle`]
+/// on the image kept whether or not the keys drive, so it needs no `bindings.ini`. False where that cannot tell.
+pub fn player_in_vehicle() -> bool {
+    let base = IMAGE.load(Ordering::Acquire);
+    // SAFETY: `IMAGE` is set only for the image of build b99f876b.
+    base != 0 && matches!(unsafe { in_vehicle(base) }, Ok(true))
+}
+
 /// A component of the vehicle `handle` by the vehicles' table (`table`: its stride, map and pools), and its size.
 ///
 /// # Safety
-/// `base` is the 1.0.2.1 image.
+/// `base` is the b99f876b image.
 pub(crate) unsafe fn vehicle_component(base: usize, handle: u32, table: [usize; 3], comp_id: usize) -> Option<(u64, u64)> {
     if (handle & 0x003e_0000) != 0x0004_0000 {
         return None;
@@ -1069,7 +1081,7 @@ unsafe fn veh_has_tag(base: usize, veh_handle: u32, tag_hash: u32) -> bool {
         return false;
     }
     let ent_idx = (veh_handle & INVALID_HANDLE_IDX) as usize;
-    // SAFETY: build 1.0.2.1 vehicle ECS component `0x0d` (`0x144db6340`) and tag
+    // SAFETY: build b99f876b vehicle ECS component `0x0d` (`0x144db6340`) and tag
     // bitset lookup (`0x1401a2a90` / `0x1432ebd00`), pointer- and bounds-checked.
     unsafe {
         let stride = ((base + VEH_COMP_STRIDE) as *const u32).read_unaligned() as usize;

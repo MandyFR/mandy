@@ -99,16 +99,31 @@ pub(crate) fn only_the_first() -> bool {
     there == [true, false, false, false]
 }
 
-fn others() -> Vec<PadState> {
+fn others() -> Vec<(PadState, bool)> {
     let mut pads = if generic() { generic::pads() } else { Vec::new() };
-    pads.extend(stadia::latest());
+    pads.extend(stadia::latest().map(|pad| (pad, false)));
     pads
 }
 
 /// Each into the next place that is empty; more than there are places are left out.
-fn fill(places: &mut [Option<PadState>; PADS], others: Vec<PadState>) {
-    for (place, pad) in places.iter_mut().filter(|place| place.is_none()).zip(others) {
+fn fill(places: &mut [Option<PadState>; PADS], nintendo: &mut [bool; PADS], others: Vec<(PadState, bool)>) {
+    for ((place, flag), (pad, is_nintendo)) in places
+        .iter_mut()
+        .zip(nintendo.iter_mut())
+        .filter(|(place, _)| place.is_none())
+        .zip(others)
+    {
         *place = Some(pad);
+        *flag = is_nintendo;
+    }
+}
+
+/// Whether a Nintendo Switch Pro Controller (or SDL's paired Joy-Con) is connected.
+pub(crate) fn nintendo_present() -> bool {
+    if sdl::active() {
+        sdl::read().1.iter().any(|&nintendo| nintendo)
+    } else {
+        OURSELVES.load(Relaxed) && others().iter().any(|&(_, nintendo)| nintendo)
     }
 }
 
@@ -118,15 +133,19 @@ pub(crate) fn left_out() -> bool {
     *OUT
 }
 
-/// What the pads read now, by their places; `xbox` is what the Xbox pads read before. For the game's thread: nothing here waits for a pad.
-pub(crate) fn read(xbox: &mut [Option<PadState>; PADS]) -> [Option<PadState>; PADS] {
+/// What the pads read now, by their places; `xbox` is what the Xbox pads read before, and `nintendo` names the
+/// places that are Nintendo's Switch Pro or paired Joy-Con. For the game's thread: nothing here waits for a pad.
+pub(crate) fn read(xbox: &mut [Option<PadState>; PADS], nintendo: &mut [bool; PADS]) -> [Option<PadState>; PADS] {
     if sdl::active() {
-        return sdl::pads();
+        let (places, flags) = sdl::read();
+        *nintendo = flags;
+        return places;
     }
     xinput::read(xbox);
     let mut places = *xbox;
+    nintendo.fill(false);
     if OURSELVES.load(Relaxed) {
-        fill(&mut places, others());
+        fill(&mut places, nintendo, others());
     }
     places
 }
@@ -151,13 +170,16 @@ mod tests {
     use crate::pad::{A, B, X, Y};
 
     #[test]
-    fn other_pads_go_where_no_xbox_pad_is() {
+    fn other_pads_go_where_no_xbox_pad_is_and_keep_their_family() {
         let pad = |buttons| PadState { buttons, ..PadState::REST };
         let mut places = [None, Some(pad(A)), None, None];
-        fill(&mut places, vec![pad(B), pad(X)]);
+        let mut nintendo = [false; PADS];
+        fill(&mut places, &mut nintendo, vec![(pad(B), true), (pad(X), false)]);
         assert_eq!(places, [Some(pad(B)), Some(pad(A)), Some(pad(X)), None]);
-        fill(&mut places, vec![pad(Y), pad(Y)]);
+        assert_eq!(nintendo, [true, false, false, false]);
+        fill(&mut places, &mut nintendo, vec![(pad(Y), false), (pad(Y), true)]);
         assert_eq!(places[3], Some(pad(Y)));
+        assert_eq!(nintendo, [true, false, false, false]);
     }
 
     #[test]

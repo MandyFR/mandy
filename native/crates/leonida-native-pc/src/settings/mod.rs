@@ -17,13 +17,13 @@ mod shape;
 pub use controller::{bind_pad, keep_macro};
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use leonida_native_core::patience::Patience;
 use leonida_native_game::hooks::SettingsManager;
-use leonida_native_game::settings::{BLOCK_SIZE, Kind, Light, Ours, SETTINGS, ScreenEffect, Setting, Target, When, anothers_key, size, size_of};
+use leonida_native_game::settings::{BLOCK_SIZE, Kind, Light, Ours, SETTINGS, ScreenEffect, Setting, Target, When, anothers_key, short_size, size, size_of};
 
 use crate::engine;
 
@@ -61,6 +61,13 @@ impl Opt {
         self.env.or_else(|| self.pick.map(|i| self.def.choices[i].value)).or_else(least)
     }
 
+    /// The value the engine is to have; none: its own stays. Without its temporal anti-aliasing the engine stops counting its pictures, and the grain it
+    /// cuts the edges of leaves with is the same in every one: DLSS and FSR average nothing then, and what moves flickers. So 0 is for the engine's own
+    /// upscaler alone (its pass for that does not run under DLSS and FSR anyway).
+    fn for_engine(&self, upscaled: bool) -> Option<f64> {
+        self.value().filter(|&v| !(upscaled && self.def.key == TAA && v == 0.0))
+    }
+
     /// A value as the file would have it.
     fn text(&self, v: f64) -> String {
         match (self.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4), self.def.target) {
@@ -74,12 +81,20 @@ impl Opt {
     }
 }
 
+/// The row of the engine's own temporal anti-aliasing ([`Opt::for_engine`]).
+const TAA: &str = "taa";
+
+/// Whether DLSS or FSR upscales, as far as the player's choice goes (nothing chosen: one of them does).
+fn upscaled(opts: &[Opt]) -> bool {
+    opts.iter().find(|o| o.def.target == Target::Upscaler).and_then(Opt::value) != Some(0.0)
+}
+
 struct State {
     path: PathBuf,
     /// Why nothing of what stands in the file counts.
     unread: Option<String>,
     /// What was turned off because the card was lost with it, and what to say of that.
-    turned_off: Option<(&'static str, String)>,
+    turned_off: Option<(Vec<&'static str>, String)>,
     opts: Vec<Opt>,
     /// The size of the pictures the engine makes, once its first settings are current.
     output: Option<(u32, u32)>,
@@ -125,6 +140,7 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         Target::Field { .. } => text.parse::<u32>().ok().filter(|n| (1..=1000).contains(n)).map(f64::from),
         Target::DrawScale => part(text, 0.2, 1.5),
         Target::CrowdDensity | Target::TrafficDensity => part(text, 0.0, 1.5),
+        Target::CarDetailDistance => part(text, f64::from(engine::car_detail::LEAST), f64::from(engine::car_detail::MOST)),
         // (An earlier port's variables take any number of these.)
         Target::Ours(Ours::Adapter) => text.trim_start_matches('#').parse().ok().filter(|n| (1.0..=16.0).contains(n)),
         Target::Ours(Ours::Pace) if text.parse::<u32>().is_ok() => text.parse().ok().filter(|n| (0.0..=64.0).contains(n)),
@@ -153,6 +169,8 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         },
         Target::NeuralStrength(_) | Target::NeuralLocalTone if text.parse::<f64>().is_ok() => text.parse().ok().filter(|v| (0.0..=1.0).contains(v)),
         Target::HdrPaperWhite => text.parse().ok().filter(|v| (80.0..=500.0).contains(v)),
+        // (Those are no choices of the row: anything else goes by it, below.)
+        Target::OutputSize { .. } if short_size(text).is_some() => short_size(text),
         // (The usual engine's variable names the rules of its pacer; one of them is here.)
         Target::FramePacer if word == "steady" => Some(1.0),
         Target::DisplayMode => match word.as_str() {
@@ -268,7 +286,7 @@ fn keep_line(path: &Path, key: &str, value: &str, section: &str) -> std::io::Res
 /// Reads this engine's own file (one with every option at its default is written if there is none), puts what Mandy's files say (`mandys`, by the names of
 /// this engine's options) over it, and tells everybody of ours. Once, before the engine is changed. `turns_off` puts an option the card was lost with
 /// out of use in Mandy's files, and says whether they have it at all.
-pub fn load(path: PathBuf, mandys: &[(&'static str, &'static str)], turns_off: impl FnOnce(&str) -> Result<bool, String>) {
+pub fn load(path: PathBuf, mandys: &[(&'static str, &'static str)], turns_off: impl FnMut(&str) -> Result<bool, String>) {
     let mut unread = None;
     let text = match read(&path) {
         Ok(Some(text)) => text,
@@ -290,9 +308,11 @@ pub fn load(path: PathBuf, mandys: &[(&'static str, &'static str)], turns_off: i
     let mut opts = options(&path, &file);
     follow(&mut opts, mandys);
     let turned_off = without_what_lost_the_card(&path, &mut opts, turns_off);
-    if watched_start(&path) {
+    crate::render::crawl::beside(&path);
+    // (Under Wine the record has nothing in it, and each draw takes four times as long.)
+    if watched_start(&path) && !crate::panels::on_wine() {
         crate::render::watch_the_card();
-        tracing::info!("the card was lost lately: this start writes down what it is at, which costs a little speed (LEONIDA_NATIVE_D3D12_DRED=0: not)");
+        tracing::info!("the card was lost lately: this start alone writes down what it is at, and the card needs about a fifth longer for a frame; the next one is as fast as ever (LEONIDA_NATIVE_D3D12_DRED=0: not)");
     }
     let set = opts.iter().filter(|o| o.value().is_some());
     let (later, now): (Vec<_>, Vec<_>) = set.partition(|o| idle(o.def));
@@ -323,65 +343,75 @@ fn loss(path: &Path) -> PathBuf {
     path.with_file_name("lost-with.txt")
 }
 
-/// The card's device is gone, and this option, which is on or raised, may be why: the next start turns it off, or has it at its default where it has no
-/// "off". (The program ends now.)
-pub(crate) fn off_after_loss(key: &str) {
+/// The card's device is gone, and an option that is on or raised may be why: the next start turns it off, or has it at its default where it has no
+/// "off". Each of `rows` names some that go together, and only those of the first row with one that is on or raised count. (The program ends now.)
+pub(crate) fn off_after_loss(rows: &[&str]) {
     // (Whoever has the settings now may never give them back.)
     let Some(path) = STATE.try_lock().ok().and_then(|s| s.as_ref().map(|s| loss(&s.path))) else { return };
-    match std::fs::write(&path, key) {
-        Ok(()) => tracing::warn!("settings: the card was lost with {key} on or raised: the next start is without it"),
-        Err(e) => tracing::warn!("settings: the card was lost with {key} on, which the next start does not know: {e}"),
+    match std::fs::write(&path, rows.join("\n")) {
+        Ok(()) => tracing::warn!("settings: the card was lost at something that only {} can bring: the next start is without what is on or raised of it", rows.join(", or ")),
+        Err(e) => tracing::warn!("settings: the card was lost at something that only {} can bring, which the next start does not know: {e}", rows.join(", or ")),
     }
 }
 
-/// Beside the settings: how many starts are still to write down what the card is at.
+/// Whether there is an option of this name.
+#[cfg(test)]
+pub(crate) fn is_one(key: &str) -> bool {
+    SETTINGS.iter().any(|d| d.key == key)
+}
+
+/// Beside the settings: the next start writes down what the card is at.
 fn watch(path: &Path) -> PathBuf {
     path.with_file_name("watch-the-card.txt")
 }
 
-/// The card's device is gone: the next starts write down what it is at. (The program ends now.)
-pub(crate) fn watch_next_starts() {
-    /// A card that is lost once in a while is not lost in the very next start.
-    const STARTS: &str = "3";
+/// The card's device is gone: the next start writes down what it is at. (The program ends now.)
+///
+/// One start alone: the card needs about a fifth more for a frame with it (four players' runs with it and without: 8 to 50 % more, 21 in the middle). It
+/// was three, and who had lost the card once had a slower game for as long, whatever was tried. A card that is lost again has the next one, too.
+pub(crate) fn watch_next_start() {
     let Some(path) = STATE.try_lock().ok().and_then(|s| s.as_ref().map(|s| watch(&s.path))) else { return };
-    if let Err(e) = std::fs::write(&path, STARTS) {
-        tracing::warn!("settings: the next starts do not know that the card was lost: {e}");
+    if let Err(e) = std::fs::write(&path, "1") {
+        tracing::warn!("settings: the next start does not know that the card was lost: {e}");
     }
 }
 
-/// Whether this start is one of those, and one less is to come.
+/// Whether this start is that one. (Versions before wrote how many were to come: that counts as one, too.)
 fn watched_start(path: &Path) -> bool {
     let path = watch(path);
     let Some(left) = std::fs::read_to_string(&path).ok().and_then(|text| text.trim().parse::<u32>().ok()) else { return false };
-    let kept = if left > 1 { std::fs::write(&path, (left - 1).to_string()) } else { std::fs::remove_file(&path) };
-    // (If the count can't go down, no start is one: it would never end.)
-    left > 0 && kept.is_ok()
+    // (If it can't go, no start is one: it would never end.)
+    std::fs::remove_file(&path).is_ok() && left > 0
 }
 
 /// Turns off what the last run lost the card with, in the file that has it too: which, and what to say of it.
-fn without_what_lost_the_card(path: &Path, opts: &mut [Opt], turns_off: impl FnOnce(&str) -> Result<bool, String>) -> Option<(&'static str, String)> {
-    let key = std::fs::read_to_string(loss(path)).ok()?;
+fn without_what_lost_the_card(path: &Path, opts: &mut [Opt], mut turns_off: impl FnMut(&str) -> Result<bool, String>) -> Option<(Vec<&'static str>, String)> {
+    let rows = std::fs::read_to_string(loss(path)).ok()?;
     if let Err(e) = std::fs::remove_file(loss(path)) {
         tracing::warn!("settings: {} stays: {e}", loss(path).display());
     }
-    let o = opts.iter_mut().find(|o| o.def.key == key.trim() && o.value() != Some(0.0) && o.value().is_some())?;
-    let (to, said) = match choice(o.def, "off") {
-        Some(off) => {
-            o.pick = off;
-            ("off", format!("{} is off: the graphics card stopped with it on in the last run. You can turn it on again here.", o.def.label))
+    let raised = |o: &Opt, row: &str| row.split_whitespace().any(|key| key == o.def.key) && o.value() != Some(0.0) && o.value().is_some();
+    let row = rows.lines().find(|row| opts.iter().any(|o| raised(o, row)))?;
+    let (mut keys, mut said) = (Vec::new(), Vec::new());
+    for o in opts.iter_mut().filter(|o| raised(o, row)) {
+        let off = choice(o.def, "off");
+        o.pick = off.flatten();
+        let (to, what) = match off {
+            Some(_) => ("off", format!("{} is off: the graphics card stopped with it on in the last run. You can turn it on again here.", o.def.label)),
+            None => {
+                ("default", format!("{} is back at its default: the graphics card stopped with it raised in the last run. You can raise it again here.", o.def.label))
+            }
+        };
+        tracing::warn!("settings: {what}");
+        // (In Mandy's file, where it stands there: the next start reads that, and would have it on again.)
+        let kept = turns_off(o.def.key).and_then(|theirs| if theirs { Ok(()) } else { keep(path, o.def, to).map_err(|e| e.to_string()) });
+        if let Err(e) = kept {
+            tracing::warn!("settings: {} = {to} is not kept: {e}", o.def.key);
         }
-        None => {
-            o.pick = None;
-            ("default", format!("{} is back at its default: the graphics card stopped with it raised in the last run. You can raise it again here.", o.def.label))
-        }
-    };
-    tracing::warn!("settings: {said}");
-    // (In Mandy's file, where it stands there: the next start reads that, and would have it on again.)
-    let kept = turns_off(o.def.key).and_then(|theirs| if theirs { Ok(()) } else { keep(path, o.def, to).map_err(|e| e.to_string()) });
-    if let Err(e) = kept {
-        tracing::warn!("settings: {} = {to} is not kept: {e}", o.def.key);
+        keys.push(o.def.key);
+        said.push(what);
     }
-    Some((o.def.key, said))
+    Some((keys, said.join(" ")))
 }
 
 // ---- What is ours -------------------------------------------------------------------------------------------------------------------------
@@ -403,15 +433,17 @@ fn tell(o: &Opt) {
         Target::NeuralScale => crate::render::neural::ask_scale(value.map(|v| v as f32)),
         Target::NeuralLocalTone => crate::render::neural::ask_local_tone(value.map(|v| v as f32)),
         Target::NeuralAutoMask => crate::render::neural::ask_auto_mask(value == Some(1.0)),
+        Target::NeuralKeepLights => crate::render::neural::ask_keep_lights(value == Some(1.0)),
         Target::FrameGeneration => crate::render::generate::ask(value.unwrap_or(0.0) as u32),
         Target::FrameGenerator => crate::render::generate::ask_generator(value.map(|v| v as u32)),
         Target::UnderScreen => crate::render::frames::keep_under_screen(value == Some(1.0)),
         Target::SharperTextures => engine::finer::want(engine::finer::Want::of(value)),
         Target::TextureDetail => engine::leave_out_levels(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => engine::first_person::set(value == Some(1.0)),
-        Target::FirstPersonFov => engine::view_angle::set(value.map(|v| v as f32).filter(|&v| v > 0.0)),
+        Target::Fov(view) => engine::view_angle::set(view, engine::view_angle::Asked::from_setting(view, value)),
         Target::CrowdDensity => engine::crowds::set_people(value.map(|v| v as f32)),
         Target::TrafficDensity => engine::crowds::set_cars(value.map(|v| v as f32)),
+        Target::CarDetailDistance => engine::car_detail::set(value.map(|v| v as f32)),
         Target::Hdr => crate::render::hdr::set(value == Some(1.0)),
         Target::PerfAlerts => crate::render::advisor::set(value),
         Target::HdrPaperWhite => crate::render::hdr::set_white(value),
@@ -421,6 +453,7 @@ fn tell(o: &Opt) {
         Target::FrameWarp => crate::render::warp::ask(value == Some(1.0)),
         Target::FrameWarpReach => crate::render::warp::ask_reach(value),
         Target::NvapiCvv => crate::render::cvv::ask(value == Some(1.0)),
+        Target::UltimateEdition => crate::system::own_ultimate_edition(value == Some(1.0)),
         Target::ScreenEffect(effect) => engine::effects::keep(effect, value != Some(0.0)),
         Target::EffectVignettes => engine::effects::keep_effects_corners(value != Some(0.0)),
         Target::ReflectionSparkles => crate::render::sparkles::ask(value.map(|v| v != 0.0)),
@@ -585,7 +618,11 @@ pub(crate) fn shown() -> Vec<Shown> {
     let there = |o: &&Opt| !(o.def.ini_only() || idle(o.def) || output.is_some_and(|size| in_vain(o.def.target, size)));
     let all = guard.iter().flat_map(|s| &s.opts).filter(there).map(|o| Shown {
         def: o.def,
-        usual: o.def.target.layer_default().map(str::to_owned).or_else(|| o.own.map(|v| o.text(v))).unwrap_or_default(),
+        usual: match o.def.key {
+            "scaling_mode" => crate::scale::unsaid(o.def.choices.iter().map(|c| c.text)).unwrap_or_default().to_owned(),
+            "sync_interval" => crate::render::refresh::unsaid().to_string(),
+            _ => o.def.target.layer_default().map(str::to_owned).or_else(|| o.own.map(|v| o.text(v))).unwrap_or_default(),
+        },
         pick: o.pick,
         fixed: o.env.map(|v| (o.text(v), o.def.env.unwrap_or_default())),
     });
@@ -597,8 +634,8 @@ fn in_vain(target: Target, (width, height): (u32, u32)) -> bool {
     match target {
         // (The interface is as wide as such a picture.)
         Target::HudPlacement => u64::from(width) * 9 <= u64::from(height) * 16,
-        // (It has no picture of its own then: [`interface`].)
-        Target::HudScale => (width, height) == (3840, 2160),
+        // (It has no picture of its own: [`interface`].)
+        Target::HudScale => engine::budget::own_plane((width, height)).is_none(),
         // (On a card that has none of it.)
         Target::FrameWarp | Target::FrameWarpReach => !crate::render::warp::offered(),
         _ => false,
@@ -642,7 +679,7 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     }
     o.pick = pick;
     let def = o.def;
-    s.turned_off.take_if(|(of, _)| *of == key);
+    s.turned_off.take_if(|(of, _)| of.contains(&key));
     tracing::info!("settings: {key} = {}", pick.map_or("default", |i| def.choices[i].text));
     tell(o);
     if def.target.in_block() && !matches!(def.when, When::Start(_)) {
@@ -655,6 +692,12 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     if def.target == Target::Upscaler {
         // (It goes by who upscales: [`level_bias`].)
         s.changed.push(LEVEL_BIAS);
+        CHANGED.store(true, Release);
+    }
+    // (What the engine gets of its own anti-aliasing depends on who upscales, too.)
+    if def.target == Target::Upscaler && s.opts.iter().any(|o| o.def.key == TAA && o.value() == Some(0.0)) {
+        s.changed.push(TAA);
+        *PICKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         CHANGED.store(true, Release);
     }
     Ok((s.path.clone(), def))
@@ -683,6 +726,36 @@ pub fn change_first_person() {
     if !crate::panels::keep("first_person", if on { "on" } else { "off" }) {
         tracing::warn!("settings: first_person = {on} is not kept");
     }
+}
+
+/// Alt+Enter: the window covers its screen from now on, or is an ordinary one. The row in F1 says so, and the next start opens it like that.
+/// (Where a variable says how it opens, that goes first at the next start anyway.)
+pub(crate) fn window_covers(whole: bool) {
+    let word = if whole { "borderless" } else { "windowed" };
+    if !crate::panels::keep("display_mode", word) {
+        tracing::warn!("settings: display_mode = {word} is not kept");
+    }
+}
+
+/// The title's own 1P/3P prompt switched the view (`engine::first_person`): F1's row follows it, and the words over the picture say it, as
+/// for F7. The file is left as it is: the prompt is the game's own control, not a choice of the setting. False while the settings are busy on
+/// another thread; the engine asks again at its next update.
+pub(crate) fn follow_first_person() -> bool {
+    let mut guard = match STATE.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    let Some(on) = engine::first_person::take_native_sync() else { return true };
+    if let Some(o) = guard.as_mut().and_then(|s| s.opts.iter_mut().find(|o| o.def.target == Target::FirstPerson)) {
+        o.pick = choice(o.def, if on { "on" } else { "off" }).flatten();
+    }
+    drop(guard);
+    if let Some(words) = words_for_the_view(on) {
+        crate::panels::brief(&words);
+    }
+    crate::panels::changed();
+    true
 }
 
 // ---- The engine's own ---------------------------------------------------------------------------------------------------------------------
@@ -782,6 +855,7 @@ fn level_bias(key: &str, own: f64, ours_upscales: bool) -> Option<f64> {
 unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
     let first = s.output.is_none();
     let ours_upscales = crate::render::upscaler::to_be_ours();
+    let upscaled = upscaled(&s.opts);
     let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
     let mut ours = Vec::new();
     // SAFETY: by contract; the places of the fields are the table's.
@@ -789,7 +863,10 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
         for o in &mut s.opts {
             let Some(was) = block.has(o.def.target) else { continue };
             let own = *o.own.get_or_insert(was);
-            let now = o.value().or_else(|| at_distance(o.def.key, own, scale?)).or_else(|| level_bias(o.def.key, own, ours_upscales));
+            let now = o.for_engine(upscaled).or_else(|| at_distance(o.def.key, own, scale?)).or_else(|| level_bias(o.def.key, own, ours_upscales));
+            if now.is_none() && o.value().is_some() {
+                ours.push(format!("{} stays {} ({} is only for the engine's own upscaler)", o.def.key, o.text(was), o.text(o.value().unwrap_or_default())));
+            }
             if let Some(v) = now {
                 block.takes(o.def.target, v);
                 ours.push(format!("{} = {} (it had {})", o.def.key, o.text(v), o.text(was)));
@@ -811,6 +888,59 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
     first.then(|| ours.join(", "))
 }
 
+/// What of the engine's current settings is not what the player chose, or the engine had at first where he chose nothing: a mod changed it, or the
+/// game did. (Nothing in F1 shows it, and a player's "all at default" is not true then.)
+///
+/// # Safety
+/// As for [`applying`]; it is only read.
+unsafe fn otherwise(s: &State, block: Block) -> String {
+    let upscaled = upscaled(&s.opts);
+    let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
+    let mut found = Vec::new();
+    // (The size of the picture is ours to settle, and what the engine has not heard of yet is no difference.)
+    for o in s.opts.iter().filter(|o| !o.def.at_launch() && !s.changed.contains(&o.def.key)) {
+        // SAFETY: by contract; the places of the fields are the table's.
+        let (Some(own), Some(is)) = (o.own, unsafe { block.has(o.def.target) }) else { continue };
+        let meant = o.for_engine(upscaled).or_else(|| at_distance(o.def.key, own, scale?)).unwrap_or(own);
+        if (is - meant).abs() > 1e-3 {
+            found.push(format!("{} = {} (F1 has {})", o.def.key, o.text(is), o.text(meant)));
+        }
+    }
+    found.join(", ")
+}
+
+/// How often the engine asks between two looks at what it has ([`otherwise`]): some seconds.
+const LOOKS: u32 = 256;
+
+/// Looks now and then, and writes down what is not as F1 has it whenever that is something else than before.
+///
+/// # Safety
+/// `manager` is the engine's keeper of its settings, as `m` has it, and nobody else is at it.
+unsafe fn look(manager: usize, m: &SettingsManager) {
+    static ASKS: AtomicU32 = AtomicU32::new(0);
+    static SAID: Mutex<(String, u32)> = Mutex::new((String::new(), 0));
+    /// (What changes all the time is not to fill the log.)
+    const MOST: u32 = 24;
+    // SAFETY: by contract.
+    if ASKS.fetch_add(1, Relaxed) % LOOKS != LOOKS - 1 || unsafe { waits(manager, m) } {
+        return;
+    }
+    let found = {
+        let guard = state();
+        let Some(s) = guard.as_ref().filter(|s| s.output.is_some()) else { return };
+        // SAFETY: by contract.
+        unsafe { otherwise(s, Block((manager + m.current_at) as *mut u8)) }
+    };
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.0 != found && said.1 < MOST {
+        match found.as_str() {
+            "" => tracing::info!("settings: the engine has them as F1 does again"),
+            _ => tracing::info!("settings: the engine has some otherwise than F1, by a mod or the game itself: {found}"),
+        }
+        *said = (found, said.1 + 1);
+    }
+}
+
 /// The most frames a second in these settings.
 ///
 /// # Safety
@@ -821,8 +951,7 @@ unsafe fn rate(block: Block) -> Option<u32> {
     unsafe { block.has(def.target) }.map(|v| v as u32)
 }
 
-/// The engine can draw its interface into a picture of its own over the other one. It is to have one of 3840x2160 unless the picture is as large
-/// itself: the memory for both is measured for that ([`engine::budget`]).
+/// Keep the interface dimensions in agreement with the back buffer allocation.
 ///
 /// # Safety
 /// As for [`applying`].
@@ -832,12 +961,11 @@ unsafe fn interface(block: Block, output: (u32, u32)) {
     const HEIGHT: usize = 0x640;
     // SAFETY: by contract; read in the engine's code.
     unsafe {
-        if output == (3840, 2160) {
-            block.put(OWN, Kind::Bool, 0.0);
-        } else {
-            block.put(OWN, Kind::Bool, 1.0);
-            block.put(WIDTH, Kind::U32, 3840.0);
-            block.put(HEIGHT, Kind::U32, 2160.0);
+        let own = engine::budget::own_plane(output);
+        block.put(OWN, Kind::Bool, f64::from(own.is_some()));
+        if let Some((w, h)) = own {
+            block.put(WIDTH, Kind::U32, f64::from(w));
+            block.put(HEIGHT, Kind::U32, f64::from(h));
         }
     }
 }
@@ -896,6 +1024,9 @@ extern "system" fn apply(manager: usize, block: *mut u8, flag: u32) -> u64 {
             // SAFETY: the program of this build, which makes its pictures after this.
             if let Err(why) = unsafe { engine::budget::fit(base, w, h) } {
                 tracing::error!("{why}");
+                engine::budget::no_room_apart();
+                // SAFETY: the engine's settings, which it is about to copy.
+                unsafe { interface(Block(block), (w, h)) };
             }
         }
     }
@@ -908,6 +1039,11 @@ extern "system" fn apply(manager: usize, block: *mut u8, flag: u32) -> u64 {
 
 /// Something waits for the engine to hear of it.
 static CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a change is still to be handed to the engine.
+pub(crate) fn changes() -> bool {
+    CHANGED.load(Acquire)
+}
 static ASKED: AtomicUsize = AtomicUsize::new(0);
 /// So much memory of the card's may be in pictures the engine gave up for the change before when it hears of the next: a change may have it make
 /// all of them anew, and there is not room for many sets of them.
@@ -936,12 +1072,13 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
     let changed = std::mem::take(&mut s.changed);
     let farther = changed.contains(&"draw_distance");
     let ours_upscales = crate::render::upscaler::to_be_ours();
+    let upscaled = upscaled(&s.opts);
     let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
     let mut given = Vec::new();
     for o in &s.opts {
         let key = o.def.key;
         let Some(own) = o.own.filter(|_| changed.contains(&key) || (farther && BY_DISTANCE.contains(&key))) else { continue };
-        let v = o.value().or_else(|| at_distance(key, own, scale?)).or_else(|| level_bias(key, own, ours_upscales)).unwrap_or(own);
+        let v = o.for_engine(upscaled).or_else(|| at_distance(key, own, scale?)).or_else(|| level_bias(key, own, ours_upscales)).unwrap_or(own);
         // SAFETY: by contract.
         unsafe { block.takes(o.def.target, v) };
         if key == "object_detail_distance" {
@@ -982,17 +1119,29 @@ extern "system" fn asked(manager: usize) -> u64 {
         // SAFETY: the engine's keeper of its settings, on the thread that looks after them.
         unsafe { hand_over(manager, m) };
     }
+    if let Some(m) = engine::places().ok().and_then(|places| places.settings.as_ref()) {
+        // SAFETY: as above.
+        unsafe { look(manager, m) };
+    }
     // SAFETY: the engine's function, with its own argument.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(ASKED.load(Relaxed)) };
     original(manager)
+}
+
+/// Whether the engine is still at the change before: what is current is not what it was given yet.
+///
+/// # Safety
+/// As for [`hand_over`].
+unsafe fn waits(manager: usize, m: &SettingsManager) -> bool {
+    // SAFETY: by contract.
+    [m.pending_flag_at, m.restart_flag_at].iter().any(|at| unsafe { ((manager + at) as *const u8).read() } != 0)
 }
 
 /// # Safety
 /// `manager` is the engine's keeper of its settings, as `m` has it, and nobody else is at it.
 unsafe fn hand_over(manager: usize, m: &SettingsManager) {
     // SAFETY: by contract.
-    let waits = [m.pending_flag_at, m.restart_flag_at].iter().any(|at| unsafe { ((manager + at) as *const u8).read() } != 0);
-    if waits {
+    if unsafe { waits(manager, m) } {
         // (It is still at the change before: with the next frame, then.)
         return;
     }
@@ -1037,6 +1186,15 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         if let Some((shape::Shape { output: (w, h), smaller }, why)) = chosen {
             engine::budget::fit(base, w, h)?;
             engine::shapes::fit(base, w, h)?;
+            if engine::budget::wide() {
+                engine::wide_interface::install(base)?;
+                // (What F3 shows stands at the left end of the game's interface, which is the screen's now.)
+                leonida_native_menu::hud::interface_to_the_edges();
+                // (A mod may have its own there. The map works without it.)
+                if let Err(why) = engine::map_cursor::install(base, engine::budget::interface_size(w, h)) {
+                    tracing::warn!("{why}");
+                }
+            }
             crate::render::canvas::set_smaller(smaller);
             if let Some((sw, sh)) = smaller {
                 tracing::info!("settings: supersampling: the engine makes {w}x{h}, the window is for {sw}x{sh}");
@@ -1081,6 +1239,42 @@ mod tests {
     }
 
     #[test]
+    fn what_somebody_else_changed_is_named() {
+        let mut memory = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let block = Block(memory.as_mut_ptr().cast());
+        let field = |key: &str| match setting(key).target {
+            Target::Field { at, kind } => (at, kind),
+            _ => panic!("{key} is a field"),
+        };
+        let (shadows, kind) = field("rt_local_shadows");
+        let mut s = State {
+            path: PathBuf::new(),
+            unread: None,
+            turned_off: None,
+            opts: opts("[picture]\nshadow_soft_shadows = high\n"),
+            output: None,
+            changed: Vec::new(),
+            applied_lod: None,
+        };
+        let soft = opt(&mut s.opts, "shadow_soft_shadows").value().unwrap();
+        // SAFETY: a block of our own, as large as the engine's.
+        unsafe {
+            block.put(shadows, kind, 1.0);
+            applying(&mut s, block);
+            assert_eq!(otherwise(&s, block), "", "as the engine and the player have it");
+            block.put(shadows, kind, 3.0);
+            let found = otherwise(&s, block);
+            assert!(found.starts_with("rt_local_shadows = ") && !found.contains(','), "{found}");
+            let (at, kind) = field("shadow_soft_shadows");
+            block.put(at, kind, soft + 1.0);
+            assert!(otherwise(&s, block).contains("shadow_soft_shadows = "));
+            // The player has just chosen it, and the engine has not heard of it.
+            s.changed.push("shadow_soft_shadows");
+            assert_eq!(otherwise(&s, block), found);
+        }
+    }
+
+    #[test]
     fn the_last_good_value_counts_and_the_environment_before_it() {
         let mut all = opts("[picture]\nframe_rate = 30\nframe_rate = 40\nframe_rate = 45\nvignette = OFF\nvignette = typo\nheat_haze = off\nheat_haze = default\nwho = 1\nstray\n");
         assert_eq!(opt(&mut all, "frame_rate").value(), Some(40.0));
@@ -1106,7 +1300,7 @@ mod tests {
     #[test]
     fn what_mandys_files_say_counts_over_this_engines_own() {
         let mut all = opts("upscaler_mode = quality\nfirst_person = on\nvignette = off\npace = 2\n");
-        follow(&mut all, &leonida_native_menu::given("upscaler_mode = balanced\n", "", None, false));
+        follow(&mut all, &leonida_native_menu::given("upscaler_mode = balanced\n", "", None, false, Default::default()));
         let text = |all: &mut [Opt], key: &str| {
             let o = opt(all, key);
             o.pick.map_or("default", |i| o.def.choices[i].text)
@@ -1123,13 +1317,13 @@ mod tests {
         std::fs::write(&theirs, "picture_preset = ps5-pro\nrt_local_shadows = ultra\nvignette = on ; mine\n").unwrap();
         let start = || {
             let mut opts = options(&own, &file::File::parse(""));
-            follow(&mut opts, &leonida_native_menu::given(&std::fs::read_to_string(&theirs).unwrap(), "", None, false));
+            follow(&mut opts, &leonida_native_menu::given(&std::fs::read_to_string(&theirs).unwrap(), "", None, false, Default::default()));
             let off = without_what_lost_the_card(&own, &mut opts, |key| leonida_native_menu::turn_off(&at, key));
             (off.map(|(key, _)| key), opts.iter().find(|o| o.def.key == "rt_local_shadows").unwrap().value())
         };
         assert_eq!(start(), (None, Some(3.0)));
         std::fs::write(loss(&own), "rt_local_shadows").unwrap();
-        assert_eq!(start(), (Some("rt_local_shadows"), None));
+        assert_eq!(start(), (Some(vec!["rt_local_shadows"]), None));
         assert_eq!(start(), (None, None));
         assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "picture_preset = ps5-pro\nrt_local_shadows = default\nvignette = on ; mine\n");
         assert!(!own.exists());
@@ -1165,6 +1359,9 @@ mod tests {
             ("color_tint", "gold", Some(50.0)),
             ("color_tint", "215", Some(215.0)),
             ("color_grain", "off", Some(0.0)),
+            ("resolution", "1440p", Some(size(2560, 1440))),
+            ("resolution", "4K", Some(size(3840, 2160))),
+            ("resolution", "1080x", None),
             ("hud_scale", "75%", Some(0.75)),
             ("hud_scale", "2", None),
             ("hud_placement", "Screen Edges", Some(1.0)),
@@ -1317,12 +1514,14 @@ mod tests {
             assert_eq!(applying(&mut s, b), None);
             near(b.get(lod.0, lod.1), 0.5);
             assert_eq!(b.get(height_at, Kind::U32), 1080.0);
-            // As large as the interface's picture: it needs none.
+            super::interface(b, (5120, 1440));
+            assert_eq!([0x638, 0x63C, 0x640].map(|at| b.get(at, if at == 0x638 { Kind::Bool } else { Kind::U32 })), [1.0, 7680.0, 2160.0]);
+            // As large as the interface's picture: that is kept apart all the same.
             let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(""), output: None, changed: Vec::new(), applied_lod: None };
             b.put(width_at, Kind::U32, 3840.0);
             b.put(height_at, Kind::U32, 2160.0);
             assert!(applying(&mut s, b).unwrap().ends_with("the picture is 3840x2160"));
-            assert_eq!(b.get(0x638, Kind::Bool), 0.0);
+            assert_eq!([0x638, 0x63C, 0x640].map(|at| b.get(at, if at == 0x638 { Kind::Bool } else { Kind::U32 })), [1.0, 3840.0, 2160.0]);
         }
         // One the player chose stays; another shape and a larger picture come out of the options together.
         let of = |text: &str| chosen(&opts(text)).map(|(shape, _)| (shape.output, shape.smaller));
@@ -1331,6 +1530,41 @@ mod tests {
         if std::env::var_os("LEONIDA_NATIVE_CONSOLE").is_none() {
             assert_eq!(of("resolution = 2560x1440\naspect_ratio = 21:9\n"), Some(((3440, 1440), None)));
             assert_eq!(of("resolution = 2560x1440\nsupersampling = 1.5\n"), Some(((3840, 2160), Some((2560, 1440)))));
+        }
+    }
+
+    #[test]
+    fn the_engine_keeps_counting_its_pictures_under_dlss_and_fsr() {
+        let Target::Field { at, kind } = setting("taa").target else { panic!() };
+        let mut bytes = vec![0u8; BLOCK_SIZE];
+        let b = Block(bytes.as_mut_ptr());
+        for (text, has) in [
+            ("taa = 0\n", 2.0),
+            ("taa = 0\nupscaler = dlss\n", 2.0),
+            ("taa = 0\nupscaler = fsr\n", 2.0),
+            ("taa = 0\nupscaler = off\n", 0.0),
+            ("taa = 1\nupscaler = dlss\n", 1.0),
+            ("upscaler = off\n", 2.0),
+        ] {
+            let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(text), output: None, changed: Vec::new(), applied_lod: None };
+            opt(&mut s.opts, "upscaler").env = None;
+            // SAFETY: a block of this test's.
+            unsafe {
+                b.put(at, kind, 2.0);
+                let said = applying(&mut s, b).unwrap();
+                assert_eq!(b.get(at, kind), has, "{text}");
+                assert_eq!(said.contains("taa stays 2 (0 is only for the engine's own upscaler)"), text.starts_with("taa = 0") && has == 2.0, "{said}");
+                // (And what it kept is not somebody else's doing.)
+                assert!(!super::otherwise(&s, b).contains("taa"), "{text}");
+                // Another upscaler while the game runs: the same comes out of it.
+                let off = has == 0.0;
+                let o = opt(&mut s.opts, "upscaler");
+                o.pick = choice(o.def, if off { "dlss" } else { "off" }).unwrap();
+                s.changed.push("taa");
+                changing(&mut s, b);
+                let then = if !text.starts_with("taa") { 2.0 } else if text.starts_with("taa = 1") { 1.0 } else if off { 2.0 } else { 0.0 };
+                assert_eq!(b.get(at, kind), then, "{text} and the other upscaler");
+            }
         }
     }
 
@@ -1435,14 +1669,16 @@ mod tests {
     }
 
     #[test]
-    fn the_starts_after_a_lost_card_are_watched_and_then_no_more() {
+    fn the_start_after_a_lost_card_is_watched_and_then_no_more() {
         let at = std::env::temp_dir().join(format!("leonida-native-watch-{}", std::process::id()));
         std::fs::create_dir_all(&at).unwrap();
         let path = at.join("settings.ini");
         assert!(!watched_start(&path));
-        std::fs::write(watch(&path), "3").unwrap();
-        assert_eq!([(); 5].map(|_| watched_start(&path)), [true, true, true, false, false]);
-        assert!(!watch(&path).exists());
+        for left in ["1", "3"] {
+            std::fs::write(watch(&path), left).unwrap();
+            assert_eq!([(); 3].map(|_| watched_start(&path)), [true, false, false]);
+            assert!(!watch(&path).exists());
+        }
         std::fs::write(watch(&path), "what").unwrap();
         assert!(!watched_start(&path));
         std::fs::remove_dir_all(&at).unwrap();
@@ -1462,7 +1698,7 @@ mod tests {
         };
         assert_eq!(start(), (None, Some(1.0)));
         std::fs::write(loss(&path), "neural_rendering").unwrap();
-        assert_eq!(start(), (Some("neural_rendering"), Some(0.0)));
+        assert_eq!(start(), (Some(vec!["neural_rendering"]), Some(0.0)));
         // The file has it, and the player may turn it on again.
         assert_eq!(start(), (None, Some(0.0)));
         keep(&path, SETTINGS.iter().find(|d| d.key == "neural_rendering").unwrap(), "on").unwrap();
@@ -1477,10 +1713,26 @@ mod tests {
             (off, opts.iter().find(|o| o.def.key == "rt_local_shadows").unwrap().value())
         };
         let (off, value) = start();
-        assert!(off.is_some_and(|(key, said)| key == "rt_local_shadows" && said.contains("back at its default")) && value.is_none());
+        assert!(off.is_some_and(|(keys, said)| keys == ["rt_local_shadows"] && said.contains("back at its default")) && value.is_none());
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("rt_local_shadows = default") && text.contains("vignette = on"), "{text}");
         assert_eq!(start(), (None, None));
+        // Several may be why: all of the first row with one that is raised, and those of the rows behind it stay.
+        let rows = ["rt_local_shadows rt_directional_shadows", "shadow_soft_shadows shadow_alpha_tinted_shadows"].join("\n");
+        let start = |settings: &str| {
+            std::fs::write(&path, settings).unwrap();
+            std::fs::write(loss(&path), &rows).unwrap();
+            let mut opts = options(&path, &file::File::parse(settings));
+            let off = without_what_lost_the_card(&path, &mut opts, |_| Ok(false)).map(|(keys, _)| keys);
+            (off, std::fs::read_to_string(&path).unwrap())
+        };
+        let (off, text) = start("rt_directional_shadows = medium\nrt_local_shadows = high\nshadow_soft_shadows = high\n");
+        assert_eq!(off.map(|mut keys| { keys.sort(); keys }), Some(vec!["rt_directional_shadows", "rt_local_shadows"]));
+        assert!(text.contains("rt_directional_shadows = default") && text.contains("rt_local_shadows = default") && text.contains("shadow_soft_shadows = high"), "{text}");
+        let (off, text) = start("shadow_soft_shadows = high\nrt_local_shadows = default\nshadow_alpha_tinted_shadows = on\n");
+        assert_eq!(off.map(|mut keys| { keys.sort(); keys }), Some(vec!["shadow_alpha_tinted_shadows", "shadow_soft_shadows"]));
+        assert!(text.contains("shadow_soft_shadows = default") && text.contains("shadow_alpha_tinted_shadows = off"), "{text}");
+        assert_eq!(start("vignette = on\n").0, None);
         std::fs::remove_dir_all(&at).unwrap();
     }
 
@@ -1491,7 +1743,7 @@ mod tests {
         assert!(something.iter().all(|key| !hidden.contains(key)), "{hidden:?}");
         assert!(choose("no such thing", None).is_err());
         assert!(in_vain(Target::HudPlacement, (2560, 1440)) && !in_vain(Target::HudPlacement, (3440, 1440)));
-        assert!(in_vain(Target::HudScale, (3840, 2160)) && !in_vain(Target::HudScale, (2560, 1440)));
+        assert!(!in_vain(Target::HudScale, (3840, 2160)) && !in_vain(Target::HudScale, (2560, 1440)));
     }
 
     #[test]

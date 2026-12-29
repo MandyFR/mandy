@@ -92,6 +92,8 @@ pub struct Menu {
     started: BTreeMap<Item, String>,
     pub(crate) place: Place,
     is_open: bool,
+    /// The console was chosen here since the game began: for the next start.
+    console_chosen: bool,
 }
 
 impl Menu {
@@ -100,7 +102,7 @@ impl Menu {
     pub fn new(folder: &Path, controls: PathBuf, engine: Box<dyn Engine>) -> Menu {
         let (options, picks) = Options::open(folder.join("settings.ini"));
         let style = Style::open(folder.join("menu_style.ini"));
-        let mut menu = Menu { folder: folder.to_owned(), engine, options, style, controls: Controls::open(controls), picks, started: BTreeMap::new(), place: Place::default(), is_open: false };
+        let mut menu = Menu { folder: folder.to_owned(), engine, options, style, controls: Controls::open(controls), picks, started: BTreeMap::new(), place: Place::default(), is_open: false, console_chosen: false };
         menu.speak();
         menu.engine.trainer(menu.on("trainer"));
         menu.engine.size(f32::from(menu.style_of("menu_size", &SIZES, SIZE_DEFAULT)) / 100.0);
@@ -157,6 +159,7 @@ impl Menu {
     }
 
     pub fn keep(&mut self, key: &str, value: Option<&str>) {
+        self.console_chosen |= key == "console";
         if let Err(why) = self.style.set(key, value) {
             tracing::warn!("menu: menu_style.ini: {why}");
         }
@@ -221,7 +224,8 @@ impl Menu {
 
     /// The console's row: 0 the smaller one, 1 the larger, 2 the larger with the PS5 Pro's picture.
     pub(crate) fn console(&self) -> usize {
-        let small = match self.style.get("console") {
+        // (The launcher says the console at every start. What a menu kept before that is no choice of this session's.)
+        let small = match self.style.get("console").filter(|_| self.console_chosen) {
             Some(console) => console == "series-s",
             None => self.engine.small_console(),
         };
@@ -229,7 +233,7 @@ impl Menu {
     }
 
     /// What stands in the place of an option's default: the screen's size, or the PS5 Pro's picture.
-    fn instead(&self, o: usize) -> Option<&'static str> {
+    pub(crate) fn instead(&self, o: usize) -> Option<&'static str> {
         let def = &SETTINGS[o];
         does::for_screen(def, self.engine.screen(), self.engine.on_mac()).or_else(|| does::of_the_pro(def.key).filter(|_| self.console() == PRO))
     }
@@ -332,6 +336,13 @@ impl Menu {
     /// The variable that fixes a row, and what it says.
     pub(crate) fn fixed(&self, item: Item) -> Option<(String, &'static str)> {
         Self::settings_of(item).first().and_then(|key| self.engine.fixed(key))
+    }
+
+    /// Why this computer has nothing the row could change, in the player's language.
+    pub(crate) fn not_here(&self, item: Item) -> Option<String> {
+        let Does::Row(key) = item.does() else { return None };
+        let why = self.engine.not_here(key)?;
+        Some(i18n::lookup(&format!("look.native.not_here.{key}")).unwrap_or(why).to_owned())
     }
 
     /// Whether a change of the row waits for the next start; none for one without a value.
@@ -452,6 +463,7 @@ impl Menu {
     }
 
     fn set_style(&mut self, key: &str, to: Option<&str>) {
+        self.console_chosen |= key == "console";
         let done = self.style.set(key, to);
         self.kept_in("menu_style.ini", done);
     }
@@ -473,7 +485,7 @@ impl Menu {
 
     /// The row given the value its own setter counts as `raw`.
     pub(crate) fn set_raw(&mut self, item: Item, raw: usize) {
-        if !item.is_there() || self.fixed(item).is_some() || !self.has(item, raw) {
+        if !item.is_there() || self.fixed(item).is_some() || self.not_here(item).is_some() || !self.has(item, raw) {
             self.say_why_not(item);
             return;
         }
@@ -581,12 +593,12 @@ impl Menu {
     fn say_why_not(&mut self, item: Item) {
         self.place.note = Some(match self.fixed(item) {
             Some((_, variable)) if item.is_there() => i18n::format("menu.note.fixed_by_env", &[&variable]),
-            _ => not_yet(),
+            _ => self.not_here(item).unwrap_or_else(not_yet),
         });
     }
 
     fn reset_row(&mut self, item: Item) {
-        if !item.is_there() || self.fixed(item).is_some() {
+        if !item.is_there() || self.fixed(item).is_some() || self.not_here(item).is_some() {
             return;
         }
         match item {
@@ -709,7 +721,7 @@ impl Menu {
                 Act::Left | Act::Right => self.fold(fold, !back),
                 _ => {}
             },
-            _ if !item.is_there() || self.fixed(item).is_some() => self.say_why_not(item),
+            _ if !item.is_there() || self.fixed(item).is_some() || self.not_here(item).is_some() => self.say_why_not(item),
             Item::Bind(control) if enter => {
                 self.place.rebind = Some(control);
                 self.place.note = Some(i18n::format("look.key.press", &[&self.back_key()]));
@@ -938,7 +950,7 @@ impl Menu {
                 self.place.folded = Some(Instant::now());
                 self.fold(fold, !self.place.open.contains(&fold));
             }
-            _ if !item.is_there() || self.fixed(item).is_some() => self.say_why_not(item),
+            _ if !item.is_there() || self.fixed(item).is_some() || self.not_here(item).is_some() => self.say_why_not(item),
             (Item::Bind(_), _) => self.act_on(item, Act::Confirm, false),
             (Item::Own(Own::Export | Own::Import | Own::Recommend), Hit::Choice { .. }) => self.act_on(item, Act::Confirm, false),
             (Item::Own(Own::Compare), Hit::Choice { .. }) => self.place.comparing = true,

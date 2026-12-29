@@ -44,6 +44,7 @@ mod late_unsubscribe;
 mod launcher_contract;
 mod list_search;
 mod mips;
+mod missing_part;
 mod mod_files;
 mod mods;
 mod native;
@@ -67,8 +68,10 @@ mod room;
 mod record_sets;
 mod run;
 mod script_end;
+mod script_rate;
 mod shader;
 mod slot_pools;
+mod sooner;
 mod spare_jobs;
 mod stream_speed;
 mod subrender;
@@ -351,7 +354,7 @@ enum Command {
     #[cfg(windows)]
     #[command(visible_alias = "nvprofile")]
     NvProfile {
-        /// Set the heap to this many MiB (1024 or 2048) for leonida.exe, leonida_sm.exe and this exe's
+        /// Set the heap to this many MiB (1024 or 2048) for leonida.exe, leonida_sm.exe, the native engine and this exe's
         /// own name.
         #[arg(long, conflicts_with = "remove")]
         mb: Option<u32>,
@@ -363,7 +366,7 @@ enum Command {
         /// code 0), not (1), or no NVIDIA driver (2).
         #[arg(long, conflicts_with_all = ["mb", "remove"])]
         check: bool,
-        /// More exe names to set or show, besides leonida.exe, leonida_sm.exe and this exe's own name.
+        /// More exe names to set or show, besides leonida.exe, leonida_sm.exe, leonida-native-game.exe and this exe's own name.
         #[arg(long = "exe")]
         exes: Vec<String>,
     },
@@ -373,6 +376,12 @@ impl Command {
     /// Whether this starts the title: only `run` with `--execute` does.
     fn starts_title(&self) -> bool {
         matches!(self, Command::Run { execute: true, .. })
+    }
+
+    /// Whether this makes shaders and pipelines and never plays.
+    #[cfg_attr(not(windows), expect(dead_code))]
+    fn only_prepares(&self) -> bool {
+        matches!(self, Command::Warm { .. } | Command::FirstStart { .. })
     }
 }
 
@@ -414,6 +423,10 @@ fn main() -> Result<()> {
         .is_ok_and(|cli| cli.command.starts_title())
         .then(leonida_hle::modules::xmem::reserve_low4g_cushion);
     agility::choose();
+    #[cfg(windows)]
+    if cli.as_ref().is_ok_and(|cli| cli.command.only_prepares()) {
+        agility::windows_own();
+    }
     leonida_core::logging::init();
     if let Some(low_memory) = low_memory {
         low_memory.log("at the start");
@@ -541,7 +554,10 @@ fn main() -> Result<()> {
                 &title_args,
             )
         }
-        Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
+        // (Whatever files are asked for: they tell nothing of how long the game's own take.)
+        Command::Shaders { paths, jobs } => {
+            translate::precompile(paths, jobs, &leonida_time_left::Preparation::new(None))
+        }
         #[cfg(windows)]
         Command::Warm {
             jobs,
@@ -564,11 +580,15 @@ fn main() -> Result<()> {
             {
                 run::precompile_for(&run::title_folder(game));
             }
-            warm::run(jobs, limit, again, used, these, store, &shaders)
+            warm::run(jobs, limit, again, used, these, store, &shaders, &warm::preparation())
         }
         #[cfg(windows)]
         // On this base: the pipelines folder is the one `run` takes for this executable (`first_start::ensure`).
-        Command::FirstStart { game } => known_build::check(&game).and_then(|()| first_start::run(&game)),
+        // (Of the engine the player chose. `run` starts this for the usual one alone.)
+        Command::FirstStart { game } => known_build::check(&game).and_then(|()| match native::prepare(&game) {
+            Some(ended) => ended,
+            None => first_start::run(&game),
+        }),
         Command::Config => show_config(),
         Command::Recommend { exe, apply, decline } => {
             #[cfg(windows)]
@@ -929,10 +949,10 @@ mod nv_profile_tests {
             let extra = extra.iter().map(|s| (*s).to_owned()).collect();
             nvprofile::exe_names(&with_own_name(own.to_owned(), extra))
         };
-        assert_eq!(names("leonida.exe", &[]), ["leonida.exe", "leonida_sm.exe"]);
+        assert_eq!(names("leonida.exe", &[]), ["leonida.exe", "leonida_sm.exe", "leonida-native-game.exe"]);
         assert_eq!(
             names("leonida.exe", &["game_scarlett_master.exe"]),
-            ["leonida.exe", "leonida_sm.exe", "game_scarlett_master.exe"]
+            ["leonida.exe", "leonida_sm.exe", "leonida-native-game.exe", "game_scarlett_master.exe"]
         );
         // A renamed runtime: the start reads the heap by this exe's own name (`query_heap_mb`).
         assert_eq!(
@@ -940,6 +960,7 @@ mod nv_profile_tests {
             [
                 "leonida.exe",
                 "leonida_sm.exe",
+                "leonida-native-game.exe",
                 "leonida-diag.exe",
                 "other.exe"
             ]
@@ -1045,7 +1066,7 @@ mod nv_profile_tests {
         assert_eq!(
             dispatch(Some(true), "leonida-diag.exe", &["--mb", "1024"]),
             (
-                calls(&["install 1024 leonida.exe,leonida_sm.exe,leonida-diag.exe"]),
+                calls(&["install 1024 leonida.exe,leonida_sm.exe,leonida-native-game.exe,leonida-diag.exe"]),
                 None,
                 true
             )
@@ -1057,7 +1078,7 @@ mod nv_profile_tests {
                 &["--mb", "2048", "--exe", "title.exe"]
             )
             .0,
-            calls(&["install 2048 leonida.exe,leonida_sm.exe,title.exe"])
+            calls(&["install 2048 leonida.exe,leonida_sm.exe,leonida-native-game.exe,title.exe"])
         );
     }
 
@@ -1076,7 +1097,7 @@ mod nv_profile_tests {
         assert_eq!(
             dispatch(Some(true), "leonida-diag.exe", &[]),
             (
-                calls(&["status leonida.exe,leonida_sm.exe,leonida-diag.exe"]),
+                calls(&["status leonida.exe,leonida_sm.exe,leonida-native-game.exe,leonida-diag.exe"]),
                 None,
                 true
             )

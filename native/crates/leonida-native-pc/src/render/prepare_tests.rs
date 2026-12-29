@@ -55,7 +55,7 @@ fn nothing_is_missing_only_for_what_was_looked_at() {
     ready(b"a card").no_longer();
     assert!(!ready(b"a card").is());
     // Where Windows keeps its half there is nothing any more.
-    ready(b"a card").say(Some(&Place { name: "0".into(), made: 5, bytes: 7 })).unwrap();
+    ready(b"a card").say(Some(&Place { name: "0".into(), made: 5, bytes: 7, ..Default::default() })).unwrap();
     assert!(!ready(b"a card").is());
     // Cut short, or something else.
     let name = ready(b"a card").file.file_name().unwrap().to_string_lossy().into_owned();
@@ -93,22 +93,62 @@ fn both_see_the_same_sheet() {
     assert_eq!(read.len(), (16 << 10) / (many[0].len() + 1));
 }
 
+/// Nobody knows how fast this PC is: nothing is said in the first half minute ("over an hour" was, of twelve minutes), then the time goes by all of it
+/// or by the last half minute, whichever is faster, and moves to another a little at a time.
 #[test]
-fn how_long_it_takes_follows_the_last_half_minute() {
-    let (mut speed, began) = (Speed::default(), Instant::now());
+fn how_long_it_takes_is_measured_where_nobody_knows() {
     let far = |done, work| Far { looked: 7, missing: 5, made: 1, work, done };
-    let mut at = |s: u64, done| speed.left(began + Duration::from_secs(s), far(done, 10_000)).map(|l| l.as_secs());
-    assert_eq!((at(0, 0), at(3, 300)), (None, None), "too early to say");
-    assert_eq!(at(10, 1000), Some(90));
-    // From here on it is ten times slower; half a minute later nothing of the first is counted any more.
-    for s in 11..=60 {
-        at(s, 1000 + 10 * (s as u32 - 10));
+    let mut speed = Speed::default();
+    let mut at = |s: u32, done| speed.left(f64::from(s), far(done, 100_000)).map(|l| l.as_secs());
+    // The first ones are long: next to nothing is done for ten seconds.
+    assert!((0..30).all(|s| at(s, 100 * s.saturating_sub(10)).is_none()), "too early to say");
+    assert_eq!(at(30, 2000), Some(1470));
+    let mut before = 1470;
+    for s in 31..=200 {
+        let now = at(s, 2000 + 200 * (s - 30)).unwrap();
+        assert!(now.abs_diff(before) < 80, "{s} s: {before}, then {now}");
+        before = now;
     }
-    assert_eq!(at(61, 1510), Some(849));
-    assert_eq!(at(62, 10_000), Some(0));
+    // Twice as fast from there on: 64,000 are left at 200 a second.
+    assert!((300..345).contains(&before), "{before}");
+    assert_eq!(at(201, 100_000), Some(0));
     // Nothing done for long: nobody knows.
     let mut speed = Speed::default();
-    assert_eq!((speed.left(began, far(5, 10)), speed.left(began + Duration::from_secs(9), far(5, 10))), (None, None));
+    assert!((0..100).all(|s| speed.left(f64::from(s), far(5, 10)).is_none()));
+}
+
+/// As it went before on this PC, from the first second, and then as it goes now.
+#[test]
+fn how_long_it_takes_is_known_from_the_start_before() {
+    let far = |done, work| Far { looked: 110_000, missing: 110_000, made: 1, work, done };
+    let (mut speed, begun) = (Speed::new(Some(0.07)), 50.0);
+    let mut at = |s: u32, done, work| speed.left(begun + f64::from(s), far(done, work)).map(|l| l.as_secs());
+    assert_eq!(at(0, 0, 0), None, "what is missing is still looked for");
+    assert_eq!(at(3, 0, 10_000), None);
+    assert!(at(4, 10, 10_000).is_some_and(|left| (690..715).contains(&left)));
+    for s in 2..=300 {
+        at(3 + s, 10 * s, 10_000);
+    }
+    // 7,000 are left at ten a second, where it was fourteen.
+    assert!(at(304, 3_010, 10_000).is_some_and(|left| (600..700).contains(&left)));
+    assert_eq!(at(320, 10_000, 10_000), Some(0));
+    // Whatever the file held, the game starts.
+    for known in [1e300, 1e16, f64::INFINITY, f64::NAN, -1.0, 0.0] {
+        let mut speed = Speed::new(Some(known));
+        assert!((0..100).all(|s| speed.left(f64::from(s), far(s, 10_691_183)).is_none_or(|left| left.as_secs() < 360_000)), "{known}");
+    }
+}
+
+/// Three small pipelines, 2 s with looking for them, had the next whole list take 49 hours: only most of a list tells its time.
+#[test]
+fn a_few_pipelines_say_nothing_of_the_list() {
+    let whole = Far { looked: 110_153, missing: 110_153, made: 110_153, work: 10_691_183, done: 10_691_183 };
+    let few = Far { missing: 3, made: 3, work: 12, done: 12, ..whole };
+    assert_eq!(took(few, 2.0), []);
+    assert_eq!(took(Far { missing: 50_000, ..whole }, 300.0), []);
+    assert_eq!(took(Far { looked: 40, missing: 40, ..whole }, 5.0), [], "nor does a list of a few");
+    let told = [(step::NATIVE_PIPELINES, 702.0, 10_691_183.0), (step::NATIVE_LIST, 702.0, step::NATIVE_LIST_PARTS)];
+    assert_eq!(took(whole, 702.0), told);
 }
 
 /// The largest go first and count once they are done, so the work of the last half minute says little: that of two whole runs on an M4 Max, at the seconds
@@ -118,14 +158,16 @@ fn on_a_mac_it_begins_with_what_was_measured_on_one() {
     const GOING_ON: &[(u64, u32)] = &[(11, 8745), (21, 72603), (31, 107839), (41, 122286), (51, 139285), (61, 156131), (71, 179887), (81, 588498), (91, 1330757), (101, 1992637), (111, 2388225), (121, 2841207), (131, 3323765), (141, 3517439), (151, 3919557), (161, 4333944), (171, 4805403), (181, 5239746), (191, 5818751), (201, 6571183), (211, 7166575), (217, 7173349)];
     const FROM_ITS_CACHE: &[(u64, u32)] = &[(10, 2494170), (20, 3111989), (30, 4052330), (40, 4970912), (50, 5411283), (60, 5843860), (70, 6296058), (80, 6889330), (90, 7020703), (100, 7094551), (110, 7174270), (120, 7528991), (130, 7923197), (140, 8392728), (150, 8824878), (160, 9354328), (170, 10132345), (180, 10814433), (187, 10825077)];
     for (run, threads) in [(GOING_ON, 10), (FROM_ITS_CACHE, 12)] {
-        let (began, &(whole, work)) = (Instant::now(), run.last().unwrap());
-        let mut speed = Speed::on_a_mac(threads);
+        let &(whole, work) = run.last().unwrap();
+        let mut speed = Speed::on_a_mac(None, threads);
         let far = |done| Far { looked: 7, missing: 5, made: 1, work, done };
-        let first = speed.left(began, far(0)).unwrap().as_secs();
+        let first = speed.left(0.0, far(0)).unwrap();
+        speed.share(0.0, first);
+        let first = first.as_secs();
         assert!((100..400).contains(&first), "said at once: {first}");
         let (mut wrong, mut shares) = (Vec::new(), vec![0]);
         for &(at, done) in run {
-            let now = began + Duration::from_secs(at);
+            let now = at as f64;
             let left = speed.left(now, far(done)).unwrap();
             wrong.push((left.as_secs_f64() - (whole - at) as f64).abs() / (whole - at).max(15) as f64);
             shares.push(speed.share(now, left));
@@ -136,6 +178,9 @@ fn on_a_mac_it_begins_with_what_was_measured_on_one() {
         // The bar goes by the time and not by how many there are, of which most take next to none.
         let half = shares[run.iter().position(|&(at, _)| at >= whole / 2).unwrap() + 1];
         assert!((350..700).contains(&half), "{half}");
+        // Another Mac has its own pace, and says it the next time; one that makes no sense is not taken.
+        let said = |known| Speed::on_a_mac(known, threads).left(0.0, far(0)).unwrap().as_secs();
+        assert_eq!((said(Some(60e-6)), said(Some(f64::NAN)), said(Some(0.0))), ((f64::from(work) * 60e-6) as u64, first, first));
     }
 }
 
@@ -251,7 +296,7 @@ fn another_process_compiles_what_is_missing() {
         let pack = Arc::new(Pack::open(&pack).unwrap());
         let pipelines = Pipelines::with(&gpu.device, pack.clone(), 0, Some(open(&kept).unwrap())).unwrap();
         let pipelines = pipelines.finishing(finished(&gpu.device, Some(&kept)));
-        let ended = work(pipelines, &pack, &[list], Vec::new(), 4, ByGame::handed());
+        let ended = work(pipelines, &pack, &[list], Vec::new(), 4, ByGame::handed(), true);
         gone(if ended.is_ok() { 0 } else { 5 });
     }
     if !pack.is_file() || !engine.is_file() {
@@ -295,7 +340,7 @@ fn another_process_compiles_what_is_missing() {
     // (Also then it says that it is at work.)
     assert_eq!((made(far), far.looked), ((0, 0), n));
     // Somebody emptied Windows' folder, as far as this knows: the other half is made of all of them, and no first one.
-    if let Some(place) = Place::among(&names) {
+    if let Some(place) = Place::among(&names, false) {
         assert!(place.is_there() && place.bytes > 0);
         let list = || std::fs::read_dir(&kept).unwrap().flatten().map(|f| f.file_name().to_string_lossy().into_owned()).filter(|f| f.starts_with("finished-"));
         assert_eq!(list().collect::<Vec<_>>(), [format!("finished-{}.bin", place.name)]);
@@ -314,6 +359,20 @@ fn another_process_compiles_what_is_missing() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+#[test]
+fn whoever_ran_out_of_memory_goes_on_with_half_of_the_threads() {
+    assert_eq!(["one", "0", " 1 ", "14", "x"].map(|asked| threads_of(asked, 22)), [Some(1), None, Some(20), Some(14), None]);
+    assert_eq!([threads_of("1", 2), threads_of("1", 1)], [Some(1); 2]);
+    assert_eq!([0, 1, 2, 5, 80].map(|times| halved(20, times)), [20, 10, 5, 1, 1]);
+    // Twice too many at once; then one that takes it all by itself, among others and alone.
+    let mut runs = Runs::default();
+    let fewer = [false, false, false, true, true, true, true].map(|alone| {
+        runs.ran_out(alone);
+        runs.fewer
+    });
+    assert_eq!(fewer, [1, 2, 3, 2, 1, 0, 0]);
+}
+
 /// A driver whose compiler crashes on one pipeline, takes memory without end over another, and crashes once on a third: all others are made, the two are
 /// on the list, and the next start does not come near them. (Programs of our own: the game's are not needed.)
 #[test]
@@ -327,7 +386,7 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     if let Some(folder) = std::env::var_os(OF).map(PathBuf::from) {
         let (kept, pack, list, starts) = files(&folder);
         let before = std::fs::read(&starts).unwrap_or_default();
-        std::fs::write(&starts, [&before[..], b"x"].concat()).unwrap();
+        std::fs::write(&starts, [&before[..], std::env::var(FEWER).unwrap().as_bytes()].concat()).unwrap();
         leonida_native_core::logging::init();
         crash_on_purpose(&"the start");
         let before = Memory::now().unwrap().own;
@@ -335,7 +394,7 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
         let pack = Arc::new(Pack::open(&pack).unwrap());
         let pipelines = Pipelines::with(&gpu.device, pack.clone(), 0, Some(open(&kept))).unwrap();
         let pipelines = pipelines.finishing(finished(&gpu.device, Some(&kept))).without(known_broken(&gpu.device, Some(&kept)));
-        let ended = work(pipelines, &pack, &[list], Vec::new(), 4, ByGame::handed());
+        let ended = work(pipelines, &pack, &[list], Vec::new(), 4, ByGame::handed(), true);
         gone(if ended.is_ok() { 0 } else { 5 });
     }
     let folder = test_folder("crashing");
@@ -360,7 +419,10 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
         let _ = std::fs::remove_file(&starts);
         let mut all = Vec::new();
         let came = by_another(other, &mut |far| (all.push(far), true).1).map(|(whole, _)| whole);
-        (came, *all.last().unwrap(), std::fs::read(&starts).unwrap().len(), all.is_sorted_by_key(|far| far.done))
+        let fewer = std::fs::read(&starts).unwrap();
+        // (Only behind one that ran out of memory over several has the next half of the threads, and none is left with fewer over one pipeline.)
+        assert!(fewer.first() == Some(&b'0') && fewer.last() == Some(&b'0'), "{fewer:?}");
+        (came, *all.last().unwrap(), fewer.len(), all.is_sorted_by_key(|far| far.done))
     };
     let named = || {
         let text = std::fs::read_to_string(kept.join(broken::FILE)).unwrap_or_default();

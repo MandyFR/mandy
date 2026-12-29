@@ -36304,6 +36304,7 @@ fn take_own_streets_away(
         192,
     );
     note_seen(rvas, nearby_peds.iter().map(|p| p.1), tick); // Leonida.
+    note_the_named(base, rvas, nearby_peds.iter().map(|p| p.1), hook_monotonic_ms()); // Leonida: (`leonida_own_characters.rs`).
     // Leonida: so many go at one look, who sits in the cars among them (`leonida_jump.rs`); the other cars the next time.
     let at_once = cars_at_once + people_at_once;
     if !culled_vehs.is_empty() {
@@ -37614,6 +37615,8 @@ fn makes_the_hosts(base: u64, rvas: &RvaTable, ws: &mut [CoopWorldSyncSlot], now
                 // Leonida: or whom a player has in their arms (`leonida_holds.rs`).
                 && (counts(s) || comes(s) || !waits_for_room(s, full, on_foot.as_deref(), pos))
                 && (!is_left_out_dead(s) || held.iter().any(|(_, h)| h.net_id == s.net_id))
+                // Leonida: nor somebody this game has by itself, as who keeps a shop (`leonida_own_characters.rs`).
+                && !is_here_by_name(s)
                 && (s.last_spawn_try_tick == 0
                     || tick.saturating_sub(s.last_spawn_try_tick) >= if counts(s) { 1 } else { 6 })
         })
@@ -41963,6 +41966,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     let in_hand = weapon_is_in_hand(base, rvas, ped, weapon_hash);
     let (throws, holds_it) = own_throw(base, rvas, ped, (weapon_hash, in_hand), in_vehicle, hook_monotonic_ms());
     let in_hand = in_hand || holds_it;
+    note_weapon_out(rvas, weapon_hash, in_hand); // Leonida: (`leonida_feet.rs`).
     let native_aiming = (rvas.fn_is_ped_aiming != 0 && {
         let is_aim: extern "system" fn(u64) -> u8 =
             unsafe { std::mem::transmute((base + rvas.fn_is_ped_aiming) as usize) };
@@ -48368,7 +48372,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 // Leonida: those far away are brought to their place less often.
                 if slot.ent_ptr != local_veh
                     && slot.ent_ptr != last_local_ptr
-                    && rests_now(slot, pos, tick)
+                    && rests_now(slot, pos, tick, now_mono_ms)
                     && !is_put_there(rvas, slot, pos) // (But for those nothing else moves: `leonida_follow.rs`.)
                 {
                     continue;
@@ -48727,6 +48731,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             continue;
                         }
                     }
+                    let pred_pos = at_its_own_height(rvas, slot, pred_pos, pred_vel); // Leonida: (`leonida_stands.rs`).
                     if !move_coop_entity_smooth_3d(
                         base,
                         rvas,
@@ -48855,7 +48860,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         && let Ok(mut ws) = COOP_WORLD_SYNC_ENTS.try_lock()
     {
         let (players, last_veh) = (crate::coop::leonida_players_places(), last_local_veh_opt.map_or(0, |(p, _)| p));
-        let too_many = let_go_of_the_far(base, rvas, &mut ws, &players, [local_veh, last_veh], pos);
+        let mut too_many = make_way_for_the_named(base, rvas, &mut ws); // (`leonida_own_characters.rs`.)
+        too_many.extend(let_go_of_the_far(base, rvas, &mut ws, &players, [local_veh, last_veh], pos));
         drop(ws);
         if !too_many.is_empty() {
             despawn_coop_entities(base, rvas, &too_many, ped, local_veh, &peer_exclusions);
@@ -57306,6 +57312,9 @@ include!("../leonida_clothes.rs");
 include!("../leonida_donor.rs");
 include!("../leonida_busy.rs");
 include!("../leonida_strides.rs");
+include!("../leonida_own_characters.rs");
+include!("../leonida_stands.rs");
+include!("../leonida_feet.rs");
 include!("../leonida_numbers.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");

@@ -13,6 +13,7 @@ use super::super::files::FileTexture;
 use super::super::files;
 use super::super::layouts::{Layout, Range};
 use super::super::resources::{self, What};
+use super::super::{rings, rows_asked};
 use super::super::textures::{Rows, Shape, Tex};
 use super::*;
 
@@ -43,13 +44,14 @@ impl Uploads {
 
     /// Room for bytes of one list: the buffer and the place in it.
     fn take(&self, bytes: u64, align: u64) -> Result<(Arc<Mapped>, u64), String> {
-        let now = self.frame.load(Relaxed);
-        let mut c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
         if bytes > CHUNK {
+            // (Made under no lock: other lists take room meanwhile. It is of the frame in which it is put with the others, which stay in their order.)
             let m = Arc::new(Mapped::new(&self.device, bytes.next_multiple_of(65536))?);
-            c.used.push_back((now, m.clone()));
+            let mut c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            c.used.push_back((self.frame.load(Relaxed), m.clone()));
             return Ok((m, 0));
         }
+        let mut c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((m, used)) = &mut c.open {
             let at = used.next_multiple_of(align);
             if at + bytes <= CHUNK {
@@ -62,7 +64,7 @@ impl Uploads {
             None => Arc::new(Mapped::new(&self.device, CHUNK)?),
         };
         if let Some((full, _)) = c.open.replace((next.clone(), bytes)) {
-            c.used.push_back((now, full));
+            c.used.push_back((self.frame.load(Relaxed), full));
         }
         Ok((next, 0))
     }
@@ -78,6 +80,36 @@ impl Uploads {
         drop(c);
         // (Freed outside the lock.)
         drop(gone);
+    }
+}
+
+/// `count` rows of `row` bytes, one behind the other, to where they lie `pitch` bytes apart: in one go where that is the same.
+///
+/// # Safety
+/// `from` has `row * count` bytes, `to` has `pitch * count`, and `pitch` is no less than `row`.
+unsafe fn put_rows(from: *const u8, to: *mut u8, row: usize, pitch: usize, count: usize) {
+    // SAFETY: the caller's.
+    unsafe {
+        if row == pitch {
+            std::ptr::copy_nonoverlapping(from, to, row * count);
+        } else {
+            (0..count).for_each(|i| std::ptr::copy_nonoverlapping(from.add(i * row), to.add(i * pitch), row));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rows_lie_where_the_card_wants_them() {
+    for (row, count) in [(1usize, 3), (255, 21), (256, 65), (257, 6), (1024, 16)] {
+        let pitch = row.next_multiple_of(256);
+        let from: Vec<u8> = (0..row * count).map(|i| (i % 251) as u8).collect();
+        let mut to = vec![0xcd; pitch * count + 32];
+        let mut must = to.clone();
+        (0..count).for_each(|i| must[i * pitch..][..row].copy_from_slice(&from[i * row..][..row]));
+        // SAFETY: memory of the test's, with room for all rows.
+        unsafe { put_rows(from.as_ptr(), to.as_mut_ptr(), row, pitch, count) };
+        assert!(to == must, "{count} rows of {row}");
     }
 }
 
@@ -189,6 +221,25 @@ impl Side {
     }
 }
 
+/// Says once for each pair that texels go bit for bit into a texture whose format reads them as other numbers (a picture gets wrong colours that way,
+/// where the engine did not mean it).
+fn other_numbers(to: &Tex, from: &Tex) {
+    static SAID: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+    let pair = (to.format, from.format);
+    if family(pair.0) == family(pair.1) || compressed(pair.0) || compressed(pair.1) || to.depth() || from.depth() {
+        return;
+    }
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.len() < 32 && !said.contains(&pair) {
+        said.push(pair);
+        let (a, b) = (&to.title, &from.title);
+        tracing::info!(
+            "PC renderer: a copy bit for bit into another format: {} by {} of format {} <- {} by {} of format {}",
+            a.width, a.height, pair.0, b.width, b.height, pair.1
+        );
+    }
+}
+
 /// Levels, slices and planes an engine's subresource number (all ones: everything) names of a texture of a shape: the first and how many.
 fn parts(n: u32, [mips, slices, planes]: [u32; 3]) -> [[u32; 2]; 3] {
     if n == u32::MAX { [[0, mips], [0, slices], [0, planes]] } else { [[n % mips, 1], [n / mips % slices, 1], [n / (mips * slices) % planes, 1]] }
@@ -277,8 +328,11 @@ impl Recorder {
             }
             self.worked = true;
             r.counts.clears.fetch_add(1, Relaxed);
-            let to: Vec<String> = self.bound.iter().map(|b| b.says()).collect();
-            self.note(|| format!("clear targets {targets_of:b} depth {depth} stencil {stencil} TO [{}]", to.join(" ")));
+            // (Texts for every target of every clear, and as a rule nobody reads them.)
+            if listing::on() {
+                let to: Vec<String> = self.bound.iter().map(|b| b.says()).collect();
+                self.note(|| format!("clear targets {targets_of:b} depth {depth} stencil {stencil} TO [{}]", to.join(" ")));
+            }
         }
     }
 
@@ -355,6 +409,34 @@ impl Recorder {
         Ok(())
     }
 
+    /// The bytes of a buffer that has memory of the card's, for the engine's processor: they are in its memory once this list is through
+    /// ([`super::super::rings`]).
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    pub(crate) unsafe fn bytes_back(&mut self, object: usize, address: u64, len: u64) {
+        // SAFETY: the caller's; the place is ours until the list is through, and the bytes lie in one live buffer or the copy is left out.
+        unsafe {
+            if !self.begin() {
+                return;
+            }
+            self.barriers();
+            let r = self.shared();
+            let whole = r.space.run(address, len) >= len;
+            let Some((from, at)) = r.space.place_of_any(address).filter(|_| whole) else { return r.why("a ring's buffer in pieces") };
+            let number = self.open.as_ref().expect("a list is open").number;
+            let Some((to, place)) = rings::place(&r.device, number, object, address, len) else { return };
+            let list = self.list();
+            // (Programs or a copy wrote it. The engine does not say that a copy reads it: it knows of none.)
+            self.tracker.memory();
+            self.tracker.emit(&list);
+            list.CopyBufferRegion(to, place, from, at, len);
+            self.worked = true;
+            self.tracker.memory();
+            self.note(|| format!("{len:#x} bytes at {address:#x} come back for the processor"));
+        }
+    }
+
     /// Rows of a texture of ours into the title's memory at `address`: the card's copy, once the memory is shown to it.
     /// (`shown`: whether it is.)
     fn rows_to(&self, list: &ID3D12GraphicsCommandList7, t: &Tex, part: u32, rows: Rows, shown: Result<bool, String>) -> Result<(), String> {
@@ -385,7 +467,9 @@ impl Recorder {
         // (What the open list wrote counts too: this goes behind it.)
         let own = self.tracker.written();
         self.r.textures.wrote(own);
-        let written = self.r.textures.written();
+        let mut written = self.r.textures.written();
+        written.retain(|t| !rows_asked::leaves(t));
+        rows_asked::frame();
         // SAFETY: the caller's.
         if written.is_empty() || !unsafe { self.begin() } {
             return;
@@ -393,7 +477,7 @@ impl Recorder {
         // SAFETY: as above.
         unsafe { self.barriers() };
         written.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
-        self.mark(clock::COPIES, || "rows for the title's processor".into());
+        self.mark(clock::ROWS, || "rows for the title's processor".into());
         let list = self.list();
         self.tracker.emit(&list);
         for t in &written {
@@ -408,6 +492,9 @@ impl Recorder {
     pub(super) fn put_in_place(&self, list: &ID3D12GraphicsCommandList7, t: &Arc<Tex>) {
         // (One given up since it was written: nobody reads it there.)
         let Some(p) = t.in_place.as_ref().filter(|p| !p.given_up()) else { return };
+        if rows_asked::leaves(t) {
+            return;
+        }
         let shown = p.show(&self.r.space);
         // A buffer of the card's lay there until now, and lists that still run may read it. (That memory goes between two frames, so what an
         // asynchronous list wrote is not looked for again before the next frame's end either.) Not every texture is written each frame: one that was
@@ -473,7 +560,8 @@ impl Recorder {
             self.mark(clock::COPIES, || "copies".into());
             let object = get::<usize>(item + 0x30);
             let api = get::<usize>(object + 0x20);
-            let done = match self.shared().textures.get(api) {
+            let r = self.shared();
+            let done = match r.textures.get(api).or_else(|| r.views.stand_in_for(api)) {
                 Some(t) => self.rows_of_item(item, &t),
                 // (Nothing was drawn into it so far.)
                 None if self.r.draws(api) => return,
@@ -554,10 +642,8 @@ impl Recorder {
             let pitch = row.next_multiple_of(256);
             let r = self.shared();
             let (m, at) = r.uploads.take(pitch * u64::from(rows) * u64::from(layers), 512)?;
-            let source = get::<usize>(from + end::OBJECT);
-            for i in 0..u64::from(rows) * u64::from(layers) {
-                std::ptr::copy_nonoverlapping((source + (i * row) as usize) as *const u8, (m.cpu + (at + i * pitch) as usize) as *mut u8, row as usize);
-            }
+            let count = rows as usize * layers as usize;
+            put_rows(get::<*const u8>(from + end::OBJECT), (m.cpu + at as usize) as *mut u8, row as usize, pitch as usize, count);
             let rows = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: at,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -625,6 +711,9 @@ impl Recorder {
                         spots.push((a, b));
                     }
                 }
+            }
+            if let (Side::Ours(a), Side::Ours(b)) = (&to_side, &from_side) {
+                other_numbers(a, b);
             }
             // (Depth and textures of several samples are copied whole.)
             let whole_only = [&to_side, &from_side].iter().any(|s| matches!(s, Side::Ours(t) if t.depth() || t.title.samples > 1));
@@ -752,7 +841,7 @@ impl Recorder {
     }
 
     /// Brings the parts of our textures home for a copy; the list to record it in.
-    fn visit(&mut self, sides: &[(&Side, [[u32; 2]; 3])]) -> ID3D12GraphicsCommandList7 {
+    fn visit(&mut self, sides: &[(&Side, [[u32; 2]; 3])]) -> Borrowed {
         for (side, part) in sides {
             if let Side::Ours(t) = side {
                 self.tracker.visit(t, range(*part));
@@ -852,6 +941,7 @@ impl Recorder {
                 Ok((heap, kind)) => match self.asking.iter().position(|a| a.n == n && a.heap == heap) {
                     Some(k) => {
                         self.asking.swap_remove(k);
+                        self.rest();
                         self.list().EndQuery(&heap, kind, n);
                     }
                     None if kind == D3D12_QUERY_TYPE_TIMESTAMP => {

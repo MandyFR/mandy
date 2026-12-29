@@ -197,6 +197,8 @@ impl Field {
             // SAFETY: a plain creation.
             unsafe { self.device.CreateHeap(&desc, &mut heap) }.map_err(err("a field's memory"))?;
             let heap = heap.ok_or("no memory for a field")?;
+            // SAFETY: a live heap. (Named for the record of where the card was when it stopped.)
+            let _ = unsafe { heap.SetName(w!("a block of a field")) };
             card::stays(&self.device, &heap, true);
             self.map(n, Some(&heap));
             b.blocks[n].heap = Some(heap);
@@ -261,7 +263,7 @@ impl Field {
             b.gone.extend(freed.into_iter().map(|h| (sent, h)));
         }
         while b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done()) {
-            b.gone.pop_front();
+            super::slow::freed(b.gone.pop_front());
         }
     }
 

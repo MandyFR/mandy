@@ -99,6 +99,20 @@ component that is read (`leonida-native-shader`, `emit/handed.rs`).
   forms: key `n` of a mesh program is its hash xor the first eight bytes, little endian, of the BLAKE3 of `n` as a word, from 0 on without a gap.
   The renderer looks for both.
 
+## Packed pairs
+
+`make-pack --packed <the game's folder> <render.packed.pack>` makes a file of the same kind with form 4 alone, for NVIDIA's cards: the mesh programs that hand on
+16-bit values two to a dword of the console's, and the pixel programs that take the very values one of those hands on, each with and without the quad mask
+(`leonida-native-shader`, `emit/packed.rs`). A parameter that holds whole rows of 16-bit values and nothing else is one element of whole numbers there, a component
+a dword, called by a digest of what is in it. Each program stands with its binding data, which the renderer compares with the usual form's.
+Ours have none, and none is made of a mesh program that hands on too much in this form too.
+
+## Several lanes in a thread
+
+`make-pack --woven <the game's folder> <render.woven.pack>` makes a file of the same kind with form 5 alone, for NVIDIA's cards: the mesh programs of the list
+`LANES` (`leonida-native-pack`, `lib.rs`) with two or four of the console's lanes in each thread (`leonida-native-shader`, `emit/bitcode/weave.rs`). Each stands with its
+binding data, which the renderer compares with the usual form's. It takes a few seconds.
+
 ## Programs written by hand
 
 Measured: 68 programs of the ready pack were compiled from HLSL (they alone have no `STAT` part): 65 compute, 3 pixel. For all 65 compute programs
@@ -110,7 +124,12 @@ Our HLSL has no content of the game in it, so its compiled form may be handed ou
 
 `crates/leonida-native-pack`, called by the first start (NOTICE.md) or by itself:
 `make-pack <the game's folder> <render.pack> [--check] [--against <a pack>] [--before <a pack>]`. With `--raw` it makes `render.raw.pack` alone: the raw forms of five programs
-for Ray Reconstruction (PC_RENDER.md), in a file of the same kind and under the same hashes.
+of the reflections and twenty-one of the light for Ray Reconstruction (PC_RENDER.md), in a file of the same kind and under the same hashes.
+
+Programs that are in none of the game's files, because a mod brings them, come one start later: the renderer writes down each it was asked for and does
+not have (`render/met.rs`, `programs-wanted.bin` in the cache), and what is drawn or computed with it is left out in that session. The next start takes
+them over into `render.more.bin` beside the packs and converts them within seconds into `render.more.pack`, which the renderer opens behind the other
+(`Pack::with_more`): where both have a program, the game's own counts. One that cannot be converted is named in that start's log and stays out.
 
 1. Every container out of the game's files (`leonida-native-archive`).
 2. Each through `leonida-native-shader` with the renderer's heap (`set_view_heap_limit(999_999)`, `set_view_title_limit(606_782)`), constants at root views, no
@@ -121,7 +140,7 @@ for Ray Reconstruction (PC_RENDER.md), in a file of the same kind and under the 
 
 What is made stays in the step's folder with a row for each program and a digest, so a stopped start goes on behind the last whole program.
 The converter makes different programs for NVIDIA, AMD and others and for the most lanes of a wave, so a pack is for one kind of card
-(`nvidia-32`, `amd-64-rdna2`, `amd-64-later`), and is made again when another is put in.
+(`nvidia-32`, `amd-64-rdna2`, `amd-64-rdna3`, `amd-64-later`, `intel-32`, `other-32`), and is made again when another is put in.
 
 ## AMD's cards (`amd-64-rdna2`, `amd-64-later`)
 
@@ -134,9 +153,31 @@ for AMD's cards (`emit::set_radeon`, all of it an earlier port's, see `NOTICE.md
 * no lane asks its quad whether it goes on past a kill: on RX 6000 cards killed lanes leave there, on later ones all go on, and what the killed ones
   write is thrown away;
 * what the threads of a group hand each other through a view behind a barrier is coherent for the whole card;
-* `3e28ebd6128bd351` says of its places that they differ between lanes, on RX 6000 cards.
+* `3e28ebd6128bd351` says of its places that they differ between lanes, on RX 6000 cards; and since version 3.1 of the packs,
+  which AMD's cards alone have, `3e7c51f5a390d0f0` too, the light around, in which an RX 6800 XT was lost (`LEONIDA_NATIVE_SHADER_LIGHT_APART=0`: as before);
+* since version 3.1 64-bit whole numbers are compared by their dwords, on all of them: AMD's compiler gets the order wrong where both sides have a dword
+  alike (`LEONIDA_NATIVE_SHADER_DWORD_COMPARES=0`: as before).
 
-Which of the two kinds a card is goes by its number (`leonida_native_pack::is_rdna2`). NVIDIA's programs are the same as before, byte for byte.
+Which kind a card is goes by its number (`leonida_native_pack::is_rdna2`, and `Radeon::of` in the renderer's `card.rs`). NVIDIA's programs are the same as before, byte for byte.
+
+**RX 7000 cards (`amd-64-rdna3`)** have the programs of the later ones, but for six pixel programs that ask once, as they begin, whether a lane is a helper, and
+not in each round of the loops that take their lanes apart (`emit/mod.rs`, `HELPERS`): AMD's driver hung in them. Under Wine they are `amd-64-later`.
+
+## Intel's cards (`intel-32`)
+
+With Intel's own driver, so not under Wine, where they are `other-32` as before. Three things its compiler wants otherwise (`emit::set_intel`), each of which the
+classic renderer does too:
+
+* no lane asks its quad whether it goes on past a kill: the compiler read a null pointer over that form. The killed ones leave there; all go on in the programs
+  that read their quad behind a kill, which glass does to add up its light;
+* bytes that a `v_perm_b32` puts together from several distances are taken one by one: of a byte swap in shifts and masks it made a wrong one;
+* a fence of the group's memory goes before each access to it where a console wave is one of the host's: it moved reads ahead of writes.
+
+**What is made again by these two.** Compared program by program with the packs of the version before (all of them seen by the Windows SDK's validator): of 38,088
+programs 19,878 are others on Intel's cards (4,818 pixel programs, each with its quad mask, 8,627 mesh, 994 vertex, 349 compute, 272 halves of pairs), and of the list's
+99,323 pipelines 42,641 are the driver's to make again. On RX 7000 cards 5 pixel programs with their quad masks (of the six named, `c10e7d95d8266d2a` comes out as it
+was) and 28 pipelines. There the whole pack is made once more, for its kind has another name. `nvidia-32`, `amd-64-rdna2`, `amd-64-later` and `other-32` are the
+same byte for byte, and their players make nothing again. `PACK_IS` stayed as it was.
 
 ## A Mac's cards (`amd-32-later-mac`)
 
@@ -185,8 +226,21 @@ anywhere. The converter's own list (`by_hash/idle_lds_reads.rs`) sends such lane
 programs that were missing there. One of them, the hair's shadows with "Ray-traced local shadows" raised, is where a card stopped for good. That this
 read was the cause has not been shown.
 
-**What a new version costs.** `make` takes the pack of the version before (`--before`), and only what has changed is converted; NVIDIA's cards alone have
-version 4, so no other player's pack is made again.
+**One answer for both halves (version 5).** The console loads a number once for its wave of 64. Here each half loads it for itself, and if somebody
+writes that memory in between, the two halves have two numbers. Where a branch asks for the number and the halves wait for each other behind it, one of
+them then waits for good, and the card with it. The shadow mask builders are such programs: they walk the list of lights, which the game's processor
+writes, into one of two places by turns. `emit::with_agreed_branches` has the lower half's answer count for both at these branches, for one exchange
+more at each (7 to 10 a program); `AGREED` in `leonida-native-pack` names the five builders. Cards with one wave of 64 do not cut a group in two and have
+nothing of this. In the records of lost NVIDIA cards one of the five is by far the most frequent, but that the list was written just then has not been
+shown.
+
+**The light grid at sizes that are no multiple of 32 (version 5 for NVIDIA, 4 for the others).** The renderer asks a grid of tiles of 32 by 32 pixels which
+lights reach glass and other see-through things. The outline of a light was placed by the picture's true size, and a tile's edges by the count of whole
+tiles, so the two were apart by up to a tile toward the right and lower edge: at 1704 by 960 (2560 by 1440 with DLSS Quality) by three quarters of one
+in width. A light missing from a tile it reaches is a dark triangle there. The edges go by the true size now (`by_hash/code.rs`, "Light grid").
+
+**What a new version costs.** `make` takes the pack of the version before (`--before`), and only what has changed is converted. Version 4 of the last
+release was for NVIDIA's cards alone; the next one (5 there, 4 elsewhere) changes some sixty programs for everybody.
 
 ## Programs a driver refuses (NVIDIA, version 4)
 

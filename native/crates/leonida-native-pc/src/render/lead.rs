@@ -170,6 +170,17 @@ impl Lead {
         }
     }
 
+    /// The last batch given was the last of `frame`.
+    fn whole(&mut self, frame: u64) {
+        match (self.batches.back_mut(), self.done) {
+            (Some(b), _) => b.ends = Some(frame),
+            // (The card can be through with all of a frame before it is handed over: what makes the pictures between frames takes its time on the thread that
+            // draws. Not counted, such a frame was one more to wait for: the next tick began a whole frame late, the card stood, and that made the next one.)
+            (None, Some(done)) if self.first.is_some() => self.frame(frame, done),
+            _ => {}
+        }
+    }
+
     fn frame(&mut self, frame: u64, now: Instant) {
         let (worked, stood) = (std::mem::take(&mut self.worked), std::mem::take(&mut self.stood));
         let mut early = std::mem::replace(&mut self.early, f64::MAX);
@@ -236,9 +247,7 @@ pub(super) fn whole(frame: u64) {
     if frame == 0 {
         return;
     }
-    if let Some(b) = lead().batches.back_mut() {
-        b.ends = Some(frame);
-    }
+    lead().whole(frame);
 }
 
 /// The mode was switched on or off: what is known is of another time.
@@ -390,5 +399,83 @@ mod tests {
         // A card that is the slower one by far: the tick begins late.
         let (each, lead) = runs([2.0, 3.0, 4.0], [10.0, 20.0, 10.0], 400);
         assert!((40.0..41.5).contains(&each) && lead < 5.0, "{each} {lead}");
+    }
+
+    #[test]
+    fn a_frame_the_card_is_through_with_before_it_is_handed_over_counts() {
+        let start = Instant::now();
+        let mut l = Lead::new(8.0);
+        for frame in 1..=3 {
+            let sent = start + frame as u32 * Duration::from_millis(33);
+            l.frames.push_back(Frame { n: frame, began: sent - Duration::from_millis(10), built: None, waited: 0.0 });
+            l.sent(frame, sent);
+            l.done(frame, sent + Duration::from_millis(20));
+            l.whole(frame);
+            assert_eq!((l.last.unwrap().0, l.frames.len(), l.work.round(), l.took.round()), (frame, 0, 20.0, 30.0));
+        }
+        // Nothing was given to the card since: nothing is counted.
+        l.whole(4);
+        assert_eq!(l.last.unwrap().0, 3);
+    }
+
+    /// Frames built in 14 ms and drawn in 17, whose lists the card has 24 ms with; 11 ms after the last ones the frame is handed over with pictures of ours,
+    /// which take the card 6 more. The tick of one frame stands for `stop` milliseconds. How far apart frames are a while after it, and the longest wait.
+    fn after_a_stop(stop: f64) -> (f64, f64) {
+        let start = Instant::now();
+        let at = |ms: f64| start + Duration::from_secs_f64(ms / 1000.0);
+        let mut l = Lead::new(8.0);
+        // What happens when: lists are given (0), the card is through with them (1), a frame is handed over (2).
+        let mut to_come: Vec<(f64, u8, u64)> = Vec::new();
+        let (mut tick, mut card, mut n, mut handed, mut before, mut from, mut longest) = (0.0f64, 0.0f64, 0, 0.0f64, 0.0f64, 0.0, 0.0f64);
+        for frame in 1..=400u64 {
+            let began = tick;
+            loop {
+                to_come.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                let gone = to_come.partition_point(|e| e.0 <= tick);
+                for (t, what, n) in to_come.drain(..gone) {
+                    match what {
+                        0 => l.sent(n, at(t)),
+                        1 => l.done(n, at(t)),
+                        _ => l.whole(n),
+                    }
+                }
+                let left = ms(l.even(frame, at(tick)));
+                if left < 0.3 || tick - began > ms(MOST) {
+                    break;
+                }
+                tick += left.min(2.0);
+            }
+            // (Frames are never as long as one another.)
+            let uneven = |by: u64| [0.0, 2.6, 0.9, 1.7, 3.0, 0.4, 2.1][(frame * by % 7) as usize];
+            let built = tick + 14.0 + uneven(1) + if frame == 100 { stop } else { 0.0 };
+            l.frames.push_back(Frame { n: frame, began: at(tick), built: None, waited: (handed - built).max(0.0) });
+            let draws = built.max(handed);
+            let mut last = draws;
+            for (after, work) in [(0.0, 7.0), (4.5, 7.0), (9.0, 6.0), (17.0, 4.0)] {
+                n += 1;
+                last = draws + after;
+                card = card.max(last) + work;
+                to_come.extend([(last, 0, n), (card, 1, n)]);
+            }
+            if frame > 200 {
+                longest = longest.max(tick - began);
+            }
+            (before, handed) = (handed, last + 11.0 + uneven(3));
+            to_come.push((handed, 2, frame));
+            card = card.max(handed) + 6.0;
+            // (No more than one built frame waits for the thread that draws.)
+            tick = built.max(before);
+            if frame == 200 {
+                from = handed;
+            }
+        }
+        ((handed - from) / 200.0, longest)
+    }
+
+    #[test]
+    fn ticks_do_not_come_a_frame_late_again_and_again() {
+        let (even, stopped) = (after_a_stop(0.0), after_a_stop(350.0));
+        // (30 ms of the card's each. With frames left uncounted they were 59 and 65 ms apart, and a tick waited for up to 51.)
+        assert!([even, stopped].iter().all(|&(each, wait)| each < 32.0 && wait < 25.0), "{even:?} {stopped:?}");
     }
 }

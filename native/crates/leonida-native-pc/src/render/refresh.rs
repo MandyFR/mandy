@@ -3,8 +3,9 @@
 //!
 //! Frames come out of the card at uneven times, and a screen without a variable rate shows each for as many refreshes as that happens to take. With a
 //! pace each frame of the world stays for the same number of them: the present waits for the refresh its frame is due after. One that is late goes at
-//! once, and it is counted from there. `auto` begins with as many as come closest to 30 frames a second. When more than a quarter of 192 frames were
-//! late, each stays for one more; now and then one fewer is tried, and kept if no more than a sixth is late. From an earlier port's `refreshpace.rs`
+//! once, and it is counted from there. `auto` begins with as many as come closest to 30 frames a second. While nearly all frames would be there a
+//! refresh earlier it goes down by one every 48 of them, until one fewer does not hold. From then on: when more than a quarter of 192 frames were late,
+//! each stays for one more; now and then one fewer is tried, and kept if no more than a sixth is late. From Mandy's `refreshpace.rs`
 //! (GPL-3.0-or-later).
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -33,9 +34,8 @@ pub(crate) fn set_interval(refreshes: Option<u32>) {
 
 /// How many refreshes a present waits for (0: none).
 pub(super) fn interval() -> u32 {
-    static ALWAYS: OnceLock<bool> = OnceLock::new();
     match INTERVAL.load(Relaxed) {
-        0 => u32::from(*ALWAYS.get_or_init(|| super::screen::on("LEONIDA_NATIVE_VSYNC"))),
+        0 => unsaid(),
         n => n,
     }
 }
@@ -78,6 +78,12 @@ impl Stays {
     }
 }
 
+/// The same while the settings say nothing. (The title's own number for it, which waits at its console's screen, is not read here.)
+pub(crate) fn unsaid() -> u32 {
+    static ALWAYS: OnceLock<bool> = OnceLock::new();
+    u32::from(*ALWAYS.get_or_init(|| super::screen::on("LEONIDA_NATIVE_VSYNC")))
+}
+
 /// How even it is to be, and has been.
 #[derive(Debug, Default)]
 struct Count {
@@ -85,33 +91,48 @@ struct Count {
     refreshes: u32,
     frames: u32,
     late: u32,
+    /// So many of them would have been in time with one refresh fewer.
+    spare: u32,
     /// Frames until one fewer may be tried, and how long that is after a try that failed.
     hold: u32,
     again: u32,
     tries: bool,
+    /// No try has failed yet: one fewer is tried as soon as the frames have the time for it. (Only now and then, a fast PC with a screen of 100 Hz stood
+    /// at 33 frames a second for half a minute, and one of 240 Hz took a minute and a half to get to its rate.)
+    quick: bool,
 }
 
 impl Count {
     const SOON: u32 = 384;
     const LATER: u32 = 2048;
     const LATEST: u32 = 16384;
+    /// So many frames say enough of whether one fewer goes.
+    const FEW: u32 = 48;
 
     fn from(refreshes: u32) -> Count {
-        Count { refreshes, hold: Self::LATER / 2, again: Self::LATER, ..Default::default() }
+        Count { refreshes, hold: Self::LATER / 2, again: Self::LATER, quick: true, ..Default::default() }
     }
 
-    /// One more frame. How many refreshes from now on, if that is another number.
-    fn frame(&mut self, late: bool) -> Option<u32> {
+    /// One more frame; `spare`: it would have been in time with one refresh fewer. How many refreshes from now on, if that is another number.
+    fn frame(&mut self, late: bool, spare: bool) -> Option<u32> {
         self.frames += 1;
         self.late += u32::from(late);
+        self.spare += u32::from(spare);
         self.hold = self.hold.saturating_sub(1);
-        let fails = self.tries && (self.frames >= 48 && self.late * 3 > self.frames || self.frames >= 192 && self.late * 6 > self.frames);
+        let fails = self.tries && (self.frames >= Self::FEW && self.late * 3 > self.frames || self.frames >= 192 && self.late * 6 > self.frames);
         let was = self.refreshes;
         if fails {
             self.refreshes += 1;
             self.tries = false;
-            self.again = (self.again * 2).min(Self::LATEST);
-            self.hold = self.again;
+            if std::mem::take(&mut self.quick) {
+                self.hold = Self::LATER / 2;
+            } else {
+                self.again = (self.again * 2).min(Self::LATEST);
+                self.hold = self.again;
+            }
+        } else if self.quick && self.refreshes > 1 && self.frames >= Self::FEW && self.spare * 16 >= self.frames * 15 {
+            self.refreshes -= 1;
+            self.tries = true;
         } else if self.frames >= 192 {
             if self.tries {
                 (self.tries, self.again, self.hold) = (false, Self::LATER, Self::SOON);
@@ -122,12 +143,12 @@ impl Count {
                 self.refreshes -= 1;
                 self.tries = true;
             }
-            (self.frames, self.late) = (0, 0);
+            (self.frames, self.late, self.spare) = (0, 0, 0);
         }
         if self.refreshes == was {
             return None;
         }
-        (self.frames, self.late) = (0, 0);
+        (self.frames, self.late, self.spare) = (0, 0, 0);
         Some(self.refreshes)
     }
 }
@@ -200,7 +221,7 @@ impl Paced {
         self.shown = Some(Instant::now());
         let before = self.count.refreshes;
         if self.wish < 0
-            && let Some(now) = self.count.frame(ready > due + half)
+            && let Some(now) = self.count.frame(ready > due + half, ready + self.refresh <= due + half)
         {
             tracing::info!("pace: each frame stays for {now} refreshes and no longer for {before}: {:.1} a second", 1.0 / (self.refresh.as_secs_f64() * f64::from(now)));
         }
@@ -255,7 +276,16 @@ mod tests {
 
     /// So many frames of which every `nth` is late (0: none): what came of it last.
     fn frames(c: &mut Count, n: u32, nth: u32) -> Option<u32> {
-        (1..=n).filter_map(|i| c.frame(nth > 0 && i % nth == 0)).last()
+        (1..=n).filter_map(|i| c.frame(nth > 0 && i % nth == 0, false)).last()
+    }
+
+    /// Frames that take so many refreshes each, until `n` were shown: how many each stays for then.
+    fn taking(c: &mut Count, n: u32, refreshes: f64) -> u32 {
+        for _ in 0..n {
+            let due = f64::from(c.refreshes) + 0.5;
+            c.frame(refreshes > due, refreshes + 1.0 <= due);
+        }
+        c.refreshes
     }
 
     #[test]
@@ -269,11 +299,35 @@ mod tests {
         assert_eq!(frames(&mut c, 192, 0), None);
         assert!(!c.tries);
         // The next one does not hold: back at once, and longer until the next try.
+        c.quick = false;
         assert_eq!(frames(&mut c, 384, 0), Some(7));
         assert_eq!(frames(&mut c, 48, 2), Some(8));
         assert_eq!((c.hold, c.again), (4096, 4096));
         // A few late frames are no lasting lateness.
         assert_eq!(frames(&mut c, 192, 19), None);
+    }
+
+    #[test]
+    fn frames_with_time_to_spare_get_to_their_rate_within_seconds() {
+        // 100 Hz, from 33 frames a second to 100; 240 Hz, from 30 to 240.
+        for (from, frames) in [(3, 96), (8, 336)] {
+            let mut c = Count::from(from);
+            assert_eq!(taking(&mut c, frames, 0.6), 1);
+            assert_eq!(taking(&mut c, 20_000, 0.6), 1, "and it stays there");
+        }
+        // One that keeps up with every fourth stays with that: nothing is tried that the frames have no time for.
+        let mut c = Count::from(8);
+        assert_eq!(taking(&mut c, 192, 3.8), 4);
+        assert!(c.quick);
+        // The processor is done early and the card is not, which shows only once fewer are tried: back at once, and not again soon.
+        let mut c = Count::from(3);
+        assert_eq!((1..=48).filter_map(|_| c.frame(false, true)).last(), Some(2));
+        assert_eq!((1..=48).filter_map(|_| c.frame(true, false)).last(), Some(3));
+        assert_eq!((c.quick, c.hold, c.again), (false, 1024, 2048));
+        assert_eq!((1..=1000).filter_map(|_| c.frame(false, true)).last(), None);
+        // The frames' own rate held by something else, as by a limit of 30: they have no time to spare, and nothing changes.
+        let mut c = Count::from(3);
+        assert_eq!(taking(&mut c, 900, 3.33), 3);
     }
 
     #[test]

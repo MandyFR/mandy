@@ -172,7 +172,16 @@ unsafe fn install_aims(base: usize, of: &AimVignette) -> Result<(), String> {
 
 /// Where darker corners lie, how they run out, their colour, and how much there is of them: at nought the engine's programs leave them out.
 type Corners = [f32; 16];
+const RED: usize = 4;
 const HOW_MUCH: usize = 7;
+/// The engine's own corners are black. Coloured ones tell the player something, as when he is knocked out: those stay.
+const COLOURED: f32 = 0.1;
+
+fn coloured(corners: &Corners) -> bool {
+    let colour = &corners[RED..RED + 3];
+    colour.iter().fold(0.0f32, |most, c| most.max(*c)) - colour.iter().fold(f32::INFINITY, |least, c| least.min(*c)) > COLOURED
+}
+
 /// The engine has two of them. This is what it knows of the one that is always there; the other is for the game's effects.
 const ALWAYS: usize = 0x765_9A80;
 
@@ -181,7 +190,7 @@ extern "system" fn corners(which: usize, out: *mut Corners, settings: usize) {
     unsafe {
         let engine: extern "system" fn(usize, *mut Corners, usize) = std::mem::transmute(ENGINES_CORNERS.load(Acquire));
         engine(which, out, settings);
-        if left_out(CORNERS) && (which == BASE.load(Relaxed) + ALWAYS || !EFFECTS_CORNERS.load(Relaxed)) {
+        if left_out(CORNERS) && (which == BASE.load(Relaxed) + ALWAYS || !EFFECTS_CORNERS.load(Relaxed)) && !coloured(&*out) {
             (*out)[HOW_MUCH] = 0.0;
         }
     }
@@ -343,6 +352,17 @@ mod tests {
         assert_eq!(ask(ALWAYS + 0x110), [3.0; 16]);
         assert_eq!(without(ScreenEffect::Vignette, || ask(ALWAYS + 0x110))[HOW_MUCH], 0.0);
         keep_effects_corners(true);
+    }
+
+    #[test]
+    fn corners_with_a_colour_stay() {
+        let of = |colour: [f32; 3]| {
+            let mut corners = [3.0; 16];
+            corners[RED..RED + 3].copy_from_slice(&colour);
+            coloured(&corners)
+        };
+        assert!(of([0.8, 0.6, 0.0]) && of([0.5, 0.0, 0.0]));
+        assert!(!of([0.0; 3]) && !of([0.2, 0.2, 0.25]) && !of([1.0; 3]));
     }
 
     #[test]

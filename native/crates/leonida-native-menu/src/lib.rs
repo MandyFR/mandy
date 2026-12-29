@@ -64,8 +64,9 @@ mod usual;
 mod view;
 
 pub use controls::Functions;
-pub use does::{given, has_trainer, lacking, turn_off, variables};
+pub use does::{Asked, given, has_trainer, lacking, pro_runs, turn_off, variables};
 pub use menu::{Act, Menu, Mouse};
+pub use recommend::Measuring;
 pub use picture::{Painted, Painter, shade, trainer_picture};
 
 /// How large the picture is on the screen, where that is known: the menu and the counter take the same room there whatever the picture's own size is.
@@ -90,6 +91,10 @@ pub trait Engine: Send {
     fn fixed(&self, key: &str) -> Option<(String, &'static str)>;
     /// A row of its own by its name and word.
     fn row(&self, key: &str, value: &str) -> bool;
+    /// Why this computer has nothing such a row could change, where another has; none: it can be chosen.
+    fn not_here(&self, _key: &str) -> Option<&'static str> {
+        None
+    }
     fn pad(&self, what: does::Pad, value: &str) -> bool;
     /// All the keys, as `controls.ini` would have them if it said every one.
     fn controls(&self, whole: &str) -> Result<(), String>;
@@ -117,4 +122,10 @@ pub trait Engine: Send {
     fn small_console(&self) -> bool;
     /// The game runs on a Mac, whose screens have a shape of their own.
     fn on_mac(&self) -> bool;
+    /// Whether the settings could be measured in the game now, but for the menu; if so, the frames a second it is held to.
+    fn can_measure(&self) -> Option<Option<f64>> {
+        None
+    }
+    /// Measures them, and says it to [`Menu::measured`].
+    fn measure(&self, _run: Measuring) {}
 }

@@ -5,7 +5,8 @@
 //! copy, in a folder DLSS's is looked for in) takes the picture, its depth and both cameras, and turns it. A turn brings a strip into view that was not
 //! drawn: it shows the picture's edge mirrored, which `shaders/warp_edges.hlsl` lays around it before.
 //!
-//! The interface is no part of the picture and stays where it is, except where the engine draws it into the picture (3840x2160).
+//! The interface is no part of the picture and stays where it is, except where the engine draws it into the picture (3840x2160 with
+//! `LEONIDA_NATIVE_INTERFACE_APART=0`).
 //!
 //! A frame's depth and camera come from [`generate`], as those for generated pictures do. With DLSS making those, the engine's picture is turned before
 //! they are made, about the eye alone, and DLSS is told of the turn by a field of where everything went. From an earlier port's `dlss/framewarp.rs`
@@ -273,9 +274,7 @@ fn stick(right: f32, up: f32, drives: bool) {
     DRIVES.store(drives, Relaxed);
     if !locked() {
         let now = now_ns();
-        let mut pose = pose();
-        let (x, y) = pose.integrate_stick(now, right, up);
-        (pose.consumed.stick_x, pose.consumed.stick_y, pose.consumed.stick_ts) = (x, y, now);
+        pose().read_stick(now, right, up);
     }
 }
 
@@ -539,17 +538,17 @@ impl Warp {
     }
 
     /// The same for a picture Streamline makes others of, about the eye: with what Streamline has to be told of the turn. `window`: the size of its buffers,
-    /// which the picture has to fill.
+    /// which the picture has to fill; none where there is black beside it.
     pub(super) fn before_streamline(
         &mut self,
         device: &ID3D12Device,
         list: &ID3D12GraphicsCommandList7,
         picture: Picture,
         inputs: Option<&Inputs>,
-        window: [u32; 2],
+        window: Option<[u32; 2]>,
         keeps: &mut Keeps,
     ) -> Option<(ID3D12Resource, Field)> {
-        if !wanted() || !tuning().generated || !tuning().field || picture.size != window {
+        if !wanted() || !tuning().generated || !tuning().field || window != Some(picture.size) {
             self.aside();
             return None;
         }

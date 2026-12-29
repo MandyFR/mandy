@@ -2038,6 +2038,22 @@ pub struct BrokenHalves {
     pub named_code: Function,
 }
 
+/// A hit nobody survives, and the part of an object it needs without a look at whether it is there (`apps/leonida`
+/// `missing_part.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct MissingPart {
+    /// `(object, flag, hit)`, no result.
+    pub hit: Function,
+    /// `(what was kept for it)`, no result: work put off, which looks for the part itself and then calls `hit`.
+    pub put_off: Function,
+    /// `(number) -> part`, or null; whole.
+    pub part: Function,
+    /// Asks for a part to be made: `(maker, object, kind, part, 1, 1, 1, 1, 5)`, no result.
+    pub ask: Function,
+    /// The pointer to the maker, as `hit` loads it.
+    pub maker: Loaded,
+}
+
 /// The collection of the scripts' objects as a session ends (`apps/leonida` `script_end.rs`), between the scripts' end
 /// and that of the pools the objects are in.
 #[derive(Debug, Clone, Copy)]
@@ -2328,7 +2344,10 @@ pub struct Hooks {
     /// instruction a stub stands in for.)
     pub way_stored: Option<Function>,
     pub broken_halves: Option<BrokenHalves>,
+    pub missing_part: Option<MissingPart>,
     pub script_end: Option<ScriptEnd>,
+    /// `() -> i32`: the frame rate the title runs for, as the command of the scripts that answers it asks (`apps/leonida` `script_rate.rs`).
+    pub script_rate: Option<CallSite>,
     pub record_sets: Option<RecordSets>,
     pub water_order: Option<WaterOrder>,
     pub occlusion: Option<Occlusion>,
@@ -2915,6 +2934,16 @@ const HOOKS: &[Hooks] = &[Hooks {
         named: CallSite { rva: 0x131_A940, target: 0x6_E840 },
         named_code: Function { rva: 0x6_E840, entry: Code::new(52, 0xb33b_ace0_9aa2_bb8f), rip_relative: &[] },
     }),
+    missing_part: Some(MissingPart {
+        // push r15; push r14; push r12.
+        hit: Function { rva: 0x2B8_31E0, entry: Code::new(6, 0xfe94_e844_7ef0_8eb7), rip_relative: &[] },
+        // push r15; push r14; push rsi.
+        put_off: Function { rva: 0x3BB_31A0, entry: Code::new(5, 0x32e7_a4b4_3d7f_319c), rip_relative: &[] },
+        part: Function { rva: 0x504_9640, entry: Code::new(101, 0x7095_d7ef_7fa0_c13e), rip_relative: &[] },
+        ask: Function { rva: 0x52_A0C0, entry: Code::new(19, 0x6b6b_f828_8b85_4d55), rip_relative: &[] },
+        maker: Loaded { at: 0xAB5_6E30, by: 0x2B8_364F },
+    }),
+    script_rate: Some(CallSite { rva: 0x3E8_7E6E, target: 0x3EA_F5D0 }),
     script_end: Some(ScriptEnd {
         around: Function { rva: 0x29D_FB5A, entry: Code::new(36, 0x6640_fa8f_53d3_b460), rip_relative: &[] },
         once: CallSite { rva: 0x29D_FB69, target: 0x404_6C20 },
@@ -3595,13 +3624,13 @@ const HOOKS: &[Hooks] = &[Hooks {
     no_rays: Some(NoRays {
         // mov edx, ecx; mov rcx, [the scenes]: up to that place.
         asked: Function { rva: 0x4FD_8550, entry: Code::new(7, 0x3099_e630_ecc5_f211), rip_relative: &[] },
+        // Not 0x358_4193, that of the light at a few places (`no_rays.rs`): what reads it reads it all the same.
         calls: &[
             (
                 "the light kept in the world's probes",
                 &[
                     0x0AD_5717, 0x202_FA3F, 0x27F_D0C, 0x357_4686, 0x357_502F, 0x357_5D36, 0x357_995D, 0x357_9CCD,
                     0x357_A9A8, 0x357_AF80, 0x357_B9B2, 0x358_0E33, 0x358_192E, 0x358_20E7, 0x358_2BD0, 0x358_320F,
-                    0x358_4193,
                 ],
             ),
             ("the probes of the picture", &[0x356_7DD6, 0x356_8393, 0x356_B770, 0x356_B8D3, 0x356_C0C4, 0x356_F381]),
@@ -4068,7 +4097,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 313);
+        assert_eq!(all.len(), 318);
         let menu = h.pause_menu.unwrap();
         for at in [menu.row, menu.texts[0], menu.texts[1], menu.picture, menu.focusable, menu.confirm] {
             let first = u64::from_le_bytes(there(at, 8).unwrap().try_into().unwrap());

@@ -15,6 +15,12 @@ const STAGES: [&[u8]; 5] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/rectangles_c4_t2.dxil")),
 ];
 
+/// Another name when one of them is another one.
+pub(super) fn named() -> super::compiled::Name {
+    use super::compiled::{NAMELESS, name};
+    STAGES.iter().fold(NAMELESS, |of, code| name(of, blake3::hash(code).as_bytes()))
+}
+
 /// The stage behind the vertex program with this code.
 pub(super) fn stage(vertex: &[u8]) -> Result<&'static [u8], String> {
     static TAKES: OnceLock<Vec<Vec<Value>>> = OnceLock::new();

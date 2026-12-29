@@ -39,7 +39,8 @@ pub(crate) mod tests {
         // SAFETY: plain creations.
         unsafe {
             match asked() {
-                "1" => D3D12CreateDevice(None, least, &mut device).ok()?,
+                // (A test that was asked to use the card and passes without one says nothing is wrong and has looked at nothing.)
+                "1" => D3D12CreateDevice(None, least, &mut device).expect("LEONIDA_NATIVE_TEST_CARD=1, and the card is missing or was lost by a test before"),
                 "software" => {
                     let soft: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?.EnumWarpAdapter().ok()?;
                     D3D12CreateDevice(&soft, least, &mut device).ok()?;

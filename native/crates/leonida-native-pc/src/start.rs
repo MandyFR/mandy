@@ -14,7 +14,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 
 use crate::system::{self, Game};
-use crate::{engine, panels, player, render, rows, scale, scene, session, settings, title};
+use crate::{benchmark, engine, panels, player, render, rows, scale, scene, session, settings, title};
 
 /// The player's settings for this engine, beside the other one's: that one has its own, and neither writes into the other's.
 const SETTINGS: &str = "native-settings.ini";
@@ -22,6 +22,8 @@ const SETTINGS: &str = "native-settings.ini";
 /// Everything of ours is in place when this comes back: with where the thread goes on, at the engine's own entry point. If the game cannot start, the
 /// process ends here and says why.
 pub fn begin() -> usize {
+    // (Before anybody else is given an address.)
+    render::space::keep_low();
     leonida_native_core::logging::init();
     tracing::info!("the game's PC version, build {}", option_env!("LEONIDA_NATIVE_BUILD_ID").unwrap_or("dev"));
     let why = match std::panic::catch_unwind(set_up) {
@@ -105,7 +107,7 @@ fn variable(name: &str) -> Option<String> {
 fn game(at: &Folders) -> Result<Game, String> {
     // The engine has its settings for two consoles, and asks which of them it is on: the larger one's are the usual, `LEONIDA_NATIVE_CONSOLE=series-s` asks for
     // the smaller one's, which cost less.
-    let small = variable("LEONIDA_NATIVE_CONSOLE").is_some_and(|which| which.trim().eq_ignore_ascii_case("series-s"));
+    let small = variable(CONSOLE).is_some_and(|which| which.trim().eq_ignore_ascii_case("series-s"));
     // Textures are kept as they are once unpacked, up to so many bytes.
     let gigabytes = variable("LEONIDA_NATIVE_DSTORAGE_CACHE_GB").and_then(|text| text.trim().parse::<u64>().ok()).unwrap_or(20);
     Ok(Game {
@@ -167,14 +169,31 @@ fn set_up() -> Result<Option<usize>, String> {
         return Ok(None);
     }
     tracing::info!("the PC: {}", panels::pc());
+    // (Early: its runner waits a minute and a half for the word that it is loaded.)
+    let benchmark = benchmark::load()?;
     at.own = player::begins(&at.data);
     render::begins_again(&places);
     render::streamline::remembers_in(&places.pipelines);
     let image = leonida_native_loader::own_program(own.info, at.game.join(title::PROGRAM)).map_err(said)?;
     let base = image.base();
+    // SAFETY: the program of this build, and nothing of it has run.
+    unsafe { leonida_native_input::mods_are_in(base) };
     // (What the player set in Mandy is what counts, with its defaults for the rest.)
     let [set, style] = mandys(&at.data);
+    // (Whoever starts it without a word has the console the menu's file says, as with the usual engine. All that asks for it reads the variable.)
+    if variable(CONSOLE).is_none() && asked().is_small(&style) {
+        BY_THE_FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(CONSOLE.to_owned());
+        // SAFETY: the program's first thread, before there is another that reads the environment.
+        unsafe { std::env::set_var(CONSOLE, "series-s") };
+    }
     settings::load(at.data.join(SETTINGS), &given(&set, &style), |key| leonida_native_menu::turn_off(&at.data, key));
+    if asked().has_pro(&set, &style) {
+        PRO.store(true, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!("the picture: the PS5 Pro's, for every option left at its default");
+        if let Err(why) = leonida_native_menu::pro_runs(&at.data) {
+            tracing::warn!("the picture: that it was the PS5 Pro's is not written down: {why}");
+        }
+    }
     for (name, value) in leonida_native_menu::variables(&style).into_iter().filter(|(name, _)| variable(name).is_none()) {
         tracing::info!("{name}={value}, as the menu's file has it");
         BY_THE_FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(name.to_owned());
@@ -193,12 +212,15 @@ fn set_up() -> Result<Option<usize>, String> {
         // (Kept for the player who hosts or joins a session; nothing of the game's code is changed before that.)
         panels::session::provide(&image, &is, &sections(&image), &at.data);
         engine::threads::recording_threads(base);
+        // (Before this process has a device: see there.)
+        render::before_the_card(&places);
         render::card()?;
         scale::install(base)?;
         let hooks = leonida_native_game::hooks::hooks(title::BUILD).ok_or("the engine: there is no table for this build")?;
         render::upscaler::install(base, hooks, settings::upscaler_kept())?;
         render::reflex::install(base, hooks);
         leonida_native_sound::install(base, leonida_native_sound::Host::from_env())?;
+        leonida_native_usual::ahead(base);
         engine::install(base)?;
         render::watch_scene_bars(base);
         settings::install(base)?;
@@ -219,8 +241,15 @@ fn set_up() -> Result<Option<usize>, String> {
     system::census::install(&programs)?;
     // SAFETY: as above; all of ours is in place.
     unsafe { leonida_native_usual::mods::begin(base, image.info().size_of_image as usize) };
+    if let Some(benchmark) = &benchmark {
+        // SAFETY: as above.
+        unsafe { benchmark.title_mapped(base, image.info().size_of_image as usize, &at.game.join(title::PROGRAM)) }?;
+    }
+    system::file_reads::look();
     tracing::info!("everything is in place; the game begins");
     leonida_native_core::logging::write_behind();
+    // (Only with `LEONIDA_NATIVE_STACKS`.)
+    leonida_native_loader::dump_stacks_on_schedule();
     // SAFETY: all that the program and its libraries ask for is filled in.
     unsafe { image.enter(libraries, || {}) }.map(Some).map_err(said)
 }
@@ -239,7 +268,23 @@ fn mandys(data: &Path) -> [String; 2] {
 
 /// The same in this engine's words.
 fn given(set: &str, style: &str) -> Vec<(&'static str, &'static str)> {
-    leonida_native_menu::given(set, style, system::window::first_screen().map(|[w, h]| (w, h)), crate::panels::on_mac())
+    leonida_native_menu::given(set, style, system::window::first_screen().map(|[w, h]| (w, h)), crate::panels::on_mac(), asked())
+}
+
+/// The console, as whoever starts this says it (the launcher does at every start): `series-s`, or anything else for the larger one.
+const CONSOLE: &str = "LEONIDA_NATIVE_CONSOLE";
+
+/// What counts more than the player's files: the console, the picture, and options by the usual engine's names for them.
+fn asked() -> leonida_native_menu::Asked {
+    leonida_native_menu::Asked::by(variable)
+}
+
+/// This start has the PS5 Pro's picture.
+static PRO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What the game runs as, for the log's lines: the console, and the picture over it.
+pub(crate) fn runs_as() -> &'static str {
+    if PRO.load(std::sync::atomic::Ordering::Relaxed) { "Xbox Series X with the PS5 Pro's picture" } else { system::model() }
 }
 
 /// The trainer's actions, where the player has it `on` (`trainer` in `settings.ini`): the game's own code is changed for nobody else.
@@ -271,7 +316,7 @@ fn crashes(at: &Folders, base: usize) {
     // (A mission's script that calls on something already gone.)
     let on = leonida_native_loader::answer_gone_objects(base);
     tracing::info!("a script's call on an object that is gone is {}", if on { "answered (LEONIDA_NATIVE_SCRIPT_NULL=0: not)" } else { "left to crash" });
-    // (A mission's script that lets go of what it never had, and a search that finds no model.)
+    // (A mission's script that lets go of what it never had, a search that finds no model, a number no table has.)
     let on = leonida_native_loader::guard_scripts(base);
     tracing::info!("a script's clean-up and a search without their data are {}", if on { "answered (LEONIDA_NATIVE_SCRIPT_NULL=0: not)" } else { "left to crash" });
     // (A frame so long that its jobs find the ones before still at work.)

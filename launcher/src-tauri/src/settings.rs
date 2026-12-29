@@ -525,9 +525,10 @@ mod tests {
         let all = definitions_for(false);
         let native = |key: &str| all.iter().find(|def| def.key == key).unwrap().native.clone();
         assert_eq!(native("trainer").as_deref(), Some(&["off", "on"][..]));
-        assert_eq!(native("ultimate_edition"), None);
+        assert_eq!(native("ultimate_edition").as_deref(), Some(&["off", "on"][..]));
+        assert_eq!(native("memory_warning"), None);
         assert_eq!(native("dlss_rr").as_deref(), Some(&["off", "on"][..]), "under another name there");
-        assert!(native("resolution").is_some_and(|sizes| sizes.contains(&"2560x1440") && !sizes.contains(&"5120x2160")));
+        assert!(native("resolution").is_some_and(|sizes| sizes.contains(&"5120x2160") && !sizes.contains(&"3840x1080")));
         for key in ["upscaler", "frame_generator", NEURAL_RENDERING, "color_cine", "frame_pacer"] {
             let all: Vec<_> = SETTINGS.iter().find(|def| def.key == key).unwrap().choices.iter().map(|choice| choice.text).collect();
             assert_eq!(native(key), Some(all), "{key}");
@@ -544,13 +545,13 @@ mod tests {
         let (pc, mac) = (definitions_for(false), definitions_for(true));
         let of = |all: &[Definition], key: &str| all.iter().find(|def| def.key == key).map(|def| def.choices.clone());
         assert_eq!(pc.len(), SETTINGS.len());
-        for key in ["reflex", "frame_warp", "nvapi_cvv", NEURAL_RENDERING, "neural_skin", "ultimate_edition", "memory_warning"] {
+        for key in ["reflex", "frame_warp", "nvapi_cvv", NEURAL_RENDERING, "neural_skin", "memory_warning"] {
             assert!(of(&pc, key).is_some() && of(&mac, key).is_none(), "{key}");
         }
         assert_eq!(of(&mac, "upscaler").unwrap(), ["off", "dlss"]);
         assert_eq!(of(&mac, "frame_generator").unwrap(), ["dlss", "fsr", "mvfg"]);
         assert_eq!(of(&mac, "dlss_rr"), of(&pc, "dlss_rr"));
-        assert!(!of(&mac, "resolution").unwrap().contains(&"5120x2160"), "not of the native engine's");
+        assert!(!of(&mac, "resolution").unwrap().contains(&"3840x1080"), "not of the native engine's");
         assert!(mac.iter().all(|def| def.native.as_ref() == Some(&def.choices)), "nothing is there that does nothing");
         assert_eq!(parse("upscaler = fsr\nreflex = boost\n").len(), 2);
     }

@@ -10,6 +10,25 @@ fn rays() -> Option<(Gpu, Rays)> {
 }
 
 #[test]
+fn nothing_of_the_engines_can_lie_at_a_structures_number() {
+    let Some((gpu, r)) = rays() else { return };
+    let at = r.structures.va;
+    assert!(at >= ENGINES || (r._numbers.is_some() && Numbers::keep(at + SPAN / 2, 1 << 16).is_none()), "{at:#x}");
+    // Where something lies already another place is found.
+    let mapper = crate::render::mapper::Mapper::new(&gpu.device).unwrap();
+    let mut taken = None;
+    let (field, _numbers) = apart(|| {
+        let field = Field::new(&gpu.device, &mapper, SPAN, false, false)?;
+        if taken.is_none() && field.va < ENGINES {
+            taken = Some((field.va, Numbers::keep(field.va + SPAN / 2, 1 << 16)));
+        }
+        Ok(field)
+    })
+    .unwrap();
+    assert!(taken.is_none_or(|(first, _)| first != field.va));
+}
+
+#[test]
 fn memory_goes_to_who_gives_it_back() {
     let Some((gpu, r)) = rays() else { return };
     let quiet = r.structures.bytes().0;
@@ -29,7 +48,9 @@ fn memory_goes_to_who_gives_it_back() {
     assert_eq!(r.at(stretch), None);
     assert!(r.piece(stretch, 4096) && r.piece(stretch + 8192, 256) && !r.piece(0x7000, 16));
     assert_eq!(r.at(stretch + 8192), Some((256, None)));
+    assert!(r.whereabouts(stretch + 8192 + 128).ends_with("128 bytes into one of 256") && r.whereabouts(stretch + 65536 - 256).contains("dealt out to nobody"));
     assert!(!r.given_back(stretch + 8192, ""), "the engine's books have to hear of it");
+    assert!(r.whereabouts(stretch + 8192).ends_with("given back 0 frames ago"));
     assert_eq!(r.at(stretch + 8192), None);
     assert!(r.piece(stretch + 8192, 512));
     assert!(!r.given_back(stretch, ""), "its first piece");
@@ -44,6 +65,25 @@ fn memory_goes_to_who_gives_it_back() {
     assert_eq!(r.structures.bytes().0, quiet + 1024, "{}", r.line());
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// The engine's cubes and quads take their memory through a function that ends the game if it gets no address.
+#[test]
+fn with_ray_tracing_off_only_who_can_go_on_without_memory_gets_none() {
+    let Some((_gpu, mut r)) = rays() else { return };
+    assert_eq!([r.room_for(1000, true), r.room_for(1000, false), r.room_for(0, true)], [Some(1000), Some(1000), Some(0)]);
+    r.on = false;
+    // A quad as the engine describes it: two triangles.
+    let quad = triangles([NUMBERS_16, FLOATS_3], [6, 4], 0x1000, 0x2000, 12);
+    let of = Inputs { kind: BOTTOM, flags: FAST_TRACE, count: 1, layout: 0, at: std::ptr::from_ref(&quad) as u64 };
+    // SAFETY: descriptions of the test's own.
+    let bytes = unsafe { r.sizes_of(std::ptr::from_ref(&of) as usize) }[0];
+    assert_eq!((bytes, r.room_for(bytes, false)), (0, None), "a piece of the stretch: the engine goes on without");
+    let least = r.room_for(bytes, true).expect("the heap for everything");
+    let at = r.take(least).unwrap();
+    assert!(least > 0 && at != 0 && r.at(at) == Some((least, None)));
+    assert!(r.given_back(at, ""), "the engine's own heap does not hear of it");
+    assert_eq!([r.room_for(1000, true), r.room_for(1000, false)], [Some(1000); 2], "structures of instances have a size");
 }
 
 /// The API's description of a geometry of triangles with the engine's formats in it.
@@ -70,6 +110,10 @@ fn what_is_kept_beside_a_structure_follows_it() {
     assert_eq!((place(b), r.beside(b), r.beside(a), r.at(b)), (more, Some(more.into()), None, Some((4096, Some(Built { small: true, ..is })))));
     // Built, with nothing kept: the list says so, for those who only ask whether there is a structure. Given back, it says there is none.
     assert_eq!((r.built(b, is, 0, false), place(b)), (NOWHERE, UNKEPT));
+    // A structure of instances has its bytes beside it, and is none an instance may name.
+    let top = r.take(4096).unwrap();
+    assert!(r.built(top, is, 100, true) != NOWHERE && r.beside(top).is_some());
+    assert_eq!(place(top), NOWHERE);
     // (Not before the card is through with the frames that name it.)
     r.given_back(b, "");
     for _ in 1..super::super::field::FRAMES {
@@ -136,6 +180,48 @@ fn a_structure_is_as_big_as_what_the_card_takes_for_it() {
     assert!(sum(plain, 1) != sum(moved, 1) && sum(plain, 1) != sum(plain, 5));
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+#[test]
+fn what_is_brought_up_to_date_is_built_fast_on_intels_newer_cards() {
+    use crate::render::card::{Intel, TEST_INTEL};
+    let wanted = |kind, flags| Inputs::new(kind, flags, 1, 0).wanted();
+    let moving = ALLOW_UPDATE | FAST_TRACE | ALLOW_COMPACTION;
+    let as_asked = || {
+        assert_eq!(wanted(BOTTOM, moving), moving);
+        assert_eq!(wanted(BOTTOM, moving | PERFORM_UPDATE), moving);
+    };
+    as_asked();
+    for (card, fast) in [(Intel::First, false), (Intel::Other, true)] {
+        TEST_INTEL.set(Some(card));
+        if fast {
+            assert_eq!(wanted(BOTTOM, moving), ALLOW_UPDATE | FAST_BUILD | ALLOW_COMPACTION);
+            assert_eq!(wanted(BOTTOM, moving | PERFORM_UPDATE), wanted(BOTTOM, moving), "the first build and an update are of one kind");
+        } else {
+            as_asked();
+        }
+        assert_eq!(wanted(BOTTOM, FAST_TRACE), FAST_TRACE, "never updated");
+        assert_eq!(wanted(BOTTOM, ALLOW_UPDATE), ALLOW_UPDATE);
+        assert_eq!([wanted(TOP, FAST_TRACE | ALLOW_UPDATE), wanted(TOP, FAST_BUILD)], [FAST_TRACE | ALLOW_UPDATE, FAST_TRACE], "of instances");
+    }
+    TEST_INTEL.set(None);
+}
+
+#[test]
+fn the_empty_structure_lies_apart_on_intels_cards() {
+    use crate::render::card::{Intel, TEST_INTEL};
+    let Some((_gpu, usual)) = rays() else { return };
+    assert!(usual.holds(usual.nothing) && usual._nothing.is_none());
+    for card in [Intel::First, Intel::Other] {
+        TEST_INTEL.set(Some(card));
+        let made = rays();
+        TEST_INTEL.set(None);
+        let (gpu, r) = made.expect("as before");
+        assert!(r.nothing != 0 && !r.holds(r.nothing) && r._nothing.is_some(), "{card:?}");
+        assert_eq!((r.nothing % ALIGN, r.at(r.nothing), r.beside(r.nothing)), (0, None, None));
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+    }
 }
 
 /// Numbers that look like chance and are the same every time.
@@ -284,4 +370,42 @@ fn a_card_without_rays_has_room_for_what_nobody_builds() {
     }
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+#[test]
+fn a_variable_goes_before_what_the_card_wants() {
+    assert_eq!([Some("1"), Some(" 0 "), Some("x"), None].map(|v| (said(v, true), said(v, false))), [(true, true), (false, false), (true, false), (true, false)]);
+}
+
+/// Says on which thread it was freed; may be held up there.
+struct Told(std::sync::mpsc::Sender<std::thread::ThreadId>, Option<std::sync::mpsc::Receiver<()>>);
+
+impl Drop for Told {
+    fn drop(&mut self) {
+        if let Some(held) = self.1.take() {
+            let _ = held.recv();
+        }
+        let _ = self.0.send(std::thread::current().id());
+    }
+}
+
+/// A frame's end hands buffers over and goes on, even while another is being freed; what the queue has no room for is freed at once, and nothing is left
+/// when it is all over.
+#[test]
+fn buffers_of_builds_are_freed_beside_the_frame() {
+    let (say, freed) = std::sync::mpsc::channel();
+    let (go, held) = std::sync::mpsc::channel();
+    let me = std::thread::current().id();
+    let drops = Drops::new(true);
+    drops.release(vec![Told(say.clone(), Some(held))]);
+    // (The first may still lie in the queue.)
+    for _ in 0..DROPS_WAITING + 2 {
+        drops.release(vec![Told(say.clone(), None)]);
+    }
+    let here = freed.try_iter().inspect(|by| assert_eq!(*by, me)).count();
+    assert!((2..=3).contains(&here), "{here}");
+    go.send(()).unwrap();
+    drop(drops);
+    let there = freed.try_iter().inspect(|by| assert_ne!(*by, me)).count();
+    assert_eq!(here + there, DROPS_WAITING + 3);
 }

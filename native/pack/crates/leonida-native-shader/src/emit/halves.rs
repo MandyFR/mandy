@@ -176,6 +176,21 @@ impl<'a> Lower<'a> {
         halves
     }
 
+    /// Whether the program also reads or writes by its format the table's view `src` is
+    /// ([`Self::table_place`]): then the title made that view a typed one.
+    pub(super) fn reached_by_format(&self, src: &Source) -> bool {
+        let Some(place) = self.table_place(src) else {
+            return false;
+        };
+        self.x.res.descriptors.iter().filter(|d| d.role != Role::Sampler).any(|d| {
+            let inst = self.x.p.blocks.get(d.site.0).and_then(|b| b.insts.get(d.site.1));
+            let by_format = inst.is_some_and(|i| {
+                i.name().starts_with("buffer_load_format") || i.name().starts_with("buffer_store_format")
+            });
+            by_format && d.source.leaves().into_iter().any(|leaf| self.table_place(leaf) == Some(place))
+        })
+    }
+
     /// The place `src`, read by `inst`, moves halves through, if it is one
     /// of [`Self::places_read_as_halves`] and `inst` moves halves.
     pub(super) fn half_place(&self, src: &Source, inst: &Inst) -> Option<(u8, u32)> {

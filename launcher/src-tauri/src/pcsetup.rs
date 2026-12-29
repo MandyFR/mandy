@@ -18,6 +18,7 @@ use serde::Serialize;
 
 use crate::{
     config::Config,
+    moves::Moves,
     page_file::{self, Short, Why},
     process::command,
     rebar,
@@ -594,6 +595,68 @@ fn check_rebar(state: Option<rebar::State>) -> Option<Check> {
     })
 }
 
+/// The microcode in which Intel corrected the instability of its desktop processors of the 13th and 14th generation; a
+/// lower one asks them for too high a voltage.
+const MICROCODE_CORRECTED: u32 = 0x12B;
+
+/// Whether `cpu` is one of the 24 models Intel lists as concerned, by Windows' name for it. Laptops' (HX, H) and the
+/// smaller ones (T, i5-13600) are not.
+fn unstable_intel(cpu: &str) -> bool {
+    const MODELS: [(&str, &[&str]); 3] =
+        [("i9", &["900", "900F", "900K", "900KF", "900KS"]), ("i7", &["700", "700F", "700K", "700KF", "790F"]), ("i5", &["600K", "600KF"])];
+    cpu.contains("Intel")
+        && cpu.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').filter_map(|word| word.split_once('-')).any(|(family, model)| {
+            let rest = model.strip_prefix("13").or_else(|| model.strip_prefix("14"));
+            MODELS.iter().any(|(of, models)| *of == family && rest.is_some_and(|rest| models.contains(&rest)))
+        })
+}
+
+/// The number in Windows' "Update Revision" as `reg query` prints it: four bytes, or eight with the number in the last
+/// four, the lowest first.
+fn microcode_of(data: &str) -> Option<u32> {
+    let data = data.trim();
+    if !data.is_ascii() || !matches!(data.len(), 8 | 16) {
+        return None;
+    }
+    u32::from_str_radix(&data[data.len() - 8..], 16).ok().map(u32::swap_bytes)
+}
+
+/// Told, once it is sure: a processor that fails by itself looks like a fault of the game. Nothing is changed from here, and
+/// no row where the microcode is the corrected one or could not be read.
+fn check_microcode(cpu: Option<&str>, microcode: Option<u32>) -> Option<Check> {
+    let now = microcode.filter(|n| (1..MICROCODE_CORRECTED).contains(n))?;
+    cpu.filter(|cpu| unstable_intel(cpu))?;
+    let version = |n: u32| [("version", format!("0x{n:X}"))];
+    Some(
+        Check::new(
+            "microcode",
+            "Processor microcode (Intel)",
+            Status::Info,
+            "This processor is one of Intel's 13th and 14th generation that can become unstable until it is corrected, and a game that closes by itself is a usual sign. The correction is in a BIOS update of the motherboard's or PC's maker.",
+        )
+        .facts(Some(fact("Microcode {version}", version(now))), fact("{version} or newer", version(MICROCODE_CORRECTED))),
+    )
+}
+
+/// Whether Windows was started with `useplatformtick` (`bcdedit`), by its "SystemStartOptions".
+fn platform_tick(options: &str) -> bool {
+    options.split_whitespace().any(|o| o.trim_start_matches('/').split('=').next().is_some_and(|name| name.eq_ignore_ascii_case("USEPLATFORMTICK")))
+}
+
+/// Told where it is so: a wait of 1 ms took a player's PC 7.4 ms with it, and a quarter of the sound was missing. Nothing is changed from here.
+fn check_platform_tick(options: Option<&str>) -> Option<Check> {
+    options.filter(|options| platform_tick(options))?;
+    Some(
+        Check::new(
+            "platform_tick",
+            "Windows timers",
+            Status::Warn,
+            "Windows was told to run its timers from a slow clock (useplatformtick, a \"tweak\" some guides give). They can fire several milliseconds late then: the sound may have gaps, and frames may come unevenly. To undo it, open the Command Prompt as administrator, run bcdedit /deletevalue useplatformtick and restart Windows.",
+        )
+        .facts(Some(fact("On", [])), fact("Off", [])),
+    )
+}
+
 /// The game folder against the package's manifest (diagnostics.rs): every file there with its size, one stat each,
 /// the check PLAY makes before it starts. The full SHA-256 check is the button under the table.
 fn check_game_files(game_dir: &Path, advanced: &str) -> Check {
@@ -1040,6 +1103,9 @@ pub fn run_checks(config: &Config, root: &Path, _base: &Path, console: &str, tex
     checks.extend(check_overlays(&procs));
     checks.push(memory_for(&facts, config, free_gb));
     checks.extend(check_memory_channels(crate::memory::detect()));
+    let processor = |name| reg_value(r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0", name);
+    checks.extend(check_microcode(processor("ProcessorNameString").as_deref(), processor("Update Revision").as_deref().and_then(microcode_of)));
+    checks.extend(check_platform_tick(reg_value(r"HKLM\SYSTEM\CurrentControlSet\Control", "SystemStartOptions").as_deref()));
     checks
 }
 
@@ -2111,10 +2177,23 @@ fn saves_of(source: &Path) -> PathBuf {
     }
 }
 
+/// Puts `new` in the place of `to`, which goes to `kept` first where there is one: both, or neither ([`Moves`]).
+fn swap(new: &Path, to: &Path, kept: Option<&Path>) -> std::result::Result<(), Refusal> {
+    let mut moves = Moves::default();
+    let done = kept.map_or(Ok(()), |kept| moves.put(to, kept)).and_then(|()| moves.put(new, to));
+    if let Err(error) = done {
+        return Err(match (moves.undo(), kept) {
+            (Err(_), Some(kept)) => Refusal::SetAside(kept.to_owned()),
+            _ => Refusal::renaming(&error),
+        });
+    }
+    moves.finish();
+    Ok(())
+}
+
 /// Puts the save the game set aside in `aside` back among Mandy's in `data_dir`: that one alone. The one it replaces is set
 /// aside in its turn, and the folder it came from stays: nothing is ever deleted.
 fn put_back(aside: &Path, data_dir: &Path) -> std::result::Result<Imported, Refusal> {
-    use crate::settings::rename_patiently;
     let save = set_aside_save(aside).ok_or_else(|| Refusal::NoStory(aside.to_owned()))?;
     let title = data_dir.join(TITLE);
     let home = title.join("saves").join(USER).join(CONFIGURATION);
@@ -2131,28 +2210,19 @@ fn put_back(aside: &Path, data_dir: &Path) -> std::result::Result<Imported, Refu
         fs::create_dir_all(&folder).map_err(failed)?;
         let free = (0..=u16::MAX).map(|n| folder.join(format!("{}.{n}", save.name))).find(|dir| !dir.exists());
         let free = free.ok_or_else(|| Refusal::NotCopied(folder.display().to_string()))?;
-        rename_patiently(&to, &free).map_err(|error| Refusal::renaming(&error))?;
         kept = Some(free);
     }
-    if let Err(error) = rename_patiently(&copy, &to) {
-        if let Some(before) = kept
-            && rename_patiently(&before, &to).is_err()
-        {
-            return Err(Refusal::SetAside(before));
-        }
-        return Err(Refusal::renaming(&error));
-    }
+    swap(&copy, &to, kept.as_deref())?;
     let listed = kept.as_deref().is_some_and(|dir| set_aside_save(dir).is_some());
     Ok(Imported { kept, listed, one: true })
 }
 
 /// Copies the saves of `source` (a saves folder or a data folder) into Mandy's `data_dir`, and keeps Mandy's own in a
 /// `saves-backup-<time>` beside them. The copy is made whole first: one that fails (a full disk, a file held open)
-/// leaves Mandy's saves as they are, and a folder that another program holds is waited for
-/// ([`crate::settings::rename_patiently`]). Nothing is ever deleted, at the source or in Mandy's folder. A single save the
+/// leaves Mandy's saves as they are, and a folder that another program holds is waited for, then emptied one file after the
+/// other ([`Moves`]). Nothing is ever deleted, at the source or in Mandy's folder. A single save the
 /// game set aside goes back alone ([`put_back`]).
 pub fn import_saves(source: &Path, data_dir: &Path) -> std::result::Result<Imported, Refusal> {
-    use crate::settings::rename_patiently;
     if source.parent().and_then(Path::file_name).is_some_and(|name| name.eq_ignore_ascii_case(ASIDE)) {
         return put_back(source, data_dir);
     }
@@ -2184,17 +2254,9 @@ pub fn import_saves(source: &Path, data_dir: &Path) -> std::result::Result<Impor
             backup = title.join(format!("{BACKUP_PREFIX}{stamp}-{n}"));
             n += 1;
         }
-        rename_patiently(&to, &backup).map_err(|error| Refusal::renaming(&error))?;
         kept = Some(backup);
     }
-    if let Err(error) = rename_patiently(&copy, &to) {
-        if let Some(backup) = kept
-            && rename_patiently(&backup, &to).is_err()
-        {
-            return Err(Refusal::SetAside(backup));
-        }
-        return Err(Refusal::renaming(&error));
-    }
+    swap(&copy, &to, kept.as_deref())?;
     let listed = kept.as_ref().is_some_and(|dir| story_slots(dir).0 > 0);
     Ok(Imported { kept, listed, one: false })
 }
@@ -2379,6 +2441,49 @@ mod tests {
             let row = row(state);
             assert!(row.status == Status::Info && row.fix.is_none() && row.detail.starts_with(says), "{row:?}");
         }
+    }
+
+    /// The 24 models and no other, with an old microcode that was read; told, never as something to fix from here.
+    #[test]
+    fn an_intel_processor_with_the_faulty_microcode_is_told_and_no_other() {
+        let mut listed = 0;
+        for (family, models) in [("i9", &["900", "900F", "900K", "900KF", "900KS"][..]), ("i7", &["700", "700F", "700K", "700KF", "790F"]), ("i5", &["600K", "600KF"])] {
+            for (model, name) in models.iter().flat_map(|m| [(m, "13th Gen Intel(R) Core(TM) %-13"), (m, "Intel(R) Core(TM) %-14")]) {
+                let cpu = format!("{}{model}", name.replace('%', family));
+                let row = check_microcode(Some(&cpu), Some(0x129)).unwrap_or_else(|| panic!("{cpu}"));
+                assert!(row.status == Status::Info && row.fix.is_none(), "{row:?}");
+                assert_eq!((row.measured.unwrap().vars["version"].as_str(), row.expected.unwrap().vars["version"].as_str()), ("0x129", "0x12B"));
+                assert!([None, Some(0), Some(0x12B), Some(0x12F)].into_iter().all(|now| check_microcode(Some(&cpu), now).is_none()), "{cpu}");
+                listed += 1;
+            }
+        }
+        assert_eq!(listed, 24);
+        assert!(check_microcode(Some("13th Gen Intel(R) Core(TM) i9-13900K @ 3.00GHz"), Some(0x11D)).is_some());
+        for cpu in [
+            "13th Gen Intel(R) Core(TM) i9-13980HX", "Intel(R) Core(TM) i9-14900HX", "13th Gen Intel(R) Core(TM) i9-13900T", "13th Gen Intel(R) Core(TM) i7-13700H",
+            "13th Gen Intel(R) Core(TM) i5-13600", "13th Gen Intel(R) Core(TM) i5-13400F", "12th Gen Intel(R) Core(TM) i9-12900K", "Intel(R) Core(TM) Ultra 9 285K",
+            "AMD Ryzen 9 7950X 16-Core Processor", "",
+        ] {
+            assert!(check_microcode(Some(cpu), Some(0x11D)).is_none(), "{cpu}");
+        }
+        assert!(check_microcode(None, Some(0x11D)).is_none());
+        let line = "    Update Revision    REG_BINARY    000000002B010000";
+        assert_eq!(parse_reg_value(line, "Update Revision").as_deref().and_then(microcode_of), Some(0x12B));
+        assert_eq!(["1D010000", "", "2B01", "zz010000"].map(microcode_of), [Some(0x11D), None, None, None]);
+    }
+
+    #[test]
+    fn timers_from_the_slow_clock_are_told_and_nothing_else_is() {
+        for options in [" NOEXECUTE=OPTIN  FVEBOOT=2670592  NOVGA  USEPLATFORMTICK", "useplatformtick novga", "/USEPLATFORMTICK", "USEPLATFORMTICK=YES"] {
+            let row = check_platform_tick(Some(options)).unwrap_or_else(|| panic!("{options}"));
+            assert!(row.status == Status::Warn && row.fix.is_none(), "{row:?}");
+        }
+        for options in ["", " NOEXECUTE=OPTIN  FVEBOOT=2670592  NOVGA", "USEPLATFORMCLOCK", "NOUSEPLATFORMTICK"] {
+            assert!(check_platform_tick(Some(options)).is_none(), "{options}");
+        }
+        assert!(check_platform_tick(None).is_none());
+        let line = "    SystemStartOptions    REG_SZ     NOEXECUTE=OPTIN  NOVGA  USEPLATFORMTICK";
+        assert!(parse_reg_value(line, "SystemStartOptions").is_some_and(|options| platform_tick(&options)));
     }
 
     #[test]
@@ -2957,6 +3062,36 @@ mod tests {
         assert_eq!(current_save(&mandy).slots, 2);
     }
 
+    /// As with a window of the Explorer on them: the folders keep their names, what is in them changes.
+    #[cfg(windows)]
+    #[test]
+    fn saves_are_imported_into_folders_that_somebody_keeps_open() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FOLDERS_TOO: u32 = 0x0200_0000; // FILE_FLAG_BACKUP_SEMANTICS
+        let temp = tempfile::tempdir().unwrap();
+        let mandy = temp.path().join("mandy");
+        slot(&saves_in(&mandy), "0002", 1_700_000_900);
+        let before = everything_in(&saves_in(&mandy));
+        let other = temp.path().join("other");
+        slot(&saves_in(&other), "0001", 1_600_000_000);
+        let keep = |path: PathBuf| fs::File::options().read(true).custom_flags(FOLDERS_TOO).share_mode(3).open(path).unwrap();
+        let home = saves_in(&mandy).join(USER).join(CONFIGURATION);
+        let held = [keep(saves_in(&mandy)), keep(home.clone())];
+        let done = import_saves(&other, &mandy).unwrap();
+        assert!(home.join("SARC0001~x").is_dir() && !home.join("SARC0002~x").exists());
+        assert_eq!(everything_in(&done.kept.unwrap()), before, "the ones before are whole in their backup");
+        // With a file of them in use besides, everything goes back.
+        let before = everything_in(&mandy);
+        let file = home.join("SARC0001~x").join("v1").join("0");
+        let in_use = fs::File::options().read(true).share_mode(3).open(file).unwrap();
+        slot(&saves_in(&other), "0003", 1_600_000_000);
+        assert_eq!(import_saves(&other, &mandy).unwrap_err(), Refusal::Held);
+        assert_eq!(everything_in(&mandy), before);
+        drop((held, in_use));
+        import_saves(&other, &mandy).unwrap();
+        assert_eq!(current_save(&mandy).slots, 2);
+    }
+
     /// An antivirus looks at Mandy's saves as they are to be set aside: they are waited for. One that never lets go of them
     /// leaves them as they were, with nothing half made beside them.
     #[cfg(windows)]
@@ -2968,10 +3103,10 @@ mod tests {
         slot(&saves_in(&mandy), "0002", 1_700_000_900);
         let other = temp.path().join("other");
         slot(&saves_in(&other), "0001", 1_600_000_000);
-        // As an antivirus opens a file: everybody else may read, write and delete it.
+        // (Nobody may move the file meanwhile. One that others may delete goes with the rest.)
         let look = || {
             let file = saves_in(&mandy).join(USER).join(CONFIGURATION).join("SARC0002~x").join("v1").join("0");
-            fs::File::options().read(true).share_mode(7).open(file).unwrap()
+            fs::File::options().read(true).share_mode(3).open(file).unwrap()
         };
         let before = everything_in(&mandy);
         let hold = look();

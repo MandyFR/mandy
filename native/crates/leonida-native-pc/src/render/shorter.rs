@@ -1,0 +1,214 @@
+//! Programs of the game in a shorter form that draws the same picture (origin: NOTICE.md).
+//!
+//! The pack has the translation of each of the game's programs. For those in `shorter/list.rs` there is a source in `shaders/shorter` that comes to
+//! the same values with less work, and it runs in the translation's place. It reads by register, so all depends on the registers meaning what they
+//! meant when it was written. Three things have to hold, or the pack's own runs ([`Shorter::fits`]):
+//! * the binding data the pack has for the program is, byte for byte, what the source was written against (its BLAKE3 is in the list);
+//! * both declare the same signatures: what a mesh program hands on is what the pixel program behind it takes;
+//! * it declares nothing to bind, and asks nothing of the card, that the pack's own does not.
+//!
+//! A pack of another kind of card, one made by another version, or a program of ours in the pack therefore keeps what it has. A driver that refuses
+//! one gets the pack's ([`super::pack::Pack::own`]).
+//!
+//! On with NVIDIA's cards, where water, fog and the lights of the night were compared in the game (RTX 4060: the same pictures, no gain above the noise).
+//! With other cards they are off until they were looked at there. `LEONIDA_NATIVE_SHORTER=0` turns them off, `=1` on, `=<hash>[,...]` all but those named.
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+use super::desc::Stage;
+use super::renewed::{declared, part};
+
+const NVIDIA: u32 = 0x10de;
+
+struct Shorter {
+    hash: u64,
+    stage: Stage,
+    /// The first eight bytes of the BLAKE3 of the binding data, as they are read.
+    binds: u64,
+    /// It counts on waves of 32, or on how these cards round.
+    nvidia: bool,
+    code: &'static [u8],
+}
+
+macro_rules! shorter {
+    ($(($hash:literal, $stage:ident, $binds:literal, $nvidia:literal, $name:literal, $profile:literal, $source:literal, [$($more:literal),*])),* $(,)?) => {
+        &[$(Shorter { hash: $hash, stage: Stage::$stage, binds: $binds, nvidia: $nvidia, code: include_bytes!(concat!(env!("OUT_DIR"), "/shorter-", $name, ".dxil")) }),*]
+    };
+}
+
+static ALL: &[Shorter] = include!("shorter/list.rs");
+
+/// The renderer's card is NVIDIA's.
+static ON_NVIDIA: AtomicBool = AtomicBool::new(false);
+
+/// Says whose card the renderer draws with, before the first program is asked for.
+pub(super) fn drawn_with(vendor: u32) {
+    ON_NVIDIA.store(vendor == NVIDIA, Relaxed);
+}
+
+/// Which are not to run.
+#[derive(Debug, PartialEq, Eq)]
+enum Off {
+    None,
+    All,
+    Some(Vec<u64>),
+}
+
+impl Off {
+    /// `nvidia`: what it is where nothing is said.
+    fn read(value: Option<&str>, nvidia: bool) -> Self {
+        match value.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Self::None,
+            "" if nvidia => Self::None,
+            "" | "0" | "off" | "false" | "no" => Self::All,
+            named => Self::Some(named.split(',').filter_map(|n| u64::from_str_radix(n.trim().trim_start_matches("0x"), 16).ok()).collect()),
+        }
+    }
+
+    fn has(&self, hash: u64) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Some(named) => named.contains(&hash),
+        }
+    }
+}
+
+fn off() -> &'static Off {
+    static OFF: OnceLock<Off> = OnceLock::new();
+    OFF.get_or_init(|| {
+        let off = Off::read(std::env::var("LEONIDA_NATIVE_SHORTER").ok().as_deref(), ON_NVIDIA.load(Relaxed));
+        if off != Off::All {
+            tracing::info!(but = ?off, "PC renderer: programs of the game in a shorter form (LEONIDA_NATIVE_SHORTER)");
+        }
+        off
+    })
+}
+
+/// A program's signature: stream, name, index, meaning, type, register, components, precision of each entry.
+type Signature = Vec<(u32, Vec<u8>, [u32; 6])>;
+
+pub(super) fn signature(code: &[u8], name: &[u8; 4]) -> Option<Signature> {
+    let Some(part) = part(code, name) else { return Some(Vec::new()) };
+    let word = |at: usize| Some(u32::from_le_bytes(part.get(at..at.checked_add(4)?)?.try_into().ok()?));
+    let mut out = (0..word(0)? as usize)
+        .map(|n| {
+            let at = |field: usize| word(8 + 32 * n + 4 * field);
+            let text = part.get(at(1)? as usize..)?;
+            let text = text.split(|&b| b == 0).next()?.to_ascii_uppercase();
+            // (Of the components those it has, not which of them are read: a shorter program may leave one out.)
+            Some((at(0)?, text, [at(2)?, at(3)?, at(4)?, at(5)?, at(6)? & 0xff, at(7)?]))
+        })
+        .collect::<Option<Signature>>()?;
+    out.sort_unstable();
+    Some(out)
+}
+
+/// What a program asks of a card (`D3D_SHADER_REQUIRES_...`).
+fn asks(code: &[u8]) -> u64 {
+    part(code, b"SFI0").and_then(|p| p.first_chunk()).map_or(0, |b| u64::from_le_bytes(*b))
+}
+
+impl Shorter {
+    /// Whether it may run in the place of `code`, which binds what `bindings` says.
+    fn fits(&self, bindings: &[u8], code: &[u8]) -> bool {
+        blake3::hash(bindings).as_bytes()[..8] == self.binds.to_be_bytes()
+            && asks(self.code) & !asks(code) == 0
+            && [b"ISG1", b"OSG1", b"PSG1"].iter().all(|name| signature(self.code, name).is_some_and(|own| Some(own) == signature(code, name)))
+            && declared(code).zip(declared(self.code)).is_some_and(|(there, own)| own.iter().all(|d| there.contains(d)))
+    }
+}
+
+/// The shorter code of program `hash`, of which a pack has `code` and `bindings`.
+pub(super) fn of(hash: u64, stage: Stage, bindings: &[u8], code: &[u8]) -> Option<&'static [u8]> {
+    on(ON_NVIDIA.load(Relaxed), off(), hash, stage, bindings, code)
+}
+
+/// Another name when others of these run: a preparation from before has their pipelines with other programs ([`super::prepare`]).
+pub(super) fn named() -> super::compiled::Name {
+    named_by(ON_NVIDIA.load(Relaxed), off(), ALL)
+}
+
+fn named_by(nvidia: bool, off: &Off, all: &[Shorter]) -> super::compiled::Name {
+    use super::compiled::{NAMELESS, name};
+    let run = all.iter().filter(|s| (nvidia || !s.nvidia) && !off.has(s.hash));
+    run.fold(NAMELESS, |of, s| name(name(of, &s.hash.to_le_bytes()), blake3::hash(s.code).as_bytes()))
+}
+
+fn on(nvidia: bool, off: &Off, hash: u64, stage: Stage, bindings: &[u8], code: &[u8]) -> Option<&'static [u8]> {
+    let one = ALL.iter().find(|s| s.hash == hash && s.stage == stage && (nvidia || !s.nvidia))?;
+    (!off.has(hash) && one.fits(bindings, code)).then_some(one.code)
+}
+
+#[cfg(test)]
+mod alike;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_is_there_once_and_whole() {
+        for (n, s) in ALL.iter().enumerate() {
+            assert!(s.code.starts_with(b"DXBC") && u32::from_le_bytes(s.code[24..28].try_into().unwrap()) as usize == s.code.len(), "{:016x}", s.hash);
+            assert!(ALL[..n].iter().all(|o| (o.hash, o.stage) != (s.hash, s.stage)), "{:016x} twice", s.hash);
+            assert!(declared(s.code).is_some_and(|d| !d.is_empty()), "{:016x}", s.hash);
+        }
+    }
+
+    /// One stands in for a program that binds and hands on the same, on its own cards, unless it is off.
+    #[test]
+    fn it_takes_the_place_of_what_binds_the_same_alone() {
+        let bindings = b"what it was written against";
+        let of = |s: &Shorter| Shorter { binds: u64::from_be_bytes(blake3::hash(bindings).as_bytes()[..8].try_into().unwrap()), ..*s };
+        for s in ALL {
+            let s = of(s);
+            assert!(s.fits(bindings, s.code), "{:016x}", s.hash);
+            assert!(!s.fits(&bindings[1..], s.code), "{:016x} with other binding data", s.hash);
+        }
+        // Another program's code: another interface.
+        let (mesh, pixel) = (ALL.iter().find(|s| s.stage == Stage::Mesh).unwrap(), ALL.iter().find(|s| s.stage == Stage::Pixel).unwrap());
+        assert!(!of(mesh).fits(bindings, pixel.code) && !of(pixel).fits(bindings, mesh.code));
+        // Of a program whose binding data is not known, nothing runs in its place, whatever the card.
+        for s in ALL {
+            assert!([false, true].iter().all(|&nvidia| on(nvidia, &Off::None, s.hash, s.stage, bindings, s.code).is_none()), "{:016x}", s.hash);
+        }
+    }
+
+    /// A preparation counts for the programs it was made with.
+    #[test]
+    fn others_have_another_name() {
+        let all = named_by(true, &Off::None, ALL);
+        assert_eq!(all, named_by(true, &Off::None, ALL));
+        let other = [named_by(true, &Off::All, ALL), named_by(false, &Off::None, ALL), named_by(true, &Off::Some(vec![ALL[0].hash]), ALL), named_by(true, &Off::None, &ALL[1..])];
+        assert!(other.iter().all(|o| *o != all));
+    }
+
+    #[test]
+    fn the_switch_takes_words_and_programs() {
+        for nvidia in [false, true] {
+            assert_eq!([Some("1"), Some(" ON ")].map(|v| Off::read(v, nvidia)), [Off::None, Off::None]);
+            assert_eq!([Some("0"), Some("off")].map(|v| Off::read(v, nvidia)), [Off::All, Off::All]);
+        }
+        // Where nothing is said it goes by the card.
+        assert_eq!([None, Some("")].map(|v| Off::read(v, true)), [Off::None, Off::None]);
+        assert_eq!([None, Some("")].map(|v| Off::read(v, false)), [Off::All, Off::All]);
+        let named = Off::read(Some("5c6224a6bc3a4066, 0x9e67b86ced357358"), false);
+        assert!(named.has(0x5c62_24a6_bc3a_4066) && named.has(0x9e67_b86c_ed35_7358) && !named.has(1));
+    }
+
+    /// With a real pack (`LEONIDA_NATIVE_TEST_PACK=<file>`, made for an NVIDIA card): every one runs.
+    #[test]
+    #[ignore = "wants a pack of the game's programs"]
+    fn all_stand_in_a_real_pack() {
+        let pack = super::super::pack::Pack::open(&super::super::pack::tests::real()).unwrap();
+        ON_NVIDIA.store(true, Relaxed);
+        // (It is read once: another test may have asked before the card was said.)
+        assert_eq!(*off(), Off::None, "to be run with LEONIDA_NATIVE_SHORTER=1");
+        let runs = |s: &&Shorter| pack.program(s.hash, s.stage).is_ok_and(|p| *p.code == *s.code);
+        let not: Vec<_> = ALL.iter().filter(|s| !runs(s)).map(|s| format!("{:016x} {:?}", s.hash, s.stage)).collect();
+        assert!(not.is_empty(), "{} of {} do not run: {not:?}", not.len(), ALL.len());
+        // And the pack's own is there for a driver that refuses one.
+        assert!(ALL.iter().all(|s| pack.own(s.hash, s.stage, s.code).is_some_and(|own| *own != *s.code)));
+    }
+}

@@ -900,6 +900,37 @@ fn with_look(mut pad: PadState, (x, y): (f32, f32)) -> PadState {
     pad
 }
 
+/// A push of our own on the left stick, forward, as an f32's bits: the smallest step, which keeps the title's idle camera
+/// away while F1 measures (`crate::settings::tune`).
+static STEP: AtomicU32 = AtomicU32::new(0);
+
+/// Our window is in front.
+pub(crate) fn in_front() -> bool {
+    host::focused()
+}
+
+/// Sets that push; 0 ends it.
+pub(crate) fn set_step(forward: f32) {
+    STEP.store(forward.to_bits(), Ordering::Relaxed);
+}
+
+/// A pad with that push, where the player does not move the stick.
+fn with_step(mut pad: PadState, forward: f32) -> PadState {
+    if forward != 0.0 && pad.left_x.abs().max(pad.left_y.abs()) < forward.abs() {
+        pad.left_y = forward;
+    }
+    pad
+}
+
+#[cfg(test)]
+#[test]
+fn a_step_of_ours_gives_way_to_the_players() {
+    let pad = |left_x, left_y| PadState { left_x, left_y, ..Default::default() };
+    assert_eq!(with_step(pad(0.05, 0.0), 0.35).left_y, 0.35);
+    assert_eq!(with_step(pad(0.05, 0.0), 0.0).left_y, 0.0);
+    assert_eq!(with_step(pad(0.9, 0.1), -0.35).left_y, 0.1);
+}
+
 /// A pad with the keyboard's stand-in state on top: its buttons added, and
 /// a trigger or stick the keys drive taking the keys' value while held.
 fn with_keys(pad: PadState, keys: &PadState) -> PadState {
@@ -1902,7 +1933,8 @@ impl State {
                 // A tap kept for the next reading is kept as a full press: not of a gas that eases.
                 keys.right_trigger = typed.right_trigger;
             }
-            let pad = pad.map(|p| with_look(with_ramped_gas(with_keys(p, &keys), &p, ramped), scripted_look(blocked)));
+            let pad = pad.map(|p| with_look(with_ramped_gas(with_keys(p, &keys), &p, ramped), scripted_look(blocked)))
+                .map(|p| with_step(p, if blocked { 0.0 } else { f32::from_bits(STEP.load(Ordering::Relaxed)) }));
             if let Some(p) = &pad {
                 for (held, now) in axes.iter_mut().zip([p.left_x, p.left_y, p.left_trigger, p.right_trigger]) {
                     if now.abs() > held.abs() {

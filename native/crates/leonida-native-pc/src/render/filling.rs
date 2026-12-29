@@ -8,7 +8,8 @@
 //! In play the same can come from a pipeline that was not made before. How much memory the game itself has says nothing there, so what counts is one
 //! program the driver has been at for far longer than any takes, and how much has come since it began ([`guard`]). That pipeline is then left out from
 //! the next start on, and the game begins again by itself.
-use std::sync::Weak;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
@@ -20,12 +21,36 @@ use super::compiled::Name;
 use crate::system::gone;
 
 /// Windows' own error for a process that finds no memory: one of those for which another process goes on.
-const NO_MEMORY: u32 = 0xc000_0017;
+pub(super) const NO_MEMORY: u32 = 0xc000_0017;
 const LOOK: Duration = Duration::from_millis(100);
 /// With less than this to give (memory and page file), Windows soon refuses it to everybody.
 const PROMISE: u64 = 2 << 30;
 /// This much is a compiler that finds no end, however much the PC has: 4,000 of the engine's pipelines on 14 threads take 1.2 GB at the most.
 const ENDLESS: u64 = 16 << 30;
+
+/// Five times what compiling takes: where the PC has little left, this process is why. (A player's PC with 32 GB had 18 of them free. It stood still
+/// before this process had half of the memory, which was the limit then.)
+const RUNS_AWAY: u64 = 6 << 30;
+
+/// Below this a compiler is at work and no more, whatever the PC has free: the same 1.2 GB.
+const AT_WORK: u64 = 2 << 30;
+/// What one large program may take of a driver that shares its memory with the processor ([`at_once`]).
+const EACH: u64 = 2 << 30;
+
+/// `0`: as many pipelines are compiled at once as there are threads, whatever that takes of the memory.
+pub(super) const ROOM: &str = "LEONIDA_NATIVE_RENDER_COMPILE_ROOM";
+
+pub(super) fn sees_to_room() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var(ROOM).map_or(true, |v| v.trim() != "0"))
+}
+
+/// So many of `threads` compile at once on a card inside the processor, in a PC with `all` bytes. The largest programs come first, all threads begin
+/// with one, and nobody sees what they take before they have it. (An Intel Arc inside a processor, driver 31.0.101.5007: 20 threads had 16 GB of a
+/// PC's 40 with 13 pipelines made.)
+pub(super) fn at_once(threads: usize, all: u64) -> usize {
+    threads.min(((all / 2).min(ENDLESS) / EACH) as usize).max(1)
+}
 
 /// In play: how often to look, how long a program takes that the driver is never done with (the longest of 1,043 that players' draws waited for was
 /// there after 3.3 s), and how much has to have come meanwhile.
@@ -39,10 +64,10 @@ pub(super) struct Memory {
     /// What this process alone has, in the PC's memory or put away.
     pub(super) own: u64,
     /// The PC's, all of it and what is free.
-    all: u64,
-    free: u64,
+    pub(super) all: u64,
+    pub(super) free: u64,
     /// What Windows can still give.
-    promise: u64,
+    pub(super) promise: u64,
 }
 
 impl Memory {
@@ -60,16 +85,65 @@ impl Memory {
         }
     }
 
-    /// This process has far more than it ever needs, or it fills the PC and that is nearly full. (Where others fill it, an end of this one would not
-    /// help for long.)
+    /// What the PC has.
+    pub(super) fn whole(&self) -> u64 {
+        self.all
+    }
+
+    /// What the PC has free.
+    pub(super) fn free(&self) -> u64 {
+        self.free
+    }
+
+    /// This process has far more than it ever needs, or it has much and the PC is nearly full. (Where others alone fill
+    /// it, an end of this one would not help for long.)
     pub(super) fn is_too_much(&self) -> bool {
-        self.own >= ENDLESS || self.own >= self.all / 2 && (self.free < self.all / 8 || self.promise < PROMISE)
+        self.own >= ENDLESS || self.own >= (self.all / 2).min(RUNS_AWAY) && (self.free < self.all / 8 || self.promise < PROMISE)
+    }
+
+    /// One more pipeline would better wait until another is made: this process has half of what ends it ([`Self::is_too_much`]), or the PC has little
+    /// left beside it.
+    pub(super) fn is_tight(&self) -> bool {
+        self.own >= (self.all / 4).min(ENDLESS / 2) || self.own >= AT_WORK && (self.free < self.all / 6 || self.promise < 2 * PROMISE)
     }
 
     /// So much has come to this process since `before`, over one program, that the PC is nearly full or soon will be.
     fn is_filling(&self, before: u64) -> bool {
         let came = self.own.saturating_sub(before);
         came >= ENDLESS || came >= MUCH && (self.free < self.all / 8 || self.promise < PROMISE)
+    }
+}
+
+/// Lets a pipeline begin beside others only while there is room for it.
+#[derive(Default)]
+pub(super) struct Turn {
+    /// So many are being made.
+    now: AtomicUsize,
+    /// Whoever holds it is the next.
+    next: Mutex<()>,
+}
+
+/// One is being made for as long as this is there.
+pub(super) struct Begun<'a>(&'a Turn);
+
+impl Drop for Begun<'_> {
+    fn drop(&mut self) {
+        self.0.now.fetch_sub(1, Relaxed);
+    }
+}
+
+impl Turn {
+    /// Waits until it is `tight` no more or nothing else is being made. Nothing: nobody wants it any more (`over`).
+    pub(super) fn begins(&self, tight: &dyn Fn() -> bool, over: &dyn Fn() -> bool) -> Option<Begun<'_>> {
+        let _next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
+        while self.now.load(Relaxed) > 0 && tight() {
+            if over() {
+                return None;
+            }
+            std::thread::sleep(LOOK);
+        }
+        self.now.fetch_add(1, Relaxed);
+        Some(Begun(self))
     }
 }
 
@@ -153,10 +227,52 @@ mod tests {
         // The page file is as good as full, whatever is free now.
         assert!(too_much(9, 4, 1));
         // Another program has it.
-        assert!(!too_much(3, 1, 1) && !too_much(7, 0, 0));
+        assert!(!too_much(3, 1, 1) && !too_much(5, 0, 0));
+        // It has its share of that: much more than compiling takes.
+        assert!(too_much(6, 1, 20) && too_much(6, 9, 1) && !too_much(7, 2, 2));
+        let half_taken = |own, free| Memory { own: own * GB, all: 32 * GB, free: free * GB, promise: 26 * GB }.is_too_much();
+        assert!(half_taken(6, 3) && !half_taken(6, 4) && !half_taken(5, 1));
         // A PC with much more is not filled first.
         let large = |own| Memory { own: own * GB, all: 128 * GB, free: 90 * GB, promise: 100 * GB }.is_too_much();
         assert!(large(16) && !large(15));
+    }
+
+    #[test]
+    fn it_waits_long_before_it_ends() {
+        const GB: u64 = 1 << 30;
+        let has = |own, all, free, promise| Memory { own: own * GB, all: all * GB, free: free * GB, promise: promise * GB };
+        // What compiling takes elsewhere is never a reason, however full the PC is.
+        assert!(!has(1, 16, 0, 1).is_tight() && !has(1, 128, 90, 100).is_tight());
+        assert!(has(4, 16, 9, 20).is_tight() && !has(3, 16, 9, 20).is_tight());
+        assert!(has(8, 64, 40, 60).is_tight() && !has(7, 64, 40, 60).is_tight());
+        assert!(has(2, 16, 2, 20).is_tight() && has(2, 16, 9, 3).is_tight());
+        for all in [16, 32, 128] {
+            for own in 0..=all {
+                let now = has(own, all, 0, 0);
+                assert!(!now.is_too_much() || now.is_tight(), "{own} of {all}");
+            }
+        }
+        assert_eq!([(20, 40), (20, 16), (20, 8), (3, 40), (1, 1)].map(|(threads, all)| at_once(threads, all * GB)), [8, 4, 2, 3, 1]);
+    }
+
+    #[test]
+    fn one_at_a_time_goes_on_where_it_is_tight() {
+        let turn = Turn::default();
+        let (most, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let make = |tight: bool| {
+            let begun = turn.begins(&|| tight, &|| false).unwrap();
+            most.fetch_max(turn.now.load(Relaxed), Relaxed);
+            std::thread::sleep(Duration::from_millis(5));
+            made.fetch_add(1, Relaxed);
+            drop(begun);
+        };
+        std::thread::scope(|s| (0..4).for_each(|_| drop(s.spawn(|| make(true)))));
+        assert_eq!((most.load(Relaxed), made.load(Relaxed), turn.now.load(Relaxed)), (1, 4, 0));
+        // With room nobody waits; and nobody does once it is over.
+        let two = [(); 2].map(|()| turn.begins(&|| false, &|| false).unwrap());
+        assert!(turn.begins(&|| true, &|| true).is_none() && turn.now.load(Relaxed) == 2);
+        drop(two);
+        assert!(turn.begins(&|| true, &|| true).is_some(), "alone it can always begin");
     }
 
     /// In play: neither a long compile alone nor a game that grows is a reason, and what the game had before does not count.

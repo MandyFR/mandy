@@ -17,7 +17,11 @@ fn shown(each: u32, made: &[Duration]) -> Vec<(u64, One, f64)> {
             planned += 1;
         }
         let done = made.iter().filter(|&&at| start + at <= now).count() as u64;
-        while let Next::Show(of, one) = pace.next(done, now) {
+        loop {
+            let ahead = pace.ahead();
+            let Next::Show(of, one) = pace.next(done, now) else { break };
+            // (Later ones of the same frame, if some were late.)
+            assert!(ahead.is_some_and(|(frame, first)| frame == of && (first == one || first != One::Real)), "{ahead:?}: {of} {one:?}");
             all.push((of, one, (now - start).as_secs_f64() * 1000.0));
         }
     }
@@ -62,7 +66,9 @@ fn late_pictures_are_left_out_but_never_the_engine_s_own() {
     let now = start + ms(264);
     pace.plan(11, 3, 11);
     assert_eq!(pace.next(10, now), Next::Card);
+    assert_eq!(pace.ahead(), Some((11, One::Generated(0))));
     assert_eq!(pace.next(11, now), Next::Show(11, One::Generated(0)));
+    assert_eq!(pace.ahead(), Some((11, One::Generated(1))));
     assert_eq!(pace.next(11, now + ms(5)), Next::At(now + ms(6)));
     assert_eq!(pace.next(11, now + ms(13)), Next::Show(11, One::Generated(2)));
     // The next one is there and waits: no more of this one's.
@@ -162,6 +168,10 @@ pub(in super::super) const SAID_SMALL: Said = Said { render: [640, 360], vectors
 /// For whoever tries the window with it.
 pub(in super::super) const SAID_LARGE: Said = Said { render: [1280, 720], vectors_size: [1280, 720], ..SAID };
 
+pub(in super::super) fn view_with(at: [f32; 3], near: f32, far: f32, degrees: f32, aspect: f32) -> View {
+    View::of(&Camera { near, far, degrees, aspect, ..camera_at(at, 0.0) }, [far, near], degrees.to_radians(), true).unwrap()
+}
+
 pub(in super::super) fn view_at(x: f32) -> View {
     View::of(&camera_at([x, 0.0, 0.0], 0.0), [900.0, 0.2], 60f32.to_radians(), true).unwrap()
 }
@@ -183,4 +193,22 @@ fn a_point_is_where_the_other_camera_sees_it() {
     assert!(View::of(&camera_at([0.0; 3], 0.0), [900.0, 0.1], fov, true).is_none());
     assert!(View::of(&camera_at([0.0; 3], 0.0), [900.0, 0.2], fov * 1.1, true).is_none());
     assert!(View::of(&camera_at([f32::NAN; 3], 0.0), [900.0, 0.2], fov, true).is_none());
+}
+
+#[test]
+fn the_worlds_first_frames_go_without_on_the_cards_that_stopped() {
+    // AMD's and Intel's on Windows; who says a number has it on any card.
+    assert_eq!([0x1002, 0x8086, 0x10de].map(|maker| holds(None, Some(maker), false)), [HOLDS, HOLDS, 0]);
+    assert_eq!([holds(None, Some(0x1002), true), holds(None, None, false), holds(Some("0"), Some(0x1002), false), holds(Some(" 9 "), Some(0x10de), true)], [0, 0, 0, 9]);
+    let mut hold = Hold { without: 0, left: 3 };
+    let mut run = |n: u32, inputs, paused| (0..n).filter(|_| hold.step(inputs, paused, 3)).count();
+    assert_eq!(run(50, true, false), 3, "the start");
+    run(LOADS, false, false);
+    assert_eq!(run(50, true, false), 0, "a moment without inputs");
+    run(LOADS, false, false);
+    assert_eq!(run(50, true, false), 0, "another one is not added to it");
+    run(1000, false, true);
+    assert_eq!(run(50, true, false), 0, "the map");
+    run(LOADS + 1, false, false);
+    assert_eq!(run(50, true, false), 3, "a loading screen");
 }

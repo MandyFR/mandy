@@ -125,6 +125,13 @@ arrived; the race ends when all have, or 15 s after the first. Nobody is moved: 
 guest is not asked. Players of Menyoo DX12 4.3.2 and the engines made from it take part; an older Mandy guest
 only has no display of it.
 
+**Two stories that are not at the same mission.** A guest's game goes on running what its own story has going, whatever the
+host's is: a guest further on has places open, people gone and marks on the map that the host does not have yet. Each game
+says where its story stands (the number the title names its saves by), and where the host's and a guest's were not at the
+same mission as they met, both are told: once over the picture, and in the tab as long as the session is on. Nothing of
+either story is changed; to see the same world, start from saves at the same mission. An older game says nothing of it.
+`LEONIDA_ONLINE_STORY_AT=0` leaves it out.
+
 **Joining a story** takes two yeses. The host's PC says that it is one with the first packets of a session, and a guest
 waits at the door until the mode is known: for up to 2.5 s with a host whose game shares missions in every mode, as
 Menyoo's does. If it is a story the guest is shown nothing of the host's world and nothing of theirs changes until they
@@ -546,6 +553,18 @@ metres off before long and was then slid along by hand, for as long as they went
 or ahead of the true one they are, as it does for the players' characters (`crates/leonida-coop/leonida_walk.rs`;
 `LEONIDA_ONLINE_STREET_WALK=0`: as before).
 
+**They stop where they stop.** What stands is looked after less often than what goes, and it was taken to stand by the host's
+last word, a tenth or two of a second before it is shown to. A car that braked went on at the speed it had until its next
+turn, past where it stops, and was fetched back in jerks. It is seen to at every update now until it has stood for a second
+and a half, people as well. And a car that stands is left at the height its own springs have it, if that is within 15 cm of the
+host's (a boat 80), where it was put back at the host's each time it was two off (`crates/leonida-coop/leonida_stands.rs`;
+`LEONIDA_ONLINE_COMES_TO_STAND=0`: as before).
+
+**They stay on their feet** as long as the true ones do: a car that grazes them here alone, or whoever is put beside them, throws
+nobody down. Where this player can have a hand in it - a weapon out, a round or a blow a moment ago, before the wheels of what
+they drive, within three metres of them - anybody goes down as ever, and the host is told (`crates/leonida-coop/leonida_feet.rs`;
+`LEONIDA_ONLINE_STREET_FEET=0`: as before).
+
 **Blows, and who goes down by them**: each move of a player's fight is made again by the character that stands for them, by
 the title's own number of it, and so is each move of the host's people around the players, theirs when they are struck among
 them. Whose body goes loose at the host's goes loose at the guests' in the same instant, lies where the true one does and
@@ -565,6 +584,13 @@ who was dead already when a guest came near is not there for them, but is once s
 as the host's are sent, and never further than the host told of all there is, and the title is told that nothing parks there, as its missions tell it; both are undone
 when the streets are theirs again. A car of theirs that stands where one of the host's is about to be made is out of the
 way first (`crates/leonida-coop/leonida_parked.rs`).
+
+**Who the title knows by name stays**: it makes some people itself wherever they belong, by their hours, and its scripts ask for
+that very one. Who stands behind the counter of a shop is taken to be one of them. They went with the guest's passers-by, or were
+kept out of sight, and the host's copy that stood there sold nothing. Now the guest's own stays, and the host's copy of the same one
+is not made within 8 m of them. What is done to one of them is not told: each game has its own shops. Not tried in the game by
+two players yet; the guest's log says how many stay (`crates/leonida-coop/leonida_own_characters.rs`;
+`LEONIDA_ONLINE_OWN_CHARACTERS=0`: as before).
 
 **The host decides what becomes of its streets.** A guest announces what they did to a car or a passer-by of the host's - a
 round, a blow, somebody run over - and nothing else; what happens to one in the guest's game alone is undone there. A

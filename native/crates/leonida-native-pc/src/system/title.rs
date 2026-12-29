@@ -3,6 +3,7 @@
 use std::ffi::{c_char, c_void};
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows::Win32::Foundation::{E_INVALIDARG, S_OK};
 use windows::core::HRESULT;
@@ -148,8 +149,21 @@ pub(super) fn imports() -> Vec<Ours> {
 
 /// The folder for what the game keeps besides its saves, with a separator at its end.
 pub(super) extern "system" fn folder(size: usize, buffer: *mut u8, used: *mut usize) -> HRESULT {
-    let folder = game().storage.to_string_lossy().replace('/', "\\");
-    put_text(&format!("{}\\", folder.trim_end_matches('\\')), size, buffer, used)
+    put_text(&as_the_engine_takes_it(&game().storage), size, buffer, used)
+}
+
+/// A folder of this machine for the engine. It has drives of its own, `g:`, `t:` and `R:`, in small letters or capitals. What begins with `g:` it hands to
+/// its device for the game's files, which cannot list a folder (it looks for a file that names what is in it). So a folder on a drive of the player's with
+/// one of these letters is spelled as Windows has it in full, and then it is a file like any other ([`super::files`] takes that start off again).
+fn as_the_engine_takes_it(folder: &Path) -> String {
+    let mut folder = format!("{}\\", folder.to_string_lossy().replace('/', "\\").trim_end_matches('\\'));
+    if folder.as_bytes().get(1) == Some(&b':') {
+        folder[..1].make_ascii_uppercase();
+        if folder.starts_with(['G', 'T', 'R']) {
+            folder.insert_str(0, r"\\?\");
+        }
+    }
+    folder
 }
 
 #[repr(C)]
@@ -254,8 +268,25 @@ pub(super) extern "system" fn each_package(_kind: u32, _scope: u32, _context: us
 
 // ---- The store ---------------------------------------------------------------------------------------------------------------------------
 
-/// The licence of an add-on: there is none here.
+/// The licence of an add-on: there is none here, or the player owns it.
 const NONE: usize = 3;
+const OWNED: usize = 4;
+
+/// The number of the Ultimate Edition's upgrade in the store, the add-on by which the game (1.0.2.1) knows that edition.
+const ULTIMATE_EDITION: &str = "9PN4LLBR8RCH";
+/// The number of the Vintage Vice City Pack, the other add-on it asks for.
+const VINTAGE_VICE_CITY_PACK: &str = "9PLVSSH8849X";
+/// Whether the player says they own both (the option `ultimate_edition`): without the store nothing here can tell.
+static ULTIMATE: AtomicBool = AtomicBool::new(false);
+
+/// Before the game asks, which it does once, while it starts.
+pub(crate) fn own_ultimate_edition(owned: bool) {
+    ULTIMATE.store(owned, Relaxed);
+}
+/// The licence of `product`: the Ultimate Edition's and the Vintage Vice City Pack's where the player says so, no other ever.
+fn licence_of(product: &str, ultimate: bool) -> usize {
+    if ultimate && [ULTIMATE_EDITION, VINTAGE_VICE_CITY_PACK].contains(&product) { OWNED } else { NONE }
+}
 
 pub(super) extern "system" fn store(_player: usize, out: *mut usize) -> HRESULT {
     put(out, HANDLE)
@@ -263,14 +294,15 @@ pub(super) extern "system" fn store(_player: usize, out: *mut usize) -> HRESULT 
 
 pub(super) extern "system" fn licence_async(_store: usize, product: *const c_char, block: *mut Block) -> HRESULT {
     let Some(product) = text(product) else { return E_INVALIDARG };
-    tracing::info!("the game asks for the licence of {product}: there is none here");
-    answered(block, Ok(Outcome::of(NONE)))
+    let licence = licence_of(&product, ULTIMATE.load(Relaxed));
+    tracing::info!("the game asks for the licence of {product}: {}", if licence == OWNED { "the player owns it" } else { "there is none here" });
+    answered(block, Ok(Outcome::of(licence)))
 }
 pub(super) extern "system" fn licence(block: *mut Block, out: *mut usize) -> HRESULT {
     outcome(block).map_or_else(|e| e, |licence: usize| put(out, licence))
 }
-pub(super) extern "system" fn is_owned(_licence: usize) -> bool {
-    false
+pub(super) extern "system" fn is_owned(licence: usize) -> bool {
+    licence == OWNED
 }
 /// No licence changes here: nobody is told.
 pub(super) extern "system" fn when_lost(_licence: usize, _queue: usize, _context: usize, _tell: usize, out: *mut u64) -> HRESULT {
@@ -306,6 +338,16 @@ mod tests {
     }
 
     #[test]
+    fn a_drive_of_the_players_is_none_of_the_engines() {
+        let taken = |folder: &str| as_the_engine_takes_it(Path::new(folder));
+        assert_eq!(taken(r"g:\Mandy\storage"), r"\\?\G:\Mandy\storage\");
+        assert_eq!(taken("t:/Mandy/storage/"), r"\\?\T:\Mandy\storage\");
+        assert_eq!(taken(r"R:\Mandy\storage"), r"\\?\R:\Mandy\storage\");
+        assert_eq!(taken(r"C:\Users\Z\storage"), r"C:\Users\Z\storage\");
+        assert_eq!(taken(r"\\nas\Mandy\storage"), r"\\nas\Mandy\storage\");
+    }
+
+    #[test]
     fn all_of_it_is_there_and_nothing_else_is() {
         let ours = c"1234ABCD".as_ptr();
         let (mut handle, mut state) = (0, 9);
@@ -321,16 +363,23 @@ mod tests {
         assert_eq!(net, Network { reach: 1, cost: 0, kind: 0, known: true, limits: [false; 3] });
     }
 
+    /// These two alone, and only where the player says so. (No other test asks for one: what they say is the program's.)
     #[test]
-    fn there_is_no_licence_for_any_add_on() {
+    fn only_the_two_add_ons_have_a_licence_and_only_where_the_player_says_so() {
         let one = block(std::ptr::null(), std::ptr::null_mut(), None);
-        for product in [c"9abc", c"*", c""] {
-            let mut licence_of = 0;
+        let owned = |product: &CStr| {
+            let mut its = 0;
             assert_eq!(licence_async(HANDLE, product.as_ptr(), one), S_OK);
-            assert_eq!(licence(one, &mut licence_of), S_OK);
-            assert!(!is_owned(licence_of), "{product:?}");
-        }
-        assert!(!is_owned(0));
+            assert_eq!(licence(one, &mut its), S_OK);
+            is_owned(its)
+        };
+        let all = [c"9PN4LLBR8RCH", c"9PLVSSH8849X", c"9pn4llbr8rch", c"9abc", c"*", c""];
+        assert_eq!(all.map(owned), [false; 6], "nothing was said");
+        own_ultimate_edition(true);
+        assert_eq!(all.map(owned), [true, true, false, false, false, false]);
+        own_ultimate_edition(false);
+        assert_eq!(all.map(owned), [false; 6]);
+        assert!(!is_owned(0) && !is_owned(HANDLE));
         // SAFETY: the test's own block, which has its answer.
         drop(unsafe { Box::from_raw(one) });
     }

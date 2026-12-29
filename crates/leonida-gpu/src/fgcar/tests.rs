@@ -135,6 +135,10 @@ struct Road {
     sways: bool,
     /// From the second frame on the camera lets the car go to the side, by this much a frame, in metres.
     slides: f32,
+    /// How much of its speed the road keeps from the third frame on.
+    keeps: f32,
+    /// Two lines of letters near the bottom of the picture that are in no input, as subtitles are.
+    text: bool,
     /// None: night, with the car's lamps on the road behind it.
     sun: Option<V3>,
 }
@@ -204,8 +208,22 @@ impl Road {
             car: true,
             sways: false,
             slides: 0.0,
+            keeps: 1.0,
+            text: false,
             sun,
         }
+    }
+
+    /// How far the road has come at `time`.
+    fn gone(&self, time: f32) -> f32 {
+        self.speed * (time.min(2.0) + (time - 2.0).max(0.0) * self.keeps)
+    }
+
+    /// Whether pixel `x`, `y` of the picture is a letter's.
+    fn letter(&self, x: u32, y: u32) -> bool {
+        let [w, h] = self.picture;
+        let (line, at) = (y * 40 / h, x * 160 / w);
+        self.text && matches!(line, 35 | 37) && (50..110).contains(&at) && hash(at as i32, line as i32) > 0.4
     }
 
     /// How far the car is from its place at `time`.
@@ -262,7 +280,7 @@ impl Road {
                 take(what, depth);
             }
         }
-        let gone = self.speed * time;
+        let gone = self.gone(time);
         let first = (gone / 12.0).floor() as i32;
         for k in first..first + 8 {
             let z = k as f32 * 12.0 - gone;
@@ -302,7 +320,7 @@ impl Road {
             What::Body if z < 6.8 => [0.12, 0.15, 0.18],
             What::Body => [0.24, 0.38, 0.68],
             What::Ground => {
-                let (along, across) = (z + self.speed * time, x + self.drift * time);
+                let (along, across) = (z + self.gone(time), x + self.drift * time);
                 let cell = |scale: f32| {
                     hash(
                         (across * scale).floor() as i32,
@@ -349,6 +367,9 @@ impl Road {
         let [w, h] = self.picture;
         let row = |y: u32| {
             (0..w).map(move |x| {
+                if self.letter(x, y) {
+                    return [230, 230, 230, 255];
+                }
                 let mut sum = [0.0f32; 3];
                 for (dx, dy) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
                     let uv = [(x as f32 + dx) / w as f32, (y as f32 + dy) / h as f32];
@@ -411,7 +432,7 @@ impl Road {
                 let (is, was) = (self.swayed(time), self.swayed(time - 1.0));
                 let before: V3 = match hit.what {
                     What::Ground | What::Post => {
-                        [hit.at[0] + self.drift, hit.at[1], hit.at[2] + self.speed]
+                        [hit.at[0] + self.drift, hit.at[1], hit.at[2] + self.gone(time) - self.gone(time - 1.0)]
                     }
                     _ => std::array::from_fn(|i| hit.at[i] - is[i] + was[i]),
                 };
@@ -1259,6 +1280,20 @@ fn amds_generator_keeps_the_car_apart_from_the_road_with_our_inputs() {
 /// What the passes take of this PC's card, in milliseconds, over frames of `road`.
 fn card_time(warp: &mut Warp, road: &Road) -> f64 {
     let fix = Fix::new(&warp.device, road.render, &DLSS).expect("the passes");
+    let textures = [0.0, 1.0].map(|time| warp.frame(road, time));
+    warp.run();
+    let mut given = Vec::new();
+    timed(warp, |list, k| {
+        // (Those of the time before have run.)
+        if given.len() == 15 {
+            given.clear();
+        }
+        given.push(fix.record(list, &given_to(road, &textures[k % 2], false)).expect("a frame that fits"));
+    })
+}
+
+/// What `record` puts on a list takes of this PC's card, in milliseconds: the middle one of 40 (it gets their numbers).
+fn timed(warp: &mut Warp, mut record: impl FnMut(&ID3D12GraphicsCommandList, usize)) -> f64 {
     let desc = D3D12_QUERY_HEAP_DESC {
         Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
         Count: 2,
@@ -1271,19 +1306,15 @@ fn card_time(warp: &mut Warp, road: &Road) -> f64 {
     // SAFETY: a live queue.
     let per_second = unsafe { warp.queue.GetTimestampFrequency() }.unwrap() as f64;
     let mut times = Vec::new();
-    let textures = [0.0, 1.0].map(|time| warp.frame(road, time));
-    warp.run();
     for k in 0..40 {
         let back = warp.buffer(16, D3D12_HEAP_TYPE_READBACK, COPIED_TO);
-        let mut given = Vec::new();
         // (Fourteen ahead of it: a card with nothing to do runs at a low clock.)
         for ahead in (0..15).rev() {
             if ahead == 0 {
                 // SAFETY: an open list and a live heap.
                 unsafe { warp.list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0) };
             }
-            let inputs = given_to(road, &textures[(k + ahead) % 2], false);
-            given.push(fix.record(&warp.list, &inputs).expect("a frame that fits"));
+            record(&warp.list, k + ahead);
         }
         // SAFETY: as above.
         unsafe {
@@ -1572,4 +1603,160 @@ fn places(road: &Road, time: f32) -> [(&'static str, Box<dyn Fn(usize) -> bool>)
             }),
         ),
     ]
+}
+
+// ---- MVFG over the road ------------------------------------------------------------------------------------------
+
+const PICTURE: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+
+/// What MVFG is given of a frame of `road` whose textures are `textures`: the title's inputs.
+fn mvfg_frame<'a>(
+    road: &Road,
+    textures: &'a [ID3D12Resource; 3],
+    outputs: &'a [ID3D12Resource],
+) -> crate::mvfg::Frame<'a> {
+    crate::mvfg::Frame {
+        depth: &textures[0],
+        vectors: &textures[1],
+        picture: &textures[2],
+        outputs,
+        size: road.picture,
+        format: PICTURE,
+        render: road.render,
+        vectors_scale: [1.0, 1.0],
+        planes: [FAR, NEAR],
+        depth_inverted: true,
+        reset: false,
+    }
+}
+
+/// What making `count` frames of `road` takes of this PC's card, in milliseconds.
+fn mvfg_time(warp: &mut Warp, road: &Road, count: usize) -> f64 {
+    let context = crate::mvfg::Context::make(road.picture, PICTURE, road.render).expect("a context");
+    let writes = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    let outputs: Vec<_> = (0..count)
+        .map(|_| warp.texture(road.picture, PICTURE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, writes))
+        .collect();
+    let textures = [2.0, 3.0].map(|time| warp.frame(road, time));
+    warp.run();
+    timed(warp, |list, k| {
+        context.generate(list, &mvfg_frame(road, &textures[k % 2], &outputs)).expect("a generation");
+    })
+}
+
+/// The `count` frames MVFG makes between `road`'s last two of four, from the title's inputs or from those with the car
+/// set apart as `to` has them.
+fn made_by_mvfg(warp: &mut Warp, road: &Road, to: Option<&'static For>, count: usize) -> Vec<Vec<[u8; 4]>> {
+    use crate::mvfg::{Context, Frame};
+    let format = PICTURE;
+    let writes = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    let context = Context::make(road.picture, format, road.render).expect("a context");
+    let fix = to.map(|to| Fix::new(&warp.device, road.render, to).expect("the passes"));
+    let outputs: Vec<_> = (0..count)
+        .map(|_| warp.texture(road.picture, format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, writes))
+        .collect();
+    for k in 0..4 {
+        let textures = warp.frame(road, k as f32);
+        let given = fix.as_ref().map(|f| f.record(&warp.list, &given_to(road, &textures, k == 0)).expect("a frame that fits"));
+        let (depth, vectors) = given.as_ref().map_or((&textures[0], &textures[1]), |g| (&g.depth, &g.vectors));
+        let frame = Frame { depth, vectors, reset: k == 0, ..mvfg_frame(road, &textures, &outputs) };
+        context.generate(&warp.list, &frame).expect("a generation");
+        warp.run();
+    }
+    outputs.iter().map(|o| warp.read(o, writes, road.picture, format)).collect()
+}
+
+/// At 20 real frames a second a post at the roadside is in one frame and past the edge of the next, and the ground comes
+/// much nearer in between: the post is still in the frame made between them, and the road is in its place, not half-way.
+#[test]
+fn what_leaves_the_frame_and_what_comes_near_are_in_their_place_in_a_frame_mvfg_makes() {
+    let one = crate::cardwrite::tests::one_device_test();
+    let Some(host) = crate::host::host() else {
+        eprintln!("no host GPU; skipped");
+        return;
+    };
+    let mut warp = Warp::on(host.device.clone(), one);
+    let road = Road { speed: 27.8 / 20.0, ..Road::new() };
+    let made = made_by_mvfg(&mut warp, &road, None, 1).remove(0);
+    let truth = road.drawn(2.5);
+    show("mvfg-post-made", road.picture, &made);
+    show("mvfg-post-truth", road.picture, &truth);
+    let [w, h] = road.picture;
+    let what = |i: usize| {
+        let (x, y) = (i as u32 % w, i as u32 / w);
+        road.seen([(x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32], 2.5).what
+    };
+    let at_the_side = |i: usize| (i as u32 % w < w / 20 || i as u32 % w >= w - w / 20) && matches!(what(i), What::Post);
+    let posts = (0..truth.len()).filter(|&i| at_the_side(i)).count();
+    let gone = astray(&made, &truth, at_the_side);
+    let [_, (_, by_the_car), _] = places(&road, 2.5);
+    let (mean, far) = (off(&made, &truth, &by_the_car).0, astray(&made, &truth, &by_the_car));
+    println!("{gone} of the {posts} pixels of the posts at the sides are far off; the road by the car {mean:.2} / {far}");
+    // (RTX 4060: 4,733 of 16,390, 2.34 and 540; without each rule 16,143, or 3.11, or 892.)
+    assert!(gone * 5 < posts * 2, "the posts at the sides are gone");
+    assert!(mean < 2.7, "the road is not in its place");
+    assert!(far < 700, "dark patches behind the car's shadow");
+    // The road stops between the last two: what was on its way out of the frame is where it stands, and not twice.
+    let road = Road { keeps: 0.0, ..road };
+    let made = made_by_mvfg(&mut warp, &road, None, 1).remove(0);
+    let twice = astray(&made, &road.drawn(2.5), |_| true);
+    assert!(twice < 100, "{twice} pixels are off where nothing moves any more");
+}
+
+/// What MVFG makes of a car on a road at 100 km/h, at the real frame rates and factors players have, against the frames
+/// that belong there: how far it is off on average, and how many pixels of a frame are far off, on the car's lower half
+/// and on the road by the car. `LEONIDA_MVFG_OFF` leaves a rule out.
+#[test]
+#[ignore = "prints a table; needs a card"]
+fn what_mvfg_makes_of_the_car_on_the_road() {
+    let one = crate::cardwrite::tests::one_device_test();
+    let host = crate::host::host().expect("a device");
+    let mut warp = Warp::on(host.device.clone(), one);
+    let list = |name: &str, usual: &str| -> Vec<String> {
+        std::env::var(name).unwrap_or_else(|_| usual.into()).split(',').map(str::to_owned).collect()
+    };
+    for sky in list("LEONIDA_TEST_ROADS", "day,night") {
+        for rate in list("LEONIDA_TEST_RATES", "20,25,30,35,40,50,60") {
+            let mut road = Road { picture: [1920, 1080], render: [1280, 720], ..Road::new() };
+            road.speed = 27.8 / rate.parse::<f32>().expect("a rate");
+            let scene = std::env::var("LEONIDA_TEST_SCENE").unwrap_or_default();
+            road.keeps = match scene.as_str() {
+                "stops" => 0.0,
+                "slows" => 0.3,
+                _ => 1.0,
+            };
+            road.text = scene == "text";
+            if sky == "night" {
+                road.sun = None;
+            }
+            for factor in list("LEONIDA_TEST_FACTORS", "2,3,6") {
+                let count = factor.parse::<usize>().expect("a factor") - 1;
+                for (how, to) in [("title's", None), ("FSR's", Some(&FSR)), ("DLSS's", Some(&DLSS))] {
+                    if !list("LEONIDA_TEST_INPUTS", "title's,FSR's,DLSS's").iter().any(|i| i == how) {
+                        continue;
+                    }
+                    let mut line = format!("{sky} {rate} fps {factor}x, inputs {how}:");
+                    let made = made_by_mvfg(&mut warp, &road, to, count);
+                    let (mut sums, mut letters) = ([("", 0.0f32, 0usize); 3], 0);
+                    for (k, picture) in made.iter().enumerate() {
+                        let time = 2.0 + (k + 1) as f32 / (count + 1) as f32;
+                        let truth = road.drawn(time);
+                        let w = road.picture[0];
+                        letters += astray(picture, &truth, |i| road.letter(i as u32 % w, i as u32 / w));
+                        show(&format!("mvfg-{sky}-{rate}-{factor}x-{k}-{how}"), road.picture, picture);
+                        show(&format!("mvfg-{sky}-{rate}-{factor}x-{k}-truth"), road.picture, &truth);
+                        for ((place, there), sum) in places(&road, time).into_iter().zip(&mut sums) {
+                            sum.0 = place;
+                            sum.1 += off(picture, &truth, &there).0 / count as f32;
+                            sum.2 += astray(picture, &truth, &there);
+                        }
+                    }
+                    for (place, mean, far) in sums {
+                        line += &format!(" {place} {mean:.2} / {};", far / count);
+                    }
+                    println!("{line} letters {}; {:.2} ms", letters / count, mvfg_time(&mut warp, &road, count));
+                }
+            }
+        }
+    }
 }

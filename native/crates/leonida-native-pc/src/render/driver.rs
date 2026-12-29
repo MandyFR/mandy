@@ -1,5 +1,7 @@
 //! What the driver and Windows do about pipelines beside us (`docs/PC_RENDER.md`, "Pipelines before play").
 //!
+//! AMD keeps its finished code under AMD\DxcCache. Track the primary process's archives separately from Windows' cache.
+//!
 //! NVIDIA's driver and Windows each keep something of every pipeline, in files that belong to the path of the program ([`files`]).
 //!
 //! Windows' has the finished code of the card ([`Place`]). Nothing else has it: neither what the driver gives us to keep nor a library of Direct3D's. A pipeline
@@ -11,6 +13,7 @@
 //! deletes it ([`forget`]), and what there is of it the driver has to open while the game starts, for a program nobody needs ([`wake`]).
 use std::collections::BTreeSet;
 use std::ffi::c_void;
+use std::io::Read;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -23,6 +26,7 @@ use windows::Win32::System::ProcessStatus::K32GetMappedFileNameW;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
 use windows::core::Interface;
 
+use super::filling::Memory;
 use crate::d3d::err;
 
 const WAKE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wake.dxil"));
@@ -44,11 +48,69 @@ pub(super) fn with_its_own(device: &ID3D12Device) -> &'static str {
 /// Tells the driver that nothing it has found out about the programs while they ran is of use any more. By that it compiles some of them again, on two
 /// threads of its own beside the game, and puts them into Windows' file: `LEONIDA_NATIVE_RENDER_LEARN=0` says it every second, to see what the learning is
 /// worth and what it costs. (Not to do such a thing at all it can only be told where the PC is set up for developers.)
-pub(super) fn learnt_nothing(device: &ID3D12Device) -> Result<(), String> {
+fn learnt(device: &ID3D12Device, what: Learnt) -> Result<(), String> {
     let device = device.cast::<ID3D12Device6>().map_err(err("a device that learns"))?;
+    let action = match what {
+        Learnt::Enough => D3D12_MEASUREMENTS_ACTION_COMMIT_RESULTS,
+        Learnt::Nothing => D3D12_MEASUREMENTS_ACTION_DISCARD_PREVIOUS,
+    };
     // SAFETY: a plain call; there is nothing to signal.
-    unsafe { device.SetBackgroundProcessingMode(D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED, D3D12_MEASUREMENTS_ACTION_DISCARD_PREVIOUS, None, None) }
-        .map_err(err("what the driver learnt"))
+    unsafe { device.SetBackgroundProcessingMode(D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED, action, None, None) }.map_err(err("what the driver learnt"))
+}
+
+/// What the driver is told of its measuring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Learnt {
+    /// It ends the compiling that goes with it.
+    Enough,
+    Nothing,
+}
+
+/// What it is told, and every how many seconds, for `LEONIDA_NATIVE_RENDER_LEARN`. By itself: that it is enough, while DLSS generates pictures. NVIDIA's
+/// compiler can fail in that work then (in `nvwgf2umx.dll`), and the game ends with it. (As the usual engine's `LEONIDA_DRIVER_WORK`.)
+fn told(asked: Option<&str>, dlss_generates: bool) -> Option<(Learnt, u64)> {
+    const ENOUGH: Option<(Learnt, u64)> = Some((Learnt::Enough, 10));
+    match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0") => Some((Learnt::Nothing, 1)),
+        Some("1") => None,
+        Some("enough") => ENOUGH,
+        _ => ENOUGH.filter(|_| dlss_generates),
+    }
+}
+
+/// Tells it, a turn a second.
+pub(super) struct Learning {
+    device: ID3D12Device,
+    asked: Option<String>,
+    /// The last thing it was told; an error is the last word.
+    said: Option<Learnt>,
+    refused: bool,
+}
+
+impl Learning {
+    pub(super) fn of(device: &ID3D12Device) -> Learning {
+        Learning { device: device.clone(), asked: std::env::var("LEONIDA_NATIVE_RENDER_LEARN").ok(), said: None, refused: false }
+    }
+
+    pub(super) fn turn(&mut self, turn: u64) {
+        let dlss = || super::generate::makes() && super::generate::stands().1 == super::generate::Generator::Dlss;
+        let Some((what, every)) = told(self.asked.as_deref(), dlss()).filter(|_| !self.refused) else { return };
+        if !turn.is_multiple_of(every) {
+            return;
+        }
+        match learnt(&self.device, what) {
+            Err(why) => {
+                self.refused = true;
+                tracing::warn!(why, "PC renderer: the driver goes on learning");
+            }
+            Ok(()) if self.said != Some(what) => {
+                self.said = Some(what);
+                let what = if what == Learnt::Enough { "it has learnt enough of the programs" } else { "what it learnt of the programs is of no use" };
+                tracing::info!("PC renderer: the driver is told every {every} s that {what} (LEONIDA_NATIVE_RENDER_LEARN)");
+            }
+            Ok(()) => {}
+        }
+    }
 }
 
 /// A number no start had before, as far as anybody can tell.
@@ -155,6 +217,25 @@ pub(super) fn files() -> Vec<String> {
 }
 
 const WINDOWS: &str = r"D3DSCache\";
+const AMD: &str = r"AMD\DxcCache\";
+const AMD_PREFIX: &str = "amd-";
+/// So much memory has to be left for the game and everybody else.
+const FOR_THE_GAME: u64 = 12 << 30;
+
+/// Reads a file of no more than so many bytes for nothing but that Windows has it in memory then.
+fn read_through(file: &Path, most: u64) -> std::io::Result<Option<u64>> {
+    let mut file = std::fs::File::open(file)?;
+    if file.metadata()?.len() > most {
+        return Ok(None);
+    }
+    let (mut some, mut all) = (vec![0u8; 4 << 20], 0);
+    loop {
+        match file.read(&mut some)? {
+            0 => return Ok(Some(all)),
+            n => all += n as u64,
+        }
+    }
+}
 
 fn number(n: &str) -> bool {
     (1..=16).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_hexdigit())
@@ -164,34 +245,141 @@ fn local() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
 }
 
-/// Where Windows keeps the finished code of a program's pipelines: the file of a folder that is named after the card.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Whether AMD's driver has archives of its own open, by the names [`files`] said.
+pub(super) fn of_amd(names: &[String]) -> bool {
+    names.iter().any(|name| name.starts_with(AMD))
+}
+
+/// Files containing the finished code for a program. The driver owns them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Place {
-    /// The folder's name.
+    /// Windows cache folder, or amd- followed by the program number.
     pub name: String,
-    /// When the file was made. (Another one is made when somebody deletes it.)
+    /// Windows file creation time or the identity of the AMD archive set.
     pub made: u64,
-    /// How long it was when somebody looked. (It only grows.)
+    /// Total size when preparation completed.
     pub bytes: u64,
+    /// AMD archives in deterministic filename order. Windows has a single file.
+    pub sizes: Vec<u64>,
 }
 
 impl Place {
     /// The one among a program's files, `names` as [`files`] said them there. (Only the smallest of the folder's files is seen in the process.)
-    pub(super) fn among(names: &[String]) -> Option<Place> {
-        Self::among_in(&local()?, names)
+    /// `amd`: the card is one of AMD's: its driver's own archives count if it has any open, and only the first process's.
+    pub(super) fn among(names: &[String], amd: bool) -> Option<Place> {
+        Self::among_in(&local()?, names, amd && of_amd(names))
     }
 
-    fn among_in(local: &Path, names: &[String]) -> Option<Place> {
+    fn among_in(local: &Path, names: &[String], amd: bool) -> Option<Place> {
+        if amd {
+            // The compiler must have mapped the primary archive itself. Another
+            // program or a concurrent process's numbered copy is insufficient.
+            let mut programs = names.iter().filter_map(|name| Self::primary(name.strip_prefix(AMD)?));
+            let program = programs.next()?;
+            if programs.any(|other| other != program) {
+                return None;
+            }
+            return Self::of_amd(local, program);
+        }
         let folder = names.iter().find_map(|name| name.strip_prefix(WINDOWS)?.split_once('\\')?.0.into()).filter(|name: &&str| number(name))?;
         Self::now(local, folder)
     }
 
+    fn primary(name: &str) -> Option<&str> {
+        let (program, _) = name.split_once('.')?;
+        (number(program) && name.ends_with(".0.parc") && !name.contains(['/', '\\'])).then_some(program)
+    }
+
+    fn of_amd(local: &Path, program: &str) -> Option<Place> {
+        if !number(program) {
+            return None;
+        }
+        let mut files = Vec::new();
+        for file in std::fs::read_dir(local.join(AMD)).ok()? {
+            let file = file.ok()?;
+            let name = file.file_name();
+            let Some(name) = name.to_str().filter(|name| Self::primary(name) == Some(program)) else { continue };
+            // Directory sizes can lag writes to an open file on Windows.
+            let meta = std::fs::symlink_metadata(file.path()).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            files.push((name.to_owned(), meta.creation_time(), meta.len()));
+        }
+        // Track every archive, including a replaced older file hidden by
+        // growth of a newer one. Enumeration order and ordinary growth vary.
+        files.sort_unstable();
+        let mut identity = super::compiled::NAMELESS;
+        let mut bytes = 0u64;
+        let mut sizes = Vec::with_capacity(files.len());
+        for (name, created, len) in files {
+            sizes.push(len);
+            identity = super::compiled::name(super::compiled::name(identity, name.as_bytes()), &created.to_le_bytes());
+            bytes = bytes.checked_add(len)?;
+        }
+        (bytes > 0).then(|| Place { name: format!("{AMD_PREFIX}{program}"), made: identity as u64, bytes, sizes })
+    }
+
+    pub(super) fn is_amd(&self) -> bool {
+        self.name.strip_prefix(AMD_PREFIX).is_some_and(number)
+    }
+
+    /// The completion index can outlive a readiness marker or executable.
+    /// Keep the minimum size of each archive alongside that index. A lost
+    /// or incomplete snapshot means the old completions cannot be trusted.
+    pub(super) fn remember_sizes(&self, folder: &Path) -> std::io::Result<()> {
+        if !self.is_amd() {
+            return Ok(());
+        }
+        let bytes: Vec<_> = std::iter::once(self.made).chain(self.sizes.iter().copied()).flat_map(u64::to_le_bytes).collect();
+        std::fs::write(folder.join(format!("{}.sizes", self.name)), bytes)
+    }
+
+    pub(super) fn read_sizes(&mut self, folder: &Path) -> Option<()> {
+        if !self.is_amd() {
+            return Some(());
+        }
+        let bytes = std::fs::read(folder.join(format!("{}.sizes", self.name))).ok()?;
+        let (sizes, tail) = bytes.strip_prefix(&self.made.to_le_bytes())?.as_chunks::<8>();
+        if sizes.is_empty() || !tail.is_empty() {
+            return None;
+        }
+        self.sizes = sizes.iter().copied().map(u64::from_le_bytes).collect();
+        Some(())
+    }
+
+    fn covers(&self, before: &Place) -> bool {
+        self.made == before.made && self.bytes >= before.bytes && self.sizes.len() == before.sizes.len()
+            && self.sizes.iter().zip(&before.sizes).all(|(now, old)| now >= old)
+    }
+
+    pub(super) fn can_resume(&self, folder: &Path) -> bool {
+        if !self.is_amd() {
+            return true;
+        }
+        let mut previous = Place { name: self.name.clone(), made: self.made, ..Default::default() };
+        previous.read_sizes(folder).is_some() && self.covers(&previous)
+    }
+
     fn now(local: &Path, folder: &str) -> Option<Place> {
+        Self::file(local, folder).map(|(_, file)| Place { name: folder.to_owned(), made: file.creation_time(), bytes: file.len(), sizes: Vec::new() })
+    }
+
+    /// Windows' file itself.
+    fn file(local: &Path, folder: &str) -> Option<(PathBuf, std::fs::Metadata)> {
         let all = std::fs::read_dir(local.join(WINDOWS).join(folder)).ok()?.flatten().map(|file| file.path());
         // (There is one more for Direct3D's own. Both begin with the same length.)
         let of_card = |path: &PathBuf| path.extension().is_some_and(|e| e == "dxcache") && path.to_string_lossy().contains("_VEN_");
-        let file = all.filter(of_card).filter_map(|path| std::fs::metadata(path).ok()).max_by_key(std::fs::Metadata::len)?;
-        Some(Place { name: folder.to_owned(), made: file.creation_time(), bytes: file.len() })
+        all.filter(of_card).filter_map(|path| std::fs::metadata(&path).ok().map(|file| (path, file))).max_by_key(|(_, file)| file.len())
+    }
+
+    /// Reads Windows' file from one end to the other if the PC has the memory for it, and for all the game takes: Windows keeps what was read as long as
+    /// nobody needs the memory. The driver looks a program up in hundreds of small reads, and a draw waits for that when it is one no run has drawn with
+    /// before. So many bytes; none: there is too little memory.
+    pub(super) fn read_ahead(&self) -> std::io::Result<Option<u64>> {
+        let file = local().and_then(|local| Self::file(&local, &self.name)).ok_or(std::io::ErrorKind::NotFound)?.0;
+        let free = Memory::now().map_or(0, |m| m.free());
+        read_through(&file, free.saturating_sub(FOR_THE_GAME))
     }
 
     /// It is there still, with all that was in it.
@@ -200,11 +388,26 @@ impl Place {
     }
 
     fn is_in(&self, local: &Path) -> bool {
-        number(&self.name) && Self::now(local, &self.name).is_some_and(|now| now.made == self.made && now.bytes >= self.bytes)
+        let now = match self.name.strip_prefix(AMD_PREFIX) {
+            Some(program) => Self::of_amd(local, program),
+            None if number(&self.name) => Self::now(local, &self.name),
+            None => None,
+        };
+        now.is_some_and(|now| now.covers(self))
     }
 }
 
-/// The time the threads of this process took that the driver compiles on with behind everybody.
+/// The threads of this process that the driver compiles on with behind everybody.
+fn its_threads() -> impl Iterator<Item = u32> {
+    leonida_native_loader::Thread::others().into_iter().filter(|t| t.name().starts_with("D3D Background")).map(|t| t.id())
+}
+
+/// Puts the new ones among them aside, if that is asked for ([`super::driver_aside`]).
+pub(super) fn put_aside(placed: &mut Vec<u32>) {
+    super::driver_aside::put(its_threads(), placed);
+}
+
+/// The time they took.
 pub(super) fn behind() -> Duration {
     let of = |id| {
         // SAFETY: a handle for the one question, closed behind it.
@@ -218,7 +421,7 @@ pub(super) fn behind() -> Duration {
             Some(Duration::from_nanos((hundreds(kernel) + hundreds(user)) * 100))
         }
     };
-    leonida_native_loader::Thread::others().iter().filter(|t| t.name().starts_with("D3D Background")).filter_map(|t| of(t.id())).sum()
+    its_threads().filter_map(of).sum()
 }
 
 /// Thousandths of a millisecond a second, by the last two looks.
@@ -316,10 +519,24 @@ mod tests {
     }
 
     #[test]
-    fn what_the_driver_learnt_may_be_thrown_away() {
+    fn a_file_is_read_through_if_there_is_room_for_it() {
+        let local = crate::render::compiled::tests::folder("through");
+        std::fs::create_dir_all(&local).unwrap();
+        let file = local.join("some.dxcache");
+        std::fs::write(&file, vec![3; (4 << 20) + 5]).unwrap();
+        assert_eq!(read_through(&file, 5 << 20).unwrap(), Some((4 << 20) + 5));
+        assert_eq!(read_through(&file, 4 << 20).unwrap(), None);
+        assert!(read_through(&local.join("none"), u64::MAX).is_err() && Memory::now().unwrap().free() > 0);
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    #[test]
+    fn what_the_driver_learnt_may_be_thrown_away_or_be_enough() {
         let Some(gpu) = Gpu::get() else { return };
         // (Without Windows' developer mode. To keep it from learning at all would take that.)
-        assert_eq!(learnt_nothing(&gpu.device), Ok(()));
+        for what in [Learnt::Nothing, Learnt::Enough] {
+            assert_eq!(learnt(&gpu.device, what), Ok(()), "{what:?}");
+        }
     }
 
     #[test]
@@ -329,12 +546,12 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let file = |name: &str, bytes: usize| std::fs::write(folder.join(name), vec![1; bytes]).unwrap();
         let names = [r"NVIDIA\DXCache\0002a91a6a9d96db.nvph", r"D3DSCache\5b2c7ac7e4c6900b\6F75_VEN_10DE&DEV_2F04.dxcache-shm"].map(str::to_owned);
-        assert_eq!(Place::among_in(&local, &names), None, "nothing is in it");
+        assert_eq!(Place::among_in(&local, &names, false), None, "nothing is in it");
         file("F4EB.dxcache", 4000);
-        assert_eq!(Place::among_in(&local, &names), None, "the other one");
+        assert_eq!(Place::among_in(&local, &names, false), None, "the other one");
         file("6F75_VEN_10DE&DEV_2F04.dxcache", 1000);
         file("6F75_VEN_10DE&DEV_2F04.dxcache-wal", 5000);
-        let place = Place::among_in(&local, &names).unwrap();
+        let place = Place::among_in(&local, &names, false).unwrap();
         assert_eq!((&*place.name, place.bytes), ("5b2c7ac7e4c6900b", 1000));
         assert!(place.is_in(&local));
         file("6F75_VEN_10DE&DEV_2F04.dxcache", 1200);
@@ -348,10 +565,57 @@ mod tests {
         assert!(!place.is_in(&local));
         // (Names nobody says, which nothing may come of.)
         for name in [r"D3DSCache\..\Else", r"D3DSCache\loose.txt", ""] {
-            assert_eq!(Place::among_in(&local, &[name.to_owned()]), None);
+            assert_eq!(Place::among_in(&local, &[name.to_owned()], false), None);
         }
-        assert!(!Place { name: "..".into(), made: 0, bytes: 0 }.is_in(&local));
+        assert!(!Place { name: "..".into(), made: 0, bytes: 0, ..Default::default() }.is_in(&local));
         let _ = std::fs::remove_dir_all(&local);
+    }
+
+    /// Only the primary AMD archives for this program can confirm preparation.
+    #[test]
+    fn amd_cache_requires_the_same_primary_archives() {
+        let local = crate::render::compiled::tests::folder("place-amd");
+        let folder = local.join(r"AMD\DxcCache");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = |name: &str, bytes: usize| std::fs::write(folder.join(name), vec![1; bytes]).unwrap();
+        let mut names = [r"D3DSCache\5b2c7ac7e4c6900b\6F75_VEN_1002&DEV_73FF.dxcache-shm", r"AMD\DxcCache\c9675185.71357db9.7deb3888.d874c1e2.1.parc"].map(str::to_owned);
+        assert_eq!(Place::among_in(&local, &names, true), None, "nothing is there");
+        file("c9675185.71357db9.7deb3888.d874c1e2.1.parc", 70);
+        file("f8c70aa9.71357db9.7deb3888.d874c1e2.0.parc", 900);
+        assert_eq!(Place::among_in(&local, &names, true), None, "only a second process' file, and another program's");
+        file("c9675185.71357db9.7deb3888.d874c1e2.0.parc", 1000);
+        file("c9675185.71357db9.a4a986a3.d874c1e2.0.parc", 200);
+        assert_eq!(Place::among_in(&local, &names, true), None, "only the secondary file was mapped");
+        names[1] = r"AMD\DxcCache\c9675185.71357db9.7deb3888.d874c1e2.0.parc".into();
+        assert_eq!(Place::among_in(&local, &names, false), None, "non-AMD lookup");
+        let place = Place::among_in(&local, &names, true).unwrap();
+        assert_eq!((&*place.name, place.bytes), ("amd-c9675185", 1200));
+        assert!(place.is_amd() && place.is_in(&local));
+        file("c9675185.71357db9.a4a986a3.d874c1e2.0.parc", 10);
+        assert!(!place.is_in(&local), "it shrank");
+        file("c9675185.71357db9.a4a986a3.d874c1e2.0.parc", 1500);
+        assert!(place.is_in(&local), "it grew");
+
+        file("c9675185.71357db9.7deb3888.d874c1e2.0.parc", 100);
+        assert!(!place.is_in(&local), "the other archive grew enough to hide a loss");
+        file("c9675185.71357db9.7deb3888.d874c1e2.0.parc", 1000);
+        assert!(!Place { made: place.made ^ 1, ..place.clone() }.is_in(&local), "made anew");
+        std::fs::remove_file(folder.join("c9675185.71357db9.7deb3888.d874c1e2.0.parc")).unwrap();
+        assert!(!place.is_in(&local), "somebody reset the driver's cache");
+        names[0] = r"AMD\DxcCache\f8c70aa9.71357db9.7deb3888.d874c1e2.0.parc".into();
+        assert_eq!(Place::among_in(&local, &names, true), None, "ambiguous program");
+        for name in ["amd-..", "amd-", "amd-123456789abcdef01"] {
+            assert!(!Place { name: name.into(), made: 0, bytes: 0, ..Default::default() }.is_in(&local));
+        }
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    #[test]
+    fn it_has_learnt_enough_while_dlss_generates_pictures() {
+        let of = |asked| [false, true].map(|dlss| told(asked, dlss));
+        let (enough, nothing) = (Some((Learnt::Enough, 10)), Some((Learnt::Nothing, 1)));
+        assert_eq!([None, Some(""), Some("what")].map(of), [[None, enough]; 3]);
+        assert_eq!([Some("0"), Some(" 1 "), Some("Enough")].map(of), [[nothing; 2], [None; 2], [enough; 2]]);
     }
 
     #[test]
@@ -372,7 +636,7 @@ mod tests {
         let number = now();
         let took = [number, number, number, number ^ 1, number ^ 2].map(|n| compile(&gpu.device, n).expect("a pipeline").as_secs_f64() * 1000.0);
         println!("woken in {:.1} ms; then a new number, twice the same, two new: {took:.2?} ms", first.as_secs_f64() * 1000.0);
-        println!("kept in {:?}: {:?}", files(), Place::among(&files()));
+        println!("kept in {:?}: {:?}", files(), Place::among(&files(), true));
         let mut looks = 0;
         quiet(&mut |_| {
             looks += 1;

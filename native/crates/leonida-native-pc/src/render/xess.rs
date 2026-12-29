@@ -59,13 +59,23 @@ pub(super) fn leave(upscaler: Option<Upscaler>) {
     left.extend(upscaler.map(|upscaler| (Instant::now(), upscaler)));
 }
 
+/// Has the library make a context, and says whether the card was there before and behind that. It works on the card meanwhile, and its calls fail
+/// for whatever took the card before: a card lost in the world's first picture had both in one line. `before`: there was one for other sizes.
+fn made(before: bool, make: impl FnOnce() -> Result<Upscaler, String>) -> Result<Upscaler, String> {
+    let card = || super::card::get().map_or_else(|| "not known".to_owned(), |card| super::card::standing(&card.device));
+    let (began, was) = (Instant::now(), card());
+    tracing::info!("XeSS: a context is made ({}); the card is {was}", if before { "in the place of one for other sizes" } else { "none was in use" });
+    make().map_err(|why| format!("{why}; the card was {was} before that and is {} now, {} ms later", card(), began.elapsed().as_millis()))
+}
+
 /// Records a picture with `with`, or with a new one if that is for other sizes. `flags`: what the engine says of its pictures.
 ///
 /// `textures`: the picture, how it moved, its depth, and where it goes; all of them lie as compute programs read and write them.
 pub(super) fn record(list: &ID3D12GraphicsCommandList7, with: &mut Option<Upscaler>, flags: u32, textures: [&ID3D12Resource; 4], given: &Given) -> Result<(), String> {
     if !with.as_ref().is_some_and(|upscaler| upscaler.takes(given)) {
+        let before = with.is_some();
         leave(with.take());
-        *with = Some(Upscaler::new(flags, given.render, given.upscale)?);
+        *with = Some(made(before, || Upscaler::new(flags, given.render, given.upscale))?);
     }
     with.as_ref().ok_or("it is not made")?.record(list.as_raw(), textures.map(|t| t.as_raw()), given)
 }
@@ -75,6 +85,14 @@ mod tests {
     use super::super::fsr::tests::{FLAGS, LARGE, SMALL, a_square_is_made_larger};
     use super::super::testgpu::Gpu;
     use super::*;
+
+    #[test]
+    fn a_context_that_fails_says_how_the_card_was() {
+        let why = made(false, || Err("no".to_owned())).err().unwrap();
+        assert!(why.starts_with("no; the card was ") && why.contains(" before that and is ") && why.ends_with(" ms later"), "{why}");
+        let Some(gpu) = Gpu::get() else { return };
+        assert_eq!(super::super::card::standing(&gpu.device), "there");
+    }
 
     /// Intel's own library, where `LEONIDA_XESS_PATH` names a folder with it: a light square is as sharp and where it was in the larger picture.
     #[test]

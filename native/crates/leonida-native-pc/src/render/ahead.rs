@@ -10,7 +10,8 @@ use std::fs::{File, OpenOptions};
 use std::hash::Hasher;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError, mpsc};
+use std::thread::JoinHandle;
 
 use super::compiled::{NAMELESS, Name, name};
 use super::created;
@@ -47,8 +48,55 @@ fn sum(words: &[u8]) -> u64 {
 
 /// What was ever drawn with, in a file.
 pub(crate) struct Drawn {
-    /// The file, written at its end, and the names of what stands in it. (By what the descriptions say: their bytes differ from run to run.)
-    known: Mutex<(File, HashSet<Name>)>,
+    /// Who writes at the file's end, and the names of what stands in it. (By what the descriptions say: their bytes differ from run to run.)
+    known: Mutex<(End, HashSet<Name>)>,
+    /// The thread behind [`End::Beside`].
+    writer: Option<JoinHandle<()>>,
+}
+
+/// The end of the file. Who has something for it is about to draw, or ends a frame, and a virus scanner may hold a write up for some milliseconds: a thread
+/// of its own writes, in the order things were handed over. What is on its way when the game ends is met anew by the next run.
+/// `LEONIDA_NATIVE_RENDER_DRAWN_BESIDE=0`: whoever has it writes it, as before.
+enum End {
+    Beside(mpsc::Sender<Vec<u8>>),
+    Here(File),
+    /// Nobody writes any more.
+    Closed,
+}
+
+impl End {
+    fn put(&mut self, record: Vec<u8>) {
+        // (Not written: the next run meets it anew.)
+        match self {
+            End::Beside(to) => _ = to.send(record),
+            End::Here(file) => _ = file.write_all(&record),
+            End::Closed => {}
+        }
+    }
+}
+
+/// `file`, written by a thread of its own if there can be one.
+fn end(file: File, beside: bool) -> (End, Option<JoinHandle<()>>) {
+    if !beside {
+        return (End::Here(file), None);
+    }
+    let Ok(mut theirs) = file.try_clone() else { return (End::Here(file), None) };
+    let (to, from) = mpsc::channel::<Vec<u8>>();
+    let writes = move || from.into_iter().for_each(|record| _ = theirs.write_all(&record));
+    match std::thread::Builder::new().name("pc-drawn".into()).spawn(writes) {
+        Ok(thread) => (End::Beside(to), Some(thread)),
+        Err(_) => (End::Here(file), None),
+    }
+}
+
+impl Drop for Drawn {
+    /// What was handed over is written before it is gone.
+    fn drop(&mut self) {
+        self.known.get_mut().unwrap_or_else(PoisonError::into_inner).0 = End::Closed;
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+    }
 }
 
 /// What a file says: its pipelines as they were met, with the engine's words for each; how many of them stand before each list of names, and which
@@ -116,6 +164,12 @@ fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 impl Drawn {
     /// The list of a folder, and what stands in it: first what this run is likely to draw with.
     pub(crate) fn open(folder: &Path) -> Result<(Drawn, Vec<Wanted>), String> {
+        const SWITCH: &str = "LEONIDA_NATIVE_RENDER_DRAWN_BESIDE";
+        Self::written(folder, std::env::var_os(SWITCH).is_none() || leonida_native_core::switch::on(SWITCH))
+    }
+
+    /// The same; `beside`: a thread of its own writes what is new.
+    fn written(folder: &Path, beside: bool) -> Result<(Drawn, Vec<Wanted>), String> {
         let path = folder.join(FILE);
         let of = |e: std::io::Error| format!("{}: {e}", path.display());
         std::fs::create_dir_all(folder).map_err(of)?;
@@ -138,26 +192,26 @@ impl Drawn {
             file.write_all(TAG).map_err(of)?;
         }
         let known = said.names.keys().copied().collect();
-        Ok((Drawn { known: Mutex::new((file, known)) }, order.iter().map(|&i| said.met[i].0.clone()).collect()))
+        let (end, writer) = end(file, beside);
+        Ok((Drawn { known: Mutex::new((end, known)), writer }, order.iter().map(|&i| said.met[i].0.clone()).collect()))
     }
 
     /// Something is drawn with a pipeline. `words`: how the engine described it.
     pub(crate) fn note(&self, of: &Pipeline, quad: bool, words: &[u8]) {
         let name = name_of(of, quad);
         let mut k = self.known.lock().unwrap_or_else(PoisonError::into_inner);
-        let (file, known) = &mut *k;
-        if !known.insert(name) {
-            return;
+        let (end, known) = &mut *k;
+        if known.insert(name) {
+            end.put(record(words, u32::from(quad)));
         }
-        // (Not written: the next run meets it anew.)
-        let _ = file.write_all(&record(words, u32::from(quad)));
     }
 
     /// These were drawn with in the last minutes, the latest first: the next start makes them before others.
     pub(crate) fn lately(&self, names: &[Name]) {
         if !names.is_empty() {
             let words: Vec<u8> = NAMES.into_iter().chain(names.iter().flat_map(|n| n.to_le_bytes())).collect();
-            let _ = self.known.lock().unwrap_or_else(PoisonError::into_inner).0.write_all(&record(&words, USED));
+            let record = record(&words, USED);
+            self.known.lock().unwrap_or_else(PoisonError::into_inner).0.put(record);
         }
     }
 
@@ -193,6 +247,11 @@ const FADES: [(bool, bool, &[i32]); 4] = [(true, true, &[10]), (true, true, &[41
 
 fn of_the_world((mesh, pixel, targets, depth): &(bool, bool, Vec<i32>, i32)) -> bool {
     *depth == WORLD_DEPTH && (*pixel && WORLD.contains(&&**targets) || FADES.contains(&(*mesh, *pixel, &**targets)))
+}
+
+/// Whether the engine may draw with it in the form with the quad mask, before anybody saw it do so.
+pub(super) fn may_fade(of: &Pipeline) -> bool {
+    kind(of).is_some_and(|k| of_the_world(&k))
 }
 
 /// The pipelines of `all` and `drawn`, those that the game will most likely want first, each with a number for that: what was drawn with (0), what is
@@ -439,6 +498,27 @@ pub(super) mod tests {
         assert!(Drawn::open(&at).expect("a list").1.is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), TAG);
         let _ = std::fs::remove_dir_all(&at);
+    }
+
+    #[test]
+    fn a_thread_of_its_own_writes_the_same_file() {
+        let files = [true, false].map(|beside| {
+            let at = folder(if beside { "drawn-beside" } else { "drawn-here" });
+            let (drawn, _) = Drawn::written(&at, beside).expect("a list");
+            assert_eq!(drawn.writer.is_some(), beside);
+            for h in 0..500 {
+                drawn.note(&of(&compute(h)), false, &compute(h));
+                if h % 100 == 99 {
+                    drawn.lately(&[name_of(&of(&compute(h - 50)), false)]);
+                }
+            }
+            drop(drawn);
+            let file = std::fs::read(at.join(FILE)).unwrap();
+            let _ = std::fs::remove_dir_all(&at);
+            file
+        });
+        assert_eq!((Said::of(&files[0]).met.len(), Said::of(&files[0]).lists.len(), Said::of(&files[0]).whole), (500, 5, files[0].len()));
+        assert!(files[0] == files[1], "in the order things were handed over");
     }
 
     #[test]

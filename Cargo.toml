@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "apps/*"]
 
 [workspace.package]
-version = "2.2.2"
+version = "2.2.4"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
@@ -20,6 +20,8 @@ leonida-shader = { path = "crates/leonida-shader" }
 leonida-formats = { path = "crates/leonida-formats" }
 leonida-pipeline = { path = "crates/leonida-pipeline" }
 leonida-game = { path = "crates/leonida-game" }
+leonida-sooner = { path = "crates/leonida-sooner" }
+leonida-time-left = { path = "crates/leonida-time-left" }
 leonida-tracy = { path = "crates/leonida-tracy" }
 leonida-ultrawide = { path = "crates/leonida-ultrawide" }
 leonida-menu = { path = "crates/leonida-menu" }

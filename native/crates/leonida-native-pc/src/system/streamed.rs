@@ -7,11 +7,11 @@
 //! A chunk of up to 61,441 bytes takes slots of 4 KiB in a page it shares with others of its kind. A larger one takes whole pages, from an address
 //! that is a multiple of the next power of two: that makes it easy to find room and to join what comes back, and wastes nothing but addresses.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::aim::{Aim, KINDS, TEXTURES};
+use super::aim::{self, Aim, KINDS, Press, TEXTURES};
 use super::memory::{self, PAGE};
 
 const SLOT: usize = 4 << 10;
@@ -159,18 +159,32 @@ impl Kept {
         Kept { is: vec![0; (pages as usize).div_ceil(64)].into(), pages: 0, order: VecDeque::new(), most }
     }
 
-    fn has(&self, page: u32) -> bool {
-        self.is[(page / 64) as usize] & 1 << (page % 64) != 0
+    /// A mask for each word touched by the half-open page range.
+    fn masks(page: u32, pages: u32) -> impl Iterator<Item = (usize, u64)> {
+        let end = page + pages;
+        (page / 64..end.div_ceil(64)).map(move |word| {
+            let base = word * 64;
+            let low = u64::MAX << page.saturating_sub(base);
+            let high = u64::MAX >> 64u32.saturating_sub(end - base);
+            (word as usize, low & high)
+        })
     }
 
     /// `pages` from `page` on are in use again. Whether all of them have memory.
+    #[inline]
     fn take(&mut self, page: u32, pages: u32) -> bool {
+        if pages == 1 {
+            let word = &mut self.is[(page / 64) as usize];
+            let mask = 1 << (page % 64);
+            let had = *word & mask != 0;
+            *word &= !mask;
+            self.pages -= u32::from(had);
+            return had;
+        }
         let mut had = 0;
-        for p in page..page + pages {
-            if self.has(p) {
-                self.is[(p / 64) as usize] &= !(1 << (p % 64));
-                had += 1;
-            }
+        for (word, mask) in Self::masks(page, pages) {
+            had += (self.is[word] & mask).count_ones();
+            self.is[word] &= !mask;
         }
         self.pages -= had;
         had == pages
@@ -178,27 +192,58 @@ impl Kept {
 
     /// They came back. `gone` gets those that have waited the longest, once there are too many: what is no longer kept has no memory.
     fn give(&mut self, page: u32, pages: u32, mut gone: impl FnMut(u32, u32)) {
-        for p in page..page + pages {
-            self.is[(p / 64) as usize] |= 1 << (p % 64);
+        if pages == 1 {
+            self.is[(page / 64) as usize] |= 1 << (page % 64);
+        } else {
+            for (word, mask) in Self::masks(page, pages) {
+                self.is[word] |= mask;
+            }
         }
         self.pages += pages;
         self.order.push_back((page, pages));
         while self.pages > self.most {
             let Some((from, n)) = self.order.pop_front() else { return };
-            let mut run = 0;
-            for p in from..from + n {
-                if self.has(p) {
-                    self.is[(p / 64) as usize] &= !(1 << (p % 64));
-                    self.pages -= 1;
-                    run += 1;
-                } else if run != 0 {
-                    gone(p - run, run);
-                    run = 0;
+            if n == 1 {
+                if self.take(from, n) {
+                    gone(from, 1);
                 }
+                continue;
             }
-            if run != 0 {
-                gone(from + n - run, run);
+            self.release(from, n, &mut gone);
+        }
+    }
+
+    /// A queued range may be partly or entirely in use again. Release each
+    /// remaining run once, even if it crosses several words.
+    fn release(&mut self, from: u32, n: u32, gone: &mut impl FnMut(u32, u32)) {
+        let (mut start, mut end) = (0, 0);
+        for (word, mask) in Self::masks(from, n) {
+            let mut live = self.is[word] & mask;
+            if live == 0 {
+                continue;
             }
+            self.is[word] &= !mask;
+            self.pages -= live.count_ones();
+            // Each run begins at the lowest set bit left in this word.
+            while live != 0 {
+                let bit = live.trailing_zeros();
+                let count = (live >> bit).trailing_ones();
+                let at = word as u32 * 64 + bit;
+                if at != end {
+                    if start < end {
+                        gone(start, end - start);
+                    }
+                    start = at;
+                }
+                end = at + count;
+                if bit + count == 64 {
+                    break;
+                }
+                live &= u64::MAX << (bit + count);
+            }
+        }
+        if start < end {
+            gone(start, end - start);
         }
     }
 }
@@ -531,6 +576,9 @@ mod place {
     pub const MOST: usize = 0x75D_DB98;
     pub const BUDGET: usize = 0x9C3_E060;
     pub const STARVED: usize = 0x98D_26D0;
+    /// While this byte is 1 the engine goes through what it shows each frame, and what matters least of a kind that is over its budget gets by with less.
+    /// The engine sets it when the pool begins to refuse something, and clears it when that is over; nobody else writes it.
+    pub const PRESSED: usize = 0x98C_C2A6;
     /// The budgets of ten kinds of things, and how much there is of each.
     pub const SHARES: usize = 0x98D_26E0;
     pub const OF_KINDS: usize = 0x9C3_E120;
@@ -541,13 +589,30 @@ mod place {
 static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
 static CAME_BACK: Condvar = Condvar::new();
 static ASKED: OnceLock<Asked> = OnceLock::new();
-/// The budgets while they follow the room on the card, and when they were looked at last.
-static AIM: Mutex<Option<(Aim, Instant)>> = Mutex::new(None);
+static AIM: Mutex<Option<Follows>> = Mutex::new(None);
+/// Whether the engine asks us what it may have ([`ASKS`]), whether it is pressed, and what the card had left a moment ago ([`UNKNOWN`]: nobody says).
+static ASKS_US: AtomicBool = AtomicBool::new(false);
+static PRESSED: AtomicBool = AtomicBool::new(false);
+static LEFT: AtomicI64 = AtomicI64::new(UNKNOWN);
+const UNKNOWN: i64 = i64::MIN;
+
+/// The budgets of a card with little memory, when they were looked at last, and whether the engine is pressed for them.
+struct Follows {
+    aim: Aim,
+    last: Instant,
+    /// They follow the room on the card. (What the player says stays.)
+    moves: bool,
+    press: Press,
+    /// What else holds of the card past the usual ([`aim::besides`]).
+    besides: u64,
+}
 
 /// What the pool has to know from others.
 pub struct Asked {
     /// How much the engine should aim to have streamed in; nothing: as much as it wants to. (See [`super::aim`].)
     pub target: Option<u64>,
+    /// How much less than that it begins with, for others have it ([`aim::taken`]).
+    pub taken: u64,
     /// That is only where it begins: it may have more while the card has room.
     pub follows: bool,
     /// Whether something is being read into these bytes.
@@ -592,16 +657,18 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
         // be there, such as a map or a phone, comes out of it too, and has nobody to make room for it.
         if let Some((asked, target)) = asked.and_then(|asked| Some((asked, asked.target?))).filter(|&(_, target)| target < budget) {
             let shares = of_kinds(place::SHARES);
-            let aim = Aim::new(shares.map(|share| share.load(Relaxed)), target, budget);
+            let start = aim::beginning(target, asked.taken, budget);
+            let aim = Aim::new(shares.map(|share| share.load(Relaxed)), target, budget).from(start, budget);
             shares.iter().zip(aim.now).for_each(|(share, now)| share.store(now, Relaxed));
             tracing::info!(
-                "streamed memory: the engine aims for {} MiB, in a pool of {} MiB{}",
-                target >> 20,
+                "streamed memory: the engine aims for {} MiB, in a pool of {} MiB{}{}",
+                start >> 20,
                 budget >> 20,
+                if start < target { format!(", {} less than it would for what other programs hold of the card, until the world is there", (target - start) >> 20) } else { String::new() },
                 if asked.follows { ", and for more while the card has room" } else { "" }
             );
-            if asked.follows {
-                *AIM.lock().unwrap_or_else(PoisonError::into_inner) = Some((aim, Instant::now()));
+            if asked.follows || ASKS_US.load(Relaxed) {
+                *AIM.lock().unwrap_or_else(PoisonError::into_inner) = Some(Follows { aim, last: Instant::now(), moves: asked.follows, press: Press::default(), besides: 0 });
             }
         }
         let awaited = asked.map_or((|_, _| false) as fn(usize, usize) -> bool, |asked| asked.awaited);
@@ -609,16 +676,101 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
     }
 }
 
-/// Once a second the budgets follow the room on the card.
+/// Whether the world has been there for long enough ([`aim::stands`]); `left`: for the log.
+fn world_stands(left: Option<i64>) -> bool {
+    static SINCE: OnceLock<Instant> = OnceLock::new();
+    static STANDS: OnceLock<()> = OnceLock::new();
+    if STANDS.get().is_some() {
+        return true;
+    }
+    let since = crate::render::frames::world_drawn().then(|| *SINCE.get_or_init(Instant::now));
+    let stands = aim::stands(since.map(|since| since.elapsed()));
+    if stands && STANDS.set(()).is_ok() {
+        let left = left.map_or("an unknown number of".into(), |left| (left >> 20).to_string());
+        tracing::info!("streamed memory: the world is there, and the card has {left} MiB left: from now on the budgets grow where there is room");
+    }
+    stands
+}
+
+/// `LEONIDA_NATIVE_STREAM_RAISE_EARLY=1`: the budgets grow while the game loads, too.
+fn raises_early() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_NATIVE_STREAM_RAISE_EARLY").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `LEONIDA_NATIVE_STREAM_BESIDES=0`: the budgets do not begin lower for what generated pictures, Ray Reconstruction and the like hold of the card.
+fn counts_besides() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::render::stays_on("LEONIDA_NATIVE_STREAM_BESIDES"))
+}
+
+/// The byte of the engine's that presses it ([`place::PRESSED`]).
+fn pressed() -> &'static AtomicU8 {
+    // SAFETY: a byte of the engine's, which it reads and writes as one, for as long as the program runs.
+    unsafe { AtomicU8::from_ptr((super::base() + place::PRESSED) as *mut u8) }
+}
+
+/// What the engine may have, as things stand ([`aim::allowed`]).
+extern "system" fn may_have() -> u64 {
+    // SAFETY: variables of the engine's, which it reads and writes word by word.
+    let [used, pool] = [place::USED, place::BUDGET].map(|rva| unsafe { AtomicU64::from_ptr((super::base() + rva) as *mut u64) }.load(Relaxed));
+    let now = |rva| of_kinds(rva).map(|figure| figure.load(Relaxed));
+    let left = Some(LEFT.load(Relaxed)).filter(|&left| left != UNKNOWN);
+    aim::allowed(used, pool, aim::room(now(place::OF_KINDS), now(place::SHARES)), PRESSED.load(Relaxed), left)
+}
+
+extern "system" fn beyond_that() -> u64 {
+    // SAFETY: as above.
+    let [used, pool] = [place::USED, place::BUDGET].map(|rva| unsafe { AtomicU64::from_ptr((super::base() + rva) as *mut u64) }.load(Relaxed));
+    aim::beyond(used, pool)
+}
+
+/// Where the engine asks how much it may have as it works out what has to go: once for that, and once for how much room to make beyond it, which grows
+/// from nothing to the answer within a second. The calls, as the build has them.
+const ASKS: [(usize, [u8; 5], extern "system" fn() -> u64); 2] =
+    [(0x3E4_48A0, [0xE8, 0x6B, 0x9C, 0x83, 0xFC], may_have), (0x3E4_46F4, [0xE8, 0xE7, 0x0C, 0x00, 0x00], beyond_that)];
+
+/// The engine is pressed, or not any more. (While its pool is full it sees to that byte itself.)
+fn press(press: &mut Press, used: [u64; KINDS], budgets: [u64; KINDS], left: Option<i64>) {
+    let room = aim::room(used, budgets);
+    let changed = press.step(room, left);
+    PRESSED.store(press.on, Relaxed);
+    if press.on {
+        // (Each time: the engine clears it when its pool was full and is not any more.)
+        pressed().store(1, Relaxed);
+    } else if changed && pool().is_some_and(|pool| pool.refused_in_a_row == 0) {
+        pressed().store(0, Relaxed);
+    }
+    if changed && press.on && press.times == 1 {
+        tracing::info!("streamed memory: the card is full, and there are {} MiB too much of textures: the engine shows less of what matters least", room.unsigned_abs() >> 20);
+    }
+}
+
+/// Once a second the budgets follow the room on the card, and the engine is pressed for them where there is none.
 pub(super) fn follow() {
-    let mut aim = AIM.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some((aim, last)) = aim.as_mut().filter(|(_, last)| last.elapsed() >= Duration::from_secs(1)) else { return };
+    let mut all = AIM.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(Follows { aim, last, moves, press: pressing, besides }) = all.as_mut().filter(|all| all.last.elapsed() >= Duration::from_secs(1)) else { return };
     *last = Instant::now();
     let (left, spare) = crate::render::card_memory_left().map_or((None, false), |(left, spare)| (Some(left), spare));
-    let before = aim.end();
-    if aim.step(of_kinds(place::OF_KINDS).map(|used| used.load(Relaxed)), left, spare) {
+    let (before, was) = (aim.end(), aim.now[TEXTURES]);
+    let stands = world_stands(left);
+    let more = spare && (stands || raises_early());
+    let used = of_kinds(place::OF_KINDS).map(|used| used.load(Relaxed));
+    LEFT.store(left.filter(|_| stands).unwrap_or(UNKNOWN), Relaxed);
+    if stands && ASKS_US.load(Relaxed) {
+        press(pressing, used, aim.now, left);
+    }
+    if *moves && stands && counts_besides() {
+        let now = crate::render::card_memory_of_the_rest().map_or(0, aim::besides);
+        if now != *besides {
+            *besides = now;
+            aim.beside(now);
+        }
+    }
+    if *moves && aim.step(used, left, more, stands) {
         of_kinds(place::SHARES).iter().zip(aim.now).for_each(|(share, now)| share.store(now, Relaxed));
-        if let Some(most) = aim.end().filter(|_| before != aim.end()) {
+        // (From below the least up to it: neither.)
+        if let Some(most) = aim.end().filter(|&most| before != aim.end() && (most || aim.now[TEXTURES] < was)) {
             let what = if most { "the card has room: the engine aims for as much as on the console" } else { "the card is full: the engine aims for less again" };
             tracing::debug!("streamed memory: {what}");
         }
@@ -631,6 +783,26 @@ fn kinds_line(used: [u64; KINDS], shares: [u64; KINDS], size: f32) -> String {
     let over: Vec<_> = over.map(|i| format!("kind {i} has {} of {} MiB", used[i] >> 20, shares[i] >> 20)).collect();
     let over = if over.is_empty() { String::new() } else { format!(", over their budget: {}", over.join(", ")) };
     format!("textures have {} of {} MiB and {:.0} % of their size{over}", used[TEXTURES] >> 20, shares[TEXTURES] >> 20, size * 100.0)
+}
+
+/// What the pool is full of, while lists are refused: the engine waits with whatever comes close until something else has gone.
+fn full_line(refused: u64, used: [u64; KINDS]) -> String {
+    if refused == 0 {
+        return String::new();
+    }
+    let kinds: Vec<_> = used.iter().map(|bytes| (bytes >> 20).to_string()).collect();
+    format!("; the pool is full: the ten kinds have {} MiB of it ({})", used.iter().sum::<u64>() >> 20, kinds.join(", "))
+}
+
+/// How often the engine was pressed for its budgets, and what comes off them.
+fn press_line() -> String {
+    let all = AIM.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some((p, besides)) = all.as_ref().map(|all| (all.press, all.besides)) else { return String::new() };
+    let besides = if besides == 0 { String::new() } else { format!("; the rest of the card's memory is {} MiB more than usual, which comes off the budgets", besides >> 20) };
+    if !ASKS_US.load(Relaxed) {
+        return besides;
+    }
+    format!("{besides}; pressed {} times, for {} s in all, by {} MiB at the most{}", p.times, p.seconds, p.most >> 20, if p.on { ", and now" } else { "" })
 }
 
 /// The engine wants the memory of a list. (What it passes first are the console's orders for its page tables.)
@@ -684,12 +856,15 @@ pub(super) fn aim() -> Option<[u64; 2]> {
 
 /// How it stands, for the log.
 pub(super) fn line() -> String {
+    // (Before the pool is locked: whoever presses has the two the other way round.)
+    let pressed = press_line();
     let Some(mut pool) = pool() else { return "streamed memory: none yet".into() };
     let counts = std::mem::take(&mut pool.counts);
     let figures = |rva| of_kinds(rva).map(|figure| figure.load(Relaxed));
     // SAFETY: a number of the engine's, which one of its threads writes.
     let size = f32::from_bits(unsafe { AtomicU32::from_ptr((super::base() + place::SIZE) as *mut u32) }.load(Relaxed));
-    let kinds = kinds_line(figures(place::OF_KINDS), figures(place::SHARES), size);
+    let used = figures(place::OF_KINDS);
+    let kinds = kinds_line(used, figures(place::SHARES), size) + &full_line(counts.over_budget, used) + &pressed;
     let mb = |bytes: &AtomicU64| bytes.load(Relaxed) >> 20;
     format!(
         "streamed memory: {} of {} MiB in use, {} at the most, {} MiB more kept; since the last line {} lists out, {} back, {} refused for the budget and {} for want \
@@ -709,10 +884,19 @@ pub(super) fn line() -> String {
 /// # Safety
 /// `base` is where the game's program is mapped, of the build this is for, and nothing of it runs yet.
 pub(super) unsafe fn install(base: usize, asked: Asked) -> Result<(), String> {
+    if asked.target.is_some() && crate::render::stays_on("LEONIDA_NATIVE_STREAM_PRESS") {
+        // SAFETY: calls of the build's, compared with how they are there, to functions that take nothing and give a number, as ours do. (One of the two
+        // alone does no harm: nobody is pressed then, and what is said is what the pool has.)
+        let asks = ASKS.iter().try_for_each(|(rva, call, ours)| unsafe { leonida_native_loader::call_site(base + rva, call, *ours as *const () as usize) }.map_err(|e| format!("+{rva:x}: {e}")));
+        match asks {
+            Ok(()) => ASKS_US.store(true, Relaxed),
+            Err(why) => tracing::warn!("streamed memory: the engine cannot be pressed for its budgets: {why}"),
+        }
+    }
     let _ = ASKED.set(asked);
     let replace = |what: &str, rva: usize, entry: &[u8], ours: usize| {
         // SAFETY: a function of the build's, compared with how it begins, and ours takes what it takes.
-        unsafe { leonida_native_loader::replace(base + rva, entry, ours) }.map_err(|e| format!("the pool of what is streamed, {what} at +{rva:x}: {e}"))
+        unsafe { super::take(&format!("the pool of what is streamed, {what}"), base, rva, entry, ours) }
     };
     replace("its beginning", 0x1E6_C110, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], begin as *const () as usize)?;
     replace("a list out", 0x14_C640, &[0x41, 0x56, 0x56, 0x57, 0x53], hand_out as *const () as usize)?;

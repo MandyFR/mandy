@@ -11,7 +11,8 @@ use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromRect, MonitorFromWindow,
+    DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW,
+    MonitorFromPoint, MonitorFromRect, MonitorFromWindow,
 };
 use windows_sys::Win32::UI::Input::Ime::{
     CFS_POINT, COMPOSITIONFORM, GCS_RESULTSTR, IACE_DEFAULT, ImmAssociateContextEx, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow,
@@ -216,11 +217,47 @@ fn frame_of(window: HWND) -> Option<[i32; 2]> {
     known.then(|| [size(&all)[0] - size(&inside)[0], size(&all)[1] - size(&inside)[1]])
 }
 
-/// A screen: all of it, and what the taskbar leaves of it.
-fn screen(of: HWND, otherwise: u32) -> (HMONITOR, RECT, RECT) {
-    // SAFETY: plain questions; the answer goes into a structure that says its size.
+/// The screen the game begins on: the one `LEONIDA_NATIVE_DISPLAY` names, or Windows' first.
+pub(crate) fn first() -> (HMONITOR, RECT, RECT) {
+    first_named(&std::env::var("LEONIDA_NATIVE_DISPLAY").unwrap_or_default())
+}
+
+/// The screen Windows has under this name (`\\.\DISPLAY2`), or its first.
+fn first_named(name: &str) -> (HMONITOR, RECT, RECT) {
+    unsafe extern "system" fn visit(monitor: HMONITOR, _: HDC, _: *mut RECT, all: LPARAM) -> i32 {
+        // SAFETY: the list below, which outlives the question.
+        unsafe { (*(all as *mut Vec<HMONITOR>)).push(monitor) };
+        1
+    }
+    let mut all: Vec<HMONITOR> = Vec::new();
+    // SAFETY: plain questions; `visit` only adds to the list.
     unsafe {
-        let monitor = MonitorFromWindow(of, otherwise);
+        EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(visit), &raw mut all as LPARAM);
+        let named = all.into_iter().find(|&monitor| name_of(monitor).eq_ignore_ascii_case(name.trim()));
+        about(named.unwrap_or_else(|| MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)))
+    }
+}
+
+fn name_of(monitor: HMONITOR) -> String {
+    // SAFETY: a plain question; the answer goes into a structure that says its size.
+    let name = unsafe {
+        let mut info: MONITORINFOEXW = std::mem::zeroed();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        GetMonitorInfoW(monitor, (&raw mut info).cast());
+        info.szDevice
+    };
+    String::from_utf16_lossy(name.split(|&c| c == 0).next().unwrap_or_default())
+}
+
+/// A window's screen: all of it, and what the taskbar leaves of it.
+fn screen(of: HWND, otherwise: u32) -> (HMONITOR, RECT, RECT) {
+    // SAFETY: a plain question.
+    about(unsafe { MonitorFromWindow(of, otherwise) })
+}
+
+fn about(monitor: HMONITOR) -> (HMONITOR, RECT, RECT) {
+    // SAFETY: a plain question; the answer goes into a structure that says its size.
+    unsafe {
         let mut info: MONITORINFO = std::mem::zeroed();
         info.cbSize = size_of::<MONITORINFO>() as u32;
         GetMonitorInfoW(monitor, &mut info);
@@ -237,7 +274,8 @@ fn ordinary_place(of: HWND) -> RECT {
     let mut frame = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     // SAFETY: a plain question.
     unsafe { AdjustWindowRectEx(&mut frame, ORDINARY, 0, 0) };
-    place(picture(), &screen(of, MONITOR_DEFAULTTOPRIMARY).2, size(&frame), crate::panels::on_mac())
+    let its = if of.is_null() { first() } else { screen(of, MONITOR_DEFAULTTOPRIMARY) };
+    place(picture(), &its.2, size(&frame), crate::panels::on_mac())
 }
 
 fn move_to(window: HWND, r: &RECT, more: SET_WINDOW_POS_FLAGS) {
@@ -350,9 +388,14 @@ extern "system" fn create(
 ) -> HWND {
     shows(crate::render::meant_for([width as u32, height as u32]));
     let whole = BEGINS_WHOLE.load(Acquire);
-    let at = if whole { screen(std::ptr::null_mut(), MONITOR_DEFAULTTOPRIMARY).1 } else { ordinary_place(std::ptr::null_mut()) };
+    let at = if whole { first().1 } else { ordinary_place(std::ptr::null_mut()) };
     let [w, h] = size(&at);
     let style = if whole { BARE } else { ORDINARY };
+    // A frame that stands for five seconds (a load, a shader) is enough for Windows to put a window of its own over the game's ("not
+    // responding"), whose cross ends the process at once (0xCFFFFFFF). As the usual engine: none of that; one that never goes on ends by the clock.
+    // SAFETY: a plain call.
+    unsafe { DisableProcessWindowsGhosting() };
+    tracing::info!("window: Windows does not take the game for hung while a frame stands");
     let none = std::ptr::null_mut();
     // SAFETY: the engine's class and name; a window of the thread that asks for it.
     let window = unsafe { CreateWindowExA(more, class, name, style, at.left, at.top, w, h, none, none, instance, std::ptr::null()) };
@@ -454,7 +497,9 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
             return Some(0);
         }
         Some(Wish::Change) => {
-            change(window, !WHOLE.load(Acquire));
+            let whole = !WHOLE.load(Acquire);
+            change(window, whole);
+            crate::settings::window_covers(whole);
             return Some(0);
         }
         Some(Wish::Nothing) => return Some(0),
@@ -469,6 +514,10 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
     }
     if message == TAKES_TEXT {
         input_method(window, wparam != 0);
+        return Some(0);
+    }
+    // (Who measures latency: `render/reflex.rs`.)
+    if leonida_core::pcl::arrived(message) {
         return Some(0);
     }
     // (Windows then sends the same once more letter by letter, which goes nowhere.)
@@ -564,7 +613,7 @@ pub(crate) fn screens_size() -> Option<[u32; 2]> {
 /// How large the screen is the game begins on: the window's once there is one.
 pub(crate) fn first_screen() -> Option<[u32; 2]> {
     screens_size().or_else(|| {
-        let size = size(&screen(std::ptr::null_mut(), MONITOR_DEFAULTTOPRIMARY).1).map(|n| n.max(0) as u32);
+        let size = size(&first().1).map(|n| n.max(0) as u32);
         (!size.contains(&0)).then_some(size)
     })
 }
@@ -631,8 +680,22 @@ mod tests {
     }
 
     #[test]
+    fn the_game_begins_on_the_screen_that_is_named_or_on_the_first() {
+        // SAFETY: a plain question.
+        let primary = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        for i in 1..=16 {
+            let name = format!(r"\\.\DISPLAY{i}");
+            let (screen, all, free) = first_named(&name.to_lowercase());
+            assert!(screen == primary || name_of(screen) == name);
+            assert!(size(&all) >= size(&free) && size(&free)[0] > 0);
+        }
+        assert_eq!(["", " ", r"\\.\DISPLAY", "primary"].map(|name| first_named(name).0), [primary; 4]);
+        assert_eq!(first_named(&name_of(primary)).0, primary);
+    }
+
+    #[test]
     fn a_place_no_screen_shows_is_none_to_go_back_to() {
-        let all = screen(std::ptr::null_mut(), MONITOR_DEFAULTTOPRIMARY).1;
+        let all = first().1;
         assert!(on_a_screen(&rect(all.left + 10, all.top + 10, all.left + 700, all.top + 500)));
         assert!(!on_a_screen(&rect(-30_000, -30_000, -29_000, -29_500)));
     }

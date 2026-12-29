@@ -9,9 +9,10 @@
 //! anything is written there ([`Places::written`]). Nobody borrows from a place that has just changed: it may do so in every frame.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::fast::Map;
+use super::slots::Slot;
 
 /// Frames for which nobody borrows from a place that has got other words.
 const RESTLESS: u32 = 120;
@@ -21,8 +22,8 @@ const SHARDS: usize = 64;
 pub(crate) struct Places {
     /// The sum of the words each place's own view is made from (0: it has none).
     from: Box<[AtomicU64]>,
-    /// Of a place that borrows a slot: its number and one (0: the place names its own).
-    of: Box<[AtomicU32]>,
+    /// Whose slot each place names ([`Slot::of`]).
+    slots: Arc<[Slot]>,
     /// The frame in which a place got other words than it had (0: never).
     changed: Box<[AtomicU32]>,
     /// Who borrows the slot of which place. `from` and `of` change under the lock of the lender's shard.
@@ -37,10 +38,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Places {
-    pub(crate) fn new(count: u32) -> Places {
+    /// `slots`: at least `count`.
+    pub(crate) fn new(count: u32, slots: Arc<[Slot]>) -> Places {
         Places {
+            slots,
             from: (0..count).map(|_| AtomicU64::new(0)).collect(),
-            of: (0..count).map(|_| AtomicU32::new(0)).collect(),
             changed: (0..count).map(|_| AtomicU32::new(0)).collect(),
             lent: (0..SHARDS).map(|_| Mutex::default()).collect(),
             making: (0..SHARDS).map(|_| Mutex::default()).collect(),
@@ -51,7 +53,7 @@ impl Places {
     /// The slot with the view of `place`.
     #[inline]
     pub(crate) fn of(&self, place: u32) -> u32 {
-        match self.of.get(place as usize).map_or(0, |s| s.load(Acquire)) {
+        match self.slots.get(place as usize).map_or(0, |s| s.of.load(Acquire)) {
             0 => place,
             other => other - 1,
         }
@@ -69,7 +71,7 @@ impl Places {
     /// `place` holds words with this sum, a copy of what was once written to `lender`: it borrows that one's slot, if the view there is made
     /// from the same. `None`: it needs a view of its own. `Some(true)`: it borrows anew.
     pub(crate) fn borrow(&self, place: u32, lender: u32, sum: u64) -> Option<bool> {
-        let (from, of) = (self.from.get(lender as usize)?, &self.of[place as usize]);
+        let (from, of) = (self.from.get(lender as usize)?, &self.slots[place as usize].of);
         let changed = self.changed[lender as usize].load(Relaxed);
         if place == lender || sum == 0 || from.load(Acquire) != sum || changed != 0 && self.frame.load(Relaxed) - changed < RESTLESS {
             return None;
@@ -108,7 +110,7 @@ impl Places {
 
     /// `place` names its own slot from now on.
     pub(crate) fn own(&self, place: u32) {
-        let before = self.of[place as usize].swap(0, Release);
+        let before = self.slots[place as usize].of.swap(0, Release);
         self.give_back(place, before);
     }
 
@@ -140,11 +142,12 @@ impl Places {
 
 #[cfg(test)]
 mod tests {
+    use super::super::slots::slots;
     use super::*;
 
     #[test]
     fn a_place_borrows_only_what_it_holds_a_copy_of() {
-        let p = Places::new(16);
+        let p = Places::new(16, slots(16));
         // Nothing is known of a place nobody spoke of, whatever words it once had.
         assert_eq!((p.borrow(5, 0, 11), p.of(5)), (None, 5));
         assert!(p.written(0, 11).is_empty());
@@ -174,7 +177,7 @@ mod tests {
     /// Lenders that change, and places that copy from them: at the end everybody shows the words he holds.
     #[test]
     fn threads_leave_nobody_with_anothers_view() {
-        let p = Places::new(4096);
+        let p = Places::new(4096, slots(4096));
         // What each place's slot shows, and what each place holds.
         let numbers = || (0..4096).map(|_| AtomicU64::new(0)).collect::<Vec<_>>();
         let (shows, holds) = (numbers(), numbers());

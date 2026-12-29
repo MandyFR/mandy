@@ -68,10 +68,10 @@ impl Card {
             0x7550..=0x755F | 0x7590..=0x759F => (Some(Four), false),
             // Van Gogh (two), Mendocino, Rembrandt, Raphael, Granite Ridge.
             0x163F | 0x1435 | 0x1506 | 0x1681 | 0x164E | 0x13C0 => (Some(Two), true),
-            // Phoenix (two), Hawk Point (two).
-            0x15BF | 0x15C8 | 0x1900 | 0x1901 => (Some(Three), true),
-            // Strix Point, Strix Halo, Krackan Point.
-            0x150E | 0x1586 | 0x1114 => (Some(ThreeAndHalf), true),
+            // Phoenix (three), Hawk Point (two).
+            0x15BF | 0x15C8 | 0x164F | 0x1900 | 0x1901 => (Some(Three), true),
+            // Strix Point, Strix Halo, Krackan Point (two).
+            0x150E | 0x1586 | 0x1114 | 0x1902 => (Some(ThreeAndHalf), true),
             _ => (None, false),
         };
         Card { device, generation, integrated }
@@ -160,6 +160,8 @@ mod tests {
             (0x163F, Rdna::Two),            // Steam Deck
             (0x15BF, Rdna::Three),          // Radeon 780M
             (0x1900, Rdna::Three),          // Radeon 780M
+            (0x164F, Rdna::Three),          // one more of Phoenix
+            (0x1902, Rdna::ThreeAndHalf),   // one more of Krackan Point
             (0x150E, Rdna::ThreeAndHalf),   // Radeon 890M
             (0x1586, Rdna::ThreeAndHalf),   // Radeon 8060S
         ] {
@@ -173,7 +175,7 @@ mod tests {
 
     #[test]
     fn a_processors_own_graphics_are_known_as_such() {
-        for id in [0x1681, 0x163F, 0x164E, 0x15BF, 0x1900, 0x150E, 0x1586] {
+        for id in [0x1681, 0x163F, 0x164E, 0x15BF, 0x164F, 0x1900, 0x150E, 0x1586, 0x1902] {
             assert!(Card::of(id).integrated, "{id:#06x}");
         }
         for id in [0x73BF, 0x7480, 0x7550, 0x731F] {

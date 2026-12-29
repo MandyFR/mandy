@@ -11,14 +11,17 @@
 //!   the camera did something else cannot shake the warp.
 //! - The stick has no fixed scale: the title eases and speeds up its stick camera. The
 //!   camera's own measured rate is carried on instead, by how far the stick stands now
-//!   against its mean over the last frame ([`PoseTracker::stick_rate`]).
+//!   against its mean over the last frame ([`PoseTracker::stick_rate`]). The pads are read
+//!   once a frame here, on the title's thread, while a frame's snapshot is taken as its lists
+//!   are recorded: between two snapshots there are none, one or two readings. So the mean is
+//!   over the time that was read, not over the time between snapshots, and a reading counts
+//!   for some frames ([`PoseTracker::lasts`]).
 //! - Each turn is set to the even time from input to warp, fades out below a turn the eye
 //!   cannot see, is smoothed, and stays within the reach: a soft knee keeps it below the
 //!   angle where NVIDIA's runtime leaves its clean single-pass kernel.
 //! - A cut, a look lock, a menu, a view switch or a missed present forgets all of it.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -26,10 +29,6 @@ use super::super::generate::View;
 
 /// Fixed-point scale of the integrated stick (`deflection * seconds`, 1e-6 steps).
 pub(super) const STICK_SCALE: f64 = 1_000_000.0;
-
-/// Running integral of the shaped right stick (`sx * dt`, `sy * dt`, times [`STICK_SCALE`]).
-static LIVE_STICK_X: AtomicI64 = AtomicI64::new(0);
-static LIVE_STICK_Y: AtomicI64 = AtomicI64::new(0);
 
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 
@@ -75,6 +74,8 @@ pub(crate) struct ConsumedInput {
     pub(super) mouse_y: i64,
     pub(super) stick_x: i64,
     pub(super) stick_y: i64,
+    /// Over how long those two are summed up, up to `stick_ts`.
+    pub(super) stick_ns: u64,
 }
 
 impl ConsumedInput {
@@ -240,6 +241,9 @@ pub(super) struct PoseTracker {
     pub(super) latest: Option<(View, ConsumedInput)>,
     budget: f64,
     mouse_history: VecDeque<MouseSample>,
+    /// Running integral of the shaped right stick (`sx * dt`, `sy * dt`, times [`STICK_SCALE`]).
+    stick_total: (i64, i64),
+    stick_total_ns: u64,
     pub(super) stick_last_ts_ns: u64,
     pub(super) stick_rx: f32,
     pub(super) stick_ry: f32,
@@ -274,6 +278,8 @@ impl PoseTracker {
             latest: None,
             budget: 0.7,
             mouse_history: VecDeque::with_capacity(512),
+            stick_total: (0, 0),
+            stick_total_ns: 0,
             stick_last_ts_ns: 0,
             stick_rx: 0.0,
             stick_ry: 0.0,
@@ -318,14 +324,33 @@ impl PoseTracker {
         self.stick_rx = rx;
         self.stick_ry = ry;
         if prev_ts == 0 || ts_ns <= prev_ts {
-            return (LIVE_STICK_X.load(Ordering::Acquire), LIVE_STICK_Y.load(Ordering::Acquire));
+            return self.stick_total;
         }
-        let dt = ((ts_ns - prev_ts) as f64 * 1e-9).min(0.05);
+        // (A longer pause is one of the game's: nobody knows what the stick did in it.)
+        let ns = (ts_ns - prev_ts).min(150_000_000);
+        self.stick_total_ns += ns;
+        let dt = ns as f64 * 1e-9;
         let (sx, sy) = stick_curve(prev_rx, prev_ry);
-        let dx = (sx * dt * STICK_SCALE).round() as i64;
-        let dy = (sy * dt * STICK_SCALE).round() as i64;
-        let add = |total: &AtomicI64, d: i64| if d != 0 { total.fetch_add(d, Ordering::AcqRel) + d } else { total.load(Ordering::Acquire) };
-        (add(&LIVE_STICK_X, dx), add(&LIVE_STICK_Y, dy))
+        self.stick_total.0 += (sx * dt * STICK_SCALE).round() as i64;
+        self.stick_total.1 += (sy * dt * STICK_SCALE).round() as i64;
+        self.stick_total
+    }
+
+    /// The pad was read: the game has the stick from here on.
+    pub(super) fn read_stick(&mut self, now: u64, rx: f32, ry: f32) {
+        let (x, y) = self.integrate_stick(now, rx, ry);
+        (self.consumed.stick_x, self.consumed.stick_y, self.consumed.stick_ts) = (x, y, now);
+        self.consumed.stick_ns = self.stick_total_ns;
+    }
+
+    /// For so long something that comes once a frame counts: `least`, or that many frames.
+    fn lasts(&self, least: u64, frames: f64) -> u64 {
+        least.max((self.frame_s * frames * 1e9) as u64).min(least.max(250_000_000))
+    }
+
+    /// For so long a reading of the stick counts.
+    fn stick_lasts(&self) -> u64 {
+        self.lasts(50_000_000, 3.0)
     }
 
     /// Forgets all that was learned of the camera's recent motion: the stick's rate, the
@@ -389,10 +414,11 @@ impl PoseTracker {
     /// The stick's turn rate (radians a second): the camera's own last measured rate, each
     /// axis scaled by how the stick stands now against its mean over that frame. An axis let
     /// go, reversed or barely held foretells nothing; one pushed further at most a quarter
-    /// more. A stick report older than 50 ms or a camera rate older than 150 ms: nothing.
+    /// more. A stick report older than 50 ms and three frames or a camera rate older than
+    /// 150 ms: nothing.
     pub(super) fn stick_rate(&self, now: u64) -> [f64; 2] {
         if self.stick_last_ts_ns == 0
-            || now.saturating_sub(self.stick_last_ts_ns) >= 50_000_000
+            || now.saturating_sub(self.stick_last_ts_ns) >= self.stick_lasts()
             || self.cam_rate_ns == 0
             || now.saturating_sub(self.cam_rate_ns) >= 150_000_000
         {
@@ -457,7 +483,13 @@ impl PoseTracker {
         let quick = ((speed - 4.0) / 36.0).clamp(0.0, 1.0);
         let follow = if fresh { 1.0 - (-seconds / (0.27 - 0.233 * quick)).exp() } else { 1.0 };
         let prev_stick_mean = self.stick_mean;
-        let new_stick_mean = [stick[0] / seconds, stick[1] / seconds];
+        let new_stick_mean = match c.stick_ns.saturating_sub(p.stick_ns) {
+            // Nothing was read since: the camera goes on by the reading before.
+            0 if c.stick_ns != 0 => prev_stick_mean,
+            // (Nobody counted the time.)
+            0 => stick.map(|s| s / seconds),
+            read => stick.map(|s| s / (read as f64 * 1e-9)),
+        };
         for i in 0..2 {
             let stick_reversed = prev_stick_mean[i] * new_stick_mean[i] < 0.0;
             if self.suppressed_cam_sign[i] != 0.0 {
@@ -506,7 +538,7 @@ impl PoseTracker {
                 && b.compatible(c)
                 && b.frame_ns > c.frame_ns
                 && b.frame_ns <= now
-                && b.frame_ns - c.frame_ns < 55_000_000
+                && b.frame_ns - c.frame_ns < self.lasts(55_000_000, 1.7)
                 && (n.fov - view.fov).abs() < 0.015
                 && (b.mouse_x != c.mouse_x || b.mouse_y != c.mouse_y || b.stick_x != c.stick_x || b.stick_y != c.stick_y)
                 && x.hypot(y) < 0.15
@@ -521,7 +553,7 @@ impl PoseTracker {
         // the camera, not how far it turns it.
         let mut pad = [(self.consumed.stick_x - b.stick_x) as f64 / STICK_SCALE, (self.consumed.stick_y - b.stick_y) as f64 / STICK_SCALE];
         let elapsed = now.saturating_sub(self.stick_last_ts_ns);
-        if self.stick_last_ts_ns != 0 && elapsed < 50_000_000 {
+        if self.stick_last_ts_ns != 0 && elapsed < self.stick_lasts() {
             let (sx, sy) = stick_curve(self.stick_rx, self.stick_ry);
             let seconds = elapsed.min(35_000_000) as f64 * 1e-9;
             pad[0] += sx * seconds;
@@ -534,12 +566,13 @@ impl PoseTracker {
         let consumed = if use_mouse { c.mouse_ts } else { c.stick_ts };
         let span = now.saturating_sub(consumed) as f64 * 1e-9;
         let mut even = 1.0;
-        if consumed > 0 && span > 0.002 && span < 0.1 {
+        let old = self.lasts(100_000_000, 4.0);
+        if consumed > 0 && span > 0.002 && span < old as f64 * 1e-9 {
             self.span = if self.span == 0.0 { span } else { self.span + (span - self.span) * 0.08 };
             even = (self.span / span).clamp(0.6, 1.6);
         }
         let mut raw = [lx, ly];
-        if ts > 0 && now.saturating_sub(ts) < 100_000_000 {
+        if ts > 0 && now.saturating_sub(ts) < old {
             // The even time from the input foretold from (this frame's or a newer one's).
             let whole = if self.span > 0.0 { self.span } else { span.min(0.1) };
             let reach = if span > 0.0 { whole * (now.saturating_sub(ts) as f64 * 1e-9 / span).clamp(0.0, 1.0) } else { 0.0 };

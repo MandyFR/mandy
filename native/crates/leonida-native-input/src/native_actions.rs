@@ -1,4 +1,4 @@
-//! Surgical native RAGE control-system bridge for retail `b99f876b` (build `1.0.2.1`).
+//! Surgical native RAGE control-system bridge for retail `b99f876b`.
 //!
 //! Keeps our proven pad-emulation layer ([`crate::mnk`]), 1:1 `look_pull` mouse
 //! aiming (`mouselook`), an earlier port map/menu mouse, `VehicleAutoCenter`, and full
@@ -38,7 +38,7 @@ use crate::mnk;
 use crate::vehicle::Seat;
 
 // ---------------------------------------------------------------------------
-// Verified RVAs and function prologues for build 1.0.2.1
+// Verified RVAs and function prologues for build b99f876b
 // ---------------------------------------------------------------------------
 
 const INPUT_UPDATE: usize = 0x0223_2ff0;
@@ -650,6 +650,11 @@ pub(crate) fn shoulder_bound() -> bool {
 #[cfg(test)]
 pub(crate) fn installed() -> bool {
     BASE.load(Ordering::Acquire) != 0
+}
+
+/// Where the program updates its input, once a frame, and how that begins.
+pub(crate) fn update() -> (usize, &'static [u8]) {
+    (INPUT_UPDATE, &INPUT_UPDATE_PROLOGUE)
 }
 
 /// Installs the surgical native-action and active-context hook when `mnk` is active.

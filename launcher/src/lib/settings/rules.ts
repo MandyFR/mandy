@@ -88,6 +88,11 @@ export function getFieldDimState(key: string, values: Values): { disabled: boole
   return { disabled: false }
 }
 
+/** The options of one part: a space ahead of the next LEONIDA_NAME= parts two (`apart` in process.rs); a quoted value stays whole. */
+function apart(part: string): string[] {
+  return /^[^=]*=\s*["']/.test(part) ? [part] : part.split(/\s+(?=LEONIDA_[A-Z0-9_]{1,64}=)/)
+}
+
 /**
  * The advanced options as PLAY reads them (src-tauri/src/process.rs `parse_advanced`, Mandy's rules): the variables it
  * passes, the last value of each, and the parts it does not pass: not NAME=value, a NAME that is not LEONIDA_ then 1-64
@@ -96,7 +101,7 @@ export function getFieldDimState(key: string, values: Values): { disabled: boole
 function parseAdvanced(text: string): { values: Map<string, string>; wrong: string[] } {
   const values = new Map<string, string>()
   const wrong: string[] = []
-  for (const raw of text.split(/[;\r\n]+/)) {
+  for (const raw of text.split(/[;\r\n]+/).flatMap(apart)) {
     const part = raw.trim()
     if (!part) continue
     const at = part.indexOf('=')

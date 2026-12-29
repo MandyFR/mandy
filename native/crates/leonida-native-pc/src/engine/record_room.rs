@@ -1,5 +1,5 @@
 //! More room in the title's 48-byte record pool, and a safe fallback when it
-//! still fills up (Xbox Series build 1.0.2.1).
+//! still fills up (Xbox Series build b99f876b).
 //!
 //! Draw resource sets refer to 48-byte records allocated from a fixed pool of
 //! 20,000 entries made once at startup. If every entry is in use, the

@@ -93,6 +93,8 @@ pub(crate) struct Pending {
     /// Queued at the title's creation in play and asked for by nothing yet ([`start_with`]): not counted for
     /// the watchdog's feeding ([`BACKLOG`]) nor kept by `LEONIDA_KEEP_GRAPHICS_PIPELINES` once made.
     backlog: AtomicBool,
+    /// An earlier run (or this one) drew with it: queued ahead of the graphics pipelines none did ([`Queue::drawn`]).
+    drawn: AtomicBool,
     /// Its draws have gone without it for [`STARVED_MS`] or more ([`starving`]): taken before every other
     /// ([`Queue::starved`]), its worker raised as for a thread that waits while among the oldest starved
     /// ([`starved_turn`], [`boost_on_pop`], [`boost_maker`]).
@@ -168,6 +170,7 @@ impl Pending {
             skips: Skips::new(),
             waiters: AtomicU32::new(0),
             backlog: AtomicBool::new(false),
+            drawn: AtomicBool::new(false),
             starved: AtomicBool::new(false),
             bakes: OnceLock::new(),
         }
@@ -197,6 +200,7 @@ impl Pending {
             skips: Skips::new(),
             waiters: AtomicU32::new(0),
             backlog: AtomicBool::new(false),
+            drawn: AtomicBool::new(false),
             starved: AtomicBool::new(false),
             bakes: OnceLock::new(),
         }
@@ -1185,6 +1189,8 @@ pub(crate) fn ready_for(p: &Arc<Pending>, may_skip: impl FnOnce() -> bool) -> Op
     let first = p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok();
     if first {
+        // (For the report on a lost card, where the card marks the lists: the name its host pipeline gets.)
+        crate::stoodin::first_asked(frame, || format!("{:?}", p.shaders));
         // The next start makes it at its creation ([`starts_at_creation`]), a graphics one kept resident once
         // made ([`drawn_before`]). Leonida: Mandy's early list (`super::library::note_used`), which notes
         // dispatches too. A quad mask variant made here is learned for the next precompile ([`Pending::make`]).
@@ -2732,10 +2738,15 @@ fn on_creation(p: Pending) -> Arc<Pending> {
     // Leonida: Mandy's `library::wanted_early` for a compute one (with `LEONIDA_EARLY_ALL=1`, every one), and
     // a graphics one Mandy's early list holds kept resident ([`keep_drawn_pipeline`]); counted as Mandy's
     // (`super::library::EARLY`).
-    if starts_early(&p) {
+    let early = starts_early(&p);
+    let queued = early || queues_at_creation(in_play(), queue_in_play(), p.computes());
+    if queued && !p.computes() && drawn_first() && drawn_before(&p.key) {
+        p.drawn.store(true, Ordering::Relaxed);
+    }
+    if early {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         queue(&p);
-    } else if queues_at_creation(in_play(), queue_in_play(), p.computes()) {
+    } else if queued {
         // In play, the title creates what it will draw soon (a new area's): made now by the capped workers as
         // nothing asks for it, so its first draw finds it, or its blob (one with its blob on disk is passed
         // over, `super::library::unless_kept`; one made is let go with its blob kept, `Pending::make`).
@@ -2810,6 +2821,17 @@ fn queue_in_play() -> bool {
         if !on {
             tracing::info!("pipelines: the title's creations in play wait for their first draw (LEONIDA_PIPELINE_QUEUE_IN_PLAY=0)");
         }
+        on
+    })
+}
+
+/// `LEONIDA_PIPELINE_DRAWN_FIRST=0`: the graphics pipelines are made in the order they were queued, drawn with
+/// before or not ([`Queue::drawn`]).
+fn drawn_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on_by_default("LEONIDA_PIPELINE_DRAWN_FIRST");
+        tracing::info!(on, "pipelines: those earlier runs drew with are made ahead of the others (LEONIDA_PIPELINE_DRAWN_FIRST)");
         on
     })
 }
@@ -3261,6 +3283,9 @@ const MAKING: u8 = 3;
 /// 22,882 pipelines left 441 such starts at 64, 4 at 256).
 const GRAPHICS_SCAN: usize = 256;
 
+/// How many pipelines of [`Queue::drawn`] are made in a row while others wait.
+const DRAWN_IN_A_ROW: u8 = 3;
+
 struct Queue {
     /// The compute pipelines earlier runs asked for, by their place among those ([`super::entry`]): what the
     /// first frames of the world will wait for in full, made before all else nobody asks for yet.
@@ -3270,6 +3295,14 @@ struct Queue {
     /// lane in the order queued: largest shaders first took a quarter
     /// longer, 2,164 s against 1,731 s for the whole set made anew.)
     compute_queued: VecDeque<Arc<Pending>>,
+    /// The graphics pipelines earlier runs drew with ([`Pending::drawn`]): in the same place the title creates
+    /// hundreds more that nothing ever drew with, and in the order they came a pipeline sure to be drawn waited
+    /// behind them, its first draws left out meanwhile. Three of these are made for each of the others
+    /// ([`Queue::pop_graphics`]). (origin: NOTICE.md)
+    drawn: VecDeque<Arc<Pending>>,
+    /// How many of them were made since the last of the others.
+    in_a_row: u8,
+    /// The other graphics pipelines.
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
     /// Pipelines asked for whose draws have gone without them for [`STARVED_MS`] ([`starving`]), in the
@@ -3289,6 +3322,8 @@ impl Queue {
         Self {
             compute_first: BTreeMap::new(),
             compute_queued: VecDeque::new(),
+            drawn: VecDeque::new(),
+            in_a_row: 0,
             queued: VecDeque::new(),
             requested: VecDeque::new(),
             starved: VecDeque::new(),
@@ -3303,6 +3338,7 @@ impl Queue {
             && self.requested.is_empty()
             && self.compute_first.is_empty()
             && self.compute_queued.is_empty()
+            && self.drawn.is_empty()
             && self.queued.is_empty())
     }
 
@@ -3327,6 +3363,8 @@ impl Queue {
                 Some(place) if !self.compute_first.contains_key(&place) => drop(self.compute_first.insert(place, p.clone())),
                 _ => self.compute_queued.push_back(p.clone()),
             }
+        } else if p.drawn.load(Ordering::Relaxed) {
+            self.drawn.push_back(p.clone());
         } else {
             self.queued.push_back(p.clone());
         }
@@ -3384,25 +3422,33 @@ impl Queue {
     /// it again: 8,354 s of process time; 7 such starts and 7,164 s (-14 %)
     /// with this (2,000 of them: 1,151-1,177 s against 856-907 s).
     /// Only the order changes, never what is made.
+    ///
+    /// Of the two lanes, the pipelines earlier runs drew with ([`Queue::drawn`]) first, and after
+    /// [`DRAWN_IN_A_ROW`] of them one of the others; the lane whose turn it is not where the other has none
+    /// that is free of a shader being compiled.
     fn pop_graphics(&mut self) -> Option<Arc<Pending>> {
         // A queued entry can have been asked for since, and claimed.
-        while self.queued.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
-            self.queued.pop_front();
+        for lane in [&mut self.drawn, &mut self.queued] {
+            while lane.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
+                lane.pop_front();
+            }
         }
         let compiling = &self.compiling;
-        let at = if compiling.is_empty() {
-            0
-        } else {
-            self.queued
-                .iter()
-                .take(GRAPHICS_SCAN)
-                .position(|p| {
-                    p.queue_state.load(Ordering::Relaxed) == QUEUED
-                        && !p.stage_keys().any(|k| compiling.iter().any(|&(_, c)| c == k))
-                })
-                .unwrap_or(0)
+        let free = |lane: &VecDeque<Arc<Pending>>| {
+            lane.iter().take(GRAPHICS_SCAN).position(|p| {
+                p.queue_state.load(Ordering::Relaxed) == QUEUED
+                    && !p.stage_keys().any(|k| compiling.iter().any(|&(_, c)| c == k))
+            })
         };
-        self.queued.remove(at)
+        let drawn = !self.drawn.is_empty() && (self.queued.is_empty() || self.in_a_row < DRAWN_IN_A_ROW);
+        let (turn, other) = if drawn { (&self.drawn, &self.queued) } else { (&self.queued, &self.drawn) };
+        let (drawn, at) = match free(turn) {
+            Some(at) => (drawn, at),
+            None => free(other).map_or((drawn, 0), |at| (!drawn, at)),
+        };
+        // (Counted only while others wait: the first of them to come is not made to wait for the row's end.)
+        self.in_a_row = if drawn && !self.queued.is_empty() { self.in_a_row.saturating_add(1) } else { 0 };
+        if drawn { self.drawn.remove(at) } else { self.queued.remove(at) }
     }
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
@@ -4994,6 +5040,57 @@ mod tests {
         let [base, variant] = [a1.stage_keys().collect::<Vec<_>>(), quad.stage_keys().collect::<Vec<_>>()];
         assert_eq!(base[0], variant[0]);
         assert_ne!(base[1], variant[1]);
+    }
+
+    /// The pipelines earlier runs drew with are made ahead of those nothing drew with, three for each of these; one
+    /// a title thread claimed meanwhile, or a draw asked for, is passed over wherever it lies.
+    #[test]
+    fn those_drawn_with_before_are_made_first_three_to_one() {
+        let named = |n: &str, drawn: bool| {
+            let p = pending("vertex", n);
+            p.drawn.store(drawn, Ordering::Relaxed);
+            p
+        };
+        let mut queue = Queue::new();
+        let others: Vec<_> = (0..4).map(|n| named(&format!("o{n}"), false)).collect();
+        let drawn: Vec<_> = (0..8).map(|n| named(&format!("d{n}"), true)).collect();
+        for p in others.iter().chain(&drawn) {
+            assert_eq!(queue.push(p, QUEUED), Some(true));
+        }
+        drawn[0].queue_state.store(MAKING, Ordering::Relaxed);
+        drawn[2].queue_state.store(MAKING, Ordering::Relaxed);
+        others[1].queue_state.store(MAKING, Ordering::Relaxed);
+        assert_eq!(queue.push(&drawn[7], REQUESTED), Some(false));
+        assert_eq!(drained(&mut queue), ["d7", "d1", "d3", "d4", "o0", "d5", "d6", "o2", "o3"]);
+        assert!(!queue.has_jobs());
+        // Alone, either lane is made in order; the row is not counted while no other waits.
+        for p in (0..5).map(|n| named(&format!("e{n}"), true)) {
+            queue.push(&p, QUEUED);
+        }
+        assert!(queue.has_jobs());
+        assert_eq!((queue.pop(0).unwrap().shaders[0].hash.as_str(), queue.in_a_row), ("e0", 0));
+        queue.push(&named("last", false), QUEUED);
+        assert_eq!(drained(&mut queue), ["e1", "e2", "e3", "last", "e4"]);
+    }
+
+    /// Neither lane has a worker compile a shader another worker is compiling while the other lane has a free one.
+    #[test]
+    fn a_lane_with_nothing_free_gives_its_turn() {
+        let [m1, m2] = ["m1", "m2"].map(|n| shader("mesh", n));
+        let of = |m: &Arc<Shader>, p: &str, drawn: bool| {
+            let p = Arc::new(Pending::new(vec![m.clone(), shader("pixel", p)], None));
+            p.drawn.store(drawn, Ordering::Relaxed);
+            p
+        };
+        let mut queue = Queue::new();
+        for p in [of(&m1, "pa", true), of(&m1, "pb", true), of(&m2, "pc", false), of(&m1, "pd", false)] {
+            queue.push(&p, QUEUED);
+        }
+        assert_eq!(took(&mut queue, 0), "m1+pa");
+        assert_eq!(took(&mut queue, 1), "m2+pc", "m1 is being compiled");
+        assert_eq!(took(&mut queue, 2), "m1+pb", "nothing free in either: the front of the lane whose turn it is");
+        assert_eq!(took(&mut queue, 0), "m1+pd");
+        assert!(queue.pop(0).is_none());
     }
 
     #[test]

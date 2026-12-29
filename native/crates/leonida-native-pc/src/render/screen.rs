@@ -8,10 +8,10 @@
 //! Over both lie the panels of ours that are open ([`crate::panels`]): the draw reads their texels from ordinary memory, as they were painted.
 //!
 //! The window is the engine's own ([`crate::system`] makes it); [`frames`] counts what it shows, and [`pictures`] of it are for whoever asks.
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use windows::Win32::Foundation::{HWND, RECT};
@@ -101,7 +101,12 @@ struct State {
     /// While we make pictures, and always where the window stands apart: what it shows goes to the card by a queue of its own ([`Front`]).
     front: Option<Front>,
     apart: bool,
+    /// The queue the pictures are made on while the card draws the engine's next frame, once there are any ([`generated`]).
+    beside: Option<Front>,
     chain: Option<Chain>,
+    /// Whose turn it is with the window's buffers and its queue: a present needs this and not the rest, which the engine's thread goes on with meanwhile
+    /// ([`generated`]). Taken only by who has the lock of all this; let go without it.
+    turn: Arc<Mutex<()>>,
     generated: Generated,
     /// Where the window stands apart: for how long each picture stays.
     stays: refresh::Stays,
@@ -117,6 +122,10 @@ struct State {
     covered: u64,
     microseconds: u64,
     whys: BTreeMap<String, u64>,
+    /// The engine's objects the window showed last: the picture, and what lies over it.
+    last: [usize; 2],
+    /// Those the engine draws into in turn get one texture ([`Textures::share`]).
+    shares: bool,
 }
 
 impl Screen {
@@ -155,7 +164,9 @@ impl Screen {
             air: Air::new(device)?,
             front: None,
             apart,
+            beside: None,
             chain: None,
+            turn: Arc::default(),
             generated: Generated::default(),
             stays: refresh::Stays::default(),
             plain: None,
@@ -167,6 +178,8 @@ impl Screen {
             covered: 0,
             microseconds: 0,
             whys: BTreeMap::new(),
+            last: [0; 2],
+            shares: !cfg!(test) && super::card::small() && super::stays_on("LEONIDA_NATIVE_SHOWN_IN_ONE"),
         }))))
     }
 
@@ -184,6 +197,8 @@ impl Screen {
         // SAFETY: the caller's.
         let done = s.show(unsafe { std::slice::from_raw_parts(first, count as usize) });
         s.has_pacer(&self.0);
+        // SAFETY: as above.
+        s.last_shown(unsafe { std::slice::from_raw_parts(first, count as usize) }, done.is_ok());
         s.microseconds += began.elapsed().as_micros() as u64;
         slow::spent(On::Screen, began.elapsed());
         if let Err(why) = done {
@@ -241,11 +256,33 @@ fn shown_as(format: u32) -> Option<DXGI_FORMAT> {
     })
 }
 
+/// Which is the picture: the one for a bright screen, if there is one (it comes second then); else the first.
+fn under(planes: &[Plane]) -> usize {
+    planes.iter().position(|p| p.colours == BRIGHT).unwrap_or(0)
+}
+
 impl State {
+    /// These were shown: the picture, and what lies over it. The engine draws into two of each in turn; from here on one texture is enough for them.
+    fn last_shown(&mut self, planes: &[Plane], done: bool) {
+        if !self.shares {
+            return;
+        }
+        let under = under(planes);
+        // SAFETY: the engine's array of as many resources.
+        let object = |p: &Plane| if p.count == 0 || p.resources.is_null() { 0 } else { unsafe { get::<usize>(p.resources as usize) } };
+        let over = planes.iter().enumerate().find(|&(i, _)| i != under).map_or(0, |(_, p)| object(p));
+        let now = [object(&planes[under]), over];
+        for (before, now) in std::mem::replace(&mut self.last, now).into_iter().zip(now) {
+            if done && before != 0 && now != 0 && before != now {
+                self.textures.share(before, now);
+            }
+        }
+    }
+
     fn show(&mut self, planes: &[Plane]) -> Result<(), String> {
         let frame = frames::so_far() + 1;
-        // The picture is the one for a bright screen, if there is one (it comes second then); else the first.
-        let under = planes.iter().position(|p| p.colours == BRIGHT).unwrap_or(0);
+        let turn = self.turn.clone();
+        let under = under(planes);
         let texture = |p: &Plane| -> Result<(Arc<Tex>, DXGI_FORMAT), String> {
             if p.count == 0 || p.resources.is_null() {
                 return Err("a present without a picture".into());
@@ -268,9 +305,12 @@ impl State {
         let screen = window::screens_size();
         let canvas = Canvas::of(canvas::on_screen(meant, screen), self.inside, screen);
         let picture_is = size;
+        let kept = self.chain.as_ref().filter(|c| c.through && streamline::keeps_buffers()).map(|c| c.size);
+        let canvas = kept.map_or(canvas, |size| canvas.within(size));
         let size = canvas.size;
         if self.chain.as_ref().is_some_and(|c| c.through) && streamline::is_over() {
             // (A window has one set of buffers at a time: these go first.)
+            let _its = lock(&turn);
             self.settle()?;
             self.let_go();
             self.plain = None;
@@ -292,6 +332,7 @@ impl State {
         }
         if self.chain.as_ref().is_some_and(|c| (c.size, c.format) != (size, shown)) {
             self.catch_up()?;
+            let _its = lock(&turn);
             self.settle()?;
             let chain = self.chain.as_mut().ok_or("there is no window")?;
             window::shows(meant);
@@ -321,6 +362,7 @@ impl State {
             return Ok(());
         }
         self.catch_up()?;
+        let _its = lock(&turn);
         let gathers = through && self.gathers();
         let inputs = if gathers { generate::take() } else { None };
         // (Apart from it, if there is something apart.)
@@ -351,12 +393,15 @@ impl State {
             let (texture, format_of_it) = (&picture.resource, format);
             let turned = if gathers {
                 let of = warp::Picture { texture, size: picture_is, format: format_of_it };
-                let turned = self.warp.before_streamline(&self.device, &list, of, inputs.as_ref(), size, &mut flight.keeps);
+                let turned = self.warp.before_streamline(&self.device, &list, of, inputs.as_ref(), canvas.is_filled().then_some(size), &mut flight.keeps);
                 turned.map(|(texture, said)| {
                     field = Some(said);
                     texture
                 })
             } else if self.generated.on() {
+                None
+            } else if intels_takes(intels, generate::asked()) {
+                self.warp.aside();
                 None
             } else {
                 self.warp.shows(&self.device, &list, warp::Picture { texture, size: picture_is, format: format_of_it }, &mut flight.keeps)
@@ -425,7 +470,7 @@ impl State {
         }
         let paced = if through { streamline::on() } else { intels || self.generated.on() };
         let stays = if self.apart && !through && !paced && !refresh::sees_to_it() { self.stays.next(0, frames::screen_hertz()) } else { 0 };
-        let done = chain.present(paced, stays);
+        let done = Out { stays, ..chain.out() }.present(paced);
         if intels {
             xefg::after_present();
         }
@@ -448,7 +493,7 @@ impl State {
     /// Until the card is through with all of ours.
     fn settle(&mut self) -> Result<(), String> {
         self.air.settle(&self.queue)?;
-        self.front.as_mut().map_or(Ok(()), |front| front.air.settle(&front.queue))
+        [&mut self.beside, &mut self.front].into_iter().flatten().try_for_each(|own| own.air.settle(&own.queue))
     }
 
     /// The window's buffers go: a window has one set at a time, and other ones are to come. (The card is through with every present.)
@@ -466,7 +511,8 @@ impl State {
     /// The window has a queue of its own for as long as we make pictures, or from the first on ([`Self::apart`]). Its buffers belong to one queue, so they
     /// are made anew when that changes.
     fn has_front(&mut self) -> Result<(), String> {
-        let through = self.chain.as_ref().is_some_and(|c| c.through) || self.chain.is_none() && streamline::live();
+        // (Before the first buffers too: they are going to be Streamline's. With a queue of ours for them they were made anew one frame later.)
+        let through = self.chain.as_ref().is_some_and(|c| c.through) || self.chain.is_none() && streamline::has_reflex();
         // (Not for every film without generated pictures.)
         let stays = self.front.is_some() && !self.apart;
         let makes = !through && generate::wanted().is_ok_and(|each| each > 0 || stays && generate::stands().0 > 0);
@@ -476,6 +522,8 @@ impl State {
             return Ok(());
         }
         self.catch_up()?;
+        let turn = self.turn.clone();
+        let _its = lock(&turn);
         self.settle()?;
         self.let_go();
         // (Numbers of the other queue's.)
@@ -523,6 +571,12 @@ impl State {
         // SAFETY: a plain question.
         Ok((plain.texture.clone(), unsafe { plain.views.GetCPUDescriptorHandleForHeapStart() }))
     }
+}
+
+/// Whether what was gathered of a frame is Intel's: its buffers are the window's (`intels`) and so many pictures are `asked` for. A frame has it once,
+/// and Frame Warp, which came first, left XeSS without: it was on, and made nothing.
+fn intels_takes(intels: bool, asked: u32) -> bool {
+    intels && asked > 0
 }
 
 /// Our own picture is drawn into, or at home again.
@@ -752,15 +806,20 @@ struct Front {
 
 impl Front {
     fn new(device: &ID3D12Device) -> Result<Front, String> {
-        let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0, ..Default::default() };
+        Front::of(device, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_PRIORITY_HIGH, "a queue for the window")
+    }
+
+    fn of(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE, priority: D3D12_COMMAND_QUEUE_PRIORITY, what: &'static str) -> Result<Front, String> {
+        let desc = D3D12_COMMAND_QUEUE_DESC { Type: kind, Priority: priority.0, ..Default::default() };
         // SAFETY: a plain creation.
-        let queue = unsafe { device.CreateCommandQueue(&desc) }.map_err(err("a queue for the window"))?;
-        Ok(Front { queue, air: Air::new(device)? })
+        let queue = unsafe { device.CreateCommandQueue(&desc) }.map_err(err(what))?;
+        Ok(Front { queue, air: Air { kind, ..Air::new(device)? } })
     }
 }
 
 /// The present's lists.
 struct Air {
+    kind: D3D12_COMMAND_LIST_TYPE,
     fence: ID3D12Fence,
     n: u64,
     all: Vec<Flight>,
@@ -770,7 +829,7 @@ impl Air {
     fn new(device: &ID3D12Device) -> Result<Air, String> {
         // SAFETY: a plain creation.
         let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence for the present"))?;
-        Ok(Air { fence, n: 0, all: Vec::new() })
+        Ok(Air { kind: D3D12_COMMAND_LIST_TYPE_DIRECT, fence, n: 0, all: Vec::new() })
     }
 
     /// What `queue` is given from now on runs once the card has come to `n`, whose signal is on its way. (0: nothing was ever sent.)
@@ -818,9 +877,9 @@ impl Air {
                 // SAFETY: plain creations. (A new list is open; it is closed so that both kinds begin alike.)
                 let (allocator, list) = unsafe {
                     let allocator: ID3D12CommandAllocator =
-                        device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err("memory for the present's list"))?;
+                        device.CreateCommandAllocator(self.kind).map_err(err("memory for the present's list"))?;
                     let list: ID3D12GraphicsCommandList =
-                        device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).map_err(err("the present's list"))?;
+                        device.CreateCommandList(0, self.kind, &allocator, None).map_err(err("the present's list"))?;
                     list.Close().map_err(err("the present's list"))?;
                     (allocator, list.cast::<ID3D12GraphicsCommandList7>().map_err(err("a list that knows barriers"))?)
                 };
@@ -876,10 +935,25 @@ struct Chain {
     intels: bool,
     /// They lie on the window and are not its own: it still has others that somebody holds.
     _lies: Option<over::Over>,
-    /// Presents so far; what the last answered; how Windows brought them to the screen.
-    presents: Cell<u64>,
-    answered: Cell<i32>,
-    brought: Cell<i32>,
+    told: Arc<Told>,
+}
+
+/// Presents so far; what the last answered; how Windows brought them to the screen.
+struct Told {
+    presents: AtomicU64,
+    answered: AtomicI32,
+    brought: AtomicI32,
+}
+
+/// The window's buffers as far as a present needs them. (To go before the window's turn does: nobody can make others while this has them.)
+struct Out {
+    swap: IDXGISwapChain3,
+    size: [u32; 2],
+    tears: bool,
+    through: bool,
+    told: Arc<Told>,
+    /// For so many refreshes it stays at the least ([`refresh::Stays`]; 0: not said).
+    stays: u32,
 }
 
 impl Chain {
@@ -967,7 +1041,7 @@ impl Chain {
             let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: buffers, ..Default::default() };
             let views = device.CreateDescriptorHeap(&desc).map_err(err("views of a window's buffers"))?;
             let swap = swap.cast::<IDXGISwapChain3>().map_err(err("a window's buffers"))?;
-            Chain { swap, window, size, format, tears, views, targets: Vec::new(), white: 0.0, buffers, through: false, intels: false, _lies: lies, presents: Cell::new(0), answered: Cell::new(0), brought: Cell::new(-1) }
+            Chain { swap, window, size, format, tears, views, targets: Vec::new(), white: 0.0, buffers, through: false, intels: false, _lies: lies, told: Arc::new(Told { presents: AtomicU64::new(0), answered: AtomicI32::new(0), brought: AtomicI32::new(-1) }) }
         };
         chain.take(device)?;
         tracing::info!(
@@ -976,7 +1050,7 @@ impl Chain {
             size[1],
             format.0,
             window::screens_size().unwrap_or_default(),
-            if chain.past_refresh() { ", not held by the screen's refresh" } else { "" }
+            if chain.out().past_refresh() { ", not held by the screen's refresh" } else { "" }
         );
         Ok(chain)
     }
@@ -1010,16 +1084,23 @@ impl Chain {
         Ok(())
     }
 
+    /// What a present needs of all this.
+    fn out(&self) -> Out {
+        Out { swap: self.swap.clone(), size: self.size, tears: self.tears, through: self.through, told: self.told.clone(), stays: 0 }
+    }
+}
+
+impl Out {
     /// Whether a present goes past the screen's refresh. Pictures larger than the screen the window is on now are left to the desktop, which makes them
     /// smaller.
     fn past_refresh(&self) -> bool {
         self.tears && !window::larger_than_screen(self.size)
     }
 
-    /// `paced`: a thread of ours sees to the time, and nobody waits here; `stays`: for so many refreshes at the least ([`refresh::Stays`]; 0: not said).
-    fn present(&self, paced: bool, stays: u32) -> Result<(), String> {
+    /// `paced`: a thread of ours or Streamline sees to the time, and nobody waits here.
+    fn present(&self, paced: bool) -> Result<(), String> {
         let even = !paced && refresh::wait(&self.swap, frames::drawn());
-        let interval = if paced || stays > 0 { stays } else { refresh::interval() };
+        let interval = if self.stays > 0 { self.stays } else { interval(paced, self.through && streamline::can_wait(), refresh::interval(), no_tears()) };
         let (interval, how) = match (interval, !even && self.past_refresh()) {
             (0, true) => (0, DXGI_PRESENT_ALLOW_TEARING),
             (n, _) => (n, DXGI_PRESENT(0)),
@@ -1027,7 +1108,7 @@ impl Chain {
         // SAFETY: the window's own buffers, which nothing draws into now but what was sent.
         let answer = unsafe { self.swap.Present(interval, how) };
         // (Some answers are no failures and yet say that nothing was seen.)
-        if answer.is_ok() && self.answered.replace(answer.0) != answer.0 {
+        if answer.is_ok() && self.told.answered.swap(answer.0, Relaxed) != answer.0 {
             tracing::info!("PC renderer: a present answers {:#010x} now (0: shown; 0x087a0001: nobody sees the window)", answer.0);
         }
         self.says_how(interval, how);
@@ -1038,8 +1119,7 @@ impl Chain {
     fn says_how(&self, interval: u32, how: DXGI_PRESENT) {
         /// It is asked with every so many presents.
         const ASKS: u64 = 64;
-        let n = self.presents.get() + 1;
-        self.presents.set(n);
+        let n = self.told.presents.fetch_add(1, Relaxed) + 1;
         if self.through || !n.is_multiple_of(ASKS) {
             return;
         }
@@ -1049,7 +1129,7 @@ impl Chain {
             return;
         }
         let mode = now.CompositionMode;
-        if self.brought.replace(mode.0) != mode.0 {
+        if self.told.brought.swap(mode.0, Relaxed) != mode.0 {
             let by = match mode {
                 DXGI_FRAME_PRESENTATION_MODE_COMPOSED => "the desktop composes them",
                 DXGI_FRAME_PRESENTATION_MODE_OVERLAY => "the display's own hardware lays them on the screen",
@@ -1072,6 +1152,22 @@ fn may_tear(factory: &IDXGIFactory5, on: impl Fn(&str) -> bool) -> bool {
 
 pub(super) fn on(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+}
+
+/// The player wants no picture that begins in the middle of a refresh.
+fn no_tears() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| on("LEONIDA_NATIVE_NO_TEARING"))
+}
+
+/// How many refreshes a present waits for. `asked`: by the player's own row; `can_wait`: Streamline makes the pictures between and says that they can
+/// wait. It shows them itself, and with 0 they go past the refresh whatever the window's buffers are made for; more than 1 it does not know.
+fn interval(paced: bool, can_wait: bool, asked: u32, no_tears: bool) -> u32 {
+    match (paced, can_wait) {
+        (false, _) => asked,
+        (true, true) => u32::from(asked > 0 || no_tears),
+        (true, false) => 0,
+    }
 }
 
 fn described(size: [u32; 2], format: DXGI_FORMAT, buffers: u32, tears: bool) -> DXGI_SWAP_CHAIN_DESC1 {
@@ -1133,9 +1229,29 @@ struct Pass {
     made: Vec<((DXGI_FORMAT, Draws), ID3D12PipelineState)>,
     /// What the player wants of the picture.
     wanted: fn() -> Wanted,
+    /// On a screen in HDR: whether the interface is added as light, and its white then ([`hdr::laid_as_light`]).
+    as_light: fn([u32; 2]) -> Option<f32>,
 }
 
 /// A root signature of the present's; `filters`: its program is given what the filters are, too.
+/// A pipeline of the corners' program alone, with no target and nothing it reads: what stands in a list where no other may ([`super::recorder`]).
+pub(super) fn draws_nothing(device: &ID3D12Device) -> Result<ID3D12PipelineState, String> {
+    let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        pRootSignature: ManuallyDrop::new(Some(signature(device, false)?)),
+        VS: D3D12_SHADER_BYTECODE { pShaderBytecode: CORNER.as_ptr().cast(), BytecodeLength: CORNER.len() },
+        SampleMask: u32::MAX,
+        RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, DepthClipEnable: true.into(), ..Default::default() },
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    // SAFETY: a description that lives for the call, with a program of ours.
+    let made = unsafe { device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc) };
+    // SAFETY: the reference it took above, once.
+    unsafe { ManuallyDrop::drop(&mut desc.pRootSignature) };
+    made.map_err(err("a plain pipeline"))
+}
+
 fn signature(device: &ID3D12Device, filters: bool) -> Result<ID3D12RootSignature, String> {
     let numbers = |register, count| D3D12_ROOT_PARAMETER1 {
         ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
@@ -1202,6 +1318,7 @@ impl Pass {
             views: unsafe { device.CreateDescriptorHeap(&heap) }.map_err(err("views for the present"))?,
             made: Vec::new(),
             wanted: Wanted::now,
+            as_light: hdr::laid_as_light,
         })
     }
 
@@ -1334,14 +1451,19 @@ impl Pass {
                 what |= UNDER_IS_PLAIN;
             }
             if let Some(over) = &laid.over {
-                what |= COVERED | if bright && !over.bright { OVER_IS_PLAIN } else { 0 };
+                what |= COVERED;
+                if bright && !over.bright {
+                    // (In the upper three bytes, in sixteenths of a nit: there is no room for another number.)
+                    what |= OVER_IS_PLAIN | (self.as_light)(picture).map_or(0, |white| ((white * 16.0).round() as u32) << 8);
+                }
             }
             let size = canvas.picture;
-            let own = laid.over.as_ref().map_or(size, |over| {
+            // (By the picture's own shape: the window may stretch the buffer.)
+            let own = laid.over.as_ref().map_or(picture, |over| {
                 let desc = over.texture.GetDesc();
                 [desc.Width as u32, desc.Height]
             });
-            let places = wanted.places(size, own);
+            let places = wanted.places(picture, own);
             if shown {
                 leonida_native_input::interface_at(canvas.interface(places[0]));
             }
@@ -1349,7 +1471,7 @@ impl Pass {
             let [left, top] = canvas.at.map(|n| (n as f32).to_bits());
             // (Only beside an interface there is something to make black.)
             let beside = if places[0] < 1.0 && laid.over.is_some() { canvas::beside() } else { 0.0 };
-            let by = picture[0] as f32 / size[0] as f32;
+            let [across, down] = [0, 1].map(|i| (picture[i] as f32 / size[i] as f32).to_bits());
             let [width, height] = size.map(|n| (n as f32).to_bits());
             let [red, green, blue] = wanted.tint(bright).map(f32::to_bits);
             let lift = wanted.lift.to_bits();
@@ -1358,7 +1480,7 @@ impl Pass {
                 slot, slot + 1, what, laid.white.to_bits(),
                 width, height, wanted.times().to_bits(), fit,
                 radar, edge, left, top,
-                by.to_bits(), beside.to_bits(), lift, 0,
+                across, beside.to_bits(), lift, down,
                 red, green, blue,
             ];
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
@@ -1405,13 +1527,44 @@ impl Shots for Asked {
 
 /// The picture with eight bits a colour, as an ordinary screen would show it.
 fn plain(shot: &Shot) -> Option<Vec<u8>> {
+    plain_up_to(shot, brightest(shot))
+}
+
+/// How bright a picture for a screen in HDR gets, as so many times white, leaving out the few brightest places (the sun, sparks). 1: not above white.
+fn brightest(shot: &Shot) -> f64 {
+    // (Of every 17th texel. More than this much has to share what is left below white with everything else.)
+    const MOST: f64 = 6.0;
+    if shot.white <= 0.0 || shot.format != DXGI_FORMAT_R10G10B10A2_UNORM {
+        return 1.0;
+    }
+    let row = 4 * shot.size[0] as usize;
+    let texels = shot.rows.chunks(shot.pitch).take(shot.size[1] as usize).flat_map(|r| r[..row].chunks_exact(4));
+    let mut all: Vec<f64> = texels.step_by(17).map(|w| most(light(tenths(w), f64::from(shot.white)))).collect();
+    if all.is_empty() {
+        return 1.0;
+    }
+    let at = (all.len() - 1) * 995 / 1000;
+    all.select_nth_unstable_by(at, f64::total_cmp).1.clamp(1.0, MOST)
+}
+
+/// A texel of ten bits a colour, each from 0 to 1.
+fn tenths(w: &[u8]) -> [f64; 3] {
+    let w = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+    [w & 1023, w >> 10 & 1023, w >> 20 & 1023].map(|c| f64::from(c) / 1023.0)
+}
+
+fn most(c: [f64; 3]) -> f64 {
+    c.into_iter().fold(0.0, f64::max)
+}
+
+/// As [`plain`]; `top`: so many times white is what comes out as white ([`dimmed`]).
+fn plain_up_to(shot: &Shot, top: f64) -> Option<Vec<u8>> {
     match shot.format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM => Some(shot.rows.clone()),
         DXGI_FORMAT_R10G10B10A2_UNORM => {
             let word = |w: &[u8]| {
-                let w = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
-                let c = [w & 1023, w >> 10 & 1023, w >> 20 & 1023].map(|c| f64::from(c) / 1023.0);
-                let [r, g, b] = if shot.white > 0.0 { dimmed(c, f64::from(shot.white)) } else { c }.map(|c| (c * 255.0).round() as u8);
+                let c = tenths(w);
+                let [r, g, b] = if shot.white > 0.0 { dimmed(c, f64::from(shot.white), top) } else { c }.map(|c| (c * 255.0).round() as u8);
                 [r, g, b, 255]
             };
             Some(shot.rows.chunks_exact(4).flat_map(word).collect())
@@ -1420,15 +1573,26 @@ fn plain(shot: &Shot) -> Option<Vec<u8>> {
     }
 }
 
-/// A colour for a screen in HDR as an ordinary one shows it, where white is `white` nits: brighter ones are white.
-fn dimmed(c: [f64; 3], white: f64) -> [f64; 3] {
+/// A colour for a screen in HDR as an ordinary one shows it, where white is `white` nits. What is brighter than that has no place there: for a picture
+/// that gets `top` times as bright, all above half of white moves closer together, so that sky and water by day are not one white. The three colours
+/// go together, or bright ones would change theirs. With a `top` of 1 all is as it was, and what is brighter is white.
+fn dimmed(c: [f64; 3], white: f64, top: f64) -> [f64; 3] {
+    const FROM: f64 = 0.5;
+    let c = light(c, white);
+    let bright = most(c);
+    let less = if bright > FROM && top > 1.0 { (bright / FROM).powf(FROM.recip().ln() / (top / FROM).ln() - 1.0) } else { 1.0 };
+    c.map(|c| (c * less).clamp(0.0, 1.0).powf(1.0 / 2.2))
+}
+
+/// How much light a colour for a screen in HDR is, as so many times white (`white` nits), in the colours of an ordinary one. (Those it has not are below 0.)
+fn light(c: [f64; 3], white: f64) -> [f64; 3] {
     let nits = c.map(|c| {
         let p = c.powf(1.0 / 78.84375);
         10000.0 * ((p - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * p)).powf(1.0 / 0.1593017578125)
     });
     // BT.2020 to BT.709.
     const NARROW: [[f64; 3]; 3] = [[1.6604910, -0.5876411, -0.0728499], [-0.1245505, 1.1328999, -0.0083494], [-0.0181508, -0.1005789, 1.1187297]];
-    NARROW.map(|row| (row.iter().zip(nits).map(|(m, n)| m * n).sum::<f64>() / white).clamp(0.0, 1.0).powf(1.0 / 2.2))
+    NARROW.map(|row| row.iter().zip(nits).map(|(m, n)| m * n).sum::<f64>() / white)
 }
 
 #[cfg(test)]

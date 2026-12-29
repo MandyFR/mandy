@@ -1,4 +1,4 @@
-//! A thread asks a frame pool for room before the pools are set up (`+0x31f50`, build 1.0.2.1).
+//! A thread asks a frame pool for room before the pools are set up (`+0x31f50`, build b99f876b).
 //!
 //! The pools the game takes each frame's memory from keep what they have left in a word each. The start writes the words on one thread, while others
 //! begin already: one that asks first reads 0, no pool at all, and the game stops itself with `int3`. The word is written moments later, so the thread

@@ -26,6 +26,10 @@ second shown through Streamline at 2x, 32.0 on the own path. The default of each
 | RTX 40/50, Streamline showed nothing at an earlier start (`LEONIDA_SL_GIVE_UP=0`: never kept) | own path, until the driver, Streamline or Mandy changes |
 | RTX 20/30, other cards, Wine, OptiScaler next to `leonida.exe` | as in "What is chosen" below |
 
+A `d3d12.dll` beside `leonida.exe` is loaded by the game alone. The processes that prepare shaders and pipelines take Windows' own
+(`agility::windows_own`): with OptiScaler in each of a dozen of them a PC with 32 GB ran out of memory. Under other names (`dxgi.dll`,
+`version.dll`, ...) Windows loads it into them before any code of ours runs.
+
 The menu's row is on **auto** until it is touched, and auto is written nowhere (`menu_style.ini` has no `fg_backend`
 line); leonida's own path picked there is kept as `fg_backend = own`. An `ngx` in a settings file shared from an older
 version was that version's default and is read as auto.
@@ -70,10 +74,37 @@ up or leaves a copy: broken edges, a second bumper behind a car. The real frame 
 | 42.6, same settings | 0.92 |
 
 The other generators were watched, not measured, and none avoids it: FSR leaves a clear transparent copy of the bumper,
-MVFG breaks shadows and draws lines even at 44 real frames a second. Not measured: anything between 22 and 42.6, how much
-more 6x shows than 2x, and which rule of MVFG leaves the traces. A player's report has MVFG at 6x on 19 to 30 real
+MVFG breaks shadows and draws lines even at 44 real frames a second. Not measured there: anything between 22 and 42.6, how
+much more 6x shows than 2x, and which rule of MVFG leaves the traces. A player's report has MVFG at 6x on 19 to 30 real
 frames a second (RX 7900 XTX, FSR 4.1.2 Quality to 1440p), where five of six frames shown are computed from two that are
 some 40 ms apart.
+
+**MVFG with few real frames**, off the screen and without the game: a made-up road at 100 km/h, a car ahead, posts at the
+sides, 1280x720 to 1920x1080 at 2x (RTX 4060). Pixels of a generated frame that are further than a tenth of the brightest
+from the frame that belongs there, before and with the three rules below
+(`what_mvfg_makes_of_the_car_on_the_road` in `crates/leonida-gpu/src/fgcar/tests.rs`):
+
+| Real frames a second | Road by the car, day | The rest, day | Road by the car, night | The rest, night |
+|---|---|---|---|---|
+| 20 | 4,613 to 1,348 | 66,423 to 22,769 | 8,035 to 7,442 | 66,623 to 23,125 |
+| 30 | 5,100 to 1,406 | 5,611 to 3,902 | 2,199 to 2,086 | 8,265 to 6,715 |
+| 40 | 2,270 to 2,017 | 3,004 to 2,595 | 2,090 to 2,219 | 3,438 to 3,050 |
+| 60 | 635 to 527 | 1,442 to 1,530 | 666 to 776 | 1,794 to 1,794 |
+
+- What comes nearer moves ever faster on the screen, so half-way in time is not half-way on the screen (some 8 px off
+  close by at 30 frames a second). Its place is worked out from its distance in both frames (`nodepth` turns this off).
+- What leaves the frame between two of the title's, a post at the side, is in no texel of the newer one, and was gone in
+  every generated frame. It is now moved on from the older one (`noleft`), unless the newer one has it on its way: it
+  stopped or slowed, and would be there twice.
+- At the bottom of the frame, where only the older frame has the ground, a car's shadow was left on it in dark patches
+  (`noloose`).
+
+At 40 and 60 a second there is little to win, and it is a little worse by the car at night, and by day at 60 in the
+rest. A post that leaves the frame is moved on in a straight line, so its foot is still off at 20 a second. The three
+rules take 0.03 ms more of the card at 2x (1.01 in all) and 0.15 at 6x (4.30).
+
+`LEONIDA_MVFG_OFF`, with names from `crates/leonida-gpu/src/mvfg.rs` separated by commas, leaves rules out to compare. Not
+tried on Radeon cards or in the game, so whether these are the lines and shadows seen above is not known.
 
 So F1 and the launcher say beside **Frame generation** that it takes about 40 real frames a second, and the game says so
 on the picture (`crates/leonida-gpu/src/fg_low.rs`), once a run and 20 s in all, when they stay too few:

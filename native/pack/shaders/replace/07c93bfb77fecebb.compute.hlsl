@@ -25,6 +25,8 @@
 // plain visibility (byte / 255), so a shadowed pixel of class 3 came out lit, in 8x8 blocks. The other six
 // replacements of the atlas and its two translated writers take the same layout (by_hash/code.rs). From an earlier port.
 #include "view_heap_layout.hlsli"
+// The atlas the lighting reads gets lit_byte of the packed byte, and the history is read back through packed_byte (its text says why).
+#include "shadow_atlas_byte.hlsli"
 
 static uint _15973;
 
@@ -51,6 +53,7 @@ groupshared uint _79[1155];
 groupshared uint _wave_pair[2][9];
 
 #include "trace_shadow_rays.hlsli"
+#include "counts.hlsli"
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -3740,7 +3743,7 @@ void comp_main()
                         bool _14191 = _14167 <= _14190;
                         uint _14192 = _14191 ? (1u + _14187) : _14187;
                         uint _14197 = (_14167 <= (_14191 ? (_14190 - _14167) : _14190)) ? (1u + _14192) : _14192;
-                        uint _14207 = asuint(heap_tex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(int3(uint2((((_14012 ^ 4u) + 4u) * (_14142 - (_14197 * _14167))) + (7u & _14054), (_14197 << 3u) + _14094), 0u)).x);
+                        uint _14207 = packed_byte(asuint(heap_tex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(int3(uint2((((_14012 ^ 4u) + 4u) * (_14142 - (_14197 * _14167))) + (7u & _14054), (_14197 << 3u) + _14094), 0u)).x));
                         float _14212 = float((_14207 >> 2u) & 255u);
                         precise float _14213 = 0.01587301678955554962158203125f * _14212;
                         float _14216 = (_14212 == 0.0f) ? 0.0f : _14213;
@@ -4034,7 +4037,7 @@ void comp_main()
                 if (((_14959 != 0u) ? firstbitlow(_14959) : ((_14960 == 0u) ? _14962 : (_14962 + 32u))) == _14977)
                 {
                     uint _14992;
-                    heap_uav_raw(min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedAdd(shifted(min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT), (min(0u, 2147483584u) >> 2u) * 4 + 0), countbits(_14959) + countbits(_14960), _14992);
+                    _14992 = counted_add(_62, min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT), shifted(min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT), (min(0u, 2147483584u) >> 2u) * 4 + 0), countbits(_14959) + countbits(_14960));
                     _14993 = _14992;
                 }
                 else
@@ -4052,7 +4055,7 @@ void comp_main()
                 if (_823 > _15012)
                 {
                     uint _15024;
-                    heap_uav_raw(min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedMax(shifted(min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT), (min(4u, 2147483584u) >> 2u) * 4 + 0), _15012, _15024);
+                    _15024 = counted_max(_62, min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT), shifted(min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT), (min(4u, 2147483584u) >> 2u) * 4 + 0), _15012);
                     if (!(((1u & (_315 >> 4u)) == 1u) ? ((_13703 != 0u) ? (!_14858) : true) : true))
                     {
                         uint4 _15028 = WaveActiveBallot(true);
@@ -4064,7 +4067,7 @@ void comp_main()
                         if (((_15030 != 0u) ? firstbitlow(_15030) : ((_15031 == 0u) ? _15033 : (_15033 + 32u))) == _14977)
                         {
                             uint _15052;
-                            heap_uav_raw(min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedAdd(shifted(min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT), (_555 >> 2u) * 4 + 0), countbits(_15030) + countbits(_15031), _15052);
+                            _15052 = counted_add(_62, min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT), shifted(min(asuint(asfloat(_54.Load<uint>((_14910 >> 2u) * 4 + 0))), NULL_SLOT), (_555 >> 2u) * 4 + 0), countbits(_15030) + countbits(_15031));
                             _15053 = _15052;
                         }
                         else
@@ -4121,7 +4124,7 @@ void comp_main()
             uint _15254 = (((4u & (~(_141 << 2u))) + 4u) * (_15168 - (_15235 * _15199))) + _197;
             float _15255 = asfloat((uint(mad(63.0f, sqrt((_15157 == 0.0f) ? 0.0f : _15161), 0.5f)) << 2u) | ((3u < _15166) ? 3u : _15166));
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_15254, _15252)] = _15255.xxxx;
-            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 608u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_15254, _15252)] = _15255.xxxx;
+            heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 608u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_15254, _15252)] = asfloat(lit_byte(asuint(_15255))).xxxx;
         }
     }
 }

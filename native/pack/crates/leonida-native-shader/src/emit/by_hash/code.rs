@@ -1704,5 +1704,358 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x9304_0D0C, // 798 s_mul_i32 s4, s12, s13 (the list stride)
         ],
     },
+    // Lighting tiles in a picture rendered more than 4096 pixels wide (36 stretches in 34 programs, down to the end of this table).
+    //
+    // The two programs that write the lists of 16x16 tiles for the ray-traced sun put a tile into a word as
+    // `x | y << 8 | flags << 16`, and the 32 that go through the lists take it apart so. The column has 8 bits: tile 256, at
+    // pixel 4096, comes back as tile 0 of the next row, and what is right of there has no sun. (The console renders 3840 at
+    // the most.) Here the word is `x | y << 9 | (flags & ~1) << 16`: only tiles with the flags' lowest bit set come into the
+    // lists, so that bit has nothing to say, and who reads the flags sets it again. Below column 256 all come back as they
+    // did. Our own programs in the place of some of these (`shaders/replace`) have the same word.
+    // (Origin: NOTICE.md.)
+    Code {
+        len: 4544,
+        fnv: 0x4fdb_e2f0_c8d3_ea21,
+        from: 0x1058,
+        to: 0x1070,
+        every_host: true,
+        words: &[0x4A06_06C1, 0xD76F_0002, 0x0405_1302, 0xBE87_0380, 0xD746_0025, 0x0409_2103], // writes
+    },
+    Code {
+        len: 4544,
+        fnv: 0xd906_e19b_df67_973c,
+        from: 0x1068,
+        to: 0x1080,
+        every_host: true,
+        words: &[0x4A06_06C1, 0xD76F_0002, 0x0405_1302, 0xBE87_0380, 0xD746_0025, 0x0409_2103], // writes
+    },
+    Code {
+        len: 32512,
+        fnv: 0x9100_dd4c_7737_4d21,
+        from: 0xc8,
+        to: 0xe0,
+        every_host: true,
+        words: &[0x9388_FF07, 0x0009_0000, 0x938A_FF07, 0x0008_0009, 0x9009_9007, 0x8809_8109], // reads
+    },
+    Code {
+        len: 71424,
+        fnv: 0xd4ad_cd05_ee09_9342,
+        from: 0xd0,
+        to: 0xe8,
+        every_host: true,
+        words: &[0x9388_FF07, 0x0009_0000, 0x938A_FF07, 0x0008_0009, 0x9009_9007, 0x8809_8109], // reads
+    },
+    Code {
+        len: 21952,
+        fnv: 0x0917_a771_dab2_234e,
+        from: 0xc8,
+        to: 0xe0,
+        every_host: true,
+        words: &[0x9388_FF07, 0x0009_0000, 0x938A_FF07, 0x0008_0009, 0x9009_9007, 0x8809_8109], // reads
+    },
+    Code {
+        len: 33152,
+        fnv: 0x63a5_6f99_2e2f_3a19,
+        from: 0xc8,
+        to: 0xe0,
+        every_host: true,
+        words: &[0x9388_FF07, 0x0009_0000, 0x938A_FF07, 0x0008_0009, 0x9009_9007, 0x8809_8109], // reads
+    },
+    Code {
+        len: 22080,
+        fnv: 0xcd1e_f550_5958_122c,
+        from: 0xd0,
+        to: 0xe8,
+        every_host: true,
+        words: &[0x938C_FF07, 0x0009_0000, 0x938E_FF07, 0x0008_0009, 0x900D_9007, 0x880D_810D], // reads
+    },
+    Code {
+        len: 42304,
+        fnv: 0x17f9_2403_63e2_6df1,
+        from: 0xcc,
+        to: 0xec,
+        every_host: true,
+        words: &[0x9380_FF01, 0x0009_0000, 0x9382_FF01, 0x0008_0009, 0x8F00_8400, 0x8F02_8402, 0x9001_9001, 0x8801_8101], // reads
+    },
+    Code {
+        len: 40320,
+        fnv: 0x035e_e427_2b05_0f33,
+        from: 0xc8,
+        to: 0xe0,
+        every_host: true,
+        words: &[0x9388_FF07, 0x0009_0000, 0x938A_FF07, 0x0008_0009, 0x9009_9007, 0x8809_8109], // reads
+    },
+    Code {
+        len: 85120,
+        fnv: 0xdf3a_5dc8_4c08_1844,
+        from: 0xd0,
+        to: 0xe8,
+        every_host: true,
+        words: &[0x9388_FF07, 0x0009_0000, 0x938A_FF07, 0x0008_0009, 0x9009_9007, 0x8809_8109], // reads
+    },
+    Code {
+        len: 37056,
+        fnv: 0xbc6b_84f7_f5d6_c802,
+        from: 0xc8,
+        to: 0xe0,
+        every_host: true,
+        words: &[0x9388_FF07, 0x0009_0000, 0x938A_FF07, 0x0008_0009, 0x9009_9007, 0x8809_8109], // reads
+    },
+    Code {
+        len: 63808,
+        fnv: 0x9b9e_3450_dbb6_e9d8,
+        from: 0xcc,
+        to: 0xec,
+        every_host: true,
+        words: &[0x9380_FF01, 0x0009_0000, 0x9382_FF01, 0x0008_0009, 0x8F00_8400, 0x8F02_8402, 0x9001_9001, 0x8801_8101], // reads
+    },
+    Code {
+        len: 33472,
+        fnv: 0xcc44_6873_c997_67c6,
+        from: 0xc8,
+        to: 0xe0,
+        every_host: true,
+        words: &[0x9388_FF07, 0x0009_0000, 0x938A_FF07, 0x0008_0009, 0x9009_9007, 0x8809_8109], // reads
+    },
+    Code {
+        len: 65280,
+        fnv: 0x8224_245b_d4cb_fcf6,
+        from: 0xcc,
+        to: 0xec,
+        every_host: true,
+        words: &[0x9380_FF01, 0x0009_0000, 0x9382_FF01, 0x0008_0009, 0x8F00_8400, 0x8F02_8402, 0x9001_9001, 0x8801_8101], // reads
+    },
+    Code {
+        len: 43136,
+        fnv: 0x5139_d6e7_cb9a_2f18,
+        from: 0xd0,
+        to: 0xf0,
+        every_host: true,
+        words: &[0x9387_FF08, 0x0009_0000, 0x9389_FF08, 0x0008_0009, 0x8F07_8407, 0x8F09_8409, 0x9008_9008, 0x8808_8108], // reads
+    },
+    Code {
+        len: 65280,
+        fnv: 0x9bfb_6abd_44b2_9e99,
+        from: 0xcc,
+        to: 0xec,
+        every_host: true,
+        words: &[0x9380_FF01, 0x0009_0000, 0x9382_FF01, 0x0008_0009, 0x8F00_8400, 0x8F02_8402, 0x9001_9001, 0x8801_8101], // reads
+    },
+    Code {
+        len: 141120,
+        fnv: 0x090b_81b6_1726_b685,
+        from: 0xd4,
+        to: 0xf4,
+        every_host: true,
+        words: &[0x9380_FF01, 0x0009_0000, 0x9382_FF01, 0x0008_0009, 0x8F00_8400, 0x8F02_8402, 0x9001_9001, 0x8801_8101], // reads
+    },
+    Code {
+        len: 78976,
+        fnv: 0x9f3e_cbb0_9d36_2bb3,
+        from: 0xcc,
+        to: 0xec,
+        every_host: true,
+        words: &[0x9380_FF01, 0x0009_0000, 0x9382_FF01, 0x0008_0009, 0x8F00_8400, 0x8F02_8402, 0x9001_9001, 0x8801_8101], // reads
+    },
+    Code {
+        len: 169536,
+        fnv: 0x4b83_83b7_f3bb_a33c,
+        from: 0xd4,
+        to: 0xf4,
+        every_host: true,
+        words: &[0x9380_FF01, 0x0009_0000, 0x9382_FF01, 0x0008_0009, 0x8F00_8400, 0x8F02_8402, 0x9001_9001, 0x8801_8101], // reads
+    },
+    Code {
+        len: 72448,
+        fnv: 0x9f01_b41d_7161_9e8d,
+        from: 0xcc,
+        to: 0xec,
+        every_host: true,
+        words: &[0x9380_FF01, 0x0009_0000, 0x9382_FF01, 0x0008_0009, 0x8F00_8400, 0x8F02_8402, 0x9001_9001, 0x8801_8101], // reads
+    },
+    Code {
+        len: 21952,
+        fnv: 0x3e83_9da5_b0de_010d,
+        from: 0xcc,
+        to: 0xe4,
+        every_host: true,
+        words: &[0x9382_FF01, 0x0009_0000, 0x9388_FF01, 0x0008_0009, 0x9003_9001, 0x8803_8103], // reads
+    },
+    Code {
+        len: 19840,
+        fnv: 0x3c62_bdb9_5644_e81d,
+        from: 0xf0,
+        to: 0x100,
+        every_host: true,
+        words: &[0xD548_0003, 0x0225_0100, 0xD548_0007, 0x0221_1300], // reads
+    },
+    Code {
+        len: 19840,
+        fnv: 0x3c62_bdb9_5644_e81d,
+        from: 0x200,
+        to: 0x208,
+        every_host: true,
+        words: &[0x2C2E_0090, 0x382E_2E81], // reads
+    },
+    Code {
+        len: 25408,
+        fnv: 0x137b_85e3_b21e_102d,
+        from: 0xcc,
+        to: 0xe4,
+        every_host: true,
+        words: &[0x9382_FF01, 0x0009_0000, 0x9388_FF01, 0x0008_0009, 0x9003_9001, 0x8803_8103], // reads
+    },
+    Code {
+        len: 23488,
+        fnv: 0x9a0d_6767_f598_525d,
+        from: 0xf0,
+        to: 0x100,
+        every_host: true,
+        words: &[0xD548_0003, 0x0225_0100, 0xD548_0007, 0x0221_1300], // reads
+    },
+    Code {
+        len: 23488,
+        fnv: 0x9a0d_6767_f598_525d,
+        from: 0x220,
+        to: 0x228,
+        every_host: true,
+        words: &[0x2C10_0090, 0x3810_1081], // reads
+    },
+    Code {
+        len: 226048,
+        fnv: 0xe26a_19ee_8835_64ca,
+        from: 0xec,
+        to: 0x104,
+        every_host: true,
+        words: &[0x9382_FF01, 0x0009_0000, 0x9388_FF01, 0x0008_0009, 0x9003_9001, 0x8803_8103], // reads
+    },
+    Code {
+        len: 231488,
+        fnv: 0x22d2_7b65_4740_98e6,
+        from: 0xec,
+        to: 0x104,
+        every_host: true,
+        words: &[0x9382_FF01, 0x0009_0000, 0x9388_FF01, 0x0008_0009, 0x9003_9001, 0x8803_8103], // reads
+    },
+    Code {
+        len: 138304,
+        fnv: 0x205c_d93f_8d14_4bff,
+        from: 0xf0,
+        to: 0x108,
+        every_host: true,
+        words: &[0x9382_FF01, 0x0009_0000, 0x9388_FF01, 0x0008_0009, 0x9003_9001, 0x8803_8103], // reads
+    },
+    Code {
+        len: 239424,
+        fnv: 0xb1ff_265b_9d06_0f84,
+        from: 0xf8,
+        to: 0x110,
+        every_host: true,
+        words: &[0x9382_FF01, 0x0009_0000, 0x9388_FF01, 0x0008_0009, 0x9003_9001, 0x8803_8103], // reads
+    },
+    Code {
+        len: 126336,
+        fnv: 0x5ecc_7214_21c2_d89e,
+        from: 0xec,
+        to: 0x104,
+        every_host: true,
+        words: &[0x9382_FF01, 0x0009_0000, 0x9388_FF01, 0x0008_0009, 0x9003_9001, 0x8803_8103], // reads
+    },
+    Code {
+        len: 165568,
+        fnv: 0x3b34_7149_9ed3_667b,
+        from: 0xe0,
+        to: 0x100,
+        every_host: true,
+        words: &[0x9380_FF01, 0x0009_0000, 0x9382_FF01, 0x0008_0009, 0x8F00_8400, 0x8F02_8402, 0x9001_9001, 0x8801_8101], // reads
+    },
+    Code {
+        len: 131712,
+        fnv: 0x03a3_ecab_2522_45a6,
+        from: 0xec,
+        to: 0x104,
+        every_host: true,
+        words: &[0x9382_FF01, 0x0009_0000, 0x9388_FF01, 0x0008_0009, 0x9003_9001, 0x8803_8103], // reads
+    },
+    Code {
+        len: 88960,
+        fnv: 0x1f30_8a3e_a724_5a42,
+        from: 0xf0,
+        to: 0x108,
+        every_host: true,
+        words: &[0x9382_FF01, 0x0009_0000, 0x9388_FF01, 0x0008_0009, 0x9003_9001, 0x8803_8103], // reads
+    },
+    Code {
+        len: 139328,
+        fnv: 0x004d_0df5_1673_6998,
+        from: 0xf8,
+        to: 0x110,
+        every_host: true,
+        words: &[0x9382_FF01, 0x0009_0000, 0x9388_FF01, 0x0008_0009, 0x9003_9001, 0x8803_8103], // reads
+    },
+    Code {
+        len: 115072,
+        fnv: 0xeea0_1d78_0b42_dd7c,
+        from: 0xe0,
+        to: 0x100,
+        every_host: true,
+        words: &[0x9380_FF01, 0x0009_0000, 0x9382_FF01, 0x0008_0009, 0x8F00_8400, 0x8F02_8402, 0x9001_9001, 0x8801_8101], // reads
+    },
+    // Light grid: the pixel program that writes which lights reach which tile, drawn over the outline of each light with one pixel for a tile of
+    // 32 by 32 of the picture's. The vertex programs place the outline by the view's true size (width / (tiles * 32)), and this one took a tile's
+    // edges as so many of the whole tiles there are: the same only where the size is a multiple of 32. At 1704 by 960 the two are apart by three
+    // quarters of a tile at the right edge, so a light was left out of tiles it reaches: dark triangles on glass, one in every tile. Here the edges
+    // go by the true size too. A tile that reaches past the picture ends at its edge, where it did before, which is what the cells of a doorway's
+    // mask are looked up with. The words are the title's but the seven marked, moved up over the six it begins with, which do nothing.
+    Code {
+        len: 47232,
+        fnv: 0xe7e7_54db_dba2_9163,
+        from: 0x0,
+        to: 0xf4,
+        every_host: true,
+        words: &[
+            0xBFA0_0003, // +0x00 s_inst_prefetch 0x0003
+            0xBEB0_0309, // +0x04 s_mov_b32 s48, s9
+            0xBEB1_0380, // +0x08 s_mov_b32 s49, 0
+            0xBE89_0380, // +0x0c s_mov_b32 s9, 0
+            0xF408_0818, 0xFA00_0000, // +0x10 s_load_dwordx4 s[32:35], s[48:49], null
+            0xF408_0418, 0xFA00_0060, // +0x18 s_load_dwordx4 s[16:19], s[48:49], 0x000060
+            0xF408_0704, 0xFA00_00A0, // +0x20 s_load_dwordx4 s[28:31], s[8:9], 0x0000a0
+            0xF40C_0004, 0xFA00_0140, // +0x28 s_load_dwordx8 s[0:7], s[8:9], 0x000140
+            0xF408_0A04, 0xFA00_0040, // +0x30 s_load_dwordx4 s[40:43], s[8:9], 0x000040
+            0xF408_0504, 0xFA00_0080, // +0x38 s_load_dwordx4 s[20:23], s[8:9], 0x000080
+            0x7E00_0F02, // +0x40 v_cvt_u32_f32 v0, v2
+            0xBEFC_030A, // +0x44 s_mov_b32 m0, s10
+            0x7E04_02FF, 0x0000_0400, // +0x48 v_mov_b32 v2, lit(0x00000400)
+            0xC8A2_0002, // +0x50 v_interp_mov_f32 v40, p0, attr0.x
+            0x7E02_0F03, // +0x54 v_cvt_u32_f32 v1, v3
+            0x7E0C_0D00, // +0x58 v_cvt_f32_u32 v6, v0
+            0xBE8A_047E, // +0x5c s_mov_b64 s[10:11], exec
+            0x7E08_0D01, // +0x60 v_cvt_f32_u32 v4, v1
+            0x060A_0CF2, // +0x64 v_add_f32 v5, 1.0, v6
+            0x0616_08F2, // +0x68 v_add_f32 v11, 1.0, v4
+            0xBF8C_C07F, // +0x6c s_waitcnt lgkmcnt(0)
+            0xF428_0308, 0xFA00_0028, // +0x70 s_buffer_load_dwordx4 s[12:15], s[16:19], 0x000028
+            0xF428_0908, 0xFA00_0010, // +0x78 s_buffer_load_dwordx4 s[36:39], s[16:19], 0x000010
+            0xF424_0B08, 0xFA00_0044, // +0x80 s_buffer_load_dwordx2 s[44:45], s[16:19], 0x000044 (the view's width and height)
+            0xF428_0408, 0xFA00_001C, // +0x88 s_buffer_load_dwordx4 s[16:19], s[16:19], 0x00001c
+            0xE000_2000, 0x800A_1A02, // +0x90 buffer_load_format_x v26, v2, s[40:43], 0 idxen
+            0xF428_060A, 0xFA00_050C, // +0x98 s_buffer_load_dwordx4 s[24:27], s[20:23], 0x00050c
+            0xF000_1308, 0x0000_1000, // +0xa0 image_load v[16:17], v[0:1], s[0:7] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm
+            0xBF8C_C07F, // +0xa8 s_waitcnt lgkmcnt(0)
+            0x7E0E_562C, // +0xac v_rcp_iflag_f32 v7, s44 (of the width, not of the count of tiles in s24)
+            0x7E04_562D, // +0xb0 v_rcp_iflag_f32 v2, s45 (of the height, not of the count in s25)
+            0x7E48_0C1A, // +0xb4 v_cvt_f32_u32 v36, s26
+            0x0E0E_0EFF, 0x4200_0000, // +0xb8 v_mul_legacy_f32 v7, lit(0x42000000), v7 (32: how much of the width a tile is)
+            0x0E04_04FF, 0x4200_0000, // +0xc0 v_mul_legacy_f32 v2, lit(0x42000000), v2 (and of the height)
+            0x7E3A_5724, // +0xc8 v_rcp_iflag_f32 v29, v36
+            0x0E58_0F06, // +0xcc v_mul_legacy_f32 v44, v6, v7
+            0xD507_802A, 0x0002_0F05, // +0xd0 v_mul_legacy_f32 v42, v5, v7 clamp (the clamp is new)
+            0xE030_200C, 0x8008_0728, // +0xd8 buffer_load_dword v7, v40, s[32:35], 0 idxen offset:12
+            0x0E56_0504, // +0xe0 v_mul_legacy_f32 v43, v4, v2
+            0xD507_8029, 0x0002_050B, // +0xe4 v_mul_legacy_f32 v41, v11, v2 clamp (the clamp is new)
+            0xE034_2080, 0x8008_2628, // +0xec buffer_load_dwordx2 v[38:39], v40, s[32:35], 0 idxen offset:128
+        ],
+    },
 ]
 }

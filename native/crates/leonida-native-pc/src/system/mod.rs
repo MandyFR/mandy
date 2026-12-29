@@ -4,7 +4,9 @@ mod aim;
 mod alone;
 pub mod census;
 pub(crate) mod comfort;
+pub(crate) mod cores;
 pub(crate) mod ending;
+pub(crate) mod file_reads;
 mod files;
 mod heap_check;
 mod heap_watch;
@@ -50,6 +52,7 @@ pub(crate) use leonida_native_core::patience::Patience;
 pub(crate) use saves::{copy_to as copy_saves, roomy};
 pub(crate) use skip::skip_films;
 pub(crate) use threads::{hold_render_threads, somebody_waits};
+pub(crate) use title::own_ultimate_edition;
 pub use window::Messages;
 
 /// The game as the system knows it.
@@ -126,6 +129,20 @@ fn game() -> &'static Game {
     })
 }
 
+/// Ours in the place of a function of the game's. Another program's hook that was there first (a mod's, an overlay's) goes, for ours needs nothing of
+/// what was there; the log says so. `what`: for the log and for an error.
+///
+/// # Safety
+/// As for [`leonida_native_loader::take`].
+unsafe fn take(what: &str, base: usize, rva: usize, entry: &[u8], ours: usize) -> Result<(), String> {
+    // SAFETY: by this function's contract.
+    let was = unsafe { leonida_native_loader::take(base + rva, entry, ours) }.map_err(|e| format!("{what} at +{rva:x}: {e}"))?;
+    if let Some(was) = was {
+        tracing::warn!("{what} at +{rva:x}: another program's hook was there first (it began {was:02x?}); ours is in its place, and what a mod did there does not work");
+    }
+    Ok(())
+}
+
 /// What the program asks others for and gets from us.
 fn ours(base: usize) -> Vec<Ours> {
     let lists = [
@@ -157,8 +174,14 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
     }
     let own = program::own().ok_or("this is not the game's own PC program")?;
     BASE.store(base, Relaxed);
+    let card = crate::render::card_memory();
+    let may = crate::render::limit::of(card);
+    let small = small_card(may).filter(|_| game.stream_budget.is_none());
+    let taken = small.map(|_| aim::taken(others_hold(), card, may));
+    let _ = TAKEN.set(taken);
     let asked = streamed::Asked {
-        target: game.stream_budget.or_else(|| small_card(crate::render::limit::of(crate::render::card_memory()))),
+        target: game.stream_budget.or(small),
+        taken: taken.unwrap_or(0),
         // (What the player says, counts.)
         follows: game.stream_budget.is_none(),
         awaited: reads::into,
@@ -178,7 +201,7 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
     // SAFETY: the build all of these are for, by its hash.
     unsafe {
         window::watched(base);
-        files::install(base, &game.folder, &game.temporary)?;
+        files::install(base, &game.folder, &game.temporary, &game.storage)?;
         streams::install(base)?;
         services::install(base, game)?;
         memory::install(base)?;
@@ -200,6 +223,25 @@ fn reading_threads() -> usize {
 /// How much of the world the game should aim for at first with a card of so many bytes: for one with less than 10 GiB, a third of them.
 fn small_card(bytes: u64) -> Option<u64> {
     (bytes != 0 && bytes < 10 << 30).then_some(bytes / 3)
+}
+
+/// Bytes of the card that other programs hold, for a card with little memory. Windows says at the start that nearly all of it is ours, and takes off what
+/// others have only when the card fills up. `LEONIDA_NATIVE_OTHERS_MB`: as if it were so many MiB (0: nobody has any).
+fn others_hold() -> u64 {
+    if let Some(mib) = std::env::var("LEONIDA_NATIVE_OTHERS_MB").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
+        return u64::from(mib) << 20;
+    }
+    let others = crate::render::strayed::others_hold();
+    let has = others.map_or("an unknown number of".into(), |bytes| (bytes >> 20).to_string());
+    tracing::info!("streamed memory: other programs hold {has} MiB of the card");
+    others.unwrap_or(0)
+}
+
+static TAKEN: OnceLock<Option<u64>> = OnceLock::new();
+
+/// What other programs held of a card with little memory past the usual when the game began ([`aim::taken`]); nothing: nobody asked.
+pub(crate) fn taken_by_others() -> Option<u64> {
+    TAKEN.get().copied().flatten()
 }
 
 /// The engine begins a frame: once a second what it aims to have follows the room on the card, if that has little memory.

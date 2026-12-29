@@ -369,6 +369,7 @@ describe('the crash notice text', () => {
     expect(neverOpened(failed({ said: 'the disk is full' }), false)).toBe(true)
     expect(neverOpened(failed({ said: 'the disk is full' }), true)).toBe(false)
     expect(neverOpened(failed({ reason: 'unsupported_gpu' }), true)).toBe(true)
+    expect(neverOpened(failed({ reason: 'old_processor' }), true)).toBe(true)
     expect(neverOpened(failed({ refused: true }), false)).toBe(true)
   })
 

@@ -133,7 +133,7 @@ unsafe extern "C" fn scale_returned(_rax: u64, slot: *mut u64) {
     });
 }
 
-/// Redirects the turn scales' call when the code around it is build 1.0.2.1's. The switch
+/// Redirects the turn scales' call when the code around it is build b99f876b's. The switch
 /// itself is read at each call, so the F1 row works at once.
 ///
 /// # Safety

@@ -174,7 +174,7 @@ pub(crate) fn second() {
 /// the full disk's, the ray tracing or the streaming budget's notice, or the one of too few real frames
 /// (`crate::fg_low`), whose turn it is first, is on the screen: the overlay has one place. Whether one of those is.
 fn notices() -> bool {
-    let mut busy = crate::low_commit::on_screen();
+    let mut busy = crate::low_commit::on_screen() || crate::measured::on_screen();
     busy |= crate::disk::second(busy || on_screen());
     busy |= crate::rt_notice::second(busy || on_screen());
     busy |= crate::budget_notice::second(busy || on_screen());

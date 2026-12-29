@@ -10,6 +10,8 @@ use super::ahead::{Drawn, Wanted};
 use super::broken::Broken;
 use super::card;
 use super::compiled::{self, Compiled};
+use super::created;
+use super::desc::Pipeline;
 use super::device::{self, Device, Parts};
 use super::driver;
 use super::engine::Engine;
@@ -22,7 +24,7 @@ use super::objects::Objects;
 use super::pace::Pace;
 use super::pack::Pack;
 use super::pipelines::{Pipelines, kept_here};
-use super::prepare;
+use super::{preload, prepare};
 use super::programs::Programs;
 use super::recorder::Renderer;
 use super::sampler_places;
@@ -35,6 +37,14 @@ use crate::system::window;
 
 /// The buffer of the tables' words: one for every persistent view, twice, and what draws of [`super::space`]'s frames in flight need besides.
 const TABLES: u64 = 64 << 20;
+/// The same on a card with little memory. The words of the views take 5 of it; what is left lasts for some 100 pieces a frame, and the most any frame in the
+/// logs took was 27.
+const TABLES_SMALL: u64 = 32 << 20;
+/// `LEONIDA_NATIVE_RENDER_TABLES_MB`: so many MiB on every card (32 to 256).
+fn tables_bytes(said: Option<&str>, small: bool) -> u64 {
+    let said = said.and_then(|v| v.trim().parse().ok()).filter(|mib| (32..=256).contains(mib));
+    said.map_or(if small { TABLES_SMALL } else { TABLES }, |mib: u64| mib << 20)
+}
 /// Threads that make pipelines.
 const PIPELINE_THREADS: usize = 8;
 /// Threads that lay out textures which came whole with their resource.
@@ -50,6 +60,23 @@ pub struct Places {
     pub programs: PathBuf,
     /// The folder for what is kept of pipelines from run to run.
     pub pipelines: PathBuf,
+}
+
+impl Places {
+    /// The pack beside the other with what mods bring ([`Pack::with_more`]).
+    pub(super) fn more(&self) -> PathBuf {
+        self.programs.with_file_name("render.more.pack")
+    }
+
+    /// The pack beside it with 16-bit values two to a dword ([`super::packed`]), where they are wanted.
+    pub(super) fn packed(&self) -> Option<PathBuf> {
+        super::packed::wanted().then(|| self.programs.with_file_name(super::packed::FILE)).filter(|file| file.is_file())
+    }
+
+    /// The pack beside it with several lanes in a thread ([`super::woven`]), where they are wanted.
+    pub(super) fn woven(&self) -> Option<PathBuf> {
+        super::woven::wanted().then(|| self.programs.with_file_name(super::woven::FILE)).filter(|file| file.is_file())
+    }
 }
 
 /// The folder for what is kept of pipelines (`LEONIDA_NATIVE_RENDER_KEEP=0`: nothing is).
@@ -97,6 +124,10 @@ fn without_it(is_listed: bool) {
     if is_listed { crate::system::again(Vec::new(), Vec::new()) } else { crate::system::end("a pipeline the driver finds no end with, which could not be put on the list") }
 }
 
+/// `1`: this program is not to play. It ends where the game would begin: with 0 when nothing is missing for that, or with [`NOT_WHOLE`].
+pub const ONLY_PREPARES: &str = "LEONIDA_NATIVE_ONLY_PREPARES";
+pub const NOT_WHOLE: u32 = 75;
+
 /// Replaces the engine's graphics functions. On an error the title must not be started: it would draw with half of each.
 ///
 /// # Safety
@@ -105,15 +136,23 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let card::Card { device, graphics, .. } = card::get().ok_or("PC renderer: there is no device")?;
     let device = device.clone();
     let folder = folder(places);
-    prepare::before_play(&device, places);
+    let prepared = prepare::before_play(&device, places);
+    if std::env::var(ONLY_PREPARES).is_ok_and(|v| v.trim() == "1") {
+        tracing::info!("PC renderer: {}, and no game was asked for", if prepared { "everything is prepared" } else { "not everything is prepared" });
+        crate::system::gone(if prepared { 0 } else { NOT_WHOLE });
+    }
     let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref());
-    let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("LEONIDA_NATIVE_RENDER_SWAP").map(Into::into)).with_raw(&places.programs.with_file_name("render.raw.pack")));
+    super::rr::made::if_wanted(&places.programs.with_file_name("render.raw.pack"));
+    let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("LEONIDA_NATIVE_RENDER_SWAP").map(Into::into)).with_raw(&places.programs.with_file_name("render.raw.pack")).with_more(&places.more()).with_packed(places.packed().as_deref()).with_woven(places.woven().as_deref()));
     super::rr::raw_is_there(pack.any_raw());
     let most = std::env::var("LEONIDA_NATIVE_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
+    let preload = preload::asked(most);
     let pipelines = Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most).without(broken(&device, folder.as_deref())).guarded(without_it);
     let space = Arc::new(Space::new(&device)?);
     let textures = Arc::new(Textures::new(&device)?);
-    let tables = Arc::new(space.near(TABLES)?);
+    // (Before the first frame nobody has asked how much memory there is: [`card::small`] does not know yet.)
+    card::look();
+    let tables = Arc::new(space.near(tables_bytes(std::env::var("LEONIDA_NATIVE_RENDER_TABLES_MB").ok().as_deref(), card::small()))?);
     let files = Files::new(&device)?;
     let views = Views::new(&device, space.clone(), textures.clone(), tables, files.clone())?;
     // A draw waits for its pipeline. What is left out may never come again: the engine fills tables its lighting divides by once, while it
@@ -122,8 +161,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let programs = Programs::new(pipelines, Box::new(device::described), wait).noted_in(drawn).with_raw_of(pack.clone());
     super::clock::start(&device);
     {
-        let (space, views) = (space.clone(), views.clone());
-        super::crash::ask(Box::new(move |va| space.what_is(va).or_else(|| views.beside(va))));
+        let (space, views, all) = (space.clone(), views.clone(), space.clone());
+        super::crash::ask(Box::new(move |va| space.what_is(va).or_else(|| views.beside(va)).or_else(|| space.nearest_below(va))), Box::new(move || all.whereabouts()));
     }
     let lists = Arc::new(Submission::new(&device, graphics.clone(), space.mapper().clone())?);
     let shows = views.clone();
@@ -133,7 +172,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let screen = Arc::new(Screen::new(&device, lists.queue(0).clone(), textures.clone(), Box::new(Asked), |_| window::handle(), crate::panels::over)?);
     // SAFETY: the caller's.
     let engine = unsafe { Engine::at(base) };
-    let met = Arc::new(Met::new(pack));
+    let met = Arc::new(Met::new(pack.clone()));
     let made: &'static Device = Box::leak(Device::new(Parts {
         objects: Objects::new(lists.clone(), screen.clone(), base),
         writer: Writer::new(views.clone(), engine.views),
@@ -149,6 +188,11 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let thread = |name: String, f: Box<dyn FnOnce() + Send>| {
         std::thread::Builder::new().name(name).spawn(f).map(drop).map_err(|e| format!("PC renderer: a thread: {e}"))
     };
+    if let Some(folder) = folder.clone() {
+        let textures = r.textures.clone();
+        let budget = || card::memory().map(|[used, room, _]| (room, used));
+        thread("pc-targets".into(), Box::new(move || super::targets_ahead::work(&textures, &folder, &budget)))?;
+    }
     {
         let f = files.clone();
         thread("pc-files".into(), Box::new(move || f.work()))?;
@@ -162,8 +206,9 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         return Err("PC renderer: it is there already".into());
     }
     if let Some(folder) = folder {
-        let known = known(places);
-        thread("pc-met".into(), Box::new(move || met.work(&folder, &known)))?;
+        let (known, r, soon) = (known(places), r.clone(), super::stays_on("LEONIDA_NATIVE_PIPELINES_SOON"));
+        let make = move |of: &Pipeline| if soon { r.programs.soon(of) };
+        thread("pc-met".into(), Box::new(move || met.work(&folder, &known, &make)))?;
     }
     {
         let l = lists.clone();
@@ -180,18 +225,16 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     }
     {
         let (r, lists) = (r.clone(), lists.clone());
-        let mut tell = std::env::var("LEONIDA_NATIVE_RENDER_LEARN").is_ok_and(|v| v.trim() == "0").then(|| device.clone());
+        let mut learning = driver::Learning::of(&device);
         let turns = move || {
-            let mut driver_last = None;
+            let (mut driver_last, mut put_aside) = (None, Vec::new());
             for turn in 0u64.. {
                 std::thread::sleep(TURN);
                 if turn.is_multiple_of(5) {
                     driver::look(&mut driver_last);
+                    driver::put_aside(&mut put_aside);
                 }
-                if let Some(Err(why)) = tell.as_ref().map(driver::learnt_nothing) {
-                    tracing::warn!(why, "PC renderer: the driver goes on learning");
-                    tell = None;
-                }
+                learning.turn(turn);
                 // SAFETY: a draw has a pipeline in its list, or is through with it, within microseconds; or the title stands still for good.
                 unsafe { r.programs.turn(&|when| lists.through(when)) };
             }
@@ -218,7 +261,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         let ahead = move || {
             r.programs.ahead(&before);
             let began = Instant::now();
-            let usual = r.programs.usual(&lists, &before);
+            let others = r.programs.usual(&lists, &before);
+            let usual = others.len();
             let took = began.elapsed().as_secs_f64() * 1000.0;
             tracing::info!("PC renderer: made ahead: of {} pipelines this PC drew with, and {usual} more that runs usually draw with ({took:.0} ms)", before.len());
             match driver::wake(&device) {
@@ -228,6 +272,13 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             let new = r.programs.keep(&own);
             if new > 0 {
                 tracing::info!("PC renderer: {new} pipelines the last runs met are compiled and kept");
+            }
+            // (Where the step before play did not say that nothing is missing, most of the others are not on disk, and each would be a compile.)
+            let room = if prepared { preload.saturating_sub(before.len() + usual) } else { 0 };
+            if room > 0 {
+                let all = lists.iter().flat_map(|list| created::pipelines(list).unwrap_or_default()).chain(prepare::elsewhere(&pack).cloned());
+                let more = preload::likely(all.collect(), [before, others].concat(), room);
+                preload::fill(&r.programs, &more);
             }
         };
         thread("pc-ahead".into(), Box::new(ahead))?;
@@ -256,6 +307,14 @@ fn alive(beats: &AtomicU64, waiting: u64, since: Option<Instant>) -> Option<Inst
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_small_card_has_a_shorter_buffer_for_tables() {
+        assert_eq!([tables_bytes(None, false), tables_bytes(None, true), tables_bytes(Some("x"), true)], [TABLES, TABLES_SMALL, TABLES_SMALL]);
+        assert_eq!([tables_bytes(Some(" 64 "), true), tables_bytes(Some("128"), false), tables_bytes(Some("8"), false)], [TABLES, 128 << 20, TABLES]);
+        // Pieces for the lists of four frames beside the views' words: three times what any frame took.
+        assert!((TABLES_SMALL - super::super::views::WORDS) / (64 << 10) >= 4 * 3 * 27);
+    }
 
     #[test]
     fn the_engine_is_told_that_it_gets_on_only_while_pipelines_are_made() {

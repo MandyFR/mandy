@@ -19,9 +19,9 @@
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::bindings::{Bindings, FIRST_SYSTEM, FIRST_TAKEN_OUT, POOL, RawBuffer, SamplerRun, Structure};
+use super::bindings::{Bindings, Constants, FIRST_SYSTEM, FIRST_TAKEN_OUT, POOL, RawBuffer, SamplerRun, Structure};
 use super::desc::Stage;
-use super::plan::{Plan, RootView, Run, SYSTEM_VIEWS, Samplers, StagePlan, TableCbv, TableRawSrv, TableStructure, TableView, Words, WordsAt};
+use super::plan::{Plan, RootView, Run, SYSTEM_VIEWS, Samplers, StagePlan, TableCbv, TableRawSrv, TableStructure, TableView, Asks, Words, WordsAt, ranges};
 
 /// The words a root signature holds at most.
 pub const MOST_WORDS: u32 = 64;
@@ -42,13 +42,14 @@ pub struct Signature {
 }
 
 /// The root signature for `stages` (their binding data, in the order of the pipeline: compute alone, or the first stage and at most one
-/// pixel program). `inputs`: the vertex program reads vertex buffers. An error for programs whose bindings do not fit, with the reason.
-pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, String> {
+/// pixel program). `inputs`: the vertex program reads vertex buffers. `ends`: constants read at places a program works out come through a table,
+/// where they have an end. An error for programs whose bindings do not fit, with the reason.
+pub fn build(stages: &[(Stage, &Bindings)], inputs: bool, ends: bool) -> Result<Signature, String> {
     let mut params = Params::default();
     let mut plans: Vec<StagePlan> = stages.iter().map(|&(stage, b)| empty(stage, b)).collect();
 
     // One kind of parameter after the other, each for all stages: the order is that of the module's notes.
-    for ((plan, &(stage, b)), behind_view) in plans.iter_mut().zip(stages).zip(words_in_views(stages)) {
+    for ((plan, &(stage, b)), behind_view) in plans.iter_mut().zip(stages).zip(words_in_views(stages, ends)) {
         let count = b.word_count();
         if count > 0 {
             let at = if behind_view { WordsAt::View { param: params.words_view(stage) } } else { WordsAt::Constants { param: params.constants(stage, count) } };
@@ -56,7 +57,12 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
         }
     }
     for (plan, &(stage, b)) in plans.iter_mut().zip(stages) {
-        plan.cbvs = b.cbvs.iter().map(|c| TableCbv { slot: c.slot, entry: c.entry, param: params.view(stage, D3D12_ROOT_PARAMETER_TYPE_CBV, c.register) }).collect();
+        let constants = |c: &Constants| {
+            let bounded = ends && c.anywhere;
+            let param = if bounded { params.ended(stage, c.register) } else { params.view(stage, D3D12_ROOT_PARAMETER_TYPE_CBV, c.register) };
+            TableCbv { slot: c.slot, entry: c.entry, param, bounded }
+        };
+        plan.cbvs = b.cbvs.iter().map(constants).collect();
         plan.root_cbvs = params.root_views(stage, D3D12_ROOT_PARAMETER_TYPE_CBV, &b.root_cbvs);
     }
     for (plan, &(stage, b)) in plans.iter_mut().zip(stages) {
@@ -79,8 +85,8 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
     for (plan, &(stage, b)) in plans.iter_mut().zip(stages) {
         let (own, shared) = b.split_srvs();
         let tables = own.chunks(1).chain((!shared.is_empty()).then_some(shared));
-        plan.srvs = tables.map(|views| params.run(stage, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, views)).collect();
-        plan.uavs = (!b.uavs.is_empty()).then(|| params.run(stage, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, &b.uavs)).into_iter().collect();
+        plan.srvs = tables.map(|views| params.run(stage, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, views, &b.halves)).collect();
+        plan.uavs = (!b.uavs.is_empty()).then(|| params.run(stage, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, &b.uavs, &b.halves)).into_iter().collect();
     }
     for (plan, &(stage, b)) in plans.iter_mut().zip(stages) {
         let run = |s: &SamplerRun| {
@@ -89,6 +95,7 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
         };
         plan.samplers = b.samplers.iter().map(run).collect();
     }
+    plans.iter_mut().for_each(StagePlan::arrange);
     let system = stages.iter().any(|s| s.1.system).then(|| params.system());
 
     let dwords = params.words();
@@ -98,15 +105,16 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
     let mut slot_entries: Vec<(u8, u32)> = stages.iter().flat_map(|s| s.1.slot_entries.iter().copied()).collect();
     slot_entries.sort_unstable();
     slot_entries.dedup();
+    let slot_ranges = ranges(&slot_entries);
     let samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = stages.iter().flat_map(|&(stage, b)| static_samplers(b, visibility(stage))).collect();
     let bytes = serialize(&params, &samplers, flags(stages, inputs))?;
-    Ok(Signature { bytes, plan: Plan { slot_entries, system, stages: plans, dwords } })
+    Ok(Signature { bytes, plan: Plan { slot_entries, slot_ranges, system, stages: plans, dwords } })
 }
 
 /// The stages whose words have to go behind a constant view for the rest to fit: the longest block first.
-fn words_in_views(stages: &[(Stage, &Bindings)]) -> Vec<bool> {
+fn words_in_views(stages: &[(Stage, &Bindings)], ends: bool) -> Vec<bool> {
     let mut views = vec![false; stages.len()];
-    let mut total: u32 = stages.iter().map(|(_, b)| b.word_count() + others(b)).sum::<u32>() + if stages.iter().any(|s| s.1.system) { TABLE_WORDS } else { 0 };
+    let mut total: u32 = stages.iter().map(|(_, b)| b.word_count() + others(b, ends)).sum::<u32>() + if stages.iter().any(|s| s.1.system) { TABLE_WORDS } else { 0 };
     let mut longest: Vec<usize> = (0..stages.len()).collect();
     longest.sort_by_key(|&i| std::cmp::Reverse(stages[i].1.word_count()));
     for i in longest {
@@ -121,12 +129,13 @@ fn words_in_views(stages: &[(Stage, &Bindings)]) -> Vec<bool> {
 }
 
 /// The words of a signature a stage takes besides its constants and the shared table.
-fn others(b: &Bindings) -> u32 {
+fn others(b: &Bindings, ends: bool) -> u32 {
     let (own, shared) = b.split_srvs();
     let places = b.structures.iter().filter(|s| s.places).count();
     let structures = b.structures.len() + places + usize::from(places != 0);
-    let views = b.cbvs.len() + b.raw_srvs.len() + structures + b.root_cbvs.len() + b.root_srvs.len() + b.root_uavs.len();
-    let tables = own.len() + usize::from(!shared.is_empty()) + usize::from(!b.uavs.is_empty()) + b.samplers.len();
+    let ended = b.cbvs.iter().filter(|c| ends && c.anywhere).count();
+    let views = b.cbvs.len() - ended + b.raw_srvs.len() + structures + b.root_cbvs.len() + b.root_srvs.len() + b.root_uavs.len();
+    let tables = ended + own.len() + usize::from(!shared.is_empty()) + usize::from(!b.uavs.is_empty()) + b.samplers.len();
     views as u32 * VIEW_WORDS + tables as u32 * TABLE_WORDS
 }
 
@@ -145,6 +154,8 @@ fn empty(stage: Stage, b: &Bindings) -> StagePlan {
         uavs: Vec::new(),
         samplers: Vec::new(),
         halves: b.halves.clone(),
+        half_ranges: ranges(&b.halves),
+        asks: Asks::default(),
     }
 }
 
@@ -230,6 +241,12 @@ impl Params {
         self.add(visibility(stage), Param::View { kind, register: u32::from(register), space: ADDRESS_SPACE, flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE })
     }
 
+    /// The same for constants, as a table with nothing but that view.
+    fn ended(&mut self, stage: Stage, register: u8) -> u32 {
+        let flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+        self.add(visibility(stage), Param::Table { kind: D3D12_DESCRIPTOR_RANGE_TYPE_CBV, register: u32::from(register), count: 1, space: ADDRESS_SPACE, flags })
+    }
+
     fn root_views(&mut self, stage: Stage, kind: D3D12_ROOT_PARAMETER_TYPE, slots: &[u8]) -> Vec<RootView> {
         slots.iter().map(|&slot| RootView { slot, param: self.view(stage, kind, slot) }).collect()
     }
@@ -240,11 +257,13 @@ impl Params {
         self.add(visibility(stage), Param::Table { kind, register, count, space: TABLE_SPACE, flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | data })
     }
 
-    /// One table over the registers of `views` (rising, not empty), from the first to the last.
-    fn run(&mut self, stage: Stage, kind: D3D12_DESCRIPTOR_RANGE_TYPE, views: &[(u8, TableView)]) -> Run {
+    /// One table over the registers of `views` (rising, not empty), from the first to the last. `halves`: the stage's half views.
+    fn run(&mut self, stage: Stage, kind: D3D12_DESCRIPTOR_RANGE_TYPE, views: &[(u8, TableView)], halves: &[(u8, u32)]) -> Run {
         let first = u32::from(views[0].0);
         let count = u32::from(views[views.len() - 1].0) - first + 1;
-        Run { param: self.table(stage, kind, first, count), count, views: views.iter().map(|&(register, view)| (u32::from(register) - first, view)).collect() }
+        let views: Vec<(u32, TableView)> = views.iter().map(|&(register, view)| (u32::from(register) - first, view)).collect();
+        let is_half = views.iter().map(|(_, view)| halves.binary_search(&(view.slot, view.entry)).is_ok()).collect();
+        Run { param: self.table(stage, kind, first, count), count, views, is_half }
     }
 
     /// The shared table. Its descriptors stay as they are; with that alone a driver may take the view of a buffer for a plain address, and a
@@ -360,7 +379,7 @@ pub(crate) mod tests {
                     _ => {
                         assert_eq!(p.Anonymous.DescriptorTable.NumDescriptorRanges, 1);
                         let r = *p.Anonymous.DescriptorTable.pDescriptorRanges;
-                        let kind = match r.RangeType { D3D12_DESCRIPTOR_RANGE_TYPE_SRV => "t..", D3D12_DESCRIPTOR_RANGE_TYPE_UAV => "u..", _ => "s.." };
+                        let kind = match r.RangeType { D3D12_DESCRIPTOR_RANGE_TYPE_SRV => "t..", D3D12_DESCRIPTOR_RANGE_TYPE_UAV => "u..", D3D12_DESCRIPTOR_RANGE_TYPE_CBV => "b..", _ => "s.." };
                         Read { seen, kind, register: r.BaseShaderRegister, space: r.RegisterSpace, count: r.NumDescriptors }
                     }
                 }
@@ -394,7 +413,7 @@ pub(crate) mod tests {
             assert_eq!((plan.cbvs.len(), plan.raw_srvs.len(), plan.samplers.len()), (b.cbvs.len(), b.raw_srvs.len(), b.samplers.len()));
             for (p, c) in plan.cbvs.iter().zip(&b.cbvs) {
                 assert_eq!((p.slot, p.entry), (c.slot, c.entry));
-                is(p.param, seen, "b", u32::from(c.register), 1, 1);
+                is(p.param, seen, if p.bounded { "b.." } else { "b" }, u32::from(c.register), 1, 1);
             }
             for (p, s) in plan.raw_srvs.iter().zip(&b.raw_srvs) {
                 assert_eq!((p.slot, p.entry, p.max_bytes, p.shift_index), (s.slot, s.entry, s.max_bytes, s.register - 128));
@@ -448,22 +467,28 @@ pub(crate) mod tests {
         first.cbvs = vec![[128, 1, 2]];
         let (first, pixel) = (first.read().unwrap(), full().read().unwrap());
         let stages = [(Stage::Mesh, &first), (Stage::Quad, &pixel)];
-        let made = build(&stages, false).unwrap();
+        let made = build(&stages, false, false).unwrap();
         assert_agrees(&made, &stages);
         // The words of both stages come first, the shared table last; the entries of both stages stand together.
         assert_eq!([0, 1].map(|i| made.plan.stages[i].words.as_ref().unwrap().at), [WordsAt::Constants { param: 0 }, WordsAt::Constants { param: 1 }]);
         assert_eq!(made.plan.system, Some(read_back(&made.bytes).0.len() as u32 - 1));
         assert_eq!(made.plan.slot_entries, [(1, 9), (2, 1), (2, 4)]);
+        assert_eq!(made.plan.slot_ranges, [(1, 0, 1), (2, 1, 3)]);
         assert_eq!(made.plan.stages[1].halves, [(1, 1), (2, 3)]);
+        assert_eq!(made.plan.stages[1].half_ranges, [(1, 0, 1), (2, 1, 2)]);
         // One table for the view alone, one for the three that share it.
         assert_eq!(made.plan.stages[1].srvs.iter().map(|r| (r.count, r.views.len())).collect::<Vec<_>>(), [(1, 1), (4, 3)]);
+        // The view alone is a half view; none of the shared ones, nor of the unordered ones, is.
+        assert_eq!(made.plan.stages[1].srvs[0].is_half, [true]);
+        assert_eq!(made.plan.stages[1].srvs[1].is_half, [false, false, false]);
+        assert_eq!(made.plan.stages[1].uavs[0].is_half, [false; 2]);
     }
 
     #[test]
     fn structures_for_rays_have_parameters_of_their_own() {
         let b = tracing().read().unwrap();
         let stages = [(Stage::Compute, &b)];
-        let made = build(&stages, false).unwrap();
+        let made = build(&stages, false, false).unwrap();
         assert_agrees(&made, &stages);
         // A row of words, the raw buffer, two structures, the places of one, the pool, the title's own view, the shared table.
         assert_eq!(made.plan.dwords, 4 + 6 * 2 + 1);
@@ -471,10 +496,10 @@ pub(crate) mod tests {
         let mut more = tracing();
         more.words.push([51, 0, 0, 0]);
         let more = more.read().unwrap();
-        let made = build(&[(Stage::Compute, &more)], false).unwrap();
+        let made = build(&[(Stage::Compute, &more)], false, false).unwrap();
         assert!(matches!(made.plan.stages[0].words.as_ref().unwrap().at, WordsAt::View { .. }));
         for change in [(|p| p.stages[0].structures.swap(0, 1)) as fn(&mut Plan), |p| p.stages[0].structures[0].places = None, |p| p.stages[0].pool = None] {
-            let mut wrong = build(&stages, false).unwrap();
+            let mut wrong = build(&stages, false, false).unwrap();
             change(&mut wrong.plan);
             assert!(std::panic::catch_unwind(|| assert_agrees(&wrong, &stages)).is_err());
         }
@@ -485,7 +510,7 @@ pub(crate) mod tests {
     fn a_plan_with_a_wrong_number_is_seen() {
         let b = full().read().unwrap();
         let stages = [(Stage::Pixel, &b)];
-        let good = build(&stages, false).unwrap();
+        let good = build(&stages, false, false).unwrap();
         type Change = fn(&mut Plan);
         let changes: [Change; 9] = [
             |p| p.stages[0].words.as_mut().unwrap().at = WordsAt::Constants { param: 1 },
@@ -506,19 +531,40 @@ pub(crate) mod tests {
         assert_agrees(&good, &stages);
     }
 
+    /// Constants a program reads at a place it works out come through a table where that is asked for: only a view there has an end.
+    #[test]
+    fn constants_read_at_any_place_have_an_end() {
+        let mut d = full();
+        // (Of table 2: entry 0 up to byte 256; entry 7, a view being eight words, eight times at a place worked out.)
+        d.constant_reads = vec![[2, 0, 256, 0], [2, 56, 0, 8]];
+        let b = d.read().unwrap();
+        assert_eq!(b.cbvs.iter().map(|c| (c.slot, c.entry, c.anywhere)).collect::<Vec<_>>(), [(2, 0, false), (2, 7, true)]);
+        let stages = [(Stage::Compute, &b)];
+        let (open, ended) = (build(&stages, false, false).unwrap(), build(&stages, false, true).unwrap());
+        assert_agrees(&open, &stages);
+        assert_agrees(&ended, &stages);
+        assert_eq!(open.plan.stages[0].cbvs.iter().map(|c| c.bounded).collect::<Vec<_>>(), [false, false]);
+        assert_eq!(ended.plan.stages[0].cbvs.iter().map(|c| c.bounded).collect::<Vec<_>>(), [false, true]);
+        assert_eq!(ended.plan.dwords, open.plan.dwords - 1);
+        // Where nobody works a place out, the signature is the same to the byte.
+        d.constant_reads.pop();
+        let b = d.read().unwrap();
+        assert_eq!(build(&[(Stage::Compute, &b)], false, false), build(&[(Stage::Compute, &b)], false, true));
+    }
+
     #[test]
     fn the_same_programs_have_the_same_signature() {
         let (a, b) = (full().read().unwrap(), full().read().unwrap());
-        assert_eq!(build(&[(Stage::Pixel, &a)], false), build(&[(Stage::Pixel, &b)], false));
+        assert_eq!(build(&[(Stage::Pixel, &a)], false, false), build(&[(Stage::Pixel, &b)], false, false));
         // The quad mask's program is told apart by its plan, not by its signature.
-        assert_eq!(build(&[(Stage::Pixel, &a)], false).unwrap().bytes, build(&[(Stage::Quad, &a)], false).unwrap().bytes);
-        assert_ne!(build(&[(Stage::Pixel, &a)], false).unwrap().bytes, build(&[(Stage::Compute, &a)], false).unwrap().bytes);
+        assert_eq!(build(&[(Stage::Pixel, &a)], false, false).unwrap().bytes, build(&[(Stage::Quad, &a)], false, false).unwrap().bytes);
+        assert_ne!(build(&[(Stage::Pixel, &a)], false, false).unwrap().bytes, build(&[(Stage::Compute, &a)], false, false).unwrap().bytes);
     }
 
     #[test]
     fn programs_that_read_nothing_have_a_signature_too() {
         let b = Data::of(VERTEX).read().unwrap();
-        let made = build(&[(Stage::Vertex, &b)], true).unwrap();
+        let made = build(&[(Stage::Vertex, &b)], true, false).unwrap();
         assert_agrees(&made, &[(Stage::Vertex, &b)]);
         assert_eq!((made.plan.dwords, made.plan.system), (0, None));
     }
@@ -534,7 +580,7 @@ pub(crate) mod tests {
     fn the_longer_block_of_words_goes_behind_a_view_when_there_is_no_room() {
         let at = |a: &Bindings, b: &Bindings| {
             let stages = [(Stage::Vertex, a), (Stage::Pixel, b)];
-            let made = build(&stages, true).unwrap();
+            let made = build(&stages, true, false).unwrap();
             assert_agrees(&made, &stages);
             (made.plan.stages.iter().map(|s| matches!(s.words.as_ref().unwrap().at, WordsAt::View { .. })).collect::<Vec<_>>(), made.plan.dwords)
         };
@@ -550,13 +596,13 @@ pub(crate) mod tests {
     #[test]
     fn programs_that_do_not_fit_are_refused() {
         let (a, b) = (with_buffers(VERTEX, 20, 16), with_buffers(PIXEL, 24, 15));
-        assert!(build(&[(Stage::Vertex, &a), (Stage::Pixel, &b)], true).unwrap_err().contains("take 66 words"));
+        assert!(build(&[(Stage::Vertex, &a), (Stage::Pixel, &b)], true, false).unwrap_err().contains("take 66 words"));
     }
 
     #[test]
     fn stages_that_are_not_there_are_shut_out() {
         let [vertex, mesh, pixel, compute] = [VERTEX, MESH, PIXEL, COMPUTE].map(|s| Data::of(s).with_words(1).read().unwrap());
-        let flags = |stages: &[(Stage, &Bindings)], inputs| read_back(&build(stages, inputs).unwrap().bytes).2;
+        let flags = |stages: &[(Stage, &Bindings)], inputs| read_back(&build(stages, inputs, false).unwrap().bytes).2;
         let heaps = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
         let never = heaps
             | D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
@@ -576,7 +622,7 @@ pub(crate) mod tests {
         let mut d = Data::of(COMPUTE);
         (d.words, d.flags) = (vec![[2, 3, TABLE, 0]], 1);
         let b = d.read().unwrap();
-        let made = build(&[(Stage::Compute, &b)], false).unwrap();
+        let made = build(&[(Stage::Compute, &b)], false, false).unwrap();
         assert_eq!(made.plan.stages[0].words.as_ref().unwrap(), &Words { at: WordsAt::Constants { param: 0 }, count: 4, from: vec![(2, Source::Table { slot: 3, packed: true })] });
     }
 
@@ -601,7 +647,7 @@ pub(crate) mod tests {
         let within = p.register <= first && last < p.register + p.count;
         p.space == space
             && match p.kind {
-                "constants" | "b" => kind == CONSTANTS && one,
+                "constants" | "b" | "b.." => kind == CONSTANTS && one,
                 // (An address has no format: only raw and structured buffers are read through one.)
                 "t" => SRV[1..].contains(&kind) && one,
                 "u" => UAV[1..].contains(&kind) && one,
@@ -618,9 +664,9 @@ pub(crate) mod tests {
     fn every_register_of_a_program_is_in_its_signature() {
         let pack = Pack::open(&real()).unwrap();
         let (mut looked, mut unserved, mut idle) = (BTreeMap::new(), Vec::new(), BTreeMap::new());
-        for (hash, stage) in pack.programs() {
+        for ((hash, stage), ends) in pack.programs().flat_map(|p| [(p, false), (p, true)]) {
             let program = pack.find(hash, stage).unwrap();
-            let (params, samplers, _) = read_back(&build(&[(stage, &program.bindings)], false).unwrap().bytes);
+            let (params, samplers, _) = read_back(&build(&[(stage, &program.bindings)], false, ends).unwrap().bytes);
             // The program itself, and its joined forms, which have the same bindings.
             let joined: Vec<_> = match stage {
                 Stage::Mesh => super::super::joined::of(&pack, hash),
@@ -676,7 +722,7 @@ pub(crate) mod tests {
                     }
                 };
                 let stages: Vec<(Stage, &Bindings)> = programs.iter().map(|(stage, p)| (*stage, &*p.bindings)).collect();
-                match build(&stages, inputs) {
+                match build(&stages, inputs, false) {
                     Ok(signature) => {
                         assert_agrees(&signature, &stages);
                         let behind = signature.plan.stages.iter().filter(|s| s.words.as_ref().is_some_and(|w| matches!(w.at, WordsAt::View { .. }))).count();

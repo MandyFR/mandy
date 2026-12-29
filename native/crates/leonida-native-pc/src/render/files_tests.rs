@@ -143,6 +143,46 @@ fn view_from(first: u32) -> [u32; 10] {
 }
 
 #[test]
+fn released_slots_share_a_batch_until_their_frame_is_due() {
+    let mut leaving = Leaving::default();
+    leaving.add(2, std::iter::empty());
+    assert!(leaving.batches.is_empty());
+
+    leaving.add(2, [(7, 1)].into_iter());
+    leaving.add(2, [(9, 1), (7, 2)].into_iter());
+    leaving.add(3, [(7, 3)].into_iter());
+    assert_eq!(leaving.batches.len(), 2);
+    let first = leaving.batches[0].1.as_ptr();
+    assert!(leaving.due(1 + FRAMES).is_none());
+    let mut due = leaving.due(2 + FRAMES).expect("released slots");
+    let gone = due.next().expect("the first frame");
+    assert!(due.next().is_none());
+    assert_eq!(gone.as_ptr(), first);
+    assert_eq!(gone, [(7, 1), (9, 1), (7, 2)]);
+
+    // A release can arrive late. It must stay behind the earlier calls.
+    leaving.add(5, [(8, 1)].into_iter());
+    leaving.add(3, [(7, 4)].into_iter());
+    assert!(leaving.due(4 + FRAMES).unwrap().flatten().eq([(7, 3)]));
+    assert!(leaving.due(5 + FRAMES).unwrap().flatten().eq([(8, 1), (7, 4)]));
+    assert!(leaving.due(6 + FRAMES).is_none());
+}
+
+#[test]
+fn a_large_release_keeps_all_its_slots() {
+    let mut leaving = Leaving::default();
+    let limit = Leaving::BATCH as u32;
+    leaving.add(0, (0..limit - 1).map(|slot| (slot, 1)));
+    leaving.add(0, [(limit - 1, 1)].into_iter());
+    leaving.add(0, [(limit, 1)].into_iter());
+    leaving.add(0, (0..limit + 1).map(|slot| (slot, 2)));
+    let sizes = leaving.batches.iter().map(|(_, batch)| batch.len());
+    assert!(sizes.eq([Leaving::BATCH, 1, Leaving::BATCH + 1]));
+    let gone = leaving.due(FRAMES).unwrap().flatten();
+    assert!(gone.eq((1..=2).flat_map(|turn| (0..=limit).map(move |slot| (slot, turn)))));
+}
+
+#[test]
 fn a_texture_is_shown_when_its_last_byte_is_there() {
     let Some(b) = Bench::new() else { return };
     let file = File::new(described(3, 512, 256, 1, 10, 98), 1);
@@ -214,21 +254,107 @@ fn a_texture_gets_finer_and_coarser_in_its_place() {
     assert!(Arc::ptr_eq(&fine, &b.texture(other).expect("a texture")));
     b.holds(other, &file, 1);
 
-    // Given up, both: its last frames over, the slot is told, and the memory is free as soon as nobody keeps the texture for later.
+    // Both handles leave in the same frame. Neither slot is told early.
+    assert!(matches!(f.view(other, 10, 2, None), Seen::Here { .. }));
     p.release(handle);
     p.release(other);
     assert!(matches!(f.view(handle, 9, 2, None), Seen::Nothing));
-    (0..FRAMES).for_each(|_| f.frame());
-    assert_eq!(*lock(&b.slots.left), [(9, 1)]);
+    (1..FRAMES).for_each(|_| f.frame());
+    assert!(lock(&b.slots.left).is_empty());
+    f.frame();
+    assert_eq!(*lock(&b.slots.left), [(9, 1), (10, 2)]);
     drop(fine);
     let kept = f.books().store.kept_bytes;
     assert!(kept > 0);
-    assert!(f.books().store.trim(0) > 0);
+    assert!(!f.books().store.trim(0).is_empty());
     f.settle();
     let (all, free) = f.card.memory();
     assert_eq!(all, free);
     println!("{}", f.line());
     b.quiet();
+}
+
+/// A smaller size of a picture that is on the card in a larger one is copied out of it, and is not kept beside it. Of what is kept, the one that was wanted
+/// least goes first.
+#[test]
+fn a_smaller_one_comes_out_of_the_larger_one() {
+    let Some(b) = Bench::new() else { return };
+    let f = &b.port;
+    let file = File::new(described(3, 1024, 1024, 1, 11, 98), 2);
+    let ask = |first: u32, index: u32, reads: bool| {
+        let handle = f.hand_out(&file.range(Kind::Whole, first, Some(index)));
+        assert_eq!(f.wants_reads(handle), reads, "{index} from {first} on");
+        if reads {
+            b.read(handle, 0, &file.tiled[..file.layout.bytes_from(first) as usize], true);
+        }
+        f.issued(handle);
+        f.settle();
+        b.holds(handle, &file, first);
+        handle
+    };
+    // (The books are locked while somebody looks: once in a line.)
+    let kept = || {
+        let books = f.books();
+        (books.store.kept.len(), books.store.kept_bytes, books.store.within[0])
+    };
+    let large = ask(1, 1, true);
+    let small = ask(3, 1, false);
+    assert!(!Arc::ptr_eq(&b.texture(large).expect("a texture"), &b.texture(small).expect("a texture")), "it is a texture of its own");
+    f.release(small);
+    assert_eq!(kept(), (0, 0, 1), "the larger one is there");
+    f.release(large);
+    let (n, one, _) = kept();
+    assert!(n == 1 && one > 0);
+    // Out of one that is only kept, too; and what is larger than what there is has to be read.
+    let small = ask(4, 1, false);
+    f.release(ask(0, 1, true));
+    assert_eq!((kept().0, kept().2), (1, 2), "the one from level 1 on is in it");
+    f.release(small);
+    assert_eq!((kept().0, kept().2, f.counts.out_of.load(Relaxed)), (1, 3, 2));
+
+    // Another picture that was wanted three times outlives one that was wanted once and let go later.
+    for n in 0..3 {
+        f.release(ask(1, 2, n == 0));
+    }
+    assert_eq!(f.books().store.again, [2, 2 * one]);
+    f.release(ask(1, 3, true));
+    let names = || f.books().store.kept.values().map(|n| n.index).collect::<Vec<_>>();
+    assert_eq!(names(), [1, 3, 2]);
+    assert_eq!(f.books().store.trim(one).len(), 2);
+    assert_eq!(names(), [2]);
+    // One that comes later begins where the last one had to go.
+    f.release(ask(1, 4, true));
+    {
+        let mut books = f.books();
+        let store = &mut books.store;
+        assert!(store.bar >= 1 && store.kept.keys().all(|k| k.0 > store.bar), "{}: {:?}", store.bar, store.kept);
+        store.trim(0);
+        assert!(store.kept.is_empty() && store.named.is_empty() && store.kept_bytes == 0);
+    }
+    b.quiet();
+}
+
+/// No card needed: which of those nobody has goes first.
+#[test]
+fn what_is_wanted_often_and_what_is_small_stays_longer() {
+    const KIB: u64 = 1 << 10;
+    let mut s = Store { learns: true, ..Store::default() };
+    let name = |index| Name { path: 1, index, first: 0 };
+    for (index, times) in [(1, 1), (2, 3)] {
+        (0..times).for_each(|_| s.want(name(index)));
+    }
+    let large = 4096 * KIB;
+    assert!(s.rank(name(1), large) < s.rank(name(2), large));
+    assert!(s.rank(name(2), large) < s.rank(name(1), 16 * KIB), "a small one takes the room of nobody");
+    s.bar = 10 * s.rank(name(2), large);
+    assert!(s.rank(name(1), large) > s.bar, "one that is let go now comes behind those that went");
+    // The counts do not grow without end.
+    (10..COUNTED as u32 + 8).for_each(|n| s.want(name(n)));
+    assert_eq!(s.wanted.len(), COUNTED);
+    s.want(name(5));
+    assert_eq!((s.wanted.len(), s.wanted[&name(2)], s.wanted[&name(5)]), (2, 1, 1));
+    s.learns = false;
+    assert_eq!([s.rank(name(1), KIB), s.rank(name(2), large)], [0, 0], "the first that came goes first");
 }
 
 #[test]
@@ -692,4 +818,346 @@ fn a_large_card_keeps_more_of_itself_free() {
     }
     assert_eq!(reserve(22_300 * MIB) / MIB, 3337);
     assert_eq!(reserve(30_700 * MIB) / MIB, 6137);
+}
+
+/// A texture evicted from the card is copied into GPU-visible system memory by the copy queue and comes back without storage reads.
+#[test]
+fn a_kept_texture_comes_back_from_gpu_visible_memory_without_a_read() {
+    let Some(b) = Bench::new() else { return };
+    let file = File::new(described(3, 256, 256, 1, 9, 98), 11);
+    let (p, f) = (&b.port, &b.port);
+    let host_allowed = f.books().store.host.allowed();
+    if host_allowed < file.layout.size {
+        println!("skipped: host cache budget is {host_allowed} bytes");
+        return;
+    }
+    let range = file.range(Kind::Whole, 0, Some(1));
+    let first = p.hand_out(&range);
+    b.read(first, 0, &file.tiled, true);
+    p.issued(first);
+    f.settle();
+    b.holds(first, &file, 0);
+    // While it lies in VRAM there is no snapshot of it in system memory.
+    assert!(f.books().store.host.entries.is_empty(), "nothing captured at load time");
+    let reads_before = f.counts.reads.load(Relaxed);
+    let restores_before = f.counts.host_restores.load(Relaxed);
+    // Drop it from the card's kept cache: its rows are copied to a RAM snapshot by the copy queue.
+    p.release(first);
+    f.frame();
+    let evicted = f.books().store.trim(0);
+    assert_eq!(evicted.len(), 1);
+    let captures = {
+        let mut books = f.books();
+        let allowed = books.store.host.allowed();
+        let mut released = Vec::new();
+        let chosen = f.take_evicted(&mut books, evicted, allowed, true, &mut released);
+        books.store.host.publish();
+        drop(released);
+        chosen
+    };
+    assert_eq!(captures.len(), 1, "captured on eviction");
+    for capture in f.captures(captures) {
+        f.card.send_capture(capture);
+    }
+    f.settle();
+    assert!(b.texture(first).is_none());
+    {
+        let books = f.books();
+        assert_eq!(books.store.host.entries.len(), 1, "captured once");
+        let snap = &books.store.host.entries.values().next().expect("one entry").snap;
+        assert_eq!(snap.pieces.len() as u32, file.layout.desc.mips);
+        assert_eq!(snap.bytes, file.pieces.values().map(|p| p.len() as u64).sum::<u64>());
+    }
+    // A smaller size of the picture is a part of the snapshot.
+    let small = p.hand_out(&file.range(Kind::Whole, 2, Some(1)));
+    assert!(!p.wants_reads(small), "the larger snapshot answers the read");
+    p.issued(small);
+    f.settle();
+    assert_eq!((f.counts.out_of_host.load(Relaxed), f.counts.out_of.load(Relaxed)), (1, 0));
+    b.holds(small, &file, 2);
+    p.release(small);
+    // Ask for the same file texture again: no read, one direct copy-queue restore.
+    let second = p.hand_out(&range);
+    assert!(!p.wants_reads(second), "the snapshot answers the read");
+    p.issued(second);
+    f.settle();
+    assert_eq!(f.counts.reads.load(Relaxed), reads_before, "no storage reads");
+    assert_eq!(f.counts.host_restores.load(Relaxed), restores_before + 2);
+    assert_eq!(f.counts.host_errors.load(Relaxed), 0);
+    b.holds(second, &file, 0);
+    // The entry stays as a duplicate until its TTL, without being renewed by use in VRAM.
+    {
+        let books = f.books();
+        assert_eq!(books.store.host.entries.len(), 1);
+        let entry = books.store.host.entries.values().next().expect("one entry");
+        assert!(entry.resident);
+        assert!(books.store.host.resident_bytes > 0);
+    }
+    println!("{}", f.line());
+    b.quiet();
+}
+
+/// Cache admission uses actual pressure: the reserve alone does not make 11 GiB evictions cache-worthy, while 8 GiB churn does.
+#[test]
+fn cache_pressure_threshold_separates_8_and_11_gib_runs() {
+    const MIB: u64 = 1 << 20;
+    // 8 GiB: free 568 MiB is under 3/4 of the 1 GiB reserve; free 988 MiB is not.
+    assert!(under_pressure(8192 * MIB, 7624 * MIB));
+    assert!(!under_pressure(8192 * MIB, 7204 * MIB));
+    // 11 GiB budget (12 GB card): observed free 872..1086 MiB was never real pressure.
+    assert!(!under_pressure(11006 * MIB, 10085 * MIB));
+    assert!(!under_pressure(11006 * MIB, 10134 * MIB));
+    // 16 GiB: reserve grows (1365 MiB), threshold is 3/4 of it (~1024 MiB).
+    assert!(!under_pressure(16384 * MIB, (16384 - 1500) * MIB));
+    assert!(under_pressure(16384 * MIB, (16384 - 900) * MIB));
+}
+
+/// The TTL is idle time from eviction; refresh renews it only when the texture leaves VRAM again.
+#[test]
+fn host_cache_expires_without_a_new_eviction_and_refreshes_on_one() {
+    let mut c = HostCache::default();
+    c.allowed = 1000;
+    let name = Name { path: 1, index: 2, first: 0 };
+    let key = [0u32; 14];
+    let snap = |bytes| HostSnapshot { pieces: Vec::new(), bytes };
+    let mut released = Vec::new();
+    c.insert(name, key, snap(100), 10, &mut released);
+    // A restore does not renew the TTL, and marks the duplicate resident.
+    assert!(c.find(name, &key).is_some());
+    c.found(name, &key, 100);
+    assert_eq!((c.resident_bytes, c.resident_peak), (100, 100));
+    c.expire(39, &mut released);
+    assert_eq!(c.entries.len(), 1);
+    c.expire(40, &mut released);
+    assert!(c.entries.is_empty());
+    assert_eq!((c.expired, c.expired_bytes, c.resident_bytes), (1, 100, 0));
+    assert_eq!(released.len(), 1);
+    c.missed(name, &key);
+    assert_eq!(c.expired_asked, 1);
+    c.missed(name, &key);
+    assert_eq!(c.expired_asked, 1, "counted once");
+    // Evicted again within the TTL: the same snapshot stays and its time is renewed.
+    released.clear();
+    c.insert(name, key, snap(100), 100, &mut released);
+    assert!(c.refresh(name, &key, 120, &mut released));
+    assert_eq!((c.refresh, c.entries.len(), c.captures), (1, 1, 2));
+    c.expire(149, &mut released);
+    assert_eq!(c.entries.len(), 1);
+    c.expire(150, &mut released);
+    assert!(c.entries.is_empty());
+    // Evicted again after the TTL: the old snapshot is dropped and a new one is captured.
+    released.clear();
+    c.insert(name, key, snap(100), 200, &mut released);
+    assert!(!c.refresh(name, &key, 230, &mut released));
+    assert!(c.entries.is_empty());
+    assert_eq!((c.expired, released.len()), (3, 1));
+    // Over budget: the least recently evicted snapshot goes first.
+    released.clear();
+    let other = Name { path: 3, index: 4, first: 0 };
+    c.insert(name, key, snap(100), 300, &mut released);
+    c.insert(other, key, snap(100), 301, &mut released);
+    c.allowed = 100;
+    c.trim(&mut released);
+    assert_eq!((c.entries.len(), c.capacity_evicted, released.len()), (1, 1, 1));
+    assert!(c.entries.contains_key(&(other, key)));
+    assert_eq!(c.line().contains("duplicate resident"), true);
+}
+
+/// A delayed copy of a texture whose snapshot was refreshed later must not rewind its TTL.
+#[test]
+fn host_cache_delayed_capture_does_not_rewind_ttl() {
+    let mut c = HostCache::default();
+    c.allowed = 1000;
+    let name = Name { path: 1, index: 2, first: 0 };
+    let key = [0u32; 14];
+    let mut released = Vec::new();
+    c.insert(name, key, HostSnapshot { pieces: Vec::new(), bytes: 100 }, 10, &mut released);
+    assert!(c.refresh(name, &key, 20, &mut released));
+    // A capture from the eviction at tick 10 finishes late.
+    c.insert(name, key, HostSnapshot { pieces: Vec::new(), bytes: 100 }, 10, &mut released);
+    c.expire(49, &mut released);
+    assert_eq!(c.entries.len(), 1, "the refreshed TTL stays at tick 20");
+    c.expire(50, &mut released);
+    assert!(c.entries.is_empty());
+}
+
+/// A newer snapshot replaces an older one for the same name and key.
+#[test]
+fn host_cache_newer_capture_replaces_older() {
+    let mut c = HostCache::default();
+    c.allowed = 1000;
+    let name = Name { path: 1, index: 2, first: 0 };
+    let key = [0u32; 14];
+    let mut released = Vec::new();
+    c.insert(name, key, HostSnapshot { pieces: Vec::new(), bytes: 100 }, 10, &mut released);
+    c.insert(name, key, HostSnapshot { pieces: Vec::new(), bytes: 100 }, 20, &mut released);
+    assert_eq!(released.len(), 1);
+    assert_eq!(c.expired, 0);
+    c.expire(49, &mut released);
+    assert_eq!(c.entries.len(), 1, "replaced snapshot has the newer tick");
+    c.expire(50, &mut released);
+    assert!(c.entries.is_empty());
+    assert_eq!(c.expired, 1);
+}
+
+fn p_release_evict(f: &Files, handle: u64) {
+    f.release(handle);
+    f.frame();
+    let evicted = f.books().store.trim(0);
+    let captures = {
+        let mut books = f.books();
+        let allowed = books.store.host.allowed();
+        let mut released = Vec::new();
+        let chosen = f.take_evicted(&mut books, evicted, allowed, true, &mut released);
+        books.store.host.publish();
+        drop(released);
+        chosen
+    };
+    assert!(captures.is_empty());
+    for capture in f.captures(captures) {
+        f.card.send_capture(capture);
+    }
+}
+
+/// Expiry follows the tick when the texture left VRAM, not the order in which delayed captures completed.
+#[test]
+fn host_cache_expiry_follows_eviction_tick_not_completion_order() {
+    let mut c = HostCache::default();
+    c.allowed = 1000;
+    let first = Name { path: 1, index: 2, first: 0 };
+    let second = Name { path: 3, index: 4, first: 0 };
+    let key = [0u32; 14];
+    let mut released = Vec::new();
+    // The second one left VRAM earlier, but its copy completed later.
+    c.insert(first, key, HostSnapshot { pieces: Vec::new(), bytes: 100 }, 100, &mut released);
+    c.insert(second, key, HostSnapshot { pieces: Vec::new(), bytes: 100 }, 50, &mut released);
+    c.mark_resident(first, &key);
+    c.mark_resident(first, &key);
+    assert_eq!((c.resident_bytes, c.resident_peak), (100, 100));
+    c.expire(115, &mut released);
+    assert!(c.entries.contains_key(&(first, key)));
+    assert!(!c.entries.contains_key(&(second, key)));
+    assert_eq!(c.expired, 1);
+    c.clear_resident(first, &key);
+    assert_eq!(c.resident_bytes, 0);
+}
+
+/// A restored texture released before the worker has made it on the card is not left in the kept books with zero bytes.
+#[test]
+fn a_restored_texture_released_before_it_is_made_is_not_kept() {
+    let Some(b) = Bench::new() else { return };
+    let file = File::new(described(3, 256, 256, 1, 9, 98), 13);
+    let (p, f) = (&b.port, &b.port);
+    let host_allowed = f.books().store.host.allowed();
+    if host_allowed < file.layout.size {
+        println!("skipped: host cache budget is {host_allowed} bytes");
+        return;
+    }
+    let range = file.range(Kind::Whole, 0, Some(3));
+    let first = p.hand_out(&range);
+    b.read(first, 0, &file.tiled, true);
+    p.issued(first);
+    f.settle();
+    b.holds(first, &file, 0);
+    p.release(first);
+    f.frame();
+    let evicted = f.books().store.trim(0);
+    assert_eq!(evicted.len(), 1);
+    let captures = {
+        let mut books = f.books();
+        let allowed = books.store.host.allowed();
+        let mut released = Vec::new();
+        let chosen = f.take_evicted(&mut books, evicted, allowed, true, &mut released);
+        books.store.host.publish();
+        drop(released);
+        chosen
+    };
+    for capture in f.captures(captures) {
+        f.card.send_capture(capture);
+    }
+    f.settle();
+    let second = p.hand_out(&range);
+    assert!(!p.wants_reads(second));
+    p.issued(second);
+    // The restore was sent to the worker, but it has not made the texture yet: release the handle now.
+    p.release(second);
+    f.frame();
+    f.settle();
+    let books = f.books();
+    assert!(books.store.named.is_empty(), "a zero-byte kept entry was left behind");
+    assert_eq!(books.store.kept_bytes, 0);
+    assert_eq!(books.store.host.resident_bytes, 0);
+    drop(books);
+    b.quiet();
+}
+
+/// With the host cache switched off no snapshot chunk is allocated or filled.
+#[test]
+fn zero_host_budget_never_allocates_snapshots() {
+    let Some(b) = Bench::new() else { return };
+    let f = &b.port;
+    f.host_limit.store(0, Relaxed);
+    f.books().store.host.allowed = 0;
+    f.card.snapshot_set_limit(0);
+    let file = File::new(described(3, 256, 256, 1, 9, 98), 12);
+    let handle = f.hand_out(&file.range(Kind::Whole, 0, Some(2)));
+    b.read(handle, 0, &file.tiled, true);
+    f.issued(handle);
+    f.settle();
+    b.holds(handle, &file, 0);
+    assert!(f.books().store.host.entries.is_empty());
+    assert_eq!(f.card.snapshot_stats(), (0, 0));
+    p_release_evict(f, handle);
+    f.settle();
+    assert!(f.books().store.host.entries.is_empty());
+    assert_eq!(f.card.snapshot_stats(), (0, 0));
+    b.quiet();
+}
+
+/// What a handle had comes out of the books whole, so that nobody lets go of it while they are locked.
+#[test]
+fn a_texture_nothing_names_is_let_go_of_outside_the_books() {
+    let Some(b) = Bench::new() else { return };
+    let f = &b.port;
+    let file = File::new(described(3, 128, 128, 1, 8, 98), 62);
+    let l = Loaded { desc: file.key, memory: file.tiled.as_ptr() as usize, size: file.tiled.len() as u64, row_prefix_len: 64 };
+    let handle = f.hand_out_loaded(&l);
+    f.settle();
+    let mut books = f.books();
+    let tex = books.get(handle).and_then(|r| r.shown.clone()).expect("a texture");
+    assert!(f.unnamed(&mut books, handle).is_none(), "nobody has said anything of it yet");
+    books.get(handle).and_then(|r| r.loaded.as_mut()).expect("a loaded one").told = true;
+    let gone = f.unnamed(&mut books, handle).expect("what it had");
+    assert!(books.get(handle).is_none());
+    drop(books);
+    let held = Arc::strong_count(&tex);
+    drop(gone);
+    assert!(Arc::strong_count(&tex) < held);
+    assert!(f.unnamed(&mut f.books(), handle).is_none());
+    b.quiet();
+}
+
+/// A frame asks for the books only when slots are due to leave.
+#[test]
+fn a_frame_in_which_nothing_leaves_does_without_the_books() {
+    let Some(b) = Bench::new() else { return };
+    let f = &b.port;
+    std::thread::scope(|s| {
+        let books = f.books();
+        let frames = s.spawn(|| (0..100).for_each(|_| f.frame()));
+        let began = Instant::now();
+        while !frames.is_finished() && began.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let free = frames.is_finished();
+        drop(books);
+        assert!(free, "a frame waited for the books");
+    });
+    let mut books = f.books();
+    let now = f.frame.load(Relaxed);
+    books.leaving.add(now, [(1, 1)].into_iter());
+    assert_eq!(f.first_left.load(Relaxed), now);
+    drop(books);
+    (0..FRAMES).for_each(|_| f.frame());
+    assert_eq!(f.first_left.load(Relaxed), u64::MAX, "it left in the frame it was due in");
 }

@@ -112,7 +112,8 @@ test('a row says when the native engine has nothing for it, or not for the choic
     'native.row.choice',
   ])
   expect(nativeLack(setting, 'dlss', definition(null))).toBe('native.row.none')
-  expect(nativeLack(launch('useMfgUnlocker'), true, undefined)).toBe('native.row.none')
+  expect(nativeLack(launch('useMfgUnlocker'), true, undefined)).toBeNull()
+  expect(nativeLack(launch('gameDisplay'), 'primary', undefined)).toBeNull()
   expect(nativeLack(launch('console'), 'ps5-pro', undefined)).toBe('native.row.ps5_pro')
   expect(nativeLack(launch('console'), 'series-x', undefined)).toBeNull()
 })

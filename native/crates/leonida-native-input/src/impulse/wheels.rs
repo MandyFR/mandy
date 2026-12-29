@@ -9,7 +9,7 @@
 //! slip and the evidence asked before one counts are ImpulseTriggersVI 0.2.0's
 //! by a contributor (GPL-3.0-or-later), there adapted from DriveLab (MIT).
 
-/// The vehicles' component table (build 1.0.2.1) and the wheels' component in it.
+/// The vehicles' component table (build b99f876b) and the wheels' component in it.
 const COMP_WIDTH: usize = 0x0abb_dfe4;
 const COMP_MAP: usize = 0x0abb_dff0;
 const COMP_POOLS: usize = 0x0abb_e000;
@@ -191,7 +191,7 @@ impl Detector {
     /// no wheels or they do not read as expected.
     ///
     /// # Safety
-    /// `base` is the 1.0.2.1 image; on the script thread, after its update.
+    /// `base` is the b99f876b image; on the script thread, after its update.
     pub(super) unsafe fn read(&mut self, base: usize, throttle: f32, brake: f32, now_ms: u64) -> Option<Slip> {
         // SAFETY: the caller's promise.
         let (entity, handle) = unsafe { crate::vehicle::players_vehicle(base) }?;
@@ -215,7 +215,7 @@ fn bytes<const N: usize>(at: u64) -> Option<[u8; N]> {
 /// The wheels of the vehicle `entity`; how many.
 ///
 /// # Safety
-/// `base` is the 1.0.2.1 image.
+/// `base` is the b99f876b image.
 unsafe fn wheels_of(base: usize, entity: u64, handle: u32, out: &mut [Wheel; MOST]) -> Option<usize> {
     // SAFETY: `.data` globals of the image, checked there.
     let (comp, size) =

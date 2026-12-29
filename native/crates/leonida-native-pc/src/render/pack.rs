@@ -12,7 +12,8 @@
 //! whose values between them would not fit a mesh program's output if the mesh program handed on all it can: there the usual mesh program
 //! hands on its positions alone (what the depth passes want), and the joined one the values the pixel program reads. A joined program
 //! reads the same bindings as its usual form, so the file has none beside it. [`super::joined`] says which are whose. [`PLAIN`] is the program
-//! once more, made another way, for a driver that refuses its usual form; it, too, reads the same bindings.
+//! once more, made another way, for a driver that refuses its usual form; it, too, reads the same bindings. A fourth, [`PACKED`], stands in a file
+//! of its own beside the pack ([`super::packed`]). So does a fifth, [`WOVEN`] ([`super::woven`]).
 //!
 //! A file can come to harm on a disk with its length, its name and its list as they were: one had nothing but noughts behind two thirds of its
 //! list, and the picture was black. So where a program does not read, or the card refuses it, its digest is looked at, and a word beside the
@@ -46,6 +47,10 @@ const USUAL: u8 = 0;
 const JOINED: u8 = 2;
 /// A program for a driver that refuses its usual form.
 const PLAIN: u8 = 3;
+
+/// A mesh or a pixel program that hands on, or takes, 16-bit values two to a dword. With its bindings, which are to be those of the usual form.
+const PACKED: u8 = 4;
+const WOVEN: u8 = 5;
 
 /// The end of the name of the file beside a pack that came to harm (`apps/an earlier port`'s `making.rs` looks for it).
 const DAMAGED: &str = "damaged";
@@ -142,6 +147,13 @@ impl Deref for Code {
     }
 }
 
+impl Code {
+    /// Whether it is the very same place of the same file.
+    fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.map, &other.map) && self.at == other.at
+    }
+}
+
 /// A finished program.
 #[derive(Clone)]
 pub struct Program {
@@ -157,6 +169,12 @@ pub struct Pack {
     others: Option<PathBuf>,
     /// See [`Self::with_raw`].
     raw: Option<Box<Pack>>,
+    /// See [`Self::with_more`].
+    more: Option<Box<Pack>>,
+    /// See [`Self::with_packed`].
+    packed: Option<Box<Pack>>,
+    /// See [`Self::with_woven`].
+    woven: Option<Box<Pack>>,
     /// It is such a pack of raw forms.
     is_raw: bool,
     file: PathBuf,
@@ -187,10 +205,10 @@ impl Pack {
     pub fn open(path: &Path) -> Result<Self, String> {
         let map = Map::of(path)?;
         let programs = index(map.bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(Self { map: Arc::new(map), programs, others: None, raw: None, is_raw: false, file: path.to_owned(), damaged: AtomicBool::new(false) })
+        Ok(Self { map: Arc::new(map), programs, others: None, raw: None, more: None, packed: None, woven: None, is_raw: false, file: path.to_owned(), damaged: AtomicBool::new(false) })
     }
 
-    /// With the programs of `file` as the raw forms of its own ([`raw_of`]), if it is there: `leonida.exe` makes one for players who want raw
+    /// With the programs of `file` as the raw forms of its own ([`raw_of`]), if it is there: [`super::rr`]'s `made` has it made for players who want raw
     /// reflections. Without them it is the same pack.
     pub(crate) fn with_raw(self, file: &Path) -> Self {
         if !file.is_file() {
@@ -203,6 +221,85 @@ impl Pack {
                 self
             }
         }
+    }
+
+    /// With the programs of `file` behind its own, if it is there: those the game's files do not have, as mods bring them. ([`super::met`] writes down what
+    /// the engine asks for in vain, and the next start of `leonida.exe` makes a pack of that.)
+    pub(crate) fn with_more(self, file: &Path) -> Self {
+        if !file.is_file() {
+            return self;
+        }
+        match Self::open(file) {
+            Ok(more) => {
+                tracing::info!("PC renderer: {} programs the game's own files do not have (a mod's, as a rule)", more.programs().count());
+                Self { more: Some(Box::new(more)), ..self }
+            }
+            Err(why) => {
+                tracing::warn!("PC renderer: programs of mods are left out: {why}");
+                self
+            }
+        }
+    }
+
+    /// With the packed forms of `file` ([`super::packed`]), if it is there. Without them it is the same pack.
+    pub(crate) fn with_packed(self, file: Option<&Path>) -> Self {
+        let Some(file) = file.filter(|file| file.is_file()) else { return self };
+        match Self::open(file) {
+            Ok(packed) => {
+                tracing::info!("PC renderer: {} mesh and pixel programs with 16-bit values two to a dword (LEONIDA_NATIVE_HALF_PAIRS)", packed.programs.iter().filter(|e| e.form == PACKED).count());
+                Self { packed: Some(Box::new(packed)), ..self }
+            }
+            Err(why) => {
+                tracing::warn!("PC renderer: no 16-bit values two to a dword: {why}");
+                self
+            }
+        }
+    }
+
+    /// With the mesh programs of `file` that take several lanes in a thread ([`super::woven`]), if it is there, in the place of its own.
+    pub(crate) fn with_woven(self, file: Option<&Path>) -> Self {
+        let Some(file) = file.filter(|file| file.is_file()) else { return self };
+        match Self::open(file) {
+            Ok(woven) => {
+                tracing::info!("PC renderer: {} mesh programs with several lanes in a thread (LEONIDA_NATIVE_SHADER_LANES)", woven.programs.iter().filter(|e| e.form == WOVEN).count());
+                Self { woven: Some(Box::new(woven)), ..self }
+            }
+            Err(why) => {
+                tracing::warn!("PC renderer: no mesh programs with several lanes in a thread: {why}");
+                self
+            }
+        }
+    }
+
+    /// The form of `entry` with several lanes in a thread, if both bind the very same.
+    fn woven(&self, entry: &Entry) -> Option<Code> {
+        let woven = self.woven.as_deref().filter(|_| entry.stage == Stage::Mesh && entry.form == USUAL)?;
+        let form = woven.entry((entry.hash, Stage::Mesh, WOVEN))?;
+        (self.binds(entry) == woven.binds(form)).then(|| woven.code(form))
+    }
+
+    /// Whether `runs` is such a form of program `hash`.
+    pub(super) fn is_woven(&self, hash: u64, stage: Stage, runs: &Code) -> bool {
+        self.entry((hash, stage, USUAL)).and_then(|entry| self.woven(entry)).is_some_and(|woven| woven.is(runs))
+    }
+
+    /// The packed form of program `hash` of `stage`, where `runs` is what would run of it. Only of this pack's own code, and only if both bind the very
+    /// same: one of ours, a mod's or a raw one that runs in its place has no packed form, and neither has a program of another version. (One with several
+    /// lanes in a thread is its own: the packed form is made the same way.)
+    pub(super) fn packed(&self, hash: u64, stage: Stage, runs: &Code) -> Option<Code> {
+        let packed = self.packed.as_deref()?;
+        let (own, entry) = (self.entry((hash, stage, USUAL))?, packed.entry((hash, stage, PACKED))?);
+        let is_own = runs.is(&self.code(own)) || self.is_woven(hash, stage, runs);
+        (is_own && self.binds(own) == packed.binds(entry)).then(|| packed.code(entry))
+    }
+
+    fn binds(&self, entry: &Entry) -> &[u8] {
+        &self.map.bytes()[entry.at..entry.at + entry.bindings]
+    }
+
+    /// The other pack, where this one does not have the program.
+    fn behind(&self, key: (u64, Stage, u8)) -> Option<&Self> {
+        self.more.as_deref().filter(|more| self.entry(key).is_none() && more.entry(key).is_some())
     }
 
     /// Whether program `hash` of `stage` has a raw form.
@@ -230,7 +327,7 @@ impl Pack {
 
     /// Whether it has a finished program `hash` of `stage`.
     pub(super) fn has(&self, hash: u64, stage: Stage) -> bool {
-        self.entry((hash, stage, USUAL)).is_some()
+        self.entry((hash, stage, USUAL)).is_some() || self.behind((hash, stage, USUAL)).is_some()
     }
 
     fn entry(&self, key: (u64, Stage, u8)) -> Option<&Entry> {
@@ -247,6 +344,9 @@ impl Pack {
         if let Some(raw) = self.raw.as_ref().filter(|raw| raw.has(raw_of(hash), stage)) {
             return raw.program(raw_of(hash), stage);
         }
+        if let Some(more) = self.behind((hash, stage, USUAL)) {
+            return more.program(hash, stage);
+        }
         let entry = self.entry((hash, stage, USUAL)).ok_or_else(|| format!("no finished {} program {hash:016x} in the pack", name(stage)))?;
         let bindings = entry.read.get_or_init(|| {
             let read = Bindings::read(&self.map.bytes()[entry.at..entry.at + entry.bindings])?;
@@ -260,29 +360,42 @@ impl Pack {
         let code = self.other(hash, stage).unwrap_or_else(|| {
             let code = self.code(entry);
             // (The newer ones are all of the usual form: in the place of a raw one it would be as if nobody had asked for that.)
-            match super::renewed::of(hash, stage, &code).filter(|_| !self.is_raw) {
+            match self.newer(entry, &code).filter(|_| !self.is_raw) {
                 Some(newer) => Code { map: Arc::new(Map::ours(newer)), at: 0, len: newer.len() },
-                None => code,
+                None => self.woven(entry).unwrap_or(code),
             }
         });
         Ok(Program { code, bindings })
     }
 
-    /// The pack's own code of program `hash`, where `ours` is the newer one that runs in its place.
+    /// What of ours runs in the place of `code`, which the pack has for `entry`.
+    fn newer(&self, entry: &Entry, code: &[u8]) -> Option<&'static [u8]> {
+        let bindings = &self.map.bytes()[entry.at..entry.at + entry.bindings];
+        super::renewed::of(entry.hash, entry.stage, code).or_else(|| super::shorter::of(entry.hash, entry.stage, bindings, code))
+    }
+
+    /// The pack's own code of program `hash`, where `ours` is the newer one that runs in its place, or the one with several lanes in a thread.
     pub(super) fn own(&self, hash: u64, stage: Stage, ours: &[u8]) -> Option<Code> {
-        let code = self.code(self.entry((hash, stage, USUAL))?);
-        (super::renewed::of(hash, stage, &code)? == ours && *code != *ours).then_some(code)
+        let entry = self.entry((hash, stage, USUAL))?;
+        let code = self.code(entry);
+        let is_other = match self.newer(entry, &code) {
+            Some(newer) => newer == ours,
+            None => *self.woven(entry)? == *ours,
+        };
+        (is_other && *code != *ours).then_some(code)
     }
 
     /// The code of a joined program: of `stage` `Mesh` under a key of [`super::joined`], of `Pixel` or `Quad` under the program's hash.
     /// What it reads stands with the usual form.
     pub fn joined(&self, key: u64, stage: Stage) -> Option<Code> {
-        self.entry((key, stage, JOINED)).map(|e| self.code(e))
+        let of = self.behind((key, stage, JOINED)).unwrap_or(self);
+        of.entry((key, stage, JOINED)).map(|e| of.code(e))
     }
 
     /// The code of program `hash` for a driver that refuses its usual form.
     pub(super) fn plain(&self, hash: u64, stage: Stage) -> Option<Code> {
-        self.entry((hash, stage, PLAIN)).map(|e| self.code(e))
+        let of = self.behind((hash, stage, PLAIN)).unwrap_or(self);
+        of.entry((hash, stage, PLAIN)).map(|e| of.code(e))
     }
 
     /// Whether what lies in the file for `entry`, of which something is wrong, is what was written there; if it is not, the word goes beside
@@ -302,7 +415,7 @@ impl Pack {
 
     /// The same for a code the card refuses. (One that is not out of the file has nothing to do with it.)
     pub(super) fn look_at(&self, code: &Code) {
-        for pack in [Some(self), self.raw.as_deref()].into_iter().flatten().filter(|pack| Arc::ptr_eq(&pack.map, &code.map) && !pack.damaged.load(Relaxed)) {
+        for pack in [Some(self), self.raw.as_deref(), self.more.as_deref(), self.packed.as_deref(), self.woven.as_deref()].into_iter().flatten().filter(|pack| Arc::ptr_eq(&pack.map, &code.map) && !pack.damaged.load(Relaxed)) {
             pack.programs.iter().filter(|e| e.at + e.bindings == code.at && e.code == code.len).for_each(|e| pack.look(e));
         }
     }
@@ -319,7 +432,8 @@ impl Pack {
 
     /// The programs it has as they are.
     pub fn programs(&self) -> impl Iterator<Item = (u64, Stage)> + '_ {
-        self.programs.iter().filter(|e| e.form == USUAL).map(|e| (e.hash, e.stage))
+        let more = self.more.iter().flat_map(|more| &more.programs).filter(|e| self.entry(e.key()).is_none());
+        self.programs.iter().chain(more).filter(|e| e.form == USUAL).map(|e| (e.hash, e.stage))
     }
 }
 
@@ -357,7 +471,7 @@ fn index(file: &[u8]) -> Result<Vec<Entry>, String> {
         let Some(&stage) = STAGES.get(usize::from(stage)) else {
             return Err(format!("program {hash:016x} of stage number {stage}"));
         };
-        if [USUAL, JOINED, PLAIN].contains(&form) {
+        if [USUAL, JOINED, PLAIN, PACKED, WOVEN].contains(&form) {
             let mark = *file[e + 24..].first_chunk().expect("inside a row");
             out.push(Entry { hash, stage, form, at: at as usize, bindings, code, mark, read: OnceLock::new() });
         }
@@ -407,10 +521,12 @@ pub(crate) mod tests {
     pub(crate) fn pack(name: &str, programs: &[(u64, u8, u8, Vec<u8>, Vec<u8>)]) -> Pack {
         let dir = std::env::temp_dir().join("leonida_native_pc_render_test");
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(format!("{name}-{}.pack", std::process::id()));
+        // (Tests side by side may ask for the same name, and a file that is mapped cannot be written.)
+        static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = dir.join(format!("{name}-{}-{}.pack", std::process::id(), MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         std::fs::write(&path, written(programs)).unwrap();
         let pack = Pack::open(&path).unwrap();
-        // (Mapped, it cannot go: the next run of the test writes over it.)
+        // (Mapped, it may not go. It is a small one.)
         let _ = std::fs::remove_file(&path);
         pack
     }
@@ -446,6 +562,31 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&found.bindings, &pack.find(7, Stage::Pixel).unwrap().bindings));
         drop(pack);
         assert_eq!(&found.code[..], b"the pixel one");
+    }
+
+    #[test]
+    fn programs_of_mods_stand_behind_the_games_own() {
+        let words = |n| Data::of(PIXEL).with_words(n).written();
+        let dir = std::env::temp_dir().join(format!("leonida_native_pc_render_more_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("render.more.pack");
+        let own = || pack("own", &[(1, 2, 0, words(3), b"the game's".to_vec()), (1, 2, 3, vec![], b"plain".to_vec())]);
+        // (Without the file it is the same pack.)
+        assert!(own().with_more(&file).program(2, Stage::Pixel).is_err());
+        std::fs::write(&file, written(&[(1, 2, 0, words(5), b"another".to_vec()), (2, 2, 0, words(6), b"a mod's".to_vec()), (2, 2, 2, vec![], b"half".to_vec()), (2, 2, 3, vec![], b"its plain".to_vec())])).unwrap();
+        let both = own().with_more(&file);
+        let of = |hash| both.program(hash, Stage::Pixel).map(|p| (p.code.to_vec(), p.bindings.word_count()));
+        assert_eq!((of(1), of(2)), (Ok((b"the game's".to_vec(), 4)), Ok((b"a mod's".to_vec(), 8))));
+        assert_eq!([1, 2, 3].map(|hash| both.has(hash, Stage::Pixel)), [true, true, false]);
+        assert_eq!(both.program(3, Stage::Pixel).err().unwrap(), "no finished pixel program 0000000000000003 in the pack");
+        assert_eq!(both.programs().collect::<Vec<_>>(), [(1, Stage::Pixel), (2, Stage::Pixel)]);
+        assert_eq!([1, 2].map(|hash| both.plain(hash, Stage::Pixel).unwrap().to_vec()), [b"plain".to_vec(), b"its plain".to_vec()]);
+        assert_eq!(&both.joined(2, Stage::Pixel).unwrap()[..], b"half");
+        // One that is no pack costs nobody the other.
+        std::fs::write(dir.join("broken.pack"), b"nothing of the kind, but long enough").unwrap();
+        assert!(own().with_more(&dir.join("broken.pack")).has(1, Stage::Pixel));
+        drop(both);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

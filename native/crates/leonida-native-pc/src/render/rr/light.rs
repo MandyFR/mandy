@@ -35,6 +35,7 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, c
         kept.pass = Some(Pass::new(device, PROGRAM, 3, 2, 2)?);
     }
     let (Some(pass), Some((_, made))) = (&mut kept.pass, &kept.made) else { return Err("no picture for it".into()) };
+    clock::part("the picture without sparks");
     let reads = [Some(color), mask];
     reads.iter().flatten().for_each(|t| turn(list, t.0, Is::Home, Is::Read));
     made.iter().for_each(|t| turn(list, t, Is::Home, Is::Written));

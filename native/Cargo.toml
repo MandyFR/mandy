@@ -26,15 +26,20 @@ leonida-native-loader = { path = "crates/leonida-native-loader" }
 leonida-native-formats = { path = "crates/leonida-native-formats" }
 leonida-native-game = { path = "crates/leonida-native-game" }
 leonida-native-usual = { path = "crates/leonida-native-usual" }
+leonida-native-grips = { path = "crates/leonida-native-grips" }
 leonida-native-tracy = { path = "crates/leonida-native-tracy" }
 leonida-native-deflate = { path = "crates/leonida-native-deflate" }
 # BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify cache parity before updating.
 fast-bcpack = "=0.2.0"
 leonida-native-opus = { path = "crates/leonida-native-opus" }
-# What makes `render.pack` (`pack/README.md`): nothing outside `pack/` depends on it, it is a program that is run.
+# What makes `render.pack` (`pack/README.md`): no crate outside `pack/` depends on it, it is a program that is run.
 leonida-native-archive = { path = "pack/crates/leonida-native-archive" }
 leonida-native-pack = { path = "pack/crates/leonida-native-pack" }
 leonida-native-shader = { path = "pack/crates/leonida-native-shader" }
+
+# How long the steps before the game take, for the launcher: the usual engine's, too.
+leonida-sooner = { path = "../crates/leonida-sooner" }
+leonida-time-left = { path = "../crates/leonida-time-left" }
 
 # External crates
 anyhow = "1.0.104"

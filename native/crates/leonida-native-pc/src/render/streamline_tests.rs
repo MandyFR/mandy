@@ -9,13 +9,39 @@ pub(in super::super) fn in_front() {
     IN_FRONT.store(true, Relaxed);
 }
 
-const PLAIN: Start = Start { wish: Wish::Auto, nvidia: true, card: Arch::Blackwell, wine: false, generates: true, upscaled: true, warp: false, unfinished: false };
+pub(in super::super) fn unlock(file: &Path) -> Result<(), String> {
+    super::unlock(file).inspect(|()| UNLOCKED.store(true, Relaxed))
+}
+
+const PLAIN: Start = Start { wish: Wish::Auto, nvidia: true, card: Arch::Blackwell, wine: false, generates: true, upscaled: true, warp: false, unlocked: false, unfinished: false };
 
 #[test]
 fn the_row_says_who() {
     assert_eq!([None, Some(""), Some("auto"), Some("x")].map(wish), [Wish::Auto; 4]);
     assert_eq!([Some("ngx"), Some(" NGX\r"), Some("mandy")].map(wish), [Wish::Own; 3]);
     assert_eq!([Some("streamline"), Some("SL")].map(wish), [Wish::Streamline; 2]);
+}
+
+#[test]
+fn it_is_left_when_it_stands_still_again_and_again() {
+    let start = Instant::now();
+    // The seconds it said so, in players' runs; whether that is too often by the last of them.
+    let after = |seconds: &[f64]| {
+        let mut late = Late::default();
+        let mut when = None;
+        for s in seconds {
+            late.again(start + Duration::from_secs_f64(*s));
+            when = when.or(late.too_often().then_some(*s));
+        }
+        when
+    };
+    assert_eq!(after(&[0.0, 48.6, 48.6, 51.4, 51.4, 59.1, 59.1, 62.2, 62.2, 63.8, 63.8]), Some(63.8));
+    assert_eq!(after(&[0.0, 1.3, 3.0, 4.4, 6.0, 7.6]), Some(6.0));
+    assert_eq!(after(&[0.0, 30.1, 50.1, 55.1, 60.2, 65.2]), Some(65.2));
+    // A world is loaded; now and then.
+    assert_eq!(after(&[0.0, 0.5, 1.0, 1.6, 2.4, 3.2, 4.1]), None);
+    assert_eq!(after(&[0.0, 90.3]), None);
+    assert_eq!(after(&[0.0, 20.0, 40.0, 65.0, 85.0, 105.0]), None);
 }
 
 #[test]
@@ -49,6 +75,46 @@ fn by_itself_it_is_streamline_on_cards_that_have_it() {
     }
 }
 
+/// In a window of another shape, with Frame Warp on, an RTX 30 lost its generated pictures for the rest of the run.
+#[test]
+fn bars_with_frame_warp_go_to_ours_only_where_ours_makes_pictures() {
+    assert!(leaves_to_ours(true, true, false));
+    assert!(!leaves_to_ours(true, true, true));
+    assert!(!leaves_to_ours(false, true, false) && !leaves_to_ours(true, false, false));
+}
+
+#[test]
+fn an_older_card_has_it_with_mfg_unlocker() {
+    let older = Start { card: Arch::AmpereTuring, unlocked: true, ..PLAIN };
+    // There is no other way to DLSS's pictures on it, so what else speaks for ours does not.
+    for start in [older, Start { wine: true, ..older }, Start { warp: true, ..older }, Start { wish: Wish::Streamline, ..older }] {
+        assert_eq!(stays_out(&start), None, "{start:?}");
+    }
+    for start in [
+        Start { unlocked: false, ..older },
+        Start { wish: Wish::Own, ..older },
+        Start { generates: false, ..older },
+        Start { upscaled: false, ..older },
+        Start { unfinished: true, ..older },
+    ] {
+        assert!(stays_out(&start).is_some(), "{start:?}");
+    }
+}
+
+#[test]
+fn mfg_unlocker_is_the_file_the_launcher_names_or_the_one_in_its_folder() {
+    let home = std::env::temp_dir().join(format!("leonida-unlocker-{}", std::process::id()));
+    let file = home.join("mfg").join("MFGUnlocker.dll");
+    std::fs::create_dir_all(home.join("mfg")).unwrap();
+    let is = |said: &str| unlocker(Some(said.as_ref()), Some(&home));
+    assert_eq!(is("1"), None, "it is not there");
+    std::fs::write(&file, b"MZ").unwrap();
+    assert_eq!([is("1"), is(" On "), is(&file.to_string_lossy())], [const { None::<PathBuf> }; 3].map(|_| Some(file.clone())));
+    assert_eq!([is(""), is("0"), is("off"), is(&home.join("other.dll").to_string_lossy())], [const { None::<PathBuf> }; 4]);
+    assert_eq!(unlocker(None, Some(&home)), None);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[test]
 fn chosen_by_name_it_is_tried_wherever_it_could_be() {
     let named = Start { wish: Wish::Streamline, ..PLAIN };
@@ -64,7 +130,7 @@ fn chosen_by_name_it_is_tried_wherever_it_could_be() {
     assert!(stays_out(&Start { generates: false, ..named }).is_some());
     assert!(stays_out(&Start { upscaled: false, ..named }).is_some());
     // It ended the last start: not again and again.
-    assert!(stays_out(&Start { unfinished: true, ..named }).is_some_and(|why| why.contains("Pick Streamline here again")));
+    assert!(stays_out(&Start { unfinished: true, ..named }).is_some_and(|why| why.contains("Pick Streamline again")));
 }
 
 #[test]
@@ -204,6 +270,68 @@ fn another_window_in_front_holds_it_and_two_presents_bring_it_back() {
     assert!(focus.holds(true));
     assert!(focus.holds(false) && focus.holds(true));
     assert!(!focus.holds(true) && !focus.holds(true));
+}
+
+#[test]
+fn fewer_than_asked_for_is_named_whoever_holds_it_back() {
+    // The card or its driver makes one to a frame, and it is not told to make more.
+    assert_eq!(short(2, 1, None), Some([3, 2]));
+    // It is told, and by its own count makes fewer.
+    assert_eq!(short(3, 3, Some(1)), Some([4, 2]));
+    assert_eq!([short(1, 1, None), short(3, 3, None)], [None, None]);
+}
+
+#[test]
+fn a_switch_of_windows_in_its_way_is_named() {
+    assert_eq!(has(abi::RESULT_OK, "Reflex"), Ok(()));
+    let off = has(abi::RESULT_OS_DISABLED_HWS, "DLSS frame generation").unwrap_err();
+    assert!(off.contains("Hardware-accelerated GPU scheduling is off") && off.contains("Display > Graphics and restart"), "{off}");
+    let other = has(abi::RESULT_ADAPTER_NOT_SUPPORTED, "DLSS frame generation").unwrap_err();
+    assert!(other.starts_with("DLSS frame generation is not to be had through it: ") && !other.contains("scheduling"), "{other}");
+    // Who left it to Mandy hears of the switch, too; of the rest only who chose Streamline.
+    let said = [format!("Streamline: {off}"), format!("Streamline: {other}"), String::new()];
+    assert_eq!(said.each_ref().map(|why| worth_saying(false, why)), [true, false, false]);
+    assert_eq!(said.each_ref().map(|why| worth_saying(true, why)), [true, true, false]);
+}
+
+#[test]
+fn what_it_shows_is_counted_and_not_what_it_was_told() {
+    let mut fewer = Fewer::default();
+    // It shows what it was told, or does not say.
+    assert!((0..200).all(|_| fewer.came(2, 3) == 2) && (0..200).all(|_| fewer.came(2, 1) == 2) && fewer.came(2, 0) == 2);
+    assert_eq!(fewer.holds(), None);
+    // It is told 3x and shows 2x. (A hitch is not enough to say so.)
+    assert!((1..Fewer::SURE).all(|_| fewer.came(2, 2) == 1) && fewer.holds().is_none());
+    assert_eq!((fewer.came(2, 2), fewer.holds()), (1, Some(1)));
+    assert_eq!((fewer.came(2, 3), fewer.holds()), (2, None));
+    // Another number is another matter, and what it is told counts then too.
+    assert!((0..Fewer::SURE).all(|_| fewer.came(3, 2) == 1));
+    assert_eq!(fewer.holds(), Some(1));
+    assert_eq!((fewer.came(1, 2), fewer.holds()), (1, None));
+}
+
+/// A card whose memory is full answers with a warning, and what it says of itself is right.
+#[test]
+fn a_full_card_makes_as_many_as_it_says() {
+    assert_eq!([abi::RESULT_OK, abi::RESULT_WARN_OUT_OF_VRAM].map(|code| most_of(code, 5)), [5, 5]);
+    assert_eq!([0, 1, 3, 9].map(|said| most_of(abi::RESULT_WARN_OUT_OF_VRAM, said)), [1, 1, 3, generate::MOST]);
+    assert_eq!(most_of(-1, 5), 1, "no answer");
+}
+
+#[test]
+fn it_is_asked_again_how_many_it_makes_once_another_number_is_picked() {
+    let mut most = Most { number: 0, wanted: 0 };
+    assert!(!most.is_open(0) && most.is_open(2), "the first time pictures are wanted");
+    most.number = 1;
+    assert!([2, 2, 0, 2].iter().all(|&count| !most.is_open(count)), "it did not go, and a pause changes nothing");
+    assert!(most.is_open(3) && !most.is_open(3), "another number, once");
+    // (Back to what it makes, and up again: the player tries it once more.)
+    assert!(!most.is_open(1) && most.is_open(3));
+    most.number = 5;
+    assert!((0..=5).all(|count| !most.is_open(count)));
+    // One it named itself and then refused.
+    most = Most { number: 1, wanted: 2 };
+    assert!(!most.is_open(2) && most.is_open(4));
 }
 
 #[test]

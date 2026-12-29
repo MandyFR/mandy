@@ -14,9 +14,10 @@
 //! other views made for one draw.
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::*;
@@ -28,15 +29,18 @@ use super::ends::Ends;
 use super::engine::{self, Engine, Pipe, Roots, at, block};
 use super::fast::{Map, Rows};
 use super::kept::Kept;
+use super::card::{self, Intel};
 use super::clock;
 use super::crash;
 use super::layouts::{Bound, Range, Tracker};
 use super::listing;
+use super::many;
 use super::pipelines::{Made, Rectangles};
-use super::plan::{Plan, Run, Source, StagePlan, WordsAt};
+use super::plan::{Ask, Part, Plan, StagePlan};
 use super::programs::{Program, Programs};
 use super::rays::Rays;
 use super::rr;
+use super::runaway;
 use super::records::{Says, Words};
 use super::resources::{self, Name, What};
 use super::slow;
@@ -51,6 +55,8 @@ use crate::title::get;
 
 /// A piece of the tables' buffer a recorder writes words and constants to.
 const PIECE: u64 = 64 << 10;
+/// The most entries of a table whose words fit into one.
+const MOST_WORDS: u32 = (PIECE / 4) as u32;
 /// Zeros that stand for constants and raw bytes nobody bound.
 const NOTHING: u64 = 1 << 20;
 /// No slot, no place, no value.
@@ -71,6 +77,41 @@ pub(crate) struct Open {
     pub(crate) marks: Vec<u64>,
     /// What its markers stand for, while the runtime keeps its commands ([`crash`]).
     pub(crate) crumbs: Vec<crash::Crumb>,
+}
+
+/// The list a call records into, while it does so: a draw asks for it twice, and need not count that it has it. The list itself stays with the lists' keeper,
+/// which has it reset when the card is through and never lets go of one ([`Lists`]); who ended it asks for the next one before recording on.
+struct Borrowed {
+    list: std::mem::ManuallyDrop<ID3D12GraphicsCommandList7>,
+    /// Counted all the same (`LEONIDA_NATIVE_RENDER_LIST_COUNTED=1`).
+    counted: bool,
+}
+
+impl Borrowed {
+    #[inline]
+    fn of(list: &ID3D12GraphicsCommandList7, counted: bool) -> Borrowed {
+        // SAFETY: the same pointer. Only a counted one is ever released ([`Drop`]); the other is no owner.
+        let list = if counted { list.clone() } else { unsafe { std::ptr::read(list) } };
+        Borrowed { list: std::mem::ManuallyDrop::new(list), counted }
+    }
+}
+
+impl std::ops::Deref for Borrowed {
+    type Target = ID3D12GraphicsCommandList7;
+    #[inline]
+    fn deref(&self) -> &ID3D12GraphicsCommandList7 {
+        &self.list
+    }
+}
+
+impl Drop for Borrowed {
+    #[inline]
+    fn drop(&mut self) {
+        if self.counted {
+            // SAFETY: once, and nobody uses it after.
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.list) };
+        }
+    }
 }
 
 /// What the engine says of textures' states and of memory.
@@ -95,7 +136,8 @@ impl Inbox {
         self.1.store(true, Release);
     }
     fn take(&self, said: &mut Vec<Said>) {
-        if self.1.swap(false, Acquire) {
+        // (Asked first: to exchange it takes the line from whoever has it, and waits for all this thread has written, before every draw.)
+        if self.1.load(Relaxed) && self.1.swap(false, Acquire) {
             said.append(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()));
         }
     }
@@ -137,6 +179,8 @@ pub(crate) trait Lists: Send + Sync {
     fn send(&self, open: Open, token: usize);
     /// Nothing in it is worth running.
     fn waste(&self, open: Open);
+    /// The list is about to be given to somebody who has to have one of Direct3D's own ([`super::noted`]).
+    fn plain(&self, _: &mut Open) {}
     /// Runs `f` when there is no list that was begun and that the card is not through with; none is begun meanwhile. An error: it did not come to
     /// that soon; so many were not sent yet, and so many the card had.
     fn still(&self, f: &mut dyn FnMut()) -> Result<(), [usize; 2]>;
@@ -161,6 +205,8 @@ pub(crate) struct Renderer {
     /// Indirect arguments: draws, indexed draws, dispatches, mesh draws.
     signatures: [ID3D12CommandSignature; 4],
     nothing: Mapped,
+    /// What takes a mesh pipeline's place in a list ([`mesh_rest`]); none where mesh pipelines may stay.
+    mesh_rest: Option<ID3D12PipelineState>,
     pub(crate) kept: Kept,
     pub(crate) rays: Rays,
     estimate: Estimate,
@@ -215,6 +261,10 @@ counts! {
     /// leaves nothing.
     left_out,
     not_made,
+    /// Of those, the dispatches.
+    not_made_compute,
+    /// Draws that waited for another thread to make their pipeline's object.
+    met,
     masked,
     /// Tables put together for a draw, their words, and ready ones that needed words of their own.
     tables,
@@ -231,6 +281,12 @@ counts! {
     /// Constants copied for a list, and their bytes.
     beside,
     beside_bytes,
+    /// Constants of a program that were looked up, and those the list still had from the same entry of the same table.
+    constants,
+    constants_kept,
+    /// Views of buffers made for one draw, and those of them that were copied into a run.
+    own_views,
+    own_copied,
 }
 
 impl Renderer {
@@ -258,6 +314,24 @@ impl Renderer {
                 views.born(object);
             }
         }));
+        let of = Arc::downgrade(&views);
+        textures.on_twins(Box::new(move |object| {
+            if let Some(views) = of.upgrade() {
+                views.twins_changed(object);
+            }
+        }));
+        let of = Arc::downgrade(&views);
+        textures.on_sharing(Box::new(move |object| {
+            if let Some(views) = of.upgrade() {
+                views.shares(object);
+            }
+        }));
+        let of = Arc::downgrade(&views);
+        textures.on_rest(Box::new(move |object, stand_in| {
+            if let Some(views) = of.upgrade() {
+                views.rests(object, stand_in);
+            }
+        }));
         let of = Arc::downgrade(&space);
         textures.on_leaving(Box::new(move |address, len| {
             if let Some(space) = of.upgrade() {
@@ -281,6 +355,7 @@ impl Renderer {
             ],
             pieces: Blocks::new((views.tables.bytes - WORDS) / PIECE),
             nothing: Mapped::new(device, NOTHING)?,
+            mesh_rest: mesh_rest::pipeline(device),
             kept: Kept::new(space.clone()),
             rays: Rays::new(device, space.mapper())?,
             estimate: Estimate::default(),
@@ -302,13 +377,15 @@ impl Renderer {
     /// The texture of an object, if something was done with it so far or is now (`written`: shaders are to write it).
     pub(crate) fn texture(&self, object: usize, written: bool) -> Option<Arc<Tex>> {
         let there = self.textures.get(object);
-        if there.is_some() || !written {
+        if !written {
             return there;
         }
-        match resources::what(object) {
+        let tex = there.or_else(|| match resources::what(object) {
             Some(What::Texture { desc, .. }) if Shape::of(&desc).drawn() => self.textures.of(object, &desc),
             _ => None,
-        }
+        })?;
+        self.textures.to_be_written(object, &tex);
+        Some(tex)
     }
 
     /// The texture of the API object `object` is one the card writes: what is in it is in ours, and not in the title's memory.
@@ -420,7 +497,7 @@ impl Renderer {
         whys.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
         whys.truncate(16);
         format!(
-            "recorded: {} draws ({} tested against bounds of the depth), {} dispatches ({} of both with arguments of the card's), {} clears ({} of a depth that is only tested: kept), {} copies in {} lists ({} with nothing in them); left out {} ({} of them because the engine has no pipeline for them yet) and {} by \
+            "recorded: {} draws ({} tested against bounds of the depth), {} dispatches ({} of both with arguments of the card's), {} clears ({} of a depth that is only tested: kept), {} copies in {} lists ({} with nothing in them); left out {} ({} of them because the engine has no pipeline for them yet, {} of these dispatches; {} draws waited for one) and {} by \
              their quad mask; {} tables of {} words, {} ready ones ({} copied); {} runs of views copied, {} in place, {} copied before in the frame; {} entries of ready tables written; {} constants copied for a list ({} KiB); pieces: at most {} a frame, {} too \
              many; {whys:?}",
             n(&c.draws),
@@ -434,6 +511,8 @@ impl Renderer {
             n(&c.wasted),
             n(&c.left_out),
             n(&c.not_made),
+            n(&c.not_made_compute),
+            n(&c.met),
             n(&c.masked),
             n(&c.tables),
             n(&c.table_words),
@@ -453,7 +532,25 @@ impl Renderer {
             n(&c.changes),
             n(&c.entered),
             n(&c.handed)
-        )
+        ) + &format!("; {} constants of programs, {} of them where the list had them", n(&c.constants), n(&c.constants_kept))
+            + &format!("; {} views of buffers made for one draw, {} of them copied into a run", n(&c.own_views), n(&c.own_copied))
+    }
+}
+
+/// How long a draw waits for a pipeline's object that another thread is making. (One takes well under a millisecond. The engine's list may be long.)
+const LONGEST_FOR_ANOTHER: Duration = Duration::from_millis(5);
+
+/// Waits until `there` or for so long; whether it is there.
+fn soon(longest: Duration, there: impl Fn() -> bool) -> bool {
+    let began = Instant::now();
+    loop {
+        if there() {
+            return true;
+        }
+        if began.elapsed() >= longest {
+            return false;
+        }
+        std::thread::yield_now();
     }
 }
 
@@ -482,17 +579,21 @@ fn waits_for_windows(pixel: Option<u64>, work: Work) -> bool {
 struct Cell {
     /// The engine's record (0: nobody bound anything and the layout does not say what stands for it).
     record: u64,
-    /// Its slot in our heap, or [`NONE`]: a view made for one draw that none was made for yet.
+    /// The card's address of its bytes (0: no bytes).
+    va: u64,
+    /// Its slot in our heap, or [`NONE`]: a view made for one draw that none was made for yet. In a table's cells that are `lasting`: the record's place.
     slot: u32,
     /// The word with its short address, 0 where it has none (persistent records: ask their slot).
     short: u32,
-    /// The card's address of its bytes (0: no bytes).
-    va: u64,
+    /// Which of the table's `apart` the view in `slot` is ([`NONE`]: none).
+    apart: u32,
     /// Whether `slot`, `short` and `va` are found out.
     known: bool,
+    /// One of the engine's persistent records: whose slot it names is asked each time ([`Views::of`]).
+    lasting: bool,
 }
 
-const EMPTY: Cell = Cell { record: 0, slot: NULL, short: 0, va: 0, known: true };
+const EMPTY: Cell = Cell { record: 0, slot: NULL, short: 0, va: 0, apart: NONE, known: true, lasting: false };
 
 /// Which table words a cached entry of a table holds: the plan and stage whose special entries it was built for, the
 /// title's slot and whether raw views carry their shift. (Of a table without such entries plan, stage and slot are 0.)
@@ -518,6 +619,8 @@ struct Table {
     stamp: u64,
     /// Words written for it: for whose special entries, and where.
     words: Vec<(WordsKey, u64)>,
+    /// The views made for its entries that stand only where programs see them, and not where runs are copied from ([`Recorder::slot_to_copy`]).
+    apart: Vec<BufferView>,
 }
 
 impl Table {
@@ -525,7 +628,49 @@ impl Table {
     fn none(&mut self) {
         self.cells.clear();
         self.words.clear();
-        *self = Table { dirty: true, run: NONE, cells: std::mem::take(&mut self.cells), words: std::mem::take(&mut self.words), ..Default::default() };
+        self.apart.clear();
+        (self.layout, self.ready, self.dirty, self.run, self.stamp) = (0, 0, true, NONE, 0);
+    }
+}
+
+/// Where on the card some bytes lie that had memory behind them, and what lies around them ([`Space::lasting`]): vertices, indices and the arguments of
+/// draws are the same few buffers all the time.
+struct Near {
+    /// [`Space::gone`] when these were looked up.
+    gone: u64,
+    /// From where to where, and the card's address of the beginning.
+    of: [(u64, u64, u64); NEAR],
+    /// `LEONIDA_NATIVE_RENDER_PLACES_KEPT=0`: every address is looked up each time.
+    on: bool,
+}
+
+const NEAR: usize = 32;
+
+impl Near {
+    fn new() -> Near {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unless_off("LEONIDA_NATIVE_RENDER_PLACES_KEPT"));
+        Near { gone: 0, of: [(0, 0, 0); NEAR], on: *ON }
+    }
+
+    fn place(address: u64) -> usize {
+        (address / super::space::GRANULE) as usize % NEAR
+    }
+
+    #[inline]
+    fn get(&self, gone: u64, address: u64, len: u64) -> Option<u64> {
+        let (from, to, va) = self.of[Near::place(address)];
+        (gone == self.gone && from <= address && address.wrapping_add(len) <= to && address < to).then(|| va + (address - from))
+    }
+
+    /// `gone`: as it was before the bytes were looked up.
+    fn put(&mut self, gone: u64, address: u64, found: (u64, u64, u64)) {
+        if !self.on {
+            return;
+        }
+        if gone != self.gone {
+            (self.gone, self.of) = (gone, [(0, 0, 0); NEAR]);
+        }
+        self.of[Near::place(address)] = found;
     }
 }
 
@@ -536,6 +681,8 @@ struct Set {
     values: [u64; 64],
     /// Parameters of `values` that were set for this signature.
     valid: u64,
+    /// The table (its stamp) and the entry a value was found by, where that would find the same again ([`Recorder::lasts`]).
+    from: [(u64, u32); 64],
     /// The root constants: at which parameter and how many ([`NONE`]: none yet), and the words. (A stage has one block of them, and there are two at most.)
     blocks: [(u32, u32); 2],
     words: [[u32; 64]; 2],
@@ -543,7 +690,7 @@ struct Set {
 
 impl Default for Set {
     fn default() -> Self {
-        Set { signature: 0, system: false, values: [0; 64], valid: 0, blocks: [(NONE, 0); 2], words: [[0; 64]; 2] }
+        Set { signature: 0, system: false, values: [0; 64], valid: 0, from: [(0, 0); 64], blocks: [(NONE, 0); 2], words: [[0; 64]; 2] }
     }
 }
 
@@ -586,6 +733,9 @@ struct Fixed {
     index: Option<(u64, u32, bool)>,
 }
 
+/// How many programs a recorder remembers.
+const PROGRAMS: usize = 128;
+
 /// See the module.
 pub(crate) struct Recorder {
     r: Arc<Renderer>,
@@ -624,6 +774,8 @@ pub(crate) struct Recorder {
     /// The engine's pipeline record of the last draw, and the program of the API object in use.
     object: usize,
     program: Option<(usize, Arc<Program>)>,
+    /// Programs of this segment by API object, but for the one in use: those that take turns need no lookup in what all threads share.
+    program_cache: [Option<(usize, Arc<Program>)>; PROGRAMS],
     /// The runs of views copied in a frame, by the slots they were copied from: most draws with other tables show the same ones.
     copies: Rows,
     /// How often textures went from under the views so far ([`Views::let_go_of`]): copies from before that may show one.
@@ -645,6 +797,68 @@ pub(crate) struct Recorder {
     last_view: Option<(u64, BufferView)>,
     /// Words gathered for a table before they are copied into the tables' buffer.
     word_scratch: Vec<u32>,
+    /// A table of the call that is being recorded is longer than [`MOST_WORDS`]: the call is left out.
+    too_long: bool,
+    /// A mesh pipeline is in place that must not stay there ([`mesh_rest`]).
+    mesh: bool,
+    near: Near,
+    /// How long the open list is, and how long one gets ([`list_cut`]).
+    units: u32,
+    cut: u32,
+    /// Switches ([`counts_lists`], [`keeps_constants`]).
+    counts_lists: bool,
+    keeps_constants: bool,
+    apart: bool,
+}
+
+/// How long a list gets before what comes goes on in the next one, which runs right behind it: a draw or a dispatch counts [`DRAW`], a mesh draw
+/// [`mesh_length`], a barrier and whatever else the engine asks for one. `0`: as long as the engine's own. That is so on every card but Intel's, and on
+/// the first kind of those, which ran without and loses time by it. The driver of an Arc B580 went wrong behind the first 64 KiB of a list's memory;
+/// each of our lists has memory of its own ([`super::submit`]), so one of this length stays within. (`LEONIDA_LIST_CUT` and `LEONIDA_LIST_CUT_MESH`, the
+/// classic renderer's switches.)
+fn list_cut() -> u32 {
+    static ASKED: OnceLock<Option<u32>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| std::env::var("LEONIDA_LIST_CUT").ok()?.trim().parse().ok());
+    list_cut_for(asked, card::intel())
+}
+
+fn list_cut_for(asked: Option<u32>, card: Option<Intel>) -> u32 {
+    asked.unwrap_or(if card.is_some_and(Intel::careful) { 256 } else { 0 })
+}
+
+const DRAW: u32 = 4;
+
+fn mesh_length() -> u32 {
+    static UNITS: OnceLock<u32> = OnceLock::new();
+    *UNITS.get_or_init(|| std::env::var("LEONIDA_LIST_CUT_MESH").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(8))
+}
+
+/// `LEONIDA_NATIVE_RENDER_LIST_COUNTED=1`: whoever records into a list counts that it has it, as before ([`Borrowed`]).
+fn counts_lists() -> bool {
+    static COUNTED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| leonida_native_core::switch::on("LEONIDA_NATIVE_RENDER_LIST_COUNTED"));
+    *COUNTED
+}
+
+/// `LEONIDA_NATIVE_RENDER_CONSTANTS_KEPT=0`: the address of a program's constants is looked up for every draw, as before ([`Recorder::lasts`]).
+fn keeps_constants() -> bool {
+    const SWITCH: &str = "LEONIDA_NATIVE_RENDER_CONSTANTS_KEPT";
+    static KEPT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unless_off(SWITCH));
+    *KEPT
+}
+
+/// `LEONIDA_NATIVE_RENDER_VIEWS_APART=0`: a view made for one draw is written where runs are copied from at once, and not when it is copied.
+static APART: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unless_off("LEONIDA_NATIVE_RENDER_VIEWS_APART"));
+
+/// The persistent place of a record of the engine's, if it has one. `first`: the address of the first of them.
+#[inline]
+fn place_of(first: u64, record: u64) -> Option<u32> {
+    let place = record.wrapping_sub(first) / 32;
+    (place < u64::from(TITLE)).then_some(place as u32)
+}
+
+/// On unless the switch says otherwise.
+fn unless_off(switch: &str) -> bool {
+    std::env::var_os(switch).is_none() || leonida_native_core::switch::on(switch)
 }
 
 /// Reads a `T` of the context.
@@ -669,6 +883,8 @@ mod transfer;
 use transfer::{Asking, Queries, Uploads};
 #[path = "structures.rs"]
 mod structures;
+#[path = "mesh_rest.rs"]
+mod mesh_rest;
 #[path = "estimate.rs"]
 pub(crate) mod estimate;
 use estimate::{Estimate, Role};
@@ -703,6 +919,7 @@ impl Recorder {
             bound: Vec::new(),
             object: 0,
             program: None,
+            program_cache: std::array::from_fn(|_| None),
             copies: Rows::default(),
             went: 0,
             frame: 0,
@@ -714,6 +931,14 @@ impl Recorder {
             skin: None,
             last_view: None,
             word_scratch: Vec::new(),
+            too_long: false,
+            mesh: false,
+            near: Near::new(),
+            units: 0,
+            cut: list_cut(),
+            counts_lists: counts_lists(),
+            keeps_constants: keeps_constants(),
+            apart: *APART,
         })
     }
 
@@ -765,6 +990,9 @@ impl Recorder {
         self.tally.changes += c.textures;
         self.tally.entered += c.entered;
         self.tally.handed += c.handed;
+        if self.tally.own_views != 0 {
+            self.r.views.count_buffers(self.tally.own_views);
+        }
         self.r.counts.take(&mut self.tally);
     }
 
@@ -783,8 +1011,9 @@ impl Recorder {
     }
 
     /// The list, as long as one is open.
-    fn list(&self) -> ID3D12GraphicsCommandList7 {
-        self.open.as_ref().expect("a list is open").list.clone()
+    #[inline]
+    fn list(&self) -> Borrowed {
+        Borrowed::of(&self.open.as_ref().expect("a list is open").list, self.counts_lists)
     }
 
     /// Opens a list of ours: the next thing the engine's list has its queue do ([`super::submit::Order`]). `false`: there is none to be had.
@@ -793,6 +1022,14 @@ impl Recorder {
     /// This and every other `unsafe` function here: the recorder's context is one of the engine's, and this is the thread that records
     /// into it.
     pub(crate) unsafe fn begin(&mut self) -> bool {
+        // SAFETY: the caller's.
+        let open = unsafe { self.begin_draw() };
+        self.rest();
+        open
+    }
+
+    /// The same for a draw, which may go on with the mesh pipeline that is in place ([`mesh_rest`]).
+    unsafe fn begin_draw(&mut self) -> bool {
         let r = self.shared();
         let list = self.block + block::LIST;
         let take = if self.compute_queue { r.engine.take_async } else { r.engine.take };
@@ -804,10 +1041,14 @@ impl Recorder {
                     (self.loose, self.token) = (false, token);
                 }
                 if token == self.token || self.loose {
-                    return true;
+                    self.units += 1;
+                    if !self.is_long() {
+                        return true;
+                    }
+                } else {
+                    // (The engine closed its list without telling us: a way out we do not know.)
+                    r.why("a list of the engine's went before ours was ended");
                 }
-                // (The engine closed its list without telling us: a way out we do not know.)
-                r.why("a list of the engine's went before ours was ended");
                 self.end();
             }
             if get::<usize>(list) == 0 {
@@ -834,11 +1075,12 @@ impl Recorder {
             }
         }
         self.worked = false;
+        self.units = 0;
         self.calls = 0;
         self.sets = Default::default();
         self.fixed = Fixed::default();
         self.vertices.clear();
-        self.state = 0;
+        (self.state, self.mesh) = (0, false);
         self.targets_of = None;
         self.stepped = None;
         self.beside.clear();
@@ -857,6 +1099,12 @@ impl Recorder {
         true
     }
 
+    /// Whether the open list ends before what comes next ([`list_cut`]): not with a query open, which ends in the list it began in, and not while the
+    /// engine has no list the next one could run in front of.
+    fn is_long(&self) -> bool {
+        self.cut != 0 && self.units + self.tracker.counts.emitted as u32 + mesh_length() > self.cut && self.worked && !self.loose && self.asking.is_empty()
+    }
+
     /// The engine does something with its own list that ours need not end for; `closes`: it begins another one in the same segment. (The lists of a
     /// segment run one after the other, with nothing of others between.)
     pub(super) fn goes_on(&mut self, closes: bool) {
@@ -866,6 +1114,7 @@ impl Recorder {
     /// Our list ends here, if one is open: it runs in front of the engine's list it was begun for.
     pub(crate) fn end(&mut self) {
         self.loose = false;
+        self.rest();
         let Some(mut open) = self.open.take() else { return };
         let r = self.shared();
         self.end_queries(&open.list);
@@ -886,9 +1135,7 @@ impl Recorder {
                 // SAFETY: the list's end; everything went home.
                 unsafe { listing::left(self.number, &open.list, &r.device, self.tracker.seen()) };
             }
-            if let Some(clock) = clock::running() {
-                clock.close(&mut open);
-            }
+            clock::closes(&mut open);
             work::ends(&open);
             // SAFETY: a list of ours, recorded on this thread.
             if let Err(e) = unsafe { open.list.Close() } {
@@ -919,11 +1166,17 @@ impl Recorder {
         if !unsafe { self.begin() } {
             return false;
         }
+        if let Some(open) = &mut self.open {
+            self.r.lists.plain(open);
+        }
         textures.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
         self.mark(clock::ASIDE, || "lists of our own".into());
         let list = self.list();
         self.tracker.emit(&list);
-        f(&list);
+        match &mut self.open {
+            Some(open) => clock::parts(clock::running(), open, || f(&list)),
+            None => f(&list),
+        }
         textures.iter().for_each(|t| self.tracker.after_visit(t, Range::whole(t)));
         self.tracker.memory();
         self.worked = true;
@@ -944,6 +1197,7 @@ impl Recorder {
         self.bound.clear();
         self.skin = None;
         self.program = None;
+        self.program_cache = std::array::from_fn(|_| None);
         self.object = 0;
     }
 
@@ -1017,20 +1271,34 @@ impl Recorder {
     pub(crate) fn texture_barrier(&mut self, layouts: [u32; 2], object: usize, sub: [u32; 6]) {
         const WRITTEN: u32 = 3;
         let [before, after] = layouts;
-        // What a copy or shaders wrote, without a change of our layout to wait for it.
-        if matches!(before, WRITTEN | 8 | 10) {
+        // What a copy or shaders wrote, without a change of our layout to wait for it. And what a copy is to write: the texture stays at home for that, and
+        // who read it so far has to be through with it.
+        if matches!(before, WRITTEN | 8 | 10) || matches!(after, 8 | 10) {
             self.tracker.memory();
         }
         if let Some(tex) = self.r.texture(object, after == WRITTEN) {
             // (Targets become ones when they are bound.)
             let target = matches!(after, 2 | 4);
+            self.look_again(&tex, after == WRITTEN);
             self.tracker.state(&tex, Range::of_barrier(sub, &tex), after == WRITTEN, self.open.is_some() && !target);
+        }
+    }
+
+    /// Shaders write a depth texture next, and what they write may have come just now: runs of views copied before then may show nothing in its place.
+    fn look_again(&mut self, tex: &Tex, written: bool) {
+        if !written || !tex.twinned {
+            return;
+        }
+        let went = self.r.views.went();
+        if std::mem::replace(&mut self.went, went) != went {
+            self.copies.clear();
         }
     }
 
     /// The engine wants a texture in a state for the first time in its segment (`written`: shaders write it).
     pub(crate) fn first_use(&mut self, object: usize, range: [u16; 3], written: bool) {
         if let Some(tex) = self.r.texture(object, written) {
+            self.look_again(&tex, written);
             self.tracker.state(&tex, Range::of_engine(range, &tex), written, self.open.is_some());
         }
     }
@@ -1042,7 +1310,7 @@ impl Recorder {
     pub(crate) unsafe fn draw(&mut self, work: Work) {
         // SAFETY: the caller's, all the way down.
         unsafe {
-            if !self.begin() {
+            if !self.begin_draw() {
                 return;
             }
             let (bits, before) = self.raised(Pipe::Graphics);
@@ -1069,7 +1337,7 @@ impl Recorder {
                 return;
             }
             let (mut made, mut quad) = made;
-            if (self.skin.is_some() || rr::on()) && self.skin_turns() {
+            if (self.skin.is_some() || rr::makes()) && self.skin_turns() {
                 // (Ours went between: this draw begins a list of its own, which knows nothing yet.)
                 let again = if self.begin() { self.graphics_program(bits) } else { None };
                 let bound = again.is_some() && self.bind_targets(&self.list()).is_ok();
@@ -1083,6 +1351,9 @@ impl Recorder {
             self.mark_draw();
             let role = self.role();
             let mut fixed = self.fixed_state(&list, made, work);
+            if role == Some(Role::MirrorSky) {
+                self.rest();
+            }
             if role == Some(Role::MirrorSky) && fixed.is_some() && self.light_mirror(&list) {
                 fixed = self.bind_targets(&list).ok().and_then(|()| self.fixed_state(&list, made, work));
             }
@@ -1096,10 +1367,10 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
-            if waits_for_windows(self.hashes()[2], work) {
+            if waits_for_windows(self.hashes()[2], work) || self.program.as_ref().is_some_and(|(_, program)| program.in_turn) {
                 self.tracker.memory();
             }
-            self.tracker.emit(&list);
+            self.emit_for_draw(&list, made);
             if crash::steps() && (self.targets_of.is_none() || self.stepped != self.targets_of) {
                 // (The first draw into these targets, or behind a dispatch. In front of every draw it would take the card many times as long.)
                 self.stepped = self.targets_of;
@@ -1134,6 +1405,7 @@ impl Recorder {
                 self.tell_of_writes(Pipe::Graphics, made, &format!("{work:?}"));
             }
             self.worked = true;
+            self.units += if matches!(work, Work::Groups { .. } | Work::Indirect { kind: 3, .. }) { mesh_length() } else { DRAW } - 1;
             self.tally.draws += 1;
             // (Bounds from nought to one keep nothing out.)
             if made.bounded && let Some(b) = self.fixed.bounds.filter(|b| *b != [0.0f32, 1.0].map(f32::to_bits)) {
@@ -1143,7 +1415,7 @@ impl Recorder {
                     self.r.why_of(&format!("bounds of the depth that nothing tests: {}", made.programs()), || format!("{from} to {to}, {work:?}"));
                 }
             }
-            if rr::on() {
+            if rr::makes() {
                 self.tell_of_rays(Pipe::Graphics);
             }
             if role == Some(Role::MirrorColours) {
@@ -1246,9 +1518,13 @@ impl Recorder {
             let made = self.program_of(object).and_then(|p| r.programs.ready(p, false));
             let Some(made) = made else {
                 r.counts.left_out.fetch_add(1, Relaxed);
+                r.counts.not_made_compute.fetch_add(u64::from(object == 0), Relaxed);
                 self.write_down(pipe, "LEFT OUT (no pipeline)", None, None, None);
                 return;
             };
+            if self.smooth_before(pipe) && !self.begin() {
+                return;
+            }
             let list = self.list();
             if clock::running().is_some() || crash::on() {
                 let names = self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default();
@@ -1277,6 +1553,11 @@ impl Recorder {
                     self.step();
                 }
             }
+            let asked = groups;
+            let groups = if indirect.is_none() && self.program.as_ref().is_some_and(|(_, program)| program.bounded) { runaway::bounded(asked) } else { asked };
+            if groups != asked {
+                r.why_of("the screen's particles asked for more groups than a card may be given", || format!("{asked:?}, run as {groups:?}"));
+            }
             let began = slow::begins();
             match indirect {
                 None => list.Dispatch(groups[0], groups[1], groups[2]),
@@ -1287,6 +1568,10 @@ impl Recorder {
                 }
             }
             slow::is_over(began, || format!("to dispatch {} ({pipe:?}, {indirect:x?})", made.past()));
+            if many::OURS.counts() {
+                let program = self.program.as_ref().map(|(_, p)| p);
+                many::OURS.takes(object, indirect.is_none().then_some(groups), || program.map(|p| p.names()).unwrap_or_default());
+            }
             if listing::on() {
                 let what = indirect.map_or_else(|| format!("dispatch {} {} {}", groups[0], groups[1], groups[2]), |a| format!("dispatch at {a:#x}"));
                 self.write_down(pipe, &what, indirect.map(|a| (2, a)), Some((made, 0)), None);
@@ -1295,17 +1580,19 @@ impl Recorder {
                 self.tell_of_writes(pipe, made, &format!("{groups:?} {indirect:x?}"));
             }
             self.worked = true;
+            self.units += DRAW - 1;
             self.tally.dispatches += 1;
-            if rr::on() {
+            if rr::makes() {
                 self.tell_of_rays(pipe);
             }
             if let Some(role) = role {
                 self.follow(&list, pipe, &made.plan, role);
             }
-            if rr::on() {
+            if rr::makes() {
                 self.even_out(pipe);
                 self.own_rays(pipe);
             }
+            self.smooth(pipe);
         }
     }
 
@@ -1318,6 +1605,7 @@ impl Recorder {
         if let Some(clock) = clock::running()
             && let Some(open) = &mut self.open
         {
+            mesh_rest::take_off(self.r.mesh_rest.as_ref(), &open.list, &mut self.mesh, &mut self.state);
             let mut kind = DefaultHasher::new();
             let by_program = clock::wanted() > 1;
             (self.targets_of, by_program.then_some(self.object)).hash(&mut kind);
@@ -1338,7 +1626,9 @@ impl Recorder {
             r.why("arguments of the card's outside the space");
             return false;
         };
+        // (It copies them: not behind a mesh pipeline that must not stay.)
         if crash::on()
+            && !self.mesh
             && let Some(open) = &mut self.open
         {
             // SAFETY: the list being recorded and a live buffer.
@@ -1359,7 +1649,28 @@ impl Recorder {
         }
     }
 
-    /// The program of an API object.
+    /// The same, and the card's address of the bytes (0: they have none).
+    #[inline]
+    fn reached(&mut self, who: &'static str, address: u64, len: u64) -> u64 {
+        match self.near.get(self.r.space.gone(), address, len) {
+            Some(va) => va,
+            None => self.reached_anew(who, address, len),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reached_anew(&mut self, who: &'static str, address: u64, len: u64) -> u64 {
+        let r = self.shared();
+        // (In this order: see [`Space::gone`].)
+        let gone = r.space.gone();
+        match r.space.lasting(address, len) {
+            Some(found) => self.near.put(gone, address, found),
+            None => self.reach(who, address, len),
+        }
+        r.space.va(address)
+    }
+
     /// Writes a call down, if the frame is ([`listing`]): just behind the call.
     ///
     /// # Safety
@@ -1540,16 +1851,23 @@ impl Recorder {
         {
             return Some(of(p));
         }
-        match self.r.programs.of(object) {
-            Some(p) => {
-                let (_, p) = self.program.insert((object, p));
-                Some(of(p))
-            }
-            None => {
-                self.r.why("a pipeline object nobody described");
-                None
-            }
+        // (It changes places with the one before: another count of a program would be one more line the threads fight over.)
+        let place = |object: usize| ((object as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize % PROGRAMS;
+        let p = match self.program_cache[place(object)].take_if(|p| p.0 == object) {
+            Some(p) => p,
+            None => match self.r.programs.of(object) {
+                Some(p) => (object, p),
+                None => {
+                    self.r.why("a pipeline object nobody described");
+                    return None;
+                }
+            },
+        };
+        if let Some(before) = self.program.replace(p) {
+            let at = place(before.0);
+            self.program_cache[at] = Some(before);
         }
+        self.program.as_ref().map(|p| of(&p.1))
     }
 
     /// The pipeline of the next draw, and its quad mask. (For how long: see [`Self::program_of`].)
@@ -1567,6 +1885,11 @@ impl Recorder {
                 while get::<i8>(object + 0x1d) >= 0 && ctx!(self, at::PIPELINE_WAIT, u8) != 0 {
                     std::thread::yield_now();
                 }
+            }
+            if get::<usize>(object + 0x38) == 0 {
+                // Another thread is just making it, or the engine had it put on its list elsewhere.
+                r.counts.met.fetch_add(1, Relaxed);
+                soon(LONGEST_FOR_ANOTHER, || get::<i8>(object + 0x1d) < 0);
             }
             let p = self.program_of(get::<usize>(object + 0x38))?;
             let quad = engine::quad_pixels(ctx!(self, at::QUAD_MASK), p.samples, p.sample_mask);
@@ -1623,7 +1946,7 @@ impl Recorder {
                 list.OMSetRenderTargets(colours, (colours != 0).then_some(handles.as_ptr()), false, depth.as_ref().map(std::ptr::from_ref));
             }
             self.targets_of = Some((views, colours));
-            if rr::on() {
+            if rr::makes() {
                 rr::targets(&formats[..colours as usize], &self.bound, r.space.frames());
             }
         }
@@ -1700,8 +2023,7 @@ impl Recorder {
             } else {
                 let (address, count, stride) = (get::<u64>(object + 0x38), get::<u32>(object + 8), u32::from(get::<u16>(object + 0xc)) & 0xfff);
                 let address = self.r.space.title_address(address);
-                self.reach("indices", address, u64::from(count) * u64::from(stride));
-                (self.r.space.va(address), count * stride, stride == 4)
+                (self.reached("indices", address, u64::from(count) * u64::from(stride)), count * stride, stride == 4)
             };
             if self.fixed.index != Some(set) {
                 self.fixed.index = Some(set);
@@ -1732,9 +2054,8 @@ impl Recorder {
                 unsafe { (get::<u64>(object + 0x38), get::<u32>(object + 8), u32::from(get::<u16>(object + 0xc)) & 0xfff) };
             let bytes = u64::from(stride) * u64::from(elements);
             let address = self.r.space.title_address(address) + offset;
-            self.reach("vertices", address, bytes.saturating_sub(offset).max(1));
             views[n] = D3D12_VERTEX_BUFFER_VIEW {
-                BufferLocation: self.r.space.va(address),
+                BufferLocation: self.reached("vertices", address, bytes.saturating_sub(offset).max(1)),
                 SizeInBytes: bytes.saturating_sub(offset) as u32,
                 StrideInBytes: step,
             };
@@ -1764,10 +2085,14 @@ impl Recorder {
             // SAFETY: the caller's.
             unsafe { self.table(pipe, n, i, &roots) };
         }
+        // SAFETY: the caller's.
+        if self.r.rays.waits() && unsafe { self.traces_unbuilt(n, &roots, &made.plan) } {
+            return false;
+        }
         // SAFETY: objects that live as long as the pipelines do; a list of ours.
         unsafe {
-            if self.state != state.as_raw() as usize {
-                self.state = state.as_raw() as usize;
+            if self.state != state.as_raw() as usize && !self.sets_later(made) {
+                (self.state, self.mesh) = (state.as_raw() as usize, false);
                 made.set(&list);
             }
             if self.sets[n].signature != signature.as_raw() as usize {
@@ -1787,7 +2112,7 @@ impl Recorder {
             // SAFETY: the caller's.
             unsafe { self.stage(list, pipe, n, &roots, plan, stage_no as u32, stage, quad) };
         }
-        true
+        !std::mem::take(&mut self.too_long)
     }
 
     #[inline]
@@ -1799,6 +2124,7 @@ impl Recorder {
         }
         set.valid |= bit;
         set.values[param as usize] = value;
+        set.from[param as usize] = (0, 0);
         let handle = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value };
         // SAFETY: a parameter of the root signature in place, of this kind (the plan is made with it), and a value for it.
         unsafe {
@@ -1830,6 +2156,7 @@ impl Recorder {
         (t.dirty, t.layout, t.ready) = (false, layout.address(), ready);
         t.words.clear();
         t.cells.clear();
+        t.apart.clear();
         if ready != 0 {
             // SAFETY: variables of the engine's.
             let (first, delta) = unsafe { (get::<u64>(r.engine.views), get::<u64>(r.engine.views_delta)) };
@@ -1850,25 +2177,27 @@ impl Recorder {
             if ready != 0 {
                 return;
             }
+            let first = get::<u64>(r.engine.views);
             let (counts, mut lines) = layout.lines();
             for (kind, count) in counts.into_iter().enumerate() {
                 for line in lines.by_ref().take(count) {
                     let record = r.engine.record(self.ctx, pipe, kind, line);
-                    if let Some(c) = t.cells.get_mut(line.entry as usize) {
-                        *c = Cell { record, known: false, ..EMPTY };
-                    }
+                    let Some(c) = t.cells.get_mut(line.entry as usize) else { continue };
+                    // (What each of them leads to is asked for right away: the next thing that wants one waits for it.)
+                    *c = match place_of(first, record) {
+                        Some(place) => {
+                            r.views.soon(place);
+                            Cell { record, slot: place, lasting: true, ..EMPTY }
+                        }
+                        None => {
+                            super::slots::soon(record as usize);
+                            Cell { record, known: false, ..EMPTY }
+                        }
+                    };
                 }
             }
         }
         self.tally.tables += 1;
-    }
-
-    /// The persistent place of a record of the engine's, if it has one.
-    fn persistent(&self, record: u64) -> Option<u32> {
-        // SAFETY: a variable of the engine's.
-        let first = unsafe { get::<u64>(self.r.engine.views) };
-        let place = record.wrapping_sub(first) / 32;
-        (place < u64::from(TITLE)).then_some(place as u32)
     }
 
     /// The entry of a table, looked up.
@@ -1882,9 +2211,12 @@ impl Recorder {
             // SAFETY: a variable of the engine's.
             let record = unsafe { get::<u64>(self.r.engine.views) } + 32 * u64::from(place);
             let slot = self.r.views.of(place);
-            return Cell { record, slot, short: 0, va: self.r.views.va(slot), known: true };
+            return Cell { record, slot, va: self.r.views.va(slot), ..EMPTY };
         }
         let Some(&c) = t.cells.get(entry as usize) else { return EMPTY };
+        if c.lasting {
+            return Cell { slot: self.r.views.of(c.slot), ..c };
+        }
         if c.known {
             return c;
         }
@@ -1894,15 +2226,12 @@ impl Recorder {
         c
     }
 
+    /// What a record says that was made for a draw. (Persistent ones are told from those as their table is put together: [`Self::table`].)
     unsafe fn look_up(&mut self, record: u64) -> Cell {
         if record == 0 {
             return EMPTY;
         }
         let r = self.shared();
-        if let Some(place) = self.persistent(record) {
-            let slot = r.views.of(place);
-            return Cell { record, slot, short: 0, va: r.views.va(slot), known: true };
-        }
         // Made for this draw. Constants stand whole in their record.
         // SAFETY: the caller's: 32 bytes the engine wrote.
         let words = unsafe { get::<Words>(record as usize) };
@@ -1937,13 +2266,13 @@ impl Recorder {
                 if short == 0 && constants.is_some() {
                     // SAFETY: bytes the card would read.
                     if let Some((va, short)) = unsafe { self.copy_constants(address, len as u32) } {
-                        return Cell { record, slot: NONE, short: short_word(short), va, known: true };
+                        return Cell { record, slot: NONE, short: short_word(short), va, ..EMPTY };
                     }
                     r.why_of("constants of a draw the programs cannot name", || format!("{len} bytes at {address:#x}"));
                 }
-                Cell { record, slot: NONE, short, va, known: true }
+                Cell { record, slot: NONE, short, va, ..EMPTY }
             }
-            None => Cell { record, slot: NONE, short: 0, va: 0, known: true },
+            None => Cell { record, slot: NONE, ..EMPTY },
         }
     }
 
@@ -1957,20 +2286,28 @@ impl Recorder {
     }
 
     /// The slot with the view of an entry, made now if it is a draw's own.
+    #[inline]
     unsafe fn slot_of(&mut self, n: usize, i: usize, entry: u32) -> u32 {
-        // Ready tables are a run of persistent records: their slot is known without making a Cell
-        // (which would also read the record and its card address, neither needed here).
-        let run = self.tables[n][i].run;
-        if run != NONE {
-            let place = run + entry;
-            if place >= TITLE {
-                return NULL;
+        let t = &self.tables[n][i];
+        // Ready tables are a run of persistent records, and most entries of the others are such records too: whose slot those name is asked, and no more
+        // (a Cell of a ready table's would also read the record and its card address, neither needed here).
+        let place = if t.run != NONE {
+            t.run + entry
+        } else {
+            match t.cells.get(entry as usize) {
+                Some(c) if c.lasting => c.slot,
+                // A table put together for the draw keeps the slot it already gave the entry.
+                Some(c) if c.known && c.slot != NONE => return c.slot,
+                // SAFETY: the caller's.
+                _ => return unsafe { self.slot_made(n, i, entry) },
             }
-            let slot = self.r.views.of(place);
-            if slot != NONE {
-                return slot;
-            }
-        }
+        };
+        if place < TITLE { self.r.views.of(place) } else { NULL }
+    }
+
+    /// The same for an entry that has none yet.
+    #[inline(never)]
+    unsafe fn slot_made(&mut self, n: usize, i: usize, entry: u32) -> u32 {
         self.last_view = None;
         // SAFETY: the caller's.
         let c = unsafe { self.cell(n, i, entry) };
@@ -1978,30 +2315,27 @@ impl Recorder {
         unsafe { self.slot_of_cell(n, i, entry, c) }
     }
 
-    /// The slot of an entry whose cell is already looked up. A ready table resolves its place anew, as [`Self::slot_of`] did (its
-    /// persistent place may borrow another's slot); one put together for the draw reuses `c` and the view its lookup decoded.
+    /// The same, of a view that is going to be copied into a run: a slot that was given for programs alone gets it where it is copied from, too.
+    #[inline]
+    unsafe fn slot_to_copy(&mut self, n: usize, i: usize, entry: u32) -> u32 {
+        // SAFETY: the caller's.
+        let slot = unsafe { self.slot_of(n, i, entry) };
+        if slot > SYSTEM
+            && let Some(c) = self.tables[n][i].cells.get_mut(entry as usize)
+            && c.apart != NONE
+        {
+            let at = std::mem::replace(&mut c.apart, NONE);
+            self.tally.own_copied += 1;
+            self.r.views.buffer_plain(slot, &self.tables[n][i].apart[at as usize]);
+        }
+        slot
+    }
+
+    /// The slot of an entry whose cell is already looked up ([`Self::cell`]), with the view its lookup decoded.
+    #[inline]
     unsafe fn slot_after_cell(&mut self, n: usize, i: usize, entry: u32, c: Cell) -> u32 {
-        let run = self.tables[n][i].run;
-        if run != NONE {
-            let place = run + entry;
-            if place >= TITLE {
-                return NULL;
-            }
-            let slot = self.r.views.of(place);
-            if slot != NONE {
-                return slot;
-            }
-            self.last_view = None;
-            // SAFETY: the caller's.
-            let c = unsafe { self.cell(n, i, entry) };
-            // SAFETY: the cell was just looked up for this entry.
-            return unsafe { self.slot_of_cell(n, i, entry, c) };
-        }
-        if c.slot != NONE {
-            return c.slot;
-        }
         // SAFETY: the caller's cell and the view its lookup may have decoded.
-        unsafe { self.slot_of_cell(n, i, entry, c) }
+        if c.slot != NONE { c.slot } else { unsafe { self.slot_of_cell(n, i, entry, c) } }
     }
 
     /// The slot with the view of an entry whose cell is already looked up. `last_view`, when set, is the buffer view that
@@ -2011,6 +2345,7 @@ impl Recorder {
             return c.slot;
         }
         let slot = self.ring_slots(1);
+        let mut apart = NONE;
         // SAFETY: the engine's record of this draw.
         unsafe {
             match if c.record != 0 && c.va != 0 { Views::constants_at(c.record) } else { None } {
@@ -2022,7 +2357,14 @@ impl Recorder {
                     if let Some((record, v)) = self.last_view.take()
                         && record == c.record
                     {
-                        self.r.views.buffer_ring(slot, &v);
+                        // (Nearly all of these are never copied from.)
+                        let views = &mut self.tables[n][i].apart;
+                        if self.apart {
+                            apart = views.len() as u32;
+                            views.push(v);
+                        }
+                        self.r.views.buffer_ring(slot, &v, apart == NONE);
+                        self.tally.own_views += 1;
                     } else {
                         self.r.views.transient(slot, c.record);
                     }
@@ -2030,7 +2372,7 @@ impl Recorder {
             }
         }
         if let Some(cell) = self.tables[n][i].cells.get_mut(entry as usize) {
-            cell.slot = slot;
+            (cell.slot, cell.apart) = (slot, apart);
             if cell.va == 0 {
                 cell.va = self.r.views.va(slot);
             }
@@ -2039,28 +2381,63 @@ impl Recorder {
     }
 
     /// The card's address of an entry's bytes (0: it has none).
+    #[inline]
     unsafe fn bytes_of(&mut self, n: usize, i: usize, entry: u32) -> u64 {
-        // Ready tables: only the slot's card address is needed, not a whole Cell.
-        let run = self.tables[n][i].run;
-        if run != NONE {
-            let place = run + entry;
-            if place >= TITLE {
-                return 0;
+        let t = &self.tables[n][i];
+        // As in [`Self::slot_of`]: only the slot's card address is needed, not a whole Cell.
+        let place = if t.run != NONE {
+            t.run + entry
+        } else {
+            match t.cells.get(entry as usize) {
+                Some(c) if c.lasting => c.slot,
+                // A table put together for the draw keeps the address it already looked up.
+                Some(c) if c.known && c.va != 0 => return c.va,
+                // SAFETY: the caller's.
+                _ => return unsafe { self.bytes_found(n, i, entry) },
             }
-            let slot = self.r.views.of(place);
-            if slot != NONE {
-                return self.r.views.va(slot);
-            }
-        }
+        };
+        if place < TITLE { self.r.views.va(self.r.views.of(place)) } else { 0 }
+    }
+
+    /// The same for an entry of a draw's own that has none yet.
+    #[inline(never)]
+    unsafe fn bytes_found(&mut self, n: usize, i: usize, entry: u32) -> u64 {
         // SAFETY: the caller's.
         unsafe {
             let c = self.cell(n, i, entry);
-            if c.va == 0 && c.slot == NONE {
-                let slot = self.slot_of(n, i, entry);
-                return self.r.views.va(slot);
+            if c.va != 0 {
+                return c.va;
             }
-            c.va
+            if c.slot != NONE {
+                return self.r.views.va(c.slot);
+            }
+            let slot = self.slot_of(n, i, entry);
+            self.r.views.va(slot)
         }
+    }
+
+    /// How many bytes of constants an entry shows, as far as its record says (a view of constants has 64 KiB at the most).
+    unsafe fn constants_size(&mut self, n: usize, i: usize, entry: u32) -> u32 {
+        const MOST: u32 = 65536;
+        // SAFETY: the caller's: a record the engine wrote.
+        unsafe {
+            let record = self.cell(n, i, entry).record;
+            if record == 0 {
+                return MOST;
+            }
+            let says = Views::constants_at(record).map(|(_, size)| u64::from(size));
+            says.or_else(|| self.r.views.raw_bytes(record).map(|(_, bytes)| bytes)).map_or(MOST, |bytes| bytes.min(MOST.into()) as u32)
+        }
+    }
+
+    /// Whether an entry's address, once found, is the same until its table is put together anew: then the table's stamp. So it is in a table put together for
+    /// a draw where the entry is a record of that draw's own: its address stands in the cell, and what is copied for it serves the whole list. Not where
+    /// the entry is one of the engine's lasting records, alone or in a ready table: the engine may write those anew while they are bound, and says nothing of it.
+    #[inline]
+    fn lasts(&self, n: usize, i: usize, entry: u32) -> Option<u64> {
+        let t = &self.tables[n][i];
+        let own = t.run == NONE && t.stamp != 0 && t.cells.get(entry as usize).is_some_and(|c| c.known && c.va != 0);
+        own.then_some(t.stamp)
     }
 
     /// The card's address of a copy of an entry's constants that begins on 256 bytes, made once a list, and their size. (Blocks of constants in
@@ -2114,7 +2491,7 @@ impl Recorder {
         slot
     }
 
-    /// Room in the tables' buffer: its place there and where to write.
+    /// Room in the tables' buffer: its place there and where to write. No more than a [`PIECE`]: behind it is another recorder's ([`Self::words`] looks).
     fn room(&mut self, bytes: u64, align: u64) -> (u64, *mut u32) {
         debug_assert!(bytes <= PIECE);
         let mut at = self.piece.1.next_multiple_of(align);
@@ -2127,19 +2504,30 @@ impl Recorder {
         (place, (self.r.views.tables.cpu + place as usize) as *mut u32)
     }
 
+    /// The word of an entry of a table put together for the draw that is no persistent record: `c` is what its cell says.
+    #[inline(never)]
+    unsafe fn word_of(&mut self, n: usize, i: usize, entry: u32, c: Cell, packed: bool) -> u32 {
+        self.last_view = None;
+        // SAFETY: the caller's.
+        unsafe {
+            let c = if c.known { c } else { self.cell(n, i, entry) };
+            if c.short != 0 {
+                return c.short;
+            }
+            let slot = self.slot_after_cell(n, i, entry, c);
+            self.r.views.word(slot, packed)
+        }
+    }
+
     /// Where the words of table `i` lie in the tables' buffer, for a program that wants them so.
     ///
     /// Most programs take a word with a short address as well as a slot's number. `plan` names the entries it takes as a number only, and
-    /// `halves` those it wants shown another way: a table with such an entry gets words of its own.
+    /// `stage`'s halves those it wants shown another way: a table with such an entry gets words of its own.
     #[expect(clippy::too_many_arguments, reason = "all of it is the call's")]
-    unsafe fn words(&mut self, n: usize, i: usize, title_slot: u8, packed: bool, plan: &Plan, stage_no: u32, halves: &[(u8, u32)]) -> u64 {
+    unsafe fn words(&mut self, n: usize, i: usize, title_slot: u8, packed: bool, plan: &Plan, stage_no: u32, stage: &StagePlan) -> u64 {
         let r = self.shared();
-        let of_table = |all: &[(u8, u32)]| -> (usize, usize) {
-            let from = all.partition_point(|&(s, _)| s < title_slot);
-            (from, all[from..].partition_point(|&(s, _)| s == title_slot) + from)
-        };
-        let ((s0, s1), (h0, h1)) = (of_table(&plan.slot_entries), of_table(halves));
-        let (numbers, halves) = (&plan.slot_entries[s0..s1], &halves[h0..h1]);
+        let numbers = plan.entries_of(title_slot);
+        let halves = stage.halves_of(title_slot);
         if n == 1 {
             for &(_, e) in numbers {
                 // SAFETY: the caller's.
@@ -2172,6 +2560,12 @@ impl Recorder {
             } else {
                 self.tables[n][i].cells.len() as u32
             };
+            // (The layout has the number in 16 bits, four times what there is room for.)
+            if count > MOST_WORDS {
+                r.why_of("a table of views too long to be written down; what wants it is left out", || format!("{count} entries, {MOST_WORDS} at the most"));
+                self.too_long = true;
+                return 0;
+            }
             // (Looked up first: a view made on the way takes room of the ring, not of the words.)
             let mut words = std::mem::take(&mut self.word_scratch);
             words.clear();
@@ -2179,14 +2573,12 @@ impl Recorder {
                 words.reserve(count as usize);
             }
             if halves.is_empty() && numbers.is_empty() {
+                // (No ready table comes here: its own words serve.)
                 for e in 0..count {
-                    self.last_view = None;
-                    let c = self.cell(n, i, e);
-                    let word = if c.short != 0 {
-                        c.short
-                    } else {
-                        let slot = self.slot_after_cell(n, i, e, c);
-                        r.views.word(slot, packed)
+                    let word = match self.tables[n][i].cells[e as usize] {
+                        c if c.lasting => r.views.place_word(c.slot, packed),
+                        c if c.known && c.short != 0 => c.short,
+                        c => self.word_of(n, i, e, c, packed),
                     };
                     words.push(word);
                 }
@@ -2213,7 +2605,8 @@ impl Recorder {
                             r.views.slot_word(slot, packed)
                         }
                     } else if number {
-                        let copy = if c.va % 256 != 0 { self.beside(n, i, e) } else { None };
+                        let va = if c.va != 0 { c.va } else if c.slot != NONE { r.views.va(c.slot) } else { 0 };
+                        let copy = if va % 256 != 0 { self.beside(n, i, e) } else { None };
                         if let Some((va, size)) = copy {
                             let slot = self.ring_slots(1);
                             r.views.copied(slot, va, size);
@@ -2246,175 +2639,227 @@ impl Recorder {
         let r = self.shared();
         let nothing = r.nothing.va;
         let (_, constants, shader, unordered) = pipe.values();
+        let asks = &stage.asks;
         // SAFETY: the caller's, all the way down.
         unsafe {
             let mut shifts = 0u32;
-            for v in &stage.raw_srvs {
+            for v in asks.of(Part::Raw) {
                 let va = match roots.table_at(v.slot) {
                     Some(i) => self.bytes_of(n, i, v.entry),
                     None => 0,
                 };
-                shifts |= ((va % 16 / 4) as u32) << (2 * v.shift_index);
-                self.set(list, n, v.param, Kind::Shader, if va == 0 { nothing } else { va & !15 });
+                shifts |= ((va % 16 / 4) as u32) << (2 * v.how);
+                self.set(list, n, v.at.into(), Kind::Shader, if va == 0 { nothing } else { va & !15 });
             }
-            for v in &stage.structures {
-                let at = roots.table_at(v.slot).map_or(0, |i| self.structure_of(n, i, v.entry));
-                self.set(list, n, v.param, Kind::Shader, at);
-                if let Some(param) = v.places {
-                    let places = r.rays.beside(at).map_or(nothing, |place| r.rays.pool() + place);
-                    self.set(list, n, param, Kind::Unordered, places);
+            if asks.more {
+                self.more(list, n, roots, stage);
+            }
+            for v in asks.of(Part::Constants) {
+                self.tally.constants += 1;
+                let table = roots.table_at(v.slot);
+                let param = u32::from(v.at);
+                // (Another table, list or signature: another stamp, or nothing valid.)
+                if self.keeps_constants
+                    && let Some(stamp) = table.and_then(|i| self.lasts(n, i, v.entry))
+                    && self.sets[n].valid & 1 << param != 0
+                    && self.sets[n].from[param as usize] == (stamp, v.entry)
+                {
+                    self.tally.constants_kept += 1;
+                    continue;
                 }
-            }
-            if let Some(param) = stage.pool {
-                self.set(list, n, param, Kind::Unordered, r.rays.pool());
-            }
-            for v in &stage.cbvs {
-                let va = match roots.table_at(v.slot) {
+                let (va, copied) = match table {
                     Some(i) => match self.bytes_of(n, i, v.entry) {
-                        va if va % 256 == 0 => va,
-                        _ => self.beside(n, i, v.entry).map_or(0, |(va, _)| va),
+                        va if va % 256 == 0 => (va, None),
+                        _ => self.beside(n, i, v.entry).map_or((0, None), |(va, size)| (va, Some(size))),
                     },
-                    None => 0,
+                    None => (0, None),
                 };
                 if va == 0 {
-                    let c = roots.table_at(v.slot).map(|i| self.cell(n, i, v.entry)).filter(|c| c.record != 0);
-                    let says = c.and_then(|c| Views::constants_at(c.record));
-                    // (The engine has records that say there are none.)
-                    if !matches!(says, Some((0, _) | (_, 0))) && !c.is_some_and(|c| r.engine.no_constants(c.record as usize)) {
-                        r.why_of("a program's constants that are nowhere", || format!("entry {} of table {}: {:?} says {}", v.entry, v.slot, c.map(|c| (c.slot, c.short)), r.of_record(c.map_or(0, |c| c.record))));
-                    }
+                    self.nowhere(n, table, v);
                 }
-                self.set(list, n, v.param, Kind::Constants, if va == 0 { nothing } else { va });
+                if v.how & Ask::BOUNDED != 0 {
+                    let size = match table {
+                        Some(i) if va != 0 => copied.unwrap_or_else(|| self.constants_size(n, i, v.entry)),
+                        _ => 0,
+                    };
+                    let (va, size) = if size == 0 { (nothing, 256) } else { (va, size) };
+                    let slot = self.ring_slots(1);
+                    r.views.copied(slot, va, size);
+                    self.set(list, n, param, Kind::Views, r.views.card(slot).ptr);
+                    continue;
+                }
+                self.set(list, n, param, Kind::Constants, if va == 0 { nothing } else { va });
+                if va != 0
+                    && self.keeps_constants
+                    && let Some(stamp) = table.and_then(|i| self.lasts(n, i, v.entry))
+                {
+                    self.sets[n].from[param as usize] = (stamp, v.entry);
+                }
             }
             for (all, (first, count), values, kind) in
-                [(&stage.root_srvs, roots.shader, shader, Kind::Shader), (&stage.root_uavs, roots.unordered, unordered, Kind::Unordered)]
+                [(asks.of(Part::Shader), roots.shader, shader, Kind::Shader), (asks.of(Part::Unordered), roots.unordered, unordered, Kind::Unordered)]
             {
                 for v in all {
                     let i = v.slot.wrapping_sub(first);
                     let mut va = 0;
                     if i < count {
                         let address = r.space.title_address(ctx!(self, values + 8 * usize::from(i)));
-                        self.reach("a root address", address, 4);
-                        va = r.space.va(address);
+                        va = self.reached("a root address", address, 4);
                     }
-                    self.set(list, n, v.param, kind, if va == 0 { nothing } else { va });
+                    self.set(list, n, v.at.into(), kind, if va == 0 { nothing } else { va });
                 }
             }
-            if !stage.root_cbvs.is_empty() {
-                r.why("a root constant view of the title's");
-                stage.root_cbvs.iter().for_each(|v| self.set(list, n, v.param, Kind::Constants, nothing));
+            // Views alone: each is its own run.
+            for v in asks.of(Part::Single) {
+                let slot = match roots.table_at(v.slot) {
+                    Some(i) => {
+                        let slot = self.slot_of(n, i, v.entry);
+                        self.bring(slot);
+                        shifts |= v.shift().map_or(0, |at| r.views.shift(slot) << at);
+                        slot
+                    }
+                    None => NULL,
+                };
+                self.set(list, n, v.at.into(), Kind::Views, r.views.card(slot).ptr);
             }
-            for run in stage.srvs.iter().chain(&stage.uavs) {
-                let (slot, of_run) = self.run(n, roots, run, &stage.halves);
+            let mut runs = asks.of(Part::Runs);
+            while let Some((run, rest)) = runs.split_first() {
+                let (views, rest) = rest.split_at(run.how.into());
+                let (slot, of_run) = self.run(n, roots, run.entry, views);
                 shifts |= of_run;
-                self.set(list, n, run.param, Kind::Views, r.views.card(slot).ptr);
+                self.set(list, n, run.at.into(), Kind::Views, r.views.card(slot).ptr);
+                runs = rest;
             }
-            for s in &stage.samplers {
+            for s in asks.of(Part::Samplers) {
                 // (All of them name the engine's sampler heap itself, by number.)
                 if s.slot != 0xff {
                     r.why("samplers out of a table");
                 }
-                self.set(list, n, s.param, Kind::Views, r.views.sampler_card(s.first).ptr);
+                self.set(list, n, s.at.into(), Kind::Views, r.views.sampler_card(s.entry).ptr);
             }
-            let Some(w) = &stage.words else { return };
-            let mut words = [0u32; 64];
-            for &(i, from) in &w.from {
-                let word = match from {
-                    Source::Constant { dword, .. } => ctx!(self, constants + 4 * dword as usize),
-                    Source::Table { slot, packed } => match roots.table_at(slot) {
-                        Some(i) => (self.words(n, i, slot, packed, plan, stage_no, &stage.halves) * 8) as u32,
-                        None => {
-                            r.why("a program wants a table the engine's layout does not have");
-                            0
-                        }
-                    },
-                    Source::Zero | Source::FirstGroupX => 0,
-                    Source::Address { slot, entry, high } => {
-                        let at = roots.table_at(slot).and_then(|i| self.structure_named(n, i, entry)).unwrap_or(0);
-                        if high { (at >> 32) as u32 } else { at as u32 }
-                    }
-                    Source::QuadMask => quad,
-                    Source::RawShifts => shifts,
-                    Source::Other(what) => {
-                        r.why(&format!("a program wants a word of kind {what:#x}"));
-                        0
-                    }
-                };
-                if let Some(to) = words.get_mut(i as usize) {
+            if asks.words == 0 {
+                return;
+            }
+            let mut room = [const { MaybeUninit::uninit() }; 64];
+            let words = filled(&mut room, asks.words.into(), 0);
+            let mut put = |at: u16, word: u32| {
+                if let Some(to) = words.get_mut(usize::from(at)) {
                     *to = word;
                 }
+            };
+            for v in asks.of(Part::FromConstants) {
+                put(v.at, ctx!(self, constants + 4 * v.entry as usize));
             }
-            let words = &words[..(w.count as usize).min(64)];
-            match w.at {
-                WordsAt::Constants { param } => {
-                    if self.sets[n].has(param, words) {
-                        return;
-                    }
-                    if n == 0 {
-                        list.SetGraphicsRoot32BitConstants(param, words.len() as u32, words.as_ptr().cast(), 0);
-                    } else {
-                        list.SetComputeRoot32BitConstants(param, words.len() as u32, words.as_ptr().cast(), 0);
-                    }
+            for v in asks.of(Part::Tables) {
+                match roots.table_at(v.slot) {
+                    Some(i) => put(v.at, (self.words(n, i, v.slot, v.how != 0, plan, stage_no, stage) * 8) as u32),
+                    None => r.why("a program wants a table the engine's layout does not have"),
                 }
-                WordsAt::View { param } => {
-                    if self.sets[n].has(param, words) {
-                        return;
+            }
+            for v in asks.of(Part::Words) {
+                put(v.at, match v.how {
+                    Ask::QUAD_MASK => quad,
+                    Ask::RAW_SHIFTS => shifts,
+                    Ask::FRAMES => r.space.frames() as u32,
+                    Ask::ADDRESS | Ask::ADDRESS_HIGH => {
+                        let at = roots.table_at(v.slot).and_then(|i| self.structure_named(n, i, v.entry)).unwrap_or(0);
+                        if v.how == Ask::ADDRESS_HIGH { (at >> 32) as u32 } else { at as u32 }
                     }
-                    let (at, to) = self.room(256, 256);
-                    std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len());
-                    self.set(list, n, param, Kind::Constants, r.views.tables.va + at);
-                }
+                    _ => {
+                        r.why(&format!("a program wants a word of kind {:#x}", v.entry));
+                        0
+                    }
+                });
+            }
+            let param = u32::from(asks.words_at);
+            if self.sets[n].has(param, words) {
+                return;
+            }
+            if asks.behind_view {
+                let (at, to) = self.room(256, 256);
+                std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len());
+                self.set(list, n, param, Kind::Constants, r.views.tables.va + at);
+            } else if n == 0 {
+                list.SetGraphicsRoot32BitConstants(param, words.len() as u32, words.as_ptr().cast(), 0);
+            } else {
+                list.SetComputeRoot32BitConstants(param, words.len() as u32, words.as_ptr().cast(), 0);
             }
         }
     }
 
-    /// The first of the slots with a run of views: the view's own where it is one, else copies in the ring. And the bits of
-    /// [`Source::RawShifts`] that belong to the raw views among them: their descriptors begin on 16 bytes, the program adds the rest.
+    /// The structures for rays a stage wants, and what is not there for it.
+    #[inline(never)]
+    unsafe fn more(&mut self, list: &ID3D12GraphicsCommandList7, n: usize, roots: &Roots, stage: &StagePlan) {
+        let r = self.shared();
+        for v in &stage.structures {
+            // SAFETY: the caller's.
+            let at = roots.table_at(v.slot).map_or(0, |i| unsafe { self.structure_of(n, i, v.entry) });
+            self.set(list, n, v.param, Kind::Shader, at);
+            if let Some(param) = v.places {
+                let places = r.rays.beside(at).map_or(r.nothing.va, |place| r.rays.pool() + place);
+                self.set(list, n, param, Kind::Unordered, places);
+            }
+        }
+        if let Some(param) = stage.pool {
+            self.set(list, n, param, Kind::Unordered, r.rays.pool());
+        }
+        if !stage.root_cbvs.is_empty() {
+            r.why("a root constant view of the title's");
+            stage.root_cbvs.iter().for_each(|v| self.set(list, n, v.param, Kind::Constants, r.nothing.va));
+        }
+    }
+
+    /// Counts constants a program wants and nobody has, unless the engine says that there are none.
+    #[cold]
+    #[inline(never)]
+    unsafe fn nowhere(&mut self, n: usize, table: Option<usize>, v: &Ask) {
+        let r = self.shared();
+        // SAFETY: the caller's: records of the engine's.
+        unsafe {
+            let c = table.map(|i| self.cell(n, i, v.entry)).filter(|c| c.record != 0);
+            let says = c.and_then(|c| Views::constants_at(c.record));
+            // (The engine has records that say there are none.)
+            if !matches!(says, Some((0, _) | (_, 0))) && !c.is_some_and(|c| r.engine.no_constants(c.record as usize)) {
+                r.why_of("a program's constants that are nowhere", || format!("entry {} of table {}: {:?} says {}", v.entry, v.slot, c.map(|c| (c.slot, c.short)), r.of_record(c.map_or(0, |c| c.record))));
+            }
+        }
+    }
+
+    /// The first of `count` slots in a row with a run of views: the views' own where they lie so, else copies in the ring. And the bits of
+    /// [`super::plan::Source::RawShifts`] that belong to the raw views among them: their descriptors begin on 16 bytes, the program adds the rest.
     ///
     /// (What came of a run is not kept by its tables: that answered 15 of 1000 in 326 runs of players, and a place that names another slot, a
     /// shift that changed or other slots of the same tables all have to be in such a key.)
-    unsafe fn run(&mut self, n: usize, roots: &Roots, run: &Run, halves: &[(u8, u32)]) -> (u32, u32) {
+    #[inline(never)]
+    unsafe fn run(&mut self, n: usize, roots: &Roots, count: u32, views: &[Ask]) -> (u32, u32) {
         let r = self.shared();
-        let shift = |v: &super::plan::TableView, slot: u32| if v.shift_index < 16 { r.views.shift(slot) << (2 * v.shift_index) } else { 0 };
         // SAFETY: the caller's.
         unsafe {
-            if let (1, [(0, v)]) = (run.count, &run.views[..])
-                && halves.binary_search(&(v.slot, v.entry)).is_err()
-            {
-                return match roots.table_at(v.slot) {
-                    Some(i) => {
-                        let slot = self.slot_of(n, i, v.entry);
-                        self.bring(slot);
-                        (slot, shift(v, slot))
-                    }
-                    None => (NULL, 0),
-                };
-            }
             /// Nearly all runs are shorter: those take no memory of the heap's.
             const SHORT: usize = 64;
-            let (mut few, mut many);
-            let from: &mut [u32] = if run.count as usize <= SHORT {
-                few = [NULL; SHORT];
-                &mut few[..run.count as usize]
+            let mut few = [const { MaybeUninit::uninit() }; SHORT];
+            let mut many;
+            let from: &mut [u32] = if count as usize <= SHORT {
+                filled(&mut few, count as usize, NULL)
             } else {
-                many = vec![NULL; run.count as usize];
+                many = vec![NULL; count as usize];
                 &mut many
             };
             let mut shifts = 0;
-            for (place, v) in &run.views {
+            for v in views {
                 let Some(i) = roots.table_at(v.slot) else { continue };
-                let mut slot = self.slot_of(n, i, v.entry);
+                let mut slot = self.slot_to_copy(n, i, v.entry);
                 self.bring(slot);
-                if halves.binary_search(&(v.slot, v.entry)).is_ok() {
+                if v.how & Ask::HALF != 0 {
                     let (twin, record) = (self.ring_slots(1), self.cell(n, i, v.entry).record);
                     if record != 0 && r.views.twin(twin, record) {
                         slot = twin;
                     }
                 }
-                if let Some(f) = from.get_mut(*place as usize) {
+                if let Some(f) = from.get_mut(usize::from(v.at)) {
                     *f = slot;
                 }
-                shifts |= shift(v, slot);
+                shifts |= v.shift().map_or(0, |at| r.views.shift(slot) << at);
             }
             if from.windows(2).all(|w| w[1] == w[0] + 1) {
                 self.tally.runs_in_place += 1;
@@ -2424,13 +2869,22 @@ impl Recorder {
                 self.tally.runs_again += 1;
                 return (first, shifts);
             }
-            let first = self.ring_slots(run.count);
-            r.views.copy_run(first, &from);
+            let first = self.ring_slots(count);
+            r.views.copy_run(first, from);
             self.tally.runs += 1;
             self.copies.insert(from, first);
             (first, shifts)
         }
     }
+}
+
+/// The first `n` numbers of `room`, all of them `with`.
+#[inline]
+fn filled<const N: usize>(room: &mut [MaybeUninit<u32>; N], n: usize, with: u32) -> &mut [u32] {
+    let some = &mut room[..n];
+    some.iter_mut().for_each(|w| _ = w.write(with));
+    // SAFETY: just written, all of them.
+    unsafe { some.assume_init_mut() }
 }
 
 /// Counts why and gives nothing.

@@ -99,7 +99,11 @@ pub(crate) enum CrashReason {
     /// that cannot unwind). Running out of video or virtual memory and the integrated GPU are common causes, not the
     /// only ones: the code says no more.
     FailFast,
+    /// One of the game's pools was full because Windows gave no memory for it.
+    NoMemory,
     UnsupportedGpu,
+    /// 0xC000001D on a processor without what leonida.exe is built for ([`processor_lacks`]).
+    OldProcessor,
     InternalError,
     /// 0xCFFFFFFF: Windows had it closed as a window that did not respond (its cross, or the Task Manager).
     NotResponding,
@@ -110,6 +114,27 @@ pub(crate) enum CrashReason {
 const NOT_RESPONDING: u32 = 0xCFFF_FFFF;
 /// What is said of it after a game of the native engine (`native.not_responding` in the interface).
 const NATIVE_NOT_RESPONDING: &str = "Windows closed the game because it had stopped responding (0xCFFFFFFF). The native engine is still being tried out: send the report, and go back to Classic to play meanwhile.";
+
+/// An instruction the processor does not know.
+const ILLEGAL_INSTRUCTION: u32 = 0xC000_001D;
+
+/// The first of what leonida.exe and the game are built for (x86-64-v3) that this processor does not have. Such a PC ends every
+/// start with 0xC000001D, before leonida.exe can say a word; the launcher is built for any processor.
+fn processor_lacks() -> Option<&'static str> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::is_x86_feature_detected as has;
+        let all = [("AVX2", has!("avx2")), ("BMI2", has!("bmi2")), ("FMA", has!("fma")), ("F16C", has!("f16c")), ("LZCNT", has!("lzcnt"))];
+        all.into_iter().find(|(_, there)| !there).map(|(name, _)| name)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    None
+}
+
+/// What 0xC000001D is a sign of, on a processor that `lacks` this.
+fn illegal_instruction(lacks: Option<&str>) -> CrashReason {
+    if lacks.is_some() { CrashReason::OldProcessor } else { CrashReason::Other }
+}
 
 /// Sorts an exit code into a [`CrashReason`], the same way `diagnose_exit_code` words it; a Rust panic wins.
 pub(crate) fn crash_reason(code: Option<i32>, panicked: bool) -> CrashReason {
@@ -122,6 +147,7 @@ pub(crate) fn crash_reason(code: Option<i32>, panicked: bool) -> CrashReason {
         Some(0xE06D_7363) => CrashReason::CppException,
         Some(0xC000_0409) => CrashReason::FailFast,
         Some(78) => CrashReason::UnsupportedGpu,
+        Some(ILLEGAL_INSTRUCTION) => illegal_instruction(processor_lacks()),
         Some(NOT_RESPONDING) => CrashReason::NotResponding,
         _ => CrashReason::Other,
     }
@@ -597,6 +623,13 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     let data = config::data_dir(&paths.data_dir)?;
     child.env("LEONIDA_DATA_DIR", &data);
     if kind == Kind::Shaders {
+        // Of the engine that would play. What is typed in the advanced options says how it is done, too: on how many
+        // threads, or that it is the other engine after all.
+        if writes && native_engine::chosen(config) {
+            // (The cache folder is set above already, from them too.)
+            let typed = parse_advanced(&config.launch.advanced).0.into_iter().filter(|(name, _)| name != "LEONIDA_CACHE_DIR");
+            child.env(native_engine::SWITCH, "1").envs(typed);
+        }
         return Ok(child);
     }
 
@@ -678,7 +711,7 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     if let Some(display) = displays::launch_value(&launch.game_display) {
         child.env("LEONIDA_DISPLAY", display);
     }
-    // PLAY alone: the questions to leonida.exe and the benchmark are the usual engine's.
+    // PLAY and what is made before it: the questions to leonida.exe and the benchmark are the usual engine's.
     if writes && native_engine::chosen(config) {
         child.env(native_engine::SWITCH, "1");
     }
@@ -977,14 +1010,34 @@ pub fn parse_fg_tools(stdout: &str) -> Option<serde_json::Value> {
         .find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok().filter(|v| v.is_object()))
 }
 
-/// Mandy's advanced options (`parse_advanced`): `NAME=value` pairs separated by `;` or new lines, each NAME a
+/// The options of one part of the advanced options: a space ahead of the next `LEONIDA_NAME=` parts two of them, as people write
+/// variables in a shell. A part whose value begins with a quote stays whole.
+fn apart(part: &str) -> Vec<&str> {
+    if part.split_once('=').is_some_and(|(_, value)| value.trim_start().starts_with(['"', '\''])) {
+        return vec![part];
+    }
+    let begins = |at: usize| {
+        part[..at].ends_with(char::is_whitespace)
+            && part[at..].split_once('=').is_some_and(|(name, _)| name.starts_with("LEONIDA_") && advanced_name(name))
+    };
+    let mut out = Vec::new();
+    let mut from = 0;
+    for (at, _) in part.match_indices("LEONIDA_").filter(|&(at, _)| at > 0 && begins(at)) {
+        out.push(part[from..at].trim_end());
+        from = at;
+    }
+    out.push(&part[from..]);
+    out
+}
+
+/// Mandy's advanced options (`parse_advanced`): `NAME=value` pairs separated by `;`, new lines or a space ([`apart`]), each NAME a
 /// LEONIDA_* variable (`LEONIDA_` then 1 to 64 of A-Z, 0-9, _). A value in matching quotes loses them; a value with a
 /// double quote or a NUL is not passed. Returns the pairs in order (a later one of the same name wins), and the
 /// parts that are not such a pair (shown, not passed).
 pub(crate) fn parse_advanced(text: &str) -> (Vec<(String, String)>, Vec<String>) {
     let mut values: Vec<(String, String)> = Vec::new();
     let mut wrong = Vec::new();
-    for part in text.split([';', '\r', '\n']) {
+    for part in text.split([';', '\r', '\n']).flat_map(apart) {
         let part = part.trim();
         if part.is_empty() {
             continue;
@@ -1355,9 +1408,9 @@ fn line_status(status: &mut Status, ended: bool, text: &str) -> Option<String> {
         }
         Some("@pipelines 0".to_owned())
     } else if let Some((phase, done, total, left)) = precompile_progress(text) {
-        // The bar under PLAY: "@<phase> <seconds left>" for the interface to word. A full bar stays in its phase
-        // (leonida.exe says 0 s left there): the shaders end before the pipelines start, and only the precompile's end
-        // above says "".
+        // The bar under PLAY: "@<phase> <seconds left>" for the interface to word. A full bar stays in its phase (with the
+        // seconds of what comes after it, 0 when leonida.exe does not know them): the shaders end before the pipelines
+        // start, and only the precompile's end above says "".
         status.done = Some(done);
         status.total = Some(total);
         status.share = precompile_share(text);
@@ -1452,7 +1505,7 @@ fn run_end(
         Ok(report) => {
             status.failed = true;
             if kind != Kind::Profile {
-                status.reason = Some(crash_reason(report.code(), report.panic.is_some()));
+                status.reason = Some(if cfg!(windows) && no_memory_left(&report) { CrashReason::NoMemory } else { crash_reason(report.code(), report.panic.is_some()) });
             }
             status.mods = blamed_mods(kind, &report);
             status.said = (kind != Kind::Profile).then(|| last_words(&report)).flatten();
@@ -1501,6 +1554,8 @@ struct RunReport {
     /// The game said that the graphics card was lost, with a reason or without one.
     #[cfg_attr(windows, allow(dead_code, reason = "Windows gives the whole exit code"))]
     card_lost: bool,
+    /// The game said that Windows refused it memory.
+    memory_refused: bool,
     /// The last `Error: …` leonida.exe gave up with.
     error: Option<String>,
     /// The lines under it, after `Caused by:`.
@@ -2001,8 +2056,9 @@ impl Runner {
             let mut result = runner.run(first, &config, &root, &base_dir, diagnostic, &mut output);
             if output.status.native {
                 // leonida.exe hands on a few lines of it alone: the Console and a report have the rest from here.
+                const FIRST: usize = 150;
                 const LINES: usize = 400;
-                let end = native_engine::log_end(&config, LINES);
+                let end = native_engine::log_ends(&config, FIRST, LINES);
                 output.lines(&end.into_iter().map(|text| Line { source: "native", text }).collect::<Vec<_>>());
                 #[cfg(target_os = "macos")]
                 if let Some((made, shown)) = native_engine::last_pictures(&config)
@@ -2195,6 +2251,7 @@ impl Runner {
         // The first line on a lost card, then the one right after it.
         let mut card: Option<(String, Option<String>)> = None;
         let mut raised_clocks: Option<String> = None;
+        let mut memory_refused = false;
         let mut error: Option<String> = None;
         let mut causes: Option<Vec<String>> = None;
         let mut mods: Vec<String> = Vec::new();
@@ -2259,6 +2316,8 @@ impl Runner {
                         _ => {}
                     }
                 }
+                // (pager.rs)
+                memory_refused |= lower.contains("streamed memory: the host refused to commit pages");
                 if lower.contains("card clocks ") {
                     raised_clocks = device_removed::raised_clocks(&line.text);
                 }
@@ -2353,6 +2412,7 @@ impl Runner {
             chance,
             frames,
             card_lost: card.is_some(),
+            memory_refused,
             removed: card.and_then(|(line, next)| device_removed::reason(&line, next.as_deref())),
             raised_clocks,
             error,
@@ -2422,6 +2482,20 @@ fn read_recent_crash_tail(root: &Path, data_dir: &Path) -> String {
     lines[start..].join("\n")
 }
 
+/// The game ended itself where one of its pools has no room, after Windows had refused it memory.
+fn no_memory_left(report: &RunReport) -> bool {
+    report.memory_refused
+        && report.panic.is_none()
+        && report.code() == Some(0x8000_0003_u32 as i32)
+        && report.fault.iter().any(|line| line.to_ascii_lowercase().contains("+0x2219650"))
+}
+
+/// The game's pools are filled by memory that has to come from the system: where it gives none, they are not to blame.
+#[cfg(not(target_os = "linux"))]
+const NO_MEMORY_LEFT: &str = "Windows had no memory left to give (0x80000003): the pagefile is off or too small. Open PC Setup and press \"Set to System managed\" at Windows pagefile, restart Windows, and close other programs before you play.";
+#[cfg(target_os = "linux")]
+const NO_MEMORY_LEFT: &str = "The system had no memory left to give (0x80000003). Check Swap in PC Setup, and close other apps before you play.";
+
 fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -> String {
     if let Some(panic) = &report.panic {
         return diagnose_panic(kind, report.code(), panic);
@@ -2437,6 +2511,9 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
     // (Compile only prepares the usual engine's shaders: no help to a game of the native one.)
     if report.native.is_some() && crash_reason(report.code(), false) == CrashReason::NotResponding {
         return NATIVE_NOT_RESPONDING.into();
+    }
+    if no_memory_left(report) {
+        return NO_MEMORY_LEFT.into();
     }
     let mut said = diagnose_exit_code(kind, report.code(), &tail, report.vendor);
     // (The message of a fast fail names no place of its own.)
@@ -2636,8 +2713,13 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, vendor: O
         78 => {
             "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which GTA VI requires (RTX 20-series / RX 6000-series or newer). A GTX 1660 starts without it.".into()
         }
+        ILLEGAL_INSTRUCTION if let Some(lacks) = processor_lacks() => old_processor(lacks),
         _ => format!("{} ended with exit code {raw} ({hex:#010x})", kind.label()),
     }
+}
+
+fn old_processor(lacks: &str) -> String {
+    format!("This processor cannot run the game: it has no {lacks}. The game needs AVX2, which Intel Core processors have since 2013 (4th generation) and AMD since Ryzen. No setting changes that.")
 }
 
 /// An unhandled C++ exception (0xE06D7363): thrown by the game or by a graphics
@@ -2798,6 +2880,11 @@ mod tests {
         assert_eq!(r(0xE06D_7363, false), CrashReason::CppException);
         assert_eq!(r(0xC000_0409, false), CrashReason::FailFast);
         assert_eq!(r(78, false), CrashReason::UnsupportedGpu);
+        assert_eq!(illegal_instruction(Some("AVX2")), CrashReason::OldProcessor);
+        assert_eq!(illegal_instruction(None), CrashReason::Other);
+        assert_eq!(r(0xC000_001D, false), illegal_instruction(processor_lacks()));
+        assert_eq!(serde_json::to_value(CrashReason::OldProcessor).unwrap(), "old_processor");
+        assert!(old_processor("AVX2").contains("no AVX2"));
         assert_eq!(r(0xC000_0409, true), CrashReason::InternalError);
         assert_eq!(r(0x8000_0003, false), CrashReason::Other);
         assert_eq!(r(0xCFFF_FFFF, false), CrashReason::NotResponding);
@@ -3263,6 +3350,11 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         assert_eq!(parse_advanced("LEONIDA_X=\"quoted\"").0, vec![("LEONIDA_X".to_owned(), "quoted".to_owned())]);
         assert!(parse_advanced(&format!("LEONIDA_{}=1", "A".repeat(65))).0.is_empty());
         assert!(parse_advanced("").0.is_empty());
+        // Two on one line, as in a shell; a value with a space in it stays whole, and so does one in quotes.
+        let read = |text| parse_advanced(text).0.into_iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>();
+        assert_eq!(read("LEONIDA_A=b8e4 LEONIDA_B=1  LEONIDA_C=x"), ["LEONIDA_A=b8e4", "LEONIDA_B=1", "LEONIDA_C=x"]);
+        assert_eq!(read(r"LEONIDA_A=C:\My games\LEONIDA_B LEONIDA_C=1"), [r"LEONIDA_A=C:\My games\LEONIDA_B", "LEONIDA_C=1"]);
+        assert_eq!(read("LEONIDA_A='x LEONIDA_B=1'"), ["LEONIDA_A=x LEONIDA_B=1"]);
     }
 
     #[test]
@@ -3840,18 +3932,21 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
     }
 
     #[test]
-    fn play_alone_asks_for_the_native_engine_and_only_when_it_is_chosen() {
+    fn play_and_what_is_made_before_it_ask_for_the_native_engine_and_only_when_it_is_chosen() {
         let temp = tempfile::tempdir().unwrap();
         let (mut config, root) = play_config(temp.path());
         // (A Mac has no other.)
         assert_eq!(passed(&config, &root, native_engine::SWITCH).is_some(), cfg!(target_os = "macos"));
         config.launch.engine = native_engine::NATIVE.into();
         assert_eq!(passed(&config, &root, native_engine::SWITCH).as_deref(), Some("1"));
-        for other in [prepare_env(&config, &root, Kind::Shaders), question_env(&config, &root)] {
-            assert_eq!(env_value(&other.unwrap(), native_engine::SWITCH), None);
-        }
+        assert_eq!(env_value(&question_env(&config, &root).unwrap(), native_engine::SWITCH), None);
+        config.launch.advanced = "LEONIDA_NATIVE_PRELOAD_JOBS=4".into();
+        let shaders = |config: &Config| prepare_env(config, &root, Kind::Shaders).unwrap();
+        assert!(native_engine::is_asked(&shaders(&config)));
+        assert_eq!(env_value(&shaders(&config), "LEONIDA_NATIVE_PRELOAD_JOBS").as_deref(), Some("4"));
         // What is typed goes over it.
         config.launch.advanced = "LEONIDA_NATIVE=0".into();
+        assert!(!native_engine::is_asked(&shaders(&config)));
         assert!(!native_engine::is_asked(&prepare_command(&config, &root, Kind::Play).unwrap()));
         config.launch.engine = "another".into();
         assert!(config.validate().is_err());
@@ -3879,7 +3974,23 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let exit = std::os::windows::process::ExitStatusExt::from_raw(code);
         #[cfg(unix)]
         let exit = std::os::unix::process::ExitStatusExt::from_raw((code as i32) << 8);
-        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, panic_said: None, fault: Vec::new(), removed: None, raised_clocks: None, card_lost: false, frames: Vec::new(), chance: None, error: None, causes: Vec::new(), mods: Vec::new(), vendor: None, native: None }
+        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, panic_said: None, fault: Vec::new(), removed: None, raised_clocks: None, card_lost: false, memory_refused: false, frames: Vec::new(), chance: None, error: None, causes: Vec::new(), mods: Vec::new(), vendor: None, native: None }
+    }
+
+    /// A pool that ran full where Windows gave no memory is not the settings' fault, and one that ran full by itself is not Windows'.
+    #[test]
+    fn a_full_pool_without_memory_from_windows_names_the_page_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let said = |code, at: &str, memory_refused| {
+            let fault = vec![format!("unhandled exception 0x80000003 at game+{at} in thread 1")];
+            diagnose_exit(Kind::Play, &RunReport { memory_refused, fault, ..exited(code) }, temp.path(), temp.path())
+        };
+        #[cfg(windows)]
+        assert_eq!(said(0x8000_0003, "0x2219650", true), NO_MEMORY_LEFT);
+        assert!(NO_MEMORY_LEFT.contains(if cfg!(target_os = "linux") { "Swap" } else { "PC Setup" }));
+        assert_ne!(said(0x8000_0003, "0x2219650", false), NO_MEMORY_LEFT);
+        assert_ne!(said(0x8000_0003, "0x1ce6e13", true), NO_MEMORY_LEFT);
+        assert_ne!(said(0xC000_0005, "0x2219650", true), NO_MEMORY_LEFT);
     }
 
     /// Wine keeps eight bits of a crash's code: what the game said before it ended tells which crash it was, and a
@@ -5425,6 +5536,7 @@ mod run_end_and_precompile_lines {
             removed: None,
             raised_clocks: None,
             card_lost: false,
+            memory_refused: false,
             error: None,
             causes: Vec::new(),
             mods: Vec::new(),

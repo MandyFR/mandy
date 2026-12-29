@@ -100,20 +100,45 @@ fn metadata([least, most, whole]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
     }
 }
 
-/// How bright the interface's white is, the bits of it.
-static WHITE: AtomicU32 = AtomicU32::new(USUAL_WHITE.to_bits());
+/// How bright the interface's white is, the bits of it; 0: the player has not said.
+static WHITE: AtomicU32 = AtomicU32::new(0);
 const USUAL_WHITE: f32 = 150.0;
 
 /// The player wants it so bright (nits), from the next picture on.
 pub(crate) fn set_white(nits: Option<f64>) {
-    WHITE.store(nits.map_or(USUAL_WHITE, |n| (n as f32).clamp(80.0, 500.0)).to_bits(), Relaxed);
+    WHITE.store(nits.map_or(0, |n| (n as f32).clamp(80.0, 500.0).to_bits()), Relaxed);
 }
 
-/// How bright it is; `LEONIDA_NATIVE_HDR_PAPER_WHITE` goes before the player's setting.
 pub(super) fn white() -> f32 {
+    white_asked().unwrap_or(USUAL_WHITE)
+}
+
+/// How bright it is to be, if anybody says; `LEONIDA_NATIVE_HDR_PAPER_WHITE` goes before the player's setting.
+fn white_asked() -> Option<f32> {
     static SAID: OnceLock<Option<f32>> = OnceLock::new();
     let said = SAID.get_or_init(|| nits(std::env::var("LEONIDA_NATIVE_HDR_PAPER_WHITE").ok().as_deref(), 80.0, 500.0));
-    said.unwrap_or_else(|| f32::from_bits(WHITE.load(Relaxed)))
+    said.or_else(|| Some(WHITE.load(Relaxed)).filter(|&bits| bits != 0).map(f32::from_bits))
+}
+
+/// Where the engine keeps how bright white is in its interface, whole nits: it works that out from the brightest, the brightness and the black level of
+/// its settings. (origin: NOTICE.md)
+const ITS_WHITE: usize = 0x0916_2C5C;
+
+fn its_white() -> Option<f32> {
+    let at = super::hooks::base()? + ITS_WHITE;
+    // SAFETY: an aligned number in the data of the one program that is started, which stays mapped.
+    usable_white(unsafe { (at as *const u32).read_volatile() })
+}
+
+fn usable_white(nits: u32) -> Option<f32> {
+    (70..=1200).contains(&nits).then_some(nits as f32)
+}
+
+/// For an interface over a picture of `size`: how bright its white is (nits) if the two are to be added as light. That is what the engine does where it
+/// draws the interface into its picture, which is at 3840x2160: kept apart there ([`crate::engine::budget`]), it is to look the same. None: their
+/// colours are mixed as the screen gets them, as at the other sizes.
+pub(super) fn laid_as_light(size: [u32; 2]) -> Option<f32> {
+    (size == [3840, 2160]).then(|| white_asked().or_else(its_white).unwrap_or(USUAL_WHITE))
 }
 
 fn nits(text: Option<&str>, least: f32, most: f32) -> Option<f32> {
@@ -145,9 +170,9 @@ fn place(r: RECT) -> Place {
     [r.left, r.top, r.right, r.bottom]
 }
 
-/// The screen with most of the window; before there is one, the first screen, where it will be.
+/// The screen with most of the window; before there is one, the screen where it will be.
 fn its_screen() -> Result<DXGI_OUTPUT_DESC1, String> {
-    let mut at = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 1, bottom: 1 };
+    let mut at = window::first().1;
     if let Some(window) = window::handle() {
         let mut its = at;
         // SAFETY: a plain question; Windows takes any number for a window.
@@ -232,6 +257,14 @@ mod tests {
     fn a_number_of_nits_is_kept_in_its_range() {
         let of = |text| nits(text, 80.0, 500.0);
         assert_eq!([None, Some("x"), Some(" 250 "), Some("20"), Some("9000")].map(of), [None, None, Some(250.0), Some(80.0), Some(500.0)]);
+    }
+
+    #[test]
+    fn only_at_the_size_where_the_engine_does_it_is_the_interface_added_as_light() {
+        assert!([[2560, 1440], [3840, 1600], [5120, 2160]].iter().all(|&size| laid_as_light(size).is_none()));
+        // (There is no engine here, and nobody said anything.)
+        assert_eq!(laid_as_light([3840, 2160]), Some(USUAL_WHITE));
+        assert_eq!([0, 69, 70, 250, 1200, 1201].map(usable_white), [None, None, Some(70.0), Some(250.0), Some(1200.0), None]);
     }
 
     /// (Nothing in the tests turns it on.)

@@ -18,8 +18,9 @@ use crate::title::get;
 /// Bytes of a unit of the map, and units from one multiple of 256 bytes to the next.
 const UNIT: u64 = 16;
 const STEP: u32 = 16;
-/// What the pool is larger by than the engine's (18 MiB, of which the console's version of the game used 3 to 13).
-pub(super) const MORE: u64 = 46 << 20;
+/// What the pool is larger by than the engine's (18 MiB, of which the console's version of the game used 3 to 13). Blocks on 256 bytes took 12.4 MiB at
+/// the most in 25 minutes of play, 8 in the city.
+pub(super) const MORE: u64 = 14 << 20;
 /// Units at the pool's beginning that no search finds: the most constants there can be, from a multiple of 256 on. (Of a small pool less.)
 const SPARE: u32 = (64 << 10) / 16 + STEP;
 
@@ -105,10 +106,15 @@ impl Map {
         None
     }
 
-    fn take(&self, at: u32, need: u32) {
-        for u in at..at + need {
+    /// `whole`: a word at a time, not a unit. (origin: NOTICE.md)
+    fn take(&self, at: u32, need: u32, whole: bool) {
+        let (mut u, end) = (at, at + need);
+        while u < end {
+            let bit = u % 32;
+            let n = if whole { (32 - bit).min(end - u) } else { 1 };
             // (Others give units back meanwhile, in the same words.)
-            self.bits[(u / 32) as usize].fetch_and(!(1 << (u % 32)), Relaxed);
+            self.bits[(u / 32) as usize].fetch_and(!(u32::MAX >> (32 - n) << bit), Relaxed);
+            u += n;
         }
     }
 
@@ -140,7 +146,7 @@ impl Pool {
         let map = unsafe { Map::of(base) }?;
         for (step, count) in [(STEP, &self.aligned), (1, &self.tight)] {
             if let Some(at) = map.find(*next, need, step) {
-                map.take(at, need);
+                map.take(at, need, super::shortcuts());
                 *next = at + need;
                 count.fetch_add(1, Relaxed);
                 return Some(Room { address: map.address + UNIT * u64::from(at), shared: false });
@@ -260,6 +266,23 @@ mod tests {
         // Before the engine has made the pool there is none.
         f.variables[0] = 0;
         assert_eq!(take(&f, 16), None);
+    }
+
+    #[test]
+    fn whole_words_mark_what_single_units_do() {
+        let marked = |at: u32, need: u32, whole: bool| {
+            let f = Fake::new(0x8000_0000, 200);
+            // SAFETY: the fake's variables lie where the engine's would.
+            unsafe { Map::of(f.base()) }.unwrap().take(at, need, whole);
+            f.bits
+        };
+        for at in 0..70 {
+            for need in (1..=130).filter(|need| at + need <= 200) {
+                let all = marked(at, need, true);
+                assert_eq!(all, marked(at, need, false), "{need} from {at}");
+                assert_eq!(all.iter().map(|b| b.count_ones()).sum::<u32>(), 200 - need);
+            }
+        }
     }
 
     #[test]

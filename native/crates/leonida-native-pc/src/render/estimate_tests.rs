@@ -13,10 +13,13 @@ const KEEPS: &str = "RWTexture2D<float3> o : register(u0, space2);
     [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { o[p] = float3(2, 1, 0.5); }";
 const RESOLVES: &str = "RWTexture2D<uint> o : register(u0, space2); Texture2D<float> depth : register(t0, space2);
     [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { o[p] = depth[p] < 0 ? 1 : 0x12345678; }";
+/// The same as a program of ours has it that takes the depth from the heap by its number: nothing of it is at a register.
+const RESOLVES_BY_NUMBER: &str = "RWTexture2D<uint> o : register(u0, space2);
+    [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { o[p] = 0x12345678; }";
 const MISSES: &str = "RWTexture2D<float3> o : register(u0, space2);
     [numthreads(8, 8, 1)] void main(uint2 p : SV_DispatchThreadID) { o[p] = 1; }";
 const AIR: &str = "RWTexture3D<float3> o : register(u0, space2);
-    [numthreads(8, 8, 8)] void main(uint3 p : SV_DispatchThreadID) { o[p] = 100; }";
+    [numthreads(8, 8, 8)] void main(uint3 p : SV_DispatchThreadID) { o[p] = p.x == 1 ? asfloat(0x7f800000) : p.x == 2 ? asfloat(0x7fc00000) : 100; }";
 const NOTHING: &str = "[numthreads(1, 1, 1)] void main() {}";
 /// Draws nothing, but has the picture it reads.
 const DRAWS_NOTHING: &str = "Texture2D<float4> colours : register(t0, space2);
@@ -45,16 +48,22 @@ const DEEP: usize = 3;
 const FAR: usize = 4;
 
 impl Room {
-    fn new() -> Option<Room> {
-        let sources = [KEEPS, RESOLVES, MISSES, AIR, NOTHING, SHOWS].map(|s| ("cs_6_0", s)).into_iter().chain([("vs_6_0", PLACES), ("ps_6_0", DRAWS_NOTHING)]);
+    fn new(by_number: bool) -> Option<Room> {
+        let resolves = if by_number { RESOLVES_BY_NUMBER } else { RESOLVES };
+        let sources = [KEEPS, resolves, MISSES, AIR, NOTHING, SHOWS].map(|s| ("cs_6_0", s)).into_iter().chain([("vs_6_0", PLACES), ("ps_6_0", DRAWS_NOTHING)]);
         let code: Vec<_> = sources.map_while(|(profile, s)| compiled(profile, s)).collect();
         let Ok([keeps, resolves, misses, air, nothing, shows, places, draws]) = <[Vec<u8>; 8]>::try_from(code) else { return None };
         let (scene, written) = (u32::from(SCENE), u32::from(WRITTEN));
         let of = |srvs, uavs| Data { srvs, uavs, ..Data::of(COMPUTE) };
+        // (Beside the depth such a program names what it writes, and an entry that comes first and shows no depth.)
+        let depth = |uavs| match by_number {
+            true => Data { slot_views: vec![[scene, 0], [scene, 80], [written, 22]], ..of(vec![], uavs) },
+            false => of(vec![[0, scene, 80, 2]], uavs),
+        };
         let sums = |role| ROLES.iter().find(|r| r.1 == role).unwrap().0;
         let all = [
             (sums(Role::Keeps), of(vec![], vec![[0, written, 2, 2]]), keeps),
-            (sums(Role::Resolves), of(vec![[0, scene, 80, 2]], vec![[0, written, 22, 2]]), resolves),
+            (sums(Role::Resolves), depth(vec![[0, written, 22, 2]]), resolves),
             (sums(Role::Misses), of(vec![], vec![[0, written, 13, 2]]), misses),
             (sums(Role::Air), of(vec![], vec![[0, written, 4, 4]]), air),
             (sums(Role::Measures), of(vec![], vec![]), nothing),
@@ -95,9 +104,9 @@ impl Room {
             }
             d.rec.first_use(object, [0xffff; 3], i != FAR);
         }
-        // The bytes of two places' light.
+        // The bytes of two places' light, behind one that is not shown: they begin 8 bytes past a multiple of 16.
         let bytes = api::buffer(RESULTS + 0x8000, 4096);
-        put(d.record(60), records::of_object(true, Name::of(bytes), Some(&[39, 1, 0, 0, 28, 0, 0, 0, 1, 0]), 0).unwrap());
+        put(d.record(60), records::of_object(true, Name::of(bytes), Some(&[39, 1, 14, 0, 28, 0, 0, 0, 1, 0]), 0).unwrap());
         // SAFETY: as above.
         unsafe { d.r.views.record(60, d.record(60) as u64) };
 
@@ -143,6 +152,11 @@ impl Room {
 
     /// The light's bits, and the picture `of`, at a texel in the middle.
     fn shows(&mut self, of: usize) -> (u32, [f32; 3], [f32; 3]) {
+        self.shows_at(of, 4)
+    }
+
+    /// The same at column `x`.
+    fn shows_at(&mut self, of: usize, x: usize) -> (u32, [f32; 3], [f32; 3]) {
         self.d.bind(0, 8, self.d.record(40 + 2 * of as u32));
         for p in &self.pictures[..FAR] {
             self.d.rec.texture_barrier([3, 6], *p, [u32::MAX, 0, 0, 0, 0, 0]);
@@ -152,7 +166,7 @@ impl Room {
         for p in &self.pictures[..FAR] {
             self.d.rec.texture_barrier([6, 3], *p, [u32::MAX, 0, 0, 0, 0, 0]);
         }
-        let at = &all[16 * (4 * 8 + 4)..];
+        let at = &all[16 * (4 * 8 + x)..];
         let three = |i: usize| std::array::from_fn(|c| f32::from_bits(at[i + c]));
         (at[0], three(4), three(8))
     }
@@ -244,7 +258,7 @@ fn choose(w: Wanted) {
 fn what_rays_would_find_is_estimated() {
     set(Light::Air, None);
     assert_eq!(Wanted::now(), USUAL, "as it is without a choice");
-    let Some(mut room) = Room::new() else { return };
+    let Some(mut room) = Room::new(false) else { return };
     // Off: all is as the engine's programs leave it, but for what rays without a hit reflect.
     choose(Wanted { share: 0.0, ..USUAL });
     (0..5).for_each(|p| room.run(p, 0));
@@ -269,19 +283,24 @@ fn what_rays_would_find_is_estimated() {
     assert!((light[0] / light[1] - 2.0).abs() < 0.1 && (light[1] / light[2] - 2.0).abs() < 0.1, "{light:?}");
     // The air scatters no more than the light around, which is 1.2 bright.
     assert!(air[0] > 0.5 && air[0] < 1.5, "{air:?}");
+    // Air that scatters without end is as bright as the rest, not no number; what was none is nothing.
+    let endless = room.shows_at(KEPT, 1).2;
+    assert!(endless.iter().zip(air).all(|(a, b)| (a - b).abs() < 0.02), "{endless:?} for {air:?}");
+    assert_eq!(room.shows_at(KEPT, 2).2, [0.0; 3]);
     assert_eq!(room.shows(REFLECTED).1, [0.0; 3]);
-    // Two places' light was measured: three times the light around at least.
+    // Two places' light was measured: an eighth of the light around at least.
     let half = |v: u32| {
         let v = v & 0xffff;
         (1.0 + (v & 1023) as f32 / 1024.0) * ((v >> 10) as f32 - 15.0).exp2()
     };
     room.run(4, 2);
-    let measured = room.d.memory(RESULTS + 0x8000, 14 * 3);
-    let want = 2.0 * 0.8 * 3.0 * 3.544_907_7;
-    for at in [0, 14] {
+    let measured = room.d.memory(RESULTS + 0x8000, 14 * 4);
+    let want = 2.0 * 0.8 * 3.0 * 3.544_907_7 / 8.0;
+    for at in [14, 28] {
         assert!((half(measured[at]) / want - 1.0).abs() < 0.01 && (half(measured[at] >> 16) / want - 0.5).abs() < 0.01, "{:x?}", &measured[at..at + 2]);
     }
-    assert_eq!(measured[28..], [0; 14], "a third nobody measured");
+    assert_eq!((&measured[..14], &measured[42..]), (&[0; 14][..], &[0; 14][..]), "places the view does not show");
+    assert!([14, 28].iter().all(|at| measured[at + 1] >> 16 == 0 && measured[at + 2..at + 14] == [0; 12]), "{measured:x?}");
 
     // Half of the light around in the air, and more light with another share.
     choose(Wanted { share: 0.4, air: 0.5, ..USUAL });
@@ -311,5 +330,16 @@ fn what_rays_would_find_is_estimated() {
     choose(Wanted { mirror: 0.0, share: 0.1, ..USUAL });
     assert!(mirrored(&mut room, 28).iter().all(|p| near(*p, 0x8000_0000)));
     choose(USUAL);
+    room.d.quiet();
+    drop(room);
+
+    // The same light where the program has no register for the depth, but takes it by its number.
+    let Some(mut room) = Room::new(true) else { return };
+    for _ in 0..3 {
+        (0..2).for_each(|p| room.run(p, 0));
+        room.d.r.frame();
+    }
+    let by_number = unpacked(room.shows(KEPT).0);
+    assert!(by_number.iter().zip(light).all(|(a, b)| (a - b).abs() < 0.02), "{by_number:?} for {light:?}: {}", room.d.r.line());
     room.d.quiet();
 }

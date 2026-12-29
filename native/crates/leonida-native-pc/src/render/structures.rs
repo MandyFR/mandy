@@ -2,12 +2,31 @@
 use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
 use super::super::records;
 use super::*;
+use crate::system::pieces;
 
-/// Room for builds to work in, at first. A build that needs more gets it.
+/// Room for builds to work in, at first: each context that records has some. A build that needs more gets it, and builds that do not fit beside each other run
+/// one after the other.
 const BENCH: u64 = 32 << 20;
+/// The same on a card with little memory ([`super::super::card::small`]): there are eight of them, and what is left over is of use to nobody else.
+const BENCH_SMALL: u64 = 8 << 20;
+/// `LEONIDA_NATIVE_BUILDS_ROOM_MB`: so many MiB on every card.
+fn bench_bytes() -> u64 {
+    static SAID: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let said = *SAID.get_or_init(|| std::env::var("LEONIDA_NATIVE_BUILDS_ROOM_MB").ok().and_then(|v| v.trim().parse().ok()).filter(|mib| (1..=256).contains(mib)));
+    begins_with(said, super::super::card::small())
+}
+fn begins_with(said: Option<u64>, small: bool) -> u64 {
+    said.map_or(if small { BENCH_SMALL } else { BENCH }, |mib| mib.next_power_of_two() << 20)
+}
 /// Threads of a group of our programs, and what one thread of the unpacking of triangles does.
 const THREADS: u32 = 64;
 const TRIANGLES_A_THREAD: u32 = 2;
+
+/// `LEONIDA_NATIVE_RAY_INPUTS_ANEW=0`: a structure's input that no buffer is announced for is not copied where another copy lies in the same 64 KiB.
+fn inputs_anew() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::super::stays_on("LEONIDA_NATIVE_RAY_INPUTS_ANEW"))
+}
 
 /// Memory of the card's for what lies between the engine's data and a structure: unpacked triangles and corners, the builder's own notes, and
 /// the sizes structures can be made smaller to. What one build wrote there is of no use to the next.
@@ -114,6 +133,7 @@ impl Recorder {
             self.mark(clock::STRUCTURES, || "structures for rays".into());
             self.tracker.memory();
             self.tracker.emit(&list);
+            let mut empty = Vec::new();
             for (&from, &to) in from.iter().zip(to) {
                 let (Some((_, Some(source))), Some((room, _))) = (r.rays.at(from), r.rays.at(to)) else {
                     r.why("a structure to be made smaller that was never built, or has no memory of ours");
@@ -121,7 +141,7 @@ impl Recorder {
                 };
                 if source.flags & ALLOW_COMPACTION == 0 || source.small {
                     r.why("a structure to be made smaller that was not built for it");
-                    self.structures(&[Job { of: Inputs::of_nothing(), to, again: false, size_to: 0, of_file: false }]);
+                    empty.push(to);
                     continue;
                 }
                 debug_assert!(room != 0);
@@ -132,6 +152,10 @@ impl Recorder {
             rays::barrier(&list);
             self.tracker.memory();
             self.worked = true;
+            // (Behind all of the above: work of its own may end this list for the next, where long ones are cut.)
+            for to in empty {
+                self.structures(&[Job { of: Inputs::of_nothing(), to, again: false, size_to: 0, of_file: false }]);
+            }
         }
     }
 
@@ -161,6 +185,30 @@ impl Recorder {
         }
     }
 
+    /// Whether a program of `plan` would trace a structure that is named but not built. (Where none is named it gets the empty one, or on RDNA 2 waits
+    /// as well.)
+    ///
+    /// # Safety
+    /// As [`Recorder::begin`].
+    pub(super) unsafe fn traces_unbuilt(&mut self, n: usize, roots: &Roots, plan: &Plan) -> bool {
+        let r = self.shared();
+        for v in plan.stages.iter().flat_map(|s| &s.structures) {
+            // SAFETY: the caller's.
+            let Some(at) = roots.table_at(v.slot).and_then(|i| unsafe { self.structure_named(n, i, v.entry) }) else {
+                if r.rays.unnamed() {
+                    r.why_of("work left out: no structure for rays is named for it", || format!("slot {} entry {}", v.slot, v.entry));
+                    return true;
+                }
+                continue;
+            };
+            if r.rays.at(at).is_none_or(|(_, built)| built.is_none()) {
+                r.why_of("work left out: its structure for rays is not built yet", || format!("{at:#x}"));
+                return true;
+            }
+        }
+        false
+    }
+
     /// The address in the record there, whether something is built at it or not.
     ///
     /// # Safety
@@ -180,12 +228,17 @@ impl Recorder {
             if jobs.is_empty() || !self.shared().rays.on() || !self.begin() {
                 return;
             }
+            crate::engine::order::builds();
             self.barriers();
             let r = self.shared();
             let mut batch = Batch::default();
             for job in jobs {
                 if let Err(why) = self.prepare(&mut batch, job) {
-                    r.why(&why);
+                    if r.rays.at(job.to).is_none() {
+                        r.why_of(&why, || format!("{}: {} of {}{}", r.rays.whereabouts(job.to), if job.of.kind == TOP { "instances" } else { "geometries" }, job.of.count, if job.again { ", again" } else { "" }));
+                    } else {
+                        r.why(&why);
+                    }
                     // Rays may come to it nevertheless: then there is nothing in it.
                     if let Some((room, None)) = r.rays.at(job.to)
                         && room >= r.rays.least
@@ -240,7 +293,17 @@ impl Recorder {
     fn on_card(&self, address: u64, len: u64) -> u64 {
         let space = &self.shared().space;
         let address = space.title_address(address);
-        self.reach("a ray structure's input", address, len);
+        let missing = !space.backed(address, len) || inputs_anew() && space.only_copied(address, len);
+        if address != 0 && missing && pieces::around(address as usize).is_none() {
+            // (Streamed memory, and its buffer is gone: see [`Space::copy_for_now`](super::super::space::Space::copy_for_now). It is copied for each
+            // build: that there is memory in the same 64 KiB says only that something of it was copied.)
+            if let Err(why) = space.copy_for_now(address, len) {
+                self.shared().why_of("a ray structure's input is gone", || why.clone());
+                return 0;
+            }
+        } else {
+            self.reach("a ray structure's input", address, len);
+        }
         space.va(address)
     }
 
@@ -424,12 +487,17 @@ impl Recorder {
         }
         if self.bench.as_ref().is_none_or(|b| bytes > b.bytes) {
             let r = self.shared();
-            let bytes = bytes.next_power_of_two().max(BENCH);
+            let bytes = bytes.next_power_of_two().max(bench_bytes());
             let buffer = rays::own_buffer(&r.device, bytes)?;
             // SAFETY: a plain query.
             let va = unsafe { buffer.GetGPUVirtualAddress() };
+            let counts = &r.rays.counts;
+            counts.bench_bytes.fetch_add(bytes, Relaxed);
             if let Some(old) = self.bench.replace(Bench { buffer, va, bytes, used: 0 }) {
+                counts.bench_bytes.fetch_sub(old.bytes, Relaxed);
                 r.rays.no_longer(old.buffer);
+            } else {
+                counts.benches.fetch_add(1, Relaxed);
             }
         }
         Ok(())
@@ -533,3 +601,14 @@ impl Recorder {
 
 /// (The least a packed buffer is, for a source that says nothing.)
 const _: () = assert!(PACKED_HEAD == 12 && NOWHERE == u32::MAX);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_small_card_gives_less_room_to_builds_unless_somebody_says_how_much() {
+        assert_eq!([begins_with(None, false), begins_with(None, true)], [BENCH, BENCH_SMALL]);
+        assert_eq!([begins_with(Some(12), false), begins_with(Some(32), true)], [16 << 20, 32 << 20]);
+    }
+}

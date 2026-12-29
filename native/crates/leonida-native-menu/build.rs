@@ -29,7 +29,7 @@ const SHARE: &[&str] = &[
 
 /// And for what suits a PC.
 const RECOMMEND: &[&str] = &[
-    "Family", "Tier", "impl Tier {", "family", "tier", "SERIES_X_FROM_MB", "Place", "Guard", "Line", "Advice", "impl Advice {", "Proposal", "carries_4k", "gtx_16", "RT_OFF_TO_MB", "heap_for",
+    "Family", "Tier", "impl Tier {", "family", "tier", "SERIES_X_FROM_MB", "Place", "impl Place {", "Guard", "Line", "Advice", "impl Advice {", "Proposal", "carries_4k", "gtx_16", "RT_OFF_TO_MB", "heap_for",
     "for_a_mac", "propose", "Compared", "impl Compared {", "compare", "changes", "same_value", "hardware_line",
 ];
 
@@ -89,7 +89,9 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let out = std::env::var_os("OUT_DIR").expect("cargo sets it");
     let write = |name: &str, text: String| std::fs::write(Path::new(&out).join(name), text).unwrap_or_else(|e| panic!("{name}: {e}"));
-    write("usual.rs", TAKEN.iter().map(|(file, names)| all_of(file, names)).collect());
+    // (The usual engine's start options go by another name here: `STARTS` is those and this engine's own, `src/usual.rs`.)
+    let usual: String = TAKEN.iter().map(|(file, names)| all_of(file, names)).collect();
+    write("usual.rs", usual.replacen("const STARTS:", "const USUAL_STARTS:", 1));
     write("share.rs", all_of("settings.rs", &["LAYER_KEYS"]) + &all_of("settings/share.rs", SHARE));
     write("recommend.rs", all_of("settings/recommend.rs", RECOMMEND));
 }

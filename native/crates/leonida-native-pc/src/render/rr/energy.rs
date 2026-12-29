@@ -5,6 +5,8 @@
 //! brighter where something bright is mirrored in part. So right behind the resolve each point's own sample is scaled by its weight among its
 //! neighbours (`shaders/rr_energy.hlsl`); the mean is the engine's then, and each point still has a sample of its own.
 //!
+//! A sample that is endlessly bright counts as the brightest there is ([`endless`]), one that is no number as black.
+//!
 //! A point without a ray of this picture keeps what the engine wrote. From an earlier port's `dlss/rr/energy.rs` (GPL-3.0-or-later).
 use super::super::rays;
 use super::super::records::Says;
@@ -28,7 +30,15 @@ const WHOSE: u32 = 17;
 const PLAIN: u32 = 0x1688;
 
 const PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rr_energy.dxil"));
-pub(super) const WORDS: usize = 7;
+pub(super) const WORDS: usize = 8;
+/// The most the engine's picture of mirrored light holds (9, 9, 9 and 5 bits).
+pub(super) const BRIGHTEST: f32 = 65408.0;
+
+/// What a sample without end becomes. `LEONIDA_NATIVE_RR_ENDLESS=0`: black, as it was. (Origin: NOTICE.md.)
+fn endless() -> f32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("LEONIDA_NATIVE_RR_ENDLESS").map_or(true, |v| v.trim() != "0")) { BRIGHTEST } else { 0.0 }
+}
 
 /// Whose the rays are, as told last, and in which frame.
 static RAYS: Mutex<Option<(u64, Weak<Tex>)>> = Mutex::new(None);
@@ -47,6 +57,7 @@ pub(super) struct Lit<'a> {
 
 /// Records it; all textures are at home, before and after.
 pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, l: &Lit) -> Result<(), String> {
+    clock::part("how bright mirrored light is");
     let mut pass = held(&PASS);
     if pass.is_none() {
         *pass = Some(Pass::with_buffers(device, PROGRAM, WORDS as u32, 4, 1, [1, 0])?);
@@ -135,7 +146,7 @@ impl Recorder {
                 *word = (at + 4 <= u64::from(bytes)).then(|| number(frame + at)).flatten().ok_or_else(|| missing("the frame's constants are"))?;
             }
             let (format, mapping) = shown.map_or((0, PLAIN), |d| (d[0], d[2]));
-            words[3] = mapping;
+            (words[3], words[7]) = (mapping, endless().to_bits());
             // By what light is scaled: the card may have written it, so it is read there if memory of the card's shows it.
             let (scales, _) = self.bytes_said(pipe, 0, SCALES).filter(|(_, bytes)| *bytes >= 8).ok_or_else(|| missing("by what light is scaled is"))?;
             let at = if scales % 4 == 0 && r.space.backed(scales, 8) { r.space.va(scales) } else { 0 };

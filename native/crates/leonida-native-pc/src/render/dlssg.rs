@@ -35,7 +35,7 @@ pub(super) fn able(can: Map) -> Result<u32, String> {
         let without = arch() == Arch::AmpereTuring;
         return Err(none(without, number(c"FrameGeneration.FeatureInitResult")));
     }
-    Ok(can.get(slot::GET_U32, c"DLSSG.MultiFrameCountMax").unwrap_or(1).clamp(1, MOST))
+    Ok(super::unlocker::most(can.get(slot::GET_U32, c"DLSSG.MultiFrameCountMax").unwrap_or(1)).clamp(1, MOST))
 }
 
 /// `without`: the card is of a series NVIDIA makes it for only from the next one on. (The driver says the same of that as of a file that is missing,

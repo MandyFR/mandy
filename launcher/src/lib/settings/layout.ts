@@ -314,7 +314,7 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         hint: 'settings.paths.skipIntro.hint',
       }),
       row('trainer', setting('trainer'), 'switch'),
-      // The add-on of the Ultimate Edition, for those who own it: nothing offline can tell, so it is theirs to say.
+      // The Ultimate Edition and the Vintage Vice City Pack, for those who own them: nothing offline can tell, so it is theirs to say.
       row('ultimate_edition', setting('ultimate_edition'), 'switch'),
     ]),
     section('driver', 'settings.paths.section.driver', [
@@ -514,6 +514,7 @@ export const NOT_LISTED: ReadonlySet<string> = new Set([
   'neural_scale',
   'neural_local_tone',
   'neural_auto_mask',
+  'neural_keep_lights',
   'picture_preset',
 ])
 

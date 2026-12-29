@@ -239,10 +239,15 @@ pub fn run(
     crate::reset_pass::install(&hash, image.base());
     crate::first_move::install(&hash, image.base());
     crate::broken_halves::install(&hash, image.base());
+    crate::missing_part::install(&hash, image.base());
     crate::script_end::install(&hash, image.base());
+    crate::script_rate::install(&hash, image.base());
     crate::record_sets::install(&hash, image.base());
     crate::water_order::install(&hash, image.base());
     crate::occlusion_stats::install(&hash, image.base());
+    // After it: the functions it times stay the title's.
+    // SAFETY: the image is mapped there and none of its code runs yet.
+    unsafe { crate::sooner::install(image.base()) };
     crate::weather::install(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());

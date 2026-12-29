@@ -8,13 +8,14 @@
 //! the latest when lists are submitted.
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
+use super::mirror::Mirror;
 use crate::d3d::err;
 
 /// The bytes wait for their copy in pieces of memory of this size.
@@ -108,6 +109,8 @@ pub(super) struct Carrier {
     fence: ID3D12Fence,
     books: Mutex<Books>,
     some: Condvar,
+    /// The frames' data, where the card has its like of them: each part of it.
+    mirrors: OnceLock<Vec<Mirror>>,
     /// (One batch after the other, and the fence's values go up. Taken before the books.)
     under: Mutex<Under>,
     /// As [`Under::value`], for who has no lock.
@@ -117,6 +120,9 @@ pub(super) struct Carrier {
     over: AtomicU64,
     waits: AtomicU64,
     held_up: AtomicU64,
+    /// Of the frames' data.
+    stretches: AtomicU64,
+    their_bytes: AtomicU64,
 }
 
 impl Carrier {
@@ -133,6 +139,7 @@ impl Carrier {
             fence,
             books: Mutex::default(),
             some: Condvar::new(),
+            mirrors: OnceLock::new(),
             under: Mutex::default(),
             told: AtomicU64::new(0),
             pieces: AtomicU64::new(0),
@@ -140,7 +147,14 @@ impl Carrier {
             over: AtomicU64::new(0),
             waits: AtomicU64::new(0),
             held_up: AtomicU64::new(0),
+            stretches: AtomicU64::new(0),
+            their_bytes: AtomicU64::new(0),
         })
+    }
+
+    /// What is marked there goes along from now on. (Once.)
+    pub(super) fn mirrors(&self, mirrors: Vec<Mirror>) {
+        let _ = self.mirrors.set(mirrors);
     }
 
     fn books(&self) -> MutexGuard<'_, Books> {
@@ -260,9 +274,11 @@ impl Carrier {
     /// Gives the queue what was written so far. `mapped` lets it wait for the memory behind the card's addresses.
     pub(super) fn send(&self, mapped: impl FnOnce(&ID3D12CommandQueue) -> Result<(), String>) -> Result<(), String> {
         let mut u = self.under();
+        let mirrors = self.mirrors.get().map_or(&[][..], Vec::as_slice);
+        let frames: Vec<Vec<(u64, u64)>> = mirrors.iter().map(|m| m.marks.take()).collect();
         let batch = {
             let mut b = self.books();
-            if b.batch.pieces.is_empty() {
+            if b.batch.pieces.is_empty() && frames.iter().all(Vec::is_empty) {
                 return Ok(());
             }
             std::mem::take(&mut b.batch)
@@ -292,10 +308,16 @@ impl Carrier {
                 }
                 l.list.CopyBufferRegion(&p.to, p.at, &batch.chunks[p.chunk].buffer, p.from, p.len);
             }
+            // (No buffer of the engine's lies in the block of its frames: none of these lies over one of those.)
+            for (m, all) in mirrors.iter().zip(&frames) {
+                all.iter().for_each(|&(from, len)| l.list.CopyBufferRegion(&m.to, m.at + from, &m.from, from, len));
+            }
             l.list.Close().map_err(err("a list of copies"))?;
             self.queue.ExecuteCommandLists(&[Some(l.list.cast().map_err(err("a list of copies"))?)]);
         }
         self.signal(&mut u)?;
+        self.stretches.fetch_add(frames.iter().flatten().count() as u64, Relaxed);
+        self.their_bytes.fetch_add(frames.iter().flatten().map(|f| f.1).sum(), Relaxed);
         u.bytes += batch.bytes;
         let value = u.value;
         u.sent.push_back(Sent { value, bytes: batch.bytes, chunks: batch.chunks, list: l });
@@ -310,6 +332,15 @@ impl Carrier {
         Ok(())
     }
 
+    /// Waits for the copies that are on their way: they write into buffers that go.
+    pub(super) fn settle(&self) {
+        let n = self.told.load(Acquire);
+        if self.done() < n {
+            // SAFETY: our fence; without an event the call returns when it has come so far.
+            let _ = unsafe { self.fence.SetEventOnCompletion(n, Default::default()) };
+        }
+    }
+
     /// Lists sent to `queue` from now on find all that was written before.
     pub(super) fn before(&self, queue: &ID3D12CommandQueue, mapped: impl FnOnce(&ID3D12CommandQueue) -> Result<(), String>) -> Result<(), String> {
         self.send(mapped)?;
@@ -320,6 +351,21 @@ impl Carrier {
         self.waits.fetch_add(1, Relaxed);
         // SAFETY: a queue of the same device; the signal for the value is on ours already.
         unsafe { queue.Wait(&self.fence, n) }.map_err(err("a wait for copies"))
+    }
+
+    #[cfg(test)]
+    pub(super) fn queue(&self) -> &ID3D12CommandQueue {
+        &self.queue
+    }
+
+    /// Sends all that was written before. The number to ask [`Self::is_there`] for.
+    pub(super) fn sent(&self, mapped: impl FnOnce(&ID3D12CommandQueue) -> Result<(), String>) -> Result<u64, String> {
+        self.send(mapped)?;
+        Ok(self.told.load(Acquire))
+    }
+
+    pub(super) fn is_there(&self, n: u64) -> bool {
+        self.done() >= n
     }
 
     /// The engine's processor says a word that a queue may wait for: `word` gets `value` when all that was written before is there. `Ok(false)`: it is
@@ -366,7 +412,9 @@ impl Carrier {
             n(&self.over),
             n(&self.waits),
             n(&self.held_up)
-        )
+        ) + &self.mirrors.get().map_or(String::new(), |_| {
+            format!("; the frames' data to the card's own memory: {} MiB in {} stretches", n(&self.their_bytes) >> 20, n(&self.stretches))
+        })
     }
 }
 

@@ -1,5 +1,5 @@
-//! Two more places where nothing is behind an address and the game would end (build 1.0.2.1). On by default;
-//! `LEONIDA_NATIVE_SCRIPT_NULL=0` leaves both crashes, as it does those of [`crate::script_null`].
+//! Three more places where nothing is behind an address and the game would end (build b99f876b). On by default;
+//! `LEONIDA_NATIVE_SCRIPT_NULL=0` leaves the crashes, as it does those of [`crate::script_null`].
 //!
 //! 1. A handle let go (`+0x3de5030`). A clean-up function of script 0x6c653e50 does, for each of two handles,
 //!    `d = this.data; if (!Equals(d.handle, 0)) { d.handle = 0; release(ref d.handle) }`. When it runs without its
@@ -8,6 +8,11 @@
 //!    mission can be finished is not known.
 //! 2. A search among entities (`+0x4aad563`). The look for a model gave nothing and the search reads through it. It
 //!    leaves by its own "no match" end, as its other filters do.
+//! 3. A look into the table of the kinds of weather (`+0x3eaf1f3`, and three more like it, [`ROWS_AT`]). A script's command
+//!    gives a kind of weather by its name's hash, the program looks up its row, and reads it without asking whether there is
+//!    one: for a kind the table does not have the look-up says 0xffffffff, and the read ends the game. A player's did two
+//!    seconds after a hurricane was asked for in the menu. The command has written "nothing" for its answer by then, and has
+//!    a way out for a row that holds nothing: it goes that way.
 //!
 //! Each fault is compared with the program's code, the registers its instructions leave and the script's thread.
 //! Anything else, and a place that comes again and again without the game getting on, goes to the crash report.
@@ -67,20 +72,35 @@ const NO_MATCH: [u8; 21] = [
     0x41, 0x5f, 0xc3,
 ];
 
+/// Where the four commands read the row: each gives another word of what the row names.
+const ROWS_AT: [usize; 4] = [0x3eaf1f3, 0x3eaf233, 0x3eaf272, 0x3eaf2b3];
+/// What stands around each read: `imul rax,rax,0x38`, `mov rax,[rcx+rax+0x30]` (the fault), `test rax,rax`, `je`. The way
+/// out is as far as the command's last two instructions are long, which is in the byte behind.
+const ROW: [u8; 13] = [0x48, 0x6b, 0xc0, 0x38, 0x48, 0x8b, 0x44, 0x01, 0x30, 0x48, 0x85, 0xc0, 0x74];
+const ROW_BEFORE: usize = 4;
+/// Ahead of that, with the answer already written: `mov qword [rsi],0`, or `mov dword [rsi],0` in the third.
+const ANSWERED: [&[u8]; 4] = [LONG, LONG, &[0xc7, 0x06, 0, 0, 0, 0], LONG];
+const LONG: &[u8] = &[0x48, 0xc7, 0x06, 0, 0, 0, 0];
+/// Bytes of the instruction that reads the row.
+const ROW_READ: usize = 5;
+/// `rax` where the look-up found no row.
+const NO_ROW: u64 = 0xffff_ffff * 0x38;
+
 /// Where the program is mapped, or 0 if it is another one or the guard is off.
 static GUARDED_BASE: AtomicUsize = AtomicUsize::new(0);
 
-/// How often each was answered: the first handle, the second, a search; and the repeats given up on.
-static COUNTS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+/// How often each was answered: the first handle, the second, a search; the repeats given up on; and a row.
+static COUNTS: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
 const SEARCHES: usize = 2;
 const GIVEN_UP: usize = 3;
+const ROWS: usize = 4;
 /// The log names so many of each.
 const TOLD: u32 = 8;
 
-/// Has both answered in the program mapped at `base`, if its code is the known one; whether it does. Call
+/// Has all three answered in the program mapped at `base`, if its code is the known one; whether it does. Call
 /// before any of its code runs.
 pub fn guard_scripts(base: usize) -> bool {
-    let on = !crate::script_null::turned_off() && base != 0 && load_code(base) && search_code(base);
+    let on = !crate::script_null::turned_off() && base != 0 && load_code(base) && search_code(base) && row_code(base);
     GUARDED_BASE.store(if on { base } else { 0 }, Relaxed);
     on
 }
@@ -91,6 +111,17 @@ fn load_code(base: usize) -> bool {
 
 fn search_code(base: usize) -> bool {
     has(base, SEARCH_RVA, SEARCH) && has(base, NO_MATCH_RVA, NO_MATCH)
+}
+
+fn row_code(base: usize) -> bool {
+    (0..ROWS_AT.len()).all(|n| row_code_of(base, n))
+}
+
+/// Of the `n`th of [`ROWS_AT`].
+fn row_code_of(base: usize, n: usize) -> bool {
+    let start = ROWS_AT[n] - ROW_BEFORE;
+    let answered = ANSWERED[n];
+    has(base, start, ROW) && answered.iter().enumerate().all(|(i, byte)| has(base, start - answered.len() + i, [*byte]))
 }
 
 /// Whether the image has `code` at `rva` now.
@@ -120,6 +151,7 @@ pub(crate) fn recover(fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
         match kind {
             GIVEN_UP => tracing::warn!("a script or a search without its data comes again and again: left to crash"),
             SEARCHES => tracing::warn!("a search among entities met one without a model, answered \"no match\" ({times} times; LEONIDA_NATIVE_SCRIPT_NULL)"),
+            ROWS => tracing::warn!("a script asked about a kind of weather the game does not have, answered \"nothing\" ({times} times; LEONIDA_NATIVE_SCRIPT_NULL)"),
             _ => tracing::warn!("script {RELEASE_PROGRAM:#010x}: let go of handle {kind} of an object that is gone, skipped ({times} times; LEONIDA_NATIVE_SCRIPT_NULL)"),
         }
     }
@@ -162,6 +194,15 @@ fn recover_for(
         }
         ctx.Rip = (base + NO_MATCH_RVA) as u64;
         Some(SEARCHES)
+    } else if let Some(n) = ROWS_AT.iter().position(|&at| at == rva) {
+        // (The command is over after it: nothing here can come again without the script getting on.)
+        let sound = ctx.Rax == NO_ROW && ctx.Rcx.wrapping_add(NO_ROW + 0x30) as usize == address && row_code_of(base, n);
+        if !sound {
+            return None;
+        }
+        ctx.Rax = 0;
+        ctx.Rip += ROW_READ as u64;
+        Some(ROWS)
     } else {
         None
     }
@@ -274,6 +315,10 @@ mod tests {
         image[BRANCH_RVA..][..BRANCH.len()].copy_from_slice(&BRANCH);
         image[SEARCH_RVA..][..SEARCH.len()].copy_from_slice(&SEARCH);
         image[NO_MATCH_RVA..][..NO_MATCH.len()].copy_from_slice(&NO_MATCH);
+        for (at, answered) in ROWS_AT.iter().zip(ANSWERED) {
+            image[at - ROW_BEFORE..][..ROW.len()].copy_from_slice(&ROW);
+            image[at - ROW_BEFORE - answered.len()..][..answered.len()].copy_from_slice(answered);
+        }
         image
     }
 
@@ -513,6 +558,39 @@ mod tests {
         }
     }
 
+    /// A number the table does not have is answered as a row that holds nothing is; a row that is there, or another table
+    /// than the one in the register, is a fault of another kind.
+    #[test]
+    fn a_look_up_without_a_row_goes_the_way_of_an_empty_one() {
+        const TABLE: u64 = 0x1_4000_0000;
+        let mut image = image();
+        let base = image.as_ptr() as usize;
+        let run = |at: usize, change: fn(&mut EXCEPTION_RECORD, &mut CONTEXT)| {
+            let (mut record, mut ctx) = fault(base + at, (TABLE + NO_ROW + 0x30) as usize);
+            (ctx.Rcx, ctx.Rax) = (TABLE, NO_ROW);
+            change(&mut record, &mut ctx);
+            let before = (ctx.Rip, ctx.Rax);
+            let answered = recover_for(base, &record, &mut ctx, Instant::now);
+            assert_eq!((ctx.Rip, ctx.Rax) != before, answered.is_some());
+            answered.map(|kind| (kind, ctx.Rip as usize - base, ctx.Rax))
+        };
+        for at in ROWS_AT {
+            // On at `test rax,rax`, with nothing in it.
+            assert_eq!(run(at, |_, _| ()), Some((ROWS, at + ROW_READ, 0)));
+            assert_eq!(image[at + ROW_READ..][..3], [0x48, 0x85, 0xc0]);
+            assert_eq!(run(at, |_, c| c.Rax = 0x38), None);
+            assert_eq!(run(at, |_, c| c.Rcx = 0), None);
+            assert_eq!(run(at, |r, _| r.ExceptionInformation[0] = 1), None);
+            // (The byte of the read itself, and one of the answer written ahead of it.)
+            for byte in [at, at - ROW_BEFORE - 5] {
+                image[byte] ^= 1;
+                assert_eq!(run(at, |_, _| ()), None, "{byte:#x}");
+                image[byte] ^= 1;
+            }
+        }
+        assert_eq!(run(ROWS_AT[0] + 1, |_, _| ()), None);
+    }
+
     #[test]
     fn arms_only_for_the_known_code() {
         let mut image = image();
@@ -520,7 +598,7 @@ mod tests {
         let frame = [0usize; 16];
         let (record, ctx) = searching(base, &frame);
         assert!(!guard_scripts(0));
-        for at in [LOAD_START, BRANCH_RVA, SEARCH_RVA, NO_MATCH_RVA] {
+        for at in [LOAD_START, BRANCH_RVA, SEARCH_RVA, NO_MATCH_RVA, ROWS_AT[0], ROWS_AT[1], ROWS_AT[2], ROWS_AT[3]] {
             image[at] ^= 1;
             std::hint::black_box(&mut image);
             assert!(!guard_scripts(base), "{at:#x}");

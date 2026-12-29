@@ -35,6 +35,13 @@ fn length(asked: Duration, cap: Option<u32>) -> Duration {
     cap.filter(|&c| c > 0).map_or(asked, |c| Duration::from_secs(1) / c)
 }
 
+/// How long a frame is by our clock now, in nanoseconds.
+static EVERY: AtomicU64 = AtomicU64::new(SIXTIETH.as_nanos() as u64);
+
+pub(super) fn every() -> Duration {
+    Duration::from_nanos(EVERY.load(Relaxed))
+}
+
 struct Clock {
     asked: Duration,
     /// The length of a frame now, since when, and the tick that was then.
@@ -48,6 +55,7 @@ struct Clock {
 impl Clock {
     /// Frames are `every` long from `now` on.
     fn set(&mut self, every: Duration, now: Instant) {
+        EVERY.store(every.as_nanos() as u64, Relaxed);
         // (Ticks only count up.)
         let first = self.last.into_iter().max().unwrap_or(0);
         (self.every, self.since, self.first) = (every, now, first);

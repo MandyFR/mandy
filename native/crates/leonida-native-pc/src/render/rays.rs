@@ -13,15 +13,17 @@
 //! * A program that hit something reads the triangle's corners out of the console's structure. They are kept in a pool beside ours.
 use std::collections::HashMap;
 use std::hash::Hasher;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+use windows::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
 use windows::core::{Interface, w};
 
-use super::card::Radeon;
+use super::card::{Intel, Radeon};
 use super::fast::Sum;
 use super::field::{ALIGN, Field};
 use super::mapper::Mapper;
@@ -86,6 +88,14 @@ fn as_asked() -> bool {
     })
 }
 
+/// `LEONIDA_RT_FAST_UPDATES`, the classic renderer's switch: whether structures of geometry that are brought up to date later are built to be built
+/// fast, not to be traced fast as the engine asks. By itself on Intel's cards but those of the first kind: an Arc B580 is reported to have stopped
+/// updating one made to be traced fast. What rays hit is the same.
+fn fast_updates() -> bool {
+    static ASKED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    super::card::for_intel(ASKED.get_or_init(|| std::env::var("LEONIDA_RT_FAST_UPDATES").ok()).as_deref(), Intel::careful)
+}
+
 impl Inputs {
     /// A structure rays go through without hitting anything.
     pub(super) fn of_nothing() -> Inputs {
@@ -98,9 +108,12 @@ impl Inputs {
     }
 
     /// The flags for the card's builder. Rays go through the structures of instances many times a frame, and they are small: they are built to
-    /// be traced fast, not to be built fast.
+    /// be traced fast, not to be built fast. (The first build and each update ask here, so they agree, as D3D12 wants it.)
     pub(super) fn wanted(&self) -> u32 {
         let flags = self.flags & KNOWN & !PERFORM_UPDATE;
+        if self.kind != TOP && flags & ALLOW_UPDATE != 0 && flags & FAST_TRACE != 0 && fast_updates() {
+            return flags & !FAST_TRACE | FAST_BUILD;
+        }
         if self.kind == TOP && flags & FAST_BUILD != 0 && !as_asked() { flags & !FAST_BUILD | FAST_TRACE } else { flags }
     }
 
@@ -299,19 +312,67 @@ pub(crate) struct Counts {
     pub(super) made_small: AtomicU64,
     pub(super) unpacked: AtomicU64,
     pub(super) triangles: AtomicU64,
+    /// The buffers builds work in, one of each recorder that has built, and their bytes. They stay.
+    pub(super) benches: AtomicU64,
+    pub(super) bench_bytes: AtomicU64,
     /// Sizes the engine asked for; memory it took and gave back; what there was none for.
     asked: AtomicU64,
     taken: AtomicU64,
     given_back: AtomicU64,
     refused: AtomicU64,
+    /// The most materials of what rays may hit in a frame, the most new structures of files, and frames with as many of those as may be.
+    materials: AtomicU64,
+    files_new: AtomicU64,
+    files_full: AtomicU64,
+    /// The most bytes the engine counted in a frame for its own structures, and how many it allows.
+    counted: AtomicU64,
+    allowed: AtomicU64,
     /// Programs that were given one that has memory, but was never built: they get the one with nothing in it.
     pub(super) early: AtomicU64,
+}
+
+/// Batches that wait behind the one being freed, at the most.
+const DROPS_WAITING: usize = 4;
+
+/// Frees what no list uses any more on a thread of its own: Windows can take long to take a big buffer's memory back, and here a frame ends.
+struct Drops<T>(Option<(SyncSender<Vec<T>>, std::thread::JoinHandle<()>)>);
+
+impl<T: Send + 'static> Drops<T> {
+    /// `beside`: there is such a thread (`LEONIDA_NATIVE_RAYS_DROP=0`: none, and all is freed where it is handed over).
+    fn new(beside: bool) -> Self {
+        if !beside {
+            return Drops(None);
+        }
+        let (send, receive) = sync_channel::<Vec<T>>(DROPS_WAITING);
+        let worker = std::thread::Builder::new().name("pc-rays-drop".into()).spawn(move || receive.into_iter().for_each(drop));
+        Drops(worker.inspect_err(|why| tracing::warn!("PC renderer: buffers of builds are not freed in the background: {why}")).ok().map(|worker| (send, worker)))
+    }
+
+    /// Never waits, and never keeps more than the queue has room for: what does not fit is freed here.
+    fn release(&self, batch: Vec<T>) {
+        if let Some((send, _)) = &self.0 {
+            // (What comes back goes with the error.)
+            let _ = send.try_send(batch);
+        }
+    }
+}
+
+impl<T> Drop for Drops<T> {
+    /// Everything handed over is freed when this returns.
+    fn drop(&mut self) {
+        if let Some((send, worker)) = self.0.take() {
+            drop(send);
+            let _ = worker.join();
+        }
+    }
 }
 
 /// See the module.
 pub(crate) struct Rays {
     device: ID3D12Device5,
     structures: Field,
+    /// See [`apart`].
+    _numbers: Option<Numbers>,
     /// Where the triangles of a structure's geometry are kept, and for one of instances where each instance's are.
     pool: Field,
     /// For every [`ALIGN`] bytes of the structures' memory: where in the pool the triangles of the one that begins there are.
@@ -326,6 +387,8 @@ pub(crate) struct Rays {
     programs: [ID3D12PipelineState; 4],
     /// A structure with no instances, for programs whose own is not there.
     pub(super) nothing: u64,
+    /// Its memory, where it has some of its own ([`empty_apart`]).
+    _nothing: Option<ID3D12Resource>,
     /// The bytes a structure without geometry takes.
     pub(super) least: u64,
     /// The card can build structures at all.
@@ -336,8 +399,12 @@ pub(crate) struct Rays {
     not_again: u32,
     /// One of AMD's cards: see [`Self::may_be_updated`] and [`Self::at_once`].
     radeon: Option<Radeon>,
+    /// See [`Self::waits`] and [`Self::unnamed`].
+    waits: AtomicBool,
+    unnamed: bool,
     frame: AtomicU64,
     old: Mutex<Vec<(u64, ID3D12Resource)>>,
+    drops: Drops<ID3D12Resource>,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
     past: Mutex<Vec<(u64, &'static str, u64, u64)>>,
     pub(super) counts: Counts,
@@ -451,25 +518,29 @@ impl Rays {
         };
         let on = tier >= D3D12_RAYTRACING_TIER_1_1.0 && super::light::rays();
         // (D3DMetal, on a Mac, dies of a structure of triangles that is built in a buffer of addresses only.)
-        let structures = Field::new(device, mapper, SPAN, builds, on && crate::panels::on_mac())?;
+        let (structures, numbers) = apart(|| Field::new(device, mapper, SPAN, builds, on && crate::panels::on_mac()))?;
         let pool = Field::new(device, mapper, POOL, false, false)?;
         let places = Mapped::new(device, SPAN / ALIGN * 4)?;
         // SAFETY: the whole mapping, which is ours.
         unsafe { std::ptr::write_bytes(places.cpu as *mut u8, 0xff, places.bytes as usize) };
         let least = if builds { ask(&own, &inputs(BOTTOM, FAST_TRACE, 0, 0, &[]))[0] } else { NOBODY };
         // (Without builds an address with memory behind it, which no program looks at.)
-        let nothing = if builds { empty(device, &own, &queue, &structures, mapper)? } else { structures.va + structures.take(NOBODY)? };
+        let (nothing, apart_from_all) = if builds { empty(device, &own, &queue, &structures, mapper, empty_apart())? } else { (structures.va + structures.take(NOBODY)?, None) };
         // (The first of the pool is nobody's and stays noughts: where a program is led there, no triangle is found.)
         pool.take(ALIGN)?;
         Ok(Rays {
             device: own,
             nothing,
+            _nothing: apart_from_all,
             least,
             on,
             builds,
             not_again: if of_nvidia(device) { ALLOW_COMPACTION } else { 0 },
             radeon,
+            waits: AtomicBool::new(asked("LEONIDA_NATIVE_RENDER_RAYS_WAIT", radeon.is_some() || super::card::intels())),
+            unnamed: asked("LEONIDA_NATIVE_RENDER_RAYS_UNNAMED", radeon == Some(Radeon::Rdna2)),
             structures,
+            _numbers: numbers,
             pool,
             places,
             taken: Mutex::default(),
@@ -479,6 +550,7 @@ impl Rays {
             programs,
             frame: AtomicU64::new(0),
             old: Mutex::default(),
+            drops: Drops::new(super::stays_on("LEONIDA_NATIVE_RAYS_DROP")),
             past: Mutex::default(),
             counts: Counts::default(),
         })
@@ -561,6 +633,19 @@ impl Rays {
                 return [0; 3];
             }
             self.sizes(&of, &of.geometries())
+        }
+    }
+
+    /// How much to take where the engine asks for `bytes`, or nothing: with ray tracing off a structure of geometry is as big as none ([`Rays::sizes_of`]).
+    ///
+    /// Whoever asks for a piece of the engine's stretch goes on without an address then. The heap for everything (`of_heap`) is asked by one function alone,
+    /// `+0x56ABF90`, and that one ends the game without one (a breakpoint, 0x80000003 at `+0x56ABFA5`). Its callers are the stretch, structures of instances,
+    /// which have a size either way, and the engine's own cubes and quads (`+0x5C0C3B0`), which have none. So those get the least there is. Nothing is built
+    /// in it, and it is given back as any other.
+    pub(crate) fn room_for(&self, bytes: u64, of_heap: bool) -> Option<u64> {
+        match bytes {
+            0 if !self.on => of_heap.then_some(self.least),
+            _ => Some(bytes),
         }
     }
 
@@ -687,6 +772,42 @@ impl Rays {
         self.taken().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
     }
 
+    /// Work that traces a structure nobody has built yet is left out until it is there. Else it is given [`Self::nothing`], which rays hit nothing
+    /// in: on Radeon cards some of the title's programs never come back from that, and the card is lost. Not where no structures are built at all.
+    /// (On AMD's and Intel's cards, as in the classic renderer, unless `LEONIDA_NATIVE_RENDER_RAYS_WAIT` says 1 or 0: an Arc was seen to stop there too as
+    /// the world is entered.)
+    pub(super) fn waits(&self) -> bool {
+        self.waits.load(Relaxed) && self.on()
+    }
+
+    /// Whether work whose table names no structure at all waits as well, where work waits, instead of tracing the empty one. (A precaution for cards of
+    /// RDNA 2, unless `LEONIDA_NATIVE_RENDER_RAYS_UNNAMED` says 1 or 0.)
+    pub(super) fn unnamed(&self) -> bool {
+        self.unnamed
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait(&self, waits: bool) {
+        self.waits.store(waits, Relaxed);
+    }
+
+    /// For people: what lies at an address where no structure's memory begins, and since when.
+    pub(super) fn whereabouts(&self, address: u64) -> String {
+        if !self.holds(address) {
+            return format!("{address:#x}, not among the structures");
+        }
+        let at = address - self.structures.va;
+        if let Some((from, len)) = self.taken().iter().map(|(from, t)| (*from, t.len)).find(|&(from, len)| (from..from + len).contains(&at)) {
+            return format!("{address:#x}, {} bytes into one of {len}", at - from);
+        }
+        let now = self.frame.load(Relaxed);
+        if let Some(&(since, from, _)) = self.fading().iter().find(|&&(_, from, len)| (from..from + len).contains(&at)) {
+            return format!("{address:#x}, given back {} frames ago{}", now.saturating_sub(since), if from == at { "" } else { ", inside another" });
+        }
+        let dealt = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(from, len)| (from..from + len).contains(&at));
+        format!("{address:#x}, {}", if dealt { "in a stretch of the engine's, dealt out to nobody" } else { "given back long ago or never dealt out" })
+    }
+
     /// A structure is built at an address from here on. `beside`: the bytes that are kept beside it, `top`: it is one of instances, next time it
     /// may be some more of them. Where they go (the same place as before if it serves), or [`NOWHERE`].
     pub(super) fn built(&self, address: u64, built: Built, beside: u64, top: bool) -> u32 {
@@ -706,9 +827,9 @@ impl Rays {
         }
         t.built = Some(built);
         let place = t.beside.map(|(place, _)| place as u32);
-        // (The list is asked for instances alone, and a structure of instances can be none. An old one may still name what lay here before, which a Mac's card
-        // gives up on: docs/macos.md. A PC's has always been told the place, and nobody has looked there what comes of it otherwise.)
-        self.places.put((at / ALIGN) as u32, if top && crate::panels::on_mac() { NOWHERE } else { place.unwrap_or(UNKEPT) });
+        // (The list of places says what an instance may name. One of instances is none of that: it may lie where a structure of geometry was that was given
+        // back and that some instance still names, and the card's builder must not see it there: docs/macos.md.)
+        self.places.put((at / ALIGN) as u32, if top { NOWHERE } else { place.unwrap_or(UNKEPT) });
         place.unwrap_or(NOWHERE)
     }
 
@@ -743,6 +864,16 @@ impl Rays {
         self.old.lock().unwrap_or_else(|e| e.into_inner()).push((self.frame.load(Relaxed), buffer));
     }
 
+    /// How full the engine's own lists for rays were in a frame ([`Counts`]).
+    pub(super) fn full(&self, materials: u64, files: [u64; 2], bytes: [u64; 2]) {
+        let c = &self.counts;
+        c.materials.fetch_max(materials, Relaxed);
+        c.files_new.fetch_max(files[0], Relaxed);
+        c.files_full.fetch_add(u64::from(files[0] != 0 && files[0] >= files[1]), Relaxed);
+        c.counted.fetch_max(bytes[0], Relaxed);
+        c.allowed.store(bytes[1], Relaxed);
+    }
+
     pub(super) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         // (Before the memory is anybody's again. Where something was built since, the entry is that one's.)
@@ -758,7 +889,11 @@ impl Rays {
         }
         self.structures.frame(now);
         self.pool.frame(now);
-        self.old.lock().unwrap_or_else(|e| e.into_inner()).retain(|(since, _)| since + super::field::FRAMES > now);
+        // (The lock goes at the end of the statement: whoever gives a buffer up while it records does not wait until others are freed.)
+        let done: Vec<_> = self.old.lock().unwrap_or_else(|e| e.into_inner()).extract_if(.., |(since, _)| *since + super::field::FRAMES <= now).map(|(_, buffer)| buffer).collect();
+        if !done.is_empty() {
+            self.drops.release(done);
+        }
     }
 
     /// The buffers programs look a hit's triangle up in, for files: what their names end in, and the bytes that are used.
@@ -794,7 +929,9 @@ impl Rays {
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
-             {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built",
+             {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built; at most in a frame since the last line: \
+             {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted; \
+             the builds work in {} buffers of {} MiB{}",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -814,8 +951,70 @@ impl Rays {
             n(&c.taken),
             n(&c.given_back),
             n(&c.refused),
-            n(&c.early)
+            n(&c.early),
+            c.materials.swap(0, Relaxed),
+            c.files_new.swap(0, Relaxed),
+            n(&c.files_full),
+            c.counted.swap(0, Relaxed) >> 20,
+            n(&c.allowed) >> 20,
+            n(&c.benches),
+            n(&c.bench_bytes) >> 20,
+            crate::engine::bvh_pool::corners_line(),
         )
+    }
+}
+
+/// What the variable `name` says, 1 or 0, else `usual`.
+fn asked(name: &str, usual: bool) -> bool {
+    said(std::env::var(name).ok().as_deref(), usual)
+}
+
+fn said(asked: Option<&str>, usual: bool) -> bool {
+    match asked.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => usual,
+    }
+}
+
+/// The engine's memory never begins at or above this (`system/memory.rs`).
+const ENGINES: u64 = 1 << 40;
+
+/// A range of the processor's addresses with nothing behind it, which Windows gives to nobody else.
+struct Numbers(usize);
+
+impl Numbers {
+    fn keep(at: u64, bytes: u64) -> Option<Numbers> {
+        // SAFETY: a reservation at a place of our choice. It fails where anything lies already.
+        let got = unsafe { VirtualAlloc(Some(at as *const _), bytes as usize, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        (got != 0).then_some(Numbers(got))
+    }
+}
+
+impl Drop for Numbers {
+    fn drop(&mut self) {
+        // SAFETY: our own reservation, with nothing committed in it.
+        let _ = unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+/// The structures' memory, at numbers the engine's own memory does not have.
+///
+/// The engine keeps both kinds of address in the same places: a structure of one of the game's files is named by where the file lies until there
+/// is one of ours ([`Rays::holds`] tells them apart). The card counts its addresses by itself, from low numbers on like Windows does, so without
+/// this a file can lie at the number of a structure. It then passes for one that is ours, gets no memory, and is never built.
+fn apart(mut make: impl FnMut() -> Result<Field, String>) -> Result<(Field, Option<Numbers>), String> {
+    // (Those that did not serve stay until there is one that does: the next would be made at the same place.)
+    let mut others = Vec::new();
+    loop {
+        let field = make()?;
+        let numbers = if field.va < ENGINES { Numbers::keep(field.va, SPAN) } else { None };
+        let (alone, tries) = (numbers.is_some() || field.va >= ENGINES, others.len());
+        if alone || tries == 7 {
+            tracing::info!("PC renderer: structures for rays lie at {:#x}, {tries} places were taken{}", field.va, if alone { "" } else { ", and so is this one" });
+            return Ok((field, numbers));
+        }
+        others.push(field);
     }
 }
 
@@ -831,11 +1030,34 @@ fn of_nvidia(device: &ID3D12Device) -> bool {
 /// What a structure takes on a card that builds none: the engine keeps memory for it, and nobody ever fills or reads it.
 const NOBODY: u64 = 1024;
 
-/// Builds a structure without instances, and waits for it: its address.
-fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue, structures: &Field, mapper: &Mapper) -> Result<u64, String> {
+/// `LEONIDA_RT_EMPTY_APART`, the classic renderer's switch: whether the structure with nothing in it has memory of its own, and not a piece of the
+/// field's. By itself on Intel's cards: one of the changes behind which an Arc B580 no longer stopped.
+fn empty_apart() -> bool {
+    static ASKED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    super::card::for_intel(ASKED.get_or_init(|| std::env::var("LEONIDA_RT_EMPTY_APART").ok()).as_deref(), Intel::any)
+}
+
+/// A buffer for one structure alone.
+fn structure_buffer(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Resource, String> {
+    let desc = super::space::buffer_desc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: a plain creation.
+    unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, None, &mut made) }
+        .map_err(err("a buffer for a structure"))?;
+    made.ok_or_else(|| "no buffer for a structure".to_owned())
+}
+
+/// Builds a structure without instances, and waits for it: its address, and its memory where that is its own (`apart`).
+fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue, structures: &Field, mapper: &Mapper, apart: bool) -> Result<(u64, Option<ID3D12Resource>), String> {
     let of = inputs(TOP, FAST_TRACE, 0, 0, &[]);
     let [bytes, notes, _] = ask(own, &of);
-    let at = structures.va + structures.take(bytes)?;
+    let memory = if apart { Some(structure_buffer(device, bytes)?) } else { None };
+    let at = match &memory {
+        // SAFETY: a live buffer.
+        Some(memory) => unsafe { memory.GetGPUVirtualAddress() },
+        None => structures.va + structures.take(bytes)?,
+    };
     let scratch = own_buffer(device, notes)?;
     // SAFETY: a list of our own with one build into memory of ours, run to its end before anything of it goes.
     unsafe {
@@ -848,6 +1070,9 @@ fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue,
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
         list.BuildRaytracingAccelerationStructure(&desc, None);
+        if apart {
+            barrier(&list);
+        }
         list.Close().map_err(err("the empty structure's list"))?;
         mapper.before(queue)?;
         queue.ExecuteCommandLists(&[Some(list.cast().map_err(err("a list"))?)]);
@@ -856,7 +1081,7 @@ fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue,
         fence.SetEventOnCompletion(1, Default::default()).map_err(err("a wait"))?;
         device.GetDeviceRemovedReason().map_err(err("the card, after an empty structure"))?;
     }
-    Ok(at)
+    Ok((at, memory))
 }
 
 #[cfg(test)]

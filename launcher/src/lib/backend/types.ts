@@ -5,7 +5,9 @@ export type CrashReason =
   | 'cpp_exception'
   | 'fail_fast'
   | 'internal_error'
+  | 'no_memory'
   | 'unsupported_gpu'
+  | 'old_processor'
   | 'not_responding'
   | 'other'
 export type PrepareState = 'prepared' | 'not_prepared' | 'new_driver' | 'unknown'
@@ -204,6 +206,10 @@ export interface NativeEngine {
   there: boolean
   /** The last update left them out: an antivirus, as a rule, did not let one be written. */
   leftOut?: boolean
+  /** It was here, and its program is not any more. */
+  gone?: boolean
+  /** A newer one is not in its place yet: Windows refused a file. */
+  held?: boolean
   /** The bytes it made in the cache folder. */
   made: number
   /** The folder with the copies of the saves it makes before it has them. */

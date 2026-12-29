@@ -104,6 +104,7 @@ static PASS: Mutex<Option<Pass>> = Mutex::new(None);
 
 /// Puts it into the guides, which programs write now; what is read of the engine's is at home.
 pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, sea: &Sea, view: &View, depth: Seen, guides: &Guides, render: [u32; 2]) -> Result<(), String> {
+    clock::part("guides of water");
     let mut pass = held(&PASS);
     if pass.is_none() {
         *pass = Some(Pass::new(device, PROGRAM, WORDS as u32, 5, 3)?);

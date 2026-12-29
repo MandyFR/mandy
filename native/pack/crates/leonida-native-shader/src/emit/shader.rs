@@ -267,6 +267,7 @@ pub const USER_POSTFX_STRIPS: u32 = 0x10f;
 /// view `t<n>` of [`TABLE_SPACE`] bits `2 * (15 - n)`, and `u<n>` there bits `2 * (15 - b - n)`
 /// with b [`super::Tables::unordered_shift_base`].
 pub const USER_RAW_SHIFTS: u32 = 0x110;
+pub const USER_FRAMES: u32 = 0x111;
 pub const GLASS_SMUDGE_SLOT_MASK: u32 = 0x00FF_FFFF;
 pub const GLASS_SMUDGE_FULL_BIT: u32 = 1 << 31;
 
@@ -329,6 +330,14 @@ static VIEW_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// The program that cuts out the projected decals. On RX 6000 cards its places in the heap are said to differ between the lanes
 /// ([`super::set_radeon`]); on later ones that brings the driver down.
 const DECALS_CUT: u64 = 0x3e28_ebd6_128b_d351;
+
+/// The same of the light around, the one program under way when an RX 6800 XT was lost the same way ([`super::light_apart`]).
+const LIGHT_AROUND: u64 = 0x3e7c_51f5_a390_d0f0;
+
+/// Whether the places in the heap of program `hash` differ between the lanes on this card, whatever its code says.
+fn places_differ(hash: u64) -> bool {
+    super::radeon() == Some(super::Radeon::Rdna2) && (hash == DECALS_CUT || hash == LIGHT_AROUND && super::light_apart())
+}
 
 /// See [`VIEW_LIMIT`]: `null_slot` is the last slot of the host's view heap, kept null.
 pub fn set_view_heap_limit(null_slot: u32) {
@@ -885,7 +894,7 @@ impl Shader {
     ) -> V {
         // (Asked before the index is one for all lanes: `set_radeon`.)
         let nonuniform = nonuniform
-            || !matches!(index, V::Const(_)) && super::radeon() == Some(super::Radeon::Rdna2) && super::by_hash::current_hash() == DECALS_CUT;
+            || !matches!(index, V::Const(_)) && places_differ(super::by_hash::current_hash());
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
@@ -980,6 +989,21 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
+    /// A mesh program that gains by it ([`super::mesh_lanes`]) as one of fewer threads that take several lanes each, for a host of 32-lane waves
+    /// (`bitcode/weave.rs`). Each wave of what is left holds whole waves of the program as it came.
+    fn weave_mesh(&mut self, passes: u32) {
+        let lanes = super::mesh_lanes();
+        let (Some(mesh), Some([threads, 1, 1])) = (self.mesh, self.threads) else { return };
+        let alone = mesh.topology == 2 && self.lds_dwords == 0 && self.lds.is_none() && self.wave_size.is_none_or(|w| w == 32);
+        let whole = lanes > 1 && threads % (32 * lanes) == 0 && super::lower::host_uses_wave32();
+        if whole && alone && self.m.weave(lanes as usize, threads).is_ok() {
+            self.threads = Some([threads / lanes, 1, 1]);
+            self.m.optimise_for(passes, false, false);
+            self.m.optimise_lean(u32::MAX, false);
+            self.m.join_nought_for_nothing();
+        }
+    }
+
     /// A mesh program of up to 128 threads and triangles as one of 32 threads, for a host of 32-lane waves, where it can be
     /// (`bitcode::opt::lean`, `lean_fold_mesh`).
     fn fold_mesh(&mut self) {
@@ -987,6 +1011,19 @@ impl Shader {
         let alone = mesh.topology == 2 && self.lds_dwords == 0 && self.lds.is_none() && self.wave_size.is_none_or(|w| w == 32);
         if super::lower::host_uses_wave32() && alone && self.m.lean_fold_mesh(threads / 32, self.t.i32) {
             self.threads = Some([32, 1, 1]);
+        }
+    }
+
+    /// Barycentrics nobody reads any more are not asked for: a card without them (Intel's Arc A series) refuses every program that names them.
+    /// (NVIDIA's and AMD's take such a program, and keep what their driver made of it: [`super::set_host_sparing_barycentrics`].)
+    fn forget_barycentrics(&mut self) {
+        let (read, at_corners) = self.m.inputs_read();
+        // (An element is called by its place, so only the last ones can go. The lowering puts its own there.)
+        while self.inputs.last().is_some_and(|e| e.kind == 28) && !read.iter().any(|&id| id as usize >= self.inputs.len() - 1) {
+            self.inputs.pop();
+        }
+        if !at_corners && !self.inputs.iter().any(|e| e.kind == 28) {
+            self.flags &= !flags::BARYCENTRICS;
         }
     }
 
@@ -1048,7 +1085,10 @@ impl Shader {
                 self.m.lean_wraps_as_max();
             }
             if super::lean() {
+                self.weave_mesh(passes);
                 self.fold_mesh();
+                #[cfg(test)]
+                super::bitcode::tell(&mut self);
             }
             // Nothing but its colours comes of the program, so the tests before it leave what tests after it would: said to the host for
             // every such program of the pack, as the ready pack does. (Coverage, depth, the two bounded depths, stencil.)
@@ -1062,6 +1102,9 @@ impl Shader {
             // (Last: the clean-up knows such a read for one of a value all lanes have, and takes it out.)
             if self.pixel && super::radeon().is_some() {
                 self.m.views_of_the_first_lane(VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed));
+            }
+            if super::lower::host_uses_wave64() && !wave32 {
+                self.m.look_at_both_ballot_words();
             }
             let used = self.m.usage();
             // (A skip is a wave operation the lowering knew nothing of.)
@@ -1079,6 +1122,9 @@ impl Shader {
                 if !used {
                     self.flags &= !flag;
                 }
+            }
+            if self.pixel && self.flags & flags::BARYCENTRICS != 0 && super::host_sparing_barycentrics() {
+                self.forget_barycentrics();
             }
         }
         let mut resources = None;
@@ -1530,7 +1576,9 @@ impl Shader {
             inputs: &self.inputs,
             outputs: &self.outputs,
             prims: &self.prims,
-            mesh: self.mesh.map(|m| (m, self.lds_dwords * 4)),
+            // The shared memory the module names: a program told of some that it never touches names none, and the validator holds the
+            // two against each other.
+            mesh: self.mesh.map(|m| (m, if self.lds.is_some() { self.lds_dwords * 4 } else { 0 })),
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.host_threads().unwrap_or_default(),
@@ -1670,6 +1718,34 @@ mod tests {
         assert_eq!(build_shader(true), build_shader(false));
     }
 
+    /// Barycentrics that are read stay asked for; those nobody reads do not, nor their mark in the container. What stands before them keeps its place.
+    #[test]
+    fn barycentrics_nobody_reads_are_not_asked_for() {
+        let shader = |reads: bool| {
+            let mut s = Shader::new(true);
+            let element = |name: &str, kind: u8, row| SigElement { name: name.into(), index: 0, kind, comp: 9, interp: 2, row, col: 0, cols: 3, usage: 1, half: false };
+            s.inputs = vec![element("TEXCOORD", 0, Some(0)), element("SV_Barycentrics", 28, None)];
+            s.flags |= flags::BARYCENTRICS;
+            let (entry, f32t) = (s.entry, s.t.f32);
+            let load = |s: &mut Shader, id: u32| {
+                let undef = s.m.undef(s.t.i32);
+                let args = [s.m.i32(id), s.m.i32(0), s.m.i8(0), undef];
+                s.op(entry, "loadInput.f32", Attr::ReadNone, f32t, 4, &args)
+            };
+            load(&mut s, 0);
+            if reads {
+                load(&mut s, 1);
+            }
+            s
+        };
+        let mut read = shader(true);
+        read.forget_barycentrics();
+        assert!(read.inputs.len() == 2 && read.flags & flags::BARYCENTRICS != 0);
+        let mut unread = shader(false);
+        unread.forget_barycentrics();
+        assert_eq!((unread.inputs.len(), unread.inputs[0].kind, unread.flags & flags::BARYCENTRICS), (1, 0, 0));
+    }
+
     #[test]
     fn sampler_handle_is_cached_in_entry_block() {
         let mut s = Shader::new(true);
@@ -1710,4 +1786,19 @@ pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
     let out = f();
     let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
     (out, all)
+}
+
+#[cfg(test)]
+#[test]
+fn two_programs_places_differ_between_lanes_on_rx_6000_cards() {
+    let on = |card, hash| {
+        super::TEST_RADEON.set(card);
+        let said = places_differ(hash);
+        super::TEST_RADEON.set(None);
+        said
+    };
+    assert!([DECALS_CUT, LIGHT_AROUND].iter().all(|&hash| on(Some(super::Radeon::Rdna2), hash)) && !on(Some(super::Radeon::Rdna2), 1));
+    for card in [None, Some(super::Radeon::Rdna3), Some(super::Radeon::Later)] {
+        assert!([DECALS_CUT, LIGHT_AROUND].iter().all(|&hash| !on(card, hash)), "{card:?}");
+    }
 }

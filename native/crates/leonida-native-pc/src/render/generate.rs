@@ -111,7 +111,11 @@ pub(crate) fn asks_intel() -> bool {
 
 /// What Intel's buffers take of the frame that is shown now.
 pub(crate) fn for_xefg() -> Option<crate::classic::dlssfg::XefgInputs> {
-    let Inputs { copies, said, view, .. } = take()?;
+    let taken = take();
+    if held_back(Generator::Xefg, taken.is_some()) {
+        return None;
+    }
+    let Inputs { copies, said, view, .. } = taken?;
     Some(crate::classic::dlssfg::XefgInputs {
         depth: copies.depth.clone(),
         vectors: copies.vectors.clone(),
@@ -281,6 +285,71 @@ fn allowed(count: u32, who: Generator, number: u32, answers: &[Result<u32, Strin
         (_, [Err(dlss), Err(fsr), Err(_), _]) if !(1..=XEFG).contains(&number) => Err(format!("DLSS: {dlss}; FSR: {fsr}")),
         (Err(why), _) => Err(format!("{who}: {why}")),
     }
+}
+
+// ---- When the world begins ----------------------------------------------------------------------------------------------------------------
+
+/// So many frames of the world are shown as they are before AMD's or Intel's library makes any, on a card of AMD's or Intel's.
+const HOLDS: u32 = 120;
+/// So many frames in a row that nothing was made as large as the screen for are a loading screen. (Those of the map and the pause menu do not count.)
+const LOADS: u32 = 30;
+
+/// `LEONIDA_FSR_FG_HOLD_FRAMES`: so many on any card, 0: none. Not set, [`HOLDS`] where the `maker`'s card asks for it.
+fn holds(asked: Option<&str>, maker: Option<u32>, wine: bool) -> u32 {
+    asked.and_then(|v| v.trim().parse().ok()).unwrap_or(if matches!(maker, Some(0x1002 | 0x8086)) && !wine { HOLDS } else { 0 })
+}
+
+/// How far the wait is.
+struct Hold {
+    /// Frames without inputs since the last one with them.
+    without: u32,
+    /// Frames with inputs that still go without generated pictures.
+    left: u32,
+}
+
+impl Hold {
+    /// A frame, with inputs or not, while the game stands still (`paused`) or not: whether none are made to it.
+    fn step(&mut self, inputs: bool, paused: bool, frames: u32) -> bool {
+        if !inputs {
+            self.without = self.without.saturating_add(u32::from(!paused));
+            if self.without > LOADS {
+                self.left = frames;
+            }
+            return false;
+        }
+        self.without = 0;
+        let held = self.left > 0;
+        self.left = self.left.saturating_sub(1);
+        held
+    }
+}
+
+/// Whether AMD's or Intel's library leaves this frame alone, for it is one of the world's first after the start or a loading screen: while its textures
+/// and structures are still made some cards stopped. Asked once a frame. From the usual engine's `dlssfg.rs`, `fsr_held` (docs/credits.md).
+pub(super) fn held_back(who: Generator, inputs: bool) -> bool {
+    if !matches!(who, Generator::Fsr | Generator::Xefg) {
+        return false;
+    }
+    static FRAMES: OnceLock<u32> = OnceLock::new();
+    let frames = *FRAMES.get_or_init(|| {
+        let asked = std::env::var("LEONIDA_FSR_FG_HOLD_FRAMES").ok();
+        let frames = holds(asked.as_deref(), super::figures::card_ids().map(|(maker, ..)| maker), crate::panels::on_wine());
+        if frames > 0 {
+            tracing::info!("frame generation: {who} makes none to the world's first {frames} frames, nor to those after a loading screen (LEONIDA_FSR_FG_HOLD_FRAMES=0: it does)");
+        }
+        frames
+    });
+    static HOLD: Mutex<Option<Hold>> = Mutex::new(None);
+    if frames == 0 {
+        return false;
+    }
+    let mut hold = held(&HOLD);
+    let hold = hold.get_or_insert(Hold { without: 0, left: frames });
+    let back = hold.step(inputs, leonida_native_input::paused(), frames);
+    if back && hold.left == 0 {
+        tracing::info!("frame generation: {who} begins with the next frame, {frames} of the world's have gone without");
+    }
+    back
 }
 
 // ---- The camera ---------------------------------------------------------------------------------------------------------------------------
@@ -511,22 +580,48 @@ pub(super) fn plain([width, height]: [u32; 2], format: DXGI_FORMAT, flags: D3D12
 }
 
 fn copies(device: &ID3D12Device, depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Result<Arc<Copies>, String> {
-    // SAFETY: plain questions about live textures.
-    let descs = [depth, vectors].map(|t| unsafe { t.GetDesc() });
-    let of = descs.map(|d| (d.Width, d.Height, d.Format.0));
+    let of = Copies::are(depth, vectors);
     let mut now = held(&COPIES);
     if let Some(copies) = now.as_ref().filter(|c| c.of == of) {
         return Ok(copies.clone());
     }
-    let like = |d: &D3D12_RESOURCE_DESC| D3D12_RESOURCE_DESC1 {
-        DepthOrArraySize: d.DepthOrArraySize,
-        MipLevels: d.MipLevels,
-        ..plain([d.Width as u32, d.Height], d.Format, d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
-    };
-    let made = Arc::new(Copies { depth: texture(device, &like(&descs[0]))?, vectors: texture(device, &like(&descs[1]))?, of });
+    let made = Arc::new(Copies::like(device, depth, vectors)?);
     tracing::info!("copies of a frame's depth and movement (width, height, format): {of:?}");
     held(&LEFT).extend(now.replace(made.clone()).map(|old| (Instant::now(), old)));
     Ok(made)
+}
+
+impl Copies {
+    fn are(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> [(u64, u32, i32); 2] {
+        // SAFETY: plain questions about live textures.
+        [depth, vectors].map(|t| unsafe { t.GetDesc() }).map(|d| (d.Width, d.Height, d.Format.0))
+    }
+
+    /// New ones for two such textures, at home.
+    pub(super) fn like(device: &ID3D12Device, depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Result<Copies, String> {
+        let one = |t: &ID3D12Resource| {
+            // SAFETY: a plain question about a live texture.
+            let d = unsafe { t.GetDesc() };
+            let of = plain([d.Width as u32, d.Height], d.Format, d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+            texture(device, &D3D12_RESOURCE_DESC1 { DepthOrArraySize: d.DepthOrArraySize, MipLevels: d.MipLevels, ..of })
+        };
+        Ok(Copies { depth: one(depth)?, vectors: one(vectors)?, of: Copies::are(depth, vectors) })
+    }
+
+    /// Records a copy of these into others like them, both at home before and after.
+    ///
+    /// # Safety
+    /// An open list; all live until it has run.
+    pub(super) unsafe fn copy_to(&self, list: &ID3D12GraphicsCommandList7, to: &Copies) {
+        let ours = [&to.depth, &to.vectors];
+        // SAFETY: the caller's.
+        unsafe {
+            turn(list, &ours, Lie::Home, Lie::CopiedInto);
+            list.CopyResource(&to.depth, &self.depth);
+            list.CopyResource(&to.vectors, &self.vectors);
+            turn(list, &ours, Lie::CopiedInto, Lie::Home);
+        }
+    }
 }
 
 /// Copies the frame's depth and movements behind what is in `list`, which is open.
@@ -748,6 +843,12 @@ impl<T: Clone> Pace<T> {
             self.turns.pop_front();
         }
         Next::Show(of, one)
+    }
+
+    /// What is shown next, if nothing is left out for being late.
+    pub(super) fn ahead(&self) -> Option<(T, One)> {
+        let turn = self.turns.front()?;
+        Some((turn.of.clone(), if turn.next < turn.each { One::Generated(turn.next as usize) } else { One::Real }))
     }
 
     /// Something else is shown now: the last frame that waits, whose own picture was not shown yet.

@@ -2320,6 +2320,16 @@ fn structure_buffer(
     }
 }
 
+/// The bytes to make a block of, for a block the title asks for `size` bytes.
+///
+/// With ray tracing off no bottom level has any bytes ([`prebuild`]). Most pieces come out of the title's arena, and it
+/// goes on without one; but its own cube and quad ask for a block of their own, and the title's heap has none of no
+/// bytes: the function that asks it stops the title at a null (0x80000003 at title+0x56abfa5), at every start on a card
+/// without ray tracing. They get the least there is. Nothing is built in it.
+fn never_nothing(size: u64) -> u64 {
+    size.max(256)
+}
+
 /// In place of `xmem_alloc_wc_256_or_break(size)`: a host buffer of `size` bytes in the
 /// structures' state ([`structure_buffer`]), and its card address, the name the title uses for
 /// the block from now on. The title's own function (`title`) makes it without host ray tracing
@@ -2327,6 +2337,7 @@ fn structure_buffer(
 /// title memory, in which every build is then refused as in no block of ours (counted, said
 /// once), and whose free is the title's.
 pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
+    let size = never_nothing(size);
     if ready().is_none() {
         return title(size);
     }
@@ -7618,5 +7629,17 @@ mod write_recheck_tests {
         assert_eq!(build_write_size(rebuilt, full, Some(compact), compact), None);
         assert_eq!(build_write_size(rebuilt, full, Some(compact), full), Some(full));
         assert_eq!(build_write_size(rebuilt, full, None, full - 1), None);
+    }
+}
+
+#[cfg(test)]
+mod empty_block_tests {
+    #[test]
+    fn a_block_of_no_bytes_is_never_asked_of_the_titles_heap() {
+        assert_eq!(super::never_nothing(0), 256);
+        for size in [1, 255, 256] {
+            assert_eq!(super::never_nothing(size), 256);
+        }
+        assert_eq!(super::never_nothing(0xFA0_0000), 0xFA0_0000);
     }
 }

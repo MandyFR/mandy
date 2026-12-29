@@ -39,10 +39,15 @@ const CLASSIC: &[(&str, Option<&str>)] = &[
     ("xess.rs", Some("/// The XeSS side of a context the title made.")),
     ("overlay/advisor.rs", Some("/// `notice` as the overlay draws it")),
     ("xefg.rs", None),
+    ("mfg.rs", None),
     ("dlssnr.rs", None),
     ("dlssnr/backoff.rs", None),
     ("firefly/temporal.rs", Some("static GIVEN_UP: OnceLock<String>")),
+    ("subrender/wakes.rs", None),
+    ("list/notes/tape.rs", None),
 ];
+/// Those of them that are not of `leonida-gpu`: the folder their names go from.
+const OF_ANOTHER: &[(&str, &str)] = &[("subrender/wakes.rs", "../../../apps/leonida/src")];
 /// What is another thing here: where the program is, beside which some libraries lie.
 const INSTEAD: &[(&str, &str, &str)] = &[
     // (Only the library NVIDIA signed, by way of the driver: nothing that loads another one is here.)
@@ -55,6 +60,14 @@ const INSTEAD: &[(&str, &str, &str)] = &[
         "    let exe = std::env::current_exe().map_err(|e| format!(\"the exe's folder is not known ({e})\"))?;\n    let parent = exe.parent().ok_or(\"the exe has no folder\")?;\n",
         "    let parent = crate::folder_with(\"xess\", FG_DLL).ok_or(\"the exe has no folder\")?;\n",
     ),
+    // (Its switch has a name of this engine's, and its wait goes on through what measures there.)
+    ("subrender/wakes.rs", "leonida_gpu::frame::comes_with_steady(\"LEONIDA_PHASES_WAKE_LATE\")", "crate::recording::wakes_late()"),
+    ("subrender/wakes.rs", "wait: base + w.wait.target,", "wait: crate::recording::waits_through(base + w.wait.target),"),
+    ("subrender/wakes.rs", "leonida_loader::", "leonida_native_loader::"),
+    ("subrender/wakes.rs", "LEONIDA_PHASES_WAKE_LATE", "LEONIDA_NATIVE_PHASES_WAKE_LATE"),
+    ("subrender/wakes.rs", "pub(super) fn", "pub fn"),
+    ("list/notes/tape.rs", "use crate::object::This;", "pub type This = *const std::ffi::c_void;"),
+    ("list/notes/tape.rs", "pub(super) ", "pub "),
     ("overlay/advisor.rs", "leonida_menu::input::function_name(MENU_KEY.load(Ordering::Relaxed))", "Some(format!(\"F{}\", MENU_KEY.load(Ordering::Relaxed).wrapping_sub(0x6F)))"),
 ];
 
@@ -83,6 +96,8 @@ pub mod mvfg;
 pub mod xess;
 #[path = "<xefg.rs>"]
 pub mod xefg;
+#[path = "<mfg.rs>"]
+pub mod mfg;
 #[path = "<dlssnr.rs>"]
 pub mod dlssnr;
 #[path = "<overlay/advisor.rs>"]
@@ -91,6 +106,10 @@ pub mod firefly {
     #[path = "<firefly/temporal.rs>"]
     pub mod temporal;
 }
+#[path = "<subrender/wakes.rs>"]
+pub mod wakes;
+#[path = "<list/notes/tape.rs>"]
+pub mod tape;
 "##;
 
 /// Puts them beside what else is made here. What they say of their own crate is of [`src/classic.rs`] here.
@@ -100,7 +119,7 @@ fn classic(out: &Path) {
     let slashes = |path: &Path| path.display().to_string().replace('\\', "/");
     let own = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it")).join("src/classic");
     for &(file, before) in CLASSIC {
-        let path = from.join(file);
+        let path = OF_ANOTHER.iter().find(|(of, _)| *of == file).map_or(from, |(_, folder)| Path::new(folder)).join(file);
         println!("cargo:rerun-if-changed={}", path.display());
         let mut source = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())).replace('\r', "");
         for (_, there, here) in INSTEAD.iter().filter(|(of, ..)| *of == file) {
@@ -149,14 +168,19 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("estimate_measured", "estimate", "cs_6_6", "measured", &["-HV", "2018"]),
     ("estimate_corner", "estimate", "vs_6_6", "corner", &["-HV", "2018"]),
     ("estimate_mirror", "estimate", "ps_6_6", "mirror", &["-HV", "2018"]),
+    ("glass_panes_look", "glass_panes", "cs_6_0", "main", &["-DLOOK"]),
+    ("glass_panes_even", "glass_panes", "cs_6_0", "main", &[]),
     ("guides", "guides", "cs_6_0", "main", &[]),
     ("quad_mask", "quad_mask", "ps_6_0", "main", &[]),
     ("rays_triangles", "rays", "cs_6_6", "triangles", &[]),
     ("rays_corners", "rays", "cs_6_6", "corners", &[]),
     ("rays_positions", "rays", "cs_6_6", "positions", &[]),
     ("rays_instances", "rays", "cs_6_6", "instances", &[]),
+    ("alike_corner", "alike", "vs_6_6", "corner", &[]),
     ("rectangles", "rectangles", "gs_6_0", "main", &[]),
     ("rectangles_c4_t2", "rectangles", "gs_6_0", "main", &["-DCOLOUR=float4", "-DFIRST=float2"]),
+    ("noughts", "noughts", "cs_6_6", "main", &[]),
+    ("exposure", "exposure", "cs_6_0", "main", &[]),
     ("rectangles_t2", "rectangles", "gs_6_0", "main", &["-DFIRST=float2"]),
     ("rectangles_t4", "rectangles", "gs_6_0", "main", &["-DFIRST=float4"]),
     ("rectangles_t4_t4", "rectangles", "gs_6_0", "main", &["-DFIRST=float4", "-DSECOND=float4"]),
@@ -183,6 +207,9 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("wake", "wake", "cs_6_0", "main", &[]),
     ("warp_edges", "warp_edges", "cs_6_0", "main", &[]),
     ("warp_field", "warp_field", "cs_6_0", "main", &[]),
+    ("earlier_depth", "earlier_depth", "cs_6_0", "main", &[]),
+    ("fog_even", "fog_even", "cs_6_0", "main", &[]),
+    ("water_gather", "water_gather", "cs_6_0", "main", &[]),
     ("0e90505eff274aa4", "programs/0e90505eff274aa4.compute", "cs_6_6", "main", OF_THE_GAME),
     ("0aa7934094794dbf", "programs/0aa7934094794dbf.compute", "cs_6_6", "main", OF_THE_GAME),
 ];
@@ -198,14 +225,58 @@ fn compiler() -> PathBuf {
     newest.unwrap_or_else(|| "dxc".into())
 }
 
+/// What is made of a source: its name, source, profile, where it begins, what else the compiler is told.
+type Made = (&'static str, &'static str, &'static str, &'static str, &'static [&'static str]);
+
+macro_rules! shorter {
+    ($(($hash:literal, $stage:ident, $binds:literal, $nvidia:literal, $name:literal, $profile:literal, $source:literal, [$($more:literal),*])),* $(,)?) => {
+        &[$((concat!("shorter-", $name), concat!("shorter/", $source), $profile, "main", &["-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug", $($more),*])),*]
+    };
+}
+
+/// The programs of the lamps' shadow atlas, whose sources are the pack's: the five that trace, and the two filters.
+const LAMPS: ([&str; 5], [&str; 2]) =
+    (["96ccb14ef981fd85", "0e64f14fae060d04", "002e93a6cc2aa355", "dbdbf36298727135", "07c93bfb77fecebb"], ["b1eb5db361c10621", "c07823591d4c66c0"]);
+const REPLACE: &str = "../../pack/shaders/replace";
+
+/// Those as `render/renewed.rs` has them (`shadow_atlas_byte.hlsli`), each in the two forms a pack may have it in: one that traces as it is and with every ray
+/// a miss, a filter with its views at registers and in the heap.
+fn lamps(dxc: &Path, out: &Path) {
+    println!("cargo:rerun-if-changed={REPLACE}");
+    let traced = LAMPS.0.iter().flat_map(|hash| [(hash, "", "", ""), (hash, "-no-rays", "#include \"no_rays.hlsli\"\n", "")]);
+    let filters = LAMPS.1.iter().flat_map(|hash| [(hash, "-tabled", "", "-DLEONIDA_NATIVE_PACK_TABLES"), (hash, "", "", "")]);
+    for (hash, form, before, more) in traced.chain(filters) {
+        let name = format!("lamps-{hash}{form}");
+        let source = out.join(format!("{name}.hlsl"));
+        std::fs::write(&source, format!("{before}#include \"{hash}.compute.hlsl\"\n")).expect("a source of the lamps' shadows");
+        let run = Command::new(dxc)
+            .args(["-nologo", "-T", "cs_6_6", "-E", "main"])
+            .args(OF_THE_GAME)
+            .arg("-DLEONIDA_NATIVE_PLAIN_LAMPS")
+            .args(Some(more).filter(|more| !more.is_empty()))
+            .args(["-I", REPLACE])
+            .arg(&source)
+            .arg("-Fo")
+            .arg(out.join(format!("{name}.dxil")))
+            .output()
+            .unwrap_or_else(|e| panic!("{}: {e}; name the compiler in DXC", dxc.display()));
+        assert!(run.status.success(), "{name}: {}", String::from_utf8_lossy(&run.stderr));
+    }
+}
+
+/// The game's programs in a shorter form (`render/shorter.rs`).
+const SHORTER: &[Made] = include!("src/render/shorter/list.rs");
+
 fn programs(out: &Path) {
     println!("cargo:rerun-if-changed=shaders");
+    println!("cargo:rerun-if-changed=src/render/shorter/list.rs");
     println!("cargo:rerun-if-env-changed=DXC");
     let (dxc, next, failed) = (compiler(), AtomicUsize::new(0), Mutex::new(Vec::new()));
+    let all: Vec<&Made> = PROGRAMS.iter().chain(SHORTER).collect();
     std::thread::scope(|s| {
         for _ in 0..4 {
             s.spawn(|| {
-                while let Some((name, source, kind, begins, more)) = PROGRAMS.get(next.fetch_add(1, Relaxed)) {
+                while let Some((name, source, kind, begins, more)) = all.get(next.fetch_add(1, Relaxed)) {
                     let run = Command::new(&dxc)
                         .args(["-nologo", "-T", kind, "-E", begins])
                         .args(*more)
@@ -213,7 +284,7 @@ fn programs(out: &Path) {
                         .arg(out)
                         .arg("-Fo")
                         .arg(out.join(format!("{name}.dxil")))
-                        .arg(format!("shaders/{source}.hlsl"))
+                        .arg(format!("shaders/{}.hlsl", source.trim_end_matches(".hlsl")))
                         .output();
                     match run {
                         Ok(run) if run.status.success() => {}
@@ -226,20 +297,28 @@ fn programs(out: &Path) {
     });
     let failed = failed.into_inner().unwrap();
     assert!(failed.is_empty(), "programs for the card:\n{}", failed.join("\n"));
+    lamps(&dxc, out);
 }
 
-/// `LEONIDA_NATIVE_USUAL=<file>`: the names of what runs usually draw with (`render/usual.rs`, whose tests make the file). Without it there are none.
-fn usual(out: &Path) {
-    println!("cargo:rerun-if-env-changed=LEONIDA_NATIVE_USUAL");
-    let names = match std::env::var_os("LEONIDA_NATIVE_USUAL").filter(|file| !file.is_empty()) {
-        Some(file) => {
-            println!("cargo:rerun-if-changed={}", Path::new(&file).display());
-            std::fs::read(&file).unwrap_or_else(|e| panic!("LEONIDA_NATIVE_USUAL: {}: {e}", Path::new(&file).display()))
-        }
-        None => Vec::new(),
+/// Lists that are handed in when it is built, for they are not kept in the source: `LEONIDA_NATIVE_USUAL=<file>`, the names of what runs usually draw
+/// with (`render/usual.rs`, whose tests make the file), and `LEONIDA_NATIVE_ELSEWHERE=<file>`, pipelines met on other PCs (`render/created.rs`). Without
+/// them there are none.
+fn handed_in(out: &Path) {
+    let given = |variable: &str, to: &str| {
+        println!("cargo:rerun-if-env-changed={variable}");
+        let list = match std::env::var_os(variable).filter(|file| !file.is_empty()) {
+            Some(file) => {
+                println!("cargo:rerun-if-changed={}", Path::new(&file).display());
+                std::fs::read(&file).unwrap_or_else(|e| panic!("{variable}: {}: {e}", Path::new(&file).display()))
+            }
+            None => Vec::new(),
+        };
+        std::fs::write(out.join(to), &list).unwrap_or_else(|e| panic!("writing {to}: {e}"));
+        list
     };
-    assert!(names.len().is_multiple_of(16), "LEONIDA_NATIVE_USUAL is no list of names");
-    std::fs::write(out.join("usual.bin"), names).expect("writing usual.bin");
+    assert!(given("LEONIDA_NATIVE_USUAL", "usual.bin").len().is_multiple_of(16), "LEONIDA_NATIVE_USUAL is no list of names");
+    let elsewhere = given("LEONIDA_NATIVE_ELSEWHERE", "elsewhere.bin");
+    assert!(elsewhere.is_empty() || elsewhere.starts_with(b"LNPSOS01"), "LEONIDA_NATIVE_ELSEWHERE is no list of pipelines");
 }
 
 fn main() {
@@ -253,5 +332,5 @@ fn main() {
     classic(&out);
     filters(&out);
     programs(&out);
-    usual(&out);
+    handed_in(&out);
 }

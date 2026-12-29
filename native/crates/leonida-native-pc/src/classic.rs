@@ -7,7 +7,10 @@
 //! * `advisor`: what is said on the picture when something slows the game down for long ([`crate::render::advisor`]).
 //! * `firefly`: the rule and the program that take points that flash out of a picture ([`crate::render::sparkles`]).
 //! * `dlssnr`: NVIDIA's neural rendering over DLSS's picture ([`crate::render::neural`]).
+//! * `tape`: calls noted one behind the other, for another thread to make ([`crate::render`], `noted.rs`).
+//! * `wakes`: the recording threads are woken once a frame's jobs are all queued ([`crate::engine::order`]).
 //! * `xefg`: Intel's frame generation, which is a window's buffers of its own ([`crate::render::screen`]).
+//! * `mfg`: more than 2x of DLSS's frame generation on an RTX 40, and whether the player's own MFG Unlocker is in ([`crate::render::unlocker`]).
 //! * `xess`: Intel's upscaler, as far as its library is concerned ([`crate::render::xess`]).
 //!
 //! The rest of this file is what they ask of the rest of that engine.
@@ -25,6 +28,12 @@ pub fn folder_with(folder: &str, file: &str) -> Option<std::path::PathBuf> {
     [beside, Some(own.clone()), above].into_iter().flatten().find(has).or(Some(own))
 }
 
+/// How [`wakes`] stands among this engine's own changes of the recording.
+pub(crate) mod recording {
+    pub(crate) use crate::engine::order::wakes_late;
+    pub(crate) use crate::engine::phases::waits_through;
+}
+
 pub mod hdr {
     /// The window's colours are those of a screen in HDR.
     pub fn hdr_active() -> bool {
@@ -39,6 +48,8 @@ pub mod dlssfg {
     use windows::Win32::Graphics::Direct3D12::*;
 
     use crate::render::generate;
+
+    pub(crate) const DLSSG_FILE: &str = "nvngx_dlssg.dll";
 
     pub fn armed() -> bool {
         generate::makes()

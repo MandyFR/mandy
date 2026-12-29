@@ -9,6 +9,7 @@ pub mod raw_reflections;
 pub mod settings;
 pub mod sgd5;
 pub mod subrender;
+pub mod tune;
 
 /// A specific build of the title executable we know how to run.
 #[derive(Debug, Clone, Copy)]

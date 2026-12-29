@@ -42,7 +42,7 @@ pub(super) fn ask(path: &Path) {
 }
 
 /// How the shader loads a texture's texels, how many of their channels there are, and whether they are colours to show as they are.
-fn how(format: u32, volume: bool, samples: u32) -> (u32, u32, bool) {
+pub(super) fn how(format: u32, volume: bool, samples: u32) -> (u32, u32, bool) {
     let whole = matches!(format, 3 | 7 | 12 | 17 | 22 | 25 | 30 | 36 | 42 | 47 | 50 | 57 | 62);
     let signed = matches!(format, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64);
     let kind = match (samples > 1, volume, whole, signed) {

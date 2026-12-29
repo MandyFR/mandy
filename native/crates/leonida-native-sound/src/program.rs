@@ -136,6 +136,12 @@ pub fn outputs_changed(object: usize) {
     unsafe { std::mem::transmute::<usize, extern "system" fn(usize)>(at(CHANGED.0))(object - PART) };
 }
 
+/// Which layout of loudspeakers the engine mixes for: a number of its own.
+pub fn layout() -> u32 {
+    // SAFETY: a number in the engine's data, read only where the program runs.
+    unsafe { (at(0x9AB_3C78) as *const u32).read_volatile() }
+}
+
 /// The engine's switch for plain stereo in place of the rich formats.
 pub fn stereo_switch() -> *mut u8 {
     at(0x9AE_A534) as *mut u8

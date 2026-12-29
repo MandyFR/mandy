@@ -167,8 +167,56 @@ fn rays_hit_what_the_engine_described_on_a_card_of_amds() {
     rays_hit_what_was_described();
 }
 
+/// And with what Intel's driver is spared.
+#[test]
+fn rays_hit_what_the_engine_described_on_a_card_of_intels() {
+    use super::super::super::card::{Intel, TEST_INTEL};
+    TEST_INTEL.set(Some(Intel::Other));
+    rays_hit_what_was_described();
+    TEST_INTEL.set(None);
+}
+
+#[test]
+fn work_waits_by_itself_on_amds_and_intels_cards_alone() {
+    use super::super::super::card::{Intel, Radeon, TEST_INTEL, TEST_RADEON};
+    let waits = || Some(Scene::new()?.d.r.rays.waits());
+    let Some(usual) = waits() else { return };
+    assert!(!usual, "neither");
+    for card in [Intel::First, Intel::Other] {
+        TEST_INTEL.set(Some(card));
+        assert_eq!(waits(), Some(true), "{card:?}");
+    }
+    TEST_INTEL.set(None);
+    TEST_RADEON.set(Some(Radeon::Later));
+    assert_eq!(waits(), Some(true));
+    TEST_RADEON.set(None);
+}
+
+#[test]
+fn work_waits_for_a_structure_that_is_not_built() {
+    let Some(mut s) = Scene::new() else { return };
+    s.d.r.rays.wait(true);
+    let before = [7u32; 96];
+    // Named and not built: the work is left out, what it would have written stays as it was.
+    let unbuilt = s.d.r.rays.take(0x1000).unwrap();
+    s.show(unbuilt);
+    s.d.write(RESULTS, &before);
+    // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+    unsafe { s.d.rec.dispatch([1, 1, 1], None) };
+    assert_eq!(s.d.results(96), before);
+    // With the rule off it runs, and hits nothing.
+    s.d.r.rays.wait(false);
+    assert_eq!(s.hits(), [MISS; 8]);
+    // Built, though of nothing: it runs.
+    s.d.r.rays.wait(true);
+    s.d.write(RESULTS, &before);
+    s.top(&[]);
+    assert_eq!(s.hits(), [MISS; 8]);
+}
+
 fn rays_hit_what_was_described() {
     let Some(mut s) = Scene::new() else { return };
+    s.d.r.rays.wait(false);
     // Nothing is shown, and then something nobody built: rays hit nothing.
     assert_eq!(s.hits(), [MISS; 8]);
     let unbuilt = s.d.r.rays.take(4096).expect("memory for a structure");

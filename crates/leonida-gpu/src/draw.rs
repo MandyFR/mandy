@@ -7188,6 +7188,7 @@ impl State {
         }
         // More than 65,535 groups in a dimension is undefined on the host
         // (D3D12's limit); cut to that, said once.
+        let asked = x;
         let x = if x > 65_535 {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::warn!(groups = x, "a mesh dispatch over 65,535 groups is cut to 65,535"));
@@ -7210,6 +7211,10 @@ impl State {
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
                     #[cfg(not(feature = "diagnostics"))]
                     list.note_program(|| self.program_text("mesh"));
+                    // (As the title asked for them: before the cut.)
+                    list.list.asks_groups(self.host_pipeline, asked, || {
+                        crate::pipeline::host_pipeline(self.pipeline as This).map_or_else(String::new, |p| p.name.clone())
+                    });
                     #[cfg(feature = "diagnostics")]
                     self.draw_bytes(list, None);
                     #[cfg(feature = "diagnostics")]

@@ -8,6 +8,7 @@
 //! type in front and with the padding behind. Only the vertex layout is written out, because the engine's has pointers: the number of
 //! elements (u32), for each the name behind its length and six words.
 use std::path::Path;
+use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -193,6 +194,22 @@ pub(crate) fn plain() -> Graphics {
     }
 }
 
+/// What engines of this family created on other PCs and the list that is made out of ours does not have: mostly programs that list knows, with another
+/// state (depth, blending, targets). The engine creates such a one in the middle of play and draws with it in the same frame, and the driver takes 80 to
+/// 500 ms for it. In the form of the list, and handed in when this is built (`LEONIDA_NATIVE_ELSEWHERE`; nothing: there are none).
+pub(super) const ELSEWHERE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/elsewhere.bin"));
+
+/// `LEONIDA_NATIVE_PIPELINES_ELSEWHERE=0`: none of them.
+pub(super) fn elsewhere() -> &'static [Pipeline] {
+    static ALL: OnceLock<Vec<Pipeline>> = OnceLock::new();
+    ALL.get_or_init(|| {
+        if ELSEWHERE.is_empty() || std::env::var("LEONIDA_NATIVE_PIPELINES_ELSEWHERE").is_ok_and(|v| v.trim() == "0") {
+            return Vec::new();
+        }
+        list(ELSEWHERE).map(|(all, _)| all).inspect_err(|why| tracing::warn!(why, "PC renderer: the pipelines met elsewhere")).unwrap_or_default()
+    })
+}
+
 /// Every pipeline of the list at `path`. (The last one may have been cut short by the end of the run that wrote it: then it is left out.)
 pub(crate) fn pipelines(path: &Path) -> Result<Vec<Pipeline>, String> {
     let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -373,4 +390,25 @@ fn one_list_has_all_of_another() {
     let without = some.difference(&all).count();
     println!("{} and {}: {without} of the second are not in the first", all.len(), some.len());
     assert_eq!(without, 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::super::ahead::name_of;
+    use super::*;
+
+    /// (A build that was handed none has none.)
+    #[test]
+    fn what_was_met_elsewhere_is_whole_and_there_once() {
+        if ELSEWHERE.is_empty() {
+            return assert!(elsewhere().is_empty());
+        }
+        let (all, whole) = list(ELSEWHERE).unwrap();
+        assert_eq!(whole, ELSEWHERE.len());
+        let names: HashSet<_> = all.iter().map(|p| name_of(p, false)).collect();
+        assert_eq!((names.len(), elsewhere().len()), (all.len(), all.len()));
+        assert!(!all.is_empty() && all.iter().all(|p| p.graphics.is_some() && p.compute.is_none()));
+    }
 }

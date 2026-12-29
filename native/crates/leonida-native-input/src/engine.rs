@@ -3,7 +3,7 @@
 //! The engine keeps a book of the pads (who holds which, which are free), four pad objects that read the pads of one player each, and a
 //! keyboard. The book stays the engine's. It is given one entry, the pad that all pads, keys and mouse of this PC are together: it has a name and
 //! no device behind it, which the engine's own code copes with everywhere. Replaced are the functions that would have asked a device, so nothing
-//! of the engine's comes near the library any more ([`imports`](crate::imports) says once if something does).
+//! of the engine's comes near the library any more. Mods still ask for it ([`crate::library`]).
 //!
 //! What they answer was read as the frame began ([`crate::frame`]): the keyboard is the first thing the engine asks for in a frame.
 
@@ -42,6 +42,9 @@ impl<F: Copy> Call<F> {
         unsafe { std::mem::transmute_copy(&address) }
     }
 }
+
+// (Here, for it uses the macro above.)
+pub(crate) mod speed_limiter;
 
 type Object = *mut u8;
 
@@ -256,7 +259,7 @@ unsafe extern "system" fn update_pad(pad: Object) {
                 let (rest, end) = (PAD_SETTING.get()(rest, rest_over), PAD_SETTING.get()(end, end_over));
                 PAD_SET_TRIGGER.get()(pad, number as u32, pull, rest, end);
             }
-            let sticks = [read.left_x, -read.left_y, read.right_x, -read.right_y];
+            let sticks = [read.left_x, -frame::with_step(read), read.right_x, -read.right_y];
             pad.add(field::STICKS).cast::<[f32; 4]>().write_unaligned(sticks);
         }
 

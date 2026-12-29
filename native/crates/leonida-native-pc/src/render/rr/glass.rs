@@ -91,6 +91,7 @@ static PASS: Mutex<Option<Pass>> = Mutex::new(None);
 /// Puts it into the guides, which programs write now, as they do `reflector`; what is read of the engine's is at home.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, pane: &Pane, view: &View, depth: Seen, guides: &Guides, reflector: &ID3D12Resource, render: [u32; 2]) -> Result<(), String> {
+    clock::part("guides of glass");
     let mut pass = held(&PASS);
     if pass.is_none() {
         *pass = Some(Pass::new(device, PROGRAM, WORDS as u32, 4, 5)?);

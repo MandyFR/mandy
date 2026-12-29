@@ -843,7 +843,7 @@ fn follow_the_zoom(base: u64, rvas: &RvaTable) {
 }
 
 /// Whether one of the host's can be left to itself at this update: far away, it is brought to its place less often.
-fn rests_now(slot: &CoopWorldSyncSlot, player: [f32; 3], tick: u64) -> bool {
+fn rests_now(slot: &CoopWorldSyncSlot, player: [f32; 3], tick: u64, now_ms: u64) -> bool {
     if !crate::coop::leonida_named_by_the_host()
         || slot.is_mission
         || tick.saturating_sub(slot.spawned_at_tick) <= 30
@@ -852,7 +852,8 @@ fn rests_now(slot: &CoopWorldSyncSlot, player: [f32; 3], tick: u64) -> bool {
     }
     // (Through a scope what is far is near.)
     let away = on_the_map(slot.target_pos, player) * f32::from_bits(ZOOM.load(Ordering::Relaxed));
-    let moves = !near(slot.last_vel, [0.0; 3], 0.3);
+    // (Or it only just stopped: `leonida_stands.rs`.)
+    let moves = comes_to_stand(slot, !near(slot.last_vel, [0.0; 3], RESTS_BELOW_MPS), now_ms);
     // (Those that stand far off by turns, at updates at which health is looked at.)
     if !moves && away >= 120.0 {
         return tick % 48 != u64::from(slot.net_id % 4) * 12;
