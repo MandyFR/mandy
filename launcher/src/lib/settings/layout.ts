@@ -249,6 +249,30 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         },
       ),
       row('frame_rate', setting('frame_rate'), 'segmented'),
+      // `frame_rate` counts the game's own frames; this one all that are shown, generated ones too.
+      own(
+        'totalFrameRate',
+        launch('totalFrameRate'),
+        'select',
+        { label: 'settings.graphics.totalFrameRate.label', hint: 'settings.graphics.totalFrameRate.hint' },
+        {
+          options: [
+            opt('default', 'settings.graphics.totalFrameRate.option.default'),
+            opt('auto', 'settings.graphics.totalFrameRate.option.auto'),
+            opt('60', 'settings.graphics.totalFrameRate.option.60'),
+            opt('90', 'settings.graphics.totalFrameRate.option.90'),
+            opt('116', 'settings.graphics.totalFrameRate.option.116'),
+            opt('120', 'settings.graphics.totalFrameRate.option.120'),
+            opt('138', 'settings.graphics.totalFrameRate.option.138'),
+            opt('144', 'settings.graphics.totalFrameRate.option.144'),
+            opt('158', 'settings.graphics.totalFrameRate.option.158'),
+            opt('165', 'settings.graphics.totalFrameRate.option.165'),
+            opt('180', 'settings.graphics.totalFrameRate.option.180'),
+            opt('224', 'settings.graphics.totalFrameRate.option.224'),
+            opt('240', 'settings.graphics.totalFrameRate.option.240'),
+          ],
+        },
+      ),
       // No tearing. `sync_interval` below is the title's own count of refreshes a frame, shown only without a cap.
       own('vsync', { kind: 'f1', key: 'vsync' }, 'switch', {
         label: 'settings.graphics.vsync.label',

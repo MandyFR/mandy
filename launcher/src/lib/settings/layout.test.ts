@@ -130,6 +130,7 @@ describe('the rows', () => {
       'gameDisplay',
       'resolution',
       'frame_rate',
+      'totalFrameRate',
       'vsync',
       'sync_interval',
       'gamma',
@@ -219,6 +220,7 @@ describe('the rows', () => {
     expect(values('console')).toEqual([...LAUNCH_FIELDS.find((f) => f.key === 'console')!.choices!, 'ps5-pro'])
     expect(values('dlssPreset')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'dlssPreset')!.choices)
     expect(values('displayMode')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'displayMode')!.choices)
+    expect(values('totalFrameRate')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'totalFrameRate')!.choices)
     expect(values('workers')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'subrenderWorkers')!.choices)
     expect(values('language')).toEqual(['', 'en', 'fr', 'es', 'pt', 'de', 'ru'])
     expect(values('uiSize')).toEqual(['auto', '90', '100', '115', '130'])
