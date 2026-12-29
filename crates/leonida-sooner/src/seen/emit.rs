@@ -1,4 +1,4 @@
-//! What becomes of the lines a block leaves ([`super::record`]): marks for whoever draws, asks for
+//! What becomes of the lines a block leaves: marks for whoever draws, asks for
 //! what is not loaded yet.
 //!
 //! The title goes over them twice, with a call for the box of each thing far off, one for how
@@ -402,7 +402,7 @@ unsafe fn bounds(object: usize, out: &mut [__m128; 2]) {
         let (low, high) = (read::<__m128>(local), read::<__m128>(local + 0x10));
         let half = _mm_set1_ps(0.5);
         let plain = _mm_castsi128_ps(_mm_set1_epi32(0x7FFF_FFFF));
-        let axes = each!(3, [0x40, 0x50, 0x60], |at| {
+        let axes = for_each!(at in [0x40, 0x50, 0x60] => {
             _mm_load_ps((object + at) as *const f32)
         });
         let middle = _mm_mul_ps(_mm_add_ps(high, low), half);
@@ -418,7 +418,7 @@ unsafe fn bounds(object: usize, out: &mut [__m128; 2]) {
         let center = _mm_fmadd_ps(at[0], axes[0], world(object));
         let center = _mm_fmadd_ps(axes[1], at[1], center);
         let center = _mm_fmadd_ps(axes[2], at[2], center);
-        let steep = each!(3, axes, |axis| _mm_and_ps(axis, plain));
+        let steep = for_each!(i in [0, 1, 2] => _mm_and_ps(axes[i], plain));
         let extent = _mm_mul_ps(by[0], steep[0]);
         let extent = _mm_fmadd_ps(by[1], steep[1], extent);
         let extent = _mm_fmadd_ps(by[2], steep[2], extent);

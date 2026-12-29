@@ -2,8 +2,8 @@
 //! the same sooner (`leonida-sooner`, which the native engine has too).
 //!
 //! Each group has a switch, on by default: `LEONIDA_SOONER_CURVES`,
-//! `_HIDDEN`, `_WAITS`, `_BALLS`, `_KEYS`, `_STAGES`, `_MARKS`, `_BOXES`,
-//! `_SEEN`, `_LINES` and `_GRIDS`. With `0` the title's own run. So they do
+//! `_HIDDEN`, `_WAITS`, `_BALLS`, `_KEYS`, `_STAGES`, `_MARKS`,
+//! `_LINES` and `_GRIDS`. With `0` the title's own run. So they do
 //! on a processor without AVX2, and where the code is another than the one
 //! ours were compared with. With `LEONIDA_OCCLUSION_STATS=1` the one that it
 //! times stays the title's.

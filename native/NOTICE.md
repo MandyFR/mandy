@@ -1460,6 +1460,11 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
 - From Yotikz (Kosko4578, `206b4a4`, `d879c11`, GPL-3.0-or-later).
 
+`../crates/leonida-sooner/src/stages.rs`, `marks.rs`, `seen/emit.rs`, `seen/grids.rs`
+
+- Adapted from WingVIn and the PengVIn contributors (WingVIn `246e034a`, `crates/pengvin-title-jobs/src/native_jobs`: `waiters.rs`, `body/marks.rs`, `visible`,
+  GPL-3.0-or-later). The comparison with the engine's own code and the measure in the game are ours.
+
 `../crates/leonida-sooner/src/hidden.rs`, `waits.rs`
 
 - That these two of the engine's functions are worth another in their place, triangles by eight and jobs by 32 bytes, is after larp-more-better v0.8.1

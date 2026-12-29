@@ -83,8 +83,6 @@ pub struct Group {
     pub calls: &'static [Call],
     /// The title's code that ours count on beside those, and where it is.
     known: &'static [(usize, Code)],
-    /// What ours take from the title before it runs, once all that code is found to be there.
-    learn: Option<unsafe fn(usize)>,
 }
 
 macro_rules! function {
@@ -125,7 +123,6 @@ pub static GROUPS: &[Group] = &[
         ],
         calls: &[],
         known: &[],
-        learn: None,
     },
     Group {
         name: "triangles that hide",
@@ -138,7 +135,6 @@ pub static GROUPS: &[Group] = &[
         )],
         calls: &[],
         known: &[],
-        learn: None,
     },
     Group {
         name: "jobs that wait",
@@ -151,7 +147,6 @@ pub static GROUPS: &[Group] = &[
         )],
         calls: &[],
         known: &[],
-        learn: None,
     },
     Group {
         name: "balls that hold a place",
@@ -164,7 +159,6 @@ pub static GROUPS: &[Group] = &[
         )],
         calls: &[],
         known: &[],
-        learn: None,
     },
     Group {
         name: "values from keys",
@@ -177,7 +171,6 @@ pub static GROUPS: &[Group] = &[
         )],
         calls: &[],
         known: &[],
-        learn: None,
     },
     Group {
         name: "stages that others wait for",
@@ -188,7 +181,6 @@ pub static GROUPS: &[Group] = &[
         ],
         calls: &[],
         known: &[],
-        learn: None,
     },
     Group {
         name: "marks of what is used",
@@ -201,46 +193,6 @@ pub static GROUPS: &[Group] = &[
         )],
         calls: &[],
         known: &[],
-        learn: None,
-    },
-    Group {
-        name: "boxes behind what stands in front",
-        switch: "SOONER_BOXES",
-        functions: &[function!(
-            0x483_5F10,
-            518,
-            0xF74F_3001_23AC_3A93,
-            seen::box_covered
-        )],
-        calls: &[
-            call!(0x483_6388 => 0x483_4F00, seen::covered),
-            call!(0x483_44DF => 0x528_34D0, seen::drawn),
-        ],
-        known: &[
-            (0x483_4F00, Code::new(1703, 0x90A1_CC7F_1E99_2BFC)),
-            (0x483_55B0, Code::new(2385, 0x74BF_FB99_27D0_93F2)),
-            (0x4E9_4350, Code::new(1884, 0x8EB3_978F_D985_A65D)),
-            (0x528_34D0, Code::new(463, 0x3B6A_8015_BBAC_2F4D)),
-        ],
-        learn: Some(seen::learn),
-    },
-    Group {
-        name: "what each view sees",
-        switch: "SOONER_SEEN",
-        functions: &[],
-        calls: &[
-            call!(0x4F2_C0DF => 0x4F2_EA90, seen::gather),
-            call!(0x4F2_C80B => 0x9_6F50, seen::test),
-            call!(0x4F2_C86B => 0x4F2_DA60, seen::listed),
-            call!(0x4F2_C8AD => 0x4F2_E420, seen::listed),
-        ],
-        known: &[
-            (0x9_6F50, Code::new(93281, 0x791D_FD2D_C9DA_7F29)),
-            (0x4F2_DA60, Code::new(2259, 0xEAFD_4300_5CD8_AE60)),
-            (0x4F2_E420, Code::new(1560, 0xB16D_0E50_D0EF_CF2C)),
-            (0x4F2_EA90, Code::new(14348, 0x5AB7_2EAC_EFF8_72A3)),
-        ],
-        learn: Some(seen::learn),
     },
     Group {
         name: "what becomes of what is seen",
@@ -260,7 +212,6 @@ pub static GROUPS: &[Group] = &[
             (0x4F2_B280, Code::new(70, 0xF28E_BF2C_949E_95F5)),
             (0x4F2_B2D0, Code::new(101, 0xA4B1_D7E5_E78D_BAA4)),
         ],
-        learn: None,
     },
     Group {
         name: "grids of small things",
@@ -281,7 +232,6 @@ pub static GROUPS: &[Group] = &[
             (0x4E9_A620, Code::new(163, 0x24D8_8609_5D76_E7C3)),
             (0x4E9_A6D0, Code::new(1982, 0xDD0A_6478_D34D_8FBA)),
         ],
-        learn: None,
     },
 ];
 
@@ -347,10 +297,6 @@ pub unsafe fn place(
         for (rva, code) in group.known {
             // SAFETY: by contract.
             unsafe { code.read(base + rva) }.ok_or_else(|| another(*rva))?;
-        }
-        if let Some(learn) = group.learn {
-            // SAFETY: by contract, and the code is there.
-            unsafe { learn(base) };
         }
         for (put, rva, begins, ours) in stand {
             replace(put, base + rva, &begins, ours())
