@@ -42,10 +42,47 @@ fn code_and_secret(all: &[u8]) -> Option<(String, Secret)> {
     Some((code, Secret::parse(&all[CODE_LEN..])?))
 }
 
+/// Whether `word` is a room's invitation in the groups [`whole`] writes: `K7M-9P2-4HTQ-XB7P`.
+fn as_given_out(word: &str) -> bool {
+    let groups = word.split(between).map(str::len);
+    groups.eq([3, 3, 4, 4]) && letters(word).as_deref().and_then(code_and_secret).is_some()
+}
+
 /// `text` without its secret (where to go, as before there were secrets), and that secret.
 pub fn split(text: &str) -> (String, Found) {
     let text = text.trim();
     let not_ours = |c: char| !c.is_ascii_alphanumeric();
+    // A room: one word of a longer text, with its dashes; alone they may be missing.
+    let alone = !text.contains(char::is_whitespace);
+    let whole = |text: &str| {
+        text.split_whitespace()
+            .map(|w| w.trim_matches(not_ours))
+            .filter(|word| alone || word.contains(between))
+            .find_map(|word| {
+                let (code, secret) = letters(word).as_deref().and_then(code_and_secret)?;
+                Some((word.to_owned(), code, secret))
+            })
+    };
+    // Glued to a label or a word ("Code:K7M-..."), with its dashes as it is given out: set apart, it is a word of its own.
+    if whole(text).is_none() {
+        let mut apart = text.to_owned();
+        for word in text.split_whitespace() {
+            let mut before = "";
+            for piece in word.split([':', '=', ',', '(', ')', '#']) {
+                let piece = piece.trim_matches(not_ours);
+                // (Behind a code is a room's password.)
+                let password = letters(before).is_some_and(|l| l.len() == CODE_LEN);
+                let alone = format!(" {piece} ");
+                if !password && as_given_out(piece) && !apart.contains(&alone) {
+                    apart = apart.replace(piece, &alone);
+                }
+                before = piece;
+            }
+        }
+        if apart != text {
+            return split(&apart);
+        }
+    }
     // An address: the secret is behind its `#`. Others may have been copied along with it, and a channel's name may have
     // the letters of a secret ("#gameplay"): only a `#` right behind a place counts, looked for from the right.
     let had_hash = text.contains('#');
@@ -66,17 +103,6 @@ pub fn split(text: &str) -> (String, Found) {
     if let Some(found) = behind(&|to| last(to).contains(['.', ':']) && !last(to).contains('#')) {
         return found;
     }
-    // A room: one word of a longer text, with its dashes; alone they may be missing.
-    let alone = !text.contains(char::is_whitespace);
-    let whole = |text: &str| {
-        text.split_whitespace()
-            .map(|w| w.trim_matches(not_ours))
-            .filter(|word| alone || word.contains(between))
-            .find_map(|word| {
-                let (code, secret) = letters(word).as_deref().and_then(code_and_secret)?;
-                Some((word.to_owned(), code, secret))
-            })
-    };
     if let Some((mut word, mut code, secret)) = whole(text) {
         // Wherever it stands, inside a longer word too, then each other word that is an invitation (the same one, written
         // another way). The text gets shorter each round.
@@ -309,6 +335,43 @@ mod tests {
         for none in ["#gameplay", "#fr K7M-9P2", "#gameplay K7M-9P2"] {
             assert_eq!(split(none).1, Found::Cut, "{none}");
         }
+    }
+
+    #[test]
+    fn an_invitation_glued_to_a_label_or_a_word_is_read() {
+        for (text, to) in [
+            ("Code:K7M-9P2-4HTQ-XB7P", "Code: K7M-9P2"),
+            ("viens, code:k7m-9p2-4htq-xb7p !", "viens, code: K7M-9P2  !"),
+            ("CODE=K7M-9P2-4HTQ-XB7P", "CODE= K7M-9P2"),
+            ("Mandy(K7M-9P2-4HTQ-XB7P)", "Mandy( K7M-9P2 )"),
+            ("K7M-9P2-4HTQ-XB7P,viens", "K7M-9P2 ,viens"),
+            ("K7M-9P2-4HTQ-XB7P#gameplay", "K7M-9P2 #gameplay"),
+            ("Code:K7M-9P2-4HTQ-XB7P#gameplay", "Code: K7M-9P2 #gameplay"),
+            ("Code:K7M-9P2-4HTQ-XB7P #gameplay", "Code: K7M-9P2  #gameplay"),
+            (
+                "Code:K7M-9P2-4HTQ-XB7P,Code:k7m-9p2-4htq-xb7p",
+                "Code: K7M-9P2 ,Code: K7M-9P2",
+            ),
+        ] {
+            let expected = (to.to_owned(), Found::Whole(secret()));
+            assert_eq!(split(text), expected, "{text}");
+        }
+        // Pasted many times, it gets no longer.
+        let many = "Code:K7M-9P2-4HTQ-XB7P\n".repeat(40);
+        assert!(split(&many).0.len() < many.len());
+        // Behind a code is a room's password; other words with a dash, a host's name and a link are what they were.
+        for text in [
+            "K7M-9P2:4HT-QXB-7PK7-M9P2",
+            "`K7M-9P2:4HT-QXB-7PK7-M9P2`",
+            "\"K7M-9P2:better-gameplay\"",
+            "192.168.1.20:7788 mode:better-gameplay",
+            "game-server-pc22:7788",
+            "https://example.com/K7M-9P2-4HTQ-XB7P",
+        ] {
+            assert_eq!(split(text), (text.to_owned(), Found::None), "{text}");
+        }
+        let host = ("game-server-pc22".to_owned(), Found::Whole(secret()));
+        assert_eq!(split("game-server-pc22#4HTQ-XB7P"), host);
     }
 
     #[test]
