@@ -1700,11 +1700,3 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After smasimar (`37b2b2ae`) by way of vodka-continued (`2eb0fbc9`, Ibn_razzi, GPL-3.0-or-later): the release of a script's picture goes on behind the
   title's breakpoint.
-
-`crates/leonida-native-pc/src/settings/by_room.rs`
-
-- The steps, 8, 10 and 20 textures made finer in a frame by the card's free memory, and their limits: after a GPL-3.0-or-later port.
-
-`crates/leonida-native-pc/src/render/files_card.rs` (`Pace`)
-
-- The bytes of a frame for finer levels, 48 MiB, and what is never held for the next: after a GPL-3.0-or-later port.
