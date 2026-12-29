@@ -622,10 +622,6 @@ The lines of the first commit that named somebody, with their numbers there. The
 - 1: What glass and water mirror, each point by its own ray of this picture (src/render/rr/own.rs): from Darner.
 - 37: One point far brighter than those around it would be smeared over the picture: it gets as bright as they are, or 48 (Darner's limit).
 
-`crates/leonida-native-pc/shaders/rr_skin.hlsl`
-
-- 1: How much light the engine's scattering under skin adds to the picture, for DLSS Ray Reconstruction (src/render/rr/skin.rs): from Darner.
-
 `crates/leonida-native-pc/shaders/rr_water.hlsl`
 
 - 1: What DLSS wants to know where water stands before what the engine's surfaces say, for its Ray Reconstruction (src/render/rr/water.rs): from Darner.
@@ -917,10 +913,6 @@ The lines of the first commit that named somebody, with their numbers there. The
 `crates/leonida-native-pc/src/render/rr/own.rs`
 
 - 8: a neighbour's already. From Darner's `emit/lower/reflection_color.rs`, which changes the resolves themselves (GPL-3.0-or-later).
-
-`crates/leonida-native-pc/src/render/rr/skin.rs`
-
-- 5: was added. From Darner's `dlss/rr/color_guides.rs` (GPL-3.0-or-later).
 
 `crates/leonida-native-pc/src/render/rr/water.rs`
 
@@ -1467,6 +1459,11 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 `crates/leonida-native-pc/src/render/reflex.rs` (`Way::Listener`, `follows_limit`), and `latency.rs` and `pcl.rs` of `leonida-core`, which both engines share
 
 - After larp-more-better (its `crates/larp-gpu/src/reflex.rs` of 26 December 2026, GPL-3.0-or-later), and the format in NVIDIA's `pclstats.h`.
+
+`crates/leonida-native-pc/shaders/guides.hlsl` (`kind`)
+
+- From recompdev/tequila (`d3048c85`, `native/crates/tequila-pc/shaders/guides.hlsl`, after NEAT `0b50429`, GPL-3.0-or-later): where the engine keeps something else
+  than a colour for what a surface mirrors head on, by what it is made of. COROQ reads it the same way.
 
 `crates/leonida-native-pc/src/render/files_card.rs` (`room_in_heaps`)
 

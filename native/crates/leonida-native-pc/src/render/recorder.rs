@@ -786,8 +786,6 @@ pub(crate) struct Recorder {
     ring: (u64, u32),
     /// What builds of structures work in.
     bench: Option<structures::Bench>,
-    /// The picture the engine lays the light under skin over right now ([`rr`]).
-    pub(super) skin: Option<Arc<Tex>>,
     /// A draw's own buffer view decoded by [`Self::look_up`], for [`Self::slot_of`] to write without decoding the record again.
     last_view: Option<(u64, BufferView)>,
     /// Words gathered for a table before they are copied into the tables' buffer.
@@ -931,7 +929,6 @@ impl Recorder {
             piece: (0, PIECE),
             ring: (0, BLOCK),
             bench: None,
-            skin: None,
             last_view: None,
             word_scratch: Vec::new(),
             too_long: false,
@@ -1210,7 +1207,6 @@ impl Recorder {
         self.tracker.segment();
         // (Between two segments a recorder keeps no texture alive.)
         self.bound.clear();
-        self.skin = None;
         self.program = None;
         self.program_cache = std::array::from_fn(|_| None);
         self.object = 0;
@@ -1351,17 +1347,7 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (targets)", None, None, None);
                 return;
             }
-            let (mut made, mut quad) = made;
-            if (self.skin.is_some() || rr::makes()) && self.skin_turns() {
-                // (Ours went between: this draw begins a list of its own, which knows nothing yet.)
-                let again = if self.begin() { self.graphics_program(bits) } else { None };
-                let bound = again.is_some() && self.bind_targets(&self.list()).is_ok();
-                let Some(again) = again.filter(|_| bound) else {
-                    r.counts.left_out.fetch_add(1, Relaxed);
-                    return;
-                };
-                (made, quad) = again;
-            }
+            let (made, quad) = made;
             let list = self.list();
             self.mark_draw();
             let role = self.role();
@@ -1473,19 +1459,6 @@ impl Recorder {
         self.program.as_ref().map_or([None; 3], |(_, p)| p.hashes())
     }
 
-    /// The first target that is bound for colours.
-    pub(super) fn bound_colour(&self) -> Option<Arc<Tex>> {
-        self.bound.iter().map(|b| &b.tex).find(|t| !t.depth()).cloned()
-    }
-
-    /// Before a draw whose program and targets are known: does the light under skin begin or end with it? Whether ours was recorded for that.
-    unsafe fn skin_turns(&mut self) -> bool {
-        // SAFETY: the caller's.
-        unsafe {
-            if self.skin.is_some() && !rr::scatters(self.hashes()[2]) { self.skin_is_over() } else { self.skin_begins() }
-        }
-    }
-
     /// The depth texture that is bound.
     pub(super) fn bound_depth(&self) -> Option<Arc<Tex>> {
         self.bound.iter().map(|b| &b.tex).find(|t| t.depth()).cloned()
@@ -1503,9 +1476,6 @@ impl Recorder {
     pub(crate) unsafe fn dispatch(&mut self, groups: [u32; 3], indirect: Option<u64>) {
         // SAFETY: the caller's, all the way down.
         unsafe {
-            if self.skin.is_some() {
-                self.skin_is_over();
-            }
             if !self.begin() {
                 return;
             }
