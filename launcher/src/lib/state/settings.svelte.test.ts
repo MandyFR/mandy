@@ -961,7 +961,11 @@ describe('applyMfgDefault', () => {
   })
   test('waits for the first settings read before it writes what the switch adds', async () => {
     const reading = deferred<Values>()
-    const { store, commands } = setup({ loadSettings: () => reading.promise }, {}, { frame_generation: '3x', frame_generator: 'fsr' })
+    const { store, commands } = setup(
+      { loadSettings: () => reading.promise },
+      {},
+      { frame_generation: '3x', frame_generator: 'fsr' },
+    )
     void store.loadValues()
     const applying = store.applyMfgDefault(hardware('NVIDIA GeForce RTX 3090'))
     await Promise.resolve()
