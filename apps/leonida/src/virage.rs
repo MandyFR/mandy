@@ -1,4 +1,4 @@
-//! VIrage's v0.7.2 mapped-title ABI. The benchmark runner supplies the DLL for this process.
+//! VIrage's mapped-title ABI, the same in v0.7.2 and v1.0.0. The benchmark runner supplies the DLL for this process.
 
 use std::{ffi::c_void, os::windows::ffi::OsStrExt, path::Path, sync::OnceLock};
 
@@ -46,10 +46,10 @@ pub fn load() -> Result<()> {
         "Loading VIrage: {}",
         std::io::Error::last_os_error()
     );
-    // Upstream v0.7.2 exports the same callback under Victory and Kelvaroq's names.
+    // Upstream exports the same callback under Victory and Kelvaroq's names.
     let entry = unsafe { GetProcAddress(dll, c"kelvaroq_on_title_mapped".as_ptr().cast()) }
-        .context("The installed VIrage DLL does not export the v0.7.2 mapped-title callback")?;
-    // This export has the signature of VIrage v0.7.2's public mapped-title callback.
+        .context("The installed VIrage DLL does not export the mapped-title callback")?;
+    // This export has the signature of VIrage's public mapped-title callback.
     let callback: MappedTitle = unsafe { std::mem::transmute(entry) };
     ensure!(CALLBACK.set(callback).is_ok(), "VIrage was already loaded");
     std::fs::write(

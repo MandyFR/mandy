@@ -74,6 +74,7 @@ export const COMMAND_NAMES: readonly string[] = [
   'start_benchmark',
   'stop_benchmark',
   'save_benchmark_report',
+  'save_benchmark_frames',
   'copy_info',
   'save_logs',
   'prepare_report',
@@ -141,6 +142,8 @@ export interface Commands {
   startBenchmark(config: Config, request: BenchmarkRequest): Promise<void>
   stopBenchmark(): Promise<void>
   saveBenchmarkReport(png: number[]): Promise<boolean>
+  /** Saves a finished run's frame times for a PortWatch report; false where the player closed the dialog. */
+  saveBenchmarkFrames(id: string): Promise<boolean>
   pcChecks(config: Config, consoleProfile: string, texture: string): Promise<SetupCheck[]>
   pcFix(config: Config, id: string): Promise<string>
   /** Stops the fix under way, when it is one that shows its progress (`onPcFixProgress`). */
@@ -269,6 +272,7 @@ export function createCommands(invoke: InvokeFn): Commands {
     startBenchmark: (config, request) => call('start_benchmark', { config, request }),
     stopBenchmark: () => call('stop_benchmark'),
     saveBenchmarkReport: (png) => call('save_benchmark_report', { png }),
+    saveBenchmarkFrames: (id) => call('save_benchmark_frames', { id }),
     pcChecks: (config, consoleProfile, texture) => call('pc_checks', { config, console: consoleProfile, texture }),
     pcFix: (config, id) => call('pc_fix', { config, id }),
     cancelPcFix: () => call('cancel_pc_fix'),

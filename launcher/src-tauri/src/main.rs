@@ -321,6 +321,31 @@ async fn save_benchmark_report(app: AppHandle, png: Vec<u8>) -> Reply<bool> {
     .map_err(|error| error.to_string())?
 }
 
+/// A finished benchmark's frame times, in a file of the player's choice, for a test report on PortWatch.
+#[tauri::command]
+async fn save_benchmark_frames(app: AppHandle, state: State<'_, Launcher>, id: String) -> Reply<bool> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || {
+        let (track, log) = reply(benchmark::frame_log(&base, &id))?;
+        let Some(file) = app
+            .dialog()
+            .file()
+            .add_filter("CSV", &["csv"])
+            .set_file_name(format!("mandy-{track}-portwatch.csv"))
+            .blocking_save_file()
+        else {
+            return Ok(false);
+        };
+        let path = file.into_path().map_err(|error| error.to_string())?;
+        reply(settings::atomic_write(&path, log.as_bytes()))?;
+        Ok(true)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// Mandy's "Copy my info": the launcher, the PC, the options PLAY passes and the game folder's state, as text.
 #[tauri::command]
 async fn copy_info(state: State<'_, Launcher>, config: Config, diagnostic: bool) -> Reply<String> {
@@ -1749,6 +1774,7 @@ fn main() {
             start_benchmark,
             stop_benchmark,
             save_benchmark_report,
+            save_benchmark_frames,
             copy_info,
             save_logs,
             prepare_report,
