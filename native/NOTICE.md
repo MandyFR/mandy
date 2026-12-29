@@ -118,6 +118,8 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
 - **The engine's own pictures made while the game loads** (`leonida-native-pc` `render/targets_ahead.rs`): Hustler AMD (GPL-3.0-or-later).
 - **A texture that moves before it is filled** (`leonida-native-pc` `render/files_card.rs`): pyrodonkey's Hustler-AMD, by way of Hustler AMD (`2bc16e9`,
   GPL-3.0-or-later).
+- **No barrier on a queue that only copies, on AMD's cards** (`leonida-native-pc` `render/card.rs`, `copy_barriers`, and `render/files_card.rs`): as in the classic
+  renderer, after mynzjerko (`cf59e51`, GPL-3.0-or-later); found also by larp-more-better and by dilih's fork after LarpCeption. Where a list ends is written here.
 - **AMD FSR Ray Regeneration on Radeon RX 9000 cards** (`leonida-native-pc` `render/fsr_regeneration.rs`, `shaders/regeneration_*.hlsl`): Coroq (`ebbf1040`, GPL-3.0-or-later).
 - **Plants thrown up in a field drawn one after the other on an RX 7000** (`leonida-native-pc` `render/programs.rs`): Coroq (`020ea0c9`, GPL-3.0-or-later).
 - **Dull surfaces without their grain in raw reflections** (`leonida-native-pc` `render/rr/energy.rs`, `shaders/rr_energy.hlsl` with `GRAIN`, and `crates/leonida-gpu/src/rr/raw`): Coroq (`energy.hlsl` with `AVERAGE`, `wider.hlsl`, GPL-3.0-or-later), copyright (C) 2026 the Coroq contributors. The distance to the eye is found another way here.
