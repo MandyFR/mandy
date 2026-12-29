@@ -173,8 +173,10 @@ fn composed(said: &Said, rows: Rows) -> Vec<(&'static str, String)> {
             lines.push((line, "none".into()));
         }
     }
-    // At the wheel the button that aims on foot aims from the car.
-    let aims = on("LT").into_iter().find(|name| key(name).is_some_and(is_mouse_button));
+    // At the wheel the button that aims on foot aims from the car, but where it does something else there.
+    let radio = said_of(said, &["radio_wheel"]).unwrap_or_default();
+    let at_the_wheel = |name: &str| is_on(&["Horn", "Handbrake", "Headlights"], name) || radio.iter().any(|has| key(has) == key(name));
+    let aims = on("LT").into_iter().find(|name| key(name).is_some_and(is_mouse_button)).filter(|name| !at_the_wheel(name));
     lines.push(("VehicleAim", aims.unwrap_or("none").to_owned()));
     lines.push(("AutoPadLayout", "0".into()));
     lines
@@ -334,6 +336,11 @@ mod tests {
         // Those of the menus take nothing away, nor those that are asked in a seat only.
         for control in ["confirm", "cancel", "horn", "headlights", "handbrake", "flight_gear"] {
             assert_eq!(lines(&format!("{control} = Mouse1")), ["Mouse1, X", "Mouse2, Z", "Mouse2"], "{control}");
+        }
+        // One of the wheel's has the button that would aim from the car, there.
+        for control in ["horn", "headlights", "handbrake", "radio_wheel"] {
+            assert_eq!(lines(&format!("{control} = Mouse2")), ["Mouse1, X", "Mouse2, Z", "none"], "{control}");
+            assert_eq!(lines(&format!("{control} = Mouse1; shoot_key = Mouse2; aim_key = Mouse1")), ["Mouse2", "Mouse1", "none"], "{control}");
         }
     }
 
