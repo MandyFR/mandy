@@ -526,6 +526,8 @@ pub struct PanelData {
     pub shaders_left: u64,
     /// How long each of the last frames took, in ms, oldest first ([`SPAN_MS`] of them count).
     pub times: Vec<f32>,
+    /// How old a frame is when the card is through with it, in ms, by the driver; none where it does not say.
+    pub latency: Option<f64>,
     /// The card's memory in use and the budget the system gives the game, in MB, as the F1 menu has it.
     pub vram: Option<(u64, u64)>,
     pub ram: Option<Ram>,
@@ -684,6 +686,11 @@ fn parts(data: &PanelData, say: Say) -> Vec<Part> {
         _ => say_with(say, "f3.rendered", &format!("{low:.0}")),
     });
     out.push(row(say("f3.low"), low, String::new()));
+    if let Some(ms) = data.latency {
+        // (Frame generation keeps a frame back on top of it, which the driver does not count here.)
+        let after = if per > 1 { say("f3.without_generated").to_owned() } else { String::new() };
+        out.push(row(say("f3.latency"), say_with(say, "f3.ms", &format!("{ms:.0}")), after));
+    }
     out.push(Part::Curve(curve(&data.times)));
 
     out.push(Part::Rule);
@@ -909,6 +916,7 @@ mod tests {
             card: Some(0.97),
             shaders_left: 0,
             times: vec![29.4; 400],
+            latency: Some(41.6),
             vram: Some((6_560, 7_170)),
             ram: Some(Ram { game: 13_700, free: 9_500, total: 32_400 }),
             preset: "Series X",
@@ -929,6 +937,14 @@ mod tests {
             }
             _ => None,
         })
+    }
+
+    #[test]
+    fn the_latency_is_told_where_the_driver_says_it() {
+        let told = |data: &PanelData| row(data, "f3.latency").map(|r| r.0);
+        assert_eq!(told(&full()).as_deref(), Some("f3.ms f3.without_generated"));
+        assert_eq!(told(&PanelData { per: 1, ..full() }).as_deref(), Some("f3.ms"));
+        assert_eq!(told(&PanelData { latency: None, ..full() }), None);
     }
 
     #[test]
