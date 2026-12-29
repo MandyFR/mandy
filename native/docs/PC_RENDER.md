@@ -771,8 +771,14 @@ one piece of memory in the order it is taken (`plan::Asks`), not a list for each
 
 **What is kept, and what ends it.** Where a buffer lies on the card is kept by each recorder (`Near`) until `Space::gone` is another number: it changes behind
 every granule that loses its memory or gets other memory. A view made for one draw is written into the heap programs see alone; it is written into the other one, runs are
-copied from, only when a run has it (`Recorder::slot_to_copy`), from the same decoded view, which goes with its table. The programs of a segment stay with the
+copied from, only when a run has it (`Recorder::slot_to_copy`), from the same decoded view, which goes with its frame. The programs of a segment stay with the
 recorder until the segment ends.
+
+Draws bring the same views again and again, each in a record of its own. Such a view is made once for a frame and a recorder (`Recorder::own`), and known by the bytes of the record without
+those that say to which place it was written first. That goes for views of buffers alone, and of those that have memory behind them: what a view of a texture shows depends on more than
+its record (whether something was done with it, whether it has twins, whether it is there), and what shows nothing now may show something in the next moment. What was made is forgotten when
+`Space::gone` or `Views::went` is another number, in the middle of a list as well: both are looked at before each question. `Views::went` changes too when lasting views are written
+again because their buffer got the card's memory (`Views::moved`), for copies of them show the title's. Constants that need a slot have one for each address and size: such a view says nothing else.
 
 What came of a run of views is known by what the run says and by the stamps of the tables it reads (`Recorder::known_run`), not of all four of the draw: one of those is another for
 nearly every draw. Such an answer has to be the one the views would give if they were gone through again. So it goes with the copies it names, at each frame and when textures went
@@ -1431,6 +1437,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_RENDER_PLACES_KEPT=0` | where vertices, indices and root views lie on the card is looked up for every draw; without this a recorder keeps it until memory goes or is other memory (`Space::gone`) |
 | `LEONIDA_NATIVE_RENDER_VIEWS_APART=0` | a view of a buffer made for one draw is written into both heaps at once; without this into the one runs are copied from only when it is copied (the line "recorded" counts both) |
 | `LEONIDA_NATIVE_RENDER_RUNS_KEPT=0` | the views of a run are gone through for every draw; without this what came of it is known by the tables it reads, until the frame ends or a view goes (`Recorder::known_run`; the line "recorded" counts them) |
+| `LEONIDA_NATIVE_RENDER_VIEWS_ONCE=0` | a view of a buffer that a draw brings itself is made for that draw alone; without this once for a frame and a recorder, until memory or a view goes (`Recorder::own`; the line "recorded" counts them) |
 | `LEONIDA_NATIVE_RENDER_LIST_COUNTED=1` | every call counts a reference to the list it records into, as before |
 | `LEONIDA_NATIVE_RENDER_DRAWN_BESIDE=0` | the thread that draws with a new pipeline writes it into `drawn.bin` itself, as before; without this a thread of its own does |
 | `LEONIDA_NATIVE_JOB_ORDER=0` | the recording threads take the frame's jobs in the engine's order, not the longest first (`engine/order.rs`); the lists are handed over in the engine's order either way |

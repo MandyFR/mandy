@@ -288,6 +288,8 @@ counts! {
     /// Views of buffers made for one draw, and those of them that were copied into a run.
     own_views,
     own_copied,
+    /// Those that a draw of the frame had made already, and constants in slots of which that is so.
+    own_again,
 }
 
 /// Said once, and counted from there on ([`Renderer::why`]).
@@ -538,6 +540,7 @@ impl Renderer {
         ) + &format!("; {} constants of programs, {} of them where the list had them", n(&c.constants), n(&c.constants_kept))
             + &format!("; {} views of buffers made for one draw, {} of them copied into a run", n(&c.own_views), n(&c.own_copied))
             + &format!("; {} runs of views known by their tables", n(&c.runs_kept))
+            + &format!("; {} views of draws' own that were there", n(&c.own_again))
     }
 }
 
@@ -589,7 +592,7 @@ struct Cell {
     slot: u32,
     /// The word with its short address, 0 where it has none (persistent records: ask their slot).
     short: u32,
-    /// Which of the table's `apart` the view in `slot` is ([`NONE`]: none).
+    /// Which of the recorder's `decoded` the view in `slot` is ([`NONE`]: none).
     apart: u32,
     /// Whether `slot`, `short` and `va` are found out.
     known: bool,
@@ -623,8 +626,15 @@ struct Table {
     stamp: u64,
     /// Words written for it: for whose special entries, and where.
     words: Vec<(WordsKey, u64)>,
-    /// The views made for its entries that stand only where programs see them, and not where runs are copied from ([`Recorder::slot_to_copy`]).
-    apart: Vec<BufferView>,
+}
+
+/// A view of a buffer made for one draw, for others of the frame that bring the same record ([`Recorder::own`]): what is in their cells then.
+#[derive(Clone, Copy)]
+struct Own {
+    slot: u32,
+    short: u32,
+    va: u64,
+    apart: u32,
 }
 
 impl Table {
@@ -632,7 +642,6 @@ impl Table {
     fn none(&mut self) {
         self.cells.clear();
         self.words.clear();
-        self.apart.clear();
         (self.layout, self.ready, self.dirty, self.run, self.stamp) = (0, 0, true, NONE, 0);
     }
 }
@@ -786,6 +795,16 @@ pub(crate) struct Recorder {
     /// Those runs by what they are and the tables they read, in front of that ([`Self::known_run`]), and [`Views::turned`] when they were noted.
     runs: Map<RunKey, (u32, u32)>,
     turned: u64,
+    /// The views of buffers made for draws of this frame, by what their records say ([`super::records::without_origin`]). Of buffers alone, and with memory
+    /// behind them: what is shown of a texture depends on more than its record, and what shows nothing now may show something in the next moment.
+    own: Map<[u64; 4], Own>,
+    /// [`Views::went`] and [`Space::gone`] when the first of them was made: with others they may show memory that is somebody else's.
+    own_of: (u64, u64),
+    /// Slots of this frame with constants, by the card's address and the size: that is all such a view says.
+    own_constants: Map<(u64, u32), u32>,
+    /// The views made for draws of this frame that stand only where programs see them, and not where runs are copied from, and whether that was
+    /// made up for ([`Self::slot_to_copy`]).
+    decoded: Vec<(BufferView, bool)>,
     /// How often textures went from under the views so far ([`Views::let_go_of`]): copies from before that may show one.
     went: u64,
     /// The frame in which the piece and the block of the ring were taken.
@@ -817,6 +836,7 @@ pub(crate) struct Recorder {
     counts_lists: bool,
     keeps_constants: bool,
     keeps_runs: bool,
+    once: bool,
     apart: bool,
 }
 
@@ -885,6 +905,9 @@ fn keeps_constants() -> bool {
 
 /// `LEONIDA_NATIVE_RENDER_VIEWS_APART=0`: a view made for one draw is written where runs are copied from at once, and not when it is copied.
 static APART: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unless_off("LEONIDA_NATIVE_RENDER_VIEWS_APART"));
+
+/// `LEONIDA_NATIVE_RENDER_VIEWS_ONCE=0`: a view made for one draw is made for that one alone, though another of the frame had the same ([`Recorder::own`]).
+static ONCE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unless_off("LEONIDA_NATIVE_RENDER_VIEWS_ONCE"));
 
 /// `LEONIDA_NATIVE_RENDER_RUNS_KEPT=0`: the views of a run are gone through for every draw, whether its tables are the same or not ([`Recorder::known_run`]).
 static RUNS_KEPT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unless_off("LEONIDA_NATIVE_RENDER_RUNS_KEPT"));
@@ -963,6 +986,10 @@ impl Recorder {
             copies: Rows::default(),
             runs: Map::default(),
             turned: 0,
+            own: Map::default(),
+            own_of: (0, 0),
+            own_constants: Map::default(),
+            decoded: Vec::new(),
             went: 0,
             frame: 0,
             beside: Map::default(),
@@ -981,6 +1008,7 @@ impl Recorder {
             counts_lists: counts_lists(),
             keeps_constants: keeps_constants(),
             keeps_runs: *RUNS_KEPT,
+            once: *ONCE,
             apart: *APART,
         })
     }
@@ -1129,6 +1157,10 @@ impl Recorder {
             (self.frame, self.piece.1, self.ring.1) = (frame, PIECE, BLOCK);
             self.copies.clear();
             self.runs.clear();
+            self.own.clear();
+            self.own_constants.clear();
+            // (The cells that name some of these are of tables that are put together anew before anybody asks: see below.)
+            self.decoded.clear();
         }
         self.forget_what_went();
         self.tables.iter_mut().flatten().for_each(|t| t.dirty = true);
@@ -2180,7 +2212,6 @@ impl Recorder {
         (t.dirty, t.layout, t.ready) = (false, layout.address(), ready);
         t.words.clear();
         t.cells.clear();
-        t.apart.clear();
         if ready != 0 {
             // SAFETY: variables of the engine's.
             let (first, delta) = unsafe { (get::<u64>(r.engine.views), get::<u64>(r.engine.views_delta)) };
@@ -2250,6 +2281,16 @@ impl Recorder {
         c
     }
 
+    /// Views of draws' own made before a view went, or memory went or is other memory, are none any more. (Asked for before anything is looked up: what
+    /// changes meanwhile is seen the next time.)
+    #[inline]
+    fn forget_own(&mut self) {
+        let now = (self.r.views.went(), self.r.space.gone());
+        if std::mem::replace(&mut self.own_of, now) != now {
+            self.own.clear();
+        }
+    }
+
     /// What a record says that was made for a draw. (Persistent ones are told from those as their table is put together: [`Self::table`].)
     unsafe fn look_up(&mut self, record: u64) -> Cell {
         if record == 0 {
@@ -2260,6 +2301,13 @@ impl Recorder {
         // SAFETY: the caller's: 32 bytes the engine wrote.
         let words = unsafe { get::<Words>(record as usize) };
         let constants = super::records::constants_of(&words);
+        if self.once && constants.is_none() {
+            self.forget_own();
+            if let Some(&Own { slot, short, va, apart }) = self.own.get(&super::records::without_origin(&words)) {
+                self.tally.own_again += 1;
+                return Cell { record, slot, short, va, apart, ..EMPTY };
+            }
+        }
         let bytes = match constants {
             Some((address, size)) => Some((address, u64::from(size))),
             None => match r.views.raw_view_of(&words) {
@@ -2349,8 +2397,12 @@ impl Recorder {
             && c.apart != NONE
         {
             let at = std::mem::replace(&mut c.apart, NONE);
-            self.tally.own_copied += 1;
-            self.r.views.buffer_plain(slot, &self.tables[n][i].apart[at as usize]);
+            let (view, there) = &mut self.decoded[at as usize];
+            // (Another table's entry may have had it copied.)
+            if !std::mem::replace(there, true) {
+                self.tally.own_copied += 1;
+                self.r.views.buffer_plain(slot, view);
+            }
         }
         slot
     }
@@ -2368,38 +2420,62 @@ impl Recorder {
         if c.slot != NONE {
             return c.slot;
         }
-        let slot = self.ring_slots(1);
-        let mut apart = NONE;
+        let (mut apart, mut key) = (NONE, None);
         // SAFETY: the engine's record of this draw.
-        unsafe {
+        let slot = unsafe {
             match if c.record != 0 && c.va != 0 { Views::constants_at(c.record) } else { None } {
                 Some((_, size)) => {
                     let va = if c.va % 256 == 0 { c.va } else { self.beside(n, i, entry).map_or(0, |(va, _)| va) };
-                    self.r.views.copied(slot, va, size);
+                    self.slot_of_constants(va, size)
                 }
                 None => {
+                    let slot = self.ring_slots(1);
                     if let Some((record, v)) = self.last_view.take()
                         && record == c.record
                     {
                         // (Nearly all of these are never copied from.)
-                        let views = &mut self.tables[n][i].apart;
                         if self.apart {
-                            apart = views.len() as u32;
-                            views.push(v);
+                            apart = self.decoded.len() as u32;
+                            self.decoded.push((v, false));
                         }
-                        self.r.views.buffer_ring(slot, &v, apart == NONE);
+                        let stands = self.r.views.buffer_ring(slot, &v, apart == NONE);
+                        key = (stands && self.once).then(|| super::records::without_origin(&get::<Words>(record as usize)));
                         self.tally.own_views += 1;
                     } else {
                         self.r.views.transient(slot, c.record);
                     }
+                    slot
                 }
             }
+        };
+        if let Some(key) = key
+            && self.own_of == (self.r.views.went(), self.r.space.gone())
+        {
+            let va = if c.va == 0 { self.r.views.va(slot) } else { c.va };
+            self.own.insert(key, Own { slot, short: c.short, va, apart });
         }
         if let Some(cell) = self.tables[n][i].cells.get_mut(entry as usize) {
             (cell.slot, cell.apart) = (slot, apart);
             if cell.va == 0 {
                 cell.va = self.r.views.va(slot);
             }
+        }
+        slot
+    }
+
+    /// A slot of the ring with constants of so many bytes at an address of the card's.
+    fn slot_of_constants(&mut self, va: u64, size: u32) -> u32 {
+        let key = (va, size.min(65536).next_multiple_of(256));
+        if self.once
+            && let Some(&slot) = self.own_constants.get(&key)
+        {
+            self.tally.own_again += 1;
+            return slot;
+        }
+        let slot = self.ring_slots(1);
+        self.r.views.copied(slot, va, size);
+        if self.once {
+            self.own_constants.insert(key, slot);
         }
         slot
     }
@@ -2632,9 +2708,7 @@ impl Recorder {
                         let va = if c.va != 0 { c.va } else if c.slot != NONE { r.views.va(c.slot) } else { 0 };
                         let copy = if va % 256 != 0 { self.beside(n, i, e) } else { None };
                         if let Some((va, size)) = copy {
-                            let slot = self.ring_slots(1);
-                            r.views.copied(slot, va, size);
-                            slot
+                            self.slot_of_constants(va, size)
                         } else {
                             let slot = self.slot_after_cell(n, i, e, c);
                             r.views.slot_word(slot, packed)
@@ -2707,8 +2781,7 @@ impl Recorder {
                         _ => 0,
                     };
                     let (va, size) = if size == 0 { (nothing, 256) } else { (va, size) };
-                    let slot = self.ring_slots(1);
-                    r.views.copied(slot, va, size);
+                    let slot = self.slot_of_constants(va, size);
                     self.set(list, n, param, Kind::Views, r.views.card(slot).ptr);
                     continue;
                 }
