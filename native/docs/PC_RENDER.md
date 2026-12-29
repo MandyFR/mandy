@@ -724,7 +724,7 @@ whatever the scratch place held last: the sky's light came out orange.)
 
 ## Barriers
 
-`layouts.rs`. Every texture is in the layout `COMMON` at both ends of every list of ours. In a list, three things leave it: what shaders write
+`layouts.rs`. Every texture is at home at both ends of every list of ours: in the layout `COMMON`, or in the one below. In a list, three things leave it: what shaders write
 (the engine says so by its barriers and by first uses), targets while they are bound, and depth. A barrier of memory waits for everything before it.
 A texture's change of layout names exactly what is done in the layout it is written in (`Layout::uses`): with "anything by anybody" on both
 sides such a change costs the card 2.6 us, with the use named 0.5 us, whatever else is in the call (`barriers_cost.rs` measures it). With 2,000 to
@@ -733,6 +733,18 @@ sides such a change costs the card 2.6 us, with the use named 0.5 us, whatever e
 No command sees a layout between two changes that wait for it. So what changed a texture several times in front of one command becomes one step from the first
 layout to the last, in as few parts as neighbouring levels and slices allow, in one call (`Tracker::settle`). A part that went to and fro still has everything
 before it waited for, and depth textures that hand texels to another one stay as they were said. `LEONIDA_NATIVE_BARRIERS_SETTLE=0`: step by step, a call each.
+
+**Where targets and depth rest.** AMD's cards keep them packed, and unpack the whole of one on its way to `COMMON`, which is a layout for every queue.
+Measured elsewhere on an RX 6600, a target of 2560x1440 that is drawn into and goes home costs 47 us that way and depth 51 us; by way of
+`DIRECT_QUEUE_COMMON`, which allows the same on the graphics queue alone, 1 to 4 us each (`barriers_cost.rs` measures it on any card). So with AMD's cards, where all the
+title does runs on the graphics queue, that is home for targets and depth (`Tex::near`). It does with the added recording threads, which switch async compute off
+(`engine::threads::one_queue`; the log's line "lists:" has how many ran on each queue); with the title's own five (`LEONIDA_NATIVE_SUBRENDER_WORKERS=5`) home is
+`COMMON` for all. What only shaders write, the twins of depth and the files' textures rest in `COMMON` always. Lists of ours that say their own
+barriers (`Recorder::aside`: the upscalers, Ray Reconstruction, the filters of fog, glass and water) get their textures in `COMMON`, the one layout the older barriers of AMD's,
+Intel's and NVIDIA's libraries can begin with, and give them back in it. Frame Warp is given the title's finished picture in the window's list, which has no
+tracker: `layouts::lay_open` does it there. Who generates pictures is given copies of ours, which rest in `COMMON`; they are copied on the graphics
+queue. Should a list for a compute queue come all the same, the log has a warning ("a list for a compute queue, though async compute is off"). Not by itself under
+Wine, where somebody else decides what a layout means. `LEONIDA_NATIVE_RENDER_NEAR=0` leaves everything in `COMMON`, `=1` does it with any maker's card, to compare the two; the log says at the start which it is.
 
 ## The recorder
 
@@ -1461,6 +1473,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_RENDER_PICTURES_BESIDE=<0\|1>` | generated pictures are made on the engine's queue (`0`) or beside its next frame (`1`); by itself beside it on cards with more than 10 GiB |
 | `LEONIDA_NATIVE_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 5 s |
 | `LEONIDA_NATIVE_RENDER_NOTHING_BY_KIND=0` | views of nothing that programs write to are views to read, as they were |
+| `LEONIDA_NATIVE_RENDER_NEAR=0`, `=1` | targets and depth rest in `COMMON` also with AMD's cards, or in the graphics queue's own layout with any card ("Where targets and depth rest"), to compare |
 | `LEONIDA_NATIVE_RENDER_RAYS=0` | no structures for rays are built: all are empty |
 | `LEONIDA_NATIVE_RENDER_ROWS_ASKED=0` | every row is carried to the title, as it was. Without it the rows of textures the game made without a processor view (function at 0x29134B0, water query targets excepted) are not carried to the title, until it asks for that view (`rows_asked.rs`; lines "rows asked") |
 | `LEONIDA_NATIVE_RENDER_RINGS=0` | the bounds of the particles' emitters stay in the title's memory, across the bus, as they were; without this they are the card's own and come back by a copy (`rings.rs`) |

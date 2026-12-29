@@ -176,6 +176,11 @@ impl ID3D12GraphicsCommandList_Impl for Told_Impl {
     fn ResolveQueryData(&self, h: Ref<ID3D12QueryHeap>, k: D3D12_QUERY_TYPE, a: u32, b: u32, to: Res, at: u64) {
         self.is(format!("queries {:?} {k:?} {a} {b} {:?} {at}", raw(&h), raw(&to)));
     }
+    fn ResourceBarrier(&self, n: u32, all: *const D3D12_RESOURCE_BARRIER) {
+        // SAFETY: what the list was given. (A change of state has seven words; the last four bytes are nobody's.)
+        let each = (0..n as usize).map(|k| bytes(unsafe { all.add(k) }.cast::<[u32; 7]>(), 1));
+        self.is(format!("older barriers {n}: {}", each.collect::<String>()));
+    }
     fn SetMarker(&self, m: u32, d: *const c_void, n: u32) {
         self.is(format!("marker {m} {}", bytes(d.cast::<u8>(), n)));
     }
@@ -187,7 +192,6 @@ impl ID3D12GraphicsCommandList_Impl for Told_Impl {
         ClearState(s: Ref<ID3D12PipelineState>);
         CopyTiles(r: Res, a: *const D3D12_TILED_RESOURCE_COORDINATE, s: *const D3D12_TILE_REGION_SIZE, b: Res, o: u64, f: D3D12_TILE_COPY_FLAGS);
         ResolveSubresource(a: Res, b: u32, c: Res, d: u32, f: DXGI_FORMAT);
-        ResourceBarrier(n: u32, a: *const D3D12_RESOURCE_BARRIER);
         ExecuteBundle(l: Ref<ID3D12GraphicsCommandList>);
         SOSetTargets(f: u32, n: u32, a: *const D3D12_STREAM_OUTPUT_BUFFER_VIEW);
         ClearUnorderedAccessViewUint(g: &D3D12_GPU_DESCRIPTOR_HANDLE, c: &D3D12_CPU_DESCRIPTOR_HANDLE, r: Res, v: *const u32, n: u32, p: *const RECT);
@@ -262,7 +266,8 @@ impl ID3D12GraphicsCommandList7_Impl for Told_Impl {
     }
 }
 
-fn told(broken: bool, slow: Duration) -> (&'static Mutex<Vec<String>>, ID3D12GraphicsCommandList7) {
+/// A list that writes down what it is told, and what it was told.
+pub(in crate::render) fn told(broken: bool, slow: Duration) -> (&'static Mutex<Vec<String>>, ID3D12GraphicsCommandList7) {
     let all: &'static Mutex<Vec<String>> = Box::leak(Box::default());
     (all, Told { all, broken, slow }.into())
 }

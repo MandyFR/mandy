@@ -371,9 +371,14 @@ impl State {
         let read = unsafe {
             let bright = planes[under].colours == BRIGHT;
             let (texture, format_of_it) = (&picture.resource, format);
+            // (Frame Warp takes it in `COMMON` alone. The window's own passes read it at home. Asked once: the player may turn it on or off meanwhile.)
+            let opened = warp::wanted();
+            if opened {
+                super::layouts::lay_open(&list, &picture, true);
+            }
             let turned = if gathers {
                 let of = warp::Picture { texture, size: picture_is, format: format_of_it };
-                let turned = self.warp.before_streamline(&self.device, &list, of, inputs.as_ref(), canvas.is_filled().then_some(size), &mut flight.keeps);
+                let turned = self.warp.before_streamline(opened, &self.device, &list, of, inputs.as_ref(), canvas.is_filled().then_some(size), &mut flight.keeps);
                 turned.map(|(texture, said)| {
                     field = Some(said);
                     texture
@@ -384,8 +389,11 @@ impl State {
                 self.warp.aside();
                 None
             } else {
-                self.warp.shows(&self.device, &list, warp::Picture { texture, size: picture_is, format: format_of_it }, &mut flight.keeps)
+                self.warp.shows(opened, &self.device, &list, warp::Picture { texture, size: picture_is, format: format_of_it }, &mut flight.keeps)
             };
+            if opened {
+                super::layouts::lay_open(&list, &picture, false);
+            }
             let under = || Part { texture: turned.as_ref().unwrap_or(texture), format: format_of_it, bright };
             if let Some((plain, view)) = &plain {
                 let laid = Laid { under: under(), over: None, white: chain.white };

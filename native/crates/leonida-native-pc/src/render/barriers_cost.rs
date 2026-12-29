@@ -154,6 +154,8 @@ fn what_barriers_cost() {
         let six: Vec<ID3D12Resource> = (0..6).map(|_| texture(d, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)).collect();
         let clears = D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0);
         const ANYONE: Way = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COMMON);
+        /// Home of targets and depth where there is no queue but the graphics queue.
+        const NEAR: Way = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON);
         const RT: Way = (D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_LAYOUT_RENDER_TARGET);
         let z = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE;
         let zs: Way = (D3D12_BARRIER_SYNC_DEPTH_STENCIL, z, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE);
@@ -323,6 +325,27 @@ fn what_barriers_cost() {
                     some(l, zs, ANYONE, &t, false);
                 }
             })),
+            ("target and home again, without", Box::new({
+                let t = [target.clone()];
+                move |l| {
+                    some(l, ANYONE, RT, &t, false);
+                    some(l, RT, ANYONE, &t, false);
+                }
+            })),
+            ("the graphics queue's own home: target, without", Box::new({
+                let t = [target.clone()];
+                move |l| {
+                    some(l, NEAR, RT, &t, false);
+                    some(l, RT, NEAR, &t, false);
+                }
+            })),
+            ("the graphics queue's own home: depth, without", Box::new({
+                let t = [depth.clone()];
+                move |l| {
+                    some(l, NEAR, zs, &t, false);
+                    some(l, zs, NEAR, &t, false);
+                }
+            })),
             ("depth and home again (ours today, two)", Box::new({
                 let t = depth.clone();
                 move |l| {
@@ -339,6 +362,8 @@ fn what_barriers_cost() {
                 (&written, D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE)
             } else if name.contains("general read") {
                 (&written, D3D12_BARRIER_LAYOUT_GENERIC_READ)
+            } else if let Some(what) = name.strip_prefix("the graphics queue's own home: ") {
+                (if what.starts_with("depth") { &depth } else { &target }, NEAR.2)
             } else if name.starts_with("a target and read") {
                 (&target, READ)
             } else {

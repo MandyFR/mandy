@@ -1563,3 +1563,9 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - From Darner (`738fa445`, trustno1-coder, GPL-3.0-or-later): one empty heap stays for five seconds on a full card, and what moves together does not go into
   it. That what goes beside the card does not either, and the switch, are ours.
+
+`crates/leonida-native-pc/src/render/layouts.rs` (`Layout::Open`, `Tracker::open`, `lay_open`), `textures.rs` (`Tex::near`), `start.rs` (`rest_near`),
+`barriers_cost.rs` (the graphics queue's own home)
+
+- From Darner (`ef80b712` by Avngr001, `e2862ff6` by trustno1-coder, GPL-3.0-or-later): targets and depth rest in the graphics queue's own layout, by
+  itself with AMD's cards alone. The tests' follower of barriers is ours.
