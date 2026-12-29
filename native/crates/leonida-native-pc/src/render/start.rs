@@ -118,6 +118,19 @@ pub(super) fn broken(device: &ID3D12Device, folder: Option<&Path>) -> Option<Bro
     Some(broken)
 }
 
+/// Whether targets and depth rest in the graphics queue's own layout ([`Textures::on_one_queue`]): with AMD's cards, which gain by it (no other maker's
+/// is known to) and their own driver, not under Wine, or as `LEONIDA_NATIVE_RENDER_NEAR` has it; never beside a second queue.
+fn rest_near(one_queue: bool, amds: bool, wine: bool, asked: Option<&str>) -> bool {
+    one_queue && !super::is_off(asked) && (amds && !wine || asked.is_some_and(|v| v.trim() == "1"))
+}
+
+/// The renderer's textures, with targets and depth where this card, this title and `asked` have them rest.
+fn textures(device: &ID3D12Device, asked: Option<&str>) -> Result<Textures, String> {
+    let near = rest_near(crate::engine::threads::one_queue(), card::radeon().is_some(), crate::panels::on_wine(), asked);
+    tracing::info!("PC renderer: targets and depth rest in {}", if near { "the graphics queue's own layout" } else { "COMMON" });
+    Ok(Textures::new(device)?.on_one_queue(near))
+}
+
 /// The driver would fill the PC over one pipeline: the game begins again without it. (If it could not be put on the list, that would happen again and
 /// again: then the game only ends.)
 fn without_it(is_listed: bool) {
@@ -149,7 +162,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let preload = preload::asked(most);
     let pipelines = Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most).without(broken(&device, folder.as_deref())).guarded(without_it);
     let space = Arc::new(Space::new(&device)?);
-    let textures = Arc::new(Textures::new(&device)?);
+    let textures = Arc::new(textures(&device, std::env::var("LEONIDA_NATIVE_RENDER_NEAR").ok().as_deref())?);
     // (Before the first frame nobody has asked how much memory there is: [`card::small`] does not know yet.)
     card::look();
     let tables = Arc::new(space.near(tables_bytes(std::env::var("LEONIDA_NATIVE_RENDER_TABLES_MB").ok().as_deref(), card::small()))?);
@@ -308,6 +321,39 @@ fn alive(beats: &AtomicU64, waiting: u64, since: Option<Instant>) -> Option<Inst
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn targets_rest_near_by_themselves_on_amds_cards_alone_and_never_beside_a_second_queue() {
+        let rest = |amds, asked| rest_near(true, amds, false, asked);
+        assert_eq!([true, false].map(|amds| rest(amds, None)), [true, false]);
+        let asked = [("0", true), ("off", true), ("1", false), (" 1 ", false), ("what", true), ("what", false), ("", false)];
+        assert_eq!(asked.map(|(asked, amds)| rest(amds, Some(asked))), [false, false, true, true, true, false, false]);
+        assert!(![None, Some("1")].iter().any(|&asked| rest_near(false, true, false, asked) || rest_near(false, false, false, asked)));
+        // Under Wine somebody else decides what a layout means, and nobody has tried it: only who asks for it has it.
+        assert_eq!([None, Some("1")].map(|asked| rest_near(true, true, true, asked)), [false, true]);
+        // (The title has its own five threads here, and its other queues with them.)
+        assert!(!crate::engine::threads::one_queue());
+    }
+
+    /// The renderer starts on a card: what its textures are made in, and what every barrier says of them, goes by whose card it is.
+    #[test]
+    fn on_amds_cards_alone_the_renderer_makes_targets_that_rest_near() {
+        use crate::engine::threads::TEST_ONE_QUEUE;
+        use crate::render::textures::{DEPTH, Shape, TARGET};
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let near = |amds: bool, one_queue: bool, asked: Option<&str>| {
+            card::TEST_RADEON.set(amds.then_some(card::Radeon::Later));
+            TEST_ONE_QUEUE.set(one_queue);
+            let all = textures(&gpu.device, asked).expect("textures");
+            card::TEST_RADEON.set(None);
+            TEST_ONE_QUEUE.set(false);
+            let made = |format, flags| all.make(Shape { dimension: 3, width: 64, height: 64, depth: 1, mips: 1, format, samples: 1, flags }, false).expect("a texture").near;
+            assert_eq!(made(28, TARGET), made(45, DEPTH));
+            made(28, TARGET)
+        };
+        assert_eq!([true, false].map(|amds| near(amds, true, None)), [!crate::panels::on_wine(), false]);
+        assert_eq!([near(true, false, None), near(true, true, Some("0")), near(false, true, Some("1"))], [false, false, true]);
+    }
 
     #[test]
     fn a_small_card_has_a_shorter_buffer_for_tables() {

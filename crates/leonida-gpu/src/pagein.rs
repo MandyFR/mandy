@@ -39,7 +39,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_FLAGS,
-    D3D12_RESIDENCY_FLAG_NONE, ID3D12CommandQueue, ID3D12Device, ID3D12Device3, ID3D12Fence, ID3D12Pageable,
+    D3D12_RESIDENCY_FLAG_NONE, ID3D12Device, ID3D12Device3, ID3D12Fence, ID3D12Pageable,
     ID3D12Resource,
 };
 use windows::core::Interface;
@@ -65,7 +65,7 @@ struct Pending {
     /// known by its `ID3D12CommandQueue` pointer, the interface every
     /// caller of [`gate`] holds; the same queue reached through another
     /// pointer would only be told to wait once more, which is harmless.
-    waited: Vec<ID3D12CommandQueue>,
+    waited: Vec<crate::queues::Queue>,
 }
 
 struct Paging {
@@ -163,7 +163,7 @@ fn pend(texture: ID3D12Resource, fence: Fence) {
 
 /// What an entry let go held: dropped by the caller out of the lock (a last
 /// reference to a texture or a queue goes into the driver).
-type Done = Vec<(ID3D12Resource, Vec<ID3D12CommandQueue>)>;
+type Done = Vec<(ID3D12Resource, Vec<crate::queues::Queue>)>;
 
 /// Takes out the entries whose fence came, their fences back to the free
 /// ones; what they held into `done`, let go by the caller out of the lock.
@@ -195,7 +195,7 @@ fn prune(p: &mut Paging, done: &mut Done) {
 /// queue that finds the mark comes after that `Wait` was put, and lists it
 /// sends then run after it; one that does not find it puts a `Wait` of its
 /// own (twice for one fence on one queue is harmless).
-pub(crate) fn gate(queue: &ID3D12CommandQueue) {
+pub(crate) fn gate(queue: &crate::queues::Queue) {
     if PENDING.load(Ordering::Acquire) == 0 {
         return;
     }
@@ -288,7 +288,7 @@ pub(crate) fn counts() -> [u64; 4] {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// One test at a time over the process's pending entries.
@@ -312,20 +312,14 @@ mod tests {
         }
     }
 
-    /// Every `ExecuteCommandLists` of the workspace's sources (`src` of each
-    /// crate and `apps`; test code aside) has its queue gated first:
-    /// `crate::pagein::gate(` in the code (not a comment) of one of the
-    /// eight lines of code before it. A submission without it would let a
-    /// list read a texture whose memory is still paged in with
-    /// `LEONIDA_ASYNC_RESIDENT` on (a page fault, or a removed device). A
-    /// site that sends no list able to name a title texture says so in a
-    /// comment among those lines with `pagein: not gated:` and why. Test
-    /// code: an item under a `#[cfg(test)]`-like attribute (to its closing
-    /// brace at its indentation), and a module file declared under one,
-    /// with the files below it. The 15 submissions of `crate::host` at
-    /// least must be found: a scan that sees fewer is broken.
-    #[test]
-    fn every_host_submission_is_gated() {
+    /// A source: its path, its lines, their code, and which lines are outside test code.
+    type Source = (std::path::PathBuf, Vec<String>, Vec<String>, Vec<usize>);
+
+    /// The workspace's sources (`src` of each crate and `apps`), test code
+    /// aside: an item under a `#[cfg(test)]`-like attribute (to its closing
+    /// brace at its indentation), and a module file declared under one, with
+    /// the files below it.
+    pub(crate) fn outside_tests() -> Vec<Source> {
         use std::path::{Path, PathBuf};
         fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
             let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -411,7 +405,7 @@ mod tests {
         // Each file's lines outside test items, and the module paths (a
         // file without `.rs`, or a directory) declared under a test
         // attribute.
-        let mut kept: Vec<(PathBuf, Vec<String>, Vec<String>, Vec<usize>)> = Vec::new();
+        let mut kept: Vec<Source> = Vec::new();
         let mut test_modules: Vec<PathBuf> = Vec::new();
         for path in &files {
             let text = std::fs::read_to_string(path).expect("a source");
@@ -456,14 +450,26 @@ mod tests {
             let code = code_lines(&lines);
             kept.push((path.clone(), lines, code, outside));
         }
-        let in_test_module =
-            |path: &Path| test_modules.iter().any(|m| path == m.with_extension("rs") || path.starts_with(m));
+        kept.retain(|(path, ..)| {
+            !test_modules.iter().any(|m| *path == m.with_extension("rs") || path.starts_with(m))
+        });
+        kept
+    }
+
+    /// Every `ExecuteCommandLists` of the sources ([`outside_tests`]) has its queue gated first:
+    /// `crate::pagein::gate(` in the code (not a comment) of one of the
+    /// eight lines of code before it. A submission without it would let a
+    /// list read a texture whose memory is still paged in with
+    /// `LEONIDA_ASYNC_RESIDENT` on (a page fault, or a removed device). A
+    /// site that sends no list able to name a title texture says so in a
+    /// comment among those lines with `pagein: not gated:` and why. The 15
+    /// submissions of `crate::host` at least must be found: a scan that sees
+    /// fewer is broken.
+    #[test]
+    fn every_host_submission_is_gated() {
         let mut sites = 0;
         let mut ungated = Vec::new();
-        for (path, lines, code, outside) in &kept {
-            if in_test_module(path) {
-                continue;
-            }
+        for (path, lines, code, outside) in &outside_tests() {
             for &i in outside {
                 if !code[i].contains("ExecuteCommandLists(") {
                     continue;
@@ -530,7 +536,7 @@ mod tests {
                     .expect("texture");
                 texture.expect("texture")
             };
-            let queue = || device.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC::default()).expect("queue");
+            let queue = || crate::queues::Queue::of_kind(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).expect("queue");
             let (first, second) = (queue(), queue());
 
             // A fence of ours the test signals: pending until then, whatever

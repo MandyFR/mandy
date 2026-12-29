@@ -16,8 +16,9 @@ pub struct Host {
     pub device: ID3D12Device,
 }
 
-/// Serialises GPU/WARP shader tests across modules (concurrent WARP devices
-/// can crash the test process).
+/// Serialises GPU/WARP shader tests across modules: concurrent WARP devices
+/// can hang or crash the test process (cool_fox's runs), and NVIDIA's driver
+/// loses the card where one test makes a queue while another lets go of one.
 #[cfg(test)]
 pub(crate) static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

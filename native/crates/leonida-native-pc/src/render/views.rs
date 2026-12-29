@@ -2790,9 +2790,9 @@ mod tests {
         files.settle();
         assert_eq!((v.is_coming(54), reads(54)), (false, row(0)));
         // On a Mac: lists on their way do not know what is made now. (A queue of the test's, which stands still until it says so.)
-        let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
-        // SAFETY: plain creations and a wait.
-        let (queue, gate) = unsafe { (gpu.device.CreateCommandQueue::<ID3D12CommandQueue>(&desc).unwrap(), gpu.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).unwrap()) };
+        let queue = crate::render::queues::Queue::of_kind(&gpu.device, D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        // SAFETY: a plain creation.
+        let gate = unsafe { gpu.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
         let behind = Behind::new(&gpu.device, [&queue].into_iter()).expect("a fence");
         v.hold_new_memory_back();
         let nothing = vec![0; 16];

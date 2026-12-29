@@ -40,7 +40,7 @@ use super::compiled::{self, NAMELESS, Name};
 use super::desc::{Pipeline, Stage};
 use super::driver::Place;
 use super::filling::{self, Memory};
-use super::finished::Finished;
+use super::finished::{self, Finished, Mark};
 use super::pack::Pack;
 use super::pipelines::{Missing, Pipelines, QUAD_MASK_SHADER};
 use super::start::{Places, broken as known_broken, folder, kept, known};
@@ -121,6 +121,11 @@ impl Ready {
 
     /// If nothing is missing: where the finished half is (without a name: nobody knows).
     fn place(&self) -> Option<Place> {
+        self.said().filter(|place| place.name.is_empty() || self.is_there(place.clone()))
+    }
+
+    /// Where it was when nothing was missing. What is there of it now is another question.
+    fn said(&self) -> Option<Place> {
         let have = std::fs::read(&self.file).unwrap_or_default();
         let have = have.strip_prefix(Self::TAG).and_then(|have| have.strip_prefix(&self.of.to_le_bytes()));
         let Some(([len, made, bytes], name)) = have.and_then(|have| have.split_first_chunk::<24>()).map(|(numbers, name)| {
@@ -130,7 +135,7 @@ impl Ready {
             return None;
         };
         let place = Place { name, made, bytes, ..Default::default() };
-        (len > 0 && self.kept() >= len && (place.name.is_empty() || self.is_there(place.clone()))).then_some(place)
+        (len > 0 && self.kept() >= len).then_some(place)
     }
 
     fn is_there(&self, mut place: Place) -> bool {
@@ -189,12 +194,12 @@ fn nothing_else(asked: &str) -> bool {
     asked.trim() == "only"
 }
 
-/// Removes what says that nothing is missing, and with `all` what was compiled, the names of what is finished and of what the driver crashes on. The lists
-/// of what to compile stay.
+/// Removes what says that nothing is missing, or that what was lost was looked for once ([`Mark`]), and with `all` what was compiled, the names of what is
+/// finished and of what the driver crashes on. The lists of what to compile stay.
 fn gone_from(folder: &Path, all: bool) -> std::io::Result<usize> {
     let ours = |name: &str| {
         let numbered = |of: &str| name.starts_with(of) && name.ends_with(".bin");
-        numbered("ready-") || all && (numbered("finished-") || [compiled::CODE, compiled::LIST, broken::FILE].contains(&name))
+        numbered("ready-") || numbered("repaired-") || all && (numbered("finished-") || numbered("stale-") || [compiled::CODE, compiled::LIST, broken::FILE].contains(&name))
     };
     let mut n = 0;
     for file in std::fs::read_dir(folder)?.flatten().filter(|file| file.file_name().to_str().is_some_and(ours)) {
@@ -403,18 +408,24 @@ fn compiled_for(head: &[u8], places: &Places, files: &[PathBuf], amd: bool) -> b
     let Some(folder) = folder(places) else { return false };
     let Ok(program) = std::env::current_exe() else { return false };
     let ready = Ready::new(&folder, &program, &goes_by(head), files);
-    let place = ready.place();
+    let (said, place) = (ready.said(), ready.place());
     let is = place.is_some();
+    let mark = said.as_ref().and_then(|place| Mark::of(&folder, head, place));
     let asked = std::env::var(LOOKS).unwrap_or_default();
     if asked.trim() == "0" {
         tracing::info!("PC renderer: whether pipelines are missing is not looked at before play ({LOOKS}=0)");
+        finished::watch(mark.filter(|_| is));
         return is;
     }
     if let Some(why) = not_now(&asked) {
         tracing::info!("PC renderer: pipelines that are missing are not made before play: {why}");
+        finished::watch(mark.filter(|_| is));
         return is;
     }
-    if let Some(place) = place {
+    let lost = mark.as_ref().zip(said.as_ref()).is_some_and(|(mark, was)| finished::repairs() && mark.is_stale(was));
+    // (Without room for more what is there has to do.)
+    if let Some(place) = place.filter(|_| !lost || !roomy(&folder)) {
+        finished::watch(mark);
         reads_ahead(place);
         return true;
     }
@@ -423,6 +434,9 @@ fn compiled_for(head: &[u8], places: &Places, files: &[PathBuf], amd: bool) -> b
         return false;
     }
     ready.no_longer();
+    if lost && mark.is_some_and(|mark| mark.settle()) {
+        tracing::info!("PC renderer: some of what the driver had finished is gone: all pipelines are looked at again before play, and what is missing is made");
+    }
     // (What earlier starts took, beside the folder of the pipelines: `apps/game/src/play.rs` goes by it, too.)
     let times = places.pipelines.with_file_name(Times::FILE);
     let mac = crate::panels::on_mac();
@@ -488,6 +502,7 @@ fn compiled_for(head: &[u8], places: &Places, files: &[PathBuf], amd: bool) -> b
             } else if let Err(why) = ready.say(place.as_ref()) {
                 tracing::warn!("PC renderer: {}: {why}; the next start looks again", folder.display());
             }
+            finished::watch(place.as_ref().and_then(|place| Mark::of(&folder, head, place)));
             // (Compiling wrote many times what Windows keeps in memory: what came first is on the drive alone by now.)
             place.into_iter().for_each(reads_ahead);
         }

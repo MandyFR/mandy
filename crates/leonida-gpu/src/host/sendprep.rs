@@ -158,13 +158,13 @@ pub(crate) fn on_graphics<R>(
     host: &super::Host,
     f: impl FnOnce(&windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue) -> R,
 ) -> R {
-    host.with_queue(crate::queues::GRAPHICS, f)
+    host.with_queue(crate::queues::GRAPHICS, |queue| f(queue))
 }
 
 /// `f` with the graphics queue, for a test's own work behind what the layer sent.
 #[cfg(test)]
 pub(crate) fn test_graphics<R>(f: impl FnOnce(&windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue) -> R) -> R {
-    super::host().expect("a D3D12 device").with_queue(crate::queues::GRAPHICS, f)
+    super::host().expect("a D3D12 device").with_queue(crate::queues::GRAPHICS, |queue| f(queue))
 }
 
 /// Boundaries looked at and found not closed, at most, in one call.

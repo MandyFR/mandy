@@ -293,6 +293,9 @@ counts! {
     own_copied,
 }
 
+/// Said once, and counted from there on ([`Renderer::why`]).
+const ANOTHER_QUEUE: &str = "a list for a compute queue, though async compute is off";
+
 impl Renderer {
     #[expect(clippy::too_many_arguments, reason = "the parts it is made of")]
     pub(crate) fn new(
@@ -800,8 +803,6 @@ pub(crate) struct Recorder {
     ring: (u64, u32),
     /// What builds of structures work in.
     bench: Option<structures::Bench>,
-    /// The picture the engine lays the light under skin over right now ([`rr`]).
-    pub(super) skin: Option<Arc<Tex>>,
     /// A draw's own buffer view decoded by [`Self::look_up`], for [`Self::slot_of`] to write without decoding the record again.
     last_view: Option<(u64, BufferView)>,
     /// Words gathered for a table before they are copied into the tables' buffer.
@@ -814,6 +815,8 @@ pub(crate) struct Recorder {
     /// How long the open list is, and how long one gets ([`list_cut`]).
     units: u32,
     cut: u32,
+    /// The same where our own loops over many structures or copies add to it ([`work_cut`]).
+    work_cut: u32,
     /// Switches ([`counts_lists`], [`keeps_constants`]).
     counts_lists: bool,
     keeps_constants: bool,
@@ -831,9 +834,28 @@ pub(crate) struct Recorder {
 /// a list, or 256 copies, and B580s went on being lost in lists of mesh draws.) (`LEONIDA_LIST_CUT` and `LEONIDA_LIST_CUT_MESH`, the
 /// classic renderer's switches.)
 fn list_cut() -> u32 {
+    list_cut_for(asked_cut(), card::intel())
+}
+
+fn asked_cut() -> Option<u32> {
     static ASKED: OnceLock<Option<u32>> = OnceLock::new();
-    let asked = *ASKED.get_or_init(|| std::env::var("LEONIDA_LIST_CUT").ok()?.trim().parse().ok());
-    list_cut_for(asked, card::intel())
+    *ASKED.get_or_init(|| std::env::var("LEONIDA_LIST_CUT").ok()?.trim().parse().ok())
+}
+
+/// How long a list gets in our own loops over many ray structures or copies ([`Recorder::grows`]). There the first kind of Intel's cards is not left
+/// out: at the entry to the world all structures are built at once, thousands of commands in one list, and two A750s were lost at the end of it as the
+/// B580s were. Their draws go on in lists as long as the engine's own.
+fn work_cut() -> u32 {
+    let (of_all, of_work) = (list_cut(), work_cut_for(asked_cut(), card::intel()));
+    if of_work != 0 {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!("PC renderer: a list ends for the next after {of_all} units (0: never), one of structures or copies after {of_work} (LEONIDA_LIST_CUT); {:?}", card::intel()));
+    }
+    of_work
+}
+
+fn work_cut_for(asked: Option<u32>, card: Option<Intel>) -> u32 {
+    asked.unwrap_or(if card.is_some() { 256 } else { 0 })
 }
 
 fn list_cut_for(asked: Option<u32>, card: Option<Intel>) -> u32 {
@@ -949,7 +971,6 @@ impl Recorder {
             piece: (0, PIECE),
             ring: (0, BLOCK),
             bench: None,
-            skin: None,
             last_view: None,
             word_scratch: Vec::new(),
             too_long: false,
@@ -957,6 +978,7 @@ impl Recorder {
             near: Near::new(),
             units: 0,
             cut: list_cut(),
+            work_cut: work_cut(),
             counts_lists: counts_lists(),
             keeps_constants: keeps_constants(),
             apart: *APART,
@@ -1063,7 +1085,7 @@ impl Recorder {
                 }
                 if token == self.token || self.loose {
                     self.units += 1;
-                    if !self.is_long() {
+                    if !self.is_long(self.cut) {
                         return true;
                     }
                 } else {
@@ -1080,6 +1102,10 @@ impl Recorder {
         if self.token == 0 {
             r.why("no list of the engine's to run ours in front of");
             return false;
+        }
+        if self.compute_queue && crate::engine::threads::one_queue() {
+            // (Targets and depth may rest in a layout such a queue does not take: [`super::textures::Tex::near`].)
+            r.why(ANOTHER_QUEUE);
         }
         match r.lists.open(self.compute_queue) {
             Ok(mut open) => {
@@ -1121,11 +1147,11 @@ impl Recorder {
         true
     }
 
-    /// Whether the open list ends before what comes next ([`list_cut`]): not with a query open, which ends in the list it began in, and not while the
+    /// Whether the open list ends before what comes next, if one gets as long as `cut`: not with a query open, which ends in the list it began in, and not while the
     /// engine has no list the next one could run in front of.
-    fn is_long(&self) -> bool {
+    fn is_long(&self, cut: u32) -> bool {
         let c = &self.tracker.counts;
-        self.cut != 0 && self.units + c.emitted as u32 + COPY * c.handed as u32 + mesh_length() > self.cut && self.worked && !self.loose && self.asking.is_empty()
+        cut != 0 && self.units + c.emitted as u32 + COPY * c.handed as u32 + mesh_length() > cut && self.worked && !self.loose && self.asking.is_empty()
     }
 
     /// The open list got work of so many units, and more of the same is to come: that goes on in the next list where this one is long enough.
@@ -1136,9 +1162,11 @@ impl Recorder {
     pub(super) unsafe fn grows(&mut self, list: &mut Borrowed, units: u32) -> Result<bool, String> {
         self.units += units;
         self.worked = true;
-        if !self.is_long() {
+        if !self.is_long(self.work_cut) {
             return Ok(false);
         }
+        // (By itself `begin` goes on with a list that is not too long for draws.)
+        self.end();
         // SAFETY: the caller's.
         if !unsafe { self.begin() } {
             return Err("no list for the rest of long work".to_owned());
@@ -1204,7 +1232,7 @@ impl Recorder {
         self.tell();
     }
 
-    /// Records something of our own in a list by itself, with textures of ours at home for it. `false`: there is no list to be had.
+    /// Records something of our own in a list by itself, with textures of ours in `COMMON` for it. `false`: there is no list to be had.
     ///
     /// # Safety
     /// See [`Self::begin`].
@@ -1217,16 +1245,13 @@ impl Recorder {
         if let Some(open) = &mut self.open {
             self.r.lists.plain(open);
         }
-        textures.iter().for_each(|t| self.tracker.visit(t, Range::whole(t)));
         self.mark(clock::ASIDE, || "lists of our own".into());
         let list = self.list();
-        self.tracker.emit(&list);
-        match &mut self.open {
+        let open = &mut self.open;
+        self.tracker.aside(&list, textures, || match open {
             Some(open) => clock::parts(clock::running(), open, || f(&list)),
             None => f(&list),
-        }
-        textures.iter().for_each(|t| self.tracker.after_visit(t, Range::whole(t)));
-        self.tracker.memory();
+        });
         self.worked = true;
         self.end();
         true
@@ -1243,7 +1268,6 @@ impl Recorder {
         self.tracker.segment();
         // (Between two segments a recorder keeps no texture alive.)
         self.bound.clear();
-        self.skin = None;
         self.program = None;
         self.program_cache = std::array::from_fn(|_| None);
         self.object = 0;
@@ -1384,17 +1408,7 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (targets)", None, None, None);
                 return;
             }
-            let (mut made, mut quad) = made;
-            if (self.skin.is_some() || rr::makes()) && self.skin_turns() {
-                // (Ours went between: this draw begins a list of its own, which knows nothing yet.)
-                let again = if self.begin() { self.graphics_program(bits) } else { None };
-                let bound = again.is_some() && self.bind_targets(&self.list()).is_ok();
-                let Some(again) = again.filter(|_| bound) else {
-                    r.counts.left_out.fetch_add(1, Relaxed);
-                    return;
-                };
-                (made, quad) = again;
-            }
+            let (made, quad) = made;
             let list = self.list();
             self.mark_draw();
             let role = self.role();
@@ -1519,19 +1533,6 @@ impl Recorder {
         self.program.as_ref().map_or([None; 3], |(_, p)| p.hashes())
     }
 
-    /// The first target that is bound for colours.
-    pub(super) fn bound_colour(&self) -> Option<Arc<Tex>> {
-        self.bound.iter().map(|b| &b.tex).find(|t| !t.depth()).cloned()
-    }
-
-    /// Before a draw whose program and targets are known: does the light under skin begin or end with it? Whether ours was recorded for that.
-    unsafe fn skin_turns(&mut self) -> bool {
-        // SAFETY: the caller's.
-        unsafe {
-            if self.skin.is_some() && !rr::scatters(self.hashes()[2]) { self.skin_is_over() } else { self.skin_begins() }
-        }
-    }
-
     /// The depth texture that is bound.
     pub(super) fn bound_depth(&self) -> Option<Arc<Tex>> {
         self.bound.iter().map(|b| &b.tex).find(|t| t.depth()).cloned()
@@ -1549,9 +1550,6 @@ impl Recorder {
     pub(crate) unsafe fn dispatch(&mut self, groups: [u32; 3], indirect: Option<u64>) {
         // SAFETY: the caller's, all the way down.
         unsafe {
-            if self.skin.is_some() {
-                self.skin_is_over();
-            }
             if !self.begin() {
                 return;
             }

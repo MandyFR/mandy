@@ -36,7 +36,7 @@ use windows::core::{HRESULT, Interface};
 use crate::host::transition;
 
 struct ShowQueue {
-    queue: ID3D12CommandQueue,
+    queue: crate::queues::Queue,
     /// Around every call on the queue and every present, from a buffer's index to its present ([`Turn`],
     /// [`present_behind`]): the title's thread and the pacer's.
     calls: Mutex<()>,
@@ -181,18 +181,21 @@ fn made(device: &ID3D12Device) -> Option<&'static ID3D12CommandQueue> {
             None
         }
     });
-    made.as_ref().map(|s| &s.queue)
+    made.as_ref().map(|s| &*s.queue)
 }
 
 fn make(device: &ID3D12Device) -> windows::core::Result<ShowQueue> {
     // SAFETY: plain object creation. Above the graphics queue: its short lists are not to wait for the long ones there.
     unsafe {
         Ok(ShowQueue {
-            queue: device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
-                ..Default::default()
-            })?,
+            queue: crate::queues::Queue::new(
+                device,
+                &D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                    ..Default::default()
+                },
+            )?,
             calls: Mutex::new(()),
             behind: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
             behind_sent: AtomicU64::new(0),

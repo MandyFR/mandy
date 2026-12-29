@@ -941,6 +941,8 @@ impl Shared {
             };
             tracing::info!("PC renderer: {}: a draw waited {:.0} ms for it ({from}); its thread was at work for {:.0} % of that", recipe.programs, micros as f64 / 1000.0, at_work.share());
         }
+        // (Only what a draw waits for: where many threads are at the driver at once, all of them are slower.)
+        let work = (now && matches!(result, Ok((_, true)))).then(|| worked(micros, at_work.share()));
         match &result {
             Ok((_, false)) => slow::spent(On::Compiled, began.elapsed()),
             Ok(_) if began.elapsed() >= LONG && at_work.share() < 50.0 => slow::spent(On::Stood, began.elapsed()),
@@ -961,7 +963,14 @@ impl Shared {
         if there {
             lock(&self.there).push(made.clone());
         }
+        // (The draw has it by now: this may write a file.)
+        work.into_iter().for_each(super::finished::loaded);
     }
+}
+
+/// How long a thread worked that took so many microseconds, `share` of a hundred of them running ([`AtWork::share`]).
+fn worked(micros: u64, share: f64) -> Duration {
+    Duration::from_micros((micros as f64 * share.clamp(0.0, 100.0) / 100.0) as u64)
 }
 
 /// How much of a time a thread has been running, by the processor's own count.
@@ -1657,6 +1666,7 @@ pub(crate) mod tests {
     use super::super::created::{self, plain as state};
     use super::super::pack::tests::{pack, real};
     use super::super::plan::WordsAt;
+    use super::super::queues::Queue;
     use super::*;
     use crate::d3d::tests::{complaints, device};
     use crate::d3d::tests::{buffer, mapped, transition};
@@ -2145,6 +2155,13 @@ pub(crate) mod tests {
         assert!((20.0..120.0).contains(&at_work.share()), "{}", at_work.share());
     }
 
+    /// 193 ms at Windows' lock are no work of the driver's.
+    #[test]
+    fn only_what_a_thread_worked_counts() {
+        let all = [(100_000, 99.0), (193_000, 5.0), (80_000, 104.0), (80_000, -1.0)];
+        assert_eq!(all.map(|(micros, share)| worked(micros, share).as_millis()), [99, 9, 80, 0]);
+    }
+
     /// Somebody who draws finds a thread, however much is made ahead.
     #[test]
     fn not_all_threads_make_things_ahead() {
@@ -2572,7 +2589,7 @@ pub(crate) mod tests {
     /// A depth target of four by four pixels and a queue to draw to it.
     struct Card {
         device: ID3D12Device,
-        queue: ID3D12CommandQueue,
+        queue: Queue,
         allocator: ID3D12CommandAllocator,
         list: ID3D12GraphicsCommandList6,
         fence: ID3D12Fence,
@@ -2588,7 +2605,7 @@ pub(crate) mod tests {
         fn new(device: ID3D12Device) -> Self {
             // SAFETY: plain creations on a live device; the descriptions live through their calls.
             unsafe {
-                let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+                let queue = Queue::of_kind(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
                 let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
                 let list: ID3D12GraphicsCommandList6 = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
                 list.Close().unwrap();

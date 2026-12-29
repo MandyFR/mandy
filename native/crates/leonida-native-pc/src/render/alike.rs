@@ -18,6 +18,7 @@ use windows::core::Interface;
 
 use super::cvv;
 use super::ours::Kind;
+use super::queues::Queue;
 use super::space::{GRANULE, STEP, Space, buffer_desc};
 use crate::d3d::err;
 
@@ -58,7 +59,7 @@ struct Look {
     back: ID3D12Resource,
     fence: ID3D12Fence,
     /// (Kept until it is through.)
-    _gear: (ID3D12CommandQueue, ID3D12CommandAllocator, ID3D12GraphicsCommandList),
+    _gear: (Queue, ID3D12CommandAllocator, ID3D12GraphicsCommandList),
 }
 // SAFETY: objects of Direct3D's, which any thread may use, and addresses that are only read.
 unsafe impl Send for Look {}
@@ -76,7 +77,7 @@ impl Look {
             let back = back.ok_or("no buffer to read back")?;
             super::ours::buffer(D3D12_HEAP_TYPE_READBACK, &back, desc.Width);
             let kind = D3D12_COMMAND_LIST_TYPE_COPY;
-            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).map_err(err("a queue"))?;
+            let queue = Queue::of_kind(device, kind).map_err(err("a queue"))?;
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).map_err(err("an allocator"))?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None).map_err(err("a list"))?;
             super::ours::recording(&allocator, &list);
@@ -262,7 +263,7 @@ fn tried(device: &ID3D12Device, properties: D3D12_HEAP_PROPERTIES, bytes: u64) -
             cpu.byte_add(at as usize).cast::<Word>().write_volatile(word);
         }
         let kind = D3D12_COMMAND_LIST_TYPE_COPY;
-        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).map_err(err("a queue"))?;
+        let queue = Queue::of_kind(device, kind).map_err(err("a queue"))?;
         let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).map_err(err("an allocator"))?;
         let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None).map_err(err("a list"))?;
         super::ours::recording(&allocator, &list);

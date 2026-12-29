@@ -877,9 +877,8 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     if motion.is_some() {
                         map.resource(c"DLSSD.SpecularHitDistance", std::ptr::null_mut());
                     }
-                    // (Nothing in a picture without people: the one before must not stay.)
-                    let skin = rr::skin(render, renderer.space.frames());
-                    map.resource(c"DLSSD.ScreenSpaceSubsurfaceScatteringGuide", skin.as_ref().map_or(std::ptr::null_mut(), |s| s.as_raw()));
+                    // (There is a guide for the light under skin, `DLSSD.ScreenSpaceSubsurfaceScatteringGuide`. With what the engine's draws of it add to
+                    // the picture in it, the library takes the detail of skin for that light and smooths it away: beards, pores and tattoos were gone.)
                     let (of_world, projection) = (found.view.of_world(), found.view.projection);
                     map.pointer(c"WorldToViewMatrix", of_world.as_ptr().cast());
                     map.pointer(c"ViewToClipMatrix", projection.as_ptr().cast());

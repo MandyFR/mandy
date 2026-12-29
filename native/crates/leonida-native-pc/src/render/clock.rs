@@ -29,7 +29,7 @@ const NAMED: [usize; 2] = [36, 14];
 
 /// Without the variable: from so many frames so many are looked at, and the line comes so many later, when the card is through with them. (Lists are
 /// recorded ahead of the frame that ends, so of the first and the last one only a part is: with more of them that matters less.)
-const EVERY: u64 = 3600;
+pub(super) const EVERY: u64 = 3600;
 const LOOKED_AT: u64 = 8;
 const LATER: u64 = 12;
 /// So many frames in a row of at least this length are looked at too, and then none for that reason for so long. (One of a second or more counts for
@@ -118,7 +118,7 @@ impl Clock {
         let count = (marks_of * lists) as u32;
         // SAFETY: plain creations; the descriptions live for the calls.
         unsafe {
-            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).map_err(err("a queue to ask"))?;
+            let queue = super::queues::Queue::of_kind(device, D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err("a queue to ask"))?;
             let rate = queue.GetTimestampFrequency().map_err(err("the card's clock"))? as f64 / 1000.0;
             let mut marks: Option<ID3D12QueryHeap> = None;
             let of = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: count, NodeMask: 0 };

@@ -33,6 +33,7 @@ use super::labels;
 use super::mapper::Mapper;
 use super::noted::{self, Noting};
 use super::objects;
+use super::queues::Queue;
 use super::recorder::{Lists, Open};
 use super::slow::{self, On};
 use crate::d3d::err;
@@ -191,7 +192,7 @@ struct Landing {
 
 /// One of the card's queues.
 struct Card {
-    queue: ID3D12CommandQueue,
+    queue: Queue,
     kind: usize,
     done: ID3D12Fence,
     going: Mutex<Going>,
@@ -200,7 +201,7 @@ struct Card {
 
 /// A queue beside the one for graphics ([`Submission::along`]).
 struct Beside {
-    queue: ID3D12CommandQueue,
+    queue: Queue,
     /// What it waits for, and what waits for it: each call has the next value.
     before: ID3D12Fence,
     behind: ID3D12Fence,
@@ -264,30 +265,24 @@ pub(crate) struct Submission {
 
 impl Submission {
     /// `graphics`: the card's queue that runs the engine's graphics queue. Those for its compute queues are made here.
-    pub(crate) fn new(device: &ID3D12Device, graphics: ID3D12CommandQueue, mapper: Arc<Mapper>) -> Result<Submission, String> {
+    pub(crate) fn new(device: &ID3D12Device, graphics: Queue, mapper: Arc<Mapper>) -> Result<Submission, String> {
         Self::made(device, graphics, mapper, crate::panels::on_mac())
     }
 
     /// `marked`: the card writes down that it came to the end of each call.
-    pub(super) fn made(device: &ID3D12Device, graphics: ID3D12CommandQueue, mapper: Arc<Mapper>, marked: bool) -> Result<Submission, String> {
-        let card = |queue: ID3D12CommandQueue, kind| -> Result<Card, String> {
+    pub(super) fn made(device: &ID3D12Device, graphics: Queue, mapper: Arc<Mapper>, marked: bool) -> Result<Submission, String> {
+        let card = |queue: Queue, kind| -> Result<Card, String> {
             // SAFETY: a plain creation.
             let done = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence for our lists"))?;
             Ok(Card { queue, kind, done, going: Mutex::default(), landing: Mutex::default() })
         };
-        let compute = || {
-            let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() };
-            // SAFETY: a plain creation.
-            card(unsafe { device.CreateCommandQueue(&desc) }.map_err(err("a queue for dispatches"))?, 1)
-        };
+        let compute = || card(Queue::of_kind(device, D3D12_COMMAND_LIST_TYPE_COMPUTE).map_err(err("a queue for dispatches"))?, 1);
         let cards = [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?];
         let beside = || -> Result<Beside, String> {
-            // SAFETY: plain creations.
-            unsafe {
-                let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() });
-                let fence = || device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("a fence for the queue beside"));
-                Ok(Beside { queue: queue.map_err(err("a queue beside"))?, before: fence()?, behind: fence()?, calls: AtomicU64::new(0) })
-            }
+            let queue = Queue::of_kind(device, D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err("a queue beside"))?;
+            // SAFETY: a plain creation.
+            let fence = || unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence for the queue beside"));
+            Ok(Beside { queue, before: fence()?, behind: fence()?, calls: AtomicU64::new(0) })
         };
         let beside = has_one_beside(marked, std::env::var("LEONIDA_NATIVE_QUEUE_BESIDE").ok().as_deref()).then(beside).transpose()?;
         Ok(Submission {
@@ -313,7 +308,7 @@ impl Submission {
     }
 
     /// The card's queue for one of the engine's.
-    pub(crate) fn queue(&self, which: usize) -> &ID3D12CommandQueue {
+    pub(crate) fn queue(&self, which: usize) -> &Queue {
         &self.cards[which].queue
     }
 

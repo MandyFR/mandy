@@ -27,6 +27,7 @@ use super::card::{Intel, Radeon};
 use super::fast::Sum;
 use super::field::{ALIGN, Field};
 use super::mapper::Mapper;
+use super::queues::Queue;
 use super::views::Mapped;
 use crate::d3d::err;
 use crate::title::get;
@@ -501,9 +502,7 @@ impl Rays {
         let own: ID3D12Device5 = device.cast().map_err(err("the device's ray tracing"))?;
         // SAFETY: plain creations; programs of ours, whose root signature stands in each of them.
         let (queue, signature, programs) = unsafe {
-            let queue: ID3D12CommandQueue = device
-                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
-                .map_err(err("the structures' queue"))?;
+            let queue = Queue::of_kind(device, D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err("the structures' queue"))?;
             let signature: ID3D12RootSignature = device.CreateRootSignature(0, CODE[0]).map_err(err("the builds' root signature"))?;
             let make = |code: &[u8]| {
                 let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {

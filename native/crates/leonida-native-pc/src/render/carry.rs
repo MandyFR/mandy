@@ -16,6 +16,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
 use super::mirror::Mirror;
+use super::queues::Queue;
 use crate::d3d::err;
 
 /// The bytes wait for their copy in pieces of memory of this size.
@@ -107,7 +108,7 @@ struct Under {
 /// See the module.
 pub(super) struct Carrier {
     device: ID3D12Device,
-    queue: ID3D12CommandQueue,
+    queue: Queue,
     fence: ID3D12Fence,
     books: Mutex<Books>,
     some: Condvar,
@@ -132,7 +133,7 @@ impl Carrier {
         // SAFETY: plain creations.
         let (queue, fence) = unsafe {
             let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0, ..Default::default() };
-            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&desc).map_err(err("the queue for what the processor writes"))?;
+            let queue = Queue::new(device, &desc).map_err(err("the queue for what the processor writes"))?;
             (queue, device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("its fence"))?)
         };
         Ok(Carrier {
@@ -368,7 +369,7 @@ impl Carrier {
     }
 
     #[cfg(test)]
-    pub(super) fn queue(&self) -> &ID3D12CommandQueue {
+    pub(super) fn queue(&self) -> &Queue {
         &self.queue
     }
 

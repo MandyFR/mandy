@@ -939,6 +939,22 @@ pub(crate) fn recording() -> usize {
     THREADS.load(Ordering::Relaxed)
 }
 
+/// Whether all the title draws and computes goes to the graphics queue: async compute is switched off with the added threads, and only then. For good, once
+/// [`recording_threads`] is through.
+pub(crate) fn one_queue() -> bool {
+    #[cfg(test)]
+    if TEST_ONE_QUEUE.get() {
+        return true;
+    }
+    recording() > BUILT
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`one_queue`] says yes on this thread.
+    pub(crate) static TEST_ONE_QUEUE: Cell<bool> = const { Cell::new(false) };
+}
+
 /// Gives the title in the image at `base` the recording threads
 /// [`asked`] says, if it is a build we have the table
 /// for. Call before any other hook is placed (a detour's moved

@@ -622,10 +622,6 @@ The lines of the first commit that named somebody, with their numbers there. The
 - 1: What glass and water mirror, each point by its own ray of this picture (src/render/rr/own.rs): from Darner.
 - 37: One point far brighter than those around it would be smeared over the picture: it gets as bright as they are, or 48 (Darner's limit).
 
-`crates/leonida-native-pc/shaders/rr_skin.hlsl`
-
-- 1: How much light the engine's scattering under skin adds to the picture, for DLSS Ray Reconstruction (src/render/rr/skin.rs): from Darner.
-
 `crates/leonida-native-pc/shaders/rr_water.hlsl`
 
 - 1: What DLSS wants to know where water stands before what the engine's surfaces say, for its Ray Reconstruction (src/render/rr/water.rs): from Darner.
@@ -917,10 +913,6 @@ The lines of the first commit that named somebody, with their numbers there. The
 `crates/leonida-native-pc/src/render/rr/own.rs`
 
 - 8: a neighbour's already. From Darner's `emit/lower/reflection_color.rs`, which changes the resolves themselves (GPL-3.0-or-later).
-
-`crates/leonida-native-pc/src/render/rr/skin.rs`
-
-- 5: was added. From Darner's `dlss/rr/color_guides.rs` (GPL-3.0-or-later).
 
 `crates/leonida-native-pc/src/render/rr/water.rs`
 
@@ -1460,6 +1452,11 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
 - From Yotikz (Kosko4578, `206b4a4`, `d879c11`, GPL-3.0-or-later).
 
+`../crates/leonida-sooner/src/stages.rs`, `marks.rs`, `seen/emit.rs`, `seen/grids.rs`
+
+- Adapted from WingVIn and the PengVIn contributors (WingVIn `246e034a`, `crates/pengvin-title-jobs/src/native_jobs`: `waiters.rs`, `body/marks.rs`, `visible`,
+  GPL-3.0-or-later). The comparison with the engine's own code and the measure in the game are ours.
+
 `../crates/leonida-sooner/src/hidden.rs`, `waits.rs`
 
 - That these two of the engine's functions are worth another in their place, triangles by eight and jobs by 32 bytes, is after larp-more-better v0.8.1
@@ -1467,6 +1464,11 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 `crates/leonida-native-pc/src/render/reflex.rs` (`Way::Listener`, `follows_limit`), and `latency.rs` and `pcl.rs` of `leonida-core`, which both engines share
 
 - After larp-more-better (its `crates/larp-gpu/src/reflex.rs` of 26 December 2026, GPL-3.0-or-later), and the format in NVIDIA's `pclstats.h`.
+
+`crates/leonida-native-pc/shaders/guides.hlsl` (`kind`)
+
+- From recompdev/tequila (`d3048c85`, `native/crates/tequila-pc/shaders/guides.hlsl`, after NEAT `0b50429`, GPL-3.0-or-later): where the engine keeps something else
+  than a colour for what a surface mirrors head on, by what it is made of. COROQ reads it the same way.
 
 `crates/leonida-native-pc/src/render/files_card.rs` (`room_in_heaps`)
 
@@ -1571,3 +1573,33 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/shaders/stretch.hlsl` (`clean`), `screen.hlsl` (`lifted` in HDR)
 
 - After Tequila 0.8.2 (`6d9d9136`, `0bb9b166`, `7d757965`, `b2ede9d7`, GPL-3.0-or-later); the second is after VK 0.9.2 #1272 (GPL-3.0-or-later) there.
+
+`crates/leonida-native-pc/src/render/crawl.rs` (`WELL`, `Run`)
+
+- From Darner (`0904cb4e`, trustno1-coder, GPL-3.0-or-later): a card that goes well first and crawls later is full, and no copies for NVIDIA's cards under
+  Wine. That only looks at the world count, how many are enough, and that older notes do not count any more, is ours.
+
+`crates/leonida-native-pc/src/engine/order.rs` (`raise`)
+
+- From Darner (`878edf25`, GPL-3.0-or-later; found, made and measured by Baphomet's agent): whoever records a short job goes first too. The switch is ours.
+
+`crates/leonida-native-pc/src/render/files_card.rs` (`new_heap`, `comes`, `Making`)
+
+- From Darner (`529881de`, GPL-3.0-or-later; found, made and measured by Baphomet's agent): heaps for textures get their memory in the background. That the
+  files' thread waits for it and not the card's queue, the counts and the switch are ours.
+
+`crates/leonida-native-pc/src/render/files_card.rs` (`Heap::goes`, `Moves`)
+
+- From Darner (`738fa445`, trustno1-coder, GPL-3.0-or-later): one empty heap stays for five seconds on a full card, and what moves together does not go into
+  it. That what goes beside the card does not either, and the switch, are ours.
+
+`crates/leonida-native-pc/src/render/layouts.rs` (`Layout::Open`, `Tracker::open`, `lay_open`), `textures.rs` (`Tex::near`), `start.rs` (`rest_near`),
+`barriers_cost.rs` (the graphics queue's own home)
+
+- From Darner (`ef80b712` by Avngr001, `e2862ff6` by trustno1-coder, GPL-3.0-or-later): targets and depth rest in the graphics queue's own layout, by
+  itself with AMD's cards alone. The tests' follower of barriers is ours.
+
+`crates/leonida-native-pc/src/render/finished.rs` (`Mark`, `Watch`), `prepare.rs` (`compiled_for`) and `pipelines.rs` (`worked`)
+
+- After Tequila (`3de2fbab`, recompdev, GPL-3.0-or-later): finished pipelines the driver's cache lost are counted in play and made again once, at the next
+  start. That the file's length says it too, that the game's side takes the names back, and AMD's archives are ours.

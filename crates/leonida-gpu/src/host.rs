@@ -63,7 +63,7 @@ thread_local! {
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
-    queues: [ID3D12CommandQueue; 2],
+    queues: [crate::queues::Queue; 2],
     /// Lock serializing host `ExecuteCommandLists`, `Signal`, `Wait`,
     /// `UpdateTileMappings`, PIX `SetMarker`/`BeginEvent`/`EndEvent`, and
     /// swap-chain `Present` calls on `queues[GRAPHICS]` across the title
@@ -98,7 +98,7 @@ pub(crate) struct Host {
     /// The copy queue: copies from upload memory into buffers in the
     /// card's memory, run beside the host queues ([`Host::copy_send`]); its
     /// fence, signalled behind each send.
-    copy_queue: ID3D12CommandQueue,
+    copy_queue: crate::queues::Queue,
     copy_fence: ID3D12Fence,
     /// The last value signalled on `copy_fence` (sent under the submission
     /// lock).
@@ -4637,20 +4637,11 @@ fn create() -> windows::core::Result<Host> {
         // device and its queues stay the system's (only the DXGI factory is
         // its proxy, for the swap chain: `crate::slfg::swap_chain_factory`).
         crate::slfg::device_made(&device);
-        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-            ..Default::default()
-        })?;
-        let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: crate::queues::COMPUTE_TYPE,
-            ..Default::default()
-        })?;
+        let queue = crate::queues::Queue::of_kind(&device, D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+        let compute = crate::queues::Queue::of_kind(&device, crate::queues::COMPUTE_TYPE)?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let compute_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let copy_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_COPY,
-            ..Default::default()
-        })?;
+        let copy_queue = crate::queues::Queue::of_kind(&device, D3D12_COMMAND_LIST_TYPE_COPY)?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
@@ -12841,7 +12832,7 @@ impl Host {
             || self.behind_copies(crate::queues::GRAPHICS),
             || self.graphics_send(crate::queues::SEND_TILES, |_| false),
             || self.sends_made.store(true, Ordering::Relaxed),
-            || crate::submitzones::host(|| self.with_queue(crate::queues::GRAPHICS, send)),
+            || crate::submitzones::host(|| self.with_queue(crate::queues::GRAPHICS, |queue| send(queue))),
         );
     }
 
@@ -13163,7 +13154,7 @@ impl Host {
     /// `Present` / `run_own` calls on the pacer thread cannot race against
     /// graphics queue submissions or signals inside the display driver.
     #[inline]
-    fn with_queue<R>(&self, queue: usize, f: impl FnOnce(&ID3D12CommandQueue) -> R) -> R {
+    fn with_queue<R>(&self, queue: usize, f: impl FnOnce(&crate::queues::Queue) -> R) -> R {
         with_graphics_lock_for(&self.graphics_queue_lock, queue, || {
             crate::reflex::queue_turn();
             let _noted = crate::stall::in_driver();

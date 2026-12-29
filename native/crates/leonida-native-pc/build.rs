@@ -196,7 +196,6 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("rr_objects_reset", "rr_objects", "cs_6_0", "reset", &[]),
     ("rr_objects_keep", "rr_objects", "cs_6_0", "keep", &[]),
     ("rr_own", "rr_own", "cs_6_0", "main", &[]),
-    ("rr_skin", "rr_skin", "cs_6_0", "main", &[]),
     ("rr_water", "rr_water", "cs_6_0", "main", &[]),
     ("sampler_places", "sampler_places", "cs_6_0", "main", &[]),
     ("screen_corner", "screen", "vs_6_6", "corner", &[]),

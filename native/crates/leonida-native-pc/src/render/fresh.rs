@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use super::queues::Queue;
 use super::slow::{self, On};
 use super::submit::lock;
 use crate::d3d::err;
@@ -67,7 +68,7 @@ pub(crate) enum Of {
 
 /// The queues that run lists, and how far they are.
 pub(super) struct Behind {
-    queues: Vec<(ID3D12CommandQueue, ID3D12Fence)>,
+    queues: Vec<(Queue, ID3D12Fence)>,
     /// The values the fences were given and have not come to as far as anybody looked, each with the calls it stands behind; and the last of all.
     told: Mutex<(VecDeque<(u64, u64)>, (u64, u64))>,
     /// The card is through with this many calls.
@@ -78,9 +79,9 @@ pub(super) struct Behind {
 }
 
 impl Behind {
-    pub(super) fn new<'a>(device: &ID3D12Device, queues: impl Iterator<Item = &'a ID3D12CommandQueue>) -> Result<Behind, String> {
+    pub(super) fn new<'a>(device: &ID3D12Device, queues: impl Iterator<Item = &'a Queue>) -> Result<Behind, String> {
         // SAFETY: plain creations.
-        let with = |q: &ID3D12CommandQueue| Ok((q.clone(), unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence for new memory"))?));
+        let with = |q: &Queue| Ok((q.clone(), unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence for new memory"))?));
         Ok(Behind {
             queues: queues.map(with).collect::<Result<_, String>>()?,
             told: Mutex::default(),

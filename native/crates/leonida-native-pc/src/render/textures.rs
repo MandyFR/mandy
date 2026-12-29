@@ -150,6 +150,9 @@ impl InPlace {
 /// A texture of ours.
 pub(crate) struct Tex {
     pub(crate) resource: ID3D12Resource,
+    /// At home it is in `DIRECT_QUEUE_COMMON`, not in `COMMON`: a target or depth, where nothing runs but on the graphics queue
+    /// ([`Textures::on_one_queue`]).
+    pub(crate) near: bool,
     /// Told apart for good (an object's address is used again).
     pub(crate) id: u32,
     /// The title's description it was made from.
@@ -494,6 +497,8 @@ impl Tex {
 struct Cards {
     /// Of [`STAND_INS`]: whether the other one is needed.
     stand_in: [bool; STAND_INS.len()],
+    /// See [`Textures::on_one_queue`].
+    one_queue: bool,
     device: ID3D12Device10,
 }
 
@@ -613,7 +618,7 @@ impl Textures {
     pub(crate) fn new(device: &ID3D12Device) -> Result<Textures, String> {
         let stand_in = STAND_INS.map(|(f, _)| super::formats::refused(device, DXGI_FORMAT(f as i32)));
         Ok(Textures {
-            cards: Cards { stand_in, device: device.cast().map_err(err("the device is no ID3D12Device10"))? },
+            cards: Cards { stand_in, one_queue: false, device: device.cast().map_err(err("the device is no ID3D12Device10"))? },
             by_object: RwLock::default(),
             targets: RwLock::default(),
             copied: RwLock::default(),
@@ -637,6 +642,13 @@ impl Textures {
             ahead: Default::default(),
             in_play: Default::default(),
         })
+    }
+
+    /// `one`: everything that uses these textures runs on the graphics queue. Targets and depth then rest in its own layout ([`Tex::near`]). AMD's cards
+    /// keep both packed, and unpack the whole of one on its way to `COMMON`. (origin: NOTICE.md; `barriers_cost.rs` measures it)
+    pub(crate) fn on_one_queue(mut self, one: bool) -> Textures {
+        self.cards.one_queue = one;
+        self
     }
 
     /// Who is told the object of each texture that is made, on the thread that needed it. (Once.)
@@ -716,9 +728,17 @@ impl Textures {
         }
     }
 
-    /// Memory of the card's for a texture, and the texture in it.
+    /// Whether a texture of ours made with these flags is one of those. (The twins of depth are not, which are neither.)
+    fn near(&self, flags: u32) -> bool {
+        self.cards.one_queue && flags & (TARGET | DEPTH) != 0
+    }
+
+    /// Memory of the card's for a texture, and the texture in it, at home.
     fn create(&self, title: &Shape, format: u32, flags: u32, casts: &[u32]) -> windows::core::Result<Option<ID3D12Resource>> {
         let list: Vec<DXGI_FORMAT> = casts.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
+        let at_home = if self.near(flags) { D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON } else { D3D12_BARRIER_LAYOUT_COMMON };
+        #[cfg(test)]
+        tests::MADE_IN.with_borrow_mut(|all| all.push(at_home));
         let mut r: Option<ID3D12Resource> = None;
         // SAFETY: a plain creation; the descriptions and the list live for the call.
         unsafe {
@@ -726,7 +746,7 @@ impl Textures {
                 &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
                 D3D12_HEAP_FLAG_NONE,
                 &Self::describe(title, format, flags),
-                D3D12_BARRIER_LAYOUT_COMMON,
+                at_home,
                 None,
                 None,
                 if list.is_empty() { None } else { Some(&list) },
@@ -870,6 +890,8 @@ impl Textures {
     fn stands_for(&self, t: &Tex, resource: ID3D12Resource) -> Tex {
         Tex {
             resource,
+            // (Made in `COMMON`, and no target on the card, whatever its flags say here.)
+            near: false,
             id: self.next.fetch_add(1, Relaxed),
             title: t.title,
             format: t.format,
@@ -1079,7 +1101,7 @@ impl Textures {
         }
         let twins = Twinned { bytes: of_twins, ..Default::default() };
         let tex =
-            Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twinned, twins, bytes, in_place: None, laid: 0, since: super::fresh::now(), used: stale::Used::now(), looked: AtomicU32::new(0), shared: AtomicBool::new(false) };
+            Tex { resource, near: self.near(flags), id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twinned, twins, bytes, in_place: None, laid: 0, since: super::fresh::now(), used: stale::Used::now(), looked: AtomicU32::new(0), shared: AtomicBool::new(false) };
         if twinned && !twins_when_written() {
             let twins = self.make_twins(&tex)?;
             *tex.twins.there.write().unwrap_or_else(|e| e.into_inner()) = Some(twins);
@@ -1577,7 +1599,7 @@ fn lies(all: &[(usize, Arc<Tex>)]) -> Vec<stale::Lies> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::render) mod tests {
     use super::*;
     use crate::render::pipelines::tests::compiled;
     use crate::render::testgpu::Gpu;
@@ -1585,6 +1607,8 @@ mod tests {
     thread_local! {
         /// What another thread does while a texture is made and not known yet ([`Textures::of`]).
         pub(super) static MEANWHILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+        /// The layouts textures were made in on this thread, one after the other ([`Textures::create`]).
+        pub(in crate::render) static MADE_IN: std::cell::RefCell<Vec<D3D12_BARRIER_LAYOUT>> = const { std::cell::RefCell::new(Vec::new()) };
         /// In place of the switch ([`super::twins_when_written`]).
         pub(super) static WHEN_WRITTEN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     }

@@ -129,7 +129,7 @@ impl Recorder {
             }
             self.barriers();
             let r = self.shared();
-            let list = self.list();
+            let mut list = self.list();
             self.mark(clock::STRUCTURES, || "structures for rays".into());
             self.tracker.memory();
             self.tracker.emit(&list);
@@ -146,9 +146,11 @@ impl Recorder {
                 }
                 debug_assert!(room != 0);
                 list.CopyRaytracingAccelerationStructure(to, from, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
-                self.units += BUILD;
                 r.rays.made_small(from, to);
                 r.rays.counts.made_small.fetch_add(1, Relaxed);
+                if let Err(why) = self.grows(&mut list, BUILD) {
+                    return r.why(&why);
+                }
             }
             rays::barrier(&list);
             self.tracker.memory();
@@ -610,6 +612,9 @@ impl Recorder {
                 };
                 list.CopyBufferRegion(buffer, to, &bench.buffer, at - bench.va, 8);
                 copied = true;
+                if let Err(why) = self.grows(&mut list, COPY) {
+                    return r.why(&why);
+                }
             }
             if copied {
                 rays::barrier(&list);
