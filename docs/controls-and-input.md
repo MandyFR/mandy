@@ -97,7 +97,7 @@ Several ports of the game keep their keys in a file named `bindings.ini`. `F1` �
 
   **To take off in a plane:** hold the left mouse button until the plane is fast, then hold `S` as well to pull the nose up. The letters are places, as everywhere in these layouts: on an AZERTY keyboard `W` is `Z`, `A` is `Q` and `Q` is `A`, so nose down is `Z`, roll is `Q` / `D` and the rudder is `A` / `E`; `S`, `E`, `D` and `G` are the same. The keys that shoot and aim on foot (`X` and `Z`; `X` and `W` on AZERTY) are throttle and brake too, for a trackpad. With the phone up you fly on, and the clicks are still throttle and brake: choose there with the arrow keys and `Enter`. Turn NumLock on to use the numpad.
 
-  **In the Native engine this is new:** `W` and `S` were throttle and brake in the pilot's seat there, as in a car, and only the numpad moved the nose. Now `W` and `S` move the nose, and the left mouse button accelerates. In cars and boats nothing changed. To have the old keys back, set these four rows in `F1` → Keys → Aircraft; all four, for a key you give to one row stays in another that has it:
+  **In the Native engine this is new:** with keyboard driving on, as in Classic PC, `W` and `S` were throttle and brake in the pilot's seat there, as in a car, and only the numpad moved the nose. Now `W` and `S` move the nose, and the left mouse button accelerates. In cars and boats nothing changed. To have the old keys back, set these four rows in `F1` → Keys → Aircraft; all four, for a key you give to one row stays in another that has it:
 
   | Row | Key |
   |---|---|
@@ -106,7 +106,7 @@ Several ports of the game keep their keys in a file named `bindings.ini`. `F1` �
   | `Nose down` | `I`, or `Num8` |
   | `Nose up` | `K`, or `Num5` |
 
-  Either mouse button still accelerates and brakes then, and `I` and `K` turn the camera only outside the pilot's seat. Any other free key does as well.
+  The left and right click still accelerate and brake then, and `I` and `K` turn the camera only outside the pilot's seat. Any other free key does as well. A row of `F1` takes one key, so `Num+` and `Num-` do nothing any more, nor do `Num8` and `Num5` with the nose on `I` and `K`. To keep both, name both in `controls.ini`: `flight_throttle_up = W, NUMADD`, `flight_throttle_down = S, NUMSUBTRACT`, `flight_pitch_down = I, NUM8`, `flight_pitch_up = K, NUM5`.
 
   Keys you gave an aircraft yourself stay. With `Nose up` on `N` and `Nose down` on `O`, say, the way out until now for a keyboard without a numpad, both go on working; `W` and `S` move the nose too, so accelerate with the left mouse button.
 
