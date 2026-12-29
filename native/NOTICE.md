@@ -1665,6 +1665,10 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After Darner (`171b59a8`, `ee044498`, `19d01ee0`, `602a3fa7`, GPL-3.0-or-later); the cells' width was found by larp-more-better and Tequila.
 
+`crates/leonida-native-pc/src/render/recorder.rs` (`rows_end`) and `../apps/leonida/src/tree_reflections.rs`
+
+- After Tequila (requests 375 and 382, GPL-3.0-or-later).
+
 `../apps/leonida/src/many_doors.rs`, `no_model.rs`, `sound_effects.rs` and `lists_of_returns.rs`
 
 - After Coroq (v1.6.0, GPL-3.0-or-later).
