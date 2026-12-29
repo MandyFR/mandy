@@ -12,10 +12,14 @@
 //!
 //! A picture narrower than 16:9 can have an interface of its shape as well. The engine gives that all of its picture by itself; only what fills the
 //! whole of it would lose its sides, and is shown whole too.
+//!
+//! What the engine lays out, draws and shows for 16:9 besides (the HUD, menus and pages, films, title cards, the mini-games) goes to the edges of a
+//! wider picture then, or is stretched over it. `leonida-wide` puts it where it is at 16:9 ([`keep_shapes`]).
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::Acquire;
 
 use leonida_native_game::hooks::Function;
+use leonida_wide::{Loader, Picture};
 
 /// Where the engine passes over the narrowing if the interface's picture is no wider than 16:9: `jbe`, and where it goes stays.
 const NARROWS: usize = 0x032B_E289;
@@ -53,6 +57,29 @@ pub(crate) unsafe fn install(base: usize) -> Result<(), String> {
     }
     tracing::info!("the engine: its interface has all of the wide picture");
     Ok(())
+}
+
+const LOADER: Loader = Loader {
+    // SAFETY (all three): as the callers have it, which is what these ask for.
+    call_site: |site, old, ours| unsafe { leonida_native_loader::call_site(site, old, ours) }.map_err(|e| e.to_string()),
+    call_stub: |at, old, code| unsafe { leonida_native_loader::call_stub(at, old, code) }.map_err(|e| e.to_string()),
+    detour: |at, entry, ours, original| unsafe { leonida_native_loader::detour(at, entry, &[], ours, original) }.map_err(|e| e.to_string()),
+};
+
+/// What the engine makes for 16:9 keeps its place and its shape on a picture of the size `output`, whose interface has the size `interface`. `edges`:
+/// what is in the HUD and the menus stands at the picture's edges and not in its 16:9 middle. What does not fit the program is left as the engine has
+/// it, and so is everything on a picture that is not wider than 16:9.
+///
+/// # Safety
+/// As [`install`], which was called.
+pub(crate) unsafe fn keep_shapes(base: usize, output: (u32, u32), interface: (u32, u32), edges: bool) {
+    // SAFETY: by contract.
+    for (part, done) in unsafe { leonida_wide::install(base, &LOADER, &Picture { output, interface, edges }) } {
+        match done {
+            Ok(()) => tracing::info!("the engine: {part}"),
+            Err(why) => tracing::warn!("the engine: not so that {part}: {why}"),
+        }
+    }
 }
 
 /// Before [`LAYS_OUT`].
@@ -97,6 +124,62 @@ fn middle([left, top, width, height]: [i32; 4], narrow: Option<(u32, u32)>) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `LEONIDA_NATIVE_TEST_PROGRAM=<the game's exe>`: laid out in memory, where none of it runs, with every change of the engine's and those for a wide
+    /// picture, in the order of a start. So each place has the bytes that whatever goes there expects, and no two want the same.
+    #[test]
+    #[ignore = "needs the game's program (LEONIDA_NATIVE_TEST_PROGRAM)"]
+    fn all_of_a_wide_picture_fits_the_program_and_the_engines_other_changes() {
+        let file = std::fs::read(std::env::var("LEONIDA_NATIVE_TEST_PROGRAM").unwrap()).unwrap();
+        for (i, output) in [(5120, 1440), (3440, 1440), (2560, 1080), (3840, 1600), (3840, 1200), (3840, 1080), (5120, 2160), (3840, 2400)].into_iter().enumerate() {
+            let base = laid_out(&file);
+            let interface = crate::engine::budget::interface_size(output.0, output.1);
+            // SAFETY: memory laid out like the program, of which nothing ever runs.
+            unsafe {
+                if i == 0 {
+                    // (Some of these go in once in a process.)
+                    crate::engine::install(base).unwrap();
+                }
+                crate::engine::budget::fit(base, output.0, output.1).unwrap();
+                crate::engine::shapes::fit(base, output.0, output.1).unwrap();
+                install(base).unwrap();
+                let parts = leonida_wide::install(base, &LOADER, &Picture { output, interface, edges: i % 2 == 1 });
+                assert_eq!(!parts.is_empty(), leonida_wide::wide(output), "{output:?}");
+                parts.iter().for_each(|(part, done)| assert_eq!(done, &Ok(()), "{output:?}: {part}"));
+                crate::engine::map_cursor::install(base, interface).unwrap();
+            }
+        }
+    }
+
+    /// The program in memory as Windows would lay it out, for good.
+    fn laid_out(file: &[u8]) -> usize {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+        const PREFERRED: u64 = 0x1_4000_0000;
+        let info = leonida_native_pe::ImageInfo::parse(file).unwrap();
+        // SAFETY: memory of the test's own, as large as the program says.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), info.size_of_image as usize, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        // SAFETY: the headers and the sections lie in the program.
+        let put = |at: usize, bytes: &[u8]| unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (base + at) as *mut u8, bytes.len()) };
+        let held = |s: &leonida_native_pe::SectionInfo| &file[s.file_offset as usize..][..s.file_size.min(s.virtual_size) as usize];
+        put(0, &file[..0x400]);
+        info.sections.iter().for_each(|s| put(s.rva as usize, held(s)));
+        // Its own addresses, for where it lies now.
+        let mut blocks = held(info.sections.iter().find(|s| s.name.starts_with(".reloc")).expect("it can be moved"));
+        while let Some((head, rest)) = blocks.split_first_chunk::<8>() {
+            let [page, bytes] = [0, 4].map(|at| u32::from_le_bytes(head[at..at + 4].try_into().unwrap()) as usize);
+            if bytes < 8 {
+                break;
+            }
+            for entry in rest[..bytes - 8].chunks_exact(2).map(|e| u16::from_le_bytes([e[0], e[1]])).filter(|e| e >> 12 == 10) {
+                let place = (base + page + usize::from(entry & 0xFFF)) as *mut u64;
+                // SAFETY: the table names places in the program.
+                unsafe { place.write_unaligned(place.read_unaligned() - PREFERRED + base as u64) };
+            }
+            blocks = &rest[bytes - 8..];
+        }
+        base
+    }
 
     #[test]
     fn a_film_that_fills_a_wide_place_is_shown_whole_in_its_middle() {

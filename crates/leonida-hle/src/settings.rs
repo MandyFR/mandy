@@ -1195,11 +1195,10 @@ fn wide_ran() -> bool {
     WIDE.get().is_some()
 }
 
-/// Whether a wide screen's interface was asked for in the middle
-/// (`hud_placement`, or the experimental virtual HUD, which goes with it).
-pub fn interface_centred() -> bool {
-    leonida_gpu::hud_layout::virtual_hud()
-        || state().as_ref().is_some_and(|s| wanted_in(&s.opts, Target::HudPlacement) == Some(0.0))
+/// Whether a wide screen's HUD and menus were asked for at its edges
+/// (`hud_placement`), and not in its 16:9 middle.
+pub fn interface_at_the_edges() -> bool {
+    state().as_ref().is_some_and(|s| wanted_in(&s.opts, Target::HudPlacement) == Some(1.0))
 }
 
 /// The interface's size asked for (`hud_scale`), none at its default.
@@ -1328,10 +1327,7 @@ pub fn load(path: PathBuf) {
     // What `default` gives the output size: worked out whatever the file
     // says of it, so the menu's `default` row names it, and used only while
     // neither the environment nor the file gives a size.
-    let placed = opts.iter().find(|o| o.def.target == Target::HudPlacement);
-    let centred = leonida_gpu::hud_layout::virtual_hud()
-        || placed.and_then(|o| o.env.as_ref().map(|e| e.1).or(o.wanted.map(|i| o.def.choices[i].value))) == Some(0.0);
-    let auto = auto_output(wide_on() && !centred);
+    let auto = auto_output(wide_on() && !leonida_gpu::hud_layout::virtual_hud());
     if let Some(o) = opts.iter_mut().find(|o| matches!(o.def.target, Target::OutputSize { .. })) {
         o.auto = auto.map(|(v, _)| v);
     }

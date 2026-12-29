@@ -73,6 +73,10 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
 - **The interface of wide pictures** (native `leonida-native-pc`: `engine/wide_interface.rs`): that the title's interface goes by 16:9 at two
   places, and which, was found by outcome's VI-Ultrawide. No code was copied. The interface's picture, its size and its
   rows in F1 are LooN's patch for Darner.
+- **The HUD, menus, films and mini-games of wide pictures** (`crates/leonida-wide`, and of both engines' shader converters `emit/by_hash/moved.rs` and the
+  last rule of `emit/by_hash/code.rs`): UnknownSafe's pull request 170 of larp-more-better on GTA Hub (GPL-3.0-or-later). Written for this tree: the title's
+  code known by its length and hash, one crate for both engines, and of a shader's stretch the new words alone. It takes the place of VI-Ultrawide's fix for
+  the prompts.
 - **The filters for fog and for water's reflections** (native `leonida-native-pc`: `render/smooth.rs`, `shaders/fog_even.hlsl`, `shaders/water_gather.hlsl`):
   from **PengVIn** 0.3.3, commit `868b0c8` (`external/fog`, `external/water`; radicle.network, `rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b`, GPL-3.0),
   the port for Linux. The filters, their numbers and the places in the title's programs are PengVIn's; Darner wrote them for Direct3D 12, behind

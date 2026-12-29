@@ -24,6 +24,7 @@ leonida-sooner = { path = "crates/leonida-sooner" }
 leonida-time-left = { path = "crates/leonida-time-left" }
 leonida-tracy = { path = "crates/leonida-tracy" }
 leonida-ultrawide = { path = "crates/leonida-ultrawide" }
+leonida-wide = { path = "crates/leonida-wide" }
 leonida-menu = { path = "crates/leonida-menu" }
 leonida-lua = { path = "crates/leonida-lua" }
 leonida-mp = { path = "crates/leonida-mp" }

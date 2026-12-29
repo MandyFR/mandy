@@ -1,15 +1,18 @@
 //! The output size of the run, given to the title before it runs: one of its own as it is, a wide one by changing the
-//! title for it (`leonida-ultrawide`: the picture's shape and the interface over the whole width) or, when the
-//! interface was asked for in the middle, by [`crate::hooks::ultrawide_output`]. One or the other, never both: they
-//! change the same places. On a 16:9 screen nothing of either is made.
+//! title for it (`leonida-ultrawide`: the picture's shape and the interface over the whole width). What the title
+//! lays out, draws and shows for 16:9 then keeps its place and its shape on the wide picture (`leonida-wide`). On a
+//! 16:9 screen nothing of either is made.
 //!
-//! `LEONIDA_ULTRAWIDE=0` leaves the first out (the two sizes of the second are then what a wide screen gets).
+//! With `LEONIDA_ULTRAWIDE=0`, or the experimental virtual HUD, two sizes are given by
+//! [`crate::hooks::ultrawide_output`] instead, the whole interface 16:9 in the middle. One way or the other, never both:
+//! they change the same places.
 
 use anyhow::{Context, Result};
 use leonida_core::switch;
 use leonida_hle::settings;
 use leonida_loader::LoadedImage;
 use leonida_ultrawide::{Options, Way};
+use leonida_wide::{Loader, Picture};
 
 use crate::hooks::{RETAIL_BUILD, ui_pool_bytes_for_layout, ui_pool_for_resolution, ui_pool_patch};
 
@@ -49,6 +52,41 @@ fn options(res: (u32, u32), series_s: bool) -> Options {
     }
 }
 
+const LOADER: Loader = Loader {
+    // SAFETY (all three): as the callers have it, which is what these ask for.
+    call_site: |site, old, ours| {
+        unsafe { leonida_loader::call_site(site, old, ours) }.map_err(|e| e.to_string())
+    },
+    call_stub: |at, old, code| {
+        unsafe { leonida_loader::call_stub(at, old, code) }.map_err(|e| e.to_string())
+    },
+    detour: |at, entry, ours, original| {
+        unsafe { leonida_loader::detour(at, entry, &[], ours, original) }.map_err(|e| e.to_string())
+    },
+};
+
+/// What the title makes for 16:9 keeps its place and its shape on a picture of the size `output`, whose interface is
+/// laid out at `interface`. What does not fit the title is left as the title has it, and so is everything on a picture
+/// that is not wider than 16:9.
+///
+/// # Safety
+/// The title's image of [`RETAIL_BUILD`] is mapped at `base`, nothing of it runs yet, and `leonida-ultrawide` changed
+/// it for these sizes.
+unsafe fn keep_shapes(base: usize, output: (u32, u32), interface: (u32, u32), edges: bool) {
+    let picture = Picture {
+        output,
+        interface,
+        edges,
+    };
+    // SAFETY: by contract.
+    for (part, done) in unsafe { leonida_wide::install(base, &LOADER, &picture) } {
+        match done {
+            Ok(()) => tracing::info!("wide picture: {part}"),
+            Err(why) => tracing::warn!("wide picture: not so that {part}: {why}"),
+        }
+    }
+}
+
 /// Changes the title for `res`: everything, or nothing and the reason.
 fn whole(image: &LoadedImage, hash: &str, series_s: bool, res: (u32, u32)) -> Result<(), String> {
     if hash != RETAIL_BUILD {
@@ -68,7 +106,12 @@ fn whole(image: &LoadedImage, hash: &str, series_s: bool, res: (u32, u32)) -> Re
             vec![pool],
         )
     }?;
-    leonida_menu::hud::interface_to_the_edges();
+    let edges = settings::interface_at_the_edges();
+    if edges {
+        leonida_menu::hud::interface_to_the_edges();
+    }
+    // SAFETY: as above, and changed for this size.
+    unsafe { keep_shapes(image.base(), res, ui, edges) };
     settings::wide_ready(leonida_ultrawide::plane_supported(&o).then_some(ui));
     println!(
         "resolution     {}x{}: the game changed for it in {changed} places, its interface laid out at {}x{}",
@@ -94,7 +137,7 @@ fn listed_instead(image: &LoadedImage, hash: &str, series_s: bool, res: (u32, u3
     ui_pool_for_resolution(hash, image.base(), series_s, (w, h));
 }
 
-/// The interface in the middle, 16:9, on a wide output.
+/// The whole interface in the middle, 16:9, on a wide output.
 fn centred(
     image: &LoadedImage,
     hash: &str,
@@ -131,7 +174,11 @@ pub fn output(image: &LoadedImage, hash: &str, original: &[u8], series_s: bool) 
         }
         return Ok(());
     };
-    match leonida_ultrawide::way(res, settings::wide_on(), settings::interface_centred()) {
+    match leonida_ultrawide::way(
+        res,
+        settings::wide_on(),
+        leonida_hle::modules::d3d12x::virtual_hud(),
+    ) {
         Way::Listed => ui_pool_for_resolution(hash, image.base(), series_s, res),
         Way::Centred => centred(image, hash, original, series_s, res)?,
         Way::Whole => match whole(image, hash, series_s, res) {
@@ -196,5 +243,60 @@ mod tests {
                 "{at:#x}"
             );
         }
+    }
+
+    /// With the player's own copy at `LEONIDA_GAME_DIR`; skipped without. Laid out in memory, where none of it runs, with
+    /// both crates' changes in the order of a start: so each place has the bytes that whatever goes there expects.
+    #[test]
+    fn all_of_a_wide_picture_fits_the_title() {
+        let Some(file) = leonida_core::title_code::player_copy() else {
+            return;
+        };
+        assert_eq!(blake3::hash(&file).to_hex().as_str(), leonida_wide::PROGRAM);
+        assert_eq!(RETAIL_BUILD, leonida_wide::PROGRAM);
+        let sizes = leonida_ultrawide::WIDE_SIZES.into_iter();
+        for (i, output) in sizes.chain([(3840, 1200), (2560, 1600)]).enumerate() {
+            let (base, size) = laid_out(&file);
+            let o = Options::new(output);
+            let ui = leonida_ultrawide::ui_size(&o);
+            let pool = ui_pool_patch(false, ui_pool_bytes_for_layout(ui, output));
+            let picture = Picture {
+                output,
+                interface: ui,
+                edges: i % 2 == 1,
+            };
+            // SAFETY: memory laid out like the title, of which nothing ever runs.
+            let parts = unsafe {
+                leonida_ultrawide::install(base, size, &o, vec![pool]).unwrap();
+                leonida_wide::install(base, &LOADER, &picture)
+            };
+            assert_eq!(!parts.is_empty(), leonida_wide::wide(output), "{output:?}");
+            for (part, done) in parts {
+                assert_eq!(done, Ok(()), "{output:?}: {part}");
+            }
+        }
+    }
+
+    /// The title's sections where Windows would put them, for good, and the size of all.
+    fn laid_out(file: &[u8]) -> (usize, usize) {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc,
+        };
+        let info = leonida_pe::ImageInfo::parse(file).unwrap();
+        let size = info.size_of_image as usize;
+        let how = MEM_RESERVE | MEM_COMMIT;
+        // SAFETY: memory of the test's own.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), size, how, PAGE_EXECUTE_READWRITE) };
+        assert!(!base.is_null());
+        for s in &info.sections {
+            let held = &file[s.file_offset as usize..][..s.file_size as usize];
+            assert!((s.rva + s.file_size) as usize <= size);
+            // SAFETY: the sections lie in the title.
+            unsafe {
+                let to = base.cast::<u8>().add(s.rva as usize);
+                std::ptr::copy_nonoverlapping(held.as_ptr(), to, held.len());
+            }
+        }
+        (base as usize, size)
     }
 }
