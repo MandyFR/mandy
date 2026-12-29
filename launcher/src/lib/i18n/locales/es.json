@@ -1620,7 +1620,7 @@
   "settings.advanced.section.wide": "Pantalla ultrapanorámica",
   "settings.advanced.streamBudget.hint": "Memoria de vídeo para las texturas y modelos que se cargan al moverte. Si es muy poca, faltan algunos y el juego puede cerrarse. Lo mejor es dejarlo vacío: elegido para tu tarjeta",
   "settings.advanced.streamBudget.label": "Presupuesto de streaming",
-  "settings.advanced.vramBudget.hint": "La memoria de vídeo con la que cuenta el juego. Vacío: elegido para tu tarjeta",
+  "settings.advanced.vramBudget.hint": "La memoria de vídeo máxima en uso en la tarjeta, con los demás programas incluidos. Vacío: elegido para tu tarjeta",
   "settings.advanced.vramBudget.label": "Presupuesto de memoria de vídeo",
   "settings.advanced.workers.hint": "Los hilos del juego que preparan cada fotograma. 5 es el número de la consola, 8 se adapta al procesador (6 con seis núcleos)",
   "settings.advanced.workers.label": "Hilos de subrender",

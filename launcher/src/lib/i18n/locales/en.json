@@ -1620,7 +1620,7 @@
   "settings.advanced.section.wide": "Ultrawide screen",
   "settings.advanced.streamBudget.hint": "Video memory for the textures and models that load as you move. Too little, and some go missing and the game can stop. Best left empty: chosen for your card",
   "settings.advanced.streamBudget.label": "Stream budget",
-  "settings.advanced.vramBudget.hint": "The video memory the game counts on. Empty: chosen for your card",
+  "settings.advanced.vramBudget.hint": "The most video memory in use on the card, other programs included. Empty: chosen for your card",
   "settings.advanced.vramBudget.label": "Video memory budget",
   "settings.advanced.workers.hint": "The game’s threads that prepare each frame. 5 is the console’s own count, 8 follows your processor (6 on six cores)",
   "settings.advanced.workers.label": "Subrender workers",
