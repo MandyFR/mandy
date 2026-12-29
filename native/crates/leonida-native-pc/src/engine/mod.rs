@@ -23,6 +23,7 @@ pub mod effects;
 mod fast_sim;
 pub mod first_person;
 pub mod full_reflections;
+mod hair_shadow;
 pub(crate) mod hour;
 mod instance_list;
 mod job_share;
@@ -169,6 +170,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         uploads::install(base)?;
         object_room::install(base)?;
         shared_shader::install(base)?;
+        hair_shadow::install(base)?;
         unheld::install(base, hooks);
     }
     cutscene_bars::install(base);
