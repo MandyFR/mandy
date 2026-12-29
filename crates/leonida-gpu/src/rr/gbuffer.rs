@@ -392,13 +392,179 @@ fn too_soon(bound_at: u64, next: u64) -> bool {
     bound_at == next
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum CopyRefusal {
+    UpscaleAdvanced,
+    HostUnavailable,
+    NotTexture2D,
+    MipLevels,
+    ArrayLayers,
+    Multisampled,
+    UnsupportedFormat,
+    WidthOutOfRange,
+    CopyTargetUnavailable,
+}
+
+impl CopyRefusal {
+    #[cfg(test)]
+    const ALL: [Self; 9] = [
+        Self::UpscaleAdvanced,
+        Self::HostUnavailable,
+        Self::NotTexture2D,
+        Self::MipLevels,
+        Self::ArrayLayers,
+        Self::Multisampled,
+        Self::UnsupportedFormat,
+        Self::WidthOutOfRange,
+        Self::CopyTargetUnavailable,
+    ];
+
+    fn bit(self) -> u32 {
+        1 << self as u32
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::UpscaleAdvanced => "the upscale advanced before the guide copy",
+            Self::HostUnavailable => "the D3D12 host is unavailable",
+            Self::NotTexture2D => "the guide is not a 2D texture",
+            Self::MipLevels => "the guide has more than one mip level",
+            Self::ArrayLayers => "the guide has more than one array layer",
+            Self::Multisampled => "the guide is multisampled",
+            Self::UnsupportedFormat => "the guide format is not RGBA8",
+            Self::WidthOutOfRange => "the guide width does not fit in u32",
+            Self::CopyTargetUnavailable => "the copy target could not be made",
+        }
+    }
+}
+
+#[derive(Default)]
+struct CopyRefusalsSaid(AtomicU32);
+
+impl CopyRefusalsSaid {
+    fn first(&self, refusal: CopyRefusal) -> bool {
+        self.0.fetch_or(refusal.bit(), Relaxed) & refusal.bit() == 0
+    }
+}
+
+static COPY_REFUSALS_SAID: CopyRefusalsSaid = CopyRefusalsSaid(AtomicU32::new(0));
+
+#[inline]
+fn copy_description_width(
+    dimension: D3D12_RESOURCE_DIMENSION,
+    mip_levels: u16,
+    layers: u16,
+    samples: u32,
+    format: DXGI_FORMAT,
+    width: u64,
+) -> Result<u32, CopyRefusal> {
+    if dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        Err(CopyRefusal::NotTexture2D)
+    } else if mip_levels != 1 {
+        Err(CopyRefusal::MipLevels)
+    } else if layers != 1 {
+        Err(CopyRefusal::ArrayLayers)
+    } else if samples != 1 {
+        Err(CopyRefusal::Multisampled)
+    } else if !matches!(
+        format,
+        DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+    ) {
+        Err(CopyRefusal::UnsupportedFormat)
+    } else {
+        u32::try_from(width).map_err(|_| CopyRefusal::WidthOutOfRange)
+    }
+}
+
+fn say_copy_refusal(
+    refusal: CopyRefusal,
+    slot: usize,
+    resource: usize,
+    dimension: D3D12_RESOURCE_DIMENSION,
+    format: DXGI_FORMAT,
+    mip_levels: u16,
+    layers: u16,
+    samples: u32,
+) {
+    if COPY_REFUSALS_SAID.first(refusal) {
+        let bound_at = BOUND_AT.load(Relaxed);
+        let next = super::next_upscale();
+        tracing::warn!(
+            reason = refusal.reason(),
+            slot,
+            resource,
+            dimension = ?dimension,
+            format = ?format,
+            mip_levels,
+            layers,
+            samples,
+            bound_at,
+            next,
+            "DLSS Ray Reconstruction: guide copy not made"
+        );
+    }
+}
+
+#[derive(Debug)]
+struct ShownGuide {
+    slot: usize,
+    resource: usize,
+    dimension: Option<D3D12_RESOURCE_DIMENSION>,
+    format: Option<DXGI_FORMAT>,
+    mip_levels: Option<u16>,
+    layers: Option<u16>,
+    samples: Option<u32>,
+}
+
+fn shown_guides_at(bound_at: u64) -> Vec<ShownGuide> {
+    SHOWN
+        .iter()
+        .filter(|row| row.at.load(Relaxed) == bound_at)
+        .flat_map(|row| {
+            row.targets.iter().enumerate().filter_map(move |(slot, target)| {
+                let resource = target.load(Relaxed);
+                if resource == 0 {
+                    return None;
+                }
+                let desc = crate::resource::host_resource(resource as This).map(|texture| {
+                    // SAFETY: the host resource is live while its description is read.
+                    unsafe { texture.GetDesc() }
+                });
+                Some(ShownGuide {
+                    slot,
+                    resource,
+                    dimension: desc.as_ref().map(|desc| desc.Dimension),
+                    format: desc.as_ref().map(|desc| desc.Format),
+                    mip_levels: desc.as_ref().map(|desc| desc.MipLevels),
+                    layers: desc.as_ref().map(|desc| desc.DepthOrArraySize),
+                    samples: desc.as_ref().map(|desc| desc.SampleDesc.Count),
+                })
+            })
+        })
+        .collect()
+}
+
 /// [`too_soon`] of a G-buffer bound ahead of upscale `bound_at` ([`guide_slot`]), where ray reconstruction
 /// is to read it. (Asked where [`keeps_guide_layout`] said no.)
 pub(crate) fn let_go_too_soon(bound_at: u64) -> bool {
-    too_soon(bound_at, super::next_upscale())
-        && super::wanted()
-        && crate::dlss::upscaler() == crate::dlss::DLSS
-        && copies_on()
+    let next = super::next_upscale();
+    if too_soon(bound_at, next) {
+        return super::wanted() && crate::dlss::upscaler() == crate::dlss::DLSS && copies_on();
+    }
+    if super::wanted() && crate::dlss::upscaler() == crate::dlss::DLSS && copies_on()
+        && COPY_REFUSALS_SAID.first(CopyRefusal::UpscaleAdvanced)
+    {
+        let guides = shown_guides_at(bound_at);
+        tracing::warn!(
+            reason = CopyRefusal::UpscaleAdvanced.reason(),
+            guides = ?guides,
+            bound_at,
+            next,
+            "DLSS Ray Reconstruction: guide copy not made"
+        );
+    }
+    false
 }
 
 /// A guide copied ahead of the barrier that let it go.
@@ -441,21 +607,59 @@ pub(super) fn release() {
 /// out of host layout `layout` and lets it go, and the upscale that reads it is still to come: its
 /// texels are copied ahead of that barrier.
 pub(crate) fn copy_let_go(list: &HostList, slot: usize, resource: usize, texture: &Arc<HostTexture>, layout: u32) {
-    let Some(host) = crate::host::host() else { return };
     // SAFETY: a live texture's description.
     let desc = unsafe { texture.texture.GetDesc() };
-    let known = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && desc.MipLevels == 1
-        && desc.DepthOrArraySize == 1
-        && desc.SampleDesc.Count == 1
-        && matches!(desc.Format, DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
-    let Ok(width) = u32::try_from(desc.Width) else { return };
-    if !known {
+    let width = match copy_description_width(
+        desc.Dimension,
+        desc.MipLevels,
+        desc.DepthOrArraySize,
+        desc.SampleDesc.Count,
+        desc.Format,
+        desc.Width,
+    ) {
+        Ok(width) => width,
+        Err(refusal) => {
+            say_copy_refusal(
+                refusal,
+                slot,
+                resource,
+                desc.Dimension,
+                desc.Format,
+                desc.MipLevels,
+                desc.DepthOrArraySize,
+                desc.SampleDesc.Count,
+            );
+            return;
+        }
+    };
+    let Some(host) = crate::host::host() else {
+        say_copy_refusal(
+            CopyRefusal::HostUnavailable,
+            slot,
+            resource,
+            desc.Dimension,
+            desc.Format,
+            desc.MipLevels,
+            desc.DepthOrArraySize,
+            desc.SampleDesc.Count,
+        );
         return;
-    }
+    };
     // (Of no kind of colour: the decode's view says which, as it does of the title's.)
     let kind = Kind { size: [width, desc.Height], format: DXGI_FORMAT_R8G8B8A8_TYPELESS };
-    let Some(ours) = hit::target(&TEXTURES[slot], &host.device, kind, D3D12_RESOURCE_FLAG_NONE) else { return };
+    let Some(ours) = hit::target(&TEXTURES[slot], &host.device, kind, D3D12_RESOURCE_FLAG_NONE) else {
+        say_copy_refusal(
+            CopyRefusal::CopyTargetUnavailable,
+            slot,
+            resource,
+            desc.Dimension,
+            desc.Format,
+            desc.MipLevels,
+            desc.DepthOrArraySize,
+            desc.SampleDesc.Count,
+        );
+        return;
+    };
     list.hold(Box::new(ours.clone()));
     list.hold(Box::new(texture.clone()));
     record_copy(&list.list, &ours.texture, &texture.texture, layout);
@@ -704,6 +908,61 @@ pub(crate) fn guides(render: [u32; 2], now: u64) -> Result<Guides, &'static str>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_guide_copy_refusal_is_said_once_without_a_gpu() {
+        let said = CopyRefusalsSaid::default();
+        for refusal in CopyRefusal::ALL {
+            assert!(said.first(refusal), "{refusal:?} should be said once");
+            assert!(!said.first(refusal), "{refusal:?} should not be repeated");
+        }
+    }
+
+    #[test]
+    fn guide_copy_description_refuses_each_unsupported_shape() {
+        let valid = || {
+            copy_description_width(
+                D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                1,
+                1,
+                1,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                1920,
+            )
+        };
+        assert_eq!(valid(), Ok(1920));
+        assert_eq!(
+            copy_description_width(D3D12_RESOURCE_DIMENSION_BUFFER, 1, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, 1920),
+            Err(CopyRefusal::NotTexture2D)
+        );
+        assert_eq!(
+            copy_description_width(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 2, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, 1920),
+            Err(CopyRefusal::MipLevels)
+        );
+        assert_eq!(
+            copy_description_width(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1, 2, 1, DXGI_FORMAT_R8G8B8A8_UNORM, 1920),
+            Err(CopyRefusal::ArrayLayers)
+        );
+        assert_eq!(
+            copy_description_width(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1, 1, 2, DXGI_FORMAT_R8G8B8A8_UNORM, 1920),
+            Err(CopyRefusal::Multisampled)
+        );
+        assert_eq!(
+            copy_description_width(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1, 1, 1, DXGI_FORMAT_R16G16_FLOAT, 1920),
+            Err(CopyRefusal::UnsupportedFormat)
+        );
+        assert_eq!(
+            copy_description_width(
+                D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                1,
+                1,
+                1,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                u64::MAX
+            ),
+            Err(CopyRefusal::WidthOutOfRange)
+        );
+    }
 
     #[test]
     fn the_gbuffer_is_found_by_its_formats() {
