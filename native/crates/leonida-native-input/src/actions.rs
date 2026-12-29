@@ -5,6 +5,8 @@
 use std::sync::{Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
+use leonida_native_core::pad::PadControl;
+
 use crate::keys::Keys;
 use crate::native_actions::PadLayout;
 use crate::pad::{B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, PadState, RIGHT_SHOULDER, RIGHT_STICK, X};
@@ -63,6 +65,11 @@ const OTHERS: [&str; 13] = [
 const RADIO: usize = 0;
 const DRAGS: [usize; 2] = [1, 2];
 const PILOT: std::ops::Range<usize> = 3..13;
+/// What the lines of a pilot press on the pad, in their order; none for those on the left stick.
+const PRESSES: [Option<PadControl>; 10] = {
+    use PadControl as C;
+    [Some(C::RightTrigger), Some(C::LeftTrigger), None, None, None, None, Some(C::X), Some(C::B), Some(C::LeftStick), Some(C::RightShoulder)]
+};
 
 /// The button that does what the line says on foot, in the layout the game has for its pad.
 fn foot_button(line: &str, layout: PadLayout) -> Option<u32> {
@@ -106,6 +113,8 @@ pub(crate) struct Taken {
     throttle: [f32; 2],
     roll: f32,
     pitch: f32,
+    /// The aircraft flies by these keys, all of them: the caps are theirs ([`pilots_keys`]).
+    pub flies: bool,
 }
 
 /// The keys that fly: in the pilot's seat they do nothing else.
@@ -114,6 +123,12 @@ pub(crate) fn that_fly() -> Keys {
     let mut all = Keys::default();
     bound.others[PILOT].iter().flatten().flat_map(|&vk| crate::mnk::key_sides(vk)).for_each(|vk| all.insert(vk));
     all
+}
+
+/// Those of them that press a button of the pad.
+pub(crate) fn pilots_keys(button: PadControl) -> Vec<u8> {
+    let bound = BOUND.read().unwrap_or_else(PoisonError::into_inner);
+    PRESSES.iter().zip(&bound.others[PILOT]).filter(|(presses, _)| **presses == Some(button)).flat_map(|(_, keys)| keys).copied().collect()
 }
 
 /// Which of the sticks (left, right) the mouse places while a key for that is held.
@@ -191,6 +206,7 @@ pub(crate) fn poll(held: impl Fn(u8) -> bool, focus: &[u8], shoots: &[u8], seat:
         let push = |on| f32::from(u8::from(on));
         (taken.throttle, taken.roll, taken.pitch) = ([push(up), push(down)], push(right) - push(left), push(nose_down) - push(nose_up));
         buttons |= [(yaw_left, X), (yaw_right, B), (gear, LEFT_STICK), (fire, RIGHT_SHOULDER)].into_iter().filter(|(on, _)| *on).fold(0, |all, (_, bit)| all | bit);
+        taken.flies = !wheel && phone.is_none() && bound.others[PILOT].iter().any(|keys| !keys.is_empty());
     }
     if place == 1 && wheel && ways::on("wheel_hold") && held(2) {
         buttons |= LEFT_SHOULDER;
@@ -263,6 +279,7 @@ mod tests {
         assert_eq!([b'W', 0x68].map(does), [(0.0, 0.0, 0.0, 1.0, 0); 2]);
         assert_eq!([b'S', 0x65].map(does), [(0.0, 0.0, 0.0, -1.0, 0); 2]);
         assert_eq!([b'Q', b'E', b'G', 0x20].map(|key| does(key).4), [X, B, LEFT_STICK, RIGHT_SHOULDER]);
+        assert_eq!([PadControl::RightShoulder, PadControl::LeftStick, PadControl::Y].map(pilots_keys), [vec![0x20, 0x60], vec![b'G'], vec![]]);
         // Nobody else has them in that seat, and nobody is kept from them in another.
         let claimed = |seat, wheel, phone: Option<&[u8]>| poll(|_| false, &[], &[1], seat, true, wheel, phone).claimed;
         assert_eq!(claimed(Seat::AircraftPilot, false, None), that_fly());
@@ -270,6 +287,9 @@ mod tests {
         for seat in [Seat::None, Seat::Passenger, Seat::Driver, Seat::BoatDriver] {
             assert!([(false, None), (true, None), (false, Some(&[][..]))].iter().all(|&(wheel, phone)| claimed(seat, wheel, phone).is_empty()), "{seat:?}");
         }
+        // The caps are theirs only while all of them fly.
+        let flies = |wheel, phone: Option<&[u8]>| poll(|_| false, &[], &[1], Seat::AircraftPilot, true, wheel, phone).flies;
+        assert_eq!([flies(false, None), flies(true, None), flies(false, Some(&[]))], [true, false, false]);
     }
 
     #[test]

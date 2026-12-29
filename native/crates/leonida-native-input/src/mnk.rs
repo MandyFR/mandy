@@ -1603,6 +1603,7 @@ pub fn bound_keys() -> Vec<(leonida_native_core::pad::PadControl, Vec<u8>)> {
         return Vec::new();
     };
     leonida_native_game::prompts::use_driving_keys(driving_keys_of(&b));
+    leonida_native_game::prompts::use_pilot_keys(pilot_keys_of(&b));
     bound_keys_of(&b)
 }
 
@@ -1748,6 +1749,13 @@ fn bound_keys_of(b: &Bindings) -> Vec<(leonida_native_core::pad::PadControl, Vec
         (C::LeftStickDown, axis(4)),
         (C::LeftStickUp, axis(5)),
     ]
+}
+
+/// The keys of each button in the pilot's seat: first those that fly by a line of `controls.ini`, then what these leave of the others.
+fn pilot_keys_of(b: &Bindings) -> Vec<(leonida_native_core::pad::PadControl, Vec<u8>)> {
+    let taken = crate::actions::that_fly();
+    let left = |keys: Vec<u8>| keys.into_iter().filter(|&vk| !key_sides(vk).into_iter().all(|side| taken.has(side)));
+    bound_keys_of(b).into_iter().map(|(button, keys)| (button, crate::actions::pilots_keys(button).into_iter().chain(left(keys)).collect())).collect()
 }
 
 pub fn bindings_path() -> Option<PathBuf> {
@@ -2833,6 +2841,8 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     } else if route_driving {
         gameplay_controls.layout = selected;
         if phone_up { Default::default() } else { driving_caps(b, seat, gameplay_controls.layout) }
+    } else if took.flies {
+        leonida_native_game::prompts::KeyCapLayout::PILOT
     } else if in_world && seat == Seat::AircraftPilot && !quick_nav && !radial_wheel {
         b.flight.caps
     } else {
@@ -5080,6 +5090,55 @@ mod tests {
         let of = b.flight.native(but_what_flies(b.native_actions));
         assert_eq!((of.quick_throw, of.dive, of.headlights), (0, 0xA3, b.native_actions.headlights));
         assert_eq!((of.reserve_wheel_up, of.reserve_wheel_down), (true, false));
+    }
+
+    /// Each cap in the pilot's seat is a key that presses its button there, by every file of the table; and what flies comes first.
+    #[test]
+    fn the_caps_in_the_pilots_seat_are_the_keys_that_are_played() {
+        use leonida_native_core::pad::PadControl as C;
+        if !crate::alone("leonida_native_input::mnk::tests::the_caps_in_the_pilots_seat_are_the_keys_that_are_played", &[]) {
+            return;
+        }
+        const BUTTONS: [(C, &str); 16] = [
+            (C::A, "A"), (C::B, "B"), (C::X, "X"), (C::Y, "Y"), (C::LeftShoulder, "LB"), (C::RightShoulder, "RB"), (C::LeftStick, "L3"), (C::RightStick, "R3"),
+            (C::Up, "up"), (C::Down, "down"), (C::Left, "left"), (C::Right, "right"), (C::Menu, "menu"), (C::View, "view"), (C::LeftTrigger, "LT"), (C::RightTrigger, "RT"),
+        ];
+        let first = |b: &Bindings, of: C| pilot_keys_of(b).into_iter().find(|(control, _)| *control == of).and_then(|(_, keys)| keys.first().copied()).map_or("none".into(), vk_name);
+        let table = include_str!("../../../../crates/leonida-hle/src/modules/gameinput/mouse/pilot_keys.tsv");
+        for row in table.lines().skip(1).map(|row| row.split('\t').collect::<Vec<_>>()) {
+            let b = following(&format!("profile = custom|{}", row[2]));
+            for (control, name) in BUTTONS {
+                let all = pilot_keys_of(&b);
+                let keys = &all.iter().find(|(of, _)| *of == control).expect("a button").1;
+                for &vk in keys {
+                    let does = in_words(played(&b, &[key_sides(vk)[0]], Seat::AircraftPilot, false, false));
+                    assert!(does.split('+').any(|pressed| pressed == name), "the cap of {name} is {}, which does {does}: {}, {}", vk_name(vk), row[0], row[1]);
+                }
+            }
+        }
+        let shown = [C::RightTrigger, C::LeftTrigger, C::X, C::B, C::RightShoulder, C::LeftStick, C::A, C::Y];
+        let b = following(CLASSIC);
+        assert_eq!(shown.map(|of| first(&b, of)), ["Mouse1", "Mouse2", "Q", "E", "Space", "G", "Enter", "F"]);
+        // Who has the throttle on W sees W.
+        let b = following(&CLASSIC.replace("flight_throttle_up = Mouse1, 0x6B", "flight_throttle_up = W"));
+        assert_eq!(first(&b, C::RightTrigger), "W");
+    }
+
+    /// A file with one line of the aircraft's: the line stays, and the nine others have what the menu gives them (its test, by nearly the same name, has these
+    /// lines). A key that lost its line to it is not dead: S moves the stick by its line on foot.
+    #[test]
+    fn a_player_with_one_aircraft_line_flies() {
+        if !crate::alone("leonida_native_input::mnk::tests::a_player_with_one_aircraft_line_flies", &[]) {
+            return;
+        }
+        let does = |lines: [(&str, &str); 2], keys: [&str; 6]| {
+            let b = following(&lines.iter().fold(CLASSIC.to_owned(), |text, (old, new)| text.replace(old, new)));
+            keys.map(|keys| in_words(played(&b, &named(keys), Seat::AircraftPilot, false, false)))
+        };
+        let nose_up = [("flight_pitch_up = S, Num5", "flight_pitch_up = N"), ("", "")];
+        assert_eq!(does(nose_up, ["N", "Mouse1+N", "S", "W", "Mouse1", "Num5"]), ["Lv", "RT+Lv", "Lv", "L^", "RT", "-"]);
+        let throttle = [("flight_throttle_up = Mouse1, 0x6B", "flight_throttle_up = W"), ("flight_pitch_down = W, Num8", "flight_pitch_down = Num8")];
+        assert_eq!(does(throttle, ["W", "W+S", "S", "Mouse1", "Num8", "0x6B"]), ["RT", "RT+Lv", "Lv", "RT", "L^", "-"]);
     }
 
     /// A pilot who looks at the phone goes on flying: E is still the rudder and not the way out, W still the nose. What the mouse does there is the phone's,
