@@ -39,7 +39,7 @@ const PACK: &str = "render.pack";
 /// (5: thirty-one programs find a ray's numbers in the long list at 3840x2160 too, the reflections in narrow panes of glass are read whole,
 /// twenty compute programs run as whole console waves, as in the usual engine, and the six that cull far trees keep all of them;
 /// thirteen programs keep the shape of what they show on a picture wider than 16:9, and one leaves the interface's alpha alone in the opening credits;
-/// our own programs are exact on AMD's cards.)
+/// our own programs are exact on AMD's cards, and one of the fog is the translation, with exact floats, on the RX 9000 ones.)
 const PACK_IS: u32 = 5;
 /// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here; for every card
 /// (no word) what a player may not want in the picture. `make-pack` reads the switches itself; a pack made with one off is another pack ([`without`]).
@@ -54,13 +54,15 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("amd-", "LEONIDA_NATIVE_SHADER_SPLIT_JOINS", "-joins"),
     ("amd-", "LEONIDA_NATIVE_SHADER_HEAP_INDICES_APART", "-places"),
     ("amd-", "LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS", "-exact"),
+    ("amd-64-later", "LEONIDA_NATIVE_SHADER_FOG_TRANSLATED", "-fog"),
+    ("amd-64-later", "LEONIDA_NATIVE_SHADER_FOG_EXACT", "-floats"),
     ("", "LEONIDA_NATIVE_SHADER_CABLES", "-cables"),
 ];
 /// The kinds of card whose packs changed when nobody else's did: with which number, and what goes behind it for them. The last ones of a number stay
 /// here behind it: a pack with them is what the next number goes on from.
 /// (AMD's: 64-bit numbers are compared by their dwords, and on RX 6000 cards the light around says that its places differ between the lanes. The RX 7000
-/// cards' packs were new with that version.)
-const AGAIN: &[(u32, &str, &str)] = &[(3, "amd-64-rdna2", ".1"), (3, "amd-64-later", ".1")];
+/// cards' packs were new with that version. With number 5 the RX 9000 cards had a program of the fog as we wrote it, before they had the translation.)
+const AGAIN: &[(u32, &str, &str)] = &[(3, "amd-64-rdna2", ".1"), (3, "amd-64-later", ".1"), (5, "amd-64-later", ".1")];
 /// The same for the packed forms beside it (`render/packed.rs`), which are made for whoever wants them and leave the pack as it is.
 const PACKED_IS: u32 = 1;
 /// And for the mesh programs with several lanes in a thread (`render/woven.rs`).
@@ -702,6 +704,12 @@ mod tests {
             there(&format!("game nvidia-32 {later}"));
             assert_eq!(since("nvidia-32", ""), None, "{later}");
         }
+        // A number 5 these cards had with our program of the fog in it is not the one of today, and neither is it gone on from; a number 4 is.
+        there("game amd-64-later 5");
+        assert!(!pack_is_there(&at.0, &made_for("game", "amd-64-later", 5, "")) && pack_is_there(&at.0, "game amd-64-later 5"));
+        assert_eq!(since("amd-64-later", ""), None);
+        there("game amd-64-later 4");
+        assert_eq!(since("amd-64-later", ""), Some(4));
         // Without what number 3 had for these cards last, more than number 4 is new.
         there("game amd-64-rdna2 3");
         assert_eq!(since("amd-64-rdna2", ""), None);
@@ -730,7 +738,7 @@ mod tests {
         }
         // Another number for the kinds of card whose packs changed alone.
         let cards = ["amd-64-rdna2", "amd-64-later-without-rays", "amd-64-rdna3", "intel-32"];
-        assert_eq!([3, 4].map(|number| cards.map(|kind| again(number, kind))), [[".1", ".1", "", ""], [""; 4]]);
+        assert_eq!([3, 4, 5].map(|number| cards.map(|kind| again(number, kind))), [[".1", ".1", "", ""], [""; 4], ["", ".1", "", ""]]);
         for (cards, name, short) in SPARED {
             let kind = format!("{cards}-32");
             assert_eq!(without(&kind, |asked| (asked == *name).then(|| " 0 ".to_owned())), *short);

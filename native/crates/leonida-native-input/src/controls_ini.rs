@@ -18,7 +18,7 @@ fn file() -> Option<(PathBuf, String)> {
     named.into_iter().chain(beside).chain(settings).find_map(|path| text_of(&path).ok().map(|text| (path, text)))
 }
 
-fn lines(text: &str) -> HashMap<String, String> {
+pub(crate) fn lines(text: &str) -> HashMap<String, String> {
     let line = |line: &str| {
         let (name, value) = line.split([';', '#']).next()?.split_once('=')?;
         let (name, value) = (name.trim(), value.trim());

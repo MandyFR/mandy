@@ -82,7 +82,20 @@ Several ports of the game keep their keys in a file named `bindings.ini`. `F1` �
 
 - **Horn / radio / headlights** (Classic PC binds `G`, `Q` and `H`). With keyboard driving enabled, these keys sound the horn, open the radio / vehicle menu, and toggle headlights.
 
-- **Pilot-seat flight keys** (Classic PC, configurable with the flight bindings in `controls.ini`). Hold `W` to accelerate or climb in a helicopter and `S` to brake or descend. `A` / `D` work the rudder. To take off in a plane, build speed with `W` and keep it held while pulling the nose up with `Num5` or `K`. `Num8` / `I` lower the nose. `Num4` / `J` and `Num6` / `L` roll left and right. `Num+` / `Num-` are alternate throttle keys and `Num7` / `Num9` are alternate rudder keys. `Space` / `Num0` fire and `G` toggles the landing gear. Turn NumLock on to use the numpad. Mouse buttons keep their trigger inputs unless a flight binding claims them. Set `flight_mouse = 1` (or `LEONIDA_FLIGHT_MOUSE=1`) to control pitch and roll with the mouse in the pilot seat.
+- **Flying** (Classic PC, in the pilot's seat only; the `flight_*` lines of `controls.ini`). The two engines do not have the same keys for it:
+
+  | | Stable engine | Native engine |
+  |---|---|---|
+  | Throttle; climb in a helicopter | left click, `Num+` | `W`, left click, `Num+` |
+  | Brake; descend in a helicopter | right click, `Num-` | `S`, right click, `Num-` |
+  | Nose up | `S`, `Num5` | `Num5` |
+  | Nose down | `W`, `Num8` | `Num8` |
+  | Roll left / right | `A` / `D`, `Num4` / `Num6` | `A` / `D`, `Num4` / `Num6` |
+  | Rudder left / right | `Q` / `E`, `Num7` / `Num9` | `Q` / `E` |
+  | Fire | `Space`, `Num0` | `Space`, `Num0` |
+  | Landing gear | `G` | `G` |
+
+  **To take off in a plane:** in the Stable engine hold the left mouse button until the plane is fast, then hold `S` as well to pull the nose up. In the Native engine hold `W` (or the left mouse button), then `Num5` as well. The letters are places, as everywhere in Classic PC: on an AZERTY keyboard `W` is `Z`, `A` is `Q` and `Q` is `A`, so nose down (Native: throttle) is `Z`, roll is `Q` / `D` and the rudder is `A` / `E`; `S`, `E`, `D` and `G` are the same. Turn NumLock on to use the numpad. In the Native engine `W` and `S` stay gas and brake in every seat, which is why the nose has only the numpad there; give it another key in `F1` → Keys → Aircraft, one that no other control has. In the Stable engine `flight_mouse = 1` (or `LEONIDA_FLIGHT_MOUSE=1`) has the mouse pitch and roll.
 
 These need build 1.0.2.1 (checked at start) and change nothing when left off.
 
