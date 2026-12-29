@@ -196,7 +196,10 @@ fn wheel() -> MutexGuard<'static, Wheel> {
 /// has the focus and no panel of ours the input.
 fn wheel_scroll(hwnd: HWND, delta: i32) {
     // SAFETY: a plain Win32 query.
-    if !crate::held_out() && unsafe { wm::GetForegroundWindow() } == hwnd {
+    let front = unsafe { wm::GetForegroundWindow() } == hwnd;
+    #[cfg(test)]
+    let front = front || crate::pretend::now().is_some();
+    if !crate::held_out() && front {
         let delta = if crate::ways::on("wheel_invert") { -delta } else { delta };
         wheel().scroll(delta);
         // (On the phone and in the radio's menu it goes through a list, and changes no weapon.)
@@ -2162,6 +2165,10 @@ fn mouse() -> MutexGuard<'static, Mouse> {
 /// put back there; `None` without the focus, or with the cursor outside
 /// the client area before the look has it.
 fn recenter(hwnd: HWND, centered: bool) -> Option<[i32; 2]> {
+    #[cfg(test)]
+    if crate::pretend::now().is_some() {
+        return None;
+    }
     let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     let mut cursor = POINT { x: 0, y: 0 };
     // SAFETY: plain Win32 queries on a window of this process.

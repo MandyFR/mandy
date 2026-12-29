@@ -38,7 +38,7 @@ pub fn set_ours(keys: &[u8]) {
     OURS.store(bits, Relaxed);
 }
 
-fn games() -> Keys {
+pub(crate) fn games() -> Keys {
     GAME_KEYS.without(Keys([0, OURS.load(Relaxed), 0, 0]))
 }
 
