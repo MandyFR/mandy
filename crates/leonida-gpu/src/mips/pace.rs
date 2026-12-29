@@ -1,26 +1,27 @@
-//! A burst of streamed textures spread over some frames (`LEONIDA_MIPS_PACED`, off).
+//! A burst of streamed textures spread over some frames (`LEONIDA_MIPS_PACED`).
 //!
 //! The title counts the textures it makes finer in a frame, not their bytes nor those another road brings: a drive has
 //! frames with 300 to 2,000 textures exchanged where about 110 are usual, and most of its long frames are among them
 //! (RTX 4070 Laptop: 59 % of the long ones, 6 % of the others). Each has its copies recorded, its slots made again and
 //! its bytes carried over the bus in front of one submission.
 //!
-//! With the switch a frame's submissions together take a share, [`BYTES`] or [`TEXTURES`], and leave the rest to the
-//! next. What may be left is only what nothing shows yet: finer levels of a handle that goes on showing its texture
-//! until the copies are sent (`crate::texevents::handle_shows`). Everything else goes at once, as without it:
+//! A frame's submissions together take [`BYTES`] of uploads and leave the rest to the next. What may be left is only what
+//! nothing shows yet: finer levels of a handle that goes on showing its texture until the copies are sent
+//! (`crate::texevents::handle_shows`). Everything else goes at once:
 //!
 //! - a handle's first texture, one that is shown from the exchange on, coarser levels (their memory is wanted back)
 //!   and what replaces a texture loaded whole, which the title may read back;
 //! - and with it whatever is tied to it: the things to do are parted into groups that share no texture and no handle,
 //!   and a group goes whole or stays whole, in its order. So no texture is read before it is filled, shown before its
-//!   copies, or exchanged out of turn.
+//!   copies, or exchanged out of turn;
+//! - what has no bytes to bring: copies on the card alone cost the bus nothing.
 //!
-//! The oldest group goes first, and a frame always sends one. While something is left the share grows by one with every
-//! second frame, so that a burst of 2,000 is through in six frames, none with more than three shares, and a demand that lasts is met.
+//! The oldest group goes first, and those behind one that does not fit fill what is left of the share. One group a frame may
+//! go past the share: the oldest, if the frame has sent nothing else or an op of it has waited [`FRAMES_AT_MOST`] frames.
 //! With no new frame for [`FRAME_AT_MOST`] (a load) the time counts as one.
 //!
-//! The limit in bytes and the groups are after a GPL-3.0-or-later port (docs/credits.md); the limit in textures, the
-//! growing share and the code are Leonida's.
+//! All of it is after a GPL-3.0-or-later port (docs/credits.md), its numbers too. `LEONIDA_MIPS_PACED=0`: every op at every
+//! drain.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -30,11 +31,12 @@ use std::time::{Duration, Instant};
 use super::Op;
 use crate::turns::Switch;
 
-static PACED: Switch = Switch::off_by_default("LEONIDA_MIPS_PACED");
+static PACED: Switch = Switch::on_by_default("LEONIDA_MIPS_PACED");
 
-/// A frame's share: so many bytes of uploads, so many textures exchanged.
+/// A frame's share of upload bytes. (The title counts textures: 20 of 16 MB leave over seven frames.)
 const BYTES: u64 = 48 << 20;
-const TEXTURES: u32 = 192;
+/// The frames an op waits before its group may go past the share, one such group a frame.
+const FRAMES_AT_MOST: u32 = 3;
 /// The longest a frame counts as one.
 const FRAME_AT_MOST: Duration = Duration::from_millis(250);
 
@@ -48,8 +50,8 @@ pub(super) struct Waiting {
     ops: Vec<Op>,
     /// The places in `ops` of those that go with the next drain. Empty without the switch.
     now: Vec<usize>,
-    /// Those an earlier drain left: before `ops` in the order.
-    left: Vec<Op>,
+    /// Those an earlier drain left, with the frames each has waited: before `ops` in the order.
+    left: Vec<(Op, u32)>,
     frame: Frame,
 }
 
@@ -58,10 +60,6 @@ struct Frame {
     number: u64,
     since: Option<Instant>,
     bytes: u64,
-    textures: u32,
-    /// Whether the frame before left something, and for how many frames in a row that has been so.
-    left: bool,
-    behind: u32,
 }
 
 impl Waiting {
@@ -70,7 +68,7 @@ impl Waiting {
             ops: Vec::new(),
             now: Vec::new(),
             left: Vec::new(),
-            frame: Frame { number: 0, since: None, bytes: 0, textures: 0, left: false, behind: 0 },
+            frame: Frame { number: 0, since: None, bytes: 0 },
         }
     }
 
@@ -94,27 +92,26 @@ impl Waiting {
     }
 
     fn take_at(&mut self, paced: bool, frame: u64, at: Instant) -> Vec<Op> {
-        self.frame.turns(frame, at);
+        let turned = self.frame.turns(frame, at);
         let fresh = std::mem::take(&mut self.ops);
         let now = std::mem::take(&mut self.now);
         if fresh.is_empty() && self.left.is_empty() {
             return fresh;
         }
         let before = self.left.len();
-        let mut ops = std::mem::take(&mut self.left);
-        ops.extend(fresh);
+        let left = self.left.drain(..).map(|(op, waited)| (op, waited + u32::from(turned)));
+        let ops: Vec<(Op, u32)> = left.chain(fresh.into_iter().map(|op| (op, 0))).collect();
         if !paced {
-            self.frame.left = false;
-            return ops;
+            return ops.into_iter().map(|(op, _)| op).collect();
         }
-        let mut items: Vec<Item> = ops.iter().map(Item::of).collect();
+        // (Late at a frame's first drain alone: one late group a frame.)
+        let mut items: Vec<Item> = ops.iter().map(|(op, waited)| Item::of(op, turned && *waited >= FRAMES_AT_MOST)).collect();
         now.iter().for_each(|&i| items[before + i].now = true);
         let goes = self.frame.share(&items);
         let mut taken = Vec::with_capacity(ops.len());
-        for (op, goes) in ops.into_iter().zip(goes) {
-            if goes { taken.push(op) } else { self.left.push(op) }
+        for ((op, waited), goes) in ops.into_iter().zip(goes) {
+            if goes { taken.push(op) } else { self.left.push((op, waited)) }
         }
-        self.frame.left = !self.left.is_empty();
         note(&self.left, frame);
         taken
     }
@@ -126,21 +123,25 @@ struct Item {
     /// The textures and the handle it names: addresses, and the handle's number, which has a bit no address has ([`super::HANDLE`]).
     names: [u64; 2],
     bytes: u64,
-    shows: bool,
+    /// It goes with this drain.
     now: bool,
+    /// It has waited its most.
+    late: bool,
 }
 
 impl Item {
-    fn of(op: &Op) -> Self {
+    fn of(op: &Op, late: bool) -> Self {
+        // (Something may read it already, or a handle has it as it is.)
+        let now = |t: &Arc<crate::texevents::Hosted>| t.ready() || t.rest() != crate::texevents::shader_read();
         let texture = |t: &Arc<crate::texevents::Hosted>| Arc::as_ptr(t) as usize as u64;
         match op {
             Op::Upload { into, copies, .. } => {
                 let bytes = copies.iter().map(|(_, f)| bytes_of(f)).sum();
-                Self { names: [texture(into); 2], bytes, ..Self::default() }
+                Self { names: [texture(into); 2], bytes, now: now(into), late }
             }
-            Op::Copy { from, into, .. } => Self { names: [texture(from), texture(into)], ..Self::default() },
+            Op::Copy { from, into, .. } => Self { names: [texture(from), texture(into)], bytes: 0, now: now(into), late },
             Op::Shows { handle, hosted } => {
-                Self { names: [*handle, texture(hosted)], shows: true, ..Self::default() }
+                Self { names: [*handle, texture(hosted)], bytes: 0, now: now(hosted), late }
             }
         }
     }
@@ -155,56 +156,50 @@ fn bytes_of(f: &windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_F
 }
 
 impl Frame {
-    /// A drain of frame `number`: whether anything is counted anew.
-    fn turns(&mut self, number: u64, at: Instant) {
+    /// A drain of frame `number`: whether it is the frame's first, from which on its bytes are counted anew.
+    fn turns(&mut self, number: u64, at: Instant) -> bool {
         if self.number == number && self.since.is_some_and(|since| at.duration_since(since) < FRAME_AT_MOST) {
-            return;
+            return false;
         }
-        self.behind = if self.left { self.behind + 1 } else { 0 };
-        (self.number, self.since, self.bytes, self.textures) = (number, Some(at), 0, 0);
+        *self = Self { number, since: Some(at), bytes: 0 };
+        true
     }
 
     /// Which of `items` go with this drain.
     fn share(&mut self, items: &[Item]) -> Vec<bool> {
-        let shares = 1 + self.behind / 2;
-        let (most_bytes, most_textures) = (BYTES * u64::from(shares), TEXTURES * shares);
-        let of = groups(items);
+        let all: u64 = items.iter().map(|item| item.bytes).sum();
+        if self.bytes + all <= BYTES {
+            self.bytes += all;
+            return vec![true; items.len()];
+        }
         #[derive(Clone, Copy, Default)]
         struct Group {
             bytes: u64,
-            textures: u32,
             now: bool,
-            goes: Option<bool>,
+            late: bool,
+            goes: bool,
         }
+        let of = groups(items);
         let mut all = vec![Group::default(); items.len()];
         for (item, &g) in items.iter().zip(&of) {
             all[g].bytes += item.bytes;
-            all[g].textures += u32::from(item.shows);
             all[g].now |= item.now;
+            all[g].late |= item.late;
         }
-        // Those that may not wait first: they count as well.
-        for g in all.iter_mut().filter(|g| g.now) {
-            g.goes = Some(true);
-            self.bytes += g.bytes;
-            self.textures += g.textures;
-        }
-        // The rest by the place of its first op: the oldest first. Once one stays, all behind it do.
-        let mut full = false;
-        for &g in &of {
-            let group = &mut all[g];
-            if group.goes.is_some() {
-                continue;
-            }
-            let first = self.bytes == 0 && self.textures == 0;
-            let fits = self.bytes + group.bytes <= most_bytes && self.textures + group.textures <= most_textures;
-            full |= !(first || fits);
-            group.goes = Some(!full);
-            if !full {
+        // Those that may not wait count before any other.
+        self.bytes += all.iter().filter(|g| g.now).map(|g| g.bytes).sum::<u64>();
+        // (A group stands at the place of its first op: the oldest first.)
+        let mut one = false;
+        for (_, group) in all.iter_mut().enumerate().filter(|(i, _)| of[*i] == *i) {
+            if group.now || group.bytes == 0 {
+                group.goes = true;
+            } else if self.bytes + group.bytes <= BYTES || (!one && (self.bytes == 0 || group.late)) {
+                group.goes = true;
                 self.bytes += group.bytes;
-                self.textures += group.textures;
+                one = true;
             }
         }
-        of.iter().map(|&g| all[g].goes == Some(true)).collect()
+        of.iter().map(|&g| all[g].goes).collect()
     }
 }
 
@@ -230,11 +225,11 @@ fn groups(items: &[Item]) -> Vec<usize> {
 }
 
 /// The ops left, said now and then.
-fn note(left: &[Op], frame: u64) {
+fn note(left: &[(Op, u32)], frame: u64) {
     static LEFT: AtomicU64 = AtomicU64::new(0);
     static MOST: AtomicU64 = AtomicU64::new(0);
     static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
-    let textures = left.iter().filter(|op| matches!(op, Op::Shows { .. })).count() as u64;
+    let textures = left.iter().filter(|(op, _)| matches!(op, Op::Shows { .. })).count() as u64;
     if textures == 0 || LAST.swap(frame, Relaxed) == frame {
         return;
     }
@@ -254,80 +249,100 @@ fn note(left: &[Op], frame: u64) {
 mod tests {
     use super::*;
 
+    const MB: u64 = 1 << 20;
+
     /// A handle's exchange: its upload, the levels it keeps, and what it shows.
     fn exchange(handle: u64, from: u64, into: u64, bytes: u64) -> [Item; 3] {
         [
             Item { names: [into; 2], bytes, ..Item::default() },
             Item { names: [from, into], ..Item::default() },
-            Item { names: [1 << 62 | handle, into], shows: true, ..Item::default() },
+            Item { names: [1 << 62 | handle, into], ..Item::default() },
         ]
     }
 
-    fn fresh() -> Frame {
-        Frame { number: 0, since: None, bytes: 0, textures: 0, left: false, behind: 0 }
+    fn upload(texture: u64, bytes: u64) -> Item {
+        Item { names: [texture; 2], bytes, ..Item::default() }
+    }
+
+    /// A frame that has taken so many bytes.
+    fn after(bytes: u64) -> Frame {
+        Frame { number: 0, since: None, bytes }
     }
 
     #[test]
-    fn a_group_goes_whole_and_the_oldest_first() {
-        let mut items = Vec::new();
-        for i in 0..5 {
-            items.extend(exchange(i, 100 + i, 200 + i, 20 << 20));
-        }
-        // 48 MB: two of 20, and the third stays with all behind it.
-        assert_eq!(fresh().share(&items), [[true; 6].as_slice(), &[false; 9]].concat());
-        // A small one behind it does not pass it: levels come in their order.
-        let small = exchange(9, 109, 209, 1);
-        items.extend(small);
-        assert_eq!(fresh().share(&items)[15..], [false; 3]);
+    fn a_group_goes_whole_and_small_ones_fill_what_is_left() {
+        let mut items: Vec<Item> = (0..5).flat_map(|i| exchange(i, 100 + i, 200 + i, 20 * MB)).collect();
+        // Two of 20, and the others stay.
+        assert_eq!(after(0).share(&items), [[true; 6].as_slice(), &[false; 9]].concat());
+        // A small one behind them goes: it is tied to none of them.
+        items.extend(exchange(9, 109, 209, 8 * MB));
+        assert_eq!(after(0).share(&items)[12..], [false, false, false, true, true, true]);
+    }
+
+    #[test]
+    fn within_the_share_all_goes_and_what_brings_no_bytes_always_does() {
+        let few: Vec<Item> = (0..3).flat_map(|i| exchange(i, 100 + i, 200 + i, 16 * MB)).collect();
+        assert_eq!(after(0).share(&few), [true; 9]);
+        let mut full = after(48 * MB);
+        let items = [upload(1, 1), Item { names: [5, 6], ..Item::default() }, Item { names: [1 << 62 | 3, 6], ..Item::default() }];
+        assert_eq!(full.share(&items), [false, true, true]);
     }
 
     #[test]
     fn what_is_shown_at_once_takes_all_it_is_tied_to_along() {
-        let mut items: Vec<Item> = (0..400).flat_map(|i| exchange(i, 1000 + i, 5000 + i, 0)).collect();
-        // Handle 399 goes on to another texture made of the one that waits, which a new handle shows at once.
-        items.extend(exchange(399, 5399, 9000, 0));
-        items.push(Item { names: [1 << 62 | 777, 9000], shows: true, now: true, ..Item::default() });
-        let goes = fresh().share(&items);
-        assert!(goes[399 * 3..].iter().all(|&g| g), "the chain of handle 399");
-        // (Its three textures count: 189 of the others.)
-        assert_eq!(goes[..399 * 3].iter().filter(|&&g| g).count(), 189 * 3);
+        let mut items: Vec<Item> = (0..4).flat_map(|i| exchange(i, 10 + i, 50 + i, 40 * MB)).collect();
+        // Handle 3 goes on to another texture made of the one that waits, which a new handle shows at once.
+        items.extend(exchange(3, 53, 90, 0));
+        items.push(Item { names: [1 << 62 | 777, 90], now: true, ..Item::default() });
+        // Its 40 MB are the share: none of the others goes along, though they are older.
+        assert_eq!(after(0).share(&items), [[false; 9].as_slice(), &[true; 7]].concat());
     }
 
     #[test]
-    fn one_larger_than_the_share_goes_alone_and_a_frame_counts_all_its_drains() {
+    fn a_spent_frame_sends_only_what_may_not_wait_and_one_late_group() {
+        let late = |t| Item { late: true, ..upload(t, 16 * MB) };
+        let now = |t| Item { now: true, ..upload(t, 16 * MB) };
+        assert_eq!(after(BYTES).share(&[upload(1, 16 * MB), now(2)]), [false, true]);
+        assert_eq!(after(BYTES).share(&[upload(1, 16 * MB), late(2), late(3)]), [false, true, false]);
+        // One that has sent nothing takes its oldest, however large.
+        assert_eq!(after(0).share(&[upload(1, 64 * MB), upload(2, 16 * MB)]), [true, false]);
+        assert_eq!(after(16 * MB).share(&[upload(1, 64 * MB), upload(2, 16 * MB)]), [false, true]);
+    }
+
+    #[test]
+    fn a_frame_counts_all_its_drains_and_a_load_without_one_still_goes_on() {
         let at = Instant::now();
-        let big: Vec<Item> = (0..2).flat_map(|i| exchange(i, 10 + i, 20 + i, 100 << 20)).collect();
-        let mut frame = fresh();
-        frame.turns(1, at);
+        let big: Vec<Item> = (0..2).flat_map(|i| exchange(i, 10 + i, 20 + i, 100 * MB)).collect();
+        let mut frame = after(0);
+        assert!(frame.turns(1, at));
         assert_eq!(frame.share(&big), [true, true, true, false, false, false]);
-        frame.turns(1, at);
+        assert!(!frame.turns(1, at));
         assert_eq!(frame.share(&big[3..]), [false; 3], "the same frame");
-        frame.turns(2, at);
+        assert!(frame.turns(2, at));
         assert_eq!(frame.share(&big[3..]), [true; 3]);
-        // A load that begins no frame.
-        frame.turns(2, at + FRAME_AT_MOST);
+        assert!(frame.turns(2, at + FRAME_AT_MOST), "a load that begins no frame");
         assert_eq!(frame.share(&big[..3]), [true; 3]);
     }
 
     #[test]
-    fn a_burst_is_through_in_six_frames() {
-        let mut items: Vec<Item> = (0..2000).flat_map(|i| exchange(i, 10_000 + i, 20_000 + i, 0)).collect();
-        let (mut frame, at) = (fresh(), Instant::now());
+    fn twenty_of_the_finest_levels_leave_over_seven_frames() {
+        let mut items: Vec<Item> = (0..20).flat_map(|i| exchange(i, 100 + i, 200 + i, 16 * MB)).collect();
+        let (mut frame, at) = (after(0), Instant::now());
         let mut sent = Vec::new();
         for n in 1.. {
+            // Four drains a frame.
             frame.turns(n, at);
-            let goes = frame.share(&items);
-            sent.push(goes.iter().filter(|&&g| g).count() / 3);
-            let mut goes = goes.iter();
-            items.retain(|_| !goes.next().unwrap());
-            frame.left = !items.is_empty();
+            for _ in 0..4 {
+                let goes = frame.share(&items);
+                let mut goes = goes.iter();
+                items.retain(|_| !goes.next().unwrap());
+            }
+            sent.push(frame.bytes / MB);
             if items.is_empty() {
                 break;
             }
         }
-        assert_eq!(sent, [192, 192, 384, 384, 576, 272]);
-        frame.turns(7, at);
-        assert_eq!(frame.behind, 0, "the share is the usual one again");
+        assert_eq!(sent, [48, 48, 48, 48, 48, 48, 32]);
     }
 
     #[test]
