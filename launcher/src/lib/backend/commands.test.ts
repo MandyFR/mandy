@@ -59,6 +59,12 @@ const rows: Row[] = [
     args: { png: [137, 80] },
   },
   {
+    method: 'saveBenchmarkFrames',
+    run: (c) => c.saveBenchmarkFrames('run-1'),
+    command: 'save_benchmark_frames',
+    args: { id: 'run-1' },
+  },
+  {
     method: 'windowIsForeground',
     run: (c) => c.windowIsForeground(),
     command: 'window_is_foreground',
@@ -335,7 +341,7 @@ describe('commands', () => {
   test('the table covers every command exactly once', () => {
     expect(rows.map((r) => r.command).sort()).toEqual([...COMMAND_NAMES].sort())
     expect(new Set(rows.map((r) => r.method)).size).toBe(rows.length)
-    expect(COMMAND_NAMES).toHaveLength(72)
+    expect(COMMAND_NAMES).toHaveLength(73)
   })
 
   test.each(rows)('$method sends $command with the exact arguments', async (row) => {

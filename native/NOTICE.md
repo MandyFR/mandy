@@ -105,6 +105,10 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
   larp#3990 (GPL-3.0-or-later).
 - **64-bit numbers compared by their dwords on AMD's cards** (`leonida_native_shader` `emit/lower.rs`, `Lower::compare64`): as in the classic renderer; whose it is
   says `docs/credits.md`.
+- **A descriptor joined behind a branch is each lane's own on AMD's cards** (`leonida_native_shader` `emit/mod.rs`, `joins_apart`): as in the classic renderer, after
+  VGLALALA's vodka-rdna (`e48536b`, GPL-3.0-or-later), by way of Palmline (`47b8ec9`).
+- **Two equal places in the heap that stay two on AMD's cards** (`leonida_native_shader` `emit/bitcode/opt.rs`, `heap_places`): as in the classic renderer, after
+  LarpCity's `1759379` and `c17045a` (SnakeD, gamingwithhomie, GPL-3.0-or-later).
 - **Which Radeons inside a processor go with the RX 7000 cards** (`leonida-native-pc` `render/card.rs`, `goes_with_rx_7000`): Hustler AMD (`60e20d0`, `2705618`,
   GPL-3.0-or-later).
 - **A second program whose places differ between the lanes on RX 6000 cards** (`leonida_native_shader` `emit/shader.rs`, `LIGHT_AROUND`): vcrpj3v2, by way of
@@ -1672,7 +1676,20 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 - From vodka-continued (`0288403d`, Sinkleberg, GPL-3.0-or-later): a last piece of the step's extension that ends with the frame is read, and none is
   counted twice. Written as the usual engine has it (`../crates/leonida-formats/src/xma.rs`), with its tests.
 
+`crates/leonida-native-pc/src/render/rays_far.rs` (after `../crates/leonida-gpu/src/rt/nothing.rs` and `gathers.rs`)
+
+- The empty structure's one instance: after `trinityforever15/larp-amd-rdna2` (`8d0b95e2`, TrinityForever15, GPL-3.0) by way of `DismalWraps/Palmline`
+  (`3877a16`, GPL-3.0-or-later).
+- The barriers around the two gathers: after `fablinoo/kelvaroq` (GPL-3.0-or-later) by way of `DismalWraps/Palmline` (`5518716`), with `ka1qux/clancy-larp`
+  (`de8f57a`) and `iamsandakelum/ravana` (`b16b825`, Sandakelum Senevirathna, GPL-3.0-or-later).
+- The structures' memory that stays: after the usual engine's `../crates/leonida-gpu/src/sparse.rs` (`LEONIDA_RT_STAYS_MAPPED`).
+
 `crates/leonida-native-pc/src/engine/small.rs` (`nearest`) and, for the other engine, `../crates/leonida-game/src/hooks.rs` (`stream_band_near`)
 
 - From hustler-amd (`e7889f9`, its `engine/small.rs`, GPL-3.0-or-later): the way out that gives the nearest textures the finest level at once goes on to where
   the level is asked for.
+
+`crates/leonida-native-pc/src/engine/textures.rs` (`release_with`)
+
+- After smasimar (`37b2b2ae`) by way of vodka-continued (`2eb0fbc9`, Ibn_razzi, GPL-3.0-or-later): the release of a script's picture goes on behind the
+  title's breakpoint.

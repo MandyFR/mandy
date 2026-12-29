@@ -92,6 +92,8 @@
   let exporting = $state(false)
   let reportStatus = $state('')
   let reportError = $state('')
+  /** The run whose frame times were saved last, or could not be. */
+  let framesSaved = $state<{ id: string; error: string } | undefined>()
   let report = $state<{ blob: Blob; canvas: HTMLCanvasElement } | undefined>()
   const maxSelection = 3
   let showWarmup = $state(false)
@@ -212,8 +214,13 @@
     return run.status === 'complete' && !run.warmup && !!run.trackHash && run.summary !== null
   }
 
+  /** VIrage times the engine's frames since 1.0, and timed the presented ones before: the two do not compare. */
+  function timedBefore1(run: BenchmarkRun): boolean {
+    return run.virage.startsWith('0.')
+  }
+
   function sameTrack(first: BenchmarkRun, run: BenchmarkRun): boolean {
-    return first.trackHash === run.trackHash
+    return first.trackHash === run.trackHash && timedBefore1(first) === timedBefore1(run)
   }
 
   function toggle(run: BenchmarkRun): void {
@@ -303,6 +310,33 @@
     }
   }
 
+  /** What PortWatch's test report asks for: 1440p upscaled to 4K. (A benchmark never has generated frames.) */
+  function asPortWatchWants(run: BenchmarkRun): boolean {
+    const mode = run.settings['upscaler'] === 'xess' ? 'ultra quality' : 'quality'
+    return (
+      run.settings['resolution'] === '3840x2160' &&
+      run.settings['upscaler'] !== 'off' &&
+      run.settings['upscaler_mode'] === mode
+    )
+  }
+
+  /** A finished run with its frame times: also one with other programs at work, whose frames were measured all the same. */
+  function hasFrames(run: BenchmarkRun): boolean {
+    return ['complete', 'contaminated'].includes(run.status) && !run.warmup && run.percentiles !== null
+  }
+
+  /** PortWatch counts a log from a minute on: some tracks fly for less. */
+  const PORTWATCH_SECONDS = 60
+
+  async function saveFrames(run: BenchmarkRun): Promise<void> {
+    framesSaved = undefined
+    try {
+      if (await commands.saveBenchmarkFrames(run.id)) framesSaved = { id: run.id, error: '' }
+    } catch (reason) {
+      framesSaved = { id: run.id, error: messageOf(reason) }
+    }
+  }
+
   function selectable(run: BenchmarkRun): boolean {
     return (
       selected.includes(run.id) ||
@@ -315,7 +349,7 @@
   function unavailableReason(run: BenchmarkRun): string {
     if (!comparable(run)) return t('benchmark.notComparable')
     if (selected.length >= maxSelection) return t('benchmark.selectionFull')
-    return t('benchmark.otherTrack')
+    return t(selectedRuns.some((other) => other.trackHash !== run.trackHash) ? 'benchmark.otherTrack' : 'benchmark.otherVersion')
   }
 
   function variantName(index: number): string {
@@ -326,13 +360,23 @@
     return values.reduce((sum, value) => sum + value, 0) / values.length
   }
 
+  /** The mean of a figure that every run has; null where one lacks it. */
+  function meanOfAll(values: (number | null)[]): number | null {
+    const known = values.filter((value) => value !== null)
+    return known.length === values.length ? mean(known) : null
+  }
+
+  function figure(value: number | null | undefined): string {
+    return value === null || value === undefined ? '—' : number.format(value)
+  }
+
   function aggregate(rows: (BenchmarkRun & { summary: BenchmarkSummary })[]) {
     const fps = rows.map((run) => run.summary.fps_mean)
     return {
       count: rows.length,
       fps: mean(fps),
-      p95: mean(rows.map((run) => run.summary.frametime_p95_ms)),
-      p99: mean(rows.map((run) => run.summary.frametime_p99_ms)),
+      p95: meanOfAll(rows.map((run) => run.summary.frametime_p95_ms)),
+      p99: meanOfAll(rows.map((run) => run.summary.frametime_p99_ms)),
     }
   }
 
@@ -348,7 +392,7 @@
 
 <div class="head">
   <div class="identity">
-    <button type="button" class="brand" aria-label="VIrage 0.7.2 · GitHub · GPLv3+" onclick={openVirage}>
+    <button type="button" class="brand" aria-label="VIrage 1.0.0 · GitHub · GPLv3+" onclick={openVirage}>
       <img src={virageIcon} alt="" width="58" height="58" />
     </button>
     <div class="title">
@@ -361,7 +405,7 @@
             void openVirage()
           }}
         >
-          VIrage 0.7.2 · The VIrage Team · GPLv3+
+          VIrage 1.0.0 · The VIrage Team · GPLv3+
         </a>
       </p>
     </div>
@@ -532,7 +576,7 @@
               <tr>
                 <th scope="row">{variantName(id)}</th><td>{result.count}</td>
                 <td>{number.format(result.fps)}</td>
-                <td>{number.format(result.p95)}</td><td>{number.format(result.p99)}</td>
+                <td>{figure(result.p95)}</td><td>{figure(result.p99)}</td>
               </tr>
             {/each}
           </tbody>
@@ -630,12 +674,31 @@
                               <tr>
                                 <th scope="row">{pass.name}</th>
                                 <td>{pass.summary ? number.format(pass.summary.fps_mean) : '—'}</td>
-                                <td>{pass.summary ? number.format(pass.summary.frametime_p95_ms) : '—'}</td>
-                                <td>{pass.summary ? number.format(pass.summary.frametime_p99_ms) : '—'}</td>
+                                <td>{figure(pass.summary?.frametime_p95_ms)}</td>
+                                <td>{figure(pass.summary?.frametime_p99_ms)}</td>
                               </tr>
                             {/each}
                           </tbody>
                         </table>
+                      {/if}
+                      {#if hasFrames(run)}
+                        {@const short = (run.summary?.duration_s ?? 0) < PORTWATCH_SECONDS}
+                        <p>
+                          {t('benchmark.portwatchAbout')}
+                          {#if short}
+                            {t('benchmark.portwatchShort')}
+                          {:else if !asPortWatchWants(run)}
+                            {t('benchmark.portwatchSettings')}
+                          {/if}
+                        </p>
+                        <Button variant="ghost" small disabled={short} onclick={() => void saveFrames(run)}>
+                          {t('benchmark.portwatch')}
+                        </Button>
+                        {#if framesSaved?.id === run.id}
+                          <p class={framesSaved.error ? 'error' : undefined} role="status">
+                            {framesSaved.error || t('benchmark.portwatchSaved')}
+                          </p>
+                        {/if}
                       {/if}
                     </div>
                   </td>
@@ -687,7 +750,7 @@
                 <th scope="row">{label}</th>
                 {#each selectedRuns as run (run.id)}
                   {@const value = run.summary?.[key as keyof BenchmarkSummary]}
-                  <td>{value === undefined ? '—' : number.format(value)}</td>
+                  <td>{figure(value)}</td>
                 {/each}
               </tr>
             {/each}

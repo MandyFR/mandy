@@ -201,17 +201,19 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// for one, else — on a card whose dedicated memory is under 10 GiB — three
 /// fifths on an 8 GB card ([`stream_budget_of`]), on the others a
 /// third of the smaller of that and the process's current card budget
-/// (before a small card's margin, `crate::cardmem`, [`process_budget`]),
+/// (before a small card's margin, `crate::cardmem`, [`system_budget`]),
 /// else none (the title's stands). The classification is by the adapter's
 /// physical memory, not the process budget (which moves with other
-/// processes and `--card-budget`): a large card under pressure is not a
-/// small card. The title's budgets are sized for a console's memory and
+/// processes): a large card under pressure is not a small card. One the
+/// player holds to less (`limit`, `--card-budget`) is
+/// ([`OwnMemory::held_to`]). The title's budgets are sized for a console's memory and
 /// it asks the system nothing, so on an 8 GB card the unasked-for budget
 /// streams past what the card can hold beside the title's other memory
 /// and the layer's own heaps; a third leaves that memory its room while
 /// staying near the 2500 MB the setup guide recommends there.
 /// [`lower_budget`] still only ever lowers.
-fn auto_stream_budget(asked: u64, process_budget: u64, card: OwnMemory) -> u64 {
+fn auto_stream_budget(asked: u64, process_budget: u64, card: OwnMemory, limit: u64) -> u64 {
+    let card = card.held_to(limit);
     let budget = stream_budget_of(asked, process_budget, card.bytes, || !card.shared && crate::perf_flags::stream_budget_fifths(card.bytes));
     if asked == 0 && budget != 0 { budget.max(STARTS_WITH) } else { budget }
 }
@@ -233,12 +235,30 @@ struct OwnMemory {
 impl OwnMemory {
     /// Of a card with `dedicated` bytes. An integrated GPU's few hundred
     /// megabytes are only what the firmware set aside: it has what the
-    /// system lets the process use, `process_budget`.
-    fn of(dedicated: u64, integrated: Option<bool>, process_budget: u64) -> Self {
+    /// system lets the process use, `system_budget`.
+    fn of(dedicated: u64, integrated: Option<bool>, system_budget: u64) -> Self {
         let shared = integrated == Some(true);
-        Self { bytes: if shared { dedicated.max(process_budget) } else { dedicated }, shared }
+        Self { bytes: if shared { dedicated.max(system_budget) } else { dedicated }, shared }
+    }
+
+    /// The card as the player's `limit` for the whole of it makes it, in bytes (0: none). A card of 24 GB held to 8 kept
+    /// the title's own budget, as a Series X 6,236 MB of the 7,168 that are the title's for everything there: it gets
+    /// what a card of 8 GB does. The limit is meant as it was named: the title's part of it, with what other programs
+    /// hold taken off, is the process's budget, and taken for the card's size it would make a smaller card still. A limit
+    /// of 10 GB is a card that is sold as one, which has a little less ([`LARGE`]). A card under that goes by the
+    /// process's budget as it is.
+    fn held_to(self, limit: u64) -> Self {
+        if limit == 0 || self.bytes < LARGE {
+            return self;
+        }
+        let sold = if limit == LARGE { LARGE - 1 } else { limit };
+        Self { bytes: self.bytes.min(sold), ..self }
     }
 }
+
+/// From this much memory of its own on a card has the title's own streaming budget. (One of 10 GB says it has some
+/// 10,050 MB.)
+const LARGE: u64 = 10 << 30;
 
 /// A third of the smaller of the process's card budget and the adapter's
 /// dedicated memory.
@@ -265,7 +285,7 @@ fn stream_budget_of(asked: u64, process_budget: u64, physical: u64, fifths: impl
     if asked != 0 {
         return asked;
     }
-    if physical == 0 || physical >= (10 << 30) {
+    if physical == 0 || physical >= LARGE {
         return 0;
     }
     if physical >= FIFTHS_FROM && process_budget != 0 && fifths() {
@@ -285,22 +305,21 @@ fn stream_budget_of(asked: u64, process_budget: u64, physical: u64, fifths: impl
 fn over_auto_line(launch: u64, auto: u64) -> Option<String> {
     (launch != 0 && auto != 0 && launch >= auto + auto / 4).then(|| {
         format!(
-            "streamed memory: the budget asked for at launch, {} MB, is well over the {} MB this card would get \
-             by itself; if the game slows down a lot after a while (the card's memory full, textures moved to the \
-             PC's), set it back to default (the launcher's streaming budget, the settings menu's stream_budget, \
-             or no --stream-budget)",
+            "streamed memory: the budget asked for at launch, {} MB, is well over the {} MB there would be without \
+             it, for this card's memory or its limit; if the game slows down a lot after a while (the card's memory \
+             full, textures moved to the PC's), set it back to default (the launcher's streaming budget, the settings \
+             menu's stream_budget, or no --stream-budget)",
             launch >> 20,
             auto >> 20,
         )
     })
 }
 
-/// The process's card budget [`auto_stream_budget`] goes by, in bytes (0:
-/// no figures): the budget before a small card's margin
-/// (`crate::cardmem::Figures::unplanned`), so the margin does not lower the
-/// title's automatic stream budget.
-fn process_budget(figures: Option<crate::cardmem::Figures>) -> u64 {
-    figures.map_or(0, |f| f.unplanned)
+/// The system's budget of the card, in bytes (0: no figures), before a small
+/// card's margin, so the margin does not lower the title's automatic stream
+/// budget. What a limit leaves of it comes with that ([`change::now`]).
+fn system_budget(figures: Option<crate::cardmem::Figures>) -> u64 {
+    figures.map_or(0, |f| f.system)
 }
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
@@ -314,7 +333,7 @@ const BUDGET_AUTO: u8 = 2;
 fn budget_from(from: u8) -> &'static str {
     match from {
         BUDGET_ASKED => "asked for at launch",
-        BUDGET_AUTO => "automatic for this card's memory",
+        BUDGET_AUTO => "automatic for this card's memory or its limit",
         _ => "the title's own",
     }
 }
@@ -341,9 +360,10 @@ pub fn starving_budget() -> Option<u64> {
 /// The budget the launch asked for (`leonida run --stream-budget`) takes
 /// the place of the title's, with the category budgets lowered in its
 /// ratio. Where the launch asked for none and the adapter's dedicated
-/// memory is under 10 GiB, a third of the smaller of that and the
-/// process's card budget (before a small card's margin) is asked for
-/// instead ([`auto_stream_budget`]).
+/// memory is under 10 GiB, or the player holds the card to less, a third
+/// of the smaller of that and the process's card budget (before a small
+/// card's margin) is asked for instead, on an 8 GB card three fifths
+/// ([`auto_stream_budget`]).
 ///
 /// The title's budgets are constants its graphics init sets by the console
 /// it sees (`xmem_set_stream_budgets`: the pool's and one for each
@@ -363,66 +383,77 @@ pub fn starving_budget() -> Option<u64> {
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
 fn lower_budget() {
-    let launch = ASKED.load(Relaxed) & !0xFFFF;
-    let source = if launch != 0 { "--stream-budget" } else { "auto for this card's memory" };
-    let process = process_budget(crate::cardmem::figures());
-    let card = crate::host::host().map_or(OwnMemory { bytes: 0, shared: false }, |h| OwnMemory::of(h.adapter_memory(), h.is_uma(), process));
-    let physical = card.bytes;
-    let asked = auto_stream_budget(launch, process, card);
+    // (First: with the figures it is known what other programs hold of a limit.)
+    let system = system_budget(crate::cardmem::figures());
+    // (An integrated GPU has what the system lets the title have, whatever the limit is now: it may be lifted in play.)
+    let card = crate::host::host().map_or(OwnMemory { bytes: 0, shared: false }, |h| OwnMemory::of(h.adapter_memory(), h.is_uma(), system));
     let t = title();
-    // SAFETY: the title's pool budget, eight bytes in its mapped image.
-    let own = unsafe { (t.budget as *const u64).read_volatile() };
-    BY_ITSELF.store(by_itself(own, auto_stream_budget(0, process, card)), Relaxed);
-    change::start(change::Own {
-        pool: own,
+    let own = change::Own {
+        // SAFETY: the title's pool budget, eight bytes in its mapped image.
+        pool: unsafe { (t.budget as *const u64).read_volatile() },
         // SAFETY: the title's ten budgets, eight bytes each, in its mapped image.
         categories: std::array::from_fn(|i| unsafe { ((t.categories + i * 8) as *const u64).read_volatile() }),
-        system: crate::cardmem::figures().map_or(0, |f| f.system),
+        system,
         card,
-    });
-    waited::budget_is(if asked < own { asked } else { 0 }, own);
-    if asked == 0 {
+    };
+    change::start(own);
+    let now = change::now(&own);
+    BY_ITSELF.store(by_itself(own.pool, now.auto), Relaxed);
+    waited::budget_is(if now.lower { now.pool } else { 0 }, own.pool);
+    let source = source(now.launch, card, now.limit);
+    if !now.lower {
+        match stays_line(&now, own.pool, source) {
+            Some((true, line)) => tracing::warn!("{line}"),
+            Some((false, line)) => tracing::info!("{line}"),
+            None => {}
+        }
         return;
     }
-    if own == 0 || asked >= own {
-        tracing::warn!(
-            asked_mb = asked >> 20,
-            title_mb = own >> 20,
-            "streamed memory: the budget asked for ({}) is not below the title's, which stays",
-            source
-        );
-        return;
-    }
-    if launch != 0
-        && let Some(line) = over_auto_line(launch, auto_stream_budget(0, process, card))
-    {
+    if let Some(line) = over_auto_line(now.launch, now.auto) {
         tracing::warn!("{line}");
     }
-    let mut categories = [[0u64; 2]; CATEGORIES];
-    for (i, c) in categories.iter_mut().enumerate() {
-        let at = (t.categories + i * 8) as *mut u64;
+    for (i, budget) in now.categories.iter().enumerate() {
         // SAFETY: the title's ten budgets, eight bytes each, in its mapped
         // image; its init thread is in the pager's init and nothing reads
         // them before a hand-out.
-        unsafe {
-            c[0] = at.read_volatile();
-            c[1] = category_budget(c[0], asked, own);
-            at.write_volatile(c[1]);
-        }
+        unsafe { ((t.categories + i * 8) as *mut u64).write_volatile(*budget) };
     }
     // SAFETY: the title's pool budget, as above.
-    unsafe { (t.budget as *mut u64).write_volatile(asked) };
-    let from = elastic_arm(launch, asked, own, asked > third(process, physical).max(STARTS_WITH));
+    unsafe { (t.budget as *mut u64).write_volatile(now.pool) };
+    let from = elastic_arm(now.launch, now.pool, own.pool, now.pool > third(now.process, card.bytes).max(STARTS_WITH));
     BUDGET_FROM.store(from, Relaxed);
-    let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
+    let mb = |of: [u64; CATEGORIES]| of.map(|c| format!("{:.1}", c as f64 / 1048576.0)).join(", ");
     tracing::info!(
         "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
-        own >> 20,
-        asked >> 20,
+        own.pool >> 20,
+        now.pool >> 20,
         source,
-        mb(0),
-        mb(1)
+        mb(own.categories),
+        mb(now.categories)
     );
+}
+
+/// Where the budget comes from that a start goes by, for the log.
+fn source(launch: u64, card: OwnMemory, limit: u64) -> &'static str {
+    match launch {
+        0 if card.held_to(limit) != card => "auto for a card of the size of the video memory limit",
+        0 => "auto for this card's memory",
+        _ => "--stream-budget",
+    }
+}
+
+/// What the log says where the title's own budget (`title`) stays, and whether as a warning: one the player asked for
+/// that does nothing is one, what the card gets by itself is not. `None`: nothing was to lower it.
+fn stays_line(now: &change::Goal, title: u64, source: &str) -> Option<(bool, String)> {
+    let asked = if now.launch != 0 { now.launch } else { now.auto };
+    (asked != 0).then(|| {
+        let line = format!(
+            "streamed memory: the budget of {} MB ({source}) is not below the title's {} MB, which stays",
+            asked >> 20,
+            title >> 20
+        );
+        (now.launch != 0, line)
+    })
 }
 
 /// The largest category budget kept as it is when the pool's is lowered, and
@@ -2416,6 +2447,72 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
     }
 
+    /// A card of 24 GB held to 8 streams what an 8 GB card does, not what the title streams on a console, 6,236 MB as a
+    /// Series X. The size is the one the player named, not the title's part of it, which would make an 8 GB card a
+    /// smaller one.
+    #[test]
+    fn a_large_card_held_to_a_limit_streams_what_a_card_of_that_size_does() {
+        let card = |mb: u64| OwnMemory { bytes: mb * MB, shared: false };
+        let of = |process: u64, limit: u64, card| auto_stream_budget(0, process * MB, card, limit * MB) / MB;
+        // Whatever part of the limit is the title's.
+        for (eighths, pool) in [(6, 3686), (7, 4000), (8, 4000)] {
+            let title = 8192 / 8 * eighths;
+            assert_eq!(of(title, 8192, card(24_322)), pool, "three fifths, 4,000 MB at the most: {eighths}");
+            assert_eq!(of(title, 8192, card(24_322)), of(title, 0, card(8192)), "as a card of 8 GB: {eighths}");
+            let title = 6144 / 8 * eighths;
+            assert_eq!(of(title, 6144, card(24_322)), title / 3, "a card of 6 GB has a third: {eighths}");
+        }
+        // Every choice of the menu is the card that is sold by that name, which has a little less: one of 10 GB has a
+        // third, one of 12 the title's own. So has a card without a limit, whatever Windows lets the title have.
+        for has in [12_282, 16_376, 24_322] {
+            assert_eq!([4096, 6144, 8192, 10_240].map(|limit| of(limit / 8 * 7, limit, card(has)) != 0), [true; 4], "{has}");
+            assert_eq!(of(8960, 10_240, card(has)), of(8960, 0, card(10_053)), "{has}");
+            assert_eq!([of(8960, 10_240, card(has)), of(10_752, 12_288, card(has)), of(14_336, 16_384, card(has))], [2986, 0, 0]);
+        }
+        assert_eq!([of(23_554, 0, card(24_322)), of(6144, 0, card(24_322))], [0; 2]);
+        // A small card goes by the budget already, whose part of the limit is its own; one not known has the title's own.
+        for has in [8188, 10_053] {
+            assert_eq!(of(5376, 6144, card(has)), of(5376, 0, card(has)), "{has}");
+        }
+        assert_eq!(of(7168, 8192, card(0)), 0);
+        // Never under what the title starts with.
+        assert_eq!([of(3584, 4096, card(24_322)), of(1792, 2048, card(24_322))], [1280; 2]);
+        // One that shares the PC's memory, much of it set aside for it or none: a third, as one with that much.
+        for dedicated in [512, 16 << 10] {
+            let shared = OwnMemory::of(dedicated * MB, Some(true), 15 << 30);
+            assert_eq!([of(7168, 8192, shared), of(15 << 10, 0, shared)], [2389, 0], "{dedicated}");
+        }
+        // The player's own streaming budget stands.
+        assert_eq!(auto_stream_budget(5000 * MB, 7168 * MB, card(24_322), 8192 * MB), 5000 * MB);
+    }
+
+    /// The line that says a run went by the limit names it only where it is what counts, and only a budget the player
+    /// asked for is warned about where it does nothing: as a Series S the title's own 3,977 MB are under an 8 GB card's
+    /// 4,000, at every start.
+    #[test]
+    fn the_start_says_what_it_went_by_and_warns_only_about_what_was_asked_for() {
+        let card = |mb: u64| OwnMemory { bytes: mb * MB, shared: false };
+        let limit = "auto for a card of the size of the video memory limit";
+        let own = "auto for this card's memory";
+        assert_eq!([source(0, card(24_322), 8192 * MB), source(0, card(24_322), 10_240 * MB)], [limit; 2]);
+        assert_eq!([source(0, card(8188), 6144 * MB), source(0, card(24_322), 0), source(0, card(24_322), 32_768 * MB)], [own; 3]);
+        assert_eq!(source(3000 * MB, card(24_322), 8192 * MB), "--stream-budget");
+        let now = |launch: u64, auto: u64| change::Goal {
+            pool: 3977 * MB,
+            categories: [0; CATEGORIES],
+            lower: false,
+            auto: auto * MB,
+            process: 7168 * MB,
+            launch: launch * MB,
+            limit: 8192 * MB,
+        };
+        let (warns, line) = stays_line(&now(0, 4000), 3977 * MB, limit).expect("said");
+        assert!(!warns && line.contains("4000 MB") && line.contains("3977 MB") && line.contains(limit), "{line}");
+        let (warns, line) = stays_line(&now(5000, 4000), 3977 * MB, "--stream-budget").expect("said");
+        assert!(warns && line.contains("5000 MB") && line.contains("--stream-budget"), "{line}");
+        assert_eq!(stays_line(&now(0, 0), 3977 * MB, own), None, "a large card without a limit says nothing");
+    }
+
     /// The figures of three PCs whose logs we have: a handheld and a thin
     /// laptop got 139 and 42 MB, and the title did not start.
     #[test]
@@ -2424,19 +2521,19 @@ mod tests {
         let of = |dedicated: u64, process: u64| {
             let card = OwnMemory::of(dedicated * MIB, Some(true), process * MIB);
             assert!(card.shared);
-            auto_stream_budget(0, process * MIB, card) / MIB
+            auto_stream_budget(0, process * MIB, card, 0) / MIB
         };
         assert_eq!([of(418, 7537), of(128, 8382)], [2512, 2794]);
         // One with enough has the title's own, one with little what the title starts with.
         assert_eq!([of(512, 15 << 10), of(128, 3000)], [0, 1280]);
         // No figures, no budget; and what the player asks for stands.
         assert_eq!(of(0, 0), 0);
-        assert_eq!(auto_stream_budget(700 * MIB, 7537 * MIB, OwnMemory::of(418 * MIB, Some(true), 7537 * MIB)), 700 * MIB);
+        assert_eq!(auto_stream_budget(700 * MIB, 7537 * MIB, OwnMemory::of(418 * MIB, Some(true), 7537 * MIB), 0), 700 * MIB);
         // Every other card goes by its own memory, as before.
         for integrated in [Some(false), None] {
             let card = OwnMemory::of(6001 * MIB, integrated, 5233 * MIB);
             assert_eq!(card, OwnMemory { bytes: 6001 * MIB, shared: false });
-            assert_eq!(auto_stream_budget(0, 5233 * MIB, card) / MIB, 1744);
+            assert_eq!(auto_stream_budget(0, 5233 * MIB, card, 0) / MIB, 1744);
         }
     }
 
@@ -2474,12 +2571,12 @@ mod tests {
             margin: 512 * MIB,
             used: 0,
         };
-        assert_eq!(process_budget(Some(small)), 7300 * MIB);
-        assert_eq!(process_budget(None), 0);
+        assert_eq!(system_budget(Some(small)), 7300 * MIB);
+        assert_eq!(system_budget(None), 0);
         // So the title's pool budget is a third of 7,300 MB, as before the
         // margin.
         assert_eq!(
-            auto_stream_budget(0, process_budget(Some(small)), 8 << 30),
+            auto_stream_budget(0, system_budget(Some(small)), 8 << 30),
             ((7300 * MIB) / 3) & !0xFFFF
         );
     }
@@ -3037,7 +3134,7 @@ mod tests {
             line,
             "streamed memory: 12 refusals of 48.0 MB in all for the title's budget and 3 of 1.2 MB \
              for room in the arena in the last 60 s (in use 1998.0 MB of a 2000.0 MB budget, \
-             automatic for this card's memory); while refused, the title may show lower-detail or \
+             automatic for this card's memory or its limit); while refused, the title may show lower-detail or \
              missing streamed models and textures"
         );
         let first = refusals_line(
