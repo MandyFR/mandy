@@ -20,7 +20,11 @@ const CONTEXT: usize = 0x4_8000;
 /// Where the tests' buffers lie in the title's space.
 const HIGH: u64 = 0x5_0000_0000;
 const RESULTS: u64 = 0x6_0000_0000;
-const ARENA: u64 = 0x2ff3_0000;
+/// (The title's arena is memory of its own, which Windows gives to nobody else. This is only a number: so it lies below all that a [`Space`] takes for itself,
+/// or with several at a time a test's own tables come to lie over the end of its arena.)
+const ARENA: u64 = 0xef3_0000;
+const ARENA_LEN: u64 = (1 << 20) + (64 << 10);
+const _: () = assert!(ARENA + ARENA_LEN <= super::super::space::LOWEST, "a space may take these addresses for itself");
 /// The root parameters of the made-up signatures: two tables, the constants, root views.
 const TABLE_A: u8 = 0;
 const TABLE_B: u8 = 1;
@@ -277,7 +281,7 @@ impl Desk {
             time_ended: query_ended,
         };
         let space = Arc::new(Space::new(&gpu.device).expect("the space"));
-        let arena = space.arena(ARENA, (1 << 20) + (64 << 10), 1 << 20, 1 << 20).expect("the arena");
+        let arena = space.arena(ARENA, ARENA_LEN, 1 << 20, 1 << 20).expect("the arena");
         for address in [HIGH, RESULTS] {
             space.hold(address, 1 << 16).expect("memory");
         }
