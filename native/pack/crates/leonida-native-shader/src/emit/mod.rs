@@ -439,6 +439,14 @@ pub fn ray_sound() -> bool {
     lower::host_amd() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_RAY_SOUND").ok().as_deref()))
 }
 
+/// `LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS` (on; `0` off, [`on_by_default`]): on an AMD card our own programs are the builds without the `fast` flag
+/// (dxc's `-Gis`), as in the usual engine. The flag lets AMD's compiler suppose that no number is infinite or none, and take out the guards against
+/// them. In [`crate::SWITCHES`].
+pub fn exact_replacements() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    lower::host_amd() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS").ok().as_deref()))
+}
+
 /// `LEONIDA_NATIVE_SHADER_CABLES` (on; `0` off, [`on_by_default`]): a power cable keeps all of its pixels (`by_hash::CABLES`).
 /// In [`crate::SWITCHES`].
 fn cables() -> bool {

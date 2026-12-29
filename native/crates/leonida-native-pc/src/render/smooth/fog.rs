@@ -1,12 +1,17 @@
 //! The engine traces one point in four of its fog and smoke in a frame, and takes the others from the frames before. Where the light in them moves,
 //! new and old differ in a pattern that comes again every four points. This evens it out (`shaders/fog_even.hlsl`) in the picture the engine goes
 //! on with, not in the one it keeps for the next frame: what is wrong for one frame stays out of the next.
-use std::sync::Mutex;
+//!
+//! On cards of the RX 9000 series one point of each block of 8 by 4 that the engine traces comes out far too bright and blue, always the same one: a
+//! grid of dots, which shows where fog lies before something, in rain above all. Why is not known. There ([`lone`]) no point is brighter or darker than
+//! all those three points around it, whether the pattern is evened out or not.
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+use super::super::card;
 use super::super::clock;
 use super::super::engine::Pipe;
 use super::super::passes::{Is, Pass, texture, turn};
@@ -25,6 +30,30 @@ const LIGHT: u32 = 21;
 const CLEAR: u32 = 24;
 
 const PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fog_even.dxil"));
+/// How far around a point the others are that it is held to where the card makes such dots: they are two or three points wide, and never less than four
+/// from the next.
+const AROUND: u32 = 3;
+
+/// Whether this card makes them. `LEONIDA_NATIVE_RENDER_FOG_DOTS=1` looks for them on every card, `0` on none.
+pub(super) fn lone() -> bool {
+    static SAID: OnceLock<Option<bool>> = OnceLock::new();
+    let said = SAID.get_or_init(|| match std::env::var("LEONIDA_NATIVE_RENDER_FOG_DOTS").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    said.unwrap_or_else(card::is_rx_9000)
+}
+
+/// What is done to the fog.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Does {
+    /// The pattern of the frames is evened out ([`super::ask_fog`]).
+    pub(super) even: bool,
+    /// Lone dots go ([`lone`]).
+    pub(super) lone: bool,
+}
+
 const FORMATS: [DXGI_FORMAT; 2] = [DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R10G10B10A2_UNORM];
 
 struct Between {
@@ -63,8 +92,8 @@ pub(super) fn fits(light: &Tex, clear: &Tex, depth: &Tex) -> Result<(), String> 
     Ok(())
 }
 
-/// Records both runs; all textures are at home, before and after.
-pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, light: &Tex, clear: &Tex, depth: &Tex) -> Result<(), String> {
+/// Records both runs; all textures are at home, before and after. (Without the evening out the second only takes the picture back.)
+pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, light: &Tex, clear: &Tex, depth: &Tex, does: Does) -> Result<(), String> {
     clock::part("fog and smoke evened out");
     let size = size(light);
     let mut kept = held(&KEPT);
@@ -78,7 +107,7 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, l
         kept.between = Some(Between { size, textures: [a?, b?] });
     }
     if kept.pass.is_none() {
-        kept.pass = Some(Pass::new(device, PROGRAM, 2, 3, 2)?);
+        kept.pass = Some(Pass::new(device, PROGRAM, 3, 3, 2)?);
     }
     let (Some(pass), Some(Between { textures: between, .. })) = (&mut kept.pass, &kept.between) else { return Err("no program".into()) };
     let groups = size.map(|s| s.div_ceil(8));
@@ -87,24 +116,25 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, l
     let with = |of: [_; 2]| [(of[0], FORMATS[0]), (of[1], FORMATS[1])];
     let ours = [&between[0], &between[1]];
 
+    let along = u32::from(does.even);
     ours.iter().for_each(|t| turn(list, t, Is::Home, Is::Written));
     let [a, b] = with(theirs);
-    pass.run(device, list, &[1, 0], &[Some(a), Some(b), far], &with(ours), groups);
+    pass.run(device, list, &[along, 0, if does.lone { AROUND } else { 0 }], &[Some(a), Some(b), far], &with(ours), groups);
     ours.iter().for_each(|t| turn(list, t, Is::Written, Is::Read));
     theirs.iter().for_each(|t| turn(list, t, Is::Home, Is::Written));
     let [a, b] = with(ours);
-    pass.run(device, list, &[0, 1], &[Some(a), Some(b), far], &with(theirs), groups);
+    pass.run(device, list, &[0, along, 0], &[Some(a), Some(b), far], &with(theirs), groups);
     ours.iter().for_each(|t| turn(list, t, Is::Read, Is::Home));
     theirs.iter().for_each(|t| turn(list, t, Is::Written, Is::Home));
     Ok(())
 }
 
 impl Recorder {
-    /// The fog the engine has just put together is evened out.
+    /// Ours is done to the fog the engine has just put together.
     ///
     /// # Safety
     /// As [`Recorder::smooth`].
-    pub(super) unsafe fn even_fog(&mut self, pipe: Pipe, moved: u32) -> Result<(), String> {
+    pub(super) unsafe fn even_fog(&mut self, pipe: Pipe, moved: u32, does: Does) -> Result<(), String> {
         let r = self.shared();
         let mut seen = |entry: u32| {
             // SAFETY: the caller's.
@@ -122,7 +152,7 @@ impl Recorder {
         unsafe {
             self.aside(&[light.clone(), clear.clone(), depth.clone()], |list| {
                 rays::barrier(list);
-                done = record(&r.device, list, &light, &clear, &depth);
+                done = record(&r.device, list, &light, &clear, &depth, does);
             })
         };
         done
