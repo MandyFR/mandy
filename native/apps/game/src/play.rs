@@ -38,7 +38,8 @@ const PACK: &str = "render.pack";
 /// all of their pixels.)
 /// (5: thirty-one programs find a ray's numbers in the long list at 3840x2160 too, the reflections in narrow panes of glass are read whole,
 /// twenty compute programs run as whole console waves, as in the usual engine, and the six that cull far trees keep all of them;
-/// thirteen programs keep the shape of what they show on a picture wider than 16:9, and one leaves the interface's alpha alone in the opening credits.)
+/// thirteen programs keep the shape of what they show on a picture wider than 16:9, and one leaves the interface's alpha alone in the opening credits;
+/// our own programs are exact on AMD's cards.)
 const PACK_IS: u32 = 5;
 /// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here; for every card
 /// (no word) what a player may not want in the picture. `make-pack` reads the switches itself; a pack made with one off is another pack ([`without`]).
@@ -52,6 +53,7 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("amd-", "LEONIDA_NATIVE_SHADER_RAY_SOUND", "-rays"),
     ("amd-", "LEONIDA_NATIVE_SHADER_SPLIT_JOINS", "-joins"),
     ("amd-", "LEONIDA_NATIVE_SHADER_HEAP_INDICES_APART", "-places"),
+    ("amd-", "LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS", "-exact"),
     ("", "LEONIDA_NATIVE_SHADER_CABLES", "-cables"),
 ];
 /// The kinds of card whose packs changed when nobody else's did: with which number, and what goes behind it for them. The last ones of a number stay
