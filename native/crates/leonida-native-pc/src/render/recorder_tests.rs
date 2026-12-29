@@ -185,7 +185,10 @@ fn words(w: &[u32]) -> Vec<u8> {
 
 impl Desk {
     fn new(name: &str, programs: &[(u64, u8, u8, Vec<u8>, Vec<u8>)], objects: &[Object]) -> Option<Desk> {
-        let gpu = Arc::new(Gpu::get()?);
+        Self::on(Gpu::get()?, name, programs, objects)
+    }
+    fn on(gpu: Gpu, name: &str, programs: &[(u64, u8, u8, Vec<u8>, Vec<u8>)], objects: &[Object]) -> Option<Desk> {
+        let gpu = Arc::new(gpu);
         let mut m = Memory(Vec::new());
         // (As large as the engine's: what lies in it is told from what is made for a draw by its address.)
         let records = m.take(32 * TITLE as usize);

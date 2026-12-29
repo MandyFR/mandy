@@ -55,7 +55,8 @@ fn fill(d: &Desk, list: &ID3D12GraphicsCommandList7, tex: &Tex, value: [f32; 4])
 
 #[test]
 fn a_contact_sheet_shows_what_is_in_the_textures() {
-    let Some(mut d) = Desk::new("sheet", &[], &[]) else { return };
+    // (Alone: the listing it reads has every list that runs, others' too.)
+    let Some(mut d) = Gpu::alone().and_then(|gpu| Desk::on(gpu, "sheet", &[], &[])) else { return };
     let shape = |dimension, width, height, depth: u32, format, samples, flags| [dimension, 0, 0, 0, width, 0, height, depth | 1 << 16, format, samples, 0, 0, flags, 0u32];
     // (Their sizes fall: the sheet has the large ones first.)
     let these = [
