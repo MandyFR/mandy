@@ -1637,12 +1637,17 @@ fn lean_key(vk: u8) -> bool {
     matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3)
 }
 
+// The headlights' switch is one of the game's own actions.
+fn lights_key(b: &Bindings, vk: u8) -> bool {
+    b.native_actions.enabled && vk == b.native_actions.headlights
+}
+
 // Mouse RT fires while driving. Keyboard RT accelerates instead, with
 // ordinary bumper bindings also available for fire.
 fn driving_fire_keys(b: &Bindings, handbrake: u8) -> impl Iterator<Item = u8> + '_ {
     b.axes[1].iter().copied().filter(|&vk| is_mouse_button(vk))
         .chain(b.buttons.iter().filter_map(|&(vk, bit)| (bit == RIGHT_SHOULDER).then_some(vk)))
-        .filter(move |&vk| vk != 0 && vk != b.horn && vk != handbrake && !lean_key(vk))
+        .filter(move |&vk| vk != 0 && vk != b.horn && vk != handbrake && !lean_key(vk) && !(is_mouse_button(vk) && lights_key(b, vk)))
 }
 
 fn reserved_land_key(b: &Bindings, vk: u8) -> bool {
@@ -2447,7 +2452,7 @@ fn eval_pad(
                 !is_mouse_button(vk) && !(b.native_actions.enabled && vk == aim) && vehicle_held(vk)
             });
             let gas = b.axes[1].iter().copied().any(|vk| !is_mouse_button(vk) && vehicle_held(vk));
-            let firing = b.axes[1].iter().copied().any(|vk| is_mouse_button(vk) && vehicle_held(vk));
+            let firing = b.axes[1].iter().copied().any(|vk| is_mouse_button(vk) && !lights_key(b, vk) && vehicle_held(vk));
             if !radial_wheel && firing {
                 vehicle_actions |= RIGHT_SHOULDER;
             }
@@ -2696,7 +2701,7 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     let radio_buttons = if radio { on_radio(held) } else { 0 };
     let held = |vk: u8| !(radio && matches!(vk, WHEEL_UP | WHEEL_DOWN)) && held(vk);
     // Keys of the game's own actions are nobody else's where these exist. (Under the phone they are the pad's.)
-    let took = crate::actions::poll(held, &b.focus, actual_seat, in_world && !phone_up, radial_wheel);
+    let took = crate::actions::poll(held, &b.focus, &b.axes[1], actual_seat, in_world && !phone_up, radial_wheel);
     let (all, keys) = (held, keys.without(took.claimed));
     let held = |vk: u8| {
         !took.claimed.has(vk) && if is_mouse_button(vk) || matches!(vk, WHEEL_UP | WHEEL_DOWN) { all(vk) } else { key_held(keys, vk) }
@@ -4661,6 +4666,25 @@ mod tests {
             assert_eq!(drive(&[1], seat).buttons, 0);
             assert_eq!(drive(b"K", seat).left_trigger, 1.0);
         }
+    }
+
+    #[test]
+    fn a_click_for_the_headlights_does_not_fire_from_the_car() {
+        let press = |text: &str, seat| {
+            let b = parse(text).unwrap();
+            let pad = eval_pad(
+                &b, |vk| vk == 1, Keys::default(), seat, false, false,
+                UiMode::None, PadState::default(), 0, [0.0; 2], GameplayControls::default(),
+            );
+            (pad.buttons, pad.right_trigger, driving_fire_keys(&b, b.handbrake).any(|vk| vk == 1))
+        };
+        for seat in [Seat::Driver, Seat::BoatDriver] {
+            assert_eq!(press("RT = Mouse1\nHeadlights = Mouse1\nNativeActions = 1\n", seat), (0, 0.0, false));
+            // Without the game's own actions there is no switch for them, and the click is a click.
+            assert_eq!(press("RT = Mouse1\nHeadlights = Mouse1\nNativeActions = 0\n", seat), (RIGHT_SHOULDER, 0.0, true));
+            assert_eq!(press("RT = Mouse1\nNativeActions = 1\n", seat), (RIGHT_SHOULDER, 0.0, true));
+        }
+        assert_eq!(press("RT = Mouse1\nHeadlights = Mouse1\nNativeActions = 1\n", Seat::None).1, 1.0, "on foot it shoots");
     }
 
     #[test]

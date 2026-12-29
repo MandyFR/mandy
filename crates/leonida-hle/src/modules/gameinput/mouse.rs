@@ -1439,10 +1439,10 @@ fn placed(text: &str, letters: &Letters) -> String {
     text.split(',').map(|name| one(name.trim())).collect::<Vec<_>>().join(", ")
 }
 
-/// What a file's `entries` bind on a keyboard with `letters` ([`build_bindings_on`]). The lines of the Classic PC layout
-/// are places; every other line is a key of the player's own choice.
+/// What a file's `entries` bind on a keyboard with `letters` ([`build_bindings_on`]). The lines of a ready-made layout
+/// are places; those of the player's own are the keys they name.
 fn bindings_of(entries: &HashMap<String, String>, profile: Profile, letters: &Letters) -> (Bindings, Letters) {
-    if profile != Profile::Classic {
+    if profile == Profile::Custom {
         return build_bindings_on(entries, letters);
     }
     let mut here = entries.clone();
@@ -1969,11 +1969,11 @@ fn keys_text(s: &LiveStore, control_key: &str) -> String {
         let vk = function_keys(&s.entries)[i];
         return if vk == 0 { "(unbound)".to_owned() } else { vk_name(vk) };
     }
-    // (As [`bindings_of`] has them: the lines of the Classic PC layout, and what has no line, are places.)
+    // (As [`bindings_of`] has them: the lines of a ready-made layout, and what has no line, are places.)
     let lookup = std::iter::once(meta.key)
         .chain(meta.aliases.iter().copied())
         .find_map(|k| s.entries.get(k))
-        .map(|raw| if s.profile == Profile::Classic { placed(raw, &s.letters) } else { raw.clone() });
+        .map(|raw| if s.profile == Profile::Custom { raw.clone() } else { placed(raw, &s.letters) });
     let usual = || placed(meta.default_text, if not_on_foot(meta.key) { &s.letters } else { &s.defaults });
     match lookup {
         Some(raw) => {
@@ -1999,23 +1999,29 @@ fn keys_text(s: &LiveStore, control_key: &str) -> String {
     }
 }
 
-/// Before one key of a ready-made layout changes, the file says the others as they are on this keyboard: from then on its
-/// lines are the player's own, and count as they are written. On a US keyboard they say that already.
+/// Before one key changes, the file says the others as they are on this keyboard: from then on its lines are the player's
+/// own, and count as they are written. On a US keyboard they say that already.
 fn say_the_keys_here(s: &mut LiveStore) {
-    let lines: Vec<(&str, &str)> = match s.profile {
-        Profile::Custom => return,
-        Profile::Classic => CLASSIC_PRESET.to_vec(),
-        Profile::Modern => {
-            let rows = CONTROLS.iter().filter(|m| !is_function_key(m.key) && !m.key.starts_with("online"));
-            rows.map(|m| (m.key, m.default_text)).chain(ROWLESS).collect()
-        }
-    };
     let moved = |keys: &str| placed(keys, &s.letters) != keys;
-    // (One line of the aircraft's in a file, and it is the whole of them.)
-    let flies = lines.iter().any(|(key, keys)| key.starts_with("flight") && moved(keys));
-    let said: Vec<_> = lines.into_iter().filter(|(key, keys)| moved(keys) || flies && key.starts_with("flight")).collect();
-    for (key, keys) in said {
-        let here = placed(keys, &s.letters);
+    let rows = || {
+        let rows = CONTROLS.iter().filter(|m| !is_function_key(m.key) && !m.key.starts_with("online"));
+        rows.map(|m| (m.key, m.default_text)).chain(ROWLESS)
+    };
+    let said: Vec<(&str, String)> = if s.profile == Profile::Custom {
+        // (Its lines are said. A control on foot without one would go back to its US letter, and the one that has its
+        // place there too, once a line has either key.)
+        let unsaid = rows().filter(|(key, keys)| !not_on_foot(key) && !has_binding(&s.entries, key) && moved(keys));
+        unsaid.map(|(key, keys)| (key, placed(keys, &s.defaults))).collect()
+    } else {
+        let lines: Vec<(&str, &str)> = if s.profile == Profile::Classic { CLASSIC_PRESET.to_vec() } else { rows().collect() };
+        // (One line of the aircraft's in a file, and it is the whole of them.)
+        let flies = lines.iter().any(|(key, keys)| key.starts_with("flight") && moved(keys));
+        // (Those of a session are said only where the file has them.)
+        let online = CONTROLS.iter().filter(|m| m.key.starts_with("online") && moved(m.default_text) && has_binding(&s.entries, m.key));
+        let lines = lines.into_iter().filter(|(key, keys)| moved(keys) || flies && key.starts_with("flight"));
+        lines.chain(online.map(|m| (m.key, m.default_text))).map(|(key, keys)| (key, placed(keys, &s.letters))).collect()
+    };
+    for (key, here) in said {
         let aliases = CONTROLS.iter().find(|m| m.key == key).map_or(&[][..], |m| m.aliases);
         for &alias in aliases {
             s.entries.remove(alias);
@@ -4516,19 +4522,20 @@ fn triggers_held(cfg: &Bindings, keys: &[KeyState], mb: u32, driving: bool, flyi
     )
 }
 
-/// Keyboard arrow-style fallback for the right stick (`I/J/K/L`), normalized
-/// to the unit circle. While flying, any of `I/J/K/L` claimed by a pilot-seat
+/// Keyboard arrow-style fallback for the right stick ([`Bindings::look`]: `I/J/K/L` by
+/// their places), normalized to the unit circle. While flying, any of them claimed by a pilot-seat
 /// flight bind (e.g. `flight_pitch_down = I`) is excluded so aircraft controls
 /// do not spin the camera.
-fn ijkl_right_stick(keys: &[KeyState], flying: bool, flight: &FlightBinds) -> (f32, f32) {
+fn ijkl_right_stick(keys: &[KeyState], flying: bool, cfg: &Bindings) -> (f32, f32) {
     let axis = |vk: u8| -> f32 {
-        if !(flying && flight.claims(vk)) && key_held(keys, vk) {
+        if !(flying && cfg.flight.claims(vk)) && key_held(keys, vk) {
             1.0
         } else {
             0.0
         }
     };
-    normalize_unit_circle(axis(b'L') - axis(b'J'), axis(b'I') - axis(b'K'))
+    let [up, left, down, right] = cfg.look.map(axis);
+    normalize_unit_circle(right - left, up - down)
 }
 
 /// Builds a `PadState` from PC Mouse & Keyboard when `LEONIDA_CONTROLS=mnk` or mouse is captured.
@@ -4726,7 +4733,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // Keyboard arrow-style fallback for right stick (I/J/K/L) normalized to unit circle
     // so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
     if rx == 0.0 && ry == 0.0 {
-        (rx, ry) = ijkl_right_stick(keys, flying, &cfg.flight);
+        (rx, ry) = ijkl_right_stick(keys, flying, &cfg);
     }
 
     if !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {
@@ -4925,7 +4932,9 @@ pub(crate) mod tests {
         assert_eq!(keys_text(&s, "online_chat"), "Z");
         // I, J, K, L turn the camera, by their places too.
         let s = store_of("profile = modern\n", DVORAK_LETTERS);
-        assert_eq!(s.bindings.look, [b'C', b'H', b'T', b'N']);
+        let turned = |vk: u8| ijkl_right_stick(&[ks(vk)], false, &s.bindings);
+        assert_eq!([b'C', b'H', b'T', b'N'].map(turned), [(0.0, 1.0), (-1.0, 0.0), (0.0, -1.0), (1.0, 0.0)]);
+        assert_eq!([b'I', b'J', b'K', b'L'].map(turned), [(0.0, 0.0); 4]);
     }
 
     #[test]
@@ -4980,6 +4989,66 @@ pub(crate) mod tests {
         give_keys(&mut s, control("jump"), "J");
         for line in ["move_up = Z", "move_left = Q", "cover = A, MOUSE3", "aim_key = W", "jump = J", "profile = custom"] {
             assert!(s.raw_text.lines().any(|l| l == line), "{line}: {}", s.raw_text);
+        }
+    }
+
+    /// A file of the player's own with a few lines: what it does not name is under their fingers, and stays there when a
+    /// control takes a letter of theirs.
+    #[test]
+    fn another_key_in_a_file_of_few_lines_moves_no_other_control() {
+        for (name, letters) in KEYBOARDS {
+            for key in ["A", "Q", "W", "Z", "Y", "M"] {
+                let mut s = store_of("profile = custom\njump = J\n", letters);
+                let before = all_keys(&s);
+                give_keys(&mut s, control("reload"), key);
+                s.rebuild();
+                for s in [&s, &store_of(&s.raw_text, letters)] {
+                    // (The keys of a session give way to a control that has them, as on a US keyboard.)
+                    for (had, has) in before.iter().zip(all_keys(s)).filter(|(had, _)| !had.0.starts_with("online")) {
+                        let had = if had.0 == "reload" { (had.0, key.to_owned()) } else { had.clone() };
+                        assert_eq!(had, has, "{name}, reload = {key}");
+                    }
+                }
+            }
+        }
+        let mut s = store_of("profile = custom\njump = J\n", US_LETTERS);
+        give_keys(&mut s, control("reload"), "W");
+        assert_eq!(s.raw_text, "profile = custom\njump = J\nreload = W\n");
+    }
+
+    /// The example file has the keys of a session as lines too.
+    #[test]
+    fn the_keys_of_a_session_named_in_the_file_stay_too() {
+        let text = CLASSIC_FILE.replace("profile = classic", "online_chat = Y\nonline_accept = U\nprofile = classic");
+        for (name, letters) in KEYBOARDS {
+            let mut s = store_of(&text, letters);
+            let before = all_keys(&s);
+            assert_eq!(s.profile, Profile::Classic, "{name}");
+            give_keys(&mut s, control("interact"), "K");
+            s.rebuild();
+            for s in [&s, &store_of(&s.raw_text, letters)] {
+                for (had, has) in before.iter().zip(all_keys(s)) {
+                    let had = if had.0 == "interact" { (had.0, "K".to_owned()) } else { had.clone() };
+                    assert_eq!(had, has, "{name}");
+                }
+            }
+        }
+    }
+
+    /// A file that is the Modern layout, its lines written out or some of them.
+    #[test]
+    fn the_modern_layout_with_lines_is_under_the_same_fingers_too() {
+        let whole: String = Profile::Modern.preset().iter().map(|(key, keys)| format!("{key} = {keys}\n")).collect();
+        for text in ["move_up = W\n".to_owned(), "profile = modern\nmove_up = W\naim_key = Z\n".to_owned(), whole + "profile = modern\n"] {
+            let mut s = store_of(&text, AZERTY_LETTERS);
+            assert_eq!((s.profile, ways(&s).as_str()), (Profile::Modern, "Z Q S D"), "{text}");
+            assert_eq!((keys_text(&s, "move_up").as_str(), s.bindings.left_trigger_vk), ("Z", b'W'), "{text}");
+            let before = all_keys(&s);
+            give_keys(&mut s, control("jump"), "J");
+            s.rebuild();
+            for (had, has) in before.iter().zip(all_keys(&s)).filter(|(had, _)| had.0 != "jump") {
+                assert_eq!(*had, has, "{text}");
+            }
         }
     }
 
@@ -6345,12 +6414,12 @@ pub(crate) mod tests {
         assert_eq!(fly(&b, &[ks(0x6D)], 0), (0, 1.0, 0.0, 0.0, 0.0));
         // Takeoff: hold the left button and pull up with S.
         assert_eq!(fly(&b, &[ks(b'S')], MB_LEFT), (0, 0.0, 1.0, 0.0, -1.0));
-        assert_eq!(ijkl_right_stick(&[ks(b'S')], true, &b.flight), (0.0, 0.0));
+        assert_eq!(ijkl_right_stick(&[ks(b'S')], true, &b), (0.0, 0.0));
         // Helicopter: climb and pitch forward together.
         assert_eq!(fly(&b, &[ks(b'W')], MB_LEFT), (0, 0.0, 1.0, 0.0, 1.0));
         assert_eq!(fly(&b, &[ks(b'W')], MB_RIGHT), (0, 1.0, 0.0, 0.0, 1.0));
         // I / J / K / L are free for the camera while flying.
-        assert_eq!(ijkl_right_stick(&[ks(b'I')], true, &b.flight), (0.0, 1.0));
+        assert_eq!(ijkl_right_stick(&[ks(b'I')], true, &b), (0.0, 1.0));
         // Space / Num0 fire (RB), it does not jump / handbrake (A).
         for vk in [0x20, 0x60] {
             assert_eq!(fly(&b, &[ks(vk)], 0).0, RIGHT_SHOULDER);
@@ -8024,11 +8093,11 @@ pub(crate) mod tests {
         assert_eq!(trigger_for_seat(&[], MB_RIGHT, cfg.left_trigger_vk, MB_RIGHT, 0x02, true, &cfg.flight), 1.0);
 
         // I/J/K/L drive the right-stick fallback on foot, but not while claimed by flight keys.
-        assert_eq!(ijkl_right_stick(&[ks(b'I')], false, &cfg.flight), (0.0, 1.0));
-        assert_eq!(ijkl_right_stick(&[ks(b'I')], true, &cfg.flight), (0.0, 0.0));
-        assert_eq!(ijkl_right_stick(&[ks(b'J')], true, &cfg.flight), (0.0, 0.0));
-        assert_eq!(ijkl_right_stick(&[ks(b'K')], true, &cfg.flight), (0.0, 0.0));
-        assert_eq!(ijkl_right_stick(&[ks(b'L')], true, &cfg.flight), (0.0, 0.0));
+        assert_eq!(ijkl_right_stick(&[ks(b'I')], false, &cfg), (0.0, 1.0));
+        assert_eq!(ijkl_right_stick(&[ks(b'I')], true, &cfg), (0.0, 0.0));
+        assert_eq!(ijkl_right_stick(&[ks(b'J')], true, &cfg), (0.0, 0.0));
+        assert_eq!(ijkl_right_stick(&[ks(b'K')], true, &cfg), (0.0, 0.0));
+        assert_eq!(ijkl_right_stick(&[ks(b'L')], true, &cfg), (0.0, 0.0));
     }
 
     #[test]
