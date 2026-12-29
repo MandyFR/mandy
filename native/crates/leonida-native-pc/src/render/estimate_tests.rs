@@ -2,8 +2,16 @@
 use leonida_native_game::settings::Light;
 
 use super::super::super::records;
-use super::super::estimate::{ROLES, Role, Wanted, set};
+use super::super::estimate::{ROLES, Role, Wanted, part_measured, set};
 use super::*;
+
+/// A phone's screen by day, and lamps by night.
+#[test]
+fn a_place_has_all_of_the_light_around_by_day_and_little_at_night() {
+    for (hour, part) in [(None, 0.125), (Some(0.0), 0.125), (Some(5.9), 0.125), (Some(6.5), 0.5625), (Some(7.0), 1.0), (Some(12.0), 1.0), (Some(19.0), 1.0), (Some(20.0), 0.125), (Some(23.9), 0.125)] {
+        assert!((part_measured(hour) - part).abs() < 1e-5, "{hour:?}: {}", part_measured(hour));
+    }
+}
 
 const SCENE: u8 = 0;
 const WRITTEN: u8 = 1;
@@ -288,7 +296,7 @@ fn what_rays_would_find_is_estimated() {
     assert!(endless.iter().zip(air).all(|(a, b)| (a - b).abs() < 0.02), "{endless:?} for {air:?}");
     assert_eq!(room.shows_at(KEPT, 2).2, [0.0; 3]);
     assert_eq!(room.shows(REFLECTED).1, [0.0; 3]);
-    // Two places' light was measured: an eighth of the light around at least.
+    // Two places' light was measured: an eighth of the light around at least (no game runs, so it has no hour).
     let half = |v: u32| {
         let v = v & 0xffff;
         (1.0 + (v & 1023) as f32 / 1024.0) * ((v >> 10) as f32 - 15.0).exp2()

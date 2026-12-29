@@ -1984,6 +1984,24 @@ pub struct LateMark {
     pub pool: usize,
 }
 
+/// Two steps of the title's graph of a frame's simulation that do not wait for each other: one places people in the world,
+/// one clears it (`apps/leonida` `world_clear.rs`). (Only `asks` is changed; the rest is compared.)
+#[derive(Debug, Clone, Copy)]
+pub struct WorldClear {
+    /// Where the function that makes the graph puts the placing's step in its frame, and the call behind it.
+    pub placing: Function,
+    /// How far up its frame that is.
+    pub kept: u32,
+    /// The making of the clearing's step, up to the load behind [`Self::asks`].
+    pub clearing: Function,
+    /// The call that asks for the step just made: of `current`.
+    pub asks: CallSite,
+    /// `(step, 1)`: the step on top of the stack waits for this one too.
+    pub waits_for: Function,
+    /// `() -> step`: the one on top of the stack.
+    pub current: Function,
+}
+
 /// The pool of what the title's streaming knows of each texture, made once, of a fixed count (`apps/leonida`
 /// `texture_room.rs`). The title stops itself where a take finds it empty (`+0x3E425DA`).
 #[derive(Debug, Clone, Copy)]
@@ -1997,6 +2015,16 @@ pub struct TexturePool {
     pub table_more: u32,
     /// Where that table's length is worked out: `table_more`, then the pool's own count added to it.
     pub table_made: usize,
+}
+
+/// The title's request to clear its light cache (`apps/leonida` `light_cache.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct LightCache {
+    /// `mov byte [flag], 1`, the request: it writes the byte behind the flag instead, which says that the last frame had a
+    /// loading screen.
+    pub asks: Load,
+    /// `cmp [that byte], bl`, by which each frame's preparation decides whether the cache is cleared. It is only compared.
+    pub decides: Function,
 }
 
 /// A callback of the title's frame reset that makes a pass's states again from the pass's render target and its effect, and
@@ -2337,6 +2365,7 @@ pub struct Hooks {
     pub detail_points: Option<DetailPoints>,
     pub spare_jobs: Option<SpareJobs>,
     pub late_mark: Option<LateMark>,
+    pub world_clear: Option<WorldClear>,
     pub texture_pool: Option<TexturePool>,
     pub reset_pass: Option<ResetPass>,
     /// Where the title stores how far a drawable came since its last frame, for what its rays hit (`apps/leonida`
@@ -2455,6 +2484,8 @@ pub struct Hooks {
     /// gets the default picture behind it. The first three become ones that read the low byte of `edi` as well, which
     /// is not 0 for the pass that was given a copy of the scene; the `je` stays.
     pub glass_under_water: Option<Load>,
+    /// The title's request to clear its light cache, which it loses (`apps/leonida` `light_cache.rs`).
+    pub light_cache: Option<LightCache>,
     /// The exposure's jump as the player's phone comes out.
     pub phone_exposure: Option<PhoneExposure>,
     /// The far corners of the view, which swing in single precision.
@@ -2913,6 +2944,14 @@ const HOOKS: &[Hooks] = &[Hooks {
         mark: Function { rva: 0xE5_0F92, entry: Code::new(11, 0xecac_06d4_b997_eadf), rip_relative: &[] },
         last: CallSite { rva: 0xE5_1040, target: 0x4EA_3F00 },
         pool: 0xA04_EC10,
+    }),
+    world_clear: Some(WorldClear {
+        placing: Function { rva: 0x2E1_DB5F, entry: Code::new(10, 0x20c4_c967_7540_d595), rip_relative: &[] },
+        kept: 0x50,
+        clearing: Function { rva: 0x2E1_DCFB, entry: Code::new(69, 0x6369_89af_8d60_ba6a), rip_relative: &[] },
+        asks: CallSite { rva: 0x2E1_DD38, target: 0x12E_C1F0 },
+        waits_for: Function { rva: 0x190_2FD0, entry: Code::new(16, 0xe5bc_0d28_c2ff_5132), rip_relative: &[] },
+        current: Function { rva: 0x12E_C1F0, entry: Code::new(16, 0x689c_b5fb_2b8c_34b9), rip_relative: &[] },
     }),
     texture_pool: Some(TexturePool {
         made: CallSite { rva: 0x5DC_1061, target: 0x5B5_5A90 },
@@ -3664,6 +3703,10 @@ const HOOKS: &[Hooks] = &[Hooks {
         to: &[0x8D, 0x46, 0xF5, 0x24, 0xDF, 0x40, 0x08, 0xF8],
         new: Code::new(14, 0xa8d8_12dd_d2f0_c78f),
     }),
+    light_cache: Some(LightCache {
+        asks: Load { rva: 0x570_97D1, old: Code::new(7, 0x2c37_9464_c069_6781), at: 2, to: &[0x01], new: Code::new(7, 0x7bb7_3532_1d9d_e0ea) },
+        decides: Function { rva: 0x22_CCDE, entry: Code::new(6, 0x889c_87ab_40a7_9a60), rip_relative: &[] },
+    }),
     phone_exposure: Some(PhoneExposure {
         // sub rsp, 28h; mov edx, ecx.
         set: Function { rva: 0x3C2_3680, entry: Code::new(6, 0xefdb_b573_1c04_c2bb), rip_relative: &[] },
@@ -4097,7 +4140,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 318);
+        assert_eq!(all.len(), 325);
         let menu = h.pause_menu.unwrap();
         for at in [menu.row, menu.texts[0], menu.texts[1], menu.picture, menu.focusable, menu.confirm] {
             let first = u64::from_le_bytes(there(at, 8).unwrap().try_into().unwrap());
