@@ -86,6 +86,8 @@ What `bindings.rs` of `crates/leonida-native-pack` bridges:
    every ray misses, no structure is bound, and the rest of what the program does stays. For AMD's cards each is compiled with `sound_rays.hlsli` in
    front: a ray that comes from or goes to infinity, or goes nowhere, meets nothing and never reaches the card, for Radeon cards were lost at times
    where the title traces such rays (`LEONIDA_NATIVE_SHADER_RAY_SOUND=0`: as it is for the others).
+   For AMD's cards all of ours are compiled without the `fast` flag as well (`-Gis`), as in the usual engine
+   (`LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS=0`: as they are for the others).
 5. **Which signature elements share a row**: the validator wants those of one register in the order of the elements, and one interpolation mode for all.
    95 and 6 programs of an earlier port's converter had it otherwise.
 
