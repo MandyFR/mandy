@@ -44,6 +44,13 @@ impl Beds {
     /// # Safety
     /// As [`Recorder::begin`].
     pub(super) unsafe fn frame(&mut self, r: &mut Recorder) {
+        // SAFETY: the caller's.
+        unsafe { self.frame_at(r, stale::now()) }
+    }
+
+    /// # Safety
+    /// As [`Self::frame`], in frame `now`.
+    pub(super) unsafe fn frame_at(&mut self, r: &mut Recorder, now: u32) {
         if let Some(job) = &mut self.job {
             job.frames += 1;
             if job.frames >= FRAMES
@@ -60,7 +67,7 @@ impl Beds {
         if !on() || !card::small() || !card::short() {
             return;
         }
-        let Some((object, tex, last)) = r.renderer().textures.over_with(stale::now()) else {
+        let Some((object, tex, last)) = r.renderer().textures.over_with(now) else {
             self.wait = QUIET;
             return;
         };
@@ -72,9 +79,9 @@ impl Beds {
                 return;
             }
         };
-        // (Without a word that anything is done with it: it is only read.)
+        // (Without a word that anything is done with it, or it would be one that was used just now and stay: it is only read. The job keeps both.)
         // SAFETY: the caller's; both have the same shape and format, one is at home and the other as new, which is the same layout, and both are kept.
-        if unsafe { r.aside(&[tex.clone()], |list| list.CopyResource(&beside.resource, &tex.resource)) } {
+        if unsafe { r.aside(&[], |list| list.CopyResource(&beside.resource, &tex.resource)) } {
             self.job = Some(Job { object, tex, last, beside, frames: 0 });
         }
     }

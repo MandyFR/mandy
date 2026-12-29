@@ -2384,3 +2384,34 @@ fn what_the_driver_takes_for_each_setting() {
     }
     s.over();
 }
+
+/// A picture that is over with is copied and leaves the card, all by itself. (The copy once counted as something done with it: it was copied time and
+/// again, and never left.)
+#[test]
+fn an_old_picture_goes_to_sleep_by_itself() {
+    use super::super::{asleep::Beds, card, stale};
+    let Some(mut d) = Desk::new("asleep", &[], &[]) else { return };
+    let shape = |width: u32, height: u32| [3, 0, 0, 0, width, 0, height, 1 | 1 << 16, 87, 1, 0, 0, TARGET, 0];
+    let now = 10 * stale::OLD;
+    let frame: Vec<_> = (0..8).map(|n| d.r.textures.of(0xa000 + n, &shape(1280, 720)).expect("a texture")).collect();
+    frame.iter().for_each(|t| t.used.was(now));
+    let old = d.r.textures.of(0xb000, &shape(2560, 1440)).expect("a texture");
+    old.used.was(now - stale::OLD);
+    let mut beds = Beds::default();
+    // SAFETY: the test's context, with nothing open; all that is copied lives on.
+    let mut frames = |d: &mut Desk, n: usize| (0..n).for_each(|_| unsafe { beds.frame_at(&mut d.rec, now) });
+    card::TEST_SHORT.set(Some((false, 8 << 30)));
+    frames(&mut d, 2);
+    assert!(d.r.textures.line().contains("; 0 old pictures with "), "there is room");
+    card::TEST_SHORT.set(Some((true, 8 << 30)));
+    frames(&mut d, 1);
+    assert_eq!(old.used.last(), now - stale::OLD, "it is only read");
+    assert!(d.r.textures.get(0xb000).is_some(), "until the card is through with the copy");
+    frames(&mut d, 8);
+    card::TEST_SHORT.set(None);
+    assert!(d.r.textures.get(0xb000).is_none());
+    assert!(d.r.textures.line().contains("; 1 old pictures with "), "{}", d.r.textures.line());
+    assert!(frame.iter().enumerate().all(|(n, t)| d.r.textures.get(0xa000 + n).is_some_and(|its| Arc::ptr_eq(&its, t))), "the frame's own stay");
+    d.results(1);
+    d.quiet();
+}
