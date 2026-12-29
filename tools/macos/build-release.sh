@@ -22,9 +22,9 @@ target=x86_64-pc-windows-gnullvm
 # (Panics and assertions have the names of source files in them.)
 named="$ROOT=mandy ${CARGO_HOME:-$HOME/.cargo}=cargo $(rustc --print sysroot)=rust $HOME=home"
 flags=; c=; for one in $named; do flags="$flags --remap-path-prefix=$one"; c="$c -ffile-prefix-map=$one"; done
-export RUSTFLAGS="$flags" CFLAGS="$c" CXXFLAGS="$c" CARGO_PROFILE_RELEASE_DEBUG=false CARGO_PROFILE_RELEASE_STRIP=symbols
+export DXC="${DXC:-$HERE/dxc-wine.sh}" RUSTFLAGS="$flags" CFLAGS="$c" CXXFLAGS="$c" CARGO_PROFILE_RELEASE_DEBUG=false CARGO_PROFILE_RELEASE_STRIP=symbols
 (cd "$ROOT" && cargo build --release --locked -p leonida --target $target)
-(cd "$ROOT/native" && DXC="${DXC:-$HERE/dxc-wine.sh}" cargo build --release --locked -p leonida-native -p leonida-native-pack --target $target)
+(cd "$ROOT/native" && cargo build --release --locked -p leonida-native -p leonida-native-pack --target $target)
 (cd "$ROOT/launcher" && { [ -d node_modules ] || pnpm install --frozen-lockfile; } && pnpm build && cd src-tauri && cargo build --release --locked)
 
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT

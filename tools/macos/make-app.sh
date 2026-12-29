@@ -38,9 +38,9 @@ cp "$HERE/mandy.sh" "$HERE/progress.js" "$app/Contents/Resources/"
 if [ -n "$whole" ]; then
   : > "$app/Contents/Resources/made-for"
   cp "$HERE/parts.sh" "$app/Contents/Resources/"; cp "$whole" "$app/Contents/Resources/wine.tar.xz"
-  # (Without what starts Mandy elsewhere, and what a build leaves beside it.)
+  # (Without what starts Mandy elsewhere, the usual engine's own programs, which no Mac runs, and what a build leaves beside it.)
   mkdir "$app/Contents/Resources/program"
-  (cd "$program" && find . -mindepth 1 -maxdepth 1 ! -name mandy-launcher.exe ! -name linux ! -name 'native-*' ! -name 'leonida-*' ! -name '.*' -exec cp -cR {} "$app/Contents/Resources/program/" \;)
+  (cd "$program" && find . -mindepth 1 -maxdepth 1 ! -name mandy-launcher.exe ! -name linux ! -name shader-replace ! -name 'native-*' ! -name 'leonida-*' ! -name '.*' -exec cp -cR {} "$app/Contents/Resources/program/" \;)
 else printf 'MANDY_PROGRAM=%s\nWINE=%s\n' "$(cd "$program" && pwd)" "$wine" > "$app/Contents/Resources/made-for"; fi
 
 set="$(mktemp -d)/Mandy.iconset"; mkdir "$set"

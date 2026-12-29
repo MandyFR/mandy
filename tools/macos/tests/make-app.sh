@@ -82,11 +82,11 @@ cp "$P/native/leonida_native.dll" "$P/scripts/native/"; mk --launcher "$T/leonid
 rm -r "$P/scripts" "$P/native/leonida_native.dll"
 
 # With all of it: for any Mac. The program and Wine lie in the app, and it names nothing of this one.
-rm -r "$P/scripts"; mkdir -p "$P/linux"; : > "$P/mandy-launcher.exe"; : > "$P/linux/Mandy"; echo packed > "$T/wine.tar.xz"
+rm -r "$P/scripts"; mkdir -p "$P/linux" "$P/shader-replace"; : > "$P/shader-replace/0011.compute.dxil"; : > "$P/mandy-launcher.exe"; : > "$P/linux/Mandy"; echo packed > "$T/wine.tar.xz"
 mk --launcher "$T/leonida-launcher" --whole "$T/wine.tar.xz" "$T/out/Whole.app"; ok $? 0 "with all of it: it is made"
 R="$T/out/Whole.app/Contents/Resources"
 ok "$(cd "$R" && ls -d program/leonida.exe program/native/leonida-native.exe wine.tar.xz mandy.sh parts.sh 2>/dev/null | tr '\n' ' ')" "mandy.sh parts.sh program/leonida.exe program/native/leonida-native.exe wine.tar.xz " "the program, Wine and what puts them to use are in it"
-ok "$(ls "$R/program" | grep -c 'mandy-launcher.exe\|linux')" 0 "what other systems start is not"
+ok "$(ls "$R/program" | grep -c 'mandy-launcher.exe\|linux\|shader-replace')" 0 "what other systems start, and the usual engine's programs, are not"
 ok "$(cat "$R/made-for")" "" "it names no place"
 ok "$(grep -rlF "$A" "$T/out/Whole.app" | head -1)" "" "nor does anything in it"
 codesign --verify "$T/out/Whole.app" 2>/dev/null; ok $? 0 "it is signed, by nobody"
