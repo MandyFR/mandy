@@ -137,6 +137,7 @@
   "console.title": "Protokoll",
   "crash.access_violation": "Speicherzugriffsfehler (0xC0000005).",
   "crash.cpp_exception": "Das Spiel wurde durch einen unbehandelten Fehler beendet (0xE06D7363).",
+  "crash.damaged_memory": "Ein Teil der Spieldateien wurde im Arbeitsspeicher dieses PCs beschädigt, auf dem Laufwerk ist er in Ordnung. Prozessor oder Arbeitsspeicher laufen wahrscheinlich nicht stabil, und das Spiel kann sich dann jederzeit schließen. Aktualisiere das BIOS des PCs, nimm jede Übertaktung zurück (auch XMP oder EXPO) und teste den Arbeitsspeicher.",
   "crash.device_lost": "Der Grafiktreiber wurde zurückgesetzt (0x887A0005).",
   "play.notice.lost_amd": "Aktualisieren Sie zuerst den Radeon-Treiber. An AMD-Karten wird noch gearbeitet: Ein Bericht hilft uns.",
   "play.notice.lost_intel": "Aktualisieren Sie zuerst den Intel-Arc-Treiber. An Arc-Karten wird noch gearbeitet: Ein Bericht hilft uns.",
