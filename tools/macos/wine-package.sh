@@ -24,6 +24,26 @@ find "$wine/lib" -maxdepth 1 -name '*.dylib' -exec cp -P {} "$work/wine/lib/" \;
 rsync -a --exclude-from="$work/names" --exclude='aarch64-*' --exclude='*.a' --exclude='wine.unsigned' "$wine/lib/wine/" "$work/wine/lib/wine/" &&
   rsync -a --exclude='/man' "$wine/share/" "$work/wine/share/" || stop "Wine cannot be copied"
 
+# Each with its licence, and where its source is. (WinMac's build leaves what it built from beside the Wine it made.)
+built=$(cd "$wine/.." && pwd)
+: > "$work/libraries"
+licences() { # <name> <the folder of its source> <file>...
+  local to="$work/wine/licenses/$1" from=$2 one; shift 2; mkdir -p "$to"
+  for one in "$@"; do cp "$from/$one" "$to/" 2>/dev/null || stop "$from/$one is not there, and nothing is handed on without its licence"; done
+}
+library() { # <name> <its source, but for the version> <what that ends with> <file>...
+  local name=$1 at=$2 end=$3 from; shift 3
+  from=$(ls -d "$built/deps-build/$name-"* 2>/dev/null | tail -1); from=${from:-$built/deps-build/$name}
+  licences "$name" "$from" "$@"
+  at=${at//VERSION/${from##*/$name-}}; printf '%s:\n  %s/%s%s\n' "$name" "$at" "${from##*/}" "$end" >> "$work/libraries"
+}
+licences wine "$built/crossover/sources/wine" LICENSE COPYING.LIB
+library gmp https://ftp.gnu.org/gnu/gmp .tar.xz COPYING.LESSERv3 COPYINGv2 COPYINGv3
+library nettle https://ftp.gnu.org/gnu/nettle .tar.gz COPYING.LESSERv3 COPYINGv2 COPYINGv3
+library gnutls https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8 .tar.xz COPYING.LESSERv2
+library freetype https://download.savannah.gnu.org/releases/freetype .tar.xz LICENSE.TXT docs/FTL.TXT
+library SDL2 https://github.com/libsdl-org/SDL/releases/download/release-VERSION .tar.gz LICENSE.txt
+
 # Windows' own programs without their debug data.
 if [ -n "$strip" ]; then find "$work/wine/lib/wine" -type f \( -name '*.dll' -o -name '*.exe' -o -name '*.drv' -o -name '*.sys' \) -print0 | xargs -0 -n 20 -P 6 "$strip" --strip-debug 2>/dev/null; fi
 # Libraries find each other wherever the folder is.
@@ -67,8 +87,9 @@ cat > "$work/wine/SOURCES.txt" <<T
 Wine (LGPL-2.1-or-later), as CodeWeavers have it in CrossOver ${CROSSOVER_VERSION:-26.3.0}:
   https://media.codeweavers.com/pub/crossover/source/crossover-sources-${CROSSOVER_VERSION:-26.3.0}.tar.gz
 with the patches of https://github.com/sahib453/WinMac (tools/macos/patches), built by its tools/macos/build-crossover-wine.sh.
-The libraries beside it are built by its tools/macos/build-deps.sh, which names their sources. Each may be replaced.
-Nothing of Apple's is in here.
+The libraries beside it are built by its tools/macos/build-deps.sh. Each may be replaced:
+$(cat "$work/libraries")
+The licences of all of them are in the folder licenses. Nothing of Apple's is in here.
 T
 chmod -R u=rwX,go=rX "$work/wine"; xattr -cr "$work/wine"; find "$work/wine" -exec touch -h -t 202601010000 {} +
 (cd "$work" && find wine \( -type f -o -type l \) | LC_ALL=C sort > "$work/list" &&
