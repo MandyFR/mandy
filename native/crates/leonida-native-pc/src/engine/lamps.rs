@@ -3,20 +3,30 @@
 //!
 //! The engine draws the map of a lamp in one of two ways ([`DRAW`]). A lamp with a kept place has its fixed part there: that is copied into the place the
 //! lamp has in this frame, and what is not fixed is drawn over it ("copied"). One without has all of it drawn anew ("whole"). For each map this
-//! looks at the lamp and at what the engine is about to draw (the same buckets, by the same rules, in the same order), and holds it against what the same
-//! lamp had the frame before. A lamp is known by its own number, not by its place: places are dealt out anew in every frame.
+//! looks at the lamp and at what the engine is about to draw (the same buckets, by the same rules, in the same order), and holds it against what the
+//! lamp had the frame before.
+//!
+//! A lamp is known by where it is, where it points and how far it reaches, as the phase that draws it has them. The engine has numbers for its lamps too,
+//! but in tables it already fills for the next frame while this one is recorded, and there one number can have two maps: a lamp that is near what the
+//! frame is about gets a second, finer one there, which never has a kept place. Lamps that are the same in all of this are told apart by their order in
+//! the frame.
 //!
 //! What keeps a map from being the same is counted by reason ([`Why`]); a map can have several. How to read the line:
-//! * `as before`: maps without any reason, the ones that could be left out.
+//! * `as before`: maps without any reason, the ones that could be left out. `cut alike`: those of them for which the next point is no question either.
+//! * `cut by other planes`: while the card draws a map it leaves out what is outside of some planes, and those are made of what the camera sees too: what
+//!   throws no shadow into the picture is not drawn. They are no reason here, for they say nothing of what is inside. But a map that is kept while they
+//!   move lacks what they cut off when it was drawn. The gap is the largest difference of a number in them, row 0 is the sphere around the lamp.
 //! * `but for skin`: maps whose only reason is that something in them has bones. Those count as changed always, for bones move without the matrix.
 //! * `but for order`: the same things in another order. In a depth map that should make the same picture.
+//! * `turned`: a lamp was there the frame before, but pointed elsewhere or reached further. `new`: there was none.
 //! * `marks` are the object's other bytes about how it is drawn, and its model. If they alone are in the way, look closer before believing it.
+//! * `not counted`: phases that were to draw a map and are in none of these numbers, by reason ([`Not`]).
 //! * What a vertex program does by itself (wind) and what a texture shows are not seen from here: `as before` is the most there can be, not what there is.
 //!
-//! A map's second pass (coloured shadows, into another target) is not looked at. A frame counts if a lamp was drawn in it.
+//! A map's second pass (coloured shadows, into another target) is not looked at. A frame counts if a lamp's phase was recorded in it.
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
@@ -30,11 +40,6 @@ const KNOWN_BLAKE3: &str = super::image::BUILD;
 const DRAW: usize = 0x32A_E9F0;
 const DRAW_ENTRY: [u8; 12] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53];
 
-/// The frame's lamps: their order (four bytes each), and the lamps themselves.
-const ORDER: usize = 0x84C_E040;
-const LAMPS: usize = 0x84B_E240;
-const LAMP: usize = 0x2F0;
-const LAMPS_MOST: u32 = 20;
 /// The kept places.
 const KEPT: usize = 0x84C_57C0;
 const KEPT_SIZE: usize = 0x150;
@@ -52,6 +57,8 @@ const BUCKETS_DRAWN: usize = 20;
 const ELEMENT: usize = 0x20;
 /// More in one bucket is no list.
 const ELEMENTS_MOST: usize = 1 << 16;
+/// The card cuts with no more planes than so many.
+const PLANES_MOST: usize = 14;
 /// How much of an object is looked at.
 const OBJECT: usize = 0x140;
 /// How much of the phase: from [`PHASE_FROM`] on.
@@ -60,29 +67,27 @@ const PHASE: usize = 0x162C + 4 - PHASE_FROM;
 
 /// A line every so many frames.
 const EVERY: u32 = 300;
-/// Lamps not drawn for so many frames are forgotten.
-const FORGOTTEN: u32 = 8;
-
 static ON: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-/// The number of this frame, and whether a lamp was drawn in it.
-static NOW: AtomicU32 = AtomicU32::new(0);
+/// Whether a lamp's phase was recorded since the last frame began.
 static DRAWN: AtomicBool = AtomicBool::new(false);
 /// Nanoseconds all of this took.
 static TOOK: AtomicU64 = AtomicU64::new(0);
-static BOOK: Mutex<Book> = Mutex::new(Book { known: Vec::new(), sums: Sums::NONE });
+static BOOK: Mutex<Book> = Mutex::new(Book::NEW);
 
 /// What keeps a map from being the one of the frame before.
 #[derive(Clone, Copy)]
 #[repr(u32)]
 enum Why {
-    /// The lamp had no map the frame before, or one of the other kind.
+    /// There was no lamp there the frame before, or its map was made the other way.
     New,
-    /// The lamp itself: kind, reach, place, direction, faces.
-    Lamp,
-    /// The lamp's numbers for the programs.
-    Views,
+    /// There was one, but it pointed elsewhere, or its reach was another.
+    Turned,
+    /// The faces that are drawn.
+    Faces,
+    /// The lamp's other numbers for the programs.
+    Numbers,
     /// Other objects.
     List,
     /// The same ones in another order.
@@ -99,10 +104,11 @@ enum Why {
     /// Something could not be read, or the map is drawn in a way not known here.
     Unread,
 }
-const WHYS: [(&str, Why); 12] = [
+const WHYS: [(&str, Why); 13] = [
     ("new", Why::New),
-    ("lamp", Why::Lamp),
-    ("its views", Why::Views),
+    ("turned", Why::Turned),
+    ("faces", Why::Faces),
+    ("numbers", Why::Numbers),
     ("list", Why::List),
     ("order", Why::Order),
     ("matrix", Why::Matrix),
@@ -120,6 +126,20 @@ impl Why {
     }
 }
 
+/// Why a phase that was to draw a map is not counted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Not {
+    /// The phase itself could not be read.
+    Unread,
+    /// A lamp of a kind the engine does not draw either.
+    Kind,
+    /// Nothing is drawn into the frame's place: the lamp's shadows are all in its kept one, or it has none.
+    Nothing,
+    /// Which of the two frames it is could not be read.
+    Frame,
+}
+const NOTS: [&str; 4] = ["phase not read", "of no kind", "nothing to draw", "frame not read"];
+
 /// The kinds of objects with bones.
 const SKINS: [u8; 4] = [1, 3, 13, 16];
 
@@ -130,8 +150,9 @@ enum Cause {
     Moves,
     /// It has shadows of moving things only.
     MovingOnly,
-    /// It should have a kept place and has none.
-    NoPlace,
+    /// It has fixed shadows and does not move, and has no kept place all the same: the engine gives none to a lamp's second map, and as far as its code
+    /// was read no other lamp is left with none.
+    Second,
 }
 
 /// One thing drawn into one face.
@@ -154,12 +175,17 @@ impl Item {
 /// A lamp's map as it is drawn in one frame.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Map {
-    /// The lamp's own number.
-    lamp: u64,
+    /// Which of the frame's lamps it is.
+    order: u32,
+    /// Where it is; that, where it points and how far it reaches.
+    spot: u64,
+    shape: u64,
     /// Drawn whole, and why.
     whole: Option<Cause>,
-    shape: u64,
-    views: u64,
+    faces: u8,
+    numbers: u64,
+    /// The planes the card cuts with: a sphere, then so many planes, four numbers each.
+    planes: Vec<[f32; 4]>,
     place: u32,
     kept: u32,
     /// The fixed part is drawn anew into the kept place first.
@@ -282,24 +308,24 @@ fn object(at: usize) -> Option<Object> {
     Some(Object { kind, marks, matrix: hash(&b[0x40..0x80]), faded, drawn })
 }
 
-/// Reads the map `phase` is about to draw. `None`: there is none, or nothing is drawn into the frame's place.
-fn look(base: usize, phase: usize) -> Option<Map> {
-    let p = bytes::<PHASE>(phase.checked_add(PHASE_FROM)?)?;
+/// Reads the map `phase` is about to draw.
+fn look(base: usize, phase: usize) -> Result<Map, Not> {
+    let p = phase.checked_add(PHASE_FROM).and_then(bytes::<PHASE>).ok_or(Not::Unread)?;
     let of = |at: usize| u32_of(&p, at - PHASE_FROM);
     let lamp = &p[0x14F0 - PHASE_FROM..];
     let (kept, place, flags, kind) = (of(0x14E0), of(0x14E4), of(0x14E8), of(0x14F0));
     if !(1..=3).contains(&kind) {
-        return None;
+        return Err(Not::Kind);
     }
     let whole = kept == u32::MAX;
     let kinds = flags & 6;
     let [state, changed] = part(&p, 0x1610 - PHASE_FROM);
-    let mut map = Map { place, kept, ..Map::default() };
+    let mut map = Map { order: of(0x162C), place, kept, ..Map::default() };
     if whole {
         map.whole = Some(match kinds {
             _ if flags & 0x40 != 0 => Cause::Moves,
             4 => Cause::MovingOnly,
-            _ => Cause::NoPlace,
+            _ => Cause::Second,
         });
     } else {
         // (As the engine decides whether it draws the fixed part anew.)
@@ -313,33 +339,30 @@ fn look(base: usize, phase: usize) -> Option<Map> {
             None => map.unread = true,
         }
     }
-    let rule = Rule::of(flags, whole, map.anew)?;
+    let rule = Rule::of(flags, whole, map.anew).ok_or(Not::Nothing)?;
+    let frame = bytes::<4>(base + FRAME).map(u32::from_le_bytes).filter(|&f| f < 2).ok_or(Not::Frame)? as usize;
 
-    // The lamp's number is in the frame's list only; it is this lamp's as long as the places are.
-    let order = of(0x162C);
-    let known = (order < LAMPS_MOST)
-        .then(|| bytes::<4>(base + ORDER + order as usize * 4))
-        .flatten()
-        .map(u32::from_le_bytes)
-        .filter(|&i| i < LAMPS_MOST)
-        .and_then(|i| bytes::<16>(base + LAMPS + i as usize * LAMP + 0x238))
-        .filter(|l| u32_of(l, 8) == flags && u16_of(l, 12) == kept as u16 && u16_of(l, 14) == place as u16);
-    map.lamp = u64::from_le_bytes(part(&known?, 0));
-
-    let frame = bytes::<4>(base + FRAME).map(u32::from_le_bytes).filter(|&f| f < 2)? as usize;
-    // Kind and cone, reach, the three axes and the place; the faces.
-    map.shape = hash(&lamp[..8]) ^ hash(&lamp[0xC..0x50]).rotate_left(1) ^ hash(&lamp[0x11C..0x11E]).rotate_left(2);
-    let of_kind = 0x9B0 + usize::from(kinds & 4 != 0) * 0x200;
-    match (bytes::<0x100>(phase + 0x7B0 + frame * 0x100), bytes::<0x100>(phase + of_kind + frame * 0x100)) {
-        (Some(a), Some(b)) => map.views = hash(&a) ^ hash(&b).rotate_left(1),
-        _ => map.unread = true,
+    // Three numbers each: the axes and the place. (The fourth is not the lamp's.)
+    let row = |at: usize| hash(&lamp[at..at + 12]);
+    map.spot = row(0x40);
+    map.shape = [row(0x10), row(0x20), row(0x30), hash(&lamp[..8]), hash(&lamp[0xC..0x10])].iter().fold(map.spot, |h, part| h.rotate_left(7) ^ part);
+    map.faces = lamp[0x11C];
+    // The matrices (a cone has two), how near it begins, the push away from it, and how far its moving shadows are faded.
+    let matrices = if kind == 2 { 0x50..0xD0 } else { 0x50..0x90 };
+    map.numbers = hash(&lamp[matrices]) ^ hash(&[&lamp[0xD0..0xD4], &lamp[0xD8..0xDC], &lamp[0xE0..0xE4], &[lamp[0x11D] & 0x20]].concat()).rotate_left(1);
+    match bytes::<0x100>(phase + 0x9B0 + usize::from(kinds & 4 != 0) * 0x200 + frame * 0x100) {
+        Some(b) => {
+            let planes = (u32_of(&b, 0xF0) as usize).min(PLANES_MOST);
+            map.planes = b.chunks_exact(16).take(1 + planes).map(|r| [0, 4, 8, 12].map(|at| f32::from_bits(u32_of(r, at)))).collect();
+        }
+        None => map.unread = true,
     }
 
     let more = lamp[0x11D];
     // (A lamp drawn by the engine's other way: what that draws is not known here.)
     if more & 0x10 != 0 {
         map.unread = true;
-        return Some(map);
+        return Ok(map);
     }
     let number = bytes::<4>(phase + 0xC).map_or(u32::MAX, u32::from_le_bytes) as usize;
     let lists = (number < LISTS_OF_FRAME / 24).then(|| bytes::<8>(base + LISTS + frame * LISTS_OF_FRAME + number * 24)).flatten();
@@ -351,7 +374,7 @@ fn look(base: usize, phase: usize) -> Option<Map> {
     };
     let Some(lists) = lists.map(usize::from_le_bytes) else {
         map.unread = true;
-        return Some(map);
+        return Ok(map);
     };
     let mut seen: HashMap<usize, Option<Object>> = HashMap::new();
     let mut elements = Vec::new();
@@ -400,7 +423,7 @@ fn look(base: usize, phase: usize) -> Option<Map> {
             }
         }
     }
-    Some(map)
+    Ok(map)
 }
 
 /// Whether the two are the same things in the same order, or else what differs. (Of things that are in one of them only no more is said.)
@@ -444,21 +467,87 @@ fn differ(before: &[Item], now: &[Item]) -> u32 {
     why
 }
 
-/// Every reason `now` is not what the lamp had the frame before.
-fn reasons(before: Option<&Map>, now: &Map) -> u32 {
+/// What the lamp of a map had the frame before.
+#[derive(Clone, Copy)]
+enum Before<'a> {
+    None,
+    Turned,
+    Had(&'a Map),
+}
+
+/// Every reason `now` is not that.
+fn reasons(before: Before, now: &Map) -> u32 {
     let mut why = 0;
     let mut if_so = |so: bool, reason: Why| why |= if so { reason.bit() } else { 0 };
     if_so(now.skins != 0, Why::Skin);
-    if_so(now.unread || before.is_some_and(|b| b.unread), Why::Unread);
+    if_so(now.unread || matches!(before, Before::Had(b) if b.unread), Why::Unread);
     if_so(now.anew, Why::Kept);
-    let Some(before) = before.filter(|b| b.whole.is_some() == now.whole.is_some()) else {
-        return why | Why::New.bit();
+    let before = match before {
+        Before::None => return why | Why::New.bit(),
+        Before::Turned => return why | Why::Turned.bit(),
+        Before::Had(before) => before,
     };
-    if_so(before.shape != now.shape, Why::Lamp);
-    if_so(before.views != now.views, Why::Views);
+    if_so(before.faces != now.faces, Why::Faces);
+    if_so(before.numbers != now.numbers, Why::Numbers);
     if_so(before.place != now.place, Why::Place);
     if_so(before.kept != now.kept, Why::Kept);
     why | differ(&before.items, &now.items)
+}
+
+/// For each of `now`, what its lamp had: the same lamps in the order they have in their frame.
+fn pairs<'a>(before: &'a [Map], now: &[Map]) -> Vec<Before<'a>> {
+    let alike = |a: &Map, b: &Map| a.whole.is_some() == b.whole.is_some();
+    now.iter()
+        .map(|m| {
+            let nth = now.iter().filter(|n| alike(n, m) && n.shape == m.shape && n.order < m.order).count();
+            let mut had: Vec<&Map> = before.iter().filter(|b| alike(b, m) && b.shape == m.shape).collect();
+            had.sort_by_key(|b| b.order);
+            match had.get(nth) {
+                Some(b) => Before::Had(b),
+                None if had.is_empty() && before.iter().any(|b| alike(b, m) && b.spot == m.spot) => Before::Turned,
+                None => Before::None,
+            }
+        })
+        .collect()
+}
+
+/// How the planes of two maps differ.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Planes {
+    /// Of maps whose lamp had one: how many are cut by others, and by another number of them.
+    others: u64,
+    number: u64,
+    /// The largest gap of each, summed, and the largest of all.
+    gaps: f64,
+    most: f32,
+    /// How often each row differs.
+    rows: [u64; 1 + PLANES_MOST],
+}
+
+impl Planes {
+    const NONE: Planes = Planes { others: 0, number: 0, gaps: 0.0, most: 0.0, rows: [0; 1 + PLANES_MOST] };
+
+    /// Whether they are the same.
+    fn add(&mut self, before: &[[f32; 4]], now: &[[f32; 4]]) -> bool {
+        let bits = |r: &[f32; 4]| r.map(f32::to_bits);
+        let mut largest = 0f32;
+        let mut same = before.len() == now.len();
+        self.number += u64::from(!same);
+        for ((a, b), n) in before.iter().zip(now).zip(&mut self.rows) {
+            if bits(a) != bits(b) {
+                same = false;
+                *n += 1;
+                // (No number at all is no gap.)
+                largest = a.iter().zip(b).map(|(a, b)| (a - b).abs()).filter(|gap| gap.is_finite()).fold(largest, f32::max);
+            }
+        }
+        if !same {
+            self.others += 1;
+            self.gaps += f64::from(largest);
+            self.most = self.most.max(largest);
+        }
+        same
+    }
 }
 
 /// The maps of one of the two ways, over some frames.
@@ -474,21 +563,38 @@ struct Way {
     /// (Of these, with the first kind of [`SKINS`] only.)
     first_skin_only: u64,
     order_only: u64,
+    /// Without a reason, and cut by the same planes.
+    cut_alike: u64,
+    planes: Planes,
     whys: [u64; WHYS.len()],
     skins: [u64; SKINS.len()],
 }
 
 impl Way {
-    const NONE: Way =
-        Way { maps: 0, objects: 0, same: 0, same_objects: 0, skin_only: 0, first_skin_only: 0, order_only: 0, whys: [0; WHYS.len()], skins: [0; SKINS.len()] };
+    const NONE: Way = Way {
+        maps: 0,
+        objects: 0,
+        same: 0,
+        same_objects: 0,
+        skin_only: 0,
+        first_skin_only: 0,
+        order_only: 0,
+        cut_alike: 0,
+        planes: Planes::NONE,
+        whys: [0; WHYS.len()],
+        skins: [0; SKINS.len()],
+    };
 
-    fn add(&mut self, map: &Map, why: u32) {
+    fn add(&mut self, before: Before, map: &Map) {
+        let why = reasons(before, map);
+        let alike = matches!(before, Before::Had(b) if self.planes.add(&b.planes, &map.planes));
         let objects = map.items.len() as u64;
         self.maps += 1;
         self.objects += objects;
         if why == 0 {
             self.same += 1;
             self.same_objects += objects;
+            self.cut_alike += u64::from(alike);
         }
         self.skin_only += u64::from(why == Why::Skin.bit());
         self.first_skin_only += u64::from(why == Why::Skin.bit() && map.skins == 1);
@@ -507,17 +613,24 @@ impl Way {
             let said: Vec<String> = names.filter(|(_, n)| *n != 0).map(|(name, n)| format!("{name} {}", per(n))).collect();
             if said.is_empty() { "nothing".to_owned() } else { said.join(", ") }
         };
+        let p = &self.planes;
+        let rows = list(&mut p.rows.iter().enumerate().map(|(i, n)| (i.to_string(), *n)));
         format!(
-            "{} ({} objects), as before {} ({} objects), but for skin {} (kind 1 alone {}), but for order {}; in the way: {}; skin of kind: {}",
+            "{} ({} objects), as before {} ({} objects; cut alike {}), but for skin {} (kind 1 alone {}), but for order {}; in the way: {}; skin of kind: {}; cut by other planes {} (another number of them {}; largest gap {:.6} on average, {:.6} at most; by row: {rows})",
             per(self.maps),
             per(self.objects),
             per(self.same),
             per(self.same_objects),
+            per(self.cut_alike),
             per(self.skin_only),
             per(self.first_skin_only),
             per(self.order_only),
             list(&mut WHYS.iter().zip(self.whys).map(|((name, _), n)| ((*name).to_owned(), n))),
             list(&mut SKINS.iter().zip(self.skins).map(|(kind, n)| (kind.to_string(), n))),
+            per(p.others),
+            per(p.number),
+            p.gaps / p.others.max(1) as f64,
+            p.most,
         )
     }
 }
@@ -529,91 +642,105 @@ struct Sums {
     copied: Way,
     /// By [`Cause`].
     causes: [u64; 3],
+    /// By [`Not`].
+    nots: [u64; NOTS.len()],
 }
 
 impl Sums {
-    const NONE: Sums = Sums { frames: 0, whole: Way::NONE, copied: Way::NONE, causes: [0; 3] };
+    const NONE: Sums = Sums { frames: 0, whole: Way::NONE, copied: Way::NONE, causes: [0; 3], nots: [0; NOTS.len()] };
 
     fn line(&self, took: u64) -> String {
         let per = |n: u64| n as f64 / f64::from(self.frames.max(1));
-        let [moves, only, none] = self.causes.map(per);
+        let [moves, only, second] = self.causes.map(per);
+        let nots: Vec<String> = NOTS.iter().zip(self.nots).filter(|(_, n)| *n != 0).map(|(name, n)| format!("{name} {:.2}", per(n))).collect();
         format!(
-            "lamps: {} frames, maps in each: whole {}; why whole: taken for moving {moves:.2}, moving shadows only {only:.2}, no kept place {none:.2} | copied {} | counting took {:.2} ms of processor a frame",
+            "lamps: {} frames, maps in each: whole {}; why whole: taken for moving {moves:.2}, moving shadows only {only:.2}, a lamp's second map {second:.2} | copied {} | not counted: {} | counting took {:.2} ms of processor a frame",
             self.frames,
             self.whole.line(self.frames),
             self.copied.line(self.frames),
+            if nots.is_empty() { "none".to_owned() } else { nots.join(", ") },
             per(took) / 1e6,
         )
     }
 }
 
 struct Book {
-    /// Each lamp's last map, and the frame it is of.
-    known: Vec<(u32, Map)>,
+    /// The maps of the frame before, and of this one so far.
+    before: Vec<Map>,
+    now: Vec<Map>,
     sums: Sums,
 }
 
 impl Book {
-    /// What `lamp` had in the frame before `now`.
-    fn before(&mut self, lamp: u64, now: u32) -> Option<Map> {
-        let at = self.known.iter().position(|(_, m)| m.lamp == lamp)?;
-        let (frame, map) = self.known.swap_remove(at);
-        (frame == now.wrapping_sub(1)).then_some(map)
-    }
+    const NEW: Book = Book { before: Vec::new(), now: Vec::new(), sums: Sums::NONE };
 
-    fn add(&mut self, map: Map, why: u32, now: u32) {
-        match map.whole {
-            Some(cause) => {
-                self.sums.whole.add(&map, why);
-                if let Some(n) = self.sums.causes.get_mut(cause as usize) {
+    fn add(&mut self, seen: Result<Map, Not>) {
+        match seen {
+            Ok(map) => self.now.push(map),
+            Err(not) => {
+                if let Some(n) = self.sums.nots.get_mut(not as usize) {
                     *n += 1;
                 }
             }
-            None => self.sums.copied.add(&map, why),
         }
-        self.known.push((now, map));
     }
 
-    /// Frame `now` begins: the line, if it is time for one.
-    fn frame(&mut self, now: u32, took: &AtomicU64) -> Option<String> {
-        self.known.retain(|(frame, _)| now.wrapping_sub(*frame) <= FORGOTTEN);
+    /// The frame is over: holds its maps against those of the one before.
+    fn ends(&mut self) {
+        for (map, before) in self.now.iter().zip(pairs(&self.before, &self.now)) {
+            match map.whole {
+                Some(cause) => {
+                    self.sums.whole.add(before, map);
+                    if let Some(n) = self.sums.causes.get_mut(cause as usize) {
+                        *n += 1;
+                    }
+                }
+                None => self.sums.copied.add(before, map),
+            }
+        }
+        self.before = std::mem::take(&mut self.now);
         self.sums.frames += 1;
+    }
+
+    /// The line, if it is time for one.
+    fn line(&mut self, took: &AtomicU64) -> Option<String> {
         (self.sums.frames >= EVERY).then(|| std::mem::replace(&mut self.sums, Sums::NONE).line(took.swap(0, Relaxed)))
     }
 }
 
+/// Runs `what` and adds the time it took. (Nothing here should panic; if it does, the game goes on without the count.)
+fn timed<T>(what: impl FnOnce() -> T) -> Option<T> {
+    let began = Instant::now();
+    let done = catch_unwind(AssertUnwindSafe(what));
+    if done.is_err() {
+        ON.store(false, Relaxed);
+    }
+    TOOK.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    done.ok()
+}
+
 /// The render thread is about to queue a frame's first job; those of the frame before are done. (Some frames have more than one such batch of jobs: only
-/// one with lamps in it counts.)
+/// one with a lamp's phase in it counts.)
 pub(super) fn frame_begins() {
     if !ON.load(Relaxed) || !DRAWN.swap(false, AcqRel) {
         return;
     }
-    let now = NOW.fetch_add(1, AcqRel).wrapping_add(1);
-    let line = BOOK.lock().unwrap_or_else(PoisonError::into_inner).frame(now, &TOOK);
+    timed(|| BOOK.lock().unwrap_or_else(PoisonError::into_inner).ends());
+    let line = BOOK.lock().unwrap_or_else(PoisonError::into_inner).line(&TOOK);
     if let Some(line) = line {
         tracing::info!("{line}");
     }
 }
 
-fn count(base: usize, phase: usize) {
-    let Some(map) = look(base, phase) else { return };
-    let now = NOW.load(Acquire);
-    DRAWN.store(true, Release);
-    // (Not held while the two are compared: the engine records several lamps at once.)
-    let before = BOOK.lock().unwrap_or_else(PoisonError::into_inner).before(map.lamp, now);
-    let why = reasons(before.as_ref(), &map);
-    BOOK.lock().unwrap_or_else(PoisonError::into_inner).add(map, why, now);
-}
-
 /// In place of [`DRAW`].
 extern "system" fn draw(phase: usize, pass: u64) {
     if pass as u8 == 0 && ON.load(Relaxed) {
-        let began = Instant::now();
-        // (Nothing here should panic; if it does, the game goes on without the count.)
-        if catch_unwind(AssertUnwindSafe(|| count(BASE.load(Relaxed), phase))).is_err() {
-            ON.store(false, Relaxed);
-        }
-        TOOK.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+        DRAWN.store(true, Release);
+        timed(|| {
+            // (Not held while it is read: the engine records several lamps at once.)
+            let seen = look(BASE.load(Relaxed), phase);
+            BOOK.lock().unwrap_or_else(PoisonError::into_inner).add(seen);
+        });
     }
     // SAFETY: the function whose place this took, with its arguments.
     unsafe { std::mem::transmute::<usize, extern "system" fn(usize, u64)>(ORIGINAL.load(Acquire))(phase, pass) };
@@ -688,7 +815,6 @@ mod tests {
             put(&mut f.phase, 0x14F0, &1u32.to_le_bytes());
             f.phase[0x160C] = 0x3F;
             f.phase[0x1610] = 2;
-            put(&mut f.base, LAMPS + 0x238, &77u64.to_le_bytes());
             f.set(flags, kept, 0x54);
             f
         }
@@ -697,20 +823,18 @@ mod tests {
             for (at, value) in [(0x14E0, kept), (0x14E4, place), (0x14E8, flags as i32)] {
                 put(&mut self.phase, at, &value.to_le_bytes());
             }
-            put(&mut self.base, LAMPS + 0x240, &flags.to_le_bytes());
-            put(&mut self.base, LAMPS + 0x244, &(kept as i16).to_le_bytes());
-            put(&mut self.base, LAMPS + 0x246, &(place as i16).to_le_bytes());
         }
 
-        fn look(&self) -> Option<Map> {
+        fn look(&self) -> Result<Map, Not> {
             look(self.base.as_ptr() as usize, self.phase.as_ptr() as usize)
         }
 
         /// The reasons after `change`.
         fn after(mut self, change: impl FnOnce(&mut Fake)) -> u32 {
-            let before = self.look().unwrap();
+            let before = [self.look().unwrap()];
             change(&mut self);
-            reasons(Some(&before), &self.look().unwrap())
+            let now = [self.look().unwrap()];
+            reasons(pairs(&before, &now)[0], &now[0])
         }
     }
 
@@ -727,7 +851,7 @@ mod tests {
     #[test]
     fn whole_has_the_buildings_too_and_copied_has_not() {
         let whole = Fake::new(BOTH, -1).look().unwrap();
-        assert_eq!((whole.lamp, whole.items.len(), whole.whole), (77, 2, Some(Cause::NoPlace)));
+        assert_eq!((whole.items.len(), whole.whole), (2, Some(Cause::Second)));
         let f = Fake::new(BOTH, 5);
         let copied = f.look().unwrap();
         assert_eq!((copied.items.len(), copied.whole, copied.anew), (1, None, false));
@@ -736,10 +860,10 @@ mod tests {
 
     #[test]
     fn why_a_map_is_drawn_whole() {
-        for (flags, cause) in [(BOTH | 0x40, Cause::Moves), (4 | 0x40, Cause::Moves), (4, Cause::MovingOnly), (2, Cause::NoPlace)] {
+        for (flags, cause) in [(BOTH | 0x40, Cause::Moves), (4 | 0x40, Cause::Moves), (4, Cause::MovingOnly), (2, Cause::Second)] {
             assert_eq!(Fake::new(flags, -1).look().unwrap().whole, Some(cause), "{flags:#x}");
         }
-        assert_eq!(Fake::new(1, -1).look(), None);
+        assert_eq!(Fake::new(1, -1).look(), Err(Not::Nothing));
     }
 
     #[test]
@@ -754,16 +878,27 @@ mod tests {
         is(|f| f.elements[SECOND + 0x1E] ^= 1, &[Why::Fade]);
         is(|f| f.objects[1][0x123] ^= 1, &[Why::Marks]);
         is(|f| f.objects[1][8] ^= 1, &[Why::Marks]);
-        is(|f| f.phase[0x14F0 + 0x40] ^= 1, &[Why::Lamp]);
-        is(|f| f.phase[0x160C] ^= 2, &[Why::Lamp]);
-        is(|f| f.phase[0xBB0] ^= 1, &[Why::Views]);
+        // It moved, turned, reaches further; what is behind three of the numbers is not its own.
+        is(|f| f.phase[0x14F0 + 0x40] ^= 1, &[Why::New]);
+        is(|f| f.phase[0x14F0 + 0x30] ^= 1, &[Why::Turned]);
+        is(|f| f.phase[0x14F0 + 0xC] ^= 1, &[Why::Turned]);
+        is(|f| f.phase[0x14F0 + 0x4C] ^= 1, &[]);
+        is(|f| f.phase[0x160C] ^= 2, &[Why::Faces]);
+        is(|f| f.phase[0x14F0 + 0x50] ^= 1, &[Why::Numbers]);
+        is(|f| f.phase[0x14F0 + 0xE0] ^= 1, &[Why::Numbers]);
+        // (A cone's second matrix, and this is none; what the engine puts the lamps in order by.)
+        is(|f| f.phase[0x14F0 + 0x90] ^= 1, &[]);
+        is(|f| f.phase[0x14F0 + 0x108] ^= 1, &[]);
+        // The planes are counted by themselves; the other place in the frame's list says nothing.
+        is(|f| f.phase[0xBB0] ^= 1, &[]);
+        is(|f| f.phase[0x162C] ^= 1, &[]);
         is(|f| f.set(BOTH, 5, 0x55), &[Why::Place]);
         is(|f| f.set(BOTH, 6, 0x54), &[Why::Kept]);
         is(|f| f.phase[0x1610] = 3, &[Why::Kept]);
         is(|f| f.phase[0x1611] = 1, &[Why::Kept]);
         is(|f| f.base[KEPT + 5 * KEPT_SIZE + 0x14B] = 0x20, &[Why::Kept]);
         is(|f| f.elements[0x12] = 0, &[Why::List]);
-        is(|f| f.phase[0x160D] = 0x10, &[Why::Lamp, Why::List, Why::Unread]);
+        is(|f| f.phase[0x160D] = 0x10, &[Why::List, Why::Unread]);
         is(|f| f.elements[SECOND + 8..SECOND + 16].fill(0x11), &[Why::List, Why::Unread]);
         is(|f| f.set(BOTH, -1, 0x54), &[Why::New]);
         // What the engine draws the building with, its own place in memory and the frame it was last seen in make no difference.
@@ -853,59 +988,107 @@ mod tests {
 
     #[test]
     fn memory_that_is_not_there_is_not_read() {
-        assert_eq!(look(0x10, 0x10), None);
-        assert_eq!(look(usize::MAX, usize::MAX), None);
+        assert_eq!(look(0x10, 0x10), Err(Not::Unread));
+        assert_eq!(look(usize::MAX, usize::MAX), Err(Not::Unread));
         let mut f = Fake::new(BOTH, 5);
         put(&mut f.base, LISTS + PHASE_NUMBER * 24, &0x10usize.to_le_bytes());
         assert!(f.look().unwrap().unread);
         let mut f = Fake::new(BOTH, 5);
         put(&mut f.buckets, 0x24, &u32::MAX.to_le_bytes());
         assert!(f.look().unwrap().unread);
-        // The frame's list has another lamp there by now.
         let mut f = Fake::new(BOTH, 5);
-        f.base[LAMPS + 0x246] ^= 1;
-        assert_eq!(f.look(), None);
+        f.base[FRAME] = 2;
+        assert_eq!(f.look(), Err(Not::Frame));
+        let mut f = Fake::new(BOTH, 5);
+        f.phase[0x14F0] = 4;
+        assert_eq!(f.look(), Err(Not::Kind));
     }
 
     #[test]
-    fn the_book_goes_by_the_lamp_and_by_the_frame_before() {
-        let mut book = Book { known: Vec::new(), sums: Sums::NONE };
-        let map = Fake::new(BOTH, 5).look().unwrap();
-        book.add(map.clone(), 0, 7);
-        assert_eq!(book.before(78, 8), None);
-        assert_eq!(book.before(77, 8), Some(map.clone()));
-        book.add(map.clone(), 0, 8);
-        assert_eq!(book.before(77, 10), None);
-        book.add(map, 0, 10);
-        assert_eq!(book.frame(11 + FORGOTTEN, &AtomicU64::new(0)), None);
-        assert!(book.known.is_empty());
+    fn lamps_are_paired_by_what_they_are_and_then_by_their_order() {
+        let map = |order, shape, spot, whole: bool, place| Map { order, shape, spot, whole: whole.then_some(Cause::Second), place, ..Map::default() };
+        // Two that are the same, one that turns, and the second map of the first one.
+        let before = [map(3, 1, 1, false, 13), map(0, 1, 1, false, 10), map(1, 2, 2, false, 11), map(2, 1, 1, true, 12)];
+        let now = [map(4, 1, 1, false, 0), map(5, 1, 1, true, 0), map(2, 1, 1, false, 0), map(3, 3, 2, false, 0), map(6, 1, 1, false, 0), map(7, 4, 4, true, 0)];
+        let had: Vec<Option<u32>> = pairs(&before, &now)
+            .into_iter()
+            .map(|b| match b {
+                Before::Had(b) => Some(b.place),
+                Before::Turned => Some(0),
+                Before::None => None,
+            })
+            .collect();
+        assert_eq!(had, [Some(13), Some(12), Some(10), Some(0), None, None]);
+    }
+
+    #[test]
+    fn how_the_planes_differ() {
+        let mut f = Fake::new(BOTH, 5);
+        // Those of moving things, in the first of the two frames: the sphere and two planes. What is behind them is of no use.
+        put(&mut f.phase, 0xBB0 + 0xF0, &2u32.to_le_bytes());
+        put(&mut f.phase, 0xBB0 + 0x24, &3f32.to_le_bytes());
+        let before = f.look().unwrap().planes;
+        assert_eq!(before, [[0.0; 4], [0.0; 4], [0.0, 3.0, 0.0, 0.0]]);
+        let mut p = Planes::NONE;
+        f.phase[0xBB0 + 0x30] = 1;
+        assert!(p.add(&before, &f.look().unwrap().planes));
+        assert_eq!(p, Planes::NONE);
+        put(&mut f.phase, 0xBB0 + 0x24, &3.5f32.to_le_bytes());
+        put(&mut f.phase, 0xBB0, &0.25f32.to_le_bytes());
+        put(&mut f.phase, 0xBB0 + 0x10, &f32::NAN.to_le_bytes());
+        assert!(!p.add(&before, &f.look().unwrap().planes));
+        assert!(!p.add(&before, &before[..2]));
+        assert_eq!((p.others, p.number, p.gaps, p.most, &p.rows[..4]), (2, 1, 0.5, 0.5, &[1, 1, 1, 0][..]));
+        put(&mut f.phase, 0xBB0 + 0xF0, &u32::MAX.to_le_bytes());
+        assert_eq!(f.look().unwrap().planes.len(), 1 + PLANES_MOST);
     }
 
     #[test]
     fn the_line_has_the_means_of_its_frames() {
-        let mut book = Book { known: Vec::new(), sums: Sums::NONE };
+        let mut book = Book::NEW;
         let took = AtomicU64::new(600_000_000);
-        let whole = Fake::new(BOTH | 0x40, -1).look().unwrap();
-        let mut copied = Fake::new(BOTH, 5).look().unwrap();
-        copied.skins = 1;
-        for now in 1..=EVERY {
-            book.add(whole.clone(), 0, now - 1);
-            book.add(copied.clone(), Why::Skin.bit(), now - 1);
-            book.add(copied.clone(), Why::Skin.bit() | Why::Matrix.bit(), now - 1);
-            let line = book.frame(now, &took);
-            assert_eq!(line.is_some(), now == EVERY);
+        let mut whole = Fake::new(BOTH | 0x40, -1).look().unwrap();
+        whole.planes = vec![[0.0; 4]];
+        let copied = Fake::new(BOTH, 5).look().unwrap();
+        let mut skin = copied.clone();
+        (skin.skins, skin.shape) = (1, 1);
+        // (The first frame has none before it: one more.)
+        for n in 0..=EVERY {
+            if n == 1 {
+                book.sums = Sums::NONE;
+            }
+            whole.planes[0][3] = n as f32 * 0.5;
+            for map in [&whole, &copied, &skin] {
+                book.add(Ok(map.clone()));
+            }
+            book.add(Err(Not::Nothing));
+            book.ends();
+            let line = book.line(&took);
+            assert_eq!(line.is_some(), n == EVERY);
             if let Some(line) = line {
                 for has in [
-                    "lamps: 300 frames, maps in each: whole 1.00 (2.00 objects), as before 1.00 (2.00 objects), but for skin 0.00 (kind 1 alone 0.00), but for order 0.00; in the way: nothing;",
-                    "why whole: taken for moving 1.00, moving shadows only 0.00, no kept place 0.00 |",
-                    "copied 2.00 (2.00 objects), as before 0.00 (0.00 objects), but for skin 1.00 (kind 1 alone 1.00), but for order 0.00; in the way: matrix 1.00, skin 2.00; skin of kind: 1 2.00 |",
-                    "counting took 2.00 ms of processor a frame",
+                    "lamps: 300 frames, maps in each: whole 1.00 (2.00 objects), as before 1.00 (2.00 objects; cut alike 0.00), but for skin 0.00 (kind 1 alone 0.00), but for order 0.00; in the way: nothing;",
+                    "cut by other planes 1.00 (another number of them 0.00; largest gap 0.500000 on average, 0.500000 at most; by row: 0 1.00);",
+                    "why whole: taken for moving 1.00, moving shadows only 0.00, a lamp's second map 0.00 |",
+                    "copied 2.00 (2.00 objects), as before 1.00 (1.00 objects; cut alike 1.00), but for skin 1.00 (kind 1 alone 1.00), but for order 0.00; in the way: skin 1.00; skin of kind: 1 1.00;",
+                    "| not counted: nothing to draw 1.00 | counting took 2.00 ms of processor a frame",
                 ] {
                     assert!(line.contains(has), "{has}\n{line}");
                 }
             }
         }
         assert_eq!((book.sums, took.load(Relaxed)), (Sums::NONE, 0));
+    }
+
+    /// A frame in which nothing could be read is one all the same: what comes after it has nothing before it.
+    #[test]
+    fn a_frame_that_was_not_read_counts() {
+        let mut book = Book::NEW;
+        book.add(Fake::new(BOTH, 5).look());
+        book.ends();
+        book.add(Err(Not::Unread));
+        book.ends();
+        assert_eq!((book.sums.frames, book.sums.nots, book.before.len()), (2, [1, 0, 0, 0], 0));
     }
 
     /// Reads the game's own file, if there is one on this PC.
