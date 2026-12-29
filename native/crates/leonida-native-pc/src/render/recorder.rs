@@ -2815,7 +2815,7 @@ impl Recorder {
         let r = self.shared();
         for v in &stage.structures {
             // SAFETY: the caller's.
-            let at = roots.table_at(v.slot).map_or(0, |i| unsafe { self.structure_of(n, i, v.entry) });
+            let at = roots.table_at(v.slot).map_or(r.rays.nothing, |i| unsafe { self.structure_of(n, i, v.entry) });
             self.set(list, n, v.param, Kind::Shader, at);
             if let Some(param) = v.places {
                 let places = r.rays.beside(at).map_or(r.nothing.va, |place| r.rays.pool() + place);
