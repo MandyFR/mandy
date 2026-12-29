@@ -647,6 +647,9 @@ class AnalyzeTests(unittest.TestCase):
             r"open=\Users\alice\f.log": "open=<USER>",
             r"open \Users\alice smith\f.log --next": "open <USER> --next",
             r"\Documents and Settings\alice\f.log": "<USER>",
+            r"\\wsl$\Ubuntu\home\alice\f.log": "<UNC>",
+            r"\\?\UNC\wsl$\Ubuntu\home\alice\f.log": "<UNC>",
+            "//wsl$/Ubuntu/home/alice/f.log": "<UNC>",
             "//srv1/share/alice/f.log": "<UNC>",
             "//srv1/share with space/alice/f.log": "<UNC>",
             r"--share=\\?\UNC\srv1\share\alice\f.log": "--share=<UNC>",
@@ -702,7 +705,7 @@ class AnalyzeTests(unittest.TestCase):
         for text in (
             "https://git.leonida.now/leonida/mandy/issues/663",
             "// a plain comment, no server name behind the slashes",
-            "tools/measure", r"tools\measure", "1/2 rate", "./out/main-1", "~/leonida",
+            "tools/measure", r"tools\measure", r"D3D12\Device\x", r"crate\Users\x", "1/2 rate", "./out/main-1", "~/leonida",
             "keep the escapes \\d+ and \\n",
             "abcdef0123456789" * 4,
         ):

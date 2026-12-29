@@ -124,7 +124,7 @@ _BS = r"\\{1,2}"
 # object manager's). Behind them comes a drive letter, UNC\server\share or a device name (HarddiskVolume3,
 # Volume{guid}), so a prefix is matched together with the path it introduces, never left beside a token.
 _NS = r"(?:" + _BS + _BS + r"[?.]" + _BS + r"|" + _BS + r"\?\?" + _BS + r")"
-_NS_UNC = _NS + r"unc" + _BS + r"[a-z0-9._-]+" + _BS
+_NS_UNC = _NS + r"unc" + _BS + r"[a-z0-9._$-]+" + _BS
 _NS_DRIVE = _NS + r"[a-z]:" + _BS
 # Candidate IPv6 literals (optionally bracketed and with a zone id); ipaddress
 # validates each. Never begun inside a word nor ended in one: "std::vector" has
@@ -178,12 +178,12 @@ def redact(text: str, *, redact_ip: bool = True) -> str:
     # C:\Users\... without the letter, with the profile in it all the same; the lookbehind keeps a relative
     # folder of that name ("data\users\lists") alone, as the POSIX rule below does for "data/Users/lists".
     # With the separators doubled both begin like a plain UNC, so they are matched before it.
-    out = re.sub(r"(?i)" + _BS + r"(?:globalroot" + _BS + r")?device" + _BS + end, "<PATH>", out)
+    out = re.sub(r"(?i)(?<!\w)" + _BS + r"(?:globalroot" + _BS + r")?device" + _BS + end, "<PATH>", out)
     out = re.sub(r"(?i)(?<!\w)" + _BS + r"(?:users|documents and settings)" + _BS + end, "<USER>", out)
-    out = re.sub(r"(?i)\\\\[a-z0-9._-]+\\" + end, "<UNC>", out)
+    out = re.sub(r"(?i)\\\\[a-z0-9._$-]+\\" + end, "<UNC>", out)
     # A UNC path in its forward-slash form (//server/share/...). The lookbehind keeps URL schemes
     # (https://host/...) out, and a comment ("// plain text") has no server name behind the slashes.
-    out = re.sub(r"(?i)(?<![\w:/.~-])//[a-z0-9._-]+/" + end, "<UNC>", out)
+    out = re.sub(r"(?i)(?<![\w:/.~-])//[a-z0-9._$-]+/" + end, "<UNC>", out)
     # POSIX: a path starts with "/" that does not follow a word character, ":" or "/", so relative paths
     # (tools/measure), fractions (1/2) and URLs (https://host/path) stay; file:// URLs are paths.
     out = re.sub(r"(?i)\bfile://" + end, "<PATH>", out)
