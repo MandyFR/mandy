@@ -158,6 +158,11 @@ pub(crate) fn kept() -> Kept {
     Kept { files: all - free - later, later, free, drawn, buffers }
 }
 
+/// Bytes of the card's that structures for rays have, and what they are built in.
+pub(crate) fn for_rays() -> u64 {
+    super::ours::has(super::ours::Kind::Rays)
+}
+
 fn adapter() -> Option<&'static IDXGIAdapter3> {
     static ADAPTER: OnceLock<Option<IDXGIAdapter3>> = OnceLock::new();
     let device = &card::get()?.device;
