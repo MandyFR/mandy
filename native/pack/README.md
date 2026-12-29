@@ -166,6 +166,10 @@ for AMD's cards (`emit::set_radeon`, all of it an earlier port's, see `NOTICE.md
   it differs between them. Before, the whole wave took the branch: AMD's compiler crashed on that form, and RX 7000 and RX 9000 cards were lost
   on the way into the world (`LEONIDA_NATIVE_SHADER_SPLIT_JOINS=0`: as before). 691 of the 2,682 compute programs are others for it, and nothing else.
 
+In `amd-64-later` the program of the fog that is the translation there alone (step 4 above) is made without the fast floats (`FOG` in `leonida-native-pack`),
+byte for byte as with `LEONIDA_NATIVE_FAST_FP=0`: no `fast` flag, and the console's rules for a maximum, a median, a sine, a product with nought and a number
+of 16 bits (`LEONIDA_NATIVE_SHADER_FOG_EXACT=0`: as every other translation). The usual engine gives that flag to NVIDIA's cards alone.
+
 Which kind a card is goes by its number (`leonida_native_pack::is_rdna2`, and `Radeon::of` in the renderer's `card.rs`). NVIDIA's programs are the same as before, byte for byte.
 
 **RX 7000 cards (`amd-64-rdna3`)** have the programs of the later ones, but for six pixel programs that ask once, as they begin, whether a lane is a helper, and

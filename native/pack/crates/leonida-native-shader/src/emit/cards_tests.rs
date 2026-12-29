@@ -278,3 +278,12 @@ fn the_later_radeons_alone_have_the_fog_translated() {
         assert_eq!(is, translated, "{card:?}");
     }
 }
+
+/// And it alone has that translation with exact floats.
+#[test]
+fn the_later_radeons_alone_have_the_fog_exact() {
+    for (card, exact) in [(None, false), (Some(Radeon::Rdna2), false), (Some(Radeon::Rdna3), false), (Some(Radeon::Later), true)] {
+        assert_eq!(on(false, card, super::fog_exact), exact, "{card:?}");
+    }
+    assert!(!on(true, None, super::fog_exact), "an Intel card");
+}
