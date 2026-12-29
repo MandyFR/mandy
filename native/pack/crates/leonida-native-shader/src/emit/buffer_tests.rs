@@ -2751,6 +2751,29 @@ pub(super) mod gpu {
         assert!(all_non_uniform(&handles), "{handles:?}");
     }
 
+    /// On an AMD card (`LEONIDA_NATIVE_SHADER_SPLIT_JOINS`) the skip is each lane's own from the start, the handle
+    /// non-uniform, and the program is still translated. No other card's answer moves.
+    #[test]
+    fn a_descriptor_joined_after_a_skip_is_each_lanes_own_on_an_amd_card() {
+        use crate::emit::{Radeon, TEST_RADEON};
+        let on = |card: Option<Radeon>| {
+            TEST_RADEON.set(card);
+            let got = [translated(&per_lane_skip(), 32, false, true), translated(&per_lane_skip64(), 64, true, false)];
+            TEST_RADEON.set(None);
+            got
+        };
+        for card in [Radeon::Rdna2, Radeon::Rdna3, Radeon::Later] {
+            for (handles, widened) in on(Some(card)) {
+                assert_eq!(widened, 0, "{card:?}: {handles:?}");
+                assert!(!handles.is_empty() && all_non_uniform(&handles), "{card:?}: {handles:?}");
+            }
+        }
+        for (handles, widened) in on(None) {
+            assert_eq!(widened, 1, "{handles:?}");
+            assert!(!handles.is_empty() && all_uniform(&handles), "{handles:?}");
+        }
+    }
+
     /// The same join after a branch on SCC of a scalar compare: the whole wave goes one way;
     /// uniform, nothing asked.
     #[test]

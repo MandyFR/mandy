@@ -10836,7 +10836,8 @@ impl<'a> Lower<'a> {
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
             && whole.is_some();
-        if !widenable || SPLIT_JOINS.get() {
+        // (on an AMD card each lane's own from the start: [`super::joins_apart`])
+        if !widenable || SPLIT_JOINS.get() || super::joins_apart() {
             return Ok(true);
         }
         let mut preds = Vec::new();
