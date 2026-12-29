@@ -1031,11 +1031,10 @@ pub(super) extern "system" fn write_async(update: *const Arc<Update>, block: *mu
         Ok(update) => update.clone(),
         Err(e) => return e,
     };
-    let call = match tasks::begin(block) {
+    let call = match tasks::begin_taken(block) {
         Ok(call) => call,
         Err(e) => return e,
     };
-    call.take();
     let (asked, ticket) = (Instant::now(), ticket());
     // (Who leaves the game from its pause menu waits until this one is on the disk.)
     let number = leonida_native_usual::modules::xgamesave::begins(&update.name);

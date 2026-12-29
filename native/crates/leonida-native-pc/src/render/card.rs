@@ -284,8 +284,6 @@ pub(super) struct Card {
     pub(super) device: ID3D12Device,
     pub(super) graphics: Queue,
     pub(super) memory: u64,
-    /// Of those, the ones that are only the card's.
-    pub(super) apart: u64,
     /// That is the PC's own ([`shares_memory`]).
     shares: bool,
     /// (Kept, so that the samplers keep their places.)
@@ -717,7 +715,7 @@ pub(super) fn make() -> Result<(), String> {
         if shares {
             tracing::info!("PC renderer: the card shares the PC's memory: {} MiB of it count as the card's", memory >> 20);
         }
-        let _ = CARD.set(Card { device, graphics, memory, apart: said.DedicatedVideoMemory as u64, shares, _samplers: samplers });
+        let _ = CARD.set(Card { device, graphics, memory, shares, _samplers: samplers });
         ours::say("the device is just made");
         return Ok(());
     }

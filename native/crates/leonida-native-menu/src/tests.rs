@@ -651,3 +651,148 @@ fn a_restart_is_asked_for_twice() {
     menu.act(Act::Confirm);
     assert_eq!(heard.take(), ["restart false"]);
 }
+
+/// An engine for testing performance mode with a pinned option.
+#[derive(Clone)]
+struct HeardWithPin(Arc<Mutex<Vec<String>>>, Arc<Mutex<bool>>);
+
+impl HeardWithPin {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(false)))
+    }
+
+    fn set_pinned(&self, pinned: bool) {
+        *self.1.lock().unwrap() = pinned;
+    }
+
+    fn is_pinned(&self) -> bool {
+        *self.1.lock().unwrap()
+    }
+
+    fn write(&self, what: String) {
+        self.0.lock().unwrap().push(what);
+    }
+
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+impl Engine for HeardWithPin {
+    fn give(&self, key: &str, value: &str) -> Result<(), String> {
+        self.write(format!("{key} = {value}"));
+        Ok(())
+    }
+
+    fn own(&self, _key: &str) -> Option<f64> {
+        None
+    }
+
+    fn fixed(&self, key: &str) -> Option<(String, &'static str)> {
+        (self.is_pinned() && key == "upscaler_mode").then(|| ("ultra performance".into(), "LEONIDA_UPSCALER_MODE"))
+    }
+
+    fn row(&self, key: &str, value: &str) -> bool {
+        self.write(format!("row {key} = {value}"));
+        true
+    }
+
+    fn not_here(&self, _key: &str) -> Option<&'static str> {
+        None
+    }
+
+    fn pad(&self, what: Pad, value: &str) -> bool {
+        self.write(format!("pad {what:?} = {value}"));
+        true
+    }
+
+    fn controls(&self, whole: &str) -> Result<(), String> {
+        self.write(format!("controls {whole}"));
+        Ok(())
+    }
+
+    fn prompts(&self, value: &str) -> Result<(), String> {
+        self.write(format!("prompts = {value}"));
+        Ok(())
+    }
+
+    fn functions(&self, _keys: Functions) {}
+
+    fn trainer(&self, on: bool) {
+        self.write(format!("trainer {on}"));
+    }
+
+    fn restart(&self, small: bool) {
+        self.write(format!("restart {small}"));
+    }
+
+    fn runs(&self, _key: &str) -> Option<String> {
+        None
+    }
+
+    fn before(&self, on: bool) {
+        self.write(format!("before {on}"));
+    }
+
+    fn size(&self, of: f32) {
+        self.write(format!("size {of}"));
+    }
+
+    fn large_card(&self) -> bool {
+        true
+    }
+
+    fn screen(&self) -> Option<(u32, u32)> {
+        Some((2560, 1440))
+    }
+
+    fn has_dlss(&self) -> bool {
+        true
+    }
+
+    fn on_mac(&self) -> bool {
+        false
+    }
+
+    fn small_console(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn performance_mode_does_not_restore_a_pinned_option() {
+    let _one = one();
+    let at = Folder::new("performance-pinned");
+    std::fs::write(at.0.join("settings.ini"), "upscaler_mode = quality\n").unwrap();
+    let heard = HeardWithPin::new();
+    let mut menu = Menu::new(&at.0, at.0.join("controls.ini"), Box::new(heard.clone()));
+    heard.take();
+    menu.open();
+
+    let item = Item::Start(STARTS.iter().position(|s| s.key == "graphics_preset").unwrap());
+
+    // Activate performance mode: upscaler_mode is backed up and set to ultra performance
+    menu.set_to(item, 1);
+    assert_eq!(heard.take(), ["upscaler_mode = ultra performance", "texture_detail = 2 levels down"]);
+    let [settings, style, _] = files(&at);
+    assert!(settings.contains("upscaler_mode = ultra performance"), "performance applied: {settings}");
+    assert!(style.contains("performance_preset_backup_upscaler_mode = quality"), "backup saved: {style}");
+
+    // Simulate that upscaler_mode becomes pinned by an environment variable
+    heard.set_pinned(true);
+
+    // Deactivate performance mode
+    heard.take();
+    menu.set_to(item, 0);
+    let said = heard.take();
+
+    // The pinned option should NOT be restored
+    assert!(!said.contains(&"upscaler_mode = quality".to_owned()), "pinned option should not be restored: {said:?}");
+
+    // settings.ini should still have ultra performance (the pinned value)
+    let [settings, style, _] = files(&at);
+    assert!(settings.contains("upscaler_mode = ultra performance"), "pinned value kept in settings.ini: {settings}");
+
+    // The backup should be cleaned up
+    assert!(!style.contains("performance_preset_backup_upscaler_mode"), "backup removed: {style}");
+}

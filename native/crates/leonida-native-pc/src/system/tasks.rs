@@ -89,35 +89,32 @@ impl Queue {
 
     /// [`Queue::hand_in`], but never by the thread that is here: who asked for the work has not heard yet that it was taken.
     fn hand_in_elsewhere(self: &Arc<Self>, to: usize, job: Job) {
-        let at_once = match self.ports[to].mode {
-            Mode::AtOnce => true,
-            Mode::Asked => self.ended(),
-            Mode::Pool | Mode::InOrder => false,
-        };
-        if !at_once {
-            return self.hand_in(to, job);
-        }
-        lock(&self.life).open += 1;
-        let queue = self.clone();
-        on_the_pool(Box::new(move || queue.run(job)));
+        self.hand_in_and(to, job, |queue, job| on_the_pool(Box::new(move || queue.run(job))));
     }
 
     /// Every callback handed in is run, also by a queue that has ended: a block is only freed by the one that belongs to it.
     fn hand_in(self: &Arc<Self>, to: usize, job: Job) {
-        let ended = {
-            let mut life = lock(&self.life);
-            life.open += 1;
-            life.ended
-        };
+        self.hand_in_and(to, job, |queue, job| queue.run(job));
+    }
+
+    /// `at_once` runs what neither waits to be asked for nor is the pool's.
+    fn hand_in_and(self: &Arc<Self>, to: usize, job: Job, at_once: fn(Arc<Queue>, Job)) {
+        lock(&self.life).open += 1;
         let queue = self.clone();
         let port = &self.ports[to];
         match port.mode {
             Mode::Pool => on_the_pool(Box::new(move || queue.run(job))),
-            Mode::AtOnce => self.run(job),
-            // Nobody has to ask an ended queue any more.
-            Mode::Asked if ended => self.run(job),
+            Mode::AtOnce => at_once(queue, job),
             Mode::Asked => {
-                lock(&port.waiting).jobs.push_back(job);
+                // (Looked at behind the port's lock: [`end_queue`] says "ended" first and empties the port after, so no job slips in between.)
+                let mut waiting = lock(&port.waiting);
+                if self.ended() {
+                    // Nobody has to ask an ended queue any more.
+                    drop(waiting);
+                    return at_once(queue, job);
+                }
+                waiting.jobs.push_back(job);
+                drop(waiting);
                 port.came.notify_one();
             }
             Mode::InOrder => {
@@ -230,12 +227,16 @@ pub(super) extern "system" fn end_queue(
 ) -> HRESULT {
     let queue = named(queue);
     lock(&queue.life).ended = true;
-    for port in &queue.ports[..if wait { 2 } else { 1 }] {
-        while port.mode == Mode::Asked {
+    for port in &queue.ports {
+        // (Behind the lock: whoever has just seen that the queue goes on is asleep by now, and hears it. Before any callback, which may wait for them.)
+        let _waiting = lock(&port.waiting);
+        port.came.notify_all();
+    }
+    for (which, port) in queue.ports.iter().enumerate() {
+        while port.mode == Mode::Asked && (wait || which == WORK) {
             let Some(job) = lock(&port.waiting).jobs.pop_front() else { break };
             queue.run(job);
         }
-        port.came.notify_all();
     }
     if wait {
         // (Those this thread is in cannot return before it does.)
@@ -299,15 +300,24 @@ enum State {
 /// The calls by their blocks: those under way, and those whose outcome nobody has asked for yet.
 static CALLS: LazyLock<Mutex<HashMap<usize, Arc<Call>>>> = LazyLock::new(Mutex::default);
 
-/// The block says "pending" from here on.
-pub(super) fn begin(block: *mut Block) -> Result<Arc<Call>, HRESULT> {
+/// The block says "pending" from here on. The work can be called off until it is taken ([`Call::take`]).
+fn begin(block: *mut Block) -> Result<Arc<Call>, HRESULT> {
+    begin_as(block, State::Waiting)
+}
+
+/// [`begin`] for work that nothing calls off: whoever is here finishes it, and nobody else.
+pub(super) fn begin_taken(block: *mut Block) -> Result<Arc<Call>, HRESULT> {
+    begin_as(block, State::AtWork)
+}
+
+fn begin_as(block: *mut Block, state: State) -> Result<Arc<Call>, HRESULT> {
     // SAFETY: the caller's block, which it keeps until it has an answer.
     let Some(given) = (unsafe { block.as_ref() }) else { return Err(E_INVALIDARG) };
     let call = Arc::new(Call {
         block: block as usize,
         queue: named(given.queue),
         done: given.done,
-        state: Mutex::new(State::Waiting),
+        state: Mutex::new(state),
     });
     let mut calls = lock(&CALLS);
     // (An outcome nobody asked for may still stand under the address of a block that was freed since.)
@@ -322,7 +332,7 @@ pub(super) fn begin(block: *mut Block) -> Result<Arc<Call>, HRESULT> {
 
 impl Call {
     /// For whoever does the work, before it: no when it was called off meanwhile.
-    pub fn take(&self) -> bool {
+    fn take(&self) -> bool {
         let mut state = lock(&self.state);
         let ours = matches!(*state, State::Waiting);
         if ours {
@@ -366,9 +376,8 @@ impl Call {
 /// An answer that is there at once: the block has it when this returns, and its callback is on its way, on another thread. (The game notes that it waits for
 /// a save to go only once this has returned, behind a lock its callback takes: called from here, the callback would come first and the game wait for ever.)
 pub(super) fn answered(block: *mut Block, outcome: Result<Outcome, HRESULT>) -> HRESULT {
-    match begin(block) {
+    match begin_taken(block) {
         Ok(call) => {
-            call.take();
             call.finish_and(outcome, Queue::hand_in_elsewhere);
             S_OK
         }
@@ -624,6 +633,56 @@ pub(super) mod tests {
         assert_eq!(end_queue(pool, true, std::ptr::null_mut(), None), S_OK);
         assert_eq!(told.load(SeqCst), 10);
         close_queue(pool);
+    }
+
+    /// Work handed in while its queue ends is told all the same, whichever comes first.
+    #[test]
+    fn no_work_is_lost_to_the_end_of_its_queue() {
+        let told = AtomicUsize::new(0);
+        for n in 1..=2000 {
+            let queue = queue(0, 0);
+            let one = block(queue, (&raw const told).cast_mut().cast(), Some(count_and_free)) as usize;
+            let both = std::sync::Barrier::new(2);
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    both.wait();
+                    assert_eq!(run(one as *mut Block, Some(refused)), S_OK);
+                });
+                both.wait();
+                assert_eq!(end_queue(queue, false, std::ptr::null_mut(), None), S_OK);
+            });
+            while next_of_queue(queue, 1, 0) {}
+            assert_eq!(told.load(SeqCst), n);
+            close_queue(queue);
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_queue_wakes_who_waits_at_either_port() {
+        static AWAKE: AtomicUsize = AtomicUsize::new(0);
+        let queue = queue(0, 0);
+        for port in 0..2 {
+            let queue = queue as usize;
+            std::thread::spawn(move || {
+                assert!(!next_of_queue(queue as *const Queue, port, INFINITE));
+                AWAKE.fetch_add(1, SeqCst);
+            });
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(end_queue(queue, false, std::ptr::null_mut(), None), S_OK);
+        until(|| AWAKE.load(SeqCst) == 2);
+        close_queue(queue);
+    }
+
+    #[test]
+    fn work_that_was_taken_from_the_start_is_not_called_off() {
+        let one = block(std::ptr::null(), std::ptr::null_mut(), None);
+        let call = begin_taken(one).ok().unwrap();
+        cancel(one);
+        assert_eq!(status(one, false), E_PENDING);
+        call.finish(Ok(Outcome::nothing()));
+        assert_eq!(status(one, true), S_OK);
+        free(one);
     }
 
     #[test]
