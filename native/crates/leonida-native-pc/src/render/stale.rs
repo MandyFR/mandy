@@ -117,21 +117,22 @@ pub(super) struct Lies {
 ///
 /// All others may be read without being written: maps of shadows and of the world are.
 pub(super) fn over_with(all: &[Lies], now: u32) -> Vec<bool> {
-    let mut sizes: Vec<([u64; 2], usize)> = Vec::new();
+    // (As they are counted, the first of them as it is, and how many.)
+    let mut sizes: Vec<([u64; 2], [u64; 2], usize)> = Vec::new();
     for l in all.iter().filter(|l| l.size[0] >= WIDE && l.size[0] != l.size[1] && now.saturating_sub(l.last) < LATELY) {
-        match sizes.iter_mut().find(|(size, _)| *size == rounded(l.size)) {
-            Some((_, n)) => *n += 1,
-            None => sizes.push((rounded(l.size), 1)),
+        match sizes.iter_mut().find(|(size, ..)| *size == rounded(l.size)) {
+            Some((.., n)) => *n += 1,
+            None => sizes.push((rounded(l.size), l.size, 1)),
         }
     }
-    let picture = |l: &Lies| l.size[0] != l.size[1] && sizes.iter().any(|&(size, n)| size == rounded(l.size) && n >= PICTURES);
-    // (Within a fiftieth: a frame of 1088 lines is one of 1080.)
+    let picture = |l: &Lies| l.size[0] != l.size[1] && sizes.iter().any(|&(size, _, n)| size == rounded(l.size) && n >= PICTURES);
+    // (Within a fiftieth: a frame of 1088 lines is one of 1080. Not of the rounded size: 1280x720 is counted as 1280x736, which has another shape.)
     let shaped = |a: [u64; 2], b: [u64; 2]| (a[0] * b[1]).abs_diff(a[1] * b[0]) * 50 <= a[0] * b[1];
     // (A screen is wider than high, and no more than four times.)
     let upright = |[wide, high]: [u64; 2]| wide > high && wide <= 4 * high;
     // (Of its own shape only: maps of shadows of 2048x128 or 1536x1748 are written in every frame too, and are no pictures.)
     let larger = |l: &Lies| {
-        let mut frames = sizes.iter().filter(|&&(size, n)| n >= PICTURES && upright(size) && shaped(l.size, size)).map(|&(size, _)| size).peekable();
+        let mut frames = sizes.iter().filter(|&&(_, size, n)| n >= PICTURES && upright(size) && shaped(l.size, size)).map(|&(size, ..)| size).peekable();
         frames.peek().is_some() && frames.all(|frame| rounded(l.size)[0] > frame[0] && rounded(l.size)[1] > frame[1])
     };
     let over = |l: &Lies| l.at != 0 && all.iter().any(|o| o.last > l.last && o.at != 0 && o.at < l.at.saturating_add(l.bytes) && l.at < o.at.saturating_add(o.bytes));
@@ -221,6 +222,12 @@ mod tests {
             all.extend([lies(0, interface, 1), lies(0, interface, OLD - 1), lies(0, interface, OLD)]);
             all.extend([[4096, 1024], [2048, 8192], [4096, 4096], [1280, 720]].map(|size| lies(0, size, 9 * OLD)));
             assert_eq!(over_with(&all, NOW_IS)[PICTURES..], [false, false, true, false, false, false, false], "{frame:?}");
+        }
+        // Also of frames whose size is counted as one of another shape: 1280x736, 1504x864, 1152x640.
+        for frame in [[1280, 720], [1484, 835], [1129, 635], [960, 540]] {
+            let mut all = vec![lies(0, frame, 1); PICTURES];
+            all.extend([lies(0, [3840, 2160], OLD), lies(0, [3840, 2160], OLD - 1), lies(0, [4096, 4096], 9 * OLD)]);
+            assert_eq!(over_with(&all, NOW_IS)[PICTURES..], [true, false, false], "{frame:?}");
         }
         // With no frame being drawn nothing says how large its pictures are.
         assert_eq!(over_with(&[lies(0, [3840, 2160], 9 * OLD)], NOW_IS), [false]);
