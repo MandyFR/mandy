@@ -23,10 +23,12 @@ pub fn home() -> PathBuf {
 }
 
 /// What lies in the app beside its program (`Contents/Resources`); in a developer's build the checkout's own.
-fn resource(name: &str) -> Option<PathBuf> {
+pub(crate) fn resource(name: &str) -> Option<PathBuf> {
     let app = env::current_exe().ok().and_then(|exe| Some(exe.parent()?.parent()?.join("Resources").join(name)));
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/macos").join(name);
-    app.into_iter().chain([source]).find(|file| file.is_file())
+    // (Named in a developer's build alone: one that is given out has no folder of its maker's in it.)
+    #[cfg(debug_assertions)]
+    let app = app.into_iter().chain([Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/macos").join(name)]);
+    app.into_iter().find(|file| file.is_file())
 }
 
 /// The value of a line `NAME=value`: mandy.sh reads its `mandy.conf` so.
@@ -42,6 +44,29 @@ fn named(name: &str) -> Option<OsString> {
         .filter(|value| !value.is_empty())
         .or_else(|| read(home().join("mandy.conf")))
         .or_else(|| read(resource("made-for")?))
+}
+
+/// The Wine that is used: one that was named, else the launcher's own ([`crate::mac_parts`]).
+pub(crate) fn wine() -> Option<PathBuf> {
+    named("WINE").map(PathBuf::from).or_else(crate::mac_parts::own_wine)
+}
+
+/// leonida.exe where the app has a program of its own (`make-app.sh --whole`), and so for as long as the app is there.
+fn own_program() -> Option<PathBuf> {
+    resource("program/leonida.exe")
+}
+
+/// The app goes where the player moves it, and macOS runs one that was not moved yet from a place it makes up: what lies in it is looked for at each start. A program the
+/// player chose elsewhere stays.
+pub fn follow_the_app(exe: &mut PathBuf) {
+    follow(exe, own_program());
+}
+
+fn follow(exe: &mut PathBuf, own: Option<PathBuf>) {
+    let in_an_app = exe.to_string_lossy().contains(".app/Contents/Resources/program/");
+    if let Some(own) = own.filter(|_| in_an_app || !exe.is_file()) {
+        *exe = own;
+    }
 }
 
 fn prefix() -> PathBuf {
@@ -68,6 +93,7 @@ pub fn begin_with(config: &mut Config) {
     if let Some(exe) = named("MANDY_PROGRAM").map(|dir| PathBuf::from(dir).join("leonida.exe")).filter(|exe| exe.is_file()) {
         paths.leonida_exe = exe;
     }
+    follow_the_app(&mut paths.leonida_exe);
 }
 
 /// mandy.sh, told of the folders of `config`.
@@ -81,7 +107,7 @@ fn mandy(config: &Config, mode: &str) -> Result<Command> {
         .env("MANDY_HOME", home())
         .env("MANDY_GAME_DIR", &config.paths.game_dir)
         .env("MANDY_PROGRAM", program);
-    if let Some(wine) = named("WINE") {
+    if let Some(wine) = wine() {
         child.env("WINE", wine);
     }
     // (Where the launcher itself was started with some: `env_for` leaves them out.)
@@ -173,7 +199,7 @@ pub fn missing(config: &Config) -> Result<Vec<String>> {
 /// Ends the game at once, with all that Wine runs in Mandy's prefix: its programs leave the group they were started in.
 pub fn end_game(child: &mut Child) {
     kill_process_group(child);
-    let server = named("WINE").map(PathBuf::from).and_then(|wine| Some(wine.parent()?.join("wineserver")));
+    let server = wine().and_then(|wine| Some(wine.parent()?.join("wineserver")));
     if let Some(server) = server.filter(|server| server.is_file()) {
         let _ = Command::new(server).arg("-k").env("WINEPREFIX", prefix()).env("WINEMSYNC", "1").stdin(Stdio::null()).status();
     }
@@ -402,6 +428,23 @@ mod tests {
         assert!(!refused);
         assert!(!may_read(&dir), "it is not there");
         assert!(!may_read(Path::new("")), "no game was chosen yet");
+    }
+
+    #[test]
+    fn the_apps_own_program_is_found_wherever_the_app_went() {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, chosen) = (dir.path().join("own.exe"), dir.path().join("chosen.exe"));
+        fs::write(&chosen, "").unwrap();
+        let after = |exe: &Path, own: Option<&PathBuf>| {
+            let mut exe = exe.to_owned();
+            follow(&mut exe, own.cloned());
+            exe
+        };
+        let before = Path::new("/private/var/folders/x/AppTranslocation/1/d/Mandy.app/Contents/Resources/program/leonida.exe");
+        assert_eq!(after(before, Some(&own)), own);
+        assert_eq!(after(Path::new(""), Some(&own)), own, "none was chosen");
+        assert_eq!(after(&chosen, Some(&own)), chosen, "the player's own choice");
+        assert_eq!(after(before, None), before, "an app without one");
     }
 
     #[test]

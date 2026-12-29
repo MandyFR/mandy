@@ -846,6 +846,8 @@ export interface StartCheck {
   gone: { package: string; file: string }[]
   /** A Mac with less memory free than the game takes, and the programs that hold much of it (hungry.rs); else null. */
   hungry: Hungry | null
+  /** A Mac's Mandy without Apple's D3DMetal, which the player gets from Apple (mac_parts.rs): nothing starts before. */
+  metal: boolean
 }
 
 /** What is free of a Mac's memory, what the game would take, and who holds the most of it, in bytes. */

@@ -272,6 +272,7 @@ impl Config {
         if first {
             crate::mac::begin_with(&mut config);
         }
+        crate::mac::follow_the_app(&mut config.paths.leonida_exe);
         // (F1 may have been told another one since the launcher was.)
         if let Some(console) = settings::load_menu(&config.paths.data_dir).remove(settings::CONSOLE) {
             config.launch.console = console;

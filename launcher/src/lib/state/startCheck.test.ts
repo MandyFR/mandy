@@ -12,6 +12,7 @@ const CLEAR: StartCheck = {
   memory: null,
   gone: [],
   hungry: null,
+  metal: false,
 }
 
 afterEach(() => i18n.setLang('en'))

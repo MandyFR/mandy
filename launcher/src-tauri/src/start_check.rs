@@ -37,6 +37,8 @@ pub struct StartCheck {
     gone: Vec<runtimes::Gone>,
     /// A Mac with less memory free than the game takes, and who holds it.
     hungry: Option<hungry::Hungry>,
+    /// A Mac's Mandy without Apple's D3DMetal: the player has it from Apple, and nothing starts before.
+    metal: bool,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -71,6 +73,10 @@ pub fn check(config: &Config, state: PrepareState) -> StartCheck {
             .map(|root| runtimes::gone(&root, &config.paths.game_dir))
             .unwrap_or_default(),
         hungry: hungry::look(),
+        #[cfg(target_os = "macos")]
+        metal: crate::mac_parts::lacks_metal(),
+        #[cfg(not(target_os = "macos"))]
+        metal: false,
     }
 }
 

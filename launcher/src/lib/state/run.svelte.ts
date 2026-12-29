@@ -28,6 +28,8 @@ export interface RunDeps {
   beforeStart: () => Promise<void>
   /** What to ask the player before a start; a check that fails holds no start back. */
   startCheck?: () => Promise<StartCheck>
+  /** A Mac without Apple's D3DMetal: the player gets it, and `play` goes on. */
+  askMetal?: (play: () => void) => void
   /** A Mac short of memory: the player picks what quits for the game, and `play` goes on. */
   askApps?: (hungry: Hungry, play: () => void) => void
   /** The player picks the game's folder: true once another one is taken. */
@@ -336,6 +338,11 @@ export class RunStore {
         return
       }
       if (check) {
+        if (check.metal && !check.notTheGame && this.#deps.askMetal) {
+          this.#dispatch({ type: 'start-held' })
+          this.#deps.askMetal(() => void (kind === 'play' ? this.play() : this.prepare()))
+          return
+        }
         const native = kind === 'play' && this.#deps.config().launch.engine === 'native'
         // The first question the player did not answer yet.
         const question = startQuestions(check, kind, this.#deps.config().paths.gameDir, native).find(

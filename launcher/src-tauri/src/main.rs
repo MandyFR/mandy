@@ -19,6 +19,8 @@ mod linux;
 mod live_count;
 #[cfg(target_os = "macos")]
 mod mac;
+#[cfg(target_os = "macos")]
+mod mac_parts;
 mod memory;
 mod message;
 mod mods;
@@ -261,6 +263,37 @@ async fn start_check(config: Config, state: stats::PrepareState) -> Reply<start_
 #[tauri::command]
 async fn quit_apps(pids: Vec<u32>) -> Reply<Vec<String>> {
     async_runtime::spawn_blocking(move || hungry::quit(&pids)).await.map_err(|error| error.to_string())
+}
+
+/// Apple's image with D3DMetal in it, once the player's browser has put it among the downloads (mac_parts.rs).
+#[tauri::command]
+async fn metal_image() -> Reply<Option<PathBuf>> {
+    #[cfg(target_os = "macos")]
+    return async_runtime::spawn_blocking(mac_parts::image).await.map_err(|error| error.to_string());
+    #[cfg(not(target_os = "macos"))]
+    Ok(None)
+}
+
+/// Takes D3DMetal out of Apple's image, and sets up what it runs with.
+#[tauri::command]
+async fn take_metal(state: State<'_, Launcher>, config: Config, image: PathBuf) -> Reply<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let operations = state.operations.clone();
+        let work = move || {
+            let _guard = operations.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            mac_parts::take_metal(&image)?;
+            mac_parts::ensure_ready(&mut |_| ())?;
+            mac::first_options(&config);
+            Ok(())
+        };
+        reply(async_runtime::spawn_blocking(work).await.map_err(|error| error.to_string())?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (state, config, image);
+        Err("Only a Mac's Mandy runs on D3DMetal".to_owned())
+    }
 }
 
 #[tauri::command]
@@ -965,6 +998,8 @@ const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
     // The licence Intel's XeSS DLLs (the `xess` and `xess-sr` runtimes) are under.
     ("xess-license", "https://github.com/intel/xess/blob/v3.0.2/LICENSE.txt"),
+    // Where Apple gives out the image a Mac's Mandy takes D3DMetal from (an Apple account is asked for).
+    ("d3dmetal", "https://developer.apple.com/games/game-porting-toolkit/"),
     // NVIDIA's RTX Remix 1.6.1 release, where the `dlss-nr` runtime takes nvngx_dlssnr.dll from.
     ("dlssnr-source", "https://github.com/NVIDIAGameWorks/rtx-remix/releases/tag/remix-1.6.1"),
 ];
@@ -1784,6 +1819,8 @@ fn main() {
             save_settings,
             start_check,
             quit_apps,
+            metal_image,
+            take_metal,
             start_process,
             stop_process,
             benchmark_history,

@@ -165,6 +165,7 @@ describe('mock backend', () => {
         'memory-restart',
         'memory-drive',
         'mac-hungry',
+        'mac-no-metal',
         'dll-gone',
         'setup-problems',
         'setup-full',

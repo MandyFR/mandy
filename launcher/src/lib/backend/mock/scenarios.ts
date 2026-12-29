@@ -58,6 +58,7 @@ export const SCENARIO_NAMES = [
   'memory-restart',
   'memory-drive',
   'mac-hungry',
+  'mac-no-metal',
   'dll-gone',
   'one-channel',
   'setup-problems',
@@ -461,6 +462,7 @@ const clearStart: StartCheck = {
   memory: null,
   gone: [],
   hungry: null,
+  metal: false,
 }
 
 const refusedCard: Partial<Scenario> = {
@@ -799,6 +801,8 @@ export const scenarios: Record<ScenarioName, Scenario> = {
       },
     },
   }),
+  // A Mac's first start: Apple's D3DMetal is not there yet.
+  'mac-no-metal': scenario({ startCheck: { ...clearStart, metal: true } }),
   'setup-problems': scenario({ checks: problemChecks }),
   'setup-full': {
     ...onCard(desktop12, { console: 'series-x' }, balanced12, measured(desktop12, 'series-x', balanced12)),

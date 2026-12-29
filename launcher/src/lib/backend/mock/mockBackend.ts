@@ -197,6 +197,11 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     startCheck: () => Promise.resolve(scenario.startCheck),
     // (One of them asks about unsaved work.)
     quitApps: (pids) => Promise.resolve(pids.includes(3) ? ['Pages'] : []),
+    metalImage: () => Promise.resolve(null),
+    takeMetal: () => {
+      scenario.startCheck = { ...scenario.startCheck, metal: false }
+      return Promise.resolve()
+    },
     startProcess: (_config, kind, diagnostic) => {
       loaded = true
       const script = scenario.statusScript.map((s) =>

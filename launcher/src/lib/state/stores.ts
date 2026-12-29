@@ -14,6 +14,7 @@ import { GameFilesStore } from './gamefiles.svelte'
 import { GivenZipStore } from './givenZip.svelte'
 import { Flag, Loaded } from './loaded.svelte'
 import { HungryStore } from './hungry.svelte'
+import { MetalStore } from './metal.svelte'
 import { ModImportStore } from './modImport.svelte'
 import { ModsStore } from './mods.svelte'
 import { Motion, createMotionEnv, type MotionEnv } from './motion.svelte'
@@ -53,6 +54,8 @@ export interface Stores {
   modImport: ModImportStore
   /** A Mac short of memory before PLAY. */
   hungry: HungryStore
+  /** A Mac without Apple's D3DMetal before PLAY. */
+  metal: MetalStore
   saves: SavesStore
   /** The first start's install in Mandy's own folder (the box before anything else). */
   selfInstall: SelfInstallStore
@@ -178,6 +181,16 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
   }
   const playWindow = new PlayWindow(backend.window)
   const hungry = new HungryStore(commands)
+  const metal = new MetalStore({
+    image: () => commands.metalImage(),
+    take: async (image) => {
+      await commands.takeMetal(config(), image)
+      // (What a first start's picture begins with is written once D3DMetal is there.)
+      await settings.loadValues()
+    },
+    open: () => commands.openLink('d3dmetal'),
+    pick: async () => (await dialogs.pickFiles([{ name: t('start.metal.filter'), extensions: ['dmg'] }]))[0] ?? null,
+  })
   const run: RunStore = new RunStore({
     commands,
     events,
@@ -191,6 +204,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     beforeStart: () => settings.flush(),
     startCheck: () => commands.startCheck(config(), prepare.state),
     askApps: (who, play) => hungry.ask(who, play),
+    askMetal: (play) => metal.ask(play),
     withdraw: (key) => notices.withdraw(key),
     openSetup: () => navigate('setup'),
     turnGenerationOff: () => settings.setValue('frame_generation', 'off'),
@@ -309,6 +323,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     mods,
     modImport,
     hungry,
+    metal,
     saves,
     selfInstall: new SelfInstallStore(
       {
