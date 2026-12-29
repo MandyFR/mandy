@@ -130,6 +130,8 @@ pub enum Target {
     /// DLSS Ray Reconstruction in place of DLSS Super Resolution
     /// (`leonida_gpu::rr`): 0 off, 1 on.
     RayReconstruction,
+    /// AMD FSR Ray Regeneration ahead of FSR, on Radeon RX 9000 cards (`leonida_gpu::regeneration`): 0 off, 1 on.
+    RayRegeneration,
     /// The title's reflections given to it as their rays gave them (`leonida_gpu::rr::raw`): 0 off, 1 on.
     RawReflections,
     /// Live exposure brightness offset in EV (`leonida_gpu::planes`): -2.0 to +2.0.
@@ -239,7 +241,7 @@ impl Target {
             Target::NeuralAutoMask | Target::NeuralKeepLights => Some("off"),
             Target::FrameWarp => Some("off"),
             Target::FrameWarpReach => Some("1.9"),
-            Target::RayReconstruction | Target::RawReflections => Some("off"),
+            Target::RayReconstruction | Target::RayRegeneration | Target::RawReflections => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::Color(Color::Saturation | Color::Contrast) => Some("1.0"),
             Target::Color(Color::Warmth) => Some("0.0"),
@@ -301,6 +303,7 @@ impl Target {
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::RayReconstruction
+            | Target::RayRegeneration
             | Target::RawReflections
             | Target::HudPlacement
             | Target::HudScale
@@ -943,6 +946,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LEONIDA_DLSS_RR"),
+    },
+    Setting {
+        key: "fsr_rr",
+        page: Page::Picture,
+        label: "FSR Ray Regeneration",
+        about: "AMD FSR Ray Regeneration ahead of FSR's upscaling: AMD's network takes grain out of the ray-traced light. Experimental, and not yet seen on such a card by who wrote it: look for blur or trails in shadows and reflections. AMD Radeon RX 9000 cards only, with FSR as the upscaler, ray tracing on, Windows 11 and AMD's amd_fidelityfx_denoiser_dx12.dll beside its FSR files, which the game does not include; without one of these FSR upscales as usual. Costs frame rate and some hundred MB of the card's memory.",
+        target: Target::RayRegeneration,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LEONIDA_FSR_RR"),
     },
     Setting {
         key: "raw_reflections",

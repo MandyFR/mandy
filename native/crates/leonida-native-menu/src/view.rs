@@ -132,6 +132,11 @@ fn idle(menu: &Menu, item: Item) -> Option<String> {
     if OF_DLSS.contains(&key.as_str()) {
         return if menu.value("upscaler") == Some(1.0) { None } else { needs("DLSS") };
     }
+    // (AMD's own cards of one generation: on another nothing the player sets makes it run.)
+    if key == "fsr_rr" {
+        let rx_9000 = menu.engine.is_rx_9000();
+        return if !rx_9000 { needs("AMD Radeon RX 9000") } else if menu.value("upscaler") == Some(2.0) { None } else { needs("FSR") };
+    }
     let other = NEEDS.iter().find(|(row, _)| *row == key).and_then(|(_, other)| Item::of(other))?;
     if is_off(menu, other) { needs(&label(menu, other)) } else { None }
 }

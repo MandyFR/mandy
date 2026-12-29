@@ -309,6 +309,16 @@ impl View {
         m
     }
 
+    /// Where it is.
+    pub(super) fn place(&self) -> [f32; 3] {
+        self.eye
+    }
+
+    /// Its up and back axes in the world.
+    pub(super) fn up_and_back(&self) -> [[f32; 3]; 2] {
+        [1, 2].map(|i: usize| [self.back[i][0], self.back[i][1], self.back[i][2]])
+    }
+
     /// Whether a picture drawn with it is moved by so many pixels.
     fn moved(&self, jitter: [f32; 2], render: [u32; 2]) -> bool {
         (0..2).all(|a| (self.jitter[a] * render[a] as f32 * [-0.5, 0.5][a] - jitter[a]).abs() < 0.015)
@@ -409,7 +419,15 @@ impl Recorder {
             self.tell_of_glass(pipe);
             self.tell_of_hits(pipe);
             self.tell_of_water(pipe);
+            self.tell_of_the_camera(pipe);
         }
+    }
+
+    /// The camera's part of that, and where the traced light is: all that AMD's way takes ([`super::fsr::regeneration`]).
+    ///
+    /// # Safety
+    /// As [`Recorder::draw`], right behind it.
+    pub(super) unsafe fn tell_of_the_camera(&mut self, pipe: Pipe) {
         let draw = pipe == Pipe::Graphics;
         let [compute, vertex, pixel] = self.hashes();
         // Where the camera's constants are, and where the rays' two textures are.
@@ -498,6 +516,17 @@ impl Found {
     }
 }
 
+impl Found {
+    /// The target that has the surfaces' colours, and in its fourth number what kind of surface each is.
+    pub(super) fn colours(&self) -> &Tex {
+        &self.surfaces[0]
+    }
+
+    pub(super) fn depth_and_vectors(&self) -> (&Tex, &Tex) {
+        (&self.depth, &self.vectors)
+    }
+}
+
 fn camera(told: &Told, w: &Wanted, now: u64) -> Option<View> {
     let fits = |c: &&Camera| c.depth == w.depth.id && c.size == w.render && now.abs_diff(c.frame) <= FRESH;
     let of = |ok: &dyn Fn(&&Camera) -> bool| told.cameras.iter().rev().filter(fits).find(ok).map(|c| c.view);
@@ -516,8 +545,8 @@ fn mirrored(told: &Told, w: &Wanted, now: u64) -> Option<[Arc<Tex>; 2]> {
     (fits && far.view_format(34, false, 0) == Some(34) && whose.view_format(42, false, 0) == Some(42)).then_some([far, whose])
 }
 
-/// What there is for the picture at frame `now`; an error says what is missing.
-fn look(told: &Told, w: &Wanted, now: u64, used: bool) -> Result<Found, String> {
+/// The surfaces and the camera of the picture at frame `now`; an error says what is missing.
+fn bare(told: &Told, w: &Wanted, now: u64) -> Result<Found, String> {
     if !w.hdr {
         return Err("the engine's picture is not one of light".into());
     }
@@ -531,6 +560,18 @@ fn look(told: &Told, w: &Wanted, now: u64, used: bool) -> Result<Found, String> 
     let [a, b, c] = surfaces.textures.each_ref().map(Weak::upgrade);
     let textures = a.zip(b).zip(c).map(|((a, b), c)| [a, b, c]).ok_or("the engine's surfaces are gone")?;
     let view = camera(told, w, now).ok_or("the engine's camera is not found")?;
+    let exact = view.moved(w.jitter, w.render);
+    Ok(Found { view, surfaces: textures, mirrored: None, glass: None, water: None, depth: w.depth.clone(), vectors: w.vectors.clone(), exact, hits: 0, raw: false })
+}
+
+/// Those alone, for who does not ask what is mirrored ([`super::fsr::regeneration`]).
+pub(super) fn surfaces(r: &Renderer, wanted: &Wanted) -> Result<Found, String> {
+    bare(&held(&TOLD), wanted, r.space.frames())
+}
+
+/// All that there is for the picture; an error says what is missing.
+fn look(told: &Told, w: &Wanted, now: u64, used: bool) -> Result<Found, String> {
+    let found = bare(told, w, now)?;
     static WITHOUT: AtomicU32 = AtomicU32::new(0);
     let mirrored = mirrored(told, w, now);
     if mirrored.is_some() {
@@ -541,8 +582,7 @@ fn look(told: &Told, w: &Wanted, now: u64, used: bool) -> Result<Found, String> 
     // (Neither costs the picture: it is made as if there was none.)
     let glass = if mirrored.is_some() { glass::look(told, w.render, now).unwrap_or_else(|why| lacks("glass", &why)) } else { None };
     let water = if mirrored.is_some() { water::look(told, w.render, now).unwrap_or_else(|why| lacks("water", &why)) } else { None };
-    let exact = view.moved(w.jitter, w.render);
-    Ok(Found { view, surfaces: textures, mirrored, glass, water, depth: w.depth.clone(), vectors: w.vectors.clone(), exact, hits: 0, raw: false })
+    Ok(Found { mirrored, glass, water, ..found })
 }
 
 /// One of the guides beyond the surfaces is not to be had: said once for each.

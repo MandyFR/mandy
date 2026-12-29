@@ -101,6 +101,8 @@ pub use firefly::temporal::{
 /// NVIDIA Reflex 2 Frame Warp, experimental, off by default.
 pub mod framewarp;
 pub mod rr;
+/// AMD FSR Ray Regeneration on Radeon RX 9000 cards, experimental, off by default.
+pub mod regeneration;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
 pub mod mfg;

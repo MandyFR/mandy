@@ -224,6 +224,26 @@ const PACKAGES: &[Package] = &[
         license: None,
         signer: None,
     },
+    // Apart from `fsr`, which stays ready without it: only a Radeon RX 9000 can use it, for one experimental option (F1,
+    // `fsr_rr`). Its size is the one of AMD's own tree at this commit.
+    Package {
+        id: "fsr-rr",
+        title: "AMD FSR Ray Regeneration 1.2.1",
+        detail: "The file FSR Ray Regeneration needs on AMD Radeon RX 9000 cards (amd_fidelityfx_denoiser_dx12.dll, 9 MB download). Experimental; the option itself is in the game's F1 menu and off by default.",
+        folder: "fsr",
+        source: Source::Files {
+            base: "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/raw/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/signedbin",
+        },
+        members: &[Member::new(
+            "amd_fidelityfx_denoiser_dx12.dll",
+            "",
+            "4ca5182d5c8a855441e0c82673716e4776f9afcfadfdb4225d2fc6113b0f853c",
+        )
+        .sized(8_993_552)],
+        on_request: true,
+        license: None,
+        signer: Some("Advanced Micro Devices"),
+    },
     Package {
         id: "xess",
         title: "Intel XeSS Frame Generation 3.0.2",
@@ -1079,7 +1099,7 @@ mod tests {
 
     /// The packages installed only on request: Intel's XeSS (XeFG, and its upscaler), NVIDIA's DLSS 5 (Neural
     /// Rendering), its compatibility build and Reflex 2 Frame Warp.
-    const ON_REQUEST: [&str; 5] = ["xess", XESS_UPSCALER, "dlss-nr", "dlss-nr-compat", "dlss-latewarp"];
+    const ON_REQUEST: [&str; 6] = ["fsr-rr", "xess", XESS_UPSCALER, "dlss-nr", "dlss-nr-compat", "dlss-latewarp"];
 
     fn write_member(dir: &Path, name: &str, body: &[u8]) {
         fs::create_dir_all(dir).unwrap();
@@ -1449,9 +1469,9 @@ mod tests {
         assert_eq!(member.size, Some(266_424_944));
         // The pinned archive and DLL pass the usual limits.
         assert!(RTX_REMIX_SIZE > MAX_DOWNLOAD && DLSS_NR_SIZE > MAX_MEMBER);
-        // Only the packages of a lone DLL (NVIDIA's DLSS 5, Frame Warp and Ray Reconstruction, Intel's upscaler) need a
-        // signer.
-        for package in PACKAGES.iter().filter(|p| !matches!(p.id, "dlss-nr" | "dlss-latewarp" | "dlss-rr" | XESS_UPSCALER)) {
+        // Only the packages of a lone DLL (NVIDIA's DLSS 5, Frame Warp and Ray Reconstruction, Intel's upscaler, AMD's
+        // denoiser) need a signer.
+        for package in PACKAGES.iter().filter(|p| !matches!(p.id, "dlss-nr" | "dlss-latewarp" | "dlss-rr" | "fsr-rr" | XESS_UPSCALER)) {
             assert_eq!(package.signer, None, "{}", package.id);
         }
     }
@@ -1475,6 +1495,28 @@ mod tests {
         assert_eq!(member.sha256, "4cd075c1602458f731480db39c8c84965fb15c36e77c5ecc3304a6c199a893d2");
         assert_eq!(member.size, Some(931_952));
         assert!(warp.detail.contains("third-party") && warp.detail.contains("off by default"));
+    }
+
+    /// AMD's denoiser: out of the very commit FSR's files come from and beside them, one file, only when asked for; FSR
+    /// is whole without it.
+    #[test]
+    fn ray_regeneration_is_amds_pinned_dll_beside_fsr_which_does_not_need_it() {
+        let (rr, fsr) = (lookup("fsr-rr").unwrap(), lookup("fsr").unwrap());
+        assert_eq!((rr.folder, rr.on_request, fsr.on_request), (fsr.folder, true, false));
+        assert_eq!(rr.signer, Some("Advanced Micro Devices"));
+        let (Source::Files { base: a }, Source::Files { base: b }) = (&rr.source, &fsr.source) else { panic!("lone files") };
+        assert_eq!(a, b);
+        let [member] = rr.members else { panic!("one DLL") };
+        assert_eq!((member.name, member.size), ("amd_fidelityfx_denoiser_dx12.dll", Some(8_993_552)));
+        assert!(!fsr.members.iter().any(|other| other.name == member.name));
+        let temp = tempfile::tempdir().unwrap();
+        for member in fsr.members {
+            write_member(&temp.path().join("fsr"), member.name, b"x");
+        }
+        assert!(status(temp.path(), fsr).missing.is_empty());
+        let current = status(temp.path(), rr);
+        assert_eq!(current.missing, [member.name]);
+        assert!(!in_install_all(rr, &current));
     }
 
     /// Ray Reconstruction's DLL: NVIDIA's own, of the same build as `dlss` and beside its files (PLAY gives that folder

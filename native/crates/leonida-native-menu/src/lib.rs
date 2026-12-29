@@ -103,6 +103,10 @@ pub trait Engine: Send {
     fn screen(&self) -> Option<(u32, u32)>;
     /// Whether DLSS is what this card gets while no upscaler is chosen.
     fn has_dlss(&self) -> bool;
+    /// The card is a Radeon RX 9000.
+    fn is_rx_9000(&self) -> bool {
+        false
+    }
     /// This run has the settings of the smaller console.
     fn small_console(&self) -> bool;
     /// Whether the settings could be measured in the game now, but for the menu; if so, the frames a second it is held to.

@@ -163,6 +163,9 @@ pub fn prepare(library: ffx::Library) -> Result<String, String> {
             if ffx::versions(library, ffx::CREATE_UPSCALE).is_empty() {
                 return Err(format!("the FidelityFX runtime offers no upscaler on this device ({line})"));
             }
+            if library == ffx::Library::Amd {
+                crate::regeneration::prepare();
+            }
             Ok(line)
         })
         .clone()
@@ -194,6 +197,8 @@ struct Runtime {
     library: ffx::Library,
     /// One caller at a time (`crate::ffx::Api`).
     context: Mutex<Upscaler>,
+    /// AMD's denoiser ahead of it ([`crate::regeneration`]); none without it.
+    denoiser: Mutex<Option<crate::regeneration::Stage>>,
 }
 
 /// The runtime's handle, and whether a dispatch of the title's was missed
@@ -438,7 +443,7 @@ pub(crate) fn create(library: ffx::Library, title: &Described) -> (Context, u32)
     );
     *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = running;
     let upscaler = Upscaler { handle: context, gap: false };
-    (Context { runtime: Some(Arc::new(Runtime { library, context: Mutex::new(upscaler) })) }, ffx::OK)
+    (Context { runtime: Some(Arc::new(Runtime { library, context: Mutex::new(upscaler), denoiser: Mutex::new(None) })) }, ffx::OK)
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -566,6 +571,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     };
     let mut code = ffx::ERROR;
     let mut ran = false;
+    // With AMD's denoiser ([`crate::regeneration`]) the G-buffer is found by the number of the upscale it comes ahead
+    // of, as for ray reconstruction (`crate::dlss`).
+    let denoised = (runtime.library == ffx::Library::Amd && crate::regeneration::watching()).then(|| {
+        crate::list::notes::before_an_end();
+        crate::rr::begin_upscale()
+    });
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         // Time the dispatch as its own zone in the `LEONIDA_CARD_TIMES` sums.
@@ -625,6 +636,33 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     (None, None) => ffx::Resource::NONE,
                 };
             }
+            // With AMD's denoiser, the colour it cleaned in place of the title's.
+            let mut denoiser = runtime.denoiser.lock().unwrap_or_else(|e| e.into_inner());
+            let mut stage = crate::regeneration::Stage::of(&mut denoiser);
+            let mut cleaned_by_it = false;
+            if let (Some(stage), Some(upscale)) = (stage.as_deref_mut(), denoised) {
+                let colour = clamped.as_ref().or(prepared.host[0]);
+                let vectors = cleaned.vectors.as_ref().or(prepared.host[2]);
+                if let (Some(colour), Some(depth), Some(vectors)) = (colour, prepared.host[1], vectors) {
+                    let of_the_title = crate::regeneration::Dispatch {
+                        pictures: [colour, depth, vectors],
+                        render: title.render,
+                        planes: title.planes,
+                        fov: title.fov,
+                        jitter: title.jitter,
+                        vectors_scale: title.vectors_scale,
+                        pre_exposure: title.pre_exposure,
+                        reset: title.reset != 0,
+                        exposure: prepared.host[3].is_some(),
+                        flags: ctx_flags,
+                        upscale,
+                    };
+                    if let Some(picture) = stage.record(list, &of_the_title) {
+                        d.resources[0] = ffx::resource(&picture, ffx::STATE_COMPUTE_READ);
+                        cleaned_by_it = true;
+                    }
+                }
+            }
             d.pre_exposure = sound_pre_exposure(d.pre_exposure);
             crate::cardzones::own(list, card_name(runtime.library));
             let sharpness = crate::sharpen::strength();
@@ -642,6 +680,13 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 // host resources.
                 unsafe { (api.dispatch)(handle, &d.header) }
             }));
+            if let Some(stage) = stage {
+                match result {
+                    Some((ffx::OK, _)) if cleaned_by_it => crate::regeneration::cleaned(),
+                    Some((ffx::OK, _)) => {}
+                    _ => stage.skipped(),
+                }
+            }
         } else {
             runtime.missed();
             SKIPPED.fetch_add(1, Relaxed);
@@ -727,6 +772,7 @@ mod tests {
         std::mem::ManuallyDrop::new(Runtime {
             library: ffx::Library::Amd,
             context: Mutex::new(Upscaler { handle: std::ptr::null_mut(), gap: false }),
+            denoiser: Mutex::new(None),
         })
     }
 

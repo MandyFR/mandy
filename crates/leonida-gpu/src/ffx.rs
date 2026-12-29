@@ -483,14 +483,18 @@ const EFFECTS: [&str; 2] = [
     "amd_fidelityfx_framegeneration_dx12.dll",
 ];
 
-/// The effect libraries ([`EFFECTS`]) that sit in the folder of the loader at
+/// The one more that a Radeon RX 9000 has a use for ([`crate::regeneration`]): on no other card is it loaded.
+const DENOISER: &str = "amd_fidelityfx_denoiser_dx12.dll";
+
+/// The effect libraries ([`EFFECTS`], and [`DENOISER`] on an RX 9000) that sit in the folder of the loader at
 /// `loader`.
-fn effects_beside(loader: &str) -> Vec<std::path::PathBuf> {
+fn effects_beside(loader: &str, rx_9000: bool) -> Vec<std::path::PathBuf> {
     let Some(folder) = std::path::Path::new(loader).parent() else {
         return Vec::new();
     };
     EFFECTS
         .iter()
+        .chain(rx_9000.then_some(&DENOISER))
         .map(|name| folder.join(name))
         .filter(|path| path.is_file())
         .collect()
@@ -504,7 +508,8 @@ fn load_effects_beside(loader: &str) {
     use windows_sys::Win32::System::LibraryLoader::{
         LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
     };
-    for path in effects_beside(loader) {
+    let rx_9000 = crate::radeon::on_windows().is_some_and(|card| card.is_rx_9000());
+    for path in effects_beside(loader, rx_9000) {
         let w = wide(&path.display().to_string());
         // SAFETY: a terminated path; the module stays loaded for the run.
         let module = unsafe {
@@ -614,7 +619,7 @@ mod attempts_tests {
 
 #[cfg(test)]
 mod effects_tests {
-    use super::{EFFECTS, effects_beside};
+    use super::{DENOISER, EFFECTS, effects_beside};
 
     /// The effect libraries are taken from the loader's folder, and only the
     /// ones that are there.
@@ -623,9 +628,12 @@ mod effects_tests {
         let folder = std::env::temp_dir().join(format!("leonida-ffx-effects-{}", std::process::id()));
         std::fs::create_dir_all(&folder).expect("the folder");
         std::fs::write(folder.join(EFFECTS[1]), b"").expect("an effect library");
+        std::fs::write(folder.join(DENOISER), b"").expect("the denoiser");
         let loader = folder.join("amd_fidelityfx_loader_dx12.dll");
-        let found = effects_beside(&loader.display().to_string());
+        let found = effects_beside(&loader.display().to_string(), false);
+        let on_an_rx_9000 = effects_beside(&loader.display().to_string(), true);
         std::fs::remove_dir_all(&folder).expect("the folder removed");
         assert_eq!(found, [folder.join(EFFECTS[1])]);
+        assert_eq!(on_an_rx_9000, [folder.join(EFFECTS[1]), folder.join(DENOISER)]);
     }
 }
