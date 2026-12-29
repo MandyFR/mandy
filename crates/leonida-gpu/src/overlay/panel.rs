@@ -64,11 +64,19 @@ impl Times {
 }
 
 /// The longest frame of each of the last sixty seconds, in ms.
-#[derive(Default)]
 struct Minute {
     /// The second of the last frame, and each second's longest at its place.
     second: u64,
     ms: [f32; 60],
+}
+
+impl Default for Minute {
+    fn default() -> Self {
+        Minute {
+            second: Default::default(),
+            ms: [0.0; 60],
+        }
+    }
 }
 
 impl Minute {

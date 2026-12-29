@@ -715,6 +715,14 @@ impl Part {
     }
 }
 
+/// What both engines call the picture preset of the PS5 Pro ([`PanelData::preset`]).
+const PS5_PRO: &str = "PS5 Pro";
+
+/// The console as the title says it. The PS5 Pro's picture is one of the Series X: both are named.
+fn console(preset: &str) -> String {
+    if preset == PS5_PRO { format!("Series X \u{b7} {PS5_PRO}") } else { preset.to_owned() }
+}
+
 /// What the panel says of `data` on a picture `height` lines high.
 fn parts(data: &PanelData, height: u32, say: Say) -> Vec<Part> {
     let whole = height >= panel::WHOLE_FROM;
@@ -729,7 +737,7 @@ fn parts(data: &PanelData, height: u32, say: Say) -> Vec<Part> {
     let wrong = |name: &str, value: String| line(name, None, value, ink::WARN, String::new());
     let per = data.per.max(1);
     let mut out = vec![
-        Part::Title { engine: format!("{} {}", say(data.engine), env!("CARGO_PKG_VERSION")), console: data.preset.to_owned() },
+        Part::Title { engine: format!("{} {}", say(data.engine), env!("CARGO_PKG_VERSION")), console: console(data.preset) },
         Part::Head {
             shown: format!("{:.0}", data.fps * f64::from(per)),
             rendered: (per > 1).then(|| say_with(say, "f3.rendered", &format!("{:.0}", data.fps))),
@@ -1409,6 +1417,11 @@ mod tests {
             let end = corner((height * 16 / 9, height)).1 + panel_height(&parts(&most, height, keys), scale(height));
             assert!(end < height as f32 * 0.5, "{height} lines: ends at {end}");
         }
+    }
+
+    #[test]
+    fn the_title_names_the_console_and_the_ps5_pros_picture() {
+        assert_eq!(["Series S", "Series X", PS5_PRO].map(console), ["Series S", "Series X", "Series X \u{b7} PS5 Pro"]);
     }
 
     /// Every word of every language, with the widest figures: nothing is cut nor meets its neighbour, and every letter

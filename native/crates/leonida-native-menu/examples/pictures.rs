@@ -145,7 +145,7 @@ fn main() {
         longest: Some(76.4),
         pipelines: Some(3_916),
         ram: Some(Ram { game: 13_700, free: 9_500, total: 32_400 }),
-        preset: "Series X",
+        preset: "PS5 Pro",
         render: Some([1706, 960]),
         output: [2560, 1440],
         making: making(),
