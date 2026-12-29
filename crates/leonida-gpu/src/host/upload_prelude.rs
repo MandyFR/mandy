@@ -1,11 +1,16 @@
 //! Uploads ahead of a submission's lists in its own `ExecuteCommandLists` call, on the graphics queue, in place of lists on
-//! the copy queue (`LEONIDA_PRELUDE_UPLOADS`; on with an NVIDIA card).
+//! the copy queue (`LEONIDA_PRELUDE_UPLOADS`; off unless asked for).
 //!
 //! On NVIDIA the copy queue and the graphics queue share one hardware queue. A copy list then runs behind the graphics work
 //! already queued, not beside it, and the submission behind the copies stands at its wait for them: 0.25 ms after the list
 //! ahead of it had ended against 0.09 ms with no wait, eight or nine times a frame in the city (measured by the port this
 //! comes from, on an RTX 4080 SUPER). Recorded here, the same copies run first in the call the submission makes anyway, and
 //! nothing waits.
+//!
+//! Why it is off: where the card limits the frame rate, the copies take its time on the graphics queue. On an RTX 5070 Ti
+//! whose memory is not written in place a frame took 1.24 ms longer (22.30 against 21.06, give or take 0.13, over a drive at
+//! 220 km/h in 4K), on an RTX 5090 that waited for the processor nothing changed, and with memory written in place no card
+//! gained anything.
 //!
 //! What holds as on the copy queue:
 //! - The copies are the runs of [`copy_runs`], in their order: no copy of a run writes a byte another one of it writes, and a
@@ -34,29 +39,25 @@
 
 use super::*;
 use crate::turns::{Said, Switch};
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicU64;
 
 /// A send of this much or more keeps the copy queue: a loading screen's or a teleport's, not a frame of play's, and too long
 /// a stretch of copies for the front of a submission's own call.
 const BULK_BYTES: u64 = 32 << 20;
 
-/// Whether the card is NVIDIA's: where the uploads lead unless the switch says otherwise.
-static NVIDIA: AtomicBool = AtomicBool::new(false);
-static LEAD: Switch = Switch::on_where("LEONIDA_PRELUDE_UPLOADS", &NVIDIA);
+/// Whether they lead: only when asked for (see above).
+static LEAD: Switch = Switch::off_by_default("LEONIDA_PRELUDE_UPLOADS");
 
 /// Whether the uploads of the submission that begins go ahead of its lists. Asked once per submission, so that
 /// `LEONIDA_TURNS` can turn it between two.
 fn asked() -> bool {
     static KNOWN: std::sync::Once = std::sync::Once::new();
     KNOWN.call_once(|| {
-        let nvidia = leonida_shader::emit::host_nvidia();
-        NVIDIA.store(nvidia, Ordering::Relaxed);
         let how = match LEAD.said() {
             Said::ByTurns => "on and off by turns",
             Said::Asked(true) => "on, as asked",
             Said::Asked(false) => "off, as asked",
-            Said::Usual(true) => "on, as with every NVIDIA card",
-            Said::Usual(false) => "off, as with every card but NVIDIA's",
+            Said::Usual(_) => "off, as it is unless asked for",
         };
         tracing::info!("host: uploads ahead of the lists in the submissions' own calls: {how} (LEONIDA_PRELUDE_UPLOADS)");
     });
