@@ -935,6 +935,8 @@
         "status.streets_the_hosts": "Sem uso agora: as ruas aqui são as do anfitrião.",
         "setting.neural_auto_mask.about": "O DLSS 5 distingue sozinho as pessoas e o que está na frente do resto.",
         "setting.neural_auto_mask.label": "DLSS 5: máscara automática",
+        "setting.neural_force.about": "O DLSS 5 continua ligado quando falta memória na placa, em vez de pausar sozinho. O jogo pode então travar ou ficar bem mais lento.",
+        "setting.neural_force.label": "DLSS 5: forçar",
         "setting.neural_intensity.about": "Quanto do retoque do DLSS 5 chega à imagem.",
         "setting.neural_intensity.label": "DLSS 5: intensidade geral",
         "setting.neural_keep_lights.about": "Lâmpadas, letreiros e reflexos mantêm pelo menos 95% do seu brilho e a sua cor.",

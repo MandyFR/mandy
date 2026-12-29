@@ -938,6 +938,8 @@
         "status.streets_the_hosts": "目前未使用：這裡的街道是房主的。",
         "setting.neural_auto_mask.about": "DLSS 5 自行區分人物、前景與其他部分。",
         "setting.neural_auto_mask.label": "DLSS 5：自動遮罩",
+        "setting.neural_force.about": "顯示記憶體不足時，DLSS 5 保持開啟，而不會自動暫停。遊戲可能會卡頓或明顯變慢。",
+        "setting.neural_force.label": "DLSS 5：強制開啟",
         "setting.neural_intensity.about": "DLSS 5 的修飾有多少呈現在畫面上。",
         "setting.neural_intensity.label": "DLSS 5：整體強度",
         "setting.neural_keep_lights.about": "燈具、招牌和高光至少保留 95% 的亮度及其顏色。",
