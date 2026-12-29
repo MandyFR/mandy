@@ -68,6 +68,15 @@ const TRANSLATED: [u64; 23] = [
     0xf607_780a_a8e5_02d0, // rays
 ];
 
+/// Programs of which the pack `amd-64-later` (the RX 9000 cards, Radeons nobody knows here, and under Wine the RX 7000 ones) takes the plain translation
+/// as well, as their siblings have it.
+///
+/// The fog's tiles of class 4, one of 32 programs of one source: ours has every thread of a group put the same 247 values into the group's
+/// memory and opens its views by what it reads back from there, which none of the others does. On an RX 9070 XT the fog in the rain has blue points,
+/// one place in each group of 8 x 4. (Not known to be the cause: no card here shows them.
+/// `LEONIDA_NATIVE_SHADER_FOG_TRANSLATED=0` has ours again.)
+pub(crate) const TRANSLATED_LATER: [u64; 1] = [0x7c14_19b5_888b_6d38];
+
 fn name(stage: HwStage) -> &'static str {
     match stage {
         HwStage::Vs => "vertex",
@@ -85,7 +94,12 @@ pub(crate) fn of(hash: u64, stage: HwStage) -> Option<&'static Ours> {
 
 /// Whether one of ours stands for program `hash` in this card's pack.
 pub(crate) fn has(hash: u64) -> bool {
-    OURS.iter().any(|o| o.hash == hash) && !(emit::lean() && TRANSLATED.contains(&hash))
+    has_for(hash, emit::lean(), emit::fog_translated())
+}
+
+/// [`has`] for a card of NVIDIA's (`lean`), one with that program of the fog translated (`later`, [`emit::fog_translated`]), or any other.
+pub(crate) fn has_for(hash: u64, lean: bool, later: bool) -> bool {
+    OURS.iter().any(|o| o.hash == hash) && !(lean && TRANSLATED.contains(&hash)) && !(later && TRANSLATED_LATER.contains(&hash))
 }
 
 /// Whether a compiled program asks for a card that traces rays out of it.
