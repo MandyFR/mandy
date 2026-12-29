@@ -157,12 +157,22 @@ fn position(text: &str) -> Option<Position> {
 static SHELF: Mutex<Option<Shelf>> = Mutex::new(None);
 static FILE: OnceLock<PathBuf> = OnceLock::new();
 
-/// The runtime says where it is kept, once, before the menu starts; what is there is read.
-pub fn open(file: &Path) {
-    if FILE.set(file.to_owned()).is_ok()
-        && let Ok(text) = std::fs::read_to_string(file)
-    {
-        *SHELF.lock().unwrap_or_else(|e| e.into_inner()) = Some(Shelf::parse(&text));
+/// The runtime says where it is kept, once, before the menu starts; what is there is read. A file there that does
+/// not read is said, and never written over: what changes is then kept for this run only.
+pub fn open(file: &Path) -> Result<(), String> {
+    let shelf = load(file).map_err(|e| format!("{} was not read ({e}).", file.display()))?;
+    if FILE.set(file.to_owned()).is_ok() {
+        *SHELF.lock().unwrap_or_else(|e| e.into_inner()) = Some(shelf);
+    }
+    Ok(())
+}
+
+/// What `file` holds, nothing without one.
+fn load(file: &Path) -> std::io::Result<Shelf> {
+    match std::fs::read_to_string(file) {
+        Ok(text) => Ok(Shelf::parse(&text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Shelf::default()),
+        Err(e) => Err(e),
     }
 }
 
@@ -290,6 +300,17 @@ pub fn lasting(text: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_missing_file_reads_as_empty() {
+        let file = std::env::temp_dir().join(format!("leonida-shelf-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        assert!(load(&file).is_ok_and(|s| s == Shelf::default()));
+        // A file saved in another encoding by hand.
+        std::fs::write(&file, b"position 1 2 3 caf\xe9\n").unwrap();
+        assert!(load(&file).is_err());
+        let _ = std::fs::remove_file(&file);
+    }
 
     #[test]
     fn the_file_reads_as_written_and_bad_lines_are_left_out() {
