@@ -95,7 +95,7 @@ Several ports of the game keep their keys in a file named `bindings.ini`. `F1` �
   | Fire | `Space`, `Num0` |
   | Landing gear | `G` |
 
-  **To take off in a plane:** hold the left mouse button until the plane is fast, then hold `S` as well to pull the nose up. The letters are places, as everywhere in these layouts: on an AZERTY keyboard `W` is `Z`, `A` is `Q` and `Q` is `A`, so nose down is `Z`, roll is `Q` / `D` and the rudder is `A` / `E`; `S`, `E`, `D` and `G` are the same. The keys that shoot and aim on foot (`X` and `Z`; `X` and `W` on AZERTY) are throttle and brake too, for a trackpad or with the phone up, where the clicks are the phone's. Turn NumLock on to use the numpad.
+  **To take off in a plane:** hold the left mouse button until the plane is fast, then hold `S` as well to pull the nose up. The letters are places, as everywhere in these layouts: on an AZERTY keyboard `W` is `Z`, `A` is `Q` and `Q` is `A`, so nose down is `Z`, roll is `Q` / `D` and the rudder is `A` / `E`; `S`, `E`, `D` and `G` are the same. The keys that shoot and aim on foot (`X` and `Z`; `X` and `W` on AZERTY) are throttle and brake too, for a trackpad. With the phone up you fly on, and the clicks are still throttle and brake: choose there with the arrow keys and `Enter`. Turn NumLock on to use the numpad.
 
   **In the Native engine this is new:** `W` and `S` were throttle and brake in the pilot's seat there, as in a car, and only the numpad moved the nose. Now `W` and `S` move the nose, and the left mouse button accelerates. In cars and boats nothing changed. To have the old keys back, set these four rows in `F1` → Keys → Aircraft; all four, for a key you give to one row stays in another that has it:
 

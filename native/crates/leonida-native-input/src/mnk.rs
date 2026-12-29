@@ -214,7 +214,7 @@ pub(crate) fn mouse_button_held(vk: u8) -> bool {
     is_mouse_button(vk)
         && crate::mouselook::ui_mode() == UiMode::None
         && ignored_buttons() & (1 << vk) == 0
-        && !phones(crate::mouselook::phone(), vk)
+        && !phones(crate::mouselook::phone(), Keys::default(), vk)
         && keys::held().has(vk)
 }
 
@@ -471,7 +471,7 @@ pub(crate) fn native_action_settings() -> Option<NativeActionSettings> {
 /// same pilot overrides there so G cannot toggle gear and QuickThrow together.
 pub(crate) fn pilot_native_actions(cfg: NativeActionSettings, held: impl Fn(u8) -> bool) -> NativeActionSettings {
     let Some(b) = load_bindings() else { return cfg };
-    let cfg = if force_on_foot_mode() { cfg } else { but_what_flies(cfg) };
+    let cfg = but_what_flies(cfg, that_fly_in(Seat::AircraftPilot));
     let manual = manual_stick_held(&b, user_unlocked(), &held);
     let seat = control_seat(
         Seat::AircraftPilot, crate::vehicle::keyboard_driving(), force_on_foot_mode() || manual,
@@ -481,8 +481,8 @@ pub(crate) fn pilot_native_actions(cfg: NativeActionSettings, held: impl Fn(u8) 
 }
 
 /// The same for the keys that fly by a line of `controls.ini`.
-fn but_what_flies(cfg: NativeActionSettings) -> NativeActionSettings {
-    FlightControls { consumed: crate::actions::that_fly().iter().collect(), ..Default::default() }.native(cfg)
+fn but_what_flies(cfg: NativeActionSettings, flies: Keys) -> NativeActionSettings {
+    FlightControls { consumed: flies.iter().collect(), ..Default::default() }.native(cfg)
 }
 
 fn flag(input: &str) -> Option<bool> {
@@ -2569,12 +2569,22 @@ fn slowed_on_map(pad: &mut PadState, ui: UiMode, times: f32) {
 }
 
 /// Whether the phone has this button of the mouse, or a turn of its wheel, for itself.
-fn phones(phone: Phone, vk: u8) -> bool {
-    match vk {
+fn phones(phone: Phone, flies: Keys, vk: u8) -> bool {
+    !flies.has(vk) && match vk {
         1 => phone == Phone::Up,
         2 | WHEEL_UP | WHEEL_DOWN => phone != Phone::Away,
         _ => false,
     }
+}
+
+/// The buttons of the mouse that are down as the phone comes or goes, and do nothing until they are let go.
+fn left_over(physical: u32, flies: Keys) -> u32 {
+    (0..32).filter(|&vk| flies.has(vk)).fold(physical, |left, vk| left & !(1 << vk))
+}
+
+/// The keys that fly in this seat, by the lines of `controls.ini`.
+fn that_fly_in(seat: Seat) -> Keys {
+    if seat == Seat::AircraftPilot && !force_on_foot_mode() { crate::actions::that_fly() } else { Keys::default() }
 }
 
 /// The keys that select on it.
@@ -2667,10 +2677,14 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
         keys::forget(keys::MOUSE);
         keys = keys.without(keys::MOUSE);
     }
-    // The phone comes, goes or becomes its camera: a button still held was for what was there before.
+    let in_world = ui == UiMode::None && crate::mouselook::menu_or_paused().is_none();
+    let actual_seat = if in_world { crate::vehicle::seat() } else { Seat::None };
+    // The phone comes, goes or becomes its camera: a button still held was for what was there before. (But one that flies, which the phone never has: as in
+    // the usual engine the left click stays a pilot's throttle.)
     let phone = if ui == UiMode::None { crate::mouselook::phone() } else { Phone::Away };
+    let flies = that_fly_in(actual_seat);
     if PHONE_WAS.swap(phone as u8, Relaxed) != phone as u8 {
-        SWALLOWED.fetch_or(physical, Relaxed);
+        SWALLOWED.fetch_or(left_over(physical, flies), Relaxed);
         *wheel() = Wheel::default();
         crate::native_actions::clear_wheel();
         tracing::debug!(?phone, "input: the phone");
@@ -2699,9 +2713,9 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     let unlocked = USER_UNLOCKED.load(Relaxed) || free;
     let held = |vk: u8| !(free && (is_mouse_button(vk) || matches!(vk, WHEEL_UP | WHEEL_DOWN))) && held(vk);
     // The phone's screens read the pad: what the mouse does there is told apart first, and no other row sees it.
-    let phone_pad = if unlocked { PadState::default() } else { on_phone(phone, held) };
+    let phone_pad = if unlocked { PadState::default() } else { on_phone(phone, |vk| !flies.has(vk) && held(vk)) };
     let phone_up = phone != Phone::Away;
-    let held = |vk: u8| !phones(phone, vk) && held(vk);
+    let held = |vk: u8| !phones(phone, flies, vk) && held(vk);
     let [drags_left, drags_right] = if ui == UiMode::None && !unlocked { crate::actions::drags(held) } else { [false; 2] };
     let rs_mouse_held = ui == UiMode::None && (drags_left || drags_right || manual_stick_held(b, unlocked, held));
 
@@ -2710,14 +2724,12 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     // holding `RightStickMouse` (`Alt`), or during a locked-camera minigame
     // (hotwiring / lockpicking / fishing), the mouse drives a positional 360°
     // virtual right stick that holds its exact angle steady when you stop moving.
-    let in_world = ui == UiMode::None && crate::mouselook::menu_or_paused().is_none();
     let native_eligible = crate::mouselook::installed() && in_world && !unlocked;
     crate::mouselook::set_captured(hwnd, native_eligible);
     let radial_wheel = crate::mouselook::radial_wheel_active();
     let rs_mouse = native_eligible && rs_mouse_held;
     crate::mouselook::set_right_stick_override(rs_mouse);
     let true_cinematic = crate::vehicle::is_true_cinematic_camera_active();
-    let actual_seat = if in_world { crate::vehicle::seat() } else { Seat::None };
     let context = crate::native_actions::right_stick_context(|| actual_seat);
     let radio = in_world && !unlocked && !phone_up && context == StickContext::Radio;
     let radio_buttons = if radio { on_radio(held) } else { 0 };
@@ -3195,9 +3207,9 @@ mod tests {
         assert_eq!(all.map(|vk| does(Phone::Camera, vk)), [(0, true), (B, false), (0, false), (UP, false), (DOWN, false)]);
         assert_eq!(all.map(|vk| does(Phone::Away, vk)), [(0, false); 5]);
         // What it takes no row sees; the shutter's button keeps its row.
-        assert_eq!(all.map(|vk| phones(Phone::Up, vk)), [true, true, false, true, true]);
-        assert_eq!(all.map(|vk| phones(Phone::Camera, vk)), [false, true, false, true, true]);
-        assert_eq!(all.map(|vk| phones(Phone::Away, vk)), [false; 5]);
+        assert_eq!(all.map(|vk| phones(Phone::Up, Keys::default(), vk)), [true, true, false, true, true]);
+        assert_eq!(all.map(|vk| phones(Phone::Camera, Keys::default(), vk)), [false, true, false, true, true]);
+        assert_eq!(all.map(|vk| phones(Phone::Away, Keys::default(), vk)), [false; 5]);
     }
 
     #[test]
@@ -4981,14 +4993,15 @@ mod tests {
     fn played(b: &Bindings, vks: &[u8], seat: Seat, wheel: bool, phone: bool) -> PadState {
         let all = ks(vks);
         let there = if phone { Phone::Up } else { Phone::Away };
-        let held = |vk: u8| !phones(there, vk) && key_held(all, vk);
+        let flies = that_fly_in(seat);
+        let held = |vk: u8| !phones(there, flies, vk) && key_held(all, vk);
         let took = crate::actions::poll(held, &b.focus, &b.axes[1], seat, true, wheel, phone.then(|| selecting(b)).as_deref());
         let keys = all.without(took.claimed);
         let held = |vk: u8| !took.claimed.has(vk) && held(vk);
         let seat = control_seat(seat, b.vehicle.keyboard_driving, force_on_foot_mode(), StickContext::Idle);
         let of = GameplayControls { phone, ..GameplayControls::default() };
         let mut pad = took.over(eval_pad(b, held, keys, seat, false, wheel || phone, UiMode::None, PadState::default(), 0, [0.0; 2], of));
-        pad.buttons |= on_phone(there, |vk| key_held(all, vk)).buttons;
+        pad.buttons |= on_phone(there, |vk| !flies.has(vk) && key_held(all, vk)).buttons;
         pad
     }
 
@@ -5087,7 +5100,7 @@ mod tests {
         }
         let b = following("profile = custom|move_up = W|flight_gear = G|flight_yaw_left = Q|flight_yaw_right = LCtrl|flight_fire = WheelUp");
         assert_eq!((b.native_actions.quick_throw, b.native_actions.dive), (b'G', 0x11));
-        let of = b.flight.native(but_what_flies(b.native_actions));
+        let of = b.flight.native(but_what_flies(b.native_actions, that_fly_in(Seat::AircraftPilot)));
         assert_eq!((of.quick_throw, of.dive, of.headlights), (0, 0xA3, b.native_actions.headlights));
         assert_eq!((of.reserve_wheel_up, of.reserve_wheel_down), (true, false));
     }
@@ -5141,8 +5154,9 @@ mod tests {
         assert_eq!(does(throttle, ["W", "W+S", "S", "Mouse1", "Num8", "0x6B"]), ["RT", "RT+Lv", "Lv", "RT", "L^", "-"]);
     }
 
-    /// A pilot who looks at the phone goes on flying: E is still the rudder and not the way out, W still the nose. What the mouse does there is the phone's,
-    /// and Space selects. On a wheel (the radio's menu) the keys of the rudder and the gear are its buttons.
+    /// A pilot who looks at the phone goes on flying: E is still the rudder and not the way out, W still the nose, and the clicks are the throttle, a new one
+    /// too: in the usual engine they press nothing on the phone. Space selects. On a wheel (the radio's menu) the keys of the rudder and the gear are its
+    /// buttons.
     #[test]
     fn a_pilot_flies_on_with_the_phone_and_under_a_wheel() {
         if !crate::alone("leonida_native_input::mnk::tests::a_pilot_flies_on_with_the_phone_and_under_a_wheel", &[]) {
@@ -5151,11 +5165,22 @@ mod tests {
         let b = following(CLASSIC);
         const KEYS: [&str; 12] = ["W", "S", "A", "D", "Q", "E", "G", "Num8", "0x6B", "Mouse1", "Mouse2", "Space"];
         let does = |wheel, phone| KEYS.map(|keys| in_words(played(&b, &named(keys), Seat::AircraftPilot, wheel, phone)));
-        assert_eq!(does(false, true), ["L^", "Lv", "L<", "L>", "X", "B", "L3", "L^", "RT", "A", "B", "A"]);
+        assert_eq!(does(false, true), ["L^", "Lv", "L<", "L>", "X", "B", "L3", "L^", "RT", "RT", "LT", "A"]);
         assert_eq!(does(true, false), ["L^", "Lv", "L<", "L>", "RB", "Y", "-", "-", "RT", "RT", "LT", "RB"]);
         // Where Space selects nothing it fires on, with the phone too.
         let modern = following(&CLASSIC.replace("sprint = Space", "sprint = Shift").replace("jump = B", "jump = Space"));
         assert_eq!(["Space", "Enter"].map(|keys| in_words(played(&modern, &named(keys), Seat::AircraftPilot, false, true))), ["RB", "A"]);
+        // A click that does not fly is the phone's, as in every other seat.
+        let gas_on_w = following(&CLASSIC.replace("flight_throttle_up = Mouse1, 0x6B", "flight_throttle_up = W"));
+        let on_the_phone = |b: &Bindings, seat| ["Mouse1", "Mouse2"].map(|keys| in_words(played(b, &named(keys), seat, false, true)));
+        assert_eq!(on_the_phone(&gas_on_w, Seat::AircraftPilot), ["A", "LT"]);
+        for seat in [Seat::None, Seat::Passenger, Seat::Driver] {
+            assert_eq!(on_the_phone(&gas_on_w, seat), ["A", "B"], "{seat:?}");
+        }
+        // One that is down as the phone comes or goes was for what was there before, but the throttle stays the throttle.
+        let down = 1 << 1 | 1 << 2 | 1 << 4;
+        assert_eq!(left_over(down, Keys::default()), down);
+        assert_eq!(left_over(down, crate::actions::that_fly()), 1 << 1 | 1 << 4, "the brake flies, the left click does not");
         // In on-foot mode (F5) they all do what they do on foot, as in the usual engine.
         let b = following(CLASSIC);
         FORCE_ON_FOOT_MODE.store(true, Relaxed);
