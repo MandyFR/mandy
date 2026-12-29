@@ -1,9 +1,10 @@
-//! What of the memory Windows counts as this process' beside the card is ours, by kind (`docs/PC_RENDER.md`, "What lies beside the card").
+//! What of the memory Windows counts as this process', on the card and beside it, is ours, by kind (`docs/PC_RENDER.md`, "What lies beside the card, and on it").
 //!
-//! Windows says how many bytes of the PC's memory this process has for the card, and not what they are. What we make there is counted where it is made:
+//! Windows says how many bytes this process has on the card, and how many of the PC's for it, and not what they are. What we make is counted where it is made:
 //! a small object of ours hangs on the one of Direct3D's ([`counted`]), which lets go of it when it goes itself, on whatever thread that is. So nobody
 //! has to say when something goes, and the sum is right as long as every place that makes something names it (a test looks for those that do not). What
-//! is left of Windows' number is not ours: the driver's, or a library's (DLSS, FSR, XeSS and Streamline make memory with the same device).
+//! is left of Windows' number is the driver's, or a library's (DLSS, FSR, XeSS and Streamline make memory with the same device); and beside the card perhaps what
+//! was made for the card and did not get there.
 //!
 //! What a driver takes for itself goes by what it is asked to keep. So command allocators, lists, pipelines and descriptor heaps are counted too, as
 //! numbers: nobody but the driver knows their bytes.
@@ -38,6 +39,21 @@ pub(crate) enum Kind {
     Copies,
     /// What the card writes for the processor.
     ReadBack,
+    /// From here on made for the card: heaps for buffers, and the frames' data there.
+    Heaps,
+    Frames,
+    /// Heaps of the files' textures.
+    Files,
+    /// Textures the engine makes, most of them to draw into.
+    Drawn,
+    /// Structures for rays, and what their builds and our light work in.
+    Rays,
+    /// Tables of ours that the processor writes in place.
+    Tables,
+    /// What our own programs read and write, for generated pictures too.
+    Programs,
+    /// The window's buffers.
+    Window,
     /// From here on without bytes of their own.
     Allocators,
     Lists,
@@ -62,6 +78,18 @@ const BESIDE: [(Kind, &str); 10] = [
     (Kind::Snapshots, "snapshots of textures that left the card"),
     (Kind::Copies, "what is on its way to the card by copies"),
     (Kind::ReadBack, "what the card writes for the processor to read"),
+];
+
+/// Those made for the card.
+const FOR_THE_CARD: [(Kind, &str); 8] = [
+    (Kind::Heaps, "heaps for buffers"),
+    (Kind::Frames, "the frames' data"),
+    (Kind::Files, "heaps for the textures of the game's files"),
+    (Kind::Drawn, "textures the engine makes itself"),
+    (Kind::Rays, "structures for rays and what their builds work in"),
+    (Kind::Tables, "tables of views and constants"),
+    (Kind::Programs, "what our own programs read and write"),
+    (Kind::Window, "the window's pictures"),
 ];
 
 /// What hangs on an object that is counted, by [`TAG`]. An object has one: the next takes its place.
@@ -130,9 +158,15 @@ impl Books {
         }
     }
 
-    /// The bytes of all that lies beside the card.
-    fn beside(&self) -> u64 {
-        BESIDE.iter().map(|&(kind, _)| self.of(kind)[1]).sum()
+    /// The bytes of all of these.
+    fn bytes(&self, kinds: &[(Kind, &str)]) -> u64 {
+        kinds.iter().map(|&(kind, _)| self.of(kind)[1]).sum()
+    }
+
+    /// These in words, but for those there are none of; `more` is said behind a kind.
+    fn named(&self, kinds: &[(Kind, &str)], more: impl Fn(Kind) -> String) -> Vec<String> {
+        let there = kinds.iter().map(|&(kind, name)| (kind, name, self.of(kind))).filter(|(_, _, [n, ..])| *n != 0);
+        there.map(|(kind, name, [n, bytes, _])| format!("{name} {} MiB ({n}){}", mib(bytes), more(kind))).collect()
     }
 
     /// How many of a kind there are, their bytes, and the descriptors in them.
@@ -152,18 +186,40 @@ fn books() -> &'static Books {
 /// A buffer in a heap of its own takes whole pages of these.
 const PAGE: u64 = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64;
 
-/// `object` is one of these until it goes, with so many bytes beside the card. Once more: it is that instead.
+fn mib(bytes: u64) -> u64 {
+    bytes >> 20
+}
+
+/// `object` is one of these until it goes, with so many bytes. Once more: it is that instead.
 pub(crate) fn counted(kind: Kind, object: &impl Interface, bytes: u64) {
     books().counted(kind, object, bytes.next_multiple_of(PAGE), 0);
 }
 
-/// A buffer in a heap of its own, of one of Direct3D's kinds: those on the card do not count.
+/// `object` is put out of the card's reach (`Evict`): Windows does not count it, and nor do we until somebody calls it something again.
+pub(crate) fn away(object: &impl Interface) {
+    // SAFETY: a live object; what hung on it goes.
+    let _ = object.cast::<ID3D12Object>().and_then(|object| unsafe { object.SetPrivateDataInterface(&TAG, None::<&IUnknown>) });
+}
+
+/// A buffer in a heap of its own, of one of Direct3D's kinds.
 pub(crate) fn buffer(kind: D3D12_HEAP_TYPE, buffer: &ID3D12Resource, bytes: u64) {
     match kind {
         D3D12_HEAP_TYPE_UPLOAD => counted(Kind::Copies, buffer, bytes),
         D3D12_HEAP_TYPE_READBACK => counted(Kind::ReadBack, buffer, bytes),
-        _ => {}
+        _ => counted(Kind::Programs, buffer, bytes),
     }
+}
+
+/// A texture in a heap of its own on the card, or a buffer of the window's, with what it takes there.
+pub(crate) fn texture(kind: Kind, texture: &ID3D12Resource) {
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: plain questions; the description lives for the call.
+    let bytes = unsafe {
+        let _ = texture.GetDevice(&mut device);
+        device.map(|device| device.GetResourceAllocationInfo(0, &[texture.GetDesc()]).SizeInBytes)
+    };
+    // (For a description it does not take it says all ones.)
+    counted(kind, texture, bytes.filter(|&bytes| bytes != u64::MAX).unwrap_or(0));
 }
 
 /// A list and the memory for what is recorded into it.
@@ -193,26 +249,49 @@ fn rest(windows: u64, ours: u64) -> Option<u64> {
     windows.checked_sub(ours)
 }
 
-/// The line for the log, with what Windows says. Kinds there are none of are not named.
-fn said(windows: Option<u64>, books: &Books) -> String {
-    let mib = |bytes: u64| bytes >> 20;
-    let ours = books.beside();
+/// What is not counted here, in the log.
+const THE_REST: &str = "The rest (the driver's, a library's or unknown)";
+
+/// What Windows says.
+#[derive(Clone, Copy, Default)]
+struct Told {
+    /// Bytes on the card, how many the game may have there (by Windows, or less by the player), and bytes beside it.
+    memory: Option<[u64; 3]>,
+    /// Bytes that count as on the card and lie outside: Windows moved them out ([`super::strayed`]).
+    moved: u64,
+    /// The card has no memory but the PC's: all of it counts as on the card.
+    shares: bool,
+    /// What nobody has of the heaps for buffers on the card, and of those for the textures of the game's files.
+    free_for_buffers: u64,
+    free_for_textures: u64,
+}
+
+/// The line for the log of what lies beside the card. Kinds there are none of are not named.
+fn said(told: Told, books: &Books) -> String {
+    let ours = books.bytes(&BESIDE);
     let mut line = String::from("beside the card: ");
-    let _ = match windows {
-        Some(windows) => write!(line, "{} MiB as Windows counts", mib(windows)),
+    let _ = match told.memory {
+        Some([_, _, beside]) => write!(line, "{} MiB as Windows counts", mib(beside)),
         None => write!(line, "Windows does not say how much"),
     };
-    let kinds: Vec<String> = BESIDE.iter().map(|&(kind, name)| (name, books.of(kind))).filter(|(_, [n, ..])| *n != 0).map(|(name, [n, bytes, _])| format!("{name} {} MiB ({n})", mib(bytes))).collect();
+    let kinds = books.named(&BESIDE, |_| String::new());
     let _ = match &kinds[..] {
         [] => write!(line, ". Nothing of ours"),
         _ => write!(line, ". Ours, with how many there are: {}; {} MiB in all", kinds.join(", "), mib(ours)),
     };
-    if let Some(windows) = windows {
-        let _ = match rest(windows, ours) {
-            Some(rest) => write!(line, ". Not ours (the driver's, a library's or unknown): {} MiB", mib(rest)),
-            None => write!(line, ", {} MiB more than Windows counts", mib(ours - windows)),
-        };
-    }
+    let _ = match told.memory {
+        _ if told.shares => write!(line, ", which Windows counts on the card (it shares the PC's memory)"),
+        Some([used, _, beside]) => match rest(beside, ours) {
+            Some(rest) => {
+                // (What was made for the card and is not on it lies somewhere: here, as far as anybody knows.)
+                let made = books.bytes(&FOR_THE_CARD).saturating_sub(used).min(rest);
+                let of_it = if mib(made) == 0 { String::new() } else { format!(", up to {} MiB of it ours, made for the card", mib(made)) };
+                write!(line, ". {THE_REST}: {} MiB{of_it}", mib(rest))
+            }
+            None => write!(line, ", {} MiB more than Windows counts", mib(ours - beside)),
+        },
+        None => Ok(()),
+    };
     let [allocators, lists, pipelines] = [Kind::Allocators, Kind::Lists, Kind::Pipelines].map(|kind| books.of(kind)[0]);
     let [[seen, its, holds], [others, theirs, hold]] = [Kind::Seen, Kind::Unseen].map(|kind| books.of(kind));
     let _ = write!(
@@ -229,14 +308,55 @@ fn said(windows: Option<u64>, books: &Books) -> String {
     line
 }
 
-/// What lies beside the card, for the log.
-pub(super) fn line() -> String {
-    line_of(card::memory(), books())
+/// The same of what is made for the card.
+fn said_of_the_card(told: Told, books: &Books) -> String {
+    let ours = books.bytes(&FOR_THE_CARD);
+    let others = if told.shares { books.bytes(&BESIDE) } else { 0 };
+    let mut line = String::from("on the card: ");
+    let _ = match told.memory {
+        Some([used, room, _]) => write!(line, "{} MiB as Windows counts, of {} the game may have{}", mib(used), mib(room), card::moved_out(told.moved)),
+        None => write!(line, "Windows does not say how much"),
+    };
+    let kinds = books.named(&FOR_THE_CARD, |kind| match kind {
+        Kind::Heaps => format!(", {} MiB of them free", mib(told.free_for_buffers)),
+        Kind::Files => format!(", {} MiB of them free", mib(told.free_for_textures)),
+        _ => String::new(),
+    });
+    let _ = match &kinds[..] {
+        [] => write!(line, ". Nothing of ours"),
+        _ => write!(line, ". Made for it, with how many there are: {}; {} MiB in all", kinds.join(", "), mib(ours)),
+    };
+    if others != 0 {
+        let _ = write!(line, ", and {} MiB of ours from the line before", mib(others));
+    }
+    if let Some([used, ..]) = told.memory {
+        let _ = match rest(used, ours + others) {
+            Some(rest) => write!(line, ". {THE_REST}: {} MiB", mib(rest)),
+            None if told.shares => write!(line, ", {} MiB more than Windows counts", mib(ours + others - used)),
+            // (Where it lies instead nobody says, nor whether it was ever there.)
+            None => write!(line, ", and at least {} MiB of that are not on the card", mib(ours - used)),
+        };
+    }
+    line
 }
 
-/// The same with what Windows says: the bytes on the card, how many the game may have there, and those beside it.
-fn line_of(memory: Option<[u64; 3]>, books: &Books) -> String {
-    said(memory.map(|[_, _, beside]| beside), books)
+/// What lies beside the card and what is on it, for the log.
+pub(super) fn lines() -> [String; 2] {
+    lines_of(
+        Told {
+            memory: card::memory(),
+            moved: super::strayed::bytes(),
+            shares: card::shares_memory(),
+            free_for_buffers: super::hooks::free_for_buffers().unwrap_or(0),
+            free_for_textures: super::handles::files().map_or(0, |files| files.memory().1),
+        },
+        books(),
+    )
+}
+
+/// The same with these numbers.
+fn lines_of(told: Told, books: &Books) -> [String; 2] {
+    [said(told, books), said_of_the_card(told, books)]
 }
 
 /// The moments of a start at which it is said once.
@@ -270,7 +390,7 @@ impl Moments {
 
 /// Says it for this moment.
 pub(super) fn say(when: &str) {
-    tracing::info!("PC renderer: {when}; {}", line());
+    lines().iter().for_each(|line| tracing::info!("PC renderer: {when}; {line}"));
 }
 
 /// Looks for the moments of a start, now and then, on a thread nobody waits for: with so many pipelines made, and so many asked for.

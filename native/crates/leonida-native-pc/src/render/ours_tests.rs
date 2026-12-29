@@ -119,6 +119,22 @@ fn a_thing_is_counted_without_a_card_too() {
     assert_eq!((of_all(books), books.refused.load(Relaxed)), ([[0; 3]; KINDS], 0));
 }
 
+/// What is put away is in nobody's number, as in Windows', until it is counted again.
+#[test]
+fn what_is_put_away_is_in_no_number() {
+    let books = own_books();
+    let (one, other) = (thing(How::Keeps), thing(How::Keeps));
+    [&one, &other].iter().for_each(|it| counted(Kind::Drawn, *it, 2 * PAGE));
+    away(&one);
+    away(&one);
+    assert_eq!((books.of(Kind::Drawn), books.refused.load(Relaxed)), ([1, 2 * PAGE, 0], 0));
+    counted(Kind::Drawn, &one, 2 * PAGE);
+    assert_eq!(books.of(Kind::Drawn), [2, 4 * PAGE, 0]);
+    away(&other);
+    drop((one, other));
+    assert_eq!(of_all(books), [[0; 3]; KINDS]);
+}
+
 /// What does not take the mark is not counted, and the log says how many those are: else they would pass for the driver's.
 #[test]
 fn what_does_not_take_the_mark_is_told_of() {
@@ -126,9 +142,9 @@ fn what_does_not_take_the_mark_is_told_of() {
     let all = [How::SaysNo, How::Forgets, How::Keeps].map(thing);
     all.iter().for_each(|one| counted(Kind::Written, one, PAGE));
     assert_eq!((books.of(Kind::Written), books.refused.load(Relaxed)), ([1, PAGE, 0], 2));
-    let line = said(Some(30 * MIB), books);
+    let line = said(beside(30), books);
     assert!(line.ends_with(" (0 MiB). 2 things of ours could not be counted: they are in the rest, here or on the card"), "{line}");
-    assert!(!said(Some(30 * MIB), &Books::new()).contains("could not be counted"));
+    assert!(!said(beside(30), &Books::new()).contains("could not be counted"));
 }
 
 #[test]
@@ -136,11 +152,31 @@ fn a_piece_that_is_shown_is_told_apart_by_whether_it_stayed_in_reach() {
     assert_eq!([Kind::of_shown(false), Kind::of_shown(true)], [Kind::Shown, Kind::KeptShown]);
 }
 
-/// Windows' three numbers, each in its place.
+/// Every number stands where it belongs: what Windows says of both sides, and what is free of both kinds of heaps.
 #[test]
-fn the_line_has_what_windows_counts_beside_the_card() {
-    let line = line_of(Some([7000 * MIB, 6030 * MIB, 4900 * MIB]), &with(&[(Kind::Written, [1, 900 * MIB, 0])]));
-    assert!(line.starts_with("beside the card: 4900 MiB as Windows counts. ") && line.contains("(the driver's, a library's or unknown): 4000 MiB"), "{line}");
+fn the_lines_have_every_number_in_its_place() {
+    let books = with(&[(Kind::Written, [1, 900 * MIB, 0]), (Kind::Heaps, [2, 3000 * MIB, 0]), (Kind::Files, [3, 1000 * MIB, 0])]);
+    let told = Told { memory: Some([5168 * MIB, 6030 * MIB, 3814 * MIB]), moved: 0, shares: false, free_for_buffers: 77 * MIB, free_for_textures: 33 * MIB };
+    let [beside, on] = lines_of(told, &books);
+    assert!(beside.starts_with("beside the card: 3814 MiB as Windows counts. ") && beside.contains("unknown): 2914 MiB. "), "{beside}");
+    assert_eq!(
+        on,
+        "on the card: 5168 MiB as Windows counts, of 6030 the game may have. Made for it, with how many there are: heaps for buffers 3000 MiB (2), 77 MiB of \
+         them free, heaps for the textures of the game's files 1000 MiB (3), 33 MiB of them free; 4000 MiB in all. The rest (the driver's, a library's or \
+         unknown): 1168 MiB"
+    );
+}
+
+/// The same on it.
+fn on_the_card(device: &ID3D12Device) -> u64 {
+    let mut said = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    // SAFETY: plain questions.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a factory");
+        let card: IDXGIAdapter3 = factory.EnumAdapterByLuid(device.GetAdapterLuid()).expect("the card");
+        card.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut said).expect("an answer");
+    }
+    said.CurrentUsage
 }
 
 #[test]
@@ -150,13 +186,13 @@ fn what_is_made_counts_until_it_goes() {
     let a_heap = heap(d, 3 * PAGE);
     counted(Kind::Written, &a_heap, 3 * PAGE);
     assert_eq!(books.of(Kind::Written), [1, 3 * PAGE, 0], "a heap");
-    // (A buffer of its own takes whole pages. One on the card is none of these.)
+    // (A buffer of its own takes whole pages.)
     let [up, back, on_card] = [D3D12_HEAP_TYPE_UPLOAD, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_DEFAULT].map(|kind| {
         let made = committed(d, kind, 1000, D3D12_RESOURCE_FLAG_NONE);
         buffer(kind, &made, 1000);
         made
     });
-    assert_eq!([books.of(Kind::Copies), books.of(Kind::ReadBack)], [[1, PAGE, 0]; 2], "a buffer");
+    assert_eq!([books.of(Kind::Copies), books.of(Kind::ReadBack), books.of(Kind::Programs)], [[1, PAGE, 0]; 3], "a buffer");
     // SAFETY: plain creations.
     let (allocator, list) = unsafe {
         let allocator: ID3D12CommandAllocator = d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
@@ -211,6 +247,11 @@ fn with(all: &[(Kind, [u64; 3])]) -> Books {
     books
 }
 
+/// So many MiB beside a card that has plenty on it.
+fn beside(mib: u64) -> Told {
+    Told { memory: Some([1 << 40, 1 << 40, mib * MIB]), ..Told::default() }
+}
+
 #[test]
 fn the_line_names_every_kind_the_sum_and_what_is_not_ours() {
     let all = [
@@ -231,27 +272,111 @@ fn the_line_names_every_kind_the_sum_and_what_is_not_ours() {
         (Kind::Unseen, [12, 2 * MIB, 65_536]),
     ];
     assert_eq!(
-        said(Some(4900 * MIB), &with(&all)),
+        said(beside(4900), &with(&all)),
         "beside the card: 4900 MiB as Windows counts. Ours, with how many there are: the title's memory shown to the card in place 385 MiB (30), the title's \
          memory kept in the card's reach from when it was new, shown to it since 900 MiB (63), the title's memory kept in the card's reach from when it was \
          new, not yet shown to it 700 MiB (12), ordinary memory the processor writes and the card reads in place 96 MiB (3), buffers there was no room for on \
          the card 16 MiB (2), textures there was no room for on the card 54 MiB (1), old pictures that left a full card 10 MiB (2), snapshots of \
-         textures that left the card 1040 MiB (65), what is on its way to the card by copies 48 MiB (6), what the card writes for the processor to read 3 MiB (9); 3252 MiB in all. Not ours (the driver's, a \
+         textures that left the card 1040 MiB (65), what is on its way to the card by copies 48 MiB (6), what the card writes for the processor to read 3 \
+         MiB (9); 3252 MiB in all. The rest (the driver's, a \
          library's or unknown): 1647 MiB. There are 214 command allocators, 213 lists, 9214 pipelines, 6 descriptor heaps programs see with 1048576 \
          descriptors (32 MiB by estimate, in no sum) and 12 others with 65536 (2 MiB)"
     );
     // What Windows does not count is said. What is not ours is not known then, and not nought.
-    let less = said(Some(1000 * MIB), &with(&all[..2]));
+    let less = said(beside(1000), &with(&all[..2]));
     assert!(less.contains("; 1285 MiB in all, 285 MiB more than Windows counts. There are 0 command allocators"), "{less}");
-    assert!(said(None, &with(&all)).starts_with("beside the card: Windows does not say how much. Ours, "), "{}", said(None, &with(&all)));
+    assert!(said(Told::default(), &with(&all)).starts_with("beside the card: Windows does not say how much. Ours, "), "{}", said(Told::default(), &with(&all)));
+}
+
+#[test]
+fn the_line_of_the_card_names_every_kind_and_what_of_them_is_not_there() {
+    let all = [
+        (Kind::Heaps, [31, 1983 * MIB, 0]),
+        (Kind::Frames, [2, 48 * MIB, 0]),
+        (Kind::Files, [9, 240 * MIB, 0]),
+        (Kind::Drawn, [310, 900 * MIB, 0]),
+        (Kind::Rays, [70, 180 * MIB, 0]),
+        (Kind::Tables, [4, 96 * MIB, 0]),
+        (Kind::Programs, [21, 75 * MIB, 0]),
+        (Kind::Window, [3, 95 * MIB, 0]),
+        // (What lies beside it is in the other line.)
+        (Kind::Snapshots, [65, 1040 * MIB, 0]),
+    ];
+    let told = |used: u64, room: u64, beside: u64| Told { memory: Some([used * MIB, room * MIB, beside * MIB]), ..Told::default() };
+    assert_eq!(
+        said_of_the_card(Told { free_for_buffers: 120 * MIB, free_for_textures: 20 * MIB, ..told(5000, 6030, 0) }, &with(&all)),
+        "on the card: 5000 MiB as Windows counts, of 6030 the game may have. Made for it, with how many there are: heaps for buffers 1983 MiB (31), 120 MiB \
+         of them free, the frames' data 48 MiB (2), heaps for the textures of the game's files 240 MiB (9), 20 MiB of them free, textures the engine makes \
+         itself 900 MiB (310), structures for rays and what their builds work in 180 MiB (70), tables of views and constants 96 MiB (4), what our own \
+         programs read and write 75 MiB (21), the window's pictures 95 MiB (3); 3617 MiB in all. The rest (the driver's, a library's or unknown): 1383 MiB"
+    );
+    // More than Windows counts there: some of it lies somewhere else, whoever put it there and if ever it was on the card. The rest is not known then.
+    let less = said_of_the_card(told(1585, 6030, 0), &with(&all[..3]));
+    assert!(less.ends_with("(9), 0 MiB of them free; 2271 MiB in all, and at least 686 MiB of that are not on the card"), "{less}");
+    assert!(said_of_the_card(Told::default(), &with(&all[..1])).starts_with("on the card: Windows does not say how much. Made for it, "));
+    // What Windows moved out itself counts as on the card: it is named by itself.
+    let moved = said_of_the_card(Told { moved: 860 * MIB, ..told(5000, 6030, 0) }, &with(&all));
+    assert!(moved.starts_with("on the card: 5000 MiB as Windows counts, of 6030 the game may have (860 MiB of the card's moved out by Windows). Made for it, "), "{moved}");
+}
+
+/// What was made for the card and is not on it may be what Windows counts beside it: that is not blamed on the driver.
+#[test]
+fn the_rest_beside_the_card_may_hold_what_was_made_for_it() {
+    let books = with(&[(Kind::Written, [9, 3252 * MIB, 0]), (Kind::Heaps, [31, 2319 * MIB, 0])]);
+    let line = |used: u64, beside: u64| said(Told { memory: Some([used * MIB, 6030 * MIB, beside * MIB]), ..Told::default() }, &books);
+    let rest = |line: &str| line.split_once("3252 MiB in all").expect("the sum").1.split_once(". There are").expect("the numbers").0.to_owned();
+    assert_eq!(rest(&line(1585, 4900)), ". The rest (the driver's, a library's or unknown): 1648 MiB, up to 734 MiB of it ours, made for the card");
+    assert_eq!(rest(&line(1585, 3600)), ". The rest (the driver's, a library's or unknown): 348 MiB, up to 348 MiB of it ours, made for the card", "never more than the rest");
+    assert_eq!(rest(&line(2319, 4900)), ". The rest (the driver's, a library's or unknown): 1648 MiB", "all of it is there");
+    assert_eq!(rest(&line(1585, 3000)), ", 252 MiB more than Windows counts", "the rest is not known");
+}
+
+/// A card that shares the PC's memory: Windows counts all of ours on it.
+#[test]
+fn on_a_card_that_shares_the_memory_both_sums_are_taken_off() {
+    let books = with(&[(Kind::Kept, [40, 3300 * MIB, 0]), (Kind::Heaps, [31, 3500 * MIB, 0])]);
+    let told = |used: u64| Told { memory: Some([used * MIB, 12_000 * MIB, 5 * MIB]), shares: true, ..Told::default() };
+    let line = said(told(7000), &books);
+    assert!(line.contains(" 3300 MiB (40); 3300 MiB in all, which Windows counts on the card (it shares the PC's memory). There are "), "{line}");
+    let line = said_of_the_card(told(7000), &books);
+    assert!(line.ends_with("; 3500 MiB in all, and 3300 MiB of ours from the line before. The rest (the driver's, a library's or unknown): 200 MiB"), "{line}");
+    let line = said_of_the_card(told(6000), &books);
+    assert!(line.ends_with(" and 3300 MiB of ours from the line before, 800 MiB more than Windows counts"), "{line}");
+}
+
+/// A table the processor writes in place counts once, wherever it lies.
+#[test]
+fn a_table_counts_once() {
+    let Some(gpu) = Gpu::get() else { return };
+    let books = own_books();
+    let table = super::super::views::Mapped::new(&gpu.device, PAGE + 4).expect("a table");
+    let there = [Kind::Tables, Kind::Written].map(|kind| books.of(kind));
+    println!("on the card: {}, beside it: {}", there[0][0], there[1][0]);
+    assert_eq!([there[0][0] + there[1][0], there[0][1] + there[1][1]], [1, 2 * PAGE]);
+    assert_eq!(there[0][0] == 1, cvv::has(&gpu.device));
+    drop(table);
+    assert_eq!(of_all(books), [[0; 3]; KINDS]);
+}
+
+/// A texture counts with all the card takes for it.
+#[test]
+fn a_texture_counts_with_what_it_takes() {
+    let Some(gpu) = Gpu::get() else { return };
+    let books = own_books();
+    let made = super::super::passes::texture(&gpu.device, [1000, 500], windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT).expect("a texture");
+    let [count, bytes, _] = books.of(Kind::Programs);
+    println!("{} KiB for {} of texels", bytes >> 10, 1000 * 500 * 8 >> 10);
+    assert!(count == 1 && bytes >= 1000 * 500 * 8 && bytes < 2 * 1000 * 500 * 8, "{count} with {bytes}");
+    drop(made);
+    assert_eq!(of_all(books), [[0; 3]; KINDS]);
 }
 
 #[test]
 fn a_kind_there_is_none_of_is_not_named() {
-    let line = said(Some(30 * MIB), &with(&[(Kind::ReadBack, [1, 2 * MIB, 0])]));
-    assert!(line.starts_with("beside the card: 30 MiB as Windows counts. Ours, with how many there are: what the card writes for the processor to read 2 MiB (1); 2 MiB in all. Not ours (the driver's, a library's or unknown): 28 MiB. "), "{line}");
-    let line = said(Some(30 * MIB), &Books::new());
-    assert!(line.starts_with("beside the card: 30 MiB as Windows counts. Nothing of ours. Not ours (the driver's, a library's or unknown): 30 MiB. There are 0 command allocators, "), "{line}");
+    let line = said(beside(30), &with(&[(Kind::ReadBack, [1, 2 * MIB, 0])]));
+    assert!(line.starts_with("beside the card: 30 MiB as Windows counts. Ours, with how many there are: what the card writes for the processor to read 2 MiB (1); 2 MiB in all. The rest (the driver's, a library's or unknown): 28 MiB. "), "{line}");
+    let line = said(beside(30), &Books::new());
+    assert!(line.starts_with("beside the card: 30 MiB as Windows counts. Nothing of ours. The rest (the driver's, a library's or unknown): 30 MiB. There are 0 command allocators, "), "{line}");
 }
 
 #[test]
@@ -292,6 +417,17 @@ fn windows_counts_what_is_counted_here() {
     drop(made);
     same((more(), ours()), (0, 0), "and none");
 
+    // What is made for the card counts there from when it is made: nobody has to use it first.
+    let had = on_the_card(device);
+    let there = committed(device, D3D12_HEAP_TYPE_DEFAULT, BYTES, D3D12_RESOURCE_FLAG_NONE);
+    buffer(D3D12_HEAP_TYPE_DEFAULT, &there, BYTES);
+    let grown = (on_the_card(device) as i64 - had as i64 + BYTES as i64 / 32).div_euclid(BYTES as i64 / 16);
+    same((grown, more()), (16, 0), "made for the card");
+    assert_eq!(books.of(Kind::Programs)[1], BYTES);
+    let told = Told { memory: beside_of(device).map(|beside| [on_the_card(device), 0, beside]), ..Told::default() };
+    println!("{}\n{}", said(told, books), said_of_the_card(told, books));
+    drop(there);
+
     // SAFETY: memory of this test's, whole granules, which stays as long as the heap over it.
     unsafe {
         let at = VirtualAlloc(None, BYTES as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -315,24 +451,13 @@ fn windows_counts_what_is_counted_here() {
 // ---------------------------------------------------------------------------
 
 /// Calls that make memory or have the driver take some, and what counts what they made, once for so many of them.
-const MAKERS: [(&[&str], &[&str]); 4] = [
-    (&[".CreateHeap", ".CreateCommittedResource", ".OpenExistingHeap"], &["ours::counted(", "ours::buffer("]),
+const MAKERS: [(&[&str], &[&str]); 5] = [
+    // (`makes`: NVIDIA's driver makes the heap, in `cvv.rs`.)
+    (&[".CreateHeap", ".CreateCommittedResource", ".OpenExistingHeap", "match makes("], &["ours::counted(", "ours::buffer(", "ours::texture("]),
+    (&[".GetBuffer("], &["ours::texture("]),
     (&[".CreateDescriptorHeap"], &["ours::views("]),
     (&[".CreateCommandAllocator", ".CreateCommandList"], &["ours::recording("]),
     (&[".CreatePipelineState", ".CreateComputePipelineState", ".CreateGraphicsPipelineState", ".LoadPipeline"], &["ours::pipeline"]),
-];
-
-/// Those that count nothing: the file, the function, how many calls, and why.
-const LEFT_OUT: &[(&str, &str, usize, &str)] = &[
-    ("render/cvv.rs", "heap", 1, "Windows' own kind of heap for this lies on the card"),
-    ("render/field.rs", "put_memory", 1, "on the card"),
-    ("render/generate.rs", "texture", 1, "on the card"),
-    ("render/passes.rs", "texture", 1, "on the card"),
-    ("render/rays.rs", "own_buffer", 1, "on the card"),
-    ("render/rays.rs", "structure_buffer", 1, "on the card"),
-    ("render/sparkles.rs", "counts", 1, "on the card"),
-    ("render/textures.rs", "create", 1, "on the card"),
-    ("render/views.rs", "new", 1, "on the card; where it cannot be, `cvv::heap` counts it"),
 ];
 
 /// A file's lines without what is only for tests.
@@ -409,14 +534,14 @@ fn functions<'a>(lines: &[&'a str]) -> Vec<(&'a str, Vec<&'a str>)> {
     all
 }
 
-/// Whatever makes memory beside the card, or has the driver take some, goes through this module.
+/// Whatever makes memory of the card's or beside it, or has the driver take some, goes through this module.
 #[test]
 fn every_place_that_makes_something_counts_it() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut all = Vec::new();
     sources(&root, &mut all);
     let tests = only_for_tests(&all);
-    let (mut missing, mut used, mut places) = (Vec::new(), BTreeSet::new(), 0);
+    let (mut missing, mut places) = (Vec::new(), 0);
     for (path, text) in all.iter().filter(|(path, _)| !tests.contains(path)) {
         let file = path.strip_prefix(&root).expect("a source").to_string_lossy().replace('\\', "/");
         for (name, lines) in functions(&without_tests(text)) {
@@ -426,9 +551,7 @@ fn every_place_that_makes_something_counts_it() {
                 places += made;
                 // (A list and its allocator are counted by one call.)
                 let counted = times(counts) * if calls.contains(&".CreateCommandList") { 2 } else { 1 };
-                let left_out = LEFT_OUT.iter().position(|(f, n, ..)| *f == file && *n == name).filter(|_| made > counted && counts.contains(&"ours::counted("));
-                used.extend(left_out);
-                if made > counted + left_out.map_or(0, |i| LEFT_OUT[i].2) {
+                if made > counted {
                     missing.push(format!("{file}: `{name}` makes {made} with {calls:?} and counts {counted}"));
                 }
             }
@@ -437,8 +560,6 @@ fn every_place_that_makes_something_counts_it() {
     println!("{places} calls in {} files", all.len() - tests.len());
     assert!(places > 40, "the calls are looked for in vain: {places}");
     assert!(missing.is_empty(), "made and not counted (render/ours.rs):\n{}", missing.join("\n"));
-    let stale: Vec<_> = (0..LEFT_OUT.len()).filter(|i| !used.contains(i)).map(|i| LEFT_OUT[i]).collect();
-    assert!(stale.is_empty(), "left out, and there is nothing to leave out any more: {stale:?}");
 }
 
 /// Every form of a call is seen: with the type it is to give, and the newer ones with a number behind them.
@@ -454,6 +575,8 @@ fn the_calls_are_seen_in_every_form() {
         "device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&desc)",
         "device.OpenExistingHeapFromAddress1(at, bytes)",
         "device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc)",
+        "self.swap.GetBuffer(i)",
+        "match makes(device.as_raw(), &desc)",
     ] {
         assert!(seen(call), "{call}");
     }

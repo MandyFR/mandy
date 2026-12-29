@@ -17,6 +17,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
 use super::cvv;
+use super::ours::Kind;
 use super::space::{GRANULE, STEP, Space, buffer_desc};
 use crate::d3d::err;
 
@@ -221,6 +222,11 @@ fn never_sure(maker: Option<u32>) -> bool {
     maker == Some(super::driver_profile::NVIDIA)
 }
 
+/// What such memory is for the log.
+fn kind_of(properties: &D3D12_HEAP_PROPERTIES) -> Kind {
+    if *properties == cvv::ORDINARY { Kind::Written } else { Kind::Heaps }
+}
+
 /// Makes `bytes` of one kind of memory, writes there, and lets the card copy it from both.
 fn tried(device: &ID3D12Device, properties: D3D12_HEAP_PROPERTIES, bytes: u64) -> Result<(Tried, Option<Tried>), String> {
     /// Where in the window it lies, in tiles.
@@ -242,7 +248,7 @@ fn tried(device: &ID3D12Device, properties: D3D12_HEAP_PROPERTIES, bytes: u64) -
     // SAFETY: plain creations; writes and copies inside what was made here, which lives until the card is through with it. (If it never is, the
     // device is gone or this returns with everything leaked.)
     unsafe {
-        let heap = cvv::heap(device, &desc)?;
+        let heap = cvv::heap(device, &desc, kind_of(&properties))?;
         device.CreatePlacedResource(&heap, 0, &buffer_desc(bytes, flags), common, None, &mut whole).map_err(err("a buffer of its own"))?;
         device.CreateReservedResource(&buffer_desc(2 * STEP, flags), common, None, &mut window).map_err(err("a window"))?;
         let room = buffer_desc(2 * pages.len() as u64 * EACH, D3D12_RESOURCE_FLAG_NONE);
@@ -391,6 +397,8 @@ mod tests {
         assert_eq!(kinds.last().map(|k| k.0), Some("ordinary memory"));
         for (what, properties) in kinds {
             let (t, later) = tried(&gpu.device, properties, 8 << 20).expect(what);
+            // (While it is there, the log's line has it as what it is.)
+            assert_eq!(kind_of(&properties), if properties == cvv::ORDINARY { Kind::Written } else { Kind::Heaps }, "{what}");
             assert_eq!(later, None, "{what}: right at once, so not looked at again");
             println!("{}", t.says(what));
             assert_eq!(t, Tried { pages: 512, window: 512, whole: 512, ..Default::default() }, "{what}");

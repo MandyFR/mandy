@@ -161,6 +161,11 @@ pub(super) fn kept() -> Option<[u64; 2]> {
     STATE.get().map(|s| s.r.bytes_kept())
 }
 
+/// Bytes nobody has of the heaps for buffers on the card.
+pub(super) fn free_for_buffers() -> Option<u64> {
+    STATE.get().map(|s| s.r.space.free_on_card())
+}
+
 /// Rays are traced through structures of ours.
 pub(super) fn rays() -> bool {
     STATE.get().is_some_and(|s| s.r.rays.on())
@@ -1158,7 +1163,7 @@ impl State {
             29 => clock::running().filter(|_| clock::wanted() > 0).into_iter().for_each(|clock| ours(clock.line())),
             30 => self.say_unsaid(),
             31 => super::strangers::watch(),
-            33 => ours(super::ours::line()),
+            33 => super::ours::lines().into_iter().for_each(ours),
             // (Libraries of drivers and overlays load long after the start.)
             32 => {
                 if let Some(who) = leonida_native_loader::take_back_the_reports() {

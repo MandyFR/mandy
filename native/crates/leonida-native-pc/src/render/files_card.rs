@@ -952,9 +952,7 @@ impl Card {
             }
         };
         let heap = heap.ok_or("no heap for textures")?;
-        if beside {
-            ours::counted(Kind::Textures, &heap, size);
-        }
+        ours::counted(if beside { Kind::Textures } else { Kind::Files }, &heap, size);
         // SAFETY: a live heap. (Named for the record of where the card was when it stopped.)
         let _ = unsafe { heap.SetName(&windows::core::HSTRING::from(format!("textures of the files: heap of {} MiB", size >> 20))) };
         let mut stretches = Stretches::of(size);
@@ -2812,6 +2810,7 @@ mod tests {
         card.left.store(i64::MAX, Relaxed);
         fill(&mut worker, 0);
         assert_eq!((card.memory().0, card.memory_beside().0), (HEAP[1], 0));
+        assert_eq!((books.of(Kind::Files), books.of(Kind::Textures)), ([1, HEAP[1], 0], [0; 3]));
         // (What is free of a heap on the card is taken first.)
         card.left.store(0, Relaxed);
         (1..40).for_each(|n| fill(&mut worker, n));

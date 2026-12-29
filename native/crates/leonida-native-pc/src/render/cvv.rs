@@ -16,6 +16,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, Interface};
 
 use super::driver_profile::{Driver, NVIDIA};
+use super::ours::{self, Kind};
 
 const QUERY: u32 = 0x2632_2bc3;
 const CREATE_HEAP: u32 = 0x924b_e9d6;
@@ -186,20 +187,20 @@ pub(super) fn left(device: &ID3D12Device) -> Option<(u64, u64)> {
 }
 
 /// A heap for buffers in memory of the card's that the processor writes in place: `desc` is one of Windows' own kind. Where there is none it is ordinary
-/// memory, which the card reads over the bus.
-pub(super) fn heap(device: &ID3D12Device, desc: &D3D12_HEAP_DESC) -> Result<ID3D12Heap, String> {
+/// memory, which the card reads over the bus. `of`: what it is on the card, for the log ([`super::ours`]).
+pub(super) fn heap(device: &ID3D12Device, desc: &D3D12_HEAP_DESC, of: Kind) -> Result<ID3D12Heap, String> {
     if by_windows(device) {
         let mut heap = None;
         // SAFETY: a plain creation.
         unsafe { device.CreateHeap(desc, &mut heap) }.map_err(crate::d3d::err("a heap"))?;
-        return heap.ok_or_else(|| "no heap".into());
+        return heap.inspect(|heap| ours::counted(of, heap, desc.SizeInBytes)).ok_or_else(|| "no heap".into());
     }
     let Some(makes) = MAKES.get() else {
         let desc = D3D12_HEAP_DESC { Properties: ORDINARY, ..*desc };
         let mut heap = None;
         // SAFETY: a plain creation.
         unsafe { device.CreateHeap(&desc, &mut heap) }.map_err(crate::d3d::err("a heap of ordinary memory"))?;
-        return heap.inspect(|heap| super::ours::counted(super::ours::Kind::Written, heap, desc.SizeInBytes)).ok_or_else(|| "no heap of ordinary memory".into());
+        return heap.inspect(|heap| ours::counted(Kind::Written, heap, desc.SizeInBytes)).ok_or_else(|| "no heap of ordinary memory".into());
     };
     let properties = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_CUSTOM,
@@ -213,7 +214,11 @@ pub(super) fn heap(device: &ID3D12Device, desc: &D3D12_HEAP_DESC) -> Result<ID3D
     // SAFETY: a live device and descriptions that live for the call; what comes back is a heap that is ours.
     unsafe {
         match makes(device.as_raw(), &desc, &params, &ID3D12Heap::IID, &mut made) {
-            0 if !made.is_null() => Ok(ID3D12Heap::from_raw(made)),
+            0 if !made.is_null() => {
+                let heap = ID3D12Heap::from_raw(made);
+                ours::counted(of, &heap, desc.SizeInBytes);
+                Ok(heap)
+            }
             said => Err(format!("a heap by NvAPI_D3D12_CreateHeap2: {said}")),
         }
     }
@@ -247,10 +252,10 @@ mod tests {
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
             ..Default::default()
         };
-        let _heap = heap(&gpu.device, &desc).expect("a heap");
-        let beside = if has(&gpu.device) { [0; 3] } else { [1, 1 << 20, 0] };
+        let _heap = heap(&gpu.device, &desc, Kind::Heaps).expect("a heap");
         println!("on the card: {}", has(&gpu.device));
-        assert_eq!(books.of(super::super::ours::Kind::Written), beside);
+        let (there, nothing) = ([1, 1 << 20, 0], [0; 3]);
+        assert_eq!([books.of(Kind::Heaps), books.of(Kind::Written)], if has(&gpu.device) { [there, nothing] } else { [nothing, there] });
     }
 
     /// (Passes by on a card without it.)
@@ -277,7 +282,7 @@ mod tests {
             println!("Windows has it too; LEONIDA_NATIVE_RENDER_GPU_UPLOAD=0 tries the driver's");
             return;
         }
-        let heap = heap(&gpu.device, &desc).expect("a heap");
+        let heap = heap(&gpu.device, &desc, Kind::Heaps).expect("a heap");
         // SAFETY: a plain question.
         assert_eq!(unsafe { heap.GetDesc() }.SizeInBytes, desc.SizeInBytes);
         let (shown, free) = left(&gpu.device).expect("the driver says how much is free");

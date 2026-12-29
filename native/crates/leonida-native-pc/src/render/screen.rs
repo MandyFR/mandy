@@ -1040,6 +1040,7 @@ impl Chain {
             let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
             for i in 0..self.buffers {
                 let buffer: ID3D12Resource = self.swap.GetBuffer(i).map_err(err("a window's buffer"))?;
+                super::ours::texture(super::ours::Kind::Window, &buffer);
                 let view = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first + step * i as usize };
                 let desc = D3D12_RENDER_TARGET_VIEW_DESC { Format: self.format, ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D, ..Default::default() };
                 device.CreateRenderTargetView(&buffer, Some(&desc), view);

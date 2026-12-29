@@ -257,6 +257,7 @@ fn pictures_shown_in_turn_are_one_and_the_window_shows_each_frame() {
 fn presents_go_round_with_few_lists_and_let_go_of_what_they_showed() {
     let Some(gpu) = Gpu::get() else { return };
     let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    let books = crate::render::ours::tests::own_books();
     let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(Never), hidden, |_| Vec::new()).unwrap();
     let (first, second) = (0x100usize, 0x200usize);
     let one = texture(&gpu, &textures, first, [64, 32], 28, |x, y| x * y);
@@ -270,6 +271,8 @@ fn presents_go_round_with_few_lists_and_let_go_of_what_they_showed() {
         show(&second);
     }
     let s = &mut *lock(&screen.0);
+    let [count, bytes, _] = books.of(crate::render::ours::Kind::Window);
+    assert!(count == u64::from(s.chain.as_ref().unwrap().buffers) && bytes >= count * 64 * 32 * 4, "{count} buffers of the window with {bytes} bytes");
     assert!(s.air.all.len() <= IN_THE_AIR && s.shown == 4 * IN_THE_AIR as u64 + 1, "{} lists, {:?}", s.air.all.len(), s.whys);
     s.air.settle(&s.queue).unwrap();
     assert!(Arc::strong_count(&two) <= before.1 + IN_THE_AIR);

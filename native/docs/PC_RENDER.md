@@ -595,7 +595,7 @@ more seconds with room; `LEONIDA_NATIVE_FETCH_BACK=whole` goes on regardless. Th
 about the card's memory say how much is outside now. Not under Wine, which has no
 such counter. `LEONIDA_NATIVE_FETCH_BACK=0` leaves it outside. That new heaps bring it back is not yet measured in the game.
 
-### What lies beside the card
+### What lies beside the card, and on it
 
 A line of the log, `beside the card: …`, has what Windows counts of the PC's memory as this process' for the card, what of it is ours, by kind and with how many
 there are, and the rest (`ours.rs`):
@@ -608,7 +608,7 @@ there are, and the rest (`ours.rs`):
   no room for on the card; old pictures that left a full card ("Pictures that sleep"); snapshots of textures that left it.
 * what the processor lays out for copies to the card, and what the card writes for the processor.
 
-Each thing is counted where it is made and goes from the sum by itself when Direct3D lets go of it. The rest is not ours: what the driver keeps for itself, and
+Each thing is counted where it is made and goes from the sum by itself when Direct3D lets go of it. The rest is what the driver keeps for itself, and
 what DLSS, FSR, XeSS, Streamline and the usual engine's frame generation make with the same device. So the line also says how many command allocators, lists,
 pipelines and descriptor heaps there are, which is what a driver takes memory for. Nobody else knows the bytes of those. For descriptor heaps an estimate stands
 there, so many descriptors of the size the card says one has, and where they lie is the driver's choice too: it is in no sum. Not counted at all are root
@@ -617,10 +617,17 @@ rays, textures that stand in for others): those own no bytes, but the driver kee
 much and leaves the rest out: nobody knows it then. What did not take the mark it is counted by (a wrapper of somebody's around an object, say) is told of at
 the end of the line, with how many: that is in the rest too.
 
-The same line stands in the log once more at each moment of a start: when the device is just made, when the first pipelines that were asked for are there, when
-the world is up, and when the card is over its budget for the first time (what Windows gives the game, or the player's limit). So it also says when the rest came.
-On a card that shares the PC's memory Windows counts all of ours as the card's, and there is more of ours than it counts beside it. What Windows moved out itself
-is not in its number (see above).
+A second line, `on the card: …`, has the same of what is made *for* the card: heaps for buffers and what of them nobody has, the frames' data, heaps for the textures
+of the game's files, textures the engine makes, structures for rays, tables, what our own programs use, the window's pictures. The driver, the pipelines and an
+upscaler are in its rest. On an RTX 3090 such memory counts from when it is made, whether anything was in it or not; other cards were not seen. When there is more
+of it than Windows counts on the card at all, the line says how much is not there at the least. That it was moved out is not said: a driver may have put it beside
+the card in the first place. Then it is in the rest of the first line, which says up to how much of that may be ours. What Windows moved out itself it goes on
+counting as the card's: that is named by itself. An old picture that sleeps is put away (`Evict`): it is in neither number until it wakes.
+
+On a card that shares the PC's memory Windows counts all of ours on the card. There both sums are taken off in the second line, and the first has no rest.
+
+Both lines stand in the log once more at each moment of a start: when the device is just made, when the first pipelines that were asked for are there, when the
+world is up, and when the card is over its budget for the first time (what Windows gives the game, or the player's limit). So it also says when the rest came.
 
 ## A limit for the card's memory
 
