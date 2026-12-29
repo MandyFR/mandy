@@ -2896,6 +2896,10 @@ thread_local! {
     static AGREED_BRANCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_first_bits_of_nothing`].
     static FIRST_BITS_OF_NOTHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_exact_thirds`].
+    static EXACT_THIRDS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// See [`with_told`].
+    static TOLD: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// See [`with_idle_lds_reads`].
     static IDLE_LDS_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
@@ -3005,6 +3009,24 @@ pub fn with_first_bits_of_nothing<R>(on: bool, f: impl FnOnce() -> R) -> R {
     FIRST_BITS_OF_NOTHING.set(on || was);
     let r = f();
     FIRST_BITS_OF_NOTHING.set(was);
+    r
+}
+
+/// Runs `f` with the whole number made at `place` of a program (its `v_cvt_u32_f32`) taken for three times another, which a float held no more
+/// from 2^24 on: the multiple of three next to it (`thirds.rs`).
+pub(super) fn with_exact_thirds<R>(place: Option<usize>, f: impl FnOnce() -> R) -> R {
+    let was = EXACT_THIRDS.replace(place);
+    let r = f();
+    EXACT_THIRDS.set(was);
+    r
+}
+
+/// Runs `f` with the whole number made at `place` of a program (a `v_cvt_u32_f32` of ours) replaced by the renderer's word [`USER_STRANDS`] unless that
+/// is nought (`strands.rs`).
+pub(super) fn with_told<R>(place: Option<usize>, f: impl FnOnce() -> R) -> R {
+    let was = TOLD.replace(place);
+    let r = f();
+    TOLD.set(was);
     r
 }
 
@@ -12484,7 +12506,22 @@ impl<'a> Lower<'a> {
                 } else {
                     Cast::FpToSi
                 };
-                let r = self.s.m.cast(c, op, a, self.s.t.i32);
+                let mut r = self.s.m.cast(c, op, a, self.s.t.i32);
+                if op == Cast::FpToUi && EXACT_THIRDS.get() == Some(inst.machine.offset) {
+                    let [k1, k3, last] = [1, 3, 1 << 24].map(|x| self.s.m.i32(x));
+                    let next = self.s.m.bin(c, Bin::Add, r, k1);
+                    let third = self.s.m.bin(c, Bin::UDiv, next, k3);
+                    let right = self.s.m.bin(c, Bin::Mul, third, k3);
+                    let rounded = self.s.m.cmp(c, pred::IUGE, r, last);
+                    r = self.s.m.select(c, rounded, right, r);
+                }
+                if op == Cast::FpToUi && TOLD.get() == Some(inst.machine.offset) {
+                    let told = self.host_word(RootType::Other(super::shader::USER_STRANDS), 0, 0);
+                    // (1.0 written out: WARP takes the conversion of a number that is known for none.)
+                    let [nought, whole] = [0, 1f32.to_bits()].map(|x| self.s.m.i32(x));
+                    let asked = self.s.m.cmp(c, pred::NE, told, nought);
+                    r = self.s.m.select(c, asked, told, whole);
+                }
                 int(self, r)
             }
             "v_permlane16_b32" | "v_permlanex16_b32" => {

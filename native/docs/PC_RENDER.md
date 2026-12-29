@@ -1432,6 +1432,7 @@ list of ours where they stand.
 | `fsr4_int8` | `LEONIDA_NATIVE_FSR4_INT8` | from the next start: FSR with the player's `amd_fidelityfx_upscaler_dx12.dll` in `fsr4-int8` in the earlier port folder (`LEONIDA_NATIVE_HOME`, else `%LOCALAPPDATA%\an earlier port`), in a copy of AMD's folder, whichever of those below that is |
 | `upscaler_sharpening` | `LEONIDA_NATIVE_SHARPENING` | how much the picture is sharpened after it (`sharpen.rs`), 0 to 1: 0.2 if not set. Nothing with the engine's own |
 | `upscaler_sharpener` | `LEONIDA_NATIVE_SHARPENER` | with what after DLSS: `rcas` or `cas` |
+| (none) | `LEONIDA_NATIVE_HAIR` | `game`: strands of hair two drawn pixels wide at least and blurred, as the title has them, with DLSS too. Not set: one pixel where DLSS makes the picture, and no blur close by (`hair.rs`) |
 
 The first two count while the game runs: once a choice has stood for 1.2 s and the world is there, the engine is asked for its frame reset, which makes its
 targets anew; the log says `upscaler: from now on ...` when it did. `LEONIDA_NATIVE_DLSS_PATH`, or the folder `dlss` beside the program, has `nvngx_dlss.dll`. AMD's `amd_fidelityfx_loader_dx12.dll` and

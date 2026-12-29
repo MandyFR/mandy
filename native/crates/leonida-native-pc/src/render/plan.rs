@@ -26,6 +26,8 @@ pub enum Source {
     /// The first group in x of the dispatch.
     FirstGroupX,
     Frames,
+    /// How wide strands of hair are to be ([`super::hair::strands`]).
+    Strands,
     /// Half of the address of the structure for rays at entry `entry` of the table at the title's root parameter `slot`, bits 32 and up
     /// where `high`. The programs tell by it which structure a hit is in; they read nothing there.
     Address { slot: u8, entry: u32, high: bool },
@@ -171,6 +173,7 @@ impl Ask {
     pub const ADDRESS: u8 = 3;
     pub const ADDRESS_HIGH: u8 = 4;
     pub const OTHER: u8 = 5;
+    pub const STRANDS: u8 = 6;
 
     /// Where the raw view's bits of [`Source::RawShifts`] are. `None`: it has none.
     #[inline]
@@ -246,6 +249,7 @@ impl Asks {
                 Source::QuadMask => put(Part::Words, ask(0, index, 0, Ask::QUAD_MASK)),
                 Source::RawShifts => put(Part::Words, ask(0, index, 0, Ask::RAW_SHIFTS)),
                 Source::Frames => put(Part::Words, ask(0, index, 0, Ask::FRAMES)),
+                Source::Strands => put(Part::Words, ask(0, index, 0, Ask::STRANDS)),
                 Source::Address { slot, entry, high } => put(Part::Words, ask(entry, index, slot, if high { Ask::ADDRESS_HIGH } else { Ask::ADDRESS })),
                 Source::Other(what) => put(Part::Words, ask(what, index, 0, Ask::OTHER)),
             }

@@ -268,6 +268,9 @@ pub const USER_POSTFX_STRIPS: u32 = 0x10f;
 /// with b [`super::Tables::unordered_shift_base`].
 pub const USER_RAW_SHIFTS: u32 = 0x110;
 pub const USER_FRAMES: u32 = 0x111;
+/// `RootType::Other` code of a user-data dword the host sets for the two programs of `strands.rs`: how wide a strand of hair is to be at least, as a
+/// part of two drawn pixels (the bits of a float), or nought for the title's own way.
+pub const USER_STRANDS: u32 = 0x112;
 pub const GLASS_SMUDGE_SLOT_MASK: u32 = 0x00FF_FFFF;
 pub const GLASS_SMUDGE_FULL_BIT: u32 = 1 << 31;
 

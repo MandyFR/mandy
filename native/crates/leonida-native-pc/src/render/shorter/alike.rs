@@ -485,7 +485,7 @@ impl<'a> Stand<'a> {
                     Source::Table { slot, .. } => u32::from(slot) * TABLE * 32,
                     Source::QuadMask => 0b1011,
                     Source::RawShifts => shifts,
-                    Source::Zero | Source::Frames | Source::FirstGroupX | Source::Address { .. } | Source::Other(_) => 0,
+                    Source::Zero | Source::Frames | Source::Strands | Source::FirstGroupX | Source::Address { .. } | Source::Other(_) => 0,
                 };
             }
         }

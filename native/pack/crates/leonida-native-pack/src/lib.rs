@@ -322,9 +322,12 @@ const TILES: [u64; 34] = [
 /// The program that writes the light grid, by the view's true size now (the converter's own rules: `by_hash/code.rs`, "Light grid").
 const GRID: u64 = 0x5ad3_a82b_1c3c_c63a;
 
+/// The first look back of the reflections in glass, where a group with little glass is read whole (the converter's own rules: `by_hash/code.rs`).
+const PANES: u64 = 0x3499_2f2b_65a7_89a5;
+
 /// Whether the converter makes program `hash` otherwise than for the pack of the version before.
 fn anew(hash: u64) -> bool {
-    COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || hash == GRID || emit::fences_its_group(hash)
+    COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || [GRID, PANES].contains(&hash) || emit::fences_its_group(hash) || emit::has_thirds(hash) || emit::has_told_strands(hash)
 }
 
 /// Runs `f` with the rules for program `hash` alone.
