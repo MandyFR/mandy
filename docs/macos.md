@@ -89,6 +89,9 @@ The launcher does the rest at the first PLAY (`launcher/src-tauri/src/mac_parts.
 [Apple's page](https://developer.apple.com/games/game-porting-toolkit/), for which an Apple account is enough. The launcher sees it among the downloads, or the player names the file; only version 4.0 beta 4 is
 taken, and only as Apple signed it. An app with another Wine in it gives the player's folder that one at the next PLAY, with the D3DMetal that is there.
 
+Tried on 29 December 2026 on the Mac above, with an empty home folder and Apple's image among the downloads: from the first PLAY to the game's first screen without anything else to do, and not a byte of
+the app was changed by it. (The programs were in Metal's own store already: on another Mac the first start compiles them.) On another Mac it has not been tried.
+
 Nobody's certificate has signed the app. macOS says so at the first start and does not open it: System Settings, Privacy & Security, "Open Anyway". The launcher does not update itself on a Mac yet.
 
 **Memory before a start.** The game takes up to 21 GiB of a Mac with 36 (its own and the card's together, Series X), and keeps fewer textures with less. When less is free, PLAY names the programs
