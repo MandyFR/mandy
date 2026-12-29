@@ -1571,8 +1571,15 @@ impl Recorder {
             match indirect {
                 None => list.Dispatch(groups[0], groups[1], groups[2]),
                 Some(address) => {
+                    let alone = self.program.as_ref().is_some_and(|(_, program)| program.alone);
+                    if alone {
+                        super::rays::barrier(&list);
+                    }
                     if !self.indirect(&list, 2, address) {
                         return;
+                    }
+                    if alone {
+                        super::rays::barrier(&list);
                     }
                 }
             }

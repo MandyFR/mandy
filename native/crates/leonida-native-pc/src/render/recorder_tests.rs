@@ -607,6 +607,40 @@ fn a_runaway_count_of_particles_is_held() {
     assert!(said.is_empty(), "{said:?}");
 }
 
+/// The gathers of far light stand between barriers on a Radeon alone, and do what they did there.
+#[test]
+fn a_gather_of_far_light_runs_between_barriers_on_a_radeon() {
+    use super::super::card::{Radeon, TEST_RADEON};
+    const GATHER: u64 = 0x3592_426e_3e91_42d8;
+    let Some(code) = compiled("cs_6_6", "RWByteAddressBuffer o : register(u4, space1); [numthreads(1, 1, 1)] void main() { o.InterlockedAdd(0, 1); }") else { return };
+    for (card, alone) in [(None, false), (Some(Radeon::Rdna3), true)] {
+        let data = Data { stage: COMPUTE, roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::default() }.written();
+        let object = Object { programs: vec![(5, GATHER)], parts: vec![] };
+        TEST_RADEON.set(card);
+        let desk = Desk::new("gathers", &[(GATHER, 3, 0, data, code.clone())], &[object]);
+        TEST_RADEON.set(None);
+        let Some(mut d) = desk else { return };
+        let program = d.m.take(0x130);
+        put(program + 0x108, [0xffu8; 4]);
+        put(program + 0x112, [ROOT_UAV, 1]);
+        put(program + 0x120, 1usize);
+        d.set(at::PROGRAM, program);
+        d.set(Pipe::Compute.values().3, RESULTS);
+        d.write(RESULTS, &[0]);
+        let groups = HIGH + 0x1800;
+        d.write(groups, &[3, 2, 1]);
+        TEST_RADEON.set(card);
+        // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+        unsafe { d.rec.dispatch([0; 3], Some(groups)) };
+        TEST_RADEON.set(None);
+        assert_eq!(d.rec.program.as_ref().map(|(_, p)| p.alone), Some(alone), "{card:?}");
+        assert_eq!(d.results(1), [6], "{card:?}");
+        d.rec.segment();
+        let said = d.gpu.complaints();
+        assert!(said.is_empty(), "{said:?}");
+    }
+}
+
 /// Constants read at a place a program works out: as they are within the engine's view of them, and nought past its end where they have one.
 #[test]
 fn constants_read_anywhere_end_on_amds_cards() {
