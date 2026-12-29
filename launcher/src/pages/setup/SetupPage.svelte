@@ -78,7 +78,7 @@
   })
 
   /** The folder of leonida.exe, where the runtime packages live (what `runtimes.openFolder` falls back to). */
-  const root = $derived(settings.config.paths.leonidaExe.replace(/[\\/][^\\/]+$/, ''))
+  const root = $derived(runtimes.root)
 
   async function copyRoot(): Promise<void> {
     if (!root) return

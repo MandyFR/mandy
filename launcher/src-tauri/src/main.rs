@@ -482,7 +482,7 @@ fn stop_process(state: State<'_, Launcher>) -> Reply<()> {
 async fn runtime_status(leonida_exe: PathBuf) -> Reply<Vec<runtimes::Status>> {
     async_runtime::spawn_blocking(move || {
         let root = runtimes_root(&leonida_exe).ok();
-        runtimes::here(runtimes::list(root.as_deref()))
+        runtimes::here(runtimes::list(root.as_deref()), root.as_deref().unwrap_or(Path::new("")))
     })
     .await
     .map_err(|error| error.to_string())
@@ -514,7 +514,7 @@ fn runtime_operation(
     );
     let root = runtimes_root(exe)?;
     action(&root)?;
-    Ok(runtimes::here(runtimes::list(Some(&root))))
+    Ok(runtimes::here(runtimes::list(Some(&root)), &root))
 }
 
 #[tauri::command]

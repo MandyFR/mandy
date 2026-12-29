@@ -452,6 +452,15 @@ describe('RuntimesStore.openFolder', () => {
     )
   })
 
+  test('a package that lies elsewhere than beside leonida.exe (on a Mac: in Mandy’s own folder) opens there', async () => {
+    const fsr = { ...pkg('fsr'), title: 'FSR', folder: 'fsr', root: '/Users/x/Library/Application Support/Mandy' }
+    const { store, pickFolder } = await ready({ runtimeStatus: () => Promise.resolve([fsr]) })
+    expect(store.root).toBe(fsr.root)
+    await store.openFolder('fsr')
+    const folder = `${fsr.root}/fsr`
+    expect(pickFolder).toHaveBeenCalledWith(folder, t('runtimes.folder.package_title', { name: 'FSR', folder }))
+  })
+
   test('a missing package opens the root', async () => {
     const { store, pickFolder } = await ready()
     await store.openFolder('sdl')

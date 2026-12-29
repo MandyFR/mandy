@@ -457,6 +457,9 @@ pub struct Status {
     #[serde(rename = "onRequest")]
     on_request: bool,
     license: Option<&'static str>,
+    /// The folder `folder` lies in, where that is not leonida.exe's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -541,6 +544,7 @@ fn status(root: &Path, package: &Package) -> Status {
         mismatched,
         on_request: package.on_request,
         license: package.license,
+        root: None,
     }
 }
 
@@ -587,6 +591,7 @@ pub fn list(root: Option<&Path>) -> Vec<Status> {
                     mismatched: Vec::new(),
                     on_request: package.on_request,
                     license: package.license,
+                    root: None,
                 }
             }
         })
@@ -908,9 +913,11 @@ fn is_for(id: &str, mac: bool) -> bool {
     !mac || id == "fsr"
 }
 
-/// Those of use on this system.
-pub fn here(all: Vec<Status>) -> Vec<Status> {
-    all.into_iter().filter(|status| is_for(status.id, cfg!(target_os = "macos"))).collect()
+/// Those of use on this system, which lie in `root`: said on a Mac, where that is not leonida.exe's folder.
+pub fn here(all: Vec<Status>, root: &Path) -> Vec<Status> {
+    let mac = cfg!(target_os = "macos");
+    let said = mac.then(|| root.display().to_string());
+    all.into_iter().filter(|status| is_for(status.id, mac)).map(|status| Status { root: said.clone(), ..status }).collect()
 }
 
 /// "Install All Missing" installs `package`: missing, and not one installed only on request (Intel's XeSS, only
@@ -1243,8 +1250,11 @@ mod tests {
     fn a_mac_has_amds_frame_generation_alone() {
         let of = |mac: bool| PACKAGES.iter().filter(|package| is_for(package.id, mac)).map(|package| package.id).collect::<Vec<_>>();
         assert_eq!((of(true), of(false).len()), (vec!["fsr"], PACKAGES.len()));
-        let here: Vec<_> = here(list(None)).iter().map(|status| status.id).collect();
+        let here: Vec<_> = here(list(None), Path::new("/a folder")).iter().map(|status| status.id).collect();
         assert_eq!(here, of(cfg!(target_os = "macos")));
+        // (The window goes by leonida.exe's folder unless it is told of another.)
+        let told = super::here(list(None), Path::new("/a folder")).into_iter().all(|status| status.root.is_some());
+        assert_eq!(told, cfg!(target_os = "macos"));
     }
 
     #[test]

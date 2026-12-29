@@ -62,7 +62,10 @@ pub fn check(config: &Config, state: PrepareState) -> StartCheck {
             short_of_room(&needs(config, state), SPARE, selfinstall::free_bytes, size)
         },
         memory: page_file::short(),
+        // (On a Mac nothing takes them away, and the game does without what the launcher has not fetched yet.)
         gone: process::runtime_dir(&config.paths.leonida_exe)
+            .ok()
+            .filter(|_| !cfg!(target_os = "macos"))
             .map(|root| runtimes::gone(&root, &config.paths.game_dir))
             .unwrap_or_default(),
     }
@@ -158,6 +161,20 @@ mod tests {
         config.launch.advanced = advanced.to_owned();
         // (The memory of the PC the tests run on is not theirs to say.)
         StartCheck { memory: None, ..check(&config, PrepareState::Prepared) }
+    }
+
+    /// A Mac has no antivirus that takes files away, and what is not there yet is the launcher's to fetch: the game does without meanwhile.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_is_not_told_of_a_quarantine() {
+        let game = whole_game();
+        let mut config = Config::default();
+        config.paths.game_dir = game.path().to_owned();
+        let program = tempfile::tempdir().unwrap();
+        config.paths.leonida_exe = program.path().join("leonida.exe");
+        fs::write(&config.paths.leonida_exe, b"1").unwrap();
+        assert!(!runtimes::gone(program.path(), game.path()).is_empty(), "as Windows would have it");
+        assert_eq!(check(&config, PrepareState::Prepared).gone, []);
     }
 
     /// A check that finds nothing to say.

@@ -63,6 +63,12 @@ export class RuntimesStore {
     return this.#packages
   }
 
+  /** The folder the packages lie in: leonida.exe's, unless the backend says another. */
+  get root(): string {
+    const told = this.#packages.find((p) => p.root)?.root
+    return told ?? this.#deps.config().paths.leonidaExe.replace(/[\\/][^\\/]+$/, '')
+  }
+
   /** The install or import in progress (the backend's events); null when none is. */
   get progress(): RuntimeProgress | null {
     return this.#progress
@@ -200,7 +206,7 @@ export class RuntimesStore {
    * leonida.exe. A dialog that fails is tried once more at the root; a second failure raises an error notice.
    */
   async openFolder(id: string): Promise<void> {
-    const root = this.#deps.config().paths.leonidaExe.replace(/[\\/][^\\/]+$/, '')
+    const root = this.root
     if (!root) return
     const found = this.#packages.find((p) => p.id === id)
     const sep = root.startsWith('/') ? '/' : '\\'

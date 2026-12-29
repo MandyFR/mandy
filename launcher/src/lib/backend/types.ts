@@ -320,6 +320,8 @@ export interface Package {
   onRequest?: boolean
   /** The `open_link` name of the licence its files fall under (runtimes.rs `license`). */
   license?: string | null
+  /** The folder `folder` lies in where that is not leonida.exe's: on a Mac Mandy's own (runtimes.rs `here`). */
+  root?: string
 }
 
 export interface RuntimeProgress {
