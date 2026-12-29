@@ -42,7 +42,7 @@ const UNKEPT: u32 = NOWHERE - 1;
 
 /// Kinds of structures, as the API numbers them: one of instances, one of geometry.
 pub(super) const TOP: u32 = 0;
-const BOTTOM: u32 = 1;
+pub(super) const BOTTOM: u32 = 1;
 pub(super) const ALLOW_UPDATE: u32 = 1;
 pub(super) const ALLOW_COMPACTION: u32 = 2;
 const FAST_TRACE: u32 = 4;
