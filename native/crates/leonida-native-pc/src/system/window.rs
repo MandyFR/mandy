@@ -455,7 +455,7 @@ const STILL_DOWN: isize = 1 << 30;
 /// The name of a timer.
 const HELD: usize = 0x850;
 
-fn wish(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<Wish> {
+fn wish(message: u32, wparam: WPARAM, lparam: LPARAM, awake: fn() -> bool) -> Option<Wish> {
     const ALT: isize = 1 << 29;
     const ENTER: usize = 13;
     const SC_SCREENSAVE: u32 = 0xF140;
@@ -465,7 +465,8 @@ fn wish(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<Wish> {
         WM_CLOSE | WM_DESTROY => Some(Wish::End),
         WM_SYSCOMMAND => match (wparam & 0xFFF0) as u32 {
             SC_CLOSE => Some(Wish::End),
-            SC_KEYMENU | SC_MOUSEMENU | SC_SCREENSAVE | SC_MONITORPOWER => Some(Wish::Nothing),
+            SC_KEYMENU | SC_MOUSEMENU => Some(Wish::Nothing),
+            SC_SCREENSAVE | SC_MONITORPOWER if awake() => Some(Wish::Nothing),
             _ => None,
         },
         // (Two clicks on the icon close a window; one opens that menu.)
@@ -478,7 +479,7 @@ fn wish(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<Wish> {
 }
 
 fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
-    match wish(message, wparam, lparam) {
+    match wish(message, wparam, lparam, super::comfort::keeping_awake) {
         Some(Wish::End) => {
             super::ending::end("the window was closed");
             return Some(0);
@@ -700,9 +701,17 @@ mod tests {
     }
 
     #[test]
+    fn the_power_plan_can_turn_the_screen_off() {
+        for (command, value) in [(0xF140, 0), (SC_MONITORPOWER as usize, 2)] {
+            assert_eq!(wish(WM_SYSCOMMAND, command, value, || false), None);
+            assert_eq!(wish(WM_SYSCOMMAND, command, value, || true), Some(Wish::Nothing));
+        }
+    }
+
+    #[test]
     fn messages_are_told_apart() {
         const ALT: isize = 1 << 29;
-        let of = |message, wparam: u32, lparam| wish(message, wparam as usize, lparam);
+        let of = |message, wparam: u32, lparam| wish(message, wparam as usize, lparam, || false);
         assert_eq!(of(WM_CLOSE, 0, 0), Some(Wish::End));
         // (Windows uses the lowest four bits itself.)
         assert_eq!(of(WM_SYSCOMMAND, SC_CLOSE | 3, 0), Some(Wish::End));
