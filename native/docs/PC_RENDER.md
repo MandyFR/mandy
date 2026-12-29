@@ -96,6 +96,11 @@ engine's own pacer (`classic/steady.rs`). It stands aside while pictures are gen
 under its rate (116 for 120 Hz, 138 for 144), divided by how many pictures there are to each of the engine's frames now, and never under 30. The screen's
 rate is what Windows says of the one the window is on, asked again when that changes. Off unless the player turns it on.
 
+`total_frame_rate` (`LEONIDA_NATIVE_FG_FRAME_CAP`; `LEONIDA_FG_FRAME_CAP` is handed on to it) is the player's own number for the same: the most finished
+frames a second, generated ones too. The engine's rate is that number divided by the pictures there are to each of its frames, never under 30 (or the
+number itself where that is less): four to each under a cap of 60 still shows 120, and F1 says so. `auto` is `stay_under_screen`. The lowest of all limits
+counts. Unlimited unless the player chooses.
+
 `refresh.rs` counts by the screen instead: `sync_interval` has every present wait for so many of its refreshes, and `pace` keeps each frame of the world
 for the same number of them. Its `auto` begins near 30 frames a second and goes down by a refresh every 48 frames while nearly all of them have the time
 for it; after the first one that does not hold it tries only now and then. The wait lies in the present, so the figures (F3) show it as PRESENT with a

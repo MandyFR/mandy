@@ -83,6 +83,13 @@ export const LAUNCH_FIELDS: readonly LaunchField[] = [
     control: 'select',
   },
   {
+    key: 'totalFrameRate',
+    label: 'settings.graphics.totalFrameRate.label',
+    hint: 'settings.graphics.totalFrameRate.hint',
+    control: 'select',
+    choices: ['default', 'auto', '60', '90', '116', '120', '138', '144', '158', '165', '180', '224', '240'],
+  },
+  {
     key: 'useMfgUnlocker',
     label: 'settings.upscaling.useMfgUnlocker.label',
     hint: 'settings.upscaling.useMfgUnlocker.hint',
