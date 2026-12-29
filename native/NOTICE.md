@@ -1571,3 +1571,28 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/shaders/stretch.hlsl` (`clean`), `screen.hlsl` (`lifted` in HDR)
 
 - After Tequila 0.8.2 (`6d9d9136`, `0bb9b166`, `7d757965`, `b2ede9d7`, GPL-3.0-or-later); the second is after VK 0.9.2 #1272 (GPL-3.0-or-later) there.
+
+`crates/leonida-native-pc/src/render/crawl.rs` (`WELL`, `Run`)
+
+- From Darner (`0904cb4e`, trustno1-coder, GPL-3.0-or-later): a card that goes well first and crawls later is full, and no copies for NVIDIA's cards under
+  Wine. That only looks at the world count, how many are enough, and that older notes do not count any more, is ours.
+
+`crates/leonida-native-pc/src/engine/order.rs` (`raise`)
+
+- From Darner (`878edf25`, GPL-3.0-or-later; found, made and measured by Baphomet's agent): whoever records a short job goes first too. The switch is ours.
+
+`crates/leonida-native-pc/src/render/files_card.rs` (`new_heap`, `comes`, `Making`)
+
+- From Darner (`529881de`, GPL-3.0-or-later; found, made and measured by Baphomet's agent): heaps for textures get their memory in the background. That the
+  files' thread waits for it and not the card's queue, the counts and the switch are ours.
+
+`crates/leonida-native-pc/src/render/files_card.rs` (`Heap::goes`, `Moves`)
+
+- From Darner (`738fa445`, trustno1-coder, GPL-3.0-or-later): one empty heap stays for five seconds on a full card, and what moves together does not go into
+  it. That what goes beside the card does not either, and the switch, are ours.
+
+`crates/leonida-native-pc/src/render/layouts.rs` (`Layout::Open`, `Tracker::open`, `lay_open`), `textures.rs` (`Tex::near`), `start.rs` (`rest_near`),
+`barriers_cost.rs` (the graphics queue's own home)
+
+- From Darner (`ef80b712` by Avngr001, `e2862ff6` by trustno1-coder, GPL-3.0-or-later): targets and depth rest in the graphics queue's own layout, by
+  itself with AMD's cards alone. The tests' follower of barriers is ours.

@@ -29,7 +29,7 @@ const NAMED: [usize; 2] = [36, 14];
 
 /// Without the variable: from so many frames so many are looked at, and the line comes so many later, when the card is through with them. (Lists are
 /// recorded ahead of the frame that ends, so of the first and the last one only a part is: with more of them that matters less.)
-const EVERY: u64 = 3600;
+pub(super) const EVERY: u64 = 3600;
 const LOOKED_AT: u64 = 8;
 const LATER: u64 = 12;
 /// So many frames in a row of at least this length are looked at too, and then none for that reason for so long. (One of a second or more counts for

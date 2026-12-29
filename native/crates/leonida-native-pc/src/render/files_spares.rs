@@ -39,6 +39,8 @@ pub(super) struct Place {
     pub(super) heap: usize,
     pub(super) at: u64,
     pub(super) bytes: u64,
+    /// Its heap has its memory when Windows has come so far ([`super::files_card::Card`]'s `resident`).
+    pub(super) ready: u64,
 }
 
 struct Rests<T> {
@@ -146,7 +148,7 @@ mod tests {
     const B: Shape = (3, 128, 64, 1, 7, 98);
 
     fn place(kind: usize, heap: usize, bytes: u64) -> Place {
-        Place { kind, heap, at: 0, bytes }
+        Place { kind, heap, at: 0, bytes, ready: 0 }
     }
     fn names(some: Vec<(u32, Place)>) -> Vec<u32> {
         some.into_iter().map(|(name, _)| name).collect()

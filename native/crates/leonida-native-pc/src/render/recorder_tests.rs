@@ -45,7 +45,14 @@ struct AtOnce {
     ran: Arc<Mutex<Ran>>,
     open: Mutex<HashMap<usize, (ID3D12CommandAllocator, Instant)>>,
     next: AtomicUsize,
+    /// Every list is this one, which only writes down what it is told, and none runs.
+    told: Option<ID3D12GraphicsCommandList7>,
 }
+
+// SAFETY: the list of a test, which one thread records.
+unsafe impl Send for AtOnce {}
+// SAFETY: as above.
+unsafe impl Sync for AtOnce {}
 
 impl Lists for AtOnce {
     fn open(&self, compute: bool) -> Result<Open, String> {
@@ -56,13 +63,16 @@ impl Lists for AtOnce {
             let list: ID3D12GraphicsCommandList = self.gpu.device.CreateCommandList(0, kind, &a, None).unwrap();
             let number = self.next.fetch_add(1, Relaxed);
             self.open.lock().unwrap().insert(number, (a, Instant::now()));
-            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new() })
+            let list = self.told.clone().unwrap_or_else(|| list.cast().unwrap());
+            Ok(Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new() })
         }
     }
     fn send(&self, open: Open, token: usize) {
         let allocator = self.open.lock().unwrap().remove(&open.number);
-        listing::ran(open.name, 0);
-        self.gpu.execute(&open.list);
+        if self.told.is_none() {
+            listing::ran(open.name, 0);
+            self.gpu.execute(&open.list);
+        }
         drop(allocator);
         self.ran.lock().unwrap().tokens.push(token);
     }
@@ -188,6 +198,11 @@ impl Desk {
         Self::on(Gpu::get()?, name, programs, objects)
     }
     fn on(gpu: Gpu, name: &str, programs: &[(u64, u8, u8, Vec<u8>, Vec<u8>)], objects: &[Object]) -> Option<Desk> {
+        Self::with(gpu, name, programs, objects, false, None)
+    }
+
+    /// `near`: targets and depth rest in the graphics queue's own layout; `told`: see [`AtOnce::told`].
+    fn with(gpu: Gpu, name: &str, programs: &[(u64, u8, u8, Vec<u8>, Vec<u8>)], objects: &[Object], near: bool, told: Option<ID3D12GraphicsCommandList7>) -> Option<Desk> {
         let gpu = Arc::new(gpu);
         let mut m = Memory(Vec::new());
         // (As large as the engine's: what lies in it is told from what is made for a draw by its address.)
@@ -221,7 +236,7 @@ impl Desk {
         for address in [HIGH, RESULTS] {
             space.hold(address, 1 << 16).expect("memory");
         }
-        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures").on_one_queue(near));
         let tables = Arc::new(space.near(WORDS + 16 * PIECE).expect("the tables' buffer"));
         let files = Files::new(&gpu.device).expect("the books");
         let views = Views::new(&gpu.device, space.clone(), textures.clone(), tables, files).expect("views");
@@ -233,7 +248,7 @@ impl Desk {
             Duration::from_secs(20),
         );
         let ran = Arc::new(Mutex::new(Ran::default()));
-        let lists = AtOnce { gpu: gpu.clone(), ran: ran.clone(), open: Mutex::default(), next: AtomicUsize::new(0) };
+        let lists = AtOnce { gpu: gpu.clone(), ran: ran.clone(), open: Mutex::default(), next: AtomicUsize::new(0), told };
         let r = Arc::new(Renderer::new(&gpu.device, engine, space, textures, views, programs, Arc::new(lists)).expect("the renderer"));
         let ctx = m.take(CONTEXT);
         put(ctx + at::STATUS, m.take(4));
@@ -316,6 +331,53 @@ impl Desk {
         said.retain(|s| !s.contains("did not pass any clear value"));
         assert!(said.is_empty(), "{}", said.join(" | "));
         assert!(self.r.whys.lock().unwrap().is_empty(), "{}", self.r.line());
+    }
+}
+
+/// The libraries and our own filters say their own barriers, and begin with a texture in `COMMON`: a list of our own finds it there and leaves it to rest,
+/// wherever that is. (`super::super::layouts` has a card that follows the barriers.)
+#[test]
+fn a_list_of_our_own_finds_its_textures_laid_open() {
+    use super::super::passes::{Is, turn};
+    for near in [true, false] {
+        let mut card = super::super::layouts::tests::Follower::new();
+        let Some(gpu) = Gpu::get() else { return };
+        let Some(mut d) = Desk::with(gpu, "laid open", &[], &[], near, Some(card.list.clone())) else { return };
+        let shape = |format: u32, flags: u32| [3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, format, 1, 0, 0, flags, 0u32];
+        let colour = d.r.textures.of(0xa000, &shape(28, TARGET | UNORDERED)).expect("a target");
+        card.has_new("colour", &colour);
+        let depth = d.r.textures.of(0xa100, &shape(40, DEPTH)).expect("depth");
+        card.has_new("depth", &depth);
+        let own = |list: &ID3D12GraphicsCommandList7| {
+            turn(list, &colour.resource, Is::Home, Is::Written);
+            turn(list, &colour.resource, Is::Written, Is::Home);
+            turn(list, &depth.resource, Is::Home, Is::Read);
+            turn(list, &depth.resource, Is::Read, Is::Home);
+        };
+        // SAFETY: the context's thread; a list that only writes down what it is told.
+        assert!(unsafe { d.rec.aside(&[colour.clone(), depth.clone()], own) });
+        card.follow();
+        assert_eq!(card.wrong, Vec::<String>::new(), "near: {near}");
+        let rest = if near { D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON } else { D3D12_BARRIER_LAYOUT_COMMON }.0 as u64;
+        assert!(["colour", "depth"].iter().all(|name| card.lies(name).iter().all(|&l| l == rest)), "near: {near}");
+    }
+}
+
+/// Everything rests on the title's switch for async compute: should a list for one of its other queues come all the same, the log says so.
+#[test]
+fn a_list_for_another_queue_is_told_of_where_there_should_be_none() {
+    let Some(d) = Desk::new("another queue", &[], &[]) else { return };
+    for off in [false, true] {
+        crate::engine::threads::TEST_ONE_QUEUE.set(off);
+        for compute in [false, true, true] {
+            let mut rec = Recorder::new(d.r.clone(), d.ctx, compute, Arc::default()).expect("a recorder");
+            // SAFETY: the context's thread, as in the other tests.
+            assert!(unsafe { rec.begin() });
+            rec.end();
+        }
+        crate::engine::threads::TEST_ONE_QUEUE.set(false);
+        let said: Vec<_> = d.r.whys.lock().unwrap().iter().map(|(why, n)| (why.clone(), *n)).collect();
+        assert_eq!(said, if off { vec![(ANOTHER_QUEUE.to_owned(), 2)] } else { Vec::new() });
     }
 }
 

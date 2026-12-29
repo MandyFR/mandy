@@ -503,9 +503,9 @@ impl Warp {
     }
 
     /// The picture the engine shows, turned: another one that is shown in its place, at home. None: it is shown as it is. `keeps` stays until the list has
-    /// run.
-    pub(super) fn shows(&mut self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, picture: Picture, keeps: &mut Keeps) -> Option<ID3D12Resource> {
-        if !wanted() {
+    /// run. `wants`: what [`wanted`] said when the picture was laid open for this.
+    pub(super) fn shows(&mut self, wants: bool, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, picture: Picture, keeps: &mut Keeps) -> Option<ID3D12Resource> {
+        if !wants {
             (self.made, self.shown) = (None, None);
             return None;
         }
@@ -541,6 +541,7 @@ impl Warp {
     /// which the picture has to fill; none where there is black beside it.
     pub(super) fn before_streamline(
         &mut self,
+        wants: bool,
         device: &ID3D12Device,
         list: &ID3D12GraphicsCommandList7,
         picture: Picture,
@@ -548,7 +549,7 @@ impl Warp {
         window: Option<[u32; 2]>,
         keeps: &mut Keeps,
     ) -> Option<(ID3D12Resource, Field)> {
-        if !wanted() || !tuning().generated || !tuning().field || window != Some(picture.size) {
+        if !wants || !tuning().generated || !tuning().field || window != Some(picture.size) {
             self.aside();
             return None;
         }
