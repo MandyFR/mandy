@@ -664,7 +664,7 @@ world is up, and when the card is over its budget for the first time (what Windo
 
 By itself the renderer goes by what Windows gives the game of the card's memory, and keeps a part of that free (`SHORT`, `RESERVE`). `limit.rs` takes
 less than that as the whole: `LEONIDA_NATIVE_CARD_BUDGET_MB`, or the menu's "Video memory limit" while the game runs. It is a limit of the whole card, as
-the system's own tools show it: what other programs hold comes off it (a quarter of it at the most), looked at every three seconds and followed by steps of
+the system's own tools show it: what other programs hold comes off it (an eighth of it at the most), looked at every three seconds and followed by steps of
 128 MiB. Everything that asks how much there is goes
 by it: whether a card counts as a small one (at the start only), when textures of the files are taken away, the figures, the log.
 
