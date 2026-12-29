@@ -71,6 +71,7 @@ mod script_end;
 mod script_rate;
 mod shader;
 mod slot_pools;
+mod sooner;
 mod spare_jobs;
 mod stream_speed;
 mod subrender;
@@ -376,6 +377,12 @@ impl Command {
     fn starts_title(&self) -> bool {
         matches!(self, Command::Run { execute: true, .. })
     }
+
+    /// Whether this makes shaders and pipelines and never plays.
+    #[cfg_attr(not(windows), expect(dead_code))]
+    fn only_prepares(&self) -> bool {
+        matches!(self, Command::Warm { .. } | Command::FirstStart { .. })
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -416,6 +423,10 @@ fn main() -> Result<()> {
         .is_ok_and(|cli| cli.command.starts_title())
         .then(leonida_hle::modules::xmem::reserve_low4g_cushion);
     agility::choose();
+    #[cfg(windows)]
+    if cli.as_ref().is_ok_and(|cli| cli.command.only_prepares()) {
+        agility::windows_own();
+    }
     leonida_core::logging::init();
     if let Some(low_memory) = low_memory {
         low_memory.log("at the start");
@@ -573,7 +584,11 @@ fn main() -> Result<()> {
         }
         #[cfg(windows)]
         // On this base: the pipelines folder is the one `run` takes for this executable (`first_start::ensure`).
-        Command::FirstStart { game } => known_build::check(&game).and_then(|()| first_start::run(&game)),
+        // (Of the engine the player chose. `run` starts this for the usual one alone.)
+        Command::FirstStart { game } => known_build::check(&game).and_then(|()| match native::prepare(&game) {
+            Some(ended) => ended,
+            None => first_start::run(&game),
+        }),
         Command::Config => show_config(),
         Command::Recommend { exe, apply, decline } => {
             #[cfg(windows)]

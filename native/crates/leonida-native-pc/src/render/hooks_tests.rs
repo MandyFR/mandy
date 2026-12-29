@@ -3,7 +3,7 @@
 use std::sync::Mutex;
 
 use super::super::super::screen::{Asked, Screen};
-use super::super::super::{hooks, objects, objects::tests::call, on256, submit::Submission};
+use super::super::super::{hooks, objects, objects::tests::call, on256, rings, rows_asked, submit::Submission};
 use super::*;
 use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc};
 
@@ -207,6 +207,7 @@ const HEAP_ROOM: usize = 0x4E3_19C0;
 const MATERIAL_ROOM: usize = 0xF_9F00;
 const MATERIALS: usize = 0x760_E158;
 const PAGE: usize = 0x49B0;
+const ASYNC_PAGE: usize = 0x3_1B90;
 /// The frame heaps: what has them begin anew, and the function that calls it with every frame; how far each is used.
 const HEAPS_TURN: usize = 0x267_84B0;
 const HEAPS_TURN_CODE: &[u8] = &[0x48, 0x83, 0xEC, 0x28];
@@ -285,11 +286,12 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
 
     // With one function that is another than it should be nothing is put in.
     let functions = hooks::places();
-    assert_eq!(functions.len(), 85);
+    assert_eq!(functions.len(), 86);
     // (The engine's allocator is only called: it goes on to the test's.)
     let there = [&[0x48, 0xB8][..], &(memory as *const () as usize).to_le_bytes(), &[0xFF, 0xE0]].concat();
     let all = [functions, vec![(MEMORY, &*there.leak(), false), (COPIES, COPIES_CODE, false), (INSISTS, INSISTS_CODE, false), (FIT, FIT_CODE, false), (HEAPS_TURN, HEAPS_TURN_CODE, true), (HEAPS_TURNED_TOO, HEAPS_TURNED_TOO_CODE, false), (HEAPS_TURNED, HEAPS_TURNED_CODE, false), (DESCRIBE_DRAW, HEAPS_TURN_CODE, true), (DESCRIBES, DESCRIBES_CODE, false)]].concat();
-    let all = [all, on256::places().into_iter().map(|(place, was)| (place, was, false)).collect()].concat();
+    let all = [all, vec![(rings::STAMPED, rings::ENTRY, true)]].concat();
+    let all = [all, on256::places().into_iter().chain(rows_asked::places()).map(|(place, was)| (place, was, false)).collect()].concat();
     let base = image(&all, &[0xA94_3AA8, 0xA94_37B0, 0x75E_7408, FRAMES, SIZES, LISTS_GONE, TRANSIENT, MATERIALS, FRAME_HEAPS, COUNTED, COUNT, VIEW_POOL, MATERIALS_USED, BYTES_MOST]);
     BASE.store(base, Relaxed);
     put(base + 0xA94_3AA8, d.records);
@@ -460,9 +462,11 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     // SAFETY: as above.
     assert_eq!(unsafe { get::<[u64; 2]>(to) }, [0x8000_1000, 0]);
     // A page, and the frame heaps' turn.
-    assert_eq!(at_place!(PAGE, fn(usize, usize, usize) -> u64)(1, 2, 3), 0x101);
+    let (from, room) = (d.m.of([0x7000_0000usize]), d.m.of([0x1_FFE8usize]));
+    assert_eq!(at_place!(PAGE, fn(usize, usize, usize) -> u64)(ctx, from, room), 0x101);
+    assert_eq!(at_place!(ASYNC_PAGE, fn(usize, usize, usize) -> u64)(ctx, from, room), 0x101);
     at_place!(HEAPS_TURNED, fn())();
-    assert_eq!(calls().iter().map(|c| c.0).collect::<Vec<_>>(), [PAGE, HEAPS_TURN]);
+    assert_eq!(calls().iter().map(|c| c.0).collect::<Vec<_>>(), [PAGE, ASYNC_PAGE, HEAPS_TURN]);
     // The record of a draw reaches the card, though nobody says that it is written: in the part of the frames' data the processor reads too.
     let (draw, record) = (d.m.take(0x68), d.arena + (1 << 20) + 0x5c);
     put(draw + 0x60, record);
@@ -521,8 +525,34 @@ fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {
     assert_eq!(at_place!(UNLOCK, fn(usize) -> u64)(lock), 0x101);
     assert_eq!((calls()[0].0, on_card(&d)), (UNLOCK, 32));
     plain(RELEASE, buffer, 0);
+    // The bounds of the particles are the card's alone. Its processor has what the card wrote when the list behind the ring's note is through.
+    let ring = d.m.take(0x60);
+    put(ring + 8, buffer);
+    put(ring + 0x50, 0x8000_0001u32);
+    put(buffer + 8, 512u32);
+    put(buffer + 0xc, [28u16, 0x88, 2]);
+    plain(CREATE, buffer, 0);
+    // SAFETY: as above: the processor writes that memory in place.
+    unsafe { d.r.space.pointer(AT as u64).unwrap().cast::<u32>().write(33) };
+    let there = || unsafe { get::<u32>(AT) };
+    assert_eq!(at_place!(rings::STAMPED, fn(usize, usize) -> u64)(ring, ctx), 0x101);
+    at_place!(WAIT, fn(usize, u64, u64) -> u64)(b, 0x1234, 9);
+    assert_eq!(calls().iter().map(|c| (c.0, c.1[0], c.1[1])).collect::<Vec<_>>(), [(rings::STAMPED, ring as u64, ctx as u64), (WAIT, b as u64, 0x1234)]);
+    assert_eq!(there(), 32);
+    (0..1000).for_each(rings::landed);
+    assert_eq!(there(), 33);
+    // One that is gone before the list is through gets nothing.
+    // SAFETY: as above.
+    unsafe { d.r.space.pointer(AT as u64).unwrap().cast::<u32>().write(34) };
+    at_place!(rings::STAMPED, fn(usize, usize) -> u64)(ring, ctx);
+    at_place!(WAIT, fn(usize, u64, u64) -> u64)(b, 0x1234, 9);
+    calls();
+    plain(RELEASE, buffer, 0);
+    (0..1000).for_each(rings::landed);
+    assert_eq!(there(), 33);
     // A buffer of constants the engine takes memory for: ours takes it, on 256 bytes, and the bytes are in it before the engine's function.
     let made = |bind: u16, init: usize| {
+        put(buffer + 8, 16u32);
         put(buffer + 0xc, [48u16, bind]);
         put(buffer + 0x10, 0b1_0001u16);
         *ASKED.lock().unwrap() = [0; 4];
@@ -598,8 +628,8 @@ fn structures_without_rays(d: &mut Desk, base: usize, b: usize) {
         ask(0x99, record + 0x28, 0, &mut sizes);
     }
     assert_eq!(sizes, [0; 3]);
-    // Where the engine can do without there is none; where it insists there is some, or its own function stops the program.
-    assert_eq!(at_place!(STRUCTURE_MEMORY, fn(u64, u8) -> u64)(sizes[0], 1), 0);
+    // Where the engine can do without (its stretch) there is none; where it insists there is some, or its own function stops the program.
+    assert_eq!(at_place!(STRUCTURE_MEMORY, fn(u64, u8) -> u64)(sizes[0], 0), 0);
     let at = at_place!(INSISTS, fn(u64) -> u64)(sizes[0]);
     assert!(d.r.rays.at(at).is_some_and(|(len, built)| len >= 256 && built.is_none()));
     // It has it built then: nothing is, and nothing goes wrong.

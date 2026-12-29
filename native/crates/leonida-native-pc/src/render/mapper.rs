@@ -20,6 +20,7 @@ use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
 use windows::core::Interface;
 
 use super::carry::Carrier;
+use super::mirror::Mirror;
 use crate::d3d::err;
 use crate::engine::order::above_the_rest;
 
@@ -386,6 +387,9 @@ impl Mapper {
             // SAFETY: our fence; without an event the call returns when it has come so far.
             let _ = unsafe { self.fence.SetEventOnCompletion(n, Default::default()) };
         }
+        if let Some(c) = &self.carrier {
+            c.settle();
+        }
     }
 
     /// The fence's value behind all that was asked for before, which is on its way to the queue.
@@ -430,10 +434,33 @@ impl Mapper {
         Ok(())
     }
 
+    /// What is marked there goes to the card with the next lists. (Nowhere without copies.)
+    pub(super) fn mirrors(&self, mirrors: Vec<Mirror>) {
+        if let Some(c) = &self.carrier {
+            c.mirrors(mirrors);
+        }
+    }
+
     /// The engine's processor says a word: `true` if it gets its value from the card, behind what is on its way there.
     pub(super) fn says(&self, word: &ID3D12Fence, value: u64) -> bool {
         // (If that fails the device is gone, and the next call says it.)
         self.carrier.as_ref().is_some_and(|c| c.say(word, value, |own| self.mapped(own)).unwrap_or(false))
+    }
+
+    /// Sends all that the processor wrote before. [`Self::is_there`] says of the number whether the card has it. (Without copies it always has.)
+    pub(super) fn copies_sent(&self) -> u64 {
+        // (If that fails the device is gone, and the next call says it.)
+        self.carrier.as_ref().map_or(0, |c| c.sent(|own| self.mapped(own)).unwrap_or(0))
+    }
+
+    /// The queue such copies go on.
+    #[cfg(test)]
+    pub(super) fn copies_queue(&self) -> Option<&ID3D12CommandQueue> {
+        self.carrier.as_ref().map(|c| c.queue())
+    }
+
+    pub(super) fn is_there(&self, n: u64) -> bool {
+        self.carrier.as_ref().is_none_or(|c| c.is_there(n))
     }
 
     /// Sends such copies a moment after they were asked for, until the process ends. (At once back where there are none.)

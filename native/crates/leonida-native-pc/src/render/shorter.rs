@@ -88,7 +88,7 @@ fn off() -> &'static Off {
 /// A program's signature: stream, name, index, meaning, type, register, components, precision of each entry.
 type Signature = Vec<(u32, Vec<u8>, [u32; 6])>;
 
-fn signature(code: &[u8], name: &[u8; 4]) -> Option<Signature> {
+pub(super) fn signature(code: &[u8], name: &[u8; 4]) -> Option<Signature> {
     let Some(part) = part(code, name) else { return Some(Vec::new()) };
     let word = |at: usize| Some(u32::from_le_bytes(part.get(at..at.checked_add(4)?)?.try_into().ok()?));
     let mut out = (0..word(0)? as usize)
@@ -124,10 +124,24 @@ pub(super) fn of(hash: u64, stage: Stage, bindings: &[u8], code: &[u8]) -> Optio
     on(ON_NVIDIA.load(Relaxed), off(), hash, stage, bindings, code)
 }
 
+/// Another name when others of these run: a preparation from before has their pipelines with other programs ([`super::prepare`]).
+pub(super) fn named() -> super::compiled::Name {
+    named_by(ON_NVIDIA.load(Relaxed), off(), ALL)
+}
+
+fn named_by(nvidia: bool, off: &Off, all: &[Shorter]) -> super::compiled::Name {
+    use super::compiled::{NAMELESS, name};
+    let run = all.iter().filter(|s| (nvidia || !s.nvidia) && !off.has(s.hash));
+    run.fold(NAMELESS, |of, s| name(name(of, &s.hash.to_le_bytes()), blake3::hash(s.code).as_bytes()))
+}
+
 fn on(nvidia: bool, off: &Off, hash: u64, stage: Stage, bindings: &[u8], code: &[u8]) -> Option<&'static [u8]> {
     let one = ALL.iter().find(|s| s.hash == hash && s.stage == stage && (nvidia || !s.nvidia))?;
     (!off.has(hash) && one.fits(bindings, code)).then_some(one.code)
 }
+
+#[cfg(test)]
+mod alike;
 
 #[cfg(test)]
 mod tests {
@@ -161,6 +175,15 @@ mod tests {
         }
     }
 
+    /// A preparation counts for the programs it was made with.
+    #[test]
+    fn others_have_another_name() {
+        let all = named_by(true, &Off::None, ALL);
+        assert_eq!(all, named_by(true, &Off::None, ALL));
+        let other = [named_by(true, &Off::All, ALL), named_by(false, &Off::None, ALL), named_by(true, &Off::Some(vec![ALL[0].hash]), ALL), named_by(true, &Off::None, &ALL[1..])];
+        assert!(other.iter().all(|o| *o != all));
+    }
+
     #[test]
     fn the_switch_takes_words_and_programs() {
         for nvidia in [false, true] {
@@ -181,7 +204,7 @@ mod tests {
         let pack = super::super::pack::Pack::open(&super::super::pack::tests::real()).unwrap();
         ON_NVIDIA.store(true, Relaxed);
         // (It is read once: another test may have asked before the card was said.)
-        assert_eq!(*off(), Off::None, "to be run alone, or with LEONIDA_NATIVE_SHORTER=1");
+        assert_eq!(*off(), Off::None, "to be run with LEONIDA_NATIVE_SHORTER=1");
         let runs = |s: &&Shorter| pack.program(s.hash, s.stage).is_ok_and(|p| *p.code == *s.code);
         let not: Vec<_> = ALL.iter().filter(|s| !runs(s)).map(|s| format!("{:016x} {:?}", s.hash, s.stage)).collect();
         assert!(not.is_empty(), "{} of {} do not run: {not:?}", not.len(), ALL.len());

@@ -4,7 +4,7 @@
 //! before anything is made: a card that is not enough is named together with all it lacks.
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -47,17 +47,24 @@ unsafe fn asked<T: Default>(device: &ID3D12Device, group: D3D12_FEATURE) -> T {
 pub(super) enum Radeon {
     /// The RX 6000 cards, and those inside a processor of that time.
     Rdna2,
-    /// The RX 7000 cards for sure.
+    /// The RX 7000 cards, and those inside a processor that go with them ([`goes_with_rx_7000`]).
     Rdna3,
     /// Every other.
     Later,
+}
+
+/// Whether a card inside a processor counts as an RX 7000, by its number: the Radeon 740M to 780M, and those of the half step after, the 840M to 890M and
+/// the 8000S. They have the same driver paths, and what is spared the RX 7000 cards there (origin: NOTICE.md). `LEONIDA_NATIVE_INSIDE_AS_RX7000=0`: no.
+fn goes_with_rx_7000(device: u32, asked: Option<&str>) -> bool {
+    asked.map(str::trim) != Some("0") && matches!(device, 0x15bf | 0x15c8 | 0x164f | 0x1900 | 0x1901 | 0x150e | 0x1586 | 0x1114 | 0x1902)
 }
 
 impl Radeon {
     /// By a card's maker and number. (`leonida_native_pack`'s `is_rdna2` has the same numbers.)
     fn of(vendor: u32, device: u32) -> Option<Radeon> {
         (vendor == 0x1002).then_some(match device {
-            0x744c | 0x747e | 0x73f0 | 0x7480 | 0x7483 | 0x7499 | 0x749f => Radeon::Rdna3,
+            0x7440..=0x749f | 0x73f0 => Radeon::Rdna3,
+            _ if goes_with_rx_7000(device, std::env::var("LEONIDA_NATIVE_INSIDE_AS_RX7000").ok().as_deref()) => Radeon::Rdna3,
             0x73a0..=0x73ff | 0x7420..=0x743f | 0x163f | 0x1435 | 0x1681 | 0x164e | 0x13c0 | 0x1506 => Radeon::Rdna2,
             _ => Radeon::Later,
         })
@@ -66,10 +73,51 @@ impl Radeon {
 
 static RADEON: OnceLock<Option<Radeon>> = OnceLock::new();
 
+/// Intel's cards by their kind, told apart as the classic renderer does (`leonida-gpu`, `arc.rs`): what their driver is spared goes by that ([`intel`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Intel {
+    /// The Arc A series, and the graphics of a Core Ultra 100 or 200H on the same driver.
+    First,
+    /// The Arc B series, and the graphics of a Core Ultra 200V.
+    Second,
+    /// Every other: numbers nobody here knows.
+    Other,
+}
+
+impl Intel {
+    /// By a card's maker and number.
+    fn of(vendor: u32, device: u32) -> Option<Intel> {
+        (vendor == 0x8086).then_some(match device & 0xff00 {
+            0x5600 | 0x7d00 => Intel::First,
+            0xe200 | 0x6400 => Intel::Second,
+            _ => Intel::Other,
+        })
+    }
+
+    /// Whether it gets what only costs time on the first kind, which ran without.
+    pub(super) fn careful(self) -> bool {
+        self != Intel::First
+    }
+
+    /// For what was seen on the B series alone.
+    pub(super) fn second(self) -> bool {
+        self == Intel::Second
+    }
+
+    /// For what every kind gets.
+    pub(super) fn any(self) -> bool {
+        true
+    }
+}
+
+static INTEL: OnceLock<Option<Intel>> = OnceLock::new();
+
 #[cfg(test)]
 thread_local! {
     /// What [`radeon`] says on this thread (tests).
     pub(super) static TEST_RADEON: std::cell::Cell<Option<Radeon>> = const { std::cell::Cell::new(None) };
+    /// The same for [`intel`].
+    pub(super) static TEST_INTEL: std::cell::Cell<Option<Intel>> = const { std::cell::Cell::new(None) };
 }
 
 /// Which of AMD's cards the renderer's is, if it is one. (Nobody's until there is one.)
@@ -79,6 +127,30 @@ pub(super) fn radeon() -> Option<Radeon> {
         return Some(kind);
     }
     RADEON.get().copied().flatten()
+}
+
+/// Which of Intel's cards the renderer's is, if it is one with Intel's own driver: not under Wine. (Nobody's until there is one.)
+pub(super) fn intel() -> Option<Intel> {
+    #[cfg(test)]
+    if let Some(kind) = TEST_INTEL.get() {
+        return Some(kind);
+    }
+    INTEL.get().copied().flatten()
+}
+
+/// Whether the renderer's card is one of Intel's, whoever's driver it has.
+pub(super) fn intels() -> bool {
+    intel().is_some() || super::figures::card_ids().is_some_and(|(vendor, ..)| vendor == 0x8086)
+}
+
+/// Whether something Intel's driver is spared is on: what its switch says (`asked`: `0` or `off`, `1` or `on`), else what `usual` says of the
+/// renderer's card. Never by itself with another maker's.
+pub(super) fn for_intel(asked: Option<&str>, usual: fn(Intel) -> bool) -> bool {
+    match asked.map(str::trim) {
+        Some("0" | "off") => false,
+        Some("1" | "on") => true,
+        _ => intel().is_some_and(usual),
+    }
 }
 
 impl Can {
@@ -117,6 +189,12 @@ impl Can {
     }
 }
 
+/// Whether the device is there, in words for the log: who failed first is told by it, for behind a card that is gone every call fails.
+pub(super) fn standing(device: &ID3D12Device) -> String {
+    // SAFETY: a plain query.
+    unsafe { device.GetDeviceRemovedReason() }.map_or_else(|why| format!("gone ({:#010x})", why.code().0), |()| "there".to_owned())
+}
+
 /// How much of ray tracing a device has (`D3D12_RAYTRACING_TIER_…`): from 1.1 on ordinary programs trace, from 1.0 on it builds structures.
 pub(super) fn rays_of(device: &ID3D12Device) -> i32 {
     // SAFETY: a plain query with the structure it is for.
@@ -129,11 +207,31 @@ pub(super) fn traces() -> bool {
     get().is_none_or(|c| *TRACES.get_or_init(|| rays_of(&c.device) >= D3D12_RAYTRACING_TIER_1_1.0))
 }
 
+/// The card has no memory but the PC's: it is one inside a processor. (`false` while there is none.)
+pub(super) fn shares_memory() -> bool {
+    get().is_some_and(|c| c.shares)
+}
+
+/// Whether its memory is the PC's.
+fn is_inside_the_processor(device: &ID3D12Device) -> bool {
+    // SAFETY: a plain query with the structure it is for.
+    unsafe { asked::<D3D12_FEATURE_DATA_ARCHITECTURE>(device, D3D12_FEATURE_ARCHITECTURE) }.UMA.as_bool()
+}
+
+/// The memory of a card with `own` bytes. One that `shares` the PC's has a corner of it by name (128 MiB on Intel's, often 512 on AMD's), and may use the
+/// `half` of what is left that Windows lets every card have: with the corner a third of it counts, for the game needs the rest. (By the corner alone the
+/// game aimed for 43 MiB of textures. That both count: origin: NOTICE.md)
+fn memory_for(own: u64, half: u64, shares: bool) -> u64 {
+    if shares { own + half / 3 * 2 } else { own }
+}
+
 /// The card's device and the queue for graphics, once [`make`] has made them, and the bytes of memory it has.
 pub(super) struct Card {
     pub(super) device: ID3D12Device,
     pub(super) graphics: ID3D12CommandQueue,
     pub(super) memory: u64,
+    /// That is the PC's own ([`shares_memory`]).
+    shares: bool,
     /// (Kept, so that the samplers keep their places.)
     _samplers: sampler_places::Taken,
 }
@@ -160,15 +258,50 @@ pub(super) fn pretended(room: u64) -> u64 {
 
 /// So much of what Windows gives us is left free, or the card's memory is short.
 const SHORT: u64 = 768 << 20;
+/// And so much more until it is not any longer: what goes back at once, or beside the card, would else come and go from frame to frame.
+/// (origin: NOTICE.md)
+const NOT_SHORT: u64 = SHORT + (256 << 20);
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
+/// What Windows gave us of the card's memory when it was last asked (0: it was not, or does not say).
+static ROOM: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// What [`short`] and [`room`] say to a test, on its thread alone.
+    pub(super) static TEST_SHORT: std::cell::Cell<Option<(bool, u64)>> = const { std::cell::Cell::new(None) };
+}
 
 /// A frame ended: whether the card's memory is short is looked at anew.
 pub(super) fn look() {
-    IS_SHORT.store(memory_used().is_some_and(|[used, room]| used + SHORT > room), Relaxed);
+    let there = memory_used();
+    ROOM.store(there.map_or(0, |[_, room]| room), Relaxed);
+    IS_SHORT.store(there.is_some_and(|[used, room]| is_short(IS_SHORT.load(Relaxed), used, room)), Relaxed);
+}
+
+fn is_short(was: bool, used: u64, room: u64) -> bool {
+    used + if was { NOT_SHORT } else { SHORT } > room
+}
+
+/// How much of the card's memory Windows gives us, if it says so.
+pub(super) fn room() -> Option<u64> {
+    #[cfg(test)]
+    if let Some((_, room)) = TEST_SHORT.get() {
+        return Some(room);
+    }
+    Some(ROOM.load(Relaxed)).filter(|&room| room != 0)
+}
+
+/// Whether that is little: no memory is kept in reserve there that something else could have.
+pub(super) fn small() -> bool {
+    room().is_some_and(|room| room <= 10 << 30)
 }
 
 /// Whether the card's memory is short: what is only kept for the next one who might want it goes back at once then.
 pub(super) fn short() -> bool {
+    #[cfg(test)]
+    if let Some((short, _)) = TEST_SHORT.get() {
+        return short;
+    }
     IS_SHORT.load(Relaxed)
 }
 
@@ -379,10 +512,12 @@ fn device_of(card: &IDXGIAdapter1) -> Result<ID3D12Device, String> {
 pub struct Enough {
     pub name: String,
     pub memory: u64,
-    /// Whose programs it runs, in one word: `nvidia-32`, `amd-64-rdna2`, and with `-without-rays` behind it for one that traces none.
+    /// Whose programs it runs, in one word: `nvidia-32`, `amd-64-rdna2`, `intel-32`, and with `-without-rays` behind it for one that traces none.
     pub kind: String,
     /// The processor writes its memory in place (Resizable BAR).
     pub in_place: bool,
+    /// The cards that came before it, the chosen one among them, each with what it lacks.
+    pub passed: Vec<String>,
 }
 
 /// The card this renderer would draw with, or what each of this PC's lacks. Nothing stays of the devices it asks.
@@ -403,23 +538,26 @@ pub fn enough() -> Result<Enough, String> {
         if lacks.is_empty() {
             // SAFETY: a plain query with the structure it is for.
             let lanes = unsafe { asked::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>(&device, D3D12_FEATURE_D3D12_OPTIONS1) }.WaveLaneCountMax;
-            let kind = kind_of(said.VendorId, said.DeviceId, lanes, can.rays >= D3D12_RAYTRACING_TIER_1_1.0);
-            return Ok(Enough { name, memory: said.DedicatedVideoMemory as u64, kind, in_place: can.in_place });
+            let kind = kind_of(said.VendorId, said.DeviceId, lanes, can.rays >= D3D12_RAYTRACING_TIER_1_1.0, crate::panels::on_wine());
+            let memory = memory_for(said.DedicatedVideoMemory as u64, said.SharedSystemMemory as u64, is_inside_the_processor(&device));
+            return Ok(Enough { name, memory, kind, in_place: can.in_place, passed: refused });
         }
         refused.push(format!("{name} does not have {}", lacks.join(", ")));
     }
     Err(if refused.is_empty() { "this PC has no graphics card".into() } else { refused.join("; ") })
 }
 
-/// The word `make-pack --card` takes (`leonida_native_pack::Card` reads it).
-fn kind_of(vendor: u32, device: u32, lanes: u32, rays: bool) -> String {
+/// The word `make-pack --card` takes (`leonida_native_pack::Card` reads it). Under Wine (`wine`) another compiler than the maker's takes the programs.
+fn kind_of(vendor: u32, device: u32, lanes: u32, rays: bool, wine: bool) -> String {
     let maker = match vendor {
         driver_profile::NVIDIA => "nvidia",
         0x1002 => "amd",
+        _ if !wine && Intel::of(vendor, device).is_some() => "intel",
         _ => "other",
     };
     let care = match Radeon::of(vendor, device) {
         Some(Radeon::Rdna2) => "-rdna2",
+        Some(Radeon::Rdna3) if !wine => "-rdna3",
         Some(_) => "-later",
         None => "",
     };
@@ -480,10 +618,20 @@ pub(super) fn make() -> Result<(), String> {
         tracing::info!("PC renderer: the card: {name}, {} MiB, driver {version}; {can:x?}", said.DedicatedVideoMemory >> 20);
         renewed::drawn_with(said.VendorId, crate::panels::on_wine());
         super::shorter::drawn_with(said.VendorId);
+        super::packed::drawn_with(said.VendorId, crate::panels::on_wine());
+        super::woven::drawn_with(said.VendorId, crate::panels::on_wine());
         if let Some(kind) = *RADEON.get_or_init(|| Radeon::of(said.VendorId, said.DeviceId)) {
             tracing::info!("PC renderer: one of AMD's cards ({kind:?}, {:#06x}): made for with the care its driver wants", said.DeviceId);
         }
-        let _ = CARD.set(Card { device, graphics, memory: said.DedicatedVideoMemory as u64, _samplers: samplers });
+        if let Some(kind) = *INTEL.get_or_init(|| Intel::of(said.VendorId, said.DeviceId).filter(|_| !crate::panels::on_wine())) {
+            tracing::info!("PC renderer: one of Intel's cards ({kind:?}, {:#06x}): made for with the care its driver wants", said.DeviceId);
+        }
+        let shares = is_inside_the_processor(&device);
+        let memory = memory_for(said.DedicatedVideoMemory as u64, said.SharedSystemMemory as u64, shares);
+        if shares {
+            tracing::info!("PC renderer: the card shares the PC's memory: {} MiB of it count as the card's", memory >> 20);
+        }
+        let _ = CARD.set(Card { device, graphics, memory, shares, _samplers: samplers });
         return Ok(());
     }
     Err(if refused.is_empty() { "this PC has no graphics card".into() } else { refused.join("; ") })
@@ -492,6 +640,24 @@ pub(super) fn make() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_card_is_short_until_there_is_some_more_room() {
+        const MIB: u64 = 1 << 20;
+        let room = 7000 * MIB;
+        let with_left = |was, left| is_short(was, room - left, room);
+        assert_eq!([with_left(false, SHORT), with_left(false, SHORT - 1)], [false, true]);
+        assert_eq!([with_left(true, SHORT), with_left(true, NOT_SHORT - 1), with_left(true, NOT_SHORT)], [true, true, false]);
+    }
+
+    #[test]
+    fn a_card_inside_a_processor_has_a_part_of_the_pcs_memory() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(memory_for(8 * GIB, 16 * GIB, false), 8 * GIB, "a card with its own");
+        assert_eq!(memory_for(GIB / 8, 15 * GIB, true), 10 * GIB + GIB / 8, "an Arc B390 in a PC with 30 GiB");
+        assert_eq!(memory_for(GIB / 8, 6 * GIB, true), 4 * GIB + GIB / 8);
+        assert_eq!(memory_for(8 * GIB, 12 * GIB, true), 16 * GIB, "what the player set aside for it comes on top");
+    }
 
     #[test]
     fn a_card_that_is_not_enough_is_told_all_it_lacks() {
@@ -516,16 +682,51 @@ mod tests {
     fn amds_cards_are_told_apart() {
         let of = |device| Radeon::of(0x1002, device);
         assert_eq!([0x73df, 0x73ff, 0x73ef].map(of), [Some(Radeon::Rdna2); 3]);
-        assert_eq!([0x744c, 0x73f0].map(of), [Some(Radeon::Rdna3); 2]);
-        assert_eq!([0x7550, 0x7590, 0x15bf].map(of), [Some(Radeon::Later); 3]);
+        assert_eq!([0x744c, 0x73f0, 0x7470, 0x7499].map(of), [Some(Radeon::Rdna3); 4]);
+        assert_eq!([0x7550, 0x7590, 0x74a1].map(of), [Some(Radeon::Later); 3]);
+        // Inside a processor: a 780M, an 890M, an 8060S; then the Steam Deck's, a 680M and a Ryzen 7000's.
+        assert_eq!([0x15bf, 0x150e, 0x1586].map(of), [Some(Radeon::Rdna3); 3]);
+        assert_eq!([0x163f, 0x1681, 0x164e].map(of), [Some(Radeon::Rdna2); 3]);
+        assert!(goes_with_rx_7000(0x15bf, Some("x")) && !goes_with_rx_7000(0x15bf, Some(" 0 ")) && !goes_with_rx_7000(0x7550, None));
         assert_eq!(Radeon::of(0x10de, 0x73df), None);
     }
 
     #[test]
+    fn intels_cards_are_told_apart() {
+        let of = |device| Intel::of(0x8086, device);
+        assert_eq!([0x56a0, 0x56a5, 0x7d55].map(of), [Some(Intel::First); 3], "an A770, an A380, a Core Ultra 7 155H");
+        assert_eq!([0xe20b, 0x64a0].map(of), [Some(Intel::Second); 2], "a B580, a Core Ultra 7 258V");
+        assert_eq!([0x9a49, 0xb080].map(of), [Some(Intel::Other); 2], "what is not known here");
+        for maker in [0x10de, 0x1002, 0x1414, 0] {
+            assert!([0xe20b, 0x56a0, 0x2820].iter().all(|&device| Intel::of(maker, device).is_none()), "{maker:#x}");
+        }
+    }
+
+    #[test]
+    fn what_intels_driver_is_spared_goes_by_the_card_and_its_switch() {
+        let said = |asked| [for_intel(asked, Intel::any), for_intel(asked, Intel::careful)];
+        assert_eq!([said(None), said(Some("?"))], [[false; 2]; 2], "no card of Intel's");
+        assert_eq!([said(Some(" 1 ")), said(Some("off"))], [[true; 2], [false; 2]]);
+        for (card, usual) in [(Intel::First, [true, false]), (Intel::Second, [true, true]), (Intel::Other, [true, true])] {
+            TEST_INTEL.set(Some(card));
+            assert_eq!([said(None), said(Some("0")), said(Some("on"))], [usual, [false; 2], [true; 2]], "{card:?}");
+        }
+        TEST_INTEL.set(None);
+        TEST_RADEON.set(Some(Radeon::Rdna3));
+        assert_eq!(said(None), [false; 2], "one of AMD's");
+        TEST_RADEON.set(None);
+    }
+
+    #[test]
     fn a_cards_kind_is_one_word() {
-        let of = |vendor, device, lanes| kind_of(vendor, device, lanes, true);
-        assert_eq!([of(0x10de, 0x2820, 32), of(0x1002, 0x73df, 64), of(0x1002, 0x744c, 64), of(0x8086, 0xe20b, 0)], ["nvidia-32", "amd-64-rdna2", "amd-64-later", "other-32"]);
-        assert_eq!(kind_of(0x10de, 1, 32, false), "nvidia-32-without-rays");
+        let of = |vendor, device, lanes| kind_of(vendor, device, lanes, true, false);
+        assert_eq!([of(0x10de, 0x2820, 32), of(0x1002, 0x73df, 64), of(0x1002, 0x744c, 64), of(0x8086, 0xe20b, 0)], ["nvidia-32", "amd-64-rdna2", "amd-64-rdna3", "intel-32"]);
+        assert_eq!(kind_of(0x10de, 1, 32, false, false), "nvidia-32-without-rays");
+        // (RX 9070 XT, and one nobody here knows: they keep the packs they have.)
+        assert_eq!([of(0x1002, 0x7550, 64), of(0x1002, 1, 64)], ["amd-64-later"; 2]);
+        assert_eq!(kind_of(0x1002, 0x744c, 64, true, true), "amd-64-later");
+        // Under Wine Intel's cards have another compiler, and what no maker's care is for is `other` anywhere.
+        assert_eq!([kind_of(0x8086, 0xe20b, 32, true, true), kind_of(0x5143, 1, 0, true, false)], ["other-32", "other-32"]);
     }
 
     #[test]

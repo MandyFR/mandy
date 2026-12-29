@@ -68,6 +68,11 @@ pub fn misfit(handed: &[Value], taken: &[Value], behind_mesh: bool) -> Option<St
     })
 }
 
+/// How many components of their own (not the hardware's) programs hand on: what NVIDIA's cards keep room for behind a mesh program.
+pub(super) fn components(handed: &[Value]) -> u32 {
+    handed.iter().filter(|v| v.system == 0).map(|v| v.columns.count_ones()).sum()
+}
+
 fn values(code: &[u8], part: &[u8; 4]) -> Result<Vec<Value>, String> {
     read(code, part).ok_or_else(|| format!("a program whose {} part does not read", String::from_utf8_lossy(part)))
 }

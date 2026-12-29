@@ -8,7 +8,7 @@
 //! * **Listened to** ([`listened`]): what becomes of its lists, buffers, views, the arena and the frame.
 //!
 //! Nothing here may unwind into the engine: a panic is counted and the call returns.
-use std::cell::{Cell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
@@ -19,6 +19,7 @@ use super::buffers::Buffers;
 use super::clock;
 use super::device::Device;
 use super::engine::{self, COMPUTE_BLOCK, GRAPHICS_BLOCK, at, block, rva};
+use super::filled::{self, Filled};
 use super::given_back::GivenBack;
 use super::labels;
 use super::objects;
@@ -27,6 +28,7 @@ use super::pool::{MORE, Pool};
 use super::present::FrameEnd;
 use super::screen::Screen;
 use super::recorder::{Inbox, Recorder, Renderer, Said, Work, waiting};
+use super::noughts::Noughts;
 use super::sheet::Sheets;
 use super::stock::Stock;
 use super::submit::Submission;
@@ -43,6 +45,8 @@ struct Context {
     /// A command of this context is being recorded.
     busy: Cell<bool>,
     object: Kept,
+    /// What it put into its pages of the frames' memory.
+    filled: RefCell<Filled>,
 }
 
 // SAFETY: one thread at a time records into a context of the engine's, and only that one touches what is in the cells; the engine hands
@@ -111,6 +115,7 @@ struct State {
     /// What the last turn of the frame heaps found that the engine had not said ([`Stock::unsaid`]).
     unsaid: Mutex<String>,
     sheets: Mutex<Sheets>,
+    noughts: Mutex<Noughts>,
     panics: AtomicU64,
     report: Report,
     spreads: bool,
@@ -178,7 +183,7 @@ impl State {
         let c = known.unwrap_or_else(|| {
             let mut all = self.contexts.write().unwrap_or_else(|e| e.into_inner());
             all.entry(ctx).or_insert_with(|| {
-                Box::leak(Box::new(Context { ctx, inbox: Arc::default(), recorder: UnsafeCell::new(None), busy: Cell::new(false), object: Kept::default() }))
+                Box::leak(Box::new(Context { ctx, inbox: Arc::default(), recorder: UnsafeCell::new(None), busy: Cell::new(false), object: Kept::default(), filled: RefCell::default() }))
             })
         });
         LAST.set(Some(c));
@@ -199,7 +204,7 @@ fn with(ctx: usize, compute: bool, what: &'static str, f: impl FnOnce(&mut Recor
         s.r.why(&format!("{what} inside another command of its context"));
         return;
     }
-    let done = catch_unwind(AssertUnwindSafe(|| {
+    let done = crate::engine::phases::ours(|| catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: this thread has the context, and nothing else has the cell as long as it is marked busy.
         let cell = unsafe { &mut *c.recorder.get() };
         if cell.is_none() {
@@ -211,7 +216,7 @@ fn with(ctx: usize, compute: bool, what: &'static str, f: impl FnOnce(&mut Recor
         if let Some(r) = cell {
             f(r);
         }
-    }));
+    })));
     c.busy.set(false);
     if done.is_err() {
         s.panicked(what);
@@ -232,6 +237,14 @@ pub(super) fn recording(token: usize, f: impl FnOnce(&mut Recorder)) {
     };
     if let Some((ctx, compute)) = found {
         with(ctx, compute, "the upscaler", f);
+    }
+}
+
+/// The card's work on a buffer that the engine's processor reads later is recorded, all of it ([`super::rings`]).
+pub(super) fn ring_written(ctx: usize, object: usize) {
+    if let Some((address, len)) = STATE.get().and_then(|s| s.buffers.on_card(object)) {
+        // SAFETY: a call of the engine's: its context, which this thread has.
+        with(ctx, false, "ring_written", |r| unsafe { r.bytes_back(object, address, len) });
     }
 }
 
@@ -414,7 +427,12 @@ extern "system" fn before(first: usize, which: u32, second: usize, third: u64) {
         listening("a segment's end", |s| {
             if let Some(c) = s.context(ctx) {
                 // SAFETY: as above.
-                unsafe { c.object.ends(ctx + if p.compute { COMPUTE_BLOCK } else { GRAPHICS_BLOCK }) };
+                let place = unsafe {
+                    let b = ctx + if p.compute { COMPUTE_BLOCK } else { GRAPHICS_BLOCK };
+                    c.object.ends(b);
+                    get::<usize>(b + filled::PLACE)
+                };
+                c.filled.borrow_mut().ends(place).for_each(|(at, bytes)| s.r.space.page_filled(at, bytes));
             }
         });
     }
@@ -540,7 +558,7 @@ macro_rules! slots {
     ($($slot:ident)*) => { $(static $slot: AtomicUsize = AtomicUsize::new(0);)* };
 }
 slots! { O_TAKE O_ASYNC_TAKE O_FIRST_USE O_VIEW O_ARENA O_MATERIAL O_CREATE O_UNLOCK O_RELEASE O_FRAME_END }
-slots! { O_TABLE_VIEW O_TABLE_UNORDERED O_TABLE_CONSTANTS O_TABLE_BYTES O_FRAMES_LAID_OUT O_FRAMES_SHARED_OUT O_PAGE O_HEAP_ROOM }
+slots! { O_TABLE_VIEW O_TABLE_UNORDERED O_TABLE_CONSTANTS O_TABLE_BYTES O_FRAMES_LAID_OUT O_FRAMES_SHARED_OUT O_PAGE O_ASYNC_PAGE O_HEAP_ROOM }
 slots! { O_VERTICES_DENTED O_VERTICES_EDITED O_VERTICES_MIXED }
 
 /// The engine is about to take a list from its pool.
@@ -761,8 +779,24 @@ extern "system" fn heap_room(bytes: u64, align: u64, heap: u64) -> u64 {
 extern "system" fn page(ctx: usize, pointer: usize, bytes: usize) -> u64 {
     let from = Instant::now();
     let result = original!(O_PAGE, fn(usize, usize, usize) -> u64, ctx, pointer, bytes);
-    listening("a page", |s| s.stock.page(from.elapsed()));
+    listening("a page", |s| {
+        s.stock.page(from.elapsed());
+        filled(s, ctx, GRAPHICS_BLOCK, pointer, bytes);
+    });
     result
+}
+extern "system" fn async_page(ctx: usize, pointer: usize, bytes: usize) -> u64 {
+    let result = original!(O_ASYNC_PAGE, fn(usize, usize, usize) -> u64, ctx, pointer, bytes);
+    listening("an async page", |s| filled(s, ctx, COMPUTE_BLOCK, pointer, bytes));
+    result
+}
+/// The context's block names the page before still; where the new one is and how much room it has stands where the engine is told.
+fn filled(s: &State, ctx: usize, block: usize, pointer: usize, bytes: usize) {
+    if let Some(c) = s.context(ctx) {
+        // SAFETY: a context of the engine's that this thread has, and two variables of its caller's, which were filled just now.
+        let (place, from, bytes) = unsafe { (get::<usize>(ctx + block + filled::PLACE), get::<usize>(pointer), get::<usize>(bytes)) };
+        c.filled.borrow_mut().page(place, from, bytes);
+    }
 }
 
 /// In place of the engine's call that has the frame heaps begin anew.
@@ -1024,6 +1058,7 @@ extern "system" fn frame_ends() -> u64 {
                 }
             }
             s.sheets.lock().unwrap_or_else(|e| e.into_inner()).frame(r);
+            s.noughts.lock().unwrap_or_else(|e| e.into_inner()).frame(r);
         });
         s.r.frame();
         super::frames::ends(s.r.counts.draws.load(Relaxed));
@@ -1111,9 +1146,12 @@ impl State {
             23 => other(super::lead::line()),
             24 => other(super::tick::line()),
             25 => other(super::warp::line()),
-            26 => other(super::streamline::line()),
-            27 => crate::engine::jobs::lines().into_iter().for_each(|line| tracing::info!("{line}")),
-            28 => super::work::line().into_iter().for_each(ours),
+            26 => {
+                other(super::streamline::line());
+                super::smooth::line().into_iter().for_each(ours);
+            }
+            27 => crate::engine::jobs::lines().into_iter().chain(crate::engine::waits::lines()).for_each(|line| tracing::info!("{line}")),
+            28 => super::work::line().into_iter().chain(super::noted::line()).for_each(ours),
             29 => clock::running().filter(|_| clock::wanted() > 0).into_iter().for_each(|clock| ours(clock.line())),
             30 => self.say_unsaid(),
             31 => super::strangers::watch(),
@@ -1270,6 +1308,7 @@ fn hooks() -> Vec<Hook> {
         0xCC_8170 R15_R14_R13 frames_shared_out O_FRAMES_SHARED_OUT;
         0x4E3_19C0 HEAP_ROOM heap_room O_HEAP_ROOM;
         0x49B0 R15_R14_RSI page O_PAGE;
+        0x3_1B90 R15_R14_RSI async_page O_ASYNC_PAGE;
         0x249_0DA0 ROOM room;
         0x249_2130 ROOM_ASYNC async_room;
         0xF_9F00 R15_R14_R12 material_room O_MATERIAL;
@@ -1316,7 +1355,7 @@ pub(super) unsafe fn install(base: usize, r: Arc<Renderer>, lists: Arc<Submissio
     }
     let moved = |address, len| listening("a buffer's views", |s| s.r.views.moved(address, len));
     let buffers = Buffers::new(r.space.clone(), Box::new(|record| listening("constants' record", |s| s.view(record, 0))), Box::new(moved));
-    let state = State { base, r, lists, screen, device, buffers, pool: Pool::default(), left: Left::new(base), given_back: GivenBack::new(base + rva::VIEW_POOL), stock: Stock::new(base), turns: Turns::new(base), contexts: RwLock::default(), frame_end: FrameEnd::new(), unsaid: Mutex::default(), sheets: Mutex::default(), panics: AtomicU64::new(0), report: Report::default(), spreads: super::stays_on("LEONIDA_NATIVE_REPORT_SPREAD") };
+    let state = State { base, r, lists, screen, device, buffers, pool: Pool::default(), left: Left::new(base), given_back: GivenBack::new(base + rva::VIEW_POOL), stock: Stock::new(base), turns: Turns::new(base), contexts: RwLock::default(), frame_end: FrameEnd::new(), unsaid: Mutex::default(), sheets: Mutex::default(), noughts: Mutex::default(), panics: AtomicU64::new(0), report: Report::default(), spreads: super::stays_on("LEONIDA_NATIVE_REPORT_SPREAD") };
     if STATE.set(state).is_err() {
         return Err("the PC renderer is installed already".into());
     }
@@ -1339,6 +1378,7 @@ pub(super) unsafe fn install(base: usize, r: Arc<Renderer>, lists: Arc<Submissio
             .map_err(|e| format!("the description of a draw: {e}"))?;
         rays::install(base)?;
         on256::install(base)?;
+        super::rings::install(base);
         super::rows_asked::install(base);
     }
     tracing::info!("PC renderer: {} functions of the engine's are replaced or watched", table.len());

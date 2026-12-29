@@ -9,6 +9,65 @@ pub(crate) struct Gpu {
     pub(crate) queue: ID3D12CommandQueue,
 }
 
+/// How many tests have the card now, or `ALONE`.
+static HAVE: (std::sync::Mutex<u32>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+const ALONE: u32 = u32::MAX;
+
+/// A test's turn on the card: beside others, or alone ([`Gpu::alone`]). It is its thread's, and goes with it: some tests keep what they made, the device
+/// too, until the program ends.
+struct Turn(u32);
+
+thread_local! {
+    static TURN: std::cell::RefCell<Option<Turn>> = const { std::cell::RefCell::new(None) };
+}
+
+impl Turn {
+    fn take(alone: bool) {
+        TURN.with_borrow_mut(|mine| {
+            if mine.as_ref().is_some_and(|turn| turn.0 == ALONE || !alone) {
+                return;
+            }
+            // (Its own beside others would be one to wait for.)
+            *mine = None;
+            // Those beside others wait for one that is alone, not for one that would like to be: a test's second thread would wait for its first.
+            let busy = |have: &mut u32| if alone { *have > 0 } else { *have == ALONE };
+            let mut have = HAVE.1.wait_while(HAVE.0.lock().unwrap_or_else(|e| e.into_inner()), busy).unwrap_or_else(|e| e.into_inner());
+            *have = if alone { ALONE } else { *have + 1 };
+            *mine = Some(Turn(if alone { ALONE } else { 1 }));
+        });
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *HAVE.0.lock().unwrap_or_else(|e| e.into_inner()) -= self.0;
+        HAVE.1.notify_all();
+    }
+}
+
+#[test]
+fn who_has_the_card_alone_has_it_alone() {
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    let now = &AtomicU32::new(0);
+    std::thread::scope(|s| {
+        for i in 0..12 {
+            s.spawn(move || {
+                let alone = i % 3 == 0;
+                // Twice is once, and who had it beside others may have it alone.
+                Turn::take(alone && i % 2 == 0);
+                Turn::take(alone);
+                let others = now.fetch_add(1, SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                if alone {
+                    assert_eq!((others, now.load(SeqCst)), (0, 1));
+                }
+                now.fetch_sub(1, SeqCst);
+            });
+        }
+    });
+    assert_eq!(now.load(SeqCst), 0);
+}
+
 pub(crate) fn committed(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> ID3D12Resource {
     let mut r: Option<ID3D12Resource> = None;
     let desc = D3D12_RESOURCE_DESC {
@@ -43,9 +102,30 @@ pub(crate) fn unlocker() {
     });
 }
 
+/// The test that loses the card is the one that fails, not only those behind it. (Declared first, this goes last: behind what the test made.)
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        // SAFETY: a plain query.
+        let lost = unsafe { self.device.GetDeviceRemovedReason() };
+        assert!(std::thread::panicking() || lost.is_ok(), "this test lost the card: {lost:?}");
+    }
+}
+
 impl Gpu {
     /// `None` without a card, or where it may not be used (the test passes by).
     pub(crate) fn get() -> Option<Gpu> {
+        Gpu::with(false)
+    }
+
+    /// The same for a test that has the card wait until the test says so, and with nobody beside it: what others hand in stands in the card's line then, and
+    /// where Windows moves memory for them it waits for that line with the driver's lock held. The test that would let the card go on waits for that lock:
+    /// all stood still, once in some twenty runs.
+    pub(crate) fn alone() -> Option<Gpu> {
+        Gpu::with(true)
+    }
+
+    fn with(alone: bool) -> Option<Gpu> {
+        Turn::take(alone);
         // SAFETY: plain creations.
         unsafe {
             if std::env::var("LEONIDA_NATIVE_D3D_DEBUG").is_ok_and(|v| v == "1") {
@@ -62,6 +142,16 @@ impl Gpu {
             let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).ok()?;
             Some(Gpu { device, queue })
         }
+    }
+
+    /// The same for a test that needs the processor to see the card's memory: without Resizable BAR it says so and passes by.
+    pub(crate) fn seen() -> Option<Gpu> {
+        let gpu = Gpu::get()?;
+        if super::cvv::has(&gpu.device) {
+            return Some(gpu);
+        }
+        println!("skipped: no Resizable BAR");
+        None
     }
 
     /// Records with `f`, runs it and waits for it.

@@ -32,10 +32,14 @@ pub fn on() -> bool {
     *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_SHADER_REPLACE_FALLBACK"))
 }
 
-/// Whether the precompile ended a process for `why` because it had said nothing for too long.
+/// Whether the precompile ended a process for `why` because it had said nothing for too long, or took too much memory
+/// ([`GREW`]): either way the driver's compiler found no end.
 pub fn hung(why: &str) -> bool {
-    why.starts_with("hung for ")
+    why.starts_with("hung for ") || why.starts_with(GREW)
 }
+
+/// How the reason of a process begins that the precompile ended for the memory it took.
+pub const GREW: &str = "took ";
 
 /// One line of `warm-bad.txt` as the precompile reads it under `fingerprint`: the key it lists and the reason it gives
 /// ([`known::bad_why`]). Comments, an interrupted process's lines and another fingerprint's are none.
@@ -175,6 +179,7 @@ mod tests {
         assert_eq!(stands(&[CRASH], true), (Suspect, Suspect), "it may have been ended from outside");
         assert_eq!(stands(&[CRASH, CRASH_TWICE], true), (to_try, Out));
         assert_eq!(stands(&[HUNG], true), (to_try, Suspect), "nobody else's doing");
+        assert_eq!(stands(&["took 6.1 GB of memory (9.0 GB of RAM and 12.0 GB of commit left)"], true), (to_try, Suspect));
         assert_eq!(stands(&[HUNG, "hung for 180 s (twice)"], true), (to_try, Out), "as 2.2.1 wrote it");
         assert_eq!(stands(&[HUNG, MADE], true), (Translated { proven: true }, Clear));
         // The line of a first end goes once it is made.

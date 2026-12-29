@@ -55,43 +55,73 @@ pub(crate) fn pc_format(format: u32) -> u32 {
     }
 }
 
-/// The typeless format of a family (itself for a format alone).
-pub(crate) fn family(format: u32) -> u32 {
-    const FAMILIES: [(u32, u32); 22] = [
-        (1, 4),
-        (5, 8),
-        (9, 14),
-        (15, 18),
-        (19, 22),
-        (23, 25),
-        (27, 32),
-        (33, 38),
-        (39, 43),
-        (44, 47),
-        (48, 52),
-        (53, 59),
-        (60, 65),
-        (70, 72),
-        (73, 75),
-        (76, 78),
-        (79, 81),
-        (82, 84),
-        (90, 91),
-        (92, 93),
-        (94, 96),
-        (97, 99),
-    ];
+/// The first format of each family and its last.
+const FAMILIES: [(u32, u32); 22] = [
+    (1, 4),
+    (5, 8),
+    (9, 14),
+    (15, 18),
+    (19, 22),
+    (23, 25),
+    (27, 32),
+    (33, 38),
+    (39, 43),
+    (44, 47),
+    (48, 52),
+    (53, 59),
+    (60, 65),
+    (70, 72),
+    (73, 75),
+    (76, 78),
+    (79, 81),
+    (82, 84),
+    (90, 91),
+    (92, 93),
+    (94, 96),
+    (97, 99),
+];
+
+const fn looked_for(format: u32) -> u32 {
+    let mut n = 0;
+    while n < FAMILIES.len() {
+        if FAMILIES[n].0 <= format && format <= FAMILIES[n].1 {
+            return FAMILIES[n].0;
+        }
+        n += 1;
+    }
     match format {
         87 => 90,
         88 => 92,
-        f => FAMILIES.iter().find(|&&(first, last)| (first..=last).contains(&f)).map_or(f, |&(first, _)| first),
+        f => f,
     }
 }
 
-/// The formats of a family that say how the bits are read, but for depth's own (20, 40, 45, 55: no view of a colour texture has them).
+/// [`looked_for`] of the formats up to 99; those past them are alone. (origin: NOTICE.md)
+static FAMILY: [u8; 100] = {
+    let (mut all, mut format) = ([0; 100], 0);
+    while format < all.len() {
+        all[format] = looked_for(format as u32) as u8;
+        format += 1;
+    }
+    all
+};
+
+/// The typeless format of a family (itself for a format alone).
+pub(crate) fn family(format: u32) -> u32 {
+    if super::shortcuts() { FAMILY.get(format as usize).map_or(format, |&f| f.into()) } else { looked_for(format) }
+}
+
+/// Depth's own: no view of a colour texture has them.
+fn of_depth(format: u32) -> bool {
+    matches!(format, 20 | 40 | 45 | 55)
+}
+
+/// The formats of a family that say how the bits are read, but for depth's own.
 pub(crate) fn members(format: u32) -> impl Iterator<Item = u32> {
     let f = family(format);
-    (1..=99u32).filter(move |&m| m != f && family(m) == f && !matches!(m, 20 | 40 | 45 | 55))
+    // (A family begins with itself. The two that stand before theirs, 87 and 88, are members too.)
+    let first = if f == 90 || f == 92 { 87 } else { f };
+    (first.max(1)..=99u32).filter(move |&m| m != f && family(m) == f && !of_depth(m))
 }
 
 /// The format says how wide its channels are and not what they hold.
@@ -301,6 +331,19 @@ mod tests {
     }
     fn uav(format: u32, first: u64, count: u32, stride: u32, flags: u32) -> [u32; 10] {
         [format, BUFFER, first as u32, (first >> 32) as u32, count, stride, 0, 0, flags, 0]
+    }
+
+    #[test]
+    fn the_table_of_families_says_what_the_list_does() {
+        for format in (0..300).chain([u32::MAX]) {
+            assert_eq!(family(format), looked_for(format), "{format}");
+            assert_eq!(FAMILY.get(format as usize).map_or(format, |&f| f.into()), looked_for(format), "{format}");
+            let f = looked_for(format);
+            let all: Vec<u32> = (1..=99).filter(|&m| m != f && looked_for(m) == f && !matches!(m, 20 | 40 | 45 | 55)).collect();
+            assert_eq!(members(format).collect::<Vec<_>>(), all, "{format}");
+        }
+        assert_eq!((members(87).collect::<Vec<_>>(), members(98).collect::<Vec<_>>()), (vec![87, 91], vec![98, 99]));
+        assert!(typeless(90) && !typeless(87) && !typeless(10_000));
     }
 
     #[test]

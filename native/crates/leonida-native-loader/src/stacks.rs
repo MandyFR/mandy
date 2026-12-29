@@ -3,20 +3,22 @@
 //! [`dump_stacks_on_schedule`], to find what a title waits on.
 
 use std::ffi::c_void;
+use std::sync::OnceLock;
 
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationThread, ThreadBasicInformation, ThreadQuerySetWin32StartAddress,
 };
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree, STATUS_NO_MORE_ENTRIES, STATUS_PENDING};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext, RtlLookupFunctionEntry,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
-    SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, GetThreadId, OpenThread, ResumeThread,
+    SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
 use crate::crash::{MAX_FRAMES, locate, unwind_into, within_limits};
@@ -69,7 +71,7 @@ impl Thread {
     /// All but the calling one. (Those that end in the meantime are left out.)
     pub fn others() -> Vec<Thread> {
         within_limits();
-        ids_of_others().into_iter().filter_map(Thread::open).collect()
+        ids_one_by_one().unwrap_or_else(ids_in_snapshot).into_iter().filter_map(Thread::open).collect()
     }
 
     fn open(id: u32) -> Option<Thread> {
@@ -80,8 +82,11 @@ impl Thread {
             return None;
         }
         let mut thread = Thread { id, handle, teb: std::ptr::null() };
-        thread.teb = thread.basic()?.teb;
-        (!thread.teb.is_null()).then_some(thread)
+        let basic = thread.basic()?;
+        thread.teb = basic.teb;
+        // (None: it has ended. It is still counted among the process's as long as anybody has it open. Wine keeps the address of an ended one's
+        // block; that it has ended its status says.)
+        (!thread.teb.is_null() && basic.exit_status == STATUS_PENDING).then_some(thread)
     }
 
     /// The system's number for it.
@@ -158,7 +163,49 @@ impl Drop for Thread {
     }
 }
 
-fn ids_of_others() -> Vec<u32> {
+/// `NtGetNextThread` (windows-sys does not have it): opens the thread of a process that comes behind `before`, the first for none.
+type NextThread =
+    unsafe extern "system" fn(process: HANDLE, before: HANDLE, access: u32, attributes: u32, flags: u32, next: *mut HANDLE) -> i32;
+
+fn next_thread() -> Option<NextThread> {
+    static IT: OnceLock<Option<NextThread>> = OnceLock::new();
+    *IT.get_or_init(|| {
+        let name: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+        // SAFETY: a module that is always there; the function has the signature above.
+        unsafe {
+            let it = GetProcAddress(GetModuleHandleW(name.as_ptr()), c"NtGetNextThread".as_ptr().cast())?;
+            Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, NextThread>(it))
+        }
+    })
+}
+
+/// Asks for this process's threads alone. Windows' snapshot has those of every program, thousands, and takes tens of milliseconds to go through,
+/// with a view of it mapped and taken away again for each.
+fn ids_one_by_one() -> Option<Vec<u32>> {
+    let next_thread = next_thread()?;
+    let (mut ids, mut last) = (Vec::new(), std::ptr::null_mut());
+    // SAFETY: plain queries; each handle is ours and is closed once, behind the call that goes on from it.
+    unsafe {
+        loop {
+            let mut next = std::ptr::null_mut();
+            let status = next_thread(GetCurrentProcess(), last, THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &mut next);
+            if !last.is_null() {
+                CloseHandle(last);
+            }
+            match status {
+                0 => ids.push(GetThreadId(next)),
+                STATUS_NO_MORE_ENTRIES => break,
+                _ => return None,
+            }
+            last = next;
+        }
+        ids.retain(|&id| id != 0 && id != GetCurrentThreadId());
+    }
+    Some(ids)
+}
+
+/// The same where the system has no such call, or it fails.
+fn ids_in_snapshot() -> Vec<u32> {
     // SAFETY: plain queries and a snapshot of this process's threads.
     let (me, process, snapshot) = unsafe {
         (
@@ -313,6 +360,7 @@ mod tests {
         let all = Thread::others();
         // SAFETY: a plain query.
         assert!(all.iter().all(|t| t.id() != unsafe { GetCurrentThreadId() }));
+        assert!(ids_one_by_one().is_some_and(|ids| ids.contains(&id)) && ids_in_snapshot().contains(&id));
         let thread = all.into_iter().find(|t| t.id() == id).expect("it is among them");
         assert_eq!(thread.name(), "the one that waits");
         let (mut frames, here) = (Vec::new(), Thread::function(stands_here as *const () as u64));
@@ -328,9 +376,10 @@ mod tests {
         assert!(found(&frames), "{:?}", frames.iter().map(|&pc| locate(pc as usize)).collect::<Vec<_>>());
         go_on.send(()).unwrap();
         assert_eq!(one.join().unwrap(), id);
-        // One that has ended has no stack any more.
+        // One that has ended has no stack any more, and is not listed although we have it open.
         thread.stack(&mut frames);
         assert!(frames.is_empty());
+        assert!(Thread::others().iter().all(|t| t.id() != id));
         assert_eq!(Thread::function(0x10), 0x10);
     }
 }

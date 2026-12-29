@@ -253,7 +253,7 @@ impl Field {
             b.gone.extend(freed.into_iter().map(|h| (sent, h)));
         }
         while b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done()) {
-            b.gone.pop_front();
+            super::slow::freed(b.gone.pop_front());
         }
     }
 

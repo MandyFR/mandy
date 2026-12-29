@@ -1400,6 +1400,8 @@ extern "system" fn present(
     }
     // Outside of it: its three minutes run on where no picture was given.
     crate::cardawake::presented(crate::draw::drawn());
+    // F1's "Measure in the game", while it does.
+    crate::measured::presented(crate::draw::drawn());
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);

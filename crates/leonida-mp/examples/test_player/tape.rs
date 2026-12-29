@@ -66,6 +66,7 @@ pub fn is_kept(bytes: &[u8], host: u32) -> Option<Vec<u8>> {
         MycpPacket::Cars(p) => (p.host_peer_id, p.cars.iter().all(|car| car.net_id != leonida_mp::cars::PLAYERS_OWN)),
         MycpPacket::Event(e) => (e.peer_id, is_of_the_street(&e.kind)),
         MycpPacket::StorySync(_)
+        | MycpPacket::StoryAt(_)
         | MycpPacket::PartySync(_)
         | MycpPacket::Chat(_)
         | MycpPacket::KillNotice(_)

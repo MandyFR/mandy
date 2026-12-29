@@ -503,6 +503,10 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
         input_method(window, wparam != 0);
         return Some(0);
     }
+    // (Who measures latency: `render/reflex.rs`.)
+    if leonida_core::pcl::arrived(message) {
+        return Some(0);
+    }
     // (Windows then sends the same once more letter by letter, which goes nowhere.)
     if message == WM_IME_COMPOSITION
         && lparam as u32 & GCS_RESULTSTR != 0

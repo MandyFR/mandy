@@ -634,8 +634,8 @@ fn in_vain(target: Target, (width, height): (u32, u32)) -> bool {
     match target {
         // (The interface is as wide as such a picture.)
         Target::HudPlacement => u64::from(width) * 9 <= u64::from(height) * 16,
-        // (It has no picture of its own then: [`interface`].)
-        Target::HudScale => (width, height) == (3840, 2160),
+        // (It has no picture of its own: [`interface`].)
+        Target::HudScale => engine::budget::own_plane((width, height)).is_none(),
         // (On a card that has none of it.)
         Target::FrameWarp | Target::FrameWarpReach => !crate::render::warp::offered(),
         _ => false,
@@ -961,11 +961,9 @@ unsafe fn interface(block: Block, output: (u32, u32)) {
     const HEIGHT: usize = 0x640;
     // SAFETY: by contract; read in the engine's code.
     unsafe {
-        if output == (3840, 2160) {
-            block.put(OWN, Kind::Bool, 0.0);
-        } else {
-            block.put(OWN, Kind::Bool, 1.0);
-            let (w, h) = engine::budget::interface_size(output.0, output.1);
+        let own = engine::budget::own_plane(output);
+        block.put(OWN, Kind::Bool, f64::from(own.is_some()));
+        if let Some((w, h)) = own {
             block.put(WIDTH, Kind::U32, f64::from(w));
             block.put(HEIGHT, Kind::U32, f64::from(h));
         }
@@ -1026,6 +1024,9 @@ extern "system" fn apply(manager: usize, block: *mut u8, flag: u32) -> u64 {
             // SAFETY: the program of this build, which makes its pictures after this.
             if let Err(why) = unsafe { engine::budget::fit(base, w, h) } {
                 tracing::error!("{why}");
+                engine::budget::no_room_apart();
+                // SAFETY: the engine's settings, which it is about to copy.
+                unsafe { interface(Block(block), (w, h)) };
             }
         }
     }
@@ -1038,6 +1039,11 @@ extern "system" fn apply(manager: usize, block: *mut u8, flag: u32) -> u64 {
 
 /// Something waits for the engine to hear of it.
 static CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a change is still to be handed to the engine.
+pub(crate) fn changes() -> bool {
+    CHANGED.load(Acquire)
+}
 static ASKED: AtomicUsize = AtomicUsize::new(0);
 /// So much memory of the card's may be in pictures the engine gave up for the change before when it hears of the next: a change may have it make
 /// all of them anew, and there is not room for many sets of them.
@@ -1182,6 +1188,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
             engine::shapes::fit(base, w, h)?;
             if engine::budget::wide() {
                 engine::wide_interface::install(base)?;
+                // (What F3 shows stands at the left end of the game's interface, which is the screen's now.)
+                leonida_native_menu::hud::interface_to_the_edges();
                 // (A mod may have its own there. The map works without it.)
                 if let Err(why) = engine::map_cursor::install(base, engine::budget::interface_size(w, h)) {
                     tracing::warn!("{why}");
@@ -1292,7 +1300,7 @@ mod tests {
     #[test]
     fn what_mandys_files_say_counts_over_this_engines_own() {
         let mut all = opts("upscaler_mode = quality\nfirst_person = on\nvignette = off\npace = 2\n");
-        follow(&mut all, &leonida_native_menu::given("upscaler_mode = balanced\n", "", None));
+        follow(&mut all, &leonida_native_menu::given("upscaler_mode = balanced\n", "", None, Default::default()));
         let text = |all: &mut [Opt], key: &str| {
             let o = opt(all, key);
             o.pick.map_or("default", |i| o.def.choices[i].text)
@@ -1309,7 +1317,7 @@ mod tests {
         std::fs::write(&theirs, "picture_preset = ps5-pro\nrt_local_shadows = ultra\nvignette = on ; mine\n").unwrap();
         let start = || {
             let mut opts = options(&own, &file::File::parse(""));
-            follow(&mut opts, &leonida_native_menu::given(&std::fs::read_to_string(&theirs).unwrap(), "", None));
+            follow(&mut opts, &leonida_native_menu::given(&std::fs::read_to_string(&theirs).unwrap(), "", None, Default::default()));
             let off = without_what_lost_the_card(&own, &mut opts, |key| leonida_native_menu::turn_off(&at, key));
             (off.map(|(key, _)| key), opts.iter().find(|o| o.def.key == "rt_local_shadows").unwrap().value())
         };
@@ -1508,12 +1516,12 @@ mod tests {
             assert_eq!(b.get(height_at, Kind::U32), 1080.0);
             super::interface(b, (5120, 1440));
             assert_eq!([0x638, 0x63C, 0x640].map(|at| b.get(at, if at == 0x638 { Kind::Bool } else { Kind::U32 })), [1.0, 7680.0, 2160.0]);
-            // As large as the interface's picture: it needs none.
+            // As large as the interface's picture: that is kept apart all the same.
             let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(""), output: None, changed: Vec::new(), applied_lod: None };
             b.put(width_at, Kind::U32, 3840.0);
             b.put(height_at, Kind::U32, 2160.0);
             assert!(applying(&mut s, b).unwrap().ends_with("the picture is 3840x2160"));
-            assert_eq!(b.get(0x638, Kind::Bool), 0.0);
+            assert_eq!([0x638, 0x63C, 0x640].map(|at| b.get(at, if at == 0x638 { Kind::Bool } else { Kind::U32 })), [1.0, 3840.0, 2160.0]);
         }
         // One the player chose stays; another shape and a larger picture come out of the options together.
         let of = |text: &str| chosen(&opts(text)).map(|(shape, _)| (shape.output, shape.smaller));
@@ -1735,7 +1743,7 @@ mod tests {
         assert!(something.iter().all(|key| !hidden.contains(key)), "{hidden:?}");
         assert!(choose("no such thing", None).is_err());
         assert!(in_vain(Target::HudPlacement, (2560, 1440)) && !in_vain(Target::HudPlacement, (3440, 1440)));
-        assert!(in_vain(Target::HudScale, (3840, 2160)) && !in_vain(Target::HudScale, (2560, 1440)));
+        assert!(!in_vain(Target::HudScale, (3840, 2160)) && !in_vain(Target::HudScale, (2560, 1440)));
     }
 
     #[test]

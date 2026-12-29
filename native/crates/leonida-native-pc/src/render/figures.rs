@@ -98,7 +98,7 @@ pub(super) fn runs_as() -> String {
     let textures = crate::system::streamed_aim().map_or(String::new(), |[used, aim]| format!(", streamed {} of {} MiB aimed for", used >> 20, aim >> 20));
     format!(
         "runs as: {}, {width}x{height} by {drawn}, rays {}, ray reconstruction {:?}, {generated}, reflex {}, hdr {}{textures}, {} recording threads",
-        crate::system::model(),
+        crate::start::runs_as(),
         if made.rays { "on" } else { "OFF" },
         made.reconstruction,
         made.reflex,
@@ -113,13 +113,14 @@ pub(super) fn over_budget() -> Option<String> {
     let k = kept();
     let mib = |bytes: u64| bytes >> 20;
     Some(format!(
-        "OVER THE CARD'S BUDGET by {} MiB: textures of files {} (and {} kept for later, {} free in their heaps), what is drawn into {}, buffers {}",
+        "OVER THE CARD'S BUDGET by {} MiB: textures of files {} (and {} kept for later, {} free in their heaps), what is drawn into {}, buffers {}, all the rest {}",
         mib(used - room),
         mib(k.files),
         mib(k.later),
         mib(k.free),
         mib(k.drawn),
-        mib(k.buffers)
+        mib(k.buffers),
+        mib(k.rest(used))
     ))
 }
 
@@ -135,6 +136,19 @@ pub(crate) struct Kept {
     pub(crate) drawn: u64,
     /// The title's memory that the card reads: buffers, and the frames' data.
     pub(crate) buffers: u64,
+}
+
+impl Kept {
+    /// What none of these are, of `used` bytes in all: structures for rays, pipelines, the pictures of the window, and what the driver, an upscaler and
+    /// whoever makes pictures between the game's take for themselves. Nobody says how much each of them is.
+    fn rest(&self, used: u64) -> u64 {
+        used.saturating_sub(self.files + self.later + self.free + self.drawn + self.buffers)
+    }
+}
+
+/// [`Kept::rest`], as things stand.
+pub(super) fn rest() -> Option<u64> {
+    Some(kept().rest(card::memory_used()?[0]))
 }
 
 pub(crate) fn kept() -> Kept {

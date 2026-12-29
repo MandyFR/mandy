@@ -7,6 +7,7 @@
 // The interface has a size of its own, and its colours are multiplied by how much they cover. On a screen in HDR the engine makes its picture for
 // that (PQ, BT.2020), but not its interface: that is brought there, its white as bright as `white` says (nits).
 cbuffer C : register(b0) {
+    // Of `what`: the lowest byte is what there is to do, the rest `shines`.
     uint under, over, what;
     float white;
     float2 size;
@@ -32,6 +33,8 @@ SamplerState stretch : register(s0);
 
 static const float2 texels = float2(by_across, by_down);
 static const uint COVERED = 1, UNDER_IS_PLAIN = 2, OVER_IS_PLAIN = 4;
+// On a screen in HDR, for an interface that is added to the picture as light: how bright its white is (nits). 0: the colours the screen gets are mixed.
+static const float shines = (what >> 8) / 16.0;
 
 float4 corner(uint i : SV_VertexID) : SV_Position {
     return float4(float2(i & 1, i >> 1) * 4.0 - 1.0, 0.0, 1.0);
@@ -47,14 +50,18 @@ float3 nits_of(float3 c) {
     return 10000.0 * pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578125);
 }
 
-float4 brought(float4 c, float white) {
-    float covers = saturate(c.a);
-    float3 l = pow(saturate(c.rgb / max(covers, 1e-4)), 2.2);
-    float3 wide = float3(
+// BT.709 to BT.2020.
+float3 widened(float3 l) {
+    return float3(
         dot(l, float3(0.6274039, 0.3292830, 0.0433131)),
         dot(l, float3(0.0690973, 0.9195404, 0.0113623)),
         dot(l, float3(0.0163914, 0.0880133, 0.8955953)));
-    return float4(pq(wide * white) * covers, covers);
+}
+
+float4 brought(float4 c, float white) {
+    float covers = saturate(c.a);
+    float3 l = pow(saturate(c.rgb / max(covers, 1e-4)), 2.2);
+    return float4(pq(widened(l) * white) * covers, covers);
 }
 
 // The radar and what belongs to it lie in this corner of the interface: left of the one, below the other.
@@ -133,6 +140,12 @@ float4 with_interface(float3 c, float2 at) {
         if (abs(at.x / size.x - 0.5) * 2.0 > fit - 4.0 / size.x && min(at.y, size.y - at.y) < beside * size.y)
             c = 0.0;
         float4 i = interface_at(laid, at / size);
+        if (shines > 0.0) {
+            // (As the engine does it in its own picture. Where there is nothing of it the picture stays to the bit. origin: NOTICE.md)
+            if (any(i != 0.0))
+                c = pq(widened(pow(saturate(i.rgb), 2.2)) * shines + (1.0 - pow(saturate(i.a), 0.65)) * nits_of(c));
+            return float4(c, 1.0);
+        }
         if (what & OVER_IS_PLAIN)
             i = brought(i, white);
         c = c * (1.0 - i.a) + i.rgb;

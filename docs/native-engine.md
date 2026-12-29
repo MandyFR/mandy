@@ -12,7 +12,7 @@ memory. It is a workspace of its own: nothing in `crates/` or `apps/` depends on
 
 PLAY has the choice "Engine: Usual / Native (experimental)", and SETTINGS › Game and folders the same row, wherever `native\leonida-native.exe`
 lies beside `leonida.exe`. It is off until the player turns it on, in a box that says what is missing, what the first start costs and where the
-copies of the saves are. The launcher then sets `LEONIDA_NATIVE=1` for PLAY alone (never for the questions it asks, "Compile only" or the
+copies of the saves are. The launcher then sets `LEONIDA_NATIVE=1` for PLAY and "Compile only" (never for the questions it asks or the
 benchmark). A `LEONIDA_NATIVE` typed in the advanced options goes over it.
 
 What it reads of `leonida.exe` (`launcher/src-tauri/src/native_engine.rs`; a test compares both sides):

@@ -72,6 +72,15 @@ fn calls_reached(m: &Module, name: &str) -> usize {
 /// Runs `m` on `inputs`: the stores it makes, in order (and how it ended). Reads a value
 /// before its definition ran: a panic.
 pub(in super::super) fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>)> {
+    run_for(m, inputs, 0, 4000)
+}
+
+/// [`run`] as thread `thread` of its group, and longer.
+pub(crate) fn run_as(m: &Module, inputs: &[u32], thread: u32) -> Vec<(String, Vec<u64>)> {
+    run_for(m, inputs, thread, 1_000_000)
+}
+
+fn run_for(m: &Module, inputs: &[u32], thread: u32, blocks: usize) -> Vec<(String, Vec<u64>)> {
     let mut vals: Vec<Option<u64>> = vec![None; m.insts.len()];
     let mut memory = [0u64; 16];
     let mut trace = Vec::new();
@@ -87,7 +96,7 @@ pub(in super::super) fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>
         }
     };
     let (mut b, mut from) = (0usize, usize::MAX);
-    for _ in 0..4000 {
+    for _ in 0..blocks {
         let blk = &m.blocks[b];
         // Joins take their values together, before any is assigned.
         let joined: Vec<(u32, u64)> = blk
@@ -207,7 +216,9 @@ pub(in super::super) fn run(m: &Module, inputs: &[u32]) -> Vec<(String, Vec<u64>
                             u64::from(inputs[a[0] as usize % inputs.len()].rotate_left(a[1] as u32 & 31))
                         }
                         "dx.op.bufferLoad.i32" => memory[(a[0] ^ a[1]) as usize % 16],
-                        "dx.op.waveReadLaneFirst.i32" => a[0] ^ a[1],
+                        // (with its code: a wave of one lane)
+                        "dx.op.waveReadLaneFirst.i32" => if a[0] == 118 { a[1] } else { a[0] ^ a[1] },
+                        "dx.op.flattenedThreadIdInGroup.i32" | "dx.op.threadIdInGroup.i32" => u64::from(thread),
                         // (a wave of one lane)
                         "dx.op.waveAnyTrue" | "dx.op.waveAllTrue" => a[1],
                         _ => {

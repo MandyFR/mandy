@@ -259,7 +259,7 @@ unsafe extern "system" fn update_pad(pad: Object) {
                 let (rest, end) = (PAD_SETTING.get()(rest, rest_over), PAD_SETTING.get()(end, end_over));
                 PAD_SET_TRIGGER.get()(pad, number as u32, pull, rest, end);
             }
-            let sticks = [read.left_x, -read.left_y, read.right_x, -read.right_y];
+            let sticks = [read.left_x, -frame::with_step(read), read.right_x, -read.right_y];
             pad.add(field::STICKS).cast::<[f32; 4]>().write_unaligned(sticks);
         }
 

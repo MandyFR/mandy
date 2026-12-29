@@ -198,6 +198,25 @@ fn allowed_for(choice: u64, avail_phys: u64, avail_page: u64, total_phys: u64, u
     }
 }
 
+/// The limit falls by so much at a time.
+const STEP: u64 = 16 * MIB;
+/// And by so much where there is no room for any at all.
+const LARGE_STEP: u64 = 4 * STEP;
+
+/// The limit from now on, and whether it fell: it was `before`, it is to be `target`, snapshots hold `held`, and `may_fall`: the last step was long enough
+/// ago. It rises at once, and falls at once to what they hold; from there on step by step. (Windows says only after a while that what went back to it is free.
+/// By what it said meanwhile the limit fell again and again, until 3 GiB of textures were gone within a second, and all of them were read anew.)
+pub(super) fn eased(before: u64, target: u64, held: u64, may_fall: bool) -> (u64, bool) {
+    let from = before.min(held);
+    if target >= from {
+        return (target, false);
+    }
+    if !may_fall {
+        return (from, false);
+    }
+    (from.saturating_sub(if target == 0 { LARGE_STEP } else { STEP }).max(target), true)
+}
+
 /// Whether the player turned the cache off.
 pub(crate) fn off() -> bool {
     CHOICE.load(Relaxed) == OFF
@@ -237,6 +256,43 @@ mod tests {
         assert_eq!(allowed_for(8 * GIB, 7 * GIB, 15 * GIB, 16 * GIB, 4 * GIB), 8 * GIB);
         assert_eq!(allowed_for(16 * GIB, 5 * GIB, 10 * GIB, 16 * GIB, 0), 3 * GIB);
         assert_eq!(allowed_for(OFF, 30 * GIB, 30 * GIB, 64 * GIB, 4 * GIB), 0);
+    }
+
+    #[test]
+    fn a_limit_falls_step_by_step_and_rises_at_once() {
+        assert_eq!(eased(4 * GIB, 6 * GIB, 3 * GIB, false), (6 * GIB, false));
+        assert_eq!(eased(4 * GIB, 3 * GIB, 2 * GIB, false), (3 * GIB, false), "nothing has to go");
+        assert_eq!(eased(4 * GIB, 2 * GIB, 3 * GIB, false), (3 * GIB, false), "nothing more comes");
+        assert_eq!(eased(4 * GIB, 2 * GIB, 3 * GIB, true), (3 * GIB - STEP, true));
+        assert_eq!(eased(4 * GIB, 0, 3 * GIB, true), (3 * GIB - LARGE_STEP, true));
+        assert_eq!(eased(MIB, 0, MIB, true), (0, true));
+        // It ends where it is to, in the time that takes.
+        let (mut limit, mut steps) = (4 * GIB, 0);
+        while limit > 2 * GIB {
+            limit = eased(limit, 2 * GIB, limit.min(3 * GIB), true).0;
+            steps += 1;
+        }
+        assert_eq!((limit, steps), (2 * GIB, 64));
+    }
+
+    /// The PC runs short once, and Windows says only a second later that what went back is free.
+    #[test]
+    fn what_went_back_a_moment_ago_does_not_make_the_limit_fall_again() {
+        let mut given = std::collections::VecDeque::new();
+        let (mut held, mut limit, mut free) = (3 * GIB, 4 * GIB, GIB);
+        for turn in 0..400 {
+            if given.front().is_some_and(|&(at, _)| turn - at >= 40) {
+                free += given.pop_front().map_or(0, |(_, bytes)| bytes);
+            }
+            let ours = held + given.iter().map(|&(_, bytes)| bytes).sum::<u64>();
+            limit = eased(limit, allowed_for(AUTO, free, 20 * GIB, 40 * GIB, ours), held, true).0;
+            let goes = held.saturating_sub(limit);
+            if goes > 0 {
+                given.push_back((turn, goes));
+                held -= goes;
+            }
+        }
+        assert_eq!((held, limit), (2 * GIB, 2 * GIB), "1 GiB free and 3 held leave room for 2, not for none");
     }
 
     #[test]

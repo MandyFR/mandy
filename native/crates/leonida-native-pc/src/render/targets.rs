@@ -133,6 +133,8 @@ impl Targets {
     pub(crate) fn room(&mut self) {
         for (heap, known) in [&mut self.colour, &mut self.depth].into_iter().zip(&mut self.known) {
             if heap.next + 8 > heap.count {
+                // (A list may still have to be told of them.)
+                super::noted::all_done();
                 heap.next = 0;
                 known.clear();
             }

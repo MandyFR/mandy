@@ -8,7 +8,7 @@
 //! a laptop the power they take is the card's too. The runtime can be told to leave that work, in Windows' Developer
 //! Mode alone (`crate::arc`, `LEONIDA_D3D12_BACKGROUND`).
 //!
-//! With the switch the work goes on, on fewer processors: the efficiency cores of a hybrid processor ([`go_to`]), the
+//! With the switch (on by itself on Intel's cards) the work goes on, on fewer processors: the efficiency cores of a hybrid processor ([`go_to`]), the
 //! last eighth of the logical processors of one with a single kind of core ([`last`]), and in Windows' efficiency mode.
 //! It ends later, so the card draws longer with what the first compile made: a turn (`LEONIDA_TURNS`) says what the
 //! threads cost the processor, not that.
@@ -21,6 +21,7 @@
 
 use std::collections::HashSet;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE};
@@ -36,7 +37,11 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::turns::{Said, Switch};
 
-static ASIDE: Switch = Switch::off_by_default("LEONIDA_DRIVER_THREADS_ASIDE");
+static ASIDE: Switch = Switch::on_where("LEONIDA_DRIVER_THREADS_ASIDE", &INTEL);
+
+/// The card is one of Intel's: their driver was seen to keep four processors of a player's sixteen busy, minute after minute, while a
+/// quarter of the game's sound came too late.
+static INTEL: AtomicBool = AtomicBool::new(false);
 
 /// What the runtime names its background threads, a number behind it.
 const NAME: &str = "D3D Background Thread";
@@ -249,8 +254,9 @@ fn listed(mask: usize) -> String {
     runs.join(",")
 }
 
-/// Starts the thread that watches them, once the device is made. Under Wine there are none.
-pub(crate) fn start() {
+/// Starts the thread that watches them, once the device is made, on a card of Intel's or not. Under Wine there are none.
+pub(crate) fn start(intel: bool) {
+    INTEL.store(intel, Ordering::Relaxed);
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let (mut allowed, mut system) = (0usize, 0usize);

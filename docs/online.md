@@ -125,6 +125,13 @@ arrived; the race ends when all have, or 15 s after the first. Nobody is moved: 
 guest is not asked. Players of Menyoo DX12 4.3.2 and the engines made from it take part; an older Mandy guest
 only has no display of it.
 
+**Two stories that are not at the same mission.** A guest's game goes on running what its own story has going, whatever the
+host's is: a guest further on has places open, people gone and marks on the map that the host does not have yet. Each game
+says where its story stands (the number the title names its saves by), and where the host's and a guest's were not at the
+same mission as they met, both are told: once over the picture, and in the tab as long as the session is on. Nothing of
+either story is changed; to see the same world, start from saves at the same mission. An older game says nothing of it.
+`LEONIDA_ONLINE_STORY_AT=0` leaves it out.
+
 **Joining a story** takes two yeses. The host's PC says that it is one with the first packets of a session, and a guest
 waits at the door until the mode is known: for up to 2.5 s with a host whose game shares missions in every mode, as
 Menyoo's does. If it is a story the guest is shown nothing of the host's world and nothing of theirs changes until they

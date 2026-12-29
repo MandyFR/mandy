@@ -1953,6 +1953,7 @@ pub fn look_at_zip(base: &Path, path: &Path) -> Result<GivenZip> {
 /// mandy-win64.zip. They are written here, when this version is made: no host nor address book can have another old file
 /// installed in their name.
 pub(crate) const OLDER: &[(&str, &str, &str)] = &[
+    ("2.2.3", "2026-12-28", "0da5cb6c1a9e0b08b5da2294a6d4c3fecf17f8793c966d5254136b8207d57584"),
     ("2.2.2", "2026-12-27", "b868e8940e34640861322a70f3ac99c872649502a987ee84c545d8b060d1c486"),
     ("2.2.1", "2026-12-25", "eee33be65a8a3b085af9933c18b0271c1648a992624edc19929419bbd94ffa3c"),
     ("2.2.0", "2026-12-24", "a7b8a80d3343e8710ac26f71f8108cf5fa04c019a349bddb4bd1705a973f8148"),

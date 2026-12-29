@@ -41,10 +41,16 @@ pub(crate) enum On {
     Stood,
     /// The renderer's many lines for the log are put together.
     Report,
+    /// Somebody else has the books of the files' textures.
+    TextureBooks,
+    /// Somebody else has the books of the engine's memory on the card.
+    SpaceBooks,
+    /// Windows gets memory of the card's back.
+    Freeing,
 }
 
 /// How many kinds there are.
-pub(crate) const KINDS: usize = 15;
+pub(crate) const KINDS: usize = 18;
 
 const NAMES: [&str; KINDS] = [
     "waiting for graphics programs",
@@ -62,6 +68,9 @@ const NAMES: [&str; KINDS] = [
     "compiling programs",
     "programs from disk that stood still",
     "lines for the log",
+    "waiting for the textures' books",
+    "waiting for the memory's books",
+    "giving memory back",
 ];
 /// How many of the longest are told of at a time.
 const TOLD: usize = 4;
@@ -82,6 +91,28 @@ pub(crate) fn spent(on: On, time: Duration) {
     let [all, times] = &SPENT[on as usize];
     all.fetch_add(time.as_nanos() as u64, Relaxed);
     times.fetch_add(1, Relaxed);
+}
+
+/// Lets go of memory of the card's, and notes how long Windows took to take it back.
+pub(super) fn freed<T>(it: T) {
+    let began = Instant::now();
+    drop(it);
+    spent(On::Freeing, began.elapsed());
+}
+
+/// Locks books, and counts the time if somebody else has them.
+#[inline]
+pub(super) fn locked<T>(books: &std::sync::Mutex<T>, on: On) -> std::sync::MutexGuard<'_, T> {
+    match books.try_lock() {
+        Ok(books) => books,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let began = Instant::now();
+            let books = books.lock().unwrap_or_else(|e| e.into_inner());
+            spent(on, began.elapsed());
+            books
+        }
+    }
 }
 
 /// How long since the start, of each kind (nanoseconds, all threads together).

@@ -41,13 +41,37 @@ pub struct Run {
     left_out: usize,
     telling: Telling,
     end: Lines,
+    /// The native engine plays, and nothing of its own log is here: that comes when its game has ended.
+    unheard: bool,
+    /// The first time any line has, and the last.
+    began: String,
+    until: String,
 }
 
+/// What leonida.exe says of the native engine, at the start of a game.
+const ASKED: &str = "[stdout] native engine  asked for";
+const NOT_USED: &str = "[stdout] native engine  not used";
+/// The lines of its own log ([`crate::native_engine::log_ends`]).
+const NATIVE: &str = "[native] ";
+
 impl Run {
-    /// The lines of the last run of `kind` in the launcher's log, up to where another run starts; all the lines before
-    /// that when it has no start there. About `most` units of its end are kept, twice what is needed: what the player's
+    /// Has `log` say what the native engine's own log ends with, where the launcher did not live to read it, for the PC had
+    /// to be restarted. `log` gets the time from which on that counts, for the file may be an older game's: this run began
+    /// then, or it was over then and nothing is left of the one after it (Windows had not written it down yet).
+    pub fn hears(&mut self, most: usize, log: impl FnOnce(&str) -> Vec<String>) {
+        let since = if self.unheard { &self.began } else { &self.until };
+        if since.is_empty() && !self.unheard {
+            return;
+        }
+        for line in log(since) {
+            self.push(&shortened(&format!("{NATIVE}{line}"), LONGEST_READ, true), most);
+        }
+    }
+
+    /// The lines of the last run of one of `kinds` in the launcher's log, up to where one of another kind starts; all the lines
+    /// before that when it has no start there. About `most` units of its end are kept, twice what is needed: what the player's
     /// names and folders are replaced by is shorter.
-    pub fn last(log: impl BufRead, kind: Kind, most: usize) -> io::Result<Self> {
+    pub fn last(log: impl BufRead, kinds: &[Kind], most: usize) -> io::Result<Self> {
         let starts = |line: &str, kind: Kind| {
             line.strip_prefix("[launcher] ").and_then(|line| line.strip_prefix(kind.label())).is_some_and(|line| line.starts_with(" • "))
         };
@@ -60,12 +84,24 @@ impl Run {
             }
             let line = String::from_utf8_lossy(&bytes);
             let line = line.trim_end_matches(['\n', '\r']);
-            if starts(line, kind) {
+            if kinds.iter().any(|&kind| starts(line, kind)) {
                 (run, on) = (Self::default(), true);
             } else if RUNS.iter().any(|&other| starts(line, other)) {
                 on = false;
             }
             if on {
+                if line.starts_with(ASKED) {
+                    run.unheard = true;
+                } else if line.starts_with(NOT_USED) || line.starts_with(NATIVE) {
+                    run.unheard = false;
+                }
+                let time = time_of(line);
+                if !time.is_empty() {
+                    if run.began.is_empty() {
+                        run.began = time.to_owned();
+                    }
+                    time.clone_into(&mut run.until);
+                }
                 run.push(&shortened(line, LONGEST_READ, true), most);
             }
         }
@@ -116,6 +152,12 @@ impl Run {
         let lines: usize = middle.lines().map(stands_for).sum();
         format!("{first}{}{}{last}", left_out(lines.saturating_sub(telling.lines())), telling.text())
     }
+}
+
+/// The time a line of a log says, `2026-12-28T17:35:47.850154Z`, or nothing. (Two of them compare as their texts do.)
+pub fn time_of(line: &str) -> &str {
+    let is = |word: &&str| word.len() >= 20 && word.ends_with('Z') && word.as_bytes()[10] == b'T' && word.starts_with("20");
+    line.split_whitespace().take(3).find(is).unwrap_or_default()
 }
 
 /// `line` without its middle where it is longer than `most`: the first two thirds of that and the last one stay. `in_list`:
@@ -409,11 +451,39 @@ mod tests {
     const MOST: usize = 150_000;
 
     fn run(log: &str, kind: Kind) -> String {
-        Run::last(log.as_bytes(), kind, MOST).unwrap().text(str::to_owned, MOST, usize::MAX)
+        Run::last(log.as_bytes(), &[kind], MOST).unwrap().text(str::to_owned, MOST, usize::MAX)
     }
 
     const LOG: &str = "[launcher] Play • C:\\a.exe\n[stdout] first\n[launcher] Play • C:\\a.exe\n[stdout] second\n\
         [launcher] Play finished\n[launcher] Prepare Shaders • C:\\a.exe\n[stdout] third\n";
+
+    #[test]
+    fn a_report_by_hand_has_what_came_last_a_game_or_its_shaders() {
+        let runs = |last: Kind| format!("[launcher] {} • a\nold\n[launcher] {} • b\nlate\n[launcher] {} • c\nneither\n", Kind::Play.label(), last.label(), Kind::Profile.label());
+        for last in [Kind::Play, Kind::Shaders] {
+            let text = Run::last(runs(last).as_bytes(), &[Kind::Play, Kind::Shaders], MOST).unwrap().text(str::to_owned, MOST, usize::MAX);
+            assert_eq!(text, format!("[launcher] {} • b\nlate", last.label()));
+        }
+    }
+
+    #[test]
+    fn a_native_game_that_never_ended_has_its_own_log_read() {
+        let begins = "[launcher] Play • leonida.exe\n[stdout] native engine  asked for (LEONIDA_NATIVE=1)\n";
+        let text = |log: &str| {
+            let mut run = Run::last(log.replace("Play", Kind::Play.label()).as_bytes(), &[Kind::Play], MOST).unwrap();
+            run.hears(MOST, |began| vec![format!("its own, since {began}")]);
+            run.text(str::to_owned, MOST, usize::MAX)
+        };
+        let at = "[stderr] 2026-12-28T17:35:47.850154Z  INFO a: b\n";
+        assert!(text(&format!("{begins}{at}{at}")).ends_with("[native] its own, since 2026-12-28T17:35:47.850154Z"));
+        assert!(text(begins).ends_with("[native] its own, since"));
+        // Nothing is left of its game: what comes after the end of the one before is that.
+        let later = at.replace("17:35", "17:59");
+        for said in ["[stdout] native engine  not used: why\n", "[native] the end\n"] {
+            assert!(text(&format!("{begins}{at}{said}{later}")).ends_with("since 2026-12-28T17:59:47.850154Z"));
+        }
+        assert!(!text("a line\n").contains("its own"), "nobody knows when that was");
+    }
 
     #[test]
     fn the_log_is_that_of_the_last_run_of_its_kind() {
@@ -532,7 +602,7 @@ mod tests {
         let half = log[..log.len() / 2].rfind('\n').unwrap() + 1;
         let error = at(1_499, "ERROR leonida_gpu::host: a pipeline of Somebody's was refused");
         log.insert_str(half, &error);
-        let text = Run::last(log.as_bytes(), Kind::Play, MOST).unwrap().text(|t| t.replace("Somebody", "_"), MOST, usize::MAX);
+        let text = Run::last(log.as_bytes(), &[Kind::Play], MOST).unwrap().text(|t| t.replace("Somebody", "_"), MOST, usize::MAX);
         assert!(fits(&text, MOST, usize::MAX));
         // Right after the line that says how many are not there, in their order, each once, without anybody's name.
         let after = text.split_once(" lines left out]\n").unwrap().1;
@@ -555,7 +625,7 @@ mod tests {
         }
         assert!(log.len() - end > 4 * MOST, "the stalls are all in what is left out");
         for (most, room) in [(MOST, usize::MAX), (MOST, 100_000), (20_000, 30_000)] {
-            let text = Run::last(log.as_bytes(), Kind::Play, most).unwrap().text(str::to_owned, most, room);
+            let text = Run::last(log.as_bytes(), &[Kind::Play], most).unwrap().text(str::to_owned, most, room);
             assert!(fits(&text, most, room), "{most} {room}");
             assert_eq!(lines_in(&text), log.lines().count(), "{most} {room}");
             let after = text.split_once(" lines left out]\n").unwrap().1;
@@ -602,7 +672,7 @@ mod tests {
     fn a_run_of_long_lines_fits_a_small_end() {
         let first: String = (0..HEAD / 10).map(|n| format!("{n} words of the head {}\n", ["a", "b", "c"][n % 3])).collect();
         let log: String = (0..500).map(|n| format!("line {n} {}\n", "x".repeat(400))).collect();
-        let text = Run::last(format!("{first}{log}").as_bytes(), Kind::Play, 1_500).unwrap().text(str::to_owned, 1_500, usize::MAX);
+        let text = Run::last(format!("{first}{log}").as_bytes(), &[Kind::Play], 1_500).unwrap().text(str::to_owned, 1_500, usize::MAX);
         assert!(text.starts_with("0 words") && text.contains("line 499 ") && fits(&text, 1_500, usize::MAX), "{text}");
     }
 
@@ -611,7 +681,7 @@ mod tests {
         for (most, room) in [(1_000, usize::MAX), (3_000, 2_000), (100, 100)] {
             for line in ["plain line 1\n", "\"\\\"\\\"\\ \\\"\n", "é😀 ю\n"] {
                 let log: String = (0..2_000).map(|n| format!("{n} {line}")).collect();
-                let text = Run::last(log.as_bytes(), Kind::Play, most).unwrap().text(str::to_owned, most, room);
+                let text = Run::last(log.as_bytes(), &[Kind::Play], most).unwrap().text(str::to_owned, most, room);
                 assert!(fits(&text, most, room), "{most} {room}: {}", text.len());
                 assert!(text.starts_with("0 ") || most.min(room) == 100, "{text}");
                 assert!(text.ends_with(&format!("1999 {}", line.trim_end())), "{text}");

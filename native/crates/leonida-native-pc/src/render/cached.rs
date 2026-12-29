@@ -19,12 +19,14 @@
 //!
 //! What the job copies is large, and threads go on with the lasting data in it. A cache has the newest bytes whoever writes them back; of two
 //! copies the last one stays, and that may have begun first. So the job looks after each [`BLOCK`] whether somebody was done with a piece of
-//! it meanwhile, and copies that block again.
+//! it meanwhile, and copies again what lies between the first and the last such piece of that block ([`Piece`]).
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::SeqCst};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
+
+use super::mirror::Marks;
 
 /// A line of a cache, and what the card's memory is best written in.
 const LINE: usize = 64;
@@ -39,13 +41,71 @@ const ONE: u64 = 1 << 40;
 /// Shards for [`Cached::sent`] so worker threads do not bounce one cache line thousands of times per frame.
 const SENT_SHARDS: usize = 32;
 
-/// Bits of [`Cached::pieces`]: low 24 bits count active `written_back` writers, upper 40 bits count monotonic versions.
+/// Bits of [`Piece::said`]: low 24 bits count active `written_back` writers, upper 40 bits count monotonic versions.
 const ACTIVE_MASK: u64 = (1u64 << 24) - 1;
 const VER_ONE: u64 = 1u64 << 24;
 const UNSYNCED: u64 = u64::MAX;
 
 #[repr(align(64))]
 struct PaddedU64(AtomicU64);
+
+/// A bit of [`Piece::touched`] stands for this many bytes of a block.
+const PART: usize = BLOCK / 32;
+/// One time the bits of [`Piece::touched`] were wiped.
+const WIPED: u64 = 1 << 32;
+
+/// What [`Cached`] knows of a [`BLOCK`]. In a line of its own: threads are done with pieces of different blocks at once. (Origin: NOTICE.md.)
+#[repr(align(64))]
+#[derive(Default)]
+struct Piece {
+    /// Active `written_back` writers (low 24 bits) and a version (high 40 bits), where [`Cached::versions`] says so.
+    said: AtomicU64,
+    /// Low half: which parts of the block somebody was done with since the bits were last wiped. High half: how often they were.
+    touched: AtomicU64,
+}
+
+impl Piece {
+    /// Somebody is done with bytes of the block, by where they lie in it.
+    fn touch(&self, from: usize, to: usize) {
+        let bits = (u32::MAX << (from / PART)) & (u32::MAX >> (31 - (to - 1) / PART));
+        self.touched.fetch_or(u64::from(bits), SeqCst);
+    }
+
+    /// A copy of the block begins: no part of it is touched, and what [`Self::missed`] is to be told.
+    fn begins(&self) -> u64 {
+        let mut old = self.touched.load(Acquire);
+        while old as u32 != 0 {
+            let new = (old & !(WIPED - 1)).wrapping_add(WIPED);
+            match self.touched.compare_exchange(old, new, SeqCst, Acquire) {
+                Ok(_) => return new,
+                Err(now) => old = now,
+            }
+        }
+        old
+    }
+
+    /// `from..to` of the block was copied and is there (the caller's fence): what of it has to be copied again. If another copy began meanwhile the
+    /// bits are not all there any more, and it is all of it.
+    fn missed(&self, before: u64, from: usize, to: usize) -> Option<(usize, usize)> {
+        let now = self.touched.load(Acquire);
+        if now == before {
+            return None;
+        }
+        if now / WIPED != before / WIPED {
+            return Some((from, to));
+        }
+        let bits = now as u32;
+        let first = from.max(bits.trailing_zeros() as usize * PART);
+        let last = to.min(BLOCK - bits.leading_zeros() as usize * PART);
+        (first < last).then_some((first, last))
+    }
+}
+
+/// `LEONIDA_NATIVE_CACHED_PARTS=0`: a block somebody was at work in is copied again whole.
+fn by_parts() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::stays_on("LEONIDA_NATIVE_CACHED_PARTS"))
+}
 
 /// Shadow copy of `turns.rs` lasting data so unchanged 64-byte lines do not hit PCIe write-combined memory every frame.
 struct LastingShadow {
@@ -101,15 +161,20 @@ pub(crate) struct Cached {
     sent: Box<[PaddedU64; SENT_SHARDS]>,
     large: AtomicU64,
     ns: AtomicU64,
-    /// Of each block: active `written_back` writers (low 24 bits) + version (high 40 bits), cache-line padded to avoid false sharing across workers;
-    /// and how many blocks were copied again since the last line.
-    pieces: Box<[PaddedU64]>,
+    /// The blocks; and how many of them were copied again since the last line, and the bytes that were not because nobody had been there.
+    pieces: Box<[Piece]>,
     again: AtomicU64,
+    spared: AtomicU64,
+    /// [`by_parts`]; and whether [`Piece::said`] is kept: the whole blocks go by it, and the lasting data where it is compared.
+    parts: bool,
+    versions: bool,
     /// Optional shadow copy for `turns.rs` lasting data (`written_back_lasting`), serialized by mutex.
     lasting: Mutex<Option<LastingShadow>>,
     lasting_checked: AtomicU64,
     lasting_dirty: AtomicU64,
     lasting_full: AtomicU64,
+    /// The copy is ordinary memory, and its like on the card gets what is marked here.
+    marks: Option<Arc<Marks>>,
     /// With `LEONIDA_NATIVE_RENDER_CACHED_CHECK=1`.
     watch: Option<Watch>,
 }
@@ -150,7 +215,8 @@ impl Cached {
         debug_assert_eq!(own % LINE, card % LINE);
         let none = || AtomicU64::new(0);
         let sent = Box::new(std::array::from_fn(|_| PaddedU64(AtomicU64::new(0))));
-        let pieces = (0..len.div_ceil(BLOCK)).map(|_| PaddedU64(AtomicU64::new(0))).collect();
+        let pieces = (0..len.div_ceil(BLOCK)).map(|_| Piece::default()).collect();
+        let parts = by_parts();
         Cached {
             own,
             card,
@@ -160,12 +226,21 @@ impl Cached {
             ns: none(),
             pieces,
             again: none(),
+            spared: none(),
+            parts,
+            versions: !parts || lasting_diff_mode() != 0,
             lasting: Mutex::new(None),
             lasting_checked: none(),
             lasting_dirty: none(),
             lasting_full: none(),
+            marks: None,
             watch: checked().then(|| Watch::new(len)),
         }
+    }
+
+    /// What goes to the copy is marked, for the copy's like on the card.
+    pub(super) fn marking(self, marks: Arc<Marks>) -> Cached {
+        Cached { marks: Some(marks), ..self }
     }
 
     /// The engine is done with a stretch of memory: the card is to see it. `false`: nothing of it is in here.
@@ -177,10 +252,19 @@ impl Cached {
         let began = (n >= LARGE).then(Instant::now);
         let range = off / BLOCK..=(off + n - 1) / BLOCK;
         // (First: who is copying the block sees an active writer and bumped version, or is over before this begins.)
-        self.pieces[range.clone()].iter().for_each(|p| _ = p.0.fetch_add(VER_ONE | 1, SeqCst));
+        for (i, p) in range.clone().zip(&self.pieces[range.clone()]) {
+            if self.versions {
+                p.said.fetch_add(VER_ONE | 1, SeqCst);
+            }
+            if self.parts {
+                p.touch(off.saturating_sub(i * BLOCK), (off + n - i * BLOCK).min(BLOCK));
+            }
+        }
         // SAFETY: inside; the rest is the caller's.
         unsafe { self.copy(off, n) };
-        self.pieces[range].iter().for_each(|p| _ = p.0.fetch_sub(1, SeqCst));
+        if self.versions {
+            self.pieces[range].iter().for_each(|p| _ = p.said.fetch_sub(1, SeqCst));
+        }
         self.said(n, began);
         true
     }
@@ -202,7 +286,7 @@ impl Cached {
     /// As [`Self::written_back_whole`].
     pub(crate) unsafe fn written_back_lasting(&self, at: usize, bytes: usize) {
         let mode = lasting_diff_mode();
-        if mode == 0 || self.watch.is_some() {
+        if mode == 0 || self.watch.is_some() || self.marks.is_some() {
             // SAFETY: caller's contract.
             unsafe { self.written_back_whole(at, bytes) };
             return;
@@ -234,7 +318,7 @@ impl Cached {
             let own_p = (self.own + from) as *const u8;
             let card_p = (self.card + from) as *mut u8;
             let shadow_p = unsafe { sh.bytes.as_mut_ptr().add(sh_off) };
-            let block = &self.pieces[b].0;
+            let block = &self.pieces[b].said;
             for _ in 0..1000 {
                 let before = block.load(Acquire);
                 let idle = (before & ACTIVE_MASK) == 0;
@@ -275,15 +359,21 @@ impl Cached {
         let began = Instant::now();
         let mut from = off;
         while from < off + n {
-            let (block, to) = (&self.pieces[from / BLOCK].0, ((from / BLOCK + 1) * BLOCK).min(off + n));
+            let (block, to) = (&self.pieces[from / BLOCK], ((from / BLOCK + 1) * BLOCK).min(off + n));
+            let base = from / BLOCK * BLOCK;
+            let (mut first, mut last) = (from - base, to - base);
             // (An end, should somebody never stop: then he is the last one to copy.)
             for _ in 0..1000 {
-                let before = block.load(Acquire);
-                copy(from, to - from);
+                let before = if self.parts { block.begins() } else { block.said.load(Acquire) };
+                copy(base + first, last - first);
                 // What was copied is there before it is looked: a load does not wait for the stores in front of it.
                 // SAFETY: every x86-64 processor has it.
                 unsafe { std::arch::x86_64::_mm_mfence() };
-                if block.load(Acquire) == before {
+                if self.parts {
+                    let Some(again) = block.missed(before, first, last) else { break };
+                    (first, last) = again;
+                    self.spared.fetch_add((to - from - (last - first)) as u64, Relaxed);
+                } else if block.said.load(Acquire) == before {
                     break;
                 }
                 self.again.fetch_add(1, Relaxed);
@@ -305,6 +395,9 @@ impl Cached {
         let from = (self.own + off) as *const u8;
         // SAFETY: the caller's.
         unsafe { send(from, (self.card + off) as *mut u8, n) };
+        if let Some(marks) = &self.marks {
+            marks.add(off, n);
+        }
         if let Some(w) = &self.watch {
             // SAFETY: as above.
             unsafe { std::ptr::copy_nonoverlapping(from, w.shadow().as_mut_ptr().add(off), n) };
@@ -317,6 +410,10 @@ impl Cached {
         let from = (self.own + off) as *const u8;
         // SAFETY: the caller's.
         unsafe { send_wc_nofence(from, (self.card + off) as *mut u8, n) };
+        // (All of it, though most is what the copy had: the card writes into the frames' heaps too, and what it left there is to go.)
+        if let Some(marks) = &self.marks {
+            marks.add(off, n);
+        }
         if let Some(w) = &self.watch {
             // SAFETY: as above.
             unsafe { std::ptr::copy_nonoverlapping(from, w.shadow().as_mut_ptr().add(off), n) };
@@ -424,14 +521,15 @@ impl Cached {
             count += v / ONE;
             bytes += v % ONE;
         }
-        let [large, ns, again, l_checked, l_dirty, l_full] =
-            [&self.large, &self.ns, &self.again, &self.lasting_checked, &self.lasting_dirty, &self.lasting_full].map(|c| c.swap(0, Relaxed));
+        let [large, ns, again, spared, l_checked, l_dirty, l_full] =
+            [&self.large, &self.ns, &self.again, &self.spared, &self.lasting_checked, &self.lasting_dirty, &self.lasting_full].map(|c| c.swap(0, Relaxed));
         let mut s = format!(
             "{count} stretches the engine was done with since the last line ({} MiB) copied there, the large ones ({} MiB) in {:.1} ms, {again} blocks of them \
-             again because somebody was at work there",
+             again because somebody was at work there ({} KiB of these left out)",
             bytes >> 20,
             large >> 20,
-            ns as f64 / 1e6
+            ns as f64 / 1e6,
+            spared >> 10
         );
         if l_checked > 0 {
             use std::fmt::Write;
@@ -736,6 +834,7 @@ mod tests {
             std::ptr::copy_nonoverlapping(read.as_ptr(), (to + off) as *mut u8, n);
         });
         assert_eq!(*blocks.lock().unwrap(), [0, 0, 0, 1, 2, 3]);
+        assert_eq!(c.spared.load(Relaxed), 2 * (BLOCK - PART) as u64);
         assert_eq!(words(to).take(4).collect::<Vec<_>>(), [0, 0, 7, 9]);
         assert!(words(from).eq(words(to)), "old bytes over new ones");
         let line = c.line();
@@ -749,6 +848,117 @@ mod tests {
         let there: Vec<_> = words(to).enumerate().filter(|(_, w)| *w == 77).map(|(i, _)| i).collect();
         assert_eq!((there[0], there.len(), there.len() > 0), ((BLOCK - 100) / 4, (BLOCK + 200) / 4, true));
         assert_eq!(there[there.len() - 1], (2 * BLOCK + 100) / 4 - 1);
+    }
+
+    #[test]
+    fn of_a_block_only_the_parts_somebody_was_at_are_copied_again() {
+        let block = Piece::default();
+        for n in 0..32 {
+            let before = block.begins();
+            block.touch(n * PART, n * PART + 1);
+            assert_eq!(block.missed(before, 0, BLOCK), Some((n * PART, (n + 1) * PART)));
+        }
+        // Over the edge of a part, and no more than was copied.
+        let first = block.begins();
+        block.touch(PART - 1, PART + 1);
+        assert_eq!(block.missed(first, 9, BLOCK), Some((9, 2 * PART)));
+        assert_eq!(block.missed(first, 2 * PART, BLOCK), None);
+        // Another copy of the same block wiped the bits: the first one does all of its own again.
+        let other = block.begins();
+        block.touch(BLOCK - 1, BLOCK);
+        assert_eq!(block.missed(first, 9, BLOCK), Some((9, BLOCK)));
+        assert_eq!(block.missed(other, 9, BLOCK), Some((BLOCK - PART, BLOCK)));
+        assert_eq!(block.missed(block.begins(), 0, BLOCK), None);
+    }
+
+    #[test]
+    fn a_piece_over_the_edge_of_two_blocks_touches_both() {
+        let room = || vec![0u64; 2 * BLOCK / 8 + 8];
+        let (own, card) = (room(), room());
+        let line = |v: &[u64]| (v.as_ptr() as usize).next_multiple_of(LINE);
+        let (from, to) = (line(&own), line(&card));
+        // SAFETY: the test's memory, which outlives it.
+        let c = unsafe { Cached::new(from, to, 2 * BLOCK) };
+        let before = [0, 1].map(|i| c.pieces[i].begins());
+        // SAFETY: as above; nobody but this thread is there.
+        unsafe {
+            std::ptr::write_bytes((from + BLOCK - 2) as *mut u8, 77, 4);
+            assert!(c.written_back(from + BLOCK - 2, 4));
+            assert_eq!(std::slice::from_raw_parts((to + BLOCK - 3) as *const u8, 6), &[0, 77, 77, 77, 77, 0]);
+        }
+        assert_eq!(c.pieces[0].missed(before[0], 0, BLOCK), Some((BLOCK - PART, BLOCK)));
+        assert_eq!(c.pieces[1].missed(before[1], 0, BLOCK), Some((0, PART)));
+    }
+
+    /// With the parts and without: words by many threads while two copy everything over and over.
+    #[test]
+    fn what_threads_are_done_with_while_all_is_copied_is_there_in_the_end() {
+        const LEN: usize = 2 * BLOCK;
+        const THREADS: usize = 4;
+        let room = || vec![0u64; LEN / 8 + 8];
+        let line = |v: &[u64]| (v.as_ptr() as usize).next_multiple_of(LINE);
+        for parts in [true, false] {
+            let (own, card) = (room(), room());
+            let (from, to) = (line(&own), line(&card));
+            // SAFETY: the test's memory, which outlives it.
+            let mut c = unsafe { Cached::new(from, to, LEN) };
+            (c.parts, c.versions) = (parts, !parts);
+            for round in 0..20u32 {
+                let working = AtomicUsize::new(THREADS);
+                std::thread::scope(|s| {
+                    for thread in 0..THREADS {
+                        let (c, working) = (&c, &working);
+                        s.spawn(move || {
+                            for n in 0..3000u32 {
+                                let word = (n.wrapping_mul(2654435761) >> 8) as usize % (LEN / 4 / THREADS) * THREADS + thread;
+                                // SAFETY: as above; nobody else writes to this word.
+                                unsafe {
+                                    ((from + 4 * word) as *mut u32).write_volatile((n + round) % 3);
+                                    c.written_back(from + 4 * word, 4);
+                                }
+                            }
+                            working.fetch_sub(1, SeqCst);
+                        });
+                    }
+                    for _ in 0..2 {
+                        let (c, working) = (&c, &working);
+                        s.spawn(move || {
+                            while working.load(SeqCst) != 0 {
+                                // SAFETY: as above.
+                                unsafe { c.written_back_whole(from, LEN) };
+                            }
+                        });
+                    }
+                });
+                // SAFETY: as above; nobody writes any more. Before another call: all were said.
+                let [a, b] = [from, to].map(|at| unsafe { std::slice::from_raw_parts(at as *const u8, LEN) });
+                assert!(a == b, "parts {parts}, round {round}: old bytes over new ones");
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_to_go_on_to_the_card_is_marked() {
+        const LEN: usize = 2 * BLOCK;
+        let room = || vec![0u64; LEN / 8 + 8];
+        let (own, copy) = (room(), room());
+        let line = |v: &[u64]| (v.as_ptr() as usize).next_multiple_of(LINE);
+        let (from, to) = (line(&own), line(&copy));
+        let marks = Arc::new(Marks::new(LEN));
+        // SAFETY: the test's memory, which outlives it, for all of these; nobody but this thread is there.
+        let c = unsafe { Cached::new(from, to, LEN) }.marking(marks.clone());
+        let word = |at: usize, off: usize, value: u32| unsafe { ((at + off) as *mut u32).write_volatile(value) };
+        // Of a large stretch all, whatever the copy had: the card may have written there.
+        for off in [104, 5000, BLOCK - 64, BLOCK, LEN - 4] {
+            word(from, off, 7);
+        }
+        for _ in 0..2 {
+            unsafe { c.written_back_whole(from + 100, LEN - 100) };
+            assert_eq!(marks.take(), [(64, LEN as u64 - 64)]);
+        }
+        assert!((0..LEN).step_by(4).all(|off| unsafe { ((from + off) as *const u32).read() == ((to + off) as *const u32).read() }));
+        unsafe { assert!(c.written_back(from + 9000, 4)) };
+        assert_eq!(marks.take(), [(8960, 64)]);
     }
 
     #[test]
@@ -831,7 +1041,7 @@ mod tests {
         let line = |v: &[u64]| (v.as_ptr() as usize).next_multiple_of(LINE);
         let (from, to) = (line(&own), line(&card));
         // SAFETY: the test's memory, which outlives it.
-        let c = unsafe { Cached::new(from, to, LEN) };
+        let c = Cached { versions: true, ..unsafe { Cached::new(from, to, LEN) } };
         for round in 0..40u32 {
             let working = AtomicUsize::new(THREADS);
             std::thread::scope(|s| {
@@ -875,7 +1085,7 @@ mod tests {
         }
         card_slice(&mut card).fill(0xee);
         // SAFETY: aligned disjoint test buffers.
-        let c = unsafe { Cached::new(from, to, LEN) };
+        let c = Cached { versions: true, ..unsafe { Cached::new(from, to, LEN) } };
         // First call: all 3 blocks unsynced -> full sync copies everything.
         unsafe { c.written_back_lasting_with(from, LEN, true) };
         assert_eq!(card_slice(&mut card), own_slice(&mut own));

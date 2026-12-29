@@ -9,14 +9,18 @@
 //! * the engine's thread that draws takes it from there as it begins ([`posting`]), and puts it into a queue;
 //! * the thread that feeds the card takes the oldest as its frame begins ([`submit_begin`]), and the present after that carries it.
 //!
+//! A program that measures latency from outside gets the same marks while it listens ([`pcl`]), with the mode off and on any card too; no thread sleeps for
+//! that and no driver is told ([`Way::Listener`]).
+//!
 //! A frame no tick built (the loading screen) gets a number of its own. The driver is not loaded before the mode is on, and on a card that is not
 //! NVIDIA's nothing happens but one line in the log. From an earlier port's `reflex.rs` (GPL-3.0-or-later).
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use leonida_core::{latency, pcl};
 use leonida_native_game::hooks::Hooks;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
 use windows::core::Interface;
@@ -67,6 +71,8 @@ enum Kind {
     SubmitEnd = 3,
     PresentStart = 4,
     PresentEnd = 5,
+    /// The first frame to begin since a ping came ([`pcl`]).
+    Ping = pcl::PING,
 }
 
 struct Api {
@@ -75,6 +81,8 @@ struct Api {
     set_sleep_mode: unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32,
     sleep: unsafe extern "C" fn(*mut c_void) -> i32,
     marker: unsafe extern "C" fn(*mut c_void, *mut Marker) -> i32,
+    /// The driver's own times of the frames, for the log ([`reported`]).
+    latency: Option<latency::GetLatency>,
 }
 
 const OFF: u8 = 0;
@@ -87,11 +95,12 @@ const NOTHING: u8 = u8::MAX;
 
 /// Looked for when the mode is first to be on.
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
-/// Who holds the threads and is told of the frames: the driver itself, or Streamline in front of it.
+/// Who holds the threads and is told of the frames: the driver itself, or Streamline in front of it; or nobody holds any, and somebody listens to the marks.
 #[derive(Clone, Copy)]
 enum Way {
     Driver(&'static Api),
     Streamline,
+    Listener,
 }
 
 /// The mode was given by way of Streamline.
@@ -121,6 +130,12 @@ pub(super) fn generates(ours: bool) {
 /// Whether ticks wait by our own reckoning.
 pub(super) fn ours() -> bool {
     ACTIVE.load(Relaxed) && !BY_STREAMLINE.load(Relaxed) && GIVEN.load(Relaxed) & OURS != 0
+}
+
+/// `LEONIDA_NATIVE_LEAD=always`: ticks wait by our own reckoning too where nobody makes pictures between the engine's ([`lead`]).
+fn always() -> bool {
+    static ALWAYS: OnceLock<bool> = OnceLock::new();
+    *ALWAYS.get_or_init(|| std::env::var("LEONIDA_NATIVE_LEAD").is_ok_and(|v| v.trim().eq_ignore_ascii_case("always")))
 }
 
 fn mode(value: Option<f64>) -> u8 {
@@ -154,18 +169,46 @@ fn boosted(mode: u8, ours: bool) -> bool {
 }
 
 fn api() -> Option<Way> {
+    #[cfg(test)]
+    if tests::listens() {
+        return Some(Way::Listener);
+    }
     // (Intel's buffers bring a latency mode of their own, and two that make threads sleep are at each other's throats. `LEONIDA_REFLEX_WITH_XEFG=1`: both.)
     static BOTH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("LEONIDA_REFLEX_WITH_XEFG").is_ok_and(|v| v.trim() == "1"));
     let intels = crate::classic::xefg::presents() && !*BOTH;
     let wanted = if intels { OFF } else { WANTED.load(Relaxed) };
-    let wanted = waited(meant(wanted, streamline::needs_reflex()), GENERATES.load(Relaxed));
+    let wanted = waited(meant(wanted, streamline::needs_reflex()), GENERATES.load(Relaxed) || always());
     if GIVEN.load(Acquire) != wanted {
         give(wanted);
     }
     if !ACTIVE.load(Relaxed) {
-        return None;
+        return (pcl::listened() && !streamline::has_reflex()).then_some(Way::Listener);
     }
     if BY_STREAMLINE.load(Relaxed) { Some(Way::Streamline) } else { Some(Way::Driver(API.get()?.as_ref().ok()?)) }
+}
+
+/// The shortest frame the driver's sleep is to allow, in microseconds; 0: any ([`follows_limit`]).
+static LEAST_US: AtomicU32 = AtomicU32::new(0);
+
+/// The limit of frames a second is kept by the driver's sleep too (`LEONIDA_NATIVE_REFLEX_LIMIT=0`: not). By itself it holds a finished frame before its present, and
+/// the ones behind it in turn, so all of them are that much older when they are seen; the sleep holds the tick before it reads the pads. Our clock (`pace.rs`)
+/// stays, and finds next to nothing left to wait for.
+fn follows_limit() {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| leonida_core::switch::on_by_default("LEONIDA_NATIVE_REFLEX_LIMIT"));
+    if !*ON {
+        return;
+    }
+    let least = least_us(super::pace::every(), super::generate::makes());
+    if LEAST_US.swap(least, Relaxed) != least {
+        tracing::info!("Reflex: its sleep allows no frame shorter than {least} microseconds (LEONIDA_NATIVE_REFLEX_LIMIT; 0: any)");
+        anew();
+    }
+}
+
+/// Never shorter than what our clock waits for (`every`), so that it does not wait on top. None while pictures are made between the engine's, which the driver
+/// counts too, and none under 20 frames a second (a game that rests): the sleep cannot be ended early.
+fn least_us(every: Duration, makes: bool) -> u32 {
+    if makes || every > Duration::from_millis(50) { 0 } else { every.as_nanos().div_ceil(1000) as u32 }
 }
 
 #[cold]
@@ -205,7 +248,7 @@ fn give(wanted: u8) {
                 // (Its own way to wait would only come on top of ours.)
                 low_latency: (on && !ours).into(),
                 boost: boost.into(),
-                least_us: 0,
+                least_us: if on && !ours { LEAST_US.load(Relaxed) } else { 0 },
                 markers: 1,
                 least_queue_time: 0,
                 rest: [0; 30],
@@ -230,11 +273,20 @@ fn give(wanted: u8) {
         FRAME.store(0, Relaxed);
         *submitting() = Submitting::new();
     }
+    if *MARKS {
+        // (Streamline sends the events itself, and leaves the answer to its pings to us.)
+        pcl::begin(!through, || crate::system::window::handle().unwrap_or(0));
+    }
     BY_STREAMLINE.store(through, Relaxed);
     lead::anew();
     ACTIVE.store(active, Relaxed);
     GIVEN.store(given, Release);
 }
+
+/// `LEONIDA_NATIVE_LATENCY_MARKS=0`: nobody is told of frames but the driver.
+static MARKS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| leonida_core::switch::on_by_default("LEONIDA_NATIVE_LATENCY_MARKS"));
+/// `LEONIDA_NATIVE_LATENCY_REPORT=0`: no line in the log of how old frames are.
+static REPORTS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| leonida_core::switch::on_by_default("LEONIDA_NATIVE_LATENCY_REPORT"));
 
 fn load() -> Result<Api, String> {
     let device = &super::card::get().ok_or("there is no device")?.device;
@@ -255,6 +307,7 @@ fn load() -> Result<Api, String> {
             set_sleep_mode: driver.get(SET_SLEEP_MODE).map_err(|why| why.0)?,
             sleep: driver.get(SLEEP).map_err(|why| why.0)?,
             marker: driver.get(SET_LATENCY_MARKER).map_err(|why| why.0)?,
+            latency: if *REPORTS { driver.get(latency::GET_LATENCY).ok() } else { None },
         })
     }
 }
@@ -340,7 +393,14 @@ pub(crate) fn holds() -> Option<f32> {
 fn mark(way: Way, frame: u64, kind: Kind) {
     let answer = match way {
         Way::Streamline => streamline::mark(frame, kind as u32),
+        Way::Listener => {
+            pcl::mark(kind as u32, frame);
+            #[cfg(test)]
+            tests::marked(frame, kind);
+            0
+        }
         Way::Driver(api) => {
+            pcl::mark(kind as u32, frame);
             let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, rest: [0; 8] };
             // SAFETY: the renderer's device, and a structure of the version it names.
             unsafe { (api.marker)(api.device as *mut c_void, &mut marker) }
@@ -350,6 +410,7 @@ fn mark(way: Way, frame: u64, kind: Kind) {
 }
 
 fn tick_begins() {
+    follows_limit();
     let Some(api) = api() else { return };
     let began = Instant::now();
     let (answer, frame) = match api {
@@ -358,6 +419,7 @@ fn tick_begins() {
             let frame = number();
             (streamline::reflex_sleep(frame), frame)
         }
+        Way::Listener => (0, number()),
         Way::Driver(_) if ours() => {
             let frame = number();
             lead::waits(frame);
@@ -366,15 +428,20 @@ fn tick_begins() {
         // SAFETY: the renderer's device.
         Way::Driver(api) => (unsafe { (api.sleep)(api.device as *mut c_void) }, number()),
     };
-    let slept = began.elapsed().as_micros() as u64;
-    COUNTS[0].fetch_add(1, Relaxed);
-    COUNTS[1].fetch_add(slept, Relaxed);
-    COUNTS[2].fetch_max(slept, Relaxed);
-    LATELY.store(lately(LATELY.load(Relaxed), slept), Relaxed);
+    if !matches!(api, Way::Listener) {
+        let slept = began.elapsed().as_micros() as u64;
+        COUNTS[0].fetch_add(1, Relaxed);
+        COUNTS[1].fetch_add(slept, Relaxed);
+        COUNTS[2].fetch_max(slept, Relaxed);
+        LATELY.store(lately(LATELY.load(Relaxed), slept), Relaxed);
+    }
     COUNTS[5].fetch_add((answer != 0).into(), Relaxed);
     TICK.store(frame, Relaxed);
     lead::begins(frame);
     mark(api, frame, Kind::SimulationStart);
+    if pcl::first_since() {
+        mark(api, frame, Kind::Ping);
+    }
 }
 
 fn tick_ends() {
@@ -429,6 +496,22 @@ pub(super) fn present_begin() -> u64 {
 pub(super) fn present_end(frame: u64) {
     if let Some(api) = api().filter(|_| frame != 0) {
         mark(api, frame, Kind::PresentEnd);
+        if let Way::Driver(api) = api {
+            reported(api, frame);
+        }
+    }
+}
+
+/// How old frames are by the driver's own times: a line every ten seconds, to compare two runs by.
+fn reported(api: &Api, frame: u64) {
+    static WATCH: Mutex<latency::Watch> = Mutex::new(latency::Watch::new());
+    let Some(ask) = api.latency else { return };
+    let line = WATCH.lock().unwrap_or_else(PoisonError::into_inner).presented(frame, Instant::now(), |all| {
+        // SAFETY: the renderer's device, and a structure of the version it names.
+        unsafe { ask(api.device as *mut c_void, all) }
+    });
+    if let Some(line) = line {
+        tracing::info!("Reflex: {line}");
     }
 }
 
@@ -468,7 +551,7 @@ extern "system" fn posting(token: u64) -> u64 {
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POSTING.load(Acquire)) };
     super::upscaler::frame_begins();
     let built = BUILT.swap(0, Relaxed);
-    if token == 0 && ACTIVE.load(Relaxed) {
+    if token == 0 && (ACTIVE.load(Relaxed) || pcl::listened()) {
         lead::drawn(built);
         submitting().post(built);
     }
@@ -504,6 +587,64 @@ pub fn sees_updates() -> bool {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// What this thread marked, while it is one with a listener.
+        static HEARD: std::cell::RefCell<Option<Vec<(u64, u32)>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn listens() -> bool {
+        HEARD.with_borrow(Option::is_some)
+    }
+
+    pub(super) fn marked(frame: u64, kind: Kind) {
+        HEARD.with_borrow_mut(|heard| heard.iter_mut().for_each(|h| h.push((frame, kind as u32))));
+    }
+
+    /// Held by a test that ticks: there is one tick, as in the game.
+    static TICKS: Mutex<()> = Mutex::new(());
+
+    /// Two frames on their way at once, as the engine's threads have them, with a listener and the mode off: each has its own number from its tick to its
+    /// present, its marks come in the order of the driver's numbers, and only the first tick behind a ping has the ping.
+    #[test]
+    fn a_listeners_marks_follow_each_frame_from_its_tick_to_its_present() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
+        let _one = TICKS.lock().unwrap_or_else(PoisonError::into_inner);
+        let tick = || {
+            tick_begins();
+            frame_built();
+            tick_ends();
+            submitting().post(BUILT.swap(0, Relaxed));
+        };
+        let shows = |held: bool| {
+            submit_begin();
+            if held {
+                submit_ends();
+            }
+            present_end(present_begin());
+        };
+        pcl::begin(false, || 0);
+        let name: Vec<u16> = "PC_Latency_Stats_Ping\0".encode_utf16().collect();
+        // SAFETY: a terminated name; the one name gives the one number.
+        let ping = unsafe { RegisterWindowMessageW(name.as_ptr()) };
+        HEARD.set(Some(Vec::new()));
+        tick();
+        assert!(pcl::arrived(ping));
+        tick();
+        shows(false);
+        tick();
+        shows(true);
+        shows(false);
+        let heard = HEARD.take().unwrap();
+        let of_kind = |kind: u32| heard.iter().filter(|m| m.1 == kind).map(|m| m.0).collect::<Vec<_>>();
+        let numbers = of_kind(0);
+        assert!(numbers.len() == 3 && numbers.is_sorted_by(|a, b| a < b), "{numbers:?}");
+        assert_eq!(of_kind(4), numbers, "presented in the ticks' order");
+        let of = |n: u64| heard.iter().filter(|m| m.0 == n).map(|m| m.1).collect::<Vec<_>>();
+        assert_eq!(numbers.iter().map(|&n| of(n)).collect::<Vec<_>>(), [vec![0, 1, 2, 3, 4, 5], vec![0, 8, 1, 2, 3, 4, 5], vec![0, 1, 2, 3, 4, 5]]);
+        assert_eq!(heard.len(), 19, "nothing else is marked: {heard:?}");
+        assert_eq!(COUNTS[0].load(Relaxed), 0, "no sleep");
+    }
+
     #[test]
     fn the_setting_has_three_values_and_is_on_by_itself() {
         assert_eq!([None, Some(0.0), Some(1.0), Some(2.0)].map(mode), [ON, OFF, ON, BOOST]);
@@ -521,6 +662,13 @@ mod tests {
         assert_eq!([OFF, ON, BOOST].map(|m| waited(m, true)), [OFF, ON | OURS, BOOST | OURS]);
         assert_eq!([OFF, ON, BOOST].map(|m| boosted(m, false)), [false, false, true]);
         assert_eq!([OFF, ON, BOOST].map(|m| boosted(m, true)), [false; 3]);
+    }
+
+    #[test]
+    fn the_drivers_limit_is_our_clocks_and_never_shorter() {
+        let us = Duration::from_micros;
+        assert_eq!([Duration::from_secs(1) / 60, us(25_000), us(200_000)].map(|every| least_us(every, false)), [16_667, 25_000, 0]);
+        assert_eq!(least_us(us(16_667), true), 0, "the driver counts the pictures between, too");
     }
 
     #[test]
@@ -556,6 +704,7 @@ mod tests {
 
     #[test]
     fn heaps_that_turn_outside_of_a_tick_build_nothing() {
+        let _one = TICKS.lock().unwrap_or_else(PoisonError::into_inner);
         frame_built();
         assert_eq!(BUILT.load(Relaxed), 0);
         TICK.store(7, Relaxed);

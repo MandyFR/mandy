@@ -852,6 +852,7 @@ fn start_and_wait(game: &Path) {
     // first and shows its progress in the launcher's output) they are in the launcher, never in a window of their own.
     let mut child = std::process::Command::new(exe);
     child.arg("first-start").arg(game);
+    crate::native::not_asked_of(&mut child);
     // Leonida (this base): in the job that ends it, and its processes, with this one: a launcher that ends only
     // this process (beta's Stop) ends the whole first start.
     let started = crate::warm::spawn_in_job(&mut child);

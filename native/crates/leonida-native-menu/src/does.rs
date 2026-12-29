@@ -3,7 +3,7 @@
 //!
 //! The defaults differ (the usual engine draws with DLSS at Performance and its model K, this one by itself at Quality with M), so an option left at its
 //! default is said here too: the same `settings.ini` gives the same picture with both.
-use leonida_game::settings::{self as usual_settings, PS5_PRO, SETTINGS, Setting, Target};
+use leonida_game::settings::{self as usual_settings, PS5_PRO, PS5_PRO_KEPT_BY_TITLE, SETTINGS, Setting, Target};
 use leonida_native_game::settings as native;
 
 use crate::usual::{CONTROLS, IN_CONSOLE_ROW, STARTS, Store, in_mb};
@@ -253,6 +253,69 @@ pub(crate) fn of_the_pro(key: &str) -> Option<&'static str> {
     PS5_PRO.iter().find(|(of, _)| *of == key).map(|(_, text)| *text)
 }
 
+/// What the console has by itself for an option the game keeps in a file of its own, where the PS5 Pro's value may have stayed behind from a start before.
+fn of_the_console(key: &str) -> Option<&'static str> {
+    PS5_PRO_KEPT_BY_TITLE.iter().find(|(of, _)| *of == key).map(|(_, text)| *text)
+}
+
+/// The key of the menu's file that says a start had the PS5 Pro's picture; the usual engine reads and writes it too.
+const PRO_RAN: &str = "picture_preset_ran";
+
+/// What a start is told besides the player's files, and counts more than they do: nothing where nobody said it.
+#[derive(Clone, Debug, Default)]
+pub struct Asked {
+    /// The console is the Series S. The launcher says which it is, whatever the game's own menu had last.
+    pub small: Option<bool>,
+    /// The PS5 Pro's picture (`LEONIDA_PICTURE_PRESET`, by its words).
+    pub pro: Option<bool>,
+    /// Options the usual engine's variables say, by their keys (`LEONIDA_TEXTURE_DETAIL` and its like, as players write them into the launcher's own line).
+    picks: Vec<(&'static str, Option<usize>)>,
+}
+
+impl Asked {
+    /// All that the variables say (`of` reads one). What no option can be is passed over.
+    pub fn by(of: impl Fn(&str) -> Option<String>) -> Asked {
+        let pick = |def: &'static Setting| Some((def.key, crate::files::choice(def, of(def.env?)?.trim())?));
+        let picks = SETTINGS.iter().filter(|def| def.key != IN_CONSOLE_ROW).filter_map(pick).collect();
+        Asked { picks, ..Asked::of(of("LEONIDA_NATIVE_CONSOLE").as_deref(), of("LEONIDA_PICTURE_PRESET").as_deref()) }
+    }
+
+    /// The two as variables have them: the console, and the picture.
+    pub fn of(console: Option<&str>, picture: Option<&str>) -> Asked {
+        let small = console.map(|which| which.trim().eq_ignore_ascii_case("series-s"));
+        let picture = picture.map(|text| text.trim().to_ascii_lowercase());
+        let pro = picture.and_then(|text| match text.as_str() {
+            "ps5-pro" | "1" => Some(true),
+            "off" | "default" | "0" => Some(false),
+            _ => None,
+        });
+        Asked { small, pro, picks: Vec::new() }
+    }
+
+    /// Whether the console is the Series S.
+    pub fn is_small(&self, menu_style_ini: &str) -> bool {
+        self.small.unwrap_or_else(|| crate::files::pairs(menu_style_ini).get("console").is_some_and(|console| console == "series-s"))
+    }
+
+    /// Whether this start has the PS5 Pro's picture, which is one of the Series X's.
+    pub fn has_pro(&self, settings_ini: &str, menu_style_ini: &str) -> bool {
+        let file = crate::file::File::parse(settings_ini);
+        let kept = |def: &Setting| picked(&file, def).is_some_and(|i| def.choices[i].value != 0.0);
+        !self.is_small(menu_style_ini) && self.pro.unwrap_or_else(|| SETTINGS.iter().any(|def| def.key == IN_CONSOLE_ROW && kept(def)))
+    }
+}
+
+/// What the file has for an option. (Of a key that stands there twice the last value counts.)
+fn picked(file: &crate::file::File, def: &Setting) -> Option<usize> {
+    file.entries().filter(|e| e.key == def.key).filter_map(|e| crate::files::choice(def, e.value)).last().flatten()
+}
+
+/// Notes in the menu's file in `data` that a start had the PS5 Pro's picture: the next one without it puts right what the game kept of it.
+pub fn pro_runs(data: &std::path::Path) -> Result<(), String> {
+    let mut style = crate::files::Style::open(data.join("menu_style.ini"));
+    if style.get(PRO_RAN) == Some("1") { Ok(()) } else { style.set(PRO_RAN, Some("1")) }
+}
+
 /// The size of the picture on a screen so large, where none is chosen: the usual engine's.
 pub(crate) fn for_screen(def: &Setting, screen: Option<(u32, u32)>) -> Option<&'static str> {
     if !matches!(def.target, Target::OutputSize { .. }) {
@@ -263,20 +326,22 @@ pub(crate) fn for_screen(def: &Setting, screen: Option<(u32, u32)>) -> Option<&'
 }
 
 /// Everything this engine is to be told at a start, by its own keys and words: what stands in the usual engine's `settings.ini` and in the file of the menu
-/// beside it (`menu_style.ini`), and that engine's defaults for the rest. `screen`: how many pixels the screen has that the game is on.
-pub fn given(settings_ini: &str, menu_style_ini: &str, screen: Option<(u32, u32)>) -> Vec<(&'static str, &'static str)> {
+/// beside it (`menu_style.ini`), and that engine's defaults for the rest. `screen`: how many pixels the screen has that the game is on. `asked`: what counts
+/// more than the files.
+pub fn given(settings_ini: &str, menu_style_ini: &str, screen: Option<(u32, u32)>, asked: Asked) -> Vec<(&'static str, &'static str)> {
     let file = crate::file::File::parse(settings_ini);
     let menu = crate::files::pairs(menu_style_ini);
-    // (Of a key that stands there twice the last value counts.)
-    let pick = |def: &Setting| file.entries().filter(|e| e.key == def.key).filter_map(|e| crate::files::choice(def, e.value)).last().flatten();
-    let pro = SETTINGS.iter().any(|def| def.key == IN_CONSOLE_ROW && pick(def).is_some_and(|i| def.choices[i].value != 0.0));
-    let small = menu.get("console").is_some_and(|console| console == "series-s");
+    let pick = |def: &Setting| asked.picks.iter().find(|(key, _)| *key == def.key).map_or_else(|| picked(&file, def), |(_, pick)| *pick);
+    let pro = asked.has_pro(settings_ini, menu_style_ini);
+    let ran = menu.get(PRO_RAN).is_some_and(|ran| ran == "1");
     // (What the PS5 Pro's row has for the work of the rays is not for a game without them.)
     let rays = menu.get("ray_tracing").is_none_or(|on| on != "0");
     let of_rays = |key: &str| matches!(key, "global_illumination_quality" | "reflection_quality");
     let mut all = Vec::new();
     for def in SETTINGS {
-        let instead = for_screen(def, screen).or_else(|| of_the_pro(def.key).filter(|_| pro && !small && (rays || !of_rays(def.key))));
+        let instead = for_screen(def, screen)
+            .or_else(|| of_the_pro(def.key).filter(|_| pro && (rays || !of_rays(def.key))))
+            .or_else(|| of_the_console(def.key).filter(|_| pro || ran));
         for (key, r#as) in settings_of(of_option(def.key), def.key) {
             all.push((key, told(def, r#as, key, pick(def), instead).unwrap_or("default")));
         }
@@ -430,7 +495,7 @@ mod tests {
     #[test]
     fn a_start_has_the_usual_engines_defaults() {
         let of = |ini: &str, menu: &str| {
-            let all = given(ini, menu, Some((2560, 1440)));
+            let all = given(ini, menu, Some((2560, 1440)), Asked::default());
             move |key: &str| all.iter().rev().find(|(k, _)| *k == key).unwrap_or_else(|| panic!("{key} is not said")).1
         };
         let by_itself = of("", "");
@@ -458,9 +523,66 @@ mod tests {
     #[test]
     fn the_consoles_row_gives_the_pros_picture_to_what_is_left_at_its_default() {
         let ini = "picture_preset = ps5-pro\nwater_quality = low\n";
-        let of = |menu: &str, key: &str| given(ini, menu, None).into_iter().find(|(k, _)| *k == key).unwrap().1;
+        let of = |menu: &str, key: &str| given(ini, menu, None, Asked::default()).into_iter().find(|(k, _)| *k == key).unwrap().1;
         assert_eq!((of("", "mirror_quality"), of("", "water_quality")), ("high", "low"));
         assert_eq!(of("console = series-s\n", "mirror_quality"), "default", "the smaller console has none of it");
+    }
+
+    /// The launcher has the console in a file of its own and says it at every start; what the game's menu kept long ago must not take the picture away.
+    #[test]
+    fn the_console_the_launcher_says_counts_for_the_pros_picture() {
+        let of = |ini: &str, menu: &str, asked: Asked, key: &str| given(ini, menu, None, asked).into_iter().find(|(k, _)| *k == key).unwrap().1;
+        let (ini, old) = ("picture_preset = ps5-pro\n", "console = series-s\n");
+        assert_eq!(of(ini, old, Asked::of(Some("series-x"), None), "mirror_quality"), "high");
+        assert_eq!(of(ini, "console = series-x\n", Asked::of(Some(" Series-S "), None), "mirror_quality"), "default");
+        assert_eq!(of("", "", Asked::of(None, Some("PS5-Pro")), "mirror_quality"), "high", "a variable says it");
+        assert_eq!(of(ini, "", Asked::of(None, Some("0")), "mirror_quality"), "default");
+        assert_eq!(of(ini, "", Asked::of(None, Some("ps6")), "mirror_quality"), "high", "no word of ours: the file counts");
+    }
+
+    /// What a player writes into the launcher's line of variables counts with this engine too, over the files.
+    #[test]
+    fn the_usual_engines_variables_are_options_here_too() {
+        let asked = Asked::by(|name| match name {
+            "LEONIDA_TEXTURE_DETAIL" => Some(" 2 levels down ".into()),
+            "LEONIDA_CROWD_DENSITY" => Some("many".into()),
+            "LEONIDA_NATIVE_CONSOLE" => Some("series-x".into()),
+            _ => None,
+        });
+        assert_eq!((asked.small, asked.pro, asked.picks.len()), (Some(false), None, 1));
+        let all = given("texture_detail = 1 level down\n", "", None, asked);
+        assert_eq!(all.iter().find(|(k, _)| *k == "texture_detail").unwrap().1, "2 levels down");
+    }
+
+    /// Every option of it arrives with the usual engine's number, on whichever of this engine's settings it is.
+    #[test]
+    fn all_of_the_pros_picture_arrives() {
+        let all = given("picture_preset = ps5-pro\n", "", None, Asked::default());
+        for (key, text) in PS5_PRO {
+            let def = SETTINGS.iter().find(|d| d.key == *key).unwrap_or_else(|| panic!("{key} is no option"));
+            let wanted = def.choices.iter().find(|c| c.text == *text).unwrap_or_else(|| panic!("{key} is never {text}")).value;
+            let settings = settings_of(of_option(key), def.key);
+            assert!(!settings.is_empty(), "{key} is nothing here");
+            for (ours, _) in settings {
+                let said = all.iter().find(|(k, _)| *k == ours).unwrap().1;
+                let is = setting(ours).unwrap().choices.iter().find(|c| c.text == said).map(|c| c.value);
+                assert_eq!(is, Some(wanted), "{key} = {text}: {ours} = {said}");
+            }
+        }
+    }
+
+    /// What the game keeps in its own file of the PS5 Pro's picture is put right by the start after it.
+    #[test]
+    fn the_start_after_the_pros_picture_has_the_consoles_own_again() {
+        let of = |ini: &str, menu: &str, key: &str| given(ini, menu, None, Asked::default()).into_iter().find(|(k, _)| *k == key).unwrap().1;
+        for (key, text) in PS5_PRO_KEPT_BY_TITLE {
+            assert_eq!((of("", "picture_preset_ran = 1\n", key), of("", "", key)), (*text, "default"), "{key}");
+        }
+        assert_eq!(of("map_msaa = on\n", "picture_preset_ran = 1\n", "map_msaa"), "on", "the player's own stays");
+        assert_eq!(of("", "picture_preset_ran = 1\n", "mirror_quality"), "default", "the game keeps nothing of that");
+        let folder = crate::files::Folder::new("pro-runs");
+        pro_runs(&folder.0).unwrap();
+        assert!(std::fs::read_to_string(folder.0.join("menu_style.ini")).unwrap().contains("picture_preset_ran = 1"));
     }
 
     #[test]

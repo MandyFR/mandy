@@ -13,7 +13,7 @@ use super::super::files::FileTexture;
 use super::super::files;
 use super::super::layouts::{Layout, Range};
 use super::super::resources::{self, What};
-use super::super::rows_asked;
+use super::super::{rings, rows_asked};
 use super::super::textures::{Rows, Shape, Tex};
 use super::*;
 
@@ -44,13 +44,14 @@ impl Uploads {
 
     /// Room for bytes of one list: the buffer and the place in it.
     fn take(&self, bytes: u64, align: u64) -> Result<(Arc<Mapped>, u64), String> {
-        let now = self.frame.load(Relaxed);
-        let mut c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
         if bytes > CHUNK {
+            // (Made under no lock: other lists take room meanwhile. It is of the frame in which it is put with the others, which stay in their order.)
             let m = Arc::new(Mapped::new(&self.device, bytes.next_multiple_of(65536))?);
-            c.used.push_back((now, m.clone()));
+            let mut c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            c.used.push_back((self.frame.load(Relaxed), m.clone()));
             return Ok((m, 0));
         }
+        let mut c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((m, used)) = &mut c.open {
             let at = used.next_multiple_of(align);
             if at + bytes <= CHUNK {
@@ -63,7 +64,7 @@ impl Uploads {
             None => Arc::new(Mapped::new(&self.device, CHUNK)?),
         };
         if let Some((full, _)) = c.open.replace((next.clone(), bytes)) {
-            c.used.push_back((now, full));
+            c.used.push_back((self.frame.load(Relaxed), full));
         }
         Ok((next, 0))
     }
@@ -79,6 +80,36 @@ impl Uploads {
         drop(c);
         // (Freed outside the lock.)
         drop(gone);
+    }
+}
+
+/// `count` rows of `row` bytes, one behind the other, to where they lie `pitch` bytes apart: in one go where that is the same.
+///
+/// # Safety
+/// `from` has `row * count` bytes, `to` has `pitch * count`, and `pitch` is no less than `row`.
+unsafe fn put_rows(from: *const u8, to: *mut u8, row: usize, pitch: usize, count: usize) {
+    // SAFETY: the caller's.
+    unsafe {
+        if row == pitch {
+            std::ptr::copy_nonoverlapping(from, to, row * count);
+        } else {
+            (0..count).for_each(|i| std::ptr::copy_nonoverlapping(from.add(i * row), to.add(i * pitch), row));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rows_lie_where_the_card_wants_them() {
+    for (row, count) in [(1usize, 3), (255, 21), (256, 65), (257, 6), (1024, 16)] {
+        let pitch = row.next_multiple_of(256);
+        let from: Vec<u8> = (0..row * count).map(|i| (i % 251) as u8).collect();
+        let mut to = vec![0xcd; pitch * count + 32];
+        let mut must = to.clone();
+        (0..count).for_each(|i| must[i * pitch..][..row].copy_from_slice(&from[i * row..][..row]));
+        // SAFETY: memory of the test's, with room for all rows.
+        unsafe { put_rows(from.as_ptr(), to.as_mut_ptr(), row, pitch, count) };
+        assert!(to == must, "{count} rows of {row}");
     }
 }
 
@@ -374,6 +405,34 @@ impl Recorder {
         Ok(())
     }
 
+    /// The bytes of a buffer that has memory of the card's, for the engine's processor: they are in its memory once this list is through
+    /// ([`super::super::rings`]).
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    pub(crate) unsafe fn bytes_back(&mut self, object: usize, address: u64, len: u64) {
+        // SAFETY: the caller's; the place is ours until the list is through, and the bytes lie in one live buffer or the copy is left out.
+        unsafe {
+            if !self.begin() {
+                return;
+            }
+            self.barriers();
+            let r = self.shared();
+            let whole = r.space.run(address, len) >= len;
+            let Some((from, at)) = r.space.place_of_any(address).filter(|_| whole) else { return r.why("a ring's buffer in pieces") };
+            let number = self.open.as_ref().expect("a list is open").number;
+            let Some((to, place)) = rings::place(&r.device, number, object, address, len) else { return };
+            let list = self.list();
+            // (Programs or a copy wrote it. The engine does not say that a copy reads it: it knows of none.)
+            self.tracker.memory();
+            self.tracker.emit(&list);
+            list.CopyBufferRegion(to, place, from, at, len);
+            self.worked = true;
+            self.tracker.memory();
+            self.note(|| format!("{len:#x} bytes at {address:#x} come back for the processor"));
+        }
+    }
+
     /// Rows of a texture of ours into the title's memory at `address`: the card's copy, once the memory is shown to it.
     /// (`shown`: whether it is.)
     fn rows_to(&self, list: &ID3D12GraphicsCommandList7, t: &Tex, part: u32, rows: Rows, shown: Result<bool, String>) -> Result<(), String> {
@@ -497,7 +556,8 @@ impl Recorder {
             self.mark(clock::COPIES, || "copies".into());
             let object = get::<usize>(item + 0x30);
             let api = get::<usize>(object + 0x20);
-            let done = match self.shared().textures.get(api) {
+            let r = self.shared();
+            let done = match r.textures.get(api).or_else(|| r.views.stand_in_for(api)) {
                 Some(t) => self.rows_of_item(item, &t),
                 // (Nothing was drawn into it so far.)
                 None if self.r.draws(api) => return,
@@ -575,10 +635,8 @@ impl Recorder {
             let pitch = row.next_multiple_of(256);
             let r = self.shared();
             let (m, at) = r.uploads.take(pitch * u64::from(rows) * u64::from(layers), 512)?;
-            let source = get::<usize>(from + end::OBJECT);
-            for i in 0..u64::from(rows) * u64::from(layers) {
-                std::ptr::copy_nonoverlapping((source + (i * row) as usize) as *const u8, (m.cpu + (at + i * pitch) as usize) as *mut u8, row as usize);
-            }
+            let count = rows as usize * layers as usize;
+            put_rows(get::<*const u8>(from + end::OBJECT), (m.cpu + at as usize) as *mut u8, row as usize, pitch as usize, count);
             let rows = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: at,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -776,7 +834,7 @@ impl Recorder {
     }
 
     /// Brings the parts of our textures home for a copy; the list to record it in.
-    fn visit(&mut self, sides: &[(&Side, [[u32; 2]; 3])]) -> ID3D12GraphicsCommandList7 {
+    fn visit(&mut self, sides: &[(&Side, [[u32; 2]; 3])]) -> Borrowed {
         for (side, part) in sides {
             if let Side::Ours(t) = side {
                 self.tracker.visit(t, range(*part));
@@ -876,6 +934,7 @@ impl Recorder {
                 Ok((heap, kind)) => match self.asking.iter().position(|a| a.n == n && a.heap == heap) {
                     Some(k) => {
                         self.asking.swap_remove(k);
+                        self.rest();
                         self.list().EndQuery(&heap, kind, n);
                     }
                     None if kind == D3D12_QUERY_TYPE_TIMESTAMP => {

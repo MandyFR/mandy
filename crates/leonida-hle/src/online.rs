@@ -186,7 +186,25 @@ fn say_what_came_of_it() {
     if hook::leonida_world_went_on() {
         crate::online_hud::tell(t("online.hud.goes_on").to_owned());
     }
+    look_at_the_stories();
     together::step();
+}
+
+/// The player's story stands elsewhere than the host's (or a guest's than the player's): said once a session, in the
+/// game and in F1, where it stays to be read ([`another_story`]).
+fn look_at_the_stories() {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let another = another_story();
+    if SAID.swap(another, Ordering::Relaxed) || !another {
+        return;
+    }
+    tracing::info!("online: the host's story and a guest's are not at the same mission");
+    crate::online_hud::tell(t("online.hud.other_story").to_owned());
+}
+
+/// Whether the stories of this player and of the host (for the host: of a guest) were not at the same mission as they met.
+pub fn another_story() -> bool {
+    active() && coop::leonida_another_story()
 }
 
 /// Whether what is held is for something else than the player's character: F1 or a line being typed (the chat, the

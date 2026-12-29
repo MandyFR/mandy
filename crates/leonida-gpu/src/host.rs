@@ -4404,14 +4404,30 @@ fn shader_caps_refusal_names_missing_caps_and_cards() {
 }
 
 /// The device's ray-tracing tier (`D3D12_OPTIONS5.RaytracingTier`), `None`
-/// if the query fails.
+/// if the query fails. At most what `LEONIDA_RT_TIER` says (`10`: as a GTX 10 or 16, to try that way on any card).
 pub(crate) fn raytracing_tier(device: &ID3D12Device) -> Option<i32> {
+    static MOST: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| most_tier(std::env::var("LEONIDA_RT_TIER").ok().as_deref()));
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: a plain query into a struct of its size.
     let asked = unsafe {
         device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut options).cast(), size_of_val(&options) as u32)
     };
-    asked.is_ok().then_some(options.RaytracingTier.0)
+    asked.is_ok().then_some(options.RaytracingTier.0.min(most))
+}
+
+/// `LEONIDA_RT_TIER`: a tier as D3D12 writes it (`0`, `10`, `11`); what is none asks for nothing.
+fn most_tier(value: Option<&str>) -> i32 {
+    value.and_then(|v| v.trim().parse().ok()).filter(|t| (0..100).contains(t)).unwrap_or(i32::MAX)
+}
+
+#[cfg(test)]
+mod most_tier_tests {
+    #[test]
+    fn a_card_is_taken_for_a_lesser_one_only_where_that_is_asked() {
+        assert_eq!([Some("0"), Some(" 10 ")].map(super::most_tier), [0, 10]);
+        assert_eq!([None, Some(""), Some("-1"), Some("1.1"), Some("off")].map(super::most_tier), [i32::MAX; 5]);
+    }
 }
 
 /// A ray-tracing tier as it is written, `1.1` for 11.
@@ -4603,8 +4619,6 @@ fn create() -> windows::core::Result<Host> {
         // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
         // moment they stopped (one run), but whether
         // the card is slower with the shaders it then keeps is not known.
-        // (`LEONIDA_DRIVER_THREADS_ASIDE` moves the threads and keeps the work.)
-        crate::driverthreads::start();
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -4693,6 +4707,8 @@ fn create() -> windows::core::Result<Host> {
         // hit's getters: the listed structure walks (`leonida_shader::emit::sites`).
         let queries = raytracing_tier(&device).is_none_or(|t| t >= D3D12_RAYTRACING_TIER_1_1.0);
         let intel = vendor == Some(0x8086);
+        // (Moves the threads of the runtime's background work and keeps the work, see above.)
+        crate::driverthreads::start(intel);
         // (Where rays all miss, the programs that trace are translated for their replacements, which stand in for all.)
         let rays_miss = crate::shader_replace::rays_miss(queries, intel);
         leonida_shader::emit::sites::set_host_rt(queries || rays_miss, intel);
@@ -21676,6 +21692,11 @@ static SAME_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// [`SHOWN_IN`], for the pings of who measures latency ([`crate::reflex`]).
+pub(crate) fn shown_window() -> usize {
+    SHOWN_IN.load(Ordering::Acquire)
+}
+
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
     let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
@@ -22861,6 +22882,10 @@ pub fn set_borderless(on: bool) -> bool {
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    // A ping of who measures latency: it is ours, the title does not know it.
+    if leonida_core::pcl::arrived(message) {
+        return true;
+    }
     if message == WM_APP_BORDERLESS || message == WM_APP_WINDOWED {
         let borderless = is_borderless(WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_ref(), hwnd as usize);
         if borderless != (message == WM_APP_BORDERLESS) {

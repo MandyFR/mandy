@@ -245,6 +245,9 @@ pub fn run(
     crate::record_sets::install(&hash, image.base());
     crate::water_order::install(&hash, image.base());
     crate::occlusion_stats::install(&hash, image.base());
+    // After it: the functions it times stay the title's.
+    // SAFETY: the image is mapped there and none of its code runs yet.
+    unsafe { crate::sooner::install(image.base()) };
     crate::weather::install(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());

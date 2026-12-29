@@ -99,13 +99,15 @@ fn sun_tile_pack_asked(value: Option<&str>) -> bool {
 /// keeps its reflection.
 ///
 /// These reflections are traced at half the size, each texel for one of its 2 x 2 pixels, another one every frame. In
-/// a narrow pane far away the pick often misses the glass, and that texel has no ray. The program then keeps 98 % of
-/// the pixel's last picture, but holds it to the colours found around the pixel first, which can be another pane's.
-/// And where fewer than five of a group's sixteen 2 x 2 blocks have glass it reads every second texel only, on a grid
-/// that moves with the frame, so that a neighbour's ray passes for the pixel's own; with fewer than five it also took
-/// the filter meant for more than eight, as five less than their count is not below nought to an unsigned test. Either
-/// way the pane went dark for a frame or a few. With these words a pixel without a ray of its own keeps its last
-/// picture as it is, and a group with little glass is read and filtered as one with five to eight blocks.
+/// a narrow pane far away the pick often misses the glass, and that texel has no ray. Where fewer than five of a
+/// group's sixteen 2 x 2 blocks have glass the program reads every second texel only, on a grid that moves with the
+/// frame, so that a neighbour's ray passes for the pixel's own; with fewer than five it also took the filter meant for
+/// more than eight, as five less than their count is not below nought to an unsigned test. The pane went dark for a
+/// frame or a few. With these words such a group is read and filtered as one with five to eight blocks.
+///
+/// (A pixel without a ray of its own is held to the colours around it, as in the title. It once kept its last picture as
+/// it was, which was meant for narrow panes and held for all glass: while the camera moved, the dark of a door's frame
+/// stayed on the glass beside it as dotted lines.)
 ///
 /// `LEONIDA_GLASS_STEADY=0` leaves the title's code; only this program's key depends on the switch. The cache of texels
 /// (this program's rules in [`CODE`]) holds what either grid reads.
@@ -115,11 +117,6 @@ const GLASS_STEADY: &[Code] = &[
     glass(0x184, &[0x0002_1A80]),
     // "More than eight blocks" is a signed test.
     glass(0x928, &[0xD481_0008]),
-    // Whether the pixel has a ray of its own, from s[2:3] into vcc, which is free from here to 0x235c (in the room of
-    // a wait, which the host has none of).
-    glass(0x224c, &[0xBEEA_0402]),
-    // Held to the colours around it only then: three selects by vcc in place of three moves.
-    glass(0x2320, &[0x0224_0B12, 0x0226_2D13, 0x0228_0F14]),
 ];
 
 const fn glass(from: usize, words: &'static [u32]) -> Code {
@@ -2055,7 +2052,7 @@ mod reflection_words_tests {
     }
 
     #[test]
-    fn a_pixel_of_glass_without_a_ray_keeps_its_picture_as_it_is() {
+    fn a_group_with_little_glass_is_read_in_full() {
         let of = |glass| code_rules_with(GLASS.0, GLASS.1, true, glass).collect::<Vec<&Code>>();
         let (on, off) = (of(true), of(false));
         assert_eq!(on.len(), off.len() + GLASS_STEADY.len());
@@ -2065,14 +2062,11 @@ mod reflection_words_tests {
             assert!(off.iter().all(|r| r.to <= rule.from || r.from >= rule.to), "{:#x}", rule.from);
         }
         assert_eq!(code_rules_with(GLASS.0, GLASS.1 ^ 1, true, true).count(), 0);
-        // Each of the first two is half of a test of two words: the count of blocks is in v13.
+        // A pixel without a ray is held to the colours around it as in the title: nothing of that is replaced.
+        assert!(on.iter().all(|r| r.to <= 0x224c || r.from >= 0x232c));
+        // Each is half of a test of two words: the count of blocks is in v13.
         assert_eq!(text(&[0xD4C4_0034, GLASS_STEADY[0].words[0]], 1), ["v_cmp_gt_u32 s[52:53], 0, v13"]);
         assert_eq!(text(&[GLASS_STEADY[1].words[0], 0x0002_1A83], 1), ["v_cmp_lt_i32 s[8:9], 3, v13"]);
-        assert!(text(GLASS_STEADY[2].words, 1)[0].starts_with("s_mov_b64 vcc"));
-        let picks = text(GLASS_STEADY[3].words, 3);
-        for (pick, want) in picks.iter().zip(["v18, v18, v5", "v19, v19, v22", "v20, v20, v7"]) {
-            assert!(pick.starts_with("v_cndmask_b32") && pick.contains(want), "{pick}");
-        }
     }
 
     #[test]

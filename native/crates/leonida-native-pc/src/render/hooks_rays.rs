@@ -240,6 +240,7 @@ unsafe fn builds(r: &mut Recorder, records: *const usize, to: *const u64, again:
             let half = !get::<u32>(s.base + place::TRANSIENT_HALF) & 1;
             put(s.base + place::TRANSIENT_HALF, half);
             put(s.base + place::TRANSIENT + 8 * half as usize, 0u64);
+            crate::engine::bvh_pool::look_at_corners();
         }
         r.build(row(records, count), row(to, count), if bottoms == 0 { &[] } else { row(again, count) });
     }

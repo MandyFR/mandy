@@ -10,7 +10,7 @@ use leonida_native_game::hooks::{Function, Hooks};
 mod audio_cmd_ring;
 pub(crate) mod bones;
 mod buffer_deadline;
-mod bvh_pool;
+pub(crate) mod bvh_pool;
 mod image;
 mod patch_pair;
 mod phone_exposure;
@@ -24,6 +24,7 @@ mod fast_sim;
 pub mod first_person;
 pub mod full_reflections;
 mod instance_list;
+mod job_share;
 pub(crate) mod jobs;
 pub mod map_cursor;
 #[cfg(test)]
@@ -31,6 +32,7 @@ mod mapped;
 pub(crate) mod object_room;
 pub(crate) mod order;
 mod phase_room;
+pub(crate) mod phases;
 mod queue_put;
 pub mod rain;
 mod rain_range;
@@ -43,11 +45,14 @@ mod requests;
 pub mod shapes;
 mod shared_shader;
 mod small;
+mod sooner;
 mod tables;
 mod textures;
 pub mod threads;
+mod unheld;
 mod uploads;
 pub mod view_angle;
+pub(crate) mod waits;
 mod weather;
 mod weathers;
 pub mod wide_interface;
@@ -140,6 +145,11 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         textures::install(base)?;
         small::install(base, hooks)?;
         jobs::install(base)?;
+        job_share::install(base)?;
+        // (A frame less early at the worst: no reason not to start.)
+        if let Err(why) = waits::install(base) {
+            tracing::warn!("{why}; the engine waits as it did");
+        }
         order::install(base, hooks)?;
         phase_room::install(base)?;
         queue_put::install(base)?;
@@ -156,6 +166,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         uploads::install(base)?;
         object_room::install(base)?;
         shared_shader::install(base)?;
+        unheld::install(base, hooks);
     }
     cutscene_bars::install(base);
     // SAFETY: by contract.
@@ -167,6 +178,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // (Only if it is asked for: `LEONIDA_NATIVE_FAST_SIM=1`.)
     // SAFETY: all engine sites are still idle. Abort startup on a partial installation.
     unsafe { fast_sim::install(base)? };
+    // SAFETY: by contract.
+    unsafe { sooner::install(base) };
     // (These two only if they are asked for: `LEONIDA_NATIVE_WEATHER_FIX=1`, `LEONIDA_NATIVE_RAIN_FIX=1` or the setting. Else the usual engine's are there.)
     if own_weather() {
         weather::install(base);

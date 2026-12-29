@@ -11,7 +11,7 @@ use leonida_native_input::pad_bindings::{self, Action, Combo};
 use leonida_native_input::{dualsense, mnk, vibration};
 use leonida_native_menu::does::Pad;
 use leonida_native_menu::shown::{Layout, Live};
-use leonida_native_menu::{Act, Engine, Functions, Menu, Mouse, Painter, hud::Limit, trainer};
+use leonida_native_menu::{Act, Engine, Functions, Measuring, Menu, Mouse, Painter, hud::Limit, trainer};
 use leonida_native_online::page::{self, Answer, Moved, Press};
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -45,6 +45,8 @@ pub(super) enum Heard {
     Mouse(Mouse, [f32; 2]),
     /// An option was changed elsewhere.
     Keep(&'static str, &'static str),
+    /// The settings were measured in the game.
+    Measured(Vec<leonida_game::tune::Lever>, Result<leonida_game::tune::Verdict, leonida_game::tune::Stop>),
 }
 
 fn hear(what: Heard) {
@@ -247,6 +249,13 @@ impl Side {
         }
     }
 
+    fn opens(&mut self) {
+        self.menu.open();
+        page::opened();
+        // (What is held now, for the combination that opened it, is no press.)
+        self.pads = Pads { before: held(&leonida_native_input::pads_now()), again: None };
+    }
+
     fn close(&mut self) {
         self.menu.close();
         page::closed();
@@ -283,11 +292,12 @@ impl Side {
     pub(super) fn hears(&mut self, what: Heard) {
         match what {
             Heard::Turn if self.menu.is_open() => self.close(),
-            Heard::Turn => {
-                self.menu.open();
-                page::opened();
-                // (What is held now, for the combination that opened it, is no press.)
-                self.pads = Pads { before: held(&leonida_native_input::pads_now()), again: None };
+            Heard::Turn => self.opens(),
+            Heard::Measured(levers, end) => {
+                if !self.menu.is_open() {
+                    self.opens();
+                }
+                self.menu.measured(&levers, &end);
             }
             Heard::Keep(key, value) => self.menu.choose(key, value),
             _ if !self.menu.is_open() => return,
@@ -499,6 +509,14 @@ impl Engine for Native {
 
     fn small_console(&self) -> bool {
         system::model().ends_with('S')
+    }
+
+    fn can_measure(&self) -> Option<Option<f64>> {
+        crate::tune::can_begin()
+    }
+
+    fn measure(&self, run: Measuring) {
+        crate::tune::begin(run);
     }
 }
 

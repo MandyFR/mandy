@@ -105,6 +105,8 @@ instruction each that reads a number of ours. It has not been measured in the ga
 |---|---|
 | `threads` | eight recording threads instead of five |
 | `jobs` | workers look a moment longer for the next job before they sleep (below) |
+| `job_share` | every job counts for a whole worker when the engine wakes them (`LEONIDA_NATIVE_JOB_SHARE=0`: as the engine has it) |
+| `waits` | only when asked for: where a frame waits, and a main thread that looks before it sleeps (`LEONIDA_NATIVE_WAITS=1`, `LEONIDA_NATIVE_WAIT_LOOK`) |
 | `ranges`, `tables` | two races between recording threads that a PC's speed brings out |
 | `textures` | streaming of textures names files and levels instead of memory |
 | `small` | the upscaler there is only on the console; a limit on how far the camera turns in a frame; how far reflected light reaches at the finest quality; the limit on how far apart the light's probes are, which the engine overwrote (after "ultra" every other quality was dark, dotted and slow); probes twice as far apart at "ultra" in pictures so large that a ray's 16 bits cannot name them all (above 2560x1440 the lower part had no light but that of lamps); the dark edges when aiming |
@@ -249,7 +251,7 @@ keeps 200 back. With a third of an 8 GiB card that was 490 MiB instead of 829, a
 here: a byte switches it on, title+0x7129388, which is nought and which nobody sets. In ten runs, twenty hours, their size was always the whole.)
 
 So a third of the card is only where it begins (`system/aim.rs`). Once a second, while the card has 128 MiB left before it is near its limit (a tenth of
-it, 512 MiB at the least; textures that only stay for later count as room) and the PC has 2 GiB of memory left, a category that is at its budget gets a
+it, 512 MiB at the least; textures that only stay for later count as room, and so do long free stretches in the heaps textures lie in) and the PC has 2 GiB of memory left, a category that is at its budget gets a
 sixteenth of the way to the console's. That begins when the world has been drawn for twelve seconds: while the game loads the card looks empty, and budgets
 raised then are full just as the world wants its own part and Windows takes some of the card back (reported for 8 GB cards, not measured here;
 `LEONIDA_NATIVE_STREAM_RAISE_EARLY=1` raises them from the start).
@@ -261,6 +263,28 @@ for twelve seconds Windows' figures are the real ones: the budgets go up to wher
 follow the room from there as ever. The log says how much others hold, not who they are. `LEONIDA_NATIVE_OTHERS_MB=<n>` takes them to hold so much
 (to try it; `0`: a third of the card, whatever they hold). When the card is over that line all of them give back twice as much, down to where they began. A figure of the
 player's stays as it is. The log's line about streamed memory says what the textures have of their budget and how large the engine makes them.
+
+**The budgets are kept to (`aim.rs`, `Press`).** By themselves they change little. The engine has a pass that goes through what it shows, by how much it
+matters, and lets the last of a kind that is over its budget get by with less (title+0x1B2CD0). It runs only while a byte is set, title+0x98CC2A6, and the
+engine sets that when its pool refuses something: with 6236 MiB it never does. (An RTX 4070 with 8 GB at 2560x1440 had up to 977 MiB of textures with a
+budget of 788, and 380 MB more in use than Windows gave.) So once a second, when the world stands, the byte is set where the textures are over their
+budget, as it is by then, **and** the card is more than 512 MiB over its line, and not within a minute of the last time. (It was set at the line itself at first. In five minutes of driving through
+the city that was 16 to 26 times; textures changed size 80,000 times and not 35,000, and twice as many frames were long.) It is cleared when the card has 128 MiB to spare, or the textures are 64 MiB under. In between
+the engine aims for 32 MiB under, so that it does not swing.
+
+The pass also asks how much there may be, twice (title+0x3E448A0, title+0x3E446F4): for what is too much, and for how much room to make beyond that. The
+pool's size would tell it that nothing is. It hears what is in use, and the room the textures have left (or what is too much); what other kinds have past their
+budgets comes off it, for they go by the same pass. When the byte is cleared the detail comes back as the budgets allow, or by half of what the card has to
+spare. Nothing is refused for any of this: a map or a phone comes out of the same pool, and is not among what the pass goes through. The log's line says how
+often the engine was pressed, for how long and for how much.
+
+**What makes pictures between the game's comes off the budgets** (`besides`, `Aim::beside`). It is made after the budgets, and nobody says how much of the card it
+takes, but what is neither a texture nor a buffer of the engine's can be told: on the RTX 4070 above 1450 MiB, 1800 with MVFG and 2220 with DLSS's generated
+frames. What is more than 1408 MiB goes off the least the budgets go down to when the card is full, in steps of 64, by a quarter at the most: with half of them
+roads were blurry. When it is gone they come back. `LEONIDA_NATIVE_STREAM_BESIDES=0`: the least is what it was at the start.
+
+A card of 10 GiB and more has none of it. `LEONIDA_NATIVE_STREAM_PRESS=0`: the budgets are only
+said.
 
 ## Memory goes back
 

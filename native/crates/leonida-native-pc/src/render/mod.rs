@@ -36,19 +36,23 @@ pub(crate) mod crawl;
 pub(crate) use crash::after_loss as watch_the_card;
 pub(crate) mod cvv;
 mod driver;
+mod driver_aside;
 mod driver_profile;
 pub(crate) mod created;
 pub mod desc;
+mod depth16;
 pub(crate) mod dlss;
 mod dlssg;
 mod many;
 pub(crate) mod neural;
+mod noughts;
 mod nvidia_files;
 pub(crate) use nvidia_files::signed as is_signed;
 mod device;
 pub mod formats;
 pub mod joined;
 pub mod pack;
+pub mod packed;
 pub mod pipelines;
 pub mod plan;
 pub(crate) mod pool;
@@ -58,6 +62,7 @@ pub mod values;
 pub(crate) mod decode;
 mod ends;
 mod even;
+mod exposure;
 pub(crate) mod engine;
 mod fast;
 mod field;
@@ -69,6 +74,7 @@ mod given_back;
 pub(crate) mod files;
 pub(crate) mod host_cache;
 mod files_card;
+mod files_spares;
 mod files_tiles;
 pub mod frames;
 pub(crate) mod fsr;
@@ -87,13 +93,17 @@ pub(crate) mod limit;
 pub(crate) mod mapper;
 mod meanwhile;
 mod met;
+mod mirror;
+mod filled;
 mod mvfg;
+pub(crate) mod noted;
 mod objects;
 mod on256;
 pub(crate) mod idle;
 mod pace;
 #[allow(unused_imports, reason = "the line is for the menu")]
 pub(crate) use pace::{even_line, keep_even};
+pub(crate) use tick::has_room;
 mod passes;
 pub mod pictures;
 mod present;
@@ -118,11 +128,13 @@ pub(crate) mod records;
 pub(crate) mod renewed;
 mod shorter;
 pub(crate) mod resources;
+mod rings;
 mod rows_asked;
 mod runaway;
 mod sampler_places;
 pub(crate) mod samplers;
 mod sizes;
+pub(crate) mod slots;
 pub(crate) mod slow;
 pub(crate) mod smooth;
 pub(crate) mod space;
@@ -135,6 +147,7 @@ pub(crate) mod streamline;
 mod stretch;
 pub(crate) mod submit;
 pub(crate) mod targets;
+mod targets_ahead;
 pub(crate) mod textures;
 mod unlocker;
 pub mod upscaler;
@@ -147,18 +160,21 @@ pub(crate) mod views;
 pub(crate) mod warp;
 pub(crate) mod xess;
 mod work;
+pub mod woven;
 #[cfg(test)]
 pub(crate) mod testgpu;
 #[cfg(test)]
 mod barriers_cost;
 #[cfg(test)]
 mod indirect_cost;
+#[cfg(test)]
+mod mesh_forms;
 mod itself;
 
 pub use card::{Enough, enough};
 pub(crate) use files::Landing;
 pub use prepare::{before_the_card, compile_everything, only_compiles};
-pub use start::{Places, install};
+pub use start::{NOT_WHOLE, ONLY_PREPARES, Places, install};
 
 /// Makes the device this renderer draws with. An error says what the PC's cards lack. Call once, before anything else asks for a device.
 pub fn card() -> Result<(), String> {
@@ -231,12 +247,26 @@ pub(crate) fn card_memory_used() -> Option<[u64; 2]> {
     card::memory_used()
 }
 
-/// What the game can still put on the card before that is near its limit; below nought: what is over. Textures that only stay for later make room.
+/// What the game can still put on the card before that is near its limit; below nought: what is over. Textures that only stay for later make room, and
+/// what is free in the heaps textures lie in is there already (`LEONIDA_NATIVE_ROOM_IN_HEAPS=0`: that counts as full).
 /// And whether the PC has memory to spare besides.
 pub(crate) fn card_memory_left() -> Option<(i64, bool)> {
-    let [used, room] = card::memory_used()?;
-    let later = handles::files().map_or(0, |files| files.kept_for_later());
-    Some((limit::left([used.saturating_sub(later), room]), limit::ordinary_has(0)))
+    static HOLES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let holes = *HOLES.get_or_init(|| stays_on("LEONIDA_NATIVE_ROOM_IN_HEAPS"));
+    let used = card::memory_used()?;
+    let files = handles::files();
+    let [later, free] = files.map_or([0, 0], |files| [files.kept_for_later(), if holes { files.room_in_heaps() } else { 0 }]);
+    Some((left_for_textures(used, later, free), limit::ordinary_has(0)))
+}
+
+/// Bytes of the card the game has for what is neither a texture nor a buffer of the engine's ([`figures::Kept::rest`]).
+pub(crate) fn card_memory_of_the_rest() -> Option<u64> {
+    figures::rest()
+}
+
+/// `later`: bytes of textures nobody shows; `free`: bytes nobody has in the heaps they lie in. (Buffers' heaps hold no textures: their holes are no room.)
+fn left_for_textures([used, room]: [u64; 2], later: u64, free: u64) -> i64 {
+    limit::left([used.saturating_sub(later).saturating_sub(free), room])
 }
 
 /// The card's name.
@@ -247,6 +277,13 @@ pub(crate) fn card_name() -> Option<String> {
 /// Whether something that is on as a rule stays on: `variable` is not `0` (or `off`, `false`, `no`).
 pub(crate) fn stays_on(variable: &str) -> bool {
     !is_off(std::env::var(variable).ok().as_deref())
+}
+
+/// Whether formats' families come from a table and the materials' constants are marked by whole words (`LEONIDA_NATIVE_RENDER_SHORTCUTS=0`: looked for in a
+/// list, and marked one by one). Both ways say the same.
+fn shortcuts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| stays_on("LEONIDA_NATIVE_RENDER_SHORTCUTS"))
 }
 
 fn is_off(said: Option<&str>) -> bool {
@@ -294,4 +331,20 @@ pub(crate) fn memory_goes(address: usize, bytes: usize) {
 #[cfg(test)]
 pub(crate) fn places_of_ours() -> Vec<(usize, &'static [u8])> {
     hooks::places().into_iter().map(|(rva, code, _)| (rva, code)).chain(rows_asked::places()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_free_in_the_textures_heaps_is_not_full() {
+        const MIB: u64 = 1 << 20;
+        let room = 7000 * MIB;
+        let line = room - room / 10;
+        let left = |used: u64, later: u64, free: u64| left_for_textures([used, room], later * MIB, free * MIB) / MIB as i64;
+        // 50 MiB over by what Windows says, of which 80 are holes: nobody has to give anything back.
+        assert_eq!([left(line + 50 * MIB, 0, 0), left(line + 50 * MIB, 0, 80), left(line + 50 * MIB, 30, 80)], [-50, 30, 60]);
+        assert_eq!(left(10 * MIB, 40, 40), 6300, "no more than there is");
+    }
 }

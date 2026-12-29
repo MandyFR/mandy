@@ -35,6 +35,7 @@ mod online;
 pub use online::asked as online_asked;
 pub mod recommend;
 mod share;
+mod tune;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};

@@ -3624,13 +3624,13 @@ const HOOKS: &[Hooks] = &[Hooks {
     no_rays: Some(NoRays {
         // mov edx, ecx; mov rcx, [the scenes]: up to that place.
         asked: Function { rva: 0x4FD_8550, entry: Code::new(7, 0x3099_e630_ecc5_f211), rip_relative: &[] },
+        // Not 0x358_4193, that of the light at a few places (`no_rays.rs`): what reads it reads it all the same.
         calls: &[
             (
                 "the light kept in the world's probes",
                 &[
                     0x0AD_5717, 0x202_FA3F, 0x27F_D0C, 0x357_4686, 0x357_502F, 0x357_5D36, 0x357_995D, 0x357_9CCD,
                     0x357_A9A8, 0x357_AF80, 0x357_B9B2, 0x358_0E33, 0x358_192E, 0x358_20E7, 0x358_2BD0, 0x358_320F,
-                    0x358_4193,
                 ],
             ),
             ("the probes of the picture", &[0x356_7DD6, 0x356_8393, 0x356_B770, 0x356_B8D3, 0x356_C0C4, 0x356_F381]),

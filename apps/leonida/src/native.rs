@@ -19,6 +19,11 @@ const GAME: &str = "leonida-native-game.exe";
 /// In front of its one line that says why the game did not begin with it, and the code it ends with then (`native/apps/game/src/play.rs`).
 const WHY: &str = "native: not here: ";
 const CANNOT: i32 = 77;
+/// The words of [`PROGRAM`]: the game is played, or all that it needs before that is made and nothing more.
+const PLAY: &str = "play";
+const PREPARE: &str = "prepare";
+/// What the other program ends with when something is left to prepare (`leonida_native_pc::render::NOT_WHOLE`).
+const NOT_WHOLE: i32 = 75;
 
 /// The folder of the title's saves, under the data folder.
 const TITLE: &str = "7952987A";
@@ -64,16 +69,40 @@ pub(crate) fn play(exe: &Path, asked: &Asked) -> Option<i32> {
     if !leonida_core::switch::on(SWITCH) {
         return None;
     }
-    match run(exe, asked) {
-        Ok(code) => Some(code),
-        Err(why) => {
-            println!("native engine  not used: {why}. The usual engine starts ({SWITCH})");
-            None
-        }
+    or_why_not(run(exe, asked, PLAY))
+}
+
+/// Makes what the other engine needs before a game (its programs and pipelines) if the player asked for it, and starts no game. `None`: the player
+/// asked for this engine. (Where the other one cannot prepare, nothing is prepared: an hour of this one's
+/// pipelines is not what was asked for.)
+pub(crate) fn prepare(exe: &Path) -> Option<anyhow::Result<()>> {
+    if !leonida_core::switch::on(SWITCH) {
+        return None;
+    }
+    let ended = run(exe, &Asked { series_s: None, stream_budget: None, card_budget: None, title_args: &[] }, PREPARE);
+    Some(prepared(ended))
+}
+
+/// The launcher shows the player what an error says.
+fn prepared(ended: Result<i32, String>) -> anyhow::Result<()> {
+    match ended {
+        Ok(0) => Ok(()),
+        Ok(NOT_WHOLE) => anyhow::bail!("not everything is prepared for Native yet. What is done is kept: Compile only again goes on from there"),
+        Ok(code) => anyhow::bail!("Native could not prepare its shaders (code {code:#x}): its log says more"),
+        Err(why) => anyhow::bail!("nothing was prepared for Native: {why}"),
     }
 }
 
-fn run(exe: &Path, asked: &Asked) -> Result<i32, String> {
+fn or_why_not(ended: Result<i32, String>) -> Option<i32> {
+    ended.inspect_err(|why| println!("native engine  not used: {why}. The usual engine starts ({SWITCH})")).ok()
+}
+
+/// This process and those it starts are the usual engine's.
+pub(crate) fn not_asked_of(child: &mut Command) {
+    child.env_remove(SWITCH);
+}
+
+fn run(exe: &Path, asked: &Asked, what: &str) -> Result<i32, String> {
     let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned())).ok_or("this program does not know where it is")?;
     let folder = std::env::var_os(FOLDER).filter(|v| !v.is_empty()).map_or_else(|| beside.join("native"), PathBuf::from);
     let program = folder.join(PROGRAM);
@@ -83,7 +112,7 @@ fn run(exe: &Path, asked: &Asked) -> Result<i32, String> {
     let config = Config::load().map_err(|e| format!("{e:#}"))?;
     let mut other = Command::new(&program);
     other
-        .arg("play")
+        .arg(what)
         .arg(exe)
         .env("LEONIDA_NATIVE_CACHE_DIR", config.cache_dir.join("native"))
         .env("LEONIDA_NATIVE_DATA_DIR", &config.data_dir)
@@ -183,7 +212,7 @@ fn told(of: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, String)> {
 /// 0 and 1 are the ends of a game that was played. Anything else came before it: a driver may end that program where it is only asked something.
 fn outcome(code: Option<i32>, why: Option<String>) -> Result<i32, String> {
     match code {
-        Some(code @ (0 | 1)) if why.is_none() => Ok(code),
+        Some(code @ (0 | 1 | NOT_WHOLE)) if why.is_none() => Ok(code),
         Some(CANNOT) | Some(0 | 1) => Err(why.unwrap_or_else(|| "it did not say why".into())),
         Some(code) => Err(why.unwrap_or_else(|| format!("its program ended with {code:#x}"))),
         None => Err(why.unwrap_or_else(|| "its program was ended".into())),
@@ -226,6 +255,15 @@ mod tests {
         assert_eq!(outcome(Some(CANNOT), Some("no mesh shaders".into())), Err("no mesh shaders".into()));
         assert!(outcome(Some(CANNOT), None).is_err() && outcome(None, None).is_err());
         assert!(outcome(Some(-1_073_741_819), None).is_err_and(|why| why.contains("0xc0000005")), "a driver that ended it");
+    }
+
+    #[test]
+    fn a_preparation_says_what_is_left_to_do() {
+        let said = |ended| prepared(ended).map_err(|e| e.to_string());
+        assert_eq!(said(Ok(0)), Ok(()));
+        assert!(said(Ok(NOT_WHOLE)).is_err_and(|e| e.contains("again")));
+        assert!(said(Ok(1)).is_err());
+        assert_eq!(said(Err("the disk is full".into())), Err("nothing was prepared for Native: the disk is full".into()));
     }
 
     #[test]

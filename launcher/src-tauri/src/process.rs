@@ -607,6 +607,11 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     let data = config::data_dir(&paths.data_dir)?;
     child.env("LEONIDA_DATA_DIR", &data);
     if kind == Kind::Shaders {
+        // Of the engine that would play. What is typed in the advanced options says how it is done, too: on how many
+        // threads, or that it is the other engine after all.
+        if writes && native_engine::chosen(config) {
+            child.env(native_engine::SWITCH, "1").envs(parse_advanced(&config.launch.advanced).0);
+        }
         return Ok(child);
     }
 
@@ -688,7 +693,7 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     if let Some(display) = displays::launch_value(&launch.game_display) {
         child.env("LEONIDA_DISPLAY", display);
     }
-    // PLAY alone: the questions to leonida.exe and the benchmark are the usual engine's.
+    // PLAY and what is made before it: the questions to leonida.exe and the benchmark are the usual engine's.
     if writes && native_engine::chosen(config) {
         child.env(native_engine::SWITCH, "1");
     }
@@ -3882,17 +3887,20 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
     }
 
     #[test]
-    fn play_alone_asks_for_the_native_engine_and_only_when_it_is_chosen() {
+    fn play_and_what_is_made_before_it_ask_for_the_native_engine_and_only_when_it_is_chosen() {
         let temp = tempfile::tempdir().unwrap();
         let (mut config, root) = play_config(temp.path());
         assert_eq!(passed(&config, &root, native_engine::SWITCH), None);
         config.launch.engine = native_engine::NATIVE.into();
         assert_eq!(passed(&config, &root, native_engine::SWITCH).as_deref(), Some("1"));
-        for other in [prepare_env(&config, &root, Kind::Shaders), question_env(&config, &root)] {
-            assert_eq!(env_value(&other.unwrap(), native_engine::SWITCH), None);
-        }
+        assert_eq!(env_value(&question_env(&config, &root).unwrap(), native_engine::SWITCH), None);
+        config.launch.advanced = "LEONIDA_NATIVE_PRELOAD_JOBS=4".into();
+        let shaders = |config: &Config| prepare_env(config, &root, Kind::Shaders).unwrap();
+        assert!(native_engine::is_asked(&shaders(&config)));
+        assert_eq!(env_value(&shaders(&config), "LEONIDA_NATIVE_PRELOAD_JOBS").as_deref(), Some("4"));
         // What is typed goes over it.
         config.launch.advanced = "LEONIDA_NATIVE=0".into();
+        assert!(!native_engine::is_asked(&shaders(&config)));
         assert!(!native_engine::is_asked(&prepare_command(&config, &root, Kind::Play).unwrap()));
         config.launch.engine = "another".into();
         assert!(config.validate().is_err());

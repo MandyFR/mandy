@@ -1,6 +1,7 @@
 //! `leonida-native <what>`:
 //!
 //! * `play <the game's exe>`: plays the game with this engine, and makes what that needs first ([`play`]).
+//! * `prepare <the game's exe>`: makes what that needs, its pipelines too, and starts no game.
 //! * `card`: which card of this PC it would draw with, or what each lacks.
 //! * `pc-program <the game's exe> <the PC program> [<the version's name>]`: makes the game's program into one Windows starts
 //!   (`leonida_native_pc::system::program`, docs/PC_SYSTEM.md). The new file belongs beside `leonida_native.dll`, in which it begins, and stays on this
@@ -32,12 +33,16 @@ fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let what = arguments.first().and_then(|what| what.to_str()).unwrap_or_default();
     let done = match (what, arguments.get(1..).unwrap_or_default()) {
-        ("play", [exe]) => return play::play(exe.as_ref()).into(),
-        ("card", []) => render::enough().map(|card| println!("{}, programs for {}", card.name, card.kind)),
+        ("play", [exe]) => return play::play(exe.as_ref(), false).into(),
+        ("prepare", [exe]) => return play::play(exe.as_ref(), true).into(),
+        ("card", []) => render::enough().map(|card| {
+            card.passed.iter().for_each(|why| eprintln!("passed over: {why}"));
+            println!("{}, programs for {}", card.name, card.kind);
+        }),
         ("pc-program", [exe, out]) => make(exe.as_ref(), out.as_ref(), ""),
         ("pc-program", [exe, out, name]) => make(exe.as_ref(), out.as_ref(), &name.to_string_lossy()),
         _ => {
-            eprintln!("leonida-native play <the game's {}> | card | pc-program <the game's exe> <the PC program> [<the version's name>]", title::PROGRAM);
+            eprintln!("leonida-native play|prepare <the game's {}> | card | pc-program <the game's exe> <the PC program> [<the version's name>]", title::PROGRAM);
             return ExitCode::from(2);
         }
     };

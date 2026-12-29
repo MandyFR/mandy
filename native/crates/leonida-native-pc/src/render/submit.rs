@@ -29,6 +29,7 @@ use super::clock;
 use super::files::word;
 use super::labels;
 use super::mapper::Mapper;
+use super::noted::{self, Noting};
 use super::objects;
 use super::recorder::{Lists, Open};
 use super::slow::{self, On};
@@ -151,6 +152,9 @@ struct Pair {
     begun: bool,
     sent: bool,
     since: Instant,
+    /// What stands for the list while it is noted, once it was; and whether it is this time ([`super::noted`]).
+    stands: Option<(&'static Noting, ID3D12GraphicsCommandList7)>,
+    noted: bool,
 }
 
 /// What goes out with the next call, and what is told of with the next signal.
@@ -191,6 +195,8 @@ pub(crate) struct Counts {
     stale: AtomicU64,
     nowhere: AtomicU64,
     wrong: AtomicU64,
+    /// Those that were noted and did not close.
+    broken: AtomicU64,
     /// Time in the queues' `ExecuteCommandLists`.
     microseconds: AtomicU64,
     /// The longest time from a list's beginning until the card was through with it, in microseconds, since the last line. (What lists use is given
@@ -251,16 +257,23 @@ impl Submission {
     /// The engine's queue `which` is given a list with this in it. (It may stay here until [`Self::sent`].)
     pub(crate) fn go(&self, which: usize, orders: Vec<Order>) {
         let card = &self.cards[which];
+        // (Before anybody has to wait for this one.)
+        let open = orders.iter().filter_map(|order| if let Order::Run(open) = order { Some(open.number) } else { None });
+        let broken: Vec<usize> = open.filter(|&number| !self.is_closed(number)).collect();
         let mut g = lock(&card.going);
         for order in orders {
             match order {
                 Order::Run(open) => {
-                    let kind = {
+                    if broken.contains(&open.number) {
+                        self.lost(open, &self.counts.broken);
+                        continue;
+                    }
+                    let (kind, list) = {
                         let pair = &mut lock(&self.pairs)[open.number];
                         pair.sent = true;
-                        pair.kind
+                        (pair.kind, pair.list.clone())
                     };
-                    match open.list.cast::<ID3D12CommandList>() {
+                    match list.cast::<ID3D12CommandList>() {
                         Ok(list) if kind == card.kind => {
                             super::listing::ran(open.name, which);
                             super::generate::ran(open.name);
@@ -360,7 +373,7 @@ impl Submission {
             super::crash::told(&self.device);
         }
         // (Behind that: a batch that is through finds the words it wrote in memory before its own is.)
-        self.signals.look();
+        self.signals.look(&self.mapper);
         for (card, &done) in self.cards.iter().zip(&done) {
             loop {
                 let l = {
@@ -373,6 +386,7 @@ impl Submission {
                 for (pair, marks) in &l.ran {
                     clock::landed(card.kind, *pair, marks);
                     super::work::landed(card.kind, *pair);
+                    super::rings::landed(*pair);
                     self.give_back(*pair);
                 }
                 for &(address, value) in &l.notes {
@@ -481,8 +495,33 @@ impl Submission {
         }
     }
 
+    /// Waits until a list that was noted is closed in truth. `false`: it did not close.
+    fn is_closed(&self, number: usize) -> bool {
+        let noting = {
+            let pair = &lock(&self.pairs)[number];
+            pair.stands.as_ref().filter(|_| pair.noted).map(|(noting, _)| *noting)
+        };
+        noting.is_none_or(|noting| noting.done().is_ok())
+    }
+
+    /// The list `number`, which was just begun, as its recorder gets it: itself, or what notes for it.
+    fn lent(&self, number: usize, compute: bool) -> Open {
+        let mut pairs = lock(&self.pairs);
+        let pair = &mut pairs[number];
+        pair.noted = false;
+        let mut list = pair.list.clone();
+        if !compute && noted::begins() {
+            let (noting, stands) = pair.stands.get_or_insert_with(|| Noting::of(&pair.list));
+            if noting.begin() {
+                (pair.noted, list) = (true, stands.clone());
+            }
+        }
+        Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new() }
+    }
+
     /// A list of ours that will not run.
     fn lost(&self, open: Open, how: &AtomicU64) {
+        self.is_closed(open.number);
         how.fetch_add(1, Relaxed);
         self.give_back(open.number);
     }
@@ -505,7 +544,7 @@ impl Submission {
             "lists: {} run in {} calls, on the graphics queue and the four compute queues; {:.1} ms in those calls; {} signals; {} lists made, {} begun anew only \
              when wanted, {:.1} ms; the card was \
              through with one {} ms after its beginning at the latest since the last line, {open} are begun now, the oldest {} ms ago; {} \
-             never ran because the engine's list began anew, {} had none to run in, {} of the wrong kind; {}; the engine's threads waited for a queue {} times \
+             never ran because the engine's list began anew, {} had none to run in, {} of the wrong kind, {} did not close; {}; the engine's threads waited for a queue {} times \
              (over at once + soon + woken + not woken), {:.0} ms asleep in all",
             all(&c.ran),
             all(&c.calls),
@@ -519,6 +558,7 @@ impl Submission {
             n(&c.stale),
             n(&c.nowhere),
             n(&c.wrong),
+            n(&c.broken),
             self.signals.line(),
             all(&WAITS),
             n(&SLEPT) as f64 / 1000.0,
@@ -548,9 +588,11 @@ impl Lists for Submission {
             }
         };
         if let Some(number) = number {
-            let p = &mut lock(&self.pairs)[number];
-            (p.begun, p.since) = (true, Instant::now());
-            return Ok(Open { list: p.list.clone(), number, name: 0, marks: Vec::new(), crumbs: Vec::new() });
+            {
+                let p = &mut lock(&self.pairs)[number];
+                (p.begun, p.since) = (true, Instant::now());
+            }
+            return Ok(self.lent(number, compute));
         }
         let kind_of = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE][kind];
         // SAFETY: plain creations.
@@ -559,9 +601,12 @@ impl Lists for Submission {
             let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, kind_of, &allocator, None).map_err(err("a list"))?;
             (allocator, list.cast::<ID3D12GraphicsCommandList7>().map_err(err("a list that knows barriers"))?)
         };
-        let mut pairs = lock(&self.pairs);
-        pairs.push(Pair { allocator, list: list.clone(), kind, begun: true, sent: false, since: Instant::now() });
-        Ok(Open { list, number: pairs.len() - 1, name: 0, marks: Vec::new(), crumbs: Vec::new() })
+        let number = {
+            let mut pairs = lock(&self.pairs);
+            pairs.push(Pair { allocator, list, kind, begun: true, sent: false, since: Instant::now(), stands: None, noted: false });
+            pairs.len() - 1
+        };
+        Ok(self.lent(number, compute))
     }
 
     fn send(&self, open: Open, token: usize) {
@@ -573,7 +618,20 @@ impl Lists for Submission {
     }
 
     fn waste(&self, open: Open) {
+        super::rings::wasted(open.number);
+        self.is_closed(open.number);
         self.give_back(open.number);
+    }
+
+    fn plain(&self, open: &mut Open) {
+        let noting = {
+            let pair = &mut lock(&self.pairs)[open.number];
+            let noted = std::mem::take(&mut pair.noted);
+            pair.stands.as_ref().filter(|_| noted).map(|(noting, _)| *noting)
+        };
+        if let Some(noting) = noting {
+            open.list = noting.plain();
+        }
     }
 
     fn still(&self, f: &mut dyn FnMut()) -> Result<(), [usize; 2]> {
@@ -628,6 +686,9 @@ struct Late {
     fence: ID3D12Fence,
     /// The card writes it: the memory follows the fence. Else a queue waits for one that nobody was seen to write: the fence follows the memory.
     by_card: bool,
+    /// The memory has come to it: what was written before goes to the card first ([`Mapper::copies_sent`]), and then the fence gets what the memory
+    /// said before that. (By then it may say more, of what was written later.)
+    behind: Option<(u64, u64)>,
 }
 
 /// The words the engine's queues wait for each other with, by address.
@@ -694,7 +755,7 @@ impl Signals {
         let Some((fence, _)) = self.fence(address, Some(value)) else { return };
         // SAFETY: a fence that lives as long as `self`.
         let _ = unsafe { queue.Signal(&fence, value) };
-        self.is_late(Late { address, value, fence, by_card: true });
+        self.is_late(Late { address, value, fence, by_card: true, behind: None });
     }
 
     fn wait(&self, queue: &ID3D12CommandQueue, address: u64, value: u64) {
@@ -708,7 +769,7 @@ impl Signals {
         // (One that was set once and for all is waited for again and again.)
         if !followed && !there {
             self.strange.fetch_add(1, Relaxed);
-            self.is_late(Late { address, value, fence, by_card: false });
+            self.is_late(Late { address, value, fence, by_card: false, behind: None });
         }
     }
 
@@ -736,12 +797,12 @@ impl Signals {
     }
 
     /// Lets memory and fences say the same.
-    fn look(&self) {
+    fn look(&self, mapper: &Mapper) {
         if !self.any_late() {
             return;
         }
         let mut late = lock(&self.late);
-        late.retain(|l| {
+        late.retain_mut(|l| {
             // SAFETY: a plain query.
             if l.by_card && unsafe { l.fence.GetCompletedValue() } < l.value {
                 return true;
@@ -756,11 +817,22 @@ impl Signals {
                 labels::went("in memory", 0, l.address, l.value);
                 return false;
             }
-            if now >= l.value {
-                // SAFETY: nobody else signals it (see [`Self::fence`], which takes this lock).
-                let _ = unsafe { l.fence.Signal(now) };
+            // (Once it was seen to be there, the queue goes on, though the word may fall while the copies are on their way.)
+            if now < l.value && l.behind.is_none() {
+                return true;
             }
-            now < l.value
+            let (n, said) = *l.behind.get_or_insert_with(|| (mapper.copies_sent(), now));
+            if !mapper.is_there(n) {
+                return true;
+            }
+            // SAFETY: nobody else signals it (see [`Self::fence`], which takes this lock).
+            unsafe {
+                // (Another wait for the same word may have brought it further.)
+                if l.fence.GetCompletedValue() < said {
+                    let _ = l.fence.Signal(said);
+                }
+            }
+            false
         });
         self.any.store(!late.is_empty(), Release);
     }

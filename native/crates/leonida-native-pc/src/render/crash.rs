@@ -72,8 +72,22 @@ fn wanted(said: Option<&str>, after_loss: bool) -> [bool; 2] {
     }
 }
 
+/// What a list of ours is called where the runtime keeps names: with Streamline between, the runtime knows a list by another address than we do.
+fn title(list: usize) -> String {
+    format!("Mandy's list {list:x}")
+}
+
+/// The address in such a name.
+fn titled(name: &str) -> Option<usize> {
+    usize::from_str_radix(name.strip_prefix("Mandy's list ")?, 16).ok()
+}
+
 /// What follows in the list is this.
 pub(super) fn mark(open: &mut Open, name: String) {
+    if open.crumbs.is_empty() {
+        // SAFETY: a live list; the text is copied. (Without a name the report says less, no more.)
+        let _ = unsafe { open.list.SetName(&windows::core::HSTRING::from(title(open.list.as_raw() as usize))) };
+    }
     // (A text nobody reads, as the runtime wants one: two letters of 16 bits, the second its end.)
     const TEXT: [u16; 2] = [b'.' as u16, 0];
     // SAFETY: a list that is being recorded; the text is copied.
@@ -267,6 +281,11 @@ fn known(device: &ID3D12Device) -> String {
 
 const COULD_NOT_READ: &str = "; it could not read ";
 
+/// The address the card used, of the one Windows gives: on Intel's cards addresses have the upper 16 bits set like the 48th, and they are cut off there.
+fn whole(va: u64) -> u64 {
+    if va >> 47 == 1 { va | 0xffff << 48 } else { va }
+}
+
 /// The address the card could not read, what is there now, and what was there and went lately.
 fn fault(device: &ID3D12Device) -> String {
     let Ok(kept) = device.cast::<ID3D12DeviceRemovedExtendedData>() else { return "; the runtime keeps nothing".into() };
@@ -277,11 +296,14 @@ fn fault(device: &ID3D12Device) -> String {
             Ok(_) => return "; no address it could not read".into(),
             Err(e) => return format!("; nothing of an address it could not read ({e})"),
         };
-        let mut text = format!("{COULD_NOT_READ}{:#x}", found.PageFaultVA);
-        if let Some(what) = WHERE.get().and_then(|says| says(found.PageFaultVA)) {
-            let _ = write!(text, ": {what}");
+        let va = whole(found.PageFaultVA);
+        let mut text = format!("{COULD_NOT_READ}{va:#x}");
+        match (WHERE.get().and_then(|says| says(va)), ALL.get()) {
+            (Some(what), _) => _ = write!(text, ": {what}"),
+            (None, Some(all)) => _ = write!(text, ", where nothing of ours is; addresses of the card's: {}", all()),
+            _ => {}
         }
-        if let Some(what) = crate::system::pieces::at_card(found.PageFaultVA) {
+        if let Some(what) = crate::system::pieces::at_card(va) {
             let _ = write!(text, "; of the pieces of the title's memory: {what}");
         }
         for (what, mut node) in [("there now", found.pHeadExistingAllocationNode), ("gone lately", found.pHeadRecentFreedAllocationNode)] {
@@ -320,7 +342,13 @@ fn lists_of(device: &ID3D12Device) -> String {
                 continue;
             }
             let history = std::slice::from_raw_parts(n.pCommandHistory, n.BreadcrumbCount as usize);
-            let names = n.pCommandList.as_ref().and_then(|l| lists.get(&(l.as_raw() as usize)));
+            let called = |wide: PCWSTR, narrow: *const u8| match () {
+                () if !wide.is_null() => wide.to_string().unwrap_or_default(),
+                () if !narrow.is_null() => PCSTR(narrow).to_string().unwrap_or_default(),
+                () => String::new(),
+            };
+            let by_name = || titled(&called(n.pCommandListDebugNameW, n.pCommandListDebugNameA)).and_then(|l| lists.get(&l));
+            let names = n.pCommandList.as_ref().and_then(|l| lists.get(&(l.as_raw() as usize))).or_else(by_name);
             // (Which queue: 0 graphics, 2 compute, 3 copy.)
             let kind = n.pCommandQueue.as_ref().map_or(-1, |q| q.GetDesc().Type.0);
             if done == 0 {
@@ -334,11 +362,6 @@ fn lists_of(device: &ID3D12Device) -> String {
                 continue;
             }
             under_way += 1;
-            let called = |wide: PCWSTR, narrow: *const u8| match () {
-                () if !wide.is_null() => wide.to_string().unwrap_or_default(),
-                () if !narrow.is_null() => PCSTR(narrow).to_string().unwrap_or_default(),
-                () => String::new(),
-            };
             let _ = match names {
                 Some(crumbs) => {
                     let names: Vec<String> = crumbs.iter().map(Crumb::says).collect();
@@ -388,6 +411,18 @@ fn at(history: &[D3D12_AUTO_BREADCRUMB_OP], names: &[String], done: usize) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_of_intels_gets_its_upper_bits_back() {
+        assert_eq!(whole(0xb804_251f_a000), 0xffff_b804_251f_a000);
+        assert_eq!([0x12_0000_0000, 0x7fff_ffff_f000, 0xffff_8004_040d_0000].map(whole), [0x12_0000_0000, 0x7fff_ffff_f000, 0xffff_8004_040d_0000]);
+    }
+
+    #[test]
+    fn a_list_is_found_again_by_its_name() {
+        assert_eq!([0x1ef_78d8_9ff0, 1].map(|l| titled(&title(l))), [Some(0x1ef_78d8_9ff0), Some(1)]);
+        assert_eq!(["", "sl.dlssg.list", "Mandy's list "].map(titled), [None; 3]);
+    }
 
     #[test]
     fn the_record_is_on_when_asked_for_and_after_a_loss() {

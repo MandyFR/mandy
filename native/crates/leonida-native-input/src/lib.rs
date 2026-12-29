@@ -273,10 +273,20 @@ pub fn runs_itself() {
     frame::runs_itself();
 }
 
+/// Pushes the left stick so far forward where the player does not move it; 0: no more.
+pub fn set_step(forward: f32) {
+    frame::set_step(forward);
+}
+
 /// The game stands still: its pause menu or its map is open.
 pub fn paused() -> bool {
     // SAFETY: the program this library was installed in.
     HOST.get().is_some_and(|host| unsafe { mouselook::paused(host.image.base()) })
+}
+
+/// A screen of the game's stands in place of the world: a menu, its map, the pause, or no player yet.
+pub fn elsewhere() -> bool {
+    mouselook::menu_or_paused().is_some() || paused()
 }
 
 /// Whether somebody presses something this very moment, whatever the frames do. (While they go on, [`untouched_for`] says it.)

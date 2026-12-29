@@ -102,6 +102,8 @@ mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
+#[cfg(test)]
+mod cards_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
@@ -114,6 +116,7 @@ mod lower;
 mod made;
 mod meshexact;
 mod own_bits;
+pub mod packed;
 mod postfx;
 mod rect;
 mod sampler;
@@ -350,6 +353,8 @@ pub fn lean() -> bool {
 pub enum Radeon {
     /// The RX 6000 cards.
     Rdna2,
+    /// The RX 7000 cards for sure, with AMD's own driver: not under Wine.
+    Rdna3,
     Later,
 }
 
@@ -363,7 +368,7 @@ static RADEON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0)
 /// * no lane asks its quad whether to go on past a kill ([`translate_built`]): SousaTrashBin;
 /// * what a group's threads hand each other through memory is coherent for all of them (`shader::Shader::coherent_views`): the console
 ///   runs a group on one unit of its card, these cards on two with a cache each;
-/// * one program's places are said to differ between lanes on RX 6000 cards (`shader::Shader::heap_handle`): ka1qux.
+/// * two programs' places are said to differ between lanes on RX 6000 cards (`shader::Shader::heap_handle`): ka1qux; the second: NOTICE.md.
 ///
 /// The programs of an earlier port's own renderer stay as they are, and so do the translations players keep.
 pub fn set_radeon(card: Option<Radeon>) {
@@ -371,6 +376,7 @@ pub fn set_radeon(card: Option<Radeon>) {
         None => 0,
         Some(Radeon::Rdna2) => 1,
         Some(Radeon::Later) => 2,
+        Some(Radeon::Rdna3) => 3,
     };
     RADEON.store(word, std::sync::atomic::Ordering::Relaxed);
 }
@@ -389,9 +395,85 @@ pub(crate) fn radeon() -> Option<Radeon> {
     match RADEON.load(std::sync::atomic::Ordering::Relaxed) {
         0 => None,
         1 => Some(Radeon::Rdna2),
+        3 => Some(Radeon::Rdna3),
         _ => Some(Radeon::Later),
     }
 }
+
+static INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For the programs of the native renderer's pack on an Intel card with Intel's own driver, in this process: what that driver's compiler wants
+/// otherwise ([`kills`]). Each has a switch that takes it off. The programs for every other card stay as they are, byte for byte.
+pub fn set_intel(on: bool) {
+    INTEL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether the card is one of Intel's on this thread, over [`set_intel`] (tests).
+    pub(crate) static TEST_INTEL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn intel() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_INTEL.get() {
+        return on;
+    }
+    INTEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `LEONIDA_NATIVE_SHADER_NO_LIVE_QUADS` (on; `0` off, [`on_by_default`]): on an Intel card no pixel program's killed lanes ask their quad
+/// whether to go on ([`kills`]). In [`crate::SWITCHES`].
+fn no_live_quads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    intel() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_NO_LIVE_QUADS").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_BYTES_APART` (on; `0` off, [`on_by_default`]): on an Intel card a `v_perm_b32` that puts bytes together from more than one
+/// distance, a swap of a word's bytes among them, takes each by itself (`lower/perm.rs`, `bytes_apart`). Intel's compiler knows a byte swap in the
+/// shifts and masks of the whole word, and made a wrong one of it on the B series, the low byte twice. In [`crate::SWITCHES`]. (Origin: NOTICE.md.)
+fn bytes_apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    intel() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_BYTES_APART").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_LDS_FENCE` (on; `0` off, [`on_by_default`]): on an Intel card a fence of the group's memory, with no wait for its threads,
+/// goes before each access to it in a compute program whose console wave is one of the host's (`lower.rs`, `Lower::inst`). The console runs a wave's
+/// lanes in step, so that one reads what another stored by the instruction before; the host promises no such thing, and Intel's compiler moves the
+/// read ahead: tiles of 8 x 8 shadows lit or dark at random. In [`crate::SWITCHES`]. (Origin: NOTICE.md.)
+fn lds_fence() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    intel() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_LDS_FENCE").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_DWORD_COMPARES` (on; `0` off, [`on_by_default`]): on an AMD card 64-bit whole numbers are compared by their dwords, the high ones
+/// first (`lower.rs`, `Lower::compare64`), as the classic renderer does. AMD's compiler puts them in order as if the dwords were swapped where both sides
+/// have one alike: wrong in 124 of 324 cases on an RX 7900 XT and an RX 9070. Every value has the same answer both ways. In [`crate::SWITCHES`]. (Origin:
+/// docs/credits.md of the classic renderer.)
+fn dword_compares() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    radeon().is_some() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_DWORD_COMPARES").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_LIGHT_APART` (on; `0` off, [`on_by_default`]): on an RX 6000 card the light around, too, says of its places in the heap that
+/// they differ between the lanes (`shader.rs`, `LIGHT_AROUND`). In [`crate::SWITCHES`].
+fn light_apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_LIGHT_APART").ok().as_deref()))
+}
+
+/// `LEONIDA_NATIVE_SHADER_HELPER_AT_ENTRY` (on; `0` off, [`on_by_default`]): on an RX 7000 card the programs of [`HELPERS`] ask once, as they begin,
+/// whether a lane is a helper. In [`crate::SWITCHES`].
+fn helper_at_entry() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    radeon() == Some(Radeon::Rdna3) && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_HELPER_AT_ENTRY").ok().as_deref()))
+}
+
+/// See-through surfaces and other programs whose killed lanes go on on AMD's later cards ([`kills`]), and which take their lanes apart in loops where
+/// each round asks whether a lane is a helper (`lower.rs`, `Lower::helper_reads_own`). The driver of the RX 7000 cards hung in them. No lane becomes
+/// a helper behind the entry there, for all are killed at the export, so one answer stands. (As the classic renderer does; origin: NOTICE.md.)
+const HELPERS: [u64; 6] =
+    [0x1af4_a50c_7fb4_0c97, 0x35df_f737_5942_8365, 0x43fc_2af1_f709_20f1, 0x59b1_ba49_4f18_c894, 0xb375_6505_5f2f_7d3b, 0xc10e_7d95_d826_6d2a];
 
 thread_local! {
     /// See [`without_lean`].
@@ -526,6 +608,24 @@ pub(crate) fn mesh_exact() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     !lean() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_MESH_EXACT").ok().as_deref()))
+}
+
+thread_local! {
+    /// See [`with_mesh_lanes`].
+    static MESH_LANES: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
+}
+
+/// Runs `f` with each thread of this thread's mesh programs taking `lanes` of the console's lanes at once, 2 or 4, where the program can be made so
+/// and a wave of the host's then still holds whole ones of the console's (`bitcode/weave.rs`).
+pub fn with_mesh_lanes<R>(lanes: u32, f: impl FnOnce() -> R) -> R {
+    let before = MESH_LANES.replace(lanes);
+    let out = f();
+    MESH_LANES.set(before);
+    out
+}
+
+pub(crate) fn mesh_lanes() -> u32 {
+    MESH_LANES.get()
 }
 
 /// `LEONIDA_NATIVE_SHADER_NONUNIFORM_HELPER` (#1118): whether a pixel program's heap handle whose
@@ -972,18 +1072,19 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 ///
 /// On an AMD card ([`set_radeon`]) no lane asks its quad: with that form its driver lost the card seconds into the world. Every lane goes on
 /// past the kill there and is left out where the program writes, so its neighbours keep what they sample with; on RX 6000 cards, where nobody
-/// has tried that, the killed ones leave at the kill, and so do those of one program ([`TEXTURED_EIGHT`]) on the later ones.
+/// has tried that, the killed ones leave at the kill, and so do those of one program ([`TEXTURED_EIGHT`]) on the later ones. For Intel's: [`kills`].
 fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
-    let translated = || match radeon() {
-        Some(Radeon::Rdna2) => structure::without_live_quads(|| translate_structured(c, native, p)),
-        Some(Radeon::Later) if by_hash::hash(c) == TEXTURED_EIGHT => structure::without_live_quads(|| translate_structured(c, native, p)),
-        Some(Radeon::Later) => lower::with_kills_going_on(|| translate_structured(c, native, p)),
-        None => translate_structured(c, native, p),
+    let one = || translate_structured(c, native, p);
+    let translated = || match kills(by_hash::hash(c), p) {
+        Kills::Leave => structure::without_live_quads(one),
+        Kills::GoOn => lower::with_kills_going_on(one),
+        Kills::GoOnAskedOnce => lower::with_kills_going_on(|| lower::with_helper_at_entry(one)),
+        Kills::AskTheirQuad => one(),
     };
     match translated() {
         Err(e) if !structure::live_quad_sources(p).is_empty() => {
@@ -991,6 +1092,38 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
             structure::without_live_quads(|| translate_structured(c, native, p))
         }
         r => r,
+    }
+}
+
+/// What a pixel program's killed lanes do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kills {
+    /// They go on where a lane of their quad lives, as on the console: they ask at the kill.
+    AskTheirQuad,
+    /// They leave at the kill.
+    Leave,
+    /// All go on, and the export discards them.
+    GoOn,
+    /// The same, and whether a lane is a helper is asked once ([`HELPERS`]).
+    GoOnAskedOnce,
+}
+
+/// What the killed lanes of program `hash`, `p`, do on this card ([`translate_built`]).
+///
+/// Intel's compiler read a null pointer over the form in which they ask, which ends the process that compiles. So there they leave at the kill, but
+/// for the programs that read their quad behind one ([`lower::reads_quad_behind_a_kill`]): a lane that left has nothing to give its quad, and glass,
+/// which adds up what its quad's four lanes took of the light grid, showed bright points of every colour that changed with each frame. In those all
+/// go on. (As the classic renderer does; origin: NOTICE.md.)
+fn kills(hash: u64, p: &ir::Program) -> Kills {
+    match radeon() {
+        Some(Radeon::Rdna2) => Kills::Leave,
+        Some(_) if hash == TEXTURED_EIGHT => Kills::Leave,
+        // (One that kills in another way may make helpers on its way.)
+        Some(_) if helper_at_entry() && HELPERS.contains(&hash) && !structure::live_quad_sources(p).is_empty() => Kills::GoOnAskedOnce,
+        Some(_) => Kills::GoOn,
+        None if !no_live_quads() => Kills::AskTheirQuad,
+        None if lower::reads_quad_behind_a_kill(p) => Kills::GoOn,
+        None => Kills::Leave,
     }
 }
 
