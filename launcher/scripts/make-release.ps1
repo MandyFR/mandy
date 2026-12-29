@@ -17,6 +17,7 @@
                          update (native/ they leave out): the launcher puts them in native/ when it starts
     linux/SHA256SUMS.txt what mandy-linux64.tar.gz must be, only with -LinuxFile: Linux's launcher updates itself from
                          that file, and trusts it because this zip says so. Windows' launcher passes over it
+    macos/SHA256SUMS.txt what Mandy.pkg must be, only with -MacFile: the same for a Mac's launcher
     LICENSE              the project's licence (-License, the repository's LICENSE by default)
   Nothing else goes in: no game data, no config, no other file.
 
@@ -25,8 +26,9 @@
   legacy migration). mandy-launcher.exe is the name it takes for the launcher itself.
 
   SHA256SUMS.txt is one line "<sha256 in lower case>  mandy-win64.zip" (updater.rs, parse_checksum), LF, no BOM, and one
-  for mandy-linux64.tar.gz with -LinuxFile. Lines of Mandy's other packages for Linux already in it are kept. The order is
-  make-release-linux.sh first, this script after it: a tar.gz made again is another file, which the zip does not know.
+  for mandy-linux64.tar.gz with -LinuxFile and for Mandy.pkg with -MacFile. Lines of Mandy's other packages for Linux already in it are kept. The order is
+  make-release-linux.sh and the Mac's installer first, this script after them: one made again is another file, which the zip
+  does not know.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File launcher\scripts\make-release.ps1 `
@@ -57,6 +59,9 @@ param(
   [string] $Native,
   # The mandy-linux64.tar.gz of the same release, made before (make-release-linux.sh).
   [string] $LinuxFile,
+
+  # The Mandy.pkg of the same release, made before (tools/macos/build-release.sh, on a Mac).
+  [string] $MacFile,
   [string] $Version = '2.1.0'
 )
 
@@ -171,6 +176,20 @@ if ($LinuxFile) {
   Write-Warning "No -LinuxFile: Linux's launcher will update the game and not itself"
 }
 
+# A Mac's launcher goes by the same: this zip is what the address book speaks for, and it says what Mandy.pkg must be.
+$macLine = ''
+$macSums = $null
+if ($MacFile) {
+  $macPath = Get-InputFile $MacFile '-MacFile (Mandy.pkg)'
+  if ((Split-Path -Leaf $macPath) -cne 'Mandy.pkg') { throw "-MacFile is not Mandy.pkg: $macPath" }
+  $macLine = "$((Get-FileHash -LiteralPath $macPath -Algorithm SHA256).Hash.ToLowerInvariant())  Mandy.pkg`n"
+  $macSums = [System.IO.Path]::GetTempFileName()
+  [System.IO.File]::WriteAllText($macSums, $macLine, (New-Object System.Text.UTF8Encoding($false)))
+  $entries['macos/SHA256SUMS.txt'] = $macSums
+} else {
+  Write-Warning "No -MacFile: a Mac's launcher will not update itself to this release"
+}
+
 $entries['LICENSE'] = Get-InputFile $License '-License'
 # The notices of the third-party code built into leonida.exe (libraries under MIT, Apache-2.0, BSD and the like),
 # under licenses/ where the updater takes any file.
@@ -221,6 +240,7 @@ try {
 finally {
   $zip.Dispose()
   if ($linuxSums) { Remove-Item -LiteralPath $linuxSums -Force }
+  if ($macSums) { Remove-Item -LiteralPath $macSums -Force }
 }
 
 $zipItem = Get-Item -LiteralPath $zipPath
@@ -240,7 +260,7 @@ if ((Compare-Object -CaseSensitive $names $expected) -or $names.Count -ne $expec
 }
 
 $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-[System.IO.File]::WriteAllText($sumsPath, "$hash  $AssetName`n" + $linuxLine + $packages, (New-Object System.Text.UTF8Encoding($false)))
+[System.IO.File]::WriteAllText($sumsPath, "$hash  $AssetName`n" + $linuxLine + $macLine + $packages, (New-Object System.Text.UTF8Encoding($false)))
 
 $mib = [math]::Round($zipItem.Length / 1MB, 1)
 Write-Host ''

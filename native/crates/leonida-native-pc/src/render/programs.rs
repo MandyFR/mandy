@@ -40,6 +40,8 @@ pub(crate) struct Program {
     pub(crate) adds_up: bool,
     /// Its dispatches are held to what a card may be given ([`super::runaway`]).
     pub(crate) bounded: bool,
+    /// Each of its dispatches stands between two full barriers ([`super::rays::far`]).
+    pub(crate) alone: bool,
     /// Each of its draws waits for the one before it ([`in_turn`]).
     pub(crate) in_turn: bool,
 }
@@ -217,7 +219,7 @@ impl Programs {
                 let (samples, sample_mask) = of.graphics.as_ref().map_or((1, 1), |g| (g.samples.Count.max(1), g.sample_mask));
                 self.counts.objects.fetch_add(1, Relaxed);
                 let light = light::part_of(&of);
-                Some(Arc::new(Program { light, role: super::recorder::estimate::role_of(&of), adds_up: adds_up(&of), bounded: super::runaway::bounds(of.compute), in_turn: in_turn(&of), of, words: words.clone(), whole, quad: OnceLock::new(), raw, samples, sample_mask }))
+                Some(Arc::new(Program { light, role: super::recorder::estimate::role_of(&of), adds_up: adds_up(&of), bounded: super::runaway::bounds(of.compute), alone: super::rays::far::gathers(of.compute), in_turn: in_turn(&of), of, words: words.clone(), whole, quad: OnceLock::new(), raw, samples, sample_mask }))
             }
             Err(why) => {
                 self.counts.unknown.fetch_add(1, Relaxed);
