@@ -21,7 +21,7 @@
 //! ([`Unanswered`]): after two Windows resets it, and there may be nobody left
 //! to say it.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
 pub(crate) mod feed;
 mod freeze;
@@ -150,6 +150,17 @@ thread_local! {
     static MINE: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
 }
 
+impl Slot {
+    /// What the thread does and since when, of one note: the thread writes the two one after the other, and another thread that looks in between
+    /// has the call that just ended with the time of what stood there before it. With the time of a slot nobody noted in yet, that is a call that
+    /// has stood since the process began. `None`: noted anew just now, so nothing stands.
+    fn note(&self) -> Option<(u32, u64)> {
+        let since = self.since.load(Acquire);
+        let what = self.what.load(Acquire);
+        (self.since.load(Relaxed) == since).then_some((what, since))
+    }
+}
+
 fn now_ms() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
@@ -221,7 +232,7 @@ fn put_back(before: Option<(u32, u64, u64)>) {
     if let (Some((what, arg, since)), Some(s)) = (before, slot()) {
         s.what.store(what, Relaxed);
         s.arg.store(arg, Relaxed);
-        s.since.store(since, Relaxed);
+        s.since.store(since, Release);
     }
 }
 
@@ -244,7 +255,7 @@ pub(crate) fn in_driver() -> InDriver {
     let before = (s.what.load(Relaxed), s.arg.load(Relaxed), s.since.load(Relaxed));
     s.arg.store(0, Relaxed);
     s.since.store(coarse(), Relaxed);
-    s.what.store(Doing::DriverCall as u32, Relaxed);
+    s.what.store(Doing::DriverCall as u32, Release);
     InDriver(Some(before))
 }
 
@@ -262,7 +273,7 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     let before = (s.what.load(Relaxed), s.arg.load(Relaxed), s.since.load(Relaxed));
     s.arg.store(arg, Relaxed);
     s.since.store(coarse(), Relaxed);
-    s.what.store(what as u32, Relaxed);
+    s.what.store(what as u32, Release);
     Noted { before: Some(before), zone, work }
 }
 
@@ -345,8 +356,8 @@ fn longest_in(slots: &[Slot], now: u64, what: &[Doing]) -> Option<u64> {
 
 /// The same in ms, whatever it is; `None` where nothing of `what` is under way.
 fn longest_ms(slots: &[Slot], now: u64, what: &[Doing]) -> Option<u64> {
-    let stand = slots.iter().filter(|s| what.iter().any(|&w| s.what.load(Relaxed) == w as u32));
-    stand.map(|s| now.saturating_sub(s.since.load(Relaxed))).max()
+    let stand = slots.iter().filter_map(Slot::note).filter(|note| what.iter().any(|&w| note.0 == w as u32));
+    stand.map(|(_, since)| now.saturating_sub(since)).max()
 }
 
 /// A wait for the card this long is said with what the card was given ([`crate::host::removal::say_standing`]): before the
