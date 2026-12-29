@@ -112,10 +112,15 @@ pub(crate) fn drags(held: impl Fn(u8) -> bool) -> [bool; 2] {
 /// The control for the focus.
 const FOCUS: u32 = 0xcee1_2b50;
 
+/// The button of the mouse that shoots, of the keys `shoots`: unarmed it strikes, with `lmb_melee`.
+fn fist(shoots: &[u8]) -> Option<u8> {
+    shoots.iter().copied().find(|&vk| crate::mnk::is_mouse_button(vk))
+}
+
 /// `held`: whether a key of the frame is. `world`: the game is played, with no menu, map or wheel over it. `wheel`: one of the game's wheels is up.
 /// `focus`: the keys `bindings.ini` has for both sticks' buttons. These two are the focus in one of the game's layouts for the pad and something else in
-/// another, so on foot such a key holds the control as well.
-pub(crate) fn poll(held: impl Fn(u8) -> bool, focus: &[u8], seat: Seat, world: bool, wheel: bool) -> Taken {
+/// another, so on foot such a key holds the control as well. `shoots`: its keys for RT.
+pub(crate) fn poll(held: impl Fn(u8) -> bool, focus: &[u8], shoots: &[u8], seat: Seat, world: bool, wheel: bool) -> Taken {
     let mut taken = Taken::default();
     if !world {
         crate::hold(&[]);
@@ -166,11 +171,11 @@ pub(crate) fn poll(held: impl Fn(u8) -> bool, focus: &[u8], seat: Seat, world: b
     if place == 1 && wheel && ways::on("wheel_hold") && held(2) {
         buttons |= LEFT_SHOULDER;
     }
-    if place == 0 && !wheel && ways::melee() != Melee::Off && held(1) && crate::vehicle::unarmed() {
+    if place == 0 && !wheel && ways::melee() != Melee::Off && let Some(fist) = fist(shoots) && held(fist) && crate::vehicle::unarmed() {
         match ways::melee() {
             Melee::XAndTrigger => buttons |= X,
             melee => {
-                taken.claimed.insert(1);
+                taken.claimed.insert(fist);
                 buttons |= if melee == Melee::B { B } else { X };
             }
         }
@@ -207,7 +212,12 @@ mod tests {
             let of = ACTIONS.iter().find(|a| a.line == line).unwrap();
             assert_eq!(of.controls[place], crate::native_actions::joaat(name), "{line}");
         }
-        assert!(poll(|_| true, &[], Seat::None, false, false).claimed.is_empty());
+        assert!(poll(|_| true, &[], &[1], Seat::None, false, false).claimed.is_empty());
+    }
+
+    #[test]
+    fn the_fist_is_on_the_button_that_shoots() {
+        assert_eq!([&[1, b'X'][..], &[2], &[b'X', 5], b"X", &[]].map(fist), [Some(1), Some(2), Some(5), None, None]);
     }
 
     #[test]
