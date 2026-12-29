@@ -432,8 +432,6 @@
         "look.start.fixed": "已由环境变量或命令行固定：此处不更改。",
         "look.start.fog_filter.about": "抹平雾和烟中光线移动处的重复花纹。关闭时显示游戏原本的画面。",
         "look.start.fog_filter.label": "更平滑的雾和烟",
-        "look.start.fps_line.about": "在游戏画面上显示每秒帧数的一小行。原生引擎尚未绘制它。",
-        "look.start.fps_line.label": "帧率行",
         "look.start.gas_rise_ms.about": "驾车或开船时，按住按键到全油门所需的时间。轻点则油门较轻。需要启用键盘驾驶。",
         "look.start.gas_rise_ms.label": "键盘油门渐进",
         "look.start.graphics_preset.about": "以较低画质换取更高帧率：最快的超分辨率和更轻的纹理。关闭后恢复你的设置。",
