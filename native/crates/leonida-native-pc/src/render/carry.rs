@@ -90,7 +90,7 @@ struct Sent {
     value: u64,
     bytes: u64,
     chunks: Vec<Chunk>,
-    list: List,
+    lists: Vec<List>,
 }
 
 /// What the queue was given.
@@ -118,6 +118,10 @@ pub(super) struct Carrier {
     under: Mutex<Under>,
     /// As [`Under::value`], for who has no lock.
     told: AtomicU64,
+    /// Lists for this queue have barriers in them ([`super::card::copy_barriers`]).
+    barriers: bool,
+    /// Handed in.
+    lists: AtomicU64,
     pieces: AtomicU64,
     bytes: AtomicU64,
     over: AtomicU64,
@@ -145,6 +149,8 @@ impl Carrier {
             mirrors: OnceLock::new(),
             under: Mutex::default(),
             told: AtomicU64::new(0),
+            barriers: super::card::copy_barriers(),
+            lists: AtomicU64::new(0),
             pieces: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             over: AtomicU64::new(0),
@@ -253,6 +259,17 @@ impl Carrier {
         }
     }
 
+    /// An open one: one the card is through with, or a new one.
+    fn begun(&self, u: &mut Under) -> Result<List, String> {
+        let l = u.lists.pop().map_or_else(|| self.list(), Ok)?;
+        // SAFETY: a list the card is through with.
+        unsafe {
+            l.allocator.Reset().map_err(err("memory for a list of copies"))?;
+            l.list.Reset(&l.allocator, None).map_err(err("a list of copies"))?;
+        }
+        Ok(l)
+    }
+
     fn done(&self) -> u64 {
         // SAFETY: a plain query. (A card that is gone says it is through with everything.)
         unsafe { self.fence.GetCompletedValue() }
@@ -265,7 +282,7 @@ impl Carrier {
             && let Some(s) = u.sent.pop_front()
         {
             u.bytes -= s.bytes;
-            u.lists.push(s.list);
+            u.lists.extend(s.lists);
             let mut b = self.books();
             b.free.extend(s.chunks);
             // (What is left over goes here, and not under the lock.)
@@ -305,14 +322,16 @@ impl Carrier {
             unsafe { self.fence.SetEventOnCompletion(first, Default::default()) }.map_err(err("a wait for copies"))?;
             self.land(&mut u);
         }
-        let l = u.lists.pop().map_or_else(|| self.list(), Ok)?;
-        // SAFETY: a list the card is through with; places inside the callers' buffers and our own, all of which live until the card is through.
+        // (Without barriers, what lies over another goes on in a list of its own.)
+        let (mut l, mut before) = (self.begun(&mut u)?, Vec::new());
+        // SAFETY: lists of our own; places inside the callers' buffers and our own, all of which live until the card is through.
         unsafe {
-            l.allocator.Reset().map_err(err("memory for a list of copies"))?;
-            l.list.Reset(&l.allocator, None).map_err(err("a list of copies"))?;
             for p in &batch.pieces {
-                if p.behind {
+                if p.behind && self.barriers {
                     one_after_the_other(&l.list);
+                } else if p.behind {
+                    l.list.Close().map_err(err("a list of copies"))?;
+                    before.push(std::mem::replace(&mut l, self.begun(&mut u)?));
                 }
                 l.list.CopyBufferRegion(&p.to, p.at, &batch.chunks[p.chunk].buffer, p.from, p.len);
             }
@@ -321,14 +340,20 @@ impl Carrier {
                 all.iter().for_each(|&(from, len)| l.list.CopyBufferRegion(&m.to, m.at + from, &m.from, from, len));
             }
             l.list.Close().map_err(err("a list of copies"))?;
-            self.queue.ExecuteCommandLists(&[Some(l.list.cast().map_err(err("a list of copies"))?)]);
         }
+        before.push(l);
+        // (The first is handed in when all of them are ready: nothing is on its way if one fails.)
+        let ready = before.iter().map(|l| l.list.cast().map(Some)).collect::<Result<Vec<Option<ID3D12CommandList>>, _>>().map_err(err("a list of copies"))?;
+        // (A call for each: Direct3D has all of one be done and seen before the next, but orders nothing within one.)
+        // SAFETY: closed lists, and the queue is ours.
+        ready.chunks(1).for_each(|one| unsafe { self.queue.ExecuteCommandLists(one) });
+        self.lists.fetch_add(ready.len() as u64, Relaxed);
         self.signal(&mut u)?;
         self.stretches.fetch_add(frames.iter().flatten().count() as u64, Relaxed);
         self.their_bytes.fetch_add(frames.iter().flatten().map(|f| f.1).sum(), Relaxed);
         u.bytes += batch.bytes;
         let value = u.value;
-        u.sent.push_back(Sent { value, bytes: batch.bytes, chunks: batch.chunks, list: l });
+        u.sent.push_back(Sent { value, bytes: batch.bytes, chunks: batch.chunks, lists: before });
         Ok(())
     }
 
@@ -423,7 +448,7 @@ impl Carrier {
             "copies in place of Resizable BAR: {} with {} MiB in {} lists, {} over another; a queue waited for them {} times, a writer for the card {} times",
             n(&self.pieces),
             n(&self.bytes) >> 20,
-            n(&self.told),
+            n(&self.lists),
             n(&self.over),
             n(&self.waits),
             n(&self.held_up)
@@ -454,7 +479,7 @@ fn one_after_the_other(list: &ID3D12GraphicsCommandList7) {
 mod tests {
     use super::*;
     use crate::render::ours::{Kind, tests::own_books};
-    use crate::render::testgpu::Gpu;
+    use crate::render::testgpu::{Gpu, calls, committed, watched, watched_queue};
 
     /// What the copies take beside the card is in the log's line.
     #[test]
@@ -466,6 +491,109 @@ mod tests {
         assert_eq!([Kind::Copies, Kind::Allocators, Kind::Lists].map(|kind| books.of(kind)), [[1, CHUNK, 0], [1, 0, 0], [1, 0, 0]]);
         drop((chunk, list));
         assert_eq!([Kind::Copies, Kind::Allocators, Kind::Lists].map(|kind| books.of(kind)), [[0; 3]; 3]);
+    }
+
+    /// More than there are on their way at once in any of these tests: no list is made that is not watched.
+    const LISTS: usize = 64;
+
+    /// One whose lists and queue are watched, with barriers in them or not, and a buffer of the card's to write to.
+    fn watched_carrier(gpu: &Gpu, barriers: bool) -> (Carrier, ID3D12Resource) {
+        let mut carrier = Carrier::new(&gpu.device).expect("a carrier");
+        carrier.barriers = barriers;
+        let lists: Vec<List> = (0..LISTS).map(|_| carrier.list().expect("a list")).collect();
+        lists.iter().for_each(|l| watched(&l.list));
+        carrier.under().lists = lists;
+        watched_queue(&carrier.queue);
+        let to = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 4096, D3D12_RESOURCE_FLAG_NONE);
+        gpu.write_buffer(&to, 0, &[0; 4096]);
+        calls();
+        (carrier, to)
+    }
+
+    fn put(carrier: &Carrier, to: &ID3D12Resource, model: &mut [u8], at: u64, bytes: &[u8]) {
+        // SAFETY: a slice of the test's, and a place in a buffer that is longer.
+        unsafe { carrier.put(to, at, 0x1_0000 + at, bytes.as_ptr(), bytes.len() as u64) }.expect("put");
+        model[at as usize..][..bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// What lies over another is written behind it: with a barrier in one list, call for call as ever, or without any, in a list handed in after that one, by a
+    /// call of its own. Whoever waits does so for the last of them, and all lists come back.
+    #[test]
+    fn without_barriers_what_lies_over_another_is_in_a_list_after_it() {
+        let Some(gpu) = Gpu::get() else { return };
+        for (barriers, want, lists) in [(true, "B|BB|B.1", 1), (false, "B.BB.B.111", 3)] {
+            let (carrier, to) = watched_carrier(&gpu, barriers);
+            let mut model = [0; 4096];
+            for (at, value, len) in [(0, 1, 256), (100, 2, 100), (1000, 3, 500), (150, 4, 900)] {
+                put(&carrier, &to, &mut model, at, &vec![value; len]);
+            }
+            assert_eq!(carrier.sent(|_| Ok(())), Ok(1), "one number for all of it");
+            assert_eq!(calls(), want, "barriers: {barriers}");
+            assert!(carrier.line().contains(&format!(" in {lists} lists, 2 over another;")), "{}", carrier.line());
+            carrier.settle();
+            assert_eq!(gpu.read_buffer(&to, 0, 4096), model);
+            let mut u = carrier.under();
+            carrier.land(&mut u);
+            assert_eq!((u.sent.len(), u.lists.len(), u.bytes), (0, LISTS, 0));
+            drop(u);
+            assert_eq!(gpu.complaints(), Vec::<String>::new());
+        }
+    }
+
+    /// Any writes, over each other or not, many times: the buffer has what a plain memory would.
+    #[test]
+    fn overlapping_writes_leave_the_last_ones_bytes() {
+        let Some(gpu) = Gpu::get() else { return };
+        for barriers in [true, false] {
+            let (carrier, to) = watched_carrier(&gpu, barriers);
+            let (mut model, mut state) = ([0; 4096], 0x9e37_79b9_7f4a_7c15_u64);
+            let mut dice = |n: u64| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (state >> 33) % n
+            };
+            for round in 0..40u32 {
+                for n in 0..1 + dice(12) as u32 {
+                    let (at, len) = (dice(1000), 1 + dice(200));
+                    put(&carrier, &to, &mut model, at, &vec![(round * 13 + n + 1) as u8; len as usize]);
+                }
+                carrier.send(|_| Ok(())).expect("sent");
+                // (Four of at most twelve pieces each are on their way at once.)
+                if round % 4 == 3 {
+                    carrier.settle();
+                }
+            }
+            assert_eq!(gpu.read_buffer(&to, 0, 4096), model, "barriers: {barriers}");
+            let (over, all) = (carrier.over.load(Relaxed) as usize, calls());
+            assert!(over > 50, "{over} lay over another");
+            assert_eq!(all.matches('|').count(), if barriers { over } else { 0 });
+            assert_eq!(all.matches('1').count(), 40 + if barriers { 0 } else { over }, "a call for each list, and none for more");
+            assert!(!all.contains(|c: char| c.is_ascii_digit() && c != '1'));
+            assert_eq!(gpu.complaints(), Vec::<String>::new());
+        }
+    }
+
+    /// Where a list behind the first cannot be recorded, none is handed in: nothing is on its way whose memory goes with the error.
+    #[test]
+    fn without_barriers_all_lists_are_ready_before_the_first_goes() {
+        let Some(gpu) = Gpu::alone() else { return };
+        let (carrier, to) = watched_carrier(&gpu, false);
+        // (The last is taken first. One that is still open cannot be begun again.)
+        let open = carrier.list().expect("a list");
+        // SAFETY: a new list of our own.
+        unsafe { open.list.Reset(&open.allocator, None) }.expect("open");
+        carrier.under().lists.insert(LISTS - 1, open);
+        put(&carrier, &to, &mut [0; 4096], 0, &[1; 256]);
+        put(&carrier, &to, &mut [0; 4096], 100, &[2; 256]);
+        assert!(carrier.sent(|_| Ok(())).is_err());
+        assert_eq!((carrier.told.load(Relaxed), carrier.under().sent.len(), calls().as_str()), (0, 0, "B."));
+        // (Behind whatever the queue was given.)
+        // SAFETY: our queue and fence.
+        unsafe { carrier.queue.Signal(&carrier.fence, 1) }.expect("a signal");
+        carrier.told.store(1, Relaxed);
+        carrier.settle();
+        assert_eq!(gpu.read_buffer(&to, 0, 4096), [0; 4096]);
+        // (Of the open list's memory: that is ours to hear, not the next test's.)
+        gpu.complaints();
     }
 
     #[test]
