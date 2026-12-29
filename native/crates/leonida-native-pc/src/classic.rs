@@ -187,7 +187,7 @@ pub mod host {
             use windows::core::Interface;
             // SAFETY: closed lists of ours, on a queue that goes when they have run.
             let done = (|| unsafe {
-                let queue: ID3D12CommandQueue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })?;
+                let queue = crate::render::queues::Queue::of_kind(&self.device, D3D12_COMMAND_LIST_TYPE_DIRECT)?;
                 let all = lists.iter().map(|l| l.list.cast().map(Some)).collect::<windows::core::Result<Vec<_>>>()?;
                 queue.ExecuteCommandLists(&all);
                 let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;

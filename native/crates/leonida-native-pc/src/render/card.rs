@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::{Interface, PCSTR};
 
+use super::queues::Queue;
 use super::{crash, crawl, cvv, driver_profile, ours, renewed, sampler_places, streamline};
 use crate::d3d::err;
 
@@ -249,7 +250,7 @@ fn memory_for(own: u64, half: u64, shares: bool) -> u64 {
 /// The card's device and the queue for graphics, once [`make`] has made them, and the bytes of memory it has.
 pub(super) struct Card {
     pub(super) device: ID3D12Device,
-    pub(super) graphics: ID3D12CommandQueue,
+    pub(super) graphics: Queue,
     pub(super) memory: u64,
     /// That is the PC's own ([`shares_memory`]).
     shares: bool,
@@ -654,14 +655,9 @@ pub(super) fn make() -> Result<(), String> {
         crate::system::pieces::open_with(&device)?;
         // (Before anything else is made with the device.)
         let samplers = sampler_places::take(&device)?;
-        // SAFETY: plain creations and queries.
-        let graphics: ID3D12CommandQueue = unsafe {
-            match streamline::device_made(&device) {
-                Some(queue) => queue,
-                None => device
-                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
-                    .map_err(err("the queue for graphics"))?,
-            }
+        let graphics = match streamline::device_made(&device) {
+            Some(queue) => queue,
+            None => Queue::of_kind(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err("the queue for graphics"))?,
         };
         tracing::info!("PC renderer: the card: {name}, {} MiB, driver {version}; {can:x?}", said.DedicatedVideoMemory >> 20);
         renewed::drawn_with(said.VendorId, crate::panels::on_wine());

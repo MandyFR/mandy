@@ -1072,6 +1072,14 @@ wait goes to the card in one call (110 calls a frame before, about 5 now).
 * **Allocators.** The engine has an object "memory for lists" for each page of its arena (216 for each kind) and nobody there checks for an empty
   pool. Two noted on one page are one too many when many threads record, so `tokens.rs` gives the older one back. Ours are only there to be asked for: the
   allocators of our lists are the recorders'.
+* **The card's queues are made and let go of one at a time** (`queues.rs`). One thread that makes them while another lets go of them loses the card on
+  NVIDIA's driver 621.40 (RTX 3090): with nothing else on the card three times of three, after 19 to 718 queues, and with one lock around both never. Six
+  of the things the tests do, at once, lost it in each of nine runs, after four of 60 rounds at the most, and with the lock went through all of them five
+  times. In play the window's queue comes and goes with generated pictures, one beside the engine's comes with the first of them, DLSS 5 (RTX 50) has one
+  each time it is made, and one is asked for the card's clock at frame 328, with the first regular lines of the log (`work.rs`; before that if F1 or F3
+  asks). So every queue of ours is a `Queue`, whose end takes the lock too. A test looks through the sources for any other, and one that somebody else
+  still has when we let go of it fails the tests, and is said once in the log of a game. By hand, with no game open: `queues_alone` in `queues_tests.rs`,
+  which may lose the card with `LEONIDA_NATIVE_QUEUES_BESIDE=1`. Not known: other cards and drivers, and what libraries do with queues of theirs.
 
 What this brought: the frames of a still camera follow each other within 0.1 ms (2.3 to 2.8 ms before), and computing beside the graphics works
 (50 frames a second at the beach against 47 without, with five recording threads instead of eight).

@@ -21,6 +21,7 @@ use windows::core::Interface;
 
 use super::carry::Carrier;
 use super::mirror::Mirror;
+use super::queues::Queue;
 use crate::d3d::err;
 use crate::engine::order::above_the_rest;
 
@@ -55,7 +56,7 @@ struct Pending {
 
 /// See the module.
 pub(crate) struct Mapper {
-    queue: ID3D12CommandQueue,
+    queue: Queue,
     fence: ID3D12Fence,
     pending: Mutex<Pending>,
     /// There is something for the thread.
@@ -249,8 +250,7 @@ impl Mapper {
     fn made(device: &ID3D12Device, carrier: Option<Carrier>) -> Result<Arc<Mapper>, String> {
         // SAFETY: plain creations.
         let (queue, fence) = unsafe {
-            let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() };
-            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&desc).map_err(err("the mapping queue"))?;
+            let queue = Queue::of_kind(device, D3D12_COMMAND_LIST_TYPE_COPY).map_err(err("the mapping queue"))?;
             (queue, device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("the mapping fence"))?)
         };
         let made = Arc::new(Mapper {
@@ -463,7 +463,7 @@ impl Mapper {
 
     /// The queue such copies go on.
     #[cfg(test)]
-    pub(super) fn copies_queue(&self) -> Option<&ID3D12CommandQueue> {
+    pub(super) fn copies_queue(&self) -> Option<&Queue> {
         self.carrier.as_ref().map(|c| c.queue())
     }
 

@@ -2,10 +2,8 @@
 //! dispatches, and a workspace longer than what the program keeps in group memory, against the same sums done here.
 use std::mem::ManuallyDrop;
 
-use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_1;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
 
 use super::super::testgpu::{Gpu, committed};
 use super::ROUNDS_ON_RADV;
@@ -270,18 +268,6 @@ fn run(gpu: &Gpu, code: &[u8], graph: &Graph, inputs: &[u16], dispatches: &[[u32
     })
 }
 
-fn warp() -> Gpu {
-    // SAFETY: plain creations.
-    unsafe {
-        let adapter: IDXGIAdapter1 = CreateDXGIFactory1::<IDXGIFactory4>().unwrap().EnumWarpAdapter().unwrap();
-        let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_1, &mut device).unwrap();
-        let device = device.unwrap();
-        let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
-        Gpu { device, queue }
-    }
-}
-
 fn graphs() -> [(Graph, Vec<[u32; 2]>); 3] {
     [
         // One group, all of it in the words kept.
@@ -308,7 +294,7 @@ fn it_works_out_every_operation_over_rounds_groups_and_the_end_of_the_words_kept
         13 => want.abs() > 4.0 || (is - want).abs() <= 0.1,
         _ => is == want,
     };
-    for gpu in Gpu::get().into_iter().chain([warp()]) {
+    for gpu in Gpu::get().into_iter().chain([Gpu::software()]) {
         for (graph, dispatches) in graphs() {
             assert!(graph.width * graph.streams <= dispatches.iter().map(|d| d[1]).sum::<u32>() * GROUP);
             let inputs = quarters(&graph);

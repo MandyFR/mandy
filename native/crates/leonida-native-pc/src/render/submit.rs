@@ -31,6 +31,7 @@ use super::labels;
 use super::mapper::Mapper;
 use super::noted::{self, Noting};
 use super::objects;
+use super::queues::Queue;
 use super::recorder::{Lists, Open};
 use super::slow::{self, On};
 use crate::d3d::err;
@@ -178,7 +179,7 @@ struct Landing {
 
 /// One of the card's queues.
 struct Card {
-    queue: ID3D12CommandQueue,
+    queue: Queue,
     kind: usize,
     done: ID3D12Fence,
     going: Mutex<Going>,
@@ -225,17 +226,13 @@ pub(crate) struct Submission {
 
 impl Submission {
     /// `graphics`: the card's queue that runs the engine's graphics queue. Those for its compute queues are made here.
-    pub(crate) fn new(device: &ID3D12Device, graphics: ID3D12CommandQueue, mapper: Arc<Mapper>) -> Result<Submission, String> {
-        let card = |queue: ID3D12CommandQueue, kind| -> Result<Card, String> {
+    pub(crate) fn new(device: &ID3D12Device, graphics: Queue, mapper: Arc<Mapper>) -> Result<Submission, String> {
+        let card = |queue: Queue, kind| -> Result<Card, String> {
             // SAFETY: a plain creation.
             let done = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence for our lists"))?;
             Ok(Card { queue, kind, done, going: Mutex::default(), landing: Mutex::default() })
         };
-        let compute = || {
-            let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() };
-            // SAFETY: a plain creation.
-            card(unsafe { device.CreateCommandQueue(&desc) }.map_err(err("a queue for dispatches"))?, 1)
-        };
+        let compute = || card(Queue::of_kind(device, D3D12_COMMAND_LIST_TYPE_COMPUTE).map_err(err("a queue for dispatches"))?, 1);
         Ok(Submission {
             cards: [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?],
             device: device.cast().map_err(err("a device that waits for several fences"))?,
@@ -250,7 +247,7 @@ impl Submission {
     }
 
     /// The card's queue for one of the engine's.
-    pub(crate) fn queue(&self, which: usize) -> &ID3D12CommandQueue {
+    pub(crate) fn queue(&self, which: usize) -> &Queue {
         &self.cards[which].queue
     }
 
