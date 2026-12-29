@@ -2062,6 +2062,9 @@ impl Runner {
                 let mods = crate::mods::mods_dir(config.paths.leonida_exe.parent()?);
                 mod_at_fault(report.last_calls(), &report.mods, &mods)
             });
+            let rivatuner = result.as_ref().ok().is_some_and(|report| {
+                !active.cancelled && kind == Kind::Play && !report.exit.success() && rivatuner_among(report.last_calls())
+            });
             let mut message = run_end(
                 kind,
                 active.cancelled,
@@ -2075,6 +2078,8 @@ impl Runner {
             if let Some(name) = &at_fault {
                 // The general advice (the pagefile, frame generation) is not for a mod's crash.
                 message = at_fault_note(name);
+            } else if rivatuner {
+                message = RIVATUNER_NOTE.to_owned();
             }
             output.note(&message);
             if let Some(note) = mods_note(&output.status.mods).filter(|_| at_fault.is_none()) {
@@ -2601,6 +2606,14 @@ fn at_fault_note(name: &str) -> String {
     format!("The game stopped in the middle of a call of the mod {name}: turn it off on the Mods page first, then play again.")
 }
 
+/// Whether RivaTuner's overlay was among the game's last calls. It puts itself between the game and Windows as a picture is shown.
+fn rivatuner_among(calls: &[String]) -> bool {
+    calls.iter().any(|call| call.to_ascii_lowercase().contains("rtsshooks"))
+}
+
+/// The Console's line then. (It may only have been on the way there, as a mod.)
+const RIVATUNER_NOTE: &str = "The game stopped in the middle of a call of RivaTuner Statistics Server, the overlay that comes with MSI Afterburner: close both first, then play again.";
+
 /// The mods to name for a failed run: PLAY's, unless the card cannot run the game at all.
 fn blamed_mods(kind: Kind, report: &RunReport) -> Vec<String> {
     if kind != Kind::Play || report.exit.code() == Some(78) { Vec::new() } else { report.mods.clone() }
@@ -2977,6 +2990,13 @@ mod tests {
         assert_eq!(named(&[]), None);
         assert_eq!(mod_at_fault(&calls(&["two.asi"]), &[], &mods).as_deref(), Some("two"), "not among the names the game gave");
         assert_eq!(mod_at_fault(&calls(&["two.asi"]), &loaded, &temp.path().join("none")), None);
+    }
+
+    #[test]
+    fn rivatuners_overlay_among_the_last_calls_is_told() {
+        let calls = |of: &[&str]| of.iter().enumerate().map(|(n, module)| format!("#{n}  {module}+0x1a2b")).collect::<Vec<_>>();
+        assert!(rivatuner_among(&calls(&["nvwgf2umx.dll", "RTSSHooks64.dll", "leonida.exe"])));
+        assert!(!rivatuner_among(&calls(&["nvwgf2umx.dll", "leonida.exe"])) && !rivatuner_among(&[]));
     }
 
     /// As a player's log had it: the process ended at an exception it told of while it went on, and no line says

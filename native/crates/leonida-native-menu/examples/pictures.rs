@@ -138,6 +138,7 @@ fn main() {
         card: Some(0.97),
         shaders_left: 0,
         times: (0..700).map(|i| if i == 618 { 41.0 } else { 21.2 + (i as f32 * 0.9).sin() * 0.6 }).collect(),
+        latency: Some(41.6),
         vram: Some((6_560, 7_170)),
         ram: Some(Ram { game: 13_700, free: 9_500, total: 32_400 }),
         preset: "Series X",

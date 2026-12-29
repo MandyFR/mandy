@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crate::joined::{AutoHid, MotorTarget, any_pressed, joined_input, select_host_pads};
 use crate::keys::{self, Kept, Keys};
 use crate::chord_gate::Gate;
+use crate::create_tap::CreateTap;
 use crate::hotkeys::{Hotkeys, OURS};
 use crate::pad::{A, LastInput, MENU, PADS, PadState, fallback, note_input, note_mouse, with_keys};
 use crate::pad_bindings::Router;
@@ -175,6 +176,8 @@ struct Reader {
     hotkeys: Hotkeys,
     bound: Router,
     gate: Gate,
+    /// Create pressed alone; none where it is View as it is.
+    create: Option<CreateTap>,
     beside: crate::beside::Turn,
     situation: crate::situations::Turn,
     buttons: Kept,
@@ -208,6 +211,7 @@ impl Reader {
             hotkeys: Hotkeys::from_env(),
             bound: Router::default(),
             gate: Gate::default(),
+            create: (!crate::hotkeys::create_is_select()).then(CreateTap::default),
             beside: Default::default(),
             situation: Default::default(),
             buttons: Kept::default(),
@@ -244,12 +248,19 @@ impl Reader {
     /// What the pads' buttons do that is not the game's, and what is left of them for it or for a panel of ours (`out`).
     fn asks(&mut self, out: bool, mut pad: PadState, now: Instant) -> (PadState, Vec<Asked>) {
         let mut asked = Vec::new();
+        let raw = pad.buttons;
         self.hotkeys.step(&mut pad, &mut asked);
         self.bound.turn(&mut pad, out, now, &mut asked);
         if self.gate.step(&mut pad, now) {
             asked.push(Asked::Menu);
         }
         pad.buttons &= !OURS;
+        if let Some(create) = &mut self.create {
+            if out || !asked.is_empty() {
+                create.spend();
+            }
+            create.step(raw, &mut pad, now);
+        }
         if out {
             asked.retain(|asked| *asked != Asked::FirstPerson);
         }

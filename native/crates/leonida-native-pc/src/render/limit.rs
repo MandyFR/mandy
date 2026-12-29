@@ -66,9 +66,10 @@ pub(crate) fn of(bytes: u64) -> u64 {
     }
 }
 
-/// The game's part of `most` bytes for the whole card: less what `others` hold, a quarter at the most, so that it has enough to run whatever else does.
+/// The game's part of `most` bytes for the whole card: less what `others` hold, an eighth at the most: what does not fit is taken
+/// from the textures alone, which were at their coarsest with a quarter.
 fn ours(most: u64, others: u64) -> u64 {
-    most - others.min(most / 4)
+    most - others.min(most / 8)
 }
 
 /// What is left until textures go beside the card (below nought: what is over), with `used` bytes of a limit of `room`.
@@ -111,9 +112,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_game_gets_what_others_leave_and_three_quarters_at_the_least() {
+    fn the_game_gets_what_others_leave_and_seven_eighths_at_the_least() {
         const MIB: u64 = 1 << 20;
-        assert_eq!([0, 900, 3000].map(|others| ours(8192 * MIB, others * MIB) / MIB), [8192, 7292, 6144]);
+        assert_eq!([0, 900, 3000].map(|others| ours(8192 * MIB, others * MIB) / MIB), [8192, 7292, 7168]);
     }
 
     #[test]
