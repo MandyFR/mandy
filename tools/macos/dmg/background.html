@@ -1,0 +1,26 @@
+<!doctype html>
+<!-- The picture behind Mandy.dmg's window, 720 by 450 points. background.sh makes background.jpg of it. The beach, the logo's stroke and the type are the launcher's.
+     The two icons stand at 180,276 and 540,276 (their middles, 112 points wide), and their names below them: it is kept bright there, for the Finder writes in black. -->
+<meta charset="utf-8" />
+<style>
+  @font-face { font-family: Archivo; src: url(../../../launcher/src/assets/fonts/archivo-latin.woff2); font-weight: 100 900; font-stretch: 62% 125%; }
+  body { margin: 0; width: 720px; height: 450px; overflow: hidden; position: relative; font-family: Archivo; color: #2b1238; }
+  .beach { position: absolute; inset: 0; background: url(../../../launcher/src/assets/img/05-beach-poster.jpg) 58% 100% / 800px 450px; }
+  .haze { position: absolute; inset: 0; background: linear-gradient(180deg, rgb(255 238 228 / 0) 42%, rgb(255 233 219 / 0.62) 66%, rgb(255 233 219 / 0.74) 100%); }
+  h1 { position: absolute; left: 40px; top: 30px; margin: 0; font-size: 31px; line-height: 1.04; font-weight: 800; font-stretch: 118%; letter-spacing: -0.01em; }
+  p { position: absolute; left: 40px; right: 40px; bottom: 20px; margin: 0; font-size: 12.5px; font-weight: 500; line-height: 1.35; text-align: center; }
+  svg { position: absolute; inset: 0; }
+</style>
+<div class="beach"></div>
+<div class="haze"></div>
+<h1>Drag Mandy into<br />Applications</h1>
+<svg width="720" height="450" viewBox="0 0 720 450" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <defs>
+    <linearGradient id="sun" gradientUnits="userSpaceOnUse" x1="262" y1="0" x2="462" y2="0"><stop offset="0" stop-color="#ff8f45" /><stop offset="0.5" stop-color="#fb4f8d" /><stop offset="1" stop-color="#b046c6" /></linearGradient>
+    <path id="stroke" d="M268 300 C 318 278, 384 262, 446 268 M 420 243 L 449 268 L 424 295" />
+  </defs>
+  <use href="#stroke" stroke="#1d0a2b" stroke-width="27" />
+  <use href="#stroke" stroke="#5b2a94" stroke-width="18" />
+  <use href="#stroke" stroke="url(#sun)" stroke-width="12" />
+</svg>
+<p>The first time, macOS asks you to allow it: System Settings, Privacy &amp; Security, Open Anyway.</p>

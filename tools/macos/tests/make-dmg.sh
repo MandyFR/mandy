@@ -16,6 +16,8 @@ dmg "$A" "$T/a.zip"; has "$said" "no .dmg" "what it makes is a .dmg"
 dmg "$A" "$T/a.dmg"; ok "$code" 0 "an app is packed"
 hdiutil attach -quiet -nobrowse -readonly -mountpoint "$T/open" "$T/a.dmg" < /dev/null
 ok "$(ls "$T/open" | tr '\n' ' ') $(readlink "$T/open/Applications")" "Applications Mandy.app  /Applications" "the app, and where it is dragged to"
+ok "$(cmp "$HERE/../dmg/DS_Store" "$T/open/.DS_Store" && cmp "$HERE/../dmg/background.jpg" "$T/open/.background/background.jpg" && echo same)" same "its window is laid out, with the picture behind it"
+ok "$(diskutil info "$T/open" | awk -F': *' '/Volume Name/ {print $2}')" Mandy "by the name the layout was made for"
 codesign --verify --strict "$T/open/Mandy.app" 2>/dev/null; ok $? 0 "it is signed as before"
 hdiutil detach -quiet "$T/open"
 dmg "$A" "$T/a.dmg"; has "$said" "there already" "nothing is written over"

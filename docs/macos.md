@@ -83,6 +83,7 @@ program and Wine (35 MB packed); nothing of Apple's, Microsoft's compiler or the
 |---|---|
 | `wine-package.sh` | packs a Wine that WinMac's `build-crossover-wine.sh` built, without the files D3DMetal puts in their place, debug data or its maker's name. It has to be offered with where its source is (`SOURCES.txt` in it) |
 | `parts.sh` | in the app: puts Wine and D3DMetal into `~/Library/Application Support/Mandy`. Nothing is written into the app, which would no longer be as it was signed |
+| `dmg/` | the window the image opens in: `background.html` and the picture `background.sh` makes of it, and the places of the icons, which `layout.sh` has the Finder write down |
 | `d3dmetal-package.sh` | see above. The launcher fetches the package it made of 4.0 beta 4 from this site's packages (`generic/d3dmetal/4.0-beta4`), and takes that one file alone, by its SHA-256 |
 
 The launcher does the rest at the first PLAY (`launcher/src-tauri/src/mac_parts.rs`): it unpacks Wine and fetches Microsoft's compiler, as on Linux, and D3DMetal. Where that cannot be fetched the player gets the Game Porting Toolkit from
