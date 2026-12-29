@@ -74,6 +74,16 @@ fn every_byte_expected_is_the_builds() {
 }
 
 #[test]
+fn the_cameras_angle_is_not_scaled_by_the_nearest_shape_the_title_lists() {
+    for res in WIDE_SIZES.into_iter().chain([(2560, 1600)]) {
+        let list = patch_list(&wide(res), IMAGE + 0x3000, &ours).unwrap();
+        let calls: Vec<_> = list.iter().filter(|p| p.0 == 0x416_323B).collect();
+        assert_eq!(calls.len(), 1, "{res:?}");
+        assert_eq!(calls[0].2, hex("0f1f440000"), "{res:?}: a five-byte nop");
+    }
+}
+
+#[test]
 fn a_size_the_title_lists_is_left_alone() {
     for (w, h) in leonida_game::settings::TITLE_SIZES {
         for (on, centred) in [(true, false), (true, true), (false, false)] {
@@ -514,7 +524,9 @@ fn everything_goes_in_at_once_and_a_second_time_nothing_does() {
     );
     assert!(image() == &before[..], "nothing changed");
     let changed = unsafe { install(base, IMAGE, &o, more(first)) }.unwrap();
-    assert_eq!(changed, 118);
+    let there = |(at, code): Place| Some(before[at..][..code.length()].to_vec());
+    let list = patch_list(&o, 0xB10_0000, &there).unwrap();
+    assert_eq!(changed, list.len() + 1, "all of them, and the caller's");
     let after = image().to_vec();
     assert_eq!(after[0x1000], !first);
     let size = [3440u32.to_le_bytes(), 1440u32.to_le_bytes()].concat();
