@@ -278,8 +278,8 @@ fn written_layout(layout: u32) -> bool {
 /// asks unordered access for.
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
     // (ALL names every stage: no other bit goes with it. NONE goes with no
-    // access.)
-    let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
+    // access. SPLIT, half of a barrier in two, stands alone.)
+    let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || matches!(sync, SYNC_NONE | SYNC_SPLIT) { sync } else { sync | SYNC_COPY };
     let (layout, access, sync) = match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
         LAYOUT_UNORDERED_ACCESS if depth_unordered => {
@@ -2898,6 +2898,23 @@ mod tests {
             false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    /// SPLIT stands alone: each half keeps it as it is, in the layout and with
+    /// the access of the whole barrier, so the two halves still name the same ones.
+    #[test]
+    fn sync_split_is_never_combined_with_other_scopes() {
+        for (layout, access, depth_unordered) in [
+            (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, false),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, false),
+            (LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE, true),
+            (LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, true),
+        ] {
+            let half = side(layout, access, SYNC_SPLIT, depth_unordered);
+            let whole = side(layout, access, SYNC_COMPUTE_SHADING, depth_unordered);
+            assert_eq!(half, (whole.0, whole.1, SYNC_SPLIT), "layout {layout}");
+            assert_eq!(whole.2, SYNC_COMPUTE_SHADING | SYNC_COPY, "layout {layout}");
+        }
     }
 
     fn texture(sync: [u32; 2], access: [u32; 2], layout: [u32; 2]) -> Texture {
