@@ -97,6 +97,26 @@ fn is_the_compiler(file: &Path) -> bool {
     fs::File::open(file).ok().and_then(|file| runtimes::hash(file).ok()).is_some_and(|sum| sum == COMPILER_SHA256)
 }
 
+/// Wine and the game are Intel programs. macOS runs them with Rosetta, which a new Mac does not have before something wants it; and a program that is started as Wine
+/// is, not by a double click, gets no window that offers it, but "Bad CPU type in executable" in a log.
+pub fn ensure_rosetta() -> Result<()> {
+    rosetta(|| {
+        let quiet = || Stdio::null();
+        let mut intels = Command::new("/usr/bin/arch");
+        intels.args(["-x86_64", "/usr/bin/true"]).stdin(quiet()).stdout(quiet()).stderr(quiet());
+        intels.status().is_ok_and(|status| status.success())
+    })
+}
+
+fn rosetta(runs_intels: impl Fn() -> bool) -> Result<()> {
+    ensure!(
+        runs_intels(),
+        "Rosetta is missing on this Mac, and the game needs it. It is Apple's, and free. Open the Terminal app, paste this line and press Return: \
+         softwareupdate --install-rosetta - then press PLAY again."
+    );
+    Ok(())
+}
+
 /// Wine and the compiler, before anything runs with them: a look at each when they are there. `say` hears what takes time.
 pub fn ensure_ready(say: &mut dyn FnMut(String)) -> Result<()> {
     let Some(packed) = mac::resource(WINE).filter(|_| mac::wine() == own_wine()) else { return Ok(()) };
@@ -119,6 +139,15 @@ pub fn ensure_ready(say: &mut dyn FnMut(String)) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mac_without_rosetta_is_told_how_to_get_it() {
+        assert!(rosetta(|| true).is_ok());
+        let said = rosetta(|| false).unwrap_err().to_string();
+        assert!(said.starts_with("Rosetta is missing on this Mac") && said.contains(": softwareupdate --install-rosetta - then press PLAY again"), "{said}");
+        // (Whoever runs these tests has it: Wine's own run with it.)
+        assert!(ensure_rosetta().is_ok());
+    }
 
     #[test]
     fn apples_image_is_known_by_the_name_a_browser_gives_it() {

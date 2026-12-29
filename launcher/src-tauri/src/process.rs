@@ -2184,7 +2184,10 @@ impl Runner {
             output.note(format!("Linux: {}", runner.label));
         }
         #[cfg(target_os = "macos")]
-        crate::mac_parts::ensure_ready(&mut |step| output.message(step))?;
+        {
+            crate::mac_parts::ensure_rosetta()?;
+            crate::mac_parts::ensure_ready(&mut |step| output.message(step))?;
+        }
         #[cfg(not(windows))]
         let mut first = wrap_prepared(&first, config, base, root, &[], diagnostic)?;
         #[cfg(not(windows))]
