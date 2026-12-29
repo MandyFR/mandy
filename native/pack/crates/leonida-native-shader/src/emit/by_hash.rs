@@ -377,6 +377,13 @@ pub fn fences_its_group(h: u64) -> bool {
     GROUP_FENCES.contains(&h)
 }
 
+/// Where the two halves of a console wave must meet, in programs whose group is that one wave and
+/// whose code relies on its lanes moving together (`lower`, `Lower::view_barrier`): the byte offset
+/// of each instruction the group waits ahead of. What one half reads and the other replaces: with
+/// the entries. Only where the host's waves are of 32 lanes; one of 64 is the console's.
+/// (Origin: docs/credits.md of the classic renderer.)
+const HALVES_MEET: &[(u64, &[usize])] = include!("by_hash/halves_meet.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -410,6 +417,8 @@ pub(super) struct Lowering {
     pub uncounted: Option<Uncounted>,
     /// [`GROUP_FENCES`].
     pub group_fence: bool,
+    /// [`HALVES_MEET`].
+    pub halves_meet: &'static [usize],
 }
 
 /// A loop that leaves out what is past a fixed count, made to take it all. (From an earlier port, origin: NOTICE.md.)
@@ -458,6 +467,7 @@ pub(super) fn lowering_of(h: u64) -> Lowering {
             .then_some((4, 480)),
         uncounted: UNCOUNTED.iter().find(|e| e.0 == h).map(|e| e.1),
         group_fence: fences_its_group(h),
+        halves_meet: HALVES_MEET.iter().find(|e| e.0 == h && super::host_uses_wave32()).map_or(&[], |e| e.1),
     }
 }
 
@@ -487,6 +497,7 @@ thread_local! {
             uint_buffer: None,
             uncounted: None,
             group_fence: false,
+            halves_meet: &[],
         }) };
 }
 
@@ -754,7 +765,7 @@ fn rules_digest_with_scoped(
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, cube_array_sample, rounded_points, uint_buffer, own_part, uncounted, group_fence,
+            bounded_scalar_reads, cube_array_sample, rounded_points, uint_buffer, own_part, uncounted, group_fence, halves_meet,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -798,6 +809,10 @@ fn rules_digest_with_scoped(
         }
         if group_fence {
             f.u64(28);
+        }
+        if !halves_meet.is_empty() {
+            f.u64(27);
+            f.list(halves_meet, |f, &at| f.usize(at));
         }
         any = true;
     }

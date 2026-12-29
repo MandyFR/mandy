@@ -98,6 +98,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/lower/raw_light.rs"),
         include_str!("emit/lower/raw_rays.rs"),
         include_str!("emit/lower/reflection_color.rs"),
+        include_str!("emit/lower/store_waits.rs"),
         include_str!("emit/lower/tables.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/meshexact.rs"),

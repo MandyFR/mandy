@@ -40,6 +40,9 @@ pub(super) mod tables;
 pub(super) mod reflection_color;
 #[path = "lower/glass_smudge.rs"]
 mod glass_smudge;
+/// The waits for stores that stand alone, a child module likewise.
+#[path = "lower/store_waits.rs"]
+pub(super) mod store_waits;
 /// The raw forms of the programs that begin and leave out rays, a child module likewise.
 #[path = "lower/raw_rays.rs"]
 pub(super) mod raw_rays;
@@ -486,6 +489,7 @@ struct Fixed<'a> {
     /// The parameters of 16-bit pairs that travel as the console packs them ([`super::packed`]): the signature with them, and where each is.
     packed: Option<(Vec<SigElement>, super::packed::Places)>,
     writes_uavs: bool,
+    store_waits: HashMap<(usize, usize), u32>,
     /// With `LEONIDA_NATIVE_FAST_FP`: the program tests a float's class (`v_cmp_class_*`), so its
     /// legacy multiplies keep their rule ([`Lower::legacy_mul`]).
     has_class_check: bool,
@@ -554,6 +558,7 @@ impl<'a> Fixed<'a> {
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             packed: super::packed::signature(&x.native.io, if x.native.stage == HwStage::Ps { &x.inputs } else { &x.outputs }),
             writes_uavs: writes_uavs(p),
+            store_waits: store_waits::kept(x),
             has_class_check: super::fast_fp()
                 && p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
                     matches!(
@@ -775,6 +780,10 @@ struct Lower<'a> {
     mesh_counts: Option<(V, V)>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
+    /// The waits for stores that stay, by the instruction each stands ahead of ([`store_waits`]).
+    store_waits: &'a HashMap<(usize, usize), u32>,
+    /// What the program's rules say of its halves (`by_hash::HALVES_MEET`).
+    halves_meet: &'static [usize],
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
     /// `lds_left` leaves it out.
     split_lds: bool,
@@ -3762,6 +3771,8 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs: fixed.writes_uavs,
+            store_waits: &fixed.store_waits,
+            halves_meet: super::by_hash::current_lowering().halves_meet,
             has_class_check: fixed.has_class_check,
             src0: None,
             console_lanes,
@@ -4543,6 +4554,7 @@ impl<'a> Lower<'a> {
             let mut i = 0;
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
+                self.store_wait(b, i);
                 self.light_before(b, i)?;
                 self.inst(b, i)?;
                 self.light_after(b, i)?;
@@ -4550,6 +4562,7 @@ impl<'a> Lower<'a> {
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     self.close_span();
                     for j in i + 1..end {
+                        self.store_wait(b, j);
                         self.section_inst(b, j, i);
                         self.mode16 = round16_after(&p.blocks[b].insts[j], self.mode16);
                     }
@@ -4559,6 +4572,7 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             self.close_span();
+            self.store_wait(b, i);
             if let Some(plan) = self.mesh_plan.filter(|plan| plan.block == b) {
                 self.mesh_counts_at(plan).map_err(|w| unsupported(0, w))?;
             }
