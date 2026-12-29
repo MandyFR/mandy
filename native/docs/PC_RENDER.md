@@ -560,7 +560,9 @@ both of what Windows gives less a 32nd; a step is taken again four points lower.
 **Their bytes in one frame** are bounded, on every card (`Pace` in `files_card.rs`): of what makes a texture finer that is shown already 48 MiB go in a frame, one
 texture at least, and the rest waits for the next frame, with what builds on it. A frame that lasts longer than 250 ms counts as several. First views always go, and so does what
 somebody waits for. The log's line of the files' textures counts the frames that left something to the next. `LEONIDA_NATIVE_FINER_PACED=0`: all of them
-go as they come. Neither has been measured in the game yet.
+go as they come. Nothing is held while somebody needs room to lay rows out in, for what is held has the buffers, nor while more than 256 MiB wait. A
+texture that becomes finer by a new handle is not among these: it counts as a first view. On an RTX 4070 Laptop with 8 GB, at 220 km/h through the city
+(1440p, DLSS Quality), neither made a difference that can be told from chance: 36.6 and 35.5 frames a second without, 35.8 and 35.4 with both.
 
 What takes long is done outside the books' lock, which every thread that writes a view needs: textures and records are let go of, buffers made, and what the
 processor reads is laid out there. The buffers a rush needed go back one by one, once each has rested for 30 seconds (`LEONIDA_NATIVE_ROWS_GO=0`: only when

@@ -95,6 +95,8 @@ const FLYING: usize = 3;
 /// Bytes of rows the card gets in one frame for textures that are shown already and become finer: however many of them the engine asks for in a frame
 /// (`settings/by_room.rs`), they do not all come in one ([`Pace`]).
 const FINER_A_FRAME: u64 = 48 << 20;
+/// So much may wait for its turn. With more nothing is held until it is less: rows are ordinary memory.
+const HELD_MOST: u64 = 256 << 20;
 /// When none begins for so long, as while the game loads, the next frame is taken to have begun.
 const FRAME_MOST: Duration = Duration::from_millis(250);
 /// Where the card wants a level's rows to begin.
@@ -896,6 +898,22 @@ pub(super) struct Counts {
     memory_waited_most: AtomicU64,
 }
 
+/// One more in a number, for as long as this is there.
+struct Counted<'a>(&'a AtomicU32);
+
+impl<'a> Counted<'a> {
+    fn new(number: &'a AtomicU32) -> Self {
+        number.fetch_add(1, Relaxed);
+        Self(number)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
 /// See the module.
 pub(super) struct Card {
     device: ID3D12Device10,
@@ -950,6 +968,8 @@ pub(super) struct Card {
     frames: AtomicU64,
     /// A frame has so many bytes for finer levels ([`Pace`]; `LEONIDA_NATIVE_FINER_PACED=0`: as many as come).
     paces: bool,
+    /// How many stand still for room for rows ([`Card::room`]).
+    crowded: AtomicU32,
     /// Set when there is something to do; set when the card has come so far.
     woken: [Event; 2],
     adapter: Option<IDXGIAdapter3>,
@@ -1031,6 +1051,7 @@ impl Card {
                 waited: AtomicU32::new(0),
                 frames: AtomicU64::new(0),
                 paces: super::stays_on("LEONIDA_NATIVE_FINER_PACED"),
+                crowded: AtomicU32::new(0),
                 woken: [Event::new()?, Event::new()?],
                 adapter,
                 failures: Mutex::default(),
@@ -1478,7 +1499,7 @@ impl Card {
         if bytes > CHUNK / 2 {
             return Ok((self.chunk(bytes, Kind::Copies)?, 0));
         }
-        let mut waited = false;
+        let mut waited = None;
         let mut widening = None;
         loop {
             {
@@ -1517,9 +1538,11 @@ impl Card {
                 }
             }
             widening = None;
-            if !waited {
+            if waited.is_none() {
                 self.counts.waits.fetch_add(1, Relaxed);
-                waited = true;
+                // (What is held for the next frame has its rows in these buffers, and that frame may wait for the texture this room is for: it goes now.)
+                waited = Some(Counted::new(&self.crowded));
+                self.wake();
             }
             std::thread::sleep(Duration::from_micros(300));
         }
@@ -1836,14 +1859,7 @@ impl Card {
 
     /// Somebody begins to stand still for a texture, until what this returns is gone.
     pub(super) fn waits(&self) -> impl Drop + '_ {
-        struct Waits<'a>(&'a AtomicU32);
-        impl Drop for Waits<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Relaxed);
-            }
-        }
-        self.waited.fetch_add(1, Relaxed);
-        Waits(&self.waited)
+        Counted::new(&self.waited)
     }
 
     /// A frame begins: it has bytes for finer levels again ([`Pace`]), and whatever waits for them goes.
@@ -1897,11 +1913,13 @@ impl Card {
     /// takes levels from a texture the list fills itself: what a list handed in before has written is there. (One that [`Card::ahead`] chose has no such job.)
     ///
     /// What makes a texture finer waits when `pace` has no more bytes for this frame, and with it what was asked for later for the same handle, or builds on
-    /// the texture that one fills. What somebody stands still for is not held.
+    /// the texture that one fills. What somebody stands still for is not held, and nothing is while somebody stands still for room for rows
+    /// or more than [`HELD_MOST`] waits.
     fn next(&self, pace: &mut Pace) -> Vec<Job> {
         let mut jobs = lock(&self.jobs);
         let Jobs { first, rest } = &mut *jobs;
-        let holds = self.paces && first.is_empty();
+        // (Large levels have their rows in buffers of their own, which nothing else counts.)
+        let holds = self.paces && first.is_empty() && self.crowded.load(Relaxed) == 0 && rest.iter().map(Job::bytes).sum::<u64>() <= HELD_MOST;
         let jobs = if first.is_empty() { rest } else { first };
         pace.turn(self.frames.load(Relaxed), Instant::now());
         let (mut many, mut bytes) = (0, 0);
@@ -3680,6 +3698,51 @@ mod tests {
         pace.spent = FINER_A_FRAME;
         pace.turn(101, now + FRAME_MOST);
         assert!(!pace.is_over(48 << 20));
+    }
+
+    /// Every buffer has rows of something held for the next frame: whoever needs room gets it all the same, without that frame.
+    #[test]
+    fn what_is_held_gives_its_rows_back_to_whoever_needs_room() {
+        let Some(gpu) = Gpu::get() else { return };
+        let key = described(3, 64, 64, 1, 1, 28);
+        let layout = tiles::layout(&key).unwrap();
+        let mut card = Card::new(&gpu.device).unwrap();
+        Arc::get_mut(&mut card).unwrap().paces = true;
+        let old = Tex::new(&card, &key, &layout, 0);
+        for handle in 0..CHUNKS as u64 {
+            let halves = [card.room(CHUNK / 2, true).unwrap().0, card.room(CHUNK / 2, true).unwrap().0];
+            let uploads = halves.map(|chunk| Upload { chunk, parts: Vec::new(), bytes: CHUNK / 2, blocks: Vec::new() }).into();
+            card.send(Job { handle, into: Tex::new(&card, &key, &layout, 0), uploads, kept: Some((old.clone(), Vec::new())), since: Instant::now() });
+        }
+        assert_eq!(lock(&card.room).all.len(), CHUNKS);
+        let mut pace = Pace::default();
+        // (What went is still with the card.)
+        let went: Vec<_> = std::iter::from_fn(|| Some(card.next(&mut pace)).filter(|l| !l.is_empty())).flatten().collect();
+        assert_eq!(went.len() as u64, FINER_A_FRAME / CHUNK);
+        let there = AtomicBool::new(false);
+        let in_time = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _room = card.room(1 << 20, true).unwrap();
+                there.store(true, Relaxed);
+            });
+            let mut goes_on = |begins: bool| {
+                let until = Instant::now() + Duration::from_millis(150);
+                while !there.load(Relaxed) && Instant::now() < until {
+                    if begins {
+                        card.begins();
+                    }
+                    drop(card.next(&mut pace));
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                there.load(Relaxed)
+            };
+            // (In less than the time after which a frame is taken to have begun. Else it is let go, for the test to end.)
+            let in_time = goes_on(false);
+            while !goes_on(true) {}
+            in_time
+        });
+        assert!(in_time);
+        assert_eq!(card.crowded.load(Relaxed), 0);
     }
 
     /// What waits for the next frame's bytes holds what builds on it, and nothing else.
