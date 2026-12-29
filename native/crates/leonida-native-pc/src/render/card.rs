@@ -154,6 +154,16 @@ pub(super) fn intels() -> bool {
     intel().is_some() || super::figures::card_ids().is_some_and(|(vendor, ..)| vendor == 0x8086)
 }
 
+/// Memory of commands of our own that the card is through with (an allocator and its list): it goes, or stays until the game ends. `LEONIDA_KEEP_COMMAND_MEMORY`,
+/// the classic renderer's switch, by itself on with Intel's cards: an Arc B580 stopped, reading its driver's own memory, once an allocator other lists
+/// had followed was released. (Those of the frames' lists are kept on every card: [`super::submit`].)
+pub(super) fn through_with<T>(commands: T) {
+    static ASKED: OnceLock<Option<String>> = OnceLock::new();
+    if for_intel(ASKED.get_or_init(|| std::env::var("LEONIDA_KEEP_COMMAND_MEMORY").ok()).as_deref(), Intel::any) {
+        std::mem::forget(commands);
+    }
+}
+
 /// Whether something Intel's driver is spared is on: what its switch says (`asked`: `0` or `off`, `1` or `on`), else what `usual` says of the
 /// renderer's card. Never by itself with another maker's.
 pub(super) fn for_intel(asked: Option<&str>, usual: fn(Intel) -> bool) -> bool {
@@ -727,6 +737,17 @@ mod tests {
         TEST_RADEON.set(Some(Radeon::Rdna3));
         assert_eq!(said(None), [false; 2], "one of AMD's");
         TEST_RADEON.set(None);
+    }
+
+    #[test]
+    fn memory_of_commands_stays_on_intels_cards_alone() {
+        let commands = std::sync::Arc::new(());
+        through_with(commands.clone());
+        assert_eq!(std::sync::Arc::strong_count(&commands), 1);
+        TEST_INTEL.set(Some(Intel::Second));
+        through_with(commands.clone());
+        TEST_INTEL.set(None);
+        assert_eq!(std::sync::Arc::strong_count(&commands), 2);
     }
 
     #[test]

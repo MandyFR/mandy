@@ -45,6 +45,12 @@ pub(crate) mod tests {
                     let soft: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?.EnumWarpAdapter().ok()?;
                     D3D12CreateDevice(&soft, least, &mut device).ok()?;
                 }
+                // (For what Intel's driver does, on a PC whose first card is another.)
+                "intel" => {
+                    let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+                    let its = (0..).map_while(|n| factory.EnumAdapters(n).ok()).find(|a| a.GetDesc().is_ok_and(|d| d.VendorId == 0x8086));
+                    D3D12CreateDevice(&its.expect("a card of Intel's"), least, &mut device).expect("LEONIDA_NATIVE_TEST_CARD=intel, and it makes no device");
+                }
                 _ => return None,
             }
         }

@@ -8,10 +8,11 @@
 //!
 //! How much an indirect draw is of stands in the card's memory, and goes with it. The engine's records hold all ones where nothing was written yet, and
 //! a card may be at such a draw for ever. So just before it the card copies the numbers into memory of this process, which stays ([`sized`]).
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
@@ -29,10 +30,16 @@ pub(crate) struct Crumb {
     size: Option<(u32, usize)>,
 }
 
-/// The markers of each list, by the list's address, from when it was recorded last.
-static LISTS: Mutex<BTreeMap<usize, Vec<Crumb>>> = Mutex::new(BTreeMap::new());
+/// The markers of a list from when it was recorded last, and the how manieth it was to go to the card.
+struct Sent {
+    turn: u64,
+    crumbs: Vec<Crumb>,
+}
 
-fn lists() -> MutexGuard<'static, BTreeMap<usize, Vec<Crumb>>> {
+/// By the list's address.
+static LISTS: Mutex<BTreeMap<usize, Sent>> = Mutex::new(BTreeMap::new());
+
+fn lists() -> MutexGuard<'static, BTreeMap<usize, Sent>> {
     LISTS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -209,9 +216,43 @@ pub(super) fn stops() {
 }
 
 fn keep(list: usize, crumbs: Vec<Crumb>) {
+    static TURN: AtomicU64 = AtomicU64::new(0);
     if !GONE.load(Relaxed) {
-        lists().insert(list, crumbs);
+        lists().insert(list, Sent { turn: TURN.fetch_add(1, Relaxed), crumbs });
     }
+}
+
+/// Memory of the card's that went lately: when, how much, and what it was.
+static WENT: Mutex<VecDeque<(Instant, u64, String)>> = Mutex::new(VecDeque::new());
+/// So many of them are kept, and those of so long before the loss are told.
+const WENT_KEPT: usize = 256;
+const LATELY: Duration = Duration::from_secs(8);
+
+/// Memory of the card's goes now, where faults are watched. (An Arc B580 could not read addresses among those of textures and buffers, and the runtime
+/// named nothing there, neither now nor lately.)
+pub(super) fn goes(bytes: u64, what: impl FnOnce() -> String) {
+    if watched() && !GONE.load(Relaxed) {
+        let mut went = WENT.lock().unwrap_or_else(PoisonError::into_inner);
+        if went.len() == WENT_KEPT {
+            went.pop_front();
+        }
+        went.push_back((Instant::now(), bytes, what()));
+    }
+}
+
+/// What went in the last seconds, the last first.
+fn went() -> String {
+    let went = WENT.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = Instant::now();
+    let late: Vec<_> = went.iter().rev().take_while(|(when, ..)| now.duration_since(*when) <= LATELY).collect();
+    if late.is_empty() {
+        return format!("; none of the renderer's memory went in the last {} s", LATELY.as_secs());
+    }
+    let mut text = format!("; {} pieces of the renderer's memory went in the last {} s with {} KiB:", late.len(), LATELY.as_secs(), late.iter().map(|(_, bytes, _)| bytes >> 10).sum::<u64>());
+    for (when, bytes, what) in late.iter().take(NAMES) {
+        let _ = write!(text, " [{what}, {} KiB, {} ms before]", bytes >> 10, now.duration_since(*when).as_millis());
+    }
+    text
 }
 
 /// Who can say what lies at one of the card's addresses.
@@ -267,6 +308,7 @@ fn known(device: &ID3D12Device) -> String {
     let mut text = String::new();
     if watched() {
         text += &fault(device);
+        text += &went();
     }
     if on() {
         text += &lists_of(device);
@@ -333,15 +375,13 @@ fn lists_of(device: &ID3D12Device) -> String {
         };
         let lists = lists();
         let (mut seen, mut under_way, mut waiting) = (0, 0, 0);
+        // Of ours: the last the card finished, and the first it did not begin.
+        let (mut finished, mut next): (Option<&Sent>, Option<&Sent>) = (None, None);
         let mut node = crumbs.pHeadAutoBreadcrumbNode;
         while let Some(n) = node.as_ref() {
             node = n.pNext;
             seen += 1;
             let done = n.pLastBreadcrumbValue.as_ref().map_or(0, |&d| d as usize);
-            if done >= n.BreadcrumbCount as usize || n.pCommandHistory.is_null() {
-                continue;
-            }
-            let history = std::slice::from_raw_parts(n.pCommandHistory, n.BreadcrumbCount as usize);
             let called = |wide: PCWSTR, narrow: *const u8| match () {
                 () if !wide.is_null() => wide.to_string().unwrap_or_default(),
                 () if !narrow.is_null() => PCSTR(narrow).to_string().unwrap_or_default(),
@@ -349,11 +389,20 @@ fn lists_of(device: &ID3D12Device) -> String {
             };
             let by_name = || titled(&called(n.pCommandListDebugNameW, n.pCommandListDebugNameA)).and_then(|l| lists.get(&l));
             let names = n.pCommandList.as_ref().and_then(|l| lists.get(&(l.as_raw() as usize))).or_else(by_name);
+            if done >= n.BreadcrumbCount as usize {
+                finished = finished.into_iter().chain(names).max_by_key(|l| l.turn);
+                continue;
+            }
+            if n.pCommandHistory.is_null() {
+                continue;
+            }
+            let history = std::slice::from_raw_parts(n.pCommandHistory, n.BreadcrumbCount as usize);
             // (Which queue: 0 graphics, 2 compute, 3 copy.)
             let kind = n.pCommandQueue.as_ref().map_or(-1, |q| q.GetDesc().Type.0);
             if done == 0 {
                 // Not begun, or stopped at its very first command: the first few are told of, for the card may have stood at one of them.
                 waiting += 1;
+                next = next.into_iter().chain(names).min_by_key(|l| l.turn);
                 if waiting <= 4 {
                     let first: Vec<String> = history.iter().take(8).map(|op| op.0.to_string()).collect();
                     let whose = if names.is_some() { "of the PC renderer" } else { "that is not the PC renderer's" };
@@ -363,8 +412,8 @@ fn lists_of(device: &ID3D12Device) -> String {
             }
             under_way += 1;
             let _ = match names {
-                Some(crumbs) => {
-                    let names: Vec<String> = crumbs.iter().map(Crumb::says).collect();
+                Some(sent) => {
+                    let names: Vec<String> = sent.crumbs.iter().map(Crumb::says).collect();
                     write!(text, "; a list of the PC renderer (queue of type {kind}) stopped at command {done} of {}: {}", history.len(), at(history, &names, done))
                 }
                 None => {
@@ -378,7 +427,27 @@ fn lists_of(device: &ID3D12Device) -> String {
         }
         if under_way == 0 {
             let _ = write!(text, "; none of the {seen} lists the runtime kept was under way");
+            // (Then the card stood between two lists, or at the very beginning of one.)
+            text += &between(finished, next);
         }
+    }
+    text
+}
+
+/// What the card did last and what it was to do next, where it stood in no list.
+fn between(finished: Option<&Sent>, next: Option<&Sent>) -> String {
+    let mut text = String::new();
+    let mut tell = |what: &str, sent: &Sent, from: usize| {
+        let _ = write!(text, "; {what} (number {}, {} pieces of work):", sent.turn, sent.crumbs.len());
+        for (i, crumb) in sent.crumbs.iter().enumerate().skip(from).take(NAMES / 2) {
+            let _ = write!(text, " [{i} {}]", crumb.says());
+        }
+    };
+    if let Some(l) = finished {
+        tell("the last list of ours it finished ended with", l, l.crumbs.len().saturating_sub(NAMES / 2));
+    }
+    if let Some(l) = next {
+        tell("the first it did not begin was to do", l, 0);
     }
     text
 }
@@ -469,7 +538,7 @@ mod tests {
     #[test]
     fn a_list_used_again_after_the_loss_keeps_its_names() {
         const LIST: usize = 1;
-        let names = || lists().get(&LIST).map(|l| l.iter().map(|c| c.name.clone()).collect::<Vec<_>>());
+        let names = || lists().get(&LIST).map(|l| l.crumbs.iter().map(|c| c.name.clone()).collect::<Vec<_>>());
         let crumbs = |all: &[&str]| all.iter().map(|&n| Crumb { name: n.to_owned(), size: None }).collect::<Vec<_>>();
         keep(LIST, crumbs(&["cs=1"]));
         keep(LIST, crumbs(&["cs=2", "cs=3"]));
@@ -479,6 +548,17 @@ mod tests {
         GONE.store(false, Relaxed);
         lists().remove(&LIST);
         assert_eq!(kept.unwrap(), ["cs=2", "cs=3"]);
+    }
+
+    #[test]
+    fn a_card_that_stood_between_two_lists_says_what_was_before_and_behind() {
+        let sent = |turn, names: &[&str]| Sent { turn, crumbs: names.iter().map(|&n| Crumb { name: n.to_owned(), size: None }).collect() };
+        let many: Vec<String> = (0..NAMES).map(|n| format!("cs={n}")).collect();
+        let (before, behind) = (sent(7, &many.iter().map(String::as_str).collect::<Vec<_>>()), sent(8, &["ms=a", "cs=b"]));
+        let says = between(Some(&before), Some(&behind));
+        assert!(says.contains(&format!("[{} cs={}]", NAMES - 1, NAMES - 1)) && !says.contains("[0 cs=0]"), "{says}");
+        assert!(says.ends_with("the first it did not begin was to do (number 8, 2 pieces of work): [0 ms=a] [1 cs=b]"), "{says}");
+        assert_eq!(between(None, None), "");
     }
 
     #[test]

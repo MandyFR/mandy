@@ -408,7 +408,12 @@ fn keep_command_memory() -> bool {
 
 /// How long a host list gets before the title's calls go on in another
 /// ([`cut_long`]): [`DRAW`] a draw or a compute dispatch, [`mesh_length`] a
-/// mesh dispatch, 1 any other call. `LEONIDA_LIST_CUT`, 0 for no end. By
+/// mesh dispatch with its pipeline, [`COPY`] a copy or a clear, 1 any other
+/// call, and what the layer's own work in it came to counts as well
+/// (`crate::barriers::weight`, where the numbers come from: with 8 for a mesh
+/// dispatch and 1 for a copy or a clear a list went past its first 64 KiB, and
+/// B580s went on being lost, each time in a list of mesh dispatches).
+/// `LEONIDA_LIST_CUT`, 0 for no end. By
 /// default 256 on an Intel card on Windows that is not of the A series: with
 /// an allocator of its own (`crate::allocators`) a list then never grows past
 /// the first piece of its command memory, where the driver of an Arc B580 went
@@ -434,13 +439,16 @@ fn list_cut_for(asked: Option<&str>, card: Option<crate::arc::Card>) -> u32 {
 }
 
 /// The length of a draw or a compute dispatch ([`list_cut`]).
-const DRAW: u32 = 4;
+const DRAW: u32 = crate::barriers::weight::WORK;
+
+/// That of a copy, a clear or a resolve.
+const COPY: u32 = crate::barriers::weight::COPY;
 
 /// That of a mesh dispatch: `LEONIDA_LIST_CUT_MESH`, 8.
 fn mesh_length() -> u32 {
     static UNITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *UNITS.get_or_init(|| {
-        std::env::var("LEONIDA_LIST_CUT_MESH").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(8)
+        std::env::var("LEONIDA_LIST_CUT_MESH").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n >= DRAW).unwrap_or(16)
     })
 }
 
@@ -452,17 +460,32 @@ fn mesh_length() -> u32 {
 fn cut_long(this: This, units: impl FnOnce() -> u32) {
     let most = list_cut();
     if most != 0 && !this.is_null() {
-        cut_long_with(this, units(), most, fresh_list);
+        cut_long_with(this, units(), 0, most, fresh_list);
     }
 }
 
-fn cut_long_with(this: This, units: u32, most: u32, make_fresh: impl FnOnce() -> Option<crate::host::HostList>) {
+/// [`cut_long`] before a mesh dispatch. An Intel card's list knows by itself whether that puts a mesh pipeline on it
+/// ([`crate::barriers::Recorder::weight`]): there is to be room for one, and only one that is put there counts. Any other list
+/// counts one for each.
+fn cut_long_mesh(this: This) {
+    let most = list_cut();
+    if most != 0 && !this.is_null() {
+        // SAFETY: as in `cut_long_with`.
+        let knows = unsafe { &*this.cast::<List>() }.host.as_ref().is_some_and(|host| host.list.is_weighed());
+        let (units, room) = if knows { (DRAW, mesh_length() - DRAW) } else { (mesh_length(), 0) };
+        cut_long_with(this, units, room, most, fresh_list);
+    }
+}
+
+/// `room`: units the call may take beside its own.
+fn cut_long_with(this: This, units: u32, room: u32, most: u32, make_fresh: impl FnOnce() -> Option<crate::host::HostList>) {
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     let length = list.length.saturating_add(units);
     let Some(current) = list.host.as_ref() else { return };
-    if length < most {
+    // (The title's calls, or what they and the layer's own work came to in the list, whichever is more.)
+    if length.max(current.list.weight().saturating_add(units)).saturating_add(room) < most {
         list.length = length;
         return;
     }
@@ -1601,7 +1624,7 @@ extern "system" fn copy_buffer_region(
 ) {
     let _zone = leonida_tracy::zone_fine!("list: copy buffer region");
     let _work = crate::phasework::enter(crate::phasework::Kind::Copies);
-    cut_long(this, || 1);
+    cut_long(this, || COPY);
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
@@ -1631,7 +1654,7 @@ fn unlike(dst: This, src: This) -> bool {
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = leonida_tracy::zone_fine!("list: copy resource");
     let _work = crate::phasework::enter(crate::phasework::Kind::Copies);
-    cut_long(this, || 1);
+    cut_long(this, || COPY);
     use windows::core::Interface;
     let Some(list) = host_list(this) else {
         return;
@@ -1712,7 +1735,7 @@ extern "system" fn copy_texture_region(
 ) {
     let _zone = leonida_tracy::zone_fine!("list: copy texture region");
     let _work = crate::phasework::enter(crate::phasework::Kind::Copies);
-    cut_long(this, || 1);
+    cut_long(this, || COPY);
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
@@ -2150,7 +2173,7 @@ extern "system" fn resolve(
 ) {
     let _zone = leonida_tracy::zone_fine!("list: resolve");
     let _work = crate::phasework::enter(crate::phasework::Kind::Copies);
-    cut_long(this, || 1);
+    cut_long(this, || COPY);
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
@@ -2222,7 +2245,7 @@ extern "system" fn clear_rtv(
 ) {
     let _zone = leonida_tracy::zone_fine!("list: clear");
     let _work = crate::phasework::enter(crate::phasework::Kind::Copies);
-    cut_long(this, || 1);
+    cut_long(this, || COPY);
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
         return;
@@ -2280,7 +2303,7 @@ extern "system" fn clear_dsv(
 ) {
     let _zone = leonida_tracy::zone_fine!("list: clear");
     let _work = crate::phasework::enter(crate::phasework::Kind::Copies);
-    cut_long(this, || 1);
+    cut_long(this, || COPY);
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     // Neither depth nor stencil: a clear of nothing, which D3D12 takes as an
     // invalid call. Nothing to do.
@@ -2342,7 +2365,7 @@ extern "system" fn clear_dsv(
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     let _zone = leonida_tracy::zone_fine!("list: copy memory");
     let _work = crate::phasework::enter(crate::phasework::Kind::Copies);
-    cut_long(this, || 1);
+    cut_long(this, || COPY);
     if let Some(list) = host_list(this)
         && dst != 0
         && src != 0
@@ -2915,7 +2938,7 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
-        super::cut_long(this, super::mesh_length);
+        super::cut_long_mesh(this);
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
@@ -2936,7 +2959,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
-        super::cut_long(this, super::mesh_length);
+        super::cut_long_mesh(this);
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
@@ -2999,7 +3022,7 @@ extern "system" fn execute_indirect(
         const DISPATCH_SINGLE: u32 = 105;
         const MESH: u32 = 10;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        cut_long(this, || if kind == MESH { mesh_length() } else { DRAW });
+        if kind == MESH { cut_long_mesh(this) } else { cut_long(this, || DRAW) }
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
@@ -3732,17 +3755,17 @@ mod pix_table_tests {
         cut_with(this, wait, false, || panic!("nothing to cut"));
 
         // Ever so long, but of state alone: not cut.
-        cut_long_with(this, 40, 16, no_more);
+        cut_long_with(this, 40, 0, 16, no_more);
         assert_eq!((list.earlier.len(), list.length), (0, 40));
         list.length = 0;
 
         for _ in 0..3 {
-            cut_long_with(this, DRAW, 16, no_more);
+            cut_long_with(this, DRAW, 0, 16, no_more);
             work(list.host.as_ref().unwrap());
         }
         assert_eq!((list.earlier.len(), list.length), (0, 12));
         let (part, _log1) = mock_host_list();
-        cut_long_with(this, DRAW, 16, || Some(part));
+        cut_long_with(this, DRAW, 0, 16, || Some(part));
         assert_eq!((list.earlier.len(), list.length), (1, DRAW), "the draw that went past goes to the new one");
         assert_eq!((list.earlier[0].waits.len(), list.gate.len()), (1, 0), "the wait stays before what follows it");
         assert!(list.host.as_ref().unwrap().untouched());
@@ -3754,7 +3777,7 @@ mod pix_table_tests {
         assert_eq!((list.earlier.len(), list.length), (2, 0));
         // Without another list it stays whole, however long.
         work(list.host.as_ref().unwrap());
-        cut_long_with(this, 99, 16, || None);
+        cut_long_with(this, 99, 0, 16, || None);
         assert_eq!(list.earlier.len(), 2);
     }
 

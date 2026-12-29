@@ -123,7 +123,7 @@ pub(super) fn work(textures: &Textures, folder: &Path, budget: &dyn Fn() -> Opti
     let ahead = &textures.ahead;
     ahead.notes.store(true, Relaxed);
     std::thread::sleep(FIRST);
-    make(textures, &std::fs::read(&path).map(|b| read(&b)).unwrap_or_default(), budget);
+    make(textures, &std::fs::read(&path).map(|b| read(&b)).unwrap_or_default(), budget, &super::frames::world_drawn);
     while !super::frames::world_drawn() {
         std::thread::sleep(TURN);
     }
@@ -150,12 +150,13 @@ pub(super) fn work(textures: &Textures, folder: &Path, budget: &dyn Fn() -> Opti
     }
 }
 
-fn make(textures: &Textures, shapes: &[Shape], budget: &dyn Fn() -> Option<(u64, u64)>) {
+/// `there`: whether the world is.
+fn make(textures: &Textures, shapes: &[Shape], budget: &dyn Fn() -> Option<(u64, u64)>, there: &dyn Fn() -> bool) {
     let began = Instant::now();
     let (mut count, mut bytes) = (0, 0);
     for &shape in shapes {
         // (It is there already: the game was faster.)
-        if super::frames::world_drawn() || bytes >= BYTES || !room(budget, LEFT) {
+        if there() || bytes >= BYTES || !room(budget, LEFT) {
             break;
         }
         // (One the card does not take is told of when the engine wants it.)
@@ -193,14 +194,16 @@ mod tests {
     fn a_texture_made_ahead_is_taken_once() {
         let Some(gpu) = Gpu::get() else { return };
         let all = Textures::new(&gpu.device).expect("textures");
-        make(&all, &[shape(64), shape(64), shape(128)], &|| None);
+        make(&all, &[shape(64), shape(64), shape(128)], &|| None, &|| false);
         assert!(all.ahead.take(&shape(32)).is_none());
         let (a, b) = (all.ahead.take(&shape(64)).expect("one"), all.ahead.take(&shape(64)).expect("two"));
         assert!(a.id != b.id && a.fits(&shape(64)) && all.ahead.take(&shape(64)).is_none());
         let rest = all.ahead.rest();
         assert!(rest.len() == 1 && rest[0].fits(&shape(128)) && all.ahead.take(&shape(128)).is_none());
         // Where Windows has no room for us nothing is made ahead.
-        make(&all, &[shape(64)], &|| Some((LEFT, 1)));
+        make(&all, &[shape(64)], &|| Some((LEFT, 1)), &|| false);
+        // Nor once the world is there.
+        make(&all, &[shape(64)], &|| None, &|| true);
         assert!(all.ahead.take(&shape(64)).is_none());
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }

@@ -110,7 +110,7 @@ pub(crate) mod twins;
 mod shared;
 mod zeros;
 pub(crate) use zeros::{pictures, typeless};
-pub(crate) use recorder::{ComputePass, Recorder, Stamped};
+pub(crate) use recorder::{ComputePass, Recorder, Stamped, weight};
 use recorder::plain;
 
 // D3D12_BARRIER_SYNC bits.

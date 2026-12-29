@@ -807,9 +807,14 @@ pub(crate) struct Recorder {
 }
 
 /// How long a list gets before what comes goes on in the next one, which runs right behind it: a draw or a dispatch counts [`DRAW`], a mesh draw
-/// [`mesh_length`], a barrier and whatever else the engine asks for one. `0`: as long as the engine's own. That is so on every card but Intel's, and on
+/// that puts its pipeline in place [`mesh_length`], a copy or a clear [`COPY`], a ray structure's build [`BUILD`], a barrier and whatever else the
+/// engine asks for one. `0`: as long as the engine's own. That is so on every card but Intel's, and on
 /// the first kind of those, which ran without and loses time by it. The driver of an Arc B580 went wrong behind the first 64 KiB of a list's memory;
-/// each of our lists has memory of its own ([`super::submit`]), so one of this length stays within. (`LEONIDA_LIST_CUT` and `LEONIDA_LIST_CUT_MESH`, the
+/// each of our lists has memory of its own ([`super::submit`]), so one of this length stays within: a unit stands for 256 bytes, and Intel's driver
+/// was asked how much of each kind of work goes into the first 64 KiB (`mesh_rest.rs`, a measurement on the graphics of a Core Ultra 100). Of a mesh
+/// draw with the plain pipeline behind it 76, of dispatches 264 and more, of copies and clears 40 to 44, of builds 148, and of a clear with a mesh
+/// draw behind it 17, for what follows a copy or a clear says everything anew. (With 8 for a mesh draw and one for a copy 28 of those pairs went into
+/// a list, or 256 copies, and B580s went on being lost in lists of mesh draws.) (`LEONIDA_LIST_CUT` and `LEONIDA_LIST_CUT_MESH`, the
 /// classic renderer's switches.)
 fn list_cut() -> u32 {
     static ASKED: OnceLock<Option<u32>> = OnceLock::new();
@@ -822,10 +827,14 @@ fn list_cut_for(asked: Option<u32>, card: Option<Intel>) -> u32 {
 }
 
 const DRAW: u32 = 4;
+/// A copy, a clear, and what the work behind it says anew.
+pub(super) const COPY: u32 = 10;
+/// A ray structure that is built, brought up to date or made smaller.
+pub(super) const BUILD: u32 = 4;
 
 fn mesh_length() -> u32 {
     static UNITS: OnceLock<u32> = OnceLock::new();
-    *UNITS.get_or_init(|| std::env::var("LEONIDA_LIST_CUT_MESH").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(8))
+    *UNITS.get_or_init(|| std::env::var("LEONIDA_LIST_CUT_MESH").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > DRAW).unwrap_or(16))
 }
 
 /// `LEONIDA_NATIVE_RENDER_LIST_COUNTED=1`: whoever records into a list counts that it has it, as before ([`Borrowed`]).
@@ -1087,7 +1096,28 @@ impl Recorder {
     /// Whether the open list ends before what comes next ([`list_cut`]): not with a query open, which ends in the list it began in, and not while the
     /// engine has no list the next one could run in front of.
     fn is_long(&self) -> bool {
-        self.cut != 0 && self.units + self.tracker.counts.emitted as u32 + mesh_length() > self.cut && self.worked && !self.loose && self.asking.is_empty()
+        let c = &self.tracker.counts;
+        self.cut != 0 && self.units + c.emitted as u32 + COPY * c.handed as u32 + mesh_length() > self.cut && self.worked && !self.loose && self.asking.is_empty()
+    }
+
+    /// The open list got work of so many units, and more of the same is to come: that goes on in the next list where this one is long enough.
+    /// `Ok(true)`: `list` is another one now, in which nothing is set. An error: there is none to be had, and nothing more may be recorded.
+    ///
+    /// # Safety
+    /// See [`Self::begin`].
+    pub(super) unsafe fn grows(&mut self, list: &mut Borrowed, units: u32) -> Result<bool, String> {
+        self.units += units;
+        self.worked = true;
+        if !self.is_long() {
+            return Ok(false);
+        }
+        // SAFETY: the caller's.
+        if !unsafe { self.begin() } {
+            return Err("no list for the rest of long work".to_owned());
+        }
+        *list = self.list();
+        self.tracker.emit(list);
+        Ok(true)
     }
 
     /// The engine does something with its own list that ours need not end for; `closes`: it begins another one in the same segment. (The lists of a
@@ -1385,7 +1415,9 @@ impl Recorder {
                 self.tell_of_writes(Pipe::Graphics, made, &format!("{work:?}"));
             }
             self.worked = true;
-            self.units += if matches!(work, Work::Groups { .. } | Work::Indirect { kind: 3, .. }) { mesh_length() } else { DRAW } - 1;
+            // (A mesh pipeline that is put in place behind the barriers has counted there.)
+            let whole = matches!(work, Work::Groups { .. } | Work::Indirect { kind: 3, .. }) && !self.sets_later(made);
+            self.units += if whole { mesh_length() } else { DRAW } - 1;
             self.tally.draws += 1;
             if rr::makes() {
                 self.tell_of_rays(Pipe::Graphics);

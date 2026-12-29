@@ -66,7 +66,212 @@ impl Recorder {
             && self.state != state.as_raw() as usize
         {
             (self.state, self.mesh) = (state.as_raw() as usize, true);
+            self.units += mesh_length() - DRAW;
             made.set(list);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Graphics::Dxgi::*;
+
+    use super::super::super::pipelines::tests::compiled;
+    use super::super::super::testgpu::Gpu;
+    use super::*;
+
+    const MESH: &str = "cbuffer W : register(b0) { uint4 w; }; struct V { float4 at : SV_Position; };
+        [RootSignature(\"RootConstants(num32BitConstants=4, b0), CBV(b1), CBV(b2), CBV(b3), CBV(b4), CBV(b5), CBV(b6), CBV(b7), CBV(b8)\")]
+        [outputtopology(\"triangle\")] [numthreads(1, 1, 1)] void main(out vertices V v[3], out indices uint3 t[1]) {
+            SetMeshOutputCounts(3, 1); t[0] = uint3(0, 1, 2);
+            for (uint n = 0; n < 3; ++n) v[n].at = float4(n == 2 ? 3 : -1, n == 1 ? -3 : 1, asfloat(w.y), 1); }";
+    const COLOUR: &str = "cbuffer C : register(b5) { float4 c; }; float4 main() : SV_Target { return c; }";
+    const COMPUTE: &str = "RWByteAddressBuffer o : register(u0); cbuffer W : register(b0) { uint4 w; };
+        [RootSignature(\"RootConstants(num32BitConstants=4, b0), UAV(u0)\")] [numthreads(1, 1, 1)] void main() { o.Store(w.x, w.y); }";
+
+    /// A mesh pipeline; two that differ by how they cull.
+    fn mesh_pipeline(gpu: &Gpu, [code, colour]: [&[u8]; 2], root: &ID3D12RootSignature, cull: D3D12_CULL_MODE) -> ID3D12PipelineState {
+        #[repr(C, align(8))]
+        struct Part<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
+        #[repr(C)]
+        struct All {
+            root: Part<*mut std::ffi::c_void>,
+            mesh: Part<D3D12_SHADER_BYTECODE>,
+            pixel: Part<D3D12_SHADER_BYTECODE>,
+            targets: Part<D3D12_RT_FORMAT_ARRAY>,
+            raster: Part<D3D12_RASTERIZER_DESC>,
+            depth: Part<D3D12_DEPTH_STENCIL_DESC>,
+            topology: Part<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+        }
+        let mut all = All {
+            root: Part(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+            mesh: Part(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() }),
+            pixel: Part(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE { pShaderBytecode: colour.as_ptr().cast(), BytecodeLength: colour.len() }),
+            targets: Part(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 4, RTFormats: [28, 28, 28, 28, 0, 0, 0, 0].map(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) }),
+            raster: Part(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: cull, DepthClipEnable: true.into(), ..Default::default() }),
+            depth: Part(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, D3D12_DEPTH_STENCIL_DESC::default()),
+            topology: Part(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE),
+        };
+        let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: size_of::<All>(), pPipelineStateSubobjectStream: (&raw mut all).cast() };
+        // SAFETY: a description that is whole while this is asked.
+        unsafe { gpu.device.cast::<ID3D12Device2>().unwrap().CreatePipelineState(&desc) }.unwrap()
+    }
+
+    /// What this process has of the card's memory and of what the card uses beside it.
+    fn memory(gpu: &Gpu) -> u64 {
+        // SAFETY: plain questions, each with room for its answer.
+        unsafe {
+            let adapter: IDXGIAdapter3 = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap().EnumAdapterByLuid(gpu.device.GetAdapterLuid()).unwrap();
+            let of = |kind| {
+                let mut said = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                adapter.QueryVideoMemoryInfo(0, kind, &mut said).unwrap();
+                said.CurrentUsage
+            };
+            of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL) + of(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)
+        }
+    }
+
+    /// After how much work of each kind a list goes past the first piece of its memory: nothing is run, the lists are only recorded.
+    /// (`LEONIDA_NATIVE_TEST_CARD=intel`.)
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_much_work_the_first_piece_of_a_lists_memory_holds() {
+        const LISTS: usize = 16;
+        const MOST: u32 = 4096;
+        let Some(gpu) = Gpu::get() else { return };
+        let (Some(mesh), Some(colour), Some(compute)) = (compiled("ms_6_5", MESH), compiled("ps_6_0", COLOUR), compiled("cs_6_0", COMPUTE)) else { return };
+        // SAFETY: plain creations, and lists that are recorded and never run.
+        unsafe {
+            let root: ID3D12RootSignature = gpu.device.CreateRootSignature(0, &mesh).unwrap();
+            let own: ID3D12RootSignature = gpu.device.CreateRootSignature(0, &compute).unwrap();
+            let [a, b] = [D3D12_CULL_MODE_NONE, D3D12_CULL_MODE_BACK].map(|cull| mesh_pipeline(&gpu, [&mesh, &colour], &root, cull));
+            let plain = super::super::super::screen::draws_nothing(&gpu.device).unwrap();
+            let work: ID3D12PipelineState = gpu
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&own),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: compute.as_ptr().cast(), BytecodeLength: compute.len() },
+                    ..Default::default()
+                })
+                .unwrap();
+            let to = super::super::super::testgpu::committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 1 << 16, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            let wait = |l: &ID3D12GraphicsCommandList7| {
+                let all = D3D12_GLOBAL_BARRIER { SyncBefore: D3D12_BARRIER_SYNC_ALL, SyncAfter: D3D12_BARRIER_SYNC_ALL, AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS };
+                l.Barrier(&[D3D12_BARRIER_GROUP { Type: D3D12_BARRIER_TYPE_GLOBAL, NumBarriers: 1, Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &raw const all } }]);
+            };
+            let word = |l: &ID3D12GraphicsCommandList7, n: u32| l.SetGraphicsRoot32BitConstants(0, 4, [n, n, n, n].as_ptr().cast(), 0);
+            let full = |l: &ID3D12GraphicsCommandList7, n: u32| {
+                word(l, n);
+                (1..9).for_each(|c| l.SetGraphicsRootConstantBufferView(c, to.GetGPUVirtualAddress() + u64::from((n + c) % 256) * 256));
+            };
+            type Kind<'a> = (&'a str, &'a dyn Fn(&ID3D12GraphicsCommandList7, u32));
+            let copies = |l: &ID3D12GraphicsCommandList7, n: u32| l.CopyBufferRegion(&to, u64::from(n % 64) * 256, &to, 32 << 10, 256);
+            use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+            let picture = |format, flags| {
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 256, Height: 256, DepthOrArraySize: 1, MipLevels: 1, Format: format, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: flags, ..Default::default() };
+                let mut made: Option<ID3D12Resource> = None;
+                gpu.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made).unwrap();
+                made.unwrap()
+            };
+            let [one, two] = [(); 2].map(|()| picture(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET));
+            let depth = picture(DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+            let heap = |kind| -> ID3D12DescriptorHeap { gpu.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: 1, ..Default::default() }).unwrap() };
+            let (colours, depths) = (heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV), heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV));
+            let (colours_at, depth_at) = (colours.GetCPUDescriptorHandleForHeapStart(), depths.GetCPUDescriptorHandleForHeapStart());
+            gpu.device.CreateRenderTargetView(&one, None, colours_at);
+            gpu.device.CreateDepthStencilView(&depth, None, depth_at);
+            let whole = |of: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(of), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+            let (from, into) = (whole(&one), whole(&two));
+            let rows = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&to),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: 64, Height: 64, Depth: 1, RowPitch: 256 } } },
+            };
+            // (A triangle's structure, and one brought up to date. Never run: the addresses need only be some.)
+            let build = |l: &ID3D12GraphicsCommandList7, update: bool| {
+                let at = to.GetGPUVirtualAddress();
+                let of = D3D12_RAYTRACING_GEOMETRY_DESC {
+                    Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                    Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+                    Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                        Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                            VertexFormat: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32_FLOAT,
+                            VertexCount: 3,
+                            VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: at, StrideInBytes: 12 },
+                            ..Default::default()
+                        },
+                    },
+                };
+                let how = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
+                let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                    DestAccelerationStructureData: at + (16 << 10),
+                    Inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+                        Flags: if update { how | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE } else { how },
+                        NumDescs: 1,
+                        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &raw const of },
+                    },
+                    SourceAccelerationStructureData: if update { at + (16 << 10) } else { 0 },
+                    ScratchAccelerationStructureData: at + (32 << 10),
+                };
+                l.BuildRaytracingAccelerationStructure(&desc, None);
+            };
+            let kinds: [Kind; 19] = [
+                ("clears of a colour", &|l, n| l.ClearRenderTargetView(colours_at, &[n as f32, 0.0, 0.0, 1.0], None)),
+                ("clears of a depth", &|l, n| l.ClearDepthStencilView(depth_at, D3D12_CLEAR_FLAG_DEPTH, (n % 2) as f32, 0, None)),
+                ("copies of textures", &|l, _| l.CopyTextureRegion(&into, 0, 0, 0, &from, None)),
+                ("rows into a texture", &|l, _| l.CopyTextureRegion(&into, 0, 0, 0, &rows, None)),
+                ("a copy and a dispatch in turn", &|l, n| { copies(l, n); l.SetComputeRoot32BitConstants(0, 4, [n; 4].as_ptr().cast(), 0); l.Dispatch(1, 1, 1) }),
+                ("a clear and a mesh draw in turn", &|l, n| { l.ClearRenderTargetView(colours_at, &[n as f32, 0.0, 0.0, 1.0], None); l.SetPipelineState(&a); full(l, n); l.DispatchMesh(1, 1, 1); l.SetPipelineState(&plain) }),
+                ("targets and a mesh draw in turn", &|l, n| { l.OMSetRenderTargets(1, Some(&colours_at), false, [None, Some(&raw const depth_at)][n as usize & 1]); l.SetPipelineState(&a); full(l, n); l.DispatchMesh(1, 1, 1); l.SetPipelineState(&plain) }),
+                ("copies", &|l, n| copies(l, n)),
+                ("structures built", &|l, _| build(l, false)),
+                ("structures brought up to date", &|l, _| build(l, true)),
+                ("mesh draws of one pipeline", &|l, n| { word(l, n); l.DispatchMesh(1, 1, 1) }),
+                ("mesh draws of two pipelines in turn", &|l, n| { l.SetPipelineState([&a, &b][n as usize & 1]); word(l, n); l.DispatchMesh(1, 1, 1) }),
+                ("mesh draws of two pipelines in turn, constants too", &|l, n| { l.SetPipelineState([&a, &b][n as usize & 1]); full(l, n); l.DispatchMesh(1, 1, 1) }),
+                ("the same, each with the plain one behind it", &|l, n| { l.SetPipelineState([&a, &b][n as usize & 1]); full(l, n); l.DispatchMesh(1, 1, 1); l.SetPipelineState(&plain) }),
+                ("one pipeline, constants too, each with the plain one behind it", &|l, n| { l.SetPipelineState(&a); full(l, n); l.DispatchMesh(1, 1, 1); l.SetPipelineState(&plain) }),
+                ("the same with a wait too", &|l, n| { l.SetPipelineState([&a, &b][n as usize & 1]); full(l, n); l.DispatchMesh(1, 1, 1); l.SetPipelineState(&plain); wait(l) }),
+                ("dispatches", &|l, n| { l.SetComputeRoot32BitConstants(0, 4, [n; 4].as_ptr().cast(), 0); l.Dispatch(1, 1, 1) }),
+                ("dispatches with waits", &|l, n| { l.SetComputeRoot32BitConstants(0, 4, [n; 4].as_ptr().cast(), 0); l.Dispatch(1, 1, 1); wait(l) }),
+                ("waits", &|l, _| wait(l)),
+            ];
+            // (All stay: what is let go would be used again, and seem to cost nothing.)
+            let mut all = Vec::new();
+            let mut takes = |name: &str, f: &dyn Fn(&ID3D12GraphicsCommandList7, u32), times: u32| {
+                let before = memory(&gpu);
+                for _ in 0..LISTS {
+                    let allocator: ID3D12CommandAllocator = gpu.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                    let l: ID3D12GraphicsCommandList = gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+                    let l: ID3D12GraphicsCommandList7 = l.cast().unwrap();
+                    l.SetGraphicsRootSignature(&root);
+                    l.SetComputeRootSignature(&own);
+                    l.SetComputeRootUnorderedAccessView(1, to.GetGPUVirtualAddress());
+                    l.RSSetViewports(&[D3D12_VIEWPORT { Width: 64.0, Height: 64.0, MaxDepth: 1.0, ..Default::default() }]);
+                    l.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: 64, bottom: 64 }]);
+                    l.SetPipelineState(if name.contains("dispatch") || name == "waits" { &work } else { &a });
+                    (0..times).for_each(|n| f(&l, n));
+                    l.Close().unwrap();
+                    all.push((allocator, l));
+                }
+                memory(&gpu).saturating_sub(before) >> 10
+            };
+            for (name, f) in kinds {
+                let (least, most) = (takes(name, f, 1), takes(name, f, MOST));
+                if most <= least + 32 * LISTS as u64 {
+                    println!("  {name}: {MOST} fit ({} KiB a list)", least / LISTS as u64);
+                    continue;
+                }
+                let (mut fits, mut not) = (1, MOST);
+                while not - fits > fits / 32 + 1 {
+                    let half = (fits + not) / 2;
+                    if takes(name, f, half) <= least + 32 * LISTS as u64 { fits = half } else { not = half }
+                }
+                println!("  {name}: {fits} fit, then it grows ({} KiB a list, {} with {MOST}); {} bytes each if the piece has 64 KiB", least / LISTS as u64, most / LISTS as u64, 65536 / fits);
+            }
         }
     }
 }
