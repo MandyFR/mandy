@@ -36,6 +36,8 @@ version was that version's default and is read as auto.
 
 - **Loaded where frame generation is on at the start.** The swap chain has to be Streamline's before frame generation
   is turned on. Turned on later in the menu, DLSS goes through the own path until the next start, and the menu says so.
+  An RTX 20 or 30 with MFG Unlocker has no own path for DLSS's pictures: turned on later in the menu, it waits for DLSS at
+  the next start instead of using FSR in its place, and the menu says so.
   `LEONIDA_SL_PRELOAD=1` loads it at every start, DLSS-G off until it is asked for: off by default, since the start is
   then some four seconds longer (an RTX 4070 Laptop) and every present goes through its proxy for nothing. With another
   generator chosen at the start (FSR, MVFG, DittoSR, XeFG) nothing of it is loaded. Only the game's process loads it,
