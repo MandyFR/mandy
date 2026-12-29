@@ -5129,6 +5129,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             let _work = crate::phasework::enter(crate::phasework::Kind::CardBuild);
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            l.list.weighs(crate::barriers::weight::BUILD);
             once(&BUILT);
         }
         match &batch {

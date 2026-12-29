@@ -127,6 +127,9 @@ fn a_run_of_mesh_dispatches_has_one_bind() {
         r.Dispatch(1, 1, 1);
         r.DispatchMesh(1, 1, 1);
     }
+    // (Five pieces of work, and the mesh pipeline put on the list twice.)
+    use crate::barriers::weight;
+    assert_eq!(r.weight(), 5 * weight::WORK + 2 * weight::MESH_PIPELINE);
     closed(&r);
     let names: Vec<String> = mock.taken().iter().map(|c| read(c).0).filter(|n| !n.starts_with("SetGraphics")).collect();
     let (bind, mesh_work) = ("SetPipelineState", "DispatchMesh");
@@ -360,4 +363,34 @@ fn cards_run_mesh_dispatches_with_the_plain_pipeline_between_them() {
         ran.push(name);
     }
     assert!(!ran.is_empty(), "no card with mesh shaders and enhanced barriers");
+}
+
+/// What a list took of its memory: each command by its kind, from the list's opening on, and nothing where none is cut.
+#[test]
+fn a_list_knows_its_weight_on_an_intel_card() {
+    use crate::barriers::weight;
+    let (objects, buffers, mock) = (Objects::new(), Objects::new(), MockList::new());
+    let to: ID3D12Resource = buffers.get(0);
+    for noted in [false, true] {
+        for rests in [false, true] {
+            let mut r = mock.recorder(noted);
+            r.rest = rests.then(|| objects.get(0));
+            // SAFETY: the mock's.
+            unsafe {
+                r.CopyBufferRegion(&to, 0, &to, 256, 256);
+                r.CopyResource(&to, &to);
+                r.DrawInstanced(3, 1, 0, 0);
+                r.SetGraphicsRoot32BitConstants(0, 1, (&raw const noted).cast(), 0);
+            }
+            r.weighs(weight::BUILD);
+            let all = 2 * weight::COPY + weight::WORK + weight::BUILD;
+            assert_eq!(r.weight(), if rests { all } else { 0 }, "noted {noted}");
+            closed(&r);
+            r.opened();
+            assert_eq!(r.weight(), 0);
+            closed(&r);
+            r.forget();
+        }
+    }
+    drop(mock.taken());
 }
