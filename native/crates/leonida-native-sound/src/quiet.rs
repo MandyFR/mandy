@@ -188,7 +188,7 @@ mod tests {
 
     #[test]
     fn what_is_quiet_stands_in_a_file_until_nothing_is() {
-        let note = std::env::temp_dir().join(format!("darner-quiet-{}.txt", std::process::id()));
+        let note = std::env::temp_dir().join(format!("mandy-quiet-{}.txt", std::process::id()));
         let quiet = set(&["{0.0.0.00000000}.{one}", "{0.0.0.00000000}.{two}"]);
         assert!(write(&quiet, Some(&note)));
         assert_eq!(read(&std::fs::read_to_string(&note).unwrap()), quiet);
@@ -208,7 +208,7 @@ mod tests {
             let output = all.GetDefaultAudioEndpoint(eRender, eConsole).unwrap();
             let client: IAudioClient = output.Activate(CLSCTX_ALL, None).unwrap();
             client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, client.GetMixFormat().unwrap(), None).unwrap();
-            let note = std::env::temp_dir().join(format!("darner-quiet-live-{}.txt", std::process::id()));
+            let note = std::env::temp_dir().join(format!("mandy-quiet-live-{}.txt", std::process::id()));
             let silent = || ours().unwrap().iter().map(|one| one.silent).collect::<Vec<_>>();
             assert_eq!(silent(), [false]);
             let mut quiet = BTreeSet::new();
