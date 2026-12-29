@@ -563,7 +563,11 @@ Snapshots exist only for evicted textures; while a texture lies in VRAM there is
 is not renewed by restoring the texture into VRAM; evicting the same texture again within that time keeps and renews it. Admission only snapshots
 when the card is really short of memory (`room - used < 3/4` of the reserve) or the texture has a live snapshot to renew, so an 11–16 GB card that
 fits its working set does not copy cold evictions caused only by the reserve. Captures in flight hold their source VRAM until the copy fence and are
-bounded in bytes; failed copies never publish a texture or enter the cache. `LEONIDA_NATIVE_HOST_CACHE` is `auto`
+bounded in bytes; failed copies never publish a texture or enter the cache. Snapshots lie in blocks of 4 MiB, the oldest one with room first; one of more than
+2 MiB takes an empty block that is long enough, or gets one of its own size. A block goes back when nothing is in it any more, some 16 MiB of them every 25 ms, so
+one small snapshot that is wanted again and again keeps 4 MiB (16 until 12-29: what outlived a rush held several times its own bytes). When the limit falls far
+below what lies there, that goes at the same pace: until then a new snapshot is only made where an empty block has room for it, and no old one is dropped for it.
+`LEONIDA_NATIVE_HOST_CACHE` is `auto`
 (default, a quarter of the PC's memory at the most, from free RAM and commit headroom up to 16 GiB), `0` for none, or a size in MiB; the log has a line of it.
 
 Memory comes in heaps of 64 MiB, dealt out in steps of 64 KiB; textures whose finest level has at most 64 KiB come from heaps of 4 MiB in steps of 4 KiB. The
