@@ -1368,6 +1368,10 @@ may make the same one at once; the first in stays), and each of the engine's sha
   The word `rays` among the hashes keeps all that rays can hit: each list of instances (`-top-<address>.bin`, 64 bytes an instance), every
   structure's line (`-structures.txt`), what became of each since the start (`-past.txt`), the corners of every triangle (`-corners.bin`) and
   where each structure's are (`-places.bin`).
+* `LEONIDA_NATIVE_CARD_MARKS=0`: the card does not note how far it is. It does unless told not to, on every card and from the first start: a number
+  as it begins each of our lists, one once all of the list is done, and one as each program or piece of our own work is begun (`stood.rs`), in memory
+  of the process that stays when the device goes. When the card is lost, the failure line says how many lists it had finished, which it had begun and
+  not finished, the program it went on with last there, those before it, and which of them were in use for the first time.
 * `LEONIDA_NATIVE_D3D12_DRED=1` (by itself in the one start after a lost card, where a frame takes the card about a fifth longer, without the slow look at ray lists, not under Wine, where the record stays empty and each draw takes four times as long; `0`: never): when the card is lost, the host's failure line says which command of which of our lists it was at, by name (an indirect one with the size the card read for it), what other list (the window's, Streamline's) it stopped in, and where it stood in none the end of the last list it finished and the beginning of the first it did not; and which textures' memory went in the 8 s before (`crash.rs`:
   a marker in front of every draw, dispatch and build), and the address it could not read, if it kept one, with what lies there and what went
   lately. (Windows' system log has the driver's own record beside it, source `nvlddmkm`: the same `ESR` address in two losses is the same
