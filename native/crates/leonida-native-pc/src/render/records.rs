@@ -259,6 +259,13 @@ pub(crate) fn origin(w: &Words) -> Option<u32> {
     (w[0] == TAG && at != NOWHERE).then_some(at)
 }
 
+/// All a record says but where it was written first: views made for draws from records with the same are the same.
+#[inline]
+pub(crate) fn without_origin(w: &Words) -> [u64; 4] {
+    let two = |a: u32, b: u32| u64::from(a) | u64::from(b) << 32;
+    [two(w[0], w[1] & 0xfff), two(w[2], w[3]), two(w[4], w[5]), two(w[6], w[7])]
+}
+
 /// The address and size of `w`'s constants, if it is of constants.
 #[inline]
 pub(crate) fn constants_of(w: &Words) -> Option<(u64, u32)> {
@@ -355,6 +362,13 @@ mod tests {
                     if unordered { Says::Unordered { resource: object, desc } } else { Says::Shader { resource: object, desc } };
                 assert_eq!(says, Some(expected));
                 assert_eq!(super::origin(&w), (origin != NOWHERE).then_some(origin));
+                // (Where it was written first is all that is left out.)
+                assert_eq!(without_origin(&w), without_origin(&of_object(unordered, object, desc.as_ref(), 7).expect("room")));
+                for i in 0..8 {
+                    let mut other = w;
+                    other[i] ^= 1;
+                    assert_ne!(without_origin(&w), without_origin(&other), "word {i}");
+                }
                 assert_eq!(constants_of(&w), None);
             }
             // The same of memory: a texture's description comes back whole.

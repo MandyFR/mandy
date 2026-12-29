@@ -1272,6 +1272,112 @@ fn a_run_is_known_by_the_tables_it_reads() {
     d.quiet();
 }
 
+/// A view that draws bring themselves is made once a frame, for whichever table wants it, and anew as soon as it could show something else.
+#[test]
+fn a_view_draws_bring_themselves_is_made_once_a_frame() {
+    use super::super::records::{NOWHERE, Shapes, of_object, placed};
+    const FAR: u64 = 0x7_0000_0000;
+    let Some(mut d) = Desk::new("views once", &[], &[]) else { return };
+    crate::system::pieces::open_with(&d.gpu.device).expect("pieces of memory");
+    let piece = crate::system::pieces::new(1 << 20, 0).expect("a piece of memory") as u64;
+    d.r.space.show(piece, 4096, Wants::Perhaps).expect("shown");
+    // A view of numbers in memory without an object, from a record that was written to no place first, or to one.
+    let view = |d: &mut Desk, address: u64, count: u32, unordered: bool, origin: u32| {
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[2], desc[6]) = (2, 1, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, count);
+        if unordered {
+            (desc[2], desc[4], desc[6]) = (0, count, 0);
+        }
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        d.m.of(placed(&Shapes::new(0), unordered, &resource, &desc, origin).expect("a record of the view")) as u64
+    };
+    let table = |records: &[u64]| Table { run: NONE, cells: records.iter().map(|&record| Cell { record, known: false, ..EMPTY }).collect(), stamp: 1, ..Default::default() };
+    // SAFETY: records of this test's, on the context's thread (as everywhere below).
+    let slot = |d: &mut Desk, i: usize, entry: u32| unsafe { d.rec.slot_of(0, i, entry) };
+    let (one, again, from_a_place) = (view(&mut d, piece, 16, false, NOWHERE), view(&mut d, piece, 16, false, NOWHERE), view(&mut d, piece, 16, false, 42));
+    // SAFETY: the context's thread.
+    assert!(unsafe { d.rec.begin() });
+    (d.rec.once, d.rec.apart) = (true, true);
+    d.rec.tables[0][0] = table(&[one, again, one, one, one]);
+    d.rec.tables[0][1] = table(&[from_a_place, one]);
+    let first = slot(&mut d, 0, 0);
+    let used = d.rec.ring.1;
+    assert_eq!([(0, 0), (0, 1), (1, 0)].map(|(i, e)| slot(&mut d, i, e)), [first; 3]);
+    assert_eq!((d.rec.ring.1, d.rec.tally.own_views, d.rec.tally.own_again), (used, 1, 2));
+    // What the cells say is what the first one's says.
+    let cells = [&d.rec.tables[0][0].cells[0], &d.rec.tables[0][0].cells[1], &d.rec.tables[0][1].cells[0]].map(|c| (c.slot, c.short, c.va, c.known));
+    assert_eq!(cells, [(first, 0, d.r.space.va(piece), true); 3]);
+    // Both tables have it copied into a run: it is written once where runs are copied from, for one that comes later too.
+    // SAFETY: as above.
+    let copied = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, e)| unsafe { d.rec.slot_to_copy(0, i, e) });
+    assert_eq!((copied, d.rec.tally.own_copied), ([first; 4], 1));
+    // Another view of the same bytes is another.
+    let others = [view(&mut d, piece, 8, false, NOWHERE), view(&mut d, piece + 16, 16, false, NOWHERE), view(&mut d, piece, 16, true, NOWHERE)];
+    d.rec.tables[0][1] = table(&others);
+    let mut all: Vec<u32> = (0..3).map(|e| slot(&mut d, 1, e)).chain([first]).collect();
+    all.sort_unstable();
+    all.dedup();
+    assert_eq!(all.len(), 4);
+    // In the middle of the list the bytes become the card's own memory: nobody is given the view of the title's any more.
+    let before = d.r.views.va(first);
+    assert_eq!(d.r.space.hold(piece, 4096), Ok(true));
+    let second = slot(&mut d, 0, 2);
+    assert!(second != first && d.r.views.va(first) == before && d.r.views.va(second) == d.r.space.va(piece) && d.r.space.va(piece) != before);
+    assert_eq!(slot(&mut d, 0, 3), second);
+    // Memory goes somewhere, and so does a texture from under the views.
+    d.r.space.hold(FAR, 64).expect("memory");
+    d.r.space.let_go(FAR, 64);
+    (0..12).for_each(|_| d.r.space.frame());
+    let third = slot(&mut d, 0, 4);
+    assert_ne!(third, second);
+    d.r.views.twins_changed(0x7000);
+    d.rec.tables[0][1] = table(&[one]);
+    let fourth = slot(&mut d, 1, 0);
+    assert!(fourth != third && fourth != second);
+    // Constants by where they lie and how many slots of 256 bytes they take.
+    let va = d.r.space.va(HIGH);
+    let constants = [(va, 100), (va, 256), (va, 512), (va + 256, 100)].map(|(va, size)| d.rec.slot_of_constants(va, size));
+    assert!(constants[0] == constants[1] && constants[1] != constants[2] && constants[0] != constants[3] && constants[2] != constants[3]);
+    // The next frame's are its own.
+    next_frame(&mut d);
+    assert!(d.rec.own.is_empty() && d.rec.own_constants.is_empty() && d.rec.decoded.is_empty());
+    d.rec.tables[0][0] = table(&[one, one]);
+    let fifth = slot(&mut d, 0, 0);
+    assert!(![first, second, third, fourth].contains(&fifth) && slot(&mut d, 0, 1) == fifth && !constants.contains(&d.rec.slot_of_constants(va, 100)));
+    // A texture nothing was done with yet shows nothing, and itself as soon as something is; a record that says nothing is asked each time as well.
+    let (_, object, shape) = d.texture(28, TARGET, 1, false, 0x8_1000_0000);
+    let unborn = d.m.of(of_object(false, Name::of(object), None, NOWHERE).expect("a record of the view")) as u64;
+    let nothing = d.m.of([0u32; 8]) as u64;
+    d.rec.tables[0][0] = table(&[unborn, unborn, nothing, nothing]);
+    let known = d.rec.own.len();
+    let nobody = slot(&mut d, 0, 0);
+    assert!(d.r.textures.of(object, &shape).is_some());
+    let born = slot(&mut d, 0, 1);
+    assert!(born != nobody && slot(&mut d, 0, 2) != slot(&mut d, 0, 3));
+    assert_eq!((d.rec.own.len(), known), (1, 1));
+    // Switched off, each has its own.
+    d.rec.once = false;
+    d.rec.tables[0][0] = table(&[one, one]);
+    assert!(slot(&mut d, 0, 0) != slot(&mut d, 0, 1) && d.rec.slot_of_constants(va, 100) != d.rec.slot_of_constants(va, 100));
+    d.rec.end();
+    d.quiet();
+    // Where there is no memory the view shows none, and is not kept: some may come. (Direct3D's own layer may have a word on the attempt.)
+    // SAFETY: the context's thread.
+    assert!(unsafe { d.rec.begin() });
+    d.rec.once = true;
+    let nowhere = view(&mut d, 0x7_8000_0000, 16, false, NOWHERE);
+    d.rec.tables[0][0] = table(&[nowhere, nowhere]);
+    let known = d.rec.own.len();
+    assert!(slot(&mut d, 0, 0) != slot(&mut d, 0, 1) && d.rec.own.len() == known);
+    d.r.space.hold(0x7_8000_0000, 4096).expect("memory");
+    d.rec.tables[0][0] = table(&[nowhere, nowhere]);
+    assert_eq!(slot(&mut d, 0, 0), slot(&mut d, 0, 1));
+    assert_eq!(d.rec.own.len(), known + 1);
+    d.rec.end();
+}
+
 /// Where a buffer lies on the card is kept from draw to draw, and asked again when memory went or is other memory.
 #[test]
 fn a_place_on_the_card_is_kept_until_memory_goes() {

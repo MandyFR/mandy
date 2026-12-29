@@ -1816,3 +1816,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After Hustler by CoinToss (`6f95d482`, K1NG_HAERIN, GPL-3.0-or-later): what came of a run of views is known by the tables it reads, not by all four. That
   runs are told apart by what they say, that ready tables and places that borrow slots are left out, and the switch, are ours.
+
+`crates/leonida-native-pc/src/render/recorder.rs` (`own`, `slot_of_constants`) and `records.rs` (`without_origin`)
+
+- After Hustler by CoinToss (`24f0cb42`, K1NG_HAERIN, GPL-3.0-or-later): a view a draw brings itself is made once a frame, known by its record without its origin, and
+  forgotten when memory moves; most of the test. That it holds for buffers in the heap programs see alone, that it goes with any memory that goes, and the switch, are ours.

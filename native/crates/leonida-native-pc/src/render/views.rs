@@ -1627,15 +1627,18 @@ impl Views {
 
     /// Writes a decoded buffer view into a slot of the ring with the backing check a transient view needs. (Whoever does it counts it: every
     /// thread that records comes here.) `plainly`: also where views are copied from; else [`Self::buffer_plain`] has to be called before it is.
-    pub(crate) fn buffer_ring(&self, slot: u32, v: &BufferView, plainly: bool) {
+    /// Whether the slot shows memory now: then the same view would be written again until [`Space::gone`] is another number.
+    pub(crate) fn buffer_ring(&self, slot: u32, v: &BufferView, plainly: bool) -> bool {
         let len = v.own_bytes();
-        if !self.space.backed(v.address, len) {
+        let mut stands = self.space.backed(v.address, len);
+        if !stands {
             if let Err(why) = self.space.show(v.address, len, Wants::Always("a draw's view")) {
                 self.why(&format!("memory that cannot be shown: {}", why.split(" at ").next().unwrap_or(&why)));
             }
+            stands = self.space.backed(v.address, len);
         }
         let both = [&self.seen, &self.plain];
-        self.buffer_in(&both[..1 + usize::from(plainly)], slot, v);
+        self.buffer_in(&both[..1 + usize::from(plainly)], slot, v) && stands
     }
 
     /// A view [`Self::buffer_ring`] wrote where programs see it alone is to be copied after all.
@@ -1752,7 +1755,7 @@ impl Views {
         slot >= TITLE
     }
 
-    /// Changes whenever textures went from under the views.
+    /// Changes whenever textures went from under the views, or lasting views got other memory ([`Self::moved`]).
     pub(crate) fn went(&self) -> u64 {
         self.went.load(Relaxed)
     }
@@ -1797,6 +1800,7 @@ impl Views {
             let mut loose = self.loose.lock().unwrap_or_else(|e| e.into_inner());
             loose.extract_if(.., |([at, bytes], ..)| *at < address + len && address < *at + (*bytes).max(1)).collect()
         };
+        let any = !of.is_empty();
         for (_, slot, turn, says) in of {
             {
                 let _making = self.places.making(slot);
@@ -1807,6 +1811,10 @@ impl Views {
                 self.describe_with(slot, &says, false);
             }
             self.tell_borrowers(slot);
+        }
+        // (Copies of them show the memory they had.)
+        if any {
+            self.went.fetch_add(1, Release);
         }
     }
 
@@ -3119,8 +3127,13 @@ mod tests {
         assert_eq!((space.may_go(a), space.may_go(b), [100, 101].map(|s| v.va(s))), (true, true, shown));
         // The first is announced: its view shows the card's memory now. Nothing happens to the other's, which has another view by then.
         assert_eq!(space.hold(a, 1024), Ok(true));
+        let went = v.went();
         v.moved(a, 1024);
         assert_eq!((v.va(100), v.va(100) != shown[0], v.of(5000)), (space.va(a), true, 100));
+        // (Copies of it are looked at again. Where no view is written they stay.)
+        let after = v.went();
+        v.moved(a, 1024);
+        assert_eq!((after != went, v.went()), (true, after));
         assert!(words(5000) == words(100));
         // (Not either where the title's memory was shown before, to somebody who had an address alone. The view is written, and then comes the buffer.)
         let c = piece + 20 * 65536;
