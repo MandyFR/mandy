@@ -555,6 +555,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::FullReflections
         | Target::DepthOfField
         | Target::HeatHaze
+        | Target::QuietBehind
         | Target::Anisotropic16 => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -700,6 +701,10 @@ fn ours(target: Target, value: Option<f64>) {
             set_mode(Mode::from_setting(value));
         }
         Target::MemoryWarning => leonida_gpu::ask_memory_warning(value != Some(0.0)),
+        Target::QuietBehind => {
+            #[cfg(windows)]
+            crate::quiet::quiet_behind(value == Some(1.0));
+        }
         Target::TextureSharpness => leonida_gpu::ask_texture_sharpness(value.unwrap_or(1.0) as u32),
         Target::Anisotropic16 => leonida_gpu::ask_aniso_16(value != Some(0.0)),
         // Off or on from the next sample of the menu's thread on (`leonida_menu::set_trainer`).
@@ -819,6 +824,7 @@ fn ours_status(target: Target) -> String {
         | Target::ReflectionSparkles
         | Target::SharpAtSpeed
         | Target::MemoryWarning
+        | Target::QuietBehind
         | Target::TextureSharpness
         | Target::Anisotropic16
         | Target::Trainer
@@ -1766,6 +1772,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TrafficDensity
             | Target::PerfAlerts
             | Target::MemoryWarning
+            | Target::QuietBehind
             | Target::SharpAtSpeed
             | Target::TextureSharpness
             | Target::Anisotropic16
@@ -1848,6 +1855,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TrafficDensity
             | Target::PerfAlerts
             | Target::MemoryWarning
+            | Target::QuietBehind
             | Target::SharpAtSpeed
             | Target::TextureSharpness
             | Target::Anisotropic16

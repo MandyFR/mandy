@@ -926,6 +926,8 @@
         "setting.traffic_density.about": "Yoldaki ve park edilmiş araba sayısı. Azı işlemciyi rahatlatır. Çevrimiçi oyunda kurucunun seçimi herkes için geçerlidir.",
         "setting.memory_warning.label": "Düşük bellek uyarısı",
         "setting.memory_warning.about": "Windows’un verecek belleği neredeyse kalmadığında ekranda bir uyarı: oyun kapanabilir. Kapatmak uyarıyı gizler, bellek boşaltmaz.",
+        "setting.quiet_behind.label": "Arka planda sessiz",
+        "setting.quiet_behind.about": "Önde başka bir pencere varken oyunun sesi kesilir. Oyun yine de devam eder.",
         "setting.perf_alerts.label": "Performans uyarıları",
         "setting.perf_alerts.about": "Otomatik: kartın belleği dolunca veya çok shader hazırlanırken ekranda bir uyarı. Her zaman: kare hızını neyin sınırladığı sürekli görünür.",
         "status.alerts_put_away": "Oyunun bir sonraki açılışına kadar gizli.",
