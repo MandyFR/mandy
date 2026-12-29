@@ -431,8 +431,6 @@
         "look.start.fixed": "已由環境變數或命令列固定：此處不變更。",
         "look.start.fog_filter.about": "撫平霧和煙中光線移動處的重複花紋。關閉時顯示遊戲原本的畫面。",
         "look.start.fog_filter.label": "更平滑的霧和煙",
-        "look.start.fps_line.about": "在遊戲畫面上顯示每秒影格數的一小行。原生引擎尚未繪製它。",
-        "look.start.fps_line.label": "影格率行",
         "look.start.gas_rise_ms.about": "開車或開船時，按住按鍵到全油門所需的時間。輕點則油門較輕。需要啟用鍵盤駕駛。",
         "look.start.gas_rise_ms.label": "鍵盤油門漸進",
         "look.start.graphics_preset.about": "以較低畫質換取更高幀率：最快的超解析度和更輕的紋理。關閉後恢復你的設定。",

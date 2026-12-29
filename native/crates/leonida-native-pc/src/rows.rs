@@ -48,7 +48,6 @@ pub static ROWS: &[Row] = &[
     now("controls", "LEONIDA_CONTROLS", &["auto", "mnk", "pad"]),
     now("advisor", "LEONIDA_NATIVE_ADVISOR", &["1", "0"]),
     now("steadier_sound", "LEONIDA_STEADIER_SOUND", &["0", "1"]),
-    now("fps_line", "LEONIDA_NATIVE_FPS_LINE", &["1", "0"]),
     now("cores", "LEONIDA_NATIVE_CORES", &["free", "ccd"]),
     now("fog_filter", "LEONIDA_NATIVE_FOG_FILTER", &["0", "1"]),
     now("water_filter", "LEONIDA_NATIVE_WATER_FILTER", &["0", "1"]),

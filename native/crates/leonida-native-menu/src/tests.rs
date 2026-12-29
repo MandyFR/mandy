@@ -188,8 +188,7 @@ fn no_live_row_is_without_effect() {
     assert!(rows > 180 && values > 1000 && kept > 600, "{rows} rows, {values} values, {kept} of them settings");
 }
 
-/// The rows only this engine has are on their pages, with the values `rows.rs` takes, the first its own. The line of the frame rate is grey: nothing
-/// draws it yet.
+/// The rows only this engine has are on their pages, with the values `rows.rs` takes, the first its own.
 #[test]
 fn the_rows_of_this_engine_alone_are_in_the_menu() {
     let _one = one();
@@ -197,21 +196,17 @@ fn the_rows_of_this_engine_alone_are_in_the_menu() {
     let (mut menu, heard) = menu(&at, "");
     i18n::set_language(Some("en"));
     let shown = every_row(&mut menu);
-    let want: [(&str, [&str; 2], bool); 4] =
-        [("fps_line", ["1", "0"], false), ("cores", ["free", "ccd"], true), ("fog_filter", ["0", "1"], true), ("water_filter", ["0", "1"], true)];
-    for (key, values, live) in want {
+    let want: [(&str, [&str; 2]); 3] = [("cores", ["free", "ccd"]), ("fog_filter", ["0", "1"]), ("water_filter", ["0", "1"])];
+    for (key, values) in want {
         let i = STARTS.iter().position(|s| s.key == key).unwrap();
         let item = Item::Start(i);
         assert_eq!(shown.iter().filter(|row| **row == item).count(), 1, "{key}");
         assert_eq!(STARTS[i].values.iter().map(|(value, _)| *value).collect::<Vec<_>>(), values, "{key}");
-        assert_eq!(item.is_there(), live, "{key}");
-        if live {
-            assert!(matches!(item.does(), Does::Row(row) if row == key), "{key}");
-            menu.set_raw(item, 1);
-            assert_eq!(heard.take(), [format!("row {key} = {}", values[1])]);
-            menu.set_raw(item, 0);
-            assert_eq!(heard.take(), [format!("row {key} = {}", values[0])]);
-        }
+        assert!(matches!(item.does(), Does::Row(row) if row == key), "{key}");
+        menu.set_raw(item, 1);
+        assert_eq!(heard.take(), [format!("row {key} = {}", values[1])]);
+        menu.set_raw(item, 0);
+        assert_eq!(heard.take(), [format!("row {key} = {}", values[0])]);
     }
 }
 
@@ -280,36 +275,21 @@ fn a_row_with_nothing_to_choose_here_says_why() {
     assert_eq!((files(&at), heard.take(), menu.place.note.clone()), (before, Vec::new(), Some(why)));
 }
 
-/// A grey row says why, shows no control, and nothing comes of any press or click on it.
+/// No row is there that this engine has nothing for: not one is grey with "not yet" under it, and what the engine lacks has none.
 #[test]
-fn a_grey_row_takes_nothing() {
+fn no_row_is_there_that_does_nothing() {
     let _one = one();
     let at = Folder::new("grey");
-    let (mut menu, heard) = menu(&at, "color_cine = 0.5\nneural_rendering = on\n");
-    i18n::set_language(Some("fr"));
-    let mut grey = 0;
-    for item in every_row(&mut menu) {
-        if item.is_there() || matches!(item, Item::Fold(_)) {
-            continue;
-        }
-        grey += 1;
+    let (mut menu, _) = menu(&at, "memory_warning = off\n");
+    let rows = every_row(&mut menu);
+    for &item in &rows {
+        assert!(item.is_there() || matches!(item, Item::Fold(_)), "{item:?}");
         go(&mut menu, item);
-        let row = entry(&menu);
-        assert_eq!(row.under, Some(("Pas encore avec le moteur natif".into(), Tone::Info)), "{item:?}");
-        assert_eq!((row.control, row.idle, row.changed), (Control::Info, true, false), "{item:?}");
-        let before = files(&at);
-        for act in [Act::Confirm, Act::Right, Act::Left, Act::Reset] {
-            menu.act(act);
-            assert!(menu.place.choosing.is_none() && !menu.waits_for_key(), "{item:?}: {act:?}");
-        }
-        if let Some(c) = menu.choices(item) {
-            (0..c.list.len()).for_each(|to| menu.set_to(item, to));
-        }
-        assert_eq!((files(&at), heard.take()), (before, Vec::new()), "{item:?}");
-        assert_eq!(menu.place.note, Some(not_yet()), "{item:?}");
+        assert!(entry(&menu).under.is_none_or(|(text, _)| text != not_yet()), "{item:?}");
     }
-    assert!((1..10).contains(&grey), "{grey}");
-    i18n::set_language(Some("en"));
+    assert!(!rows.contains(&Item::Opt(Menu::option("memory_warning").unwrap())));
+    // (The usual engine's choice stays in the player's file.)
+    assert!(files(&at)[0].contains("memory_warning = off"));
 }
 
 #[test]
