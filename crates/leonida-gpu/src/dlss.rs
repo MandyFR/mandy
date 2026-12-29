@@ -600,7 +600,7 @@ pub fn render_frame_begins() {
             return Room::There;
         }
         // (The title's own upscaler picks its size: the change that takes most.)
-        let (from, to) = (scale_of(taken).unwrap_or(DEFAULT_SCALE), scale_of(asked).unwrap_or(1.0));
+        let (from, to) = (scale_of(taken).unwrap_or(0.5), scale_of(asked).unwrap_or(1.0));
         let besides = feature_needs(taken, asked, crate::host::output_size(), FEATURE_COST.load(Relaxed));
         crate::roomfirst::room(crate::roomfirst::Choice { id: asked, from, to, besides }, asks)
     };

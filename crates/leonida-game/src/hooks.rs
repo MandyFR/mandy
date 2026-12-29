@@ -2102,6 +2102,20 @@ pub struct ScriptEnd {
     pub collect: Function,
 }
 
+/// Whether a cutscene plays (`apps/leonida` `cutscene_question.rs`): the title looks up the script that runs and reads
+/// through what it finds, which is nothing while the world loads.
+#[derive(Debug, Clone, Copy)]
+pub struct CutsceneQuestion {
+    /// `() -> u8`.
+    pub asked: Function,
+    /// `(*mut u32)`: the number of the script that runs on this thread.
+    pub number: Function,
+    /// `(number) -> what the title keeps of it`, 0 for none.
+    pub script: Function,
+    /// A pointer it looks at first: with one there the answer is yes, and no script is looked up.
+    pub there: usize,
+}
+
 /// The title's sets of state records, whose sizes are 16-bit
 /// (`apps/leonida` `record_sets.rs`).
 #[derive(Debug, Clone, Copy)]
@@ -2383,6 +2397,7 @@ pub struct Hooks {
     pub broken_halves: Option<BrokenHalves>,
     pub missing_part: Option<MissingPart>,
     pub script_end: Option<ScriptEnd>,
+    pub cutscene_question: Option<CutsceneQuestion>,
     /// `() -> i32`: the frame rate the title runs for, as the command of the scripts that answers it asks (`apps/leonida` `script_rate.rs`).
     pub script_rate: Option<CallSite>,
     pub record_sets: Option<RecordSets>,
@@ -2997,6 +3012,13 @@ const HOOKS: &[Hooks] = &[Hooks {
         around: Function { rva: 0x29D_FB5A, entry: Code::new(36, 0x6640_fa8f_53d3_b460), rip_relative: &[] },
         once: CallSite { rva: 0x29D_FB69, target: 0x404_6C20 },
         collect: Function { rva: 0x404_6C20, entry: Code::new(31, 0x4a2b_6165_6a37_3ebe), rip_relative: &[] },
+    }),
+    cutscene_question: Some(CutsceneQuestion {
+        // push r15, r14, rsi, rdi, rbp, rbx; sub rsp, 68h.
+        asked: Function { rva: 0x1D7_B380, entry: Code::new(12, 0xc8b2_efc7_6f04_6a20), rip_relative: &[] },
+        number: Function { rva: 0x4F6_1F00, entry: Code::new(12, 0xac31_8cd7_8474_3121), rip_relative: &[] },
+        script: Function { rva: 0x4F6_1F30, entry: Code::new(15, 0x6161_b995_32fe_619b), rip_relative: &[] },
+        there: 0xA9E_CAE0,
     }),
     record_sets: Some(RecordSets {
         // push r14, rsi, rdi, rbx; sub rsp, 28h.
