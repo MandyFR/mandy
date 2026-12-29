@@ -923,7 +923,8 @@ A left-out draw counts as `left out` in the log's line of counts.
 `estimate.rs`, `shaders/estimate.hlsl` (from an earlier port's `ambient.rs`, `mirror.rs` and `light_records.rs`). With `ray_tracing` off the engine's rays find
 nothing, and its programs leave the sky's light or none where walls, floors and lamps should give some. Programs are known by the sums of their code, and
 passes of ours follow right behind them in the same list; with rays on none of this runs. The engine's own scene for the rays rests then
-(`engine/ray_scene.rs`): nothing is built of it, and going through it in every frame is work for nobody.
+(`engine/ray_scene.rs`): nothing is built of it, and going through it in every frame is work for nobody. The sun's shadows reach 160 metres then, in
+four layers, where the consoles' profiles stop at three and 40 metres (`engine/small.rs`).
 
 | Behind the engine's program that | Ours | Setting |
 | --- | --- | --- |

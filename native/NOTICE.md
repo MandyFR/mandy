@@ -1530,3 +1530,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-sound/src/quiet.rs`
 
 - After Darner (`f71cb430`, GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/engine/small.rs` (`sun_layers`)
+
+- After Darner (`d3d39780`, GPL-3.0-or-later).
