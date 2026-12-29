@@ -375,10 +375,6 @@ pub(super) mod gpu {
         }
     }
 
-    /// One GPU test at a time (several at once on WARP have hung or
-    /// crashed the test process in cool_fox's runs).
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     fn device(warp: bool) -> Result<Host, String> {
         if !warp && std::env::var("LEONIDA_NATIVE_TEST_CARD").as_deref() != Ok("1") {
             return Err("this PC's card is only for tests by hand (LEONIDA_NATIVE_TEST_CARD=1)".into());
@@ -3039,7 +3035,7 @@ pub(super) mod gpu {
         let mut ran = Vec::new();
         let mut skipped = Vec::new();
         for (backend, warp) in [("hardware", false), ("WARP", true)] {
-            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let host = match checked_device(warp) {
                 Ok(host) => host,
                 Err(e) => {

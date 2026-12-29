@@ -1253,7 +1253,7 @@ pub(crate) mod tests {
     /// whole program now and then, with nothing that says which one it was.
     #[test]
     fn who_runs_shaders_on_the_software_adapter_is_alone_on_it() {
-        const KNOWN: [(&str, &str); 8] = [
+        const KNOWN: [(&str, &str); 9] = [
             // Lists of devices: those who run shaders on them have the lock.
             ("barriers.rs", "devices"),
             ("cardwrite.rs", "devices"),
@@ -1265,6 +1265,7 @@ pub(crate) mod tests {
             ("host.rs", "root_signatures_and_device2_are_kept_per_device"),
             ("rt.rs", "warp_device"),
             ("compact.rs", "warp_device"),
+            ("one.rs", "software"),
         ];
         let mut folders = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
         let (mut sites, mut alone_on_it) = (0, 0);

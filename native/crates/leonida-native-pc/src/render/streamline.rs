@@ -23,6 +23,7 @@ use super::driver_profile::NVIDIA;
 use super::generate::{self, Copies, Inputs, Said, View, single};
 use super::arch::{self, Arch};
 use super::nvidia_files;
+use super::queues::Queue;
 
 #[path = "streamline_abi.rs"]
 mod abi;
@@ -375,7 +376,7 @@ struct Functions {
 /// Its device, and its queue in front of the one the engine's lists run on.
 struct Fronts {
     _device: ID3D12Device,
-    queue: ID3D12CommandQueue,
+    queue: Queue,
 }
 
 // SAFETY: D3D12's objects are free-threaded.
@@ -637,7 +638,7 @@ pub(super) fn before_device(card: &DXGI_ADAPTER_DESC1, name: &str) {
 }
 
 /// The device is there: the queue for graphics behind Streamline's own; none: it is made as ever.
-pub(super) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
+pub(super) fn device_made(device: &ID3D12Device) -> Option<Queue> {
     if phase() != LOADED {
         return None;
     }
@@ -657,7 +658,7 @@ pub(super) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     }
 }
 
-fn hands_over(sl: &Sl, device: &ID3D12Device) -> Result<ID3D12CommandQueue, String> {
+fn hands_over(sl: &Sl, device: &ID3D12Device) -> Result<Queue, String> {
     // SAFETY: a plain question.
     if CHECKED.get() != Some(&unsafe { device.GetAdapterLuid() }) {
         return Err("the game runs on another card than the one it was asked about".into());
@@ -687,14 +688,13 @@ fn hands_over(sl: &Sl, device: &ID3D12Device) -> Result<ID3D12CommandQueue, Stri
     let front: ID3D12Device = in_front(sl, device)?;
     // SAFETY: a plain creation; then the queue behind that one, which comes with a reference of its own.
     let (queue, native) = unsafe {
-        let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
-        let queue: ID3D12CommandQueue = front.CreateCommandQueue(&desc).map_err(|e| format!("its queue: {e}"))?;
+        let queue = Queue::of_kind(&front, D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(|e| format!("its queue: {e}"))?;
         let mut native = std::ptr::null_mut();
         well((sl.get_native_interface)(queue.as_raw(), &mut native), "slGetNativeInterface")?;
         if native.is_null() {
             return Err("there is no queue behind its own".into());
         }
-        (queue, ID3D12CommandQueue::from_raw(native))
+        (queue, Queue::from_raw(native))
     };
     let mut version = abi::FeatureVersion { base: abi::BaseStructure::new(abi::FEATURE_VERSION, 1), version_sl: Default::default(), version_ngx: Default::default() };
     // SAFETY: a structure to fill.
@@ -719,7 +719,7 @@ fn in_front<T: Interface, F: Interface>(sl: &Sl, of: &T) -> Result<F, String> {
 }
 
 /// The factory and the queue for a window's buffers that are Streamline's. `rests`: as buffers only, after it was left alone; else for its pictures.
-pub(super) fn makes_buffers(factory: &IDXGIFactory5, rests: bool) -> Option<Result<(IDXGIFactory2, ID3D12CommandQueue), String>> {
+pub(super) fn makes_buffers(factory: &IDXGIFactory5, rests: bool) -> Option<Result<(IDXGIFactory2, Queue), String>> {
     let its = if rests { phase() == RETIRED } else { has_reflex() };
     let (sl, fronts) = (SL.get()?, FRONTS.get().filter(|_| its)?);
     Some(in_front(sl, factory).map(|front| (front, fronts.queue.clone())))

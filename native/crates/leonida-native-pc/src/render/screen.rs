@@ -23,6 +23,7 @@ use windows::core::{BOOL, Interface};
 
 use super::canvas::{self, Canvas};
 use super::laid::Wanted;
+use super::queues::Queue;
 use super::slow::{self, On};
 use super::submit::lock;
 use super::textures::{Tex, Textures};
@@ -88,7 +89,7 @@ pub(crate) struct Screen(Arc<Mutex<State>>);
 
 struct State {
     device: ID3D12Device,
-    queue: ID3D12CommandQueue,
+    queue: Queue,
     textures: Arc<Textures>,
     shots: Box<dyn Shots>,
     /// The window for pictures of a size, once there is one.
@@ -129,7 +130,7 @@ impl Screen {
     /// `queue`: the one the engine's graphics lists run on.
     pub(crate) fn new(
         device: &ID3D12Device,
-        queue: ID3D12CommandQueue,
+        queue: Queue,
         textures: Arc<Textures>,
         shots: Box<dyn Shots>,
         window: fn([u32; 2]) -> Option<usize>,
@@ -785,7 +786,7 @@ struct Flight {
 /// The window's own queue, and its lists. On the engine's a picture whose time has come would wait for all the engine has drawn since: with a card that has
 /// all it can do that is a frame or two, and the pictures between two frames would come out right behind one another. This one goes first.
 struct Front {
-    queue: ID3D12CommandQueue,
+    queue: Queue,
     air: Air,
 }
 
@@ -796,8 +797,7 @@ impl Front {
 
     fn of(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE, priority: D3D12_COMMAND_QUEUE_PRIORITY, what: &'static str) -> Result<Front, String> {
         let desc = D3D12_COMMAND_QUEUE_DESC { Type: kind, Priority: priority.0, ..Default::default() };
-        // SAFETY: a plain creation.
-        let queue = unsafe { device.CreateCommandQueue(&desc) }.map_err(err(what))?;
+        let queue = Queue::new(device, &desc).map_err(err(what))?;
         Ok(Front { queue, air: Air { kind, ..Air::new(device)? } })
     }
 }

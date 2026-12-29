@@ -740,6 +740,7 @@ impl Tracker {
 #[cfg(test)]
 pub(in crate::render) mod tests {
     use super::*;
+    use crate::render::queues::Queue;
     use crate::render::testgpu::Gpu;
     use crate::render::textures::{DEPTH, Shape, TARGET, Textures, UNORDERED};
 
@@ -1555,8 +1556,7 @@ pub(in crate::render) mod tests {
         // On a compute queue too.
         // SAFETY: objects of our own; the wait returns when the queue is done.
         unsafe {
-            let queue: ID3D12CommandQueue =
-                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() }).expect("a queue");
+            let queue = Queue::of_kind(device, D3D12_COMMAND_LIST_TYPE_COMPUTE).expect("a queue");
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).expect("an allocator");
             let l: ID3D12GraphicsCommandList7 = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None).expect("a list");
             t.segment();

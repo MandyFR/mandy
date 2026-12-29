@@ -2,11 +2,14 @@
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_1;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
 use windows::core::Interface;
+
+use super::queues::Queue;
 
 pub(crate) struct Gpu {
     pub(crate) device: ID3D12Device,
-    pub(crate) queue: ID3D12CommandQueue,
+    pub(crate) queue: Queue,
 }
 
 /// How many tests have the card now, or `ALONE`.
@@ -139,8 +142,21 @@ impl Gpu {
             unlocker();
             let device = crate::d3d::tests::open(D3D_FEATURE_LEVEL_12_1)?;
             super::cvv::tried(&device);
-            let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).ok()?;
+            let queue = Queue::of_kind(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
             Some(Gpu { device, queue })
+        }
+    }
+
+    /// Windows' own, which works everywhere and needs no turn.
+    pub(crate) fn software() -> Gpu {
+        // SAFETY: plain creations.
+        unsafe {
+            let adapter: IDXGIAdapter1 = CreateDXGIFactory1::<IDXGIFactory4>().unwrap().EnumWarpAdapter().unwrap();
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_1, &mut device).unwrap();
+            let device = device.unwrap();
+            let queue = Queue::of_kind(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            Gpu { device, queue }
         }
     }
 

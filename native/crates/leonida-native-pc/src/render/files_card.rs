@@ -26,6 +26,7 @@ use super::files_spares::{self as spares, Place, Shape, Spares};
 use super::files_tiles::{self as tiles, Key, Read, Rows};
 use super::limit;
 use super::ours::{self, Kind};
+use super::queues::Queue;
 use super::slow::{self, On};
 use super::space::buffer_desc;
 use crate::d3d::err;
@@ -868,7 +869,7 @@ pub(super) struct Counts {
 /// See the module.
 pub(super) struct Card {
     device: ID3D12Device10,
-    queue: ID3D12CommandQueue,
+    queue: Queue,
     fence: ID3D12Fence,
     /// The fence's last value. (Held while a list is sent: the values go up in the lists' order.)
     sent: Mutex<u64>,
@@ -958,8 +959,7 @@ impl Card {
     pub(super) fn new(device: &ID3D12Device) -> Result<Arc<Card>, String> {
         // SAFETY: plain creations and queries.
         unsafe {
-            let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() };
-            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&desc).map_err(err("the files' queue"))?;
+            let queue = Queue::of_kind(device, D3D12_COMMAND_LIST_TYPE_COPY).map_err(err("the files' queue"))?;
             let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS8::default();
             let asked = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS8, (&raw mut o).cast(), size_of_val(&o) as u32);
             let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).and_then(|f| f.EnumAdapterByLuid(device.GetAdapterLuid())).ok();

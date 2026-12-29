@@ -1639,6 +1639,7 @@ pub(crate) mod tests {
     use super::super::created::{self, plain as state};
     use super::super::pack::tests::{pack, real};
     use super::super::plan::WordsAt;
+    use super::super::queues::Queue;
     use super::*;
     use crate::d3d::tests::{complaints, device};
     use crate::d3d::tests::{buffer, mapped, transition};
@@ -2534,7 +2535,7 @@ pub(crate) mod tests {
     /// A depth target of four by four pixels and a queue to draw to it.
     struct Card {
         device: ID3D12Device,
-        queue: ID3D12CommandQueue,
+        queue: Queue,
         allocator: ID3D12CommandAllocator,
         list: ID3D12GraphicsCommandList6,
         fence: ID3D12Fence,
@@ -2550,7 +2551,7 @@ pub(crate) mod tests {
         fn new(device: ID3D12Device) -> Self {
             // SAFETY: plain creations on a live device; the descriptions live through their calls.
             unsafe {
-                let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+                let queue = Queue::of_kind(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
                 let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
                 let list: ID3D12GraphicsCommandList6 = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
                 list.Close().unwrap();
