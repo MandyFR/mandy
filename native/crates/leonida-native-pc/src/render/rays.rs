@@ -34,6 +34,9 @@ use crate::title::get;
 
 /// Addresses for structures; and for what is kept beside them, which programs reach by 32 bits.
 const SPAN: u64 = 2 << 30;
+/// On a small Mac, where all of it is memory from the start (below), less. Five tours of the city took 1.0 GiB of it at the most as a Series S and 1.2 as a
+/// Series X, with the engine's own stretch of 700 MiB counted whole.
+const SPAN_OF_A_SMALL_MAC: u64 = 5 << 28;
 const POOL: u64 = 4 << 30;
 /// "Nowhere", where a program looks for the triangles it hit.
 pub(super) const NOWHERE: u32 = u32::MAX;
@@ -372,6 +375,8 @@ impl<T> Drop for Drops<T> {
 /// See the module.
 pub(crate) struct Rays {
     device: ID3D12Device5,
+    /// So many bytes of addresses the structures have.
+    span: u64,
     structures: Field,
     /// See [`apart`].
     _numbers: Option<Numbers>,
@@ -519,9 +524,10 @@ impl Rays {
         };
         let on = tier >= D3D12_RAYTRACING_TIER_1_1.0 && super::light::rays();
         // (D3DMetal, on a Mac, dies of a structure of triangles that is built in a buffer of addresses only.)
-        let (structures, numbers) = apart(|| Field::new(device, mapper, SPAN, builds, on && crate::panels::on_mac()))?;
+        let span = if super::limit::on_a_small_mac() { SPAN_OF_A_SMALL_MAC } else { SPAN };
+        let (structures, numbers) = apart(span, || Field::new(device, mapper, span, builds, on && crate::panels::on_mac()))?;
         let pool = Field::new(device, mapper, POOL, false, false)?;
-        let places = Mapped::new(device, SPAN / ALIGN * 4)?;
+        let places = Mapped::new(device, span / ALIGN * 4)?;
         // SAFETY: the whole mapping, which is ours.
         unsafe { std::ptr::write_bytes(places.cpu as *mut u8, 0xff, places.bytes as usize) };
         let least = if builds { ask(&own, &inputs(BOTTOM, FAST_TRACE, 0, 0, &[]))[0] } else { NOBODY };
@@ -540,6 +546,7 @@ impl Rays {
             radeon,
             waits: AtomicBool::new(asked("LEONIDA_NATIVE_RENDER_RAYS_WAIT", radeon.is_some() || super::card::intels())),
             unnamed: asked("LEONIDA_NATIVE_RENDER_RAYS_UNNAMED", radeon == Some(Radeon::Rdna2)),
+            span,
             structures,
             _numbers: numbers,
             pool,
@@ -597,12 +604,12 @@ impl Rays {
         self.pool.va
     }
     pub(super) fn places(&self) -> (u64, [u32; 3]) {
-        (self.places.va, [self.structures.va as u32, (self.structures.va >> 32) as u32, (SPAN / ALIGN) as u32])
+        (self.places.va, [self.structures.va as u32, (self.structures.va >> 32) as u32, (self.span / ALIGN) as u32])
     }
 
     /// An address lies in the structures' memory.
     pub(crate) fn holds(&self, at: u64) -> bool {
-        at.wrapping_sub(self.structures.va) < SPAN
+        at.wrapping_sub(self.structures.va) < self.span
     }
 
     // -----------------------------------------------------------------------
@@ -1004,12 +1011,12 @@ impl Drop for Numbers {
 /// The engine keeps both kinds of address in the same places: a structure of one of the game's files is named by where the file lies until there
 /// is one of ours ([`Rays::holds`] tells them apart). The card counts its addresses by itself, from low numbers on like Windows does, so without
 /// this a file can lie at the number of a structure. It then passes for one that is ours, gets no memory, and is never built.
-fn apart(mut make: impl FnMut() -> Result<Field, String>) -> Result<(Field, Option<Numbers>), String> {
+fn apart(span: u64, mut make: impl FnMut() -> Result<Field, String>) -> Result<(Field, Option<Numbers>), String> {
     // (Those that did not serve stay until there is one that does: the next would be made at the same place.)
     let mut others = Vec::new();
     loop {
         let field = make()?;
-        let numbers = if field.va < ENGINES { Numbers::keep(field.va, SPAN) } else { None };
+        let numbers = if field.va < ENGINES { Numbers::keep(field.va, span) } else { None };
         let (alone, tries) = (numbers.is_some() || field.va >= ENGINES, others.len());
         if alone || tries == 7 {
             tracing::info!("PC renderer: structures for rays lie at {:#x}, {tries} places were taken{}", field.va, if alone { "" } else { ", and so is this one" });

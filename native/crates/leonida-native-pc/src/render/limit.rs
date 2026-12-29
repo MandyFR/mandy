@@ -41,6 +41,16 @@ fn most_of(player: u64, small_mac: u64) -> u64 {
 }
 
 fn most() -> u64 {
+    most_of(MOST.load(Relaxed), small_macs())
+}
+
+/// Whether this is a Mac with little memory, whatever limit the player sets.
+pub(super) fn on_a_small_mac() -> bool {
+    small_macs() != 0
+}
+
+/// What such a Mac has for the card; 0: this is none.
+fn small_macs() -> u64 {
     static SMALL: OnceLock<u64> = OnceLock::new();
     let small = || {
         // (`LEONIDA_NATIVE_MAC_GIB`: as if the Mac had so much memory, to try on a large one what a small one does.)
@@ -52,7 +62,7 @@ fn most() -> u64 {
         }
         small
     };
-    most_of(MOST.load(Relaxed), *SMALL.get_or_init(small))
+    *SMALL.get_or_init(small)
 }
 
 /// No more than so many MiB of the card's memory are to be in use; none: what Windows gives the game. Counts at once.

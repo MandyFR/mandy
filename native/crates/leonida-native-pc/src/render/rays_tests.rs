@@ -28,7 +28,7 @@ fn nothing_of_the_engines_can_lie_at_a_structures_number() {
     // Where something lies already another place is found.
     let mapper = crate::render::mapper::Mapper::new(&gpu.device).unwrap();
     let mut taken = None;
-    let (field, _numbers) = apart(|| {
+    let (field, _numbers) = apart(SPAN, || {
         let field = Field::new(&gpu.device, &mapper, SPAN, false, false)?;
         if taken.is_none() && field.va < ENGINES {
             taken = Some((field.va, Numbers::keep(field.va + SPAN / 2, 1 << 16)));

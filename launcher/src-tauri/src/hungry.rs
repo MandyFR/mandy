@@ -27,6 +27,8 @@ pub struct App {
 
 /// Less than this is not worth a word, and so many are named at the most.
 const LITTLE: u64 = 400 << 20;
+/// Of a small Mac so large a part is.
+const MUCH: u64 = 64;
 const MOST: usize = 8;
 
 /// A process as `ps` and `top` have it.
@@ -42,6 +44,11 @@ struct Process {
 /// smaller one gives it less, for the engine leaves others an eighth and more.
 fn wants(all: u64) -> u64 {
     (21 << 30).min(all / 4 * 3)
+}
+
+/// What an app of a Mac with `all` of its memory has to hold to be named.
+fn little(all: u64) -> u64 {
+    LITTLE.min(all / MUCH)
 }
 
 /// `top`'s sizes: `6753M`, `1.5G`, with `+` or `-` behind them where they changed.
@@ -101,8 +108,8 @@ fn held(apps: &[(u32, String)], all: &[Process]) -> HashMap<u32, u64> {
     held
 }
 
-fn named(free: u64, wants: u64, mut apps: Vec<App>) -> Option<Hungry> {
-    apps.retain(|app| app.bytes >= LITTLE);
+fn named(free: u64, wants: u64, little: u64, mut apps: Vec<App>) -> Option<Hungry> {
+    apps.retain(|app| app.bytes >= little);
     apps.sort_by_key(|app| std::cmp::Reverse(app.bytes));
     apps.truncate(MOST);
     (free < wants && !apps.is_empty()).then_some(Hungry { free, wants, apps })
@@ -141,7 +148,7 @@ fn who(free: u64, wants: u64) -> Option<Hungry> {
     let running: Vec<(App, String)> = running().into_iter().map(|(_, app, folder)| (app, folder)).collect();
     let folders: Vec<(u32, String)> = running.iter().map(|(app, folder)| (app.pid, folder.clone())).collect();
     let held = held(&folders, &all);
-    named(free, wants, running.into_iter().map(|(app, _)| App { bytes: held.get(&app.pid).copied().unwrap_or(0), ..app }).collect())
+    named(free, wants, little(crate::mac::this_mac().1), running.into_iter().map(|(app, _)| App { bytes: held.get(&app.pid).copied().unwrap_or(0), ..app }).collect())
 }
 
 /// Asks those of `pids` to quit, and waits a while: the names of those that are still there. (One with unsaved work asks the player about it.)
@@ -182,6 +189,8 @@ mod tests {
     #[test]
     fn the_game_takes_what_it_was_seen_to_and_less_of_a_small_mac() {
         assert_eq!([36, 128, 24, 16].map(|all| wants(all * GIB) / GIB), [21, 21, 18, 12]);
+        // (A browser with a few pages open held less than 400 MiB on a Mac with 16 GB, and was not named.)
+        assert_eq!([36, 128, 24, 16].map(|all| little(all * GIB) / MIB), [400, 400, 384, 256]);
     }
 
     #[test]
@@ -238,10 +247,10 @@ mod tests {
     fn they_are_named_only_when_memory_is_short_and_one_holds_much() {
         let app = |pid: u32, bytes| App { pid, name: format!("app {pid}"), bytes };
         let some = || vec![app(1, 500 * MIB), app(2, 100 * MIB), app(3, 3 * GIB)];
-        assert_eq!(named(22 * GIB, 21 * GIB, some()), None);
-        let said = named(12 * GIB, 21 * GIB, some()).expect("it is short");
+        assert_eq!(named(22 * GIB, 21 * GIB, LITTLE, some()), None);
+        let said = named(12 * GIB, 21 * GIB, LITTLE, some()).expect("it is short");
         assert_eq!((said.free, said.wants, said.apps), (12 * GIB, 21 * GIB, vec![app(3, 3 * GIB), app(1, 500 * MIB)]));
-        assert_eq!(named(12 * GIB, 21 * GIB, vec![app(2, 100 * MIB)]), None, "nothing to be had");
-        assert_eq!(named(GIB, 21 * GIB, (0..20).map(|n| app(n, GIB)).collect()).expect("many").apps.len(), MOST);
+        assert_eq!(named(12 * GIB, 21 * GIB, LITTLE, vec![app(2, 100 * MIB)]), None, "nothing to be had");
+        assert_eq!(named(GIB, 21 * GIB, LITTLE, (0..20).map(|n| app(n, GIB)).collect()).expect("many").apps.len(), MOST);
     }
 }
