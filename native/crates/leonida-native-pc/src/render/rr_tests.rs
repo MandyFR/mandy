@@ -282,6 +282,8 @@ struct Floor {
     /// Its surface: how rough in the highest byte, the way it faces below.
     surface: Box<dyn Fn(u32) -> u32>,
     ray: f32,
+    /// The camera's numbers are in memory of the card's.
+    on_the_card: bool,
 }
 
 const UP: u32 = 0x800 << 12 | 0x800;
@@ -297,7 +299,7 @@ fn lamps(x: u32, y: u32) -> u32 {
 impl Floor {
     fn rough(roughness: f32) -> Floor {
         let rough = ((roughness * 255.0) as u32) << 24;
-        Floor { light: lamps, surface: Box::new(move |_| rough | UP), ray: 5.0 }
+        Floor { light: lamps, surface: Box::new(move |_| rough | UP), ray: 5.0, on_the_card: false }
     }
 
     fn shown(&self, gpu: &Gpu, grain: bool) -> Vec<u32> {
@@ -328,7 +330,12 @@ impl Floor {
         // (The sign says nothing.)
         let went = filled(0x700, 41, 5, DXGI_FORMAT_R32_FLOAT, &|x, _| if x % 2 == 0 { self.ray } else { -self.ray }.to_bits());
         let words = [0.7f32.to_bits(), 0.2f32.to_bits(), 8f32.to_bits(), 0x1688, 1f32.to_bits(), 1f32.to_bits(), 1, energy::BRIGHTEST.to_bits()];
-        let camera = [3.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let numbers = [3.0f32, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let there = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_NONE);
+        gpu.write_buffer(&there, 16, &numbers.map(f32::to_le_bytes).concat());
+        // SAFETY: a plain question.
+        let at = unsafe { there.GetGPUVirtualAddress() } + 16;
+        let camera = if self.on_the_card { energy::Camera::At(at) } else { energy::Camera::Here(numbers) };
         let grain = grain.then_some(energy::Grain { depth: &depth, went: &went, camera });
         let l = energy::Lit { samples: &samples, rays: &rays, material: (&material, 28), exposure: &exposure, lit: &lit, scales: 0, words, grain };
         gpu.run(|list| energy::record(&gpu.device, list, &l).unwrap());
@@ -360,6 +367,7 @@ fn a_dull_floor_loses_its_grain_and_keeps_its_light() {
         println!("roughness {roughness}: light {light} {light_after}, grain {grain} {grain_after}");
         assert!((light_after / light - 1.0).abs() < 0.015, "{light} of light became {light_after}");
         assert!(grain_after < left * grain, "{grain} of grain became {grain_after}");
+        assert!(shown == Floor { on_the_card: true, ..floor }.shown(&gpu, true), "wherever the camera's numbers are");
         assert!((0..FLOOR[1]).all(|y| shown[(y * FLOOR[0]) as usize] == 7), "a point without a ray has the engine's");
     }
 }
@@ -379,7 +387,7 @@ fn no_surfaces_light_goes_over_the_edge_to_another() {
     for rough in [76u32, 153] {
         for other in [rough << 24 | 0x800 << 12 | 0xc80, (rough + 40) << 24 | UP] {
             let surface = Box::new(move |x: u32| if x < 40 { rough << 24 | UP } else { other });
-            let floor = Floor { light: |x, _| if x < 40 { 4 } else { 0 }, surface, ray: 5.0 };
+            let floor = Floor { light: |x, _| if x < 40 { 4 } else { 0 }, surface, ray: 5.0, on_the_card: true };
             for (i, word) in floor.shown(&gpu, true).into_iter().enumerate() {
                 let own = match i % FLOOR[0] as usize {
                     0 => continue,

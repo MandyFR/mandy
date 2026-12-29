@@ -79,16 +79,23 @@ pub(super) struct Lit<'a> {
 pub(super) struct Grain<'a> {
     pub(super) depth: &'a Tex,
     pub(super) went: &'a Tex,
-    pub(super) camera: [f32; 11],
+    pub(super) camera: Camera,
+}
+
+/// Where the camera's numbers are: on the card, at this address, or here.
+#[derive(Clone, Copy)]
+pub(super) enum Camera {
+    At(u64),
+    Here([f32; 11]),
 }
 
 impl Grain<'_> {
     /// `words` and the camera's, as the program has them.
     fn words(&self, words: &[u32; WORDS]) -> [u32; WORDS + 12] {
-        let [near, bias, way @ ..] = self.camera;
         let mut all = [0; WORDS + 12];
         all[..WORDS].copy_from_slice(words);
-        for (axis, (numbers, last)) in way.chunks_exact(3).zip([near, bias, 0.0]).enumerate() {
+        let Camera::Here([near, bias, way @ ..]) = self.camera else { return all };
+        for (axis, (numbers, last)) in way.chunks_exact(3).zip([near, bias, 1.0]).enumerate() {
             let to = WORDS + 4 * axis;
             all[to..to + 3].copy_from_slice(&[numbers[0], numbers[1], numbers[2]].map(f32::to_bits));
             all[to + 3] = last.to_bits();
@@ -119,7 +126,7 @@ impl Average {
             self.left.extend(self.made.take().map(|m| (Instant::now(), m.1)));
         }
         if self.passes.is_none() {
-            let pass = |code, writes| Pass::with_buffers(device, code, WORDS as u32 + 12, 6, writes, [1, 0]);
+            let pass = |code, writes| Pass::with_buffers(device, code, WORDS as u32 + 12, 6, writes, [2, 0]);
             self.passes = Some([pass(FIRST, 2)?, pass(WIDER, 1)?]);
         }
         if self.made.is_none() {
@@ -150,12 +157,13 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, l
         let more = [Some((&grain.depth.resource, format(grain.depth, 0)?)), Some((&grain.went.resource, format(grain.went, 0)?))];
         let [samples, rays, material, exposure] = reads;
         let (words, kept) = (grain.words(&l.words), (between, DXGI_FORMAT_R32_UINT));
+        let buffers = [l.scales, if let Camera::At(at) = grain.camera { at } else { 0 }];
         turn(list, lit.0, Is::Home, Is::Written);
         turn(list, between, Is::Home, Is::Written);
-        first.run_with(device, list, &words, &[samples, rays, material, exposure, more[0], more[1]], &[lit, kept], &[l.scales], groups);
+        first.run_with(device, list, &words, &[samples, rays, material, exposure, more[0], more[1]], &[lit, kept], &buffers, groups);
         turn(list, lit.0, Is::Written, Is::Written);
         turn(list, between, Is::Written, Is::Read);
-        wider.run_with(device, list, &words, &[Some(kept), rays, material, exposure, more[0], more[1]], &[lit], &[l.scales], groups);
+        wider.run_with(device, list, &words, &[Some(kept), rays, material, exposure, more[0], more[1]], &[lit], &buffers, groups);
         turn(list, between, Is::Read, Is::Home);
         turn(list, lit.0, Is::Written, Is::Home);
         return Ok(());
@@ -252,14 +260,16 @@ impl Recorder {
                 (words[4], words[5], words[6]) = (a, b, 1);
             }
 
-            let camera = match self.says(pipe, 1, CAMERA) {
-                Some(Says::Constant { address, size: bytes }) if more.is_some() && u64::from(bytes) >= WAY + 44 => {
-                    let mut numbers = [0u8; 44];
-                    let from = r.space.title_address(address) + WAY;
-                    r.space.read(from, numbers.as_mut_ptr(), 44).then(|| std::array::from_fn(|i| f32::from_le_bytes(std::array::from_fn(|b| numbers[4 * i + b]))))
+            // (A buffer that is read, not constants: on the card where memory of its shows it, as the scales.)
+            let shown = if more.is_some() { self.bytes_said(pipe, 1, CAMERA).filter(|(_, bytes)| *bytes >= WAY + 44) } else { None };
+            let camera = shown.and_then(|(address, _)| {
+                let from = address + WAY;
+                if from % 4 == 0 && r.space.backed(from, 44) {
+                    return Some(Camera::At(r.space.va(from)));
                 }
-                _ => None,
-            };
+                let mut numbers = [0u8; 44];
+                r.space.read(from, numbers.as_mut_ptr(), 44).then(|| Camera::Here(std::array::from_fn(|i| f32::from_le_bytes(std::array::from_fn(|b| numbers[4 * i + b])))))
+            });
             let grain = more.as_ref().filter(|(depth, went)| size(depth) == of && size(went) == of).zip(camera);
             let grain = grain.map(|((depth, went), camera)| Grain { depth, went, camera });
             if grained {

@@ -743,7 +743,7 @@ fn the_places_are_of_the_kinds_the_title_s_programs_have_there() {
         // No constants: what a constant view alone was looked for as.
         has(EXPOSURES.0, ResourceType::Srv, 4);
         if *layer == Layer::Scene {
-            has(CAMERA.0, ResourceType::Cbv, 4);
+            has(CAMERA.0, ResourceType::Srv, 4);
         }
         let (read, written): (&[Place], _) = match layer {
             Layer::Scene => (&[SAMPLES, WENT, MATERIAL, EXPOSURE, DEPTH], LIGHT),

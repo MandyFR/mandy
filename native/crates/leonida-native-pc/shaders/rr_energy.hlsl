@@ -24,7 +24,7 @@ cbuffer Constants : register(b0) {
     float endless;
 #ifdef GRAIN
     // The camera as the engine's resolve has it: the way through a point of the picture, one of depth long (across, down, ahead for each axis), and in
-    // the fourth numbers what makes its depth a distance.
+    // the fourth numbers what makes its depth a distance. The last of all: whether they are here, or in memory of the card's (`camera`).
     float4 way_x;
     float4 way_y;
     float4 way_z;
@@ -40,6 +40,7 @@ RWTexture2D<uint> lit : register(u0);
 Texture2D<float> depth_in : register(t4);
 // How far each ray went, as the engine's resolve reads it.
 Texture2D<float4> went : register(t5);
+ByteAddressBuffer camera : register(t1, space1);
 RWTexture2D<uint> average_out : register(u1);
 // The same for the second program, in place of the samples.
 Texture2D<uint> average_in : register(t0);
@@ -156,14 +157,22 @@ static const float SECOND = 56.0;
 // How far a surface spreads what its ray found, as the square of a distance in the picture: what is mirrored stands as far behind the surface as the ray
 // went, and is spread by that part of the way to the eye.
 float spread_of(uint2 at, float roughness, float2 dims) {
+    float2 depths = float2(way_x.w, way_y.w);
+    float3 x = way_x.xyz, y = way_y.xyz, z = way_z.xyz;
+    if (way_z.w == 0.0) {
+        depths = asfloat(camera.Load2(0u));
+        x = asfloat(camera.Load3(8u));
+        y = asfloat(camera.Load3(20u));
+        z = asfloat(camera.Load3(32u));
+    }
     float far = went[at].x;
     // (-1 as the ray left it and 10000 behind the engine's filter: it found nothing. That filter turns the sign of others for reasons of its own.)
     bool nothing = far == -1.0 || abs(far) >= 9999.0;
     float ray = abs(far);
     float3 to = float3((float2(at) + 0.5) / dims * float2(2.0, -2.0) + float2(-1.0, 1.0), 1.0);
-    float eye = way_x.w / (way_y.w + 1.0 - depth_in[at]) * length(float3(dot(way_x.xyz, to), dot(way_y.xyz, to), dot(way_z.xyz, to)));
+    float eye = depths.x / (depths.y + 1.0 - depth_in[at]) * length(float3(dot(x, to), dot(y, to), dot(z, to)));
     float part = nothing ? 1.0 : ray / (eye + ray);
-    float wide = 0.5 * dims.x / length(float3(way_x.x, way_y.x, way_z.x)) * roughness * roughness * part;
+    float wide = 0.5 * dims.x / length(float3(x.x, y.x, z.x)) * roughness * roughness * part;
     return isfinite(eye) && eye > 0.0 && isfinite(wide) ? max(wide * wide - SHARP, 0.0) : 0.0;
 }
 
