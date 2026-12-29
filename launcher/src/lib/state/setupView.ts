@@ -253,6 +253,7 @@ const TOPIC: Record<string, CheckTopic> = {
   gpupref: 'card',
   vulkan_driver: 'card',
   hags: 'windows',
+  gamemode: 'windows',
   rebar: 'card',
   pagefile: 'windows',
   memory: 'windows',

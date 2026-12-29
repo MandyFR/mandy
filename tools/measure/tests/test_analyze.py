@@ -280,6 +280,18 @@ class AnalyzeTests(unittest.TestCase):
         self.assertIn("crash", report["flags"])
         self.assertEqual(report["capture"]["title_exit_code"], -1073741819)
 
+    def test_a_hung_card_is_device_removal(self):
+        # DXGI_ERROR_DEVICE_HUNG is 0x887A0006, -2005270522. -2005270524 is 0x887A0004, DXGI_ERROR_UNSUPPORTED.
+        code, report, _, _ = self.run_case(summary=support.make_summary(title_exit_code=-2005270522))
+        self.assertEqual(code, 1)
+        self.assertIn("device_removed", report["flags"])
+        log = support.GOOD_LOG.replace("title exited with 0", "title exited with -2005270522")
+        code, report, _, _ = self.run_case(log_text=log)
+        self.assertEqual(code, 1)
+        self.assertIn("device_removed", report["flags"])
+        code, report, _, _ = self.run_case(summary=support.make_summary(title_exit_code=-2005270524))
+        self.assertNotIn("device_removed", report["flags"])
+
     def test_title_exit_code_in_summary_is_device_removal(self):
         summary = support.make_summary(title_exit_code=-2005270523)
         code, report, _, _ = self.run_case(summary=summary)
@@ -622,6 +634,94 @@ class AnalyzeTests(unittest.TestCase):
             self.assertNotIn(leak, text)
         self.assertEqual(report["env"]["LEONIDA_DATA_DIR"], "<USER>")
         self.assertEqual(report["env"]["LEONIDA_GAME_DIR"], "<PATH>")
+
+    def test_device_and_namespace_paths_are_redacted(self):
+        # \\?\, \\.\ and \??\ in front of a UNC, a drive or a device path, and the NT \Device\ and
+        # \GLOBALROOT\Device\ forms, hold neither a drive letter nor the plain UNC's double backslash,
+        # so none of them was a path to the old rules; nor was a path rooted at the current drive's
+        # root (\Users\...) or a UNC written with forward slashes.
+        cases = {
+            r"\\?\UNC\srv1\share\alice\f.log": "<UNC>",
+            r"\\.\UNC\srv1\share\alice\f.log": "<UNC>",
+            r"\??\UNC\srv1\share\alice\f.log": "<UNC>",
+            r"\\?\UNC\srv1\share with space\f.log": "<UNC>",
+            r"\\?\C:\Users\alice\f.log": "<USER>",
+            r"\\.\C:\Users\alice\f.log": "<USER>",
+            r"\??\C:\Users\alice\f.log": "<USER>",
+            r"\\?\D:\private\capture.csv": "<PATH>",
+            r"\??\D:\private\capture.csv": "<PATH>",
+            r"\\?\HarddiskVolume3\Users\alice\f.log": "<PATH>",
+            r"\\?\Volume{e23b18c8-1e2f-4c1a-9a5d-2f6b8e0d1a2c}\Users\alice\f.log": "<PATH>",
+            r"\Device\HarddiskVolume3\Users\alice\f.log": "<PATH>",
+            r"\Device\HarddiskVolume3\Users\alice smith\f.log": "<PATH>",
+            r"\GLOBALROOT\Device\HarddiskVolume3\Users\alice\f.log": "<PATH>",
+            r"open \Users\alice\f.log": "open <USER>",
+            r"open=\Users\alice\f.log": "open=<USER>",
+            r"open \Users\alice smith\f.log --next": "open <USER> --next",
+            r"\Documents and Settings\alice\f.log": "<USER>",
+            r"\\wsl$\Ubuntu\home\alice\f.log": "<UNC>",
+            r"\\?\UNC\wsl$\Ubuntu\home\alice\f.log": "<UNC>",
+            "//wsl$/Ubuntu/home/alice/f.log": "<UNC>",
+            "//srv1/share/alice/f.log": "<UNC>",
+            "//srv1/share with space/alice/f.log": "<UNC>",
+            r"--share=\\?\UNC\srv1\share\alice\f.log": "--share=<UNC>",
+            "path=//srv1/share/alice/f.log": "path=<UNC>",
+            r'see "\Device\HarddiskVolume3\Users\alice\f.log"': 'see "<PATH>"',
+            r"see (//srv1/share/alice/f.log)": "see (<UNC>",  # brackets belong to the path, as ever
+        }
+        for text, want in cases.items():
+            out = analyze.redact(text)
+            self.assertEqual(out, want, text)
+            for part in ("srv1", "alice", "smith", "share with space", "HarddiskVolume3",
+                         "private", "capture.csv", "f.log"):
+                self.assertNotIn(part, out, text)
+
+    def test_json_escaped_device_paths_are_redacted(self):
+        # A value can reach redact() still JSON-escaped, its backslashes doubled: a string that was
+        # itself serialized holds every separator of these forms twice. The device and rooted rules
+        # run before the plain UNC one, so the doubled forms get the same tokens as the plain ones.
+        cases = {
+            r"\\\\?\\UNC\\srv1\\share\\alice\\f.log": "<UNC>",
+            r"\\??\\UNC\\srv1\\share\\alice\\f.log": "<UNC>",
+            r"\\\\.\\C:\\Users\\alice\\f.log": "<USER>",
+            r"\\??\\C:\\Users\\alice\\f.log": "<USER>",
+            r"\\\\?\\HarddiskVolume3\\Users\\alice\\f.log": "<PATH>",
+            r"\\\\?\\Volume{e23b18c8-1e2f-4c1a-9a5d-2f6b8e0d1a2c}\\Users\\alice\\f.log": "<PATH>",
+            r"\\Device\\HarddiskVolume3\\Users\\alice\\f.log": "<PATH>",
+            r"\\GLOBALROOT\\Device\\HarddiskVolume3\\Users\\alice\\f.log": "<PATH>",
+            r"open \\Users\\alice\\f.log": "open <USER>",
+            r"\\Documents and Settings\\alice\\f.log": "<USER>",
+        }
+        for text, want in cases.items():
+            self.assertEqual(analyze.redact(text), want, text)
+
+    def test_device_paths_in_env_and_args_are_redacted_in_the_report(self):
+        summary = support.make_summary(
+            env={
+                "LEONIDA_SHARE": r"\\?\UNC\srv1\share\alice\data",
+                "LEONIDA_DEVICE": r"\Device\HarddiskVolume3\Users\alice\data",
+                "LEONIDA_ROOTED": r"\Users\alice\data",
+            },
+            extra_args=r"--share //srv1/share/alice/data --root \Users\alice\cache",
+        )
+        code, report, md, paths = self.run_case(summary=summary)
+        self.assertEqual(code, 0)
+        text = paths["report"].read_text(encoding="utf-8") + "\n" + (md or "")
+        for leak in ("srv1", "alice", "HarddiskVolume3"):
+            self.assertNotIn(leak, text)
+        self.assertEqual(report["env"]["LEONIDA_SHARE"], "<UNC>")
+        self.assertEqual(report["env"]["LEONIDA_DEVICE"], "<PATH>")
+        self.assertEqual(report["env"]["LEONIDA_ROOTED"], "<USER>")
+
+    def test_device_path_rules_keep_comments_urls_and_escapes(self):
+        for text in (
+            "https://git.leonida.now/leonida/mandy/issues/663",
+            "// a plain comment, no server name behind the slashes",
+            "tools/measure", r"tools\measure", r"D3D12\Device\x", r"crate\Users\x", "1/2 rate", "./out/main-1", "~/leonida",
+            "keep the escapes \\d+ and \\n",
+            "abcdef0123456789" * 4,
+        ):
+            self.assertEqual(analyze.redact(text), text, text)
 
     def test_identity_hashes(self):
         files = {}

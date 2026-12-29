@@ -42,6 +42,7 @@
   "The Wine prefix is not made yet. Mandy makes it before the first start, with Microsoft's file in it.": "Префикс Wine ещё не создан. Mandy создаст его перед первым запуском, вместе с файлом Microsoft.",
   "This PC has more than one GPU. Windows may run the game on the integrated one (very slow, or 0xC0000409 crashes).": "В этом ПК несколько GPU. Windows может запустить игру на встроенном (очень медленно или с вылетами 0xC0000409).",
   "Turned off. The game needs one: crashes are likely.": "Выключен. Он нужен игре: вероятны вылеты.",
+  "Turned off. Turned on, Windows leaves more of the processor to the game and starts no update while you play.": "Выключен. Если включить, Windows оставляет игре больше процессора и не запускает обновления, пока ты играешь.",
   "Turned off: DLSS Frame Generation may not start.": "Выключено: генерация кадров DLSS может не запуститься.",
   "Unlocks native Streamline DLSS Frame Generation (2×–4×) on GeForce RTX 20/30 series (dashdogy/MFG-Unlocker).": "Открывает нативную генерацию кадров DLSS через Streamline (2×–4×) на GeForce RTX серий 20/30 (dashdogy/MFG-Unlocker).",
   "Up to {gb} GB": "До {gb} ГБ",
