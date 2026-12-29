@@ -854,7 +854,7 @@ pub const ON_A_MAC: &[(&str, OnMac)] = &[
     ("neural_scale", OnMac::Nothing),
     ("neural_local_tone", OnMac::Nothing),
     ("neural_auto_mask", OnMac::Nothing),
-    ("frame_generator", OnMac::Only(&["dlss", "mvfg"])),
+    ("frame_generator", OnMac::Only(&["dlss", "fsr", "mvfg"])),
     ("reflex", OnMac::Nothing),
     ("nvapi_cvv", OnMac::Nothing),
 ];
@@ -2032,7 +2032,7 @@ mod mac_tests {
         assert!(on_a_mac("upscaler").has("dlss"), "MetalFX goes by that name");
         assert!(on_a_mac("dlss_rr").has("on"), "MetalFX takes the grain out of traced light too");
         assert!(!on_a_mac("upscaler").has("xess"));
-        assert!(on_a_mac("frame_generator").has("mvfg"));
+        assert!(["fsr", "mvfg"].iter().all(|made_by| on_a_mac("frame_generator").has(made_by)) && !on_a_mac("frame_generator").has("xefg"));
         assert!(on_a_mac("color_saturation").has("0.5") && on_a_mac("no such option").has("on"));
         // Whatever a Mac has not of it, an option can be left alone.
         assert!(["upscaler", "reflex"].iter().all(|key| on_a_mac(key).has("default")));

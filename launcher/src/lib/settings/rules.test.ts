@@ -495,10 +495,10 @@ describe('runtimeNeeded (the one rule for the packages a card uses)', () => {
   test('a card not known yet counts as NVIDIA, without the MFG Unlocker and Ray Reconstruction', () => {
     expect(needed(null)).toEqual(['agility', 'sdl', 'fsr', 'dlss', 'streamline'])
   })
-  test('a Mac uses none of them, whether its chip is known yet or not: they are for Windows', () => {
+  test('a Mac uses AMD’s alone, whether its chip is known yet or not: the others are for Windows', () => {
     const agent = vi.spyOn(navigator, 'userAgent', 'get')
     agent.mockReturnValue('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)')
-    expect([needed('Apple M4 Max'), needed(null)]).toEqual([[], []])
+    expect([needed('Apple M4 Max'), needed(null)]).toEqual([['fsr'], ['fsr']])
     agent.mockRestore()
   })
   test('Ray Reconstruction is for RTX cards of any series, by their name or the series their number gives', () => {

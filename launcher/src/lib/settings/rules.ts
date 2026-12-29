@@ -310,7 +310,8 @@ const NVIDIA_PACKAGES = /^(dlss|streamline|mfg)/
  * problem.
  */
 export function runtimeNeeded(id: string, hardware: Card | null | undefined): boolean {
-  if (onMac()) return false
+  // (Frame generation: the other packages are for Windows, or for cards no Mac has.)
+  if (onMac()) return id === 'fsr'
   if (id === RAY_RECONSTRUCTION_PACKAGE) return hasDlss(hardware)
   return (!NVIDIA_PACKAGES.test(id) || !isKnownNonNvidia(hardware)) && (id !== 'mfg' || isRtx20or30(hardware))
 }

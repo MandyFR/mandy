@@ -135,6 +135,13 @@ fresh; run bash "$MANDY"; ok "$(said WINEDLLPATH)$(said LEONIDA_NATIVE_DLSS_PATH
 fresh; bridge; run LEONIDA_NATIVE_DLSS_PATH=mine WINEDLLPATH=/theirs bash "$MANDY"
 ok "$(said LEONIDA_NATIVE_DLSS_PATH) $(said WINEDLLPATH)" "mine $H/metalfx:/theirs" "what the player named stays"
 
+echo "-- AMD's frame generation, once the launcher has fetched it"
+fresh; run bash "$MANDY"; ok "$(said LEONIDA_FSR_PATH)" "" "without its files nothing is said of it"
+fresh; mkdir "$H/fsr"; run bash "$MANDY"; ok "$(said LEONIDA_FSR_PATH)" "" "nor of an empty folder: a download that broke off"
+: > "$H/fsr/amd_fidelityfx_loader_dx12.dll"; run bash "$MANDY"
+ok "$(said LEONIDA_FSR_PATH)" "Z:$(printf %s "$H/fsr" | tr / '\\')" "they lie with the player's things, where an update of the app leaves them"
+fresh; mkdir "$H/fsr"; : > "$H/fsr/amd_fidelityfx_loader_dx12.dll"; run LEONIDA_FSR_PATH=mine bash "$MANDY"; ok "$(said LEONIDA_FSR_PATH)" "mine" "what the player named stays"
+
 echo "-- what is missing is named, and nothing is started"
 missing() { ok "$CODE" 2 "$1: it stops"; has "$OUT" "$2" "$1: it is named"; ok "$(cat "$SAID")" "" "$1: nothing was started"; }
 fresh; rm "$W/bin/wine"; run bash "$MANDY"; missing "no Wine" "Wine"

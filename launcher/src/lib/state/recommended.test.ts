@@ -64,7 +64,7 @@ test('on a Mac the advice goes by the chip, and has nothing of NVIDIA’s or AMD
     upscaler: 'dlss',
     upscaler_mode: 'performance',
     frame_generation: '2x',
-    frame_generator: 'mvfg',
+    frame_generator: 'fsr',
   })
   // What a first start on a Mac begins with is as advised, but for the console (tools/macos/mandy.sh).
   const settings = await launcher({ upscaler: 'dlss', upscaler_mode: 'performance', frame_generation: '2x' })()

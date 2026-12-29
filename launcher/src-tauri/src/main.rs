@@ -480,16 +480,23 @@ fn stop_process(state: State<'_, Launcher>) -> Reply<()> {
 
 #[tauri::command]
 async fn runtime_status(leonida_exe: PathBuf) -> Reply<Vec<runtimes::Status>> {
-    // NVIDIA's, AMD's and Intel's parts are for their cards: a Mac has Apple's own, which come with D3DMetal.
-    if cfg!(target_os = "macos") {
-        return Ok(Vec::new());
-    }
     async_runtime::spawn_blocking(move || {
-        let root = process::runtime_dir(&leonida_exe).ok();
-        runtimes::list(root.as_deref())
+        let root = runtimes_root(&leonida_exe).ok();
+        runtimes::here(runtimes::list(root.as_deref()))
     })
     .await
     .map_err(|error| error.to_string())
+}
+
+/// The folder the packages lie in: that of leonida.exe. On a Mac the program is part of the app, which an update replaces whole: they lie with the player's things.
+fn runtimes_root(exe: &Path) -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = exe;
+        Ok(mac::home())
+    }
+    #[cfg(not(target_os = "macos"))]
+    process::runtime_dir(exe)
 }
 
 fn runtime_operation(
@@ -505,9 +512,9 @@ fn runtime_operation(
         !state.runner.busy(),
         "Stop the current LEONIDA operation before installing runtimes"
     );
-    let root = process::runtime_dir(exe)?;
+    let root = runtimes_root(exe)?;
     action(&root)?;
-    Ok(runtimes::list(Some(&root)))
+    Ok(runtimes::here(runtimes::list(Some(&root))))
 }
 
 #[tauri::command]

@@ -68,8 +68,8 @@ tools/macos/make-app.sh --program "/path/to/the folder with leonida.exe" --launc
 ```
 
 That `Mandy.app` has its icon in the Dock, and nothing of Apple's, Microsoft's or the game's in it. It plays with the native engine alone, takes the folders and the console `mandy.sh` had before it, and
-shows the settings a Mac has (`ON_A_MAC` in `crates/leonida-game/src/settings.rs`): DLSS is called MetalFX there, which is what answers to that name. Its advice goes by the chip. Windows' packages (SDL, FSR, Direct3D's own files)
-are neither fetched nor missed. **An engine in `scripts/native` of the program's folder goes over the one in `native/`** at the launcher's start, as after an update: a published folder with an engine built here in
+shows the settings a Mac has (`ON_A_MAC` in `crates/leonida-game/src/settings.rs`): DLSS is called MetalFX there, which is what answers to that name. Its advice goes by the chip. Of Windows' packages it
+fetches AMD's frame generation alone; the others (SDL, Direct3D's own files, NVIDIA's) are neither fetched nor missed. **An engine in `scripts/native` of the program's folder goes over the one in `native/`** at the launcher's start, as after an update: a published folder with an engine built here in
 `native/` loses the latter so, and `make-app.sh` makes no app of one. Tried twice on 28 December 2026: from PLAY to the world 31 and 26 s, from STOP to no program left 3 and 8 s, no address fault.
 
 **A window of the launcher in sight costs the game frames**, though nothing moves in it. The same street at noon, Series X, 1280x720 shown at 2560x1440 over the whole screen, frames a second of the engine some 15 to 25 s after the world was there:
@@ -114,8 +114,17 @@ Measured on the Mac above unless it says otherwise.
   each other by the card's clock. While the camera moves, one in some 27 of Apple's pictures has a black band across the left half of the middle row (960 by 16 texels of 1920 by 1080)
   and black dots every 16 texels below it: about two a second, in every one of eight films of the window, some 13 of the engine's frames apart. Neither waits before, between or behind its
   work, nor showing it later, other jitter, sizes or camera flags, the picture filled in beforehand, or either value of `D3DM_MTL4` changed that; without generated pictures, and with MVFG,
-  there was none. So MVFG makes them on a Mac unless `LEONIDA_NATIVE_FRAME_GENERATOR=dlss` asks for Apple's. MVFG's own fault is a torn outline around what moves fast. WinMac calls MetalFX
-  itself, not by this bridge. With `D3DM_ENABLE_METALFX=1` the card says it is NVIDIA's, and all programs would be made anew for one: it is not set, and not needed.
+  there was none. Around hair every other picture is torn when the camera turns fast. So Apple's makes them only if it is asked for (F1, or `LEONIDA_NATIVE_FRAME_GENERATOR=dlss`). WinMac calls
+  MetalFX itself, not by this bridge. With `D3DM_ENABLE_METALFX=1` the card says it is NVIDIA's, and all programs would be made anew for one: it is not set, and not needed.
+* **AMD's frame generation runs on D3DMetal, and is what a Mac takes by itself.** FSR 3.1.6, one picture to a frame, seen on an M4 Max at 1728x1080 made of 864x544 and of 1152x720: hair, arms and shadows
+  stay whole while the camera turns; what is left is a thin outline, and fingers that break up in a run, at some 26 of the engine's frames a second. Its three files (87 MB) are AMD's, and the launcher
+  fetches them from AMD's repository into `fsr` in Mandy's own folder (`~/Library/Application Support/Mandy`), checks their SHA-256, and `mandy.sh` names the folder. They are not part of the app.
+  Without them Mandy's own (MVFG) makes the pictures. Its upscaler is not offered on a Mac: it was not tried.
+* **Mandy's own looks for a motion both frames agree on, on a Mac.** The engine says how the ground moves and nothing of the shadow on it, and an arm that swings hides and bares what is behind it: MVFG
+  mixed both frames there, which is a ghost. Where they disagree it now tries no motion, and those close by (6, 24 and 96 texels away), and takes the one under which they agree. Measured on 45 pictures, each
+  made of the frames before and after one of the engine's own and compared with that: texels more than 64 of 255 off went from 0.233 to 0.189 % for who walks, and from 0.698 to 0.599 % for who runs; more than
+  24 off, from 1.75 to 1.48 % and from 3.99 to 3.31 %. A picture took the card 3.1 to 3.6 ms before, and 3.1 to 5.2 ms after (before the last change of how far it looks, which did not add a try). Not tried: driving, night, other Macs.
+  `LEONIDA_MVFG_OFF=nomatch` turns it off.
 * **A picture is on the screen for as long as its present says.** Generated pictures are sent every 15 to 18 ms at 60 a second, but the card is at the engine's next frame then, and was
   through with them 5 to 28 ms apart. (The window's queue has a high priority, which D3DMetal shows no sign of handing on.) By Apple's own figures for the window (`MTL_HUD_LOG_ENABLED=1`), on the 120 Hz screen of a MacBook,
   none was lost, and one in three stayed for one refresh too few or too many. Drawing them ahead of their time changed next to nothing (70 % right for 66 %), and `Present(1)` made it worse (51 %). With

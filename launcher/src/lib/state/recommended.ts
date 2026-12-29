@@ -45,8 +45,7 @@ function advisesFrameGeneration(hardware: Hardware): boolean {
 
 /** What the game generates with by itself on that card. */
 function generatorOf(hardware: Hardware): string {
-  if (isApple(hardware)) return 'mvfg'
-  return isNvidiaOrUnknown(hardware) ? 'dlss' : 'fsr'
+  return !isApple(hardware) && isNvidiaOrUnknown(hardware) ? 'dlss' : 'fsr'
 }
 
 /**

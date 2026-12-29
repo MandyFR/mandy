@@ -84,6 +84,8 @@ if [ -f "$lib/wine/x86_64-windows/nvngx-on-metalfx.dll" ] && [ -f "$lib/external
   export WINEDLLPATH="$fx${WINEDLLPATH:+:$WINEDLLPATH}" LEONIDA_NATIVE_DLSS_PATH="${LEONIDA_NATIVE_DLSS_PATH:-$(win "$fx/models")}"
   picture='upscaler = dlss\nupscaler_mode = performance\nframe_generation = 2x\n' size=2560x1440
 else picture= size=1920x1080; fi
+# AMD's frame generation, which the launcher fetches from AMD. (A folder without it is a download that broke off.)
+[ ! -f "$MANDY_HOME/fsr/amd_fidelityfx_loader_dx12.dll" ] || export LEONIDA_FSR_PATH="${LEONIDA_FSR_PATH:-$(win "$MANDY_HOME/fsr")}"
 # (Mandy's own file, once: a variable would keep the menu from changing it. What was measured with these: docs/macos.md.)
 if [ -n "$plays" ] && [ -n "$options" ] && [ ! -e "$options" ]; then
   # On a MacBook's own screen the size that fills it, as the menu recommends there (`suits_a_macs_own_screen` in leonida-game).

@@ -115,6 +115,8 @@ pub fn wrap_windows_command(
         match key.as_str() {
             // NVIDIA's own part cannot run here. mandy.sh names Apple's bridge to MetalFX in its place.
             "LEONIDA_DLSS_PATH" => {}
+            // AMD's lies with the player's things (`home`), where an update of the app leaves it. mandy.sh names that.
+            "LEONIDA_FSR_PATH" => {}
             _ if crate::wine::should_translate_env_value(key, &text) => {
                 child.env(key, to_wine_path(Path::new(text.as_ref())));
             }
@@ -443,7 +445,7 @@ mod tests {
         let mut config = Config::default();
         config.paths.leonida_exe = "/a program/leonida.exe".into();
         config.paths.game_dir = "/the game".into();
-        let envs = [("LEONIDA_CACHE_DIR", "/a cache"), ("LEONIDA_DLSS_PATH", "/a program/dlss"), ("LEONIDA_LANGUAGE", "fr")];
+        let envs = [("LEONIDA_CACHE_DIR", "/a cache"), ("LEONIDA_DLSS_PATH", "/a program/dlss"), ("LEONIDA_FSR_PATH", "/a program/fsr"), ("LEONIDA_LANGUAGE", "fr")];
         let envs = envs.map(|(key, value)| (key.to_owned(), OsString::from(value)));
         let args = ["run".into(), "/the game/game.exe".into(), "--execute".into()];
         let child = wrap_windows_command(&config, Path::new("/base"), &config.paths.leonida_exe, Path::new("/a program"), &args, &envs, false).unwrap();
@@ -452,6 +454,7 @@ mod tests {
         let of = |name: &str| child.get_envs().find(|(key, _)| *key == name).and_then(|(_, value)| Some(value?.to_string_lossy().into_owned()));
         assert_eq!((of("LEONIDA_CACHE_DIR").as_deref(), of("LEONIDA_LANGUAGE").as_deref()), (Some(r"Z:\a cache"), Some("fr")));
         assert_eq!(of("LEONIDA_DLSS_PATH"), None, "mandy.sh names Apple's");
+        assert_eq!(of("LEONIDA_FSR_PATH"), None, "AMD's lie in Mandy's own folder there, and mandy.sh names it");
         assert_eq!((of("MANDY_GAME_DIR").as_deref(), of("MANDY_PROGRAM").as_deref()), (Some("/the game"), Some("/a program")));
     }
 

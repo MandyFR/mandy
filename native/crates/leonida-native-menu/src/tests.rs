@@ -363,8 +363,8 @@ fn a_mac_has_its_own_rows_and_words() {
             assert!(names(&menu, "frame_generator").contains(&"XeFG".to_owned()));
         } else {
             assert_eq!(names(&menu, "upscaler"), ["Off", "MetalFX"]);
-            assert_eq!(names(&menu, "frame_generator"), ["MetalFX", "MVFG"]);
-            assert_eq!(menu.choices(option("frame_generator")).unwrap().shown(), "MVFG", "what it takes by itself");
+            assert_eq!(names(&menu, "frame_generator"), ["MetalFX", "FSR", "MVFG"]);
+            assert_eq!(menu.choices(option("frame_generator")).unwrap().shown(), "FSR", "what it takes by itself, with AMD's files");
         }
         go(&mut menu, option("upscaler"));
         let about = menu.view(Live::default(), None).detail.unwrap().text;

@@ -548,7 +548,7 @@ mod tests {
             assert!(of(&pc, key).is_some() && of(&mac, key).is_none(), "{key}");
         }
         assert_eq!(of(&mac, "upscaler").unwrap(), ["off", "dlss"]);
-        assert_eq!(of(&mac, "frame_generator").unwrap(), ["dlss", "mvfg"]);
+        assert_eq!(of(&mac, "frame_generator").unwrap(), ["dlss", "fsr", "mvfg"]);
         assert_eq!(of(&mac, "dlss_rr"), of(&pc, "dlss_rr"));
         assert!(!of(&mac, "resolution").unwrap().contains(&"5120x2160"), "not of the native engine's");
         assert!(mac.iter().all(|def| def.native.as_ref() == Some(&def.choices)), "nothing is there that does nothing");

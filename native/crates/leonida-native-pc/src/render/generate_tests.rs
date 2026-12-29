@@ -103,9 +103,9 @@ fn whoever_can_does_it_unless_one_is_named() {
     assert_eq!(who(0), [Dlss, Dlss, Fsr, Mvfg, Dlss]);
     assert_eq!((who(1), who(2), who(3)), ([Dlss; 5], [Fsr; 5], [Mvfg; 5]));
     assert_eq!((who(5), who(4)), ([Generator::Xefg; 5], [Ditto; 5]));
-    // On a Mac DLSS is Apple's, some of whose pictures have a black band (docs/macos.md): only if it is asked for.
+    // On a Mac DLSS is Apple's, which tears hair and has a black band in some pictures (docs/macos.md): only if it is asked for. AMD's is the cleanest there.
     let mac = |number| [[true; 4], [true, false, true, true], [true, false, false, false], [false; 4]].map(|can| chosen(number, can, true));
-    assert_eq!((mac(0), mac(1)), ([Mvfg, Mvfg, Dlss, Dlss], [Dlss; 4]));
+    assert_eq!((mac(0), mac(1)), ([Fsr, Mvfg, Dlss, Dlss], [Dlss; 4]));
 }
 
 #[test]

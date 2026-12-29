@@ -198,8 +198,8 @@ pub(crate) fn default_of(o: usize, instead: Option<&str>, own: Option<f64>, dlss
         return Some(v);
     }
     match def.target {
-        // (By itself this engine takes Mandy's own there: `render/generate.rs`.)
-        Target::FrameGenerator if i18n::is_for_a_mac() => named("mvfg"),
+        // (By itself this engine takes AMD's there, whose files the launcher fetches, and Mandy's own without them: `render/generate.rs`.)
+        Target::FrameGenerator if i18n::is_for_a_mac() => named("fsr"),
         Target::Upscaler | Target::FrameGenerator => named(if dlss { "dlss" } else { "fsr" }),
         target if target.layer_default().is_some() => named(crate::does::usual_text(def)),
         _ => own,

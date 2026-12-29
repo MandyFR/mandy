@@ -903,6 +903,16 @@ fn commit(dir: &Path, staged: Staged<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Whether the package of that id is any use there: on a Mac (`mac`) AMD's frame generation alone, which runs on Apple's Direct3D too.
+fn is_for(id: &str, mac: bool) -> bool {
+    !mac || id == "fsr"
+}
+
+/// Those of use on this system.
+pub fn here(all: Vec<Status>) -> Vec<Status> {
+    all.into_iter().filter(|status| is_for(status.id, cfg!(target_os = "macos"))).collect()
+}
+
 /// "Install All Missing" installs `package`: missing, and not one installed only on request (Intel's XeSS, only
 /// when XeFG or XeSS is picked).
 fn in_install_all(package: &Package, current: &Status) -> bool {
@@ -995,7 +1005,7 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
         return Ok(());
     }
     let mut errors = Vec::new();
-    for package in PACKAGES {
+    for package in PACKAGES.iter().filter(|package| is_for(package.id, cfg!(target_os = "macos"))) {
         let current = status(root, package);
         if in_install_all(package, &current)
             && let Err(error) = install_one(app, &client, root, package, &current)
@@ -1226,6 +1236,15 @@ mod tests {
             install_archive(file, &dir, package.members, pin, size, signer_to_check(package), authenticode_signer).unwrap();
             assert!(status(root.path(), package).status == State::Verified, "{id}");
         }
+    }
+
+    /// The other packages are for Windows, or for cards no Mac has.
+    #[test]
+    fn a_mac_has_amds_frame_generation_alone() {
+        let of = |mac: bool| PACKAGES.iter().filter(|package| is_for(package.id, mac)).map(|package| package.id).collect::<Vec<_>>();
+        assert_eq!((of(true), of(false).len()), (vec!["fsr"], PACKAGES.len()));
+        let here: Vec<_> = here(list(None)).iter().map(|status| status.id).collect();
+        assert_eq!(here, of(cfg!(target_os = "macos")));
     }
 
     #[test]

@@ -80,7 +80,7 @@ function shortList({ id, source }: LayoutRow, definitions: readonly Definition[]
   const list = SHORT_LISTS[id] ?? []
   const there = onMac() && source.kind === 'setting' && definitions.find(({ key }) => key === source.key)?.choices
   if (!there) return list
-  const wanted = id === 'frame_generator' ? ['default', 'mvfg', 'dlss'] : list
+  const wanted = id === 'frame_generator' ? ['default', 'fsr', 'mvfg', 'dlss'] : list
   return wanted.filter((value) => value === 'default' || there.includes(value))
 }
 

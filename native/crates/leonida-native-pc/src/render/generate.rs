@@ -127,8 +127,8 @@ pub(crate) fn for_xefg() -> Option<crate::classic::dlssfg::XefgInputs> {
     })
 }
 
-/// Whom the settings' number means: if they leave it open, DLSS where it makes any, else FSR where that does, else MVFG. On a Mac (`mac`) MVFG first: DLSS
-/// is Apple's there, by a bridge of D3DMetal's, and one in some 27 of its pictures has a black band across while the camera moves (docs/macos.md).
+/// Whom the settings' number means: if they leave it open, DLSS where it makes any, else FSR where that does, else MVFG. On a Mac (`mac`) DLSS comes
+/// last: it is Apple's there, by a bridge of D3DMetal's, which tears hair and has a black band across some pictures while the camera moves (docs/macos.md).
 fn chosen(who: u32, can: [bool; ALL], mac: bool) -> Generator {
     match who {
         1 => Generator::Dlss,
@@ -137,6 +137,7 @@ fn chosen(who: u32, can: [bool; ALL], mac: bool) -> Generator {
         MVFG => Generator::Mvfg,
         DITTO => Generator::Ditto,
         _ => match can {
+            [_, true, ..] if mac => Generator::Fsr,
             [_, _, true, _] if mac => Generator::Mvfg,
             [false, true, ..] => Generator::Fsr,
             [false, false, true, _] => Generator::Mvfg,

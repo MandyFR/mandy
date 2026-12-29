@@ -44,7 +44,7 @@ describe('the choices on a Mac', () => {
   })
   const told = [
     { key: 'upscaler', choices: ['off', 'dlss'] },
-    { key: 'frame_generator', choices: ['dlss', 'mvfg'] },
+    { key: 'frame_generator', choices: ['dlss', 'fsr', 'mvfg'] },
     { key: 'frame_generation', choices: ['off', '2x', '3x', '4x', '5x', '6x'] },
   ] as Definition[]
   const offered = (id: string, current = 'default') =>
@@ -62,7 +62,7 @@ describe('the choices on a Mac', () => {
     ])
     vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)')
     expect(offered('upscaler')).toEqual(['default', 'off', 'dlss'])
-    expect(offered('frame_generator')).toEqual(['default', 'mvfg', 'dlss'])
+    expect(offered('frame_generator')).toEqual(['default', 'fsr', 'mvfg', 'dlss'])
     expect(offered('frame_generation', 'off')).toEqual(['off', '2x', '3x', '4x'])
     expect(offered('console', 'series-x')).toEqual(['series-s', 'series-x', 'ps5-pro'])
     // What the file has already stays on view.
