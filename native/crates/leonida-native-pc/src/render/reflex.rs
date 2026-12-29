@@ -537,7 +537,7 @@ extern "system" fn ticking(state: usize) -> usize {
     // SAFETY: what the detour left there: the engine's function, with this signature.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(TICKING.load(Acquire)) };
     tick_begins();
-    let done = super::tick::timed(|| original(state));
+    let done = super::tick::timed(|| crate::engine::turns::timed(|| original(state)));
     tick_ends();
     // (What leaving the game asks of it, on this thread of its.)
     leonida_native_usual::updated();

@@ -406,6 +406,7 @@ impl State {
         if done == 0 || now - before > 1_000_000 {
             return;
         }
+        super::turns::recorded(u64::from(done));
         let mut t = self.tally.lock().unwrap_or_else(PoisonError::into_inner);
         t.frames += 1;
         t.jobs += u64::from(jobs);

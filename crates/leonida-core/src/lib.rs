@@ -23,6 +23,7 @@ mod processors;
 pub mod runinfo;
 pub mod switch;
 pub mod title_code;
+pub mod turns;
 pub mod watched;
 
 pub use processors::processors;

@@ -335,6 +335,11 @@ impl Group {
 }
 
 impl Function {
+    /// How long the title's is.
+    pub fn len(&self) -> usize {
+        self.code.length()
+    }
+
     /// How its first five bytes are, which a jump to ours takes the place of, if all of its code
     /// is the one known.
     ///
