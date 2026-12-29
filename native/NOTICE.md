@@ -1544,3 +1544,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/shaders/stretch.hlsl` (`clean`), `screen.hlsl` (`lifted` in HDR)
 
 - After Tequila 0.8.2 (`6d9d9136`, `0bb9b166`, `7d757965`, `b2ede9d7`, GPL-3.0-or-later); the second is after VK 0.9.2 #1272 (GPL-3.0-or-later) there.
+
+`crates/leonida-native-pc/src/render/crawl.rs` (`WELL`, `Run`)
+
+- From Darner (`0904cb4e`, trustno1-coder, GPL-3.0-or-later): a card that goes well first and crawls later is full, and no copies for NVIDIA's cards under
+  Wine. That only looks at the world count, how many are enough, and that older notes do not count any more, is ours.

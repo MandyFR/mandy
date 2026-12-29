@@ -172,6 +172,11 @@ six frames after the last one went (frames that count, see below). It is card me
   driver or Windows says tells such a PC apart, and why it is so is not known. So where the frames looked at (`clock.rs`) take the card 180 ms or more, and it is not more than a tenth over its memory, a
   note goes into `card-by-copies.txt` beside the settings, the log says so, and the next starts go by copies. If the card crawls by copies
   too, the note says so and they are not tried again. It counts for this card, driver and Windows; `LEONIDA_NATIVE_RENDER_GPU_UPLOAD` goes before it.
+  Such a PC crawls from the first picture of the world on. A card that needed less than 90 ms at three looks while somebody played (a look comes with every
+  3,600th frame, so that is some minutes) and crawls then is a full one, and nothing is written down. The notes of 2.2.3 and 2.2.4,
+  "copies" and "no use", which did not tell the two apart, no longer count: a player whose PC does need copies sees it crawl for one start more, until the new
+  note is there, and one whose card was only full goes without copies again from the next start on. NVIDIA's cards under Wine never go by copies for a note's sake: the frames' data would be ordinary
+  memory, and one PC lost the card at both starts that did so.
 * **Under Wine** Direct3D 12 is somebody else's, and tiles of a reserved buffer go another way through the driver than buffers of their own. Whether the
   card reads there what the processor wrote is looked at (`alike.rs`): once as the first frame is over, with memory that nobody else has, by each of a
   tile's 16 pages, through a window and as a buffer of its own ("at the start the card ..."); and later now and then in the memory in use. The log
