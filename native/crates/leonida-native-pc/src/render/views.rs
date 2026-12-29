@@ -448,6 +448,7 @@ impl Vacant {
 struct Editions<T> {
     recording: usize,
     current: usize,
+    // Both direct indexing and the file views' tables are volatile: only sent lists freeze a descriptor until their fence passes.
     sent: [usize; 2],
     /// What each heap still shows. The plain slot holds the latest view, even after several changes or a reuse.
     behind: [Map<u32, Option<T>>; 2],
