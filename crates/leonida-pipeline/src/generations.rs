@@ -228,7 +228,7 @@ pub fn sweep_after(root: &Path, current: &str, policy: &Policy, may: &dyn Fn(boo
         if name == current {
             continue;
         }
-        if name.starts_with(TRASH) {
+        if is_our_bin(name) {
             trash.push(entry.path());
         } else if is_fan(name) {
             if holds_entries_only(&entry.path()) {
@@ -985,5 +985,15 @@ mod tests {
         assert!(swept.freed >= 142, "{}", swept.freed);
         assert_eq!(swept.removed, [gen_name(0xa)]);
         assert!(!root.0.join(".trash-1-0").exists() && !old.exists());
+    }
+
+    /// A folder that only starts like a bin is not one of the cache's: it stays.
+    #[test]
+    fn a_folder_that_is_not_a_bin_is_kept() {
+        let root = Root::new("notbin");
+        std::fs::create_dir_all(root.0.join(".trash-notes")).unwrap();
+        root.generation(&gen_name(0xb), NOW, NOW, 0);
+        sweep(&root.0, &gen_name(0xb), &policy(NOW)).unwrap();
+        assert!(root.0.join(".trash-notes").exists());
     }
 }
