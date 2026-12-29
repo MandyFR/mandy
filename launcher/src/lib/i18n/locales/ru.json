@@ -76,6 +76,8 @@
   "check.driver.fix": "Скачать новый драйвер",
   "check.driver.title": "Драйвер NVIDIA",
   "check.gamefiles.title": "Файлы игры",
+  "check.gamemode.fix": "Включить",
+  "check.gamemode.title": "Игровой режим Windows",
   "check.gpu.fix": "Открыть выпуски Mandy",
   "check.gpu.title": "Видеокарта",
   "check.gpupref.fix": "Выбрать производительный GPU",

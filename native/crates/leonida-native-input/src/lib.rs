@@ -13,6 +13,7 @@ pub mod aim;
 pub mod beside;
 mod chord_gate;
 mod controls_ini;
+mod create_tap;
 pub mod dualsense;
 mod engine;
 mod engine_haptics;

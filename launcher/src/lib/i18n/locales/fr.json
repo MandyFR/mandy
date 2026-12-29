@@ -76,6 +76,8 @@
   "check.driver.fix": "Obtenir le dernier pilote",
   "check.driver.title": "Pilote NVIDIA",
   "check.gamefiles.title": "Fichiers du jeu",
+  "check.gamemode.fix": "Activer",
+  "check.gamemode.title": "Mode Jeu de Windows",
   "check.gpu.fix": "Ouvrir les versions de Mandy",
   "check.gpu.title": "Carte graphique",
   "check.gpupref.fix": "Utiliser le GPU hautes performances",

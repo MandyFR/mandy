@@ -138,6 +138,7 @@ fn gathered(fps: f64, shown: &mut Shown, output: (u32, u32)) -> PanelData {
         card: pill::card_busy(),
         shaders_left: crate::pipeline::compiling(),
         times: shown.times.oldest_first(),
+        latency: leonida_core::latency::newest(),
         vram: super::live_figures().1,
         ram: facts::memory().map(|[total, free, _]| Ram {
             game: crate::host::process_memory().0 >> 20,

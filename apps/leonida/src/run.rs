@@ -246,6 +246,8 @@ pub fn run(
     crate::many_doors::install(&hash, image.base());
     crate::no_model::install(&hash, image.base());
     crate::sound_effects::install(&hash, image.base());
+    crate::lists_of_returns::install(&hash, image.base());
+    crate::vehicle_search::install(&hash, image.base());
     crate::script_rate::install(&hash, image.base());
     crate::record_sets::install(&hash, image.base());
     crate::water_order::install(&hash, image.base());
