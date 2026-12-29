@@ -88,6 +88,7 @@ What `bindings.rs` of `crates/leonida-native-pack` bridges:
    where the title traces such rays (`LEONIDA_NATIVE_SHADER_RAY_SOUND=0`: as it is for the others).
    For AMD's cards all of ours are compiled without the `fast` flag as well (`-Gis`), as in the usual engine
    (`LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS=0`: as they are for the others).
+   In `amd-64-later` one program of the fog is the translation in place of ours (`LEONIDA_NATIVE_SHADER_FOG_TRANSLATED=0`: ours).
 5. **Which signature elements share a row**: the validator wants those of one register in the order of the elements, and one interpolation mode for all.
    95 and 6 programs of an earlier port's converter had it otherwise.
 
@@ -168,7 +169,8 @@ for AMD's cards (`emit::set_radeon`, all of it an earlier port's, see `NOTICE.md
 Which kind a card is goes by its number (`leonida_native_pack::is_rdna2`, and `Radeon::of` in the renderer's `card.rs`). NVIDIA's programs are the same as before, byte for byte.
 
 **RX 7000 cards (`amd-64-rdna3`)** have the programs of the later ones, but for six pixel programs that ask once, as they begin, whether a lane is a helper, and
-not in each round of the loops that take their lanes apart (`emit/mod.rs`, `HELPERS`): AMD's driver hung in them. Under Wine they are `amd-64-later`.
+not in each round of the loops that take their lanes apart (`emit/mod.rs`, `HELPERS`): AMD's driver hung in them. And one program of the fog is ours
+there, where the later ones have the translation (`ours.rs`, `TRANSLATED_LATER`). Under Wine they are `amd-64-later`.
 
 ## Intel's cards (`intel-32`)
 

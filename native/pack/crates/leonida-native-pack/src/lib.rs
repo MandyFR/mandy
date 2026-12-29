@@ -1369,6 +1369,16 @@ mod tests {
         assert!(ours::all(), "one of ours cannot be read");
     }
 
+    /// The pack `amd-64-later` has the translation of the fog's tiles of class 4; the packs of all other cards are as they were.
+    #[test]
+    fn a_later_radeon_alone_has_that_fog_translated() {
+        for hash in ours::TRANSLATED_LATER {
+            assert!(!ours::has_for(hash, false, true), "{hash:016x}: ours stands in the RX 9000's pack");
+            assert!(ours::has_for(hash, false, false) && !ours::has_for(hash, true, false), "{hash:016x}: another card's program is not the one it was");
+            assert!(emit::without_lean(|| ours::has(hash)), "{hash:016x}: no Radeon, and ours is not taken");
+        }
+    }
+
     /// Only a Radeon takes the forms without the `fast` flag, and they are the same programs to all that is around them.
     #[test]
     fn a_radeon_alone_has_exact_forms() {

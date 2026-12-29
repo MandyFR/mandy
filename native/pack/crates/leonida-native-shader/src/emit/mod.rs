@@ -498,6 +498,13 @@ fn heap_indices_apart() -> bool {
     radeon().is_some() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_HEAP_INDICES_APART").ok().as_deref()))
 }
 
+/// `LEONIDA_NATIVE_SHADER_FOG_TRANSLATED` (on; `0` off, [`on_by_default`]): in the pack `amd-64-later` (the RX 9000 cards, Radeons nobody knows here, and
+/// under Wine the RX 7000 ones) one program of the fog is the translation in place of ours (`TRANSLATED_LATER` in the pack's `ours.rs`). In [`crate::SWITCHES`].
+pub fn fog_translated() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    radeon() == Some(Radeon::Later) && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_FOG_TRANSLATED").ok().as_deref()))
+}
+
 /// `LEONIDA_NATIVE_SHADER_LIGHT_APART` (on; `0` off, [`on_by_default`]): on an RX 6000 card the light around, too, says of its places in the heap that
 /// they differ between the lanes (`shader.rs`, `LIGHT_AROUND`). In [`crate::SWITCHES`].
 fn light_apart() -> bool {

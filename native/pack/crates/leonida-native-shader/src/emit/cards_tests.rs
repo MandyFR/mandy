@@ -267,3 +267,14 @@ fn a_listed_program_fences_each_access_to_its_groups_memory_on_every_card() {
     assert!(!fences_its_group(ANY) && !lowering_of(ANY).group_fence);
     assert!(GROUP_FENCES.iter().all(|&h| lowering_of(h).group_fence));
 }
+
+/// One kind of Radeon alone has that program of the fog translated: no other, and no card of another maker.
+#[test]
+fn the_later_radeons_alone_have_the_fog_translated() {
+    for (card, translated) in [(None, false), (Some(Radeon::Rdna2), false), (Some(Radeon::Rdna3), false), (Some(Radeon::Later), true)] {
+        TEST_RADEON.set(card);
+        let is = super::fog_translated();
+        TEST_RADEON.set(None);
+        assert_eq!(is, translated, "{card:?}");
+    }
+}
