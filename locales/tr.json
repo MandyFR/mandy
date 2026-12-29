@@ -429,8 +429,6 @@
         "look.start.fixed": "Ortam veya komut satırı tarafından sabitlendi: burada değiştirilmez.",
         "look.start.fog_filter.about": "Sis ve dumanda ışığın hareket ettiği yerlerde tekrarlanan deseni düzeltir. Kapalıyken oyunun kendi görüntüsünü görürsün.",
         "look.start.fog_filter.label": "Daha pürüzsüz sis ve duman",
-        "look.start.fps_line.about": "Oyunun üstünde saniyedeki kare sayısını gösteren küçük bir satır. Yerel motor bunu henüz çizmiyor.",
-        "look.start.fps_line.label": "Kare hızı satırı",
         "look.start.gas_rise_ms.about": "Basılı tutulan tuşun arabada veya teknede tam gaza ulaşma süresi. Kısa dokunuş hafif kalır. Klavyeyle sürüş gerekir.",
         "look.start.gas_rise_ms.label": "Klavyede yumuşak gaz",
         "look.start.graphics_preset.about": "Daha çok kare, daha az ince görüntü: en hızlı upscaling ve daha hafif dokular. Kapatınca kendi ayarların geri gelir.",

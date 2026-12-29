@@ -430,8 +430,6 @@
         "look.start.fixed": "Fijado por el entorno o la línea de órdenes: aquí no se cambia.",
         "look.start.fog_filter.about": "Iguala el patrón que se repite en la niebla y el humo donde su luz se mueve. Desactivado, ves la imagen del juego.",
         "look.start.fog_filter.label": "Niebla y humo más suaves",
-        "look.start.fps_line.about": "Una línea pequeña sobre el juego con las imágenes por segundo. El motor nativo aún no la dibuja.",
-        "look.start.fps_line.label": "Línea de imágenes por segundo",
         "look.start.gas_rise_ms.about": "Lo que tarda una tecla mantenida en llegar a fondo, en coche o en barco. Un toque corto es suave. Requiere conducir con el teclado.",
         "look.start.gas_rise_ms.label": "Acelerador progresivo con el teclado",
         "look.start.graphics_preset.about": "Más imágenes por segundo, imagen menos fina: el upscaling más rápido y texturas más ligeras. En «No» vuelven tus ajustes.",
