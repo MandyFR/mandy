@@ -266,6 +266,16 @@ impl ForBack {
     }
 }
 
+/// Whether the textures come back that Windows moved out ([`Card::fetch_back`]), and whether they stop for want of room.
+fn comes_back(asked: Option<&str>, intel: bool) -> (bool, bool) {
+    match asked.map(str::trim) {
+        Some("0" | "off" | "false" | "no") => (false, false),
+        Some("whole") => (true, false),
+        Some("1" | "on" | "true" | "yes") => (true, true),
+        _ => (!intel, true),
+    }
+}
+
 /// What comes after `now` in [`Card::fetch_back`], and how much is left outside as it is; nothing: it stays as it is. (origin: NOTICE.md)
 fn back_step(now: Back, stayed: u64, outside: u64, has: ForBack) -> Option<(Back, u64)> {
     let wanted = outside >= stayed + OUTSIDE && has.begin;
@@ -1314,15 +1324,12 @@ impl Card {
     /// does not say which. So when there is room again all textures of the files, which go first, move into new heaps, a few at a time: new memory is the
     /// card's. What stays outside after that is something else, or does not fit: only when more comes to it is it tried again. When the room runs out
     /// meanwhile they stop, and begin again once there is some for as long as the first time. (`LEONIDA_NATIVE_FETCH_BACK=0`: it stays there; `whole`: they
-    /// never stop.)
+    /// never stop.) On Intel's cards only if it is asked for (`1`): of 15 whose players sent the log of a lost card 4 had done it, 3 of them were in the
+    /// middle of it; none of 13 of other makes had.
     pub(super) fn fetch_back(&self, outside: u64, used: u64, room: u64) {
         /// Whether they move at all, and whether they stop for want of room.
         static ASKED: OnceLock<(bool, bool)> = OnceLock::new();
-        let (moves, stops) = *ASKED.get_or_init(|| match std::env::var("LEONIDA_NATIVE_FETCH_BACK").as_deref().map(str::trim) {
-            Ok("0") => (false, false),
-            Ok("whole") => (true, false),
-            _ => (true, true),
-        });
+        let (moves, stops) = *ASKED.get_or_init(|| comes_back(std::env::var("LEONIDA_NATIVE_FETCH_BACK").ok().as_deref(), super::card::intels()));
         if self.keep_heaps.load(Relaxed) || !moves {
             return;
         }
@@ -3349,6 +3356,18 @@ mod tests {
             }
         }
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn textures_come_back_by_themselves_but_on_intels_cards() {
+        for none in [None, Some(""), Some("?")] {
+            assert_eq!([false, true].map(|intel| comes_back(none, intel).0), [true, false], "{none:?}");
+        }
+        for intel in [false, true] {
+            assert_eq!([Some("1"), Some(" on ")].map(|asked| comes_back(asked, intel)), [(true, true); 2]);
+            assert_eq!(comes_back(Some("whole"), intel), (true, false));
+            assert_eq!(comes_back(Some("0"), intel), (false, false));
+        }
     }
 
     /// Windows moved something out: when there is room all textures move into heaps of their own time, and are the same as before. Only when more is outside
