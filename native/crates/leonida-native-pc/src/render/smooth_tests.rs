@@ -45,6 +45,9 @@ pub(in crate::render) fn red(word: u32) -> f32 {
     (word & 511) as f32 * 2f32.powi((word >> 27) as i32 - 24)
 }
 
+/// The pattern of the frames alone.
+const EVEN: fog::Does = fog::Does { even: true, lone: false };
+
 fn light(v: f32) -> u32 {
     let e = v.log2().floor() as i32 + 1;
     let m = (v / 2f32.powi(e - 9)).round() as u32;
@@ -70,7 +73,7 @@ fn a_pattern_of_four_points_in_fog_is_evened_out_and_edges_stay() {
     // (How sure the engine is: in the last two bits.)
     fill(&gpu, &clear, |x, y| if near(x) { 0 } else { [800, 400][usize::from(new(x, y))] } | (x % 4) << 30);
     fill(&gpu, &depth, |x, _| if near(x) { 2f32 } else { 50.0 }.to_bits());
-    gpu.run(|list| fog::record(&gpu.device, list, &lit, &clear, &depth).unwrap());
+    gpu.run(|list| fog::record(&gpu.device, list, &lit, &clear, &depth, EVEN).unwrap());
     let (after, through) = (texels(&gpu, &lit), texels(&gpu, &clear));
     // The mean of four by four points, of which seven are new.
     let mean = (9.0 + 7.0 * 4.0) / 16.0;
@@ -87,8 +90,44 @@ fn a_pattern_of_four_points_in_fog_is_evened_out_and_edges_stay() {
     // What is even stays as it is, to the bit.
     fill(&gpu, &lit, |_, _| light(0.75));
     fill(&gpu, &depth, |_, _| 0f32.to_bits());
-    gpu.run(|list| fog::record(&gpu.device, list, &lit, &clear, &depth).unwrap());
+    gpu.run(|list| fog::record(&gpu.device, list, &lit, &clear, &depth, EVEN).unwrap());
     assert!(texels(&gpu, &lit).iter().flatten().all(|w| *w == light(0.75)));
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
+/// One point of each block of 8 by 4 that the engine traces comes out wrong on some cards: two by two points here, sixteen and eight apart.
+#[test]
+fn lone_dots_in_fog_go_and_a_beam_stays() {
+    let _one = held(&ONE);
+    let Some(gpu) = Gpu::get() else { return };
+    let all = Textures::new(&gpu.device).unwrap();
+    const SIZE: [u32; 2] = [96, 48];
+    let [lit, clear, depth] = [(0xb00, 42), (0xc00, 24), (0xd00, 41)].map(|(o, f)| made(&all, o, SIZE, f));
+    let dot = |x: u32, y: u32| (4..6).contains(&(x % 16)) && (6..8).contains(&(y % 8));
+    let beam = |x: u32| (60..63).contains(&x);
+    let after = |dots: bool, even: bool, lone: bool| {
+        fill(&gpu, &lit, |x, y| light(if beam(x) { 3.0 } else if dots && dot(x, y) { 8.0 } else { 1.0 }));
+        fill(&gpu, &clear, |x, y| if dots && dot(x, y) { 100 } else { 800 } | (x % 4) << 30);
+        fill(&gpu, &depth, |x, _| if x < 30 { 5f32 } else { 50.0 }.to_bits());
+        gpu.run(|list| fog::record(&gpu.device, list, &lit, &clear, &depth, fog::Does { even, lone }).unwrap());
+        (texels(&gpu, &lit), texels(&gpu, &clear))
+    };
+    let near_the_beam = |x: u32| (52..72).contains(&x);
+    for even in [false, true] {
+        let (shown, _) = after(true, even, false);
+        assert!(shown.iter().flat_map(|row| &row[..50]).any(|w| red(*w) > 1.5), "the dots show without it");
+        let ((clean, through), (wanted, _)) = (after(true, even, true), after(false, even, false));
+        for (x, y) in (3..45).flat_map(|y| (3..93).map(move |x| (x, y))) {
+            let (v, of, c) = (red(clean[y][x]), red(wanted[y][x]), through[y][x]);
+            // (Two of the dots' columns lie in reach of the beam, and may be as bright as that.)
+            assert!((v - of).abs() < 0.02 || near_the_beam(x as u32) && v < 3.01, "{x} {y}: {v}, not {of}");
+            assert_eq!((c & 1023, c >> 30), (800, x as u32 % 4), "{x} {y}");
+        }
+        assert!((20..28).all(|y| red(clean[y][61]) > 0.95 * red(wanted[y][61])), "the beam is as bright as before");
+    }
+    // Fog without such dots, and nothing evened out: to the bit as it was.
+    let (same, _) = after(false, false, true);
+    assert!(same.iter().all(|row| row.iter().zip(0..).all(|(w, x)| *w == light(if beam(x) { 3.0 } else { 1.0 }))));
     assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
 }
 
@@ -374,7 +413,7 @@ fn what_the_filters_cost() {
         panes::forget();
         println!("double glass, {what}: {:.3} ms", timed(&|list| drop(panes::record(&gpu.device, list, &layer).unwrap())));
     }
-    println!("fog: {:.3} ms", timed(&|list| fog::record(&gpu.device, list, &lit, &clear, &depth).unwrap()));
+    println!("fog: {:.3} ms", timed(&|list| fog::record(&gpu.device, list, &lit, &clear, &depth, EVEN).unwrap()));
 
     const SIZE: [u32; 2] = [2560, 1440];
     let [rays, distances, given] = [(0x400, 42), (0x500, 34), (0x600, 26)].map(|(o, f)| made(&all, o, SIZE.map(|s| s / 2), f));
