@@ -1059,6 +1059,73 @@ fn ns_of_views() {
     );
 }
 
+/// By how many things a block has, and with which views.
+#[test]
+#[ignore = "a measurement"]
+fn ns_of_shares() {
+    let _one = alone();
+    let Some(base) = ready() else { return };
+    with_arctangent(base);
+    grid_functions(base);
+    crate::testing::with_own_block(
+        |_| (),
+        || {
+            let room = Room::new();
+            let of = |some: &[Kind], lamps: usize| [some, &vec![Kind::Lamp; lamps]].concat();
+            use Kind::{Far, Player, Sun};
+            for (name, kinds) in [
+                ("player", of(&[Player], 0)),
+                ("far", of(&[Far], 0)),
+                ("sun", of(&[Sun], 0)),
+                ("1 lamp", of(&[], 1)),
+                ("5 lamps", of(&[], 5)),
+                ("24 lamps", of(&[], 24)),
+                ("player, far, sun", of(&[Player, Far, Sun], 0)),
+                ("and 4 lamps", of(&[Player, Far, Sun], 4)),
+                ("and 13 lamps", of(&[Player, Far, Sun], 13)),
+            ] {
+                for count in [16, 24, 32, 48, 64, 96, 128, 192, 320] {
+                    let wide = (count as f32).sqrt() * 2.2;
+                    let mut random = Random(35);
+                    let mut all: Vec<_> = (0..150)
+                        .map(|_| {
+                            let world = World::new(&mut random, &kinds, 0);
+                            let place = world.eye.map(|v| v + random.between(-50.0, 50.0));
+                            let eye = world.eye;
+                            let things = Things::new(&mut random, count, false, place, wide, eye);
+                            (world, things)
+                        })
+                        .collect();
+                    let mut best = [f64::MAX; 2];
+                    let from = std::time::Instant::now();
+                    while from.elapsed().as_millis() < 150 {
+                        for (ours, best) in [false, true].into_iter().zip(&mut best) {
+                            // (The first is not counted: the one before has left its own.)
+                            for time in 0..4 {
+                                let from = std::time::Instant::now();
+                                for (world, things) in &mut all {
+                                    let at = things.hidden.from;
+                                    things.hidden.all[at..at + count].fill(0);
+                                    let rows = things.rows();
+                                    ask(world, &rows, count, &room, ours);
+                                }
+                                if time > 0 {
+                                    *best = best.min(from.elapsed().as_secs_f64() * 1e9 / 150.0);
+                                }
+                            }
+                        }
+                    }
+                    let less = (best[1] / best[0] - 1.0) * 100.0;
+                    println!(
+                        "{name}, {count}: {:.0} ns the title's, {:.0} ns ours, {less:+.0} %",
+                        best[0], best[1],
+                    );
+                }
+            }
+        },
+    );
+}
+
 /// What the title is told of things that are torn.
 static TORN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 

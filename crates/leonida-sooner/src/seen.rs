@@ -9,7 +9,8 @@
 //! - [`gather`]: the title fills the columns, and [`sift`] then finds what no view needs to be
 //!   asked about;
 //! - [`test`]: one view and a block, by kind ([`plain`], [`camera`], [`distant`]); what is none of
-//!   those the title does;
+//!   those the title does (the sun's view, and what is far where a block has few things: it is
+//!   as soon there);
 //! - [`listed`]: the lines, and [`emitted`]: what becomes of them ([`emit`]);
 //! - [`covered`], [`box_covered`], [`drawn`]: whether a box is behind what stands in front, by the
 //!   title's small picture ([`boxes`], [`depths`]);
@@ -389,8 +390,7 @@ pub(crate) unsafe extern "win64" fn test(
         let done = left == Some(0)
             || plain::test(context, table, many, view, channels)
             || camera::test(context, table, many, view)
-            || distant::test(context, table, many, view, channels)
-            || left.is_none() && sift::closed(table, many, 1 << id);
+            || many >= distant::FEW && distant::test(context, table, many, view, channels);
         if !done {
             title_fn::<Test>(TEST)(context, out, rows, count, view, channels);
         }

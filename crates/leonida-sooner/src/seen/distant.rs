@@ -26,7 +26,8 @@ const ANGLES: usize = 0x7a0;
 const EYE: usize = 0x610;
 const NEAR: usize = 0x580;
 
-const FEW: usize = 64;
+/// With fewer things than these the title is as soon.
+pub(super) const FEW: usize = 48;
 const IDLE: u64 = 1 << 3 | 1 << 4 | 1 << 7;
 const WANTED: u64 = 1 << 1 | 1 << 12 | 1 << 13 | 1 << 18 | 1 << 40 | 1 << 41 | 1 << 44;
 const CHANNELS: u32 = 1 << 2;
@@ -305,8 +306,7 @@ pub(super) unsafe fn test(
             && block & APART == 0
             && read::<usize>(view + LISTS) == 0
             && read::<f32>(context + SPREAD).partial_cmp(&0.0) != Some(Ordering::Greater);
-        // (With few things the title is as soon.)
-        if !known || count < FEW || rows.radius.is_null() || rows.distance.is_null() {
+        if !known || rows.radius.is_null() || rows.distance.is_null() {
             return false;
         }
         let tall = read::<[f32; 4]>(base() + LEAST_TALL);

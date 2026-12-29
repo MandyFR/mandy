@@ -190,8 +190,13 @@ pub(super) unsafe fn bounds(grid: usize, shape: usize) -> Option<[__m128; 2]> {
 #[target_feature(enable = "avx2,fma,popcnt,bmi1,bmi2")]
 pub(super) unsafe fn covers(grid: usize, around: *const __m128) -> bool {
     unsafe {
-        let around = around.read();
         let cell = read::<f32>(grid + CELL);
+        // (What reaches less far than half of it cannot hold it.)
+        let wide = f32::from(read::<u8>(grid + COLUMNS)) * cell;
+        if 2.0 * _mm_cvtss_f32(_mm_permute_ps::<0xff>(around.read())) < wide {
+            return false;
+        }
+        let around = around.read();
         let origin = read::<__m128>(grid + ORIGIN);
         let columns = f32::from(read::<u8>(grid + COLUMNS));
         let lines = f32::from(read::<u8>(grid + LINES));
