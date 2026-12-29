@@ -938,44 +938,52 @@ describe('resetTab', () => {
 describe('applyMfgDefault', () => {
   const hardware = (gpu: string) => ({ gpu, vramBytes: null, logicalCores: 8, os: 'Windows' })
 
-  test('turns the MFG Unlocker on once for an RTX 20/30, writes DLSS 2x, and saves it', async () => {
+  test('turns the MFG Unlocker on once for an RTX 20/30, writes only the DLSS generator, and saves it', async () => {
     const { store, commands } = setup()
     await store.applyMfgDefault(hardware('NVIDIA GeForce RTX 3090'))
     await store.flush()
     expect(store.config.launch.useMfgUnlocker).toBe(true)
-    expect(store.values).toMatchObject({ frame_generator: 'dlss', frame_generation: '2x' })
-    expect(commands.saveSettings).toHaveBeenCalledWith('C:/data', { frame_generator: 'dlss', frame_generation: '2x' })
+    expect(store.values).toEqual({ frame_generator: 'dlss' })
+    expect(commands.saveSettings).toHaveBeenCalledWith('C:/data', { frame_generator: 'dlss' })
     expect(commands.saveConfig).toHaveBeenCalledTimes(1)
     store.setLaunch('useMfgUnlocker', false)
     await store.applyMfgDefault(hardware('NVIDIA GeForce RTX 3090'))
     await store.flush()
     expect(store.config.launch.useMfgUnlocker).toBe(false)
   })
-  test('keeps a 3x and FSR already in the file as the switch does: DLSS generator, 3x stays', async () => {
+  test('keeps a generator already in the file, and never touches frame generation', async () => {
     const { store, commands } = setup({}, {}, { frame_generation: '3x', frame_generator: 'fsr' })
     await store.loadValues()
     await store.applyMfgDefault(hardware('NVIDIA GeForce RTX 3090'))
     await store.flush()
-    expect(store.values).toMatchObject({ frame_generator: 'dlss', frame_generation: '3x' })
-    expect(commands.saveSettings).toHaveBeenCalledWith('C:/data', { frame_generator: 'dlss' })
+    expect(store.config.launch.useMfgUnlocker).toBe(true)
+    expect(store.values).toEqual({ frame_generation: '3x', frame_generator: 'fsr' })
+    expect(commands.saveSettings).not.toHaveBeenCalled()
+    expect(commands.saveConfig).toHaveBeenCalledTimes(1)
   })
-  test('waits for the first settings read before it writes what the switch adds', async () => {
+  test('writes nothing when the file already names DLSS', async () => {
+    const { store, commands } = setup({}, {}, { frame_generation: '2x', frame_generator: 'dlss' })
+    await store.loadValues()
+    await store.applyMfgDefault(hardware('NVIDIA GeForce RTX 3090'))
+    await store.flush()
+    expect(store.config.launch.useMfgUnlocker).toBe(true)
+    expect(store.values).toEqual({ frame_generation: '2x', frame_generator: 'dlss' })
+    expect(commands.saveSettings).not.toHaveBeenCalled()
+  })
+  test('waits for the first settings read before it writes the DLSS generator', async () => {
     const reading = deferred<Values>()
-    const { store, commands } = setup(
-      { loadSettings: () => reading.promise },
-      {},
-      { frame_generation: '3x', frame_generator: 'fsr' },
-    )
+    const { store, commands } = setup({ loadSettings: () => reading.promise })
     void store.loadValues()
     const applying = store.applyMfgDefault(hardware('NVIDIA GeForce RTX 3090'))
     await Promise.resolve()
     expect(commands.saveSettings).not.toHaveBeenCalled()
-    reading.resolve({ frame_generation: '3x', frame_generator: 'fsr' })
+    reading.resolve({})
     await applying
     await store.flush()
-    expect(store.values).toMatchObject({ frame_generator: 'dlss', frame_generation: '3x' })
+    expect(store.values).toEqual({ frame_generator: 'dlss' })
+    expect(commands.saveSettings).toHaveBeenCalledWith('C:/data', { frame_generator: 'dlss' })
   })
-  test('turns it off on another card as the switch does: DLSS frame generation goes off too', async () => {
+  test('turns the option off on another card but leaves the game settings alone', async () => {
     const build = boot()
     build.config.launch.useMfgUnlocker = true
     const { store, commands } = setup({}, { config: build.config }, { frame_generation: '2x', frame_generator: 'dlss' })
@@ -983,8 +991,8 @@ describe('applyMfgDefault', () => {
     await store.applyMfgDefault(hardware('NVIDIA GeForce RTX 4090'))
     await store.flush()
     expect(store.config.launch.useMfgUnlocker).toBe(false)
-    expect(store.values).toMatchObject({ frame_generation: 'off', frame_generator: 'dlss' })
-    expect(commands.saveSettings).toHaveBeenCalledWith('C:/data', { frame_generation: 'off' })
+    expect(store.values).toEqual({ frame_generation: '2x', frame_generator: 'dlss' })
+    expect(commands.saveSettings).not.toHaveBeenCalled()
     expect(commands.saveConfig).toHaveBeenCalledTimes(1)
   })
   test('leaves it off on another card without a save', async () => {
