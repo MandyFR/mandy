@@ -1650,3 +1650,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/engine/small.rs` (`cells`), `src/render/estimate.rs` (what reflections gather), `src/render/structures.rs` (the order of what is unpacked) and `../apps/leonida/src/cutscene_question.rs`
 
 - After Darner (`171b59a8`, `ee044498`, `19d01ee0`, `602a3fa7`, GPL-3.0-or-later); the cells' width was found by larp-more-better and Tequila.
+
+`../apps/leonida/src/many_doors.rs`, `no_model.rs` and `sound_effects.rs`
+
+- After Coroq (v1.6.0, GPL-3.0-or-later).
