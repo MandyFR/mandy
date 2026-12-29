@@ -180,7 +180,7 @@
         "look.key.none": "keine",
         "look.key.online_chat": "In den Chat schreiben (online)",
         "look.key.online_accept": "Annehmen, was man dir gibt (online)",
-        "look.key.press": "Drücke eine Taste oder eine seitliche Maustaste. {0} bricht ab, Entf entfernt die Taste.",
+        "look.key.press": "Drücke eine Taste oder eine Maustaste. {0} bricht ab, Entf entfernt die Taste.",
         "look.key.radio_wheel": "Radio",
         "look.key.reload": "Ducken, zurück (B)",
         "look.key.right_stick_drag": "Rechter Stick per Maus (halten)",

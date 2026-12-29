@@ -5,10 +5,12 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use leonida_core::pad::{Letters, US_LETTERS, beside};
+
 use crate::files;
 use crate::usual::{
-    self, CLASSIC_PRESET, CONTROLS, ControlMeta, as_printed, clean_binding, function_keys, function_place, layout_char, normalize_rebind_vk, parse_ini_text, parse_vk, refused_keys, remove_ini_keys,
-    upsert_ini_key, vk_name,
+    self, CLASSIC_PRESET, CONTROLS, ControlMeta, ROWLESS, as_printed, clean_binding, function_keys, function_place, keys_named, layout_char, lines_on_foot, normalize_rebind_vk, not_on_foot,
+    parse_ini_text, parse_vk, placed, refused_keys, remove_ini_keys, upsert_ini_key, vk_name,
 };
 
 /// A set of keys.
@@ -22,9 +24,6 @@ pub(crate) enum Layout {
 /// In the order they are chosen from, with the names of the file and the keys of their texts.
 pub(crate) const LAYOUTS: [(Layout, &str, &str); 3] =
     [(Layout::Classic, "classic", "look.layout.classic"), (Layout::Modern, "modern", "look.layout.modern"), (Layout::Custom, "custom", "look.layout.custom")];
-
-/// Keys of the layouts that have no row in the menu, and the ones they have without a line (Modern's).
-const ROWLESS: [(&str, &str); 5] = [("confirm", "ENTER"), ("cancel", "BACKSPACE"), ("pause", "P"), ("map", "M"), ("melee", "none")];
 
 /// The keys of the program itself: first person, the trainer, this menu, the figures. 0: none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -40,7 +39,12 @@ pub(crate) struct Controls {
     text: String,
     entries: HashMap<String, String>,
     unread: Option<String>,
+    /// The keys the player's keyboard has where a US one has its letters.
+    letters: Letters,
 }
+
+/// The keys that turn the camera, by the lines this engine reads them from; they have no row.
+const LOOK: [(&str, u8); 4] = [("look_up", b'I'), ("look_left", b'J'), ("look_down", b'K'), ("look_right", b'L')];
 
 fn meta(control: &str) -> Option<&'static ControlMeta> {
     CONTROLS.iter().find(|m| m.key == control)
@@ -66,7 +70,7 @@ impl Controls {
             Ok(text) => (text.unwrap_or_default(), None),
             Err(e) => (String::new(), Some(e.to_string())),
         };
-        let mut new = Controls { path, entries: parse_ini_text(&text), text, unread };
+        let mut new = Controls { path, entries: parse_ini_text(&text), text, unread, letters: US_LETTERS };
         // (A file that is Classic, by its name or as it names no key, says every key of it from now on, as the usual engine writes it.)
         let named = new.entries.contains_key("profile");
         if new.named() == Some(Layout::Classic) || !named && !binding_lines().iter().any(|line| new.entries.contains_key(*line)) {
@@ -89,8 +93,49 @@ impl Controls {
         std::iter::once(control).chain(names.iter().copied()).find_map(|name| self.entries.get(name)).map(String::as_str)
     }
 
-    /// The keys of a control: `Space, B`, `none`.
+    /// The player's keyboard has these letters; whether that is another one than before. The file stays as it is.
+    pub(crate) fn has_keyboard(&mut self, letters: Letters) -> bool {
+        std::mem::replace(&mut self.letters, letters) != letters
+    }
+
+    /// The letters for the controls on foot that a file of the player's own does not name: at their places, but where one of its lines has that key.
+    fn defaults(&self) -> Letters {
+        let rows = CONTROLS.iter().filter(|m| function_place(m.key).is_none() && !not_on_foot(m.key)).map(|m| (m.key, m.default_text));
+        let unsaid = rows.chain(ROWLESS).filter(|(key, _)| self.line(key).and_then(clean).is_none());
+        let used: Vec<u8> = unsaid.flat_map(|(_, keys)| vks(keys)).chain(LOOK.map(|(_, letter)| letter)).collect();
+        beside(self.letters, |letter| used.contains(&letter), &keys_named(&self.entries, &lines_on_foot(&[])))
+    }
+
+    /// The keys of a control as they are played: `Space, B`, `none`. Those of a ready-made layout are places on a US keyboard, as are those of a control
+    /// that no line names; what the player set is the key they named.
     pub(crate) fn keys_of(&self, control: &str) -> String {
+        let keys = self.said_of(control);
+        if function_place(control).is_some() || self.letters == US_LETTERS {
+            return keys;
+        }
+        match self.layout() {
+            Layout::Custom if self.line(control).and_then(clean).is_some() => keys,
+            Layout::Custom if !not_on_foot(control) => placed(&keys, &self.defaults()),
+            _ => placed(&keys, &self.letters),
+        }
+    }
+
+    /// The left or right click (`Mouse1`, `Mouse2`) where it shoots or aims by itself: not where the control is on a button of the mouse, nor where another
+    /// one on foot has the click.
+    fn click_of(&self, control: &str) -> Option<&'static str> {
+        let (name, click, other) = match control {
+            "shoot_key" => ("Mouse1", 1, "aim_key"),
+            "aim_key" => ("Mouse2", 2, "shoot_key"),
+            _ => return None,
+        };
+        let own = |control: &str| vks(&self.keys_of(control));
+        let elsewhere = keys_named(&self.entries, &lines_on_foot(&["shoot_key", "aim_key", "confirm", "cancel"]));
+        let free = !own(control).iter().any(|vk| matches!(vk, 1 | 2 | 4..=6)) && !own(other).contains(&click) && !elsewhere.contains(&click);
+        free.then_some(name)
+    }
+
+    /// The keys of a control as the file has them, or the layout: by the names of a US keyboard where they are places.
+    fn said_of(&self, control: &str) -> String {
         if let Some(place) = function_place(control) {
             let vk = function_keys(&self.entries)[place];
             return if vk == 0 { "none".into() } else { vk_name(vk) };
@@ -102,14 +147,16 @@ impl Controls {
 
     /// The same for the player to read, with the signs of their own keyboard.
     pub(crate) fn shown(&self, control: &str) -> Option<String> {
-        Some(self.keys_of(control)).filter(|keys| keys != "none").map(|keys| as_printed(&keys, layout_char))
+        let keys = Some(self.keys_of(control)).filter(|keys| keys != "none");
+        let all: Vec<String> = self.click_of(control).map(str::to_owned).into_iter().chain(keys).collect();
+        (!all.is_empty()).then(|| as_printed(&all.join(", "), layout_char))
     }
 
     /// The layout the keys are of.
     pub(crate) fn layout(&self) -> Layout {
         let same = |of: &dyn Fn(&str) -> &'static str| {
             let controls = CONTROLS.iter().filter(|m| function_place(m.key).is_none() && !m.key.starts_with("online_")).map(|m| m.key);
-            controls.chain(ROWLESS.iter().map(|(key, _)| *key)).all(|key| vks(&self.keys_of(key)) == vks(of(key)))
+            controls.chain(ROWLESS.iter().map(|(key, _)| *key)).all(|key| vks(&self.said_of(key)) == vks(of(key)))
         };
         let modern = |key: &str| meta(key).map(|m| m.default_text).or_else(|| ROWLESS.iter().find(|r| r.0 == key).map(|r| r.1)).unwrap_or("none");
         match self.named() {
@@ -172,6 +219,10 @@ impl Controls {
         for key in controls.chain(ROWLESS.iter().map(|(key, _)| *key)) {
             text += &format!("{key} = {}\n", known(self.keys_of(key)));
         }
+        let look = if self.layout() == Layout::Custom { self.defaults() } else { self.letters };
+        for (key, letter) in LOOK {
+            text += &format!("{key} = {}\n", vk_name(look[usize::from(letter - b'A')]));
+        }
         let flag = |on: bool| u8::from(on);
         text += &format!("sensitivity = {}\ninvert_y = {}\n", self.sensitivity(), flag(self.on("invert_y", false)));
         text += &format!("wheel_invert = {}\nkeyboard_driving = {}\n", flag(self.on("wheel_invert", false)), flag(self.keyboard_driving()));
@@ -224,19 +275,37 @@ impl Controls {
     pub(crate) fn put(&mut self, control: &str, keys: &str) -> Result<(), String> {
         let meta = meta(control).ok_or("nobody knows it")?;
         let was = self.layout();
-        self.said_whole(was);
+        self.said_whole(was, function_place(control).is_none());
         self.change(&[(meta.key, meta.aliases, keys)])?;
         // (Another key makes a layout the player's own, but for the program's own keys.)
         if function_place(control).is_none() && self.layout() != was { self.set("profile", "custom") } else { Ok(()) }
     }
 
-    /// Before one key of a layout changes the file says the others: without them it would be of another one.
-    fn said_whole(&mut self, layout: Layout) {
-        if layout == Layout::Classic {
-            for (key, keys) in CLASSIC_PRESET {
-                if !self.text.lines().any(|l| l.split_once('=').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(key))) && self.entries.get(*key).is_some_and(|now| now == keys) {
-                    self.text = upsert_ini_key(&self.text, key, &[], keys);
+    /// Before one key of a layout changes the file says the others: without them it would be of another one. Where the layout ends with it (`here`), they
+    /// are said as they are on the player's keyboard: from then on the lines are keys and no places.
+    fn said_whole(&mut self, layout: Layout, here: bool) {
+        let on = if here { self.letters } else { US_LETTERS };
+        let lines: Vec<(&str, &str)> = match layout {
+            Layout::Classic => CLASSIC_PRESET.to_vec(),
+            Layout::Modern => {
+                let rows = CONTROLS.iter().filter(|m| function_place(m.key).is_none() && !m.key.starts_with("online"));
+                rows.map(|m| (m.key, m.default_text)).chain(ROWLESS).collect()
+            }
+            Layout::Custom => return,
+        };
+        let moved = |keys: &str| placed(keys, &on) != keys;
+        // (One line of the aircraft's in a file, and it is the whole of them for the usual engine.)
+        let flies = lines.iter().any(|(key, keys)| key.starts_with("flight") && moved(keys));
+        for (key, keys) in lines {
+            let unsaid = || !self.text.lines().any(|l| l.split_once('=').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(key))) && self.entries.get(key).is_some_and(|now| now == keys);
+            if moved(keys) || flies && key.starts_with("flight") || layout == Layout::Classic && unsaid() {
+                let aliases = meta(key).map_or(&[][..], |m| m.aliases);
+                for alias in aliases {
+                    self.entries.remove(*alias);
                 }
+                let now = placed(keys, &on);
+                self.text = upsert_ini_key(&self.text, key, aliases, &now);
+                self.entries.insert(key.to_owned(), now);
             }
         }
     }
@@ -247,12 +316,19 @@ impl Controls {
     }
 
     pub(crate) fn back_to_usual(&mut self, control: &str) -> Result<(), String> {
-        self.put(control, Self::usual_of(control))
+        let keys = placed(Self::usual_of(control), &self.letters);
+        // (There already, by its place: the layout stays what it is.)
+        if self.letters != US_LETTERS && vks(&self.keys_of(control)) == vks(&keys) {
+            return Ok(());
+        }
+        self.put(control, &keys)
     }
 
     /// Every key as the layout has it; the rest of the file stays.
     pub(crate) fn take(&mut self, layout: Layout) -> Result<(), String> {
-        if layout != Layout::Custom {
+        if layout == Layout::Custom {
+            self.said_whole(self.layout(), true);
+        } else {
             let lines = binding_lines();
             self.text = remove_ini_keys(&self.text, &lines);
             self.entries.retain(|key, _| !lines.contains(&key.as_str()));
@@ -339,6 +415,123 @@ mod tests {
         }
         c.reset().unwrap();
         assert_eq!((c.layout(), c.sensitivity(), c.functions().menu), (Layout::Classic, 1.0, 0x70));
+    }
+
+    /// What `leonida_core::pad::letters_in_layout` gives on other keyboards.
+    const AZERTY: Letters = *b"QBCDEFGHIJKLMNOPARSTUVZXYW";
+    const QWERTZ: Letters = *b"ABCDEFGHIJKLMNOPQRSTUVWXZY";
+    const DVORAK: Letters = *b"AXJE\xBEUIDCHTNMBRL\xDEPOYGK\xBCQF\xBA";
+
+    fn on(at: &Folder, text: Option<&str>, letters: Letters) -> Controls {
+        let mut c = of(at, text);
+        c.has_keyboard(letters);
+        c
+    }
+
+    /// The keys of `controls`, as the menu shows them and as the engine is told them, which are the same.
+    fn told<const N: usize>(c: &Controls, controls: [&str; N]) -> [String; N] {
+        let whole = parse_ini_text(&c.whole());
+        controls.map(|control| {
+            let keys = c.keys_of(control);
+            assert_eq!(vks(&whole[control]), vks(&keys), "{control}");
+            keys
+        })
+    }
+
+    #[test]
+    fn a_ready_made_layout_is_by_the_place_of_its_keys() {
+        let at = Folder::new("place");
+        const WAYS: [&str; 6] = ["move_up", "move_left", "move_down", "move_right", "cover", "aim_key"];
+        // Every line of the Classic layout in the file, as F1 writes it.
+        let mut every = CLASSIC_PRESET.iter().fold(String::new(), |text, (key, keys)| text + &format!("{key} = {keys}\n"));
+        every += "profile = classic\n";
+        for text in [None, Some(every.as_str())] {
+            let _ = std::fs::remove_file(at.0.join("controls.ini"));
+            let c = on(&at, text, AZERTY);
+            assert_eq!((c.layout(), told(&c, WAYS)), (Layout::Classic, ["Z", "Q", "S", "D", "A, Mouse3", "W"].map(String::from)));
+            assert_eq!(told(&c, ["view", "flight_yaw_left", "flight_pitch_down"]), ["V, M", "A, Num7", "Z, Num8"]);
+        }
+        assert_eq!(std::fs::read_to_string(at.0.join("controls.ini")).unwrap(), every, "the file keeps the names of a US keyboard");
+        let c = on(&at, Some("profile = modern\n"), QWERTZ);
+        assert_eq!((c.layout(), told(&c, WAYS)), (Layout::Modern, ["W", "A", "S", "D", "Q", "Y"].map(String::from)));
+        assert_eq!(told(&c, ["online_chat"]), ["Z"]);
+        // Signs are keys as good as letters, and the keys that turn the camera have their places too.
+        let c = on(&at, Some("profile = modern\n"), DVORAK);
+        assert_eq!(told(&c, WAYS), ["Comma", "A", "O", "E", "Quote", "Semicolon"]);
+        let whole = parse_ini_text(&c.whole());
+        assert_eq!(["look_up", "look_left", "look_down", "look_right"].map(|key| whole[key].as_str()), ["C", "H", "T", "N"]);
+    }
+
+    #[test]
+    fn the_players_own_lines_are_the_keys_they_name_and_the_rest_goes_round_them() {
+        let at = Folder::new("own");
+        let c = on(&at, Some("profile = custom\nmove_up = W\nmove_left = A\ncover = Q\naim_key = Z\n"), AZERTY);
+        assert_eq!(told(&c, ["move_up", "move_left", "cover", "aim_key"]), ["W", "A", "Q", "Z"]);
+        let c = on(&at, Some("move_up = Z\nmove_left = Q\n"), AZERTY);
+        assert_eq!(told(&c, ["move_up", "move_left", "cover", "aim_key"]), ["Z", "Q", "A", "W"]);
+        // Z is another control's: forward keeps its letter, and what would have had that one its own.
+        let c = on(&at, Some("interact = Z\n"), AZERTY);
+        assert_eq!(told(&c, ["interact", "move_up", "aim_key", "cover"]), ["Z", "W", "Z", "A"]);
+    }
+
+    #[test]
+    fn another_key_for_one_control_leaves_the_others_where_they_are() {
+        let at = Folder::new("others");
+        let all = |c: &Controls| CONTROLS.iter().filter(|m| m.key != "jump").map(|m| (m.key, vks(&c.keys_of(m.key)))).collect::<Vec<_>>();
+        for letters in [US_LETTERS, AZERTY, QWERTZ, DVORAK] {
+            for text in ["profile = classic\n", "profile = modern\n"] {
+                let mut c = on(&at, Some(text), letters);
+                let before = all(&c);
+                c.bind("jump", Some(b'J')).unwrap();
+                // As it is played on, and as the file is read at the next start.
+                for c in [&c, &{ let mut c = Controls::open(at.0.join("controls.ini")); c.has_keyboard(letters); c }] {
+                    assert_eq!((c.layout(), c.keys_of("jump").as_str()), (Layout::Custom, "J"));
+                    assert_eq!(all(c), before, "{letters:?} {text}");
+                }
+            }
+        }
+        // The key of the menu is of no layout: the lines stay places.
+        let mut c = on(&at, Some("profile = classic\n"), AZERTY);
+        c.bind("menu_key", Some(0x7A)).unwrap();
+        assert_eq!((c.layout(), c.keys_of("move_up").as_str()), (Layout::Classic, "Z"));
+        // The layout called one's own keeps the keys there are.
+        c.take(Layout::Custom).unwrap();
+        assert_eq!((c.layout(), told(&c, ["move_up", "cover"])), (Layout::Custom, ["Z", "A, Mouse3"].map(String::from)));
+    }
+
+    #[test]
+    fn a_key_back_as_usual_is_the_one_at_its_place() {
+        let at = Folder::new("usual");
+        let mut c = on(&at, Some("move_up = K\nprofile = custom\n"), AZERTY);
+        c.back_to_usual("move_up").unwrap();
+        assert_eq!((c.keys_of("move_up").as_str(), c.layout()), ("Z", Layout::Custom));
+        // One that is there already changes nothing.
+        let mut c = on(&at, Some("profile = classic\n"), AZERTY);
+        c.back_to_usual("move_up").unwrap();
+        assert_eq!((c.keys_of("move_up").as_str(), c.layout()), ("Z", Layout::Classic));
+    }
+
+    #[test]
+    fn another_keyboard_gives_its_keys_and_leaves_the_file() {
+        let at = Folder::new("keyboard");
+        let mut c = of(&at, Some("profile = classic\n"));
+        assert!(!c.has_keyboard(US_LETTERS), "the one it has");
+        assert!(c.has_keyboard(AZERTY));
+        assert_eq!(c.keys_of("move_up"), "Z");
+        assert!(c.has_keyboard(US_LETTERS));
+        assert_eq!(c.keys_of("move_up"), "W");
+        assert_eq!(std::fs::read_to_string(at.0.join("controls.ini")).unwrap(), "profile = classic\n");
+    }
+
+    #[test]
+    fn the_clicks_stand_with_the_keys_that_shoot_and_aim() {
+        let at = Folder::new("clicks");
+        let shown = |text: &str| ["shoot_key", "aim_key"].map(|key| of(&at, Some(text)).shown(key).unwrap_or_else(|| "none".into()));
+        assert_eq!(shown("profile = classic\n"), ["Mouse1, X", "Mouse2, Z"]);
+        assert_eq!(shown("shoot_key = none\n"), ["Mouse1", "Mouse2, Z"]);
+        assert_eq!(shown("shoot_key = Mouse2\naim_key = Mouse1\n"), ["Mouse2", "Mouse1"]);
+        assert_eq!(shown("jump = Mouse1\nshoot_key = none\n"), ["none", "Mouse2, Z"]);
+        assert_eq!(shown("horn = Mouse1\nconfirm = Enter, Mouse2\n"), ["Mouse1, X", "Mouse2, Z"]);
     }
 
     #[test]

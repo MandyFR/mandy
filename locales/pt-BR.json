@@ -176,7 +176,7 @@
         "look.key.none": "nenhuma",
         "look.key.online_chat": "Escrever na conversa (online)",
         "look.key.online_accept": "Aceitar o que te dão (online)",
-        "look.key.press": "Pressione uma tecla ou um botão lateral do mouse. {0} cancela, Del remove a tecla.",
+        "look.key.press": "Pressione uma tecla ou um botão do mouse. {0} cancela, Del remove a tecla.",
         "look.key.radio_wheel": "Rádio",
         "look.key.reload": "Agachar, voltar (B)",
         "look.key.right_stick_drag": "Analógico direito com o mouse (segurar)",

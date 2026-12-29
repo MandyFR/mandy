@@ -177,7 +177,7 @@
         "look.key.none": "nessuno",
         "look.key.online_chat": "Scrivere in chat (online)",
         "look.key.online_accept": "Accettare quello che ti danno (online)",
-        "look.key.press": "Premi un tasto o un pulsante laterale del mouse. {0} annulla, Canc rimuove il tasto.",
+        "look.key.press": "Premi un tasto o un pulsante del mouse. {0} annulla, Canc rimuove il tasto.",
         "look.key.radio_wheel": "Radio",
         "look.key.reload": "Abbassati, indietro (B)",
         "look.key.right_stick_drag": "Levetta destra col mouse (tieni premuto)",

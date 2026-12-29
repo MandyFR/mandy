@@ -178,7 +178,7 @@
         "look.key.none": "yok",
         "look.key.online_chat": "Sohbete yaz (çevrimiçi)",
         "look.key.online_accept": "Verileni kabul etme (çevrimiçi)",
-        "look.key.press": "Bir tuşa veya farenin yan düğmesine basın. {0} iptal eder, Del tuşu kaldırır.",
+        "look.key.press": "Bir tuşa veya bir fare düğmesine basın. {0} iptal eder, Del tuşu kaldırır.",
         "look.key.radio_wheel": "Radyo",
         "look.key.reload": "Eğil, geri (B)",
         "look.key.right_stick_drag": "Fareyle sağ çubuk (basılı tut)",

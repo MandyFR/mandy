@@ -180,7 +180,7 @@
         "look.key.none": "aucune",
         "look.key.online_chat": "Écrire dans la discussion (en ligne)",
         "look.key.online_accept": "Accepter ce qu’on te donne (en ligne)",
-        "look.key.press": "Appuie sur une touche ou un bouton latéral de la souris. {0} annule, Suppr enlève la touche.",
+        "look.key.press": "Appuie sur une touche ou un bouton de la souris. {0} annule, Suppr enlève la touche.",
         "look.key.radio_wheel": "Radio",
         "look.key.reload": "S’accroupir, retour (B)",
         "look.key.right_stick_drag": "Stick droit à la souris (maintenir)",

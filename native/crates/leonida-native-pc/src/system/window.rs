@@ -527,6 +527,7 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
     {
         crate::panels::typed(text);
     }
+    crate::panels::keyboard(message, lparam);
     crate::panels::pointer(window, message, wparam, lparam);
     if crate::panels::message(message, wparam, lparam) {
         return Some(0);

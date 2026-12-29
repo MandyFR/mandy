@@ -513,6 +513,32 @@ fn a_variable_goes_before_the_menu() {
     assert!(heard.take().is_empty() && menu.place.note.as_ref().unwrap().contains("LEONIDA_NATIVE_REFLEX"));
 }
 
+/// The player's keyboard is another one, from the start or while they play: the engine has the keys of it at once, and the file is as it was.
+#[test]
+fn the_engine_hears_of_the_keys_of_another_keyboard() {
+    let _one = one();
+    let at = Folder::new("keyboards");
+    std::fs::write(at.0.join("controls.ini"), "profile = classic\n").unwrap();
+    let (mut menu, heard) = menu(&at, "");
+    heard.take();
+    menu.has_letters(*b"QBCDEFGHIJKLMNOPARSTUVZXYW");
+    let told = heard.take();
+    let [whole] = &told[..] else { panic!("once: {told:?}") };
+    for line in ["move_up = Z", "move_left = Q", "cover = A, Mouse3", "aim_key = W"] {
+        assert!(whole.lines().any(|l| l == line), "{line}: {whole}");
+    }
+    menu.has_letters(*b"QBCDEFGHIJKLMNOPARSTUVZXYW");
+    assert!(heard.take().is_empty(), "the same one says nothing");
+    let row = CONTROLS.iter().position(|m| m.key == "move_up").unwrap();
+    assert_eq!(menu.key_text(row), "Z");
+    // Either click is a key like another one while a key is waited for.
+    menu.place.rebind = Some(CONTROLS.iter().position(|m| m.key == "jump").unwrap());
+    menu.key(1);
+    let told = heard.take().concat();
+    assert!(told.contains("jump = Mouse1\n") && told.contains("move_up = Z\n"), "{told}");
+    assert_eq!(menu.key_text(CONTROLS.iter().position(|m| m.key == "shoot_key").unwrap()), "X");
+}
+
 #[test]
 fn a_key_is_bound_by_pressing_it() {
     let _one = one();

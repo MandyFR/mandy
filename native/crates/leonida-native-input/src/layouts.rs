@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::controls_ini::{keys, no_key};
-use crate::mnk::{CONTROLS, DEFAULT_BINDINGS_INI, has_the_keys_of, key, rewrite, with_lines};
+use crate::mnk::{CONTROLS, DEFAULT_BINDINGS_INI, has_the_keys_of, is_mouse_button, key, rewrite, with_lines};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
@@ -99,6 +99,12 @@ const MADE_OF: &[(&str, &[Names])] = &[
 /// The lines that take one key.
 const ONE_KEY: &[&str] = &["Handbrake", "RightStickMouse", "Horn", "Headlights", "AircraftGear", "AircraftYawLeft", "AircraftYawRight"];
 
+/// The lines of what is done in a seat only.
+const IN_A_SEAT: &[&str] = &["Handbrake", "Horn", "Headlights", "AircraftGear", "AircraftYawLeft", "AircraftYawRight", "AircraftPitchForward", "AircraftPitchBack"];
+
+/// The two triggers: the line, its row, and the click that presses it by itself.
+const CLICKS: [(&str, Names, &str); 2] = [("LT", &["aim_key", "lt"], "Mouse2"), ("RT", &["shoot_key", "rt"], "Mouse1")];
+
 /// Keys that press the pad's cross in an earlier port's layouts without a row that says so.
 const UNSAID: &[(&str, &str)] = &[("DpadUp", "1"), ("DpadDown", "2"), ("DpadLeft", "3"), ("DpadRight", "4")];
 
@@ -120,13 +126,23 @@ fn same(a: &[&str], b: &[&str]) -> bool {
 /// The lines of `bindings.ini` for what `said` has, and `rows` where it has nothing. A line none of them speaks of is left out: it is as usual.
 fn composed(said: &Said, rows: Rows) -> Vec<(&'static str, String)> {
     let mut all: Vec<(&str, Vec<&str>)> = Vec::new();
+    let keys_of = |names: Names| said_of(said, names).or_else(|| row_of(rows, names));
+    // (The mouse's two buttons are the triggers' in every layout of an earlier port's: but not where another control on foot has the button, and a trigger that
+    // is on a button of the mouse is on that one. Enter's and Backspace's rows are the menus', where a click takes nothing away.)
+    let click_of = |line: &str| {
+        let &(_, own, click) = CLICKS.iter().find(|(of, ..)| *of == line)?;
+        let on_foot = MADE_OF.iter().filter(|(line, _)| !IN_A_SEAT.contains(line)).flat_map(|(_, parts)| *parts);
+        let mut others = on_foot.filter(|names| ![own[0], "confirm", "cancel"].contains(&names[0]));
+        let elsewhere = others.any(|names| keys_of(names).is_some_and(|keys| keys.iter().any(|name| key(name) == key(click))));
+        let on_the_mouse = keys_of(own).is_some_and(|keys| keys.iter().any(|name| key(name).is_some_and(is_mouse_button)));
+        (!elsewhere && !on_the_mouse).then_some(click)
+    };
     for &(line, parts) in MADE_OF {
-        let found: Vec<_> = parts.iter().filter_map(|names| said_of(said, names).or_else(|| row_of(rows, names))).collect();
+        let found: Vec<_> = parts.iter().filter_map(|names| keys_of(names)).collect();
         if found.is_empty() {
             continue;
         }
-        // (The mouse's two buttons are these two's in every layout of an earlier port's.)
-        let mut on: Vec<&str> = match line { "LT" => vec!["Mouse2"], "RT" => vec!["Mouse1"], _ => Vec::new() };
+        let mut on: Vec<&str> = click_of(line).into_iter().collect();
         for name in found.into_iter().flatten() {
             if !on.iter().any(|has| key(has) == key(name)) {
                 on.push(name);
@@ -157,6 +173,9 @@ fn composed(said: &Said, rows: Rows) -> Vec<(&'static str, String)> {
             lines.push((line, "none".into()));
         }
     }
+    // At the wheel the button that aims on foot aims from the car.
+    let aims = on("LT").into_iter().find(|name| key(name).is_some_and(is_mouse_button));
+    lines.push(("VehicleAim", aims.unwrap_or("none").to_owned()));
     lines.push(("AutoPadLayout", "0".into()));
     lines
 }
@@ -290,6 +309,32 @@ mod tests {
     fn the_modern_layout() {
         let is = |line| of(Layout::Modern, line);
         assert_eq!(["B", "DpadRight", "Menu", "RS", "Walk", "Horn", "QuickThrow"].map(is), ["R, Backspace", "E, Right, 4", "Esc, P, M", "C", "none", "N", "G"]);
+    }
+
+    /// The left click shoots and the right one aims by themselves. A control on foot that has one has it alone, and either trigger on a button of the mouse
+    /// is on that one.
+    #[test]
+    fn a_click_is_where_the_player_put_it() {
+        let lines = |text: &str| {
+            let said: Said = text.split(';').filter_map(|line| line.split_once('=')).map(|(name, value)| (name.trim().into(), value.trim().into())).collect();
+            let all = composed(&said, MODERN);
+            ["RT", "LT", "VehicleAim"].map(|line| all.iter().find(|(name, _)| *name == line).expect("a line").1.clone())
+        };
+        assert_eq!(lines(""), ["Mouse1, X", "Mouse2, Z", "Mouse2"]);
+        assert_eq!(lines("shoot_key = K; aim_key = none"), ["Mouse1, K", "Mouse2", "Mouse2"]);
+        // Swapped, at the wheel too.
+        assert_eq!(lines("shoot_key = Mouse2; aim_key = Mouse1"), ["Mouse2", "Mouse1", "Mouse1"]);
+        assert_eq!(lines("shoot_key = Mouse2"), ["Mouse2", "Z", "none"]);
+        assert_eq!(lines("shoot_key = Mouse4"), ["Mouse4", "Mouse2, Z", "Mouse2"]);
+        for control in ["jump", "melee", "sprint", "walk", "focus", "cover"] {
+            assert_eq!(lines(&format!("{control} = Mouse1")), ["X", "Mouse2, Z", "Mouse2"], "{control}");
+            assert_eq!(lines(&format!("{control} = Mouse2"))[1..], ["Z", "none"], "{control}");
+        }
+        assert_eq!(lines("jump = Mouse1; shoot_key = none")[0], "none");
+        // Those of the menus take nothing away, nor those that are asked in a seat only.
+        for control in ["confirm", "cancel", "horn", "headlights", "handbrake", "flight_gear"] {
+            assert_eq!(lines(&format!("{control} = Mouse1")), ["Mouse1, X", "Mouse2, Z", "Mouse2"], "{control}");
+        }
     }
 
     #[test]
