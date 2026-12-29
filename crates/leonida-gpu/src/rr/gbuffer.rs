@@ -421,6 +421,7 @@ fn say_copy_refusal(
     said: &AtomicU32, why: CopyRefusal, slot: usize, resource: usize, desc: Option<&D3D12_RESOURCE_DESC>,
     bound_at: u64, next: u64,
 ) {
+    LET_GO[slot][3].store(why as u64 + 1, Relaxed);
     if !tracing::enabled!(tracing::Level::WARN) { return; }
     let bit = why.bit();
     if said.fetch_or(bit, Relaxed) & bit == 0 {
@@ -516,6 +517,7 @@ pub(crate) fn copy_let_go(list: &HostList, slot: usize, resource: usize, texture
     record_copy(&list.list, &ours.texture, &texture.texture, layout);
     let at = super::next_upscale();
     copied()[slot] = Some(Copied { at, resource, of: ours });
+    LET_GO[slot][3].store(WAS_COPIED, Relaxed);
     if_never_sent(list, move || {
         copied()[slot].take_if(|c| c.stands_for(resource, at));
     });
@@ -582,15 +584,18 @@ pub(crate) fn guide_slot(resource: usize) -> Option<(usize, u64)> {
         return None;
     }
     let (slot, at) = slot_in(&SHOWN, resource)?;
-    for (kept, now) in LET_GO[slot].iter().zip([resource as u64, at, super::next_upscale()]) {
+    for (kept, now) in LET_GO[slot].iter().zip([resource as u64, at, super::next_upscale(), 0]) {
         kept.store(now, Relaxed);
     }
     Some((slot, at))
 }
 
 /// The last barrier that let each guide slot go: its title resource, the upscale it was bound ahead of and the
-/// next one then. Said where ray reconstruction loses a guide: one copied only where the last two are the same.
-static LET_GO: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
+/// next one then (a copy is made only where these two are the same), and what became of it: 0 nothing, a [`CopyRefusal`]
+/// from 1, or [`WAS_COPIED`] or [`WAS_KEPT`]. Said where ray reconstruction loses a guide.
+static LET_GO: [[AtomicU64; 4]; 3] = [const { [const { AtomicU64::new(0) }; 4] }; 3];
+const WAS_COPIED: u64 = 100;
+const WAS_KEPT: u64 = 200;
 
 fn slot_in(shown: &[Shown; SETS], resource: usize) -> Option<(usize, u64)> {
     shown.iter().find_map(|row| {
@@ -650,6 +655,7 @@ fn count_said(count: &AtomicU64, said_at: &AtomicU64) -> Option<u64> {
 /// A guide target's entry was kept ([`keeps_guide_layout`]): counted, and
 /// said at most once a minute with the count since the last line.
 pub(crate) fn guide_layout_kept(slot: usize) {
+    LET_GO[slot][3].store(WAS_KEPT, Relaxed);
     static KEPT: AtomicU64 = AtomicU64::new(0);
     static SAID_AT: AtomicU64 = AtomicU64::new(0);
     if let Some(kept) = count_said(&KEPT, &SAID_AT) {
@@ -790,6 +796,7 @@ mod tests {
         });
         let output = String::from_utf8(output.lock().unwrap().clone()).unwrap();
         assert_eq!(output.matches("guide copy not made").count(), 1, "{output}");
+        assert_eq!(LET_GO[1][3].load(Relaxed), CopyRefusal::Mips as u64 + 1);
         assert!(output.contains("mip_levels=Some(2)") && output.contains("mip_levels differs from 1"), "{output}");
     }
 
