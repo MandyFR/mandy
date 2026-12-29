@@ -100,6 +100,7 @@ mod mvfg;
 pub(crate) mod noted;
 mod objects;
 mod on256;
+pub(crate) mod ours;
 pub(crate) mod idle;
 mod pace;
 #[allow(unused_imports, reason = "the line is for the menu")]
@@ -162,6 +163,7 @@ pub(crate) mod warp;
 pub(crate) mod xess;
 mod work;
 pub mod woven;
+mod written;
 #[cfg(test)]
 pub(crate) mod testgpu;
 #[cfg(test)]

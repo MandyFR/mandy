@@ -101,7 +101,7 @@ pub(crate) fn ask_strength(of: Neural, value: Option<f64>) {
     dlssnr::ask_strength(of, value.map(|v| v as f32));
 }
 
-pub(crate) use dlssnr::{ask_auto_mask, ask_keep_lights, ask_level, ask_local_tone, ask_scale, ask_style};
+pub(crate) use dlssnr::{ask_auto_mask, ask_force, ask_keep_lights, ask_level, ask_local_tone, ask_scale, ask_style};
 
 /// What it does, or why not, and why it runs at a lower level than asked for: in the words of the usual engine's menu.
 pub(crate) fn status() -> String {

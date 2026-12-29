@@ -145,7 +145,7 @@ static ANISO: Kept = Kept::new();
 // the one heap its shaders read. Their descriptions stay beside those places (`crate::descriptor`), so they can all be
 // made again as the options are now, in place, and no shader, no pipeline and no root signature knows. A place is not
 // written while a list on the card may read it: the thread that hands the title's lists over waits for those before it
-// ([`before_lists`]), a frame or two, once. The samplers written in the shaders are no part of it, then or at a start.
+// ([`before_lists`]), a frame or two, once. The samplers written in the shaders are no part of it ([`aniso_16_in_shaders`]).
 // Made again in place after two GPL-3.0-or-later ports (docs/credits.md), which do it at a change of the render size.
 
 /// When an option was last changed since the samplers were made ([`now_ms`] and one); 0: not since.
@@ -333,16 +333,36 @@ pub fn ask_aniso_16(on: bool) {
 }
 
 /// `LEONIDA_ANISO_16`, else the option: the samplers the title makes that filter anisotropically do it at 16 to 1,
-/// not at its own ratio (2 to 8). On unless turned off. Not the ones in the shaders (static samplers):
-/// they are part of the pipelines, which would be made again.
+/// not at its own ratio (2 to 8). On unless turned off. The ones in the shaders: [`aniso_16_in_shaders`].
 fn aniso_16() -> bool {
     let on = ANISO.or_read(|| {
-        let said = std::env::var("LEONIDA_ANISO_16").is_ok_and(|v| !v.trim().is_empty());
-        let on = if said { leonida_core::switch::on("LEONIDA_ANISO_16") } else { ASKED_ANISO.load(Relaxed) };
+        let on = aniso_16_asked();
         tracing::info!(on, "samplers: the title's anisotropic ones filter at 16 to 1 (anisotropic_16, LEONIDA_ANISO_16)");
         u32::from(on)
     });
     on != 0
+}
+
+fn aniso_16_asked() -> bool {
+    let said = std::env::var("LEONIDA_ANISO_16").is_ok_and(|v| !v.trim().is_empty());
+    if said { leonida_core::switch::on("LEONIDA_ANISO_16") } else { ASKED_ANISO.load(Relaxed) }
+}
+
+/// Whether the anisotropic samplers in the title's shaders (static samplers) filter at 16 to 1 too, but for compute
+/// (`crate::pipeline::samplers::given`): with the option, unless `LEONIDA_STATIC_ANISO=0`. They are part of the pipelines and of their names on disk, so this is settled once,
+/// for the first of them, and a change in play counts from the next start. The precompile's processes ask for the option
+/// as the game does (`leonida_hle::settings::ask_aniso_16`), or the game would look for other names.
+pub(crate) fn aniso_16_in_shaders() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = in_shaders(leonida_core::switch::on_by_default("LEONIDA_STATIC_ANISO"), aniso_16_asked());
+        tracing::info!(on, "samplers: the anisotropic ones in the title's shaders filter at 16 to 1 (LEONIDA_STATIC_ANISO)");
+        on
+    })
+}
+
+fn in_shaders(wanted: bool, aniso_16: bool) -> bool {
+    wanted && aniso_16
 }
 
 /// The ratio of a sampler of `filter` for which the title has `own`: 16 where it filters
@@ -525,6 +545,13 @@ mod tests {
         assert_eq!(sampler(3, 3, 4, |w| w[16] = 4), [4, 4], "comparison");
         assert_eq!(sampler(3, 3, 4, |w| w[5] = 1), [4, 4], "minimum");
         assert_eq!(sampler(3, 3, 4, |w| w[5] = 2), [4, 4], "maximum");
+    }
+
+    /// The option takes the samplers in the shaders with it, and its own switch turns them alone off.
+    #[test]
+    fn the_samplers_in_shaders_go_by_the_option_and_a_switch() {
+        assert!(in_shaders(true, true), "on by default");
+        assert!(!in_shaders(false, true) && !in_shaders(true, false) && !in_shaders(false, false));
     }
 
     #[test]

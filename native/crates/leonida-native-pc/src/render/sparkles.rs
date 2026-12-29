@@ -87,7 +87,7 @@ fn counts(device: &ID3D12Device) -> Result<ID3D12Resource, String> {
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: a plain creation.
     unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }.map_err(crate::d3d::err("room for a count"))?;
-    made.ok_or_else(|| "no room for a count".into())
+    made.inspect(|made| super::ours::counted(super::ours::Kind::Programs, made, desc.Width)).ok_or_else(|| "no room for a count".into())
 }
 
 /// Records it into `list`, which is open. The texture the upscaler is to get in the place of the engine's, at home; none: the engine's own.

@@ -108,6 +108,7 @@ impl Work {
                 .CreateCommittedResource(&there, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut answers)
                 .map_err(err("room for timestamps"))?;
             let (heap, answers) = (heap.ok_or("no timestamps")?, answers.ok_or("no room for timestamps")?);
+            super::ours::buffer(D3D12_HEAP_TYPE_READBACK, &answers, desc.Width);
             let mut seen = std::ptr::null_mut();
             answers.Map(0, None, Some(&mut seen)).map_err(err("timestamps for the processor"))?;
             Ok(Work { heap, answers, seen: seen as usize, lists: [const { AtomicU8::new(NONE) }; LISTS], sums: Mutex::new(Sums { rate, ..Sums::default() }) })
@@ -262,7 +263,9 @@ mod tests {
     #[test]
     fn a_list_is_timed_from_its_beginning_to_its_end() {
         let Some(gpu) = Gpu::get() else { return };
+        let books = crate::render::ours::tests::own_books();
         let work = Work::new(&gpu.device).expect("timestamps");
+        assert_eq!(books.of(crate::render::ours::Kind::ReadBack)[0], 1, "the card writes them, the processor reads them");
         let bytes = 32 << 20;
         let [from, to] = [(); 2].map(|()| committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_FLAG_NONE));
         let run = |number, asked| {

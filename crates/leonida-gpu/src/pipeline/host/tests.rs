@@ -4,7 +4,7 @@ use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG, E_OUTOFMEMORY};
 use windows::Win32::Graphics::Direct3D12::D3D12_RASTERIZER_DESC;
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 
-use super::{DEPTH_16_STENCIL, Fallback, GraphicsState, depth16_bias, host_bias, with_rect_fallback};
+use super::{DEPTH_16_STENCIL, Fallback, GraphicsState, depth16_bias, host_bias, static_samplers, with_rect_fallback};
 
 /// A state with one input element per record: `[semantic_index, format,
 /// input_slot, aligned_byte_offset, input_slot_class, instance_data_step_rate]`.
@@ -50,6 +50,35 @@ fn elements_saturates_the_running_offset_near_u32_max() {
     assert_eq!(elements.len(), 2);
     assert_eq!(elements[0].offset, u32::MAX - 1);
     assert_eq!(elements[1].offset, u32::MAX);
+}
+
+/// The ground's own sampler is at 16 to 1 in its root signature, unless the program is a compute one, and the plain one of
+/// the water's program too. (On by default: not with `LEONIDA_STATIC_ANISO=0`.)
+#[test]
+fn the_root_signature_has_the_samplers_at_16_to_1() {
+    use leonida_shader::emit::StaticSampler;
+    use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_PIXEL as PIXEL;
+    let plain = StaticSampler {
+        filter: 0x15,
+        address: [1; 3],
+        mip_lod_bias: 0.0,
+        max_anisotropy: 1,
+        comparison: 1,
+        border: 0,
+        min_lod: 0.0,
+        max_lod: 12.0,
+    };
+    let own = [plain, StaticSampler { filter: 0x55, max_anisotropy: 4, ..plain }];
+    let of = |hash: &str, stage: &str| {
+        let (given, described) = static_samplers(hash, stage, &own, PIXEL);
+        let described = described.iter().map(|d| (d.Filter.0 as u32, d.MaxAnisotropy, d.ShaderRegister));
+        let given = given.iter().zip(0..).map(|(s, n)| (s.filter, s.max_anisotropy, n));
+        assert!(described.clone().eq(given), "the places are those of what is described");
+        described.collect::<Vec<_>>()
+    };
+    assert_eq!(of("0123456789abcdef", "pixel"), [(0x15, 1, 0), (0x55, 16, 1)]);
+    assert_eq!(of("0123456789abcdef", "compute"), [(0x15, 1, 0), (0x55, 4, 1)]);
+    assert_eq!(of("87e1b24c2ba5f304", "pixel"), [(0x55, 16, 0), (0x55, 16, 1)]);
 }
 
 /// What a creation does: made, refused by the host, or passed over

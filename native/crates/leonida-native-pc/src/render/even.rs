@@ -66,6 +66,7 @@ impl Even {
             device.CreateCommittedResource(&place, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back)?;
             let gone = || windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
             let (heap, back): (ID3D12QueryHeap, ID3D12Resource) = (heap.ok_or_else(gone)?, back.ok_or_else(gone)?);
+            super::ours::buffer(D3D12_HEAP_TYPE_READBACK, &back, bytes);
             back.Map(0, None, Some(&mut at))?;
             // (Neither of these fails on any Windows there is.)
             let mut second = 0;

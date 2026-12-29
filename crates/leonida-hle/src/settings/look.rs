@@ -276,7 +276,7 @@ const FOLDS: &[(&str, &str, &[&str])] = &[
         "look.fold.neural.about",
         &[
             "neural_intensity", "neural_level", "neural_scale", "neural_style", "neural_tone", "neural_local_tone",
-            "neural_structure", "neural_skin", "neural_keep_lights", "neural_auto_mask",
+            "neural_structure", "neural_skin", "neural_keep_lights", "neural_auto_mask", "neural_force",
         ],
     ),
     (
@@ -1450,6 +1450,7 @@ const NEEDS: &[(&str, &str)] = &[
     ("neural_structure", "neural_rendering"),
     ("neural_skin", "neural_rendering"),
     ("neural_keep_lights", "neural_rendering"),
+    ("neural_force", "neural_rendering"),
     ("neural_auto_mask", "neural_rendering"),
     ("+rr_preset", "dlss_rr"),
     ("raw_reflections", "dlss_rr"),
@@ -2026,7 +2027,7 @@ mod tests {
         "+fg_backend", "+mfg_unlocker", "reflex", "frame_warp", "motion_blur", "motion_blur_limit",
         "motion_blur_scale", "hud_placement", "hud_scale", "depth_of_field", "heat_haze", "crowd_density", "traffic_density", "perf_alerts", "memory_warning", "+steadier_sound", "+skip_intro", "+dlss_preset", "+rr_preset",
         "hdr", "hdr_brightness", "hdr_peak_brightness", "hdr_black_level", "hdr_paper_white",
-        "neural_scale", "neural_local_tone", "neural_auto_mask", "neural_keep_lights", "frame_warp_reach",
+        "neural_scale", "neural_local_tone", "neural_auto_mask", "neural_keep_lights", "neural_force", "frame_warp_reach",
         "full_reflections", "raw_reflections", "reflection_sparkles", "effect_vignettes", "+ray_tracing", "ultimate_edition",
     ];
 

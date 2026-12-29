@@ -163,6 +163,13 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
   `space.rs`): LFreitag, by way of Hustler AMD (`425d431`, `8ea6a7d`, GPL-3.0-or-later).
 - **The interface kept apart at 3840x2160** (`leonida-native-pc` `engine/budget.rs`, `render/hdr.rs`, `shaders/screen.hlsl`): that the engine can be told so with room for both, and
   how it adds its interface to a picture for a screen in HDR, with the place of its white: recompdev's Tequila (`460fd4e9`, `6b501496`, `2b44d19a`, GPL-3.0-or-later).
+- **16 samples for the anisotropic samplers inside the game's programs** (`leonida-native-pc` `render/sampler_places.rs`, `samplers.rs`, `rootsig.rs`, `prepare.rs`;
+  for the usual engine `../crates/leonida-gpu/src/pipeline/samplers.rs`, `given` and `TITLE`): recompdev's
+  Tequila (`cabaf60`, GPL-3.0-or-later), which names VODKA v0.9.2 as its source and larp-more-better for the approach. Ours: compute programs left as they are, the second program for
+  Wine, the player's option told to the process that compiles, and the tests that what one run keeps reads right in the next.
+- **The same for the foam and ripples of the water** (`leonida-native-pc` `render/sampler_places.rs`, `PLAIN_TOO`; `pack.rs`; for the usual engine
+  `../crates/leonida-gpu/src/pipeline/samplers.rs`, `PLAIN_TOO`): the idea is that of the **PengVIn** contributors, commit
+  `d99fc84` (`crates/pengvin-gpu/src/d3d12x/water_detail.rs`, GPL-3.0-or-later). None of their code: theirs patches a program that this build of the game does not have.
 
 ## Under other licences
 

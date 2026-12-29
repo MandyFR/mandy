@@ -89,6 +89,7 @@ pub enum Target {
     NeuralLocalTone,
     NeuralAutoMask,
     NeuralKeepLights,
+    NeuralForce,
     /// The pictures frame generation makes to each of the title's frames
     /// (`leonida_native_gpu::dlssfg`): 0 none, 1 to 5.
     FrameGeneration,
@@ -225,6 +226,7 @@ impl Target {
             Target::NeuralLocalTone => title::Target::NeuralLocalTone.layer_default(),
             Target::NeuralAutoMask => title::Target::NeuralAutoMask.layer_default(),
             Target::NeuralKeepLights => title::Target::NeuralKeepLights.layer_default(),
+            Target::NeuralForce => title::Target::NeuralForce.layer_default(),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
@@ -292,6 +294,7 @@ impl Target {
             | Target::NeuralLocalTone
             | Target::NeuralAutoMask
             | Target::NeuralKeepLights
+            | Target::NeuralForce
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::UnderScreen
@@ -1008,6 +1011,7 @@ pub const SETTINGS: &[Setting] = &[
     usual("neural_scale", Target::NeuralScale, When::Now),
     usual("neural_auto_mask", Target::NeuralAutoMask, When::Now),
     usual("neural_keep_lights", Target::NeuralKeepLights, When::Now),
+    usual("neural_force", Target::NeuralForce, When::Now),
     Setting {
         key: "hud_placement",
         page: Page::Picture,

@@ -25,6 +25,7 @@ use super::files::Name;
 use super::files_spares::{self as spares, Place, Shape, Spares};
 use super::files_tiles::{self as tiles, Key, Read, Rows};
 use super::limit;
+use super::ours::{self, Kind};
 use super::slow::{self, On};
 use super::space::buffer_desc;
 use crate::d3d::err;
@@ -68,11 +69,16 @@ fn rows_go() -> bool {
 }
 /// Textures nobody sees yet get a list of their own when finer levels with at least so many bytes are before them ([`Card::ahead`]).
 const AHEAD: u64 = 4 << 20;
-/// Bytes of one buffer of rows kept for the RAM-VRAM cache (GPU-visible system memory).
-const SNAPSHOT_CHUNK: u64 = 16 << 20;
-/// Snapshot chunks nobody has anything in go back to Windows one at a time, so far apart. (Windows takes 0.15 ms for each MiB, and nobody else gets to
-/// the card's memory meanwhile: 3 GiB at once were two frames of 190 and 245 ms.) Until then they are there for the next snapshot.
+/// Bytes of one buffer of rows kept for the RAM-VRAM cache (GPU-visible system memory). A snapshot of more than half of that has one of its own size. (One
+/// small snapshot that stays keeps the whole of it: with 16 MiB what outlived a rush held several times its own bytes.)
+const SNAPSHOT_CHUNK: u64 = 4 << 20;
+/// Windows takes whole pages of so many bytes for one of its own size.
+const WHOLE_PAGES: u64 = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64;
+/// Snapshot chunks nobody has anything in go back to Windows a few at a time ([`GIVE_AT_ONCE`]), so far apart. (Windows takes 0.15 ms for each MiB, and
+/// nobody else gets to the card's memory meanwhile: 3 GiB at once were two frames of 190 and 245 ms.) Until then they are there for the next snapshot.
 pub(super) const GIVE_EVERY: Duration = Duration::from_millis(25);
+/// So many bytes of them go back at a time, and what the last of them has over that. (Nobody waits longer for it than that takes.)
+const GIVE_AT_ONCE: u64 = 16 << 20;
 /// So many heaps of textures go back at a time.
 const GONE_AT_ONCE: usize = 2;
 /// What went back so lately still counts as the snapshots': Windows does not say at once that it is free.
@@ -578,6 +584,8 @@ struct PoolChunk {
 struct PoolState {
     chunks: BTreeMap<u64, PoolChunk>,
     bytes: u64,
+    /// Bytes of the chunks somebody has something in. (Asked for with the books held that everybody who draws needs: not worked out anew each time.)
+    held: u64,
     reserved: u64,
     limit: u64,
     /// What went back to Windows, and when ([`GIVEN_LATELY`]).
@@ -585,9 +593,18 @@ struct PoolState {
 }
 
 impl PoolState {
-    /// Takes `most` chunks out that nobody has anything in.
-    fn empty(&mut self, most: usize) -> Vec<Arc<Chunk>> {
-        let empty: Vec<u64> = self.chunks.iter().filter(|(_, c)| c.used == 0 && Arc::strong_count(&c.chunk) == 1).map(|(&id, _)| id).take(most).collect();
+    /// Takes chunks out that nobody has anything in, the oldest first, as long as `more` wants another: it is told the bytes of those before it.
+    fn empty(&mut self, more: impl Fn(u64) -> bool) -> Vec<Arc<Chunk>> {
+        let mut taken = 0;
+        let nobodys = self.chunks.iter().filter(|(_, c)| c.used == 0 && Arc::strong_count(&c.chunk) == 1);
+        let empty: Vec<u64> = nobodys
+            .take_while(|(_, c)| {
+                let wants = more(taken);
+                taken += c.chunk.bytes;
+                wants
+            })
+            .map(|(&id, _)| id)
+            .collect();
         let gone: Vec<Arc<Chunk>> = empty.into_iter().filter_map(|id| self.chunks.remove(&id)).map(|c| c.chunk).collect();
         let bytes: u64 = gone.iter().map(|c| c.bytes).sum();
         if bytes > 0 {
@@ -596,6 +613,16 @@ impl PoolState {
         }
         gone
     }
+}
+
+/// What came of making room for a snapshot.
+enum MadeRoom {
+    /// Empty chunks went back: there may be enough now.
+    Made,
+    /// There are no empty ones.
+    NoneEmpty,
+    /// The limit fell far below what lies there. That goes back at its pace ([`GIVE_EVERY`]): nothing new is made until then.
+    Over,
 }
 
 /// Persistent system-memory buffers the card can read directly, where texture snapshots live.
@@ -625,10 +652,13 @@ impl SnapshotBlock {
 
 impl Drop for SnapshotBlock {
     fn drop(&mut self) {
-        let mut state = lock(&self.pool.state);
+        let state = &mut *lock(&self.pool.state);
         if let Some(c) = state.chunks.get_mut(&self.chunk_id) {
             c.free.give(self.offset, self.bytes);
             c.used = c.used.saturating_sub(self.bytes);
+            if c.used == 0 {
+                state.held = state.held.saturating_sub(c.chunk.bytes);
+            }
         }
     }
 }
@@ -951,6 +981,7 @@ impl Card {
             }
         };
         let heap = heap.ok_or("no heap for textures")?;
+        ours::counted(if beside { Kind::Textures } else { Kind::Files }, &heap, size);
         // SAFETY: a live heap. (Named for the record of where the card was when it stopped.)
         let _ = unsafe { heap.SetName(&windows::core::HSTRING::from(format!("textures of the files: heap of {} MiB", size >> 20))) };
         let mut stretches = Stretches::of(size);
@@ -1211,7 +1242,7 @@ impl Card {
         Some((room, used))
     }
 
-    fn chunk(&self, bytes: u64) -> Result<Arc<Chunk>, String> {
+    fn chunk(&self, bytes: u64, of: Kind) -> Result<Arc<Chunk>, String> {
         // (Ordinary memory in the processor's caches: rows are laid out in no order the other kinds would like.)
         let props = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
@@ -1226,6 +1257,7 @@ impl Card {
             let desc = buffer_desc(bytes, D3D12_RESOURCE_FLAG_NONE);
             self.device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made).map_err(err("room for rows"))?;
             let resource = made.ok_or("no room for rows")?;
+            ours::counted(of, &resource, bytes);
             resource.Map(0, None, Some(&mut cpu)).map_err(err("its mapping"))?;
             Ok(Arc::new(Chunk { resource, cpu: cpu as usize, bytes, taken: Mutex::new(Instant::now()) }))
         }
@@ -1235,7 +1267,7 @@ impl Card {
     /// whoever has something the worker needs for that.)
     fn room(&self, bytes: u64, patient: bool) -> Result<(Arc<Chunk>, u64), String> {
         if bytes > CHUNK / 2 {
-            return Ok((self.chunk(bytes)?, 0));
+            return Ok((self.chunk(bytes, Kind::Copies)?, 0));
         }
         let mut waited = false;
         let mut widening = None;
@@ -1268,7 +1300,7 @@ impl Card {
                         widening = Some(lock(&self.widen));
                         continue;
                     };
-                    let c = self.chunk(CHUNK)?;
+                    let c = self.chunk(CHUNK, Kind::Copies)?;
                     let mut room = lock(&self.room);
                     room.all.push(c.clone());
                     room.now = Some((c.clone(), bytes));
@@ -1292,7 +1324,7 @@ impl Card {
 
     /// Makes a snapshot of a texture that has left the card, to be filled by the copy queue. `make_room` drops old snapshots
     /// when the snapshot budget is full.
-    pub(super) fn capture_snapshot(&self, tex: &Arc<Tex>, layout: &Arc<Layout>, make_room: &mut dyn FnMut() -> bool) -> Result<HostSnapshot, String> {
+    pub(super) fn capture_snapshot(&self, tex: &Arc<Tex>, layout: &Arc<Layout>, drop_old: &mut dyn FnMut() -> bool) -> Result<HostSnapshot, String> {
         if tex.there().is_none() {
             return Err("not on the card".into());
         }
@@ -1318,14 +1350,7 @@ impl Card {
         if bytes == 0 {
             return Err("nothing to keep".into());
         }
-        let mut made = self.snapshot_alloc(bytes);
-        while let Err(why) = &made {
-            if why != SNAPSHOT_FULL || bytes > self.snapshot_limit() || !make_room() {
-                break;
-            }
-            made = self.snapshot_alloc(bytes);
-        }
-        let block = made?;
+        let block = self.snapshot_alloc_with(bytes, drop_old)?;
         let format = tex.desc.Format;
         let offset = block.offset();
         let pieces = rows
@@ -1351,16 +1376,26 @@ impl Card {
         lock(&self.snapshots.state).limit
     }
 
+    /// The bytes of the chunk that is made for so many, and whether that is one of its own size: it looks for an empty one only.
+    fn snapshot_chunk_for(bytes: u64) -> (u64, bool) {
+        let large = bytes > SNAPSHOT_CHUNK / 2;
+        (if large { bytes.next_multiple_of(WHOLE_PAGES) } else { SNAPSHOT_CHUNK }, large)
+    }
+
     /// A range of a persistent snapshot chunk, made on demand.
     fn snapshot_alloc(&self, bytes: u64) -> Result<Arc<SnapshotBlock>, String> {
         let bytes = bytes.max(1);
-        let large = bytes > SNAPSHOT_CHUNK / 2;
-        let mut state = lock(&self.snapshots.state);
+        let (chunk_bytes, large) = Self::snapshot_chunk_for(bytes);
+        let mut guard = lock(&self.snapshots.state);
+        let state = &mut *guard;
         let mut found = None;
         for (&id, c) in state.chunks.iter_mut() {
-            if !large
+            if (!large || c.used == 0)
                 && let Some(at) = c.free.take_aligned(bytes, PLACEMENT)
             {
+                if c.used == 0 {
+                    state.held += c.chunk.bytes;
+                }
                 c.used += bytes;
                 found = Some((id, at, c.chunk.clone()));
                 break;
@@ -1369,13 +1404,12 @@ impl Card {
         if let Some((chunk_id, offset, chunk)) = found {
             return Ok(Arc::new(SnapshotBlock { pool: self.snapshots.clone(), chunk_id, chunk, offset, bytes }));
         }
-        let chunk_bytes = if large { bytes.next_multiple_of(PLACEMENT).max(PLACEMENT) } else { SNAPSHOT_CHUNK };
         if state.bytes.saturating_add(state.reserved).saturating_add(chunk_bytes) > state.limit {
             return Err(SNAPSHOT_FULL.into());
         }
         state.reserved += chunk_bytes;
-        drop(state);
-        let chunk = match self.chunk(chunk_bytes) {
+        drop(guard);
+        let chunk = match self.chunk(chunk_bytes, Kind::Snapshots) {
             Ok(c) => c,
             Err(why) => {
                 let mut state = lock(&self.snapshots.state);
@@ -1395,31 +1429,58 @@ impl Card {
             return Err("no room in a snapshot chunk".into());
         };
         state.bytes += chunk.bytes;
+        state.held += chunk.bytes;
         state.chunks.insert(chunk_id, PoolChunk { chunk: chunk.clone(), free, used: bytes });
         Ok(Arc::new(SnapshotBlock { pool: self.snapshots.clone(), chunk_id, chunk, offset, bytes }))
     }
 
-    /// Gives a snapshot chunk back that nobody holds any of any more, if the last one went long enough ago ([`GIVE_EVERY`]).
+    /// The same, with room made for it: empty chunks go back, and where there are none `drop_old` drops the oldest snapshot (whether there was one).
+    /// While far more lies there than may ([`MadeRoom::Over`]) it is not made, and no old one goes for it.
+    fn snapshot_alloc_with(&self, bytes: u64, drop_old: &mut dyn FnMut() -> bool) -> Result<Arc<SnapshotBlock>, String> {
+        loop {
+            let made = self.snapshot_alloc(bytes);
+            if !made.as_ref().is_err_and(|why| why == SNAPSHOT_FULL) || bytes > self.snapshot_limit() {
+                return made;
+            }
+            match self.snapshot_make_room(bytes) {
+                MadeRoom::Made => {}
+                MadeRoom::NoneEmpty if drop_old() => {}
+                MadeRoom::NoneEmpty | MadeRoom::Over => return made,
+            }
+        }
+    }
+
+    /// Gives snapshot chunks back that nobody holds any of any more, [`GIVE_AT_ONCE`] of them, if the last ones went long enough ago ([`GIVE_EVERY`]).
     pub(super) fn snapshot_trim(&self) {
         let gone = {
             let mut state = lock(&self.snapshots.state);
             if state.given.back().is_some_and(|(at, _)| at.elapsed() < GIVE_EVERY) {
                 return;
             }
-            state.empty(1)
+            state.empty(|before| before < GIVE_AT_ONCE)
         };
         drop(gone);
     }
 
-    /// Somebody needs room for a snapshot now: gives one such chunk back. Whether there was one.
-    pub(super) fn snapshot_make_room(&self) -> bool {
-        let gone = lock(&self.snapshots.state).empty(1);
-        !gone.is_empty()
+    /// Somebody needs room for a snapshot of so many bytes now: gives such chunks back until there is, as many as it takes itself or [`GIVE_AT_ONCE`].
+    fn snapshot_make_room(&self, bytes: u64) -> MadeRoom {
+        let its = Self::snapshot_chunk_for(bytes).0;
+        let gone = {
+            let mut state = lock(&self.snapshots.state);
+            let over = (state.bytes + state.reserved + its).saturating_sub(state.limit);
+            if over > its.max(GIVE_AT_ONCE) {
+                drop(state);
+                self.snapshot_trim();
+                return MadeRoom::Over;
+            }
+            state.empty(|before| before < over.max(1))
+        };
+        if gone.is_empty() { MadeRoom::NoneEmpty } else { MadeRoom::Made }
     }
 
     /// Gives all such chunks back at once.
     pub(super) fn snapshot_clear(&self) {
-        let gone = lock(&self.snapshots.state).empty(usize::MAX);
+        let gone = lock(&self.snapshots.state).empty(|_| true);
         drop(gone);
     }
 
@@ -1429,8 +1490,7 @@ impl Card {
         while state.given.front().is_some_and(|(at, _)| at.elapsed() >= GIVEN_LATELY) {
             state.given.pop_front();
         }
-        let held = state.chunks.values().filter(|c| c.used > 0 || Arc::strong_count(&c.chunk) > 1).map(|c| c.chunk.bytes).sum();
-        (held, state.bytes + state.given.iter().map(|(_, bytes)| bytes).sum::<u64>())
+        (state.held, state.bytes + state.given.iter().map(|(_, bytes)| bytes).sum::<u64>())
     }
 
     /// Bytes of snapshot chunks and bytes dealt out of them.
@@ -1658,6 +1718,7 @@ impl Card {
         unsafe {
             let a: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).map_err(err("the files' allocator"))?;
             let l: ID3D12GraphicsCommandList7 = self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &a, None).map_err(err("the files' list"))?;
+            ours::recording(&a, &l);
             Ok((a, l))
         }
     }
@@ -1677,6 +1738,7 @@ impl Card {
             unsafe {
                 self.device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut to).map_err(err("a buffer to read"))?;
                 let to = to.ok_or("no buffer to read")?;
+                ours::buffer(D3D12_HEAP_TYPE_READBACK, &to, desc.Width);
                 let (_allocator, list) = self.list()?;
                 for slice in 0..slices {
                     let part = from.part(level, slice).ok_or("a level it does not have")?;
@@ -2351,29 +2413,188 @@ mod tests {
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
-    /// Empty chunks go back one at a time and count as ours for a while; whoever wants room gets one at once, and a new snapshot takes an empty one.
+    /// Empty chunks go back so many bytes at a time and count as ours for a while; whoever wants room gets as much as it asks for at once, and a new snapshot
+    /// takes an empty one.
     #[test]
-    fn empty_snapshot_chunks_go_back_one_at_a_time() {
+    fn empty_snapshot_chunks_go_back_a_few_at_a_time() {
+        const MIB: u64 = 1 << 20;
         let Some(gpu) = Gpu::alone() else { return };
-        let card = Card::new(&gpu.device).expect("a card");
-        card.snapshot_set_limit(256 << 20);
-        let whole = || (0..4).map(|_| card.snapshot_alloc(SNAPSHOT_CHUNK).expect("a chunk")).collect::<Vec<_>>();
-        let blocks = whole();
-        assert_eq!((card.snapshot_holds(), card.snapshot_stats().0), ((4 * SNAPSHOT_CHUNK, 4 * SNAPSHOT_CHUNK), 4 * SNAPSHOT_CHUNK));
+        let (books, card) = (ours::tests::own_books(), Card::new(&gpu.device).expect("a card"));
+        card.snapshot_set_limit(256 * MIB);
+        let whole = |bytes: u64, n: u64| (0..n).map(|_| card.snapshot_alloc(bytes).expect("a chunk")).collect::<Vec<_>>();
+        let blocks = whole(4 * MIB, 12);
+        assert_eq!((card.snapshot_holds(), card.snapshot_stats().0), ((48 * MIB, 48 * MIB), 48 * MIB));
         drop(blocks);
-        assert_eq!(card.snapshot_holds(), (0, 4 * SNAPSHOT_CHUNK));
+        assert_eq!(card.snapshot_holds(), (0, 48 * MIB));
         card.snapshot_trim();
         card.snapshot_trim();
-        assert_eq!((card.snapshot_stats().0, card.snapshot_holds()), (3 * SNAPSHOT_CHUNK, (0, 4 * SNAPSHOT_CHUNK)), "one of two so close together");
+        assert_eq!((card.snapshot_stats().0, card.snapshot_holds()), (32 * MIB, (0, 48 * MIB)), "16 MiB, and no more so soon after");
         std::thread::sleep(GIVE_EVERY);
         card.snapshot_trim();
-        assert_eq!(card.snapshot_stats().0, 2 * SNAPSHOT_CHUNK);
+        assert_eq!(card.snapshot_stats().0, 16 * MIB);
+        assert_eq!((books.of(Kind::Snapshots)[1], books.of(Kind::Copies)), (16 * MIB, [0; 3]), "the log's line has the same");
         drop(card.snapshot_alloc(PLACEMENT).expect("a small one"));
-        assert_eq!(card.snapshot_stats().0, 2 * SNAPSHOT_CHUNK, "it takes an empty one");
-        assert!(card.snapshot_make_room() && card.snapshot_make_room() && !card.snapshot_make_room());
+        assert_eq!(card.snapshot_stats().0, 16 * MIB, "it takes an empty one");
+        card.snapshot_clear();
+        // Of blocks of other sizes as many as make 16 MiB: not fewer, and no more than one over it.
+        drop(whole(5 * MIB, 6));
+        std::thread::sleep(GIVE_EVERY);
+        card.snapshot_trim();
+        assert_eq!(card.snapshot_stats().0, 2 * 5 * MIB, "four of them");
+        card.snapshot_clear();
         std::thread::sleep(GIVEN_LATELY);
         assert_eq!((card.snapshot_stats(), card.snapshot_holds()), ((0, 0), (0, 0)));
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// Room is made for a snapshot at once, however many empty chunks that takes, and no more of them go than it needs.
+    #[test]
+    fn room_for_a_large_snapshot_is_made_at_once() {
+        const MIB: u64 = 1 << 20;
+        let Some(gpu) = Gpu::alone() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        card.snapshot_set_limit(32 * MIB);
+        drop((0..8).map(|_| card.snapshot_alloc(4 * MIB).expect("a chunk")).collect::<Vec<_>>());
+        assert_eq!(card.snapshot_alloc(18 * MIB).err().as_deref(), Some(SNAPSHOT_FULL));
+        let made = card.snapshot_alloc_with(18 * MIB, &mut || panic!("there are empty ones")).expect("room");
+        assert_eq!(card.snapshot_stats(), (30 * MIB, 18 * MIB), "five of 4 MiB went");
+        // With some room left under the limit only what is missing goes, not as much as the snapshot takes.
+        drop(made);
+        card.snapshot_clear();
+        card.snapshot_set_limit(40 * MIB);
+        drop((0..8).map(|_| card.snapshot_alloc(4 * MIB).expect("a chunk")).collect::<Vec<_>>());
+        let made = card.snapshot_alloc_with(18 * MIB, &mut || panic!("there are empty ones")).expect("room");
+        assert_eq!(card.snapshot_stats(), (38 * MIB, 18 * MIB), "three of 4 MiB went, and its own is as long as it is");
+        // Nothing is empty: old ones go until something is.
+        let mut old = vec![card.snapshot_alloc(MIB).expect("a small one"), made];
+        let new = card.snapshot_alloc_with(20 * MIB, &mut || old.pop().is_some()).expect("room");
+        assert_eq!((old.len(), new.bytes), (1, 20 * MIB));
+    }
+
+    /// What an old snapshot leaves is there for the one it went for: it does not go back first, to be made anew, and no second old one goes.
+    #[test]
+    fn what_an_old_snapshot_leaves_is_used_at_once() {
+        const MIB: u64 = 1 << 20;
+        let Some(gpu) = Gpu::alone() else { return };
+        for its in [4 * MIB, 3 * MIB] {
+            let card = Card::new(&gpu.device).expect("a card");
+            card.snapshot_set_limit(4 * MIB);
+            let mut old = vec![card.snapshot_alloc(its).expect("the only one")];
+            let new = card.snapshot_alloc_with(MIB, &mut || old.pop().is_some()).expect("room");
+            assert_eq!((card.snapshots.next.load(Relaxed), card.snapshot_stats()), (1, (its, new.bytes)), "nothing was made anew");
+        }
+    }
+
+    /// Windows takes whole pages for a chunk of a snapshot's own size, and so much of the limit it takes.
+    #[test]
+    fn a_chunk_counts_with_its_whole_pages() {
+        let Some(gpu) = Gpu::alone() else { return };
+        let (books, card) = (ours::tests::own_books(), Card::new(&gpu.device).expect("a card"));
+        card.snapshot_set_limit(64 << 20);
+        let all: Vec<_> = (0..3).map(|_| card.snapshot_alloc((2 << 20) + 512).expect("a chunk")).collect();
+        assert_eq!(card.snapshot_stats(), (3 * ((2 << 20) + (64 << 10)), 3 * ((2 << 20) + 512)));
+        assert_eq!(books.of(Kind::Snapshots)[1], card.snapshot_stats().0, "the log's line has the same");
+        drop(all);
+        assert_eq!(card.snapshot_holds().0, 0);
+    }
+
+    /// One of more than half a chunk takes an empty chunk that is long enough, and none that others have something in.
+    #[test]
+    fn a_larger_snapshot_takes_an_empty_chunk_that_fits() {
+        const MIB: u64 = 1 << 20;
+        let Some(gpu) = Gpu::alone() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        card.snapshot_set_limit(8 * MIB);
+        drop((0..2).map(|_| card.snapshot_alloc(4 * MIB).expect("a chunk")).collect::<Vec<_>>());
+        let one = card.snapshot_alloc(3 * MIB).expect("an empty one");
+        assert_eq!((card.snapshot_stats(), card.snapshot_holds().0), ((8 * MIB, 3 * MIB), 4 * MIB), "nothing was made for it");
+        let small = card.snapshot_alloc(MIB).expect("behind it");
+        assert_eq!(card.snapshot_holds().0, 4 * MIB, "a small one fills the first with room");
+        let two = card.snapshot_alloc(3 * MIB).expect("the other empty one");
+        assert_eq!((card.snapshot_stats().0, card.snapshot_holds().0), (8 * MIB, 8 * MIB));
+        drop((one, two));
+        assert_eq!(card.snapshot_holds().0, 4 * MIB, "the small one is still there");
+        assert_eq!(card.snapshot_alloc(5 * MIB).err().as_deref(), Some(SNAPSHOT_FULL), "none is that long");
+        drop(small);
+        assert_eq!((card.snapshot_holds().0, card.snapshot_stats()), (0, (8 * MIB, 0)));
+    }
+
+    /// The PC's memory runs out after a rush, and the limit falls far below what lies there empty. That goes back at its pace, and not at once for the next
+    /// snapshot (3 GiB at once were frames of 190 ms). One that finds no empty chunk is not made then, and no old one goes for it.
+    #[test]
+    fn what_a_fallen_limit_leaves_over_goes_back_at_its_pace() {
+        const MIB: u64 = 1 << 20;
+        let Some(gpu) = Gpu::alone() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        card.snapshot_set_limit(256 * MIB);
+        let mut all: Vec<_> = (0..40).map(|_| card.snapshot_alloc(4 * MIB).expect("a chunk")).collect();
+        all.truncate(10);
+        card.snapshot_set_limit(64 * MIB);
+        assert_eq!((card.snapshot_stats(), card.snapshot_holds().0), ((160 * MIB, 40 * MIB), 40 * MIB));
+        let began = Instant::now();
+        for _ in 0..8 {
+            let made = card.snapshot_alloc_with(5 * MIB, &mut || panic!("an old one goes for nothing"));
+            assert_eq!(made.err().as_deref(), Some(SNAPSHOT_FULL));
+        }
+        // (So much for each time that is over, as if nobody had asked.)
+        let turns = 1 + (began.elapsed().as_millis() / GIVE_EVERY.as_millis()) as u64;
+        let left = card.snapshot_stats().0;
+        assert!(left >= 160 * MIB - turns * GIVE_AT_ONCE, "{} MiB are left of 160 after {turns} turns", left / MIB);
+        assert!(card.snapshot_alloc(3 * MIB).is_ok(), "one that fits is made in what is there");
+        // When it has gone back there is room again.
+        while card.snapshot_stats().0 > 60 * MIB {
+            card.snapshot_trim();
+            std::thread::sleep(GIVE_EVERY);
+        }
+        assert!(card.snapshot_alloc_with(5 * MIB, &mut || panic!("an old one goes for nothing")).is_ok());
+        drop(all);
+        assert_eq!(card.snapshot_holds().0, 0);
+    }
+
+    /// A few small snapshots that outlive a burst do not hold all the memory it took: each a chunk at the most.
+    #[test]
+    fn what_outlives_a_burst_holds_little() {
+        const SMALL: u64 = 128 << 10;
+        let Some(gpu) = Gpu::alone() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        card.snapshot_set_limit(256 << 20);
+        let burst: Vec<_> = (0..1024).map(|_| card.snapshot_alloc(SMALL).expect("a snapshot")).collect();
+        assert_eq!(card.snapshot_stats(), (1024 * SMALL, 1024 * SMALL), "they lie close together");
+        let kept: Vec<_> = burst.into_iter().step_by(64).collect();
+        card.snapshot_clear();
+        let (held, used) = card.snapshot_stats();
+        println!("{} MiB held for {} MiB", held >> 20, used >> 20);
+        assert_eq!(used, kept.len() as u64 * SMALL);
+        assert!(held <= kept.len() as u64 * (4 << 20), "{} MiB held for {} snapshots", held >> 20, kept.len());
+    }
+
+    /// What a chunk costs: made and mapped, and given back (prints).
+    #[test]
+    #[ignore = "a measurement"]
+    fn what_a_snapshot_chunk_costs() {
+        let Some(gpu) = Gpu::alone() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        // SAFETY: a plain question.
+        let luid = unsafe { gpu.device.GetAdapterLuid() };
+        println!("the card {:x}", luid.LowPart);
+        for round in 0..3 {
+            for mib in [4u64, 16] {
+                let n = (512 / mib) as usize;
+                let each = |mut of: Vec<f64>| {
+                    of.sort_by(f64::total_cmp);
+                    format!("{:.3} ms in the middle, {:.3} at the 95th of a hundred, {:.2} at most, {:.1} in all", of[of.len() / 2], of[of.len() * 95 / 100], of[of.len() - 1], of.iter().sum::<f64>())
+                };
+                let timed = |f: &mut dyn FnMut()| {
+                    let began = Instant::now();
+                    f();
+                    began.elapsed().as_secs_f64() * 1000.0
+                };
+                let mut all = Vec::new();
+                let made: Vec<f64> = (0..n).map(|_| timed(&mut || all.push(card.chunk(mib << 20, Kind::Snapshots).expect("a chunk")))).collect();
+                let gone: Vec<f64> = (0..n).map(|_| timed(&mut || drop(all.pop()))).collect();
+                println!("round {round}, {n} of {mib} MiB: made in {}; gone in {}", each(made), each(gone));
+            }
+        }
     }
 
     /// An evicted texture is copied into its snapshot by the copy queue; its VRAM stays until the fence, and a block still read
@@ -2785,6 +3006,7 @@ mod tests {
         let Some(gpu) = Gpu::get() else { return };
         let card = Card::new(&gpu.device).expect("a card");
         card.keep_heaps.store(false, Relaxed);
+        let books = ours::tests::own_books();
         let mut worker = Worker::default();
         let k = described(3, 1024, 1024, 1, 11, 98);
         let l = tiles::layout(&k).expect("a layout");
@@ -2802,11 +3024,13 @@ mod tests {
         card.left.store(i64::MAX, Relaxed);
         fill(&mut worker, 0);
         assert_eq!((card.memory().0, card.memory_beside().0), (HEAP[1], 0));
+        assert_eq!((books.of(Kind::Files), books.of(Kind::Textures)), ([1, HEAP[1], 0], [0; 3]));
         // (What is free of a heap on the card is taken first.)
         card.left.store(0, Relaxed);
         (1..40).for_each(|n| fill(&mut worker, n));
         assert_eq!(card.memory().0, HEAP[1]);
         assert!(card.memory_beside().0 >= HEAP[1], "{}", card.line());
+        assert_eq!(books.of(Kind::Textures)[1], card.memory_beside().0, "the log's line has the same");
         // More than the card is to have: what is left there goes as well.
         card.left.store(-1, Relaxed);
         let mut until = |so: &dyn Fn() -> bool| {

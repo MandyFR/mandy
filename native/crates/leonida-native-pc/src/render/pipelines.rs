@@ -613,7 +613,7 @@ impl Pipelines {
             Some(library) => {
                 let called = windows::core::HSTRING::from(format!("{name:032x}"));
                 // SAFETY: a description that is whole while this is asked.
-                recipe.described(&first, pixel.as_deref(), None, |desc| unsafe { library.LoadPipeline(&called, desc) })?
+                recipe.described(&first, pixel.as_deref(), None, |desc| unsafe { library.LoadPipeline(&called, desc) }.inspect(super::ours::pipeline))?
             }
         };
         Ok(Trial { name, programs: recipe.programs.to_string(), took: began.elapsed(), given, state: Some(state) })
@@ -999,12 +999,13 @@ pub(super) struct Trial {
     pub state: Option<ID3D12PipelineState>,
 }
 
-/// What the driver has to keep of a pipeline, as it is now.
+/// What the driver has to keep of a pipeline, as it is now. None if it hands out nothing: a blob may come without a place or without a size.
 pub(super) fn blob(state: &ID3D12PipelineState) -> Option<Vec<u8>> {
-    // SAFETY: a plain question; the bytes are copied while the blob lives.
+    // SAFETY: plain questions; the bytes are copied while the blob lives.
     unsafe {
         let blob = state.GetCachedBlob().ok()?;
-        Some(std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec())
+        let (at, len) = (blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        (!at.is_null() && len > 0).then(|| std::slice::from_raw_parts(at, len).to_vec())
     }
 }
 
@@ -1358,10 +1359,14 @@ impl Recipe {
                 tracing::warn!("PC renderer: the card was there when the driver began with {} and is gone {} ms later", self.programs, began.elapsed().as_millis());
             }
         })?;
-        if let Some(blob) = blob(&state) {
-            compiled.put(name, blob);
-        }
+        Self::keep_made(compiled, name, &state);
         Ok(state)
+    }
+
+    /// Has what the driver made of a pipeline kept. One it hands out nothing of counts as not kept: a preparation that can keep nothing ends by that count,
+    /// and would else compile the whole list at every start.
+    fn keep_made(compiled: &Compiled, name: Name, state: &ID3D12PipelineState) {
+        compiled.put(name, blob(state).unwrap_or_default());
     }
 
     fn name_with(&self, first: &[u8], pixel: Option<&[u8]>) -> Name {
@@ -1377,7 +1382,7 @@ impl Recipe {
         #[cfg(test)]
         super::broken::tests::crash_on_purpose(&self.programs);
         // SAFETY: a description that is whole while this is asked.
-        self.described(first, pixel, before, |desc| unsafe { device.CreatePipelineState(desc) })
+        self.described(first, pixel, before, |desc| unsafe { device.CreatePipelineState(desc) }.inspect(super::ours::pipeline))
     }
 
     /// Has `make` make it by its description.
@@ -1637,7 +1642,10 @@ pub(crate) mod tests {
     use super::*;
     use crate::d3d::tests::{complaints, device};
     use crate::d3d::tests::{buffer, mapped, transition};
+    use std::ffi::c_void;
+    use windows::Win32::Graphics::Direct3D::{ID3DBlob, ID3DBlob_Impl};
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
+    use windows::core::{GUID, IUnknown, PCWSTR, Ref};
 
     // -------------------------------------------------------------------
     // Without a card.
@@ -1651,6 +1659,83 @@ pub(crate) mod tests {
         let mut a = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: formats.len() as u32, ..Default::default() };
         a.RTFormats[..formats.len()].copy_from_slice(formats);
         a
+    }
+
+    /// A pipeline whose blob says of itself what a test wants: its place and its size.
+    #[windows::core::implement(ID3D12PipelineState)]
+    struct HandsOut(*const u8, usize);
+
+    #[windows::core::implement(ID3DBlob)]
+    struct Blob(*const u8, usize);
+
+    impl ID3DBlob_Impl for Blob_Impl {
+        fn GetBufferPointer(&self) -> *mut c_void {
+            self.0.cast_mut().cast()
+        }
+
+        fn GetBufferSize(&self) -> usize {
+            self.1
+        }
+    }
+
+    impl ID3D12PipelineState_Impl for HandsOut_Impl {
+        fn GetCachedBlob(&self) -> windows::core::Result<ID3DBlob> {
+            Ok(Blob(self.0, self.1).into())
+        }
+    }
+
+    impl ID3D12Pageable_Impl for HandsOut_Impl {}
+
+    impl ID3D12DeviceChild_Impl for HandsOut_Impl {
+        fn GetDevice(&self, _: *const GUID, _: *mut *mut c_void) -> windows::core::Result<()> {
+            unreachable!()
+        }
+    }
+
+    impl ID3D12Object_Impl for HandsOut_Impl {
+        fn GetPrivateData(&self, _: *const GUID, _: *mut u32, _: *mut c_void) -> windows::core::Result<()> {
+            unreachable!()
+        }
+
+        fn SetPrivateData(&self, _: *const GUID, _: u32, _: *const c_void) -> windows::core::Result<()> {
+            unreachable!()
+        }
+
+        fn SetPrivateDataInterface(&self, _: *const GUID, _: Ref<IUnknown>) -> windows::core::Result<()> {
+            unreachable!()
+        }
+
+        fn SetName(&self, _: &PCWSTR) -> windows::core::Result<()> {
+            unreachable!()
+        }
+    }
+
+    const MADE: &[u8] = b"what the driver made of it";
+
+    /// The driver may say that it hands out what it made, and the blob has a null pointer or no size: reported of D3DMetal on a Mac.
+    #[test]
+    fn a_blob_without_a_place_or_without_a_size_is_none() {
+        let of = |at, len| blob(&HandsOut(at, len).into());
+        assert_eq!(of(MADE.as_ptr(), MADE.len()).as_deref(), Some(MADE));
+        assert_eq!(of(std::ptr::null(), 0), None, "neither");
+        assert_eq!(of(std::ptr::null(), MADE.len()), None, "no place, whatever size it claims");
+        assert_eq!(of(MADE.as_ptr(), 0), None, "no size");
+    }
+
+    /// A preparation that can keep nothing ends by that count (`prepare`'s `LOST`). Without it, it would compile the whole list at every start.
+    #[test]
+    fn a_pipeline_without_a_blob_counts_as_not_kept() {
+        let at = compiled::tests::folder("handed-out");
+        let kept = Compiled::open(&at, [7; compiled::HEAD]).expect("the files");
+        Recipe::keep_made(&kept, 1, &HandsOut(MADE.as_ptr(), MADE.len()).into());
+        assert_eq!(kept.not_written(), 0);
+        for (n, (at, len)) in [(std::ptr::null(), 0), (std::ptr::null(), MADE.len()), (MADE.as_ptr(), 0)].into_iter().enumerate() {
+            Recipe::keep_made(&kept, 2 + n as Name, &HandsOut(at, len).into());
+            assert_eq!((kept.not_written(), kept.has(2 + n as Name)), (1 + n as u64, false));
+        }
+        drop(kept);
+        let kept = Compiled::open(&at, [7; compiled::HEAD]).expect("the files");
+        assert_eq!((kept.len(), kept.get(1).as_deref()), (1, Some(MADE)));
     }
 
     #[test]

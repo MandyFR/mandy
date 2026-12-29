@@ -1,6 +1,6 @@
 //! The contact sheet on the card: textures of known contents, and what the files say of them.
 use super::*;
-use crate::render::sheet::{Sheets, ask};
+use crate::render::sheet::{Sheets, ask_first};
 use crate::render::textures::{Tex, as_desc};
 
 /// Fills a texture that is at home, and leaves it there.
@@ -55,7 +55,8 @@ fn fill(d: &Desk, list: &ID3D12GraphicsCommandList7, tex: &Tex, value: [f32; 4])
 
 #[test]
 fn a_contact_sheet_shows_what_is_in_the_textures() {
-    let Some(mut d) = Desk::new("sheet", &[], &[]) else { return };
+    // (Alone: the listing it reads has every list that runs, others' too.)
+    let Some(mut d) = Gpu::alone().and_then(|gpu| Desk::on(gpu, "sheet", &[], &[])) else { return };
     let shape = |dimension, width, height, depth: u32, format, samples, flags| [dimension, 0, 0, 0, width, 0, height, depth | 1 << 16, format, samples, 0, 0, flags, 0u32];
     // (Their sizes fall: the sheet has the large ones first.)
     let these = [
@@ -80,7 +81,7 @@ fn a_contact_sheet_shows_what_is_in_the_textures() {
 
     let folder = std::env::temp_dir().join(format!("leonida-native-sheet-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
-    ask(&folder.join("s1"));
+    ask_first(&folder.join("s1"));
     let mut sheets = Sheets::default();
     // SAFETY: as above.
     unsafe { sheets.frame(&mut d.rec) };
@@ -102,15 +103,10 @@ fn a_contact_sheet_shows_what_is_in_the_textures() {
     // SAFETY: as above.
     (0..9).for_each(|_| unsafe { sheets.frame(&mut d.rec) });
     let (list, picture) = (folder.join("s1-targets.txt"), folder.join("s1-targets1.bmp"));
-    let began = std::time::Instant::now();
-    while !list.exists() && began.elapsed() < Duration::from_secs(60) {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    // (The list is written last, and at once: what is there is all of it as soon as its last line ends.)
-    let mut text = String::new();
-    while !text.ends_with('\n') && began.elapsed() < Duration::from_secs(60) {
-        text = std::fs::read_to_string(&list).unwrap_or_default();
-    }
+    // (Its thread is waited for, however long a PC with much else to do takes: a file that is not there after so many seconds would not say why.)
+    let written = sheets.written.take().unwrap_or_else(|| panic!("nothing was written: {:?}; {}", sheets.why, d.r.line()));
+    assert_eq!(written.join().expect("the thread that writes"), Ok(these.len()));
+    let text = std::fs::read_to_string(&list).expect("the list of the textures");
     d.quiet();
     let bytes = std::fs::read(&picture).expect("the picture");
     // (This test draws nothing. What another's lists did in between may stand there too.)

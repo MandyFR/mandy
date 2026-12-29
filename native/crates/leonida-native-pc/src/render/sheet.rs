@@ -41,6 +41,14 @@ pub(super) fn ask(path: &Path) {
     ANY.store(true, Relaxed);
 }
 
+/// [`ask`], before anything asked for till now: the scenes' tests ask for sheets that nobody is to make.
+#[cfg(test)]
+pub(super) fn ask_first(path: &Path) {
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    asked.insert(0, path.to_owned());
+    ANY.store(true, Relaxed);
+}
+
 /// How the shader loads a texture's texels, how many of their channels there are, and whether they are colours to show as they are.
 pub(super) fn how(format: u32, volume: bool, samples: u32) -> (u32, u32, bool) {
     let whole = matches!(format, 3 | 7 | 12 | 17 | 22 | 25 | 30 | 36 | 42 | 47 | 50 | 57 | 62);
@@ -139,6 +147,11 @@ pub(super) struct Sheets {
     /// A frame is being written down for the sheet of this name.
     listed: Option<PathBuf>,
     job: Option<Job>,
+    /// The thread that writes the files, and why there is none: a test waits for the one and says the other.
+    #[cfg(test)]
+    pub(super) written: Option<std::thread::JoinHandle<Result<usize, String>>>,
+    #[cfg(test)]
+    pub(super) why: Vec<String>,
 }
 
 pub(super) fn buffer(device: &ID3D12Device, bytes: u64, kind: D3D12_HEAP_TYPE) -> Result<ID3D12Resource, String> {
@@ -152,7 +165,7 @@ pub(super) fn buffer(device: &ID3D12Device, bytes: u64, kind: D3D12_HEAP_TYPE) -
     // SAFETY: a plain creation.
     unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &super::space::buffer_desc(bytes, flags), state, None, &mut r) }
         .map_err(err("a buffer for a contact sheet"))?;
-    r.ok_or_else(|| "no buffer for a contact sheet".into())
+    r.inspect(|made| super::ours::buffer(kind, made, bytes)).ok_or_else(|| "no buffer for a contact sheet".into())
 }
 
 /// Puts a view of a whole texture (the first level, slice and plane) at a place of a heap: how the programs load from it, its size, the slice
@@ -283,7 +296,7 @@ impl Programs {
                 };
                 let made = device.CreateComputePipelineState(&desc);
                 std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
-                made.map_err(err("the contact sheet's program"))
+                made.inspect(super::ours::pipeline).map_err(err("the contact sheet's program"))
             };
             Ok(Programs { range: make(RANGES)?, tile: make(TILES)?, signature })
         }
@@ -302,11 +315,17 @@ impl Sheets {
                 && let Some(job) = self.job.take()
             {
                 let name = job.path.display().to_string();
-                let write = move || match job.write() {
-                    Ok(n) => tracing::info!("PC renderer: contact sheet {name}: {n} textures"),
-                    Err(why) => tracing::warn!("PC renderer: contact sheet {name}: {why}"),
+                let write = move || {
+                    job.write()
+                        .inspect(|n| tracing::info!("PC renderer: contact sheet {name}: {n} textures"))
+                        .inspect_err(|why| tracing::warn!("PC renderer: contact sheet {name}: {why}"))
                 };
-                let _ = std::thread::Builder::new().name("pc-sheet".into()).spawn(write);
+                let _thread = std::thread::Builder::new().name("pc-sheet".into()).spawn(write);
+                #[cfg(test)]
+                match _thread {
+                    Ok(thread) => self.written = Some(thread),
+                    Err(why) => self.why.push(format!("no thread to write it: {why}")),
+                }
             }
             return;
         }
@@ -317,7 +336,11 @@ impl Sheets {
             // SAFETY: the caller's.
             match unsafe { self.record(r, path, listing.as_ref()) } {
                 Ok(job) => self.job = Some(Job { listing, ..job }),
-                Err(why) => tracing::warn!("PC renderer: no contact sheet: {why}"),
+                Err(why) => {
+                    tracing::warn!("PC renderer: no contact sheet: {why}");
+                    #[cfg(test)]
+                    self.why.push(why);
+                }
             }
             return;
         }
@@ -365,6 +388,7 @@ impl Sheets {
         // SAFETY: plain creations and queries.
         let (heap, start, step) = unsafe {
             let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&desc).map_err(err("the contact sheet's views"))?;
+            super::ours::views(device, &heap);
             let start = heap.GetCPUDescriptorHandleForHeapStart();
             (heap, start, device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize)
         };
