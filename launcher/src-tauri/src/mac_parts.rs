@@ -6,12 +6,13 @@
 
 use std::{
     env, fs,
+    io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::SystemTime,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use tempfile::NamedTempFile;
 
 use crate::{mac, runtimes};
@@ -100,21 +101,31 @@ fn is_the_compiler(file: &Path) -> bool {
 /// Wine and the game are Intel programs. macOS runs them with Rosetta, which a new Mac does not have before something wants it; and a program that is started as Wine
 /// is, not by a double click, gets no window that offers it, but "Bad CPU type in executable" in a log.
 pub fn ensure_rosetta() -> Result<()> {
-    rosetta(|| {
+    let runs_intels = || {
         let quiet = || Stdio::null();
         let mut intels = Command::new("/usr/bin/arch");
         intels.args(["-x86_64", "/usr/bin/true"]).stdin(quiet()).stdout(quiet()).stderr(quiet());
         intels.status().is_ok_and(|status| status.success())
+    };
+    rosetta(runs_intels, |line| {
+        let mut copies = Command::new("/usr/bin/pbcopy").stdin(Stdio::piped()).spawn()?;
+        copies.stdin.take().context("pbcopy takes nothing")?.write_all(line.as_bytes())?;
+        ensure!(copies.wait()?.success(), "pbcopy failed");
+        Ok(())
     })
 }
 
-fn rosetta(runs_intels: impl Fn() -> bool) -> Result<()> {
-    ensure!(
-        runs_intels(),
-        "Rosetta is missing on this Mac, and the game needs it. It is Apple's, and free. Open the Terminal app, paste this line and press Return: \
-         softwareupdate --install-rosetta - then press PLAY again."
-    );
-    Ok(())
+/// `copies` puts a line where the player can paste it from: no text of the launcher's can be marked.
+fn rosetta(runs_intels: impl Fn() -> bool, copies: impl Fn(&str) -> Result<()>) -> Result<()> {
+    const GETS_IT: &str = "softwareupdate --install-rosetta";
+    if runs_intels() {
+        return Ok(());
+    }
+    let paste = if copies(GETS_IT).is_ok() { "paste (the line is on your clipboard already)" } else { "type this line" };
+    bail!(
+        "Rosetta is missing on this Mac, and the game needs it. It is Apple's, and free. Open the Terminal app, {paste} and press Return: \
+         {GETS_IT} - then press PLAY again."
+    )
 }
 
 /// Wine and the compiler, before anything runs with them: a look at each when they are there. `say` hears what takes time.
@@ -142,9 +153,18 @@ mod tests {
 
     #[test]
     fn a_mac_without_rosetta_is_told_how_to_get_it() {
-        assert!(rosetta(|| true).is_ok());
-        let said = rosetta(|| false).unwrap_err().to_string();
-        assert!(said.starts_with("Rosetta is missing on this Mac") && said.contains(": softwareupdate --install-rosetta - then press PLAY again"), "{said}");
+        let copied = std::cell::RefCell::new(Vec::new());
+        let copies = |line: &str| {
+            copied.borrow_mut().push(line.to_owned());
+            Ok(())
+        };
+        assert!(rosetta(|| true, copies).is_ok() && copied.borrow().is_empty(), "nobody's clipboard is touched for nothing");
+        let said = rosetta(|| false, copies).unwrap_err().to_string();
+        assert!(said.starts_with("Rosetta is missing on this Mac") && said.contains("on your clipboard already"), "{said}");
+        assert!(said.contains(": softwareupdate --install-rosetta - then press PLAY again"), "{said}");
+        assert_eq!(*copied.borrow(), ["softwareupdate --install-rosetta"]);
+        let said = rosetta(|| false, |_| bail!("no clipboard")).unwrap_err().to_string();
+        assert!(said.contains("type this line and press Return: softwareupdate --install-rosetta"), "{said}");
         // (Whoever runs these tests has it: Wine's own run with it.)
         assert!(ensure_rosetta().is_ok());
     }
