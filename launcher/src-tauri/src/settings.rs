@@ -373,7 +373,7 @@ pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
 pub const MENU_PREFIX: &str = "menu_style.";
 
 /// The F1 menu's keys the launcher reads, each with the values the game takes from the file.
-const MENU_KEYS: [(&str, fn(&str) -> bool); 6] = [
+const MENU_KEYS: [(&str, fn(&str) -> bool); 7] = [
     ("display_mode", |v| matches!(v, "borderless" | "windowed")),
     ("stream_budget", menu_budget),
     ("card_budget", menu_budget),
