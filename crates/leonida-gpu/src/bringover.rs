@@ -84,7 +84,7 @@ type Spare = (ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64);
 struct Stage {
     buffer: ID3D12Resource,
     free: Mutex<Free>,
-    queue: ID3D12CommandQueue,
+    queue: crate::queues::Queue,
     fence: ID3D12Fence,
     /// The lists that have run or are running, oldest first, and the last value signalled.
     spare: Mutex<(std::collections::VecDeque<Spare>, u64)>,
@@ -116,7 +116,7 @@ impl Stage {
             Ok(Stage {
                 buffer,
                 free: Mutex::new(Free(vec![(0, STAGE)])),
-                queue: device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })?,
+                queue: crate::queues::Queue::of_kind(device, D3D12_COMMAND_LIST_TYPE_COPY)?,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
                 spare: Mutex::default(),
             })

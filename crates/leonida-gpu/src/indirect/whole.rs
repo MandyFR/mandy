@@ -109,8 +109,8 @@ fn measure_on(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) -> windows::
             None,
             &mut signature,
         )?;
-        let queue: ID3D12CommandQueue =
-            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() })?;
+        // (It goes at the end of this function, while others may make theirs.)
+        let queue = crate::queues::Queue::of_kind(device, kind)?;
         let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind)?;
         let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None)?;
         list.SetComputeRootSignature(&made.root);
