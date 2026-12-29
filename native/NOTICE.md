@@ -1526,3 +1526,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `../crates/leonida-hle/src/modules/dstorage/paint.rs`
 
 - After WingVIn (`246e034a`, `dstorage/paint.rs`, GPL-3.0-or-later).
+
+`crates/leonida-native-sound/src/quiet.rs`
+
+- After Darner (`f71cb430`, GPL-3.0-or-later).

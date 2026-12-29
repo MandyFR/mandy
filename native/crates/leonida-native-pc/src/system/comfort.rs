@@ -1,6 +1,7 @@
-//! Two things around the game the player may want otherwise (docs/PC_SYSTEM.md, "The window"): whether the screen stays on, and whether the window's
-//! title bar is dark. Both change while the game runs, from any thread. From an earlier port's `awake.rs` and `theme.rs` (GPL-3.0-or-later).
-use std::sync::Mutex;
+//! Three things around the game the player may want otherwise (docs/PC_SYSTEM.md, "The window"): whether the screen stays on, whether the window's
+//! title bar is dark, and whether the game is heard behind other windows. All change while the game runs, from any thread. From an earlier port's `awake.rs` and `theme.rs` (GPL-3.0-or-later).
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE};
@@ -15,6 +16,28 @@ use super::window;
 
 /// What asks Windows to keep the screen on; nought: nothing does.
 static AWAKE: Mutex<usize> = Mutex::new(0);
+
+/// The folder where it is written down what is silent.
+static NOTES: OnceLock<PathBuf> = OnceLock::new();
+
+pub(crate) fn notes_in(folder: &Path) {
+    let _ = NOTES.set(folder.to_path_buf());
+}
+
+/// The game is silent while another window is in front, or heard all the time.
+pub(crate) fn quiet_behind(on: bool) {
+    fn in_front() -> bool {
+        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+        let mut process = 0;
+        // SAFETY: plain questions about windows.
+        unsafe {
+            GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
+            process == GetCurrentProcessId()
+        }
+    }
+    leonida_native_sound::quiet_behind(on, in_front, NOTES.get().map(|folder| folder.join("quiet-outputs.txt")));
+}
 
 /// The screen stays on and the PC awake, or both go by the player's power plan. (Somebody with a gamepad touches neither keys nor mouse.)
 pub(crate) fn keep_awake(on: bool) {
