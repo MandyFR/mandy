@@ -2153,6 +2153,8 @@
   "update.error.files_differ": "Le site de Mandy et GitHub n’ont pas le même fichier pour cette version. Par sécurité, rien n’a été installé. Réessaie plus tard, et préviens-nous sur Discord si ça continue.",
   "update.error.game_running": "Le jeu tourne encore (leonida.exe). Ferme-le, puis relance la mise à jour.",
   "update.error.in_use": "Un autre programme garde {file} ouvert, peut-être l’antivirus. Rien n’a été changé. Réessaie dans un moment, ou redémarre d’abord le PC.",
+  "update.error.mac_kept": "macOS n’a pas laissé Mandy se remplacer. Dans Réglages Système, Confidentialité et sécurité, Gestion des apps, autorise Mandy, puis relance la mise à jour. Ou télécharge la nouvelle version et installe-la par-dessus : tes sauvegardes et tes réglages restent.",
+  "update.error.mac_place": "Mandy ne peut pas se mettre à jour depuis cet endroit. Glisse-la dans ton dossier Applications, ouvre-la là, puis relance la mise à jour.",
   "update.error.no_access": "Windows ne laisse pas Mandy écrire dans son dossier. Rien n’a été changé. Sors le dossier de Mandy de Program Files, vers C:\\Mandy par exemple, puis réessaie.",
   "update.error.not_available": "Cette version de Mandy n’est pas disponible pour l’instant. Rien n’a été installé. Si elle vient de sortir, réessaie dans quelques minutes. Sinon, télécharge à nouveau Mandy.exe sur son site.",
   "update.error.process_running": "Arrête le jeu avant d’installer une mise à jour.",

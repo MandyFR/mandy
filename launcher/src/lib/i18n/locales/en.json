@@ -2153,6 +2153,8 @@
   "update.error.files_differ": "Mandy's site and GitHub do not have the same file for this version. To be safe, nothing was installed. Try again later, and tell us on Discord if it goes on.",
   "update.error.game_running": "The game is still running (leonida.exe). Close it, then update again.",
   "update.error.in_use": "Another program holds {file} open, the antivirus perhaps. Nothing was changed. Try again in a moment, or restart the PC first.",
+  "update.error.mac_kept": "macOS did not let Mandy replace itself. In System Settings, Privacy & Security, App Management, allow Mandy, then update again. Or download the new version and install it over this one: your saves and settings stay.",
+  "update.error.mac_place": "Mandy can’t update itself from here. Drag it into your Applications folder, open it there, then update again.",
   "update.error.no_access": "Windows does not let Mandy write in its folder. Nothing was changed. Move Mandy's folder out of Program Files, to C:\\Mandy for example, then try again.",
   "update.error.not_available": "This version of Mandy cannot be downloaded for now. Nothing was installed. If it has just come out, try again in a few minutes. Otherwise, download Mandy.exe again from its site.",
   "update.error.process_running": "Stop the game before installing an update.",

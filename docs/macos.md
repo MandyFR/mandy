@@ -99,7 +99,13 @@ until then, and macOS was never short of memory (its pressure level stayed 1).
 **Rosetta** is not on every Mac, and Wine needs it. PLAY looks for it first, by running a program for Intel that does nothing (`ensure_rosetta` in `mac_parts.rs`). Where that fails it says so, and puts the line that
 gets it on the clipboard: `softwareupdate --install-rosetta`. Seen with the answer turned round, on a Mac that has it.
 
-Nobody's certificate has signed the app. macOS says so at the first start and does not open it: System Settings, Privacy & Security, "Open Anyway". The launcher does not update itself on a Mac yet.
+Nobody's certificate has signed the app. macOS says so at the first start and does not open it: System Settings, Privacy & Security, "Open Anyway".
+
+**The launcher updates itself** (`updater/mac_app.rs`), as on Windows: the same places say which version there is. What it takes is the disk image, from the forge's packages (`generic/mandy-mac/<version>/Mandy.dmg`),
+and only with the sum a line `Mandy.dmg` in the release's `SHA256SUMS.txt` gives; a release without that line is none for a Mac, and `mandy-win64.zip` is never taken. The new app is copied beside the old one, has to be
+signed as it was made, of that version, and to start once (`--starts`) before it takes its place; whatever fails, the old one stays. `--places` of `build-release.sh` names the list of places; an app built without it asks nobody. Mandy
+does not update itself out of its disk image or where macOS runs it from a place of its own: it says to drag it into Applications. Rehearsed on 29 December 2026 with a made-up forge, in `~/Applications` too: 6 s, the settings were there,
+macOS asked nothing; with a wrong sum nothing changed. Not seen: an app that a browser had downloaded, and one that macOS keeps from changing apps ("App Management").
 
 **Memory before a start.** The game takes up to 21 GiB of a Mac with 36 (its own and the card's together, Series X), and keeps fewer textures with less. When less is free, PLAY names the programs
 that hold 400 MiB and more, each with all it started (`launcher/src-tauri/src/hungry.rs`, by `top`'s figures, which count what macOS packed away). Those the player picks are asked to quit as from

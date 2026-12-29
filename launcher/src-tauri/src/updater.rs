@@ -44,6 +44,9 @@ use crate::{
 
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod linux_launcher;
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "its tests run everywhere"))]
+pub(crate) mod mac_app;
 
 /// The two kinds of places that publish releases; the program's list has one of each at most, or none. Every address asked
 /// is made here, from the version: none is read from a host's answer.
@@ -83,8 +86,19 @@ impl Host {
         })
     }
 
+    /// Where the forge keeps the versions for a Mac ([`MAC_NAME`]): in the packages of Mandy's team, as the release's page has the other files alone.
+    fn mac_packages(self) -> Option<String> {
+        let (host, repository) = self.parts().filter(|_| self == Host::Forge)?;
+        Some(format!("https://{host}/api/packages/{}/generic/mandy-mac/", repository.split('/').next()?))
+    }
+
     /// A file of the release of `version`, found by its tag (`v2.0.0`). Asked only of a host of the list.
     pub(crate) fn file(self, version: &str, name: &str) -> String {
+        if name == MAC_NAME
+            && let Some(packages) = self.mac_packages()
+        {
+            return format!("{packages}{version}/{name}");
+        }
         format!("{}/releases/download/v{version}/{name}", self.repository().unwrap_or_default())
     }
 
@@ -100,7 +114,9 @@ impl Host {
     fn allows(self, url: &str) -> bool {
         let (Some(home), Some((_, repository))) = (self.repository(), self.parts()) else { return false };
         if self == Host::Forge {
+            let of_a_mac = |rest: &str| rest.split_once('/').is_some_and(|(version, file)| is_version(version) && plain_name(version) && file == MAC_NAME);
             return Some(url) == self.latest_api().as_deref()
+                || self.mac_packages().and_then(|packages| url.strip_prefix(&packages)).is_some_and(of_a_mac)
                 || url
                     .strip_prefix(home)
                     .and_then(|rest| rest.strip_prefix("/releases/download/"))
@@ -144,6 +160,8 @@ const FIRST_HOST_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const ASSET_NAME: &str = "mandy-win64.zip";
 /// The same release for Linux, with its launcher (`updater/linux_launcher.rs`).
 pub const LINUX_NAME: &str = "mandy-linux64.tar.gz";
+/// The same release for a Mac: the disk image with the app (`updater/mac_app.rs`).
+pub const MAC_NAME: &str = "Mandy.dmg";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -675,9 +693,10 @@ fn checked(base: &Path) -> Result<Checked> {
     ensure_places(base)?;
     let last = address_book::last(base);
     let fetch = HttpFetch::new(http_client(Duration::from_secs(20))?, &last);
-    LAUNCH_CHECK
-        .check(&fetch, &last, read_book(base), &|line| log_line(base, line))
-        .map_err(|error| with_places(base, error))
+    let found = LAUNCH_CHECK.check(&fetch, &last, read_book(base), &|line| log_line(base, line));
+    #[cfg(target_os = "macos")]
+    let found = found.and_then(|checked| mac_app::for_a_mac(&fetch, checked, &|line| log_line(base, line)));
+    found.map_err(|error| with_places(base, error))
 }
 
 /// An error for a launcher that knows no address of Mandy: nothing is asked of anybody.
@@ -1722,6 +1741,33 @@ pub fn against_installed_runtime(info: UpdateInfo, _core_exe: &Path) -> UpdateIn
     info
 }
 
+/// A Mac: the whole app is changed, and starts again.
+#[cfg(target_os = "macos")]
+fn install_latest(app: &AppHandle, base: &Path, _core_exe: &Path) -> Result<UpdateInfo> {
+    let Checked { info, offer } = checked(base)?;
+    let Some(offer) = offer.filter(|_| info.update_available) else { bail!("Mandy v{} is already up to date", info.current_version) };
+    let exe = std::env::current_exe().context("Locating current launcher executable")?;
+    let there = mac_app::app_of(&exe).with_context(|| format!("{} is in no app", exe.display()))?;
+    mac_app::ensure_place(&there)?;
+    let closed = || {
+        ensure!(!any_game_runs(), "[{GAME_RUNNING}] the game runs: close it, then update again");
+        Ok(())
+    };
+    closed()?;
+    let client = http_client(Duration::from_secs(900))?;
+    let image = download_verified_zip(app, &client, &offer, &std::env::temp_dir(), base)?;
+    // The download takes minutes: started meanwhile?
+    closed()?;
+    emit_progress(app, "installing", format!("Installing Mandy v{}…", offer.version), 0, None);
+    mac_app::put(image.path(), &there, &offer.version)?;
+    log_line(base, &format!("Mandy v{} is in the place of v{CURRENT_VERSION}: {}", offer.version, there.display()));
+    emit_progress(app, "restarting", format!("Updated to v{} — restarting Mandy…", offer.version), 0, None);
+    std::process::Command::new("/usr/bin/open").arg("-n").arg(&there).spawn().with_context(|| format!("Starting {}", there.display()))?;
+    app.exit(0);
+    Ok(UpdateInfo { update_available: false, ..info })
+}
+
+#[cfg(not(target_os = "macos"))]
 fn install_latest(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<UpdateInfo> {
     let Checked { info, offer } = checked(base)?;
     let info = against_installed_runtime(info, core_exe);
@@ -1925,6 +1971,7 @@ const NOT_MANDY: &str = "not-mandy";
 /// Looks at a zip the player gave: that it is one of Mandy, its version (its launcher's), and whether it is the official
 /// file. Nothing is written.
 pub fn look_at_zip(base: &Path, path: &Path) -> Result<GivenZip> {
+    ensure!(!cfg!(target_os = "macos"), "[{NOT_MANDY}] {ASSET_NAME} is Windows': a Mac takes {MAC_NAME}");
     let not_mandy = |why: &str| anyhow!("[{NOT_MANDY}] {}: {why}", path.display());
     let file = File::open(path).with_context(|| format!("Opening {}", path.display()))?;
     ensure!(file.metadata().is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_RELEASE_ZIP), not_mandy("no release has this size"));
@@ -1992,6 +2039,10 @@ fn still_there(fetch: &dyn Fetch, known: &Known, older: &[(&'static str, &'stati
 
 /// The versions the player can go back to now.
 pub fn older_versions(base: &Path) -> Result<Vec<Older>> {
+    // (They are Windows' and Linux'.)
+    if cfg!(target_os = "macos") {
+        return Ok(Vec::new());
+    }
     ensure_places(base)?;
     let log = |line: &str| log_line(base, line);
     let known = address_book::current(base, &log);

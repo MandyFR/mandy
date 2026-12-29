@@ -42,6 +42,10 @@ export function releaseError(error: unknown): string {
       return t('update.error.in_use', { file: /^\[in-use\] ([^:]+): /.exec(message)?.[1] ?? '' })
     case 'no-access':
       return t('update.error.no_access')
+    case 'mac-place':
+      return t('update.error.mac_place')
+    case 'mac-kept':
+      return t('update.error.mac_kept')
     case 'not-available':
       return t('update.error.not_available')
     default:

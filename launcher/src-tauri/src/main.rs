@@ -1680,6 +1680,10 @@ fn main() {
     if std::env::args_os().nth(1).is_some_and(|asked| asked == updater::linux_launcher::STARTS) {
         return;
     }
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).is_some_and(|asked| asked == updater::mac_app::STARTS) {
+        return;
+    }
     // Before GTK and any thread: it may start the launcher's window in another process.
     #[cfg(target_os = "linux")]
     let drawing = render::choose();
@@ -1715,6 +1719,10 @@ fn main() {
             start_error::speak(&base);
             let core_exe = Config::saved_in(&base).map(|config| config.paths.leonida_exe).unwrap_or_default();
             updater::clean_up_after_update(&core_exe);
+            #[cfg(target_os = "macos")]
+            if let Some(app) = std::env::current_exe().ok().as_deref().and_then(updater::mac_app::app_of) {
+                updater::mac_app::clean_up(&app);
+            }
             // Beside the leonida.exe in use, and beside this launcher when it is another folder.
             {
                 let exes = [Some(core_exe.clone()), std::env::current_exe().ok()].into_iter().flatten();

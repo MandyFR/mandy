@@ -28,6 +28,8 @@ describe('what a failed update check, update or install says', () => {
     expect(releaseError('[no-access] bin: denied (os error 5) (C:\\Mandy\\bin)')).toMatch(
       /^Windows does not let Mandy write/,
     )
+    expect(releaseError('[mac-place] /Volumes/Mandy is no place to update Mandy in')).toMatch(/^Mandy can’t update itself from here\./)
+    expect(releaseError('[mac-kept] macOS did not let Mandy take the place of x: os error 1')).toMatch(/App Management/)
     i18n.setLang('fr')
     expect(releaseError(errors.running)).toMatch(/^Le jeu tourne encore/)
     expect(releaseError(errors.unreachable)).toMatch(/^Les sites de Mandy ne répondent pas\. Tu peux jouer/)
