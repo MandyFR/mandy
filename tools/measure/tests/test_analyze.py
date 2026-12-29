@@ -280,6 +280,18 @@ class AnalyzeTests(unittest.TestCase):
         self.assertIn("crash", report["flags"])
         self.assertEqual(report["capture"]["title_exit_code"], -1073741819)
 
+    def test_a_hung_card_is_device_removal(self):
+        # DXGI_ERROR_DEVICE_HUNG is 0x887A0006, -2005270522. -2005270524 is 0x887A0004, DXGI_ERROR_UNSUPPORTED.
+        code, report, _, _ = self.run_case(summary=support.make_summary(title_exit_code=-2005270522))
+        self.assertEqual(code, 1)
+        self.assertIn("device_removed", report["flags"])
+        log = support.GOOD_LOG.replace("title exited with 0", "title exited with -2005270522")
+        code, report, _, _ = self.run_case(log_text=log)
+        self.assertEqual(code, 1)
+        self.assertIn("device_removed", report["flags"])
+        code, report, _, _ = self.run_case(summary=support.make_summary(title_exit_code=-2005270524))
+        self.assertNotIn("device_removed", report["flags"])
+
     def test_title_exit_code_in_summary_is_device_removal(self):
         summary = support.make_summary(title_exit_code=-2005270523)
         code, report, _, _ = self.run_case(summary=summary)
