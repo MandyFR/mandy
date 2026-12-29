@@ -88,6 +88,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV_D
     bool in_bounds = id.x < width && id.y < height;
     float4 normal_texel = 0.0;
     float3 albedo = 0.0;
+    uint kind = 0;
     float3 specular = 0.0;
     bool is_unwritten = false;
     float3 n = float3(0.0, 0.0, 1.0);
@@ -103,7 +104,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV_D
 
     if (in_bounds) {
         normal_texel = normals_in[id.xy];
-        albedo = albedo_in[id.xy].rgb;
+        float4 albedo_texel = albedo_in[id.xy];
+        albedo = albedo_texel.rgb;
+        // (What it is made of.)
+        kind = (uint)round(saturate(albedo_texel.a) * 255.0) & 31u;
         specular = specular_in[id.xy].rgb;
         // A texel no G-buffer shader wrote (the sky; the targets are cleared to zero): the values
         // NVIDIA asks for there, not what zero decodes to.
@@ -279,6 +283,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 id : SV_D
     roughness = 1.0 - roughness;
     float3 x2 = specular * specular;
     specular = x2 * (2.0 - x2);
+    // Where the title keeps something else than a colour there: of skin, hair and thin cloth only red is how much is mirrored head on, and another kind has a
+    // scaled number, read as the title's lighting reads it. As a colour it told that skin mirrors light it does not, and its detail was taken for noise.
+    // (origin: NOTICE.md)
+    if (kind == 19u || kind == 21u || kind == 22u) {
+        specular = specular.rrr;
+    } else if (kind == 6u) {
+        specular = (0.0464609563 * max(0.5, saturate(21.5234489 * specular.r))).xxx;
+    }
     specular = EnvBRDFApprox2(specular, roughness * roughness, n_dot_v);
     albedo_out[id.xy] = float4(albedo, 1.0);
     specular_out[id.xy] = float4(specular, 1.0);

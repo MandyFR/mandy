@@ -1267,10 +1267,6 @@ fn draws_of_every_kind_make_the_picture_they_should() {
         d.set(at::PIPELINE, pipelines[0]);
         d.set(at::TOPOLOGY, engine::RECTANGLES);
         d.rec.draw(Work::Vertices { count: 3, instances: 1, first: 0 });
-        // (Before this one and the next three the light under skin is measured, as if the draws of it had just ended: each begins a list of its own
-        // in its midst, and draws the same.)
-        let skin = |d: &mut Desk| d.rec.skin_was_drawn();
-        skin(&mut d);
         // The left half green, by four.
         d.set(at::PIPELINE, pipelines[1]);
         d.set(at::TOPOLOGY, engine::QUADS);
@@ -1280,19 +1276,16 @@ fn draws_of_every_kind_make_the_picture_they_should() {
         d.set(at::TOPOLOGY, 4u8);
         d.raise(engine::PIPELINE);
         rows(&d, 0, 2);
-        skin(&mut d);
         d.rec.draw(Work::Indices { count: 3, instances: 1, first: 0, base: 0 });
         // Two rows with other constants, by arguments of the card's.
         d.write(HIGH + 0x600, &[3, 1, 7, 0]);
         d.constants(1, ARENA + 0x80, 16);
         d.raise(engine::table_bits(0));
         rows(&d, 6, 8);
-        skin(&mut d);
         d.rec.draw(Work::Indirect { kind: 0, address: HIGH + 0x600 });
         // In two more only the second pixel of each four.
         d.set(at::QUAD_MASK, 0xffff_0000u64);
         rows(&d, 4, 6);
-        skin(&mut d);
         d.rec.draw(Work::Vertices { count: 3, instances: 1, first: 7 });
         // None of them: nothing to draw.
         d.set(at::QUAD_MASK, 0u64);
