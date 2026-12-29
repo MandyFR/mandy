@@ -588,7 +588,7 @@ fn status_of(entry: &Mod, dir: &Path, manifest: &Manifest) -> Status {
         None => targets.iter().map(|rel| slashed(rel)).collect(),
     };
     let files: Vec<String> =
-        named.into_iter().filter(|name| switch::native(name) && place(dir, Path::new(name)).is_file()).collect();
+        named.into_iter().filter(|name| (switch::native(name) || switch::of_vise(name)) && place(dir, Path::new(name)).is_file()).collect();
     Status {
         id: entry.id.clone(),
         name: entry.name.clone(),
@@ -1298,7 +1298,8 @@ mod tests {
     /// them; one more fails here until it is given another key ([`Setting`]) or is looked at too.
     #[test]
     fn the_keys_a_mod_shares_with_mandy_are_known() {
-        let known: [(&str, &[&str]); 6] = [
+        let known: [(&str, &[&str]); 7] = [
+            ("vise", &["F4"]),
             ("vicehook", &["F4"]),
             // In a police car, an ambulance or a fire truck.
             ("vice-native-els", &["U", "Y"]),

@@ -18,6 +18,7 @@ const launch: LaunchOptions = {
   displayMode: 'default',
   gameDisplay: 'last',
   gameDisplayName: '',
+  totalFrameRate: 'default',
   advanced: '',
   linuxRunner: 'auto',
   useGamemode: false,

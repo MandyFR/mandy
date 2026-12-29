@@ -22,7 +22,7 @@ cbuffer C : register(b0) {
     float by_across;
     // How much of the height is black, from above and from below, beside the interface.
     float beside;
-    // How much lighter its dark parts get, on an ordinary screen (origin: NOTICE.md).
+    // How much lighter its dark parts get, as `lifted` has it (origin: NOTICE.md).
     float lift;
     // As `by_across`, down: another number where the window stretches its buffers (`Canvas::within`).
     float by_down;
@@ -124,8 +124,17 @@ float4 picture_at(float2 at) {
     return c;
 }
 
+// The dark parts of the picture, lighter. On a screen in HDR their light is multiplied: by up to four times below half a nit and by less and less up to
+// `LIT` nits, from where on the picture stays to the bit. So black stays black, and colours keep their hue.
+static const float LIT = 40.0;
+
 float3 lifted(float3 c) {
-    if (lift > 0.0 && !(white > 0.0)) {
+    if (lift > 0.0 && white > 0.0) {
+        float3 nits = nits_of(c);
+        float y = dot(nits, float3(0.2627, 0.6780, 0.0593));
+        if (y > 0.0 && y < LIT)
+            c = pq(nits * (1.0 + 10.0 * lift * (1.0 - smoothstep(-1.0, log2(LIT), log2(y)))));
+    } else if (lift > 0.0) {
         float dark = saturate(1.0 - 2.0 * max(c.r, max(c.g, c.b)));
         c += lift * dark * dark;
     }

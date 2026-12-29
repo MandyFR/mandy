@@ -14,6 +14,7 @@ export const TEST_LAUNCH: LaunchOptions = {
   displayMode: 'default',
   gameDisplay: 'last',
   gameDisplayName: '',
+  totalFrameRate: 'default',
   advanced: '',
   linuxRunner: 'auto',
   useGamemode: false,

@@ -114,6 +114,24 @@ pub fn apply() -> Guard {
     }
 }
 
+/// Shows the main module as the program at `path`, for a game that is a program of its own in another folder: a mod asks
+/// for that name to find its files, which lie beside `leonida.exe`. `None` where the module's entry is not found.
+#[allow(dead_code)] // (The native engine's.)
+pub fn apply_path(path: &std::path::Path) -> Option<Guard> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let name = path.file_name()?.to_string_lossy().into_owned();
+        let renamed = imp::rename_main_module_to(|_| path.as_os_str().encode_wide().collect(), &name)?;
+        Some(Guard { _renamed: Some(renamed), name: Some(name) })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -229,6 +247,11 @@ mod imp {
     /// Shows the main module as `name` (same folder). `None` when its loader
     /// entry is not found.
     pub fn rename_main_module(name: &str) -> Option<Renamed> {
+        rename_main_module_to(|old| super::with_file_name(old, name), name)
+    }
+
+    /// Shows it at the path `full` makes of its own, under `name`.
+    pub fn rename_main_module_to(full_of: impl FnOnce(&[u16]) -> Vec<u16>, name: &str) -> Option<Renamed> {
         let _lock = LoaderLock::take()?;
         // SAFETY: the loader lock is held; the entry's strings are its own
         // UNICODE_STRINGs. The new buffers are leaked, so a reader that kept
@@ -244,7 +267,7 @@ mod imp {
             } else {
                 std::slice::from_raw_parts(full.buffer, usize::from(full.length / 2))
             };
-            let new_full = super::with_file_name(old, name);
+            let new_full = full_of(old);
             let new_base: Vec<u16> = name.encode_utf16().collect();
             super::unicode_string_lengths(new_full.len())?;
             super::unicode_string_lengths(new_base.len())?;
@@ -301,6 +324,13 @@ mod tests {
         );
     }
 
+    /// The program has one name: the tests that change it take turns.
+    #[cfg(windows)]
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[cfg(windows)]
     fn module_file_name() -> String {
         use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
@@ -311,10 +341,26 @@ mod tests {
         String::from_utf16_lossy(&buf[..n as usize])
     }
 
+    /// A mod that asks where the program is hears of the folder it was put in, and its files are looked for there.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_elsewhere_is_shown_where_the_mods_are() {
+        let _alone = alone();
+        let before = module_file_name();
+        {
+            let shown = apply_path(std::path::Path::new(r"D:\Games\Mandy\leonida.exe")).expect("main module entry");
+            assert_eq!((module_file_name().as_str(), shown.shown_as()), (r"D:\Games\Mandy\leonida.exe", Some("leonida.exe")));
+        }
+        assert_eq!(module_file_name(), before);
+        assert!(apply_path(std::path::Path::new(r"D:\")).is_none(), "no program");
+        assert_eq!(module_file_name(), before);
+    }
+
     /// What a mod reads in `DllMain`, while renamed and after.
     #[cfg(windows)]
     #[test]
     fn module_file_name_follows_and_comes_back() {
+        let _alone = alone();
         let before = module_file_name();
         let profile = crate::nvprofile::own_name();
         let folder = &before[..before.rfind('\\').map_or(0, |i| i + 1)];

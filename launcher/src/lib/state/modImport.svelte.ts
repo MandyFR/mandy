@@ -63,7 +63,7 @@ export class ModImportStore {
 
   /** The formats the launcher does not open can be picked too: it then says what to do with them. */
   pickFiles(): Promise<void> {
-    const filter = [{ name: 'Mods', extensions: ['zip', 'dll', 'asi', 'rar', '7z'] }]
+    const filter = [{ name: 'Mods', extensions: ['zip', 'dll', 'asi', 'luau', 'rar', '7z'] }]
     return this.#pick(() => this.#deps.dialogs.pickFiles(filter))
   }
 

@@ -277,6 +277,7 @@ describe('searchRows', () => {
     expect(hits.find((h) => h.tab === 'image')!.rows.map((r) => r.id)).toContain('frame_generation')
     expect(hits.find((h) => h.tab === 'display')!.rows.map((r) => r.id)).toEqual([
       'frame_rate',
+      'totalFrameRate',
       'vsync',
       'sync_interval',
     ])
