@@ -485,9 +485,15 @@ fn compiled_for(head: &[u8], places: &Places, files: &[PathBuf], amd: bool) -> b
 }
 
 /// What of this program a preparation goes by, besides the files ([`depends`]). A new version has other programs of its own and other lists: without those
-/// here it would take the last one's preparation for whole, and compile them in the middle of play.
+/// here it would take the last one's preparation for whole, and compile them in the middle of play. `finer` ([`super::samplers::programs_finer`]):
+/// pipelines with other samplers have other names. (Without it nothing is added: that preparation is whole already.)
 fn goes_by(head: &[u8]) -> Vec<u8> {
-    [head, usual::NAMES, created::ELSEWHERE, &(created::elsewhere().len() as u64).to_le_bytes(), &renewed::named().to_le_bytes(), &super::shorter::named().to_le_bytes(), &super::rectangles::named().to_le_bytes(), QUAD_MASK_SHADER].concat()
+    goes_by_with(head, super::samplers::programs_finer())
+}
+
+fn goes_by_with(head: &[u8], finer: bool) -> Vec<u8> {
+    let aniso = if finer { [b"16 texels in programs but compute", &super::sampler_places::mark()[..]].concat() } else { Vec::new() };
+    [head, usual::NAMES, created::ELSEWHERE, &(created::elsewhere().len() as u64).to_le_bytes(), &renewed::named().to_le_bytes(), &super::shorter::named().to_le_bytes(), &super::rectangles::named().to_le_bytes(), QUAD_MASK_SHADER, &aniso].concat()
 }
 
 /// What was met on other PCs ([`created::elsewhere`]) and this pack has the programs of.

@@ -925,9 +925,41 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
     value
 }
 
+/// Tells the graphics layer what the settings file at `settings` says of `anisotropic_16`, before a pipeline is made or
+/// named: the samplers in the title's shaders go by it, and the precompile's processes never [`load`] the file.
+pub fn ask_aniso_16(settings: &Path) {
+    leonida_gpu::ask_aniso_16(aniso_16_in(&read_text(settings).unwrap_or_default()));
+}
+
+/// As [`load`] takes it: the last line that has one of its values.
+fn aniso_16_in(text: &str) -> bool {
+    let file = file::File::parse(text);
+    let Some(def) = SETTINGS.iter().find(|def| def.target == Target::Anisotropic16) else { return true };
+    let pick = file.entries().filter(|e| e.key == def.key).filter_map(|e| parse(def, e.value)).last().flatten();
+    pick.is_none_or(|i| def.choices[i].value != 0.0)
+}
+
 #[cfg(test)]
 mod layer_tests {
-    use super::{LAYER_KEYS, SETTINGS, file, layer_value, layer_value_in, menu_value};
+    use super::{LAYER_KEYS, SETTINGS, aniso_16_in, file, layer_value, layer_value_in, menu_value};
+
+    /// As the game's own settings have it once they are loaded: its last line with one of its values counts.
+    #[test]
+    fn the_anisotropic_option_is_read_before_the_settings_are_loaded() {
+        for (text, on) in [
+            ("", true),
+            ("[picture]\nanisotropic_16 = default\n", true),
+            ("[picture]\nanisotropic_16 = off\n", false),
+            ("anisotropic_16 = 0\n", false),
+            ("anisotropic_16 = Off ; for my card\n", false),
+            ("anisotropic_16 = off\nanisotropic_16 = on\n", true),
+            ("anisotropic_16 = off\nanisotropic_16 = perhaps\n", false),
+            ("texture_sharpness = off\n", true),
+        ] {
+            assert_eq!(aniso_16_in(text), on, "{text:?}");
+        }
+        assert!(aniso_16_in(&file::default_text()));
+    }
 
     #[test]
     fn a_layer_key_is_read_as_written_whatever_its_section() {

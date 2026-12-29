@@ -35,6 +35,7 @@ use windows::Win32::System::Threading::GetCurrentProcess;
 
 use super::bindings::Bindings;
 use super::desc::Stage;
+use super::{sampler_places, samplers};
 
 const TAG: &[u8; 8] = b"LNPACK02";
 const HEAD: usize = 16;
@@ -349,7 +350,8 @@ impl Pack {
         }
         let entry = self.entry((hash, stage, USUAL)).ok_or_else(|| format!("no finished {} program {hash:016x} in the pack", name(stage)))?;
         let bindings = entry.read.get_or_init(|| {
-            let read = Bindings::read(&self.map.bytes()[entry.at..entry.at + entry.bindings])?;
+            let mut read = Bindings::read(&self.map.bytes()[entry.at..entry.at + entry.bindings])?;
+            sampler_places::of_program(hash, &mut read.static_samplers, samplers::programs_finer());
             let of = if stage == Stage::Quad { Stage::Pixel } else { stage };
             if read.stage == of { Ok(Arc::new(read)) } else { Err(format!("its binding data is that of a {} program", name(read.stage))) }
         });
@@ -562,6 +564,17 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&found.bindings, &pack.find(7, Stage::Pixel).unwrap().bindings));
         drop(pack);
         assert_eq!(&found.code[..], b"the pixel one");
+    }
+
+    #[test]
+    fn the_waters_program_has_its_samplers_with_16_texels() {
+        let plain = [0x15, 1, 1, 1, 0, 1, 1, 0, 0, 12f32.to_bits()];
+        let bindings = || Data { static_samplers: vec![plain], ..Data::of(PIXEL) }.written();
+        let water = super::super::sampler_places::PLAIN_TOO[0];
+        let pack = pack("water", &[(7, 2, 0, bindings(), b"another".to_vec()), (water, 2, 0, bindings(), b"water".to_vec()), (water, 0, 0, bindings(), b"the quad one".to_vec())]);
+        let of = |hash, stage| pack.find(hash, stage).unwrap().bindings.static_samplers.iter().map(|s| (s.filter, s.max_anisotropy)).collect::<Vec<_>>();
+        let finer = if super::super::samplers::programs_finer() { (0x55, 16) } else { (0x15, 1) };
+        assert_eq!([of(7, Stage::Pixel), of(water, Stage::Pixel), of(water, Stage::Quad)], [[(0x15, 1)], [finer], [finer]]);
     }
 
     #[test]

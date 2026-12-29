@@ -796,7 +796,7 @@
         "recommend.why.tex_2": "Une carte de 6 Go ou moins se remplit vite : deux niveaux en dessous gardent les textures dans sa mémoire.",
         "setting.alpha_transmission.about": "Qualité de la lumière traversant les surfaces fines (feuilles, tissu).",
         "setting.alpha_transmission.label": "Lumière à travers les surfaces fines",
-        "setting.anisotropic_16.about": "Garde les routes, les sols et les murs nets au loin, pour un peu de temps de la carte graphique.",
+        "setting.anisotropic_16.about": "Garde les routes, les sols et les murs nets au loin, pour un peu de temps de la carte graphique. Prend tout son effet au prochain lancement.",
         "setting.anisotropic_16.label": "Routes et murs nets au loin (16x)",
         "setting.async_compute_enabled.about": "La carte peut faire plusieurs sortes de travail à la fois.",
         "setting.async_compute_enabled.label": "Calcul asynchrone",
