@@ -150,6 +150,7 @@ mod stretch;
 pub(crate) mod submit;
 pub(crate) mod targets;
 mod targets_ahead;
+mod targets_in_play;
 pub(crate) mod textures;
 mod unlocker;
 pub mod upscaler;

@@ -217,15 +217,21 @@ pub(super) fn eased(before: u64, target: u64, held: u64, may_fall: bool) -> (u64
     (from.saturating_sub(if target == 0 { LARGE_STEP } else { STEP }).max(target), true)
 }
 
+/// What a choice comes to. On a `mac` automatic is none: the card's memory is the Mac's own, so a copy beside it takes what it was to spare. (656 MiB of
+/// them put the game 704 over what it may have on an M4 Max with 36 GB, and spared the disk 464 in 100 seconds.)
+fn comes_to(choice: u64, mac: bool) -> u64 {
+    if mac && choice == AUTO { OFF } else { choice }
+}
+
 /// Whether the player turned the cache off.
 pub(crate) fn off() -> bool {
-    CHOICE.load(Relaxed) == OFF
+    comes_to(CHOICE.load(Relaxed), crate::panels::on_mac()) == OFF
 }
 
 /// Bytes the RAM→VRAM cache may hold now, with `used` already kept by it.
 pub(crate) fn allowed_bytes(used: u64) -> u64 {
     let (avail_phys, avail_page, total_phys) = free_memory().unwrap_or((0, 0, 0));
-    allowed_for(CHOICE.load(Relaxed), avail_phys, avail_page, total_phys, used)
+    allowed_for(comes_to(CHOICE.load(Relaxed), crate::panels::on_mac()), avail_phys, avail_page, total_phys, used)
 }
 
 #[cfg(test)]
@@ -238,6 +244,13 @@ mod tests {
     fn values_parse_as_auto_off_or_mib() {
         assert_eq!(["auto", "0", "off", "256", "512", "2048", "8192", "12288", "16384"].map(parse), [Some(AUTO), Some(OFF), Some(OFF), Some(256 * MIB), Some(512 * MIB), Some(2048 * MIB), Some(8192 * MIB), Some(12288 * MIB), Some(16384 * MIB)]);
         assert_eq!(["", "-1", "16385", "abc"].map(parse), [None, None, None, None]);
+    }
+
+    /// The card's memory is the Mac's own there: a copy beside it takes what it was to spare. Who asks for some gets it.
+    #[test]
+    fn a_mac_keeps_none_unless_it_is_asked_to() {
+        assert_eq!([AUTO, OFF, 512 * MIB].map(|choice| comes_to(choice, true)), [OFF, OFF, 512 * MIB]);
+        assert_eq!([AUTO, OFF, 512 * MIB].map(|choice| comes_to(choice, false)), [AUTO, OFF, 512 * MIB]);
     }
 
     #[test]

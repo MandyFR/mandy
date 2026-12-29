@@ -546,6 +546,7 @@ pub(crate) struct Textures {
     left: OnceLock<Box<dyn Fn(u64, u64) + Send + Sync>>,
     /// Those that were made before anybody wanted them.
     pub(super) ahead: super::targets_ahead::Ahead,
+    pub(super) in_play: super::targets_in_play::InPlay,
 }
 
 #[derive(Default)]
@@ -604,6 +605,7 @@ impl Textures {
             sharing: OnceLock::new(),
             left: OnceLock::new(),
             ahead: Default::default(),
+            in_play: Default::default(),
         })
     }
 
@@ -702,6 +704,12 @@ impl Textures {
             )?;
         }
         Ok(r)
+    }
+
+    /// What a texture of this description takes on the card.
+    pub(super) fn would_take(&self, shape: &Shape) -> u64 {
+        let (format, _, flags) = self.plan(shape, false);
+        self.takes(shape, format, flags)
     }
 
     /// What such a texture takes on the card.
@@ -963,7 +971,7 @@ impl Textures {
             return known;
         }
         let rows = PLAIN.contains(&words[11]);
-        let ahead = if rows { None } else { self.ahead.take(&shape) };
+        let ahead = if rows { None } else { self.ahead.take(&shape).or_else(|| self.in_play.take(self, &shape, std::time::Instant::now())) };
         match ahead.map_or_else(|| self.make(shape, rows), Ok) {
             Ok(mut t) => {
                 (t.laid, t.in_place) = (words[11], self.in_place(&t, object, words));
@@ -1346,7 +1354,7 @@ impl Textures {
         );
         format!(
             "textures: {there} there with {} MiB; {} made ({} at a used address, {} released, {} failed, {} in place of a file's), {} MiB asked for in all; {twins}; {} the title's processor \
-             reads, for which {} copies carried {} MiB ({} put off by a frame){}",
+             reads, for which {} copies carried {} MiB ({} put off by a frame); {}{}",
             bytes >> 20,
             c.made.load(Relaxed),
             c.again.load(Relaxed),
@@ -1358,6 +1366,7 @@ impl Textures {
             c.rows.load(Relaxed),
             c.row_bytes.load(Relaxed) >> 20,
             c.rows_later.load(Relaxed),
+            self.in_play.line(),
             self.old_ones()
         )
     }

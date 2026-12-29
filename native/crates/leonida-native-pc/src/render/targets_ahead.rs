@@ -4,7 +4,7 @@
 //! after it. The driver takes milliseconds for a large one, and many threads that ask at once stand in each other's way: the game stood still for half
 //! a second, and then for a tenth, three times over. Which ones it wants is nearly the same from run to run. So their descriptions are written down when
 //! the world is there, and while the game loads the next time a thread of ours makes them. Whoever wants a texture takes one of its description. What
-//! nobody wanted goes when the world has been there for a while, or sooner where the card gets full.
+//! nobody wanted goes when the world has been there for a while, or sooner where the card gets full. (On a Mac it goes on from there: [`super::targets_in_play`].)
 //!
 //! `LEONIDA_NATIVE_TARGETS_AHEAD=0`: each is made when it is needed. (Origin: NOTICE.md. That they go sooner is ours.)
 use std::collections::HashMap;
@@ -147,6 +147,9 @@ pub(super) fn work(textures: &Textures, folder: &Path, budget: &dyn Fn() -> Opti
         && let Err(why) = keep(&path, &wanted)
     {
         tracing::warn!(%why, "PC renderer: the textures of the world's entry are not written down");
+    }
+    if crate::panels::on_mac() {
+        textures.in_play.work(textures);
     }
 }
 
