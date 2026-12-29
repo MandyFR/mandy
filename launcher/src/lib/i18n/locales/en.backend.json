@@ -105,6 +105,7 @@
   "This drive does not exist.": "This drive does not exist.",
   "This is a file, not a folder.": "This is a file, not a folder.",
   "Off. It is turned on in the PC's BIOS, often with “Above 4G Decoding”: the game then reaches all of the card's memory at once, which is faster.": "Off. It is turned on in the PC's BIOS, often with “Above 4G Decoding”: the game then reaches all of the card's memory at once, which is faster.",
+  "Off, and Arc cards need it: without it the game can run at a few frames a second. Turn on “Above 4G Decoding” and “Re-Size BAR Support” in the PC's BIOS.": "Off, and Arc cards need it: without it the game can run at a few frames a second. Turn on “Above 4G Decoding” and “Re-Size BAR Support” in the PC's BIOS.",
   "On, but this Windows is too old for the game to use it: it takes Windows 11 24H2 or later.": "On, but this Windows is too old for the game to use it: it takes Windows 11 24H2 or later.",
   "{gpu} · {gb} GB · Intel Arc support is experimental: the game can start, and your logs help us": "{gpu} · {gb} GB · Intel Arc support is experimental: the game can start, and your logs help us",
   "{gpu} · Intel Arc support is experimental: the game can start, and your logs help us": "{gpu} · Intel Arc support is experimental: the game can start, and your logs help us",
