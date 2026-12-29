@@ -96,6 +96,11 @@ engine's own pacer (`classic/steady.rs`). It stands aside while pictures are gen
 under its rate (116 for 120 Hz, 138 for 144), divided by how many pictures there are to each of the engine's frames now, and never under 30. The screen's
 rate is what Windows says of the one the window is on, asked again when that changes. Off unless the player turns it on.
 
+`total_frame_rate` (`LEONIDA_NATIVE_FG_FRAME_CAP`; `LEONIDA_FG_FRAME_CAP` is handed on to it) is the player's own number for the same: the most finished
+frames a second, generated ones too. The engine's rate is that number divided by the pictures there are to each of its frames, never under 30 (or the
+number itself where that is less): four to each under a cap of 60 still shows 120, and F1 says so. `auto` is `stay_under_screen`. The lowest of all limits
+counts. Unlimited unless the player chooses.
+
 `refresh.rs` counts by the screen instead: `sync_interval` has every present wait for so many of its refreshes, and `pace` keeps each frame of the world
 for the same number of them. Its `auto` begins near 30 frames a second and goes down by a refresh every 48 frames while nearly all of them have the time
 for it; after the first one that does not hold it tries only now and then. The wait lies in the present, so the figures (F3) show it as PRESENT with a
@@ -429,14 +434,33 @@ at registers now (`.compute.tabled`). Nobody has yet looked at leaves with it in
 The engine gives up few of the textures it draws into: what the map, a photograph or a lamp in some room once needed keeps its memory. In long sessions of
 players their number grows (1268 MiB after five minutes, 1794 after 95 on a card with 6 GB). The log's line of the textures says how many nobody wrote for
 3,600 frames and which sizes have most of it (`stale.rs`), and how much is surely over with: another one was written since in the same memory of the engine's,
-or it is as large as the pictures of a frame and none of them. The others may be read without being written, as maps of shadows are.
+or it is as large as the pictures of a frame and none of them, or it has their shape and is larger than any (what the map and the menus draw into is
+3840x2160 at every output: five of them, 169 MiB, on a player's card of 8 GB at 1920x1080 that was 150 MiB over its memory). The others may be read without being written, as maps of shadows are.
 
 Some starts keep a second set of the frame's pictures that was drawn into in one frame of loading: 250 MiB at 2560x1440, 500 at 3840x2160 (measured
 in six short starts; at 3840x2160 the three starts that had it were the slow ones).
 
 What is surely over with counts least for Windows (`SetResidencyPriority`), so it leaves a full card before the files' textures do; a picture of the frame's
-size after 1,200 frames, others after 3,600. (Sizes are compared rounded up to 32: the second set is 3840x2176 beside a frame of 3840x2160.) It counts as before as soon as something is done with it. With room on the card nothing changes. What it gives in
-the game is not measured.
+size after 1,200 frames, others after 3,600. (Sizes are compared rounded up to 32: the second set is 3840x2176 beside a frame of 3840x2160.) It counts as before as soon as something is done with it. With room on the card nothing changes. By itself that gives
+nothing on an RTX 4070 (below).
+
+### Pictures that sleep
+
+On a card with at most 10 GiB that is short of memory, what is surely over with leaves it (`asleep.rs`): its texels are copied into a texture in ordinary memory,
+which every view shows from then on, and once no list has the picture any more it is taken off the card (`Evict`). Whoever writes it has the very same one back
+(`MakeResident`), with all that was in it. One picture at a time, of 1 MiB and more, no depth; the log's line of the textures counts them ("old pictures ... left a full card").
+`LEONIDA_NATIVE_PICTURES_SLEEP=0`: they stay.
+
+Measured on an RTX 4070 Laptop of 8 GB that had 800 MiB too much, five pictures of 3840x2160 (160 MiB) among it, by a pass that reads all the rest
+(`asleep_tests.rs`, `what_a_full_card_gains`; the medians of two runs each):
+
+| the five | ms |
+|---|---|
+| count as what is drawn into does | 161.2 |
+| count least, from before the rest was there or from after it | 161.3 |
+| sleep | 149.9, 150.8 |
+
+One comes back in 4 ms. That is the most it can give, for a frame does not read all there is. With 150 MiB too much Windows had moved nothing out yet, and nothing was slower.
 
 ### Textures with nothing in them
 
@@ -923,7 +947,8 @@ A left-out draw counts as `left out` in the log's line of counts.
 `estimate.rs`, `shaders/estimate.hlsl` (from an earlier port's `ambient.rs`, `mirror.rs` and `light_records.rs`). With `ray_tracing` off the engine's rays find
 nothing, and its programs leave the sky's light or none where walls, floors and lamps should give some. Programs are known by the sums of their code, and
 passes of ours follow right behind them in the same list; with rays on none of this runs. The engine's own scene for the rays rests then
-(`engine/ray_scene.rs`): nothing is built of it, and going through it in every frame is work for nobody.
+(`engine/ray_scene.rs`): nothing is built of it, and going through it in every frame is work for nobody. The sun's shadows reach 160 metres then, in
+four layers, where the consoles' profiles stop at three and 40 metres (`engine/small.rs`).
 
 | Behind the engine's program that | Ours | Setting |
 | --- | --- | --- |
@@ -1267,6 +1292,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_LATENCY_MARKS=0` | programs that measure latency are not told of the frames, as it was, and their pings go to the engine |
 | `LEONIDA_NATIVE_LATENCY_REPORT=0` | no line in the log of how old frames are, as it was |
 | `LEONIDA_NATIVE_REFLEX_LIMIT=0` | not: the limit of frames a second is also kept by the driver's sleep before a tick, not only by our clock before a present, where finished frames wait and grow old; while no pictures are generated. On by itself: at a limit of 24 on an RTX 4070 Laptop a frame was 69 ms old when the card was through with it, and 121 without |
+| `LEONIDA_NATIVE_REFLEX_LIMIT_DRAINS=0` | not: while the driver's sleep keeps the limit, our clock takes a finished frame off the line that waits before the screen. The clock and the sleep have the same period, so such a line never got shorter: at a limit of 60 with the camera still, 46 ms from a tick to the card's end, and 22 with this on (RTX 5090). After 32 presents in a row that all waited the clock goes ahead by 1/32 of a frame each, until 1/8 of a frame is left; one that comes late ends it. On by itself |
 | `LEONIDA_NATIVE_RENDER_KEEP=0` | compiled pipelines are neither kept nor used from disk |
 | `LEONIDA_NATIVE_RENDER_PIPELINES=<n>` | so many pipeline states stay at the most, whatever memory the PC has (few of them: a test of taking away and making again) |
 | `LEONIDA_NATIVE_CARD_BUDGET_MB=<n>` | the game takes no more of the card's memory than this (4096, 6144, 8192, 10240, 12288) |
@@ -1327,6 +1353,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_RAY_INPUTS_ANEW=0` | corners of a ray structure in streamed memory whose buffer is gone are not copied where another such copy lies in the same 64 KiB, as it was: rays may see old ones (`Space::only_copied`; the log's line "space" counts the copies) |
 | `LEONIDA_NATIVE_BUILDS_ROOM_MB=<n>` | each context that records has so many MiB for the builds of structures for rays to work in, at first; without it 32, and 8 on a card with at most 10 GiB (there are eight contexts: 64 MiB of the card and not 256). A build that needs more gets it (`structures.rs`) |
 | `LEONIDA_NATIVE_TWINS_WHEN_WRITTEN=0` | a depth texture shaders may write has the second one for that from the beginning and as long as it is there, as it was, not from the first time one does (`Textures::to_be_written`; the log's line "textures" says what this saves) |
+| `LEONIDA_NATIVE_PICTURES_SLEEP=0` | on a card with at most 10 GiB that is short of memory old pictures stay on it (`asleep.rs`) |
 | `LEONIDA_NATIVE_NOUGHTS_REST=0` | on a card with at most 10 GiB textures the card finds nothing but noughts in keep their memory (`noughts.rs`) |
 | `LEONIDA_NATIVE_SHOWN_IN_ONE=0` | on a card with at most 10 GiB the two pictures the window shows in turn, and the two of the interface, are textures of their own, as they were, and not one each (`Textures::share`) |
 | `LEONIDA_NATIVE_RENDER_TABLES_MB=<n>` | the buffer for the draws' tables has so many MiB (32 to 256); without it 64, and 32 on a card with at most 10 GiB (the log's "pieces: at most 23 a frame, 0 too many" says whether that lasts: there are about 100 for each frame) |
@@ -1349,7 +1376,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_WHAT_LIMITS_FPS=1` | the panel that says what limits the frames (F2) is there from the start |
 | `LEONIDA_NATIVE_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
 | `LEONIDA_NATIVE_RENDER_LEARN=enough`, `1` | `enough` tells it every ten seconds that it has learnt enough, which ends that work: so by itself while DLSS generates pictures, for NVIDIA's compiler can fail in it then and end the game. `1`: it is told nothing |
-| `LEONIDA_NATIVE_DRIVER_ASIDE=<0\|1>` | on by itself on Intel's cards: what the driver compiles behind the game goes on on the processor's slow cores, or on the last eighth of twelve or more of one kind, in Windows' efficiency mode (`driver_aside.rs`); not measured yet |
+| `LEONIDA_NATIVE_DRIVER_ASIDE=<0\|1>` | on by itself on Intel's cards, and with any card on a processor with four slow cores or more: what the driver compiles behind the game goes on on the slow cores, or on the last eighth of twelve or more of one kind, in Windows' efficiency mode (`driver_aside.rs`). RTX 4070 Laptop, 22 processors of two kinds, one run between two without it: 1, 0 and 6 frames over 50 ms in its three laps, against 6, 3, 13 and 13, 6, 28; as many frames a second |
 | `LEONIDA_NATIVE_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`). Its own is two thirds: 1706x960 for 2560x1440. 1 draws every pixel |
 | `LEONIDA_NATIVE_RENDER_RESERVE_IN_HOLES=0` | the reserve for buffers is empty heaps on a card with little memory too, and not the holes in the others |
 | `LEONIDA_NATIVE_RENDER_HEAP_MB=1`, `2`, `4` | the size of the heaps buffers are dealt out of |

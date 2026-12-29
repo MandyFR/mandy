@@ -96,6 +96,8 @@ pub enum Target {
     FrameGenerator,
     /// Fewer of the title's frames where the finished ones, generated ones too, would be more than the screen shows: 0 off, 1 on.
     UnderScreen,
+    /// The most finished frames a second, generated ones too; 0: any, 1: just under what the screen shows.
+    TotalFrames,
     /// Textures loaded for the screen's size and at every speed: 0 as the engine does it, 1 so, 2 only at every speed, 3 that while the card has room.
     SharperTextures,
     /// The levels below the title's choice every streamed texture is asked
@@ -168,6 +170,8 @@ pub enum Ours {
     DarkTitle,
     /// The screen stays on, and the PC awake.
     KeepAwake,
+    /// The game is silent while another window is in front.
+    QuietBehind,
     /// Paused and untouched for so many seconds, the game goes at a few frames a second (0: never).
     PauseIdle,
     /// The title's render and recording threads stand as high as its job threads.
@@ -230,6 +234,7 @@ impl Target {
             // (No other generator is in this program.)
             Target::FrameGenerator => Some("dlss"),
             Target::UnderScreen | Target::SharperTextures => Some("off"),
+            Target::TotalFrames => Some("unlimited"),
             Target::TextureDetail => Some("full"),
             Target::FirstPerson => Some("off"),
             // (In a vehicle through the eyes: the angle on foot, as when there was one angle for both.)
@@ -290,6 +295,7 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::UnderScreen
+            | Target::TotalFrames
             | Target::SharperTextures
             | Target::TextureDetail
             | Target::FirstPerson
@@ -329,7 +335,7 @@ impl Ours {
             Ours::PreloadWorkers => "auto",
             Ours::ScreenshotFolder => "mandy",
             Ours::SpeakerVolume => "100%",
-            Ours::Pace | Ours::PauseIdle | Ours::RecordSide | Ours::SkipIntro | Ours::SkipStart | Ours::Supersampling | Ours::Stretch => "off",
+            Ours::Pace | Ours::QuietBehind | Ours::PauseIdle | Ours::RecordSide | Ours::SkipIntro | Ours::SkipStart | Ours::Supersampling | Ours::Stretch => "off",
         }
     }
 }
@@ -1110,6 +1116,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LEONIDA_NATIVE_FRAME_GENERATOR"),
     },
     Setting {
+        key: "total_frame_rate",
+        page: Page::Picture,
+        label: "Total frame-rate cap",
+        about: "The most frames a second on the screen, generated ones too: 120 with 2x is 60 real ones. Auto stays just under what the screen shows. Never under 30 real ones.",
+        target: Target::TotalFrames,
+        choices: &[c("unlimited", 0.0), c("auto", 1.0), c("60", 60.0), c("90", 90.0), c("116", 116.0), c("120", 120.0), c("138", 138.0), c("144", 144.0), c("158", 158.0), c("165", 165.0), c("180", 180.0), c("224", 224.0), c("240", 240.0)],
+        when: When::Now,
+        env: Some("LEONIDA_NATIVE_FG_FRAME_CAP"),
+    },
+    Setting {
         key: "stay_under_screen",
         page: Page::Picture,
         label: "Stay under the screen's rate",
@@ -1338,7 +1354,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "shadow_lift",
         page: Page::Picture,
         label: "Gray shadow lift",
-        about: "Makes the dark parts of the finished picture lighter; bright ones and the interface stay. Not in HDR.",
+        about: "Makes the dark parts of the finished picture lighter; bright ones and the interface stay. In HDR black stays black too.",
         target: Target::Light(Light::ShadowLift),
         choices: &[
             c("off", 0.0),
@@ -1763,6 +1779,7 @@ pub const SETTINGS: &[Setting] = &[
         Some("LEONIDA_NATIVE_DARK_TITLE"),
     ),
     ours("keep_awake", "Keep screen on", "The screen stays on while the game runs.", Ours::KeepAwake, SWITCH, When::Now, Some("LEONIDA_NATIVE_KEEP_AWAKE")),
+    ours("quiet_behind", "Mute in background", "The game is silent while another window is in front. It goes on all the same.", Ours::QuietBehind, SWITCH, When::Now, Some("LEONIDA_NATIVE_QUIET_BEHIND")),
     ours(
         "pause_idle",
         "Idle power saver",

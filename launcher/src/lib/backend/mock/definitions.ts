@@ -56,6 +56,7 @@ export const definitions: Definition[] = [
     by: 'off',
   }),
   def('dlss_rr', SWITCH, { by: 'off' }),
+  def('fsr_rr', SWITCH, { by: 'off' }),
   def('frame_warp', SWITCH, { by: 'off' }),
   def('neural_rendering', SWITCH, { by: 'off' }),
   def('exposure', ['-2.0', '-1.0', '-0.5', '0.0', '+0.5', '+1.0', '+2.0'], { by: '0.0 EV' }),

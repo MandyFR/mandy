@@ -1526,3 +1526,25 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `../apps/leonida/src/trees.rs`
 
 - After KittenSX 0.0.12 by way of WingVIn (`246e034a`, `tree_handoff.rs`: the four factors), GPL-3.0-or-later.
+
+`../crates/leonida-hle/src/modules/dstorage/paint.rs`
+
+- After WingVIn (`246e034a`, `dstorage/paint.rs`, GPL-3.0-or-later).
+
+`crates/leonida-native-sound/src/quiet.rs`
+
+- After Darner (`f71cb430`, GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/engine/small.rs` (`sun_layers`)
+
+- After Darner (`d3d39780`, GPL-3.0-or-later).
+
+`crates/leonida-native-usual/src/mods.rs` (`Header`) and, for both engines, `../apps/leonida/src/host_name.rs` (`apply_path`), `mod_files.rs`
+(`start_the_menu_host`)
+
+- After Tequila 0.8.2 (`dc9231d5`, its `mods.rs`, GPL-3.0-or-later): that mods look for the program by its size, its beginning and its path. The code is ours.
+
+`crates/leonida-native-pc/src/render/clock.rs` (`Answers`), `views.rs` (`unwritten`) and
+`crates/leonida-native-pc/shaders/stretch.hlsl` (`clean`), `screen.hlsl` (`lifted` in HDR)
+
+- After Tequila 0.8.2 (`6d9d9136`, `0bb9b166`, `7d757965`, `b2ede9d7`, GPL-3.0-or-later); the second is after VK 0.9.2 #1272 (GPL-3.0-or-later) there.

@@ -8,7 +8,7 @@
 //! a laptop the power they take is the card's too. The runtime can be told to leave that work, in Windows' Developer
 //! Mode alone (`crate::arc`, `LEONIDA_D3D12_BACKGROUND`).
 //!
-//! With the switch (on by itself on Intel's cards) the work goes on, on fewer processors: the efficiency cores of a hybrid processor ([`go_to`]), the
+//! With the switch (on by itself on Intel's cards, and beside four slower processors or more) the work goes on, on fewer processors: the efficiency cores of a hybrid processor ([`go_to`]), the
 //! last eighth of the logical processors of one with a single kind of core ([`last`]), and in Windows' efficiency mode.
 //! It ends later, so the card draws longer with what the first compile made: a turn (`LEONIDA_TURNS`) says what the
 //! threads cost the processor, not that.
@@ -38,11 +38,14 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::turns::{Said, Switch};
 
-static ASIDE: Switch = Switch::on_where("LEONIDA_DRIVER_THREADS_ASIDE", &INTEL);
+static ASIDE: Switch = Switch::on_where("LEONIDA_DRIVER_THREADS_ASIDE", &USUAL);
 
-/// The card is one of Intel's: their driver was seen to keep four processors of a player's sixteen busy, minute after minute, while a
-/// quarter of the game's sound came too late.
-static INTEL: AtomicBool = AtomicBool::new(false);
+/// Where it is on by itself. The card is one of Intel's: their driver was seen to keep four processors of a player's sixteen busy, minute after minute,
+/// while a quarter of the game's sound came too late. Or the processor has [`ENOUGH`] slower ones to do that work: with NVIDIA's threads kept there, on a
+/// Core Ultra, 7 frames of three laps took more than 50 ms, against 22 and 47 (measured in the native engine).
+static USUAL: AtomicBool = AtomicBool::new(false);
+/// So many slower processors get through that work.
+const ENOUGH: u32 = 4;
 
 /// `STATUS_NO_MORE_ENTRIES`: there is no thread behind the last one.
 const STATUS_NO_MORE_ENTRIES: i32 = 0x8000_001Au32 as i32;
@@ -68,6 +71,10 @@ static SLOWER: OnceLock<usize> = OnceLock::new();
 /// Called before the device is made.
 pub fn go_to(mask: usize) {
     let _ = SLOWER.set(mask);
+}
+
+fn enough(slower: Option<&usize>) -> bool {
+    slower.is_some_and(|mask| mask.count_ones() >= ENOUGH)
 }
 
 /// The last of the processors `allowed` ([`SHARE`]), of a processor with one kind of core. `None`: the threads stay where
@@ -305,7 +312,7 @@ fn listed(mask: usize) -> String {
 
 /// Starts the thread that watches them, once the device is made, on a card of Intel's or not. Under Wine there are none.
 pub(crate) fn start(intel: bool) {
-    INTEL.store(intel, Ordering::Relaxed);
+    USUAL.store(intel || enough(SLOWER.get()), Ordering::Relaxed);
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let (mut allowed, mut system) = (0usize, 0usize);
@@ -375,6 +382,11 @@ mod tests {
     use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetThreadInformation, THREAD_QUERY_INFORMATION};
 
     use super::*;
+
+    #[test]
+    fn it_is_on_by_itself_beside_four_slower_processors() {
+        assert_eq!([None, Some(&0b111), Some(&0b1111), Some(&0xff_0000)].map(enough), [false, false, true, true]);
+    }
 
     /// Asked for one by one they are the same as in Windows' snapshot: this one and one that waits are in both.
     #[test]

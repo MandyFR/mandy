@@ -355,7 +355,7 @@ Another thread of the engine's ends the game when the first one has not come by 
 window is open or somebody holds its title or an edge. So none of the ways to such a menu opens one, and while the window is moved a timer says for the
 thread that it goes on.
 
-Its title bar is as dark as Windows' own, or as `dark_title` says; the screen stays on while the game runs unless `keep_awake` is off (`system/comfort.rs`).
+Its title bar is as dark as Windows' own, or as `dark_title` says; the screen stays on while the game runs unless `keep_awake` is off (`system/comfort.rs`). With `quiet_behind` on, the game is silent while another window is in front, by Windows' volume mixer (`leonida-native-sound`, `quiet.rs`).
 Its icon is made from the pictures in the game's folder (`system/icon.rs`).
 
 Before the game's window there may be a small one, while graphics programs are compiled (PC_RENDER.md, "Pipelines before play"). It stays until the game's

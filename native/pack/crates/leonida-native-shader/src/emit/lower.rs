@@ -2243,7 +2243,7 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
 /// The mode of a group barrier the translation adds (host waves meeting):
 /// a wait for the group with a shared-memory fence.
 const MEETING_MODE: u32 = 1 | 8;
-/// That of a fence of the group's memory with no wait ([`super::lds_fence`]).
+/// That of a fence of the group's memory with no wait ([`super::lds_fence`], [`super::by_hash::fences_its_group`]).
 const GROUP_FENCE_MODE: u32 = 8;
 
 /// LDS accesses of a console wave run as two host waves, where some sit in blocks that only
@@ -8746,7 +8746,7 @@ impl<'a> Lower<'a> {
             && self.s.lds_dwords > 0
             && matches!(inst.fields, Fields::Ds { .. })
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
-            && super::lds_fence()
+            && (super::lds_fence() || super::by_hash::current_lowering().group_fence)
         {
             self.close_span();
             let mode = self.s.m.i32(GROUP_FENCE_MODE);

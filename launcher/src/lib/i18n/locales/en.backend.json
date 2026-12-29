@@ -107,5 +107,6 @@
   "Off. It is turned on in the PC's BIOS, often with “Above 4G Decoding”: the game then reaches all of the card's memory at once, which is faster.": "Off. It is turned on in the PC's BIOS, often with “Above 4G Decoding”: the game then reaches all of the card's memory at once, which is faster.",
   "On, but this Windows is too old for the game to use it: it takes Windows 11 24H2 or later.": "On, but this Windows is too old for the game to use it: it takes Windows 11 24H2 or later.",
   "{gpu} · {gb} GB · Intel Arc support is experimental: the game can start, and your logs help us": "{gpu} · {gb} GB · Intel Arc support is experimental: the game can start, and your logs help us",
-  "{gpu} · Intel Arc support is experimental: the game can start, and your logs help us": "{gpu} · Intel Arc support is experimental: the game can start, and your logs help us"
+  "{gpu} · Intel Arc support is experimental: the game can start, and your logs help us": "{gpu} · Intel Arc support is experimental: the game can start, and your logs help us",
+  "The file FSR Ray Regeneration needs on AMD Radeon RX 9000 cards (amd_fidelityfx_denoiser_dx12.dll, 9 MB download). Experimental; the option itself is in the game's F1 menu and off by default.": "The file FSR Ray Regeneration needs on AMD Radeon RX 9000 cards (amd_fidelityfx_denoiser_dx12.dll, 9 MB download). Experimental; the option itself is in the game's F1 menu and off by default."
 }

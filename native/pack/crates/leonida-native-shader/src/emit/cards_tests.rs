@@ -228,3 +228,19 @@ fn everybody_elses_programs_are_what_they_were() {
     });
     assert_eq!(all, (["57be18e9c9099862", "b52a1ece12be6deb"].map(str::to_owned), "fc6c1b948e5c8e97".to_owned(), [0, 3]));
 }
+
+/// A program of `by_hash::GROUP_FENCES` has that fence on every card, and no other program there.
+#[cfg(windows)]
+#[test]
+fn a_listed_program_fences_each_access_to_its_groups_memory_on_every_card() {
+    use super::buffer_tests::gpu::barriers_at_accesses;
+    use super::by_hash::{GROUP_FENCES, Lowering, enter_lowering, fences_its_group, lowering_of};
+    let barriers = |group_fence, threads| {
+        let _details = enter_lowering(Lowering { group_fence, ..Lowering::default() });
+        on(false, None, || barriers_at_accesses(threads))
+    };
+    assert_eq!([barriers(true, 32), barriers(true, 8), barriers(false, 32), barriers(false, 8)], [3, 3, 0, 0], "one host wave");
+    assert_eq!(barriers(true, 64), barriers(false, 64), "two host waves, which meet");
+    assert!(!fences_its_group(ANY) && !lowering_of(ANY).group_fence);
+    assert!(GROUP_FENCES.iter().all(|&h| lowering_of(h).group_fence));
+}

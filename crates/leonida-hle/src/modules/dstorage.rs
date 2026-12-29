@@ -42,6 +42,7 @@ mod ecores;
 mod inflate_cache;
 mod level;
 pub mod oldest;
+mod paint;
 mod realtime;
 mod scratch;
 mod shield;
@@ -2199,7 +2200,11 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
                 out.len()
             })
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
-        None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
+        None => {
+            let n = inflate(source, out).map_err(|hr| fail(request, hr, "zlib"))?;
+            paint::correct(source.len(), &mut out[..n]);
+            Ok(n)
+        }
     }
 }
 

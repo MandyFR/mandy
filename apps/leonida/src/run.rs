@@ -352,6 +352,8 @@ pub fn run(
     }));
     #[cfg(windows)]
     crate::virage::title_mapped(exe, &image)?;
+    // Everything of leonida's own is written into the title: the mods' turn.
+    crate::mods::load_after_the_title(image.base(), image.info().size_of_image as usize);
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);

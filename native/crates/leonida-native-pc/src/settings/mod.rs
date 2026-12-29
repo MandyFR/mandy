@@ -161,6 +161,13 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
             n @ 1..=6 => Some(f64::from(n.max(2) - 1)),
             _ => None,
         },
+        // (Any rate, as the usual engine's `LEONIDA_FG_FRAME_CAP`, but whole.)
+        Target::TotalFrames => match (word.as_str(), text.parse::<f64>()) {
+            ("off" | "0" | "unlimited", _) => Some(0.0),
+            ("auto" | "1", _) => Some(1.0),
+            (_, Ok(n)) if (10.0..=1000.0).contains(&n) => Some(n.floor()),
+            _ => None,
+        },
         // (A letter or its number, also of models the menu does not have; 0: the library's own choice.)
         Target::DlssPreset | Target::RrPreset => match (text.parse::<u32>(), word.as_bytes()) {
             (Ok(n @ 0..=15), _) => Some(f64::from(n)),
@@ -437,6 +444,7 @@ fn tell(o: &Opt) {
         Target::FrameGeneration => crate::render::generate::ask(value.unwrap_or(0.0) as u32),
         Target::FrameGenerator => crate::render::generate::ask_generator(value.map(|v| v as u32)),
         Target::UnderScreen => crate::render::frames::keep_under_screen(value == Some(1.0)),
+        Target::TotalFrames => crate::render::frames::limit_all(value.unwrap_or(0.0) as u32),
         Target::SharperTextures => engine::finer::want(engine::finer::Want::of(value)),
         Target::TextureDetail => engine::leave_out_levels(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => engine::first_person::set(value == Some(1.0)),
@@ -487,6 +495,7 @@ fn tell_ours(what: Ours, value: Option<f64>) {
         Ours::Pace => crate::render::refresh::set_pace(value.unwrap_or(0.0) as i32),
         Ours::DarkTitle => crate::system::comfort::dark_title(value.filter(|&v| v < 2.0).map(|v| v != 0.0)),
         Ours::KeepAwake => crate::system::comfort::keep_awake(value != Some(0.0)),
+        Ours::QuietBehind => crate::system::comfort::quiet_behind(value == Some(1.0)),
         Ours::PauseIdle => crate::render::idle::set(Duration::from_secs(value.unwrap_or(0.0) as u64)),
         Ours::RecordSide => crate::system::hold_render_threads(value == Some(1.0)),
         Ours::SkipIntro => crate::system::skip_films(value.unwrap_or(0.0) as u8),
