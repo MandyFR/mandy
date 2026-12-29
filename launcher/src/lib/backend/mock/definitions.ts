@@ -27,7 +27,7 @@ function def(key: string, choices: string[], { by, untested, description, notNat
 
 const SWITCH = ['off', 'on']
 /** Choices the native engine does not have. */
-const NOT_NATIVE: ReadonlySet<string> = new Set(['dittosr', '3840x1080', 'mvfg', 'ditto'])
+const NOT_NATIVE: ReadonlySet<string> = new Set(['dittosr', 'mvfg', 'ditto'])
 const QUALITY = ['low', 'medium', 'high', 'ultra']
 const CARDS_OWN = 'DLSS where the card has it, else FSR'
 
