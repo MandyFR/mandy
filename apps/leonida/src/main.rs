@@ -44,6 +44,7 @@ mod late_unsubscribe;
 #[cfg(test)]
 mod launcher_contract;
 mod list_search;
+mod lists_of_returns;
 mod many_doors;
 mod mips;
 mod missing_part;
@@ -92,6 +93,7 @@ mod water_order;
 mod weather;
 mod wide;
 mod title_fixes;
+mod vehicle_search;
 mod world_clear;
 mod world_light;
 mod ziplogs;
