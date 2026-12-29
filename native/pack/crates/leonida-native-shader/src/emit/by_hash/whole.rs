@@ -293,4 +293,39 @@
     // stripped form meets at 144 group barriers a pass (128 threads), paired lanes at one.
     (0x922e1d0ee1e19a85, Rule::LanePairs), // the tiled shadow rasterizer (cascades, alpha, form c)
     (0xbe6ce5d849d51127, Rule::LanePairs), // the tiled shadow rasterizer (cascades, form c)
+
+    // The sun's and the other tiled shadow rasterizers' builds for a projection of its own to each pixel, as the ones above.
+    (0xf133_e35e_fed2_a48a, Rule::LanePairs), // the tiled shadow rasterizer (cascades, alpha, form c, form p)
+    (0x20b7_8ee1_2ecd_b57d, Rule::LanePairs), // the tiled shadow rasterizer (cascades, form c, form p)
+    (0xce79_e9eb_a7ae_0348, Rule::LanePairs), // the tiled shadow rasterizer (cascades, form p)
+    (0xfa0b_d10a_35bf_ef3c, Rule::LanePairs), // the tiled shadow rasterizer (misc, alpha, form p)
+    // Two classifiers of the screen's 8 x 8 tiles, one console wave each: a tile whose marked pixels all name the
+    // same record goes to a list whose program reads that one record for the whole tile, any other to the list whose
+    // program reads one a pixel. "The same" is each pixel's record compared with the first marked lane's (the reads at
+    // 0x188 of the first, 0x900 and 0x918 of the second), behind a skip where no pixel is marked, and the lanes that
+    // agree counted against the marked ones after it. On a host of 32-lane waves the first form counts over the
+    // console's wave but compares each half with its own first lane: a tile whose upper 8 x 4 pixels all name one
+    // record and whose lower all name another counts as one record, and half of it is drawn with the other's (where
+    // two objects meet: a bullet's mark, the flames of a burning car). That form is a 32-lane program, so
+    // `LanePairs` would not be tried.
+    (0x0e90_505e_ff27_4aa4, Rule::LanePairsFirst), // the projected decals' classifier
+    (0x41aa_4d3d_5109_4531, Rule::LanePairsFirst), // the burning things' classifier
+    // Programs the two host waves ran with a group barrier for each wave-wide value; as the console runs them, each thread carrying two console
+    // lanes, the host wave gives those values itself. (The usual engine has had them so since its 2.0.8.)
+    (0x0c02_8454_b585_43f0, Rule::LanePairs),
+    (0x2809_db6c_31de_483d, Rule::LanePairs), // the ray bins' offsets
+    (0x369c_be90_6ea7_2764, Rule::LanePairs),
+    (0x5567_9a05_4764_9d0b, Rule::LanePairs),
+    (0x5dc3_b259_8662_2949, Rule::LanePairs),
+    (0x89d0_8e56_1897_d4e5, Rule::LanePairs),
+    (0x9d1d_228b_02e5_6a96, Rule::LanePairs), // the ray bins' offsets, another build
+    (0xa64f_464c_720e_baed, Rule::LanePairs),
+    (0xa929_1095_52ce_1e84, Rule::LanePairs),
+    (0xbad0_1f53_f532_48e5, Rule::LanePairs),
+    (0xe75a_b410_050a_e3e0, Rule::LanePairs),
+    (0xfd46_5200_3220_8bed, Rule::LanePairs),
+    // The branches around their cross-lane code are taken by the whole wave, and first-lane reads of values made of scalars alone are made again
+    // from the scalars, with no exchange.
+    (0xc9da_71da_40af_2e28, Rule::WaveWideMade), // the particle sprite pre-render
+    (0xdf3c_f10a_274e_26ca, Rule::WaveWideMade), // the static cylinder emitter
 ]
