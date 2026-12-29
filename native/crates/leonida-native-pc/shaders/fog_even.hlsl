@@ -7,7 +7,7 @@
 // Without a direction (`along` is nought) every point stays what it is, but for what `around` does to it.
 cbuffer Constants : register(b0) {
     int2 along;
-    // Not nought: a point is no brighter or darker than all those so far around it, for lone dots that some cards make.
+    // Not nought: a point is no brighter or darker than all those so far around it that are about as far away, for lone dots that some cards make.
     int around;
 };
 Texture2D<uint> light : register(t0);
@@ -37,17 +37,21 @@ uint packed(float3 c) {
     return m.r | (m.g << 9) | (m.b << 18) | ((bias << 4) + 0x10000000u);
 }
 
-// What is at a point, held to those around it if that is asked for.
+// What is at a point, held to those around it if that is asked for. (Those that are far before or behind it say nothing of it: a dot on a wall would
+// stay as bright as the fog behind, and something small before the fog would get that.)
 void at(int2 p, int2 last, out float3 lit, out float3 through) {
     lit = unpacked(light[p]);
     through = clear[p].rgb;
     if (around == 0) return;
+    float depth = depths[p], reach = max(depth * FURTHER, LEAST);
     float3 least = 65504.0, most = 0.0, thinnest = 1.0, clearest = 0.0;
     for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {
             int2 q = p + int2(x, y) * around;
             // (Not the nearest at the edge instead: that may be the dot itself.)
             if ((x == 0 && y == 0) || any(q < 0) || any(q > last)) continue;
+            float there = depths[q];
+            if (!(abs(there - depth) < reach || min(there, depth) > SKY)) continue;
             float3 l = unpacked(light[q]), c = clear[q].rgb;
             least = min(least, l);
             most = max(most, l);
@@ -55,6 +59,8 @@ void at(int2 p, int2 last, out float3 lit, out float3 through) {
             clearest = max(clearest, c);
         }
     }
+    // (None of them is: it stays what it is.)
+    if (any(least > most)) return;
     lit = clamp(lit, least, most);
     through = clamp(through, thinnest, clearest);
 }
