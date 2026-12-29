@@ -2023,10 +2023,6 @@ pub struct Trees {
     /// How many times as far at each of the four qualities: four numbers of 32 bits, and what stands there.
     pub factors: usize,
     pub stock: [f32; 4],
-    /// `vmovss xmm0, [the metres over which both are drawn]`, for trees alone.
-    pub length: Function,
-    /// A 10 among the title's numbers.
-    pub ten: usize,
 }
 
 /// The title's request to clear its light cache (`apps/leonida` `light_cache.rs`).
@@ -3724,8 +3720,6 @@ const HOOKS: &[Hooks] = &[Hooks {
     trees: Some(Trees {
         factors: 0x620_34B8,
         stock: [1.0, 1.0, 1.5, 2.0],
-        length: Function { rva: 0x35A_40D8, entry: Code::new(9, 0x8a9f_2498_f21d_6f84), rip_relative: &[] },
-        ten: 0x615_9BD0,
     }),
     phone_exposure: Some(PhoneExposure {
         // sub rsp, 28h; mov edx, ecx.
