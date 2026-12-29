@@ -1549,3 +1549,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - From Darner (`0904cb4e`, trustno1-coder, GPL-3.0-or-later): a card that goes well first and crawls later is full, and no copies for NVIDIA's cards under
   Wine. That only looks at the world count, how many are enough, and that older notes do not count any more, is ours.
+
+`crates/leonida-native-pc/src/engine/order.rs` (`raise`)
+
+- From Darner (`878edf25`, GPL-3.0-or-later; found, made and measured by Baphomet's agent): whoever records a short job goes first too. The switch is ours.
