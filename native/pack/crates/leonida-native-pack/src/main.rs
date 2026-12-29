@@ -1,4 +1,4 @@
-//! `make-pack <the game's folder, or a created-shaders.bin> <render.pack> [--check] [--against <a ready pack>] [--threads n] [--amd | --rdna2 | --rdna3 | --intel | --other] [--raw | --packed | --woven] [--before <a pack>]`: makes the pack from
+//! `make-pack <the game's folder, or a created-shaders.bin> <render.pack> [--check] [--against <a ready pack>] [--threads n] [--amd | --rdna2 | --rdna3 | --intel | --other] [--raw | --packed | --woven] [--before <a pack> --since <its number>]`: makes the pack from
 //! the game's files or collected containers. `--raw` makes the raw forms alone, for Ray Reconstruction (`render.raw.pack`), `--packed` the forms with
 //! 16-bit values two to a dword (`render.packed.pack`), `--woven` some mesh programs with several lanes in a thread (`render.woven.pack`). `--check` has each program looked at by Microsoft's validator (of the Windows SDK), `--against` says what a
 //! ready pack has and ours has not (it is only looked at for its list).
@@ -52,6 +52,7 @@ fn seconds_left(gone: f64, done: u64, all: u64) -> u64 {
 fn run() -> Result<(), String> {
     let (mut files, mut check, mut against, mut threads) = (Vec::new(), false, None, std::thread::available_parallelism().map_or(4, |n| n.get()));
     let (mut raw, mut packed, mut woven, mut before) = (false, false, false, None);
+    let mut since = None;
     let mut card = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, intel: false, lanes: 32, rays: true };
     let mut arguments = std::env::args().skip(1);
     while let Some(a) = arguments.next() {
@@ -61,8 +62,9 @@ fn run() -> Result<(), String> {
             "--packed" => packed = true,
             "--woven" => woven = true,
             "--against" => against = arguments.next(),
-            // (The pack of the version before, for the same card: what has not changed comes from it.)
+            // (The pack of an earlier version, for the same game and card, and its number: what has not changed since comes from it.)
             "--before" => before = arguments.next().map(PathBuf::from),
+            "--since" => since = Some(arguments.next().and_then(|n| n.parse().ok()).ok_or("--since wants the number of the pack before")?),
             "--threads" => threads = arguments.next().and_then(|n| n.parse().ok()).ok_or("--threads wants a number")?,
             "--amd" => card = Card { nvidia: false, amd: true, lanes: 64, ..card },
             "--rdna2" => card = Card { nvidia: false, amd: true, rdna2: true, lanes: 64, ..card },
@@ -75,7 +77,12 @@ fn run() -> Result<(), String> {
             _ => files.push(a),
         }
     }
-    let [from, to] = &files[..] else { return Err("make-pack <created-shaders.bin> <render.pack> [--check] [--against <pack>] [--threads n] [--card <kind> | --amd | --rdna2 | --rdna3 | --intel | --other] [--no-rays] [--raw | --packed | --woven]".to_owned()) };
+    let before = match (&before, since) {
+        (Some(before), Some(since)) => Some((before.as_path(), since)),
+        (None, None) => None,
+        _ => return Err("--before <pack> and --since <its number> go together".to_owned()),
+    };
+    let [from, to] = &files[..] else { return Err("make-pack <created-shaders.bin> <render.pack> [--check] [--against <pack>] [--threads n] [--card <kind> | --amd | --rdna2 | --rdna3 | --intel | --other] [--no-rays] [--raw | --packed | --woven] [--before <pack> --since <its number>]".to_owned()) };
     let of = |e: std::io::Error| format!("{from}: {e}");
     let containers = if std::path::Path::new(from).is_dir() {
         if raw { of_game_raw(from.as_ref(), threads) } else if woven { of_game_woven(from.as_ref(), threads) } else { of_game(from.as_ref(), threads) }.map_err(of)?
@@ -120,7 +127,7 @@ fn run() -> Result<(), String> {
     } else if woven {
         make_woven(&containers, card, &work, out, threads, &looked_at, &tell)?
     } else {
-        make(&containers, card, before.as_deref(), &work, out, threads, &looked_at, &tell)?
+        make(&containers, card, before, &work, out, threads, &looked_at, &tell)?
     };
     std::fs::remove_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
     println!("{} containers in {:.0} s: quad {}, vertex {}, pixel {}, compute {}, mesh {} made ({} ours), {} joined, {} packed, {} with several lanes in a thread, {} kept from a stopped start, {} taken from the pack before", containers.len(), began.elapsed().as_secs_f64(), went.made[0], went.made[1], went.made[2], went.made[3], went.made[4], went.ours, went.joined, went.packed, went.woven, went.kept, went.taken);
