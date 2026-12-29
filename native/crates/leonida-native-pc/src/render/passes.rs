@@ -88,7 +88,7 @@ pub(super) fn texture(device: &ID3D12Device, [width, height]: [u32; 2], format: 
     // SAFETY: a plain creation.
     unsafe { device.CreateCommittedResource3(&properties, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_COMMON, None, None, None, &mut made) }
         .map_err(err("a texture of ours"))?;
-    made.ok_or_else(|| "no texture of ours".into())
+    made.inspect(|made| super::ours::texture(super::ours::Kind::Programs, made)).ok_or_else(|| "no texture of ours".into())
 }
 
 /// A texture as a program sees it: which, and in what format (one it was made for).
@@ -192,8 +192,12 @@ impl Pass {
             };
             Ok(Pass {
                 signature,
-                pipeline: pipeline.map_err(err("a program of ours"))?,
-                heap: if reads + writes == 0 { None } else { Some(device.CreateDescriptorHeap(&heap).map_err(err("the views for a program of ours"))?) },
+                pipeline: pipeline.inspect(super::ours::pipeline).map_err(err("a program of ours"))?,
+                heap: if reads + writes == 0 {
+                    None
+                } else {
+                    Some(device.CreateDescriptorHeap(&heap).inspect(|heap| super::ours::views(device, heap)).map_err(err("the views for a program of ours"))?)
+                },
                 step: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
                 reads,
                 writes,

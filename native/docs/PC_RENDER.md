@@ -563,7 +563,11 @@ Snapshots exist only for evicted textures; while a texture lies in VRAM there is
 is not renewed by restoring the texture into VRAM; evicting the same texture again within that time keeps and renews it. Admission only snapshots
 when the card is really short of memory (`room - used < 3/4` of the reserve) or the texture has a live snapshot to renew, so an 11–16 GB card that
 fits its working set does not copy cold evictions caused only by the reserve. Captures in flight hold their source VRAM until the copy fence and are
-bounded in bytes; failed copies never publish a texture or enter the cache. `LEONIDA_NATIVE_HOST_CACHE` is `auto`
+bounded in bytes; failed copies never publish a texture or enter the cache. Snapshots lie in blocks of 4 MiB, the oldest one with room first; one of more than
+2 MiB takes an empty block that is long enough, or gets one of its own size. A block goes back when nothing is in it any more, some 16 MiB of them every 25 ms, so
+one small snapshot that is wanted again and again keeps 4 MiB (16 until 12-29: what outlived a rush held several times its own bytes). When the limit falls far
+below what lies there, that goes at the same pace: until then a new snapshot is only made where an empty block has room for it, and no old one is dropped for it.
+`LEONIDA_NATIVE_HOST_CACHE` is `auto`
 (default, a quarter of the PC's memory at the most, from free RAM and commit headroom up to 16 GiB), `0` for none, or a size in MiB; the log has a line of it.
 
 Memory comes in heaps of 64 MiB, dealt out in steps of 64 KiB; textures whose finest level has at most 64 KiB come from heaps of 4 MiB in steps of 4 KiB. The
@@ -594,6 +598,40 @@ starts it again. When less than 16 MiB are left meanwhile (or, with `LEONIDA_NAT
 more seconds with room; `LEONIDA_NATIVE_FETCH_BACK=whole` goes on regardless. The log says when it begins and what is left; the line of the files' textures and those
 about the card's memory say how much is outside now. Not under Wine, which has no
 such counter. `LEONIDA_NATIVE_FETCH_BACK=0` leaves it outside. That new heaps bring it back is not yet measured in the game.
+
+### What lies beside the card, and on it
+
+A line of the log, `beside the card: …`, has what Windows counts of the PC's memory as this process' for the card, what of it is ours, by kind and with how many
+there are, and the rest (`ours.rs`):
+
+* the title's memory the card is shown in place; and what of it stays in the card's reach from when it is new, once with what was shown since and once with what
+  was not yet. **With AMD's cards that is up to 3 GiB, by design** (`LEONIDA_NATIVE_PIECES_STAY`): a Radeon lost the device reading such memory that had been
+  put away. With the others it is none. What is put away until it is shown is in no kind, and Windows does not count it (seen on an
+  RTX 3090).
+* what the processor writes in place where it does not reach the card's memory (the frames' data and tables); heaps of buffers and of the files' textures there was
+  no room for on the card; old pictures that left a full card ("Pictures that sleep"); snapshots of textures that left it.
+* what the processor lays out for copies to the card, and what the card writes for the processor.
+
+Each thing is counted where it is made and goes from the sum by itself when Direct3D lets go of it. The rest is what the driver keeps for itself, and
+what DLSS, FSR, XeSS, Streamline and the usual engine's frame generation make with the same device. So the line also says how many command allocators, lists,
+pipelines and descriptor heaps there are, which is what a driver takes memory for. Nobody else knows the bytes of those. For descriptor heaps an estimate stands
+there, so many descriptors of the size the card says one has, and where they lie is the driver's choice too: it is in no sum. Not counted at all are root
+signatures, heaps of queries, what Windows keeps for each object, and addresses without memory (the windows of the title's memory, the field of the structures for
+rays, textures that stand in for others): those own no bytes, but the driver keeps tables for them. Where ours is more than Windows counts, the line says by how
+much and leaves the rest out: nobody knows it then. What did not take the mark it is counted by (a wrapper of somebody's around an object, say) is told of at
+the end of the line, with how many: that is in the rest too.
+
+A second line, `on the card: …`, has the same of what is made *for* the card: heaps for buffers and what of them nobody has, the frames' data, heaps for the textures
+of the game's files, textures the engine makes, structures for rays, tables, what our own programs use, the window's pictures. The driver, the pipelines and an
+upscaler are in its rest. On an RTX 3090 such memory counts from when it is made, whether anything was in it or not; other cards were not seen. When there is more
+of it than Windows counts on the card at all, the line says how much is not there at the least. That it was moved out is not said: a driver may have put it beside
+the card in the first place. Then it is in the rest of the first line, which says up to how much of that may be ours. What Windows moved out itself it goes on
+counting as the card's: that is named by itself. An old picture that sleeps is put away (`Evict`): it is in neither number until it wakes.
+
+On a card that shares the PC's memory Windows counts all of ours on the card. There both sums are taken off in the second line, and the first has no rest.
+
+Both lines stand in the log once more at each moment of a start: when the device is just made, when the first pipelines that were asked for are there, when the
+world is up, and when the card is over its budget for the first time (what Windows gives the game, or the player's limit). So it also says when the rest came.
 
 ## A limit for the card's memory
 
@@ -1226,7 +1264,7 @@ when the usual time and the longest of all are taken away, the card's memory aga
 again what it learnt: `LEONIDA_NATIVE_RENDER_LEARN=0`). Then what the PC did meanwhile: the longest of the engine's last ticks and how much of it its thread was
 at work (`tick.rs`), and (`meanwhile.rs`) how many processors this program and all others had, the pages Windows put in place for it and what it read. Many
 pages at once mean memory that was taken away or is new; a tick mostly not at work waited for somebody. `compiling programs`: a pipeline that was not on disk; `programs from disk that stood still`: Windows'
-lock; `lines for the log`: the many lines every 300 frames, which are spread over 34 frames in play, one part in each: made in one frame, with every lock of the
+lock; `lines for the log`: the many lines every 300 frames, which are spread over 35 frames in play, one part in each: made in one frame, with every lock of the
 renderer, they were a hitch of their own every few seconds (`LEONIDA_NATIVE_REPORT_SPREAD=0`: all in one).
 
 If next to nothing is there, the engine itself was slow. `LEONIDA_NATIVE_RENDER_LOOKS=1` shows with what (`render/looks.rs`): a thread waits for the next picture,

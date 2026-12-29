@@ -52,6 +52,7 @@ use super::files;
 use super::files_card::Stretches;
 use super::mapper::{Mapper, Row};
 use super::mirror::{Marks, Mirror};
+use super::ours::{self, Kind};
 use super::slow::{self, On};
 use super::views::Mapped;
 use crate::d3d::err;
@@ -1347,6 +1348,7 @@ impl Space {
                 // SAFETY: a heap over memory that stays.
                 unsafe { device.MakeResident(&[Some(its)]) }.map_err(err("memory of the title's in reach of the card"))?;
                 piece.shown();
+                ours::counted(Kind::of_shown(piece.stayed), &heap, (to - from) as u64);
                 (from as u64, to as u64, heap, None)
             }
             // Memory that came from somewhere else: no more of it than somebody asks for, because of what that does to it (see [`pieces`]).
@@ -1372,6 +1374,7 @@ impl Space {
                     );
                 }
                 let heap = heap.map_err(err("opening memory in place"))?;
+                ours::counted(Kind::Shown, &heap, to - from);
                 // SAFETY: a live heap. (Named for the record of where the card was when it stopped.)
                 let _ = unsafe { heap.SetName(&HSTRING::from(format!("title memory {from:#x}..{to:#x} (opened by its address)"))) };
                 (from, to, heap, Some(opened))
@@ -1931,6 +1934,12 @@ impl Space {
             there.inspect_err(|why| tracing::warn!(why, "PC renderer: the pages of the frames' data stay beside the card")).ok()
         });
         let paged = if pages.is_some() { paged } else { 0 };
+        let of_the_frames = |heap: &Heap| ours::counted(Kind::Frames, &heap.heap, heap.bytes);
+        // (What of it lies beside the card stays what the processor writes in place.)
+        if on_card != 0 {
+            of_the_frames(&heaps[0].1);
+        }
+        copy.iter().filter(|_| mirror.is_some() || !self.copies).chain(&pages).for_each(of_the_frames);
         let pages = pages.map(|there| (there, Arc::new(Marks::new((paged * GRANULE) as usize)), heaps[0].1._whole.clone(), heaps[0].1.heap.clone()));
         let first = b.heaps.len() as u32;
         b.heaps.extend(heaps.into_iter().map(|(_, h)| Tiles::whole(h)));
@@ -2203,12 +2212,19 @@ impl Space {
         // SAFETY: plain creations; the whole heap as one buffer gives the processor's address of it, mapped for good.
         unsafe {
             let heap = if properties.Type == D3D12_HEAP_TYPE_GPU_UPLOAD {
-                cvv::heap(&self.device, &desc)?
+                cvv::heap(&self.device, &desc, Kind::Heaps)?
             } else {
                 let mut heap: Option<ID3D12Heap> = None;
                 self.device.CreateHeap(&desc, &mut heap).map_err(err("a heap"))?;
                 heap.ok_or("no heap")?
             };
+            // (`cvv::heap` counts its own.)
+            match properties {
+                D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, .. } => {}
+                SPILL => ours::counted(Kind::Buffers, &heap, bytes),
+                UNSEEN => ours::counted(Kind::Heaps, &heap, bytes),
+                _ => ours::counted(Kind::Written, &heap, bytes),
+            }
             // (Named for the record of where the card was when it stopped.)
             let _ = heap.SetName(&HSTRING::from(format!(
                 "space heap of {} MiB ({})",
@@ -2330,6 +2346,11 @@ impl Space {
     /// Bytes of the heaps, without what of the frames' data lies in ordinary memory.
     pub(super) fn bytes_on_card(&self) -> u64 {
         self.counts.heaps.load(Relaxed).saturating_sub(self.arena.get().map_or(0, |b| b.len - b.on_card) + self.counts.beside.load(Relaxed))
+    }
+
+    /// Bytes nobody has of the heaps on the card that are dealt out.
+    pub(super) fn free_on_card(&self) -> u64 {
+        self.lock().free.len() as u64 * GRANULE
     }
 
     /// The counters in one line.
@@ -2506,7 +2527,7 @@ mod tests {
     #[test]
     fn what_is_said_of_memory_holds_until_the_number_changes() {
         let Some(gpu) = Gpu::get() else { return };
-        let space = Space::new(&gpu.device).expect("the space");
+        let (books, space) = (ours::tests::own_books(), Space::new(&gpu.device).expect("the space"));
         let at = 5 * STEP + 7 * GRANULE;
         assert_eq!((space.lasting(at, 4), space.lasting(0, 4)), (None, None));
         space.hold(at, 2 * GRANULE).expect("held");
@@ -2525,6 +2546,9 @@ mod tests {
         pieces::open_with(&gpu.device).expect("a device that opens memory");
         let piece = pieces::new(16 << 20, 0).expect("a piece") as u64 + 3 * GRANULE;
         assert_eq!(space.show(piece + 512, 8, Wants::Always("a test")), Ok(true));
+        // (With AMD's cards, or if it is asked for, it stayed in reach from when it was new.)
+        let its = Kind::of_shown(pieces::around(piece as usize).expect("the piece").stayed);
+        assert_eq!((books.of(its), books.of(Kind::Kept)), ([1, 16 << 20, 0], [0; 3]), "the whole piece is shown, however little was asked for");
         let (gone, va) = (space.gone(), space.va(piece));
         assert_eq!(space.lasting(piece + 512, 8).map(|(from, _, at)| at + (piece - from)), Some(va));
         assert_eq!(space.hold(piece, 4096), Ok(true));
@@ -2810,9 +2834,12 @@ mod tests {
         const LEN: u64 = 160 * GRANULE;
         // (The second lies over the border of two windows, within the pages.)
         for frames in [3u64 << 34, 0x2b_0000_0000 - 20 * GRANULE] {
+            let books = ours::tests::own_books();
             let mut space = Space::by_copies(&gpu.device).expect("the space");
             (space.frames_on_card, space.pages_on_card) = (true, true);
             let cpu = space.arena(frames, LEN, NAMED, READ).expect("the arena");
+            assert_eq!((books.of(Kind::Frames), books.of(Kind::Heaps)), ([2, LEN - READ + NAMED, 0], [0; 3]), "its pages and what lies behind them");
+            assert_eq!(books.of(Kind::Written)[1], LEN + (LEN - READ), "all of it lies beside the card too, and what lies behind the pages has a copy there");
             // SAFETY: inside the block, which is mapped for good; nobody else is there.
             let mine = unsafe { std::slice::from_raw_parts_mut(cpu as *mut u8, READ as usize) };
             let seen = |from: u64, len: u64| {
@@ -3042,6 +3069,13 @@ mod tests {
     #[test]
     fn heaps_beside_the_card_hold_what_the_card_has_no_room_for() {
         let Some(gpu) = Gpu::get() else { return };
+        let books = ours::tests::own_books();
+        // Where the processor does not reach the card's memory, what it writes in place lies beside the card.
+        let copies = Space::by_copies(&gpu.device).expect("the space");
+        let its = copies.heap(3 << 20).expect("a heap");
+        assert_eq!((books.of(Kind::Written), copies.counts.beside.load(Relaxed)), ([1, 3 << 20, 0], 3 << 20));
+        drop((its, copies));
+        assert_eq!(books.of(Kind::Written), [0; 3]);
         let space = Space::new(&gpu.device).expect("the space");
         if space.copies {
             return;
@@ -3061,6 +3095,10 @@ mod tests {
                 Space::deal(&mut b, heap);
             }
             space.counts.spilled.fetch_add(small, Relaxed);
+            assert_eq!((books.of(Kind::Buffers), books.of(Kind::Heaps), books.of(Kind::Written)), ([1, small, 0], [2, HEAP + small, 0], [0; 3]));
+            drop(b);
+            assert_eq!(space.free_on_card(), HEAP + small, "without what lies beside it");
+            let b = space.lock();
             assert_eq!([b.free.len() as u64, b.beside.len() as u64], [(HEAP + small) / GRANULE, small / GRANULE]);
         }
         // What is asked for takes the card's, and never those beside it while the card has room.
@@ -3087,6 +3125,7 @@ mod tests {
         let gone = space.nothing_leads_to(&mut space.lock(), 2).expect("the one beside the card");
         assert!(gone.spill && space.lock().beside.is_empty());
         space.let_heaps_go(vec![gone]);
+        assert_eq!(books.of(Kind::Buffers), [0; 3]);
         assert_eq!([space.counts.spilled.load(Relaxed), space.counts.heaps.load(Relaxed) - before], [0, HEAP + small]);
         let said = gpu.complaints();
         assert!(said.is_empty(), "{said:?}");

@@ -233,6 +233,7 @@ impl Carrier {
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buffer)
                 .map_err(err("memory for what the processor writes"))?;
             let buffer = buffer.ok_or("no memory for what the processor writes")?;
+            super::ours::buffer(D3D12_HEAP_TYPE_UPLOAD, &buffer, CHUNK);
             buffer.Map(0, None, Some(&mut cpu)).map_err(err("its mapping"))?;
             buffer
         };
@@ -245,6 +246,7 @@ impl Carrier {
             let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).map_err(err("memory for a list of copies"))?;
             let list: ID3D12GraphicsCommandList7 =
                 self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).map_err(err("a list of copies"))?;
+            super::ours::recording(&allocator, &list);
             list.Close().map_err(err("a list of copies"))?;
             Ok(List { allocator, list })
         }
@@ -450,6 +452,20 @@ fn one_after_the_other(list: &ID3D12GraphicsCommandList7) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::ours::{Kind, tests::own_books};
+    use crate::render::testgpu::Gpu;
+
+    /// What the copies take beside the card is in the log's line.
+    #[test]
+    fn its_memory_and_its_lists_are_counted() {
+        let Some(gpu) = Gpu::get() else { return };
+        let books = own_books();
+        let carrier = Carrier::new(&gpu.device).expect("a carrier");
+        let (chunk, list) = (carrier.chunk().expect("memory"), carrier.list().expect("a list"));
+        assert_eq!([Kind::Copies, Kind::Allocators, Kind::Lists].map(|kind| books.of(kind)), [[1, CHUNK, 0], [1, 0, 0], [1, 0, 0]]);
+        drop((chunk, list));
+        assert_eq!([Kind::Copies, Kind::Allocators, Kind::Lists].map(|kind| books.of(kind)), [[0; 3]; 3]);
+    }
 
     #[test]
     fn what_lies_over_another_is_seen() {

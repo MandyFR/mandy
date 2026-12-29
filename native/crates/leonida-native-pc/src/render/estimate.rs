@@ -243,7 +243,7 @@ impl Passes {
                     D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: std::mem::ManuallyDrop::new(Some(signature.clone())), CS: code(bytes), ..Default::default() };
                 let made = device.CreateComputePipelineState::<ID3D12PipelineState>(&desc);
                 std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
-                made.map_err(err("a program of the light estimate"))
+                made.inspect(crate::render::ours::pipeline).map_err(err("a program of the light estimate"))
             };
             (signature.clone(), CODE.iter().map(make).collect::<Result<Vec<_>, _>>()?)
         };
@@ -288,7 +288,7 @@ impl Passes {
         let p = unsafe { device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc) };
         // SAFETY: made above, and not used again.
         unsafe { std::mem::ManuallyDrop::drop(&mut desc.pRootSignature) };
-        let p = p.inspect_err(|e| tracing::warn!("mirror light: none into format {format}: {e}")).ok();
+        let p = p.inspect(crate::render::ours::pipeline).inspect_err(|e| tracing::warn!("mirror light: none into format {format}: {e}")).ok();
         made.push((format, p.clone()));
         p
     }

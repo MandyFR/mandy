@@ -23,6 +23,7 @@ use windows::core::Interface;
 
 use super::memory::{PAGE, commit, range};
 use crate::d3d::err;
+use crate::render::ours;
 use crate::render::slow::{self, On};
 
 /// Whole pages of 64 KiB, and the heap they are for the card (none: there was no card when they were new). They stay as long as the process does.
@@ -82,7 +83,7 @@ pub(super) fn fill(at: usize, bytes: usize) -> bool {
     }
     let began = Instant::now();
     let (mut card_at, mut stayed) = (0, false);
-    let heap = CARD.get().and_then(|card| match opened(card, at, bytes) {
+    let heap = CARD.get().and_then(|card| match opened(card, at, bytes, stay_budget(card)) {
         Ok((heap, va, kept)) => {
             (card_at, stayed) = (va, kept);
             Some(heap)
@@ -193,12 +194,11 @@ fn maker(card: &ID3D12Device13) -> u32 {
     }
 }
 
-/// The heap, where the card has it (about: a buffer at its beginning says; 0 if not), and whether it stays in reach of the card.
-fn opened(card: &ID3D12Device13, at: usize, bytes: usize) -> windows::core::Result<(ID3D12Heap, u64, bool)> {
+/// The heap, where the card has it (about: a buffer at its beginning says; 0 if not), and whether it stays in reach of the card. `budget`: [`stay_budget`].
+fn opened(card: &ID3D12Device13, at: usize, bytes: usize, budget: u64) -> windows::core::Result<(ID3D12Heap, u64, bool)> {
     // SAFETY: memory of ours that nobody else knows of yet.
     unsafe {
         let heap: ID3D12Heap = card.OpenExistingHeapFromAddress1(at as *const c_void, bytes)?;
-        let budget = stay_budget(card);
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: PAGE as u64,
@@ -228,6 +228,7 @@ fn opened(card: &ID3D12Device13, at: usize, bytes: usize) -> windows::core::Resu
         // (Much of it the card is never shown: until it is, Windows may do with the pages as with any other. See `render::space`.)
         if stays {
             KEPT.fetch_add(bytes as u64, Relaxed);
+            ours::counted(ours::Kind::Kept, &heap, bytes as u64);
         } else {
             card.Evict(&[Some(heap.cast::<ID3D12Pageable>()?)])?;
         }
@@ -244,6 +245,23 @@ mod tests {
         assert_eq!((budget_for(0x1002, None), budget_for(0x10de, None)), (3 << 30, 0));
         assert_eq!((budget_for(0x1002, Some("0")), budget_for(0x10de, Some("512")), budget_for(0, Some("1"))), (0, 512 << 20, u64::MAX));
         assert_eq!(budget_for(0x1002, Some("x")), 3 << 30);
+    }
+
+    /// The log's line of what lies beside the card has what stays in reach, though the card was never shown it; what is put away takes nothing there.
+    #[test]
+    fn what_stays_in_reach_is_counted_and_what_is_put_away_is_not() {
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let books = ours::tests::own_books();
+        let card: ID3D12Device13 = gpu.device.cast().expect("a device that opens memory in place");
+        let bytes = 4 * PAGE;
+        let [away, kept] = [0, u64::MAX].map(|budget| {
+            let at = range(bytes, 0, false).filter(|&at| commit(at, bytes)).expect("memory");
+            opened(&card, at, bytes, budget).expect("opened")
+        });
+        assert_eq!((away.2, kept.2), (false, true));
+        assert_eq!(books.of(ours::Kind::Kept), [1, bytes as u64, 0]);
+        drop(kept);
+        assert_eq!(books.of(ours::Kind::Kept), [0; 3]);
     }
 
     #[test]

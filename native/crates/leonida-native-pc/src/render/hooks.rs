@@ -82,7 +82,7 @@ pub(super) struct Report {
 }
 
 impl Report {
-    pub(super) const PARTS: usize = 34;
+    pub(super) const PARTS: usize = 35;
 
     /// The parts for this frame. `begins`: the lines are due again; what is left of the last ones comes before them then.
     pub(super) fn parts(&self, begins: bool, spread: bool) -> impl Iterator<Item = usize> + use<> {
@@ -159,6 +159,11 @@ pub(super) fn drawn() -> Option<[u64; 3]> {
 /// Bytes of the engine's own textures, and of the title's memory on the card.
 pub(super) fn kept() -> Option<[u64; 2]> {
     STATE.get().map(|s| s.r.bytes_kept())
+}
+
+/// Bytes nobody has of the heaps for buffers on the card.
+pub(super) fn free_for_buffers() -> Option<u64> {
+    STATE.get().map(|s| s.r.space.free_on_card())
 }
 
 /// Rays are traced through structures of ours.
@@ -1158,6 +1163,7 @@ impl State {
             29 => clock::running().filter(|_| clock::wanted() > 0).into_iter().for_each(|clock| ours(clock.line())),
             30 => self.say_unsaid(),
             31 => super::strangers::watch(),
+            33 => super::ours::lines().into_iter().for_each(ours),
             // (Libraries of drivers and overlays load long after the start.)
             32 => {
                 if let Some(who) = leonida_native_loader::take_back_the_reports() {

@@ -717,7 +717,7 @@ impl Textures {
                 &mut r,
             )?;
         }
-        Ok(r)
+        Ok(r.inspect(|made| super::ours::texture(super::ours::Kind::Drawn, made)))
     }
 
     /// What such a texture takes on the card.
@@ -884,7 +884,9 @@ impl Textures {
             self.cards.device.CreateCommittedResource3(&super::limit::ordinary(), D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_COMMON, None, None, casts, &mut made)
         }
         .map_err(|e| format!("{:?} beside the card: {e}", t.title))?;
-        Ok(self.stands_for(t, made.ok_or("nothing came back")?))
+        let made = made.ok_or("nothing came back")?;
+        super::ours::counted(super::ours::Kind::Asleep, &made, t.bytes);
+        Ok(self.stands_for(t, made))
     }
 
     /// The texels of the object's picture, which was written in frame `last` for the last time, are in `beside`: whoever reads it reads that from here on, and
@@ -923,6 +925,9 @@ impl Textures {
             asleep.remove(&object);
             return None;
         }
+        if its.out {
+            super::ours::texture(super::ours::Kind::Drawn, &its.tex.resource);
+        }
         let t = asleep.remove(&object)?.tex;
         self.by_object.write().unwrap_or_else(|e| e.into_inner()).insert(object, t.clone());
         self.counts.awake.fetch_add(1, Relaxed);
@@ -946,7 +951,8 @@ impl Textures {
             }
             if !these.is_empty() {
                 // SAFETY: live textures that no list or view has any more; who wants one asks for it first ([`Self::awake`]), behind this lock.
-                let _ = unsafe { self.cards.device.Evict(&these) };
+                let gone = unsafe { self.cards.device.Evict(&these) };
+                these.iter().flatten().filter(|_| gone.is_ok()).for_each(super::ours::away);
             }
         }
         for object in written {
@@ -1579,7 +1585,9 @@ mod tests {
         let told = born.clone();
         all.on_birth(Box::new(move |object| told.lock().unwrap().push(object)));
         let shape = words(3, 64, 64, 1, 1, 10, 1, TARGET);
+        let books = crate::render::ours::tests::own_books();
         let other = all.of(0x1000, &shape).unwrap();
+        assert_eq!(books.of(crate::render::ours::Kind::Drawn)[..2], [1, other.all_bytes()], "it is in the log's line of what is on the card");
         // (A lock held here would stop this thread for good.)
         let (find, seen) = (all.clone(), Arc::new(Mutex::new(None)));
         let first = seen.clone();

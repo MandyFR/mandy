@@ -82,6 +82,7 @@ impl Answers {
                 .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)
                 .map_err(err("room for timestamps"))?;
             let buffer = buffer.ok_or("no room for timestamps")?;
+            super::ours::buffer(D3D12_HEAP_TYPE_READBACK, &buffer, desc.Width);
             let mut seen = std::ptr::null_mut();
             buffer.Map(0, None, Some(&mut seen)).map_err(err("timestamps for the processor"))?;
             Ok(Answers { buffer, seen: seen as usize })

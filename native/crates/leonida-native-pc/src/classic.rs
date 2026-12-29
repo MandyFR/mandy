@@ -176,7 +176,8 @@ pub mod host {
             // SAFETY: plain creations.
             unsafe {
                 let own: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                let list = self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &own, None)?;
+                let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &own, None)?;
+                crate::render::ours::recording(&own, &list);
                 Ok(HostList { list, own: Some(own) })
             }
         }

@@ -164,7 +164,7 @@ fn probe(device: &ID3D12Device, number: u32, before: &[u8]) -> Result<(ID3D12Roo
     let made = unsafe { device.CreateComputePipelineState(&desc) };
     // SAFETY: the reference taken above, given back once.
     unsafe { ManuallyDrop::drop(&mut desc.pRootSignature) };
-    made.map(|state| (signature, state)).map_err(err("a pipeline that reads through samplers"))
+    made.inspect(super::ours::pipeline).map(|state| (signature, state)).map_err(err("a pipeline that reads through samplers"))
 }
 
 /// Memory for the program: for the processor to write, for it to read, or the card's own.
@@ -173,7 +173,7 @@ fn memory(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, desc: &D3D12_RESOURCE_DE
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: a plain creation.
     unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) }.map_err(err("memory for reading through samplers"))?;
-    made.ok_or_else(|| "no memory for reading through samplers".to_owned())
+    made.inspect(|made| super::ours::buffer(kind, made, desc.Width)).ok_or_else(|| "no memory for reading through samplers".to_owned())
 }
 
 /// What the program reads.
@@ -234,9 +234,11 @@ fn read(device: &ID3D12Device, queue: &ID3D12CommandQueue, signature: &ID3D12Roo
             ..Default::default()
         };
         let view: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&heap).map_err(err(what))?;
+        super::ours::views(device, &view);
         device.CreateShaderResourceView(&texture, None, view.GetCPUDescriptorHandleForHeapStart());
         let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err(what))?;
         let l: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, state).map_err(err(what))?;
+        super::ours::recording(&allocator, &l);
         let place = |of: &ID3D12Resource, kind, what| D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(of), Type: kind, Anonymous: what };
         let laid = D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R32_FLOAT, Width: 2, Height: 2, Depth: 1, RowPitch: PITCH };
         let laid = D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: laid } };
