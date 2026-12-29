@@ -858,6 +858,7 @@ pub const ON_A_MAC: &[(&str, OnMac)] = &[
     ("neural_scale", OnMac::Nothing),
     ("neural_local_tone", OnMac::Nothing),
     ("neural_auto_mask", OnMac::Nothing),
+    ("neural_keep_lights", OnMac::Nothing),
     ("frame_generator", OnMac::Only(&["dlss", "fsr", "mvfg"])),
     ("reflex", OnMac::Nothing),
     ("nvapi_cvv", OnMac::Nothing),

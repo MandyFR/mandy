@@ -489,7 +489,10 @@ fn the_words_on_a_mac_are_for_a_mac() {
         let detail = view.detail.unwrap();
         let headings = view.entries.iter().filter_map(|e| if let Entry::Group(name, _) = e { Some(name) } else { None });
         for text in [&detail.title, &detail.text].into_iter().chain(headings) {
-            if ["NVIDIA", "DLSS", "XeSS", "FSR", "RTX", "Radeon", "GeForce", "Windows", "G-SYNC", "Your PC", "your PC", "this PC"].iter().any(|word| text.contains(word)) {
+            // (AMD's frame generation runs on a Mac.)
+            let own = |word: &str| word == "FSR" && item == Item::Opt(Menu::option("frame_generator").unwrap());
+            let words = ["NVIDIA", "DLSS", "XeSS", "FSR", "RTX", "Radeon", "GeForce", "Windows", "G-SYNC", "Your PC", "your PC", "this PC"];
+            if words.iter().any(|word| text.contains(word) && !own(word)) {
                 wrong.push(format!("{item:?}: {text}"));
             }
         }

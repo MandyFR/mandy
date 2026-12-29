@@ -149,15 +149,16 @@ pub(crate) fn kept_by(fold: usize) -> Vec<Item> {
     keys.iter().filter_map(|key| Item::of(key)).chain(of_untested).collect()
 }
 
-/// The start options of NVIDIA's own: the models of its files, and who shows the pictures they generate.
-const OF_NVIDIA: [&str; 4] = ["dlss_preset", "rr_preset", "fg_backend", "mfg_unlocker"];
+/// The start options a Mac has nothing for: NVIDIA's own (the models of its files, and who shows the pictures they generate), and the part of an AMD or
+/// Intel processor the game is kept to.
+const OF_A_PC: [&str; 5] = ["dlss_preset", "rr_preset", "fg_backend", "mfg_unlocker", "cores"];
 
 /// Whether a Mac has the row: not one for NVIDIA's cards alone, nor one this engine has nothing for, as no other engine runs there. (A row that opens others is
 /// there with one of them.)
 pub(crate) fn on_a_mac(item: Item) -> bool {
     match item {
         Item::Opt(o) if usual_settings::on_a_mac(SETTINGS[o].key) == OnMac::Nothing => false,
-        Item::Start(i) if OF_NVIDIA.contains(&STARTS[i].key) => false,
+        Item::Start(i) if OF_A_PC.contains(&STARTS[i].key) => false,
         _ => item.is_there(),
     }
 }
