@@ -12,6 +12,9 @@
 //!
 //! What is not at least a twentieth faster is not here. Both engines put them in place before the
 //! title runs ([`place`]).
+//!
+//! The last two groups are here for that alone, and do change something: the wait of the loading
+//! screen ([`loads`]) and the way over which far trees change ([`trees`]).
 #![cfg(target_arch = "x86_64")]
 
 /// An array of what `expr` is for each number. (What `map` and its like are given is a function of
@@ -29,11 +32,13 @@ mod balls;
 mod curves;
 mod hidden;
 mod keys;
+mod loads;
 mod marks;
 mod seen;
 mod stages;
 #[cfg(test)]
 mod testing;
+mod trees;
 mod waits;
 
 use std::sync::atomic::{AtomicUsize, Ordering::*};
@@ -232,6 +237,20 @@ pub static GROUPS: &[Group] = &[
             (0x4E9_A620, Code::new(163, 0x24D8_8609_5D76_E7C3)),
             (0x4E9_A6D0, Code::new(1982, 0xDD0A_6478_D34D_8FBA)),
         ],
+    },
+    Group {
+        name: "the loading screen's wait",
+        switch: "LOADS_SOONER",
+        functions: &[],
+        calls: &[call!(0x4FD_1B5F => 0x12_0530, loads::too_early)],
+        known: &[],
+    },
+    Group {
+        name: "the change of far trees",
+        switch: "FAR_TREES_FADE",
+        functions: &[],
+        calls: &[call!(0x578_16D4 => 0x501_ACA0, trees::fade_length)],
+        known: &[],
     },
 ];
 

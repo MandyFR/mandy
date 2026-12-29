@@ -431,6 +431,7 @@ impl Buffers {
             self.whys.lock().unwrap_or_else(|e| e.into_inner()),
         ) + &self.left.line()
             + &rings::line()
+            + &super::recorder::near()
     }
 }
 

@@ -9064,11 +9064,13 @@ mod retire_tests {
         assert_eq!(len(&(object(), placed(false)), 100), 100);
         assert_eq!(len(&(object(), None), 100), 100);
         assert_eq!(len(&(None, placed(true)), 100), 100);
-        // A range placed before: the whole buffer on 64 KiB, tail zeroed.
+        // A range placed before: the whole buffer, tail zeroed (on 64 KiB, or on less where the card is small).
         let again = (object(), placed(true));
-        assert_eq!(len(&again, 100), 1 << 16);
-        assert_eq!(len(&again, 1 << 16), 1 << 16);
-        assert_eq!(len(&again, (1 << 16) + 1), 2 << 16);
+        for bytes in [100, 1 << 16, (1 << 16) + 1] {
+            let whole = len(&again, bytes);
+            assert_eq!(whole, crate::ownedslab::width(bytes));
+            assert!((bytes..=bytes.next_multiple_of(1 << 16)).contains(&whole) && whole.is_multiple_of(1 << 12), "{bytes}: {whole}");
+        }
     }
 
     /// A buffer object's copy in a range placed before is made again fresh

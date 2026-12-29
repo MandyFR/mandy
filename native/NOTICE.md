@@ -155,6 +155,11 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
   folders somebody keeps open (`launcher/src-tauri/src/moves.rs`; `dbece85e`), what XeSS frame generation is told of a frame's time (`crates/leonida-gpu/src/xefg.rs`;
   `c9494332`) and DLSS 5 that keeps lights (`crates/leonida-gpu/src/dlssnr.rs`; `7eedb024`): trustno1-coder. The rule for the lights and its numbers are Coroq's
   (`nr/shader.hlsl`, GPL-3.0-or-later). The idle camera kept away by small steps (`leonida-native-pc` `scene/`; `7d9a1480`) was measured by Baphomet's agent.
+- **Darner**, from `v2026.12.28.01`, by trustno1-coder and Darner's contributors (GPL-3.0-or-later):
+  - hair in the sun's shadow (`leonida-native-pc` `engine/hair_shadow.rs`; `986d7e62`): from LarpSandwich Native (MochaMishu), which has it from LMB 0.8.1 (larp-more-better; GPL-3.0-or-later);
+  - the exact place of a ray's numbers in pictures of more than 5.6 million points (`emit/thirds.rs`, `shaders/replace/thirds.hlsli` and the twelve programs that include it; `1dd25551`);
+  - reflections in narrow panes of glass (`emit/by_hash/code.rs`, `34992f2b65a789a5`; as left by `44476212`): brought to Darner by YourDevil54 from vodka-continued 1.1.2 by ClemEsBot1, after an
+    earlier Vodka (GPL-3.0-or-later).
 - **The lamps' shadows as the lighting reads them** (`shaders/replace/shadow_atlas_byte.hlsli` and the seven programs that include it): the usual engine's own
   (`b1a5a0389`), adapted there from a GPL-3.0-or-later port.
 - **What the driver compiles behind the game, kept aside** (`leonida-native-pc` `render/driver_aside.rs`): after `crates/leonida-gpu/src/driverthreads.rs` of this repository, whose
@@ -1603,3 +1608,49 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After Tequila (`3de2fbab`, recompdev, GPL-3.0-or-later): finished pipelines the driver's cache lost are counted in play and made again once, at the next
   start. That the file's length says it too, that the game's side takes the names back, and AMD's archives are ours.
+
+`crates/leonida-native-pc/src/render/transfer.rs` (`list_near`), `space.rs` (`left_of_buffer`) and their test
+
+- From a request to Suspect (Exxxy, `6a4897ac7`, GPL-3.0): lists that a vertex program reads itself come to the card before the draw.
+
+`../crates/leonida-sooner/src/loads.rs`
+
+- After PengVIn (`2a07e65b`, `pengvin-game/src/loading.rs`) by way of KittenSX 0.0.13 (`552a0a7`), GPL-3.0-or-later: the first of its four parts, at the one
+  call of the loading screen's own update.
+
+`../crates/leonida-sooner/src/trees.rs`
+
+- After larp-more-better (request 1128 by brunofgmag) by way of Tequila (`75599a758`), GPL-3.0-or-later, whose hook is VODKA's (`8cfadee4`, 0xcreate0).
+
+`crates/leonida-native-pc/src/settings/mod.rs` (`flares`) and `../crates/leonida-hle/src/settings.rs` (`flares`)
+
+- After Tequila (`34b3c5cc`, GPL-3.0-or-later), adapted there from larp-more-better and neon-flamingo.
+
+`crates/leonida-native-pc/src/render/rays.rs` (`of_nothing`)
+
+- That what stands in for a structure must be of its kind is after Suspect 3.1.1 (`5796cca1`, GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/system/trim.rs` (`files`), `crates/leonida-native-pc/src/engine/effects.rs` (`focus`)
+
+- After requests to Tequila (`bb0c3b428`: the driver's files lie anywhere; `bf3231b27`, from Darner's `6c8a855a`: a blur somebody else turned off stays off),
+  GPL-3.0-or-later.
+
+`crates/leonida-native-pc/src/render/reflex.rs` and `../crates/leonida-gpu/src/reflex.rs` (`WITHIN`)
+
+- After larp-more-better (`e5404eb4`, request 882 by Erfan-XRay, GPL-3.0-or-later).
+
+`pack/crates/leonida-native-shader/src/emit/by_hash/code.rs` and `../crates/leonida-shader/src/emit/by_hash/code.rs` (the culling of far trees)
+
+- After larp-more-better (`53f70cb`, request 571 by manupa14, GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/engine/small.rs` and `../apps/leonida/src/hooks.rs` (`coarser`)
+
+- That fewer levels mean the engine's choice for twice the distance is after Ravana (`1c8f71ee`, GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/engine/small.rs` (`cells`), `src/render/estimate.rs` (what reflections gather), `src/render/structures.rs` (the order of what is unpacked) and `../apps/leonida/src/cutscene_question.rs`
+
+- After Darner (`171b59a8`, `ee044498`, `19d01ee0`, `602a3fa7`, GPL-3.0-or-later); the cells' width was found by larp-more-better and Tequila.
+
+`../apps/leonida/src/many_doors.rs`, `no_model.rs` and `sound_effects.rs`
+
+- After Coroq (v1.6.0, GPL-3.0-or-later).

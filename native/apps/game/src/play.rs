@@ -36,7 +36,9 @@ const PACK: &str = "render.pack";
 /// (4: fifteen programs fence what one lane writes to the group's memory for the others; eleven, of the water and of the scenery far away, have a wait
 /// of the console's back; five find the light under skin by the picture's own size; two draw the power cables of the main picture, with
 /// all of their pixels.)
-const PACK_IS: u32 = 4;
+/// (5: thirty-one programs find a ray's numbers in the long list at 3840x2160 too, the reflections in narrow panes of glass are read whole,
+/// twenty compute programs run as whole console waves, as in the usual engine, and the six that cull far trees keep all of them.)
+const PACK_IS: u32 = 5;
 /// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here; for every card
 /// (no word) what a player may not want in the picture. `make-pack` reads the switches itself; a pack made with one off is another pack ([`without`]).
 const SPARED: &[(&str, &str, &str)] = &[
@@ -815,10 +817,10 @@ mod tests {
     #[test]
     fn mandys_settings_are_only_read() {
         let at = Scratch::new("settings");
-        let text = "resolution = 3840x1080\nupscaler = xess\n";
+        let text = "resolution = 3840x1080\nmemory_warning = off\n";
         std::fs::write(at.0.join("settings.ini"), text).unwrap();
         settings(&at.0);
-        assert_eq!(leonida_native_pc::settings::lacking(&at.0), ["resolution = 3840x1080"]);
+        assert_eq!(leonida_native_pc::settings::lacking(&at.0), ["memory_warning = off"]);
         assert_eq!(std::fs::read_to_string(at.0.join("settings.ini")).unwrap(), text);
         assert_eq!(std::fs::read_dir(&at.0).unwrap().count(), 1, "no copy of them is made");
     }

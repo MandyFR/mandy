@@ -81,6 +81,7 @@
 // - the candidates come in another order than the console's walk visits them: the records the bodies keep
 //   and site 3's nearest front t depend on that order as the console's own do.
 
+#include "thirds.hlsli"
 #include "view_heap_layout.hlsli"
 
 static uint _766;
@@ -5783,7 +5784,7 @@ void comp_main()
                         uint _18156 = min((((_172 + 480u) >> 5u) << 2u), 2147483584u);
                         float _18160 = mad(asfloat(_18151), float(_430), float(_428));
                         precise float _18161 = 3.0f * _18160;
-                        uint _18165 = uint((_18160 == 0.0f) ? 0.0f : _18161);
+                        uint _18165 = whole_thirds((_18160 == 0.0f) ? 0.0f : _18161);
                         bool _18166 = 0u == _18072;
                         uint _18293;
                         uint _18294;

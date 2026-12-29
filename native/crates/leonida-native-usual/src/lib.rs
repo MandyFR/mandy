@@ -178,6 +178,10 @@ pub unsafe fn install(base: usize, host: Host) {
         broken_halves::install,
         missing_part::install,
         script_end::install,
+        cutscene_question::install,
+        many_doors::install,
+        no_model::install,
+        sound_effects::install,
     ] {
         place(BUILD, base);
     }

@@ -3370,6 +3370,39 @@ mod tests {
         }
     }
 
+    /// How the bytes read from the card and those that are expected differ, which side is wrong, and whether the card's are another texture's. `painted`: what
+    /// is expected, made anew; `others`: the same part of other textures.
+    fn differs<'a>(read: &[u8], expected: &[u8], painted: &[u8], others: impl Iterator<Item = (u32, &'a [u8])>) -> String {
+        let wrong: Vec<usize> = (0..read.len().max(expected.len())).filter(|&n| read.get(n) != expected.get(n)).collect();
+        let (Some(&first), Some(&last)) = (wrong.first(), wrong.last()) else { return "nothing differs".into() };
+        let some = |of: &[u8]| format!("{:02x?}", &of[first.min(of.len())..(first + 16).min(of.len())]);
+        let side = if expected == painted { "what is expected is as it was painted" } else { "what is EXPECTED is not as it was painted: somebody wrote over the test's own memory" };
+        let whose: Vec<u32> = others.filter(|(_, of)| wrong.iter().all(|&n| of.get(n).is_some_and(|b| Some(b) == read.get(n)))).map(|(n, _)| n).collect();
+        let whose = if whose.is_empty() { "no other texture's".into() } else { format!("those of texture {whose:?}") };
+        format!("{} of {} bytes differ, {first} to {last}: read {}, expected {}; {side}; the bytes read there are {whose}", wrong.len(), expected.len(), some(read), some(expected))
+    }
+
+    #[test]
+    fn a_texture_that_is_not_as_expected_says_how() {
+        let (painted, other) = ([7u8; 40], [9u8; 40]);
+        let others = || [(3, &other[..]), (4, &[8u8; 40][..]), (5, &other[..20])].into_iter();
+        let with = |at: std::ops::Range<usize>, byte: u8| {
+            let mut all = painted;
+            all[at].fill(byte);
+            all
+        };
+        // The card has another texture's bytes.
+        let said = differs(&with(30..38, 9), &painted, &painted, others());
+        assert!(said.starts_with("8 of 40 bytes differ, 30 to 37: read [09, 09, 09, 09, 09, 09, 09, 09, 07, 07], expected [07, 07, "), "{said}");
+        assert!(said.contains("is as it was painted") && said.ends_with("those of texture [3]"), "{said}");
+        // The card has the right ones.
+        let said = differs(&painted, &with(30..38, 0xff), &painted, others());
+        assert!(said.contains("EXPECTED is not as it was painted") && said.ends_with("no other texture's"), "{said}");
+        // Fewer bytes than there should be.
+        let said = differs(&painted[..39], &painted, &painted, others());
+        assert!(said.starts_with("1 of 40 bytes differ, 39 to 39: read [], expected [07];"), "{said}");
+    }
+
     /// Windows moved something out: when there is room all textures move into heaps of their own time, and are the same as before. Only when more is outside
     /// than was left the last time do they move again.
     #[test]
@@ -3415,8 +3448,14 @@ mod tests {
         assert_eq!(moved, all.len(), "{}", card.line());
         assert!(lock(&card.heaps).iter().flatten().flatten().all(|h| h.born >= since), "{}", card.line());
         assert!(card.memory().0 <= before + 2 * HEAP[1], "{} -> {}", before >> 20, card.memory().0 >> 20);
-        for (t, l, pieces) in &all {
-            assert!((0..l.desc.mips).all(|level| card.read(t, l, level).expect("read") == pieces[&(level, 0)]));
+        for (n, (t, l, pieces)) in (0u32..).zip(&all) {
+            for level in 0..l.desc.mips {
+                let read = card.read(t, l, level).expect("read");
+                if read != pieces[&(level, 0)] {
+                    let others = (0u32..).zip(&all).filter(|(other, _)| *other != n).filter_map(|(other, (.., p))| Some((other, &p.get(&(level, 0))?[..])));
+                    panic!("texture {n}, level {level}, {:?}: {}", t.there().map(|m| m.place), differs(&read, &pieces[&(level, 0)], &painted(l, n).1[&(level, 0)], others));
+                }
+            }
         }
         // Something else stays outside: that is no reason to do it again, more than that is.
         lock(&card.back).0 = Back::Over(long_ago, much);

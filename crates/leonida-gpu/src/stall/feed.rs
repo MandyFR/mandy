@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
-use super::{Doing, SLOT, SLOTS, TAKEN, now_ms};
+use super::{Doing, SLOT, SLOTS, Slot, TAKEN, now_ms};
 
 /// A call or a wait this long is a stall.
 const LONG_MS: u64 = 2_000;
@@ -57,7 +57,7 @@ pub(crate) fn wanted() -> bool {
     };
     let frameless = at.duration_since(since).as_millis() as u64;
     let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
-    let notes = SLOT[..taken].iter().map(|s| (Doing::from(s.what.load(Relaxed)), s.since.load(Relaxed)));
+    let notes = SLOT[..taken].iter().filter_map(Slot::note).map(|(what, since)| (Doing::from(what), since));
     let [driver, card] = longest(now_ms(), notes);
     let feed = holds(driver, card, state.short, frameless);
     if feed != state.feeding {
@@ -122,6 +122,36 @@ mod tests {
         assert_eq!(longest(10_000, notes.into_iter()), [6_000, 4_000]);
         assert_eq!(longest(3_000, notes.into_iter()), [0, 0], "noted ahead of the clock that is read");
         assert_eq!(longest(10_000, notes.into_iter().filter(|n| n.0 == Doing::Idle)), [0, 0]);
+    }
+
+    #[test]
+    fn a_call_that_ends_while_it_is_looked_at_never_stands_since_the_process_began() {
+        use std::sync::atomic::AtomicBool;
+        static ENDS: AtomicBool = AtomicBool::new(false);
+        let (told, tells) = std::sync::mpsc::channel();
+        let calls = std::thread::spawn(move || {
+            told.send(super::super::slot().expect("a slot")).unwrap();
+            while !ENDS.load(Relaxed) {
+                // (The time of a call as long after the start as one of a real game; before and behind it the slot has nothing and nought.)
+                let s = super::super::slot().unwrap();
+                s.set(Doing::DriverCall as u32, 0, 5_000_000);
+                (0..100).for_each(|_| std::hint::spin_loop());
+                super::super::put_back(Some((Doing::Nothing as u32, 0, 0)));
+            }
+        });
+        let s = tells.recv().unwrap();
+        let mut seen = 0;
+        for _ in 0..2_000_000 {
+            if let Some((what, since)) = s.note() {
+                if what == Doing::DriverCall as u32 {
+                    assert_eq!(since, 5_000_000);
+                    seen += 1;
+                }
+            }
+        }
+        ENDS.store(true, Relaxed);
+        calls.join().unwrap();
+        assert!(seen > 0, "the calls were never seen at all");
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! The recorder's part of [`super::super::rays`]: structures are built, brought up to date, made smaller, and bound.
-use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
+use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, BOTTOM, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
 use super::super::records;
 use super::*;
 use crate::system::pieces;
@@ -157,7 +157,7 @@ impl Recorder {
             self.worked = true;
             // (Behind all of the above: work of its own may end this list for the next, where long ones are cut.)
             for to in empty {
-                self.structures(&[Job { of: Inputs::of_nothing(), to, again: false, size_to: 0, of_file: false }]);
+                self.structures(&[Job { of: Inputs::of_nothing(BOTTOM), to, again: false, size_to: 0, of_file: false }]);
             }
         }
     }
@@ -247,7 +247,7 @@ impl Recorder {
                         && room >= r.rays.least
                         && job.of.count != 0
                     {
-                        let _ = self.prepare(&mut batch, &Job { of: Inputs::of_nothing(), to: job.to, again: false, size_to: 0, of_file: false });
+                        let _ = self.prepare(&mut batch, &Job { of: Inputs::of_nothing(job.of.kind), to: job.to, again: false, size_to: 0, of_file: false });
                     }
                 }
             }
@@ -540,7 +540,7 @@ impl Recorder {
 
     /// Records everything of a batch.
     unsafe fn finish(&mut self, batch: &mut Batch) {
-        let batch = std::mem::take(batch);
+        let mut batch = std::mem::take(batch);
         if let Some(b) = &mut self.bench {
             b.used = 0;
         }
@@ -555,6 +555,8 @@ impl Recorder {
         // SAFETY: the caller's list; buffers that live as long as it runs; programs of ours, whose root signature has these parameters.
         unsafe {
             if !batch.unpacking.is_empty() {
+                // (One program after the other: none of them waits for another, and each writes a place of its own.)
+                batch.unpacking.sort_by_key(|r| r.step as u8);
                 if let Err(why) = self.run_steps(&mut list, &batch.unpacking) {
                     return r.why(&why);
                 }

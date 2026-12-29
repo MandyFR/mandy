@@ -52,6 +52,7 @@
 // Not established: the value of the title's cap, and so whether any ray of this pass reached it; what the
 // program that reads the records does with the cap's geometry 0x3ff.
 
+#include "thirds.hlsli"
 #include "view_heap_layout.hlsli"
 
 static uint _203;
@@ -1920,7 +1921,7 @@ void comp_main()
         float _4507 = asfloat(_4436);
         precise float _4508 = 2047.0f * _4507;
         precise float _4514 = 3.0f * _4506;
-        uint _4525 = uint((_4506 == 0.0f) ? 0.0f : _4514);
+        uint _4525 = whole_thirds((_4506 == 0.0f) ? 0.0f : _4514);
         uint _4540 = min(asuint(asfloat(table_lists.Load<uint>((min((((_87 + 192u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
         heap_RWBuffer_float4(_4540)[min(_4525, 134217727u)] = asfloat(((uint((_4507 == 0.0f) ? 0.0f : _4508) << 16u) | (32767u & ((_4433 & 4294901760u) | ((((_4447 > 2139095040u) ? (((_4447 >> 13u) & 1023u) | 32256u) : ((_4447 < 947912704u) ? (_4470 + (((_4469 >> _4471) & 1u) & (uint((_4469 & ((1u << _4471) - 1u)) != 0u) | (_4470 & 1u)))) : ((_4447 == 2139095040u) ? 31744u : ((_4454 >= 31744u) ? 31744u : _4454)))) | ((_4441 >> 16u) & 32768u)) & 65535u)))) | 4160749568u).xxxx;
         heap_RWBuffer_float4(_4540)[min((1u + _4525), 134217727u)] = asfloat((_4434 & 1023u) | (_4435 << 17u)).xxxx;

@@ -49,6 +49,7 @@ use super::targets::Targets;
 use super::textures::{Shape, Tex, Textures};
 use super::work;
 use super::decode::BufferView;
+use super::desc::Stage;
 use super::views::{BLOCK, Blocks, Mapped, NULL, RawView, SYSTEM, TITLE, Views, WORDS, short_word};
 use crate::d3d::err;
 use crate::title::get;
@@ -906,6 +907,7 @@ fn peek<T: Copy>(place: usize) -> T {
 
 #[path = "transfer.rs"]
 mod transfer;
+pub(super) use transfer::near;
 use transfer::{Asking, Queries, Uploads};
 #[path = "structures.rs"]
 mod structures;
@@ -2704,7 +2706,8 @@ impl Recorder {
                     let mut va = 0;
                     if i < count {
                         let address = r.space.title_address(ctx!(self, values + 8 * usize::from(i)));
-                        va = self.reached("a root address", address, 4);
+                        let near = if stage.stage == Stage::Vertex && matches!(kind, Kind::Shader) { self.list_near(list, address) } else { None };
+                        va = near.unwrap_or_else(|| self.reached("a root address", address, 4));
                     }
                     self.set(list, n, v.at.into(), kind, if va == 0 { nothing } else { va });
                 }
