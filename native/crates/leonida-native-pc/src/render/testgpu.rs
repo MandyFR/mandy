@@ -54,7 +54,8 @@ pub(super) fn is_alone() -> bool {
 }
 
 thread_local! {
-    /// What lists that are [`watched`] were asked for on this thread: `T` rows or a part of a texture copied, `B` bytes, `R` a whole resource, `|` a barrier, `.` the end.
+    /// What lists that are [`watched`] were asked for on this thread: `T` rows or a part of a texture copied, `B` bytes, `R` a whole resource, `|` a barrier,
+    /// `.` the end; and a queue ([`watched_queue`]): how many lists it got in one call.
     static CALLS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
@@ -69,11 +70,19 @@ pub(super) fn watched(list: &ID3D12GraphicsCommandList7) {
     unsafe { watch::over(list.as_raw()) };
 }
 
+/// The same for a queue.
+pub(super) fn watched_queue(queue: &ID3D12CommandQueue) {
+    // SAFETY: a live queue.
+    unsafe { watch::over_queue(queue.as_raw()) };
+}
+
 mod watch {
     use std::ffi::c_void;
     use std::mem::{offset_of, transmute};
     use std::sync::Mutex;
 
+    // (The table of a queue's functions. Nobody here has a queue of his own: `super::queues`.)
+    use windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue_Vtbl as QueueTable;
     use windows::core::HRESULT;
 
     use super::*;
@@ -104,9 +113,28 @@ mod watch {
     /// # Safety
     /// `list` is a live one, which begins with where its table is; the table lies among Direct3D's constants, with more behind it.
     pub(super) unsafe fn over(list: *mut c_void) {
+        let ours = [
+            (CLOSE, close as *const () as usize),
+            (RESET, reset as *const () as usize),
+            (BYTES, bytes as *const () as usize),
+            (TEXTURE, texture as *const () as usize),
+            (WHOLE, whole as *const () as usize),
+            (BARRIER, barrier as *const () as usize),
+        ];
+        unsafe { takes(list, &ours) }
+    }
+
+    /// # Safety
+    /// As for [`over`], a queue.
+    pub(super) unsafe fn over_queue(queue: *mut c_void) {
+        unsafe { takes(queue, &[(HANDED_IN, handed_in as *const () as usize)]) }
+    }
+
+    /// Gives an object a copy of its table with these entries instead.
+    unsafe fn takes(object: *mut c_void, entries: &[(usize, usize)]) {
         let mut all = TABLES.lock().unwrap();
         unsafe {
-            let at = list.cast::<usize>();
+            let at = object.cast::<usize>();
             let own = *at;
             if all.iter().any(|t| t.1 == own) {
                 return;
@@ -114,12 +142,7 @@ mod watch {
             let known = all.iter().find(|t| t.0 == own).map(|t| t.1);
             *at = known.unwrap_or_else(|| {
                 let mut table = std::ptr::read_volatile(own as *const Table);
-                table[CLOSE] = close as *const () as usize;
-                table[RESET] = reset as *const () as usize;
-                table[BYTES] = bytes as *const () as usize;
-                table[TEXTURE] = texture as *const () as usize;
-                table[WHOLE] = whole as *const () as usize;
-                table[BARRIER] = barrier as *const () as usize;
+                entries.iter().for_each(|&(entry, ours)| table[entry] = ours);
                 let ours = std::ptr::from_ref(Box::leak(Box::new(table))) as usize;
                 all.push((own, ours));
                 ours
@@ -129,14 +152,45 @@ mod watch {
 
     /// Notes a call, and has the list do it with its own table in place, which it may change by that.
     unsafe fn does<T>(list: *mut c_void, entry: usize, said: &str, call: impl FnOnce(usize) -> T) -> T {
+        unsafe { done_by(list, entry, said, over, call) }
+    }
+
+    unsafe fn done_by<T>(object: *mut c_void, entry: usize, said: &str, again: unsafe fn(*mut c_void), call: impl FnOnce(usize) -> T) -> T {
         CALLS.with_borrow_mut(|all| all.push_str(said));
         unsafe {
-            let at = list.cast::<usize>();
+            let at = object.cast::<usize>();
             let own = TABLES.lock().unwrap().iter().find(|t| t.1 == *at).expect("a table of ours").0;
             *at = own;
             let done = call((*(own as *const Table))[entry]);
-            over(list);
+            again(object);
             done
+        }
+    }
+
+    const HANDED_IN: usize = offset_of!(QueueTable, ExecuteCommandLists) / 8;
+    unsafe extern "system" fn handed_in(queue: *mut c_void, many: u32, lists: *const *mut c_void) {
+        type Own = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
+        // SAFETY: Direct3D's own function, with what it was called with.
+        unsafe { done_by(queue, HANDED_IN, &many.to_string(), over_queue, |own| transmute::<usize, Own>(own)(queue, many, lists)) }
+    }
+
+    /// # Safety
+    /// As for [`over`], a queue.
+    pub(super) unsafe fn fails(queue: *mut c_void) {
+        const SIGNAL: usize = offset_of!(QueueTable, Signal) / 8;
+        thread_local! {
+            static OWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        unsafe extern "system" fn signal(queue: *mut c_void, _fence: *mut c_void, _value: u64) -> HRESULT {
+            unsafe { *queue.cast::<usize>() = OWN.get() };
+            windows::Win32::Foundation::E_FAIL
+        }
+        unsafe {
+            let at = queue.cast::<usize>();
+            OWN.set(*at);
+            let mut table = std::ptr::read_volatile(*at as *const Table);
+            table[SIGNAL] = signal as *const () as usize;
+            *at = std::ptr::from_ref(Box::leak(Box::new(table))) as usize;
         }
     }
 
@@ -164,6 +218,12 @@ mod watch {
     }
 }
 
+/// Has the queue's next signal fail, as where the device goes between a list and its signal: that one alone, and the queue never hears of it.
+pub(super) fn next_signal_fails(queue: &ID3D12CommandQueue) {
+    // SAFETY: a live queue.
+    unsafe { watch::fails(queue.as_raw()) };
+}
+
 /// Every call is heard once and in its order, also behind the list's end and in its next run, and the list does it all the same.
 #[test]
 fn a_watched_list_says_what_it_is_asked_for() {
@@ -176,6 +236,7 @@ fn a_watched_list_says_what_it_is_asked_for() {
         let list: ID3D12GraphicsCommandList7 = gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &memory, None).expect("list");
         watched(&list);
         watched(&list);
+        watched_queue(&gpu.queue);
         list.Close().expect("closed");
         calls();
         for half in [0, 128] {
@@ -190,7 +251,7 @@ fn a_watched_list_says_what_it_is_asked_for() {
             gpu.execute(&list);
         }
     }
-    assert_eq!((calls().as_str(), calls().as_str()), ("B|B.B|B.", ""));
+    assert_eq!((calls().as_str(), calls().as_str()), ("B|B.1B|B.1", ""));
     assert_eq!(gpu.read_buffer(&to, 0, 256), [7; 256]);
 }
 
