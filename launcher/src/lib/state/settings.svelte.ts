@@ -639,10 +639,15 @@ export class SettingsStore {
     })
   }
 
-  /** Once per PC: the MFG Unlocker on for an RTX 20/30, off for another card (the player's own choice then stays). */
-  applyMfgDefault(hardware: Pick<Hardware, 'gpu' | 'vendor' | 'series'> | null | undefined): void {
+  /**
+   * Once per PC: the MFG Unlocker on for an RTX 20/30, off for another card (the player's own choice then stays).
+   * Through the switch, so that turning it on writes the DLSS generator and 2x frame generation when they were off or
+   * default (the settings' first read is waited for, so a 3x or FSR the file already has is kept as the switch keeps it).
+   */
+  async applyMfgDefault(hardware: Pick<Hardware, 'gpu' | 'vendor' | 'series'> | null | undefined): Promise<void> {
+    await this.#lastRead
     const want = applyMfgDefault(hardware, this.#config.launch.useMfgUnlocker)
-    if (want !== null) this.setLaunch('useMfgUnlocker', want)
+    if (want !== null) this.setMfgUnlocker(want, hardware)
   }
 
   /**
