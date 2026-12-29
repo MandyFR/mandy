@@ -36,7 +36,7 @@ use super::layouts::{Bound, Range, Tracker};
 use super::listing;
 use super::many;
 use super::pipelines::{Made, Rectangles};
-use super::plan::{Ask, Part, Plan, StagePlan};
+use super::plan::{Ask, Part, Plan, Reads, StagePlan};
 use super::programs::{Program, Programs};
 use super::rays::Rays;
 use super::rr;
@@ -275,6 +275,8 @@ counts! {
     /// Those that lie in a row already, and those another draw of the frame had copied.
     runs_in_place,
     runs_again,
+    /// Those whose tables were the same as for an earlier draw: nothing was looked up.
+    runs_kept,
     /// Entries of ready tables the engine has written.
     ready_written,
     /// Constants copied for a list, and their bytes.
@@ -535,6 +537,7 @@ impl Renderer {
             n(&c.handed)
         ) + &format!("; {} constants of programs, {} of them where the list had them", n(&c.constants), n(&c.constants_kept))
             + &format!("; {} views of buffers made for one draw, {} of them copied into a run", n(&c.own_views), n(&c.own_copied))
+            + &format!("; {} runs of views known by their tables", n(&c.runs_kept))
     }
 }
 
@@ -734,6 +737,9 @@ struct Fixed {
     index: Option<(u64, u32, bool)>,
 }
 
+/// What a run says ([`super::plan::Reads::sum`]), and the stamps of the tables it reads, in the order of its slots.
+type RunKey = (u64, [u64; 4]);
+
 /// How many programs a recorder remembers.
 const PROGRAMS: usize = 128;
 
@@ -777,6 +783,9 @@ pub(crate) struct Recorder {
     program_cache: [Option<(usize, Arc<Program>)>; PROGRAMS],
     /// The runs of views copied in a frame, by the slots they were copied from: most draws with other tables show the same ones.
     copies: Rows,
+    /// Those runs by what they are and the tables they read, in front of that ([`Self::known_run`]), and [`Views::turned`] when they were noted.
+    runs: Map<RunKey, (u32, u32)>,
+    turned: u64,
     /// How often textures went from under the views so far ([`Views::let_go_of`]): copies from before that may show one.
     went: u64,
     /// The frame in which the piece and the block of the ring were taken.
@@ -807,6 +816,7 @@ pub(crate) struct Recorder {
     /// Switches ([`counts_lists`], [`keeps_constants`]).
     counts_lists: bool,
     keeps_constants: bool,
+    keeps_runs: bool,
     apart: bool,
 }
 
@@ -875,6 +885,9 @@ fn keeps_constants() -> bool {
 
 /// `LEONIDA_NATIVE_RENDER_VIEWS_APART=0`: a view made for one draw is written where runs are copied from at once, and not when it is copied.
 static APART: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unless_off("LEONIDA_NATIVE_RENDER_VIEWS_APART"));
+
+/// `LEONIDA_NATIVE_RENDER_RUNS_KEPT=0`: the views of a run are gone through for every draw, whether its tables are the same or not ([`Recorder::known_run`]).
+static RUNS_KEPT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| unless_off("LEONIDA_NATIVE_RENDER_RUNS_KEPT"));
 
 /// The persistent place of a record of the engine's, if it has one. `first`: the address of the first of them.
 #[inline]
@@ -948,6 +961,8 @@ impl Recorder {
             program: None,
             program_cache: std::array::from_fn(|_| None),
             copies: Rows::default(),
+            runs: Map::default(),
+            turned: 0,
             went: 0,
             frame: 0,
             beside: Map::default(),
@@ -965,6 +980,7 @@ impl Recorder {
             work_cut: work_cut(),
             counts_lists: counts_lists(),
             keeps_constants: keeps_constants(),
+            keeps_runs: *RUNS_KEPT,
             apart: *APART,
         })
     }
@@ -1112,10 +1128,9 @@ impl Recorder {
         if self.frame != frame {
             (self.frame, self.piece.1, self.ring.1) = (frame, PIECE, BLOCK);
             self.copies.clear();
+            self.runs.clear();
         }
-        if std::mem::replace(&mut self.went, r.views.went()) != self.went {
-            self.copies.clear();
-        }
+        self.forget_what_went();
         self.tables.iter_mut().flatten().for_each(|t| t.dirty = true);
         self.tracker.enter();
         true
@@ -1330,9 +1345,16 @@ impl Recorder {
         if !written || !tex.twinned {
             return;
         }
+        self.forget_what_went();
+    }
+
+    /// Runs of views copied before a texture went from under the views may show it.
+    #[inline]
+    fn forget_what_went(&mut self) {
         let went = self.r.views.went();
         if std::mem::replace(&mut self.went, went) != went {
             self.copies.clear();
+            self.runs.clear();
         }
     }
 
@@ -2725,10 +2747,10 @@ impl Recorder {
                 };
                 self.set(list, n, v.at.into(), Kind::Views, r.views.card(slot).ptr);
             }
-            let mut runs = asks.of(Part::Runs);
+            let (mut runs, mut reads) = (asks.of(Part::Runs), asks.reads.iter());
             while let Some((run, rest)) = runs.split_first() {
                 let (views, rest) = rest.split_at(run.how.into());
-                let (slot, of_run) = self.run(n, roots, run.entry, views);
+                let (slot, of_run) = self.run(n, roots, run.entry, views, reads.next());
                 shifts |= of_run;
                 self.set(list, n, run.at.into(), Kind::Views, r.views.card(slot).ptr);
                 runs = rest;
@@ -2828,13 +2850,67 @@ impl Recorder {
         }
     }
 
+    /// What a run's outcome is kept by: what it says, and the tables at the slots it reads, in that order. Not all four tables of the call: with those the
+    /// question was answered 15 times of 1000 in 326 runs of players, for nearly every draw has one of its own. `None`: it is not to be kept. That is so where
+    /// one of them is a ready table, whose places name now this slot, now that.
+    #[inline]
+    fn key_of(&self, n: usize, roots: &Roots, reads: &Reads) -> Option<RunKey> {
+        if reads.sum == 0 || !self.keeps_runs {
+            return None;
+        }
+        let mut stamps = [0; 4];
+        for (to, &slot) in stamps.iter_mut().zip(&reads.slots) {
+            // (No table there, or no more slots: nought, which no table has.)
+            let Some(i) = roots.table_at(slot) else { continue };
+            let t = &self.tables[n][i];
+            if t.run != NONE {
+                return None;
+            }
+            *to = t.stamp;
+        }
+        Some((reads.sum, stamps))
+    }
+
+    /// What came of the same run with the same tables before: its first slot and its shifts, as [`Self::run_through`] would find them again. For the entries a
+    /// table was put together from stay as they are as long as it has its stamp, the places among them name their own slots until [`Views::turned`] is
+    /// another number, and the copy of those very slots serves until `copies` is emptied, whatever is written into them meanwhile.
+    #[inline]
+    fn known_run(&mut self, key: &RunKey) -> Option<(u32, u32)> {
+        self.forget_what_went();
+        let turned = self.r.views.turned();
+        if std::mem::replace(&mut self.turned, turned) != turned {
+            self.runs.clear();
+        }
+        let known = self.runs.get(key).copied();
+        self.tally.runs_kept += u64::from(known.is_some());
+        known
+    }
+
+    /// Whether an entry of a table that was put together leads to the same slot as long as the table is there ([`Self::known_run`]).
+    #[inline]
+    fn stays(&self, n: usize, i: usize, entry: u32) -> bool {
+        self.tables[n][i].cells.get(entry as usize).is_none_or(|c| !c.lasting || self.r.views.stays(c.slot))
+    }
+
     /// The first of `count` slots in a row with a run of views: the views' own where they lie so, else copies in the ring. And the bits of
     /// [`super::plan::Source::RawShifts`] that belong to the raw views among them: their descriptors begin on 16 bytes, the program adds the rest.
+    #[inline]
+    unsafe fn run(&mut self, n: usize, roots: &Roots, count: u32, views: &[Ask], reads: Option<&Reads>) -> (u32, u32) {
+        let key = reads.and_then(|reads| self.key_of(n, roots, reads));
+        if let Some(key) = &key
+            && let Some(known) = self.known_run(key)
+        {
+            return known;
+        }
+        // SAFETY: the caller's.
+        unsafe { self.run_through(n, roots, count, views, key) }
+    }
+
+    /// The same, looked up view by view. `key`: what the outcome is to be kept by.
     ///
-    /// (What came of a run is not kept by its tables: that answered 15 of 1000 in 326 runs of players, and a place that names another slot, a
-    /// shift that changed or other slots of the same tables all have to be in such a key.)
+    /// (Views in their own slots are not kept: a texture may be on its way to one of those, and is waited for each time.)
     #[inline(never)]
-    unsafe fn run(&mut self, n: usize, roots: &Roots, count: u32, views: &[Ask]) -> (u32, u32) {
+    unsafe fn run_through(&mut self, n: usize, roots: &Roots, count: u32, views: &[Ask], mut key: Option<RunKey>) -> (u32, u32) {
         let r = self.shared();
         // SAFETY: the caller's.
         unsafe {
@@ -2851,6 +2927,7 @@ impl Recorder {
             let mut shifts = 0;
             for v in views {
                 let Some(i) = roots.table_at(v.slot) else { continue };
+                key = key.filter(|_| self.stays(n, i, v.entry));
                 let mut slot = self.slot_to_copy(n, i, v.entry);
                 self.bring(slot);
                 if v.how & Ask::HALF != 0 {
@@ -2868,14 +2945,22 @@ impl Recorder {
                 self.tally.runs_in_place += 1;
                 return (from[0], shifts);
             }
-            if let Some(first) = self.copies.get(from) {
-                self.tally.runs_again += 1;
-                return (first, shifts);
+            let first = match self.copies.get(from) {
+                Some(first) => {
+                    self.tally.runs_again += 1;
+                    first
+                }
+                None => {
+                    let first = self.ring_slots(count);
+                    r.views.copy_run(first, from);
+                    self.tally.runs += 1;
+                    self.copies.insert(from, first);
+                    first
+                }
+            };
+            if let Some(key) = key {
+                self.runs.insert(key, (first, shifts));
             }
-            let first = self.ring_slots(count);
-            r.views.copy_run(first, from);
-            self.tally.runs += 1;
-            self.copies.insert(from, first);
             (first, shifts)
         }
     }

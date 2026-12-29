@@ -3,7 +3,10 @@
 //! The finished programs name their inputs by registers; the root signature gives each a root parameter; the plan says for every
 //! root parameter where its value comes from in the engine's terms: a **slot** is a root parameter of the title's root signature (a table,
 //! the root constants or a root view), an **entry** the number of a 32-byte record in that table.
+use std::hash::Hasher;
+
 use super::desc::Stage;
+use super::fast::Sum;
 
 /// The registers t252 to t255 in space 1, in one descriptor table of four that every stage shares: the tables of view numbers, the byte
 /// shifts of raw views, one unused and the strides. The four descriptors are written once, so the parameter is set once per root signature.
@@ -194,6 +197,42 @@ pub struct Asks {
     pub behind_view: bool,
     /// It wants structures, their pool or constants of the title's own root views, which stand in the plan alone.
     pub more: bool,
+    /// What each of the longer runs reads, in their order.
+    pub reads: Box<[Reads]>,
+}
+
+/// What came of a run is known by this and by the tables it reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reads {
+    /// A number for all the run says: runs with the same one are the same. (By what they say, for a plan's address is another's when it is gone.) 0: what
+    /// comes of it is not to be kept.
+    pub sum: u64,
+    /// The title's root parameters whose tables it reads, each once ([`Reads::NO_SLOT`]: no more).
+    pub slots: [u8; 4],
+}
+
+impl Reads {
+    pub const NO_SLOT: u8 = 0xff;
+
+    /// `count`: how many descriptors the run has.
+    pub(super) fn of(count: u32, views: &[Ask]) -> Reads {
+        let not_kept = Reads { sum: 0, slots: [Reads::NO_SLOT; 4] };
+        let (mut slots, mut n) = (not_kept.slots, 0);
+        let mut sum = Sum::default();
+        sum.write_u64(u64::from(count) | (views.len() as u64) << 32);
+        for v in views {
+            // (A view that is shown another way is made from what its record says at that moment.)
+            if v.how & Ask::HALF != 0 {
+                return not_kept;
+            }
+            if !slots[..n].contains(&v.slot) {
+                let Some(to) = slots.get_mut(n) else { return not_kept };
+                (*to, n) = (v.slot, n + 1);
+            }
+            sum.write_u64(u64::from(v.entry) | u64::from(v.at) << 32 | u64::from(v.slot) << 48 | u64::from(v.how) << 56);
+        }
+        Reads { sum: sum.finish().max(1), slots }
+    }
 }
 
 /// A stretch of [`Asks::all`].
@@ -261,7 +300,14 @@ impl Asks {
             Some(Words { at: WordsAt::View { param }, count, .. }) => (small(*param), (*count).min(64) as u8, true),
         };
         let more = !s.structures.is_empty() || s.pool.is_some() || !s.root_cbvs.is_empty();
-        Asks { all: parts.concat().into(), ends, words_at, words, behind_view, more }
+        let mut reads = Vec::new();
+        let mut runs = &parts[Part::Runs as usize][..];
+        while let Some((run, rest)) = runs.split_first() {
+            let (views, rest) = rest.split_at(run.how.into());
+            reads.push(Reads::of(run.entry, views));
+            runs = rest;
+        }
+        Asks { all: parts.concat().into(), ends, words_at, words, behind_view, more, reads: reads.into() }
     }
 }
 
@@ -402,5 +448,28 @@ mod tests {
         s.arrange();
         assert_eq!((s.asks.words, s.asks.more, s.asks.of(Part::Tables).len(), s.asks.of(Part::Runs)), (0, true, 0, &runs[..]));
         assert!(Asks::default().of(Part::Raw).is_empty());
+        // (Both have a view that is shown another way.)
+        assert_eq!(s.asks.reads.iter().map(|r| r.sum).collect::<Vec<_>>(), [0, 0]);
+    }
+
+    /// Runs that say the same are the same whatever plan they are of, and whatever differs makes another.
+    #[test]
+    fn a_run_is_known_by_what_it_says() {
+        let ask = |entry, at, slot, how| Ask { entry, at, slot, how };
+        let views = [ask(4, 0, 2, Ask::SHIFT), ask(5, 1, 3, 0), ask(6, 2, 2, Ask::SHIFT)];
+        let first = Reads::of(3, &views);
+        assert_eq!((first.slots, first.sum != 0), ([2, 3, Reads::NO_SLOT, Reads::NO_SLOT], true));
+        let mut others = vec![Reads::of(4, &views), Reads::of(3, &views[..2])];
+        let changes: [fn(&mut Ask); 4] = [|v| v.entry += 1, |v| v.at += 4, |v| v.slot = 1, |v| v.how = 7];
+        for change in changes {
+            let mut views = views;
+            change(&mut views[1]);
+            others.push(Reads::of(3, &views));
+        }
+        assert!(others.iter().all(|o| o.sum != 0 && o.sum != first.sum), "{others:?} {first:?}");
+        // One that is shown another way, and more tables than there are.
+        assert_eq!(Reads::of(1, &[ask(4, 0, 2, Ask::HALF)]).sum, 0);
+        let five: Vec<Ask> = (0..5).map(|n| ask(1, n, n as u8, 0)).collect();
+        assert_eq!((Reads::of(5, &five).sum, Reads::of(4, &five[..4]).slots), (0, [0, 1, 2, 3]));
     }
 }

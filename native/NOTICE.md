@@ -1650,3 +1650,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/engine/small.rs` (`cells`), `src/render/estimate.rs` (what reflections gather), `src/render/structures.rs` (the order of what is unpacked) and `../apps/leonida/src/cutscene_question.rs`
 
 - After Darner (`171b59a8`, `ee044498`, `19d01ee0`, `602a3fa7`, GPL-3.0-or-later); the cells' width was found by larp-more-better and Tequila.
+
+`crates/leonida-native-pc/src/render/recorder.rs` (`known_run`) and `plan.rs` (`Reads`)
+
+- After Hustler by CoinToss (`6f95d482`, K1NG_HAERIN, GPL-3.0-or-later): what came of a run of views is known by the tables it reads, not by all four. That
+  runs are told apart by what they say, that ready tables and places that borrow slots are left out, and the switch, are ours.
