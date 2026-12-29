@@ -12,6 +12,7 @@
 enum Rule {
     WaveWide,
     LanePairs,
+    LanePairsFirst,
     ConsoleBranches,
     WaveWideMade,
     LocalWaves,

@@ -5,7 +5,7 @@
 //! which list ran: 392 to 926 programs in 32 or 33 lists for the oldest submission alone, at the five losses of a player's
 //! log (#3846). `LEONIDA_D3D12_DRED=1` does, at a good part of the frame rate, so nobody plays with it.
 //!
-//! So on a PC that lost its card in one of the last runs ([`crate::lostbefore`]) the card itself writes a number as it
+//! So the card itself writes a number as it
 //! begins each of the title's lists and another once all of the list's work is done. The memory is ours, lent to the
 //! device, and is still there when the device is not. The report then says of each list whether the card had begun it and
 //! whether it had finished it: it stood in one that it had begun and not finished. Half of those lists bind nothing, the
@@ -14,10 +14,10 @@
 //! and stops at the first wait for the work before it: the program named is the one that stands, or one of the few that ran
 //! beside it.
 //!
-//! Two writes a list and one a program bound. On any other PC nothing is written and nothing is asked but whether that is
-//! so. The layer's own lists (uploads, copies between card copies) have no mark. `LEONIDA_CARD_MARKS=1` marks on any PC, so
-//! that a first loss is told as well as a second one; `0` on none. An RTX 50 has them always: that generation is lost more
-//! than others, and they cost an RTX 4070 nothing that could be measured (35.3 frames a second with, 35.5 without).
+//! Two writes a list and one a program bound. The layer's own lists (uploads, copies between card copies) have no mark.
+//! Every PC has them, so that a first loss is told as well as a second one: a card that is lost once in hours is never lost in
+//! the run after. They cost an RTX 4070 nothing that could be measured (35.3 frames a second with, 35.5 without).
+//! `LEONIDA_CARD_MARKS=0`: none.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -241,19 +241,17 @@ fn wanted() -> bool {
     {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| asked(std::env::var_os("LEONIDA_CARD_MARKS").as_deref(), || {
-            by_itself(crate::by_generation::is_blackwell(), std::env::var_os("LEONIDA_D3D12_DRED").as_deref()) || crate::lostbefore::lately()
+            by_itself(std::env::var_os("LEONIDA_D3D12_DRED").as_deref()) || crate::lostbefore::lately()
         }))
     }
 }
 
-/// Whether an RTX 50 has the marks with no loss before: it has, but where `LEONIDA_D3D12_DRED` says to keep nothing.
-fn by_itself(rtx_50: bool, dred: Option<&std::ffi::OsStr>) -> bool {
-    let kept = dred.filter(|v| !v.to_string_lossy().trim().is_empty()).is_none_or(|v| leonida_core::switch::value_on("LEONIDA_D3D12_DRED", Some(v)));
-    rtx_50 && kept
+/// Whether the marks are there with no loss before: they are, but where `LEONIDA_D3D12_DRED` says to keep nothing.
+fn by_itself(dred: Option<&std::ffi::OsStr>) -> bool {
+    dred.filter(|v| !v.to_string_lossy().trim().is_empty()).is_none_or(|v| leonida_core::switch::value_on("LEONIDA_D3D12_DRED", Some(v)))
 }
 
-/// `LEONIDA_CARD_MARKS`: on or off on any PC, or unset, where one of the last runs lost the card or on an RTX 50, whose
-/// losses are looked into (`lately`).
+/// `LEONIDA_CARD_MARKS`: on or off on any PC, or unset, as `lately` says.
 fn asked(value: Option<&std::ffi::OsStr>, lately: impl FnOnce() -> bool) -> bool {
     match value.filter(|v| !v.to_string_lossy().trim().is_empty()) {
         Some(value) => leonida_core::switch::value_on("LEONIDA_CARD_MARKS", Some(value)),
@@ -261,7 +259,7 @@ fn asked(value: Option<&std::ffi::OsStr>, lately: impl FnOnce() -> bool) -> bool
     }
 }
 
-/// The marks, where one of the last runs lost the card.
+/// The marks, where there are any.
 fn marks(list: &ID3D12GraphicsCommandList7) -> Option<&'static Marks> {
     static MARKS: OnceLock<Option<Marks>> = OnceLock::new();
     if !wanted() {
@@ -274,7 +272,7 @@ fn marks(list: &ID3D12GraphicsCommandList7) -> Option<&'static Marks> {
             match &made {
                 Ok(_) => tracing::info!(
                     "the card notes in which of the title's lists and at which program it is, for the report should it be \
-                     lost: on an RTX 50, on a PC whose last runs lost it, or with LEONIDA_CARD_MARKS=1 (0: it does not)"
+                     lost (LEONIDA_CARD_MARKS=0: it does not)"
                 ),
                 Err(e) => tracing::warn!(error = %e, "no memory for the card to note in which of the title's lists it is"),
             }
@@ -434,10 +432,10 @@ mod tests {
     }
 
     #[test]
-    fn an_rtx_50_has_them_by_itself_but_where_nothing_is_to_be_kept() {
+    fn they_are_there_by_themselves_but_where_nothing_is_to_be_kept() {
         use std::ffi::OsStr;
-        assert!([None, Some(OsStr::new("")), Some(OsStr::new("1"))].iter().all(|&dred| by_itself(true, dred)));
-        assert!(!by_itself(true, Some(OsStr::new("0"))) && !by_itself(false, None));
+        assert!([None, Some(OsStr::new("")), Some(OsStr::new("1"))].iter().all(|&dred| by_itself(dred)));
+        assert!(!by_itself(Some(OsStr::new("0"))));
     }
 
     #[test]

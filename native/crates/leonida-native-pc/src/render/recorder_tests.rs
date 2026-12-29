@@ -68,7 +68,7 @@ impl Lists for AtOnce {
             let number = self.next.fetch_add(1, Relaxed);
             self.open.lock().unwrap().insert(number, (a, Instant::now()));
             let list = self.told.clone().unwrap_or_else(|| list.cast().unwrap());
-            Ok(Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new() })
+            Ok(Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), stood: Default::default() })
         }
     }
     fn send(&self, open: Open, token: usize) {
@@ -689,6 +689,25 @@ fn a_dispatch_reads_everything_the_engine_bound() {
         if !reads(raw, flags, code) {
             return;
         }
+    }
+}
+
+/// The same work with the card noting how far it is: its lists run as they did, and the report would name the program of each.
+#[test]
+fn the_card_notes_which_program_a_list_is_at() {
+    use super::super::stood;
+    let Some(_alone) = Gpu::alone() else { return };
+    if Gpu::seen().is_none() {
+        return;
+    }
+    let Some(code) = compiled("cs_6_6", &format!("#define raw plain_raw\n#define OWN_VIEW\n{FINDS}{READS}")) else { return };
+    stood::tests::MARKED.set(true);
+    let ran = reads("noted", 0, code);
+    stood::tests::MARKED.set(false);
+    if ran {
+        assert!(stood::tests::all_came_to_their_last_program() > 0);
+        let told = stood::told();
+        assert!(told.ends_with(", begun and not finished 0, and not begun 0: it was not at our work"), "{told}");
     }
 }
 

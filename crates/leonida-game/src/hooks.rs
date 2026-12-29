@@ -2437,12 +2437,18 @@ pub struct Hooks {
     /// (xmm0, rdx, r8d, xmm3; the band in eax): the first `i` below `n`
     /// with `thresholds[i] > d2 * scale` (an unordered compare is not
     /// above), else `n`, through the byte table {3, 2, 1, 0, 0, 0, 0, 0}.
-    /// A leaf, and the one place every streamed texture's band is chosen:
-    /// its five callers are the entity, sized, type-2 and drawable request
-    /// paths, which cap the result by the view afterwards.
-    /// Replaced whole (`apps/leonida` `hooks.rs`
+    /// A leaf, and the one place every streamed texture's band is chosen
+    /// but for `stream_band_near`: its five callers are the entity, sized,
+    /// type-2 and drawable request paths, which cap the result by the view
+    /// afterwards. Replaced whole (`apps/leonida` `hooks.rs`
     /// `stream_band`).
     pub stream_band: Option<Function>,
+    /// Where the entity path answers 3, the finest band, by itself: some
+    /// part of the entity is nearer than the first threshold (divided by
+    /// the scale). It has the distance in xmm1 and its registers back, and
+    /// so goes on, with the distance in xmm0, to where the path's other
+    /// ways out put the arguments together and jump to `stream_band`.
+    pub stream_band_near: Option<Load>,
     pub settings: Option<SettingsManager>,
     /// The title's world LOD scale and the metres global beside it, which
     /// the object detail distance holds (`apps/leonida` `hooks.rs`
@@ -3242,6 +3248,14 @@ const HOOKS: &[Hooks] = &[Hooks {
     // test r8d, r8d; jz short (compared only: the function is replaced, not
     // run).
     stream_band: Some(Function { rva: 0x4F5_0520, entry: Code::new(5, 0x193a_2efa_0ae2_de15), rip_relative: &[] }),
+    stream_band_near: Some(Load {
+        rva: 0x4F5_0211,
+        old: Code::new(9, 0x08ff_566d_ec84_fcce),
+        at: 0,
+        // vmovaps xmm0, xmm1; jmp 4F502EDh.
+        to: &[0xC5, 0xF8, 0x28, 0xC1, 0xE9, 0xD3, 0x00, 0x00, 0x00],
+        new: Code::new(9, 0x9f2d_bf96_3a6f_8f6d),
+    }),
     settings: Some(SettingsManager {
         apply: Function {
             rva: 0x1D7_0C40,
@@ -4176,7 +4190,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 328);
+        assert_eq!(all.len(), 329);
         let menu = h.pause_menu.unwrap();
         for at in [menu.row, menu.texts[0], menu.texts[1], menu.picture, menu.focusable, menu.confirm] {
             let first = u64::from_le_bytes(there(at, 8).unwrap().try_into().unwrap());
@@ -4230,6 +4244,25 @@ mod tests {
         assert_eq!(code[8..10], [0x0F, 0x84], "the jump");
         code[..l.to.len()].copy_from_slice(l.to);
         assert!(l.new.is(&code));
+    }
+
+    /// The near way out goes where the others put the band's arguments together, which ends in the jump to the band's
+    /// function (that with the player's own copy; skipped without).
+    #[test]
+    fn the_nearest_textures_ask_for_their_band_too() {
+        let h = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").expect("the build's table");
+        let (near, band) = (h.stream_band_near.expect("the build's entry"), h.stream_band.expect("the build's entry"));
+        assert_eq!((near.old.length(), near.new.length(), near.at, near.to.len()), (9, 9, 0, 9));
+        assert!(near.new.is(near.to));
+        let to = |at: usize, jump: &[u8]| {
+            assert_eq!(jump[0], 0xE9);
+            (at + 5).wrapping_add_signed(i32::from_le_bytes(jump[1..5].try_into().unwrap()) as isize)
+        };
+        let asks = to(near.rva + 4, &near.to[4..]);
+        let Some(file) = leonida_core::title_code::player_copy() else { return };
+        assert!(near.old.is(leonida_core::title_code::in_file(&file, near.rva, 9).expect("in the file")));
+        let code = leonida_core::title_code::in_file(&file, asks, 39).expect("in the file");
+        assert_eq!(to(asks + 34, &code[34..]), band.rva);
     }
 
     /// Jenkins' one-at-a-time hash, as the title names its profiles.

@@ -11,6 +11,7 @@
 //! * `wakes`: the recording threads are woken once a frame's jobs are all queued ([`crate::engine::order`]).
 //! * `xefg`: Intel's frame generation, which is a window's buffers of its own ([`crate::render::screen`]).
 //! * `mfg`: more than 2x of DLSS's frame generation on an RTX 40, and whether the player's own MFG Unlocker is in ([`crate::render::unlocker`]).
+//! * `by_mode`: the model DLSS works with where none is chosen, by the quality and the card ([`crate::render::dlss`]).
 //! * `xess`: Intel's upscaler, as far as its library is concerned ([`crate::render::xess`]).
 //!
 //! The rest of this file is what they ask of the rest of that engine.

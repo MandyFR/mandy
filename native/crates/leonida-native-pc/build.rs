@@ -40,6 +40,7 @@ const CLASSIC: &[(&str, Option<&str>)] = &[
     ("overlay/advisor.rs", Some("/// `notice` as the overlay draws it")),
     ("xefg.rs", None),
     ("mfg.rs", None),
+    ("dlss/by_mode.rs", None),
     ("dlssnr.rs", None),
     ("dlssnr/backoff.rs", None),
     ("firefly/temporal.rs", Some("static GIVEN_UP: OnceLock<String>")),
@@ -98,6 +99,8 @@ pub mod xess;
 pub mod xefg;
 #[path = "<mfg.rs>"]
 pub mod mfg;
+#[path = "<dlss/by_mode.rs>"]
+pub mod by_mode;
 #[path = "<dlssnr.rs>"]
 pub mod dlssnr;
 #[path = "<overlay/advisor.rs>"]
@@ -187,6 +190,8 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("rectangles_t4", "rectangles", "gs_6_0", "main", &["-DFIRST=float4"]),
     ("rectangles_t4_t4", "rectangles", "gs_6_0", "main", &["-DFIRST=float4", "-DSECOND=float4"]),
     ("rr_energy", "rr_energy", "cs_6_0", "main", &[]),
+    ("rr_energy_grain", "rr_energy", "cs_6_0", "main", &["-DGRAIN"]),
+    ("rr_energy_wider", "rr_energy", "cs_6_0", "wider", &["-DGRAIN"]),
     ("rr_glass", "rr_glass", "cs_6_0", "main", &[]),
     ("rr_light", "rr_light", "cs_6_0", "main", &[]),
     ("rr_motion", "rr_motion", "cs_6_0", "main", &[]),

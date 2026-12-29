@@ -2831,7 +2831,9 @@ mod coarser_tests {
 
 /// Replaces the title's band choice of streamed textures in the image at
 /// `base` ([`stream_band`]), if it is a build we have it for: the texture
-/// detail of the menu then takes effect. Call before the title runs.
+/// detail of the menu then takes effect. The path that gives what is
+/// nearest the finest band without asking asks too
+/// (`Hooks::stream_band_near`). Call before the title runs.
 pub fn stream_band_choice(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "the texture detail option does nothing";
     let Some(f) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_band) else {
@@ -2845,7 +2847,21 @@ pub fn stream_band_choice(blake3_hex: &str, base: usize) {
             leonida_hle::cardmem::texture_drop_placed();
             tracing::debug!("hook: tex_stream_band_from_thresholds at title+{:#x} replaced (texture detail)", f.rva);
         }
-        Err(e) => tracing::warn!("hook: tex_stream_band_from_thresholds at title+{:#x} not replaced: {e}; {WITHOUT}", f.rva),
+        Err(e) => {
+            tracing::warn!("hook: tex_stream_band_from_thresholds at title+{:#x} not replaced: {e}; {WITHOUT}", f.rva);
+            return;
+        }
+    }
+    const NEAREST: &str = "the texture detail does not reach the nearest textures";
+    let Some(near) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_band_near) else {
+        tracing::warn!("hook: none for this build (the nearest textures' band): {NEAREST}");
+        return;
+    };
+    // SAFETY: as above; whole instructions that end one way out of a function give way to whole
+    // instructions of their length, a jump to another way out of it with the same frame.
+    match unsafe { leonida_loader::patch_part(base + near.rva, &near.old, near.at, near.to) } {
+        Ok(()) => tracing::debug!("hook: the nearest textures' band at title+{:#x} is asked for too (texture detail)", near.rva),
+        Err(e) => tracing::warn!("hook: the nearest textures' band at title+{:#x} not changed: {e}; {NEAREST}", near.rva),
     }
 }
 
