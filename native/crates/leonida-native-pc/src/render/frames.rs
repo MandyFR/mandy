@@ -205,7 +205,7 @@ pub(super) fn shown() {
         let since = rate.meanwhile.frame();
         // (What the engine's thread made is shown one or two frames later.)
         let felt = rate.slow.frame(so_far(), took, usual).filter(|_| world_drawn()).map(|line| {
-            let parts = [super::tick::longest(took + 2 * usual), since.map(|s| s.to_string())];
+            let parts = [super::tick::longest(took + 2 * usual), crate::engine::order::longest(took + 2 * usual), since.map(|s| s.to_string())];
             (line, parts.into_iter().flatten().map(|p| format!("; {p}")).collect::<String>())
         });
         let past = rate.one(now, drawn);

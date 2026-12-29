@@ -133,6 +133,22 @@ impl Tally {
     }
 }
 
+/// How a frame's recording went (microseconds): when all of it was done, after its first job was queued, the kind that was last, and its longest job.
+#[derive(Clone, Copy)]
+struct Past {
+    over: Instant,
+    done: u32,
+    last: u32,
+    longest: u32,
+    kind: u32,
+}
+
+impl Past {
+    fn of(last: u32, longest: u32) -> Option<Past> {
+        (last / 256 != 0).then(|| Past { over: Instant::now(), done: last / 256, last: last % 256, longest: longest / 256, kind: longest % 256 })
+    }
+}
+
 struct State {
     ring: &'static PhaseRing,
     names: &'static [(u32, &'static str)],
@@ -148,6 +164,9 @@ struct State {
     began: AtomicU64,
     jobs: AtomicU32,
     last: AtomicU32,
+    /// The longest of its jobs, told the same way; and how the last few frames went, the newest first.
+    longest: AtomicU32,
+    before: Mutex<[Option<Past>; 4]>,
     /// How many threads are in a job they took ahead of its turn.
     ahead: AtomicU32,
     /// The usual engine's rules, if they count, and what they need.
@@ -361,6 +380,8 @@ impl State {
             began: AtomicU64::new(0),
             jobs: AtomicU32::new(0),
             last: AtomicU32::new(0),
+            longest: AtomicU32::new(0),
+            before: Mutex::new([None; 4]),
             ahead: AtomicU32::new(0),
             rules,
             building: AtomicU32::new(0),
@@ -402,6 +423,12 @@ impl State {
         let now = self.clock();
         let (before, last, jobs) = (self.began.swap(now, Relaxed), self.last.swap(0, Relaxed), self.jobs.swap(0, Relaxed));
         let done = last / 256;
+        let past = Past::of(last, self.longest.swap(0, Relaxed));
+        if past.is_some() {
+            let mut frames = self.before.lock().unwrap_or_else(PoisonError::into_inner);
+            frames.rotate_right(1);
+            frames[0] = past;
+        }
         // (Not what lies between two worlds.)
         if done == 0 || now - before > 1_000_000 {
             return;
@@ -530,6 +557,7 @@ impl State {
         if BUILDS.take() {
             kind.builds.store(true, Relaxed);
         }
+        self.longest.fetch_max(takes.min(u32::MAX / 256) * 256 + took.kind as u32, Relaxed);
         self.last.fetch_max(ended.min(u32::MAX / 256) * 256 + took.kind as u32, Relaxed);
         if took.ahead {
             self.ahead.fetch_sub(1, Relaxed);
@@ -542,6 +570,20 @@ impl State {
 
     fn name(&self, kind: usize) -> String {
         self.names.iter().find(|(id, _)| *id as usize == kind).map_or_else(|| format!("job {kind}"), |(_, name)| name.to_string())
+    }
+
+    fn longest_past(&self, within: std::time::Duration) -> Option<String> {
+        let before = *self.before.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Past::of(self.last.load(Relaxed), self.longest.load(Relaxed));
+        let p = before.into_iter().flatten().filter(|p| p.over.elapsed() <= within).chain(now).max_by_key(|p| p.done)?;
+        let ms = |us: u32| f64::from(us) / 1000.0;
+        Some(format!(
+            "its recording was done {:.1} ms after the first job was queued, {} last, and the longest job was {} with {:.1} ms",
+            ms(p.done),
+            self.name(p.last as usize),
+            self.name(p.kind as usize),
+            ms(p.longest)
+        ))
     }
 
     fn line(&self) -> Option<String> {
@@ -577,6 +619,11 @@ impl State {
             counts[What::Far as usize],
         ))
     }
+}
+
+/// The recording that took longest of the frames recorded within that time and the one under way, for a long frame's line.
+pub(crate) fn longest(within: std::time::Duration) -> Option<String> {
+    STATE.get()?.longest_past(within)
 }
 
 /// How the recording of the frames since the last time went, for the log.
@@ -924,6 +971,9 @@ mod tests {
             s.record(Took { kind: 1, ahead: false, builds: false }, || std::thread::sleep(std::time::Duration::from_millis(3)));
         }
         s.begins();
+        let past = s.longest_past(std::time::Duration::from_secs(60)).unwrap();
+        assert!(past.contains(", lighting last, and the longest job was lighting with "), "{past}");
+        assert_eq!(s.longest_past(std::time::Duration::ZERO), None);
         let line = s.line().unwrap();
         assert!(line.starts_with("recording: 4 frames of 2 jobs; all done "), "{line}");
         assert!(line.contains("last done: lighting 100 %; the longest: lighting "), "{line}");
