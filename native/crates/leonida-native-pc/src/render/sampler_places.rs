@@ -54,11 +54,10 @@ const ORDER: [Words; 27] = [
 /// The anisotropic ones of [`ORDER`] with 16 texels ([`texels`]). They take their places behind it whether they are wanted or not, so the places above
 /// stay what they were, and the program that is kept goes on telling of them: whoever comes before these comes before those too. New ones come at the end
 /// here as well, and none can go to [`ORDER`] any more. (origin: NOTICE.md)
-const WIDE: [Words; 4] = [
+const WIDE: [Words; 3] = [
     [0x55, 1, 1, 1, 0, 16, 1, 0, 0, TWELVE],
     [0x55, 4, 4, 4, 0, 16, 1, 0, 0, TWELVE],
     [0x55, 3, 3, 3, 0, 16, 1, 0, 0, TWELVE],
-    [0x55, 1, 1, 1, 0xbfc0_0000, 16, 1, 0, 0, TWELVE],
 ];
 /// 12.0
 const TWELVE: u32 = 0x4140_0000;
@@ -76,7 +75,8 @@ fn words(s: &StaticSampler) -> Words {
     [s.filter, u, v, w, s.lod_bias.to_bits(), s.max_anisotropy, s.comparison, s.border, s.min_lod.to_bits(), s.max_lod.to_bits()]
 }
 
-/// The sampler with 16 texels, if it is an anisotropic one of the list.
+/// The sampler with 16 texels, if it is an anisotropic one of the list. Not the one with a bias of its own (-1.5, in the 22 programs that draw the cracks in
+/// car windows): the game asks a finer level than the picture's for it already, and 16 texels would add up to three more.
 fn raised(w: Words) -> Words {
     let mut finer = w;
     finer[5] = 16;
@@ -84,7 +84,7 @@ fn raised(w: Words) -> Words {
 }
 
 /// How many texels a program's own sampler takes at most. `wide` ([`super::samplers::programs_finer`]): 16 if it is an anisotropic one of the list, as
-/// those the engine makes do. The ground and other surfaces are read through such ones, which ask for 2 to 8.
+/// those the engine makes do. The ground and other surfaces are read through such ones, which ask for 4 or 8.
 pub(super) fn texels(s: &StaticSampler, wide: bool) -> u32 {
     if wide { raised(words(s))[5] } else { s.max_anisotropy }
 }
@@ -398,14 +398,14 @@ mod tests {
             assert_eq!(texels(&of(w), false), w[5], "as the engine wants it");
             let now = raised(*w);
             assert_eq!(texels(&of(w), true), now[5]);
-            if w[0] == 0x55 {
+            if w[0] == 0x55 && w[4] == 0 {
                 assert_eq!((now[5], &now[..5], &now[6..]), (16, &w[..5], &w[6..]));
                 wide.push(now);
             } else {
-                assert_eq!(now, *w, "points, plain mixes and those that compare stay");
+                assert_eq!(now, *w, "points, plain mixes and those that compare stay, and the one with a bias of its own");
             }
         }
-        assert_eq!(wide.len(), 5);
+        assert_eq!(wide.len(), 4);
         wide.dedup();
         assert_eq!(wide, WIDE);
         assert!(WIDE.iter().all(|w| !ORDER.contains(w)));
@@ -418,7 +418,7 @@ mod tests {
     #[test]
     fn the_driver_hears_of_the_27_first_and_of_all() {
         let all: Vec<Words> = in_turn().collect();
-        assert_eq!((all.len(), &all[..27], &all[27..]), (31, &ORDER[..], &WIDE[..]));
+        assert_eq!((all.len(), &all[..27], &all[27..]), (30, &ORDER[..], &WIDE[..]));
         let mut heard: Vec<Words> = Vec::new();
         for w in on_wine().into_iter().flatten() {
             if !heard.contains(&w) {
