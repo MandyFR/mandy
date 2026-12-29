@@ -67,6 +67,8 @@ pub enum Target {
     Sharpener,
     /// DLSS Ray Reconstruction: 0 off, 1 on.
     RayReconstruction,
+    /// AMD FSR Ray Regeneration ahead of FSR, on Radeon RX 9000 cards: 0 off, 1 on.
+    RayRegeneration,
     /// DLSS's model, as NGX's number for it (11 K, 13 M); not chosen: M, and K at the full size.
     DlssPreset,
     /// Ray Reconstruction's (4 D, 5 E); not chosen: the library's own choice.
@@ -207,7 +209,7 @@ impl Target {
             Target::Filter(of) => title::Target::Color(of).layer_default(),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
-            Target::RayReconstruction | Target::Fsr4Int8 => Some("off"),
+            Target::RayReconstruction | Target::RayRegeneration | Target::Fsr4Int8 => Some("off"),
             Target::DlssPreset => Some("m, k at native"),
             Target::RrPreset => Some("auto"),
             Target::RrRaw => Some("off"),
@@ -272,6 +274,7 @@ impl Target {
             | Target::UltimateEdition
             | Target::Sharpener
             | Target::RayReconstruction
+            | Target::RayRegeneration
             | Target::DlssPreset
             | Target::RrPreset
             | Target::RrRaw
@@ -937,6 +940,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LEONIDA_NATIVE_RR"),
+    },
+    Setting {
+        key: "fsr_rr",
+        page: Page::Picture,
+        label: "FSR Ray Regeneration",
+        about: "AMD's network cleans ray-traced light before FSR enlarges the picture. Experimental. Radeon RX 9000 cards with FSR, ray tracing on and Windows 11 only. Requires amd_fidelityfx_denoiser_dx12.dll beside AMD's other files.",
+        target: Target::RayRegeneration,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LEONIDA_FSR_RR"),
     },
     Setting {
         key: "rr_preset",

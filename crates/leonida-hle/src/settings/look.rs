@@ -139,7 +139,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.picture",
         &[
             ("look.section.preset", &["*recommend", "*console", "+graphics_preset"]),
-            ("look.section.upscaler", &["upscaler", "upscaler_mode", "upscaler_sharpening"]),
+            ("look.section.upscaler", &["upscaler", "upscaler_mode", "upscaler_sharpening", "fsr_rr"]),
             ("look.section.smooth", &["frame_generation", "frame_generator", "frame_rate", "frame_pacer", "reflex"]),
             (
                 "look.section.dlss",
@@ -1514,6 +1514,11 @@ pub(super) fn idle(s: &State, item: Item) -> Option<String> {
     if OF_DLSS.contains(&key.as_str()) {
         return if dlss_on(s) { None } else { needs("DLSS") };
     }
+    // (AMD's own cards of one generation: on another nothing the player sets makes it run.)
+    if key == "fsr_rr" {
+        let rx_9000 = leonida_gpu::regeneration::for_this_card();
+        return if !rx_9000 { needs("AMD Radeon RX 9000") } else if fsr_on(s) { None } else { needs("FSR") };
+    }
     let other = NEEDS.iter().find(|(row, _)| *row == key).and_then(|(_, other)| item_of(s, other))?;
     if is_off(s, other) { needs(&label(s, other)) } else { None }
 }
@@ -1818,6 +1823,7 @@ fn says_how_it_runs(target: Target) -> bool {
             | Target::Reflex
             | Target::FrameWarp
             | Target::RayReconstruction
+            | Target::RayRegeneration
             | Target::RawReflections
             | Target::NeuralRendering
             | Target::NeuralLevel
@@ -1910,8 +1916,17 @@ fn upscaler_on(s: &State) -> bool {
 
 /// Whether DLSS is the upscaler chosen, or the one this card has by itself.
 fn dlss_on(s: &State) -> bool {
+    upscaler_is(s, leonida_gpu::dlss::DLSS)
+}
+
+/// The same of FSR.
+fn fsr_on(s: &State) -> bool {
+    upscaler_is(s, leonida_gpu::dlss::FSR)
+}
+
+fn upscaler_is(s: &State, which: u32) -> bool {
     let chosen = opt_of(s, "upscaler").and_then(|o| value_of(o).or_else(|| choices::default_value(o)));
-    chosen == Some(f64::from(leonida_gpu::dlss::DLSS))
+    chosen == Some(f64::from(which))
 }
 
 /// Whether the option does nothing for the upscaler there is, or is not (its own is not sharpened).
@@ -2005,7 +2020,7 @@ mod tests {
         "+ds_swipe_left", "+ds_swipe_right", "+ds_swipe_up_hold", "+ds_swipe_down_hold", "+ds_swipe_left_hold",
         "+ds_swipe_right_hold",
         "*other_keys", "*key_reset", "+advisor", "*menu_size", "*menu_opacity", "*see", "trainer", "+stream_budget", "+card_budget",
-        "*heap", "nvapi_cvv", "upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening", "dlss_rr",
+        "*heap", "nvapi_cvv", "upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening", "dlss_rr", "fsr_rr",
         "neural_rendering", "neural_intensity", "neural_tone", "neural_structure", "neural_skin", "neural_style",
         "neural_level", "taa", "texture_detail", "+graphics_preset", "frame_generation", "frame_generator",
         "+fg_backend", "+mfg_unlocker", "reflex", "frame_warp", "motion_blur", "motion_blur_limit",

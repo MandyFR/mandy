@@ -470,6 +470,7 @@ fn tell(o: &Opt) {
         Target::RrRaw => crate::render::rr::ask_raw(value == Some(1.0)),
         Target::Fsr4Int8 => crate::render::fsr::ask_own(value == Some(1.0)),
         Target::RayReconstruction => crate::render::rr::ask(value == Some(1.0)),
+        Target::RayRegeneration => crate::render::fsr::regeneration::ask(value == Some(1.0)),
         Target::Sharpening => crate::render::sharpen::ask(value),
         Target::Sharpener => crate::render::sharpen::ask_kind(value.map_or(0, |v| v as u32)),
         Target::Field { .. } if o.def.key == "sync_interval" => crate::render::refresh::set_interval(value.map(|v| v as u32)),

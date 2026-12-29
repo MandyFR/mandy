@@ -72,6 +72,17 @@ impl Radeon {
 }
 
 static RADEON: OnceLock<Option<Radeon>> = OnceLock::new();
+static RX_9000: OnceLock<bool> = OnceLock::new();
+
+/// Navi 48 and Navi 44, by a card's maker and number.
+fn of_rx_9000(vendor: u32, device: u32) -> bool {
+    vendor == 0x1002 && matches!(device, 0x7550..=0x755f | 0x7590..=0x759f)
+}
+
+/// Whether the renderer's card is a Radeon RX 9000 with AMD's own driver: not under Wine. (No until there is one.)
+pub(super) fn is_rx_9000() -> bool {
+    RX_9000.get().copied().unwrap_or(false)
+}
 
 /// Intel's cards by their kind, told apart as the classic renderer does (`leonida-gpu`, `arc.rs`): what their driver is spared goes by that ([`intel`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -620,6 +631,7 @@ pub(super) fn make() -> Result<(), String> {
         super::shorter::drawn_with(said.VendorId);
         super::packed::drawn_with(said.VendorId, crate::panels::on_wine());
         super::woven::drawn_with(said.VendorId, crate::panels::on_wine());
+        RX_9000.get_or_init(|| of_rx_9000(said.VendorId, said.DeviceId) && !crate::panels::on_wine());
         if let Some(kind) = *RADEON.get_or_init(|| Radeon::of(said.VendorId, said.DeviceId)) {
             tracing::info!("PC renderer: one of AMD's cards ({kind:?}, {:#06x}): made for with the care its driver wants", said.DeviceId);
         }
@@ -715,6 +727,16 @@ mod tests {
         TEST_RADEON.set(Some(Radeon::Rdna3));
         assert_eq!(said(None), [false; 2], "one of AMD's");
         TEST_RADEON.set(None);
+    }
+
+    #[test]
+    fn an_rx_9000_is_known_by_its_number() {
+        for device in [0x7550, 0x7551, 0x7590] {
+            assert!(of_rx_9000(0x1002, device), "{device:#x}");
+        }
+        for (vendor, device) in [(0x1002, 0x744c), (0x1002, 0x73bf), (0x1002, 0x1586), (0x1002, 0x9999), (0x10de, 0x7550), (0x8086, 0xe20b)] {
+            assert!(!of_rx_9000(vendor, device), "{vendor:#x} {device:#x}");
+        }
     }
 
     #[test]

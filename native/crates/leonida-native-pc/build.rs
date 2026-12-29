@@ -172,6 +172,8 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("glass_panes_even", "glass_panes", "cs_6_0", "main", &[]),
     ("guides", "guides", "cs_6_0", "main", &[]),
     ("quad_mask", "quad_mask", "ps_6_0", "main", &[]),
+    ("regeneration_split", "regeneration_split", "cs_6_0", "main", &[]),
+    ("regeneration_compose", "regeneration_compose", "cs_6_0", "main", &[]),
     ("rays_triangles", "rays", "cs_6_6", "triangles", &[]),
     ("rays_corners", "rays", "cs_6_6", "corners", &[]),
     ("rays_positions", "rays", "cs_6_6", "positions", &[]),

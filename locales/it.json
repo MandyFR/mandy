@@ -845,6 +845,8 @@
         "setting.directional_shadow_quality.label": "Qualità delle ombre del sole",
         "setting.dlss_rr.about": "Pulisce la grana di luci e riflessi in ray tracing. Costa fotogrammi al secondo. NVIDIA RTX con DLSS.",
         "setting.dlss_rr.label": "DLSS Ray Reconstruction",
+        "setting.fsr_rr.about": "Pulisce la grana delle luci in ray tracing. Sperimentale. Solo AMD Radeon RX 9000 con FSR. Costa fotogrammi al secondo.",
+        "setting.fsr_rr.label": "FSR Ray Regeneration",
         "setting.raw_reflections.label": "Riflessi grezzi",
         "setting.raw_reflections.about": "Riflessi più nitidi: li pulisce solo Ray Reconstruction, senza i filtri del gioco. Sperimentale. Solo con Ray Reconstruction. Costa fotogrammi al secondo e un po’ di memoria della scheda. L’immagine si ferma circa un secondo quando cambia.",
         "setting.exposure.about": "Scurisce o schiarisce tutta l’immagine. 0 non cambia nulla.",

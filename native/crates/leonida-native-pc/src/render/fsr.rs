@@ -19,6 +19,8 @@ use super::generate::{self, Generator};
 pub(super) mod files;
 #[path = "fsr_generated.rs"]
 pub(super) mod generated;
+#[path = "fsr_regeneration.rs"]
+pub(crate) mod regeneration;
 
 const LIBRARY: &str = "amd_fidelityfx_loader_dx12.dll";
 const UPSCALER: &str = "amd_fidelityfx_upscaler_dx12.dll";
@@ -224,7 +226,8 @@ pub(super) fn there() -> bool {
 /// already it finds.
 fn parts_of(folder: &Path) {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
-    for part in [UPSCALER, generated::PART] {
+    // (The denoiser is for the cards that have it alone.)
+    for part in [UPSCALER, generated::PART].into_iter().chain(super::card::is_rx_9000().then_some(regeneration::PART)) {
         let Ok(path) = std::path::absolute(folder.join(part)) else { continue };
         if !path.is_file() {
             continue;
@@ -273,6 +276,7 @@ fn prepare(device: &ID3D12Device, folder: &Path) -> Result<String, String> {
         return Err(format!("{} has no upscaler for this card (is {UPSCALER} beside it?)", path.display()));
     }
     let generators = self::versions(&fsr, device, generated::CREATE);
+    regeneration::offered(|| self::versions(&fsr, device, regeneration::CREATE));
     let _ = FSR.set(fsr);
     let none = || format!("AMD's library has none for this card (is {} beside {LIBRARY}?)", generated::PART);
     generate::offered(Generator::Fsr, if generators.is_empty() { Err(none()) } else { Ok(generated::MOST) });
@@ -410,6 +414,11 @@ impl Context {
         let named = unsafe { (library.query)(&mut context.made, &mut provider.header) } == 0;
         tracing::info!("FSR: made for at most {:?} to {:?}, marks {:#x}: {}", engine.most, engine.output, engine.flags, text(if named { provider.name } else { std::ptr::null() }));
         Ok(context)
+    }
+
+    /// Whether it is of AMD's own library, and not of DittoSR's.
+    pub(super) fn is_amds(&self) -> bool {
+        FSR.get().is_some_and(|amds| std::ptr::eq(amds, self.library))
     }
 
     /// The engine's question, if the library answers those.

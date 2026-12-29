@@ -848,6 +848,8 @@
         "setting.directional_shadow_quality.label": "Qualität der Sonnenschatten",
         "setting.dlss_rr.about": "Entfernt das Rauschen von Raytracing-Licht und -Spiegelungen. Kostet Bilder pro Sekunde. NVIDIA RTX mit DLSS.",
         "setting.dlss_rr.label": "DLSS Ray Reconstruction",
+        "setting.fsr_rr.about": "Entfernt das Rauschen von Raytracing-Licht. Experimentell. Nur AMD Radeon RX 9000 mit FSR. Kostet Bilder pro Sekunde.",
+        "setting.fsr_rr.label": "FSR Ray Regeneration",
         "setting.raw_reflections.label": "Rohe Spiegelungen",
         "setting.raw_reflections.about": "Schärfere Spiegelungen: Ray Reconstruction säubert sie allein, ohne die Filter des Spiels. Experimentell. Nur mit Ray Reconstruction. Kostet Bilder pro Sekunde und etwas Speicher der Karte. Beim Umschalten steht das Bild etwa eine Sekunde.",
         "setting.exposure.about": "Macht das ganze Bild dunkler oder heller. 0 ändert nichts.",

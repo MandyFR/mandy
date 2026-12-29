@@ -1389,6 +1389,8 @@ impl Recorder {
             self.tally.draws += 1;
             if rr::makes() {
                 self.tell_of_rays(Pipe::Graphics);
+            } else if super::fsr::regeneration::on() {
+                self.tell_of_the_camera(Pipe::Graphics);
             }
             if role == Some(Role::MirrorColours) {
                 self.note_mirror(&made.plan);
@@ -1550,6 +1552,8 @@ impl Recorder {
             self.tally.dispatches += 1;
             if rr::makes() {
                 self.tell_of_rays(pipe);
+            } else if super::fsr::regeneration::on() {
+                self.tell_of_the_camera(pipe);
             }
             if let Some(role) = role {
                 self.follow(&list, pipe, &made.plan, role);
@@ -1912,7 +1916,7 @@ impl Recorder {
                 list.OMSetRenderTargets(colours, (colours != 0).then_some(handles.as_ptr()), false, depth.as_ref().map(std::ptr::from_ref));
             }
             self.targets_of = Some((views, colours));
-            if rr::makes() {
+            if rr::makes() || super::fsr::regeneration::on() {
                 rr::targets(&formats[..colours as usize], &self.bound, r.space.frames());
             }
         }

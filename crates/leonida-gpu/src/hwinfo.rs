@@ -127,6 +127,12 @@ fn os() -> Os {
     windows_build().map_or(Os::Windows10, windows_of)
 }
 
+/// Whether this is Windows 11, by its build number; false where that is not told.
+#[cfg(windows)]
+pub(crate) fn windows_11() -> bool {
+    windows_build().is_some_and(|build| windows_of(build) == Os::Windows11)
+}
+
 /// The build number of Windows (Wine's own under Wine), `None` if it is not told.
 #[cfg(windows)]
 fn windows_build() -> Option<u32> {

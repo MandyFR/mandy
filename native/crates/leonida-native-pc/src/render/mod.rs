@@ -295,6 +295,11 @@ pub(crate) fn has_dlss() -> bool {
     dlss::there()
 }
 
+/// The card is a Radeon RX 9000 with AMD's own driver.
+pub(crate) fn is_rx_9000() -> bool {
+    card::is_rx_9000()
+}
+
 /// NVIDIA's driver keeps so many MiB for this program's programs, from the next start on.
 pub(crate) fn keep_room(mib: u32) -> Result<(), String> {
     driver_profile::keep_room(mib)
