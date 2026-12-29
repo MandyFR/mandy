@@ -354,6 +354,10 @@ def backend_texts(repo):
     check = r"Check::new\(\s*" + RUST_STR + r",\s*(?:title|" + RUST_STR + r"),\s*Status::\w+,\s*" + RUST_STR
     for m in re.finditer(check, pcsetup):
         texts.setdefault(unescape_rust(m.group(3)), PCSETUP_RS)
+    # (A Mac's power: what was measured and the detail, each time beside its status.)
+    for m in re.finditer(r"\btold\(Status::\w+,\s*" + RUST_STR + r",\s*" + RUST_STR, pcsetup):
+        for text in m.groups():
+            texts.setdefault(unescape_rust(text), PCSETUP_RS)
     for m in re.finditer(r"\bfact\(\s*" + RUST_STR, pcsetup):
         text = unescape_rust(m.group(1))
         if re.search(r"[A-Za-z]", re.sub(r"\{\w+\}", "", text)):  # one made of placeholders only has nothing to translate
