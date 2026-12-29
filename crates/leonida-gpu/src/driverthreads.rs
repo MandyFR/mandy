@@ -25,11 +25,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetExitCodeThread, GetProcessAffinityMask, GetThreadTimes, OpenThread,
+    GetCurrentProcess, GetCurrentProcessId, GetExitCodeThread, GetProcessAffinityMask, GetThreadId, GetThreadTimes, OpenThread,
     SetThreadAffinityMask, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
     THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, THREAD_QUERY_LIMITED_INFORMATION,
     THREAD_SET_INFORMATION, ThreadPowerThrottling,
@@ -43,6 +44,8 @@ static ASIDE: Switch = Switch::on_where("LEONIDA_DRIVER_THREADS_ASIDE", &INTEL);
 /// quarter of the game's sound came too late.
 static INTEL: AtomicBool = AtomicBool::new(false);
 
+/// `STATUS_NO_MORE_ENTRIES`: there is no thread behind the last one.
+const STATUS_NO_MORE_ENTRIES: i32 = 0x8000_001Au32 as i32;
 /// What the runtime names its background threads, a number behind it.
 const NAME: &str = "D3D Background Thread";
 /// They are left one logical processor of so many, two at least (one core of eight).
@@ -146,8 +149,54 @@ impl Drop for Compiler {
     }
 }
 
+/// `NtGetNextThread` (windows-sys does not have it): opens the thread of a process that comes behind `before`, the first for none.
+type NextThread =
+    unsafe extern "system" fn(process: HANDLE, before: HANDLE, access: u32, attributes: u32, flags: u32, next: *mut HANDLE) -> i32;
+
+fn next_thread() -> Option<NextThread> {
+    static IT: OnceLock<Option<NextThread>> = OnceLock::new();
+    *IT.get_or_init(|| {
+        // SAFETY: a module that is always there; the function has the signature above.
+        unsafe {
+            let it = GetProcAddress(GetModuleHandleW(windows_sys::w!("ntdll.dll")), c"NtGetNextThread".as_ptr().cast())?;
+            Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, NextThread>(it))
+        }
+    })
+}
+
 /// The numbers of this process's threads.
+///
+/// Asked for one by one: Windows' snapshot has the threads of every program, thousands, and is taken while others wait
+/// for the same locks of the system's.
 fn threads() -> Vec<u32> {
+    one_by_one().unwrap_or_else(in_snapshot)
+}
+
+fn one_by_one() -> Option<Vec<u32>> {
+    let next_thread = next_thread()?;
+    let (mut ids, mut last) = (Vec::new(), std::ptr::null_mut());
+    // SAFETY: plain queries; each handle is ours and is closed once, behind the call that goes on from it.
+    unsafe {
+        loop {
+            let mut next = std::ptr::null_mut();
+            let status = next_thread(GetCurrentProcess(), last, THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &mut next);
+            if !last.is_null() {
+                CloseHandle(last);
+            }
+            match status {
+                0 => ids.push(GetThreadId(next)),
+                STATUS_NO_MORE_ENTRIES => break,
+                _ => return None,
+            }
+            last = next;
+        }
+    }
+    ids.retain(|&id| id != 0);
+    Some(ids)
+}
+
+/// The same where the system has no such call, or it fails.
+fn in_snapshot() -> Vec<u32> {
     let mut found = Vec::new();
     // SAFETY: a snapshot opened and closed here, the entry's size given as asked.
     unsafe {
@@ -326,6 +375,18 @@ mod tests {
     use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetThreadInformation, THREAD_QUERY_INFORMATION};
 
     use super::*;
+
+    /// Asked for one by one they are the same as in Windows' snapshot: this one and one that waits are in both.
+    #[test]
+    fn the_threads_one_by_one_are_those_of_the_snapshot() {
+        let waits = Named::new("one of ours", Duration::ZERO);
+        // SAFETY: a plain call.
+        let me = unsafe { GetCurrentThreadId() };
+        for found in [one_by_one().expect("the system's call"), in_snapshot(), threads()] {
+            assert!(found.contains(&me) && found.contains(&waits.2), "{found:?}");
+            assert_eq!(found.iter().collect::<HashSet<_>>().len(), found.len(), "each once");
+        }
+    }
 
     #[test]
     fn the_last_processors_are_left_to_them_and_a_small_machine_keeps_all() {

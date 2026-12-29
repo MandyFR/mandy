@@ -283,6 +283,9 @@ const SHORT: u64 = 768 << 20;
 /// (origin: NOTICE.md)
 const NOT_SHORT: u64 = SHORT + (256 << 20);
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
+/// With less than this left there is no room even for what is about to be wanted.
+const FULL: u64 = 256 << 20;
+static IS_FULL: AtomicBool = AtomicBool::new(false);
 /// What Windows gave us of the card's memory when it was last asked (0: it was not, or does not say).
 static ROOM: AtomicU64 = AtomicU64::new(0);
 
@@ -297,6 +300,11 @@ pub(super) fn look() {
     let there = memory_used();
     ROOM.store(there.map_or(0, |[_, room]| room), Relaxed);
     IS_SHORT.store(there.is_some_and(|[used, room]| is_short(IS_SHORT.load(Relaxed), used, room)), Relaxed);
+    IS_FULL.store(there.is_some_and(|[used, room]| is_full(used, room)), Relaxed);
+}
+
+fn is_full(used: u64, room: u64) -> bool {
+    used + FULL > room
 }
 
 fn is_short(was: bool, used: u64, room: u64) -> bool {
@@ -324,6 +332,22 @@ pub(super) fn short() -> bool {
         return short;
     }
     IS_SHORT.load(Relaxed)
+}
+
+/// Whether empty heaps for buffers are too much to keep. A card with little memory gives them back as soon as it is [`short`]. One with more has all its
+/// buffers on it however short it is, and it is the textures of a street that is being loaded that make it short: the frames that need heaps then make
+/// them all the same, some milliseconds for each, while everybody waits (44.6 ms in one frame of an RTX 5070). It keeps them until it is all but full.
+/// (origin: NOTICE.md)
+pub(super) fn no_stock() -> bool {
+    #[cfg(test)]
+    if let Some((short, _)) = TEST_SHORT.get() {
+        return short;
+    }
+    no_stock_with(small(), short(), IS_FULL.load(Relaxed))
+}
+
+fn no_stock_with(small: bool, short: bool, full: bool) -> bool {
+    if small { short } else { full }
 }
 
 /// What is kept for so long with nothing in it is not wanted any more.
@@ -670,6 +694,17 @@ mod tests {
         let with_left = |was, left| is_short(was, room - left, room);
         assert_eq!([with_left(false, SHORT), with_left(false, SHORT - 1)], [false, true]);
         assert_eq!([with_left(true, SHORT), with_left(true, NOT_SHORT - 1), with_left(true, NOT_SHORT)], [true, true, false]);
+    }
+
+    /// Empty heaps go back from a small card when it is short, from a larger one when there is no room left.
+    #[test]
+    fn a_larger_card_keeps_its_stock_until_it_is_all_but_full() {
+        const MIB: u64 = 1 << 20;
+        let room = 11_000 * MIB;
+        assert!(is_short(false, room - 500 * MIB, room) && !is_full(room - 500 * MIB, room), "short, and not full");
+        assert_eq!([is_full(room - FULL, room), is_full(room - FULL + 1, room)], [false, true]);
+        assert_eq!([(true, true, false), (true, false, false)].map(|(small, short, full)| no_stock_with(small, short, full)), [true, false]);
+        assert_eq!([(false, true, false), (false, true, true)].map(|(small, short, full)| no_stock_with(small, short, full)), [false, true]);
     }
 
     #[test]

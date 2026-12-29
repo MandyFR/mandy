@@ -93,7 +93,7 @@ const LOW_SHORT: usize = LOW / 2;
 /// `LEONIDA_NATIVE_RENDER_RESERVE_IN_HOLES=0`: the reserve is empty heaps on such cards too, as many as [`LOW`] is.
 fn in_holes() -> bool {
     static IS: OnceLock<bool> = OnceLock::new();
-    *IS.get_or_init(|| unless_off("LEONIDA_NATIVE_RENDER_RESERVE_IN_HOLES")) && (card::short() || card::small())
+    *IS.get_or_init(|| unless_off("LEONIDA_NATIVE_RENDER_RESERVE_IN_HOLES")) && (card::no_stock() || card::small())
 }
 fn unless_off(name: &str) -> bool {
     !std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
@@ -1732,7 +1732,7 @@ impl Space {
             let bytes = |t: &Tiles| t.heap.as_ref().map_or(0, |h| if h.spill { 0 } else { h.bytes });
             let left = remaining.get_or_insert_with(|| b.heaps.iter().filter(|t| idle(t)).map(bytes).sum::<u64>());
             let its = bytes(&b.heaps[n as usize]);
-            if its != 0 && stays_empty(card::short(), in_holes(), *left, b.free.len(), b.heaps[n as usize].shows.len()) {
+            if its != 0 && stays_empty(card::no_stock(), in_holes(), *left, b.free.len(), b.heaps[n as usize].shows.len()) {
                 spared.push(b.heaps[n as usize].emptied(now, n));
             } else if let Some(heap) = self.nothing_leads_to(b, n) {
                 going.push(heap);
