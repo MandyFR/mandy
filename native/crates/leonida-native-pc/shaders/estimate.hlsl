@@ -527,10 +527,8 @@ void nothing(uint3 at : SV_DispatchThreadID) {
 }
 
 // The light the engine measures at places of its choosing, by which it lights a phone's screen among others: 56 bytes each, nine
-// coefficients of three colours as halves, the first three the mean. The mean is no less than a part of the light around. Not all of it: lamps
-// of the engine go by the same places, and are off where it is light. The light around is the picture's mean, with the lamps in it, so at night
-// a lamp put itself out by it (on at 0.15 of it, off at a third, on a terrace at night).
-static const float AT_LEAST = 0.125;
+// coefficients of three colours as halves, the first three the mean. The mean is no less than a part of the light around (`other`,
+// `estimate.rs`, `part_measured`).
 RWByteAddressBuffer records : register(u2);
 [RootSignature(RS)]
 [numthreads(32, 1, 1)]
@@ -540,7 +538,7 @@ void measured(uint3 id : SV_DispatchThreadID) {
     if (cells[CELLS].a == 0.0 || any(isnan(room)) || any(isinf(room))) return;
     // The first coefficient of light that is the same from everywhere: the light over
     // the first harmonic, 1 / (2 * sqrt(pi)).
-    float3 least = min(max(room, 0.0) * level * 3.5449077 * AT_LEAST, 65000.0);
+    float3 least = min(max(room, 0.0) * level * 3.5449077 * other, 65000.0);
     uint2 was = records.Load2(id.x * 56);
     float3 mean = float3(f16tof32(was.x), f16tof32(was.x >> 16), f16tof32(was.y));
     mean = float3(mean.x <= 65504.0 ? mean.x : 0.0, mean.y <= 65504.0 ? mean.y : 0.0, mean.z <= 65504.0 ? mean.z : 0.0);

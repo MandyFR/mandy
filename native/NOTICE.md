@@ -1508,3 +1508,11 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 
 - From Yotikz (Kosko4578, `1f1711e2c`, `emit/bitcode/weave.rs`, GPL-3.0-or-later): several of a mesh group's lanes in one thread. Which programs it is
   for, the file beside the pack and the tests are ours.
+
+`../apps/leonida/src/light_cache.rs`, `../apps/leonida/src/world_clear.rs`
+
+- After WingVIn (`89fc708`, `light_cache.rs` and `world_clear_sync.rs`, GPL-3.0-or-later).
+
+`../crates/leonida-loader/src/title_faults.rs` (`slot`, `names`)
+
+- After KittenSX 0.0.12 (`500e8fb`, `known_faults.rs`, GPL-3.0-or-later).

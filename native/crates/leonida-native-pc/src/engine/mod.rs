@@ -23,6 +23,7 @@ pub mod effects;
 mod fast_sim;
 pub mod first_person;
 pub mod full_reflections;
+pub(crate) mod hour;
 mod instance_list;
 mod job_share;
 pub(crate) mod jobs;
@@ -169,6 +170,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         unheld::install(base, hooks);
     }
     cutscene_bars::install(base);
+    hour::install(base);
     // SAFETY: by contract.
     unsafe { finer::install(base) };
     // (Ends of the game players met, kept from happening.)

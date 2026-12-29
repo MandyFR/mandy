@@ -235,6 +235,7 @@ pub fn run(
     crate::spare_jobs::install(&hash, image.base());
     crate::photo_flash::install(&hash, image.base());
     crate::late_mark::install(&hash, image.base());
+    crate::world_clear::install(&hash, image.base());
     crate::texture_room::install(&hash, image.base());
     crate::reset_pass::install(&hash, image.base());
     crate::first_move::install(&hash, image.base());
@@ -306,6 +307,7 @@ pub fn run(
     crate::world_light::install(&hash, image.base());
     crate::no_rays::install(&hash, image.base());
     crate::glass_under_water::install(&hash, image.base());
+    crate::light_cache::install(&hash, image.base());
     crate::phone_exposure::install(&hash, image.base());
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { crate::title_fixes::install(&hash, image.base()) }.map_err(anyhow::Error::msg)?;
