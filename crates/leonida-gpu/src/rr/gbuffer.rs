@@ -367,6 +367,9 @@ pub(crate) fn was_read(reading: &Targets, layout: u32) {
         tracing::warn!(
             layout = layout as i32,
             upscales,
+            reading = reading.upscale,
+            guides = ?reading.of.slots,
+            let_go = ?LET_GO.each_ref().map(|slot| slot.each_ref().map(|v| v.load(Relaxed))),
             "DLSS Ray Reconstruction: {why}; DLSS Super Resolution for this G-buffer's next upscales"
         );
     }
@@ -394,13 +397,12 @@ fn too_soon(bound_at: u64, next: u64) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
-enum CopyRefusal { Advanced, Host, Dimension, Mips, Layers, Samples, Format, Width, Target }
+enum CopyRefusal { Host, Dimension, Mips, Layers, Samples, Format, Width, Target }
 
 impl CopyRefusal {
     fn bit(self) -> u32 { 1 << self as u32 }
     fn text(self) -> &'static str {
         match self {
-            Self::Advanced => "bound_at differs from next",
             Self::Host => "host is unavailable",
             Self::Dimension => "dimension differs from TEXTURE2D",
             Self::Mips => "mip_levels differs from 1",
@@ -437,14 +439,10 @@ fn say_copy_refusal(
 /// [`too_soon`] of a G-buffer bound ahead of upscale `bound_at` ([`guide_slot`]), where ray reconstruction
 /// is to read it. (Asked where [`keeps_guide_layout`] said no.)
 pub(crate) fn let_go_too_soon(bound_at: u64) -> bool {
-    let next = super::next_upscale();
-    if !too_soon(bound_at, next) {
-        if super::wanted() && crate::dlss::upscaler() == crate::dlss::DLSS {
-            say_copy_refusal(&COPY_REFUSALS_SAID, CopyRefusal::Advanced, 0, 0, None, bound_at, next);
-        }
-        return false;
-    }
-    super::wanted() && crate::dlss::upscaler() == crate::dlss::DLSS && copies_on()
+    too_soon(bound_at, super::next_upscale())
+        && super::wanted()
+        && crate::dlss::upscaler() == crate::dlss::DLSS
+        && copies_on()
 }
 
 /// A guide copied ahead of the barrier that let it go.
@@ -583,8 +581,16 @@ pub(crate) fn guide_slot(resource: usize) -> Option<(usize, u64)> {
     if resource == 0 || !watching() {
         return None;
     }
-    slot_in(&SHOWN, resource)
+    let (slot, at) = slot_in(&SHOWN, resource)?;
+    for (kept, now) in LET_GO[slot].iter().zip([resource as u64, at, super::next_upscale()]) {
+        kept.store(now, Relaxed);
+    }
+    Some((slot, at))
 }
+
+/// The last barrier that let each guide slot go: its title resource, the upscale it was bound ahead of and the
+/// next one then. Said where ray reconstruction loses a guide: one copied only where the last two are the same.
+static LET_GO: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
 
 fn slot_in(shown: &[Shown; SETS], resource: usize) -> Option<(usize, u64)> {
     shown.iter().find_map(|row| {
