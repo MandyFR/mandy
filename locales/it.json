@@ -931,6 +931,8 @@
         "setting.traffic_density.about": "Quante auto circolano e sono parcheggiate. Meno alleggerisce il processore. Online la scelta dell’host vale per tutti.",
         "setting.memory_warning.label": "Avviso di memoria quasi esaurita",
         "setting.memory_warning.about": "Un avviso sullo schermo quando Windows non ha quasi più memoria da dare: il gioco potrebbe chiudersi. Disattivarlo lo nasconde, senza liberare memoria.",
+        "setting.quiet_behind.label": "Muto in secondo piano",
+        "setting.quiet_behind.about": "Il gioco resta muto quando un'altra finestra è davanti. Continua comunque.",
         "setting.perf_alerts.label": "Avvisi sulle prestazioni",
         "setting.perf_alerts.about": "Auto: un avviso sullo schermo quando la memoria della scheda è piena o si preparano molti shader. Sempre: ciò che limita i fotogrammi, di continuo.",
         "status.alerts_put_away": "Nascosti fino al prossimo avvio del gioco.",

@@ -930,6 +930,8 @@
         "setting.traffic_density.about": "Quantos carros circulam e ficam estacionados. Menos alivia o processador. On-line, a escolha do anfitrião vale para todos.",
         "setting.memory_warning.label": "Aviso de pouca memória",
         "setting.memory_warning.about": "Um aviso na tela quando o Windows quase não tem mais memória para dar: o jogo pode fechar. Desligar esconde o aviso, sem liberar memória.",
+        "setting.quiet_behind.label": "Silenciar em segundo plano",
+        "setting.quiet_behind.about": "O jogo fica sem som enquanto outra janela está na frente. Mesmo assim ele continua.",
         "setting.perf_alerts.label": "Avisos de desempenho",
         "setting.perf_alerts.about": "Automático: um aviso na tela quando a memória da placa enche ou muitos shaders estão sendo preparados. Sempre: o que limita seus quadros, o tempo todo.",
         "status.alerts_put_away": "Escondidos até a próxima vez que o jogo abrir.",
