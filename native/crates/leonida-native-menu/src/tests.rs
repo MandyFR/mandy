@@ -331,7 +331,7 @@ fn a_grey_row_takes_nothing() {
 fn a_change_goes_to_this_engine_in_its_words_and_into_the_file_in_mandys() {
     let _one = one();
     let at = Folder::new("words");
-    let (mut menu, heard) = menu(&at, "; mine\n[picture]\nupscaler_mode = quality\n");
+    let (mut menu, heard) = menu(&at, "; mine\n[picture]\nupscaler_mode = performance\n");
     i18n::set_language(Some("en"));
     let option = |key: &str| Item::Opt(Menu::option(key).unwrap());
     let start = |key: &str| Item::Start(STARTS.iter().position(|s| s.key == key).unwrap());
@@ -342,8 +342,8 @@ fn a_change_goes_to_this_engine_in_its_words_and_into_the_file_in_mandys() {
     pick(&mut menu, option("no_vignette"), "On");
     assert_eq!(heard.take(), ["vignette = off", "dark_edges = off", "aim_vignette = off"]);
     // Back at its default is what the usual engine has then, not what this one has by itself.
-    pick(&mut menu, option("upscaler_mode"), "Performance");
-    assert_eq!(heard.take(), ["upscaler_mode = performance"]);
+    pick(&mut menu, option("upscaler_mode"), "Quality");
+    assert_eq!(heard.take(), ["upscaler_mode = quality"]);
     pick(&mut menu, start("dlss_preset"), "M");
     pick(&mut menu, start("ds_speaker"), "Off");
     assert_eq!(heard.take(), ["dlss_preset = m", "pad Number(\"ds_speaker\") = 0"]);
@@ -601,7 +601,7 @@ fn the_mouse_does_what_it_is_on() {
 fn a_page_goes_back_to_its_defaults_and_the_rest_stays() {
     let _one = one();
     let at = Folder::new("page");
-    let (mut menu, heard) = menu(&at, "upscaler_mode = quality\nframe_generation = 2x\ncolor_cine = 0.5\nwater_quality = high\n");
+    let (mut menu, heard) = menu(&at, "upscaler_mode = performance\nframe_generation = 2x\ncolor_cine = 0.5\nwater_quality = high\n");
     menu.act(Act::ResetPage);
     assert!(menu.view(Live::default(), None).buttons.len() == 2 && heard.take().is_empty());
     menu.act(Act::Back);
@@ -609,7 +609,7 @@ fn a_page_goes_back_to_its_defaults_and_the_rest_stays() {
     menu.act(Act::ResetPage);
     menu.act(Act::Confirm);
     let said = heard.take();
-    assert!(said.contains(&"upscaler_mode = performance".to_owned()) && said.contains(&"frame_generation = off".to_owned()), "{said:?}");
+    assert!(said.contains(&"upscaler_mode = quality".to_owned()) && said.contains(&"frame_generation = off".to_owned()), "{said:?}");
     let [settings, ..] = files(&at);
     assert!(settings.contains("color_cine = 0.5") && settings.contains("water_quality = high") && settings.contains("upscaler_mode = default"), "{settings}");
 }

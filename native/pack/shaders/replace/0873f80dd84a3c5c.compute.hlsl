@@ -55,6 +55,7 @@
 //   one writes, among them v15; the lanes that hit at the first site skip this one
 //   and read the first site's v15 after it.
 
+#include "thirds.hlsli"
 #include "view_heap_layout.hlsli"
 
 static uint _1420;
@@ -260,7 +261,7 @@ void comp_main()
             float4 _758 = asfloat(uint4(heap_ByteAddressBuffer(_677).Load<uint>(_745 * 4 + 0), heap_ByteAddressBuffer(_677).Load<uint>((_745 + 1u) * 4 + 0), heap_ByteAddressBuffer(_677).Load<uint>((_745 + 2u) * 4 + 0), heap_ByteAddressBuffer(_677).Load<uint>((_745 + 3u) * 4 + 0)));
             precise float _763 = (-0.0f) - _658;
             float _771 = clamp(((asuint(_763) & 2147483647u) == 0u) ? _763 : max(_763, _763), 0.0f, 1.0f);
-            uint _772 = min(uint((_552 == 0.0f) ? 0.0f : _602), 134217727u);
+            uint _772 = min(whole_thirds((_552 == 0.0f) ? 0.0f : _602), 134217727u);
             float4 _773 = heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_464 >> 2u) * 4 + 0))), NULL_SLOT))[_772].xxxx;
             uint _775 = asuint(_773.x);
             precise float _778 = (-0.0f) - _771;

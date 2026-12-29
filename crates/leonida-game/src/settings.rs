@@ -233,7 +233,7 @@ impl Target {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
-            Target::UpscalerScale => Some("performance"),
+            Target::UpscalerScale => Some("quality"),
             Target::Sharpening => Some("off"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralStrength(Neural::Intensity) => Some("1"),
@@ -868,6 +868,8 @@ pub const ON_A_MAC: &[(&str, OnMac)] = &[
     ("neural_local_tone", OnMac::Nothing),
     ("neural_auto_mask", OnMac::Nothing),
     ("neural_keep_lights", OnMac::Nothing),
+    ("neural_force", OnMac::Nothing),
+    ("fsr_rr", OnMac::Nothing),
     ("frame_generator", OnMac::Only(&["dlss", "fsr", "mvfg"])),
     ("reflex", OnMac::Nothing),
     ("nvapi_cvv", OnMac::Nothing),
@@ -2083,6 +2085,10 @@ mod mac_tests {
             assert_eq!(on_a_mac(key), OnMac::Nothing, "{key}");
             assert!(!on_a_mac(key).has("on"));
         }
+        for s in SETTINGS.iter().filter(|s| s.key.starts_with("neural_")) {
+            assert_eq!(on_a_mac(s.key), OnMac::Nothing, "{}", s.key);
+        }
+        assert_eq!(on_a_mac("fsr_rr"), OnMac::Nothing, "AMD's own cards alone have it");
         assert!(on_a_mac("upscaler").has("dlss"), "MetalFX goes by that name");
         assert!(on_a_mac("dlss_rr").has("on"), "MetalFX takes the grain out of traced light too");
         assert!(!on_a_mac("upscaler").has("xess"));

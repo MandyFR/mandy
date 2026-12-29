@@ -20,7 +20,11 @@ const CONTEXT: usize = 0x4_8000;
 /// Where the tests' buffers lie in the title's space.
 const HIGH: u64 = 0x5_0000_0000;
 const RESULTS: u64 = 0x6_0000_0000;
-const ARENA: u64 = 0x2ff3_0000;
+/// (The title's arena is memory of its own, which Windows gives to nobody else. This is only a number: so it lies below all that a [`Space`] takes for itself,
+/// or with several at a time a test's own tables come to lie over the end of its arena.)
+const ARENA: u64 = 0xef3_0000;
+const ARENA_LEN: u64 = (1 << 20) + (64 << 10);
+const _: () = assert!(ARENA + ARENA_LEN <= super::super::space::LOWEST, "a space may take these addresses for itself");
 /// The root parameters of the made-up signatures: two tables, the constants, root views.
 const TABLE_A: u8 = 0;
 const TABLE_B: u8 = 1;
@@ -281,7 +285,7 @@ impl Desk {
             time_ended: query_ended,
         };
         let space = Arc::new(Space::new(&gpu.device).expect("the space"));
-        let arena = space.arena(ARENA, (1 << 20) + (64 << 10), 1 << 20, 1 << 20).expect("the arena");
+        let arena = space.arena(ARENA, ARENA_LEN, 1 << 20, 1 << 20).expect("the arena");
         for address in [HIGH, RESULTS] {
             space.hold(address, 1 << 16).expect("memory");
         }
@@ -679,6 +683,8 @@ fn a_copy_over_a_texture_waits_for_who_read_it() {
 
 #[test]
 fn a_dispatch_reads_everything_the_engine_bound() {
+    // (It has the frame's list written, and all lists that run meanwhile name what that is written to.)
+    let Some(_alone) = Gpu::alone() else { return };
     if Gpu::seen().is_none() {
         return;
     }
@@ -2552,5 +2558,67 @@ fn an_old_picture_goes_to_sleep_by_itself() {
     assert!(d.r.textures.line().contains("; 1 old pictures with "), "{}", d.r.textures.line());
     assert!(frame.iter().enumerate().all(|(n, t)| d.r.textures.get(0xa000 + n).is_some_and(|its| Arc::ptr_eq(&its, t))), "the frame's own stay");
     d.results(1);
+    d.quiet();
+}
+
+const OWN_CORNERS: &str = "
+    ByteAddressBuffer corners : register(t3, space1);
+    float4 main(uint n : SV_VertexID) : SV_Position { return float4(asfloat(corners.Load2(8 * n)), 0.5, 1); }";
+const ALL_RED: &str = "float4 main() : SV_Target { return float4(1, 0, 0, 1); }";
+
+/// A list a vertex program reads itself, in the title's own memory: the draw reads a copy near the card, of what lies there when the card comes to
+/// the draw.
+#[test]
+fn a_vertex_programs_list_in_the_titles_memory_comes_near_the_card() {
+    let code: Vec<_> = [("vs_6_0", OWN_CORNERS), ("ps_6_0", ALL_RED)].iter().map_while(|(profile, source)| compiled(profile, source)).collect();
+    let Ok([corners, red]) = <[Vec<u8>; 2]>::try_from(code) else { return };
+    let programs = [
+        (0x51, 1, 0, Data { roots: [vec![], vec![ROOT_SRV], vec![]], ..Data::of(VERTEX) }.written(), corners),
+        (0x52, 2, 0, Data::of(PIXEL).written(), red),
+    ];
+    let mut plain = drawing(3, 0x52, false);
+    plain.parts.iter_mut().filter(|p| p.0 == 12).for_each(|p| p.1 = words(&[0]));
+    let Some(mut d) = Desk::new("a list near", &programs, &[plain]) else { return };
+    const FAR: u64 = 0x7_0000_0000;
+    d.r.space.hold(FAR, 1 << 20).expect("memory");
+    crate::system::pieces::open_with(&d.gpu.device).expect("pieces of memory");
+    let piece = crate::system::pieces::new(1 << 20, 0).expect("a piece of memory") as u64;
+    let theirs = piece + 0x210;
+    // SAFETY: the piece is ours and is large enough.
+    let write = |at: [f32; 6]| at.iter().enumerate().for_each(|(i, v)| unsafe { ((theirs as usize + 4 * i) as *mut f32).write_volatile(*v) });
+    d.r.space.show(theirs, 24, Wants::Buffer).expect("shown");
+
+    let (colour, colour_api, _) = d.texture(28, TARGET, 1, false, 0);
+    let (depth, depth_api, _) = d.texture(40, DEPTH, 1, false, 0);
+    let (rows, ..) = d.texture(28, 0, 1, true, FAR);
+    let (onto, deep) = (d.onto(colour, colour_api, false, None), d.onto(depth, depth_api, true, None));
+    d.set(at::TARGETS, onto);
+    d.set(at::TARGET_COUNT, 1u32);
+    d.set(at::DEPTH, deep);
+    d.set(at::VIEWPORT, [0f32, 0.0, 8.0, 8.0, 0.0, 1.0]);
+    d.set(at::SCISSOR, [0i32, 0, 8, 8]);
+    let made = d.m.take(0x40);
+    put(made + 0x1d, 0x80u8);
+    put(made + 0x38, 1usize);
+    let layout = d.m.take(0x90);
+    put(layout + 0x50, [0xffu8; 4]);
+    put(layout + 0x58, [ROOT_SRV, 1]);
+    d.set(at::LAYOUT, layout);
+    d.set(at::PIPELINE, made);
+    d.set(at::TOPOLOGY, 4u8);
+    d.set(Pipe::Graphics.values().2, theirs);
+    // Nothing to be seen while the draw is recorded; a triangle over all of it when the card is there.
+    write([5.0; 6]);
+    // SAFETY: the context is as the engine leaves it before a draw, and this is its thread.
+    unsafe { d.rec.draw(Work::Vertices { count: 3, instances: 1, first: 0 }) };
+    let set = &d.rec.sets[0];
+    let there = d.r.space.va(theirs);
+    let given: Vec<u64> = (0..64).filter(|p| set.valid >> p & 1 != 0).map(|p| set.values[p]).collect();
+    assert!(there != 0 && !given.contains(&there), "read where it is: {there:#x} in {given:#x?}");
+    write([-1.0, 1.0, 3.0, 1.0, -1.0, -3.0]);
+    let (to, from) = (d.end(0, rows, [0; 2], [0; 6], 0), d.end(0, colour, [0; 2], [0; 6], 0));
+    d.copy(to, from);
+    let said = d.memory(FAR, 512);
+    assert_eq!((0..8).flat_map(|y| said[64 * y..64 * y + 8].to_vec()).collect::<Vec<u32>>(), [RED; 64], "{}", d.r.line());
     d.quiet();
 }

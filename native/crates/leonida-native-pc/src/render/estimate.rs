@@ -501,7 +501,8 @@ impl Recorder {
                     };
                     match depth {
                         Some(depth) => {
-                            let parts = [GATHERED[0], GATHERED[1], GATHERED[2], (Part::Reflect, groups, 1)];
+                            // (It reads a point's own surface, and none of those beside it.)
+                            let parts = [GATHERED[0], GATHERED[1], (Part::Reflect, groups, 1)];
                             self.run_passes(list, &image, depth.slot, [wanted.reflections, 0.0], depth.size(), &parts);
                         }
                         None => self.run_passes(list, &image, image.slot, [wanted.reflections, 0.0], size, &[(Part::Bound, groups, 1)]),

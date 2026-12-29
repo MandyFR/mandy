@@ -4547,9 +4547,22 @@ impl State {
             _ => None,
         };
         let views = |place| self.rr_view(place).map(|view| crate::descriptor::host::placed_texture(&view).unwrap_or(view));
-        if ambient::after(list, role, &Ran { views: &views, frame, first }) {
+        let places = (role == Role::Measured).then(|| self.written_on_card(list, ambient::MEASURED)).flatten();
+        if ambient::after(list, role, &Ran { views: &views, frame, first, places }) {
             self.after_foreign(list);
         }
+    }
+
+    /// Where the card wrote what the program just run has in the buffer its compute tables have at `place`, in the copy
+    /// that view's slot shows, which `list` holds: the buffer, the byte there and how many there are. None for no such view.
+    fn written_on_card(&self, list: &HostList, place: (usize, u64)) -> Option<(ID3D12Resource, u64, u64)> {
+        let view = self.rr_view(place).filter(|view| matches!(view, View::Unordered(..) | View::Placed(true, ..)))?;
+        let (copy, address, len) = crate::descriptor::host::buffer_copy(&view)?;
+        let (at, bytes) = (copy.offset_in(address)?, len.min(copy.left(address)));
+        let copy = copy.shared();
+        let buffer = copy.buffer.clone();
+        list.hold(Box::new(copy));
+        Some((buffer, at, bytes))
     }
 
     /// Where the card reads the first `len` bytes of the numbers the title's compute tables have at

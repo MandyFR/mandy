@@ -767,6 +767,34 @@ describe('Reset tab', () => {
   })
 })
 
+describe('Reset all tabs', () => {
+  const button = (name: string) => screen.queryByRole('button', { name })
+
+  test('asks once more, resets every tab, and the undo brings it back', async () => {
+    let file: Record<string, string> = { frame_rate: '60', upscaler: 'dlss' }
+    const saveSettings = async (_: string, changes: Record<string, string>) => {
+      file = Object.fromEntries(Object.entries({ ...file, ...changes }).filter(([, value]) => value !== 'default'))
+      return file
+    }
+    await open({ tab: /^Display/, values: file, commands: { saveSettings } })
+    const user = userEvent.setup()
+    await user.click(button('Reset all tabs')!)
+    expect(stores.settings.values).toMatchObject({ frame_rate: '60' })
+    await user.click(button('Click again to reset everything')!)
+    await waitFor(() => expect(stores.settings.canUndoReset).toBe(true))
+    expect(stores.settings.values).toEqual({})
+    expect(button('Reset all tabs')).not.toBeInTheDocument()
+    await user.click(button('Undo the reset')!)
+    await waitFor(() => expect(stores.settings.values).toEqual({ frame_rate: '60', upscaler: 'dlss' }))
+    expect(button('Undo the reset')).not.toBeInTheDocument()
+  })
+
+  test('is not there while everything is at its default', async () => {
+    await open({ tab: /^Display/ })
+    expect(button('Reset all tabs')).not.toBeInTheDocument()
+  })
+})
+
 describe('names a screen reader can tell apart', () => {
   test('the theme swatches are a group named after the row', async () => {
     await open({ tab: /^Launcher/ })

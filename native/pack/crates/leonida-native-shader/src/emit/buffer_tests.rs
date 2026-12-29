@@ -1997,6 +1997,27 @@ pub(super) mod gpu {
         }
     }
 
+    /// Three times a point's number, reckoned with floats: at the place that is named every one comes out whole, up to a picture of 11 million
+    /// points, and nothing else of the program changes.
+    #[test]
+    fn three_times_a_number_is_exact_where_named() {
+        // v_cvt_f32_u32 v0, v1; v_mul_legacy_f32 v0, 3.0, v0; v_cvt_u32_f32 v0, v0
+        let body = [vop1(0x06, 0, vgpr(1)), 0x07 << 25 | 0xFF, 3f32.to_bits(), vop1(0x07, 0, vgpr(0))];
+        let build = |place| lower::with_exact_thirds(place, || build_valu_cs(&body));
+        let first = 1 << 24;
+        let points = [0, 1, 1000, first / 3 - 1, first / 3, first / 3 + 1, first / 3 + 2, first / 3 + 3, 3840 * 2160 - 2, 3840 * 2160 - 1, 11_184_809, 11_184_810];
+        let cases = points.map(|n| [n, 0, 0, 0]);
+        let named = (0..64).step_by(4).filter(|&at| {
+            let mut right = true;
+            run_cases(&build(Some(at)), &cases, |_, [n, ..], got| right &= got == 3 * n);
+            right
+        });
+        assert_eq!(named.count(), 1, "one place of the program alone");
+        run_cases(&build(None), &cases, |backend, [n, ..], got| {
+            assert_eq!(got, (n as f32 * 3.0) as u32, "{backend}: {n} without the rule");
+        });
+    }
+
     /// The lanes whose `v4` is their `v5`, both words of the mask in one, in `v0`.
     const MASK_AS_A_NUMBER: [u32; 4] = [
         0x7C00_0000 | 0xC2 << 17 | 5 << 9 | (256 + 4), // v_cmp_eq_u32 vcc, v4, v5

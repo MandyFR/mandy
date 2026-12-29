@@ -28,6 +28,7 @@
   import HelpCard from './HelpCard.svelte'
   import Profiles from './Profiles.svelte'
   import LinuxSection from './LinuxSection.svelte'
+  import ResetAll from './ResetAll.svelte'
   import { provideTouch } from './saveContext'
   import SettingRow from './SettingRow.svelte'
   import SettingsNav from './SettingsNav.svelte'
@@ -247,6 +248,7 @@
         {t('settings.reset_tab')}
       </button>
     {/if}
+    <ResetAll changed={Object.values(counts).some((n) => n > 0)} />
     <ControlsHint />
   </div>
 

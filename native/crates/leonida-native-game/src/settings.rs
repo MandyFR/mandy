@@ -788,7 +788,6 @@ pub fn anothers_key(key: &str) -> bool {
 /// test there holds this list to it.
 pub const USUAL_LACKS: &[(&str, &[&str])] = &[
     ("memory_warning", &[]),
-    ("resolution", &["3840x1080"]),
 ];
 
 /// Whether `value` (or `default`) of the usual engine's option `key` does something here.
@@ -825,6 +824,7 @@ pub const SETTINGS: &[Setting] = &[
             c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
             c("3840x1600", size(3840, 1600)),
+            c("3840x1080", size(3840, 1080)),
             c("3456x2160", size(3456, 2160)),
             c("3440x1440", size(3440, 1440)),
             c("3024x1890", size(3024, 1890)),
@@ -1916,7 +1916,7 @@ mod tests {
             assert_eq!(output_choice(&c.text.to_uppercase()), Some((w, h)));
             // Only offer unlisted sizes covered by the hosted patches.
             if !title_lists(w, h) {
-                assert!(w * 10 == h * 16 || [(2560, 1080), (3440, 1440), (3840, 1600), (5120, 1440), (5120, 2160)].contains(&(w, h)), "{w}x{h}");
+                assert!(w * 10 == h * 16 || [(2560, 1080), (3440, 1440), (3840, 1080), (3840, 1600), (5120, 1440), (5120, 2160)].contains(&(w, h)), "{w}x{h}");
                 assert!((640..=7680).contains(&w) && (360..=4320).contains(&h));
             }
         }
@@ -1926,6 +1926,7 @@ mod tests {
         assert_eq!(ui_plane(5120, 2160), (5171, 2182));
         assert_eq!(ui_plane(3840, 1600), (5184, 2160));
         assert_eq!(ui_plane(2560, 1080), (5120, 2160));
+        assert_eq!(ui_plane(3840, 1080), (7680, 2160));
         assert_eq!(ui_plane(1920, 1080), (3840, 2160));
         assert_eq!(output_choice(" 2560x1600 "), Some((2560, 1600)));
         assert!(!title_lists(2560, 1600));

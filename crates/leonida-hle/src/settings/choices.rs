@@ -385,7 +385,7 @@ mod tests {
         let c = of_option(&opt("upscaler"));
         assert_eq!(c.shown(), "DLSS");
         let c = of_option(&opt("upscaler_mode"));
-        assert_eq!(c.shown(), t("menu.choice.performance"));
+        assert_eq!(c.shown(), t("menu.choice.quality"));
         // Taking the default's own value leaves the option at its default.
         assert_eq!(c.list[c.at].raw, 0);
         // A title's value nobody read yet is not made up.

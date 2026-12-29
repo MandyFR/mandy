@@ -528,7 +528,7 @@ mod tests {
         assert_eq!(native("ultimate_edition").as_deref(), Some(&["off", "on"][..]));
         assert_eq!(native("memory_warning"), None);
         assert_eq!(native("dlss_rr").as_deref(), Some(&["off", "on"][..]), "under another name there");
-        assert!(native("resolution").is_some_and(|sizes| sizes.contains(&"5120x2160") && !sizes.contains(&"3840x1080")));
+        assert!(native("resolution").is_some_and(|sizes| sizes.contains(&"5120x2160") && sizes.contains(&"3840x1080")));
         for key in ["upscaler", "frame_generator", NEURAL_RENDERING, "color_cine", "frame_pacer"] {
             let all: Vec<_> = SETTINGS.iter().find(|def| def.key == key).unwrap().choices.iter().map(|choice| choice.text).collect();
             assert_eq!(native(key), Some(all), "{key}");
@@ -551,7 +551,7 @@ mod tests {
         assert_eq!(of(&mac, "upscaler").unwrap(), ["off", "dlss"]);
         assert_eq!(of(&mac, "frame_generator").unwrap(), ["dlss", "fsr", "mvfg"]);
         assert_eq!(of(&mac, "dlss_rr"), of(&pc, "dlss_rr"));
-        assert!(!of(&mac, "resolution").unwrap().contains(&"3840x1080"), "not of the native engine's");
+        assert!(of(&mac, "resolution").unwrap().contains(&"3840x1080"), "the native engine has it since 2.2.5");
         assert!(mac.iter().all(|def| def.native.as_ref() == Some(&def.choices)), "nothing is there that does nothing");
         assert_eq!(parse("upscaler = fsr\nreflex = boost\n").len(), 2);
     }

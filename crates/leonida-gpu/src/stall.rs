@@ -21,7 +21,7 @@
 //! ([`Unanswered`]): after two Windows resets it, and there may be nobody left
 //! to say it.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
 pub(crate) mod feed;
 mod freeze;
@@ -108,6 +108,8 @@ struct Slot {
     arg: AtomicU64,
     /// Milliseconds since the process's clock began, as [`COARSE`] had it.
     since: AtomicU64,
+    /// How many times the three were written, twice each ([`Slot::set`]).
+    written: AtomicU32,
     /// Notes made ([`doing`]) and locks taken ([`took`]) by the thread
     /// (diagnostics; only the thread itself counts, with a plain store).
     #[cfg(feature = "diagnostics")]
@@ -121,6 +123,7 @@ impl Slot {
             what: AtomicU32::new(0),
             arg: AtomicU64::new(0),
             since: AtomicU64::new(0),
+            written: AtomicU32::new(0),
             #[cfg(feature = "diagnostics")]
             counts: [const { AtomicU64::new(0) }; 2],
         }
@@ -148,6 +151,29 @@ static TAKEN: AtomicU32 = AtomicU32::new(0);
 thread_local! {
     /// This thread's slot (`u32::MAX`: none yet; `SLOTS`: none left).
     static MINE: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+}
+
+impl Slot {
+    /// What the thread does and since when, of one note. `None`: the thread notes anew right now, so nothing stands. (By the count of what was
+    /// written: a whole call can begin and end between two looks, and leave the time that stood there before it. It then had the time of a slot
+    /// nobody noted in yet, a call that has stood since the process began.)
+    fn note(&self) -> Option<(u32, u64)> {
+        let written = self.written.load(Acquire);
+        let note = (self.what.load(Relaxed), self.since.load(Relaxed));
+        std::sync::atomic::fence(Acquire);
+        (written % 2 == 0 && self.written.load(Relaxed) == written).then_some(note)
+    }
+
+    /// Notes all three, by the slot's own thread alone: the count is odd while it does.
+    fn set(&self, what: u32, arg: u64, since: u64) {
+        let written = self.written.load(Relaxed);
+        self.written.store(written.wrapping_add(1), Relaxed);
+        std::sync::atomic::fence(Release);
+        self.since.store(since, Relaxed);
+        self.arg.store(arg, Relaxed);
+        self.what.store(what, Release);
+        self.written.store(written.wrapping_add(2), Release);
+    }
 }
 
 fn now_ms() -> u64 {
@@ -219,9 +245,7 @@ impl Drop for Noted {
 /// This thread's slot has again what it had `before`.
 fn put_back(before: Option<(u32, u64, u64)>) {
     if let (Some((what, arg, since)), Some(s)) = (before, slot()) {
-        s.what.store(what, Relaxed);
-        s.arg.store(arg, Relaxed);
-        s.since.store(since, Relaxed);
+        s.set(what, arg, since);
     }
 }
 
@@ -242,9 +266,7 @@ impl Drop for InDriver {
 pub(crate) fn in_driver() -> InDriver {
     let Some(s) = slot() else { return InDriver(None) };
     let before = (s.what.load(Relaxed), s.arg.load(Relaxed), s.since.load(Relaxed));
-    s.arg.store(0, Relaxed);
-    s.since.store(coarse(), Relaxed);
-    s.what.store(Doing::DriverCall as u32, Relaxed);
+    s.set(Doing::DriverCall as u32, 0, coarse());
     InDriver(Some(before))
 }
 
@@ -260,9 +282,7 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     #[cfg(feature = "diagnostics")]
     s.counts[0].store(s.counts[0].load(Relaxed) + 1, Relaxed);
     let before = (s.what.load(Relaxed), s.arg.load(Relaxed), s.since.load(Relaxed));
-    s.arg.store(arg, Relaxed);
-    s.since.store(coarse(), Relaxed);
-    s.what.store(what as u32, Relaxed);
+    s.set(what as u32, arg, coarse());
     Noted { before: Some(before), zone, work }
 }
 
@@ -345,8 +365,8 @@ fn longest_in(slots: &[Slot], now: u64, what: &[Doing]) -> Option<u64> {
 
 /// The same in ms, whatever it is; `None` where nothing of `what` is under way.
 fn longest_ms(slots: &[Slot], now: u64, what: &[Doing]) -> Option<u64> {
-    let stand = slots.iter().filter(|s| what.iter().any(|&w| s.what.load(Relaxed) == w as u32));
-    stand.map(|s| now.saturating_sub(s.since.load(Relaxed))).max()
+    let stand = slots.iter().filter_map(Slot::note).filter(|note| what.iter().any(|&w| note.0 == w as u32));
+    stand.map(|(_, since)| now.saturating_sub(since)).max()
 }
 
 /// A wait for the card this long is said with what the card was given ([`crate::host::removal::say_standing`]): before the

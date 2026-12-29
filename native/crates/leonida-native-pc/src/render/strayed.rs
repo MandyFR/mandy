@@ -13,7 +13,7 @@ use std::time::Duration;
 use windows::Win32::Foundation::LUID;
 use windows_sys::Win32::System::Performance::*;
 
-use super::card;
+use super::{card, limit};
 
 /// How often the counters are read.
 const EVERY: Duration = Duration::from_secs(3);
@@ -62,9 +62,18 @@ pub(crate) fn others_hold() -> Option<u64> {
 }
 
 fn watch(luid: LUID) {
-    let (mut counter, mut usual) = (None, None);
+    let (mut counter, mut usual, mut all) = (None, None, None);
     loop {
         std::thread::sleep(EVERY);
+        // (A limit is of the whole card: what others hold of it is not ours.)
+        if limit::is_set() {
+            if all.is_none() {
+                all = Counter::of_all(luid);
+            }
+            if let Some((all, [own, ..])) = all.as_ref().and_then(Counter::read).zip(card::memory()) {
+                limit::others_hold(all.saturating_sub(own));
+            }
+        }
         // (By now there is a card.)
         if card::shares_memory() {
             tracing::info!("PC renderer: the card shares the PC's memory: nothing counts as moved out of it");

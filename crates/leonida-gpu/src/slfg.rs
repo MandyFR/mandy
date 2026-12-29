@@ -987,7 +987,7 @@ fn index(frame: u64) -> u32 {
 
 /// `LEONIDA_SL_MARKERS_OPTIMIZE=0`: Reflex through Streamline does not use
 /// the markers to optimise (as before 2.0.6), for measuring what it costs.
-fn markers_optimize() -> bool {
+pub(crate) fn markers_optimize() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = !std::env::var("LEONIDA_SL_MARKERS_OPTIMIZE").is_ok_and(|v| v.trim() == "0");
@@ -1031,6 +1031,7 @@ fn keep_cap(hwnd: windows::Win32::Foundation::HWND, multiplier: u32) {
     }
     let mode = REFLEX_MODE.load(Relaxed);
     let code = if mode == u32::MAX { -1 } else { reflex_options(mode, us) };
+    crate::reflex::given_by_streamline();
     tracing::info!(
         multiplier,
         refresh_hz = refresh.map(|r| r / 1000),

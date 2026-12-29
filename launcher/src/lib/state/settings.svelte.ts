@@ -37,6 +37,12 @@ interface Change {
   ownSettings: Config['ownSettings']
 }
 
+/** What every option was before a reset of all of them: "Undo the reset" puts it back. */
+interface Reset {
+  before: { values: Values; launch: LaunchOptions }
+  ps5ProReplaced: Config['ps5ProReplaced']
+}
+
 /** Title settings changed within this time are written together. */
 export const SETTING_WRITE_DELAY_MS = 300
 
@@ -107,6 +113,8 @@ export class SettingsStore {
   #mfgAgreed = false
   /** The last change made of several settings together (a profile, the memory card's advice). */
   #change = $state<Change | null>(null)
+  /** The last reset of every option (`resetAll`). */
+  #reset = $state<Reset | null>(null)
 
   /** `onGameNear`: the game was in another folder than the one chosen, and that one was taken. */
   constructor(deps: { commands: SettingsCommands; onGameNear?: (folder: string) => void }, boot: Bootstrap) {
@@ -435,6 +443,7 @@ export class SettingsStore {
       this.#loaded = {}
       // "Undo" is about the settings of the folder before.
       this.#change = null
+      this.#reset = null
       await this.loadValues()
     }
     if (near !== null) this.#onGameNear?.(near)
@@ -584,17 +593,63 @@ export class SettingsStore {
 
   /** Puts a tab's settings and launch options back to their defaults. Paths, language and theme stay. */
   async resetTab(tab: SettingsTabId): Promise<void> {
+    await this.#resetTabs([tab])
+  }
+
+  /** Puts the settings and launch options of every tab back to their defaults, and keeps what they were. */
+  async resetAll(): Promise<void> {
+    const kept: Reset = {
+      before: { values: this.values, launch: $state.snapshot(this.#config.launch) },
+      ps5ProReplaced: $state.snapshot(this.#config.ps5ProReplaced),
+    }
+    this.#change = null
+    // (What PS5 Pro replaced goes to its default with the rest, not back to what it was.)
+    this.#config.ps5ProReplaced = null
+    await this.#resetTabs(Object.keys(SETTINGS_LAYOUT) as SettingsTabId[])
+    this.#reset = kept
+  }
+
+  /** There is a reset of every option to undo. */
+  get canUndoReset(): boolean {
+    return this.#reset !== null
+  }
+
+  /** Puts back what `resetAll` replaced, save what was changed since. */
+  async undoReset(): Promise<void> {
+    const reset = this.#reset
+    if (!reset) return
+    this.#reset = null
+    const { launch, values } = reset.before
+    const now = this.values
+    const changes: Values = {}
+    for (const [key, value] of Object.entries(values)) {
+      if (!(key in now)) changes[key] = value
+    }
+    for (const key of Object.keys(launch) as (keyof LaunchOptions)[]) {
+      if (this.#config.launch[key] !== this.#defaultLaunch[key]) continue
+      Object.assign(this.#config.launch, { [key]: launch[key] })
+    }
+    // (Of a console or a PS5 Pro picture chosen since, what goes with it stands already.)
+    if (!this.#config.ps5ProReplaced && this.#config.launch.console === launch.console) {
+      this.#config.ps5ProReplaced = reset.ps5ProReplaced
+    }
+    void this.#saveConfig()
+    if (Object.keys(changes).length > 0) this.#pending = { ...this.#pending, ...changes }
+    await this.flush()
+  }
+
+  async #resetTabs(tabs: readonly SettingsTabId[]): Promise<void> {
     const values = this.values
     const settingKeys: string[] = []
     const launchKeys: (keyof LaunchOptions)[] = []
-    for (const { rows } of SETTINGS_LAYOUT[tab]) {
+    for (const { rows } of tabs.flatMap((tab) => SETTINGS_LAYOUT[tab])) {
       for (const { source } of rows) {
         if (source.kind === 'setting') settingKeys.push(source.key)
         else if (source.kind === 'f1') settingKeys.push(MENU_PREFIX + source.key)
         else if (source.kind === 'launch') launchKeys.push(source.key)
       }
     }
-    if (tab === 'advanced') {
+    if (tabs.includes('advanced')) {
       for (const definition of unplacedDefinitions(this.definitions)) {
         if (!definition.launchOnly) settingKeys.push(definition.key)
       }

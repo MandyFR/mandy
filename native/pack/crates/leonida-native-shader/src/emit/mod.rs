@@ -122,6 +122,7 @@ mod postfx;
 mod rect;
 mod sampler;
 mod shader;
+mod thirds;
 mod threading;
 pub mod validator;
 mod wave;
@@ -132,6 +133,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use postfx::{Strips, postfx_asked, postfx_key, postfx_strip_flags, postfx_strips_for, with_postfx_strips};
 pub use sampler::StaticSampler;
+pub use thirds::has_thirds;
 pub use lower::{with_agreed_branches, with_first_bits_of_nothing, with_idle_lds_reads, with_own_turns, with_rooted, with_tables, with_typed_counts, with_unknown_rows,
     host_amd, host_float_bits, host_mac, host_nvidia, host_ray_queries, host_uses_wave32, set_host_amd, set_host_mac, set_host_max_wave,
     host_sparing_barycentrics, set_host_nvidia, set_host_ray_queries, set_host_sparing_barycentrics,
@@ -1025,15 +1027,20 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     // The PostFX effects F1 leaves out, as this thread is asked ([`with_postfx_strips`]).
     postfx::apply(&mut native);
     let p = crate::spill::build(&native)?;
+    lower::with_exact_thirds(thirds::place(&c), || translated(&c, &native, &p))
+}
+
+/// The program of `c`, built as `p`.
+fn translated(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.
-    if let Some(q) = sites::substituted(&c, &native, &p) {
-        match translate_built(&c, &native, &q) {
+    if let Some(q) = sites::substituted(c, native, p) {
+        match translate_built(c, native, &q) {
             Ok(shader) => return Ok(shader),
-            Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
+            Err(e) => sites::note(by_hash::hash(c), &format!("translated with its walks: {e}")),
         }
     }
-    translate_built(&c, &native, &p)
+    translate_built(c, native, p)
 }
 
 /// [`translate`] of a pixel program's container, as the variant that takes the
@@ -1366,6 +1373,15 @@ fn emit_forms(
         if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
             return local.map(|(shader, _)| shader);
         }
+    }
+    // A program named in [`by_hash`]: as the console runs it, two console lanes to a host thread ([`lane_pairs`]), though its first form may be a
+    // 32-lane program.
+    if by_hash::rule(c) == Some(by_hash::Rule::LanePairsFirst) && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() {
+        let paired = lane_pairs(c, native, p);
+        if matches!(&paired, Ok((_, wave)) if *wave != Some(64)) {
+            return paired.map(|(shader, _)| shader);
+        }
+        lower::take_live_quads();
     }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that

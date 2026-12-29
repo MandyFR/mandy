@@ -247,6 +247,12 @@ pub(super) enum Rule {
     /// dword the host waves count themselves with. The entry's comment names the wave-wide
     /// values and why each half-wave's own would be wrong.
     LanePairs,
+    /// [`Rule::LanePairs`], also where the program's first form is a 32-lane one (`LanePairs` is
+    /// tried only where that form still needs 64 lanes or is refused). For a program that reads the
+    /// first lane of a value where not every lane runs: the first form gives each half its own
+    /// first lane there (`v_readfirstlane_b32` in `lower`), which is the console's only where both
+    /// halves hold the same.
+    LanePairsFirst,
     /// A console wave64 compute program whose thread group is one console wave, on a host of
     /// 32-lane waves: before any approximate form, the program as the console runs it. The
     /// per-lane branches around its wave-wide values are taken by the whole console wave
@@ -792,6 +798,7 @@ fn rules_digest_with_scoped(
             Rule::ConsoleBranches => 2,
             Rule::WaveWideMade => 3,
             Rule::LocalWaves => 4,
+            Rule::LanePairsFirst => 5,
         });
         any = true;
     }
@@ -885,7 +892,7 @@ fn rules_digest_with_scoped(
         crate::gfx10::scan_features(&p.patched_code())
     });
     // (paired by name, or for its counters: `emit`'s `counts_in_order`)
-    let named = rule_of(h) == Some(Rule::LanePairs)
+    let named = matches!(rule_of(h), Some(Rule::LanePairs | Rule::LanePairsFirst))
         && program.is_none_or(|p| p.stage == crate::native::HwStage::Cs && p.wave64);
     if host_wave32 && (named || features.group_counters && program.is_some_and(super::one_console_wave)) {
         push_tag!(14);
@@ -1483,7 +1490,7 @@ mod tiled_shadow_tests {
 
 #[cfg(test)]
 mod cables_tests {
-    use super::{CABLES, CODE};
+    use super::{CABLES, CODE, Code};
 
     /// The word the title has there: the same instruction, but for the one register.
     const TITLES: [u32; 2] = [0x7C28_0F04; 2];
@@ -1503,6 +1510,43 @@ mod cables_tests {
         for rule in CABLES {
             assert!(rule.every_host && rule.to == rule.from + 4 && rule.to <= rule.len);
             assert!(!CODE.iter().any(|r| (r.len, r.fnv) == (rule.len, rule.fnv)), "another rule's program");
+        }
+    }
+
+    /// The culling of the far trees, six builds: the halves of a group meet before its first lane takes
+    /// the group off the batch's count, and again before that count is read, on hosts of 32-lane
+    /// waves only.
+    #[test]
+    fn slod_batches_wait_for_both_halves_of_a_group() {
+        const BARRIER: u32 = 0xbf8a_0000;
+        // The length and the key of the code, the patch before the branch, the wait after the count.
+        const PROGRAMS: [(usize, u64, usize, usize); 6] = [
+            (21376, 0x0d55_91d8_3a5a_8bcb, 0x4ee8, 0x4f30),
+            (11136, 0x0454_e1ad_b35e_9aac, 0x26c8, 0x2710),
+            (8832, 0x3038_4946_b5c4_c819, 0x1e74, 0x1eb0),
+            (8832, 0x9b23_a084_7bc3_2624, 0x1e74, 0x1eb0),
+            (19584, 0x3f88_2082_9385_7e16, 0x4808, 0x4850),
+            (19584, 0xf37f_3f88_02d6_64ce, 0x4800, 0x4848),
+        ];
+        for (len, fnv, before, after) in PROGRAMS {
+            let rules: Vec<&Code> = CODE.iter().filter(|r| r.len == len && r.fnv == fnv).collect();
+            let [count, read] = rules[..] else {
+                panic!("{fnv:#018x}: {} rules", rules.len());
+            };
+            assert_eq!((count.from, read.from, read.to), (before, after, after + 4), "{fnv:#018x}");
+            // The code moves by the room of a dropped wait: it fills its stretch exactly.
+            assert_eq!(count.to, before + 4 * count.words.len(), "{fnv:#018x}");
+            assert!(count.to <= read.from && read.to <= len, "{fnv:#018x}");
+            // Every lane waits: the barrier stands before exec is cut down to the first lane.
+            assert_eq!(count.words[0], BARRIER, "{fnv:#018x}");
+            assert_eq!(count.words[1] & 0xff80_ff00, 0xbe80_2400, "{fnv:#018x}: s_and_saveexec_b64");
+            assert_eq!(read.words, [BARRIER], "{fnv:#018x}");
+            // The other lanes' branch still passes the count, and not the second wait.
+            assert_eq!(count.words[2] >> 16, 0xbf88, "{fnv:#018x}: s_cbranch_execz");
+            let target = before + 12 + 4 * (count.words[2] & 0xffff) as usize;
+            assert!((count.to..=read.from).contains(&target), "{fnv:#018x}: to {target:#x}");
+            // A host with the console's waves keeps the title's code.
+            assert!(!count.every_host && !read.every_host, "{fnv:#018x}");
         }
     }
 }

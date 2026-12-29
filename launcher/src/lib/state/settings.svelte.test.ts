@@ -955,6 +955,68 @@ describe('resetTab', () => {
   })
 })
 
+describe('resetAll', () => {
+  const start = async () => {
+    const { store, commands } = setup(
+      {},
+      {},
+      { frame_rate: '60', upscaler: 'dlss', texture_quality: 'high', 'menu_style.skip_intro': '1' },
+    )
+    await store.loadValues()
+    store.setLaunch('console', 'series-x')
+    store.setLanguage('fr')
+    await store.flush()
+    commands.saveConfig.mockClear()
+    commands.saveSettings.mockClear()
+    return { store, commands }
+  }
+
+  test('puts every tab back to its defaults in one save of each; paths and language stay', async () => {
+    const { store, commands } = await start()
+    expect(store.canUndoReset).toBe(false)
+    await store.resetAll()
+    expect(store.values).toEqual({})
+    expect(store.config.launch).toEqual(store.defaultLaunch)
+    expect(commands.saveConfig).toHaveBeenCalledTimes(1)
+    expect(commands.saveSettings).toHaveBeenCalledTimes(1)
+    expect(store.config.language).toBe('fr')
+    expect(store.config.paths.gameDir).toBe('C:/game')
+    expect(store.canUndoReset).toBe(true)
+  })
+
+  test('its undo brings everything back, once', async () => {
+    const { store } = await start()
+    const [values, launch] = [store.values, { ...store.config.launch }]
+    await store.resetAll()
+    await store.undoReset()
+    expect(store.values).toEqual(values)
+    expect(store.config.launch).toEqual(launch)
+    expect(store.canUndoReset).toBe(false)
+  })
+
+  test('its undo leaves what was changed since', async () => {
+    const { store } = await start()
+    await store.resetAll()
+    store.setValue('frame_rate', '30')
+    await store.undoReset()
+    expect(store.values).toMatchObject({ frame_rate: '30', upscaler: 'dlss', texture_quality: 'high' })
+    expect(store.config.launch.console).toBe('series-x')
+  })
+
+  test('PS5 Pro goes with all it set, and the undo brings it back whole', async () => {
+    const { store } = await start()
+    store.setGraphicsPreset('ps5-pro')
+    await store.flush()
+    const [values, replaced] = [store.values, store.config.ps5ProReplaced]
+    await store.resetAll()
+    expect(store.values).toEqual({})
+    expect(store.config.ps5ProReplaced).toBeNull()
+    await store.undoReset()
+    expect(store.values).toEqual(values)
+    expect(store.config.ps5ProReplaced).toEqual(replaced)
+  })
+})
+
 describe('applyMfgDefault', () => {
   const hardware = (gpu: string) => ({ gpu, vramBytes: null, logicalCores: 8, os: 'Windows' })
 

@@ -273,6 +273,12 @@ fn api() -> Option<&'static Api> {
     let wanted = wanted_now();
     if GIVEN.load(Relaxed) != wanted {
         give(wanted);
+    } else if ACTIVE.load(Relaxed) && WITHIN_GIVEN.load(Relaxed) != within() {
+        // (By turns: `crate::turns`.)
+        let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(api) = active_api().filter(|api| !api.marks_only) {
+            tell(api, told(wanted, crate::reflex_cpu::skips_sleep(), LIFTED.load(Relaxed)));
+        }
     }
     active_api()
 }
@@ -302,10 +308,79 @@ const fn told(mode: u8, paused: bool, lifted: bool) -> (bool, bool) {
     (on && !paused, on && (lifted || (!paused && mode == Mode::Boost as u8)))
 }
 
+/// Whether the driver's sleep weighs what overlaps within a frame too, and not only from one frame to the next (`LEONIDA_REFLEX_WITHIN`, on;
+/// `0`: as before). The title sends a frame in some ten submissions while it still records it. A sleep that knows the frames alone lets the tick
+/// begin so late that the card runs dry between two of them. (Origin: native/NOTICE.md.)
+static WITHIN: crate::turns::Switch = crate::turns::Switch::on_by_default("LEONIDA_REFLEX_WITHIN");
+/// The driver refused a mode for it.
+static WITHIN_REFUSED: AtomicBool = AtomicBool::new(false);
+/// As the driver has it.
+static WITHIN_GIVEN: AtomicBool = AtomicBool::new(false);
+
+fn within() -> bool {
+    WITHIN.on() && !WITHIN_REFUSED.load(Relaxed)
+}
+
+/// `NvAPI_D3D_SetSleepMode`.
+type SetSleepMode = unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32;
+
+/// Streamline has given the driver its mode anew: [`WITHIN`] goes with it at the next frame.
+pub(crate) fn given_by_streamline() {
+    WITHIN_GIVEN.store(false, Relaxed);
+}
+
+/// The mode for the driver, and again without [`WITHIN`] if it refuses it with that.
+fn set_mode(set: SetSleepMode, device: usize, mode: &mut SleepMode) -> i32 {
+    mode.use_min_queue_time = u8::from(mode.low_latency != 0 && within());
+    WITHIN_GIVEN.store(within(), Relaxed);
+    // SAFETY: the host device and a structure of the version it names. The
+    // mode is the device's: a swap chain made later takes it.
+    let status = unsafe { set(device as *mut c_void, mode) };
+    if status == 0 || mode.use_min_queue_time == 0 {
+        return status;
+    }
+    mode.use_min_queue_time = 0;
+    // SAFETY: as above.
+    let without = unsafe { set(device as *mut c_void, mode) };
+    if without == 0 {
+        WITHIN_REFUSED.store(true, Relaxed);
+        tracing::info!(status, "Reflex: the driver weighs the frames alone; it refuses the mode with what overlaps within one");
+    }
+    without
+}
+
+/// Streamline has no word for [`WITHIN`]: the mode it just gave the driver is given once more, with it. If the driver refuses, Streamline's stays.
+fn within_behind_streamline(boost: bool, interval_us: u32) {
+    if !within() {
+        WITHIN_GIVEN.store(false, Relaxed);
+        return;
+    }
+    static NVAPI: OnceLock<Result<Api, String>> = OnceLock::new();
+    let Ok(api) = NVAPI.get_or_init(nvapi) else { return };
+    let mut mode = SleepMode {
+        version: version::<SleepMode>(),
+        low_latency: 1,
+        boost: u8::from(boost),
+        minimum_interval_us: interval_us,
+        use_markers: u8::from(crate::slfg::markers_optimize()),
+        use_min_queue_time: 0,
+        reserved: [0; 30],
+    };
+    let status = set_mode(api.set_sleep_mode, api.device, &mut mode);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Relaxed) < 4 {
+        tracing::info!(status, within = mode.use_min_queue_time, "Reflex: Streamline's mode is given again, weighing what overlaps within a frame (LEONIDA_REFLEX_WITHIN)");
+    }
+}
+
 /// Tells the driver, through Streamline or NVAPI: 0 when it took it.
 fn tell(api: &Api, (low_latency, boost): (bool, bool)) -> i32 {
     if api.streamline {
-        return crate::slfg::reflex_set(if low_latency { 1 + u32::from(boost) } else { 0 });
+        let status = crate::slfg::reflex_set(if low_latency { 1 + u32::from(boost) } else { 0 });
+        if status == 0 && low_latency {
+            within_behind_streamline(boost, crate::slfg::frame_limit_us());
+        }
+        return status;
     }
     let mut mode = SleepMode {
         version: version::<SleepMode>(),
@@ -316,9 +391,7 @@ fn tell(api: &Api, (low_latency, boost): (bool, bool)) -> i32 {
         use_min_queue_time: 0,
         reserved: [0; 30],
     };
-    // SAFETY: the host device and a structure of the version it names. The
-    // mode is the device's: a swap chain made later takes it.
-    unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
+    set_mode(api.set_sleep_mode, api.device, &mut mode)
 }
 
 /// The shortest frame the driver's sleep is to allow, 0 for no limit
@@ -506,8 +579,6 @@ fn cpu_bound_frame(api: &Api, frame: u64, present_us: u64) {
 }
 
 fn load() -> Result<Api, String> {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-    let host = crate::host::host().ok_or("no host device")?;
     if crate::slfg::reflex_ready() {
         tracing::info!("Reflex: through Streamline (its frame generation needs Streamline's Reflex and PCL markers)");
         return Ok(Api {
@@ -520,6 +591,13 @@ fn load() -> Result<Api, String> {
             latency: None,
         });
     }
+    nvapi()
+}
+
+/// The driver's own functions, whether or not Streamline has them too.
+fn nvapi() -> Result<Api, String> {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    let host = crate::host::host().ok_or("no host device")?;
     let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
     // SAFETY: a terminated name.
     let module = unsafe { LoadLibraryW(name.as_ptr()) };
@@ -1380,6 +1458,29 @@ mod tests {
             assert_eq!(tell(&api, (low_latency, boost)), 0);
         }
         assert_eq!(*SEEN.lock().unwrap(), [(1, 0), (1, 1), (0, 1), (0, 0)]);
+    }
+
+    #[test]
+    fn a_mode_the_driver_refuses_for_what_overlaps_within_a_frame_is_given_without_it() {
+        static SEEN: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+        unsafe extern "C" fn takes_neither(_: *mut std::ffi::c_void, mode: *mut SleepMode) -> i32 {
+            // SAFETY: the structure below.
+            SEEN.lock().unwrap().push(unsafe { &*mode }.use_min_queue_time);
+            -5
+        }
+        assert_eq!(std::mem::offset_of!(SleepMode, use_min_queue_time), 13);
+        let mode = |low_latency| SleepMode {
+            version: super::version::<SleepMode>(),
+            low_latency,
+            boost: 0,
+            minimum_interval_us: 0,
+            use_markers: 1,
+            use_min_queue_time: 0,
+            reserved: [0; 30],
+        };
+        assert_eq!([1, 0].map(|on| super::set_mode(takes_neither, 0, &mut mode(on))), [-5, -5]);
+        assert_eq!(*SEEN.lock().unwrap(), [1, 0, 0]);
+        assert!(!super::WITHIN_REFUSED.load(std::sync::atomic::Ordering::Relaxed), "refused either way: that says nothing of it");
     }
 
     /// Two frames on their way at once, as the title's threads have them: each

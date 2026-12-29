@@ -155,7 +155,7 @@ pub(crate) const SHORT: u64 = 0x7fff_0000;
 /// `MEM_TOP_DOWN`: from the highest free addresses on (low ones are what the title gets for its own 32-bit requests).
 const MEM_TOP_DOWN: u32 = 0x10_0000;
 /// We leave alone what lies below this.
-const LOWEST: u64 = 256 << 20;
+pub(super) const LOWEST: u64 = 256 << 20;
 /// How much of them we ask for, the first that is to be had.
 const SECOND: [u64; 5] = [1 << 30, 768 << 20, 512 << 20, 256 << 20, 128 << 20];
 /// So many granules of them, or an eighth where there are few, are never second addresses: memory of ours lies there that is taken late
@@ -281,6 +281,8 @@ struct Backing {
     beside: BTreeSet<(u32, u32)>,
     /// Where each granule's memory lies.
     places: HashMap<u64, (u32, u32)>,
+    /// The buffers that processor and card both use ([`Wants::Buffer`]), by address: their bytes, and how many of them begin there.
+    both: BTreeMap<u64, (u64, u32)>,
     /// How many hold each granule that somebody holds.
     held: HashMap<u64, u32>,
     /// How many need the title's own memory in each granule that somebody needs it in ([`Wants`]).
@@ -762,6 +764,7 @@ impl Space {
                 places: HashMap::new(),
                 held: HashMap::new(),
                 meant: HashMap::new(),
+                both: BTreeMap::new(),
                 leaving: VecDeque::new(),
                 left: HashMap::new(),
                 copied: BTreeSet::new(),
@@ -1327,6 +1330,10 @@ impl Space {
             self.counts.not_shown.fetch_add(1, Relaxed);
             return Err(why);
         }
+        if wants == Wants::Buffer {
+            let (bytes, count) = b.both.entry(address).or_default();
+            (*bytes, *count) = ((*bytes).max(len), *count + 1);
+        }
         if wants != Wants::Perhaps {
             for (g, _) in Self::touched(address, len) {
                 let meant = b.meant.entry(g).or_default();
@@ -1353,6 +1360,12 @@ impl Space {
     /// The buffer is gone that both used ([`Wants::Buffer`]).
     pub(crate) fn no_longer(&self, address: u64, len: u64) {
         let mut b = self.lock();
+        if let Some((_, count)) = b.both.get_mut(&address) {
+            *count -= 1;
+            if *count == 0 {
+                b.both.remove(&address);
+            }
+        }
         for (g, _) in Self::touched(address, len) {
             let Some(meant) = b.meant.get_mut(&g) else { continue };
             meant.buffers = meant.buffers.saturating_sub(1);
@@ -1378,8 +1391,14 @@ impl Space {
         self.counts.by_address.load(Relaxed)
     }
 
+    /// How many bytes from an address on lie in a buffer that processor and card both use ([`Wants::Buffer`]). `None`: in no such buffer.
+    pub(crate) fn left_of_buffer(&self, address: u64) -> Option<u64> {
+        let b = self.lock();
+        let (&from, (len, _)) = b.both.range(..=address).next_back()?;
+        (from + len).checked_sub(address).filter(|&left| left != 0)
+    }
+
     /// The card sees the title's own memory at an address.
-    #[cfg(test)]
     pub(crate) fn is_shown(&self, address: u64) -> bool {
         address < SPAN && self.shown(address).is_some()
     }
