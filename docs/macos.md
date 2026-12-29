@@ -81,7 +81,7 @@ program and Wine (35 MB packed); nothing of Apple's, Microsoft's compiler or the
 
 | | |
 |---|---|
-| `wine-package.sh` | packs a Wine that WinMac's `build-crossover-wine.sh` built, without the files D3DMetal puts in their place, debug data or its maker's name. It has to be offered with where its source is (`SOURCES.txt` in it) |
+| `wine-package.sh` | packs a Wine that WinMac's `build-crossover-wine.sh` built, without the files D3DMetal puts in their place, debug data or its maker's name. It has to be offered with where its source is (`SOURCES.txt` in it, an address for each library) and with the licence of each of them (`licenses/`): without one of those it packs nothing |
 | `parts.sh` | in the app: puts Wine and D3DMetal into `~/Library/Application Support/Mandy`. Nothing is written into the app, which would no longer be as it was signed |
 | `dmg/` | the window the image opens in: `background.html` and the picture `background.sh` makes of it, and the places of the icons, which `layout.sh` has the Finder write down |
 | `d3dmetal-package.sh` | see above. The launcher fetches the package it made of 4.0 beta 4 from this site's packages (`generic/d3dmetal/4.0-beta4`), and takes that one file alone, by its SHA-256 |
@@ -91,7 +91,12 @@ The launcher does the rest at the first PLAY (`launcher/src-tauri/src/mac_parts.
 taken, and only as Apple signed it. An app with another Wine in it gives the player's folder that one at the next PLAY, with the D3DMetal that is there.
 
 Tried on 29 December 2026 on the Mac above, with an empty home folder and Apple's image among the downloads: from the first PLAY to the game's first screen without anything else to do, and not a byte of
-the app was changed by it. (The programs were in Metal's own store already: on another Mac the first start compiles them.) On another Mac it has not been tried.
+the app was changed by it. On another Mac it has not been tried. With
+Metal's own store of programs put aside, and all but 13.7 GB of the memory held by another program, it took 13 minutes from PLAY to that screen: 6.1 of them for 110,143 pipelines. The game had 6.9 GB at the most
+until then, and macOS was never short of memory (its pressure level stayed 1).
+
+**Rosetta** is not on every Mac, and Wine needs it. PLAY looks for it first, by running a program for Intel that does nothing (`ensure_rosetta` in `mac_parts.rs`). Where that fails it says so, and puts the line that
+gets it on the clipboard: `softwareupdate --install-rosetta`. Seen with the answer turned round, on a Mac that has it.
 
 Nobody's certificate has signed the app. macOS says so at the first start and does not open it: System Settings, Privacy & Security, "Open Anyway". The launcher does not update itself on a Mac yet.
 
