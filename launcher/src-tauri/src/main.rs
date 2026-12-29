@@ -12,6 +12,8 @@ mod displays;
 mod dll_search;
 mod foreground;
 mod hardware;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod hungry;
 #[cfg(target_os = "linux")]
 mod linux;
 mod live_count;
@@ -253,6 +255,12 @@ fn save_settings(state: State<'_, Launcher>, data_dir: PathBuf, changes: Values)
 #[tauri::command]
 async fn start_check(config: Config, state: stats::PrepareState) -> Reply<start_check::StartCheck> {
     async_runtime::spawn_blocking(move || start_check::check(&config, state)).await.map_err(|error| error.to_string())
+}
+
+/// Asks these programs to quit before the game starts: the names of those that are still there after some seconds (hungry.rs).
+#[tauri::command]
+async fn quit_apps(pids: Vec<u32>) -> Reply<Vec<String>> {
+    async_runtime::spawn_blocking(move || hungry::quit(&pids)).await.map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -1775,6 +1783,7 @@ fn main() {
             load_settings,
             save_settings,
             start_check,
+            quit_apps,
             start_process,
             stop_process,
             benchmark_history,

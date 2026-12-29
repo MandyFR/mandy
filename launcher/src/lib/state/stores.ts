@@ -13,6 +13,7 @@ import { FirstSteps } from './firstSteps.svelte'
 import { GameFilesStore } from './gamefiles.svelte'
 import { GivenZipStore } from './givenZip.svelte'
 import { Flag, Loaded } from './loaded.svelte'
+import { HungryStore } from './hungry.svelte'
 import { ModImportStore } from './modImport.svelte'
 import { ModsStore } from './mods.svelte'
 import { Motion, createMotionEnv, type MotionEnv } from './motion.svelte'
@@ -50,6 +51,8 @@ export interface Stores {
   mods: ModsStore
   /** A mod the player brings from elsewhere. */
   modImport: ModImportStore
+  /** A Mac short of memory before PLAY. */
+  hungry: HungryStore
   saves: SavesStore
   /** The first start's install in Mandy's own folder (the box before anything else). */
   selfInstall: SelfInstallStore
@@ -174,6 +177,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     }
   }
   const playWindow = new PlayWindow(backend.window)
+  const hungry = new HungryStore(commands)
   const run: RunStore = new RunStore({
     commands,
     events,
@@ -186,6 +190,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     notify,
     beforeStart: () => settings.flush(),
     startCheck: () => commands.startCheck(config(), prepare.state),
+    askApps: (who, play) => hungry.ask(who, play),
     withdraw: (key) => notices.withdraw(key),
     openSetup: () => navigate('setup'),
     turnGenerationOff: () => settings.setValue('frame_generation', 'off'),
@@ -303,6 +308,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     runtimes,
     mods,
     modImport,
+    hungry,
     saves,
     selfInstall: new SelfInstallStore(
       {

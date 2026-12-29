@@ -8,7 +8,7 @@ use std::{
 
 use serde::Serialize;
 
-use crate::{config::Config, diagnostics, native_engine, page_file, process, runtimes, selfinstall, settings, stats::PrepareState};
+use crate::{config::Config, diagnostics, hungry, native_engine, page_file, process, runtimes, selfinstall, settings, stats::PrepareState};
 
 /// How many missing files are named; the rest is counted.
 const NAMED: usize = 3;
@@ -35,6 +35,8 @@ pub struct StartCheck {
     memory: Option<page_file::Short>,
     /// The runtime packages' DLLs that went, often to an antivirus' quarantine: what needs them stays off in the game.
     gone: Vec<runtimes::Gone>,
+    /// A Mac with less memory free than the game takes, and who holds it.
+    hungry: Option<hungry::Hungry>,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -68,6 +70,7 @@ pub fn check(config: &Config, state: PrepareState) -> StartCheck {
             .filter(|_| !cfg!(target_os = "macos"))
             .map(|root| runtimes::gone(&root, &config.paths.game_dir))
             .unwrap_or_default(),
+        hungry: hungry::look(),
     }
 }
 
@@ -160,7 +163,7 @@ mod tests {
         config.paths.game_dir = game_dir.to_owned();
         config.launch.advanced = advanced.to_owned();
         // (The memory of the PC the tests run on is not theirs to say.)
-        StartCheck { memory: None, ..check(&config, PrepareState::Prepared) }
+        StartCheck { memory: None, hungry: None, ..check(&config, PrepareState::Prepared) }
     }
 
     /// A Mac has no antivirus that takes files away, and what is not there yet is the launcher's to fetch: the game does without meanwhile.

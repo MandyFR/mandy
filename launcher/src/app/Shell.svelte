@@ -15,6 +15,7 @@
   import Intro from './Intro.svelte'
   import GivenZipPrompt from './GivenZipPrompt.svelte'
   import MessagePrompt from './MessagePrompt.svelte'
+  import AppsPrompt from './AppsPrompt.svelte'
   import ModImportPrompt from './ModImportPrompt.svelte'
   import NativeAura from './NativeAura.svelte'
   import NativePrompt from './NativePrompt.svelte'
@@ -266,6 +267,7 @@
   {#if !introing}
     <GivenZipPrompt />
     <ModImportPrompt />
+    <AppsPrompt />
   {/if}
   {#if introing}
     <Intro onuiin={() => (uiin = true)} onend={endIntro} />

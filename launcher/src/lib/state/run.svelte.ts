@@ -1,6 +1,6 @@
 import type { Commands } from '../backend/commands'
 import type { Events, Unlisten } from '../backend/events'
-import type { Config, ProcessKind, StartCheck } from '../backend/types'
+import type { Config, Hungry, ProcessKind, StartCheck } from '../backend/types'
 import { t, type MessageId } from '../i18n/index.svelte'
 import { nativeSaid } from './nativeSaid'
 import type { Notify, StoreNotice } from './notify'
@@ -28,6 +28,8 @@ export interface RunDeps {
   beforeStart: () => Promise<void>
   /** What to ask the player before a start; a check that fails holds no start back. */
   startCheck?: () => Promise<StartCheck>
+  /** A Mac short of memory: the player picks what quits for the game, and `play` goes on. */
+  askApps?: (hungry: Hungry, play: () => void) => void
   /** The player picks the game's folder: true once another one is taken. */
   chooseGame?: () => Promise<boolean>
   /** Goes to PC SETUP, for a question whose remedy is there. */
@@ -49,6 +51,8 @@ export interface RunDeps {
 }
 
 const QUESTION = 'run.start_question'
+/** Among what the player said yes to: who holds the memory. Asked once while the launcher is open. */
+const APPS = 'apps'
 
 const ACTIVE: ReadonlySet<RunState['kind']> = new Set(['starting', 'preparing', 'playing', 'stopping'])
 
@@ -340,6 +344,14 @@ export class RunStore {
         if (question) {
           this.#dispatch({ type: 'start-held' })
           this.#ask(question, kind)
+          return
+        }
+        if (kind === 'play' && check.hungry && this.#deps.askApps && !this.#accepted.includes(APPS)) {
+          this.#dispatch({ type: 'start-held' })
+          this.#deps.askApps(check.hungry, () => {
+            this.#accepted.push(APPS)
+            void this.play()
+          })
           return
         }
         if (kind === 'play') this.#tellGone(check)

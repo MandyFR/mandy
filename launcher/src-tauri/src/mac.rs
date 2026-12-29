@@ -304,7 +304,7 @@ pub fn mounted_drives() -> Vec<Drive> {
     home.into_iter().chain(other_drives()).filter_map(space).collect()
 }
 
-fn asked(program: &str, args: &[&str]) -> Option<String> {
+pub fn asked(program: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(program).args(args).stdin(Stdio::null()).output().ok()?;
     let said = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     (out.status.success() && !said.is_empty()).then_some(said)

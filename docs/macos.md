@@ -74,6 +74,10 @@ shows the settings a Mac has (`ON_A_MAC` in `crates/leonida-game/src/settings.rs
 fetches AMD's frame generation alone; the others (SDL, Direct3D's own files, NVIDIA's) are neither fetched nor missed. **An engine in `scripts/native` of the program's folder goes over the one in `native/`** at the launcher's start, as after an update: a published folder with an engine built here in
 `native/` loses the latter so, and `make-app.sh` makes no app of one. Tried twice on 28 December 2026: from PLAY to the world 31 and 26 s, from STOP to no program left 3 and 8 s, no address fault.
 
+**Memory before a start.** The game takes up to 21 GiB of a Mac with 36 (its own and the card's together, Series X), and keeps fewer textures with less. When less is free, PLAY names the programs
+that hold 400 MiB and more, each with all it started (`launcher/src-tauri/src/hungry.rs`, by `top`'s figures, which count what macOS packed away). Those the player picks are asked to quit as from
+their own menu, and one that stays, for unsaved work, is named before the game starts. None is ended by force. It is asked once while the launcher is open.
+
 **A window of the launcher in sight costs the game frames**, though nothing moves in it. The same street at noon, Series X, 1280x720 shown at 2560x1440 over the whole screen, frames a second of the engine some 15 to 25 s after the world was there:
 
 | | starts | |

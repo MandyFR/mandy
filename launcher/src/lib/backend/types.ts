@@ -844,6 +844,15 @@ export interface StartCheck {
   memory: { why: 'setting' | 'restart' | 'drive'; has: number; needed: number; drive: string } | null
   /** The runtime packages' DLLs that are not there: one for each package, under leonida.exe's folder. */
   gone: { package: string; file: string }[]
+  /** A Mac with less memory free than the game takes, and the programs that hold much of it (hungry.rs); else null. */
+  hungry: Hungry | null
+}
+
+/** What is free of a Mac's memory, what the game would take, and who holds the most of it, in bytes. */
+export interface Hungry {
+  free: number
+  wants: number
+  apps: { pid: number; name: string; bytes: number }[]
 }
 
 /** `prepare_status`: whether the pipelines on record fit this exe, card and driver. */

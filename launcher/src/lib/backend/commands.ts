@@ -68,6 +68,7 @@ export const COMMAND_NAMES: readonly string[] = [
   'load_settings',
   'save_settings',
   'start_check',
+  'quit_apps',
   'start_process',
   'stop_process',
   'benchmark_history',
@@ -135,6 +136,8 @@ export interface Commands {
   /** The folder with the whole game near `folder`, which does not hold it; null when it does, or none is near. */
   gameNear(config: Config, folder: string): Promise<string | null>
   startCheck(config: Config, state: PrepareState): Promise<StartCheck>
+  /** Asks these programs to quit, and waits some seconds: the names of those that are still there. */
+  quitApps(pids: number[]): Promise<string[]>
   startProcess(config: Config, kind: ProcessKind, diagnostic: boolean): Promise<void>
   stopProcess(): Promise<void>
   benchmarkHistory(): Promise<BenchmarkOverview>
@@ -263,6 +266,7 @@ export function createCommands(invoke: InvokeFn): Commands {
     gameNear: (config, folder) => call('game_near', { config, folder }),
     windowIsForeground: () => call('window_is_foreground'),
     startCheck: (config, state) => call('start_check', { config, state }),
+    quitApps: (pids) => call('quit_apps', { pids }),
     startProcess: (config, kind, diagnostic) => call('start_process', { config, kind, changes: {}, diagnostic }),
     stopProcess: () => call('stop_process'),
     benchmarkHistory: () => call('benchmark_history'),

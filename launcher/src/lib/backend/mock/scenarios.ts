@@ -57,6 +57,7 @@ export const SCENARIO_NAMES = [
   'memory-short',
   'memory-restart',
   'memory-drive',
+  'mac-hungry',
   'dll-gone',
   'one-channel',
   'setup-problems',
@@ -459,6 +460,7 @@ const clearStart: StartCheck = {
   room: null,
   memory: null,
   gone: [],
+  hungry: null,
 }
 
 const refusedCard: Partial<Scenario> = {
@@ -781,6 +783,21 @@ export const scenarios: Record<ScenarioName, Scenario> = {
   'dll-gone': scenario({
     hardware: { ...hardware, gpu: 'NVIDIA GeForce RTX 4070' },
     startCheck: { ...clearStart, gone: [{ package: 'dlss', file: 'dlss\\nvngx_dlss.dll' }] },
+  }),
+  // A Mac with a full memory: who holds it, before PLAY.
+  'mac-hungry': scenario({
+    startCheck: {
+      ...clearStart,
+      hungry: {
+        free: 9.1 * 1024 ** 3,
+        wants: 21 * 1024 ** 3,
+        apps: [
+          { pid: 1, name: 'Google Chrome', bytes: 7.4 * 1024 ** 3 },
+          { pid: 2, name: 'Slack', bytes: 1.6 * 1024 ** 3 },
+          { pid: 3, name: 'Pages', bytes: 612 * 1024 ** 2 },
+        ],
+      },
+    },
   }),
   'setup-problems': scenario({ checks: problemChecks }),
   'setup-full': {

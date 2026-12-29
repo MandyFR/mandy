@@ -789,6 +789,7 @@ describe('a question before a start', () => {
     room: null,
     memory: null,
     gone: [],
+    hungry: null,
   }
   const LACKS: StartCheck = { ...CLEAR, missing: ['audio.rpf'], missingCount: 1 }
 
