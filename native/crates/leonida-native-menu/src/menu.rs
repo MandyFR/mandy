@@ -120,6 +120,20 @@ impl Menu {
         menu
     }
 
+    /// The window's keyboard has this layout of Windows' (`HKL`): the ready-made keys have their places on it. The engine hears of it where that is another
+    /// one than before; the player's file does not change.
+    pub fn has_keyboard(&mut self, layout: isize) {
+        self.has_letters(crate::usual::letters_of(layout));
+    }
+
+    pub(crate) fn has_letters(&mut self, letters: leonida_core::pad::Letters) {
+        if self.controls.has_keyboard(letters)
+            && let Err(why) = self.keys_changed(Ok(()))
+        {
+            tracing::warn!("menu: the keys for another keyboard: {why}");
+        }
+    }
+
     pub fn is_open(&self) -> bool {
         self.is_open
     }

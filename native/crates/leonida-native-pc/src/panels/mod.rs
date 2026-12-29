@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use leonida_native_input::Asked;
 use leonida_native_menu::shade;
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP};
+use windows_sys::Win32::UI::WindowsAndMessaging::{WM_INPUTLANGCHANGE, WM_KEYDOWN, WM_KEYUP, WM_SETFOCUS, WM_SYSKEYDOWN, WM_SYSKEYUP};
 
 use crate::{screenshot, settings, system};
 use notice::Notices;
@@ -235,6 +235,28 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
 
 /// Words the player's input method has finished: no panel takes text.
 pub(crate) fn typed(_text: String) {}
+
+/// The layout of the keyboard for the thread that asks (`HKL`): the window's, on its own thread.
+fn keyboard_here() -> isize {
+    // SAFETY: a plain question about this thread.
+    unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout(0) as isize }
+}
+
+/// The layout a message to the window says its keyboard has. (At the focus it is asked for: it may have changed elsewhere.)
+fn layout_told(message: u32, lparam: isize) -> Option<isize> {
+    match message {
+        WM_INPUTLANGCHANGE => Some(lparam),
+        WM_SETFOCUS => Some(keyboard_here()),
+        _ => None,
+    }
+}
+
+/// A message to the window that may tell of another keyboard: the ready-made keys then have their places on that one.
+pub(crate) fn keyboard(message: u32, lparam: isize) {
+    if let Some(layout) = layout_told(message, lparam) {
+        say(Changed::Menu(f1::Heard::Keyboard(layout)));
+    }
+}
 
 /// The mouse over the game's window.
 pub(crate) fn pointer(window: HWND, message: u32, wparam: usize, lparam: isize) {

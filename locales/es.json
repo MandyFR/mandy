@@ -178,7 +178,7 @@
         "look.key.none": "ninguna",
         "look.key.online_chat": "Escribir en el chat (en línea)",
         "look.key.online_accept": "Aceptar lo que te dan (en línea)",
-        "look.key.press": "Pulsa una tecla o un botón lateral del ratón. {0} cancela, Supr quita la tecla.",
+        "look.key.press": "Pulsa una tecla o un botón del ratón. {0} cancela, Supr quita la tecla.",
         "look.key.radio_wheel": "Radio",
         "look.key.reload": "Agacharse, atrás (B)",
         "look.key.right_stick_drag": "Stick derecho con el ratón (mantener)",

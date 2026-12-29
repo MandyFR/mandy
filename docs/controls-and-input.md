@@ -16,6 +16,8 @@ Stock `leonida` only supported keyboard-as-gamepad buttons with no mouse input. 
 
 ### Default PC Keyboard & Mouse Bindings
 
+The letters below are those of a US keyboard, and stand for a **place**: the ready-made layouts are under the same fingers on every keyboard. On a French (AZERTY) one you move with `Z` `Q` `S` `D`, take cover with `A` and aim with `W`; on a German (QWERTZ) one `Y` and `Z` change places. The keyboard is the one Windows has for the game's window, and changing it while you play (`Win` + `Space`) takes the keys along. `M` stays `M`, for the map. `F1` → Keys and the key caps show the letters of your own keyboard (in the Stable engine the key caps on the screen follow at the next start, as for any key you change).
+
 | Action | Default Key / Mouse Button | Xbox Equivalent |
 |---|---|---|
 | **Move / Steer** | `W` `A` `S` `D` | Left Stick |
@@ -58,6 +60,8 @@ whatever the key, and with the game closed, taking the `menu_key` line out of `c
 ### Controls profiles
 `F1` → Keys lists every key: choose one, press Enter, then the key to use; it works at once. Its first row is the **Layout**. **Classic PC** is the default above and uses the game's **Default** controller scheme. **Modern PC** is the previous built-in layout. Choosing a layout replaces every key and keeps the mouse options; changing one key makes it **Custom**.
 
+Pressing either mouse button while `F1` waits for a key binds it, like any other key. The left button shoots and the right one aims by themselves, beside the key those two have; give one to another control and it does that alone. To swap them, bind **Shoot** to the right button and **Aim** to the left one. (A button bound to the horn, the radio, the headlights or the handbrake is taken at the wheel only, and the aircraft's keys go first in the pilot's seat, as before.)
+
 Use `profile = classic`, `profile = modern` or `profile = custom` in `controls.ini`. A file with an older or unknown profile name is recognised by its layout: the Classic PC layout loads as Classic PC, anything else as Custom. Existing Classic PC preset files pick up the inventory and puzzle shortcuts automatically. Edited layouts retain their bindings. Some INI names predate the game's Default layout. For example, `sprint` sends Xbox A, `crouch` sends L3, and `reload` sends Xbox B. The table above lists what those buttons do in the game.
 
 ### Keys from another port
@@ -95,6 +99,8 @@ In an [online session](online.md), **Y** opens the chat over the game (`online_c
 2. Edit any key or sensitivity value and restart the game. Edited with the game open, the file keeps your lines when F1 changes another one.
 
 F1 and the key caps on the screen show the signs of your own keyboard (`$` and `!` on an AZERTY one). The file has names that are the same on every keyboard, those of a US one: `Semicolon`, or the key's number (`0xDF`) where it has none.
+
+A letter you set, in `F1` or in the file, is the key with that letter: `move_up = Z` is `Z` on any keyboard, and `profile = custom` keeps every line as it is written. Only the ready-made layouts and controls without a line go by place (a control without a line keeps its own letter when another line already has the key at its place). A `profile = classic` file therefore says `move_up = W` on an AZERTY keyboard too, and plays with `Z`; when you change one key of it, `F1` first writes the others as they are on your keyboard. A custom file from before this that still says `W` `A` `S` `D` keeps them: choose the layout again in `F1` → Keys to have it by place.
 
 ### Showing PC Key-Cap Button Prompts In-Game
 With `LEONIDA_PROMPTS=auto` (the default) the buttons on the screen follow what you have in hand: a key, a click or a moved mouse shows the keys, a button or a moved stick shows the pad's. Until something is touched they are those of the pad connected, else the keys; with `LEONIDA_CONTROLS=mnk` always the keys. Mouse buttons, the mouse's movement, Space, Shift, Enter and the arrow keys are shown as drawings. To force the keys (for example with a pad plugged in), set in `Leonida\bin\launch.ps1`:
