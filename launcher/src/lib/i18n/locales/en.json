@@ -137,6 +137,7 @@
   "console.title": "Log",
   "crash.access_violation": "Memory access error (0xC0000005).",
   "crash.cpp_exception": "The game stopped on an unhandled error (0xE06D7363).",
+  "crash.damaged_memory": "Part of the game’s files was damaged in this PC’s memory, while it is fine on the drive. The processor or the memory is probably not stable, and the game can then close at any moment. Update the PC’s BIOS, remove any overclock (XMP or EXPO too), and test the memory.",
   "crash.device_lost": "The graphics driver reset (0x887A0005).",
   "play.notice.lost_amd": "Update the Radeon driver first. AMD cards are still being worked on: a report helps us.",
   "play.notice.lost_intel": "Update the Intel Arc driver first. Arc cards are still being worked on: a report helps us.",
