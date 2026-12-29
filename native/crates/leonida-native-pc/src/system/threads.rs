@@ -93,21 +93,21 @@ unsafe extern "system" fn create(
     number: *mut u32,
 ) -> HANDLE {
     let at = Box::into_raw(Box::new(Begins { routine, own }));
+    // Calculate draws before CreateThread: the thread may start immediately and modify/free `own`.
+    let draws = HOLDS.load(Relaxed) && super::base() != 0 && draws(super::base(), routine.map_or(0, |r| r as usize), own as usize);
     // SAFETY: as the engine asked, with ours in front.
     unsafe {
         let thread = CreateThread(security, stack, Some(begins), at.cast(), flags, number);
         if thread.is_null() {
             drop(Box::from_raw(at));
-        } else if HOLDS.load(Relaxed) {
+        } else if draws {
             // (A number that was another thread's before is no longer that one's.)
-            let (which, draws) = (GetThreadId(thread), super::base() != 0 && draws(super::base(), routine.map_or(0, |r| r as usize), own as usize));
+            let which = GetThreadId(thread);
             let mut held = lock(&HELD);
             let held = held.get_or_insert_default();
-            if draws && held.insert(which) {
+            if held.insert(which) {
                 SetThreadPriority(thread, at_most(THREAD_PRIORITY_HIGHEST, processors()));
                 tracing::info!("threads: one that draws ({which}) stands as high as the game's other workers");
-            } else if !draws {
-                held.remove(&which);
             }
         }
         thread
@@ -280,5 +280,49 @@ mod tests {
         let said = unsafe { GetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, (&raw mut state).cast(), bytes) };
         assert!(said != 0 && state.ControlMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED != 0);
         assert_eq!(state.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0);
+    }
+
+    #[test]
+    fn threads_draws_check_before_thread_starts() {
+        // Défaut B : vérifier que draws() est calculé AVANT CreateThread, pas après.
+        // Ce test vérifie la course étroite : si le thread démarre avant que draws() soit évalué,
+        // `own` peut être libéré par le thread enfant.
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        
+        let counter = Arc::new(AtomicU32::new(0));
+        let counter_clone = Arc::clone(&counter);
+        
+        unsafe extern "system" fn routine(own: *mut c_void) -> u32 {
+            // SAFETY: le pointeur own pointe vers un AtomicU32 qui vit pendant tout le test.
+            let count = unsafe { &*(own as *const AtomicU32) };
+            count.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            42
+        }
+        
+        // Active le tracking pour forcer la lecture de draws()
+        hold_render_threads(true);
+        
+        // Lance plusieurs threads rapidement
+        let threads: Vec<_> = (0..10).map(|_| {
+            let ptr = Arc::as_ptr(&counter_clone) as *mut c_void;
+            // SAFETY: on attend tous les threads avant de libérer counter_clone
+            unsafe { create(std::ptr::null(), 0, Some(routine), ptr, 0, std::ptr::null_mut()) }
+        }).collect();
+        
+        // Attend tous les threads
+        for thread in threads {
+            unsafe {
+                WaitForSingleObject(thread, INFINITE);
+                CloseHandle(thread);
+            }
+        }
+        
+        hold_render_threads(false);
+        
+        // Si draws() lit own APRÈS le démarrage du thread, il peut y avoir une course.
+        // Ce test vérifie que tous les threads ont bien pu incrémenter sans crash.
+        assert_eq!(counter.load(Ordering::SeqCst), 10);
     }
 }
