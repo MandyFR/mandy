@@ -473,6 +473,7 @@ describe('toCrashReason', () => {
     'fail_fast',
     'internal_error',
     'no_memory',
+    'damaged_memory',
     'unsupported_gpu',
     'old_processor',
     'not_responding',

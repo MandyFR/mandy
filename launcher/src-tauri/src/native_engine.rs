@@ -276,6 +276,18 @@ pub fn last_mods(config: &Config) -> Vec<String> {
     log.map_or_else(Vec::new, |log| mods(&String::from_utf8_lossy(&log)))
 }
 
+/// Whether its log says that something of the game's files was damaged in memory and fine on the drive
+/// (`native/crates/leonida-native-pc/src/system/reads.rs`).
+fn says_damaged(log: &str) -> bool {
+    log.lines().any(|line| line.contains(" are damaged in the PC's memory (") && line.contains("on the drive they are as they should be"))
+}
+
+/// [`says_damaged`] of its last game.
+pub fn memory_damaged(config: &Config) -> bool {
+    let log = folder(config).and_then(|folder| fs::read(folder.join("logs/native.log")).ok());
+    log.is_some_and(|log| says_damaged(&String::from_utf8_lossy(&log)))
+}
+
 /// Its log for the Console and a report, for what leonida.exe says of it is a few lines alone: the first `first` lines, with the card and the
 /// settings, and the last `lines`.
 pub fn log_ends(config: &Config, first: usize, lines: usize) -> Vec<String> {
@@ -316,6 +328,15 @@ pub fn log_since(config: &Config, began: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The engine's own words, as its source has them.
+    #[test]
+    fn damaged_memory_is_found_in_the_log() {
+        let line = "2026-12-29T12:00:14Z  WARN leonida_native_pc::system::reads: files: 36359 bytes of a.rpf at 0x1183ba60 are damaged in the PC's memory (a packed stream: Error(1)); on the drive they are as they should be, and were taken from there";
+        assert!(says_damaged(&format!("one\n{line}\ntwo")) && !says_damaged("files: 1 bytes of a.rpf at 0x10 are damaged"));
+        let source = include_str!("../../../native/crates/leonida-native-pc/src/system/reads.rs");
+        assert!(source.contains("are damaged in the PC's memory ({why}); on the drive they are as they should be, and were taken from there"));
+    }
 
     /// After a way back to an older version and forth again the same files lie there: one that Windows would not let go is not
     /// asked for. One that is another keeps the engine waiting, whole.

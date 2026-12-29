@@ -137,6 +137,7 @@
   "console.title": "Journal",
   "crash.access_violation": "Erreur d’accès mémoire (0xC0000005).",
   "crash.cpp_exception": "Le jeu s’est arrêté sur une erreur non gérée (0xE06D7363).",
+  "crash.damaged_memory": "Une partie des fichiers du jeu a été abîmée dans la mémoire du PC, alors qu’elle est bonne sur le disque. Le processeur ou la mémoire n’est sans doute pas stable, et le jeu peut alors se fermer à tout moment. Mets à jour le BIOS du PC, enlève tout overclocking (XMP ou EXPO aussi) et teste la mémoire.",
   "crash.device_lost": "Le pilote graphique s’est réinitialisé (0x887A0005).",
   "play.notice.lost_amd": "Mets d’abord à jour le pilote Radeon. Les cartes AMD sont encore en travaux : un rapport nous aide.",
   "play.notice.lost_intel": "Mets d’abord à jour le pilote Intel Arc. Les cartes Arc sont encore en travaux : un rapport nous aide.",
