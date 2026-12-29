@@ -4,6 +4,8 @@
 //! twice as many, then off again, and each window with it is compared with the one without beside it. Both engines have
 //! switches that go so (`leonida_gpu::turns`, and the native one's `engine/turns.rs`).
 
+use std::sync::OnceLock;
+
 /// The frames of a window.
 pub const WINDOW: u64 = 64;
 /// Those of a window that do not count, at its start.
