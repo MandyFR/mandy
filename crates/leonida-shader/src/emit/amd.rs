@@ -477,7 +477,7 @@ pub static LDS_WAVE_FENCE: AmdForm = AmdForm::on_intel("LEONIDA_LDS_WAVE_FENCE")
 /// is a miss (`rayquery.rs`, `emit_ray_sound`), as one with a NaN is on every card. The title traces some where it sorts
 /// its reflections' rays, and Radeon cards were lost there at times, other ports found. On AMD cards alone; not run on one
 /// here.
-// Adapted: see docs/credits.md.
+// Adapted: see native/NOTICE.md.
 pub static RAY_SOUND: AmdForm = AmdForm::new("LEONIDA_RAY_SOUND");
 
 /// `LEONIDA_BYTES_APART`: a `v_perm_b32` that puts bytes together from more than one distance

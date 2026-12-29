@@ -3,7 +3,7 @@
 // nothing, and the card is given one that is sound in its place. The title traces some where it sorts its reflections'
 // rays, and Radeon cards were lost there at times, by reports of other ports. The translated programs do likewise
 // (`LEONIDA_RAY_SOUND`). No source includes it.
-// Adapted: see docs/credits.md.
+// Adapted: see native/NOTICE.md.
 
 // Told by the bits: a compiler may take a float to be a number. A direction so small that a card may take it for zero
 // goes nowhere too.

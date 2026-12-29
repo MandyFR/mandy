@@ -139,7 +139,7 @@ fn glass_steady() -> bool {
 ///
 /// `LEONIDA_CABLES_WHOLE=0` leaves the title's code, and so does a start without an upscaler (`LEONIDA_UPSCALER=off`): its own filter is made for the noise.
 /// `1` does it there too. Only the keys of these programs depend on it.
-// Adapted: see docs/credits.md.
+// Adapted: see native/NOTICE.md.
 const CABLES: &[Code] = &[
     // The pixel goes when the noise is above its share of cable: `v_cmpx_gt_f32 v4, v7`. Above itself it never is.
     cable(2240, 0x9843_5f7c_a605_b139, 0x9C, &[0x7C28_0904]),

@@ -2477,7 +2477,7 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     // The read of the two counts (+0x14 across, +0x18 down) makes room for 1/16, in a register nothing reads again before it is
     // written; the two conversions become products with the size as a float (+0x44 of the view's constants, held in s32 and s33,
     // or s64 and s65, from the program's start on). Nothing else reads the counts, and nothing but the search of the tile reads
-    // what the conversions give. (origin: docs/credits.md)
+    // what the conversions give. (origin: native/NOTICE.md)
     // (the two that draw)
     // e070816c3b889df0
     Code { len: 6848, fnv: 0x3cef_8a40_3016_1a36, every_host: true, from: 0x15c8, to: 0x15d0, words: &[0x7E52_02FF, 0x3D80_0000] }, // v_mov_b32 v41, 1/16
