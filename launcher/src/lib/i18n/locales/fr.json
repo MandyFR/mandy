@@ -1691,6 +1691,8 @@
   "settings.graphics.gameDisplay.option.primary": "Écran principal",
   "settings.graphics.gameDisplay.unnamed": "Écran",
   "settings.graphics.gameDisplay.builtin": "Écran intégré",
+  "settings.graphics.rayTracing.hint": "Lumière, ombres et reflets réalistes. Le désactiver aide les petites cartes graphiques et les Mac de 16 Go, mais les intérieurs sont plus sombres. Le même réglage que dans F1 ; relance le jeu pour l’appliquer",
+  "settings.graphics.rayTracing.label": "Ray tracing",
   "settings.graphics.resolution.group.others": "Autres tailles, avec bandes noires",
   "settings.graphics.resolution.group.own": "Écran de ton Mac, sans bandes noires",
   "settings.graphics.resolution.hint": "La taille de l’image sur ton écran. Auto prend celle de l’écran où le jeu s’ouvre",

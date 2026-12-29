@@ -1691,6 +1691,8 @@
   "settings.graphics.gameDisplay.option.primary": "Hauptbildschirm",
   "settings.graphics.gameDisplay.unnamed": "Bildschirm",
   "settings.graphics.gameDisplay.builtin": "Integrierter Bildschirm",
+  "settings.graphics.rayTracing.hint": "Realistisches Licht, Schatten und Spiegelungen. Ausschalten hilft kleinen Grafikkarten und Macs mit 16 GB, aber Innenräume sind dunkler. Dieselbe Einstellung wie in F1; gilt nach einem Neustart des Spiels",
+  "settings.graphics.rayTracing.label": "Raytracing",
   "settings.graphics.resolution.group.others": "Andere Größen, mit schwarzen Balken",
   "settings.graphics.resolution.group.own": "Bildschirm Ihres Macs, ohne schwarze Balken",
   "settings.graphics.resolution.hint": "Die Größe des Bildes auf dem Bildschirm. Auto nimmt die des Bildschirms, auf dem sich das Spiel öffnet",

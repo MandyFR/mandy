@@ -1691,6 +1691,8 @@
   "settings.graphics.gameDisplay.option.primary": "Main display",
   "settings.graphics.gameDisplay.unnamed": "Display",
   "settings.graphics.gameDisplay.builtin": "Built-in display",
+  "settings.graphics.rayTracing.hint": "Realistic light, shadows and reflections. Turning it off helps small graphics cards and Macs with 16 GB, but interiors are darker. The same setting as in F1; restart the game to apply it",
+  "settings.graphics.rayTracing.label": "Ray tracing",
   "settings.graphics.resolution.group.others": "Other sizes, with black bars",
   "settings.graphics.resolution.group.own": "Your Mac’s screen, no black bars",
   "settings.graphics.resolution.hint": "The size of the picture on your screen. Auto takes that of the screen the game opens on",

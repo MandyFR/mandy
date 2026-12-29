@@ -1691,6 +1691,8 @@
   "settings.graphics.gameDisplay.option.primary": "Tela principal",
   "settings.graphics.gameDisplay.unnamed": "Tela",
   "settings.graphics.gameDisplay.builtin": "Tela integrada",
+  "settings.graphics.rayTracing.hint": "Luz, sombras e reflexos realistas. Desligar ajuda placas de vídeo pequenas e Macs de 16 GB, mas os interiores ficam mais escuros. A mesma opção do F1; reinicie o jogo para aplicar",
+  "settings.graphics.rayTracing.label": "Ray tracing",
   "settings.graphics.resolution.group.others": "Outros tamanhos, com faixas pretas",
   "settings.graphics.resolution.group.own": "Tela do seu Mac, sem faixas pretas",
   "settings.graphics.resolution.hint": "O tamanho da imagem na sua tela. Auto usa o da tela em que o jogo abre",
