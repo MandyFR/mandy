@@ -36,6 +36,8 @@ static RUMBLE_STATE: AtomicU8 = AtomicU8::new(SDL_PLAYS);
 const SDL_PLAYS: u8 = 0;
 const STREAM_BEGAN: u8 = 1;
 const STREAM_PLAYS: u8 = 2;
+/// How many times the stream ended and the rumble went back to SDL.
+static RUMBLE_HANDBACKS: AtomicU64 = AtomicU64::new(0);
 /// The last rumble SDL got for the pad was not a stop.
 static SDL_RUMBLES: AtomicBool = AtomicBool::new(false);
 /// The motors' speeds, until when they are asked for (`GetTickCount64`; 0: until the next word), and the player's setting then.
@@ -117,7 +119,7 @@ pub fn closed(pad: usize) {
     PAD.store(0, Ordering::Release);
     *lock(&PATH) = None;
     TRIGGER_POSITIONS.store(0, Ordering::Release);
-    RUMBLE_STATE.store(SDL_PLAYS, Ordering::Release);
+    hand_back_rumble();
     SDL_RUMBLES.store(false, Ordering::Release);
     MOTORS.iter().for_each(|m| m.store(0, Ordering::Relaxed));
     CHANGES.fetch_add(1, Ordering::AcqRel);
@@ -137,6 +139,18 @@ pub enum Rumble {
 fn ticks() -> u64 {
     // SAFETY: no arguments.
     unsafe { GetTickCount64() }
+}
+
+/// SDL plays the rumble again from now on.
+fn hand_back_rumble() {
+    if RUMBLE_STATE.swap(SDL_PLAYS, Ordering::AcqRel) != SDL_PLAYS {
+        RUMBLE_HANDBACKS.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// How many times the stream ended and handed its rumble back to SDL.
+pub fn rumble_handbacks() -> u64 {
+    RUMBLE_HANDBACKS.load(Ordering::Acquire)
 }
 
 /// The motors' speeds for the next `ms` (0: until the next word).
@@ -279,7 +293,7 @@ fn stream(ring: &'static Ring, triggers: Triggers) {
             changes = changes_now;
             again_at = now;
             why.clear();
-            RUMBLE_STATE.store(SDL_PLAYS, Ordering::Release);
+            hand_back_rumble();
         }
         if device.is_none() && now >= again_at {
             let path = lock(&PATH).clone();
@@ -301,7 +315,7 @@ fn stream(ring: &'static Ring, triggers: Triggers) {
         }
         let Some(d) = device.as_mut() else {
             engine.discard(&mut blocks);
-            RUMBLE_STATE.store(SDL_PLAYS, Ordering::Release);
+            hand_back_rumble();
             std::thread::sleep(Duration::from_millis(20));
             next = clock.now();
             continue;
@@ -333,7 +347,7 @@ fn stream(ring: &'static Ring, triggers: Triggers) {
             again_at = now + 1000.0;
         }
         if device.is_none() || !engine.streaming() {
-            RUMBLE_STATE.store(SDL_PLAYS, Ordering::Release);
+            hand_back_rumble();
         } else {
             let _ = RUMBLE_STATE.compare_exchange(SDL_PLAYS, STREAM_BEGAN, Ordering::AcqRel, Ordering::Acquire);
         }
@@ -376,6 +390,27 @@ mod tests {
     #[test]
     fn only_the_dongle_is_one() {
         assert_eq!([(0x28de, 0x1304), (0x28de, 0x1305), (0x28de, 0x1102), (0x054c, 0x1304)].map(|(v, p)| is_one(v, p)), [true, true, false, false]);
+    }
+
+    static TESTS: Mutex<()> = Mutex::new(());
+
+    fn exclusive() -> MutexGuard<'static, ()> {
+        TESTS.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[test]
+    fn leaving_the_stream_hands_the_rumble_back() {
+        let _one = exclusive();
+        RUMBLE_STATE.store(SDL_PLAYS, Ordering::Release);
+        let before = rumble_handbacks();
+        hand_back_rumble();
+        assert_eq!(rumble_handbacks(), before, "nothing to hand back while SDL plays");
+        RUMBLE_STATE.store(STREAM_PLAYS, Ordering::Release);
+        hand_back_rumble();
+        assert_eq!(rumble_handbacks(), before + 1, "one hand-back when the stream ends");
+        assert_eq!(RUMBLE_STATE.load(Ordering::Acquire), SDL_PLAYS);
+        hand_back_rumble();
+        assert_eq!(rumble_handbacks(), before + 1, "none again until another stream plays");
     }
 
     #[test]

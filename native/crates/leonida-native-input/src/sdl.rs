@@ -478,6 +478,8 @@ struct Thread {
     decided_at: u64,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
+    /// The grips' hand-backs seen last: a held speed is sent to SDL at once when one came.
+    rumble_handbacks: u64,
 }
 
 /// Starts SDL and, if that goes well, serves its pads on this thread for as long as the program runs. Else why not.
@@ -495,6 +497,7 @@ pub(crate) fn run() -> String {
         unknown: Vec::new(),
         decided_at: pads::generation(),
         rumble_refused: false,
+        rumble_handbacks: leonida_native_grips::rumble_handbacks(),
     };
     // The first frame that asks sees the pads there are.
     thread.tick();
@@ -681,6 +684,9 @@ impl Thread {
     /// Sends the speeds the title asked for, and again those held (a request
     /// for an empty slot is dropped, as XInput's fails); 0, 0 stops.
     fn rumble(&mut self) {
+        let handbacks = leonida_native_grips::rumble_handbacks();
+        let handed_back = handbacks != self.rumble_handbacks;
+        self.rumble_handbacks = handbacks;
         let asked = *lock(&self.shared.rumble);
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
@@ -688,7 +694,7 @@ impl Thread {
             };
             let held = pad
                 .rumble
-                .filter(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND)
+                .filter(|(_, sent)| handed_back || sent.elapsed() >= RUMBLE_RESEND)
                 .map(|(speeds, _)| speeds);
             let Some(speeds @ (low, high)) = asked[slot].map(Motors::speeds).or(held) else {
                 continue;
