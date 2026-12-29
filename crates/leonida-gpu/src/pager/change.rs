@@ -18,7 +18,7 @@ pub(super) struct Own {
     pub(super) categories: [u64; CATEGORIES],
     /// The system's budget of the card then, and the card's own memory; 0: not known.
     pub(super) system: u64,
-    pub(super) physical: u64,
+    pub(super) card: super::OwnMemory,
 }
 
 static OWN: OnceLock<Own> = OnceLock::new();
@@ -107,7 +107,7 @@ fn take() {
     };
     let (launch, card) = (ASKED.load(Relaxed), crate::cardmem::asked());
     let (pool, categories, lower) = goal(own, launch, card, |launch, process| {
-        auto_stream_budget(launch, process, own.physical)
+        auto_stream_budget(launch, process, own.card)
     });
     waited::budget_is(if lower { pool } else { 0 }, own.pool);
     let t = title();
@@ -135,7 +135,7 @@ fn take() {
             launch & !0xFFFF,
             pool,
             own.pool,
-            pool > third(process, own.physical),
+            pool > third(process, own.card.bytes).max(super::STARTS_WITH),
         )
     } else {
         BUDGET_TITLES
@@ -178,13 +178,13 @@ mod tests {
             pool: 4_000 * MB,
             categories,
             system: 7_300 * MB,
-            physical: 8_188 * MB,
+            card: crate::pager::OwnMemory { bytes: 8_188 * MB, shared: false },
         }
     }
 
     /// As the start does it (`lower_budget`), without its switches.
     fn auto(launch: u64, process: u64) -> u64 {
-        stream_budget_of(launch, process, own().physical, || false)
+        stream_budget_of(launch, process, own().card.bytes, || false)
     }
 
     #[test]
@@ -207,14 +207,14 @@ mod tests {
             );
         }
         // Back to what the card has by itself; which goes by the card's budget too, where that is lower.
-        assert_eq!(goal(&own, 0, 0, auto).0, third(own.system, own.physical));
+        assert_eq!(goal(&own, 0, 0, auto).0, third(own.system, own.card.bytes));
         assert_eq!(
             goal(&own, 0, 6_144 * MB, auto).0,
-            third(6_144 * MB, own.physical)
+            third(6_144 * MB, own.card.bytes)
         );
         assert_eq!(
             goal(&own, 0, 12_288 * MB, auto).0,
-            third(own.system, own.physical)
+            third(own.system, own.card.bytes)
         );
         assert_eq!(
             goal(&own, 3_000 * MB, 6_144 * MB, auto).0,
