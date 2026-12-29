@@ -333,12 +333,10 @@ pub(super) fn hold(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: &P
             // (A number of its own: the driver finds this in none of its own files, unless it was compiled with these very places.)
             let number = std::time::UNIX_EPOCH.elapsed().map_or(1, |t| (t.as_nanos() / 100) as u32);
             let made = probe(device, &ORDER, number, &[])?;
-            // SAFETY: a plain query, read within its size.
-            let blob = unsafe {
-                let blob = made.1.GetCachedBlob().map_err(err("what was compiled"))?;
-                std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec()
-            };
-            std::fs::write(&path, [&number.to_le_bytes()[..], &blob].concat()).map_err(|e| format!("{}: {e}", path.display()))?;
+            // (Where nothing is kept of it, the next start compiles it again.)
+            if let Some(blob) = super::pipelines::blob(&made.1) {
+                std::fs::write(&path, [&number.to_le_bytes()[..], &blob].concat()).map_err(|e| format!("{}: {e}", path.display()))?;
+            }
             made
         }
     };
@@ -516,12 +514,7 @@ mod tests {
         let (signature, state) = probe(&gpu.device, &ORDER.map(raised), 1, &kept).expect("a program");
         println!("READ {:?}", read(&gpu.device, &gpu.queue, &signature, &state).expect("what it reads") == READS);
         if kept.is_empty() {
-            // SAFETY: a plain query, read within its size.
-            let blob = unsafe {
-                let blob = state.GetCachedBlob().unwrap();
-                std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec()
-            };
-            std::fs::write(&file, blob).unwrap();
+            std::fs::write(&file, super::super::pipelines::blob(&state).unwrap_or_default()).unwrap();
         }
     }
 

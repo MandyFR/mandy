@@ -1001,9 +1001,9 @@ pub(super) struct Trial {
 
 /// What the driver has to keep of a pipeline, as it is now.
 pub(super) fn blob(state: &ID3D12PipelineState) -> Option<Vec<u8>> {
-    // SAFETY: a plain question; the bytes are copied while the blob lives.
+    // SAFETY: a plain question; the bytes are copied while the blob lives. (A layer on a Mac answers with one that has none.)
     unsafe {
-        let blob = state.GetCachedBlob().ok()?;
+        let blob = state.GetCachedBlob().ok().filter(|b| !b.GetBufferPointer().is_null() && b.GetBufferSize() != 0)?;
         Some(std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec())
     }
 }
