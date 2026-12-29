@@ -235,7 +235,8 @@ mod tests {
         assert_eq!(levels(4.0), [3, 2, 1, 0, 0, 0]);
         assert_eq!(level(5.0, std::ptr::null(), 0, 1.0), 3);
         leave_out_levels(1);
-        assert_eq!(levels(1.0), [2, 2, 1, 0, 0, 0]);
+        // (Right before the camera nothing is left out.)
+        assert_eq!(levels(1.0), [3, 2, 1, 0, 0, 0]);
         leave_out_levels(0);
     }
 
