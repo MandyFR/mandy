@@ -43,6 +43,12 @@ pub(super) fn of(asked: u64) -> u64 {
     ours(asked, OTHERS.load(Relaxed))
 }
 
+/// Tests: others hold so much.
+#[cfg(test)]
+pub(super) fn others_hold(bytes: u64) {
+    OTHERS.store(bytes, Relaxed);
+}
+
 /// The others' share to go by, from the one so far and what they hold now.
 fn step(was: u64, now: u64) -> u64 {
     if now.abs_diff(was) < STEP { was } else { now }
@@ -169,6 +175,14 @@ mod tests {
         let moves = |was: u64, now: u64| moves(8192 * MB, was * MB, now * MB);
         assert_eq!([moves(0, 900), moves(900, 1028), moves(3800, 1000), moves(900, 3800)], [true; 4]);
         assert_eq!([moves(1024, 3800), moves(3800, 5000), moves(3800, 1024), moves(900, 900)], [false; 4]);
+    }
+
+    /// The size of card to behave as is the limit as it was named; what others hold comes off the title's part alone.
+    #[test]
+    fn the_limit_is_told_as_it_was_named_with_the_titles_part_of_it() {
+        let at = |limit: Option<u64>, others: u64| super::super::with_limit(limit.map(|mb| mb * MB), others * MB, super::super::limit);
+        assert_eq!([at(Some(8192), 3800), at(Some(8192), 900)], [[8192 * MB, 7168 * MB], [8192 * MB, 7292 * MB]]);
+        assert_eq!(at(None, 3800), [0, 0]);
     }
 
     #[test]

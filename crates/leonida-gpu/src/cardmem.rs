@@ -23,8 +23,8 @@
 //! by the budget before the margin (the account's line over the budget,
 //! how long copies of windows in the card's memory are kept, the alias
 //! pool's sharing) then goes by that lower budget, where a real small card
-//! goes by the system's, and the title's automatic stream budget goes by
-//! the card's own memory, so a large card gets none.
+//! goes by the system's. The title's automatic stream budget is the one of
+//! a card of the size named ([`limit`], `crate::pager`).
 //!
 //! **A small card's margin.** On a card with under [`LARGE_CARD_MEMORY`]
 //! of its own memory (8 GB cards and smaller, [`small_card`]), the budget
@@ -138,8 +138,16 @@ pub(crate) fn asked() -> u64 {
     whole::of(ASKED.load(Relaxed))
 }
 
+/// The budget asked for, by the launch or by the menu since ([`change`]), in bytes: as it was named, of the whole card,
+/// and what of it is the title's ([`whole`]); 0 of both: none. The first says what size of card is to be behaved as, the
+/// second how much there is.
+pub(crate) fn limit() -> [u64; 2] {
+    let limit = ASKED.load(Relaxed);
+    [limit, whole::of(limit)]
+}
+
 /// The menu's budget of the card while the title runs, in bytes (none: the system's): the next frame's figures go by
-/// it, and with them all that places memory or gives it back, and a small card's own streaming budget.
+/// it, and with them all that places memory or gives it back, and the streaming budget the card has by itself.
 pub fn change(budget: Option<u64>) {
     ASKED.store(budget.unwrap_or(0), Relaxed);
     crate::pager::card_budget_changed();
@@ -504,6 +512,20 @@ fn look_seen() -> (Option<Figures>, u64, Option<(u64, Instant)>) {
 pub(crate) mod placeline;
 mod reserve;
 mod whole;
+
+/// Tests: what `f` gives with the menu's `limit` for the whole card, of which others hold `others` bytes. (One at a time;
+/// the launch's stays none, which other tests go by.)
+#[cfg(test)]
+pub(crate) fn with_limit<R>(limit: Option<u64>, others: u64, f: impl FnOnce() -> R) -> R {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    whole::others_hold(others);
+    change(limit);
+    let got = f();
+    change(None);
+    whole::others_hold(0);
+    got
+}
 
 /// Whether a look made in frame `looked` at `at` still holds in `frame` at
 /// `now`: the same frame, and less than [`HELD`] since.
