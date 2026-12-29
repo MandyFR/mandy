@@ -61,7 +61,10 @@ use windows::core::Interface;
 use crate::object::This;
 use crate::roomfirst::ask::Room;
 
+mod by_mode;
 mod model;
+
+use by_mode::{PRESET_DEFAULT, PRESET_L, PRESET_M, preset_for};
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
@@ -754,11 +757,6 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the preset requested by default (a lighter model than M).
-const PRESET_DEFAULT: u32 = 11;
-/// `.._L` and `.._M`: the models NVIDIA names for Ultra Performance and for Performance.
-const PRESET_L: u32 = 12;
-const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -1400,18 +1398,6 @@ impl Preset {
             Preset::Fixed(preset) => preset_name(preset),
             Preset::ByMode => "by quality (auto)".to_owned(),
         }
-    }
-}
-
-/// NVIDIA's choice by quality: K from DLAA to Balanced, M at Performance, L at Ultra Performance.
-/// Only on RTX 40 and 50 cards: M and L compute in a format older cards do not have, and cost them
-/// more than the smaller scene gives.
-fn preset_for(arch: crate::mfg::Arch, quality: i32) -> u32 {
-    use crate::mfg::Arch;
-    match (arch, quality) {
-        (Arch::Ada | Arch::Blackwell, 0) => PRESET_M,
-        (Arch::Ada | Arch::Blackwell, 3) => PRESET_L,
-        _ => PRESET_DEFAULT,
     }
 }
 

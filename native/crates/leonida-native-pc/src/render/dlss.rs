@@ -24,6 +24,8 @@ use super::sparkles;
 use super::stretch;
 use super::upscaler::{self, Who};
 use super::xess;
+use crate::classic::by_mode::{PRESET_DEFAULT as PRESET_K, preset_for};
+use crate::classic::mfg::{self, Arch};
 
 pub(crate) type Params = c_void;
 type Init = unsafe extern "C" fn(*const u8, i32, *const u8, *const u16, *mut c_void, u32, *const Info) -> u32;
@@ -200,8 +202,10 @@ pub(super) fn prepare(device: &ID3D12Device, models: &[std::path::PathBuf]) -> R
     let there = map.get(slot::GET_I32, c"SuperSampling.Available");
     let why = map.get(slot::GET_I32, c"SuperSampling.FeatureInitResult");
     let rays = [c"SuperSamplingDenoising.Available", c"SuperSamplingDenoising.NeedsUpdatedDriver", c"SuperSamplingDenoising.FeatureInitResult"].map(|n| map.get(slot::GET_I32, n));
-    // (Which card it is has a say in what is told of frame generation.)
+    // (Which card it is has a say in what is told of frame generation, and in the model: this one, not the first that was tried.)
     super::arch::card_is(device);
+    // SAFETY: a live device.
+    super::unlocker::card_is(unsafe { device.GetAdapterLuid() });
     let generates = super::dlssg::able(map);
     // SAFETY: what it made for us.
     unsafe { (ngx.destroy)(can) };
@@ -456,9 +460,9 @@ extern "system" fn query(context: *mut usize, desc: *mut u8) -> u32 {
     DONE
 }
 
-/// What the library calls a part of the output's size.
-fn quality(part: f32) -> i32 {
-    match part {
+/// What the library calls a size drawn, as a part of the output's.
+fn quality(render: [u32; 2], output: [u32; 2]) -> i32 {
+    match render[0] as f32 / output[0].max(1) as f32 {
         p if p >= 0.98 => 5,
         p if p >= 0.65 => 2,
         p if p >= 0.57 => 1,
@@ -475,8 +479,6 @@ pub(super) fn preset() -> Option<String> {
     Some(GIVEN.load(Relaxed)).filter(|&number| number > 0).map(letter)
 }
 
-const PRESET_K: u32 = 11;
-const PRESET_M: u32 = 13;
 /// No model is chosen.
 const OURS: u32 = u32::MAX;
 static MODEL: AtomicU32 = AtomicU32::new(OURS);
@@ -515,12 +517,24 @@ fn brightness() -> Brightness {
     })
 }
 
-/// The preset asked for: the player's `model`, else ours.
-fn given(model: u32, whole: bool) -> u32 {
-    match model {
-        OURS => if whole { PRESET_K } else { PRESET_M },
-        model => model,
+/// The preset asked for at a [`quality`]: the player's `model`, else by the usual engine's rule, so that "auto" is one thing in both.
+fn given(model: u32, card: Arch, quality: i32) -> u32 {
+    if model == OURS { preset_for(card, quality) } else { model }
+}
+
+/// Tells the library the model for a feature of this quality; which it is.
+fn tell(map: Map, model: u32, card: Arch, quality: i32) -> u32 {
+    let given = given(model, card, quality);
+    for name in [
+        c"DLSS.Hint.Render.Preset.DLAA",
+        c"DLSS.Hint.Render.Preset.Quality",
+        c"DLSS.Hint.Render.Preset.Balanced",
+        c"DLSS.Hint.Render.Preset.Performance",
+        c"DLSS.Hint.Render.Preset.UltraPerformance",
+    ] {
+        map.u32(name, given);
     }
+    given
 }
 
 /// The presets that read the number they are given: J and K, says NVIDIA's guide (3.9). L finds it by itself whatever it is given, and of M nothing is
@@ -560,12 +574,13 @@ fn feature(ngx: &Ngx, flags: u32, list: *mut c_void, render: [u32; 2], output: [
     for (name, value) in [(c"CreationNodeMask", 1), (c"VisibilityNodeMask", 1), (c"Width", render[0]), (c"Height", render[1]), (c"OutWidth", output[0]), (c"OutHeight", output[1])] {
         map.u32(name, value);
     }
-    map.i32(c"PerfQualityValue", quality(render[0] as f32 / output[0].max(1) as f32));
+    let quality = quality(render, output);
+    map.i32(c"PerfQualityValue", quality);
     map.i32(c"DLSS.Feature.Create.Flags", marks(flags, auto_exposure, rays));
     map.i32(c"DLSS.Enable.Output.Subrects", 0);
     map.i32(c"FreeMemOnReleaseFeature", 1);
     let model = if rays { rr::model() } else { MODEL.load(Relaxed) };
-    if rays {
+    let given = if rays {
         // (One model for all of it, roughness beside the way surfaces face, depth as the engine has it.)
         map.i32(c"DLSS.Denoise.Mode", 1);
         map.u32(c"DLSS.Roughness.Mode", 1);
@@ -580,13 +595,10 @@ fn feature(ngx: &Ngx, flags: u32, list: *mut c_void, render: [u32; 2], output: [
         ] {
             map.u32(name, model);
         }
+        model
     } else {
-        map.u32(c"DLSS.Hint.Render.Preset.DLAA", if model == OURS { PRESET_K } else { model });
-        for name in [c"DLSS.Hint.Render.Preset.Quality", c"DLSS.Hint.Render.Preset.Balanced", c"DLSS.Hint.Render.Preset.Performance", c"DLSS.Hint.Render.Preset.UltraPerformance"] {
-            map.u32(name, if model == OURS { PRESET_M } else { model });
-        }
-    }
-    let given = if rays { model } else { given(model, render == output) };
+        tell(map, model, mfg::arch(), quality)
+    };
     let mut handle = std::ptr::null_mut();
     // SAFETY: an open list of ours, the parameters just filled, a place for the answer.
     let said = unsafe { (ngx.create)(list, if rays { 13 } else { 1 }, params, &mut handle) };
@@ -598,14 +610,14 @@ fn feature(ngx: &Ngx, flags: u32, list: *mut c_void, render: [u32; 2], output: [
         unsafe { (ngx.destroy)(params) };
         return Err(format!("{render:?} to {output:?} is refused ({said:#x})"));
     }
-    tracing::info!("{}: made for {render:?} to {output:?}, model {}, number {}", if rays { "Ray Reconstruction" } else { "DLSS" }, letter(model), MADE.fetch_add(1, Relaxed) + 1);
+    let (what, by_itself) = (if rays { "Ray Reconstruction" } else { "DLSS" }, if model == OURS { " (not chosen)" } else { "" });
+    tracing::info!("{what}: made for {render:?} to {output:?}, model {}{by_itself}, number {}", letter(given), MADE.fetch_add(1, Relaxed) + 1);
     Ok(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure, model })
 }
 
 /// A model for people.
 fn letter(model: u32) -> String {
     match model {
-        OURS => "not chosen".into(),
         1..=26 => char::from(b'A' + model as u8 - 1).into(),
         _ => "the library's choice".into(),
     }
@@ -667,8 +679,10 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     asked.by_xess &= xess::there();
     let masks = if asked.fsr.is_some() || (rr::on() && rr::raw()) { [0xD8, 0x108].map(|offset| renderer.textures.get(at(offset))) } else { [None, None] };
     let its = asked.flags & AUTO_EXPOSURE != 0 || exposure.is_none();
+    // (What it is made for, if it is made now.)
+    let most = [asked.most[0].max(render[0]), asked.most[1].max(render[1])];
     // (Where ours cannot be made, the library finds it from the next picture on.)
-    let who = who_for(brightness(), given(MODEL.load(Relaxed), render == output), super::exposure::refused());
+    let who = who_for(brightness(), given(MODEL.load(Relaxed), mfg::arch(), quality(most, output)), super::exposure::refused());
     let auto_exposure = its && who == Brightness::Its;
     let fits = |f: &Feature, model: u32| f.model == model && f.output == output && render[0] <= f.render[0] && render[1] <= f.render[1] && (f.auto_exposure || !auto_exposure);
     if !asked.feature.as_ref().is_some_and(|f| fits(f, MODEL.load(Relaxed))) {
@@ -794,7 +808,6 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         if let Some(between) = &between {
             turn(list, between, Is::Home, Is::Written);
         }
-        let most = [asked.most[0].max(render[0]), asked.most[1].max(render[1])];
         // What both of its kinds are told; the answer of the library.
         let make = |f: &Feature, rays: bool, fresh: bool, picture: &ID3D12Resource, ours: Option<&ID3D12Resource>| {
             let map = Map(f.params as *mut Params);
@@ -961,6 +974,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::classic::by_mode::PRESET_M;
 
     #[test]
     fn a_missing_file_is_named_and_a_card_without_it_is_not_blamed_on_a_file() {
@@ -1012,8 +1026,121 @@ mod tests {
         let of = |who, refused| [10, PRESET_K, 12, PRESET_M].map(|preset| who_for(who, preset, refused));
         assert_eq!(of(Brightness::Ours, false), [Brightness::Ours, Brightness::Ours, Brightness::Its, Brightness::Its]);
         assert_eq!((of(Brightness::Ours, true), of(Brightness::Night, true)), ([Brightness::Its; 4], [Brightness::Night; 4]));
-        assert_eq!([given(OURS, true), given(OURS, false), given(12, true)], [PRESET_K, PRESET_M, 12]);
         assert_eq!([None, Some(""), Some("1"), Some(" Off ")].map(brightness_of), [Brightness::Ours, Brightness::Ours, Brightness::Its, Brightness::Night]);
+    }
+
+    const CARDS: [Arch; 4] = [Arch::Blackwell, Arch::Ada, Arch::AmpereTuring, Arch::Other];
+    const OUTPUT: [u32; 2] = [3840, 2160];
+    /// What the engine draws for that: the full size, Quality, Balanced, Performance, Ultra Performance.
+    const DRAWN: [[u32; 2]; 5] = [[3840, 2160], [2560, 1440], [2224, 1256], [1920, 1080], [1280, 720]];
+
+    #[test]
+    fn a_model_not_chosen_goes_by_the_quality_and_the_card() {
+        let letters = |card| DRAWN.map(|render| letter(given(OURS, card, quality(render, OUTPUT))));
+        assert_eq!(CARDS.map(letters), [["K", "K", "K", "M", "L"], ["K", "K", "K", "M", "L"], ["K"; 5], ["K"; 5]], "{CARDS:?}");
+    }
+
+    #[test]
+    fn a_model_the_player_chose_is_that_at_every_quality_on_every_card() {
+        for (card, render) in CARDS.iter().flat_map(|card| DRAWN.map(|render| (*card, render))) {
+            // (0 is the library's own choice, which can be asked for too.)
+            for model in [0, 10, PRESET_K, 12, PRESET_M] {
+                assert_eq!(given(model, card, quality(render, OUTPUT)), model, "{card:?} {render:?}");
+            }
+        }
+    }
+
+    /// Stands in for the library's parameters: it keeps the numbers it is told.
+    #[repr(C)]
+    struct Told {
+        table: Box<[usize; 17]>,
+        numbers: HashMap<std::ffi::CString, i64>,
+    }
+
+    impl Told {
+        fn new() -> Box<Told> {
+            let mut table = Box::new([0; 17]);
+            table[slot::SET_I32] = told_i32 as *const () as usize;
+            table[slot::SET_U32] = told_u32 as *const () as usize;
+            Box::new(Told { table, numbers: HashMap::new() })
+        }
+
+        fn number(&self, name: &CStr) -> i64 {
+            self.numbers[name]
+        }
+
+        /// The model the library takes at a quality: it reads the word for that one alone.
+        fn model(&self, quality: i64) -> u32 {
+            let name = match quality {
+                5 => c"DLSS.Hint.Render.Preset.DLAA",
+                2 => c"DLSS.Hint.Render.Preset.Quality",
+                1 => c"DLSS.Hint.Render.Preset.Balanced",
+                0 => c"DLSS.Hint.Render.Preset.Performance",
+                3 => c"DLSS.Hint.Render.Preset.UltraPerformance",
+                _ => panic!("the library has no quality {quality}"),
+            };
+            self.number(name) as u32
+        }
+    }
+
+    unsafe extern "C" fn told_i32(told: *mut Params, name: *const i8, value: i32) {
+        // SAFETY: a `Told` of the test's, and a text with an end.
+        unsafe { (*told.cast::<Told>()).numbers.insert(CStr::from_ptr(name).to_owned(), value.into()) };
+    }
+
+    unsafe extern "C" fn told_u32(told: *mut Params, name: *const i8, value: u32) {
+        // SAFETY: as above.
+        unsafe { (*told.cast::<Told>()).numbers.insert(CStr::from_ptr(name).to_owned(), value.into()) };
+    }
+
+    #[test]
+    fn the_library_is_told_the_model_that_is_said_to_be_given() {
+        for (card, render) in CARDS.iter().flat_map(|card| DRAWN.map(|render| (*card, render))) {
+            for model in [OURS, 10, 12] {
+                let (mut told, quality) = (Told::new(), quality(render, OUTPUT));
+                let said = tell(Map((&raw mut *told).cast()), model, card, quality);
+                assert_eq!((told.model(quality.into()), said), (given(model, card, quality), given(model, card, quality)), "{card:?} {render:?}");
+            }
+        }
+    }
+
+    /// A feature made with a library that takes everything: what the panel and the log say of its model is what that library was told.
+    #[test]
+    fn the_panel_and_the_log_name_the_model_a_feature_was_made_with() {
+        unsafe extern "C" fn allocate(out: *mut *mut Params) -> u32 {
+            // SAFETY: the caller's place for the answer.
+            unsafe { out.write(Box::into_raw(Told::new()).cast()) };
+            1
+        }
+        unsafe extern "C" fn free(told: *mut Params) -> u32 {
+            // SAFETY: made by `allocate`, and given back once.
+            drop(unsafe { Box::from_raw(told.cast::<Told>()) });
+            1
+        }
+        unsafe extern "C" fn make(_: *mut c_void, _: i32, told: *mut Params, out: *mut *mut c_void) -> u32 {
+            // SAFETY: the caller's place for the answer.
+            unsafe { out.write(told) };
+            1
+        }
+        unsafe extern "C" fn evaluate(_: *mut c_void, _: *const c_void, _: *const Params, _: *const c_void) -> u32 {
+            1
+        }
+        unsafe extern "C" fn release(_: *mut c_void) -> u32 {
+            1
+        }
+        let ngx = Ngx { allocate, destroy: free, create: make, evaluate, release };
+        // (Another test's feature would have its model said here.)
+        let _one = held(&ONE);
+        for render in DRAWN {
+            let made = feature(&ngx, HDR | DEPTH_INVERTED, std::ptr::null_mut(), render, OUTPUT, false, false).unwrap();
+            // SAFETY: `allocate` made it, and `free` has not had it yet.
+            let told = unsafe { &*(made.params as *const Told) };
+            let taken = told.model(told.number(c"PerfQualityValue"));
+            assert_eq!(taken, given(OURS, mfg::arch(), quality(render, OUTPUT)), "{render:?}");
+            assert_eq!(preset(), Some(letter(taken)), "{render:?}");
+            // SAFETY: nothing has it any more.
+            unsafe { free(made.params as *mut Params) };
+        }
     }
 
     #[test]
