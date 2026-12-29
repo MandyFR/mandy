@@ -160,8 +160,8 @@ pub(super) fn radeon_under_windows() -> bool {
     radeon().is_some() && !crate::panels::on_wine()
 }
 
-/// Whether the lists that copy the files' textures, on a queue that only copies, have barriers in them. Not with AMD's own driver: a global one on such a
-/// queue stopped the card (`0x887A0006`) in the classic renderer. What has to be behind something else is in a list handed in after that one's then:
+/// Whether lists for a queue that only copies have barriers in them: the files' textures ([`super::files_card`]), and what the processor writes where that goes by
+/// copies ([`super::carry`]). Not with AMD's own driver: a global one on such a queue stopped the card (`0x887A0006`) in the classic renderer. What has to be behind something else is in a list handed in after that one's then:
 /// Direct3D has all of the first be done and seen before the second begins. `LEONIDA_COPY_QUEUE_BARRIER`, the classic renderer's switch, says otherwise on
 /// any card.
 pub(super) fn copy_barriers() -> bool {
@@ -692,7 +692,7 @@ pub(super) fn make() -> Result<(), String> {
             tracing::info!("PC renderer: one of AMD's cards ({kind:?}, {:#06x}): made for with the care its driver wants", said.DeviceId);
         }
         if !copy_barriers() {
-            tracing::info!("PC renderer: files' textures that build on one another are copied in submissions of their own, with no barrier (LEONIDA_COPY_QUEUE_BARRIER)");
+            tracing::info!("PC renderer: copies that build on one another or overlap go in submissions of their own, with no barrier (LEONIDA_COPY_QUEUE_BARRIER)");
         }
         if let Some(kind) = *INTEL.get_or_init(|| Intel::of(said.VendorId, said.DeviceId).filter(|_| !crate::panels::on_wine())) {
             tracing::info!("PC renderer: one of Intel's cards ({kind:?}, {:#06x}): made for with the care its driver wants", said.DeviceId);

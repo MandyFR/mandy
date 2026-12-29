@@ -32,6 +32,10 @@ pub(crate) struct Ours {
     no_rays: Option<&'static [u8]>,
     /// Likewise with sound rays alone given to the card, for a Radeon (`shaders/replace/sound_rays.hlsli`, `emit::ray_sound`).
     sound: Option<&'static [u8]>,
+    /// For a Radeon: compiled without the `fast` flag, and with sound rays alone where it traces (`emit::exact_replacements`).
+    exact: &'static [u8],
+    /// `no_rays` likewise.
+    no_rays_exact: Option<&'static [u8]>,
 }
 
 /// Programs of which the ready pack has the plain translation, its views in the root signature, where our replacement opens each view through
@@ -136,15 +140,25 @@ fn declared(code: &[u8]) -> Result<Vec<(u32, u8)>, String> {
 
 impl Ours {
     /// The same with the code of its raw form; `None` where it has none.
+    /// (There is no exact raw form: it is made for Ray Reconstruction.)
     pub(crate) fn raw(&self) -> Option<Self> {
         let [code, tabled] = self.raw;
-        Some(Self { code: code?, tabled: self.tabled.and(tabled), raw: [None; 2], ..*self })
+        Some(Self { code: code?, exact: code?, tabled: self.tabled.and(tabled), raw: [None; 2], ..*self })
     }
 
     /// Its code for this card.
     fn code(&self) -> &'static [u8] {
-        let without = self.no_rays.filter(|_| !emit::host_ray_queries());
-        without.or(self.sound.filter(|_| emit::ray_sound())).unwrap_or(self.code)
+        self.code_for(emit::host_ray_queries(), emit::ray_sound(), emit::exact_replacements())
+    }
+
+    /// (A program that traces has no exact form that gives the card every ray: without `sound` it is as other cards have it.)
+    fn code_for(&self, rays: bool, sound: bool, exact: bool) -> &'static [u8] {
+        match (self.no_rays, self.sound) {
+            (Some(without), _) if !rays => self.no_rays_exact.filter(|_| exact).unwrap_or(without),
+            (_, Some(_)) if !sound => self.code,
+            _ if exact => self.exact,
+            (_, with_sound) => with_sound.unwrap_or(self.code),
+        }
     }
 
     /// The structures its code for this card traces: none where every ray is a miss.
@@ -330,6 +344,30 @@ impl Ours {
 #[cfg(test)]
 pub(crate) fn all() -> bool {
     !OURS.is_empty() && OURS.iter().all(|o| o.structures().is_ok() && declared(o.code).is_ok())
+}
+
+/// Whether the raw form of ours for `hash` is raw where exact forms are taken too.
+#[cfg(test)]
+pub(crate) fn raw_stays_raw(hash: u64) -> bool {
+    OURS.iter().filter(|o| o.hash == hash).any(|o| o.raw().is_some_and(|raw| Some(raw.code_for(true, true, true)) == o.raw[0]))
+}
+
+/// Whether each of ours is what it was for every card that takes no exact form, and whether the exact ones bind and trace what the others do. And
+/// the size of all that is there for Radeons alone.
+#[cfg(test)]
+pub(crate) fn exact() -> (bool, bool, usize) {
+    let as_it_was = |o: &Ours| {
+        let was = |rays: bool, sound: bool| o.no_rays.filter(|_| !rays).or(o.sound.filter(|_| sound)).unwrap_or(o.code);
+        [(false, false), (false, true), (true, false), (true, true)].into_iter().all(|(rays, sound)| o.code_for(rays, sound, false) == was(rays, sound))
+    };
+    let alike = |a: &[u8], b: &[u8]| traces(a) == traces(b) && declared(a).is_ok_and(|a| declared(b).is_ok_and(|b| a == b));
+    let fits = |o: &Ours| {
+        o.code_for(true, true, true) == o.exact
+            && alike(o.exact, o.sound.unwrap_or(o.code))
+            && o.no_rays.is_some() == o.no_rays_exact.is_some()
+            && o.no_rays.zip(o.no_rays_exact).is_none_or(|(usual, exact)| o.code_for(false, true, true) == exact && alike(exact, usual))
+    };
+    (OURS.iter().all(as_it_was), OURS.iter().all(fits), OURS.iter().map(|o| o.exact.len() + o.no_rays_exact.map_or(0, <[u8]>::len)).sum())
 }
 
 /// How many of ours trace, and whether each of them has a form that does not and binds nothing the other does not.
