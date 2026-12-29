@@ -28,6 +28,8 @@ static TRIGGERS: OnceLock<Triggers> = OnceLock::new();
 /// Where Windows has the pad, and SDL's handle of it.
 static PATH: Mutex<Option<String>> = Mutex::new(None);
 static PAD: AtomicUsize = AtomicUsize::new(0);
+/// The other Steam Controller SDL has open, waiting for that one to go.
+static WAITING: Mutex<Option<(usize, String)>> = Mutex::new(None);
 /// How often the pad changed.
 static CHANGES: AtomicU64 = AtomicU64::new(0);
 static TRIGGER_POSITIONS: AtomicU32 = AtomicU32::new(0);
@@ -82,7 +84,7 @@ pub fn trigger_positions(pad: usize, [left, right]: [i16; 2]) {
     }
 }
 
-/// SDL opened a pad. One plays at a time; another has SDL's rumble.
+/// SDL opened a pad. One plays at a time; another waits its turn.
 pub fn opened(pad: usize, vendor: u16, product: u16, path: Option<String>) {
     if !is_one(vendor, product) {
         return;
@@ -93,7 +95,13 @@ pub fn opened(pad: usize, vendor: u16, product: u16, path: Option<String>) {
     };
     let mut path = lock(&PATH);
     if path.is_some() {
-        tracing::info!("grips: another Steam Controller plays already, this one has ordinary rumble alone");
+        let mut waiting = lock(&WAITING);
+        if waiting.is_none() {
+            *waiting = Some((pad, there));
+            tracing::info!("grips: another Steam Controller plays already, this one plays when it goes");
+        } else {
+            tracing::info!("grips: another Steam Controller plays already, this one has ordinary rumble alone");
+        }
         return;
     }
     *path = Some(there);
@@ -113,11 +121,29 @@ pub fn opened(pad: usize, vendor: u16, product: u16, path: Option<String>) {
 
 /// SDL is about to close a pad.
 pub fn closed(pad: usize) {
-    if pad == 0 || PAD.load(Ordering::Acquire) != pad {
+    if pad == 0 {
         return;
     }
-    PAD.store(0, Ordering::Release);
-    *lock(&PATH) = None;
+    let mut path = lock(&PATH);
+    if PAD.load(Ordering::Acquire) != pad {
+        let mut waiting = lock(&WAITING);
+        if waiting.as_ref().is_some_and(|(p, _)| *p == pad) {
+            *waiting = None;
+        }
+        return;
+    }
+    match lock(&WAITING).take() {
+        Some((next, there)) => {
+            tracing::info!("grips: the Steam Controller that waited plays now");
+            *path = Some(there);
+            PAD.store(next, Ordering::Release);
+        }
+        None => {
+            *path = None;
+            PAD.store(0, Ordering::Release);
+        }
+    }
+    drop(path);
     TRIGGER_POSITIONS.store(0, Ordering::Release);
     hand_back_rumble();
     SDL_RUMBLES.store(false, Ordering::Release);
@@ -411,6 +437,23 @@ mod tests {
         assert_eq!(RUMBLE_STATE.load(Ordering::Acquire), SDL_PLAYS);
         hand_back_rumble();
         assert_eq!(rumble_handbacks(), before + 1, "none again until another stream plays");
+    }
+
+    #[test]
+    fn the_other_steam_controller_plays_when_the_first_closes() {
+        let _one = exclusive();
+        let before = CHANGES.load(Ordering::Acquire);
+        opened(11, 0x28de, 0x1304, Some("first".into()));
+        opened(22, 0x28de, 0x1305, Some("second".into()));
+        assert_eq!(PAD.load(Ordering::Acquire), 11);
+        closed(11);
+        assert_eq!(PAD.load(Ordering::Acquire), 22, "the pad still open is promoted");
+        assert_eq!(*lock(&PATH), Some("second".into()));
+        assert_eq!(CHANGES.load(Ordering::Acquire), before + 2, "the stream reopens on the other pad");
+        closed(22);
+        assert_eq!(PAD.load(Ordering::Acquire), 0);
+        assert_eq!(*lock(&PATH), None);
+        assert_eq!(CHANGES.load(Ordering::Acquire), before + 3);
     }
 
     #[test]
