@@ -1523,6 +1523,18 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After Tequila 0.8.2 (`dc9231d5`, GPL-3.0-or-later).
 
+`../crates/leonida-hle/src/modules/dstorage/paint.rs`
+
+- After WingVIn (`246e034a`, `dstorage/paint.rs`, GPL-3.0-or-later).
+
+`crates/leonida-native-sound/src/quiet.rs`
+
+- After Darner (`f71cb430`, GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/engine/small.rs` (`sun_layers`)
+
+- After Darner (`d3d39780`, GPL-3.0-or-later).
+
 `crates/leonida-native-usual/src/mods.rs` (`Header`) and, for both engines, `../apps/leonida/src/host_name.rs` (`apply_path`), `mod_files.rs`
 (`start_the_menu_host`)
 

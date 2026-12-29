@@ -170,6 +170,8 @@ pub enum Ours {
     DarkTitle,
     /// The screen stays on, and the PC awake.
     KeepAwake,
+    /// The game is silent while another window is in front.
+    QuietBehind,
     /// Paused and untouched for so many seconds, the game goes at a few frames a second (0: never).
     PauseIdle,
     /// The title's render and recording threads stand as high as its job threads.
@@ -333,7 +335,7 @@ impl Ours {
             Ours::PreloadWorkers => "auto",
             Ours::ScreenshotFolder => "mandy",
             Ours::SpeakerVolume => "100%",
-            Ours::Pace | Ours::PauseIdle | Ours::RecordSide | Ours::SkipIntro | Ours::SkipStart | Ours::Supersampling | Ours::Stretch => "off",
+            Ours::Pace | Ours::QuietBehind | Ours::PauseIdle | Ours::RecordSide | Ours::SkipIntro | Ours::SkipStart | Ours::Supersampling | Ours::Stretch => "off",
         }
     }
 }
@@ -1777,6 +1779,7 @@ pub const SETTINGS: &[Setting] = &[
         Some("LEONIDA_NATIVE_DARK_TITLE"),
     ),
     ours("keep_awake", "Keep screen on", "The screen stays on while the game runs.", Ours::KeepAwake, SWITCH, When::Now, Some("LEONIDA_NATIVE_KEEP_AWAKE")),
+    ours("quiet_behind", "Mute in background", "The game is silent while another window is in front. It goes on all the same.", Ours::QuietBehind, SWITCH, When::Now, Some("LEONIDA_NATIVE_QUIET_BEHIND")),
     ours(
         "pause_idle",
         "Idle power saver",

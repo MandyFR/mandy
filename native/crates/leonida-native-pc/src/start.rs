@@ -186,6 +186,7 @@ fn set_up() -> Result<Option<usize>, String> {
         // SAFETY: the program's first thread, before there is another that reads the environment.
         unsafe { std::env::set_var(CONSOLE, "series-s") };
     }
+    system::comfort::notes_in(&at.data);
     settings::load(at.data.join(SETTINGS), &given(&set, &style), |key| leonida_native_menu::turn_off(&at.data, key));
     if asked().has_pro(&set, &style) {
         PRO.store(true, std::sync::atomic::Ordering::Relaxed);

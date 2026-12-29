@@ -50,6 +50,46 @@ struct Clock {
     first: u64,
     /// The tick the last wait for each event ended on.
     last: [u64; 3],
+    queue: Queue,
+}
+
+/// Frames that wait for their turn since before. While the driver's sleep keeps the limit too ([`super::reflex::keeps_limit`]) both clocks are of one
+/// length, and nothing drains them: at 60, 48.7 ms from a tick to its picture stood until a frame was late, and 22 to 26 are enough. If every present
+/// of a while came early, the clock goes a little ahead, frame by frame, by what the latest of them can spare; then it is as it was. (Let go 1/32
+/// sooner all the time, frames came less evenly while driving, where a late one drains them anyway.)
+#[derive(Default)]
+struct Queue {
+    /// Presents looked at, and what the latest of them had to spare.
+    seen: u32,
+    spare: Duration,
+    /// How far the clock is to go ahead yet.
+    ahead: Duration,
+}
+
+impl Queue {
+    /// So many presents are looked at before the clock goes ahead.
+    const LOOKED_AT: u32 = 32;
+
+    /// A present came `left` before its turn, with frames `every` long. How far the clock goes ahead now.
+    fn came(&mut self, left: Duration, every: Duration) -> Duration {
+        if left.is_zero() {
+            // (Late: there is no queue, or there is none any more.)
+            *self = Queue::default();
+            return Duration::ZERO;
+        }
+        if self.ahead.is_zero() {
+            self.spare = if self.seen == 0 { left } else { self.spare.min(left) };
+            self.seen += 1;
+            if self.seen < Self::LOOKED_AT {
+                return Duration::ZERO;
+            }
+            // (An eighth of a frame stays, for one that is a little late.)
+            *self = Queue { ahead: self.spare.saturating_sub(every / 8), ..Queue::default() };
+        }
+        let step = self.ahead.min(every / 32);
+        self.ahead -= step;
+        step
+    }
 }
 
 impl Clock {
@@ -59,6 +99,17 @@ impl Clock {
         // (Ticks only count up.)
         let first = self.last.into_iter().max().unwrap_or(0);
         (self.every, self.since, self.first) = (every, now, first);
+        self.queue = Queue::default();
+    }
+
+    /// A present came `left` before its turn; `drains`: somebody else keeps the limit too.
+    fn turn(&mut self, left: Duration, drains: bool) {
+        if !drains {
+            self.queue = Queue::default();
+            return;
+        }
+        let step = self.queue.came(left, self.every);
+        self.since = self.since.checked_sub(step).unwrap_or(self.since);
     }
 
     /// The tick a wait for `event` that begins `now` and lasts `limit` at the most is to end on, and how long that takes. (Longer than `limit`: its
@@ -111,7 +162,7 @@ pub(super) struct Pace {
 
 impl Pace {
     pub(super) fn new(cap: fn() -> Option<u32>, begins: fn(Duration) -> u64) -> Pace {
-        let clock = Clock { asked: SIXTIETH, every: SIXTIETH, since: Instant::now(), first: 0, last: [0; 3] };
+        let clock = Clock { asked: SIXTIETH, every: SIXTIETH, since: Instant::now(), first: 0, last: [0; 3], queue: Queue::default() };
         Pace { clock: Mutex::new(clock), even: Mutex::default(), cap, begins, counts: Default::default() }
     }
 
@@ -169,6 +220,9 @@ impl Pace {
         if came {
             let mut c = self.clock();
             c.last[place] = c.last[place].max(tick);
+            if holds {
+                c.turn(left, super::reflex::keeps_limit());
+            }
         }
         let [with, at_once, without, time] = &self.counts;
         if came { with } else { without }.fetch_add(1, Relaxed);
@@ -229,7 +283,7 @@ mod tests {
     #[test]
     fn an_event_happens_once_a_tick_and_lateness_does_not_add_up() {
         let start = Instant::now();
-        let mut c = Clock { asked: SIXTIETH, every: 10 * MS, since: start, first: 0, last: [0; 3] };
+        let mut c = Clock { asked: SIXTIETH, every: 10 * MS, since: start, first: 0, last: [0; 3], queue: Queue::default() };
         let ever = 1000 * MS;
         assert_eq!(c.next(2, ever, start + 3 * MS), (1, 7 * MS));
         c.last[2] = 1;
@@ -248,6 +302,40 @@ mod tests {
         c.set(20 * MS, start + 50 * MS);
         assert_eq!(c.next(2, ever, start + 55 * MS), (4, 15 * MS));
         assert_eq!(c.next(0, ever, start + 55 * MS), (3, Duration::ZERO));
+    }
+
+    /// One present a tick, each `early` before its turn; how long every one of them waits.
+    fn presents(c: &mut Clock, start: Instant, frames: u32, drains: bool, early: impl Fn(u32) -> Duration) -> Vec<Duration> {
+        // (The driver's sleep begins a frame every so often, whatever our clock does.)
+        (0..frames)
+            .map(|n| {
+                let now = start + (n + 10) * c.every - early(n);
+                let (tick, left) = c.next(TURN, 1000 * MS, now);
+                c.last[TURN] = tick;
+                c.turn(left, drains);
+                left
+            })
+            .collect()
+    }
+
+    #[test]
+    fn frames_that_all_wait_are_drained_and_others_left_alone() {
+        let clock = |start| Clock { asked: SIXTIETH, every: 16 * MS, since: start, first: 0, last: [0, 0, 9], queue: Queue::default() };
+        let start = Instant::now();
+        // Every frame waits 12 ms: ten of them are gained, half a millisecond a frame, and two stay. Nothing goes on after that.
+        let mut c = clock(start);
+        let waits = presents(&mut c, start, 200, true, |_| 12 * MS);
+        assert_eq!((waits[0], waits[31], waits[32], waits[60]), (12 * MS, 12 * MS, 11_500 * MS / 1000, 2 * MS));
+        assert!(waits[60..].iter().all(|w| *w == 2 * MS), "{waits:?}");
+        assert_eq!(c.every, 16 * MS);
+        // One in twenty is late: the clock stays as it is.
+        let mut c = clock(start);
+        presents(&mut c, start, 200, true, |n| if n % 20 == 19 { Duration::ZERO } else { 12 * MS });
+        assert!(start.duration_since(c.since) < MS, "{:?}", start.duration_since(c.since));
+        // Nobody else keeps the limit: the clock alone does, so it never goes ahead.
+        let mut c = clock(start);
+        presents(&mut c, start, 200, false, |_| 12 * MS);
+        assert_eq!(c.since, start);
     }
 
     /// Frames that are ready after 18 and 34 ms in turn, with one of 16 allowed: held, they are shown every 26 or so, and hardly any later in all.
