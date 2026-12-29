@@ -11,8 +11,15 @@ cbuffer cb : register(b0) {
 Texture2D in_texture : register(t0);
 RWTexture2D<float4> out_texture : register(u0);
 
+// What is no number, or has no end, is no light: the engine would spread it over the picture. (By its bits: a compiler may take every number for a finite
+// one.)
+float clean(float v) {
+    return (asuint(v) & 0x7f800000u) != 0x7f800000u && v > 0.0 ? v : 0.0;
+}
+
 float3 load(int2 at) {
-    return in_texture.Load(int3(clamp(at, int2(0, 0), int2(from) - 1), 0)).rgb;
+    float3 c = in_texture.Load(int3(clamp(at, int2(0, 0), int2(from) - 1), 0)).rgb;
+    return float3(clean(c.r), clean(c.g), clean(c.b));
 }
 
 // What the texels at -1, 0, 1 and 2 weigh for a place `t` beyond the second.
@@ -30,7 +37,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 all = 0.0, least = 3.4e38, most = 0.0;
     for (int y = 0; y < 4; y++) {
         for (int x = 0; x < 4; x++) {
-            float3 c = max(load(int2(first) + int2(x - 1, y - 1)), 0.0);
+            float3 c = load(int2(first) + int2(x - 1, y - 1));
             all += c * (across[x] * down[y]);
             if ((x == 1 || x == 2) && (y == 1 || y == 2)) {
                 least = min(least, c);

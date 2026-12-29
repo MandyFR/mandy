@@ -6,6 +6,8 @@
 //! - **Lua mods** have all the usual engine gives them: the trainer's pages, the drawing over the picture, keys, the game's memory.
 //! - **Loaders beside `leonida.exe`** (`winmm.dll`, and the one that puts its mods' rows into the pause menu) are loaded by their full path, as the game is
 //!   another program elsewhere here. `LEONIDA_HOST_NAME` is the name that program goes by meanwhile.
+//! - **Where the program is**: mods ask Windows for it to find their files, and those lie beside `leonida.exe`. While they load, that is the answer.
+//!   A loader that wants to know where the game is in memory is told (`mod_files::start_the_menu_host`). (origin: NOTICE.md)
 //! - Left out, and said: MFG Unlocker and OptiScaler, which stand in for libraries of NVIDIA's that this engine has its own way with.
 use std::path::Path;
 use std::time::Duration;
@@ -32,14 +34,15 @@ fn off(name: &str) -> bool {
 /// Loads the mods' files and begins the Lua mods.
 ///
 /// # Safety
-/// The game's program, of `size` bytes, is mapped at `base` for good, with all of this engine's changes, and none of its code has run.
-pub unsafe fn begin(base: usize, size: usize) {
-    leonida_lua::set_image(base, size);
+/// The game's program, of `size` bytes and begun at `entry` as its maker made it, is mapped at `base` for good, with all of this engine's changes, and none
+/// of its code has run.
+pub unsafe fn begin(base: usize, size: u32, entry: u32) {
+    leonida_lua::set_image(base, size as usize);
     leonida_lua::set_memory_host(leonida_lua::MemoryHost { read: mem::read, write: mem::write });
     if off("LEONIDA_NO_MODS") {
         tracing::info!("mods: none are loaded (LEONIDA_NO_MODS)");
     } else {
-        files(base);
+        files(base, size, entry);
     }
     leonida_lua::start();
 }
@@ -49,7 +52,7 @@ pub fn tick() {
     leonida_lua::tick();
 }
 
-fn files(base: usize) {
+fn files(base: usize, size: u32, entry: u32) {
     let dirs = mod_files::dirs();
     let is_mod = |file: &Path| file.is_file() && (mod_files::has_ext(file, "dll") || mod_files::has_ext(file, "asi"));
     let names: Vec<String> = dirs
@@ -67,27 +70,92 @@ fn files(base: usize) {
             Some(is) => tracing::warn!("mods: {} is {:?}, which works with the usual engine only: it is not loaded", proxy.display(), is.tool),
         }
     }
-    // (This one looks for the game by itself once it runs.)
-    loaders.extend(mod_files::fills_the_pause_menu().and(beside).map(|dir| dir.join("xinput1_4.dll")));
-    if names.is_empty() && loaders.is_empty() {
+    let menu = mod_files::fills_the_pause_menu();
+    if names.is_empty() && loaders.is_empty() && menu.is_none() {
         return;
     }
     // (Before them: one that ends the program as it is loaded is then the last thing the log has.)
-    tracing::info!("mods: loading {}", loaders.iter().map(|file| file.display().to_string()).chain(names).collect::<Vec<_>>().join(", "));
+    tracing::info!("mods: loading {}", loaders.iter().map(|file| file.display().to_string()).chain(menu.map(str::to_owned)).chain(names).collect::<Vec<_>>().join(", "));
     let before = ours(base);
     let host = crate::host_name::apply();
+    // (The name the player gave it goes before.)
+    let program = beside.as_ref().map(|dir| dir.join("leonida.exe")).filter(|_| host.shown_as().is_none());
+    let shown = program.and_then(|path| crate::host_name::apply_path(&path));
+    if let Some(dir) = &beside {
+        mod_files::also_look_in(dir);
+    }
     for loader in loaders {
         match mod_files::load_library(&loader) {
             Ok(()) => tracing::info!("mods: {} is loaded", loader.display()),
             Err(code) => tracing::warn!("mods: {} does not load (Windows error {code})", loader.display()),
         }
     }
-    mod_files::load_dirs(&dirs);
+    mod_files::start_the_menu_host(beside.as_deref(), &dirs, base, size as usize);
+    // (That loader was given the size as it is.)
+    let header = if mod_files::is_loaded("vise_core.dll") { None } else { Header::as_its_maker_made_it(base, size, entry) };
+    mod_files::load_dirs(&dirs, |_| true);
+    drop(shown);
     drop(host);
-    let watches = move || watch(base, &before);
+    let watches = move || {
+        // (Threads they began look at it too, right away.)
+        std::thread::sleep(HEADER_STAYS);
+        drop(header);
+        watch(base, &before)
+    };
     if let Err(e) = std::thread::Builder::new().name("mods' changes".into()).stack_size(256 << 10).spawn(watches) {
         tracing::warn!("mods: what they change in vain is not said: {e}");
     }
+}
+
+/// How long the mods' own threads have to look at the header.
+const HEADER_STAYS: Duration = Duration::from_secs(3);
+
+/// In the header of the game's program in memory: its size and where it begins, as its maker made them. Ours is larger, with a part of our own at its end,
+/// and begins elsewhere; mods that know the game's build by those two numbers would take it for another. The size is put back when this is dropped: what
+/// lies in that part must count as the program's own again.
+struct Header {
+    size: usize,
+    was: u32,
+}
+
+impl Header {
+    /// `None` where the header is not such a one.
+    fn as_its_maker_made_it(base: usize, size: u32, entry: u32) -> Option<Header> {
+        const BEGINS: usize = 0x28;
+        const SIZE: usize = 0x50;
+        let u32_at = |at: usize| Some(u32::from_le_bytes(mem::read_vec(at, 4)?.try_into().ok()?));
+        let head = base + usize::try_from(u32_at(base + 0x3c)?).ok().filter(|at| *at < 0xf00)?;
+        let was = u32_at(head + SIZE)?;
+        if u32_at(head)? != u32::from_le_bytes(*b"PE\0\0") || size == 0 || was <= size {
+            return None;
+        }
+        let header = Header { size: head + SIZE, was };
+        (put(header.size, size) && put(head + BEGINS, entry)).then(|| {
+            tracing::info!("mods: for {} s the game's program says it has {size:#x} bytes, as it was made, not {was:#x}", HEADER_STAYS.as_secs());
+            header
+        })
+    }
+}
+
+impl Drop for Header {
+    fn drop(&mut self) {
+        put(self.size, self.was);
+    }
+}
+
+/// Writes a number into the program's header, which is for reading otherwise.
+fn put(at: usize, number: u32) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    let mut how = 0;
+    // SAFETY: the four bytes were read before; they lie in one page, aligned, and are written whole.
+    unsafe {
+        if VirtualProtect(at as *const _, 4, PAGE_READWRITE, &mut how) == 0 {
+            return false;
+        }
+        (*(at as *const std::sync::atomic::AtomicU32)).store(number, std::sync::atomic::Ordering::Release);
+        VirtualProtect(at as *const _, 4, how, &mut how);
+    }
+    true
 }
 
 /// A function of the game's this engine does itself, with its code as we leave it.
@@ -169,6 +237,26 @@ fn module_of(address: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A header of a page of ours: the maker's two numbers stand in it for a while, then the size is ours again.
+    #[test]
+    fn the_header_has_its_makers_numbers_for_a_while() {
+        #[repr(align(4096))]
+        struct Page([u8; 4096]);
+        let mut page = Box::new(Page([0; 4096]));
+        page.0[0x3c] = 0x80;
+        page.0[0x80..0x84].copy_from_slice(b"PE\0\0");
+        page.0[0xa8..0xac].copy_from_slice(&0x9000u32.to_le_bytes());
+        page.0[0xd0..0xd4].copy_from_slice(&0xa000u32.to_le_bytes());
+        let base = &raw const *page as usize;
+        let numbers = || [0xa8, 0xd0].map(|at| u32::from_le_bytes(mem::read_vec(base + at, 4).unwrap().try_into().unwrap()));
+        assert!(Header::as_its_maker_made_it(base, 0xa000, 0x1000).is_none(), "it is as large");
+        let header = Header::as_its_maker_made_it(base, 0x8000, 0x1000).expect("a larger one");
+        assert_eq!(numbers(), [0x1000, 0x8000]);
+        drop(header);
+        assert_eq!(numbers(), [0x1000, 0xa000]);
+        assert!(Header::as_its_maker_made_it(base + 0x10, 0x8000, 0x1000).is_none(), "no header");
+    }
 
     #[test]
     fn a_mods_hook_is_followed_to_its_library() {
