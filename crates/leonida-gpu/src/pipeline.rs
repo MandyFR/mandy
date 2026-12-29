@@ -833,6 +833,12 @@ pub fn still_making() -> bool {
     making() != 0
 }
 
+/// Host pipelines there are since the start, compiled or from their blob.
+pub(crate) fn there() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    library::MADE.load(Relaxed) + library::LOADED.load(Relaxed)
+}
+
 /// Pipelines the driver really compiled (a making of 20 ms or more) in about
 /// the last two seconds: what the F3 pill shows as compiling. [`making`]
 /// counts the queue, which also holds pipelines that come from the driver's

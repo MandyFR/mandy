@@ -50,7 +50,7 @@ pub(crate) use imports::Ours;
 pub(crate) use memory::{Allocate, Free, allocator};
 pub use movies::libraries;
 pub(crate) use leonida_native_core::patience::Patience;
-pub(crate) use saves::{copy_to as copy_saves, roomy};
+pub(crate) use saves::{copy_to as copy_saves, free_on_disk, roomy};
 pub(crate) use skip::skip_films;
 pub(crate) use threads::{hold_render_threads, somebody_waits};
 pub(crate) use title::own_ultimate_edition;

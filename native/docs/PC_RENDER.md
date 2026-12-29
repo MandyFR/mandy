@@ -829,7 +829,8 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
 
 * **`compiled.rs`: what the driver made** (its "cached blob") is kept in `pipelines/pc/` of the cache folder: `pipelines.bin` with the blobs one
   behind the other, `pipelines.list` with a line of 48 bytes for each. Both only grow, a blob first and its line behind it, so breaking off costs one
-  pipeline at the most. They begin with the card, the driver's version and the build of Direct3D (the program's own, `D3D12\D3D12Core.dll`; what
+  pipeline at the most. Behind a preparation that ends whole, what no version asks for any more goes and the rest moves together (`unused.rs`); the version
+  before keeps its own on a drive with 30 GB free (`LEONIDA_CACHE_CLEANUP=0`: everything stays). They begin with the card, the driver's version and the build of Direct3D (the program's own, `D3D12\D3D12Core.dll`; what
   one build kept another refuses, Windows' own too): with another one both begin anew. The name of a blob is made of the
   pipeline's description, its root signature and the digests of both programs, so a changed program makes only its own pipelines compile again.
   A blob the driver refuses is counted and made anew. From disk a pipeline takes about a millisecond, but only if its other half is there, too:

@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use leonida_native_menu::hud::{Fg, FgOff, FgRun, Level, Limit, Making, PanelData, PillData, Ram, Tech, Up};
+use leonida_native_menu::hud::{Fg, FgOff, FgRun, Kinds, Level, Limit, Making, PanelData, PillData, Ram, Tech, Up};
 use leonida_native_menu::shown::Live;
 use leonida_native_menu::Painter;
 
@@ -235,7 +235,9 @@ impl Shown {
             painter.pill(&PillData { fps, per, making, shaders_left }, picture)
         } else {
             let mb = |bytes: u64| bytes >> 20;
+            let kept = render::figures::kept();
             let data = PanelData {
+                engine: "f3.engine.native",
                 fps,
                 per,
                 limit: self.holds.now,
@@ -245,6 +247,14 @@ impl Shown {
                 times: self.numbers.last.clone(),
                 latency: leonida_core::latency::newest(),
                 vram: self.numbers.card_memory.map(|[has, may]| (mb(has), mb(may))),
+                kinds: Some(Kinds {
+                    textures: mb(kept.files + kept.later + kept.free),
+                    drawn: mb(kept.drawn),
+                    buffers: mb(kept.buffers),
+                    rays: mb(render::figures::for_rays()),
+                }),
+                longest: self.numbers.longest,
+                pipelines: Some(render::figures::counted().pipelines).filter(|&n| n > 0),
                 ram: self.numbers.memory.map(|[game, free]| Ram { game: mb(game), free: mb(free), total: mb(super::load::all_memory()) }),
                 preset: crate::start::shown_as(),
                 render: made.upscaler.map(|(_, drawn)| drawn),

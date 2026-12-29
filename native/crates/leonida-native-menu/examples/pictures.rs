@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use leonida_native_menu::does::Pad;
-use leonida_native_menu::hud::{Fg, FgRun, Limit, Making, PanelData, PillData, Ram, Tech, Up};
+use leonida_native_menu::hud::{Fg, FgRun, Kinds, Limit, Making, PanelData, PillData, Ram, Tech, Up};
 use leonida_native_menu::shown::Live;
 use leonida_native_menu::{Act, Engine, Functions, Menu, Painted, Painter, shade, trainer, trainer_picture};
 
@@ -134,6 +134,7 @@ fn main() {
     };
     let pill = PillData { fps: 47.0, per: 1, making: making(), shaders_left: 0 };
     let panel = PanelData {
+        engine: "f3.engine.native",
         fps: 47.0,
         per: 1,
         limit: Some(Limit::Card),
@@ -143,8 +144,11 @@ fn main() {
         times: (0..700).map(|i| if i == 618 { 41.0 } else { 21.2 + (i as f32 * 0.9).sin() * 0.6 }).collect(),
         latency: Some(41.6),
         vram: Some((6_560, 7_170)),
+        kinds: Some(Kinds { textures: 2_900, drawn: 1_350, buffers: 1_100, rays: 420 }),
+        longest: Some(76.4),
+        pipelines: Some(3_916),
         ram: Some(Ram { game: 13_700, free: 9_500, total: 32_400 }),
-        preset: "Series X",
+        preset: "PS5 Pro",
         render: Some([1706, 960]),
         output: [2560, 1440],
         making: making(),

@@ -152,7 +152,7 @@ fn record(words: &[u8], kind: u32) -> Vec<u8> {
 }
 
 /// Puts another file in the place of one, or leaves that.
-fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(super) fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let beside = path.with_extension("new");
     let mut file = File::create(&beside)?;
     file.write_all(bytes)?;
