@@ -595,6 +595,7 @@ extern "system" fn made(job: usize, record: usize, number: u32, index: u32, coun
     if let Some(s) = STATE.get() {
         if index == 0 {
             super::object_room::look();
+            super::lamps::frame_begins();
             s.begins();
         }
         s.jobs.fetch_add(1, Relaxed);

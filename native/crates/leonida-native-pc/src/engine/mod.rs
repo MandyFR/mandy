@@ -27,6 +27,7 @@ pub(crate) mod hour;
 mod instance_list;
 mod job_share;
 pub(crate) mod jobs;
+mod lamps;
 pub mod map_cursor;
 #[cfg(test)]
 mod mapped;
@@ -160,6 +161,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         view_angle::install(base)?;
         crowds::install(base, hooks)?;
         steady_places::install(crate::title::BUILD, base);
+        // (Only looks, and only if it is asked for: `LEONIDA_NATIVE_LAMPS_AT_REST=1`.)
+        lamps::install(crate::title::BUILD, base);
         car_detail::install(base, hooks)?;
         rain_range::install(base, hooks)?;
         reflection_tiles::install(base, hooks)?;
