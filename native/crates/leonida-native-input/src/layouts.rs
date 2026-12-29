@@ -108,6 +108,12 @@ const CLICKS: [(&str, Names, &str); 2] = [("LT", &["aim_key", "lt"], "Mouse2"), 
 /// Keys that press the pad's cross in an earlier port's layouts without a row that says so.
 const UNSAID: &[(&str, &str)] = &[("DpadUp", "1"), ("DpadDown", "2"), ("DpadLeft", "3"), ("DpadRight", "4")];
 
+/// Lines of an earlier port's file that are no keys, though their values can look like one: `keyboard_driving = 1` is not the key 1.
+const NO_KEYS: &[&str] = &[
+    "profile", "enabled", "sensitivity", "mouse_sensitivity", "invert_y", "wheel_invert", "keyboard_driving", "vehicle_auto_center", "gas_rise_ms",
+    "gas_fall_ms", "walk_scale",
+];
+
 /// An earlier port's file, as `controls_ini` reads one.
 type Said = HashMap<String, String>;
 
@@ -152,7 +158,8 @@ fn composed(said: &Said, rows: Rows) -> Vec<(&'static str, String)> {
     }
     // (One the player has given to anything else stays with that.)
     for &(line, name) in UNSAID {
-        let taken = said.values().filter_map(|value| keys(value)).flatten().chain(all.iter().flat_map(|(_, on)| on.iter().copied())).any(|has| key(has) == key(name));
+        let named = said.iter().filter(|(line, _)| !NO_KEYS.contains(&line.as_str())).filter_map(|(_, value)| keys(value)).flatten();
+        let taken = named.chain(all.iter().flat_map(|(_, on)| on.iter().copied())).any(|has| key(has) == key(name));
         if !taken && let Some((_, on)) = all.iter_mut().find(|(has, _)| *has == line) {
             on.push(name);
         }

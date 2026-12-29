@@ -2189,7 +2189,6 @@ impl Files {
     }
 
     pub(crate) fn frame(&self) {
-        self.card.begins();
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         // (Most frames nothing leaves: those need not wait for whoever has the handles.)
         if now < self.first_left.load(Relaxed).saturating_add(FRAMES) {

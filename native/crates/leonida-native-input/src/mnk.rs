@@ -3189,6 +3189,9 @@ mod tests {
         let up_to_3 = [("profile", "custom"), ("dpad_up", "Up"), ("interact", "none"), ("phone", "2")];
         assert_eq!(cross(&up_to_3), ["Up, 1", "Down", "Left, 3", "Right, 4"], "2 is another row's");
         assert!(rows(&[("profile", "mandy")]).is_empty(), "Mandy's own layout has none");
+        // The numbers of settings are no keys.
+        let settings = [("profile", "custom"), ("dpad_up", "Up, T"), ("interact", "none"), ("keyboard_driving", "1"), ("sensitivity", "2"), ("vehicle_auto_center", "3"), ("gas_rise_ms", "4")];
+        assert_eq!(cross(&settings), ["Up, T, 1", "Down, 2", "Left, 3", "Right, 4"]);
     }
 
     #[test]
