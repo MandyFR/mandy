@@ -2017,6 +2017,18 @@ pub struct TexturePool {
     pub table_made: usize,
 }
 
+/// Where a tree gives way to its flat stand-in (`apps/leonida` `trees.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct Trees {
+    /// How many times as far at each of the four qualities: four numbers of 32 bits, and what stands there.
+    pub factors: usize,
+    pub stock: [f32; 4],
+    /// `vmovss xmm0, [the metres over which both are drawn]`, for trees alone.
+    pub length: Function,
+    /// A 10 among the title's numbers.
+    pub ten: usize,
+}
+
 /// The title's request to clear its light cache (`apps/leonida` `light_cache.rs`).
 #[derive(Debug, Clone, Copy)]
 pub struct LightCache {
@@ -2486,6 +2498,8 @@ pub struct Hooks {
     pub glass_under_water: Option<Load>,
     /// The title's request to clear its light cache, which it loses (`apps/leonida` `light_cache.rs`).
     pub light_cache: Option<LightCache>,
+    /// Where a tree gives way to its flat stand-in.
+    pub trees: Option<Trees>,
     /// The exposure's jump as the player's phone comes out.
     pub phone_exposure: Option<PhoneExposure>,
     /// The far corners of the view, which swing in single precision.
@@ -3706,6 +3720,12 @@ const HOOKS: &[Hooks] = &[Hooks {
     light_cache: Some(LightCache {
         asks: Load { rva: 0x570_97D1, old: Code::new(7, 0x2c37_9464_c069_6781), at: 2, to: &[0x01], new: Code::new(7, 0x7bb7_3532_1d9d_e0ea) },
         decides: Function { rva: 0x22_CCDE, entry: Code::new(6, 0x889c_87ab_40a7_9a60), rip_relative: &[] },
+    }),
+    trees: Some(Trees {
+        factors: 0x620_34B8,
+        stock: [1.0, 1.0, 1.5, 2.0],
+        length: Function { rva: 0x35A_40D8, entry: Code::new(9, 0x8a9f_2498_f21d_6f84), rip_relative: &[] },
+        ten: 0x615_9BD0,
     }),
     phone_exposure: Some(PhoneExposure {
         // sub rsp, 28h; mov edx, ecx.

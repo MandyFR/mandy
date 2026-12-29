@@ -1522,3 +1522,8 @@ and, for the usual engine, `../crates/leonida-gpu/src/driverthreads.rs` (`one_by
 clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After Tequila 0.8.2 (`dc9231d5`, GPL-3.0-or-later).
+
+`../apps/leonida/src/trees.rs`
+
+- After KittenSX 0.0.12 by way of WingVIn (`246e034a`, `tree_handoff.rs`: the four factors) and Tequila 0.8.2 (`ab869c2b`, `tree_fade.rs`: the ten metres),
+  GPL-3.0-or-later.
