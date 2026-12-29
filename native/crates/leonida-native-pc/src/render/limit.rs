@@ -13,7 +13,7 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 /// Bytes the player wants in use on the card at the most (0: what Windows gives).
 static MOST: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the card that other programs hold, as last taken.
-static OTHERS: AtomicU64 = AtomicU64::new(0);
+static HELD: AtomicU64 = AtomicU64::new(0);
 /// They follow by steps of this at the least: what others hold goes up and down a little all the time.
 const STEP: u64 = 128 << 20;
 static BESIDE: AtomicBool = AtomicBool::new(false);
@@ -48,11 +48,11 @@ pub(crate) fn is_set() -> bool {
 
 /// Other programs hold so many bytes of the card now.
 pub(crate) fn others_hold(bytes: u64) {
-    let was = OTHERS.load(Relaxed);
+    let was = HELD.load(Relaxed);
     if bytes.abs_diff(was) < STEP {
         return;
     }
-    OTHERS.store(bytes, Relaxed);
+    HELD.store(bytes, Relaxed);
     if is_set() {
         tracing::info!("PC renderer: the card's memory: other programs hold {} MiB, {} are the game's", bytes >> 20, of(u64::MAX) >> 20);
     }
@@ -62,7 +62,7 @@ pub(crate) fn others_hold(bytes: u64) {
 pub(crate) fn of(bytes: u64) -> u64 {
     match MOST.load(Relaxed) {
         0 => bytes,
-        most => bytes.min(ours(most, OTHERS.load(Relaxed))),
+        most => bytes.min(ours(most, HELD.load(Relaxed))),
     }
 }
 
