@@ -47,6 +47,7 @@
         "f3.kind.textures": "纹理",
         "f3.kind.drawn": "渲染",
         "f3.kind.buffers": "缓冲区",
+        "f3.kind.rays": "光线追踪",
         "f3.kind.other": "其他",
         "f3.kind.left": "空闲",
         "f3.pipelines": "管线",

@@ -47,6 +47,7 @@
         "f3.kind.textures": "Textures",
         "f3.kind.drawn": "Rendu",
         "f3.kind.buffers": "Tampons",
+        "f3.kind.rays": "Ray tracing",
         "f3.kind.other": "Autre",
         "f3.kind.left": "Libre",
         "f3.pipelines": "Pipelines",

@@ -43,6 +43,7 @@
         "f3.kind.textures": "Tekstury",
         "f3.kind.drawn": "Render",
         "f3.kind.buffers": "Bufory",
+        "f3.kind.rays": "Ray tracing",
         "f3.kind.other": "Inne",
         "f3.kind.left": "Wolne",
         "f3.pipelines": "Potoki",

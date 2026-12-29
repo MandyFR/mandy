@@ -44,6 +44,7 @@
         "f3.kind.textures": "Dokular",
         "f3.kind.drawn": "Render",
         "f3.kind.buffers": "Tampon",
+        "f3.kind.rays": "Ray tracing",
         "f3.kind.other": "Diğer",
         "f3.kind.left": "Boş",
         "f3.pipelines": "Pipeline",

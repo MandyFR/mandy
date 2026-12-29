@@ -46,6 +46,7 @@
     "f3.kind.textures": "Текстуры",
     "f3.kind.drawn": "Рендер",
     "f3.kind.buffers": "Буферы",
+    "f3.kind.rays": "Лучи",
     "f3.kind.other": "Прочее",
     "f3.kind.left": "Свободно",
     "f3.pipelines": "Конвейеры",

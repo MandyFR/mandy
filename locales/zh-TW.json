@@ -46,6 +46,7 @@
         "f3.kind.textures": "紋理",
         "f3.kind.drawn": "繪製",
         "f3.kind.buffers": "緩衝區",
+        "f3.kind.rays": "光線追蹤",
         "f3.kind.other": "其他",
         "f3.kind.left": "可用",
         "f3.pipelines": "管線",

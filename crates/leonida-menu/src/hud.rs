@@ -533,7 +533,7 @@ impl Kinds {
             ("f3.kind.textures", self.textures, KINDS[0]),
             ("f3.kind.drawn", self.drawn, KINDS[1]),
             ("f3.kind.buffers", self.buffers, KINDS[2]),
-            ("f3.ray_tracing", self.rays, KINDS[3]),
+            ("f3.kind.rays", self.rays, KINDS[3]),
             ("f3.kind.other", used.saturating_sub(counted), KINDS[4]),
         ]
     }
@@ -1349,7 +1349,7 @@ mod tests {
         let sizes = "1706\u{d7}960 \u{2192} 2560\u{d7}1440";
         assert_eq!(row(&data, "setting.resolution.label"), Some((sizes.into(), ink::TEXT)));
         assert_eq!(row(&data, "DLSS 4"), Some(("menu.choice.quality".into(), ink::TEXT)));
-        let bars = |d: &PanelData| parts(d, 1080, keys).iter().filter(|p| matches!(p, Part::Bar(_))).count();
+        let bars = |d: &PanelData| parts(d, 1080, keys).iter().filter(|p| matches!(p, Part::Bar(_) | Part::Kinds(_))).count();
         assert_eq!(bars(&data), 1);
         // The PC's memory nearly full: what is left of it, and its bar.
         let short = PanelData { ram: Some(Ram { game: 11_300, free: 1_430, total: 16_200 }), ..full() };

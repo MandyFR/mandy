@@ -47,6 +47,7 @@
         "f3.kind.textures": "Texturen",
         "f3.kind.drawn": "Rendering",
         "f3.kind.buffers": "Puffer",
+        "f3.kind.rays": "Raytracing",
         "f3.kind.other": "Sonstiges",
         "f3.kind.left": "Frei",
         "f3.pipelines": "Pipelines",
