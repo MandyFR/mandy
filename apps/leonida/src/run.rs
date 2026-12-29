@@ -307,6 +307,11 @@ pub fn run(
     crate::raw_reflections::install(&hash, image.base());
     crate::world_light::install(&hash, image.base());
     crate::no_rays::install(&hash, image.base());
+    // Where the title keeps its clock, for the estimate that stands in for its rays (`leonida_gpu`'s `ambient`).
+    if let Some(weather) = leonida_game::hooks::hooks(&hash).and_then(|h| h.weather) {
+        // SAFETY: the clock of this exact image (its hash), mapped at that base for the run.
+        unsafe { leonida_gpu::title_clock_at(image.base() + weather.schedule.clock) };
+    }
     crate::glass_under_water::install(&hash, image.base());
     crate::light_cache::install(&hash, image.base());
     crate::trees::install(&hash, image.base());

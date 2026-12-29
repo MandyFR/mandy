@@ -2,14 +2,16 @@
 //!
 //! The title lights what no lamp and no sun reaches by rays alone. Where they find nothing it is left with the sky's light
 //! outdoors, black rooms, a veil of sky in the air of a room, white specks on dust, and the sky on every shiny floor. Right
-//! behind five of its programs, passes of ours put an estimate in the place of what those rays gave:
+//! behind six of its programs, passes of ours put an estimate in the place of what those rays gave:
 //! - **the light the visible surfaces send out**, which the title keeps for itself ([`Role::Radiance`]), is taken in 64x36
 //!   cells, each put where its light is, with a slow mean of the last seconds;
 //! - **the indirect light** ([`Role::Resolve`]): every point of the picture gets the mean of the cells, each by the share of
 //!   its surroundings it covers, by its facing, shaded in creases;
 //! - **the air, and particles and glass** ([`Role::Air`], [`Role::Glass`]) get no more than the light around them;
 //! - **the reflections whose rays found nothing** ([`Role::Reflections`]) get the light around, no brighter than the sky
-//!   they had. What the screen shows is reflected as before.
+//!   they had. What the screen shows is reflected as before;
+//! - **the light the title measures at a few places** ([`Role::Measured`]), by which it lights a phone's screen and turns
+//!   lamps on, is no less than so many times the light around, by the hour of its day ([`part_measured`]).
 //!
 //! What it is not: what is off the screen lights nothing, no one bounce is followed, and a mirror stays a picture of the sky.
 //!
@@ -25,6 +27,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -34,6 +37,9 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::resource::HostTexture;
 use crate::rr::decode::{self, Pass};
+
+mod hour;
+pub use hour::title_clock_at;
 
 /// The title's programs a pass follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,11 +54,13 @@ pub(crate) enum Role {
     Glass,
     /// Gives the reflections' rays that found nothing the sky.
     Reflections,
+    /// Measures the light at places of the title's choosing.
+    Measured,
 }
 
-const ROLES: [Role; 5] = [Role::Radiance, Role::Resolve, Role::Air, Role::Glass, Role::Reflections];
+const ROLES: [Role; 6] = [Role::Radiance, Role::Resolve, Role::Air, Role::Glass, Role::Reflections, Role::Measured];
 
-const PROGRAMS: [(&str, Role); 10] = [
+const PROGRAMS: [(&str, Role); 11] = [
     ("e6d8226a6870f577", Role::Radiance),
     ("2fc5d11ece80c884", Role::Resolve),
     ("34fb51b8a0312e82", Role::Resolve),
@@ -63,6 +71,7 @@ const PROGRAMS: [(&str, Role); 10] = [
     ("b7de1a805fbbac3c", Role::Air),
     ("0b922bb75dab88ed", Role::Glass),
     ("06bb6e728c7c99bf", Role::Reflections),
+    ("b957ea3d24638c72", Role::Measured),
 ];
 
 impl Role {
@@ -79,6 +88,8 @@ const RADIANCE: Place = (1, 16);
 const AIR: Place = (1, 32);
 const GLASS: Place = (1, 24);
 const REFLECTED: Place = (1, 104);
+/// The buffer of the light measured at places, how many of them there are being the program's first root constant.
+pub(crate) const MEASURED: Place = (1, 24);
 /// The resolve's depth, and its two outputs: its light packed in 32 bits, or as it is.
 const DEPTH: Place = (0, 688);
 const RESOLVED: [Place; 2] = [(1, 184), (1, 176)];
@@ -101,6 +112,54 @@ fn share_of(value: Option<&str>) -> Option<f32> {
 const SHARE: f32 = 0.8;
 /// The most of the light around a reflection may have.
 const REFLECTED_SHARE: f32 = 0.5;
+
+/// The bytes of one place's light, and by how much more than the light around it is lit: with less a phone's screen is dark.
+const MEASURED_BYTES: u64 = 56;
+const MEASURED_TIMES: f32 = 3.0;
+/// The part of the light around that such a place has at night. Not all of it: lamps of the title go by the same places, and
+/// are off where it is light. The light around is the picture's mean, with the lamps in it, so at night a lamp put itself out
+/// by it (on at 0.15 of it, off at a third, on a terrace).
+const AT_NIGHT: f32 = 0.125;
+
+/// And by day, when lamps are off anyway: a place out of doors has the sun and the sky, which the light around, sent out by
+/// what they fall on, is a small part of. With 1 a phone's screen had an eighth to a thirteenth of its brightness with rays.
+const BY_DAY: f32 = 10.0;
+
+/// How many times the light around a place has at the least at this hour: [`BY_DAY`], and [`AT_NIGHT`] while lamps are on.
+/// In the hour between it goes by the same factor each minute, so that it is still low when they come on. (Without an hour
+/// it is night.)
+fn part_measured(hour: Option<f32>) -> f32 {
+    let day = hour.map_or(0.0, |h| (h - 6.0).min(20.0 - h).clamp(0.0, 1.0));
+    AT_NIGHT * (BY_DAY / AT_NIGHT).powf(day)
+}
+
+/// For how long what the pass gave a place before the hour lowered it is told from the title's own light: the title mixes it
+/// into what it measures next, so that lamps stayed off for more than 25 seconds when the clock went from noon to the night.
+const PAST_FOR: Duration = Duration::from_secs(1);
+
+/// The greatest [`part_measured`] of the last one to two [`PAST_FOR`].
+struct Past {
+    since: Option<Instant>,
+    before: f32,
+    most: f32,
+}
+
+static PAST: Mutex<Past> = Mutex::new(Past::NONE);
+
+impl Past {
+    const NONE: Past = Past { since: None, before: 0.0, most: 0.0 };
+
+    /// The part is `part` at `at`: up to how many times the light around may be of an earlier one, nothing where none was
+    /// greater. Twice as far over it as that was, for the light around goes down after a jump of the clock too, but slowly.
+    fn over(&mut self, part: f32, at: Instant) -> f32 {
+        if self.since.is_none_or(|since| at.duration_since(since) >= PAST_FOR) {
+            *self = Past { since: Some(at), before: self.most, most: part };
+        }
+        self.most = self.most.max(part);
+        let over = self.before.max(self.most) - part;
+        if over > 0.0 { part + 2.0 * over } else { 0.0 }
+    }
+}
 
 static ARMED: AtomicBool = AtomicBool::new(false);
 /// The share, as its bits.
@@ -134,9 +193,10 @@ enum Of {
     Raise,
     Air,
     Mirrored,
+    Measured,
 }
 
-const PASSES: [(Of, &str); 8] = [
+const PASSES: [(Of, &str); 9] = [
     (Of::Keep, "KEEP"),
     (Of::Mean, "MEAN"),
     (Of::Place, "PLACE"),
@@ -145,6 +205,7 @@ const PASSES: [(Of, &str); 8] = [
     (Of::Raise, "RAISE"),
     (Of::Air, "AIR"),
     (Of::Mirrored, "MIRRORED"),
+    (Of::Measured, "MEASURED"),
 ];
 
 const SOURCE: &str = include_str!("ambient.hlsl");
@@ -242,6 +303,8 @@ pub(crate) struct Ran<'a> {
     pub(crate) frame: Option<(ID3D12Resource, u64)>,
     /// Its first root constant, if it has any.
     pub(crate) first: Option<u32>,
+    /// Where the card wrote the light of its places ([`MEASURED`]), and how many bytes there are: the measuring one's alone.
+    pub(crate) places: Option<(ID3D12Resource, u64, u64)>,
 }
 
 /// A texture of the title's, and the format it is seen in here.
@@ -321,9 +384,28 @@ struct Run<'a> {
     depth: Option<Seen<'a>>,
     frame: Option<(&'a ID3D12Resource, u64)>,
     writes: [Option<Seen<'a>>; 2],
+    /// The light of places, written in a buffer, from this byte on: in the place of our points.
+    places: Option<(&'a ID3D12Resource, u64)>,
     words: [u32; WORDS],
     /// Each with its groups.
     passes: &'a [(Of, [u32; 3])],
+}
+
+impl Run<'_> {
+    /// What the third buffer of the passes is: the light of places, else our `points`.
+    fn third(&self, points: &ID3D12Resource) -> u64 {
+        // SAFETY: live buffers' addresses.
+        unsafe { self.places.map_or_else(|| points.GetGPUVirtualAddress(), |(buffer, at)| buffer.GetGPUVirtualAddress() + at) }
+    }
+}
+
+/// The constants of the pass over `count` places' light at `hour`, `past` the parts before.
+fn words_measured(share: f32, count: u32, hour: Option<f32>, past: &mut Past, at: Instant) -> [u32; WORDS] {
+    let mut words = words(share * MEASURED_TIMES, [count, 1, 1], 0);
+    let part = part_measured(hour);
+    words[8] = part.to_bits();
+    words[10] = past.over(part, at).to_bits();
+    words
 }
 
 fn words(share: f32, size: [u32; 3], bound: u32) -> [u32; WORDS] {
@@ -366,6 +448,7 @@ fn recorded(list: &HostList, passes: &Passes, role: Role, ran: &Ran<'_>) -> Resu
                 depth: None,
                 frame: None,
                 writes: [Some(light.seen()), None],
+                places: None,
                 words: words(share, light.size, 0),
                 passes: &[(Of::Keep, [64, 36, 1]), (Of::Mean, [1, 1, 1])],
             };
@@ -390,6 +473,7 @@ fn recorded(list: &HostList, passes: &Passes, role: Role, ran: &Ran<'_>) -> Resu
                 depth: Some(depth.seen()),
                 frame: ran.frame.as_ref().map(|(buffer, at)| (buffer, *at)),
                 writes: [&as_packed, &as_it_is].map(|b| b.as_ref().map(Bound::seen)),
+                places: None,
                 words: words(share, size, bound),
                 passes: &[
                     (Of::Place, [8, 9, 1]),
@@ -413,6 +497,7 @@ fn recorded(list: &HostList, passes: &Passes, role: Role, ran: &Ran<'_>) -> Resu
                 depth: None,
                 frame: None,
                 writes: [Some(light.seen()), None],
+                places: None,
                 words: words(share, light.size, 0),
                 passes: &[(Of::Air, over(light.size, [8, 8, 2]))],
             };
@@ -428,11 +513,30 @@ fn recorded(list: &HostList, passes: &Passes, role: Role, ran: &Ran<'_>) -> Resu
                 depth: None,
                 frame: None,
                 writes: [Some(light.seen()), None],
+                places: None,
                 words: words(REFLECTED_SHARE, light.size, 0),
                 passes: &[(Of::Mirrored, over(light.size, [8, 8, 1]))],
             };
             record(list, passes, role, &run)?;
             list.hold(Box::new(light.copy));
+        }
+        Role::Measured => {
+            let (buffer, at, bytes) = ran.places.as_ref().ok_or("the light of its places is not where it is known")?;
+            let held = (bytes / MEASURED_BYTES).min(32 * u64::from(D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION)) as u32;
+            let count = ran.first.ok_or("how many places it measures is not known")?.min(held);
+            if count == 0 || !at.is_multiple_of(4) {
+                return Err("");
+            }
+            let run = Run {
+                depth: None,
+                frame: None,
+                writes: [None, None],
+                places: Some((buffer, *at)),
+                words: words_measured(share, count, hour::now(), &mut PAST.lock().unwrap_or_else(|e| e.into_inner()), Instant::now()),
+                passes: &[(Of::Measured, [count.div_ceil(32), 1, 1])],
+            };
+            record(list, passes, role, &run)?;
+            list.keep(buffer);
         }
     }
     Ok(())
@@ -508,7 +612,7 @@ fn record(list: &HostList, passes: &Passes, role: Role, run: &Run<'_>) -> Result
             l.SetComputeRoot32BitConstants(0, WORDS as u32, run.words.as_ptr().cast(), 0);
             l.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
             l.SetComputeRootUnorderedAccessView(2, passes.cells.GetGPUVirtualAddress());
-            l.SetComputeRootUnorderedAccessView(3, passes.points.GetGPUVirtualAddress());
+            l.SetComputeRootUnorderedAccessView(3, run.third(&passes.points));
             l.Dispatch(x, y, z);
         }
     }
