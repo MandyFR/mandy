@@ -1361,6 +1361,11 @@ The lines of the first commit that named somebody, with their numbers there. The
 
 - 4: before the replacement's own source (`apps/darner/build.rs`).
 
+`shaders/replace/sound_rays.hlsli` (and, for the usual engine, `../shaders/replace/sound_rays.hlsli` and `emit_ray_sound` in
+`../crates/leonida-shader/src/emit/rayquery.rs`)
+
+- After WingVIn 0.1.17 (`246e034a`, `patches/windows/mesa.patch`, `ray_is_sound`, GPL-3.0-or-later): which rays the card is not given. There it is done in the driver.
+
 `crates/leonida-native-shader/src/emit/by_hash.rs` (`CABLES`)
 
 - After WingVIn 0.1.17 (`246e034a`, `crates/pengvin-gpu/src/d3d12x/cables.rs`, GPL-3.0-or-later): the noise that takes a thin

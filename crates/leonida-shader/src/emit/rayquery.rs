@@ -605,6 +605,12 @@ impl<'a> Lower<'a> {
     /// the non-negative `tmin` so `0.0 <= TMin <= TMax` holds unconditionally (in `self.cur`).
     fn ray_valid(&mut self, tmin: V, clamp_tmin: bool, tmax: V, origin: [V; 3], direction: [V; 3], in_heap: Option<V>) -> (V, V) {
         let (mut valid, tmin) = emit_ray_valid(&mut self.s, self.cur, tmin, clamp_tmin, tmax, origin, direction);
+        // amd-only: begin
+        if super::super::amd::RAY_SOUND.on() {
+            let sound = emit_ray_sound(&mut self.s, self.cur, origin, direction);
+            valid = self.s.m.bin(self.cur, Bin::And, valid, sound);
+        }
+        // amd-only: end
         if let Some(in_heap) = in_heap {
             let c = self.cur;
             valid = self.s.m.bin(c, Bin::And, valid, in_heap);
@@ -1151,6 +1157,27 @@ fn emit_ray_valid(
     (valid, clamped_tmin)
 }
 
+// amd-only: begin
+/// Whether a ray has a place and a way, in block `c`: `origin` and `direction` finite, and a component of `direction` that is not zero (one so small
+/// that a card may take it for zero counts as that). Told by the bits: a compiler may take a float to be a number.
+fn emit_ray_sound(s: &mut crate::emit::shader::Shader, c: usize, origin: [V; 3], direction: [V; 3]) -> V {
+    let (magnitude, infinity, least) = (s.m.i32(0x7fff_ffff), s.m.i32(f32::INFINITY.to_bits()), s.m.i32(f32::MIN_POSITIVE.to_bits()));
+    let i32t = s.t.i32;
+    let (mut finite, mut moves) = (s.m.bool(true), s.m.bool(false));
+    for (k, &v) in origin.iter().chain(&direction).enumerate() {
+        let bits = s.m.cast(c, Cast::Bitcast, v, i32t);
+        let bits = s.m.bin(c, Bin::And, bits, magnitude);
+        let below = s.m.cmp(c, pred::IULT, bits, infinity);
+        finite = if k == 0 { below } else { s.m.bin(c, Bin::And, finite, below) };
+        if k >= 3 {
+            let some = s.m.cmp(c, pred::IUGE, bits, least);
+            moves = if k == 3 { some } else { s.m.bin(c, Bin::Or, moves, some) };
+        }
+    }
+    s.m.bin(c, Bin::And, finite, moves)
+}
+// amd-only: end
+
 #[cfg(test)]
 mod ray_valid_tests {
     use super::*;
@@ -1194,6 +1221,9 @@ mod ray_valid_tests {
                 (12, 2) if ops[2] == Bin::Sub as u64 => (f(0) - f(1)).to_bits(),
                 (12, 2) if ops[2] == Bin::Mul as u64 => (f(0) * f(1)).to_bits(),
                 (12, 2) if ops[2] == Bin::And as u64 => read(0) & read(1),
+                // amd-only: begin
+                (12, 2) if ops[2] == Bin::Or as u64 => read(0) | read(1),
+                // amd-only: end
                 (12, 2) if ops[2] == Bin::Xor as u64 => read(0) ^ read(1),
                 (12, 2) if ops[2] == Bin::AShr as u64 => ((read(0) as i32) >> (read(1) & 31)) as u32,
                 (12, 3) if ops[2] == Cast::Bitcast as u64 => read(0),
@@ -1376,6 +1406,39 @@ mod ray_valid_tests {
             assert!(w[0] < w[1], "not strictly ordered: {keys:?}");
         }
     }
+
+    // amd-only: begin
+    /// A ray without a place or a way traces nothing on an AMD card ([`emit_ray_sound`]).
+    #[test]
+    fn a_ray_from_nowhere_or_to_nowhere_is_not_sound() {
+        let sound = |origin: [f32; 3], direction: [f32; 3]| {
+            [false, true].map(|ftz_mode| {
+                eval(ftz_mode, |s, c| {
+                    let (o, d) = (origin.map(|x| s.m.f32(x.to_bits())), direction.map(|x| s.m.f32(x.to_bits())));
+                    let v = emit_ray_sound(s, c, o, d);
+                    (v, v)
+                })
+                .0
+            })
+        };
+        let (at, up) = ([-1334.5, 819.0, 3.7], [0.0, 0.0, 1.0]);
+        for (o, d) in [(at, up), ([0.0; 3], [-1.0, 0.0, -0.0]), ([f32::MAX, 0.0, 0.0], [0.0, f32::MIN_POSITIVE, 0.0])] {
+            assert_eq!(sound(o, d), [1, 1], "{o:?} {d:?}");
+        }
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -f32::NAN] {
+            for k in 0..3 {
+                let with = |mut v: [f32; 3]| {
+                    v[k] = bad;
+                    v
+                };
+                assert_eq!([sound(with(at), up), sound(at, with(up))], [[0, 0]; 2], "{bad} at {k}");
+            }
+        }
+        for nowhere in [[0.0; 3], [-0.0; 3], [f32::from_bits(1), 0.0, -f32::from_bits(0x007f_ffff)]] {
+            assert_eq!(sound(at, nowhere), [0, 0], "{nowhere:?}");
+        }
+    }
+    // amd-only: end
 
     #[test]
     fn emit_ray_valid_rejects_inverted_subnormals_even_under_ftz() {

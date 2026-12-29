@@ -20,7 +20,7 @@
 //! before, which the layer takes with `LEONIDA_HLSL_COMMITTED_GUARD=0`. A source
 //! with one of the switches of `crates/leonida-gpu/src/title_forms.rs` likewise,
 //! into the folder named there. And every replacement a Radeon runs under Windows
-//! is compiled once more with `-Gis` into `exact/` (`EXACT` there). One that traces is compiled once more too, for the
+//! is compiled once more with `-Gis` into `exact/` (`EXACT` there), behind `shaders/replace/sound_rays.hlsli` where it traces. One that traces is compiled once more too, for the
 //! cards that take no ray query, with rays that all miss (`shaders/replace/no_rays.hlsli`) into `no-rays/` (`NO_RAYS`).
 //! A compiled file of an older source, or of a variant its source no longer
 //! has, is taken out of the folder, which a release is made of.
@@ -220,6 +220,8 @@ enum Form {
 
 /// The header that puts rays which all miss in the place of the card's.
 const MISSING_RAYS: &str = "no_rays.hlsli";
+/// The one that keeps a ray without a place or a way from the card, ahead of what a Radeon takes ([`EXACT`]).
+const SOUND_RAYS: &str = "sound_rays.hlsli";
 
 /// Whether the replacement source `source` of the folder `dir` traces, itself or in a header of that folder.
 fn traces(source: &str, dir: &Path) -> bool {
@@ -244,10 +246,15 @@ fn compile(
     let part = to.with_extension("dxil.part");
     // (dxc has no switch for a header ahead of the source: a file of two lines names both, beside the output.)
     let ahead = to.with_extension("hlsl.part");
-    if form == Form::NoRays {
+    let header = match form {
+        Form::Own => None,
+        Form::Exact => std::fs::read_to_string(from).is_ok_and(|text| traces(&text, from.parent().unwrap_or(Path::new(".")))).then_some(SOUND_RAYS),
+        Form::NoRays => Some(MISSING_RAYS),
+    };
+    if let Some(header) = header {
         let folder = from.parent().unwrap_or(Path::new(".")).to_string_lossy().replace('\\', "/");
         let name = from.file_name().unwrap_or_default().to_string_lossy();
-        let text = format!("#include \"{folder}/{MISSING_RAYS}\"\n#include \"{folder}/{name}\"\n");
+        let text = format!("#include \"{folder}/{header}\"\n#include \"{folder}/{name}\"\n");
         std::fs::write(&ahead, text).map_err(|e| format!("{}: {e}", ahead.display()))?;
     }
     let mut command = Command::new(dxc);
@@ -265,12 +272,12 @@ fn compile(
         command.arg("-Gis");
     }
     let run = command
-        .arg(if form == Form::NoRays { &ahead } else { from })
+        .arg(if header.is_some() { &ahead } else { from })
         .arg("-Fo")
         .arg(&part)
         .output()
         .map_err(|e| format!("dxc ({}) did not start: {e}; name the compiler in DXC", dxc.display()))?;
-    if form == Form::NoRays {
+    if header.is_some() {
         let _ = std::fs::remove_file(&ahead);
     }
     if !run.status.success() {

@@ -473,6 +473,13 @@ pub(super) const HELPER_AT_ENTRY_PROGRAMS: [u64; 6] = [
 // Adapted: see docs/credits.md.
 pub static LDS_WAVE_FENCE: AmdForm = AmdForm::on_intel("LEONIDA_LDS_WAVE_FENCE");
 
+/// `LEONIDA_RAY_SOUND`: a ray whose origin or direction has an infinity in it, or that goes nowhere, traces nothing and
+/// is a miss (`rayquery.rs`, `emit_ray_sound`), as one with a NaN is on every card. The title traces some where it sorts
+/// its reflections' rays, and Radeon cards were lost there at times, other ports found. On AMD cards alone; not run on one
+/// here.
+// Adapted: see docs/credits.md.
+pub static RAY_SOUND: AmdForm = AmdForm::new("LEONIDA_RAY_SOUND");
+
 /// `LEONIDA_BYTES_APART`: a `v_perm_b32` that puts bytes together from more than one distance
 /// (a swap of a dword's bytes among them) takes each by itself, as a field of eight bits
 /// (`lower.rs` `Lower::bytes_apart`), not by shifts and masks of the whole. Intel's compiler
@@ -747,7 +754,7 @@ fn keyed_with(digest: [u8; 32], made: &[(&str, bool)]) -> [u8; 32] {
 
 // option-only: end
 /// Every form of this module ([`forms`]).
-static FORMS: [&AmdForm; 22] = [
+static FORMS: [&AmdForm; 23] = [
     &COHERENT_VIEWS,
     &HEAP_FIRST_LANE,
     &BVH_FENCES,
@@ -770,6 +777,7 @@ static FORMS: [&AmdForm; 22] = [
     &LDS_WAVE_FENCE,
     &BYTES_APART,
     &TABLE_ATOMICS,
+    &RAY_SOUND,
 ];
 
 /// The forms of this module, for the translation cache's key and the log.
@@ -1020,7 +1028,7 @@ mod tests {
         assert_eq!(on(false, true), ["LEONIDA_NO_LIVE_QUADS", "LEONIDA_LDS_WAVE_FENCE", "LEONIDA_BYTES_APART", "LEONIDA_TABLE_ATOMICS"]);
         assert_eq!(on(false, false), [""; 0], "an NVIDIA card, or an Intel one under Wine");
         let amd = on(true, false);
-        assert!(amd.contains(&"LEONIDA_NO_LIVE_QUADS") && amd.contains(&"LEONIDA_HEAP_KINDS"), "{amd:?}");
+        assert!(amd.contains(&"LEONIDA_NO_LIVE_QUADS") && amd.contains(&"LEONIDA_HEAP_KINDS") && amd.contains(&"LEONIDA_RAY_SOUND"), "{amd:?}");
         assert!(!amd.contains(&"LEONIDA_LDS_WAVE_FENCE") && !amd.contains(&"LEONIDA_BYTES_APART"), "{amd:?}");
     }
 
