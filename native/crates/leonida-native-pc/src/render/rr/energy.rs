@@ -59,7 +59,6 @@ fn grain() -> bool {
 
 /// Whose the rays are, as told last, and in which frame.
 static RAYS: Mutex<Option<(u64, Weak<Tex>)>> = Mutex::new(None);
-static PASS: Mutex<Option<Pass>> = Mutex::new(None);
 
 /// What the program reads and writes, and where the engine's scales are on the card (0: `words` have them).
 pub(super) struct Lit<'a> {
@@ -113,10 +112,27 @@ struct Average {
     left: Vec<(Instant, ID3D12Resource)>,
 }
 
-// SAFETY: D3D12's objects are free-threaded.
-unsafe impl Send for Average {}
+/// What is made for one device. (The game has one. Tests have the card and the software adapter in one process, and what one of them made brings the
+/// other's driver down.)
+struct Kept {
+    device: ID3D12Device,
+    pass: Option<Pass>,
+    average: Average,
+}
 
-static AVERAGE: Mutex<Option<Average>> = Mutex::new(None);
+// SAFETY: D3D12's objects are free-threaded.
+unsafe impl Send for Kept {}
+
+static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+
+/// What is kept for `device`, nothing yet for a new one.
+fn kept_for<'a>(all: &'a mut Vec<Kept>, device: &ID3D12Device) -> &'a mut Kept {
+    let at = all.iter().position(|k| k.device == *device).unwrap_or_else(|| {
+        all.push(Kept { device: device.clone(), pass: None, average: Average::default() });
+        all.len() - 1
+    });
+    &mut all[at]
+}
 
 impl Average {
     /// Has all of it made for a picture of `size`.
@@ -151,24 +167,25 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, l
     ];
     let groups = size(l.lit).map(|s| s.div_ceil(16));
     let lit = (&l.lit.resource, DXGI_FORMAT_R32_UINT);
+    let mut all = held(&KEPT);
+    let kept = kept_for(&mut all, device);
     if let Some(grain) = &l.grain {
-        let mut average = held(&AVERAGE);
-        let ([first, wider], between) = average.get_or_insert_default().ready(device, size(l.lit))?;
+        let ([first, wider], between) = kept.average.ready(device, size(l.lit))?;
         let more = [Some((&grain.depth.resource, format(grain.depth, 0)?)), Some((&grain.went.resource, format(grain.went, 0)?))];
         let [samples, rays, material, exposure] = reads;
-        let (words, kept) = (grain.words(&l.words), (between, DXGI_FORMAT_R32_UINT));
+        let (words, average) = (grain.words(&l.words), (between, DXGI_FORMAT_R32_UINT));
         let buffers = [l.scales, if let Camera::At(at) = grain.camera { at } else { 0 }];
         turn(list, lit.0, Is::Home, Is::Written);
         turn(list, between, Is::Home, Is::Written);
-        first.run_with(device, list, &words, &[samples, rays, material, exposure, more[0], more[1]], &[lit, kept], &buffers, groups);
+        first.run_with(device, list, &words, &[samples, rays, material, exposure, more[0], more[1]], &[lit, average], &buffers, groups);
         turn(list, lit.0, Is::Written, Is::Written);
         turn(list, between, Is::Written, Is::Read);
-        wider.run_with(device, list, &words, &[Some(kept), rays, material, exposure, more[0], more[1]], &[lit], &buffers, groups);
+        wider.run_with(device, list, &words, &[Some(average), rays, material, exposure, more[0], more[1]], &[lit], &buffers, groups);
         turn(list, between, Is::Read, Is::Home);
         turn(list, lit.0, Is::Written, Is::Home);
         return Ok(());
     }
-    let mut pass = held(&PASS);
+    let pass = &mut kept.pass;
     if pass.is_none() {
         *pass = Some(Pass::with_buffers(device, PROGRAM, WORDS as u32, 4, 1, [1, 0])?);
     }

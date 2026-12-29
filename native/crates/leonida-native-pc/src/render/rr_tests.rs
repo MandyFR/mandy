@@ -356,45 +356,53 @@ fn mean_and_grain(shown: &[u32]) -> [f32; 2] {
     [mean, (light.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / light.len() as f32).sqrt()]
 }
 
+/// The software adapter, and the card where tests may use it.
+fn both() -> impl Iterator<Item = Gpu> {
+    std::iter::once(Gpu::software()).chain(Gpu::get())
+}
+
 #[test]
 fn a_dull_floor_loses_its_grain_and_keeps_its_light() {
-    let gpu = Gpu::software();
     // (By one average, and by both.)
-    for (roughness, left) in [(0.3, 0.4), (0.6, 0.2)] {
-        let floor = Floor::rough(roughness);
-        let (raw, shown) = (floor.shown(&gpu, false), floor.shown(&gpu, true));
-        let [[light, grain], [light_after, grain_after]] = [&raw, &shown].map(|s| mean_and_grain(s));
-        println!("roughness {roughness}: light {light} {light_after}, grain {grain} {grain_after}");
-        assert!((light_after / light - 1.0).abs() < 0.015, "{light} of light became {light_after}");
-        assert!(grain_after < left * grain, "{grain} of grain became {grain_after}");
-        assert!(shown == Floor { on_the_card: true, ..floor }.shown(&gpu, true), "wherever the camera's numbers are");
-        assert!((0..FLOOR[1]).all(|y| shown[(y * FLOOR[0]) as usize] == 7), "a point without a ray has the engine's");
+    for gpu in both() {
+        for (roughness, left) in [(0.3, 0.4), (0.6, 0.2)] {
+            let floor = Floor::rough(roughness);
+            let (raw, shown) = (floor.shown(&gpu, false), floor.shown(&gpu, true));
+            let [[light, grain], [light_after, grain_after]] = [&raw, &shown].map(|s| mean_and_grain(s));
+            println!("roughness {roughness}: light {light} {light_after}, grain {grain} {grain_after}");
+            assert!((light_after / light - 1.0).abs() < 0.015, "{light} of light became {light_after}");
+            assert!(grain_after < left * grain, "{grain} of grain became {grain_after}");
+            assert!(shown == Floor { on_the_card: true, ..floor }.shown(&gpu, true), "wherever the camera's numbers are");
+            assert!((0..FLOOR[1]).all(|y| shown[(y * FLOOR[0]) as usize] == 7), "a point without a ray has the engine's");
+        }
     }
 }
 
 /// A mirror, and what a dull thing mirrors where it touches it.
 #[test]
 fn what_mirrors_sharply_is_as_its_rays_gave_it_to_the_bit() {
-    let gpu = Gpu::software();
-    for floor in [Floor::rough(0.05), Floor { ray: 0.0625, ..Floor::rough(0.6) }] {
-        assert!(floor.shown(&gpu, false) == floor.shown(&gpu, true));
+    for gpu in both() {
+        for floor in [Floor::rough(0.05), Floor { ray: 0.0625, ..Floor::rough(0.6) }] {
+            assert!(floor.shown(&gpu, false) == floor.shown(&gpu, true));
+        }
     }
 }
 
 #[test]
 fn no_surfaces_light_goes_over_the_edge_to_another() {
-    let gpu = Gpu::software();
-    for rough in [76u32, 153] {
-        for other in [rough << 24 | 0x800 << 12 | 0xc80, (rough + 40) << 24 | UP] {
-            let surface = Box::new(move |x: u32| if x < 40 { rough << 24 | UP } else { other });
-            let floor = Floor { light: |x, _| if x < 40 { 4 } else { 0 }, surface, ray: 5.0, on_the_card: true };
-            for (i, word) in floor.shown(&gpu, true).into_iter().enumerate() {
-                let own = match i % FLOOR[0] as usize {
-                    0 => continue,
-                    1..40 => 16.0,
-                    _ => 1.0,
-                };
-                assert!((bright(word) / own - 1.0).abs() < 0.01, "{other:#x}, point {i}: {}, not {own}", bright(word));
+    for gpu in both() {
+        for rough in [76u32, 153] {
+            for other in [rough << 24 | 0x800 << 12 | 0xc80, (rough + 40) << 24 | UP] {
+                let surface = Box::new(move |x: u32| if x < 40 { rough << 24 | UP } else { other });
+                let floor = Floor { light: |x, _| if x < 40 { 4 } else { 0 }, surface, ray: 5.0, on_the_card: true };
+                for (i, word) in floor.shown(&gpu, true).into_iter().enumerate() {
+                    let own = match i % FLOOR[0] as usize {
+                        0 => continue,
+                        1..40 => 16.0,
+                        _ => 1.0,
+                    };
+                    assert!((bright(word) / own - 1.0).abs() < 0.01, "{other:#x}, point {i}: {}, not {own}", bright(word));
+                }
             }
         }
     }
