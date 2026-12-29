@@ -21,6 +21,7 @@ use windows::core::Interface;
 
 use super::carry::Carrier;
 use super::mirror::Mirror;
+use super::quiet::Quiet;
 use crate::d3d::err;
 use crate::engine::order::above_the_rest;
 
@@ -71,6 +72,8 @@ pub(crate) struct Mapper {
     waits: AtomicU64,
     /// Who copies what the processor writes for the card, where it cannot write there itself.
     carrier: Option<Carrier>,
+    /// A trial: see there.
+    quiet: Option<Quiet>,
 }
 
 // SAFETY: D3D12 queues and fences are free-threaded.
@@ -265,6 +268,7 @@ impl Mapper {
             asked: AtomicU64::new(0),
             waits: AtomicU64::new(0),
             carrier,
+            quiet: Quiet::wanted().then(|| Quiet::new(device)),
         });
         #[cfg(test)]
         tests::ALL.lock().unwrap_or_else(|e| e.into_inner()).push((Interface::as_raw(device) as usize, Arc::downgrade(&made)));
@@ -309,6 +313,9 @@ impl Mapper {
             p.wanted = false;
             (std::mem::take(&mut p.rows), p.value - 1)
         };
+        if let Some(quiet) = &self.quiet {
+            quiet.wait(value);
+        }
         let heap = |a: &Asked| a.heap.as_ref().map_or(0, |h| h.as_raw() as usize);
         let rows: Vec<_> = asked.iter().map(|a| (a.buffer.as_raw() as usize, heap(a), a.row)).collect();
         for (n, rows) in calls(&rows) {
@@ -470,22 +477,46 @@ impl Mapper {
         }
     }
 
+    /// [`Self::before`] for the engine's queue `which`, whose lists the trial waits for ([`Quiet`]). What comes back goes to [`Self::after`].
+    pub(crate) fn before_lists(&self, which: usize, queue: &ID3D12CommandQueue) -> Result<Option<(ID3D12Fence, u64)>, String> {
+        // (Until the thread is there whoever submits goes to the queue itself, and would wait for itself.)
+        let Some(quiet) = self.quiet.as_ref().filter(|_| self.works.load(Acquire)) else { return self.before(queue).map(|()| None) };
+        if let Some(c) = &self.carrier {
+            c.before(queue, |own| self.mapped(own))?;
+        }
+        quiet.goes(which, || self.waits_for(queue)).map(Some)
+    }
+
+    /// The lists went to `queue`.
+    pub(crate) fn after(&self, queue: &ID3D12CommandQueue, lists: Option<(ID3D12Fence, u64)>) {
+        if let Some(lists) = lists {
+            Quiet::went(queue, &lists);
+        }
+    }
+
     /// Lets `queue` wait for the memory alone.
     fn mapped(&self, queue: &ID3D12CommandQueue) -> Result<(), String> {
+        self.waits_for(queue).map(|_| ())
+    }
+
+    /// The same, and says for which value.
+    fn waits_for(&self, queue: &ID3D12CommandQueue) -> Result<u64, String> {
         let n = self.hurried()?;
         if self.done() >= n {
-            return Ok(());
+            return Ok(n);
         }
         self.waits.fetch_add(1, Relaxed);
         // SAFETY: a queue of the same device; the signal for the value is on ours already, or the thread that puts it there is on its way. (A device that
         // is gone lets nobody wait.)
-        unsafe { queue.Wait(&self.fence, n) }.map_err(err("a wait for mappings"))
+        unsafe { queue.Wait(&self.fence, n) }.map_err(err("a wait for mappings"))?;
+        Ok(n)
     }
 
     pub(crate) fn line(&self) -> String {
         let n = |v: &AtomicU64| v.load(Relaxed);
         format!("mappings: {} rows in {} calls behind {} signals; a queue waited for them {} times", n(&self.asked), n(&self.calls), n(&self.told), n(&self.waits))
             + &self.carrier.as_ref().map_or(String::new(), |c| format!("; {}", c.line()))
+            + &self.quiet.as_ref().map_or(String::new(), Quiet::line)
     }
 }
 
