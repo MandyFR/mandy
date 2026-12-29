@@ -20,7 +20,9 @@ const ROUND: u64 = 1 << 1;
 const LIMITED: u64 = 1 << 20;
 const BLENDED: u64 = 1 << 11;
 const APART: u64 = 1 << 2 | 1 << 17 | 1 << 18 | 1 << 19;
-const CASCADED: u64 = 1 << 17;
+/// With fewer things or lamps than these it is as soon to ask each lamp by itself.
+const FEW: usize = 64;
+const LAMPS: usize = 12;
 const SLACK: f32 = 1e-3;
 const VIEWS: usize = 56;
 const IDS: usize = 64;
@@ -28,11 +30,6 @@ const CHUNKS: usize = VIEWS / 8;
 const SIDES: usize = 8;
 const GROUPS: usize = 40;
 const FINE: f32 = 1e-5;
-
-const SUN: usize = 0x2_7a60;
-const SUN_SIDES: usize = 0x2_7b60;
-const SUN_KEPT: usize = 0x2_7f65;
-const SUN_PLAIN: usize = 0x2_7f67;
 
 pub(super) type Lanes = [__m256; 3];
 
@@ -393,24 +390,6 @@ pub(super) fn left(context: usize, id: u32) -> Option<u64> {
     (left.context == context && left.known >> id & 1 != 0).then(|| left.groups[id as usize])
 }
 
-/// The number of the view, if it is the sun's and all of the block is past one of its sides. (What
-/// else hides a thing from the sun the title finds as soon.)
-#[target_feature(enable = "avx2,fma,popcnt,bmi1,bmi2")]
-unsafe fn sun_without(view: usize, world: usize, space: &Space) -> Option<u32> {
-    unsafe {
-        let flags = read::<u64>(view + FLAGS);
-        let sides = read::<u32>(world + SUN_SIDES) as usize;
-        let known = flags & CASCADED != 0
-            && flags & (1 << 2) == 0
-            && flags >> 45 & 1 == 0
-            && sides <= 16
-            && read::<u8>(world + SUN_KEPT) == 0
-            && read::<u8>(world + SUN_PLAIN) != 0;
-        let past = |i: usize| space.beside(world + SUN + (i >> 2) * 0x40 + (i & 3) * 4);
-        (known && (0..sides).any(past)).then(|| read::<u32>(view + VIEW_ID) & 63)
-    }
-}
-
 #[repr(C, align(32))]
 struct Limits {
     center: [[f32; VIEWS]; 3],
@@ -592,12 +571,25 @@ fn spread(value: __m256, of: impl Fn(__m256, __m256) -> __m256) -> __m256 {
     of(value, _mm256_permute_ps::<0xb1>(value))
 }
 
+/// Whether there are lamps enough to go over the things for all of them at once.
+unsafe fn many(context: usize) -> bool {
+    unsafe {
+        let views = read::<u32>(context + 0x1d0) as usize;
+        let lamps = (0..views.min(VIEWS)).filter(|i| {
+            let flags = read::<u64>(read::<usize>(context + 0x10 + i * 8) + FLAGS);
+            flags & APART == 0 && flags & (SHAPED | LIMITED) != 0
+        });
+        lamps.take(LAMPS).count() == LAMPS
+    }
+}
+
 #[target_feature(enable = "avx2,fma,popcnt,bmi1,bmi2")]
 pub(super) unsafe fn sift(context: usize, rows: &Rows, count: usize) {
     // SAFETY: this thread's own, and nothing here runs twice at once in a thread.
     let left = unsafe { &mut *LEFT.with(UnsafeCell::get) };
     left.context = 0;
-    if count != 0 && count <= GROUPS * 8 {
+    // SAFETY: by contract.
+    if (FEW..=GROUPS * 8).contains(&count) && unsafe { many(context) } {
         unsafe { filter(context, rows, count, left) };
         left.context = context;
     }
@@ -606,7 +598,6 @@ pub(super) unsafe fn sift(context: usize, rows: &Rows, count: usize) {
 #[target_feature(enable = "avx2,fma,popcnt,bmi1,bmi2")]
 unsafe fn filter(context: usize, rows: &Rows, count: usize, left: &mut Left) {
     unsafe {
-        let world = read::<usize>(context);
         let blended = read::<u32>(context + 0x264) & 1 != 0;
         let views = read::<u32>(context + 0x1d0) as usize;
         let space = Space::of(rows, count);
@@ -642,10 +633,6 @@ unsafe fn filter(context: usize, rows: &Rows, count: usize, left: &mut Left) {
                     lamps[lit].write(lamp);
                     lit += 1;
                 }
-            } else if let Some(id) = sun_without(view, world, &space) {
-                left.known |= 1 << id;
-                left.groups[id as usize] = 0;
-                whole |= 1 << id;
             }
         }
         if whole == 0 && lit == 0 {
@@ -675,17 +662,5 @@ unsafe fn filter(context: usize, rows: &Rows, count: usize, left: &mut Left) {
             }
             gone.put(rows, at, count);
         }
-    }
-}
-
-#[target_feature(enable = "avx2,fma,popcnt,bmi1,bmi2")]
-pub(super) unsafe fn closed(rows: &Rows, count: usize, bit: u64) -> bool {
-    unsafe {
-        let whole = count & !3;
-        let wanted = _mm256_set1_epi64x(bit as i64);
-        (0..whole).step_by(4).all(|at| {
-            let row = _mm256_loadu_si256(rows.hidden.add(at).cast());
-            _mm256_testc_si256(row, wanted) != 0
-        }) && (whole..count).all(|at| rows.hidden.add(at).read() & bit != 0)
     }
 }
