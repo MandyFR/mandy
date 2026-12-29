@@ -116,6 +116,7 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
   GPL-3.0-or-later).
 - **AMD FSR Ray Regeneration on Radeon RX 9000 cards** (`leonida-native-pc` `render/fsr_regeneration.rs`, `shaders/regeneration_*.hlsl`): Coroq (`ebbf1040`, GPL-3.0-or-later).
 - **Plants thrown up in a field drawn one after the other on an RX 7000** (`leonida-native-pc` `render/programs.rs`): Coroq (`020ea0c9`, GPL-3.0-or-later).
+- **Dull surfaces without their grain in raw reflections** (`leonida-native-pc` `render/rr/energy.rs`, `shaders/rr_energy.hlsl` with `GRAIN`, and `crates/leonida-gpu/src/rr/raw`): Coroq (`energy.hlsl` with `AVERAGE`, `wider.hlsl`, GPL-3.0-or-later), copyright (C) 2026 the Coroq contributors. The distance to the eye is found another way here.
 - **A mesh pipeline and what the layer itself records count in a long list's length on Intel cards** (`leonida-native-pc` `render/recorder.rs`, `crates/leonida-gpu/src/barriers/recorder.rs`): the idea is Coroq's (GPL-3.0-or-later); the weights were measured here.
 - **Constants with an end on AMD's cards** (`leonida-native-pc` `render/pipelines.rs`, `bindings.rs`, `rootsig.rs`, `recorder.rs`): the 19 programs were found by pyrodonkey
   (Hustler-AMD `7a36721`), the view in the root address's place is Hustler AMD's (`a34a4c4`, GPL-3.0-or-later).
@@ -1437,7 +1438,9 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
   the panels' empty texts (`panels/paint.rs`, `02cf4ed`).
 - From vodka-continued (GPL-3.0-or-later), later than that: which program's dispatches are held, and to what (`render/runaway.rs`, `2ceec4f`, samblian);
   that a reflection without end is bright, not black (`shaders/rr_energy.hlsl`, `5f4b424`, after Bionov's for larp-more-better);
-  that a table too long for its room is refused (`render/recorder.rs`, `563f991`, Ibn_razzi after hungryshark).
+  that a table too long for its room is refused (`render/recorder.rs`, `563f991`, Ibn_razzi after hungryshark);
+  that a DLSS model not chosen goes by the usual engine's rule, not M at every quality (`render/dlss.rs`, `given`, `866b032c`, Ibn_razzi): the idea and
+  their measure of it, 37 against 34 frames a second at 4K Quality on an RTX 4070 SUPER. The rule is the one this project had (`docs/credits.md`).
 
 `crates/leonida-native-pc/src/system/aim.rs` (`Press`), `streamed.rs` (`ASKS`)
 
@@ -1662,3 +1665,26 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `../apps/leonida/src/vehicle_search.rs`, `crates/leonida-native-input/src/create_tap.rs` and `src/sdl.rs` (`steams`)
 
 - After Tequila (its request 288, GPL-3.0-or-later): `d85c28a1` by BadmanMassive, `8c3b142d` by dliedke, `98b63de7` by schema-naps.
+
+`crates/leonida-native-formats/src/xma.rs` (the quantisation step in `subframe`)
+
+- From vodka-continued (`0288403d`, Sinkleberg, GPL-3.0-or-later): a last piece of the step's extension that ends with the frame is read, and none is
+  counted twice. Written as the usual engine has it (`../crates/leonida-formats/src/xma.rs`), with its tests.
+
+`crates/leonida-native-pc/src/render/rays_far.rs` (after `../crates/leonida-gpu/src/rt/nothing.rs` and `gathers.rs`)
+
+- The empty structure's one instance: after `trinityforever15/larp-amd-rdna2` (`8d0b95e2`, TrinityForever15, GPL-3.0) by way of `DismalWraps/Palmline`
+  (`3877a16`, GPL-3.0-or-later).
+- The barriers around the two gathers: after `fablinoo/kelvaroq` (GPL-3.0-or-later) by way of `DismalWraps/Palmline` (`5518716`), with `ka1qux/clancy-larp`
+  (`de8f57a`) and `iamsandakelum/ravana` (`b16b825`, Sandakelum Senevirathna, GPL-3.0-or-later).
+- The structures' memory that stays: after the usual engine's `../crates/leonida-gpu/src/sparse.rs` (`LEONIDA_RT_STAYS_MAPPED`).
+
+`crates/leonida-native-pc/src/engine/small.rs` (`nearest`) and, for the other engine, `../crates/leonida-game/src/hooks.rs` (`stream_band_near`)
+
+- From hustler-amd (`e7889f9`, its `engine/small.rs`, GPL-3.0-or-later): the way out that gives the nearest textures the finest level at once goes on to where
+  the level is asked for.
+
+`crates/leonida-native-pc/src/engine/textures.rs` (`release_with`)
+
+- After smasimar (`37b2b2ae`) by way of vodka-continued (`2eb0fbc9`, Ibn_razzi, GPL-3.0-or-later): the release of a script's picture goes on behind the
+  title's breakpoint.

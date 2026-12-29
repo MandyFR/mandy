@@ -5,6 +5,8 @@
 //! goes again some seconds after the last piece did. So the span can be as long as anybody ever wants, and a program that reads past a piece
 //! reads nothing or something else of the same buffer, but never an address that is nobody's. Pieces are dealt out from the front, where
 //! there is memory already if they fit, so what is used stays together and the blocks behind it run empty.
+//!
+//! On a Radeon the memory never goes again ([`super::rays::far`]).
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
@@ -37,6 +39,8 @@ pub(super) struct Field {
     pub(super) va: u64,
     /// Memory comes and goes by the block. (Else there is some behind all of it, always.)
     by_block: bool,
+    /// A block keeps its memory for good.
+    stays: bool,
     books: Mutex<Books>,
 }
 
@@ -147,7 +151,8 @@ impl Field {
                 taken: 0,
                 backed: 0,
             };
-            Ok(Field { device: device.clone(), mapper: mapper.clone(), va: resource.GetGPUVirtualAddress(), resource, by_block: !whole, books: Mutex::new(books) })
+            let stays = super::rays::far::stays_mapped();
+            Ok(Field { device: device.clone(), mapper: mapper.clone(), va: resource.GetGPUVirtualAddress(), resource, by_block: !whole, stays, books: Mutex::new(books) })
         }
     }
 
@@ -239,7 +244,7 @@ impl Field {
             if of.memory && self.by_block {
                 for n in blocks_of(at, bytes) {
                     b.blocks[n].pieces -= 1;
-                    if b.blocks[n].pieces == 0 {
+                    if b.blocks[n].pieces == 0 && !self.stays {
                         b.empty.push_back((now, n as u32, Instant::now()));
                     }
                 }
@@ -326,6 +331,26 @@ mod tests {
         assert_eq!(gpu.read_buffer(f.resource(), rest + (20 << 20), 16), [7; 16]);
         let said = gpu.complaints();
         assert!(said.is_empty(), "{said:?}");
+    }
+
+    /// On a Radeon it is there for the next piece, however long nobody had one.
+    #[test]
+    fn memory_never_goes_on_a_radeon() {
+        let Some(gpu) = Gpu::get() else { return };
+        card::TEST_RADEON.set(Some(card::Radeon::Later));
+        let f = Field::new(&gpu.device, &Mapper::new(&gpu.device).unwrap(), 64 << 20, false, false);
+        card::TEST_RADEON.set(None);
+        let f = f.expect("a field");
+        let at = f.take(3 * BLOCK).unwrap();
+        gpu.write_buffer(f.resource(), at + BLOCK, &[5; 8]);
+        f.leave(at, 3 * BLOCK, 1);
+        f.frame(1 + FRAMES);
+        f.frame(1 + FRAMES + 10 * KEPT);
+        assert_eq!(f.bytes(), (0, 3 * BLOCK));
+        assert_eq!(gpu.read_buffer(f.resource(), at + BLOCK, 8), [5; 8], "what was there is there still");
+        assert_eq!((f.take(BLOCK).unwrap(), f.bytes().1), (at, 3 * BLOCK), "the next piece needs no more");
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
     }
 
     #[test]

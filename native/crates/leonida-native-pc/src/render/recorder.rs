@@ -32,6 +32,7 @@ use super::kept::Kept;
 use super::card::{self, Intel};
 use super::clock;
 use super::crash;
+use super::stood;
 use super::layouts::{Bound, Range, Tracker};
 use super::listing;
 use super::many;
@@ -82,6 +83,8 @@ pub(crate) struct Open {
     pub(crate) aside: bool,
     /// The kind of the engine's job all of it is of, if it is of one ([`crate::engine::order::recorded`]).
     pub(crate) job: Option<usize>,
+    /// What the card notes of how far it is in it ([`stood`]).
+    pub(crate) stood: stood::Stood,
 }
 
 /// The list a call records into, while it does so: a draw asks for it twice, and need not count that it has it. The list itself stays with the lists' keeper,
@@ -1003,6 +1006,9 @@ impl Recorder {
     #[inline]
     pub(super) fn mark(&mut self, kind: u64, name: impl Fn() -> String) {
         self.crumb(&name);
+        if let Some(open) = &mut self.open {
+            stood::goes_on_with_ours(open, kind);
+        }
         if let Some(clock) = clock::running()
             && let Some(open) = &mut self.open
         {
@@ -1115,6 +1121,7 @@ impl Recorder {
                 open.name = self.number;
                 // SAFETY: a fresh list of ours; heaps that live as long as we do.
                 unsafe { open.list.SetDescriptorHeaps(&r.views.heaps()) };
+                stood::begins(&mut open);
                 work::begins(&open);
                 self.open = Some(open);
             }
@@ -1212,6 +1219,7 @@ impl Recorder {
             }
             clock::closes(&mut open);
             work::ends(&open);
+            stood::ends(&open);
             // SAFETY: a list of ours, recorded on this thread.
             if let Err(e) = unsafe { open.list.Close() } {
                 r.why(&format!("a list that does not close: {e}"));
@@ -1223,6 +1231,7 @@ impl Recorder {
             // (It ends behind its job, before the thread takes another.)
             open.job = self.job.filter(|&job| crate::engine::order::recorded() == Some(job)).map(|(kind, _)| kind);
             crash::sent(&mut open);
+            stood::sent(&mut open);
             r.lists.send(open, self.token);
         } else {
             self.tracker.forget();
@@ -1614,8 +1623,15 @@ impl Recorder {
             match indirect {
                 None => list.Dispatch(groups[0], groups[1], groups[2]),
                 Some(address) => {
+                    let alone = self.program.as_ref().is_some_and(|(_, program)| program.alone);
+                    if alone {
+                        super::rays::barrier(&list);
+                    }
                     if !self.indirect(&list, 2, address) {
                         return;
+                    }
+                    if alone {
+                        super::rays::barrier(&list);
                     }
                 }
             }
@@ -2143,6 +2159,9 @@ impl Recorder {
         // SAFETY: the caller's.
         if self.r.rays.waits() && unsafe { self.traces_unbuilt(n, &roots, &made.plan) } {
             return false;
+        }
+        if let Some(open) = &mut self.open {
+            stood::goes_on(open, made.marked(open));
         }
         // SAFETY: objects that live as long as the pipelines do; a list of ours.
         unsafe {

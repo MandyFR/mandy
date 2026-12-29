@@ -1,11 +1,11 @@
 // common.hlsl - what the passes for the raw reflections share (crate::rr::raw::passes): their bindings, the title's
 // packed light, and which view of the title's a dispatch was for.
 
-#define ROOT "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=5))"
+#define ROOT "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=8), UAV(u0, numDescriptors=5))"
 
 // The constants the title's own program had bound: the frame's, and the two exposures.
-ByteAddressBuffer t_frame : register(t4);
-ByteAddressBuffer t_exposures : register(t5);
+ByteAddressBuffer t_frame : register(t5);
+ByteAddressBuffer t_exposures : register(t6);
 
 // Whether the title's program was run for a view of `size` pixels: the frame's constants have the size of each layer's
 // `screen_at` bytes in. (A mirror's or a portrait's is another's.)

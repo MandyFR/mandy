@@ -11,10 +11,10 @@ use windows::core::PCSTR;
 use crate::host::HostList;
 use crate::rr::decode;
 
-/// Views in a heap of a pass: four textures and two buffers it reads, then five textures it writes, null
+/// Views in a heap of a pass: five textures and three buffers it reads, then five textures it writes, null
 /// ones where it has none.
-pub(super) const TEXTURES: usize = 4;
-pub(super) const INPUTS: usize = TEXTURES + 2;
+pub(super) const TEXTURES: usize = 5;
+pub(super) const INPUTS: usize = TEXTURES + 3;
 pub(super) const OUTPUTS: usize = 5;
 pub(super) const WORDS: usize = 16;
 
@@ -26,6 +26,10 @@ pub(super) enum Of {
     WaterRays,
     /// The scene's light, weighed as the title weighs it.
     Weighed,
+    /// The same with the average of a dull surface's rays around each pixel, and the second one of those
+    /// that spread what they reflect wider.
+    Averaged,
+    Wider,
     /// The water's light and the glass's.
     WaterLight,
     GlassLight,
@@ -33,11 +37,21 @@ pub(super) enum Of {
     Glass,
 }
 
-const ALL: [Of; 7] =
-    [Of::SceneRays, Of::WaterRays, Of::Weighed, Of::WaterLight, Of::GlassLight, Of::Panes, Of::Glass];
+pub(super) const ALL: [Of; 9] = [
+    Of::SceneRays,
+    Of::WaterRays,
+    Of::Weighed,
+    Of::Averaged,
+    Of::Wider,
+    Of::WaterLight,
+    Of::GlassLight,
+    Of::Panes,
+    Of::Glass,
+];
 
 const RAYS: &str = concat!(include_str!("common.hlsl"), include_str!("rays.hlsl"));
 const WEIGHED: &str = concat!(include_str!("common.hlsl"), include_str!("weighed.hlsl"));
+const GRAIN: &str = concat!("#define GRAIN\n", include_str!("common.hlsl"), include_str!("weighed.hlsl"));
 const LIGHT: &str = concat!(include_str!("common.hlsl"), include_str!("light.hlsl"));
 const PANES: &str = concat!(include_str!("common.hlsl"), include_str!("panes.hlsl"));
 
@@ -48,6 +62,8 @@ impl Of {
         Some(match self {
             Of::SceneRays | Of::WaterRays => (RAYS.to_owned(), s!("rays")),
             Of::Weighed => (WEIGHED.to_owned(), s!("weighed")),
+            Of::Averaged => (GRAIN.to_owned(), s!("weighed")),
+            Of::Wider => (GRAIN.to_owned(), s!("wider")),
             Of::WaterLight | Of::GlassLight => (LIGHT.to_owned(), s!("light")),
             Of::Panes => (PANES.to_owned(), s!("panes")),
             Of::Glass => {
@@ -59,7 +75,7 @@ impl Of {
 
     /// The pixels a side of its thread groups.
     pub(super) fn group(self) -> u32 {
-        if self == Of::Weighed { 16 } else { 8 }
+        if matches!(self, Of::Weighed | Of::Averaged | Of::Wider) { 16 } else { 8 }
     }
 }
 

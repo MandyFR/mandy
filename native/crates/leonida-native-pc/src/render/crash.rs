@@ -423,6 +423,11 @@ pub(super) fn stops() {
     GONE.store(true, Relaxed);
 }
 
+/// Whether it is.
+pub(super) fn gone() -> bool {
+    GONE.load(Relaxed)
+}
+
 fn keep(list: usize, crumbs: Vec<Crumb>) {
     static TURN: AtomicU64 = AtomicU64::new(0);
     if !GONE.load(Relaxed) {
@@ -513,7 +518,7 @@ fn to_blame(known: &str) -> &'static [&'static str] {
 
 /// What the runtime kept, as far as it was to.
 fn known(device: &ID3D12Device) -> String {
-    let mut text = String::new();
+    let mut text = super::stood::told();
     if watched() {
         text += &fault(device);
         text += &went();

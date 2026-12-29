@@ -20,16 +20,19 @@
 //! - **passes of ours behind the programs that gather each layer over time** ([`gathered`],
 //!   `raw/*.hlsl`): over what the title gathered they write the samples themselves, the scene's
 //!   weighed as the title weighs them (a lone bright one is a dot otherwise), and keep how far the
-//!   rays went ([`given`]) and the panes of glass, which are in no other guide ([`glass`]).
+//!   rays went ([`given`]) and the panes of glass, which are in no other guide ([`glass`]);
+//! - **the grain of dull surfaces** taken out on the way ([`grain`]): each of their pixels gets the
+//!   average of the rays of its surface around it, no wider than the surface spreads what it reflects.
+//!   Ray reconstruction leaves much of that grain at rest. What reflects sharply is as its rays gave it.
 //!
 //! When, is decided as the title's render thread begins a frame ([`frame_begins`], [`turns`]).
 //! Nothing that fails stops the picture: without a pass's inputs the title's own output stands, and
 //! what is said of it is in the log. One line says when the reflections given to ray reconstruction
 //! are raw, and one, with the reason, when they are not any more ([`said`]).
 //!
-//! **Memory of the card**: ten bytes a pixel of the render's size, of textures made at the first
-//! frame that is raw and let go when it is turned off ([`textures`]): 20 MB at 1920x1080, 35 MB at
-//! 2560x1440 and 79 MB at 3840x2160, less the copies of the distances that are not made meanwhile
+//! **Memory of the card**: 14 bytes a pixel of the render's size (ten without [`grain`]), of textures
+//! made at the first frame that is raw and let go when it is turned off ([`textures`]): 28 MB at
+//! 1920x1080, 49 MB at 2560x1440 and 111 MB at 3840x2160, less the copies of the distances that are not made meanwhile
 //! ([`hit`]). The title's own textures of its reflections are the full grid's besides, as with
 //! `LEONIDA_FULL_REFLECTIONS`.
 //!
@@ -138,6 +141,12 @@ pub fn ask_on_screen(on: bool) {
         let what = if on { "are looked for there first, as the title has it" } else { "are the rays' alone" };
         tracing::info!(on, "raw reflections: hits on the screen {what} (LEONIDA_RR_RAW_ON_SCREEN)");
     }
+}
+
+/// Whether the grain of dull surfaces is taken out (`LEONIDA_RR_RAW_GRAIN`; on). Read once.
+pub(crate) fn grain() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_RR_RAW_GRAIN"))
 }
 
 /// Whether [`crate::draw`] has programs to look up: one relaxed load, false for all of a run without.
@@ -432,6 +441,9 @@ const DEPTH: Place = (0, 752);
 /// element of a buffer of 16-byte elements that its programs write and read ([`shown`]).
 pub(crate) const FRAME: (Place, u32) = (hit::CONSTANTS, 0x2A4);
 pub(crate) const EXPOSURES: (Place, u32) = ((0, 176), 8);
+/// The camera of the scene's program, by which it makes a distance of its depth and finds the way through a
+/// pixel: what [`grain`] goes by.
+pub(crate) const CAMERA: (Place, u32) = ((1, 8), 0x34);
 
 /// The title memory `view` has a program read, if it is of constants or of a buffer: address, bytes.
 pub(crate) fn shown(view: &View) -> Option<(u64, u64)> {
@@ -444,16 +456,17 @@ pub(crate) fn shown(view: &View) -> Option<(u64, u64)> {
 }
 
 /// Where the card reads the title's constants of a dispatch, as its own program did: the buffer, and the
-/// byte there. The scene's program alone has exposures.
+/// byte there. The scene's program alone has exposures and, where [`grain`] asks for it, a camera.
 pub(crate) struct Numbers {
     pub(crate) frame: Option<(ID3D12Resource, u64)>,
     pub(crate) exposures: Option<(ID3D12Resource, u64)>,
+    pub(crate) camera: Option<(ID3D12Resource, u64)>,
 }
 
 impl Numbers {
-    fn read(&self) -> [passes::Bytes<'_>; 2] {
-        let frame = self.frame.as_ref().map(|(buffer, at)| (buffer, *at, FRAME.1));
-        [frame, self.exposures.as_ref().map(|(buffer, at)| (buffer, *at, EXPOSURES.1))]
+    fn read(&self) -> [passes::Bytes<'_>; 3] {
+        let all = [(&self.frame, FRAME.1), (&self.exposures, EXPOSURES.1), (&self.camera, CAMERA.1)];
+        all.map(|(numbers, len)| numbers.as_ref().map(|(buffer, at)| (buffer, *at, len)))
     }
 
     /// Whether `layer`'s are all there.
@@ -683,6 +696,8 @@ fn places_of(list: &HostList, layer: Layer, views: Views<'_>) -> String {
             ("exposure", EXPOSURE),
             ("plain", LIGHT[0]),
             ("packed", LIGHT[1]),
+            ("depth", DEPTH),
+            ("camera", CAMERA.0),
         ],
         Layer::Water | Layer::Glass => &[
             ("samples", LAYER_SAMPLES),
@@ -735,7 +750,7 @@ pub(crate) fn gathered(list: &HostList, layer: Layer, views: Views<'_>, numbers:
         Layer::Glass => light(list, layer, views, numbers, render, count).and(panes(list, views, numbers, render, count)),
     });
     told(layer, done.err(), || places_of(list, layer, views));
-    for (buffer, _) in [&numbers.frame, &numbers.exposures].into_iter().flatten() {
+    for (buffer, _) in [&numbers.frame, &numbers.exposures, &numbers.camera].into_iter().flatten() {
         list.keep(buffer);
     }
 }
@@ -758,19 +773,78 @@ fn scene(
         of: Of::Weighed,
         size: render,
         words: words(render, layer, lights.outputs()),
-        reads: [samples.read(), went.read(), material.read(), exposure.read()],
+        reads: [samples.read(), went.read(), material.read(), exposure.read(), None],
         bytes: numbers.read(),
         writes: lights.writes(),
         ours: &[],
         resting: hit::REST,
     };
-    passes::record(list, &run, count)?;
+    let averaged = grain().then(|| averaged(list, views, numbers, &run, count));
+    if let Some(Err(why)) = averaged {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!("raw reflections: dull surfaces keep their grain: {why} (said once)"));
+    }
+    if averaged != Some(Ok(())) {
+        passes::record(list, &run, count)?;
+    }
     note(Part::SceneLight);
     let done = distances(list, layer, &went, numbers, render, count);
     for held in [samples.copy, went.copy, material.copy, exposure.copy].into_iter().chain(lights.held()) {
         list.hold(Box::new(held));
     }
     done
+}
+
+/// The scene's light as `weighed` would write it, and the grain of its dull surfaces taken out ([`grain`]).
+/// An error comes before anything is recorded.
+fn averaged(
+    list: &HostList,
+    views: Views<'_>,
+    numbers: &Numbers,
+    weighed: &Run<'_>,
+    count: Count<'_>,
+) -> Result<(), &'static str> {
+    numbers.camera.as_ref().ok_or("the title's camera for them is not where the card reads it")?;
+    let depth = input(views, DEPTH, "the scene's depth is not bound")?;
+    // SAFETY: a live texture's description.
+    let made = unsafe { depth.copy.texture.GetDesc() }.Format;
+    let read = decode::srv(hit::depth_view_format(made).ok_or("the scene's depth cannot be read")?);
+    let average = textures::take(Which::Average, weighed.size).ok_or("no texture for the average")?;
+    let between = [&average.of];
+    let [first, second] = averages(weighed, (&depth.copy.texture, read), &average.of, &between);
+    passes::record(list, &first, count)?;
+    list.hold(Box::new((average.clone(), depth.copy.clone())));
+    // (Without the second the first stands, whole.)
+    if let Err(why) = passes::record(list, &second, count) {
+        tracing::debug!("raw reflections: the second average was left out: {why}");
+    }
+    Ok(())
+}
+
+/// The two passes in place of `weighed`: over the same, with the scene's `depth` and `average` between them.
+fn averages<'a>(
+    weighed: &Run<'a>,
+    depth: (&'a ID3D12Resource, D3D12_SHADER_RESOURCE_VIEW_DESC),
+    average: &'a ID3D12Resource,
+    ours: &'a [&'a ID3D12Resource],
+) -> [Run<'a>; 2] {
+    let [samples, went, material, exposure, _] = weighed.reads;
+    let [packed, plain, ..] = weighed.writes;
+    let packed_light = DXGI_FORMAT_R32_UINT;
+    let run = |of, reads, between, ours| Run {
+        of,
+        size: weighed.size,
+        words: weighed.words,
+        reads,
+        bytes: weighed.bytes,
+        writes: [packed, plain, between, None, None],
+        ours,
+        resting: weighed.resting,
+    };
+    [
+        run(Of::Averaged, [samples, went, material, exposure, Some(depth)], Some((average, packed_light)), ours),
+        run(Of::Wider, [Some((average, decode::srv(packed_light))), went, material, None, Some(depth)], None, &[]),
+    ]
 }
 
 /// How far the rays of the scene or of the water went, into the texture for it.
@@ -795,7 +869,7 @@ fn distances(
         of,
         size: render,
         words: words(render, layer, 1),
-        reads: [went.read(), None, None, None],
+        reads: [went.read(), None, None, None, None],
         bytes: numbers.read(),
         writes: [Some((&ours.of, ours.kind.format)), None, None, None, None],
         ours: &[&ours.of],
@@ -822,7 +896,7 @@ fn light(
         of: if layer == Layer::Water { Of::WaterLight } else { Of::GlassLight },
         size: render,
         words: words(render, layer, lights.outputs()),
-        reads: [samples.read(), Some((&rays.copy.texture, decode::srv(DXGI_FORMAT_R32_UINT))), None, None],
+        reads: [samples.read(), Some((&rays.copy.texture, decode::srv(DXGI_FORMAT_R32_UINT))), None, None, None],
         bytes: numbers.read(),
         writes: lights.writes(),
         ours: &[],
@@ -870,6 +944,7 @@ fn panes(
             Some((&panes.copy.texture, decode::srv(DXGI_FORMAT_R32G32_UINT))),
             Some((&depth.copy.texture, decode::srv(depth_format))),
             went.read(),
+            None,
             None,
         ],
         bytes: numbers.read(),
@@ -931,8 +1006,9 @@ pub(crate) fn glass(list: &HostList, guides: &Decoded, vectors: Option<&ID3D12Re
             Some((&went.of, decode::srv(went.kind.format))),
             moved.as_ref().map(|&(_, (vectors, format))| (vectors, decode::srv(format))),
             None,
+            None,
         ],
-        bytes: [None; 2],
+        bytes: [None; 3],
         writes,
         ours: &ours,
         resting: decode::READ,
@@ -976,6 +1052,7 @@ fn said(is: Said) {
             tracing::info!(
                 size = format_args!("{w}x{h}"),
                 on_screen = on_screen(),
+                grain_out = grain(),
                 own_mb = textures::bytes() >> 20,
                 changes,
                 "raw reflections: given to Ray Reconstruction as their rays gave them"

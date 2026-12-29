@@ -110,6 +110,8 @@ pub struct Made {
     last: AtomicU32,
     /// Since when a thread makes it, by [`clock`]. 0: none does.
     since: AtomicU64,
+    /// What the card notes when a list goes on with it ([`super::stood`]).
+    marked: OnceLock<u32>,
 }
 
 /// A pipeline state, and whether some list had it set before ([`Made::set`]).
@@ -232,6 +234,12 @@ impl Made {
         self.recipe.as_ref().map(|r| r.programs.to_string()).unwrap_or_default()
     }
 
+    /// The number the card notes when a list goes on with it; `open` is about to.
+    #[inline]
+    pub(super) fn marked(&self, open: &super::recorder::Open) -> u32 {
+        *self.marked.get_or_init(|| super::stood::number(open, || self.recipe.as_ref().map(|r| r.programs.to_string()).unwrap_or_default()))
+    }
+
     /// The programs, and what became of the state so far.
     pub(super) fn past(&self) -> String {
         let programs = self.programs();
@@ -336,6 +344,7 @@ impl Made {
             name,
             last: AtomicU32::new(0),
             since: AtomicU64::new(0),
+            marked: OnceLock::new(),
         }
     }
 }

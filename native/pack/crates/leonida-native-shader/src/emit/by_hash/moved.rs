@@ -1,4 +1,6 @@
-// The table of `by_hash.rs`: MOVED.
+// The entries of `by_hash::MOVED`: data only, read by the code there (which says what
+// an entry means); not part of the translator's identity (`crate::sources`): each
+// program's cache key takes what applies to it (`crate::emit::rules_for`).
 &[
     // A lens's pictures (binoculars, scopes) on a screen wider than 16:9. Each is square, and
     // the title spreads it over the screen's width: its rows are picked at height / width

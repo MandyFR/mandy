@@ -1312,19 +1312,19 @@ impl Decoder {
             }
             // Quantisation step (16-bit samples: 90 * 16 >> 4).
             let mut quant_step = 90;
-            let mut step = b.signed(6);
+            let step = b.signed(6);
             quant_step += step;
             if step == -32 || step == 31 {
                 let negative = step == -32;
                 let mut quant = 0;
-                while b.pos + 5 < b.end {
-                    step = b.read(5) as i32;
-                    if step != 31 {
+                while b.pos + 5 <= b.end {
+                    let ext = b.read(5) as i32;
+                    quant += ext;
+                    if ext != 31 {
                         break;
                     }
-                    quant += 31;
                 }
-                quant_step += if negative { -(quant + step) } else { quant + step };
+                quant_step += if negative { -quant } else { quant };
             }
             if self.channels_for_cur_subframe == 1 {
                 self.ch[self.channel_indexes[0]].quant_step = quant_step;
@@ -1854,6 +1854,58 @@ mod tests {
                 out,
                 vec![0; (5 * FRAME_SAMPLES + FRAME_SAMPLES / 2) * channels]
             );
+        }
+    }
+
+    /// The quantisation step a mono subframe's header gives, of the 6-bit
+    /// step and its extensions in `fields` (value, bits), the frame ending
+    /// behind the last of them.
+    fn subframe_quant_step(fields: &[(u32, u32)]) -> i32 {
+        // No fill, the reserved bit, coefficients sent, no count of vectors.
+        let header = [(0, 1), (0, 1), (1, 1), (0, 1)];
+        let (mut data, mut end) = (Vec::new(), 0);
+        for &(value, bits) in header.iter().chain(fields) {
+            for shift in (0..bits).rev() {
+                if end % 8 == 0 {
+                    data.push(0u8);
+                }
+                data[end / 8] |= (((value >> shift) & 1) as u8) << (7 - end % 8);
+                end += 1;
+            }
+        }
+        let mut dec = Decoder::new(1, 48_000);
+        dec.ch[0].num_subframes = 1;
+        dec.ch[0].subframe_len[0] = FRAME_SAMPLES;
+        // The frame may end before the scale factors: the step is read by then.
+        let _ = dec.subframe(&mut Bits {
+            data: &data,
+            pos: 0,
+            end,
+        });
+        dec.ch[0].quant_step
+    }
+
+    #[test]
+    fn a_quantisation_step_s_extension_is_read_whole_and_counted_once() {
+        const LOW: (u32, u32) = (0b10_0000, 6);
+        const HIGH: (u32, u32) = (0b01_1111, 6);
+        for (fields, step) in [
+            // The last piece ends with the frame.
+            (&[LOW, (1, 5)][..], 90 - 32 - 1),
+            (&[HIGH, (4, 5)], 90 + 31 + 4),
+            // No piece left: the 6-bit step alone, not twice.
+            (&[LOW], 90 - 32),
+            (&[HIGH], 90 + 31),
+            // A piece of 31 asks for another, and the frame has none whole.
+            (&[HIGH, (31, 5)], 90 + 31 + 31),
+            (&[LOW, (31, 5), (0, 4)], 90 - 32 - 31),
+            // Pieces with bits behind them, as in the middle of a frame.
+            (&[LOW, (31, 5), (5, 5), (0, 8)], 90 - 32 - 31 - 5),
+            (&[HIGH, (31, 5), (5, 5), (0, 8)], 90 + 31 + 31 + 5),
+            // A step inside its range has none.
+            (&[(20, 6), (31, 5), (0, 8)], 90 + 20),
+        ] {
+            assert_eq!(subframe_quant_step(fields), step, "{fields:?}");
         }
     }
 

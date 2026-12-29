@@ -1,8 +1,8 @@
 //! What this engine does with each row of the menu: which of its own settings a value of the usual engine's is, or that it has nothing for it yet. The one
 //! place where the two are brought together, for a change in the menu ([`crate::menu`]) as for a start ([`given`]).
 //!
-//! The defaults differ (the usual engine draws with DLSS at Performance and its model K, this one by itself at Quality with M), so an option left at its
-//! default is said here too: the same `settings.ini` gives the same picture with both.
+//! The defaults differ (DLSS's model is K at every quality in the usual engine, and goes by the quality and the card in this one by itself), so an option
+//! left at its default is said here too: the same `settings.ini` gives the same picture with both.
 use leonida_game::settings::{self as usual_settings, PS5_PRO, PS5_PRO_KEPT_BY_TITLE, SETTINGS, Setting, Target};
 use leonida_native_game::settings as native;
 

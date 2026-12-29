@@ -11,6 +11,7 @@ Mandy releases are on two pages, with the same files: [git.getmandy.ch](https://
 - For Linux, when the release has them: **`mandy_<version>_amd64.deb`**, **`mandy-<version>-1.x86_64.rpm`**,
   **`mandy-<version>-1-x86_64.pkg.tar.zst`** and **`mandy-linux64.tar.gz`**, with the same files and the Linux launcher
   ([Linux guide](../launcher/README-LINUX.md#installing-from-a-package)).
+- For Macs with Apple silicon, when the release has it: **`Mandy.pkg`**, the installer: it puts Mandy into the Applications folder of your home folder, and wants no password.
 - The forge's own **source code** archives.
 
 Once installed, the launcher offers each newer release itself: there is nothing else to download. Without the
