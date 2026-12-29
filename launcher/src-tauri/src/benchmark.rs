@@ -20,11 +20,11 @@ use crate::{
     stats::PrepareState,
 };
 
-const VERSION: &str = "0.7.2";
-const PACKAGE: &str = "virage-v0.7.2-win-x64";
+const VERSION: &str = "1.0.0";
+const PACKAGE: &str = "virage-v1.0.0-win-x64";
 const URL: &str =
-    "https://github.com/VIrage-bench/VIrage/releases/download/v0.7.2/virage-v0.7.2-win-x64.zip";
-const SHA256: &str = "f460b2c2f6192d60245040e6ea99ec708b5ce478471a0e466d0d54da227108f5";
+    "https://github.com/VIrage-bench/VIrage/releases/download/v1.0.0/virage-v1.0.0-win-x64.zip";
+const SHA256: &str = "c1528d92e49456b59666bdcc07e840b0df37a76dd3feefb3b68e2f5c16348767";
 const TRACKS: &[&str] = &[
     "virage-reference",
     "atlantic",
@@ -83,19 +83,37 @@ struct Metadata {
     mandy: String,
     virage: String,
     adapter: Option<String>,
+    /// The 95th and 99th percentile frame times of the whole run, which VIrage gives for each pass alone since 1.0.
+    #[serde(default)]
+    percentiles: Option<[f64; 2]>,
 }
 
+/// VIrage's figures: of a pass under the names of 1.0 or of 0.7, and of a run, which has no percentiles since 1.0.
 #[derive(Deserialize, Serialize)]
 struct Summary {
+    #[serde(alias = "avg_fps")]
     fps_mean: f64,
-    frametime_p95_ms: f64,
-    frametime_p99_ms: f64,
+    #[serde(alias = "p95_ms")]
+    frametime_p95_ms: Option<f64>,
+    #[serde(alias = "p99_ms")]
+    frametime_p99_ms: Option<f64>,
+    /// How long was measured.
+    duration_s: Option<f64>,
 }
 
 #[derive(Deserialize, Serialize)]
 struct Pass {
     name: String,
+    #[serde(default, deserialize_with = "figures")]
     summary: Option<Summary>,
+    /// The pass's own document, from the run's folder. Its frame times lie beside it.
+    #[serde(default, skip_serializing)]
+    document: Option<PathBuf>,
+}
+
+/// A run that stopped has figures with holes: it is shown without them, with its reason.
+fn figures<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<Summary>, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(from)?).ok())
 }
 
 #[derive(Deserialize)]
@@ -108,6 +126,7 @@ struct Report {
     status: String,
     reason: Option<String>,
     track: Track,
+    #[serde(default, deserialize_with = "figures")]
     summary: Option<Summary>,
     #[serde(default)]
     passes: Vec<Pass>,
@@ -164,6 +183,49 @@ fn report(dir: &Path) -> Option<(PathBuf, Report)> {
     })
 }
 
+/// The times of every frame of the run's passes, in milliseconds and in their order: the engine's own frames, none of them generated.
+/// None unless each pass has its frames.
+fn frames(run: &Path, passes: &[Pass]) -> Option<Vec<f64>> {
+    let mut frames = Vec::new();
+    for pass in passes {
+        let text = fs::read_to_string(run.join(pass.document.as_ref()?).with_extension("csv")).ok()?;
+        let mut rows = text.lines().filter(|line| !line.starts_with('#'));
+        let column = rows.next()?.split(',').position(|name| name == "dt_ms")?;
+        for row in rows {
+            frames.push(row.split(',').nth(column)?.parse::<f64>().ok().filter(|ms| ms.is_finite())?);
+        }
+    }
+    (!frames.is_empty()).then_some(frames)
+}
+
+/// The 95th and 99th percentiles of a run's frames, by VIrage's own rule (the nearest rank).
+fn percentiles(run: &Path, passes: &[Pass]) -> Option<[f64; 2]> {
+    let mut frames = frames(run, passes)?;
+    frames.sort_by(f64::total_cmp);
+    let last = (frames.len() - 1) as f64;
+    Some([0.95, 0.99].map(|share| frames[(last * share).round() as usize]))
+}
+
+/// A finished run's frames as a table that PortWatch's test report reads: the program, and a FrameTime for each frame.
+/// Gives the track too, for the file's name.
+pub fn frame_log(base: &Path, id: &str) -> Result<(String, String)> {
+    // (One of the history's own folders, and no path to elsewhere.)
+    let dir = directories(&base.join("benchmarks"))
+        .into_iter()
+        .find(|path| path.file_name().is_some_and(|name| name == id))
+        .context("This benchmark is no longer in the history")?;
+    let meta: Metadata = read_json(&dir.join("mandy.json")).context("This benchmark's record cannot be read")?;
+    // (Every frame of a run with other programs at work beside it was measured all the same.)
+    ensure!(matches!(meta.status.as_str(), "complete" | "contaminated") && !meta.warmup, "Only a finished benchmark has a log to share");
+    let (path, report) = report(&dir).context("This benchmark has no report")?;
+    let frames = frames(&path, &report.passes).context("This benchmark kept no frame times: run it again with this version")?;
+    let mut log = String::from("Application,FrameTime\n");
+    for ms in frames {
+        log.push_str(&format!("leonida.exe,{ms:.4}\n"));
+    }
+    Ok((meta.track, log))
+}
+
 pub fn overview(base: &Path, control: &Control) -> Overview {
     let active = control.active.load(Ordering::Acquire);
     let mut runs: Vec<_> = directories(&base.join("benchmarks"))
@@ -175,9 +237,13 @@ pub fn overview(base: &Path, control: &Control) -> Overview {
                 meta.status = "interrupted".to_owned();
             }
             let id = path.file_name()?.to_str()?.to_owned();
-            let (track_hash, summary, passes) = saved.map_or((None, None, Vec::new()), |report| {
+            let (track_hash, mut summary, passes) = saved.map_or((None, None, Vec::new()), |report| {
                 (Some(report.track.sha256), report.summary, report.passes)
             });
+            if let (Some(summary), Some([p95, p99])) = (&mut summary, meta.percentiles) {
+                summary.frametime_p95_ms.get_or_insert(p95);
+                summary.frametime_p99_ms.get_or_insert(p99);
+            }
             Some(Entry {
                 id,
                 meta,
@@ -399,6 +465,89 @@ mod tests {
         };
         assert_eq!(said("LEONIDA_FRAME_GENERATION").unwrap(), "off");
         assert_eq!(said("LEONIDA_MFG_UNLOCKER").unwrap(), "0");
+    }
+
+    #[test]
+    fn the_reports_of_both_versions_are_read() {
+        let old: Report = serde_json::from_str(
+            r#"{"status":"complete","track":{"sha256":"a"},
+                "summary":{"fps_mean":60.0,"frametime_p95_ms":20.0,"frametime_p99_ms":25.0},
+                "passes":[{"name":"one","summary":{"fps_mean":60.0,"frametime_p95_ms":20.0,"frametime_p99_ms":25.0}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(old.summary.unwrap().frametime_p95_ms, Some(20.0));
+        assert_eq!(old.passes[0].summary.as_ref().unwrap().fps_mean, 60.0);
+        let new: Report = serde_json::from_str(
+            r#"{"schema":3,"status":"complete","track":{"name":"t","sha256":"b"},
+                "summary":{"frames":120,"duration_s":2.0,"fps_mean":60.0,"fps_mean_of_passes":61.0},
+                "passes":[{"index":1,"name":"one","document":"virage/run_01.json","status":"complete",
+                           "summary":{"frames":120,"avg_fps":61.0,"p95_ms":18.0,"p99_ms":22.0}},
+                          {"index":2,"name":"two","status":"not_run"}]}"#,
+        )
+        .unwrap();
+        let summary = new.summary.unwrap();
+        assert_eq!((summary.fps_mean, summary.frametime_p95_ms, summary.duration_s), (60.0, None, Some(2.0)));
+        let pass = new.passes[0].summary.as_ref().unwrap();
+        assert_eq!((pass.fps_mean, pass.frametime_p95_ms, pass.frametime_p99_ms), (61.0, Some(18.0), Some(22.0)));
+        assert!(new.passes[1].summary.is_none());
+        // Stopped before any frame: the reason is still read.
+        let stopped: Report = serde_json::from_str(
+            r#"{"status":"failed","reason":"the PC is busy","track":{"sha256":"b"},"summary":{"frames":0,"duration_s":0},"passes":[]}"#,
+        )
+        .unwrap();
+        assert!(stopped.summary.is_none());
+        assert_eq!(stopped.reason.as_deref(), Some("the PC is busy"));
+    }
+
+    #[test]
+    fn a_finished_run_gives_a_frame_log_and_nothing_else_does() {
+        let temp = tempfile::tempdir().unwrap();
+        let run = |id: &str, status: &str, warmup: bool| {
+            let dir = temp.path().join("benchmarks").join(id);
+            fs::create_dir_all(dir.join("r/virage")).unwrap();
+            let meta = serde_json::json!({
+                "batch": "b", "variant": 0, "repeat": 1, "warmup": warmup, "warmed": false, "started": 1, "duration": 60,
+                "track": "jason-house", "note": "", "status": status, "message": null, "settings": {}, "mandy": "2.2.5",
+                "virage": VERSION, "adapter": null,
+            });
+            fs::write(dir.join("mandy.json"), meta.to_string()).unwrap();
+            let report = r#"{"status":"complete","track":{"sha256":"a"},"summary":{"fps_mean":60.0},
+                "passes":[{"name":"one","document":"virage/run_01.json","summary":{"avg_fps":60.0}}]}"#;
+            fs::write(dir.join("r/run.json"), report).unwrap();
+            fs::write(dir.join("r/virage/run_01.csv"), "# seal: x\nframe_idx,elapsed_ms,dt_ms\n0,16.667,16.667\n1,50,33.3333\n").unwrap();
+        };
+        run("run-1", "complete", false);
+        run("run-2", "failed", false);
+        run("run-3", "complete", true);
+        run("run-5", "contaminated", false);
+        assert!(frame_log(temp.path(), "run-5").is_ok());
+        let (track, log) = frame_log(temp.path(), "run-1").unwrap();
+        assert_eq!(track, "jason-house");
+        assert_eq!(log, "Application,FrameTime\nleonida.exe,16.6670\nleonida.exe,33.3333\n");
+        for id in ["run-2", "run-3", "run-4", "", "..", "../benchmarks/run-1"] {
+            assert!(frame_log(temp.path(), id).is_err(), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_whole_runs_percentiles_come_from_the_frames_of_all_its_passes() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut passes = Vec::new();
+        for (name, first) in [("one", 1), ("two", 51)] {
+            let folder = temp.path().join("virage").join(name);
+            fs::create_dir_all(&folder).unwrap();
+            let mut csv = String::from("# seal: x\nframe_idx,elapsed_ms,dt_ms,inst_fps\n");
+            for ms in first..first + 50 {
+                csv.push_str(&format!("0,0.000,{ms}.0000,1\n"));
+            }
+            fs::write(folder.join("run_01.csv"), csv).unwrap();
+            passes.push(Pass { name: name.into(), summary: None, document: Some(format!("virage/{name}/run_01.json").into()) });
+        }
+        assert_eq!(percentiles(temp.path(), &passes), Some([95.0, 99.0]));
+        assert_eq!(frames(temp.path(), &passes).unwrap()[49..51], [50.0, 51.0], "in the passes' order");
+        fs::remove_file(temp.path().join("virage/two/run_01.csv")).unwrap();
+        assert_eq!(percentiles(temp.path(), &passes), None);
+        assert_eq!(percentiles(temp.path(), &[]), None);
     }
 
     #[test]
@@ -676,13 +825,15 @@ pub fn run(base: &Path, config: &Config, request: &Request, control: &Control) -
                 mandy: crate::updater::CURRENT_VERSION.to_owned(),
                 virage: VERSION.to_owned(),
                 adapter: None,
+                percentiles: None,
             };
             write_metadata(&dir, &meta)?;
             let result = supervise(runner, control);
             let saved = report(&dir);
             meta.duration = Some(now().saturating_sub(meta.started));
-            if let Some((path, _)) = &saved {
+            if let Some((path, report)) = &saved {
                 meta.adapter = selected_adapter(&path.join("victory.log"));
+                meta.percentiles = percentiles(path, &report.passes);
             }
             if control.cancel.load(Ordering::Acquire) {
                 meta.status = "cancelled".into();
