@@ -705,7 +705,7 @@ fn ours(target: Target, value: Option<f64>) {
             #[cfg(windows)]
             crate::quiet::quiet_behind(value == Some(1.0));
         }
-        Target::TextureSharpness => leonida_gpu::ask_texture_sharpness(value.unwrap_or(2.0) as u32),
+        Target::TextureSharpness => leonida_gpu::ask_texture_sharpness(value.unwrap_or(1.0) as u32),
         Target::Anisotropic16 => leonida_gpu::ask_aniso_16(value != Some(0.0)),
         // Off or on from the next sample of the menu's thread on (`leonida_menu::set_trainer`).
         Target::Trainer => leonida_menu::set_trainer(value == Some(1.0)),
