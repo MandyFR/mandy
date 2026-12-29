@@ -32,6 +32,7 @@ use super::kept::Kept;
 use super::card::{self, Intel};
 use super::clock;
 use super::crash;
+use super::stood;
 use super::layouts::{Bound, Range, Tracker};
 use super::listing;
 use super::many;
@@ -78,6 +79,8 @@ pub(crate) struct Open {
     pub(crate) marks: Vec<u64>,
     /// What its markers stand for, while the runtime keeps its commands ([`crash`]).
     pub(crate) crumbs: Vec<crash::Crumb>,
+    /// What the card notes of how far it is in it ([`stood`]).
+    pub(crate) stood: stood::Stood,
 }
 
 /// The list a call records into, while it does so: a draw asks for it twice, and need not count that it has it. The list itself stays with the lists' keeper,
@@ -985,6 +988,9 @@ impl Recorder {
     #[inline]
     pub(super) fn mark(&mut self, kind: u64, name: impl Fn() -> String) {
         self.crumb(&name);
+        if let Some(open) = &mut self.open {
+            stood::goes_on_with_ours(open, kind);
+        }
         if let Some(clock) = clock::running()
             && let Some(open) = &mut self.open
         {
@@ -1089,6 +1095,7 @@ impl Recorder {
                 open.name = self.number;
                 // SAFETY: a fresh list of ours; heaps that live as long as we do.
                 unsafe { open.list.SetDescriptorHeaps(&r.views.heaps()) };
+                stood::begins(&mut open);
                 work::begins(&open);
                 self.open = Some(open);
             }
@@ -1182,6 +1189,7 @@ impl Recorder {
             }
             clock::closes(&mut open);
             work::ends(&open);
+            stood::ends(&open);
             // SAFETY: a list of ours, recorded on this thread.
             if let Err(e) = unsafe { open.list.Close() } {
                 r.why(&format!("a list that does not close: {e}"));
@@ -1190,6 +1198,7 @@ impl Recorder {
             }
             self.tally.lists += 1;
             crash::sent(&mut open);
+            stood::sent(&mut open);
             r.lists.send(open, self.token);
         } else {
             self.tracker.forget();
@@ -2090,6 +2099,9 @@ impl Recorder {
         // SAFETY: the caller's.
         if self.r.rays.waits() && unsafe { self.traces_unbuilt(n, &roots, &made.plan) } {
             return false;
+        }
+        if let Some(open) = &mut self.open {
+            stood::goes_on(open, made.marked(open));
         }
         // SAFETY: objects that live as long as the pipelines do; a list of ours.
         unsafe {

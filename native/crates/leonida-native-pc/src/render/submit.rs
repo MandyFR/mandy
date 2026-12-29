@@ -513,7 +513,7 @@ impl Submission {
                 (pair.noted, list) = (true, stands.clone());
             }
         }
-        Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new() }
+        Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), stood: Default::default() }
     }
 
     /// A list of ours that will not run.

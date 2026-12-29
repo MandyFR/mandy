@@ -789,7 +789,13 @@ impl ID3D12GraphicsCommandList1_Impl for Noted_Impl {
 
 impl ID3D12GraphicsCommandList2_Impl for Noted_Impl {
     fn WriteBufferImmediate(&self, count: u32, all: *const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER, modes: *const D3D12_WRITEBUFFERIMMEDIATE_MODE) {
-        unsafe { self.of.now().WriteBufferImmediate(count, all, some(modes)) }
+        if count != 1 || all.is_null() {
+            // SAFETY: the caller's.
+            return unsafe { self.of.now().WriteBufferImmediate(count, all, some(modes)) };
+        }
+        // SAFETY: the caller's: one of each, but for the kind that may be left out.
+        let (write, mode) = unsafe { (*all, shown(modes)) };
+        self.of.note((write, mode), |l, (write, mode)| unsafe { l.WriteBufferImmediate(1, &write, mode.as_ref().map(std::ptr::from_ref)) });
     }
 }
 
