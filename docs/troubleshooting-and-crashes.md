@@ -138,6 +138,8 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Registers:** `rdx` is the size that was asked for, `r8` its alignment. Which pool it is, the calls below it say.
 - **Seen with `rdx = 0x882000`, `r8 = 0x10000`, during the boot screens on Series S:** Series S mode does not support native `1920x1080` DLAA (`upscaler_mode = native`).
 - **Fix for that one:** Open `Leonida\data\7952987A\settings.ini` and change `upscaler_mode` to `quality` or `performance`, or use `series-x.cmd`.
+- **Seen with `rdx = 0x3fa`, `r8 = 0x10`, about a second after the start:** the game was refused the one block it wants for all its shaders (420 MiB on Series S, 900 MiB on Series X), and goes on without it. Either Windows had no memory left to give (the log says `the host refused to commit pages of the arena`: turn the pagefile on, "System managed"), or, up to 2.2.4 on a PC with an integrated GPU, the streaming budget was cut to a third of the few hundred megabytes set aside for it.
+- **Fix for that one before the next version:** In the launcher, Settings > Advanced, set "Stream budget" to 2500.
 - **With any other size:** the cause is not known. Try the Series X profile and the launcher's full check of the game files, and send us the report.
 
 ### `+0x2237178` or `+0x2237320` — Crashes Within 1 Second (`System Init, Frame 0`)
