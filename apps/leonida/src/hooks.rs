@@ -2787,28 +2787,46 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 ///
 /// The title asks for a texture's levels by band, one mip level a band, 3
 /// the finest, from its distance against thresholds four times apart (two
-/// times in distance). So every band less k is every streamed texture asked
-/// for k levels coarser at every distance: the finest k levels of those
-/// near the camera, and as far out as their bands reach. Scaling the
-/// thresholds instead (the title's free-memory scale, the view's scale
-/// terms) moves the bands outward but leaves the nearest textures whole, and
-/// misses paths that build thresholds without that term or shrinks the
-/// range of entities streamed at all. The title drops the
+/// times in distance). With k levels fewer a texture is asked for as the title
+/// asks for one 2^k times as far away, so what is right before the camera (the
+/// player's car, a sign being read) stays whole, and nothing gets coarser than
+/// its band less k ([`coarser`]). Scaling the thresholds themselves (the
+/// title's free-memory scale, the view's scale terms) misses paths that build
+/// thresholds without that term or shrinks the range of entities streamed at
+/// all. The title drops the
 /// levels through its own jobs and sets its own views; a texture whose
 /// class has fewer levels is capped by the title after this, as before.
 extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
-    let x = d2 * scale;
     // With none the title reads nothing (the pointer need not be one).
-    let i = if n == 0 {
-        0
+    let thresholds = if n == 0 {
+        &[]
     } else {
         // SAFETY: the title's `n` thresholds, as the function it replaces
         // reads them.
-        let thresholds = unsafe { std::slice::from_raw_parts(thresholds, n as usize) };
-        thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
+        unsafe { std::slice::from_raw_parts(thresholds, n as usize) }
     };
-    let band = 3u32.saturating_sub(i as u32);
-    band.saturating_sub(leonida_hle::cardmem::texture_drop())
+    coarser(d2 * scale, thresholds, leonida_hle::cardmem::texture_drop())
+}
+
+/// The band of a squared distance `x` with `k` levels fewer: that of 2^k times
+/// the distance, and never less than its own band less `k`.
+fn coarser(x: f32, thresholds: &[f32], k: u32) -> u32 {
+    let band = |x: f32| 3u32.saturating_sub(thresholds.iter().position(|&t| t > x).unwrap_or(thresholds.len()) as u32);
+    let own = band(x);
+    if k == 0 { own } else { band(x * (1u32 << (2 * k.min(3))) as f32).max(own.saturating_sub(k)).min(own) }
+}
+
+#[cfg(test)]
+mod coarser_tests {
+    #[test]
+    fn a_level_fewer_leaves_what_is_right_before_the_camera_whole() {
+        // (Thresholds four times apart, as the title has them.)
+        let at = |x, k| super::coarser(x, &[100.0, 400.0, 1600.0], k);
+        assert_eq!([10.0, 99.0, 300.0, 1500.0, 9000.0].map(|x| at(x, 0)), [3, 3, 2, 1, 0]);
+        assert_eq!([10.0, 24.0, 26.0, 99.0, 300.0, 1500.0, 9000.0].map(|x| at(x, 1)), [3, 3, 2, 2, 1, 0, 0]);
+        assert_eq!([6.0, 7.0, 99.0, 300.0].map(|x| at(x, 2)), [3, 2, 1, 0]);
+        assert_eq!((super::coarser(5.0, &[], 1), at(f32::NAN, 1)), (3, 0));
+    }
 }
 
 /// Replaces the title's band choice of streamed textures in the image at

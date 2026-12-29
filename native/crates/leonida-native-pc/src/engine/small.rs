@@ -6,7 +6,8 @@ use leonida_native_game::hooks::{Function, Hooks, Load};
 /// So many levels coarser than the engine asks for are the textures of the files.
 static COARSER: AtomicU32 = AtomicU32::new(0);
 
-/// The finest `levels` levels of every texture stay in the files, near and far.
+/// Every texture is loaded as the engine loads one 2^`levels` times as far away: what is right before the camera stays as it is, and nothing is more
+/// than `levels` levels coarser than by itself. (Origin: NOTICE.md.)
 pub fn leave_out_levels(levels: u32) {
     COARSER.store(levels.min(3), Relaxed);
 }
@@ -14,16 +15,20 @@ pub fn leave_out_levels(levels: u32) {
 /// In place of the engine's choice of how fine a texture is wanted: 3 (the finest) to 0, one less with every threshold that its distance (squared)
 /// reaches. Each is one level.
 extern "system" fn level(distance: f32, thresholds: *const f32, count: u32, scale: f32) -> u32 {
-    let distance = distance * scale;
     let thresholds = if count == 0 {
         &[]
     } else {
         // SAFETY: the engine's own `count` numbers.
         unsafe { std::slice::from_raw_parts(thresholds, count as usize) }
     };
+    coarser(distance * scale, thresholds, COARSER.load(Relaxed))
+}
+
+fn coarser(distance: f32, thresholds: &[f32], levels: u32) -> u32 {
     // (What cannot be compared counts as reached, as in the engine's.)
-    let passed = thresholds.iter().position(|&t| t > distance).unwrap_or(thresholds.len());
-    3u32.saturating_sub(passed as u32).saturating_sub(COARSER.load(Relaxed))
+    let level = |far: f32| 3u32.saturating_sub(thresholds.iter().position(|&t| t > far).unwrap_or(thresholds.len()) as u32);
+    let own = level(distance);
+    if levels == 0 { own } else { level(distance * (1u32 << (2 * levels.min(3))) as f32).max(own.saturating_sub(levels)).min(own) }
 }
 
 /// How far each of three kinds of reflected light reaches, for each quality of it: four numbers a kind, of which the engine divides by the difference
