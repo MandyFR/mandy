@@ -7,9 +7,9 @@
 Stock `leonida` only supported keyboard-as-gamepad buttons with no mouse input. Our **Enhanced Fork (v2+)** adds Raw Input (`WM_INPUT`) mouse camera look, mouse triggers, scroll-wheel cycling, PC keyboard key-cap prompts, and customizable `controls.ini` keybinds.
 
 ### Capturing & Releasing the Mouse
-- In `auto`, an active physical controller takes priority. Keyboard/mouse mapping returns after the last active pad has been idle for 300 ms, or immediately when it disconnects. `mnk` keeps the configured bindings available regardless of past controller input. `pad` (F1's `Gamepad only`) gives the game no key and no mouse at all; `F1`, `F3`, `F4`, `F7` and `Alt+Enter` still work.
+- In `auto`, a controller and the keyboard and mouse count at the same time: hold the weapon wheel with LB and go through it with the mouse, or hold it with its key and use the controller's stick. The prompts show the keys of whichever you used last. A stick of the controller that is pushed goes before the keys and the mouse. A key that goes down within 40 ms of a controller's button or of a push of its stick is taken for a remapper's copy of it and left out until it is let go; with `mnk` every key counts. `pad` (F1's `Gamepad only`) gives the game no key and no mouse at all; `F1`, `F3`, `F4`, `F7` and `Alt+Enter` still work.
 - While captured, a sampled short button/trigger press remains available to the next current pad reading for up to 100 ms. This does not change key bindings, extend mouse movement or generate repeated presses.
-- **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `LEONIDA_CONTROLS=mnk`).
+- **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (in `auto` and `mnk`, with a controller in use or not).
 - **Release mouse:** Press **`F1`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
 
 - **The mouse's motion** is read as the mouse sends it, whatever its rate, and not once a frame (`LEONIDA_MOUSE_THREAD`): the view turns by what the hand did up to the moment the game asks, at any frame rate, a slow frame included.
