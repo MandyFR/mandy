@@ -382,6 +382,11 @@ impl Place {
         read_through(&file, free.saturating_sub(FOR_THE_GAME))
     }
 
+    /// Windows' file as it is now, whatever is left of it. (AMD's archives have their sizes: [`Place::can_resume`].)
+    pub(super) fn today(&self) -> Option<Place> {
+        local().filter(|_| number(&self.name)).and_then(|local| Self::now(&local, &self.name))
+    }
+
     /// It is there still, with all that was in it.
     pub(super) fn is_there(&self) -> bool {
         local().is_some_and(|local| self.is_in(&local))

@@ -57,6 +57,7 @@ fn nothing_is_missing_only_for_what_was_looked_at() {
     // Where Windows keeps its half there is nothing any more.
     ready(b"a card").say(Some(&Place { name: "0".into(), made: 5, bytes: 7, ..Default::default() })).unwrap();
     assert!(!ready(b"a card").is());
+    assert_eq!(ready(b"a card").said().map(|was| (was.name, was.made, was.bytes)), Some(("0".into(), 5, 7)), "what was lost is looked for by that");
     // Cut short, or something else.
     let name = ready(b"a card").file.file_name().unwrap().to_string_lossy().into_owned();
     for bytes in [0, 8, 24, 47, 49] {
@@ -511,12 +512,12 @@ fn a_new_beginning_takes_away_only_what_can_be_compiled_again() {
         all.sort();
         all
     };
-    for name in ["pipelines.bin", "pipelines.list", "broken.txt", "ready-1.bin", "finished-2.bin", "created.bin", "drawn.bin", "places.bin", "ready-notes.txt"] {
+    for name in ["pipelines.bin", "pipelines.list", "broken.txt", "ready-1.bin", "repaired-2.bin", "finished-2.bin", "stale-2.bin", "created.bin", "drawn.bin", "places.bin", "ready-notes.txt"] {
         std::fs::write(at.join(name), "x").unwrap();
     }
-    assert_eq!(gone_from(&at, false).unwrap(), 1);
-    assert_eq!(there().len(), 8);
-    assert_eq!(gone_from(&at, true).unwrap(), 4);
+    assert_eq!(gone_from(&at, false).unwrap(), 2);
+    assert_eq!(there().len(), 9);
+    assert_eq!(gone_from(&at, true).unwrap(), 5);
     assert_eq!(there(), ["created.bin", "drawn.bin", "places.bin", "ready-notes.txt"]);
     std::fs::remove_dir_all(&at).unwrap();
 }

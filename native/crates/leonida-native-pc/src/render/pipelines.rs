@@ -933,6 +933,8 @@ impl Shared {
             };
             tracing::info!("PC renderer: {}: a draw waited {:.0} ms for it ({from}); its thread was at work for {:.0} % of that", recipe.programs, micros as f64 / 1000.0, at_work.share());
         }
+        // (Only what a draw waits for: where many threads are at the driver at once, all of them are slower.)
+        let work = (now && matches!(result, Ok((_, true)))).then(|| worked(micros, at_work.share()));
         match &result {
             Ok((_, false)) => slow::spent(On::Compiled, began.elapsed()),
             Ok(_) if began.elapsed() >= LONG && at_work.share() < 50.0 => slow::spent(On::Stood, began.elapsed()),
@@ -953,7 +955,14 @@ impl Shared {
         if there {
             lock(&self.there).push(made.clone());
         }
+        // (The draw has it by now: this may write a file.)
+        work.into_iter().for_each(super::finished::loaded);
     }
+}
+
+/// How long a thread worked that took so many microseconds, `share` of a hundred of them running ([`AtWork::share`]).
+fn worked(micros: u64, share: f64) -> Duration {
+    Duration::from_micros((micros as f64 * share.clamp(0.0, 100.0) / 100.0) as u64)
 }
 
 /// How much of a time a thread has been running, by the processor's own count.
@@ -2112,6 +2121,13 @@ pub(crate) mod tests {
             std::hint::spin_loop();
         }
         assert!((20.0..120.0).contains(&at_work.share()), "{}", at_work.share());
+    }
+
+    /// 193 ms at Windows' lock are no work of the driver's.
+    #[test]
+    fn only_what_a_thread_worked_counts() {
+        let all = [(100_000, 99.0), (193_000, 5.0), (80_000, 104.0), (80_000, -1.0)];
+        assert_eq!(all.map(|(micros, share)| worked(micros, share).as_millis()), [99, 9, 80, 0]);
     }
 
     /// Somebody who draws finds a thread, however much is made ahead.
