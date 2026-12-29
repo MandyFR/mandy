@@ -223,6 +223,8 @@ mod focus {
 /// # Safety
 /// The engine keeps its object, or nothing, at `kept`; nobody else is at it.
 unsafe fn focus(kept: usize) {
+    /// The object we took its way from. (The game and mods may take it too, and then it is not ours to give back.)
+    static TOOK: AtomicUsize = AtomicUsize::new(0);
     // SAFETY: by contract.
     unsafe {
         let object = (kept as *const usize).read();
@@ -230,9 +232,13 @@ unsafe fn focus(kept: usize) {
             return;
         }
         let way = (object + focus::WAY) as *mut u32;
-        let wanted = if left_out(FOCUS) { 0 } else { ((object + focus::MADE_FOR) as *const u32).read() };
-        if way.read() != wanted {
-            way.write(wanted);
+        if left_out(FOCUS) {
+            if way.read() != 0 {
+                way.write(0);
+                TOOK.store(object, Relaxed);
+            }
+        } else if TOOK.swap(0, Relaxed) == object {
+            way.write(((object + focus::MADE_FOR) as *const u32).read());
         }
     }
 }
@@ -381,6 +387,11 @@ mod tests {
         assert_eq!(now(), 0);
         turn();
         assert_eq!(now(), 4);
+        // What somebody else turned off stays off.
+        // SAFETY: as above.
+        unsafe { ((kept + focus::WAY) as *mut u32).write(0) };
+        turn();
+        assert_eq!(now(), 0);
         // There is none yet.
         // SAFETY: as above.
         unsafe { focus(&raw const *Box::new(0usize) as usize) };

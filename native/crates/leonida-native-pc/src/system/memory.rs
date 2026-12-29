@@ -114,18 +114,23 @@ fn repeats(recent: &mut VecDeque<(usize, usize)>, at: usize, bytes: usize) -> us
 
 /// Gives it back, and what was in it is gone.
 pub(super) fn empty(at: usize, bytes: usize) {
+    /// A step in which what is not held goes back by itself.
+    const STEP: usize = 64 << 10;
     let began = Instant::now();
     // SAFETY: pages of a range of ours that nobody uses any more (the caller's).
-    if let Err(e) = unsafe { VirtualFree(at as *mut c_void, bytes, MEM_DECOMMIT) } {
+    let free = |at: usize, bytes: usize| unsafe { VirtualFree(at as *mut c_void, bytes, MEM_DECOMMIT) };
+    if let Err(e) = free(at, bytes) {
+        // (One page that the card's driver holds keeps Windows from taking any of them.)
+        let held = (0..bytes).step_by(STEP).filter(|&n| free(at + n, STEP.min(bytes - n)).is_err()).count();
         static RECENT: Mutex<VecDeque<(usize, usize)>> = Mutex::new(VecDeque::new());
         let prior = {
             let mut recent = RECENT.lock().unwrap_or_else(PoisonError::into_inner);
             repeats(&mut recent, at, bytes)
         };
-        let held = crate::render::space::retained(at, bytes, began);
+        let retained = crate::render::space::retained(at, bytes, began);
         tracing::error!(
-            "memory: {bytes:#x} bytes at {at:#x} did not go back: {e}, \
-             same range in previous {HISTORY} failures: {prior}, retained address heaps: {held}"
+            "memory: {bytes:#x} bytes at {at:#x} did not go back in one: {e}; {held} pieces of 64 KiB stay, \
+             same range in previous {HISTORY} failures: {prior}, retained address heaps: {retained}"
         );
     }
     slow::spent(On::Memory, began.elapsed());

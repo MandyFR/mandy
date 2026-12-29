@@ -1,5 +1,5 @@
 //! The recorder's part of [`super::super::rays`]: structures are built, brought up to date, made smaller, and bound.
-use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
+use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, BOTTOM, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
 use super::super::records;
 use super::*;
 use crate::system::pieces;
@@ -157,7 +157,7 @@ impl Recorder {
             self.worked = true;
             // (Behind all of the above: work of its own may end this list for the next, where long ones are cut.)
             for to in empty {
-                self.structures(&[Job { of: Inputs::of_nothing(), to, again: false, size_to: 0, of_file: false }]);
+                self.structures(&[Job { of: Inputs::of_nothing(BOTTOM), to, again: false, size_to: 0, of_file: false }]);
             }
         }
     }
@@ -247,7 +247,7 @@ impl Recorder {
                         && room >= r.rays.least
                         && job.of.count != 0
                     {
-                        let _ = self.prepare(&mut batch, &Job { of: Inputs::of_nothing(), to: job.to, again: false, size_to: 0, of_file: false });
+                        let _ = self.prepare(&mut batch, &Job { of: Inputs::of_nothing(job.of.kind), to: job.to, again: false, size_to: 0, of_file: false });
                     }
                 }
             }

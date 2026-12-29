@@ -21,9 +21,6 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 const PAGE: usize = 4096;
-/// The game's own memory lies below this ([`super::memory`]).
-const OTHERS_FROM: usize = 1 << 40;
-
 /// What goes back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -158,11 +155,12 @@ struct Stretch {
     driver: bool,
 }
 
-/// The mapped files outside the game's memory, those of the driver first.
+/// The mapped files, those of the driver first. (They lie among the game's own memory too: the driver's were seen at 4 and at 75 GiB. The game's is
+/// nobody's file, so it is never one of them.)
 fn files(all: bool) -> Vec<Stretch> {
     const SMALLEST: usize = 1 << 20;
     let mut names: HashMap<usize, Option<bool>> = HashMap::new();
-    let (mut list, mut at, mut asked) = (Vec::new(), OTHERS_FROM, 0u32);
+    let (mut list, mut at, mut asked) = (Vec::new(), 0usize, 0u32);
     // SAFETY: noughts are fine for it.
     let mut said: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a question about this process, with room for the answer.

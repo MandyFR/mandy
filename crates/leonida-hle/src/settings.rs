@@ -1884,9 +1884,12 @@ fn allows_taa_off(value: Option<&str>) -> bool {
 /// The levels the title adds to every texture by hand.
 const LEVEL_BIAS: &str = "texture_level_bias";
 
-/// Another upscaler was chosen in play: the title is told its [`LEVEL_BIAS`] anew, which goes by who upscales.
+/// By which power of two the picture is smaller that the title takes the stars and halos of lamps from.
+const FLARES: &str = "lens_flares_screen_res_div_exponent";
+
+/// Another upscaler was chosen in play: the title is told its [`LEVEL_BIAS`] and its [`FLARES`] anew, which go by who upscales.
 fn level_bias_anew(opts: &mut [Opt]) {
-    if let Some(o) = opts.iter_mut().find(|o| o.def.key == LEVEL_BIAS) {
+    for o in opts.iter_mut().filter(|o| [LEVEL_BIAS, FLARES].contains(&o.def.key)) {
         o.queued.get_or_insert(o.running);
         QUEUED.store(true, Ordering::Release);
     }
@@ -1900,6 +1903,29 @@ fn level_bias(asked: Option<f64>, title: Option<f64>, ours: bool) -> Option<f64>
         Some(title) if asked.is_none() && title < 0.0 => Some(if ours { 0.0 } else { title }),
         _ => asked,
     }
+}
+
+/// The [`FLARES`] written into a block: `asked`, ours. With none, the title's own, and 3 at least where that picture would have more than 270
+/// lines, for the title lays the stars over the frame by the pixel. Under DLSS, FSR and XeSS (`ours`) it is taken from the frame at the size of the
+/// screen (`lines`), and lamps at night had stars twice as large as with the console's upscaler. (Origin: native/NOTICE.md.)
+fn flares(asked: Option<f64>, title: Option<f64>, ours: bool, lines: Option<u32>) -> Option<f64> {
+    let large = ours && lines.is_some_and(|lines| lines >> 2 > 270);
+    asked.or_else(|| title.map(|title| if large { title.max(3.0) } else { title }))
+}
+
+/// What goes by who upscales, of the values written into a block; any other is `asked` as it is.
+fn by_upscaler(key: &str, asked: Option<f64>, title: Option<f64>, ours: bool, lines: Option<u32>) -> Option<f64> {
+    match key {
+        LEVEL_BIAS => level_bias(asked, title, ours),
+        FLARES => flares(asked, title, ours, lines),
+        _ => asked,
+    }
+}
+
+/// The lines of the output this run asks for.
+fn lines(opts: &[Opt]) -> Option<u32> {
+    let size = opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
+    size.written().map(|v| size_of(v).1)
 }
 
 /// The `taa` value written into a block: ours, unless it is 0 while the
@@ -1945,6 +1971,7 @@ unsafe fn apply_to(s: &mut State, block: *mut u8) -> Option<f64> {
     let ours_upscales = leonida_gpu::dlss::external_requested();
     let first = !s.applied;
     s.applied = true;
+    let lines = lines(&s.opts);
     let mut ours = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
@@ -1969,9 +1996,7 @@ unsafe fn apply_to(s: &mut State, block: *mut u8) -> Option<f64> {
         if o.def.key == "taa" {
             value = jitter_kept(value, o.title, jitter_needed());
         }
-        if o.def.key == LEVEL_BIAS {
-            value = level_bias(value, o.title, ours_upscales);
-        }
+        value = by_upscaler(o.def.key, value, o.title, ours_upscales, lines);
         if o.def.key == "rt_local_shadows" {
             if first {
                 LOCAL_POOL.store(LocalPool::made_at(value.unwrap_or(was)) as u8, Ordering::Relaxed);
@@ -2124,6 +2149,7 @@ pub unsafe fn asking(manager: usize) {
     };
     let mut given = Vec::new();
     let ours_upscales = leonida_gpu::dlss::external_requested();
+    let lines = lines(&s.opts);
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
@@ -2132,7 +2158,7 @@ pub unsafe fn asking(manager: usize) {
         if o.def.target.in_block()
             && let asked = pick.map(|i| o.def.choices[i].value).or(o.preset).or(o.auto)
             && let asked = clamp_ultra_setting(o.def.key, asked, o.title, Free::now())
-            && let Some(v) = (if o.def.key == LEVEL_BIAS { level_bias(asked, o.title, ours_upscales) } else { asked }).or(o.title)
+            && let Some(v) = by_upscaler(o.def.key, asked, o.title, ours_upscales, lines).or(o.title)
             && let Some(v) = if o.def.key == "taa" { jitter_kept(Some(v), o.title, jitter_needed()) } else { Some(v) }
         {
             let v = within_local_pool(o.def.key, Some(v), LocalPool::now()).unwrap_or(v);
@@ -2410,7 +2436,7 @@ mod tests {
         size_of,
     };
 
-    use super::{allows_taa_off, auto_for, jitter_kept, level_bias, LEVEL_BIAS};
+    use super::{FLARES, LEVEL_BIAS, allows_taa_off, auto_for, by_upscaler, jitter_kept, level_bias};
     use super::{
         Opt, Pick, Preset, State, apply_to, applying, effects_kept_in, env, file, get, legacy_ui_size, lod_hold,
         lod_say, menu, on_in, parse, parse_scale_env, put, sharp_at_speed_in, state, take_preset,
@@ -2558,6 +2584,18 @@ mod tests {
         assert_eq!(level_bias(None, Some(0.0), true), None, "Series X");
         assert_eq!(level_bias(None, None, true), None);
         assert!(SETTINGS.iter().any(|o| o.key == LEVEL_BIAS));
+    }
+
+    /// Lamps at night have no larger stars under our upscalers; the player's choice and a coarser one of the title's stay.
+    #[test]
+    fn the_stars_of_lamps_come_from_270_lines_at_most_under_an_external_upscaler() {
+        let at = |title, ours, lines| by_upscaler(FLARES, None, Some(title), ours, Some(lines));
+        assert_eq!([720, 1080, 1440, 2160].map(|n| at(2.0, true, n)), [Some(2.0), Some(2.0), Some(3.0), Some(3.0)]);
+        assert_eq!((at(2.0, false, 2160), at(4.0, true, 2160)), (Some(2.0), Some(4.0)));
+        assert_eq!(by_upscaler(FLARES, Some(1.0), Some(2.0), true, Some(2160)), Some(1.0));
+        assert_eq!(by_upscaler(FLARES, None, Some(2.0), true, None), Some(2.0));
+        assert_eq!(by_upscaler("grass_lod", None, Some(2.0), true, Some(2160)), None);
+        assert!(SETTINGS.iter().any(|o| o.key == FLARES));
     }
 
     /// `taa = 0` is kept out of the block only while DLSS or FSR is to

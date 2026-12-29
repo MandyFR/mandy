@@ -1612,3 +1612,25 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/render/transfer.rs` (`list_near`), `space.rs` (`left_of_buffer`) and their test
 
 - From a request to Suspect (Exxxy, `6a4897ac7`, GPL-3.0): lists that a vertex program reads itself come to the card before the draw.
+
+`../crates/leonida-sooner/src/loads.rs`
+
+- After PengVIn (`2a07e65b`, `pengvin-game/src/loading.rs`) by way of KittenSX 0.0.13 (`552a0a7`), GPL-3.0-or-later: the first of its four parts, at the one
+  call of the loading screen's own update.
+
+`../crates/leonida-sooner/src/trees.rs`
+
+- After larp-more-better (request 1128 by brunofgmag) by way of Tequila (`75599a758`), GPL-3.0-or-later, whose hook is VODKA's (`8cfadee4`, 0xcreate0).
+
+`crates/leonida-native-pc/src/settings/mod.rs` (`flares`) and `../crates/leonida-hle/src/settings.rs` (`flares`)
+
+- After Tequila (`34b3c5cc`, GPL-3.0-or-later), adapted there from larp-more-better and neon-flamingo.
+
+`crates/leonida-native-pc/src/render/rays.rs` (`of_nothing`)
+
+- That what stands in for a structure must be of its kind is after Suspect 3.1.1 (`5796cca1`, GPL-3.0-or-later).
+
+`crates/leonida-native-pc/src/system/trim.rs` (`files`), `crates/leonida-native-pc/src/engine/effects.rs` (`focus`)
+
+- After requests to Tequila (`bb0c3b428`: the driver's files lie anywhere; `bf3231b27`, from Darner's `6c8a855a`: a blur somebody else turned off stays off),
+  GPL-3.0-or-later.

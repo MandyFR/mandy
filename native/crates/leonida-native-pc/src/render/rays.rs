@@ -98,9 +98,10 @@ fn fast_updates() -> bool {
 }
 
 impl Inputs {
-    /// A structure rays go through without hitting anything.
-    pub(super) fn of_nothing() -> Inputs {
-        Inputs { kind: BOTTOM, flags: FAST_TRACE, count: 0, layout: 0, at: 0 }
+    /// A structure rays go through without hitting anything, of the kind that is asked for in its place: rays that begin in one of instances and
+    /// find one of geometry there can take the card down.
+    pub(super) fn of_nothing(kind: u32) -> Inputs {
+        Inputs { kind, flags: FAST_TRACE, count: 0, layout: 0, at: 0 }
     }
 
     #[cfg(test)]
