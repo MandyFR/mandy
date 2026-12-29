@@ -4527,9 +4527,10 @@ impl State {
         let Some(layer) = p.stages.first().and_then(|s| raw::Layer::of(&s.shader.hash)) else { return };
         let frame = self.numbers_on_card(list, raw::FRAME);
         let exposures = (layer == raw::Layer::Scene).then(|| self.numbers_on_card(list, raw::EXPOSURES)).flatten();
+        let camera = (layer == raw::Layer::Scene && raw::grain()).then(|| self.numbers_on_card(list, raw::CAMERA)).flatten();
         // (Memory the title placed is followed where a texture the host writes lies there.)
         let view = |place| self.rr_view(place).map(|view| crate::descriptor::host::placed_texture(&view).unwrap_or(view));
-        raw::gathered(list, layer, &view, &raw::Numbers { frame, exposures }, count);
+        raw::gathered(list, layer, &view, &raw::Numbers { frame, exposures, camera }, count);
         self.after_foreign(list);
     }
 

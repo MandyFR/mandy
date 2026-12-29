@@ -18,14 +18,16 @@ pub(super) enum Which {
     /// The panes of glass, and how far theirs went.
     Panes,
     PaneRays,
+    /// The scene's light between its two averages, as the title packs it.
+    Average,
 }
 
-pub(super) const ALL: [Which; 4] = [Which::Scene, Which::Water, Which::Panes, Which::PaneRays];
+pub(super) const ALL: [Which; 5] = [Which::Scene, Which::Water, Which::Panes, Which::PaneRays, Which::Average];
 
 impl Which {
     /// Its format, and the bytes of a pixel.
     fn format(self) -> (DXGI_FORMAT, u64) {
-        if self == Which::Panes { (DXGI_FORMAT_R32_UINT, 4) } else { (DXGI_FORMAT_R16_FLOAT, 2) }
+        if matches!(self, Which::Panes | Which::Average) { (DXGI_FORMAT_R32_UINT, 4) } else { (DXGI_FORMAT_R16_FLOAT, 2) }
     }
 }
 
