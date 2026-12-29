@@ -32,7 +32,8 @@ const PACK: &str = "render.pack";
 /// Another number, and every player's pack is made again: one more with each change of what `make-pack` makes.
 /// (2: the light grid, foliage and one answer for both halves of a pair, after Mandy 2.2.2.)
 /// (3: the light on the ground behind what moves away, the clean-up of the visibility heap, and Arc A cards.)
-const PACK_IS: u32 = 3;
+/// (4: fifteen programs fence what one lane writes to the group's memory for the others.)
+const PACK_IS: u32 = 4;
 /// What spares the driver of one kind of card (the word begins so), by the switch of the converter that takes it off and its name here. `make-pack`
 /// reads the switches itself; a pack made with one off is another pack ([`without`]).
 const SPARED: &[(&str, &str, &str)] = &[
@@ -44,9 +45,8 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("amd-", "LEONIDA_NATIVE_SHADER_DWORD_COMPARES", "-dwords"),
 ];
 /// The kinds of card whose packs changed when nobody else's did: what goes behind [`PACK_IS`] for them. Taken out with its next number.
-/// (AMD's: 64-bit numbers are compared by their dwords, and on RX 6000 cards the light around says that its places differ between the lanes. The RX 7000
-/// cards' packs are new with this version.)
-const AGAIN: &[(&str, &str)] = &[("amd-64-rdna2", ".1"), ("amd-64-later", ".1")];
+/// (None since 4.)
+const AGAIN: &[(&str, &str)] = &[];
 /// The same for the packed forms beside it (`render/packed.rs`), which are made for whoever wants them and leave the pack as it is.
 const PACKED_IS: u32 = 1;
 /// And for the mesh programs with several lanes in a thread (`render/woven.rs`).
@@ -650,7 +650,7 @@ mod tests {
             assert_eq!((without(kind, all("0")).as_str(), again(kind)), ("", ""), "{kind}");
         }
         // Another number for the kinds of card whose packs changed alone.
-        assert_eq!(["amd-64-rdna2", "amd-64-later-without-rays", "amd-64-rdna3", "intel-32"].map(again), [".1", ".1", "", ""]);
+        assert_eq!(["amd-64-rdna2", "amd-64-later-without-rays", "amd-64-rdna3", "intel-32"].map(again), [""; 4]);
         for (cards, name, short) in SPARED {
             let kind = format!("{cards}-32");
             assert_eq!(without(&kind, |asked| (asked == *name).then(|| " 0 ".to_owned())), *short);
