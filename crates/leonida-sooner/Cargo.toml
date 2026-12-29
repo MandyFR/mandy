@@ -10,5 +10,8 @@ publish.workspace = true
 [dependencies]
 leonida-core.workspace = true
 
+[dev-dependencies]
+iced-x86.workspace = true
+
 [lints]
 workspace = true

@@ -541,6 +541,7 @@ dependencies = [
 name = "leonida-sooner"
 version = "2.2.4"
 dependencies = [
+ "iced-x86",
  "leonida-core",
 ]
 

@@ -31,6 +31,7 @@ mod hidden;
 mod keys;
 mod marks;
 mod seen;
+mod slots;
 mod stages;
 #[cfg(test)]
 mod testing;
@@ -64,14 +65,19 @@ pub struct Call {
     ours: fn() -> usize,
 }
 
-/// What is written where one of ours is put in place: five bytes, either way.
+/// What is written where one of ours is put in place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Put {
-    /// A jump, over the beginning of a function.
-    Jump,
-    /// A call, over a call.
-    Call,
+pub enum Put<'a> {
+    /// A jump to ours, over the five bytes a function begins with.
+    Jump(usize),
+    /// A call of ours, over a call.
+    Call(usize),
+    /// Code as long as what is there.
+    Code(&'a [u8]),
 }
+
+/// Code for some places in the title, by where they are in the image.
+type Changes = Result<Vec<(usize, Vec<u8>)>, String>;
 
 /// Functions that are switched together.
 pub struct Group {
@@ -85,6 +91,8 @@ pub struct Group {
     known: &'static [(usize, Code)],
     /// What ours take from the title before it runs, once all that code is found to be there.
     learn: Option<unsafe fn(usize)>,
+    /// Code that goes over the title's in the middle of its functions, if that is the one known.
+    changes: Option<unsafe fn(usize) -> Changes>,
 }
 
 macro_rules! function {
@@ -126,6 +134,7 @@ pub static GROUPS: &[Group] = &[
         calls: &[],
         known: &[],
         learn: None,
+        changes: None,
     },
     Group {
         name: "triangles that hide",
@@ -139,6 +148,7 @@ pub static GROUPS: &[Group] = &[
         calls: &[],
         known: &[],
         learn: None,
+        changes: None,
     },
     Group {
         name: "jobs that wait",
@@ -152,6 +162,7 @@ pub static GROUPS: &[Group] = &[
         calls: &[],
         known: &[],
         learn: None,
+        changes: None,
     },
     Group {
         name: "balls that hold a place",
@@ -165,6 +176,7 @@ pub static GROUPS: &[Group] = &[
         calls: &[],
         known: &[],
         learn: None,
+        changes: None,
     },
     Group {
         name: "values from keys",
@@ -178,6 +190,7 @@ pub static GROUPS: &[Group] = &[
         calls: &[],
         known: &[],
         learn: None,
+        changes: None,
     },
     Group {
         name: "stages that others wait for",
@@ -189,6 +202,7 @@ pub static GROUPS: &[Group] = &[
         calls: &[],
         known: &[],
         learn: None,
+        changes: None,
     },
     Group {
         name: "marks of what is used",
@@ -202,6 +216,7 @@ pub static GROUPS: &[Group] = &[
         calls: &[],
         known: &[],
         learn: None,
+        changes: None,
     },
     Group {
         name: "boxes behind what stands in front",
@@ -223,6 +238,7 @@ pub static GROUPS: &[Group] = &[
             (0x528_34D0, Code::new(463, 0x3B6A_8015_BBAC_2F4D)),
         ],
         learn: Some(seen::learn),
+        changes: None,
     },
     Group {
         name: "what each view sees",
@@ -241,6 +257,7 @@ pub static GROUPS: &[Group] = &[
             (0x4F2_EA90, Code::new(14348, 0x5AB7_2EAC_EFF8_72A3)),
         ],
         learn: Some(seen::learn),
+        changes: None,
     },
     Group {
         name: "what becomes of what is seen",
@@ -261,6 +278,7 @@ pub static GROUPS: &[Group] = &[
             (0x4F2_B2D0, Code::new(101, 0xA4B1_D7E5_E78D_BAA4)),
         ],
         learn: None,
+        changes: None,
     },
     Group {
         name: "grids of small things",
@@ -282,6 +300,16 @@ pub static GROUPS: &[Group] = &[
             (0x4E9_A6D0, Code::new(1982, 0xDD0A_6478_D34D_8FBA)),
         ],
         learn: None,
+        changes: None,
+    },
+    Group {
+        name: "slots of locks for things",
+        switch: "SOONER_SLOTS",
+        functions: &[],
+        calls: &[call!(0x52F_4070 => 0x53_7580, slots::updated)],
+        known: &[],
+        learn: None,
+        changes: Some(slots::changes),
     },
 ];
 
@@ -292,6 +320,18 @@ pub fn usable() -> bool {
         && is_x86_feature_detected!("popcnt")
         && is_x86_feature_detected!("bmi1")
         && is_x86_feature_detected!("bmi2")
+}
+
+#[cfg(test)]
+impl Group {
+    /// Where its code goes over the title's, and how long it is.
+    fn places(&self) -> impl Iterator<Item = (usize, usize)> {
+        self.changes
+            .is_some()
+            .then(slots::places)
+            .into_iter()
+            .flatten()
+    }
 }
 
 impl Function {
@@ -319,16 +359,16 @@ impl Call {
     }
 }
 
-/// Puts the functions of every group `wanted` in place: `replace` gets what to write, where, the
-/// five bytes there and ours. What came of each group is said in order; one of which any code is
-/// another's is left alone, all of it.
+/// Puts the functions of every group `wanted` in place: `replace` gets what to write, where, and
+/// the bytes there now (five, or as many as the code has). What came of each group is said in
+/// order; one of which any code is another's is left alone, all of it.
 ///
 /// # Safety
-/// The title is mapped at `base` and none of it runs yet. `replace` puts a jump or a call there.
+/// The title is mapped at `base` and none of it runs yet. `replace` writes that there.
 pub unsafe fn place(
     base: usize,
     wanted: impl Fn(&Group) -> bool,
-    mut replace: impl FnMut(Put, usize, &[u8; 5], usize) -> Result<(), String>,
+    mut replace: impl FnMut(Put, usize, &[u8]) -> Result<(), String>,
 ) -> Vec<(&'static Group, Result<(), String>)> {
     TITLE.store(base, Relaxed);
     let mut group = |group: &Group| {
@@ -337,24 +377,34 @@ pub unsafe fn place(
         for f in group.functions {
             // SAFETY: by contract.
             let begins = unsafe { f.stands(base) }.ok_or_else(|| another(f.rva))?;
-            stand.push((Put::Jump, f.rva, begins, f.ours));
+            stand.push((Put::Jump((f.ours)()), f.rva, begins));
         }
         for c in group.calls {
             // SAFETY: by contract.
             let begins = unsafe { c.stands(base) }.ok_or_else(|| another(c.rva))?;
-            stand.push((Put::Call, c.rva, begins, c.ours));
+            stand.push((Put::Call((c.ours)()), c.rva, begins));
         }
         for (rva, code) in group.known {
             // SAFETY: by contract.
             unsafe { code.read(base + rva) }.ok_or_else(|| another(*rva))?;
         }
+        // SAFETY: by contract.
+        let changes = group
+            .changes
+            .map_or(Ok(Vec::new()), |of| unsafe { of(base) })?;
         if let Some(learn) = group.learn {
             // SAFETY: by contract, and the code is there.
             unsafe { learn(base) };
         }
-        for (put, rva, begins, ours) in stand {
-            replace(put, base + rva, &begins, ours())
-                .map_err(|e| format!("+{rva:#x}: {e}; those before it are in place"))?;
+        let failed = |rva: usize| move |e| format!("+{rva:#x}: {e}; those before it are in place");
+        for (rva, code) in &changes {
+            // SAFETY: by contract.
+            let there =
+                unsafe { std::slice::from_raw_parts((base + rva) as *const u8, code.len()) };
+            replace(Put::Code(code), base + rva, &there.to_vec()).map_err(failed(*rva))?;
+        }
+        for (put, rva, begins) in stand {
+            replace(put, base + rva, &begins).map_err(failed(rva))?;
         }
         Ok(())
     };
@@ -411,11 +461,12 @@ mod tests {
     fn no_group_writes_where_a_later_one_looks() {
         for (n, group) in GROUPS.iter().enumerate() {
             let places = group.functions.iter().map(|f| f.rva);
-            for rva in places.chain(group.calls.iter().map(|c| c.rva)) {
+            let places = places.chain(group.calls.iter().map(|c| c.rva));
+            for (rva, len) in places.map(|rva| (rva, 5)).chain(group.places()) {
                 for later in &GROUPS[n + 1..] {
                     let functions = later.functions.iter().map(|f| (f.rva, f.code));
                     for (at, code) in functions.chain(later.known.iter().copied()) {
-                        let apart = rva + 5 <= at || rva >= at + code.length();
+                        let apart = rva + len <= at || rva >= at + code.length();
                         assert!(apart, "{} at {rva:#x}, {}", group.name, later.name);
                     }
                 }
@@ -433,9 +484,15 @@ mod tests {
             place(
                 base,
                 |_| true,
-                |_, at, begins, _| {
-                    assert_eq!(*(at as *const [u8; 5]), *begins);
-                    placed.push(at - base);
+                |put, at, there| {
+                    assert_eq!(
+                        std::slice::from_raw_parts(at as *const u8, there.len()),
+                        there
+                    );
+                    match put {
+                        Put::Code(code) => assert_eq!(code.len(), there.len()),
+                        _ => placed.push(at - base),
+                    }
                     Ok(())
                 },
             )
@@ -450,20 +507,18 @@ mod tests {
             .collect();
         assert_eq!(placed, all);
         // Of an image that is another nothing is touched.
-        let end = all.iter().max().unwrap() + 0x1_0000;
+        let end = 0x600_0000;
         let empty = vec![0u8; end];
-        // SAFETY: memory of ours, as far as the last function goes.
+        // SAFETY: memory of ours, longer than the title's code.
         let said = unsafe {
             place(
                 empty.as_ptr() as usize,
                 |_| true,
-                |_, _, _, _| panic!("nothing is there"),
+                |_, _, _| panic!("nothing is there"),
             )
         };
         assert!(said.iter().all(|(_, done)| done.is_err()));
         // SAFETY: as above.
-        assert!(
-            unsafe { place(base, |_| false, |_, _, _, _| panic!("none is wanted")) }.is_empty()
-        );
+        assert!(unsafe { place(base, |_| false, |_, _, _| panic!("none is wanted")) }.is_empty());
     }
 }

@@ -60,7 +60,9 @@ unsafe extern "system" fn say_where(about: *const [*const u8; 2]) -> i32 {
         let at = record.add(16).cast::<usize>().read();
         (record.cast::<u32>().read(), at, registers)
     };
-    if code == 0xC000_0005 {
+    // (Once: what comes after comes of the first.)
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if code == 0xC000_0005 && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
         let base = title().unwrap_or(0);
         println!("nothing is there: at title+{:#x}", at.wrapping_sub(base));
         let mut name = [0u8; 260];
@@ -70,7 +72,11 @@ unsafe extern "system" fn say_where(about: *const [*const u8; 2]) -> i32 {
             GetModuleHandleExA(6, at, &mut module);
             GetModuleFileNameA(module, name.as_mut_ptr(), 260);
             let name = String::from_utf8_lossy(&name);
-            println!("{} +{:#x}", name.trim_end_matches('\0'), at - module);
+            println!(
+                "{} +{:#x}",
+                name.trim_end_matches('\0'),
+                at.wrapping_sub(module)
+            );
             let mut own = 0usize;
             GetModuleHandleExA(6, say_where as *const () as usize, &mut own);
             (0..160)
