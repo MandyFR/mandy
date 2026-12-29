@@ -578,7 +578,15 @@ below what lies there, that goes at the same pace: until then a new snapshot is 
 Memory comes in heaps of 16 MiB, dealt out in steps of 64 KiB; textures whose finest level has at most 64 KiB come from heaps of 4 MiB in steps of 4 KiB. The
 first heap with room is taken, so that the last ones run empty and go. When the card is short of memory, and when many heaps have holes, the textures that are
 left in the emptiest move together: each is copied into a new place, its slots change over, and the old one goes when the last list that read it
-is done. (A trip into the rain went 824 MB over the card's memory before, 52 MB with it.)
+is done. (A trip into the rain went 824 MB over the card's memory before, 52 MB with it.) What moves so only goes into heaps others are in already, and
+never gets a heap made for it: as soon as one texture of a heap finds no room, the heap takes others in again, the rest of its textures stay, and it is not tried
+again for 20 seconds.
+
+An empty heap stays for five seconds. While the card is short of memory it goes at once, but for one of each kind (`Heap::goes`): given back, it had to be made again a
+moment later, and Windows had to put something away for that. Nothing moves into that one only to leave another one empty, its room is no reason to
+choose a heap, and what goes beside the card (`LEONIDA_NATIVE_RRB=1`) does not go into it. None stays while textures go there because the card is over its limit: new
+ones would go into it and be moved out again, and the card would keep all of its heaps. `LEONIDA_NATIVE_HEAP_STAYS=0`: none stays at all (what moves together gets no
+heap made for it then either, on any card, so that is not quite what it was: the whole change is only measured against a build without it).
 
 A new heap on the card has no memory at first (`D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT`): Windows is asked for it with `EnqueueMakeResident` and a fence
 (`Card::new_heap`). On a card that is nearly full Windows puts something away first, up to 90 ms as measured elsewhere, and the files' own thread, which makes the
@@ -1465,6 +1473,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_UNHELD=0` | the last job of a view looks without end for a thing the frame's map does not have, which stops the game; without this such a thing is left out of that view for the frame |
 | `LEONIDA_NATIVE_CACHED_PARTS=0` | a block of 64 KiB in which a thread was at work while it was copied is copied again whole; without this only the parts of 2 KiB somebody was at |
 | `LEONIDA_NATIVE_HEAPS_LATER=0` | a new heap for the files' textures has its memory when it is made, and whoever makes it stands for that; without this Windows finds it meanwhile (`Card::new_heap`) |
+| `LEONIDA_NATIVE_HEAP_STAYS=0` | while the card is short of memory every empty heap of the files' textures goes at once; without this one of each kind stays five seconds for the next texture (`Heap::goes`) |
 | `LEONIDA_NATIVE_SIZES_KNOWN=0` | the driver is asked for the bytes of every texture that is made; without this once for each shape |
 | `LEONIDA_NATIVE_CACHED_LASTING_DIFF=1` | the lasting data is sent to the card only where it changed, not whole every frame (to compare) |
 | `LEONIDA_NATIVE_RENDER_CACHED_CHECK=1` | looks for what the engine wrote into memory it shares with the card and never said it is done with (slow) |

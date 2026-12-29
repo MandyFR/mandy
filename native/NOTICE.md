@@ -1558,3 +1558,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - From Darner (`529881de`, GPL-3.0-or-later; found, made and measured by Baphomet's agent): heaps for textures get their memory in the background. That the
   files' thread waits for it and not the card's queue, the counts and the switch are ours.
+
+`crates/leonida-native-pc/src/render/files_card.rs` (`Heap::goes`, `Moves`)
+
+- From Darner (`738fa445`, trustno1-coder, GPL-3.0-or-later): one empty heap stays for five seconds on a full card, and what moves together does not go into
+  it. That what goes beside the card does not either, and the switch, are ours.
