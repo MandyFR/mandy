@@ -820,6 +820,21 @@ fn a_large_card_keeps_more_of_itself_free() {
     assert_eq!(reserve(30_700 * MIB) / MIB, 6137);
 }
 
+/// (7,122 MiB are what Windows gives a game of a card of 8 GB.)
+#[test]
+fn a_few_textures_nobody_shows_stay_on_a_card_that_is_nearly_full() {
+    const MIB: u64 = 1 << 20;
+    let floor = FLOOR * MIB;
+    let stay = |room: u64, others: u64, floor: u64| room_for_kept(room * MIB, others * MIB, floor) / MIB;
+    // Past the reserve there are some, down to where the rest of the card is close; then fewer, and none.
+    assert_eq!([6100, 6400, 6738, 6800, 6866, 6900, 8200].map(|others| stay(7122, others, floor)), [128, 128, 128, 66, 0, 0, 0]);
+    // What there was room for before stays as it was, on every card, and without the floor all does.
+    assert_eq!([(7122, 5000), (16_000, 6000)].map(|(room, others)| stay(room, others, floor)), [1098, 8762]);
+    for (room, others) in [(7122, 5000), (7122, 6100), (7122, 8200), (16_000, 15_000), (0, 0)] {
+        assert_eq!(room_for_kept(room * MIB, others * MIB, 0), (room * MIB).saturating_sub(reserve(room * MIB)).saturating_sub(others * MIB), "{room} {others}");
+    }
+}
+
 /// A texture evicted from the card is copied into GPU-visible system memory by the copy queue and comes back without storage reads.
 #[test]
 fn a_kept_texture_comes_back_from_gpu_visible_memory_without_a_read() {

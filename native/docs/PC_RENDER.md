@@ -551,7 +551,8 @@ nobody has laid out rows for a while, which in play is never).
 
 Whole textures nobody shows any more are kept by their name in the files and their first level, for as long as Windows says the card has room (1 GB is left
 to everybody else, and with more than 12 GB a third of what is beyond them), and 128 MiB of them at the most (`LEONIDA_NATIVE_KEPT_TEXTURES_MB`). When the
-engine wants one again nothing is read.
+engine wants one again nothing is read. A card that is nearly full keeps as many, as long as 256 MiB of it stay free (`room_for_kept`): on one of 8 GB what is to be
+left to everybody else is often gone in play, so none stayed, and the same textures were read and laid out again and again.
 
 **Which of them go first is learnt while the game runs** (`Store`): each has a rank, and the lowest goes. The rank goes up with how often it was wanted, and down
 with its size, for bringing one back costs something whatever its size is, and a large one takes the room of many. What has gone raises the bar for all
@@ -1436,6 +1437,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_RENDER_CONSTANTS_KEPT=0` | the address of a program's constants is looked up for every draw; without this, one found through a table put together for the draw is used until that table, the list or the root signature is another (`Recorder::lasts`; the line "recorded" counts them) |
 | `LEONIDA_NATIVE_RENDER_PLACES_KEPT=0` | where vertices, indices and root views lie on the card is looked up for every draw; without this a recorder keeps it until memory goes or is other memory (`Space::gone`) |
 | `LEONIDA_NATIVE_RENDER_VIEWS_APART=0` | a view of a buffer made for one draw is written into both heaps at once; without this into the one runs are copied from only when it is copied (the line "recorded" counts both) |
+| `LEONIDA_NATIVE_KEPT_FLOOR_MB=<n>` | so many MiB of textures nobody shows stay on a card that is nearly full, while 256 MiB of it are free (128, and never more than `LEONIDA_NATIVE_KEPT_TEXTURES_MB`); `0`: none, as before |
 | `LEONIDA_NATIVE_RENDER_RUNS_KEPT=0` | the views of a run are gone through for every draw; without this what came of it is known by the tables it reads, until the frame ends or a view goes (`Recorder::known_run`; the line "recorded" counts them) |
 | `LEONIDA_NATIVE_RENDER_VIEWS_ONCE=0` | a view of a buffer that a draw brings itself is made for that draw alone; without this once for a frame and a recorder, until memory or a view goes (`Recorder::own`; the line "recorded" counts them) |
 | `LEONIDA_NATIVE_RENDER_LIST_COUNTED=1` | every call counts a reference to the list it records into, as before |

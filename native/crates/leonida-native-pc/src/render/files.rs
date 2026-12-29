@@ -53,6 +53,15 @@ fn most_kept() -> u64 {
     static MOST: OnceLock<u64> = OnceLock::new();
     *MOST.get_or_init(|| std::env::var("LEONIDA_NATIVE_KEPT_TEXTURES_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(MOST_KEPT).saturating_mul(1 << 20))
 }
+/// Of the card's memory, how much of such textures stays although the reserve is gone, as long as [`CLOSE`] is free (`LEONIDA_NATIVE_KEPT_FLOOR_MB`, 0:
+/// none). On a card of 8 GB in play the reserve is often gone: then none stayed, and what somebody turned away from for a moment was read and laid out again.
+const FLOOR: u64 = 128;
+fn floor() -> u64 {
+    static LEAST: OnceLock<u64> = OnceLock::new();
+    *LEAST.get_or_init(|| std::env::var("LEONIDA_NATIVE_KEPT_FLOOR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(FLOOR).saturating_mul(1 << 20))
+}
+/// What stays free of the card whatever is kept so.
+const CLOSE: u64 = 256 << 20;
 /// What it takes to bring a texture back whatever its size, in bytes that could be copied meanwhile: so small ones are worth keeping before large ones.
 const EACH: u64 = 64 << 10;
 /// Names whose wants are counted. With more all counts are halved, and those that were wanted once are forgotten.
@@ -778,6 +787,13 @@ impl Store {
 /// once it was filled up to its last gigabyte, and hardly ever while it had more room. Smaller ones did not, and have less to spare.)
 fn reserve(room: u64) -> u64 {
     RESERVE.max(room.saturating_sub(PLENTY) / 3)
+}
+
+/// How many bytes of textures nobody shows the card has room for: of the `room` the game has on it what the reserve and all `others` leave, but `floor` of
+/// them as long as [`CLOSE`] stays free.
+fn room_for_kept(room: u64, others: u64, floor: u64) -> u64 {
+    let left = |free: u64| room.saturating_sub(free).saturating_sub(others);
+    left(reserve(room)).max(left(CLOSE).min(floor))
 }
 
 /// Whether free memory is low enough that textures leaving the card are real pressure, not just the reserve being kept empty.
@@ -1986,7 +2002,7 @@ impl Files {
         let pressure = budget.is_some_and(|(room, used)| under_pressure(room, used));
         let most = budget.map_or(UNTOLD, |(budget, used)| {
             let others = used.saturating_sub(spare + kept);
-            budget.saturating_sub(reserve(budget)).saturating_sub(others).saturating_sub(beside)
+            room_for_kept(budget, others, floor()).saturating_sub(beside)
         });
         // Leave room only for captures that actually still hold VRAM while waiting for their copy to finish.
         let headroom = self.counts.capture_bytes.load(Relaxed).min(CAPTURE_HEADROOM);
