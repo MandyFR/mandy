@@ -46,7 +46,7 @@ fn output(gpu: &mut Gpu, size: [u32; 2], format: DXGI_FORMAT, bpp: usize, bytes:
     to
 }
 
-struct Passes([decode::Pass; 7]);
+struct Passes([decode::Pass; passes::ALL.len()]);
 
 impl Passes {
     /// Records `of` over `size` pixels into the list of `gpu`.
@@ -66,13 +66,17 @@ impl Passes {
             size,
             words,
             reads: std::array::from_fn(|i| reads.get(i).map(|r| (r.0, decode::srv(r.1)))),
-            bytes: numbers.map_or([None; 2], Numbers::read),
+            bytes: numbers.map_or([None; 3], Numbers::read),
             writes: std::array::from_fn(|i| writes.get(i).copied()),
             ours: &[],
             resting: hit::REST,
         };
-        let place = [Of::SceneRays, Of::WaterRays, Of::Weighed, Of::WaterLight, Of::GlassLight, Of::Panes, Of::Glass];
-        let pass = &self.0[place.iter().position(|&o| o == of).unwrap()];
+        self.record(gpu, &run);
+    }
+
+    fn record(&self, gpu: &mut Gpu, run: &Run<'_>) {
+        let (of, size) = (run.of, run.size);
+        let pass = &self.0[passes::ALL.iter().position(|&o| o == of).unwrap()];
         let groups = size.map(|side| side.div_ceil(of.group()));
         // SAFETY: an open list of ours; views of live textures in a heap that is leaked, so that it
         // outlives the run.
@@ -86,7 +90,7 @@ impl Passes {
                     NodeMask: 0,
                 })
                 .unwrap();
-            describe(&gpu.device, &heap, &run);
+            describe(&gpu.device, &heap, run);
             let l = &gpu.list;
             l.SetDescriptorHeaps(&[Some(heap.clone())]);
             l.SetComputeRootSignature(&pass.root);
@@ -160,9 +164,16 @@ impl Title {
         [frame[0x190 / 4], frame[0x90 / 4]] = self.falls;
         frame[0x74 / 4] = self.taps;
         frame[0x2A0 / 4] = f32::from_bits(u32::from(self.packed));
-        Numbers { frame: Some(floats(gpu, &frame)), exposures: Some(floats(gpu, &self.exposures)) }
+        // (So far where the depth is 0, and it looks along its third axis, a right angle wide.)
+        let mut camera = [900f32; CAMERA.1 as usize / 4];
+        camera[2..].copy_from_slice(&[EYE, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        let [frame, exposures, camera] = [&frame[..], &self.exposures, &camera].map(|numbers| Some(floats(gpu, numbers)));
+        Numbers { frame, exposures, camera }
     }
 }
+
+/// How far the scene's surface is, where the camera looks.
+const EYE: f32 = 3.0;
 
 #[test]
 fn a_ray_that_found_nothing_went_the_furthest_and_a_pixel_without_one_none() {
@@ -267,6 +278,11 @@ impl Scene {
 
     /// What the pass makes of it, by pixel.
     fn weighed(&self, title: Title, exposure: f32) -> Option<Vec<f32>> {
+        self.shown(title, exposure, 0)
+    }
+
+    /// The same, with the grain of dull surfaces taken out by this many of the averages.
+    fn shown(&self, title: Title, exposure: f32, averages: usize) -> Option<Vec<f32>> {
         let (mut gpu, passes) = kit()?;
         let size = self.size;
         let samples = gpu.input(size, DXGI_FORMAT_R32G32B32A32_FLOAT, 16, &colours(self.light.iter().copied()));
@@ -284,7 +300,32 @@ impl Scene {
         ];
         let numbers = title.numbers(&mut gpu, Layer::Scene);
         let writes = [(&out, DXGI_FORMAT_R32_UINT), (&plain, half)];
-        passes.run(&mut gpu, Of::Weighed, size, words(size, Layer::Scene, PACKED | PLAIN), &reads, Some(&numbers), &writes);
+        let words = words(size, Layer::Scene, PACKED | PLAIN);
+        if averages == 0 {
+            passes.run(&mut gpu, Of::Weighed, size, words, &reads, Some(&numbers), &writes);
+        } else {
+            let depth = gpu.input(size, DXGI_FORMAT_R32_FLOAT, 4, &f32s(vec![0.0; self.light.len()]));
+            let average = output(&mut gpu, size, DXGI_FORMAT_R32_UINT, 4, &u32s(vec![BEFORE; self.light.len()]));
+            let weighed = Run {
+                of: Of::Weighed,
+                size,
+                words,
+                reads: std::array::from_fn(|i| reads.get(i).map(|r| (r.0, decode::srv(r.1)))),
+                bytes: numbers.read(),
+                writes: std::array::from_fn(|i| writes.get(i).copied()),
+                ours: &[],
+                resting: hit::REST,
+            };
+            let [first, second] = super::averages(&weighed, (&depth, decode::srv(DXGI_FORMAT_R32_FLOAT)), &average, &[]);
+            passes.record(&mut gpu, &first);
+            if averages == 2 {
+                // SAFETY: an open list of ours and a texture of ours.
+                unsafe { gpu.list.ResourceBarrier(&[crate::host::transition(&average, UNORDERED, hit::REST)]) };
+                passes.record(&mut gpu, &second);
+            }
+            // (Until the list has run, as the constants: a test's.)
+            std::mem::forget((depth, average));
+        }
         if !title.packed {
             let [bytes] = gpu.bytes([(&plain, UNORDERED)], size, 8);
             return Some(halves_of(&bytes).into_iter().step_by(4).collect());
@@ -350,6 +391,120 @@ fn without_rays_or_numbers_the_samples_go_as_they_are() {
     // Another view's: what the title gathered stands.
     let mirror = Title { screen: [512.0; 2], ..title };
     let Some(out) = Scene::flat([32, 16], 1.0).weighed(mirror, 1.0) else { return };
+    assert!(out.iter().all(|&v| v == unpacked(BEFORE)[0]));
+}
+
+const FLOOR: [u32; 2] = [96, 80];
+
+/// A floor as rough as `roughness` that a lamp shines on by some of its rays, no two beside each other alike.
+fn grainy(roughness: f32) -> Scene {
+    let mut scene = Scene::flat(FLOOR, 0.5);
+    for (i, light) in scene.light.iter_mut().enumerate() {
+        let mut x = (i as u32 + 1).wrapping_mul(0x9E37_79B9);
+        x = (x ^ (x >> 16)).wrapping_mul(0x7FEB_352D);
+        x = (x ^ (x >> 15)).wrapping_mul(0x846C_A68B);
+        if (x ^ (x >> 16)) % 10 < 3 {
+            *light = [8.0, 8.0, 8.0, 0.0];
+        }
+    }
+    scene.rough(roughness)
+}
+
+impl Scene {
+    fn rough(mut self, roughness: f32) -> Self {
+        self.material.iter_mut().for_each(|surface| surface[3] = (roughness * 255.0).round() as u8);
+        self
+    }
+}
+
+/// The title's numbers for [`FLOOR`].
+fn of_the_floor() -> Title {
+    Title { falls: [0.7, 0.2], taps: 8.0, ..Title::of(FLOOR) }
+}
+
+/// The mean of a floor's light and how far its pixels are from that, away from its edges.
+fn mean_and_grain(shown: &[f32]) -> [f32; 2] {
+    let inside = |i: usize| (12..84).contains(&(i % FLOOR[0] as usize)) && (12..68).contains(&(i / FLOOR[0] as usize));
+    let light: Vec<f32> = shown.iter().enumerate().filter(|&(i, _)| inside(i)).map(|(_, &v)| v).collect();
+    let mean = light.iter().sum::<f32>() / light.len() as f32;
+    [mean, (light.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / light.len() as f32).sqrt()]
+}
+
+#[test]
+fn a_dull_floor_loses_its_grain_and_keeps_its_light() {
+    for packed in [true, false] {
+        let title = Title { packed, ..of_the_floor() };
+        // (What is a little dull is averaged once: the second leaves it.)
+        for (roughness, once_more) in [(0.3, false), (0.6, true)] {
+            let shown = [0, 1, 2].map(|averages| grainy(roughness).shown(title, 1.0, averages));
+            let [Some(raw), Some(once), Some(twice)] = shown else { return };
+            let [[light, grain], [light_once, grain_once], [light_twice, grain_twice]] = [&raw, &once, &twice].map(|s| mean_and_grain(s));
+            println!("roughness {roughness}: light {light} {light_once} {light_twice}, grain {grain} {grain_once} {grain_twice}");
+            assert!((light_once / light - 1.0).abs() < 0.015 && (light_twice / light - 1.0).abs() < 0.015);
+            assert!(grain_once < 0.4 * grain);
+            if once_more {
+                assert!(grain_twice < 0.65 * grain_once);
+            } else {
+                assert!(twice == once);
+            }
+        }
+    }
+}
+
+/// What reflects sharply, by its surface or because the thing stands on it, and what no ray was sent for.
+#[test]
+fn what_reflects_sharply_is_as_its_rays_gave_it_to_the_bit() {
+    let mirror = grainy(0.05);
+    let mut contact = grainy(0.6);
+    contact.went.fill(0.0625);
+    let mut none = grainy(0.6);
+    none.went.fill(0.0);
+    for (what, scene) in [("a mirror", mirror), ("a contact", contact), ("no ray", none)] {
+        for packed in [true, false] {
+            let title = Title { packed, ..of_the_floor() };
+            let Some(raw) = scene.weighed(title, 1.0) else { return };
+            assert!(scene.shown(title, 1.0, 2).unwrap() == raw, "{what}, packed {packed}");
+        }
+    }
+}
+
+#[test]
+fn no_surface_s_light_goes_over_the_edge_to_another() {
+    let [r, g, b] = pack_normal([0.6, 0.0, 0.8]);
+    for roughness in [0.3, 0.6] {
+        let alpha = (roughness * 255.0) as u8;
+        let [up_r, up_g, up_b] = pack_normal([0.0, 0.0, 1.0]);
+        for other in [[r, g, b, alpha], [up_r, up_g, up_b, alpha + 40]] {
+            let mut scene = Scene::flat(FLOOR, 0.5).rough(roughness);
+            let left = |i: usize| i % (FLOOR[0] as usize) < 40;
+            for i in 0..scene.light.len() {
+                if left(i) {
+                    scene.light[i] = [8.0, 8.0, 8.0, 0.0];
+                } else {
+                    scene.material[i] = other;
+                }
+            }
+            let Some(shown) = scene.shown(of_the_floor(), 1.0, 2) else { return };
+            for (i, &light) in shown.iter().enumerate() {
+                let own = if left(i) { 8.0 } else { 0.5 };
+                assert!((light / own - 1.0).abs() < 0.01, "{other:?}, pixel {i}: {light}, not {own}");
+            }
+        }
+    }
+}
+
+/// A ray that found nothing spreads the widest; another view's light is left alone.
+#[test]
+fn the_averages_go_by_how_far_the_rays_went_and_leave_other_views_alone() {
+    let grain = |went: f32| {
+        let mut scene = grainy(0.25);
+        scene.went.fill(went);
+        Some(mean_and_grain(&scene.shown(of_the_floor(), 1.0, 2)?)[1])
+    };
+    let (Some(near), Some(far), Some(sky)) = (grain(1.0), grain(6.0), grain(-10000.0)) else { return };
+    assert!(near > far && far > sky, "{near} {far} {sky}");
+    let mirror = Title { screen: [512.0; 2], ..of_the_floor() };
+    let Some(out) = grainy(0.6).shown(mirror, 1.0, 2) else { return };
     assert!(out.iter().all(|&v| v == unpacked(BEFORE)[0]));
 }
 
@@ -421,10 +576,10 @@ fn a_pane_s_ray_and_motion_take_the_place_of_what_is_behind() {
 }
 
 /// Off, or with ray reconstruction not running, or while it does not answer: no texture is made, none
-/// is held, and nothing of the title's is touched. On, ten bytes a pixel, given back when it is off.
+/// is held, and nothing of the title's is touched. On, 14 bytes a pixel, given back when it is off.
 #[test]
 fn the_card_s_memory_is_taken_while_they_are_raw_alone() {
-    let kinds = [Which::Scene, Which::Water, Which::Panes, Which::PaneRays];
+    let kinds = textures::ALL;
     let sizes = [[1920, 1080], [2560, 1440], [3840, 2160]];
     // Every state there is but the one that is raw.
     for bits in 0..32u32 {
@@ -455,7 +610,7 @@ fn the_card_s_memory_is_taken_while_they_are_raw_alone() {
 
     let Some(gpu) = warp() else { return };
     let mut textures = Textures::new();
-    for (size, bytes) in [([1920, 1080], 20_736_000), ([2560, 1440], 36_864_000), ([3840, 2160], 82_944_000)] {
+    for (size, bytes) in [([1920, 1080], 29_030_400), ([2560, 1440], 51_609_600), ([3840, 2160], 116_121_600)] {
         for which in kinds {
             let made = textures.take(true, which, size, |kind: Kind| textures::made(&gpu.device, kind)).expect("a texture");
             assert_eq!(made.kind.size, size);
@@ -463,7 +618,7 @@ fn the_card_s_memory_is_taken_while_they_are_raw_alone() {
             let again = textures.take(true, which, size, |_| panic!("made twice")).unwrap();
             assert!(Arc::ptr_eq(&made, &again) && textures.held(which, size).is_some());
         }
-        assert_eq!(textures.bytes(), bytes, "ten bytes a pixel, whatever size there was before");
+        assert_eq!(textures.bytes(), bytes, "14 bytes a pixel, whatever size there was before");
         // SAFETY: descriptions of live textures.
         let taken: u64 = kinds
             .iter()
@@ -587,8 +742,11 @@ fn the_places_are_of_the_kinds_the_title_s_programs_have_there() {
         has(FRAME.0, ResourceType::Cbv, 4);
         // No constants: what a constant view alone was looked for as.
         has(EXPOSURES.0, ResourceType::Srv, 4);
+        if *layer == Layer::Scene {
+            has(CAMERA.0, ResourceType::Srv, 4);
+        }
         let (read, written): (&[Place], _) = match layer {
-            Layer::Scene => (&[SAMPLES, WENT, MATERIAL, EXPOSURE], LIGHT),
+            Layer::Scene => (&[SAMPLES, WENT, MATERIAL, EXPOSURE, DEPTH], LIGHT),
             Layer::Water => (&[LAYER_SAMPLES, LAYER_WORDS, LAYER_WENT], LAYER_LIGHT),
             Layer::Glass => (&[LAYER_SAMPLES, LAYER_WORDS, LAYER_WENT, PANES], LAYER_LIGHT),
         };
