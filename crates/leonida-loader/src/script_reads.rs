@@ -7,8 +7,13 @@
 //! [`PLACES`] are the interpreter's reads whose value goes on the script's stack and nowhere else. Below
 //! [`NOTHING_BELOW`], where Windows maps nothing, each gives 0, as if the memory were there and empty; the two that
 //! compare a number with a list's length compare it with 0, and the interpreter takes its own way for "no such entry".
-//! Nothing of the engine's own goes on with such a 0. What it writes, copies whole or calls through nothing stays a
-//! crash, and so does a place that comes back without the title getting on.
+//! Nothing of the engine's own goes on with such a 0.
+//!
+//! [`COPIES`] are the interpreter's copies of a few bytes onto the script's stack (`+0x3de6491` in a player's report): from
+//! nothing they leave zeros there, as those reads do. The fault is in the C library's copy then ([`Copy`]).
+//!
+//! What it writes or calls through nothing stays a crash, and so do its other copies and a place that comes back without
+//! the title getting on.
 //!
 //! [`crate::script_guard`] is asked before: where it knows the script, or what it asks for, its answer is the better one.
 //!
@@ -22,7 +27,8 @@ use std::time::Instant;
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
-use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_RECORD};
+use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_RECORD, WriteProcessMemory};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::crash::diagnostic_read;
 
@@ -37,6 +43,12 @@ static PLACES: [usize; 49] = [
     0x3de_5401, 0x3de_5553, 0x3de_5770, 0x3de_591f, 0x3de_61cd, 0x3de_62ca, 0x3de_64b2, 0x3de_683b, 0x3de_6899, 0x3de_6d94,
     0x3de_6dc8, 0x3de_792b, 0x3de_8a50, 0x3de_8e27, 0x3de_915c, 0x3de_916c, 0x3de_922e, 0x3de_9530, 0x3de_9724,
 ];
+
+/// The interpreter's copies onto the script's stack: from where on its call is looked for, and up to where at most it
+/// ends. The bytes are at an address the script gives, or at a place behind it; how many, its instruction says.
+static COPIES: [(usize, usize); 2] = [(0x3de_6489, 0x3de_6491), (0x3de_78fc, 0x3de_7913)];
+/// Where each of them goes on behind its call, 0 where none was found.
+static BEHIND: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
 /// Where the known image is, 0 without it or switched off.
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -80,6 +92,81 @@ impl Read {
     }
 }
 
+/// Where the first call of `code` ends, from its beginning: a direct one or one through a pointer.
+fn first_call(code: &[u8]) -> Option<usize> {
+    let mut behind = 0;
+    for i in Decoder::new(64, code, DecoderOptions::NONE).iter() {
+        if i.is_invalid() {
+            return None;
+        }
+        behind += i.len();
+        match i.mnemonic() {
+            Mnemonic::Call => return Some(behind),
+            Mnemonic::Ret | Mnemonic::Jmp => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The most a script's instruction copies: its count has 16 bits.
+const MOST_COPIED: u64 = 0xffff;
+
+/// A copy from nothing onto the script's stack, in the C library's `memcpy` before it has read or changed anything.
+struct Copy {
+    /// Behind the interpreter's call, from the image's beginning.
+    place: usize,
+    to: u64,
+    count: u64,
+    /// Where it returns to.
+    back: u64,
+}
+
+impl Copy {
+    /// Of the fault of a read of `address`. The library's copy keeps nothing on the stack and has its arguments where they
+    /// came until its first read; where one is not so, this is none.
+    fn at(base: usize, address: usize, ctx: &CONTEXT) -> Option<Copy> {
+        let mut back = [0u8; 8];
+        if !diagnostic_read(ctx.Rsp as usize, &mut back) {
+            return None;
+        }
+        let back = u64::from_le_bytes(back);
+        let place = (back as usize).checked_sub(base)?;
+        let (to, from, count) = (ctx.Rax, ctx.Rdx, ctx.R8);
+        let sound = place != 0
+            && BEHIND.iter().any(|b| b.load(Relaxed) == place)
+            && (1..=MOST_COPIED).contains(&count)
+            && (from..from.checked_add(count)?).contains(&(address as u64))
+            && from < NOTHING_BELOW as u64
+            && to >= NOTHING_BELOW as u64;
+        sound.then_some(Copy { place, to, count, back })
+    }
+
+    /// Leaves zeros where the bytes were to go. No use of the heap; the system checks where it writes.
+    fn empty(&self) -> bool {
+        const ZEROS: [u8; 256] = [0; 256];
+        let mut done = 0;
+        while done < self.count {
+            let (some, mut written) = ((self.count - done).min(ZEROS.len() as u64) as usize, 0);
+            // SAFETY: `ZEROS` has that many, and the system refuses an address that is none.
+            let ok = unsafe {
+                WriteProcessMemory(GetCurrentProcess(), (self.to + done) as *const _, ZEROS.as_ptr().cast(), some, &mut written)
+            };
+            if ok == 0 || written != some {
+                return false;
+            }
+            done += some as u64;
+        }
+        true
+    }
+
+    /// As the library's copy returns: its first argument, behind the call.
+    fn done(&self, ctx: &mut CONTEXT) {
+        (ctx.Rax, ctx.Rip) = (self.to, self.back);
+        ctx.Rsp += 8;
+    }
+}
+
 fn general(ctx: &mut CONTEXT, register: Register) -> Option<&mut u64> {
     Some(match register.full_register() {
         Register::RAX => &mut ctx.Rax,
@@ -104,6 +191,12 @@ pub fn enable_script_reads(hash: &str, base: usize) -> bool {
     let on = hash.starts_with(crate::hooks::BUILD_1_0_2_1)
         && base != 0
         && PLACES.iter().all(|place| Read::at(base + place).is_some());
+    for ((from, until), behind) in COPIES.iter().zip(&BEHIND) {
+        let mut code = [0u8; 32];
+        let code = &mut code[..until - from];
+        let call = if on && diagnostic_read(base + from, code) { first_call(code) } else { None };
+        behind.store(call.map_or(0, |call| from + call), Relaxed);
+    }
     BASE.store(if on { base } else { 0 }, Relaxed);
     on
 }
@@ -113,6 +206,18 @@ pub(crate) fn recover(fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
     let base = BASE.load(Relaxed);
     if base == 0 {
         return false;
+    }
+    if through_nothing(fault, ctx)
+        && let Some(copy) = Copy::at(base, fault.ExceptionInformation[1], ctx)
+    {
+        if !crate::title_faults::gets_on(copy.place, Instant::now()) || !copy.empty() {
+            GIVEN_UP.fetch_add(1, Relaxed);
+            return false;
+        }
+        copy.done(ctx);
+        LAST.store(copy.place, Relaxed);
+        ANSWERED.fetch_add(1, Relaxed);
+        return true;
     }
     let before = *ctx;
     let Some(place) = answer(base, fault, ctx) else { return false };
@@ -127,15 +232,19 @@ pub(crate) fn recover(fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
     true
 }
 
-/// The place of the read that `fault` is, with `ctx` behind it; `None`, and nothing changed, for any other fault.
-fn answer(base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> Option<usize> {
-    let through_nothing = fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+/// Whether `fault` is a read, by the instruction at hand, where Windows maps nothing.
+fn through_nothing(fault: &EXCEPTION_RECORD, ctx: &CONTEXT) -> bool {
+    fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
         && fault.ExceptionFlags == 0
         && fault.NumberParameters == 2
         && fault.ExceptionInformation[0] == 0
         && fault.ExceptionInformation[1] < NOTHING_BELOW
-        && fault.ExceptionAddress as usize == ctx.Rip as usize;
-    if !through_nothing {
+        && fault.ExceptionAddress as usize == ctx.Rip as usize
+}
+
+/// The place of the read that `fault` is, with `ctx` behind it; `None`, and nothing changed, for any other fault.
+fn answer(base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> Option<usize> {
+    if !through_nothing(fault, ctx) {
         return None;
     }
     let place = (ctx.Rip as usize).checked_sub(base)?;
@@ -320,6 +429,79 @@ mod tests {
             let mut behind = Decoder::new(64, &code[read.length as usize..], DecoderOptions::NONE);
             assert!(!read.compares || behind.iter().take(4).any(|i| i.is_jcc_short_or_near()), "{at:#x}");
         }
+    }
+
+    #[test]
+    fn a_call_is_found_where_it_ends() {
+        // `mov r8d, ecx`, then `call rel32` or `call [rip+4]`; a jump or a return before it: none.
+        assert_eq!(first_call(&[0x44, 0x8b, 0xc1, 0xe8, 1, 0, 0, 0]), Some(8));
+        assert_eq!(first_call(&[0x44, 0x8b, 0xc1, 0xff, 0x15, 4, 0, 0, 0]), Some(9));
+        for code in [&[0xeb, 0, 0xe8, 1, 0, 0, 0][..], &[0xc3, 0xe8, 1, 0, 0, 0], &[0x90, 0xe8, 1, 0], &[]] {
+            assert_eq!(first_call(code), None, "{code:x?}");
+        }
+    }
+
+    /// In the player's copy the call is where the report has it, and the other one is found.
+    #[test]
+    fn the_copies_are_the_titles() {
+        let Some(file) = player_copy() else { return };
+        let behind = COPIES.map(|(from, until)| first_call(in_file(&file, from, until - from).unwrap()).map(|call| from + call));
+        assert_eq!(behind[0], Some(0x3de_6491));
+        assert!(behind[1].is_some(), "{behind:x?}");
+    }
+
+    /// The C library's own copy, called from the interpreter's place with nothing to copy from: zeros come of it, just as many
+    /// as asked for, and all else is as after a copy. In a process of its own, as the handler stays.
+    #[test]
+    fn a_copy_of_nothing_is_a_copy_of_zeros() {
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+        const CHILD: &str = "LEONIDA_TEST_SCRIPT_COPIES";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&child.stdout).into_owned();
+            assert!(child.status.success() && said.contains("went on"), "{said}{}", String::from_utf8_lossy(&child.stderr));
+            return;
+        }
+        // `sub rsp, 0x28`, five bytes of nothing, `call r9`; behind it `add rsp, 0x28`, `ret`.
+        const CALL: &[u8] = &[0x48, 0x83, 0xec, 0x28, 0x0f, 0x1f, 0x44, 0, 0, 0x41, 0xff, 0xd1, 0x48, 0x83, 0xc4, 0x28, 0xc3];
+        let image = Image::new();
+        let (from, behind) = COPIES[0];
+        image.place(from - 4, CALL);
+        assert_eq!(first_call(&CALL[4..12]).map(|call| from + call), Some(behind));
+        BEHIND[0].store(behind, Relaxed);
+        BASE.store(image.0, Relaxed);
+        crate::crash::report_crashes();
+        // SAFETY: the C library's functions of these names, and the code placed above, which calls one of them.
+        let copies = unsafe {
+            let library = LoadLibraryA(c"vcruntime140.dll".as_ptr().cast());
+            assert!(!library.is_null());
+            [c"memcpy", c"memmove"].map(|name| GetProcAddress(library, name.as_ptr().cast()).unwrap() as usize)
+        };
+        // SAFETY: as above.
+        let call: extern "system" fn(*mut u8, usize, usize, usize) -> *mut u8 = unsafe { std::mem::transmute(image.0 + from - 4) };
+        let mut times = 0;
+        for copy in copies {
+            for count in 1..=255usize {
+                for (address, at) in [(0, 0), (0x18, 8), (0x1ff, 5)] {
+                    let mut stack = [0xa5u8; 320];
+                    let to = &raw mut stack[at + 16];
+                    assert_eq!(call(to, address, count, copy), to);
+                    times += 1;
+                    assert_eq!(ANSWERED.load(Relaxed), times, "{count} bytes from {address:#x}");
+                    let zeros = at + 16..at + 16 + count;
+                    assert!(stack.iter().enumerate().all(|(i, &b)| b == if zeros.contains(&i) { 0 } else { 0xa5 }), "{count}");
+                }
+            }
+            // From memory that is there it copies, and nothing is counted.
+            let (there, mut stack) = ([7u8; 64], [0u8; 64]);
+            call(stack.as_mut_ptr(), there.as_ptr() as usize, 64, copy);
+            assert_eq!((stack, ANSWERED.load(Relaxed)), (there, times));
+        }
+        println!("went on");
     }
 
     /// Every read of the title's, from the player's copy, run by the processor in its place: over memory that is there and
