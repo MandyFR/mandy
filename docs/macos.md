@@ -74,6 +74,23 @@ shows the settings a Mac has (`ON_A_MAC` in `crates/leonida-game/src/settings.rs
 fetches AMD's frame generation alone; the others (SDL, Direct3D's own files, NVIDIA's) are neither fetched nor missed. **An engine in `scripts/native` of the program's folder goes over the one in `native/`** at the launcher's start, as after an update: a published folder with an engine built here in
 `native/` loses the latter so, and `make-app.sh` makes no app of one. Tried twice on 28 December 2026: from PLAY to the world 31 and 26 s, from STOP to no program left 3 and 8 s, no address fault.
 
+### What is given out
+
+`tools/macos/build-release.sh --wine wine.tar.xz --from "/path/to/a release's folder" Mandy.dmg` makes a disk image with a `Mandy.app` for any Mac with Apple Silicon and macOS 26. In it are the launcher, Mandy's
+program and Wine (35 MB packed); nothing of Apple's, Microsoft's compiler or the game's. `make-app.sh --whole` and `make-dmg.sh` look for that, and for the name of its maker's folder in what was built.
+
+| | |
+|---|---|
+| `wine-package.sh` | packs a Wine that WinMac's `build-crossover-wine.sh` built, without the files D3DMetal puts in their place, debug data or its maker's name. It has to be offered with where its source is (`SOURCES.txt` in it) |
+| `parts.sh` | in the app: puts Wine and D3DMetal into `~/Library/Application Support/Mandy`. Nothing is written into the app, which would no longer be as it was signed |
+| `d3dmetal-package.sh` | see above; the launcher does not fetch such a package yet |
+
+The launcher does the rest at the first PLAY (`launcher/src-tauri/src/mac_parts.rs`): it unpacks Wine, fetches Microsoft's compiler as on Linux, and asks for D3DMetal. The player gets the Game Porting Toolkit from
+[Apple's page](https://developer.apple.com/games/game-porting-toolkit/), for which an Apple account is enough. The launcher sees it among the downloads, or the player names the file; only version 4.0 beta 4 is
+taken, and only as Apple signed it. An app with another Wine in it gives the player's folder that one at the next PLAY, with the D3DMetal that is there.
+
+Nobody's certificate has signed the app. macOS says so at the first start and does not open it: System Settings, Privacy & Security, "Open Anyway". The launcher does not update itself on a Mac yet.
+
 **Memory before a start.** The game takes up to 21 GiB of a Mac with 36 (its own and the card's together, Series X), and keeps fewer textures with less. When less is free, PLAY names the programs
 that hold 400 MiB and more, each with all it started (`launcher/src-tauri/src/hungry.rs`, by `top`'s figures, which count what macOS packed away). Those the player picks are asked to quit as from
 their own menu, and one that stays, for unsaved work, is named before the game starts. None is ended by force. It is asked once while the launcher is open.

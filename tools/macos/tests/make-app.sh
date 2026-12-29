@@ -81,4 +81,16 @@ has "$(cat "$T/made")" "$P/scripts/native" "and it says where"
 cp "$P/native/leonida_native.dll" "$P/scripts/native/"; mk --launcher "$T/leonida-launcher" "$T/out/Two.app"; ok $? 0 "the same engine twice does no harm"
 rm -r "$P/scripts" "$P/native/leonida_native.dll"
 
+# With all of it: for any Mac. The program and Wine lie in the app, and it names nothing of this one.
+rm -r "$P/scripts"; mkdir -p "$P/linux"; : > "$P/mandy-launcher.exe"; : > "$P/linux/Mandy"; echo packed > "$T/wine.tar.xz"
+mk --launcher "$T/leonida-launcher" --whole "$T/wine.tar.xz" "$T/out/Whole.app"; ok $? 0 "with all of it: it is made"
+R="$T/out/Whole.app/Contents/Resources"
+ok "$(cd "$R" && ls -d program/leonida.exe program/native/leonida-native.exe wine.tar.xz mandy.sh parts.sh 2>/dev/null | tr '\n' ' ')" "mandy.sh parts.sh program/leonida.exe program/native/leonida-native.exe wine.tar.xz " "the program, Wine and what puts them to use are in it"
+ok "$(ls "$R/program" | grep -c 'mandy-launcher.exe\|linux')" 0 "what other systems start is not"
+ok "$(cat "$R/made-for")" "" "it names no place"
+ok "$(grep -rlF "$A" "$T/out/Whole.app" | head -1)" "" "nor does anything in it"
+codesign --verify "$T/out/Whole.app" 2>/dev/null; ok $? 0 "it is signed, by nobody"
+echo "$A/src" >> "$P/leonida.exe"; HOME="$A" mk --launcher "$T/leonida-launcher" --whole "$T/wine.tar.xz" "$T/out/Named.app"
+ok "$? $([ -e "$T/out/Named.app" ] && echo made)" "2 " "a program that names its maker's folder is not given out"
+mk --whole "$T/wine.tar.xz" "$T/out/None.app"; ok "$? $([ -e "$T/out/None.app" ] && echo made)" "2 " "without the launcher nobody would unpack it: nothing is made"
 echo "$n checks, $failed failed"; [ "$failed" = 0 ]

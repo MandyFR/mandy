@@ -2,13 +2,15 @@
 # Makes Mandy.app, for a double click: the launcher (launcher/src-tauri, built for this Mac), or without one a small script that asks once where the
 # game is, says in a window what is missing, and starts mandy.sh.
 #   make-app.sh --program <the folder with leonida.exe and native/> [--launcher <leonida-launcher>] [--wine <wine>] [<where>/Mandy.app]     (else target/macos/Mandy.app)
+#   make-app.sh --program <...> --launcher <...> --whole <wine-package.sh's wine.tar.xz> [<where>/Mandy.app]
 # The app names both and has neither in it, nor anything of Apple's, Microsoft's or the game's: it is for the Mac it was made on. mandy.conf goes before them.
+# With --whole it has the program and Wine in it and is for any Mac: the launcher puts Wine into the player's folder, with the D3DMetal the player has from Apple (parts.sh).
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"; ROOT="$(cd "$HERE/../.." && pwd)"
-program=; launcher=; wine="$ROOT/target/wine-cx/bin/wine"; app="$ROOT/target/macos/Mandy.app"
+program=; launcher=; whole=; wine="$ROOT/target/wine-cx/bin/wine"; app="$ROOT/target/macos/Mandy.app"
 while [ $# -gt 0 ]; do
   case "$1" in
-    --program) program="$2"; shift 2;; --launcher) launcher="$2"; shift 2;; --wine) wine="$2"; shift 2;;
+    --program) program="$2"; shift 2;; --launcher) launcher="$2"; shift 2;; --wine) wine="$2"; shift 2;; --whole) whole="$2"; shift 2;;
     -*) echo "make-app.sh: what is $1?" >&2; exit 2;;
     *) app="${1%/}"; shift;;
   esac
@@ -18,6 +20,12 @@ case "$app" in *.app) ;; *) echo "make-app.sh: $app is no name of an app (…/Ma
 [ ! -e "$app" ] || [ -f "$app/Contents/Resources/made-for" ] || { echo "make-app.sh: $app is there and was not made by this" >&2; exit 2; }
 [ -f "$program/leonida.exe" ] || { echo "make-app.sh: --program names no folder with leonida.exe" >&2; exit 2; }
 [ -z "$launcher" ] || [ -x "$launcher" ] || { echo "make-app.sh: --launcher names no program" >&2; exit 2; }
+if [ -n "$whole" ]; then
+  [ -f "$whole" ] || { echo "make-app.sh: --whole names no wine.tar.xz" >&2; exit 2; }
+  [ -n "$launcher" ] || { echo "make-app.sh: --whole wants the --launcher that unpacks it" >&2; exit 2; }
+  named=$(grep -rlaF "$HOME/" "$program" "$launcher" | head -3)
+  [ -z "$named" ] || { echo "make-app.sh: $HOME is named in what would be given out: $named" >&2; exit 2; }
+fi
 # (The launcher takes an engine in scripts/, where a release has it, for a newer one, and puts it over native/.)
 shipped="$program/scripts/native/leonida_native.dll"
 if [ -n "$launcher" ] && [ -f "$shipped" ] && [ -f "$program/native/leonida_native.dll" ] && ! cmp -s "$shipped" "$program/native/leonida_native.dll"; then
@@ -27,7 +35,13 @@ version=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$ROOT/launcher/src-tauri
 
 rm -rf "$app"; mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$HERE/mandy.sh" "$HERE/progress.js" "$app/Contents/Resources/"
-printf 'MANDY_PROGRAM=%s\nWINE=%s\n' "$(cd "$program" && pwd)" "$wine" > "$app/Contents/Resources/made-for"
+if [ -n "$whole" ]; then
+  : > "$app/Contents/Resources/made-for"
+  cp "$HERE/parts.sh" "$app/Contents/Resources/"; cp "$whole" "$app/Contents/Resources/wine.tar.xz"
+  # (Without what starts Mandy elsewhere, and what a build leaves beside it.)
+  mkdir "$app/Contents/Resources/program"
+  (cd "$program" && find . -mindepth 1 -maxdepth 1 ! -name mandy-launcher.exe ! -name linux ! -name 'native-*' ! -name 'leonida-*' ! -name '.*' -exec cp -cR {} "$app/Contents/Resources/program/" \;)
+else printf 'MANDY_PROGRAM=%s\nWINE=%s\n' "$(cd "$program" && pwd)" "$wine" > "$app/Contents/Resources/made-for"; fi
 
 set="$(mktemp -d)/Mandy.iconset"; mkdir "$set"
 for s in 16 32 128 256 512; do
