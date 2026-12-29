@@ -2295,7 +2295,7 @@
   "native.cost": "Der erste Start bereitet das Spiel für Ihre Karte vor: 23 Minuten auf unserer RTX 4070 Laptop. Er belegt etwa 4 GB und verlangt 11 GB freien Platz. Ein neuer Grafiktreiber lässt einen Teil davon neu erstellen.",
   "native.crashed": "Die native Engine wurde unerwartet beendet",
   "native.not_responding": "Windows hat das Spiel beendet, weil es nicht mehr reagierte (0xCFFFFFFF). Die native Engine wird noch erprobt: Senden Sie den Bericht und spielen Sie so lange mit der stabilen Engine.",
-  "native.lacks": "Sie läuft mit jeder Version besser. Sie ist noch experimentell: Der Mehrspielermodus ist dort neu, und einige Einstellungen im F1-Menü sind noch ausgegraut.",
+  "native.lacks": "Sie läuft mit jeder Version besser, und fast alle Einstellungen des F1-Menüs sind da. Sie ist noch experimentell: Wenn etwas nicht klappt, senden Sie einen Bericht.",
   "native.left_out": "Das letzte Update wurde ohne die native Engine installiert: Eine ihrer Dateien konnte nicht geschrieben werden, meist wegen eines Virenscanners. Die stabile Engine ist aktuell.",
   "native.held": "Die native Engine ist noch nicht an ihrem Platz: Windows hat eine ihrer Dateien verweigert. Vielleicht hat ein Virenscanner sie genommen, oder ein anderes Programm hält sie noch fest. Sieh in der Quarantäne deines Virenscanners nach, schließe das Spiel und starte den Launcher neu.",
   "native.gone": "Die native Engine fehlt: Ihr Programm leonida-native.exe ist nicht mehr im Ordner des Launchers, meist wegen eines Virenscanners. Die stabile Engine funktioniert weiterhin.",

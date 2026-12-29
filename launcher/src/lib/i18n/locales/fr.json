@@ -2295,7 +2295,7 @@
   "native.cost": "Le premier lancement prépare le jeu pour ta carte : 23 minutes sur notre RTX 4070 portable. Il faut 11 Go libres, et environ 4 Go restent utilisés. Après une mise à jour du pilote graphique, une partie est à refaire.",
   "native.crashed": "Le moteur natif a planté",
   "native.not_responding": "Windows a fermé le jeu parce qu’il ne répondait plus (0xCFFFFFFF). Le moteur natif est encore à l’essai : envoie le rapport, et reviens au stable pour jouer en attendant.",
-  "native.lacks": "Il fonctionne de mieux en mieux à chaque version. Il reste expérimental : le multijoueur y est récent, et quelques réglages du menu F1 sont encore grisés.",
+  "native.lacks": "Il fonctionne de mieux en mieux à chaque version, et presque tous les réglages du menu F1 y sont. Il reste expérimental : au moindre souci, envoie un rapport.",
   "native.left_out": "La dernière mise à jour s’est faite sans le moteur natif : un de ses fichiers n’a pas pu être écrit, le plus souvent à cause d’un antivirus. Le moteur stable est à jour.",
   "native.held": "Le moteur natif n’est pas encore en place : Windows a refusé un de ses fichiers. Un antivirus l’a peut-être pris, ou un autre programme le tient encore. Regarde dans la quarantaine de ton antivirus, ferme le jeu et relance le launcher.",
   "native.gone": "Le moteur natif manque : son programme leonida-native.exe n’est plus dans le dossier du launcher, le plus souvent à cause d’un antivirus. Le moteur stable fonctionne toujours.",
