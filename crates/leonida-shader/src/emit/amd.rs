@@ -711,6 +711,49 @@ fn draws_fast(stage: crate::native::HwStage, hash: u64) -> bool {
     stage != crate::native::HwStage::Cs && !OWN_ARITHMETIC.contains(&hash)
 }
 
+/// What the key of a program that [`asks_once`] by itself says.
+const ONCE: &str = "LEONIDA_HELPER_AT_ENTRY by itself";
+
+/// Whether the pixel program `p`, whose lanes go on past a kill, asks once at its entry whether a lane is a helper
+/// ([`HELPER_AT_ENTRY`]) though it is none of [`HELPER_AT_ENTRY_PROGRAMS`]: it reads the first lane's value in a loop, where
+/// it would ask in each round, and nowhere behind an export, where a lane may have become one. All 3162 of the title's
+/// that ask in rounds do so; the driver was seen to hang in two more of them (0xc4a269f4eeba3cac, twice at one place,
+/// and 0x5277115a95efdb8d, each on an RX 7600).
+pub(super) fn asks_once(p: &crate::ir::Program) -> bool {
+    HELPER_AT_ENTRY.on() && asks_in_rounds(p)
+}
+
+pub(super) fn asks_in_rounds(p: &crate::ir::Program) -> bool {
+    let reach = |from: usize| {
+        let (mut seen, mut todo) = (vec![false; p.blocks.len()], p.blocks[from].exit.successors().to_vec());
+        while let Some(b) = todo.pop() {
+            if !std::mem::replace(&mut seen[b], true) {
+                todo.extend(p.blocks[b].exit.successors().iter());
+            }
+        }
+        seen
+    };
+    let asks = |i: &crate::ir::Inst| i.name() == "v_readfirstlane_b32";
+    let within = |insts: &[crate::ir::Inst]| insts.iter().any(asks);
+    let mut round = false;
+    for (b, block) in p.blocks.iter().enumerate() {
+        round |= within(&block.insts) && reach(b)[b];
+        if let Some(at) = block.insts.iter().position(|i| i.name().starts_with("exp")) {
+            let after = reach(b);
+            if within(&block.insts[at..]) || (0..after.len()).any(|o| after[o] && within(&p.blocks[o].insts)) {
+                return false;
+            }
+        }
+    }
+    round
+}
+
+/// Whether [`asks_once`] may hold of `program`, as far as its key goes.
+fn may_ask_in_rounds(program: &crate::native::NativeProgram) -> bool {
+    let has = |what: &str| crate::gfx10::has_instruction(&program.patched_code(), |name| name.starts_with(what));
+    program.stage == crate::native::HwStage::Ps && has("v_readfirstlane") && has("s_wqm")
+}
+
 /// The forms of a Radeon's that take some programs only, for the log.
 pub fn forms_by_program() -> [(&'static str, bool); 4] {
     [
@@ -731,6 +774,7 @@ pub(super) fn keyed(digest: [u8; 32], hash: u64, program: Option<&crate::native:
         (NESTS, nests_joins(hash)),
         (WHOLE_WAVES.name(), whole_waves(hash)),
         (FAST_GRAPHICS.name(), fast_graphics(stage, hash)),
+        (ONCE, HELPER_AT_ENTRY.on() && !HELPER_AT_ENTRY_PROGRAMS.contains(&hash) && program.is_none_or(may_ask_in_rounds)),
     ];
     keyed_with(digest, &made)
 }

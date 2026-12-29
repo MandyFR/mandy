@@ -389,6 +389,13 @@ impl Cached {
         (from < to).then(|| (from - self.own, to - from))
     }
 
+    /// The copy as the processor finds it.
+    #[cfg(test)]
+    pub(super) fn beside(&self) -> Vec<u8> {
+        // SAFETY: the copy, which is mapped for as long as this is.
+        unsafe { std::slice::from_raw_parts(self.card as *const u8, self.len) }.to_vec()
+    }
+
     /// # Safety
     /// `n` bytes at `off` are in here.
     unsafe fn copy(&self, off: usize, n: usize) {

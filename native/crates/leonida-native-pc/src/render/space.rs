@@ -1914,7 +1914,16 @@ impl Space {
         // (All of it the card's: nothing is left that would need a copy there.)
         let (card, own) = if on_card == tiles * GRANULE { (tiles, 0) } else { (card, own) };
         let copy = (own != 0).then(|| self.heap(own * GRANULE)).transpose()?;
-        // SAFETY: two mappings that stay (below), on 64 KiB each; memory of a new heap is nought.
+        if let Some(c) = &copy {
+            // (Memory of a new heap is nought most of the time only: a driver gave one with what another space had left there. What the engine writes a
+            // part of a unit of would take the rest of it to the card.)
+            // SAFETY: both are mapped, that long at the least, and nobody else knows of them yet.
+            unsafe {
+                std::ptr::write_bytes((cpu + (card * GRANULE) as usize) as *mut u8, 0, (own * GRANULE) as usize);
+                std::ptr::write_bytes(c.cpu as *mut u8, 0, (own * GRANULE) as usize);
+            }
+        }
+        // SAFETY: two mappings that stay (below), on 64 KiB each, both nought.
         let mut cached = copy.as_ref().map(|c| unsafe { Cached::new(cpu + (card * GRANULE) as usize, c.cpu, (own * GRANULE) as usize) });
         let (mut copy, mut mirror) = (copy, None);
         if self.frames_on_card && copy.is_some() {
@@ -2732,7 +2741,8 @@ mod tests {
     /// Its memory goes with it: who still has the mapper then sends no copy there. (The card would write to what is another's by now.)
     #[test]
     fn nothing_is_copied_to_a_space_that_is_gone() {
-        let Some(gpu) = Gpu::get() else { return };
+        // (Alone: whoever runs a list sends what every space of the card has to send, and the second would go before the space does.)
+        let Some(gpu) = Gpu::alone() else { return };
         let mut space = Space::by_copies(&gpu.device).expect("the space");
         space.frames_on_card = true;
         let own = space.arena(3 << 34, 4 * GRANULE, GRANULE, GRANULE).expect("the arena") + GRANULE as usize;
@@ -2779,12 +2789,21 @@ mod tests {
                     must[off..off + n].copy_from_slice(&mine[off..off + n]);
                     let card = seen();
                     let other: Vec<usize> = (0..must.len()).filter(|&i| card[i] != must[i]).collect();
+                    // (What the copy beside the card has there, and whether more of it is what nobody wrote.)
+                    let found = || {
+                        let (beside, first) = (space.cached().expect("the copy").beside(), other[0]);
+                        let strange: Vec<usize> = (0..must.len()).filter(|&i| beside[i] != must[i]).collect();
+                        let part = |all: &[u8]| all[first..(first + 48).min(all.len())].iter().map(|b| format!("{b:02x}")).collect::<String>();
+                        let (at, whole) = (strange.first(), strange.len());
+                        format!("the card has {}, the copy beside it {}, which is strange in {whole} places from {at:?} to {:?}", part(&card), part(&beside), strange.last())
+                    };
                     assert!(
                         other.is_empty(),
-                        "turn {turn}, {n} bytes at {off}: the card read something else in {} places, {:?} to {:?}; now {}; {}",
+                        "turn {turn}, {n} bytes at {off}: the card read something else in {} places, {:?} to {:?}; {}; now {}; {}",
                         other.len(),
                         other.first(),
                         other.last(),
+                        found(),
                         if seen() == must { "right" } else { "still" },
                         sent()
                     );
