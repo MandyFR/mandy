@@ -1338,7 +1338,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "shadow_lift",
         page: Page::Picture,
         label: "Gray shadow lift",
-        about: "Makes the dark parts of the finished picture lighter; bright ones and the interface stay. Not in HDR.",
+        about: "Makes the dark parts of the finished picture lighter; bright ones and the interface stay. In HDR black stays black too.",
         target: Target::Light(Light::ShadowLift),
         choices: &[
             c("off", 0.0),
