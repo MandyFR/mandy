@@ -176,6 +176,51 @@ fn rays_hit_what_the_engine_described_on_a_card_of_intels() {
     TEST_INTEL.set(None);
 }
 
+/// Many structures at once, as at the entry to the world: built, their smaller sizes read, made smaller. What rays hit, the sizes, and in how many
+/// lists all that went to the card.
+fn many_at_once() -> Option<(Vec<Hit>, Vec<u32>, usize)> {
+    const MANY: usize = 120;
+    let mut s = Scene::new()?;
+    let at = |i: usize| HIGH + 0x1000 + 36 * i as u64;
+    let of = |s: &mut Scene, i: usize| {
+        s.d.write(at(i), &corners(0.0, 3.0 + i as f32).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+        let one = s.geometry([0, 6], [0, 3], 0, 0, at(i), 12);
+        let size = s.size_object(SIZES + 8 * i as u64);
+        s.record(ALLOW_COMPACTION | 4, &[one], size)
+    };
+    let (records, places): (Vec<_>, Vec<_>) = (0..MANY).map(|i| of(&mut s, i)).unzip();
+    // SAFETY: records of the test's.
+    unsafe { s.d.rec.build(&records, &places, &[0; MANY]) };
+    let sizes = s.d.memory(SIZES, 2 * MANY);
+    let small: Vec<u64> = sizes.chunks(2).map(|size| s.d.r.rays.take(u64::from(size[0])).expect("memory for a smaller one")).collect();
+    // SAFETY: as above.
+    unsafe { s.d.rec.make_small(&places, &small) };
+    s.top(&std::array::from_fn::<_, 8, _>(|n| (2.0 * n as f32, n as u32, small[17 * n])));
+    let hits = s.hits();
+    s.d.quiet();
+    assert_eq!(s.d.r.rays.counts.made_small.load(Relaxed), MANY as u64);
+    let lists = s.d.ran.lock().unwrap().tokens.len();
+    Some((hits, sizes, lists))
+}
+
+/// On all of Intel's cards such work goes on in lists of its own before one is too long for the driver; what comes of it is the same.
+#[test]
+fn many_structures_at_once_go_into_many_lists_on_intels_cards() {
+    use super::super::super::card::{Intel, TEST_INTEL};
+    let Some((hits, sizes, lists)) = many_at_once() else { return };
+    assert!(hits.iter().enumerate().all(|(n, hit)| hit.far == 13.0 + 17.0 * n as f32 && hit.what == 10_000 * n as u32), "{hits:?}");
+    assert!(sizes.chunks(2).all(|size| size[0] > 0 && size[1] == 0), "{sizes:?}");
+    for card in [Intel::First, Intel::Other] {
+        TEST_INTEL.set(Some(card));
+        let cut = many_at_once();
+        TEST_INTEL.set(None);
+        let cut = cut.expect("as before");
+        assert_eq!((&cut.0, &cut.1), (&hits, &sizes), "{card:?}");
+        // (The builds are 480 units, the copies of their sizes 1200, making them smaller 480 more.)
+        assert!((lists + 7..=lists + 24).contains(&cut.2), "{card:?}: {} lists, {lists} without", cut.2);
+    }
+}
+
 #[test]
 fn work_waits_by_itself_on_amds_and_intels_cards_alone() {
     use super::super::super::card::{Intel, Radeon, TEST_INTEL, TEST_RADEON};

@@ -801,6 +801,8 @@ pub(crate) struct Recorder {
     /// How long the open list is, and how long one gets ([`list_cut`]).
     units: u32,
     cut: u32,
+    /// The same where our own loops over many structures or copies add to it ([`work_cut`]).
+    work_cut: u32,
     /// Switches ([`counts_lists`], [`keeps_constants`]).
     counts_lists: bool,
     keeps_constants: bool,
@@ -818,9 +820,28 @@ pub(crate) struct Recorder {
 /// a list, or 256 copies, and B580s went on being lost in lists of mesh draws.) (`LEONIDA_LIST_CUT` and `LEONIDA_LIST_CUT_MESH`, the
 /// classic renderer's switches.)
 fn list_cut() -> u32 {
+    list_cut_for(asked_cut(), card::intel())
+}
+
+fn asked_cut() -> Option<u32> {
     static ASKED: OnceLock<Option<u32>> = OnceLock::new();
-    let asked = *ASKED.get_or_init(|| std::env::var("LEONIDA_LIST_CUT").ok()?.trim().parse().ok());
-    list_cut_for(asked, card::intel())
+    *ASKED.get_or_init(|| std::env::var("LEONIDA_LIST_CUT").ok()?.trim().parse().ok())
+}
+
+/// How long a list gets in our own loops over many ray structures or copies ([`Recorder::grows`]). There the first kind of Intel's cards is not left
+/// out: at the entry to the world all structures are built at once, thousands of commands in one list, and two A750s were lost at the end of it as the
+/// B580s were. Their draws go on in lists as long as the engine's own.
+fn work_cut() -> u32 {
+    let (of_all, of_work) = (list_cut(), work_cut_for(asked_cut(), card::intel()));
+    if of_work != 0 {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!("PC renderer: a list ends for the next after {of_all} units (0: never), one of structures or copies after {of_work} (LEONIDA_LIST_CUT); {:?}", card::intel()));
+    }
+    of_work
+}
+
+fn work_cut_for(asked: Option<u32>, card: Option<Intel>) -> u32 {
+    asked.unwrap_or(if card.is_some() { 256 } else { 0 })
 }
 
 fn list_cut_for(asked: Option<u32>, card: Option<Intel>) -> u32 {
@@ -939,6 +960,7 @@ impl Recorder {
             near: Near::new(),
             units: 0,
             cut: list_cut(),
+            work_cut: work_cut(),
             counts_lists: counts_lists(),
             keeps_constants: keeps_constants(),
             apart: *APART,
@@ -1037,7 +1059,7 @@ impl Recorder {
                 }
                 if token == self.token || self.loose {
                     self.units += 1;
-                    if !self.is_long() {
+                    if !self.is_long(self.cut) {
                         return true;
                     }
                 } else {
@@ -1097,11 +1119,11 @@ impl Recorder {
         true
     }
 
-    /// Whether the open list ends before what comes next ([`list_cut`]): not with a query open, which ends in the list it began in, and not while the
+    /// Whether the open list ends before what comes next, if one gets as long as `cut`: not with a query open, which ends in the list it began in, and not while the
     /// engine has no list the next one could run in front of.
-    fn is_long(&self) -> bool {
+    fn is_long(&self, cut: u32) -> bool {
         let c = &self.tracker.counts;
-        self.cut != 0 && self.units + c.emitted as u32 + COPY * c.handed as u32 + mesh_length() > self.cut && self.worked && !self.loose && self.asking.is_empty()
+        cut != 0 && self.units + c.emitted as u32 + COPY * c.handed as u32 + mesh_length() > cut && self.worked && !self.loose && self.asking.is_empty()
     }
 
     /// The open list got work of so many units, and more of the same is to come: that goes on in the next list where this one is long enough.
@@ -1112,9 +1134,11 @@ impl Recorder {
     pub(super) unsafe fn grows(&mut self, list: &mut Borrowed, units: u32) -> Result<bool, String> {
         self.units += units;
         self.worked = true;
-        if !self.is_long() {
+        if !self.is_long(self.work_cut) {
             return Ok(false);
         }
+        // (By itself `begin` goes on with a list that is not too long for draws.)
+        self.end();
         // SAFETY: the caller's.
         if !unsafe { self.begin() } {
             return Err("no list for the rest of long work".to_owned());

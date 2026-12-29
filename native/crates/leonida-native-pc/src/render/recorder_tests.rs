@@ -1444,7 +1444,7 @@ fn meshes(name: &str, hash: u64, cut: Option<u32>, more: usize) -> Option<Meshes
     parts.retain(|(kind, _)| !matches!(kind, 12 | 14 | 16 | 21));
     let objects = [Object { programs: vec![(7, hash), (1, 0x62)], parts }, Object { programs: vec![(5, 0x54)], parts: vec![] }];
     let mut d = Desk::new(name, &programs, &objects)?;
-    d.rec.cut = cut.unwrap_or(d.rec.cut);
+    (d.rec.cut, d.rec.work_cut) = cut.map_or((d.rec.cut, d.rec.work_cut), |cut| (cut, cut));
     let pipeline = d.m.take(0x40);
     put(pipeline + 0x1d, 0x80u8);
     put(pipeline + 0x38, 1usize);
@@ -1541,6 +1541,9 @@ fn a_long_list_is_cut_on_intels_newer_cards() {
     use super::super::card::{Intel, TEST_INTEL};
     assert_eq!([None, Some(Intel::First), Some(Intel::Other)].map(|card| list_cut_for(None, card)), [0, 0, 256]);
     assert_eq!([None, Some(Intel::Other)].map(|card| [list_cut_for(Some(0), card), list_cut_for(Some(64), card)]), [[0, 64]; 2]);
+    // (Our own loops over structures and copies are cut on all of Intel's.)
+    assert_eq!([None, Some(Intel::First), Some(Intel::Other)].map(|card| work_cut_for(None, card)), [0, 256, 256]);
+    assert_eq!([0, 64].map(|asked| work_cut_for(Some(asked), Some(Intel::First))), [0, 64]);
     const MORE: usize = 100;
     let Some(whole) = meshes("whole", 0x61, None, MORE) else { return };
     assert_eq!((&whole.picture, whole.lists), (&rows_of_meshes(), 1), "on another card nothing is cut");
