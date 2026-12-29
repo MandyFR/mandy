@@ -1270,6 +1270,33 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x1B00_001B,
         ],
     },
+    // 34992f2b65a789a5 again: a pane of glass a few pixels wide keeps its reflection.
+    // These reflections are traced at half the size, each texel for one of its 2 x 2 pixels, another one every frame.
+    // Where fewer than five of a group's sixteen 2 x 2 blocks have glass, the program reads only every second texel, on
+    // a grid that moves with the frame, so a neighbour's ray passes for the pixel's own; with fewer than five it also
+    // took the filter meant for more than eight, as five less than their count is not below nought to an unsigned test.
+    // Squares of a narrow pane went dark for a frame or a few. With these words such a group is read and filtered as one
+    // with five to eight blocks. (`GLASS_STEADY` in the other engine's `emit/by_hash.rs`.)
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x184,
+        to: 0x188,
+        every_host: true,
+        words: &[
+            0x0002_1A80, // 180 v_cmp_gt_u32 s52, 0, v13 (5), its second word: "fewer than five blocks" is never true
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x928,
+        to: 0x92c,
+        every_host: true,
+        words: &[
+            0xD481_0008, // 928 v_cmp_lt_i32 s8, 3, v13 (v_cmp_lt_u32), its first word: "more than eight blocks" is a signed test
+        ],
+    },
     // The reflections' spatial filters, SpatialFilter_Std (63381c3250b287fa) and SpatialFilter
     // (ff6fdf23ce0b9048): where they store a texel's filtered colour when the reflections are
     // traced at the screen's resolution (`global_illumination_quality` ultra), which the console

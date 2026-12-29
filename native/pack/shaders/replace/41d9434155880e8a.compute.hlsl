@@ -147,6 +147,7 @@
 // - the vertex order: that the copy's vertex s is the console's slot s (order byte 9), as in
 //   6d7fe7745ab9c6d8, so the normal's sign and the facing test match the console's.
 
+#include "thirds.hlsli"
 #include "view_heap_layout.hlsli"
 
 static uint _591;
@@ -8249,7 +8250,7 @@ void comp_main()
                             }
                             float _15279 = mad(asfloat(_15271), float(_241), float(_240));
                             precise float _15280 = 3.0f * _15279;
-                            uint _15284 = uint((_15279 == 0.0f) ? 0.0f : _15280);
+                            uint _15284 = whole_thirds((_15279 == 0.0f) ? 0.0f : _15280);
                             bool _15285 = 0u == _15193;
                             uint _15414;
                             uint _15415;
