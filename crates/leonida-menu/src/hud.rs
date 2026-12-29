@@ -1343,7 +1343,8 @@ mod tests {
     #[test]
     fn the_panel_gives_the_figures_it_has() {
         let data = full();
-        assert_eq!(row(&data, "cards.video_memory"), Some(("6,4 / 7,0 cards.gb".into(), ink::TEXT)));
+        // (Nearly full: amber, as its bar was before that said what is in it.)
+        assert_eq!(row(&data, "cards.video_memory"), Some(("6,4 / 7,0 cards.gb".into(), ink::WARN)));
         assert_eq!(row(&data, "f3.ram"), Some(("13,4 / 32 cards.gb".into(), ink::TEXT)));
         let sizes = "1706\u{d7}960 \u{2192} 2560\u{d7}1440";
         assert_eq!(row(&data, "setting.resolution.label"), Some((sizes.into(), ink::TEXT)));
@@ -1501,6 +1502,15 @@ mod tests {
                                 has(name);
                                 w + text.measure(name) as f32 + APART * s + strong.measure(value) as f32
                             }),
+                            Part::Title { engine, console } => {
+                                [engine, console].iter().for_each(|t| has(t));
+                                crate::mark::logo_width(panel::LOGO * s) + (6.0 + APART) * s + (strong.measure(engine) + text.measure(console)) as f32
+                            }
+                            // (Each has half the panel.)
+                            Part::Keys(both) => both.iter().flatten().fold(0.0f32, |w, (_, name, value)| {
+                                has(name);
+                                w.max((text.measure(name) + strong.measure(value)) as f32 + (panel::KEY + KEY_GAP + 4.0) * s)
+                            }) * 2.0 + KEYS_APART * s,
                             _ => 0.0,
                         };
                         assert!(wide <= room, "{tag}, {height} lines: {part:?} takes {wide} of {room}");
