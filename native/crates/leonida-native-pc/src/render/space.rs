@@ -146,7 +146,7 @@ pub(crate) const SHORT: u64 = 0x7fff_0000;
 /// `MEM_TOP_DOWN`: from the highest free addresses on (low ones are what the title gets for its own 32-bit requests).
 const MEM_TOP_DOWN: u32 = 0x10_0000;
 /// We leave alone what lies below this.
-const LOWEST: u64 = 256 << 20;
+pub(super) const LOWEST: u64 = 256 << 20;
 /// How much of them we ask for, the first that is to be had.
 const SECOND: [u64; 5] = [1 << 30, 768 << 20, 512 << 20, 256 << 20, 128 << 20];
 /// So many granules of them, or an eighth where there are few, are never second addresses: memory of ours lies there that is taken late
