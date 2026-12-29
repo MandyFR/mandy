@@ -1634,3 +1634,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After requests to Tequila (`bb0c3b428`: the driver's files lie anywhere; `bf3231b27`, from Darner's `6c8a855a`: a blur somebody else turned off stays off),
   GPL-3.0-or-later.
+
+`crates/leonida-native-pc/src/render/reflex.rs` and `../crates/leonida-gpu/src/reflex.rs` (`WITHIN`)
+
+- After larp-more-better (`e5404eb4`, request 882 by Erfan-XRay, GPL-3.0-or-later).
