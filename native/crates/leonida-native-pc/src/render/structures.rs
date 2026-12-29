@@ -566,6 +566,7 @@ impl Recorder {
             if at_once.is_some() && !batch.beside.is_empty() {
                 rays::barrier(&list);
             }
+            self.builds |= !batch.builds.is_empty();
             for (i, b) in batch.builds.iter().enumerate() {
                 if at_once.is_some_and(|most| i != 0 && i % most == 0) {
                     rays::barrier(&list);

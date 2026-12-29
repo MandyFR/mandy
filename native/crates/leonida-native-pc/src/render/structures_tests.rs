@@ -214,6 +214,35 @@ fn work_waits_for_a_structure_that_is_not_built() {
     assert_eq!(s.hits(), [MISS; 8]);
 }
 
+/// What a queue beside the one for graphics may have on a Mac ([`super::super::super::submit`]).
+#[test]
+fn a_list_that_builds_structures_and_draws_nothing_may_go_beside_others() {
+    let Some(mut s) = Scene::new() else { return };
+    s.d.r.rays.wait(false);
+    let aside = |s: &mut Scene| {
+        s.d.rec.end();
+        s.d.ran.lock().unwrap().aside.last().copied()
+    };
+    s.top(&[]);
+    assert_eq!(aside(&mut s), Some(true), "it builds");
+    // (The next list knows nothing of the one before.)
+    s.hits();
+    assert_eq!(aside(&mut s), Some(false), "it traces");
+    let (target, api, _) = s.d.texture(28, TARGET, 1, false, 0);
+    let tracker = s.d.m.take(0x200);
+    put(tracker + 0x84, [0f32, 1.0, 0.0, 1.0]);
+    let trackers = s.d.m.of([tracker]);
+    put(s.d.r.engine.trackers, trackers);
+    let onto = s.d.onto(target, api, false, None);
+    s.d.set(at::TARGETS, [onto, 0]);
+    s.d.set(at::TARGET_COUNT, 1u32);
+    s.top(&[]);
+    // SAFETY: the context's thread.
+    unsafe { s.d.rec.clear(1, false, false) };
+    assert_eq!(aside(&mut s), Some(false), "it builds, and clears what is drawn to");
+    s.d.quiet();
+}
+
 fn rays_hit_what_was_described() {
     let Some(mut s) = Scene::new() else { return };
     s.d.r.rays.wait(false);

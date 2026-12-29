@@ -11,8 +11,13 @@ struct Bench {
 
 impl Bench {
     fn new() -> Option<Bench> {
+        Self::on(crate::panels::on_mac())
+    }
+
+    /// On a Mac, or not.
+    fn on(mac: bool) -> Option<Bench> {
         let gpu = Gpu::alone()?;
-        let s = Arc::new(Submission::new(&gpu.device, gpu.queue.clone(), Mapper::new(&gpu.device).unwrap()).unwrap());
+        let s = Arc::new(Submission::made(&gpu.device, gpu.queue.clone(), Mapper::new(&gpu.device).unwrap(), mac).unwrap());
         let places = own_buffer(&gpu.device, 1024).unwrap();
         Some(Bench { gpu, s, places })
     }
@@ -143,6 +148,44 @@ fn work_the_card_gave_up_is_known_and_all_else_is_not_taken_for_it() {
     // Their lists are used again, not made for each call.
     assert!(b.s.marks.as_ref().unwrap().made() <= 3, "{}", b.s.marks.as_ref().unwrap().made());
     b.quiet();
+}
+
+#[test]
+fn a_mac_has_a_queue_beside_and_other_cards_if_somebody_wants_it() {
+    let has = |mac| [None, Some("0"), Some("off"), Some("1"), Some("")].map(|said| has_one_beside(mac, said));
+    assert_eq!(has(true), [true, false, false, true, true]);
+    assert_eq!(has(false), [false, false, false, true, false]);
+}
+
+/// The list that builds the structures for rays goes on a queue beside, while the card draws those of its call it has nothing to do with. All before those are done when it begins,
+/// and it is when the rest of the call does.
+#[test]
+fn a_list_goes_beside_those_that_only_draw() {
+    let of = |order: Order, job: Option<usize>, aside: bool| if let Order::Run(open) = order { Order::Run(Open { aside, job, ..open }) } else { order };
+    let (draws, else_, builds) = (Some(77), Some(79), Some(78));
+    for (mac, once) in [(true, Some(1)), (false, None)] {
+        let Some(b) = Bench::on(mac) else { return };
+        let done = Arc::new(Word::default());
+        let beside = || b.s.beside.as_ref().map(|b| b.calls.load(Relaxed));
+        b.put(&[5, 0, 0, 0, 0, 0, 0, 0]);
+        let copy = |from, to| b.copy(false, from, to);
+        // It reads what the first writes, and the last two what it writes.
+        b.s.go(0, vec![of(copy(0, 1), else_, false), of(copy(0, 2), draws, false), of(copy(1, 3), builds, true), of(copy(0, 4), draws, false), of(copy(3, 5), else_, false), of(copy(5, 6), draws, false)]);
+        b.s.signal(0, &done, 1);
+        b.s.go(0, vec![copy(6, 7)]);
+        b.s.signal(0, &done, 2);
+        b.until("both batches", || done.now() == 2);
+        assert_eq!((b.has(8), beside()), (vec![5; 8], once));
+        // With nobody it may go beside it goes in its place.
+        b.put(&[6, 0, 0, 0]);
+        b.s.go(0, vec![of(copy(0, 1), else_, false), of(copy(1, 2), builds, true), of(copy(2, 3), None, false)]);
+        b.s.signal(0, &done, 3);
+        b.s.go(0, vec![of(copy(0, 1), builds, true)]);
+        b.s.signal(0, &done, 4);
+        b.until("those alone", || done.now() == 4);
+        assert_eq!((b.has(4), beside(), b.s.counts.given_up.load(Relaxed)), (vec![6; 4], once, 0));
+        b.quiet();
+    }
 }
 
 /// For a game that stands still: also while somebody has a queue, and nobody is waited for.

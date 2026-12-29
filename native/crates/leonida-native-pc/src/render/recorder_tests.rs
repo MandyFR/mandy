@@ -37,6 +37,8 @@ const SHIFTS: u32 = 6 + 0x10b;
 struct Ran {
     /// The engine's list each ran in front of.
     tokens: Vec<usize>,
+    /// Whether it may run beside others.
+    aside: Vec<bool>,
     wasted: usize,
 }
 
@@ -56,7 +58,7 @@ impl Lists for AtOnce {
             let list: ID3D12GraphicsCommandList = self.gpu.device.CreateCommandList(0, kind, &a, None).unwrap();
             let number = self.next.fetch_add(1, Relaxed);
             self.open.lock().unwrap().insert(number, (a, Instant::now()));
-            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new() })
+            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), aside: false, job: None })
         }
     }
     fn send(&self, open: Open, token: usize) {
@@ -64,7 +66,9 @@ impl Lists for AtOnce {
         listing::ran(open.name, 0);
         self.gpu.execute(&open.list);
         drop(allocator);
-        self.ran.lock().unwrap().tokens.push(token);
+        let mut ran = self.ran.lock().unwrap();
+        ran.tokens.push(token);
+        ran.aside.push(open.aside);
     }
     fn waste(&self, open: Open) {
         self.open.lock().unwrap().remove(&open.number);

@@ -77,6 +77,10 @@ pub(crate) struct Open {
     pub(crate) marks: Vec<u64>,
     /// What its markers stand for, while the runtime keeps its commands ([`crash`]).
     pub(crate) crumbs: Vec<crash::Crumb>,
+    /// It builds structures for rays and draws nothing: it may run beside the lists it goes out with ([`super::submit`]).
+    pub(crate) aside: bool,
+    /// The kind of the engine's job all of it is of, if it is of one ([`crate::engine::order::recorded`]).
+    pub(crate) job: Option<usize>,
 }
 
 /// The list a call records into, while it does so: a draw asks for it twice, and need not count that it has it. The list itself stays with the lists' keeper,
@@ -756,6 +760,11 @@ pub(crate) struct Recorder {
     said: Vec<Said>,
     /// Something was recorded that is worth running.
     worked: bool,
+    /// Structures for rays were built in the list; something was drawn or cleared in it.
+    pub(super) builds: bool,
+    pub(super) draws: bool,
+    /// The engine's job it was begun in.
+    job: Option<(usize, u32)>,
     pub(crate) tracker: Tracker,
     tally: Tally,
     /// Graphics, compute.
@@ -915,6 +924,9 @@ impl Recorder {
             inbox,
             said: Vec::new(),
             worked: false,
+            builds: false,
+            draws: false,
+            job: None,
             tracker: Tracker::default(),
             tally: Tally::default(),
             sets: Default::default(),
@@ -1084,6 +1096,7 @@ impl Recorder {
             }
         }
         self.worked = false;
+        (self.builds, self.draws, self.job) = (false, false, crate::engine::order::recorded());
         self.units = 0;
         self.calls = 0;
         self.sets = Default::default();
@@ -1149,6 +1162,8 @@ impl Recorder {
         let r = self.shared();
         self.end_queries(&open.list);
         let read = self.tracker.leave();
+        // (It wrote no texture.)
+        let quiet = read.is_empty();
         r.views.settle();
         if self.worked {
             if let Some(clock) = clock::running() {
@@ -1174,6 +1189,9 @@ impl Recorder {
                 return;
             }
             self.tally.lists += 1;
+            open.aside = self.builds && !self.draws && !self.compute_queue && quiet;
+            // (It ends behind its job, before the thread takes another.)
+            open.job = self.job.filter(|&job| crate::engine::order::recorded() == Some(job)).map(|(kind, _)| kind);
             crash::sent(&mut open);
             r.lists.send(open, self.token);
         } else {
@@ -1940,6 +1958,7 @@ impl Recorder {
 
     /// Binds the context's targets, in their layouts.
     pub(crate) unsafe fn bind_targets(&mut self, list: &ID3D12GraphicsCommandList7) -> Result<(), String> {
+        self.draws = true;
         let r = self.shared();
         let count = ctx!(self, at::TARGET_COUNT, u32).min(8);
         let mut views = [0usize; 9];

@@ -168,6 +168,9 @@ struct Pair {
 #[derive(Default)]
 struct Going {
     group: Vec<Option<ID3D12CommandList>>,
+    /// Which job of the engine's each of them is of, and which one may go beside others ([`Open::aside`]).
+    jobs: Vec<Option<usize>>,
+    aside: Option<usize>,
     ran: Vec<(usize, Vec<u64>)>,
     notes: Vec<(u64, u32)>,
     marks: Vec<Behind>,
@@ -193,6 +196,20 @@ struct Card {
     done: ID3D12Fence,
     going: Mutex<Going>,
     landing: Mutex<VecDeque<Landing>>,
+}
+
+/// A queue beside the one for graphics ([`Submission::along`]).
+struct Beside {
+    queue: ID3D12CommandQueue,
+    /// What it waits for, and what waits for it: each call has the next value.
+    before: ID3D12Fence,
+    behind: ID3D12Fence,
+    calls: AtomicU64,
+}
+
+/// Whether there is a queue beside: on a Mac, unless `LEONIDA_NATIVE_QUEUE_BESIDE=0`; on any other card only with `1`, for nobody has measured it there.
+fn has_one_beside(mac: bool, said: Option<&str>) -> bool {
+    if mac { !super::is_off(said) } else { said.is_some_and(|said| said.trim() == "1") }
 }
 
 /// Since the start.
@@ -240,6 +257,8 @@ pub(crate) struct Submission {
     /// Where work must not see memory that was made after it was sent.
     fresh: Option<fresh::Behind>,
     shows: OnceLock<Box<dyn Fn(&fresh::Behind) + Send + Sync>>,
+    /// See [`has_one_beside`].
+    beside: Option<Beside>,
     pub(crate) counts: Counts,
 }
 
@@ -262,9 +281,19 @@ impl Submission {
             card(unsafe { device.CreateCommandQueue(&desc) }.map_err(err("a queue for dispatches"))?, 1)
         };
         let cards = [card(graphics, 0)?, compute()?, compute()?, compute()?, compute()?];
+        let beside = || -> Result<Beside, String> {
+            // SAFETY: plain creations.
+            unsafe {
+                let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() });
+                let fence = || device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("a fence for the queue beside"));
+                Ok(Beside { queue: queue.map_err(err("a queue beside"))?, before: fence()?, behind: fence()?, calls: AtomicU64::new(0) })
+            }
+        };
+        let beside = has_one_beside(marked, std::env::var("LEONIDA_NATIVE_QUEUE_BESIDE").ok().as_deref()).then(beside).transpose()?;
         Ok(Submission {
             shows: OnceLock::new(),
-            fresh: marked.then(|| fresh::Behind::new(device, cards.iter().map(|c| &c.queue))).transpose()?,
+            fresh: marked.then(|| fresh::Behind::new(device, cards.iter().map(|c| &c.queue).chain(beside.as_ref().map(|b| &b.queue)))).transpose()?,
+            beside,
             cards,
             device: device.cast().map_err(err("a device that waits for several fences"))?,
             mapper,
@@ -312,6 +341,10 @@ impl Submission {
                             super::listing::ran(open.name, which);
                             super::generate::ran(open.name);
                             labels::went("run", which, open.name, 0);
+                            if open.aside {
+                                g.aside = Some(g.group.len());
+                            }
+                            g.jobs.push(open.job);
                             g.group.push(Some(list));
                             g.ran.push((open.number, open.marks));
                             self.counts.ran[which].fetch_add(1, Relaxed);
@@ -350,21 +383,64 @@ impl Submission {
         if which == 0 {
             super::lead::sent(g.signalled + 1);
         }
-        if let Some((behind, list)) = self.marks.as_ref().and_then(|m| m.behind(self.cards[which].kind)) {
-            g.group.push(Some(list));
-            g.marks.push(behind);
-        }
         if let (Some(behind), Some(shows)) = (&self.fresh, self.shows.get()) {
             shows(behind);
         }
         fresh::sending();
-        // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.
-        unsafe { queue.ExecuteCommandLists(&g.group) };
-        labels::went("called", which, began.elapsed().as_micros() as u64, g.group.len() as u64);
-        g.group.clear();
+        let along = self.along(which, g);
+        let mut group = std::mem::take(&mut g.group);
+        g.jobs.clear();
+        let sent = group.len();
+        let mut goes = |queue: &ID3D12CommandQueue, mut lists: Vec<Option<ID3D12CommandList>>| {
+            if lists.is_empty() {
+                return;
+            }
+            if let Some((behind, list)) = self.marks.as_ref().and_then(|m| m.behind(self.cards[which].kind)) {
+                lists.push(Some(list));
+                g.marks.push(behind);
+            }
+            // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.
+            unsafe { queue.ExecuteCommandLists(&lists) };
+        };
+        if let Some((b, [first, at, end])) = along {
+            let after = group.split_off(end);
+            let mut these = group.split_off(first);
+            let it = these.remove(at - first);
+            goes(queue, group);
+            let n = b.calls.fetch_add(1, Relaxed) + 1;
+            // SAFETY (all): queues and fences of ours. (If a signal or a wait fails the device is gone, and the next call says it.)
+            let _ = unsafe { queue.Signal(&b.before, n).and_then(|()| b.queue.Wait(&b.before, n)) };
+            let _ = self.mapper.before(&b.queue);
+            goes(&b.queue, vec![it]);
+            let _ = unsafe { b.queue.Signal(&b.behind, n) };
+            goes(queue, these);
+            let _ = unsafe { queue.Wait(&b.behind, n) };
+            group = after;
+        }
+        goes(queue, group);
+        labels::went("called", which, began.elapsed().as_micros() as u64, sent as u64);
         self.counts.calls[which].fetch_add(1, Relaxed);
         self.counts.microseconds.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         slow::spent(On::Lists, began.elapsed());
+    }
+
+    /// Which list of what goes out runs on the queue beside, and while which: the first of those, its own place, and behind the last of them.
+    ///
+    /// The engine has one job a frame that builds the structures for rays and works out what goes with them: some 3 ms on an M4 Max, in which nothing is drawn. With its async
+    /// compute it gives them to a queue for dispatches while the g-buffer is drawn. That is off with more recording threads than its own five (`engine/threads.rs`), and then
+    /// they stand among the g-buffer's lists. A Mac's card draws and computes at once if they come by two queues.
+    ///
+    /// Nothing says which list reads what another writes. In what was written down of frames by day, at night and in the rain ([`super::listing`]) it had nothing to do with those of
+    /// `ALONG`; the g-buffer's hair writes what it reads (the skinned corners), and the lighting reads what it writes. So everything else waits, as it does for everything else.
+    fn along(&self, which: usize, g: &mut Going) -> Option<(&Beside, [usize; 3])> {
+        /// The g-buffer's jobs that only draw, by their kinds: from the depth before it to the grass and the decals.
+        const ALONG: [usize; 12] = [65, 66, 67, 68, 69, 70, 71, 73, 74, 75, 76, 77];
+        let at = g.aside.take().filter(|_| which == 0)?;
+        let beside = self.beside.as_ref()?;
+        let only_draws = |job: &Option<usize>| job.is_some_and(|job| ALONG.contains(&job));
+        let first = at - g.jobs[..at].iter().rev().take_while(|job| only_draws(job)).count();
+        let end = at + 1 + g.jobs[at + 1..].iter().take_while(|job| only_draws(job)).count();
+        (end - first > 1).then_some((beside, [first, at, end]))
     }
 
     /// The engine wants `word` to say `value` when its queue has come so far: the end of a batch.
@@ -605,7 +681,7 @@ impl Submission {
                 (pair.noted, list) = (true, stands.clone());
             }
         }
-        Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new() }
+        Open { list, number, name: 0, marks: Vec::new(), crumbs: Vec::new(), aside: false, job: None }
     }
 
     /// A list of ours that will not run.
@@ -630,7 +706,7 @@ impl Submission {
         let all = |v: &[AtomicU64]| v.iter().map(|v| n(v).to_string()).collect::<Vec<_>>().join("+");
         let (open, oldest) = lock(&self.pairs).iter().filter(|p| p.begun).fold((0, Duration::ZERO), |(n, o), p| (n + 1, o.max(p.since.elapsed())));
         format!(
-            "lists: {} run in {} calls ({} given up by the card), on the graphics queue and the four compute queues; {:.1} ms in those calls; {} signals; {} lists made, {} begun anew only \
+            "lists: {} run in {} calls ({} given up by the card), on the graphics queue and the four compute queues; {} calls had one beside; {:.1} ms in those calls; {} signals; {} lists made, {} begun anew only \
              when wanted, {:.1} ms; the card was \
              through with one {} ms after its beginning at the latest since the last line, {open} are begun now, the oldest {} ms ago; {} \
              never ran because the engine's list began anew, {} had none to run in, {} of the wrong kind, {} did not close; {}; the engine's threads waited for a queue {} times \
@@ -638,6 +714,7 @@ impl Submission {
             all(&c.ran),
             all(&c.calls),
             n(&c.given_up),
+            self.beside.as_ref().map_or(0, |b| n(&b.calls)),
             n(&c.microseconds) as f64 / 1000.0,
             n(&c.signals),
             lock(&self.pairs).len(),

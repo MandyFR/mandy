@@ -700,6 +700,9 @@ No command sees a layout between two changes that wait for it. So what changed a
 layout to the last, in as few parts as neighbouring levels and slices allow, in one call (`Tracker::settle`). A part that went to and fro still has everything
 before it waited for, and depth textures that hand texels to another one stay as they were said. `LEONIDA_NATIVE_BARRIERS_SETTLE=0`: step by step, a call each.
 
+Tried on a Mac and left as it was: at `COMMON` naming who reads and copies, not "anything". Eight passes of depth alone, one behind the other, took 1.27 ms and not 1.85. The game got
+slower: 31.6 to 30.1 frames a second by day, 28.2 to 25.2 at night (two runs each). One barrier for everything and none for a texture, or "anything" on both sides, were slower as well.
+
 ## The recorder
 
 `recorder.rs`: one for each context of the engine. It opens a list at the first command, compares the context with what the list has, and sets
@@ -1059,6 +1062,12 @@ wait goes to the card in one call (110 calls a frame before, about 5 now).
   pool. Two noted on one page are one too many when many threads record, so `tokens.rs` gives the older one back. Ours are only there to be asked for: the
   allocators of our lists are the recorders'.
 
+* **A queue beside, on a Mac.** One job a frame builds the structures for rays and works out what goes with them, and draws nothing. The engine's own async compute runs it while the
+  g-buffer is drawn; that is off with more recording threads than five, and then its list stands among the g-buffer's. `Submission::along` takes it out again: it goes by a second queue
+  of the card's, behind all that stood before the g-buffer's lists, and all behind them waits for it. Which lists it may run beside goes by the engine's jobs that only draw (`ALONG`).
+  An M4 Max at night: 28.5 frames a second without, 29.9 with (two and five runs). `LEONIDA_NATIVE_QUEUE_BESIDE=0`: everything by one queue, as it was. Other cards have it with
+  `1`: nobody has measured it there.
+
 What this brought: the frames of a still camera follow each other within 0.1 ms (2.3 to 2.8 ms before), and computing beside the graphics works
 (50 frames a second at the beach against 47 without, with five recording threads instead of eight).
 
@@ -1358,6 +1367,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LEONIDA_NATIVE_RENDER_VIEWS_APART=0` | a view of a buffer made for one draw is written into both heaps at once; without this into the one runs are copied from only when it is copied (the line "recorded" counts both) |
 | `LEONIDA_NATIVE_RENDER_LIST_COUNTED=1` | every call counts a reference to the list it records into, as before |
 | `LEONIDA_NATIVE_RENDER_DRAWN_BESIDE=0` | the thread that draws with a new pipeline writes it into `drawn.bin` itself, as before; without this a thread of its own does |
+| `LEONIDA_NATIVE_QUEUE_BESIDE` | `0`, `1`: the list that builds the structures for rays goes by a queue of its own while the g-buffer is drawn; by itself `1` on a Mac, `0` on every other card (`submit.rs`) |
 | `LEONIDA_NATIVE_JOB_ORDER=0` | the recording threads take the frame's jobs in the engine's order, not the longest first (`engine/order.rs`); the lists are handed over in the engine's order either way |
 | `LEONIDA_NATIVE_JOB_RULES=0` | when a job can go ahead of its turn is learnt from the frames before, as it was, not read from what it waits for; it goes without looking at the pages left for commands, at the structures for rays built before it and at the distance; and the longest of all has no place of its own (`engine/order.rs`) |
 | `LEONIDA_NATIVE_PHASES_WAKE_LATE=0` | the engine's recording threads are woken with the first job of a frame, as it has it, not once all are queued (the usual engine's `wakes.rs`; with the engine's own five threads they always are) |

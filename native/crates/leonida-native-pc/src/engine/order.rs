@@ -89,6 +89,14 @@ thread_local! {
     static TOOK: Cell<Option<Took>> = const { Cell::new(None) };
     /// What this thread records has built structures for rays.
     static BUILDS: Cell<bool> = const { Cell::new(false) };
+    /// The last job it began ([`recorded`]).
+    static RECORDS: Cell<Option<(usize, u32)>> = const { Cell::new(None) };
+}
+
+/// The job the calling thread records or was the last to: its kind (`names` of the build's render phases), and how many the thread had begun with it. None before the
+/// first, and never on a thread that takes none.
+pub(crate) fn recorded() -> Option<(usize, u32)> {
+    RECORDS.get()
 }
 
 /// The calling thread records the building of structures for rays.
@@ -514,6 +522,7 @@ impl State {
         let own = if self.on && kind.takes.load(Relaxed) >= LONG { raise() } else { None };
         let noted = crate::render::noted::job(took.kind);
         BUILDS.set(false);
+        RECORDS.set(Some((took.kind, RECORDS.get().map_or(1, |(_, n)| n.wrapping_add(1)))));
         let answer = super::phases::records(f);
         if let Some(own) = own {
             // SAFETY: the calling thread's own.
@@ -584,7 +593,7 @@ pub(crate) fn line() -> Option<String> {
 }
 
 /// What a kind of job is called.
-pub(super) fn name(kind: usize) -> String {
+pub(crate) fn name(kind: usize) -> String {
     STATE.get().map_or_else(|| format!("job {kind}"), |s| s.name(kind))
 }
 
