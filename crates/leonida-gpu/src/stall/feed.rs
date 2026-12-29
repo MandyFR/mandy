@@ -13,8 +13,6 @@
 //! From another port: `docs/credits.md`.
 
 use std::sync::Mutex;
-#[cfg(test)]
-use std::sync::atomic::Ordering::Release;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
@@ -136,8 +134,8 @@ mod tests {
             while !ENDS.load(Relaxed) {
                 // (The time of a call as long after the start as one of a real game; before and behind it the slot has nothing and nought.)
                 let s = super::super::slot().unwrap();
-                s.since.store(5_000_000, Release);
-                s.what.store(Doing::DriverCall as u32, Release);
+                s.set(Doing::DriverCall as u32, 0, 5_000_000);
+                (0..100).for_each(|_| std::hint::spin_loop());
                 super::super::put_back(Some((Doing::Nothing as u32, 0, 0)));
             }
         });

@@ -108,6 +108,8 @@ struct Slot {
     arg: AtomicU64,
     /// Milliseconds since the process's clock began, as [`COARSE`] had it.
     since: AtomicU64,
+    /// How many times the three were written, twice each ([`Slot::set`]).
+    written: AtomicU32,
     /// Notes made ([`doing`]) and locks taken ([`took`]) by the thread
     /// (diagnostics; only the thread itself counts, with a plain store).
     #[cfg(feature = "diagnostics")]
@@ -121,6 +123,7 @@ impl Slot {
             what: AtomicU32::new(0),
             arg: AtomicU64::new(0),
             since: AtomicU64::new(0),
+            written: AtomicU32::new(0),
             #[cfg(feature = "diagnostics")]
             counts: [const { AtomicU64::new(0) }; 2],
         }
@@ -151,13 +154,25 @@ thread_local! {
 }
 
 impl Slot {
-    /// What the thread does and since when, of one note: the thread writes the two one after the other, and another thread that looks in between
-    /// has the call that just ended with the time of what stood there before it. With the time of a slot nobody noted in yet, that is a call that
-    /// has stood since the process began. `None`: noted anew just now, so nothing stands.
+    /// What the thread does and since when, of one note. `None`: the thread notes anew right now, so nothing stands. (By the count of what was
+    /// written: a whole call can begin and end between two looks, and leave the time that stood there before it. It then had the time of a slot
+    /// nobody noted in yet, a call that has stood since the process began.)
     fn note(&self) -> Option<(u32, u64)> {
-        let since = self.since.load(Acquire);
-        let what = self.what.load(Acquire);
-        (self.since.load(Relaxed) == since).then_some((what, since))
+        let written = self.written.load(Acquire);
+        let note = (self.what.load(Relaxed), self.since.load(Relaxed));
+        std::sync::atomic::fence(Acquire);
+        (written % 2 == 0 && self.written.load(Relaxed) == written).then_some(note)
+    }
+
+    /// Notes all three, by the slot's own thread alone: the count is odd while it does.
+    fn set(&self, what: u32, arg: u64, since: u64) {
+        let written = self.written.load(Relaxed);
+        self.written.store(written.wrapping_add(1), Relaxed);
+        std::sync::atomic::fence(Release);
+        self.since.store(since, Relaxed);
+        self.arg.store(arg, Relaxed);
+        self.what.store(what, Release);
+        self.written.store(written.wrapping_add(2), Release);
     }
 }
 
@@ -230,9 +245,7 @@ impl Drop for Noted {
 /// This thread's slot has again what it had `before`.
 fn put_back(before: Option<(u32, u64, u64)>) {
     if let (Some((what, arg, since)), Some(s)) = (before, slot()) {
-        s.what.store(what, Relaxed);
-        s.arg.store(arg, Relaxed);
-        s.since.store(since, Release);
+        s.set(what, arg, since);
     }
 }
 
@@ -253,9 +266,7 @@ impl Drop for InDriver {
 pub(crate) fn in_driver() -> InDriver {
     let Some(s) = slot() else { return InDriver(None) };
     let before = (s.what.load(Relaxed), s.arg.load(Relaxed), s.since.load(Relaxed));
-    s.arg.store(0, Relaxed);
-    s.since.store(coarse(), Relaxed);
-    s.what.store(Doing::DriverCall as u32, Release);
+    s.set(Doing::DriverCall as u32, 0, coarse());
     InDriver(Some(before))
 }
 
@@ -271,9 +282,7 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     #[cfg(feature = "diagnostics")]
     s.counts[0].store(s.counts[0].load(Relaxed) + 1, Relaxed);
     let before = (s.what.load(Relaxed), s.arg.load(Relaxed), s.since.load(Relaxed));
-    s.arg.store(arg, Relaxed);
-    s.since.store(coarse(), Relaxed);
-    s.what.store(what as u32, Release);
+    s.set(what as u32, arg, coarse());
     Noted { before: Some(before), zone, work }
 }
 
