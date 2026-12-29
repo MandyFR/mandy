@@ -37,30 +37,41 @@ uint packed(float3 c) {
     return m.r | (m.g << 9) | (m.b << 18) | ((bias << 4) + 0x10000000u);
 }
 
+// Whether two things are about as far away. (One whose distance is no number is like nothing, not like the sky either. That is asked by its bits: a
+// compiler may suppose that there is no such number.)
+bool alike(float there, float depth) {
+    if (max(asuint(there) & 0x7fffffffu, asuint(depth) & 0x7fffffffu) > 0x7f800000u) return false;
+    return abs(there - depth) < max(depth * FURTHER, LEAST) || (there > SKY && depth > SKY);
+}
+
 // What is at a point, held to those around it if that is asked for. (Those that are far before or behind it say nothing of it: a dot on a wall would
 // stay as bright as the fog behind, and something small before the fog would get that.)
 void at(int2 p, int2 last, out float3 lit, out float3 through) {
     lit = unpacked(light[p]);
     through = clear[p].rgb;
     if (around == 0) return;
-    float depth = depths[p], reach = max(depth * FURTHER, LEAST);
-    float3 least = 65504.0, most = 0.0, thinnest = 1.0, clearest = 0.0;
+    float depth = depths[p];
+    float3 least = 65504.0, most = 0.0, thinnest = 1.0, clearest = 0.0, brightest = -1.0;
     for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {
             int2 q = p + int2(x, y) * around;
             // (Not the nearest at the edge instead: that may be the dot itself.)
             if ((x == 0 && y == 0) || any(q < 0) || any(q > last)) continue;
-            float there = depths[q];
-            if (!(abs(there - depth) < reach || min(there, depth) > SKY)) continue;
-            float3 l = unpacked(light[q]), c = clear[q].rgb;
+            float3 l = unpacked(light[q]);
+            brightest = max(brightest, l);
+            if (!alike(depths[q], depth)) continue;
+            float3 c = clear[q].rgb;
             least = min(least, l);
             most = max(most, l);
             thinnest = min(thinnest, c);
             clearest = max(clearest, c);
         }
     }
-    // (None of them is: it stays what it is.)
-    if (any(least > most)) return;
+    // None of them is, as with something small: it is only no brighter than the brightest around it, whatever that is.
+    if (any(least > most)) {
+        if (brightest.r >= 0.0) lit = min(lit, brightest);
+        return;
+    }
     lit = clamp(lit, least, most);
     through = clamp(through, thinnest, clearest);
 }
@@ -71,7 +82,7 @@ void main(uint2 id : SV_DispatchThreadID) {
     light.GetDimensions(size.x, size.y);
     if (any(id >= size)) return;
     int2 q = int2(id), last = int2(size) - 1;
-    float depth = depths[q], reach = max(depth * FURTHER, LEAST);
+    float depth = depths[q];
     float4 own = clear[q];
     if (all(along == 0)) {
         float3 l, c;
@@ -84,9 +95,7 @@ void main(uint2 id : SV_DispatchThreadID) {
     float total = 0.0;
     [unroll] for (int i = -2; i <= 2; ++i) {
         int2 p = clamp(q + along * i, int2(0, 0), last);
-        float there = depths[p];
-        // (One that is no number is near nothing.)
-        if (i != 0 && !(abs(there - depth) < reach || min(there, depth) > SKY)) continue;
+        if (i != 0 && !alike(depths[p], depth)) continue;
         float3 l, c;
         at(p, last, l, c);
         lit += SHARES[i + 2] * l;

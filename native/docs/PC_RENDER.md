@@ -1091,8 +1091,9 @@ at once.
   behind `d9978c76c746d809` (the tiles where something hides part of the fog). For tiles all textures are one entry further in the table.
   On an RX 9000 one point of each block of 8 by 4 that the engine traces comes out too bright and blue, a grid of dots; why is not known. There, asked for
   or not, a point is held between the least and the most of those of the eight three points around it that are about as far away as it is (a tenth of the
-  distance, as above); where none is, it stays. Without the depth a dot beside the edge of a wall stayed as bright as the fog behind it, and something small
-  before the fog got that fog. A lamp's light less than about four points wide goes with the dots (`LEONIDA_NATIVE_RENDER_FOG_DOTS`).
+  distance, as above). Where none is, as on a leaf or a wire, its light is only no brighter than the brightest of the eight: a dot there that is wrong in
+  another way stays. Without the depth a dot beside the edge of a wall stayed as bright as the fog behind it, and something small before the fog got that fog.
+  A lamp's light less than about four points wide goes with the dots (`LEONIDA_NATIVE_RENDER_FOG_DOTS`).
 * **What water mirrors** (`smooth/water.rs`, `water_gather.hlsl`). The engine sends one ray for each four points of water and blends the frames before over
   them (`9a33a94e28209a2f`). Ours takes for each point the rays around it that fit the slope of its own wave, and its own light of the frames before from
   where that wave was, held to what the rays around it say. The camera of the frame before stands in the engine's constants (at 0x1a0). Two pictures of 8

@@ -221,6 +221,76 @@ fn something_small_before_thick_fog_stays_as_it_is() {
     assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
 }
 
+/// A dot on something so small that nothing as far away lies three points beside it: its light goes down to the brightest around it, and what is seen
+/// through it stays. (A dot there that is no brighter than that, or wrong in the clearness alone, is not known from the thing itself: it stays.)
+#[test]
+fn a_dot_on_something_small_is_no_brighter_than_all_around_it() {
+    let _one = held(&ONE);
+    let Some(gpu) = Gpu::get() else { return };
+    let all = Textures::new(&gpu.device).unwrap();
+    // (Three by three points, and two by two of them the dot.)
+    let leaf = |x: u32, y: u32| (35..38).contains(&x) && (8..11).contains(&y);
+    let dot = |x: u32, y: u32| (36..38).contains(&x) && (8..10).contains(&y);
+    let of = |light: [f32; 3], through: u32| move |x: u32, y: u32| if dot(x, y) { (light, through, 5.0) } else if leaf(x, y) { WALL } else { FOG };
+    let [bright, after] = without_lone_dots(&gpu, &all, &of([1.5, 2.0, 5.4], 700));
+    let [held_down, _] = without_lone_dots(&gpu, &all, &of(FOG.0, 700));
+    assert!(bright != held_down && after == held_down);
+    // Too bright in blue alone: the other two stay what they are. (A sixteenth: the three have one exponent, and this one is exact beside either blue.)
+    let [_, after] = without_lone_dots(&gpu, &all, &of([0.0625, 0.0625, 5.4], 1000));
+    let [held_down, _] = without_lone_dots(&gpu, &all, &of([0.0625, 0.0625, FOG.0[2]], 1000));
+    assert!(after == held_down);
+    for (light, through) in [([0.0, 0.0, 0.06], 1000), (WALL.0, 100), (WALL.0, 1023)] {
+        let [before, after] = without_lone_dots(&gpu, &all, &of(light, through));
+        assert!(before == after, "{light:?} {through}");
+    }
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
+/// A distance that is no number is like none, not like the sky either: such a point is not held to the sky around it, and a dot in the sky not to it.
+#[test]
+fn a_distance_that_is_no_number_is_like_no_other() {
+    let _one = held(&ONE);
+    let Some(gpu) = Gpu::get() else { return };
+    let all = Textures::new(&gpu.device).unwrap();
+    let sky: Fogged = (FOG.0, FOG.1, 2e4);
+    for odd in [f32::NAN, -f32::NAN, f32::from_bits(0x7f80_0001)] {
+        // One that is darker and clearer than the sky.
+        let [before, after] = without_lone_dots(&gpu, &all, &|x, y| if (x, y) == (40, 20) { (WALL.0, WALL.1, odd) } else { sky });
+        assert!(before == after, "{:#x}: held to the sky", odd.to_bits());
+        // A dot in the sky three points beside one as bright.
+        let two = |second: Fogged| move |x: u32, y: u32| if (x, y) == (40, 20) { ([4.0, 6.0, 8.0], 100, odd) } else if (x, y) == (43, 20) { second } else { sky };
+        let [_, after] = without_lone_dots(&gpu, &all, &two(([4.0, 6.0, 8.0], 100, 2e4)));
+        let [clean, _] = without_lone_dots(&gpu, &all, &two(sky));
+        assert!((after[0][20][43], after[1][20][43]) == (clean[0][20][43], clean[1][20][43]), "{:#x}: a dot is held to it", odd.to_bits());
+    }
+    // The sky is like itself, also where it is endlessly far away.
+    for far in [2e4, f32::INFINITY] {
+        let [clean, _] = without_lone_dots(&gpu, &all, &|_, _| (FOG.0, FOG.1, far));
+        let [_, after] = without_lone_dots(&gpu, &all, &dotted(2, 1, |_, _| (FOG.0, FOG.1, far)));
+        assert!(after == clean, "{far}");
+    }
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
+/// Nor is it for the pattern of the frames: beside the sky such a point keeps its light, and the sky does not get any of it.
+#[test]
+fn a_distance_that_is_no_number_is_not_evened_out_with_the_sky() {
+    let _one = held(&ONE);
+    let Some(gpu) = Gpu::get() else { return };
+    let all = Textures::new(&gpu.device).unwrap();
+    let [lit, clear, depth] = [(0xb00, 42), (0xc00, 24), (0xd00, 41)].map(|(o, f)| made(&all, o, [96, 48], f));
+    for (odd, stays) in [(f32::NAN, true), (f32::from_bits(0x7f80_0001), true), (3e4, false)] {
+        let here = |x: u32, y: u32| (x, y) == (40, 20);
+        fill(&gpu, &lit, |x, y| light(if here(x, y) { 4.0 } else { 1.0 }));
+        fill(&gpu, &clear, |x, y| if here(x, y) { 100 } else { 800 });
+        fill(&gpu, &depth, |x, y| if here(x, y) { odd } else { 2e4 }.to_bits());
+        let before = [&lit, &clear].map(|t| texels(&gpu, t));
+        gpu.run(|list| fog::record(&gpu.device, list, &lit, &clear, &depth, EVEN).unwrap());
+        assert_eq!(before == [&lit, &clear].map(|t| texels(&gpu, t)), stays, "{:#x}", odd.to_bits());
+    }
+    assert!(gpu.complaints().is_empty(), "{:?}", gpu.complaints());
+}
+
 // ---- Double glass --------------------------------------------------------------------------------------------------------------------------
 
 /// The layer of glass after two frames of a piece of it (the first only finds what there is), and whether there was double glass.
