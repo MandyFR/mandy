@@ -8,6 +8,8 @@
 //!
 //! Both are written at their ends only, a blob before its entry. So what a run leaves that is killed is whole up to some entry, and what
 //! stands behind that one is cut off when the files are opened next. Of two entries with a name the later counts.
+//!
+//! What no version asks for any more goes once a preparation is whole ([`Compiled::keep_only`], [`super::unused`]).
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::hash::Hasher;
@@ -58,7 +60,12 @@ pub(crate) struct Compiled {
     to_write: Option<SyncSender<(Name, Vec<u8>)>>,
     writer: Option<JoinHandle<()>>,
     counts: Arc<Counts>,
+    /// The names somebody asked for or wrote, where that is written down ([`Compiled::asked`]).
+    asked: Option<Asked>,
 }
+
+/// Names, shared with whoever wants to know them later.
+pub(super) type Asked = Arc<Mutex<HashSet<Name>>>;
 
 #[derive(Default)]
 struct Counts {
@@ -228,11 +235,71 @@ impl Compiled {
             };
             std::thread::Builder::new().name("pipelines kept".into()).spawn(write).map_err(|e| format!("a thread for pipelines: {e}"))?
         };
-        Ok(Compiled { code, known, coming, to_write: Some(to_write), writer: Some(writer), counts })
+        Ok(Compiled { code, known, coming, to_write: Some(to_write), writer: Some(writer), counts, asked: None })
+    }
+
+    /// From here on it is written down what is asked for: for a process that asks for everything there is.
+    pub(super) fn asked(&mut self) -> Asked {
+        self.asked.get_or_insert_default().clone()
+    }
+
+    fn ask(&self, name: Name) {
+        if let Some(asked) = &self.asked {
+            lock(asked).insert(name);
+        }
+    }
+
+    /// Everything but these names goes, and the rest moves together: in place, for a full drive has no room for a second file. How many went, and
+    /// how many bytes the file is shorter. Less than `least` bytes to gain: nothing is touched.
+    ///
+    /// Whenever it is broken off the files are whole but for one blob: what goes loses its entry first. Then each blob moves down, and a new entry
+    /// behind the others says where it is now. One that moves by less than its own length writes over itself: broken off there its sum is wrong, and it
+    /// is made anew.
+    pub(super) fn keep_only(mut self, folder: &Path, stays: &dyn Fn(Name) -> bool, least: u64) -> Result<(usize, u64), String> {
+        drop(self.to_write.take());
+        if let Some(w) = self.writer.take() {
+            // (Behind this nobody has the list open.)
+            let _ = w.join();
+        }
+        let of = |e: std::io::Error| format!("the kept pipelines in {}: {e}", folder.display());
+        let before = self.code.metadata().map_err(of)?.len();
+        let all = std::mem::take(&mut *lock(&self.known));
+        let count = all.len();
+        let mut left: Vec<(Name, Place)> = all.into_iter().filter(|(name, _)| stays(*name)).collect();
+        left.sort_unstable_by_key(|(_, p)| p.at);
+        let long = HEAD as u64 + left.iter().map(|(_, p)| p.len).sum::<u64>();
+        if before.saturating_sub(long) < least {
+            return Ok((0, 0));
+        }
+        let mut head = [0; HEAD];
+        read_all(&self.code, &mut head, 0).map_err(of)?;
+        let list = |left: &[(Name, Place)]| {
+            let bytes: Vec<u8> = head.iter().copied().chain(left.iter().flat_map(|&(name, p)| entry(name, p))).collect();
+            super::ahead::replace(&folder.join(LIST), &bytes)
+        };
+        list(&left).map_err(of)?;
+        let moved = OpenOptions::new().write(true).share_mode(SHARE_READ).open(folder.join(LIST)).map_err(of)?;
+        let mut end = moved.metadata().map_err(of)?.len();
+        let (mut to, mut blob) = (HEAD as u64, Vec::new());
+        for (name, place) in &mut left {
+            if place.at > to {
+                blob.resize(place.len as usize, 0);
+                read_all(&self.code, &mut blob, place.at).map_err(of)?;
+                write_all(&self.code, &blob, to).map_err(of)?;
+                place.at = to;
+                write_all(&moved, &entry(*name, *place), end).map_err(of)?;
+                end += ENTRY as u64;
+            }
+            to = place.at + place.len;
+        }
+        drop(moved);
+        list(&left).and_then(|()| self.code.set_len(to)).map_err(of)?;
+        Ok((count - left.len(), before - to))
     }
 
     /// Something is kept under a name, or will be soon.
     pub(crate) fn has(&self, name: Name) -> bool {
+        self.ask(name);
         lock(&self.coming).contains(&name) || lock(&self.known).contains_key(&name)
     }
 
@@ -259,6 +326,7 @@ impl Compiled {
             self.counts.not_written.fetch_add(1, Relaxed);
             return;
         }
+        self.ask(name);
         lock(&self.coming).insert(name);
         if self.to_write.as_ref().is_none_or(|w| w.send((name, blob)).is_err()) {
             lock(&self.coming).remove(&name);
@@ -367,6 +435,62 @@ pub(super) mod tests {
         // Another driver: nothing of it is of use.
         assert_eq!(open(2).len(), 0);
         assert_eq!((size(CODE), size(LIST)), (HEAD as u64, HEAD as u64));
+        let _ = std::fs::remove_dir_all(&at);
+    }
+
+    #[test]
+    fn what_nobody_asks_for_goes_and_the_rest_moves_together() {
+        let at = folder("compiled-less");
+        let open = || Compiled::open(&at, [7; HEAD]).expect("the files");
+        let size = |name: &str| std::fs::metadata(at.join(name)).unwrap().len();
+        // (Of many lengths: some move by less than they are long, some by more. Every tenth is written twice.)
+        let long = |n: u8| 100 + usize::from(n) * 37 % 900;
+        let fill = || {
+            let _ = std::fs::remove_dir_all(&at);
+            let mut kept = open();
+            let asked = kept.asked();
+            (1..=200u8).for_each(|n| kept.put(n.into(), blob(n ^ 1, long(n))));
+            (1..=20u8).for_each(|n| kept.put((n * 10).into(), blob(n * 10, long(n * 10))));
+            assert!(!kept.has(250) && lock(&asked).len() == 201);
+            drop(kept);
+        };
+        let blob_of = |n: u8| blob(if n % 10 == 0 { n } else { n ^ 1 }, long(n));
+        let stays = |name: Name| name % 3 != 0;
+        fill();
+        let (code, list) = (size(CODE), size(LIST));
+        // Not worth it: nothing is touched.
+        assert_eq!(open().keep_only(&at, &stays, 1 << 20), Ok((0, 0)));
+        assert_eq!((size(CODE), size(LIST), open().len()), (code, list, 200));
+        let whole: usize = (1..=200u8).filter(|n| stays((*n).into())).map(long).sum();
+        let (went, less) = open().keep_only(&at, &stays, 1).unwrap();
+        assert_eq!((went, less, size(CODE), size(LIST)), (66, code - (HEAD + whole) as u64, (HEAD + whole) as u64, (HEAD + 134 * ENTRY) as u64));
+        let kept = open();
+        for n in 1..=200u8 {
+            assert_eq!(kept.get(n.into()), stays(n.into()).then(|| blob_of(n)), "blob {n}");
+        }
+        // It goes on behind them.
+        kept.put(3, blob(3, 5000));
+        drop(kept);
+        let kept = open();
+        assert_eq!((kept.len(), kept.get(3), kept.get(200)), (135, Some(blob(3, 5000)), Some(blob_of(200))));
+        drop(kept);
+        assert_eq!(open().keep_only(&at, &stays, 1), Ok((1, 5000)));
+
+        // Broken off anywhere: what the last entries say of blobs that did not get there, or were written over, is seen by their sums.
+        fill();
+        let whole_list = std::fs::read(at.join(LIST)).unwrap();
+        let was = std::fs::read(at.join(CODE)).unwrap();
+        open().keep_only(&at, &stays, 1).unwrap();
+        let mut mixed = std::fs::read(at.join(CODE)).unwrap();
+        // (Half of it moved already, and the list is still the one from before.)
+        mixed.truncate(mixed.len() / 2);
+        mixed.extend(&was[mixed.len()..]);
+        std::fs::write(at.join(CODE), &mixed).unwrap();
+        std::fs::write(at.join(LIST), &whole_list).unwrap();
+        let kept = open();
+        let right = (1..=200u8).filter(|&n| kept.get(n.into()).is_some_and(|b| { assert_eq!(b, blob_of(n), "blob {n}"); true })).count();
+        assert!(kept.len() == 200 && right > 50 && right < 200, "{right}");
+        drop(kept);
         let _ = std::fs::remove_dir_all(&at);
     }
 

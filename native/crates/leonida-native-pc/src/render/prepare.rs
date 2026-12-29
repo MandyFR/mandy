@@ -44,7 +44,7 @@ use super::finished::{self, Finished, Mark};
 use super::pack::Pack;
 use super::pipelines::{Missing, Pipelines, QUAD_MASK_SHADER};
 use super::start::{Places, broken as known_broken, folder, kept, known};
-use super::{card, created, driver, renewed, trial, usual};
+use super::{card, created, driver, renewed, trial, unused, usual};
 use crate::panels::waiting::{self, Wish};
 use crate::system::{gone, log_beside, roomy};
 
@@ -828,7 +828,8 @@ pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String>
     };
     tracing::info!("PC renderer: {threads} threads compile");
     let (compiled, _, drawn) = kept(device, graphics, folder(places).as_deref());
-    let compiled = compiled.ok_or("PC renderer: pipelines cannot be kept")?;
+    let mut compiled = compiled.ok_or("PC renderer: pipelines cannot be kept")?;
+    let asked = unused::go().then(|| compiled.asked());
     let finished = finished(device, folder(places).as_deref());
     // (Without it nobody knows which of those that are kept AMD's driver has finished: then it is not said that all are.)
     let known_finished = finished.is_some() || card::radeon().is_none();
@@ -840,7 +841,22 @@ pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String>
     if let Some(over) = trial::asked(&pipelines, &drawn, &known(places), threads) {
         return over;
     }
-    work(pipelines, &pack, &known(places), drawn, threads, ByGame::handed(), known_finished)
+    let whole = work(pipelines, &pack, &known(places), drawn, threads, ByGame::handed(), known_finished)?;
+    if let Some((asked, folder)) = asked.filter(|_| whole).zip(folder(places)) {
+        let asked = std::mem::take(&mut *lock(&asked));
+        // (Whatever comes of it, everything is compiled.)
+        match compiled::card(device).and_then(|head| unused::gone(&folder, head, made_for(&head, places), asked)) {
+            Ok(Some(said)) => tracing::info!("PC renderer: {said}"),
+            Ok(None) => {}
+            Err(why) => tracing::warn!(why, "PC renderer: what no version asks for any more stays"),
+        }
+    }
+    Ok(())
+}
+
+/// A name for what a preparation is of: this program's own, and its files. (Not for where the program is, as [`Ready`] has it.)
+fn made_for(head: &[u8], places: &Places) -> Name {
+    Ready::new(Path::new(""), Path::new(""), &goes_by(head), &depends(places)).of
 }
 
 /// What Windows has finished of what is kept in `folder`, for this program.
@@ -856,7 +872,8 @@ fn finished(device: &ID3D12Device, folder: Option<&Path>) -> Option<Finished> {
     opened.inspect_err(|why| tracing::warn!(why, "PC renderer: what is finished cannot be written down")).ok()
 }
 
-fn work(pipelines: Pipelines, pack: &Pack, lists: &[PathBuf], drawn: Vec<Wanted>, threads: usize, game: Option<ByGame>, known_finished: bool) -> Result<(), String> {
+/// Whether everything there is to make is there now.
+fn work(pipelines: Pipelines, pack: &Pack, lists: &[PathBuf], drawn: Vec<Wanted>, threads: usize, game: Option<ByGame>, known_finished: bool) -> Result<bool, String> {
     let hand = game.as_ref().map(|g| &g.sheet.hand);
     let (suspects, found) = game.as_ref().map(|g| after_a_crash(&pipelines, &g.sheet)).unwrap_or_default();
     let (said, whole) = all(&pipelines, pack, lists, drawn, threads, hand, (&suspects, &found), &|far| game.as_ref().is_none_or(|g| g.goes_on(far)))?;
@@ -871,7 +888,7 @@ fn work(pipelines: Pipelines, pack: &Pack, lists: &[PathBuf], drawn: Vec<Wanted>
     tracing::info!("PC renderer: the driver and Windows have something of it in: {}", files.join("; "));
     let end = if whole { "every pipeline is compiled and there is nothing else to do" } else { "not every pipeline is compiled" };
     tracing::info!("PC renderer: {end}: {said}");
-    Ok(())
+    Ok(whole)
 }
 
 /// What the process before this one left when it crashed: the pipeline it crashed on alone goes on the list, those it had in hand are to be made alone.
