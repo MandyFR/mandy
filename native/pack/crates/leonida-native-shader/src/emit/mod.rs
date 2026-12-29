@@ -445,7 +445,8 @@ pub fn ray_sound() -> bool {
 /// them. In [`crate::SWITCHES`].
 pub fn exact_replacements() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    lower::host_amd() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS").ok().as_deref()))
+    // (On a Mac Apple's compiler reads them: see [`a_radeons_driver`].)
+    lower::host_amd() && !host_mac() && *ON.get_or_init(|| on_by_default(std::env::var("LEONIDA_NATIVE_SHADER_EXACT_REPLACEMENTS").ok().as_deref()))
 }
 
 /// `LEONIDA_NATIVE_SHADER_CABLES` (on; `0` off, [`on_by_default`]): a power cable keeps all of its pixels (`by_hash::CABLES`).

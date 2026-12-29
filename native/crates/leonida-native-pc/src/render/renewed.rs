@@ -170,10 +170,15 @@ type Program = (u64, &'static [&'static [u8]]);
 
 /// Those of the lamps' shadows for this card, or none.
 fn lamps_now() -> &'static [Program] {
-    match (plain_lamps(), ON_AMD.load(Relaxed)) {
+    lamps_for(plain_lamps(), ON_AMD.load(Relaxed), exact() && !crate::panels::on_mac())
+}
+
+/// (On a Mac, whose card says it is one of AMD's, the pack's own are not `exact` either: `emit::exact_replacements`.)
+fn lamps_for(plain: bool, amd: bool, exact: bool) -> &'static [Program] {
+    match (plain, amd) {
         (false, _) => &[],
         (true, false) => &LAMPS,
-        (true, true) if exact() => &EXACT_LAMPS,
+        (true, true) if exact => &EXACT_LAMPS,
         (true, true) => &SOUND_LAMPS,
     }
 }

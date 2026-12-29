@@ -106,6 +106,9 @@ fn the_programs_of_the_atlas_go_together() {
         assert!(sound[1] != exact[1] && (sound[0] != exact[0]) == traces(sound[0]), "{hash:016x}");
     }
     assert_eq!([None, Some(""), Some("1"), Some("0"), Some(" Off ")].map(is_off), [false, false, false, true, true]);
+    // (A Mac's card says it is one of AMD's and takes no exact ones.)
+    let first = |plain, amd, exact| lamps_for(plain, amd, exact).first().map(|(_, forms)| forms[0]);
+    assert_eq!([first(true, true, true), first(true, true, false), first(true, false, true), first(false, true, true)], [Some(EXACT_LAMPS[0].1[0]), Some(SOUND_LAMPS[0].1[0]), Some(LAMPS[0].1[0]), None]);
 }
 
 /// A player's pack has all seven as these bind them.
