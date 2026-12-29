@@ -208,7 +208,9 @@ fn a_program_that_asks_in_rounds_is_known_and_one_behind_an_export_is_left() {
 }
 
 /// How many of the title's pixel programs whose lanes go on past a kill ask in a loop whether a lane is a helper: the first
-/// ones a Radeon was lost in are among them.
+/// ones a Radeon was lost in are among them. With `LEONIDA_NO_LIVE_QUADS=1`, `LEONIDA_KILLS_GO_ON=1` and
+/// `LEONIDA_HELPER_AT_ENTRY=1` (or `0`, to compare) each is translated so, too, and Microsoft's validator reads it. Those it
+/// refuses are said, and those that cannot have their killed lanes go on, and so ask in rounds still.
 #[test]
 #[ignore = "reads the user's carved shaders (LEONIDA_CORPUS_DIR)"]
 fn the_titles_programs_that_ask_in_rounds() {
@@ -222,6 +224,10 @@ fn the_titles_programs_that_ask_in_rounds() {
     std::thread::scope(|s| {
         for _ in 0..8 {
             s.spawn(|| {
+                let mut check = super::amd::NO_LIVE_QUADS.on().then(|| {
+                    use super::validator::Validator;
+                    Validator::load(Validator::default_path().as_deref()).expect("the validator")
+                });
                 while let Some(file) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
                     let bytes = std::fs::read(file).expect("a carved shader");
                     let Ok(c) = crate::dxbc::Container::parse(&bytes) else { continue };
@@ -233,9 +239,20 @@ fn the_titles_programs_that_ask_in_rounds() {
                     if structure::live_quad_sources(&p).is_empty() {
                         continue;
                     }
+                    let asks = super::amd::asks_in_rounds(&p);
+                    if let Some(check) = check.as_mut().filter(|_| asks) {
+                        let made = super::translate(&bytes).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+                        let hash = super::by_hash::hash(&c);
+                        if let Err(why) = check.validate(&mut made.dxil.clone()) {
+                            println!("REFUSED {hash:016x}: {why}");
+                        }
+                        if let Some(why) = super::live_quads_fell_back() {
+                            println!("ASKS IN ROUNDS STILL {hash:016x}: {why}");
+                        }
+                    }
                     let mut found = found.lock().unwrap();
                     found.0 += 1;
-                    if super::amd::asks_in_rounds(&p) {
+                    if asks {
                         found.1.insert(super::by_hash::hash(&c));
                     }
                 }
