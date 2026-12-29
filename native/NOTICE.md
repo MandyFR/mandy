@@ -1522,3 +1522,8 @@ and, for the usual engine, `../crates/leonida-gpu/src/driverthreads.rs` (`one_by
 clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After Tequila 0.8.2 (`dc9231d5`, GPL-3.0-or-later).
+
+`crates/leonida-native-usual/src/mods.rs` (`Header`) and, for both engines, `../apps/leonida/src/host_name.rs` (`apply_path`), `mod_files.rs`
+(`start_the_menu_host`)
+
+- After Tequila 0.8.2 (`dc9231d5`, its `mods.rs`, GPL-3.0-or-later): that mods look for the program by its size, its beginning and its path. The code is ours.
