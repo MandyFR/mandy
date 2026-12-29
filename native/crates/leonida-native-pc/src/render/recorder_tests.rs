@@ -1020,6 +1020,8 @@ fn drawing(topology: u32, pixel: u64, writes: bool) -> Object {
 /// Draws of every kind into one picture, read by a dispatch after a barrier of the engine's.
 #[test]
 fn draws_of_every_kind_make_the_picture_they_should() {
+    // (The frame's list names every list that runs meanwhile, other tests' too.)
+    let Some(_alone) = Gpu::alone() else { return };
     let _one = crate::render::rr::MEASURES.lock().unwrap_or_else(|e| e.into_inner());
     let quad = format!("#define QUAD\n{FINDS}{COLOURS}");
     let sources = [("vs_6_0", PLACES), ("ps_6_6", &format!("{FINDS}{COLOURS}")), ("ps_6_6", &quad), ("ps_6_0", SHOWS_DEPTH), ("cs_6_0", READS_PICTURE), ("cs_6_0", WRITES_PICTURE)];
