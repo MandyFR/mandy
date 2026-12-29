@@ -1675,3 +1675,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - From hustler-amd (`e7889f9`, its `engine/small.rs`, GPL-3.0-or-later): the way out that gives the nearest textures the finest level at once goes on to where
   the level is asked for.
+
+`crates/leonida-native-pc/src/engine/textures.rs` (`release_with`)
+
+- After smasimar (`37b2b2ae`) by way of vodka-continued (`2eb0fbc9`, Ibn_razzi, GPL-3.0-or-later): the release of a script's picture goes on behind the
+  title's breakpoint.
