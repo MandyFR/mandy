@@ -19,6 +19,7 @@ import {
   type FieldSource,
   type LayoutRow,
   type SettingsTabId,
+  onByItself,
 } from './layout'
 
 const TABS = Object.keys(SETTINGS_LAYOUT) as SettingsTabId[]
@@ -160,15 +161,19 @@ describe('the rows', () => {
     expect(definitionKeys).toContain('ultimate_edition')
     expect(rust).toMatch(/Target::Trainer => Some\("off"\)/)
   })
-  test('an option kept in the F1 menu’s file alone is a switch here and in F1, off by itself', () => {
+  test('an option kept in the F1 menu’s file alone is a switch here and in F1, with the same state by itself', () => {
     const f1 = readFileSync(join(process.cwd(), '..', 'crates', 'leonida-hle', 'src', 'settings', 'extra.rs'), 'utf8')
     const kept = allRows.filter(({ row }) => row.source.kind === 'f1')
     expect(kept.map(({ tab, row }) => [tab, row.id, row.source.key, row.control])).toEqual([
+      ['image', 'rayTracing', 'ray_tracing', 'switch'],
       ['display', 'vsync', 'vsync', 'switch'],
       ['paths', 'skipIntro', 'skip_intro', 'switch'],
     ])
-    for (const { row } of kept)
-      expect(f1).toContain(`Start { key: "${row.source.key}", store: Store::Menu, values: OFF_ON,`)
+    for (const { row } of kept) {
+      if (row.source.kind !== 'f1') continue
+      const values = onByItself(row.source.key) ? 'ON_OFF' : 'OFF_ON'
+      expect(f1).toContain(`Start { key: "${row.source.key}", store: Store::Menu, values: ${values},`)
+    }
   })
   test('the detail of textures is with the picture’s quality, seen without scrolling: it is what 8 GB cards lower', () => {
     const rows = SETTINGS_LAYOUT.image.find((section) => section.id === 'quality')!.rows
