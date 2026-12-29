@@ -40,6 +40,16 @@ fn r8(ctx: &mut CONTEXT) -> &mut u64 {
     &mut ctx.R8
 }
 
+fn r12(ctx: &mut CONTEXT) -> &mut u64 {
+    &mut ctx.R12
+}
+
+/// `N` bytes of the title's at `at`, if they can be read.
+fn number<const N: usize>(at: u64) -> Option<[u8; N]> {
+    let mut bytes = [0; N];
+    diagnostic_read(at as usize, &mut bytes).then_some(bytes)
+}
+
 /// How far the title's image goes at the least: its tables of functions are in it.
 const IMAGE: usize = 0xAC0_0000;
 
@@ -47,6 +57,8 @@ const IMAGE: usize = 0xAC0_0000;
 enum Fault {
     /// A read through `register`, which holds `holds` (what the title made of nothing), at `field` behind it.
     Reads { register: Register, holds: u64, field: u64 },
+    /// The same with nothing in the register, and only where this is so.
+    ReadsWhere { register: Register, field: u64, so: fn(&CONTEXT) -> bool },
     /// A read somewhere behind this register, which holds nothing.
     ReadsFrom(Register),
     /// The call of an object's second function (`[rax + 8]`), where `rax` is no table of the title's.
@@ -74,6 +86,8 @@ enum Answer {
     ByAnswer(usize, usize),
     /// With the same read, of these bytes: the register then holds their address.
     Instead(&'static Bytes),
+    /// At this place, once the caller of the search for a name in a full set has been told that the name is not new.
+    NameLeftOut(usize),
     /// At this place once this is so, which is asked for [`WAIT`] at the most; if it does not come, not at all.
     Wait { until: fn(&CONTEXT) -> bool, then: usize },
 }
@@ -106,6 +120,29 @@ const fn legs(at: usize, code: &'static [(usize, Code)]) -> Place {
     }
 }
 
+/// Whether the parent in `rsi` has room for the object in `rdi` from its first matrix on: for this one frame its parts
+/// then stand in a neighbour's place.
+fn parent_has_room(ctx: &CONTEXT) -> bool {
+    let room = |field: u64| number(ctx.Rsi + field).map(u32::from_le_bytes);
+    if number(ctx.Rdi + 0x30) != Some([0xc_u8]) {
+        return room(0x358).is_some_and(|room| room != 0);
+    }
+    let parts = number(ctx.Rdi + 0x110).map(u64::from_le_bytes).filter(|&parts| parts != 0);
+    let count = parts.and_then(|parts| number(parts + 0x98)).map(u16::from_le_bytes);
+    count.zip(room(0x364)).is_some_and(|(count, room)| u32::from(count) <= room)
+}
+
+const fn no_slot(at: usize, field: u64, code: &'static [(usize, Code)]) -> Place {
+    Place {
+        name: "slot",
+        at,
+        fault: Fault::ReadsWhere { register: r12, field, so: parent_has_room },
+        answer: Answer::Instead(&ZEROS),
+        code,
+        what: "an object had no slot in its parent this frame: the first one",
+    }
+}
+
 const PAIR: &[(usize, Code)] =
     &[(0x51c_350a, Code::new(38, 0xa2fe_3893_e16e_58ca)), (0x51c_3534, Code::new(17, 0x0c72_a106_9512_953b))];
 
@@ -120,7 +157,7 @@ fn context_free(ctx: &CONTEXT) -> bool {
         && u64::from_le_bytes(head) & 0xffff_ffff != NONE_FREE
 }
 
-static PLACES: [Place; 21] = [
+static PLACES: [Place; 24] = [
     // The kind of a streamed object: three tables are asked for its number, and only the first two answers are tested.
     // Met at the end of the loading, on some PCs at every start. The caller asks a table with the kind; 255 is the one
     // number that table answers "none" for, and the caller then leaves by its own way out.
@@ -304,6 +341,19 @@ static PLACES: [Place; 21] = [
         ],
         what: "the table of what the frame draws was not made yet: nothing found",
     },
+    // Each frame one job notes the slot of every object in its parent's matrices, and later jobs look it up. The title
+    // reads it unchecked for an object that is not in the list.
+    no_slot(0x4f1_3bad, 4, &[(0x4f1_3b91, Code::new(34, 0x1798_756d_67d2_e669))]),
+    no_slot(0x4f1_4120, 6, &[(0x4f1_4116, Code::new(16, 0xe873_8a17_9c3b_8d94))]),
+    // A small set of names is full (27): the title stops. Its callers go on to their next name if this one is not new.
+    Place {
+        name: "names",
+        at: 0x2b2_258f,
+        fault: Fault::Stop,
+        answer: Answer::NameLeftOut(0x2b2_26f6),
+        code: &[(0x2b2_258f, Code::new(12, 0x6752_85fa_4bcc_cdfc)), (0x2b2_26f6, Code::new(13, 0x26d5_d98e_3dcc_2cd5))],
+        what: "a set of names was full: the name is left out",
+    },
 ];
 
 /// Where the known image is, 0 without it or with the guard off.
@@ -401,6 +451,9 @@ fn is_the_fault(kind: &Fault, base: usize, fault: &EXCEPTION_RECORD, ctx: &mut C
         Fault::Reads { register, holds, field } => {
             read_failed(fault, Some((holds + field) as usize)) && *register(ctx) == holds
         }
+        Fault::ReadsWhere { register, field, so } => {
+            read_failed(fault, Some(field as usize)) && *register(ctx) == 0 && so(ctx)
+        }
         Fault::ReadsFrom(register) => read_failed(fault, None) && *register(ctx) == 0,
         // (An address no pointer can have is told as the last one.)
         Fault::NoTable => {
@@ -443,8 +496,23 @@ fn answer(
         }
         Answer::ByAnswer(none, some) => ctx.Rip = (base + if ctx.Rax as u32 == 0 { none } else { some }) as u64,
         Answer::Instead(bytes) => {
-            let Fault::Reads { register, .. } = place.fault else { return false };
+            let (Fault::Reads { register, .. } | Fault::ReadsWhere { register, .. }) = place.fault else { return false };
             *register(ctx) = bytes.0.as_ptr() as u64;
+        }
+        // `rax` is where the answer goes, `rdx` the set's count of groups of 16 and `r9` the first of them.
+        Answer::NameLeftOut(then) => {
+            const SAID: usize = 17;
+            if number::<SAID>(ctx.Rax).is_none() {
+                return false;
+            }
+            let end = (ctx.Rdx as u32).wrapping_mul(16).to_le_bytes();
+            let mut said = [0u8; SAID];
+            said[..8].copy_from_slice(&ctx.R9.to_le_bytes());
+            said[8..12].copy_from_slice(&end);
+            said[12..16].copy_from_slice(&end);
+            // SAFETY: the title's own place for it on this thread's stack, there a moment ago, which its next instructions fill in.
+            unsafe { std::ptr::copy_nonoverlapping(said.as_ptr(), ctx.Rax as *mut u8, SAID) };
+            ctx.Rip = (base + then) as u64;
         }
         Answer::Wait { until, then } => {
             let since = Instant::now();
@@ -548,6 +616,10 @@ mod tests {
             Fault::Reads { register, holds, field } => {
                 *register(&mut ctx) = holds;
                 fault.ExceptionInformation[1] = (holds + field) as usize;
+            }
+            Fault::ReadsWhere { register, field, .. } => {
+                *register(&mut ctx) = 0;
+                fault.ExceptionInformation[1] = field as usize;
             }
             Fault::ReadsFrom(register) => *register(&mut ctx) = 0,
             Fault::NoTable => (ctx.Rax, fault.ExceptionInformation[1]) = (0, 8),
@@ -686,10 +758,48 @@ mod tests {
         assert_eq!(ctx.Rip, (BASE_AT + 0x50e_b910) as u64);
     }
 
+    /// An object that is in none of its parent's slots stands in the first where its parts fit, and is a crash where not.
+    #[test]
+    fn an_object_without_a_slot_gets_the_first_where_it_fits() {
+        let mut parts = [0u16; 0x50];
+        parts[0x98 / 2] = 3;
+        let (mut object, mut parent) = ([0u64; 0x24], [0u64; 0x6e]);
+        object[0x110 / 8] = parts.as_ptr() as u64;
+        for (kind, at, room, fits) in
+            [(0xc, 0x4f1_4120, 3, true), (0xc, 0x4f1_4120, 2, false), (2, 0x4f1_3bad, 1, true), (2, 0x4f1_3bad, 0, false)]
+        {
+            object[0x30 / 8] = kind;
+            (parent[0x358 / 8], parent[0x360 / 8]) = (room, room << 32);
+            let (fault, mut ctx) = faulting(place(at));
+            (ctx.Rdi, ctx.Rsi) = (object.as_ptr() as u64, parent.as_ptr() as u64);
+            assert_eq!(answer(place(at), BASE_AT, &fault, &mut ctx, there), fits, "{kind:#x} {room}");
+            assert_eq!(ctx.R12, if fits { ZEROS.0.as_ptr() as u64 } else { 0 });
+        }
+    }
+
+    /// The caller hears that the name is there already, at the end of the set; a place for that which is not there is a crash.
+    #[test]
+    fn a_name_too_many_is_left_out() {
+        let place = place(0x2b2_258f);
+        let mut said = [0xffu8; 24];
+        let (fault, mut ctx) = faulting(place);
+        (ctx.Rax, ctx.Rdx, ctx.R9) = (said.as_mut_ptr() as u64, 2, 0x1234_5678);
+        assert!(answer(place, BASE_AT, &fault, &mut ctx, there));
+        assert_eq!(ctx.Rip, (BASE_AT + 0x2b2_26f6) as u64);
+        assert_eq!(said[..8], 0x1234_5678_u64.to_le_bytes());
+        assert_eq!((&said[8..12], &said[12..16], said[16]), (&[32, 0, 0, 0][..], &[32, 0, 0, 0][..], 0));
+        assert_eq!(said[17..], [0xff; 7]);
+        let (fault, mut ctx) = faulting(place);
+        ctx.Rax = 0;
+        assert!(!answer(place, BASE_AT, &fault, &mut ctx, there));
+    }
+
     /// Every place: its own fault is answered, and no other.
     #[test]
     fn any_other_fault_stays_a_crash() {
-        for place in &PLACES {
+        // (Those that look at more of the title than registers have tests of their own.)
+        let alone = |place: &&Place| !matches!(place.fault, Fault::ReadsWhere { .. }) && place.name != "names";
+        for place in PLACES.iter().filter(alone) {
             let (fault, ctx) = faulting(place);
             assert!(answer(place, BASE_AT, &fault, &mut { ctx }, there), "{:#x}", place.at);
             assert!(!answer(place, BASE_AT, &fault, &mut { ctx }, |_, _| false), "other code there");
@@ -715,6 +825,7 @@ mod tests {
                     refused(&|fault, _| fault.ExceptionInformation[1] += 8);
                     refused(&|_, ctx| *register(ctx) += 0x1000);
                 }
+                Fault::ReadsWhere { .. } => {}
                 Fault::ReadsFrom(register) => refused(&|_, ctx| *register(ctx) += 0x1000),
                 Fault::NoTable => refused(&|fault, _| fault.ExceptionInformation[1] += 8),
                 Fault::Stop => {}
@@ -751,7 +862,7 @@ mod tests {
                 Answer::At(at, _) => vec![*at],
                 Answer::ByAnswer(none, some) => vec![*none, *some],
                 Answer::Instead(_) => vec![],
-                Answer::Wait { then, .. } => vec![*then],
+                Answer::NameLeftOut(then) | Answer::Wait { then, .. } => vec![*then],
             };
             on.push(place.at);
             for (at, code) in place.code {

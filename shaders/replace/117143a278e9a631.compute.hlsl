@@ -118,7 +118,9 @@ Slice integrate(Search s, float3 normal, float2 axis, float2 radius)
     float facing = orderedDot(float3(mad(eye.yx, -tangent, axis.yx), -eye.z * tangent), n);
     // The sign is exactly -1, 0 or 1. Its product with the angle
     // rounds exactly, so all the slice bounds can reuse one tilt.
-    float side = facing > 0 ? 1 : (facing < 0 ? -1 : 0);
+    // (As a difference of two: written as a choice of -1, it is compiled into a conversion of a single bit with its sign,
+    // of which a Radeon RX 6800 makes +1, and what is in the shade goes black as the camera looks up.)
+    float side = float(facing > 0) - float(facing < 0);
     float p = mad(asfloat(0xbc996e30), c, asfloat(0x3d981627));
     p = mad(c, p, asfloat(0xbe593484));
     p = mad(c, p, asfloat(0x3fc90da4));

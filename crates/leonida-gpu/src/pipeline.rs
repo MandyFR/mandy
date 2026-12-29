@@ -945,7 +945,7 @@ fn writes_buffers(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|s| s.translated.get().and_then(Option::as_ref).is_none_or(|t| t.stores || t.stores_by_address))
 }
 
-/// A dispatch of `this` is left out because its program is not there: what it writes stays old memory
+/// A dispatch of `this` is left out, its program not there or not bound: what it writes stays old memory
 /// (`crate::unwritten`). One of no pipeline writes nothing.
 #[cold]
 pub(crate) fn note_unwritten(this: This) {

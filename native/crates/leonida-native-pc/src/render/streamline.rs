@@ -292,6 +292,14 @@ pub(super) fn retire(why: impl Into<String>) {
 /// MFG Unlocker is loaded: Streamline is the only way to DLSS's pictures here.
 static UNLOCKED: AtomicBool = AtomicBool::new(false);
 
+/// MFG Unlocker is there for an RTX 20 or 30, and Streamline was left out only because frame generation was off at the start: turning frame generation on in the menu waits for DLSS at the next start (there is no own DLSS path on such a card, and FSR must not take its place).
+static NEXT_START: AtomicBool = AtomicBool::new(false);
+
+/// Whether frame generation turned on in this start waits for DLSS at the next start, on a card that has it only through MFG Unlocker and Streamline.
+pub(super) fn unlocker_waits_for_next_start() -> bool {
+    NEXT_START.load(Relaxed)
+}
+
 /// A frame with black beside it (`bars`) goes to our own way with Frame Warp on, which turns it too: Streamline's field is for a picture that fills the window.
 /// Not with MFG Unlocker: ours makes nothing there, so the picture is shown as it is, and others are made of it.
 fn leaves_to_ours(bars: bool, warps: bool, unlocked: bool) -> bool {
@@ -592,6 +600,11 @@ pub(super) fn before_device(card: &DXGI_ADAPTER_DESC1, name: &str) {
         unfinished: held(&TRIES).as_ref().is_some_and(|t| t.1.too_many()),
     };
     NAMED.store(start.wish == Wish::Streamline, Relaxed);
+    // (The next start would load it: this one left it out only because frame generation was off at the start.)
+    NEXT_START.store(
+        older && unlocker.is_some() && !start.generates && stays_out(&Start { generates: true, ..start }).is_none(),
+        Relaxed,
+    );
     let folders = folders();
     if unlocker.is_none() {
         super::unlocker::raise(&folders);
