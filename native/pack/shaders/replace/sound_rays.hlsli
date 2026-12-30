@@ -19,10 +19,18 @@ uint end_bits(float end)
     return bits == 0x80000000u ? 0u : bits;
 }
 
+// (A ray that begins before its place begins at it, as in every translation: some sources hand on a near end out of the title's
+// data as it is. -0 to -infinity.)
+uint near_bits(float end)
+{
+    uint bits = asuint(end);
+    return bits - 0x80000000u <= 0x7F800000u ? 0u : bits;
+}
+
 bool ends_are_sound(RayDesc ray)
 {
     uint last = end_bits(ray.TMax);
-    return end_bits(ray.TMin) <= last && last <= 0x7F800000u;
+    return near_bits(ray.TMin) <= last && last <= 0x7F800000u;
 }
 
 bool ray_is_sound(RayDesc ray)
@@ -47,6 +55,8 @@ RayDesc sound_ray(RayDesc ray)
         ray.TMin = 0.0f;
         ray.TMax = 0.0f;
     }
+    if (asuint(ray.TMin) - 0x80000001u <= 0x7F7FFFFFu) // below 0
+        ray.TMin = 0.0f;
     return ray;
 }
 #else

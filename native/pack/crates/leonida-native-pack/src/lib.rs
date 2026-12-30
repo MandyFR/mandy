@@ -379,8 +379,8 @@ fn anew(hash: u64, since: u32) -> bool {
 ///
 /// A Radeon's are all made anew behind a pack before number 5: 691 of its 2,682 compute programs are others, `emit::joins_apart`, and of every stage
 /// those that ask for a buffer's size, `emit::heap_indices_apart`. With number 6 those that trace keep a ray without a place, a way or sound ends from
-/// Intel's cards (`emit::ray_sound`): 64 programs, and nothing on a card that traces none. (A Radeon's pack without the exact forms, which is made for a
-/// comparison alone, keeps the 64 it has: of those it has asked for the place and the way since number 5.)
+/// Intel's cards (`emit::ray_sound`): 64 programs, and nothing on a card that traces none. (All 64 are ours, and those are put into every new pack as this
+/// version has them, on every card and whatever is said here: `Before::has`. On every other card they come out the same, byte for byte.)
 fn anew_on(card: Card, hash: u64, since: u32) -> bool {
     card.amd && since < 5 || card.intel && card.rays && since < 6 && ours::traced(hash)
 }
@@ -1491,8 +1491,8 @@ mod tests {
         }
     }
 
-    /// Behind a pack of number 5 an Intel card's PC makes the 64 anew and takes all others from it. For any other card this version changes nothing by
-    /// itself: whoever has such a pack makes none of the 64 again.
+    /// Behind a pack of number 5 the 64 are others on an Intel card that traces. For any other card this says of none that it changed. (Ours are put in
+    /// again on every card all the same, all 93 of them; the others come out as they were: the test above.)
     #[test]
     fn only_an_intel_card_makes_what_traces_again() {
         let all = ours::hashes();
