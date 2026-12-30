@@ -345,6 +345,12 @@ const TOP: f32 = 0.108;
 /// Where the title's own bars begin (the ring around the heart), as a share of its height: the pill fits over them.
 const BARS_TOP: f32 = 31.0 / 1440.0;
 
+/// Whether the title's interface goes to the edges of a wide picture where the player says nothing (`hud_placement`): on one up to 21:9. The corners
+/// of a wider one (32:9) are too far from where one looks, and there it stays in the 16:9 middle.
+pub fn at_the_edges_by_itself((width, height): (u32, u32)) -> bool {
+    u64::from(width) * 2 <= u64::from(height) * 5
+}
+
 /// Whether the title's interface goes to the edges of a picture wider than 16:9, and is not in its middle.
 static TO_THE_EDGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1406,6 +1412,8 @@ mod tests {
         assert_eq!(at(5120, 1440), (1280 + 44, 156));
         // Or goes to its edges; a 16:9 picture is the same either way.
         assert_eq!(corner_of((3440, 1440), true), corner_of((2560, 1440), true));
+        assert!([(2560, 1080), (3440, 1440), (3840, 1600), (5120, 2160)].into_iter().all(at_the_edges_by_itself));
+        assert!(![(3840, 1080), (5120, 1440)].into_iter().any(at_the_edges_by_itself));
         assert_eq!(corner_of((2560, 1440), true), corner_of((2560, 1440), false));
         // The panel at its highest ends in the upper half: an online session's messages end at 0.70 of the height, the
         // title's minimap begins at 0.82.

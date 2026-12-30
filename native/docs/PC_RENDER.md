@@ -1235,7 +1235,7 @@ out its place for the whole picture, and the interface lay in the middle 16:9. W
 and the shape it has there by `crates/leonida-wide`, which the usual engine has too: the HUD, menus and whole pages, films, title cards and what cameras lay
 over the picture, and the mini-games. Cutscenes have no black bars at the sides, `cutscene_bars` says whether they have those above and below. The world,
 backgrounds, fades and the map have the whole picture. `hud_placement` says, from the next start on, whether
-the HUD and the menus stand in the 16:9 middle or at the screen's edges; `hud_scale`, the radar's, does nothing there.
+the HUD and the menus stand in the 16:9 middle or at the screen's edges (left alone: at the edges up to 21:9, in the middle beyond); `hud_scale`, the radar's, does nothing there.
 `LEONIDA_NATIVE_INTERFACE_SHAPE=disabled` keeps the engine's 16:9 interface; `enabled` also gives one of its own shape to a picture that is
 narrower than 16:9 (16:10, 4:3). `LEONIDA_NATIVE_INTERFACE_SCALE` (80, 100, 120) is how large it is where it has a shape of its own; it never has
 fewer lines than the output, so 120 does nothing on a wide output of 2160 lines. Both count from the next start, and neither has a row in F1.
