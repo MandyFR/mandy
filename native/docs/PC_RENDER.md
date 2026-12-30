@@ -462,6 +462,9 @@ on leaves, all eleven things written are the same. At 2560x1440 a run took 0.77 
 light 1.16, with none at all 1.21, against 0.85 for both. NVIDIA's cards had the translated program in their pack until version 5; it has a form with its views
 at registers now (`.compute.tabled`). Nobody has yet looked at leaves with it in the game.
 
+At the lowest setting of the indirect light the program compares no directions (its tolerance is 0). The title then leaves the weight of the light of the
+frame before at nought, so every frame starts from nothing: grain that crawls. Ours keeps the weight there.
+
 ### Textures nobody writes
 
 The engine gives up few of the textures it draws into: what the map, a photograph or a lamp in some room once needed keeps its memory. In long sessions of
