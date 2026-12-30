@@ -575,6 +575,11 @@ const UNTRACED_RAYS: &[(u64, usize)] = &[
     (0x3499_2f2b_65a7_89a5, 0x0350),
 ];
 
+/// The programs of [`RAY_CHECKED_TAPS`] and of [`UNTRACED_RAYS`], for the pack's test that each of them is made anew behind an older pack.
+pub fn ask_for_the_ray() -> impl Iterator<Item = u64> {
+    RAY_CHECKED_TAPS.iter().map(|e| e.0).chain(UNTRACED_RAYS.iter().map(|e| e.0))
+}
+
 /// The mark of a ray that was not traced this frame (all ones, no ray at all, has it too).
 pub(super) const NOT_TRACED: u32 = 1 << 29;
 

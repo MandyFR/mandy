@@ -1886,7 +1886,7 @@
   "settings.upscaling.dlssPreset.hint": "Das NVIDIA-Modell, das das Bild zeichnet. Am besten beim Standard bleiben, außer zum Vergleichen",
   "settings.upscaling.dlssPreset.label": "DLSS-Render-Preset",
   "settings.upscaling.dlssPreset.off": "Nur mit DLSS",
-  "settings.upscaling.dlssPreset.option.default": "Standard (K)",
+  "settings.upscaling.dlssPreset.option.default": "Standard (automatisch)",
   "settings.upscaling.frameWarp.download": "Herunterladen (1 MB)",
   "settings.upscaling.frameWarp.hint": "Dreht jedes Bild kurz vor der Anzeige nach Ihrer neuesten Kamerabewegung. Experimentell, standardmäßig aus: im Spiel einschalten, F1 › Erweitert.",
   "settings.upscaling.frameWarp.installed": "Die DLL für Frame Warp ist installiert und geprüft.",

@@ -1885,3 +1885,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/engine/jobs.rs` (`WOKEN`)
 
 - After vodka-continued 1.1.6-beta.1 (`791cfcd9`, lixonik, GPL-3.0-or-later): a line of its own for each worker's event.
+
+`crates/leonida-native-pc/src/render/recorder.rs` (`nothing`, `only_addresses`)
+
+- After Suspect 3.2.1 (`1076cd5`, DKSus17, GPL-3.0), which has it from Xiaohu Native 4.1.2 (larpxiaohu, GPL-3.0-or-later): what nobody bound is addresses without memory. Here on Intel's cards alone.

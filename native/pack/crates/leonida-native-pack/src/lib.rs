@@ -386,6 +386,13 @@ const SHORT_PLACES: [u64; 3] = [0x0125_0e3b_d6a6_fb99, 0x0c99_5954_a349_7528, 0x
 /// The overhead cables in the sun's shadow maps: thicker than the title has them ("the overhead cables' sun shadows" in the converter's `by_hash/code.rs`).
 const CABLE_SHADOWS: [u64; 3] = [0x7eef_b872_d56b_b1d8, 0x86d0_6db8_8ef2_7ba7, 0x926e_9592_2941_5c17];
 
+/// The programs behind the traced reflections that take no colour of a ray that was not traced since number 6 (`by_hash::UNTRACED_RAYS`). Their numbers
+/// stand here once more so that a test sees when one is added there, or goes, behind a number that is out already.
+const UNTRACED_RAYS: [u64; 11] = [
+    0x5bd8_c98d_531f_1ffb, 0xc2e7_9432_ea3a_a5fe, 0xb1ef_93ea_4cf2_4e66, 0xc6e2_5bcb_f786_246b, 0xefa0_8e9c_39dd_660b, 0xa1e3_9804_6e06_4c21,
+    0x70b2_05a9_bd63_b9f0, 0xcdaa_46da_629c_a631, 0x441c_0b39_40dd_fa2d, 0x1069_ceb5_74bc_92ca, 0x3499_2f2b_65a7_89a5,
+];
+
 /// The programs the converter makes otherwise with each number of the pack, the oldest first (`PACK_IS` of `apps/game/src/play.rs`, where each number says
 /// why). A pack of an earlier number has all others as they are now, and the next one takes them from it ([`Before`]): so a number may stand here only if
 /// a whole pack was held against the one before it, and nothing else had changed. `|_| true` for one that changes them all, or where nobody looked.
@@ -395,7 +402,10 @@ const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     (5, |h| emit::has_thirds(h) || emit::halves_meet(h) || h == PANES || WHOLE_WAVES.contains(&h) || WIDE.contains(&h)),
     // (On NVIDIA's cards the mesh programs, too, and on Intel's what counts in the title's buffers of a format: told from the program, [`meshes`],
     // [`counted_typed_now`].)
-    (6, |h| h == RAIN || h == WATER_RESOLVED || LIGHTS.contains(&h) || SHORT_PLACES.contains(&h) || CABLE_SHADOWS.contains(&h)),
+    (6, |h| {
+        let these = [&LIGHTS[..], &SHORT_PLACES, &CABLE_SHADOWS, &UNTRACED_RAYS];
+        h == RAIN || h == WATER_RESOLVED || these.iter().any(|these| these.contains(&h))
+    }),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
@@ -1507,6 +1517,16 @@ mod tests {
         assert!(WIDE.into_iter().all(|h| anew(h, 4) && !anew(h, 5)));
         assert!(SHORT_PLACES.into_iter().all(|h| anew(h, 5) && !anew(h, 6)));
         assert!(LIGHTS.into_iter().all(|h| anew(h, 5) && !anew(h, 6) && ours::has_for(h, true, true)));
+    }
+
+    /// The converter's two lists of programs that ask whether a ray was traced, and what is said of them here: the same programs.
+    #[test]
+    fn what_asks_for_the_ray_is_made_anew() {
+        let listed: HashSet<u64> = emit::ask_for_the_ray().collect();
+        let here: HashSet<u64> = UNTRACED_RAYS.into_iter().chain([WATER_RESOLVED]).collect();
+        let other: Vec<String> = listed.symmetric_difference(&here).map(|h| format!("{h:016x}")).collect();
+        assert!(other.is_empty(), "{other:?}: in one of the lists alone. Name them in CHANGED, with another number if this one is out already");
+        assert!(here.into_iter().all(|h| anew(h, 5) && !anew(h, 6)));
     }
 
     #[test]

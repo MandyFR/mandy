@@ -5,7 +5,7 @@ The desktop launcher, Tauri 2 + Svelte. `pnpm check`, `pnpm lint`, `pnpm test` a
 
 ## Benchmark
 
-The Benchmark page uses [VIrage v1.1.0](https://github.com/VIrage-bench/VIrage/releases/tag/v1.1.0).
+The Benchmark page uses [VIrage v1.1.1](https://github.com/VIrage-bench/VIrage/releases/tag/v1.1.1).
 The launcher downloads and checks the published Windows package on the first benchmark. The package includes its
 licenses and requires no separate Python install. Prepare the shaders before measuring. VIrage starts in a run-specific
 data directory with a copy of the picture settings. Each warm-up or measured run starts its own process.

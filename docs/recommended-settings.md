@@ -108,8 +108,8 @@ data**: its values are another project's preset of that name, all but one ([cred
   (`PS5_PRO_KEPT_BY_TITLE`).
 
 Chosen in the launcher, it also writes these settings, which show there and stay the player's to change: DLSS at
-*Quality* with preset K (FSR at *Quality* on a card without DLSS), frame generation 2x (DLSS's on an RTX 40 or 50, FSR's
-on any other card), Reflex *Boost* (NVIDIA) and no frame-rate cap (the frame clock still paces by 240 a second at most).
+*Quality* with its model at the default (FSR at *Quality* on a card without DLSS), frame generation 2x (DLSS's on an RTX
+40 or 50, FSR's on any other card), Reflex *Boost* (NVIDIA) and no frame-rate cap (the frame clock still paces by 240 a second at most).
 Series X or Series S chosen again puts back what each of them was, except one changed since. Chosen in F1, it sets the
 picture alone.
 

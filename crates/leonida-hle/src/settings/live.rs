@@ -59,9 +59,10 @@ pub const VARIABLES: &[(&str, &str, Given)] = &[
     ("display_mode", "LEONIDA_DISPLAY_MODE", |v| {
         one_of(v, &["windowed", "borderless"])
     }),
-    // The models of DLSS Super Resolution and of Ray Reconstruction, apart; the defaults (K, E) are kept nowhere.
+    // The models of DLSS Super Resolution and of Ray Reconstruction, apart; the defaults (auto, E) are kept nowhere.
+    // (Until 2.2.5 the first one's was K.)
     ("dlss_preset", "LEONIDA_DLSS_PRESET", |v| {
-        one_of(v, &["J", "L", "M", "auto"])
+        one_of(v, &["K", "J", "L", "M"])
     }),
     ("rr_preset", "LEONIDA_DLSS_RR_PRESET", |v| {
         one_of(v, &["D", "F"])
@@ -333,7 +334,7 @@ mod tests {
     #[test]
     fn each_dlss_feature_takes_its_own_model() {
         let given = |key: &str, kept: &str| find(key).and_then(|(_, _, given)| given(kept));
-        for kept in ["J", "L", "M", "auto"] {
+        for kept in ["K", "J", "L", "M"] {
             assert_eq!(given("dlss_preset", kept), Some(kept));
             assert_eq!(given("rr_preset", kept), None, "a model of the other's");
         }
@@ -342,7 +343,7 @@ mod tests {
             assert_eq!(given("dlss_preset", kept), None, "a model of the other's");
         }
         // The defaults, and what no feature has, are passed on to neither.
-        for kept in ["", "K", "E", "A", "13", "default"] {
+        for kept in ["", "auto", "E", "A", "13", "default"] {
             assert_eq!(
                 (given("dlss_preset", kept), given("rr_preset", kept)),
                 (None, None),
