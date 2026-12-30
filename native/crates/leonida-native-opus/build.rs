@@ -52,6 +52,10 @@ fn main() {
     if !root.join("include").join("opus.h").exists() {
         panic!("libopus: no sources at {} (set LEONIDA_NATIVE_OPUS_SRC)", root.display());
     }
+    // Its checks hold the names of their files as the compiler is given them (`__FILE__`), and so does every program with it
+    // in. From here on they are named from their own folder, or a release would name the folder of whoever built it.
+    std::env::set_current_dir(&root).unwrap_or_else(|e| panic!("libopus: {}: {e}", root.display()));
+    let root = PathBuf::from(".");
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     let x86 = arch == "x86_64";
