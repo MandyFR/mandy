@@ -53,7 +53,7 @@ export function parseStatusMessage(message: string): StatusMessage {
 }
 
 /** How a shader preparation (Compile only, PC SETUP's Compile now) ended with the pipeline list left unmade. */
-export type ShadersEnd = 'failed' | 'stopped' | 'gave_up' | 'not_started'
+export type ShadersEnd = 'failed' | 'last_try' | 'stopped' | 'gave_up' | 'not_started'
 
 /**
  * The end messages of a shader preparation whose first start left the pipeline list unmade, as process.rs says them
@@ -61,6 +61,8 @@ export type ShadersEnd = 'failed' | 'stopped' | 'gave_up' | 'not_started'
  */
 export const SHADERS_ENDS: Record<ShadersEnd, string> = {
   failed: "Prepare Shaders ended: the pipeline list's precompile failed",
+  last_try:
+    "Prepare Shaders ended: the pipeline list's precompile failed for the second time; it is not tried again until the driver or the pipeline list changes, or the shader cache is cleared",
   stopped: "Prepare Shaders ended: the pipeline list's precompile was stopped",
   gave_up:
     "Prepare Shaders ended: the pipeline list's precompile failed twice on this PC; it is not tried again until the driver or the pipeline list changes, or the shader cache is cleared",

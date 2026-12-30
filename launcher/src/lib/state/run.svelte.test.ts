@@ -737,6 +737,20 @@ describe('a shader preparation that left the pipeline list unmade', () => {
         key,
       },
     ])
+    // For the second time: it did run and fail, but nobody tries it again, so that is not what the player reads.
+    expect(
+      await ended(
+        'shaders',
+        "Prepare Shaders ended: the pipeline list's precompile failed for the second time; it is not tried again until the driver or the pipeline list changes, or the shader cache is cleared",
+      ),
+    ).toEqual([
+      {
+        tone: 'warn',
+        title: 'Compile failed',
+        body: 'It failed twice on this PC, so it is not tried again until the driver or the pipeline list changes (a Mandy update), or the shader cache is cleared in Settings. Until then the game compiles the missing pipelines while playing.',
+        key,
+      },
+    ])
     // Given up: Compile now would only repeat the skip, so the notice says what makes the game try again.
     expect(
       await ended(
@@ -1005,8 +1019,12 @@ describe('why the shaders were not prepared', () => {
       'The game says: no card. Some pipelines were not compiled. The next compile or start tries again.',
     )
     expect(end(failed)).toBe('Some pipelines were not compiled. The next compile or start tries again.')
+    const last = `${failed} for the second time; it is not tried again until the driver or the pipeline list changes, or the shader cache is cleared`
+    expect(end(last, 'no card')).toMatch(
+      /^The game says: no card\. It failed twice on this PC, so it is not tried again until /,
+    )
     expect(end(notStarted, ROOM)).toBe('Drive C: is 3.2 GiB short. Free that much, then start again.')
     expect(end(notStarted)).toMatch(/the log says why\.$/)
-    expect(s.notices).toHaveLength(4)
+    expect(s.notices).toHaveLength(5)
   })
 })
