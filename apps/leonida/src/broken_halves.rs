@@ -16,6 +16,11 @@
 //! object's kind has such a part, and not whether its skeleton still has the bone. A part whose bone is gone is not made
 //! now. The title has that answer itself, for a part the kind does not have, and goes on without it.
 //!
+//! Many other places ask it with a number nobody compared: one kept from before, or one of the object's kind. Where the
+//! caller has a word for "none" (a bone without a name, or with nothing below it) it gets that, and everywhere else the
+//! first bone, which every skeleton has. Not there: the poses of people and cars, whose skeletons do not shrink and which
+//! ask thousands of times a frame, and one function that counts from the answer to its neighbours.
+//!
 //! On by default: a bone that is there is asked for as before. `LEONIDA_BROKEN_HALVES=0` (or `off`) leaves the title's
 //! code. Nothing is placed unless the code the table names is there.
 
@@ -112,6 +117,21 @@ unsafe extern "system" fn bone(skeleton: *const u8, number: i32, out: *mut u32) 
     NO_BONE.0.as_ptr()
 }
 
+/// In place of the question where nobody can be told "none": then it is the first bone.
+///
+/// # Safety
+/// As [`bone`].
+unsafe extern "system" fn bone_or_first(skeleton: *const u8, number: i32, out: *mut u32) -> *const u8 {
+    // SAFETY: by the contract; the first bone is asked for where there is one.
+    unsafe {
+        if has(skeleton, number) || !has(skeleton, 0) {
+            return bone(skeleton, number, out);
+        }
+        missing();
+        std::mem::transmute::<usize, Bone>(BONE.load(Ordering::Relaxed))(skeleton, 0, out)
+    }
+}
+
 /// In place of the question to the other half.
 ///
 /// # Safety
@@ -148,7 +168,7 @@ unsafe extern "system" fn part(made: *mut u8, object: *const u8, number: u32, ki
     0
 }
 
-/// Places all three, or changes nothing.
+/// Places all of them, or changes nothing.
 ///
 /// # Safety
 /// `base` is where the image the table is for is mapped, and no title code runs yet.
@@ -170,6 +190,16 @@ unsafe fn place(table: &BrokenHalves, base: usize) -> Result<(), String> {
         // SAFETY: a direct call of this exact image (`call_site` compares it), of the function the hook stands in for; no
         // title code runs yet. (Each is good without the other.)
         unsafe { leonida_loader::call_site(base + site.rva, &site.bytes(), hook) }.map_err(|e| e.to_string())?;
+    }
+    for (sites, hook) in [
+        (table.unsure, bone_or_first as *const () as usize),
+        (table.unsure_or_none, bone as *const () as usize),
+    ] {
+        for &rva in sites {
+            let site = leonida_game::mips::CallSite { rva, target: table.bone.target };
+            // SAFETY: as above.
+            unsafe { leonida_loader::call_site(base + rva, &site.bytes(), hook) }.map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
 }
@@ -269,6 +299,15 @@ mod tests {
         assert_eq!(name(std::ptr::null(), 0), (0, 0));
         // (Another test counts there too.)
         assert!(MISSING.load(Ordering::Relaxed) >= before + 4);
+        // Who has no word for none gets the first one.
+        let or_first = |skeleton: *const u8, number: i32| {
+            let mut out = 9;
+            // SAFETY: as above.
+            let name = unsafe { bone_or_first(skeleton, number, &mut out).add(0x1C).cast::<u32>().read() };
+            (name, out)
+        };
+        assert_eq!([0, 4, 5, 7, -1].map(|number| or_first(all, number)), [(100, 1), (201, 1), (100, 1), (100, 1), (100, 1)]);
+        assert_eq!(or_first(std::ptr::null(), 0), (0, 0));
         // A count that is none, and a piece that is not there.
         skeleton.set(PIECES_AT, &49u32.to_le_bytes());
         assert_eq!(name(skeleton.0.as_ptr(), 0), (0, 0));
@@ -340,6 +379,9 @@ mod tests {
         assert_eq!((site[1].mnemonic(), site[1].memory_displacement64()), (Mnemonic::Mov, 0x1C));
         assert_eq!(decode(t.named.rva, 5)[0].near_branch64(), t.named.target as u64);
         assert_eq!(decode(t.part.rva, 5)[0].near_branch64(), t.part.target as u64);
+        for &rva in t.unsure.iter().chain(t.unsure_or_none) {
+            assert_eq!(decode(rva, 5)[0].near_branch64(), t.bone.target as u64, "title+{rva:#x}");
+        }
         // What makes a part's reads the two of the object, asks for the skeleton, then for the bone.
         let makes = decode(t.part.target, t.part_code.entry.length());
         let calls: Vec<u64> = makes.iter().filter(|i| i.is_call_near()).map(|i| i.near_branch64()).collect();
