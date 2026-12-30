@@ -1653,8 +1653,16 @@ mod tests {
         // (and the options' own file, `emit::postfx`, in the key of what it changes alone)
         // (and the reflections' second translation, `emit::raw_reflections`, and `emit::class_bits`, likewise)
         // (and the nested joins of a Radeon's one program, `emit::amd::NESTS`)
-        assert_eq!(scoped.len(), 15);
+        // (and the counts of an Intel card's rays, `emit::amd::JOINED_ADDS`)
+        assert_eq!(scoped.len(), 16);
         assert!(scoped[8..].iter().all(|s| !core.contains(s) && !aux.contains(s)));
+        // Their tests are an auxiliary source more. The count of those below stands in the key of an AMD host, where a
+        // new number would cost its players every translation: the file is looked at here, and not counted there.
+        let tests = include_str!("lower/joined_adds_tests.rs");
+        assert_eq!(aux.iter().filter(|&&s| s == tests).count(), 1);
+        assert!(!core.contains(&tests) && !scoped.contains(&tests));
+        let aux: Vec<&str> = aux.iter().copied().filter(|&s| s != tests).collect();
+        let aux = aux.as_slice();
         let scoped = &scoped[..8];
         // option-only: end
         assert_eq!(scoped.len(), 8);
