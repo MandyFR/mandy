@@ -12,8 +12,7 @@
 //! long as others are done beside it, it costs nobody anything. But when none at all was done for [`NOTHING_DONE`], what is in hand is left to the game: it
 //! counts as what cannot be made here, and in play the driver may take as long as it wants for it, behind the game's back: draws wait for it as for any
 //! other, five seconds at the most, until it has been at it for half a minute; then none does. Once it is there it is kept.
-//!
-//! After Coroq (v1.6.0, `pipeline/offline/stuck.rs`, GPL-3.0-or-later, copyright (C) 2026 the Coroq contributors; NOTICE.md).
+// Adapted: see native/NOTICE.md (the origin, its version and its licence).
 use std::time::{Duration, Instant};
 
 use super::compiled::Name;
