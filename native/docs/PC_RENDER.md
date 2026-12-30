@@ -1877,7 +1877,9 @@ To compare: `LEONIDA_NATIVE_PATH_TRACING_SPLIT=0.5` leaves the left half of the 
 `LEONIDA_NATIVE_PATH_TRACING_PLANTS=0` leave out the clouds' shadow and what is done for plants. In the log, `path tracing: the first shadow of the sun by rays`
 says that it runs, and each reason for which a picture stays the engine's is there once.
 
-Not measured in the game yet.
+Measured in the game on 30/12/2026, RTX 4070 Laptop (8 GB), 2560x1440, DLSS Quality, Ray Reconstruction on in all, a drive by day and by night at 220 km/h: off 30.1 and
+30.3 frames a second, `lite` 29.9, `full` 28.3 and 28.8. Without Ray Reconstruction the same drive had 36.5. No fault was seen in 123 pictures of such a drive, one a
+second, with the left half as the engine has it. Not looked at yet: on foot, indoors, people close by.
 
 ## Generated pictures
 
