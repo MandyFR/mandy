@@ -414,16 +414,12 @@ impl Generation {
     }
 
     fn corrected_inputs(&self, list: &ID3D12GraphicsCommandList7, work: &Work) -> Option<[ID3D12Resource; 2]> {
+        // This leaves the prepared textures at COMMON and saves the picture for the next frame.
+        let prepared = self.distances(list, work);
         if self.car_enabled {
             let mut car = self.car.lock().unwrap_or_else(|e| e.into_inner());
-            match car.record(list, work) {
-                Ok(Some(corrected)) => {
-                    self.distances
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .left = None;
-                    return Some(corrected);
-                }
+            match car.record(list, work, prepared.as_ref()) {
+                Ok(Some(corrected)) => return Some(corrected),
                 Ok(None) => {}
                 Err(why) => {
                     static FAILED: Once = Once::new();
@@ -433,7 +429,7 @@ impl Generation {
                 }
             }
         }
-        self.distances(list, work)
+        prepared
     }
 
     /// Records the frame's depth as it was for the camera before, and its movements with those of shadows, at home. None: there was no such camera, or
