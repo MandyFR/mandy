@@ -866,7 +866,9 @@ pub fn run(
     };
     let strikes_now = Strikes { out: &bad_out, suspects: &suspect, struck: &struck, fallen: &fallen };
     let blame = blamer(&keys, &strikes_now, bad_fp, &answered, &state);
-    let over = || no_room.load(Ordering::Relaxed) || lock(&lost).is_too_often();
+    let finished = Finished::new(leonida_time_left::awake());
+    let stands = || finished.is_too_long_ago(leonida_time_left::awake());
+    let over = || no_room.load(Ordering::Relaxed) || lock(&lost).is_too_often() || stands();
     let note = |ended: Option<&str>| {
         if let Some(none) = ended.and_then(NoAnswer::ended) {
             lock(&lost).note(none, Instant::now());
@@ -878,6 +880,7 @@ pub fn run(
         let mut spent = 0.0;
         let ended = child_with(std::env::current_exe(), rest, None, None, &Mutex::default(), |n, ms, came| {
             spent += ms;
+            finished.one(leonida_time_left::awake());
             let there = matches!(came, 1 | 2);
             if ms >= SLOW_MS {
                 let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
@@ -962,7 +965,7 @@ pub fn run(
                             no_room.store(true, Ordering::Relaxed);
                             break;
                         }
-                        if lock(&lost).is_too_often() {
+                        if over() {
                             break;
                         }
                         let stop = drive(
@@ -1035,6 +1038,7 @@ pub fn run(
         let given_up = || lock(&fallen.todo).pop();
         one_by_one(aside, start_retry_on(), &interrupted, over, make, look, blame, given_up, std::thread::sleep);
     }
+    let stood = stands();
     drop(blame);
     if !interrupted.load(Ordering::Relaxed) {
         preparation.note(&lock(&work).took());
@@ -1110,8 +1114,12 @@ pub fn run(
         let [card, memory] = [NoAnswer::CardLost, NoAnswer::NoMemory].map(|why| lock(&lost).times_of(why));
         say!("while the pipelines were made the card was lost {card} times and the memory gone {memory} times; those left to the next start: {unmade}");
     }
-    if unmade > 0 && why.is_some() {
-        return Err(short(Short { unmade, ..Short::default() }, why).into());
+    let stood = stood && unmade > 0;
+    if stood {
+        say!("the driver finished none for {:.0} minutes: this precompile ends, {unmade} are left", Finished::MOST / 60.0);
+    }
+    if unmade > 0 && (why.is_some() || stood) {
+        return Err(short(Short { unmade, stood, ..Short::default() }, why).into());
     }
     // Leonida: then the pipeline blobs, where the game looks first. Those made for this translation go through
     // a process of their own that keeps their blobs (one whose blob is kept is passed over); by key.
@@ -1267,11 +1275,14 @@ pub(crate) struct Short {
     pub(crate) made: usize,
     /// What ended its processes last without a pipeline being to blame.
     pub(crate) why: Option<NoAnswer>,
+    /// It ended because the driver finished none for too long ([`Finished`]).
+    pub(crate) stood: bool,
 }
 
 impl std::fmt::Display for Short {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self.why {
+            _ if self.stood => "the graphics driver finished none for 20 minutes: ",
             Some(NoAnswer::CardLost) => "the graphics card was lost: ",
             Some(NoAnswer::NoMemory) => "the PC ran out of memory: ",
             None => "",
@@ -1288,6 +1299,27 @@ impl Short {
     /// where the card was lost under it, what was made is there: each process keeps its own.
     pub(crate) fn went_on(&self) -> bool {
         (self.unkept == 0 || self.why.is_some()) && self.made > 0 && self.made * 10 >= self.planned
+    }
+}
+
+/// When a pipeline was last finished in a precompile, made or not: in seconds the PC was awake ([`leonida_time_left::awake`]).
+struct Finished(Mutex<f64>);
+
+impl Finished {
+    /// When none was for so long, whatever was tried, the driver comes back from none: the precompile ends, as the store's processes do
+    /// ([`HUNG_MOST`]). One of them alone is taken for hung after [`LONGEST`].
+    const MOST: f64 = HUNG_MOST as f64;
+
+    fn new(now: f64) -> Finished {
+        Finished(Mutex::new(now))
+    }
+
+    fn one(&self, now: f64) {
+        *lock(&self.0) = now;
+    }
+
+    fn is_too_long_ago(&self, now: f64) -> bool {
+        now - *lock(&self.0) >= Finished::MOST
     }
 }
 
@@ -4147,6 +4179,30 @@ abc fp=00000000000000aa
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The driver hangs on whatever it is given: each costs three minutes, and that has an end once none at all was finished for twenty. As long as one is
+    /// now and then, by whichever worker, the others go on: that is a driver that works.
+    #[test]
+    fn a_driver_that_finishes_none_for_twenty_minutes_ends_the_precompile() {
+        let lot: Vec<usize> = (0..40).collect();
+        let hangs = |finishes: &dyn Fn(usize) -> bool| {
+            let (now, finished) = (std::cell::Cell::new(500.0), Finished::new(500.0));
+            let mut blamed = 0;
+            let make = |rest: &[usize]| {
+                let made = usize::from(finishes(rest[0]));
+                if made > 0 {
+                    finished.one(now.get());
+                }
+                now.set(now.get() + LONGEST.as_secs_f64());
+                (made, Some("hung for 180 s".to_owned()), rest.get(made).copied())
+            };
+            let end = drive(&lot, true, &AtomicBool::new(false), &mut Vec::new(), || finished.is_too_long_ago(now.get()), make, |_, _| blamed += 1, |_| ());
+            (end, blamed, (now.get() - 500.0) / 60.0)
+        };
+        assert_eq!(hangs(&|_| false), (Drive::Stop, 7, 21.0));
+        let (end, blamed, _) = hangs(&|n| n % 7 == 0);
+        assert_eq!((end, blamed), (Drive::Done, 34));
+    }
+
     /// Several of the first ones lose it, one behind the other: one from the end of the lot is made in between, so that the
     /// card is known to be well, and the worker comes to its end.
     #[test]
@@ -4234,7 +4290,7 @@ abc fp=00000000000000aa
     /// has less to do, so that there is an end to them.
     #[test]
     fn a_precompile_that_went_on_is_no_failure() {
-        let short = |made, unkept, why| Short { unmade: 1_000 - made, unkept, planned: 1_000, made, why };
+        let short = |made, unkept, why| Short { unmade: 1_000 - made, unkept, planned: 1_000, made, why, stood: false };
         assert!(short(100, 0, Some(NoAnswer::CardLost)).went_on() && short(999, 0, None).went_on());
         assert!(!short(99, 0, Some(NoAnswer::CardLost)).went_on() && !Short::default().went_on());
         // A store that failed is one, but not where the card was lost under it: what was made is there, each process keeps its own.

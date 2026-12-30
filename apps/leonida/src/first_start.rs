@@ -963,7 +963,7 @@ mod tests {
     /// The card is lost now and then on some PCs: a start that made its part is no failure, however many there are.
     #[test]
     fn an_attempt_that_went_on_is_no_failure_and_the_count_begins_anew() {
-        let short = |made, why| anyhow::Error::from(Short { unmade: 1_000 - made, unkept: 0, planned: 1_000, made, why });
+        let short = |made, why| anyhow::Error::from(Short { unmade: 1_000 - made, planned: 1_000, made, why, ..Default::default() });
         let lost = Some(NoAnswer::CardLost);
         assert_eq!(note_after(&Err(short(300, lost)), false), Some(WENT_ON));
         assert_eq!(note_after(&Err(short(300, lost).context("the precompile")), false), Some(WENT_ON));
