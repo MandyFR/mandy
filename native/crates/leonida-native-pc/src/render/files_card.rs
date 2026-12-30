@@ -262,10 +262,10 @@ impl Stretches {
 
 /// Whether a heap of `heap` bytes is to become empty for want of room: one on the card (`Some(false)`), or one beside it, for there is room again
 /// (`Some(true)`). `left`: see [`Card::left`].
-fn turns(wanted: bool, left: i64, heap: u64) -> Option<bool> {
+fn turns(wanted: bool, left: i64, comfort: i64, heap: u64) -> Option<bool> {
     if left == i64::MAX {
         None
-    } else if left >= COMFORT + heap as i64 {
+    } else if left >= comfort + heap as i64 {
         Some(true)
     } else {
         (wanted && left < 0).then_some(false)
@@ -282,7 +282,7 @@ struct ForBack {
 impl ForBack {
     /// `beside`: a new heap lies beside the card once that is near its limit ([`limit::left`]), and a texture that moves there has gained nothing.
     fn of(used: u64, room: u64, beside: bool, stops: bool) -> ForBack {
-        let on_card = !stops || !beside || limit::left([used, room]) >= HEAP[1] as i64;
+        let on_card = !stops || !beside || limit::left_for_files([used, room]) >= HEAP[1] as i64;
         ForBack { begin: used + ROOM <= room && on_card, go_on: !stops || used + HEAP[1] <= room && on_card }
     }
 }
@@ -953,6 +953,7 @@ pub(super) struct Card {
     back: Mutex<(Back, u64)>,
     /// What is left until textures go beside the card ([`limit::left`]), less what was made since that was looked at.
     left: AtomicI64,
+    fullness: Mutex<limit::Fullness>,
     room: Mutex<Room>,
     /// Whoever makes another buffer for rows. (Never kept while waiting for the card: the worker may wait for it.)
     widen: Mutex<()>,
@@ -1036,6 +1037,7 @@ impl Card {
                 keep_heaps: AtomicBool::new(crate::panels::on_wine()),
                 back: Mutex::default(),
                 left: AtomicI64::new(i64::MAX),
+                fullness: Mutex::default(),
                 room: Mutex::default(),
                 snapshots: Arc::new(SnapshotPool::default()),
                 jobs: slow::Kept::new("the textures' jobs", None, Jobs::default()),
@@ -1089,7 +1091,9 @@ impl Card {
                 Some(Moves::Together) => false,
                 Some(Moves::Away(_)) => !full,
             };
-            for beside in [false, true].into_iter().take(1 + usize::from(full)) {
+            // (What leaves its heap because the card is over its limit leaves the card: in another heap's hole it would be in the way of the next.)
+            let leaves = full && matches!(moves, Some(Moves::Away(None))) && self.left.load(Relaxed) < 0 && limit::ordinary_has(size);
+            for beside in [false, true].into_iter().take(1 + usize::from(full)).skip(usize::from(leaves)) {
                 for (n, h) in heaps[kind].iter_mut().enumerate() {
                     if let Some(h) = h
                         && h.beside == beside
@@ -1337,8 +1341,10 @@ impl Card {
                 busy |= closing > 0;
                 continue;
             }
-            if closing == 0
-                && let Some(from) = turns(limit::beside(), self.left.load(Relaxed), HEAP[kind])
+            // (Far over the limit three at a time: Windows does not wait until they have gone one after the other.)
+            let far = limit::beside() && self.left.load(Relaxed) < -(limit::FAR as i64);
+            if closing < if far { 3 } else { 1 }
+                && let Some(from) = turns(limit::beside(), self.left.load(Relaxed), limit::comfort(COMFORT), HEAP[kind])
                 && (from || limit::ordinary_has(HEAP[kind]))
                 && let Some(h) = heaps.iter_mut().flatten().filter(|h| h.beside == from && rested(h) && h.bytes == HEAP[kind]).min_by_key(|h| h.used)
             {
@@ -1460,7 +1466,10 @@ impl Card {
         // memory came after 30 ms.)
         let (room, used) = (limit::of(super::card::pretended(info.Budget)), info.CurrentUsage);
         self.short.store(used + SHORT > room, Relaxed);
-        self.left.store(limit::left([used, room]), Relaxed);
+        if !self.keep_heaps.load(Relaxed) {
+            lock(&self.fullness).look([used, room]);
+        }
+        self.left.store(limit::left_for_files([used, room]), Relaxed);
         Some((room, used))
     }
 
@@ -3406,8 +3415,57 @@ mod tests {
     }
 
     /// With no room left on the card textures go beside it, and come back when there is room; they are the same everywhere.
+    /// Whether textures may lie beside the card is one switch for all: one test at a time has it on.
+    static ALONE_BESIDE: Mutex<()> = Mutex::new(());
+
+    /// What leaves a heap for want of room does not go into the holes of the other heaps on the card: each heap is emptied once.
+    #[test]
+    fn what_leaves_a_card_that_is_too_full_leaves_it_at_once() {
+        let _alone = lock(&ALONE_BESIDE);
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        card.keep_heaps.store(false, Relaxed);
+        let mut worker = Worker::default();
+        let k = described(3, 1024, 1024, 1, 11, 98);
+        let l = tiles::layout(&k).expect("a layout");
+        let (tiled, painted) = painted(&l, 5);
+        let read = Read { bytes: &tiled, offset: 0, image: &l, shift: 0 };
+        let mut textures = Vec::new();
+        while card.memory().0 < 5 * HEAP[1] {
+            let t = Tex::new(&card, &k, &l, 0);
+            let upload = card.lay(&t, &read, &read.pieces((0, l.desc.mips)).0).expect("room").0;
+            card.send(Job { handle: textures.len() as u64, into: t.clone(), uploads: vec![upload], kept: None, since: Instant::now() });
+            settle(&card, &mut worker);
+            textures.push(t);
+        }
+        // (A hole for every fourth.)
+        let mut n = 0;
+        textures.retain(|_| {
+            n += 1;
+            n % 4 != 0
+        });
+        settle(&card, &mut worker);
+        let heaps = card.memory().0 / HEAP[1];
+        limit::set_beside(true);
+        card.left.store(-1, Relaxed);
+        let began = Instant::now();
+        while card.memory().0 > 0 && began.elapsed() < Duration::from_secs(10) {
+            worker.turn(&card, &mut |_| ());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (left, emptied) = (card.memory().0, card.counts.emptied.load(Relaxed));
+        limit::set_beside(false);
+        assert_eq!(left, 0, "{}", card.line());
+        assert!(emptied <= heaps + 1, "{emptied} heaps emptied of {heaps}: {}", card.line());
+        for t in &textures {
+            assert_eq!(card.read(t, &l, 0).expect("read"), painted[&(0, 0)]);
+        }
+        assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0), "{:?}", lock(&card.failures));
+    }
+
     #[test]
     fn what_the_card_has_no_room_for_lies_beside_it() {
+        let _alone = lock(&ALONE_BESIDE);
         let Some(gpu) = Gpu::get() else { return };
         let card = Card::new(&gpu.device).expect("a card");
         card.keep_heaps.store(false, Relaxed);
@@ -4513,6 +4571,7 @@ mod tests {
     /// each other their textures for good.
     #[test]
     fn what_goes_beside_the_card_does_not_go_into_the_empty_heap() {
+        let _alone = lock(&ALONE_BESIDE);
         let Some(gpu) = Gpu::alone() else { return };
         let card = Card::new(&gpu.device).expect("a card");
         card.keep_heaps.store(false, Relaxed);
@@ -4573,6 +4632,7 @@ mod tests {
     /// The card is over its limit, and textures go beside it: also while new ones come all the time its heaps go back to Windows, one after the other.
     #[test]
     fn over_its_limit_the_card_gives_its_heaps_back_while_textures_come() {
+        let _alone = lock(&ALONE_BESIDE);
         let Some(gpu) = Gpu::alone() else { return };
         let card = Card::new(&gpu.device).expect("a card");
         card.keep_heaps.store(false, Relaxed);

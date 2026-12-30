@@ -5,7 +5,10 @@
 //! show it, so what other programs hold comes off it ([`others_hold`]); a card of 12 GB with 8 asked for had 8.9 in use else. And with [`set_beside`] the textures of the
 //! files go into ordinary memory where the card would come nearer than a tenth to that: the card reads them there over the bus, which is slow, but
 //! what it draws into and its structures for rays keep their places. (Without it Windows chooses what goes, and brings it back late.)
+//!
+//! Unasked they go there only from a card that has more in use than Windows gives, and stays so ([`Fullness`]).
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -17,6 +20,19 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// They follow by steps of this at the least: what others hold goes up and down a little all the time.
 const STEP: u64 = 128 << 20;
 static BESIDE: AtomicBool = AtomicBool::new(false);
+/// The card has been over its limit for a while: textures go beside it though nobody asked for that. (origin: NOTICE.md)
+static OVER: AtomicBool = AtomicBool::new(false);
+/// So much too many is nothing yet, for so long; and with [`FAR`] too many it does not take that long.
+const MARGIN: u64 = 64 << 20;
+const LASTS: Duration = Duration::from_secs(3);
+pub(super) const FAR: u64 = 256 << 20;
+const LASTS_FAR: Duration = Duration::from_millis(500);
+/// It ends when so much has been free for so long.
+const ROOMY: u64 = 1 << 30;
+const ROOMY_LASTS: Duration = Duration::from_secs(20);
+/// Unasked, only what does not fit goes, for each of them costs time there: so much stays free, and they come back with so much more.
+const CLOSE: u64 = 64 << 20;
+const COMFORT_CLOSE: i64 = 64 << 20;
 /// So much stays free under the limit at the least.
 const FREE: u64 = 512 << 20;
 /// So much of the PC's memory, and of what Windows can promise of it, is left to others.
@@ -38,7 +54,54 @@ pub(crate) fn set_beside(on: bool) {
 }
 
 pub(crate) fn beside() -> bool {
-    BESIDE.load(Relaxed)
+    BESIDE.load(Relaxed) || OVER.load(Relaxed)
+}
+
+/// Whether they go there only because the card is over its limit.
+fn unasked() -> bool {
+    OVER.load(Relaxed) && !BESIDE.load(Relaxed)
+}
+
+/// How much has to be free besides before textures come back, where those who asked for it want `asked`.
+pub(super) fn comfort(asked: i64) -> i64 {
+    if unasked() { COMFORT_CLOSE } else { asked }
+}
+
+/// Since when the card has been over its limit, or roomy again.
+#[derive(Default)]
+pub(super) struct Fullness {
+    over: bool,
+    since: Option<Instant>,
+}
+
+impl Fullness {
+    /// With `used` bytes of a limit of `room` at `now`: whether the card counts as too full.
+    fn step(&mut self, [used, room]: [u64; 2], now: Instant) -> bool {
+        let (turns, lasts) = match self.over {
+            true => (used + ROOMY <= room, ROOMY_LASTS),
+            false => (used > room + MARGIN, if used > room + FAR { LASTS_FAR } else { LASTS }),
+        };
+        if !turns {
+            self.since = None;
+        } else if now.saturating_duration_since(*self.since.get_or_insert(now)) >= lasts {
+            *self = Fullness { over: !self.over, since: None };
+        }
+        self.over
+    }
+
+    /// The same for the game (`LEONIDA_NATIVE_CARD_RELIEF=0`: never).
+    pub(super) fn look(&mut self, memory: [u64; 2]) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| super::stays_on("LEONIDA_NATIVE_CARD_RELIEF") && !super::card::shares_memory()) {
+            return;
+        }
+        let over = self.step(memory, Instant::now());
+        if OVER.swap(over, Relaxed) != over {
+            let [used, room] = memory.map(|bytes| bytes >> 20);
+            let what = if over { "too full: textures of the files go beside it until the rest fits" } else { "roomy again: they stay on it" };
+            tracing::info!("PC renderer: the card's memory ({used} of {room} MiB) is {what}");
+        }
+    }
 }
 
 /// Whether the player has set one.
@@ -78,6 +141,11 @@ pub(super) fn left([used, room]: [u64; 2]) -> i64 {
     line as i64 - used as i64
 }
 
+/// The same for the textures of the files, which only make as much room as it takes where nobody asked for more.
+pub(super) fn left_for_files([used, room]: [u64; 2]) -> i64 {
+    if unasked() { room.saturating_sub(CLOSE) as i64 - used as i64 } else { left([used, room]) }
+}
+
 /// Memory of the PC's own that only the card uses.
 pub(super) fn ordinary() -> D3D12_HEAP_PROPERTIES {
     D3D12_HEAP_PROPERTIES {
@@ -115,6 +183,21 @@ mod tests {
     fn the_game_gets_what_others_leave_and_seven_eighths_at_the_least() {
         const MIB: u64 = 1 << 20;
         assert_eq!([0, 900, 3000].map(|others| ours(8192 * MIB, others * MIB) / MIB), [8192, 7292, 7168]);
+    }
+
+    #[test]
+    fn a_card_that_stays_over_its_limit_is_too_full_until_it_has_been_roomy() {
+        const ROOM: u64 = 5845;
+        let begins = Instant::now();
+        let mut card = Fullness::default();
+        let mut at = |used: u64, ms: u64| card.step([used << 20, ROOM << 20], begins + Duration::from_millis(ms));
+        assert!(!at(ROOM + 60, 0) && !at(ROOM + 60, 60_000), "within the margin");
+        assert!(!at(ROOM + 100, 61_000) && !at(ROOM, 63_000) && !at(ROOM + 100, 64_000) && !at(ROOM + 100, 66_900), "it passed once: anew");
+        assert!(at(ROOM + 100, 67_000));
+        assert!(at(ROOM - 500, 70_000) && at(ROOM - 500, 200_000), "that is not roomy");
+        assert!(at(ROOM - 1024, 201_000) && at(ROOM - 1024, 220_900) && !at(ROOM - 1024, 221_000));
+        // As a player's card was.
+        assert!(!at(ROOM + 525, 230_000) && !at(ROOM + 525, 230_400) && at(ROOM + 525, 230_500));
     }
 
     #[test]

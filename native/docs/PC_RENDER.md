@@ -716,6 +716,11 @@ only samples them, and they are far more than anything else. As soon as there is
 gives its textures back and they come again into the card. 2 GiB of the PC's memory stay free. The log's line of the files' textures ends with
 "N MiB of heaps beside the card". What it costs in frames is not measured.
 
+Without it the same happens to a card that is too full: more than 64 MiB over what Windows gives for three seconds, or more than 256 MiB for half a second.
+Then only as many textures go as it takes to have 64 MiB free, up to three heaps at a time, and they come back as soon as another 64 MiB are. Otherwise Windows
+chooses what goes, and does not bring it back. It ends when a gigabyte has been free for 20 seconds; the log says when it begins and ends. Not on a card that
+shares the PC's memory, and not under Wine. `LEONIDA_NATIVE_CARD_RELIEF=0`: never.
+
 F3 names what nobody shows any more and only stays while there is room "KEPT FOR LATER", beside the files' textures. It fills a card up to 1 GiB below what
 Windows gives (one of 24 GB up to 3.3 GiB below), and goes first when anything needs the room; so it does not count where F3 decides whether to write the card's memory in red.
 
