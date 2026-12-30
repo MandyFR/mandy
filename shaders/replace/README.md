@@ -57,6 +57,15 @@ A source that traces is compiled behind `sound_rays.hlsli` there: a ray that com
 meets nothing and never reaches the card, for Radeon cards were lost at times where the title traces such rays. A source calls
 `TraceRayInline` on a ray that has a name, for the header's macro reads it more than once.
 
+## The builds with sound rays
+
+An Intel card under Windows and a Radeon under Wine take a build of their own of each source that traces, in `sound-rays/`: with
+the floats of the folder's own, and behind `sound_rays.hlsli` too, which looks at the ends of a ray there as well (`SOUND_ENDS`):
+the sources ask of them by `<`, and a compiler may take a fast float to be a number. Direct3D does not say what a card is to do
+with a ray that has no place, no way or no ends. An Intel card's have the typed atomics (`sound-rays/typed-atomics/`) and the
+large view heap too. `LEONIDA_RAY_SOUND=0` takes the builds beside them. NVIDIA's cards, and a Radeon under Windows, take none of
+these and prepare nothing again when they change.
+
 ## The builds whose rays all miss
 
 A card below DirectX ray tracing 1.1 (a GTX 1660) takes no program with a `RayQuery`, so each source that traces is compiled

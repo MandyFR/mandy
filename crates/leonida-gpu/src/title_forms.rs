@@ -40,6 +40,13 @@ const NOT_ON_A_RADEON: [&str; 4] = [
     "191ecaed66eea3b1.compute",
 ];
 
+/// The folder of the builds an Intel card takes under Windows, and a Radeon under Wine, of every replacement that traces: the
+/// same sources behind `shaders/replace/sound_rays.hlsli`, so that a ray without a place, a way or sound ends meets nothing
+/// and never reaches the card. In it the builds of the folder's own, with those for the large view heap beside them where an
+/// Intel card takes them, and in a folder of the same name those with typed atomics ([`RAW_ATOMICS`]), an Intel card's.
+/// (A Radeon under Windows has the like in [`EXACT`].) No other card takes one, or knows of them.
+const SOUND: &str = "sound-rays";
+
 /// The folder of the builds a card without ray queries takes (below DirectX ray tracing 1.1), of every replacement that
 /// traces: the same sources with a `RayQuery` of ours in place of the card's, whose rays find nothing
 /// (`shaders/replace/no_rays.hlsli`). Such a card's driver refuses the others. Without the `fast` flag, as [`EXACT`], for

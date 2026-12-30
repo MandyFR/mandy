@@ -202,6 +202,9 @@ struct File {
     /// The same source compiled without the `fast` flag ([`EXACT`]), which a Radeon takes under Windows
     /// ([`takes_exact`]); for the portable view heap alone.
     exact: Option<Box<File>>,
+    /// The same source compiled so that the card is given sound rays alone ([`SOUND`], its own `wide` beside it), for the
+    /// cards that take those ([`takes_sound_rays`]).
+    sound: Option<Box<File>>,
     /// The same source compiled with rays that all miss ([`NO_RAYS`], its own `wide` beside it), for a card that has no ray
     /// queries. It declares no structure.
     no_rays: Option<Box<File>>,
@@ -258,6 +261,9 @@ static TYPED_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 
 /// The same of the builds a Radeon takes ([`EXACT`]).
 static EXACT_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
+
+/// The same of the builds that give the card sound rays alone ([`SOUND`]).
+static SOUND_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 
 /// The same of the builds a card without ray queries takes ([`NO_RAYS`]).
 static NO_RAYS_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
@@ -324,6 +330,10 @@ pub(crate) fn identity() -> [u8; 32] {
             if takes_exact(&host) {
                 hash.update(EXACT_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
             }
+            // And those that give it sound rays alone, on the cards that take them.
+            if takes_sound_rays(&host) {
+                hash.update(SOUND_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
+            }
             // And those of a card without ray queries, likewise.
             if host.rays_miss {
                 hash.update(NO_RAYS_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
@@ -370,6 +380,14 @@ fn exact_identity(dir: &Path) -> [u8; 32] {
     identity_of(dir, &subs.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
+/// [`folder_identity`] of the builds that give the card sound rays alone ([`SOUND`]).
+fn sound_identity(dir: &Path) -> [u8; 32] {
+    let typed = TITLE_FORMS.iter().filter(|(switch, _)| *switch == RAW_ATOMICS).map(|(_, folder)| format!("/{folder}"));
+    let within = std::iter::once(String::new()).chain(typed);
+    let subs: Vec<String> = within.flat_map(|at| ["", "/heap-2097152"].map(|heap| format!("{SOUND}{at}{heap}"))).collect();
+    identity_of(dir, &subs.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
 /// [`folder_identity`] of the builds a card without ray queries takes ([`NO_RAYS`]).
 fn no_rays_identity(dir: &Path) -> [u8; 32] {
     identity_of(dir, &[NO_RAYS, &format!("{NO_RAYS}/heap-2097152")])
@@ -405,11 +423,12 @@ fn identity_of(dir: &Path, subs: &[&str]) -> [u8; 32] {
 }
 
 /// The list of what the build made ([`MADE_LIST`]) as every card's identity takes it: without the builds that are an
-/// Intel card's alone ([`RAW_ATOMICS`]), a Radeon's ([`EXACT`]), an old card's ([`NO_RAYS`]), an option's ([`ASKED_FORMS`])
-/// or a switch's ([`MESHES`]), for which nobody else is to go over their pipelines again.
+/// Intel card's alone ([`RAW_ATOMICS`]), a Radeon's ([`EXACT`]), an old card's ([`NO_RAYS`]), those that give a card sound rays
+/// alone ([`SOUND`]), an option's ([`ASKED_FORMS`]) or a switch's ([`MESHES`]), for which nobody else is to go over their
+/// pipelines again.
 fn without_typed(list: &[u8]) -> Vec<u8> {
     let typed = TITLE_FORMS.iter().filter(|(switch, _)| *switch == RAW_ATOMICS);
-    let folders: Vec<&str> = typed.chain(ASKED_FORMS).map(|(_, folder)| *folder).chain([EXACT, NO_RAYS, MESHES]).collect();
+    let folders: Vec<&str> = typed.chain(ASKED_FORMS).map(|(_, folder)| *folder).chain([EXACT, SOUND, NO_RAYS, MESHES]).collect();
     let within = |line: &[u8], folder: &str| line.strip_prefix(folder.as_bytes()).is_some_and(|rest| rest.starts_with(b"/"));
     let theirs = |line: &&[u8]| folders.iter().any(|folder| within(line, folder));
     list.split_inclusive(|&b| b == b'\n').filter(|line| !theirs(line)).collect::<Vec<_>>().concat()
@@ -894,6 +913,8 @@ fn sun_shadows_replaced(host: &Host) -> bool {
 struct Host {
     amd: bool,
     nvidia: bool,
+    /// An Intel card under Windows (`leonida_shader::emit::host_intel`).
+    intel: bool,
     wine: bool,
     /// The widest wave, in lanes (0 before the host device is made, offline).
     max_wave: u32,
@@ -903,6 +924,8 @@ struct Host {
     shadows_asked: bool,
     /// `LEONIDA_EXACT_REPLACEMENTS`: on unless `0`, `off`, `false` or `no`.
     exact_asked: bool,
+    /// `LEONIDA_RAY_SOUND`: on unless it says no, as the translations of the same programs have it.
+    sound_asked: bool,
     /// [`tires_the_compiler`], unless [`sun_shadows_forced`] (false before the host device is made, offline).
     tired_compiler: bool,
     /// Its driver takes no ray query, and it gets the builds without ([`rays_miss`]; false before the host device is made,
@@ -951,7 +974,9 @@ impl Host {
             shadows_asked: *SHADOWS_ASKED.get_or_init(asked),
             amd: leonida_shader::emit::host_amd(),
             nvidia: leonida_shader::emit::host_nvidia(),
+            intel: leonida_shader::emit::host_intel(),
             wine: crate::host::on_wine(),
+            sound_asked: leonida_shader::emit::amd::RAY_SOUND.asked() != Some(false),
             max_wave: leonida_shader::emit::host_max_wave(),
             null_slot: leonida_shader::emit::view_heap_limit(),
         }
@@ -988,14 +1013,33 @@ fn takes_exact(host: &Host) -> bool {
     host.amd && !host.wine && host.exact_asked
 }
 
+/// Whether `host` takes the replacements that give it sound rays alone ([`SOUND`]): an Intel card under Windows and a Radeon
+/// under Wine, unless `LEONIDA_RAY_SOUND` says no. Direct3D says of no ray without a place or a way what a card is to do with
+/// it, and Radeons were lost over such rays; nobody has seen one do harm on an NVIDIA card, which gets every ray as before. A
+/// Radeon under Windows has the like in its own builds ([`takes_exact`]).
+fn takes_sound_rays(host: &Host) -> bool {
+    (host.intel || host.amd && host.wine) && host.sound_asked
+}
+
+/// The build of `file` that gives the card sound rays alone, where `host` takes those and there is one for its view heap; else
+/// `file`. (A Radeon has the large heap only where `LEONIDA_UNCAPPED_VIEWS` asks for it, and some programs no such build there.)
+fn with_sound_rays<'a>(file: &'a File, host: &Host) -> &'a File {
+    let fits = |sound: &&File| host.null_slot != LARGE_HEAPS_NULL_SLOT || sound.wide.is_some();
+    file.sound.as_deref().filter(|_| takes_sound_rays(host)).filter(fits).unwrap_or(file)
+}
+
+/// The null slot of the large view heap (2,097,152 views).
+const LARGE_HEAPS_NULL_SLOT: u32 = (1 << 21) - 1;
+
 fn pick_heap_variant(file: &File) -> Option<&File> {
-    pick_heap_variant_for(file, leonida_shader::emit::view_heap_limit(), takes_exact(&Host::now()))
+    let host = Host::now();
+    pick_heap_variant_for(with_sound_rays(file, &host), host.null_slot, takes_exact(&host))
 }
 
 /// The build of `file` for a view heap whose null slot is `null_slot`, and without the `fast` flag where `exact` asks for
 /// it and there is one. (No Radeon has the large heap unless `LEONIDA_UNCAPPED_VIEWS` asks for it: that has none.)
 fn pick_heap_variant_for(file: &File, null_slot: u32, exact: bool) -> Option<&File> {
-    if null_slot == (1 << 21) - 1 {
+    if null_slot == LARGE_HEAPS_NULL_SLOT {
         return file.wide.as_deref();
     }
     Some(file.exact.as_deref().filter(|_| exact).unwrap_or(file))
@@ -1148,6 +1192,7 @@ pub fn open() -> Result<(), String> {
             let _ = TITLE_IDENTITY.set(title_identity(&dir, |switch| switch == RAW_ATOMICS || steady(switch)));
             let _ = TYPED_IDENTITY.set(title_identity(&dir, |switch| switch != RAW_ATOMICS));
             let _ = EXACT_IDENTITY.set(exact_identity(&dir));
+            let _ = SOUND_IDENTITY.set(sound_identity(&dir));
             let _ = NO_RAYS_IDENTITY.set(no_rays_identity(&dir));
             // The raw versions of the shadows' programs, only where they may be used.
             if crate::raw_shadows::mode() != crate::raw_shadows::Mode::Off {
@@ -1654,6 +1699,14 @@ fn load_od(
     Some(Box::new(od))
 }
 
+/// The build of `base` in `dir` ([`SOUND`] or a folder in it, its own `wide` beside it) that gives the card sound rays alone, if
+/// there is one.
+fn load_sound(made: &Made, dir: &Path, fname: &std::ffi::OsStr, base: &File, refused: &mut u64) -> Option<Box<File>> {
+    let mut sound = load_variant(made, &dir.join(fname), base, SOUND, refused)?;
+    sound.wide = load_variant(made, &dir.join("heap-2097152").join(fname), base, "sound-rays wide", refused).map(Box::new);
+    Some(Box::new(sound))
+}
+
 /// The build of `base` in `dir` ([`NO_RAYS`], its own `wide` beside it) whose rays all miss, if there is one: it has the
 /// structures of `base` nowhere in it, so none is bound for it.
 fn load_no_rays(made: &Made, dir: &Path, fname: &std::ffi::OsStr, base: &File, refused: &mut u64) -> Option<Box<File>> {
@@ -1681,6 +1734,7 @@ fn attach_variants(made: &Made, files: &mut HashMap<(String, &'static str), File
         file.wide = load_variant(made, &dir.join("heap-2097152").join(&fname), file, "wide", refused).map(Box::new);
         file.od = load_od(made, dir, &fname, file, "-Od", refused);
         file.exact = load_variant(made, &dir.join(EXACT).join(&fname), file, EXACT, refused).map(Box::new);
+        file.sound = load_sound(made, &dir.join(SOUND), &fname, file, refused);
         file.no_rays = load_no_rays(made, &dir.join(NO_RAYS), &fname, file, refused);
         let unguarded_dir = dir.join("committed-unguarded");
         if let Some(mut unguarded) = load_variant(made, &unguarded_dir.join(&fname), file, "unguarded", refused) {
@@ -1697,6 +1751,7 @@ fn attach_variants(made: &Made, files: &mut HashMap<(String, &'static str), File
             title.od = load_od(made, &dir, &fname, file, &format!("{folder} -Od"), refused);
             let exact = made.dir.join(EXACT).join(folder).join(&fname);
             title.exact = load_variant(made, &exact, file, &format!("{folder} {EXACT}"), refused).map(Box::new);
+            title.sound = load_sound(made, &made.dir.join(SOUND).join(folder), &fname, file, refused);
             file.title.push((switch, Box::new(title)));
         }
     }
@@ -1918,6 +1973,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         unguarded: None,
         title: Vec::new(),
         exact: None,
+        sound: None,
         no_rays: None,
     };
     Ok(((hash, stage), file))
@@ -2839,11 +2895,13 @@ mod tests {
         let host = |amd, wine, max_wave, null_slot| Host {
             amd,
             nvidia: !amd,
+            intel: false,
             wine,
             max_wave,
             null_slot,
             shadows_asked: false,
             exact_asked: true,
+            sound_asked: true,
             tired_compiler: false,
             rays_miss: false,
         };
@@ -3435,7 +3493,7 @@ mod tests {
 
         let files = super::read(dir.path()).unwrap();
         let file = |hash: &str| &files[&(hash.to_owned(), "compute")];
-        let with = Host { amd: false, nvidia: true, wine: false, max_wave: 32, null_slot: 999_999, shadows_asked: false,
+        let with = Host { amd: false, nvidia: true, intel: false, sound_asked: true, wine: false, max_wave: 32, null_slot: 999_999, shadows_asked: false,
             exact_asked: true, tired_compiler: false, rays_miss: false };
         let without = Host { rays_miss: true, ..with };
         for hash in [traces, plain] {
@@ -3451,6 +3509,80 @@ mod tests {
                 assert!(taken.views.is_empty() && !taken.heap, "no structure is bound for it");
             }
         }
+    }
+
+    /// The builds that give the card sound rays alone (`sound-rays/`): an Intel card takes them, its typed atomics' too and for
+    /// either view heap, and a Radeon under Wine. NVIDIA's cards and a Radeon under Windows take what they took, and go over
+    /// nothing again when those builds come or change.
+    #[test]
+    fn the_builds_with_sound_rays_are_intels_and_a_radeons_under_wine() {
+        use super::Host;
+        let container = empty_compute();
+        let (typed, traces, plain) = ("0000000000000001", "0000000000000002", "0000000000000003");
+        let name = |hash: &str| format!("{hash}.compute.dxil");
+        let dir = tempfile::tempdir().unwrap();
+        let put = |sub: &str, hash: &str, bytes: &[u8]| {
+            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+            std::fs::write(dir.path().join(sub).join(name(hash)), bytes).unwrap();
+        };
+        for sub in ["", "heap-2097152", "exact"] {
+            for hash in [typed, traces, plain] {
+                put(sub, hash, &container);
+            }
+        }
+        for sub in ["typed-atomics", "typed-atomics/heap-2097152"] {
+            put(sub, typed, &container);
+        }
+        std::fs::write(dir.path().join(format!("{traces}.compute.views")), "0 1 0\nheap\n").unwrap();
+        let everyones = || {
+            let forms = [false, true].map(|on| super::title_identity(dir.path(), |_| on));
+            (super::folder_identity(dir.path()), forms, super::exact_identity(dir.path()), super::no_rays_identity(dir.path()))
+        };
+        let (before, mut id) = (everyones(), super::sound_identity(dir.path()));
+        let builds = [("sound-rays", typed), ("sound-rays", traces), ("sound-rays/heap-2097152", traces), ("sound-rays/typed-atomics", typed),
+            ("sound-rays/typed-atomics/heap-2097152", typed)];
+        for (sub, hash) in builds {
+            for bytes in [&b"another"[..], &container] {
+                put(sub, hash, bytes);
+                let with = super::sound_identity(dir.path());
+                assert_ne!(with, id, "{sub} counts for a card that takes them");
+                id = with;
+            }
+        }
+        assert_eq!(everyones(), before, "and for no other card");
+        let list: &[u8] = b"a.dxil\nsound-rays/a.dxil\nsound-rays/typed-atomics/heap-2097152/a.dxil\n";
+        assert_eq!(super::without_typed(list), b"a.dxil\n", "nor does the list of what was made");
+
+        let files = super::read(dir.path()).unwrap();
+        let taken = |hash: &str, host: &Host| {
+            let own = &files[&(hash.to_owned(), "compute")];
+            // (Its atomics are typed on an Intel card alone: `steady`.)
+            let file = super::with_sound_rays(super::pick_title_form(own, |switch| switch != super::RAW_ATOMICS || !host.intel), host);
+            let file = super::pick_heap_variant_for(file, host.null_slot, super::takes_exact(host)).expect("a build");
+            assert_eq!((file.views.is_empty(), file.heap), (hash != traces, hash == traces), "the files beside it are its too");
+            file.path.parent().unwrap().strip_prefix(dir.path()).unwrap().to_str().unwrap().replace('\\', "/")
+        };
+        let nvidia = Host { amd: false, nvidia: true, intel: false, sound_asked: true, wine: false, max_wave: 32, null_slot: 999_999, shadows_asked: false,
+            exact_asked: true, tired_compiler: false, rays_miss: false };
+        let intel = Host { nvidia: false, intel: true, ..nvidia };
+        let radeon = Host { nvidia: false, amd: true, ..nvidia };
+        let large = |host: Host| Host { null_slot: (1 << 21) - 1, ..host };
+        let of = |host: Host| [typed, traces, plain].map(|hash| taken(hash, &host));
+        assert_eq!(of(intel), ["sound-rays/typed-atomics", "sound-rays", ""]);
+        assert_eq!(of(large(intel)), ["sound-rays/typed-atomics/heap-2097152", "sound-rays/heap-2097152", "heap-2097152"]);
+        let under_wine = Host { wine: true, ..radeon };
+        assert_eq!(of(under_wine), ["sound-rays", "sound-rays", ""]);
+        assert_eq!(of(large(under_wine)), ["heap-2097152", "sound-rays/heap-2097152", "heap-2097152"], "one that has no such build for it");
+        assert_eq!(of(nvidia), [""; 3]);
+        assert_eq!(of(large(nvidia)), ["heap-2097152"; 3]);
+        assert_eq!(of(Host { wine: true, ..nvidia }), [""; 3]);
+        assert_eq!(of(radeon), ["exact"; 3], "a Radeon under Windows");
+        // The switch, for a comparison.
+        assert_eq!(of(Host { sound_asked: false, ..intel }), ["typed-atomics", "", ""]);
+        // (They look at the rays' ends too. Nothing in the compiled code says so: the build tells the compiler.)
+        let build = include_str!("../../../apps/leonida/build.rs").replace("\r\n", "\n");
+        assert!(build.contains("if form == Form::Sound {\n        command.arg(SOUND_ENDS);\n") && build.contains("const SOUND_ENDS: &str = \"-DSOUND_ENDS\";"));
+        assert_eq!(of(Host { sound_asked: false, ..under_wine }), [""; 3]);
     }
 
     /// A source with a switch of `TITLE_FORMS` says what it is without it: the switch is 1 in it unless the build says
