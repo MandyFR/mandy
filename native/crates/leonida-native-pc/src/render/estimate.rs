@@ -593,6 +593,7 @@ impl Recorder {
         let Some((p, pipeline)) = self.passes().and_then(|p| Some((p, p.mirror(&r.device, format)?))) else { return false };
         let slot = self.ring_slots(1);
         r.views.own(slot, c.object, &c.shape, c.words.as_ref(), false);
+        r.views.copy(self.heap, slot, slot, 1);
         self.tracker.visit(&from, Range::whole(&from));
         self.tracker.memory();
         self.tracker.emit(list);
