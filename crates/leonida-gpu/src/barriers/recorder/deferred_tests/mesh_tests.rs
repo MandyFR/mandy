@@ -436,3 +436,14 @@ fn the_weight_of_a_mesh_dispatch_can_be_what_it_was() {
     let says = [None, Some("4"), Some(" 8 "), Some("0"), Some("99"), Some("x")];
     assert_eq!(says.map(mesh_for), [MESH, 4, 8, MESH, MESH, MESH]);
 }
+
+/// The driver keeps room for all an indirect call may ask for: at least what was measured, in units of 256 bytes.
+#[test]
+fn a_call_that_may_ask_for_more_weighs_more() {
+    use crate::barriers::weight::{MESH, WORK, further};
+    assert_eq!([further(false, 0), further(false, 1), further(true, 1)], [0; 3]);
+    assert!((WORK + further(false, 64)) * 256 >= 14_700);
+    assert!((MESH + further(true, 64)) * 256 >= 3_120);
+    assert!((MESH + further(true, 1024)) * 256 >= 32_768);
+    assert_eq!(further(false, u32::MAX), u32::MAX - 1);
+}

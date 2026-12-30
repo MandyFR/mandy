@@ -582,6 +582,14 @@ pub(crate) mod weight {
     /// A ray-tracing build.
     pub(crate) const BUILD: u32 = 4;
 
+    /// What an indirect call of up to `most` takes beside what one of a single dispatch, or mesh dispatch, does. The driver keeps room for
+    /// all it might be asked for, however few the card then finds: 15 KiB were measured for up to 64 dispatches, 2 and 21 KiB for up to 64
+    /// and 1024 mesh dispatches (and more of each where a list begins). Draws were not measured, and count as dispatches.
+    pub(crate) const fn further(mesh: bool, most: u32) -> u32 {
+        let further = most.saturating_sub(1);
+        if mesh { further.div_ceil(8) } else { further }
+    }
+
     /// That of the method `name`.
     #[inline(always)]
     pub(super) const fn of(name: &str) -> u32 {

@@ -10020,6 +10020,7 @@ impl State {
                 if kind == MESH {
                     list.list.before_mesh_indirect();
                 }
+                list.list.weighs(crate::barriers::weight::further(kind == MESH, max));
                 list.list.ExecuteIndirect(
                     signature,
                     max,
