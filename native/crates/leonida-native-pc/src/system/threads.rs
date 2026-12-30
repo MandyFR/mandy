@@ -93,26 +93,41 @@ unsafe extern "system" fn create(
     number: *mut u32,
 ) -> HANDLE {
     let at = Box::into_raw(Box::new(Begins { routine, own }));
-    // Calculate draws before CreateThread: the thread may start immediately and modify/free `own`.
-    // SAFETY: `draws` only reads the engine's own tables, as the old call after `CreateThread` did.
-    let draws = HOLDS.load(Relaxed) && super::base() != 0 && unsafe { draws(super::base(), routine.map_or(0, |r| r as usize), own as usize) };
     // SAFETY: as the engine asked, with ours in front.
-    unsafe {
-        let thread = CreateThread(security, stack, Some(begins), at.cast(), flags, number);
-        if thread.is_null() {
-            drop(Box::from_raw(at));
-        } else if draws {
-            // (A number that was another thread's before is no longer that one's.)
-            let which = GetThreadId(thread);
-            let mut held = lock(&HELD);
-            let held = held.get_or_insert_default();
-            if held.insert(which) {
-                SetThreadPriority(thread, at_most(THREAD_PRIORITY_HIGHEST, processors()));
-                tracing::info!("threads: one that draws ({which}) stands as high as the game's other workers");
-            }
-        }
-        thread
+    let start = || unsafe { CreateThread(security, stack, Some(begins), at.cast(), flags, number) };
+    // SAFETY: `own` is what the engine gives the thread, and nobody has it yet.
+    let thread = unsafe { started(super::base(), routine.map_or(0, |r| r as usize), own as usize, start) };
+    if thread.is_null() {
+        // SAFETY: no thread was made to have it.
+        drop(unsafe { Box::from_raw(at) });
     }
+    thread
+}
+
+/// `start`s a thread and notes whether it draws. That is read before it starts: it may change or free its block at once.
+///
+/// # Safety
+/// As [`draws`]; `start` gives a thread's handle, or null.
+unsafe fn started(base: usize, routine: usize, own: usize, start: impl FnOnce() -> HANDLE) -> HANDLE {
+    let holds = HOLDS.load(Relaxed);
+    // SAFETY: by contract.
+    let draws = holds && base != 0 && unsafe { draws(base, routine, own) };
+    let thread = start();
+    if holds && !thread.is_null() {
+        // SAFETY: the thread just made.
+        let which = unsafe { GetThreadId(thread) };
+        let mut held = lock(&HELD);
+        let held = held.get_or_insert_default();
+        // (A number that was another thread's before is no longer that one's.)
+        if draws && held.insert(which) {
+            // SAFETY: the thread just made.
+            unsafe { SetThreadPriority(thread, at_most(THREAD_PRIORITY_HIGHEST, processors())) };
+            tracing::info!("threads: one that draws ({which}) stands as high as the game's other workers");
+        } else if !draws {
+            held.remove(&which);
+        }
+    }
+    thread
 }
 
 /// The engine's threads that draw and record are to stand as high as its workers, which spin while they wait.
@@ -284,46 +299,33 @@ mod tests {
     }
 
     #[test]
-    fn threads_draws_check_before_thread_starts() {
-        // Défaut B : vérifier que draws() est calculé AVANT CreateThread, pas après.
-        // Ce test vérifie la course étroite : si le thread démarre avant que draws() soit évalué,
-        // `own` peut être libéré par le thread enfant.
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicU32, Ordering};
-        
-        let counter = Arc::new(AtomicU32::new(0));
-        let counter_clone = Arc::clone(&counter);
-        
-        unsafe extern "system" fn routine(own: *mut c_void) -> u32 {
-            // SAFETY: le pointeur own pointe vers un AtomicU32 qui vit pendant tout le test.
-            let count = unsafe { &*(own as *const AtomicU32) };
-            count.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            42
-        }
-        
-        // Active le tracking pour forcer la lecture de draws()
+    fn whether_a_thread_draws_is_read_before_it_starts_and_an_old_number_is_forgotten() {
+        use std::os::windows::io::AsRawHandle;
+        const BASE: usize = 0x1000_0000;
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || wait.recv());
+        let handle: HANDLE = thread.as_raw_handle().cast();
+        // SAFETY: a live thread.
+        let which = unsafe { GetThreadId(handle) };
+        let held = || lock(&HELD).as_ref().is_some_and(|held| held.contains(&which));
+        let mut word: usize = BASE + 0x23C_EFB0;
+        let own = &raw mut word;
         hold_render_threads(true);
-        
-        // Lance plusieurs threads rapidement
-        let threads: Vec<_> = (0..10).map(|_| {
-            let ptr = Arc::as_ptr(&counter_clone) as *mut c_void;
-            // SAFETY: on attend tous les threads avant de libérer counter_clone
-            unsafe { create(std::ptr::null(), 0, Some(routine), ptr, 0, std::ptr::null_mut()) }
-        }).collect();
-        
-        // Attend tous les threads
-        for thread in threads {
-            unsafe {
-                WaitForSingleObject(thread, INFINITE);
-                windows_sys::Win32::Foundation::CloseHandle(thread);
-            }
-        }
-        
+        // The thread has changed its block by the time it is made.
+        let start = || {
+            // SAFETY: `word` lives to the end of the test.
+            unsafe { own.write(0) };
+            handle
+        };
+        // SAFETY: `own` is the word above; the handle is the thread's.
+        unsafe { started(BASE, BASE + 0x221_5EA0, own as usize, start) };
+        assert!(held());
+        // The same number, now of a thread that does not draw.
+        // SAFETY: as above.
+        unsafe { started(BASE, BASE + 0x221_5EA0, own as usize, || handle) };
+        assert!(!held());
         hold_render_threads(false);
-        
-        // Si draws() lit own APRÈS le démarrage du thread, il peut y avoir une course.
-        // Ce test vérifie que tous les threads ont bien pu incrémenter sans crash.
-        assert_eq!(counter.load(Ordering::SeqCst), 10);
+        done.send(()).unwrap();
+        thread.join().unwrap().unwrap();
     }
 }
