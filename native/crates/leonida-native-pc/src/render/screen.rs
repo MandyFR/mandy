@@ -956,6 +956,7 @@ impl Chain {
             Some(Err(why)) => streamline::retire(why),
             None => {}
         }
+        streamline::buffers_are_others();
         if let Some(chain) = Chain::of_intels(device, &factory, queue, window, size, format) {
             return Ok(chain);
         }
