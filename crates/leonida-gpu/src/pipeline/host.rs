@@ -791,6 +791,9 @@ pub(crate) struct HostPipeline {
     pub(crate) far_windows: bool,
     /// The step of the exposure its program is, if it is one.
     pub(crate) exposure: Option<crate::barriers::exposure::Step>,
+    /// The title chooses the rays of glass with it: both panes of double glass get one direction ahead of it
+    /// (`crate::glasspanes`).
+    pub(crate) glass_rays: bool,
     /// Whether a thread has bound it yet ([`super::first_bind`]).
     pub(crate) first_bind: super::first_bind::FirstBind,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
@@ -1171,6 +1174,7 @@ impl HostPipeline {
                 capped: bound.first().is_some_and(|s| crate::indirect::capped(&s.shader.hash)),
                 far_windows: false,
                 exposure: bound.first().and_then(|s| crate::barriers::exposure::step(&s.shader.hash)),
+                glass_rays: bound.first().is_some_and(|s| crate::glasspanes::chooses(&s.shader.hash)),
                 first_bind: Default::default(),
                 mesh: false,
                 pso,
@@ -1234,6 +1238,7 @@ impl HostPipeline {
                 capped: false,
                 far_windows: draws_far_windows(&bound),
                 exposure: None,
+                glass_rays: false,
                 first_bind: Default::default(),
                 mesh: true,
                 pso,
@@ -1365,6 +1370,7 @@ impl HostPipeline {
             capped: false,
             far_windows: draws_far_windows(&bound),
             exposure: None,
+            glass_rays: false,
             first_bind: Default::default(),
             mesh: false,
             pso,

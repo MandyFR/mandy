@@ -1522,11 +1522,31 @@ pub(crate) struct HostTexture {
 struct Layouts {
     all: u32,
     each: Vec<u32>,
+    read: ReadIn,
+}
+
+/// The layouts a shader reads a texture in, of those its barriers left it in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadIn {
+    None,
+    One(u32),
+    Several,
+}
+
+impl ReadIn {
+    fn and(self, layout: u32) -> ReadIn {
+        match self {
+            _ if !crate::barriers::shader_reads(layout) => self,
+            ReadIn::None => ReadIn::One(layout),
+            ReadIn::One(before) if before == layout => self,
+            _ => ReadIn::Several,
+        }
+    }
 }
 
 impl Layouts {
     fn new(layout: u32) -> Self {
-        Self { all: layout, each: Vec::new() }
+        Self { all: layout, each: Vec::new(), read: ReadIn::None }
     }
 
     fn ranges(&self) -> Vec<([u32; 6], u32)> {
@@ -1544,6 +1564,7 @@ impl Layouts {
     }
 
     fn stated(&mut self, shape: [u32; 3], sub: [u32; 6], layout: u32) {
+        self.read = self.read.and(layout);
         if sub[1] == 0 && sub[0] == u32::MAX {
             self.all = layout;
             self.each.clear();
@@ -2510,6 +2531,16 @@ impl HostTexture {
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
         self.layouts.lock().unwrap_or_else(|e| e.into_inner()).stated(self.shape, sub, layout);
+    }
+
+    /// The layout it is in wherever a shader reads it: the one of that kind that the barriers of the lists submitted so far
+    /// left it in, this frame or any before. So it holds also while the list that makes it readable is still to be
+    /// submitted. None before the first, where there were several, or for a texture of more than one subresource.
+    pub(crate) fn read_in(&self) -> Option<u32> {
+        match self.layouts.lock().unwrap_or_else(|e| e.into_inner()).read {
+            ReadIn::One(layout) if self.shape == [1, 1, 1] => Some(layout),
+            _ => None,
+        }
     }
 
     /// The layout of subresource `index` once the barriers `then` (their range, the layout each
@@ -5256,7 +5287,21 @@ mod hosted_tests {
 
 #[cfg(test)]
 mod layout_tests {
-    use super::Layouts;
+    use super::{Layouts, ReadIn};
+
+    #[test]
+    fn the_one_layout_shaders_read_it_in_is_kept_through_the_others() {
+        // A target, unordered access, a shader resource, let go of, a target again: a frame's.
+        let mut layouts = Layouts::new(0);
+        for (layout, read) in [(2, ReadIn::None), (3, ReadIn::None), (6, ReadIn::One(6)), (u32::MAX, ReadIn::One(6)), (2, ReadIn::One(6)), (6, ReadIn::One(6))] {
+            layouts.stated([1, 1, 1], crate::barriers::WHOLE, layout);
+            assert_eq!(layouts.read, read, "behind {layout}");
+        }
+        // Another one that a shader reads: which it is in is not known any more.
+        layouts.stated([1, 1, 1], crate::barriers::WHOLE, 1);
+        layouts.stated([1, 1, 1], crate::barriers::WHOLE, 6);
+        assert_eq!(layouts.read, ReadIn::Several);
+    }
 
     #[test]
     fn stated_saturates_overflowing_subresource_ranges() {
