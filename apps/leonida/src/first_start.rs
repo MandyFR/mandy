@@ -707,6 +707,14 @@ fn note_end(path: &Path, id: &str, made: anyhow::Result<()>) {
     }
 }
 
+/// What the next start does with the list once an attempt that ended with `made` is noted in the file `path`: for a test of whole precompiles
+/// (`warm/false_card.rs`).
+#[cfg(test)]
+pub(crate) fn noted(path: &Path, made: anyhow::Result<()>) -> String {
+    note_end(path, "a", made);
+    format!("{:?}", due(&std::fs::read_to_string(path).unwrap_or_default(), "a"))
+}
+
 /// The precompile ended for want of room on the drive: said, and not a failure of it, so nothing is noted that counts
 /// ([`due`]). What was made is marked made (`warm::run`), and the next start with the room goes on from there.
 fn end_without_room(pipelines: &Path, no_room: NoRoom) {

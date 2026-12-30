@@ -191,6 +191,8 @@ pub struct Memory {
     gate: Option<std::sync::Mutex<super::admission::Gate>>,
     /// The workers there, in the order they came ([`Memory::worker`]): the first of them is never held.
     there: std::sync::Mutex<Vec<u64>>,
+    /// What the PC has free: bytes of commit, of RAM, and the age of the answer (`super::headroom`).
+    free: fn() -> Option<(u64, u64, u64)>,
 }
 
 /// One of a [`Memory`]'s workers, until it is dropped: the others then move up, so that one is always first.
@@ -217,7 +219,13 @@ impl Memory {
         } else {
             (None, workers)
         };
-        (Memory { gate, there: std::sync::Mutex::default() }, first)
+        let free = || super::headroom::sample(super::headroom::MAX_AGE);
+        (Memory { gate, there: std::sync::Mutex::default(), free }, first)
+    }
+
+    /// The same, but this says what the PC has free (for a test of a whole precompile).
+    pub fn by(self, free: fn() -> Option<(u64, u64, u64)>) -> Memory {
+        Memory { free, ..self }
     }
 
     /// A worker comes.
@@ -239,12 +247,11 @@ impl Worker<'_> {
     /// Returns once this worker may begin more: at once where there is memory for it, or where nothing is left to do
     /// (`left`). `said` is told each change of how many may.
     pub fn wait(&self, left: impl Fn() -> bool, said: impl Fn(&str)) {
-        use super::headroom;
         let Some(gate) = &self.memory.gate else { return };
         while left() {
             let (holds, change) = gate.lock().unwrap_or_else(|e| e.into_inner()).holds(
                 self.place(),
-                || headroom::sample(headroom::MAX_AGE),
+                self.memory.free,
                 std::time::Instant::now(),
             );
             if let Some(c) = change {

@@ -20,6 +20,9 @@ use leonida_time_left::{Countdown, Pace, Pipelines, Preparation, Times, ToDo, Wo
 
 use crate::out::say;
 
+#[cfg(test)]
+mod false_card;
+
 /// Pipelines a process makes before another takes its place: the compiler's
 /// and the translations' memory goes with it.
 const AT_ONCE: usize = 40;
@@ -75,7 +78,10 @@ fn failed_in_a_row(before: u32, made: usize) -> u32 {
 
 /// The pause before the `tries`th start again: 2, 4, 8 ... seconds, at most 30.
 fn pause(tries: u32) -> Duration {
-    Duration::from_secs((1u64 << tries.clamp(1, 5)).min(30))
+    let pause = Duration::from_secs((1u64 << tries.clamp(1, 5)).min(30));
+    #[cfg(test)]
+    let pause = false_card::shorter(pause);
+    pause
 }
 
 /// `LEONIDA_WARM_BAD_FP` (on unless `0`, [`known::bad_fp_on`]): a pipeline that ended a process is
@@ -940,6 +946,8 @@ pub fn run(
         // Fewer processes are started while the PC is short of memory (`LEONIDA_PIPELINE_RECOVERY`).
         let at_once = jobs.min(chunks.len());
         let (memory, first) = Memory::new(at_once, jobs_asked);
+        #[cfg(test)]
+        let memory = false_card::has(memory);
         if first < at_once {
             say!("{first} of {at_once} processes at first, by the memory free (LEONIDA_PIPELINE_RECOVERY)");
         }
@@ -1326,7 +1334,10 @@ impl Finished {
     }
 
     fn is_too_long_ago(&self, now: f64) -> bool {
-        now - *lock(&self.0) >= Finished::MOST
+        let most = Duration::from_secs_f64(Finished::MOST);
+        #[cfg(test)]
+        let most = false_card::sooner(most);
+        now - *lock(&self.0) >= most.as_secs_f64()
     }
 }
 
@@ -1358,7 +1369,10 @@ impl Lost {
             NoAnswer::CardLost => &mut self.card,
             NoAnswer::NoMemory => &mut self.memory,
         };
-        if of.since.is_none_or(|since| now.duration_since(since) >= Lost::ONE) {
+        let one = Lost::ONE;
+        #[cfg(test)]
+        let one = false_card::shorter(one);
+        if of.since.is_none_or(|since| now.duration_since(since) >= one) {
             *of = Counted { times: of.times + 1, since: Some(now) };
         }
     }
@@ -2864,6 +2878,10 @@ fn child_with(
 fn child_command(exe: PathBuf, list: &str, store: bool) -> Command {
     use std::os::windows::process::CommandExt;
     const IDLE_PRIORITY_CLASS: u32 = 0x40;
+    #[cfg(test)]
+    if let Some(command) = false_card::process(&exe, list, store) {
+        return command;
+    }
     let mut command = Command::new(exe);
     command.args(["warm", "--these", list]);
     command.env("LEONIDA_CACHE_CLEANUP", "0");
@@ -2925,7 +2943,10 @@ const NOT_STARTED: &str = "could not start";
 /// ([`LONGEST`]); the store's own (it reads every pipeline it is given before its first line and waits up to 600 s
 /// for the blobs' writer at its end).
 fn silence_limit(store: bool) -> Duration {
-    if store { STORE_SILENCE } else { LONGEST }
+    let most = if store { STORE_SILENCE } else { LONGEST };
+    #[cfg(test)]
+    let most = false_card::less_patient(most);
+    most
 }
 
 /// The store's silence limit ([`silence_limit`]).
