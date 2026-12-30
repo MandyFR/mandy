@@ -392,7 +392,7 @@ mod tests {
             assert_eq!(all(), told);
             if lose {
                 // The device is lost: its memory with it, not the marks.
-                device.cast::<ID3D12Device5>()?.RemoveDevice();
+                crate::cardwrite::tests::take_away(&device);
                 assert!(device.GetDeviceRemovedReason().is_err());
                 assert_eq!(all(), told, "after the loss");
             }
@@ -455,15 +455,16 @@ mod tests {
         told(&warp.expect("the software device"), false).unwrap();
     }
 
-    /// On the card and on the software device, and once each is lost.
+    /// On the software device, and once that is lost; with `LEONIDA_TEST_LOSES_THE_CARD=1` on the card before it.
     #[test]
-    #[ignore = "requires a D3D12 card and its own process, whose devices it removes"]
+    #[ignore = "requires its own process, whose devices it removes"]
     fn the_report_knows_it_once_the_device_is_lost() {
         let _one = crate::cardwrite::tests::one_device_test();
         // SAFETY: plain DXGI calls.
         unsafe {
             let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
-            for adapter in [factory.EnumAdapters(0).unwrap(), factory.EnumWarpAdapter().unwrap()] {
+            let card = crate::cardwrite::tests::loses_the_real_one().then(|| factory.EnumAdapters(0).unwrap());
+            for adapter in card.into_iter().chain(crate::cardwrite::tests::software_adapter()) {
                 let name = adapter.GetDesc().unwrap().Description;
                 eprintln!("{}", String::from_utf16_lossy(&name).trim_end_matches('\0'));
                 told(&adapter, true).unwrap();
