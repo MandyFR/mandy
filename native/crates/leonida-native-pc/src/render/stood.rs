@@ -465,6 +465,10 @@ fn came(programs: &[u32], begun: u32, name: impl Fn(u32) -> String) -> (String, 
     let begun = &programs[..(begun as usize).min(programs.len())];
     let last = name(begun.last().copied().unwrap_or(0));
     let mut text = format!("{} of its {} pieces of work begun", begun.len(), programs.len());
+    // (Whether it stopped at a piece or at the end of the list.)
+    if begun.len() < programs.len() {
+        let _ = write!(text, " (the last of the {} is {})", programs.len(), name(programs[programs.len() - 1]));
+    }
     if let Some(before) = begun.len().checked_sub(1) {
         let done = begun.iter().rposition(|n| n & WAITED != 0).unwrap_or(0);
         let or = match before - done {
@@ -907,14 +911,14 @@ pub(crate) mod tests {
             came(&all, begun, |n| ["none", "a", "b", "c"][n as usize].to_owned())
         };
         let said = |last: &str, rest: &str| (last.to_owned(), rest.to_owned());
-        assert_eq!(told(0, &[1]), said("none", "0 of its 4 pieces of work begun"));
-        assert_eq!(told(1, &[1, 2]), said("a", "1 of its 4 pieces of work begun, 0 of them done before the last wait: it was most likely at the last one, else at a wait or a copy of ours in front of the next (b); the last first: a"));
-        assert_eq!(told(3, &[1, 3]), said("c", "3 of its 4 pieces of work begun, 2 of them done before the last wait: it was most likely at the last one, else at a wait or a copy of ours in front of the next (b); the last first: c, b, a"));
-        let several = "3 of its 4 pieces of work begun, 0 of them done before the last wait: it was most likely at the last one or at one of the 2 before it, else at a wait or a copy of ours in front of the next (b); the last first: c, b, a";
+        assert_eq!(told(0, &[1]), said("none", "0 of its 4 pieces of work begun (the last of the 4 is b)"));
+        assert_eq!(told(1, &[1, 2]), said("a", "1 of its 4 pieces of work begun (the last of the 4 is b), 0 of them done before the last wait: it was most likely at the last one, else at a wait or a copy of ours in front of the next (b); the last first: a"));
+        assert_eq!(told(3, &[1, 3]), said("c", "3 of its 4 pieces of work begun (the last of the 4 is b), 2 of them done before the last wait: it was most likely at the last one, else at a wait or a copy of ours in front of the next (b); the last first: c, b, a"));
+        let several = "3 of its 4 pieces of work begun (the last of the 4 is b), 0 of them done before the last wait: it was most likely at the last one or at one of the 2 before it, else at a wait or a copy of ours in front of the next (b); the last first: c, b, a";
         // (That one waits which the card has not come to says nothing.)
         assert_eq!([told(3, &[]), told(3, &[1, 4])], [said("c", several), said("c", several)]);
         // The same program twice: which of the two it was is known.
-        assert_eq!(told(2, &[2]), said("b", "2 of its 4 pieces of work begun, 1 of them done before the last wait: it was most likely at the last one, else at a wait or a copy of ours in front of the next (c); the last first: b, a"));
+        assert_eq!(told(2, &[2]), said("b", "2 of its 4 pieces of work begun (the last of the 4 is b), 1 of them done before the last wait: it was most likely at the last one, else at a wait or a copy of ours in front of the next (c); the last first: b, a"));
         let two = "4 of its 4 pieces of work begun, 2 of them done before the last wait: it was most likely at the last one or at the one before it, else at a wait or a copy of ours at the end of the list; the last first: b, c, b, a";
         assert_eq!(told(4, &[2, 3]), said("b", two));
         // What the memory cannot have in it is not believed: no panic in a report on a lost card.
