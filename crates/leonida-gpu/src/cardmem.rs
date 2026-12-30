@@ -599,6 +599,15 @@ pub(crate) fn figures_last() -> Option<Figures> {
     LOOK.try_lock().ok()?.figures
 }
 
+/// What the making of `what` did to the card's own memory, for the log: of a look before and of one after, the budget and
+/// the use in bytes ([`crate::host::Host::video_memory_groups`]). Other threads may ask for memory meanwhile.
+pub(crate) fn taken(what: &str, before: [u64; 4], after: [u64; 4]) -> String {
+    let [budget, used, budget_after, used_after] = [before[0], before[1], after[0], after[1]].map(|bytes| bytes >> 20);
+    format!(
+        "{what}: the card's own memory in use {used} of {budget} MB before it was made, {used_after} of {budget_after} MB after"
+    )
+}
+
 /// Whether the card is under its target, by a look of less than a second ago and without waiting: no where that is
 /// not known just now. For a choice that may ask for more of its memory (`apps/leonida` `stream_speed.rs`).
 pub fn has_room() -> bool {
@@ -1371,8 +1380,17 @@ mod heap_defaults_tests {
 mod margin_tests {
     use super::{
         Figures, budget_why, figures_of, margin_bytes, margin_mb, margin_said, planned, small_at,
-        small_card,
+        small_card, taken,
     };
+
+    #[test]
+    fn what_a_making_took_is_said_with_the_budget() {
+        let mb = |n: u64| n << 20;
+        assert_eq!(
+            taken("XeSS frame generation", [mb(11_000), mb(7_000), 1, 2], [mb(10_900), mb(7_480), 3, 4]),
+            "XeSS frame generation: the card's own memory in use 7000 of 11000 MB before it was made, 7480 of 10900 MB after"
+        );
+    }
     use std::sync::OnceLock;
     const MB: u64 = 1 << 20;
     /// The dedicated memory of an 8 GB card, of a 10 GB one as drivers

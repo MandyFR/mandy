@@ -778,6 +778,23 @@ impl Recorder {
         }
     }
 
+    /// An upscaler's library records its work into the list next, used directly by then ([`Recorder::section`]): `name` is
+    /// noted by the card on a list with marks. What comes back goes to [`Recorder::upscaled`] right behind the library's call.
+    pub(crate) fn upscales(&self, name: &'static str) -> Option<crate::standing::Upscale> {
+        if self.program_at.load(Ordering::Relaxed) == 0 || self.noting() {
+            return None;
+        }
+        self.leave_mesh();
+        crate::standing::upscales(&self.list7, name)
+    }
+
+    /// The library has recorded all its work.
+    pub(crate) fn upscaled(&self, work: Option<crate::standing::Upscale>) {
+        if let Some(work) = work {
+            crate::standing::upscaled(&self.list7, work);
+        }
+    }
+
     /// Notes a call for a thread of ours; false where the caller makes it.
     #[inline]
     fn note(&self, make: impl FnOnce(&mut Chunk) -> Command) -> bool {
@@ -865,6 +882,16 @@ impl Recorder {
     /// How the card stood to the list, for a report on a lost device ([`crate::standing`]).
     pub(crate) fn stood(&self) -> String {
         crate::standing::said(&self.list7)
+    }
+
+    /// The mark of the list as it is recorded now, for who tells of it when the list is not at hand ([`crate::standing::told`]).
+    pub(crate) fn mark(&self) -> Option<crate::standing::Mark> {
+        crate::standing::mark(&self.list7)
+    }
+
+    /// The same as it is, with whether all before the list was done where that was asked for.
+    pub(crate) fn stood_as(&self) -> Option<(crate::standing::Stood, Option<bool>)> {
+        crate::standing::stood(&self.list7)
     }
 
     /// A direct mesh draw of `groups` groups was asked for, with the host pipeline at `pipeline` called `name`: kept for that
