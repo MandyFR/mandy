@@ -532,8 +532,38 @@ fn fsr_car_uses_the_stencil_to_keep_the_bumper_while_the_road_moves() {
         words(&gpu, &vectors, DXGI_FORMAT_R16G16_FLOAT, SIZE),
         motions
     );
+    // The earlier projection keeps the same screen coordinates but halves the depth.
+    // The car and the road move on screen. Only a separate stationary strip follows that projection.
+    let mut earlier = view;
+    for row in &mut earlier.to_clip {
+        row[2] *= 0.5;
+    }
+    let moving: Vec<_> = (0..32)
+        .flat_map(|y| {
+            (0..64).map(move |x| {
+                if x == 12 {
+                    0
+                } else if on_car(x, y) {
+                    half(2.0)
+                } else {
+                    half(12.0)
+                }
+            })
+        })
+        .collect();
+    fill(&gpu, &inputs.copies.vectors, DXGI_FORMAT_R16G16_FLOAT, SIZE, &moving);
+    let work = Work { earlier: Some(&earlier), reset: false, ..work };
+    let mut corrected = None;
+    gpu.run(|list| corrected = generation.corrected_inputs(list, &work));
+    let [depth, vectors] = corrected.expect("the corrected inputs include the earlier depth");
+    let values = words(&gpu, &depth, DXGI_FORMAT_R32_FLOAT, SIZE);
+    assert!((f32::from_bits(values[24 * 64 + 12]) - 0.125).abs() < 1e-5, "the stationary strip keeps its earlier depth");
+    assert_eq!(f32::from_bits(values[24 * 64 + 32]), 0.3125, "the car is corrected on top of that depth");
+    assert_eq!(words(&gpu, &vectors, DXGI_FORMAT_R16G16_FLOAT, SIZE), moving);
+    assert!(generation.distances.lock().unwrap().left.is_some(), "the next frame keeps the picture for shadow correction");
+
     let without_stencil = Inputs { copies: copies(&gpu, SIZE), said: inputs.said, view: None, consumed: Default::default() };
-    let work = Work { inputs: &without_stencil, ..work };
+    let work = Work { inputs: &without_stencil, earlier: None, reset: true, ..work };
     gpu.run(|list| assert!(generation.corrected_inputs(list, &work).is_none()));
 
     let complaints = gpu.complaints();

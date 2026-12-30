@@ -45,7 +45,10 @@ impl Images {
             key,
             scratch: [scratch(DXGI_FORMAT_R32_FLOAT)?, scratch(motion)?],
             given: [given(DXGI_FORMAT_R32_FLOAT)?, given(motion)?],
-            light: [scratch(DXGI_FORMAT_R16_FLOAT)?, scratch(DXGI_FORMAT_R16_FLOAT)?],
+            light: [
+                scratch(DXGI_FORMAT_R16_FLOAT)?,
+                scratch(DXGI_FORMAT_R16_FLOAT)?,
+            ],
             mark: scratch(DXGI_FORMAT_R8_UINT)?,
             figures: passes::texture(device, [12, 1], DXGI_FORMAT_R32_UINT)?,
         })
@@ -68,18 +71,24 @@ impl Correction {
         &mut self,
         list: &ID3D12GraphicsCommandList7,
         work: &Work,
+        prepared: Option<&[ID3D12Resource; 2]>,
     ) -> Result<Option<[ID3D12Resource; 2]>, String> {
         let previous = self.previous.take();
         let (copies, said) = (&work.inputs.copies, &work.inputs.said);
+        let (depth_in, vectors_in) = prepared
+            .map_or((&copies.depth, &copies.vectors), |[depth, vectors]| {
+                (depth, vectors)
+            });
         // SAFETY: plain queries on live resources.
-        let (depth, motion, picture) = unsafe {
+        let (original, depth, motion, picture) = unsafe {
             (
                 copies.depth.GetDesc(),
-                copies.vectors.GetDesc(),
+                depth_in.GetDesc(),
+                vectors_in.GetDesc(),
                 work.picture.GetDesc(),
             )
         };
-        let stencil = match depth.Format {
+        let stencil = match original.Format {
             DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => {
                 DXGI_FORMAT_X32_TYPELESS_G8X24_UINT
             }
@@ -94,7 +103,7 @@ impl Correction {
         };
         let size = said.render;
         if said.vectors_size != size
-            || [depth, motion]
+            || [original, depth, motion]
                 .iter()
                 .any(|d| d.Width < u64::from(size[0]) || d.Height < size[1])
         {
@@ -149,8 +158,8 @@ impl Correction {
         ];
         let reads = [
             Some((&copies.depth, stencil)),
-            Some((&copies.vectors, motion)),
-            Some((&copies.depth, passes::plain(depth.Format))),
+            Some((vectors_in, motion)),
+            Some((depth_in, passes::plain(depth.Format))),
             Some((work.picture, picture_format)),
             Some((&images.light[1 - now], DXGI_FORMAT_R16_FLOAT)),
         ];
@@ -161,12 +170,15 @@ impl Correction {
             (&images.mark, DXGI_FORMAT_R8_UINT),
             (&images.figures, DXGI_FORMAT_R32_UINT),
         ];
-        let reads_at_home = [
-            &copies.depth,
-            &copies.vectors,
+        let resources = [
+            depth_in,
+            vectors_in,
             work.picture,
             &images.light[1 - now],
+            &copies.depth,
         ];
+        // Without the preparation, the depth and stencil views share the same texture.
+        let reads_at_home = &resources[..4 + usize::from(prepared.is_some())];
         let writes_at_home = writes.map(|(texture, _)| texture);
         let src = [&images.scratch[0], &images.scratch[1]];
         let dst = [&images.given[0], &images.given[1]];
@@ -185,7 +197,7 @@ impl Correction {
         };
         // SAFETY: the open list starts with all textures at home. They remain alive with the frame or the context.
         unsafe {
-            old(list, &reads_at_home, home, read);
+            old(list, reads_at_home, home, read);
             old(list, &writes_at_home, home, written);
             for (pass, program) in self.passes.iter_mut().enumerate() {
                 if pass == 5 && before.is_none() {
@@ -213,7 +225,7 @@ impl Correction {
                 written,
                 home,
             );
-            old(list, &reads_at_home, read, home);
+            old(list, reads_at_home, read, home);
         }
         self.previous = Some((i, now, said.fov));
         Ok(Some(images.given.clone()))
