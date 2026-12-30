@@ -435,6 +435,38 @@ fn memory_of(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]> {
     Some([said.CurrentUsage, room])
 }
 
+/// At which places a card can be made to stop what it does, for Windows.
+fn stops_at(graphics: i32, compute: i32) -> String {
+    let place = |kind: i32, [one, two, three]: [&str; 3]| match kind {
+        0 => "between lists alone".to_owned(),
+        1 => format!("between {one}"),
+        2 => format!("between {two}"),
+        3 => format!("between {three}"),
+        4 => "anywhere in a program".to_owned(),
+        n => format!("at places of kind {n}"),
+    };
+    let graphics = place(graphics, ["primitives", "triangles", "pixels"]);
+    format!("Windows can stop it {graphics} for graphics, {} for dispatches", place(compute, ["dispatches", "groups", "threads"]))
+}
+
+/// The same of the renderer's own. (Windows takes away a card that neither finishes its work nor stops it for a moment. One that stops in the middle of a program
+/// may stand in it for as long as the game does.)
+static STOPS: OnceLock<String> = OnceLock::new();
+
+/// See [`STOPS`]: asked once, at the start, and told again of a game that stands still.
+pub(super) fn where_it_stops() -> &'static str {
+    STOPS.get().map_or("", String::as_str)
+}
+
+fn stops(device: &ID3D12Device) -> String {
+    // SAFETY: plain creations and questions.
+    let said = unsafe {
+        let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0));
+        factory.and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter2>(device.GetAdapterLuid())?.GetDesc2())
+    };
+    said.map_or_else(|_| String::new(), |d| format!("; {}", stops_at(d.GraphicsPreemptionGranularity.0, d.ComputePreemptionGranularity.0)))
+}
+
 /// The cards of this PC, the one Windows (or the player, in its settings) wants for a game first.
 fn cards() -> Result<Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)>, String> {
     // SAFETY: plain creations and queries.
@@ -701,7 +733,7 @@ pub(super) fn make() -> Result<(), String> {
             Some(queue) => queue,
             None => Queue::of_kind(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).map_err(err("the queue for graphics"))?,
         };
-        tracing::info!("PC renderer: the card: {name}, {} MiB, driver {version}; {can:x?}", said.DedicatedVideoMemory >> 20);
+        tracing::info!("PC renderer: the card: {name}, {} MiB, driver {version}; {can:x?}{}", said.DedicatedVideoMemory >> 20, STOPS.get_or_init(|| stops(&device)));
         renewed::drawn_with(said.VendorId, crate::panels::on_wine());
         super::shorter::drawn_with(said.VendorId);
         super::packed::drawn_with(said.VendorId, crate::panels::on_wine());
@@ -841,6 +873,15 @@ mod tests {
         TEST_RADEON.set(Some(Radeon::Rdna3));
         assert_eq!(said(None), [false; 2], "one of AMD's");
         TEST_RADEON.set(None);
+    }
+
+    /// Windows takes a card away that neither finishes its work nor stops it for a moment. One that can stop in the middle of a program may be in it for ever.
+    #[test]
+    fn where_a_card_can_stop_is_said() {
+        assert_eq!(stops_at(0, 0), "Windows can stop it between lists alone for graphics, between lists alone for dispatches");
+        assert_eq!(stops_at(3, 1), "Windows can stop it between pixels for graphics, between dispatches for dispatches");
+        assert_eq!(stops_at(4, 4), "Windows can stop it anywhere in a program for graphics, anywhere in a program for dispatches");
+        assert_eq!(stops_at(9, -1), "Windows can stop it at places of kind 9 for graphics, at places of kind -1 for dispatches");
     }
 
     #[test]

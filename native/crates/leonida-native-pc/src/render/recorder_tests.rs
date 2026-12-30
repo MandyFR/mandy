@@ -742,6 +742,9 @@ fn the_card_notes_which_program_a_list_is_at() {
         assert!(stood::tests::all_came_to_their_last_program() > 0);
         let told = stood::told();
         assert!(told.ends_with(", begun and not finished 0, and not begun 0: it was not at our work"), "{told}");
+        // A game that has stood still for half a minute has the same in its report, though its card is there.
+        let far = crate::render::how_far();
+        assert!(far.contains(&told), "{far}");
     }
 }
 
