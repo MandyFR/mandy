@@ -2793,12 +2793,13 @@ fn calls_made_of_hits_are_cut_before_they_are_made() {
     const MAKES: u64 = 0x8dd8_d739_047f_e557;
     const CALLED: u64 = 0xc0de;
     const CALLS: u64 = HIGH + 0x1000;
+    const MORE: u64 = HIGH + 0x2000;
     let Some(code) = compiled("cs_6_6", "RWByteAddressBuffer o : register(u4, space1); [numthreads(1, 1, 1)] void main() { o.InterlockedAdd(0, 1); }") else { return };
     let data = || Data { stage: COMPUTE, roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::default() }.written();
     let objects = [MAKES, CALLED].map(|hash| Object { programs: vec![(5, hash)], parts: vec![] });
     let programs = [MAKES, CALLED].map(|hash| (hash, 3, 0, data(), code.clone()));
     let Some(mut d) = Desk::new("calls-of-hits", &programs, &objects) else { return };
-    let layout = d.layout(5, &[], &[(2, 4)], &[]);
+    let layout = d.layout(7, &[], &[(2, 4), (3, 6)], &[]);
     let [makes, called] = [1usize, 2].map(|object| {
         let program = d.m.take(0x130);
         if object == 1 {
@@ -2809,13 +2810,20 @@ fn calls_made_of_hits_are_cut_before_they_are_made() {
         put(program + 0x120, object);
         program
     });
-    let buffer = api::buffer(CALLS, 96);
-    let record = d.m.of(records::of_object(true, Name::of(buffer), None, records::NOWHERE));
-    d.bind(1, 2, record);
+    let [first, second] = [(CALLS, 96), (MORE, 64)].map(|(at, bytes)| {
+        let buffer = api::buffer(at, bytes);
+        d.m.of(records::of_object(true, Name::of(buffer), None, records::NOWHERE).expect("a record"))
+    });
+    // (As the engine has the second's place where it counts one kind of ray: a view of no buffer.)
+    let empty = d.m.of(records::of_object(true, Name::default(), None, records::NOWHERE).expect("a record"));
+    d.bind(1, 2, first);
+    d.bind(1, 3, empty);
     d.set(Pipe::Compute.values().3, RESULTS);
-    let mut made = |calls: [[u32; 3]; 3], which: u64| {
-        let words: Vec<u32> = calls.iter().flat_map(|&[x, y, z]| [x, y, z, 1, 2, 3, 4, 5]).collect();
-        d.write(CALLS, &words);
+    let made = |d: &mut Desk, calls: [[u32; 3]; 3], more: [[u32; 3]; 2], call: u64| {
+        for (at, calls) in [(CALLS, &calls[..]), (MORE, &more[..])] {
+            let words: Vec<u32> = calls.iter().flat_map(|&[x, y, z]| [x, y, z, 1, 2, 3, 4, 5]).collect();
+            d.write(at, &words);
+        }
         d.write(RESULTS, &[0]);
         // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
         unsafe {
@@ -2823,15 +2831,22 @@ fn calls_made_of_hits_are_cut_before_they_are_made() {
             d.raise(engine::table_bits(0));
             d.rec.dispatch([1, 1, 1], None);
             d.set(at::PROGRAM, called);
-            d.rec.dispatch([0; 3], Some(CALLS + 32 * which));
+            d.rec.dispatch([0; 3], Some(call));
         }
         d.results(1)[0] - 1
     };
-    assert_eq!(made([[5, 2, 1], [3, 7, 1], [0, 9, 1]], 0), 10);
-    assert_eq!(made([[5, 2, 1], [3, 7, 1], [0, 9, 1]], 1), 21);
+    let (honest, wrong, none) = ([[5, 2, 1], [3, 7, 1], [0, 9, 1]], [[5, 2, 1], [3, 7, 7], [0, 9, 1]], [[0; 3]; 2]);
+    assert_eq!(made(&mut d, honest, none, CALLS), 10);
+    assert_eq!(made(&mut d, honest, none, CALLS + 32), 21);
     // (Not one of its seven parts too many: it asked for 147 and can have 21.)
-    assert_eq!(made([[5, 2, 1], [3, 7, 7], [0, 9, 1]], 1), 21);
-    assert_eq!(made([[5, 2, 1], [3, 7, 7], [0, 9, 1]], 0), 10);
+    assert_eq!(made(&mut d, wrong, none, CALLS + 32), 21);
+    assert_eq!(made(&mut d, wrong, none, CALLS), 10);
+    // What lies where no second table is shown is not looked at; where one is, it is held like the first.
+    assert_eq!(made(&mut d, honest, [[1, 1, 1], [2, 3, 4]], MORE + 32), 24);
+    d.bind(1, 3, second);
+    assert_eq!(made(&mut d, honest, [[1, 1, 1], [2, 3, 1]], MORE + 32), 6);
+    assert_eq!(made(&mut d, honest, [[1, 1, 1], [2, 3, 4]], MORE + 32), 6);
+    assert!(!d.r.line().contains("not looked at"), "{}", d.r.line());
     // The log has it within two frames, and the program when it is called the next time.
     d.r.frame();
     d.r.frame();
@@ -2839,7 +2854,7 @@ fn calls_made_of_hits_are_cut_before_they_are_made() {
     d.set(at::PROGRAM, called);
     // SAFETY: as above.
     unsafe { d.rec.dispatch([0; 3], Some(CALLS + 32)) };
-    assert!(!d.r.hits.asks() && d.r.line().ends_with("; 2 tables of calls made of what rays hit were cut"), "{}", d.r.line());
+    assert!(!d.r.hits.asks() && d.r.line().ends_with("; 3 tables of calls made of what rays hit were cut"), "{}", d.r.line());
     d.rec.segment();
     d.quiet();
 }

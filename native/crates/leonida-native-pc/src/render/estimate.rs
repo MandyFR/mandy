@@ -377,22 +377,6 @@ impl Recorder {
         }
     }
 
-    /// The bytes of a buffer an entry of a table of the last dispatch shows: where the engine has them, and how many.
-    ///
-    /// # Safety
-    /// As [`Self::texture_said`].
-    pub(in crate::render) unsafe fn bytes_said(&mut self, pipe: Pipe, param: u8, entry: u32) -> Option<(u64, u64)> {
-        // SAFETY: the caller's.
-        unsafe {
-            let i = pipe.roots(self.ctx)?.table_at(param)?;
-            let record = self.cell(usize::from(pipe != Pipe::Graphics), i, entry).record;
-            if record == 0 {
-                return None;
-            }
-            self.r.views.bytes_shown(record)
-        }
-    }
-
     /// The first texture a program reads (two dimensions, no whole numbers) that `fits`; else the first that does of what it takes from the heap by
     /// its number alone. Programs of ours without a form with registers take all their textures so, and only `fits` tells what those are.
     ///

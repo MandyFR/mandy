@@ -1158,8 +1158,11 @@ of that for some hundred others, six or seven times a frame: along x a group for
 there, and nobody looks at the numbers. A group too many along x looks and stops; one too many along y finds an old entry of its list and may do all of a material's work once more.
 Two cards of 8 GB were lost with those programs in the report (an RTX 2080 and an RTX 4060). That a number was wrong there is not known.
 
-So a program of ours goes behind that one and holds each call to 2^19 groups along x, 2^12 along y, one along z and 2^23 in all, and a table to 2^20 more. The largest calls seen had 5,487
-groups, the largest table 19,441. By what such a call takes on an RTX 3090 at the most a table at its limit takes an RTX 2080 0.9 s; Windows waits two. An honest call is not even written. The first cut of a game stands in the log with what was asked for and what it got (`what rays hit asked the card for more
+In one of the five passes that program runs in it counts two kinds of rays at once and makes a second table of calls; the engine leaves that place empty in the others. No other program makes
+calls for these.
+
+So a program of ours goes behind that one and holds each call of both tables to 2^19 groups along x, 2^12 along y, one along z and 2^23 in all, and a table to 2^20 more. The largest calls seen had 5,487
+groups, the largest table 19,441 (of the second kind 328 and 888). By what such a call takes on an RTX 3090 at the most a table at its limit takes an RTX 2080 0.9 s; Windows waits two. An honest call is not even written. The first cut of a game stands in the log with what was asked for and what it got (`what rays hit asked the card for more
 work than there can be`), then with the program it was for; the line `recorded` has how many tables were cut. `LEONIDA_NATIVE_HITS_CUT=0`: the calls stay as they are.
 
 ## Light the player leaves out

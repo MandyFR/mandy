@@ -29,9 +29,10 @@ use super::engine::Pipe;
 use super::recorder::Recorder;
 use crate::d3d::err;
 
-/// The program that makes the calls, and where its table of views has them.
+/// The program that makes the calls, and where its table of views has them. The engine runs it in five of its passes; in one of them it counts two kinds of rays
+/// at once, and makes a second table of calls.
 const WRITES: u64 = 0x8dd8_d739_047f_e557;
-const TABLE: (u8, u32) = (1, 4);
+const TABLES: [(u8, u32); 2] = [(1, 4), (1, 6)];
 /// Bytes of a call, and the most calls of a table. (363 were seen.)
 const CALL: u64 = 32;
 const CALLS: u64 = 1024;
@@ -70,6 +71,9 @@ struct Cut {
     all: u32,
     at: u64,
 }
+
+/// One table of calls: where the card has it, where the engine has it, and how many there are.
+type Calls = (u64, u64, u32);
 
 /// How far the log is with it.
 const NOTHING: u8 = 0;
@@ -154,19 +158,21 @@ impl Works {
         Cut { call: w(1), asked: [w(2), w(3), w(4)], got: [w(5), w(6), w(7)], calls: w(8), all: w(9), at: u64::from(w(10)) | u64::from(w(11)) << 32 }
     }
 
-    /// Records it for `count` calls at the card's address `va`; `at`: where the engine has them. It waits for what was written before, and what comes next
-    /// waits for it.
-    fn records(&self, list: &ID3D12GraphicsCommandList7, va: u64, at: u64, count: u32) {
-        let constants = [count, ALONG_X, ALONG_Y, EACH, ALL, at as u32, (at >> 32) as u32];
+    /// Records it for these tables. It waits for what was written before, and what comes next waits for it. (They do not wait for each other: each is held by
+    /// itself, and which was the first to be cut the card counts.)
+    fn records(&self, list: &ID3D12GraphicsCommandList7, tables: &[Calls]) {
         super::rays::barrier(list);
         // SAFETY: an open list; objects and memory that live as long as the renderer; the caller's calls.
         unsafe {
             list.SetComputeRootSignature(&self.signature);
             list.SetPipelineState(&self.pipeline);
-            list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
-            list.SetComputeRootUnorderedAccessView(1, va);
             list.SetComputeRootUnorderedAccessView(2, self.said.GetGPUVirtualAddress());
-            list.Dispatch(1, 1, 1);
+            for &(va, at, count) in tables {
+                let constants = [count, ALONG_X, ALONG_Y, EACH, ALL, at as u32, (at >> 32) as u32];
+                list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+                list.SetComputeRootUnorderedAccessView(1, va);
+                list.Dispatch(1, 1, 1);
+            }
         }
         super::rays::barrier(list);
     }
@@ -241,15 +247,25 @@ impl Recorder {
     pub(super) unsafe fn cut_calls(&mut self, pipe: Pipe) {
         let r = self.shared();
         let Some(works) = &r.hits.works else { return };
-        // SAFETY: the caller's.
-        let calls = unsafe { self.bytes_said(pipe, TABLE.0, TABLE.1) };
-        let (at, bytes) = calls.unwrap_or_default();
-        let (va, count) = (r.space.va(at), bytes / CALL);
-        if va == 0 || !(1..=CALLS).contains(&count) || !va.is_multiple_of(4) {
-            r.why_of("calls made of what rays hit that are not looked at", || format!("{at:#x}, {bytes} bytes"));
-            return;
+        let (mut tables, mut n) = ([Calls::default(); TABLES.len()], 0);
+        for (which, (param, entry)) in TABLES.into_iter().enumerate() {
+            // SAFETY: the caller's.
+            let (at, bytes) = unsafe { self.bytes_said(pipe, param, entry) }.unwrap_or_default();
+            // (Where only one kind is counted the engine leaves the second's place empty.)
+            if which != 0 && bytes == 0 {
+                continue;
+            }
+            let (va, count) = (r.space.va(at), bytes / CALL);
+            if va == 0 || !(1..=CALLS).contains(&count) || !va.is_multiple_of(4) {
+                r.why_of("calls made of what rays hit that are not looked at", || format!("table {which}: {at:#x}, {bytes} bytes"));
+                continue;
+            }
+            tables[n] = (va, at, count as u32);
+            n += 1;
         }
-        self.behind(clock::HITS, "calls made of what rays hit, cut", |list| works.records(list, va, at, count as u32));
+        if n != 0 {
+            self.behind(clock::HITS, "calls made of what rays hit, cut", |list| works.records(list, &tables[..n]));
+        }
     }
 }
 

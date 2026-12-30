@@ -34,7 +34,7 @@ impl Bench {
         self.gpu.write_buffer(&self.calls, 0, &all.iter().flatten().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
         // SAFETY: a plain question.
         let va = unsafe { self.calls.GetGPUVirtualAddress() };
-        self.gpu.run(|list| self.works.records(list, va, AT, asked.len() as u32));
+        self.gpu.run(|list| self.works.records(list, &[(va, AT, asked.len() as u32)]));
         let bytes = self.gpu.read_buffer(&self.calls, 0, CALL * all.len() as u64);
         let words: Vec<u32> = bytes.chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
         let mut got: Vec<Call> = words.chunks(8).map(|c| c.try_into().unwrap()).collect();
@@ -152,6 +152,29 @@ fn a_cut_is_told_once_with_the_program_it_was_for() {
     assert_eq!((none.asks(), none.line().as_str()), (false, ""));
 }
 
+/// Two tables of one dispatch: each has its own number of calls and is held by itself, and the one that was cut is told.
+#[test]
+fn a_second_table_is_held_by_itself() {
+    let b = Bench::new();
+    let other = own_buffer(&b.gpu.device, CALL * 3).expect("a second table");
+    let write = |buffer: &ID3D12Resource, calls: &[[u32; 3]]| {
+        b.gpu.write_buffer(buffer, 0, &calls.iter().flat_map(|&g| call(g)).flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+    };
+    let read = |buffer: &ID3D12Resource, calls: u64| -> Vec<[u32; 3]> {
+        let bytes = b.gpu.read_buffer(buffer, 0, CALL * calls);
+        bytes.chunks(CALL as usize).map(|c| [0, 4, 8].map(|at| u32::from_le_bytes(c[at..at + 4].try_into().unwrap()))).collect()
+    };
+    let (honest, wrong) = ([[5487, 1, 1], [90, 180, 1]], [[7, 2, 1], [3, ALONG_Y + 1, 1], [1, 1, 1]]);
+    write(&b.calls, &honest);
+    write(&other, &wrong);
+    // SAFETY: plain questions.
+    let [first, second] = unsafe { [b.calls.GetGPUVirtualAddress(), other.GetGPUVirtualAddress()] };
+    b.gpu.run(|list| b.works.records(list, &[(first, AT, 2), (second, 2 * AT, 3)]));
+    assert_eq!(read(&b.calls, 2), honest);
+    assert_eq!(read(&other, 3), [[7, 2, 1], [3, ALONG_Y, 1], [1, 1, 1]]);
+    assert_eq!((b.works.word(0), b.works.cut().call, b.works.cut().calls, b.works.cut().at), (1, 1, 3, 2 * AT));
+}
+
 #[test]
 fn the_limits_have_room_above_what_can_be() {
     // A ray for each point of the largest picture, all of them on one material.
@@ -181,7 +204,7 @@ fn what_cutting_costs() {
                 list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0);
                 for _ in 0..TIMES {
                     if ours {
-                        works.records(list, va, AT, 363);
+                        works.records(list, &[(va, AT, 363)]);
                     } else {
                         super::super::rays::barrier(list);
                         super::super::rays::barrier(list);
