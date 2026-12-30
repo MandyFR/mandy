@@ -374,8 +374,8 @@ impl Menu {
     /// Our row among the widgets under `root`, by where it is: behind the settings'. It is ours already, or has the settings' label
     /// still. A mod's rows may stand there too, and one of them may be a copy of the settings' as well, to which the title gives a name
     /// of its own: ours is the one with the name it was given in the source ([`rename`]). Where no row has that one it is the last one
-    /// with another name than the settings', or else the one right behind them. `was_put`: one was put into this menu's source, and
-    /// has not been found yet.
+    /// with another name than the settings', or else the one right behind them. `was_put`: one was put into this menu's source, as far
+    /// as is known (not any more after a page was put in place before its rows were there), and has not been found yet.
     ///
     /// # Safety
     /// As [`Menu::inside`].
@@ -394,13 +394,13 @@ impl Menu {
             }
             let name = |row: &usize| mem::read_u32(*row + NAMED).filter(|name| *name != 0);
             let another_name = |row: &&usize| name(row).is_some() && name(row) != before.last().and_then(name);
-            let ours = behind.iter().find(|row| unsafe { self.is_ours(**row) });
-            // (Beside a mod's rows one is only looked for that was put in just now: none, and a mod's might be taken for it.)
+            let ours = (behind.iter().find(|row| unsafe { self.is_ours(**row) }))
+                .or_else(|| behind.iter().find(|row| is_the_settings(row) && has_our_name(**row)));
+            // (Beside a mod's rows one without our name is only looked for where one was put in just now: a mod's might be taken for it.)
             if ours.is_none() && self.gives_words && !was_put {
                 continue;
             }
             let ours = ours
-                .or_else(|| behind.iter().find(|row| is_the_settings(row) && has_our_name(**row)))
                 .or_else(|| behind.iter().rfind(|row| is_the_settings(row) && another_name(row)))
                 .or_else(|| behind.first().filter(|row| is_the_settings(row)));
             if let Some(ours) = ours {
@@ -912,6 +912,8 @@ mod tests {
         /// In a text: how it looks its label up. In any widget: what of it is marked as changed.
         const HOW: usize = 0x1DC;
         const MARKED: usize = 0x14C;
+        /// In a text: what it was laid out with, if that was looked up.
+        const LAID_OUT: usize = 0x1B0;
 
         #[repr(C, align(8))]
         struct Widget([u8; 0x1E0]);
@@ -952,11 +954,14 @@ mod tests {
         /// What the title draws for a row's text: its own words, or `None` where it asks its lookup for the label.
         pub fn shown(row: usize) -> Option<CString> {
             let text = pointer(pointer(row + CHILD_LIST).unwrap()).unwrap();
-            let (words, label) = (pointer(text + WORDS), mem::read_u32(text + LABEL).unwrap());
-            let always = mem::read_vec(text + HOW, 1).unwrap()[0] >= 2;
-            let looks_up = label != 0 && (always || words.is_none());
+            let looked_up = looks_up(text) || mem::read_u64(text + LAID_OUT) != Some(0);
             // SAFETY: words that [`set_text`] put there.
-            (!looks_up).then(|| unsafe { CStr::from_ptr(words.unwrap() as *const c_char) }.to_owned())
+            (!looked_up).then(|| unsafe { CStr::from_ptr(pointer(text + WORDS).unwrap() as *const c_char) }.to_owned())
+        }
+
+        fn looks_up(text: usize) -> bool {
+            let always = mem::read_vec(text + HOW, 1).unwrap()[0] >= 2;
+            mem::read_u32(text + LABEL) != Some(0) && (always || pointer(text + WORDS).is_none())
         }
 
         extern "system" fn as_container(widget: usize) -> usize {
@@ -971,6 +976,8 @@ mod tests {
             }
             // SAFETY: words with an end.
             put(text, WORDS, unsafe { CStr::from_ptr(words) }.to_owned().into_raw() as usize);
+            // (It is laid out at once, with its label if it is one that always looks that up: the words alone do not help then.)
+            put(text, LAID_OUT, usize::from(looks_up(text)));
         }
 
         extern "system" fn mark(widget: usize, what: u32) {
@@ -1115,6 +1122,10 @@ mod tests {
         rows[6] = page::row(0x5EED, PauseMenu::SETTINGS_LABEL, 0);
         // SAFETY: widgets of the tests.
         assert_eq!(unsafe { page::menu(true).find_row(page::of(&rows), false) }, None);
+        // (Without such a mod nobody else puts a row there: it is ours, whoever knows of it.)
+        let rows = with_a_copy(0);
+        // SAFETY: as above.
+        assert_eq!(unsafe { page::menu(false).find_row(page::of(&rows), false) }, Some(rows[6]));
     }
 
     /// With the player's own copy at `LEONIDA_GAME_DIR`; skipped without. It is laid out in memory, and never run: these functions are changed in it for the
@@ -1166,7 +1177,8 @@ mod tests {
         image
     }
 
-    /// A mod's row may have the settings' label and a name of its own, before ours or behind it: the one with the name we gave is ours.
+    /// A mod's row may have the settings' label and a name of its own, before ours or behind it: the one with the name we gave is ours. So it is where
+    /// nobody knows any more that one was put in: a page may have been put in place before its rows were there.
     #[test]
     fn our_row_is_the_one_with_the_name_we_gave_it() {
         let names = names_of(b"MandyEnd_of_the_tests\0");
@@ -1178,8 +1190,10 @@ mod tests {
                     let ours = page::row(name, PauseMenu::SETTINGS_LABEL, 0);
                     rows[6] = ours;
                     rows.insert(at, page::row(0x5EED, PauseMenu::SETTINGS_LABEL, 0));
-                    // SAFETY: widgets of the tests.
-                    assert_eq!(unsafe { menu.find_row(page::of(&rows), true) }, Some(ours), "{gives_words}, {name:#x}, {at}");
+                    for was_put in [true, false] {
+                        // SAFETY: widgets of the tests.
+                        assert_eq!(unsafe { menu.find_row(page::of(&rows), was_put) }, Some(ours), "{gives_words}, {name:#x}, {at}, {was_put}");
+                    }
                 }
             }
         }
