@@ -842,7 +842,9 @@ fn parts(data: &PanelData, height: u32, say: Say) -> Vec<Part> {
     };
     out.push(line(say("setting.frame_generation.label"), Some(FG), generating, ink, String::new()));
     let traced = if data.ray_tracing { "f3.hardware" } else { "menu.choice.off" };
-    out.push(row(say("f3.ray_tracing"), say(traced).to_owned(), String::new()));
+    // (Ray Reconstruction changes how reflections look: a picture sent to us says whether it ran.)
+    let cleaned = if making.reconstruction == Some(true) { format!("+ {RR}") } else { String::new() };
+    out.push(row(say("f3.ray_tracing"), say(traced).to_owned(), cleaned));
     if let Some(n) = data.pipelines.filter(|_| whole) {
         out.push(row(say("f3.pipelines"), thousands(n), say("f3.ready").to_owned()));
     }
@@ -1218,7 +1220,10 @@ mod tests {
         // Used, or not asked for: no word of it.
         for reconstruction in [Some(true), None] {
             assert_eq!(of(reconstruction).tags(keys).len(), 1);
-            assert_eq!(row(&PanelData { making: of(reconstruction), ..full() }, RECONSTRUCTION), None);
+            let data = PanelData { making: of(reconstruction), ..full() };
+            assert_eq!(row(&data, RECONSTRUCTION), None);
+            let traced = if reconstruction.is_some() { "f3.hardware + RR" } else { "f3.hardware" };
+            assert_eq!(row(&data, "f3.ray_tracing"), Some((traced.to_owned(), ink::TEXT)));
         }
     }
 
@@ -1411,7 +1416,7 @@ mod tests {
         // title's minimap begins at 0.82.
         let most = PanelData {
             ram: Some(Ram { game: 11_300, free: 1_430, total: 16_200 }),
-            making: Making { neural: Some(false), ..making(four(), FgRun::Off, Some(FgOff::Paused)) },
+            making: Making { neural: Some(false), reconstruction: Some(true), ..making(four(), FgRun::Off, Some(FgOff::Paused)) },
             ..full()
         };
         for height in [720, 1080, 1440, 2160] {
@@ -1453,6 +1458,8 @@ mod tests {
             },
             PanelData { ram: Some(Ram { game: 60_000, free: 12_700, total: 130_900 }), ..full() },
         ];
+        let with_rr = Making { reconstruction: Some(true), ..full().making };
+        wide.push(PanelData { making: with_rr, ..full() });
         wide.extend(off.map(|why| PanelData { making: making(newer(), FgRun::Off, Some(why)), ..full() }));
         wide.extend(modes.map(|mode| PanelData {
             making: Making { mode: Some(mode), neural: Some(false), ..making(newer(), FgRun::Off, None) },
