@@ -3,7 +3,7 @@
 //! `cargo run -p leonida-menu --example hud_preview -- <folder> [height] [language]`.
 
 use leonida_menu::embedded::Embedded;
-use leonida_menu::hud::{self, Fg, FgOff, FgRun, Limit, Making, PanelData, PillData, Ram, Tech, Up};
+use leonida_menu::hud::{self, Fg, FgOff, FgRun, Kinds, Limit, Making, PanelData, PillData, Ram, Tech, Up};
 use leonida_menu::style::{Canvas, Type};
 
 /// The picture as a PNG, its colours no longer multiplied by their alpha.
@@ -65,6 +65,7 @@ fn main() {
         save(&c, &folder.join(format!("{name}.png")));
     }
     let usual = PanelData {
+        engine: "f3.engine.native",
         fps: 34.0,
         per: 2,
         limit: Some(Limit::Card),
@@ -74,7 +75,10 @@ fn main() {
         times: times(29.4, 41.0),
         latency: Some(41.6),
         vram: Some((6_560, 7_170)),
+        kinds: Some(Kinds { textures: 2_900, drawn: 1_350, buffers: 1_100, rays: 420 }),
         ram: Some(Ram { game: 13_700, free: 9_500, total: 32_400 }),
+        longest: Some(76.4),
+        pipelines: Some(3_916),
         preset: "Series X",
         render: Some([1706, 960]),
         output: [2560, 1440],
@@ -82,6 +86,7 @@ fn main() {
         ray_tracing: true,
     };
     let plain = PanelData {
+        engine: "f3.engine.stable",
         fps: 62.0,
         per: 1,
         limit: Some(Limit::Processor),
@@ -90,6 +95,9 @@ fn main() {
         times: times(16.1, 17.0),
         latency: None,
         vram: Some((9_300, 14_900)),
+        kinds: Some(Kinds { textures: 4_800, drawn: 1_700, buffers: 1_500, rays: 400 }),
+        longest: Some(22.0),
+        pipelines: Some(12_480),
         preset: "Series S",
         render: None,
         making: own,
@@ -102,6 +110,10 @@ fn main() {
         times: times(55.0, 170.0),
         latency: Some(41.6),
         vram: Some((7_300, 7_170)),
+        // (No rays are traced here, and the longest frame of the minute was longer than those of the curve.)
+        kinds: Some(Kinds { textures: 3_700, drawn: 1_500, buffers: 1_200, rays: 0 }),
+        longest: Some(240.0),
+        pipelines: Some(1_204),
         making: Making { neural: Some(false), ..making(FgRun::Off, Some(FgOff::NeedsUpscaler)) },
         ram: Some(Ram { game: 11_300, free: 1_430, total: 16_200 }),
         render: Some([2560, 1440]),
