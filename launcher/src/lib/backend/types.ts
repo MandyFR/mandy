@@ -30,6 +30,8 @@ export interface BenchmarkRequest {
   uncapped: boolean
   note: string
   variants: BenchmarkVariant[]
+  /** The PortWatch board the reference track is flown for; its preset takes the place of the options above. */
+  portwatch?: 'series-x' | 'series-s' | null
 }
 
 export interface BenchmarkSummary {
