@@ -218,7 +218,27 @@ mod tests {
                 };
                 l.BuildRaytracingAccelerationStructure(&desc, None);
             };
-            let kinds: [Kind; 19] = [
+            // (Runs of numbers a buffer holds, as the title's culling writes them.)
+            let calls = |kind, stride| {
+                let one = D3D12_INDIRECT_ARGUMENT_DESC { Type: kind, ..Default::default() };
+                let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: stride, NumArgumentDescs: 1, pArgumentDescs: &raw const one, NodeMask: 0 };
+                let mut made: Option<ID3D12CommandSignature> = None;
+                gpu.device.CreateCommandSignature(&desc, None, &mut made).unwrap();
+                made.unwrap()
+            };
+            let (meshes, groups) = (calls(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, 12), calls(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12));
+            let runs = |l: &ID3D12GraphicsCommandList7, of: &ID3D12CommandSignature, most: u32, counted: bool, n: u32| {
+                l.ExecuteIndirect(of, most, &to, u64::from(n % 256) * 12, counted.then_some(&to), if counted { 32 << 10 } else { 0 });
+            };
+            let kinds: [Kind; 27] = [
+                ("mesh runs of one", &|l, n| { word(l, n); runs(l, &meshes, 1, false, n) }),
+                ("mesh runs of one, constants too, each with the plain one behind it", &|l, n| { l.SetPipelineState(&a); full(l, n); runs(l, &meshes, 1, false, n); l.SetPipelineState(&plain) }),
+                ("mesh runs of one, counted", &|l, n| { word(l, n); runs(l, &meshes, 1, true, n) }),
+                ("mesh runs of up to 64, counted", &|l, n| { word(l, n); runs(l, &meshes, 64, true, n) }),
+                ("mesh runs of up to 1024, counted", &|l, n| { word(l, n); runs(l, &meshes, 1024, true, n) }),
+                ("a dispatch, a wait and a mesh run in turn", &|l, n| { l.SetPipelineState(&work); l.SetComputeRoot32BitConstants(0, 4, [n; 4].as_ptr().cast(), 0); l.Dispatch(1, 1, 1); wait(l); l.SetPipelineState(&a); full(l, n); runs(l, &meshes, 1, false, n); l.SetPipelineState(&plain) }),
+                ("runs of one dispatch", &|l, n| { l.SetComputeRoot32BitConstants(0, 4, [n; 4].as_ptr().cast(), 0); runs(l, &groups, 1, false, n) }),
+                ("runs of up to 64 dispatches, counted", &|l, n| { l.SetComputeRoot32BitConstants(0, 4, [n; 4].as_ptr().cast(), 0); runs(l, &groups, 64, true, n) }),
                 ("clears of a colour", &|l, n| l.ClearRenderTargetView(colours_at, &[n as f32, 0.0, 0.0, 1.0], None)),
                 ("clears of a depth", &|l, n| l.ClearDepthStencilView(depth_at, D3D12_CLEAR_FLAG_DEPTH, (n % 2) as f32, 0, None)),
                 ("copies of textures", &|l, _| l.CopyTextureRegion(&into, 0, 0, 0, &from, None)),
