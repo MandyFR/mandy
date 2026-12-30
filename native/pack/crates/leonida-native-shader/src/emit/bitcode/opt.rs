@@ -3454,6 +3454,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn positive_bound_rejects_subnormal_constants() {
+        let mut m = Module::default();
+        for (x, expected) in [(f32::from_bits(1), None), (0.0, None), (f32::MIN_POSITIVE, Some(f32::MIN_POSITIVE))] {
+            let value = m.f32(x.to_bits());
+            assert_eq!(m.lean_min_positive_bound(value, 0), expected);
+        }
+    }
+
     fn stores(m: &Module, b: usize) -> Vec<Vec<V>> {
         m.blocks[b]
             .body

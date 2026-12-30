@@ -1151,7 +1151,8 @@ impl Module {
     /// never `0.0`, negative, or `NaN`) for every possible input.
     pub(crate) fn lean_min_positive_bound(&self, v: V, depth: u32) -> Option<f32> {
         if let Some(x) = self.lean_f32_value(v) {
-            return (x.is_finite() && x > 0.0).then_some(x);
+            // A positive subnormal can be flushed to zero by the GPU.
+            return (x.is_normal() && x > 0.0).then_some(x);
         }
         let V::Inst(idx) = v else { return None };
         let next = depth.checked_sub(1)?;
