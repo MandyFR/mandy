@@ -1721,6 +1721,10 @@ pub struct PauseMenu {
     pub route: Function,
     /// The text of a label: `(context, label, exact)`; UTF-8, null for none.
     pub text: Function,
+    /// Gives a widget with a text words of its own: `(widget, words)`. It keeps a copy, which is freed with it. With them and
+    /// without a label it looks nothing up. Called alone, and compared whole; the second one is what it does first.
+    pub set_text: Function,
+    pub set_words: Function,
     /// Called alone, and compared whole or by their first 50h bytes: a node copied with all under it `(node)`; one put
     /// after another `(node, after)`; a widget as one that has children, or null `(widget)`.
     pub copy_node: Function,
@@ -3830,6 +3834,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         route: Function { rva: 0x22B_EE30, entry: Code::new(16, 0xc879_18f4_aeb0_b0ef), rip_relative: &[] },
         // Three pushes; sub rsp, 40h.
         text: Function { rva: 0x375_D280, entry: Code::new(7, 0xe38b_d9e4_3fe7_9752), rip_relative: &[] },
+        set_text: Function { rva: 0xB8_4D20, entry: Code::new(66, 0x50f4_fc7b_dc12_1395), rip_relative: &[] },
+        set_words: Function { rva: 0xB8_5050, entry: Code::new(91, 0x4dc1_e6fc_c646_8d81), rip_relative: &[] },
         // (Up to its first word of the thread's own, which the loader writes its own way before this is compared.)
         copy_node: Function { rva: 0x407_86E0, entry: Code::new(52, 0x0ee6_aa3a_ea27_8535), rip_relative: &[] },
         put_after: Function { rva: 0x4FB_59E0, entry: Code::new(80, 0x576c_c5bb_f0b1_7268), rip_relative: &[] },
