@@ -57,7 +57,7 @@ impl Recorder {
     /// Whether something comes in front of the next draw behind which no mesh pipeline may stand: barriers, or the card's note of what it is
     /// ([`stood`]).
     #[inline]
-    fn rests_for_draw(&self) -> bool {
+    pub(super) fn rests_for_draw(&self) -> bool {
         self.mesh && (self.tracker.waits() || self.open.as_ref().is_some_and(stood::is_due))
     }
 
