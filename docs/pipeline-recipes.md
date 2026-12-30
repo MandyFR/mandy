@@ -43,7 +43,10 @@ One that failed twice for the same list with an error (a driver that cannot make
 time: the game starts, says so, and compiles what is missing while playing. One that made a tenth or more of what it had
 to is no such failure, and the next start goes on from there: the graphics card can be lost while the pipelines are made
 (Windows restarts its driver, or another program brings it down). What was in hand then is made at the
-end, one at a time, and is never counted as a pipeline this PC has none of. A drive without the room (about 5 GB at a
+end, one at a time, and is never counted as a pipeline this PC has none of. When the driver finishes no pipeline at all
+for 20 minutes (one alone is taken for hung after three), the making ends too, and that is a failure unless a tenth was
+made. (The last step, which goes over the kept files, has limits of its own: 33 minutes at the worst where the driver
+hangs.) A drive without the room (about 5 GB at a
 first start) is no such failure: nothing is begun, or the making stops before the drive is full, the game says on its
 screen how much is missing, and the first start with the room goes on. Nor is a pipeline the graphics driver refuses
 as it is described (`the host refuses it`): it is said, and the list counts as made without it. A pipeline whose
