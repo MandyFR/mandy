@@ -209,6 +209,8 @@ const ALONE: u32 = 3;
 const ONCE: u32 = 4;
 const AGAIN: u32 = 5;
 const TWICE: u32 = 6;
+/// There was no memory for it, though nothing else was made. No other process tries it at this start.
+const SHORT: u32 = 7;
 
 #[repr(C)]
 struct Slot {
@@ -259,13 +261,24 @@ impl InHand {
         self.0[at].state.store(NOTHING, Release);
     }
 
+    /// There was no memory for it, though it was made alone.
+    pub(super) fn has_no_memory(&self, at: usize) {
+        self.0[at].state.store(SHORT, Release);
+    }
+
+    /// Those, for whoever started the process; they are forgotten here.
+    pub(super) fn without_memory(&self) -> Vec<Name> {
+        let short = |slot: &&Slot| slot.state.compare_exchange(SHORT, NOTHING, Acquire, Relaxed).is_ok();
+        self.0.iter().filter(short).map(Slot::name).collect()
+    }
+
     /// For a process that begins: what the one before it had in hand when it crashed. First what it crashed on alone (`found` gets that before it is
     /// forgotten here), then the suspects, with their places. ([`Self::twice`] has the others.)
     pub(super) fn left(&self, found: &mut dyn FnMut(Name, &str)) -> HashMap<Name, usize> {
         let mut suspects = HashMap::new();
         for (at, slot) in self.0.iter().enumerate() {
             match slot.state.load(Acquire) {
-                NOTHING | TWICE => {}
+                NOTHING | TWICE | SHORT => {}
                 ALONE | AGAIN => {
                     found(slot.name(), &slot.text());
                     self.ends(at);
@@ -495,6 +508,20 @@ pub(super) mod tests {
         std::fs::write(at.join(FILE), "something else\n00000000000000000000000000000005 x\n").unwrap();
         assert!(!open(1).has(5));
         let _ = std::fs::remove_dir_all(&at);
+    }
+
+    /// What there was no memory for alone is no suspect of the next process: whoever started them all takes it, once, and hands it on as one to pass over.
+    #[test]
+    fn what_there_was_no_memory_for_is_handed_on() {
+        // SAFETY: noughts are what it begins with.
+        let hand: Box<InHand> = unsafe { Box::new(std::mem::zeroed()) };
+        let [five, six] = [5, 6].map(|name| hand.begins(name, &"a pipeline").unwrap());
+        assert_eq!(hand.left(&mut |_, _| panic!("nobody crashed alone")).len(), 2);
+        hand.alone(five);
+        hand.has_no_memory(five);
+        assert!(hand.held().is_empty() && hand.now().is_empty());
+        assert_eq!((hand.without_memory(), hand.without_memory()), (vec![5], vec![]));
+        assert_eq!(hand.left(&mut |_, _| panic!("nobody crashed alone")), HashMap::from([(6, six)]));
     }
 
     #[test]

@@ -424,17 +424,21 @@ fn whoever_ran_out_of_memory_goes_on_with_half_of_the_threads() {
 }
 
 /// How long the next process waits, by how the last one ended: for a driver that is started again, and longer each time; for memory, as long as the PC has
-/// little and never for good; not at all behind a crash, which was over a pipeline.
+/// little and never for good; not at all behind a crash, which was over a pipeline. And not for memory where nothing was made at this start: a PC that never has
+/// it would wait at every start, for nothing.
 #[test]
 fn the_next_process_waits_for_the_card_or_the_memory_to_be_back() {
-    let waited = |code: u32, idle: u32, short: bool| (0..1_000).find(|&s| !rests(code, idle, Duration::from_secs(s), &|| short)).expect("it ends");
+    let waits = |code: u32, idle: u32, made: u32, short: bool| (0..1_000).find(|&s| !rests(code, idle, made, Duration::from_secs(s), &|| short)).expect("it ends");
+    let waited = |code: u32, idle: u32, short: bool| waits(code, idle, 1, short);
     // (In the tests' processes an eighth of it.)
     let lost = [0, 1, 2, 3, 4].map(|idle| (AFTER_A_LOSS * 8 * 2u32.pow(idle)).as_secs().min(30));
     assert_eq!(lost, [4, 8, 16, 30, 30], "as in the other renderer");
     assert_eq!([0, 1, 2, 3, 4].map(|idle| waited(CARD_LOST, idle, false)), lost.map(|s| s.div_ceil(8)));
     for code in [filling::NO_MEMORY, filling::NONE_LEFT] {
         assert_eq!((waited(code, 0, false), waited(code, 0, true)), (0, FOR_MEMORY.as_secs()));
+        assert_eq!(waits(code, 0, 0, true), 0, "nothing was made yet");
     }
+    assert_eq!(waits(CARD_LOST, 0, 0, false), lost[0].div_ceil(8), "for the card it waits all the same");
     assert_eq!(waited(0xc000_0005, 2, true), 0);
 }
 
@@ -461,6 +465,24 @@ fn a_card_that_stays_lost_has_an_end() {
     // As long as it makes some, it goes on.
     let mut runs = Runs::default();
     assert!((1..Runs::MOST).all(|_| runs.again(far(5), 0, false)));
+}
+
+/// For memory a start waits a minute in all, and only once something was made. Those there was no memory for were gone through, and that is not it.
+#[test]
+fn a_start_waits_for_memory_once_and_not_for_nothing() {
+    let mut runs = Runs::default();
+    let waits = |runs: &Runs, s: u64| runs.rests(filling::NONE_LEFT, Duration::from_secs(s), &|| true);
+    assert!(!waits(&runs, 0), "nothing was made");
+    runs.again(Far { made: 4, ..Far::default() }, 0, false);
+    runs.none_for(4);
+    assert!(!waits(&runs, 0), "there was no memory for the four");
+    runs.again(Far { made: 3, ..Far::default() }, 0, false);
+    assert!(waits(&runs, 59) && !waits(&runs, 60));
+    runs.rested(filling::NONE_LEFT, Duration::from_secs(45));
+    assert!(waits(&runs, 14) && !waits(&runs, 15), "a minute in all");
+    // (What it waited for the card is another thing.)
+    runs.rested(CARD_LOST, Duration::from_secs(45));
+    assert!(waits(&runs, 14) && runs.rests(CARD_LOST, Duration::ZERO, &|| false));
 }
 
 /// The driver's word for no memory, as a pipeline's reason has it.
@@ -733,17 +755,35 @@ fn a_pipeline_the_driver_crashes_on_does_not_stop_the_others() {
     assert_eq!((came, named().len()), (Ok(true), 2));
     assert!(short || refused == (Ok(true), 1, 0, ALL - 1), "{refused:?}");
     // The same, and the PC had nothing left by then: another process has half of the threads and makes it alone. If there is no memory for it then either, it
-    // counts as one that cannot be made here, and is not listed: in play it may well be made.
+    // is not listed, and the game makes it in play. But the start is not a whole one, and the next one looks again: with memory it makes it.
     anew();
     let (came, far, count, _) = begin(&[(REFUSES, "000000000000000a"), (FULL, "1")]);
     println!("no memory, and none there: {came:?}, {far:?}, {count} starts, {:?}", named());
     let none_there = (came, count, named().len(), open(&kept).len() as u64);
+    assert_eq!(none_there, (Ok(false), 2, 0, ALL - 1));
+    let (came, far, count, _) = begin(&[]);
+    assert_eq!((came, far.missing, count, open(&kept).len() as u64), (Ok(true), 1, 1, ALL), "the next start");
+    // And there is none for six, more than there are threads, the first in the row: each is tried alone once at this start, and all others are made. (The next
+    // process did not know of those the last one had tried, and began with them again: thirty processes, at every start.)
+    anew();
+    // (Without the list of what takes long: here that is two seconds, and one made alone has three with the rest behind it.)
+    let six = (1..=6).map(|n| format!("{n:016x}")).collect::<Vec<_>>().join(",");
+    for time in ["at first", "and at the next start"] {
+        let mut last = Far::default();
+        let came = super::by_another(other(&[(REFUSES, &six), (FULL, "1")]), None, &mut |far| (last = far, true).1).map(|(whole, _)| whole);
+        let count = std::fs::read(&starts).unwrap().len();
+        println!("no memory for six, and none there, {time}: {came:?}, {last:?}, {count} starts, {:?}", named());
+        assert_eq!((came, named().len(), open(&kept).len() as u64), (Ok(false), 0, ALL - 6), "{time}: {count} starts");
+        assert!((2..=5).contains(&count), "{time}: {count} starts");
+    }
+    let (came, far, count, _) = begin(&[]);
+    assert_eq!((came, far.missing, count, open(&kept).len() as u64), (Ok(true), 6, 1, ALL), "with memory");
     // Four lose it, the first there are to make: one that is none of them tells each time that the card is well.
     anew();
     let four = "0000000000000001,0000000000000002,0000000000000003,0000000000000004";
     let (came, far, count, _) = begin(&[(LOSES, four)]);
     println!("four that lose it, before all others: {came:?}, {far:?}, {count} starts, {:?}", named());
-    assert_eq!((none_there, came, named().len(), open(&kept).len() as u64), ((Ok(true), 2, 0, ALL - 1), Ok(true), 4, ALL - 4), "{far:?}, {count} starts");
+    assert_eq!((none_there, came, named().len(), open(&kept).len() as u64), ((Ok(false), 2, 0, ALL - 1), Ok(true), 4, ALL - 4), "{far:?}, {count} starts");
     // The driver waits for good over one: all others are made meanwhile, that one alone behind them, and then it is left out.
     anew();
     let (came, far, count, _) = begin(&[(STAYS, "0000000000000006"), (LIMITS, "3000,600000")]);

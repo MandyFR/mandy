@@ -955,13 +955,14 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
     left fails at once. Up to 2.2.4 those counted as ones that cannot be made: the step said that all was compiled, no later start looked again, and they
     were compiled in play until another driver came. Now the process ends (0x887a0005), also while it still looks for what is missing, as it does where
     the driver finds no memory for a pipeline (0xc000012d; only where the PC had less than 2 GiB left at some time since that pipeline was begun, for a driver
-    may say so of one it merely failed on). Another goes on after four seconds (8, 16, 30 and 30 where none was made), or once the PC has memory again (a minute at the most), with
+    may say so of one it merely failed on). Another goes on after four seconds (8, 16, 30 and 30 where none was made), or once the PC has memory again (a start waits a minute for that in all, and only once it has made something), with
     what was in hand made alone, as behind a crash.
     But another program may have brought the card down, and all threads lose it together. So a pipeline goes on the list for it only when the card was lost
     twice while nothing else was made, and is there again behind that. One that was made before tells that, made once more before the suspects each time; where none is there yet,
     one that is no suspect. (Or the driver refuses all that are left, or nothing at all is there or left, and the next process got its device.) Until then nothing
-    is written. One there is no memory for alone either counts as one that cannot be made, is not listed, and the game
-    makes it in play. A card that is lost whatever is made ends the step after five processes. `ready-<number>.bin` has
+    is written. One there is no memory for alone either is not listed, and the game makes it in play. The other processes of that start pass it over (else each
+    would begin with the same ones again, and with more of them than threads none would come to the others). But such a start is no whole one: the next looks
+    again and tries them once more, and the old list below stays. A card that is lost whatever is made ends the step after five processes. `ready-<number>.bin` has
     another first word since, so that every PC looks once more whether something is missing. The list of what
     the driver crashes on begins anew as well, in `broken-2.txt`: up to 2.2.5 one loss was enough for `broken.txt`, or a PC without memory, and nobody can tell
     which of its lines are such. The step does not read the old one; what crashes the driver is found again. But the game leaves out what is on it until a step
@@ -973,7 +974,8 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
     | | The other renderer | This one | Why |
     |---|---|---|---|
     | The most in one start | 20 losses of the card, 20 times without memory (all within 30 s are one) | 30 ends of any kind | There up to 16 processes lose the card together, here there is one. |
-    | No memory for one alone | tried twice | tried once | Before that one this step waits up to a minute for memory. |
+    | No memory for one alone | tried twice | tried once | Before that one this step waits for memory, if it has made any at this start; a minute in all. The processes behind it pass over what was tried alone. |
+    | A PC that never has the memory | after three starts in a row that made nothing the game begins without the list, until half as much again is free | each start tries what is left once more, each alone, and does not wait for memory if it made nothing | Here nobody counts the starts. |
     | An allocation of our own that fails | not the pipeline's fault under 2 GiB | a crash: made alone, listed if it fails there as well | There what the process said is read, here only how it ended. |
     | Listed for a lost card | out until the next start makes it, for good after the second such start | for good, with this driver | Once all is there no start here goes through the pipelines any more; there each one that has any to make does. |
     | Gives the whole list up | after two failed starts | never | Here it takes two seconds to see what is missing, and the window has a button to play. |

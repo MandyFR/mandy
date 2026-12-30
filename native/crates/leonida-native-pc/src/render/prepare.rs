@@ -604,6 +604,9 @@ struct Runs {
     /// What those that crashed had made, and the same by what it costs.
     made: u32,
     done: u32,
+    /// So many of those there was no memory for ([`Self::none_for`]), and how long this start waited for some to be free.
+    without: u32,
+    waited: Duration,
     shown: Far,
 }
 
@@ -638,6 +641,24 @@ impl Runs {
         self.crashes < Self::MOST && self.idle[0] < Self::IDLE && self.idle[1] < Self::LOST
     }
 
+    /// There was no memory for `so_many`, though each was made alone. They were gone through and count as [`Self::made`], but nothing came of them.
+    fn none_for(&mut self, so_many: u32) {
+        self.without += so_many;
+    }
+
+    /// Whether the next process waits still, `since` the last one ended with `code` ([`rests`]). For memory a start waits [`FOR_MEMORY`] in all.
+    fn rests(&self, code: u32, since: Duration, short: &dyn Fn() -> bool) -> bool {
+        let before = if code == CARD_LOST { Duration::ZERO } else { self.waited };
+        rests(code, self.idle[1], self.made.saturating_sub(self.without), before + since, short)
+    }
+
+    /// It waited so long.
+    fn rested(&mut self, code: u32, waited: Duration) {
+        if code != CARD_LOST {
+            self.waited += waited;
+        }
+    }
+
     /// One ended because the driver did not come back from a pipeline, made `alone` or beside others: it waits for good. Whether to start another.
     fn stood(&mut self, alone: bool) -> bool {
         let stood = &mut self.stood[usize::from(alone)];
@@ -659,7 +680,7 @@ const CARD_LOST: u32 = 0x887a_0005;
 const AFTER_A_LOSS: Duration = Duration::from_millis(4_000 / QUICKER);
 const LONGEST_REST: Duration = Duration::from_millis(30_000 / QUICKER);
 const QUICKER: u64 = if cfg!(test) { 8 } else { 1 };
-/// At the most so long the next process waits for memory.
+/// At the most so long a start waits for memory, behind all of its processes together.
 const FOR_MEMORY: Duration = Duration::from_secs(60);
 
 /// Whether the end of a process says nothing about a pipeline: the card was lost, or the driver found no memory.
@@ -668,11 +689,12 @@ fn says_nothing(ended: ExitStatus) -> bool {
 }
 
 /// Whether the next process waits still, `since` the last one ended with `code`: Windows takes some seconds to start a driver again, and what found no
-/// memory would find none at once (`short`: the PC still has little). `idle`: so many before it made nothing.
-fn rests(code: u32, idle: u32, since: Duration, short: &dyn Fn() -> bool) -> bool {
+/// memory would find none at once (`short`: the PC still has little). `idle`: so many before it made nothing. `made`: so many were made at this start; with none a
+/// PC that never has the memory would wait at every start, up to four minutes, for nothing.
+fn rests(code: u32, idle: u32, made: u32, since: Duration, short: &dyn Fn() -> bool) -> bool {
     match code {
         CARD_LOST => since < (AFTER_A_LOSS * 2u32.pow(idle.min(3))).min(LONGEST_REST),
-        filling::NO_MEMORY | filling::NONE_LEFT => since < FOR_MEMORY && short(),
+        filling::NO_MEMORY | filling::NONE_LEFT => made > 0 && since < FOR_MEMORY && short(),
         _ => false,
     }
 }
@@ -749,6 +771,13 @@ fn by_another(mut other: Command, slow: Option<&Broken>, look: &mut dyn FnMut(Fa
                     }
                     given_up.extend(sheet.hand.give_up());
                 }
+                // (Nor does what there was no memory for alone: the next one would begin with it again, and never come to the others.)
+                let without = sheet.hand.without_memory();
+                if !without.is_empty() {
+                    tracing::warn!("PC renderer: there was no memory for {} pipelines, though each was made alone: this start passes them over, and the game makes them in play", without.len());
+                }
+                runs.none_for(without.len() as u32);
+                given_up.extend(without);
                 let found = sheet.listed.load(Acquire) + (given_up.len() - before) as u32;
                 let came_back = code != stuck::WAITS || runs.stood(held.iter().any(|(alone, _)| *alone));
                 let goes_on = runs.again(far, found, !says_nothing(ended)) && came_back;
@@ -766,13 +795,14 @@ fn by_another(mut other: Command, slow: Option<&Broken>, look: &mut dyn FnMut(Fa
                 tracing::warn!("PC renderer: the process that compiles crashed ({ended}) when it had made {} of {}; another one goes on", far.made, far.missing);
                 sheet.is(Far::default());
                 let since = Instant::now();
-                while rests(code, runs.idle[1], since.elapsed(), &|| Memory::now().is_some_and(|now| now.is_short())) {
+                while runs.rests(code, since.elapsed(), &|| Memory::now().is_some_and(|now| now.is_short())) {
                     if !look(runs.shown) {
                         stopped = Some(Instant::now());
                         break;
                     }
                     std::thread::sleep(LOOK);
                 }
+                runs.rested(code, since.elapsed());
                 if stopped.is_some() {
                     break ended;
                 }
@@ -817,7 +847,13 @@ fn by_another(mut other: Command, slow: Option<&Broken>, look: &mut dyn FnMut(Fa
     if freed > 0 {
         tracing::info!("PC renderer: {} MiB that the driver had kept of the same are deleted", freed >> 20);
     }
-    match (sheet.whole.load(Acquire) != 0, ended.success() || stopped.is_some()) {
+    // (What there was no memory for was not made, and nothing is known of it: this is no whole start, or no later one would look again, and the old list of what
+    // crashes the driver would go though not all of it was tried.)
+    runs.none_for(sheet.hand.without_memory().len() as u32);
+    if runs.without > 0 {
+        tracing::warn!("PC renderer: {} pipelines were left for want of memory: the game makes them in play, and the next start looks again (closing other programs helps)", runs.without);
+    }
+    match (sheet.whole.load(Acquire) != 0 && runs.without == 0, ended.success() || stopped.is_some()) {
         (whole, true) => {
             slow.filter(|_| whole).inspect(|slow| slow.all_made(&given_up));
             Ok((whole, names))
@@ -1118,7 +1154,7 @@ fn all(
             }
         }
         Ok((Missing::Never, _)) => drop(never.fetch_add(1, Relaxed)),
-        Ok((_, name)) if given_up.contains(&name) => lock(&failed).push(format!("{name:032x}: the driver was at it for too long, so it is left to the game")),
+        Ok((_, name)) if given_up.contains(&name) => lock(&failed).push(format!("{name:032x}: it is left to the game, for the driver was at it for too long or there was no memory for it alone")),
         Ok((_, name)) if twice.iter().any(|(of, ..)| *of == name) => drop(never.fetch_add(1, Relaxed)),
         Ok((what, name)) => {
             lock(&missing).push((i, what));
@@ -1239,7 +1275,7 @@ fn all(
         let Some(_begun) = turn_of.begins(&tight, &|| over.load(Relaxed)) else { return drop(skipped.fetch_add(1, Relaxed)) };
         let (_, (of, quad)) = &wanted[i];
         let (began, suspect) = (Instant::now(), first.get(&i).copied());
-        let mut place = suspect;
+        let (mut place, mut without) = (suspect, false);
         let mut begins = |name, of: &dyn std::fmt::Display| {
             if let Some(hand) = hand {
                 match suspect {
@@ -1258,7 +1294,8 @@ fn all(
             // (One there is no memory for alone either cannot be made here. In play it may well be.)
             let gone_by = pipelines.is_card_gone();
             let none_left = !gone_by && filling::says_none_left(&why) && filling::was_short(began);
-            no_room.fetch_add(usize::from(none_left && suspect.is_some()), Relaxed);
+            without = none_left && suspect.is_some();
+            no_room.fetch_add(usize::from(without), Relaxed);
             let ends_with = if gone_by { Some(CARD_LOST) } else { (none_left && suspect.is_none()).then_some(filling::NONE_LEFT) };
             if let Some(code) = ends_with {
                 tracing::warn!(why, "PC renderer: the card is lost, or the driver has no memory left: this process ends, and another one goes on");
@@ -1272,8 +1309,10 @@ fn all(
             let since = Instant::now();
             driver::quiet(&mut |_| since.elapsed() < CALM);
         }
-        if let Some((hand, at)) = hand.zip(place) {
-            hand.ends(at);
+        match hand.zip(place) {
+            Some((hand, at)) if without => hand.has_no_memory(at),
+            Some((hand, at)) => hand.ends(at),
+            None => {}
         }
         done.fetch_add(work, Relaxed);
     };
