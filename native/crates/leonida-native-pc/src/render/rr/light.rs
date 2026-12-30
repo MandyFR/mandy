@@ -10,8 +10,12 @@ struct Kept {
     pass: Option<Pass>,
     /// The picture and the mask, of this size.
     made: Option<([u32; 2], [ID3D12Resource; 2])>,
-    /// Those that lists on their way may still use.
-    left: Vec<(Instant, [ID3D12Resource; 2])>,
+}
+
+impl Kept {
+    fn leave(&mut self) {
+        LEFT.put(self.made.take().map(|(_, made)| Old(made.into())));
+    }
 }
 
 // SAFETY: D3D12's objects are free-threaded.
@@ -19,13 +23,18 @@ unsafe impl Send for Kept {}
 
 static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
 
+pub(super) fn leave() {
+    if let Some(kept) = held(&KEPT).as_mut() {
+        kept.leave();
+    }
+}
+
 /// Records what makes the two of the engine's picture, and of its mask if it has one, all of which are at home, before and after.
 pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, color: Seen, mask: Option<Seen>, size: [u32; 2]) -> Result<[ID3D12Resource; 2], String> {
     let mut kept = held(&KEPT);
     let kept = kept.get_or_insert_default();
-    kept.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
     if kept.made.as_ref().is_some_and(|m| m.0 != size) {
-        kept.left.extend(kept.made.take().map(|m| (Instant::now(), m.1)));
+        kept.leave();
     }
     if kept.made.is_none() {
         let [picture, trust] = FORMATS.map(|f| texture(device, size, f));

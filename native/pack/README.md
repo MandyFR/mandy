@@ -177,12 +177,17 @@ byte for byte as with `LEONIDA_NATIVE_FAST_FP=0`: no `fast` flag, and the consol
 of 16 bits (`LEONIDA_NATIVE_SHADER_FOG_EXACT=0`: as every other translation). The usual engine gives that flag to NVIDIA's cards alone.
 Since version 6 the same goes for `90f66a7ce8cd6085`, the fog's tiles of class 7, which rain alone is said to ask for (`RAIN`). `c7feccae4e01e454`, the last of
 the same 32 programs, stays as it is: with exact floats RX 9000 cards are said to have stopped in it. Neither was seen here.
+There 22 compute programs, whose lanes never meet, ask for waves of 64 lanes since version 6 (`WHOLE_WAVE_PROGRAMS` of `emit/mod.rs`;
+`LEONIDA_NATIVE_SHADER_WHOLE_WAVES=0`: as before), as in the classic renderer.
 
 Which kind a card is goes by its number (`leonida_native_pack::is_rdna2`, and `Radeon::of` in the renderer's `card.rs`). NVIDIA's programs are the same as before, byte for byte.
 
 **RX 7000 cards (`amd-64-rdna3`)** have the programs of the later ones, but for six pixel programs that ask once, as they begin, whether a lane is a helper, and
 not in each round of the loops that take their lanes apart (`emit/mod.rs`, `HELPERS`): AMD's driver hung in them. And one program of the fog is ours
 there, where the later ones have the translation (`ours.rs`, `TRANSLATED_LATER`). Under Wine they are `amd-64-later`.
+Since version 6 seven pixel programs, scenery that fades from one level of detail to the next, stand in it in a second form too (`BY_DEPTH`): it gives the pixels
+it leaves out a depth of 0 and does not `discard` them, over which such cards were reported to stop for good. The renderer takes that form behind a mesh program
+where the pipeline allows it (`render/by_depth.rs` of `leonida-native-pc`). No other pack has it.
 
 ## Intel's cards (`intel-32`)
 
@@ -193,6 +198,9 @@ classic renderer does too:
   that read their quad behind a kill, which glass does to add up its light;
 * bytes that a `v_perm_b32` puts together from several distances are taken one by one: of a byte swap in shifts and masks it made a wrong one;
 * a fence of the group's memory goes before each access to it where a console wave is one of the host's: it moved reads ahead of writes.
+
+Since version 6 the lanes of a wave that add to one counter do it once between them, in the program that sorts the rays of the indirect light by their ways
+(`emit/lower/joined_adds.rs`; `LEONIDA_NATIVE_SHADER_JOINED_ADDITIONS=0`: as before).
 
 **What is made again by these two.** Compared program by program with the packs of the version before (all of them seen by the Windows SDK's validator): of 38,088
 programs 19,878 are others on Intel's cards (4,818 pixel programs, each with its quad mask, 8,627 mesh, 994 vertex, 349 compute, 272 halves of pairs), and of the list's

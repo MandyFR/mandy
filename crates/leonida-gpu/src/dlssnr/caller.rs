@@ -1,9 +1,9 @@
 //! The compatibility DLL asks Windows for the file name of the module that
 //! calls it and expects NGX's core (`nvngx.dll`): loaded by us, it would see
-//! `leonida.exe`. While one of our calls into it runs ([`scoped`]), on that
+//! the module this code is in, `leonida.exe` or, in the Native engine, a
+//! library of ours. While one of our calls into it runs ([`scoped`]), on that
 //! thread only, its own imports of `GetModuleFileNameW` and `A` answer
-//! `nvngx.dll` for the executable's module; every other question goes to
-//! Windows as it is. Its imports are put back before it is unloaded
+//! `nvngx.dll` for that module; every other question goes to Windows as it is. Its imports are put back before it is unloaded
 //! ([`Imports`]); where a page of them cannot be protected again, the DLL is
 //! left loaded rather than the process stopped.
 //!
@@ -14,19 +14,34 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HMODULE, SetLastError};
-use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameA, GetModuleFileNameW,
+    GetModuleHandleExW, GetModuleHandleW, GetProcAddress,
+};
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 use windows_sys::Win32::System::ProcessStatus::{GetModuleInformation, MODULEINFO};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 thread_local! {
-    /// The module whose name is answered as `nvngx.dll` on this thread: the
-    /// executable's, inside [`scoped`]; none outside. (Plain data, no
+    /// The module whose name is answered as `nvngx.dll` on this thread: our
+    /// own ([`ours`]), inside [`scoped`]; none outside. (Plain data, no
     /// destructor.)
     static CALLER: Cell<HMODULE> = const { Cell::new(std::ptr::null_mut()) };
 }
 
-/// Runs `call` (one into the compatibility DLL) with the executable's name
+/// The module this code is in, which is the one the DLL sees calling it: the
+/// executable, or the Native engine's library.
+fn ours() -> HMODULE {
+    let mut module = std::ptr::null_mut();
+    let here = ours as *const () as *const u16;
+    // SAFETY: an address in our own code, which stays loaded; no reference is taken.
+    let found = unsafe {
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, here, &mut module)
+    };
+    if found == 0 { std::ptr::null_mut() } else { module }
+}
+
+/// Runs `call` (one into the compatibility DLL) with our own module's name
 /// answered as `nvngx.dll` on this thread; nests.
 pub(super) fn scoped<T>(call: impl FnOnce() -> T) -> T {
     struct Back(HMODULE);
@@ -35,8 +50,7 @@ pub(super) fn scoped<T>(call: impl FnOnce() -> T) -> T {
             CALLER.set(self.0);
         }
     }
-    // SAFETY: a null name gives the executable's module; no reference is taken.
-    let _back = Back(CALLER.replace(unsafe { GetModuleHandleW(std::ptr::null()) }));
+    let _back = Back(CALLER.replace(ours()));
     call()
 }
 

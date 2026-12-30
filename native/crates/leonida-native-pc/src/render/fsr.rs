@@ -6,7 +6,7 @@
 //! back behind it. From an earlier port's `ffx.rs` and `fsr.rs` (GPL-3.0-or-later).
 use std::ffi::{CStr, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, PoisonError, RwLock, RwLockReadGuard, TryLockError};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
 use super::generate::{self, Generator};
+use super::left::Left;
 
 #[path = "fsr_files.rs"]
 pub(super) mod files;
@@ -349,6 +350,26 @@ unsafe extern "C" fn message(kind: u32, text: *const u16) {
     tracing::warn!("FSR: the library says ({}): {}", if kind == 0 { "an error" } else { "a warning" }, text.trim_end());
 }
 
+/// Contexts are made by several threads. An upscaler's is given back while none is being made, and while frame generation neither records with its own nor
+/// ends it.
+static MAKES: RwLock<()> = RwLock::new(());
+
+/// Whoever has this makes one, or uses frame generation's. (Nobody waits to give one back: who holds it already may ask again.)
+fn makes() -> RwLockReadGuard<'static, ()> {
+    MAKES.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Gives back what the card is through with, `left` and that of the stage before it, if nobody makes a context now.
+pub(super) fn sweep(left: &Left<Context>) {
+    let _nobody = match MAKES.try_write() {
+        Ok(nobody) => nobody,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => return,
+    };
+    drop(left.done());
+    regeneration::sweep();
+}
+
 /// A context of the library's.
 pub(super) struct Context {
     library: &'static Library,
@@ -403,6 +424,7 @@ impl Context {
         }
         let mut create = Create { header: Header { kind: CREATE, next: &mut backend.header }, message: Some(message), ..engine };
         let mut made = std::ptr::null_mut();
+        let _makes = makes();
         // SAFETY: a chain of our descriptions, there for the call.
         let said = unsafe { (library.create)(&mut made, &mut create.header, std::ptr::null()) };
         if said != 0 || made.is_null() {

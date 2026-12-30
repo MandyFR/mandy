@@ -45,8 +45,8 @@ pub(crate) struct Program {
     pub(crate) bounded: bool,
     /// Each of its dispatches stands between two full barriers ([`super::rays::far`]).
     pub(crate) alone: bool,
-    /// Each of its draws waits for the one before it ([`in_turn`]).
-    pub(crate) in_turn: bool,
+    /// Whether its draws wait for the ones before them ([`in_turn`]).
+    pub(crate) in_turn: InTurn,
 }
 
 /// The program that adds up how much of the picture is how bright, from which the exposure is measured. The engine clears its two buffers with one dispatch
@@ -67,16 +67,52 @@ fn adds_up(of: &Pipeline) -> bool {
 /// The mesh program of the plants a car throws up in a field.
 const PLANTS_THROWN_UP: u64 = 0xb092_3317_5cb8_6373;
 
-/// Whether the draws of `of` go one after the other: those of [`PLANTS_THROWN_UP`] on an RX 7000 under Windows, where they are reported to have stopped
-/// an RX 7900 XT. The picture is the same. `LEONIDA_NATIVE_PLANTS_IN_TURN`: `0` never, `1` on any card. (origin: NOTICE.md)
-fn in_turn(of: &Pipeline) -> bool {
+/// The mesh program of the shadows lamps give to power cables.
+const CABLES_SHADOWS: u64 = 0x32c5_e0e6_2380_b489;
+
+/// Which draws of a program wait for the ones before them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InTurn {
+    No,
+    Every,
+    /// Of those on a list of ours the first [`SOME`], then one in as many. (A wait at every draw of the cables themselves is reported to cost 7 % of the
+    /// frames on an RX 7900 XT, one at every eighth less than 1 %.)
+    Some,
+}
+
+/// See [`InTurn::Some`].
+const SOME: u32 = 8;
+
+impl InTurn {
+    /// Whether the draw at hand waits. `drawn`: how many of the third kind the list has so far.
+    pub(crate) fn waits(self, drawn: &mut u32) -> bool {
+        match self {
+            Self::No => false,
+            Self::Every => true,
+            Self::Some => {
+                let n = std::mem::replace(drawn, drawn.wrapping_add(1));
+                n < SOME || n.is_multiple_of(SOME)
+            }
+        }
+    }
+}
+
+/// Whether the draws of `of` go one after the other: those of [`PLANTS_THROWN_UP`] and [`CABLES_SHADOWS`] on an RX 7000 under Windows, where the first are
+/// reported to have stopped an RX 7900 XT, and the cables themselves too. The picture is the same. `LEONIDA_NATIVE_PLANTS_IN_TURN`: `0` never, `1` on any
+/// card. (origin: NOTICE.md)
+fn in_turn(of: &Pipeline) -> InTurn {
+    let turn = match of.mesh {
+        Some(PLANTS_THROWN_UP) => InTurn::Every,
+        Some(CABLES_SHADOWS) => InTurn::Some,
+        _ => return InTurn::No,
+    };
     static SWITCH: OnceLock<Option<bool>> = OnceLock::new();
     let asked = *SWITCH.get_or_init(|| match std::env::var("LEONIDA_NATIVE_PLANTS_IN_TURN").ok()?.trim() {
         "0" => Some(false),
         "1" => Some(true),
         _ => None,
     });
-    of.mesh == Some(PLANTS_THROWN_UP) && asked.unwrap_or_else(|| card::radeon() == Some(Radeon::Rdna3) && !crate::panels::on_wine())
+    if asked.unwrap_or_else(|| card::radeon() == Some(Radeon::Rdna3) && !crate::panels::on_wine()) { turn } else { InTurn::No }
 }
 
 fn waits(said: Option<&str>) -> bool {
@@ -350,5 +386,35 @@ impl Programs {
             self.drawn.as_ref().map_or(0, Drawn::len),
             self.leave_out.line()
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The draws of two mesh programs wait on an RX 7000 alone: all of the plants', and of the cables' shadows the first eight of a list, then one in eight.
+    #[test]
+    fn plants_and_cables_shadows_are_drawn_in_turn_on_an_rx_7000() {
+        if std::env::var_os("LEONIDA_NATIVE_PLANTS_IN_TURN").is_some() || crate::panels::on_wine() {
+            return;
+        }
+        let of = |mesh| Pipeline { compute: None, mesh: Some(mesh), vertex: None, pixel: None, graphics: None };
+        let said = |card| {
+            card::TEST_RADEON.set(card);
+            let said = [PLANTS_THROWN_UP, CABLES_SHADOWS, 1].map(|mesh| in_turn(&of(mesh)));
+            card::TEST_RADEON.set(None);
+            said
+        };
+        for card in [Some(Radeon::Rdna2), Some(Radeon::Later)] {
+            assert_eq!(said(card), [InTurn::No; 3], "{card:?}");
+        }
+        assert_eq!(said(Some(Radeon::Rdna3)), [InTurn::Every, InTurn::Some, InTurn::No]);
+        let mut drawn = 0;
+        for n in 0..40 {
+            // (Others in between do not count.)
+            assert!(InTurn::Every.waits(&mut drawn) && !InTurn::No.waits(&mut drawn));
+            assert_eq!(InTurn::Some.waits(&mut drawn), n < 8 || n % 8 == 0, "draw {n}");
+        }
     }
 }

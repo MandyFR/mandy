@@ -12,6 +12,9 @@ first one of this folder.
   the renderer that records Direct3D 12 itself, the system beneath it), and the planner of root signatures and the clean-up of programs in the converter.
 - **larp** by CNF and **LarpCity** (`github.com/larpcity/larp`): the loader, the formats, the converter and the tables below those.
 - **VODKA** by skuza and contributors (`github.com/skuza-oss/vodka`): many passes of the converter and programs in `shaders/replace`.
+- **DLSS 5 on an RTX 20, 30 or 40** (`crates/leonida-gpu/src/dlssnr/{direct,caller,digest}.rs`, which this engine has in it): Vodka by skuza (`github.com/skuza-oss/vodka`,
+  `926b76cb0`, GPL-3.0-or-later). That it must not share the card with DLSS frame generation above 2x, and has to wait 24 frames (`dlssnr/apart.rs`): Anachronic by LITH
+  (GPL-3.0-or-later); no code taken.
 
 ## Taken over since
 
@@ -119,6 +122,11 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
   LarpCity's `1759379` and `c17045a` (SnakeD, gamingwithhomie, GPL-3.0-or-later).
 - **Which Radeons inside a processor go with the RX 7000 cards** (`leonida-native-pc` `render/card.rs`, `goes_with_rx_7000`): Hustler AMD (`60e20d0`, `2705618`,
   GPL-3.0-or-later).
+- **Pixels left out by their depth on RX 7000 cards** (`leonida_native_shader` `emit/bitcode/opt/more.rs`, `kills_by_depth`, and `emit/mod.rs`, `with_kills_by_depth`;
+  `leonida_native_pack` `STOPPED` and `by_depth`; `leonida-native-pc` `render/by_depth.rs`, with their tests): clancy-larp v3.1.13 (`1104c54f`, `a4a17c21`, ka1qux),
+  from VIctory Bogdy V3.4 and V3.4.1 (`545b6df`, `b7ba3a7`), after quiet_orbit and DominickDuh, all GPL-3.0-or-later.
+- **Additions a wave makes together on Intel's cards** (`leonida_native_shader` `emit/lower/joined_adds.rs`) and **waves of 64 lanes on RX 9000 cards** (`emit/mod.rs`,
+  `WHOLE_WAVE_PROGRAMS`): as in the classic renderer; whose they are say this file, below, and `docs/credits.md`.
 - **A second program whose places differ between the lanes on RX 6000 cards** (`leonida_native_shader` `emit/shader.rs`, `LIGHT_AROUND`): vcrpj3v2, by way of
   RYUKI (GPL-3.0) and Hustler AMD (GPL-3.0-or-later).
 - **A search without end in the last job of a view** (`leonida-native-pc` `engine/unheld.rs`): after Fidelity's `heap_events.rs`, by way of Hustler AMD
@@ -131,6 +139,9 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
 - **AMD FSR Ray Regeneration on Radeon RX 9000 cards** (`leonida-native-pc` `render/fsr_regeneration.rs`, `shaders/regeneration_*.hlsl`): Coroq (`ebbf1040`, GPL-3.0-or-later).
 - **What a lost card did not compile is left to another process** (`leonida-native-pc` `render/prepare.rs`): the idea is Coroq's (v1.6.0, `e4a1d5b`, GPL-3.0-or-later).
 - **A compiler that does not come back is told by the processor's time** (`leonida-native-pc` `render/stuck.rs`): after Coroq's `pipeline/offline/stuck.rs` (v1.6.0, `e4a1d5b`, GPL-3.0-or-later). That one which works is never left out for good, and gets its time by what this PC took so far, is ours.
+- **The shadows of power cables from lamps drawn so too** (`render/programs.rs`, `InTurn::Some`; in the classic renderer `crates/leonida-gpu/src/meshfence.rs`, `KNOWN`,
+  with the plants): larp (`github.com/larpcity/larp`, `85004632c`, gamingwithhomie), after BoogieWoogie23, Sauce and RYUKI; which draws wait is Hustler AMD's count. All
+  GPL-3.0-or-later.
 - **Plants thrown up in a field drawn one after the other on an RX 7000** (`leonida-native-pc` `render/programs.rs`): Coroq (`020ea0c9`, GPL-3.0-or-later).
 - **Dull surfaces without their grain in raw reflections** (`leonida-native-pc` `render/rr/energy.rs`, `shaders/rr_energy.hlsl` with `GRAIN`, and `crates/leonida-gpu/src/rr/raw`): Coroq (`energy.hlsl` with `AVERAGE`, `wider.hlsl`, GPL-3.0-or-later), copyright (C) 2026 the Coroq contributors. The distance to the eye is found another way here.
 - **A mesh pipeline and what the layer itself records count in a long list's length on Intel cards** (`leonida-native-pc` `render/recorder.rs`, `crates/leonida-gpu/src/barriers/recorder.rs`): the idea is Coroq's (GPL-3.0-or-later); the weights were measured here.
@@ -1399,6 +1410,10 @@ The lines of the first commit that named somebody, with their numbers there. The
 - The ends of a ray, and the largest of the numbers in place of each by itself (`SOUND_ENDS`): after larp (`github.com/larpcity/larp`, `d6aba2a66` and `e3f65345c`,
   gamingwithhomie, GPL-3.0-or-later), which has it from KittenSX's guard in his version of RADV (Mesa, MIT).
 
+`../crates/leonida-shader/src/emit/lower.rs` (`Lower::med3`, `LEONIDA_MEDIAN_BITS`)
+
+- After larp (`github.com/larpcity/larp`, `4e9b07ab4`, gamingwithhomie, GPL-3.0-or-later), which has it from Battlemage Unified (`c80bb985`, Fuad).
+
 `../crates/leonida-shader/src/emit/lower/joined_adds.rs` (`LEONIDA_JOINED_ADDITIONS`)
 
 - That the threads which add to one counter in that program do it once, with their sum, and what it spared an Arc B580: after larp (`github.com/larpcity/larp`,
@@ -1550,6 +1565,11 @@ Parts of `crates/leonida-native-pc/src`, each with the commit it is after
 - From recompdev/tequila (`dfc57b13`, dd-drs, GPL-3.0-or-later): frames are held to the screen's refreshes only where that costs few of them. That more than
   the screen shows are always held, that none is held longer than 60 ms, that a hold which failed forgets why the last one ended and one that ended well is
   remembered for one look, how long a refresh is and when that is measured anew, and where the card's work is known from (`work.rs`), are ours.
+
+`crates/leonida-native-pc/src/render/left.rs`
+
+- After recompdev/tequila (`03df4b50` and `4d088f61` by otormund, `6c821b9a`, GPL-3.0-or-later): what an upscaler leaves goes when the lists that used it are
+  through, and not by the clock. One keeper for all six kinds, asked at the engine's own end and beginning of an upscaler too, is ours.
 
 `crates/leonida-native-pc/src/engine/jobs.rs` (`by_itself`)
 
@@ -1753,6 +1773,16 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
   sound's two flags, a block for each open file, and the threads of the queue that makes pipelines (their `batch_list_fill`, `sound_flags`, `file_handles`, `job_workers`).
 - After PengVIn (its `job_workers.rs`, GPL-3.0-or-later), by way of [larpcity/larp](https://git.larpcity.xyz/larpcity/larp) 1.4.1: the worker that says it sleeps first.
 
+`crates/leonida-native-shader/src/emit/by_hash.rs` (`UNTRACED_RAYS`; also in `crates/leonida-shader`, for the usual engine)
+
+- After [EngineHook](https://git.gtahub.st/system/EngineHook-archive) 3.2.0 (GPL-3.0-or-later), by the EngineHook authors: which eleven programs, and at which question each
+  forgets the mark (their `untraced_rays`).
+
+`crates/leonida-native-pc/src/engine/no_effects.rs`
+
+- After [EngineHook](https://git.gtahub.st/system/EngineHook-archive) 3.2.0 (GPL-3.0-or-later), by the EngineHook authors: the places, and when the effects' target is
+  nought already (their `wide_clear`).
+
 `crates/leonida-loader/src/title_faults.rs` (both engines)
 
 - After [larpcity/larp](https://git.larpcity.xyz/larpcity/larp) 1.4.1 (GPL-3.0-or-later): the places `collector` and `helper`; the second is WingVIn's first.
@@ -1799,8 +1829,59 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After Darner (`acb8673ed`, `25766ae59`, GPL-3.0-or-later): a key that turns an aircraft does not roll it too where another key does.
 
+`crates/leonida-native-pc/src/render/recorder.rs` (`known_run`) and `plan.rs` (`Reads`)
+
+- After Hustler by CoinToss (`6f95d482`, K1NG_HAERIN, GPL-3.0-or-later): what came of a run of views is known by the tables it reads, not by all four. That
+  runs are told apart by what they say, that ready tables and places that borrow slots are left out, and the switch, are ours.
+
+`crates/leonida-native-pc/src/render/recorder.rs` (`own`, `slot_of_constants`) and `records.rs` (`without_origin`)
+
+- After Hustler by CoinToss (`24f0cb42`, K1NG_HAERIN, GPL-3.0-or-later): a view a draw brings itself is made once a frame, known by its record without its origin, and
+  forgotten when memory moves; most of the test. That it holds for buffers in the heap programs see alone, that it goes with any memory that goes, and the switch, are ours.
+
 `../crates/leonida-gpu/src/rt.rs` (`Slots::remove_stale`; `Ranges`; `Refusal::NoResult`; the counts in `describe`), `xess.rs` (`bounded_jitter`, `covers`),
 `host.rs` (`signal_again`), `resource.rs` (`placed_words`) and `../crates/leonida-hle/src/modules/gameinput/sdl.rs` (a pad in the place of another)
 
 - After LarpCity 1.4.2 (`github.com/larpcity/larp`, gamingwithhomie, GPL-3.0-or-later): `3b41c0b8a`; `43dd24433`; `bd426b2a1`; `bc4207e6a` and `31bee7984`; `869d69955`
   and `7b625db26`, which this engine shares; `9bf0561e5`, which names vcsink and Jhonny-2005 of Vodka Continued for the case; `a372c052a`; `593cc7d72`.
+
+`crates/leonida-native-pc/src/d3d.rs` (`signal`), `render/rays.rs` (`of_geometry`)
+
+- After LarpCity 1.4.2 (`github.com/larpcity/larp`, gamingwithhomie, GPL-3.0-or-later): a failed signal is tried once more while the card is there; a structure the
+  driver gives no size is not built. That such a one is the engine's own "none" is ours.
+
+`crates/leonida-native-pc/src/render/prepare.rs` (`crashed`)
+
+- After Xiaohu Native 4.1.2 (GPL-3.0-or-later), by way of Suspect 3.2.1 (`1076cd5`, DKSus17, GPL-3.0), its patch 156: two more codes with which the driver's compiler ends.
+
+`crates/leonida-native-pc/src/render/streamline.rs` (`constants`)
+
+- After vodka-continued 1.1.6-beta.1 (`6a9e9d26`, Eduard Suroviy, GPL-3.0-or-later): a frame after a cut is told of no way from the camera before it.
+
+`crates/leonida-native-loader/src/detour.rs` (`hooked_at`), `crates/leonida-native-input/src/engine.rs` (`install`)
+
+- After Darner (`25cf2a44`, GPL-3.0-or-later), by way of Suspect 3.2.1 (`1076cd5`, DKSus17, GPL-3.0): a mod's hook on the game's controllers gives way to ours.
+
+`crates/leonida-native-input/src/menumouse.rs` (`on_menu_pad_press`)
+
+- After vodka-continued 1.1.6-beta.1 (`4594a387`, Sinkleberg, GPL-3.0-or-later): a pad pressed on a menu ends the mouse's clicks and wheel there.
+
+`crates/leonida-native-pc/src/render/compiled.rs` (`open_to_read`)
+
+- After Suspect 3.2.1 (`1076cd5`, DKSus17, GPL-3.0), its patch 152: kept pipelines are read when another program is at the files.
+
+`crates/leonida-native-pc/src/render/rays.rs` (`traceable`)
+
+- After vodka-continued 1.1.6-beta.1 (`07e64c6a`, Eduard Suroviy, GPL-3.0-or-later): only a built structure of instances is bound for rays to be traced through.
+
+`crates/leonida-native-pc/src/render/space.rs`, `views.rs` (the maps by address and by slot)
+
+- After vodka-continued 1.1.6-beta.1 (`ac84e0fe`, lixonik, GPL-3.0-or-later): these maps take the short sum we had for others, and the highest record's number is read before it is written.
+
+`crates/leonida-native-pc/src/render/layouts.rs` (`Each`)
+
+- After an idea of vodka-continued 1.1.6-beta.1 (`42230667`, lixonik, GPL-3.0-or-later): the layouts of a texture with few parts take no memory of the heap's. Written anew.
+
+`crates/leonida-native-pc/src/engine/jobs.rs` (`WOKEN`)
+
+- After vodka-continued 1.1.6-beta.1 (`791cfcd9`, lixonik, GPL-3.0-or-later): a line of its own for each worker's event.

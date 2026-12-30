@@ -1216,6 +1216,7 @@
         "status.neural_no_dll": "缺少 nvngx_dlssnr.dll：请在启动器的 Settings › Image › DLSS 5 中下载，然后重新启动游戏。",
         "status.neural_no_room": "正在等待显存：当前空闲显存不足，每隔几秒重试一次。",
         "status.neural_off": "已关闭。",
+        "status.neural_generation": "等待中：在此显卡上，帧生成高于 2x 时无法运行。请选择 2x 或更低。",
         "status.neural_paused": "已暂停：显存已满。连续 {0} 帧有空间后恢复。",
         "status.path_tracing_changed": "无法使用路径追踪：模组或其他程序改动了游戏。",
         "status.path_tracing_no_rays": "无法使用路径追踪：显卡不支持光线追踪，或光线追踪已关闭。",

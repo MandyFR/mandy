@@ -16,6 +16,7 @@ use windows::core::Interface;
 use super::clean;
 use super::clock;
 use super::fsr;
+use super::left::Left;
 use super::neural;
 use super::passes::{Is, plain, turn};
 use super::recorder::Recorder;
@@ -47,14 +48,17 @@ struct Info {
     alone: bool,
 }
 
+/// The version of the library's interface all this is by.
+pub(crate) const VERSION: u32 = 0x15;
+
 /// Places in the table of `NVSDK_NGX_Parameter`: the compiler puts functions of one name in the reverse order.
-pub(super) mod slot {
+pub(crate) mod slot {
     pub(in super::super) const SET_POINTER: usize = 0;
     pub(super) const SET_RESOURCE: usize = 1;
     pub(super) const SET_I32: usize = 3;
     pub(super) const SET_U32: usize = 4;
     pub(super) const SET_F32: usize = 6;
-    pub(in super::super) const GET_I32: usize = 11;
+    pub(crate) const GET_I32: usize = 11;
     pub(in super::super) const GET_U32: usize = 12;
 }
 
@@ -93,7 +97,7 @@ impl Map {
         unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut Params, *const i8, *const c_void)>(self.at(slot::SET_POINTER))(self.0, name.as_ptr(), value) }
     }
 
-    pub(super) fn get(self, slot: usize, name: &CStr) -> Option<u32> {
+    pub(crate) fn get(self, slot: usize, name: &CStr) -> Option<u32> {
         let mut out = 0u64;
         // SAFETY: as above; no kind of value has more than eight bytes.
         let said = unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*const Params, *const i8, *mut u64) -> u32>(self.at(slot))(self.0, name.as_ptr(), &mut out) };
@@ -109,6 +113,8 @@ pub(crate) fn well(said: u32) -> bool {
 #[derive(Clone, Copy)]
 pub(super) struct Ngx {
     pub(super) allocate: GetParams,
+    /// What it can do.
+    pub(super) able: GetParams,
     pub(super) destroy: Destroy,
     pub(super) create: Create,
     pub(super) evaluate: Evaluate,
@@ -165,11 +171,11 @@ pub(super) fn prepare(device: &ID3D12Device, models: &[std::path::PathBuf]) -> R
         unsafe { GetProcAddress(library, name.as_ptr().cast()) }.map(|f| f as usize).ok_or_else(|| format!("the driver's part has no {}", name.to_string_lossy()))
     };
     // SAFETY: the exports by their header.
-    let (init, able, ngx) = unsafe {
+    let (init, ngx) = unsafe {
         (
             std::mem::transmute::<usize, Init>(export(c"NVSDK_NGX_D3D12_Init_ProjectID")?),
-            std::mem::transmute::<usize, GetParams>(export(c"NVSDK_NGX_D3D12_GetCapabilityParameters")?),
             Ngx {
+                able: std::mem::transmute::<usize, GetParams>(export(c"NVSDK_NGX_D3D12_GetCapabilityParameters")?),
                 allocate: std::mem::transmute::<usize, GetParams>(export(c"NVSDK_NGX_D3D12_AllocateParameters")?),
                 destroy: std::mem::transmute::<usize, Destroy>(export(c"NVSDK_NGX_D3D12_DestroyParameters")?),
                 create: std::mem::transmute::<usize, Create>(export(c"NVSDK_NGX_D3D12_CreateFeature")?),
@@ -184,13 +190,13 @@ pub(super) fn prepare(device: &ID3D12Device, models: &[std::path::PathBuf]) -> R
     let info = Box::leak(Box::new(Info { paths: folders.as_ptr(), count: folders.len() as u32, internal: std::ptr::null_mut(), log: 0, level: 0, alone: false }));
     let data = wide(&std::env::temp_dir().to_string_lossy());
     // SAFETY: texts with an end, a live device, and what stays for good.
-    let said = unsafe { init(c"6e0c1f52-5b0a-4c1e-9d63-2f1a7c9b4d10".as_ptr().cast(), 0, c"1.0".as_ptr().cast(), data.as_ptr(), device.as_raw(), 0x15, info) };
+    let said = unsafe { init(c"6e0c1f52-5b0a-4c1e-9d63-2f1a7c9b4d10".as_ptr().cast(), 0, c"1.0".as_ptr().cast(), data.as_ptr(), device.as_raw(), VERSION, info) };
     if !well(said) {
         return Err(format!("it does not begin ({said:#x})"));
     }
     let mut can = std::ptr::null_mut();
     // SAFETY: a place for the answer.
-    let said = unsafe { able(&mut can) };
+    let said = unsafe { (ngx.able)(&mut can) };
     if !well(said) || can.is_null() {
         return Err(format!("it does not say what it can do ({said:#x})"));
     }
@@ -299,9 +305,9 @@ struct Asked {
 
 static CONTEXTS: Mutex<Option<HashMap<usize, Asked>>> = Mutex::new(None);
 /// Features nobody records with any more, which lists on their way may still use.
-static LEFT: Mutex<Vec<(Instant, usize, usize)>> = Mutex::new(Vec::new());
+static LEFT: Left<(usize, usize)> = Left::new("DLSS");
 /// The same of AMD's contexts.
-static LEFT_FSR: Mutex<Vec<(Instant, fsr::Context)>> = Mutex::new(Vec::new());
+static LEFT_FSR: Left<fsr::Context> = Left::new("FSR");
 static NEXT: AtomicUsize = AtomicUsize::new(1);
 static MADE: AtomicU64 = AtomicU64::new(0);
 
@@ -309,8 +315,14 @@ pub(crate) fn held<T>(lock: &'static Mutex<T>) -> std::sync::MutexGuard<'static,
     lock.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The card is through with everything recorded so long ago.
-const GONE: Duration = Duration::from_secs(5);
+/// A lock nobody has now.
+fn free<T>(lock: &'static Mutex<T>) -> Option<std::sync::MutexGuard<'static, T>> {
+    match lock.try_lock() {
+        Ok(free) => Some(free),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
 
 /// Whether the one with the rays has made all pictures for a while, so that the other can give its memory back. (By the clock too: a card that is
 /// full shows few pictures a second, and needs that memory most.)
@@ -319,24 +331,38 @@ fn settled(pictures: u32, lasting: Duration) -> bool {
 }
 
 fn leave(feature: Option<Feature>) {
-    if let Some(f) = feature {
-        held(&LEFT).push((Instant::now(), f.handle, f.params));
+    LEFT.put(feature.map(|f| (f.handle, f.params)));
+}
+
+/// Gives back the features the card is through with. The library is ours meanwhile.
+fn give_back(ngx: &Ngx) {
+    for (handle, params) in LEFT.done() {
+        // SAFETY: made by the library for us; the card is through with every list that used them.
+        unsafe {
+            (ngx.release)(handle as *mut c_void);
+            (ngx.destroy)(params as *mut Params);
+        }
     }
 }
 
-/// Lets go of features left long ago. The library is ours meanwhile.
-fn sweep(ngx: &Ngx) {
-    held(&LEFT).retain(|&(since, handle, params)| {
-        let stays = since.elapsed() < GONE;
-        if !stays {
-            // SAFETY: made by the library for us; the card is long through with what used them.
-            unsafe {
-                (ngx.release)(handle as *mut c_void);
-                (ngx.destroy)(params as *mut Params);
-            }
-        }
-        stays
-    });
+/// What upscalers left goes back where the card is through with it: ten times a second, and whenever the engine ends with one or begins with the next, for
+/// that is when a card's memory has to hold the most. Nobody is waited for: while a picture is recorded it is for the next time.
+pub(super) fn sweep() {
+    swept(NGX.get());
+}
+
+fn swept(ngx: Option<&Ngx>) {
+    // (The libraries take one thread at a time. Whoever records has the contexts.)
+    let Some(_ours) = free(&CONTEXTS) else { return };
+    fsr::sweep(&LEFT_FSR);
+    xess::sweep();
+    rr::sweep();
+    sharpen::sweep();
+    if let Some(ngx) = ngx.filter(|_| !LEFT.is_empty())
+        && let Some(_one) = free(&ONE)
+    {
+        give_back(ngx);
+    }
 }
 
 /// # Safety
@@ -355,11 +381,11 @@ extern "system" fn create(context: *mut usize, desc: *const u8, _memory: usize) 
         if field::<u64>(desc, 0) != 0x1_0000 {
             return UNKNOWN;
         }
+        sweep();
         let mut asked = Asked { flags: field(desc, 0x10), most: [field(desc, 0x14), field(desc, 0x18)], ..Asked::default() };
         // (The engine begins anew with every reset, which is when another upscaler counts.)
         let who = upscaler::who();
         if let Who::Fsr | Who::Ditto = who {
-            held(&LEFT_FSR).retain(|(since, _)| since.elapsed() < GONE);
             let device = super::card::get().map(|card| card.device.clone());
             match device.ok_or("there is no card".to_owned()).and_then(|device| fsr::Context::new(&device, desc, who == Who::Ditto)) {
                 Ok(context) => asked.fsr = Some(context),
@@ -386,11 +412,14 @@ extern "system" fn destroy(context: *mut usize, _memory: usize) -> u32 {
             leave(asked.feature);
             leave(asked.rays);
             xess::leave(asked.xess);
-            held(&LEFT_FSR).extend(asked.fsr.map(|context| (Instant::now(), context)));
+            LEFT_FSR.put(asked.fsr);
             fsr::regeneration::leave(asked.cleaner);
+            rr::leave();
+            sharpen::leave();
         }
         None => return WRONG,
     }
+    sweep();
     DONE
 }
 
@@ -694,6 +723,9 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         leave(asked.feature.take());
         asked.last = asked.last.filter(|rays| *rays);
     }
+    if !rr::on() && asked.rays.is_some() {
+        rr::leave();
+    }
     if !rr::on() || !asked.rays.as_ref().is_some_and(|f| fits(f, rr::model())) {
         leave(asked.rays.take());
         asked.last = asked.last.filter(|rays| !*rays);
@@ -760,6 +792,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             cleaned.iter().for_each(|t| turn(list, t, Is::Home, Is::Read));
             let [a, b, c, d, e, f] = textures;
             let a = cleaned.as_ref().or(a);
+            clock::part("FSR");
             // SAFETY: the engine's description; an open list of ours, which keeps the textures.
             done = unsafe { context.record(list, desc, [a, b, c, d, e, f, Some(&out.resource)], sharpen::strength()) };
             read.iter().for_each(|t| turn(list, t, Is::Read, Is::Home));
@@ -791,10 +824,14 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 reset,
             };
             let textures = [color_given, vectors_given, &depth.resource, between.as_ref().unwrap_or(&out.resource)];
+            clock::part("XeSS");
             done = xess::record(list, &mut asked.xess, asked.flags, textures, &given);
             read.iter().for_each(|t| turn(list, t, Is::Read, Is::Home));
             match &between {
-                Some(between) if done.is_ok() => sharpen::record(&renderer.device, list, between, &out, output, hdr),
+                Some(between) if done.is_ok() => {
+                    clock::part("sharpening");
+                    sharpen::record(&renderer.device, list, between, &out, output, hdr);
+                }
                 Some(between) => turn(list, between, Is::Written, Is::Home),
                 None => {}
             }
@@ -815,7 +852,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             return;
         };
         let one = held(&ONE);
-        sweep(ngx);
+        give_back(ngx);
         // (To be sharpened, the picture goes into a texture of ours first.)
         let between = sharpen::between(&renderer.device, &out, output);
         if let Some(between) = &between {
@@ -1116,9 +1153,8 @@ mod tests {
         }
     }
 
-    /// A feature made with a library that takes everything: what the panel and the log say of its model is what that library was told.
-    #[test]
-    fn the_panel_and_the_log_name_the_model_a_feature_was_made_with() {
+    /// A library that takes everything.
+    fn takes_everything() -> Ngx {
         unsafe extern "C" fn allocate(out: *mut *mut Params) -> u32 {
             // SAFETY: the caller's place for the answer.
             unsafe { out.write(Box::into_raw(Told::new()).cast()) };
@@ -1140,7 +1176,49 @@ mod tests {
         unsafe extern "C" fn release(_: *mut c_void) -> u32 {
             1
         }
-        let ngx = Ngx { allocate, destroy: free, create: make, evaluate, release };
+        Ngx { allocate, able: allocate, destroy: free, create: make, evaluate, release }
+    }
+
+    /// DLSS's went back only with the next picture DLSS made: where another upscaler followed it, never.
+    #[test]
+    fn what_dlss_left_goes_back_whoever_comes_behind_it() {
+        static GIVEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        unsafe extern "C" fn release(feature: *mut c_void) -> u32 {
+            held(&GIVEN).push(feature as usize);
+            1
+        }
+        unsafe extern "C" fn destroy_params(params: *mut Params) -> u32 {
+            held(&GIVEN).push(params as usize);
+            1
+        }
+        let ngx = Ngx { release, destroy: destroy_params, ..takes_everything() };
+        let feature = |handle| Some(Feature { handle, params: handle + 1, render: [1; 2], output: [1; 2], auto_exposure: false, model: 0 });
+        let mut name = NEXT.fetch_add(1, Relaxed);
+        held(&CONTEXTS).get_or_insert_default().insert(name, Asked { feature: feature(0x70), rays: feature(0x80), ..Asked::default() });
+        // The engine ends with it. The card may still use both.
+        assert_eq!((destroy(&mut name, 0), name), (DONE, 0));
+        swept(Some(&ngx));
+        assert!(held(&GIVEN).is_empty());
+        LEFT.is_older(Duration::from_secs(60));
+        {
+            let _somebody_records = held(&CONTEXTS);
+            swept(Some(&ngx));
+            assert!(held(&GIVEN).is_empty());
+        }
+        // (Another test may have the library just now.)
+        let until = Instant::now() + Duration::from_secs(20);
+        while held(&GIVEN).is_empty() && Instant::now() < until {
+            swept(Some(&ngx));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        swept(Some(&ngx));
+        assert_eq!(*held(&GIVEN), [0x70, 0x71, 0x80, 0x81]);
+    }
+
+    /// A feature made with a library that takes everything: what the panel and the log say of its model is what that library was told.
+    #[test]
+    fn the_panel_and_the_log_name_the_model_a_feature_was_made_with() {
+        let ngx = takes_everything();
         // (Another test's feature would have its model said here.)
         let _one = held(&ONE);
         for render in DRAWN {
@@ -1151,7 +1229,7 @@ mod tests {
             assert_eq!(taken, given(OURS, mfg::arch(), quality(render, OUTPUT)), "{render:?}");
             assert_eq!(preset(), Some(letter(taken)), "{render:?}");
             // SAFETY: nothing has it any more.
-            unsafe { free(made.params as *mut Params) };
+            unsafe { (ngx.destroy)(made.params as *mut Params) };
         }
     }
 
@@ -1165,5 +1243,22 @@ mod tests {
         assert_eq!((query(std::ptr::null_mut(), desc.as_mut_ptr().cast()), count), (DONE, 32));
         desc[0] = 5;
         assert_eq!(query(std::ptr::null_mut(), desc.as_mut_ptr().cast()), UNKNOWN);
+    }
+
+    /// The report on a lost card names the library it stopped in: each of their calls comes right behind its own name.
+    #[test]
+    fn each_library_records_under_its_own_name() {
+        let source = include_str!("dlss.rs").replace("\r\n", "\n");
+        let source = &source[..source.find("\nmod tests {").expect("the tests")];
+        for (call, name, sites) in [("context.record(", "\"FSR\"", 1), ("xess::record(", "\"XeSS\"", 1), ("(ngx.evaluate)(", "\"DLSS\"", 1), ("sharpen::record(", "\"sharpening\"", 2)] {
+            let calls: Vec<usize> = source.match_indices(call).map(|(at, _)| at).collect();
+            assert_eq!(calls.len(), sites, "{call} another place where it records");
+            for at in calls {
+                let part = source[..at].rfind("clock::part(").unwrap_or_else(|| panic!("{call} no name before it"));
+                let between = &source[part..at];
+                assert!(between.lines().next().is_some_and(|line| line.contains(name)), "{call} behind {between}");
+                assert!(between.lines().count() < 24, "{call} {} lines behind its name", between.lines().count());
+            }
+        }
     }
 }

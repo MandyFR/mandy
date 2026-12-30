@@ -711,7 +711,7 @@ fn what_is_kept_beside_a_structure_follows_it() {
     let Places::Processor(places) = &r.places else { panic!("a card of nobody's in particular") };
     // SAFETY: the mapping of the test's own.
     let place = |at: u64| unsafe { ((places.cpu + ((at - r.structures.va) / ALIGN * 4) as usize) as *const u32).read() };
-    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false, top: false };
     let (a, b) = (r.take(4096).unwrap(), r.take(4096).unwrap());
     let kept = &mut Vec::new();
     let mut built = |at: u64, beside: u64, varies: bool| r.built(at, is, beside, varies, kept);
@@ -772,7 +772,7 @@ fn what_is_kept_beside_a_structure_follows_it() {
 fn a_structure_is_there_once_the_card_has_built_it() {
     let Some((gpu, r)) = kept_by_the_card() else { return };
     let card = Card(&gpu, &r);
-    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false, top: false };
     let (a, b) = (r.take(4096).unwrap(), r.take(4096).unwrap());
     assert_eq!((card.finds(a), card.finds(b)), (NONE, NONE));
     let mut says = Vec::new();
@@ -823,7 +823,7 @@ fn a_structure_is_there_once_the_card_has_built_it() {
 fn a_structure_given_back_is_struck_out_behind_the_lists_that_name_it() {
     let Some((gpu, r)) = kept_by_the_card() else { return };
     let card = Card(&gpu, &r);
-    let is = Built { flags: 0, sum: 7, small: false };
+    let is = Built { flags: 0, sum: 7, small: false, top: false };
     let mut says = Vec::new();
     let a = r.take(4096).unwrap();
     r.built(a, is, 500, false, &mut says);
@@ -895,7 +895,7 @@ fn a_structure_given_back_is_struck_out_behind_the_lists_that_name_it() {
 fn two_pieces_in_the_place_of_one_leave_each_other_alone() {
     let Some((gpu, r)) = kept_by_the_card() else { return };
     let card = Card(&gpu, &r);
-    let is = Built { flags: 0, sum: 7, small: false };
+    let is = Built { flags: 0, sum: 7, small: false, top: false };
     let stretch = r.take_stretch(1 << 20).unwrap();
     let small = r.take(4096).unwrap();
     for way in 0..16u64 {
@@ -988,7 +988,7 @@ fn what_is_said_at_once_needs_no_order() {
 fn a_word_is_taken_away_only_if_it_is_the_old_one() {
     let Some((gpu, r)) = kept_by_the_card() else { return };
     let card = Card(&gpu, &r);
-    let is = Built { flags: 0, sum: 7, small: false };
+    let is = Built { flags: 0, sum: 7, small: false, top: false };
     let stretch = r.take_stretch(1 << 20).unwrap();
     for behind_first in [false, true] {
         let front = stretch + u64::from(behind_first) * 8192;
@@ -1057,7 +1057,7 @@ fn a_word_is_taken_away_only_if_it_is_the_old_one() {
 fn what_is_built_over_an_old_one_does_not_count_on_a_list_that_waits() {
     let Some((gpu, r)) = kept_by_the_card() else { return };
     let card = Card(&gpu, &r);
-    let is = Built { flags: 0, sum: 7, small: false };
+    let is = Built { flags: 0, sum: 7, small: false, top: false };
     let stretch = r.take_stretch(1 << 20).unwrap();
     let build = |at: u64, len: u64| {
         let mut says = Vec::new();
@@ -1089,7 +1089,7 @@ fn what_is_built_over_an_old_one_does_not_count_on_a_list_that_waits() {
 fn what_nobody_told_the_card_is_not_forgotten() {
     let Some((_gpu, r)) = kept_by_the_card() else { return };
     let a = r.take(4096).unwrap();
-    r.built(a, Built { flags: 0, sum: 7, small: false }, 500, false, &mut Vec::new());
+    r.built(a, Built { flags: 0, sum: 7, small: false, top: false }, 500, false, &mut Vec::new());
     r.given_back(a, "");
     (0..4 * super::super::field::FRAMES).for_each(|_| r.frame());
     assert!(r.goes(), "still to be said");
@@ -1103,7 +1103,7 @@ fn what_nobody_told_the_card_is_not_forgotten() {
 fn a_list_that_comes_late_takes_no_newer_word_away() {
     let Some((gpu, r)) = kept_by_the_card() else { return };
     let card = Card(&gpu, &r);
-    let is = Built { flags: 0, sum: 7, small: false };
+    let is = Built { flags: 0, sum: 7, small: false, top: false };
     let stretch = r.take_stretch(1 << 20).unwrap();
     let build = |at: u64, len: u64| {
         let mut says = Vec::new();
@@ -1143,7 +1143,7 @@ fn a_list_that_comes_late_takes_no_newer_word_away() {
 fn whatever_the_order_the_list_of_places_is_true() {
     const UNITS: usize = 48;
     let Some((_gpu, r)) = kept_by_the_card() else { return };
-    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false, top: false };
     // (Which piece, how long, and which structure is in it.)
     #[derive(Clone, Copy, Debug)]
     struct Piece {
@@ -1709,4 +1709,12 @@ fn nobody_is_lost_in_worlds_of_many_instances_on_the_software_card() {
     let (Some((lose, first)), Some((with_real, _))) = (worlds_that_lose(&gpu, 600, as_points), worlds_that_lose(&gpu, 600, real)) else { return };
     println!("{lose} of 600 worlds lose somebody, {with_real} with nothing empty in them");
     assert!(lose <= 2 * with_real + 20, "{lose} of 600 worlds lose somebody, {with_real} with nothing empty in them: {first:?}");
+}
+
+/// A structure of geometry the driver gives no size is none for the engine. One without notes is one.
+#[test]
+fn a_structure_without_a_size_is_none() {
+    assert_eq!(super::of_geometry([0, 4096, 64]), [0; 3]);
+    assert_eq!(super::of_geometry([1, 0, 0]), [super::ALIGN; 3]);
+    assert_eq!(super::of_geometry([super::ALIGN + 1, 1, 0]), [2 * super::ALIGN, super::ALIGN, super::ALIGN]);
 }

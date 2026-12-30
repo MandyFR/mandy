@@ -40,6 +40,9 @@ pub(super) mod tables;
 pub(super) mod reflection_color;
 #[path = "lower/glass_smudge.rs"]
 mod glass_smudge;
+/// Additions the lanes of a wave make together, a child module likewise.
+#[path = "lower/joined_adds.rs"]
+mod joined_adds;
 /// The waits for stores that stand alone, a child module likewise.
 #[path = "lower/store_waits.rs"]
 pub(super) mod store_waits;
@@ -913,6 +916,8 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// The buffer atomic at hand is one its wave may make together, if it adds ([`joined_adds`]).
+    adds_together: bool,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -3659,6 +3664,10 @@ impl<'a> Lower<'a> {
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
+            // (a program that does not mind the width, on a card it was faster on in the console's)
+            if s.wave_size.is_none() && group.is_multiple_of(64) && super::whole_waves(super::by_hash::current_hash()) {
+                s.wave_size = Some(64);
+            }
         }
         let mut no_barrier = HashSet::new();
         let mut mesh_plan = None;
@@ -3843,6 +3852,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            adds_together: false,
             abort: None,
             rules: super::by_hash::current(),
             within_count: None,
@@ -14643,6 +14653,7 @@ impl<'a> Lower<'a> {
         };
         let r = self.raw_kept(inst, r)?;
         let r = self.uncounted_compare(inst, r)?;
+        let r = self.traced_compare(inst, r)?;
         self.lane_bits_for(inst, r);
         Ok(())
     }
@@ -14663,6 +14674,22 @@ impl<'a> Lower<'a> {
         let within = self.within_count.ok_or("a compare before its count")?;
         let is = self.s.m.bool(is);
         Ok(self.s.m.select(self.cur, within, r, is))
+    }
+
+    /// The result `r` of the compare `inst`: where `by_hash::UNTRACED_RAYS` names it, `v_cmpx_ne_u32 -1, ray` holds for a traced ray alone.
+    fn traced_compare(&mut self, inst: &Inst, r: V) -> Result<V, Why> {
+        if super::by_hash::current_lowering().untraced_ray != Some(inst.machine.offset) || inst.name() != "v_cmpx_ne_u32" {
+            return Ok(r);
+        }
+        let Fields::Valu(v) = &inst.fields else { return Ok(r) };
+        let Some(&Operand::Vector { reg, dwords: 1 }) = v.src.get(1) else { return Ok(r) };
+        let ray = inst.read(Reg::V(reg)).ok_or("a ray's word")?;
+        let ray = self.i32_of(ray)?;
+        let (c, m) = (self.cur, &mut self.s.m);
+        let (bit, zero) = (m.i32(super::by_hash::NOT_TRACED), m.i32(0));
+        let marked = m.bin(c, Bin::And, ray, bit);
+        let traced = m.cmp(c, pred::EQ, marked, zero);
+        Ok(m.bin(c, Bin::And, r, traced))
     }
 
     fn lane(&mut self, inst: &Inst, value: Option<bool>) {
@@ -16125,6 +16152,10 @@ impl<'a> Lower<'a> {
     /// `coords`, in the current block: the value the memory held.
     fn buffer_atomic(&mut self, op: u32, h: V, coords: [V; 3], vals: &[V]) -> V {
         let i32t = self.s.t.i32;
+        if self.adds_together && op == joined_adds::ADD {
+            self.cur = joined_adds::add_together(&mut self.s, self.cur, h, coords, vals[0]);
+            return self.s.m.i32(0);
+        }
         if op == u32::MAX {
             let mut args = vec![h];
             args.extend(coords);
@@ -16490,6 +16521,8 @@ impl<'a> Lower<'a> {
                 _ => None,
             };
             let at = self.begin_guarded(guard);
+            // (What the memory held is nobody's to ask then. In lane pairs a lane is no lane of the host's.)
+            self.adds_together = !returns && self.s.threads.is_some() && !LANE_PAIRS.get() && super::joins_additions(super::by_hash::current_hash());
             let r = match typed_view {
                 None => self.buffer_atomic(op, h, coords, &vals),
                 Some((typed, signed, element)) => {
@@ -18306,6 +18339,21 @@ pub(super) mod int_image_load_tests {
         assert!(!asks(Some(RayChecked { taps: &[AT + 4], ..checked }), &own, &[ids]), "another read");
         assert!(!asks(Some(RayChecked { radiance: (2, 16), ..checked }), &own, &[ids]), "another view of light");
         assert!(!asks(Some(checked), &[vop1(0x001, 0, 256 + 5)], &[]), "a program without the IDs");
+    }
+
+    /// The compare of a ray with all ones asks for the mark of an untraced one where the rule names it, and nowhere else.
+    #[test]
+    fn a_ray_that_was_not_traced_counts_as_none_where_it_is_named() {
+        use super::super::by_hash::{Lowering, NOT_TRACED, enter_lowering};
+        // v_cmpx_ne_u32 -1, v5, right behind the load of v5 at byte 40; then v_mov_b32 v0, v5.
+        const AT: usize = 48;
+        let asks = |at: Option<usize>| {
+            let _lowering = enter_lowering(Lowering { untraced_ray: at, ..Lowering::default() });
+            let body = [0x7C00_0000 | 0xD5 << 17 | 5 << 9 | 0xC1, vop1(0x001, 0, 256 + 5)];
+            dxil_int_constants(&lower_image_load_cs_using(image_load_2d(5, 1, 16, 1), &body, &[]).dxil).contains(&NOT_TRACED)
+        };
+        assert!(asks(Some(AT)));
+        assert!(!asks(None) && !asks(Some(AT + 4)));
     }
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {

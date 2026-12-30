@@ -40,7 +40,7 @@ use windows::Win32::System::Threading::{
 
 use super::ahead::{Wanted, in_order};
 use super::broken::{self, Broken, InHand};
-use super::compiled::{self, NAMELESS, Name};
+use super::compiled::{self, Compiled, NAMELESS, Name};
 use super::desc::{Pipeline, Stage};
 use super::driver::Place;
 use super::filling::{self, Memory};
@@ -700,11 +700,12 @@ fn rests(code: u32, idle: u32, made: u32, since: Duration, short: &dyn Fn() -> b
     }
 }
 
-/// Whether a process that ended so crashed: Windows ended it for an error (0xc...). One that was ended from outside, or ended itself, has another code;
-/// a console that was closed and a session that ends have these three.
+/// Whether a process that ended so crashed: Windows ended it for an error (0xc...), or the driver's compiler gave up by itself (the C library's `abort`, a
+/// stop for a debugger). One that was ended from outside, or ended itself, has another code; a console that was closed and a session that ends have these three.
 fn crashed(ended: ExitStatus) -> bool {
     const FROM_OUTSIDE: [u32; 3] = [0xc000_013a, 0xc000_0142, 0xc000_026b];
-    ended.code().is_some_and(|code| code as u32 == CARD_LOST || code as u32 >> 30 == 3 && !FROM_OUTSIDE.contains(&(code as u32)))
+    const GAVE_UP: [u32; 2] = [3, 0x8000_0003];
+    ended.code().map(|code| code as u32).is_some_and(|code| code == CARD_LOST || GAVE_UP.contains(&code) || code >> 30 == 3 && !FROM_OUTSIDE.contains(&code))
 }
 
 /// The compiler ends with its parent even if it is blocked inside the driver.
@@ -1036,7 +1037,7 @@ pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String>
     };
     tracing::info!("PC renderer: {threads} threads compile");
     let (compiled, _, drawn) = kept(device, graphics, folder(places).as_deref());
-    let mut compiled = compiled.ok_or("PC renderer: pipelines cannot be kept")?;
+    let mut compiled = compiled.filter(Compiled::keeps).ok_or("PC renderer: pipelines cannot be kept")?;
     let asked = unused::go().then(|| compiled.asked());
     let finished = finished(device, folder(places).as_deref());
     // (Without it nobody knows which of those that are kept AMD's driver has finished: then it is not said that all are.)

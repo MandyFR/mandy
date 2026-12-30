@@ -46,6 +46,11 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Somebody presses something on a pad that was not pressed a frame ago. (A stick that is held over is no new press each frame.)
+fn begins(before: &PadState, now: &PadState) -> bool {
+    now.pressed() && !before.pressed() || now.buttons & !before.buttons != 0
+}
+
 pub(crate) fn focused() -> bool {
     FOCUSED.load(Relaxed)
 }
@@ -301,12 +306,15 @@ pub(crate) fn next() -> Keys {
     let Pads { all, used } = reader.pads(playstation::mode(), !pads::left_out(), now, playstation::pads_into);
     rumble::route(&reader.motors);
     let (mut all, asked) = reader.asks(out, all, Instant::now());
-    *lock(&PADS_NOW) = all;
+    let before = std::mem::replace(&mut *lock(&PADS_NOW), all);
     reader.beside.pads(out, &mut all, Instant::now());
     if let Some(input) = used
         && !out
     {
         note_input(input);
+        if begins(&before, &all) {
+            menumouse::on_menu_pad_press();
+        }
         menumouse::on_pad_activity();
         reader.pad_used = true;
     }
@@ -431,6 +439,14 @@ mod tests {
 
     fn frame(reader: &mut Reader, focused: bool, now: u64, reports: &[(u64, PadState)]) -> PadState {
         reader.pads(Mode::Auto, focused, now, |out| out.extend_from_slice(reports)).all
+    }
+
+    #[test]
+    fn a_press_begins_once() {
+        let of = |buttons, left_y| PadState { buttons, left_y, ..PadState::REST };
+        let (rest, a, both, stick) = (PadState::REST, of(A, 0.0), of(A | crate::pad::B, 0.0), of(0, 1.0));
+        assert!([(rest, a), (a, both), (rest, stick), (stick, of(A, 1.0))].iter().all(|(before, now)| begins(before, now)));
+        assert!(![(rest, rest), (a, a), (both, a), (stick, stick), (a, rest), (rest, of(0, 0.1))].iter().any(|(before, now)| begins(before, now)));
     }
 
     #[test]
