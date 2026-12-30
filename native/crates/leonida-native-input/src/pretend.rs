@@ -1,5 +1,5 @@
 //! A place for a test to stand in: what the game's memory would say of it, and what it is told.
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use crate::menumouse::UiMode;
 use crate::mouselook::Phone;
@@ -21,6 +21,7 @@ pub(crate) struct Place {
 thread_local! {
     static PLACE: Cell<Option<Place>> = const { Cell::new(None) };
     static MOVED: Cell<[i32; 2]> = const { Cell::new([0; 2]) };
+    static ASKED: RefCell<Vec<crate::Asked>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(crate) fn now() -> Option<Place> {
@@ -38,4 +39,13 @@ pub(crate) fn push(by: [i32; 2]) {
 
 pub(crate) fn moved() -> [i32; 2] {
     MOVED.take()
+}
+
+/// The program is asked for something.
+pub(crate) fn ask(what: crate::Asked) {
+    ASKED.with_borrow_mut(|asked| asked.push(what));
+}
+
+pub(crate) fn asked() -> Vec<crate::Asked> {
+    ASKED.take()
 }

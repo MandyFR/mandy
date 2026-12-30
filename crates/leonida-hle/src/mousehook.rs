@@ -156,6 +156,10 @@ pub fn active() -> bool {
 
 /// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
 pub fn refresh_radial_wheel_cache() -> bool {
+    #[cfg(test)]
+    if let Some(place) = crate::pretend::now() {
+        return place.wheel;
+    }
     let open = is_radial_wheel_active();
     RADIAL_WHEEL_CACHED.store(open, Ordering::Relaxed);
     RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
@@ -515,6 +519,10 @@ pub fn is_shop_menu_active() -> bool {
 /// the same way, one after the other, at `0x143d3c457`. Always false on a
 /// build the HUD table is not known for.
 pub fn is_phone_open() -> bool {
+    #[cfg(test)]
+    if let Some(place) = crate::pretend::now() {
+        return place.phone;
+    }
     static LAST: AtomicBool = AtomicBool::new(false);
     static SAID: AtomicBool = AtomicBool::new(false);
     let open = known_hud_comp_visible(HUD_CELLPHONE);

@@ -31,6 +31,8 @@ macro_rules! assert_layout {
 pub mod firstperson;
 pub mod leaving;
 mod host;
+#[cfg(test)]
+mod pretend;
 pub mod mousehook;
 pub mod modules;
 pub mod online;
