@@ -163,7 +163,7 @@ fn context_free(ctx: &CONTEXT) -> bool {
         && u64::from_le_bytes(head) & 0xffff_ffff != NONE_FREE
 }
 
-static PLACES: [Place; 29] = [
+static PLACES: [Place; 30] = [
     // The kind of a streamed object: three tables are asked for its number, and only the first two answers are tested.
     // Met at the end of the loading, on some PCs at every start. The caller asks a table with the kind; 255 is the one
     // number that table answers "none" for, and the caller then leaves by its own way out.
@@ -177,6 +177,16 @@ static PLACES: [Place; 29] = [
             (0x55a_ec90, Code::new(26, 0xb9f7_aff8_2f48_a7e7)),
         ],
         what: "a streamed object is in none of the three tables that know its kind: it has none",
+    },
+    // The size of such an object, asked by its name of the same three tables. For one without a size the first two have
+    // the function answer 0, as it does here.
+    Place {
+        name: "kind",
+        at: 0x28c_debd,
+        fault: reads(rax, 0xf),
+        answer: Answer::Instead(&ZEROS),
+        code: &[(0x28c_deb8, Code::new(13, 0x10f0_261d_d730_6937))],
+        what: "a streamed object is in none of the three tables that know its size: 0",
     },
     // The ground under a character: the list of what the character touches is gone while its count is not yet 0. The
     // three searches in it answer as for a character that touches nothing.
@@ -717,6 +727,14 @@ mod tests {
         assert_eq!(goes_on(0x56_edab), (0x56_edae, 0xff));
     }
 
+    #[test]
+    fn an_object_in_no_table_has_no_size() {
+        let (at, record) = goes_on(0x28c_debd);
+        assert_eq!(at, 0x28c_debd, "the same read again");
+        // SAFETY: the bytes the register now holds the address of.
+        assert_eq!(unsafe { *((record + 0xf) as *const u8) }, 0);
+    }
+
     /// The list of contacts is gone: the two that ask for the ground answer no, the search its first place.
     #[test]
     fn a_character_without_contacts_stands_on_nothing() {
@@ -945,7 +963,7 @@ mod tests {
     #[test]
     fn the_places_to_leave_alone_go_by_their_names() {
         assert_eq!(skipped(""), (0, vec![]));
-        assert_eq!(skipped(" Kind, ,nothing"), (1, vec!["nothing"]));
+        assert_eq!(skipped(" Kind, ,nothing"), (0b11, vec!["nothing"]), "both places of that name");
         assert!(PLACES.len() <= 64, "a bit each");
         for (i, place) in PLACES.iter().enumerate() {
             assert!(PLACES[..i].iter().all(|other| other.at != place.at), "{:#x} twice", place.at);
