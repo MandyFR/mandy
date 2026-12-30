@@ -433,6 +433,9 @@ impl Recorder {
         let again = job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0 && all.may_be_updated(top, b.flags, job.of.wanted()));
         // (Asked now: what the engine was told once may have been for fewer instances.)
         let sizes = all.sizes(&job.of, &geometries);
+        if !again && sizes[0] == 0 {
+            return Err("a structure the device gives no size for".into());
+        }
         if !again && sizes[0] > room {
             return Err("a structure that takes more than its memory".into());
         }
