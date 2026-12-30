@@ -1754,5 +1754,5 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 `crates/leonida-native-pc/src/render/views.rs` (`stale_of`)
 
-- After Tequila `11402730` (Marc Mas, github.com/recompdev/tequila, GPL-3.0-or-later): a frame's share of the slots is looked through by shards, each
+- From recompdev/tequila (`11402730`, GPL-3.0-or-later): a frame's share of the slots is looked through by shards, each
   locked once.

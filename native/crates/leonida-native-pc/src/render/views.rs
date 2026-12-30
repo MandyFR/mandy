@@ -2479,8 +2479,8 @@ mod tests {
             v.own(slot, 0x9100, &shape, None, false);
         }
         assert_eq!(v.stale_of(all.clone()), []);
-        // Two of one shard, one that shows another texture than it keeps, and one behind the end.
-        for slot in [1003, 1003 + 3 * SHARDS as u32, 1400 - 1] {
+        // Two of one shard, one of the last shard looked at, one that shows another texture than it keeps, and one behind the end.
+        for slot in [1003, 1063, 1003 + 3 * SHARDS as u32, 1400 - 1] {
             v.turn(slot, None);
             assert!(v.is_stale(slot));
         }
@@ -2488,7 +2488,7 @@ mod tests {
         let mut found = v.stale_of(all.start..1399);
         found.sort_unstable();
         assert_eq!(found, all.clone().filter(|&slot| slot < 1399 && v.is_stale(slot)).collect::<Vec<_>>());
-        assert_eq!(found, [1003, 1006, 1003 + 3 * SHARDS as u32]);
+        assert_eq!(found, [1003, 1006, 1063, 1003 + 3 * SHARDS as u32]);
         assert_eq!((v.stale_of(1399..1400), v.stale_of(5..5)), (vec![1399], vec![]));
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
