@@ -20,16 +20,16 @@ use crate::{
     stats::PrepareState,
 };
 
-const VERSION: &str = "1.0.0";
-const PACKAGE: &str = "virage-v1.0.0-win-x64";
+const VERSION: &str = "1.0.1";
+const PACKAGE: &str = "virage-v1.0.1-win-x64";
 const URL: &str =
-    "https://github.com/VIrage-bench/VIrage/releases/download/v1.0.0/virage-v1.0.0-win-x64.zip";
-const SHA256: &str = "c1528d92e49456b59666bdcc07e840b0df37a76dd3feefb3b68e2f5c16348767";
+    "https://github.com/VIrage-bench/VIrage/releases/download/v1.0.1/virage-v1.0.1-win-x64.zip";
+const SHA256: &str = "7d21cfbe76f17c003baabe37b13026e9777dec47ddfa20db04e6114feceb11bc";
 /// The same release without its own runner: the library alone, which has the presets of PortWatch and flies its track in one game ([`portwatch`]).
-const HEADLESS: &str = "virage-v1.0.0-headless-win-x64";
+const HEADLESS: &str = "virage-v1.0.1-headless-win-x64";
 const HEADLESS_URL: &str =
-    "https://github.com/VIrage-bench/VIrage/releases/download/v1.0.0/virage-v1.0.0-headless-win-x64.zip";
-const HEADLESS_SHA256: &str = "6349c732b1658376436b6b7ad213a1a1cd4df438bfdd2c5229542698dcdf62a0";
+    "https://github.com/VIrage-bench/VIrage/releases/download/v1.0.1/virage-v1.0.1-headless-win-x64.zip";
+const HEADLESS_SHA256: &str = "8c3bd87a42d93a3a68c2c02e982b9618bc62392d2370a5ee2dbffa8b111ffa42";
 const TRACKS: &[&str] = &[
     "virage-reference",
     "atlantic",

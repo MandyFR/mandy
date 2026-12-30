@@ -399,7 +399,7 @@
 
 <div class="head">
   <div class="identity">
-    <button type="button" class="brand" aria-label="VIrage 1.0.0 · GitHub · GPLv3+" onclick={openVirage}>
+    <button type="button" class="brand" aria-label="VIrage 1.0.1 · GitHub · GPLv3+" onclick={openVirage}>
       <img src={virageIcon} alt="" width="58" height="58" />
     </button>
     <div class="title">
@@ -412,7 +412,7 @@
             void openVirage()
           }}
         >
-          VIrage 1.0.0 · The VIrage Team · GPLv3+
+          VIrage 1.0.1 · The VIrage Team · GPLv3+
         </a>
       </p>
     </div>
