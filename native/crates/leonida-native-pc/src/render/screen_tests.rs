@@ -1015,8 +1015,6 @@ fn streamline_makes_pictures_and_leaves_the_window_to_ours() {
 /// software card.)
 #[test]
 fn the_game_ends_when_the_device_is_gone() {
-    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
     const CHILD: &str = "LEONIDA_NATIVE_TEST_GONE";
     if std::env::var_os(CHILD).is_none() {
         let name = std::thread::current().name().unwrap().to_owned();
@@ -1026,15 +1024,7 @@ fn the_game_ends_when_the_device_is_gone() {
         assert_eq!(ended.status.code(), Some(0x887A_0005_u32 as i32), "{said}");
         return;
     }
-    let mut device: Option<ID3D12Device> = None;
-    crate::render::testgpu::software_turn();
-    // SAFETY: plain creations.
-    unsafe {
-        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
-        let soft: IDXGIAdapter = factory.EnumWarpAdapter().unwrap();
-        D3D12CreateDevice(&soft, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
-    }
-    let device = device.unwrap();
+    let device = crate::d3d::tests::software_device();
     ends_if_gone(&device, "a test's failure");
     println!("there: goes on");
     // SAFETY: a device of this process alone, which has no other use for it.

@@ -392,22 +392,11 @@ impl Gpu {
             software_turn();
         }
         Turn::take(alone);
-        // SAFETY: plain creations.
-        unsafe {
-            if std::env::var("LEONIDA_NATIVE_D3D_DEBUG").is_ok_and(|v| v == "1") {
-                let mut debug: Option<ID3D12Debug1> = None;
-                if D3D12GetDebugInterface(&mut debug).is_ok()
-                    && let Some(d) = debug
-                {
-                    d.EnableDebugLayer();
-                }
-            }
-            unlocker();
-            let device = crate::d3d::tests::open(D3D_FEATURE_LEVEL_12_1)?;
-            super::cvv::tried(&device);
-            let queue = Queue::of_kind(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
-            Some(Gpu { device, queue })
-        }
+        unlocker();
+        let device = crate::d3d::tests::open(D3D_FEATURE_LEVEL_12_1)?;
+        super::cvv::tried(&device);
+        let queue = Queue::of_kind(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+        Some(Gpu { device, queue })
     }
 
     /// Windows' own, which works everywhere, for one test at a time ([`software_turn`]).
@@ -416,9 +405,7 @@ impl Gpu {
         // SAFETY: plain creations.
         unsafe {
             let adapter: IDXGIAdapter1 = CreateDXGIFactory1::<IDXGIFactory4>().unwrap().EnumWarpAdapter().unwrap();
-            let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_1, &mut device).unwrap();
-            let device = device.unwrap();
+            let device = crate::d3d::tests::create(Some(&adapter.cast().unwrap()), D3D_FEATURE_LEVEL_12_1).unwrap();
             let queue = Queue::of_kind(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
             Gpu { device, queue }
         }
