@@ -40,7 +40,7 @@ use windows::Win32::System::Threading::{
 
 use super::ahead::{Wanted, in_order};
 use super::broken::{self, Broken, InHand};
-use super::compiled::{self, NAMELESS, Name};
+use super::compiled::{self, Compiled, NAMELESS, Name};
 use super::desc::{Pipeline, Stage};
 use super::driver::Place;
 use super::filling::{self, Memory};

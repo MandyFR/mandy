@@ -406,11 +406,11 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
 }
 
 /// When the worker at an event was last woken. (Two events in the same place: a wrong time now and then in a log.)
-static WOKEN: [Alone; 256] = [const { Alone(AtomicU64::new(0)) }; 256];
+static WOKEN: [Woken; 256] = [const { Woken(AtomicU64::new(0)) }; 256];
 
 /// The workers' events have numbers beside each other: each has a line of its own, or all workers write in the same few.
 #[repr(align(64))]
-struct Alone(AtomicU64);
+struct Woken(AtomicU64);
 
 fn woken(event: usize) -> &'static AtomicU64 {
     &WOKEN[(event >> 2) % WOKEN.len()].0
