@@ -12,14 +12,24 @@ use std::time::Instant;
 use leonida_native_shader::emit::validator::Validator;
 use leonida_native_pack::{Card, Made, has_raw, hash, make, make_packed, make_raw, make_woven, of_game, of_game_raw, of_game_woven};
 
+/// The mark at the front of a pack, and the most programs its list has room for (`leonida-native-pack`).
+const PACK_TAG: &[u8; 8] = b"LNPACK02";
+const PACK_ROOM: usize = 1 << 16;
+
 /// The containers of an earlier port's file: `LNPSHD01`, then each behind its length.
 fn collected(data: &[u8]) -> Result<Vec<&[u8]>, String> {
     let mut rest = data.strip_prefix(b"LNPSHD01").ok_or("no file of collected programs")?;
     let mut out = Vec::new();
     while let Some((len, behind)) = rest.split_first_chunk::<4>() {
-        let Some((one, behind)) = behind.split_at_checked(u32::from_le_bytes(*len) as usize) else { break };
+        let len = u32::from_le_bytes(*len) as usize;
+        let Some((one, behind)) = behind.split_at_checked(len) else {
+            return Err(format!("the file ends in the middle of a container ({} of {len} bytes)", behind.len()));
+        };
         out.push(one);
         rest = behind;
+    }
+    if !rest.is_empty() {
+        return Err(format!("the file ends with {} bytes of a cut length", rest.len()));
     }
     Ok(out)
 }
@@ -31,7 +41,14 @@ fn listed(path: &str) -> Result<BTreeSet<(u64, u8, u8)>, String> {
     let mut file = std::fs::File::open(path).map_err(of)?;
     let mut head = [0; 16];
     file.read_exact(&mut head).map_err(of)?;
-    let mut list = vec![0; 56 * u32::from_le_bytes(head[8..12].try_into().expect("four")) as usize];
+    if head[..8] != *PACK_TAG {
+        return Err(format!("{path}: not a render pack"));
+    }
+    let count = u32::from_le_bytes(head[8..12].try_into().expect("four")) as usize;
+    if count > PACK_ROOM {
+        return Err(format!("{path}: {count} programs, more than a pack list has room for"));
+    }
+    let mut list = vec![0; 56 * count];
     file.read_exact(&mut list).map_err(of)?;
     Ok(list.chunks_exact(56).map(|e| (u64::from_le_bytes(e[..8].try_into().expect("eight")), e[8], e[9])).filter(|e| matches!(e.2, 0 | 2)).collect())
 }
@@ -160,9 +177,75 @@ fn run() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A file under the temporary folder, removed at the end of the test.
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str, bytes: &[u8]) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("leonida-make-pack-{name}-{}-{n}", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &str {
+            self.0.to_str().unwrap()
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     #[test]
     fn the_rest_goes_by_what_is_done() {
         assert_eq!([super::seconds_left(60.0, 100, 400), super::seconds_left(60.0, 400, 400), super::seconds_left(60.0, 0, 400), super::seconds_left(1.0, 10, 400)], [180, 0, 0, 0]);
+    }
+
+    fn head(tag: &[u8], count: u32) -> Vec<u8> {
+        let mut out = tag.to_vec();
+        out.extend(count.to_le_bytes());
+        out.extend([0u8; 4]);
+        out
+    }
+
+    #[test]
+    fn a_cut_file_of_collected_programs_is_refused() {
+        let mut cut_data = b"LNPSHD01".to_vec();
+        cut_data.extend(8u32.to_le_bytes());
+        cut_data.extend([1u8, 2, 3]);
+        let cut = Temp::new("cut", &cut_data);
+        assert!(collected(&std::fs::read(cut.path()).unwrap()).unwrap_err().contains("middle of a container"));
+        let stub = Temp::new("stub", b"LNPSHD01\x02\x00");
+        assert!(collected(&std::fs::read(stub.path()).unwrap()).unwrap_err().contains("cut length"));
+        assert_eq!(collected(b"LNPSHD01\x02\x00\x00\x00ab"), Ok(vec![&b"ab"[..]]));
+    }
+
+    #[test]
+    fn a_pack_list_is_read_and_a_malformed_pack_is_refused() {
+        let row = |hash: u64, stage: u8, form: u8| {
+            let mut r = [0u8; 56];
+            r[..8].copy_from_slice(&hash.to_le_bytes());
+            (r[8], r[9]) = (stage, form);
+            r
+        };
+        let rows = [row(1, 2, 0), row(2, 3, 2), row(3, 1, 1)];
+        let mut pack = head(b"LNPACK02", rows.len() as u32);
+        rows.iter().for_each(|r| pack.extend(r));
+        let good = Temp::new("good", &pack);
+        assert_eq!(listed(good.path()).unwrap(), [(1, 2, 0), (2, 3, 2)].into_iter().collect());
+        let wrong = Temp::new("wrong", &head(b"NOTAPACK", 0));
+        assert!(listed(wrong.path()).unwrap_err().contains("not a render pack"));
+        let huge = Temp::new("huge", &head(b"LNPACK02", u32::MAX));
+        assert!(listed(huge.path()).unwrap_err().contains("room for"));
+        let short = Temp::new("short", &head(b"LNPACK02", 1));
+        assert!(listed(short.path()).is_err());
     }
 }
 
