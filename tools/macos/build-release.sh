@@ -21,6 +21,8 @@ case "$out" in *.pkg) ;; *) stop "wants the name of a .pkg";; esac
 export PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:$PATH" CARGO_TARGET_DIR="$ROOT/target/macos-release"
 [ -z "$places" ] || export MANDY_BOOK_PLACES="$(cd "$(dirname "$places")" && pwd)/$(basename "$places")"
 target=x86_64-pc-windows-gnullvm
+# (What the native engine's log calls its build: the commit, as scripts/build_native.ps1 has it for Windows. Without it a player's log says "dev".)
+export LEONIDA_NATIVE_BUILD_ID="$(git -C "$ROOT" rev-parse --short=12 HEAD)"
 # (Panics and assertions have the names of source files in them.)
 named="$ROOT=mandy ${CARGO_HOME:-$HOME/.cargo}=cargo $(rustc --print sysroot)=rust $HOME=home"
 flags=; c=; for one in $named; do flags="$flags --remap-path-prefix=$one"; c="$c -ffile-prefix-map=$one"; done

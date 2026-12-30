@@ -28,6 +28,14 @@ has "$D" 'hostArchitectures="arm64"' "for Apple Silicon"
 has "$D" '<os-version min="26.0"' "and macOS 26"
 ok "$(find "$T/open" -name Scripts | wc -l | tr -d ' ')" 0 "it runs nothing of its own"
 pkg "$A" "$T/a.pkg"; has "$said" "there already" "nothing is written over"
+# (A pkgbuild that leaves a key out of its list, as macOS 27.3's does.)
+mkdir "$T/bin"; cat > "$T/bin/pkgbuild" <<'F'
+#!/bin/bash
+/usr/bin/pkgbuild "$@" || exit $?
+case " $* " in *" --analyze "*) plutil -remove 0.BundleIsRelocatable "${@: -1}";; esac
+F
+chmod +x "$T/bin/pkgbuild"; said=$(PATH="$T/bin:$PATH" bash "$PKG" "$A" "$T/27.pkg" 2>&1); ok $? 0 "macOS 27's pkgbuild will do"
+pkgutil --expand "$T/27.pkg" "$T/open27" 2>/dev/null; ok "$(cat "$T/open27"/*.pkg/PackageInfo 2>/dev/null | tr -d '\n' | grep -c '<relocate> *<bundle')" 0 "and there too never over a Mandy.app that lies elsewhere"
 rm "$A/Contents/Resources/wine.tar.xz"; codesign --force --sign - "$A" 2>/dev/null; pkg "$A" "$T/b.pkg"; has "$said" "--whole" "an app for this Mac alone is not given out"
 echo wine > "$A/Contents/Resources/wine.tar.xz"; mkdir -p "$A/Contents/Resources/lib/D3DMetal.framework"; codesign --force --sign - "$A" 2>/dev/null; pkg "$A" "$T/b.pkg"; has "$said" "Apple's" "nor one with Apple's files in it"
 rm -r "$A/Contents/Resources/lib"; : > "$A/Contents/Resources/game_scarlett_master.exe"; pkg "$A" "$T/b.pkg"; has "$said" "the game's" "nor the game's"

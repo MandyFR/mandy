@@ -109,7 +109,7 @@ fi
 # (Else Wine draws for a screen of half the size each way, and macOS blows that up. Said once: what the player makes of it stays.)
 [ -z "$plays" ] || grep -qs '"RetinaMode"=' "$WINEPREFIX/user.reg" || "$WINE" reg add 'HKCU\Software\Wine\Mac Driver' /v RetinaMode /t REG_SZ /d Y /f >> "$log" 2>&1
 # (The native engine knows the console by the command line alone: what the menu keeps for the next start is read here.)
-chosen=; [ -z "$options" ] || chosen="$(tr -d '\r' < "$(dirname "$options")/menu_style.ini" 2>/dev/null | sed -n 's/^[[:blank:]]*console[[:blank:]]*=[[:blank:]]*\(series-[sx]\)[[:blank:]]*$/\1/p' | tail -1)"
+chosen=; [ -z "$options" ] || chosen="$(tr -d '\r' 2>/dev/null < "$(dirname "$options")/menu_style.ini" | sed -n 's/^[[:blank:]]*console[[:blank:]]*=[[:blank:]]*\(series-[sx]\)[[:blank:]]*$/\1/p' | tail -1)"
 cd "$MANDY_PROGRAM" || exit 2
 if [ "$mode" = exec ]; then "$WINE" "$@"; exit $?; fi
 "$WINE" leonida.exe run "$(win "$GAME")" --console "${MANDY_CONSOLE:-${chosen:-series-s}}" --execute "$@" >> "$log" 2>&1

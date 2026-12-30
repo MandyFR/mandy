@@ -19,7 +19,8 @@ work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 mkdir "$work/root" "$work/parts" "$work/words" && cp -R "$app" "$work/root/Mandy.app" && xattr -cr "$work/root/Mandy.app" || stop "$app cannot be copied"
 pkgbuild --quiet --analyze --root "$work/root" "$work/parts.plist" || stop "the app is not understood"
 # (Else the installer looks for a Mandy.app anywhere on the Mac, a developer's too, and writes over that; and keeps a newer one.)
-for one in BundleIsRelocatable BundleIsVersionChecked; do /usr/libexec/PlistBuddy -c "Set :0:$one false" "$work/parts.plist" || stop "$one cannot be said"; done
+# (By plutil, which also says one that is not in the list: macOS 27's pkgbuild writes no BundleIsRelocatable there, and PlistBuddy's Set fails then.)
+for one in BundleIsRelocatable BundleIsVersionChecked; do plutil -replace "0.$one" -bool false "$work/parts.plist" || stop "$one cannot be said"; done
 pkgbuild --quiet --root "$work/root" --component-plist "$work/parts.plist" --install-location /Applications --identifier "$id.pkg" --version "$version" \
   --min-os-version 26.0 --compression latest "$work/parts/Mandy.pkg" || stop "the app cannot be packed"
 cat > "$work/words/welcome.txt" <<'W'

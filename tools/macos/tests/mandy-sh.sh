@@ -56,6 +56,7 @@ fresh; menu 'console = series-x\nconsole=series-s\n'; run bash "$MANDY"; ok "$(c
 fresh; menu 'console = series-x\n'; run MANDY_CONSOLE=series-s bash "$MANDY"; ok "$(console)" series-s "MANDY_CONSOLE goes before it"
 fresh; menu 'console = $(touch ran) --strict\n'; run bash "$MANDY"; ok "$(console)" series-s "a word that is no console is none"
 fresh; menu 'menu_size = 120\n'; run bash "$MANDY"; ok "$(console)" series-s "nothing chosen: Series S"
+fresh; run bash "$MANDY"; ok "$OUT" "" "no word about the menu's file where there is none yet"
 
 echo "-- what the player chose stays"
 fresh; run WINEMSYNC=0 LEONIDA_RESOLUTION=1280x720 LEONIDA_NATIVE_RAY_TRACING=off bash "$MANDY"
