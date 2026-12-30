@@ -423,8 +423,6 @@ static PLACES: [Place; 31] = [
         ],
         what: "the scripts' collector met an object without a kind: passed over",
     },
-    // A thread shares its work on moving bodies with others, and its own part can end the sharing and take away what is shared before one of them has
-    // begun. That one leaves as the title has it leave who comes when the work is over, and takes back what it had counted until here.
     // What an object hangs on, and that on another: as one of them moves or goes, the title goes up to the last. It asks
     // that one's object whether it counts without a look whether there still is one. With 0 the way up ends at it, and
     // nothing there is touched; what comes after does look.
@@ -436,6 +434,8 @@ static PLACES: [Place; 31] = [
         code: &[(0x73_6546, Code::new(4, 0x33f9_682b_7065_05d9))],
         what: "the last of the things that hang on each other had lost its object: the way up ends there",
     },
+    // A thread shares its work on moving bodies with others, and its own part can end the sharing and take away what is shared before one of them has
+    // begun. That one leaves as the title has it leave who comes when the work is over, and takes back what it had counted until here.
     Place {
         name: "helper",
         at: 0x4ba_e4fb,
