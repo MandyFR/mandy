@@ -678,6 +678,10 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     // (Nought where the engine has no such mask. Ray Reconstruction takes the first, for raw reflections.)
     // (No longer once Intel's library failed: then it is as if DLSS had been asked for.)
     asked.by_xess &= xess::there();
+    if asked.by_xess && !xess::fits(&out.resource, output) {
+        // (This picture only: the library is not to blame.)
+        return Err(format!("the place for it is smaller than {}x{}, or not to be written", output[0], output[1]));
+    }
     let masks = if asked.fsr.is_some() || (rr::on() && rr::raw()) { [0xD8, 0x108].map(|offset| renderer.textures.get(at(offset))) } else { [None, None] };
     let its = asked.flags & AUTO_EXPOSURE != 0 || exposure.is_none();
     // (What it is made for, if it is made now.)

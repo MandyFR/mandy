@@ -916,10 +916,12 @@ enum Refusal {
     /// Vertex format 16 whose header (the 32 bytes before the vertex buffer) is not readable
     /// title memory.
     Header,
+    /// The device gave no size for the structure.
+    NoResult,
 }
 
 impl Refusal {
-    const ALL: [Refusal; 8] = [
+    const ALL: [Refusal; 9] = [
         Refusal::VertexFormat,
         Refusal::IndexFormat,
         Refusal::Alignment,
@@ -928,6 +930,7 @@ impl Refusal {
         Refusal::Layout,
         Refusal::Unreadable,
         Refusal::Header,
+        Refusal::NoResult,
     ];
 
     #[cfg(feature = "diagnostics")]
@@ -941,6 +944,7 @@ impl Refusal {
             Refusal::Layout => "array of pointers",
             Refusal::Unreadable => "unreadable",
             Refusal::Header => "format 16 header",
+            Refusal::NoResult => "no size from the device",
         }
     }
 
@@ -2674,11 +2678,23 @@ struct Shown {
     generation: Option<Arc<Structure>>,
 }
 
-/// The slots, by the title slot's handle: the title address of the top level its view names,
-/// and what it shows (`None`: a null view, made before [`Ready`]).
+/// One write of a structure view into a title slot.
+struct StructureSlot {
+    /// The title address of the top level its view names.
+    title: u64,
+    /// Its number among the writes ([`Slots::writes`]): a slot written again with the same
+    /// address is another write.
+    written: u64,
+    /// What it shows (`None`: a null view, made before [`Ready`]).
+    shown: Option<Shown>,
+}
+
+/// The slots, by the title slot's handle.
 #[derive(Default)]
 struct Slots {
-    by_handle: HashMap<u64, (u64, Option<Shown>)>,
+    /// The writes so far.
+    writes: u64,
+    by_handle: HashMap<u64, StructureSlot>,
     /// By title address, the newest top level whose build has finished: what a slot shows.
     built: HashMap<u64, Shown>,
     /// By title address, the submission order of the build shown last ([`tlas_fence`]): a
@@ -2687,11 +2703,56 @@ struct Slots {
     published: HashMap<u64, u64>,
 }
 
+#[cfg(test)]
+#[test]
+fn a_view_written_while_the_stale_ones_are_looked_for_stays() {
+    let mut slots = Slots::default();
+    for handle in [1, 2, 3] {
+        assert!(slots.store(handle, 100, None).is_none());
+    }
+    let through = slots.writes;
+    // Before the lock is back, one slot gets another structure and one the same one again.
+    slots.store(1, 200, None);
+    slots.store(2, 100, None);
+    assert!(slots.remove_stale(&[1, 2, 3, 4], through).is_empty(), "null views show nothing to let go of");
+    let left = |slots: &Slots| {
+        let mut left: Vec<_> = slots.by_handle.iter().map(|(&h, slot)| (h, slot.title)).collect();
+        left.sort_unstable();
+        left
+    };
+    assert_eq!(left(&slots), [(1, 200), (2, 100)]);
+    // The next look lets go of both.
+    slots.remove_stale(&[1, 2], slots.writes);
+    assert_eq!(left(&slots), []);
+}
+
 /// The submissions of top-level builds, in order ([`Remake`]).
 static PUBLISHED: AtomicU64 = AtomicU64::new(0);
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Slots {}
+
+impl Slots {
+    /// The slot at `handle` holds a view of `title` now, which shows `shown`; what it showed.
+    fn store(&mut self, handle: u64, title: u64, shown: Option<Shown>) -> Option<Shown> {
+        self.writes += 1;
+        self.by_handle.insert(handle, StructureSlot { title, written: self.writes, shown })?.shown
+    }
+
+    /// Lets go of the slots of `stale` as they were at write `through`, and gives what they
+    /// showed. What the title's heap holds is looked at without the lock of the slots: one
+    /// written since the handles were taken holds another view than the one looked at, and stays.
+    /// (Adapted from a GPL-3.0-or-later port, native/NOTICE.md.)
+    fn remove_stale(&mut self, stale: &[u64], through: u64) -> Vec<Shown> {
+        let mut old = Vec::new();
+        for handle in stale {
+            if self.by_handle.get(handle).is_some_and(|slot| slot.written <= through) {
+                old.extend(self.by_handle.remove(handle).and_then(|slot| slot.shown));
+            }
+        }
+        old
+    }
+}
 
 static HEAP_SLOTS: Mutex<Option<Slots>> = Mutex::new(None);
 
@@ -2727,7 +2788,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     });
     let Some(shown) = shown else {
         H[H_UNREADY].fetch_add(1, Ordering::Relaxed);
-        s.by_handle.insert(handle, (title, None));
+        s.store(handle, title, None);
         return None;
     };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -2744,7 +2805,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     crate::shows::wrote(at, None, "as a structure's view");
     let resource = shown.resource.clone();
     // What it showed before goes once the submissions running now have finished.
-    if let Some((_, Some(old))) = s.by_handle.insert(handle, (title, Some(shown))) {
+    if let Some(old) = s.store(handle, title, Some(shown)) {
         crate::host::retire(old);
     }
     Some(resource)
@@ -2782,7 +2843,7 @@ fn shown_built(
                 // (the bottom levels of before go once the submissions running now have finished;
                 // a list that binds the slots keeps them too, `heap_structures`).
                 let shown = s.built.get_mut(&dest).into_iter().chain(
-                    s.by_handle.values_mut().filter(|(t, _)| *t == dest).filter_map(|(_, now)| now.as_mut()),
+                    s.by_handle.values_mut().filter(|slot| slot.title == dest).filter_map(|slot| slot.shown.as_mut()),
                 );
                 for now in shown.filter(|n| n.gpu == gpu) {
                     if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
@@ -2837,7 +2898,7 @@ impl Drop for Remake {
         let Some(shown) = self.shown.take() else { return };
         H[H_RUN].fetch_add(1, Ordering::Relaxed);
         let mut old = Vec::new();
-        let handles: Option<Vec<u64>> = {
+        let handles: Option<(Vec<u64>, u64)> = {
             let mut s = heap_slots();
             let s = s.get_or_insert_with(Slots::default);
             let gpu = shown.gpu;
@@ -2845,20 +2906,20 @@ impl Drop for Remake {
             if current {
                 if self.order != 0 {
                     // Built in place: the slots that show this buffer take what it holds now.
-                    for (_, now) in s.by_handle.values_mut().filter(|(t, _)| *t == self.dest) {
-                        if now.as_ref().is_some_and(|n| n.gpu == gpu) {
-                            old.extend(now.replace(shown.clone()));
+                    for slot in s.by_handle.values_mut().filter(|slot| slot.title == self.dest) {
+                        if slot.shown.as_ref().is_some_and(|n| n.gpu == gpu) {
+                            old.extend(slot.shown.replace(shown.clone()));
                         }
                     }
                 }
                 old.extend(s.built.insert(self.dest, shown));
-                Some(
-                    s.by_handle
-                        .iter()
-                        .filter(|(_, (title, now))| *title == self.dest && now.as_ref().is_none_or(|n| n.gpu != gpu))
-                        .map(|(&h, _)| h)
-                        .collect(),
-                )
+                let handles = s
+                    .by_handle
+                    .iter()
+                    .filter(|(_, slot)| slot.title == self.dest && slot.shown.as_ref().is_none_or(|n| n.gpu != gpu))
+                    .map(|(&h, _)| h)
+                    .collect();
+                Some((handles, s.writes))
             } else {
                 old.push(shown);
                 None
@@ -2868,7 +2929,7 @@ impl Drop for Remake {
         for o in old {
             crate::host::retire(o);
         }
-        let Some(handles) = handles else {
+        let Some((handles, writes)) = handles else {
             acted(
                 S_STALE,
                 1,
@@ -2882,14 +2943,8 @@ impl Drop for Remake {
         let (now, stale): (Vec<u64>, Vec<u64>) =
             handles.into_iter().partition(|&h| crate::descriptor::structure_view_at(h) == Some(self.dest));
         if !stale.is_empty() {
-            let mut s = heap_slots();
-            if let Some(s) = s.as_mut() {
-                for h in &stale {
-                    if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                        crate::host::retire(old);
-                    }
-                }
-            }
+            let removed = heap_slots().as_mut().map(|s| s.remove_stale(&stale, writes));
+            removed.into_iter().flatten().for_each(|old| crate::host::retire(old));
         }
         for handle in now {
             crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
@@ -2910,32 +2965,29 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     list.note_rt_read();
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
     // A slot the title wrote with another view since is let go of here.
-    let entries: Vec<(u64, u64)> = heap_slots()
+    let (entries, writes): (Vec<(u64, u64)>, u64) = heap_slots()
         .as_ref()
-        .map(|s| s.by_handle.iter().map(|(&h, &(t, _))| (h, t)).collect())
+        .map(|s| (s.by_handle.iter().map(|(&h, slot)| (h, slot.title)).collect(), s.writes))
         .unwrap_or_default();
     let stale: Vec<u64> = entries
         .iter()
         .filter(|&&(h, t)| crate::descriptor::structure_view_at(h) != Some(t))
         .map(|&(h, _)| h)
         .collect();
-    let unmade: Vec<u64> = {
+    let (removed, unmade): (Vec<Shown>, Vec<u64>) = {
         let mut s = heap_slots();
         let s = s.get_or_insert_with(Slots::default);
-        for h in &stale {
-            if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                crate::host::retire(old);
-            }
-        }
-        s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, _)| h).collect()
+        let removed = s.remove_stale(&stale, writes);
+        (removed, s.by_handle.iter().filter(|(_, slot)| slot.shown.is_none()).map(|(&h, _)| h).collect())
     };
+    removed.into_iter().for_each(|old| crate::host::retire(old));
     for handle in unmade {
         crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
     }
     let mut titles: Vec<u64> = Vec::new();
     let mut shown = 0usize;
     if let Some(s) = heap_slots().as_ref() {
-        for (title, now) in s.by_handle.values() {
+        for StructureSlot { title, shown: now, .. } in s.by_handle.values() {
             if let Some(now) = now {
                 shown += 1;
                 list.keep(&now.resource);
@@ -2990,7 +3042,7 @@ fn heap_counts() -> [u64; 7] {
     let (mut host, mut empty) = (0u64, 0u64);
     let empty_gpu = made().map(|r| r.empty_gpu);
     if let Some(s) = heap_slots().as_ref() {
-        for (_, now) in s.by_handle.values() {
+        for StructureSlot { shown: now, .. } in s.by_handle.values() {
             match now {
                 Some(n) if Some(n.gpu) == empty_gpu => empty += 1,
                 Some(_) => host += 1,
@@ -3189,7 +3241,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         }
         if let Some(mut job) = job(dest, d + 8) {
             job.posts = posts;
-            size_job(ready, &mut job);
+            if !size_job(ready, &mut job) {
+                continue;
+            }
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
             // memory requirement for the output acceleration structure is the same as in the
             // input"), not a full build's: the title updates a compacted structure in the range
@@ -3407,7 +3461,9 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         let _ = i;
         if let Some(mut job) = job(dest, d + 8) {
             job.flags = compact::rehydrate_flags(job.flags, job.top, crate::perf_flags::rt_compact_prebuilt());
-            size_job(ready, &mut job);
+            if !size_job(ready, &mut job) {
+                continue;
+            }
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
             jobs.push(job);
@@ -3774,7 +3830,48 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
 /// The host's sizes of `job` built in full (an update's scratch beside them), into
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
 /// build sets later (transforms, decoded indices and positions, the instances) present.
-fn size_job(ready: &Ready, job: &mut Job) {
+/// False when the device gives none ([`sized`]): the build is refused, counted, and the record
+/// at its destination ends.
+fn size_job(ready: &Ready, job: &mut Job) -> bool {
+    ask_sizes(ready, job);
+    match sized(&job.info) {
+        Ok(()) => true,
+        Err(r) => {
+            r.count();
+            map().as_mut().and_then(|m| gone(m, job.dest));
+            false
+        }
+    }
+}
+
+/// Whether the device sized a structure. No scratch is an answer; no result is none (the
+/// driver would not say how much it writes at the destination). (Adapted from a
+/// GPL-3.0-or-later port, native/NOTICE.md.)
+fn sized(info: &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO) -> Result<(), Refusal> {
+    if info.ResultDataMaxSizeInBytes != 0 {
+        return Ok(());
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!("host ray tracing: the device gives a structure no size; such builds are refused (said once)");
+    });
+    Err(Refusal::NoResult)
+}
+
+#[cfg(test)]
+#[test]
+fn a_structure_without_a_size_is_refused_and_one_without_scratch_is_not() {
+    let info = |result, scratch| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
+        ResultDataMaxSizeInBytes: result,
+        ScratchDataSizeInBytes: scratch,
+        UpdateScratchDataSizeInBytes: 0,
+    };
+    assert!(sized(&info(256, 0)).is_ok());
+    assert!(matches!(sized(&info(0, 256)), Err(Refusal::NoResult)));
+}
+
+/// [`size_job`]'s question.
+fn ask_sizes(ready: &Ready, job: &mut Job) {
     let stand_in = ready.empty_gpu;
     let mut geometries = job.geometries.clone();
     for g in job.transforms.iter().map(|t| t.0) {
@@ -3909,6 +4006,10 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     let (indices, vertices) = (r(g + 24)?, r(g + 28)?);
     let (ib, vb) = (r64(g + 32)?, r64(g + 40)?);
     let stride_word = r64(g + 48)?;
+    // Indices with no vertex to name: a geometry of no triangles, whose place among the others
+    // stays. (Adapted from a GPL-3.0-or-later port, native/NOTICE.md.)
+    let (index_format, indices) =
+        if vertices == 0 && matches!(index_format, 42 | 53 | 57) { (0, 0) } else { (index_format, indices) };
     // The console's stride is the low 15 bits; bit 15 swaps corners 0 and 2 of a packed
     // index buffer's triangles.
     let stride = stride_word & 0x7FFF;
@@ -3925,7 +4026,8 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
         (DXGI_FORMAT(vertex_format as i32), stride)
     };
     let (index_host, count_host) = match index_format {
-        0 => (DXGI_FORMAT_UNKNOWN, indices),
+        // (D3D12 wants no count without an index buffer: the title's field may hold one.)
+        0 => (DXGI_FORMAT_UNKNOWN, 0),
         57 | 42 => (DXGI_FORMAT(index_format as i32), indices),
         53 => (DXGI_FORMAT_R16_UINT, indices / 3 * 3),
         _ => return Err(Refusal::IndexFormat),
@@ -4398,6 +4500,27 @@ mod one_read_tests {
         assert_eq!(next_scratch(&sorted, true, 0x3000), Some(0x5000), "past both at the same address");
         assert_eq!(next_scratch(&sorted, true, 0x9000), None);
         assert_eq!(next_scratch(&[], true, 0x9000), None);
+    }
+
+    #[test]
+    fn a_geometrys_index_count_agrees_with_its_buffers() {
+        // A description of the title's: format 6 vertices of 12 bytes, both buffers named.
+        let described = |index_format: u64, indices: u64, vertices: u64| {
+            let words = [0u64, 0, index_format | 6 << 32, indices | vertices << 32, 0x2000, 0x4000, 12];
+            let d = super::describe(words.as_ptr() as u64, 0x1000).ok().expect("described");
+            // SAFETY: a description of triangles.
+            let t = unsafe { d.desc.Anonymous.Triangles };
+            (t.IndexFormat.0, t.IndexCount, t.IndexBuffer, t.VertexCount, t.VertexBuffer.StartAddress)
+        };
+        assert_eq!(described(57, 3, 3), (57, 3, 0x1000, 3, 0x1000));
+        assert_eq!(described(42, 6, 4), (42, 6, 0x1000, 4, 0x1000));
+        assert_eq!(described(53, 7, 4), (57, 6, 0x1000, 4, 0x1000));
+        // A count left in the field of a geometry without an index buffer.
+        assert_eq!(described(0, 9, 3), (0, 0, 0, 3, 0x1000));
+        // Indices of nothing: an empty geometry, not a refusal of the whole structure.
+        for format in [57, 42, 53] {
+            assert_eq!(described(format, 3, 0), (0, 0, 0, 0, 0));
+        }
     }
 
     #[test]
@@ -5122,8 +5245,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // batch. When the title supplies overlapping scratch ranges (or two builds in one batch
         // target overlapping destinations), insert a UAV barrier so back-to-back AS builds do not
         // race on shared scratch or BVH memory. Disjoint builds emit zero extra barriers.
-        let mut active_scratch: Vec<(u64, u64)> = Vec::new();
-        let mut active_dest: Vec<(u64, u64)> = Vec::new();
+        let ends = crate::perf_flags::rt_range_ends();
+        let (mut active_scratch, mut active_dest) = (Ranges::new(ends), Ranges::new(ends));
         let cross = uav_barriers();
         let mut level = None;
         for ((desc, k, slot), &(at, need, dest_size)) in descs.iter_mut().zip(&scratch_at) {
@@ -5534,24 +5657,55 @@ fn ranges_overlap((a0, a1): (u64, u64), (b0, b1): (u64, u64)) -> bool {
     a0 < b1 && b0 < a1
 }
 
+/// The scratch ranges, or the destinations, of the builds since the last barrier. The title's
+/// builds mostly go forward through its buffers: with `ends` a range that starts at or behind
+/// the furthest end of those kept meets none of them, and they are not looked through.
+/// (Adapted from a GPL-3.0-or-later port, native/NOTICE.md.)
+struct Ranges {
+    ends: bool,
+    end: u64,
+    all: Vec<(u64, u64)>,
+}
+
+impl Ranges {
+    fn new(ends: bool) -> Ranges {
+        Ranges { ends, end: 0, all: Vec::new() }
+    }
+
+    /// Those that `range` may meet.
+    fn near(&self, range: (u64, u64)) -> &[(u64, u64)] {
+        if self.ends && range.0 >= self.end { &[] } else { &self.all }
+    }
+
+    fn meets(&self, range: (u64, u64)) -> bool {
+        self.near(range).iter().any(|&r| ranges_overlap(range, r))
+    }
+
+    fn clear(&mut self) {
+        self.all.clear();
+        self.end = 0;
+    }
+
+    fn push(&mut self, range: (u64, u64)) {
+        self.all.push(range);
+        self.end = self.end.max(range.1);
+    }
+}
+
 /// Returns `true` when the next acceleration-structure build in a batch overlaps any scratch or
 /// destination interval written since the previous UAV barrier, resetting the active sets to this
 /// build so callers emit a `uav_barrier()` before recording it. With `cross` ([`uav_barriers`])
 /// a scratch that meets an earlier build's result, or a result that meets an earlier scratch,
 /// counts too (the title's scratch and results may share one buffer).
 fn batch_needs_barrier(
-    active_scratch: &mut Vec<(u64, u64)>,
-    active_dest: &mut Vec<(u64, u64)>,
+    active_scratch: &mut Ranges,
+    active_dest: &mut Ranges,
     scratch: (u64, u64),
     dest: (u64, u64),
     cross: bool,
 ) -> BatchBarrier {
-    let same = active_scratch.iter().any(|&r| ranges_overlap(scratch, r))
-        || active_dest.iter().any(|&r| ranges_overlap(dest, r));
-    let crossed = cross
-        && !same
-        && (active_dest.iter().any(|&r| ranges_overlap(scratch, r))
-            || active_scratch.iter().any(|&r| ranges_overlap(dest, r)));
+    let same = active_scratch.meets(scratch) || active_dest.meets(dest);
+    let crossed = cross && !same && (active_dest.meets(scratch) || active_scratch.meets(dest));
     let barrier = if same {
         BatchBarrier::Overlap
     } else if crossed {
@@ -7319,15 +7473,15 @@ mod stability_tests {
 
     #[test]
     fn a_scratch_meeting_an_earlier_result_ends_the_batch_only_when_crossed() {
-        use super::{BatchBarrier, batch_needs_barrier};
+        use super::{BatchBarrier, Ranges, batch_needs_barrier};
         for cross in [false, true] {
             let met = if cross { BatchBarrier::Crossed } else { BatchBarrier::None };
-            let (mut scratch, mut dest) = (Vec::new(), Vec::new());
+            let (mut scratch, mut dest) = (Ranges::new(true), Ranges::new(true));
             assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x1200), (0x8000, 0x8200), cross).needed());
             // Its scratch lies in the first build's result.
             assert_eq!(batch_needs_barrier(&mut scratch, &mut dest, (0x8100, 0x8300), (0x9000, 0x9200), cross), met);
             // Its result lies in a scratch written before.
-            let (mut scratch, mut dest) = (Vec::new(), Vec::new());
+            let (mut scratch, mut dest) = (Ranges::new(true), Ranges::new(true));
             assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x1200), (0x8000, 0x8200), cross).needed());
             assert_eq!(batch_needs_barrier(&mut scratch, &mut dest, (0x6000, 0x6200), (0x1100, 0x1300), cross), met);
         }
@@ -7562,30 +7716,60 @@ mod live_parts_tests {
     }
 
     #[test]
-    fn batch_needs_barrier_only_on_scratch_or_dest_overlap() {
-        use super::batch_needs_barrier;
+    fn the_furthest_end_spares_the_look_through_the_ranges_and_changes_no_barrier() {
+        use super::{Ranges, batch_needs_barrier};
+        // Forward, back between two, onto an earlier one, into another's result: every kind there is.
+        let builds: Vec<_> = (0..400u64)
+            .map(|i| {
+                let at = if i % 7 == 3 { (i * 37) % 50 } else { i };
+                let result = if i % 11 == 5 { at } else { 1000 + (i * 13) % 300 };
+                ((at * 256, at * 256 + 200 + (i % 3) * 100), (result * 256, result * 256 + 256))
+            })
+            .collect();
+        for cross in [false, true] {
+            let through = |ends| {
+                let (mut scratch, mut dest) = (Ranges::new(ends), Ranges::new(ends));
+                builds.iter().map(|&(s, d)| batch_needs_barrier(&mut scratch, &mut dest, s, d, cross)).collect::<Vec<_>>()
+            };
+            let every = through(false);
+            assert!(every.iter().any(|b| b.needed()) && every.iter().any(|b| !b.needed()));
+            assert_eq!(through(true), every);
+        }
+        let mut ranges = Ranges::new(true);
+        ranges.push((40, 60));
+        ranges.push((10, 20));
+        assert!(ranges.near((60, 70)).is_empty());
+        assert_eq!(ranges.near((59, 70)).len(), 2);
+        ranges.clear();
+        ranges.push((0, 5));
+        assert!(ranges.near((5, 6)).is_empty(), "the end goes with the ranges");
+    }
 
-        let mut scratch = Vec::new();
-        let mut dest = Vec::new();
+    #[test]
+    fn batch_needs_barrier_only_on_scratch_or_dest_overlap() {
+        use super::{Ranges, batch_needs_barrier};
+
+        let mut scratch = Ranges::new(true);
+        let mut dest = Ranges::new(true);
 
         // Disjoint scratch and destination ranges emit zero barriers.
         assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x2000), (0x10000, 0x11000), false).needed());
         assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x2000, 0x3000), (0x11000, 0x12000), false).needed());
-        assert_eq!(scratch.len(), 2);
-        assert_eq!(dest.len(), 2);
+        assert_eq!(scratch.all.len(), 2);
+        assert_eq!(dest.all.len(), 2);
 
         // Overlapping title-supplied scratch range triggers a barrier and resets active sets.
         assert!(batch_needs_barrier(&mut scratch, &mut dest, (0x1800, 0x2800), (0x12000, 0x13000), false).needed());
-        assert_eq!(scratch, vec![(0x1800, 0x2800)]);
-        assert_eq!(dest, vec![(0x12000, 0x13000)]);
+        assert_eq!(scratch.all, vec![(0x1800, 0x2800)]);
+        assert_eq!(dest.all, vec![(0x12000, 0x13000)]);
 
         // Previous ranges before the barrier no longer collide.
         assert!(!batch_needs_barrier(&mut scratch, &mut dest, (0x1000, 0x1800), (0x10000, 0x11000), false).needed());
 
         // Overlapping destination range (e.g. build + update on same AS) triggers a barrier.
         assert!(batch_needs_barrier(&mut scratch, &mut dest, (0x4000, 0x5000), (0x12800, 0x13800), false).needed());
-        assert_eq!(scratch, vec![(0x4000, 0x5000)]);
-        assert_eq!(dest, vec![(0x12800, 0x13800)]);
+        assert_eq!(scratch.all, vec![(0x4000, 0x5000)]);
+        assert_eq!(dest.all, vec![(0x12800, 0x13800)]);
     }
 
     #[test]

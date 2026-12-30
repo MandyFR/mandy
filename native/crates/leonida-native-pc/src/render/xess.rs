@@ -14,6 +14,12 @@ use super::generate::{self, Generator};
 pub(super) use crate::classic::xess::{Given, Upscaler};
 use crate::classic::{host, xess};
 
+/// Whether `into` has room for a picture of `size`, and programs may write it.
+pub(super) fn fits(into: &ID3D12Resource, size: [u32; 2]) -> bool {
+    // SAFETY: a plain question to a live texture.
+    xess::covers(&unsafe { into.GetDesc() }, size)
+}
+
 /// Whether it is to be had.
 pub(super) fn there() -> bool {
     xess::ready()

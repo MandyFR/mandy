@@ -242,6 +242,15 @@ pub(crate) fn rt_one_read() -> bool {
     env_default_on(&ON, "LEONIDA_RT_ONE_READ", "ray tracing descriptions read in one read each")
 }
 
+/// Whether a ray tracing build is checked against the earlier ones of its
+/// batch only where it starts before the furthest end of theirs
+/// (`LEONIDA_RT_RANGE_ENDS`, `crate::rt`; on by default, `0` turns it off).
+/// Adapted from a GPL-3.0-or-later port (native/NOTICE.md).
+pub(crate) fn rt_range_ends() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_RT_RANGE_ENDS", "ray tracing builds past the earlier ones' ends not checked against each")
+}
+
 /// Whether ray tracing's reads of title memory try the copy in place with
 /// the vectored handler's backstop (`crate::safecopy::copy_in_place`; a guard
 /// page fails the read with its guard put back) before the kernel
@@ -1849,7 +1858,7 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 74] = [
+        let flags: [(&str, fn() -> bool); 75] = [
             ("LEONIDA_STREAM_KEEP_COMMIT", super::stream_keep_commit),
             ("LEONIDA_FED_SAME_CARDS", super::fed_same_cards),
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
@@ -1876,6 +1885,7 @@ mod tests {
             ("LEONIDA_GUEST_READ_FAST", super::guest_read_fast),
             ("LEONIDA_RT_PREBUILD_MEMO", super::rt_prebuild_memo),
             ("LEONIDA_RT_ONE_READ", super::rt_one_read),
+            ("LEONIDA_RT_RANGE_ENDS", super::rt_range_ends),
             ("LEONIDA_FED_INPLACE_HELPERS", super::fed_inplace_helpers),
             ("LEONIDA_FED_INPLACE_AVX2", super::fed_inplace_avx2),
             ("LEONIDA_FED_INPLACE", super::fed_inplace),
