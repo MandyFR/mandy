@@ -1798,3 +1798,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-input/src/mnk.rs` (`sideways`), `actions.rs` (`rolls`)
 
 - After Darner (`acb8673ed`, `25766ae59`, GPL-3.0-or-later): a key that turns an aircraft does not roll it too where another key does.
+
+`crates/leonida-native-pc/src/render/prepare.rs` (`crashed`)
+
+- After Xiaohu Native 4.1.2 (GPL-3.0-or-later), by way of Suspect 3.2.1 (`1076cd5`, DKSus17, GPL-3.0), its patch 156: two more codes with which the driver's compiler ends.
