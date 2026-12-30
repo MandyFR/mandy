@@ -1019,6 +1019,17 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
   flag for a smaller copy is another than at its build; both can stop the card for good. On RX 6000 cards at most four builds run beside each other, and
   nothing of ours beside them.
 * **What cannot be built** becomes an empty structure and is counted, so that rays come through.
+* **A geometry with nothing to build** keeps its place among the others, and the builder is told of one triangle (or box) that is inactive there: three corners
+  whose x is no number, in 32 bits each, at an address of ours (`Geometry::for_builder`; y and z stay 0: where they are no numbers either, which D3D12's text
+  allows, Windows' software card lost real triangles beside it in 381 of 1080 arrangements, and in none with x alone). That text calls such a triangle legal and says nothing of a geometry with none
+  at all; Windows' own software card divides by how many there are where another beside it has some, and ends the process. What a driver does with it is not
+  known. In our own books it stays empty, so that an update can never turn it into a real triangle, which that text forbids; and the engine is told of enough
+  memory for it when it asks. Two kinds end up here: those the engine's record has no triangles of, and those that **lack their corners** (triangles, but no
+  corners, or no bytes from one to the next, or corners that have numbers and none of those; boxes may lie at one place, that is no lack). The recorder looks up no address for what has no bytes,
+  and with a nought in its place the builder read from address 0 on, or took the corners as they came. The line on structures counts both kinds, and the
+  log says what each of the second was (`a geometry without corners is built of none`): "but there is memory at their address" means that it may be a real one,
+  which rays then miss. An Arc B580 stopped at a read of 0x4000; that either was the cause has not been shown. A vertex buffer at an address the card has no
+  window for is told to it as one with nothing in it.
 * **An entry's address says nothing about which structure it is.** The engine keeps its entries (one a structure) in two pairs of hash tables and
   carries those in use over from one half to the other each frame, so the place an entry stood in belongs to somebody else soon after. What was not
   carried over goes on a list, and the function that works that list off is the only one that gives a structure of a file back. Ours are given back

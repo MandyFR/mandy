@@ -60,6 +60,11 @@ struct Scene {
 
 impl Scene {
     fn new() -> Option<Scene> {
+        Self::with(None)
+    }
+
+    /// `told`: a list that writes down what it is told, in place of the card's.
+    fn with(told: Option<ID3D12GraphicsCommandList7>) -> Option<Scene> {
         let code = compiled("cs_6_6", RAYS)?;
         let data = Data {
             stage: COMPUTE,
@@ -68,7 +73,7 @@ impl Scene {
             ..Data::default()
         };
         let object = Object { programs: vec![(5, TRACES)], parts: vec![] };
-        let mut d = Desk::new("rays", &[(TRACES, 3, 0, data.written(), code)], &[object])?;
+        let mut d = Desk::with(super::super::super::testgpu::Gpu::get()?, "rays", &[(TRACES, 3, 0, data.written(), code)], &[object], false, told)?;
         let table = d.layout(2, &[(3, 1)], &[], &[]);
         let program = d.m.take(0x130);
         put(program + 0x108, [0xffu8, 0xff, TABLE_A, 0xff]);
@@ -259,6 +264,75 @@ fn work_waits_for_a_structure_that_is_not_built() {
     assert_eq!(s.hits(), [MISS; 8]);
 }
 
+/// What the builder is told of geometries with nothing to build, by a list that no card runs: one triangle or box each, at an address of ours.
+#[test]
+fn the_builder_is_told_of_no_corners_at_address_0() {
+    let (all, list) = super::super::super::noted::tests::told(false, std::time::Duration::ZERO);
+    let Some(mut s) = Scene::with(Some(list)) else { return };
+    let (place, numbers) = (HIGH + 0x100, HIGH + 0x400);
+    let bare = s.geometry([57, 6], [6, 0], 0, numbers, place, 12);
+    let good = s.geometry([57, 6], [3, 3], 0, numbers, place, 12);
+    let flat = s.geometry([0, 6], [0, 3], 0, 0, place, 0);
+    // (Two boxes at one place, and none.)
+    let (boxes, no_box) = ([1, 2, place, 0, 0, 0, 0], [1, 0, place, 24, 0, 0, 0]);
+    let empty = s.geometry([57, 6], [0, 0], 0, 0, 0, 12);
+    let (record, at) = s.record(ALLOW_UPDATE | 4, &[bare, good, flat, boxes, no_box, empty], 0);
+    // SAFETY: a record of the test's.
+    unsafe {
+        s.d.rec.build(&[record], &[at], &[0]);
+        s.d.rec.build(&[record], &[at], &[1]);
+    }
+    let builds: Vec<String> = all.lock().unwrap().iter().filter(|said| said.starts_with("build")).cloned().collect();
+    let [numbers, place] = [numbers, place].map(|a| s.d.r.space.va(a));
+    let inactive = s.d.r.rays.inactive.va;
+    let none = format!("0 numbers at 0 of 3 corners at {inactive:x}");
+    let geometries = format!("{none}, 3 numbers at {numbers:x} of 3 corners at {place:x}, {none}, 2 boxes at {place:x}, 1 boxes at {:x}, {none}", inactive + 40);
+    assert_eq!(builds, [format!("build anew, {geometries}"), format!("build again, {geometries}")]);
+}
+
+/// A geometry the engine's record says triangles of and no corners, and one whose corners lie no byte apart: the structure is built without them, and
+/// brought up to date. Rays hit the good one between them, whose corners are found; the log says what the others were.
+#[test]
+fn a_geometry_without_corners_leaves_the_others_as_they_are() {
+    let Some(mut s) = Scene::new() else { return };
+    let (place, numbers) = (HIGH + 0x100, HIGH + 0x400);
+    let moved = |s: &Scene, z: f32| s.d.write(place, &corners(0.0, z).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+    moved(&s, 5.0);
+    s.d.write(numbers, &[1 << 16, 2 | 2 << 16, 1]);
+    let bare = s.geometry([57, 6], [6, 0], 0, numbers, place, 12);
+    let good = s.geometry([57, 6], [3, 3], 0, numbers, place, 12);
+    let flat = s.geometry([0, 6], [0, 3], 0, 0, place, 0);
+    let empty = s.geometry([57, 6], [0, 0], 0, 0, 0, 12);
+    let (record, at) = s.record(ALLOW_UPDATE | 4, &[bare, good, flat, empty], 0);
+    // SAFETY: a record of the test's.
+    unsafe { s.d.rec.build(&[record], &[at], &[0]) };
+    s.top(&[(0.0, 1, at)]);
+    assert_eq!(s.hits()[..2], [hit(10100, 5.0, 1, 0.0), MISS]);
+    moved(&s, 7.0);
+    // SAFETY: as above.
+    unsafe { s.d.rec.build(&[record], &[at], &[1]) };
+    s.top(&[(0.0, 1, at)]);
+    assert_eq!(s.hits()[..2], [hit(10100, 7.0, 1, 0.0), MISS]);
+    assert_eq!(s.d.r.rays.counts.updated.load(Relaxed), 1, "brought up to date, not built anew");
+    // (Said of each once. What is built the same every frame would use up the lines of all others.)
+    let mut whys: Vec<_> = std::mem::take(&mut *s.d.r.whys.lock().unwrap()).into_iter().collect();
+    whys.sort();
+    assert_eq!(whys, [("a geometry without corners is built of none".to_owned(), 2), ("a geometry without corners, as it was built before".to_owned(), 2)]);
+    let line = s.d.r.rays.line();
+    assert!(line.contains("; geometries with nothing to build: 2 by their records, 4 for want of corners, beside full ones in 2 structures;"), "{line}");
+    s.d.quiet();
+}
+
+/// What the log says of corners that are not counted: memory the card was not shown yet is memory, too.
+#[test]
+fn memory_is_there_before_the_card_sees_it() {
+    let Some(s) = Scene::new() else { return };
+    let ours = [0u32; 16];
+    let at = ours.as_ptr() as u64;
+    assert!(!s.d.r.space.backed(s.d.r.space.title_address(at), 12), "the card does not see it");
+    assert_eq!([at, HIGH + 0x100, 0, 0x10].map(|at| s.d.r.is_there(at)), [true, true, false, false]);
+}
+
 /// Which way a program goes that traces nothing: a lost card's log is to say it.
 #[test]
 fn rays_without_a_structure_named_for_them_are_counted() {
@@ -373,4 +447,207 @@ fn rays_hit_what_was_described() {
     assert_eq!((got[0], got[1]), (MISS, hit(60000, 2.0, 3, 0.0)));
     s.d.rec.segment();
     s.d.quiet();
+}
+
+/// The builds a list was told of since the last time, and for each of them where from, with which notes and flags.
+fn builds(all: &std::sync::Mutex<Vec<String>>) -> (Vec<String>, Vec<[u64; 4]>) {
+    let said = std::mem::take(&mut *all.lock().unwrap());
+    let places = said.iter().filter_map(|s| s.strip_prefix("its places: ")).map(|s| {
+        let mut words = s.split(' ').map(|w| u64::from_str_radix(w, 16).unwrap());
+        std::array::from_fn(|_| words.next().unwrap())
+    });
+    (said.iter().filter(|s| s.starts_with("build ")).cloned().collect(), places.collect())
+}
+
+/// Whether a build was told of numbers, corners or boxes that lie at address 0.
+fn at_nought(said: &str) -> bool {
+    said.split(", ").skip(1).any(|of| {
+        let words: Vec<&str> = of.split(' ').collect();
+        // ("N numbers at A of M corners at B", "N boxes at A")
+        words.last() == Some(&"0") && (words[0] != "0" || words.len() > 4 && words[5] != "0")
+    })
+}
+
+#[test]
+fn what_lies_at_nought_is_seen() {
+    let none = "build anew, 0 numbers at 0 of 0 corners at 0, 3 numbers at 40 of 3 corners at 50, 0 boxes at 0, 1 boxes at 60";
+    assert!(!at_nought(none));
+    for bad in ["6 numbers at 40 of 0 corners at 0", "0 numbers at 0 of 3 corners at 0", "2 boxes at 0"] {
+        assert!(at_nought(&format!("{none}, {bad}")), "{bad}");
+    }
+}
+
+/// The same record, with this geometry in it from here on.
+fn becomes(record: usize, geometry: [u64; 7]) {
+    // SAFETY: a record of these tests', whose geometry lies where it says.
+    put(unsafe { get::<Inputs>(record + 0x28) }.at as usize, geometry);
+}
+
+/// D3D12 lets an update change where corners are, and not how many. A record that loses its corners, or gets them back, is a build from the ground up, with
+/// as many notes as that takes; also where only the way from one corner to the next goes, which the record's counts and formats do not say.
+#[test]
+fn a_structure_whose_corners_come_or_go_is_built_anew() {
+    let (all, list) = super::super::super::noted::tests::told(false, std::time::Duration::ZERO);
+    let Some(mut s) = Scene::with(Some(list)) else { return };
+    let (place, numbers) = (HIGH + 0x100, HIGH + 0x4000);
+    let boxes = |stride| [1 | 1 << 32, 2, place, stride, 0, 0, 0];
+    let many = [3 * 1000, 300];
+    let cases = [
+        ("no corners", s.geometry([57, 6], many, 0, numbers, place, 12), s.geometry([57, 6], [many[0], 0], 0, numbers, place, 12)),
+        ("no bytes from one to the next", s.geometry([57, 6], many, 0, numbers, place, 12), s.geometry([57, 6], many, 0, numbers, place, 0)),
+        ("corners that count themselves", s.geometry([0, 6], [0, 300], 0, 0, place, 12), s.geometry([0, 6], [0, 300], 0, 0, place, 0)),
+        ("one triangle", s.geometry([0, 6], [0, 3], 0, 0, place, 12), s.geometry([0, 6], [0, 3], 0, 0, place, 0)),
+        ("the engine's formats", s.geometry([53, 16], [600, 600], 0, numbers, place, 8), s.geometry([53, 16], [600, 0], 0, numbers, place, 8)),
+        ("boxes", boxes(24), boxes(0)),
+    ];
+    for (what, with, without) in cases {
+        let (a, a_at) = s.record(ALLOW_UPDATE | 4, &[with], 0);
+        let (b, b_at) = s.record(ALLOW_UPDATE | 4, &[with], 0);
+        let sizes = [with, without].map(|g| {
+            let g = super::super::super::rays::Geometry(g);
+            s.d.r.rays.sizes(&Inputs::new(1, ALLOW_UPDATE | 4, 1, 1), &[g.without_corners().unwrap_or(g)])
+        });
+        let mut got = Vec::new();
+        for (again, geometry) in [(0, with), (1, without), (1, without), (1, with), (1, with)] {
+            [a, b].iter().for_each(|&record| becomes(record, geometry));
+            all.lock().unwrap().clear();
+            // SAFETY: records of the test's.
+            unsafe { s.d.rec.build(&[a, b], &[a_at, b_at], &[again; 2]) };
+            let (said, places) = builds(all);
+            assert_eq!((said.len(), places.len()), (2, 2), "{what}: {said:?}");
+            assert!(!said.iter().any(|said| at_nought(said)), "{what}: {said:?}");
+            let anew = said[0].starts_with("build anew");
+            assert_eq!((places[0][1], places[0][3] & 0x20), if anew { (0, 0) } else { (a_at, 0x20) }, "{what}: from where, and whether it is an update");
+            // (The notes of the second lie behind those of the first.)
+            let [_, notes, of_update] = sizes[usize::from(geometry == without)];
+            let has = places[1][2] - places[0][2];
+            assert!(has >= if anew { notes } else { of_update }, "{what}: {has} bytes of notes, a build takes {notes}, an update {of_update}");
+            got.push(anew);
+        }
+        assert_eq!(got, [true, true, false, true, false], "{what}");
+    }
+}
+
+/// The engine takes the memory it is told of for a record as it stands. What is built of it in the end has to fit, also where the record has nothing in it, or
+/// a geometry with nothing in it beside others.
+#[test]
+fn a_record_with_nothing_in_it_has_room_for_what_is_built() {
+    let (all, list) = super::super::super::noted::tests::told(false, std::time::Duration::ZERO);
+    let Some(mut s) = Scene::with(Some(list)) else { return };
+    let (place, numbers) = (HIGH + 0x100, HIGH + 0x4000);
+    let of = |s: &Scene, counts, stride| s.geometry([57, 6], counts, 0, numbers, place, stride);
+    let (full, none, bare, flat) = (of(&s, [300, 200], 12), of(&s, [0, 0], 12), of(&s, [3, 0], 12), of(&s, [3, 3], 0));
+    let boxes = |count, stride| [1 | 1 << 32, count, place, stride, 0, 0, 0];
+    let records = [
+        ("none", vec![none]),
+        ("none beside a full one", vec![full, none]),
+        ("three of none beside a full one", vec![none, full, none, none]),
+        ("twenty of none", vec![none; 20]),
+        ("without corners", vec![bare]),
+        ("without corners beside a full one", vec![bare, full, flat]),
+        ("twenty without corners", vec![bare; 20]),
+        ("no box", vec![boxes(0, 24)]),
+        ("no box beside a full one", vec![boxes(5, 24), boxes(0, 24), boxes(2, 0)]),
+    ];
+    for (what, geometries) in records {
+        for flags in [4, ALLOW_UPDATE | 4, ALLOW_UPDATE | 8, ALLOW_COMPACTION | 4] {
+            let (record, at) = s.record(flags, &geometries, 0);
+            all.lock().unwrap().clear();
+            // SAFETY: a record of the test's.
+            unsafe { s.d.rec.build(&[record], &[at], &[]) };
+            let said = builds(all).0;
+            assert!(!s.d.r.whys.lock().unwrap().contains_key("a structure that takes more than its memory"), "{what}, flags {flags}");
+            assert_eq!((said.len(), said[0].split(", ").count() - 1), (1, geometries.len()), "{what}, flags {flags}: {said:?}");
+            assert!(!at_nought(&said[0]), "{what}, flags {flags}: {}", said[0]);
+        }
+    }
+}
+
+/// On the card: rays hit nothing of the geometry while it has no corners, and hit it again when it has some; the other one of the structure stays.
+#[test]
+fn rays_hit_corners_that_came_back() {
+    let Some(mut s) = Scene::new() else { return };
+    let (place, other, numbers) = (HIGH + 0x100, HIGH + 0x200, HIGH + 0x400);
+    let words = |c: [[f32; 3]; 3]| c.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>();
+    s.d.write(place, &words(corners(0.0, 5.0)));
+    s.d.write(other, &words(corners(2.0, 6.0)));
+    s.d.write(numbers, &[1 << 16, 2]);
+    let with = s.geometry([57, 6], [3, 3], 0, numbers, place, 12);
+    let good = s.geometry([57, 6], [3, 3], 0, numbers, other, 12);
+    for (what, without) in [("no corners", s.geometry([57, 6], [3, 0], 0, numbers, place, 12)), ("no bytes from one to the next", s.geometry([57, 6], [3, 3], 0, numbers, place, 0))] {
+        let before = s.d.r.rays.counts.anew.load(Relaxed);
+        let (record, at) = s.record(ALLOW_UPDATE | 4, &[with, good], 0);
+        for (again, geometry) in [(0, with), (1, without), (1, without), (1, with), (1, with)] {
+            becomes(record, geometry);
+            // SAFETY: a record of the test's.
+            unsafe { s.d.rec.build(&[record], &[at], &[again]) };
+            s.top(&[(0.0, 1, at)]);
+            // (How many triangles are kept beside it is not asked here.)
+            let hits: Vec<Hit> = s.hits().into_iter().map(|hit| Hit { all: 0, ..hit }).collect();
+            let want = [if geometry == with { hit(10000, 5.0, 0, 0.0) } else { MISS }, hit(10100, 6.0, 0, 2.0), MISS];
+            assert_eq!(hits[..3], want, "{what}");
+        }
+        assert_eq!(s.d.r.rays.counts.anew.load(Relaxed) - before, 2, "{what}: once without, once with them again");
+    }
+}
+
+/// A packed geometry whose triangles are turned and that has no corners is said to be without corners, and nothing else: it is still packed.
+#[test]
+fn a_packed_geometry_without_corners_is_said_to_be_that_alone() {
+    let (all, list) = super::super::super::noted::tests::told(false, std::time::Duration::ZERO);
+    let Some(mut s) = Scene::with(Some(list)) else { return };
+    let bare = s.geometry([53, 16], [6, 0], 0, HIGH + 0x400, HIGH + 0x100, 0x8008);
+    // (Nor is one the record has no triangles of said to be anything.)
+    let empty = s.geometry([53, 16], [0, 0], 0, 0, 0, 0x8008);
+    let (record, at) = s.record(4, &[bare, empty], 0);
+    // SAFETY: a record of the test's.
+    unsafe { s.d.rec.build(&[record], &[at], &[]) };
+    let said = builds(all).0;
+    assert!(said.len() == 1 && !at_nought(&said[0]), "{said:?}");
+    let whys = std::mem::take(&mut *s.d.r.whys.lock().unwrap());
+    assert_eq!(whys.into_iter().collect::<Vec<_>>(), [("a geometry without corners is built of none".to_owned(), 1)]);
+}
+
+/// The programs that write a structure's triangles down beside it get none for a geometry with nothing in it, and nobody writes behind the room there is: how
+/// many are written, and behind how many, is in the thirteenth and fourteenth of the words each gets; how many there are in all in the last.
+#[test]
+fn nothing_is_written_beside_a_structure_for_what_is_not_there() {
+    let (all, list) = super::super::super::noted::tests::told(false, std::time::Duration::ZERO);
+    let Some(mut s) = Scene::with(Some(list)) else { return };
+    let (place, numbers) = (HIGH + 0x100, HIGH + 0x4000);
+    let of = |s: &Scene, formats, counts, stride| s.geometry(formats, counts, 0, numbers, place, stride);
+    let full = of(&s, [57, 6], [9, 3], 12);
+    let nothing = [of(&s, [57, 6], [6, 0], 12), of(&s, [57, 6], [6, 3], 0), of(&s, [0, 6], [0, 6], 0), of(&s, [57, 6], [0, 0], 12), of(&s, [53, 16], [6, 0], 0x8008), of(&s, [57, 6], [0, 3], 12)];
+    for none in nothing {
+        for (order, expected) in [(vec![none, full], vec![[0, 0], [3, 0]]), (vec![full, none, full, none], vec![[3, 0], [0, 3], [3, 3], [0, 6]]), (vec![none, none], vec![[0, 0], [0, 0]])] {
+            let (record, at) = s.record(4, &order, 0);
+            all.lock().unwrap().clear();
+            // SAFETY: a record of the test's.
+            unsafe { s.d.rec.build(&[record], &[at], &[]) };
+            let words: Vec<Vec<u32>> = all.lock().unwrap().iter().filter_map(|said| said.strip_prefix("compute words 0 ")).map(|w| w.split(' ').map_while(|w| u32::from_str_radix(w, 16).ok()).collect()).collect();
+            let beside: Vec<&Vec<u32>> = words.iter().filter(|w| w.len() == 24).collect();
+            assert_eq!(beside.iter().map(|w| [w[12], w[13]]).collect::<Vec<_>>(), expected, "{none:x?}");
+            let there: u32 = expected.iter().map(|e| e[0]).sum();
+            assert!(beside.iter().all(|w| w[23] == there && w[12] + w[13] <= there), "{none:x?}: {beside:?}");
+        }
+    }
+}
+
+/// The line on structures says in how many something empty lies beside something full: one of empty ones alone is none of those.
+#[test]
+fn structures_of_nothing_but_nothing_are_not_counted_beside_full_ones() {
+    let (_all, list) = super::super::super::noted::tests::told(false, std::time::Duration::ZERO);
+    let Some(mut s) = Scene::with(Some(list)) else { return };
+    let (empty, bare) = (s.geometry([57, 6], [0, 0], 0, 0, 0, 12), s.geometry([57, 6], [6, 0], 0, HIGH + 0x400, HIGH + 0x100, 12));
+    let full = s.geometry([0, 6], [0, 3], 0, 0, HIGH + 0x100, 12);
+    let mut says = |geometries: &[[u64; 7]], what: &str| {
+        let (record, at) = s.record(4, geometries, 0);
+        // SAFETY: a record of the test's.
+        unsafe { s.d.rec.build(&[record], &[at], &[]) };
+        let line = s.d.r.rays.line();
+        assert!(line.contains(&format!("; geometries with nothing to build: {what};")), "{what}: {line}");
+    };
+    says(&[empty, bare], "1 by their records, 1 for want of corners, beside full ones in 0 structures");
+    says(&[full], "1 by their records, 1 for want of corners, beside full ones in 0 structures");
+    says(&[full, empty, bare], "2 by their records, 2 for want of corners, beside full ones in 1 structures");
 }

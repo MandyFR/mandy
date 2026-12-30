@@ -103,6 +103,312 @@ pub(super) fn triangles(formats: [u32; 2], counts: [u32; 2], numbers_at: u64, co
     Geometry([1 << 32, 0, both(formats), both(counts), numbers_at, corners_at, stride])
 }
 
+/// What the builder is told of a geometry.
+fn told(desc: &D3D12_RAYTRACING_GEOMETRY_DESC) -> String {
+    // SAFETY: the kind says which of the two it is.
+    let text = unsafe {
+        if desc.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS {
+            let b = desc.Anonymous.AABBs;
+            format!("{} boxes at {:x} each {}", b.AABBCount, b.AABBs.StartAddress, b.AABBs.StrideInBytes)
+        } else {
+            let (t, c) = (desc.Anonymous.Triangles, desc.Anonymous.Triangles.VertexBuffer);
+            let numbers = format!("{} numbers of {} at {:x}", t.IndexCount, t.IndexFormat.0, t.IndexBuffer);
+            format!("{numbers}, {} corners of {} at {:x} each {}, moved by {:x}", t.VertexCount, t.VertexFormat.0, c.StartAddress, c.StrideInBytes, t.Transform3x4)
+        }
+    };
+    format!("{text}, flags {}", desc.Flags.0)
+}
+
+/// The engine's records of geometries that have something and lack what it is made of, and of some that have nothing.
+fn with_nothing_to_build() -> (Vec<(&'static str, Geometry)>, Vec<(&'static str, Geometry)>) {
+    let boxes = |count: u64, stride: u64| Geometry([1 | 1 << 32, count, 0x40, stride, 0, 0, 0]);
+    let lacking = vec![
+        ("no corners", triangles([NUMBERS_16, FLOATS_3], [300, 0], 0x10, 0x20, 12)),
+        ("no bytes from one to the next", triangles([NUMBERS_32, FLOATS_3], [300, 200], 0x10, 0x20, 0)),
+        ("the same, turned", triangles([NUMBERS_16, FLOATS_3], [300, 200], 0x10, 0x20, 0x8000)),
+        ("corners that count themselves", triangles([0, FLOATS_3], [0, 200], 0, 0x20, 0)),
+        ("the engine's formats", triangles([PACKED, SMALL], [300, 0], 0x10, 0x20, 8)),
+        ("the engine's formats, turned", triangles([PACKED, SMALL], [300, 0], 0x10, 0x20, 0x8008)),
+        ("too few numbers for a triangle", triangles([NUMBERS_16, FLOATS_3], [2, 0], 0x10, 0x20, 12)),
+        ("corners that have numbers, and none of those", triangles([NUMBERS_16, FLOATS_3], [0, 200], 0, 0x20, 12)),
+        ("the same, no byte apart", triangles([NUMBERS_32, FLOATS_3], [0, 200], 0, 0x20, 0)),
+    ];
+    let empty = vec![
+        ("no triangles", triangles([NUMBERS_16, FLOATS_3], [0, 0], 0, 0, 12)),
+        ("no corners that count themselves", triangles([0, SMALL], [0, 0], 0, 0x20, 8)),
+        ("too few of them", triangles([0, FLOATS_3], [0, 2], 0, 0x20, 12)),
+        ("no boxes", boxes(0, 0)),
+    ];
+    (lacking, empty)
+}
+
+/// Where there is nothing to build the builder is told of one triangle (or box) that is none, by a number that is no number: at an address of ours, so that it
+/// looks for nothing at address 0, and one, so that it divides by no nought. In our own books it stays empty, and cannot pass for a real single triangle.
+#[test]
+fn a_geometry_with_nothing_to_build_is_told_as_one_triangle_that_is_none() {
+    let (lacking, empty) = with_nothing_to_build();
+    let mut all = Vec::new();
+    for (what, g) in lacking {
+        let none = g.without_corners().unwrap_or_else(|| panic!("{what}: taken for a good one"));
+        assert_eq!((none.bytes()[1], none.turned()), (0, false), "{what}");
+        assert!(none.without_corners().is_none(), "{what}: said once");
+        all.push((what, none));
+    }
+    for (what, g) in empty {
+        assert!(g.without_corners().is_none(), "{what}: it lacks nothing");
+        all.push((what, g));
+    }
+    let real = triangles([0, FLOATS_3], [0, 3], 0, 0x20, 12);
+    let sum = |g: &Geometry| Inputs::new(BOTTOM, ALLOW_UPDATE, 1, 0).sum(&[*g]);
+    for (what, g) in &all {
+        assert_eq!((g.triangles(), g.unpacked()[0]), (0, 0), "{what}: nothing to read");
+        let is = told(&g.for_builder([0x100, 0x200, 0x300], 0x900));
+        let one = "0 numbers of 0 at 0, 3 corners of 6 at 900 each 12, moved by 0, flags 1";
+        assert_eq!(is, if g.of_triangles() { one } else { "1 boxes at 928 each 24, flags 1" }, "{what}");
+        assert_ne!(sum(g), sum(&real), "{what}: an update from the one to the other is none D3D12 allows");
+    }
+    let good = [
+        triangles([NUMBERS_16, FLOATS_3], [300, 200], 0x10, 0x20, 12),
+        triangles([0, FLOATS_3], [0, 200], 0, 0x20, 12),
+        triangles([PACKED, SMALL], [300, 200], 0x10, 0x20, 0x8008),
+        Geometry([1 | 1 << 32, 5, 0x40, 24, 0, 0, 0]),
+        // (Five boxes at one place, which D3D12 allows: "The stride can be 0".)
+        Geometry([1 | 1 << 32, 5, 0x40, 0, 0, 0, 0]),
+    ];
+    assert_eq!(good.map(|g| g.bytes()[1]), [2400, 2400, 1600, 5 * 24, 24]);
+    for g in good.iter().chain([&real]) {
+        assert!(g.without_corners().is_none());
+        assert_eq!(told(&g.for_builder([0x100, 0x200, 0x300], 0x900)), told(&g.for_card([0x100, 0x200, 0x300])), "nothing changes for those");
+    }
+    let boxes = |count: u64| Geometry([1 | 1 << 32, count, 0x40, 24, 0, 0, 0]);
+    assert_ne!(sum(&boxes(5)), sum(&boxes(3)), "an update keeps how many there are");
+}
+
+/// The log's line about one that lacks something says which case it is. One with an address where there is memory may be a real one, which rays now miss.
+#[test]
+fn what_a_geometry_lacks_is_said() {
+    let counted = triangles([NUMBERS_16, FLOATS_3], [300, 0], 0x10, 0x20, 12);
+    let rest = "100 triangles, 300 numbers of format 57 at 0x10, 0 corners of format 6 at 0x20, 12 bytes from one to the next";
+    assert_eq!(counted.lacks(true), format!("no corners are counted, but there is memory at their address: it may be a real one that rays miss now; {rest}"));
+    assert_eq!(counted.lacks(false), format!("no corners are counted, and there is no memory at their address; {rest}"));
+    let begins = |g: Geometry, with: &str| assert!(g.lacks(true).starts_with(with), "{}", g.lacks(true));
+    begins(triangles([NUMBERS_16, FLOATS_3], [300, 200], 0x10, 0x20, 0x8000), "its corners lie no byte apart; 100 triangles");
+    begins(triangles([NUMBERS_16, FLOATS_3], [0, 200], 0, 0x20, 12), "its corners have numbers, and there are none; 0 triangles");
+}
+
+/// Structures some of whose geometries have nothing in them, built and brought up to date.
+fn builds_with_nothing_in_it(gpu: &Gpu) {
+    let device: ID3D12Device5 = gpu.device.cast().unwrap();
+    let input = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 4096, D3D12_RESOURCE_FLAG_NONE);
+    // SAFETY: a plain question.
+    let at = unsafe { input.GetGPUVirtualAddress() };
+    let bytes = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+    gpu.write_buffer(&input, 0, &bytes(&[0.0f32, 0.0, 5.0, 1.0, 0.0, 5.0, 0.0, 1.0, 5.0].map(f32::to_bits)));
+    gpu.write_buffer(&input, 0x40, &bytes(&[1 << 16, 2]));
+    gpu.write_buffer(&input, 0x80, &bytes(&[0.0f32, 0.0, 5.0, 1.0, 1.0, 6.0].map(f32::to_bits)));
+    gpu.write_buffer(&input, 0x100, &bytes(&INACTIVE));
+    let (good, boxed) = (triangles([NUMBERS_16, FLOATS_3], [3, 3], 0x10, 0x20, 12), Geometry([1 | 1 << 32, 1, 0x40, 24, 0, 0, 0]));
+    let (lacking, empty) = with_nothing_to_build();
+    let nothing = lacking.into_iter().map(|(what, g)| (what, g.without_corners().unwrap())).chain(empty);
+    for (what, none) in nothing {
+        let full = if none.of_triangles() { good } else { boxed };
+        for all in [vec![full, none], vec![none, full], vec![full, none, none, full], vec![none], vec![none, none]] {
+            println!("{what}, {} of {}", all.iter().filter(|g| **g == none).count(), all.len());
+            let places = |g: &Geometry| if *g == none { [0; 3] } else if g.of_triangles() { [0, at + 0x40, at] } else { [0, 0, at + 0x80] };
+            let descs: Vec<_> = all.iter().map(|g| g.for_builder(places(g), at + 0x100)).collect();
+            let of = |flags| inputs(BOTTOM, ALLOW_UPDATE | FAST_TRACE | flags, descs.len() as u32, 0, &descs);
+            let [bytes, notes, again] = ask(&device, &of(0));
+            let (structure, scratch) = (structure_buffer(&gpu.device, bytes).unwrap(), own_buffer(&gpu.device, notes.max(again)).unwrap());
+            for flags in [0, PERFORM_UPDATE] {
+                // SAFETY: a list of the test's own, run to its end before anything it names goes.
+                gpu.run(|l| unsafe {
+                    let to = structure.GetGPUVirtualAddress();
+                    let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                        DestAccelerationStructureData: to,
+                        Inputs: of(flags),
+                        SourceAccelerationStructureData: if flags != 0 { to } else { 0 },
+                        ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+                    };
+                    l.BuildRaytracingAccelerationStructure(&desc, None);
+                    barrier(l);
+                });
+            }
+        }
+    }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+/// Windows' own software card divides by how many triangles a geometry has where another beside it has some, and ends the process (0xC0000094, at the first
+/// build). Whether any driver does the like is not known. (In a process of its own, which is the one that ends; then on this PC's card, where tests may use it.)
+#[test]
+fn any_card_builds_a_structure_with_nothing_in_some_of_its_geometries() {
+    const CHILD: &str = "LEONIDA_NATIVE_TEST_NOTHING_IN_IT";
+    if std::env::var_os(CHILD).is_some() {
+        builds_with_nothing_in_it(&Gpu::software());
+        println!("all built");
+        return;
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child.args(["--exact", "render::rays::tests::any_card_builds_a_structure_with_nothing_in_some_of_its_geometries", "--nocapture", "--test-threads=1"]);
+    let ended = child.env(CHILD, "1").output().unwrap();
+    let said = String::from_utf8_lossy(&ended.stdout);
+    assert!(ended.status.success() && said.contains("all built"), "{:#x?}, the last: {:?}", ended.status.code(), said.lines().rev().take(3).collect::<Vec<_>>());
+    if let Some(gpu) = Gpu::get() {
+        builds_with_nothing_in_it(&gpu);
+    }
+}
+
+/// A ray for each of four places along x, two apart: how far away it hit, and what (a hundred numbers of geometries, and their triangles or boxes).
+const LOOKS: &str = "
+    RaytracingAccelerationStructure scene : register(t0);
+    RWByteAddressBuffer o : register(u0);
+    [RootSignature(\"SRV(t0), UAV(u0)\")] [numthreads(4, 1, 1)] void main(uint n : SV_DispatchThreadID) {
+        RayDesc ray;
+        ray.Origin = float3(2 * n + 0.25, 0.25, -10);
+        ray.Direction = float3(0, 0, 1);
+        ray.TMin = 0;
+        ray.TMax = 1000;
+        RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
+        q.TraceRayInline(scene, 0, 0xff, ray);
+        uint2 hit = 0;
+        while (q.Proceed())
+            if (q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) q.CommitProceduralPrimitiveHit(20);
+        if (q.CommittedStatus() != COMMITTED_NOTHING) hit = uint2(asuint(q.CommittedRayT()), 1 + q.CommittedGeometryIndex() * 100 + q.CommittedPrimitiveIndex());
+        o.Store2(8 * n, hit);
+    }";
+
+/// Builds a structure of these geometries on `gpu`, `true`: as an update of what was there, and says after each what four rays hit. `of` gets the address of
+/// a buffer with a triangle over the first ray 15 away (at 0x100), one over the second 16 away (at 0x200), the numbers 0, 1, 2 in 16 bits (at 0x400), and a
+/// box over the third ray (at 0x500). `None`: this card traces no rays, or there is no compiler.
+fn traced(gpu: &Gpu, of: impl Fn(u64) -> Vec<(bool, Vec<D3D12_RAYTRACING_GEOMETRY_DESC>)>) -> Option<Vec<[(f32, u32); 4]>> {
+    if crate::render::card::rays_of(&gpu.device) < D3D12_RAYTRACING_TIER_1_1.0 {
+        println!("skipped: no rays on this card");
+        return None;
+    }
+    let code = crate::render::pipelines::tests::compiled("cs_6_5", LOOKS)?;
+    let device: ID3D12Device5 = gpu.device.cast().unwrap();
+    let floats = |all: &[f32]| all.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
+    let triangle = |x: f32, z: f32| floats(&[x, 0.0, z, x + 1.0, 0.0, z, x, 1.0, z]);
+    let input = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 4096, D3D12_RESOURCE_FLAG_NONE);
+    gpu.write_buffer(&input, 0x100, &triangle(0.0, 5.0));
+    gpu.write_buffer(&input, 0x200, &triangle(2.0, 6.0));
+    gpu.write_buffer(&input, 0x400, &[0, 0, 1, 0, 2, 0, 0, 0]);
+    gpu.write_buffer(&input, 0x500, &floats(&[4.0, 0.0, 5.0, 5.0, 1.0, 6.0]));
+    // What stands for none (at 0x600).
+    gpu.write_buffer(&input, 0x600, &INACTIVE.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
+    let out = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    // SAFETY: plain creations and queries, lists of our own that are run to their end before anything of theirs goes.
+    unsafe {
+        let signature: ID3D12RootSignature = gpu.device.CreateRootSignature(0, &code).unwrap();
+        let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(signature.clone())),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        let program: ID3D12PipelineState = gpu.device.CreateComputePipelineState(&desc).unwrap();
+        std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+        let rounds = of(input.GetGPUVirtualAddress());
+        let flags = ALLOW_UPDATE | FAST_TRACE;
+        let sizes: Vec<_> = rounds.iter().map(|(_, all)| ask(&device, &inputs(BOTTOM, flags, all.len() as u32, 0, all))).collect();
+        let most = |n: usize| sizes.iter().map(|s| s[n]).max().unwrap();
+        let bottom = structure_buffer(&gpu.device, most(0)).unwrap();
+        let of_top = inputs(TOP, FAST_TRACE, 1, ALIGN, &[]);
+        let [bytes, notes, _] = ask(&device, &of_top);
+        let top = structure_buffer(&gpu.device, bytes).unwrap();
+        let notes = own_buffer(&gpu.device, most(1).max(most(2)).max(notes)).unwrap();
+        let at = bottom.GetGPUVirtualAddress();
+        let words: Vec<u8> = [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0].map(f32::to_bits).into_iter().chain([0xff << 24, 0, at as u32, (at >> 32) as u32]).flat_map(u32::to_le_bytes).collect();
+        gpu.write_buffer(&input, 0x800, &words);
+        let mut hits = Vec::new();
+        for (again, all) in &rounds {
+            gpu.run(|list| {
+                let build = |to: u64, inputs, from: u64| {
+                    let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                        DestAccelerationStructureData: to,
+                        Inputs: inputs,
+                        SourceAccelerationStructureData: from,
+                        ScratchAccelerationStructureData: notes.GetGPUVirtualAddress(),
+                    };
+                    list.BuildRaytracingAccelerationStructure(&desc, None);
+                    barrier(list);
+                };
+                build(at, inputs(BOTTOM, flags | if *again { PERFORM_UPDATE } else { 0 }, all.len() as u32, 0, all), if *again { at } else { 0 });
+                build(top.GetGPUVirtualAddress(), inputs(TOP, FAST_TRACE, 1, input.GetGPUVirtualAddress() + 0x800, &[]), 0);
+                list.SetComputeRootSignature(&signature);
+                list.SetPipelineState(&program);
+                list.SetComputeRootShaderResourceView(0, top.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+                list.Dispatch(1, 1, 1);
+                barrier(list);
+            });
+            let words: Vec<u32> = gpu.read_buffer(&out, 0, 32).chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            hits.push(std::array::from_fn(|n| (f32::from_bits(words[2 * n]), words[2 * n + 1])));
+        }
+        Some(hits)
+    }
+}
+
+/// One primitive that is inactive, as D3D12 calls it (its first coordinate is no number), stands for none: beside a full one, in front of it, behind it and
+/// alone, in a first build and in an update. The full one is hit and keeps its own number, the other never is. (A count of 0 beside a full one ends the
+/// process on Windows' software card, 10.0.26100.10248: a division by zero.)
+fn inactive_ones_stand_for_none(gpu: &Gpu) {
+    let triangle = |at: u64| triangles([0, FLOATS_3], [0, 3], 0, 0x20, 12).for_builder([0, 0, at], 0);
+    let a_box = |at: u64| Geometry([1 | 1 << 32, 1, 0x40, 24, 0, 0, 0]).for_builder([0, 0, at], 0);
+    let no_triangle = |at: u64| triangles([NUMBERS_16, FLOATS_3], [0, 0], 0, 0, 12).for_builder([0; 3], at + 0x600);
+    let no_box = |at: u64| Geometry([1 | 1 << 32, 0, 0x40, 24, 0, 0, 0]).for_builder([0; 3], at + 0x600);
+    let miss = (0.0, 0);
+    let twice = |all: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>| vec![(false, all.clone()), (true, all)];
+    let Some(hits) = traced(gpu, |at| twice(vec![no_triangle(at), triangle(at + 0x100), no_triangle(at), triangle(at + 0x200), no_triangle(at)])) else { return };
+    assert_eq!(hits, [[(15.0, 101), (16.0, 301), miss, miss]; 2]);
+    assert_eq!(traced(gpu, |at| twice(vec![no_triangle(at)])).unwrap(), [[miss; 4]; 2], "alone");
+    assert_eq!(traced(gpu, |at| twice(vec![no_box(at), a_box(at + 0x500), no_box(at)])).unwrap(), [[miss, miss, (20.0, 101), miss]; 2], "boxes");
+    assert_eq!(traced(gpu, |at| twice(vec![no_box(at)])).unwrap(), [[miss; 4]; 2], "a box alone");
+    // Three boxes at one place, with no byte from one to the next: D3D12 allows that. (Which of the three is hit is not said.)
+    let same = |at: u64| Geometry([1 | 1 << 32, 3, 0x40, 0, 0, 0, 0]).for_builder([0, 0, at + 0x500], 0);
+    let hits = traced(gpu, |at| twice(vec![no_box(at), same(at)])).unwrap();
+    assert!(hits.iter().all(|h| (h[0], h[1], h[2].0, h[3]) == (miss, miss, 20.0, miss) && (101..104).contains(&h[2].1)), "{hits:?}");
+    // Its corners go and come back: built anew each time.
+    let hits = traced(gpu, |at| [true, false, true].map(|some| (false, vec![triangle(at + 0x200), if some { triangle(at + 0x100) } else { no_triangle(at) }])).into()).unwrap();
+    assert_eq!(hits, [[(15.0, 101), (16.0, 1), miss, miss], [miss, (16.0, 1), miss, miss], [(15.0, 101), (16.0, 1), miss, miss]]);
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+#[test]
+fn inactive_ones_stand_for_none_on_the_software_card() {
+    inactive_ones_stand_for_none(&Gpu::software());
+}
+
+#[test]
+fn inactive_ones_stand_for_none_on_the_card() {
+    let Some(gpu) = Gpu::get() else { return };
+    inactive_ones_stand_for_none(&gpu);
+}
+
+/// The engine takes as much memory as it is told when it asks. What is built has a triangle of ours in place of each geometry with nothing in it; and where the
+/// record says more than there is, it may be there the next time.
+#[test]
+fn the_engine_is_told_of_enough_for_what_is_built_in_place_of_nothing() {
+    let Some((_gpu, r)) = rays() else { return };
+    let (lacking, empty) = with_nothing_to_build();
+    let good = triangles([NUMBERS_16, FLOATS_3], [300, 200], 0x10, 0x20, 12);
+    for (what, g) in lacking.into_iter().chain(empty).filter(|(_, g)| g.of_triangles()) {
+        for all in [vec![g; 200], vec![good, g, g]] {
+            let of = Inputs::new(BOTTOM, ALLOW_UPDATE, all.len() as u32, all.as_ptr() as u64);
+            // SAFETY: a description and geometries of the test's.
+            let told = unsafe { r.sizes_of(std::ptr::from_ref(&of) as usize) };
+            let numbers = |g: &Geometry| if g.counts().0 != 0 { ALIGN } else { 0 };
+            let built: Vec<_> = all.iter().map(|g| g.without_corners().unwrap_or(*g)).map(|g| g.for_builder([0, numbers(&g), ALIGN], ALIGN)).collect();
+            let said: Vec<_> = all.iter().map(|g| g.for_card([0, numbers(g), ALIGN])).collect();
+            for (way, descs) in [("what is built", built), ("what the record says", said)] {
+                let needs = ask(&r.device, &inputs(BOTTOM, ALLOW_UPDATE, descs.len() as u32, 0, &descs));
+                assert!(told.iter().zip(needs).all(|(told, needs)| *told >= needs), "{what}, {} of them: {told:?} for {way}, which takes {needs:?}", all.len());
+            }
+        }
+    }
+}
+
 #[test]
 fn what_is_kept_beside_a_structure_follows_it() {
     let Some((_gpu, r)) = rays() else { return };
@@ -412,4 +718,16 @@ fn buffers_of_builds_are_freed_beside_the_frame() {
     drop(drops);
     let there = freed.try_iter().inspect(|by| assert_ne!(*by, me)).count();
     assert_eq!(here + there, DROPS_WAITING + 3);
+}
+
+/// What the builder is told of where there is nothing to build is the structures' own memory, and has in it what it should, for as long as they are there.
+#[test]
+fn what_stands_for_nothing_is_there_while_the_structures_are() {
+    let Some((gpu, r)) = rays() else { return };
+    let words = |r: &Rays| gpu.read_buffer(&r.inactive.resource, 0, 64).chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>();
+    // SAFETY: a plain question.
+    assert_eq!(r.inactive.va, unsafe { r.inactive.resource.GetGPUVirtualAddress() });
+    assert_eq!(words(&r), INACTIVE);
+    (0..=2 * super::super::field::FRAMES).for_each(|_| r.frame());
+    assert_eq!(words(&r), INACTIVE);
 }

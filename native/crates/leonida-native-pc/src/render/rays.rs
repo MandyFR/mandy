@@ -51,6 +51,16 @@ const PERFORM_UPDATE: u32 = 0x20;
 /// The flags a PC has. (The engine's others are the console's own.)
 const KNOWN: u32 = 0x3f;
 
+/// Three corners, and behind them ([`INACTIVE_BOX`]) a box, that are none: D3D12 calls a triangle inactive when the x of a corner is no number, and a box when
+/// its least x is. It is legal, nothing hits it, and it counts like any other. (DirectX-Specs, Raytracing, "Inactive primitives and instances". That text lets
+/// the other coordinates be no numbers as well then. Leave them 0: with no number in all three, Windows' software card lost real triangles beside such a one
+/// in 381 of 1080 arrangements; with x alone in none of them.)
+const INACTIVE: [u32; 16] = {
+    const NO: u32 = 0x7fc0_0000;
+    [NO, 0, 0, NO, 0, 0, NO, 0, 0, 0, NO, 0, 0, 0, 0, 0]
+};
+const INACTIVE_BOX: u64 = 40;
+
 /// Formats the console has and a PC does not: numbers of corners packed in blocks (a PC's "16 bits of any kind"), positions in 8 bytes (a
 /// PC's two floats).
 const PACKED: u32 = 53;
@@ -58,6 +68,8 @@ const SMALL: u32 = 16;
 const NUMBERS_16: u32 = 57;
 const NUMBERS_32: u32 = 42;
 const FLOATS_3: u32 = 6;
+/// The bytes of a box: its least corner and its greatest.
+const BOX: u64 = 24;
 /// The bytes in front of positions in 8 bytes that say how to read them.
 pub(super) const SMALL_HEAD: u64 = 32;
 /// Words before a packed buffer's blocks, and the least it has behind them.
@@ -141,8 +153,10 @@ impl Inputs {
         // (Instances come and go: a structure of them is always built.)
         sum.write_u32(if self.kind == TOP { 0 } else { self.count });
         for g in geometries {
-            let [kind, transform, formats, counts, ..] = g.0;
-            [kind, u64::from(transform != 0), formats, counts].iter().for_each(|&w| sum.write_u64(w));
+            let [kind, second, formats, counts, ..] = g.0;
+            // (Whether triangles are moved; of boxes how many there are.)
+            let second = if g.of_triangles() { u64::from(second != 0) } else { second };
+            [kind, second, formats, counts].iter().for_each(|&w| sum.write_u64(w));
         }
         sum.finish()
     }
@@ -217,8 +231,63 @@ impl Geometry {
             NUMBERS_32 => 4 * u64::from(numbers),
             _ => 2 * u64::from(numbers),
         };
-        let all = if self.of_triangles() { u64::from(corners) } else { self.0[1] };
-        [of_numbers, all * self.stride()]
+        // (Boxes may all lie at one place, with no byte from one to the next: D3D12's text says so.)
+        let of_corners = if self.of_triangles() { u64::from(corners) * self.stride() } else { self.0[1].saturating_sub(1) * self.stride() + if self.0[1] != 0 { BOX } else { 0 } };
+        [of_numbers, of_corners]
+    }
+
+    /// There is nothing to build of it: no whole triangle, or no box.
+    pub(super) fn is_none(&self) -> bool {
+        if self.of_triangles() { self.triangles() == 0 } else { self.0[1] == 0 }
+    }
+
+    /// The same without its triangles, where there are some and none of their corners has a byte (none of them, or none from one to the next), or where its
+    /// corners have numbers and there are none. `None`: it is as it should be. (The recorder looks up no address for what has no bytes. With a nought in the
+    /// corners' place the builder looks for them from address 0 on; with one in the numbers' it takes the corners as they come.)
+    pub(super) fn without_corners(&self) -> Option<Geometry> {
+        if !self.of_triangles() {
+            return None;
+        }
+        let (numbers, corners) = self.counts();
+        let unnumbered = self.formats().0 != 0 && numbers == 0;
+        if (numbers, corners) == (0, 0) || self.bytes()[1] != 0 && !unnumbered {
+            return None;
+        }
+        let mut none = *self;
+        // (Neither numbers nor a format of theirs, nor a triangle that would be turned; the corners' format stays.)
+        none.0[2] &= !0xffff_ffff;
+        none.0[3] = 0;
+        none.0[6] &= 0x7fff;
+        Some(none)
+    }
+
+    /// What it lacks, for the log. `there`: the title has memory where its corners are said to be.
+    pub(super) fn lacks(&self, there: bool) -> String {
+        let ((numbers, corners), (of_numbers, of_corners)) = (self.counts(), self.formats());
+        let what = match () {
+            () if corners == 0 && there => "no corners are counted, but there is memory at their address: it may be a real one that rays miss now",
+            () if corners == 0 => "no corners are counted, and there is no memory at their address",
+            () if of_numbers != 0 && numbers == 0 => "its corners have numbers, and there are none",
+            () => "its corners lie no byte apart",
+        };
+        let (triangles, numbers_at, corners_at, stride) = (self.triangles(), self.numbers_at(), self.corners_at(), self.stride());
+        format!("{what}; {triangles} triangles, {numbers} numbers of format {of_numbers} at {numbers_at:#x}, {corners} corners of format {of_corners} at {corners_at:#x}, {stride} bytes from one to the next")
+    }
+
+    /// For the builder: as [`Self::for_card`], but where there is nothing to build one triangle or box that is inactive, at `inactive` ([`INACTIVE`]).
+    /// (D3D12's text says nothing of a geometry with none, and one builder at least divides by how many there are. Its place among the others stays. In our
+    /// own books it is empty: as one real triangle it could be brought up to date into one, which that text forbids.)
+    pub(super) fn for_builder(&self, places: [u64; 3], inactive: u64) -> D3D12_RAYTRACING_GEOMETRY_DESC {
+        if !self.is_none() {
+            return self.for_card(places);
+        }
+        let mut one = *self;
+        if self.of_triangles() {
+            (one.0[2], one.0[3], one.0[6]) = (u64::from(FLOATS_3) << 32, 3 << 32, 12);
+        } else {
+            (one.0[1], one.0[3]) = (1, BOX);
+        }
+        one.for_card([0, 0, if self.of_triangles() { inactive } else { inactive + INACTIVE_BOX }])
     }
 
     /// For the card: `places` are where it is moved to, its corners' numbers and its corners (or boxes), the way the card takes them.
@@ -329,6 +398,11 @@ pub(crate) struct Counts {
     /// The most bytes the engine counted in a frame for its own structures, and how many it allows.
     counted: AtomicU64,
     allowed: AtomicU64,
+    /// Geometries with nothing to build, each time one is built or brought up to date: by the engine's record, and because they lack their corners.
+    pub(super) empty: AtomicU64,
+    pub(super) bare: AtomicU64,
+    /// Structures with such a one beside others that have something, each time one is built or brought up to date.
+    pub(super) beside_full: AtomicU64,
     /// Programs that were given one that has memory, but was never built: they get the one with nothing in it.
     pub(super) early: AtomicU64,
     /// Rays traced where the program's table names no structure at all ([`Rays::nameless`]).
@@ -393,6 +467,8 @@ pub(crate) struct Rays {
     pub(super) nothing: u64,
     /// Its memory, where it has some of its own ([`empty_apart`]).
     _nothing: Option<ID3D12Resource>,
+    /// What the builder is told of where there is nothing to build ([`INACTIVE`]).
+    pub(super) inactive: Mapped,
     /// The bytes a structure without geometry takes.
     pub(super) least: u64,
     /// The card can build structures at all.
@@ -524,6 +600,9 @@ impl Rays {
         let places = Mapped::new(device, SPAN / ALIGN * 4)?;
         // SAFETY: the whole mapping, which is ours.
         unsafe { std::ptr::write_bytes(places.cpu as *mut u8, 0xff, places.bytes as usize) };
+        let inactive = Mapped::new(device, size_of_val(&INACTIVE) as u64)?;
+        // SAFETY: the whole mapping, which is ours.
+        unsafe { std::ptr::copy_nonoverlapping(INACTIVE.as_ptr(), inactive.cpu as *mut u32, INACTIVE.len()) };
         let least = if builds { ask(&own, &inputs(BOTTOM, FAST_TRACE, 0, 0, &[]))[0] } else { NOBODY };
         // (Without builds an address with memory behind it, which no program looks at.)
         let (nothing, apart_from_all) = if builds { empty(device, &own, &queue, &structures, mapper, empty_apart(), far::far(radeon))? } else { (structures.va + structures.take(NOBODY)?, None) };
@@ -533,6 +612,7 @@ impl Rays {
             device: own,
             nothing,
             _nothing: apart_from_all,
+            inactive,
             least,
             on: tier >= D3D12_RAYTRACING_TIER_1_1.0 && super::light::rays(),
             builds,
@@ -617,12 +697,13 @@ impl Rays {
         }
         // (The builder looks whether an address is there, not where it is.)
         let there = |address: u64| if address != 0 { ALIGN } else { 0 };
-        let all: Vec<_> = geometries.iter().map(|g| g.for_card([there(g.transform()), if g.counts().0 != 0 { ALIGN } else { 0 }, ALIGN])).collect();
+        let all: Vec<_> = geometries.iter().map(|g| g.for_builder([there(g.transform()), if g.counts().0 != 0 { ALIGN } else { 0 }, ALIGN], ALIGN)).collect();
         ask(&self.device, &inputs(of.kind, of.wanted(), if of.kind == TOP { of.count } else { all.len() as u32 }, ALIGN, &all))
     }
 
-    /// The same for a description of the engine's. Where none are built those of geometry take nothing: that is the engine's own word for none, and it
-    /// takes no memory and builds nothing then.
+    /// The same for a description of the engine's, which takes that much memory and no more. Where none are built those of geometry take nothing: that is the
+    /// engine's own word for none, and it takes no memory and builds nothing then. (Of a geometry that lacks its corners: what it takes with them, or what is
+    /// built in its place, whichever is more. The corners may be there the next time.)
     ///
     /// # Safety
     /// It and its geometries are alive for the call.
@@ -633,7 +714,19 @@ impl Rays {
             if !self.on && of.kind != TOP {
                 return [0; 3];
             }
-            self.sizes(&of, &of.geometries())
+            let mut all = of.geometries();
+            let as_said = self.sizes(&of, &all);
+            let mut lacks = false;
+            for g in &mut all {
+                if let Some(none) = g.without_corners() {
+                    (*g, lacks) = (none, true);
+                }
+            }
+            if !lacks {
+                return as_said;
+            }
+            let as_built = self.sizes(&of, &all);
+            std::array::from_fn(|i| as_said[i].max(as_built[i]))
         }
     }
 
@@ -940,7 +1033,7 @@ impl Rays {
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
-             {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built, {} times none was named; at most in a frame since the last line: \
+             {} sizes asked, {} taken, {} given back, {} without memory; geometries with nothing to build: {} by their records, {} for want of corners, beside full ones in {} structures; {} times one was named before it was built, {} times none was named; at most in a frame since the last line: \
              {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted; \
              the builds work in {} buffers of {} MiB{}",
             n(&c.built),
@@ -962,6 +1055,9 @@ impl Rays {
             n(&c.taken),
             n(&c.given_back),
             n(&c.refused),
+            n(&c.empty),
+            n(&c.bare),
+            n(&c.beside_full),
             n(&c.early),
             n(&c.nameless),
             c.materials.swap(0, Relaxed),

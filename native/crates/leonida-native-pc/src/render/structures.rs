@@ -329,8 +329,31 @@ impl Recorder {
         let (room, before) = all.at(job.to).ok_or("a structure without memory of ours")?;
         let top = job.of.kind == TOP;
         // SAFETY: the caller's: geometry the engine has described.
-        let geometries = unsafe { job.of.geometries() };
+        let mut geometries = unsafe { job.of.geometries() };
+        let (mut bare, mut empty) = (Vec::new(), 0);
+        for (i, g) in geometries.iter_mut().enumerate() {
+            if let Some(none) = g.without_corners() {
+                bare.push((i, std::mem::replace(g, none)));
+            } else if g.is_none() {
+                empty += 1;
+            }
+        }
         let sum = job.of.sum(&geometries);
+        for (i, g) in &bare {
+            // (What is built the same every frame is said once: it would use up the lines of all others.)
+            if before.is_some_and(|b| b.sum == sum) {
+                r.why("a geometry without corners, as it was built before");
+                continue;
+            }
+            r.why_of("a geometry without corners is built of none", || {
+                format!("{i} of {} for {:#x}: {}", job.of.count, job.to, g.lacks(r.is_there(g.corners_at())))
+            });
+        }
+        if empty + bare.len() != 0 {
+            all.counts.bare.fetch_add(bare.len() as u64, Relaxed);
+            all.counts.empty.fetch_add(empty as u64, Relaxed);
+            all.counts.beside_full.fetch_add(u64::from(empty + bare.len() < geometries.len()), Relaxed);
+        }
         let again = job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0 && all.may_be_updated(top, b.flags, job.of.wanted()));
         // (Asked now: what the engine was told once may have been for fewer instances.)
         let sizes = all.sizes(&job.of, &geometries);
@@ -384,7 +407,7 @@ impl Recorder {
                 let words = vec![g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
                 batch.unpacking.push(Run { step: Step::Triangles, words, from: [from; 2], to, beside: 0, groups: g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD) });
                 numbers_at = to;
-            } else if g.turned() {
+            } else if g.turned() && !g.packed() {
                 r.why("a geometry whose triangles are turned and not packed");
             }
             if corners != 0 {
@@ -409,7 +432,7 @@ impl Recorder {
                 unsafe { to.cast::<[f32; 12]>().write_unaligned(rows) };
                 r.views.tables.va + at
             };
-            build.geometries.push(g.for_card([moved, numbers_at, corners_at]));
+            build.geometries.push(g.for_builder([moved, numbers_at, corners_at], all.inactive.va));
             if place != NOWHERE {
                 let ((from, at), (others, numbers_from)) = (split(corners_at), split(numbers_at));
                 let here = if g.counts().1 == 0 { 0 } else { g.triangles() };
@@ -626,6 +649,15 @@ impl Recorder {
         }
         self.tracker.memory();
         self.worked = true;
+    }
+}
+
+impl Renderer {
+    /// Whether the title has memory for a corner at an address: what the card sees, or what the processor alone does yet (memory that was not shown to the card,
+    /// or streamed memory whose buffer is gone).
+    pub(super) fn is_there(&self, address: u64) -> bool {
+        let at = self.space.title_address(address);
+        at != 0 && (self.space.backed(at, 12) || super::super::files::copied(at, &mut [0; 12]))
     }
 }
 
