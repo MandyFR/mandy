@@ -365,6 +365,11 @@ const LIGHTS: [u64; 6] = [
     0x0e64_f14f_ae06_0d04, 0x96cc_b14e_f981_fd85, 0x559d_9f01_84e1_5fe3, 0xb0f7_1128_0e29_8008, 0xf0c9_1b4d_2578_f5bf, 0x34fb_51b8_a031_2e82,
 ];
 
+/// The programs with a place in the heap that they keep within 16 bits themselves and all lanes have together: painted weapons among them. On AMD's cards
+/// alone they cut it to those again behind the first lane's read, since number 6 (`views_of_the_first_lane` of the converter; these are all that a count
+/// over the packs of the three kinds of such cards found). On all others they are made anew and come out as they were.
+const SHORT_PLACES: [u64; 3] = [0x0125_0e3b_d6a6_fb99, 0x0c99_5954_a349_7528, 0x1ab9_a55b_284f_f72c];
+
 /// The programs the converter makes otherwise with each number of the pack, the oldest first (`PACK_IS` of `apps/game/src/play.rs`, where each number says
 /// why). A pack of an earlier number has all others as they are now, and the next one takes them from it ([`Before`]): so a number may stand here only if
 /// a whole pack was held against the one before it, and nothing else had changed. `|_| true` for one that changes them all, or where nobody looked.
@@ -372,7 +377,7 @@ const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     (4, |h| emit::fences_its_group(h) || emit::halves_meet(h) || emit::draws_cables(h) || WAITS.contains(&h) || SKIN.contains(&h)),
     (5, |h| emit::has_thirds(h) || emit::halves_meet(h) || h == PANES || WHOLE_WAVES.contains(&h) || WIDE.contains(&h)),
     // (On NVIDIA's cards the mesh programs, too: told from the program, [`meshes`].)
-    (6, |h| h == RAIN || LIGHTS.contains(&h)),
+    (6, |h| h == RAIN || LIGHTS.contains(&h) || SHORT_PLACES.contains(&h)),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
@@ -1407,6 +1412,7 @@ mod tests {
         assert!(anew(FENCED, 3) && !anew(FENCED, 4) && !anew(1, 3));
         assert!(WAITS.into_iter().chain(SKIN).all(|h| anew(h, 3) && !anew(h, 4)));
         assert!(WIDE.into_iter().all(|h| anew(h, 4) && !anew(h, 5)));
+        assert!(SHORT_PLACES.into_iter().all(|h| anew(h, 5) && !anew(h, 6)));
         assert!(LIGHTS.into_iter().all(|h| anew(h, 5) && !anew(h, 6) && ours::has_for(h, true, true)));
     }
 
