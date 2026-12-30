@@ -361,7 +361,7 @@ const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     (4, |h| emit::fences_its_group(h) || emit::halves_meet(h) || emit::draws_cables(h) || WAITS.contains(&h) || SKIN.contains(&h)),
     (5, |h| emit::has_thirds(h) || emit::halves_meet(h) || h == PANES || WHOLE_WAVES.contains(&h) || WIDE.contains(&h)),
     // (On NVIDIA's cards the mesh programs, too: told from the program, [`meshes`].)
-    (6, |_| false),
+    (6, |h| h == RAIN),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
@@ -376,11 +376,16 @@ fn anew(hash: u64, since: u32) -> bool {
 
 /// Programs of the lit fog that the pack `amd-64-later` has without the fast floats (`emit::fog_exact`), which suppose that no number is infinite or
 /// none: the one of its tiles of class 4, which is the translation on these cards alone (`ours::TRANSLATED_LATER`). Ours has no such flag there, so
-/// neither has the translation that takes its place.
+/// neither has the translation that takes its place. And [`RAIN`].
 ///
 /// On an RX 9070 XT the fog in the rain has blue points, one place in each group of 8 x 4, where the distance jumps. That the fast floats make them
-/// is not shown: no card here has the points.
-const FOG: [u64; 1] = [0x7c14_19b5_888b_6d38];
+/// is not shown: no card here has the points. Not in it, and never to be: `c7feccae4e01e454`, the last of the same 32 (class 0). With exact floats RX 9000
+/// cards are said to have stopped in it.
+const FOG: [u64; 2] = [0x7c14_19b5_888b_6d38, RAIN];
+
+/// The fog's tiles of class 7: with boxes of fog, layers of cloud and their sheet. It is said that rain alone asks for it, and that on RX 9000 cards it made
+/// the first four points of its tiles hundreds of times too blue until it had exact floats. (Origin: NOTICE.md. Not seen here.)
+const RAIN: u64 = 0x90f6_6a7c_e8cd_6085;
 
 /// Whether program `hash` is translated without the fast floats on a card whose fog is (`fog`: [`emit::fog_exact`]).
 fn is_exact(hash: u64, fog: bool) -> bool {
@@ -1433,18 +1438,23 @@ mod tests {
         assert_eq!([(true, false), (false, true), (false, false)].map(|(mesh, behind)| unknown_rows(mesh, behind)), [true, true, false]);
     }
 
-    /// The program of the fog that is the translation on these cards alone has exact floats there, and no other program has.
+    /// Two programs of the fog have exact floats on these cards alone, the one that is the translation there alone and the rain's, and no other program has.
     #[test]
-    fn that_fog_alone_has_exact_floats() {
-        assert_eq!(FOG, ours::TRANSLATED_LATER);
-        assert!(is_exact(FOG[0], true) && !is_exact(FOG[0], false), "on another card");
-        // (Another class of the same pass, one of the lamps', and two that have nothing to do with the fog.)
+    fn those_two_of_the_fog_alone_have_exact_floats() {
+        const RAIN: u64 = 0x90f6_6a7c_e8cd_6085;
+        for hash in [ours::TRANSLATED_LATER[0], RAIN] {
+            assert!(is_exact(hash, true) && !is_exact(hash, false), "{hash:016x}, on these cards and on another");
+            // What it asks for reaches the translation, and nothing behind it.
+            assert!(!by_program_on(hash, true, emit::fast_fp) && by_program_on(FENCED, true, emit::fast_fp) && by_program_on(hash, false, emit::fast_fp));
+        }
+        assert_eq!(FOG.len(), 2);
+        // (The last of the same pass, in which cards of this kind are said to have stopped with exact floats; one of the lamps', and two that have nothing
+        // to do with the fog.)
         for hash in [0xc7fe_ccae_4e01_e454, REFUSED[0], FENCED, TURNS] {
             assert!(!is_exact(hash, true), "{hash:016x}");
         }
-        // What it asks for reaches the translation, and nothing behind it.
-        let fast = |hash| by_program_on(hash, true, emit::fast_fp);
-        assert!(!fast(FOG[0]) && fast(FENCED) && by_program_on(FOG[0], false, emit::fast_fp));
+        // The packs of the version before have the rain's as it was.
+        assert!(anew(RAIN, 5) && is_known(5));
     }
 
     /// Only a Radeon takes the forms without the `fast` flag, and they are the same programs to all that is around them.

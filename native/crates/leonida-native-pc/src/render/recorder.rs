@@ -1248,6 +1248,15 @@ impl Recorder {
         true
     }
 
+    /// Records something of our own right behind a dispatch, in its list: the textures of its program are still as their views need them, and so are the views
+    /// ([`Self::texture_said`]). `f` waits for what was written before it, and has what comes next wait for it. Without a list more, and without a way to
+    /// another layout and back, as [`Self::aside`] has them. `kind`: one of [`clock`]'s.
+    pub(super) fn behind(&mut self, kind: u64, name: &str, f: impl FnOnce(&ID3D12GraphicsCommandList7)) {
+        self.mark(kind, || name.into());
+        f(&self.list());
+        self.forget_state(1);
+    }
+
     /// The number of the list begun last ([`Open::name`]).
     pub(crate) fn last(&self) -> u64 {
         self.number

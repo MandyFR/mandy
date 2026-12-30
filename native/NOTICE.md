@@ -82,6 +82,11 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
   the port for Linux. The filters, their numbers and the places in the title's programs are PengVIn's; Darner wrote them for Direct3D 12, behind
   the title's own steps instead of in the place of one.
 - **Lone dots in the fog of RX 9000 cards** (native `leonida-native-pc`: `render/smooth/fog.rs`, `shaders/fog_even.hlsl`): Darner (`9a2cf434`, GPL-3.0-or-later).
+- **The same dots taken out of the fog where it is traced** (native `leonida-native-pc`: `render/smooth/dots.rs`, `shaders/fog_dots.hlsl`): Suspect (`25ca103d`,
+  `native/features.patch`, patch 150, DKSuspect, GPL-3.0). The place, the rule and its number are Suspect's, after Darner's find (trustno1-coder) and the two
+  runs of the filter by sher1y. Written here: that it stays in the engine's list, that no light is taken from a point that has none, and the tests.
+- **The rain's program of the fog with exact floats on RX 9000 cards** (`leonida-native-pack`, `src/lib.rs`, `RAIN`): found by ka1qux, clancy-larp (`de2f622`,
+  GPL-3.0-or-later), by way of Suspect. That the last program of the same pass must not have them: vodka-rdna (`c9d5ed1`), by the same way. No code taken.
 - **The map's cursor on wide pictures** (native `leonida-native-pc`: `engine/map_cursor.rs`): follows LazyRedCat's patch for Darner, which is
   adapted from the map fix of outcome's VI-Ultrawide (MIT License, Copyright (c) 2026 PicaroDL):
   Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files

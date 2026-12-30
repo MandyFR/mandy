@@ -214,6 +214,8 @@ const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
     ("warp_edges", "warp_edges", "cs_6_0", "main", &[]),
     ("warp_field", "warp_field", "cs_6_0", "main", &[]),
     ("earlier_depth", "earlier_depth", "cs_6_0", "main", &[]),
+    // (Exact: it asks for light that is no number.)
+    ("fog_dots", "fog_dots", "cs_6_0", "main", &["-Gis"]),
     ("fog_even", "fog_even", "cs_6_0", "main", &[]),
     ("water_gather", "water_gather", "cs_6_0", "main", &[]),
     ("0e90505eff274aa4", "programs/0e90505eff274aa4.compute", "cs_6_6", "main", OF_THE_GAME),

@@ -75,6 +75,12 @@ impl Radeon {
 static RADEON: OnceLock<Option<Radeon>> = OnceLock::new();
 static RX_9000: OnceLock<bool> = OnceLock::new();
 
+#[cfg(test)]
+thread_local! {
+    /// In place of the renderer's card, for [`is_rx_9000`].
+    pub(super) static TEST_RX_9000: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Navi 48 and Navi 44, by a card's maker and number.
 fn of_rx_9000(vendor: u32, device: u32) -> bool {
     vendor == 0x1002 && matches!(device, 0x7550..=0x755f | 0x7590..=0x759f)
@@ -82,6 +88,10 @@ fn of_rx_9000(vendor: u32, device: u32) -> bool {
 
 /// Whether the renderer's card is a Radeon RX 9000 with AMD's own driver: not under Wine. (No until there is one.)
 pub(super) fn is_rx_9000() -> bool {
+    #[cfg(test)]
+    if let Some(is) = TEST_RX_9000.get() {
+        return is;
+    }
     RX_9000.get().copied().unwrap_or(false)
 }
 

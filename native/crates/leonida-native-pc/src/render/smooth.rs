@@ -3,7 +3,7 @@
 //!
 //! The engine's own step runs as ever and ours goes over what it wrote. Where something is not as it has to be, its picture stays, and the log
 //! says once why. Both are off until the player asks (F1, `crate::rows`), and count from the next frame on. But lone dots in the fog go on the
-//! cards that make them, asked or not ([`fog::lone`]).
+//! cards that make them, asked or not ([`fog::lone`]), and before that out of what the engine has just traced ([`dots`]).
 //!
 //! One goes before a step of the engine's, and is on: double glass mirrors one picture ([`panes`]).
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
@@ -14,6 +14,7 @@ use super::recorder::Recorder;
 use super::rr;
 use super::textures::Tex;
 
+pub(super) mod dots;
 mod fog;
 mod panes;
 mod water;
@@ -77,18 +78,24 @@ impl Recorder {
     /// Behind a dispatch: was it one of those steps, ours follows it.
     ///
     /// # Safety
-    /// As [`Recorder::dispatch`], right behind it, with nothing more to come into its list: that ends here.
+    /// As [`Recorder::dispatch`], right behind it, with nothing more to come into its list: that may end here.
     pub(super) unsafe fn smooth(&mut self, pipe: Pipe) {
-        static SAID: [AtomicU8; 2] = [AtomicU8::new(0), AtomicU8::new(0)];
+        static SAID: [AtomicU8; 3] = [const { AtomicU8::new(0) }; 3];
         let [fog, water] = [&FOG, &WATER].map(|on| on.load(Relaxed));
         let does = fog::Does { even: fog, lone: fog::lone() };
-        if !(fog || water || does.lone) {
+        let dots = dots::on();
+        if !(fog || water || does.lone || dots) {
             return;
         }
         let Some(hash) = self.hashes()[0] else { return };
+        if dots {
+            dots::watch(hash);
+        }
         // SAFETY: the caller's.
         unsafe {
-            if (fog || does.lone) && let Some(moved) = fog::after(hash) {
+            if dots && dots::after(hash) {
+                said(&SAID[2], "lone dots in the fog as it is traced", self.undot_fog(pipe));
+            } else if (fog || does.lone) && let Some(moved) = fog::after(hash) {
                 said(&SAID[0], "fog and smoke", self.even_fog(pipe, moved, does));
             } else if water && water::after(hash) && !rr::makes() {
                 // (Ray Reconstruction wants the rays as they are, and does this itself.)

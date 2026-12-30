@@ -107,8 +107,8 @@ pub(super) fn is_alone() -> bool {
 }
 
 thread_local! {
-    /// What lists that are [`watched`] were asked for on this thread: `T` rows or a part of a texture copied, `B` bytes, `R` a whole resource, `|` a barrier,
-    /// `.` the end; and a queue ([`watched_queue`]): how many lists it got in one call.
+    /// What lists that are [`watched`] were asked for on this thread: `T` rows or a part of a texture copied, `B` bytes, `R` a whole resource, `D` a dispatch,
+    /// `I` work whose numbers the card has, `|` a barrier, `.` the end; and a queue ([`watched_queue`]): how many lists it got in one call.
     static CALLS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
@@ -161,6 +161,8 @@ mod watch {
     const BYTES: usize = (TO_FIRST + offset_of!(First, CopyBufferRegion)) / 8;
     const TEXTURE: usize = (TO_FIRST + offset_of!(First, CopyTextureRegion)) / 8;
     const WHOLE: usize = (TO_FIRST + offset_of!(First, CopyResource)) / 8;
+    const DISPATCH: usize = (TO_FIRST + offset_of!(First, Dispatch)) / 8;
+    const INDIRECT: usize = (TO_FIRST + offset_of!(First, ExecuteIndirect)) / 8;
     const BARRIER: usize = offset_of!(ID3D12GraphicsCommandList7_Vtbl, Barrier) / 8;
 
     /// # Safety
@@ -172,6 +174,8 @@ mod watch {
             (BYTES, bytes as *const () as usize),
             (TEXTURE, texture as *const () as usize),
             (WHOLE, whole as *const () as usize),
+            (DISPATCH, dispatch as *const () as usize),
+            (INDIRECT, indirect as *const () as usize),
             (BARRIER, barrier as *const () as usize),
         ];
         unsafe { takes(list, &ours) }
@@ -218,6 +222,18 @@ mod watch {
             again(object);
             done
         }
+    }
+
+    unsafe extern "system" fn dispatch(list: *mut c_void, x: u32, y: u32, z: u32) {
+        type Own = unsafe extern "system" fn(*mut c_void, u32, u32, u32);
+        // SAFETY: Direct3D's own function, with what it was called with.
+        unsafe { does(list, DISPATCH, "D", |own| transmute::<usize, Own>(own)(list, x, y, z)) }
+    }
+
+    unsafe extern "system" fn indirect(list: *mut c_void, signature: *mut c_void, most: u32, from: *mut c_void, at: u64, count: *mut c_void, count_at: u64) {
+        type Own = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void, u64, *mut c_void, u64);
+        // SAFETY: as above.
+        unsafe { does(list, INDIRECT, "I", |own| transmute::<usize, Own>(own)(list, signature, most, from, at, count, count_at)) }
     }
 
     const HANDED_IN: usize = offset_of!(QueueTable, ExecuteCommandLists) / 8;
