@@ -88,6 +88,8 @@ pub enum Asked {
     Screenshot,
     /// One of the trainer's options, by its name.
     Trainer(&'static str),
+    /// A line of the player's `controls.ini` has this value from now on: a key of the input's own changed it, and the next start goes by the file.
+    Keep(&'static str, String),
 }
 
 /// What the input needs from the program around it.
@@ -164,6 +166,10 @@ fn held_out() -> bool {
 
 fn ask(what: Asked) {
     tracing::debug!("input: the pad asks for {what:?}");
+    #[cfg(test)]
+    if pretend::now().is_some() {
+        return pretend::ask(what);
+    }
     if let Some(host) = HOST.get() {
         (host.ask)(what);
     }

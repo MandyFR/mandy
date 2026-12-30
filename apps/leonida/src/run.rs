@@ -154,6 +154,7 @@ pub fn run(
         let plan = prompts_now(may_play);
         if (changes || plan != PromptPlan::Xbox) && may_play {
             prompts::use_bound_keys(gameinput::mouse::bound_keys());
+            prompts::use_driving_keys(gameinput::mouse::driving_keys());
             prompts::use_printed_signs(gameinput::mouse::printed_signs());
         }
         let label = match plan {
