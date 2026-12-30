@@ -2427,7 +2427,7 @@ fn rr_preset() -> u32 {
 /// The hint for what is asked and the driver's version if it forced E instead of F.
 /// Adapted from a GPL-3.0-or-later port (docs/credits.md).
 fn rr_preset_for(asked: Option<&str>, driver: impl FnOnce() -> Option<u32>) -> (u32, Option<u32>) {
-    let preset = asked.filter(|v| !v.trim().is_empty()).and_then(|v| parse_preset(Some(v)).ok()).unwrap_or(RR_PRESET_E);
+    let preset = asked.filter(|v| !v.trim().is_empty()).and_then(|v| parse_preset(v).ok()).unwrap_or(RR_PRESET_E);
     if preset != RR_PRESET_F {
         return (preset, None);
     }
