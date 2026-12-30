@@ -365,12 +365,13 @@ fn cards_run_mesh_dispatches_with_the_plain_pipeline_between_them() {
     assert!(!ran.is_empty(), "no card with mesh shaders and enhanced barriers");
 }
 
-/// What a list took of its memory: each command by its kind, from the list's opening on, and nothing where none is cut.
+/// What a list took of its memory: each command by its kind, from the list's opening on, on every card, for the report of a
+/// lost one says it. A list is cut by it on Intel's alone.
 #[test]
-fn a_list_knows_its_weight_on_an_intel_card() {
+fn a_list_knows_its_weight_on_every_card() {
     use crate::barriers::weight;
     let (objects, buffers, mock) = (Objects::new(), Objects::new(), MockList::new());
-    let to: ID3D12Resource = buffers.get(0);
+    let (to, mesh): (ID3D12Resource, ID3D12PipelineState) = (buffers.get(0), objects.get(1));
     for noted in [false, true] {
         for rests in [false, true] {
             let mut r = mock.recorder(noted);
@@ -381,11 +382,17 @@ fn a_list_knows_its_weight_on_an_intel_card() {
                 r.CopyResource(&to, &to);
                 r.DrawInstanced(3, 1, 0, 0);
                 r.SetGraphicsRoot32BitConstants(0, 1, (&raw const noted).cast(), 0);
+                r.set_mesh_pipeline(&mesh);
+                r.DispatchMesh(1, 1, 1);
+                r.before_mesh_indirect();
+                r.ExecuteIndirect(&objects.get(2), 1, &to, 0, None, 0);
             }
             r.weighs(weight::BUILD);
-            let all = 2 * weight::COPY + weight::WORK + weight::BUILD;
-            assert_eq!(r.weight(), if rests { all } else { 0 }, "noted {noted}");
+            let all = 2 * weight::COPY + weight::WORK + weight::BUILD + weight::MESH_PIPELINE + 2 * weight::mesh();
+            assert_eq!((r.weight(), r.is_weighed()), (all, rests), "noted {noted}");
             closed(&r);
+            // (Closed, as it is while the card has it.)
+            assert_eq!(r.said(), format!("{}at least {all} units long, ", r.stood()), "noted {noted}, rests {rests}");
             r.opened();
             assert_eq!(r.weight(), 0);
             closed(&r);
