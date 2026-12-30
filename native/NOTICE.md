@@ -1830,3 +1830,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/render/layouts.rs` (`Each`)
 
 - After an idea of vodka-continued 1.1.6-beta.1 (`42230667`, lixonik, GPL-3.0-or-later): the layouts of a texture with few parts take no memory of the heap's. Written anew.
+
+`crates/leonida-native-pc/src/engine/jobs.rs` (`WOKEN`)
+
+- After vodka-continued 1.1.6-beta.1 (`791cfcd9`, lixonik, GPL-3.0-or-later): a line of its own for each worker's event.

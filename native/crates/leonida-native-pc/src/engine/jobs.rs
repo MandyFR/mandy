@@ -406,10 +406,21 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
 }
 
 /// When the worker at an event was last woken. (Two events in the same place: a wrong time now and then in a log.)
-static WOKEN: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
+static WOKEN: [Alone; 256] = [const { Alone(AtomicU64::new(0)) }; 256];
+
+/// The workers' events have numbers beside each other: each has a line of its own, or all workers write in the same few.
+#[repr(align(64))]
+struct Alone(AtomicU64);
 
 fn woken(event: usize) -> &'static AtomicU64 {
-    &WOKEN[(event >> 2) % WOKEN.len()]
+    &WOKEN[(event >> 2) % WOKEN.len()].0
+}
+
+/// When it was last woken, once (0: it was not).
+fn woken_once(event: usize) -> u64 {
+    let woken = woken(event);
+    // (Most sleeps end by the time and not by a call. To exchange it takes the line from whoever has it.)
+    if woken.load(Relaxed) == 0 { 0 } else { woken.swap(0, Relaxed) }
 }
 
 fn count(all: impl IntoIterator<Item = (What, u64)>) {
@@ -423,7 +434,7 @@ fn count(all: impl IntoIterator<Item = (What, u64)>) {
 unsafe extern "system" fn sleep(event: usize) -> u32 {
     // SAFETY: the function this stands in for, with its argument.
     let answer = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> u32>(SLEEP.load(Relaxed))(event) };
-    let (now, called) = (ticks(), woken(event).swap(0, Relaxed));
+    let (now, called) = (ticks(), woken_once(event));
     count([(What::Slept, 1), (What::Late, if called == 0 { 0 } else { now.saturating_sub(called) })]);
     answer
 }
@@ -461,6 +472,17 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_event_has_its_time_in_a_line_of_its_own() {
+        // (Numbers no event of Windows' has in a test.)
+        let events = [0x7000_0100usize, 0x7000_0104, 0x7000_0108];
+        let at = events.map(|e| std::ptr::from_ref(woken(e)) as usize);
+        assert!(at.iter().all(|a| a % 64 == 0) && at[0] != at[1] && at[1] != at[2]);
+        woken(events[1]).store(77, Relaxed);
+        assert_eq!(events.map(woken_once), [0, 77, 0]);
+        assert_eq!(woken_once(events[1]), 0, "once");
+    }
 
     #[test]
     fn workers_do_not_look_on_where_there_are_few_threads() {
