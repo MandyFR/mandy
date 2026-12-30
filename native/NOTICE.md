@@ -872,6 +872,7 @@ The lines of the first commit that named somebody, with their numbers there. The
 
 `crates/leonida-native-pc/src/render/pipelines.rs`
 
+- Keeping compute pipelines when RAM is short (`turn`): after another port (commit `3d4e9305`, by recompdev).
 - 925: card for good; on RX 7000 cards it runs. Car windows may look darker without. (From VODKA, GPL-3.0-or-later: VGLALALA.)
 - Programs left out by name (`leave_out.rs`): that this engine should have the classic one's switch is after Clancy (`42beccd`, ka1qux, GPL-3.0-or-later).
 - The pass before a car lamp's lens left out on AMD's cards (`LAMP_LENS`, and `AMD_LENS_PREPASS` in `../crates/leonida-gpu/src/pipeline/make.rs`): from Clancy (`751ec939`, ka1qux, GPL-3.0-or-later).
