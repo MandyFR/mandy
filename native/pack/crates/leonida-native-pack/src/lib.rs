@@ -360,6 +360,8 @@ const WIDE: [u64; 14] = [
 const CHANGED: &[(u32, fn(u64) -> bool)] = &[
     (4, |h| emit::fences_its_group(h) || emit::halves_meet(h) || emit::draws_cables(h) || WAITS.contains(&h) || SKIN.contains(&h)),
     (5, |h| emit::has_thirds(h) || emit::halves_meet(h) || h == PANES || WHOLE_WAVES.contains(&h) || WIDE.contains(&h)),
+    // (On NVIDIA's cards the mesh programs, too: told from the program, [`meshes`].)
+    (6, |_| false),
 ];
 
 /// Whether what changed since number `since` is known: every number behind it is in [`CHANGED`], and it is none of a later version.
@@ -662,6 +664,20 @@ fn asked_once_now(containers: &[(u64, &[u8])], threads: usize) -> std::io::Resul
     Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// The mesh programs of `containers`: 984 of the title's 8,765 have constants whose rows the driver does not know since number 6 of the pack
+/// ([`unknown_rows`]). Which ones only their translation says, so all are made again; the others come out as they were.
+fn meshes(containers: &[(u64, &[u8])], threads: usize) -> std::io::Result<HashSet<u64>> {
+    let found = Mutex::new(HashSet::new());
+    let look = |n: usize| {
+        let (hash, container) = containers[n];
+        if guarded(|| native(container)).is_ok_and(|native| native.stage == HwStage::Ms) {
+            found.lock().unwrap_or_else(|e| e.into_inner()).insert(hash);
+        }
+    };
+    each(containers.len(), threads, &look, &|_| ())?;
+    Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// Where a program lies in the pack.
 #[derive(Clone, Copy)]
 struct Entry {
@@ -952,15 +968,19 @@ pub fn make<C: AsRef<[u8]> + Sync>(
     } else {
         HashSet::new()
     };
-    // (What a kind of Radeon has otherwise since packs of number 4 is told from the program, not its hash alone.)
-    let anew_here = match &before {
-        Some(before) if before.since < 4 => {
-            set_card(card);
-            let containers: Vec<(u64, &[u8])> = containers.iter().map(|c| (c.0, c.1.as_ref())).collect();
-            asked_once_now(&containers, threads).map_err(|e| format!("{}: {e}", out.display()))?
+    // (What a kind of Radeon has otherwise since packs of number 4, and NVIDIA's cards since number 6, is told from the program, not its hash alone.)
+    let mut anew_here = HashSet::new();
+    if let Some(before) = before.as_ref().filter(|before| before.since < 6) {
+        set_card(card);
+        let of = |e: std::io::Error| format!("{}: {e}", out.display());
+        let containers: Vec<(u64, &[u8])> = containers.iter().map(|c| (c.0, c.1.as_ref())).collect();
+        if emit::mesh_rows_unknown() {
+            anew_here = meshes(&containers, threads).map_err(of)?;
         }
-        _ => HashSet::new(),
-    };
+        if before.since < 4 {
+            anew_here.extend(asked_once_now(&containers, threads).map_err(of)?);
+        }
+    }
     // (A Radeon's are all made anew behind a pack before number 5: 691 of its 2,682 compute programs are others, `emit::joins_apart`, and of every stage
     // those that ask for a buffer's size, `emit::heap_indices_apart`.)
     let taken = |hash| before.as_ref().filter(|before| !anew_here.contains(&hash) && !(card.amd && before.since < 5)).and_then(|before| before.has(hash));
