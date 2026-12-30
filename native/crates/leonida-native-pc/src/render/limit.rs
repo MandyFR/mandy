@@ -89,10 +89,10 @@ impl Fullness {
         self.over
     }
 
-    /// The same for the game (`LEONIDA_NATIVE_CARD_RELIEF=0`: never).
+    /// The same for the game (`LEONIDA_NATIVE_CARD_RELIEF=1`: only then).
     pub(super) fn look(&mut self, memory: [u64; 2]) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| super::stays_on("LEONIDA_NATIVE_CARD_RELIEF") && !super::card::shares_memory()) {
+        if !*ON.get_or_init(|| std::env::var("LEONIDA_NATIVE_CARD_RELIEF").is_ok_and(|v| v.trim() == "1") && !super::card::shares_memory()) {
             return;
         }
         let over = self.step(memory, Instant::now());

@@ -3414,7 +3414,6 @@ mod tests {
         }
     }
 
-    /// With no room left on the card textures go beside it, and come back when there is room; they are the same everywhere.
     /// Whether textures may lie beside the card is one switch for all: one test at a time has it on.
     static ALONE_BESIDE: Mutex<()> = Mutex::new(());
 
@@ -3463,6 +3462,7 @@ mod tests {
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0), "{:?}", lock(&card.failures));
     }
 
+    /// With no room left on the card textures go beside it, and come back when there is room; they are the same everywhere.
     #[test]
     fn what_the_card_has_no_room_for_lies_beside_it() {
         let _alone = lock(&ALONE_BESIDE);
