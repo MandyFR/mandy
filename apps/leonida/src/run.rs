@@ -437,6 +437,7 @@ fn fault_guard(hash: &str, base: usize) {
 
 /// What the guards have to say; where they act they only count.
 fn guards_notice() -> Option<String> {
+    crate::title_fixes::script_repairs::say();
     let said = [
         leonida_loader::script_guard_notice(),
         leonida_loader::script_reads_notice(),

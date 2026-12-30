@@ -190,7 +190,7 @@ pub unsafe fn install(base: usize, host: Host) {
         place(BUILD, base);
     }
     // And from going wrong. (Not `phone_exposure`: the native engine has a correction of its own in that place.)
-    for place in [first_move::install, water_order::install, world_light::install, glass_under_water::install, light_cache::install, trees::install, tree_reflections::install, near_detail::install, no_rays::install, hdr_peak::install, light::hair_sun_shadows, photo_flash::install, script_rate::install] {
+    for place in [first_move::install, water_order::install, world_light::install, glass_under_water::install, light_cache::install, trees::install, tree_reflections::install, near_detail::install, no_rays::install, hdr_peak::install, light::hair_sun_shadows, photo_flash::install, script_rate::install, script_repairs::install] {
         place(BUILD, base);
     }
     if weather == Weather::Ours {
@@ -246,6 +246,7 @@ fn says_what_they_did() {
     }
     let says = || loop {
         std::thread::sleep(Duration::from_secs(5));
+        script_repairs::say();
         for said in [leonida_loader::script_guard_notice(), leonida_loader::script_reads_notice(), leonida_loader::title_fault_notice(), detail_points::notice(), list_search::notice(), spare_jobs::notice()].into_iter().flatten() {
             tracing::warn!("{said}");
         }
@@ -270,6 +271,18 @@ mod tests {
         fault.ExceptionInformation[1] = from;
         ctx.Rip = at as u64;
         (fault, ctx)
+    }
+
+    /// The repairs of the scripts are the usual engine's, and find their place here.
+    #[test]
+    fn the_scripts_are_repaired_here_too() {
+        const LINKS: leonida_game::hooks::CallSite = leonida_game::hooks::CallSite { rva: 0x299_4ACF, target: 0x3E0_91C0 };
+        const CALL: usize = LINKS.rva;
+        let mut image = vec![0_u8; CALL + 0x1000];
+        image[CALL..CALL + 5].copy_from_slice(&LINKS.bytes());
+        script_repairs::install(BUILD, image.as_mut_ptr() as usize);
+        assert_eq!(image[CALL], 0xE8);
+        assert_ne!(image[CALL..CALL + 5], LINKS.bytes());
     }
 
     /// What this engine's own guard of the scripts leaves, over the game's own code: a part that went between two looks (a player's stop in the city), and
