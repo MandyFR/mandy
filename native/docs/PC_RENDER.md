@@ -1770,8 +1770,8 @@ them. Both count while the game runs.
 | Cards | those the driver offers it for | those AMD's library has a version for: the log's line `FSR: ready` names them | any the library takes; on those that are not Intel's it makes one picture |
 | To a frame | as many as the driver says, at most 5 | 1 | as many as its swap chain says, at most 3 |
 
-Not set, it is DLSS where that is offered, else FSR where its library is there. If one fails eight times in a row it is given up until the next start, with
-the reason in the log; the other goes on only if none was named. A size a library refuses to begin with is not tried again, and the menu says so.
+Not set, it is DLSS where that is offered, else FSR where its library is there. `dlss` is the same, and F1 says who does it instead (FSR, or MVFG where AMD's library is not there). If one fails eight times in a row it is given up until the next start, with
+the reason in the log; the other goes on only if none was named, or DLSS was. A size a library refuses to begin with is not tried again, and the menu says so.
 
 * Depth, movements and camera are gathered where the engine calls DLSS or FSR to make its picture as large as the screen; it does not matter which of the two. With
   `upscaler = off` the engine calls neither, so there is nothing to make pictures of: none are made, and the menu says why.

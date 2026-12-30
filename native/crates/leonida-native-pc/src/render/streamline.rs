@@ -289,7 +289,8 @@ pub(super) fn retire(why: impl Into<String>) {
         return;
     }
     let why = why.into();
-    tracing::warn!("Streamline: left alone until the next start, Mandy's own frame generation goes on: {why}");
+    let goes_on = if keeps(RETIRED, UNLOCKED.load(Relaxed), WINDOW.load(Relaxed)) { "and no picture is generated until then" } else { "Mandy's own frame generation goes on" };
+    tracing::warn!("Streamline: left alone until the next start, {goes_on}: {why}");
     off();
     // (While it is still asked: the driver goes on with Reflex by itself.)
     reflex_set(abi::REFLEX_OFF);
@@ -303,8 +304,15 @@ pub(super) fn retire(why: impl Into<String>) {
 /// MFG Unlocker is loaded: Streamline is the only way to DLSS's pictures here.
 static UNLOCKED: AtomicBool = AtomicBool::new(false);
 
-/// MFG Unlocker is there for an RTX 20 or 30, and Streamline was left out only because frame generation was off at the start: turning frame generation on in the menu waits for DLSS at the next start (there is no own DLSS path on such a card, and FSR must not take its place).
+/// [`comes_next_start`], in this start.
 static NEXT_START: AtomicBool = AtomicBool::new(false);
+
+/// Whether an RTX 20 or 30 with MFG Unlocker, which has DLSS's pictures through Streamline alone, is without it in this start and has it at the next: it was
+/// left out for something the menu changes in play, which are the generator, the upscaler and whether there are any.
+fn comes_next_start(s: &Start) -> bool {
+    let next = Start { dlss: true, generates: true, upscaled: true, ..*s };
+    s.card == Arch::AmpereTuring && s.unlocked && stays_out(s).is_some() && stays_out(&next).is_none()
+}
 
 /// Whether frame generation turned on in this start waits for DLSS at the next start, on a card that has it only through MFG Unlocker and Streamline.
 pub(super) fn unlocker_waits_for_next_start() -> bool {
@@ -323,6 +331,18 @@ pub(super) fn keeps_buffers() -> bool {
     UNLOCKED.load(Relaxed) && crate::panels::on_wine()
 }
 
+/// The window's buffers are its own now, and it generates at their present. (It may give up before it ever had them: then they are ours.)
+static WINDOW: AtomicBool = AtomicBool::new(false);
+
+/// It has given up, and the window's buffers stay its own until the game ends: nobody else's pictures are shown in them.
+pub(super) fn keeps_window() -> bool {
+    keeps(phase(), UNLOCKED.load(Relaxed), WINDOW.load(Relaxed))
+}
+
+fn keeps(phase: u8, unlocked: bool, window: bool) -> bool {
+    phase == RETIRED && unlocked && window
+}
+
 /// The window's buffers are its own, and nobody wants them so any more. (With MFG Unlocker they stay: ours has no pictures to make in their place, and on an
 /// RTX 3060 under Proton the card faulted as they went.)
 pub(super) fn is_over() -> bool {
@@ -336,7 +356,8 @@ pub(crate) fn status() -> String {
         return AUTO.into();
     }
     let why = held(&WHY);
-    if why.is_empty() { AUTO.into() } else { format!("Mandy's own, because: {why}. {AUTO}") }
+    let who = if keeps_window() { "None until the next start" } else { "Mandy's own" };
+    if why.is_empty() { AUTO.into() } else { format!("{who}, because: {why}. {AUTO}") }
 }
 
 /// Why it does nothing in this start, if the player chose it by name or can change that with a switch of Windows'.
@@ -613,16 +634,13 @@ pub(super) fn before_device(card: &DXGI_ADAPTER_DESC1, name: &str) {
         preload: std::env::var("LEONIDA_SL_PRELOAD").is_ok_and(|v| v.trim() == "1"),
     };
     NAMED.store(start.wish == Wish::Streamline, Relaxed);
-    // (If it was left out only because frame generation was off at the start, the next start would load it.)
-    NEXT_START.store(
-        older && unlocker.is_some() && !start.generates && stays_out(&Start { generates: true, ..start }).is_none(),
-        Relaxed,
-    );
+    super::unlocker::is_meant(start.unlocked);
     let folders = folders();
     if unlocker.is_none() {
         super::unlocker::raise(&folders);
     }
     if let Some(why) = stays_out(&start) {
+        NEXT_START.store(comes_next_start(&start) && files(&folders, nvidia_files::signed).is_ok(), Relaxed);
         return out(why);
     }
     let folder = match files(&folders, nvidia_files::signed) {
@@ -739,7 +757,13 @@ pub(super) fn makes_buffers(factory: &IDXGIFactory5, rests: bool) -> Option<Resu
 
 pub(super) fn buffers_made() {
     tracing::info!("Streamline: the window's {BUFFERS} buffers are its own; it generates at their present");
+    WINDOW.store(true, Relaxed);
     PHASE.store(LIVE, Release);
+}
+
+/// The window gets buffers in which others show their pictures.
+pub(super) fn buffers_are_others() {
+    WINDOW.store(false, Relaxed);
 }
 
 // ---- Reflex -------------------------------------------------------------------------------------------------------------------------------
