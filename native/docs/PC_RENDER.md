@@ -1422,17 +1422,17 @@ library that is neither Windows' nor NVIDIA's own as it signed it: overlays, and
 
 ### Neural rendering
 
-`render/neural.rs`, the options `neural_rendering` and `neural_rendering_scale` (off unless chosen, changed while the game runs). NVIDIA's model works on
-the engine's picture before the interface and the panels are laid over it; its answer lies in a texture of ours, which the present draws in the picture's
-place. It needs the frame's depth and movements: they are copied where the engine calls its upscaler (`neural::copied`, `neural::recorded`), so there is
-nothing for it while the engine's own upscaler makes the picture. NVIDIA's `nvngx_dlssnr.dll` is the player's: it is looked for (`render/nvidia_files.rs`)
-where `LEONIDA_NATIVE_DLSS_PATH` says, in `dlss` beside the program, beside the program, and in the folder `an earlier port get-dlss` fills; a signed one goes first.
-With frame generation on, it comes first: the pictures between are made of its answer (`screen_generated.rs`), and both use one copy of depth and movements.
-If the card's device is lost after the model has worked, the next start turns the option off and says so in the log and the settings' menu. (Not if the report of the lost card names a program that another option brings: then that option goes back to its default instead. So far that is `rt_local_shadows`, whose two programs for the shadows of hair the card was lost at.)
-If file, card or driver will not do, the log has one line that says which, and the picture stays as it is.
-The file of the same name that an earlier port's releases come with is refused by NGX, so it is called past NGX (`render/neural_direct.rs`), as an earlier port does. It is
-looked for in the folders above, then in the game's folder beside `leonida.exe` and in `dlss5-compat` there. The calls go through `leonida_native_nvngx.dll`, which
-the program has in it and writes beside itself. `LEONIDA_NATIVE_DLSS5_DIRECT=0` leaves that file out.
+`render/neural.rs`, the options that begin with `neural_` (off unless chosen, changed while the game runs). It is the usual engine's own code
+(`crates/leonida-gpu/src/dlssnr.rs` and the files in `dlssnr/`, which `build.rs` takes from there), recorded over the picture DLSS just made, in the same
+list: it runs only where DLSS makes that picture. Its passes, its levels and how it makes way on a full card stand at the head of that file.
+
+An RTX 50 has it by NVIDIA's signed `nvngx_dlssnr.dll`, which the driver's part loads from the folders of `render/nvidia_files.rs` or the one
+`LEONIDA_DLSS_NR_DIR` names. An RTX 20, 30 or 40 has it by a build of that library NVIDIA did not sign, which the launcher fetches when the player asks for
+it: past the driver's part, from the folder `LEONIDA_DLSS_NR_COMPAT_DIR` names (`dlss-nr-compat` beside the program without it), and only the one build whose
+SHA-256 is known, with driver 610.88 or newer.
+There it never shares the card with DLSS frame generation above 2x (`dlssnr/apart.rs`): the player's 3x or more goes first, the network stops, 24 frames pass
+at 2x, and then the generator makes more. The other way round the network waits as long. Both at once lose the card, by a report from another port.
+If the card, the file or the driver will not do, the log and F1 say why, and the picture stays as it is.
 
 ### Panels
 

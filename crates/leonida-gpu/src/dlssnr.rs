@@ -59,6 +59,12 @@
 //! was room for a while. With "force on" ([`ask_force`]) neither goes: the
 //! card then runs over its budget, which the player asked for.
 //!
+//! # Beside frame generation ([`apart`])
+//!
+//! On an RTX 20, 30 or 40 card the network and DLSS frame generation above 2x
+//! together lose the card. Never both: it waits while more than 2x is asked
+//! for, and some frames pass between the last of one and the first of the other.
+//!
 //! Both pictures of ours are at the network's size and rest in the unordered
 //! access state. The output stays in the unordered access layout the title
 //! hands it in. Root signature, pipelines and heap are ours: the title's next
@@ -80,6 +86,7 @@ use windows::core::Interface;
 use crate::dlss::{Map, Ngx, Params, result_text, succeeded};
 use crate::host::HostList;
 
+pub(crate) mod apart;
 mod backoff;
 mod caller;
 mod digest;
@@ -593,6 +600,7 @@ pub fn status() -> String {
         Now::Off => text("status.neural_off").to_owned(),
         Now::Running => text("status.neural_active").to_owned(),
         Now::Waiting if crate::dlss::upscaler() != crate::dlss::DLSS => text("status.neural_needs_dlss").to_owned(),
+        Now::Waiting if route() == Some(Ok(Route::Direct)) && apart::waits() => text("status.neural_generation").to_owned(),
         Now::Waiting if PAUSED.load(Relaxed) != 0 => {
             format("status.neural_paused", &[&PAUSED.load(Relaxed)])
         }
@@ -1528,6 +1536,10 @@ pub(crate) fn record(ngx: &Ngx, list: &HostList, state: &mut crate::draw::State,
     let desc = unsafe { output.GetDesc() };
     let size = [desc.Width as u32, desc.Height];
     if makes_way(work_size(size, look().scale)) {
+        let_go();
+        return;
+    }
+    if route() == Some(Ok(Route::Direct)) && !apart::runs(crate::frame::current()) {
         let_go();
         return;
     }

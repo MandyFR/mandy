@@ -1215,6 +1215,7 @@
         "status.neural_no_dll": "缺少 nvngx_dlssnr.dll：請在啟動器的 Settings › Image › DLSS 5 中下載，然後重新啟動遊戲。",
         "status.neural_no_room": "正在等待顯示記憶體：目前可用空間不足，每隔幾秒重試一次。",
         "status.neural_off": "已關閉。",
+        "status.neural_generation": "等待中：在此顯示卡上，影格生成高於 2x 時無法執行。請選擇 2x 或更低。",
         "status.neural_paused": "已暫停：顯示記憶體已滿。連續 {0} 影格有空間後恢復。",
         "status.path_tracing_changed": "無法使用路徑追蹤：模組或其他程式改動了遊戲。",
         "status.path_tracing_no_rays": "無法使用路徑追蹤：顯示卡不支援光線追蹤，或光線追蹤已關閉。",

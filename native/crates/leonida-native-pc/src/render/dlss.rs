@@ -47,14 +47,17 @@ struct Info {
     alone: bool,
 }
 
+/// The version of the library's interface all this is by.
+pub(crate) const VERSION: u32 = 0x15;
+
 /// Places in the table of `NVSDK_NGX_Parameter`: the compiler puts functions of one name in the reverse order.
-pub(super) mod slot {
+pub(crate) mod slot {
     pub(in super::super) const SET_POINTER: usize = 0;
     pub(super) const SET_RESOURCE: usize = 1;
     pub(super) const SET_I32: usize = 3;
     pub(super) const SET_U32: usize = 4;
     pub(super) const SET_F32: usize = 6;
-    pub(in super::super) const GET_I32: usize = 11;
+    pub(crate) const GET_I32: usize = 11;
     pub(in super::super) const GET_U32: usize = 12;
 }
 
@@ -93,7 +96,7 @@ impl Map {
         unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut Params, *const i8, *const c_void)>(self.at(slot::SET_POINTER))(self.0, name.as_ptr(), value) }
     }
 
-    pub(super) fn get(self, slot: usize, name: &CStr) -> Option<u32> {
+    pub(crate) fn get(self, slot: usize, name: &CStr) -> Option<u32> {
         let mut out = 0u64;
         // SAFETY: as above; no kind of value has more than eight bytes.
         let said = unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*const Params, *const i8, *mut u64) -> u32>(self.at(slot))(self.0, name.as_ptr(), &mut out) };
@@ -109,6 +112,8 @@ pub(crate) fn well(said: u32) -> bool {
 #[derive(Clone, Copy)]
 pub(super) struct Ngx {
     pub(super) allocate: GetParams,
+    /// What it can do.
+    pub(super) able: GetParams,
     pub(super) destroy: Destroy,
     pub(super) create: Create,
     pub(super) evaluate: Evaluate,
@@ -165,11 +170,11 @@ pub(super) fn prepare(device: &ID3D12Device, models: &[std::path::PathBuf]) -> R
         unsafe { GetProcAddress(library, name.as_ptr().cast()) }.map(|f| f as usize).ok_or_else(|| format!("the driver's part has no {}", name.to_string_lossy()))
     };
     // SAFETY: the exports by their header.
-    let (init, able, ngx) = unsafe {
+    let (init, ngx) = unsafe {
         (
             std::mem::transmute::<usize, Init>(export(c"NVSDK_NGX_D3D12_Init_ProjectID")?),
-            std::mem::transmute::<usize, GetParams>(export(c"NVSDK_NGX_D3D12_GetCapabilityParameters")?),
             Ngx {
+                able: std::mem::transmute::<usize, GetParams>(export(c"NVSDK_NGX_D3D12_GetCapabilityParameters")?),
                 allocate: std::mem::transmute::<usize, GetParams>(export(c"NVSDK_NGX_D3D12_AllocateParameters")?),
                 destroy: std::mem::transmute::<usize, Destroy>(export(c"NVSDK_NGX_D3D12_DestroyParameters")?),
                 create: std::mem::transmute::<usize, Create>(export(c"NVSDK_NGX_D3D12_CreateFeature")?),
@@ -184,13 +189,13 @@ pub(super) fn prepare(device: &ID3D12Device, models: &[std::path::PathBuf]) -> R
     let info = Box::leak(Box::new(Info { paths: folders.as_ptr(), count: folders.len() as u32, internal: std::ptr::null_mut(), log: 0, level: 0, alone: false }));
     let data = wide(&std::env::temp_dir().to_string_lossy());
     // SAFETY: texts with an end, a live device, and what stays for good.
-    let said = unsafe { init(c"6e0c1f52-5b0a-4c1e-9d63-2f1a7c9b4d10".as_ptr().cast(), 0, c"1.0".as_ptr().cast(), data.as_ptr(), device.as_raw(), 0x15, info) };
+    let said = unsafe { init(c"6e0c1f52-5b0a-4c1e-9d63-2f1a7c9b4d10".as_ptr().cast(), 0, c"1.0".as_ptr().cast(), data.as_ptr(), device.as_raw(), VERSION, info) };
     if !well(said) {
         return Err(format!("it does not begin ({said:#x})"));
     }
     let mut can = std::ptr::null_mut();
     // SAFETY: a place for the answer.
-    let said = unsafe { able(&mut can) };
+    let said = unsafe { (ngx.able)(&mut can) };
     if !well(said) || can.is_null() {
         return Err(format!("it does not say what it can do ({said:#x})"));
     }
@@ -1136,7 +1141,7 @@ mod tests {
         unsafe extern "C" fn release(_: *mut c_void) -> u32 {
             1
         }
-        let ngx = Ngx { allocate, destroy: free, create: make, evaluate, release };
+        let ngx = Ngx { allocate, able: allocate, destroy: free, create: make, evaluate, release };
         // (Another test's feature would have its model said here.)
         let _one = held(&ONE);
         for render in DRAWN {
