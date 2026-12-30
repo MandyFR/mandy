@@ -38,7 +38,7 @@ use crate::title::get;
 #[path = "screen_filters.rs"]
 mod filters;
 #[path = "screen_generated.rs"]
-mod generated;
+pub(super) mod generated;
 #[path = "screen_over.rs"]
 mod over;
 pub(crate) use filters::{filter_value, filters_line, set_filter, show_before_filters};

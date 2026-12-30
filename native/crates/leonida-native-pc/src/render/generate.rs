@@ -178,6 +178,13 @@ pub(super) fn give_up(who: Generator, why: String) {
     }
 }
 
+/// Nobody makes any more until the next start.
+pub(super) fn give_all_up(why: &str) {
+    for who in [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto] {
+        give_up(who, why.to_owned());
+    }
+}
+
 /// Whether the library refuses to begin with pictures like the ones there are now.
 pub(super) fn refused(is: bool) {
     REFUSED.store(is, Relaxed);
@@ -194,11 +201,18 @@ pub(crate) fn status() -> String {
     {
         return does;
     }
-    told(&stands(), REFUSED.load(Relaxed), WHO.load(Relaxed))
+    let failed = failed(GAVE_UP[0].get().map(String::as_str), super::streamline::failed_alone());
+    told(&stands(), REFUSED.load(Relaxed), WHO.load(Relaxed), failed)
 }
 
-/// `number`: whom the settings name. Where that is DLSS and somebody else makes them, it says so, but not of one who makes none either.
-fn told((asked, who, wanted): &(u32, Generator, Result<u32, String>), refused: bool, number: u32) -> String {
+/// Whether DLSS could make them here and failed, so that the next start asks it again: not where its library would make none whatever the pictures
+/// (`gave_up`: why it was given up), but also where Streamline alone would have made them (`alone`: it has failed).
+fn failed(gave_up: Option<&str>, alone: bool) -> bool {
+    alone || gave_up.is_some_and(|why| !super::dlssg::never(why))
+}
+
+/// `number`: whom the settings name. Where that is DLSS and somebody else makes them, it says so, but not of one who makes none either. `failed`: [`failed`].
+fn told((asked, who, wanted): &(u32, Generator, Result<u32, String>), refused: bool, number: u32, failed: bool) -> String {
     use leonida_core::i18n::{format, text};
     let made = match wanted {
         _ if *asked == 0 => return text("menu.choice.off").to_owned(),
@@ -221,7 +235,7 @@ fn told((asked, who, wanted): &(u32, Generator, Result<u32, String>), refused: b
         said += &format!(" {}", format("status.fg_most", &[&(made + 1)]));
     }
     if number == DLSS && *who != Generator::Dlss {
-        said += &format!(" {}", format("status.fg_instead", &[&Generator::Dlss.name(), &who.name()]));
+        said += &format!(" {}", format(if failed { "status.fg_instead_now" } else { "status.fg_instead" }, &[&Generator::Dlss.name(), &who.name()]));
     }
     said
 }

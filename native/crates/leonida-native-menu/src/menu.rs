@@ -421,7 +421,8 @@ impl Menu {
                     self.place.note = Some(t("look.fact.next_start").to_owned());
                 }
             }
-            Does::Keys | Does::Variable(..) | Does::Kept | Does::Nothing => {}
+            Does::Variable(name, r#as) => _ = does::word_of(r#as, word).map(|value| self.engine.next_start(name, value)),
+            Does::Keys | Does::Kept | Does::Nothing => {}
         }
         Ok(())
     }
@@ -614,6 +615,16 @@ impl Menu {
     pub(crate) fn set_to(&mut self, item: Item, to: usize) {
         let Some(c) = self.choices(item) else { return };
         if to == c.at && c.own.is_none() {
+            // (Picked once more, what only the next start takes is told again: Streamline gets another try by that.)
+            if let Item::Start(i) = item
+                && matches!(item.does(), Does::Variable(..))
+                && item.is_there()
+                && self.fixed(item).is_none()
+                && self.not_here(item).is_none()
+                && let Err(why) = self.tell_start(i)
+            {
+                self.place.note = Some(why);
+            }
             return;
         }
         if let Some(raw) = c.list.get(to).map(|c| c.raw) {

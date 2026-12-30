@@ -1160,6 +1160,7 @@
         "status.fg_fsr_active": "FSR generates {0} to each frame ({1}x), by {2}.",
         "status.fg_held_optiscaler": "Paused for this session: OptiScaler already generates frames by itself, and two generators at once would make the picture stutter. Pick a count here to run it anyway, or set LEONIDA_FRAME_GENERATION.",
         "status.fg_instead": "{0} generates no frames here, so {1} does it (the log says why).",
+        "status.fg_instead_now": "{0} failed here and is left out until the next start, so {1} does it (the log says why).",
         "status.fg_more_unlocker": "For more: {0} › {1}, turned on before the game starts.",
         "status.fg_most": "Its most is {0}x.",
         "status.fg_mvfg_active": "MVFG generates {0} to each frame ({1}x).",

@@ -1159,6 +1159,7 @@
         "status.fg_fsr_active": "FSR gera {0} para cada quadro ({1}x), por {2}.",
         "status.fg_held_optiscaler": "Pausada nesta sessão: o OptiScaler já gera quadros por conta própria, e dois geradores ao mesmo tempo fariam a imagem engasgar. Escolha um valor aqui para usá-la mesmo assim, ou defina LEONIDA_FRAME_GENERATION.",
         "status.fg_instead": "{0} não gera quadros aqui, então {1} faz isso (o log diz por quê).",
+        "status.fg_instead_now": "{0} falhou aqui e fica de fora até o próximo início, então {1} faz isso (o log diz por quê).",
         "status.fg_more_unlocker": "Para mais: {0} › {1}, ligado antes de iniciar o jogo.",
         "status.fg_most": "O máximo é {0}x.",
         "status.fg_mvfg_active": "MVFG gera {0} para cada quadro ({1}x).",
