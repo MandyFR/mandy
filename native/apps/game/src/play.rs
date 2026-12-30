@@ -49,6 +49,7 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("intel-", "LEONIDA_NATIVE_SHADER_NO_LIVE_QUADS", "-quads"),
     ("intel-", "LEONIDA_NATIVE_SHADER_BYTES_APART", "-bytes"),
     ("intel-", "LEONIDA_NATIVE_SHADER_LDS_FENCE", "-fence"),
+    ("intel-", ONE_WAIT, "-waits"),
     ("amd-64-rdna3", "LEONIDA_NATIVE_SHADER_HELPER_AT_ENTRY", "-helper"),
     ("amd-64-rdna2", "LEONIDA_NATIVE_SHADER_LIGHT_APART", "-light"),
     ("amd-", "LEONIDA_NATIVE_SHADER_DWORD_COMPARES", "-dwords"),
@@ -61,6 +62,10 @@ const SPARED: &[(&str, &str, &str)] = &[
     ("nvidia-", "LEONIDA_NATIVE_SHADER_MESH_ROWS", "-rows"),
     ("", "LEONIDA_NATIVE_SHADER_CABLES", "-cables"),
 ];
+/// What only Intel's cards have by themselves, and others when it is asked for (`1`): their pack is another one then too ([`asked`]). It is to be
+/// measured there before it is theirs.
+const ONE_WAIT: &str = "LEONIDA_NATIVE_ONE_WAIT_EXCHANGE";
+const ASKED: &[(&str, &str, &str)] = &[("nvidia-", ONE_WAIT, "-onewait"), ("other-", ONE_WAIT, "-onewait")];
 /// The kinds of card whose packs changed when nobody else's did: with which number, and what goes behind it for them. The last ones of a number stay
 /// here behind it: a pack with them is what the next number goes on from.
 /// (AMD's: 64-bit numbers are compared by their dwords, and on RX 6000 cards the light around says that its places differ between the lanes. The RX 7000
@@ -145,7 +150,8 @@ fn begin(exe: &Path, only_prepares: bool) -> Said<u8> {
     put(&parts.library, LIBRARY)?;
     put(&parts.runtime, RUNTIME)?;
     let game = exe.parent().ok_or("the game's folder")?;
-    let without = without(&card.kind, |name| std::env::var(name).ok());
+    let set = |name: &str| std::env::var(name).ok();
+    let without = without(&card.kind, set) + &asked(&card.kind, set);
     let off = again(PACK_IS, &card.kind).to_owned() + &without;
     let made_for = made_for(build.as_str(), &card.kind, PACK_IS, &without);
     let has_pack = pack_is_there(&at.made, &made_for);
@@ -299,9 +305,17 @@ impl Left {
 
 /// What of [`SPARED`] is switched off for this kind of card; nothing, as with nearly everybody: the pack is the usual one.
 fn without(kind: &str, set: impl Fn(&str) -> Option<String>) -> String {
-    // (As the converter reads them.)
-    let off = |name: &str| set(name).is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no"));
-    SPARED.iter().filter(|(cards, name, _)| kind.starts_with(cards) && off(name)).map(|(_, _, short)| *short).collect()
+    SPARED.iter().filter(|(cards, name, _)| kind.starts_with(cards) && set(name).is_some_and(|v| is_off(&v))).map(|(_, _, short)| *short).collect()
+}
+
+/// What of [`ASKED`] is switched on for this kind of card; nothing, as with nearly everybody.
+fn asked(kind: &str, set: impl Fn(&str) -> Option<String>) -> String {
+    ASKED.iter().filter(|(cards, name, _)| kind.starts_with(cards) && set(name).is_some_and(|v| !is_off(&v))).map(|(_, _, short)| *short).collect()
+}
+
+/// Whether a switch with this value is off, as the converter reads them.
+fn is_off(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no")
 }
 
 /// What is behind `number` for this kind of card ([`AGAIN`]).
@@ -750,6 +764,17 @@ mod tests {
             assert_eq!(without(&kind, |asked| (asked == *name).then(|| " 0 ".to_owned())), *short);
             assert!(without(&kind, |_| None).is_empty() && without(&kind, all("1")).is_empty());
             assert!(include_str!("../../../pack/crates/leonida-native-shader/src/lib.rs").contains(&format!("\"{name}\"")), "{name} is no switch of the converter's");
+        }
+    }
+
+    /// What is Intel's alone by itself makes another pack where it is asked for on another card, and the usual one where it is not.
+    #[test]
+    fn what_is_asked_for_has_the_pack_made_again() {
+        let one = |value: &'static str| move |name: &str| (name == ONE_WAIT).then(|| value.to_owned());
+        for (kind, on, off) in [("nvidia-32", "-onewait", ""), ("nvidia-32-without-rays", "-onewait", ""), ("other-32", "-onewait", ""), ("intel-32", "", "-waits"), ("amd-64-later", "", "")] {
+            assert_eq!((asked(kind, one(" 1 ")).as_str(), without(kind, one("1")).as_str()), (on, ""), "{kind}, on");
+            assert_eq!((asked(kind, one("0")).as_str(), without(kind, one("0")).as_str()), ("", off), "{kind}, off");
+            assert_eq!(asked(kind, |_| None), "", "{kind}");
         }
     }
 

@@ -115,6 +115,8 @@ What Darner's own notice says of these (`leonida-native-*` stands for its `darne
   VGLALALA's vodka-rdna (`e48536b`, GPL-3.0-or-later), by way of Palmline (`47b8ec9`).
 - **Two equal places in the heap that stay two on AMD's cards** (`leonida_native_shader` `emit/bitcode/opt.rs`, `heap_places`): as in the classic renderer, after
   LarpCity's `1759379` and `c17045a` (SnakeD, gamingwithhomie, GPL-3.0-or-later).
+- **One wait of the group an exchange, between the two halves of a console wave** (`leonida_native_shader` `emit/bitcode.rs`, `ping_pong_exchanges`; `emit/lower.rs`): as
+  in the classic renderer (`LEONIDA_PINGPONG_EXCHANGE`), after VODKA (`60e4ffd`, v0.7.2, GPL-3.0-or-later); `docs/credits.md` says what was written there.
 - **Which Radeons inside a processor go with the RX 7000 cards** (`leonida-native-pc` `render/card.rs`, `goes_with_rx_7000`): Hustler AMD (`60e20d0`, `2705618`,
   GPL-3.0-or-later).
 - **A second program whose places differ between the lanes on RX 6000 cards** (`leonida_native_shader` `emit/shader.rs`, `LIGHT_AROUND`): vcrpj3v2, by way of

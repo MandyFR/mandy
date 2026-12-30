@@ -104,6 +104,8 @@ mod bitcode;
 mod buffer_tests;
 #[cfg(test)]
 mod cards_tests;
+#[cfg(test)]
+mod one_wait_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, draws_cables, fences_its_group, halves_meet, rules_for};
 pub mod sites;
@@ -635,6 +637,25 @@ pub(crate) fn loop_alike() -> bool {
 pub(crate) fn paired_lane_reads() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LEONIDA_NATIVE_PAIRED_LANE_READS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `LEONIDA_NATIVE_ONE_WAIT_EXCHANGE` (on with an Intel card; `1` with any, `0` with none, read as [`on_by_default`] does): a console wave of 64 lanes run as two of the host's of
+/// 32, in a group of more than 32 threads, exchanges between its halves through two banks of group memory taken in turn, with one wait of the
+/// group an exchange instead of two ([`bitcode::Module::ping_pong_exchanges`]). The same results. In [`crate::SWITCHES`].
+pub(crate) fn one_wait_exchange() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ONE_WAIT.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| std::env::var("LEONIDA_NATIVE_ONE_WAIT_EXCHANGE").ok().map(|v| on_by_default(Some(&v))));
+    asked.unwrap_or_else(intel)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`one_wait_exchange`] on this thread, whatever the card and the environment say (tests).
+    pub(crate) static TEST_ONE_WAIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// A translation switch's value where the switch is on by default: off with `0`, `off`,

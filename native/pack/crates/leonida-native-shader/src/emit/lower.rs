@@ -137,6 +137,9 @@ enum Stop {
     /// Branches (by block) on what each host wave of a console wave loaded for itself, with a
     /// meeting of the two behind them: redo with one answer for both ([`steered`]).
     Agree(HashSet<usize>),
+    /// An exchange in the test of a loop each lane leaves on its own, with two banks of exchange
+    /// dwords ([`Lower::exchange_bank`]): redo the program with one.
+    OneBank,
     Fail(ShaderError),
 }
 
@@ -187,10 +190,11 @@ fn lower_with_settings(parts: &Parts, settings: LowerSettings) -> Result<Lowered
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
     let mut agree: HashSet<usize> = HashSet::new();
+    let mut one_bank = false;
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
-        let mut lower = Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise);
+        let mut lower = Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise, one_bank);
         lower.agree = agree.clone();
         lower.ray_budget_mask = settings.ray_budget_mask;
         lower.probe_history = settings.probe_history;
@@ -238,6 +242,10 @@ fn lower_with_settings(parts: &Parts, settings: LowerSettings) -> Result<Lowered
             }
             // (each time with more of them, and there are only so many branches)
             Err(Stop::Agree(more)) => agree.extend(more),
+            Err(Stop::OneBank) if !one_bank => one_bank = true,
+            Err(Stop::OneBank) => {
+                return Err(ShaderError::Unsupported { offset: 0, what: "a second bank with one bank asked" });
+            }
             Err(Stop::Fail(e)) => return Err(e),
         }
     }
@@ -831,6 +839,17 @@ struct Lower<'a> {
     /// With `exchange` and `LEONIDA_NATIVE_PAIRED_LANE_READS`: how far past a console wave's exchange dwords
     /// ([`Self::exchange_pair`]) its second pair lies ([`Self::exchange_two`]).
     second_pair: Option<u32>,
+    /// With `exchange` and [`super::one_wait_exchange`]: how far past the first bank of exchange
+    /// dwords the second lies; the `pair + 0` of each exchange and the wait after its loads, which
+    /// `bitcode::Module::ping_pong_exchanges` alternates and leaves out at the end.
+    bank_stride: Option<u32>,
+    bank_adds: HashSet<u32>,
+    bank_waits: HashSet<u32>,
+    /// With `bank_stride`: per IR block, the test of a loop each lane leaves on its own
+    /// ([`own_loop_tests`]), where an exchange asks for the program again with one bank
+    /// (`one_bank_asked`: [`Stop::OneBank`]).
+    bank_tests: Vec<bool>,
+    one_bank_asked: bool,
     lane_batch: HashMap<(usize, usize), V>,
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
@@ -2698,9 +2717,22 @@ thread_local! {
 /// Whether the host GPU is NVIDIA's; see [`set_host_nvidia`].
 static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The group memory a host has at the most, in dwords: 32 KiB.
+fn host_lds_dwords() -> u32 {
+    #[cfg(test)]
+    if let Some(dwords) = TEST_LDS_DWORDS.get() {
+        return dwords;
+    }
+    8192
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: the group barriers the lowering added for its own dwords.
+    /// For tests on this thread: the waits the last lowering's two banks left out.
+    pub(super) static TEST_WAITS_LEFT_OUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// For tests on this thread: the group memory a host has, in dwords ([`host_lds_dwords`]).
+    pub(super) static TEST_LDS_DWORDS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_MEETINGS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
@@ -3417,6 +3449,7 @@ impl<'a> Lower<'a> {
         ask: &'a HashSet<usize>,
         together: &'a HashSet<usize>,
         wavewise: &'a HashSet<usize>,
+        one_bank: bool,
     ) -> Self {
         let p = x.p;
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
@@ -3476,6 +3509,11 @@ impl<'a> Lower<'a> {
         let mut alike: Option<super::alike::Alike> = None;
         let mut batch_slots: Option<(u32, u32)> = None;
         let mut second_pair: Option<u32> = None;
+        // with `exchange` and `one_wait_exchange`: where the first bank starts and how many dwords
+        // it takes; how far past it the second lies
+        let mut first_bank: Option<(u32, u32)> = None;
+        let mut bank_stride: Option<u32> = None;
+        let mut bank_tests = Vec::new();
         let mut gone_slot: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
@@ -3624,6 +3662,9 @@ impl<'a> Lower<'a> {
                                     if super::paired_lane_reads() && group > 32 && s.lds_dwords + pairs <= 8000 {
                                         second_pair = Some(pairs);
                                         s.lds_dwords += pairs;
+                                    } else if super::one_wait_exchange() && group > 32 && !LOCAL_WAVES.get() && !one_bank {
+                                        // (the second bank goes past all other dwords, below)
+                                        first_bank = Some((s.lds_dwords - pairs, pairs));
                                     }
                                 }
                                 // by hash: a dword for each lane read of the block that has
@@ -3655,6 +3696,17 @@ impl<'a> Lower<'a> {
             if group > 32 && !fixed.left.is_empty() {
                 gone_slot = Some(s.lds_dwords);
                 s.lds_dwords += group.div_ceil(32);
+            }
+            // the second bank of exchange dwords, where the group memory still fits the host's
+            // 32 KiB; else the one bank and both waits (and not where the loops each lane leaves
+            // on its own are unknown: an indirect exit)
+            if let Some((first, pairs)) = first_bank
+                && s.lds_dwords + pairs <= host_lds_dwords()
+                && let Some(tests) = own_loop_tests(x.st)
+            {
+                bank_stride = Some(s.lds_dwords - first);
+                s.lds_dwords += pairs;
+                bank_tests = tests;
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
@@ -3804,6 +3856,11 @@ impl<'a> Lower<'a> {
             alike: if exchange.as_ref().is_some_and(|e| !e.1) && !LOCAL_WAVES.get() { alike } else { None },
             batch_slots: if LOCAL_WAVES.get() { None } else { batch_slots },
             second_pair: if LOCAL_WAVES.get() { None } else { second_pair },
+            bank_stride,
+            bank_adds: HashSet::new(),
+            bank_waits: HashSet::new(),
+            bank_tests,
+            one_bank_asked: false,
             lane_batch: HashMap::new(),
             own_bits,
             own_turns,
@@ -4621,6 +4678,14 @@ impl<'a> Lower<'a> {
             if !more.is_subset(&self.agree) {
                 return Err(Stop::Agree(more));
             }
+        }
+        if self.one_bank_asked {
+            return Err(Stop::OneBank);
+        }
+        if let Some(stride) = self.bank_stride {
+            let _left_out = self.s.m.ping_pong_exchanges(stride, &self.bank_adds, &self.bank_waits);
+            #[cfg(test)]
+            TEST_WAITS_LEFT_OUT.set(_left_out);
         }
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
@@ -6540,13 +6605,13 @@ impl<'a> Lower<'a> {
     }
 
     /// A group barrier with an LDS fence in `block`.
-    fn group_sync(&mut self, block: usize) {
+    fn group_sync(&mut self, block: usize) -> V {
         self.meets.push(self.ir_block(block));
         #[cfg(test)]
         TEST_MEETINGS.set(TEST_MEETINGS.get() + 1);
         let mode = self.s.m.i32(MEETING_MODE);
         let void = self.s.t.void;
-        self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode])
     }
 
     /// The IR block whose lowering made DXIL block `block`: the block being lowered, or an
@@ -6581,7 +6646,7 @@ impl<'a> Lower<'a> {
             return (lo, hi);
         }
         // the pair of dwords of this thread's console wave: its half's, then both
-        let pair = self.exchange_pair(slot);
+        let pair = self.exchange_bank(at, slot);
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
@@ -6596,9 +6661,43 @@ impl<'a> Lower<'a> {
         let p1 = self.s.m.element(at, lds, k1);
         let lo = self.s.m.load(at, p0);
         let hi = self.s.m.load(at, p1);
-        // the slots are written again only after every thread read them
-        self.group_sync(at);
+        // the slots are written again only after every thread read them (with two banks the next
+        // exchange's wait sees to that: [`Self::exchange_bank`])
+        let wait = self.group_sync(at);
+        self.wait_of_a_bank(pair, wait);
         (lo, hi)
+    }
+
+    /// The first exchange dword of this thread's console wave for one exchange: with
+    /// `bank_stride`, a `pair + 0` that `bitcode::Module::ping_pong_exchanges` turns into the bank
+    /// this exchange takes, else the pair itself.
+    fn exchange_bank(&mut self, at: usize, slot: u32) -> V {
+        let pair = self.exchange_pair(slot);
+        if self.bank_stride.is_none() {
+            return pair;
+        }
+        // In the test of a loop each lane leaves on its own the host waves of a console wave may
+        // exchange a different number of times, and would then take different banks. The program is
+        // lowered again with one bank and both waits ([`Stop::OneBank`]).
+        if self.bank_tests.get(self.ir_block(at)).copied().unwrap_or(false) {
+            self.one_bank_asked = true;
+        }
+        let zero = self.s.m.i32(0);
+        let base = self.s.m.bin(at, Bin::Add, pair, zero);
+        if let V::Inst(id) = base {
+            self.bank_adds.insert(id);
+        }
+        base
+    }
+
+    /// The wait after an exchange's loads, left out with two banks: only where the exchange took
+    /// its dwords from [`Self::exchange_bank`].
+    fn wait_of_a_bank(&mut self, base: V, wait: V) {
+        if let (V::Inst(add), V::Inst(wait)) = (base, wait)
+            && self.bank_adds.contains(&add)
+        {
+            self.bank_waits.insert(wait);
+        }
     }
 
     /// [`Self::exchange_halves`] of `a` and of `b`, both made before either is asked: with a
@@ -12951,7 +13050,7 @@ impl<'a> Lower<'a> {
                     }
                     let cl = self.console_lane();
                     let is = self.s.m.cmp(self.cur, pred::EQ, cl, lane);
-                    let k = self.exchange_pair(slot);
+                    let k = self.exchange_bank(self.cur, slot);
                     let at = self.begin_guarded(Some(is));
                     let lds = self.s.lds();
                     let ptr = self.s.m.element(self.cur, lds, k);
@@ -12961,7 +13060,8 @@ impl<'a> Lower<'a> {
                     self.group_sync(c2);
                     let ptr = self.s.m.element(c2, lds, k);
                     let r = self.s.m.load(c2, ptr);
-                    self.group_sync(c2);
+                    let wait = self.group_sync(c2);
+                    self.wait_of_a_bank(k, wait);
                     return int(self, r);
                 }
                 let r = self.read_lane(a, lane);

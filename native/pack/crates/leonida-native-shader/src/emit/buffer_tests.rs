@@ -123,7 +123,7 @@ pub(super) mod gpu {
     use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
     use crate::{io, ir, resource, structure};
 
-    const S_ENDPGM: u32 = 0xBF81_0000;
+    pub(in crate::emit) const S_ENDPGM: u32 = 0xBF81_0000;
 
     /// SOP1 `s_mov_b32 sdst, src0`.
     const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
@@ -131,12 +131,12 @@ pub(super) mod gpu {
     }
 
     /// SMEM `s_load_dwordx4 s[dst:dst+3], s[base:base+1], 0` (soffset = null).
-    const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+    pub(in crate::emit) const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
         [0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1), 125 << 25]
     }
 
     /// VOP1 `op vdst, src0` (`src0`: 0..105 = SGPR, 256..511 = VGPR).
-    const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+    pub(in crate::emit) const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
         0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
     }
 
@@ -375,7 +375,7 @@ pub(super) mod gpu {
         }
     }
 
-    fn device(warp: bool) -> Result<Host, String> {
+    pub(in crate::emit) fn device(warp: bool) -> Result<Host, String> {
         if !warp && std::env::var("LEONIDA_NATIVE_TEST_CARD").as_deref() != Ok("1") {
             return Err("this PC's card is only for tests by hand (LEONIDA_NATIVE_TEST_CARD=1)".into());
         }
@@ -409,7 +409,7 @@ pub(super) mod gpu {
         }
     }
 
-    fn buffer(device: &ID3D12Device, bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+    pub(in crate::emit) fn buffer(device: &ID3D12Device, bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
         let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -433,7 +433,7 @@ pub(super) mod gpu {
         r.expect("a buffer")
     }
 
-    fn transition(r: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
+    pub(in crate::emit) fn transition(r: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
         D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
