@@ -1399,6 +1399,10 @@ The lines of the first commit that named somebody, with their numbers there. The
 - The ends of a ray, and the largest of the numbers in place of each by itself (`SOUND_ENDS`): after larp (`github.com/larpcity/larp`, `d6aba2a66` and `e3f65345c`,
   gamingwithhomie, GPL-3.0-or-later), which has it from KittenSX's guard in his version of RADV (Mesa, MIT).
 
+`../crates/leonida-shader/src/emit/lower.rs` (`Lower::med3`, `LEONIDA_MEDIAN_BITS`)
+
+- After larp (`github.com/larpcity/larp`, `4e9b07ab4`, gamingwithhomie, GPL-3.0-or-later), which has it from Battlemage Unified (`c80bb985`, Fuad).
+
 `../crates/leonida-shader/src/emit/lower/joined_adds.rs` (`LEONIDA_JOINED_ADDITIONS`)
 
 - That the threads which add to one counter in that program do it once, with their sum, and what it spared an Arc B580: after larp (`github.com/larpcity/larp`,

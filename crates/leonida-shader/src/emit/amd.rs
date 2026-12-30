@@ -798,8 +798,20 @@ pub(super) fn joins_additions(hash: u64) -> bool {
     JOINED_ADDITIONS.on() && hash == BINNED_RAYS
 }
 
-/// The forms that take some programs only, a Radeon's and the last two an Intel card's, for the log and for the first start's list.
-pub fn forms_by_program() -> [(&'static str, bool); 6] {
+/// `LEONIDA_MEDIAN_BITS`: on an Intel card under Windows, a median of three floats takes the smallest number where one of them is none by a choice between
+/// the bits of the two, not between the floats (`lower.rs`, `Lower::med3`). Intel's compiler is said to make one of its own minimums or maximums of that
+/// choice and of those before it, which gives another answer for what is no number: that then reached a target of the picture. The same value on every
+/// card, to the bit. The programs without such a median keep their keys ([`keyed`]).
+// Adapted: see native/NOTICE.md.
+pub static MEDIAN_BITS: AmdForm = AmdForm::on_intel("LEONIDA_MEDIAN_BITS");
+
+/// Whether `program` has a median of three floats, as far as its key goes.
+fn takes_medians(program: &crate::native::NativeProgram) -> bool {
+    crate::gfx10::has_instruction(&program.patched_code(), |name| matches!(name, "v_med3_f32" | "v_med3_f16"))
+}
+
+/// The forms that take some programs only, a Radeon's and the last three an Intel card's, for the log and for the first start's list.
+pub fn forms_by_program() -> [(&'static str, bool); 7] {
     [
         (UPPER_LANES.name(), upper_lanes()),
         (NEST_JOINS.name(), NEST_JOINS.on()),
@@ -807,6 +819,7 @@ pub fn forms_by_program() -> [(&'static str, bool); 6] {
         (FAST_GRAPHICS.name(), FAST_GRAPHICS.asked() == Some(true) && host_amd()),
         (SOUND_ON_INTEL, intels_sound_rays()),
         (JOINED_ADDITIONS.name(), JOINED_ADDITIONS.on()),
+        (MEDIAN_BITS.name(), MEDIAN_BITS.on()),
     ]
 }
 
@@ -824,6 +837,7 @@ pub(super) fn keyed(digest: [u8; 32], hash: u64, program: Option<&crate::native:
         (SOUND_ON_INTEL, intels_sound_rays() && super::sites::listed(hash)),
         // (with what makes them, which no other program's key takes)
         (JOINED_ADDS, joins_additions(hash)),
+        (MEDIAN_BITS.name(), MEDIAN_BITS.on() && program.is_none_or(takes_medians)),
     ];
     keyed_with(digest, &made)
 }
@@ -1329,10 +1343,10 @@ mod tests {
             got
         };
         for rx_9000 in [false, true] {
-            assert_eq!(on(false, rx_9000), ([false; 6], [7; 32]), "NVIDIA's");
+            assert_eq!(on(false, rx_9000), ([false; 7], [7; 32]), "NVIDIA's");
         }
-        assert_eq!(on(true, false).0, [true, true, false, false, false, false]);
-        assert_eq!(on(true, true).0, [true, true, true, false, false, false], "the fast graphics only where they are asked for");
+        assert_eq!(on(true, false).0, [true, true, false, false, false, false, false]);
+        assert_eq!(on(true, true).0, [true, true, true, false, false, false, false], "the fast graphics only where they are asked for");
         assert_ne!(on(true, false).1, [7; 32], "code that does not decode goes through lanes, as far as the key goes");
         assert!(!nests_joins(NESTED_PROGRAM), "not on this thread's own host, no Radeon");
         // Which are on, not which there are, makes the key.
@@ -1354,7 +1368,9 @@ mod tests {
         let others = [1, HISTOGRAMS, NESTED_PROGRAM, WHOLE_WAVE_PROGRAMS[1]];
         let on = |amd: bool, intel: bool| {
             (TEST_HOST_AMD.set(Some(amd)), TEST_HOST_INTEL.set(Some(intel)));
-            let another = |list: &[u64]| list.iter().filter(|&&hash| keyed([7; 32], hash, None) != [7; 32]).count();
+            // (Without a program at hand it may have a median, on an Intel card.)
+            let as_it_was = keyed_with([7; 32], &[(MEDIAN_BITS.name(), MEDIAN_BITS.on())]);
+            let another = |list: &[u64]| list.iter().filter(|&&hash| keyed([7; 32], hash, None) != as_it_was).count();
             let got = (RAY_SOUND.on(), intels_sound_rays(), key_state().contains("; LEONIDA_RAY_SOUND 1"), another(&tracing), another(&others));
             (TEST_HOST_AMD.set(None), TEST_HOST_INTEL.set(None));
             got
@@ -1382,6 +1398,34 @@ mod tests {
             assert_eq!(got, (intel, false), "AMD {amd}, Intel {intel}");
             assert_eq!(keys[0] != keys[1], intel);
             assert!(!said, "nothing is said of all of a card's programs");
+        }
+    }
+
+    /// An Intel card's programs with a median of floats have a key of their own for it, its others and those of other makers' cards none.
+    #[test]
+    fn an_intel_cards_medians_are_in_the_keys_of_what_has_one_alone() {
+        use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+        if MEDIAN_BITS.asked().is_some() || HELPER_AT_ENTRY.asked().is_some() || UPPER_LANES.asked().is_some() {
+            return; // (a form's switch set where the tests run)
+        }
+        // v_med3_f32 v0, v1, 0, 1.0; or a move in its place.
+        let program = |words: &[u32]| NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [1; 3] }),
+            code: words.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let (median, none) = (program(&[0xD557_0000, 0x101 | 128 << 9 | 242 << 18]), program(&[0x7E00_0280]));
+        assert!(takes_medians(&median) && !takes_medians(&none));
+        for (amd, intel) in [(false, true), (false, false)] {
+            (TEST_HOST_AMD.set(Some(amd)), TEST_HOST_INTEL.set(Some(intel)));
+            let own = [&median, &none].map(|p| keyed([7; 32], 1, Some(p)) != [7; 32]);
+            let said = key_state().contains(MEDIAN_BITS.name());
+            (TEST_HOST_AMD.set(None), TEST_HOST_INTEL.set(None));
+            assert_eq!((own, said), ([intel, false], false), "Intel {intel}");
         }
     }
 

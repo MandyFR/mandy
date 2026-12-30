@@ -7616,6 +7616,15 @@ impl<'a> Lower<'a> {
         let nan_3 = self.is_nan_f32(third);
         let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
         let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_3);
+        // option-only: begin
+        // (between their bits, on an Intel card: `amd::MEDIAN_BITS`)
+        if super::amd::MEDIAN_BITS.on() {
+            self.s.m.median_bits = true;
+            let (least, median) = (self.as_int(least), self.as_int(median));
+            let bits = self.s.m.select(c, nan, least, median);
+            return self.as_float(bits);
+        }
+        // option-only: end
         self.s.m.select(c, nan, least, median)
     }
 
