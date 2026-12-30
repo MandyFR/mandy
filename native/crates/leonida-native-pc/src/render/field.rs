@@ -237,9 +237,21 @@ impl Field {
         self.lock().leaving.push_back((now, at, bytes, Of { addresses: false, memory: true }));
     }
 
-    pub(super) fn frame(&self, now: u64) {
+    /// Since when the first of what was given back waits, and how many bytes of memory all of it has.
+    pub(super) fn waits(&self) -> Option<(u64, u64)> {
+        let b = self.lock();
+        b.leaving.front().map(|first| (first.0, b.leaving.iter().filter(|l| l.3.memory).map(|l| l.2).sum()))
+    }
+
+    /// When the last of what [`Self::frame`] lets go, called with the same, was given back.
+    pub(super) fn goes(&self, now: u64, until: u64) -> Option<u64> {
+        self.lock().leaving.iter().map(|l| l.0).take_while(|since| since + FRAMES <= now && *since < until).last()
+    }
+
+    /// A frame ended. `until`: nothing goes that was given back in that frame or later, whatever its time is.
+    pub(super) fn frame(&self, now: u64, until: u64) {
         let mut b = self.lock();
-        while b.leaving.front().is_some_and(|(since, ..)| since + FRAMES <= now) {
+        while b.leaving.front().is_some_and(|(since, ..)| since + FRAMES <= now && *since < until) {
             let (_, at, bytes, of) = b.leaving.pop_front().expect("just seen");
             if of.memory {
                 for n in blocks_of(at, bytes) {
@@ -332,9 +344,9 @@ mod tests {
         // What is given back stays as it is for the lists of some frames, and joins its neighbours then.
         f.leave(b, TILE, 10);
         f.leave(a, 100, 10);
-        f.frame(9 + FRAMES);
+        f.frame(9 + FRAMES, u64::MAX);
         assert_eq!(f.take(8).unwrap(), 512 + TILE + BLOCK);
-        f.frame(10 + FRAMES);
+        f.frame(10 + FRAMES, u64::MAX);
         assert_eq!(f.take(256 + TILE).unwrap(), 0);
         // The last tile is nobody's, and what does not fit is refused.
         assert!(f.take(64 << 20).is_err());
@@ -358,8 +370,8 @@ mod tests {
         let at = f.take(3 * BLOCK).unwrap();
         gpu.write_buffer(f.resource(), at + BLOCK, &[5; 8]);
         f.leave(at, 3 * BLOCK, 1);
-        f.frame(1 + FRAMES);
-        f.frame(1 + FRAMES + 10 * KEPT);
+        f.frame(1 + FRAMES, u64::MAX);
+        f.frame(1 + FRAMES + 10 * KEPT, u64::MAX);
         assert_eq!(f.bytes(), (0, 3 * BLOCK));
         assert_eq!(gpu.read_buffer(f.resource(), at + BLOCK, 8), [5; 8], "what was there is there still");
         assert_eq!((f.take(BLOCK).unwrap(), f.bytes().1), (at, 3 * BLOCK), "the next piece needs no more");
@@ -375,32 +387,32 @@ mod tests {
         assert_eq!((low, high, last, f.bytes().1), (0, BLOCK - 256, 2 * BLOCK - 256, 3 * BLOCK));
         gpu.write_buffer(f.resource(), high + 1024, &[5; 8]);
         f.leave(high, BLOCK, 100);
-        f.frame(100 + FRAMES);
+        f.frame(100 + FRAMES, u64::MAX);
         // A smaller one fits in its place, where there is memory, so the first two blocks stay in use and the third does by the last piece.
         let small = f.take(4096).unwrap();
         assert_eq!(small, high);
         f.leave(last, BLOCK / 2, 101);
-        f.frame(101 + FRAMES);
-        f.frame(100 + FRAMES + KEPT);
+        f.frame(101 + FRAMES, u64::MAX);
+        f.frame(100 + FRAMES + KEPT, u64::MAX);
         assert_eq!(f.bytes().1, 3 * BLOCK, "a moment too early");
-        f.frame(101 + FRAMES + KEPT);
+        f.frame(101 + FRAMES + KEPT, u64::MAX);
         assert_eq!(f.bytes(), (BLOCK - 256 + 4096, 2 * BLOCK));
         assert_eq!(gpu.read_buffer(f.resource(), 2 * BLOCK + 64, 4), [0; 4], "nothing is behind it");
-        f.frame(102 + FRAMES + KEPT);
+        f.frame(102 + FRAMES + KEPT, u64::MAX);
         assert!(f.lock().gone.is_empty(), "the heap is gone when the queue has come by");
         // What lies there next has memory again. A block that was used in between is not taken for empty since the first time.
         let again = f.take(2 * BLOCK).unwrap();
         gpu.write_buffer(f.resource(), again + BLOCK, &[6; 8]);
         assert_eq!(gpu.read_buffer(f.resource(), again + BLOCK, 8), [6; 8]);
         f.leave(again, 2 * BLOCK, 1000);
-        f.frame(1000 + FRAMES);
+        f.frame(1000 + FRAMES, u64::MAX);
         let third = f.take(2 * BLOCK).unwrap();
         assert_eq!(third, again);
         f.leave(third, 2 * BLOCK, 1200);
-        f.frame(1200 + FRAMES);
-        f.frame(1000 + FRAMES + KEPT);
+        f.frame(1200 + FRAMES, u64::MAX);
+        f.frame(1000 + FRAMES + KEPT, u64::MAX);
         assert!(f.bytes().1 > 2 * BLOCK);
-        f.frame(1200 + FRAMES + KEPT);
+        f.frame(1200 + FRAMES + KEPT, u64::MAX);
         assert_eq!(f.bytes(), (BLOCK - 256 + 4096, 2 * BLOCK));
         // Addresses alone, with memory for a part of them.
         let bare = f.take_bare(20 << 20).unwrap();
@@ -408,13 +420,13 @@ mod tests {
         f.back(bare + BLOCK + 512, 100).unwrap();
         let with = f.bytes().1;
         f.leave_memory(bare + BLOCK, 100, 2000);
-        f.frame(2000 + FRAMES);
-        f.frame(2000 + FRAMES + KEPT);
+        f.frame(2000 + FRAMES, u64::MAX);
+        f.frame(2000 + FRAMES + KEPT, u64::MAX);
         assert_eq!(f.bytes().1, with, "the other one is still there");
         f.leave_memory(bare + BLOCK + 512, 100, 2500);
         f.leave_bare(bare, 20 << 20, 2500);
-        f.frame(2500 + FRAMES);
-        f.frame(2500 + FRAMES + KEPT);
+        f.frame(2500 + FRAMES, u64::MAX);
+        f.frame(2500 + FRAMES + KEPT, u64::MAX);
         assert_eq!(f.bytes(), (BLOCK - 256 + 4096, 2 * BLOCK));
         let said = gpu.complaints();
         assert!(said.is_empty(), "{said:?}");

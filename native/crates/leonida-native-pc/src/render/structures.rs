@@ -103,7 +103,8 @@ impl Renderer {
             self.space.va(title)
         };
         let (_, built) = self.rays.at(at)?;
-        Some((at, built?.sum))
+        let built = built?;
+        self.rays.may_be_traced(at).then_some((at, built.sum))
     }
 }
 
@@ -241,7 +242,9 @@ impl Recorder {
         let r = self.shared();
         // SAFETY: the caller's.
         match unsafe { self.structure_named(n, i, entry) } {
-            Some(at) if r.rays.at(at).is_some_and(|(_, built)| built.is_some()) => at,
+            Some(at) if r.rays.at(at).is_some_and(|(_, built)| built.is_some()) => {
+                if r.rays.may_be_traced(at) { at } else { r.rays.nothing }
+            }
             // (Nothing is shown there, or nobody built it. While a world loads the engine's programs name structures it has memory for and has never
             // had built: there is nothing in them.)
             other => {
@@ -280,6 +283,11 @@ impl Recorder {
             };
             if r.rays.at(at).is_none_or(|(_, built)| built.is_none()) {
                 r.why_of("work left out: its structure for rays is not built yet", || format!("{at:#x}, {}", self.traces(v.entry)));
+                return true;
+            }
+            // (Asked of one that is there alone: it counts as traced then.)
+            if !r.rays.may_be_traced(at) {
+                r.why_of("work left out: its instances are too old", || format!("{at:#x}, {}", self.traces(v.entry)));
                 return true;
             }
         }

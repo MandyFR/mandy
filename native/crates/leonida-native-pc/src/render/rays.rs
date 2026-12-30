@@ -16,6 +16,7 @@ use std::hash::Hasher;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
@@ -43,6 +44,23 @@ const OPEN: u64 = 3;
 /// dealt out again after [`super::field::FRAMES`] at the earliest.)
 const GOES: u64 = OPEN + 1;
 const _: () = assert!(GOES < super::field::FRAMES && OPEN < super::field::FRAMES);
+/// A structure of instances that was built or that rays went through in the last so many frames keeps what it may name ([`Rays::held`]). (Some may be traced now and
+/// then only.)
+const LATELY: u64 = 30;
+/// But if it is not built anew, not for longer than so many frames and so long once so much waits: the engine gives nothing back that it still wants, and memory would run
+/// out. (A picture that stands still is traced and not built anew for minutes. Little is given back meanwhile, and that may wait.)
+const HELD: Held = Held { frames: 300, long: Duration::from_secs(5), bytes: 64 << 20 };
+/// The same on a card that is short of memory. (In our own logs the engine gave back up to some 600 MiB of structures and triangles within 300 frames.)
+const LATELY_SHORT: u64 = 12;
+const HELD_SHORT: Held = Held { frames: 30, long: Duration::from_secs(1), bytes: 16 << 20 };
+struct Held {
+    frames: u64,
+    long: Duration,
+    bytes: u64,
+}
+const _: () = assert!(LATELY >= super::field::FRAMES && LATELY_SHORT >= super::field::FRAMES);
+/// So many frames after a build all lists are through that may have what was there before it: one may be open for some frames, and another wait behind it as long.
+const SETTLES: u64 = 2 * OPEN + 1;
 /// What the list of places says of a structure whose triangles are not kept. (Of memory without one it says [`NOWHERE`].)
 /// (Beyond this one: like every word it has a number in its last eight bits, [`Rays::word`], which is never nought here.)
 const UNKEPT: u32 = NOWHERE << 8;
@@ -386,6 +404,64 @@ struct Taken {
     word: u32,
 }
 
+/// A structure of instances, as far as rays go through it. What it was built of may be given back meanwhile, and nothing in it knows of that.
+#[derive(Clone, Copy, Debug)]
+struct Top {
+    /// The frame in which it was built last, when that was, and the frame of the build before.
+    built: u64,
+    when: Instant,
+    before: Option<u64>,
+    /// A build that all lists are through with which may have what was there before it; and the next one of these, once it is long enough ago.
+    settled: Option<u64>,
+    coming: Option<u64>,
+    /// In which frame a program was given it last.
+    traced: Option<u64>,
+    /// What it names was wanted for too long ([`HELD`]): no program gets it until it is built again.
+    over: bool,
+    /// The engine gave it back.
+    gone: bool,
+}
+
+impl Top {
+    fn new(now: u64) -> Top {
+        Top { built: now, when: Instant::now(), before: None, settled: None, coming: Some(now), traced: None, over: false, gone: false }
+    }
+
+    fn is_built(&mut self, now: u64) {
+        if self.built != now {
+            self.before = Some(self.built);
+        }
+        (self.built, self.when, self.over, self.gone) = (now, Instant::now(), false, false);
+        self.coming.get_or_insert(now);
+    }
+
+    /// Whether a program may get it. `clean`: what was built before that frame may name something that is gone. In the frame of a build a list may go through what was
+    /// there before: lists are not always recorded in the order in which the card runs them.
+    fn is_good(&self, clean: u64, now: u64) -> bool {
+        !self.over && self.built >= clean && (self.built != now || self.before.is_none_or(|before| before >= clean))
+    }
+
+    /// Built or traced within the last so many frames.
+    fn is_used(&self, frames: u64, now: u64) -> bool {
+        self.traced.map_or(self.built, |traced| traced.max(self.built)) + frames > now
+    }
+
+    /// Whether what waits for it, since a frame and of so many bytes, has waited too long.
+    fn holds_too_long(&self, (since, bytes): (u64, u64), most: &Held, now: u64) -> bool {
+        #[cfg(test)]
+        if TEST_AGED.get() {
+            return since + most.frames <= now;
+        }
+        since + most.frames <= now && bytes >= most.bytes && self.when.elapsed() >= most.long
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// As if every structure of instances of this thread's had been built long ago by the clock, and much waited for it ([`HELD`]).
+    static TEST_AGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Given back, but still a structure for the card.
 #[derive(Debug)]
 struct Fading {
@@ -599,6 +675,10 @@ pub(crate) struct Rays {
     fading: Mutex<Vec<Fading>>,
     /// The stretch the engine deals out by itself.
     dealt: Mutex<Vec<(u64, u64)>>,
+    /// Structures of instances. (A few. Locked after `taken`, where both are.)
+    tops: Mutex<HashMap<u64, Top>>,
+    /// Instances built from this frame on name nothing that is gone.
+    clean: AtomicU64,
     pub(super) signature: ID3D12RootSignature,
     programs: Vec<ID3D12PipelineState>,
     /// A structure with no instances, for programs whose own is not there.
@@ -799,6 +879,8 @@ impl Rays {
             taken: Mutex::default(),
             fading: Mutex::default(),
             dealt: Mutex::default(),
+            tops: Mutex::default(),
+            clean: AtomicU64::new(0),
             signature,
             programs,
             frame: AtomicU64::new(0),
@@ -1050,8 +1132,66 @@ impl Rays {
         text
     }
 
+    fn tops(&self) -> MutexGuard<'_, HashMap<u64, Top>> {
+        self.tops.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Rays are about to go through the structure at `address`: whether they may. A structure of instances names others by their addresses, and stays as it is until it is
+    /// built again. If one of those is given back meanwhile, its memory goes and its place is somebody else's, and rays run into that. The engine builds its instances
+    /// anew all the time as it draws the world; what it does behind a map or a loading nobody has seen. So what may be named by one that is traced stays ([`Self::held`]),
+    /// and one that is older than something that went is given to no program until it is built again, and the frame of that build is over ([`Top::is_good`]).
+    pub(super) fn may_be_traced(&self, address: u64) -> bool {
+        let at = address.wrapping_sub(self.structures.va);
+        let mut tops = self.tops();
+        let now = self.frame.load(Relaxed);
+        // (Those of geometry are no concern of this: no program gets one.)
+        let Some(top) = tops.get_mut(&at) else { return true };
+        if !top.is_good(self.clean.load(Relaxed), now) {
+            self.seen.ages.kept.fetch_add(1, Relaxed);
+            return false;
+        }
+        top.traced = Some(now);
+        self.seen.ages.lately.fetch_max(now.saturating_sub(top.built) + 1, Relaxed);
+        true
+    }
+
+    /// So many frames after a structure was given back an instance that is built may still find it in the list of places: until it is struck out there, and one more, for
+    /// the frame in which that is. (The card strikes it out in a list of the frame [`GOES`] later, which may wait for [`OPEN`] frames.)
+    fn named(&self) -> u64 {
+        if self.card_keeps() { GOES + OPEN + 1 } else { super::field::FRAMES + 1 }
+    }
+
+    /// Before which frame something has to be given back to go now, for all that rays may still find it by: a structure of instances that was built or traced lately has to
+    /// be built after the last frame in which it could name it, and the lists from before have to be through.
+    fn held(&self, tops: &mut HashMap<u64, Top>, now: u64) -> u64 {
+        use super::field::FRAMES;
+        let could_name = |built: u64| (built + 1).saturating_sub(self.named());
+        // (Never sooner than nobody can name it any more: or what is built in this frame would be older than what goes in it.)
+        let mut until = could_name(now);
+        let (lately, most) = if super::card::short() { (LATELY_SHORT, &HELD_SHORT) } else { (LATELY, &HELD) };
+        let waits = [&self.structures, &self.pool].into_iter().filter_map(Field::waits).reduce(|a, b| (a.0.min(b.0), a.1 + b.1));
+        tops.retain(|_, top| !top.gone || top.is_used(FRAMES, now));
+        for top in tops.values_mut() {
+            if let Some(coming) = top.coming.filter(|coming| coming + SETTLES <= now) {
+                top.settled = Some(coming);
+                top.coming = (top.built > coming).then_some(top.built);
+            }
+            if waits.is_some_and(|waits| waits.0 >= could_name(top.built) && top.holds_too_long(waits, most, now)) {
+                top.over = true;
+            }
+            if top.is_used(if top.over || top.gone { FRAMES } else { lately }, now) {
+                // (Before it was built for the first time it named nothing.)
+                until = until.min(could_name(top.settled.or(top.coming).unwrap_or(top.built)));
+            }
+        }
+        until
+    }
+
     fn leaves(&self, at: u64, t: &Taken, now: u64) {
         self.counts.given_back.fetch_add(1, Relaxed);
+        if let Some(top) = self.tops().get_mut(&at) {
+            top.gone = true;
+        }
         // The list of places keeps it: until its memory goes ([`Rays::frame`]), or until a list of ours strikes it out ([`Rays::gone`]), behind all that name it. The
         // engine gives a structure back a frame or two after its last use, and the card may be two frames behind. (Until 12-24 it was struck out at once, and what
         // it belonged to was missing from reflections for a frame.)
@@ -1149,6 +1289,12 @@ impl Rays {
             t.beside = self.pool.take(bytes).ok().map(|place| (place, bytes));
         }
         let first = t.built.replace(built).is_none();
+        if varies {
+            let mut tops = self.tops();
+            // (The frame may have ended since. Under this lock its number may still go on, but what follows from that waits: [`Self::frame`].)
+            let now = self.frame.load(Relaxed);
+            tops.entry(at).or_insert_with(|| Top::new(now)).is_built(now);
+        }
         let place = t.beside.map(|(place, _)| place as u32);
         // (Built again where it is it keeps its word, as long as what is beside it stays where it is. One of instances has none, whatever was there before.)
         if first || varies || t.word == NOWHERE || t.word & UNKEPT != place.unwrap_or(UNKEPT) {
@@ -1277,8 +1423,17 @@ impl Rays {
             // (Until the card is through with every list that takes its word away, the last of them too: nobody gets the same word before that ([`Self::word`]).)
             self.fading().retain(|f| f.gone.is_none() || f.told + super::field::FRAMES > now);
         }
-        self.structures.frame(now);
-        self.pool.frame(now);
+        let fields = [&self.structures, &self.pool];
+        let until = {
+            // (Under one lock: who asks for one meanwhile is seen here, or sees what goes.)
+            let mut tops = self.tops();
+            let until = self.held(&mut tops, now);
+            if let Some(last) = fields.into_iter().filter_map(|field| field.goes(now, until)).max() {
+                self.clean.fetch_max(last + self.named(), Relaxed);
+            }
+            until
+        };
+        fields.into_iter().for_each(|field| field.frame(now, until));
         // (The lock goes at the end of the statement: whoever gives a buffer up while it records does not wait until others are freed.)
         let done: Vec<_> = self.old.lock().unwrap_or_else(|e| e.into_inner()).extract_if(.., |(since, _)| *since + super::field::FRAMES <= now).map(|(_, buffer)| buffer).collect();
         if !done.is_empty() {
@@ -1319,7 +1474,7 @@ impl Rays {
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
-             {} sizes asked, {} taken, {} given back, {} without memory; geometries with nothing to build: {} by their records, {} for want of corners, beside full ones in {} structures; {} times one was named before it was built, {} times none was named; \
+             {} sizes asked, {} taken, {} given back, {} without memory; geometries with nothing to build: {} by their records, {} for want of corners, beside full ones in {} structures; {} times one was named before it was built, {} times none was named; {}{}; \
              {}; at most in a frame since the last line: \
              {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted; \
              the builds work in {} buffers of {} MiB{}",
@@ -1347,6 +1502,8 @@ impl Rays {
             n(&c.beside_full),
             n(&c.early),
             n(&c.nameless),
+            self.seen.ages.of_a_line(),
+            self.seen.ages.kept_in_words(),
             in_words(self.left_out()),
             c.materials.swap(0, Relaxed),
             c.files_new.swap(0, Relaxed),
@@ -1450,6 +1607,43 @@ struct Seen {
     buffer: ID3D12Resource,
     _heap: Option<ID3D12Heap>,
     words: usize,
+    ages: Arc<Ages>,
+}
+
+/// How old structures of instances are when rays go through them, in frames since their build ([`Rays::may_be_traced`]). (Here, for the report on a lost card. Of frames
+/// that count, `ends.rs`: in a loading they are fewer than the engine's.)
+#[derive(Default)]
+struct Ages {
+    /// The most since the last line of the log, what that line said, and the most of all before it; each one more than it is, for nought is that no ray went through any.
+    lately: AtomicU64,
+    said: AtomicU64,
+    ever: AtomicU64,
+    /// Times a program got nothing in the place of instances that may name what is gone.
+    kept: AtomicU64,
+}
+
+impl Ages {
+    fn of_a_line(&self) -> String {
+        let most = self.lately.swap(0, Relaxed);
+        self.said.store(most, Relaxed);
+        self.ever.fetch_max(most, Relaxed);
+        most.checked_sub(1).map_or_else(|| "no instances traced".into(), |most| format!("instances traced up to {most} frames after they were built"))
+    }
+
+    fn kept_in_words(&self) -> String {
+        match self.kept.load(Relaxed) {
+            0 => String::new(),
+            times => format!(", {times} times rays were kept from instances that were too old"),
+        }
+    }
+
+    /// For the report: of the last frames, and of all.
+    fn in_words(&self) -> String {
+        let [lately, said, ever] = [&self.lately, &self.said, &self.ever].map(|n| n.load(Relaxed));
+        let lately = lately.max(said);
+        let says = |n: u64| n.checked_sub(1).map_or_else(|| "none".into(), |n| n.to_string());
+        format!("; frames from the build of instances to rays through them: {} lately, {} at the most{}", says(lately), says(lately.max(ever)), self.kept_in_words())
+    }
 }
 
 /// Those of the renderer that was made last, for the report on a lost card.
@@ -1463,7 +1657,7 @@ thread_local! {
 impl Seen {
     fn new(device: &ID3D12Device) -> Result<Seen, String> {
         let seen = match super::stood::memory(device, LEFT as usize) {
-            Ok((words, heap, buffer)) => Seen { buffer, _heap: Some(heap), words },
+            Ok((words, heap, buffer)) => Seen { buffer, _heap: Some(heap), words, ages: Arc::default() },
             Err(_) => Seen::read_back(device)?,
         };
         #[cfg(test)]
@@ -1483,7 +1677,7 @@ impl Seen {
             super::ours::buffer(D3D12_HEAP_TYPE_READBACK, &buffer, desc.Width);
             buffer.Map(0, None, Some(&mut at)).map_err(err("the card's counts for the processor"))?;
             std::ptr::write_bytes(at.cast::<u8>(), 0, LEFT as usize);
-            Ok(Seen { buffer, _heap: None, words: at as usize })
+            Ok(Seen { buffer, _heap: None, words: at as usize, ages: Arc::default() })
         }
     }
 
@@ -1499,13 +1693,14 @@ fn in_words([none, unbuilt, elsewhere, nowhere, all]: [u32; 5]) -> String {
 }
 
 /// For the report on a card that is lost, or that nothing comes back from: how many instances had nothing in them, as far as the card had told. (It tells before
-/// it builds anything of them. "Of 0 looked up": it never came to that.)
+/// it builds anything of them. "Of 0 looked up": it never came to that.) And how old the instances were that rays went through.
 pub(super) fn told() -> String {
+    let of = |seen: &Seen| format!("; {}{}", in_words(seen.left_out()), seen.ages.in_words());
     #[cfg(test)]
     if let Some(seen) = SEEN_HERE.with_borrow(Option::clone) {
-        return format!("; {}", in_words(seen.left_out()));
+        return of(&seen);
     }
-    SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or_else(String::new, |seen| format!("; {}", in_words(seen.left_out())))
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or_else(String::new, of)
 }
 
 /// Builds the two structures with nothing in them, and waits for them: one without instances, or with one no ray reaches (`far`: [`far`]), and one of geometry

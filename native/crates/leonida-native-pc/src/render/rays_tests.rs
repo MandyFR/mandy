@@ -1710,3 +1710,385 @@ fn nobody_is_lost_in_worlds_of_many_instances_on_the_software_card() {
     println!("{lose} of 600 worlds lose somebody, {with_real} with nothing empty in them");
     assert!(lose <= 2 * with_real + 20, "{lose} of 600 worlds lose somebody, {with_real} with nothing empty in them: {first:?}");
 }
+
+/// Structures of 256, 512, 1024 ... bytes: which of them have their addresses still, a bit each.
+fn there(r: &Rays, before: u64) -> u64 {
+    (r.structures.bytes().0 - before) / 256
+}
+
+/// A structure of instances names one that is given back, and rays go on through it without its being built anew: the other one keeps its place and its memory until
+/// it is, and until the lists from before that are through. However short the card is.
+#[test]
+fn what_instances_name_stays_while_rays_go_through_them() {
+    use super::super::field::FRAMES;
+    crate::render::card::TEST_SHORT.set(Some((true, 8 << 30)));
+    let made = rays();
+    let Some((_gpu, r)) = made else { return };
+    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+    let build = |at: u64, top: bool| _ = r.built(at, is, 0, top, &mut Vec::new());
+    let top = r.take(4096).unwrap();
+    let before = r.structures.bytes().0;
+    // (So large that some memory has nothing else in it.)
+    const LARGE: u64 = 8 << 20;
+    let (one, other) = (r.take(LARGE).unwrap(), r.take(512).unwrap());
+    [one, other].into_iter().for_each(|at| build(at, false));
+    build(top, true);
+    assert!(r.may_be_traced(top));
+    r.given_back(one, "");
+    let memory = r.structures.bytes().1;
+    for n in 0..20 {
+        r.frame();
+        assert!(r.may_be_traced(top), "frame {n}");
+        assert_eq!(r.structures.bytes(), (before + LARGE + 512, memory), "frame {n}");
+    }
+    // Built anew it names the other one alone. Lists that are on their way may still have the old one.
+    build(top, true);
+    let mut gone = None;
+    for n in 1..=3 * FRAMES {
+        r.frame();
+        assert!(r.may_be_traced(top));
+        if r.structures.bytes().0 == before + 512 {
+            gone.get_or_insert(n);
+        }
+    }
+    assert_eq!(gone, Some(SETTLES));
+    // (A Radeon keeps it for a while even then.)
+    assert!(r.structures.bytes().1 < memory || crate::render::card::radeon().is_some(), "and its memory, at once on a card that is short of it");
+    crate::render::card::TEST_SHORT.set(None);
+}
+
+/// The same where no ray went through it for a while, as in a menu: what it names goes, and rays get nothing in its place until it is built again.
+#[test]
+fn instances_from_before_a_pause_are_given_to_no_ray() {
+    let Some((_gpu, r)) = rays() else { return };
+    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+    let build = |at: u64, top: bool| _ = r.built(at, is, 0, top, &mut Vec::new());
+    let (top, idle) = (r.take(4096).unwrap(), r.take(4096).unwrap());
+    let before = r.structures.bytes().0;
+    let one = r.take(256).unwrap();
+    build(one, false);
+    [top, idle].into_iter().for_each(|at| build(at, true));
+    assert!(r.may_be_traced(top) && r.may_be_traced(idle));
+    // Nothing was given back: however old they are, they are good.
+    (0..1000).for_each(|_| r.frame());
+    assert!(r.may_be_traced(top) && r.may_be_traced(idle));
+    r.given_back(one, "");
+    (0..60).for_each(|_| r.frame());
+    assert_eq!(there(&r, before), 0, "nobody holds it");
+    assert!(!r.may_be_traced(top) && !r.may_be_traced(idle));
+    // The log says it, and so does the report on a lost card, which has the age from before the pause as well.
+    let kept = "2 times rays were kept from instances that were too old";
+    let line = r.line();
+    assert!(line.contains(&format!("; instances traced up to 1000 frames after they were built, {kept};")), "{line}");
+    let report = |lately: &str| format!("; frames from the build of instances to rays through them: {lately} lately, 1000 at the most, {kept}");
+    assert!(told().contains(&report("1000")), "{}", told());
+    let line = r.line();
+    assert!(line.contains(&format!("; no instances traced, {kept};")), "{line}");
+    assert!(told().contains(&report("none")), "{}", told());
+    // The one that is built again; not in the same frame, in which a list may still go through what was there before.
+    build(top, true);
+    assert!(!r.may_be_traced(top));
+    r.frame();
+    assert!(r.may_be_traced(top) && !r.may_be_traced(idle));
+    // A structure of geometry is none that names others.
+    assert!(r.may_be_traced(one));
+}
+
+/// Instances that are traced all the time and never built anew do not hold what they name for ever, and for less long where the card is short of memory. No program gets
+/// them from then on, and what they name goes when the lists that have them are through.
+#[test]
+fn nothing_is_held_for_ever() {
+    use crate::render::card::TEST_SHORT;
+    TEST_AGED.set(true);
+    for (short, longest) in [(true, HELD_SHORT.frames), (false, HELD.frames)] {
+        TEST_SHORT.set(Some((short, 8 << 30)));
+        let made = rays();
+        let Some((_gpu, r)) = made else { return TEST_SHORT.set(None) };
+        let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+        let top = r.take(4096).unwrap();
+        let before = r.structures.bytes().0;
+        let one = r.take(256).unwrap();
+        r.built(one, is, 0, false, &mut Vec::new());
+        r.built(top, is, 0, true, &mut Vec::new());
+        assert!(r.may_be_traced(top));
+        r.given_back(one, "");
+        let (mut kept, mut gone) = (None, None);
+        for n in 1..=longest + 20 {
+            r.frame();
+            if !r.may_be_traced(top) {
+                kept.get_or_insert(n);
+            }
+            if there(&r, before) == 0 {
+                gone.get_or_insert(n);
+            }
+        }
+        // (It was traced for the last time in the frame before.)
+        assert_eq!((kept, gone), (Some(longest), Some(longest - 1 + super::super::field::FRAMES)), "short: {short}");
+        r.built(top, is, 0, true, &mut Vec::new());
+        r.frame();
+        assert!(r.may_be_traced(top));
+    }
+    // By the clock it was built a moment ago, and little waits for it, as in a picture that stands still: however many frames there were, it holds.
+    TEST_AGED.set(false);
+    let one = Top { when: Instant::now() - HELD.long, ..Top::new(0) };
+    assert_eq!([(0, HELD.bytes), (0, HELD.bytes - 1), (1, HELD.bytes)].map(|waits| one.holds_too_long(waits, &HELD, HELD.frames)), [true, false, false]);
+    assert!(!Top::new(0).holds_too_long((0, HELD.bytes), &HELD, HELD.frames), "by the clock");
+    let Some((_gpu, r)) = rays() else { return TEST_SHORT.set(None) };
+    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+    let (top, one) = (r.take(4096).unwrap(), r.take(256).unwrap());
+    r.built(top, is, 0, true, &mut Vec::new());
+    r.given_back(one, "");
+    let taken = r.structures.bytes().0;
+    for _ in 0..HELD.frames + 20 {
+        r.frame();
+        assert!(r.may_be_traced(top));
+    }
+    assert_eq!(r.structures.bytes().0, taken);
+    TEST_SHORT.set(None);
+}
+
+/// Instances that no ray went through for so many frames, and that nobody built, hold nothing any more; fewer where the card is short of memory.
+#[test]
+fn what_nobody_uses_holds_nothing() {
+    use crate::render::card::TEST_SHORT;
+    for (short, lately) in [(true, LATELY_SHORT), (false, LATELY)] {
+        TEST_SHORT.set(Some((short, 8 << 30)));
+        let Some((_gpu, r)) = rays() else { break };
+        let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+        let top = r.take(4096).unwrap();
+        r.built(top, is, 0, true, &mut Vec::new());
+        (0..100).for_each(|_| r.frame());
+        let before = r.structures.bytes().0;
+        let one = r.take(256).unwrap();
+        assert!(r.may_be_traced(top));
+        r.given_back(one, "");
+        let gone = (1..=2 * lately).find(|_| {
+            r.frame();
+            there(&r, before) == 0
+        });
+        assert_eq!(gone, Some(lately), "short: {short}");
+    }
+    TEST_SHORT.set(None);
+}
+
+/// A world comes back, and all its structures of instances are from before: something is given back in every frame, and no other is traced that would hold it for them. They are
+/// refused for one frame and not again, whether a frame's rays are recorded before its build or behind it. (That a build counts as a use is for this.)
+#[test]
+fn a_world_that_comes_back_has_its_rays_from_the_second_frame_on() {
+    for (keeps, rays_first) in [(false, false), (false, true), (true, false), (true, true)] {
+        let Some((_gpu, r)) = (if keeps { kept_by_the_card() } else { rays() }) else { return };
+        let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+        let build = |at: u64, top: bool| _ = r.built(at, is, 0, top, &mut Vec::new());
+        let old = r.take(4096).unwrap();
+        build(old, true);
+        let gives_back = || {
+            let one = r.take(256).unwrap();
+            build(one, false);
+            r.given_back(one, "");
+        };
+        for _ in 0..3 * LATELY {
+            gives_back();
+            r.frame();
+        }
+        for n in 0..3 * LATELY {
+            gives_back();
+            if !rays_first {
+                build(old, true);
+            }
+            assert_eq!(r.may_be_traced(old), n != 0, "frame {n}, rays first: {rays_first}, the card keeps the list: {keeps}");
+            if rays_first {
+                build(old, true);
+            }
+            r.frame();
+        }
+    }
+}
+
+/// What waited goes in one frame once nobody holds it. The last of it may have been given back later than the last that had something beside it: instances built between the
+/// two are too old for the later one.
+#[test]
+fn the_later_end_of_the_two_fields_counts() {
+    let Some((_gpu, r)) = rays() else { return };
+    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+    let build = |at: u64, beside: u64, top: bool| _ = r.built(at, is, beside, top, &mut Vec::new());
+    let quiet = [&r.structures, &r.pool].map(|field| field.bytes().0);
+    let [holds, between] = [0; 2].map(|_| r.take(4096).unwrap());
+    let [with, without] = [0; 2].map(|_| r.take(256).unwrap());
+    build(with, 256, false);
+    build(without, 0, false);
+    build(holds, 0, true);
+    for now in 0..120 {
+        match now {
+            10 => _ = r.given_back(with, ""),
+            19 => build(between, 0, true),
+            20 => _ = r.given_back(without, ""),
+            _ => {}
+        }
+        assert!(now > 60 || r.may_be_traced(holds), "frame {now}");
+        r.frame();
+    }
+    assert_eq!([&r.structures, &r.pool].map(|field| field.bytes().0), [quiet[0] + 2 * 4096, quiet[1]], "both are gone");
+    assert!(!r.may_be_traced(between));
+}
+
+/// A world comes in: something is given back in every frame, for a while without any rays. The first rays go through instances that were built in their frame, and so do all
+/// after them; through instances from before that time they go from the second frame of theirs on.
+#[test]
+fn the_first_rays_of_a_world_are_not_kept_from_it() {
+    for keeps in [false, true] {
+        let Some((_gpu, r)) = (if keeps { kept_by_the_card() } else { rays() }) else { return };
+        let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+        assert_eq!(r.named(), if r.card_keeps() { 8 } else { 7 });
+        let (new, old) = (r.take(4096).unwrap(), r.take(4096).unwrap());
+        let build = |at: u64, top: bool| _ = r.built(at, is, 0, top, &mut Vec::new());
+        build(old, true);
+        let gives_back = || {
+            let one = r.take(256).unwrap();
+            build(one, false);
+            r.given_back(one, "");
+        };
+        for _ in 0..3 * LATELY {
+            gives_back();
+            r.frame();
+        }
+        for n in 0..3 * LATELY {
+            gives_back();
+            [new, old].into_iter().for_each(|top| build(top, true));
+            assert_eq!([new, old].map(|top| r.may_be_traced(top)), [true, n != 0], "frame {n}, the card keeps the list: {keeps}");
+            r.frame();
+        }
+        // One that is built in every second frame only, and one that takes what was built in the frame before.
+        for n in 0..3 * LATELY {
+            gives_back();
+            assert_eq!([new, old].map(|top| r.may_be_traced(top)), [true; 2], "frame {n}, before the build");
+            build(new, true);
+            if n % 2 == 0 {
+                build(old, true);
+            }
+            r.frame();
+        }
+    }
+}
+
+/// The usual course, where each frame builds its instances: what was given back goes after some frames, and nothing is kept from rays.
+#[test]
+fn what_was_given_back_goes_where_instances_are_built_every_frame() {
+    use super::super::field::FRAMES;
+    let Some((_gpu, r)) = rays() else { return };
+    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+    let top = r.take(4096).unwrap();
+    let before = r.structures.bytes().0;
+    let frame = || {
+        r.built(top, is, 0, true, &mut Vec::new());
+        assert!(r.may_be_traced(top));
+        r.frame();
+    };
+    (0..30).for_each(|_| frame());
+    let one = r.take(256).unwrap();
+    r.built(one, is, 0, false, &mut Vec::new());
+    frame();
+    r.given_back(one, "");
+    (0..FRAMES).for_each(|_| frame());
+    assert_eq!(there(&r, before), 1, "a list may have it");
+    (0..3 * FRAMES).for_each(|_| frame());
+    assert_eq!(there(&r, before), 0);
+    assert!(!r.line().contains("kept from instances"), "{}", r.line());
+}
+
+/// Any course: nothing goes that a ray may meet. A structure of instances may name whatever was not given back so many frames ([`Rays::named`]) before it was built, a list may
+/// run for three frames after it was recorded, and one of the frame of a build may go through what was there before it. And whoever builds in every frame is refused nothing.
+#[test]
+fn nothing_goes_that_a_ray_may_meet() {
+    const RUNS: u64 = 4;
+    let Some((_gpu, r)) = rays() else { return };
+    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+    let build = |at: u64, beside: u64, top: bool| _ = r.built(at, is, beside, top, &mut Vec::new());
+    // (Fourteen structures have a bit each of the bytes that are dealt out, 256 and up, and every second one of those beside them; one of instances has more than all of
+    // them.)
+    const EACH: u32 = 14;
+    let named = if r.card_keeps() { 8 } else { 7 };
+    assert_eq!(r.named(), named);
+    let bits = |field: &Field, before: u64| (field.bytes().0 - before) / 256 & ((1 << EACH) - 1);
+    let before = [&r.structures, &r.pool].map(|field| field.bytes().0);
+    let new_top = || r.take(256 << EACH).unwrap();
+    let has = |k: usize| [true, k % 2 == 1];
+    let mut tops = [0; 3].map(|_| new_top());
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut dice = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    // Each structure's address and since when it is given back; when each of instances was built and which build a ray went through when.
+    let mut all: [Option<(u64, Option<u64>)>; EACH as usize] = [None; EACH as usize];
+    let mut built = [[None::<u64>; 2]; 3];
+    let mut rays_through: Vec<(u64, u64)> = Vec::new();
+    let (mut went, mut kept) = (0, 0);
+    // (When the last of what went was given back.)
+    let mut last_gone = None::<u64>;
+    TEST_AGED.set(true);
+    // (How often each is built and traced changes from stretch to stretch: always, now and then, never.)
+    let mut often = [[1u64; 2]; 3];
+    for now in 0..12_000u64 {
+        if dice(150) == 0 {
+            often = often.map(|_| [[1, 1, 3, 40, 100_000][dice(5) as usize], [1, 1, 2, 12, 100_000][dice(5) as usize]]);
+        }
+        for (k, one) in all.iter_mut().enumerate() {
+            match one {
+                None if dice(20) == 0 => {
+                    let at = r.take(256 << k).unwrap();
+                    build(at, if has(k)[1] { 256 << k } else { 0 }, false);
+                    *one = Some((at, None));
+                }
+                Some((at, since @ None)) if dice(60) == 0 => {
+                    r.given_back(*at, "");
+                    *since = Some(now);
+                }
+                _ => {}
+            }
+        }
+        for t in 0..tops.len() {
+            // (The engine gives one of instances back and takes another, with lists on their way through the first.)
+            if dice(400) == 0 {
+                r.given_back(std::mem::replace(&mut tops[t], new_top()), "");
+                built[t] = [None; 2];
+            }
+            let top = tops[t];
+            if dice(often[t][0]) == 0 {
+                build(top, 0, true);
+                built[t] = [Some(now), built[t][0]];
+            }
+            let [Some(at), before] = built[t] else { continue };
+            if dice(often[t][1]) == 0 {
+                if r.may_be_traced(top) {
+                    let through = [Some(at), before.filter(|_| at == now)];
+                    let gone = through.into_iter().flatten().find(|at| last_gone.is_some_and(|since| *at < since + named));
+                    assert!(gone.is_none(), "frame {now}: rays through what was built in {gone:?} may meet what was given back in {last_gone:?} and is gone");
+                    rays_through.extend(through.into_iter().flatten().map(|at| (now, at)));
+                } else {
+                    assert!(at != now || before != Some(now - 1), "frame {now}: built in this frame and in the one before, and refused");
+                    kept += 1;
+                }
+            }
+        }
+        r.frame();
+        rays_through.retain(|(traced, _)| traced + RUNS > now);
+        let is_there = [bits(&r.structures, before[0]), bits(&r.pool, before[1])];
+        for (k, one) in all.iter_mut().enumerate() {
+            let Some((_, Some(since))) = *one else { continue };
+            let here = is_there.map(|bits| bits & (1 << k) != 0);
+            if here != has(k) {
+                let meets = rays_through.iter().find(|(_, at)| *at < since + named);
+                assert!(meets.is_none(), "frame {now}: one given back in {since} went ({here:?}) while rays of {meets:?} may meet it");
+                last_gone = last_gone.max(Some(since));
+            }
+            if here == [false; 2] {
+                *one = None;
+                went += 1;
+            }
+        }
+    }
+    TEST_AGED.set(false);
+    assert!(went > 500 && kept > 50, "{went} went, {kept} times a ray was kept from old ones");
+}

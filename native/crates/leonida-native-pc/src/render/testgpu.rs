@@ -496,6 +496,12 @@ impl Gpu {
         None
     }
 
+    /// Windows' software card and never another, whatever the environment says: for a test whose fault would send rays into memory that is gone. A real card may never
+    /// come back from that. (Without a card to draw with, or without that one, the test passes by.)
+    pub(crate) fn never_a_real_one() -> Option<Gpu> {
+        (crate::d3d::tests::may_draw() && software_card().is_some()).then(Gpu::software)
+    }
+
     /// Records with `f`, runs it and waits for it.
     pub(crate) fn run(&self, f: impl FnOnce(&ID3D12GraphicsCommandList7)) {
         // SAFETY: a list of our own, run to its end before its allocator goes.

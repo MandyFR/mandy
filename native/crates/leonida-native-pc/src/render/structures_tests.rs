@@ -65,6 +65,10 @@ impl Scene {
 
     /// `told`: a list that writes down what it is told, in place of the card's.
     fn with(told: Option<ID3D12GraphicsCommandList7>) -> Option<Scene> {
+        Self::on(super::super::super::testgpu::Gpu::get()?, told)
+    }
+
+    fn on(gpu: super::super::super::testgpu::Gpu, told: Option<ID3D12GraphicsCommandList7>) -> Option<Scene> {
         let code = compiled("cs_6_6", RAYS)?;
         let data = Data {
             stage: COMPUTE,
@@ -73,7 +77,7 @@ impl Scene {
             ..Data::default()
         };
         let object = Object { programs: vec![(5, TRACES)], parts: vec![] };
-        let mut d = Desk::with(super::super::super::testgpu::Gpu::get()?, "rays", &[(TRACES, 3, 0, data.written(), code)], &[object], false, told)?;
+        let mut d = Desk::with(gpu, "rays", &[(TRACES, 3, 0, data.written(), code)], &[object], false, told)?;
         let table = d.layout(2, &[(3, 1)], &[], &[]);
         let program = d.m.take(0x130);
         put(program + 0x108, [0xffu8, 0xff, TABLE_A, 0xff]);
@@ -567,6 +571,62 @@ fn the_instances_are_counted_before_anything_is_built_of_them() {
     order.dedup();
     let from = order.iter().position(|&kind| kind == "dispatch").expect("the program that looks them up");
     assert_eq!(order[from..].iter().take(5).copied().collect::<Vec<_>>(), ["dispatch", "barriers", "copy", "barriers", "build"], "{order:?}");
+}
+
+/// Real rays, and a card that is short of memory: through instances whose structure was given back they go on and hit it as before; through those from before a pause
+/// they hit nothing; and those built anew are hit. NEVER ON A REAL CARD: with a fault in what is tested here these rays run into memory that is gone.
+#[test]
+fn rays_run_into_nothing_that_is_gone() {
+    use crate::render::card::TEST_SHORT;
+    let Some(gpu) = super::super::super::testgpu::Gpu::never_a_real_one() else { return };
+    TEST_SHORT.set(Some((true, 8 << 30)));
+    let made = Scene::on(gpu, None);
+    let Some(mut s) = made else { return TEST_SHORT.set(None) };
+    s.d.r.rays.wait(false);
+    let words = |c: [[f32; 3]; 3]| c.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>();
+    s.d.write(HIGH + 0x100, &words(corners(0.0, 5.0)));
+    s.d.write(HIGH + 0x200, &words(corners(2.0, 6.0)));
+    s.d.write(HIGH + 0x400, &[1 << 16, 2]);
+    let [one, other] = [0x100, 0x200].map(|at| s.geometry([57, 6], [3, 3], 0, HIGH + 0x400, HIGH + at, 12));
+    // (The first one has memory with nothing else in it, once what lies on both sides of it goes as well.)
+    let (b, b_at) = s.record(4, &[other], 0);
+    let before = s.d.r.rays.take(4 << 20).unwrap();
+    let (a, a_at) = s.record(4, &[one], 0);
+    let behind = s.d.r.rays.take(4 << 20).unwrap();
+    // SAFETY: records of the test's.
+    unsafe { s.d.rec.build(&[a, b], &[a_at, b_at], &[]) };
+    s.top(&[(0.0, 1, a_at), (0.0, 2, b_at)]);
+    // (Another of the same, whose address is known here.)
+    let (record, instances) = s.record_of(Inputs::new(TOP, 8, 2, INSTANCES), 0);
+    // SAFETY: a record of the test's.
+    unsafe { s.d.rec.build(&[record], &[instances], &[]) };
+    s.show(instances);
+    let all = s.hits();
+    assert_eq!((all[0], all[1]), (hit(10000, 5.0, 1, 0.0), hit(20000, 6.0, 1, 2.0)));
+    assert!(s.d.r.built(instances).is_some());
+    [before, a_at, behind].into_iter().for_each(|at| assert!(s.d.r.rays.given_back(at, "")));
+    for n in 0..20 {
+        s.d.r.frame();
+        assert_eq!(s.hits(), all, "frame {n}");
+    }
+    let memory = |s: &Scene| s.d.r.rays.line().split(" MiB in all with ").nth(1).and_then(|l| l.split(' ').next()?.parse::<u64>().ok()).expect("a number");
+    let held = memory(&s);
+    (0..60).for_each(|_| s.d.r.frame());
+    // (A Radeon keeps it for a while even then.)
+    assert!(memory(&s) < held || crate::render::card::radeon().is_some(), "{} of {held} MiB", memory(&s));
+    assert_eq!(s.hits(), [MISS; 8], "from before the pause");
+    assert!(s.d.r.built(instances).is_none(), "nor for light by rays of our own");
+    // Where work waits for its structures it is left out: nothing new comes from it.
+    s.d.r.rays.wait(true);
+    let left_out = |s: &Scene| s.d.count(|c| &c.left_out);
+    let before = left_out(&s);
+    s.hits();
+    assert_eq!(left_out(&s), before + 1);
+    s.d.r.rays.wait(false);
+    s.top(&[(0.0, 2, b_at)]);
+    assert_eq!(s.hits()[..2], [MISS, all[1]]);
+    TEST_SHORT.set(None);
+    s.d.quiet();
 }
 
 /// Which way a program goes that traces nothing: a lost card's log is to say it.

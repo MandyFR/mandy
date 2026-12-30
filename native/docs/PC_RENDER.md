@@ -1077,6 +1077,13 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
 * **Memory.** The engine asks for memory for a structure and gets an address of a reserved buffer of ours (2 GiB, filled as it is dealt out). It is
   the card's own address, so the engine's instance descriptions and views name the right structure without any translation. Sizes come from the
   driver.
+* **What was given back** goes some frames later: its memory, and its place to the next one. But not while rays may find it. A structure of instances names others by
+  their addresses until it is built again, and nothing in it knows that one of them is gone. So what was given back stays until every structure of instances that
+  was built or traced in the last 30 frames has been built anew since, and the lists from before are through (`Rays::held`). One that is older holds nothing: if
+  something went since, no program gets it until it is built again and that frame is over, and rays hit nothing in its place (`Rays::may_be_traced`). Instances that
+  are traced all the time and never built anew, as in a picture that stands still, hold until 64 MiB have waited for 300 frames and five seconds. On a card that is
+  short of memory it is 12 frames in place of the 30, and 16 MiB, 30 frames and one second. The log's line of the structures says how many frames after their build instances were traced at the most, and how
+  often rays were kept from ones that were too old; the report on a lost card has both. (In frames that count: in a loading there are fewer of them.) The engine's own pieces of its arena are not held: it deals them out itself.
 * **The engine's arena.** Structures that change each frame lie in one stretch the engine deals out itself; it gets a stretch of the same buffer.
 * **Structures of the game's files** are in the console's format. What we build comes from the geometry the file's record names, at the time the
   engine asks for the copy.
