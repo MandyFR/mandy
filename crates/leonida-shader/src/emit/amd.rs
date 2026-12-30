@@ -782,14 +782,31 @@ fn may_ask_in_rounds(program: &crate::native::NativeProgram) -> bool {
     program.stage == crate::native::HwStage::Ps && has("v_readfirstlane") && has("s_wqm")
 }
 
-/// The forms that take some programs only, a Radeon's and the last an Intel card's, for the log and for the first start's list.
-pub fn forms_by_program() -> [(&'static str, bool); 5] {
+/// `LEONIDA_JOINED_ADDITIONS`: on an Intel card under Windows, in the compute program [`BINNED_RAYS`], the lanes of a wave that add to one counter do it
+/// once between them, with their sum (`lower/joined_adds.rs`). Each of its threads, one ray of the indirect light, adds to its probe's total (128 rays have
+/// one) and to one of the eight ways of its tile of the screen, and reads neither back. One addition to a counter waits for the other: on an Arc B580 the
+/// program took 0.67 ms of a frame and 0.19 ms so, by a report of another port; not measured here. The counters end as they did, for whole numbers add
+/// up the same in any order.
+// Adapted: see native/NOTICE.md.
+pub static JOINED_ADDITIONS: AmdForm = AmdForm::on_intel("LEONIDA_JOINED_ADDITIONS");
+
+/// The program [`JOINED_ADDITIONS`] is for: `ScreenProbes_EvaluateRayRequests_RayBinning`, which sorts the rays of the indirect light by their ways.
+pub(super) const BINNED_RAYS: u64 = 0xcb6a_dcc6_da26_13ff;
+
+/// Whether the program `hash` adds so.
+pub(super) fn joins_additions(hash: u64) -> bool {
+    JOINED_ADDITIONS.on() && hash == BINNED_RAYS
+}
+
+/// The forms that take some programs only, a Radeon's and the last two an Intel card's, for the log and for the first start's list.
+pub fn forms_by_program() -> [(&'static str, bool); 6] {
     [
         (UPPER_LANES.name(), upper_lanes()),
         (NEST_JOINS.name(), NEST_JOINS.on()),
         (WHOLE_WAVES.name(), form_on(WHOLE_WAVES.asked(), WHOLE_WAVES.on() && host_rx_9000()) && host_amd()),
         (FAST_GRAPHICS.name(), FAST_GRAPHICS.asked() == Some(true) && host_amd()),
         (SOUND_ON_INTEL, intels_sound_rays()),
+        (JOINED_ADDITIONS.name(), JOINED_ADDITIONS.on()),
     ]
 }
 
@@ -805,9 +822,14 @@ pub(super) fn keyed(digest: [u8; 32], hash: u64, program: Option<&crate::native:
         (FAST_GRAPHICS.name(), fast_graphics(stage, hash)),
         (ONCE, HELPER_AT_ENTRY.on() && !HELPER_AT_ENTRY_PROGRAMS.contains(&hash) && program.is_none_or(may_ask_in_rounds)),
         (SOUND_ON_INTEL, intels_sound_rays() && super::sites::listed(hash)),
+        // (with what makes them, which no other program's key takes)
+        (JOINED_ADDS, joins_additions(hash)),
     ];
     keyed_with(digest, &made)
 }
+
+/// The source of [`JOINED_ADDITIONS`].
+pub(crate) const JOINED_ADDS: &str = include_str!("lower/joined_adds.rs");
 
 /// The source of [`NEST_JOINS`]' pass.
 pub(crate) const NESTS: &str = include_str!("bitcode/opt/nests.rs");
@@ -1307,10 +1329,10 @@ mod tests {
             got
         };
         for rx_9000 in [false, true] {
-            assert_eq!(on(false, rx_9000), ([false; 5], [7; 32]), "NVIDIA's");
+            assert_eq!(on(false, rx_9000), ([false; 6], [7; 32]), "NVIDIA's");
         }
-        assert_eq!(on(true, false).0, [true, true, false, false, false]);
-        assert_eq!(on(true, true).0, [true, true, true, false, false], "the fast graphics only where they are asked for");
+        assert_eq!(on(true, false).0, [true, true, false, false, false, false]);
+        assert_eq!(on(true, true).0, [true, true, true, false, false, false], "the fast graphics only where they are asked for");
         assert_ne!(on(true, false).1, [7; 32], "code that does not decode goes through lanes, as far as the key goes");
         assert!(!nests_joins(NESTED_PROGRAM), "not on this thread's own host, no Radeon");
         // Which are on, not which there are, makes the key.
@@ -1342,6 +1364,25 @@ mod tests {
         // (No program at hand, and a Radeon's other forms take it that they may hold.)
         let radeons = on(true, false);
         assert_eq!((radeons.0, radeons.1, radeons.2), (true, false, true), "a Radeon's");
+    }
+
+    /// One program of an Intel card's adds together, and its key alone says so; on another maker's card none does.
+    #[test]
+    fn one_program_of_an_intel_card_joins_its_additions() {
+        if JOINED_ADDITIONS.asked().is_some() || RAY_SOUND.asked().is_some() {
+            return; // (a form's switch set where the tests run)
+        }
+        let others = [1, HISTOGRAMS, NESTED_PROGRAM, WHOLE_WAVE_PROGRAMS[1]];
+        for (amd, intel) in [(false, true), (false, false), (true, false)] {
+            (TEST_HOST_AMD.set(Some(amd)), TEST_HOST_INTEL.set(Some(intel)));
+            let got = (joins_additions(BINNED_RAYS), others.into_iter().any(joins_additions));
+            let keys = [BINNED_RAYS, 1].map(|hash| keyed([7; 32], hash, None));
+            let said = key_state().contains(JOINED_ADDITIONS.name());
+            (TEST_HOST_AMD.set(None), TEST_HOST_INTEL.set(None));
+            assert_eq!(got, (intel, false), "AMD {amd}, Intel {intel}");
+            assert_eq!(keys[0] != keys[1], intel);
+            assert!(!said, "nothing is said of all of a card's programs");
+        }
     }
 
     #[test]
