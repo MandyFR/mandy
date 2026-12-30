@@ -9,7 +9,7 @@ use super::{
 };
 use crate::engine::path_tracing as title;
 use crate::render::{
-    hooks,
+    hooks, ours,
     passes::{self, Is, Seen, turn},
     recorder::Renderer,
     space::{self, Space},
@@ -67,7 +67,7 @@ fn pass(device: &ID3D12Device, program: Program) -> Result<Pass, String> {
         ManuallyDrop::drop(&mut desc.pRootSignature);
         state
     };
-    Ok(Pass { root, state: state.map_err(said)? })
+    Ok(Pass { root, state: state.inspect(ours::pipeline).map_err(said)? })
 }
 
 /// The format programs read a depth texture in.
@@ -212,7 +212,7 @@ fn written_buffer(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Resource, S
     // SAFETY: a plain creation.
     unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &space::buffer_desc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON, None, &mut made) }
         .map_err(|e| format!("a buffer to count in: {e}"))?;
-    made.ok_or_else(|| "no buffer to count in".into())
+    made.inspect(|made| ours::buffer(D3D12_HEAP_TYPE_DEFAULT, made, bytes)).ok_or_else(|| "no buffer to count in".into())
 }
 
 /// What was written to memory before is there for what follows.
