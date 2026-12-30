@@ -1477,9 +1477,13 @@ impl PartlyLocked {
     const LOCKED_BYTES: usize = 0x1_0000;
     const AFTER: usize = Self::LOCKED + Self::LOCKED_BYTES;
 
+    // (Whatever else runs in this process may take the hole while nothing is there: then from the start, with another image.)
     fn new() -> Self {
-        let base = (0..100).find_map(|_| Self::reserve_around_the_hole());
-        let base = base.expect("room for an image around a mapped view");
+        let image = (0..100).find_map(|_| Self::around_the_hole(Self::reserve_around_the_hole()?));
+        image.expect("room for an image around a mapped view")
+    }
+
+    fn around_the_hole(base: usize) -> Option<Self> {
         let section = unsafe {
             CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
@@ -1494,15 +1498,25 @@ impl PartlyLocked {
         let map = |access| {
             let at = (base + Self::LOCKED) as *const c_void;
             let view = unsafe { MapViewOfFileEx(section, access, 0, 0, 0, at) };
-            assert_eq!(view.Value as usize, base + Self::LOCKED);
-            view
+            (view.Value as usize == base + Self::LOCKED).then_some(view)
         };
-        let writable = map(FILE_MAP_READ | FILE_MAP_WRITE);
-        write_sites(base);
-        assert_ne!(unsafe { UnmapViewOfFile(writable) }, 0);
-        map(FILE_MAP_READ);
+        let locked = map(FILE_MAP_READ | FILE_MAP_WRITE).and_then(|writable| {
+            write_sites(base);
+            assert_ne!(unsafe { UnmapViewOfFile(writable) }, 0);
+            map(FILE_MAP_READ)
+        });
         assert_ne!(unsafe { CloseHandle(section) }, 0);
-        Self { base }
+        if locked.is_none() {
+            Self::release(base);
+        }
+        locked.map(|_| Self { base })
+    }
+
+    fn release(base: usize) {
+        unsafe {
+            VirtualFree(base as _, 0, MEM_RELEASE);
+            VirtualFree((base + Self::AFTER) as _, 0, MEM_RELEASE);
+        }
     }
 
     fn reserve_around_the_hole() -> Option<usize> {
@@ -1537,9 +1551,8 @@ impl Drop for PartlyLocked {
         };
         unsafe {
             UnmapViewOfFile(locked);
-            VirtualFree(self.base as _, 0, MEM_RELEASE);
-            VirtualFree((self.base + Self::AFTER) as _, 0, MEM_RELEASE);
         }
+        Self::release(self.base);
     }
 }
 
