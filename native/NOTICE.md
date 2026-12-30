@@ -1769,3 +1769,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - From recompdev/tequila (`11402730`, GPL-3.0-or-later): a frame's share of the slots is looked through by shards, each
   locked once.
+
+`crates/leonida-native-sound/src/crew.rs`, `opus.rs`, `xma/voice.rs` (`haste`)
+
+- After clancy-larp v3.1.11 (`4dd41feb`, ka1qux, GPL-3.0-or-later): a voice with less than a frame in hand, and a packet the engine asks for in vain, wake another thread.
