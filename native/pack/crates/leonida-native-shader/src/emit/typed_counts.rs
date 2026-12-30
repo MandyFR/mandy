@@ -2,7 +2,7 @@
 //!
 //! The title counts in `RWBuffer<uint>`s with the console's untyped atomics, which mind no format. The renderer's view of such a buffer is a typed one, as
 //! the title's own, and a raw atomic through a typed view is not defined in Direct3D 12. NVIDIA's and AMD's cards do it. An Arc B580 reached the first bytes
-//! of such a view alone, as many as it has elements: a quarter of its counts (seen in the usual engine, which has had this rule since its version 2.2.0:
+//! of such a view alone, as many as it has elements: a quarter of its counts (seen in the usual engine, which has had this rule since its version 2.2.1:
 //! the lamps lit the left quarter of the screen). Not run on an Intel card with this engine.
 //!
 //! What such a view is, the renderer says for each ([`super::shader::VIEW_INTEGER`]): the atomic is typed where it is one of whole numbers in four bytes,
