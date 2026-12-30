@@ -233,7 +233,7 @@ impl Recorder {
         }
     }
 
-    /// The structure an entry of a table names. One that was never built is one with nothing in it.
+    /// The structure an entry of a table names. One that was never built, or is none of instances, is one with nothing in it.
     ///
     /// # Safety
     /// As [`Recorder::begin`].
@@ -241,7 +241,7 @@ impl Recorder {
         let r = self.shared();
         // SAFETY: the caller's.
         match unsafe { self.structure_named(n, i, entry) } {
-            Some(at) if r.rays.at(at).is_some_and(|(_, built)| built.is_some()) => at,
+            Some(at) if r.rays.traceable(at) => at,
             // (Nothing is shown there, or nobody built it. While a world loads the engine's programs name structures it has memory for and has never
             // had built: there is nothing in them.)
             other => {
@@ -278,7 +278,7 @@ impl Recorder {
                 }
                 continue;
             };
-            if r.rays.at(at).is_none_or(|(_, built)| built.is_none()) {
+            if !r.rays.traceable(at) {
                 r.why_of("work left out: its structure for rays is not built yet", || format!("{at:#x}, {}", self.traces(v.entry)));
                 return true;
             }
@@ -470,7 +470,7 @@ impl Recorder {
         let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None };
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
-        let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
+        let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small), top };
         let place = all.built(job.to, is, kept, top, &mut batch.says);
 
         let mut first = 0;

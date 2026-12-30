@@ -581,6 +581,33 @@ fn rays_without_a_structure_named_for_them_are_counted() {
     assert_eq!((s.hits(), said(&s).as_deref()), (vec![MISS; 8], Some("1")));
 }
 
+/// An address goes from one structure to the next, and a view of the first may still name it: rays are traced through structures of instances alone.
+#[test]
+fn rays_go_through_no_structure_of_geometry() {
+    let Some(mut s) = Scene::new() else { return };
+    let place = HIGH + 0x100;
+    s.d.write(place, &corners(0.0, 5.0).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+    let one = s.geometry([0, 6], [0, 3], 0, 0, place, 12);
+    let (record, at) = s.record(4, &[one], 0);
+    // SAFETY: a record of the test's.
+    unsafe { s.d.rec.build(&[record], &[at], &[0]) };
+    s.top(&[(0.0, 1, at)]);
+    assert_eq!(s.hits()[0].far, 5.0);
+    assert!(s.d.r.rays.at(at).is_some_and(|(_, built)| built.is_some()) && !s.d.r.rays.traceable(at));
+    s.d.r.rays.wait(false);
+    s.show(at);
+    assert_eq!((s.hits(), s.d.r.rays.counts.early.load(Relaxed)), (vec![MISS; 8], 1));
+    // Where work waits for its structure this one is none.
+    s.d.r.rays.wait(true);
+    let before = [7u32; 96];
+    s.d.write(RESULTS, &before);
+    s.show(at);
+    s.hits();
+    assert_eq!(s.d.results(96), before, "it was left out");
+    s.d.r.rays.wait(false);
+    s.d.quiet();
+}
+
 fn rays_hit_what_was_described() {
     let Some(mut s) = Scene::new() else { return };
     s.d.r.rays.wait(false);
@@ -939,7 +966,7 @@ fn many_words_are_all_said() {
     let (all, list) = super::super::super::noted::tests::told(false, std::time::Duration::ZERO);
     let Some(mut s) = kept_by_the_card(Some(list)) else { return };
     const MANY: usize = 4096 + 70;
-    let is = super::super::super::rays::Built { flags: 0, sum: 7, small: false };
+    let is = super::super::super::rays::Built { flags: 0, sum: 7, small: false, top: false };
     let ats: Vec<u64> = (0..MANY).map(|_| s.d.r.rays.take(256).expect("memory for a structure")).collect();
     ats.iter().for_each(|&at| _ = s.d.r.rays.built(at, is, 64, false, &mut Vec::new()));
     ats.iter().for_each(|&at| _ = s.d.r.rays.given_back(at, ""));

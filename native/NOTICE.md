@@ -1818,3 +1818,7 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 `crates/leonida-native-pc/src/render/compiled.rs` (`open_to_read`)
 
 - After Suspect 3.2.1 (`1076cd5`, DKSus17, GPL-3.0), its patch 152: kept pipelines are read when another program is at the files.
+
+`crates/leonida-native-pc/src/render/rays.rs` (`traceable`)
+
+- After vodka-continued 1.1.6-beta.1 (`07e64c6a`, Eduard Suroviy, GPL-3.0-or-later): only a built structure of instances is bound for rays to be traced through.

@@ -371,6 +371,8 @@ pub(super) struct Built {
     pub(super) sum: u64,
     /// Made smaller since.
     pub(super) small: bool,
+    /// Of instances: what rays may be traced through. One of geometry is only named by those.
+    pub(super) top: bool,
 }
 
 /// Memory of one structure.
@@ -1083,6 +1085,12 @@ impl Rays {
             return None;
         }
         self.taken().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
+    }
+
+    /// Whether rays may be traced through what lies there: something was built, and of instances. (An address goes from one structure to the next, and a view
+    /// of the first may still name it. What a card does with one of geometry in its place nobody says.)
+    pub(super) fn traceable(&self, address: u64) -> bool {
+        matches!(self.at(address), Some((_, Some(Built { top: true, .. }))))
     }
 
     /// Work that traces a structure nobody has built yet is left out until it is there. Else it is given [`Self::nothing`], which rays hit nothing
