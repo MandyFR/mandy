@@ -510,6 +510,17 @@ describe('while runtime packages install', () => {
     run.finish()
     await waitFor(() => expect(compileOnly).toBeEnabled())
   })
+
+  test('Compile only is there for the native engine too, and prepares without a game', async () => {
+    const t = await start({ scenario: 'first-start' })
+    stores.settings.config.launch.engine = 'native'
+    flushSync()
+    const line = within(screen.getByTestId('status-line'))
+    await userEvent.setup().click(line.getByRole('button', { name: 'Compile only' }))
+    await waitFor(() => expect(t.calls.startProcess).toHaveLength(1))
+    expect(t.calls.startProcess?.[0]?.[0]).toMatchObject({ launch: { engine: 'native' } })
+    expect(t.calls.startProcess?.[0]?.[1]).toBe('shaders')
+  })
 })
 
 describe('the buttons', () => {

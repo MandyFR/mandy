@@ -4281,7 +4281,7 @@ fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, w
         "host device: unsupported GPU: it does not support {missing}, which translated pipelines require \
          (D3D12 would refuse them with E_INVALIDARG and the world would not draw). This is a missing GPU \
          capability, not a lost device. GPUs lacking required D3D12 shader capabilities (GTX 10-series, \
-         RX 5000 / RDNA 1, Vega, many integrated GPUs) are not supported: {SUPPORTED_GPUS}.{}",
+         RX 5000 / RDNA 1, Vega, Intel Arc A, many integrated GPUs) are not supported: {SUPPORTED_GPUS}.{}",
         if wine { WINE_SHADER_CAPS } else { "" }
     )
 }
@@ -4407,6 +4407,7 @@ fn shader_caps_refusal_names_missing_caps_and_cards() {
                 "RX 5000",
                 "RDNA 1",
                 "Vega",
+                "Intel Arc A",
                 "integrated GPUs",
             ] {
                 assert!(msg.contains(part), "{part:?} in {msg}");
