@@ -11,9 +11,9 @@
 //! closed and its save made, it is asked at the end of an update, on its update thread ([`updated`]).
 //!
 //! On by default. `LEONIDA_QUIT_ENTRY=0` (or `off`) leaves the title's menu as it is. Nothing is placed unless every
-//! function and table used is the one of the build the table is for, or where a mod loader is there that puts rows into
-//! the same menu by itself ([`crate::mods::fills_the_pause_menu`]). A menu that is not laid out as expected is left
-//! alone for the rest of the run.
+//! function and table used is the one of the build the table is for, or where a mod loader or a mod is there that puts
+//! rows into the same menu by itself ([`crate::mods::fills_the_pause_menu`]). A menu that is not laid out as expected is
+//! left alone for the rest of the run.
 
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
