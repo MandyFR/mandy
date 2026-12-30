@@ -1700,3 +1700,8 @@ clouds), `../shaders/replace/117143a278e9a631.compute.hlsl` (the sign)
 
 - After smasimar (`37b2b2ae`) by way of vodka-continued (`2eb0fbc9`, Ibn_razzi, GPL-3.0-or-later): the release of a script's picture goes on behind the
   title's breakpoint.
+
+`crates/leonida-native-pc/src/render/fsr_car.rs` (FSR's car and its shadow)
+
+- Uses the seven passes of Stable's `crates/leonida-gpu/src/fgcar.hlsl`, first added in `eb2d1eee50`. Stable credits an earlier GPL-3.0-or-later
+  port for the stencil values, the chase camera's anchor and the shadow treatment.
