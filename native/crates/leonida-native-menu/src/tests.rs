@@ -196,7 +196,7 @@ fn the_rows_of_this_engine_alone_are_in_the_menu() {
     let (mut menu, heard) = menu(&at, "");
     i18n::set_language(Some("en"));
     let shown = every_row(&mut menu);
-    let want: [(&str, [&str; 2]); 3] = [("cores", ["free", "ccd"]), ("fog_filter", ["0", "1"]), ("water_filter", ["0", "1"])];
+    let want: [(&str, &[&str]); 4] = [("cores", &["free", "ccd"]), ("fog_filter", &["0", "1"]), ("water_filter", &["0", "1"]), ("path_tracing", &["off", "lite", "full"])];
     for (key, values) in want {
         let i = STARTS.iter().position(|s| s.key == key).unwrap();
         let item = Item::Start(i);
