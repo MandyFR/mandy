@@ -47,8 +47,9 @@ for as well: without it the game runs with ray tracing off ("Light without rays"
 (`nvidia-32-without-rays`), as such a card refuses one that traces, whatever else the program does.
 
 Each card that is asked has one line before it is judged, in the words of the usual engine (`abilities.rs`, one file for both): its driver's version, what it
-has and what it lacks, with 64-bit atomics on typed images and doubles among the questions. "It lacks" is what the driver says: a no may also mean a driver from
-before the question. "Not answered" is a question this Windows' Direct3D does not know. Nothing is decided by that line.
+has and what it lacks, with 64-bit atomics on typed images, what could stand in for them (rasterizer ordered views, typed loads of R32G32_UINT) and
+doubles among the questions. "It lacks" is what the driver says: a no may also mean a driver from before the question. "Not answered" is a question this
+Windows' Direct3D does not know. Nothing is decided by that line.
 
 Where Windows or the driver has no such heaps, NVIDIA's driver may still make them through NVAPI (`cvv.rs`, setting `nvapi_cvv = on`, `LEONIDA_NATIVE_CVV=1`; from the
 next start). It is asked only if the setting is on, and is good enough if it shows the processor more than 256 MiB, which is what a card without resizable
